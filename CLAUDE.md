@@ -1,0 +1,43 @@
+# TiVisor 開発の決まり
+
+TiVisor は、x86 の IaaS 向けの、セキュアで軽量な VMM です。KVM の上に Rust で実装し、Apache-2.0 で公開します。読み方は `README.md`、仕様は `docs/spec/` にあります。
+
+開発は Skill `orchestrated-dev` に従います。Base Thread が指揮し、実装は Fork Thread が 1 つの Backlog の項目を担当します。人は方向を決めて結果を読みます。
+
+## Project ごとに決めること
+
+| 項目 | 値 |
+|---|---|
+| 仕様のマスター | `docs/spec/`（`00-scope`、`01-vm-execution`、`02-management-api`、`03-firmware-boot`） |
+| 作業場所 | Fork ごとに `.worktrees/<名前>` とブランチ `<名前>`（英小文字と数字）。main の作業ツリーは Base と人のもの |
+| マージ前のテスト | `cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、用語の確認。1 つでも失敗したらマージしない。`cargo` が見つからなければ、先に `. "$HOME/.cargo/env"` を実行する（Rust は rustup で入れ、バージョンは `rust-toolchain.toml` で固定） |
+| マージ後のテスト | Base が 1 日 1 回まで、全体のテスト（実機 KVM を使う統合テストを含む）を実行する。通ればタグ `ci-pass-<日付>`、失敗したら原因のコミットを revert |
+| 同時に動かす数 | 作業中の Fork は常設を除いて 3 つまで |
+| 用語 | Skill `plain-it-japanese` を既定にする。TiVisor の用語はこの表に足す |
+| 常設の Fork | 「開発の履歴」（`docs/history/` の毎日の更新） |
+| 資料 | `docs/history/`、毎日 23:55（Asia/Tokyo）に更新 |
+
+## コミットとアカウント
+
+- コミットの author は、リポジトリの git config に設定した author を使う。GitHub とのやり取りも `@tjst-t` のアカウントで行う。
+- コミットの題に Backlog の番号を入れる（例：`vcpu: 最小の実行ループ（#12）`）。
+- マージは早送り（`git merge --ff-only`）で 1 つずつ。main の履歴は書き換えない。
+
+## 公開しないもの
+
+`.gitignore` 済み。リポジトリに入れない。
+
+- 内部資料は `.gitignore` のとおり公開しない。
+- `.tmp/`、`.banto/`。
+
+秘密（鍵・トークン・パスワード）と個人のメールアドレスを、コードにも文書にも入れません。
+
+## 言語と前提
+
+- 実装は Rust。KVM 呼び出しの汎用ライブラリは `kvm-bindings` と `kvm-ioctls` だけを使う。
+- ホストは Linux 6.12 以上。対象ゲストは `docs/spec/00-scope.md` のとおり。
+- ライセンスは Apache-2.0。
+
+## 事故から足した決まり
+
+（事故が起きたら、原因と防ぐ手順をここに 1 行ずつ足す）

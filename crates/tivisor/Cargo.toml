@@ -1,0 +1,13 @@
+[package]
+name = "tivisor"
+description = "A secure, lightweight VMM for x86 IaaS, built on KVM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kvm-bindings = "0.14.2"
+kvm-ioctls = "0.25.1"
+libc = "0.2.192"

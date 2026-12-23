@@ -1,0 +1,9 @@
+private/
+sources/
+.tmp/
+.banto/
+prototype/
+docs/analysis/
+docs/HANDOFF.md
+target/
+.worktrees/

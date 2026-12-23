@@ -1,0 +1,409 @@
+//! Checks that the host provides everything TiVisor needs (S-G1, D-12).
+//!
+//! A [`Host`] can only be obtained by passing the check, so code that takes a
+//! `&Host` cannot run on a host that lacks a required feature.
+//!
+//! The list covers what every VM needs with the current implementation. Add an
+//! entry together with the code that starts to depend on a KVM feature. Features
+//! that only some configurations need must be checked where they are enabled.
+
+use std::ffi::{CStr, c_ulong};
+use std::fmt;
+
+use kvm_bindings::{
+    KVM_API_VERSION, KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK, KVM_X2APIC_API_USE_32BIT_IDS,
+};
+use kvm_ioctls::{Cap, Kvm};
+
+const KVM_PATH: &CStr = c"/dev/kvm";
+const OS_RELEASE_PATH: &str = "/proc/sys/kernel/osrelease";
+
+/// Oldest supported host kernel (D-12).
+const MIN_KERNEL: (u32, u32) = (6, 12);
+
+/// What `KVM_CHECK_EXTENSION` must return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    /// Any positive value.
+    Present,
+    /// A positive value with all of these bits set.
+    Flags(u32),
+}
+
+impl Expect {
+    fn is_met_by(self, value: i32) -> bool {
+        // A negative value is an ioctl error, never a set of flags.
+        let Ok(value) = u32::try_from(value) else {
+            return false;
+        };
+        match self {
+            Self::Present => value > 0,
+            Self::Flags(flags) => value & flags == flags,
+        }
+    }
+}
+
+struct Requirement {
+    name: &'static str,
+    cap: Cap,
+    expect: Expect,
+    /// Section of the specification that needs the feature.
+    spec: &'static str,
+    purpose: &'static str,
+}
+
+const fn present(
+    name: &'static str,
+    cap: Cap,
+    spec: &'static str,
+    purpose: &'static str,
+) -> Requirement {
+    Requirement {
+        name,
+        cap,
+        expect: Expect::Present,
+        spec,
+        purpose,
+    }
+}
+
+const REQUIREMENTS: &[Requirement] = &[
+    present(
+        "KVM_CAP_SET_TSS_ADDR",
+        Cap::SetTssAddr,
+        "1.1, S-M1",
+        "place the TSS region",
+    ),
+    present(
+        "KVM_CAP_SET_IDENTITY_MAP_ADDR",
+        Cap::SetIdentityMapAddr,
+        "1.1, S-M1",
+        "place the identity map page",
+    ),
+    present(
+        "KVM_CAP_SPLIT_IRQCHIP",
+        Cap::SplitIrqchip,
+        "1.1, S-I1, D-1",
+        "LAPIC in KVM, IOAPIC in the VMM",
+    ),
+    Requirement {
+        name: "KVM_CAP_X2APIC_API",
+        cap: Cap::X2ApicApi,
+        expect: Expect::Flags(
+            KVM_X2APIC_API_USE_32BIT_IDS | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK,
+        ),
+        spec: "1.1, S-I6",
+        purpose: "32-bit APIC IDs",
+    },
+    present(
+        "KVM_CAP_USER_MEMORY",
+        Cap::UserMemory,
+        "1.1, S-M4",
+        "register guest RAM",
+    ),
+    present(
+        "KVM_CAP_EXT_CPUID",
+        Cap::ExtCpuid,
+        "S-V1",
+        "read and set CPUID",
+    ),
+    present(
+        "KVM_CAP_GET_MSR_FEATURES",
+        Cap::GetMsrFeatures,
+        "S-V1",
+        "read the feature MSRs of the host",
+    ),
+    present(
+        "KVM_CAP_MP_STATE",
+        Cap::MpState,
+        "S-V2",
+        "INIT/SIPI state of vCPUs",
+    ),
+    present(
+        "KVM_CAP_IMMEDIATE_EXIT",
+        Cap::ImmediateExit,
+        "S-V3, S-V4",
+        "finish pending I/O and stop vCPUs",
+    ),
+    present(
+        "KVM_CAP_SIGNAL_MSI",
+        Cap::SignalMsi,
+        "S-I3, D-2",
+        "deliver interrupts as MSIs",
+    ),
+    present(
+        "KVM_CAP_IRQ_ROUTING",
+        Cap::IrqRouting,
+        "S-I3, S-I4",
+        "interrupt routes",
+    ),
+    present(
+        "KVM_CAP_IRQFD",
+        Cap::Irqfd,
+        "S-I4",
+        "interrupts from eventfds",
+    ),
+    present(
+        "KVM_CAP_IOEVENTFD",
+        Cap::Ioeventfd,
+        "S-M5",
+        "device notifications through eventfds",
+    ),
+];
+
+/// One line of the report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckItem {
+    /// Name of the feature.
+    pub name: &'static str,
+    /// Section of the specification that needs it.
+    pub spec: &'static str,
+    /// What it is used for.
+    pub purpose: &'static str,
+    /// What the host reported.
+    pub found: String,
+    /// Whether the requirement is met.
+    pub ok: bool,
+}
+
+/// Result of checking every requirement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostReport {
+    /// All requirements, met or not.
+    pub items: Vec<CheckItem>,
+}
+
+impl HostReport {
+    /// Evaluates the requirements. `check_extension` returns the value of
+    /// `KVM_CHECK_EXTENSION`, which lets tests run without KVM.
+    fn evaluate(
+        kernel_release: &str,
+        api_version: i32,
+        check_extension: impl Fn(Cap) -> i32,
+    ) -> Self {
+        let mut items = vec![
+            CheckItem {
+                name: "Linux 6.12 or newer",
+                spec: "D-12",
+                purpose: "oldest supported host kernel",
+                found: kernel_release.to_owned(),
+                ok: parse_kernel_version(kernel_release).is_some_and(|v| v >= MIN_KERNEL),
+            },
+            CheckItem {
+                name: "KVM API version 12",
+                spec: "S-G1",
+                purpose: "stable KVM API",
+                found: api_version.to_string(),
+                ok: u32::try_from(api_version) == Ok(KVM_API_VERSION),
+            },
+        ];
+        items.extend(REQUIREMENTS.iter().map(|r| {
+            let value = check_extension(r.cap);
+            CheckItem {
+                name: r.name,
+                spec: r.spec,
+                purpose: r.purpose,
+                found: match r.expect {
+                    Expect::Present => value.to_string(),
+                    Expect::Flags(flags) => format!("{value:#x} (needs {flags:#x})"),
+                },
+                ok: r.expect.is_met_by(value),
+            }
+        }));
+        Self { items }
+    }
+
+    /// Requirements that the host does not meet.
+    pub fn missing(&self) -> impl Iterator<Item = &CheckItem> {
+        self.items.iter().filter(|i| !i.ok)
+    }
+
+    /// Whether every requirement is met.
+    pub fn is_ok(&self) -> bool {
+        self.missing().next().is_none()
+    }
+}
+
+impl fmt::Display for HostReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "{:<8} {:<30} {:<15} {:<37} FOUND",
+            "STATUS", "FEATURE", "SPEC", "PURPOSE"
+        )?;
+        for i in &self.items {
+            let status = if i.ok { "ok" } else { "MISSING" };
+            writeln!(
+                f,
+                "{status:<8} {:<30} {:<15} {:<37} {}",
+                i.name, i.spec, i.purpose, i.found
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Extracts major and minor from a release such as `6.12.0-55-generic`.
+fn parse_kernel_version(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.trim().split(|c: char| !c.is_ascii_digit());
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Why the host cannot be used.
+#[derive(Debug)]
+pub enum HostError {
+    /// `/dev/kvm` could not be opened.
+    OpenKvm(kvm_ioctls::Error),
+    /// The kernel version could not be read.
+    KernelRelease(std::io::Error),
+    /// Some requirements are not met.
+    Missing(HostReport),
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OpenKvm(e) => write!(f, "cannot open {}: {e}", KVM_PATH.to_string_lossy()),
+            Self::KernelRelease(e) => write!(f, "cannot read {OS_RELEASE_PATH}: {e}"),
+            Self::Missing(report) => {
+                write!(f, "this host lacks required features:")?;
+                for i in report.missing() {
+                    write!(f, "\n  {} [{}]: found {}", i.name, i.spec, i.found)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
+/// A host that passed every check.
+#[derive(Debug)]
+pub struct Host {
+    kvm: Kvm,
+    report: HostReport,
+}
+
+impl Host {
+    /// Opens `/dev/kvm` and checks every requirement.
+    pub fn open() -> Result<Self, HostError> {
+        Self::open_at(KVM_PATH)
+    }
+
+    fn open_at(kvm_path: &CStr) -> Result<Self, HostError> {
+        let kvm = Kvm::new_with_path(kvm_path).map_err(HostError::OpenKvm)?;
+        let release = std::fs::read_to_string(OS_RELEASE_PATH).map_err(HostError::KernelRelease)?;
+        let report = HostReport::evaluate(release.trim(), kvm.get_api_version(), |cap| {
+            kvm.check_extension_raw(cap as c_ulong)
+        });
+        if report.is_ok() {
+            Ok(Self { kvm, report })
+        } else {
+            Err(HostError::Missing(report))
+        }
+    }
+
+    pub(crate) fn kvm(&self) -> &Kvm {
+        &self.kvm
+    }
+
+    /// The report of the check that this host passed.
+    pub fn report(&self) -> &HostReport {
+        &self.report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD_KERNEL: &str = "6.12.0";
+    const GOOD_API: i32 = 12;
+
+    /// Every capability reported with all flags.
+    fn all_present(_: Cap) -> i32 {
+        i32::MAX
+    }
+
+    fn missing_names(report: &HostReport) -> Vec<&str> {
+        report.missing().map(|i| i.name).collect()
+    }
+
+    #[test]
+    fn complete_host_passes() {
+        let report = HostReport::evaluate(GOOD_KERNEL, GOOD_API, all_present);
+        assert!(report.is_ok());
+        assert_eq!(report.items.len(), REQUIREMENTS.len() + 2);
+    }
+
+    #[test]
+    fn each_missing_capability_is_reported_alone() {
+        for r in REQUIREMENTS {
+            let report = HostReport::evaluate(GOOD_KERNEL, GOOD_API, |cap| {
+                if cap as u32 == r.cap as u32 {
+                    0
+                } else {
+                    i32::MAX
+                }
+            });
+            assert!(!report.is_ok());
+            assert_eq!(missing_names(&report), [r.name]);
+
+            let message = HostError::Missing(report).to_string();
+            assert!(message.contains(r.name) && message.contains(r.spec));
+        }
+    }
+
+    #[test]
+    fn ioctl_error_is_not_a_capability() {
+        let report = HostReport::evaluate(GOOD_KERNEL, GOOD_API, |_| -1);
+        assert_eq!(report.missing().count(), REQUIREMENTS.len());
+    }
+
+    #[test]
+    fn partial_flags_are_missing() {
+        let report = HostReport::evaluate(GOOD_KERNEL, GOOD_API, |_| 1);
+        assert_eq!(missing_names(&report), ["KVM_CAP_X2APIC_API"]);
+    }
+
+    #[test]
+    fn wrong_api_version_is_missing() {
+        for version in [-1, 0, 11, 13] {
+            let report = HostReport::evaluate(GOOD_KERNEL, version, all_present);
+            assert_eq!(missing_names(&report), ["KVM API version 12"]);
+        }
+    }
+
+    #[test]
+    fn kernel_version_boundary() {
+        for (release, ok) in [
+            ("6.12.0", true),
+            ("6.12-rc1", true),
+            ("6.18.3-1-generic", true),
+            ("7.0.0-48-generic\n", true),
+            ("6.11.11", false),
+            ("5.15.0-100-generic", false),
+            ("", false),
+            ("unknown", false),
+        ] {
+            let report = HostReport::evaluate(release, GOOD_API, all_present);
+            assert_eq!(report.is_ok(), ok, "{release:?}");
+        }
+    }
+
+    #[test]
+    fn absent_kvm_device_is_an_error() {
+        let error = Host::open_at(c"/nonexistent/kvm").unwrap_err();
+        assert!(matches!(error, HostError::OpenKvm(_)));
+        assert!(error.to_string().starts_with("cannot open /dev/kvm"));
+    }
+
+    #[test]
+    fn report_shows_missing_items() {
+        let report = HostReport::evaluate(GOOD_KERNEL, GOOD_API, |_| 0);
+        let text = report.to_string();
+        assert_eq!(text.matches("MISSING").count(), REQUIREMENTS.len());
+        assert!(text.contains("S-V4"));
+    }
+}

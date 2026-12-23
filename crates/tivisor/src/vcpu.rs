@@ -1,0 +1,396 @@
+//! The vCPU run loop (S-V3, S-V5).
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use kvm_bindings::{kvm_regs, kvm_segment, kvm_sregs};
+use kvm_ioctls::{VcpuExit, VcpuFd};
+
+use crate::bus::Bus;
+use crate::vm::{VmError, VmKeepAlive, kvm_error};
+
+/// Why [`Vcpu::run`] returned without an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// The guest executed HLT. This happens only without a LAPIC in KVM.
+    Halted,
+    /// The caller asked to stop. No PIO, MMIO or MSR access is pending.
+    Requested,
+}
+
+/// An exit after which the vCPU cannot continue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitReason {
+    /// The guest caused a triple fault. S-V5 treats this as a guest reset, so it
+    /// is separate from the other reasons.
+    TripleFault,
+    /// KVM could not continue, for example because it cannot emulate an instruction.
+    InternalError {
+        /// `KVM_INTERNAL_ERROR_*`.
+        suberror: u32,
+        /// Additional data, whose meaning depends on `suberror`.
+        data: Vec<u64>,
+    },
+    /// The CPU refused to enter the guest.
+    EntryFailure {
+        /// Reason reported by the hardware.
+        hardware_reason: u64,
+        /// Host CPU on which it happened.
+        cpu: u32,
+    },
+    /// An exit that is not handled.
+    Unexpected {
+        /// `KVM_EXIT_*`.
+        number: u32,
+        /// The decoded exit.
+        detail: String,
+    },
+    /// `KVM_RUN` itself failed.
+    RunFailed(kvm_ioctls::Error),
+}
+
+impl fmt::Display for ExitReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TripleFault => write!(f, "triple fault"),
+            Self::InternalError { suberror, data } => {
+                write!(f, "KVM internal error {suberror}, data {data:#x?}")
+            }
+            Self::EntryFailure {
+                hardware_reason,
+                cpu,
+            } => write!(
+                f,
+                "guest entry failed with hardware reason {hardware_reason:#x} on host CPU {cpu}"
+            ),
+            Self::Unexpected { number, detail } => {
+                write!(f, "unexpected KVM exit {number} ({detail})")
+            }
+            Self::RunFailed(e) => write!(f, "KVM_RUN failed: {e}"),
+        }
+    }
+}
+
+/// General and special registers of a vCPU.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Registers {
+    /// General registers, RIP and RFLAGS.
+    pub general: kvm_regs,
+    /// Segments, control registers and descriptor tables.
+    pub special: kvm_sregs,
+}
+
+impl fmt::Display for Registers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (r, s) = (&self.general, &self.special);
+        let rows: [[(&str, u64); 4]; 6] = [
+            [
+                ("rip", r.rip),
+                ("rfl", r.rflags),
+                ("rsp", r.rsp),
+                ("rbp", r.rbp),
+            ],
+            [
+                ("rax", r.rax),
+                ("rbx", r.rbx),
+                ("rcx", r.rcx),
+                ("rdx", r.rdx),
+            ],
+            [("rsi", r.rsi), ("rdi", r.rdi), ("r8", r.r8), ("r9", r.r9)],
+            [
+                ("r10", r.r10),
+                ("r11", r.r11),
+                ("r12", r.r12),
+                ("r13", r.r13),
+            ],
+            [
+                ("r14", r.r14),
+                ("r15", r.r15),
+                ("cr0", s.cr0),
+                ("cr2", s.cr2),
+            ],
+            [
+                ("cr3", s.cr3),
+                ("cr4", s.cr4),
+                ("cr8", s.cr8),
+                ("efer", s.efer),
+            ],
+        ];
+        for row in rows {
+            for (name, value) in row {
+                write!(f, "  {name:<4} {value:016x}")?;
+            }
+            writeln!(f)?;
+        }
+        let segments: [(&str, &kvm_segment); 8] = [
+            ("cs", &s.cs),
+            ("ds", &s.ds),
+            ("es", &s.es),
+            ("fs", &s.fs),
+            ("gs", &s.gs),
+            ("ss", &s.ss),
+            ("tr", &s.tr),
+            ("ldt", &s.ldt),
+        ];
+        for (name, seg) in segments {
+            writeln!(
+                f,
+                "  {name:<4} selector {:04x} base {:016x} limit {:08x} type {:x} dpl {} present {} \
+                 db {} l {}",
+                seg.selector, seg.base, seg.limit, seg.type_, seg.dpl, seg.present, seg.db, seg.l
+            )?;
+        }
+        write!(
+            f,
+            "  gdt  base {:016x} limit {:04x}\n  idt  base {:016x} limit {:04x}",
+            s.gdt.base, s.gdt.limit, s.idt.base, s.idt.limit
+        )
+    }
+}
+
+/// Record of a vCPU that stopped because of an error (D-9).
+#[derive(Debug)]
+pub struct AbnormalExit {
+    /// ID of the vCPU.
+    pub vcpu: u32,
+    /// Why it stopped.
+    pub reason: ExitReason,
+    /// Registers when it stopped, or why they could not be read.
+    pub registers: Result<Registers, VmError>,
+}
+
+impl fmt::Display for AbnormalExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "vCPU {} stopped: {}", self.vcpu, self.reason)?;
+        match &self.registers {
+            Ok(registers) => write!(f, "{registers}"),
+            Err(e) => write!(f, "  registers are unavailable: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for AbnormalExit {}
+
+/// Result of one `KVM_RUN`.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// Go on with the next `KVM_RUN`.
+    Continue,
+    /// `KVM_RUN` returned `EINTR`. Pending accesses were completed before that.
+    Interrupted,
+    Halted,
+    Abnormal(ExitReason),
+}
+
+impl Step {
+    fn from_error(error: kvm_ioctls::Error) -> Self {
+        match error.errno() {
+            libc::EINTR => Self::Interrupted,
+            // Returned when an AP that waits for INIT/SIPI wakes up.
+            libc::EAGAIN => Self::Continue,
+            _ => Self::Abnormal(ExitReason::RunFailed(error)),
+        }
+    }
+}
+
+/// One virtual CPU.
+#[derive(Debug)]
+pub struct Vcpu {
+    id: u32,
+    // Dropped before `_vm`, so guest RAM outlives the vCPU.
+    fd: VcpuFd,
+    _vm: VmKeepAlive,
+}
+
+impl Vcpu {
+    pub(crate) fn new(id: u32, fd: VcpuFd, vm: VmKeepAlive) -> Self {
+        Self { id, fd, _vm: vm }
+    }
+
+    /// Reads the registers.
+    pub fn registers(&self) -> Result<Registers, VmError> {
+        Ok(Registers {
+            general: self
+                .fd
+                .get_regs()
+                .map_err(kvm_error("read the general registers"))?,
+            special: self
+                .fd
+                .get_sregs()
+                .map_err(kvm_error("read the special registers"))?,
+        })
+    }
+
+    /// Writes the registers.
+    pub fn set_registers(&mut self, registers: &Registers) -> Result<(), VmError> {
+        self.fd
+            .set_sregs(&registers.special)
+            .map_err(kvm_error("write the special registers"))?;
+        self.fd
+            .set_regs(&registers.general)
+            .map_err(kvm_error("write the general registers"))
+    }
+
+    /// Runs the guest until it halts, `stop` becomes true, or an error occurs.
+    ///
+    /// `stop` is checked before each `KVM_RUN`. To interrupt a guest that does not
+    /// exit by itself, set `stop` and then send this thread a signal that has a
+    /// handler. A signal that arrives between the check and `KVM_RUN` is lost, so
+    /// the sender must repeat it until this function returns. Backlog item #14
+    /// closes this gap by letting the sender set `immediate_exit` (S-V4).
+    ///
+    /// Signals without a stop request do not disturb the guest.
+    pub fn run(&mut self, bus: &dyn Bus, stop: &AtomicBool) -> Result<Stop, Box<AbnormalExit>> {
+        loop {
+            // Clear the flag first. The other order could erase a request that
+            // arrives after the check (S-V4).
+            self.fd.set_kvm_immediate_exit(0);
+            if stop.load(Ordering::Acquire) {
+                return self.complete_pending_access(bus);
+            }
+            match self.step(bus) {
+                Step::Continue | Step::Interrupted => {}
+                Step::Halted => return Ok(Stop::Halted),
+                Step::Abnormal(reason) => return Err(self.abnormal_exit(reason)),
+            }
+        }
+    }
+
+    /// Completes a pending PIO, MMIO or MSR access without running more guest code.
+    ///
+    /// KVM finishes such an access only in the next `KVM_RUN`, and one instruction
+    /// can need several of them, so repeat until `EINTR` (S-V3).
+    fn complete_pending_access(&mut self, bus: &dyn Bus) -> Result<Stop, Box<AbnormalExit>> {
+        loop {
+            self.fd.set_kvm_immediate_exit(1);
+            match self.step(bus) {
+                Step::Continue => {}
+                Step::Interrupted => return Ok(Stop::Requested),
+                Step::Halted => return Ok(Stop::Halted),
+                Step::Abnormal(reason) => return Err(self.abnormal_exit(reason)),
+            }
+        }
+    }
+
+    /// Calls `KVM_RUN` once and handles the exit.
+    fn step(&mut self, bus: &dyn Bus) -> Step {
+        let exit = match self.fd.run() {
+            Ok(exit) => exit,
+            Err(e) => return Step::from_error(e),
+        };
+        match exit {
+            VcpuExit::IoIn(port, data) => {
+                let data: *mut [u8] = data;
+                let size = self.port_access_size();
+                // SAFETY: `data` is inside the mapping of `kvm_run`, which lives as
+                // long as `self.fd`. The borrow in `port_access_size` has ended and
+                // KVM does not touch the buffer until the next `KVM_RUN`.
+                let data = unsafe { &mut *data };
+                // Never show the guest what earlier accesses left in the buffer (S-V5).
+                data.fill(0xff);
+                for item in data.chunks_mut(size) {
+                    bus.port_read(port, item);
+                }
+                Step::Continue
+            }
+            VcpuExit::IoOut(port, data) => {
+                let data: *const [u8] = data;
+                let size = self.port_access_size();
+                // SAFETY: as for `IoIn`.
+                let data = unsafe { &*data };
+                for item in data.chunks(size) {
+                    bus.port_write(port, item);
+                }
+                Step::Continue
+            }
+            VcpuExit::MmioRead(address, data) => {
+                data.fill(0xff);
+                bus.mmio_read(address, data);
+                Step::Continue
+            }
+            VcpuExit::MmioWrite(address, data) => {
+                bus.mmio_write(address, data);
+                Step::Continue
+            }
+            VcpuExit::Hlt => Step::Halted,
+            VcpuExit::Shutdown => Step::Abnormal(ExitReason::TripleFault),
+            VcpuExit::FailEntry(hardware_reason, cpu) => Step::Abnormal(ExitReason::EntryFailure {
+                hardware_reason,
+                cpu,
+            }),
+            VcpuExit::InternalError => Step::Abnormal(self.internal_error()),
+            other => {
+                let detail = format!("{other:?}");
+                let number = self.fd.get_kvm_run().exit_reason;
+                Step::Abnormal(ExitReason::Unexpected { number, detail })
+            }
+        }
+    }
+
+    /// Size of one element of the current port access.
+    ///
+    /// String instructions transfer several elements in one exit, and `VcpuExit`
+    /// gives only the total length.
+    fn port_access_size(&mut self) -> usize {
+        let run = self.fd.get_kvm_run();
+        // SAFETY: called only for `KVM_EXIT_IO`, for which KVM fills `io`. Its
+        // fields are integers, so any content is valid.
+        let io = unsafe { run.__bindgen_anon_1.io };
+        usize::from(io.size).max(1)
+    }
+
+    /// Details of `KVM_EXIT_INTERNAL_ERROR`.
+    fn internal_error(&mut self) -> ExitReason {
+        let run = self.fd.get_kvm_run();
+        // SAFETY: called only for `KVM_EXIT_INTERNAL_ERROR`, for which KVM fills
+        // `internal`. Its fields are integers, so any content is valid.
+        let internal = unsafe { run.__bindgen_anon_1.internal };
+        let len = internal.data.len().min(internal.ndata as usize);
+        ExitReason::InternalError {
+            suberror: internal.suberror,
+            data: internal.data[..len].to_vec(),
+        }
+    }
+
+    fn abnormal_exit(&self, reason: ExitReason) -> Box<AbnormalExit> {
+        Box::new(AbnormalExit {
+            vcpu: self.id,
+            reason,
+            registers: self.registers(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interruption_and_ap_wakeup_are_not_errors() {
+        let step = |errno| Step::from_error(kvm_ioctls::Error::new(errno));
+        assert_eq!(step(libc::EINTR), Step::Interrupted);
+        assert_eq!(step(libc::EAGAIN), Step::Continue);
+        assert_eq!(
+            step(libc::EFAULT),
+            Step::Abnormal(ExitReason::RunFailed(kvm_ioctls::Error::new(libc::EFAULT)))
+        );
+    }
+
+    #[test]
+    fn record_without_registers_still_names_the_reason() {
+        let record = AbnormalExit {
+            vcpu: 2,
+            reason: ExitReason::Unexpected {
+                number: 99,
+                detail: "Unsupported(99)".to_owned(),
+            },
+            registers: Err(VmError::Kvm {
+                operation: "read the general registers",
+                source: kvm_ioctls::Error::new(libc::EIO),
+            }),
+        };
+        let text = record.to_string();
+        assert!(text.contains("vCPU 2 stopped: unexpected KVM exit 99"));
+        assert!(text.contains("registers are unavailable"));
+    }
+}

@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>TiVisor 実装計画</title>
+<style>
+/* 段階の色は、チタンの陽極酸化で膜厚が増すにつれて出る色の順（青銅、紫、青、金、緑） */
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#ffffff, #1b1f22);
+  --metal: light-dark(#e6eaec, #2a3034);
+  --ink: light-dark(#1f272b, #e4e9eb);
+  --sub: light-dark(#4e5b62, #a9b5bb);
+  --edge: light-dark(#a7b2b8, #56636a);
+  --s1: light-dark(#8a5722, #d9a066);
+  --s2: light-dark(#6a4a9c, #b79be6);
+  --s3: light-dark(#1d63a8, #7db4ec);
+  --s4: light-dark(#806500, #d8bb4a);
+  --s5: light-dark(#17756a, #63c7b8);
+  font-family: "Hiragino Sans", "Noto Sans JP", "Noto Sans CJK JP", "Yu Gothic UI", "Meiryo", sans-serif;
+  line-height: 1.8;
+  line-break: strict;
+  overflow-wrap: anywhere;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); }
+main { max-inline-size: 68rem; margin-inline: auto; padding: 2.5rem 1.25rem 5rem; }
+h1, h2, h3 { line-height: 1.4; text-wrap: balance; word-break: auto-phrase; }
+h1 { font-size: 2.25rem; margin: 0 0 1rem; }
+h2 { font-size: 1.5rem; margin: 4rem 0 .75rem; }
+h3 { font-size: 1.05rem; margin: 0; }
+p { max-inline-size: 38em; text-wrap: pretty; margin: 0 0 1rem; }
+a { color: var(--s3); }
+code { font-family: ui-monospace, "Noto Sans Mono CJK JP", monospace; font-size: .92em; }
+:focus-visible { outline: 3px solid var(--s3); outline-offset: 3px; }
+
+[data-s="1"] { --c: var(--s1); }
+[data-s="2"] { --c: var(--s2); }
+[data-s="3"] { --c: var(--s3); }
+[data-s="4"] { --c: var(--s4); }
+[data-s="5"] { --c: var(--s5); }
+
+/* 構成図 */
+.picker { border: 0; padding: 0; margin: 1.5rem 0 1rem; display: flex; flex-wrap: wrap; gap: .25rem;
+  & legend { padding: 0; margin-block-end: .5rem; }
+  & label { flex: 1 1 9rem; padding: .5rem .75rem; border-block-end: 6px solid var(--c); background: var(--metal); cursor: pointer; line-height: 1.5;
+    &:has(:checked) { background: var(--c); color: var(--paper); font-weight: 700; }
+    &:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 2px; }
+  }
+  & input { margin: 0 .4rem 0 0; accent-color: var(--ink); }
+}
+.host { background: var(--metal); padding: 1rem; display: grid; gap: 1rem; }
+.zone { background: var(--paper); padding: 1rem;
+  & > p { font-size: .9rem; color: var(--sub); margin: 0 0 .75rem; line-height: 1.6; }
+}
+.vm { display: grid; gap: 1rem; grid-template-columns: 2.4fr 1fr; }
+.side { display: grid; gap: 1rem; align-content: start; }
+.parts { list-style: none; margin: 0; padding: 0; display: grid; gap: .5rem; grid-template-columns: repeat(auto-fill, minmax(12.5rem, 1fr)); }
+.parts li { border: 1.5px dashed var(--edge); padding: .5rem .7rem; font-size: .86rem; line-height: 1.55; color: var(--sub); display: flex; flex-direction: column;
+  & b { display: block; font-size: .95rem; color: var(--ink); }
+  & i { font-style: normal; order: 1; margin-block-start: auto; }
+}
+.diagram:has(#p1:checked) .parts [data-s="1"],
+.diagram:has(#p2:checked) .parts :is([data-s="1"], [data-s="2"]),
+.diagram:has(#p3:checked) .parts :is([data-s="1"], [data-s="2"], [data-s="3"]),
+.diagram:has(#p4:checked) .parts :is([data-s="1"], [data-s="2"], [data-s="3"], [data-s="4"]),
+.diagram:has(#p5:checked) .parts [data-s]:not([data-s="0"]) {
+  border: 1.5px solid var(--c); background: color-mix(in oklab, var(--c) 14%, var(--paper)); color: var(--ink);
+  & i { color: var(--c); font-weight: 700; }
+}
+.note { font-size: .9rem; color: var(--sub); margin-block-start: .75rem; }
+
+/* 段階 */
+.stages { list-style: none; padding: 0; margin: 1.5rem 0 0;
+  & > li { display: grid; grid-template-columns: 7rem 1fr 1fr; gap: .25rem 1.5rem; padding-block: 1.1rem; border-block-start: 1px solid var(--edge); }
+  & strong { color: var(--c, var(--ink)); font-size: 1.05rem; }
+  & p { margin: 0; }
+  & small { display: block; font-size: .85rem; color: var(--sub); }
+}
+
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; inline-size: 100%; min-inline-size: 38rem; font-size: .94rem; line-height: 1.65; }
+th, td { text-align: start; vertical-align: top; padding: .6rem 1rem .6rem 0; border-block-end: 1px solid var(--edge); }
+thead th { color: var(--sub); font-weight: 400; }
+td:first-child { white-space: nowrap; }
+
+@media (width <= 48rem) {
+  h1 { font-size: 1.75rem; }
+  .vm, .stages > li { grid-template-columns: 1fr; }
+  .picker label { flex-basis: 100%; }
+}
+</style>
+</head>
+<body>
+<main>
+<h1>TiVisor 実装計画</h1>
+<p>TiVisorは、x86のサーバーで仮想マシンを動かすためのVMMです。LinuxのKVMの上に、Rustで新しく作ります。目標は、Windows 11と既存のサーバー用イメージを、小さく隔離されたプロセスで安全に動かすことです。</p>
+<p>2026年12月24日の時点で、vCPU 1個で小さなゲストコードを実行できるところまで実装しました（#9、#10）。Linuxはまだ起動できません。設計の裏付けとしては、既存のQEMUを使った試作で「SMMなしでもLinuxのSecure Bootが有効になる」ことだけを実機で確認しました。このページの設計は、決定済みと書いたものを除き提案です。</p>
+
+<h2>全体の構成と、できあがる順番</h2>
+<p>段階を選ぶと、その段階が終わった時点で動く部品に色が付きます。点線の部品はまだありません。</p>
+
+<div class="diagram">
+<fieldset class="picker">
+<legend>表示する段階</legend>
+<label data-s="1"><input type="radio" name="p" id="p1">1 Linux起動</label>
+<label data-s="2"><input type="radio" name="p" id="p2">2 保存と復元</label>
+<label data-s="3"><input type="radio" name="p" id="p3">3 Windows</label>
+<label data-s="4"><input type="radio" name="p" id="p4">4 移行</label>
+<label data-s="5"><input type="radio" name="p" id="p5" checked>5 BIOS互換</label>
+</fieldset>
+
+<div class="host">
+  <section class="zone">
+    <h3>管理デーモン <code>tivisord</code></h3>
+    <p>ホストに1つ。止まってもVMは動き続けます。</p>
+    <ul class="parts">
+      <li data-s="0"><i>時期未定</i><b>VMの管理</b>一覧、設定、起動、権限の確認</li>
+      <li data-s="0"><i>時期未定</i><b>資源の受け渡し</b>ディスク、NIC、GPUを開いてVMMに渡す</li>
+      <li data-s="2"><i>段階2</i><b>実行権と世代の記録</b>同じVMが2か所で動くのを防ぐ。1台用の実装</li>
+    </ul>
+  </section>
+
+  <div class="vm">
+    <section class="zone">
+      <h3>VMM <code>tivisor</code></h3>
+      <p>VMごとに1プロセス。ファイルを自分で開かず、渡された記述子だけを使います。</p>
+      <ul class="parts">
+        <li data-s="1"><i>段階1</i><b>制御スレッド</b>VMの状態と構成の変更を1つずつ処理</li>
+        <li data-s="1"><i>段階1</i><b>vCPUスレッド</b>ゲストの実行と、確実な停止</li>
+        <li data-s="1"><i>段階1</i><b>アドレスマップ</b>RAMと装置の配置</li>
+        <li data-s="1"><i>段階1</i><b>割り込み管理</b>IOAPICと経路。LAPICはKVMに任せる</li>
+        <li data-s="1"><i>段階1</i><b>直接起動とシリアル</b>Linuxカーネルを読み込み、文字を出す</li>
+        <li data-s="1"><i>段階1</i><b>ACPIと電源操作</b>電源ボタン、電源断、リセット</li>
+        <li data-s="2"><i>段階2</i><b>時計管理</b>停止した時間を全部の時計に同じだけ反映</li>
+        <li data-s="2"><i>段階2</i><b>保存と復元</b>順序を間違えると組めない型にする</li>
+        <li data-s="3"><i>段階3</i><b>PCI ExpressとMSI-X</b>すべての装置の土台</li>
+        <li data-s="3"><i>段階3</i><b>ディスクとNIC</b>virtioが中心。詳細は解析の後に決定</li>
+        <li data-s="3"><i>段階3</i><b>画面と入力</b>Windowsの導入と復旧に使う</li>
+        <li data-s="3"><i>段階3</i><b>Hyper-V機能</b>Windows向けの時刻と割り込み</li>
+        <li data-s="4"><i>段階4</i><b>ライブマイグレーション</b>別のホストへ止めずに移す</li>
+        <li data-s="4"><i>段階4</i><b>CPUモデル</b>ホスト間でCPUの見え方をそろえる</li>
+        <li data-s="4"><i>段階4</i><b>入れ子仮想化</b>WSL2やHyper-Vで使う。VMごとに有効化</li>
+        <li data-s="5"><i>段階5</i><b>PIC、PIT、RTC割り込み</b>BIOS用のVMだけに付ける</li>
+        <li data-s="0"><i>時期未定</i><b>GPUの直接割り当て</b>1枚を1台のVMに渡す</li>
+      </ul>
+    </section>
+    <div class="side">
+      <section class="zone">
+        <h3>UEFI変数の処理</h3>
+        <p>VMごとの別プロセス。ゲストのメモリには触れません。</p>
+        <ul class="parts"><li data-s="3"><i>段階3</i><b>署名の検査と保存</b>Secure Bootの鍵を守る</li></ul>
+      </section>
+      <section class="zone">
+        <h3>TPM 2.0</h3>
+        <p>VMごとの別プロセス。</p>
+        <ul class="parts"><li data-s="3"><i>段階3</i><b>TPM本体と状態の保存</b>swtpmを使うか自作するかは未決定</li></ul>
+      </section>
+      <section class="zone">
+        <h3>ファームウェア</h3>
+        <p>ゲストの中で動きます。上流のソースを改造せずに使います。</p>
+        <ul class="parts">
+          <li data-s="3"><i>段階3</i><b>OVMF（UEFI）</b>SMMなしでビルド</li>
+          <li data-s="5"><i>段階5</i><b>SeaBIOS</b>既存のBIOS用イメージ向け</li>
+        </ul>
+      </section>
+    </div>
+  </div>
+  <section class="zone"><h3>LinuxカーネルのKVM</h3><p style="margin:0">Linux 6.12以上。CPUの仮想化機能を使ってゲストの命令を実行します。TiVisorは作りません。</p></section>
+</div>
+<p class="note">PCI Express、ディスクとNIC、画面を段階3に置いたのは、Windowsの導入に必要なためです。設計案の段階表には明記がなく、このページでの提案です。</p>
+</div>
+
+<h2>段階ごとの内容と完了条件</h2>
+<ol class="stages">
+<li><strong>段階0</strong><p>既存のソフトを使い、設計の前提を確かめる。<small>一部完了。Linux 6.12、AMD機、Windowsでの確認は残っています。</small></p><p>TPMの方式と、実行権の記録の形式が決まる。</p></li>
+<li data-s="1"><strong>段階1</strong><p>Linuxカーネルを直接起動する。vCPU、メモリ、割り込み、シリアルを作る。</p><p>1 vCPUと複数vCPUのLinuxが起動する。電源ボタンの割り込みが繰り返し届く。</p></li>
+<li data-s="2"><strong>段階2</strong><p>VMの停止、保存、復元と、時計の扱いを作る。</p><p>割り込みを出し続けて保存と復元を繰り返しても、時刻の逆行、I/Oの欠落、割り込みの停止がない。</p></li>
+<li data-s="3"><strong>段階3</strong><p>UEFI、Secure Boot、TPM 2.0、ディスク、ネットワークを作る。<small>装置の解析（第3回）が終わらないと始められません。</small></p><p>Windows 11を含むUEFI用の対象OSが起動し、再起動できる。</p></li>
+<li data-s="4"><strong>段階4</strong><p>ライブマイグレーション、CPUモデル、入れ子仮想化を作る。</p><p>負荷をかけて移行しても、メモリの内容が一致する。VMの中でVMを動かしたまま保存と復元ができる。</p></li>
+<li data-s="5"><strong>段階5</strong><p>BIOS用の既存イメージに対応する。</p><p>対象のLinuxとWindows Serverで、時刻のずれが許容値に収まる。<small>許容値はテスト計画で決めます。</small></p></li>
+</ol>
+
+<h2>最初に作るもの（段階1の作業）</h2>
+<p>1行ずつ実装し、テストが通ったものだけをmainにマージします。#14と#15は並行して進められます。</p>
+<div class="scroll"><table>
+<thead><tr><th>番号</th><th>作業</th><th>できたと判断する条件</th><th>先に必要</th></tr></thead>
+<tbody>
+<tr><td>#9</td><td>Rustのプロジェクトと、KVMの機能確認</td><td>不足する機能があれば、一覧を示して起動を拒否する</td><td>なし</td></tr>
+<tr><td>#10</td><td>vCPU 1個の実行ループ</td><td>小さなゲストコードが文字を出し、正常に終わる</td><td>#9</td></tr>
+<tr><td>#11</td><td>ゲストメモリとアドレスマップ</td><td>3 GiBの境界をまたいで読み書きでき、重なる配置を拒否する</td><td>#10</td></tr>
+<tr><td>#12</td><td>Linuxの直接起動とシリアル出力</td><td>Linux上のプログラムが、決めた文字列を出す</td><td>#11</td></tr>
+<tr><td>#13</td><td>IOAPICと割り込み経路</td><td>レベル割り込みが、処理の後に再び届く</td><td>#12</td></tr>
+<tr><td>#14</td><td>複数vCPUの起動と停止</td><td>停止と再開を繰り返しても、要求の取りこぼしがない</td><td>#13</td></tr>
+<tr><td>#15</td><td>ACPIの表と電源操作</td><td>電源ボタンが2回続けて届き、ゲストから電源を切れる</td><td>#13</td></tr>
+<tr><td>#16</td><td>VMの作り直しによるリセット</td><td>再起動を繰り返しても、メモリと記述子が増え続けない</td><td>#14、#15</td></tr>
+</tbody></table></div>
+
+<h2>VMの種類</h2>
+<p>1つの設定で全部に対応せず、用途ごとに3種類の機種を定義します。古い装置がUEFI用のVMに入り込まず、片方の修正がもう片方の既存VMに影響しません。</p>
+<div class="scroll"><table>
+<thead><tr><th>種類</th><th>動かすもの</th><th>特徴</th><th>使える段階</th></tr></thead>
+<tbody>
+<tr><td>直接起動用</td><td>Linux（開発、軽量なVM）</td><td>ファームウェアなし。Secure BootとTPMは使えない</td><td>1</td></tr>
+<tr><td>UEFI用</td><td>Windows 11、現行のLinuxとWindows Server</td><td>Secure BootとTPM 2.0に対応</td><td>3</td></tr>
+<tr><td>BIOS用</td><td>ACPIに対応した既存のLinuxとWindows Serverのイメージ</td><td>PICとPITを追加。大きなBARを持つGPUは割り当てられない</td><td>5</td></tr>
+</tbody></table></div>
+
+<h2>設計の要点</h2>
+<div class="scroll"><table>
+<thead><tr><th>方針</th><th>具体的な作り方</th><th>根拠</th></tr></thead>
+<tbody>
+<tr><td>影響範囲を限る</td><td>ゲストが作った署名データやTPMコマンドの解析を、VMMの外の権限の小さいプロセスで行う</td><td>D-15、D-19</td></tr>
+<tr><td>停止を避ける</td><td>装置の処理はVMの構成を直接変えず、変更の要求を返す。変更は制御スレッドだけが行う</td><td>D-5</td></tr>
+<tr><td>順序を守らせる</td><td>復元を「準備」「確定」「実行」に分け、前の結果がないと次を呼べない型にする</td><td>D-6</td></tr>
+<tr><td>安全側で止める</td><td>TPMや変数の処理が故障したら、そのVMをリセットするまで故障のままにする</td><td>D-21</td></tr>
+</tbody></table></div>
+<p class="note">D-で始まる番号は、<a href="../spec/01-vm-execution/03-design.md">VMの起動と実行の設計案</a>と<a href="../spec/03-firmware-boot/03-design.md">ファームウェアの設計案</a>にある設計判断の番号です。</p>
+
+<h2>まだ決まっていないこと</h2>
+<div class="scroll"><table>
+<thead><tr><th>内容</th><th>影響</th><th>決め方</th></tr></thead>
+<tbody>
+<tr><td>装置の仕様</td><td>ディスク、NIC、画面の設計がなく、段階3の作業を分けられない</td><td>第3回と第4回の解析を、段階1と並行して進める</td></tr>
+<tr><td>管理デーモンとGPUの時期</td><td>必須と決定済みだが、どの段階で作るかが決まっていない</td><td>段階1の後に計画を見直す。GPUの検証には、GPUを載せた機材が必要</td></tr>
+<tr><td>Windowsでの動作</td><td>Secure Boot、TPM、BIOS用の設計が変わる可能性がある</td><td>評価版を入手し、段階3より前に試作で確かめる</td></tr>
+<tr><td>古いOSの時刻</td><td>割り込みの方式（D-1）を変える可能性がある。段階5の最大の技術リスク</td><td>段階0の試作で、IntelとAMDの両方を測る。AMD機は未定</td></tr>
+<tr><td>TPMの本体</td><td>swtpmを使うか、libtpmsを使う小さなプロセスを自作するか</td><td>停電と同期時間のテスト結果で決める</td></tr>
+</tbody></table></div>
+
+<h2>作らないもの、後に回すもの</h2>
+<div class="scroll"><table>
+<thead><tr><th>区分</th><th>内容</th></tr></thead>
+<tbody>
+<tr><td>作らない</td><td>ACPIのない古いOSとDOSへの対応、仮想SMM、GPUによる描画、音声、USBの転送。ディスクのスナップショットとバックアップの本体はストレージ側で行う</td></tr>
+<tr><td>後に回す</td><td>libvirt互換、1枚のGPUの分割、GPU付きVMのライブマイグレーション、機密VM（SEV-SNP、TDX）、VMMの無停止更新</td></tr>
+</tbody></table></div>
+</main>
+</body>
+</html>
