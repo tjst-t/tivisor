@@ -12,7 +12,7 @@ use tivisor::bus::{Bus, ConfigChange, Device, DeviceBus};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Identity};
 use tivisor::control::Control;
 use tivisor::host::Host;
-use tivisor::interrupts::IrqLine;
+use tivisor::interrupts::{IoapicStateError, IrqLine};
 use tivisor::msix::{Msix, MsixPlace};
 use tivisor::range_map::AddressRange;
 use tivisor::serial::{self, Serial};
@@ -408,6 +408,83 @@ fn level_continues_after_the_vector_changed_before_the_eoi() {
         assert!(vectors.recv_timeout(WATCH).is_err());
         assert!(!registers.remote_irr(PIN), "the last EOI arrived too");
     });
+}
+
+/// The state moves to a new IOAPIC while the handler runs, each time after it has changed the
+/// vector. KVM reports the EOI only if the route is that of the old vector.
+#[test]
+fn level_continues_when_the_ioapic_is_restored_before_the_eoi() {
+    const COUNT: u8 = 200;
+    let vm = &vm();
+    let empty = vm.interrupts().state();
+    let source = Source::new(vm, PIN);
+    let registers = Registers::new(vm);
+    registers.set_entry(PIN, LEVEL | u64::from(VECTOR));
+    let (mut report, vectors) = reporting(&source);
+    let from_handler = Registers::new(vm);
+    let interrupts = vm.interrupts().clone();
+    let on_interrupt = move |vector: u8| {
+        from_handler.set_entry(PIN, LEVEL | u64::from(VECTOR + (vector - VECTOR + 1) % 100));
+        let state = interrupts.state();
+        assert!(state.pins[usize::from(PIN)].remote_irr);
+        interrupts.restore(&empty).unwrap();
+        assert!(!from_handler.remote_irr(PIN));
+        interrupts.restore(&state).unwrap();
+        assert_eq!(interrupts.state(), state);
+        report(vector);
+    };
+    run(vm, &[enable_lapic(), wait()], on_interrupt, move || {
+        source.request(COUNT.into());
+        for i in 0..COUNT {
+            assert_eq!(vectors.recv_timeout(TIMEOUT), Ok(VECTOR + i % 100));
+        }
+        assert!(vectors.recv_timeout(WATCH).is_err());
+        assert!(!registers.remote_irr(PIN), "the last EOI arrived too");
+    });
+}
+
+#[test]
+fn a_restored_ioapic_repeats_no_edge() {
+    let vm = &vm();
+    let empty = vm.interrupts().state();
+    let mut line = vm.interrupts().line(PIN).unwrap();
+    Registers::new(vm).set_entry(PIN, VECTOR.into());
+    let (sender, vectors) = mpsc::channel();
+    let on_interrupt = move |vector| {
+        let _ = sender.send(vector);
+    };
+    let code = [enable_lapic(), set_flag(), wait()];
+    run(vm, &code, on_interrupt, move || {
+        let interrupts = vm.interrupts();
+        wait_for_flag(vm);
+        for _ in 0..1_000 {
+            // Once while the line is active, and once while it is not.
+            for active in [true, false] {
+                line.set(active);
+                if active {
+                    assert_eq!(vectors.recv_timeout(TIMEOUT), Ok(VECTOR));
+                }
+                let state = interrupts.state();
+                interrupts.restore(&empty).unwrap();
+                interrupts.restore(&state).unwrap();
+            }
+        }
+        assert!(vectors.recv_timeout(WATCH).is_err());
+    });
+}
+
+#[test]
+fn a_refused_state_changes_nothing() {
+    let vm = &vm();
+    let registers = Registers::new(vm);
+    registers.set_entry(PIN, LEVEL | u64::from(VECTOR));
+    let before = vm.interrupts().state();
+    let mut state = before.clone();
+    state.pins[usize::from(PIN)].entry = 0;
+    state.pins[23].remote_irr = true;
+    let result = vm.interrupts().restore(&state);
+    assert_eq!(result, Err(IoapicStateError::RemoteIrr(23)));
+    assert_eq!(vm.interrupts().state(), before);
 }
 
 // Masks and unmasks pin 5 all the time.

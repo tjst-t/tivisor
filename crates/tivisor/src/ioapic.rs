@@ -7,6 +7,7 @@
 //! The polarity of a pin has no effect: devices say whether they request an interrupt,
 //! not which voltage that is.
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 /// Number of interrupt inputs.
@@ -35,6 +36,8 @@ const MASKED: u64 = 1 << 16;
 /// Delivery Status and Remote IRR are read-only, and the other bits do not exist.
 const WRITABLE: u64 = 0xff00_0000_0001_afff;
 
+/// The bit in the address of a message that makes its destination a logical one.
+const MSI_LOGICAL: u64 = 1 << 2;
 /// The bit in the data of a message that makes it level-triggered.
 const MSI_LEVEL: u32 = 1 << 15;
 
@@ -49,8 +52,10 @@ const DELAY: Duration = Duration::from_millis(10);
 
 /// An interrupt message as KVM expects it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Msi {
+pub struct Msi {
+    /// The address, which contains the destination.
     pub address: u64,
+    /// The data, which contain the vector.
     pub data: u32,
 }
 
@@ -58,7 +63,7 @@ impl Msi {
     /// Whether this is an interrupt that a device may send. The guest can program any
     /// address and data, and KVM checks neither the upper part of the address nor
     /// whether TiVisor supports the delivery mode.
-    pub fn is_interrupt(self) -> bool {
+    pub(crate) fn is_interrupt(self) -> bool {
         const ADDRESSES: std::ops::RangeInclusive<u64> = 0xfee0_0000..=0xfeef_ffff;
         let valid_mode = match self.data >> 8 & 0b111 {
             // Fixed and lowest priority.
@@ -72,8 +77,22 @@ impl Msi {
     }
 
     /// Whether the interrupt is level-triggered, which only the IOAPIC supports.
-    pub fn is_level(self) -> bool {
+    pub(crate) fn is_level(self) -> bool {
         self.data & MSI_LEVEL != 0
+    }
+
+    pub(crate) fn vector(self) -> u8 {
+        self.data as u8
+    }
+
+    /// Whether there is an entry of the IOAPIC that results in this message.
+    fn is_from_ioapic(self) -> bool {
+        let mut pin = Pin::new();
+        pin.entry = (self.address >> 12 & 0xff) << 56 | u64::from(self.data) & (0x7ff | LEVEL);
+        if self.address & MSI_LOGICAL != 0 {
+            pin.entry |= LOGICAL_DESTINATION;
+        }
+        pin.message() == Some(self)
     }
 }
 
@@ -84,6 +103,101 @@ pub(crate) trait MsiSink {
     ///
     /// Returns whether at least one vCPU accepted the message.
     fn send(&mut self, gsi: u32, msi: Msi) -> bool;
+
+    /// The route of `gsi`, which is the last message that was sent.
+    fn route(&self, gsi: u32) -> Option<Msi>;
+}
+
+/// One interrupt input in an [`IoapicState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinState {
+    /// The redirection entry, without the read-only bits Remote IRR and Delivery Status.
+    pub entry: u64,
+    /// Whether the EOI of the last message is missing (Remote IRR).
+    pub remote_irr: bool,
+    /// The last message, if there was one. It is the route in KVM.
+    ///
+    /// The guest can change the entry before the EOI. The EOI then still has the vector of this
+    /// message, and KVM reports it only for this route (S-I3).
+    pub route: Option<Msi>,
+}
+
+/// The state of the IOAPIC, for saving and restoring a VM (S-L1, S-L2).
+///
+/// These parts of the IOAPIC are not in the state:
+///
+/// - Which devices request an interrupt. The devices know it, and set their lines again.
+/// - The waiting times before an interrupt is sent again. It is sent at once after a restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IoapicState {
+    /// The register that the guest has selected.
+    pub selected: u8,
+    /// The ID, which has 4 bits.
+    pub id: u8,
+    /// The interrupt inputs.
+    pub pins: [PinState; PINS],
+}
+
+/// Why an [`IoapicState`] cannot be restored. The number is that of the interrupt input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoapicStateError {
+    /// The ID has more than 4 bits.
+    Id(u8),
+    /// The entry has bits that the guest cannot write.
+    Entry(usize),
+    /// The route is not a message that the IOAPIC can send.
+    Route(usize),
+    /// Remote IRR is set, but the entry or the route is not level-triggered.
+    RemoteIrr(usize),
+    /// KVM refused the routes.
+    Kvm(kvm_ioctls::Error),
+}
+
+impl fmt::Display for IoapicStateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Id(id) => write!(f, "the IOAPIC cannot have the ID {id:#x}"),
+            Self::Entry(pin) => write!(f, "the entry of IOAPIC input {pin} has unknown bits"),
+            Self::Route(pin) => write!(f, "the route of IOAPIC input {pin} is not an interrupt"),
+            Self::RemoteIrr(pin) => write!(
+                f,
+                "IOAPIC input {pin} waits for an EOI, but is not level-triggered"
+            ),
+            Self::Kvm(source) => write!(f, "cannot set the interrupt routes: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for IoapicStateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Kvm(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl IoapicState {
+    /// Fails if no guest can bring the IOAPIC into this state.
+    pub(crate) fn check(&self) -> Result<(), IoapicStateError> {
+        if self.id > (ID_MASK >> 24) as u8 {
+            return Err(IoapicStateError::Id(self.id));
+        }
+        for (index, state) in self.pins.iter().enumerate() {
+            if state.entry & !WRITABLE != 0 {
+                return Err(IoapicStateError::Entry(index));
+            }
+            if state.route.is_some_and(|msi| !msi.is_from_ioapic()) {
+                return Err(IoapicStateError::Route(index));
+            }
+            let mut pin = Pin::new();
+            pin.entry = state.entry;
+            if state.remote_irr && !(pin.level() && state.route.is_some_and(Msi::is_level)) {
+                return Err(IoapicStateError::RemoteIrr(index));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Why a level-triggered interrupt that could be sent is not sent yet.
@@ -161,7 +275,6 @@ impl Pin {
     /// The message for the current entry, if the entry is valid.
     fn message(&self) -> Option<Msi> {
         const MSI_BASE: u64 = 0xfee0_0000;
-        const MSI_LOGICAL: u64 = 1 << 2;
         const MSI_ASSERT: u32 = 1 << 14;
 
         let mut address = MSI_BASE | (self.entry >> 56) << 12;
@@ -192,6 +305,43 @@ impl Ioapic {
             selected: 0,
             id: u32::from(RESET_ID) << 24,
             pins: [Pin::new(); PINS],
+        }
+    }
+
+    /// The state to save. `sink` has the routes.
+    pub fn state(&self, sink: &impl MsiSink) -> IoapicState {
+        IoapicState {
+            selected: self.selected,
+            id: (self.id >> 24) as u8,
+            pins: std::array::from_fn(|index| {
+                let pin = &self.pins[index];
+                PinState {
+                    entry: pin.entry,
+                    remote_irr: pin.unfinished.is_some(),
+                    route: sink.route(index as u32),
+                }
+            }),
+        }
+    }
+
+    /// Replaces everything but the requests of the devices, which must already be there: a
+    /// request that begins later would be an edge. `state` must have passed its check, and
+    /// `sink` must already have its routes.
+    ///
+    /// Then sends the level-triggered interrupts that are due.
+    pub fn restore(&mut self, state: &IoapicState, now: Instant, sink: &mut impl MsiSink) {
+        self.selected = state.selected;
+        self.id = u32::from(state.id) << 24;
+        for (pin, state) in self.pins.iter_mut().zip(&state.pins) {
+            *pin = Pin {
+                entry: state.entry,
+                requests: pin.requests,
+                unfinished: state.route.filter(|_| state.remote_irr).map(Msi::vector),
+                ..Pin::new()
+            };
+        }
+        for index in 0..PINS {
+            self.update(index, now, sink);
         }
     }
 
@@ -344,22 +494,30 @@ impl Ioapic {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     const VECTOR: u64 = 0x31;
     const PIN: usize = 5;
 
-    /// Records messages. Vectors in `refused` find no vCPU.
+    /// Records messages. With `refuse`, they find no vCPU.
     #[derive(Default)]
     struct Sink {
         sent: Vec<(u32, Msi)>,
+        routes: BTreeMap<u32, Msi>,
         refuse: bool,
     }
 
     impl MsiSink for Sink {
         fn send(&mut self, gsi: u32, msi: Msi) -> bool {
             self.sent.push((gsi, msi));
+            self.routes.insert(gsi, msi);
             !self.refuse
+        }
+
+        fn route(&self, gsi: u32) -> Option<Msi> {
+            self.routes.get(&gsi).copied()
         }
     }
 
@@ -466,6 +624,68 @@ mod tests {
 
         fn remote_irr(&mut self) -> bool {
             self.entry(PIN) & REMOTE_IRR != 0
+        }
+
+        fn state(&self) -> IoapicState {
+            self.ioapic.state(&self.sink)
+        }
+
+        /// Moves the state to a new IOAPIC, whose devices request the same interrupts.
+        fn moved(&self) -> Self {
+            let state = self.state();
+            state.check().unwrap();
+            let mut new = Self::new();
+            new.now = self.now;
+            for (index, pin) in self.ioapic.pins.iter().enumerate() {
+                for _ in 0..pin.requests {
+                    new.ioapic.set_request(index, true, new.now, &mut new.sink);
+                }
+            }
+            assert_eq!(new.sent(), [], "all pins are still masked");
+            for (index, pin) in state.pins.iter().enumerate() {
+                if let Some(msi) = pin.route {
+                    new.sink.routes.insert(index as u32, msi);
+                }
+            }
+            new.ioapic.restore(&state, new.now, &mut new.sink);
+            new
+        }
+
+        /// Does one of the things that a guest, a device or the time can do. The numbers
+        /// select it. Only a few pins and vectors are in use, so that they meet.
+        fn random_operation(&mut self, operation: u64, details: u64) {
+            const PINS_IN_USE: usize = 4;
+            let part = |shift: u32, limit: u64| (details >> shift) % limit;
+            let pin = part(0, PINS_IN_USE as u64) as usize;
+            self.sink.refuse = operation >> 8 & 7 == 0;
+            match operation % 8 {
+                0 | 1 => {
+                    let mode = [0, 0, 0, 1, 2, 4][part(8, 6) as usize] << 8;
+                    let trigger = if part(16, 4) == 0 { 0 } else { LEVEL };
+                    let mask = if part(20, 4) == 0 { MASKED } else { 0 };
+                    let vector = VECTOR + part(24, 3);
+                    let destination = part(32, 1 << 9) << 55 & !LOGICAL_DESTINATION;
+                    self.set_entry(pin, destination | mode | trigger | mask | vector);
+                }
+                2 => self.set_register(details as u8 % 0x20, (details >> 32) as u32),
+                3 | 4 => {
+                    let requests = self.ioapic.pins[pin].requests;
+                    let on = requests == 0 || requests < 3 && part(8, 2) == 0;
+                    self.ioapic.set_request(pin, on, self.now, &mut self.sink);
+                }
+                5 | 6 => self.eoi(VECTOR + part(8, 3)),
+                _ => self.pass(Duration::from_millis(part(8, 8))),
+            }
+        }
+    }
+
+    fn random_numbers() -> impl FnMut() -> u64 {
+        let mut random = 0x9e37_79b9_7f4a_7c15u64;
+        move || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
         }
     }
 
@@ -756,13 +976,7 @@ mod tests {
     /// level-triggered pin is always sent, unfinished or waiting.
     #[test]
     fn random_operations_keep_the_rules() {
-        let mut random = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            random
-        };
+        let mut next = random_numbers();
         let mut m = Machine::new();
         let mut requested = [false; PINS];
         for _ in 0..1_000_000 {
@@ -798,5 +1012,237 @@ mod tests {
                 assert!(pin.level() || pin.unfinished.is_none());
             }
         }
+    }
+
+    /// The guest and the devices cannot tell a restored IOAPIC from the old one, once the
+    /// waiting times of the old one are over.
+    #[test]
+    fn a_restored_ioapic_goes_on_like_the_old_one() {
+        let mut next = random_numbers();
+        let [mut unfinished, mut waiting, mut changed] = [0; 3];
+        for case in 0..10_000 {
+            let mut old = Machine::new();
+            for _ in 0..next() % 100 {
+                old.random_operation(next(), next());
+            }
+            old.sink.sent.clear();
+            old.sink.refuse = false;
+            for pin in &old.ioapic.pins {
+                unfinished += u32::from(pin.unfinished.is_some());
+                waiting += u32::from(pin.wait.is_some());
+                changed += u32::from(pin.unfinished.is_some_and(|v| v != pin.vector()));
+            }
+
+            let mut new = old.moved();
+            for m in [&mut old, &mut new] {
+                m.pass(DELAY);
+                // The new one did not wait, so the order can differ.
+                m.sink.sent.sort_by_key(|(gsi, _)| *gsi);
+            }
+            for step in 0..100 {
+                assert_eq!(old.sink.sent, new.sink.sent, "case {case}, step {step}");
+                assert_eq!(old.state(), new.state(), "case {case}, step {step}");
+                let (operation, details) = (next(), next());
+                for m in [&mut old, &mut new] {
+                    m.sink.sent.clear();
+                    m.random_operation(operation, details);
+                }
+            }
+        }
+        println!("{unfinished} unfinished, {waiting} waiting, {changed} with another vector");
+        assert!(unfinished > 1000 && waiting > 1000 && changed > 1000);
+    }
+
+    #[test]
+    fn a_restored_ioapic_waits_for_the_eoi_of_the_old_vector() {
+        let mut old = Machine::with_entry(LEVEL | VECTOR);
+        old.request(true);
+        old.set_entry(PIN, LEVEL | 0x55);
+        let mut m = old.moved();
+        assert_eq!(m.sent(), []);
+        assert!(m.remote_irr());
+        // KVM reports the EOI only for the route with the old vector.
+        assert_eq!(m.state().pins[PIN].route, old.sink.route(PIN as u32));
+        m.eoi(0x55);
+        assert_eq!(m.sent(), []);
+        m.eoi(VECTOR);
+        assert_eq!(m.sent(), [0x55]);
+    }
+
+    #[test]
+    fn a_restore_ends_all_waits_and_causes_no_edge() {
+        // Nobody accepted the interrupt.
+        let mut old = Machine::with_entry(LEVEL | VECTOR);
+        old.sink.refuse = true;
+        old.request(true);
+        assert!(old.ioapic.next_deadline().is_some());
+        let mut m = old.moved();
+        assert_eq!((m.sent(), m.ioapic.next_deadline()), (vec![VECTOR], None));
+
+        // It was sent too often.
+        let mut old = Machine::with_entry(LEVEL | VECTOR);
+        old.request(true);
+        for _ in 0..MAX_REDELIVERIES {
+            old.eoi(VECTOR);
+        }
+        assert!(old.ioapic.next_deadline().is_some());
+        let mut m = old.moved();
+        assert_eq!((m.sent(), m.ioapic.next_deadline()), (vec![VECTOR], None));
+
+        // The request is there, but its edge was before.
+        let mut old = Machine::with_entry(VECTOR);
+        old.request(true);
+        let mut m = old.moved();
+        assert_eq!(m.sent(), []);
+        m.request(false);
+        m.request(true);
+        assert_eq!(m.sent(), [VECTOR]);
+    }
+
+    #[test]
+    fn impossible_states_are_refused() {
+        use IoapicStateError as E;
+        let level = Msi {
+            address: 0xfee0_0000,
+            data: 0xc031,
+        };
+        let edge = Msi {
+            data: 0x31,
+            ..level
+        };
+        let check = |change: &dyn Fn(&mut IoapicState)| {
+            let mut state = Machine::new().state();
+            state.pins[PIN] = PinState {
+                entry: LEVEL | VECTOR,
+                remote_irr: true,
+                route: Some(level),
+            };
+            change(&mut state);
+            state.check()
+        };
+        assert_eq!(check(&|_| {}), Ok(()));
+        // The registers that do not exist can be selected, and all IDs can be written.
+        assert_eq!(check(&|s| (s.selected, s.id) = (0xff, 0xf)), Ok(()));
+        assert_eq!(check(&|s| s.id = 0x10), Err(E::Id(0x10)));
+        for bit in (0..64).filter(|bit| WRITABLE >> bit & 1 == 0) {
+            let result = check(&|s| s.pins[PIN].entry |= 1 << bit);
+            assert_eq!(result, Err(E::Entry(PIN)), "{bit}");
+        }
+
+        let route = |msi| check(&|s| s.pins[PIN].route = Some(msi));
+        for bit in 0..64 {
+            // The destination and its kind.
+            let valid = (12..20).contains(&bit) || bit == 2;
+            let result = route(Msi {
+                address: level.address ^ 1 << bit,
+                ..level
+            });
+            let expected = if valid { Ok(()) } else { Err(E::Route(PIN)) };
+            assert_eq!(result, expected, "{bit}");
+        }
+        for data in [
+            0xc000,
+            0xc00f,
+            0xc231,
+            0xc331,
+            0xc431,
+            0xc531,
+            0xc631,
+            0xc731,
+            0x8031,
+            0x4031,
+            0xc831,
+            0x1_c031,
+            0x8000_c031,
+            0x200,
+            0,
+        ] {
+            let result = route(Msi { data, ..level });
+            assert_eq!(result, Err(E::Route(PIN)), "{data:#x}");
+        }
+        assert_eq!(
+            route(Msi {
+                data: 0xc1ff,
+                ..level
+            }),
+            Ok(())
+        );
+
+        let missing = Err(E::RemoteIrr(PIN));
+        assert_eq!(check(&|s| s.pins[PIN].route = None), missing);
+        assert_eq!(route(edge), missing);
+        for entry in [VECTOR, LEVEL | 0x400, LEVEL | 0x231] {
+            assert_eq!(check(&|s| s.pins[PIN].entry = entry), missing, "{entry:#x}");
+        }
+        // The guest can mask the pin, or write an entry that sends nothing.
+        for entry in [LEVEL | MASKED | VECTOR, LEVEL] {
+            assert_eq!(check(&|s| s.pins[PIN].entry = entry), Ok(()), "{entry:#x}");
+        }
+        // An edge-triggered route stays after a change to level.
+        let result = check(&|s| {
+            s.pins[PIN].route = Some(edge);
+            s.pins[PIN].remote_irr = false;
+        });
+        assert_eq!(result, Ok(()));
+    }
+
+    /// Any state is refused, or keeps the rules.
+    #[test]
+    fn random_states_do_no_harm() {
+        let mut next = random_numbers();
+        let mut accepted = 0;
+        for _ in 0..20_000 {
+            let mut old = Machine::new();
+            for _ in 0..30 {
+                old.random_operation(next(), next());
+            }
+            let mut state = old.state();
+            for _ in 0..next() % 3 {
+                let r = next();
+                let pin = &mut state.pins[r as usize % 4];
+                let bit = 1u64 << (r >> 8 & 63);
+                match r >> 16 & 7 {
+                    0 => pin.entry ^= bit,
+                    1 => pin.entry = next(),
+                    2 => pin.remote_irr ^= true,
+                    3 => pin.route = None,
+                    4 => {
+                        pin.route = Some(Msi {
+                            address: next(),
+                            data: next() as u32,
+                        })
+                    }
+                    5 => {
+                        if let Some(route) = &mut pin.route {
+                            route.data ^= bit as u32;
+                        }
+                    }
+                    6 => {
+                        if let Some(route) = &mut pin.route {
+                            route.address ^= bit;
+                        }
+                    }
+                    _ => (state.selected, state.id) = (next() as u8, next() as u8 & 0x1f),
+                }
+            }
+            if state.check().is_err() {
+                continue;
+            }
+            accepted += 1;
+            let mut m = Machine::new();
+            for pin in 0..4 {
+                m.ioapic.set_request(pin, true, m.now, &mut m.sink);
+            }
+            for (pin, gsi) in state.pins.iter().zip(0..) {
+                m.sink.routes.extend(pin.route.map(|msi| (gsi, msi)));
+            }
+            m.ioapic.restore(&state, m.now, &mut m.sink);
+            for _ in 0..30 {
+                m.random_operation(next(), next());
+                assert_eq!(m.state().check(), Ok(()));
+            }
+            assert!(m.sink.sent.iter().all(|(_, msi)| msi.is_interrupt()));
+        }
+        assert!((5_000..19_000).contains(&accepted), "{accepted}");
     }
 }

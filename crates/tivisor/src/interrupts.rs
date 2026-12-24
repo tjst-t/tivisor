@@ -23,8 +23,10 @@ use kvm_bindings::{
 
 use crate::address_map::IOAPIC;
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
-use crate::ioapic::{self, Ioapic, Msi, MsiSink};
+use crate::ioapic::{self, Ioapic, MsiSink};
 use crate::vm::VmKeepAlive;
+
+pub use crate::ioapic::{IoapicState, IoapicStateError, Msi, PinState};
 
 /// Number of GSIs that KVM has to reserve for the IOAPIC (S-I3).
 pub(crate) const RESERVED_GSIS: u64 = ioapic::PINS as u64;
@@ -39,21 +41,22 @@ impl KvmMessages {
     /// Sets the route of `gsi`. KVM can only replace the whole table, which is slow, so
     /// a route that is already there is not written again.
     fn set_route(&mut self, gsi: u32, msi: Msi) -> Result<(), kvm_ioctls::Error> {
-        let old = self.routes.insert(gsi, msi);
-        if old == Some(msi) {
+        if self.routes.get(&gsi) == Some(&msi) {
             return Ok(());
         }
-        let entries: Vec<_> = self.routes.iter().map(|(&g, &m)| route(g, m)).collect();
-        let result = KvmIrqRouting::from_entries(&entries)
-            .map_err(|_| kvm_ioctls::Error::new(libc::E2BIG))
-            .and_then(|table| self.vm.fd().set_gsi_routing(&table));
-        if result.is_err() {
-            match old {
-                Some(old) => self.routes.insert(gsi, old),
-                None => self.routes.remove(&gsi),
-            };
-        }
-        result
+        let mut routes = self.routes.clone();
+        routes.insert(gsi, msi);
+        self.replace_routes(routes)
+    }
+
+    /// Replaces the whole table with one call. After an error, nothing has changed.
+    fn replace_routes(&mut self, routes: BTreeMap<u32, Msi>) -> Result<(), kvm_ioctls::Error> {
+        let entries: Vec<_> = routes.iter().map(|(&g, &m)| route(g, m)).collect();
+        let table = KvmIrqRouting::from_entries(&entries)
+            .map_err(|_| kvm_ioctls::Error::new(libc::E2BIG))?;
+        self.vm.fd().set_gsi_routing(&table)?;
+        self.routes = routes;
+        Ok(())
     }
 }
 
@@ -91,6 +94,10 @@ impl MsiSink for KvmMessages {
         // interrupt is tried again.
         self.set_route(gsi, msi).is_ok() && send(&self.vm, msi)
     }
+
+    fn route(&self, gsi: u32) -> Option<Msi> {
+        self.routes.get(&gsi).copied()
+    }
 }
 
 struct State {
@@ -114,13 +121,13 @@ impl Shared {
     }
 
     /// Changes the IOAPIC, and wakes the timer thread if it has to wait for less time.
-    fn change(&self, f: impl FnOnce(&mut Ioapic, Instant, &mut KvmMessages)) {
+    fn change<T>(&self, f: impl FnOnce(&mut Ioapic, Instant, &mut KvmMessages) -> T) -> T {
         let mut state = self.lock();
         let State {
             ioapic, messages, ..
         } = &mut *state;
         let before = ioapic.next_deadline();
-        f(ioapic, Instant::now(), messages);
+        let result = f(ioapic, Instant::now(), messages);
         let earlier = match (ioapic.next_deadline(), before) {
             (Some(new), Some(old)) => new < old,
             (new, _) => new.is_some(),
@@ -129,6 +136,7 @@ impl Shared {
         if earlier {
             self.changed.notify_one();
         }
+        result
     }
 
     /// Sends delayed interrupts until the state is closed.
@@ -225,6 +233,36 @@ impl Interrupts {
             interrupts: self.clone(),
             pin,
             active: false,
+        })
+    }
+
+    /// The state of the IOAPIC and its routes (step 7 of S-L1). All vCPUs and devices must be
+    /// stopped, or the state does not belong to theirs.
+    pub fn state(&self) -> IoapicState {
+        let state = self.0.shared.lock();
+        state.ioapic.state(&state.messages)
+    }
+
+    /// Restores the IOAPIC, writes all routes at once, and then sends the interrupts that are
+    /// due (steps 10 and 11 of S-L2). This can begin with an interrupt that was waiting for
+    /// another try when the state was saved.
+    ///
+    /// The state of the LAPICs must already be there, because writing it would discard these
+    /// interrupts. The devices must already have set their lines. At this time all inputs are
+    /// still masked, so that causes no edge. A line that becomes active later would.
+    ///
+    /// After an error, nothing has changed.
+    pub fn restore(&self, state: &IoapicState) -> Result<(), IoapicStateError> {
+        state.check()?;
+        let routes = state.pins.iter().zip(0..);
+        let routes = routes.filter_map(|(pin, gsi)| Some((gsi, pin.route?)));
+        let routes = routes.collect();
+        self.0.shared.change(|ioapic, now, messages| {
+            messages
+                .replace_routes(routes)
+                .map_err(IoapicStateError::Kvm)?;
+            ioapic.restore(state, now, messages);
+            Ok(())
         })
     }
 
