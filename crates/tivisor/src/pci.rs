@@ -115,8 +115,9 @@ pub trait PciFunction: Send + Sync {
     /// only after the next call of `bus_master_enabled`.
     ///
     /// This can be called again while I/O from before an earlier call is in flight. The
-    /// function keeps every [`IoCompletion`] and completes each of them. New I/O must not
-    /// delay that forever, although the guest allows it again.
+    /// function keeps every [`IoCompletion`] and completes each of them. Until then it begins
+    /// no other I/O, even if the guest allows it again. Otherwise there could always be some,
+    /// and the vCPU would wait forever.
     ///
     /// There is no default, because a device with I/O that forgets this would let the guest
     /// reuse RAM too early.

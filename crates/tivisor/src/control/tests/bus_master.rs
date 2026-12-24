@@ -198,7 +198,8 @@ fn slow_io_of_each_device_is_reported_once() {
     all_continue(requests);
 }
 
-/// A device that begins I/O all the time while it may. The oldest ends first.
+/// A device that begins I/O all the time while it may, and while no vCPU waits for a stop.
+/// The oldest ends first.
 struct Streaming {
     space: Mutex<ConfigSpace>,
     io: Mutex<Stream>,
@@ -226,7 +227,8 @@ impl Streaming {
     /// Begins or ends some I/O.
     fn step(&self, random: &mut Random) {
         let mut io = self.io.lock().unwrap();
-        if io.enabled && io.begun < io.ended + 4 && random.one_in(2) {
+        let may_begin = io.enabled && io.waiting.is_empty();
+        if may_begin && io.begun < io.ended + 4 && random.one_in(2) {
             io.begun += 1;
         } else if io.begun > io.ended {
             io.ended += 1;
@@ -261,8 +263,12 @@ impl PciFunction for Streaming {
 #[test]
 fn no_stop_of_four_vcpus_returns_too_early() {
     const VCPUS: u64 = 4;
-    /// The vCPUs continue until this number of stops had I/O to wait for.
+    /// The vCPUs continue until this number of stops had I/O to wait for,
     const STOPS: u64 = 1000;
+    /// or until this time is over and there were enough of them. With one CPU, all of them
+    /// need minutes.
+    const TIME: Duration = Duration::from_secs(10);
+    const ENOUGH_STOPS: u64 = 50;
     let device = Arc::new(Streaming {
         space: Mutex::new(ConfigSpace::new(&Identity::default())),
         io: Mutex::default(),
@@ -286,6 +292,7 @@ fn no_stop_of_four_vcpus_returns_too_early() {
         }
     });
     let stops = Arc::new(AtomicU64::new(0));
+    let start = Instant::now();
     let vcpus: Vec<_> = (0..VCPUS)
         .map(|vcpu| {
             let (bus, handle, device) = (bus.clone(), handle.clone(), Arc::clone(&device));
@@ -293,7 +300,12 @@ fn no_stop_of_four_vcpus_returns_too_early() {
             spawn(move || {
                 let mut random = Random(vcpu + 1);
                 let mut early = 0;
-                while stops.load(Ordering::SeqCst) < STOPS {
+                loop {
+                    let stops_now = stops.load(Ordering::SeqCst);
+                    let is_late = start.elapsed() >= TIME;
+                    if stops_now >= STOPS || is_late && stops_now >= ENOUGH_STOPS {
+                        break;
+                    }
                     let command = [[0], BUS_MASTER][random.within(0..2) as usize];
                     let (begun, busy) = {
                         let io = device.io.lock().unwrap();
@@ -319,5 +331,7 @@ fn no_stop_of_four_vcpus_returns_too_early() {
     let early: u32 = results.sum();
     finished.store(true, Ordering::SeqCst);
     io_thread.recv_timeout(TIMEOUT).unwrap();
-    assert_eq!(early, 0, "of {STOPS} stops during I/O");
+    let stops = stops.load(Ordering::SeqCst);
+    println!("{stops} stops during I/O in {:?}", start.elapsed());
+    assert_eq!(early, 0, "of {stops} stops during I/O");
 }

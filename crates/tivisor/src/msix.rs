@@ -916,6 +916,45 @@ mod tests {
         assert_eq!(sent(), [MESSAGE]);
     }
 
+    /// Two vCPUs write to Message Control at the same time. The last write counts, also for
+    /// the vCPU that wrote first.
+    #[test]
+    fn simultaneous_changes_of_the_mask_agree_with_the_register() {
+        for masked in [true, false] {
+            let (function, _) = collecting();
+            function.set_control(true, !masked);
+            let function = &function;
+            let is_masked = || {
+                let [control]: [u8; 1] = function.space.lock().unwrap().get(register(function));
+                control & 1 << 6 != 0
+            };
+            thread::scope(|s| {
+                // The first vCPU has written, but cannot continue.
+                let mut state = function.msix.lock();
+                s.spawn(move || function.set_control(true, masked));
+                let start = Instant::now();
+                while is_masked() != masked {
+                    assert!(start.elapsed() < DEADLINE);
+                    thread::yield_now();
+                }
+                thread::sleep(Duration::from_millis(50));
+                // The second one writes, and is the first that finds out about it.
+                let value = 1 << 7 | u8::from(!masked) << 6;
+                let mut space = function.space.lock().unwrap();
+                assert_eq!(space.write(register(function), &[value]), None);
+                drop(space);
+                state.function_masked = !masked;
+            });
+            assert_eq!(function.msix.lock().function_masked, is_masked());
+            assert_eq!(is_masked(), !masked);
+        }
+    }
+
+    /// The upper byte of Message Control.
+    fn register(function: &Function) -> usize {
+        function.msix.control + 1
+    }
+
     /// Another thread sends pending interrupts by removing the mask at the same time.
     #[test]
     fn nothing_follows_after_the_pending_interrupts_are_discarded() {

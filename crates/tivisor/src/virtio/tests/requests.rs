@@ -208,6 +208,28 @@ fn a_reset_discards_pending_interrupts() {
     assert_eq!(device.read32(pci::VECTOR_TABLE + 16 + 8), 0x41);
 }
 
+/// The guest removes the mask of a vector while the device may send nothing.
+#[test]
+fn a_pending_interrupt_waits_for_the_bus_master_bit() {
+    let machine = Machine::with_rng();
+    let device = machine.first();
+    let mut queue = device.start();
+    let mask = pci::VECTOR_TABLE + 16 + 12;
+    for _ in 0..3 {
+        device.write32(mask, 1);
+        queue.offer_buffer(0, 64);
+        device.notify(0);
+        let is_pending = || device.read32(pci::PENDING_BITS) == 0b10;
+        wait_until("a pending interrupt", is_pending);
+        device.config_write(COMMAND, MEMORY);
+        device.write32(mask, 0);
+        assert_eq!(device.messages(), [0; 0]);
+        assert!(is_pending());
+        device.enable_pci();
+        assert_eq!(device.messages(), [0x41]);
+    }
+}
+
 #[test]
 fn bus_master_stops_everything() {
     let (machine, state) = two_devices();
@@ -301,19 +323,41 @@ fn new_requests_do_not_extend_a_stop() {
 /// for every stop, so all must be complete.
 #[test]
 fn the_end_of_the_vm_completes_every_stop() {
-    let mut disk = LoneDisk::with_request();
-    disk.stop();
-    disk.device.bus_master_enabled(&mut disk.work.operations);
-    disk.stop();
-    assert!(disk.work.io.iter().all(|io| !io.is_done()));
-    // The device thread has handled all signals then, and there is no other one.
-    std::thread::sleep(WATCH);
-    let request = disk.state.in_flight.lock().unwrap().pop();
-    // This waits for the device thread.
-    drop(disk.device);
-    assert_eq!(disk.work.io.len(), 2);
-    assert!(disk.work.io.iter().all(UnfinishedIo::is_done));
-    drop(request);
+    // Nor does it matter to the others if the reset of the first device panics.
+    for first_panics in [false, true] {
+        let thread = DeviceThread::new().unwrap();
+        let mut disks = [(); 2].map(|()| LoneDisk::from(lone_disk_with(&thread)));
+        drop(thread);
+        for disk in &mut disks {
+            disk.begin_request();
+            disk.stop();
+            disk.device.bus_master_enabled(&mut disk.work.operations);
+            disk.stop();
+        }
+        if first_panics {
+            disks[0].write(common::STATUS, &[0]);
+            disks[0].apply_registers();
+            disks[0].state.panic_in("reset");
+        }
+        let count = disks.each_ref().map(|disk| disk.work.io.len());
+        assert_eq!(count, [2 + usize::from(first_panics), 2]);
+        for disk in &disks {
+            assert!(disk.work.io.iter().all(|io| !io.is_done()));
+        }
+        // The device thread has handled all signals then, and there is no other one.
+        std::thread::sleep(WATCH);
+        let end = |disk: LoneDisk| {
+            let request = disk.state.in_flight.lock().unwrap().pop();
+            (disk.work.io, disk.device, request)
+        };
+        let [first, second] = disks.map(end);
+        // The last one waits for the device thread.
+        drop((first.1, second.1));
+        for (number, io) in [first.0, second.0].iter().enumerate() {
+            assert!(io.iter().all(UnfinishedIo::is_done), "device {number}");
+        }
+        drop((first.2, second.2));
+    }
 }
 
 /// Several vCPUs turn the bus master bit on and off, while the driver has requests all the
@@ -487,12 +531,15 @@ fn a_change_of_the_configuration_reaches_the_driver() {
 
 /// A device without a machine. The caller takes the place of the control thread.
 fn lone_disk() -> (Arc<VirtioPci>, Arc<DiskState>) {
+    lone_disk_with(&DeviceThread::new().unwrap())
+}
+
+fn lone_disk_with(thread: &Arc<DeviceThread>) -> (Arc<VirtioPci>, Arc<DiskState>) {
     let ((description, create), state) = Disk::device();
     let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
     let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
     let host = Arc::new(Log::default()).host(&memory);
-    let thread = DeviceThread::new().unwrap();
-    let device = VirtioPci::new(host, &thread, &description, create);
+    let device = VirtioPci::new(host, thread, &description, create);
     (device.unwrap(), state)
 }
 
@@ -506,14 +553,23 @@ pub(super) struct LoneDisk {
 impl LoneDisk {
     fn with_request() -> Self {
         let disk = Self::started();
-        disk.add_request(0);
-        wait_until("the request", || disk.state.in_flight() == 1);
+        disk.begin_request();
         disk
+    }
+
+    /// Adds the first request and waits until the kernel has it.
+    fn begin_request(&self) {
+        self.add_request(0);
+        wait_until("the request", || self.state.in_flight() == 1);
     }
 
     /// Its first queue has 256 entries.
     pub(super) fn started() -> Self {
-        let (device, state) = lone_disk();
+        Self::from(lone_disk())
+    }
+
+    /// Starts a device that was just created.
+    fn from((device, state): (Arc<VirtioPci>, Arc<DiskState>)) -> Self {
         let work = HostWork::without_control();
         let mut disk = Self {
             device,

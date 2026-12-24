@@ -539,7 +539,7 @@ machine_code!(
 /// the test fails only if the guest stands still or gets no interrupts.
 #[test]
 fn random_guest_accesses_do_not_stop_the_vmm() {
-    const ROUNDS: u32 = 20_000;
+    const ROUNDS: u32 = 100_000;
     const INTERRUPTS: u32 = 300;
     /// Many times the number that a slow host needs for the interrupts.
     const MOST_ROUNDS: u32 = 2_000_000;

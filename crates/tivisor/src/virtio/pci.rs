@@ -23,7 +23,8 @@ use crate::vm::Vm;
 const VENDOR: u16 = 0x1af4;
 /// The device ID is this plus the device type.
 const FIRST_DEVICE_ID: u16 = 0x1040;
-/// The drivers for Windows look for exactly this subsystem and revision.
+/// The driver for disks on Windows has an entry for exactly this subsystem and revision. The
+/// other drivers were not checked (S-Q1).
 const SUBSYSTEM: u16 = 0x1100;
 const REVISION: u8 = 1;
 
