@@ -21,7 +21,8 @@ Usage: tivisor <command>
 
 Commands:
   run      Run a VM until its power is off
-  check    List the required host features and whether each one is available
+  check    List the required host features and whether each one is available, and the CPU
+           features that guests do not see
   help     Show this message
 
 Arguments of run:
@@ -122,7 +123,14 @@ fn main() -> ExitCode {
 
 fn check() -> ExitCode {
     match Host::open() {
-        Ok(host) => print(&host.report().to_string()),
+        Ok(host) => match host.hidden_features() {
+            Ok(hidden) => print(&format!("{}\n{hidden}", host.report())),
+            Err(e) => {
+                let _ = print(&host.report().to_string());
+                print_error(&format!("error: {e}"));
+                ExitCode::FAILURE
+            }
+        },
         Err(e) => {
             if let HostError::Missing(report) = &e {
                 // This command fails in any case.

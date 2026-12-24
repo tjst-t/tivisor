@@ -47,11 +47,16 @@
 - CPUID と機能 MSR は 1 組として扱い、最初の実行より前に確定する。一度実行した vCPU では変えられない。
 - **確認済みの機能だけをゲストに見せる。** カーネルや CPU が新しくなると、状態の保存に対応していない機能が `KVM_GET_SUPPORTED_CPUID` に加わることがある。見せると、復元したゲストがその状態を失う。
   - 見せてよいのは、固有の状態がない機能と、状態を S-L1 で保存する機能だけとする。命令の拡張の多くは固有の状態を持たない。
-  - 表にないビットは 0 にし、表にないリーフは取り除く。取り除いたものは一覧で取得できる。表は `crates/tivisor/src/cpuid/features.rs` にある。
-  - 知っていて隠す機能は、次のとおり。入れ子仮想化（VMX、SVM）、PDCM、デバッグストアと PEBS、分岐記録（LBR）、シャドースタックと間接分岐の追跡（CET）、SGX、プロセッサートレース、AMX、PKS、ユーザー割り込み、FRED、HRESET、Key Locker、PASID、APX、APERF と MPERF、OSVW、メモリ暗号化（SME、SEV）。理由は表に書く。
+  - 表にないビットは 0 にし、表にないリーフは取り除く。表は `crates/tivisor/src/cpuid/features.rs` にある。
+  - 数値の欄も、確認した範囲だけを見せる。0x80000008 の ECX はビット 0〜7（スレッド数）と 12〜15（APIC ID の幅）、0x80000022 の EBX はビット 0〜3（コアの性能カウンターの数）だけとする。
+  - 隠したものは、知っていて隠す機能と、TiVisor が知らない機能に分ける。`tivisor check` は両方を表示する。`tivisor run` は、知らない機能があるときだけ、起動時に 1 回知らせる。
+  - 知っていて隠す機能は、次のとおり。入れ子仮想化（VMX、SVM）、PDCM、デバッグストアと PEBS、SDBG、分岐記録（LBR）、シャドースタックと間接分岐の追跡（CET）、SGX、プロセッサートレース、AMX、PKS、ユーザー割り込み、FRED、HRESET、Key Locker、PASID、APX、APERF と MPERF、OSVW、メモリ暗号化（SME、SEV）、キャッシュの監視と制御、KVM の機能のうち VMM の対応が要るもの。理由は表に書く。
+  - AMD では、ほかに次の機能を隠す。いずれも公式資料に載っているが、KVM での動作か、MSR の保存を確認していない。IBS、LWP、コア外の性能カウンター、ブレークポイントの拡張、PrefetchCtlMsr、CpuidUserDis、FP512_DOWNGRADE、SRSO_MSR_FIX、UpperAddressIgnore、ERAPS、INVLPGB、電力管理、ScalableMca、MONITORX、MCOMMIT、INT_WBINVD、EferLmsleUnsupported、EPSF、マイクロコードの大きさ。
+  - SDBG は、プロセッサー自体のデバッグを制御する MSR（IA32_DEBUG_INTERFACE、0xC80）があることを示す。ホストの管理者のための機能なので隠す。
+  - AMD の AMD_ERMSB、短い REP SCASB、AVX512_BMM は、固有の状態がないので見せる。TCE は EFER で有効にし、EFER は S-L1 で保存するので見せる。L2TlbSizeX32 も見せる。隠すと、ゲストが L2 TLB の大きさを誤って計算する（AMD の公式資料で確認。AMD の実機では未確認）。
   - PDCM は IA32_PERF_CAPABILITIES があることを示す。隠すと、ゲストは LBR と PEBS の形式を知ることができず、性能カウンターへの全幅の書き込みも使わない。性能カウンター自体は使える。
   - 入れ子仮想化は、VM ごとに有効にできるようにする予定である。それまでは常に隠す。
-- AMD ホストのゲストには、IA32_ARCH_CAPABILITIES を見せない。KVM の対応一覧に含まれている場合も同じとする。
+- AMD ホストのゲストには、IA32_ARCH_CAPABILITIES を見せない。KVM の対応一覧に含まれている場合も同じとし、知っていて隠す機能として一覧に含める。
 - 異なるホスト間の移行では、移行先がゲストの CPU 構成を満たすか比較する。機能ビットの包含だけでは足りず、値の一致、大小、逆向きの比較が必要な項目がある。
 
 ### S-V2 起動時の状態

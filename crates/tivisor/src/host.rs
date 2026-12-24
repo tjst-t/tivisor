@@ -11,7 +11,7 @@ use std::ffi::{CStr, c_ulong};
 use std::fmt;
 
 use kvm_bindings::{
-    KVM_API_VERSION, KVM_CAP_ADJUST_CLOCK, KVM_CAP_DEBUGREGS, KVM_CAP_EXCEPTION_PAYLOAD,
+    CpuId, KVM_API_VERSION, KVM_CAP_ADJUST_CLOCK, KVM_CAP_DEBUGREGS, KVM_CAP_EXCEPTION_PAYLOAD,
     KVM_CAP_EXT_CPUID, KVM_CAP_GET_MSR_FEATURES, KVM_CAP_GET_TSC_KHZ, KVM_CAP_IMMEDIATE_EXIT,
     KVM_CAP_IOEVENTFD, KVM_CAP_IRQ_ROUTING, KVM_CAP_IRQFD, KVM_CAP_MP_STATE,
     KVM_CAP_SET_IDENTITY_MAP_ADDR, KVM_CAP_SET_TSS_ADDR, KVM_CAP_SIGNAL_MSI, KVM_CAP_SPLIT_IRQCHIP,
@@ -22,7 +22,7 @@ use kvm_bindings::{
 };
 use kvm_ioctls::Kvm;
 
-use crate::cpuid;
+use crate::cpuid::{self, HiddenFeatures};
 use crate::vm::{VmError, kvm_error};
 
 const KVM_PATH: &CStr = c"/dev/kvm";
@@ -378,9 +378,17 @@ impl Host {
 
     /// Number of physical address bits that guests can use on this host.
     pub fn guest_address_bits(&self) -> Result<u32, VmError> {
+        Ok(cpuid::physical_address_bits(&self.supported_cpuid()?))
+    }
+
+    /// What KVM supports and guests do not see, because its state may not be saved (S-V1).
+    pub fn hidden_features(&self) -> Result<HiddenFeatures, VmError> {
+        Ok(cpuid::hidden_features(&self.supported_cpuid()?))
+    }
+
+    fn supported_cpuid(&self) -> Result<CpuId, VmError> {
         let supported = self.kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES);
-        let supported = supported.map_err(kvm_error("read the supported CPUID"))?;
-        Ok(cpuid::physical_address_bits(&supported))
+        supported.map_err(kvm_error("read the supported CPUID"))
     }
 
     /// The report of the check that this host passed.

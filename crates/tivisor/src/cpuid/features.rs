@@ -11,30 +11,14 @@
 //! | Feature | Its state |
 //! |---|---|
 //! | SSE, AVX, AVX-512, AVX10, MPX, PKU | XSAVE data |
-//! | Features that CR0, CR3, CR4 or EFER enable, such as PCID, UMIP, LA57, LAM, LASS, automatic IBRS | special registers |
+//! | Features that CR0, CR3, CR4 or EFER enable, such as PCID, UMIP, LA57, LAM, LASS, automatic IBRS, TCE | special registers |
 //! | `TSC_ADJUST`, `RDTSCP`, `SPEC_CTRL` and its bits, `VIRT_SSBD`, RTM (`TSX_CTRL`), WAITPKG (`UMWAIT_CONTROL`), bus lock detection (`DEBUGCTL`), PAT, SYSENTER, performance counters | MSRs |
 //! | MTRRs, machine checks | MSRs that KVM does not list |
 //! | TSC deadline, x2APIC | LAPIC |
 //! | Paravirtual features of KVM | MSRs, MP state |
 //! | Other additions to the instructions, and what only informs | none |
 //!
-//! These are known, and hidden:
-//!
-//! | Hidden | Where | Why |
-//! |---|---|---|
-//! | VMX | leaf 1 ECX 5 | Nested virtualization is off, and its state is not saved. |
-//! | SVM | leaf 0x80000001 ECX 2, leaf 0x8000000A | As VMX. |
-//! | PDCM | leaf 1 ECX 15 | It announces `PERF_CAPABILITIES`, which has the format of the LBR and of PEBS. Without it, guests also do not write performance counters in full width. |
-//! | Debug store, PEBS | leaf 1 ECX 2 and 4, EDX 21 | They need `PERF_CAPABILITIES`. |
-//! | Last branch records (LBR) | leaf 7 EDX 19, leaf 0x1C, leaf 0xD.15, leaf 0x80000022 EAX 1 | KVM does not list the MSRs. It reads them as 0 when the CPU has been used by others, and drops what is written. |
-//! | Shadow stacks, indirect branch tracking (CET) | leaf 7 ECX 7 and EDX 20, leaf 7.1 EDX 18, leaves 0xD.11 and 0xD.12 | Not supported yet. The shadow stack pointer is not saved. |
-//! | SGX | leaf 7 EBX 2, ECX 30, EDX 1, leaf 0x12 | Nothing outside of an enclave can read its memory. |
-//! | Processor trace | leaf 7 EBX 25, leaf 0x14 | The MSRs are not checked. |
-//! | AMX | leaf 7 EDX 22, 24 and 25, leaf 7.1 EAX 21 and EDX 8, leaves 0xD.17, 0xD.18, 0x1D and 0x1E, leaf 0xD.1 EAX 4 | KVM offers the tiles only to a VMM that has asked the kernel for them, which TiVisor does not. Without them, the instructions do not work. |
-//! | Supervisor protection keys (PKS), user interrupts, FRED, HRESET, Key Locker, PASID, APX | leaf 7 ECX 31, EDX 5, leaf 7.1 EAX 17 and 22, leaf 7 ECX 23, leaf 0x19, leaf 7 ECX 29, leaf 0xD.10, leaf 0xD.14, leaf 7.1 EDX 21, leaf 0xD.19 | They have new registers or MSRs that are not saved. |
-//! | `APERF` and `MPERF` | leaf 6 ECX 0 | The counters are not saved. |
-//! | Workarounds that the OS can see (OSVW) | leaf 0x80000001 ECX 9 | KVM does not list the MSRs. They only describe CPUs that are older than Zen. |
-//! | Memory encryption (SME, SEV) | leaf 0x8000001F | The key stays in the CPU. |
+//! [`HIDDEN`] names what is hidden on purpose. Other hidden bits are new to TiVisor.
 
 use std::fmt;
 
@@ -94,8 +78,12 @@ const LEAVES: &[(u32, Option<u32>, [u32; 4])] = &[
     (0x8000_0006, None, [ALL; 4]),
     // Recovery from machine checks. The TSC has a constant rate.
     (0x8000_0007, None, [0, bits(0, 1), 0, 1 << 8]),
-    // Widths of addresses and IDs.
-    (0x8000_0008, None, [ALL, LEAF80000008_EBX, ALL, 0]),
+    // Widths of addresses and IDs, number of threads.
+    (
+        0x8000_0008,
+        None,
+        [ALL, LEAF80000008_EBX, bits(0, 7) | bits(12, 15), 0],
+    ),
     // TLBs, and how fast some instructions are.
     (0x8000_0019, None, [ALL, ALL, 0, 0]),
     (0x8000_001a, None, [ALL, 0, 0, 0]),
@@ -104,14 +92,14 @@ const LEAVES: &[(u32, Option<u32>, [u32; 4])] = &[
     (0x8000_001e, None, [ALL; 4]),
     // ECX: the CPU does not have the TSA problems.
     (0x8000_0021, None, [LEAF80000021_EAX, 0, bits(1, 2), 0]),
-    // Performance counters, version 2, and their number.
-    (0x8000_0022, None, [1 << 0, ALL, 0, 0]),
+    // Performance counters, version 2, and their number in a core.
+    (0x8000_0022, None, [1 << 0, bits(0, 3), 0, 0]),
 ];
 
-/// SSE3, PCLMULQDQ, MONITOR, SSSE3, SDBG, FMA, CMPXCHG16B, PCID, then without a gap: SSE4.1,
+/// SSE3, PCLMULQDQ, MONITOR, SSSE3, FMA, CMPXCHG16B, PCID, then without a gap: SSE4.1,
 /// SSE4.2, x2APIC, MOVBE, POPCNT, TSC deadline, AES, XSAVE, OSXSAVE, AVX, F16C, RDRAND,
 /// hypervisor.
-const LEAF1_ECX: u32 = bits(0, 1) | 1 << 3 | 1 << 9 | bits(11, 13) | 1 << 17 | bits(19, 31);
+const LEAF1_ECX: u32 = bits(0, 1) | 1 << 3 | 1 << 9 | bits(12, 13) | 1 << 17 | bits(19, 31);
 
 /// FPU to APIC, SYSENTER to PSE36, CLFLUSH, MMX to SS, HTT.
 const LEAF1_EDX: u32 = bits(0, 9) | bits(11, 17) | 1 << 19 | bits(23, 28);
@@ -143,8 +131,8 @@ const LEAF7_1_EDX: u32 = bits(4, 5) | 1 << 10 | 1 << 14 | 1 << 19;
 const KVM_FEATURES: u32 = bits(0, 1) | bits(3, 7) | bits(9, 14) | 1 << 24;
 
 /// LAHF, several cores, CR8 in 32-bit mode, LZCNT, SSE4A, misaligned SSE, PREFETCHW, XOP,
-/// FMA4, TBM, topology extensions, performance counters of the core.
-const LEAF80000001_ECX: u32 = bits(0, 1) | bits(4, 8) | 1 << 11 | 1 << 16 | bits(21, 23);
+/// FMA4, TCE, TBM, topology extensions, performance counters of the core.
+const LEAF80000001_ECX: u32 = bits(0, 1) | bits(4, 8) | 1 << 11 | bits(16, 17) | bits(21, 23);
 
 /// AMD repeats the bits of leaf 1 here. SYSCALL, NX, MMXEXT, FXSR_OPT, 1 GiB pages, RDTSCP,
 /// 64-bit mode, 3DNow.
@@ -157,9 +145,250 @@ const LEAF80000008_EBX: u32 =
 
 /// No breakpoints for nested data, FS and GS base without serialization, LFENCE that
 /// serializes, VERW that clears buffers, null selectors that clear the base, automatic IBRS,
-/// no SMM control, fast string instructions, PREFETCHI, SBPB, IBPB for all branches, SRSO_NO
-/// for both kinds.
-const LEAF80000021_EAX: u32 = bits(0, 2) | bits(5, 6) | bits(8, 11) | 1 << 20 | bits(27, 30);
+/// no SMM control, fast string instructions (10, 11, 15, 19), larger L2 TLBs than leaf
+/// 0x80000006 can tell, PREFETCHI, AVX512_BMM, SBPB, IBPB for all branches, SRSO_NO for both
+/// kinds.
+const LEAF80000021_EAX: u32 =
+    bits(0, 2) | bits(5, 6) | bits(8, 11) | bits(14, 15) | bits(19, 20) | 1 << 23 | bits(27, 30);
+
+/// A name, and where the feature is, in the form of [`LEAVES`].
+type Hidden = (&'static str, &'static [(u32, Option<u32>, [u32; 4])]);
+
+const LEAF7_EDX_ARCH_CAPABILITIES: u32 = 1 << 29;
+
+/// What is hidden on purpose. The names follow the manuals of Intel and AMD, and the
+/// documentation of KVM.
+const HIDDEN: &[Hidden] = &[
+    // Nested virtualization is off, and its state is not saved.
+    ("VMX", &[(0x1, None, [0, 0, 1 << 5, 0])]),
+    (
+        "SVM",
+        &[
+            (0x8000_0001, None, [0, 0, 1 << 2 | 1 << 12, 0]),
+            (0x8000_000a, None, [ALL; 4]),
+        ],
+    ),
+    // It announces `PERF_CAPABILITIES`, which has the format of the LBR and of PEBS. Without
+    // it, guests also do not write performance counters in full width.
+    ("PDCM", &[(0x1, None, [0, 0, 1 << 15, 0])]),
+    // They need `PERF_CAPABILITIES`.
+    (
+        "debug store, PEBS",
+        &[(0x1, None, [0, 0, 1 << 2 | 1 << 4, 1 << 21])],
+    ),
+    // KVM does not list the MSRs. It reads them as 0 when the CPU has been used by others, and
+    // drops what is written.
+    (
+        "LBR",
+        &[
+            (0x7, Some(0), [0, 0, 0, 1 << 19]),
+            (0xd, Some(1), [0, 0, 1 << 15, 0]),
+            (0xd, Some(15), [ALL; 4]),
+            (0x1c, None, [ALL; 4]),
+            (0x8000_0022, None, [bits(1, 2), bits(4, 9), 0, 0]),
+        ],
+    ),
+    // Shadow stacks and indirect branch tracking are not supported yet. The shadow stack
+    // pointer is not saved.
+    (
+        "CET",
+        &[
+            (0x7, Some(0), [0, 0, 1 << 7, 1 << 20]),
+            (0x7, Some(1), [0, 0, 0, 1 << 18]),
+            (0xd, Some(1), [0, 0, bits(11, 12), 0]),
+            (0xd, Some(11), [ALL; 4]),
+            (0xd, Some(12), [ALL; 4]),
+        ],
+    ),
+    // Nothing outside of an enclave can read its memory.
+    (
+        "SGX",
+        &[
+            (0x7, Some(0), [0, 1 << 2, 1 << 30, 1 << 1]),
+            (0x12, None, [ALL; 4]),
+        ],
+    ),
+    // The MSRs are not checked.
+    (
+        "processor trace",
+        &[
+            (0x7, Some(0), [0, 1 << 25, 0, 0]),
+            (0xd, Some(1), [0, 0, 1 << 8, 0]),
+            (0xd, Some(8), [ALL; 4]),
+            (0x14, None, [ALL; 4]),
+        ],
+    ),
+    // KVM offers the tiles only to a VMM that has asked the kernel for them, which TiVisor
+    // does not. Without them, the instructions do not work.
+    (
+        "AMX",
+        &[
+            (0x7, Some(0), [0, 0, 0, 1 << 22 | bits(24, 25)]),
+            (0x7, Some(1), [1 << 21, 0, 0, 1 << 8]),
+            (0xd, Some(0), [bits(17, 18), 0, 0, 0]),
+            (0xd, Some(1), [1 << 4, 0, 0, 0]),
+            (0xd, Some(17), [ALL; 4]),
+            (0xd, Some(18), [ALL; 4]),
+            (0x1d, None, [ALL; 4]),
+            (0x1e, None, [ALL; 4]),
+        ],
+    ),
+    // From here to APX, they have new registers or MSRs that are not saved.
+    ("PKS", &[(0x7, Some(0), [0, 0, 1 << 31, 0])]),
+    (
+        "user interrupts",
+        &[
+            (0x7, Some(0), [0, 0, 0, 1 << 5]),
+            (0xd, Some(1), [0, 0, 1 << 14, 0]),
+            (0xd, Some(14), [ALL; 4]),
+        ],
+    ),
+    ("FRED", &[(0x7, Some(1), [1 << 17, 0, 0, 0])]),
+    (
+        "HRESET",
+        &[(0x7, Some(1), [1 << 22, 0, 0, 0]), (0x20, None, [ALL; 4])],
+    ),
+    (
+        "Key Locker",
+        &[(0x7, Some(0), [0, 0, 1 << 23, 0]), (0x19, None, [ALL; 4])],
+    ),
+    (
+        "PASID",
+        &[
+            (0x7, Some(0), [0, 0, 1 << 29, 0]),
+            (0xd, Some(1), [0, 0, 1 << 10, 0]),
+            (0xd, Some(10), [ALL; 4]),
+        ],
+    ),
+    (
+        "APX",
+        &[
+            (0x7, Some(1), [0, 0, 0, 1 << 21]),
+            (0xd, Some(0), [1 << 19, 0, 0, 0]),
+            (0xd, Some(19), [ALL; 4]),
+            (0x29, None, [ALL; 4]),
+        ],
+    ),
+    // The counters are not saved. RDPRU reads them.
+    (
+        "APERF, MPERF",
+        &[
+            (0x6, None, [0, 0, 1 << 0, 0]),
+            (0x8000_0008, None, [0, 1 << 4, 0, bits(16, 31)]),
+        ],
+    ),
+    // `DEBUG_INTERFACE` (0xC80) controls the debugging of the processor itself. That is for
+    // the owner of the host.
+    ("SDBG", &[(0x1, None, [0, 0, 1 << 11, 0])]),
+    // KVM does not list the MSRs. They only describe CPUs that are older than Zen.
+    ("OSVW", &[(0x8000_0001, None, [0, 0, 1 << 9, 0])]),
+    // The key stays in the CPU.
+    (
+        "memory encryption",
+        &[(0x8000_001f, None, [ALL; 4]), (0x8000_0023, None, [ALL; 4])],
+    ),
+    // Only on AMD, see [`hidden_on_amd`].
+    (
+        "ARCH_CAPABILITIES",
+        &[(0x7, Some(0), [0, 0, 0, LEAF7_EDX_ARCH_CAPABILITIES])],
+    ),
+    // From here, the features of AMD need MSRs or bits of `HWCR` that nobody has checked.
+    (
+        "IBS",
+        &[
+            (0x8000_0001, None, [0, 0, 1 << 10, 0]),
+            (0x8000_001b, None, [ALL; 4]),
+        ],
+    ),
+    (
+        "LWP",
+        &[
+            (0x8000_0001, None, [0, 0, 1 << 15, 0]),
+            (0x8000_001c, None, [ALL; 4]),
+        ],
+    ),
+    // The counters outside of a core, the performance TSC, and precise events.
+    (
+        "other performance counters",
+        &[
+            (0x8000_0001, None, [0, 0, 1 << 24 | bits(27, 28), 0]),
+            (0x8000_0008, None, [0, 1 << 1, bits(16, 17), 0]),
+            (0x8000_0021, None, [1 << 12, 0, 0, 0]),
+            (0x8000_0022, None, [0, bits(10, 15), 0, 0]),
+        ],
+    ),
+    (
+        "breakpoint extensions",
+        &[(0x8000_0001, None, [0, 0, 1 << 26 | 1 << 30, 0])],
+    ),
+    ("PrefetchCtlMsr", &[(0x8000_0021, None, [1 << 13, 0, 0, 0])]),
+    ("CpuidUserDis", &[(0x8000_0021, None, [1 << 17, 0, 0, 0])]),
+    (
+        "FP512_DOWNGRADE",
+        &[(0x8000_0021, None, [1 << 21, 0, 0, 0])],
+    ),
+    ("SRSO_MSR_FIX", &[(0x8000_0021, None, [1 << 31, 0, 0, 0])]),
+    // The ignored bits of an address are not checked.
+    (
+        "UpperAddressIgnore",
+        &[(0x8000_0021, None, [1 << 7, 0, 0, 0])],
+    ),
+    // They act on the return stack and the TLBs of the CPU, together with the hypervisor.
+    (
+        "ERAPS",
+        &[(0x8000_0021, None, [1 << 24, bits(16, 23), 0, 0])],
+    ),
+    (
+        "INVLPGB",
+        &[(0x8000_0008, None, [0, 1 << 3 | 1 << 21, 0, bits(0, 15)])],
+    ),
+    // The guest neither manages the power and the errors of the host, nor its microcode.
+    (
+        "power management",
+        &[
+            (0x8000_0007, None, [0, 0, 0, bits(0, 7) | bits(9, 14)]),
+            (0x8000_0008, None, [0, 1 << 27, 0, 0]),
+        ],
+    ),
+    ("ScalableMca", &[(0x8000_0007, None, [0, 1 << 3, 0, 0])]),
+    (
+        "size of the microcode",
+        &[(0x8000_0021, None, [0, bits(0, 15), 0, 0])],
+    ),
+    // Which of them a guest can use under KVM is not checked.
+    ("MONITORX", &[(0x8000_0001, None, [0, 0, 1 << 29, 0])]),
+    ("MCOMMIT", &[(0x8000_0008, None, [0, 1 << 8, 0, 0])]),
+    ("INT_WBINVD", &[(0x8000_0008, None, [0, 1 << 13, 0, 0])]),
+    (
+        "EferLmsleUnsupported",
+        &[(0x8000_0008, None, [0, 1 << 20, 0, 0])],
+    ),
+    ("EPSF", &[(0x8000_0021, None, [1 << 18, 0, 0, 0])]),
+    // They share the caches of the host.
+    (
+        "control and monitoring of caches",
+        &[
+            (0x7, Some(0), [0, 1 << 12 | 1 << 15, 0, 0]),
+            (0xf, None, [ALL; 4]),
+            (0x10, None, [ALL; 4]),
+            (0x8000_0020, None, [ALL; 4]),
+        ],
+    ),
+    // They need support in the VMM, which TiVisor does not have.
+    (
+        "KVM features for the VMM",
+        &[(0x4000_0001, None, [bits(15, 17), 0, 0, 1 << 0])],
+    ),
+];
+
+/// Features that Intel guests see, but not those of AMD. Windows is known to stop when it
+/// sees `ARCH_CAPABILITIES` there.
+fn hidden_on_amd(function: u32, index: u32) -> [u32; 4] {
+    match (function, index) {
+        (0x7, 0) => [0, 0, 0, LEAF7_EDX_ARCH_CAPABILITIES],
+        _ => [0; 4],
+    }
+}
 
 /// Bits in the CPUID of KVM that the guest does not see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,8 +397,17 @@ pub struct HiddenFeature {
     pub leaf: (u32, u32),
     /// Name of the register.
     pub register: &'static str,
-    /// The bits, or the value if the leaf is not known.
+    /// The bits, or the value if the whole leaf is hidden.
     pub bits: u32,
+    /// Name of the feature that is hidden on purpose. `None` if the bits are new to TiVisor.
+    pub name: Option<&'static str>,
+}
+
+impl HiddenFeature {
+    /// Whether the feature is hidden on purpose.
+    pub fn is_known(&self) -> bool {
+        self.name.is_some()
+    }
 }
 
 impl fmt::Display for HiddenFeature {
@@ -178,9 +416,73 @@ impl fmt::Display for HiddenFeature {
             leaf: (leaf, subleaf),
             register,
             bits,
+            name,
         } = self;
-        write!(f, "CPUID {leaf:#x}.{subleaf:#x} {register}: {bits:#010x}")
+        write!(f, "CPUID {leaf:#x}.{subleaf:#x} {register}: {bits:#010x}")?;
+        match name {
+            Some(name) => write!(f, " ({name})"),
+            None => Ok(()),
+        }
     }
+}
+
+/// What the guest does not see, for the operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HiddenFeatures(pub Vec<HiddenFeature>);
+
+impl HiddenFeatures {
+    /// Those that are new to TiVisor.
+    pub fn unknown(&self) -> impl Iterator<Item = &HiddenFeature> {
+        self.0.iter().filter(|feature| !feature.is_known())
+    }
+}
+
+impl fmt::Display for HiddenFeatures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let known = self.0.iter().filter(|feature| feature.is_known());
+        write_list(f, "CPU features that TiVisor hides from guests:", known)?;
+        let title = "CPU features that this version of TiVisor does not know, also hidden:";
+        write_list(f, title, self.unknown())
+    }
+}
+
+fn write_list<'a>(
+    f: &mut fmt::Formatter<'_>,
+    title: &str,
+    features: impl Iterator<Item = &'a HiddenFeature>,
+) -> fmt::Result {
+    writeln!(f, "{title}")?;
+    let mut features = features.peekable();
+    if features.peek().is_none() {
+        writeln!(f, "  none")?;
+    }
+    features.try_for_each(|feature| writeln!(f, "  {feature}"))
+}
+
+/// Separates the hidden bits of a register by their names. The rest is new.
+fn name(leaf: (u32, u32), register: usize, mut bits: u32) -> Vec<HiddenFeature> {
+    let mut features = Vec::new();
+    let mut add = |bits, name| {
+        if bits != 0 {
+            features.push(HiddenFeature {
+                leaf,
+                register: ["EAX", "EBX", "ECX", "EDX"][register],
+                bits,
+                name,
+            });
+        }
+    };
+    for (name, places) in HIDDEN {
+        let places = places
+            .iter()
+            .filter(|(f, i, _)| *f == leaf.0 && i.is_none_or(|i| i == leaf.1));
+        for (_, _, registers) in places {
+            add(bits & registers[register], Some(*name));
+            bits &= !registers[register];
+        }
+    }
+    add(bits, None);
+    features
 }
 
 /// What remains of the registers of a leaf.
@@ -194,39 +496,34 @@ fn known(function: u32, index: u32) -> [u32; 4] {
     leaf.map_or([0; 4], |(_, _, registers)| *registers)
 }
 
-/// The known features of `supported`, and those that the guest does not see.
-pub(super) fn split(supported: &CpuId) -> (Vec<kvm_cpuid_entry2>, Vec<HiddenFeature>) {
+/// The features of `supported` that the guest sees, and those that it does not see.
+pub(super) fn split(supported: &CpuId) -> (Vec<kvm_cpuid_entry2>, HiddenFeatures) {
     let mut shown = Vec::new();
     let mut hidden = Vec::new();
+    let is_amd = super::is_amd(supported);
     for e in supported.as_slice() {
         // These are calculated.
         if matches!(e.function, 0xb | 0x1f | 0x8000_0026) {
             continue;
         }
         let known = known(e.function, e.index);
+        let on_amd = hidden_on_amd(e.function, e.index);
         let mut e = *e;
-        let registers = [
-            ("EAX", &mut e.eax),
-            ("EBX", &mut e.ebx),
-            ("ECX", &mut e.ecx),
-            ("EDX", &mut e.edx),
-        ];
-        for ((register, value), known) in registers.into_iter().zip(known) {
-            if *value & !known != 0 {
-                hidden.push(HiddenFeature {
-                    leaf: (e.function, e.index),
-                    register,
-                    bits: *value & !known,
-                });
+        let registers = [&mut e.eax, &mut e.ebx, &mut e.ecx, &mut e.edx];
+        for (register, value) in registers.into_iter().enumerate() {
+            let mut visible = known[register];
+            if is_amd {
+                visible &= !on_amd[register];
             }
-            *value &= known;
+            hidden.extend(name((e.function, e.index), register, *value & !visible));
+            *value &= visible;
         }
         if known != [0; 4] {
             shown.push(e);
         }
     }
     adjust_sizes(&mut shown);
-    (shown, hidden)
+    (shown, HiddenFeatures(hidden))
 }
 
 /// Corrects the numbers that depend on what is left.
@@ -243,6 +540,36 @@ fn adjust_sizes(entries: &mut [kvm_cpuid_entry2]) {
             // KVM calculates EBX when the guest changes XCR0.
             (0xd, 0) => e.ecx = size,
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bit with two entries would have the wrong name, or not be hidden at all.
+    #[test]
+    fn each_bit_is_either_shown_or_has_one_name() {
+        let mut named: Vec<((u32, u32), [u32; 4])> = Vec::new();
+        for (name, places) in HIDDEN {
+            for &(function, index, registers) in *places {
+                let leaf = (function, index.unwrap_or(0));
+                let shown = known(leaf.0, leaf.1);
+                let others = named.iter().filter(|(other, _)| *other == leaf);
+                let others = others.fold([0; 4], |all: [u32; 4], (_, registers)| {
+                    std::array::from_fn(|i| all[i] | registers[i])
+                });
+                for i in 0..4 {
+                    let shown = shown[i] & !hidden_on_amd(leaf.0, leaf.1)[i];
+                    assert_eq!(
+                        registers[i] & (shown | others[i]),
+                        0,
+                        "{name} {leaf:x?} {i}"
+                    );
+                }
+                named.push((leaf, registers));
+            }
         }
     }
 }

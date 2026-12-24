@@ -20,7 +20,7 @@ use tivisor::linux::BootError;
 use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
-use tivisor::vm::{RamAllocation, VmError};
+use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
 
 use crate::disk_file::DiskArgument;
 use crate::output::{Format, Line, Output};
@@ -418,10 +418,24 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
     }
 }
 
+/// What to tell the user if the host has something that TiVisor does not know. What it hides
+/// on purpose is no news.
+fn describe_unknown(hidden: &HiddenFeatures) -> Option<String> {
+    let unknown: Vec<_> = hidden.unknown().map(ToString::to_string).collect();
+    (!unknown.is_empty()).then(|| {
+        format!(
+            "warning: the guest does not see some CPU features, because this version of \
+             TiVisor does not know them: {}",
+            unknown.join(", ")
+        )
+    })
+}
+
 /// Creates the VM. The error is a message for the user.
 fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Machine, String> {
     let host = Host::open().map_err(|e| describe_host(&e))?;
     let bits = host.guest_address_bits().map_err(|e| e.to_string())?;
+    let unknown = describe_unknown(&host.hidden_features().map_err(|e| e.to_string())?);
     // Before the files are read, because their limit depends on it.
     let describe = |e: MachineError| describe(&e, arguments.allocation);
     AddressMap::direct_boot(arguments.memory, bits).map_err(|e| describe(e.into()))?;
@@ -452,9 +466,13 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
             }
             Ok(())
         }),
-        on_event: Box::new(report_events(messages)),
+        on_event: Box::new(report_events(messages.clone())),
     };
-    Machine::new(host, config).map_err(describe)
+    let machine = Machine::new(host, config).map_err(describe)?;
+    if let Some(unknown) = unknown {
+        messages.message(&unknown);
+    }
+    Ok(machine)
 }
 
 /// Duplicates a standard stream. A write to the result has no buffer in this process.
@@ -574,11 +592,31 @@ fn run_vm(
 
 #[cfg(test)]
 mod tests {
+    use tivisor::vm::HiddenFeature;
+
     use super::*;
 
     fn parse(arguments: &[&str]) -> Result<Arguments, String> {
         let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
         Arguments::parse(&arguments)
+    }
+
+    #[test]
+    fn only_unknown_cpu_features_are_news() {
+        let feature = |bits, name| HiddenFeature {
+            leaf: (1, 0),
+            register: "ECX",
+            bits,
+            name,
+        };
+        let vmx = feature(1 << 5, Some("VMX"));
+        assert_eq!(describe_unknown(&HiddenFeatures(vec![vmx])), None);
+        let new = feature(1 << 16, None);
+        let text = describe_unknown(&HiddenFeatures(vec![vmx, new])).unwrap();
+        assert!(
+            text.ends_with("not know them: CPUID 0x1.0x0 ECX: 0x00010000"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -512,6 +512,15 @@ fn a_wrong_command_line_has_its_own_exit_code() {
 }
 
 #[test]
+fn the_check_shows_what_guests_do_not_see() {
+    let (code, output, errors) = Process::start(&mut tivisor(&["check"])).finish();
+    assert_eq!((code, &*errors), (Some(0), ""));
+    for title in ["that TiVisor hides", "does not know"] {
+        assert_eq!(output.matches(title).count(), 1, "{output}");
+    }
+}
+
+#[test]
 fn a_vm_that_cannot_continue_has_its_own_exit_code() {
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(fail()));

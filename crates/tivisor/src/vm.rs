@@ -18,7 +18,7 @@ use crate::clock::{
     self, ClockError, ClockMoment, ClockState, ClockStatus, TscFrequency, VcpuClock,
 };
 use crate::cpuid;
-pub use crate::cpuid::HiddenFeature;
+pub use crate::cpuid::{HiddenFeature, HiddenFeatures};
 use crate::host::Host;
 use crate::interrupts::{Interrupts, RESERVED_GSIS};
 #[cfg(test)]
@@ -443,11 +443,6 @@ impl Vm {
     /// The interrupt controllers.
     pub fn interrupts(&self) -> &Interrupts {
         &self.interrupts
-    }
-
-    /// What KVM supports and the guest does not see, because its state may not be saved.
-    pub fn hidden_features(&self) -> Vec<HiddenFeature> {
-        cpuid::hidden_features(&self.supported_cpuid)
     }
 
     /// Creates all vCPUs, with their final CPUID (S-V1) and one clock (S-T1). This can only be
