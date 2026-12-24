@@ -20,7 +20,10 @@ use tivisor::range_map::AddressRange;
 use tivisor::stop::StopHandle;
 use tivisor::topology::Topology;
 use tivisor::vcpu::{AbnormalExit, ExitReason, Registers, Stop, Vcpu};
-use tivisor::vcpu_state::{StateError, VcpuState};
+use tivisor::vcpu_state::{
+    ClocksSet, LapicState, Msr, NewVcpus, RestoreError, RestoredVcpus, StateError, TimerMode,
+    VcpuState,
+};
 use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::vm::{Vm, VmBuilder};
 
@@ -149,19 +152,20 @@ fn restore(old: &Vm, states: &[VcpuState]) -> (Vm, Vec<Vcpu>) {
     let mut ram = vec![0; RAM_SIZE as usize];
     old.read_ram(0, &mut ram).unwrap();
     vm.write_ram(0, &ram).unwrap();
-    let new = vm.create_vcpus_to_restore().unwrap().into_iter();
-    // All vCPUs do each step together, as they have to for the clocks.
-    let prepared: Vec<_> = new
-        .zip(states)
-        .map(|(vcpu, state)| vcpu.prepare(state.clone()).unwrap())
-        .collect();
-    let vcpus: Vec<_> = prepared.into_iter().map(|v| v.finish().unwrap()).collect();
+    let new = vm.create_vcpus_to_restore().unwrap();
+    let vcpus = finish(new, states.to_vec()).unwrap().vcpus;
     for (vcpu, state) in vcpus.iter().zip(states) {
         let mut state = state.clone();
         state.discarded_smi = false;
         assert_same(&vcpu.state().unwrap(), &state);
     }
     (vm, vcpus)
+}
+
+fn finish(new: NewVcpus, states: Vec<VcpuState>) -> Result<RestoredVcpus, RestoreError> {
+    let prepared = new.prepare(states)?;
+    let clocks = ClocksSet::as_in_a_new_vm(&prepared);
+    prepared.finish(clocks)
 }
 
 /// Compares item by item, because the XSAVE data makes the whole state hard to read.
@@ -174,6 +178,9 @@ fn assert_same(new: &VcpuState, old: &VcpuState) {
     assert_eq!(differs, None, "offset of the first different XSAVE byte");
     assert_eq!(new.xcr0, old.xcr0);
     assert_eq!(new.debug, old.debug);
+    assert_eq!(new.lapic, old.lapic);
+    assert_eq!(new.msrs, old.msrs);
+    assert_eq!(new.tsc_deadline, old.tsc_deadline);
     assert_eq!(new.events, old.events);
     assert_eq!(new, old, "an item is missing above");
 }
@@ -780,19 +787,24 @@ fn an_incomplete_vcpu_has_no_state() {
 fn refused(state: &VcpuState, change: impl FnOnce(&mut VcpuState)) -> StateError {
     let mut state = state.clone();
     change(&mut state);
-    let vcpu = vm(1).create_vcpus_to_restore().unwrap().remove(0);
-    let result = vcpu.prepare(state).and_then(|vcpu| vcpu.finish());
-    result.expect_err("the state is invalid")
+    let new = vm(1).create_vcpus_to_restore().unwrap();
+    match finish(new, vec![state]).expect_err("the state is invalid") {
+        RestoreError::Vcpu { id: 0, error } => error,
+        other => panic!("{other}"),
+    }
 }
 
 #[test]
 fn invalid_states_are_refused() {
     let (_, state) = stopped(stop_and_end(), None);
     let expected = state.xsave.len();
-    for found in [0, 1, 576, expected - 1, expected + 1, 2 * expected] {
+    for found in [0, 1, 576, 4095] {
         let error = refused(&state, |s| s.xsave.resize(found, 0));
         assert_eq!(error, StateError::XsaveSize { expected, found });
     }
+    let found = expected + 1;
+    let error = refused(&state, |s| s.xsave.push(1));
+    assert_eq!(error, StateError::XsaveSize { expected, found });
     let error = refused(&state, |s| s.id = 1);
     assert_eq!(error, StateError::WrongVcpu { vcpu: 0, state: 1 });
     // KVM would ignore the parts that are not marked as valid.
@@ -826,9 +838,8 @@ fn invalid_states_are_refused() {
 fn values_that_kvm_does_not_keep_are_refused() {
     let (_, state) = stopped(stop_and_end(), None);
     type Change = fn(&mut VcpuState);
-    let changes: [(Change, &str); 14] = [
+    let changes: [(Change, &str); 13] = [
         (|s| s.general.rflags = 0, "general registers"),
-        (|s| s.special.cr8 = 16, "special registers"),
         (|s| s.special.pdptrs[0] = 0x5001, "special registers"),
         (|s| s.special.cs.padding = 1, "special registers"),
         (|s| s.xsave[464] = 1, "XSAVE data"),
@@ -868,8 +879,12 @@ fn an_unknown_mp_state_is_refused_at_once() {
     let prepare = |change: fn(&mut VcpuState)| {
         let mut state = state.clone();
         change(&mut state);
-        let vcpu = vm(1).create_vcpus_to_restore().unwrap().remove(0);
-        vcpu.prepare(state).err()
+        let new = vm(1).create_vcpus_to_restore().unwrap();
+        match new.prepare(vec![state]).err() {
+            Some(RestoreError::Vcpu { id: 0, error }) => Some(error),
+            Some(other) => panic!("{other}"),
+            None => None,
+        }
     };
     assert_eq!(prepare(|_| {}), None);
     let changes: [fn(&mut VcpuState); 3] = [
@@ -881,13 +896,12 @@ fn an_unknown_mp_state_is_refused_at_once() {
         assert_eq!(prepare(change), Some(StateError::Unknown("MP state")));
     }
     let conflict = Some(StateError::Conflict("MP state", "SMI"));
-    let changes: [fn(&mut VcpuState); 2] = [|s| s.events.smi.pending = 1, |s| s.events.smi.smm = 1];
+    let changes: [fn(&mut VcpuState); 2] = [
+        |s| (s.mp_state, s.events.smi.pending) = (KVM_MP_STATE_INIT_RECEIVED, 1),
+        |s| (s.mp_state, s.events.smi.smm) = (KVM_MP_STATE_INIT_RECEIVED, 1),
+    ];
     for change in changes {
-        let mut state = state.clone();
-        state.mp_state = KVM_MP_STATE_INIT_RECEIVED;
-        change(&mut state);
-        let vcpu = vm(1).create_vcpus_to_restore().unwrap().remove(0);
-        assert_eq!(vcpu.prepare(state).err(), conflict);
+        assert_eq!(prepare(change), conflict);
     }
 }
 
@@ -924,4 +938,426 @@ fn a_guest_with_impossible_registers_only_stops() {
             }
         }
     }
+}
+
+/// Changes a register of the LAPIC.
+fn set_lapic(state: &mut VcpuState, register: usize, value: u32) {
+    let mut bytes = *state.lapic.as_bytes();
+    bytes[register..register + 4].copy_from_slice(&value.to_le_bytes());
+    state.lapic = LapicState::from_bytes(bytes);
+}
+
+fn set_msr(state: &mut VcpuState, index: u32, value: u64) {
+    let msr = state.msrs.iter_mut().find(|msr| msr.index == index);
+    msr.unwrap().value = value;
+}
+
+#[test]
+fn a_wrong_msr_is_named() {
+    const PAT: u32 = 0x277;
+    const MTRR_DEFAULT_TYPE: u32 = 0x2ff;
+    let (_, state) = stopped(stop_and_end(), None);
+    let new = Msr {
+        index: 0x1234,
+        value: 0,
+    };
+    // Memory type 2 does not exist.
+    let error = refused(&state, |s| set_msr(s, MTRR_DEFAULT_TYPE, 2));
+    assert_eq!(error, StateError::WriteMsr(MTRR_DEFAULT_TYPE));
+    let error = refused(&state, |s| set_msr(s, PAT, 2));
+    assert_eq!(error, StateError::WriteMsr(PAT));
+    let error = refused(&state, |s| s.msrs.insert(3, new));
+    assert_eq!(error, StateError::UnknownMsr(new.index));
+    let error = refused(&state, |s| s.msrs.push(s.msrs[5]));
+    assert_eq!(error, StateError::RepeatedMsr(state.msrs[5].index));
+    let error = refused(&state, |s| s.msrs.retain(|m| m.index != MTRR_DEFAULT_TYPE));
+    assert_eq!(error, StateError::MissingMsr(MTRR_DEFAULT_TYPE));
+    // KVM takes this as a command and keeps no value.
+    const ASYNC_PF_ACK: u32 = 0x4b56_4d07;
+    let error = refused(&state, |s| set_msr(s, ASYNC_PF_ACK, 1));
+    assert_eq!(error, StateError::ChangedMsr(ASYNC_PF_ACK));
+    // MCi_CTL2 of the last bank. The CPU of the guest has no interrupts for corrected errors.
+    const LAST_BANK_CONTROL: u32 = 0x29f;
+    let error = refused(&state, |s| set_msr(s, LAST_BANK_CONTROL, 1));
+    assert_eq!(error, StateError::WriteMsr(LAST_BANK_CONTROL));
+    // The order in the data does not matter.
+    let mut reversed = state.clone();
+    reversed.msrs.reverse();
+    finish(vm(1).create_vcpus_to_restore().unwrap(), vec![reversed]).unwrap();
+}
+
+#[test]
+fn a_lapic_that_contradicts_other_items_is_refused() {
+    let (_, state) = stopped(stop_and_end(), None);
+    for change in [
+        (|s| s.special.cr8 = 1) as fn(&mut VcpuState),
+        |s| s.special.cr8 = 16,
+        |s| set_lapic(s, 0x80, 0x10),
+    ] {
+        let error = refused(&state, change);
+        assert_eq!(error, StateError::Conflict("CR8", "LAPIC"));
+    }
+    let error = refused(&state, |s| s.tsc_deadline = 1);
+    assert_eq!(error, StateError::Conflict("TSC deadline", "LAPIC"));
+    let error = refused(&state, |s| set_lapic(s, 0x30, 0));
+    assert_eq!(error, StateError::Changed("LAPIC"));
+
+    // In x2APIC mode, KVM checks the ID.
+    let (_, state) = with_timer(0x41);
+    match refused(&state, |s| set_lapic(s, 0x20, 1)) {
+        StateError::Kvm { operation, .. } => assert_eq!(operation, "write the LAPIC"),
+        other => panic!("{other}"),
+    }
+}
+
+#[test]
+fn the_number_of_states_must_be_right() {
+    let vm = vm(2);
+    let state = vm.create_vcpus().unwrap()[0].state().unwrap();
+    let new = crate::vm(2).create_vcpus_to_restore().unwrap();
+    let error = finish(new, vec![state.clone()]).unwrap_err();
+    assert_eq!(
+        error,
+        RestoreError::Count {
+            vcpus: 2,
+            states: 1
+        }
+    );
+    let new = crate::vm(2).create_vcpus_to_restore().unwrap();
+    let error = finish(new, vec![state.clone(), state]).unwrap_err();
+    let error = match error {
+        RestoreError::Vcpu { id: 1, error } => error,
+        other => panic!("{other}"),
+    };
+    assert_eq!(error, StateError::WrongVcpu { vcpu: 1, state: 0 });
+}
+
+// Writes the MSRs in the table at 0x4000, stops, and reads them into the same table. Each
+// entry has the number and the value. The number 0 ends the table.
+guest_code!(
+    write_and_read_msrs,
+    "mov si, 0x4000",
+    "2: mov ecx, [si]",
+    "jecxz 3f",
+    "mov eax, [si + 4]",
+    "mov edx, [si + 8]",
+    "wrmsr",
+    "add si, 12",
+    "jmp 2b",
+    "3: out 0xf0, al",
+    "mov si, 0x4000",
+    "4: mov ecx, [si]",
+    "jecxz 5f",
+    "rdmsr",
+    "mov [si + 4], eax",
+    "mov [si + 8], edx",
+    "add si, 12",
+    "jmp 4b",
+    "5: out 0xf4, al",
+);
+
+#[test]
+fn msrs_that_the_guest_wrote_are_kept() {
+    const TABLE: u64 = 0x4000;
+    // One or more of each kind. All CPUs that TiVisor supports have these.
+    let mut msrs = vec![
+        (0x174, 0x1234),                      // SYSENTER_CS
+        (0x175, 0xffff_8000_1111_2222),       // SYSENTER_ESP
+        (0x176, 0xffff_8000_3333_4444),       // SYSENTER_EIP
+        (0xc000_0081, 0x23_0010_0000_0000),   // STAR
+        (0xc000_0082, 0xffff_8000_5555_6666), // LSTAR
+        (0xc000_0083, 0xffff_8000_7777_8888), // CSTAR
+        (0xc000_0084, 0x4_7700),              // SYSCALL_MASK
+        (0xc000_0102, 0xffff_8000_9999_aaaa), // KERNEL_GS_BASE
+        (0xc000_0103, 0x55),                  // TSC_AUX
+        (0x3b, 0x1_0000),                     // TSC_ADJUST
+        (0x277, 0x0007_0406_0007_0106),       // PAT
+        (0x200, 0x8000_0000),                 // the first variable MTRR: address and type
+        (0x201, 0xf_8000_0800),               // its size
+        (0x20f, 0xf_c000_0800),               // the size of the last one
+        (0x250, 0x0606_0606_0606_0606),       // fixed MTRR
+        (0x26f, 0x0505_0505_0505_0505),       // the last one
+        (0x2ff, 0xc06),                       // MTRR default type
+        (0x400, u64::MAX),                    // machine checks: control of the first bank
+        (0x47c, u64::MAX),                    // and of the last one
+        (0x4b56_4d00, 0x5000),                // wall clock of KVM
+        (0x4b56_4d01, 0x5101),                // clock of KVM
+        (0x4b56_4d03, 0x5201),                // steal time
+        (0x4b56_4d04, 0x5301),                // PV EOI
+        (0x4b56_4d05, 0),                     // polling by the host
+        (0x4b56_4d06, 0xf2),                  // vector for asynchronous page faults
+        (0x4b56_4d02, 0x5400 | 0b1001),       // asynchronous page faults
+    ];
+    let vm = vm(1);
+    let mut vcpu = vm.create_vcpus().unwrap().remove(0);
+    let before = vcpu.state().unwrap().msrs;
+    if is_intel() {
+        msrs.extend([
+            (0x3a, 1),          // FEATURE_CONTROL: locked
+            (0xc1, 0x1234),     // performance counter
+            (0x186, 0x13_00c0), // its event, which is off
+            (
+                0x1a0,
+                before.iter().find(|m| m.index == 0x1a0).unwrap().value | 1,
+            ), // MISC_ENABLE
+        ]);
+    }
+    let has = |index| before.iter().any(|m| m.index == index);
+    // The guest can only write the value 0 on hosts without the features that use it.
+    println!(
+        "XSS: {}, XFD: {}, SPEC_CTRL: {}",
+        has(0xda0),
+        has(0x1c4),
+        has(0x48)
+    );
+    if has(0x48) {
+        msrs.push((0x48, 1)); // SPEC_CTRL: IBRS
+    }
+    let mut table = Vec::new();
+    for &(index, value) in &msrs {
+        assert!(has(index), "MSR {index:#x} is not saved");
+        table.extend(index.to_le_bytes());
+        table.extend(value.to_le_bytes());
+    }
+    vm.write_ram(TABLE, &table).unwrap();
+    start(&vm, &mut vcpu, write_and_read_msrs(), |_| {});
+    run_to_stop(&mut vcpu);
+    let state = vcpu.state().unwrap();
+    for &(index, value) in &msrs {
+        assert!(state.msrs.contains(&Msr { index, value }), "MSR {index:#x}");
+    }
+
+    let (vm, mut vcpus) = restore(&vm, &[state]);
+    run_to_end(&mut vcpus[0]);
+    let mut found = vec![0; table.len()];
+    vm.read_ram(TABLE, &mut found).unwrap();
+    for ((index, value), entry) in msrs.iter().zip(found.chunks(12)) {
+        let found = u64::from_le_bytes(entry[4..].try_into().unwrap());
+        assert_eq!(found, *value, "MSR {index:#x}");
+    }
+}
+
+// Sends itself interrupts, in the mode that DX selects: with the MSRs of x2APIC, or in memory.
+// The handler of 0x61 sends 0x51 and 0x71. The CPU does not accept them before the handler
+// ends, so the test stops it with 0x61 in the ISR and the others in the IRR.
+guest_code!(
+    send_interrupts,
+    "mov ebp, edx",
+    "test ebp, ebp",
+    "jz 2f",
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400",
+    "wrmsr",
+    "2: mov eax, 0x1ff", // enable the LAPIC
+    "mov ebx, 0xf0",
+    "call 9f",
+    "mov eax, 0x40061", // to itself
+    "mov ebx, 0x300",
+    "sti",
+    "call 9f",
+    // All interrupts are handled when the counter reaches this.
+    "3: cmp dword ptr [0x200c], 3",
+    "jne 3b",
+    "out 0xf4, al",
+    // Writes EAX to the register EBX of the LAPIC.
+    "9: test ebp, ebp",
+    "jz 8f",
+    "mov ecx, ebx",
+    "shr ecx, 4",
+    "add ecx, 0x800",
+    "xor edx, edx",
+    "wrmsr",
+    "ret",
+    "8: mov dword ptr [ebx + 0xfee00000], eax",
+    "ret",
+    // The handlers, at fixed places.
+    ".org tivisor_test_send_interrupts_start + 0x100",
+    "mov eax, 0x40051",
+    "mov ebx, 0x300",
+    "call 9b",
+    "mov eax, 0x40071",
+    "call 9b",
+    "out 0xf0, al",
+    "inc dword ptr [0x2000]",
+    "jmp 7f",
+    ".org tivisor_test_send_interrupts_start + 0x140",
+    "inc dword ptr [0x2004]",
+    "jmp 7f",
+    ".org tivisor_test_send_interrupts_start + 0x180",
+    "inc dword ptr [0x2008]",
+    "7: inc dword ptr [0x200c]",
+    "xor eax, eax",
+    "mov ebx, 0xb0", // EOI
+    "call 9b",
+    ".byte 0xcf", // iret with 16-bit operands
+);
+
+#[test]
+fn interrupts_in_the_lapic_are_handled_once() {
+    for x2apic in [false, true] {
+        let vm = vm(1);
+        for (vector, handler) in [(0x61, 0x100), (0x51, 0x140), (0x71, 0x180)] {
+            let address = (CODE + handler) as u32;
+            vm.write_ram(vector * 4, &address.to_le_bytes()).unwrap();
+        }
+        let mut vcpu = vm.create_vcpus().unwrap().remove(0);
+        start(&vm, &mut vcpu, send_interrupts(), |r| {
+            r.general.rdx = x2apic.into();
+            // The registers in memory are above 1 MiB.
+            r.special.ds.limit = u32::MAX;
+            r.special.ds.g = 1;
+        });
+        run_to_stop(&mut vcpu);
+        let state = vcpu.state().unwrap();
+        assert_eq!(state.special.apic_base >> 10 & 1, x2apic.into());
+        let lapic = &state.lapic;
+        let vectors = |f: fn(&LapicState, u8) -> bool| -> Vec<u8> {
+            (0..=255).filter(|v| f(lapic, *v)).collect()
+        };
+        assert_eq!(vectors(LapicState::is_in_service), [0x61], "{lapic:?}");
+        assert_eq!(vectors(LapicState::is_requested), [0x51, 0x71], "{lapic:?}");
+        assert_eq!(vectors(LapicState::is_level_triggered), []);
+
+        let (vm, mut vcpus) = restore(&vm, &[state]);
+        run_to_end(&mut vcpus[0]);
+        let counts = [0, 4, 8].map(|offset| read_u32(&vm, DATA + offset));
+        assert_eq!(counts, [1, 1, 1], "x2APIC: {x2apic}");
+    }
+}
+
+// Uses the timer in the mode that EDX selects, and waits for its interrupt.
+guest_code!(
+    use_timer,
+    "mov ebx, edx",
+    "mov edi, eax",
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400",
+    "wrmsr",
+    "xor edx, edx",
+    "mov ecx, 0x80f",
+    "mov eax, 0x1ff",
+    "wrmsr",
+    "mov ecx, 0x832", // timer
+    "mov eax, ebx",
+    "wrmsr",
+    "mov ecx, 0x838", // initial count
+    "mov eax, 0xffffffff",
+    "wrmsr",
+    "mov ecx, 0x6e0", // deadline
+    "mov eax, 0",
+    "mov edx, 0x7fffffff",
+    "wrmsr",
+    "out 0xf0, al",
+    "sti",
+    "2: hlt",
+    "jmp 2b",
+);
+
+/// The state of a guest that uses the timer with this entry in the vector table.
+fn with_timer(entry: u32) -> (Vm, VcpuState) {
+    let vm = vm(1);
+    vm.write_ram(HANDLER, end()).unwrap();
+    let vector = u64::from(entry as u8);
+    vm.write_ram(vector * 4, &(HANDLER as u32).to_le_bytes())
+        .unwrap();
+    let mut vcpu = vm.create_vcpus().unwrap().remove(0);
+    start(&vm, &mut vcpu, use_timer(), |r| {
+        r.general.rdx = entry.into();
+    });
+    run_to_stop(&mut vcpu);
+    let state = vcpu.state().unwrap();
+    (vm, state)
+}
+
+const TSC_DEADLINE_MODE: u32 = 2 << 17;
+
+#[test]
+fn the_tsc_deadline_is_written_last_and_arrives() {
+    const FAR: u64 = 0x7fff_ffff << 32;
+    let (vm, state) = with_timer(TSC_DEADLINE_MODE | 0x41);
+    assert_eq!(state.lapic.timer().mode, Some(TimerMode::TscDeadline));
+    assert_eq!(state.tsc_deadline, FAR);
+    assert!(
+        state
+            .msrs
+            .iter()
+            .all(|m| m.index != 0x6e0 && m.index != 0x10)
+    );
+    restore(&vm, std::slice::from_ref(&state));
+
+    // Now it is over.
+    let mut soon = state;
+    soon.tsc_deadline = 1;
+    let new = crate::vm(1);
+    let mut ram = vec![0; RAM_SIZE as usize];
+    vm.read_ram(0, &mut ram).unwrap();
+    new.write_ram(0, &ram).unwrap();
+    let vcpus = new.create_vcpus_to_restore().unwrap();
+    let mut restored = finish(vcpus, vec![soon]).unwrap();
+    assert_eq!(restored.timer_interrupts_added, []);
+    run_to_end(&mut restored.vcpus[0]);
+}
+
+#[test]
+fn a_timer_without_a_deadline_gets_one_interrupt_and_is_counted() {
+    let (vm, mut state) = with_timer(TSC_DEADLINE_MODE | 0x41);
+    state.tsc_deadline = 0;
+    let added = |change: fn(&mut VcpuState)| {
+        let mut state = state.clone();
+        change(&mut state);
+        let new = crate::vm(1);
+        let mut ram = vec![0; RAM_SIZE as usize];
+        vm.read_ram(0, &mut ram).unwrap();
+        new.write_ram(0, &ram).unwrap();
+        let vcpus = new.create_vcpus_to_restore().unwrap();
+        (new, finish(vcpus, vec![state]).unwrap())
+    };
+    let (_vm, mut restored) = added(|_| {});
+    assert_eq!(restored.timer_interrupts_added, [0]);
+    run_to_end(&mut restored.vcpus[0]);
+
+    // Nothing is missing here.
+    let changes: [fn(&mut VcpuState); 5] = [
+        |s| s.tsc_deadline = u64::MAX,
+        |s| set_lapic(s, 0x320, TSC_DEADLINE_MODE | 1 << 16 | 0x41),
+        |s| set_lapic(s, 0x320, 0x41),
+        |s| set_lapic(s, 0x220, 2),
+        |s| set_lapic(s, 0x120, 2),
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let (_vm, restored) = added(change);
+        assert_eq!(restored.timer_interrupts_added, [], "{index}");
+    }
+}
+
+#[test]
+fn a_counting_timer_continues() {
+    let (vm, state) = with_timer(0x41);
+    let timer = state.lapic.timer();
+    assert_eq!(timer.mode, Some(TimerMode::OneShot));
+    assert_eq!((timer.initial, state.tsc_deadline), (u32::MAX, 0));
+    assert!(timer.remaining > 0 && timer.remaining < u32::MAX);
+
+    let new = crate::vm(1);
+    let vcpus = new.create_vcpus_to_restore().unwrap();
+    let restored = finish(vcpus, vec![state.clone()]).unwrap();
+    let now = restored.vcpus[0].state().unwrap().lapic.timer();
+    assert!(now.remaining > 0 && now.remaining <= timer.remaining);
+    drop(vm);
+
+    // It ends while the state is compared, or later.
+    let mut state = state;
+    let mut lapic = state.lapic;
+    lapic.set_timer_remaining(1);
+    state.lapic = lapic;
+    let new = crate::vm(1);
+    new.write_ram(CODE, use_timer()).unwrap();
+    new.write_ram(HANDLER, end()).unwrap();
+    new.write_ram(0x41 * 4, &(HANDLER as u32).to_le_bytes())
+        .unwrap();
+    let vcpus = new.create_vcpus_to_restore().unwrap();
+    let mut restored = finish(vcpus, vec![state]).unwrap();
+    run_to_end(&mut restored.vcpus[0]);
 }

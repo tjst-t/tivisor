@@ -19,7 +19,7 @@ use tivisor::rtc::Rtc;
 use tivisor::serial::{self, Serial};
 use tivisor::topology::Topology;
 use tivisor::vcpu::{Stop, Vcpu};
-use tivisor::vcpu_state::PreparedVcpu;
+use tivisor::vcpu_state::ClocksSet;
 use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::vm::{Vm, VmBuilder};
 
@@ -1586,13 +1586,13 @@ fn every_state_of_linux_can_be_restored() {
             let states = paused.on_each(Vcpu::state).unwrap();
             controls.threads.resume(TIMEOUT).unwrap();
             let vm = VmBuilder::new(&host, &map, Topology::one_package(machine.vcpus));
-            let vcpus = vm.unwrap().build().create_vcpus_to_restore().unwrap();
-            for (vcpu, state) in vcpus.into_iter().zip(states) {
-                let state = state.unwrap();
-                let result = vcpu.prepare(state.clone()).and_then(PreparedVcpu::finish);
-                let state = (state.general, state.special, state.events);
-                result.unwrap_or_else(|e| panic!("{e}: {state:#x?}"));
-            }
+            let new = vm.unwrap().build().create_vcpus_to_restore().unwrap();
+            let states: Vec<_> = states.into_iter().map(Result::unwrap).collect();
+            let result = new.prepare(states.clone()).and_then(|prepared| {
+                let clocks = ClocksSet::as_in_a_new_vm(&prepared);
+                prepared.finish(clocks)
+            });
+            result.unwrap_or_else(|e| panic!("{e}: {states:#x?}"));
             count += 1;
         }
         // Until the programs run on all CPUs.

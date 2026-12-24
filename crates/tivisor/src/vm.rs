@@ -23,7 +23,7 @@ pub use crate::memory::{RamAllocation, RamStatus};
 use crate::range_map::AddressRange;
 use crate::topology::{Topology, TopologyError};
 use crate::vcpu::Vcpu;
-use crate::vcpu_state::NewVcpu;
+use crate::vcpu_state::{MsrList, NewVcpus};
 
 /// Why an operation on a VM failed.
 #[derive(Debug)]
@@ -129,6 +129,8 @@ pub struct VmBuilder {
     resources: Arc<VmResources>,
     interrupts: Interrupts,
     supported_cpuid: CpuId,
+    listed_msrs: Vec<u32>,
+    feature_msrs: Vec<u32>,
     tsc_deadline: bool,
     topology: Topology,
     map: AddressMap,
@@ -161,6 +163,12 @@ impl VmBuilder {
         let supported_cpuid = kvm
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .map_err(kvm_error("read the supported CPUID"))?;
+        let listed_msrs = kvm
+            .get_msr_index_list()
+            .map_err(kvm_error("list the MSRs"))?;
+        let feature_msrs = kvm
+            .get_msr_feature_index_list()
+            .map_err(kvm_error("list the feature MSRs"))?;
         let ranges = map.ram_ranges();
         let bits = cpuid::physical_address_bits(&supported_cpuid);
         let used = ranges.iter().copied().chain(map.pci_windows().memory_64);
@@ -222,6 +230,8 @@ impl VmBuilder {
             resources,
             interrupts,
             supported_cpuid,
+            listed_msrs: listed_msrs.as_slice().to_vec(),
+            feature_msrs: feature_msrs.as_slice().to_vec(),
             tsc_deadline: kvm.check_extension(Cap::TscDeadlineTimer),
             topology,
             map: map.clone(),
@@ -235,6 +245,8 @@ impl VmBuilder {
             resources: self.resources,
             interrupts: self.interrupts,
             supported_cpuid: self.supported_cpuid,
+            listed_msrs: self.listed_msrs,
+            feature_msrs: self.feature_msrs,
             tsc_deadline: self.tsc_deadline,
             topology: self.topology,
             map: self.map,
@@ -314,6 +326,8 @@ pub struct Vm {
     resources: Arc<VmResources>,
     interrupts: Interrupts,
     supported_cpuid: CpuId,
+    listed_msrs: Vec<u32>,
+    feature_msrs: Vec<u32>,
     tsc_deadline: bool,
     topology: Topology,
     map: AddressMap,
@@ -355,9 +369,8 @@ impl Vm {
     }
 
     /// As [`Self::create_vcpus`], for vCPUs that get a saved state (S-L2).
-    pub fn create_vcpus_to_restore(&self) -> Result<Vec<NewVcpu>, VmError> {
-        let vcpus = self.create_vcpus()?;
-        Ok(vcpus.into_iter().map(NewVcpu::new).collect())
+    pub fn create_vcpus_to_restore(&self) -> Result<NewVcpus, VmError> {
+        Ok(NewVcpus::new(self.create_vcpus()?))
     }
 
     fn create_vcpu(&self, id: u32) -> Result<Vcpu, VmError> {
@@ -372,7 +385,8 @@ impl Vm {
             .map_err(kvm_error("build the CPUID"))?;
         fd.set_cpuid2(&cpuid).map_err(kvm_error("set the CPUID"))?;
         let vm = VmKeepAlive(Arc::clone(&self.resources));
-        Vcpu::new(id, fd, vm, self.interrupts.clone())
+        let msrs = MsrList::new(&self.listed_msrs, &self.feature_msrs, &cpuid);
+        Vcpu::new(id, fd, vm, self.interrupts.clone(), msrs)
     }
 
     /// Keeps the VM alive for a device that uses its descriptor.

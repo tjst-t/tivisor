@@ -231,9 +231,9 @@ fn describe_vcpu(vcpu: &Vcpu) -> String {
             let _ = write!(text, " state: {e}");
         }
     }
-    match vcpu.local_apic() {
-        Ok(apic) => {
-            let _ = write!(text, " {apic}");
+    match vcpu.interrupt_report() {
+        Ok(report) => {
+            let _ = write!(text, " {report}");
         }
         Err(e) => {
             let _ = write!(text, " LAPIC: {e}");

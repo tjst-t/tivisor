@@ -1,8 +1,9 @@
 //! The state of a vCPU, for saving and restoring a VM (S-L1, S-L2, D-6).
 //!
 //! [`Vcpu::state`] reads everything from a vCPU that is stopped. A state can only be
-//! given to a vCPU that has never run: [`Vm::create_vcpus_to_restore`] returns
-//! [`NewVcpu`]s, and only the last step returns a [`Vcpu`], which can run.
+//! given to a vCPU that has never run, and all vCPUs of a VM go through the steps
+//! together: [`Vm::create_vcpus_to_restore`] returns [`NewVcpus`], and only the last step
+//! returns [`Vcpu`]s, which can run.
 //!
 //! | Item | KVM calls | Step of S-L2 |
 //! |---|---|---|
@@ -12,11 +13,13 @@
 //! | x87, SSE, AVX and later extensions, PKRU | `GET_XSAVE2`, `SET_XSAVE` | 4 |
 //! | XCR0 | `XCRS` | 4 |
 //! | DR0 to DR3, DR6, DR7 | `DEBUGREGS` | 4 |
+//! | LAPIC, with what is left of its timer | `LAPIC` | 6 |
+//! | MSRs that `msrs.rs` lists | `MSRS` | 7 |
 //! | Exceptions, interrupts and NMIs on their way to the guest, the NMI mask, the interrupt shadow, SMM, a latched INIT, a triple fault | `VCPU_EVENTS` | 8 |
+//! | TSC deadline of the LAPIC timer | `MSRS` | 9 |
 //!
 //! Not part of the state:
 //!
-//! - MSRs and the LAPIC are not saved yet.
 //! - Nested virtualization is not saved. [`Vcpu::state`] fails if the guest uses it.
 //! - The vector of a SIPI. Reading the MP state makes KVM deliver it.
 //! - An SMI for a vCPU that waits for a SIPI. Linux 6.12 cannot restore both, and the VMs
@@ -27,8 +30,11 @@
 //! - The CPUID belongs to the configuration of the VM, and the TSC to its clocks.
 //!
 //! A state that comes from a file is not trusted. KVM refuses some wrong values, but it
-//! ignores or changes others without an error. [`PreparedVcpu::finish`] therefore reads
-//! everything again, and fails if anything differs. Some values that no CPU can have stay
+//! ignores or changes others without an error. [`PreparedVcpus::finish`] therefore reads
+//! everything again, and fails if anything differs. Only these values are not compared,
+//! because they change with the time or KVM calculates them: what is left of the timer of
+//! the LAPIC, the request of its interrupt, the processor priority, and the TSC deadline.
+//! Some values that no CPU can have stay
 //! as they are, such as reserved bits of RFLAGS. The guest then stops when it runs, and
 //! nothing else is harmed.
 
@@ -46,6 +52,14 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, KvmNestedStateBuffer, VcpuFd};
 
 use crate::vcpu::Vcpu;
+
+mod lapic;
+mod msrs;
+
+pub use lapic::{LapicState, Timer, TimerMode};
+pub use msrs::Msr;
+pub(crate) use msrs::MsrList;
+
 #[cfg(doc)]
 use crate::vm::Vm;
 
@@ -78,7 +92,7 @@ pub enum StateError {
         /// ID in the state.
         state: u32,
     },
-    /// The XSAVE data does not have the size that this host uses.
+    /// The XSAVE data is too short, or it is longer than on this host and the rest is not 0.
     XsaveSize {
         /// The size that KVM uses.
         expected: usize,
@@ -91,6 +105,18 @@ pub enum StateError {
     Conflict(&'static str, &'static str),
     /// KVM did not keep the value of this item.
     Changed(&'static str),
+    /// KVM did not keep the value of this MSR.
+    ChangedMsr(u32),
+    /// KVM refused to read this MSR.
+    ReadMsr(u32),
+    /// KVM refused the value of this MSR.
+    WriteMsr(u32),
+    /// The state has an MSR that this host or this guest does not have.
+    UnknownMsr(u32),
+    /// The state lacks this MSR.
+    MissingMsr(u32),
+    /// The state has this MSR more than once.
+    RepeatedMsr(u32),
 }
 
 impl fmt::Display for StateError {
@@ -111,6 +137,12 @@ impl fmt::Display for StateError {
             Self::Unknown(item) => write!(f, "the form of this item is unknown: {item}"),
             Self::Conflict(one, other) => write!(f, "the {one} contradicts the {other}"),
             Self::Changed(item) => write!(f, "KVM does not keep the value of this item: {item}"),
+            Self::ChangedMsr(index) => write!(f, "KVM does not keep the value of MSR {index:#x}"),
+            Self::ReadMsr(index) => write!(f, "cannot read MSR {index:#x}"),
+            Self::WriteMsr(index) => write!(f, "cannot write MSR {index:#x}"),
+            Self::UnknownMsr(index) => write!(f, "this VM does not have MSR {index:#x}"),
+            Self::MissingMsr(index) => write!(f, "the state lacks MSR {index:#x}"),
+            Self::RepeatedMsr(index) => write!(f, "the state has MSR {index:#x} twice"),
         }
     }
 }
@@ -145,6 +177,12 @@ pub struct VcpuState {
     pub xcr0: u64,
     /// The debug registers.
     pub debug: kvm_debugregs,
+    /// The LAPIC.
+    pub lapic: LapicState,
+    /// The MSRs, in any order.
+    pub msrs: Vec<Msr>,
+    /// When the timer of the LAPIC ends in the mode that uses the TSC, or 0.
+    pub tsc_deadline: u64,
     /// What the guest has not received yet, and what delays it.
     pub events: kvm_vcpu_events,
     /// Whether an SMI was removed from `events`. This is only for the log. A restore
@@ -153,8 +191,8 @@ pub struct VcpuState {
 }
 
 impl VcpuState {
-    /// The first item that differs.
-    fn difference(&self, other: &Self) -> Option<&'static str> {
+    /// Fails if this state, which KVM has now, is not the one that it was given.
+    fn check_kept(&self, given: &Self) -> Result<(), StateError> {
         // Names all fields, so that none can be forgotten.
         let Self {
             id,
@@ -164,20 +202,34 @@ impl VcpuState {
             xsave,
             xcr0,
             debug,
+            lapic,
+            msrs,
+            // Written later.
+            tsc_deadline: _,
             events,
             discarded_smi: _,
         } = self;
         let items = [
-            (*id == other.id, "ID"),
-            (*mp_state == other.mp_state, "MP state"),
-            (*general == other.general, "general registers"),
-            (*special == other.special, "special registers"),
-            (*xsave == other.xsave, "XSAVE data"),
-            (*xcr0 == other.xcr0, "XCR0"),
-            (*debug == other.debug, "debug registers"),
-            (*events == other.events, "events"),
+            (*id == given.id, "ID"),
+            (*mp_state == given.mp_state, "MP state"),
+            (*general == given.general, "general registers"),
+            (*special == given.special, "special registers"),
+            (*xsave == given.xsave, "XSAVE data"),
+            (*xcr0 == given.xcr0, "XCR0"),
+            (*debug == given.debug, "debug registers"),
+            (
+                lapic.without_changes() == given.lapic.without_changes(),
+                "LAPIC",
+            ),
+            (*events == given.events, "events"),
         ];
-        items.iter().find(|(same, _)| !same).map(|(_, name)| *name)
+        if let Some((_, item)) = items.iter().find(|(same, _)| !same) {
+            return Err(StateError::Changed(item));
+        }
+        // Both are in the same order, but this state can have more.
+        let mut now = msrs.iter();
+        let lost = given.msrs.iter().find(|msr| !now.any(|m| m == *msr));
+        lost.map_or(Ok(()), |msr| Err(StateError::ChangedMsr(msr.index)))
     }
 }
 
@@ -209,6 +261,11 @@ impl Vcpu {
             xsave: xsave(self)?,
             xcr0: xcr0(fd)?,
             debug: debug_registers(fd)?,
+            msrs: self.msrs().read(fd)?,
+            // Before the LAPIC. If the timer ends in between, its interrupt is then in the
+            // LAPIC and does not get lost.
+            tsc_deadline: msrs::read_tsc_deadline(fd)?,
+            lapic: lapic(fd)?,
             // Last, because the other calls can change the events.
             events: events(fd)?,
             discarded_smi: false,
@@ -221,75 +278,234 @@ impl Vcpu {
     }
 }
 
-/// A vCPU that has never run and still has its initial state.
-#[derive(Debug)]
-pub struct NewVcpu(Vcpu);
+/// Why the states of the vCPUs could not be restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreError {
+    /// The number of states is not the number of vCPUs.
+    Count {
+        /// Number of vCPUs.
+        vcpus: usize,
+        /// Number of states.
+        states: usize,
+    },
+    /// The state of one vCPU could not be restored.
+    Vcpu {
+        /// ID of the vCPU.
+        id: u32,
+        /// What failed.
+        error: StateError,
+    },
+}
 
-impl NewVcpu {
-    pub(crate) fn new(vcpu: Vcpu) -> Self {
-        Self(vcpu)
-    }
-
-    /// Writes the part of the state that does not depend on the clocks (step 4 of S-L2).
-    /// The RAM must already have its content.
-    ///
-    /// After an error, the VM is of no use.
-    pub fn prepare(self, state: VcpuState) -> Result<PreparedVcpu, StateError> {
-        let Self(vcpu) = self;
-        if state.id != vcpu.id() {
-            return Err(StateError::WrongVcpu {
-                vcpu: vcpu.id(),
-                state: state.id,
-            });
+impl fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Count { vcpus, states } => {
+                write!(f, "there are {states} states for {vcpus} vCPUs")
+            }
+            Self::Vcpu { id, error } => write!(f, "cannot restore vCPU {id}: {error}"),
         }
-        check_mp_state(state.mp_state)?;
-        check_events(&state.events)?;
-        let smi = &state.events.smi;
-        if state.mp_state == KVM_MP_STATE_INIT_RECEIVED && (smi.pending != 0 || smi.smm != 0) {
-            return Err(StateError::Conflict("MP state", "SMI"));
-        }
-        let fd = vcpu.fd();
-        fd.set_regs(&state.general)
-            .map_err(failed("write the general registers"))?;
-        set_special_registers(fd, &state.special)?;
-        // After the special registers, because writing them makes the first vCPU runnable if
-        // all registers are as after a reset.
-        fd.set_mp_state(kvm_mp_state {
-            mp_state: state.mp_state,
-        })
-        .map_err(failed("write the MP state"))?;
-        set_xsave(&vcpu, &state.xsave)?;
-        set_xcr0(fd, state.xcr0)?;
-        fd.set_debug_regs(&state.debug)
-            .map_err(failed("write the debug registers"))?;
-        Ok(PreparedVcpu { vcpu, state })
     }
 }
 
-/// A vCPU that has a part of its state, and needs the clocks of the VM next (step 5 of
-/// S-L2).
+impl std::error::Error for RestoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Count { .. } => None,
+            Self::Vcpu { error, .. } => Some(error),
+        }
+    }
+}
+
+/// All vCPUs of a VM. They have never run and still have their initial state.
 #[derive(Debug)]
-pub struct PreparedVcpu {
+pub struct NewVcpus(Vec<Vcpu>);
+
+impl NewVcpus {
+    pub(crate) fn new(vcpus: Vec<Vcpu>) -> Self {
+        Self(vcpus)
+    }
+
+    /// Writes the parts of the states that do not depend on the clocks (step 4 of S-L2),
+    /// and checks the others as far as possible. The states must be in the order of the
+    /// vCPUs. The RAM must already have its content.
+    ///
+    /// After an error, the VM is of no use.
+    pub fn prepare(self, states: Vec<VcpuState>) -> Result<PreparedVcpus, RestoreError> {
+        let Self(vcpus) = self;
+        if vcpus.len() != states.len() {
+            return Err(RestoreError::Count {
+                vcpus: vcpus.len(),
+                states: states.len(),
+            });
+        }
+        let prepare = |(vcpu, state): (Vcpu, _)| {
+            let id = vcpu.id();
+            prepare(vcpu, state).map_err(|error| RestoreError::Vcpu { id, error })
+        };
+        let vcpus = vcpus.into_iter().zip(states).map(prepare);
+        Ok(PreparedVcpus(vcpus.collect::<Result<_, _>>()?))
+    }
+}
+
+/// Proof that the clocks of a VM are set (step 5 of S-L2). The timers of the LAPICs begin
+/// to count when they are written, so this must come first.
+#[derive(Debug)]
+pub struct ClocksSet(());
+
+impl ClocksSet {
+    /// The guest gets the clocks of the new VM instead of those that were saved.
+    pub fn as_in_a_new_vm(_: &PreparedVcpus) -> Self {
+        Self(())
+    }
+}
+
+/// All vCPUs of a VM, with a part of their states. They need the clocks of the VM next.
+#[derive(Debug)]
+pub struct PreparedVcpus(Vec<PreparedVcpu>);
+
+/// All vCPUs of a VM, which can run now.
+#[derive(Debug)]
+pub struct RestoredVcpus {
+    /// The vCPUs, in the order of their IDs.
+    pub vcpus: Vec<Vcpu>,
+    /// IDs of those that get an interrupt of their timer at once, although it may not have
+    /// been due (TIME-07d).
+    pub timer_interrupts_added: Vec<u32>,
+}
+
+impl PreparedVcpus {
+    /// Writes the rest of the states (steps 6 to 9 of S-L2), and checks that KVM has kept
+    /// all of them. No vCPU can run before all of them are complete.
+    ///
+    /// After an error, the VM is of no use.
+    pub fn finish(self, clocks: ClocksSet) -> Result<RestoredVcpus, RestoreError> {
+        let mut restored = RestoredVcpus {
+            vcpus: Vec::with_capacity(self.0.len()),
+            timer_interrupts_added: Vec::new(),
+        };
+        for PreparedVcpu { vcpu, state } in self.0 {
+            let id = vcpu.id();
+            let result = set_lapic(&vcpu, &state, &clocks)
+                .and_then(|lapic| set_msrs(&vcpu, &state, lapic))
+                .and_then(|msrs| finish(&vcpu, &state, msrs))
+                .and_then(|()| set_timer(&vcpu, &state));
+            if result.map_err(|error| RestoreError::Vcpu { id, error })? {
+                restored.timer_interrupts_added.push(id);
+            }
+            restored.vcpus.push(vcpu);
+        }
+        Ok(restored)
+    }
+}
+
+#[derive(Debug)]
+struct PreparedVcpu {
     vcpu: Vcpu,
+    /// Checked, and in the form that KVM returns.
     state: VcpuState,
 }
 
-impl PreparedVcpu {
-    /// Writes the rest of the state (step 8 of S-L2), and checks that KVM has kept all of
-    /// it. The vCPU can run then.
-    ///
-    /// After an error, the VM is of no use.
-    pub fn finish(self) -> Result<Vcpu, StateError> {
-        let Self { vcpu, state } = self;
-        // Last, because writing registers discards exceptions.
-        vcpu.fd()
-            .set_vcpu_events(&state.events)
-            .map_err(failed("write the events"))?;
-        match vcpu.state()?.difference(&state) {
-            None => Ok(vcpu),
-            Some(item) => Err(StateError::Changed(item)),
-        }
+/// Step 4 of S-L2.
+fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError> {
+    if state.id != vcpu.id() {
+        return Err(StateError::WrongVcpu {
+            vcpu: vcpu.id(),
+            state: state.id,
+        });
     }
+    check_mp_state(state.mp_state)?;
+    check_events(&state.events)?;
+    let smi = &state.events.smi;
+    if state.mp_state == KVM_MP_STATE_INIT_RECEIVED && (smi.pending != 0 || smi.smm != 0) {
+        return Err(StateError::Conflict("MP state", "SMI"));
+    }
+    // Both are the same register. KVM would use the one that is written last.
+    if state.special.cr8 != u64::from(state.lapic.task_priority() >> 4) {
+        return Err(StateError::Conflict("CR8", "LAPIC"));
+    }
+    // KVM would ignore the value.
+    if state.tsc_deadline != 0 && state.lapic.timer().mode != Some(TimerMode::TscDeadline) {
+        return Err(StateError::Conflict("TSC deadline", "LAPIC"));
+    }
+    state.msrs = vcpu.msrs().sort(&state.msrs)?;
+    fit_xsave(&mut state.xsave, xsave_size(&vcpu)?)?;
+
+    let fd = vcpu.fd();
+    fd.set_regs(&state.general)
+        .map_err(failed("write the general registers"))?;
+    set_special_registers(fd, &state.special)?;
+    // After the special registers, because writing them makes the first vCPU runnable if all
+    // registers are as after a reset.
+    fd.set_mp_state(kvm_mp_state {
+        mp_state: state.mp_state,
+    })
+    .map_err(failed("write the MP state"))?;
+    set_xsave(&vcpu, &state.xsave)?;
+    set_xcr0(fd, state.xcr0)?;
+    fd.set_debug_regs(&state.debug)
+        .map_err(failed("write the debug registers"))?;
+    // All MSRs are written later. This finds out early whether the host has these (D-6).
+    msrs::write(fd, msrs::features(&state.msrs))?;
+    Ok(PreparedVcpu { vcpu, state })
+}
+
+/// Proof that the LAPIC of one vCPU is written.
+struct LapicSet(());
+
+/// Proof that the MSRs of one vCPU are written.
+struct MsrsSet(());
+
+/// Step 6 of S-L2.
+fn set_lapic(vcpu: &Vcpu, state: &VcpuState, _: &ClocksSet) -> Result<LapicSet, StateError> {
+    let result = vcpu.fd().set_lapic(&state.lapic.to_kvm());
+    result.map_err(failed("write the LAPIC"))?;
+    Ok(LapicSet(()))
+}
+
+/// Step 7 of S-L2.
+fn set_msrs(vcpu: &Vcpu, state: &VcpuState, _: LapicSet) -> Result<MsrsSet, StateError> {
+    msrs::write(vcpu.fd(), &state.msrs)?;
+    Ok(MsrsSet(()))
+}
+
+/// Step 8 of S-L2, and the comparison of everything until here.
+fn finish(vcpu: &Vcpu, state: &VcpuState, _: MsrsSet) -> Result<(), StateError> {
+    // After all registers, because writing them discards exceptions.
+    let result = vcpu.fd().set_vcpu_events(&state.events);
+    result.map_err(failed("write the events"))?;
+    vcpu.state()?.check_kept(state)
+}
+
+/// Step 9 of S-L2. Returns whether the guest gets an interrupt that it may not expect.
+fn set_timer(vcpu: &Vcpu, state: &VcpuState) -> Result<bool, StateError> {
+    let timer = state.lapic.timer();
+    // The deadline is 0 after the interrupt, and if the guest does not use the timer. It was
+    // also seen when the interrupt had not arrived, and then the timer never works again. An
+    // additional interrupt does no harm (TIME-07d).
+    let add = state.tsc_deadline == 0
+        && timer.mode == Some(TimerMode::TscDeadline)
+        && !timer.masked
+        && !state.lapic.is_requested(timer.vector)
+        && !state.lapic.is_in_service(timer.vector);
+    // 1 is always in the past.
+    msrs::write_tsc_deadline(vcpu.fd(), if add { 1 } else { state.tsc_deadline })?;
+    Ok(add)
+}
+
+/// Gives the data the size that KVM uses here. A host with more CPU features has more data,
+/// which is 0 for the features that no guest has used (S-L2).
+fn fit_xsave(data: &mut Vec<u8>, size: usize) -> Result<(), StateError> {
+    let found = data.len();
+    // KVM never returns less than this.
+    if found < size_of::<kvm_xsave>() || data.iter().skip(size).any(|byte| *byte != 0) {
+        return Err(StateError::XsaveSize {
+            expected: size,
+            found,
+        });
+    }
+    data.resize(size, 0);
+    Ok(())
 }
 
 // `_IOR(KVMIO, 0xcc, struct kvm_sregs2)`, `_IOW(KVMIO, 0xcd, struct kvm_sregs2)`,
@@ -375,13 +591,8 @@ fn xsave(vcpu: &Vcpu) -> Result<Vec<u8>, StateError> {
 }
 
 fn set_xsave(vcpu: &Vcpu, data: &[u8]) -> Result<(), StateError> {
-    let expected = xsave_size(vcpu)?;
-    if data.len() != expected {
-        return Err(StateError::XsaveSize {
-            expected,
-            found: data.len(),
-        });
-    }
+    // `fit_xsave` has made this true.
+    assert!(data.len() >= xsave_size(vcpu)?);
     // SAFETY: the kernel only reads, and not more bytes than it reported.
     check(unsafe { libc::ioctl(vcpu.fd().as_raw_fd(), KVM_SET_XSAVE, data.as_ptr()) })
         .map_err(failed("write the XSAVE data"))
@@ -413,6 +624,11 @@ fn debug_registers(fd: &VcpuFd) -> Result<kvm_debugregs, StateError> {
         0 => Ok(registers),
         _ => Err(StateError::Unknown("debug registers")),
     }
+}
+
+fn lapic(fd: &VcpuFd) -> Result<LapicState, StateError> {
+    let state = fd.get_lapic().map_err(failed("read the LAPIC"))?;
+    Ok(LapicState::from_kvm(&state))
 }
 
 fn events(fd: &VcpuFd) -> Result<kvm_vcpu_events, StateError> {
@@ -521,7 +737,7 @@ mod tests {
         assert!(!is_empty(&with_data));
     }
 
-    fn vm() -> Vm {
+    pub(super) fn vm() -> Vm {
         let host = Host::open().unwrap();
         let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
         let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
@@ -601,8 +817,10 @@ mod tests {
         let state = vcpu.state().unwrap();
         assert_eq!(state.events.triple_fault.pending, 1);
 
-        let new = vm().create_vcpus_to_restore().unwrap().remove(0);
-        let mut vcpu = new.prepare(state).unwrap().finish().unwrap();
+        let prepared = vm().create_vcpus_to_restore().unwrap().prepare(vec![state]);
+        let prepared = prepared.unwrap();
+        let clocks = ClocksSet::as_in_a_new_vm(&prepared);
+        let mut vcpu = prepared.finish(clocks).unwrap().vcpus.remove(0);
         let control = Control::new(DeviceBus::new(AddressMap::new([]).unwrap()).1).0;
         let end = vcpu.run(&NoBus, &control).unwrap_err();
         assert_eq!(end.reason, ExitReason::TripleFault);
@@ -641,6 +859,37 @@ mod tests {
         assert_eq!(registers.cs, segment(0));
         assert_eq!(registers.ds, without(0));
         assert_eq!(registers.ss, without(3));
+    }
+
+    #[test]
+    fn xsave_data_of_other_hosts_fits_if_nothing_is_lost() {
+        const SIZE: usize = 4096;
+        let data = |len| {
+            let mut data = vec![0; len];
+            data[SIZE - 1] = 1;
+            data
+        };
+        for (found, size) in [(SIZE, SIZE), (SIZE, 3 * SIZE), (3 * SIZE, SIZE)] {
+            let mut fitted = data(found);
+            fit_xsave(&mut fitted, size).unwrap();
+            assert_eq!(fitted, data(size));
+        }
+        for (mut lost, size) in [
+            (vec![0; SIZE - 1], SIZE),
+            (data(2 * SIZE + 1), SIZE),
+            (data(2 * SIZE), 2 * SIZE - 1),
+        ] {
+            let found = lost.len();
+            // The last byte.
+            if found > SIZE {
+                lost[found - 1] = 1;
+            }
+            let error = StateError::XsaveSize {
+                expected: size,
+                found,
+            };
+            assert_eq!(fit_xsave(&mut lost, size), Err(error));
+        }
     }
 
     #[test]

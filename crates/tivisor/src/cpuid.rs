@@ -15,9 +15,10 @@
 //! PDCM announces `IA32_PERF_CAPABILITIES`, which has the format of the LBR. Without it,
 //! guests also do not write performance counters in full width.
 //!
-//! The rest has no state, or has state that KVM lists or returns: XSAVE components (x87 to
-//! AVX-512, MPX, PKRU, AMX), performance counters, TSC deadline, `IA32_SPEC_CTRL`,
-//! `IA32_TSX_CTRL`, `IA32_UMWAIT_CONTROL`, and the paravirtual features of KVM.
+//! The rest has no state, or its state is saved: `vcpu_state.rs` has XSAVE components (x87
+//! to AVX-512, MPX, PKRU, AMX), and the table in `vcpu_state/msrs.rs` has the MSRs. That
+//! table adds the MTRRs and the machine check banks, which KVM does not list, and leaves out
+//! the MSRs of the features that are hidden here, which KVM lists and refuses to read.
 
 use kvm_bindings::{CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, kvm_cpuid_entry2};
 
