@@ -100,6 +100,43 @@ struct Engine {
     resetting: bool,
     /// To complete when the backend has no I/O.
     waiting: Vec<IoCompletion>,
+    /// The backend panicked when it was asked for its I/O. Nobody knows whether there is
+    /// some, so everything that waits for the end of it waits until the VM ends.
+    io_unknown: bool,
+    /// The backend panicked in its reset. The device does not work again in this VM.
+    unusable: bool,
+}
+
+/// A lock that the device thread cannot keep to itself.
+///
+/// The thread takes the lock again right after it has released it, for as long as the guest
+/// has requests. With one [`Mutex`], the control thread could lose against it for seconds,
+/// and all other devices and the end of the VM would wait too (D-28).
+struct EngineLock {
+    /// Whoever waits for `engine` holds this, so that nobody else can come first. The device
+    /// thread stops here until the control thread has had its turn.
+    next: Mutex<()>,
+    engine: Mutex<Engine>,
+}
+
+impl EngineLock {
+    fn new(engine: Engine) -> Self {
+        Self {
+            next: Mutex::new(()),
+            engine: Mutex::new(engine),
+        }
+    }
+
+    /// Waits for one turn of the device thread at most, except by rare accident.
+    fn lock(&self) -> MutexGuard<'_, Engine> {
+        let _next = lock(&self.next);
+        lock(&self.engine)
+    }
+}
+
+/// Calls the backend. A panic is a fault of this device only.
+fn contain<T>(f: impl FnOnce() -> T) -> Result<T, Fault> {
+    catch_unwind(AssertUnwindSafe(f)).map_err(|_| Fault::Bug)
 }
 
 /// The device without its PCI function. The device thread keeps it.
@@ -107,7 +144,7 @@ struct Core {
     memory: Arc<GuestMemory>,
     msix: Msix,
     registers: Mutex<Registers>,
-    engine: Mutex<Engine>,
+    engine: EngineLock,
     signal: Signal,
     failures: OnceLock<FailureReporter>,
 }
@@ -123,17 +160,42 @@ impl Core {
 
     /// Completes everything that waits for the end of I/O, if there is none.
     fn finish_io(&self, engine: &mut Engine) {
-        if engine.backend.has_io() {
+        if engine.waiting.is_empty() || self.has_io(engine) {
             return;
         }
         if std::mem::take(&mut engine.resetting) {
-            engine.backend.reset();
-            // The queues are gone, so nothing requests another interrupt. Only now may the
-            // guest see the end of the reset (S-Q4).
+            let result = contain(|| engine.backend.reset());
+            // The queues are gone, so nothing requests another interrupt.
             self.msix.discard_pending();
-            self.registers().reset();
+            match result {
+                Ok(()) => {
+                    if let Some(failures) = self.failures.get() {
+                        failures.recovered();
+                    }
+                    // Only now may the guest see the end of the reset (S-Q4).
+                    self.registers().reset();
+                }
+                Err(fault) => {
+                    engine.unusable = true;
+                    self.registers().refuse_reset();
+                    self.report(&fault);
+                }
+            }
         }
         engine.waiting.drain(..).for_each(IoCompletion::complete);
+    }
+
+    /// Whether the kernel still works on requests, or could do so.
+    fn has_io(&self, engine: &mut Engine) -> bool {
+        // Not asked again, because each panic writes to the log.
+        if engine.io_unknown {
+            return true;
+        }
+        contain(|| engine.backend.has_io()).unwrap_or_else(|fault| {
+            engine.io_unknown = true;
+            self.fail(engine, &fault);
+            true
+        })
     }
 
     fn start_if_allowed(&self, engine: &mut Engine, operations: &mut SlowOperations) {
@@ -147,35 +209,46 @@ impl Core {
                 return;
             }
         };
-        if let Err(e) = engine.backend.start(start.features, operations) {
-            self.fail(engine, &Fault::Host(e));
-            return;
-        }
-        let queues = start.rings.into_iter().enumerate().map(|(index, ring)| {
-            let limits = engine.backend.queue_limits(index);
-            let options = QueueOptions {
-                event_index: start.features & super::EVENT_INDEX != 0,
-                max_request: limits.max_request,
-                budget: limits.budget,
-            };
-            ring.map(|ring| Queue::start(ring, options))
+        let backend = &mut engine.backend;
+        let result = contain(|| {
+            backend.start(start.features, operations)?;
+            let queues = start.rings.into_iter().enumerate().map(|(index, ring)| {
+                let limits = backend.queue_limits(index);
+                let options = QueueOptions {
+                    event_index: start.features & super::EVENT_INDEX != 0,
+                    max_request: limits.max_request,
+                    budget: limits.budget,
+                };
+                ring.map(|ring| Queue::start(ring, options))
+            });
+            Ok(queues.collect())
         });
-        engine.queues = Queues {
-            list: queues.collect(),
-            first: 0,
+        let list = match result.and_then(|r| r.map_err(Fault::Host)) {
+            Ok(list) => list,
+            Err(fault) => {
+                self.fail(engine, &fault);
+                return;
+            }
         };
+        engine.queues = Queues { list, first: 0 };
         engine.state = State::Running;
         // The guest can have added requests already.
         self.signal.send();
     }
 
-    /// Stops the device until the guest resets it (S-Q5). The driver has set DRIVER_OK, so
-    /// it gets an interrupt.
+    /// Stops the device until the guest resets it (S-Q5). The driver gets an interrupt if it
+    /// has set DRIVER_OK.
     fn fail(&self, engine: &mut Engine, fault: &Fault) {
         engine.state = State::Stopped;
         engine.queues = Queues::default();
-        self.registers().set_needs_reset();
-        self.config_interrupt();
+        let started = {
+            let mut registers = self.registers();
+            registers.set_needs_reset();
+            registers.status() & registers::DRIVER_OK != 0
+        };
+        if started {
+            self.config_interrupt();
+        }
         self.report(fault);
     }
 
@@ -218,7 +291,7 @@ impl Core {
         )
     )]
     fn change_config(&self, change: impl FnOnce(&mut [u8])) {
-        let _engine = lock(&self.engine);
+        let _engine = self.engine.lock();
         let started = {
             let mut registers = self.registers();
             registers.change_config(change);
@@ -240,7 +313,7 @@ impl Core {
         if !self.registers().has_work() {
             return;
         }
-        let engine = &mut *lock(&self.engine);
+        let engine = &mut *self.engine.lock();
         // This is also called for changes of other devices while the reset waits. A second
         // write of 0 waits for the same reset.
         if engine.resetting {
@@ -253,6 +326,7 @@ impl Core {
                 engine.state = State::Starting(start);
                 self.start_if_allowed(engine, operations);
             }
+            Some(Work::Reset) if engine.unusable => self.registers().refuse_reset(),
             Some(Work::Reset) => {
                 engine.state = State::Stopped;
                 engine.queues = Queues::default();
@@ -264,7 +338,7 @@ impl Core {
     }
 
     fn enable_bus_master(&self, operations: &mut SlowOperations) {
-        let engine = &mut *lock(&self.engine);
+        let engine = &mut *self.engine.lock();
         engine.bus_master = true;
         self.msix.set_bus_master(true);
         self.start_if_allowed(engine, operations);
@@ -273,7 +347,7 @@ impl Core {
     }
 
     fn disable_bus_master(&self, io: IoCompletion) {
-        let engine = &mut *lock(&self.engine);
+        let engine = &mut *self.engine.lock();
         engine.bus_master = false;
         self.msix.set_bus_master(false);
         engine.waiting.push(io);
@@ -282,7 +356,7 @@ impl Core {
 
     /// Ends all use of the queues, because the VM is gone.
     fn close(&self) {
-        let mut engine = lock(&self.engine);
+        let mut engine = self.engine.lock();
         engine.state = State::Stopped;
         engine.queues = Queues::default();
     }
@@ -290,7 +364,7 @@ impl Core {
 
 impl thread::Work for Core {
     fn run(&self) -> bool {
-        let engine = &mut *lock(&self.engine);
+        let engine = &mut *self.engine.lock();
         self.finish_io(engine);
         // While a vCPU waits for the end of I/O, no other I/O begins, although the guest may
         // have allowed it again. Otherwise there could always be some, and it would wait
@@ -306,10 +380,10 @@ impl thread::Work for Core {
         } = engine;
         queues.next_turn();
         let mut batch = Batch::new(BATCH);
-        // A panic ends only this device. Its reset gives the backend a new start.
-        let result = catch_unwind(AssertUnwindSafe(|| backend.process(queues, &mut batch)));
+        // The reset of the device gives the backend a new start, also after a panic.
+        let result = contain(|| backend.process(queues, &mut batch));
         self.queue_interrupts(queues);
-        match result.unwrap_or(Err(Fault::Bug)) {
+        match result.flatten() {
             Ok(turn) => turn == Turn::Again,
             Err(fault) => {
                 self.fail(engine, &fault);
@@ -319,7 +393,7 @@ impl thread::Work for Core {
     }
 
     fn has_io(&self) -> bool {
-        lock(&self.engine).backend.has_io()
+        self.has_io(&mut self.engine.lock())
     }
 }
 
@@ -404,13 +478,15 @@ impl VirtioPci {
                 memory: host.memory,
                 msix,
                 registers: Mutex::new(Registers::new(description, vectors)),
-                engine: Mutex::new(Engine {
+                engine: EngineLock::new(Engine {
                     backend: create(signal.clone())?,
                     queues: Queues::default(),
                     state: State::Stopped,
                     bus_master: false,
                     resetting: false,
                     waiting: Vec::new(),
+                    io_unknown: false,
+                    unusable: false,
                 }),
                 signal,
                 failures: OnceLock::new(),
@@ -434,7 +510,7 @@ impl VirtioPci {
     }
 
     #[cfg(test)]
-    pub(super) fn memory_for_test(&self) -> &GuestMemory {
+    pub(super) fn memory_for_test(&self) -> &Arc<GuestMemory> {
         &self.core.memory
     }
 
@@ -478,7 +554,8 @@ impl VirtioPci {
                         // The device has not started, so nothing has to stop, and no
                         // interrupt is allowed.
                         registers.set_needs_reset();
-                        drop(registers);
+                        // With the lock, so that this does not come after a reset by another
+                        // vCPU, which ends the failure.
                         self.core.report(&violation.into());
                     }
                 }

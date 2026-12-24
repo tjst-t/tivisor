@@ -5,6 +5,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
 
 use tivisor::bus::ConfigChange;
 use tivisor::config_space::Decoding;
@@ -24,7 +25,7 @@ mod boot;
 #[path = "common/remote.rs"]
 mod remote;
 use boot::{cpio_files, elf, has_no_problems, kernel, program_output, virtio_rng_module};
-use remote::{Output, TIMEOUT};
+use remote::{Output, Remote, TIMEOUT};
 
 /// How often the program attaches the driver again.
 const REPEATS: usize = 20;
@@ -380,4 +381,200 @@ fn linux_reads_random_numbers() {
     assert!(numbers.iter().all(|n| n.len() == 32), "{numbers:?}");
     let different: BTreeSet<_> = numbers.iter().collect();
     assert_eq!(different.len(), numbers.len(), "{numbers:?}");
+}
+
+/// An entropy device, as a guest without interrupts uses it. The configuration space is
+/// enough for all registers, so notifications are the only accesses to the BAR.
+struct Driver {
+    slot: u32,
+    /// Offset of the capability for accesses through the configuration space.
+    window: u32,
+    /// Address of the queue. The buffer follows.
+    queue: u32,
+    requests: u16,
+}
+
+impl Driver {
+    const COMMAND: u32 = 0x04;
+    const BAR: u32 = 0x10;
+    const MEMORY_AND_BUS_MASTER: u32 = 0b110;
+    /// Offsets of the parts of the queue.
+    const AVAILABLE: u32 = 0x1000;
+    const USED: u32 = 0x2000;
+    const BUFFER: u32 = 0x3000;
+
+    /// Starts the device. Its BAR is at `bar` then.
+    fn start(guest: &mut Remote, slot: u32, bar: u32) -> Self {
+        const WINDOW: u32 = 5;
+        let mut driver = Self {
+            slot,
+            window: 0,
+            queue: 0x200_0000 + slot * 0x1_0000,
+            requests: 0,
+        };
+        let mut next = driver.config_read(guest, 0x34) & 0xff;
+        while driver.window == 0 {
+            assert_ne!(next, 0, "no capability");
+            let header = driver.config_read(guest, next);
+            if header & 0xff == 9 && header >> 24 == WINDOW {
+                driver.window = next;
+            }
+            next = header >> 8 & 0xff;
+        }
+        driver.move_bar(guest, bar);
+        driver.config_write(guest, Self::COMMAND, Self::MEMORY_AND_BUS_MASTER);
+
+        for (status, step) in [(0, 0), (1 | 2, 1), (1 | 2 | 8, 2)] {
+            driver.register(guest, 0x14, 1, status);
+            if step == 1 {
+                // VERSION_1
+                driver.register(guest, 0x08, 4, 1);
+                driver.register(guest, 0x0c, 4, 1);
+            }
+        }
+        let queue = driver.queue;
+        for (field, address) in [
+            (0x20, queue),
+            (0x28, queue + Self::AVAILABLE),
+            (0x30, queue + Self::USED),
+        ] {
+            driver.register(guest, field, 4, address);
+        }
+        driver.register(guest, 0x1c, 2, 1);
+        driver.register(guest, 0x14, 1, 1 | 2 | 4 | 8);
+        // All requests use the first descriptor: 64 bytes for the device to write.
+        for (offset, value) in [(0, queue + Self::BUFFER), (4, 0), (8, 64), (12, 2)] {
+            guest.write(queue + offset, value);
+        }
+        driver
+    }
+
+    fn select(&self, guest: &mut Remote, register: u32) {
+        guest.out32(0xcf8, 1 << 31 | self.slot << 11 | register);
+    }
+    fn config_read(&self, guest: &mut Remote, register: u32) -> u32 {
+        self.select(guest, register);
+        guest.in32(0xcfc)
+    }
+    fn config_write(&self, guest: &mut Remote, register: u32, value: u32) {
+        self.select(guest, register);
+        guest.out32(0xcfc, value);
+    }
+
+    /// Writes to the common configuration.
+    fn register(&self, guest: &mut Remote, offset: u32, len: u32, value: u32) {
+        for (at, value) in [(8, offset), (12, len), (16, value)] {
+            self.config_write(guest, self.window + at, value);
+        }
+    }
+
+    fn move_bar(&self, guest: &mut Remote, bar: u32) {
+        self.config_write(guest, Self::BAR, bar);
+        self.config_write(guest, Self::BAR + 4, 0);
+    }
+
+    /// Adds a request, but sends no notification.
+    fn offer(&mut self, guest: &mut Remote) {
+        self.requests += 1;
+        let index = u32::from(self.requests) << 16;
+        guest.write(self.queue + Self::AVAILABLE, index);
+    }
+
+    fn notify(guest: &mut Remote, bar: u32) {
+        guest.write(bar + 0x3000, 0);
+    }
+
+    /// Whether the device has processed all requests.
+    fn is_idle(&self, guest: &mut Remote) -> bool {
+        guest.read(self.queue + Self::USED) >> 16 == u32::from(self.requests)
+    }
+
+    #[track_caller]
+    fn wait(&self, guest: &mut Remote) {
+        let start = Instant::now();
+        while !self.is_idle(guest) {
+            assert!(start.elapsed() < TIMEOUT, "the device does not respond");
+        }
+    }
+
+    #[track_caller]
+    fn use_at(&mut self, guest: &mut Remote, bar: u32) {
+        self.offer(guest);
+        Self::notify(guest, bar);
+        self.wait(guest);
+    }
+
+    /// A notification at this address reaches no device.
+    #[track_caller]
+    fn is_not_at(&mut self, guest: &mut Remote, bar: u32) {
+        // The device can still have an earlier notification, but not many.
+        let reaches = (0..10).all(|_| {
+            self.offer(guest);
+            Self::notify(guest, bar);
+            std::thread::sleep(Duration::from_millis(50));
+            self.is_idle(guest)
+        });
+        assert!(!reaches, "the device is still at {bar:#x}");
+    }
+}
+
+/// KVM takes the notifications at the new place and no longer at the old one, also when
+/// another device was or will be there.
+#[test]
+fn notifications_follow_the_bar() {
+    const PLACES: [u32; 3] = [0xc000_0000, 0xc001_0000, 0xc002_0000];
+    let counts = [(); 2].map(|()| Arc::new(Counts::default()));
+    let for_devices = counts.clone();
+    let mut guest = Remote::start(Remote::create(
+        1,
+        0,
+        Box::new(move |vm, root, _| {
+            let thread = DeviceThread::new()?;
+            for (slot, counts) in (3..).zip(&for_devices) {
+                let device = VirtioPci::rng(vm, &thread)?;
+                let counts = Arc::clone(counts);
+                root.add(slot, Arc::new(Watched { device, counts }))?;
+            }
+            Ok(())
+        }),
+    ));
+    guest.wait_for_start();
+    let mut remote = guest;
+    let guest = &mut remote;
+    let [a, b, c] = PLACES;
+    let mut first = Driver::start(guest, 3, a);
+    let mut second = Driver::start(guest, 4, b);
+    first.use_at(guest, a);
+    second.use_at(guest, b);
+    for _ in 0..10 {
+        // The first device leaves its place, and the second one goes there.
+        first.move_bar(guest, c);
+        first.is_not_at(guest, a);
+        first.use_at(guest, c);
+        second.move_bar(guest, a);
+        second.use_at(guest, a);
+        first.is_not_at(guest, a);
+        first.move_bar(guest, b);
+        // This needs no notification, because one could have been lost.
+        first.wait(guest);
+        first.use_at(guest, b);
+        // Both exchange their places. For a moment they are at the same one.
+        first.move_bar(guest, a);
+        second.move_bar(guest, b);
+        first.use_at(guest, a);
+        second.use_at(guest, b);
+        // Without the memory bit there is nothing.
+        first.config_write(guest, Driver::COMMAND, 0b100);
+        first.is_not_at(guest, a);
+        first.config_write(guest, Driver::COMMAND, Driver::MEMORY_AND_BUS_MASTER);
+        first.wait(guest);
+        first.use_at(guest, a);
+    }
+    for counts in &counts {
+        // Otherwise KVM would have refused an address.
+        assert_eq!(counts.notifications.load(Ordering::Relaxed), 0);
+        assert!(counts.slow_operations.load(Ordering::Relaxed) >= 40);
+    }
+    remote.handle.end();
+    assert_eq!(remote.join().1.unwrap(), End::Requested);
 }

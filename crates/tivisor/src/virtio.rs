@@ -86,7 +86,7 @@ pub(crate) enum Fault {
     Violation(Violation),
     /// The host returned an error that cannot be told to the guest in another way.
     Host(io::Error),
-    /// The backend panicked, or returned a request to the wrong queue.
+    /// The backend panicked in any of its methods, or returned a request to the wrong queue.
     Bug,
 }
 
@@ -158,7 +158,8 @@ pub(crate) trait Backend: Send {
     }
 
     /// Forgets all requests, features and settings of the driver. [`Self::has_io`] is false
-    /// now. The queues are gone already, so the requests are only dropped.
+    /// now. The queues are gone already, so the requests are only dropped. After a panic in
+    /// here, the device does not work any more.
     fn reset(&mut self) {}
 }
 

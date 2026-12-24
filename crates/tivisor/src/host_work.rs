@@ -2,9 +2,10 @@
 //! when I/O is finished (S-E7, D-28), and that the device is broken (S-Q5).
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 /// Counts slow operations of the host kernel, for which there is a limit (D-28): adding
 /// or removing an ioeventfd, an irqfd or a memory region, for example.
@@ -73,8 +74,22 @@ impl UnfinishedIo {
     }
 }
 
-/// Why devices failed, for each slot, until the control thread has looked at it.
-type Failures = Arc<Mutex<BTreeMap<u8, String>>>;
+/// A failure that the operator does not know about yet.
+#[derive(Debug)]
+struct Failure {
+    error: String,
+    /// The device works again.
+    recovered: bool,
+    /// The control thread has seen this, but may not report it yet.
+    delayed: bool,
+}
+
+/// The failures of the devices, for each slot.
+type Failures = Arc<Mutex<BTreeMap<u8, Failure>>>;
+
+fn lock(failures: &Failures) -> MutexGuard<'_, BTreeMap<u8, Failure>> {
+    failures.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Lets a function tell the operator that its device does not work until the guest resets
 /// it (S-Q5).
@@ -86,13 +101,33 @@ pub struct FailureReporter {
 
 impl FailureReporter {
     /// Reports a failure. This does not block, and any thread can call it. However often
-    /// it is called, at most one failure of each device is stored.
+    /// it is called, only the last failure of each device is stored.
     pub fn report(&self, error: String) {
-        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_first = failures.insert(self.slot, error).is_none();
+        let mut failures = lock(&self.failures);
+        let old = failures.get(&self.slot);
+        let (is_new, delayed) = (old.is_none(), old.is_some_and(|f| f.delayed));
+        let failure = Failure {
+            error,
+            recovered: false,
+            delayed,
+        };
+        failures.insert(self.slot, failure);
         drop(failures);
-        if is_first && let Some(control) = self.control.upgrade() {
+        if is_new && let Some(control) = self.control.upgrade() {
             control.wake();
+        }
+    }
+
+    /// Reports that the device works again, because the guest has reset it. If the operator
+    /// was not told about the failure because of the limit for events, that is no longer
+    /// necessary. This does not block.
+    pub fn recovered(&self) {
+        if let Entry::Occupied(mut failure) = lock(&self.failures).entry(self.slot) {
+            if failure.get().delayed {
+                failure.remove();
+            } else {
+                failure.get_mut().recovered = true;
+            }
         }
     }
 }
@@ -118,9 +153,24 @@ impl ReportedFailures {
         }
     }
 
-    /// The failures since the last call.
-    pub(crate) fn take(&self) -> BTreeMap<u8, String> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    /// The failures that may be reported now. The others stay as long as the device does not
+    /// work.
+    pub(crate) fn take(&self, may_report: impl Fn(u8) -> bool) -> Vec<(u8, String)> {
+        let mut failures = lock(&self.0);
+        let now = failures.extract_if(.., |&slot, _| may_report(slot));
+        let now = now.map(|(slot, failure)| (slot, failure.error)).collect();
+        failures.retain(|_, failure| {
+            failure.delayed = true;
+            !failure.recovered
+        });
+        now
+    }
+
+    /// The slots whose failures were not reported because of the limit.
+    pub(crate) fn delayed(&self) -> Vec<u8> {
+        let failures = lock(&self.0);
+        let delayed = failures.iter().filter(|(_, failure)| failure.delayed);
+        delayed.map(|(&slot, _)| slot).collect()
     }
 }
 
@@ -184,6 +234,8 @@ impl HostWork {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU32;
+
     use super::*;
 
     #[test]
@@ -196,5 +248,51 @@ mod tests {
             operations.add(count);
             assert_eq!(operations.count(), u32::MAX);
         }
+    }
+
+    #[test]
+    fn a_failure_is_kept_until_it_is_reported_or_over() {
+        struct Counter(AtomicU32);
+        impl Wake for Counter {
+            fn wake(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let control = Arc::new(Counter(AtomicU32::new(0)));
+        let failures = ReportedFailures::default();
+        let weak: Weak<dyn Wake> = Arc::<Counter>::downgrade(&control);
+        let [first, second] = [1, 2].map(|slot| failures.reporter(slot, Weak::clone(&weak)));
+
+        // Although the device works again, nobody has decided about this failure yet.
+        first.report("a".into());
+        first.recovered();
+        assert_eq!(failures.take(|_| true), [(1, "a".into())]);
+        first.report("b".into());
+        first.recovered();
+        assert_eq!(failures.take(|_| false), []);
+        assert_eq!(failures.take(|_| true), []);
+
+        // The last error of each device is kept.
+        assert_eq!(control.0.load(Ordering::SeqCst), 2);
+        first.report("c".into());
+        first.report("d".into());
+        second.report("e".into());
+        assert_eq!(control.0.load(Ordering::SeqCst), 4);
+        assert_eq!(failures.delayed(), [0; 0]);
+        assert_eq!(failures.take(|slot| slot == 2), [(2, "e".into())]);
+        assert_eq!(failures.delayed(), [1]);
+        first.report("f".into());
+        assert_eq!(failures.delayed(), [1]);
+        assert_eq!(failures.take(|_| true), [(1, "f".into())]);
+        assert_eq!(failures.delayed(), [0; 0]);
+
+        first.report("g".into());
+        assert_eq!(failures.take(|_| false), []);
+        first.recovered();
+        assert_eq!(failures.take(|_| true), []);
+        // Nothing is left that could hide the next one.
+        first.report("h".into());
+        assert_eq!(control.0.load(Ordering::SeqCst), 6);
+        assert_eq!(failures.take(|_| true), [(1, "h".into())]);
     }
 }

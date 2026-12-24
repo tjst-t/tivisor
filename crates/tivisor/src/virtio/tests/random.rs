@@ -48,7 +48,7 @@ fn access(device: &Device, random: &mut Random) {
 
 /// Leads the device to a random step of its start.
 fn begin(device: &Device, random: &mut Random) {
-    let steps = random.within(0..5);
+    let steps = random.within(0..8).min(4);
     device.config_write_bytes(COMMAND, &[(MEMORY | BUS_MASTER) as u8]);
     if steps > 0 {
         device.set_status(0);
@@ -61,7 +61,7 @@ fn begin(device: &Device, random: &mut Random) {
     if steps > 2 {
         // Sometimes with rings that make no sense.
         let mut queue = device.enable_queue(0, 8);
-        if random.one_in(2) {
+        if !random.one_in(3) {
             (0..4).for_each(|head| queue.offer_buffer(head, 64));
         } else {
             let garbage: Vec<_> = (0..0x1000)
@@ -76,23 +76,56 @@ fn begin(device: &Device, random: &mut Random) {
     }
 }
 
-/// Two vCPUs use the same device at the same time. In the end it must work again, and the
-/// other device must never have stopped.
+/// Calls a function at the end, also after a panic.
+struct OnDrop<F: Fn()>(F);
+
+impl<F: Fn()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Two vCPUs use the same devices at the same time, while the I/O of the disk needs some time
+/// and the host refuses some ioeventfds. In the end the devices must work again, and the last
+/// one must never have stopped.
 fn run(seed: u64, accesses: u32) {
     println!("seed {seed:#x}");
     let (disk, state) = Disk::device();
-    state.immediate.store(true, Ordering::SeqCst);
+    let state = &state;
     let machine = &Machine::new([disk, rng(), rng()]);
-    let place = machine.device(SLOT + 1);
+    let places = [SLOT, SLOT + 1].map(|slot| machine.device(slot));
     // The other vCPUs cannot move a BAR to this address by accident.
     let quiet = Device {
         bar: machine.device(SLOT + 2).bar & !0xffff_ffff | 0x5a5a_0000,
         ..machine.device(SLOT + 2)
     };
     quiet.move_bar();
+    let running = &AtomicUsize::new(2);
+    // How often a vCPU changed a register while the disk had I/O in flight.
+    let busy = &AtomicUsize::new(0);
     std::thread::scope(|scope| {
+        // The kernel.
+        scope.spawn(move || {
+            let mut random = Random(seed ^ 0x5555);
+            while running.load(Ordering::SeqCst) > 0 {
+                state.immediate.store(random.one_in(4), Ordering::SeqCst);
+                for log in &machine.logs[..2] {
+                    let left = random.within(0..4) as usize;
+                    log.ioeventfds_left.store(left, Ordering::SeqCst);
+                }
+                for _ in 0..random.within(0..100) {
+                    std::thread::yield_now();
+                }
+                if state.in_flight() > 0 {
+                    state.finish_one();
+                }
+            }
+        });
         for vcpu in 0..2 {
             scope.spawn(move || {
+                let _end = OnDrop(|| {
+                    running.fetch_sub(1, Ordering::SeqCst);
+                });
                 let mut random = Random(seed.wrapping_add(vcpu));
                 for i in 0..accesses {
                     // The disk and the first entropy device, whose BARs can move.
@@ -104,8 +137,19 @@ fn run(seed: u64, accesses: u32) {
                         };
                         let [low, high] = [0x10, 0x14].map(|r| device.config_read(r));
                         device.bar = u64::from(high) << 32 | u64::from(low & !0xf);
-                        if i % 64 == 0 {
+                        // Most accesses to the disk should find it with I/O.
+                        let interval = if slot == SLOT { 8 } else { 64 };
+                        if i % interval == 0 {
                             begin(&device, &mut random);
+                        }
+                        if slot == SLOT && state.in_flight() > 0 {
+                            busy.fetch_add(1, Ordering::SeqCst);
+                            // A reset or a stop, which has to wait then.
+                            match random.within(0..8) {
+                                0 => device.set_status(0),
+                                1 => device.config_write_bytes(COMMAND, &[MEMORY as u8]),
+                                _ => {}
+                            }
                         }
                         access(&device, &mut random);
                     }
@@ -119,14 +163,47 @@ fn run(seed: u64, accesses: u32) {
             }
         });
     });
-    let device = place;
-    device.move_bar();
-    device.enable_pci();
-    device.reset();
-    device.messages();
-    device.config_write(device.msix(), 0);
-    let mut queue = device.start();
-    device.read_random(&mut queue);
+    let busy = busy.load(Ordering::SeqCst);
+    println!("{busy} accesses during I/O");
+    assert!(busy > 0);
+    for log in &machine.logs {
+        assert_eq!(log.duplicates.load(Ordering::SeqCst), 0);
+        log.ioeventfds_left.store(usize::MAX, Ordering::SeqCst);
+    }
+    let ended = &AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _end = OnDrop(|| ended.store(true, Ordering::SeqCst));
+        // Until the reset, the disk can begin some of the last requests.
+        scope.spawn(|| {
+            while !ended.load(Ordering::SeqCst) {
+                if state.in_flight() > 0 {
+                    state.finish_one();
+                }
+                std::thread::yield_now();
+            }
+        });
+        for device in places {
+            device.move_bar();
+            device.enable_pci();
+            device.reset();
+        }
+    });
+    for device in places {
+        device.messages();
+        device.config_write(device.msix(), 0);
+        let mut queue = device.start();
+        if device.slot != SLOT {
+            device.read_random(&mut queue);
+            continue;
+        }
+        state.immediate.store(false, Ordering::SeqCst);
+        queue.offer_buffer(0, 64);
+        device.notify(0);
+        wait_until("the request", || state.in_flight() == 1);
+        state.finish_one();
+        assert_eq!(queue.wait_for_used(), (0, 4));
+        wait_until("an interrupt", || device.messages() == [0x41]);
+    }
 }
 
 #[test]

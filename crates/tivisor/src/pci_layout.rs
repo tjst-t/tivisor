@@ -1,6 +1,5 @@
 //! Makes the BARs of the PCI functions and MMCONFIG appear and disappear (S-E5, D-28).
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Weak};
@@ -81,9 +80,9 @@ impl PciLayout {
         }
     }
 
-    /// The devices that failed since the last call.
-    pub(crate) fn take_device_failures(&self) -> BTreeMap<u8, String> {
-        self.device_failures.take()
+    /// The failures of devices that nobody knows about yet.
+    pub(crate) fn device_failures(&self) -> &ReportedFailures {
+        &self.device_failures
     }
 
     /// The BARs that the host refused since the last call.

@@ -5,6 +5,7 @@ mod faults;
 mod random;
 mod registers;
 mod requests;
+mod waits;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -51,8 +52,12 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
 #[derive(Default)]
 struct Log {
     messages: Mutex<Vec<Msi>>,
-    /// Addresses that KVM would watch.
+    /// Addresses that KVM would watch for this device.
     ioeventfds: Mutex<Vec<u64>>,
+    /// Those of all devices of the VM.
+    all_ioeventfds: Arc<Mutex<Vec<u64>>>,
+    /// How often an address was added that KVM watches already, which it refuses.
+    duplicates: AtomicUsize,
     /// How many more can be added before the host refuses.
     ioeventfds_left: AtomicUsize,
     /// Whether the host refuses to remove one.
@@ -67,17 +72,24 @@ impl Log {
             let refused = || io::Error::from_raw_os_error(libc::ENOSPC);
             let log = &ioeventfds;
             let mut list = log.ioeventfds.lock().unwrap();
+            let mut all = log.all_ioeventfds.lock().unwrap();
             if add {
                 let left = log.ioeventfds_left.load(Ordering::SeqCst);
                 let left = left.checked_sub(1).ok_or_else(refused)?;
+                if all.contains(&address) {
+                    log.duplicates.fetch_add(1, Ordering::SeqCst);
+                    return Err(io::Error::from_raw_os_error(libc::EEXIST));
+                }
                 log.ioeventfds_left.store(left, Ordering::SeqCst);
                 list.push(address);
+                all.push(address);
             } else {
                 if log.keep_ioeventfds.load(Ordering::SeqCst) {
                     return Err(refused());
                 }
                 let index = list.iter().position(|&a| a == address);
                 list.remove(index.expect("only what was added is removed"));
+                all.retain(|&a| a != address);
             }
             Ok(())
         });
@@ -117,8 +129,12 @@ impl Machine {
         let thread = DeviceThread::new().unwrap();
         let mut root = PciRoot::new();
         let mut logs = Vec::new();
+        let all_ioeventfds = Arc::default();
         for (slot, (description, create)) in (SLOT..).zip(devices) {
-            let log = Arc::new(Log::default());
+            let log = Arc::new(Log {
+                all_ioeventfds: Arc::clone(&all_ioeventfds),
+                ..Log::default()
+            });
             log.ioeventfds_left.store(usize::MAX, Ordering::SeqCst);
             let device = VirtioPci::new(log.host(&memory), &thread, &description, create);
             root.add(slot, device.unwrap()).unwrap();
@@ -475,12 +491,25 @@ struct DiskState {
     /// Features of the last start.
     features: Mutex<Option<u64>>,
     refuse_start: AtomicBool,
-    panic: AtomicBool,
+    /// The method that panics.
+    panic_in: Mutex<Option<&'static str>>,
     /// End all requests at once instead of waiting for the test.
     immediate: AtomicBool,
+    /// How often [`Backend::process`] was called.
+    turns: AtomicUsize,
 }
 
 impl DiskState {
+    fn panic_in(&self, method: impl Into<Option<&'static str>>) {
+        *self.panic_in.lock().unwrap() = method.into();
+    }
+
+    /// Called at the beginning of each method.
+    fn enter(&self, method: &'static str) {
+        let panics = *self.panic_in.lock().unwrap() == Some(method);
+        assert!(!panics, "asked to panic");
+    }
+
     fn in_flight(&self) -> usize {
         self.in_flight.lock().unwrap().len()
     }
@@ -536,6 +565,7 @@ impl Disk {
 
 impl Backend for Disk {
     fn queue_limits(&self, _: usize) -> QueueLimits {
+        self.state.enter("queue_limits");
         QueueLimits {
             max_request: 1 << 20,
             budget: Arc::clone(&self.budget),
@@ -544,6 +574,7 @@ impl Backend for Disk {
 
     fn start(&mut self, features: u64, operations: &mut SlowOperations) -> io::Result<()> {
         operations.add(1);
+        self.state.enter("start");
         if self.state.refuse_start.load(Ordering::SeqCst) {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
@@ -552,11 +583,13 @@ impl Backend for Disk {
     }
 
     fn process(&mut self, queues: &mut Queues, batch: &mut Batch) -> Result<Turn, Fault> {
-        assert!(!self.state.panic.load(Ordering::SeqCst), "asked to panic");
+        self.state.turns.fetch_add(1, Ordering::SeqCst);
+        self.state.enter("process");
         for (index, request) in std::mem::take(&mut *self.state.finished.lock().unwrap()) {
-            request.write(0, b"done").unwrap();
+            // The buffer can be too short in the test with random requests.
+            let written = request.write(0, b"done").map_or(0, |()| 4);
             let queue = queues.get(index).expect("a request came from it");
-            queue.complete([request.finish(Written::Ranges(&[]), 4)])?;
+            queue.complete([request.finish(Written::Ranges(&[]), written)])?;
         }
         let mut turn = Turn::Finished;
         for index in queues.order() {
@@ -582,10 +615,12 @@ impl Backend for Disk {
     }
 
     fn has_io(&self) -> bool {
+        self.state.enter("has_io");
         self.state.in_flight() != 0
     }
 
     fn reset(&mut self) {
+        self.state.enter("reset");
         assert!(!self.has_io());
         self.state.finished.lock().unwrap().clear();
         *self.state.features.lock().unwrap() = None;

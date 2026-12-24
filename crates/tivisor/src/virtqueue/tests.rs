@@ -495,14 +495,15 @@ fn descriptor_in_use_is_rejected() {
     driver.offer(0);
     assert_eq!(take(&mut queue).unwrap_err(), Violation::HeadInUse(0));
 
-    // The I/O of the device can still end, but the ring stays as it is. The first
-    // request causes no interrupt any more.
+    // The I/O of the device can still end, but the ring stays as it is. Only the first
+    // request causes an interrupt, because the guest can see its result.
     assert_eq!(queue.stop(), 1);
     driver.memory.start_recording();
     let result = queue.complete([done(second, 0)]);
     let expected = CompleteError::Violation(Violation::HeadInUse(0));
     assert_eq!(result, Err(expected));
     assert_eq!(changed(&driver.memory), [], "wrote after the violation");
+    assert!(queue.needs_interrupt());
     assert!(!queue.needs_interrupt());
     assert_eq!(queue.stop(), 0);
     assert_eq!(driver.used_index(), 1);

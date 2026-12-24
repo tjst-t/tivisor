@@ -1,6 +1,10 @@
 //! Drivers that break the rules, and a host that refuses something (S-Q5).
 
+use std::sync::Weak;
+
+use super::requests::LoneDisk;
 use super::*;
+use crate::host_work::{ReportedFailures, Wake};
 use crate::pci::{PciFunction, SlowOperations};
 use crate::range_map::AddressRange;
 
@@ -29,11 +33,14 @@ fn a_violation_stops_only_this_device() {
         queue.offer(100);
         device.notify(0);
         wait_until("NEEDS_RESET", || device.status() == RUNNING | NEEDS_RESET);
+        // The guest can see the result of the first request, so it gets that interrupt too.
+        assert_eq!(queue.wait_for_used(), (0, 64));
         let mut messages = Vec::new();
         wait_until("both interrupts", || {
             messages.extend(device.messages());
-            messages.contains(&0x40)
+            messages.len() >= 2
         });
+        assert_eq!(messages, [0x41, 0x40]);
         // The configuration interrupt also sets its bit with MSI-X.
         assert_eq!(device.read8(pci::ISR), 0b10);
 
@@ -172,13 +179,13 @@ fn a_bug_in_a_backend_stops_only_this_device() {
     let (disk, state) = Disk::device();
     let machine = Machine::new([disk, rng()]);
     let device = machine.first();
-    state.panic.store(true, Ordering::SeqCst);
+    state.panic_in("process");
     let _queue = device.start();
     wait_until("NEEDS_RESET", || device.status() == RUNNING | NEEDS_RESET);
     assert_eq!(failure(&machine), "a bug in the VMM");
     let other = machine.device(SLOT + 1);
     other.read_random(&mut other.start());
-    state.panic.store(false, Ordering::SeqCst);
+    state.panic_in(None);
     device.reset();
     let mut queue = device.start();
     queue.offer_buffer(0, 64);
@@ -186,6 +193,120 @@ fn a_bug_in_a_backend_stops_only_this_device() {
     wait_until("the request", || state.in_flight() == 1);
     state.finish_one();
     queue.wait_for_used();
+}
+
+#[test]
+fn a_bug_during_the_start_stops_only_this_device() {
+    for method in ["start", "queue_limits"] {
+        let (disk, state) = Disk::device();
+        let machine = Machine::new([disk, rng()]);
+        let device = machine.first();
+        state.panic_in(method);
+        let queue = device.start();
+        assert_eq!(device.status(), RUNNING | NEEDS_RESET);
+        assert_eq!(device.messages(), [0x40]);
+        assert_eq!(failure(&machine), "a bug in the VMM");
+        drop(queue);
+        let other = machine.device(SLOT + 1);
+        other.read_random(&mut other.start());
+
+        state.panic_in(None);
+        device.reset();
+        let mut queue = device.start();
+        queue.offer_buffer(0, 64);
+        device.notify(0);
+        wait_until("the request", || state.in_flight() == 1);
+        state.finish_one();
+        assert_eq!(queue.wait_for_used(), (0, 4));
+    }
+}
+
+/// Nobody knows what such a backend does next, so the guest never sees the end of the reset.
+/// But the vCPU continues, because there is no I/O.
+#[test]
+fn a_device_whose_reset_fails_never_works_again() {
+    let (disk, state) = Disk::device();
+    let machine = Machine::new([disk, rng()]);
+    let device = machine.first();
+    device.start();
+    state.panic_in("reset");
+    device.set_status(0);
+    assert_eq!(device.status(), RUNNING | NEEDS_RESET);
+    assert_eq!(failure(&machine), "a bug in the VMM");
+    state.panic_in(None);
+    let turns = state.turns.load(Ordering::SeqCst);
+    for status in [0, RUNNING, 0] {
+        device.set_status(status);
+        assert_eq!(device.status(), RUNNING | NEEDS_RESET);
+    }
+    device.enable_pci();
+    device.notify(0);
+    let other = machine.device(SLOT + 1);
+    other.read_random(&mut other.start());
+    // Neither does it keep the bus master bit from being turned off, nor the VM from ending.
+    device.config_write(COMMAND, MEMORY);
+    assert_eq!(state.turns.load(Ordering::SeqCst), turns);
+    assert_eq!(machine.end().0, ControlEnd::Unused);
+}
+
+/// There could be I/O that still writes to the RAM, so only the end of the VM ends the wait.
+#[test]
+fn a_device_with_unknown_io_never_ends_its_reset() {
+    let (disk, state) = Disk::device();
+    let machine = Machine::new([disk, rng()]);
+    let device = machine.first();
+    device.start();
+    state.panic_in("has_io");
+    let change = machine.bus().mmio_write(device.bar + common::STATUS, &[0]);
+    let handle = machine.handle.clone();
+    let reset = std::thread::spawn(move || handle.request(change.unwrap()));
+    wait_until("NEEDS_RESET", || device.status() == RUNNING | NEEDS_RESET);
+    assert_eq!(failure(&machine), "a bug in the VMM");
+    let other = machine.device(SLOT + 1);
+    other.read_random(&mut other.start());
+    // It is not asked again.
+    state.panic_in(None);
+    device.notify(0);
+    std::thread::sleep(WATCH);
+    assert!(!reset.is_finished());
+    assert_eq!(device.status(), RUNNING | NEEDS_RESET);
+    machine.handle.begin_end(|| {});
+    assert_eq!(reset.join().unwrap(), Outcome::Terminated);
+}
+
+/// The operator does not have to know about a failure that is already over.
+#[test]
+fn a_reset_ends_a_failure() {
+    struct Nobody;
+    impl Wake for Nobody {
+        fn wake(&self) {}
+    }
+    let failures = ReportedFailures::default();
+    let mut disk = LoneDisk::started();
+    let nobody = Weak::<Nobody>::new();
+    disk.device.connect(failures.reporter(SLOT, nobody));
+    for error in ["the VMM", "size 0"] {
+        if error == "size 0" {
+            // An error before the start.
+            disk.write(common::STATUS, &[ACKNOWLEDGE | DRIVER]);
+            disk.write(common::DRIVER_FEATURE_SELECT, &[1, 0, 0, 0]);
+            disk.write(common::DRIVER_FEATURE, &[1, 0, 0, 0]);
+            disk.write(common::STATUS, &[READY]);
+            disk.write(common::QUEUE_SIZE, &[0, 0]);
+            disk.write(common::QUEUE_ENABLE, &[1, 0]);
+        } else {
+            disk.state.panic_in("process");
+            disk.write(pci::NOTIFY, &[0, 0]);
+        }
+        wait_until("the failure", || {
+            assert_eq!(failures.take(|_| false), []);
+            failures.delayed() == [SLOT]
+        });
+        disk.state.panic_in(None);
+        assert!(disk.write(common::STATUS, &[0]));
+        disk.apply_registers();
+        assert_eq!(failures.delayed(), [0; 0]);
+    }
 }
 
 #[test]

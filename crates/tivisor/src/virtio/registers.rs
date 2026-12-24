@@ -168,6 +168,12 @@ impl Registers {
         self.start_requested = false;
     }
 
+    /// Ends the reset that the driver asked for without doing it. The driver never reads 0.
+    pub(super) fn refuse_reset(&mut self) {
+        self.reset_requested = false;
+        self.set_needs_reset();
+    }
+
     /// Whether [`Self::work`] would return something.
     pub(super) fn has_work(&self) -> bool {
         self.reset_requested || self.start_requested

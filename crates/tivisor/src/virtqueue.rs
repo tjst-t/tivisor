@@ -388,6 +388,8 @@ pub(crate) struct Queue {
     in_progress: u16,
     /// Entries added to the used ring since the last decision about an interrupt.
     undecided: u32,
+    /// The last decision, which was made when the queue failed.
+    owes_interrupt: bool,
     stopped: bool,
     violation: Option<Violation>,
 }
@@ -436,6 +438,7 @@ impl Queue {
             available: position.next_available,
             in_progress: 0,
             undecided: 0,
+            owes_interrupt: false,
             stopped: false,
             violation: None,
         }
@@ -471,6 +474,8 @@ impl Queue {
 
     /// Stops all use of the ring.
     fn fail(&mut self, violation: Violation) -> Violation {
+        // The guest can already see the requests that were returned before.
+        self.owes_interrupt = self.decide_interrupt();
         self.violation = Some(violation);
         self.place.leave();
         violation
@@ -620,11 +625,18 @@ impl Queue {
     }
 
     /// Whether the guest wants an interrupt for the requests that were returned since
-    /// the last call.
+    /// the last call. After a violation, this is still so for those from before it.
     #[must_use = "without the interrupt the guest can wait forever"]
     pub(crate) fn needs_interrupt(&mut self) -> bool {
+        if self.violation.is_some() {
+            return std::mem::take(&mut self.owes_interrupt);
+        }
+        self.decide_interrupt()
+    }
+
+    fn decide_interrupt(&mut self) -> bool {
         let added = std::mem::take(&mut self.undecided);
-        if added == 0 || self.violation.is_some() {
+        if added == 0 {
             return false;
         }
         // The guest writes its wish and then reads the index of the used ring. This

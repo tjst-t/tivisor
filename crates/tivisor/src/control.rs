@@ -197,7 +197,8 @@ pub enum Event {
         slot: u8,
     },
     /// The device in this slot stopped, because its driver broke a rule or the host returned
-    /// an error. It works again after the guest has reset it (S-Q5).
+    /// an error. It works again after the guest has reset it (S-Q5). If it fails again within
+    /// a minute, this is sent after that minute, unless the device works again by then.
     DeviceFailed {
         /// The slot.
         slot: u8,
@@ -376,6 +377,12 @@ impl Limits {
                 (self.on_event)(Event::IoNotFinished { slot });
             }
         }
+    }
+
+    /// When the next [`Event::DeviceFailed`] is allowed for this slot, unless there was none.
+    fn device_event_time(&self, slot: u8) -> Option<Instant> {
+        let last = self.device_event.get(&slot);
+        last.map(|&last| last + EVENT_INTERVAL)
     }
 
     /// Counts a delay that ends now.
@@ -634,9 +641,12 @@ impl Control {
         let delays = self.waiting.iter().filter_map(|w| w.until);
         let hidden = self.hidden.iter();
         let io = self.io.iter().filter(|io| !io.reported);
+        let pci = self.editor.pci.iter();
+        let failures = pci.flat_map(|pci| pci.device_failures().delayed());
         delays
             .chain(hidden.filter_map(|(bar, &since)| Some(self.hidden_event_time(bar, since?))))
             .chain(io.map(|io| self.io_event_time(io)))
+            .chain(failures.filter_map(|slot| self.limits.device_event_time(slot)))
             .chain(self.ending.iter().map(|e| e.next.min(e.deadline)))
             .min()
     }
@@ -699,12 +709,10 @@ impl Control {
         let Some(pci) = &self.editor.pci else {
             return;
         };
-        for (slot, error) in pci.take_device_failures() {
-            let last = self.limits.device_event.get(&slot);
-            if last.is_none_or(|&last| now >= last + EVENT_INTERVAL) {
-                self.limits.device_event.insert(slot, now);
-                (self.limits.on_event)(Event::DeviceFailed { slot, error });
-            }
+        let may_report = |slot| self.limits.device_event_time(slot).is_none_or(|t| now >= t);
+        for (slot, error) in pci.device_failures().take(may_report) {
+            self.limits.device_event.insert(slot, now);
+            (self.limits.on_event)(Event::DeviceFailed { slot, error });
         }
     }
 
@@ -728,6 +736,7 @@ mod tests {
     mod bus_master;
 
     use std::io;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
 
@@ -735,7 +744,7 @@ mod tests {
     use crate::address_map::AddressMap;
     use crate::bus::{Bus, Device, DeviceBus};
     use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
-    use crate::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations};
+    use crate::pci::{FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations};
     use crate::range_map::AddressRange;
 
     /// Limit for everything that must finish.
@@ -764,6 +773,7 @@ mod tests {
         /// Whether I/O is always in flight when the bus master bit is turned off.
         busy: AtomicBool,
         in_flight: Mutex<Vec<IoCompletion>>,
+        failures: OnceLock<FailureReporter>,
     }
 
     impl<D> Function<D> {
@@ -782,6 +792,7 @@ mod tests {
                 operations: Mutex::new(Ok(0)),
                 busy: AtomicBool::new(false),
                 in_flight: Mutex::default(),
+                failures: OnceLock::new(),
             })
         }
 
@@ -835,6 +846,9 @@ mod tests {
         }
         fn detach_bar(&self, _: u8, _: AddressRange, _: &mut SlowOperations) -> io::Result<()> {
             self.host_result()
+        }
+        fn connect(&self, failures: FailureReporter) {
+            assert!(self.failures.set(failures).is_ok());
         }
         fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
             let (Ok(count) | Err(count)) = *self.operations.lock().unwrap();
@@ -991,6 +1005,45 @@ mod tests {
         assert_eq!(handle.delay_statistics(), DelayStatistics::default());
         drop(handle);
         assert_eq!(ended.recv_timeout(TIMEOUT), Ok(ControlEnd::Unused));
+    }
+
+    /// Without that, a device that fails twice in a minute would stay broken and nobody would
+    /// know.
+    #[test]
+    fn a_failure_within_a_minute_is_reported_later_if_the_device_is_still_broken() {
+        let functions = [1, 2].map(|n| Function::new(Constant(n)));
+        let (_bus, handle, mut control) = control(functions.each_ref().map(|f| Arc::clone(f) as _));
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| {
+            let Event::DeviceFailed { slot, error } = event else {
+                panic!("{event:?}");
+            };
+            sender.send((slot, error, Instant::now())).unwrap();
+        });
+        // As if both devices had failed almost a minute ago.
+        let next = Instant::now() + Duration::from_secs(1);
+        for slot in [1, 2] {
+            let last = next.checked_sub(EVENT_INTERVAL).unwrap();
+            control.limits.device_event.insert(slot, last);
+        }
+        spawn(move || control.run());
+        let [first, second] = functions.each_ref().map(|f| f.failures.get().unwrap());
+        first.report("one".into());
+        second.report("two".into());
+        // The control thread sees both failures before the device recovers.
+        let update = || handle.request(ConfigChange::UpdatePci(None));
+        assert_eq!(update(), Outcome::Done);
+        assert_eq!(update(), Outcome::Done);
+        let in_time = Instant::now() < next;
+        first.recovered();
+        second.report("three".into());
+        let (slot, error, time) = events.recv_timeout(TIMEOUT).unwrap();
+        assert!(time >= next);
+        if in_time {
+            assert_eq!((slot, &*error), (2, "three"));
+            assert_eq!(update(), Outcome::Done);
+            assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
     }
 
     #[test]

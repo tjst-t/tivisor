@@ -497,14 +497,22 @@ fn lone_disk() -> (Arc<VirtioPci>, Arc<DiskState>) {
 }
 
 /// A device that works on its first request. The test takes the place of the control thread.
-struct LoneDisk {
-    device: Arc<VirtioPci>,
-    state: Arc<DiskState>,
-    work: HostWork,
+pub(super) struct LoneDisk {
+    pub(super) device: Arc<VirtioPci>,
+    pub(super) state: Arc<DiskState>,
+    pub(super) work: HostWork,
 }
 
 impl LoneDisk {
     fn with_request() -> Self {
+        let disk = Self::started();
+        disk.add_request(0);
+        wait_until("the request", || disk.state.in_flight() == 1);
+        disk
+    }
+
+    /// Its first queue has 256 entries.
+    pub(super) fn started() -> Self {
         let (device, state) = lone_disk();
         let work = HostWork::without_control();
         let mut disk = Self {
@@ -513,6 +521,13 @@ impl LoneDisk {
             work,
         };
         disk.device.bus_master_enabled(&mut disk.work.operations);
+        disk.start();
+        disk
+    }
+
+    /// The steps of a driver after a reset.
+    pub(super) fn start(&mut self) {
+        let disk = self;
         disk.write(common::DRIVER_FEATURE_SELECT, &[1, 0, 0, 0]);
         disk.write(common::DRIVER_FEATURE, &[1, 0, 0, 0]);
         disk.write(common::STATUS, &[ACKNOWLEDGE | DRIVER | FEATURES_OK]);
@@ -526,23 +541,20 @@ impl LoneDisk {
         disk.write(common::QUEUE_ENABLE, &[1, 0]);
         assert!(disk.write(common::STATUS, &[RUNNING]));
         disk.apply_registers();
-        disk.add_request(0);
-        wait_until("the request", || disk.state.in_flight() == 1);
-        disk
     }
 
     /// Returns whether the control thread has something to do.
-    fn write(&self, offset: u64, data: &[u8]) -> bool {
+    pub(super) fn write(&self, offset: u64, data: &[u8]) -> bool {
         self.device.bar_write(pci::BAR, offset, data).is_some()
     }
 
-    fn apply_registers(&mut self) {
+    pub(super) fn apply_registers(&mut self) {
         let (operations, mut wait_for_io) = self.work.for_function(SLOT);
         self.device.apply_registers(operations, &mut wait_for_io);
     }
 
     /// Adds the request with this number, counted from 0, and notifies the device.
-    fn add_request(&self, number: u16) {
+    pub(super) fn add_request(&self, number: u16) {
         // All use the same unused RAM as their buffer.
         let descriptor = 0x10_0000 + 16 * u64::from(number);
         let memory = self.device.memory_for_test();
@@ -553,7 +565,7 @@ impl LoneDisk {
         self.write(pci::NOTIFY, &[0, 0]);
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         let io = self.work.wait_for_io(SLOT);
         self.device
             .bus_master_disabled(&mut self.work.operations, io);

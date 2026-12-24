@@ -556,6 +556,8 @@ fn run_both(
                     }
                     (Err(_), Err(())) => {
                         Statistics::count(&statistics.violations);
+                        // The guest can see the requests from before the violation.
+                        assert_eq!(queue.needs_interrupt(), model.needs_interrupt(undecided));
                         break;
                     }
                     (result, expected) => panic!("{result:?} instead of {expected:?}"),
@@ -589,7 +591,10 @@ fn run_both(
                 let result = queue.resume_notifications();
                 let expected = model.available();
                 assert_eq!(result.is_ok(), expected.is_ok(), "{result:?}");
-                let Ok(available) = expected else { break };
+                let Ok(available) = expected else {
+                    assert_eq!(queue.needs_interrupt(), model.needs_interrupt(undecided));
+                    break;
+                };
                 seen = available;
                 assert_eq!(result, Ok(available != model.next_available));
             }
