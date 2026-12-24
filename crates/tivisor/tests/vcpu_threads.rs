@@ -891,6 +891,74 @@ fn all_threads_end_whatever_the_reason_is() {
     assert!(ends.iter().all(|&n| n > 0), "{ends:?}");
 }
 
+// Starts all other vCPUs, waits for them, and sends an SMI to the second one.
+machine_code!(
+    send_smi,
+    ".code16",
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400", // x2APIC mode
+    "wrmsr",
+    "mov ecx, 0x830",
+    "xor edx, edx",
+    "mov eax, 0xc4500", // INIT, to all others
+    "wrmsr",
+    "mov eax, 0xc4603", // SIPI with vector 3
+    "wrmsr",
+    "2: pause",
+    "cmp dword ptr [0x2000], 3",
+    "jne 2b",
+    "mov edx, 1",
+    "mov eax, 0x4200", // SMI
+    "wrmsr",
+    "3: jmp 3b",
+);
+
+machine_code!(
+    count_and_compute,
+    ".code16",
+    "xor ax, ax",
+    "mov ds, ax",
+    "lock inc dword ptr [0x2000]",
+    "2: jmp 2b",
+);
+
+/// Only one vCPU has the reason.
+#[test]
+fn an_smi_for_one_vcpu_is_the_only_failure() {
+    let host = host();
+    let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+    for _ in 0..20 {
+        let topology = Topology::one_package(4);
+        let vm = VmBuilder::new(&host, &map, topology).unwrap().build();
+        vm.write_ram(CODE, send_smi()).unwrap();
+        vm.write_ram(HANDLER, count_and_compute()).unwrap();
+        let mut vcpus = vm.create_vcpus().unwrap();
+        let mut r = vcpus[0].registers().unwrap();
+        r.special.cs.selector = 0;
+        r.special.cs.base = 0;
+        r.general.rip = CODE;
+        r.general.rflags = 2;
+        vcpus[0].set_registers(&r).unwrap();
+        let (bus, editor) = DeviceBus::new(map.clone());
+        let (handle, control) = Control::new(editor);
+        let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), handle).unwrap();
+        let (sender, ended) = mpsc::channel();
+        thread::spawn(move || sender.send(control.run()));
+        // It may already have failed.
+        let _ = threads.resume(TIMEOUT);
+        ended.recv_timeout(TIMEOUT).unwrap();
+        let failures = threads.end(TIMEOUT).unwrap().failures;
+        let [Failure::Abnormal(failure)] = failures.as_slice() else {
+            panic!("{failures:?}");
+        };
+        assert_eq!(
+            (failure.vcpu, &failure.reason),
+            (1, &ExitReason::SmiWithoutSmm)
+        );
+    }
+}
+
 /// The guest turns its power off when the pause has already begun.
 #[test]
 fn a_power_off_during_a_pause_ends_all_threads() {

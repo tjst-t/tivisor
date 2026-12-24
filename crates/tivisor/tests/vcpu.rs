@@ -594,6 +594,42 @@ fn internal_error_is_an_error_with_registers() {
     assert!(error.to_string().contains("KVM internal error"));
 }
 
+guest_code!(end, "out 0xf4, al");
+
+guest_code!(
+    send_smi,
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400", // x2APIC mode
+    "wrmsr",
+    "mov ecx, 0x830",
+    "xor edx, edx",
+    "mov eax, 0x4200", // SMI, to itself
+    "wrmsr",
+    "out 0xf4, al",
+);
+
+#[test]
+fn an_smi_is_an_error_with_its_reason() {
+    let (vm, other) = (vm(), vm());
+    let mut other = vcpu(&other, end(), |_| {});
+    let mut vcpu = vcpu(&vm, send_smi(), |_| {});
+    for _ in 0..2 {
+        let error = vcpu
+            .run(&EndPort(&EmptyBus, AtomicBool::new(false)), &no_control())
+            .expect_err("the guest cannot continue");
+        assert_eq!(error.reason, ExitReason::SmiWithoutSmm);
+        let text = error.to_string();
+        assert!(
+            text.contains("vCPU 0 stopped: the guest caused an SMI"),
+            "{text}"
+        );
+        assert!(text.contains("registers are unavailable"), "{text}");
+    }
+    run_to_end(&mut other, &EmptyBus);
+    run_to_end(&mut self::vcpu(&self::vm(), end(), |_| {}), &EmptyBus);
+}
+
 /// Switches to 64-bit mode with the first 2 MiB mapped to the same addresses.
 fn enter_long_mode(vm: &Vm, r: &mut Registers) {
     const PRESENT_WRITABLE: u64 = 0b11;

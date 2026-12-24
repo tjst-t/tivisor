@@ -4,8 +4,8 @@ use std::fmt;
 use std::os::fd::AsRawFd;
 
 use kvm_bindings::{
-    KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, Msrs, kvm_device_attr, kvm_fpu, kvm_msr_entry,
-    kvm_regs, kvm_segment, kvm_sregs,
+    KVM_RUN_X86_SMM, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, Msrs, kvm_device_attr, kvm_fpu,
+    kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 
@@ -74,8 +74,20 @@ pub enum ExitReason {
         /// The decoded exit.
         detail: String,
     },
+    /// The guest caused an SMI. TiVisor does not offer SMM, so it ends the VM.
+    SmiWithoutSmm,
     /// `KVM_RUN` itself failed.
     RunFailed(kvm_ioctls::Error),
+}
+
+/// Keeps only the failures that tell why the VM ended, if there are any.
+pub(crate) fn keep_causes<T>(failures: &mut Vec<T>, reason: impl Fn(&T) -> Option<&ExitReason>) {
+    let is_cause = |f: &T| reason(f) == Some(&ExitReason::SmiWithoutSmm);
+    let follows =
+        |f: &T| matches!(reason(f), Some(ExitReason::RunFailed(e)) if e.errno() == libc::EIO);
+    if failures.iter().any(is_cause) {
+        failures.retain(|f| !follows(f));
+    }
 }
 
 impl fmt::Display for ExitReason {
@@ -94,6 +106,9 @@ impl fmt::Display for ExitReason {
             ),
             Self::Unexpected { number, detail } => {
                 write!(f, "unexpected KVM exit {number} ({detail})")
+            }
+            Self::SmiWithoutSmm => {
+                write!(f, "the guest caused an SMI, but TiVisor does not offer SMM")
             }
             Self::RunFailed(e) => write!(f, "KVM_RUN failed: {e}"),
         }
@@ -527,7 +542,12 @@ impl Vcpu {
         };
         let exit = match self.fd.run() {
             Ok(exit) => exit,
-            Err(e) => return Step::from_error(e),
+            Err(e) => {
+                if e.errno() == libc::EIO && self.is_in_smm() {
+                    return Step::Abnormal(ExitReason::SmiWithoutSmm);
+                }
+                return Step::from_error(e);
+            }
         };
         match exit {
             VcpuExit::IoIn(port, data) => {
@@ -589,6 +609,11 @@ impl Vcpu {
         }
     }
 
+    /// Whether the vCPU was in SMM at the end of the last `KVM_RUN`.
+    fn is_in_smm(&mut self) -> bool {
+        u32::from(self.fd.get_kvm_run().flags) & KVM_RUN_X86_SMM != 0
+    }
+
     /// Size of one element of the current port access.
     ///
     /// String instructions transfer several elements in one exit, and `VcpuExit`
@@ -636,6 +661,26 @@ mod tests {
             step(libc::EFAULT),
             Step::Abnormal(ExitReason::RunFailed(kvm_ioctls::Error::new(libc::EFAULT)))
         );
+    }
+
+    #[test]
+    fn failures_that_follow_from_an_smi_are_left_out() {
+        let failed = |errno| ExitReason::RunFailed(kvm_ioctls::Error::new(errno));
+        let (smi, eio, other) = (
+            ExitReason::SmiWithoutSmm,
+            failed(libc::EIO),
+            failed(libc::EFAULT),
+        );
+        let kept = |reasons: &[&ExitReason]| {
+            // A thread that panicked has no reason.
+            let reasons = reasons.iter().map(|r| Some((*r).clone())).chain([None]);
+            let mut reasons: Vec<_> = reasons.collect();
+            keep_causes(&mut reasons, Option::as_ref);
+            assert_eq!(reasons.pop(), Some(None));
+            reasons.into_iter().flatten().collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&[&eio, &smi, &other, &eio]), [smi, other.clone()]);
+        assert_eq!(kept(&[&eio, &other]), [eio, other]);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::bus::Bus;
 use crate::control::ControlHandle;
 use crate::stop::{REPEAT, StopHandle};
-use crate::vcpu::{AbnormalExit, ExitReason, Stop, Vcpu};
+use crate::vcpu::{AbnormalExit, ExitReason, Stop, Vcpu, keep_causes};
 use crate::vm::VmError;
 
 /// What all vCPUs have to do.
@@ -52,21 +52,28 @@ struct State {
 /// Why vCPUs have failed until now, except for triple faults, which can be a reset. This is
 /// known before the threads have ended, and keeps nothing of the VM.
 #[derive(Debug, Default)]
-pub(crate) struct Failures(Mutex<Vec<String>>);
+pub(crate) struct Failures(Mutex<Vec<(Option<ExitReason>, String)>>);
 
 impl Failures {
-    fn lock(&self) -> MutexGuard<'_, Vec<String>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<(Option<ExitReason>, String)>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn add(&self, failure: String) {
+        self.lock().push((None, failure));
+    }
+
+    fn add_exit(&self, exit: &AbnormalExit) {
+        let failure = (Some(exit.reason.clone()), exit.to_string());
         self.lock().push(failure);
     }
 
     /// The text of all failures, or `None` if there is none.
     pub(crate) fn text(&self) -> Option<String> {
-        let failures = self.lock();
-        (!failures.is_empty()).then(|| failures.join("\n"))
+        let mut failures = self.lock().clone();
+        keep_causes(&mut failures, |(reason, _)| reason.as_ref());
+        let texts: Vec<_> = failures.into_iter().map(|(_, text)| text).collect();
+        (!texts.is_empty()).then(|| texts.join("\n"))
     }
 }
 
@@ -398,7 +405,7 @@ impl VcpuThreads {
                         && e.reason != ExitReason::TripleFault
                     {
                         // Before anybody can see that this vCPU ends.
-                        end.shared.failures.add(e.to_string());
+                        end.shared.failures.add_exit(e);
                     }
                     (vcpu, result)
                 });
@@ -478,6 +485,10 @@ impl VcpuThreads {
                 Err(_) => ended.failures.push(Failure::Panicked(id)),
             }
         }
+        keep_causes(&mut ended.failures, |failure| match failure {
+            Failure::Abnormal(e) => Some(&e.reason),
+            Failure::Panicked(_) => None,
+        });
         if !left.is_empty() {
             return Err(NotEnded {
                 vcpus: left,
@@ -577,5 +588,31 @@ impl Paused<'_> {
         results.sort_unstable_by_key(|(id, _)| *id);
         let results: Vec<_> = results.into_iter().map(|(_, result)| result).collect();
         (results.len() == count).then_some(results)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_text_has_the_cause_of_the_failures() {
+        let exit = |vcpu, reason| {
+            let source = kvm_ioctls::Error::new(libc::EIO);
+            let operation = "read the general registers";
+            AbnormalExit {
+                vcpu,
+                reason,
+                registers: Err(VmError::Kvm { operation, source }),
+            }
+        };
+        let follows = || ExitReason::RunFailed(kvm_ioctls::Error::new(libc::EIO));
+        let failures = Failures::default();
+        failures.add_exit(&exit(0, follows()));
+        assert!(failures.text().unwrap().contains("vCPU 0"));
+        let cause = exit(1, ExitReason::SmiWithoutSmm);
+        failures.add_exit(&cause);
+        failures.add_exit(&exit(2, follows()));
+        assert_eq!(failures.text(), Some(cause.to_string()));
     }
 }
