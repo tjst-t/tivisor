@@ -42,7 +42,11 @@ pub(crate) fn tables(apic_ids: &[u32], map: &AddressMap) -> Vec<u8> {
     };
     let facs = add(&facs());
     let dsdt = add(&dsdt(map));
-    let listed = [add(&fadt(facs, dsdt)), add(&madt(apic_ids)), add(&mcfg())];
+    let listed = [
+        add(&fadt(facs, dsdt, apic_ids.len())),
+        add(&madt(apic_ids)),
+        add(&mcfg()),
+    ];
     let xsdt = add(&xsdt(&listed));
     tables[..RSDP_LEN].copy_from_slice(&rsdp(xsdt));
     tables
@@ -105,7 +109,7 @@ fn facs() -> [u8; 64] {
 ///
 /// Registers that do not exist have the address 0: the SMI command port, because the
 /// machine is always in ACPI mode, and the general-purpose events.
-fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
+fn fadt(facs: u32, dsdt: u32, vcpus: usize) -> Vec<u8> {
     const LEN: usize = 276;
     // Boot architecture flags: ISA devices such as COM1 can exist, but no VGA. The
     // flag for a keyboard controller is not set either. The guest must not control ASPM
@@ -115,6 +119,8 @@ fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
     // button and no RTC event. They have a power button, because bit 4 is not set. The PM
     // timer has 32 bits instead of 24 (bit 8).
     const FLAGS: u32 = 1 << 0 | 1 << 2 | 1 << 5 | 1 << 6 | 1 << 8;
+    // FORCE_APIC_CLUSTER_MODEL: more than 8 vCPUs do not fit into the flat model.
+    const CLUSTER_MODEL: u32 = 1 << 18;
     // Latencies above 100 and 1000 mean that C2 and C3 do not exist.
     const NO_C2: u16 = 101;
     const NO_C3: u16 = 1001;
@@ -139,7 +145,8 @@ fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
     put(98, &NO_C3.to_le_bytes());
     put(108, &[rtc::CENTURY]);
     put(109, &BOOT_ARCHITECTURE.to_le_bytes());
-    put(112, &FLAGS.to_le_bytes());
+    let cluster_model = if vcpus > 8 { CLUSTER_MODEL } else { 0 };
+    put(112, &(FLAGS | cluster_model).to_le_bytes());
     put(131, &[3]); // minor version
     put(140, &u64::from(dsdt).to_le_bytes());
     put(148, &port_registers(PM1_EVENT, PM1_EVENT_LEN, WORD_ACCESS));
@@ -365,6 +372,29 @@ mod tests {
             field.fill(0);
         }
         assert_eq!(rest, [0; 276]);
+    }
+
+    #[test]
+    fn more_than_8_vcpus_need_the_cluster_model() {
+        let flags = |vcpus| {
+            let ids: Vec<_> = (0..vcpus).collect();
+            number(&listed_tables(&tables(&ids, &map()))[0][112..116])
+        };
+        assert_eq!(flags(8), 0x165);
+        assert_eq!(flags(9), 0x4_0165);
+    }
+
+    #[test]
+    fn madt_lists_every_vcpu() {
+        let ids: Vec<_> = (0..255).collect();
+        let madt = madt(&ids);
+        assert_eq!(sum(&madt), 0);
+        let entries = madt[44..].chunks(8).take(255);
+        for (id, entry) in entries.enumerate() {
+            let id = id as u8;
+            assert_eq!(entry, [0, 8, id, id, 1, 0, 0, 0]);
+        }
+        assert_eq!(madt[44 + 255 * 8], 1, "the IOAPIC follows");
     }
 
     #[test]

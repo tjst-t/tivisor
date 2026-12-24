@@ -195,6 +195,7 @@ mod tests {
     use crate::address_map::AddressMap;
     use crate::bus::{Bus, DeviceBus};
     use crate::host::Host;
+    use crate::topology::Topology;
     use crate::vm::VmBuilder;
 
     const STATUS: usize = 0;
@@ -351,7 +352,9 @@ mod tests {
     fn the_timer_can_be_read_while_the_registers_are_in_use() {
         let host = Host::open().unwrap();
         let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
-        let vm = VmBuilder::new(&host, &map).unwrap().build();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1))
+            .unwrap()
+            .build();
         let (bus, mut editor) = DeviceBus::new(map);
         let power = PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
         // Waiting for this lock would never end.

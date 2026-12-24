@@ -16,6 +16,7 @@ use crate::host::Host;
 use crate::interrupts::{Interrupts, RESERVED_GSIS};
 use crate::memory::GuestMemory;
 use crate::range_map::AddressRange;
+use crate::topology::{Topology, TopologyError};
 use crate::vcpu::Vcpu;
 
 /// Why an operation on a VM failed.
@@ -30,7 +31,11 @@ pub enum VmError {
     },
     /// Memory for guest RAM could not be allocated.
     AllocateRam(std::io::Error),
-    /// The thread for delayed interrupts could not be started.
+    /// The state that KVM shares with a vCPU could not be mapped.
+    MapVcpu(std::io::Error),
+    /// The VM cannot have these vCPUs.
+    Topology(TopologyError),
+    /// A thread of the VM could not be started.
     StartThread(std::io::Error),
     /// The host CPU cannot give the guest RAM or BARs at such high addresses.
     AddressTooHigh {
@@ -53,6 +58,8 @@ impl fmt::Display for VmError {
         match self {
             Self::Kvm { operation, source } => write!(f, "cannot {operation}: {source}"),
             Self::AllocateRam(e) => write!(f, "cannot allocate guest RAM: {e}"),
+            Self::MapVcpu(e) => write!(f, "cannot map the state of a vCPU: {e}"),
+            Self::Topology(e) => e.fmt(f),
             Self::StartThread(e) => write!(f, "cannot start a thread: {e}"),
             Self::AddressTooHigh { range, bits } => write!(
                 f,
@@ -70,8 +77,8 @@ impl std::error::Error for VmError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Kvm { source, .. } => Some(source),
-            Self::AllocateRam(e) | Self::StartThread(e) => Some(e),
-            Self::AddressTooHigh { .. } | Self::NotRam { .. } => None,
+            Self::AllocateRam(e) | Self::MapVcpu(e) | Self::StartThread(e) => Some(e),
+            Self::Topology(_) | Self::AddressTooHigh { .. } | Self::NotRam { .. } => None,
         }
     }
 }
@@ -101,13 +108,19 @@ pub struct VmBuilder {
     interrupts: Interrupts,
     supported_cpuid: CpuId,
     tsc_deadline: bool,
+    topology: Topology,
     map: AddressMap,
 }
 
 impl VmBuilder {
     /// Creates the VM with zeroed RAM where `map` declares it.
-    pub fn new(host: &Host, map: &AddressMap) -> Result<Self, VmError> {
+    ///
+    /// The configuration is checked before anything is created.
+    pub fn new(host: &Host, map: &AddressMap, topology: Topology) -> Result<Self, VmError> {
         let kvm = host.kvm();
+        topology
+            .check(kvm.get_max_vcpus() as u32, kvm.get_max_vcpu_id() as u32)
+            .map_err(VmError::Topology)?;
         let supported_cpuid = kvm
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .map_err(kvm_error("read the supported CPUID"))?;
@@ -157,6 +170,7 @@ impl VmBuilder {
             interrupts,
             supported_cpuid,
             tsc_deadline: kvm.check_extension(Cap::TscDeadlineTimer),
+            topology,
             map: map.clone(),
         })
     }
@@ -168,6 +182,7 @@ impl VmBuilder {
             interrupts: self.interrupts,
             supported_cpuid: self.supported_cpuid,
             tsc_deadline: self.tsc_deadline,
+            topology: self.topology,
             map: self.map,
         }
     }
@@ -199,6 +214,7 @@ pub struct Vm {
     interrupts: Interrupts,
     supported_cpuid: CpuId,
     tsc_deadline: bool,
+    topology: Topology,
     map: AddressMap,
 }
 
@@ -213,19 +229,28 @@ impl Vm {
         &self.interrupts
     }
 
-    /// Creates a vCPU whose APIC ID is `id`, with its final CPUID (S-V1).
-    pub fn create_vcpu(&self, id: u32) -> Result<Vcpu, VmError> {
+    /// Creates all vCPUs, with their final CPUID (S-V1). This can only be done once.
+    ///
+    /// The guest starts on the first vCPU, whose ID is 0. The others wait until the guest
+    /// sends them INIT and SIPI.
+    pub fn create_vcpus(&self) -> Result<Vec<Vcpu>, VmError> {
+        (0..self.topology.vcpus())
+            .map(|index| self.create_vcpu(self.topology.apic_id(index)))
+            .collect()
+    }
+
+    fn create_vcpu(&self, id: u32) -> Result<Vcpu, VmError> {
         let fd = self
             .resources
             .fd
             .create_vcpu(u64::from(id))
             .map_err(kvm_error("create a vCPU"))?;
-        let cpuid = cpuid::for_vcpu(&self.supported_cpuid, id, self.tsc_deadline)
+        let cpuid = cpuid::for_vcpu(&self.supported_cpuid, id, &self.topology, self.tsc_deadline)
             .ok_or(kvm_ioctls::Error::new(libc::E2BIG))
             .map_err(kvm_error("build the CPUID"))?;
         fd.set_cpuid2(&cpuid).map_err(kvm_error("set the CPUID"))?;
         let vm = VmKeepAlive(Arc::clone(&self.resources));
-        Ok(Vcpu::new(id, fd, vm, self.interrupts.clone()))
+        Vcpu::new(id, fd, vm, self.interrupts.clone())
     }
 
     /// The RAM, for devices.
@@ -260,7 +285,9 @@ mod tests {
     fn devices_can_keep_the_ram() {
         let host = Host::open().unwrap();
         let map = AddressMap::direct_boot(64 << 20, host.guest_address_bits().unwrap()).unwrap();
-        let vm = VmBuilder::new(&host, &map).unwrap().build();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1))
+            .unwrap()
+            .build();
         let ram = vm.ram();
         vm.write_ram(0x1000, &[7]).unwrap();
         drop(vm);

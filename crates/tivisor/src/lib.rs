@@ -30,7 +30,10 @@ pub mod power;
 pub mod range_map;
 pub mod rtc;
 pub mod serial;
+pub mod stop;
+pub mod topology;
 pub mod vcpu;
+pub mod vcpu_threads;
 #[cfg_attr(
     not(test),
     expect(dead_code, unused_imports, reason = "used by the first virtio device")

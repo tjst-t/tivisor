@@ -3,7 +3,7 @@
 //! These tests fail, rather than being skipped, when `/dev/kvm` is unavailable.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -14,12 +14,13 @@ use tivisor::host::Host;
 use tivisor::interrupts::IrqLine;
 use tivisor::range_map::AddressRange;
 use tivisor::serial::{self, Serial};
+use tivisor::topology::Topology;
 use tivisor::vcpu::Stop;
+use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::vm::{Vm, VmBuilder};
 
 #[macro_use]
 mod common;
-use common::Kicker;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to watch for something that must not happen.
@@ -120,6 +121,10 @@ impl Registers {
 }
 
 fn vm() -> Vm {
+    vm_with(1)
+}
+
+fn vm_with(vcpus: u32) -> Vm {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
     let region = |start, len, kind| Region {
         range: AddressRange::new(start, len).unwrap(),
@@ -129,7 +134,24 @@ fn vm() -> Vm {
         region(0, RAM_SIZE, RegionKind::Ram),
         region(IOAPIC, 0x1000, RegionKind::IoApic),
     ]);
-    VmBuilder::new(&host, &map.unwrap()).unwrap().build()
+    VmBuilder::new(&host, &map.unwrap(), Topology::one_package(vcpus))
+        .unwrap()
+        .build()
+}
+
+/// Prepares all interrupt vectors of real mode.
+fn write_handlers(vm: &Vm, handler: &[u8]) {
+    vm.write_ram(HANDLER, handler).unwrap();
+    for vector in 0..=255u8 {
+        let stub = STUBS + u64::from(vector) * 8;
+        let to_handler = (HANDLER.wrapping_sub(stub + 7) as u16).to_le_bytes();
+        // push eax; mov al, vector; jmp handler
+        let code = [0x66, 0x50, 0xb0, vector, 0xe9, to_handler[0], to_handler[1]];
+        vm.write_ram(stub, &code).unwrap();
+        // Segment 0 in the upper half.
+        vm.write_ram(u64::from(vector) * 4, &(stub as u32).to_le_bytes())
+            .unwrap();
+    }
 }
 
 /// Runs a guest that consists of `code`, while `test` runs on another thread.
@@ -143,19 +165,9 @@ fn run(
     test: impl FnOnce() + Send,
 ) {
     vm.write_ram(CODE, &code.concat()).unwrap();
-    vm.write_ram(HANDLER, handler()).unwrap();
-    for vector in 0..=255u8 {
-        let stub = STUBS + u64::from(vector) * 8;
-        let to_handler = (HANDLER.wrapping_sub(stub + 7) as u16).to_le_bytes();
-        // push eax; mov al, vector; jmp handler
-        let code = [0x66, 0x50, 0xb0, vector, 0xe9, to_handler[0], to_handler[1]];
-        vm.write_ram(stub, &code).unwrap();
-        // Segment 0 in the upper half.
-        vm.write_ram(u64::from(vector) * 4, &(stub as u32).to_le_bytes())
-            .unwrap();
-    }
+    write_handlers(vm, handler());
 
-    let mut vcpu = vm.create_vcpu(0).unwrap();
+    let mut vcpu = vm.create_vcpus().unwrap().remove(0);
     let mut r = vcpu.registers().unwrap();
     r.special.cs.selector = 0;
     r.special.cs.base = 0;
@@ -172,17 +184,15 @@ fn run(
     // No device asks for a change, so the control thread does not have to run.
     let control = Control::new(editor).0;
 
-    let kicker = &Kicker::for_this_thread();
-    let (stop, returned) = (&AtomicBool::new(false), &AtomicBool::new(false));
+    let stop = vcpu.stop_handle();
     std::thread::scope(|s| {
         let test = s.spawn(move || {
             // Stop the guest in any case. Otherwise a failure would block the test.
             let result = catch_unwind(AssertUnwindSafe(test));
-            kicker.stop(stop, returned);
+            stop.request();
             result
         });
-        let result = vcpu.run(&bus, &control, stop);
-        returned.store(true, Ordering::SeqCst);
+        let result = vcpu.run(&bus, &control);
         let test = test.join().unwrap();
         let stop = result.unwrap_or_else(|e| panic!("{e}"));
         if let Err(panic) = test {
@@ -556,7 +566,7 @@ fn random_guest_accesses_do_not_stop_the_vmm() {
 #[test]
 fn random_accesses_with_all_values_do_not_panic() {
     let vm = &vm();
-    let _vcpu = vm.create_vcpu(0).unwrap();
+    let _vcpu = vm.create_vcpus().unwrap().remove(0);
     let registers = Registers::new(vm);
     let mut lines = all_lines(vm);
     let mut state = 1;
@@ -570,4 +580,262 @@ fn random_accesses_with_all_values_do_not_panic() {
     // A known entry still works.
     registers.set_entry(PIN, LEVEL | MASKED);
     assert!(!registers.remote_irr(PIN));
+}
+
+// All vCPUs run this at `SMP_CODE`. The byte at 0x2000 says whether the LAPICs use xAPIC
+// mode. After the start, FS covers all addresses and EDI is the ID of the vCPU.
+machine_code!(
+    smp_start,
+    ".code16",
+    "cli",
+    "xor ax, ax",
+    "mov ds, ax",
+    "mov ss, ax",
+    // A data segment from 0 to 4 GiB, which stays after protected mode.
+    "lgdt [0x2010]",
+    "mov eax, cr0",
+    "or al, 1",
+    "mov cr0, eax",
+    "mov bx, 8",
+    "mov fs, bx",
+    "and al, 0xfe",
+    "mov cr0, eax",
+    "mov eax, 1",
+    "cpuid",
+    "shr ebx, 24",
+    "mov edi, ebx",
+    "mov esp, edi",
+    "shl esp, 8",
+    "add esp, 0x8000",
+    "mov ebp, 0xfee00000",
+    "cmp byte ptr [0x2000], 0",
+    "jne 3f",
+    // x2APIC mode. The logical ID is 1 << ID.
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400",
+    "wrmsr",
+    "mov ecx, 0x80f",
+    "xor edx, edx",
+    "mov eax, 0x1ff",
+    "wrmsr",
+    "test edi, edi",
+    "jnz 5f",
+    "mov ecx, 0x830",
+    "mov eax, 0xc4500", // INIT to all others
+    "wrmsr",
+    "mov eax, 0xc4605", // SIPI
+    "wrmsr",
+    "jmp 5f",
+    // xAPIC mode with the flat model, where the guest sets the logical ID.
+    "3: mov dword ptr fs:[ebp + 0xe0], 0xffffffff",
+    "mov eax, 0x1000000",
+    "mov ecx, edi",
+    "shl eax, cl",
+    "mov fs:[ebp + 0xd0], eax",
+    "mov dword ptr fs:[ebp + 0xf0], 0x1ff",
+    "test edi, edi",
+    "jnz 5f",
+    "mov dword ptr fs:[ebp + 0x300], 0xc4500",
+    "mov dword ptr fs:[ebp + 0x300], 0xc4605",
+    "5: lock inc byte ptr [0x2001]",
+    "sti",
+    "6: hlt",
+    "jmp 6b",
+);
+
+// Reports the vector and the vCPU, and then ends the interrupt.
+machine_code!(
+    smp_handler,
+    ".code16",
+    "mov ah, 0",
+    "push edx",
+    "push ecx",
+    "mov ecx, edi",
+    "mov ah, cl",
+    "out 0xf0, ax",
+    "xor eax, eax",
+    "cmp byte ptr [0x2000], 0",
+    "jne 2f",
+    "xor edx, edx",
+    "mov ecx, 0x80b",
+    "wrmsr",
+    "jmp 3f",
+    "2: mov fs:[ebp + 0xb0], eax",
+    "3: pop ecx",
+    "pop edx",
+    "pop eax",
+    ".byte 0xcf", // iret with 16-bit operands
+);
+
+const SMP_CODE: u64 = 0x5000;
+const SMP_VCPUS: u32 = 4;
+const LOGICAL: u64 = 1 << 11;
+const LOWEST_PRIORITY: u64 = 1 << 8;
+
+/// Calls a function with the vector and the vCPU of each interrupt.
+struct SmpPort<F>(F);
+
+impl<F: Fn(u8, u8) + Send + Sync> Device for SmpPort<F> {
+    fn read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn write(&self, _: u64, data: &[u8]) -> Option<ConfigChange> {
+        self.0(data[0], data[1]);
+        None
+    }
+}
+
+/// Runs `test` while all `SMP_VCPUS` vCPUs of `vm` wait for interrupts.
+fn run_smp(
+    vm: &Vm,
+    xapic: bool,
+    on_interrupt: impl Fn(u8, u8) + Send + Sync + 'static,
+    test: impl FnOnce(),
+) {
+    write_handlers(vm, smp_handler());
+    vm.write_ram(SMP_CODE, smp_start()).unwrap();
+    vm.write_ram(COUNTER, &[xapic.into(), 0]).unwrap();
+    // The descriptor of the table, and the table: nothing, and flat data.
+    let table: [u64; 2] = [0, 0x00cf_9300_0000_ffff];
+    vm.write_ram(COUNTER + 0x10, &[15, 0, 0x20, 0x20, 0, 0])
+        .unwrap();
+    vm.write_ram(COUNTER + 0x20, table.map(u64::to_le_bytes).as_flattened())
+        .unwrap();
+
+    let mut vcpus = vm.create_vcpus().unwrap();
+    let mut r = vcpus[0].registers().unwrap();
+    r.special.cs.selector = 0;
+    r.special.cs.base = 0;
+    r.general.rip = SMP_CODE;
+    r.general.rflags = 2;
+    vcpus[0].set_registers(&r).unwrap();
+
+    let (bus, mut editor) = DeviceBus::new(vm.address_map().clone());
+    vm.interrupts().attach(&mut editor).unwrap();
+    editor
+        .add_ports(0xf0, 2, Arc::new(SmpPort(on_interrupt)))
+        .unwrap();
+    let control = Control::new(editor).0;
+    let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), control).unwrap();
+    threads.resume(TIMEOUT).unwrap();
+    wait_until("all vCPUs are ready", || {
+        let mut ready = [0];
+        vm.read_ram(COUNTER + 1, &mut ready).unwrap();
+        u32::from(ready[0]) == SMP_VCPUS
+    });
+    // If this panics, dropping `threads` ends the guest.
+    test();
+    let ended = threads.end(TIMEOUT).unwrap();
+    assert!(ended.failures.is_empty(), "{:?}", ended.failures);
+}
+
+/// Requests `COUNT` interrupts three times without a break. Returns how many each vCPU
+/// handled.
+fn level_with_several_vcpus(xapic: bool, destination: u64) -> [u32; SMP_VCPUS as usize] {
+    const COUNT: u32 = 5_000;
+    let vm = &vm_with(SMP_VCPUS);
+    let source = Source::new(vm, PIN);
+    let registers = Registers::new(vm);
+    registers.set_entry(PIN, LEVEL | u64::from(VECTOR) | destination);
+    let counts = Arc::new([const { AtomicU32::new(0) }; SMP_VCPUS as usize]);
+    let (counter, device) = (Arc::clone(&counts), source.clone());
+    let on_interrupt = move |vector, vcpu: u8| {
+        assert_eq!(vector, VECTOR);
+        device.acknowledge();
+        counter[usize::from(vcpu)].fetch_add(1, Ordering::SeqCst);
+    };
+    let left = || source.0.lock().unwrap().1;
+    run_smp(vm, xapic, on_interrupt, || {
+        for _ in 0..3 {
+            source.request(COUNT);
+            // Every EOI has to be reported, or this stops.
+            wait_until("the device is satisfied", || left() == 0);
+            wait_until("the last EOI arrives", || !registers.remote_irr(PIN));
+        }
+        std::thread::sleep(WATCH);
+        assert!(!registers.remote_irr(PIN));
+    });
+    let counts = counts.each_ref().map(|c| c.load(Ordering::SeqCst));
+    println!("xAPIC mode: {xapic}, entry {destination:#x}: {counts:?}");
+    counts
+}
+
+#[test]
+fn level_reaches_one_vcpu_at_a_logical_destination() {
+    for xapic in [false, true] {
+        for id in 0..4 {
+            let counts = level_with_several_vcpus(xapic, LOGICAL | 1 << (56 + id));
+            let mut expected = [0; 4];
+            expected[id] = 15_000;
+            assert_eq!(counts, expected);
+        }
+    }
+}
+
+#[test]
+fn level_reaches_any_of_several_vcpus_with_the_lowest_priority() {
+    for xapic in [false, true] {
+        let counts = level_with_several_vcpus(xapic, LOGICAL | LOWEST_PRIORITY | 0b1110 << 56);
+        assert_eq!(counts[0], 0);
+        assert_eq!(counts.iter().sum::<u32>(), 15_000);
+    }
+}
+
+/// Each vCPU gets the interrupt and reports an EOI.
+#[test]
+fn level_reaches_all_vcpus_of_a_logical_destination() {
+    for xapic in [false, true] {
+        let counts = level_with_several_vcpus(xapic, LOGICAL | 0b1110 << 56);
+        assert_eq!(counts[0], 0);
+        assert!(counts[1..].iter().all(|&c| c > 0), "{counts:?}");
+    }
+}
+
+/// KVM reports an EOI only with its vector. That of an edge-triggered interrupt on
+/// another vCPU looks the same, so the level-triggered one may come too often. It must
+/// never be lost.
+#[test]
+fn another_vcpu_can_use_the_vector_of_a_level_interrupt() {
+    const COUNT: u32 = 20_000;
+    let vm = &vm_with(SMP_VCPUS);
+    let level = Source::new(vm, PIN);
+    let mut edge = vm.interrupts().line(PIN + 1).unwrap();
+    let registers = Registers::new(vm);
+    // vCPU 1 and vCPU 2, with physical destinations.
+    registers.set_entry(PIN, LEVEL | u64::from(VECTOR) | 1 << 56);
+    registers.set_entry(PIN + 1, u64::from(VECTOR) | 2 << 56);
+    let edges = Arc::new(AtomicU32::new(0));
+    let levels = Arc::new(AtomicU32::new(0));
+    let (device, edge_counter) = (level.clone(), Arc::clone(&edges));
+    let level_counter = Arc::clone(&levels);
+    let other = Registers::new(vm);
+    let on_interrupt = move |_, vcpu| {
+        if vcpu == 1 {
+            device.acknowledge();
+            level_counter.fetch_add(1, Ordering::SeqCst);
+        } else {
+            assert_eq!(vcpu, 2);
+            // When the routes change, KVM looks for vectors in service.
+            let edges = edge_counter.load(Ordering::SeqCst);
+            other.set_entry(PIN + 2, u64::from(0x50 + edges % 2) | 3 << 56);
+            edge_counter.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    run_smp(vm, false, on_interrupt, || {
+        for i in 0..COUNT {
+            level.request(1);
+            edge.set(true);
+            edge.set(false);
+            wait_until("both interrupts arrive", || {
+                level.0.lock().unwrap().1 == 0 && edges.load(Ordering::SeqCst) > i
+            });
+        }
+        wait_until("the last EOI arrives", || !registers.remote_irr(PIN));
+        assert_eq!(edges.load(Ordering::SeqCst), COUNT);
+    });
+    println!(
+        "{} level-triggered interrupts for {COUNT} requests",
+        levels.load(Ordering::SeqCst)
+    );
 }

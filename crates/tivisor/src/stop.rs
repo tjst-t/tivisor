@@ -1,0 +1,261 @@
+//! Stops a vCPU from another thread, without losing a request (S-V4, D-3).
+//!
+//! The sender records the request, sets `immediate_exit`, and then sends one signal.
+//! The vCPU clears `immediate_exit` before it looks for a request. Whatever the timing,
+//! the vCPU finds the request before it enters `KVM_RUN`, or `KVM_RUN` finds
+//! `immediate_exit`, or the signal interrupts `KVM_RUN`.
+
+use std::io;
+use std::mem::{MaybeUninit, offset_of};
+use std::os::fd::RawFd;
+use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
+
+use kvm_bindings::kvm_run;
+
+use crate::vm::VmKeepAlive;
+
+/// The field `immediate_exit` of a vCPU.
+///
+/// This is a mapping of its own. `VcpuFd` creates exclusive references to the whole
+/// structure in its mapping, so no other thread may access anything there.
+#[derive(Debug)]
+struct ImmediateExit(NonNull<AtomicU8>);
+
+// SAFETY: the mapping belongs to the process, and it is only accessed as an atomic.
+unsafe impl Send for ImmediateExit {}
+// SAFETY: as above.
+unsafe impl Sync for ImmediateExit {}
+
+impl ImmediateExit {
+    const OFFSET: usize = offset_of!(kvm_run, immediate_exit);
+    /// The field is in the first page.
+    const MAPPED: usize = 4096;
+
+    /// `vcpu` must be the descriptor of a vCPU.
+    fn new(vcpu: RawFd) -> io::Result<Self> {
+        const { assert!(Self::OFFSET < Self::MAPPED) };
+        // SAFETY: the kernel chooses an address that nothing else uses.
+        let start = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                Self::MAPPED,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                vcpu,
+                0,
+            )
+        };
+        if start == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the offset is inside the mapping.
+        let field = unsafe { start.cast::<u8>().add(Self::OFFSET) };
+        Ok(Self(
+            NonNull::new(field.cast()).expect("a mapping is not at 0"),
+        ))
+    }
+
+    fn get(&self) -> &AtomicU8 {
+        // SAFETY: the mapping lives as long as `self`. Threads of this process access it
+        // only as an atomic, and KVM reads the byte once.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for ImmediateExit {
+    fn drop(&mut self) {
+        // SAFETY: this is the mapping from `new`, and no reference to it is left.
+        unsafe {
+            let start = self.0.as_ptr().cast::<u8>().sub(Self::OFFSET);
+            libc::munmap(start.cast(), Self::MAPPED);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Shared {
+    requested: AtomicBool,
+    immediate_exit: ImmediateExit,
+    /// The thread that runs the vCPU at the moment. The lock is held while a signal is
+    /// sent, so the thread still exists then.
+    thread: Mutex<Option<libc::pthread_t>>,
+    // The mapping keeps the VM alive in KVM, so its RAM has to stay too.
+    _vm: VmKeepAlive,
+}
+
+impl Shared {
+    fn thread(&self) -> MutexGuard<'_, Option<libc::pthread_t>> {
+        self.thread.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Asks one vCPU to stop.
+///
+/// A handle keeps the VM alive, so drop it when the VM ends.
+#[derive(Debug, Clone)]
+pub struct StopHandle(Arc<Shared>);
+
+impl StopHandle {
+    pub(crate) fn new(vcpu: RawFd, vm: VmKeepAlive) -> io::Result<Self> {
+        Ok(Self(Arc::new(Shared {
+            requested: AtomicBool::new(false),
+            immediate_exit: ImmediateExit::new(vcpu)?,
+            thread: Mutex::new(None),
+            _vm: vm,
+        })))
+    }
+
+    /// Makes [`Vcpu::run`](crate::vcpu::Vcpu::run) return soon with
+    /// [`Stop::Requested`](crate::vcpu::Stop::Requested).
+    ///
+    /// The request stays until [`Self::withdraw`]. If the vCPU is not running, its next
+    /// run ends before it executes any instruction. Calling this once is enough.
+    pub fn request(&self) {
+        self.0.requested.store(true, Ordering::Release);
+        self.0.immediate_exit.get().store(1, Ordering::Release);
+        if let Some(thread) = *self.0.thread() {
+            // SAFETY: the thread is alive, because it has to take the lock before it
+            // ends.
+            let result = unsafe { libc::pthread_kill(thread, signal()) };
+            debug_assert_eq!(result, 0);
+        }
+    }
+
+    /// Lets the vCPU run again.
+    pub fn withdraw(&self) {
+        self.0.requested.store(false, Ordering::Release);
+    }
+
+    /// Declares that the calling thread runs the vCPU until the result is dropped.
+    pub(crate) fn enter(&self) -> Running<'_> {
+        accept_signal();
+        // SAFETY: this call has no preconditions.
+        *self.0.thread() = Some(unsafe { libc::pthread_self() });
+        Running(&self.0)
+    }
+}
+
+/// The calling thread runs the vCPU.
+pub(crate) struct Running<'a>(&'a Shared);
+
+impl Running<'_> {
+    /// Prepares the next `KVM_RUN`, and tells whether to stop instead.
+    pub(crate) fn stop_requested(&self) -> bool {
+        // Clear the flag first. The other order could erase a request that arrives after
+        // the check. An exchange is needed instead of a store: it cannot be delayed until
+        // after the check, and if it erases the flag of a request, the check sees that
+        // request.
+        self.0.immediate_exit.get().swap(0, Ordering::AcqRel);
+        self.0.requested.load(Ordering::Acquire)
+    }
+
+    /// Makes the next `KVM_RUN` complete pending accesses without running guest code.
+    pub(crate) fn exit_immediately(&self) {
+        self.0.immediate_exit.get().store(1, Ordering::Release);
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        *self.0.thread() = None;
+    }
+}
+
+/// The signal that interrupts `KVM_RUN`. The process must not use it for anything else.
+fn signal() -> libc::c_int {
+    libc::SIGRTMIN()
+}
+
+/// Gives the signal a handler and lets the calling thread receive it.
+fn accept_signal() {
+    static INSTALLED: Once = Once::new();
+
+    /// Interrupting `KVM_RUN` is all that the signal has to do.
+    extern "C" fn ignore(_: libc::c_int) {}
+
+    INSTALLED.call_once(|| {
+        // SAFETY: an all-zero `sigaction` is valid, and the handler does nothing.
+        let result = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as usize;
+            // System calls of devices continue. This has no effect on KVM_RUN.
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigaction(signal(), &action, ptr::null_mut())
+        };
+        assert_eq!(result, 0, "the signal exists");
+    });
+    // The thread may have inherited a mask that blocks the signal.
+    let mut signals = MaybeUninit::uninit();
+    // SAFETY: `sigemptyset` initializes the set before it is used.
+    unsafe {
+        libc::sigemptyset(signals.as_mut_ptr());
+        libc::sigaddset(signals.as_mut_ptr(), signal());
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, signals.as_ptr(), ptr::null_mut());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU32;
+    use std::thread;
+
+    use super::*;
+    use crate::address_map::AddressMap;
+    use crate::host::Host;
+    use crate::topology::Topology;
+    use crate::vm::VmBuilder;
+
+    /// If the vCPU does not see a request that arrives while it prepares `KVM_RUN`,
+    /// `KVM_RUN` has to find `immediate_exit`. The signal may have come too early.
+    #[test]
+    fn a_request_is_seen_now_or_in_kvm_run() {
+        const ROUNDS: u32 = 1_000_000;
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
+        let vcpu = vm.unwrap().build().create_vcpus().unwrap().remove(0);
+        let stop = vcpu.stop_handle();
+        // Both sides begin each round as close together as possible.
+        let [requester, runner] = [const { AtomicU32::new(0) }; 2];
+        let meet = |mine: &AtomicU32, other: &AtomicU32, round| {
+            mine.store(round, Ordering::SeqCst);
+            let mut spins = 0u32;
+            while other.load(Ordering::SeqCst) < round {
+                std::hint::spin_loop();
+                spins += 1;
+                // The other thread may need this CPU.
+                if spins.is_multiple_of(10_000) {
+                    thread::yield_now();
+                }
+            }
+        };
+        let (mut seen, mut lost) = (0, 0);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 1..=ROUNDS {
+                    meet(&requester, &runner, 2 * round - 1);
+                    stop.request();
+                    meet(&requester, &runner, 2 * round);
+                }
+            });
+            let running = Running(&stop.0);
+            for round in 1..=ROUNDS {
+                stop.withdraw();
+                meet(&runner, &requester, 2 * round - 1);
+                // The requests arrive at different times.
+                for _ in 0..round % 64 {
+                    std::hint::spin_loop();
+                }
+                let now = running.stop_requested();
+                meet(&runner, &requester, 2 * round);
+                let later = stop.0.immediate_exit.get().load(Ordering::SeqCst) == 1;
+                seen += u32::from(now);
+                lost += u32::from(!now && !later);
+            }
+        });
+        assert_eq!(lost, 0);
+        assert!(seen > 0, "the threads did not run at the same time");
+    }
+}

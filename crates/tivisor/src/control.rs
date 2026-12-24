@@ -39,7 +39,7 @@ type Reply = mpsc::Sender<()>;
 
 enum Request {
     Change(ConfigChange, Reply),
-    EndDelays,
+    AllowDelays(bool),
 }
 
 /// How often and how long vCPUs had to wait because of the limit for slow operations.
@@ -74,14 +74,14 @@ impl ControlHandle {
         }
     }
 
-    /// Lets all vCPUs continue that wait only because of the limit for slow operations.
-    /// Their changes are already made.
+    /// Sets whether the limit for slow operations may delay answers. It may at first.
     ///
-    /// To stop a vCPU soon, call this in addition to the signal, and repeat both until
-    /// the vCPU has stopped ([`Vcpu::run`](crate::vcpu::Vcpu::run)).
-    pub fn end_delays(&self) {
+    /// Without delays, a vCPU can stop soon ([`VcpuThreads`](crate::vcpu_threads::VcpuThreads)).
+    /// Waiting vCPUs continue at once, because their changes are already made. The
+    /// operations still count for the limit.
+    pub fn allow_delays(&self, allowed: bool) {
         // Without a control thread nobody waits.
-        let _ = self.requests.send(Request::EndDelays);
+        let _ = self.requests.send(Request::AllowDelays(allowed));
     }
 
     /// The delays until now.
@@ -165,6 +165,7 @@ pub struct Control {
     requests: mpsc::Receiver<Request>,
     on_event: Box<dyn FnMut(Event) + Send>,
     limit: Limit,
+    delays_allowed: bool,
     /// At most one for each vCPU.
     delayed: Vec<Delayed>,
     delays: Arc<Mutex<DelayStatistics>>,
@@ -201,6 +202,7 @@ impl Control {
             limit: Limit {
                 paid: Instant::now(),
             },
+            delays_allowed: true,
             delayed: Vec::new(),
             delays,
             hidden: BTreeMap::new(),
@@ -240,17 +242,22 @@ impl Control {
                         return ControlEnd::BarNotRemoved;
                     };
                     match self.limit.charge(operations, Instant::now()) {
-                        None => answer(&reply),
-                        Some(until) => self.delayed.push(Delayed {
+                        Some(until) if self.delays_allowed => self.delayed.push(Delayed {
                             since,
                             until,
                             reply,
                         }),
+                        _ => answer(&reply),
                     }
                 }
                 Ok(Request::Change(ConfigChange::Reset, _)) => return ControlEnd::ResetRequested,
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,
-                Ok(Request::EndDelays) => self.answer_delayed(|_| true),
+                Ok(Request::AllowDelays(allowed)) => {
+                    self.delays_allowed = allowed;
+                    if !allowed {
+                        self.answer_delayed(|_| true);
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return ControlEnd::Unused,
             }
@@ -599,6 +606,14 @@ mod tests {
         assert!(limit.charge(u32::MAX, later).is_some());
     }
 
+    fn wait_until(condition: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::yield_now();
+        }
+    }
+
     #[test]
     fn a_busy_guest_waits_but_its_changes_are_made() {
         let function = Function::new(Constant(7));
@@ -620,11 +635,11 @@ mod tests {
             let handle = handle.clone();
             spawn(move || handle.request(change))
         };
+        wait_until(|| read(&bus, B) == 7);
         assert_eq!(
             waiting.recv_timeout(WATCH),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
-        assert_eq!(read(&bus, B), 7);
         *function.operations.lock().unwrap() = Some(0);
         let change = function.write(COMMAND, &[0]).unwrap();
         let other = handle.clone();
@@ -632,21 +647,59 @@ mod tests {
         assert_eq!(disabled.recv_timeout(TIMEOUT), Ok(Outcome::Done));
         assert_eq!(read(&bus, B), 0xff);
 
-        handle.end_delays();
+        handle.allow_delays(false);
         assert_eq!(waiting.recv_timeout(TIMEOUT), Ok(Outcome::Done));
         assert_eq!(handle.delay_statistics().count, 2);
 
-        // Ending a delay does not pay for the operations.
+        // Requests that arrive later are not delayed either.
+        *function.operations.lock().unwrap() = Some(1);
+        let change = function.write(COMMAND, &ENABLED).unwrap();
+        let other = handle.clone();
+        let not_delayed = spawn(move || other.request(change));
+        assert_eq!(not_delayed.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+        *function.operations.lock().unwrap() = Some(0);
+        assert_eq!(
+            handle.request(function.write(COMMAND, &[0]).unwrap()),
+            Outcome::Done
+        );
+
+        // The operations are still not paid for.
+        handle.allow_delays(true);
         *function.operations.lock().unwrap() = Some(1);
         let change = function.write(COMMAND, &ENABLED).unwrap();
         let other = handle.clone();
         let waiting = spawn(move || other.request(change));
+        wait_until(|| read(&bus, B) == 7);
         assert_eq!(
             waiting.recv_timeout(WATCH),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
-        handle.end_delays();
+        handle.allow_delays(false);
         assert_eq!(waiting.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+    }
+
+    /// Otherwise a guest could avoid the limit whenever the VM is paused often.
+    #[test]
+    fn changes_without_delays_count_for_the_limit() {
+        let function = Function::new(Constant(7));
+        let (_bus, handle, control) = control([Arc::clone(&function) as _]);
+        spawn(move || control.run());
+        handle.allow_delays(false);
+        *function.operations.lock().unwrap() = Some(1000);
+        for _ in 0..100 {
+            enable(&function, A, &handle);
+            handle.request(function.write(COMMAND, &[0]).unwrap());
+        }
+        assert_eq!(handle.delay_statistics().count, 0);
+
+        handle.allow_delays(true);
+        *function.operations.lock().unwrap() = Some(1);
+        let change = function.write(COMMAND, &ENABLED).unwrap();
+        let waiting = spawn(move || handle.request(change));
+        assert_eq!(
+            waiting.recv_timeout(WATCH),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
     }
 
     #[test]

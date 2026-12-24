@@ -164,8 +164,11 @@ impl std::error::Error for BootError {
     }
 }
 
-/// Loads the kernel into the RAM of `vm` and prepares `vcpu`, the first one, to
-/// start it.
+/// Loads the kernel into the RAM of `vm` and prepares the vCPUs. The first one starts the
+/// kernel, and the kernel starts the others.
+///
+/// `vcpus` are all vCPUs of the VM, as [`Vm::create_vcpus`] returns them. There must be
+/// at least one.
 ///
 /// The tables for the kernel describe the interrupt controllers, the power management
 /// and the PCI root, so the caller also has to call
@@ -173,7 +176,7 @@ impl std::error::Error for BootError {
 /// [`PowerManagement::attach`](crate::power::PowerManagement::attach),
 /// [`PciRoot::configure`](crate::pci::PciRoot::configure) and
 /// [`PciRoot::attach`](crate::pci::PciRoot::attach).
-pub fn boot(vm: &Vm, vcpu: &mut Vcpu, source: &LinuxBoot) -> Result<(), BootError> {
+pub fn boot(vm: &Vm, vcpus: &mut [Vcpu], source: &LinuxBoot) -> Result<(), BootError> {
     let plan = Plan::new(vm.address_map(), source)?;
 
     vm.write_ram(plan.kernel_address, plan.kernel)?;
@@ -181,13 +184,17 @@ pub fn boot(vm: &Vm, vcpu: &mut Vcpu, source: &LinuxBoot) -> Result<(), BootErro
     // The RAM of a new VM is zero, but the terminator should not depend on that.
     vm.write_ram(COMMAND_LINE, source.command_line)?;
     vm.write_ram(COMMAND_LINE + source.command_line.len() as u64, &[0])?;
-    vm.write_ram(acpi::START, &acpi::tables(&[vcpu.id()], vm.address_map()))?;
+    let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
+    vm.write_ram(acpi::START, &acpi::tables(&apic_ids, vm.address_map()))?;
     vm.write_ram(ZERO_PAGE, &plan.zero_page)?;
     vm.write_ram(GDT, GDT_ENTRIES.map(u64::to_le_bytes).as_flattened())?;
     vm.write_ram(PAGE_TABLES, &identity_page_tables())?;
 
-    vcpu.set_firmware_defaults()?;
-    set_entry_state(vcpu, plan.kernel_address + ENTRY_64_OFFSET)?;
+    // Guests expect the same settings on all vCPUs.
+    for vcpu in &mut *vcpus {
+        vcpu.set_firmware_defaults()?;
+    }
+    set_entry_state(&mut vcpus[0], plan.kernel_address + ENTRY_64_OFFSET)?;
     Ok(())
 }
 

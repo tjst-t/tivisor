@@ -2,6 +2,8 @@
 
 use kvm_bindings::{CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, kvm_cpuid_entry2};
 
+use crate::topology::Topology;
+
 const LEAF1_ECX_TSC_DEADLINE: u32 = 1 << 24;
 const LEAF1_ECX_HYPERVISOR: u32 = 1 << 31;
 const LEAF1_EDX_HTT: u32 = 1 << 28;
@@ -11,10 +13,21 @@ const LEAF80000001_ECX_CMP_LEGACY: u32 = 1 << 1;
 
 /// Builds the CPUID of one vCPU from what KVM supports.
 ///
-/// Every vCPU is described as a processor package of its own, with one core and one
-/// thread. That is correct for any set of APIC IDs. Returns `None` if the result has
-/// more entries than fit.
-pub(crate) fn for_vcpu(supported: &CpuId, apic_id: u32, tsc_deadline: bool) -> Option<CpuId> {
+/// The last cache level belongs to the package, the others to a core. Returns `None` if
+/// the result has more entries than fit.
+pub(crate) fn for_vcpu(
+    supported: &CpuId,
+    apic_id: u32,
+    topology: &Topology,
+    tsc_deadline: bool,
+) -> Option<CpuId> {
+    let threads = topology.threads_per_package();
+    // Numbers of IDs. Some vCPUs may not exist.
+    let ids_per_core = 1 << topology.thread_bits();
+    let cores_per_package = 1 << topology.core_bits();
+    let ids = 1 << topology.package_shift();
+    let several = threads > 1;
+
     let leaf0 = supported.as_slice().iter().find(|e| e.function == 0);
     let is_amd = leaf0.is_some_and(is_amd_vendor);
     let max_leaf = leaf0.map_or(0, |e| e.eax);
@@ -25,37 +38,44 @@ pub(crate) fn for_vcpu(supported: &CpuId, apic_id: u32, tsc_deadline: bool) -> O
     let entries = supported.as_slice().iter();
     let mut entries: Vec<_> = entries.filter(|e| !is_topology(e)).copied().collect();
     if max_leaf >= 0xb {
-        entries.extend(topology_leaf(apic_id));
+        entries.extend(topology_leaf(apic_id, topology));
     }
 
     for e in &mut entries {
         match e.function {
             0x1 => {
-                // The ID has 8 bits here. Larger ones are read from leaf 0xB.
-                e.ebx = (e.ebx & 0xffff) | 1 << LEAF1_EBX_THREADS_SHIFT | (apic_id << 24);
+                // The number of IDs in the package has 8 bits.
+                let ids = ids.min(255);
+                e.ebx = (e.ebx & 0xffff) | ids << LEAF1_EBX_THREADS_SHIFT | apic_id << 24;
                 e.ecx |= LEAF1_ECX_HYPERVISOR;
-                e.edx &= !LEAF1_EDX_HTT;
+                // The bit only says that the number above is valid.
+                set(&mut e.edx, LEAF1_EDX_HTT, several);
                 // Kernels differ in whether they list this bit, so set it either way.
-                if tsc_deadline {
-                    e.ecx |= LEAF1_ECX_TSC_DEADLINE;
-                } else {
-                    e.ecx &= !LEAF1_ECX_TSC_DEADLINE;
-                }
+                set(&mut e.ecx, LEAF1_ECX_TSC_DEADLINE, tsc_deadline);
             }
-            // Bits 14-25: threads that share the cache, minus 1. Bits 26-31: cores in
-            // the package, minus 1. Both are reserved in unused subleaves.
+            // Bits 26-31: core IDs in the package, minus 1. More than 64 do not fit. The
+            // cache type 0 marks unused subleaves, whose bits are reserved.
+            0x4 if e.eax & CACHE_TYPE != 0 => {
+                let cores = (cores_per_package - 1u32).min(63);
+                e.eax = with_sharing(e.eax & 0x03ff_ffff, ids_per_core, ids) | cores << 26;
+            }
             0x4 => e.eax &= 0x3fff,
             // Windows is known to stop when an AMD guest sees this bit.
             0x7 if e.index == 0 && is_amd => e.edx &= !LEAF7_EDX_ARCH_CAPABILITIES,
-            0x8000_0001 if is_amd => e.ecx &= !LEAF80000001_ECX_CMP_LEGACY,
+            // Together with the bit in leaf 1: the package has several logical CPUs.
+            0x8000_0001 if is_amd => set(&mut e.ecx, LEAF80000001_ECX_CMP_LEGACY, several),
             // Bits 0-7: threads in the package, minus 1. Bits 12-15: width of their ID.
-            0x8000_0008 if is_amd => e.ecx &= !0xf0ff,
-            0x8000_001d if is_amd => e.eax &= !0x03ff_c000,
+            0x8000_0008 if is_amd => {
+                e.ecx = e.ecx & !0xf0ff | topology.package_shift() << 12 | (threads - 1);
+            }
+            0x8000_001d if is_amd => e.eax = with_sharing(e.eax, ids_per_core, ids),
             0x8000_001e if is_amd => {
                 e.eax = apic_id;
-                // Core 0 with one thread, in node 0 of one node.
-                e.ebx = 0;
-                e.ecx = 0;
+                // The ID of the core in the package, and its threads, minus 1.
+                let core = apic_id >> topology.thread_bits() & (cores_per_package - 1);
+                e.ebx = (topology.threads_per_core() - 1) << 8 | core;
+                // One node in each package.
+                e.ecx = apic_id >> topology.package_shift();
             }
             _ => {}
         }
@@ -63,22 +83,58 @@ pub(crate) fn for_vcpu(supported: &CpuId, apic_id: u32, tsc_deadline: bool) -> O
     CpuId::from_entries(&entries).ok()
 }
 
-/// Leaf 0xB for one thread in one core: no bit of the ID selects a thread or a core.
-fn topology_leaf(apic_id: u32) -> [kvm_cpuid_entry2; 3] {
+/// The type of a cache in leaves 4 and 0x8000001D. 0 ends the list.
+const CACHE_TYPE: u32 = 0x1f;
+
+/// Sets how many IDs share a cache, minus 1, in bits 14-25. Bits 5-7 are its level.
+fn with_sharing(eax: u32, ids_per_core: u32, ids_per_package: u32) -> u32 {
+    let sharing = match (eax & CACHE_TYPE, eax >> 5 & 0b111) {
+        (0, _) => 0,
+        (_, 0..3) => ids_per_core - 1,
+        _ => ids_per_package - 1,
+    };
+    eax & !0x03ff_c000 | sharing << 14
+}
+
+fn set(register: &mut u32, bit: u32, on: bool) {
+    if on {
+        *register |= bit;
+    } else {
+        *register &= !bit;
+    }
+}
+
+/// Leaf 0xB: how many bits of the ID to remove to get the ID of the next higher level,
+/// and how many threads that level has.
+fn topology_leaf(apic_id: u32, topology: &Topology) -> [kvm_cpuid_entry2; 3] {
     const THREAD: u32 = 1 << 8;
     const CORE: u32 = 2 << 8;
-    let subleaf = |index, threads, level_type| kvm_cpuid_entry2 {
+    let subleaf = |index, shift, threads, level_type| kvm_cpuid_entry2 {
         function: 0xb,
         index,
         flags: KVM_CPUID_FLAG_SIGNIFCANT_INDEX,
-        eax: 0,
+        eax: shift,
         ebx: threads,
         ecx: level_type | index,
         edx: apic_id,
         ..Default::default()
     };
     // Level type 0 ends the list.
-    [subleaf(0, 1, THREAD), subleaf(1, 1, CORE), subleaf(2, 0, 0)]
+    [
+        subleaf(
+            0,
+            topology.thread_bits(),
+            topology.threads_per_core(),
+            THREAD,
+        ),
+        subleaf(
+            1,
+            topology.package_shift(),
+            topology.threads_per_package(),
+            CORE,
+        ),
+        subleaf(2, 0, 0, 0),
+    ]
 }
 
 /// Number of guest physical address bits that the guest can use.
@@ -151,33 +207,113 @@ mod tests {
 
     #[test]
     fn apic_id_matches_in_every_leaf() {
-        let cpuid = for_vcpu(&supported(b"AuthenticAMD"), 0x123, false).unwrap();
-        assert_eq!(get(&cpuid, 0x1).ebx, 0x2301_5555);
-        assert_eq!(get(&cpuid, 0xb).edx, 0x123);
-        assert_eq!(get(&cpuid, 0x8000_001e).eax, 0x123);
+        let cpuid = for_vcpu(
+            &supported(b"AuthenticAMD"),
+            0xfe,
+            &Topology::one_package(255),
+            false,
+        )
+        .unwrap();
+        assert_eq!(get(&cpuid, 0x1).ebx >> 24, 0xfe);
+        assert_eq!(get(&cpuid, 0xb).edx, 0xfe);
+        assert_eq!(get(&cpuid, 0x8000_001e).eax, 0xfe);
+        assert_eq!(get(&cpuid, 0x8000_001e).ebx, 0xfe);
     }
 
     #[test]
-    fn topology_is_one_thread_in_one_package() {
+    fn topology_is_one_package_with_single_threaded_cores() {
         let has = |cpuid: &CpuId, function| {
             let mut entries = cpuid.as_slice().iter();
             entries.any(|e| e.function == function)
         };
-        for vendor in [b"GenuineIntel", b"AuthenticAMD"] {
-            let cpuid = for_vcpu(&supported(vendor), 0, true).unwrap();
-            assert_eq!(get(&cpuid, 0x1).ebx >> 16, 1);
-            assert_eq!(get(&cpuid, 0x1).edx & 1 << 28, 0);
-            assert_eq!(get(&cpuid, 0x4).eax >> 14, 0);
-            let levels = cpuid.as_slice().iter().filter(|e| e.function == 0xb);
-            let levels: Vec<_> = levels.map(|e| (e.index, e.eax, e.ebx, e.ecx)).collect();
-            assert_eq!(levels, [(0, 0, 1, 0x100), (1, 0, 1, 0x201), (2, 0, 0, 2)]);
-            assert!(!has(&cpuid, 0x1f) && !has(&cpuid, 0x8000_0026));
+        // vCPUs, bits of the core ID, IDs in the package.
+        for (vcpus, id_bits, ids) in [
+            (1, 0, 1),
+            (2, 1, 2),
+            (3, 2, 4),
+            (4, 2, 4),
+            (5, 3, 8),
+            (6, 3, 8),
+            (65, 7, 128),
+            (255, 8, 256),
+        ] {
+            for vendor in [b"GenuineIntel", b"AuthenticAMD"] {
+                let cpuid =
+                    for_vcpu(&supported(vendor), 0, &Topology::one_package(vcpus), true).unwrap();
+                assert_eq!(get(&cpuid, 0x1).ebx >> 16, ids.min(255));
+                assert_eq!(get(&cpuid, 0x1).edx >> 28 & 1, u32::from(vcpus > 1));
+                let levels = cpuid.as_slice().iter().filter(|e| e.function == 0xb);
+                let levels: Vec<_> = levels.map(|e| (e.index, e.eax, e.ebx, e.ecx)).collect();
+                assert_eq!(
+                    levels,
+                    [(0, 0, 1, 0x100), (1, id_bits, vcpus, 0x201), (2, 0, 0, 2)]
+                );
+                assert!(!has(&cpuid, 0x1f) && !has(&cpuid, 0x8000_0026));
+            }
+            let amd = for_vcpu(
+                &supported(b"AuthenticAMD"),
+                0,
+                &Topology::one_package(vcpus),
+                true,
+            )
+            .unwrap();
+            let bit = get(&amd, 0x8000_0001).ecx >> 1 & 1;
+            assert_eq!(bit, u32::from(vcpus > 1));
+            let sizes = get(&amd, 0x8000_0008).ecx & 0xf0ff;
+            assert_eq!(sizes, id_bits << 12 | (vcpus - 1));
+            assert_eq!(get(&amd, 0x8000_001e).ebx | get(&amd, 0x8000_001e).ecx, 0);
         }
-        let amd = for_vcpu(&supported(b"AuthenticAMD"), 0, true).unwrap();
-        assert_eq!(get(&amd, 0x8000_0001).ecx & 2, 0);
-        assert_eq!(get(&amd, 0x8000_0008).ecx & 0xf0ff, 0);
-        assert_eq!(get(&amd, 0x8000_001d).eax >> 14 & 0xfff, 0);
-        assert_eq!(get(&amd, 0x8000_001e).ebx | get(&amd, 0x8000_001e).ecx, 0);
+    }
+
+    #[test]
+    fn packages_and_threads_are_visible() {
+        let topology = Topology::new(2, 3, 2);
+        // Thread 1 of core 2 of package 1.
+        let id = topology.apic_id(11);
+        assert_eq!(id, 0b1101);
+        let cpuid = for_vcpu(&supported(b"AuthenticAMD"), id, &topology, true).unwrap();
+        assert_eq!(get(&cpuid, 0x1).ebx >> 16, 13 << 8 | 8);
+        let levels = cpuid.as_slice().iter().filter(|e| e.function == 0xb);
+        let levels: Vec<_> = levels.map(|e| (e.eax, e.ebx, e.ecx, e.edx)).collect();
+        assert_eq!(
+            levels,
+            [(1, 2, 0x100, 13), (3, 6, 0x201, 13), (0, 0, 2, 13)]
+        );
+        assert_eq!(get(&cpuid, 0x8000_0008).ecx & 0xf0ff, 3 << 12 | 5);
+        let e = get(&cpuid, 0x8000_001e);
+        assert_eq!((e.eax, e.ebx, e.ecx), (13, 1 << 8 | 2, 1));
+
+        // Level 2 belongs to a core, and level 3 to a package.
+        assert_eq!(with_sharing(0x43, 2, 8) >> 14, 1);
+        assert_eq!(with_sharing(0x63, 2, 8) >> 14, 7);
+    }
+
+    #[test]
+    fn only_the_last_cache_level_is_shared() {
+        for (vendor, leaf) in [(b"GenuineIntel", 0x4), (b"AuthenticAMD", 0x8000_001d)] {
+            let mut entries = vec![vendor_leaf(vendor)];
+            // Data, instruction, level 2, level 3, end. All other bits are set.
+            for (index, kind) in [0x21, 0x22, 0x43, 0x63, 0].into_iter().enumerate() {
+                entries.push(kvm_cpuid_entry2 {
+                    function: leaf,
+                    index: index as u32,
+                    eax: if kind == 0 { 0 } else { 0xffff_ff00 | kind },
+                    ..Default::default()
+                });
+            }
+            let supported = CpuId::from_entries(&entries).unwrap();
+            for (vcpus, last_sharing, cores) in [(1, 0, 0), (6, 7, 7), (255, 255, 63)] {
+                let cpuid = for_vcpu(&supported, 0, &Topology::one_package(vcpus), true).unwrap();
+                let caches = cpuid.as_slice().iter().filter(|e| e.function == leaf);
+                let caches: Vec<_> = caches.map(|e| e.eax).collect();
+                let sharing: Vec<_> = caches.iter().map(|eax| eax >> 14 & 0xfff).collect();
+                assert_eq!(sharing, [0, 0, 0, last_sharing, 0]);
+                if leaf == 0x4 {
+                    let ids: Vec<_> = caches.iter().map(|eax| eax >> 26).collect();
+                    assert_eq!(ids, [cores, cores, cores, cores, 0]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -185,14 +321,28 @@ mod tests {
         let mut leaf0 = vendor_leaf(b"GenuineIntel");
         leaf0.eax = 0xa;
         let supported = CpuId::from_entries(&[leaf0]).unwrap();
-        assert_eq!(for_vcpu(&supported, 0, true).unwrap().as_slice().len(), 1);
+        assert_eq!(
+            for_vcpu(&supported, 0, &Topology::one_package(1), true)
+                .unwrap()
+                .as_slice()
+                .len(),
+            1
+        );
     }
 
     #[test]
     fn hypervisor_and_tsc_deadline_bits() {
         let base = supported(b"GenuineIntel");
-        let with = get(&for_vcpu(&base, 0, true).unwrap(), 0x1).ecx;
-        let without = get(&for_vcpu(&base, 0, false).unwrap(), 0x1).ecx;
+        let with = get(
+            &for_vcpu(&base, 0, &Topology::one_package(1), true).unwrap(),
+            0x1,
+        )
+        .ecx;
+        let without = get(
+            &for_vcpu(&base, 0, &Topology::one_package(1), false).unwrap(),
+            0x1,
+        )
+        .ecx;
         assert_eq!(with & (1 << 31), 1 << 31);
         assert_eq!(with & (1 << 24), 1 << 24);
         assert_eq!(without & (1 << 31), 1 << 31);
@@ -216,8 +366,20 @@ mod tests {
 
     #[test]
     fn arch_capabilities_is_hidden_only_on_amd() {
-        let amd = for_vcpu(&supported(b"AuthenticAMD"), 0, false).unwrap();
-        let intel = for_vcpu(&supported(b"GenuineIntel"), 0, false).unwrap();
+        let amd = for_vcpu(
+            &supported(b"AuthenticAMD"),
+            0,
+            &Topology::one_package(1),
+            false,
+        )
+        .unwrap();
+        let intel = for_vcpu(
+            &supported(b"GenuineIntel"),
+            0,
+            &Topology::one_package(1),
+            false,
+        )
+        .unwrap();
         assert_eq!(get(&amd, 0x7).edx, !(1 << 29));
         assert_eq!(get(&intel, 0x7).edx, u32::MAX);
     }

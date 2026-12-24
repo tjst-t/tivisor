@@ -4,7 +4,7 @@
 //! `cargo test --lib` runs only the tests that do not need KVM.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -19,12 +19,13 @@ use tivisor::control::{Control, ControlEnd, ControlHandle};
 use tivisor::host::Host;
 use tivisor::pci::{PciFunction, PciRoot};
 use tivisor::range_map::AddressRange;
+use tivisor::stop::StopHandle;
+use tivisor::topology::Topology;
 use tivisor::vcpu::{ExitReason, Registers, Stop, Vcpu};
 use tivisor::vm::{Vm, VmBuilder, VmError};
 
 #[macro_use]
 mod common;
-use common::{Kicker, SIGNALS};
 
 const RAM_SIZE: u64 = 0x1_0000;
 const CODE: u64 = 0x1000;
@@ -44,17 +45,27 @@ macro_rules! guest_code {
 }
 
 fn vm_with(map: &AddressMap) -> Vm {
+    vm_with_vcpus(map, 1)
+}
+
+fn vm_with_vcpus(map: &AddressMap, vcpus: u32) -> Vm {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
-    VmBuilder::new(&host, map).unwrap().build()
+    VmBuilder::new(&host, map, Topology::one_package(vcpus))
+        .unwrap()
+        .build()
 }
 
 /// A VM with nothing but `RAM_SIZE` bytes of RAM at address 0.
 fn vm() -> Vm {
+    small_vm(1)
+}
+
+fn small_vm(vcpus: u32) -> Vm {
     let ram = Region {
         range: AddressRange::new(0, RAM_SIZE).unwrap(),
         kind: RegionKind::Ram,
     };
-    vm_with(&AddressMap::new([ram]).unwrap())
+    vm_with_vcpus(&AddressMap::new([ram]).unwrap(), vcpus)
 }
 
 /// A handle for guests whose devices never ask for a change. Any request ends with
@@ -64,10 +75,16 @@ fn no_control() -> ControlHandle {
     Control::new(DeviceBus::new(map).1).0
 }
 
-/// A vCPU in real mode at `code`, with DS=0, ES=`MMIO_SEGMENT` and DX=`PORT`.
-fn vcpu(vm: &Vm, id: u32, code: &[u8], change: impl FnOnce(&mut Registers)) -> Vcpu {
+/// The last vCPU of `vm`, prepared by [`start_at`].
+fn vcpu(vm: &Vm, code: &[u8], change: impl FnOnce(&mut Registers)) -> Vcpu {
+    let mut vcpu = vm.create_vcpus().unwrap().pop().unwrap();
+    start_at(vm, &mut vcpu, code, change);
+    vcpu
+}
+
+/// Puts a vCPU into real mode at `code`, with DS=0, ES=`MMIO_SEGMENT` and DX=`PORT`.
+fn start_at(vm: &Vm, vcpu: &mut Vcpu, code: &[u8], change: impl FnOnce(&mut Registers)) {
     vm.write_ram(CODE, code).unwrap();
-    let mut vcpu = vm.create_vcpu(id).unwrap();
     let mut r = vcpu.registers().unwrap();
     r.special.cs.selector = 0;
     r.special.cs.base = 0;
@@ -80,14 +97,13 @@ fn vcpu(vm: &Vm, id: u32, code: &[u8], change: impl FnOnce(&mut Registers)) -> V
     r.general.rdx = PORT.into();
     change(&mut r);
     vcpu.set_registers(&r).unwrap();
-    vcpu
 }
 
 /// Runs the guest until it writes to `END_PORT`.
 fn run_to_end(vcpu: &mut Vcpu, bus: &dyn Bus) {
     let bus = EndPort(bus, AtomicBool::new(false));
     let stop = vcpu
-        .run(&bus, &no_control(), &AtomicBool::new(false))
+        .run(&bus, &no_control())
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(stop, Stop::Terminated);
     assert!(bus.1.into_inner(), "something else ended the guest");
@@ -219,7 +235,7 @@ guest_code!(
 fn guest_prints_a_string() {
     let vm = vm();
     vm.write_ram(DATA, b"Hello from TiVisor\n\0").unwrap();
-    let mut vcpu = vcpu(&vm, 0, print_string(), |_| {});
+    let mut vcpu = vcpu(&vm, print_string(), |_| {});
     let bus = TestBus::new();
 
     run_to_end(&mut vcpu, &bus);
@@ -241,7 +257,7 @@ guest_code!(
 #[test]
 fn port_values_match_in_both_directions() {
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 0, port_round_trip(), |_| {});
+    let mut vcpu = vcpu(&vm, port_round_trip(), |_| {});
     let bus = TestBus::new();
 
     run_to_end(&mut vcpu, &bus);
@@ -277,7 +293,7 @@ guest_code!(
 fn string_port_access_is_split_into_elements() {
     let vm = vm();
     vm.write_ram(DATA, &[1, 2, 3, 4, 5, 6]).unwrap();
-    let mut vcpu = vcpu(&vm, 0, port_strings(), |_| {});
+    let mut vcpu = vcpu(&vm, port_strings(), |_| {});
     let bus = TestBus::new();
 
     run_to_end(&mut vcpu, &bus);
@@ -307,7 +323,7 @@ guest_code!(
 #[test]
 fn mmio_values_match_in_both_directions() {
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 0, mmio_copy(), |_| {});
+    let mut vcpu = vcpu(&vm, mmio_copy(), |_| {});
     let bus = TestBus::new();
     let source = bus.mmio.borrow()[0x10..0x18].to_vec();
 
@@ -335,7 +351,7 @@ guest_code!(
 #[test]
 fn mmio_across_a_page_boundary_needs_several_exits() {
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 0, mmio_across_pages(), |_| {});
+    let mut vcpu = vcpu(&vm, mmio_across_pages(), |_| {});
     let bus = TestBus::new();
     let source = bus.mmio.borrow()[0xffe..0x1002].to_vec();
 
@@ -358,7 +374,7 @@ guest_code!(
 #[test]
 fn reads_without_a_device_return_ones() {
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 0, read_nothing(), |r| {
+    let mut vcpu = vcpu(&vm, read_nothing(), |r| {
         r.general.rax = 0x1234_5678;
         r.general.rbx = 0x1234_5678;
     });
@@ -402,9 +418,11 @@ guest_code!(
 
 #[test]
 fn started_ap_sees_its_id_and_topology() {
-    let vm = vm();
-    let mut ap = vm.create_vcpu(3).unwrap();
-    let mut bsp = vcpu(&vm, 0, start_ap(), |_| {});
+    let vm = small_vm(4);
+    let mut vcpus = vm.create_vcpus().unwrap();
+    let mut ap = vcpus.pop().unwrap();
+    let mut bsp = vcpus.swap_remove(0);
+    start_at(&vm, &mut bsp, start_ap(), |_| {});
     vm.write_ram(CODE + 0x1000, read_cpuid()).unwrap();
 
     // The AP waits in KVM until the other vCPU starts it.
@@ -420,7 +438,7 @@ fn started_ap_sees_its_id_and_topology() {
     vm.read_ram(0x3000, &mut in_ram).unwrap();
     assert_eq!(in_ram[3], 3, "initial APIC ID");
     assert_eq!(in_ram[7] & 0x81, 0x81, "hypervisor and TSC deadline timer");
-    assert_eq!(in_ram[8..12], [1, 0, 0, 0], "threads in the package");
+    assert_eq!(in_ram[8..12], [4, 0, 0, 0], "threads in the package");
     assert_eq!(in_ram[12..], [3, 0, 0, 0], "x2APIC ID");
 }
 
@@ -429,17 +447,16 @@ guest_code!(halt, "hlt");
 #[test]
 fn halted_guest_can_be_stopped() {
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 0, halt(), |_| {});
-    let kicker = &Kicker::for_this_thread();
-    let (stop, returned) = (&AtomicBool::new(false), &AtomicBool::new(false));
+    let mut vcpu = vcpu(&vm, halt(), |_| {});
+    let (stop, returned) = (vcpu.stop_handle(), &AtomicBool::new(false));
     std::thread::scope(|s| {
         s.spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             let returned_early = returned.load(Ordering::SeqCst);
-            kicker.stop(stop, returned);
+            stop.request();
             assert!(!returned_early, "HLT alone ended the run");
         });
-        let result = vcpu.run(&EmptyBus, &no_control(), stop);
+        let result = vcpu.run(&EmptyBus, &no_control());
         returned.store(true, Ordering::SeqCst);
         assert_eq!(result.unwrap(), Stop::Requested);
     });
@@ -451,14 +468,14 @@ guest_code!(invalid_instruction, "ud2");
 #[test]
 fn triple_fault_is_an_error_with_registers() {
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 0, invalid_instruction(), |r| {
+    let mut vcpu = vcpu(&vm, invalid_instruction(), |r| {
         r.general.rbx = 0xabcd;
         // Without a usable IDT, the exception becomes a triple fault.
         r.special.idt.limit = 0;
     });
 
     let error = vcpu
-        .run(&EmptyBus, &no_control(), &AtomicBool::new(false))
+        .run(&EmptyBus, &no_control())
         .expect_err("a triple fault is not a normal end");
     assert_eq!(error.reason, ExitReason::TripleFault);
     assert_eq!(error.registers.as_ref().unwrap().general.rip, CODE);
@@ -474,11 +491,11 @@ guest_code!(jump_to_mmio, "push es", "push 0", ".byte 0xcb");
 #[test]
 fn internal_error_is_an_error_with_registers() {
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 0, jump_to_mmio(), |_| {});
+    let mut vcpu = vcpu(&vm, jump_to_mmio(), |_| {});
 
     // KVM cannot fetch instructions from an address without RAM.
     let error = vcpu
-        .run(&EmptyBus, &no_control(), &AtomicBool::new(false))
+        .run(&EmptyBus, &no_control())
         .expect_err("the guest cannot continue");
     assert!(
         matches!(error.reason, ExitReason::InternalError { .. }),
@@ -541,12 +558,12 @@ guest_code!(breakpoint, "int3");
 fn unexpected_exit_is_an_error_with_registers() {
     // No other test in this process uses this ID.
     const ID: u32 = 77;
-    let vm = vm();
-    let mut vcpu = vcpu(&vm, ID, breakpoint(), |r| r.general.rbx = 0xabcd);
+    let vm = small_vm(ID + 1);
+    let mut vcpu = vcpu(&vm, breakpoint(), |r| r.general.rbx = 0xabcd);
     exit_on_breakpoints(ID);
 
     let error = vcpu
-        .run(&EmptyBus, &no_control(), &AtomicBool::new(false))
+        .run(&EmptyBus, &no_control())
         .expect_err("the exit is not handled");
     let ExitReason::Unexpected { number, detail } = &error.reason else {
         panic!("{error}");
@@ -586,13 +603,46 @@ impl Bus for NotifyBus {
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+static SIGNALS: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn count_signal(_: libc::c_int) {
+    SIGNALS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Sends a signal that does not belong to TiVisor to a thread that is known to be
+/// running.
+struct Kicker(libc::pthread_t);
+
+impl Kicker {
+    /// Installs the handler and targets the calling thread.
+    fn for_this_thread() -> Self {
+        // SAFETY: an all-zero `sigaction` is valid, and the handler only uses an
+        // atomic, which is allowed in a signal handler.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = count_signal as extern "C" fn(libc::c_int) as usize;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                0
+            );
+            Self(libc::pthread_self())
+        }
+    }
+
+    fn kick(&self) {
+        // SAFETY: callers send only from scoped threads, which the target joins.
+        assert_eq!(unsafe { libc::pthread_kill(self.0, libc::SIGUSR1) }, 0);
+    }
+}
+
 #[test]
-fn signals_interrupt_the_guest_only_when_a_stop_is_requested() {
+fn only_a_stop_request_ends_the_run() {
     let vm = vm();
     // The guest loops without exits until the flag in RAM is set.
-    let mut vcpu = vcpu(&vm, 0, wait_for_flag(), |_| {});
+    let mut vcpu = vcpu(&vm, wait_for_flag(), |_| {});
     let kicker = &Kicker::for_this_thread();
-    let stop = &AtomicBool::new(false);
+    let stop = vcpu.stop_handle();
+    let request = stop.clone();
     let (sender, started) = mpsc::channel();
     let bus = NotifyBus(sender);
 
@@ -610,16 +660,17 @@ fn signals_interrupt_the_guest_only_when_a_stop_is_requested() {
                 }
             }
             let returned_early = returned.load(Ordering::SeqCst);
-            kicker.stop(stop, returned);
+            request.request();
             ready.unwrap();
             assert!(!returned_early, "a signal alone ended the run");
         });
-        let result = vcpu.run(&bus, &no_control(), stop);
+        let result = vcpu.run(&bus, &no_control());
         returned.store(true, Ordering::SeqCst);
         assert_eq!(result.unwrap(), Stop::Requested);
     });
 
     // 2. The guest continues where it was interrupted.
+    stop.withdraw();
     vm.write_ram(DATA, &[1]).unwrap();
     let (sender, finished) = mpsc::channel();
     run_to_end(&mut vcpu, &NotifyBus(sender));
@@ -627,18 +678,18 @@ fn signals_interrupt_the_guest_only_when_a_stop_is_requested() {
 }
 
 /// Requests a stop while handling a read.
-struct StopOnRead<'a>(&'a AtomicBool, &'a TestBus);
+struct StopOnRead<'a>(StopHandle, &'a TestBus);
 
 impl Bus for StopOnRead<'_> {
     fn port_read(&self, port: u16, data: &mut [u8]) -> Option<ConfigChange> {
-        self.0.store(true, Ordering::Release);
+        self.0.request();
         self.1.port_read(port, data)
     }
     fn port_write(&self, port: u16, data: &[u8]) -> Option<ConfigChange> {
         self.1.port_write(port, data)
     }
     fn mmio_read(&self, address: u64, data: &mut [u8]) -> Option<ConfigChange> {
-        self.0.store(true, Ordering::Release);
+        self.0.request();
         self.1.mmio_read(address, data)
     }
     fn mmio_write(&self, address: u64, data: &[u8]) -> Option<ConfigChange> {
@@ -651,15 +702,16 @@ guest_code!(port_read_once, "in al, dx", "out 0xf4, al");
 #[test]
 fn stop_completes_a_pending_port_read() {
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 0, port_read_once(), |_| {});
-    let (stop, bus) = (AtomicBool::new(false), TestBus::new());
+    let mut vcpu = vcpu(&vm, port_read_once(), |_| {});
+    let (stop, bus) = (vcpu.stop_handle(), TestBus::new());
 
-    let result = vcpu.run(&StopOnRead(&stop, &bus), &no_control(), &stop);
+    let result = vcpu.run(&StopOnRead(stop.clone(), &bus), &no_control());
     assert_eq!(result.unwrap(), Stop::Requested);
     let r = vcpu.registers().unwrap().general;
     assert_eq!(r.rax & 0xff, 0x11, "the value reached the register");
     assert_eq!(r.rip, CODE + 1, "the instruction is complete");
 
+    stop.withdraw();
     run_to_end(&mut vcpu, &bus);
     assert_eq!(bus.log(), [PortRead(PORT, 1)], "the read is not repeated");
 }
@@ -667,11 +719,11 @@ fn stop_completes_a_pending_port_read() {
 #[test]
 fn stop_completes_an_mmio_read_split_into_several_exits() {
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 0, mmio_across_pages(), |_| {});
-    let (stop, bus) = (AtomicBool::new(false), TestBus::new());
+    let mut vcpu = vcpu(&vm, mmio_across_pages(), |_| {});
+    let (stop, bus) = (vcpu.stop_handle(), TestBus::new());
     let expected = bus.mmio.borrow()[0xffe..0x1002].to_vec();
 
-    let result = vcpu.run(&StopOnRead(&stop, &bus), &no_control(), &stop);
+    let result = vcpu.run(&StopOnRead(stop.clone(), &bus), &no_control());
     assert_eq!(result.unwrap(), Stop::Requested);
     let r = vcpu.registers().unwrap().general;
     assert_eq!((r.rax as u32).to_le_bytes(), *expected);
@@ -686,7 +738,7 @@ fn stop_completes_an_mmio_read_split_into_several_exits() {
 fn vcpu_keeps_guest_ram_alive() {
     let vm = vm();
     vm.write_ram(DATA, b"ok\0").unwrap();
-    let mut vcpu = vcpu(&vm, 0, print_string(), |_| {});
+    let mut vcpu = vcpu(&vm, print_string(), |_| {});
     drop(vm);
 
     let bus = TestBus::new();
@@ -704,7 +756,7 @@ fn ram_that_the_host_cannot_map_is_rejected() {
         kind: RegionKind::Ram,
     };
     let map = AddressMap::new([page]).unwrap();
-    match VmBuilder::new(&host, &map) {
+    match VmBuilder::new(&host, &map, Topology::one_package(1)) {
         Ok(_) => {}
         Err(e) => assert!(matches!(e, VmError::AddressTooHigh { .. }), "{e}"),
     }
@@ -751,7 +803,7 @@ fn guest_uses_ram_on_both_sides_of_the_32_bit_hole() {
     vm.write_ram(HIGH_START, &HIGH.to_le_bytes()).unwrap();
     assert!(vm.write_ram(LOW_END - 4, &[0; 8]).is_err());
 
-    let mut vcpu = vcpu(&vm, 0, copy_over_the_hole(), |r| {
+    let mut vcpu = vcpu(&vm, copy_over_the_hole(), |r| {
         enter_long_mode(&vm, r);
         // Map the large pages before 3 GiB, at 3 GiB and at 4 GiB.
         for (table, page) in [
@@ -787,7 +839,7 @@ fn guest_uses_ram_on_both_sides_of_the_32_bit_hole() {
 /// there is one.
 struct Movable {
     space: Mutex<ConfigSpace>,
-    stop: Option<Arc<AtomicBool>>,
+    stop: Option<StopHandle>,
 }
 
 impl PciFunction for Movable {
@@ -797,7 +849,7 @@ impl PciFunction for Movable {
 
     fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
         if let Some(stop) = &self.stop {
-            stop.store(true, Ordering::Release);
+            stop.request();
         }
         self.space.lock().unwrap().write(offset, data)
     }
@@ -835,7 +887,7 @@ fn move_device_and_reset(stop_on_write: bool) {
     const NEW: u32 = 0xc000_4000;
     let map = AddressMap::direct_boot(2 << 20, address_bits()).unwrap();
     let vm = vm_with(&map);
-    let mut vcpu = vcpu(&vm, 0, move_device(), |r| {
+    let mut vcpu = vcpu(&vm, move_device(), |r| {
         enter_long_mode(&vm, r);
         // Map the first large page of the PCI window.
         vm.write_ram(0x5000 + 3 * 8, &(0x7000u64 | 0b11).to_le_bytes())
@@ -851,10 +903,10 @@ fn move_device_and_reset(stop_on_write: bool) {
     space.add_bar(0, Bar { kind, size: 0x1000 });
     space.set(0x10, OLD.to_le_bytes());
     space.set(0x04, [0b010]);
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = vcpu.stop_handle();
     let device = Movable {
         space: Mutex::new(space),
-        stop: stop_on_write.then(|| Arc::clone(&stop)),
+        stop: stop_on_write.then(|| stop.clone()),
     };
     let mut root = PciRoot::new();
     root.add(1, Arc::new(device)).unwrap();
@@ -874,12 +926,12 @@ fn move_device_and_reset(stop_on_write: bool) {
 
     if stop_on_write {
         // "Requested" includes that the move is complete.
-        assert_eq!(vcpu.run(&bus, &handle, &stop).unwrap(), Stop::Requested);
+        assert_eq!(vcpu.run(&bus, &handle).unwrap(), Stop::Requested);
         assert_eq!((read(OLD), read(NEW)), (0xff, 0x55));
-        stop.store(false, Ordering::Release);
+        stop.withdraw();
     }
     // The vCPU that asked for a reset does not run any further.
-    assert_eq!(vcpu.run(&bus, &handle, &stop).unwrap(), Stop::Terminated);
+    assert_eq!(vcpu.run(&bus, &handle).unwrap(), Stop::Terminated);
     assert_eq!(control.join().unwrap(), ControlEnd::ResetRequested);
 
     let r = vcpu.registers().unwrap().general;

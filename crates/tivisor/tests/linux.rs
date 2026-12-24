@@ -5,7 +5,7 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,12 +18,13 @@ use tivisor::pci::PciRoot;
 use tivisor::power::PowerManagement;
 use tivisor::rtc::Rtc;
 use tivisor::serial::{self, Serial};
+use tivisor::topology::Topology;
 use tivisor::vcpu::Stop;
+use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::vm::{Vm, VmBuilder};
 
 #[macro_use]
 mod common;
-use common::Kicker;
 #[path = "common/pci.rs"]
 mod test_device;
 use test_device::TestDevice;
@@ -676,9 +677,9 @@ fn raw_time() -> i128 {
     i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec)
 }
 
-struct PciWatch<'a>(DeviceBus, &'a PciAccess);
+struct PciWatch(DeviceBus, Arc<PciAccess>);
 
-impl PciWatch<'_> {
+impl PciWatch {
     /// Whether the access may reach the device.
     fn port(&self, port: u16) -> bool {
         let config = (0xcf8..0xd00).contains(&port);
@@ -702,7 +703,7 @@ impl PciWatch<'_> {
     }
 }
 
-impl Bus for PciWatch<'_> {
+impl Bus for PciWatch {
     fn port_read(&self, port: u16, data: &mut [u8]) -> Option<ConfigChange> {
         self.port(port).then(|| self.0.port_read(port, data))?
     }
@@ -735,38 +736,60 @@ struct End {
     control: ControlEnd,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Machine {
+    ram: u64,
+    vcpus: u32,
+}
+
+const SMALL: Machine = Machine {
+    ram: 256 * MIB,
+    vcpus: 1,
+};
+
 /// Boots until `end` appears in the output. Returns the output.
 fn boot_until(
-    ram: u64,
+    machine: Machine,
     initramfs: &[u8],
     command_line: &str,
-    pci: &PciAccess,
+    pci: &Arc<PciAccess>,
     end: &str,
 ) -> String {
-    let watch = |text: &[u8], _: &PowerManagement| text.ends_with(end.as_bytes());
-    let (ended, text) = run(ram, initramfs, command_line, pci, watch);
-    let stopped = End {
-        vcpu: Stop::Requested,
-        control: ControlEnd::Unused,
-    };
-    assert_eq!(ended, stopped, "{text}");
+    let watch = |text: &[u8], _: &mut Controls| count(text, end) > 0;
+    let (ended, text) = run(machine, initramfs, command_line, pci, watch);
+    assert_eq!(ended, ControlEnd::Unused, "{text}");
     assert!(text.contains(end), "{end:?} did not appear:\n{text}");
     text
+}
+
+fn count(text: &[u8], part: &str) -> usize {
+    text.windows(part.len())
+        .filter(|w| *w == part.as_bytes())
+        .count()
+}
+
+/// What a test can do while the guest runs.
+struct Controls {
+    power: Arc<PowerManagement>,
+    threads: VcpuThreads,
 }
 
 /// Boots until the guest ends itself, the time is over, or `watch` returns true. That
 /// function is called with all of the output each time there is more.
 fn run(
-    ram: u64,
+    machine: Machine,
     initramfs: &[u8],
     command_line: &str,
-    pci: &PciAccess,
-    mut watch: impl FnMut(&[u8], &PowerManagement) -> bool + Send,
-) -> (End, String) {
+    pci: &Arc<PciAccess>,
+    mut watch: impl FnMut(&[u8], &mut Controls) -> bool,
+) -> (ControlEnd, String) {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
-    let map = AddressMap::direct_boot(ram, host.guest_address_bits().unwrap()).unwrap();
-    let vm = VmBuilder::new(&host, &map).unwrap().build();
-    let mut vcpu = vm.create_vcpu(0).unwrap();
+    let bits = host.guest_address_bits().unwrap();
+    let map = AddressMap::direct_boot(machine.ram, bits).unwrap();
+    let vm = VmBuilder::new(&host, &map, Topology::one_package(machine.vcpus))
+        .unwrap()
+        .build();
+    let mut vcpus = vm.create_vcpus().unwrap();
     let kernel = kernel();
     let source = LinuxBoot {
         kernel: &kernel,
@@ -774,13 +797,13 @@ fn run(
         command_line: command_line.as_bytes(),
     };
     let load = Instant::now();
-    linux::boot(&vm, &mut vcpu, &source).unwrap();
+    linux::boot(&vm, &mut vcpus, &source).unwrap();
     println!("loaded in {:?}", load.elapsed());
 
     let (sender, output) = mpsc::channel();
     let (bus, mut editor) = DeviceBus::new(map.clone());
     vm.interrupts().attach(&mut editor).unwrap();
-    let power = &PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
+    let power = PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
     Rtc::attach(&mut editor, 0).unwrap();
     let [device, _] = attach_pci(&map, &mut editor);
     assert!(pci.device.set(device).is_ok());
@@ -795,42 +818,34 @@ fn run(
     editor
         .add_ports(serial::COM1, serial::PORTS, device)
         .unwrap();
-    let bus = PciWatch(bus, pci);
+    let bus = Arc::new(PciWatch(bus, Arc::clone(pci)));
     let (handle, control) = Control::new(editor);
     let control = std::thread::spawn(move || control.run());
 
-    let kicker = &Kicker::for_this_thread();
-    let (stop, returned) = (&AtomicBool::new(false), &AtomicBool::new(false));
     let start = Instant::now();
-    let (vcpu_end, text) = std::thread::scope(|s| {
-        let watcher = s.spawn(move || {
-            let mut text = Vec::new();
-            let mut done = false;
-            while !done && !returned.load(Ordering::SeqCst) && start.elapsed() < TIMEOUT {
-                if let Ok(data) = output.recv_timeout(Duration::from_millis(100)) {
-                    text.extend(data);
-                    done = watch(&text, power);
-                }
-            }
-            kicker.stop(stop, returned);
+    let threads = VcpuThreads::new(vcpus, bus, handle).unwrap();
+    let mut controls = Controls { power, threads };
+    controls.threads.resume(TIMEOUT).unwrap();
+    let mut text = Vec::new();
+    // The control thread returns in every case in which the VM ends.
+    while !control.is_finished() && start.elapsed() < TIMEOUT {
+        if let Ok(data) = output.recv_timeout(Duration::from_millis(100)) {
+            text.extend(data);
             text.extend(output.try_iter().flatten());
-            String::from_utf8_lossy(&text).into_owned()
-        });
-        let result = vcpu.run(&bus, &handle, stop);
-        returned.store(true, Ordering::SeqCst);
-        let text = watcher.join().unwrap();
-        match result {
-            Ok(stop) => (stop, text),
-            Err(e) => panic!("{e}\n{text}"),
+            if watch(&text, &mut controls) {
+                break;
+            }
         }
-    });
+    }
+    let ended = controls.threads.end(TIMEOUT).unwrap();
+    text.extend(output.try_iter().flatten());
+    let text = String::from_utf8_lossy(&text).into_owned();
     println!("{text}\nran for {:?}", start.elapsed());
-    drop(handle);
-    let end = End {
-        vcpu: vcpu_end,
-        control: control.join().unwrap(),
-    };
-    (end, text)
+    if let Some(failure) = ended.failures.first() {
+        panic!("{failure}\n{text}");
+    }
+    assert_eq!(ended.vcpus.len(), machine.vcpus as usize);
+    (control.join().unwrap(), text)
 }
 
 const COMMAND_LINE: &str = "console=ttyS0 panic=-1 reboot=t";
@@ -839,8 +854,8 @@ const LAST_LINE: &str = "TiVisor: timer works.\r\n";
 #[test]
 fn linux_runs_a_program_from_the_initramfs() {
     let initramfs = cpio("init", &elf(init()));
-    let pci = PciAccess::default();
-    let text = boot_until(256 * MIB, &initramfs, COMMAND_LINE, &pci, LAST_LINE);
+    let pci = Arc::new(PciAccess::default());
+    let text = boot_until(SMALL, &initramfs, COMMAND_LINE, &pci, LAST_LINE);
     let has = |line: &str| assert!(text.contains(line), "no {line:?} in:\n{text}");
 
     has("TiVisor: init started.\r\n");
@@ -885,9 +900,14 @@ fn linux_runs_a_program_from_the_initramfs() {
     has("PCI: Using configuration type 1 for base access");
     has("[mem 0xe0000000-0xefffffff] has been reserved");
     finds_the_pci_devices(&text);
-    assert!(pci.ports.into_inner() > 0);
+    assert!(pci.ports.load(Ordering::Relaxed) > 0);
     // Linux uses MMCONFIG for the registers after 0xFF.
-    assert!(pci.mmconfig.into_inner() > 0);
+    assert!(pci.mmconfig.load(Ordering::Relaxed) > 0);
+    has_no_problems(&text);
+}
+
+/// Fails if the kernel complains about something.
+fn has_no_problems(text: &str) {
     for problem in [
         "WARNING:",
         "BUG:",
@@ -895,6 +915,12 @@ fn linux_runs_a_program_from_the_initramfs() {
         "Firmware Bug",
         "Firmware Warn",
         "FW_BUG",
+        "stall",
+        "lockup",
+        "not responding",
+        "failed to come online",
+        "CPU topo:  Boot",
+        "TSC synchronization",
         "MTRR: Disabled",
         "mtrr: your CPUs",
         "Disabled fast string",
@@ -939,9 +965,9 @@ fn finds_the_pci_devices(text: &str) {
 #[test]
 fn linux_uses_every_kind_of_bar() {
     let initramfs = cpio("init", &elf(bar_init()));
-    let pci = PciAccess::default();
+    let pci = Arc::new(PciAccess::default());
     let end = "TiVisor: BARs work.\r\n";
-    let text = boot_until(256 * MIB, &initramfs, COMMAND_LINE, &pci, end);
+    let text = boot_until(SMALL, &initramfs, COMMAND_LINE, &pci, end);
     let host = Host::open().unwrap();
     let window = AddressMap::direct_boot(256 * MIB, host.guest_address_bits().unwrap());
     let window = window.unwrap().regions().last().unwrap().range;
@@ -984,45 +1010,70 @@ fn linux_uses_every_kind_of_bar() {
     assert_eq!(device.content(2, 8), 0x6464_6464);
     // Linux looks for the sizes while the BARs are off, so only enabling the device is a
     // change.
-    assert_eq!(pci.updates.into_inner(), 1);
+    assert_eq!(pci.updates.load(Ordering::Relaxed), 1);
 }
 
 #[test]
 fn linux_finds_the_pci_devices_with_mmconfig_alone() {
     let initramfs = cpio("init", &elf(init()));
-    let pci = PciAccess {
+    let pci = Arc::new(PciAccess {
         hide_ports: true,
         ..PciAccess::default()
-    };
-    let text = boot_until(256 * MIB, &initramfs, COMMAND_LINE, &pci, LAST_LINE);
+    });
+    let text = boot_until(SMALL, &initramfs, COMMAND_LINE, &pci, LAST_LINE);
     assert!(!text.contains("PCI: Using configuration type 1"), "{text}");
     finds_the_pci_devices(&text);
 }
 
 #[test]
 fn linux_receives_the_power_button_twice_and_turns_the_power_off() {
+    power_button(1, COMMAND_LINE);
+}
+
+/// In xAPIC mode, Linux gives the SCI, which is level-triggered, a logical destination.
+#[test]
+fn linux_receives_the_power_button_at_a_logical_destination() {
+    let text = power_button(
+        4,
+        &format!("{COMMAND_LINE} nox2apic apic=debug ignore_loglevel"),
+    );
+    let entry = text.lines().rfind(|l| l.contains(" pin09, "));
+    let entry = entry.expect("Linux prints the entries of the IOAPIC");
+    assert!(
+        entry.contains("level") && entry.contains("logical"),
+        "{entry}"
+    );
+}
+
+fn power_button(vcpus: u32, command_line: &str) -> String {
     let initramfs = cpio("init", &elf(power_init()));
-    let pci = PciAccess::default();
-    let (end, text) = run(256 * MIB, &initramfs, COMMAND_LINE, &pci, |text, power| {
-        let count = |line: &[u8]| text.windows(line.len()).filter(|w| *w == line).count();
+    let pci = Arc::new(PciAccess::default());
+    let machine = Machine { vcpus, ..SMALL };
+    let (end, text) = run(machine, &initramfs, command_line, &pci, |text, controls| {
         let ready = text.ends_with(b"TiVisor: ready.\r\n");
         // The second press only comes after the program has seen the first.
-        let first = text.ends_with(b"TiVisor: pressed.\r\n") && count(b"pressed.") == 1;
+        let first = text.ends_with(b"TiVisor: pressed.\r\n") && count(text, "pressed.") == 1;
         if ready || first {
-            power.press_power_button();
+            controls.power.press_power_button();
         }
         false
     });
-    let powered_off = End {
-        vcpu: Stop::Terminated,
-        control: ControlEnd::PoweredOff,
-    };
-    assert_eq!(end, powered_off, "{text}");
+    assert_eq!(end, ControlEnd::PoweredOff, "{text}");
     assert_eq!(text.matches("TiVisor: pressed.").count(), 2, "{text}");
-    let sci = text.lines().find(|l| l.ends_with("acpi"));
+    let sci = text
+        .lines()
+        .find(|l| l.ends_with(" acpi") && l.contains("IO-APIC"));
     let sci: Vec<_> = sci.expect("the SCI").split_whitespace().collect();
-    assert_eq!(sci, ["9:", "2", "IO-APIC", "9-fasteoi", "acpi"]);
+    let (counts, rest) = sci[1..].split_at(vcpus as usize);
+    let count: u32 = counts.iter().map(|c| c.parse::<u32>().unwrap()).sum();
+    assert_eq!(sci[0], "9:");
+    // On another vCPU, the serial port can have the same vector. KVM then reports its EOI
+    // too, and the SCI is sent once more while the guest has not handled it (S-I3).
+    let most = if vcpus == 1 { 2 } else { 4 };
+    assert!((2..=most).contains(&count), "{count}");
+    assert_eq!(rest, ["IO-APIC", "9-fasteoi", "acpi"]);
     assert!(text.contains("ACPI: PM: (supports S0 S5)"), "{text}");
+    text
 }
 
 #[test]
@@ -1034,13 +1085,7 @@ fn linux_reads_and_sets_the_clock() {
     let initramfs = cpio("init", &elf(clock_init()));
     let end = "TiVisor: clock set.\r\n";
     let start = now();
-    let text = boot_until(
-        256 * MIB,
-        &initramfs,
-        COMMAND_LINE,
-        &PciAccess::default(),
-        end,
-    );
+    let text = boot_until(SMALL, &initramfs, COMMAND_LINE, &Arc::default(), end);
     let while_running = start..=now();
 
     let number = |text: &str| {
@@ -1078,12 +1123,12 @@ fn linux_reads_and_sets_the_clock() {
 fn linux_uses_the_pm_timer_as_its_clock() {
     let initramfs = cpio("init", &elf(pm_timer_init()));
     let clock = Arc::new(ClockCheck::default());
-    let pci = PciAccess {
+    let pci = Arc::new(PciAccess {
         clock: Some(Arc::clone(&clock)),
         ..PciAccess::default()
-    };
+    });
     let end = "TiVisor: clock compared.\r\n";
-    let text = boot_until(256 * MIB, &initramfs, COMMAND_LINE, &pci, end);
+    let text = boot_until(SMALL, &initramfs, COMMAND_LINE, &pci, end);
     for line in [
         "ACPI: PM-Timer IO Port: 0x608\r\n",
         "clocksource: acpi_pm: mask: 0xffffff ",
@@ -1123,14 +1168,243 @@ fn linux_finds_a_large_initramfs_next_to_the_kernel_limit() {
     // continues above 4 GiB.
     let mut initramfs = cpio("init", &elf(init()));
     initramfs.resize(64 << 20, 0);
-    let pci = PciAccess::default();
-    let text = boot_until(4096 * MIB, &initramfs, COMMAND_LINE, &pci, LAST_LINE);
+    let machine = Machine {
+        ram: 4096 * MIB,
+        ..SMALL
+    };
+    let pci = Arc::new(PciAccess::default());
+    let text = boot_until(machine, &initramfs, COMMAND_LINE, &pci, LAST_LINE);
     for line in [
         "RAMDISK: [mem 0x7c000000-0x7fffffff]",
         "0000000100000000-0x000000013fffffff] usable",
     ] {
         assert!(text.contains(line), "no {line:?} in:\n{text}");
     }
+}
+
+// Prints some files, runs on each CPU, and prints a dot for each. Then it keeps all CPUs
+// partly busy, and prints lines.
+machine_code!(
+    smp_init,
+    "sub rsp, 4096",
+    "lea r12, [rip + 20f]", // directory, type
+    "mov ebx, 2",
+    "10: mov eax, 83", // mkdir
+    "mov rdi, r12",
+    "xor esi, esi",
+    "syscall", // may exist
+    "mov rsi, r12",
+    "call 5f",
+    "mov rdi, r12", // the type
+    "mov eax, 165", // mount
+    "mov rdx, r12",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "call 5f",
+    "dec ebx",
+    "jnz 10b",
+    // Print the path and the content of each file.
+    "11: cmp byte ptr [r12], 0",
+    "je 12f",
+    "mov eax, 2", // open
+    "mov rdi, r12",
+    "xor esi, esi",
+    "call 4f",
+    "mov ebx, eax",
+    "mov rsi, r12",
+    "call 5f",
+    "lea rdx, [r12 - 1]",
+    "sub rdx, rsi",
+    "call 2f",
+    "lea rsi, [rip + 25f]",
+    "mov edx, 1",
+    "call 2f",
+    "xor eax, eax", // read
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 4096",
+    "call 4f",
+    "mov edx, eax",
+    "mov rsi, rsp",
+    "call 2f",
+    "jmp 11b",
+    // Move to each CPU.
+    "12: xor ebx, ebx",
+    "13: mov rdi, rsp",
+    "mov ecx, 128",
+    "xor eax, eax",
+    "rep stosb",
+    "bts dword ptr [rsp], ebx",
+    "mov eax, 203", // sched_setaffinity
+    "xor edi, edi",
+    "mov esi, 128",
+    "mov rdx, rsp",
+    "syscall",
+    "cmp eax, -22", // no such CPU
+    "je 14f",
+    "call 6f",
+    "mov eax, 309", // getcpu
+    "mov rdi, rsp",
+    "xor esi, esi",
+    "xor edx, edx",
+    "call 4f",
+    "mov eax, -200",
+    "cmp [rsp], ebx",
+    "jne 6f",
+    "lea rsi, [rip + 21f]",
+    "mov edx, 1",
+    "call 2f",
+    "mov eax, 57", // fork
+    "call 4f",
+    "test eax, eax",
+    "jz 15f",
+    "inc ebx",
+    "jmp 13b",
+    "14: lea rsi, [rip + 22f]",
+    "mov edx, 21",
+    "call 2f",
+    "16: lea rsi, [rip + 24f]",
+    "mov edx, 5",
+    "call 2f",
+    "call 7f",
+    "jmp 16b",
+    // The work of a child: sleep and compute.
+    "15: call 7f",
+    "mov ecx, 100000",
+    "17: dec ecx",
+    "jnz 17b",
+    "jmp 15b",
+    // Sleeps for a millisecond.
+    "7: mov eax, 35", // nanosleep
+    "lea rdi, [rip + 23f]",
+    "xor esi, esi",
+    "jmp 4f",
+    // Moves `r12` behind the string that begins there.
+    "5: inc r12",
+    "cmp byte ptr [r12 - 1], 0",
+    "jne 5b",
+    "ret",
+    // Writes `edx` bytes at `rsi` to the console.
+    "2: mov eax, 1",
+    "xor edi, edi",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "6: test eax, eax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "mov eax, 60", // exit
+    "syscall",
+    ".balign 8",
+    "23: .quad 0, 1000000",
+    "25: .ascii \" \"",
+    "21: .ascii \".\"",
+    "22: .ascii \"\\nTiVisor: SMP works.\\n\"",
+    "24: .ascii \"tick\\n\"",
+    "20: .asciz \"/proc\"",
+    ".asciz \"proc\"",
+    ".asciz \"/sys\"",
+    ".asciz \"sysfs\"",
+    ".asciz \"/sys/devices/system/cpu/online\"",
+    ".asciz \"/sys/devices/system/cpu/cpu1/topology/package_cpus_list\"",
+    ".asciz \"/sys/devices/system/cpu/cpu1/topology/core_cpus_list\"",
+    ".asciz \"/sys/devices/system/cpu/cpu1/topology/core_id\"",
+    ".asciz \"/sys/devices/system/cpu/cpu1/cache/index0/shared_cpu_list\"",
+    ".asciz \"/sys/devices/system/cpu/cpu1/cache/index2/shared_cpu_list\"",
+    ".asciz \"/sys/devices/system/cpu/cpu1/cache/index3/shared_cpu_list\"",
+    ".asciz \"/sys/devices/system/clocksource/clocksource0/current_clocksource\"",
+    ".byte 0",
+);
+
+const SMP_WORKS: &str = "\r\nTiVisor: SMP works.\r\n";
+
+/// The output of `smp_init` on a machine with all of its CPUs.
+fn all_cpus_work(vcpus: u32, text: &str) {
+    let all = format!("0-{}", vcpus - 1);
+    for (file, content) in [
+        ("cpu/online", all.as_str()),
+        ("cpu/cpu1/topology/package_cpus_list", &all),
+        ("cpu/cpu1/topology/core_cpus_list", "1"),
+        ("cpu/cpu1/topology/core_id", "1"),
+        ("cpu/cpu1/cache/index0/shared_cpu_list", "1"),
+        ("cpu/cpu1/cache/index2/shared_cpu_list", "1"),
+        ("cpu/cpu1/cache/index3/shared_cpu_list", &all),
+        ("clocksource/clocksource0/current_clocksource", "tsc"),
+    ] {
+        let line = format!("/sys/devices/system/{file} {content}\r\n");
+        assert!(text.contains(&line), "no {line:?} in:\n{text}");
+    }
+    let dots = ".".repeat(vcpus as usize) + SMP_WORKS;
+    assert!(text.contains(&dots), "not all CPUs in:\n{text}");
+    has_no_problems(text);
+}
+
+fn boots_with(vcpus: u32, command_line: &str) -> String {
+    let initramfs = cpio("init", &elf(smp_init()));
+    let pci = Arc::new(PciAccess::default());
+    let ram = 256 * MIB + u64::from(vcpus) * 16 * MIB;
+    let machine = Machine { ram, vcpus };
+    let text = boot_until(machine, &initramfs, command_line, &pci, SMP_WORKS);
+    all_cpus_work(vcpus, &text);
+    text
+}
+
+#[test]
+fn linux_uses_2_vcpus() {
+    boots_with(2, COMMAND_LINE);
+}
+
+#[test]
+fn linux_uses_4_vcpus() {
+    boots_with(4, COMMAND_LINE);
+}
+
+/// More than 8 vCPUs, and a number that leaves gaps at the end of the APIC IDs.
+#[test]
+fn linux_uses_9_vcpus_in_xapic_mode() {
+    boots_with(9, &format!("{COMMAND_LINE} nox2apic"));
+}
+
+/// The programs of `smp_init` sleep, compute and print all the time.
+#[test]
+fn linux_continues_after_every_pause() {
+    const PAUSES: usize = 2_000;
+    let initramfs = cpio("init", &elf(smp_init()));
+    let pci = Arc::new(PciAccess::default());
+    let machine = Machine { vcpus: 4, ..SMALL };
+    let mut pauses = 0;
+    let mut longest = Duration::ZERO;
+    let mut ticks = 0;
+    let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |text, controls| {
+        // Also while the kernel boots. After the last pause, the guest has to go on.
+        let now = count(text, "tick\r\n");
+        if pauses < PAUSES || now < 20 {
+            for _ in 0..10 {
+                let start = Instant::now();
+                controls.threads.pause(TIMEOUT).unwrap();
+                longest = longest.max(start.elapsed());
+                controls.threads.resume(TIMEOUT).unwrap();
+                pauses += 1;
+            }
+            ticks = now;
+            return false;
+        }
+        now >= ticks + 20
+    });
+    assert_eq!(end, ControlEnd::Unused);
+    println!("{pauses} pauses, the longest took {longest:?}");
+    assert!(
+        ticks > 0 && count(text.as_bytes(), "tick\r\n") >= ticks + 20,
+        "{text}"
+    );
+    all_cpus_work(4, &text);
+}
+
+#[test]
+fn linux_uses_the_largest_number_of_vcpus() {
+    boots_with(255, COMMAND_LINE);
 }
 
 // Stands for a kernel. It sits at the 64-bit entry point and stores the state in which
@@ -1208,17 +1482,19 @@ fn kernel_with(code: &[u8]) -> Vec<u8> {
 fn kernel_starts_in_the_documented_state() {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
     let map = AddressMap::direct_boot(256 * MIB, host.guest_address_bits().unwrap()).unwrap();
-    let vm = VmBuilder::new(&host, &map).unwrap().build();
-    let mut vcpu = vm.create_vcpu(0).unwrap();
+    let vm = VmBuilder::new(&host, &map, Topology::one_package(1))
+        .unwrap()
+        .build();
+    let mut vcpus = vm.create_vcpus().unwrap();
     let source = LinuxBoot {
         kernel: &kernel_with(report_state()),
         initramfs: b"initramfs",
         command_line: b"some options",
     };
-    linux::boot(&vm, &mut vcpu, &source).unwrap();
+    linux::boot(&vm, &mut vcpus, &source).unwrap();
     // The control thread does not run, so the request of `EndBus` ends the guest.
     let (handle, _) = Control::new(DeviceBus::new(map).1);
-    let stop = vcpu.run(&EndBus, &handle, &AtomicBool::new(false));
+    let stop = vcpus[0].run(&EndBus, &handle);
     assert_eq!(stop.unwrap_or_else(|e| panic!("{e}")), Stop::Terminated);
 
     let state = read::<56>(&vm, 0x8000);
@@ -1351,19 +1627,21 @@ fn random_configuration_accesses_do_not_stop_the_vm() {
     std::thread::spawn(move || {
         let host = Host::open().expect("these tests need a host that passes `tivisor check`");
         let map = AddressMap::direct_boot(256 * MIB, host.guest_address_bits().unwrap()).unwrap();
-        let vm = VmBuilder::new(&host, &map).unwrap().build();
-        let mut vcpu = vm.create_vcpu(0).unwrap();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1))
+            .unwrap()
+            .build();
+        let mut vcpus = vm.create_vcpus().unwrap();
         let source = LinuxBoot {
             kernel: &kernel_with(random_accesses()),
             initramfs: &[],
             command_line: b"",
         };
-        linux::boot(&vm, &mut vcpu, &source).unwrap();
+        linux::boot(&vm, &mut vcpus, &source).unwrap();
         let (bus, mut editor) = DeviceBus::new(map.clone());
         attach_pci(&map, &mut editor);
         let (handle, control) = Control::new(editor);
         let control = std::thread::spawn(move || control.run());
-        let stop = vcpu.run(&bus, &handle, &AtomicBool::new(false));
+        let stop = vcpus[0].run(&bus, &handle);
         let end = End {
             vcpu: stop.unwrap_or_else(|e| panic!("{e}")),
             control: control.join().unwrap(),
@@ -1452,14 +1730,16 @@ fn execute(script: impl Fn(u64) -> Vec<Do>, check: impl FnOnce(&Vm) + Send + 'st
     let (sender, finished) = mpsc::channel();
     // A guest that hangs fails the test instead of blocking it.
     std::thread::spawn(move || {
-        let vm = VmBuilder::new(&host, &map).unwrap().build();
-        let mut vcpu = vm.create_vcpu(0).unwrap();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1))
+            .unwrap()
+            .build();
+        let mut vcpus = vm.create_vcpus().unwrap();
         let source = LinuxBoot {
             kernel: &kernel_with(run_script()),
             initramfs: &[],
             command_line: b"",
         };
-        linux::boot(&vm, &mut vcpu, &source).unwrap();
+        linux::boot(&vm, &mut vcpus, &source).unwrap();
 
         // Two more levels of page tables, and one page directory for each GiB.
         const PDPT: u64 = 0x2_0000;
@@ -1467,7 +1747,7 @@ fn execute(script: impl Fn(u64) -> Vec<Do>, check: impl FnOnce(&Vm) + Send + 'st
             let data = (value | 0b11).to_le_bytes();
             vm.write_ram(table + (index & 0x1ff) * 8, &data).unwrap();
         };
-        let top = vcpu.registers().unwrap().special.cr3;
+        let top = vcpus[0].registers().unwrap().special.cr3;
         let mut old = [0; 8];
         vm.read_ram(top + (high >> 39) * 8, &mut old).unwrap();
         // The first 512 GiB have a table already.
@@ -1507,7 +1787,7 @@ fn execute(script: impl Fn(u64) -> Vec<Do>, check: impl FnOnce(&Vm) + Send + 'st
         attach_pci(&map, &mut editor);
         let (handle, control) = Control::new(editor);
         let control = std::thread::spawn(move || control.run());
-        let stop = vcpu.run(&bus, &handle, &AtomicBool::new(false));
+        let stop = vcpus[0].run(&bus, &handle);
         let end = End {
             vcpu: stop.unwrap_or_else(|e| panic!("{e}")),
             control: control.join().unwrap(),

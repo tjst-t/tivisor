@@ -1,7 +1,7 @@
 //! The vCPU run loop (S-V3, S-V5).
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::AsRawFd;
 
 use kvm_bindings::{Msrs, kvm_fpu, kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs};
 use kvm_ioctls::{VcpuExit, VcpuFd};
@@ -9,6 +9,7 @@ use kvm_ioctls::{VcpuExit, VcpuFd};
 use crate::bus::{Bus, ConfigChange};
 use crate::control::{ControlHandle, Outcome};
 use crate::interrupts::Interrupts;
+use crate::stop::{Running, StopHandle};
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
 
 const MSR_IA32_MISC_ENABLE: u32 = 0x1a0;
@@ -233,16 +234,29 @@ pub struct Vcpu {
     fd: VcpuFd,
     _vm: VmKeepAlive,
     interrupts: Interrupts,
+    stop: StopHandle,
 }
 
 impl Vcpu {
-    pub(crate) fn new(id: u32, fd: VcpuFd, vm: VmKeepAlive, interrupts: Interrupts) -> Self {
-        Self {
+    pub(crate) fn new(
+        id: u32,
+        fd: VcpuFd,
+        vm: VmKeepAlive,
+        interrupts: Interrupts,
+    ) -> Result<Self, VmError> {
+        let stop = StopHandle::new(fd.as_raw_fd(), vm.clone()).map_err(VmError::MapVcpu)?;
+        Ok(Self {
             id,
             fd,
             _vm: vm,
             interrupts,
-        }
+            stop,
+        })
+    }
+
+    /// Lets other threads stop this vCPU.
+    pub fn stop_handle(&self) -> StopHandle {
+        self.stop.clone()
     }
 
     /// The ID, which is also the APIC ID.
@@ -314,33 +328,33 @@ impl Vcpu {
             .map_err(kvm_error("write the LAPIC state"))
     }
 
-    /// Runs the guest until `stop` becomes true, the VM ends, or an error occurs.
+    /// Tells the guest that it was paused, so that Linux does not report a stuck CPU
+    /// (S-T4).
+    pub(crate) fn announce_pause(&self) {
+        // This fails if the guest does not use the clock of KVM, and then nothing is
+        // needed.
+        let _ = self.fd.kvmclock_ctrl();
+    }
+
+    /// Runs the guest until a stop is requested, the VM ends, or an error occurs.
     ///
-    /// A guest that executes HLT waits inside `KVM_RUN` for its next interrupt.
-    ///
-    /// `stop` is checked before each `KVM_RUN`. To interrupt a guest that does not
-    /// exit by itself, set `stop` and then send this thread a signal that has a
-    /// handler. A signal that arrives between the check and `KVM_RUN` is lost, so
-    /// the sender must repeat it until this function returns. Backlog item #14
-    /// closes this gap by letting the sender set `immediate_exit` (S-V4).
-    ///
-    /// Signals without a stop request do not disturb the guest.
+    /// A guest that executes HLT, or that waits for INIT and SIPI, waits inside
+    /// `KVM_RUN`. A [`StopHandle`] ends the run in any case. Signals do not.
     ///
     /// Changes that devices ask for are sent to `control`. The guest continues when
-    /// they are done (D-5). That can take long if it asks for many of them, so whoever
-    /// sets `stop` should also call [`ControlHandle::end_delays`].
+    /// they are done (D-5). That can take long if it asks for many of them, and a stop
+    /// request does not make it shorter. [`VcpuThreads`](crate::vcpu_threads::VcpuThreads)
+    /// takes care of that.
     pub fn run(
         &mut self,
         bus: &dyn Bus,
         control: &ControlHandle,
-        stop: &AtomicBool,
     ) -> Result<Stop, Box<AbnormalExit>> {
+        let stop = self.stop_handle();
+        let running = stop.enter();
         loop {
-            // Clear the flag first. The other order could erase a request that
-            // arrives after the check (S-V4).
-            self.fd.set_kvm_immediate_exit(0);
-            if stop.load(Ordering::Acquire) {
-                return self.complete_pending_access(bus, control);
+            if running.stop_requested() {
+                return self.complete_pending_access(bus, control, &running);
             }
             match self.step(bus, control) {
                 Step::Continue | Step::Interrupted => {}
@@ -358,9 +372,10 @@ impl Vcpu {
         &mut self,
         bus: &dyn Bus,
         control: &ControlHandle,
+        running: &Running,
     ) -> Result<Stop, Box<AbnormalExit>> {
         loop {
-            self.fd.set_kvm_immediate_exit(1);
+            running.exit_immediately();
             match self.step(bus, control) {
                 Step::Continue => {}
                 Step::Interrupted => return Ok(Stop::Requested),
