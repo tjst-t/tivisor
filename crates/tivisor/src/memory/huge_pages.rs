@@ -39,13 +39,15 @@ const RETRY: Duration = Duration::from_millis(1);
 /// memory is in use.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RamAllocation {
-    /// Pages are allocated when they are first used. They are 2 MiB pages if the setting
-    /// `shmem_enabled` of the host allows it.
+    /// Pages are allocated when they are first used. They are 2 MiB pages if the settings
+    /// `shmem_enabled` and `hugepages-2048kB/shmem_enabled` of the host allow it.
     #[default]
     OnDemand,
     /// All pages are allocated before the VM starts, and then combined to 2 MiB pages. This
-    /// does not need a setting of the host, but every start and every reset takes longer,
-    /// and the VM uses all of its RAM from the beginning.
+    /// works with the usual settings of the host, but every start and every reset takes
+    /// longer, and the VM uses all of its RAM from the beginning. The exceptions are `deny`
+    /// in `shmem_enabled` and, for some versions of Linux, `never` in
+    /// `hugepages-2048kB/shmem_enabled`.
     ///
     /// This fails if the host has less memory available. That is only an estimate: if a
     /// cgroup has a lower limit, or other processes use the memory at the same time, the
@@ -68,15 +70,25 @@ pub struct RamStatus {
     pub checked: u64,
     /// How many of the checked bytes were in 2 MiB pages.
     pub checked_huge: u64,
-    /// The first error of the kernel, if there was one.
+    /// Bytes that should have been checked too, but the kernel did not tell their state.
+    pub unknown: u64,
+    /// The first error of requesting or combining the pages. It is only here if some pages
+    /// are missing or unknown.
     pub error: Option<String>,
+    /// Why the state of some bytes is unknown.
+    pub check_error: Option<String>,
 }
 
 impl RamStatus {
-    /// Whether everything that was checked was in 2 MiB pages. See [`Self::checked`] for how
-    /// little that can be.
+    /// Whether everything that should be checked was in 2 MiB pages. See [`Self::checked`]
+    /// for how little that can be.
     pub fn check_passed(&self) -> bool {
-        self.checked_huge == self.checked
+        !self.pages_missing() && self.unknown == 0
+    }
+
+    /// Whether some of the checked bytes were not in 2 MiB pages.
+    pub fn pages_missing(&self) -> bool {
+        self.checked_huge < self.checked
     }
 }
 
@@ -84,11 +96,17 @@ impl RamStatus {
 impl fmt::Display for RamStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.allocation {
+            _ if !self.pages_missing() => write!(
+                f,
+                "cannot check whether the host gave 2 MiB pages for the guest RAM; without them, \
+                 the VM is slower"
+            )?,
             RamAllocation::OnDemand => write!(
                 f,
                 "the host gave no 2 MiB page for the first guest RAM, so the VM is probably \
-                 slower; this needs free pages, and \"advise\" or more in \
-                 /sys/kernel/mm/transparent_hugepage/shmem_enabled"
+                 slower; this needs free pages, and in /sys/kernel/mm/transparent_hugepage \
+                 \"advise\" in shmem_enabled and \"inherit\" in hugepages-2048kB/shmem_enabled, \
+                 or other settings that allow it"
             )?,
             RamAllocation::Prepared => write!(
                 f,
@@ -98,10 +116,17 @@ impl fmt::Display for RamStatus {
                 self.checked >> 20
             )?,
         }
-        match &self.error {
-            Some(error) => write!(f, " ({error})"),
-            None => Ok(()),
+        if let Some(error) = &self.error {
+            write!(f, " ({error})")?;
         }
+        if let Some(error) = &self.check_error {
+            write!(
+                f,
+                " (the state of {} MiB is unknown: {error})",
+                self.unknown >> 20
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -125,7 +150,8 @@ impl GuestMemory {
             .iter()
             .map(|p| p.offset..p.offset + p.guest.len() as usize)
             .collect();
-        prepare(&self.mapping, &parts, allocation, canceled)
+        let pagemap = File::open("/proc/self/pagemap");
+        prepare(&self.mapping, &parts, allocation, pagemap, canceled)
     }
 }
 
@@ -135,10 +161,12 @@ fn whole_blocks(range: &Range<usize>) -> Range<usize> {
     range.start.next_multiple_of(HUGE_PAGE).min(end)..end
 }
 
+/// `pagemap` tells the state of the pages. A process may not be allowed to open it.
 fn prepare(
     mapping: &Mapping,
     ranges: &[Range<usize>],
     allocation: RamAllocation,
+    pagemap: io::Result<File>,
     canceled: &dyn Fn() -> bool,
 ) -> Result<RamStatus, VmError> {
     let mut error = None;
@@ -171,18 +199,34 @@ fn prepare(
         ..RamStatus::default()
     };
     for blocks in checked.into_iter().filter(|b| !b.is_empty()) {
-        status.checked += blocks.len() as u64;
-        match huge_bytes(mapping, blocks) {
-            Ok(huge) => status.checked_huge += huge,
-            Err(e) => {
-                error.get_or_insert(e);
-            }
+        let mut left = blocks.clone();
+        let result = match &pagemap {
+            Ok(file) => huge_bytes(mapping, &mut left, file, &mut status.checked_huge),
+            Err(e) => Err(e.to_string()),
+        };
+        // The part before an error is known.
+        status.checked += (blocks.len() - left.len()) as u64;
+        status.unknown += left.len() as u64;
+        if let Err(e) = result {
+            status.check_error.get_or_insert(e);
         }
     }
     if !status.check_passed() {
-        status.error = error.map(|e| e.to_string());
+        status.error = error.map(|e| describe(&e, allocation));
     }
     Ok(status)
+}
+
+/// Describes an error of requesting or combining the pages.
+fn describe(error: &io::Error, allocation: RamAllocation) -> String {
+    match error.raw_os_error() {
+        Some(libc::EINVAL) if allocation == RamAllocation::Prepared => format!(
+            "{error}; the host forbids them, for example with \"deny\" in \
+             /sys/kernel/mm/transparent_hugepage/shmem_enabled or \"never\" in \
+             hugepages-2048kB/shmem_enabled there"
+        ),
+        _ => error.to_string(),
+    }
 }
 
 /// Allocates all pages of `ranges` and combines them. `error` receives the first error of
@@ -202,37 +246,51 @@ fn allocate_all(
             let part = start..range.end.min((start + 1).next_multiple_of(PART));
             start = part.end;
             populate(mapping, part.clone()).map_err(VmError::AllocateRam)?;
-            let blocks = whole_blocks(&part);
-            if blocks.is_empty() || mapping.advise(blocks.clone(), libc::MADV_COLLAPSE).is_ok() {
-                continue;
+            let combine = |blocks| mapping.advise(blocks, libc::MADV_COLLAPSE);
+            combine_blocks(whole_blocks(&part), combine, canceled, error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Combines the pages of whole blocks with `combine`, as far as that is possible.
+fn combine_blocks(
+    blocks: Range<usize>,
+    mut combine: impl FnMut(Range<usize>) -> io::Result<()>,
+    canceled: &dyn Fn() -> bool,
+    error: &mut Option<io::Error>,
+) -> Result<(), VmError> {
+    if blocks.is_empty() || combine(blocks.clone()).is_ok() {
+        return Ok(());
+    }
+    // Something failed. Find out where, and save the rest.
+    let mut failures = 0;
+    for block in blocks.step_by(HUGE_PAGE) {
+        if canceled() {
+            return Err(VmError::Canceled);
+        }
+        match combine_block(block..block + HUGE_PAGE, &mut combine) {
+            Ok(()) => failures = 0,
+            Err(e) => {
+                error.get_or_insert(e);
+                failures += 1;
             }
-            // Something failed. Find out where, and save the rest.
-            let mut failures = 0;
-            for block in blocks.step_by(HUGE_PAGE) {
-                if canceled() {
-                    return Err(VmError::Canceled);
-                }
-                match collapse(mapping, block..block + HUGE_PAGE) {
-                    Ok(()) => failures = 0,
-                    Err(e) => {
-                        error.get_or_insert(e);
-                        failures += 1;
-                    }
-                }
-                if failures >= MAX_FAILURES {
-                    break;
-                }
-            }
+        }
+        if failures >= MAX_FAILURES {
+            break;
         }
     }
     Ok(())
 }
 
 /// Combines the pages of one block.
-fn collapse(mapping: &Mapping, block: Range<usize>) -> io::Result<()> {
+fn combine_block(
+    block: Range<usize>,
+    combine: &mut impl FnMut(Range<usize>) -> io::Result<()>,
+) -> io::Result<()> {
     let mut attempts = 1;
     loop {
-        match mapping.advise(block.clone(), libc::MADV_COLLAPSE) {
+        match combine(block.clone()) {
             Err(e) if e.raw_os_error() == Some(libc::EAGAIN) && attempts < ATTEMPTS => {
                 attempts += 1;
                 thread::sleep(RETRY);
@@ -318,20 +376,24 @@ struct PageRegion {
     categories: u64,
 }
 
-/// Asks the kernel how many bytes of a range are mapped with 2 MiB pages.
-fn huge_bytes(mapping: &Mapping, range: Range<usize>) -> io::Result<u64> {
+/// Asks the kernel how many bytes of a range are mapped with 2 MiB pages, and adds them to
+/// `huge`. Whatever the result is, `range` becomes the part that is still unknown.
+fn huge_bytes(
+    mapping: &Mapping,
+    range: &mut Range<usize>,
+    pagemap: &File,
+    huge: &mut u64,
+) -> Result<(), String> {
     // `_IOWR('f', 16, struct pm_scan_arg)`
     const PAGEMAP_SCAN: libc::Ioctl = 0xc060_6610_u32 as libc::Ioctl;
     const PAGE_IS_HUGE: u64 = 1 << 6;
     const { assert!(size_of::<ScanArgument>() == 0x60) };
 
-    let pagemap = File::open("/proc/self/pagemap")?;
     let base = mapping.host.as_ptr() as u64;
     let end = base + range.end as u64;
-    let mut start = base + range.start as u64;
     let mut regions = [PageRegion::default(); 64];
-    let mut huge = 0;
-    while start < end {
+    while range.start < range.end {
+        let start = base + range.start as u64;
         let mut argument = ScanArgument {
             size: size_of::<ScanArgument>() as u64,
             start,
@@ -347,18 +409,16 @@ fn huge_bytes(mapping: &Mapping, range: Range<usize>) -> io::Result<u64> {
         // only reads the page tables of the range.
         let count = unsafe { libc::ioctl(pagemap.as_raw_fd(), PAGEMAP_SCAN, &mut argument) };
         if count < 0 {
-            return Err(io::Error::last_os_error());
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if argument.walk_end <= start {
+            return Err("the kernel does not tell the size of pages".into());
         }
         let found = regions.iter().take(count as usize);
-        huge += found.map(|r| r.end - r.start).sum::<u64>();
-        if argument.walk_end <= start {
-            return Err(io::Error::other(
-                "the kernel does not tell the size of pages",
-            ));
-        }
-        start = argument.walk_end;
+        *huge += found.map(|r| r.end - r.start).sum::<u64>();
+        range.start = (argument.walk_end.min(end) - base) as usize;
     }
-    Ok(huge)
+    Ok(())
 }
 
 #[cfg(test)]

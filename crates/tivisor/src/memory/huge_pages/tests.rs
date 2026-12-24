@@ -11,15 +11,58 @@ const MIB: usize = 1 << 20;
 /// Whether the settings of the host allow 2 MiB pages in shared memory with
 /// `MADV_HUGEPAGE`.
 pub(crate) fn shmem_thp_is_allowed() -> bool {
-    // A kernel without support does not have the file.
-    let setting = fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled");
-    let setting = setting.unwrap_or_default();
+    // A kernel without support does not have the files.
+    let setting = |name: &str| {
+        let path = format!("/sys/kernel/mm/transparent_hugepage/{name}");
+        fs::read_to_string(path).unwrap_or_default()
+    };
     let status = fs::read_to_string("/proc/self/status").unwrap();
     // The parent process can forbid them too.
     status.contains("THP_enabled:\t1")
-        && ["[always]", "[within_size]", "[advise]", "[force]"]
-            .iter()
-            .any(|s| setting.contains(s))
+        && settings_allow(
+            &setting("shmem_enabled"),
+            &setting("hugepages-2048kB/shmem_enabled"),
+        )
+}
+
+/// `all` is the setting for all sizes, and `own` the one for 2 MiB pages, which Linux 6.8
+/// does not have.
+fn settings_allow(all: &str, own: &str) -> bool {
+    let chosen = |setting: &str, values: &[&str]| {
+        let mut values = values.iter();
+        values.any(|v| setting.contains(&format!("[{v}]")))
+    };
+    let allowed = ["always", "within_size", "advise"];
+    if chosen(all, &["deny"]) {
+        false
+    } else if own.is_empty() || chosen(own, &["inherit"]) {
+        chosen(all, &allowed) || chosen(all, &["force"])
+    } else {
+        chosen(own, &allowed)
+    }
+}
+
+/// The results of Linux 6.17 and 7.0, and without the second setting, of Linux 6.8.
+#[test]
+fn both_settings_of_the_host_matter() {
+    let write = |values: &str, chosen: &str| values.replace(chosen, &format!("[{chosen}]"));
+    let all = |chosen| write("always within_size advise never deny force", chosen);
+    let own = |chosen| write("always inherit within_size advise never", chosen);
+    for (setting, inherited) in [
+        ("never", false),
+        ("advise", true),
+        ("always", true),
+        ("deny", false),
+    ] {
+        assert_eq!(settings_allow(&all(setting), ""), inherited);
+        assert_eq!(settings_allow(&all(setting), &own("inherit")), inherited);
+        assert!(!settings_allow(&all(setting), &own("never")));
+        for own_setting in ["advise", "always"] {
+            let allowed = settings_allow(&all(setting), &own(own_setting));
+            assert_eq!(allowed, setting != "deny", "{setting} {own_setting}");
+        }
+    }
+    assert!(!settings_allow("", ""));
 }
 
 /// Creates RAM until everything that is checked is in 2 MiB pages.
@@ -48,6 +91,18 @@ pub(crate) fn create_huge<T>(mut create: impl FnMut() -> (T, RamStatus)) -> (T, 
         );
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn pagemap() -> io::Result<File> {
+    File::open("/proc/self/pagemap")
+}
+
+/// Bytes of a range that are in 2 MiB pages.
+fn count_huge(mapping: &Mapping, mut range: Range<usize>) -> usize {
+    let mut huge = 0;
+    huge_bytes(mapping, &mut range, &pagemap().unwrap(), &mut huge).unwrap();
+    assert_eq!(range.len(), 0);
+    huge as usize
 }
 
 fn memory(ranges: &[(usize, usize)]) -> GuestMemory {
@@ -149,14 +204,17 @@ fn prepared_ram_is_in_huge_pages() {
     // On hosts that allow it, the parts at the ends can be in huge pages too.
     assert!(huge >= 3 * HUGE_PAGE, "{huge:#x}");
     assert!(allocated >= 8 * MIB + 0x1000, "{allocated:#x}");
-    assert_eq!(huge_bytes(&ram.mapping, 0..0).unwrap(), 0);
+    assert_eq!(count_huge(&ram.mapping, 0..0), 0);
 
     // The memory is still zero and separate.
     ram.write(17 * MIB as u64, &[7]).unwrap();
-    for (address, expected) in [(MIB, 0), (17 * MIB, 7), (18 * MIB, 0)] {
-        let mut byte = [9];
-        ram.read(address as u64, &mut byte).unwrap();
-        assert_eq!(byte, [expected]);
+    for (address, len) in layout {
+        let mut content = vec![9; len];
+        ram.read(address as u64, &mut content).unwrap();
+        if address == 17 * MIB {
+            assert_eq!(std::mem::take(&mut content[0]), 7);
+        }
+        assert!(content.iter().all(|&byte| byte == 0), "{address:#x}");
     }
 }
 
@@ -183,7 +241,10 @@ fn ram_on_demand_depends_on_the_host() {
         assert!(!status.check_passed());
         assert_eq!((status.checked_huge, huge), (0, 0));
         assert!(allocated < HUGE_PAGE, "{allocated:#x}");
-        assert!(status.to_string().contains("shmem_enabled"), "{status}");
+        let text = status.to_string();
+        for setting in [" shmem_enabled", "hugepages-2048kB/shmem_enabled"] {
+            assert!(text.contains(setting), "{text}");
+        }
     }
     let mut first = [9; 0x1000];
     ram.read(2 * MIB as u64, &mut first).unwrap();
@@ -215,7 +276,8 @@ fn huge_pages_are_counted_one_by_one() {
         for block in (0..BLOCKS).step_by(3) {
             let range = block * HUGE_PAGE..(block + 1) * HUGE_PAGE;
             populate(&ram.mapping, range.clone()).unwrap();
-            if let Err(e) = collapse(&ram.mapping, range) {
+            let mut combine = |block| ram.mapping.advise(block, libc::MADV_COLLAPSE);
+            if let Err(e) = combine_block(range, &mut combine) {
                 status.checked = 1;
                 status.error = Some(e.to_string());
             }
@@ -223,7 +285,7 @@ fn huge_pages_are_counted_one_by_one() {
         (ram, status)
     });
     let mapping = &ram.mapping;
-    let count = |range| huge_bytes(mapping, range).unwrap() / HUGE_PAGE as u64;
+    let count = |range| count_huge(mapping, range) / HUGE_PAGE;
     assert_eq!(count(0..mapping.len), 3);
     assert_eq!(count(HUGE_PAGE..mapping.len), 2);
     assert_eq!(count(HUGE_PAGE..3 * HUGE_PAGE), 0);
@@ -244,6 +306,146 @@ fn preparing_ends_when_it_is_canceled() {
     assert!(smaps(&ram.mapping).0 <= PART);
 }
 
+const EAGAIN: i32 = libc::EAGAIN;
+const ENOMEM: i32 = libc::ENOMEM;
+
+/// Combines 8 blocks. `result` gets the number of the block, or `None` for all at once, and
+/// how often that was tried before. Returns the result, the first error, and every attempt.
+fn combine_8(
+    result: impl Fn(Option<usize>, usize) -> i32,
+    canceled: &dyn Fn() -> bool,
+) -> (Result<(), VmError>, Option<i32>, Vec<Option<usize>>) {
+    let start = 3 * HUGE_PAGE;
+    let (mut attempts, mut error) = (Vec::new(), None);
+    let combine = |blocks: Range<usize>| {
+        let block = (blocks.len() == HUGE_PAGE).then(|| (blocks.start - start) / HUGE_PAGE);
+        let before = attempts.iter().filter(|&&a| a == block).count();
+        attempts.push(block);
+        match result(block, before) {
+            0 => Ok(()),
+            error => Err(io::Error::from_raw_os_error(error)),
+        }
+    };
+    let result = combine_blocks(start..start + 8 * HUGE_PAGE, combine, canceled, &mut error);
+    (result, error.and_then(|e| e.raw_os_error()), attempts)
+}
+
+#[test]
+fn blocks_are_combined_one_by_one_only_after_a_failure() {
+    let (result, error, attempts) = combine_8(|_, _| 0, &|| false);
+    assert!(result.is_ok());
+    assert_eq!((error, attempts), (None, vec![None]));
+
+    // Failures that do not follow each other do not end it.
+    let fails = |block| match block {
+        None | Some(1 | 3 | 5) => ENOMEM,
+        _ => 0,
+    };
+    let (result, error, attempts) = combine_8(|block, _| fails(block), &|| false);
+    assert!(result.is_ok());
+    assert_eq!(error, Some(ENOMEM));
+    let all: Vec<_> = [None].into_iter().chain((0..8).map(Some)).collect();
+    assert_eq!(attempts, all);
+}
+
+#[test]
+fn two_failures_in_a_row_end_the_attempts() {
+    let fails = |block| match block {
+        None | Some(1) => ENOMEM,
+        Some(3) => libc::EBUSY,
+        Some(4..) => libc::EINVAL,
+        _ => 0,
+    };
+    let (result, error, attempts) = combine_8(|block, _| fails(block), &|| false);
+    assert!(result.is_ok());
+    // The first error is kept.
+    assert_eq!(error, Some(ENOMEM));
+    let expected = [None, Some(0), Some(1), Some(2), Some(3), Some(4)];
+    assert_eq!(attempts, expected);
+}
+
+#[test]
+fn a_block_in_use_is_tried_again() {
+    let result = |block, before| match block {
+        None => EAGAIN,
+        // This one succeeds in the end, and the next one never.
+        Some(2) if before < ATTEMPTS as usize - 1 => EAGAIN,
+        Some(3) => EAGAIN,
+        _ => 0,
+    };
+    let (result, error, attempts) = combine_8(result, &|| false);
+    assert!(result.is_ok());
+    assert_eq!(error, Some(EAGAIN));
+    let count = |block| attempts.iter().filter(|&&a| a == block).count();
+    assert_eq!(count(None), 1);
+    for block in 0..8 {
+        let again = matches!(block, 2 | 3);
+        let expected = if again { ATTEMPTS as usize } else { 1 };
+        assert_eq!(count(Some(block)), expected, "{block}");
+    }
+}
+
+#[test]
+fn combining_one_by_one_can_be_canceled() {
+    let calls = Cell::new(0);
+    let canceled = || {
+        calls.set(calls.get() + 1);
+        calls.get() == 3
+    };
+    let fails = |block: Option<usize>, _| if block.is_none() { ENOMEM } else { 0 };
+    let (result, _, attempts) = combine_8(fails, &canceled);
+    assert!(matches!(result, Err(VmError::Canceled)));
+    assert_eq!(attempts, [None, Some(0), Some(1)]);
+}
+
+/// What the kernel does not tell is unknown and not missing.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no memfd")]
+fn pages_whose_state_cannot_be_read_are_unknown() {
+    const LEN: usize = 2 * HUGE_PAGE;
+    let forbidden = || Err(io::Error::from_raw_os_error(libc::EACCES));
+    // This file does not know the operation.
+    let wrong = || File::open("/dev/null");
+    for (pagemap, message) in [
+        (&forbidden as &dyn Fn() -> _, "os error 13"),
+        (&wrong, "os error 25"),
+    ] {
+        for (allocation, expected) in [
+            (RamAllocation::OnDemand, HUGE_PAGE),
+            (RamAllocation::Prepared, LEN),
+        ] {
+            let ram = memory(&[(0, LEN)]);
+            let ranges = std::slice::from_ref(&(0..LEN));
+            let status = prepare(&ram.mapping, ranges, allocation, pagemap(), &|| false).unwrap();
+            assert_eq!((status.checked, status.checked_huge), (0, 0));
+            assert_eq!(status.unknown, expected as u64);
+            assert!(!status.check_passed() && !status.pages_missing());
+            let error = status.check_error.as_deref().unwrap();
+            assert!(error.contains(message), "{error}");
+            let text = status.to_string();
+            assert!(text.starts_with("cannot check"), "{text}");
+            assert!(text.contains(message), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_status_shows_what_is_known() {
+    let status = RamStatus {
+        allocation: RamAllocation::Prepared,
+        checked: 6 << 20,
+        checked_huge: 4 << 20,
+        unknown: 8 << 20,
+        error: Some("first".into()),
+        check_error: Some("second".into()),
+    };
+    assert!(status.pages_missing());
+    let text = status.to_string();
+    assert!(text.contains("only 4 of 6 MiB"), "{text}");
+    let end = "(first) (the state of 8 MiB is unknown: second)";
+    assert!(text.ends_with(end), "{text}");
+}
+
 /// The kernel refuses pages after the end of the file, as it does if there is no memory.
 #[test]
 #[cfg_attr(miri, ignore = "Miri has no memfd")]
@@ -258,6 +460,7 @@ fn missing_memory_is_an_error_and_not_a_signal() {
             &mapping,
             std::slice::from_ref(&(start..4 * MIB)),
             allocation,
+            pagemap(),
             &|| false,
         );
         let Err(VmError::AllocateRam(error)) = result else {

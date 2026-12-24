@@ -6,7 +6,8 @@ use std::io;
 use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 
 use crate::dirty::{ChangedPages, WriteRecord};
 use crate::range_map::AddressRange;
@@ -46,11 +47,42 @@ fn sealed_memfd(len: u64) -> io::Result<File> {
     Ok(file)
 }
 
+/// Tells when something is gone.
+///
+/// The count of an `Arc` is 0 before its content is dropped, so it would tell too early.
+/// Fields drop in their order, after `Drop::drop` of the value that contains them.
+#[derive(Debug, Default)]
+pub(crate) struct Presence(Arc<AtomicBool>);
+
+impl Presence {
+    pub(crate) fn watch(&self) -> Watch {
+        Watch(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// The other side of [`Presence`].
+#[derive(Debug)]
+pub(crate) struct Watch(Arc<AtomicBool>);
+
+impl Watch {
+    pub(crate) fn is_gone(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// A shared, writable mapping of a whole file. It begins at a multiple of 2 MiB.
 #[derive(Debug)]
 struct Mapping {
     host: NonNull<AtomicU8>,
     len: usize,
+    /// Drops after the memory is unmapped.
+    presence: Presence,
 }
 
 // SAFETY: `host` points to a mapping owned by this value and not tied to a thread.
@@ -101,7 +133,11 @@ impl Mapping {
         };
         let host = NonNull::new(host.cast())
             .ok_or_else(|| io::Error::other("mmap returned a null address"))?;
-        let mapping = Self { host, len };
+        let mapping = Self {
+            host,
+            len,
+            presence: Presence::default(),
+        };
         // Core dumps must not contain data of the guest (D-9).
         mapping.advise(0..len, libc::MADV_DONTDUMP)?;
         Ok(mapping)
@@ -185,7 +221,11 @@ fn allocate(len: usize) -> io::Result<Mapping> {
         return Err(io::Error::last_os_error());
     }
     let host = NonNull::new(host.cast()).ok_or(io::ErrorKind::OutOfMemory)?;
-    Ok(Mapping { host, len })
+    Ok(Mapping {
+        host,
+        len,
+        presence: Presence::default(),
+    })
 }
 
 /// A range of guest RAM and where it is in the mapping.
@@ -295,6 +335,11 @@ impl GuestMemory {
             placements,
             changed: WriteRecord::new(ranges.to_vec()),
         })
+    }
+
+    /// For checking later that the memory is unmapped.
+    pub(crate) fn watch(&self) -> Watch {
+        self.mapping.presence.watch()
     }
 
     /// Each range with the host address of its first byte.
@@ -663,6 +708,35 @@ mod tests {
             ram.read(start, &mut page).unwrap();
             assert_eq!(page, [value; 0x1000], "{start:#x}");
         }
+    }
+
+    /// This cannot prove that it is not told a moment too early.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no memfd")]
+    fn memory_is_gone_when_its_last_user_has_unmapped_it() {
+        const LEN: usize = 64 << 20;
+        let ram = Arc::new(memory(&[(0, LEN as u64)]));
+        ram.mapping
+            .advise(0..LEN, libc::MADV_POPULATE_WRITE)
+            .unwrap();
+        // Another mapping could get the same address later, but not the same file.
+        let start = format!("{:x}-", ram.mapping.host.as_ptr().addr());
+        let maps = || std::fs::read_to_string("/proc/self/maps").unwrap();
+        let line = maps()
+            .lines()
+            .find(|l| l.starts_with(&start))
+            .unwrap()
+            .to_owned();
+        let watch = ram.watch();
+        let other = Arc::clone(&ram);
+        drop(ram);
+        assert!(!watch.is_gone());
+        let user = std::thread::spawn(move || drop(other));
+        while !watch.is_gone() {
+            std::thread::yield_now();
+        }
+        assert!(!maps().contains(&line), "{line}");
+        user.join().unwrap();
     }
 
     #[test]

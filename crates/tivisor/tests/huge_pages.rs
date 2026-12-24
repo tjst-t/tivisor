@@ -95,6 +95,9 @@ fn a_vm_without_2_mib_pages_runs_and_warns_once() {
             .unwrap();
         let errors = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{errors}");
+        // Without a test of this name, the process would also succeed.
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("test result: ok. 1 passed"), "{text}");
         return;
     }
     // SAFETY: the call has no memory operand.

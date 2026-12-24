@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use kvm_bindings::{
     CpuId, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_X2APIC_API, KVM_MAX_CPUID_ENTRIES,
@@ -15,7 +15,7 @@ use crate::address_map::{AddressMap, IDENTITY_MAP, TSS};
 use crate::cpuid;
 use crate::host::Host;
 use crate::interrupts::{Interrupts, RESERVED_GSIS};
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, Presence, Watch};
 pub use crate::memory::{RamAllocation, RamStatus};
 use crate::range_map::AddressRange;
 use crate::topology::{Topology, TopologyError};
@@ -104,6 +104,8 @@ pub(crate) fn kvm_error(operation: &'static str) -> impl FnOnce(kvm_ioctls::Erro
 struct VmResources {
     fd: VmFd,
     ram: Arc<GuestMemory>,
+    /// After `fd`, so that the VM is closed when this tells that it is gone.
+    presence: Presence,
 }
 
 /// A VM without vCPUs.
@@ -187,7 +189,8 @@ impl VmBuilder {
             unsafe { fd.set_user_memory_region(slot) }.map_err(kvm_error("register guest RAM"))?;
         }
         let ram = Arc::new(ram);
-        let resources = Arc::new(VmResources { fd, ram });
+        let presence = Presence::default();
+        let resources = Arc::new(VmResources { fd, ram, presence });
         let interrupts =
             Interrupts::new(VmKeepAlive(Arc::clone(&resources))).map_err(VmError::StartThread)?;
         Ok(Self {
@@ -269,14 +272,14 @@ impl VmKeepAlive {
 /// Tells whether everything of a VM is gone, without keeping it alive.
 #[derive(Debug)]
 pub(crate) struct VmWatch {
-    vm: Weak<VmResources>,
-    ram: Weak<GuestMemory>,
+    vm: Watch,
+    ram: Watch,
 }
 
 impl VmWatch {
-    /// Whether KVM has destroyed the VM and nothing can access its RAM any more.
+    /// Whether the VM is closed and its RAM is unmapped.
     pub(crate) fn is_gone(&self) -> bool {
-        self.vm.strong_count() == 0 && self.ram.strong_count() == 0
+        self.vm.is_gone() && self.ram.is_gone()
     }
 }
 
@@ -306,8 +309,8 @@ impl Vm {
     /// For checking later that the VM is gone.
     pub(crate) fn watch(&self) -> VmWatch {
         VmWatch {
-            vm: Arc::downgrade(&self.resources),
-            ram: Arc::downgrade(&self.resources.ram),
+            vm: self.resources.presence.watch(),
+            ram: self.resources.ram.watch(),
         }
     }
 

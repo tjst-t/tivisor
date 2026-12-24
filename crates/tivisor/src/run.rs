@@ -173,7 +173,7 @@ fn read(name: &str, path: &Path, memory: u64) -> Result<Vec<u8>, String> {
 }
 
 /// What the user can change, if the error does not say it.
-fn advice(error: &MachineError) -> Option<&'static str> {
+fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static str> {
     use BootError::{
         CommandLineHasZero, CommandLineTooLong, InitramfsTooLarge, InvalidKernel, KernelDoesNotFit,
         UnsupportedKernel,
@@ -184,7 +184,13 @@ fn advice(error: &MachineError) -> Option<&'static str> {
             "increase --memory-mib"
         }
         MachineError::Vm(VmError::Topology(_)) => "change --cpus",
-        MachineError::Vm(VmError::AllocateRam(_)) => "decrease --memory-mib",
+        MachineError::Vm(VmError::AllocateRam(_)) => match allocation {
+            RamAllocation::OnDemand => "decrease --memory-mib",
+            RamAllocation::Prepared => {
+                "decrease --memory-mib, or use --memory-allocation on-demand, which only needs \
+                 the memory that the guest uses"
+            }
+        },
         MachineError::Boot(InvalidKernel(_) | UnsupportedKernel(_)) => {
             "--kernel needs a bzImage for x86-64 with boot protocol 2.12 or newer, like the \
              vmlinuz files of distributions"
@@ -194,8 +200,8 @@ fn advice(error: &MachineError) -> Option<&'static str> {
     })
 }
 
-fn describe(error: &MachineError) -> String {
-    match advice(error) {
+fn describe(error: &MachineError, allocation: RamAllocation) -> String {
+    match advice(error, allocation) {
         Some(advice) => format!("{error}\nhint: {advice}"),
         None => error.to_string(),
     }
@@ -287,7 +293,9 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
                     ResetReason::Operator => "the VM restarts".into(),
                 }
             }
-            Event::HugePagesMissing(status) => format!("warning: {status}"),
+            Event::HugePagesMissing(status) | Event::HugePagesUnknown(status) => {
+                format!("warning: {status}")
+            }
             Event::BarHidden(bar) => {
                 format!("warning: {bar} does not respond, because its address is not usable")
             }
@@ -316,7 +324,8 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
     let host = Host::open().map_err(|e| describe_host(&e))?;
     let bits = host.guest_address_bits().map_err(|e| e.to_string())?;
     // Before the files are read, because their limit depends on it.
-    AddressMap::direct_boot(arguments.memory, bits).map_err(|e| describe(&e.into()))?;
+    let describe = |e: MachineError| describe(&e, arguments.allocation);
+    AddressMap::direct_boot(arguments.memory, bits).map_err(|e| describe(e.into()))?;
     let kernel = read("--kernel", &arguments.kernel, arguments.memory)?;
     let initramfs = match &arguments.initramfs {
         Some(path) => read("--initramfs", path, arguments.memory)?,
@@ -339,7 +348,7 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
         }),
         on_event: Box::new(report_events(messages)),
     };
-    Machine::new(host, config).map_err(|e| describe(&e))
+    Machine::new(host, config).map_err(describe)
 }
 
 /// Duplicates a standard stream. A write to the result has no buffer in this process.

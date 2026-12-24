@@ -214,6 +214,9 @@ pub enum Event {
     /// allocated (D-11). The VM runs, but probably slower. This is sent once, and not again
     /// after a reset.
     HugePagesMissing(RamStatus),
+    /// Nobody knows whether the host gave all the 2 MiB pages, because their state could not
+    /// be read (D-11). None are known to be missing. This is also sent only once.
+    HugePagesUnknown(RamStatus),
     /// The VM was reset. A new one starts next, after a delay if there were many resets.
     Reset(ResetReason),
 }
@@ -264,7 +267,9 @@ pub(crate) struct Limits {
     /// When [`Event::DeviceFailed`] was last sent for each slot.
     device_event: BTreeMap<u8, Instant>,
     /// Whether [`Event::HugePagesMissing`] was sent.
-    ram_event: bool,
+    missing_event: bool,
+    /// Whether [`Event::HugePagesUnknown`] was sent.
+    unknown_event: bool,
 }
 
 impl Limits {
@@ -280,15 +285,22 @@ impl Limits {
             failed_event: BTreeMap::new(),
             io_event: BTreeMap::new(),
             device_event: BTreeMap::new(),
-            ram_event: false,
+            missing_event: false,
+            unknown_event: false,
         }
     }
 
-    /// Reports missing 2 MiB pages, but only the first time.
+    /// Reports 2 MiB pages that are missing or unknown, but each only the first time.
     pub(crate) fn report_ram(&mut self, status: &RamStatus) {
-        if !status.check_passed() && !self.ram_event {
-            self.ram_event = true;
-            (self.on_event)(Event::HugePagesMissing(status.clone()));
+        let (sent, event): (_, fn(_) -> _) = if status.pages_missing() {
+            (&mut self.missing_event, Event::HugePagesMissing)
+        } else if !status.check_passed() {
+            (&mut self.unknown_event, Event::HugePagesUnknown)
+        } else {
+            return;
+        };
+        if !std::mem::replace(sent, true) {
+            (self.on_event)(event(status.clone()));
         }
     }
 

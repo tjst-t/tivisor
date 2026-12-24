@@ -26,10 +26,11 @@ Arguments of run:
   --memory-mib N      RAM in MiB
   --memory-allocation on-demand|prepared
                       How the RAM is allocated (optional). on-demand, the default, only
-                      uses what the guest needs, and 2 MiB pages if the setting
-                      shmem_enabled of the host allows them. prepared allocates all RAM at
-                      once and combines it to 2 MiB pages, which needs no setting. Every
-                      start and restart takes longer then.
+                      uses what the guest needs, and 2 MiB pages if the settings
+                      shmem_enabled and hugepages-2048kB/shmem_enabled of the host allow
+                      them. prepared allocates all RAM at once and combines it to 2 MiB
+                      pages, which works unless the settings forbid it. Every start and
+                      restart takes longer then.
   --initramfs FILE    Initramfs (optional)
   --cmdline TEXT      Command line of the kernel (optional). The guest only shows
                       messages if this contains console=ttyS0.

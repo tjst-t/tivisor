@@ -164,6 +164,11 @@ impl std::error::Error for BootError {
     }
 }
 
+/// Finds the errors of [`boot`] that do not depend on the VM, before there is one.
+pub(crate) fn check(map: &AddressMap, source: &LinuxBoot) -> Result<(), BootError> {
+    Plan::new(map, source).map(|_| ())
+}
+
 /// Loads the kernel into the RAM of `vm` and prepares the vCPUs. The first one starts the
 /// kernel, and the kernel starts the others.
 ///
@@ -492,7 +497,7 @@ fn e820(map: &AddressMap) -> Result<Vec<[u8; E820_ENTRY_SIZE]>, BootError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::address_map::Region;
 
@@ -507,7 +512,7 @@ mod tests {
     }
 
     /// A small image with a valid header: 2 setup sectors and 64 KiB of kernel.
-    fn image() -> Vec<u8> {
+    pub(crate) fn image() -> Vec<u8> {
         let mut image = vec![0; 3 * SECTOR];
         image.extend((0..0x1_0000u32).map(|i| i as u8 | 1));
         set(&mut image, SETUP_SECTS, &[2]);

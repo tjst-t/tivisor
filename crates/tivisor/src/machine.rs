@@ -359,6 +359,26 @@ impl Shared {
     }
 }
 
+/// Why the power button was not pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerButtonError {
+    /// The VM does not run, or was already asked to end.
+    NotRunning,
+    /// The VM is starting, for example during a reset. The caller can try again later.
+    Starting,
+}
+
+impl fmt::Display for PowerButtonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotRunning => "the VM does not run",
+            Self::Starting => "the VM is starting, so it cannot react to the power button yet",
+        })
+    }
+}
+
+impl Error for PowerButtonError {}
+
 /// Controls a [`Machine`] from other threads.
 #[derive(Clone)]
 pub struct MachineHandle(Arc<Shared>);
@@ -409,24 +429,19 @@ impl MachineHandle {
         true
     }
 
-    /// Presses the power button ([`PowerManagement::press_power_button`]). During a reset,
-    /// this waits for the next VM. Returns false if the VM does not run.
-    pub fn press_power_button(&self) -> bool {
-        let mut state = self.0.lock();
-        loop {
-            // Then this VM ends, and only the next one can react to the button.
-            let ends = state.reset || state.end;
-            match &state.phase {
-                Phase::Created | Phase::Finished => return false,
-                Phase::Running { power, .. } if !ends => {
-                    power.press_power_button();
-                    return true;
-                }
-                Phase::Running { .. } | Phase::Starting => {
-                    let result = self.0.changed.wait(state);
-                    state = result.unwrap_or_else(PoisonError::into_inner);
-                }
+    /// Presses the power button ([`PowerManagement::press_power_button`]). This does not
+    /// wait: during a reset, which can take long, it is an error.
+    pub fn press_power_button(&self) -> Result<(), PowerButtonError> {
+        let state = self.0.lock();
+        match &state.phase {
+            Phase::Created | Phase::Finished => Err(PowerButtonError::NotRunning),
+            _ if state.end => Err(PowerButtonError::NotRunning),
+            Phase::Running { power, .. } if !state.reset => {
+                power.press_power_button();
+                Ok(())
             }
+            // This VM ends, and only the next one could react to the button.
+            Phase::Running { .. } | Phase::Starting => Err(PowerButtonError::Starting),
         }
     }
 
@@ -492,6 +507,14 @@ struct Plan {
 }
 
 impl Plan {
+    fn linux(&self) -> LinuxBoot<'_> {
+        LinuxBoot {
+            kernel: &self.kernel,
+            initramfs: &self.initramfs,
+            command_line: &self.command_line,
+        }
+    }
+
     /// Builds a VM up to the point where only its vCPUs have to start. If this fails, the
     /// next stage is returned too. It also fails if `canceled` returns true while the RAM is
     /// prepared.
@@ -533,12 +556,7 @@ impl Plan {
         (self.add_devices)(vm, &mut root, &mut editor)?;
         root.configure(&self.map)?;
         root.attach(&mut editor)?;
-        let source = LinuxBoot {
-            kernel: &self.kernel,
-            initramfs: &self.initramfs,
-            command_line: &self.command_line,
-        };
-        linux::boot(vm, &mut vcpus, &source)?;
+        linux::boot(vm, &mut vcpus, &self.linux())?;
         Ok(Parts {
             vcpus,
             bus,
@@ -584,9 +602,23 @@ impl Machine {
     /// Creates the VM completely, but does not start it. All errors of the configuration
     /// are found here.
     ///
-    /// With [`RamAllocation::Prepared`], this can take long, and there is no
-    /// [`MachineHandle`] yet. The process can end at any time.
+    /// With [`RamAllocation::Prepared`], this can take long. Use [`Self::new_cancelable`] to
+    /// give up early.
     pub fn new(host: Host, config: Config) -> Result<Self, MachineError> {
+        Self::new_cancelable(host, config, &|| false)
+    }
+
+    /// As `new`, but gives up with [`VmError::Canceled`] when `canceled` returns true. This
+    /// asks it again and again while the RAM is prepared, because there is no
+    /// [`MachineHandle`] yet.
+    ///
+    /// Before that, it finds the errors of the kernel, the initramfs, the command line and
+    /// the vCPUs. Errors of devices are found after it.
+    pub fn new_cancelable(
+        host: Host,
+        config: Config,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<Self, MachineError> {
         let map = AddressMap::direct_boot(config.ram, host.guest_address_bits()?)?;
         let mut plan = Plan {
             host,
@@ -599,13 +631,14 @@ impl Machine {
             serial: Output(Arc::new(Mutex::new(config.serial))),
             add_devices: config.add_devices,
         };
+        linux::check(&plan.map, &plan.linux())?;
         let kept = Kept {
             battery: Battery::new(config.clock_offset),
             limits: Limits::new(config.on_event),
             sleep_warning: SleepWarning::default(),
         };
         let delays = kept.limits.delays();
-        let built = plan.build(Box::new(kept), &|| false).map_err(|(e, _)| e)?;
+        let built = plan.build(Box::new(kept), canceled).map_err(|(e, _)| e)?;
         let ram = built.vm.ram_status().clone();
         Ok(Self {
             plan,
@@ -878,6 +911,69 @@ mod tests {
             shared: Shared::new(Phase::Created, kept.limits.delays(), RamStatus::default()),
             stage: Stage::Empty(Box::new(kept)),
         }
+    }
+
+    /// A reset can take long, for example while the RAM is prepared.
+    #[test]
+    fn the_power_button_does_not_wait_for_a_start() {
+        let shared = Shared::new(Phase::Starting, Arc::default(), RamStatus::default());
+        let handle = MachineHandle(Arc::clone(&shared));
+        assert_eq!(handle.press_power_button(), Err(PowerButtonError::Starting));
+        assert!(handle.reset());
+        assert_eq!(handle.press_power_button(), Err(PowerButtonError::Starting));
+        // There will be no VM.
+        assert!(handle.end());
+        let not_running = Err(PowerButtonError::NotRunning);
+        assert_eq!(handle.press_power_button(), not_running);
+    }
+
+    fn config(kernel: &[u8], command_line: &[u8]) -> Config {
+        Config {
+            topology: Topology::one_package(1),
+            ram: 64 << 20,
+            ram_allocation: RamAllocation::Prepared,
+            kernel: kernel.to_vec(),
+            initramfs: Vec::new(),
+            command_line: command_line.to_vec(),
+            serial: Box::new(io::sink()),
+            clock_offset: 0,
+            add_devices: Box::new(|_, _, _| Ok(())),
+            on_event: Box::new(|_| {}),
+        }
+    }
+
+    #[test]
+    fn errors_are_found_before_the_ram_is_prepared() {
+        let kernel = linux::tests::image();
+        let mut large = config(&kernel, b"");
+        large.initramfs = vec![0; 64 << 20];
+        let mut cpus = config(&kernel, b"");
+        cpus.topology = Topology::one_package(0);
+        for (config, message) in [
+            (config(b"no kernel", b""), "not a valid bzImage"),
+            (config(&kernel, b"a\0b"), "zero byte"),
+            (large, "the initramfs has"),
+            (cpus, "vCPU"),
+        ] {
+            let never = || panic!("it began");
+            let result = Machine::new_cancelable(Host::open().unwrap(), config, &never);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_creation_of_a_machine_can_be_canceled() {
+        let asked = std::cell::Cell::new(0);
+        let canceled = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let config = config(&linux::tests::image(), b"");
+        let result = Machine::new_cancelable(Host::open().unwrap(), config, &canceled);
+        let error = result.unwrap_err();
+        assert!(matches!(error, MachineError::Vm(VmError::Canceled)));
+        assert_eq!(asked.get(), 1);
     }
 
     /// Nothing else is tried instead, but the operator can try again.

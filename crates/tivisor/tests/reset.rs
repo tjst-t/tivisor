@@ -10,7 +10,7 @@ use tivisor::config_space::{ConfigSpace, Decoding, Identity};
 use tivisor::control::{Event, ResetReason, VcpuThread};
 use tivisor::host::Host;
 use tivisor::linux::BootError;
-use tivisor::machine::{Config, DeviceError, End, Machine, MachineError};
+use tivisor::machine::{Config, DeviceError, End, Machine, MachineError, PowerButtonError};
 use tivisor::pci::{FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations};
 use tivisor::topology::Topology;
 use tivisor::vm::RamAllocation;
@@ -364,7 +364,7 @@ fn every_combination_of_requests_ends_the_machine() {
                 guest.handle.reset();
             }
             2 => {
-                guest.handle.press_power_button();
+                let _ = guest.handle.press_power_button();
             }
             _ => guest.triple_fault(),
         }
@@ -376,7 +376,7 @@ fn every_combination_of_requests_ends_the_machine() {
         std::thread::sleep(Duration::from_micros(random(limit)));
         if action == 1 && random(2) == 0 {
             // During the reset, or after it.
-            guest.handle.press_power_button();
+            let _ = guest.handle.press_power_button();
         }
         let handle = guest.handle.clone();
         handle.end();
@@ -402,7 +402,10 @@ fn every_combination_of_requests_ends_the_machine() {
             None => assert_eq!(statistics.count, 0),
         }
         // Nobody waits for a machine that has ended.
-        assert!(!handle.press_power_button());
+        assert_eq!(
+            handle.press_power_button(),
+            Err(PowerButtonError::NotRunning)
+        );
         assert!(!handle.reset());
         assert!(!handle.end());
     }
@@ -447,7 +450,9 @@ fn the_power_can_be_turned_on_again() {
 fn a_machine_can_be_ended_before_it_runs() {
     let (machine, parts) = Remote::create(1, 0, nothing());
     let handle = machine.handle();
-    assert!(!handle.reset() && !handle.press_power_button());
+    let not_running = Err(PowerButtonError::NotRunning);
+    assert!(!handle.reset());
+    assert_eq!(handle.press_power_button(), not_running);
     assert!(handle.end());
     let (machine, result, parts) = Remote::start((machine, parts)).join();
     assert_eq!(result.unwrap(), End::Requested);
@@ -456,7 +461,8 @@ fn a_machine_can_be_ended_before_it_runs() {
     power_off(guest);
 }
 
-/// The button of a VM that ends is not pressed, because the guest could not react.
+/// The button of a VM that ends is not pressed, because the guest could not react. The
+/// caller does not wait for the next VM, but learns that it can try again.
 #[test]
 fn the_power_button_works_after_a_reset() {
     const PRESSED: u32 = 1 << 8;
@@ -464,8 +470,12 @@ fn the_power_button_works_after_a_reset() {
     for _ in 0..50 {
         assert_eq!(guest.in32(0x600) & PRESSED, 0);
         assert!(guest.handle.reset());
-        // This waits for the next VM.
-        assert!(guest.handle.press_power_button());
+        let start = Instant::now();
+        while let Err(e) = guest.handle.press_power_button() {
+            assert_eq!(e, PowerButtonError::Starting);
+            assert!(start.elapsed() < TIMEOUT);
+            std::thread::sleep(Duration::from_micros(100));
+        }
         guest.wait_for_start();
         assert_ne!(guest.in32(0x600) & PRESSED, 0);
         guest.out32(0x600, PRESSED);

@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -50,7 +51,11 @@ impl Drop for Directory {
 }
 
 fn tivisor(arguments: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    program(env!("CARGO_BIN_EXE_tivisor").as_ref(), arguments)
+}
+
+fn program(path: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(path);
     command
         .args(arguments)
         .stdin(Stdio::null())
@@ -487,18 +492,73 @@ fn prepared_ram_is_in_use_from_the_beginning() {
 /// The process is still allocating, so there is no VM yet.
 #[test]
 fn a_signal_ends_the_process_while_the_ram_is_prepared() {
+    const RAM_MIB: u64 = 512;
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(wait()));
     for (signal, code, _) in SIGNALS {
-        let process = Process::start(&mut prepared(&kernel, 512));
-        let status = format!("/proc/{}/status", process.0.id());
-        let start = Instant::now();
-        while kib(&status, "RssShmem:").unwrap_or(0) == 0 {
-            assert!(start.elapsed() < TIMEOUT);
-            thread::sleep(Duration::from_micros(100));
+        // On a busy host, this test can look too late.
+        for attempt in 1.. {
+            assert!(attempt <= 50, "the RAM was always ready first");
+            let process = Process::start(&mut prepared(&kernel, RAM_MIB));
+            let status = format!("/proc/{}/status", process.0.id());
+            let used = || kib(&status, "RssShmem:").unwrap_or(0);
+            let start = Instant::now();
+            while used() == 0 {
+                assert!(start.elapsed() < TIMEOUT);
+                thread::sleep(Duration::from_micros(100));
+            }
+            // Nothing changes between this look and the signal.
+            process.signal(libc::SIGSTOP);
+            while !fs::read_to_string(&status).unwrap().contains("State:\tT") {
+                assert!(start.elapsed() < TIMEOUT);
+                thread::sleep(Duration::from_micros(100));
+            }
+            // This number is not exact.
+            let preparing = used() < (RAM_MIB << 10) * 3 / 4;
+            process.signal(signal);
+            process.signal(libc::SIGCONT);
+            let (result, output, errors) = process.finish();
+            assert_eq!(result, Some(code), "{errors}");
+            if preparing {
+                // It did not even wait until the RAM was ready.
+                assert_eq!((&*output, &*errors), ("", ""));
+                break;
+            }
         }
-        process.signal(signal);
-        assert_eq!(process.finish().0, Some(code));
+    }
+}
+
+/// The state of the pages is then unknown, and the warning must not say that they are
+/// missing.
+#[test]
+fn a_program_that_cannot_read_its_page_map_says_so() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(power_off()));
+    // The kernel protects the files in /proc of a process whose program is not readable.
+    let copy = files.0.join("tivisor");
+    // Other tests start processes at the same time, and those would inherit a descriptor of
+    // this one for writing. The copy could not be started while they have it.
+    let copied = Command::new("cp")
+        .args([env!("CARGO_BIN_EXE_tivisor").as_ref(), copy.as_os_str()])
+        .status();
+    assert!(copied.unwrap().success());
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o111)).unwrap();
+    assert!(
+        File::open(&copy).is_err(),
+        "this test does not work as root"
+    );
+    for allocation in ["on-demand", "prepared"] {
+        let mut command = program(&copy, &["run", "--cpus=1", "--memory-mib=64"]);
+        command.arg(format!("--memory-allocation={allocation}"));
+        command.arg("--kernel").arg(&kernel);
+        let (code, _, errors) = Process::start(&mut command).finish_with_warning();
+        assert_eq!(code, Some(0), "{errors}");
+        assert!(
+            errors.starts_with("warning: cannot check whether"),
+            "{errors}"
+        );
+        assert!(errors.contains("Permission denied"), "{errors}");
+        assert_eq!(errors.lines().count(), 1, "{errors}");
     }
 }
 
@@ -511,6 +571,13 @@ fn more_prepared_ram_than_the_host_has_is_an_error() {
     assert_eq!((code, &*output), (Some(1), ""), "{errors}");
     assert!(errors.contains("are needed at once"), "{errors}");
     assert!(errors.contains("hint: decrease --memory-mib"), "{errors}");
+    assert!(errors.contains("--memory-allocation on-demand"), "{errors}");
+
+    // The kernel is checked before the RAM.
+    let text = files.file("text", &[b'x'; 5000]);
+    let (code, _, errors) = Process::start(&mut prepared(&text, total + 1024)).finish();
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(errors.contains("not a valid bzImage"), "{errors}");
 }
 
 /// The process waits for a kernel that nobody writes.
