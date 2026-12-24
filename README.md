@@ -2,7 +2,7 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM.
 
-> **Status: early development.** The specification and design are written, and the implementation has just started. The library can boot a Linux kernel with an initramfs on a single vCPU, with output on an interrupt-driven serial port. It can press the guest's power button, and the guest can turn the power off. There are no disks or network devices yet, and no command to start a VM.
+> **Status: early development.** The specification and design are written, and the implementation is in its first stage. The command `tivisor run` boots a Linux kernel with an initramfs on up to 255 vCPUs and shows its serial output. The guest can restart and turn the power off. There are no disks, network devices or serial input yet.
 
 The name combines Ti (titanium — strong and light) with *hypervisor*. It is unrelated to the ARM research hypervisor "T-Visor".
 
@@ -33,6 +33,46 @@ The specification lives in [`docs/spec/`](docs/spec/):
 3. **Devices, storage, networking**, then the management API and the host daemon.
 
 See [`docs/plan/index.html`](docs/plan/index.html) for the implementation plan (Japanese).
+
+## Running a VM
+
+You need a host that passes `cargo run -- check`, with access to `/dev/kvm`. This example uses the kernel of the tests and a small initramfs with a static [BusyBox](https://busybox.net/) (`busybox-static` on Ubuntu):
+
+```sh
+scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel in .tmp/
+cargo build --release
+
+mkdir -p .tmp/example
+cp "$(command -v busybox)" .tmp/example/busybox
+cat > .tmp/example/init <<'EOF'
+#!/busybox sh
+/busybox echo "Hello from the guest"
+/busybox poweroff -f
+EOF
+chmod +x .tmp/example/init
+(cd .tmp/example && find . | cpio --quiet -o -H newc | gzip) > .tmp/example.cpio.gz
+
+target/release/tivisor run \
+    --kernel .tmp/test-kernel/vmlinuz \
+    --initramfs .tmp/example.cpio.gz \
+    --cmdline "console=ttyS0 panic=-1" \
+    --cpus 2 --memory-mib 256
+```
+
+The guest only shows messages if the command line of the kernel contains `console=ttyS0`. With `panic=-1`, the kernel restarts the VM after a panic instead of waiting forever. The arguments can still change; `tivisor help` lists them.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The guest turned the power off |
+| 1 | The VM could not start, for example because a file is not a kernel |
+| 2 | The command line of `tivisor` is wrong |
+| 3 | The VM started, but could not continue |
+| 130, 143 | SIGINT or SIGTERM ended the VM |
+
+- **Signals:** SIGINT (Ctrl-C) and SIGTERM end the VM at once. The guest is not asked, so it cannot save anything. This is only acceptable while there are no disks, and will change with them. A signal while the process already ends makes it exit without waiting any longer. The exit code is then still the result of the VM, if there is one.
+- **Restart:** when the guest restarts, the VM starts again in the same process.
+- **Output:** the serial port goes to the standard output, and messages of TiVisor go to the standard error. The VM never waits for whoever reads the output. If the reader is too slow, up to 256 KiB wait and the rest is lost. If the output is closed or a write fails, the VM continues without it. A warning tells how much was lost, and the exit code stays the same. After the VM has ended, the process waits up to 10 seconds for the reader.
+- **Terminals:** the output of a guest is untrusted. On a terminal, control characters and everything outside ASCII are shown like `cat -v` does, for example `^[` for ESC. Files and pipes get the output unchanged. `| cat` therefore shows it unfiltered on a terminal, so use that only for guests that you trust.
 
 ## Tests
 

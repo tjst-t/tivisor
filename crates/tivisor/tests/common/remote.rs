@@ -173,28 +173,7 @@ impl Device for Ports {
 
 /// A bzImage that contains nothing but the guest.
 pub fn image() -> Vec<u8> {
-    const SECTOR: usize = 512;
-    let mut image = vec![0; 3 * SECTOR + 0x1000];
-    for (offset, data) in [
-        (0x1f1, &[2][..]),                      // sectors before the kernel, minus one
-        (0x1f4, &0x100u32.to_le_bytes()),       // size in units of 16 bytes
-        (0x1fe, &[0x55, 0xaa]),                 // boot flag
-        (0x201, &[0x6a]),                       // length of the header
-        (0x202, b"HdrS"),                       // magic
-        (0x206, &0x020fu16.to_le_bytes()),      // version
-        (0x211, &[1]),                          // loaded at 1 MiB or higher
-        (0x22c, &0x7fff_ffffu32.to_le_bytes()), // highest address of an initramfs
-        (0x230, &0x20_0000u32.to_le_bytes()),   // alignment
-        (0x234, &[1]),                          // relocatable
-        (0x236, &1u16.to_le_bytes()),           // has a 64-bit entry point
-        (0x238, &2047u32.to_le_bytes()),        // longest command line
-        (0x258, &(16u64 << 20).to_le_bytes()),  // address
-        (0x260, &0x1000u32.to_le_bytes()),      // memory that it needs
-        (3 * SECTOR + 0x200, guest()),          // the entry point
-    ] {
-        image[offset..offset + data.len()].copy_from_slice(data);
-    }
-    image
+    crate::boot::bzimage(guest())
 }
 
 #[derive(Clone, Default)]

@@ -1,0 +1,461 @@
+//! `tivisor run`: one VM without a daemon.
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, IsTerminal, Read};
+use std::os::fd::AsFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::process::{self, ExitCode};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tivisor::address_map::{AddressMap, LayoutError};
+use tivisor::control::{Event, ResetReason};
+use tivisor::host::{Host, HostError};
+use tivisor::linux::BootError;
+use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
+use tivisor::topology::Topology;
+use tivisor::vm::VmError;
+
+use crate::output::{Format, Output};
+use crate::signals::{self, EndSignals};
+
+/// Exit code when the VM could not start.
+const EXIT_NOT_STARTED: u8 = 1;
+/// Exit code when the VM started and could not continue.
+const EXIT_FAILED: u8 = 3;
+/// Added to the number of the signal that ended the VM, as shells do.
+const EXIT_SIGNAL: i32 = 128;
+
+/// How long the process waits for the receiver of the output after the VM has ended.
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same for its own messages.
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(2);
+/// A guest can restart as often as it likes, so this is reported at most this often.
+const RESET_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The kernel and the initramfs have to be in the RAM below this address.
+const LOW_RAM: u64 = 3 << 30;
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Arguments {
+    kernel: PathBuf,
+    initramfs: Option<PathBuf>,
+    command_line: OsString,
+    cpus: u32,
+    /// Bytes.
+    memory: u64,
+}
+
+impl Arguments {
+    /// Reads the arguments after `run`. The error is a message for the user.
+    pub fn parse(arguments: &[OsString]) -> Result<Self, String> {
+        const NAMES: [&str; 5] = [
+            "--kernel",
+            "--initramfs",
+            "--cmdline",
+            "--cpus",
+            "--memory-mib",
+        ];
+        let mut values = [const { None::<OsString> }; NAMES.len()];
+        let mut arguments = arguments.iter();
+        while let Some(argument) = arguments.next() {
+            let bytes = argument.as_bytes();
+            let (name, value) = match bytes.iter().position(|&b| b == b'=') {
+                Some(i) => (&bytes[..i], Some(&bytes[i + 1..])),
+                None => (bytes, None),
+            };
+            let Some(i) = NAMES.iter().position(|n| n.as_bytes() == name) else {
+                return Err(format!("unknown argument {argument:?}"));
+            };
+            let name = NAMES[i];
+            let value = match value {
+                Some(value) => OsString::from_vec(value.to_vec()),
+                None => match arguments.next() {
+                    Some(value) if !value.as_bytes().starts_with(b"--") => value.clone(),
+                    Some(value) => {
+                        return Err(format!(
+                            "{name} needs a value, but {value:?} follows; write {name}=VALUE if \
+                             the value begins with \"--\""
+                        ));
+                    }
+                    None => return Err(format!("{name} needs a value")),
+                },
+            };
+            if values[i].replace(value).is_some() {
+                return Err(format!("{name} is given twice"));
+            }
+        }
+        let [kernel, initramfs, command_line, cpus, memory] = values;
+        let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
+        let kernel = required(kernel, "--kernel")?.into();
+        let cpus = number(&required(cpus, "--cpus")?, "--cpus")?;
+        let memory = number(&required(memory, "--memory-mib")?, "--memory-mib")?;
+        Ok(Self {
+            kernel,
+            initramfs: initramfs.map(PathBuf::from),
+            command_line: command_line.unwrap_or_default(),
+            cpus: cpus
+                .try_into()
+                .map_err(|_| format!("--cpus {cpus} is too large"))?,
+            memory: memory
+                .checked_mul(1 << 20)
+                .ok_or(format!("--memory-mib {memory} is too large"))?,
+        })
+    }
+}
+
+fn number(value: &OsString, name: &str) -> Result<u64, String> {
+    // `parse` alone would accept a plus sign.
+    let digits = value
+        .to_str()
+        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()));
+    digits.and_then(|v| v.parse().ok()).ok_or(format!(
+        "{name} needs a whole number without a unit, not {value:?}"
+    ))
+}
+
+/// Reads a file that has to fit into the RAM.
+///
+/// That this process opens files itself is only for the time until there is a management
+/// API. The VMM will then receive open descriptors instead.
+fn read(name: &str, path: &Path, memory: u64) -> Result<Vec<u8>, String> {
+    let limit = memory.min(LOW_RAM);
+    let failed = |e: io::Error| format!("cannot read {name} {}: {e}", path.display());
+    let too_large = || {
+        let advice = if memory < LOW_RAM {
+            "check the file or increase --memory-mib"
+        } else {
+            "check the file"
+        };
+        format!(
+            "{name} {} does not fit into the {} MiB of RAM that are possible for it; {advice}",
+            path.display(),
+            limit >> 20
+        )
+    };
+    let file = File::open(path).map_err(failed)?;
+    if file.metadata().map_err(failed)?.len() > limit {
+        return Err(too_large());
+    }
+    // The size says nothing about a pipe or a device, and a file can grow.
+    let mut data = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut data)
+        .map_err(failed)?;
+    if data.len() as u64 > limit {
+        return Err(too_large());
+    }
+    if data.is_empty() {
+        return Err(format!("{name} {} is empty", path.display()));
+    }
+    Ok(data)
+}
+
+/// What the user can change, if the error does not say it.
+fn advice(error: &MachineError) -> Option<&'static str> {
+    use BootError::{
+        CommandLineHasZero, CommandLineTooLong, InitramfsTooLarge, InvalidKernel, KernelDoesNotFit,
+        UnsupportedKernel,
+    };
+    Some(match error {
+        MachineError::Layout(LayoutError::RamSize(_))
+        | MachineError::Boot(KernelDoesNotFit { .. } | InitramfsTooLarge { .. }) => {
+            "increase --memory-mib"
+        }
+        MachineError::Vm(VmError::Topology(_)) => "change --cpus",
+        MachineError::Vm(VmError::AllocateRam(_)) => "decrease --memory-mib",
+        MachineError::Boot(InvalidKernel(_) | UnsupportedKernel(_)) => {
+            "--kernel needs a bzImage for x86-64 with boot protocol 2.12 or newer, like the \
+             vmlinuz files of distributions"
+        }
+        MachineError::Boot(CommandLineTooLong { .. } | CommandLineHasZero) => "change --cmdline",
+        _ => return None,
+    })
+}
+
+fn describe(error: &MachineError) -> String {
+    match advice(error) {
+        Some(advice) => format!("{error}\nhint: {advice}"),
+        None => error.to_string(),
+    }
+}
+
+fn describe_host(error: &HostError) -> String {
+    let advice = match error {
+        HostError::OpenKvm(e) => match e.errno() {
+            libc::EACCES | libc::EPERM => {
+                "the user needs access to this file, usually as a member of the group kvm"
+            }
+            libc::ENOENT | libc::ENODEV | libc::ENXIO => {
+                "enable virtualization in the firmware of the host and load the module \
+                 kvm_intel or kvm_amd"
+            }
+            _ => return error.to_string(),
+        },
+        _ => return error.to_string(),
+    };
+    format!("{error}\nhint: {advice}")
+}
+
+/// What the thread for signals and the main thread share.
+#[derive(Default)]
+struct Interruption {
+    machine: Option<MachineHandle>,
+    /// The first signal.
+    signal: Option<libc::c_int>,
+    /// The exit code, once the VM has ended.
+    code: Option<u8>,
+}
+
+impl Interruption {
+    /// Ends the VM. If there is none, or it ends already, the user does not want to wait
+    /// any longer: returns the exit code with which the process has to end now.
+    fn signal(&mut self, signal: libc::c_int) -> Option<i32> {
+        if let Some(code) = self.code {
+            return Some(code.into());
+        }
+        if let Some(first) = self.signal {
+            return Some(EXIT_SIGNAL + first);
+        }
+        let Some(machine) = &self.machine else {
+            return Some(EXIT_SIGNAL + signal);
+        };
+        machine.end();
+        self.signal = Some(signal);
+        None
+    }
+}
+
+fn lock(interruption: &Mutex<Interruption>) -> MutexGuard<'_, Interruption> {
+    interruption.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Passes the signals to [`Interruption::signal`].
+fn handle_signals(signals: EndSignals) -> io::Result<Arc<Mutex<Interruption>>> {
+    let interruption = Arc::<Mutex<Interruption>>::default();
+    let shared = Arc::clone(&interruption);
+    thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            loop {
+                let signal = signals.wait();
+                let mut shared = lock(&shared);
+                if let Some(code) = shared.signal(signal) {
+                    // The lock is held, so the VM cannot start any more.
+                    process::exit(code);
+                }
+            }
+        })?;
+    Ok(interruption)
+}
+
+/// Tells the user about events of the VM.
+fn report_events(messages: Output) -> impl FnMut(Event) + Send {
+    let mut last_reset: Option<Instant> = None;
+    move |event| {
+        let text = match event {
+            Event::Reset(reason) => {
+                if last_reset.is_some_and(|last| last.elapsed() < RESET_INTERVAL) {
+                    return;
+                }
+                last_reset = Some(Instant::now());
+                match reason {
+                    ResetReason::Guest => "the guest restarts the VM".into(),
+                    ResetReason::TripleFault => "the VM restarts after a triple fault".into(),
+                    ResetReason::Operator => "the VM restarts".into(),
+                }
+            }
+            Event::BarHidden(bar) => {
+                format!("warning: {bar} does not respond, because its address is not usable")
+            }
+            Event::BarFailed { bar, error } => {
+                format!("warning: the host refused to register {bar}: {error}")
+            }
+            Event::BarNotRemoved { bar, error } => {
+                format!("error: the host refused to remove {bar}: {error}")
+            }
+            Event::IoNotFinished { slot } => {
+                format!("warning: I/O of the device in PCI slot {slot} is still not finished")
+            }
+        };
+        messages.line(&text);
+    }
+}
+
+/// Creates the VM. The error is a message for the user.
+fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Machine, String> {
+    let host = Host::open().map_err(|e| describe_host(&e))?;
+    let bits = host.guest_address_bits().map_err(|e| e.to_string())?;
+    // Before the files are read, because their limit depends on it.
+    AddressMap::direct_boot(arguments.memory, bits).map_err(|e| describe(&e.into()))?;
+    let kernel = read("--kernel", &arguments.kernel, arguments.memory)?;
+    let initramfs = match &arguments.initramfs {
+        Some(path) => read("--initramfs", path, arguments.memory)?,
+        None => Vec::new(),
+    };
+    let config = Config {
+        topology: Topology::one_package(arguments.cpus),
+        ram: arguments.memory,
+        kernel,
+        initramfs,
+        command_line: arguments.command_line.as_bytes().to_vec(),
+        serial: Box::new(serial),
+        clock_offset: 0,
+        add_devices: Box::new(|_, _, _| Ok(())),
+        on_event: Box::new(report_events(messages)),
+    };
+    Machine::new(host, config).map_err(|e| describe(&e))
+}
+
+/// Duplicates a standard stream. A write to the result has no buffer in this process.
+fn duplicate(stream: impl AsFd) -> io::Result<File> {
+    Ok(stream.as_fd().try_clone_to_owned()?.into())
+}
+
+/// Runs a VM until it ends.
+///
+/// This must be called before the process starts any thread.
+pub fn run(arguments: &Arguments) -> ExitCode {
+    let signals = EndSignals::block();
+    let start = || {
+        let messages = Output::new(duplicate(io::stderr())?, Format::Raw, None)?;
+        let format = if io::stdout().is_terminal() {
+            Format::Escaped
+        } else {
+            Format::Raw
+        };
+        let serial = Output::new(duplicate(io::stdout())?, format, Some(messages.clone()))?;
+        io::Result::Ok((messages, serial, handle_signals(signals)?))
+    };
+    let (messages, serial, interruption) = match start() {
+        Ok(parts) => parts,
+        Err(e) => {
+            crate::print_error(&format!("error: cannot start the VM: {e}\n"));
+            return ExitCode::from(EXIT_NOT_STARTED);
+        }
+    };
+    let mut machine = match create(arguments, serial.clone(), messages.clone()) {
+        Ok(machine) => machine,
+        Err(e) => {
+            messages.line(&format!("error: cannot start the VM: {e}"));
+            messages.finish(MESSAGE_TIMEOUT);
+            return ExitCode::from(EXIT_NOT_STARTED);
+        }
+    };
+    let handle = machine.handle();
+    lock(&interruption).machine = Some(handle.clone());
+    let result = machine.run();
+    let (code, end) = {
+        let mut interruption = lock(&interruption);
+        let (code, end) = match result {
+            Ok(End::PoweredOff) => (0, None),
+            Ok(End::Requested) => {
+                // Nothing else asks for this.
+                let signal = interruption.signal.unwrap_or(libc::SIGTERM);
+                let end = format!("{} ended the VM", signals::name(signal));
+                // Both are smaller than 128.
+                ((EXIT_SIGNAL + signal) as u8, Some(end))
+            }
+            Err(e) => {
+                let end = format!("error: the VM cannot continue: {e}");
+                (EXIT_FAILED, Some(end))
+            }
+        };
+        interruption.code = Some(code);
+        (code, end)
+    };
+
+    let lost = serial.finish(OUTPUT_TIMEOUT);
+    if lost > 0 {
+        messages.line(&format!(
+            "warning: {lost} bytes of the output of the guest were lost"
+        ));
+    }
+    let resets = handle.reset_statistics();
+    if resets.count > 0 {
+        messages.line(&format!("the VM was restarted {} times", resets.count));
+    }
+    if let Some(fault) = resets.last_triple_fault {
+        messages.line(&format!("the last triple fault: {fault}"));
+    }
+    if let Some(end) = end {
+        messages.line(&end);
+    }
+    messages.finish(MESSAGE_TIMEOUT);
+    ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(arguments: &[&str]) -> Result<Arguments, String> {
+        let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+        Arguments::parse(&arguments)
+    }
+
+    #[test]
+    fn both_forms_of_arguments_work_in_any_order() {
+        let expected = Arguments {
+            kernel: "a=b".into(),
+            initramfs: Some("i".into()),
+            command_line: "--x console=ttyS0".into(),
+            cpus: 2,
+            memory: 512 << 20,
+        };
+        let result = parse(&[
+            "--memory-mib=512",
+            "--cmdline=--x console=ttyS0",
+            "--kernel",
+            "a=b",
+            "--cpus",
+            "2",
+            "--initramfs",
+            "i",
+        ]);
+        assert_eq!(result, Ok(expected));
+        let result = parse(&["--kernel", "k", "--cpus", "1", "--memory-mib", "64"]).unwrap();
+        assert_eq!((result.initramfs, result.command_line), (None, "".into()));
+    }
+
+    #[test]
+    fn wrong_arguments_are_errors() {
+        let complete = ["--kernel=k", "--cpus=1", "--memory-mib=64"];
+        for (extra, message) in [
+            (&["--cpu=1"][..], "unknown argument \"--cpu=1\""),
+            (&["disk"], "unknown argument \"disk\""),
+            (&["--cpus=1"], "--cpus is given twice"),
+            (&["--cmdline"], "--cmdline needs a value"),
+            (&["--cmdline", "--cpus"], "--cmdline needs a value, but"),
+        ] {
+            let error = parse(&[&complete, extra].concat()).unwrap_err();
+            assert!(error.starts_with(message), "{error}");
+        }
+        for missing in 0..3 {
+            let mut arguments = complete.to_vec();
+            let name = arguments.remove(missing).split('=').next().unwrap();
+            assert_eq!(parse(&arguments), Err(format!("{name} is missing")));
+        }
+        for value in ["", "-1", "+1", "1.5", "0x10", "1G", "99999999999999999999"] {
+            for i in [1, 2] {
+                let name = complete[i].split('=').next().unwrap();
+                let argument = format!("{name}={value}");
+                let mut arguments = complete;
+                arguments[i] = &argument;
+                let error = parse(&arguments).unwrap_err();
+                assert!(error.contains("whole number"), "{error}");
+            }
+        }
+        for argument in ["--cpus=4294967296", "--memory-mib=17592186044416"] {
+            let i = if argument.starts_with("--cpus") { 1 } else { 2 };
+            let mut arguments = complete;
+            arguments[i] = argument;
+            let error = parse(&arguments).unwrap_err();
+            assert!(error.ends_with("is too large"), "{error}");
+        }
+    }
+}
