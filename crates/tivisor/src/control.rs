@@ -7,6 +7,10 @@
 //! A change is made at once. If the VM causes too much work in the host kernel, only
 //! the answer is delayed (D-28). The answer also waits for I/O that has to finish before
 //! the guest continues (S-E7). The control thread itself never waits for either.
+//!
+//! It does wait for accesses to devices that are in progress: before a range can be used
+//! for something else, and for the locks of the devices. Devices must therefore return
+//! soon. The first of these waits ends when the vCPUs did not end in time ([`crate::ending`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,8 +21,9 @@ use std::time::{Duration, Instant};
 
 use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
+use crate::ending::Ending;
 use crate::host_work::{HostWork, UnfinishedIo, Wake};
-use crate::pci_layout::NotDetached;
+use crate::pci_layout::UpdateError;
 use crate::stop::REPEAT;
 use crate::vm::RamStatus;
 
@@ -33,9 +38,6 @@ const EVENT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long the I/O of a device may take until that is reported (D-37).
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long the vCPUs may take to end (S-V6).
-pub(crate) const END_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// How a request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -48,14 +50,10 @@ pub enum Outcome {
 /// Dropped without an answer when the VM ends.
 type Reply = mpsc::Sender<()>;
 
-/// Asks the vCPUs again to end.
-type RepeatEnd = Box<dyn Fn() + Send>;
-
 enum Request {
     Change(ConfigChange, Reply),
     AllowDelays(bool),
-    End(RepeatEnd),
-    /// Look again at what is waited for.
+    /// Look again at what is waited for, and whether the VM ends.
     Wake,
 }
 
@@ -83,10 +81,11 @@ pub struct ControlHandle {
     /// when the last handle is gone.
     requests: Arc<mpsc::Sender<Request>>,
     delays: Arc<Mutex<DelayStatistics>>,
+    ending: Arc<Ending>,
 }
 
 impl ControlHandle {
-    /// Requests a change and waits until it is done.
+    /// Requests a change and waits until it is done, or until the VM is ending.
     ///
     /// Never call this from a [`Device`](crate::bus::Device), which must return the
     /// change instead.
@@ -95,9 +94,17 @@ impl ControlHandle {
         if self.requests.send(Request::Change(change, reply)).is_err() {
             return Outcome::Terminated;
         }
-        match answer.recv() {
-            Ok(()) => Outcome::Done,
-            Err(mpsc::RecvError) => Outcome::Terminated,
+        loop {
+            match answer.recv_timeout(REPEAT) {
+                Ok(()) => return Outcome::Done,
+                Err(RecvTimeoutError::Disconnected) => return Outcome::Terminated,
+                // The control thread may wait for a vCPU that never ends. This one can end
+                // without it.
+                Err(RecvTimeoutError::Timeout) if self.ending.has_begun() => {
+                    return Outcome::Terminated;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
         }
     }
 
@@ -118,8 +125,10 @@ impl ControlHandle {
     ///
     /// The vCPUs were asked to end. The control thread calls `repeat` from time to time
     /// as long as it runs, because its owner may wait for its end and nothing else.
-    pub(crate) fn begin_end(&self, repeat: impl Fn() + Send + 'static) {
-        let _ = self.requests.send(Request::End(Box::new(repeat)));
+    pub(crate) fn begin_end(&self, repeat: impl Fn() + Send + Sync + 'static) {
+        // First, because the control thread looks for it when it is woken up.
+        self.ending.begin(repeat);
+        let _ = self.requests.send(Request::Wake);
     }
 
     /// The delays until now.
@@ -147,7 +156,8 @@ pub enum ControlEnd {
     /// Every [`ControlHandle`] was dropped.
     Unused,
     /// The vCPUs were asked to end 30 seconds ago, and at least one still has its
-    /// [`ControlHandle`], for example because a device blocks it.
+    /// [`ControlHandle`], for example because a device blocks it. If the control thread was
+    /// moving a BAR then, it has given that up.
     NotEnded,
 }
 
@@ -190,8 +200,12 @@ pub enum Event {
     },
     /// The guest reset the device in this slot, or turned off its bus master bit, 30 seconds
     /// ago, and I/O of the device is still not finished. The vCPU that did this waits until
-    /// it is finished or the VM ends (S-Q4, D-37). Or the VM ended 30 seconds ago, and the
-    /// next one cannot start because of this I/O.
+    /// it is finished or the VM ends (S-Q4, D-37). This is sent at most once a minute for
+    /// each device.
+    ///
+    /// Or the VM ended 30 seconds ago, and the next one cannot start because of this I/O.
+    /// This is sent each time that [`Machine::run`](crate::machine::Machine::run) fails for
+    /// this reason.
     IoNotFinished {
         /// The slot.
         slot: u8,
@@ -367,12 +381,13 @@ impl Limits {
         }
     }
 
-    /// Reports I/O that keeps the next VM from starting.
-    pub(crate) fn report_unfinished_io(&mut self, slots: &[u8]) {
+    /// Reports I/O that keeps the next VM from starting. If `limited`, that is sent at most
+    /// once a minute for each device. Otherwise it is always sent.
+    pub(crate) fn report_unfinished_io(&mut self, slots: &[u8], limited: bool) {
         let now = Instant::now();
         for &slot in slots {
             let last = self.io_event.get(&slot);
-            if last.is_none_or(|&last| now >= last + EVENT_INTERVAL) {
+            if !limited || last.is_none_or(|&last| now >= last + EVENT_INTERVAL) {
                 self.io_event.insert(slot, now);
                 (self.on_event)(Event::IoNotFinished { slot });
             }
@@ -417,15 +432,6 @@ struct Io {
     reported: bool,
 }
 
-/// The vCPUs were asked to end.
-struct Ending {
-    /// When to give up.
-    deadline: Instant,
-    /// When to ask them again.
-    next: Instant,
-    repeat: RepeatEnd,
-}
-
 /// Handles the requests, one at a time.
 pub struct Control {
     editor: BusEditor,
@@ -434,8 +440,8 @@ pub struct Control {
     wake: Weak<mpsc::Sender<Request>>,
     limits: Limits,
     delays_allowed: bool,
-    /// Set when the VM is ending, so that no request may wait.
-    ending: Option<Ending>,
+    /// Once the VM is ending, no request may wait.
+    ending: Arc<Ending>,
     /// At most one for each vCPU.
     waiting: Vec<Waiting>,
     io: Vec<Io>,
@@ -471,14 +477,15 @@ impl Control {
         let handle = ControlHandle {
             requests: sender,
             delays: Arc::clone(&limits.delays),
+            ending: Arc::clone(&editor.ending),
         };
         let control = Self {
+            ending: Arc::clone(&editor.ending),
             editor,
             requests,
             wake,
             limits,
             delays_allowed: true,
-            ending: None,
             waiting: Vec::new(),
             io: Vec::new(),
             io_timeout: IO_TIMEOUT,
@@ -544,8 +551,10 @@ impl Control {
             match request {
                 Ok(Request::Change(ConfigChange::UpdatePci(slot), reply)) => {
                     let since = Instant::now();
-                    let Ok(until) = self.update_pci() else {
-                        return ControlEnd::BarNotRemoved;
+                    let until = match self.update_pci() {
+                        Ok(until) => until,
+                        Err(UpdateError::NotDetached { .. }) => return ControlEnd::BarNotRemoved,
+                        Err(UpdateError::StillInUse) => return ControlEnd::NotEnded,
                     };
                     self.waiting.push(Waiting {
                         since,
@@ -556,20 +565,12 @@ impl Control {
                 }
                 Ok(Request::Change(ConfigChange::IgnoredSleep(sleep_type), reply)) => {
                     self.limits.report_sleep(sleep_type);
-                    // The requester waits for the answer, unless its thread panicked.
+                    // Nobody waits for the answer if the VM is ending.
                     let _ = reply.send(());
                 }
                 Ok(Request::Change(ConfigChange::Reset, _)) => return ControlEnd::ResetRequested,
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,
                 Ok(Request::AllowDelays(allowed)) => self.delays_allowed = allowed,
-                Ok(Request::End(repeat)) => {
-                    let now = Instant::now();
-                    self.ending = Some(Ending {
-                        deadline: now + END_TIMEOUT,
-                        next: now + REPEAT,
-                        repeat,
-                    });
-                }
                 Ok(Request::Wake) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return ControlEnd::Unused,
@@ -579,26 +580,14 @@ impl Control {
             self.report_hidden(now);
             self.report_io(now);
             self.report_devices(now);
-            if self.repeat_end(now) {
+            if self.ending.repeat(now) {
                 return ControlEnd::NotEnded;
             }
         }
     }
 
-    /// Returns whether to give up.
-    fn repeat_end(&mut self, now: Instant) -> bool {
-        let Some(ending) = &mut self.ending else {
-            return false;
-        };
-        if now >= ending.next {
-            (ending.repeat)();
-            ending.next = now + REPEAT;
-        }
-        now >= ending.deadline
-    }
-
     /// Returns when the limit allows the answer, unless that is now.
-    fn update_pci(&mut self) -> Result<Option<Instant>, NotDetached> {
+    fn update_pci(&mut self) -> Result<Option<Instant>, UpdateError> {
         let Some(mut pci) = self.editor.pci.take() else {
             return Ok(None);
         };
@@ -616,12 +605,13 @@ impl Control {
             .limits
             .slow_operations
             .charge(work.operations.count(), now);
-        result.inspect_err(|NotDetached { bar, error }| {
+        if let Err(UpdateError::NotDetached { bar, error }) = &result {
             (self.limits.on_event)(Event::BarNotRemoved {
                 bar: *bar,
                 error: error.to_string(),
             });
-        })?;
+        }
+        result?;
         Ok(until)
     }
 
@@ -654,7 +644,7 @@ impl Control {
             .chain(hidden.filter_map(|(bar, &since)| Some(self.hidden_event_time(bar, since?))))
             .chain(io.map(|io| self.io_event_time(io)))
             .chain(failures.filter_map(|slot| self.limits.device_event_time(slot)))
-            .chain(self.ending.iter().map(|e| e.next.min(e.deadline)))
+            .chain(self.ending.next_time())
             .min()
     }
 
@@ -684,10 +674,10 @@ impl Control {
         let blocks = |io: &Io, slot: Option<u8>| slot.is_none_or(|s| s == io.unfinished.slot);
         let ready = |w: &mut Waiting| w.until.is_none() && !io.iter().any(|io| blocks(io, w.slot));
         for waiting in self.waiting.extract_if(.., ready) {
-            // The requester waits for the answer, unless its thread panicked.
+            // Nobody waits for the answer if the VM is ending.
             let _ = waiting.reply.send(());
         }
-        if self.ending.is_some() {
+        if self.ending.has_begun() {
             // Without an answer, a request ends with `Outcome::Terminated`.
             self.waiting.clear();
         }
@@ -970,6 +960,53 @@ mod tests {
         assert_eq!(read_result.recv_timeout(TIMEOUT), Ok(1));
         assert_eq!(moved.recv_timeout(TIMEOUT), Ok(Outcome::Done));
         assert_eq!((read(&bus, B), read(&bus, C)), (0xff, 2));
+    }
+
+    /// A device never returns from an access while a BAR moves. The control thread gives up,
+    /// and nothing appears where the access could be confused with it.
+    #[test]
+    fn a_device_that_blocks_a_change_does_not_keep_the_vm() {
+        let (entered_sender, entered) = mpsc::channel();
+        let (leave, leave_receiver) = mpsc::channel();
+        let slow = Function::new(Slow {
+            entered: Mutex::new(entered_sender),
+            leave: Mutex::new(leave_receiver),
+        });
+        let other = Function::new(Constant(2));
+        let (bus, handle, control) = control([Arc::clone(&slow) as _, Arc::clone(&other) as _]);
+        control.ending.set_timeout_for_test(REPEAT * 5 / 2);
+        let ended = spawn(move || control.run());
+        enable(&slow, A, &handle);
+        enable(&other, B, &handle);
+        let reader = bus.clone();
+        let read_result = spawn(move || read(&reader, A));
+        entered.recv_timeout(TIMEOUT).unwrap();
+
+        // The other device takes the place of the slow one, which moves away.
+        slow.set_address(C).unwrap();
+        let change = other.set_address(A).unwrap();
+        let moved = send(&handle, change);
+        wait_until(|| read(&bus, B) == 0xff);
+        let repeats = Arc::new(AtomicU64::new(0));
+        let for_repeat = Arc::clone(&repeats);
+        let begin = Instant::now();
+        handle.begin_end(move || {
+            for_repeat.fetch_add(1, Ordering::SeqCst);
+        });
+        // The vCPU that asked for the change can end earlier.
+        assert_eq!(moved.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
+        assert_eq!(ended.recv_timeout(TIMEOUT), Ok(ControlEnd::NotEnded));
+        assert!(begin.elapsed() >= REPEAT * 5 / 2);
+        assert!(repeats.load(Ordering::SeqCst) > 0);
+        assert_eq!([A, B, C].map(|address| read(&bus, address)), [0xff; 3]);
+        let late = send(&handle, ConfigChange::UpdatePci(None));
+        assert_eq!(late.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
+
+        // The access still uses the device that it began with.
+        let references = Arc::strong_count(&slow);
+        leave.send(()).unwrap();
+        assert_eq!(read_result.recv_timeout(TIMEOUT), Ok(1));
+        wait_until(|| Arc::strong_count(&slow) == references - 1);
     }
 
     #[test]

@@ -1174,7 +1174,7 @@ fn the_time_to_end_includes_the_drop_of_the_devices() {
     let (sender, control_end) = mpsc::channel();
     thread::spawn(move || sender.send(control.run()));
     let error = threads.end(Duration::from_millis(100)).unwrap_err();
-    assert_eq!(error, ThreadsError::NoAnswer(vec![0]));
+    assert_eq!(error.vcpus, [0]);
     // The owner may wait for this first, so it does not depend on the devices.
     let end = control_end.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(end, ControlEnd::Unused);
@@ -1196,14 +1196,14 @@ fn the_control_thread_does_not_wait_for_the_drop_of_the_devices() {
     let end = control_end.recv_timeout(TIMEOUT / 2).unwrap();
     assert_eq!(end, ControlEnd::Unused);
     let error = threads.end(Duration::from_millis(100)).unwrap_err();
-    assert_eq!(error, ThreadsError::NoAnswer(vec![0]));
+    assert_eq!(error.vcpus, [0]);
 }
 
 #[test]
 fn errors_tell_the_ids_of_the_vcpus() {
     let (threads, _control, _finish) = slow_to_end(2, 3);
     let error = threads.end(Duration::from_millis(100)).unwrap_err();
-    assert_eq!(error, ThreadsError::NoAnswer(vec![2]));
+    assert_eq!(error.vcpus, [2]);
 
     let (mut threads, _control, finish) = slow_to_end(1, 4);
     finish.send(()).unwrap();

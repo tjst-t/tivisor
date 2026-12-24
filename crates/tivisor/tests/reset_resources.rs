@@ -56,12 +56,26 @@ impl Usage {
         }
     }
 
-    /// A thread that has ended can still be listed for a moment.
-    fn with_threads(threads: usize) -> Self {
+    /// Of a VM that runs, measured after each of several resets. A thread that has ended, and
+    /// what it uses, can still be counted for a moment, but not each time.
+    fn steady(resets: impl IntoIterator<Item = usize>, reset: impl FnMut(usize)) -> Self {
+        let measured = resets.into_iter().map(reset).map(|()| Self::now());
+        let least = measured.reduce(|a, b| Self {
+            descriptors: a.descriptors.min(b.descriptors),
+            threads: a.threads.min(b.threads),
+            // These have no fixed value.
+            ..b
+        });
+        least.unwrap()
+    }
+
+    /// Waits until what has ended is not counted any more.
+    fn when_settled(before: Self) -> Self {
         let start = Instant::now();
         loop {
             let now = Self::now();
-            if now.threads == threads || start.elapsed() > TIMEOUT {
+            let settled = (now.descriptors, now.threads) == (before.descriptors, before.threads);
+            if settled || start.elapsed() > TIMEOUT {
                 return now;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -116,10 +130,10 @@ fn resets_do_not_use_more_and_more_resources() {
         guest.wait_for_start();
     };
     // The allocator and the stacks need some time to reach their size.
-    (1..20).for_each(&mut reset);
-    let before = Usage::now();
+    (1..10).for_each(&mut reset);
+    let before = Usage::steady(10..20, &mut reset);
     (20..20 + RESETS).for_each(&mut reset);
-    let after = Usage::with_threads(before.threads);
+    let after = Usage::when_settled(before);
     // 1 MiB that is left over each time would be 200 MiB.
     after.check(before, 8 << 10);
     guest.handle.end();

@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::ffi::{CStr, c_void};
 use std::mem::transmute;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -42,11 +43,17 @@ fn refused() -> MutexGuard<'static, Option<Vec<libc::pthread_t>>> {
     REFUSED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// While this is true, all signals are refused.
+static REFUSE_ALL: AtomicBool = AtomicBool::new(false);
+
 /// # Safety
 ///
 /// As for the function of the C library.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pthread_kill(thread: libc::pthread_t, signal: libc::c_int) -> libc::c_int {
+    if REFUSE_ALL.load(Ordering::SeqCst) {
+        return libc::EAGAIN;
+    }
     if let Some(threads) = &mut *refused()
         && !threads.contains(&thread)
     {
@@ -114,6 +121,7 @@ impl Failures {
 
 impl Drop for Failures {
     fn drop(&mut self) {
+        REFUSE_ALL.store(false, Ordering::SeqCst);
         *refused() = None;
     }
 }
@@ -242,6 +250,59 @@ fn a_machine_resets_and_ends_although_signals_failed() {
     guest.handle.end();
     assert_eq!(guest.join().1.unwrap(), End::Requested);
     assert!(failures.take() > 0);
+}
+
+/// No signal arrives until the machine has given up. Nothing but another one can end the vCPU
+/// then, because its guest causes no exits.
+#[test]
+fn a_vcpu_that_did_not_end_is_asked_again() {
+    let _failures = Failures::begin();
+    let create = || {
+        Remote::create_with(1, remote::nothing(), |config| {
+            config.kernel = boot::bzimage(&[0xeb, 0xfe]); // jmp to itself
+        })
+    };
+    REFUSE_ALL.store(true, Ordering::SeqCst);
+    let run_and_end = |created, settle| {
+        let guest = Remote::start(created);
+        while !matches!(
+            guest.events.recv_timeout(TIMEOUT),
+            Ok((Event::Started(_), _))
+        ) {}
+        // A request during `KVM_RUN` needs the signal.
+        std::thread::sleep(settle);
+        assert!(guest.handle.end());
+        guest
+    };
+    let guests = [0, 1].map(|_| run_and_end(create(), SETTLE));
+    let [first, second] = guests.map(|mut guest| {
+        let mut settle = SETTLE;
+        loop {
+            let (machine, result, parts) = guest.join();
+            match result {
+                Err(error) => {
+                    assert!(matches!(error, MachineError::NotEnded(_)), "{error}");
+                    return (machine, parts);
+                }
+                // On a busy host, the vCPU can see the request before `KVM_RUN`.
+                Ok(end) => assert_eq!(end, End::Requested),
+            }
+            settle *= 2;
+            assert!(settle < TIMEOUT, "the vCPU always ends");
+            guest = run_and_end((machine, parts), settle);
+        }
+    });
+    REFUSE_ALL.store(false, Ordering::SeqCst);
+    let (mut machine, _) = first;
+    machine.wait_until_unused(TIMEOUT / 2).unwrap();
+    // The next attempt to run does the same.
+    let guest = Remote::start(second);
+    while !matches!(
+        guest.events.recv_timeout(TIMEOUT),
+        Ok((Event::Started(_), _))
+    ) {}
+    guest.handle.end();
+    assert_eq!(guest.join().1.unwrap(), End::Requested);
 }
 
 /// The same for a machine, which can be started again.

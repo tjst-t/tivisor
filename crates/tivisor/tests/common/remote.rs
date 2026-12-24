@@ -132,6 +132,8 @@ pub enum Answer {
 
 /// The part that is not in the VM.
 pub struct Link {
+    /// The longest wait for a start until now.
+    longest_start: Mutex<Duration>,
     request: Mutex<Option<Request>>,
     answers: Mutex<mpsc::Sender<Answer>>,
 }
@@ -221,6 +223,7 @@ impl Remote {
     ) -> (Machine, Parts) {
         let (sender, answers) = mpsc::channel();
         let link = Arc::new(Link {
+            longest_start: Mutex::default(),
             request: Mutex::new(None),
             answers: Mutex::new(sender),
         });
@@ -278,19 +281,26 @@ impl Remote {
 
     /// Waits until the guest runs its first instructions. Returns when that was.
     pub fn wait_for_start(&mut self) -> Instant {
+        let start = Instant::now();
         match self.answers.recv_timeout(TIMEOUT) {
-            Ok(Answer::Started(time)) => time,
+            Ok(Answer::Started(time)) => {
+                let mut longest = self.link.longest_start.lock().unwrap();
+                *longest = start.elapsed().max(*longest);
+                time
+            }
             other => panic!("the guest did not start: {other:?}"),
         }
     }
 
-    /// Whether the guest starts within this time.
-    pub fn starts_within(&mut self, time: Duration) -> bool {
-        match self.answers.recv_timeout(time) {
-            Ok(Answer::Started(_)) => true,
-            Ok(other) => panic!("{other:?}"),
-            Err(_) => false,
-        }
+    /// Fails if the guest starts although it must not. This takes longer than the starts of
+    /// this machine until now, so that it also finds errors on a busy host. It is still much
+    /// shorter than the 30 seconds after which a reset fails, also if a test does it twice.
+    #[track_caller]
+    pub fn assert_no_start(&mut self) {
+        let longest = *self.link.longest_start.lock().unwrap();
+        let time = (longest * 3).clamp(Duration::from_millis(200), Duration::from_secs(4));
+        let answer = self.answers.recv_timeout(time);
+        assert_eq!(answer, Err(mpsc::RecvTimeoutError::Timeout));
     }
 
     fn send(&self, request: Request) {

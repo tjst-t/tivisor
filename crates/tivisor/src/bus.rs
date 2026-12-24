@@ -4,14 +4,21 @@
 //! Accesses use an immutable table. A change builds a new table, publishes it, and
 //! waits until nothing uses the old one. Only [`BusEditor`] can do that, and it
 //! belongs to the control thread ([`crate::control`]).
+//!
+//! A device that blocks a vCPU also blocks this wait. It ends without a result when the
+//! vCPUs were asked to end and had enough time for it.
 
 use std::convert::Infallible;
 use std::fmt;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, PoisonError, RwLock, mpsc};
+use std::time::Instant;
 
 use crate::address_map::AddressMap;
+use crate::ending::Ending;
 use crate::pci_layout::PciLayout;
 use crate::range_map::{AddressRange, RangeError, RangeMap};
+use crate::stop::REPEAT;
 
 /// A change of the VM that a device asks for but must not make itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +93,10 @@ pub trait Bus {
 /// completely inside the range. Otherwise the rules of [`Bus`] apply.
 ///
 /// Several vCPUs can call a device at the same time. Methods must return soon and
-/// must not wait for the control thread, because changes wait for them.
+/// must not wait for the control thread, because changes wait for them. While a method
+/// blocks, no device can move, and the VM ends only after a time limit. If it also holds a
+/// lock that another method of the same device needs, the control thread can wait for that
+/// lock without any limit.
 pub trait Device: Send + Sync {
     /// Reads `data.len()` bytes.
     #[must_use = "the device needs this change"]
@@ -103,6 +113,18 @@ pub enum BusError {
     Range(RangeError),
     /// The address map does not intend the range for this use.
     NotForDevices(AddressRange),
+    /// The VM ends, but an access from before the change has not ended in time.
+    StillInUse,
+}
+
+/// The VM ends, but an access that uses an old table has not ended in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StillInUse;
+
+impl From<StillInUse> for BusError {
+    fn from(_: StillInUse) -> Self {
+        Self::StillInUse
+    }
 }
 
 impl From<RangeError> for BusError {
@@ -116,6 +138,7 @@ impl fmt::Display for BusError {
         match self {
             Self::Range(e) => write!(f, "cannot place a device: {e}"),
             Self::NotForDevices(range) => write!(f, "{range} is not reserved for devices"),
+            Self::StillInUse => write!(f, "an access to a device has not ended in time"),
         }
     }
 }
@@ -153,6 +176,7 @@ impl DeviceBus {
             map,
             current: Arc::clone(&current),
             unused,
+            ending: Arc::new(Ending::new()),
             pci: None,
         };
         (Self(current), editor)
@@ -204,14 +228,20 @@ impl Bus for DeviceBus {
 
 /// Changes the table of a [`DeviceBus`].
 ///
-/// Every change is checked first and has no effect if it fails. When a method
+/// Every change is checked first and has no effect if that fails. When a method
 /// returns, no access that used the previous table is still running, so the caller
 /// can reuse the old range. Never call it from a [`Device`]: it would wait for itself.
+///
+/// The exception is `StillInUse`, which is only possible while the VM ends. The change is
+/// then visible to new accesses, but an older one still uses the previous table, which
+/// keeps its devices alive. The caller must not change anything any more.
 pub struct BusEditor {
     map: AddressMap,
     current: Current,
     /// Disconnected once the current table is dropped.
     unused: mpsc::Receiver<Infallible>,
+    /// Limits how long a change waits.
+    pub(crate) ending: Arc<Ending>,
     /// The PCI functions, whose BARs come and go.
     pub(crate) pci: Option<PciLayout>,
 }
@@ -268,12 +298,15 @@ impl BusEditor {
             };
             table.insert(range, device)?;
         }
-        self.publish(ports, mmio);
+        self.publish(ports, mmio)?;
         Ok(())
     }
 
     /// Removes the devices at these ranges.
-    pub(crate) fn remove(&mut self, ranges: impl IntoIterator<Item = (Space, AddressRange)>) {
+    pub(crate) fn remove(
+        &mut self,
+        ranges: impl IntoIterator<Item = (Space, AddressRange)>,
+    ) -> Result<(), StillInUse> {
         let [mut mmio, mut ports] = self.copy();
         for (space, range) in ranges {
             let table = match space {
@@ -282,7 +315,7 @@ impl BusEditor {
             };
             table.remove(range.start());
         }
-        self.publish(ports, mmio);
+        self.publish(ports, mmio)
     }
 
     /// Copies of the tables for memory and for ports.
@@ -291,8 +324,9 @@ impl BusEditor {
         [table.mmio.clone(), table.ports.clone()]
     }
 
-    /// Replaces the table and waits until the old one is not used any more.
-    fn publish(&mut self, ports: DeviceMap, mmio: DeviceMap) {
+    /// Replaces the table and waits until the old one is not used any more. After an error
+    /// it still is.
+    fn publish(&mut self, ports: DeviceMap, mmio: DeviceMap) -> Result<(), StillInUse> {
         let (in_use, unused) = mpsc::channel();
         let new = Arc::new(Table {
             ports,
@@ -304,8 +338,20 @@ impl BusEditor {
             std::mem::replace(&mut *current, new)
         };
         drop(old);
-        // Nothing is ever sent, so this returns when the last user drops the table.
-        let Err(mpsc::RecvError) = std::mem::replace(&mut self.unused, unused).recv();
+        let old = std::mem::replace(&mut self.unused, unused);
+        loop {
+            // Nothing tells this thread when the end begins, so it looks from time to time.
+            let next = self.ending.next_time();
+            let wait = next.map_or(REPEAT, |t| t.saturating_duration_since(Instant::now()));
+            // Nothing is ever sent. The last user of the table disconnects the channel.
+            match old.recv_timeout(wait) {
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if self.ending.repeat(Instant::now()) {
+                return Err(StillInUse);
+            }
+        }
     }
 }
 
@@ -428,7 +474,7 @@ mod tests {
                 let device = (Space::Memory, range, Arc::new(Offset) as _);
                 editor.insert([device]).unwrap();
             },
-            |editor, range| editor.remove([(Space::Memory, range)]),
+            |editor, range| editor.remove([(Space::Memory, range)]).unwrap(),
         ];
         for change in changes {
             let reader = bus.clone();
@@ -446,12 +492,44 @@ mod tests {
         }
     }
 
+    /// The old table must not be freed while something uses it, also if nobody waits any more.
+    #[test]
+    fn a_change_gives_up_when_the_vm_ends() {
+        let (bus, mut editor) = bus();
+        editor.ending.set_timeout_for_test(Duration::ZERO);
+        let device = Arc::new(Offset);
+        let range = AddressRange::new(TPM, 0x1000).unwrap();
+        editor
+            .add_mmio(TPM, 0x1000, Arc::clone(&device) as _)
+            .unwrap();
+        editor.ending.begin(|| {});
+        let access = bus.table();
+        assert_eq!(editor.remove([(Space::Memory, range)]), Err(StillInUse));
+        assert_eq!(mmio(&bus, TPM), [0xff; 2]);
+        assert_eq!(Arc::strong_count(&device), 2);
+        let (_, offset) = find(&access.mmio, TPM + 1, 1).unwrap();
+        assert_eq!(offset, 1);
+        drop(access);
+        assert_eq!(Arc::strong_count(&device), 1);
+
+        // Without such an access, the end does not matter.
+        let (bus, mut editor) = super::tests::bus();
+        editor.ending.set_timeout_for_test(Duration::ZERO);
+        editor.ending.begin(|| {});
+        editor.add_mmio(TPM, 0x1000, device).unwrap();
+        assert_eq!(mmio(&bus, TPM + 1), [1; 2]);
+        let access = bus.table();
+        let error = editor.add_mmio(TPM + 0x1000, 0x1000, Arc::new(Offset));
+        assert_eq!(error, Err(BusError::StillInUse));
+        drop(access);
+    }
+
     #[test]
     fn a_range_can_be_used_again() {
         let (bus, mut editor) = bus();
         editor.add_mmio(TPM, 0x1000, Arc::new(Offset)).unwrap();
         let old = AddressRange::new(TPM, 0x1000).unwrap();
-        editor.remove([(Space::Memory, old)]);
+        editor.remove([(Space::Memory, old)]).unwrap();
         assert_eq!(mmio(&bus, TPM), [0xff; 2]);
         editor
             .add_mmio(TPM + 0x800, 0x1000, Arc::new(Offset))

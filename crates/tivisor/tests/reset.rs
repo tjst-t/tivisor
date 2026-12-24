@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tivisor::bus::{BusEditor, ConfigChange, Device};
-use tivisor::config_space::{ConfigSpace, Decoding, Identity};
+use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::control::{Event, ResetReason, VcpuThread};
 use tivisor::host::Host;
 use tivisor::linux::BootError;
@@ -530,21 +530,25 @@ fn a_failed_reset_can_be_tried_again() {
     let mut guest = Remote::start(Remote::create(2, 0, extra));
     guest.wait_for_start();
     set_cmos(&mut guest, 0x40, 0x42);
-    guest.last_out8(KEYBOARD, 0xfe);
     let handle = guest.handle.clone();
+    handle.press_power_button().unwrap();
+    guest.last_out8(KEYBOARD, 0xfe);
     let (machine, result, parts) = guest.join();
     let error = result.unwrap_err();
     assert_eq!(error.to_string(), "cannot add a device: not now");
     assert!(!handle.reset());
+    let not_running = Err(PowerButtonError::NotRunning);
+    assert_eq!(handle.press_power_button(), not_running);
 
     let mut guest = Remote::start((machine, parts));
     guest.wait_for_start();
+    assert_eq!(guest.in32(0x600) & 1 << 8, 0, "the button is not pressed");
     assert_eq!(cmos(&mut guest, 0x40), 0x42);
     assert_eq!(guest.handle.reset_statistics().count, 1);
     power_off(guest);
 }
 
-/// How long to watch something that must not happen.
+/// How long the control thread may take to continue. Being too short does no harm.
 const WATCH: Duration = Duration::from_millis(200);
 /// Reading this port blocks the vCPU, see [`Gate`].
 const GATE: u16 = 0x300;
@@ -609,7 +613,7 @@ fn there_is_no_second_vm_while_the_first_is_in_use() {
     set_cmos(&mut guest, 0x40, 0x42);
     // It is dropped late.
     guest.last_out8(KEYBOARD, 0xfe);
-    assert!(!guest.starts_within(WATCH));
+    guest.assert_no_start();
     assert!(line.lock().unwrap().take().is_some());
     guest.wait_for_start();
 
@@ -622,7 +626,7 @@ fn there_is_no_second_vm_while_the_first_is_in_use() {
     );
     // The same is true for the next attempt, which can be ended.
     let mut guest = Remote::start((machine, parts));
-    assert!(!guest.starts_within(WATCH));
+    guest.assert_no_start();
     end_soon(&guest);
     let (machine, result, parts) = guest.join();
     assert_eq!(result.unwrap(), End::Requested);
@@ -663,7 +667,7 @@ fn a_blocked_vcpu_does_not_block_the_machine() {
                 );
                 // There is no other VM as long as the thread exists.
                 let mut guest = Remote::start((machine, parts));
-                assert!(!guest.starts_within(WATCH));
+                guest.assert_no_start();
                 leave.send(Leave::Continue).unwrap();
                 guest.wait_for_start();
                 power_off(guest);
@@ -672,7 +676,142 @@ fn a_blocked_vcpu_does_not_block_the_machine() {
     });
 }
 
-/// A PCI function that does something when its bus master bit is turned off.
+/// mov dx, 0x300; in eax, dx; mov dx, 0xcfc; out dx, eax; hlt
+const WRITE_VALUE: &[u8] = &[
+    0xba, 0x00, 0x03, 0x66, 0xed, 0xba, 0xfc, 0x0c, 0x66, 0xef, 0xf4,
+];
+
+/// While a device blocks one vCPU, another one turns off a BAR. The control thread then waits
+/// for the access of the first one, but not longer than the vCPUs may take to end.
+#[test]
+fn a_blocked_vcpu_does_not_block_the_machine_while_a_bar_is_moved() {
+    const BLOCKING: u16 = 0x310;
+    let end = |guest: &Remote| assert!(guest.handle.end());
+    let reset = |guest: &Remote| assert!(guest.handle.reset());
+    std::thread::scope(|scope| {
+        for act in [end as fn(&Remote), reset] {
+            scope.spawn(move || {
+                let (gate, entered, leave) = Gate::new();
+                let (value, values) = channel();
+                let values = Arc::new(Values(Mutex::new(values)));
+                let (sender, stopped) = channel();
+                let sender = Arc::new(Mutex::new(sender));
+                let extra = Box::new(move |_: &_, root: &mut PciRoot, editor: &mut BusEditor| {
+                    editor.add_ports(BLOCKING, 1, Arc::clone(&gate) as _)?;
+                    editor.add_ports(GATE, 4, Arc::clone(&values) as _)?;
+                    let sender = Arc::clone(&sender);
+                    OnStop::add(root, move |_, io| {
+                        io.complete();
+                        // The test may have ended.
+                        let _ = sender.lock().unwrap().send(());
+                    })
+                });
+                let mut guest = Remote::start(Remote::create(2, 0, extra));
+                guest.wait_for_start();
+                set_pci_config(&mut guest, 5, 0x10, 0xd000_0000);
+                // Memory and bus master.
+                set_pci_config(&mut guest, 5, 0x04, 0b110);
+                // Writes to the same register. While it waits for the value, no BAR can move.
+                start_others(&mut guest, WRITE_VALUE);
+                guest.last_in8(BLOCKING);
+                entered.recv_timeout(TIMEOUT).unwrap();
+                value.send(0).unwrap();
+                // The control thread removes the BAR next.
+                stopped.recv_timeout(TIMEOUT).unwrap();
+                std::thread::sleep(WATCH);
+                act(&guest);
+                let (machine, result, parts) = guest.join();
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "cannot end the VM: vCPUs [0] did not answer in time"
+                );
+                let mut guest = Remote::start((machine, parts));
+                guest.assert_no_start();
+                leave.send(Leave::Continue).unwrap();
+                guest.wait_for_start();
+                power_off(guest);
+            });
+        }
+    });
+}
+
+/// One vCPU cannot end. What another one did is reported anyway, if it is an error, and there
+/// is no reset and no power off.
+#[test]
+fn a_blocked_vcpu_does_not_hide_other_problems() {
+    const BLOCKING: u16 = 0x310;
+    const PRESSED: u32 = 1 << 8;
+    // Each begins with this: mov dx, 0x300; in al, dx.
+    const RESET: &[u8] = &[
+        0xba, 0x00, 0x03, 0xec, 0xba, 0xf9, 0x0c, 0xb0, 0x06, 0xee, 0xf4,
+    ];
+    const POWER_OFF: &[u8] = &[
+        0xba, 0x00, 0x03, 0xec, 0xba, 0x05, 0x06, 0xb0, 0x20, 0xee, 0xf4,
+    ];
+    const TRIPLE_FAULT: &[u8] = &[
+        0xba, 0x00, 0x03, 0xec, 0x0f, 0x01, 0x1e, 0x00, 0x90, 0xcc, 0xf4,
+    ];
+    std::thread::scope(|scope| {
+        for (code, then, problem) in [
+            (RESET, Leave::Continue, ""),
+            (POWER_OFF, Leave::Continue, ""),
+            (
+                TRIPLE_FAULT,
+                Leave::Continue,
+                "\nvCPU 1 stopped: triple fault\n",
+            ),
+            (RESET, Leave::Panic, "\nthe thread of vCPU 1 panicked"),
+        ] {
+            scope.spawn(move || {
+                let (gate, entered, leave) = Gate::new();
+                let (other_gate, other_entered, other_leave) = Gate::new();
+                let extra = Box::new(move |_: &_, _: &mut _, editor: &mut BusEditor| {
+                    editor.add_ports(BLOCKING, 1, Arc::clone(&gate) as _)?;
+                    editor.add_ports(GATE, 1, Arc::clone(&other_gate) as _)?;
+                    Ok(())
+                });
+                let mut guest = Remote::start(Remote::create(2, 0, extra));
+                guest.wait_for_start();
+                start_others(&mut guest, code);
+                other_entered.recv_timeout(TIMEOUT).unwrap();
+                guest.last_in8(BLOCKING);
+                entered.recv_timeout(TIMEOUT).unwrap();
+                other_leave.send(then).unwrap();
+                let handle = guest.handle.clone();
+                let (machine, result, parts) = guest.join();
+                let error = result.unwrap_err();
+                assert!(matches!(error, MachineError::NotEnded(_)), "{error}");
+                let expected =
+                    format!("cannot end the VM: vCPUs [0] did not answer in time{problem}");
+                assert!(error.to_string().starts_with(&expected), "{error}");
+                assert_eq!(
+                    error.to_string().contains("rsp"),
+                    problem.contains("triple fault"),
+                    "{error}"
+                );
+                assert_eq!(handle.reset_statistics().count, 0);
+                let not_running = Err(PowerButtonError::NotRunning);
+                assert_eq!(handle.press_power_button(), not_running);
+
+                let mut guest = Remote::start((machine, parts));
+                guest.assert_no_start();
+                // The next VM must not know about this.
+                let start = Instant::now();
+                while handle.press_power_button() == not_running {
+                    assert!(start.elapsed() < TIMEOUT);
+                    std::thread::yield_now();
+                }
+                assert_eq!(handle.press_power_button(), Err(PowerButtonError::Starting));
+                leave.send(Leave::Continue).unwrap();
+                guest.wait_for_start();
+                assert_eq!(guest.in32(0x600) & PRESSED, 0);
+                power_off(guest);
+            });
+        }
+    });
+}
+
+/// A PCI function with a BAR that does something when its bus master bit is turned off.
 struct OnStop<F> {
     space: Mutex<ConfigSpace>,
     stop: F,
@@ -690,9 +829,11 @@ impl<F: Fn(&mut SlowOperations, IoCompletion) + Send + Sync + 'static> OnStop<F>
     }
 
     fn add_with(root: &mut PciRoot, stop: F, starts: Arc<AtomicU32>) -> Result<(), DeviceError> {
-        let space = Mutex::new(ConfigSpace::new(&Identity::default()));
+        let mut space = ConfigSpace::new(&Identity::default());
+        let kind = BarKind::Memory32;
+        space.add_bar(0, Bar { kind, size: 0x1000 });
         let function = Self {
-            space,
+            space: Mutex::new(space),
             stop,
             starts,
         };
@@ -751,9 +892,9 @@ fn the_next_vm_waits_for_the_io_of_the_last_one() {
         stop_bus_master(&mut guest);
         let io = in_flight.recv_timeout(TIMEOUT).unwrap();
         assert!(guest.handle.reset());
-        assert!(!guest.starts_within(WATCH));
+        guest.assert_no_start();
         io.complete();
-        assert!(!guest.starts_within(WATCH));
+        guest.assert_no_start();
         in_flight.recv_timeout(TIMEOUT).unwrap().complete();
         guest.wait_for_start();
     }
@@ -762,13 +903,13 @@ fn the_next_vm_waits_for_the_io_of_the_last_one() {
     stop_bus_master(&mut guest);
     let io = in_flight.recv_timeout(TIMEOUT).unwrap();
     assert!(guest.handle.reset());
-    assert!(!guest.starts_within(WATCH));
+    guest.assert_no_start();
     assert!(guest.handle.end());
     let (machine, result, parts) = guest.join();
     assert_eq!(result.unwrap(), End::Requested);
     // But turning the power on again does not avoid the wait.
     let mut guest = Remote::start((machine, parts));
-    assert!(!guest.starts_within(WATCH));
+    guest.assert_no_start();
     io.complete();
     in_flight.recv_timeout(TIMEOUT).unwrap().complete();
     guest.wait_for_start();
@@ -796,10 +937,6 @@ impl Device for Values {
 /// both stops when the VM is reset.
 #[test]
 fn the_next_vm_waits_for_the_io_of_every_stop() {
-    // mov dx, 0x300; in eax, dx; mov dx, 0xcfc; out dx, eax; hlt
-    const WRITE_VALUE: &[u8] = &[
-        0xba, 0x00, 0x03, 0x66, 0xed, 0xba, 0xfc, 0x0c, 0x66, 0xef, 0xf4,
-    ];
     const BUS_MASTER: u32 = 1 << 2;
     let (value, values) = channel();
     let values = Arc::new(Values(Mutex::new(values)));
@@ -834,7 +971,7 @@ fn the_next_vm_waits_for_the_io_of_every_stop() {
             io.reverse();
         }
         for io in io {
-            assert!(!guest.starts_within(WATCH));
+            guest.assert_no_start();
             io.complete();
         }
         guest.wait_for_start();
@@ -893,13 +1030,13 @@ fn the_operator_can_end_the_wait_for_the_limit() {
     stopped.recv_timeout(TIMEOUT).unwrap();
     leave.send(Leave::Continue).unwrap();
     assert_eq!(guest.event().0, Event::Reset(ResetReason::Guest));
-    assert!(!guest.starts_within(WATCH));
+    guest.assert_no_start();
     assert!(guest.handle.reset());
     guest.wait_for_start();
 
     guest.last_out8(KEYBOARD, 0xfe);
     assert_eq!(guest.event().0, Event::Reset(ResetReason::Guest));
-    assert!(!guest.starts_within(WATCH));
+    guest.assert_no_start();
     let handle = guest.handle.clone();
     assert!(handle.end());
     assert_eq!(guest.join().1.unwrap(), End::Requested);
@@ -954,6 +1091,34 @@ fn an_event_tells_the_threads_of_each_vm() {
         assert!(guest.handle.reset());
     }
     guest.handle.end();
+    assert_eq!(guest.join().1.unwrap(), End::Requested);
+}
+
+/// The operator may need some time to pin the threads.
+#[test]
+fn the_guest_starts_after_the_event_was_handled() {
+    let (sender, is_started) = channel();
+    let (finish, wait) = channel::<()>();
+    let (machine, parts) = Remote::create_with(2, nothing(), |config| {
+        config.on_event = Box::new(move |event| {
+            if let Event::Started(_) = event {
+                sender.send(()).unwrap();
+                // Without a sender, the test has ended.
+                let _ = wait.recv();
+            }
+        });
+    });
+    let mut guest = Remote::start((machine, parts));
+    for _ in 0..3 {
+        is_started.recv_timeout(TIMEOUT).unwrap();
+        guest.assert_no_start();
+        finish.send(()).unwrap();
+        guest.wait_for_start();
+        assert!(guest.handle.reset());
+    }
+    is_started.recv_timeout(TIMEOUT).unwrap();
+    assert!(guest.handle.end());
+    finish.send(()).unwrap();
     assert_eq!(guest.join().1.unwrap(), End::Requested);
 }
 

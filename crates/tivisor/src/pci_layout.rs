@@ -6,18 +6,27 @@ use std::sync::{Arc, Weak};
 
 use crate::address_map::PCI_CONFIG;
 use crate::bars::{BarId, Placement, Wanted, place};
-use crate::bus::{BusEditor, ConfigChange, Device, Space};
+use crate::bus::{BusEditor, BusError, ConfigChange, Device, Space, StillInUse};
 use crate::config_space::Decoding;
 use crate::host_work::{HostWork, ReportedFailures, SlowOperations, Wake};
 use crate::pci::{Mmconfig, PciFunction, PciRoot, SLOTS};
 use crate::range_map::AddressRange;
 
-/// The host could not remove what belongs to a BAR, so it is unknown what the guest
-/// reaches at the old address. The VM cannot continue (S-E5).
+/// Why an update was not completed. The VM cannot continue.
 #[derive(Debug)]
-pub(crate) struct NotDetached {
-    pub(crate) bar: BarId,
-    pub(crate) error: io::Error,
+pub(crate) enum UpdateError {
+    /// The host could not remove what belongs to a BAR, so it is unknown what the guest
+    /// reaches at the old address (S-E5).
+    NotDetached { bar: BarId, error: io::Error },
+    /// The VM ends, but an access to a device has not ended in time. Nothing was placed
+    /// where it could still reach an old device.
+    StillInUse,
+}
+
+impl From<StillInUse> for UpdateError {
+    fn from(_: StillInUse) -> Self {
+        Self::StillInUse
+    }
 }
 
 /// The PCI functions of a VM and what the guest can reach of them now.
@@ -56,7 +65,7 @@ impl PciLayout {
         &mut self,
         editor: &mut BusEditor,
         work: &mut HostWork,
-    ) -> Result<(), NotDetached> {
+    ) -> Result<(), UpdateError> {
         let root = Arc::clone(&self.root);
         let functions: Vec<_> = root
             .functions()
@@ -142,7 +151,7 @@ impl PciLayout {
         functions: &[Function],
         editor: &mut BusEditor,
         operations: &mut SlowOperations,
-    ) -> Result<(), NotDetached> {
+    ) -> Result<(), UpdateError> {
         let find = |id: BarId| {
             let mut functions = functions.iter();
             let found = functions.find(|(slot, ..)| *slot == id.slot);
@@ -163,7 +172,7 @@ impl PciLayout {
             let gone = self.placement.visible_only_here(&next);
             for &(id, _, range) in &gone {
                 let result = find(id).detach_bar(id.bar, range, operations);
-                result.map_err(|error| NotDetached { bar: id, error })?;
+                result.map_err(|error| UpdateError::NotDetached { bar: id, error })?;
             }
             let mut ranges: Vec<_> = gone.iter().map(|&(_, space, r)| (space, r)).collect();
             if self.mmconfig && !mmconfig {
@@ -172,7 +181,7 @@ impl PciLayout {
             if !ranges.is_empty() {
                 // This waits for accesses that still use the old places. Only then can
                 // the addresses be used for something else.
-                editor.remove(ranges);
+                editor.remove(ranges)?;
             }
 
             let mut refused = false;
@@ -200,9 +209,11 @@ impl PciLayout {
                 devices.push((Space::Memory, PCI_CONFIG, device as _));
             }
             if !devices.is_empty() {
-                editor
-                    .insert(devices)
-                    .expect("visible BARs do not overlap, and nothing else is in the windows");
+                match editor.insert(devices) {
+                    Err(BusError::StillInUse) => return Err(UpdateError::StillInUse),
+                    result => result
+                        .expect("visible BARs do not overlap, and nothing else is in the windows"),
+                }
             }
             self.placement = next;
             self.mmconfig = mmconfig;
@@ -442,7 +453,7 @@ mod tests {
             }
         }
 
-        fn update(&mut self) -> Result<HostWork, NotDetached> {
+        fn update(&mut self) -> Result<HostWork, UpdateError> {
             let mut layout = self.editor.pci.take().unwrap();
             let mut work = HostWork::without_control();
             let result = layout.update(&mut self.editor, &mut work);
@@ -662,9 +673,11 @@ mod tests {
         machine.set(1, MEMORY, LOW);
         machine.host.lock().unwrap().refuse_detach = true;
         let _ = machine.functions[0].config_write(0x04, &[0]);
-        let error = machine.update().unwrap_err();
-        assert_eq!((error.bar.slot, error.bar.bar), (1, 0));
-        assert_eq!(error.error.raw_os_error(), Some(libc::EIO));
+        let Err(UpdateError::NotDetached { bar, error }) = machine.update() else {
+            panic!("the BAR was removed");
+        };
+        assert_eq!((bar.slot, bar.bar), (1, 0));
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
     }
 
     #[test]

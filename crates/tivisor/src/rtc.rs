@@ -180,6 +180,11 @@ impl Battery {
             memory: [0; 128],
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&mut self, index: u8, value: u8) {
+        self.memory[usize::from(index)] = value;
+    }
 }
 
 /// The state of the device. `now` is always the time of the host, in nanoseconds since

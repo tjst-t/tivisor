@@ -18,6 +18,7 @@ pub mod config_space;
 pub mod control;
 mod cpuid;
 mod dirty;
+mod ending;
 pub mod host;
 mod host_work;
 pub mod interrupts;

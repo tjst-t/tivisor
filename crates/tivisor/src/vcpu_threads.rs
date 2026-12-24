@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -270,6 +270,24 @@ pub struct Ended {
     pub failures: Vec<Failure>,
 }
 
+/// Not all threads have ended in time. Those that are left still use the VM.
+#[derive(Debug)]
+pub struct NotEnded {
+    /// The IDs of the vCPUs whose threads are left, for example because a device blocks them.
+    pub vcpus: Vec<u32>,
+    /// Why others have ended, as in [`Ended::failures`].
+    pub failures: Vec<Failure>,
+}
+
+impl fmt::Display for NotEnded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        ThreadsError::NoAnswer(self.vcpus.clone()).fmt(f)?;
+        self.failures.iter().try_for_each(|e| write!(f, "\n{e}"))
+    }
+}
+
+impl std::error::Error for NotEnded {}
+
 /// The threads that run the vCPUs of a VM.
 ///
 /// If one vCPU ends, all of them do. The threads then drop their [`ControlHandle`]s. If
@@ -389,17 +407,24 @@ impl VcpuThreads {
 
     /// Ends all threads, whatever the vCPUs are doing.
     ///
-    /// After [`ThreadsError::NoAnswer`], threads are left that use the VM. The process
-    /// should end soon.
-    pub fn end(mut self, timeout: Duration) -> Result<Ended, ThreadsError> {
+    /// After an error, the threads that are left were asked to end, but nobody repeats that.
+    /// The process should end soon.
+    pub fn end(mut self, timeout: Duration) -> Result<Ended, NotEnded> {
         self.shared.set_goal(Goal::End);
-        self.shared.wait_for(Phase::Ended, timeout)?;
+        // The phases tell the result too, and a thread can end just after the deadline.
+        let _ = self.shared.wait_for(Phase::Ended, timeout);
+        let phases = self.shared.lock().phases.clone();
+        let mut left = Vec::new();
         let mut ended = Ended {
             vcpus: Vec::with_capacity(self.threads.len()),
             failures: Vec::new(),
         };
         let threads = std::mem::take(&mut self.threads);
-        for (&id, thread) in self.shared.ids.iter().zip(threads) {
+        for ((&id, phase), thread) in self.shared.ids.iter().zip(phases).zip(threads) {
+            if phase != Phase::Ended {
+                left.push(id);
+                continue;
+            }
             match thread.join() {
                 Ok((vcpu, result)) => {
                     ended.vcpus.push(vcpu);
@@ -407,6 +432,12 @@ impl VcpuThreads {
                 }
                 Err(_) => ended.failures.push(Failure::Panicked(id)),
             }
+        }
+        if !left.is_empty() {
+            return Err(NotEnded {
+                vcpus: left,
+                failures: ended.failures,
+            });
         }
         Ok(ended)
     }
@@ -421,9 +452,37 @@ impl EndRequest {
         self.0.set_goal(Goal::End);
     }
 
+    /// To repeat the request later, beginning now.
+    pub(crate) fn repeated(&self) -> RepeatedEnd {
+        RepeatedEnd {
+            threads: Arc::downgrade(&self.0),
+            next: Instant::now(),
+        }
+    }
+
     /// Why the host refused to send a signal to one of the vCPUs, if that ever happened.
     pub(crate) fn signal_error(&self) -> Option<io::Error> {
         self.0.stops.iter().find_map(StopHandle::signal_error)
+    }
+}
+
+/// Repeats the request to end for the threads that are left after [`NotEnded`]. This keeps
+/// nothing alive.
+#[derive(Debug)]
+pub(crate) struct RepeatedEnd {
+    threads: Weak<Shared>,
+    next: Instant,
+}
+
+impl RepeatedEnd {
+    /// Asks them again, but not more often than all waits do.
+    pub(crate) fn repeat(&mut self, now: Instant) {
+        if now >= self.next {
+            self.next = now + REPEAT;
+            if let Some(threads) = self.threads.upgrade() {
+                threads.request_stops();
+            }
+        }
     }
 }
 

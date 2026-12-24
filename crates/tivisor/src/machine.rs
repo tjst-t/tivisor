@@ -15,8 +15,9 @@ use crate::address_map::{AddressMap, LayoutError};
 use crate::bars::BarsDoNotFit;
 use crate::bus::{BusEditor, BusError, DeviceBus};
 use crate::control::{
-    Control, ControlEnd, DelayStatistics, END_TIMEOUT, Event, Limits, ResetReason, VcpuThread,
+    Control, ControlEnd, DelayStatistics, Event, Limits, ResetReason, VcpuThread,
 };
+use crate::ending::END_TIMEOUT;
 use crate::host::Host;
 use crate::host_work::UnfinishedIo;
 use crate::linux::{self, BootError, LinuxBoot};
@@ -26,7 +27,7 @@ use crate::rtc::{Battery, Rtc};
 use crate::serial::{self, Serial};
 use crate::topology::Topology;
 use crate::vcpu::{ExitReason, Vcpu};
-use crate::vcpu_threads::{EndRequest, Failure, ThreadsError, VcpuThreads};
+use crate::vcpu_threads::{EndRequest, Failure, NotEnded, RepeatedEnd, VcpuThreads};
 use crate::vm::{RamAllocation, RamStatus, Vm, VmBuilder, VmError, VmWatch};
 
 /// How long the rest of a VM may take to disappear before the next one starts: I/O that is
@@ -100,8 +101,10 @@ pub enum MachineError {
     Failed(Vec<Failure>),
     /// The host kernel refused to remove a BAR. An event has told which one.
     BarNotRemoved,
-    /// The vCPUs did not end in time. Their threads still exist.
-    NotEnded(ThreadsError),
+    /// The vCPUs did not end in time. Some of their threads still exist. This is also the
+    /// error if others have failed, which it tells, and if the guest asked for a reset or
+    /// turned its power off.
+    NotEnded(NotEnded),
     /// I/O of the last VM did not finish in time. It could still write to the RAM or to a
     /// disk, so there must not be another VM (S-R1).
     IoNotFinished {
@@ -218,27 +221,45 @@ struct Built {
 
 /// A VM that has ended, but of which something can be left.
 struct Leaving {
+    /// If there is a `clock`, the battery in here is from before the VM.
     kept: Box<Kept>,
+    /// The clock of a VM that has run. A vCPU that did not end in time can still write to it.
+    clock: Option<Arc<Rtc>>,
     vm: VmWatch,
+    /// For the vCPUs that did not end in time.
+    vcpus: Option<RepeatedEnd>,
     io: Vec<UnfinishedIo>,
 }
 
 impl Leaving {
     /// Whether nothing can access the RAM, the disks or KVM for this VM any more.
     fn is_gone(&mut self) -> bool {
+        if let Some(vcpus) = &mut self.vcpus {
+            vcpus.repeat(Instant::now());
+        }
         self.io.retain(|io| !io.is_done());
         self.io.is_empty() && self.vm.is_gone()
     }
 
-    /// Why there is no next VM.
-    fn error(&mut self) -> MachineError {
+    /// What the next VM gets, when this one is gone.
+    fn into_kept(self) -> Box<Kept> {
+        let mut kept = self.kept;
+        if let Some(clock) = self.clock {
+            kept.battery = clock.battery_after_reset();
+        }
+        kept
+    }
+
+    /// Why there is no next VM. If `limited`, the event about it is sent at most once a
+    /// minute for each device.
+    fn error(&mut self, limited: bool) -> MachineError {
         let mut slots: Vec<_> = self.io.iter().map(|io| io.slot).collect();
         slots.sort_unstable();
         slots.dedup();
         if slots.is_empty() {
             return MachineError::StillInUse;
         }
-        self.kept.limits.report_unfinished_io(&slots);
+        self.kept.limits.report_unfinished_io(&slots, limited);
         MachineError::IoNotFinished { slots }
     }
 }
@@ -319,26 +340,27 @@ impl Shared {
     }
 
     /// Waits until `is_gone` returns true. Nothing tells when a reference is dropped, so
-    /// this looks from time to time.
+    /// this looks from time to time. It does so without the lock, because dropping the last
+    /// reference can take long.
     fn wait_until_gone(&self, mut is_gone: impl FnMut() -> bool, timeout: Duration) -> Wait {
         const LONGEST: Duration = Duration::from_millis(20);
         let deadline = Instant::now() + timeout;
         let mut interval = Duration::from_micros(100);
-        let mut state = self.lock();
         loop {
             // Before the other reasons, so that the last look is after the deadline.
             let left = deadline.saturating_duration_since(Instant::now());
             if is_gone() {
                 return Wait::Gone;
             }
+            let state = self.lock();
             if state.end {
                 return Wait::Ended;
             }
             if left.is_zero() {
                 return Wait::TimedOut;
             }
-            let result = self.changed.wait_timeout(state, left.min(interval));
-            state = result.unwrap_or_else(PoisonError::into_inner).0;
+            // A request that comes now wakes this up, because the lock is held until then.
+            let _ = self.changed.wait_timeout(state, left.min(interval));
             interval = (interval * 2).min(LONGEST);
         }
     }
@@ -400,7 +422,17 @@ impl fmt::Debug for MachineHandle {
 impl MachineHandle {
     /// Ends the VM without asking the guest, also during a reset and while its RAM is
     /// prepared. This does not wait.
-    /// [`Machine::run`] returns soon, or after 30 seconds if a device blocks a vCPU.
+    ///
+    /// [`Machine::run`] returns soon. If a device blocks a vCPU, or the vCPU does not end for
+    /// another reason, it returns [`MachineError::NotEnded`] after 30 seconds, or after up to
+    /// 60 if the guest asks for a reset or turns its power off, or another vCPU fails, in the
+    /// meantime. There is no limit if a device blocks the thread that calls [`Machine::run`],
+    /// for example with a lock that it holds while it blocks a vCPU
+    /// ([`Device`](crate::bus::Device)).
+    ///
+    /// Although this returned true, the result of [`Machine::run`] is not always
+    /// [`End::Requested`]: it is [`End::PoweredOff`] if the guest turned its power off at the
+    /// same time, and an error if something failed.
     ///
     /// Before the first call of [`Machine::run`], that call will return at once. After
     /// [`Machine::run`] has returned, this does nothing and returns false: the request would
@@ -553,7 +585,9 @@ impl Plan {
             Err(e) => {
                 let left = Leaving {
                     kept,
+                    clock: None,
                     vm: vm.watch(),
+                    vcpus: None,
                     io: Vec::new(),
                 };
                 Err((e, Stage::Leaving(Box::new(left))))
@@ -607,6 +641,8 @@ fn reset_reason(control: ControlEnd, triple_fault: bool, operator: bool) -> Rese
 /// One VM over all of its resets.
 pub struct Machine {
     plan: Plan,
+    /// [`LEAVE_TIMEOUT`], except in tests.
+    leave_timeout: Duration,
     stage: Stage,
     shared: Arc<Shared>,
 }
@@ -660,6 +696,7 @@ impl Machine {
         let ram = built.vm.ram_status().clone();
         Ok(Self {
             plan,
+            leave_timeout: LEAVE_TIMEOUT,
             stage: Stage::Built(Box::new(built)),
             shared: Shared::new(Phase::Created, delays, ram),
         })
@@ -678,8 +715,9 @@ impl Machine {
     /// After an error it is a new attempt.
     ///
     /// The next VM starts only when nothing of the last one is left, not even I/O. That can
-    /// be the case after every return. The next call waits for it, but for 30 seconds at
-    /// most. It then fails with [`MachineError::IoNotFinished`] or
+    /// be the case after every return, and always is after [`MachineError::NotEnded`]. The
+    /// next call waits for it, but for 30 seconds at most, and asks the vCPUs that are left
+    /// again to end. It then fails with [`MachineError::IoNotFinished`] or
     /// [`MachineError::StillInUse`], and can be tried again.
     ///
     /// Only this machine waits. The disks of the VM must therefore not be given to another VM
@@ -758,7 +796,7 @@ impl Machine {
             Stage::Leaving(last) => match self.shared.wait_until_gone(|| last.is_gone(), timeout) {
                 Wait::Gone => Ok(()),
                 // The operator cannot end a machine that does not run.
-                Wait::Ended | Wait::TimedOut => Err(last.error()),
+                Wait::Ended | Wait::TimedOut => Err(last.error(true)),
             },
         }
     }
@@ -771,14 +809,14 @@ impl Machine {
         };
         let wait = self
             .shared
-            .wait_until_gone(|| last.is_gone(), LEAVE_TIMEOUT);
+            .wait_until_gone(|| last.is_gone(), self.leave_timeout);
         match wait {
             Wait::Gone => {}
             Wait::Ended => return Ok(false),
-            Wait::TimedOut => return Err(last.error()),
+            Wait::TimedOut => return Err(last.error(false)),
         }
         if let Stage::Leaving(last) = std::mem::replace(&mut self.stage, Stage::InUse) {
-            self.stage = Stage::Empty(last.kept);
+            self.stage = Stage::Empty(last.into_kept());
         }
         Ok(true)
     }
@@ -801,6 +839,7 @@ impl Machine {
     /// Runs one VM and drops all that this thread has of it.
     fn run_vm(&mut self, built: Built) -> Result<VmEnd, MachineError> {
         let Built { vm, parts, kept } = built;
+        let Kept { battery, limits } = *kept;
         let Parts {
             vcpus,
             bus,
@@ -809,19 +848,21 @@ impl Machine {
             clock,
         } = parts;
         let watch = vm.watch();
-        let (handle, control) = Control::with_limits(editor, kept.limits);
+        let (handle, control) = Control::with_limits(editor, limits);
+        let mut repeated_end = None;
         let (result, limits, io) = match VcpuThreads::new(vcpus, Arc::new(bus), handle) {
-            Ok(threads) => self.run_threads(threads, control, &power),
+            Ok(threads) => {
+                repeated_end = Some(threads.end_request().repeated());
+                self.run_threads(threads, control, &power)
+            }
             Err(e) => (Err(e.into()), control.into_limits(), Vec::new()),
         };
-        let kept = Box::new(Kept {
-            battery: clock.battery_after_reset(),
-            limits,
-        });
         // The other variables that keep the VM alive are dropped at the end of this function.
         self.stage = Stage::Leaving(Box::new(Leaving {
-            kept,
+            kept: Box::new(Kept { battery, limits }),
+            clock: Some(clock),
             vm: watch,
+            vcpus: repeated_end,
             io,
         }));
         result
@@ -884,6 +925,8 @@ impl Machine {
 
 #[cfg(test)]
 mod tests {
+    mod end;
+
     use std::sync::mpsc;
     use std::thread;
 
@@ -934,6 +977,7 @@ mod tests {
             limits: Limits::new(Box::new(|_| {})),
         };
         Machine {
+            leave_timeout: LEAVE_TIMEOUT,
             plan: Plan {
                 map: AddressMap::direct_boot(ram, host.guest_address_bits().unwrap()).unwrap(),
                 host,
