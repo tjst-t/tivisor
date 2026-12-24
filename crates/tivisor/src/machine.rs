@@ -1079,6 +1079,21 @@ mod tests {
         }
     }
 
+    /// Every VM after a reset is built like this.
+    #[test]
+    fn the_vcpus_share_one_clock_after_every_reset() {
+        let mut machine = after_a_vm(64 << 20);
+        machine.plan.kernel = linux::tests::image();
+        machine.plan.topology = Topology::one_package(4);
+        for _ in 0..3 {
+            let Built { vm, parts, kept } = machine.build(&|| false).unwrap();
+            let offsets = parts.vcpus.iter().map(|v| v.tsc_offset().unwrap());
+            let status = vm.clock_status(&offsets.collect::<Vec<_>>()).unwrap();
+            assert!(status.is_common(), "{status:?}");
+            machine.stage = Stage::Empty(kept);
+        }
+    }
+
     #[test]
     fn a_canceled_vm_leaves_the_machine_usable() {
         let mut machine = after_a_vm(4 << 20);

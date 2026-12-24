@@ -13,6 +13,7 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, VmFd};
 
 use crate::address_map::{AddressMap, IDENTITY_MAP, TSS};
+use crate::clock::{self, ClockStatus};
 use crate::cpuid;
 pub use crate::cpuid::HiddenFeature;
 use crate::host::Host;
@@ -364,14 +365,35 @@ impl Vm {
         cpuid::hidden_features(&self.supported_cpuid)
     }
 
-    /// Creates all vCPUs, with their final CPUID (S-V1). This can only be done once.
+    /// Creates all vCPUs, with their final CPUID (S-V1) and one clock (S-T1). This can only be
+    /// done once.
+    ///
+    /// The clock is not common on every host. [`Self::clock_status`] tells it. The guest works
+    /// in any case.
     ///
     /// The guest starts on the first vCPU, whose ID is 0. The others wait until the guest
     /// sends them INIT and SIPI.
     pub fn create_vcpus(&self) -> Result<Vec<Vcpu>, VmError> {
-        (0..self.topology.vcpus())
+        self.create_vcpus_with(|_| {})
+    }
+
+    /// Tests can use `created`, which gets each vCPU at once, to disturb the clocks.
+    pub(crate) fn create_vcpus_with(
+        &self,
+        mut created: impl FnMut(&Vcpu),
+    ) -> Result<Vec<Vcpu>, VmError> {
+        let vcpus = (0..self.topology.vcpus())
             .map(|index| self.create_vcpu(self.topology.apic_id(index)))
-            .collect()
+            .map(|vcpu| vcpu.inspect(&mut created))
+            .collect::<Result<Vec<_>, _>>()?;
+        clock::unify(&self.resources.open.fd, &vcpus)?;
+        Ok(vcpus)
+    }
+
+    /// Whether the vCPUs share one clock now. `tsc_offsets` are the results of
+    /// [`Vcpu::tsc_offset`] for all vCPUs.
+    pub fn clock_status(&self, tsc_offsets: &[u64]) -> Result<ClockStatus, VmError> {
+        ClockStatus::read(&self.resources.open.fd, tsc_offsets)
     }
 
     /// As [`Self::create_vcpus`], for vCPUs that get a saved state (S-L2).

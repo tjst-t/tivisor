@@ -3,7 +3,10 @@
 use std::fmt;
 use std::os::fd::AsRawFd;
 
-use kvm_bindings::{Msrs, kvm_fpu, kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs};
+use kvm_bindings::{
+    KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, Msrs, kvm_device_attr, kvm_fpu, kvm_msr_entry,
+    kvm_regs, kvm_segment, kvm_sregs,
+};
 use kvm_ioctls::{VcpuExit, VcpuFd};
 
 use crate::bus::{Bus, ConfigChange};
@@ -12,6 +15,12 @@ use crate::interrupts::Interrupts;
 use crate::stop::{Running, StopHandle};
 use crate::vcpu_state::{LapicState, MsrList};
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
+
+// `_IOW(KVMIO, 0xe1, struct kvm_device_attr)` and `_IOW(KVMIO, 0xe2, struct
+// kvm_device_attr)`. `VcpuFd` has methods for these only on other architectures.
+const KVM_SET_DEVICE_ATTR: libc::Ioctl = 0x4018_aee1;
+const KVM_GET_DEVICE_ATTR: libc::Ioctl = 0x4018_aee2;
+const _: () = assert!(size_of::<kvm_device_attr>() == 0x18);
 
 const MSR_IA32_TSC: u32 = 0x10;
 const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
@@ -374,6 +383,39 @@ impl Vcpu {
     fn set_msr(&self, index: u32, data: u64) -> Result<(), VmError> {
         let count = self.fd.set_msrs(&one_msr(index, data)?);
         only_msr_done(count).map_err(kvm_error("write an MSR"))
+    }
+
+    /// The difference between the TSC of the guest and that of the host, which is scaled
+    /// first if the guest has another frequency. It wraps around.
+    pub fn tsc_offset(&self) -> Result<u64, VmError> {
+        let mut offset = 0;
+        self.tsc_offset_call(KVM_GET_DEVICE_ATTR, &mut offset)
+            .map_err(kvm_error("read a TSC offset"))?;
+        Ok(offset)
+    }
+
+    pub(crate) fn set_tsc_offset(&self, mut offset: u64) -> Result<(), VmError> {
+        self.tsc_offset_call(KVM_SET_DEVICE_ATTR, &mut offset)
+            .map_err(kvm_error("write a TSC offset"))
+    }
+
+    fn tsc_offset_call(
+        &self,
+        call: libc::Ioctl,
+        offset: &mut u64,
+    ) -> Result<(), kvm_ioctls::Error> {
+        let attribute = kvm_device_attr {
+            flags: 0,
+            group: KVM_VCPU_TSC_CTRL,
+            attr: KVM_VCPU_TSC_OFFSET.into(),
+            addr: &raw mut *offset as u64,
+        };
+        // SAFETY: KVM reads the attribute, whose size is right, and reads or writes the 8
+        // bytes of `offset`.
+        match unsafe { libc::ioctl(self.fd.as_raw_fd(), call, &attribute) } {
+            0 => Ok(()),
+            _ => Err(kvm_ioctls::Error::last()),
+        }
     }
 
     /// Makes the settings that firmware would make, for guests without it (S-V2).
