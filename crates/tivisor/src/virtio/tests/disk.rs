@@ -1,7 +1,11 @@
 //! The disk, with a host whose I/O the test controls.
 
+mod flushes;
+mod long;
+
+use std::collections::VecDeque;
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::sync::Condvar;
+use std::sync::{Condvar, OnceLock};
 
 use super::super::blk::{Alignment, Disk, Storage, THREADS};
 use super::super::{DiskError, DiskOptions, WriteErrors};
@@ -13,29 +17,29 @@ const SECTORS: u64 = 256;
 const FLUSH_FEATURE: u64 = 1 << 9;
 
 const READ: u32 = 0;
-const WRITE: u32 = 1;
-const FLUSH: u32 = 4;
+pub(in crate::virtio) const WRITE: u32 = 1;
+pub(in crate::virtio) const FLUSH: u32 = 4;
 const GET_ID: u32 = 8;
 const DISCARD: u32 = 11;
 const WRITE_ZEROES: u32 = 13;
 
-const OK: u8 = 0;
-const IO_ERROR: u8 = 1;
+pub(in crate::virtio) const OK: u8 = 0;
+pub(in crate::virtio) const IO_ERROR: u8 = 1;
 const UNSUPPORTED: u8 = 2;
 
 /// What the host was asked to do, with the position and the length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Call {
+pub(in crate::virtio) enum Call {
     Read(u64, u64),
     Write(u64, u64, Durable),
     Flush,
     Zero(u64, u64, Unmap),
     Discard(u64, u64),
 }
-type Durable = bool;
-type Unmap = bool;
+pub(in crate::virtio) type Durable = bool;
+pub(in crate::virtio) type Unmap = bool;
 
-struct Medium {
+pub(in crate::virtio) struct Medium {
     /// The kernel's number of the last thread that made a call.
     thread: libc::pid_t,
     /// What a read returns.
@@ -43,28 +47,32 @@ struct Medium {
     /// What is left after a power failure.
     durable: Vec<u8>,
     /// All calls that began to have an effect.
-    calls: Vec<Call>,
+    pub(in crate::virtio) calls: Vec<Call>,
     /// Calls that wait for `open`.
-    blocked: usize,
-    open: bool,
-    /// The errors of the next calls. `None` for success.
-    errors: std::collections::VecDeque<Option<libc::c_int>>,
+    pub(in crate::virtio) blocked: usize,
+    /// The calls that do not end yet.
+    waits: fn(Call) -> bool,
+    /// The errors of the next calls, except for flushes. `None` for success.
+    errors: VecDeque<Option<libc::c_int>>,
+    flush_errors: VecDeque<libc::c_int>,
     /// Error of every write until the operator removes the reason.
-    full: bool,
+    pub(in crate::virtio) full: bool,
     /// Most bytes for one call.
     longest: usize,
     can_zero: bool,
 }
 
 /// The host. Its cache loses everything at a power failure that was not flushed.
-struct FakeHost {
+pub(in crate::virtio) struct FakeHost {
     medium: Mutex<Medium>,
     changed: Condvar,
     alignment: Alignment,
+    /// What the device thread does after it has passed on a request.
+    pub(in crate::virtio) request_begun: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl FakeHost {
-    fn new(alignment: Alignment) -> Arc<Self> {
+    pub(in crate::virtio) fn new(alignment: Alignment) -> Arc<Self> {
         let content: Vec<_> = (0..SECTORS * 512).map(|i| (i / 512 + i) as u8).collect();
         Arc::new(Self {
             medium: Mutex::new(Medium {
@@ -73,22 +81,24 @@ impl FakeHost {
                 content,
                 calls: Vec::new(),
                 blocked: 0,
-                open: true,
-                errors: Default::default(),
+                waits: |_| false,
+                errors: VecDeque::new(),
+                flush_errors: VecDeque::new(),
                 full: false,
                 longest: usize::MAX,
                 can_zero: true,
             }),
             changed: Condvar::new(),
             alignment,
+            request_begun: OnceLock::new(),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Medium> {
+    pub(in crate::virtio) fn lock(&self) -> std::sync::MutexGuard<'_, Medium> {
         self.medium.lock().unwrap()
     }
 
-    fn disk(self: &Arc<Self>, options: DiskOptions) -> Disk {
+    pub(in crate::virtio) fn disk(self: &Arc<Self>, options: DiskOptions) -> Disk {
         let file = File::open("/dev/null").unwrap().into();
         self.disk_with_file(file, options)
     }
@@ -98,16 +108,25 @@ impl FakeHost {
         Disk::with_storage(file, storage, SECTORS * 512, self.alignment, options).unwrap()
     }
 
-    fn block(&self) {
-        self.lock().open = false;
+    pub(in crate::virtio) fn block(&self) {
+        self.block_only(|_| true);
     }
 
-    fn unblock(&self) {
-        self.lock().open = true;
+    fn block_flushes(&self) {
+        self.block_only(|call| call == Call::Flush);
+    }
+
+    pub(in crate::virtio) fn unblock(&self) {
+        self.block_only(|_| false);
+    }
+
+    /// Lets all other calls end.
+    fn block_only(&self, waits: fn(Call) -> bool) {
+        self.lock().waits = waits;
         self.changed.notify_all();
     }
 
-    fn calls(&self) -> Vec<Call> {
+    pub(in crate::virtio) fn calls(&self) -> Vec<Call> {
         std::mem::take(&mut self.lock().calls)
     }
 
@@ -115,7 +134,7 @@ impl FakeHost {
     fn enter(&self, call: Call) -> io::Result<std::sync::MutexGuard<'_, Medium>> {
         let mut medium = self.lock();
         medium.blocked += 1;
-        while !medium.open {
+        while (medium.waits)(call) {
             medium = self.changed.wait(medium).unwrap();
         }
         medium.blocked -= 1;
@@ -125,6 +144,8 @@ impl FakeHost {
         let writes = matches!(call, Call::Write(..) | Call::Zero(..));
         let error = if medium.full && writes {
             Some(libc::ENOSPC)
+        } else if call == Call::Flush {
+            medium.flush_errors.pop_front()
         } else {
             medium.errors.pop_front().flatten()
         };
@@ -199,8 +220,9 @@ impl Storage for FakeHost {
     }
 
     fn flush(&self, _: BorrowedFd<'_>) -> io::Result<()> {
-        let mut medium = self.enter(Call::Flush)?;
-        medium.durable = medium.content.clone();
+        // Not what is written while this waits.
+        let content = self.lock().content.clone();
+        self.enter(Call::Flush)?.durable = content;
         Ok(())
     }
 
@@ -216,9 +238,15 @@ impl Storage for FakeHost {
         let medium = self.enter(Call::Discard(position, len))?;
         Ok(medium.can_zero)
     }
+
+    fn request_begun(&self) {
+        if let Some(act) = self.request_begun.get() {
+            act();
+        }
+    }
 }
 
-const DIRECT: Alignment = Alignment {
+pub(in crate::virtio) const DIRECT: Alignment = Alignment {
     memory: 512,
     offset: 512,
 };
@@ -233,7 +261,7 @@ fn machine(disks: &[&Disk]) -> (Machine, Devices) {
 }
 
 /// Lets blocked I/O end, also if the test fails. Otherwise the end of the test would wait.
-fn unblock_at_the_end(host: &Arc<FakeHost>) -> OnDrop<impl Fn() + use<>> {
+pub(in crate::virtio) fn unblock_at_the_end(host: &Arc<FakeHost>) -> impl Drop + use<> {
     let host = Arc::clone(host);
     OnDrop(move || host.unblock())
 }
@@ -358,7 +386,7 @@ fn ranges(ranges: &[(u64, u32, u32)]) -> Vec<u8> {
     bytes.collect()
 }
 
-fn options() -> DiskOptions {
+pub(in crate::virtio) fn options() -> DiskOptions {
     DiskOptions {
         write_errors: WriteErrors::Report,
         ..DiskOptions::default()
@@ -416,7 +444,8 @@ fn the_guest_sees_the_properties_of_the_disk() {
         if options.read_only {
             assert_eq!(zeroes, [0; 3]);
         } else {
-            assert_eq!(zeroes, [1 << 17, 1, 1]);
+            // Without DISCARD, the space stays allocated.
+            assert_eq!(zeroes, [1 << 17, 1, u32::from(options.discard)]);
         }
         let discard = [read32(36), read32(40), read32(44)];
         if features & 1 << 13 == 0 {
@@ -807,7 +836,8 @@ fn changes_are_durable_at_once_without_flushes() {
         let mut expected = vec![
             Call::Write(0, 512, durable),
             Call::Zero(512, 512, false),
-            Call::Zero(1024, 200 * 512, true),
+            // The space must stay allocated, although the guest allows to free it.
+            Call::Zero(1024, 200 * 512, false),
             Call::Write(1024, 200 * 512, false),
         ];
         if durable {
@@ -847,8 +877,8 @@ impl Machine {
     }
 }
 
-/// A failed flush means that earlier writes can be lost. It is never repeated, and never
-/// waits (S-J3).
+/// A failed flush means that earlier writes can be lost. It is never repeated, whoever asks
+/// for it, and never waits (S-J3).
 #[test]
 fn a_failed_flush_reaches_the_guest() {
     for error in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EINTR] {
@@ -856,7 +886,7 @@ fn a_failed_flush_reaches_the_guest() {
         let disk = host.disk(DiskOptions::default());
         let (machine, _) = machine(&[&disk]);
         let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
-        host.lock().errors.push_back(Some(error));
+        host.lock().flush_errors.push_back(error);
         driver.send(0, FLUSH, 0, &[]);
         assert_eq!(driver.result(), (IO_ERROR, 1));
         assert_eq!(host.calls(), [Call::Flush]);
@@ -870,9 +900,10 @@ fn a_failed_flush_reaches_the_guest() {
                 error: format!("cannot flush the disk: {expected}"),
             }
         );
-        // The guest can ask again.
+        // The host would say that all is well now.
         driver.send(0, FLUSH, 0, &[]);
-        assert_eq!(driver.result(), (OK, 1));
+        assert_eq!(driver.result(), (IO_ERROR, 1));
+        assert_eq!(host.calls(), []);
     }
 }
 
@@ -923,12 +954,8 @@ fn failed_writes_wait_for_the_operator() {
         assert_eq!(host.calls().iter().filter(|&&c| c == write).count(), 2);
         assert!(!disk.is_waiting());
 
-        // The same for zeros, also if only the flush for them fails.
-        if features == 0 {
-            host.lock().errors.extend([None, Some(libc::EIO)]);
-        } else {
-            host.lock().errors.push_back(Some(libc::ENOSPC));
-        }
+        // The same for zeros.
+        host.lock().errors.push_back(Some(libc::ENOSPC));
         driver.send(0, WRITE_ZEROES, 0, &ranges(&[(0, 2, 0)]));
         wait_until("the failure", || disk.is_waiting());
         assert_eq!(driver.queue.used_index(), 3);

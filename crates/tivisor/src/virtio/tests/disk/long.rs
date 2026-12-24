@@ -1,0 +1,198 @@
+//! Requests that are much longer than the RAM of the guest, because all of their parts are the
+//! same RAM. Nobody waits for their end.
+
+use super::*;
+
+/// A host that does everything at once, except for the first call.
+#[derive(Default)]
+struct Endless {
+    /// The length of each call.
+    calls: Mutex<Vec<u64>>,
+    open: AtomicBool,
+}
+
+impl Endless {
+    fn call(&self, len: u64) {
+        self.calls.lock().unwrap().push(len);
+        wait_until("the end of the call", || self.open.load(Ordering::SeqCst));
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+impl Storage for Endless {
+    unsafe fn read(&self, _: BorrowedFd, ranges: &[libc::iovec], _: u64) -> io::Result<usize> {
+        let len = ranges.iter().map(|r| r.iov_len).sum();
+        self.call(len as u64);
+        Ok(len)
+    }
+    unsafe fn write(
+        &self,
+        file: BorrowedFd,
+        ranges: &[libc::iovec],
+        position: u64,
+        _: bool,
+    ) -> io::Result<usize> {
+        // SAFETY: nothing uses the ranges.
+        unsafe { self.read(file, ranges, position) }
+    }
+    fn flush(&self, _: BorrowedFd) -> io::Result<()> {
+        Ok(())
+    }
+    fn zero(&self, _: BorrowedFd, _: u64, _: u64, _: bool) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn discard(&self, _: BorrowedFd, _: u64, len: u64) -> io::Result<bool> {
+        self.call(len);
+        Ok(true)
+    }
+}
+
+const SIZE: u64 = 8 << 30;
+/// Most descriptors for data.
+const PARTS: u64 = 254;
+/// The rest of the RAM after the header and the status.
+const START: u64 = 0x22_0000;
+const PART: u64 = 0x1e_0000;
+
+fn endless() -> (Arc<Endless>, Disk) {
+    let storage = Arc::new(Endless::default());
+    let file = File::open("/dev/null").unwrap().into();
+    let options = DiskOptions {
+        discard: true,
+        ..options()
+    };
+    let for_disk = Arc::clone(&storage) as _;
+    let disk = Disk::with_storage(file, for_disk, SIZE, DIRECT, options).unwrap();
+    (storage, disk)
+}
+
+/// The requests that need many calls: the kind, and whether the memory is aligned.
+const LONG: [(u32, bool); 6] = [
+    (READ, true),
+    (READ, false),
+    (WRITE, true),
+    (WRITE, false),
+    (DISCARD, true),
+    (WRITE_ZEROES, true),
+];
+
+/// Offers one of these requests. Returns how much of it the used length covers.
+fn offer(driver: &mut Driver, kind: u32, aligned: bool) -> u32 {
+    if matches!(kind, DISCARD | WRITE_ZEROES) {
+        let count = if kind == DISCARD { 16 } else { 1 };
+        driver.send(0, kind, 0, &ranges(&vec![(0, 64 << 11, 0); count]));
+        return 0;
+    }
+    let is_read = kind == READ;
+    let mut parts = vec![(Driver::header(0), 16, false)];
+    parts.extend((0..PARTS).map(|_| (START, PART, is_read)));
+    if !aligned {
+        parts[1] = (START + 1, PART - 1, is_read);
+        parts[2] = (START, 1, is_read);
+    }
+    parts.push((Driver::status_at(0), 1, true));
+    let len: u64 = parts.iter().map(|part| part.1).sum::<u64>() - 17;
+    assert!(len.is_multiple_of(512));
+    driver.write_header(0, kind, 0);
+    driver.offer(0, &parts);
+    driver.device.notify(0);
+    if is_read { len as u32 } else { 0 }
+}
+
+fn tracker(machine: &Machine) -> IoTracker {
+    machine.functions[0].io_for_test().clone()
+}
+
+/// Each time, only the call ends that the host works on.
+#[test]
+fn a_stop_and_a_reset_do_not_wait_for_long_requests() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Act {
+        Stop,
+        Reset,
+        BusMaster,
+        End,
+    }
+    for (kind, aligned) in LONG {
+        for act in [Act::Stop, Act::Reset, Act::BusMaster, Act::End] {
+            println!("{kind} {aligned} {act:?}");
+            let (host, disk) = endless();
+            let for_guard = Arc::clone(&host);
+            let _open = OnDrop(move || for_guard.open.store(true, Ordering::SeqCst));
+            let (machine, mut devices) = machine(&[&disk]);
+            let tracker = tracker(&machine);
+            let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+            let len = offer(&mut driver, kind, aligned);
+            wait_until("the first call", || host.calls() == 1);
+            assert!(!tracker.wants_end());
+            let open = || {
+                wait_until("the wait", || tracker.wants_end());
+                host.open.store(true, Ordering::SeqCst);
+            };
+            if act == Act::End {
+                drop(driver);
+                let (_, memory) = machine.end();
+                open();
+                wait_until("the RAM", || Arc::strong_count(&memory) == 1);
+                assert_eq!(host.calls(), 1);
+                continue;
+            }
+            let stopped = std::thread::scope(|scope| {
+                let machine = &machine;
+                let devices = &mut devices;
+                let thread = scope.spawn(move || {
+                    let device = machine.first();
+                    match act {
+                        Act::Stop => return Some(devices.stop(TIMEOUT).unwrap()),
+                        Act::Reset => device.reset(),
+                        _ => device.config_write(COMMAND, MEMORY),
+                    }
+                    None
+                });
+                open();
+                thread.join().unwrap()
+            });
+            assert_eq!((host.calls(), driver.queue.used_index()), (1, 0));
+            assert!(!tracker.wants_end() || stopped.is_some());
+            if act == Act::Reset {
+                // The request is gone.
+                driver = Driver::new(machine.first(), FLUSH_FEATURE);
+                driver.send(0, FLUSH, 0, &[]);
+                assert_eq!(driver.result(), (OK, 1));
+                assert_eq!(host.calls(), 1);
+                continue;
+            }
+            // All of it is done again.
+            drop(stopped);
+            machine.first().config_write(COMMAND, MEMORY | BUS_MASTER);
+            assert_eq!(driver.result(), (OK, len + 1));
+            assert!(host.calls() > 10);
+        }
+    }
+}
+
+#[test]
+fn one_call_transfers_a_limited_length() {
+    for (kind, aligned) in LONG {
+        let (host, disk) = endless();
+        host.open.store(true, Ordering::SeqCst);
+        let (machine, _) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        let len = offer(&mut driver, kind, aligned);
+        assert_eq!(driver.result(), (OK, len + 1));
+        let calls = host.calls.lock().unwrap();
+        let expected = match kind {
+            DISCARD => 16 * (64 << 20),
+            WRITE_ZEROES => 64 << 20,
+            _ if aligned => PARTS * PART,
+            _ => (PARTS - 1) * PART,
+        };
+        assert_eq!(calls.iter().sum::<u64>(), expected);
+        // The host needs no RAM for a DISCARD.
+        let limit = if kind == DISCARD { 64 << 20 } else { 4 << 20 };
+        assert!(calls.iter().all(|&len| len <= limit));
+    }
+}

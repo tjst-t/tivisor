@@ -1,7 +1,7 @@
 //! Tests with the PCI bus, the control thread and the device thread, but without a VM. The
 //! test takes the place of the vCPUs and the driver.
 
-mod disk;
+pub(super) mod disk;
 mod faults;
 mod machine;
 mod random;
@@ -47,7 +47,7 @@ const BUS_MASTER: u32 = 1 << 2;
 const QUEUE_RAM: u64 = 0x1_0000;
 
 #[track_caller]
-fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+pub(super) fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     let start = Instant::now();
     while !condition() {
         assert!(start.elapsed() < TIMEOUT, "timeout: {what}");

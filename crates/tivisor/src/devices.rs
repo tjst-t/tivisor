@@ -160,3 +160,65 @@ impl Drop for StoppedDevices<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, OnceLock};
+
+    use super::*;
+    use crate::bus::ConfigChange;
+    use crate::config_space::{ConfigSpace, Decoding, Identity};
+    use crate::host_work::IoCompletion;
+
+    /// A device that asks somebody else to stop all devices while it continues.
+    #[derive(Default)]
+    struct Continuing {
+        others: OnceLock<Devices>,
+        results: Mutex<Vec<Option<NotStopped>>>,
+    }
+
+    impl PciFunction for Continuing {
+        fn config_read(&self, _: usize, _: &mut [u8]) {}
+        fn config_write(&self, _: usize, _: &[u8]) -> Option<ConfigChange> {
+            None
+        }
+        fn decoding(&self) -> Decoding {
+            ConfigSpace::new(&Identity::default()).decoding()
+        }
+        fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+            io.complete();
+        }
+        fn stop(&self, stopped: StopCompletion) {
+            stopped.complete();
+        }
+        fn resume(&self, _: &mut SlowOperations) {
+            let mut results = self.results.lock().unwrap();
+            // Only once, because the end of a successful stop comes here too.
+            if results.is_empty() {
+                results.push(None);
+                drop(results);
+                let mut others = Devices(self.others.get().unwrap().0.clone());
+                let result = others.stop(Duration::MAX).err();
+                self.results.lock().unwrap()[0] = result;
+            }
+        }
+        fn oldest_io(&self) -> Option<Instant> {
+            None
+        }
+    }
+
+    /// Otherwise a device could continue that somebody else has just stopped.
+    #[test]
+    fn a_stop_ends_after_all_devices_continue() {
+        let device = Arc::new(Continuing::default());
+        let mut root = PciRoot::new();
+        root.add(1, Arc::<Continuing>::clone(&device)).unwrap();
+        let root = Arc::new(root);
+        let _ = device.others.set(Devices::new(Some(&root)));
+        let mut devices = Devices::new(Some(&root));
+        drop(devices.stop(Duration::MAX).unwrap());
+        assert_eq!(*device.results.lock().unwrap(), [Some(NotStopped::InUse)]);
+        // Now it is possible.
+        drop(devices.stop(Duration::MAX).unwrap());
+    }
+}

@@ -33,6 +33,8 @@ struct State {
     ended: Vec<EndedIo>,
     /// To complete when nothing is in flight.
     waiting: Vec<IoCompletion>,
+    /// Somebody waits until the device has stopped.
+    stopping: bool,
     /// `None` after the end of the VM. Then the device does nothing any more, and whoever
     /// ends the last I/O also ends the waits.
     vm: Option<KeepVm>,
@@ -121,6 +123,31 @@ impl IoTracker {
         !self.lock().waiting.is_empty()
     }
 
+    /// Notes whether somebody waits until the device has stopped.
+    pub(super) fn set_stopping(&self, stopping: bool) {
+        self.lock().stopping = stopping;
+    }
+
+    /// Whether somebody waits for the end of the I/O, or nobody needs its result. A request
+    /// that takes several steps should then go back to its queue instead of continuing
+    /// ([`IoInFlight::put_back`]). After a reset and after the end of the VM, that means that
+    /// it is dropped.
+    pub(crate) fn wants_end(&self) -> bool {
+        let state = self.lock();
+        state.stopping || !state.waiting.is_empty() || state.vm.is_none()
+    }
+
+    /// Keeps the VM. `None` after its end.
+    pub(super) fn keep_vm(&self) -> Option<KeepVm> {
+        self.lock().vm.clone()
+    }
+
+    /// While this exists, no I/O can end.
+    #[cfg(test)]
+    pub(super) fn block_for_test(&self) -> impl Drop + '_ {
+        self.lock()
+    }
+
     pub(super) fn complete_waits(&self) {
         let waiting = mem::take(&mut self.lock().waiting);
         waiting.into_iter().for_each(IoCompletion::complete);
@@ -158,6 +185,18 @@ pub(crate) struct IoInFlight {
 }
 
 impl IoInFlight {
+    pub(crate) fn tracker(&self) -> &IoTracker {
+        &self.tracker
+    }
+
+    pub(crate) fn request(&self) -> &Request {
+        &self
+            .parts
+            .as_ref()
+            .expect("only the end takes them")
+            .request
+    }
+
     /// The request and the file for the system call.
     ///
     /// Everything that the guest gets apart from the length has to be written here, on
@@ -179,15 +218,15 @@ impl IoInFlight {
         self.end(|request| EndedIo::Finished(request.finish(written, used_len)));
     }
 
-    /// Ends the I/O without a result for the guest, for example because it failed and the
-    /// operator has to do something first (S-J5). As with [`Self::finish`], the kernel no longer
+    /// Ends the I/O without a result for the guest, because it failed and the operator has to do
+    /// something first (S-J5), or because of [`IoTracker::wants_end`]. As with [`Self::finish`], the kernel no longer
     /// uses the buffers or the file. If it is not known what the kernel has written, `written`
     /// has to say so.
     ///
     /// The request goes back to its queue. There it is part of the state of the device, so the
     /// device can stop, continue and be reset. The queue returns it again before all newer ones
-    /// and checks it from the start. **The backend must therefore take nothing until the
-    /// operator lets the device continue.** It has to know that before this is called, because
+    /// and checks it from the start. **After a failure, the backend must therefore take nothing
+    /// until the operator lets the device continue.** It has to know that before this is called, because
     /// the device thread can process the queue at once. The new attempt repeats the whole
     /// request, also if a part of it was done before.
     pub(crate) fn put_back(self, written: Written<'_>) {

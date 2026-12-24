@@ -29,14 +29,16 @@ impl DiskArgument {
             Some(libc::EINVAL) => failed(&format!(
                 "{e}\nhint: the file system must support direct I/O (O_DIRECT)"
             )),
-            Some(libc::EBUSY) => failed(&format!("{e}\nhint: the host uses this block device")),
+            Some(libc::EBUSY) => failed(&format!(
+                "{e}\nhint: the host uses this block device, or another VM, or it is given twice"
+            )),
             _ => failed(&e),
         })?;
         lock(&file, self.read_only).map_err(|e| match e.raw_os_error() {
             Some(libc::EAGAIN | libc::EACCES) => failed(&if self.read_only {
-                "somebody else can write to it, probably another VM"
+                "somebody else can write to it, probably another VM, or it is given twice"
             } else {
-                "somebody else uses it, probably another VM"
+                "somebody else uses it, probably another VM, or it is given twice"
             }),
             _ => failed(&format!("cannot lock it: {e}")),
         })?;

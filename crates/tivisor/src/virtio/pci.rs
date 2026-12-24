@@ -397,6 +397,7 @@ impl Core {
     fn stop(&self, stopped: StopCompletion) {
         let engine = &mut *self.engine.lock();
         engine.pause = Pause::Stopping(stopped);
+        self.io.set_stopping(true);
         if matches!(engine.state, State::Running) {
             // As in `run`, nothing begins while a vCPU waits for the end of I/O.
             let may_begin = engine.bus_master && !self.io.is_waited_for();
@@ -443,6 +444,7 @@ impl Core {
     fn resume(&self, operations: &mut SlowOperations) {
         let engine = &mut *self.engine.lock();
         engine.pause = Pause::Off;
+        self.io.set_stopping(false);
         engine.queues.running().for_each(Queue::resume);
         self.allow_interrupts(engine);
         if let Some(config) = engine.new_config.take() {
@@ -639,6 +641,11 @@ impl VirtioPci {
         states
             .map(|queue| Some(queue.as_ref()?.state().expect("the queue is stopped")))
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn io_for_test(&self) -> &IoTracker {
+        &self.core.io
     }
 
     #[cfg(test)]

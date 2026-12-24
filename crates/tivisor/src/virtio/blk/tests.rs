@@ -1,13 +1,15 @@
 //! Tests with real files. They are next to the test program, whose file system must support
 //! direct I/O in units of 512 bytes.
 
+mod threads;
+
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 use super::host::{HostFile, allowed, check_alignment, examine, find_alignment};
 use super::*;
-use crate::seccomp;
+use crate::seccomp::{self, Allowed, Argument};
 
 const SIZE: u64 = 1 << 20;
 
@@ -260,6 +262,36 @@ fn change_a_file(file: &File) {
     };
     let error = storage.discard(fd, 0, 4096).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ENOTTY));
+}
+
+/// Nobody sees at once that this is missing, but data would be lost.
+#[test]
+fn data_is_made_durable() {
+    let storage = HostFile {
+        is_block_device: false,
+    };
+    // The kernel refuses to flush a pipe, so this shows that it was asked.
+    let (pipe, _writer) = std::io::pipe().unwrap();
+    let error = storage.flush(pipe.as_fd()).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+
+    // Writes fail without the flag.
+    let mut allowed = Allowed::common();
+    let durable = Argument::Is(5, libc::RWF_DSYNC as u32);
+    allowed.add(libc::SYS_pwritev2, [durable]);
+    allowed.refuse(libc::SYS_pwritev2);
+    let file = open(READ_WRITE, SIZE);
+    let write = move || {
+        for (durable, expected) in [(true, Ok(4096)), (false, Err(Some(libc::EACCES)))] {
+            let mut buffer = Buffer::new();
+            let data = &mut buffer.get().unwrap()[..4096];
+            // SAFETY: the range belongs to `buffer`.
+            let result = unsafe { storage.write(file.as_fd(), &[range(data)], 0, durable) };
+            assert_eq!(result.map_err(|e| e.raw_os_error()), expected);
+        }
+    };
+    let thread = seccomp::spawn("disk", allowed, write).unwrap();
+    thread.join().unwrap();
 }
 
 /// A thread of a disk cannot use the other files of the process.

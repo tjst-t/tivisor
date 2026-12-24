@@ -138,6 +138,16 @@ impl Allowed {
         });
     }
 
+    /// If no earlier rule fits, this call fails instead of ending the process.
+    #[cfg(test)]
+    pub(crate) fn refuse(&mut self, call: libc::c_long) {
+        self.0.push(Rule {
+            call,
+            conditions: Vec::new(),
+            action: libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
+        });
+    }
+
     /// Also allows this call for one file.
     pub(crate) fn add_for_file(&mut self, call: libc::c_long, file: RawFd) {
         self.add(call, [Argument::Is(0, file as u32)]);

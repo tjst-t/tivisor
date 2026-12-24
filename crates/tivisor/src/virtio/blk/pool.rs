@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use super::super::in_flight::IoInFlight;
+use super::super::in_flight::{IoInFlight, KeepVm};
 use crate::seccomp::{self, Allowed};
 use crate::virtqueue::Written;
 
@@ -30,17 +30,49 @@ pub(super) enum End {
     Finished(u32),
     /// It has to be tried again later.
     PutBack,
+    /// A success, if a flush succeeds that begins after this.
+    NeedsFlush,
+    /// A success, and what was written is on the disk. But if a flush runs at this moment, its
+    /// error can be about this request too, because the host reports each lost write only once.
+    /// Then the next flush decides.
+    Durable,
 }
 
+/// What the threads do for a disk.
+pub(super) trait Work: Send + Sync {
+    /// Does the I/O of a request. Writes everything that the guest gets, except if the end
+    /// depends on a flush.
+    fn execute(&self, io: &mut IoInFlight, durable: bool, buffer: &mut Buffer) -> End;
+
+    /// Flushes for a request, or does nothing after a failure. Returns whether everything that
+    /// was written before is durable. Never runs twice at the same time.
+    fn flush(&self, io: &mut IoInFlight) -> bool;
+
+    /// Whether a flush has failed.
+    fn has_lost_data(&self) -> bool;
+
+    /// Writes what the guest gets for a request that depends on a flush. Returns the length.
+    fn reply(&self, io: &IoInFlight, is_durable: bool) -> u32;
+
+    /// A thread is free although no request has ended.
+    fn thread_is_free(&self);
+}
+
+#[derive(Default)]
 struct State {
     jobs: VecDeque<Job>,
+    /// Whether a thread flushes. It also ends the requests in `need_flush` then.
+    flushing: bool,
+    /// Requests that need the next flush. They need no thread, because the guest could
+    /// otherwise stop all other I/O with a few flushes.
+    need_flush: Vec<IoInFlight>,
     closing: bool,
 }
 
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
-    /// Requests that were given to the threads and have not ended.
+    /// Threads that have a request or will get one.
     busy: AtomicUsize,
 }
 
@@ -64,52 +96,134 @@ impl Shared {
         }
     }
 
-    fn run(&self, execute: &Execute) {
+    fn run(&self, work: &dyn Work) {
         // Without the memory, only a request that needs it fails.
         let mut buffer = Buffer::new();
         while let Some(Job { mut io, durable }) = self.next() {
             // A panic ends this thread and leaves the request in flight, because nobody knows
-            // what the kernel does with its RAM (D-35). It then stays among the busy ones.
-            let end = execute(&mut io, durable, &mut buffer);
-            // Before the end of the I/O, whose signal makes the device look for a free thread.
-            self.busy.fetch_sub(1, Ordering::Release);
-            match end {
-                End::Finished(used_len) => io.finish(Written::Unknown, used_len),
-                End::PutBack => io.put_back(Written::Unknown),
+            // what the kernel does with its RAM (D-35). The thread stays among the busy ones.
+            match work.execute(&mut io, durable, &mut buffer) {
+                End::Finished(used_len) => {
+                    self.release();
+                    io.finish(Written::Unknown, used_len);
+                }
+                End::PutBack => {
+                    self.release();
+                    io.put_back(Written::Unknown);
+                }
+                End::NeedsFlush => {
+                    if let Some(io) = self.leave_to_flush(io, work, true) {
+                        self.flush(io, work);
+                    }
+                }
+                End::Durable => {
+                    if let Some(io) = self.leave_to_flush(io, work, false) {
+                        // Every flush that ran during the write has ended.
+                        let used_len = work.reply(&io, !work.has_lost_data());
+                        self.release();
+                        io.finish(Written::Unknown, used_len);
+                    }
+                }
             }
+        }
+    }
+
+    /// The thread is free. Call this before the end of the I/O, whose signal makes the device
+    /// look for a free thread.
+    fn release(&self) {
+        self.busy.fetch_sub(1, Ordering::Release);
+    }
+
+    /// If another thread flushes, leaves the request to it. Otherwise returns it, and with
+    /// `begin` this thread has to flush.
+    fn leave_to_flush(&self, io: IoInFlight, work: &dyn Work, begin: bool) -> Option<IoInFlight> {
+        let mut state = self.lock();
+        if !state.flushing {
+            state.flushing = begin;
+            return Some(io);
+        }
+        state.need_flush.push(io);
+        drop(state);
+        self.release();
+        work.thread_is_free();
+        None
+    }
+
+    /// Flushes for a request, and then for those that came in the meantime, until there are no
+    /// more. Each result is only for requests that were complete before the flush began.
+    fn flush(&self, first: IoInFlight, work: &dyn Work) {
+        let mut requests = vec![first];
+        // The first request always ends, so that the guest makes progress however often the
+        // device stops.
+        let mut continues = true;
+        while let Some(io) = requests.first_mut() {
+            let is_durable = continues && work.flush(io);
+            let ends: Vec<_> = requests
+                .into_iter()
+                .map(|io| {
+                    let used_len = continues.then(|| work.reply(&io, is_durable));
+                    (io, used_len)
+                })
+                .collect();
+            let mut state = self.lock();
+            requests = std::mem::take(&mut state.need_flush);
+            if requests.is_empty() {
+                // After the result was noted, for those that ask from now on.
+                state.flushing = false;
+                self.release();
+            }
+            drop(state);
+            for (io, used_len) in ends {
+                match used_len {
+                    Some(used_len) => io.finish(Written::Unknown, used_len),
+                    None => io.put_back(Written::Unknown),
+                }
+            }
+            continues = requests.first().is_some_and(|io| !io.tracker().wants_end());
         }
     }
 }
 
-/// Does the I/O of a request and writes everything that the guest gets.
-type Execute = dyn Fn(&mut IoInFlight, bool, &mut Buffer) -> End + Send + Sync;
+/// What a thread keeps, in the order of the drops.
+struct Kept {
+    /// This has the file and with it the lock on it.
+    work: Arc<dyn Work>,
+    /// Whoever waits for the end of the VM may then use the file for another one.
+    _vm: Option<KeepVm>,
+}
 
 /// The threads of one disk in one VM.
 ///
 /// The drop does not wait for I/O (D-37). Threads that still wait for the kernel end after
-/// that. They keep nothing of the VM but the request.
+/// that. Until then they keep the VM.
 pub(super) struct Pool(Arc<Shared>);
 
 impl Pool {
-    /// The threads can only make the system calls in `allowed`.
+    /// The threads can only make the system calls in `allowed`. There are [`THREADS`], except in
+    /// tests.
     pub(super) fn new(
+        threads: usize,
         allowed: Allowed,
-        execute: impl Fn(&mut IoInFlight, bool, &mut Buffer) -> End + Send + Sync + 'static,
+        work: Arc<dyn Work>,
+        vm: Option<KeepVm>,
     ) -> io::Result<Self> {
         let pool = Self(Arc::new(Shared {
-            state: Mutex::new(State {
-                jobs: VecDeque::new(),
-                closing: false,
-            }),
+            state: Mutex::default(),
             changed: Condvar::new(),
             busy: AtomicUsize::new(0),
         }));
-        let execute: Arc<Execute> = Arc::new(execute);
-        for _ in 0..THREADS {
+        for _ in 0..threads {
             let shared = Arc::clone(&pool.0);
-            let execute = Arc::clone(&execute);
+            let kept = Kept {
+                work: Arc::clone(&work),
+                _vm: vm.clone(),
+            };
             // After an error, the drop of the pool ends the other threads.
-            seccomp::spawn("disk", allowed.clone(), move || shared.run(&*execute))?;
+            seccomp::spawn("disk", allowed.clone(), move || {
+                // The whole value, not only the part that is used.
+                let kept = kept;
+                shared.run(&*kept.work);
+            })?;
         }
         Ok(pool)
     }
@@ -118,6 +232,18 @@ impl Pool {
     /// can change that to false.
     pub(super) fn has_free_thread(&self) -> bool {
         self.0.busy.load(Ordering::Acquire) < THREADS
+    }
+
+    /// How many threads have a request.
+    #[cfg(test)]
+    pub(super) fn busy(&self) -> usize {
+        self.0.busy.load(Ordering::Acquire)
+    }
+
+    /// How many requests need the next flush.
+    #[cfg(test)]
+    pub(super) fn waiting_for_flush(&self) -> usize {
+        self.0.lock().need_flush.len()
     }
 
     /// Passes a request to a thread. One must be free.
@@ -139,16 +265,21 @@ impl fmt::Debug for Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        let jobs = {
+        let (jobs, need_flush) = {
             let mut state = self.0.lock();
             state.closing = true;
-            std::mem::take(&mut state.jobs)
+            let state = &mut *state;
+            (
+                std::mem::take(&mut state.jobs),
+                std::mem::take(&mut state.need_flush),
+            )
         };
         self.0.changed.notify_all();
-        // The kernel never got these. Whoever waits for the end of the I/O must not wait for
-        // them, and the guest got no result.
-        for job in jobs {
-            job.io.put_back(Written::Ranges(&[]));
+        // The kernel does not have these. Whoever waits for the end of the I/O must not wait
+        // for them, and the guest got no result.
+        let not_begun = jobs.into_iter().map(|job| job.io);
+        for io in not_begun.chain(need_flush) {
+            io.put_back(Written::Unknown);
         }
     }
 }
@@ -242,4 +373,8 @@ pub(in super::super) trait Storage: Send + Sync {
     /// Tells the host that the content is not needed. Afterwards it can be anything. Returns
     /// false if the host cannot do that.
     fn discard(&self, file: BorrowedFd<'_>, position: u64, len: u64) -> io::Result<bool>;
+
+    /// The device has passed a request to a thread and will look for the next one.
+    #[cfg(test)]
+    fn request_begun(&self) {}
 }

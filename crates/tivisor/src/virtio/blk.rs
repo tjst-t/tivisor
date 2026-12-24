@@ -2,7 +2,7 @@
 //!
 //! The device thread only passes the requests to the threads of the disk ([`pool`]). There a
 //! request is checked and executed from its beginning to its end. A request stays in the queue
-//! until a thread is free, so the device never keeps one that has not begun.
+//! until a thread is free, so the device thread never keeps one that has not begun.
 
 mod host;
 mod pool;
@@ -13,7 +13,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use super::in_flight::IoInFlight;
@@ -22,10 +22,8 @@ use crate::host_work::WaitCause;
 use crate::pci::{FailureReporter, SlowOperations};
 use crate::virtqueue::{Batch, Completion, DataBudget, Request, Taken, Written};
 pub(super) use host::Alignment;
-pub(super) use pool::Storage;
-#[cfg(test)]
-pub(super) use pool::THREADS;
-use pool::{Buffer, End, Job, Pool};
+use pool::{Buffer, End, Job, Pool, Work};
+pub(super) use pool::{Storage, THREADS};
 
 /// Unit of all positions and lengths in requests and in the configuration.
 const SECTOR: u64 = 512;
@@ -40,6 +38,11 @@ const MAX_RANGE_SECTORS: u32 = 64 << 11;
 /// Most ranges in one of these requests.
 const MAX_DISCARD_RANGES: u32 = 16;
 const MAX_ZERO_RANGES: u32 = 1;
+
+/// Most bytes for one system call that reads or writes. The parts of a request can be the same
+/// RAM, so even with little RAM a request can have almost 4 GiB. A stop and a reset must not
+/// wait for all of it.
+const MAX_STEP: u64 = 4 << 20;
 
 mod feature {
     pub(super) const SEGMENTS: u64 = 1 << 2;
@@ -97,7 +100,8 @@ pub struct DiskOptions {
     /// The best length for large I/O as advice for the guest, as a multiple of the physical
     /// block, or 0.
     pub optimal_io: u32,
-    /// The guest can give back space that it does not need.
+    /// The guest can give back space that it does not need. Otherwise the space stays
+    /// allocated, also for zeros.
     pub discard: bool,
     /// Identifies the disk for the guest. At most 20 bytes without a zero.
     pub id: String,
@@ -257,8 +261,9 @@ fn sectors(size: u64, logical_block: u32) -> Result<u64, DiskError> {
 /// write can still be in the cache of the storage. It survives a power failure of the host only
 /// after a flush, or if the guest does not know flushes.
 ///
-/// After a failed flush the guest gets an error, and what it wrote before can be lost. A later
-/// flush can succeed. That does not mean that the lost data is back (S-J3).
+/// After a failed flush the guest gets an error, and what it wrote before can be lost. From then
+/// on, every flush fails, also after a reset of the VM, and so does every write of a guest that
+/// does not know flushes (S-J3). Only a new value for the file ends that.
 #[derive(Clone)]
 pub struct Disk(Arc<Inner>);
 
@@ -271,6 +276,9 @@ struct Inner {
     alignment: Alignment,
     /// Sectors.
     capacity: AtomicU64,
+    /// The error of the first flush that failed. The host reports it only once, so a later
+    /// flush could succeed although data is lost.
+    flush_error: OnceLock<String>,
     /// The device of the newest VM.
     device: Mutex<Device>,
 }
@@ -345,6 +353,7 @@ impl Disk {
             options,
             alignment,
             capacity: AtomicU64::new(capacity),
+            flush_error: OnceLock::new(),
             device: Mutex::default(),
         })))
     }
@@ -370,6 +379,12 @@ impl Disk {
     /// them fails again, the disk waits again. Returns false if none was waiting.
     pub fn retry(&self) -> bool {
         self.device().io.upgrade().is_some_and(|io| io.retry())
+    }
+
+    /// Why a flush has failed. From then on, the disk does not promise the guest any more that
+    /// something is durable. `None` if all flushes were successful.
+    pub fn flush_error(&self) -> Option<&str> {
+        self.0.flush_error.get().map(String::as_str)
     }
 
     /// Tells the guest the new size of the file, after the operator has enlarged it. Returns the
@@ -411,7 +426,7 @@ impl Disk {
         let function = build(
             &self.description(),
             Box::new(move |signal, tracker| {
-                let backend = Blk::new(disk, signal, tracker)?;
+                let backend = Blk::new(disk, signal, tracker, THREADS)?;
                 *created = Arc::downgrade(&backend.io);
                 Ok(Box::new(backend))
             }),
@@ -475,8 +490,8 @@ impl Disk {
         if features & feature::WRITE_ZEROES != 0 {
             set(48, &MAX_RANGE_SECTORS.to_le_bytes());
             set(52, &MAX_ZERO_RANGES.to_le_bytes());
-            // The space can be freed.
-            set(56, &[1]);
+            // Whether the space can be freed.
+            set(56, &[options.discard.into()]);
         }
         config
     }
@@ -491,7 +506,8 @@ struct DiskIo {
     disk: Disk,
     signal: Signal,
     /// Whether a write has failed and the operator has to act. Requests are not taken then.
-    waiting: AtomicBool,
+    /// Changes are reported with this lock, so that the reports have the same order.
+    waiting: Mutex<bool>,
     failures: OnceLock<FailureReporter>,
 }
 
@@ -515,6 +531,21 @@ enum Problem {
         /// The first bytes that the guest gets nevertheless.
         done: u64,
     },
+    /// An earlier flush has failed, so nothing is durable any more.
+    NotDurable,
+    /// Somebody waits for the device, so the rest has to come later.
+    Interrupted,
+}
+
+/// How a request was successful.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Success {
+    /// The guest gets so many bytes before the status.
+    Done(u64),
+    /// Only after a flush.
+    NeedsFlush,
+    /// It was made durable without a flush.
+    Durable,
 }
 
 const INVALID: Problem = Problem::Refused(Status::IoError);
@@ -550,6 +581,15 @@ impl fmt::Display for Operation {
     }
 }
 
+/// What the steps of a request need.
+struct Task<'a> {
+    file: BorrowedFd<'a>,
+    /// The guest does not know flushes.
+    durable: bool,
+    tracker: &'a IoTracker,
+    buffer: &'a mut Buffer,
+}
+
 /// A part of the disk, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Extent {
@@ -558,8 +598,12 @@ struct Extent {
 }
 
 impl DiskIo {
+    fn waiting(&self) -> MutexGuard<'_, bool> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn waits(&self) -> bool {
-        self.waiting.load(Ordering::Acquire)
+        *self.waiting()
     }
 
     fn retry(&self) -> bool {
@@ -570,58 +614,73 @@ impl DiskIo {
 
     /// Requests can be taken again.
     fn continues(&self) -> bool {
-        // Before the change, so that a failure after it is not forgotten.
-        if self.waits()
-            && let Some(failures) = self.failures.get()
-        {
+        let mut waiting = self.waiting();
+        if *waiting && let Some(failures) = self.failures.get() {
             failures.disk_continues();
         }
-        self.waiting.swap(false, Ordering::AcqRel)
+        std::mem::take(&mut waiting)
+    }
+
+    fn report(&self, text: String) {
+        if let Some(failures) = self.failures.get() {
+            failures.report_disk_error(text);
+        }
+    }
+
+    /// Tells the operator again that the disk needs attention.
+    fn report_lost_data(&self) {
+        if let Some(error) = self.disk.flush_error() {
+            self.report(format!("an earlier flush of the disk has failed: {error}"));
+        }
     }
 
     /// Does everything for a request, except that the guest does not see it yet.
     fn execute(&self, io: &mut IoInFlight, durable: bool, buffer: &mut Buffer) -> End {
+        let tracker = io.tracker().clone();
         let (request, file) = io.parts();
-        let result = self.process(request, file.as_fd(), durable, buffer);
-        let (status, done) = match result {
-            Ok(done) => (Status::Ok, done),
+        let task = Task {
+            file: file.as_fd(),
+            durable,
+            tracker: &tracker,
+            buffer,
+        };
+        let (status, done) = match self.process(request, task) {
+            Ok(Success::Done(done)) => (Status::Ok, done),
+            Ok(Success::NeedsFlush) => return End::NeedsFlush,
+            Ok(Success::Durable) => return End::Durable,
+            Err(Problem::Interrupted) => return End::PutBack,
             Err(Problem::Refused(status)) => (status, 0),
+            Err(Problem::NotDurable) => {
+                self.report_lost_data();
+                (Status::IoError, 0)
+            }
             Err(Problem::Host {
                 operation,
                 error,
                 done,
             }) => {
                 let text = format!("cannot {operation} the disk: {error}");
-                let failures = self.failures.get();
-                let options = &self.disk.0.options;
                 if operation == Operation::Write
                     && let Some(cause) = WaitCause::of(&error)
-                    && options.write_errors == WriteErrors::Wait
+                    && self.disk.0.options.write_errors == WriteErrors::Wait
                 {
                     // Before the request goes back, or it would be taken again at once.
-                    self.waiting.store(true, Ordering::Release);
-                    if let Some(failures) = failures {
+                    let mut waiting = self.waiting();
+                    *waiting = true;
+                    if let Some(failures) = self.failures.get() {
                         failures.report_waiting_disk(text, cause);
                     }
                     return End::PutBack;
                 }
-                if let Some(failures) = failures {
-                    failures.report_disk_error(text);
-                }
+                self.report(text);
                 (Status::IoError, done)
             }
         };
         End::Finished(reply(request, status, done))
     }
 
-    /// Executes a request. Returns how many bytes for the guest were written before the status.
-    fn process(
-        &self,
-        request: &mut Request,
-        file: BorrowedFd<'_>,
-        durable: bool,
-        buffer: &mut Buffer,
-    ) -> Result<u64, Problem> {
+    /// Executes a request.
+    fn process(&self, request: &mut Request, mut task: Task<'_>) -> Result<Success, Problem> {
         let mut header = [0; HEADER_LEN as usize];
         request.read(0, &mut header).ok_or(INVALID)?;
         let header = u128::from_le_bytes(header);
@@ -629,53 +688,71 @@ impl DiskIo {
         let out_len = request.readable_len() - HEADER_LEN;
         // The device thread has checked that there is a place for the status.
         let in_len = request.writable_len() - 1;
-        let disk = &*self.disk.0;
-        let (storage, options) = (&*disk.storage, &disk.options);
+        let options = &self.disk.0.options;
         match kind {
             kind::READ => {
                 let extent = self.extent(sector, in_len)?;
-                self.read(request, file, extent, buffer)
+                self.read(request, extent, task)?;
+                Ok(Success::Done(extent.len))
             }
             kind::WRITE => {
                 self.check_writable()?;
                 let extent = self.extent(sector, out_len)?;
-                self.write(request, file, extent, durable, buffer)?;
-                Ok(0)
+                self.check_durable(task.durable)?;
+                let durable = task.durable;
+                self.write(request, extent, task)?;
+                Ok(if durable {
+                    Success::Durable
+                } else {
+                    Success::Done(0)
+                })
             }
-            kind::FLUSH => {
-                let result = storage.flush(file);
-                result.map_err(|e| Operation::Flush.failed(e))?;
-                Ok(0)
-            }
+            kind::FLUSH => Ok(Success::NeedsFlush),
             kind::GET_ID => {
                 let mut id = [0; ID_LEN];
                 id[..options.id.len()].copy_from_slice(options.id.as_bytes());
                 let len = in_len.min(ID_LEN as u64);
                 request.write(0, &id[..len as usize]).ok_or(INVALID)?;
-                Ok(len)
+                Ok(Success::Done(len))
             }
             kind::DISCARD if options.discard || options.read_only => {
                 self.check_writable()?;
-                for (extent, _) in self.ranges(request, MAX_DISCARD_RANGES, 0)? {
-                    let result = storage.discard(file, extent.position, extent.len);
+                for (i, (extent, _)) in self.ranges(request, MAX_DISCARD_RANGES, 0)?.enumerate() {
+                    if i != 0 && task.tracker.wants_end() {
+                        return Err(Problem::Interrupted);
+                    }
+                    let storage = &*self.disk.0.storage;
+                    let result = storage.discard(task.file, extent.position, extent.len);
                     if !result.map_err(|e| Operation::Discard.failed(e))? {
                         return Err(UNSUPPORTED);
                     }
                 }
-                Ok(0)
+                Ok(Success::Done(0))
             }
             kind::WRITE_ZEROES => {
                 self.check_writable()?;
-                for (extent, unmap) in self.ranges(request, MAX_ZERO_RANGES, UNMAP)? {
-                    self.zero(file, extent, unmap, buffer)
-                        // There is no other way to make only this change durable.
-                        .and_then(|()| if durable { storage.flush(file) } else { Ok(()) })
-                        .map_err(|e| Operation::Write.failed(e))?;
+                let ranges = self.ranges(request, MAX_ZERO_RANGES, UNMAP)?;
+                self.check_durable(task.durable)?;
+                for (extent, unmap) in ranges {
+                    self.zero(extent, unmap && options.discard, &mut task)?;
                 }
-                Ok(0)
+                // There is no other way to make only this change durable.
+                Ok(if task.durable {
+                    Success::NeedsFlush
+                } else {
+                    Success::Done(0)
+                })
             }
             _ => Err(UNSUPPORTED),
         }
+    }
+
+    /// Nothing that has to be durable at once begins after a failed flush.
+    fn check_durable(&self, durable: bool) -> Result<(), Problem> {
+        if durable && self.has_lost_data() {
+            return Err(Problem::NotDurable);
+        }
+        Ok(())
     }
 
     fn check_writable(&self) -> Result<(), Problem> {
@@ -733,107 +810,120 @@ impl DiskIo {
         Ok(ranges?.into_iter().filter(|(extent, _)| extent.len != 0))
     }
 
-    fn read(
-        &self,
-        request: &mut Request,
-        file: BorrowedFd<'_>,
-        extent: Extent,
-        buffer: &mut Buffer,
-    ) -> Result<u64, Problem> {
+    fn read(&self, request: &mut Request, extent: Extent, task: Task<'_>) -> Result<(), Problem> {
         let storage = &*self.disk.0.storage;
-        self.transfer(extent, |at, position, left| {
-            let ranges = request.kernel_writes(at, left, MAX_KERNEL_RANGES);
-            let ranges = ranges.expect("the length was checked");
-            if self.is_aligned(ranges.ranges()) {
-                // SAFETY: the ranges are RAM of the request, which exists until this returns.
-                return unsafe { storage.read(file, ranges.ranges(), position) };
-            }
-            let buffer = buffer.get()?;
-            let len = left.min(Buffer::LEN as u64) as usize;
-            let range = range(&mut buffer[..len]);
-            // SAFETY: the range belongs to `buffer`.
-            let count = unsafe { storage.read(file, &[range], position) }?;
-            // Only what was read now. The rest can be from another request.
-            let written = request.write(at, &buffer[..count.min(len)]);
-            written.expect("the length was checked");
-            Ok(count)
-        })
-        .map_err(|(error, done)| Problem::Host {
-            operation: Operation::Read,
-            error: error.unwrap_or(io::ErrorKind::UnexpectedEof.into()),
-            done,
-        })?;
-        Ok(extent.len)
+        let Task { file, buffer, .. } = task;
+        self.transfer(
+            Operation::Read,
+            extent,
+            task.tracker,
+            |at, position, left| {
+                let ranges = request.kernel_writes(at, left, MAX_KERNEL_RANGES);
+                let ranges = ranges.expect("the length was checked");
+                if self.is_aligned(ranges.ranges()) {
+                    // SAFETY: the ranges are RAM of the request, which exists until this returns.
+                    return unsafe { storage.read(file, ranges.ranges(), position) };
+                }
+                let buffer = buffer.get()?;
+                let len = left.min(Buffer::LEN as u64) as usize;
+                let range = range(&mut buffer[..len]);
+                // SAFETY: the range belongs to `buffer`.
+                let count = unsafe { storage.read(file, &[range], position) }?;
+                // Only what was read now. The rest can be from another request.
+                let written = request.write(at, &buffer[..count.min(len)]);
+                written.expect("the length was checked");
+                Ok(count)
+            },
+        )
     }
 
-    fn write(
-        &self,
-        request: &Request,
-        file: BorrowedFd<'_>,
-        extent: Extent,
-        durable: bool,
-        buffer: &mut Buffer,
-    ) -> Result<(), Problem> {
+    fn write(&self, request: &Request, extent: Extent, task: Task<'_>) -> Result<(), Problem> {
         let storage = &*self.disk.0.storage;
-        self.transfer(extent, |at, position, left| {
-            let at = HEADER_LEN + at;
-            let ranges = request.kernel_reads(at, left, MAX_KERNEL_RANGES);
-            let ranges = ranges.expect("the length was checked");
-            if self.is_aligned(ranges.ranges()) {
-                // SAFETY: the ranges are RAM of the request, which exists until this returns.
-                return unsafe { storage.write(file, ranges.ranges(), position, durable) };
-            }
-            let buffer = buffer.get()?;
-            let data = &mut buffer[..left.min(Buffer::LEN as u64) as usize];
-            request.read(at, data).expect("the length was checked");
-            // SAFETY: the range belongs to `buffer`.
-            unsafe { storage.write(file, &[range(data)], position, durable) }
-        })
-        .map_err(|(error, _)| {
-            Operation::Write.failed(error.unwrap_or(io::ErrorKind::WriteZero.into()))
-        })
+        let Task {
+            file,
+            durable,
+            buffer,
+            ..
+        } = task;
+        self.transfer(
+            Operation::Write,
+            extent,
+            task.tracker,
+            |at, position, left| {
+                let at = HEADER_LEN + at;
+                let ranges = request.kernel_reads(at, left, MAX_KERNEL_RANGES);
+                let ranges = ranges.expect("the length was checked");
+                if self.is_aligned(ranges.ranges()) {
+                    // SAFETY: the ranges are RAM of the request, which exists until this returns.
+                    return unsafe { storage.write(file, ranges.ranges(), position, durable) };
+                }
+                let buffer = buffer.get()?;
+                let data = &mut buffer[..left.min(Buffer::LEN as u64) as usize];
+                request.read(at, data).expect("the length was checked");
+                // SAFETY: the range belongs to `buffer`.
+                unsafe { storage.write(file, &[range(data)], position, durable) }
+            },
+        )
     }
 
     /// Makes a range zero, whatever the host supports.
-    fn zero(
-        &self,
-        file: BorrowedFd<'_>,
-        extent: Extent,
-        unmap: bool,
-        buffer: &mut Buffer,
-    ) -> io::Result<()> {
+    fn zero(&self, extent: Extent, unmap: bool, task: &mut Task<'_>) -> Result<(), Problem> {
         let storage = &*self.disk.0.storage;
-        if storage.zero(file, extent.position, extent.len, unmap)? {
+        let file = task.file;
+        let failed = |e| Operation::Write.failed(e);
+        let is_zero = storage.zero(file, extent.position, extent.len, unmap);
+        if is_zero.map_err(failed)? {
             return Ok(());
         }
-        let buffer = buffer.get()?;
+        let buffer = task.buffer.get().map_err(failed)?;
         buffer.fill(0);
-        self.transfer(extent, |_, position, left| {
-            let zeros = &mut buffer[..left.min(Buffer::LEN as u64) as usize];
-            // SAFETY: the range belongs to `buffer`.
-            unsafe { storage.write(file, &[range(zeros)], position, false) }
-        })
-        .map_err(|(error, _)| error.unwrap_or(io::ErrorKind::WriteZero.into()))
+        self.transfer(
+            Operation::Write,
+            extent,
+            task.tracker,
+            |_, position, left| {
+                let zeros = &mut buffer[..left.min(Buffer::LEN as u64) as usize];
+                // SAFETY: the range belongs to `buffer`.
+                unsafe { storage.write(file, &[range(zeros)], position, false) }
+            },
+        )
     }
 
     /// Calls `step` until everything is done. It gets the number of bytes that are done, the
-    /// position on the disk and what is left, and returns how much it did. The error has the
-    /// number of bytes that are done, and no reason if the host makes no progress.
+    /// position on the disk and how much to do at most, and returns how much it did.
+    ///
+    /// The first step always happens, so that small requests end however often the device
+    /// stops.
     fn transfer(
         &self,
+        operation: Operation,
         extent: Extent,
+        tracker: &IoTracker,
         mut step: impl FnMut(u64, u64, u64) -> io::Result<usize>,
-    ) -> Result<(), (Option<io::Error>, u64)> {
+    ) -> Result<(), Problem> {
         let unit = u64::from(self.disk.0.alignment.offset);
         let mut done = 0;
         while done < extent.len {
-            let left = extent.len - done;
-            let count = step(done, extent.position + done, left).map_err(|e| (Some(e), done))?;
-            let count = (count as u64).min(left);
+            if done != 0 && tracker.wants_end() {
+                return Err(Problem::Interrupted);
+            }
+            let failed = |error| Problem::Host {
+                operation,
+                error,
+                done,
+            };
+            let len = (extent.len - done).min(MAX_STEP);
+            let count = step(done, extent.position + done, len).map_err(failed)?;
+            let count = (count as u64).min(len);
             // The next step must be aligned too, so it repeats a part of a block.
             let whole = count - count % unit;
             if whole == 0 {
-                return Err((None, done));
+                // No progress, and no reason.
+                let kind = match operation {
+                    Operation::Read => io::ErrorKind::UnexpectedEof,
+                    _ => io::ErrorKind::WriteZero,
+                };
+                return Err(failed(kind.into()));
             }
             done += whole;
         }
@@ -847,6 +937,44 @@ impl DiskIo {
             (range.iov_base as usize).is_multiple_of(memory as usize)
                 && range.iov_len.is_multiple_of(offset as usize)
         })
+    }
+}
+
+impl Work for DiskIo {
+    fn execute(&self, io: &mut IoInFlight, durable: bool, buffer: &mut Buffer) -> End {
+        self.execute(io, durable, buffer)
+    }
+
+    fn flush(&self, io: &mut IoInFlight) -> bool {
+        let disk = &*self.disk.0;
+        if self.has_lost_data() {
+            self.report_lost_data();
+            return false;
+        }
+        let result = disk.storage.flush(io.parts().1.as_fd());
+        if let Err(error) = &result {
+            self.report(format!("cannot {} the disk: {error}", Operation::Flush));
+            // Nobody else can have set it, because the flushes come one after another.
+            let _ = disk.flush_error.set(error.to_string());
+        }
+        result.is_ok()
+    }
+
+    fn has_lost_data(&self) -> bool {
+        self.disk.flush_error().is_some()
+    }
+
+    fn reply(&self, io: &IoInFlight, is_durable: bool) -> u32 {
+        let status = if is_durable {
+            Status::Ok
+        } else {
+            Status::IoError
+        };
+        reply(io.request(), status, 0)
+    }
+
+    fn thread_is_free(&self) {
+        self.signal.send();
     }
 }
 
@@ -883,18 +1011,15 @@ struct Blk {
 }
 
 impl Blk {
-    fn new(disk: Disk, signal: Signal, tracker: IoTracker) -> io::Result<Self> {
+    fn new(disk: Disk, signal: Signal, tracker: IoTracker, threads: usize) -> io::Result<Self> {
         let io = Arc::new(DiskIo {
             disk,
             signal: signal.clone(),
-            waiting: AtomicBool::new(false),
+            waiting: Mutex::new(false),
             failures: OnceLock::new(),
         });
-        let for_threads = Arc::clone(&io);
         let allowed = host::allowed(io.disk.0.file.as_fd());
-        let pool = Pool::new(allowed, move |io, durable, buffer| {
-            for_threads.execute(io, durable, buffer)
-        })?;
+        let pool = Pool::new(threads, allowed, Arc::clone(&io) as _, tracker.keep_vm())?;
         Ok(Self {
             io,
             pool,
@@ -920,6 +1045,8 @@ impl Blk {
             io,
             durable: self.durable,
         });
+        #[cfg(test)]
+        self.io.disk.0.storage.request_begun();
         Ok(None)
     }
 }
