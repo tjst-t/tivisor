@@ -57,7 +57,10 @@ const AMD_IOMMU_HOLE: AddressRange = AddressRange::constant(0xfd_0000_0000, 12 *
 const HIGH_RAM_START: u64 = 4 * GIB;
 /// End of low RAM for UEFI and direct boot (D-13, D-17).
 const LOW_RAM_END: u64 = 3 * GIB;
-const PCI_CONFIG_START: u64 = 0xe000_0000;
+
+/// PCI configuration space (MMCONFIG) for UEFI and direct boot. It has room for all 256
+/// buses.
+pub(crate) const PCI_CONFIG: AddressRange = AddressRange::constant(0xe000_0000, 256 * MIB);
 
 /// What a region is used for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,10 +189,10 @@ impl AddressMap {
             (MIB, low - MIB, RegionKind::Ram),
             (
                 LOW_RAM_END,
-                PCI_CONFIG_START - LOW_RAM_END,
+                PCI_CONFIG.start() - LOW_RAM_END,
                 RegionKind::PciWindow,
             ),
-            (PCI_CONFIG_START, 256 * MIB, RegionKind::PciConfig),
+            (PCI_CONFIG.start(), PCI_CONFIG.len(), RegionKind::PciConfig),
             (IOAPIC.start(), IOAPIC.len(), RegionKind::IoApic),
             (0xfed4_0000, 6 * PAGE_SIZE, RegionKind::Tpm),
             (HIGH_RAM_START, below_hole, RegionKind::Ram),

@@ -167,10 +167,11 @@ impl std::error::Error for BootError {
 /// Loads the kernel into the RAM of `vm` and prepares `vcpu`, the first one, to
 /// start it.
 ///
-/// The tables for the kernel describe the interrupt controllers and the power
-/// management, so the caller also has to call
-/// [`Interrupts::attach`](crate::interrupts::Interrupts::attach) and
-/// [`PowerManagement::attach`](crate::power::PowerManagement::attach).
+/// The tables for the kernel describe the interrupt controllers, the power management
+/// and the PCI root, so the caller also has to call
+/// [`Interrupts::attach`](crate::interrupts::Interrupts::attach),
+/// [`PowerManagement::attach`](crate::power::PowerManagement::attach) and
+/// [`PciRoot::attach`](crate::pci::PciRoot::attach).
 pub fn boot(vm: &Vm, vcpu: &mut Vcpu, source: &LinuxBoot) -> Result<(), BootError> {
     let plan = Plan::new(vm.address_map(), source)?;
 
@@ -179,7 +180,7 @@ pub fn boot(vm: &Vm, vcpu: &mut Vcpu, source: &LinuxBoot) -> Result<(), BootErro
     // The RAM of a new VM is zero, but the terminator should not depend on that.
     vm.write_ram(COMMAND_LINE, source.command_line)?;
     vm.write_ram(COMMAND_LINE + source.command_line.len() as u64, &[0])?;
-    vm.write_ram(acpi::START, &acpi::tables(&[vcpu.id()]))?;
+    vm.write_ram(acpi::START, &acpi::tables(&[vcpu.id()], vm.address_map()))?;
     vm.write_ram(ZERO_PAGE, &plan.zero_page)?;
     vm.write_ram(GDT, GDT_ENTRIES.map(u64::to_le_bytes).as_flattened())?;
     vm.write_ram(PAGE_TABLES, &identity_page_tables())?;

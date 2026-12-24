@@ -11,7 +11,9 @@ compile_error!("TiVisor supports only x86-64 Linux hosts");
 
 mod acpi;
 pub mod address_map;
+mod aml;
 pub mod bus;
+pub mod config_space;
 pub mod control;
 mod cpuid;
 pub mod host;
@@ -19,6 +21,7 @@ pub mod interrupts;
 mod ioapic;
 pub mod linux;
 mod memory;
+pub mod pci;
 pub mod power;
 pub mod range_map;
 pub mod serial;

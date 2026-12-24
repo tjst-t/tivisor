@@ -5,15 +5,17 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use tivisor::address_map::AddressMap;
 use tivisor::bus::{Bus, ConfigChange, DeviceBus};
+use tivisor::config_space::{ConfigSpace, Identity};
 use tivisor::control::{Control, ControlEnd};
 use tivisor::host::Host;
 use tivisor::linux::{self, LinuxBoot};
+use tivisor::pci::PciRoot;
 use tivisor::power::PowerManagement;
 use tivisor::serial::{self, Serial};
 use tivisor::vcpu::Stop;
@@ -271,6 +273,63 @@ impl Write for Channel {
     }
 }
 
+/// Counts the accesses to PCI configuration space, and can hide one of the two ways.
+#[derive(Default)]
+struct PciAccess {
+    hide_ports: bool,
+    ports: AtomicU32,
+    mmconfig: AtomicU32,
+}
+
+struct PciWatch<'a>(DeviceBus, &'a PciAccess);
+
+impl PciWatch<'_> {
+    /// Whether the access may reach the device.
+    fn port(&self, port: u16) -> bool {
+        let config = (0xcf8..0xd00).contains(&port);
+        if config {
+            self.1.ports.fetch_add(1, Ordering::Relaxed);
+        }
+        !(config && self.1.hide_ports)
+    }
+
+    fn mmio(&self, address: u64) {
+        if (0xe000_0000..0xf000_0000).contains(&address) {
+            self.1.mmconfig.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Bus for PciWatch<'_> {
+    fn port_read(&self, port: u16, data: &mut [u8]) -> Option<ConfigChange> {
+        self.port(port).then(|| self.0.port_read(port, data))?
+    }
+    fn port_write(&self, port: u16, data: &[u8]) -> Option<ConfigChange> {
+        self.port(port).then(|| self.0.port_write(port, data))?
+    }
+    fn mmio_read(&self, address: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        self.mmio(address);
+        self.0.mmio_read(address, data)
+    }
+    fn mmio_write(&self, address: u64, data: &[u8]) -> Option<ConfigChange> {
+        self.mmio(address);
+        self.0.mmio_write(address, data)
+    }
+}
+
+/// The host bridge and, in slot 5, a device that no driver uses.
+fn pci_root() -> PciRoot {
+    let device = ConfigSpace::new(&Identity {
+        vendor: 0x1234,
+        device: 0x5678,
+        class: [0xff, 0, 0],
+        ..Identity::default()
+    });
+    let mut root = PciRoot::new();
+    root.add(5, Arc::new(Mutex::new(device))).unwrap();
+    root
+}
+
 /// How a guest ended.
 #[derive(Debug, PartialEq, Eq)]
 struct End {
@@ -279,9 +338,15 @@ struct End {
 }
 
 /// Boots until `end` appears in the output. Returns the output.
-fn boot_until(ram: u64, initramfs: &[u8], command_line: &str, end: &str) -> String {
+fn boot_until(
+    ram: u64,
+    initramfs: &[u8],
+    command_line: &str,
+    pci: &PciAccess,
+    end: &str,
+) -> String {
     let watch = |text: &[u8], _: &PowerManagement| text.ends_with(end.as_bytes());
-    let (ended, text) = run(ram, initramfs, command_line, watch);
+    let (ended, text) = run(ram, initramfs, command_line, pci, watch);
     let stopped = End {
         vcpu: Stop::Requested,
         control: ControlEnd::Unused,
@@ -297,6 +362,7 @@ fn run(
     ram: u64,
     initramfs: &[u8],
     command_line: &str,
+    pci: &PciAccess,
     mut watch: impl FnMut(&[u8], &PowerManagement) -> bool + Send,
 ) -> (End, String) {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
@@ -317,11 +383,13 @@ fn run(
     let (bus, mut editor) = DeviceBus::new(map);
     vm.interrupts().attach(&mut editor).unwrap();
     let power = &PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
+    pci_root().attach(&mut editor).unwrap();
     let irq = vm.interrupts().line(serial::COM1_IRQ);
     let device = Arc::new(Serial::new(Channel(sender), irq));
     editor
         .add_ports(serial::COM1, serial::PORTS, device)
         .unwrap();
+    let bus = PciWatch(bus, pci);
     let (handle, control) = Control::new(editor);
     let control = std::thread::spawn(move || control.run());
 
@@ -365,7 +433,8 @@ const LAST_LINE: &str = "TiVisor: timer works.\r\n";
 #[test]
 fn linux_runs_a_program_from_the_initramfs() {
     let initramfs = cpio("init", &elf(init()));
-    let text = boot_until(256 * MIB, &initramfs, COMMAND_LINE, LAST_LINE);
+    let pci = PciAccess::default();
+    let text = boot_until(256 * MIB, &initramfs, COMMAND_LINE, &pci, LAST_LINE);
     let has = |line: &str| assert!(text.contains(line), "no {line:?} in:\n{text}");
 
     has("TiVisor: init started.\r\n");
@@ -407,6 +476,12 @@ fn linux_runs_a_program_from_the_initramfs() {
     ] {
         has(&format!("BIOS-e820: [mem 0x{range}"));
     }
+    has("PCI: Using configuration type 1 for base access");
+    has("[mem 0xe0000000-0xefffffff] has been reserved");
+    finds_the_pci_devices(&text);
+    assert!(pci.ports.into_inner() > 0);
+    // Linux uses MMCONFIG for the registers after 0xFF.
+    assert!(pci.mmconfig.into_inner() > 0);
     for problem in [
         "WARNING:",
         "BUG:",
@@ -428,15 +503,50 @@ fn linux_runs_a_program_from_the_initramfs() {
         "ACPI Exception",
         "ACPI: Unable",
         "AcpiEnable",
+        "PCI: Fatal",
+        "PCI: not using",
+        "PCI: Ignoring",
+        "conflict",
+        "can't claim",
     ] {
         assert!(!text.contains(problem), "{problem:?} in:\n{text}");
     }
 }
 
+fn finds_the_pci_devices(text: &str) {
+    for line in [
+        "for domain 0000 [bus 00-ff]",
+        "PCI: Using host bridge windows from ACPI",
+        "ACPI: PCI Root Bridge [PCI0] (domain 0000 [bus 00-ff])",
+        "pci_bus 0000:00: root bus resource [io  0x1000-0xffff window]",
+        "pci_bus 0000:00: root bus resource [mem 0xc0000000-0xdfffffff window]",
+        "pci_bus 0000:00: root bus resource [bus 00-ff]",
+        "pci 0000:00:00.0: [8086:29c0] type 00 class 0x060000",
+        "pci 0000:00:05.0: [1234:5678] type 00 class 0xff0000",
+    ] {
+        assert!(text.contains(line), "no {line:?} in:\n{text}");
+    }
+    let count = text.lines().filter(|l| l.contains("] type 0")).count();
+    assert_eq!(count, 2, "no other functions in:\n{text}");
+}
+
+#[test]
+fn linux_finds_the_pci_devices_with_mmconfig_alone() {
+    let initramfs = cpio("init", &elf(init()));
+    let pci = PciAccess {
+        hide_ports: true,
+        ..PciAccess::default()
+    };
+    let text = boot_until(256 * MIB, &initramfs, COMMAND_LINE, &pci, LAST_LINE);
+    assert!(!text.contains("PCI: Using configuration type 1"), "{text}");
+    finds_the_pci_devices(&text);
+}
+
 #[test]
 fn linux_receives_the_power_button_twice_and_turns_the_power_off() {
     let initramfs = cpio("init", &elf(power_init()));
-    let (end, text) = run(256 * MIB, &initramfs, COMMAND_LINE, |text, power| {
+    let pci = PciAccess::default();
+    let (end, text) = run(256 * MIB, &initramfs, COMMAND_LINE, &pci, |text, power| {
         let count = |line: &[u8]| text.windows(line.len()).filter(|w| *w == line).count();
         let ready = text.ends_with(b"TiVisor: ready.\r\n");
         // The second press only comes after the program has seen the first.
@@ -464,7 +574,8 @@ fn linux_finds_a_large_initramfs_next_to_the_kernel_limit() {
     // continues above 4 GiB.
     let mut initramfs = cpio("init", &elf(init()));
     initramfs.resize(64 << 20, 0);
-    let text = boot_until(4096 * MIB, &initramfs, COMMAND_LINE, LAST_LINE);
+    let pci = PciAccess::default();
+    let text = boot_until(4096 * MIB, &initramfs, COMMAND_LINE, &pci, LAST_LINE);
     for line in [
         "RAMDISK: [mem 0x7c000000-0x7fffffff]",
         "0000000100000000-0x000000013fffffff] usable",
@@ -588,4 +699,120 @@ fn read<const N: usize>(vm: &Vm, address: u64) -> [u8; N] {
     let mut data = [0; N];
     vm.read_ram(address, &mut data).unwrap();
     data
+}
+
+// Accesses random places in and around configuration space in every width, 20000 times.
+// Then stores the ID of the host bridge as both ways return it, and resets the VM.
+machine_code!(
+    random_accesses,
+    "mov esp, 0x9000",
+    "mov r8, 0x9e3779b97f4a7c15",
+    "mov r9d, 20000",
+    "2: mov rax, r8", // xorshift
+    "shl rax, 13",
+    "xor r8, rax",
+    "mov rax, r8",
+    "shr rax, 7",
+    "xor r8, rax",
+    "mov rax, r8",
+    "shl rax, 17",
+    "xor r8, rax",
+    // MMCONFIG: anywhere, or near the host bridge. The offsets are not aligned, so
+    // accesses cross registers, pages and the ends of the range.
+    "mov ebx, r8d",
+    "and ebx, 0xfffffff",
+    "bt r8, 40",
+    "jc 3f",
+    "and ebx, 0x1fff",
+    "3: mov eax, 0xdffffff8",
+    "add rbx, rax",
+    "mov al, [rbx]",
+    "mov ax, [rbx]",
+    "mov eax, [rbx]",
+    "mov rax, [rbx]",
+    "mov [rbx], r8b",
+    "mov [rbx], r8w",
+    "mov [rbx], r8d",
+    "mov [rbx], r8",
+    // Ports 0xCF0 to 0xD0F, except for the byte that resets the VM.
+    "mov edx, r8d",
+    "shr edx, 12",
+    "and edx, 0x1f",
+    "add edx, 0xcf0",
+    "call 5f",
+    // The data register with a valid address.
+    "mov eax, r8d",
+    "and eax, 0x1ffff",
+    "or eax, 0x80000000",
+    "mov edx, 0xcf8",
+    "out dx, eax",
+    "mov edx, r8d",
+    "shr edx, 20",
+    "and edx, 3",
+    "add edx, 0xcfc",
+    "call 5f",
+    "dec r9d",
+    "jnz 2b",
+    "mov edi, 0x8000",
+    "mov edx, 0xcf8",
+    "mov eax, 0x80000000",
+    "out dx, eax",
+    "mov edx, 0xcfc",
+    "in eax, dx",
+    "mov [rdi], eax",
+    "mov ebx, 0xe0000000",
+    "mov eax, [rbx]",
+    "mov [rdi + 4], eax",
+    "mov edx, 0xcf9",
+    "mov al, 6",
+    "out dx, al",
+    "mov dword ptr [rdi], 0", // must not run
+    "ud2",
+    // Reads and writes the port in `edx`.
+    "5: in al, dx",
+    "in ax, dx",
+    "in eax, dx",
+    "mov eax, r8d",
+    "out dx, ax",
+    "out dx, eax",
+    "cmp edx, 0xcf9",
+    "je 6f",
+    "out dx, al",
+    "6: ret",
+);
+
+#[test]
+fn random_configuration_accesses_do_not_stop_the_vm() {
+    let (sender, finished) = mpsc::channel();
+    // A guest that hangs fails the test instead of blocking it.
+    std::thread::spawn(move || {
+        let host = Host::open().expect("these tests need a host that passes `tivisor check`");
+        let map = AddressMap::direct_boot(256 * MIB).unwrap();
+        let vm = VmBuilder::new(&host, &map).unwrap().build();
+        let mut vcpu = vm.create_vcpu(0).unwrap();
+        let source = LinuxBoot {
+            kernel: &kernel_with(random_accesses()),
+            initramfs: &[],
+            command_line: b"",
+        };
+        linux::boot(&vm, &mut vcpu, &source).unwrap();
+        let (bus, mut editor) = DeviceBus::new(map);
+        pci_root().attach(&mut editor).unwrap();
+        let (handle, control) = Control::new(editor);
+        let control = std::thread::spawn(move || control.run());
+        let stop = vcpu.run(&bus, &handle, &AtomicBool::new(false));
+        let end = End {
+            vcpu: stop.unwrap_or_else(|e| panic!("{e}")),
+            control: control.join().unwrap(),
+        };
+        sender.send((end, read::<8>(&vm, 0x8000))).unwrap();
+    });
+    let (end, ids) = finished.recv_timeout(TIMEOUT).expect("the guest ends");
+    let reset = End {
+        vcpu: Stop::Terminated,
+        control: ControlEnd::ResetRequested,
+    };
+    assert_eq!(end, reset);
+    let id = [0x86, 0x80, 0xc0, 0x29];
+    assert_eq!(ids, *[id, id].as_flattened());
 }

@@ -1,14 +1,18 @@
 //! ACPI tables for guests without firmware (S-K3, S-A1).
 //!
-//! They describe only hardware that exists: the interrupt controllers and the power
-//! management. The layouts come from the ACPI specification, chapter 5.2, and the
-//! encoding of the DSDT from chapter 20.
+//! They describe only hardware that exists: the interrupt controllers, the power
+//! management and the PCI root. The layouts come from the ACPI specification,
+//! chapter 5.2, and the encoding of the DSDT from chapter 20. The MCFG is defined in
+//! the PCI Firmware Specification.
 
-use crate::address_map::{IOAPIC, LAPIC};
+use crate::address_map::{AddressMap, IOAPIC, LAPIC, PCI_CONFIG, RegionKind};
+use crate::aml::{self, Window};
 use crate::ioapic;
+use crate::pci::{CONFIG_PORTS, CONFIG_PORTS_LEN};
 use crate::power::{
     PM1_CONTROL, PM1_CONTROL_LEN, PM1_EVENT, PM1_EVENT_LEN, SCI_INPUT, SLEEP_TYPE_S5,
 };
+use crate::range_map::AddressRange;
 
 /// Where the tables are. Guests search this range for the RSDP, on 16-byte
 /// boundaries.
@@ -20,9 +24,14 @@ const CREATOR_ID: &[u8; 4] = b"TIVI";
 const HEADER_LEN: usize = 36;
 const RSDP_LEN: usize = 36;
 
-/// Builds the tables for vCPUs with these APIC IDs. The result belongs at [`START`]
-/// and begins with the RSDP.
-pub(crate) fn tables(apic_ids: &[u32]) -> Vec<u8> {
+/// Ports for PCI devices. The devices of the VMM all use lower ports (S-A3).
+const PCI_PORTS: AddressRange = AddressRange::constant(0x1000, 0xf000);
+/// Buses that MMCONFIG has room for. Each needs 1 MiB.
+const PCI_BUSES: AddressRange = AddressRange::constant(0, PCI_CONFIG.len() >> 20);
+
+/// Builds the tables for vCPUs with these APIC IDs and this layout. The result belongs
+/// at [`START`] and begins with the RSDP.
+pub(crate) fn tables(apic_ids: &[u32], map: &AddressMap) -> Vec<u8> {
     let mut tables = vec![0; RSDP_LEN];
     // Returns the address of the table. The FACS needs the alignment.
     let mut add = |table: &[u8]| {
@@ -32,8 +41,8 @@ pub(crate) fn tables(apic_ids: &[u32]) -> Vec<u8> {
         address
     };
     let facs = add(&facs());
-    let dsdt = add(&dsdt());
-    let listed = [add(&fadt(facs, dsdt)), add(&madt(apic_ids))];
+    let dsdt = add(&dsdt(map));
+    let listed = [add(&fadt(facs, dsdt)), add(&madt(apic_ids)), add(&mcfg())];
     let xsdt = add(&xsdt(&listed));
     tables[..RSDP_LEN].copy_from_slice(&rsdp(xsdt));
     tables
@@ -98,8 +107,9 @@ fn facs() -> [u8; 64] {
 /// machine is always in ACPI mode, the PM timer and the general-purpose events.
 fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
     const LEN: usize = 276;
-    // Boot architecture flags: ISA devices such as COM1 can exist, but no VGA, no ASPM
-    // and no RTC. The flag for a keyboard controller is not set either.
+    // Boot architecture flags: ISA devices such as COM1 can exist, but no VGA and no
+    // RTC. The flag for a keyboard controller is not set either. The guest must not
+    // control ASPM (bit 4), because the host manages the only links that are real.
     const BOOT_ARCHITECTURE: u16 = 1 << 0 | 1 << 2 | 1 << 4 | 1 << 5;
     // WBINVD works, C1 works on all processors, and the fixed registers have no sleep
     // button and no RTC event. They have a power button, because bit 4 is not set.
@@ -140,20 +150,59 @@ fn port_registers(port: u16, len: u8) -> [u8; 12] {
     address
 }
 
-/// The AML code. It only defines `Name (_S5, Package {type, type, 0, 0})`, the values
-/// that turn the power off. The other sleep states are not offered (S-A5).
-fn dsdt() -> Vec<u8> {
-    const NAME: u8 = 0x08;
-    const PACKAGE: u8 = 0x12;
-    const BYTE: u8 = 0x0a;
-    const ZERO: u8 = 0x00;
-    let mut code = vec![NAME];
-    code.extend(b"_S5_");
-    // The length counts itself and everything after it. The package has 4 elements.
-    code.extend([PACKAGE, 8, 4]);
-    code.extend([BYTE, SLEEP_TYPE_S5, BYTE, SLEEP_TYPE_S5, ZERO, ZERO]);
+/// The AML code: the values that turn the power off, and the PCI root. The other sleep
+/// states are not offered (S-A5).
+fn dsdt(map: &AddressMap) -> Vec<u8> {
+    const PCI_EXPRESS_ROOT: u16 = 0x0a08;
+    const PCI_ROOT: u16 = 0x0a03;
+    const RESERVED_RESOURCES: u16 = 0x0c02;
+
+    let sleep_type = || aml::integer(SLEEP_TYPE_S5.into());
+    let s5 = aml::package([sleep_type(), sleep_type(), aml::integer(0), aml::integer(0)]);
+
+    // The root uses the configuration ports itself and passes the windows on. Exactly
+    // the addresses in the windows can hold BARs (S-E4).
+    let mut resources = vec![
+        aml::window(Window::Buses, PCI_BUSES),
+        aml::ports(CONFIG_PORTS, CONFIG_PORTS_LEN),
+        aml::window(Window::Ports, PCI_PORTS),
+    ];
+    let windows = map.regions().filter(|r| r.kind == RegionKind::PciWindow);
+    resources.extend(windows.map(|r| aml::window(Window::Memory, r.range)));
+    let root = aml::device(
+        b"PCI0",
+        &[
+            aml::name(b"_HID", &aml::pnp_id(PCI_EXPRESS_ROOT)),
+            aml::name(b"_CID", &aml::pnp_id(PCI_ROOT)),
+            aml::name(b"_UID", &aml::integer(0)),
+            aml::name(b"_CRS", &aml::resources(&resources)),
+        ],
+    );
+    // The PCI Firmware Specification wants MMCONFIG to be reserved outside the root.
+    let reserved = aml::device(
+        b"RES0",
+        &[
+            aml::name(b"_HID", &aml::pnp_id(RESERVED_RESOURCES)),
+            aml::name(b"_UID", &aml::integer(1)),
+            aml::name(b"_CRS", &aml::resources(&[aml::fixed_memory(PCI_CONFIG)])),
+        ],
+    );
+    let code = [
+        aml::name(b"_S5_", &s5),
+        aml::scope(b"_SB_", &[root, reserved]),
+    ];
     // Revision 2 makes integers 64 bits wide.
-    table(b"DSDT", 2, &code)
+    table(b"DSDT", 2, &code.concat())
+}
+
+/// The position of MMCONFIG and the buses in it (S-E1).
+fn mcfg() -> Vec<u8> {
+    let mut content = vec![0; 8]; // reserved
+    content.extend(PCI_CONFIG.start().to_le_bytes());
+    let last_bus = (PCI_BUSES.end() - 1) as u8;
+    content.extend([0, 0, PCI_BUSES.start() as u8, last_bus]); // segment 0
+    content.extend([0; 4]); // reserved
+    table(b"MCFG", 1, &content)
 }
 
 /// The interrupt controllers. It must match the hardware (S-A3).
@@ -210,6 +259,10 @@ mod tests {
         table.to_vec()
     }
 
+    fn map() -> AddressMap {
+        AddressMap::direct_boot(2 << 20).unwrap()
+    }
+
     fn number(data: &[u8]) -> u64 {
         let mut bytes = [0; 8];
         bytes[..data.len()].copy_from_slice(data);
@@ -230,10 +283,10 @@ mod tests {
     }
 
     #[test]
-    fn the_xsdt_lists_the_fadt_and_the_madt() {
-        let tables = listed_tables(&tables(&[0]));
+    fn the_xsdt_lists_all_tables() {
+        let tables = listed_tables(&tables(&[0], &map()));
         let signatures: Vec<_> = tables.iter().map(|t| &t[..4]).collect();
-        assert_eq!(signatures, [b"FACP", b"APIC"]);
+        assert_eq!(signatures, [b"FACP", b"APIC", b"MCFG"]);
     }
 
     #[test]
@@ -249,7 +302,7 @@ mod tests {
 
     #[test]
     fn fadt_describes_the_power_management() {
-        let tables = tables(&[0]);
+        let tables = tables(&[0], &map());
         let fadt = &listed_tables(&tables)[0];
         assert_eq!((fadt.len(), fadt[8], fadt[131]), (276, 6, 3));
 
@@ -287,11 +340,44 @@ mod tests {
     }
 
     #[test]
-    fn dsdt_offers_only_the_power_off_state() {
-        let mut code = *b"\x08_S5_\x12\x08\x04\x0a?\x0a?\0\0";
-        code[9] = SLEEP_TYPE_S5;
-        code[11] = SLEEP_TYPE_S5;
-        assert_eq!(dsdt()[36..], code);
+    fn mcfg_describes_mmconfig() {
+        let mcfg = mcfg();
+        assert_eq!(sum(&mcfg), 0);
+        assert_eq!((mcfg.len(), mcfg[8]), (60, 1));
+        assert_eq!(mcfg[36..44], [0; 8]);
+        assert_eq!(number(&mcfg[44..52]), 0xe000_0000);
+        assert_eq!(mcfg[52..], [0, 0, 0, 0xff, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dsdt_describes_the_power_off_state_and_the_pci_root() {
+        let dsdt = dsdt(&map());
+        assert_eq!(sum(&dsdt), 0);
+        let code = [
+            &b"\x08_S5_\x12\x06\x04\0\0\0\0"[..],
+            b"\x10\x45\x0a\\_SB_",
+            b"\x5b\x82\x4e\x06PCI0",
+            b"\x08_HID\x0c\x41\xd0\x0a\x08",
+            b"\x08_CID\x0c\x41\xd0\x0a\x03",
+            b"\x08_UID\x00",
+            b"\x08_CRS\x11\x48\x04\x0a\x44",
+            // Buses 0 to 0xFF.
+            b"\x88\x0d\0\x02\x0c\0\0\0\0\0\xff\0\0\0\0\x01",
+            b"\x47\x01\xf8\x0c\xf8\x0c\x01\x08",
+            // Ports 0x1000 to 0xFFFF.
+            b"\x88\x0d\0\x01\x0c\x03\0\0\0\x10\xff\xff\0\0\0\xf0",
+            // Memory from 0xC0000000 to 0xDFFFFFFF.
+            b"\x87\x17\0\0\x0c\x01\0\0\0\0\0\0\0\xc0",
+            b"\xff\xff\xff\xdf\0\0\0\0\0\0\0\x20",
+            b"\x79\0",
+            b"\x5b\x82\x2cRES0",
+            b"\x08_HID\x0c\x41\xd0\x0c\x02",
+            b"\x08_UID\x01",
+            b"\x08_CRS\x11\x11\x0a\x0e",
+            b"\x86\x09\0\x01\0\0\0\xe0\0\0\0\x10",
+            b"\x79\0",
+        ];
+        assert_eq!(dsdt[36..], code.concat());
     }
 
     #[test]
