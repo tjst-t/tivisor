@@ -52,6 +52,8 @@ impl ControlHandle {
 pub enum ControlEnd {
     /// The guest asked for a reset.
     ResetRequested,
+    /// The guest turned its power off (S-V6).
+    PoweredOff,
     /// Every [`ControlHandle`] was dropped.
     Unused,
 }
@@ -78,6 +80,7 @@ impl Control {
             let result = match change {
                 ConfigChange::MoveMmio { from, to } => self.editor.move_mmio(from, to),
                 ConfigChange::Reset => return ControlEnd::ResetRequested,
+                ConfigChange::PowerOff => return ControlEnd::PoweredOff,
             };
             // The requester waits for the answer, unless its thread panicked.
             let _ = reply.send(result);
@@ -274,7 +277,16 @@ mod tests {
     }
 
     #[test]
-    fn a_reset_ends_every_request() {
+    fn a_reset_and_a_power_off_end_every_request() {
+        for (change, end) in [
+            (ConfigChange::Reset, ControlEnd::ResetRequested),
+            (ConfigChange::PowerOff, ControlEnd::PoweredOff),
+        ] {
+            ends_every_request(change, end);
+        }
+    }
+
+    fn ends_every_request(change: ConfigChange, end: ControlEnd) {
         const THREADS: u64 = 8;
         let (_bus, editor) = bus();
         let (handle, control) = Control::new(editor);
@@ -284,7 +296,7 @@ mod tests {
                 let (handle, sent) = (handle.clone(), Arc::clone(&sent));
                 spawn(move || {
                     sent.fetch_add(1, Ordering::SeqCst);
-                    handle.request(ConfigChange::Reset)
+                    handle.request(change)
                 })
             })
             .collect();
@@ -292,12 +304,12 @@ mod tests {
             thread::yield_now();
         }
         let ended = spawn(move || control.run());
-        assert_eq!(ended.recv_timeout(TIMEOUT), Ok(ControlEnd::ResetRequested));
+        assert_eq!(ended.recv_timeout(TIMEOUT), Ok(end));
         for outcome in outcomes {
             assert_eq!(outcome.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
         }
         // Requests after the end do not wait either.
-        let late = spawn(move || handle.request(ConfigChange::Reset));
+        let late = spawn(move || handle.request(change));
         assert_eq!(late.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
     }
 }

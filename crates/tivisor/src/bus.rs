@@ -24,6 +24,8 @@ pub enum ConfigChange {
     },
     /// Reset the VM.
     Reset,
+    /// End the VM, because the guest turned its power off.
+    PowerOff,
 }
 
 /// Receives port and MMIO accesses of the guest.

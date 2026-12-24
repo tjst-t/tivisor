@@ -19,6 +19,7 @@ pub mod interrupts;
 mod ioapic;
 pub mod linux;
 mod memory;
+pub mod power;
 pub mod range_map;
 pub mod serial;
 pub mod vcpu;

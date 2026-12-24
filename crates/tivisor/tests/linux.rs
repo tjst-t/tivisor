@@ -14,6 +14,7 @@ use tivisor::bus::{Bus, ConfigChange, DeviceBus};
 use tivisor::control::{Control, ControlEnd};
 use tivisor::host::Host;
 use tivisor::linux::{self, LinuxBoot};
+use tivisor::power::PowerManagement;
 use tivisor::serial::{self, Serial};
 use tivisor::vcpu::Stop;
 use tivisor::vm::{Vm, VmBuilder};
@@ -121,6 +122,96 @@ machine_code!(
     "7: .quad 0, 100000000",
 );
 
+// Reports each press of the power button, and turns the power off after the second.
+machine_code!(
+    power_init,
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 13f]",
+    "lea rsi, [rip + 12f]",
+    "mov rdx, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 14f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov ebx, eax",
+    "mov r12d, 2",
+    "sub rsp, 4096",
+    "lea rsi, [rip + 5f]",
+    "mov edx, 16",
+    "call 2f",
+    "3: xor eax, eax", // read one event
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 24",
+    "call 4f",
+    "cmp dword ptr [rsp + 16], 0x740001", // EV_KEY, KEY_POWER
+    "jne 3b",
+    "cmp dword ptr [rsp + 20], 1", // pressed
+    "jne 3b",
+    "lea rsi, [rip + 6f]",
+    "mov edx, 18",
+    "call 2f",
+    "dec r12d",
+    "jnz 3b",
+    // Print /proc/interrupts.
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 15f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 16f]",
+    "lea rsi, [rip + 15f]",
+    "mov rdx, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 17f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov ebx, eax",
+    "7: xor eax, eax", // read
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 4096",
+    "call 4f",
+    "mov edx, eax",
+    "mov rsi, rsp",
+    "test eax, eax",
+    "jz 8f",
+    "call 2f",
+    "jmp 7b",
+    "8: mov eax, 169", // reboot
+    "mov edi, 0xfee1dead",
+    "mov esi, 672274793",
+    "mov edx, 0x4321fedc", // LINUX_REBOOT_CMD_POWER_OFF
+    "call 4f",
+    "ud2",
+    // Writes `edx` bytes at `rsi` to the console.
+    "2: mov eax, 1",
+    "xor edi, edi",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "mov eax, 60", // exit
+    "syscall",
+    "5: .ascii \"TiVisor: ready.\\n\"",
+    "6: .ascii \"TiVisor: pressed.\\n\"",
+    "12: .asciz \"/dev\"",
+    "13: .asciz \"devtmpfs\"",
+    "14: .asciz \"/dev/input/event0\"",
+    "15: .asciz \"/proc\"",
+    "16: .asciz \"proc\"",
+    "17: .asciz \"/proc/interrupts\"",
+);
+
 /// A static ELF executable that consists of `code`.
 fn elf(code: &[u8]) -> Vec<u8> {
     const BASE: u64 = 0x40_0000;
@@ -180,8 +271,34 @@ impl Write for Channel {
     }
 }
 
+/// How a guest ended.
+#[derive(Debug, PartialEq, Eq)]
+struct End {
+    vcpu: Stop,
+    control: ControlEnd,
+}
+
 /// Boots until `end` appears in the output. Returns the output.
 fn boot_until(ram: u64, initramfs: &[u8], command_line: &str, end: &str) -> String {
+    let watch = |text: &[u8], _: &PowerManagement| text.ends_with(end.as_bytes());
+    let (ended, text) = run(ram, initramfs, command_line, watch);
+    let stopped = End {
+        vcpu: Stop::Requested,
+        control: ControlEnd::Unused,
+    };
+    assert_eq!(ended, stopped, "{text}");
+    assert!(text.contains(end), "{end:?} did not appear:\n{text}");
+    text
+}
+
+/// Boots until the guest ends itself, the time is over, or `watch` returns true. That
+/// function is called with all of the output each time there is more.
+fn run(
+    ram: u64,
+    initramfs: &[u8],
+    command_line: &str,
+    mut watch: impl FnMut(&[u8], &PowerManagement) -> bool + Send,
+) -> (End, String) {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
     let map = AddressMap::direct_boot(ram).unwrap();
     let vm = VmBuilder::new(&host, &map).unwrap().build();
@@ -199,6 +316,7 @@ fn boot_until(ram: u64, initramfs: &[u8], command_line: &str, end: &str) -> Stri
     let (sender, output) = mpsc::channel();
     let (bus, mut editor) = DeviceBus::new(map);
     vm.interrupts().attach(&mut editor).unwrap();
+    let power = &PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
     let irq = vm.interrupts().line(serial::COM1_IRQ);
     let device = Arc::new(Serial::new(Channel(sender), irq));
     editor
@@ -210,35 +328,35 @@ fn boot_until(ram: u64, initramfs: &[u8], command_line: &str, end: &str) -> Stri
     let kicker = &Kicker::for_this_thread();
     let (stop, returned) = (&AtomicBool::new(false), &AtomicBool::new(false));
     let start = Instant::now();
-    let (found, text) = std::thread::scope(|s| {
+    let (vcpu_end, text) = std::thread::scope(|s| {
         let watcher = s.spawn(move || {
             let mut text = Vec::new();
-            let mut found = false;
-            while !found && !returned.load(Ordering::SeqCst) && start.elapsed() < TIMEOUT {
+            let mut done = false;
+            while !done && !returned.load(Ordering::SeqCst) && start.elapsed() < TIMEOUT {
                 if let Ok(data) = output.recv_timeout(Duration::from_millis(100)) {
                     text.extend(data);
-                    found = text.ends_with(end.as_bytes());
+                    done = watch(&text, power);
                 }
             }
             kicker.stop(stop, returned);
             text.extend(output.try_iter().flatten());
-            (found, String::from_utf8_lossy(&text).into_owned())
+            String::from_utf8_lossy(&text).into_owned()
         });
         let result = vcpu.run(&bus, &handle, stop);
         returned.store(true, Ordering::SeqCst);
-        let (found, text) = watcher.join().unwrap();
+        let text = watcher.join().unwrap();
         match result {
-            Ok(Stop::Requested) => {}
-            Ok(other) => panic!("the guest ended with {other:?}:\n{text}"),
+            Ok(stop) => (stop, text),
             Err(e) => panic!("{e}\n{text}"),
         }
-        (found, text)
     });
     println!("{text}\nran for {:?}", start.elapsed());
-    assert!(found, "{end:?} did not appear:\n{text}");
     drop(handle);
-    assert_eq!(control.join().unwrap(), ControlEnd::Unused);
-    text
+    let end = End {
+        vcpu: vcpu_end,
+        control: control.join().unwrap(),
+    };
+    (end, text)
 }
 
 const COMMAND_LINE: &str = "console=ttyS0 panic=-1 reboot=t";
@@ -304,9 +422,40 @@ fn linux_runs_a_program_from_the_initramfs() {
         "APIC timer disabled",
         "MADT or MP tables are not detected",
         "nobody cared",
+        "ACPI Error",
+        "ACPI Warning",
+        "ACPI BIOS",
+        "ACPI Exception",
+        "ACPI: Unable",
+        "AcpiEnable",
     ] {
         assert!(!text.contains(problem), "{problem:?} in:\n{text}");
     }
+}
+
+#[test]
+fn linux_receives_the_power_button_twice_and_turns_the_power_off() {
+    let initramfs = cpio("init", &elf(power_init()));
+    let (end, text) = run(256 * MIB, &initramfs, COMMAND_LINE, |text, power| {
+        let count = |line: &[u8]| text.windows(line.len()).filter(|w| *w == line).count();
+        let ready = text.ends_with(b"TiVisor: ready.\r\n");
+        // The second press only comes after the program has seen the first.
+        let first = text.ends_with(b"TiVisor: pressed.\r\n") && count(b"pressed.") == 1;
+        if ready || first {
+            power.press_power_button();
+        }
+        false
+    });
+    let powered_off = End {
+        vcpu: Stop::Terminated,
+        control: ControlEnd::PoweredOff,
+    };
+    assert_eq!(end, powered_off, "{text}");
+    assert_eq!(text.matches("TiVisor: pressed.").count(), 2, "{text}");
+    let sci = text.lines().find(|l| l.ends_with("acpi"));
+    let sci: Vec<_> = sci.expect("the SCI").split_whitespace().collect();
+    assert_eq!(sci, ["9:", "2", "IO-APIC", "9-fasteoi", "acpi"]);
+    assert!(text.contains("ACPI: PM: (supports S0 S5)"), "{text}");
 }
 
 #[test]

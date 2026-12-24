@@ -2,7 +2,7 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM.
 
-> **Status: early development.** The specification and design are written, and the implementation has just started. The library can boot a Linux kernel with an initramfs on a single vCPU, with output on an interrupt-driven serial port. There are no disks or network devices yet, and no command to start a VM.
+> **Status: early development.** The specification and design are written, and the implementation has just started. The library can boot a Linux kernel with an initramfs on a single vCPU, with output on an interrupt-driven serial port. It can press the guest's power button, and the guest can turn the power off. There are no disks or network devices yet, and no command to start a VM.
 
 The name combines Ti (titanium — strong and light) with *hypervisor*. It is unrelated to the ARM research hypervisor "T-Visor".
 
