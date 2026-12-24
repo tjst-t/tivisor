@@ -25,6 +25,7 @@ pub mod linux;
 mod memory;
 pub mod pci;
 mod pci_layout;
+mod pm_timer;
 pub mod power;
 pub mod range_map;
 pub mod rtc;

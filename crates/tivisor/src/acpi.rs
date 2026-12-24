@@ -9,8 +9,9 @@ use crate::address_map::{AddressMap, IOAPIC, LAPIC, PCI_CONFIG, RegionKind};
 use crate::aml::{self, Window};
 use crate::ioapic;
 use crate::pci::{CONFIG_PORTS, CONFIG_PORTS_LEN};
+use crate::pm_timer;
 use crate::power::{
-    PM1_CONTROL, PM1_CONTROL_LEN, PM1_EVENT, PM1_EVENT_LEN, SCI_INPUT, SLEEP_TYPE_S5,
+    PM_TIMER, PM1_CONTROL, PM1_CONTROL_LEN, PM1_EVENT, PM1_EVENT_LEN, SCI_INPUT, SLEEP_TYPE_S5,
 };
 use crate::range_map::AddressRange;
 use crate::rtc;
@@ -103,7 +104,7 @@ fn facs() -> [u8; 64] {
 /// The fixed hardware (S-A1, S-A2).
 ///
 /// Registers that do not exist have the address 0: the SMI command port, because the
-/// machine is always in ACPI mode, the PM timer and the general-purpose events.
+/// machine is always in ACPI mode, and the general-purpose events.
 fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
     const LEN: usize = 276;
     // Boot architecture flags: ISA devices such as COM1 can exist, but no VGA. The
@@ -111,11 +112,15 @@ fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
     // (bit 4), because the host manages the only links that are real.
     const BOOT_ARCHITECTURE: u16 = 1 << 0 | 1 << 2 | 1 << 4;
     // WBINVD works, C1 works on all processors, and the fixed registers have no sleep
-    // button and no RTC event. They have a power button, because bit 4 is not set.
-    const FLAGS: u32 = 1 << 0 | 1 << 2 | 1 << 5 | 1 << 6;
+    // button and no RTC event. They have a power button, because bit 4 is not set. The PM
+    // timer has 32 bits instead of 24 (bit 8).
+    const FLAGS: u32 = 1 << 0 | 1 << 2 | 1 << 5 | 1 << 6 | 1 << 8;
     // Latencies above 100 and 1000 mean that C2 and C3 do not exist.
     const NO_C2: u16 = 101;
     const NO_C3: u16 = 1001;
+    // Sizes of the accesses to registers.
+    const WORD_ACCESS: u8 = 2;
+    const DWORD_ACCESS: u8 = 3;
 
     // The offsets include the header, as in the specification.
     let mut fadt = [0; LEN];
@@ -127,7 +132,9 @@ fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
     put(46, &u16::from(SCI_INPUT).to_le_bytes());
     put(56, &u32::from(PM1_EVENT).to_le_bytes());
     put(64, &u32::from(PM1_CONTROL).to_le_bytes());
+    put(76, &u32::from(PM_TIMER).to_le_bytes());
     put(88, &[PM1_EVENT_LEN, PM1_CONTROL_LEN]);
+    put(91, &[pm_timer::LEN]);
     put(96, &NO_C2.to_le_bytes());
     put(98, &NO_C3.to_le_bytes());
     put(108, &[rtc::CENTURY]);
@@ -135,17 +142,18 @@ fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
     put(112, &FLAGS.to_le_bytes());
     put(131, &[3]); // minor version
     put(140, &u64::from(dsdt).to_le_bytes());
-    put(148, &port_registers(PM1_EVENT, PM1_EVENT_LEN));
-    put(172, &port_registers(PM1_CONTROL, PM1_CONTROL_LEN));
+    put(148, &port_registers(PM1_EVENT, PM1_EVENT_LEN, WORD_ACCESS));
+    let control = port_registers(PM1_CONTROL, PM1_CONTROL_LEN, WORD_ACCESS);
+    put(172, &control);
+    put(208, &port_registers(PM_TIMER, pm_timer::LEN, DWORD_ACCESS));
     table(b"FACP", 6, &fadt[HEADER_LEN..])
 }
 
-/// A generic address structure for registers that are accessed as 16-bit words.
-fn port_registers(port: u16, len: u8) -> [u8; 12] {
+/// A generic address structure for `len` bytes of registers.
+fn port_registers(port: u16, len: u8, access_size: u8) -> [u8; 12] {
     const IO_SPACE: u8 = 1;
-    const WORD_ACCESS: u8 = 2;
     let mut address = [0; 12];
-    address[..4].copy_from_slice(&[IO_SPACE, len * 8, 0, WORD_ACCESS]);
+    address[..4].copy_from_slice(&[IO_SPACE, len * 8, 0, access_size]);
     address[4..6].copy_from_slice(&port.to_le_bytes());
     address
 }
@@ -342,13 +350,15 @@ mod tests {
             (46, &[9, 0][..]),
             (56, &[0x00, 0x06, 0, 0]),
             (64, &[0x04, 0x06, 0, 0]),
-            (88, &[4, 2]),
+            (76, &[0x08, 0x06, 0, 0]),
+            (88, &[4, 2, 0, 4]),
             (96, &[101, 0, 0xe9, 3]),
             (108, &[0x32]),
             (109, &[0b1_0101, 0]),
-            (112, &[0b110_0101, 0, 0, 0]),
+            (112, &[0b110_0101, 1, 0, 0]),
             (148, &[1, 32, 0, 2, 0x00, 0x06, 0, 0, 0, 0, 0, 0]),
             (172, &[1, 16, 0, 2, 0x04, 0x06, 0, 0, 0, 0, 0, 0]),
+            (208, &[1, 32, 0, 3, 0x08, 0x06, 0, 0, 0, 0, 0, 0]),
         ] {
             let field = &mut rest[offset..offset + data.len()];
             assert_eq!(field, data, "offset {offset}");

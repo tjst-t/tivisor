@@ -2,7 +2,7 @@
 //!
 //! The register layout comes from the ACPI specification, chapter 4.8.3. The machine is
 //! always in ACPI mode, so there is no SMI command port and SCI_EN always reads as 1.
-//! There are no general-purpose events and no PM timer.
+//! There are no general-purpose events.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::interrupts::{Interrupts, IrqLine};
+use crate::pm_timer::{self, PmTimer};
 
 /// Ports of the status register and, after it, the enable register.
 pub(crate) const PM1_EVENT: u16 = 0x600;
@@ -17,6 +18,8 @@ pub(crate) const PM1_EVENT_LEN: u8 = 4;
 /// Port of the control register.
 pub(crate) const PM1_CONTROL: u16 = PM1_EVENT + PM1_EVENT_LEN as u16;
 pub(crate) const PM1_CONTROL_LEN: u8 = 2;
+/// Port of the timer. Firmware does not look for it elsewhere (S-F2).
+pub(crate) const PM_TIMER: u16 = 0x608;
 /// Interrupt input of the SCI, which is level-triggered.
 pub(crate) const SCI_INPUT: u8 = 9;
 /// Sleep type that turns the power off. The ACPI tables tell it to the guest.
@@ -119,8 +122,8 @@ impl fmt::Debug for PowerManagement {
 }
 
 impl PowerManagement {
-    /// Creates the registers and makes them available to the guest. Every VM needs this
-    /// once, because the ACPI tables describe them.
+    /// Creates the registers and the timer, and makes them available to the guest. Every VM
+    /// needs this once, because the ACPI tables describe them.
     pub fn attach(interrupts: &Interrupts, editor: &mut BusEditor) -> Result<Arc<Self>, BusError> {
         let sci = interrupts
             .line(SCI_INPUT)
@@ -131,6 +134,8 @@ impl PowerManagement {
             logged: false,
         })));
         editor.add_ports(PM1_EVENT, LEN as u32, Arc::<Self>::clone(&device))?;
+        // A device of its own, so that reading it never waits for the lock above (S-A2).
+        editor.add_ports(PM_TIMER, pm_timer::LEN.into(), Arc::new(PmTimer::new()))?;
         Ok(device)
     }
 
@@ -187,6 +192,10 @@ impl Device for PowerManagement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address_map::AddressMap;
+    use crate::bus::{Bus, DeviceBus};
+    use crate::host::Host;
+    use crate::vm::VmBuilder;
 
     const STATUS: usize = 0;
     const ENABLE: usize = 2;
@@ -336,6 +345,24 @@ mod tests {
         all[CONTROL..].copy_from_slice(&POWER_OFF.to_le_bytes());
         assert_eq!(registers.write(0, &all), Some(Request::PowerOff));
         assert_eq!([read(&registers, STATUS), read(&registers, ENABLE)], [0; 2]);
+    }
+
+    #[test]
+    fn the_timer_can_be_read_while_the_registers_are_in_use() {
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+        let vm = VmBuilder::new(&host, &map).unwrap().build();
+        let (bus, mut editor) = DeviceBus::new(map);
+        let power = PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
+        // Waiting for this lock would never end.
+        let _in_use = power.lock();
+        let mut data = [[0xff; 4]; 2];
+        for data in &mut data {
+            assert_eq!(bus.port_read(PM_TIMER, data), None);
+        }
+        let [first, second] = data.map(u32::from_le_bytes);
+        // The timer began at 0 just now, and a wrap-around would take 20 minutes.
+        assert!(first <= second && second < u32::MAX, "{first} {second}");
     }
 
     #[test]

@@ -6,11 +6,11 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tivisor::address_map::{AddressMap, RegionKind};
-use tivisor::bus::{Bus, BusEditor, ConfigChange, DeviceBus};
+use tivisor::bus::{Bus, BusEditor, ConfigChange, Device, DeviceBus};
 use tivisor::control::{Control, ControlEnd};
 use tivisor::host::Host;
 use tivisor::linux::{self, LinuxBoot};
@@ -406,6 +406,82 @@ machine_code!(
     "19: .quad 0, 700000000",
 );
 
+// Makes the PM timer the clock of the kernel, and tells the device at `CLOCK_PORT` the
+// time every 10 ms until that device has seen enough.
+machine_code!(
+    pm_timer_init,
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 12f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 13f]",
+    "lea rsi, [rip + 12f]",
+    "mov rdx, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 14f]",
+    "mov esi, 1",
+    "call 4f",
+    "mov edi, eax",
+    "mov eax, 1", // write
+    "lea rsi, [rip + 15f]",
+    "mov edx, 7",
+    "call 4f",
+    "mov eax, 173", // ioperm
+    "mov edi, 0xf4",
+    "mov esi, 4",
+    "mov edx, 1",
+    "call 4f",
+    "sub rsp, 16",
+    "3: mov edx, 0xf4",
+    "out dx, al",   // before reading the clock
+    "mov eax, 228", // clock_gettime
+    "mov edi, 4",   // CLOCK_MONOTONIC_RAW
+    "mov rsi, rsp",
+    "call 4f",
+    "imul rax, [rsp], 1000000000",
+    "add rax, [rsp + 8]",
+    "mov edx, 0xf4",
+    "out dx, eax", // after reading it, with the lower half
+    "shr rax, 32",
+    "out dx, eax",
+    "in al, dx",
+    "test al, al",
+    "jnz 7f",
+    "mov eax, 35", // nanosleep
+    "lea rdi, [rip + 16f]",
+    "xor esi, esi",
+    "call 4f",
+    "jmp 3b",
+    "7: mov eax, 1", // write
+    "xor edi, edi",
+    "lea rsi, [rip + 5f]",
+    "mov edx, 25",
+    "call 4f",
+    "8: mov eax, 34", // pause
+    "syscall",
+    "jmp 8b",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "mov eax, 60", // exit
+    "syscall",
+    "5: .ascii \"TiVisor: clock compared.\\n\"",
+    "12: .asciz \"/sys\"",
+    "13: .asciz \"sysfs\"",
+    "14: .asciz \"/sys/devices/system/clocksource/clocksource0/current_clocksource\"",
+    "15: .ascii \"acpi_pm\"",
+    ".balign 8",
+    "16: .quad 0, 10000000",
+);
+
 /// A static ELF executable that consists of `code`.
 fn elf(code: &[u8]) -> Vec<u8> {
     const BASE: u64 = 0x40_0000;
@@ -475,6 +551,129 @@ struct PciAccess {
     updates: AtomicU32,
     /// The device in slot 5, once the guest runs.
     device: OnceLock<Arc<TestDevice>>,
+    /// An additional device at `CLOCK_PORT`.
+    clock: Option<Arc<ClockCheck>>,
+}
+
+const CLOCK_PORT: u16 = 0xf4;
+
+/// Compares a clock of the guest with the clock of the host.
+///
+/// The guest reads its clock between two writes, so the time of the host at that moment is
+/// between those of the writes. However slow the host is, this stays true. Delays only
+/// make a comparison less exact, and the best of many counts.
+#[derive(Default)]
+struct ClockCheck(Mutex<Samples>);
+
+#[derive(Default)]
+struct Samples {
+    /// Host time of the last writes, in nanoseconds.
+    writes: Vec<i128>,
+    low: u32,
+    last: i128,
+    /// When the measurement began.
+    start: Option<i128>,
+    first: Difference,
+    second: Difference,
+    done: bool,
+}
+
+/// Limits for the time of the guest minus the time of the host.
+#[derive(Debug, Clone, Copy)]
+struct Difference {
+    min: i128,
+    max: i128,
+}
+
+impl Default for Difference {
+    fn default() -> Self {
+        Self {
+            min: i128::MIN / 4,
+            max: i128::MAX / 4,
+        }
+    }
+}
+
+impl Difference {
+    /// Uses one more reading of the clock.
+    fn update(&mut self, guest: i128, [before, after]: [i128; 2]) {
+        self.min = self.min.max(guest - after);
+        self.max = self.max.min(guest - before);
+    }
+
+    fn is_exact(self) -> bool {
+        self.max - self.min < 1_000_000
+    }
+}
+
+impl Samples {
+    /// How long after the first reading the second group begins. The 24 bits that Linux uses
+    /// wrap around within 4.7 s.
+    const SPAN: i128 = 6_000_000_000;
+    const GROUP: i128 = 1_000_000_000;
+    /// Linux loses time if it does not run for 4.7 s. That is no error of the timer.
+    const LONGEST_GAP: i128 = 2_000_000_000;
+
+    fn add(&mut self, guest: i128, host: [i128; 2]) {
+        if host[1] - self.last > Self::LONGEST_GAP {
+            self.start = None;
+        }
+        self.last = host[1];
+        let Some(start) = self.start else {
+            self.start = Some(host[0]);
+            self.first = Difference::default();
+            self.second = Difference::default();
+            self.first.update(guest, host);
+            return;
+        };
+        // Two groups of readings, with a pause between them. A slow host gets more time.
+        let elapsed = host[0] - start;
+        if elapsed < Self::GROUP || !self.first.is_exact() {
+            self.first.update(guest, host);
+        } else if elapsed > Self::SPAN {
+            self.second.update(guest, host);
+            self.done = elapsed > Self::SPAN + Self::GROUP && self.second.is_exact();
+        }
+    }
+}
+
+impl Device for ClockCheck {
+    fn read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        data[0] = self.0.lock().unwrap().done.into();
+        None
+    }
+
+    fn write(&self, _: u64, data: &[u8]) -> Option<ConfigChange> {
+        let now = raw_time();
+        let mut samples = self.0.lock().unwrap();
+        samples.writes.push(now);
+        let Ok(bytes) = data.try_into() else {
+            return None;
+        };
+        let half = u32::from_le_bytes(bytes);
+        match samples.writes[..] {
+            [_, _] => samples.low = half,
+            [before, after, _] => {
+                samples.writes.clear();
+                let guest = i128::from(half) << 32 | i128::from(samples.low);
+                samples.add(guest, [before, after]);
+            }
+            _ => panic!("unexpected write"),
+        }
+        None
+    }
+}
+
+/// The clock of the host that nobody corrects, in nanoseconds.
+fn raw_time() -> i128 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is valid for writes.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &raw mut time) };
+    assert_eq!(result, 0);
+    i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec)
 }
 
 struct PciWatch<'a>(DeviceBus, &'a PciAccess);
@@ -585,6 +784,12 @@ fn run(
     Rtc::attach(&mut editor, 0).unwrap();
     let [device, _] = attach_pci(&map, &mut editor);
     assert!(pci.device.set(device).is_ok());
+    if let Some(clock) = &pci.clock {
+        // The guest writes 4 bytes at the port.
+        editor
+            .add_ports(CLOCK_PORT, 4, Arc::<ClockCheck>::clone(clock))
+            .unwrap();
+    }
     let irq = vm.interrupts().line(serial::COM1_IRQ);
     let device = Arc::new(Serial::new(Channel(sender), irq));
     editor
@@ -867,6 +1072,49 @@ fn linux_reads_and_sets_the_clock() {
     for problem in ["ACPI Error", "ACPI Warning", "WARNING:", "Unable to read"] {
         assert!(!text.contains(problem), "{problem:?} in:\n{text}");
     }
+}
+
+#[test]
+fn linux_uses_the_pm_timer_as_its_clock() {
+    let initramfs = cpio("init", &elf(pm_timer_init()));
+    let clock = Arc::new(ClockCheck::default());
+    let pci = PciAccess {
+        clock: Some(Arc::clone(&clock)),
+        ..PciAccess::default()
+    };
+    let end = "TiVisor: clock compared.\r\n";
+    let text = boot_until(256 * MIB, &initramfs, COMMAND_LINE, &pci, end);
+    for line in [
+        "ACPI: PM-Timer IO Port: 0x608\r\n",
+        "clocksource: acpi_pm: mask: 0xffffff ",
+        "clocksource: Switched to clocksource acpi_pm\r\n",
+    ] {
+        assert!(text.contains(line), "no {line:?} in:\n{text}");
+    }
+    for problem in [
+        "ACPI Error",
+        "ACPI Warning",
+        "WARNING:",
+        "Marking clocksource",
+    ] {
+        assert!(!text.contains(problem), "{problem:?} in:\n{text}");
+    }
+
+    let samples = clock.0.lock().unwrap();
+    // How much the guest gained on the host. Each reading of the timer can be up to one
+    // tick, 280 ns, behind the exact time, and Linux converts ticks to nanoseconds with
+    // an error below 1 in 10^9. Together that is less than 1 us.
+    const TOLERANCE: i128 = 1000;
+    let (first, second) = (samples.first, samples.second);
+    let gain = second.min - first.max..=second.max - first.min;
+    println!(
+        "the guest gained {gain:?} ns in {} ns",
+        samples.last - samples.start.unwrap()
+    );
+    assert!(
+        *gain.start() <= TOLERANCE && *gain.end() >= -TOLERANCE,
+        "{first:?}, {second:?}"
+    );
 }
 
 #[test]
