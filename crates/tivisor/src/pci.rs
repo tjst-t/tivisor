@@ -8,6 +8,7 @@ use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use crate::address_map::{AddressMap, PCI_CONFIG};
 use crate::bars::{self, BarId, BarsDoNotFit};
@@ -17,7 +18,7 @@ use crate::host_work::HostWork;
 use crate::pci_layout::PciLayout;
 use crate::range_map::AddressRange;
 
-pub use crate::host_work::{FailureReporter, IoCompletion, SlowOperations};
+pub use crate::host_work::{FailureReporter, IoCompletion, SlowOperations, StopCompletion};
 
 /// The address register, followed by the data register. The reset control register is
 /// at the second port.
@@ -35,7 +36,9 @@ pub(crate) const SLOTS: usize = 32;
 ///
 /// Several vCPUs can access a function at the same time, and the rules of [`Device`]
 /// apply. The control thread calls the methods after `bar_write`, one at a time. They
-/// must return soon too, and must not wait for I/O.
+/// must return soon too, and must not wait for I/O. The last three are for
+/// [`Devices`](crate::devices::Devices), which calls them on any other thread, also while the
+/// control thread calls the others.
 pub trait PciFunction: Send + Sync {
     /// Reads from the configuration space.
     ///
@@ -148,6 +151,30 @@ pub trait PciFunction: Send + Sync {
     fn connect(&self, failures: FailureReporter) {
         let _ = failures;
     }
+
+    /// Stops the device, so that its state can be saved (S-Q9). The vCPUs do not run.
+    ///
+    /// The device takes no more requests. It ends the I/O that is in flight, writes the
+    /// results to its queues and sends the interrupts, as far as the guest allows it. Then it
+    /// calls [`StopCompletion::complete`], perhaps before this returns. A device that is
+    /// broken waits for its I/O too.
+    ///
+    /// From then on until [`Self::resume`], it does not access RAM and sends no interrupts,
+    /// whatever else is called. Every interrupt that it has sent must have reached the vCPU,
+    /// or be part of what is saved. The device can still be reset, and the VM can end. A start
+    /// has to wait.
+    ///
+    /// If the device is dropped, it drops `stopped`. This method and the next two have no
+    /// default, because a device that forgets them would change RAM while it is saved.
+    fn stop(&self, stopped: StopCompletion);
+
+    /// Continues after [`Self::stop`], which may not be complete yet. Notifications may have
+    /// been lost, so a device with queues must look at all of them once.
+    fn resume(&self, operations: &mut SlowOperations);
+
+    /// When the oldest I/O began that is still in flight. This tells the operator which device
+    /// does not stop.
+    fn oldest_io(&self) -> Option<Instant>;
 }
 
 /// A function that does nothing but follow the rules of its registers.
@@ -166,6 +193,16 @@ impl PciFunction for Mutex<ConfigSpace> {
 
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
         io.complete();
+    }
+
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+
+    fn resume(&self, _: &mut SlowOperations) {}
+
+    fn oldest_io(&self) -> Option<Instant> {
+        None
     }
 }
 
@@ -391,6 +428,16 @@ impl PciFunction for HostBridge {
 
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
         io.complete();
+    }
+
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+
+    fn resume(&self, _: &mut SlowOperations) {}
+
+    fn oldest_io(&self) -> Option<Instant> {
+        None
     }
 }
 

@@ -1,11 +1,12 @@
 //! What a PCI function reports to the control thread: how much the host kernel had to do,
-//! when I/O is finished (S-E7, D-28), and that the device is broken (S-Q5).
+//! when I/O is finished (S-E7, D-28), and that the device is broken (S-Q5). To whoever stops
+//! the devices, it reports that it has stopped (S-Q9).
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 
 /// Counts slow operations of the host kernel, for which there is a limit (D-28): adding
 /// or removing an ioeventfd, an irqfd or a memory region, for example.
@@ -71,6 +72,51 @@ pub(crate) struct UnfinishedIo {
 impl UnfinishedIo {
     pub(crate) fn is_done(&self) -> bool {
         self.done.load(Ordering::Acquire)
+    }
+}
+
+/// Tells whoever stops all devices that this one has stopped.
+///
+/// Dropping this value means that the VM has ended. Whoever waits then gives up.
+#[derive(Debug)]
+#[must_use = "the stop fails unless `complete` is called"]
+pub struct StopCompletion {
+    slot: u8,
+    result: mpsc::Sender<(u8, StopResult)>,
+    is_stopped: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopResult {
+    Stopped,
+    Gone,
+}
+
+impl StopCompletion {
+    /// The result is sent together with the slot of the device.
+    pub(crate) fn new(slot: u8, result: mpsc::Sender<(u8, StopResult)>) -> Self {
+        Self {
+            slot,
+            result,
+            is_stopped: false,
+        }
+    }
+
+    /// Reports that the device has stopped. This does not block, and any thread can call it.
+    pub fn complete(mut self) {
+        self.is_stopped = true;
+    }
+}
+
+impl Drop for StopCompletion {
+    fn drop(&mut self) {
+        let result = if self.is_stopped {
+            StopResult::Stopped
+        } else {
+            StopResult::Gone
+        };
+        // This fails if nobody waits any more.
+        let _ = self.result.send((self.slot, result));
     }
 }
 

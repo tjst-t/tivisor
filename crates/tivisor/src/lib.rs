@@ -19,6 +19,7 @@ pub mod config_space;
 pub mod control;
 mod cpuid;
 pub mod device_state;
+pub mod devices;
 mod dirty;
 mod ending;
 pub mod host;

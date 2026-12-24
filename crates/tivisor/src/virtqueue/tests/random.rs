@@ -195,6 +195,10 @@ struct Model {
     next_available: u16,
     next_used: u16,
     in_use: BTreeSet<u16>,
+    next_number: u32,
+    /// Numbers and heads.
+    put_back: Vec<(u32, u16)>,
+    ended: Vec<(u16, u32)>,
     changed: BTreeSet<u64>,
 }
 
@@ -202,6 +206,8 @@ struct Model {
 #[derive(Debug, Default, PartialEq)]
 struct ModelRequest {
     head: u16,
+    /// Its place in the order of the ring.
+    number: u32,
     readable: Vec<u64>,
     writable: Vec<u64>,
 }
@@ -294,6 +300,7 @@ impl Model {
             };
             ModelRequest {
                 head,
+                number: 0,
                 readable: bytes(false),
                 writable: bytes(true),
             }
@@ -302,6 +309,11 @@ impl Model {
 
     /// `Err` is a violation. `Ok(None)` means that there is no request.
     fn take(&mut self) -> Result<Option<ModelRequest>, ()> {
+        if let Some(&(number, head)) = self.put_back.first() {
+            let request = self.request(head).ok_or(())?;
+            self.put_back.remove(0);
+            return Ok(Some(ModelRequest { number, ..request }));
+        }
         let next = u64::from(self.next_available % self.ring.size);
         let head = self.u16(self.ring.available + 4 + next * 2);
         let request = self.request(head).ok_or(())?;
@@ -309,7 +321,55 @@ impl Model {
             return Err(());
         }
         self.next_available = self.next_available.wrapping_add(1);
-        Ok(Some(request))
+        let number = self.next_number;
+        self.next_number += 1;
+        Ok(Some(ModelRequest { number, ..request }))
+    }
+
+    fn put_back(&mut self, request: &ModelRequest) {
+        self.put_back.push((request.number, request.head));
+        self.put_back.sort_unstable();
+        while self
+            .put_back
+            .last()
+            .is_some_and(|l| l.0 + 1 == self.next_number)
+        {
+            let (_, head) = self.put_back.pop().unwrap();
+            assert!(self.in_use.remove(&head));
+            self.next_number -= 1;
+            self.next_available = self.next_available.wrapping_sub(1);
+        }
+    }
+
+    fn state(&self) -> QueueState {
+        QueueState {
+            position: Position {
+                next_available: self.next_available,
+                next_used: self.next_used,
+            },
+            put_back: self.put_back.iter().map(|&(_, head)| head).collect(),
+            ended: self.ended.clone(),
+        }
+    }
+
+    /// Compares what happens when a queue is restored in the state of the model.
+    fn restore(&mut self, memory: &Arc<GuestMemory>) -> Option<Queue> {
+        // The rings can overlap, so the index that was just written may not be there.
+        let used = self.u16(self.ring.used + 2);
+        let distance = i32::from(used.wrapping_sub(self.next_used) as i16).unsigned_abs();
+        let ring = Ring::new(memory, self.max_size, &self.ring).unwrap();
+        let queue = Queue::restore(ring, options(self.event_index), &self.state());
+        if distance > self.ring.size.into() {
+            assert!(queue.is_err());
+            return None;
+        }
+        self.write(self.ring.used, &[0, 0]);
+        assert_eq!(queue.is_ok(), self.available().is_ok(), "{queue:?}");
+        for (number, (old, _)) in (0..).zip(&mut self.put_back) {
+            *old = number;
+        }
+        self.next_number = self.put_back.len() as u32 + 1;
+        queue.ok()
     }
 
     fn available(&self) -> Result<u16, ()> {
@@ -370,6 +430,7 @@ struct Statistics {
     requests: AtomicU64,
     completed: AtomicU64,
     violations: AtomicU64,
+    restored: AtomicU64,
 }
 
 impl Statistics {
@@ -384,9 +445,10 @@ impl Statistics {
             &self.requests,
             &self.completed,
             &self.violations,
+            &self.restored,
         ];
         let values = values.map(|v| v.load(Ordering::Relaxed));
-        println!("started, requests, completed, violations: {values:?}");
+        println!("started, requests, completed, violations, restored: {values:?}");
         if variable("TIVISOR_CASES").is_none() {
             assert!(values.iter().all(|&v| v > values[0] / 10), "{values:?}");
         }
@@ -437,6 +499,9 @@ fn compare(memory: &Arc<GuestMemory>, seed: u64, statistics: &Statistics) {
         next_available: start,
         next_used: start,
         in_use: BTreeSet::new(),
+        next_number: 0,
+        put_back: Vec::new(),
+        ended: Vec::new(),
         changed: BTreeSet::new(),
     };
 
@@ -508,24 +573,12 @@ fn run_both(
 ) {
     let ring = Ring::new(memory, model.max_size, &model.ring);
     assert_eq!(ring.is_ok(), model.ring_is_valid(), "{ring:?}");
-    let Ok(ring) = ring else { return };
-    Statistics::count(&statistics.started);
-
-    let position = Position {
-        next_available: model.next_available,
-        next_used: model.next_used,
-    };
-    // The rings can overlap, so the index that was just written may not be there.
-    let used = model.u16(model.ring.used + 2);
-    let distance = i32::from(used.wrapping_sub(model.next_used) as i16).unsigned_abs();
-    let queue = Queue::restore(ring, options(model.event_index), position);
-    if distance > model.ring.size.into() {
-        assert!(queue.is_err());
+    if ring.is_err() {
         return;
     }
-    model.write(model.ring.used, &[0, 0]);
-    assert_eq!(queue.is_ok(), model.available().is_ok(), "{queue:?}");
-    let Ok(mut queue) = queue else {
+    Statistics::count(&statistics.started);
+
+    let Some(mut queue) = model.restore(memory) else {
         Statistics::count(&statistics.violations);
         return;
     };
@@ -533,15 +586,15 @@ fn run_both(
     let mut undecided = 0;
     let mut held: Vec<(Request, ModelRequest)> = Vec::new();
     for _ in 0..random.within(1..24) {
-        match random.within(0..16) {
+        match random.within(0..18) {
             0..8 => {
-                let expected = if model.next_available == seen {
+                let expected = if model.next_available == seen && model.put_back.is_empty() {
                     model.available().map(|available| seen = available)
                 } else {
                     Ok(())
                 };
                 let expected = expected.and_then(|()| {
-                    if model.next_available == seen {
+                    if model.next_available == seen && model.put_back.is_empty() {
                         Ok(None)
                     } else {
                         model.take()
@@ -596,23 +649,50 @@ fn run_both(
                     break;
                 };
                 seen = available;
-                assert_eq!(result, Ok(available != model.next_available));
+                let expected = available != model.next_available || !model.put_back.is_empty();
+                assert_eq!(result, Ok(expected));
             }
             14 => {
-                if let Some((request, expected)) = held.pop() {
-                    let last = request.origin().entry == model.next_available.wrapping_sub(1);
-                    match queue.put_back(request) {
-                        Ok(()) => {
-                            assert!(last);
-                            model.next_available = model.next_available.wrapping_sub(1);
-                            model.in_use.remove(&expected.head);
-                        }
-                        Err(request) => {
-                            assert!(!last);
-                            held.push((request, expected));
-                        }
-                    }
+                if !held.is_empty() {
+                    let index = random.within(0..held.len() as u64) as usize;
+                    let (request, expected) = held.swap_remove(index);
+                    queue.put_back(request).unwrap();
+                    model.put_back(&expected);
                 }
+            }
+            15 => {
+                if random.one_in(2) {
+                    let count = model.ended.len() as u16;
+                    undecided += count;
+                    let ended = std::mem::take(&mut model.ended);
+                    model.complete(&ended);
+                    queue.complete_ended().unwrap();
+                } else if let Some((request, expected)) = held.pop() {
+                    queue.end_later(done(request, 0)).unwrap();
+                    model.ended.push((expected.head, 0));
+                }
+            }
+            16 => {
+                assert_eq!(queue.needs_interrupt(), model.needs_interrupt(undecided));
+                undecided = 0;
+                assert_eq!(usize::from(queue.stop()), held.len());
+                for (request, expected) in held.drain(..) {
+                    assert_eq!(queue.state(), None);
+                    queue.put_back(request).unwrap();
+                    model.put_back(&expected);
+                }
+                assert_eq!(queue.state(), Some(model.state()));
+                if random.one_in(2) {
+                    queue.resume();
+                    continue;
+                }
+                let Some(restored) = model.restore(memory) else {
+                    Statistics::count(&statistics.violations);
+                    break;
+                };
+                queue = restored;
+                seen = model.available().unwrap();
+                Statistics::count(&statistics.restored);
             }
             _ => {
                 // The guest changes something.
@@ -749,7 +829,8 @@ fn use_changing_ring(state: &mut Changing, seed: u64, statistics: &Statistics) {
     let count = random.within(1..9) as u16;
     memory.guest_store_u16(CHANGING.available + 2, count);
     let ring = Ring::new(memory, 16, &CHANGING).unwrap();
-    let mut queue = Queue::start(ring, options(random.one_in(2)));
+    let options = options(random.one_in(2));
+    let mut queue = Queue::start(ring, options.clone());
     Statistics::count(&statistics.started);
     let mut batch = Batch::new(u32::MAX);
     loop {
@@ -771,9 +852,24 @@ fn use_changing_ring(state: &mut Changing, seed: u64, statistics: &Statistics) {
                             .any(|(ram, host)| start >= *host && end <= host + ram.len())
                     );
                 }
-                queue
-                    .complete([request.finish(Written::Unknown, 0)])
-                    .unwrap();
+                if random.one_in(2) {
+                    // The guest changes it before the queue takes it again.
+                    if random.one_in(4) {
+                        let done = request.finish(Written::Unknown, 0);
+                        queue.end_later(done).unwrap();
+                    } else {
+                        queue.put_back(request).unwrap();
+                    }
+                    assert_eq!(queue.stop(), 0);
+                    let ring = Ring::new(memory, 16, &CHANGING).unwrap();
+                    let state = queue.state().unwrap();
+                    queue = Queue::restore(ring, options.clone(), &state).unwrap();
+                    Statistics::count(&statistics.restored);
+                    continue;
+                }
+                let done = request.finish(Written::Unknown, 0);
+                queue.complete([done]).unwrap();
+                queue.complete_ended().unwrap();
                 let _ = queue.needs_interrupt();
                 Statistics::count(&statistics.completed);
             }

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
+use crate::devices::Devices;
 use crate::ending::Ending;
 use crate::host_work::{HostWork, ReportedFailures, UnfinishedIo, Wake};
 use crate::pci_layout::UpdateError;
@@ -531,6 +532,11 @@ impl Control {
         self.limits.on_event = Box::new(f);
     }
 
+    /// The devices of the VM, to stop them.
+    pub fn devices(&self) -> Devices {
+        Devices::new(self.editor.pci.as_ref().map(|pci| pci.root()))
+    }
+
     /// Handles requests until the VM has to end.
     ///
     /// This consumes `self`, so that when it returns, waiting and later requests end
@@ -773,7 +779,9 @@ mod tests {
     use crate::address_map::AddressMap;
     use crate::bus::{Bus, Device, DeviceBus};
     use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
-    use crate::pci::{FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations};
+    use crate::pci::{
+        FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion,
+    };
     use crate::range_map::AddressRange;
 
     /// Limit for everything that must finish.
@@ -887,6 +895,16 @@ mod tests {
             } else {
                 io.complete();
             }
+        }
+
+        fn stop(&self, stopped: StopCompletion) {
+            stopped.complete();
+        }
+
+        fn resume(&self, _: &mut SlowOperations) {}
+
+        fn oldest_io(&self) -> Option<Instant> {
+            None
         }
     }
 

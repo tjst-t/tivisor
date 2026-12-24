@@ -89,6 +89,10 @@ impl PciLayout {
         }
     }
 
+    pub(crate) fn root(&self) -> &Arc<PciRoot> {
+        &self.root
+    }
+
     /// The failures of devices that nobody knows about yet.
     pub(crate) fn device_failures(&self) -> &ReportedFailures {
         &self.device_failures
@@ -290,12 +294,13 @@ impl fmt::Debug for PciLayout {
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, MutexGuard};
+    use std::time::Instant;
 
     use super::*;
     use crate::address_map::AddressMap;
     use crate::bus::{Bus, DeviceBus};
     use crate::config_space::{Bar, BarKind, ConfigSpace, Identity};
-    use crate::host_work::IoCompletion;
+    use crate::host_work::{IoCompletion, StopCompletion};
 
     const LOW: u64 = 0xc000_0000;
     const SIZE: u64 = 0x1000;
@@ -412,6 +417,16 @@ mod tests {
         fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
             self.record(BusMaster(self.slot, false)).io.push(io);
             operations.add(BUS_MASTER_OFF);
+        }
+
+        fn stop(&self, stopped: StopCompletion) {
+            stopped.complete();
+        }
+
+        fn resume(&self, _: &mut SlowOperations) {}
+
+        fn oldest_io(&self) -> Option<Instant> {
+            None
         }
     }
 

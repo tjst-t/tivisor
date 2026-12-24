@@ -257,6 +257,16 @@ impl PciFunction for Streaming {
         io.waiting.push((begun, completion));
         io.complete();
     }
+
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+
+    fn resume(&self, _: &mut SlowOperations) {}
+
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
 }
 
 /// When a write of 0 returns, everything that had begun before it has ended.

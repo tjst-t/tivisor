@@ -1,6 +1,5 @@
 //! Requests, and resets and pauses while some are in progress.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use super::*;
@@ -183,7 +182,6 @@ fn a_reset_waits_for_io() {
         assert_eq!(queue.content(), content);
         assert_eq!(queue.used_index(), 0);
         assert_eq!(device.messages(), [0; 0]);
-        assert!(state.finished.lock().unwrap().is_empty());
     }
     let mut queue = start_busy(&device, &state, 1);
     state.finish_one();
@@ -248,13 +246,12 @@ fn bus_master_stops_everything() {
         // The control thread works while the vCPU waits.
         let other = machine.device(SLOT + 1);
         other.read_random(&mut other.start());
-        // The device thread has worked for the other device since, so it does not write to
-        // this queue any more.
-        let content = queue.content();
         state.finish_one();
         state.finish_one();
         stop.join().unwrap();
-        content
+        // From now on, the device does not write to RAM.
+        assert_eq!(queue.used_index(), 0);
+        queue.content()
     });
     // The results wait, and nothing new begins.
     std::thread::sleep(WATCH);
@@ -293,7 +290,6 @@ fn bus_master_stops_everything() {
     device.notify(0);
     std::thread::sleep(WATCH);
     assert_eq!(queue.content(), content);
-    assert!(state.finished.lock().unwrap().is_empty());
 }
 
 /// Other vCPUs turn the bus master bit on and off and add requests all the time. The device
@@ -454,6 +450,9 @@ fn a_device_closes_its_files_before_the_vm_is_gone() {
         fn process(&mut self, _: &mut Queues, _: &mut Batch) -> Result<Turn, Fault> {
             Ok(Turn::Finished)
         }
+        fn stop(&mut self, _: &mut Queues, _: bool) -> Result<(), Fault> {
+            Ok(())
+        }
     }
     impl Drop for Last {
         fn drop(&mut self) {
@@ -488,10 +487,12 @@ fn a_device_closes_its_files_before_the_vm_is_gone() {
 #[test]
 fn io_ends_after_everything_it_used_is_released() {
     /// Looks at something when the VM is released.
-    struct Vm(mpsc::Sender<bool>, Arc<OnceLock<IoTracker>>);
+    struct Vm(mpsc::Sender<(bool, usize)>, Arc<OnceLock<IoTracker>>);
     impl Drop for Vm {
         fn drop(&mut self) {
-            self.0.send(self.1.get().unwrap().has_io()).unwrap();
+            let tracker = self.1.get().unwrap();
+            let ended = tracker.take_ended().len();
+            self.0.send((tracker.has_io(), ended)).unwrap();
         }
     }
     /// Looks at the file when the waits end.
@@ -503,11 +504,12 @@ fn io_ends_after_everything_it_used_is_released() {
     }
 
     let request = {
-        let mut disk = LoneDisk::with_request();
-        // First, or the device returns the request to the guest.
-        disk.stop();
-        disk.state.finish_one();
-        disk.state.finished.lock().unwrap().pop().unwrap().1
+        let disk = LoneDisk::started();
+        disk.state.limited.store(true, Ordering::SeqCst);
+        disk.add_request(0);
+        let waiting = &disk.state.waiting;
+        wait_until("the request", || !waiting.lock().unwrap().is_empty());
+        waiting.lock().unwrap().pop().unwrap().1
     };
     let tracker = Arc::<OnceLock<_>>::default();
     let (has_io, had_io) = mpsc::channel();
@@ -523,28 +525,10 @@ fn io_ends_after_everything_it_used_is_released() {
     tracker.wait(work.wait_for_io(SLOT));
     // Now the I/O has the last references.
     tracker.close();
-    io.finish(|_| assert!(tracker.has_io(), "the request comes too late"));
-    assert_eq!(had_io.try_recv(), Ok(true));
+    io.finish(Written::Ranges(&[]), 0);
+    assert_eq!(had_io.try_recv(), Ok((true, 1)));
     assert_eq!(was_closed.try_recv(), Ok(true));
     assert!(work.io[0].is_done());
-}
-
-/// The I/O has ended, whatever happens to the request.
-#[test]
-fn a_panic_at_the_end_of_io_does_not_keep_the_reset_waiting() {
-    for vm_ends in [false, true] {
-        let mut disk = LoneDisk::with_request();
-        disk.write(common::STATUS, &[0]);
-        disk.apply_registers();
-        let (_, io) = disk.state.in_flight.lock().unwrap().pop().unwrap();
-        let file = disk.state.file.lock().unwrap().clone();
-        let device = (!vm_ends).then_some(disk.device);
-        let end = || io.finish(|_| panic!("expected in this test"));
-        assert!(catch_unwind(AssertUnwindSafe(end)).is_err());
-        wait_until("the reset", || disk.work.io[0].is_done());
-        assert_eq!(file.upgrade().is_none(), vm_ends);
-        drop(device);
-    }
 }
 
 /// Several vCPUs turn the bus master bit on and off, while the driver has requests all the
@@ -673,8 +657,6 @@ fn the_end_of_the_vm_does_not_wait_for_io() {
     assert!(log.upgrade().is_some(), "the I/O uses the VM");
     assert!(Arc::strong_count(&memory) > 1, "the I/O uses the RAM");
     state.finish_one();
-    // The finished request still belongs to the test.
-    state.finished.lock().unwrap().clear();
     assert_eq!(Arc::strong_count(&memory), 1, "something of the VM is left");
     assert!(log.upgrade().is_none());
 }

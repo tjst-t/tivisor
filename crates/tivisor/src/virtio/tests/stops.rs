@@ -1,0 +1,569 @@
+//! Stops of all devices, as when the VM is saved. The test is also the only vCPU, so the
+//! guest does nothing while the devices are stopped, unless a test says so.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::mpsc::{Receiver, channel};
+
+use super::*;
+use crate::devices::{NotStopped, StoppedDevices, Unfinished};
+use crate::virtqueue::{Position, QueueOptions, QueueState, Random, Ring, RingAddresses};
+
+const RUNNING: u8 = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
+/// A limit for stops that must fail. The result does not depend on it.
+const SHORT: Duration = Duration::from_millis(20);
+
+/// A disk, whose I/O the test controls, and an entropy device.
+fn two_devices() -> (Machine, Arc<DiskState>, Devices) {
+    let (disk, state) = Disk::device();
+    let (machine, devices) = Machine::with_devices([disk, rng()]);
+    (machine, state, devices)
+}
+
+/// What the guest and the devices can see and change.
+fn snapshot(machine: &Machine) -> Vec<u8> {
+    let mut ram = vec![0; 8 * QUEUE_RAM as usize];
+    machine.memory.read(0x10_0000, &mut ram).unwrap();
+    ram
+}
+
+/// Watches that nothing works for a moment.
+#[track_caller]
+fn assert_quiet(machine: &Machine) {
+    let ram = snapshot(machine);
+    let sent = || -> usize {
+        let logs = machine.logs.iter();
+        logs.map(|log| log.messages.lock().unwrap().len()).sum()
+    };
+    let before = sent();
+    std::thread::sleep(WATCH);
+    assert!(snapshot(machine) == ram, "RAM changed");
+    assert_eq!(sent(), before, "an interrupt was sent");
+}
+
+fn unfinished(result: Result<StoppedDevices, NotStopped>) -> Vec<Unfinished> {
+    match result {
+        Err(NotStopped::Unfinished(list)) => list,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The driver of a disk. It knows which requests the device has.
+struct Guest<'a> {
+    device: Device<'a>,
+    queue: DriverQueue,
+    free: VecDeque<u16>,
+    offered: usize,
+    returned: usize,
+}
+
+impl<'a> Guest<'a> {
+    fn new(device: Device<'a>) -> Self {
+        let queue = device.start();
+        let free = (0..queue.size).collect();
+        Self {
+            device,
+            queue,
+            free,
+            offered: 0,
+            returned: 0,
+        }
+    }
+
+    fn offer(&mut self, count: usize) {
+        for _ in 0..count {
+            let Some(head) = self.free.pop_front() else {
+                break;
+            };
+            let buffer = self.queue.buffer(head);
+            self.device.machine.memory.guest_write(buffer, &[0; 4]);
+            self.queue.offer_buffer(head, 64);
+            self.offered += 1;
+        }
+        self.device.notify(0);
+    }
+
+    /// Takes the requests that the device has returned.
+    fn collect(&mut self) {
+        while self.queue.used_index() != self.queue.next_used {
+            let (head, len) = self.queue.wait_for_used();
+            let head = head as u16;
+            assert!(!self.free.contains(&head), "{head} was returned twice");
+            assert_eq!(len, 4);
+            assert_eq!(self.queue.read_buffer(head), *b"done");
+            self.free.push_back(head);
+            self.returned += 1;
+        }
+    }
+
+    /// Returns when nothing is missing.
+    fn finish(&mut self, state: &DiskState) {
+        wait_until("all requests", || {
+            (0..state.in_flight()).for_each(|_| state.finish_one());
+            self.collect();
+            self.returned == self.offered
+        });
+        assert_eq!(state.begun.load(Ordering::SeqCst), self.offered, "repeated");
+    }
+}
+
+/// Requests wait for a limit, are in flight or were not taken when the devices stop.
+#[test]
+fn stops_lose_and_repeat_no_request() {
+    const STOPS: usize = 10_000;
+    let (machine, state, mut devices) = two_devices();
+    let ending = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut random = Random(1);
+            while !ending.load(Ordering::SeqCst) {
+                if state.in_flight() > 0 {
+                    state.finish_one();
+                }
+                (0..random.within(0..20)).for_each(|_| std::thread::yield_now());
+            }
+        });
+        let _end = OnDrop(|| ending.store(true, Ordering::SeqCst));
+        let random = &mut Random(2);
+        let mut guest = Guest::new(machine.first());
+        let mut other = machine.device(SLOT + 1).start();
+        let mut kinds = [0; 3];
+        for round in 0..STOPS {
+            state.limited.store(random.one_in(2), Ordering::SeqCst);
+            guest.offer(random.within(0..5) as usize);
+            other.offer_buffer(0, 64);
+            machine.device(SLOT + 1).notify(0);
+            (0..random.within(0..10)).for_each(|_| std::thread::yield_now());
+            let before = guest.queue.next_used;
+            let stopped = devices.stop(TIMEOUT).unwrap();
+            assert_eq!(state.in_flight(), 0);
+            assert!(state.waiting.lock().unwrap().is_empty());
+            let ram = (round % 16 == 0).then(|| snapshot(&machine));
+            // The guest hears of every result.
+            guest.collect();
+            let interrupts = guest.device.messages();
+            assert!(interrupts.iter().all(|&data| data == 0x41));
+            assert!(guest.queue.next_used == before || !interrupts.is_empty());
+            kinds[usize::from(guest.free.len() < 8)] += 1;
+            if let Some(ram) = ram {
+                (0..100).for_each(|_| std::thread::yield_now());
+                assert!(snapshot(&machine) == ram, "RAM changed during a stop");
+            }
+            drop(stopped);
+            if other.used_index() != other.next_used {
+                other.wait_for_used();
+            }
+        }
+        println!("stops without and with requests: {kinds:?}");
+        assert!(kinds[..2].iter().all(|&count| count > STOPS / 100));
+        state.limited.store(false, Ordering::SeqCst);
+        machine.first().notify(0);
+        guest.finish(&state);
+    });
+}
+
+/// Whatever else is asked of a stopped device, it does not touch RAM and sends nothing.
+#[test]
+fn a_stopped_device_does_nothing() {
+    let (machine, state, mut devices) = two_devices();
+    state.immediate.store(true, Ordering::SeqCst);
+    let device = machine.first();
+    let mut queue = device.start();
+    // This interrupt waits because of the mask.
+    let mask = pci::VECTOR_TABLE + 16 + 12;
+    device.write32(mask, 1);
+    queue.offer_buffer(0, 64);
+    device.notify(0);
+    queue.wait_for_used();
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    assert_eq!(device.messages(), [0; 0]);
+    device.write32(mask, 0);
+    queue.offer_buffer(1, 64);
+    device.notify(0);
+    device.config_write(COMMAND, MEMORY);
+    device.enable_pci();
+    assert_quiet(&machine);
+    assert_eq!(device.messages(), [0; 0]);
+    assert_eq!(device.read32(pci::PENDING_BITS), 0b10);
+    assert_eq!(device.status(), RUNNING);
+    drop(stopped);
+    assert_eq!(queue.wait_for_used(), (1, 0));
+    wait_until("the interrupts", || !device.messages().is_empty());
+}
+
+/// The driver resets the device and starts it again, as far as that is possible.
+#[test]
+fn a_start_waits_until_the_devices_continue() {
+    let (machine, state, mut devices) = two_devices();
+    let device = machine.first();
+    let mut guest = Guest::new(device);
+    state.limited.store(true, Ordering::SeqCst);
+    guest.offer(2);
+    wait_until("the requests", || state.waiting.lock().unwrap().len() == 2);
+    device.config_write(COMMAND, MEMORY);
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    device.reset();
+    assert_eq!(*state.features.lock().unwrap(), None);
+    state.limited.store(false, Ordering::SeqCst);
+    let mut queue = device.start();
+    machine.memory.guest_store_u16(queue.used(), 0x5555);
+    queue.offer_buffer(3, 64);
+    device.notify(0);
+    assert_quiet(&machine);
+    assert_eq!(*state.features.lock().unwrap(), None);
+    drop(stopped);
+    wait_until("the request", || state.in_flight() == 1);
+    state.finish_one();
+    assert_eq!(queue.wait_for_used(), (3, 4));
+    assert_eq!(state.progress(), (1, 1), "an old request began");
+}
+
+/// One device does not stop in time. All continue, however often that is tried.
+#[test]
+fn devices_continue_if_one_does_not_stop() {
+    let (disk, state) = Disk::device();
+    let (other, other_state) = Disk::device();
+    let (machine, mut devices) = Machine::with_devices([disk, other, rng()]);
+    let mut guest = Guest::new(machine.first());
+    let mut other = Guest::new(machine.device(SLOT + 1));
+    let start = Instant::now();
+    guest.offer(1);
+    wait_until("the request", || state.in_flight() == 1);
+    let begun = Instant::now();
+    guest.offer(2);
+    wait_until("the requests", || state.in_flight() == 3);
+    // These requests go back to the queue, or begin because of the stop.
+    other_state.limited.store(true, Ordering::SeqCst);
+    let mut random = machine.device(SLOT + 2).start();
+    for round in 0..20 {
+        if round % 2 == 0 {
+            other.offer(3);
+        }
+        let list = unfinished(devices.stop(SHORT));
+        let slots: Vec<_> = list.iter().map(|device| device.slot).collect();
+        assert!(slots.starts_with(&[SLOT]) && slots.len() <= 2, "{slots:?}");
+        let since = list[0].since.unwrap();
+        assert!(start <= since && since <= begun);
+        let error = NotStopped::Unfinished(list).to_string();
+        assert!(error.contains("PCI slot 1 ("), "{error}");
+        machine.device(SLOT + 2).read_random(&mut random);
+        let count = other_state.in_flight();
+        (0..count).for_each(|_| other_state.finish_one());
+        other.collect();
+    }
+    other_state.limited.store(false, Ordering::SeqCst);
+    machine.device(SLOT + 1).notify(0);
+    other.finish(&other_state);
+    // The first device takes new requests too.
+    guest.offer(2);
+    wait_until("the requests", || state.in_flight() == 5);
+    guest.finish(&state);
+    drop(devices.stop(TIMEOUT).unwrap());
+}
+
+/// The thread that waits for the I/O panics. The kernel could still use the RAM, so the device
+/// never stops.
+#[test]
+fn a_device_with_lost_io_does_not_stop() {
+    let (machine, state, mut devices) = two_devices();
+    let mut guest = Guest::new(machine.first());
+    guest.offer(2);
+    wait_until("the requests", || state.in_flight() == 2);
+    let (_, io) = state.in_flight.lock().unwrap().remove(0);
+    let lost = std::thread::spawn(move || {
+        let _io = io;
+        panic!("expected in this test");
+    });
+    assert!(lost.join().is_err());
+    state.finish_one();
+    assert_eq!(guest.queue.wait_for_used(), (1, 4));
+    for _ in 0..2 {
+        let list = unfinished(devices.stop(SHORT));
+        assert!(matches!(
+            list[..],
+            [Unfinished {
+                slot: SLOT,
+                since: Some(_)
+            }]
+        ));
+    }
+}
+
+/// How a test ends a request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum IoResult {
+    /// The kernel has written to the buffer itself.
+    Direct,
+    /// The kernel has written to memory of the VMM.
+    Copied,
+    /// The kernel has read less than was asked for, and then failed.
+    Short,
+    Failed,
+}
+
+impl IoResult {
+    const DATA: usize = 63;
+
+    /// Data, the status byte after it, and the length for the guest.
+    fn expected(self) -> ([u8; 64], u32) {
+        let (len, status, used) = match self {
+            Self::Direct | Self::Copied => (Self::DATA, 0, 64),
+            Self::Short => (10, 1, 10),
+            Self::Failed => (0, 1, 0),
+        };
+        let mut data = [0; 64];
+        data[..len].fill(0xa0 | self as u8);
+        data[Self::DATA] = status;
+        (data, used)
+    }
+
+    /// What a thread for I/O does.
+    fn finish(self, mut io: IoInFlight) {
+        let (data, used_len) = self.expected();
+        let len = data.iter().take(Self::DATA).filter(|&&b| b != 0).count();
+        let request = io.parts().0;
+        let written = 0..len as u64;
+        if self == Self::Copied {
+            request.write(0, &data[..len]).unwrap();
+        } else {
+            let buffers = request.kernel_writes(0, Self::DATA as u64, 8).unwrap();
+            let mut left = &data[..len];
+            for range in buffers.ranges() {
+                let (now, later) = left.split_at(left.len().min(range.iov_len));
+                // SAFETY: the range is RAM of the guest, and the request exists.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(now.as_ptr(), range.iov_base.cast(), now.len());
+                };
+                left = later;
+            }
+        }
+        request
+            .write(Self::DATA as u64, &data[Self::DATA..])
+            .unwrap();
+        let written = match self {
+            Self::Direct => Written::Ranges(std::slice::from_ref(&written)),
+            Self::Copied => Written::Ranges(&[]),
+            Self::Short | Self::Failed => Written::Unknown,
+        };
+        io.finish(written, used_len);
+    }
+}
+
+/// The guest forbids access to RAM while requests are in flight, and does not allow it again.
+/// The devices stop, and what is saved is enough for the guest to get every result.
+#[test]
+fn results_without_bus_master_can_be_saved() {
+    const RESULTS: [IoResult; 4] = [
+        IoResult::Direct,
+        IoResult::Copied,
+        IoResult::Short,
+        IoResult::Failed,
+    ];
+    for then in ["enable while stopped", "enable later", "restore"] {
+        let (machine, state, mut devices) = two_devices();
+        let device = machine.first();
+        let mut queue = device.start();
+        (0..4).for_each(|head| queue.offer_buffer(head, 64));
+        device.notify(0);
+        wait_until("the requests", || state.in_flight() == 4);
+        // These two wait for something else.
+        state.limited.store(true, Ordering::SeqCst);
+        (4..6).for_each(|head| queue.offer_buffer(head, 64));
+        device.notify(0);
+        wait_until("the others", || state.waiting.lock().unwrap().len() == 2);
+        machine.memory.start_recording();
+        let _ = machine.memory.take_changed_pages();
+        std::thread::scope(|scope| {
+            let write = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
+            wait_until("the write", || {
+                device.config_read(COMMAND) & BUS_MASTER == 0
+            });
+            // With any change, the control thread reads the registers of all devices.
+            machine.device(SLOT + 1).enable_pci();
+            // In another order than they came.
+            for (index, position) in [(2, 2), (0, 0), (3, 1), (1, 0)] {
+                let (_, io) = state.in_flight.lock().unwrap().remove(position);
+                RESULTS[index].finish(io);
+            }
+            write.join().unwrap();
+        });
+        // The record has the pages of the results, which are all in the buffers.
+        let changed = machine.memory.take_changed_pages();
+        let pages = changed.iter().flat_map(|changed| changed.addresses());
+        assert!(pages.eq([queue.buffer(0)]));
+        let stopped = devices.stop(TIMEOUT).unwrap();
+        assert_eq!(queue.used_index(), 0);
+        assert_eq!(device.messages(), [0; 0]);
+        let states = machine.functions[0].queue_states();
+        let position = Position {
+            next_available: 4,
+            next_used: 0,
+        };
+        let expected = QueueState {
+            position,
+            put_back: vec![],
+            ended: vec![(2, 10), (0, 64), (3, 0), (1, 64)],
+        };
+        assert_eq!(states, [Some(expected), None]);
+        if then == "restore" {
+            let state = states.into_iter().flatten().next().unwrap();
+            let addresses = RingAddresses {
+                size: queue.size,
+                descriptors: queue.descriptors(),
+                available: queue.available(),
+                used: queue.used(),
+            };
+            let ring = Ring::new(&machine.memory, 256, &addresses).unwrap();
+            let options = QueueOptions {
+                event_index: false,
+                max_request: 1 << 20,
+                budget: DataBudget::new(1 << 20, || {}),
+            };
+            let mut restored = Queue::restore(ring, options, &state).unwrap();
+            restored.complete_ended().unwrap();
+            assert!(restored.needs_interrupt());
+            let mut batch = Batch::new(8);
+            for _ in 4..6 {
+                let taken = restored.take(&mut batch);
+                assert!(matches!(taken, Ok(Taken::Request(_))), "{taken:?}");
+            }
+        } else if then == "enable later" {
+            drop(stopped);
+            assert_quiet(&machine);
+            device.enable_pci();
+        } else {
+            device.enable_pci();
+            assert_quiet(&machine);
+            assert_eq!(queue.used_index(), 0);
+            drop(stopped);
+        }
+        let results: BTreeMap<_, _> = (0..4).map(|_| queue.wait_for_used()).collect();
+        for (head, result) in (0..).zip(RESULTS) {
+            let (data, len) = result.expected();
+            assert_eq!(results[&u32::from(head)], len, "{result:?}");
+            assert_eq!(queue.read_buffer(head), data, "{result:?}");
+        }
+        assert_eq!(queue.used_index(), 4);
+    }
+}
+
+/// A stop on another thread, which waits for a request that is in flight.
+fn stop_waits<'s>(
+    scope: &'s std::thread::Scope<'s, '_>,
+    mut devices: Devices,
+    state: &DiskState,
+) -> Receiver<Option<NotStopped>> {
+    let (sender, result) = channel();
+    let stops = state.stops.load(Ordering::SeqCst);
+    scope.spawn(move || sender.send(devices.stop(TIMEOUT * 5).err()));
+    wait_until("the stop", || state.stops.load(Ordering::SeqCst) != stops);
+    result
+}
+
+/// The stop waits without a lock that anybody else needs.
+#[test]
+fn a_stop_that_waits_delays_nothing_else() {
+    let (machine, state, devices) = two_devices();
+    let device = machine.first();
+    let mut guest = Guest::new(device);
+    guest.offer(1);
+    wait_until("the request", || state.in_flight() == 1);
+    std::thread::scope(|scope| {
+        let result = stop_waits(scope, devices, &state);
+        assert_eq!(device.status(), RUNNING);
+        assert_eq!(device.config_read(COMMAND) & BUS_MASTER, BUS_MASTER);
+        // The control thread moves the BAR of another device.
+        machine.device(SLOT + 1).move_bar();
+        machine.device(SLOT + 1).enable_pci();
+        // The reset waits for the I/O like the stop.
+        let reset = scope.spawn(|| machine.first().set_status(0));
+        std::thread::sleep(WATCH);
+        assert!(!reset.is_finished());
+        assert!(result.try_recv().is_err());
+        state.finish_one();
+        reset.join().unwrap();
+        assert_eq!(result.recv_timeout(TIMEOUT), Ok(None));
+    });
+    assert_eq!(device.status(), 0);
+    assert_eq!(guest.queue.used_index(), 0);
+}
+
+/// The operator ends or resets the VM. In both cases the devices are gone.
+#[test]
+fn the_vm_can_end_during_a_stop() {
+    // While the stop waits.
+    let (machine, state, devices) = two_devices();
+    Guest::new(machine.first()).offer(1);
+    wait_until("the request", || state.in_flight() == 1);
+    std::thread::scope(|scope| {
+        let result = stop_waits(scope, devices, &state);
+        assert_eq!(machine.end().0, ControlEnd::Unused);
+        assert_eq!(result.recv_timeout(TIMEOUT), Ok(Some(NotStopped::Ended)));
+    });
+    state.finish_one();
+
+    // After it.
+    let (machine, _, mut devices) = two_devices();
+    machine.first().start();
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    let log = Arc::downgrade(&machine.logs[0]);
+    let start = Instant::now();
+    let (end, memory) = machine.end();
+    println!("the VM ended after {:?}", start.elapsed());
+    assert_eq!(end, ControlEnd::Unused);
+    // The stop keeps nothing.
+    assert_eq!(Arc::strong_count(&memory), 1);
+    assert!(log.upgrade().is_none());
+    drop(stopped);
+    assert_eq!(devices.stop(TIMEOUT).err(), Some(NotStopped::Ended));
+}
+
+/// The queues of the device do not exist any more, but its I/O does.
+#[test]
+fn a_device_that_has_failed_waits_for_its_io() {
+    let (machine, state, mut devices) = two_devices();
+    let mut guest = Guest::new(machine.first());
+    guest.offer(1);
+    wait_until("the request", || state.in_flight() == 1);
+    state.panic_in("process");
+    machine.first().notify(0);
+    wait_until("the failure", || {
+        machine.first().status() & NEEDS_RESET != 0
+    });
+    let list = unfinished(devices.stop(SHORT));
+    assert_eq!(list.len(), 1);
+    state.finish_one();
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    assert!(machine.functions[0].queue_states().is_empty());
+    drop(stopped);
+    assert_eq!(guest.queue.used_index(), 0);
+}
+
+/// A backend with a bug ends as a failure of its device. The stop succeeds.
+#[test]
+fn a_bug_during_the_stop_is_a_failure_of_the_device() {
+    for forgets in [false, true] {
+        let (machine, state, mut devices) = two_devices();
+        let device = machine.first();
+        let mut guest = Guest::new(device);
+        state.limited.store(true, Ordering::SeqCst);
+        guest.offer(1);
+        wait_until("the request", || state.waiting.lock().unwrap().len() == 1);
+        if forgets {
+            state.waiting.lock().unwrap().clear();
+        } else {
+            state.panic_in("stop");
+        }
+        let stopped = devices.stop(TIMEOUT).unwrap();
+        assert_eq!(device.status(), RUNNING | NEEDS_RESET);
+        drop(stopped);
+        // A reset helps.
+        state.panic_in(None);
+        state.limited.store(false, Ordering::SeqCst);
+        device.reset();
+        let mut guest = Guest::new(device);
+        guest.offer(1);
+        guest.finish(&state);
+        let mut other = machine.device(SLOT + 1).start();
+        machine.device(SLOT + 1).read_random(&mut other);
+    }
+}

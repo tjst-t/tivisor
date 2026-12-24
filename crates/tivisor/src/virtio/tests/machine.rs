@@ -135,7 +135,6 @@ fn a_vm_can_be_ended_while_io_is_in_flight() {
     assert!(guest.events.try_recv().is_err());
     let first = first.unwrap();
     first.finish_one();
-    first.finished.lock().unwrap().clear();
     machine.wait_until_unused(Duration::MAX).unwrap();
 
     // The power can be turned on again.
@@ -157,7 +156,6 @@ fn a_reset_waits_for_io_and_can_be_ended() {
         assert!(guest.disks.try_recv().is_err(), "there is a second VM");
         first.finish_one();
         // Only after the last request of the old VM.
-        first.finished.lock().unwrap().clear();
         assert_eq!(guest.event(), Event::Reset(ResetReason::Operator));
         guest.wait_for_start();
 
@@ -191,7 +189,6 @@ fn a_reset_can_be_tried_again_after_late_io() {
     );
     let first = first.unwrap();
     first.finish_one();
-    first.finished.lock().unwrap().clear();
     let result = guest.run(&mut machine, || {
         guest.wait_for_start();
         guest.end();

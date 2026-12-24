@@ -19,7 +19,7 @@
 //! # Life of a queue
 //!
 //! The rest of the VMM uses four operations (D-35): start ([`Queue::start`] and
-//! [`Queue::restore`]), stop ([`Queue::stop`]), position ([`Queue::position`]) and the
+//! [`Queue::restore`]), stop ([`Queue::stop`]), state ([`Queue::state`]) and the
 //! changed pages ([`GuestMemory::take_changed_pages`], which covers all queues).
 
 mod budget;
@@ -29,6 +29,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::Random;
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
@@ -333,6 +334,29 @@ pub(crate) struct Position {
     pub(crate) next_used: u16,
 }
 
+/// Everything about a stopped queue that is not in RAM.
+///
+/// The guest waits for the requests of both lists, and has added nothing with the same
+/// descriptors. Together they are the entries between the two positions.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct QueueState {
+    pub(crate) position: Position,
+    /// The first descriptors of the requests that were put back, the oldest one first. The
+    /// buffers are not saved: the queue reads and checks the descriptors again.
+    pub(crate) put_back: Vec<u16>,
+    /// The requests that have ended, but that the device could not return because it may not
+    /// access RAM (S-E7): the first descriptor and the length. All that the device had to
+    /// write for them is in RAM already.
+    pub(crate) ended: Vec<(u16, u32)>,
+}
+
+/// A request that the device returned to the queue, and that is taken again first.
+#[derive(Debug, Clone, Copy)]
+struct PutBack {
+    number: u64,
+    head: u16,
+}
+
 /// How many requests may still be taken before the thread looks at other work (S-Q6).
 #[derive(Debug)]
 pub(crate) struct Batch {
@@ -383,8 +407,16 @@ pub(crate) struct Queue {
     position: Position,
     /// The last checked index of the available ring. Entries before it can be read.
     available: u16,
-    /// For each descriptor, whether a request that starts there is in progress.
+    /// The number of the next request that comes from the ring. Unlike the position, it does
+    /// not wrap.
+    next_number: u64,
+    /// In the order of their numbers.
+    put_back: VecDeque<PutBack>,
+    ended: Vec<(u16, u32)>,
+    /// For each descriptor, whether the guest waits for a request that starts there: one in
+    /// progress, or one of the two lists.
     in_use: Box<[bool]>,
+    /// Requests that the device has.
     in_progress: u16,
     /// Entries added to the used ring since the last decision about an interrupt.
     undecided: u32,
@@ -400,25 +432,49 @@ impl Queue {
         Self::at(ring, options, Position::default())
     }
 
-    /// Starts a queue at the position where it was saved. The indexes in RAM must fit
-    /// the position, but the guest can change them. A violation therefore stops only
-    /// the device, not the restore (S-Q9).
+    /// Starts a queue where it was saved. The indexes in RAM must fit the position, but the
+    /// guest can change them. A violation therefore stops only the device, not the restore
+    /// (S-Q9).
     ///
     /// Not used for a device that was saved after a violation (S-Q5).
     pub(crate) fn restore(
         ring: Ring,
         options: QueueOptions,
-        position: Position,
+        state: &QueueState,
     ) -> Result<Self, Violation> {
+        let QueueState {
+            position,
+            put_back,
+            ended,
+        } = state;
         let distance = |a: u16, b: u16| a.wrapping_sub(b).min(b.wrapping_sub(a));
         let used = ring.load(&ring.used, INDEX);
-        // Positions are saved without requests in progress, so they are equal.
-        if position.next_available != position.next_used
+        let open = position.next_available.wrapping_sub(position.next_used);
+        // Together with the lengths of the lists, this also limits what the loop does.
+        if open > ring.size
+            || put_back.len().saturating_add(ended.len()) != usize::from(open)
             || distance(used, position.next_used) > ring.size
         {
-            return Err(Violation::Position(position));
+            return Err(Violation::Position(*position));
         }
-        let mut queue = Self::at(ring, options, position);
+        let mut in_use = vec![false; ring.size.into()];
+        for &head in put_back.iter().chain(ended.iter().map(|(head, _)| head)) {
+            match in_use.get_mut(usize::from(head)) {
+                None => return Err(Violation::DescriptorIndex(head)),
+                Some(true) => return Err(Violation::HeadInUse(head)),
+                Some(in_use) => *in_use = true,
+            }
+        }
+        let mut queue = Self::at(ring, options, *position);
+        queue.in_use = in_use.into();
+        queue.ended.clone_from(ended);
+        let numbered = (0..).zip(put_back);
+        queue.put_back = numbered
+            .map(|(number, &head)| PutBack { number, head })
+            .collect();
+        // One number is missing, so that none of these can go back to the ring: other requests
+        // may have come after them.
+        queue.next_number = queue.put_back.len() as u64 + 1;
         queue.update_available()?;
         Ok(queue)
     }
@@ -436,6 +492,9 @@ impl Queue {
             options,
             position,
             available: position.next_available,
+            next_number: 0,
+            put_back: VecDeque::new(),
+            ended: Vec::new(),
             in_progress: 0,
             undecided: 0,
             owes_interrupt: false,
@@ -444,17 +503,13 @@ impl Queue {
         }
     }
 
-    /// Stops taking requests. Returns the number of requests in progress.
+    /// Stops taking requests. Returns the number of requests that the device has.
     ///
-    /// The queue has stopped when this returns 0. Until then the device completes its
-    /// requests, and calls this again. Requests that wait for a rate limit are processed
-    /// at once, and what exceeds the limit is subtracted after the queue resumes
-    /// (S-Q4). Only requests that were not processed at all, and are the last ones, can
-    /// be put back instead ([`Queue::put_back`]).
+    /// The queue has stopped when this returns 0. Until then the device ends its requests, or
+    /// puts those back that it has not begun to process ([`Queue::put_back`], S-Q4).
     ///
     /// The device decides how long it waits. If it gives up, it calls
     /// [`Queue::resume`].
-    #[must_use]
     pub(crate) fn stop(&mut self) -> u16 {
         self.stopped = true;
         self.place.leave();
@@ -467,9 +522,13 @@ impl Queue {
         self.stopped = false;
     }
 
-    /// Where the queue continues, or `None` while it runs or has requests in progress.
-    pub(crate) fn position(&self) -> Option<Position> {
-        (self.stopped && self.in_progress == 0).then_some(self.position)
+    /// Where the queue continues, or `None` while it runs or the device has requests.
+    pub(crate) fn state(&self) -> Option<QueueState> {
+        (self.stopped && self.in_progress == 0).then(|| QueueState {
+            position: self.position,
+            put_back: self.put_back.iter().map(|p| p.head).collect(),
+            ended: self.ended.clone(),
+        })
     }
 
     /// Stops all use of the ring.
@@ -504,7 +563,8 @@ impl Queue {
             return Ok(Taken::Stopped);
         }
         let next = self.position.next_available;
-        if next == self.available {
+        let again = self.put_back.front().copied();
+        if again.is_none() && next == self.available {
             self.update_available()?;
             if next == self.available {
                 return Ok(Taken::Empty);
@@ -518,13 +578,18 @@ impl Queue {
             return Ok(Taken::DataLimit);
         }
 
-        let entry = ENTRIES + self.ring.slot(next) * 2;
-        let head = self.ring.load(&self.ring.available, entry);
-        match self.in_use.get(usize::from(head)) {
-            None => return Err(self.fail(Violation::DescriptorIndex(head))),
-            Some(true) => return Err(self.fail(Violation::HeadInUse(head))),
-            Some(false) => {}
-        }
+        let (number, head) = if let Some(PutBack { number, head }) = again {
+            (number, head)
+        } else {
+            let entry = ENTRIES + self.ring.slot(next) * 2;
+            let head = self.ring.load(&self.ring.available, entry);
+            match self.in_use.get(usize::from(head)) {
+                None => return Err(self.fail(Violation::DescriptorIndex(head))),
+                Some(true) => return Err(self.fail(Violation::HeadInUse(head))),
+                Some(false) => (self.next_number, head),
+            }
+        };
+        // Also for a request that was put back: the guest can have changed it.
         let buffers = self.ring.chain(head).map_err(|v| self.fail(v))?;
         // At most 1024 buffers of less than 4 GiB, so this cannot overflow.
         let len = buffers.readable.len() + buffers.writable.len();
@@ -537,12 +602,17 @@ impl Queue {
         };
 
         batch.left -= 1;
-        self.in_use[usize::from(head)] = true;
         self.in_progress += 1;
-        self.position.next_available = next.wrapping_add(1);
+        if again.is_some() {
+            self.put_back.pop_front();
+        } else {
+            self.in_use[usize::from(head)] = true;
+            self.next_number += 1;
+            self.position.next_available = next.wrapping_add(1);
+        }
         let origin = Origin {
             queue: self.id,
-            entry: next,
+            number,
             head,
         };
         let memory = Arc::clone(&self.ring.memory);
@@ -554,24 +624,32 @@ impl Queue {
         })
     }
 
-    /// Undoes the last [`Queue::take`] when the queue stops, for a request that the
-    /// device has not begun to process. Several requests are put back in reverse order.
-    /// Returns any other request unchanged.
+    /// Undoes [`Queue::take`] for a request that the device has not begun to process, when the
+    /// queue stops. The queue takes it again before all newer ones. Several requests can be
+    /// put back in any order.
     ///
-    /// This works only if later requests did not end first. It is therefore meant for
-    /// devices that keep the order, such as the receive buffers of a NIC. Other devices
-    /// process their requests to the end, as described at [`Queue::stop`].
+    /// This does not access RAM, so it is possible at any time.
     ///
     /// A device that waits for more buffers keeps the ones it has. If it put them
     /// back, [`Queue::resume_notifications`] would find them again at once.
-    pub(crate) fn put_back(&mut self, request: Request) -> Result<(), Request> {
-        let origin = request.origin();
-        let last = self.position.next_available.wrapping_sub(1);
-        if !self.is_in_progress(origin) || origin.entry != last {
-            return Err(request);
+    pub(crate) fn put_back(&mut self, request: Request) -> Result<(), CompleteError> {
+        let Origin { number, head, .. } = request.origin();
+        if !self.is_in_progress(request.origin()) {
+            return Err(CompleteError::UnknownRequest);
         }
-        self.end(origin);
-        self.position.next_available = last;
+        self.in_progress -= 1;
+        let index = self.put_back.partition_point(|p| p.number < number);
+        self.put_back.insert(index, PutBack { number, head });
+        // If nothing newer was taken, the ring itself is the list. A queue whose device keeps
+        // the order then stops with nothing but a position.
+        while let Some(last) = self.put_back.back()
+            && last.number + 1 == self.next_number
+        {
+            self.in_use[usize::from(last.head)] = false;
+            self.next_number = last.number;
+            self.position.next_available = self.position.next_available.wrapping_sub(1);
+            self.put_back.pop_back();
+        }
         Ok(())
     }
 
@@ -579,9 +657,34 @@ impl Queue {
         origin.queue == self.id && self.in_use[usize::from(origin.head)]
     }
 
-    fn end(&mut self, origin: Origin) {
-        self.in_use[usize::from(origin.head)] = false;
+    /// Whether a completion belongs to this queue.
+    pub(crate) fn has_taken(&self, completion: &Completion) -> bool {
+        completion.origin.queue == self.id
+    }
+
+    /// Notes a request that has ended. The device may not access the ring now.
+    /// [`Queue::complete_ended`] returns them to the guest.
+    pub(crate) fn end_later(&mut self, completion: Completion) -> Result<(), CompleteError> {
+        let origin = completion.origin;
+        if !self.is_in_progress(origin) {
+            return Err(CompleteError::UnknownRequest);
+        }
         self.in_progress -= 1;
+        self.ended.push((origin.head, completion.used_len));
+        Ok(())
+    }
+
+    /// Returns all requests to the guest that have ended in the meantime. Like after
+    /// [`Queue::complete`], the device then calls [`Queue::needs_interrupt`].
+    pub(crate) fn complete_ended(&mut self) -> Result<(), Violation> {
+        self.check()?;
+        let mut used = self.position.next_used;
+        for (head, len) in std::mem::take(&mut self.ended) {
+            self.in_use[usize::from(head)] = false;
+            self.write_used(&mut used, head, len);
+        }
+        self.show_used(used);
+        Ok(())
     }
 
     /// Returns requests to the guest. The guest sees all of them at the same time,
@@ -600,28 +703,38 @@ impl Queue {
                 result = Err(CompleteError::UnknownRequest);
                 continue;
             }
-            self.end(origin);
-            if self.violation.is_some() {
-                continue;
+            self.in_progress -= 1;
+            self.in_use[usize::from(origin.head)] = false;
+            if self.violation.is_none() {
+                self.write_used(&mut used, origin.head, completion.used_len);
             }
-            let element = u64::from(origin.head) | u64::from(completion.used_len) << 32;
-            let offset = ENTRIES + self.ring.slot(used) * 8;
-            let (memory, part) = (&self.ring.memory, &self.ring.used);
-            let written = memory.write_at(part, offset, &element.to_le_bytes());
-            debug_assert!(written.is_some());
-            used = used.wrapping_add(1);
         }
         self.check().map_err(CompleteError::Violation)?;
+        self.show_used(used);
+        result
+    }
+
+    /// Writes the entry `used` of the used ring, which the guest does not see yet.
+    fn write_used(&self, used: &mut u16, head: u16, len: u32) {
+        let element = u64::from(head) | u64::from(len) << 32;
+        let offset = ENTRIES + self.ring.slot(*used) * 8;
+        let (memory, part) = (&self.ring.memory, &self.ring.used);
+        let written = memory.write_at(part, offset, &element.to_le_bytes());
+        debug_assert!(written.is_some());
+        *used = used.wrapping_add(1);
+    }
+
+    /// Shows the guest all entries of the used ring before `used`.
+    fn show_used(&mut self, used: u16) {
         let added = used.wrapping_sub(self.position.next_used);
         if added == 0 {
-            return result;
+            return;
         }
         self.undecided = self.undecided.saturating_add(added.into());
         self.position.next_used = used;
         // The data and the entries are visible before the index (`Release` in
         // `store_u16`).
         self.ring.store_used(INDEX, used);
-        result
     }
 
     /// Whether the guest wants an interrupt for the requests that were returned since
@@ -682,7 +795,7 @@ impl Queue {
         // before the index is read (S-Q7).
         fence(Ordering::SeqCst);
         self.update_available()?;
-        Ok(self.available != self.position.next_available)
+        Ok(self.available != self.position.next_available || !self.put_back.is_empty())
     }
 }
 
@@ -690,8 +803,8 @@ impl Queue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Origin {
     queue: u64,
-    /// Entry of the available ring.
-    entry: u16,
+    /// Counts the requests from the ring.
+    number: u64,
     /// First descriptor, which identifies the request for the guest.
     head: u16,
 }

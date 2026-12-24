@@ -11,7 +11,9 @@ use tivisor::control::{Event, ResetReason, VcpuThread};
 use tivisor::host::Host;
 use tivisor::linux::BootError;
 use tivisor::machine::{Config, DeviceError, End, Machine, MachineError, PowerButtonError};
-use tivisor::pci::{FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations};
+use tivisor::pci::{
+    FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion,
+};
 use tivisor::topology::Topology;
 use tivisor::vm::RamAllocation;
 
@@ -860,6 +862,16 @@ impl<F: Fn(&mut SlowOperations, IoCompletion) + Send + Sync> PciFunction for OnS
     fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
         (self.stop)(operations, io);
     }
+
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+
+    fn resume(&self, _: &mut SlowOperations) {}
+
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
 }
 
 /// Turns the bus master bit of [`OnStop`] on and off. The guest waits then.
@@ -1252,6 +1264,16 @@ impl PciFunction for Broken {
     }
     fn connect(&self, failures: FailureReporter) {
         failures.report("broken".into());
+    }
+
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+
+    fn resume(&self, _: &mut SlowOperations) {}
+
+    fn oldest_io(&self) -> Option<Instant> {
+        None
     }
 }
 

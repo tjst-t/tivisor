@@ -1,21 +1,27 @@
 //! I/O that the kernel works on. It can take longer than the VM exists (S-Q4, D-37).
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::mem;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use super::Signal;
 use crate::pci::IoCompletion;
-use crate::virtqueue::Request;
+use crate::virtqueue::{Completion, Request, Written};
 
 /// Keeps the VM alive.
 pub(super) type KeepVm = Arc<dyn Any + Send + Sync>;
 
 #[derive(Default)]
 struct State {
-    in_flight: usize,
+    /// When each I/O began. The oldest one comes first.
+    in_flight: BTreeMap<u64, Instant>,
+    next_id: u64,
+    /// Requests whose I/O has ended, for the device thread.
+    ended: Vec<Completion>,
     /// To complete when nothing is in flight.
     waiting: Vec<IoCompletion>,
     /// `None` after the end of the VM. Then the device does nothing any more, and whoever
@@ -38,7 +44,7 @@ pub(crate) struct IoTracker(Arc<Shared>);
 impl fmt::Debug for IoTracker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IoTracker")
-            .field("in_flight", &self.lock().in_flight)
+            .field("in_flight", &self.lock().in_flight.len())
             .finish_non_exhaustive()
     }
 }
@@ -61,15 +67,17 @@ impl IoTracker {
         state.unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Call this before the kernel gets the request, in [`super::Backend::process`]. `file`
-    /// is what the I/O uses, such as the disk.
+    /// Call this before the kernel gets the request, in [`super::Backend::process`] or
+    /// [`super::Backend::stop`]. `file` is what the I/O uses, such as the disk.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "used by the first device with slow I/O")
     )]
     pub(crate) fn begin(&self, request: Request, file: &Arc<OwnedFd>) -> IoInFlight {
         let mut state = self.lock();
-        state.in_flight += 1;
+        let id = state.next_id;
+        state.next_id += 1;
+        state.in_flight.insert(id, Instant::now());
         let parts = Parts {
             request,
             file: Arc::clone(file),
@@ -78,13 +86,24 @@ impl IoTracker {
         drop(state);
         IoInFlight {
             tracker: self.clone(),
+            id,
             parts: Some(parts),
         }
     }
 
     /// Whether the kernel still works on something.
     pub(super) fn has_io(&self) -> bool {
-        self.lock().in_flight != 0
+        !self.lock().in_flight.is_empty()
+    }
+
+    /// When the oldest I/O began that the kernel still works on.
+    pub(super) fn oldest_io(&self) -> Option<Instant> {
+        self.lock().in_flight.values().next().copied()
+    }
+
+    /// The requests whose I/O has ended since the last call.
+    pub(super) fn take_ended(&self) -> Vec<Completion> {
+        mem::take(&mut self.lock().ended)
     }
 
     /// Adds something to complete when there is no I/O. The device does that with
@@ -106,7 +125,7 @@ impl IoTracker {
     pub(super) fn close(&self) {
         let mut state = self.lock();
         let vm = state.vm.take();
-        let has_io = state.in_flight != 0;
+        let has_io = !state.in_flight.is_empty();
         drop(state);
         drop(vm);
         if !has_io {
@@ -128,53 +147,64 @@ struct Parts {
 #[must_use = "a reset waits until `finish` is called"]
 pub(crate) struct IoInFlight {
     tracker: IoTracker,
+    id: u64,
     /// Always there, except while `finish` runs.
     parts: Option<Parts>,
 }
 
 impl IoInFlight {
     /// The request and the file for the system call.
-    #[expect(dead_code, reason = "used by the first device with slow I/O")]
+    ///
+    /// Everything that the guest gets apart from the length has to be written here, on
+    /// the thread that learns the result: data from a buffer of the VMM, and a status byte.
+    /// Until `finish`, the I/O counts as in flight, so nobody uses the RAM for something else.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the first device with slow I/O")
+    )]
     pub(crate) fn parts(&mut self) -> (&mut Request, &OwnedFd) {
         let parts = self.parts.as_mut().expect("only `finish` takes them");
         (&mut parts.request, &parts.file)
     }
 
-    /// Ends the I/O. The kernel no longer uses the buffers or the file.
+    /// Ends the I/O. The kernel no longer uses the buffers or the file, and the VMM has written
+    /// all of the result to them. The guest gets the request back as soon as the device may
+    /// access the queue.
     ///
-    /// `give` puts the request where [`super::Backend::process`] finds it. It must not wait. If
-    /// it panics, the I/O has ended anyway, but the guest gets the request back only by a reset.
-    /// After the end of the VM nobody looks there, so that place must not exist longer than
-    /// the backend and the threads for its I/O.
+    /// The arguments are the same as for [`Request::finish`]. In particular, `used_len` covers
+    /// only what was really written, also if the kernel read less than was asked for.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "used by the first device with slow I/O")
     )]
-    pub(crate) fn finish(mut self, give: impl FnOnce(Request)) {
+    pub(crate) fn finish(mut self, written: Written<'_>, used_len: u32) {
         let Some(parts) = self.parts.take() else {
             return;
         };
-        // The order matters, and stays the same after a panic in `give`, which drops the
-        // request. The variables are dropped in reverse order.
-        let _ended = Ended(&self.tracker);
+        // The order matters: whoever sees that nothing is in flight may use the RAM and the
+        // file again, and must find the changed pages and the ended request. The variables are
+        // dropped in reverse order.
+        let _ended = Ended(&self.tracker, self.id);
         let Parts {
             request,
             file: _file,
             _vm,
         } = parts;
-        // First, because a reset can follow at once, and drops all finished requests.
-        give(request);
+        // This records the changed pages.
+        let completion = request.finish(written, used_len);
+        // After the end of the VM nobody takes it, but it keeps nothing.
+        self.tracker.lock().ended.push(completion);
     }
 }
 
 /// Counts one I/O as ended when it is dropped, after everything that the I/O used.
-struct Ended<'a>(&'a IoTracker);
+struct Ended<'a>(&'a IoTracker, u64);
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
         let mut state = self.0.lock();
-        state.in_flight -= 1;
-        let ends_waits = state.in_flight == 0 && state.vm.is_none();
+        state.in_flight.remove(&self.1);
+        let ends_waits = state.in_flight.is_empty() && state.vm.is_none();
         drop(state);
         if ends_waits {
             self.0.complete_waits();

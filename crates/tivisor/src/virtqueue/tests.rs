@@ -184,7 +184,15 @@ impl Driver {
             next_used: index,
         };
         let ring = self.ring_for(self.ring.size);
-        Queue::restore(ring, options(event_index), position).unwrap()
+        Queue::restore(ring, options(event_index), &at(position)).unwrap()
+    }
+}
+
+/// The state of a queue without any requests.
+fn at(position: Position) -> QueueState {
+    QueueState {
+        position,
+        ..QueueState::default()
     }
 }
 
@@ -992,42 +1000,244 @@ fn waiting_requests_are_not_read_again() {
     assert!(take(&mut queue).is_err());
 }
 
-#[test]
-fn requests_can_be_put_back() {
-    let mut driver = Driver::new(4);
-    let mut queue = driver.start_at(65_535, false);
-    for head in 0..3 {
+/// Offers a request for each of these descriptors. The length is one more than the number.
+fn offer_numbered(driver: &mut Driver, heads: impl IntoIterator<Item = u16>) {
+    for head in heads {
         driver.descriptor(head, 0, u32::from(head) + 1, 0, 0);
         driver.offer(head);
     }
-    let mut requests: Vec<_> = (0..3).map(|_| request(&mut queue)).collect();
-    let first = queue.put_back(requests.remove(0)).unwrap_err();
-    let position = queue.position;
-    let foreign = Driver::new(4).start_at(65_535, false).put_back(first);
-    let first = foreign.unwrap_err();
-    assert_eq!(queue.position, position);
+}
 
-    queue.put_back(requests.pop().unwrap()).unwrap();
-    queue.put_back(requests.pop().unwrap()).unwrap();
-    assert_eq!(queue.stop(), 1);
-    assert_eq!(queue.position(), None);
-    queue.complete([done(first, 0)]).unwrap();
-    assert_eq!(queue.stop(), 0);
-    let position = Position {
-        next_available: 0,
-        next_used: 0,
-    };
-    assert_eq!(queue.position(), Some(position));
-
-    // The same requests come again, here and in a restored queue.
-    let restored = Queue::restore(driver.ring_for(4), options(false), position).unwrap();
-    queue.resume();
-    for mut queue in [queue, restored] {
-        assert_eq!(queue.position(), None);
-        assert_eq!(request(&mut queue).readable_len(), 2);
-        assert_eq!(request(&mut queue).readable_len(), 3);
-        assert!(matches!(take(&mut queue), Ok(Taken::Empty)));
+/// Takes everything from a queue. Returns the requests with their lengths.
+fn take_numbered(queue: &mut Queue) -> Vec<(u64, Request)> {
+    let mut all = Vec::new();
+    while let Taken::Request(request) = take(queue).unwrap() {
+        all.push((request.readable_len(), request));
     }
+    all
+}
+
+#[test]
+fn requests_can_be_put_back_in_any_order() {
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let mut driver = Driver::new(4);
+        let mut queue = driver.start_at(65_535, false);
+        offer_numbered(&mut driver, 0..3);
+        let requests = take_numbered(&mut queue);
+        let mut requests: Vec<_> = requests.into_iter().map(Some).collect();
+        assert_eq!(queue.stop(), 3);
+        driver.memory.start_recording();
+        for index in order {
+            assert_eq!(queue.state(), None);
+            let (_, request) = requests[index].take().unwrap();
+            queue.put_back(request).unwrap();
+        }
+        assert_eq!(changed(&driver.memory), [], "accessed the ring");
+        // Nothing else has ended, so the ring has all of them.
+        let state = at(Position {
+            next_available: 65_535,
+            next_used: 65_535,
+        });
+        assert_eq!(queue.state(), Some(state));
+        queue.resume();
+        assert_eq!(queue.resume_notifications(), Ok(true));
+        let again = take_numbered(&mut queue);
+        assert!(again.iter().map(|(len, _)| *len).eq([1, 2, 3]));
+    }
+}
+
+#[test]
+fn a_foreign_request_is_not_put_back() {
+    let mut driver = Driver::new(4);
+    let mut queue = driver.start(false);
+    offer_numbered(&mut driver, 0..2);
+    let foreign = request(&mut driver.start(false));
+    let own = request(&mut queue);
+    assert_eq!(queue.put_back(foreign), Err(CompleteError::UnknownRequest));
+    assert_eq!(queue.stop(), 1);
+    queue.put_back(own).unwrap();
+    assert_eq!(queue.state(), Some(at(Position::default())));
+}
+
+/// Newer requests have ended already, and others end while the device may not access the
+/// ring. A restored queue continues in the same way as the old one.
+#[test]
+fn stopped_queue_keeps_requests() {
+    let mut driver = Driver::new(8);
+    let mut queue = driver.start_at(65_534, false);
+    offer_numbered(&mut driver, 0..6);
+    let mut requests = take_numbered(&mut queue);
+    let mut remove = |number: u64| {
+        let index = requests.iter().position(|(len, _)| *len == number + 1);
+        requests.remove(index.unwrap()).1
+    };
+    queue.complete([done(remove(3), 0)]).unwrap();
+    driver.memory.start_recording();
+    queue.end_later(done(remove(4), 0)).unwrap();
+    queue.put_back(remove(2)).unwrap();
+    queue.put_back(remove(5)).unwrap();
+    queue.end_later(done(remove(1), 0)).unwrap();
+    assert_eq!(queue.stop(), 1);
+    queue.put_back(remove(0)).unwrap();
+    assert_eq!(changed(&driver.memory), [], "accessed the ring");
+    let state = QueueState {
+        position: Position {
+            next_available: 3,
+            next_used: 65_535,
+        },
+        put_back: vec![0, 2],
+        ended: vec![(4, 0), (1, 0)],
+    };
+    assert_eq!(queue.state().as_ref(), Some(&state));
+    drop(queue);
+
+    let mut queue = Queue::restore(driver.ring_for(8), options(false), &state).unwrap();
+    // This does not change the ring before the device may do that.
+    assert_eq!(driver.used_index(), 65_535);
+    queue.complete_ended().unwrap();
+    assert!(queue.needs_interrupt());
+    assert_eq!(driver.used_index(), 1);
+    assert_eq!([65_535, 0].map(|index| driver.used_entry(index).0), [4, 1]);
+    queue.complete_ended().unwrap();
+    assert!(!queue.needs_interrupt());
+
+    // The driver uses free descriptors again. Old requests come first.
+    offer_numbered(&mut driver, [4, 1]);
+    let mut requests = take_numbered(&mut queue);
+    assert!(requests.iter().map(|(len, _)| *len).eq([1, 3, 6, 5, 2]));
+    // Restored requests never go back to the ring, where others may be now.
+    requests.truncate(2);
+    assert_eq!(queue.stop(), 5);
+    for (_, request) in requests {
+        queue.put_back(request).unwrap();
+    }
+    assert_eq!(queue.stop(), 3);
+    assert_eq!(queue.position.next_available, 6);
+    assert_eq!(
+        queue.put_back.iter().map(|p| p.head).collect::<Vec<_>>(),
+        [0, 2]
+    );
+}
+
+/// What the queue knew about a request that it put back does not count any more.
+#[test]
+fn requests_that_were_put_back_are_checked_again() {
+    let mut driver = Driver::new(4);
+    let mut queue = driver.start(false);
+    offer_numbered(&mut driver, 0..2);
+    let [first, second] = [request(&mut queue), request(&mut queue)];
+    queue.complete([done(second, 0)]).unwrap();
+    let put_back = |queue: &mut Queue, request| {
+        queue.put_back(request).unwrap();
+        assert_eq!(queue.stop(), 0);
+        assert_eq!(queue.state().unwrap().put_back, [0]);
+        queue.resume();
+    };
+    put_back(&mut queue, first);
+    driver.descriptor(0, 0, 7, WRITE, 0);
+    let again = request(&mut queue);
+    assert_eq!((again.readable_len(), again.writable_len()), (0, 7));
+    put_back(&mut queue, again);
+    driver.descriptor(0, 1 << 40, 7, 0, 0);
+    let error = Violation::NotRam {
+        address: 1 << 40,
+        len: 7,
+    };
+    assert_eq!(take(&mut queue).unwrap_err(), error);
+}
+
+/// The guest offers the descriptors of a request that it still waits for.
+#[test]
+fn descriptors_of_kept_requests_are_in_use() {
+    for end in [false, true] {
+        let mut driver = Driver::new(4);
+        let mut queue = driver.start(false);
+        offer_numbered(&mut driver, 0..2);
+        let [first, second] = [request(&mut queue), request(&mut queue)];
+        queue.complete([done(second, 0)]).unwrap();
+        if end {
+            queue.end_later(done(first, 0)).unwrap();
+        } else {
+            queue.put_back(first).unwrap();
+        }
+        assert_eq!(queue.stop(), 0);
+        let state = queue.state().unwrap();
+        offer_numbered(&mut driver, [0]);
+        let restored = Queue::restore(driver.ring_for(4), options(false), &state).unwrap();
+        queue.resume();
+        for mut queue in [queue, restored] {
+            let first = (!end).then(|| request(&mut queue));
+            assert_eq!(take(&mut queue).unwrap_err(), Violation::HeadInUse(0));
+            // The end of the first one does not touch the ring any more.
+            if let Some(first) = first {
+                let error = queue.complete([done(first, 0)]).unwrap_err();
+                assert_eq!(error, CompleteError::Violation(Violation::HeadInUse(0)));
+            } else {
+                assert_eq!(queue.complete_ended(), Err(Violation::HeadInUse(0)));
+            }
+            assert_eq!(driver.used_index(), 1);
+        }
+    }
+}
+
+#[test]
+fn lists_are_checked_on_restore() {
+    let mut driver = Driver::new(4);
+    let position = |open: u16| Position {
+        next_available: 2,
+        next_used: 2u16.wrapping_sub(open),
+    };
+    driver.set_available(2);
+    let restore = |open, put_back: &[u16], ended: &[u16]| {
+        let next_used = position(open).next_used;
+        driver
+            .memory
+            .guest_store_u16(driver.ring.used + 2, next_used);
+        let state = QueueState {
+            position: position(open),
+            put_back: put_back.to_vec(),
+            ended: ended.iter().map(|&head| (head, 1)).collect(),
+        };
+        let queue = Queue::restore(driver.ring_for(4), options(false), &state);
+        queue.map(|mut queue| {
+            let _ = queue.stop();
+            assert_eq!(queue.state(), Some(state));
+        })
+    };
+    for (put_back, ended) in [
+        (&[][..], &[][..]),
+        (&[3], &[]),
+        (&[], &[3]),
+        (&[3, 1], &[0, 2]),
+        (&[3, 1, 0, 2], &[]),
+        (&[], &[3, 1, 0, 2]),
+    ] {
+        let count = (put_back.len() + ended.len()) as u16;
+        assert_eq!(restore(count, put_back, ended), Ok(()));
+        for wrong in [count.wrapping_sub(1), count + 1] {
+            let error = Violation::Position(position(wrong));
+            assert_eq!(restore(wrong, put_back, ended), Err(error));
+        }
+    }
+    let too_many = [0, 1, 2, 3, 0];
+    let error = Violation::Position(position(5));
+    assert_eq!(restore(5, &too_many, &[]), Err(error));
+    for head in [4, 65_535] {
+        let error = Violation::DescriptorIndex(head);
+        assert_eq!(restore(2, &[0, head], &[]), Err(error));
+        assert_eq!(restore(2, &[0], &[head]), Err(error));
+    }
+    let error = Violation::HeadInUse(1);
+    assert_eq!(restore(2, &[1, 1], &[]), Err(error));
+    assert_eq!(restore(2, &[], &[1, 1]), Err(error));
+    assert_eq!(restore(2, &[1], &[1]), Err(error));
 }
 
 #[test]
@@ -1070,7 +1280,7 @@ fn indexes_are_checked_on_restore() {
             driver.set_available(saved.wrapping_add(available));
             let used = saved.wrapping_add(used);
             driver.memory.guest_store_u16(driver.ring.used + 2, used);
-            let result = Queue::restore(driver.ring_for(8), options(true), position);
+            let result = Queue::restore(driver.ring_for(8), options(true), &at(position));
             assert_eq!(result.is_ok(), valid, "{saved} {available} {used}");
         }
     }
@@ -1080,7 +1290,7 @@ fn indexes_are_checked_on_restore() {
     };
     driver.set_available(1);
     driver.memory.guest_store_u16(driver.ring.used + 2, 0);
-    let error = Queue::restore(driver.ring_for(8), options(true), position).unwrap_err();
+    let error = Queue::restore(driver.ring_for(8), options(true), &at(position)).unwrap_err();
     assert_eq!(error, Violation::Position(position));
 }
 

@@ -5,6 +5,7 @@ use std::io;
 use std::os::fd::BorrowedFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Instant;
 
 use super::in_flight::KeepVm;
 use super::registers::{self, Registers, Start, Work, common};
@@ -16,7 +17,7 @@ use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
 use crate::msix::{Msix, MsixPlace};
-use crate::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations};
+use crate::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations, StopCompletion};
 use crate::range_map::AddressRange;
 use crate::virtqueue::{Batch, Queue, QueueOptions};
 use crate::vm::Vm;
@@ -94,6 +95,16 @@ enum State {
     Running,
 }
 
+/// Whether the VM is stopped to save it. This is independent of [`State`].
+enum Pause {
+    /// It is not.
+    Off,
+    /// The device takes no more requests, but I/O can still be in flight.
+    Stopping(StopCompletion),
+    /// The device does not access RAM and sends no interrupts.
+    Stopped,
+}
+
 /// Everything that the device thread and the control thread share.
 struct Engine {
     backend: Box<dyn Backend>,
@@ -101,6 +112,7 @@ struct Engine {
     state: State,
     /// Whether the device may access RAM.
     bus_master: bool,
+    pause: Pause,
     /// A reset waits for the end of I/O.
     resetting: bool,
     /// The backend panicked in its reset. The device does not work again in this VM.
@@ -169,6 +181,8 @@ impl Core {
         }
         if std::mem::take(&mut engine.resetting) {
             let result = contain(|| engine.backend.reset());
+            // Their queues are gone.
+            drop(self.io.take_ended());
             // The queues are gone, so nothing requests another interrupt.
             self.msix.discard_pending();
             match result {
@@ -190,7 +204,7 @@ impl Core {
     }
 
     fn start_if_allowed(&self, engine: &mut Engine, operations: &mut SlowOperations) {
-        if !engine.bus_master {
+        if !engine.bus_master || !matches!(engine.pause, Pause::Off) {
             return;
         }
         let start = match std::mem::replace(&mut engine.state, State::Stopped) {
@@ -331,7 +345,7 @@ impl Core {
     fn enable_bus_master(&self, operations: &mut SlowOperations) {
         let engine = &mut *self.engine.lock();
         engine.bus_master = true;
-        self.msix.set_bus_master(true);
+        self.allow_interrupts(engine);
         self.start_if_allowed(engine, operations);
         // Notifications and the ends of I/O had no effect until now.
         self.signal.send();
@@ -340,14 +354,94 @@ impl Core {
     fn disable_bus_master(&self, io: IoCompletion) {
         let engine = &mut *self.engine.lock();
         engine.bus_master = false;
-        self.msix.set_bus_master(false);
+        self.allow_interrupts(engine);
         self.io.wait(io);
         self.finish_io(engine);
+    }
+
+    /// Sends the pending interrupts, if that is allowed now.
+    fn allow_interrupts(&self, engine: &Engine) {
+        let stopped = matches!(engine.pause, Pause::Stopped);
+        self.msix.set_bus_master(engine.bus_master && !stopped);
+    }
+
+    /// Passes the requests whose I/O has ended to their queues, and from there to the guest if
+    /// the device may access RAM. The interrupts are sent later.
+    fn return_ended(&self, queues: &mut Queues, bus_master: bool) -> Result<(), Fault> {
+        for completion in self.io.take_ended() {
+            queues.end_later(completion)?;
+        }
+        if bus_master {
+            for queue in queues.running() {
+                queue.complete_ended()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stop(&self, stopped: StopCompletion) {
+        let engine = &mut *self.engine.lock();
+        engine.pause = Pause::Stopping(stopped);
+        if matches!(engine.state, State::Running) {
+            // As in `run`, nothing begins while a vCPU waits for the end of I/O.
+            let may_begin = engine.bus_master && !self.io.is_waited_for();
+            let Engine {
+                backend, queues, ..
+            } = engine;
+            for queue in queues.running() {
+                queue.stop();
+            }
+            let result = contain(|| backend.stop(queues, may_begin));
+            self.queue_interrupts(queues);
+            if let Err(fault) = result.flatten() {
+                self.fail(engine, &fault);
+            }
+        }
+        self.finish_io(engine);
+        self.finish_stop(engine);
+    }
+
+    /// Completes a stop if no I/O is in flight.
+    fn finish_stop(&self, engine: &mut Engine) {
+        if !matches!(engine.pause, Pause::Stopping(_)) || self.io.has_io() {
+            return;
+        }
+        if matches!(engine.state, State::Running) {
+            let Engine {
+                queues, bus_master, ..
+            } = engine;
+            let mut result = self.return_ended(queues, *bus_master);
+            self.queue_interrupts(queues);
+            // The backend has forgotten a request. The guest would wait for it forever.
+            if result.is_ok() && queues.running().any(|queue| queue.stop() != 0) {
+                result = Err(Fault::Bug);
+            }
+            if let Err(fault) = result {
+                self.fail(engine, &fault);
+            }
+        }
+        let pause = std::mem::replace(&mut engine.pause, Pause::Stopped);
+        self.allow_interrupts(engine);
+        if let Pause::Stopping(stopped) = pause {
+            stopped.complete();
+        }
+    }
+
+    fn resume(&self, operations: &mut SlowOperations) {
+        let engine = &mut *self.engine.lock();
+        engine.pause = Pause::Off;
+        engine.queues.running().for_each(Queue::resume);
+        self.allow_interrupts(engine);
+        self.start_if_allowed(engine, operations);
+        // Notifications and the ends of I/O had no effect until now.
+        self.signal.send();
     }
 
     /// Ends all use of the queues, because the VM is gone. This does not wait for I/O.
     fn close(&self) {
         let mut engine = self.engine.lock();
+        // Whoever waits for a stop gives up.
+        engine.pause = Pause::Stopped;
         engine.state = State::Stopped;
         engine.queues = Queues::default();
         self.io.close();
@@ -358,6 +452,10 @@ impl thread::Work for Core {
     fn run(&self) -> bool {
         let engine = &mut *self.engine.lock();
         self.finish_io(engine);
+        self.finish_stop(engine);
+        if !matches!(engine.pause, Pause::Off) {
+            return false;
+        }
         // While a vCPU waits for the end of I/O, no other I/O begins, although the guest may
         // have allowed it again. Otherwise there could always be some, and it would wait
         // forever. The signal for the end of the I/O brings the thread back here.
@@ -373,9 +471,11 @@ impl thread::Work for Core {
         queues.next_turn();
         let mut batch = Batch::new(BATCH);
         // The reset of the device gives the backend a new start, also after a panic.
-        let result = contain(|| backend.process(queues, &mut batch));
+        let result = self
+            .return_ended(queues, true)
+            .and_then(|()| contain(|| backend.process(queues, &mut batch)).flatten());
         self.queue_interrupts(queues);
-        match result.flatten() {
+        match result {
             Ok(turn) => turn == Turn::Again,
             Err(fault) => {
                 self.fail(engine, &fault);
@@ -470,6 +570,7 @@ impl VirtioPci {
                     queues: Queues::default(),
                     state: State::Stopped,
                     bus_master: false,
+                    pause: Pause::Off,
                     resetting: false,
                     unusable: false,
                 }),
@@ -496,6 +597,20 @@ impl VirtioPci {
     /// The number of interrupts that no vCPU accepted ([`Msix::lost_messages`]).
     pub fn lost_messages(&self) -> u64 {
         self.core.msix.lost_messages()
+    }
+
+    /// The state of each queue, or `None` for one that is not enabled. Empty if the device
+    /// does not run.
+    ///
+    /// Panics if the device is not stopped.
+    #[cfg(test)]
+    pub(super) fn queue_states(&self) -> Vec<Option<crate::virtqueue::QueueState>> {
+        let engine = self.core.engine.lock();
+        assert!(matches!(engine.pause, Pause::Stopped));
+        let states = engine.queues.list.iter();
+        states
+            .map(|queue| Some(queue.as_ref()?.state().expect("the queue is stopped")))
+            .collect()
     }
 
     #[cfg(test)]
@@ -724,5 +839,17 @@ impl PciFunction for VirtioPci {
     fn connect(&self, failures: FailureReporter) {
         // The control thread connects each function only once.
         let _ = self.core.failures.set(failures);
+    }
+
+    fn stop(&self, stopped: StopCompletion) {
+        self.core.stop(stopped);
+    }
+
+    fn resume(&self, operations: &mut SlowOperations) {
+        self.core.resume(operations);
+    }
+
+    fn oldest_io(&self) -> Option<Instant> {
+        self.core.io.oldest_io()
     }
 }

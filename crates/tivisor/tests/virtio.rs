@@ -12,7 +12,7 @@ use tivisor::config_space::Decoding;
 use tivisor::control::{Event, ResetReason};
 use tivisor::host::Host;
 use tivisor::machine::{Config, End, Machine};
-use tivisor::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations};
+use tivisor::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations, StopCompletion};
 use tivisor::range_map::AddressRange;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
@@ -297,6 +297,18 @@ impl PciFunction for Watched {
     }
     fn connect(&self, failures: FailureReporter) {
         self.device.connect(failures);
+    }
+
+    fn stop(&self, stopped: StopCompletion) {
+        self.device.stop(stopped);
+    }
+
+    fn resume(&self, operations: &mut SlowOperations) {
+        self.count(operations, |o| self.device.resume(o));
+    }
+
+    fn oldest_io(&self) -> Option<Instant> {
+        self.device.oldest_io()
     }
 }
 

@@ -10,8 +10,10 @@
 //! - The [`DeviceThread`] processes the queues of all devices in turn. It must not make
 //!   system calls that can take forever, so a backend with slow I/O needs threads of its own.
 //! - The control thread starts and resets devices (D-28).
+//! - Whoever saves the VM stops all devices with [`Devices`](crate::devices::Devices), from
+//!   any other thread.
 //!
-//! The last two share the *engine* of a device: its backend and queues. Interrupts are
+//! The last three share the *engine* of a device: its backend and queues. Interrupts are
 //! requested only with the lock of the engine. Whoever has stopped the queues under that
 //! lock therefore knows that no interrupt follows.
 //!
@@ -24,6 +26,16 @@
 //! builds the backend gets a [`Signal`] and an [`IoTracker`]. Each time the signal is sent,
 //! the device thread calls [`Backend::process`] once. [`IoTracker`] sends it when I/O ends,
 //! and a [`DataBudget`] sends it when there is room again.
+//!
+//! # Requests with slow I/O
+//!
+//! 1. [`Backend::process`] takes a request, calls [`IoTracker::begin`], and passes the
+//!    [`in_flight::IoInFlight`] to a thread for I/O.
+//! 2. That thread writes the result to the buffers and calls
+//!    [`in_flight::IoInFlight::finish`].
+//! 3. The device thread returns the request to the guest. If the guest does not allow access
+//!    to RAM, that happens later. It can also happen after the VM was restored, from nothing
+//!    but the number of the request and its length.
 
 mod in_flight;
 mod pci;
@@ -38,7 +50,9 @@ use std::io;
 use std::sync::Arc;
 
 use crate::pci::SlowOperations;
-use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, Violation};
+use crate::virtqueue::{
+    Batch, CompleteError, Completion, DataBudget, Queue, Request, Taken, Violation,
+};
 
 pub(crate) use in_flight::IoTracker;
 pub use pci::VirtioPci;
@@ -143,10 +157,13 @@ pub(crate) enum Turn {
 /// The end of the VM drops the backend, even if I/O is in flight. The drop must not wait for
 /// it (D-37).
 ///
-/// An access to a queue or to the RAM is allowed only in [`Self::process`]. Between the
-/// calls the device can be paused, for example while the guest forbids it to access RAM. A
-/// backend whose I/O ends at such a time keeps the request, and returns it to the guest in
-/// the next call of `process`.
+/// An access to a queue is allowed only in [`Self::process`] and [`Self::stop`]. Between the
+/// calls the device can be stopped, for example while the guest forbids it to access RAM.
+/// RAM can also be accessed as long as an [`in_flight::IoInFlight`] exists for the request:
+/// whoever stops the device waits for that. The thread that learns the result of the I/O
+/// therefore writes everything that belongs to it, such as a status byte, and then calls
+/// [`in_flight::IoInFlight::finish`]. The device returns the request to the guest when it may,
+/// without the backend.
 pub(crate) trait Backend: Send {
     /// The limits for a queue that is about to start.
     fn queue_limits(&self, index: usize) -> QueueLimits;
@@ -158,12 +175,27 @@ pub(crate) trait Backend: Send {
         Ok(())
     }
 
-    /// Returns finished requests to the guest and processes new ones.
+    /// Processes new requests.
     ///
     /// This is called after each signal and after everything that could have hidden one. It
     /// does not say what has happened, so the backend looks at all queues. The interrupts
     /// for returned requests are sent after this returns, also after an error.
     fn process(&mut self, queues: &mut Queues, batch: &mut Batch) -> Result<Turn, Fault>;
+
+    /// Gives up all requests that the backend has, because the device stops (S-Q4). The queues
+    /// already return no new ones.
+    ///
+    /// Requests that wait for a limit of the rate begin now, and what exceeds the limit is
+    /// subtracted later. Requests that wait for something that may never come, such as a
+    /// frame, go back with [`Queue::put_back`]. If `may_begin` is false, the guest does not
+    /// allow I/O now, and all of them go back. What is done with a request at once is returned
+    /// as in `process`.
+    ///
+    /// The device has stopped when the I/O has ended. [`Self::process`] is called again when it
+    /// continues, also if it was not stopped until then.
+    ///
+    /// There is no default, because a request that is forgotten here would be lost.
+    fn stop(&mut self, queues: &mut Queues, may_begin: bool) -> Result<(), Fault>;
 
     /// Forgets all requests, features and settings of the driver. No I/O is in flight now.
     /// The queues are gone already, so the requests are only dropped. After a panic in here,
@@ -194,6 +226,17 @@ impl Queues {
     /// A queue, if the driver has enabled it.
     pub(crate) fn get(&mut self, index: usize) -> Option<&mut Queue> {
         self.list.get_mut(index)?.as_mut()
+    }
+
+    fn running(&mut self) -> impl Iterator<Item = &mut Queue> {
+        self.list.iter_mut().flatten()
+    }
+
+    /// Passes a request, whose I/O has ended, to its queue.
+    fn end_later(&mut self, completion: Completion) -> Result<(), CompleteError> {
+        let queue = self.running().find(|queue| queue.has_taken(&completion));
+        let queue = queue.ok_or(CompleteError::UnknownRequest)?;
+        queue.end_later(completion)
     }
 
     fn next_turn(&mut self) {

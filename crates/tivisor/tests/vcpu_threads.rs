@@ -20,7 +20,7 @@ use tivisor::bus::{Bus, ConfigChange, DeviceBus};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::control::{Control, ControlEnd};
 use tivisor::host::Host;
-use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations};
+use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion};
 use tivisor::range_map::AddressRange;
 use tivisor::topology::{Topology, TopologyError};
 use tivisor::vcpu::{ExitReason, Registers, Vcpu};
@@ -413,6 +413,16 @@ impl PciFunction for Function {
     }
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
         self.io.lock().unwrap().push(io);
+    }
+
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+
+    fn resume(&self, _: &mut SlowOperations) {}
+
+    fn oldest_io(&self) -> Option<Instant> {
+        None
     }
 }
 

@@ -3,11 +3,12 @@
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
+use std::time::Instant;
 use tivisor::bus::{ConfigChange, Device};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::interrupts::Interrupts;
 use tivisor::msix::{Msix, MsixPlace};
-use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations};
+use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion};
 use tivisor::serial::Serial;
 
 /// Its BARs contain nothing but memory. The first 4 bytes of each are its ID.
@@ -107,6 +108,16 @@ impl PciFunction for TestDevice {
 
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
         io.complete();
+    }
+
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+
+    fn resume(&self, _: &mut SlowOperations) {}
+
+    fn oldest_io(&self) -> Option<Instant> {
+        None
     }
 }
 
@@ -260,5 +271,15 @@ impl PciFunction for MsixSerial {
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
         self.msix.set_bus_master(false);
         io.complete();
+    }
+
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+
+    fn resume(&self, _: &mut SlowOperations) {}
+
+    fn oldest_io(&self) -> Option<Instant> {
+        None
     }
 }

@@ -68,6 +68,11 @@ impl Backend for Rng {
             queue.complete([done]).map_err(Fault::from)
         })
     }
+
+    fn stop(&mut self, _: &mut Queues, _: bool) -> Result<(), Fault> {
+        // Each request ends in `process`.
+        Ok(())
+    }
 }
 
 /// Reads the random numbers of the host. Any amount of them can be read without making the

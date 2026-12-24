@@ -6,6 +6,7 @@ mod machine;
 mod random;
 mod registers;
 mod requests;
+mod stops;
 mod waits;
 
 use std::fs::File;
@@ -25,6 +26,7 @@ use super::*;
 use crate::address_map::AddressMap;
 use crate::bus::{Bus, ConfigChange, DeviceBus};
 use crate::control::{Control, ControlEnd, ControlHandle, Event, Outcome};
+use crate::devices::Devices;
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
 use crate::pci::PciRoot;
@@ -123,6 +125,8 @@ struct Machine {
     bus: Option<DeviceBus>,
     handle: ControlHandle,
     control: Option<JoinHandle<ControlEnd>>,
+    /// In the order of the slots.
+    functions: Vec<Arc<VirtioPci>>,
     events: Mutex<mpsc::Receiver<Event>>,
     memory: Arc<GuestMemory>,
     logs: Vec<Arc<Log>>,
@@ -138,11 +142,17 @@ fn rng() -> (Description, Create) {
 
 impl Machine {
     fn new(devices: impl IntoIterator<Item = (Description, Create)>) -> Self {
+        Self::with_devices(devices).0
+    }
+
+    /// Also returns what stops the devices.
+    fn with_devices(devices: impl IntoIterator<Item = (Description, Create)>) -> (Self, Devices) {
         let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
         let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
         let thread = DeviceThread::new().unwrap();
         let mut root = PciRoot::new();
         let mut logs = Vec::new();
+        let mut functions = Vec::new();
         let all_ioeventfds = Arc::default();
         for (slot, (description, create)) in (SLOT..).zip(devices) {
             let log = Arc::new(Log {
@@ -151,7 +161,9 @@ impl Machine {
             });
             log.ioeventfds_left.store(usize::MAX, Ordering::SeqCst);
             let device = VirtioPci::new(log.host(&memory), &thread, &description, create);
-            root.add(slot, device.unwrap()).unwrap();
+            let device = device.unwrap();
+            root.add(slot, Arc::<VirtioPci>::clone(&device)).unwrap();
+            functions.push(device);
             logs.push(log);
         }
         root.configure(&map).unwrap();
@@ -162,14 +174,17 @@ impl Machine {
         control.on_event(move |event| {
             let _ = sender.send(event);
         });
-        Self {
+        let devices = control.devices();
+        let machine = Self {
             bus: Some(bus),
             handle,
+            functions,
             control: Some(std::thread::spawn(move || control.run())),
             events: Mutex::new(events),
             memory,
             logs,
-        }
+        };
+        (machine, devices)
     }
 
     fn with_rng() -> Self {
@@ -206,8 +221,13 @@ impl Machine {
     /// Ends the VM. Returns after all devices are gone.
     fn end(mut self) -> (ControlEnd, Arc<GuestMemory>) {
         let control = self.control.take().unwrap();
-        let Self { handle, bus, .. } = self;
-        drop((handle, bus));
+        let Self {
+            handle,
+            bus,
+            functions,
+            ..
+        } = self;
+        drop((handle, bus, functions));
         (control.join().unwrap(), self.memory)
     }
 }
@@ -500,7 +520,9 @@ struct DiskState {
     in_flight: Mutex<Vec<(usize, IoInFlight)>>,
     /// All that were ever in `in_flight`.
     begun: AtomicUsize,
-    finished: Mutex<Vec<(usize, Request)>>,
+    /// Requests are kept in `waiting` instead of beginning.
+    limited: AtomicBool,
+    waiting: Mutex<Vec<(usize, Request)>>,
     /// What the requests use.
     file: Mutex<Weak<OwnedFd>>,
     /// Features of the last start.
@@ -512,6 +534,8 @@ struct DiskState {
     immediate: AtomicBool,
     /// How often [`Backend::process`] was called.
     turns: AtomicUsize,
+    /// How often [`Backend::stop`] was called.
+    stops: AtomicUsize,
 }
 
 impl DiskState {
@@ -540,9 +564,16 @@ impl DiskState {
     fn finish_one(&self) {
         // Both locks, so that no request is missing for a moment.
         let mut in_flight = self.in_flight.lock().unwrap();
-        let (index, io) = in_flight.remove(0);
-        io.finish(|request| self.finished.lock().unwrap().push((index, request)));
+        let (_, io) = in_flight.remove(0);
+        finish(io);
     }
+}
+
+/// Ends a request like a thread for I/O does.
+fn finish(mut io: IoInFlight) {
+    // The buffer can be too short in the test with random requests.
+    let written = io.parts().0.write(0, b"done").map_or(0, |()| 4);
+    io.finish(Written::Ranges(&[]), written);
 }
 
 /// A device with two queues, whose I/O ends only when the test says so.
@@ -585,6 +616,22 @@ impl Disk {
     }
 }
 
+impl Disk {
+    fn begin(&self, index: usize, request: Request) {
+        let io = self.io.begin(request, &self.file);
+        let mut in_flight = self.state.in_flight.lock().unwrap();
+        in_flight.push((index, io));
+        self.state.begun.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn begin_waiting(&self) {
+        let waiting = std::mem::take(&mut *self.state.waiting.lock().unwrap());
+        for (index, request) in waiting {
+            self.begin(index, request);
+        }
+    }
+}
+
 impl Backend for Disk {
     fn queue_limits(&self, _: usize) -> QueueLimits {
         self.state.enter("queue_limits");
@@ -607,11 +654,8 @@ impl Backend for Disk {
     fn process(&mut self, queues: &mut Queues, batch: &mut Batch) -> Result<Turn, Fault> {
         self.state.turns.fetch_add(1, Ordering::SeqCst);
         self.state.enter("process");
-        for (index, request) in std::mem::take(&mut *self.state.finished.lock().unwrap()) {
-            // The buffer can be too short in the test with random requests.
-            let written = request.write(0, b"done").map_or(0, |()| 4);
-            let queue = queues.get(index).expect("a request came from it");
-            queue.complete([request.finish(Written::Ranges(&[]), written)])?;
+        if !self.state.limited.load(Ordering::SeqCst) {
+            self.begin_waiting();
         }
         let mut turn = Turn::Finished;
         for index in queues.order() {
@@ -622,11 +666,10 @@ impl Backend for Disk {
                 assert_eq!(length, Length::Allowed);
                 if self.state.immediate.load(Ordering::SeqCst) {
                     queue.complete([request.finish(Written::Ranges(&[]), 0)])?;
+                } else if self.state.limited.load(Ordering::SeqCst) {
+                    self.state.waiting.lock().unwrap().push((index, request));
                 } else {
-                    let io = self.io.begin(request, &self.file);
-                    let mut in_flight = self.state.in_flight.lock().unwrap();
-                    in_flight.push((index, io));
-                    self.state.begun.fetch_add(1, Ordering::SeqCst);
+                    self.begin(index, request);
                 }
                 Ok(())
             })?;
@@ -637,10 +680,23 @@ impl Backend for Disk {
         Ok(turn)
     }
 
+    fn stop(&mut self, queues: &mut Queues, may_begin: bool) -> Result<(), Fault> {
+        self.state.stops.fetch_add(1, Ordering::SeqCst);
+        self.state.enter("stop");
+        if may_begin {
+            self.begin_waiting();
+        }
+        for (index, request) in self.state.waiting.lock().unwrap().drain(..) {
+            let queue = queues.get(index).expect("a request came from it");
+            queue.put_back(request)?;
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.state.enter("reset");
         assert_eq!(self.state.in_flight(), 0);
-        self.state.finished.lock().unwrap().clear();
+        self.state.waiting.lock().unwrap().clear();
         *self.state.features.lock().unwrap() = None;
     }
 }

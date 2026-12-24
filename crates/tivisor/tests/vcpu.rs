@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kvm_bindings::{
     KVM_EXIT_DEBUG, KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_USE_SW_BP, KVM_MP_STATE_RUNNABLE,
@@ -17,7 +17,7 @@ use tivisor::bus::{Bus, ConfigChange, DeviceBus};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::control::{Control, ControlEnd, ControlHandle};
 use tivisor::host::Host;
-use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations};
+use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion};
 use tivisor::range_map::AddressRange;
 use tivisor::stop::StopHandle;
 use tivisor::topology::Topology;
@@ -941,6 +941,16 @@ impl PciFunction for Movable {
 
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
         io.complete();
+    }
+
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+
+    fn resume(&self, _: &mut SlowOperations) {}
+
+    fn oldest_io(&self) -> Option<Instant> {
+        None
     }
 }
 
