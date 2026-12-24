@@ -22,7 +22,7 @@
   .tiles-legend i.part { background: var(--haze); border: 1.4px dashed var(--ink-2); }
 
   /* 領域への目次（assets/features.js が作る） */
-  .area-toc { display: grid; grid-template-columns: repeat(5, 1fr); column-gap: 24px; margin: 22px 0 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+  .area-toc { display: grid; grid-template-columns: repeat(3, 1fr); column-gap: 24px; margin: 22px 0 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
   .area-toc a { display: flex; align-items: baseline; gap: 8px; padding: 9px 0; color: var(--ink); text-decoration: none; font-size: 14px; }
   .area-toc a::before { content: ""; flex: none; width: 10px; height: 10px; border-radius: 2px; background: var(--c, var(--ink-2)); transform: translateY(1px); }
   .area-toc a span { margin-left: auto; color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -65,9 +65,9 @@
   <header>
     <div class="top-head">
       <h1>いま持っている機能</h1>
-      <div class="asof">基準 2026-12-24<br>main の <span class="hash">f94de80</span></div>
+      <div class="asof">基準 2026-12-24<br>main の <span class="hash">f9003ca</span></div>
     </div>
-    <p class="lede">コードに入っている機能を領域ごとに並べた。実装の有無は、仕様書ではなくコードとテストで確認した。<code>tivisor check</code> 以外はライブラリの機能で、コマンドからは使えない。</p>
+    <p class="lede">コードに入っている機能を領域ごとに並べた。実装の有無は、仕様書ではなくコードを読んで確認した。コマンドは <code>run</code>、<code>check</code>、<code>help</code> の 3 つで、ほかはライブラリの機能である。</p>
 
     <figure class="tiles">
       <svg id="tiles" viewBox="0 0 760 60" role="img" aria-label="領域ごとの機能の数"></svg>
@@ -82,20 +82,44 @@
   <section class="c-vm" id="vm" data-area="vm">
     <div class="area-head">
       <h2 data-area-name><small data-feat-count></small></h2>
-      <p>ホストで動かせるかの確認と、VM の作成。</p>
+      <p>ホストの確認と、VM の作成、起動、リセット。</p>
     </div>
     <div class="feat-grid">
       <article class="feat">
         <h3>ホストの機能確認</h3>
-        <p>Linux 6.12 以上、KVM API のバージョン 12、KVM のケイパビリティ 13 個を確認し、結果を一覧で表示する。不足があれば、足りない項目を示して終了コード 1 で終わる。</p>
-        <ul class="keys"><li><code>tivisor check</code></li><li><code>Host::open</code></li><li><code>HostReport</code></li></ul>
+        <p>Linux 6.12 以上、KVM API のバージョン 12、KVM のケイパビリティ 21 個を確認し、結果を一覧で表示する。不足があれば、足りない項目を示して終了コード 1 で終わる。</p>
+        <ul class="keys"><li><code>tivisor check</code></li><li><code>Host::open</code></li></ul>
         <p class="fref">S-G1、D-12・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
       <article class="feat">
         <h3>順序を固定した VM の作成</h3>
-        <p>最初の vCPU より前に必要な設定を <code>VmBuilder</code> にまとめた。RAM の位置がホストの CPU で使えるアドレスの上限を超えると、作成を拒否する。<code>build()</code> の後は設定に戻れず、vCPU は <code>build()</code> の後でなければ作れない。</p>
-        <ul class="keys"><li><code>VmBuilder</code></li><li><code>Vm::create_vcpu</code></li></ul>
+        <p>最初の vCPU より前に必要な設定を <code>VmBuilder</code> にまとめた。<code>build()</code> の後は設定に戻れず、vCPU は <code>build()</code> の後でなければ作れない。</p>
+        <ul class="keys"><li><code>VmBuilder</code></li><li><code>Vm::create_vcpus</code></li></ul>
         <p class="fref">1.1 節、S-G2・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>Linux の直接起動</h3>
+        <p>bzImage と initramfs を読み込み、64 ビットの入口から起動する。カーネルのヘッダーと配置をすべて検査してから、ゲストの RAM に書く。</p>
+        <ul class="keys"><li><code>LinuxBoot</code></li><li><code>BootError</code></li></ul>
+        <p class="fref">S-V2、S-K2、D-24・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>1 台を動かすコマンド</h3>
+        <p>管理デーモンなしで Linux の VM を 1 台動かす。終わり方ごとに終了コードを分ける。SIGINT と SIGTERM を受けると、ゲストに頼まずに VM をすぐ終える。引数は仮のもの。</p>
+        <ul class="keys"><li><code>tivisor run</code></li><li><code>--cpus</code></li><li><code>--memory-mib</code></li></ul>
+        <p class="fref">管理 API の設計案 3.2・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>待たない出力</h3>
+        <p>シリアルの出力を専用のスレッドで書く。読む側が遅くても VM は止まらず、256 KiB を超えた分は捨てて警告する。端末には、制御文字を記号に置き換えて表示する。</p>
+        <ul class="keys"><li><code>Output</code></li></ul>
+        <p class="fref">S-G3・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>VM の作り直しによるリセット</h3>
+        <p>ゲストか管理側の要求で VM を破棄し、同じ手順で作り直す。前の VM の I/O と参照がなくなるまで、次の VM を作らない。時計と CMOS は引き継ぐ。ゲストによるリセットは頻度を制限する。</p>
+        <ul class="keys"><li><code>Machine</code></li><li><code>MachineHandle</code></li><li><code>ResetStatistics</code></li></ul>
+        <p class="fref">S-L3、D-8・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
     </div>
   </section>
@@ -103,18 +127,18 @@
   <section class="c-vcpu" id="vcpu" data-area="vcpu">
     <div class="area-head">
       <h2 data-area-name><small data-feat-count></small></h2>
-      <p>ゲストの命令の実行と、KVM から戻った後の処理。テストで動かしたのは vCPU 1 個の構成だけである。</p>
+      <p>ゲストの命令の実行と、vCPU の停止、再開、状態の取得。</p>
     </div>
     <div class="feat-grid">
       <article class="feat">
         <h3>実行ループ</h3>
-        <p><code>KVM_RUN</code> を繰り返し、終了理由ごとに処理する。ゲストの HLT、停止の要求、VM の終了を区別して戻る。</p>
+        <p><code>KVM_RUN</code> を繰り返し、終了理由ごとに処理する。停止の要求と VM の終了を区別して戻る。</p>
         <ul class="keys"><li><code>Vcpu::run</code></li><li><code>Stop</code></li></ul>
         <p class="fref">S-V3、S-V5・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
       <article class="feat">
         <h3>PIO と MMIO の受け渡し</h3>
-        <p>ゲストのアクセスを <code>Bus</code> トレイトに渡す。文字列命令は要素ごとに分ける。読み出し用のバッファーは毎回すべて 1 で埋めるので、装置がないアドレスは全ビット 1 と読める。</p>
+        <p>ゲストのアクセスを <code>Bus</code> トレイトに渡す。文字列命令は要素ごとに分ける。装置がないアドレスは、全ビット 1 と読める。</p>
         <ul class="keys"><li><code>Bus</code></li><li><code>port_read</code></li><li><code>mmio_write</code></li></ul>
         <p class="fref">S-V3、S-V5・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
@@ -124,18 +148,24 @@
         <ul class="keys"><li><code>AbnormalExit</code></li><li><code>ExitReason</code></li></ul>
         <p class="fref">S-V5、D-9・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
-      <article class="feat partial">
-        <h3>別スレッドからの停止<span class="badge">一部</span></h3>
-        <p>停止の要求を受けると、処理中の PIO や MMIO と、要求済みの構成変更を完了させてから戻る。ゲストの次の命令は実行しない。</p>
-        <p class="rest">残り：確認から <code>KVM_RUN</code> までの間に届いたシグナルは効かないので、要求側が送り直す必要がある（#14）。</p>
-        <ul class="keys"><li><code>Stop::Requested</code></li></ul>
-        <p class="fref">S-V3、S-V4・<a data-day="2026-12-24">2026-12-24</a></p>
+      <article class="feat">
+        <h3>複数の vCPU の停止と再開</h3>
+        <p>最大 255 個の vCPU を、それぞれのスレッドで動かす。まとめて止めると、処理中のアクセスと構成変更が残らない。シグナルを送れないときは要求を送り直す。</p>
+        <ul class="keys"><li><code>VcpuThreads</code></li><li><code>StopHandle</code></li><li><code>Paused</code></li></ul>
+        <p class="fref">S-V4、S-V6、D-3・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>CPUID と CPU の構成</h3>
+        <p>KVM が対応する CPUID から値を作り、パッケージ、コア、スレッドの構成と APIC ID を設定する。<code>tivisor run</code> では、1 パッケージに、vCPU と同じ数のコアを置く。</p>
+        <ul class="keys"><li><code>Topology</code></li></ul>
+        <p class="fref">S-V1、S-I6・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
       <article class="feat partial">
-        <h3>CPUID の設定<span class="badge">一部</span></h3>
-        <p>KVM が対応する CPUID をもとに、APIC ID とハイパーバイザーのビットを設定する。AMD のホストでは <code>ARCH_CAPABILITIES</code> を隠す。</p>
-        <p class="rest">残り：APIC ID 以外のトポロジーの欄は、ホストの値のまま。</p>
-        <p class="fref">S-V1・<a data-day="2026-12-24">2026-12-24</a></p>
+        <h3>vCPU の状態の取得と設定<span class="badge">一部</span></h3>
+        <p>止まっている vCPU から、レジスター、XSAVE、イベント、MP_STATE を読む。まだ実行していない vCPU にだけ設定できる。</p>
+        <p class="rest">残り：MSR、LAPIC、入れ子の仮想化の状態。VM の保存と復元はまだできない。</p>
+        <ul class="keys"><li><code>Vcpu::state</code></li><li><code>VcpuState</code></li><li><code>NewVcpu</code></li></ul>
+        <p class="fref">S-L1、S-L2、D-6・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
     </div>
   </section>
@@ -143,7 +173,7 @@
   <section class="c-io" id="io" data-area="io">
     <div class="area-head">
       <h2 data-area-name><small data-feat-count></small></h2>
-      <p>装置をつなぐための仕組み。シリアルやディスクなどの装置そのものは、まだない。</p>
+      <p>装置をつなぐ仕組みと、シリアル。</p>
     </div>
     <div class="feat-grid">
       <article class="feat">
@@ -152,12 +182,121 @@
         <ul class="keys"><li><code>DeviceBus</code></li><li><code>BusEditor</code></li><li><code>Device</code></li></ul>
         <p class="fref">S-M5、D-5・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
-      <article class="feat partial">
-        <h3>実行中の構成変更<span class="badge">一部</span></h3>
-        <p>装置が求めた MMIO の範囲の移動を、制御スレッドが処理する。失敗した変更は影響を残さない。リセットの要求を受けると、vCPU を <code>Stop::Terminated</code> で終わらせる。</p>
-        <p class="rest">残り：VM を作り直して起動するリセット（#16）。</p>
+      <article class="feat">
+        <h3>実行中の構成変更</h3>
+        <p>装置が求めた変更を、制御スレッドが 1 つずつ処理する。失敗した変更は影響を残さない。vCPU は、変更と、必要な I/O が終わるまで待つ。</p>
         <ul class="keys"><li><code>Control</code></li><li><code>ConfigChange</code></li></ul>
-        <p class="fref">D-5・<a data-day="2026-12-24">2026-12-24</a></p>
+        <p class="fref">D-5、D-28・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>重い操作の頻度の上限</h3>
+        <p>ゲストが起こす、ホストのカーネルの重い操作を VM 全体で数える。上限を超えると、変更を頼んだ vCPU への返事を遅らせる。リセットしても、数えた分は消えない。上限の数値は仮のもの。</p>
+        <ul class="keys"><li><code>DelayStatistics</code></li></ul>
+        <p class="fref">D-28・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>管理側へのイベント</h3>
+        <p>VM の開始、リセット、見えない BAR、終わらない I/O、装置の故障、2 MiB ページの不足を、呼び出し側の関数に知らせる。繰り返し起こせるものは、間隔を空ける。</p>
+        <ul class="keys"><li><code>Event</code></li></ul>
+        <p class="fref">D-9、D-37・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>シリアル（COM1）<span class="badge">一部</span></h3>
+        <p>16550A の送信に対応する。送信が終わると割り込みで知らせる。</p>
+        <p class="rest">残り：受信。ゲストへの入力はまだできない。</p>
+        <ul class="keys"><li><code>Serial</code></li></ul>
+        <p class="fref">S-I1・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+    </div>
+  </section>
+
+  <section class="c-irq" id="irq" data-area="irq">
+    <div class="area-head">
+      <h2 data-area-name><small data-feat-count></small></h2>
+      <p>割り込みの配送と、ACPI による電源と時計の操作。</p>
+    </div>
+    <div class="feat-grid">
+      <article class="feat">
+        <h3>IOAPIC</h3>
+        <p>入力 24 本。レベル割り込みは、要求が残っていれば EOI の後にもう一度届く。LAPIC は KVM が処理する。</p>
+        <ul class="keys"><li><code>Interrupts</code></li><li><code>IrqLine</code></li></ul>
+        <p class="fref">S-I1〜S-I3、D-1、D-2・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>MSI-X</h3>
+        <p>PCI の装置の割り込みを、ベクターごとの宛先とマスクに従って送る。マスク中の要求は保留し、解除した後に 1 回だけ送る。1 つの機能につき 128 ベクターまで（仮の値）。</p>
+        <ul class="keys"><li><code>Msix</code></li></ul>
+        <p class="fref">S-X1〜S-X3、D-32・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>ACPI の表</h3>
+        <p>直接起動用の VM に、割り込みコントローラー、電源、RTC、PCI のルートを書いた表を渡す。</p>
+        <p class="fref">S-A1、S-K3・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>電源の操作</h3>
+        <p>電源ボタンを割り込みでゲストに伝える。ゲストは VM の電源を切れる。電源ボタンは <code>tivisor run</code> からは押せない。</p>
+        <ul class="keys"><li><code>PowerManagement</code></li><li><code>press_power_button</code></li></ul>
+        <p class="fref">S-A2、S-A4、D-17・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>RTC と CMOS<span class="badge">一部</span></h3>
+        <p>ホストの時刻を UTC で返す。ゲストが時刻を変えると、ホストとの差として持つ。</p>
+        <p class="rest">残り：アラームなどの割り込み。</p>
+        <ul class="keys"><li><code>Rtc</code></li></ul>
+        <p class="fref">S-T6・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>PM timer<span class="badge">一部</span></h3>
+        <p>3.579545 MHz、32 ビットのカウンター。ホストの時刻を変えても影響を受けない。</p>
+        <p class="rest">残り：最上位ビットの変化による割り込み。</p>
+        <p class="fref">S-A2、S-T6・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+    </div>
+  </section>
+
+  <section class="c-pci" id="pci" data-area="pci">
+    <div class="area-head">
+      <h2 data-area-name><small data-feat-count></small></h2>
+      <p>PCI Express の構成と、virtio の装置。</p>
+    </div>
+    <div class="feat-grid">
+      <article class="feat partial">
+        <h3>PCI の設定空間<span class="badge">一部</span></h3>
+        <p>I/O ポート（<code>0xCF8</code>）と MMCONFIG の両方からアクセスできる。装置はバス 0 に置く。</p>
+        <p class="rest">残り：ルートポートと、実行中の装置の追加と取り外し。</p>
+        <ul class="keys"><li><code>PciRoot</code></li><li><code>ConfigSpace</code></li><li><code>PciFunction</code></li></ul>
+        <p class="fref">S-E1、S-E2・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>BAR の配置</h3>
+        <p>全装置のレジスターから、BAR の配置を毎回計算する。重なりや範囲外の BAR は見えなくし、管理側に知らせる。最初の番地も割り当て、収まらなければ起動を拒否する。</p>
+        <ul class="keys"><li><code>BarId</code></li><li><code>BarsDoNotFit</code></li></ul>
+        <p class="fref">S-E3〜S-E6、D-27・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>I/O の完了待ち</h3>
+        <p>ゲストが装置のバスマスターを止めると、書いた vCPU は、処理中の I/O が終わるまで待つ。書き込みが重なっても待つ。</p>
+        <ul class="keys"><li><code>IoCompletion</code></li></ul>
+        <p class="fref">S-E7、D-28・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>virtqueue</h3>
+        <p>ゲストが書いたリングを検査し、装置には検査済みの要求だけを渡す。処理中の要求が使うメモリに上限を設け、待っているキューを先着順に処理する。split リングに対応する。</p>
+        <ul class="keys"><li><code>Queue</code></li><li><code>Request</code></li><li><code>DataBudget</code></li></ul>
+        <p class="fref">S-Q6〜S-Q9、D-33・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>virtio-pci の共通部分</h3>
+        <p>状態の管理、キューの開始、ioeventfd による通知、リセット、故障の扱いを全装置で共有する。全装置のキューを 1 つのスレッドで処理する。</p>
+        <ul class="keys"><li><code>VirtioPci</code></li><li><code>DeviceThread</code></li></ul>
+        <p class="fref">S-Q1〜S-Q5、D-35・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>virtio-rng</h3>
+        <p>ホストの乱数をゲストに渡す。1 回の要求で最大 4 KiB。<code>tivisor run</code> の VM に標準で付く。</p>
+        <ul class="keys"><li><code>VirtioPci::rng</code></li></ul>
+        <p class="fref">S-W5・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
     </div>
   </section>
@@ -170,21 +309,33 @@
     <div class="feat-grid">
       <article class="feat">
         <h3>アドレスマップ</h3>
-        <p>宣言した範囲から、重なりのない配置を作る。重なり、桁あふれ、ページ境界の違反を拒否する。LAPIC など全 VM で必要な範囲は自動で予約する。Linux の直接起動に使う配置も用意した。</p>
+        <p>宣言した範囲から、重なりのない配置を作る。重なり、桁あふれ、ページ境界の違反を拒否する。直接起動用の配置には、32 ビットと 64 ビットの BAR の範囲がある。</p>
         <ul class="keys"><li><code>AddressMap::new</code></li><li><code>AddressMap::direct_boot</code></li></ul>
         <p class="fref">S-M1、D-4・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
       <article class="feat">
         <h3>封印した共有メモリの RAM</h3>
-        <p>ゲストの RAM を 1 つの memfd に置き、後から大きさを変えられないように封印する。VMM のコアダンプには含めない。VMM からの読み書きは、1 つの範囲に収まるものだけを許す。</p>
+        <p>ゲストの RAM を 1 つの memfd に置き、後から大きさを変えられないように封印する。VMM からの読み書きは、RAM の範囲を検査してから行う。</p>
         <ul class="keys"><li><code>Vm::read_ram</code></li><li><code>Vm::write_ram</code></li></ul>
         <p class="fref">S-M3、D-11・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>2 MiB ページ</h3>
+        <p>使うときに割り当てる方法と、全部を先に割り当てる方法から選ぶ。2 MiB ページにならなくても起動は続け、不足か、確認できないかを分けて警告する。</p>
+        <ul class="keys"><li><code>--memory-allocation</code></li><li><code>RamAllocation</code></li><li><code>RamStatus</code></li></ul>
+        <p class="fref">S-M3、D-11・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>変更したページの記録<span class="badge">一部</span></h3>
+        <p>VMM の中の装置が書いたページを、ビットマップに記録する。</p>
+        <p class="rest">残り：vCPU が書いたページの記録と、記録を使う保存や移行。</p>
+        <p class="fref">S-M6、S-Q8、D-34・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
     </div>
   </section>
 
   <h2 id="todo">これから</h2>
-  <p class="prose">次の作業は #12「Linuxカーネルの直接起動とシリアル出力」。割り込み、シリアルなどの装置、Linux の起動は未実装である。順序と完了条件は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
+  <p class="prose">ディスク、ネットワーク、UEFI、VM の保存と復元、管理 API は未実装である。この先の順序と完了条件は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
 </main>
 <script src="../assets/config.js"></script>
 <script src="../assets/page.js"></script>

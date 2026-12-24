@@ -1,10 +1,10 @@
 // collect.py stats が書き出す。手で編集しない
 window.HISTORY_STATS = {
- "generatedAt": "2026-12-24 15:04",
- "head": "f94de80",
+ "generatedAt": "2026-12-25 00:01",
+ "head": "f9003ca",
  "firstDay": "2026-12-24",
  "lastDay": "2026-12-24",
- "commits": 4,
+ "commits": 49,
  "activeDays": 1,
  "tags": {
   "ci": {
@@ -13,39 +13,45 @@ window.HISTORY_STATS = {
   }
  },
  "now": {
-  "rust": 2717,
-  "rustTest": 831,
-  "doc": 2674,
-  "lines": 6222,
-  "files": 32,
-  "modules": 11,
-  "tests": 54
+  "rust": 23107,
+  "rustTest": 13052,
+  "doc": 4203,
+  "lines": 40362,
+  "files": 95,
+  "modules": 55,
+  "tests": 483
  },
  "backlog": {
   "story": {
-   "in-progress": 1,
-   "backlog": 7
+   "in-progress": 3,
+   "backlog": 6
   },
   "task": {
-   "done": 4,
-   "in-progress": 2,
-   "ready": 5,
-   "backlog": 2
+   "done": 26,
+   "dropped": 1,
+   "ready": 34,
+   "backlog": 4,
+   "in-progress": 1
+  },
+  "bug": {
+   "done": 8,
+   "in-progress": 5,
+   "ready": 4
   }
  },
  "series": [
   {
    "date": "2026-12-24",
-   "commits": 4,
-   "cumCommits": 4,
-   "backlogDone": 4,
-   "bugsFixed": 0,
-   "rust": 2717,
-   "rustTest": 831,
-   "doc": 2674,
-   "lines": 6222,
-   "files": 32,
-   "modules": 11
+   "commits": 49,
+   "cumCommits": 49,
+   "backlogDone": 34,
+   "bugsFixed": 8,
+   "rust": 23107,
+   "rustTest": 13052,
+   "doc": 4203,
+   "lines": 40362,
+   "files": 95,
+   "modules": 55
   }
  ]
 };

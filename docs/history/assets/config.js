@@ -17,6 +17,14 @@ window.HISTORY_CONFIG = {
    "name": "装置・構成変更"
   },
   {
+   "key": "irq",
+   "name": "割り込み・時計・電源"
+  },
+  {
+   "key": "pci",
+   "name": "PCI・virtio"
+  },
+  {
    "key": "mem",
    "name": "メモリ"
   },
