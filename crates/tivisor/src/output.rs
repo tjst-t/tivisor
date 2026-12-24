@@ -17,7 +17,7 @@ const PIECE: usize = 4096;
 pub enum Format {
     /// Without a change.
     Raw,
-    /// Safe for a terminal. See [`escape`].
+    /// Safe for a terminal. See [`Escaper`].
     Escaped,
 }
 
@@ -68,6 +68,7 @@ impl Output {
         thread::Builder::new()
             .name("output".into())
             .spawn(move || {
+                let mut escaper = Escaper::default();
                 loop {
                     let mut state = shared.lock();
                     while state.waiting.is_empty() {
@@ -80,7 +81,7 @@ impl Output {
                     for piece in taken.chunks(PIECE) {
                         let result = match format {
                             Format::Raw => write(&mut receiver, piece),
-                            Format::Escaped => write(&mut receiver, &escape(piece)),
+                            Format::Escaped => write(&mut receiver, &escaper.escape(piece)),
                         };
                         shared.written(piece.len(), result);
                     }
@@ -89,9 +90,9 @@ impl Output {
         Ok(output)
     }
 
-    /// Adds a line.
-    pub fn line(&self, text: &str) {
-        self.push(format!("{text}\n").as_bytes());
+    /// Adds a message of TiVisor.
+    pub fn message(&self, text: &str) {
+        self.push(crate::message(text).as_bytes());
     }
 
     fn push(&self, data: &[u8]) {
@@ -109,7 +110,7 @@ impl Output {
             self.0.changed.notify_all();
         }
         if warn && let Some(warnings) = &self.0.warnings {
-            warnings.line(
+            warnings.message(
                 "warning: nobody reads the output of the guest fast enough; the VM continues, \
                  and some output is lost",
             );
@@ -155,7 +156,7 @@ impl Shared {
         }
         // First the warning, so that it is there when `finish` returns.
         if let (Some(e), Some(warnings)) = (warning, &self.warnings) {
-            warnings.line(&format!(
+            warnings.message(&format!(
                 "warning: cannot write the output of the guest: {e}; the VM continues, and \
                  output is lost while this lasts"
             ));
@@ -194,24 +195,45 @@ fn write(receiver: &mut (impl Write + AsFd), data: &[u8]) -> Result<(), (usize, 
 ///
 /// With control sequences, a guest could change the settings of the terminal or the
 /// clipboard, or make the terminal type an answer into the shell of the user. Some
-/// terminals also accept them as characters above 0x7f, so those are escaped too.
-fn escape(data: &[u8]) -> Vec<u8> {
-    let mut text = Vec::with_capacity(data.len());
-    for &byte in data {
-        let low = byte & 0x7f;
-        if byte >= 0x80 {
-            text.extend(b"M-");
-        } else if matches!(byte, b'\n' | b'\r' | b'\t' | 0x08) {
-            text.push(byte);
-            continue;
+/// terminals also accept them as characters above 0x7f, so those are escaped too. A
+/// backspace, or a carriage return that does not end a line, would let it write over what
+/// is there already, for example a message of TiVisor.
+#[derive(Default)]
+struct Escaper {
+    /// The last byte was a carriage return, and only the next one tells what it means. At
+    /// the end of all output, it is never shown.
+    carriage_return: bool,
+}
+
+impl Escaper {
+    /// The next part of the output.
+    fn escape(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut text = Vec::with_capacity(data.len());
+        for &byte in data {
+            if std::mem::take(&mut self.carriage_return) {
+                text.extend(if byte == b'\n' { &b"\r"[..] } else { b"^M" });
+            }
+            match byte {
+                b'\r' => {
+                    self.carriage_return = true;
+                    continue;
+                }
+                b'\n' | b'\t' => {
+                    text.push(byte);
+                    continue;
+                }
+                0x80.. => text.extend(b"M-"),
+                _ => {}
+            }
+            let low = byte & 0x7f;
+            if low < 0x20 || low == 0x7f {
+                text.extend([b'^', low ^ 0x40]);
+            } else {
+                text.push(low);
+            }
         }
-        if low < 0x20 || low == 0x7f {
-            text.extend([b'^', low ^ 0x40]);
-        } else {
-            text.push(low);
-        }
+        text
     }
-    text
 }
 
 #[cfg(test)]
@@ -226,11 +248,33 @@ mod tests {
     #[test]
     fn a_terminal_gets_no_control_characters() {
         let all: Vec<u8> = (0..=255).collect();
-        for byte in escape(&all) {
-            assert!(matches!(byte, b' '..=b'~' | b'\n' | b'\r' | b'\t' | 0x08));
+        for byte in Escaper::default().escape(&all) {
+            assert!(matches!(byte, b' '..=b'~' | b'\n' | b'\t'));
         }
         let text = b"ok\r\n\x1b]0;x\x07 \x7f \x9b \xc3\xa9";
-        assert_eq!(escape(text), b"ok\r\n^[]0;x^G ^? M-^[ M-CM-)");
+        let expected = b"ok\r\n^[]0;x^G ^? M-^[ M-CM-)";
+        assert_eq!(Escaper::default().escape(text), expected);
+    }
+
+    /// However the output is divided into parts.
+    #[test]
+    fn a_guest_cannot_write_over_a_line() {
+        for (text, expected) in [
+            (&b"abc\x08\x08x"[..], &b"abc^H^Hx"[..]),
+            (b"one\rtwo", b"one^Mtwo"),
+            (b"one\r\ntwo", b"one\r\ntwo"),
+            (b"one\r\r\ntwo\r\t", b"one^M\r\ntwo^M\t"),
+            (b"\r\x8d\r\xff", b"^MM-^M^MM-^?"),
+        ] {
+            for first in 0..=text.len() {
+                for second in first..=text.len() {
+                    let mut escaper = Escaper::default();
+                    let parts = [&text[..first], &text[first..second], &text[second..]];
+                    let result = parts.map(|part| escaper.escape(part)).concat();
+                    assert_eq!(result, expected, "{first} {second}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -273,9 +317,9 @@ mod tests {
         let (reader, receiver) = io::pipe().unwrap();
         drop(reader);
         let output = Output::new(receiver, Format::Raw, None).unwrap();
-        output.line("one");
+        output.push(b"one\n");
         assert_eq!(output.finish(TIMEOUT), 4);
-        output.line("two");
+        output.push(b"two\n");
         assert_eq!(output.finish(TIMEOUT), 8);
     }
 

@@ -12,9 +12,12 @@ impl EndSignals {
     ///
     /// Threads inherit this. It must be called before the process starts any.
     pub fn block() -> Self {
-        let mut set = MaybeUninit::uninit();
-        // SAFETY: `sigemptyset` initializes the set before it is used, and the signals are
-        // valid. An all-zero `sigaction` is valid, and `sigaction` only fills it here.
+        // `sigemptyset` may leave a part of the set as it is, so all of it is initialized
+        // here.
+        let mut set = MaybeUninit::zeroed();
+        // SAFETY: the set is only bytes that are initialized, and `sigemptyset` makes it a
+        // valid one before it is used. The signals are valid. An all-zero `sigaction` is
+        // valid, and `sigaction` only fills it here.
         let set = unsafe {
             libc::sigemptyset(set.as_mut_ptr());
             for signal in [libc::SIGINT, libc::SIGTERM] {
@@ -37,6 +40,13 @@ impl EndSignals {
         while unsafe { libc::sigwait(&self.0, &mut signal) } != 0 {}
         signal
     }
+}
+
+/// Makes a write beyond the limit for the size of files (`ulimit -f`) an ordinary error.
+/// Otherwise the kernel ends the process with a signal, and with it the VM.
+pub fn ignore_file_size_signal() {
+    // SAFETY: the signal is valid and gets no handler. An error is not possible.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
 }
 
 /// The name of a signal that [`EndSignals::wait`] returns.

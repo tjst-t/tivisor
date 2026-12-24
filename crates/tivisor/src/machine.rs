@@ -270,6 +270,8 @@ struct State {
     phase: Phase,
     end: bool,
     reset: bool,
+    /// Whether a guest was ever started.
+    started: bool,
     statistics: ResetStatistics,
     /// Of the newest VM.
     ram: RamStatus,
@@ -297,6 +299,7 @@ impl Shared {
                 phase,
                 end: false,
                 reset: false,
+                started: false,
                 statistics: ResetStatistics::default(),
                 ram,
             }),
@@ -443,6 +446,12 @@ impl MachineHandle {
             // This VM ends, and only the next one could react to the button.
             Phase::Running { .. } | Phase::Starting => Err(PowerButtonError::Starting),
         }
+    }
+
+    /// Whether a guest was ever started. If not, an error of [`Machine::run`] means that the
+    /// VM could not start, for example because the host has no more threads.
+    pub fn has_started(&self) -> bool {
+        self.0.lock().started
     }
 
     /// The resets until now.
@@ -817,6 +826,7 @@ impl Machine {
                 power: Arc::clone(power),
                 vcpus: threads.end_request(),
             };
+            state.started = true;
             // This VM is as new as the operator can ask for.
             state.reset = false;
             if state.end {

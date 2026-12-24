@@ -3,7 +3,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 
 use tivisor::host::{Host, HostError};
@@ -36,7 +36,8 @@ Arguments of run:
                       messages if this contains console=ttyS0.
 
 The serial port of the guest goes to the standard output. Messages of TiVisor go to
-the standard error. SIGINT and SIGTERM end the VM at once, without asking the guest.
+the standard error, and each line begins with the name of the program. SIGINT and
+SIGTERM end the VM at once, without asking the guest.
 
 Exit codes of run:
   0      The guest turned the power off
@@ -50,29 +51,42 @@ Exit codes of run:
 /// Exit code for a wrong command line. A failed command exits with 1.
 const EXIT_USAGE: u8 = 2;
 
-// Unlike the macros, these do not panic if the stream is closed.
-fn print(text: &str) {
-    let _ = io::stdout().write_all(text.as_bytes());
-    let _ = io::stdout().flush();
+/// Prints the result of a command. Unlike the macros, this does not panic if the stream is
+/// closed. That the reader has seen enough is no failure.
+fn print(text: &str) -> ExitCode {
+    let mut output = io::stdout();
+    match output
+        .write_all(text.as_bytes())
+        .and_then(|()| output.flush())
+    {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => {
+            print_error(&format!("error: cannot write the output: {e}"));
+            ExitCode::FAILURE
+        }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+/// Adds the name of the program to each line. On a terminal, the output of a guest appears
+/// between the messages.
+fn message(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("tivisor: {line}\n"))
+        .collect()
 }
 
 fn print_error(text: &str) {
-    let _ = io::stderr().write_all(text.as_bytes());
+    let _ = io::stderr().write_all(message(text).as_bytes());
 }
 
 fn main() -> ExitCode {
+    signals::ignore_file_size_signal();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let is_help = |arg: &_| arg == "--help" || arg == "-h";
     let error = match args.as_slice() {
         [cmd] if cmd == "check" => return check(),
-        [cmd] if cmd == "help" || is_help(cmd) => {
-            print(USAGE);
-            return ExitCode::SUCCESS;
-        }
-        [cmd, arg] if cmd == "run" && is_help(arg) => {
-            print(USAGE);
-            return ExitCode::SUCCESS;
-        }
+        [cmd] if cmd == "help" || is_help(cmd) => return print(USAGE),
+        [cmd, arg] if cmd == "run" && is_help(arg) => return print(USAGE),
         [cmd, rest @ ..] if cmd == "run" => match run::Arguments::parse(rest) {
             Ok(arguments) => return run::run(&arguments),
             Err(e) => e,
@@ -81,21 +95,19 @@ fn main() -> ExitCode {
         [cmd, ..] if cmd == "check" || cmd == "help" => format!("{cmd:?} has no arguments"),
         [cmd, ..] => format!("unknown command {cmd:?}"),
     };
-    print_error(&format!("error: {error}\nTry 'tivisor help'.\n"));
+    print_error(&format!("error: {error}\ntry 'tivisor help'"));
     ExitCode::from(EXIT_USAGE)
 }
 
 fn check() -> ExitCode {
     match Host::open() {
-        Ok(host) => {
-            print(&host.report().to_string());
-            ExitCode::SUCCESS
-        }
+        Ok(host) => print(&host.report().to_string()),
         Err(e) => {
             if let HostError::Missing(report) = &e {
-                print(&report.to_string());
+                // This command fails in any case.
+                let _ = print(&report.to_string());
             }
-            print_error(&format!("error: {e}\n"));
+            print_error(&format!("error: {e}"));
             ExitCode::FAILURE
         }
     }

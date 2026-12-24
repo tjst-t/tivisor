@@ -2,7 +2,7 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
@@ -68,6 +68,15 @@ fn program(path: &Path, arguments: &[&str]) -> Command {
 /// depend on.
 const RAM_WARNING: &str = "warning: the host gave no 2 MiB page";
 
+/// Removes the name of the program, which begins every line.
+fn messages(errors: &[u8]) -> String {
+    let errors = String::from_utf8_lossy(errors);
+    let lines = errors.split_inclusive('\n');
+    lines
+        .map(|l| l.strip_prefix("tivisor: ").unwrap_or_else(|| panic!("{l}")))
+        .collect()
+}
+
 fn without_ram_warning(errors: &str) -> String {
     let lines = errors.split_inclusive('\n');
     lines.filter(|l| !l.starts_with(RAM_WARNING)).collect()
@@ -114,11 +123,11 @@ impl Process {
         let output = self.0.stdout.take().map(read);
         let errors = self.0.stderr.take().map(read);
         let code = self.wait().code();
-        let text = |thread: Option<JoinHandle<Vec<u8>>>| {
-            let data = thread.map(|t| t.join().unwrap()).unwrap_or_default();
-            String::from_utf8_lossy(&data).into_owned()
+        let data = |thread: Option<JoinHandle<Vec<u8>>>| {
+            thread.map(|t| t.join().unwrap()).unwrap_or_default()
         };
-        (code, text(output), text(errors))
+        let output = String::from_utf8_lossy(&data(output)).into_owned();
+        (code, output, messages(&data(errors)))
     }
 }
 
@@ -181,6 +190,47 @@ machine_code!(
     "mov edx, 0x3f8",
     "mov esi, 0x200000",
     "mov ecx, 0x60000",
+    "rep outsb",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
+// Prints more than all buffers can hold, and continues at an address without RAM.
+machine_code!(
+    print_and_fail,
+    "mov edx, 0x3f8",
+    "mov esi, 0x200000",
+    "mov ecx, 0x60000",
+    "rep outsb",
+    "mov eax, 0xd0000000",
+    "jmp rax",
+);
+
+// Prints characters that move the cursor back, and turns the power off.
+machine_code!(
+    move_back,
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 12",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+    "5: .ascii \"one\\x08\\rtwo\\r\\n\\r.\"",
+);
+
+// Prints 6 bytes of the command line, whose address is in the zero page, and turns the power
+// off.
+machine_code!(
+    print_command_line,
+    "mov esi, [rsi + 0x228]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
     "rep outsb",
     "mov edx, 0x605",
     "mov al, 0x20",
@@ -258,9 +308,16 @@ fn the_output_is_unchanged_in_a_pipe_and_escaped_on_a_terminal() {
     let result = run(&kernel, 1).output().unwrap();
     assert_eq!(result.status.code(), Some(0));
     assert_eq!(result.stdout, b"red: \x1b[31m \xff\r\n\0");
-    let errors = String::from_utf8(result.stderr).unwrap();
-    assert_eq!(without_ram_warning(&errors), "");
+    assert_eq!(without_ram_warning(&messages(&result.stderr)), "");
 
+    // The terminal itself adds a carriage return.
+    assert_eq!(on_a_terminal(&kernel), b"red: ^[[31m M-^?\r\r\n^@");
+    let kernel = files.file("kernel", &bzimage(move_back()));
+    assert_eq!(on_a_terminal(&kernel), b"one^H^Mtwo\r\r\n^M.");
+}
+
+/// What a terminal receives while the VM runs.
+fn on_a_terminal(kernel: &Path) -> Vec<u8> {
     let (mut ours, mut theirs) = (0, 0);
     // SAFETY: the first two pointers are valid, and the others may be null.
     let result = unsafe {
@@ -277,11 +334,30 @@ fn the_output_is_unchanged_in_a_pipe_and_escaped_on_a_terminal() {
     let (ours, theirs) = unsafe { (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
     let terminal = read(ours);
     // Together with the command, this drops the last descriptor of our side.
-    let process = Process::start(run(&kernel, 1).stdout(theirs));
+    let process = Process::start(run(kernel, 1).stdout(theirs));
     assert_eq!(process.finish().0, Some(0));
-    let text = terminal.join().unwrap();
-    // The terminal itself adds a carriage return.
-    assert_eq!(text, b"red: ^[[31m M-^?\r\r\n^@");
+    terminal.join().unwrap()
+}
+
+#[test]
+fn paths_and_the_command_line_can_be_any_bytes() {
+    let files = Directory::new();
+    let name = OsStr::from_bytes(b"kernel\xff");
+    let kernel = files.0.join(name);
+    let command = || {
+        let mut command = run(&kernel, 1);
+        command
+            .arg("--cmdline")
+            .arg(OsStr::from_bytes(b"a\xff \xc3=b"));
+        command
+    };
+    let (code, _, errors) = Process::start(&mut command()).finish();
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(errors.contains("No such file"), "{errors}");
+    fs::write(&kernel, bzimage(print_command_line())).unwrap();
+    let result = command().output().unwrap();
+    assert_eq!(result.status.code(), Some(0));
+    assert_eq!(result.stdout, b"a\xff \xc3=b");
 }
 
 #[test]
@@ -427,6 +503,83 @@ fn a_signal_ends_the_vm() {
                 assert!(restarts < 5, "{errors}");
             }
         }
+    }
+}
+
+fn limit(command: &mut Command, resource: libc::__rlimit_resource_t, value: u64) {
+    let limit = libc::rlimit {
+        rlim_cur: value,
+        rlim_max: value,
+    };
+    // SAFETY: the function only makes one system call, which is allowed after a fork, and
+    // the pointer is valid.
+    unsafe {
+        command.pre_exec(move || match libc::setrlimit(resource, &limit) {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        })
+    };
+}
+
+/// There are enough addresses for everything but the stacks of the threads of all vCPUs.
+///
+/// The stacks are large, so that hundreds of MiB are left when one does not fit. Otherwise a
+/// small allocation of another thread can fail too, which ends the process at once.
+#[test]
+fn a_guest_that_never_ran_could_not_start() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(wait()));
+    let mut command = run(&kernel, 255);
+    command.env("RUST_MIN_STACK", (1 << 30).to_string());
+    // The C library would reserve more addresses for each thread.
+    command.env("MALLOC_ARENA_MAX", "1");
+    limit(&mut command, libc::RLIMIT_AS, (20 << 30) + (512 << 20));
+    let (code, output, errors) = Process::start(&mut command).finish();
+    assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+    let expected = "error: cannot start the VM: cannot start a thread";
+    assert!(errors.starts_with(expected), "{errors}");
+}
+
+#[test]
+fn a_limit_for_the_size_of_files_is_an_ordinary_error() {
+    const LIMIT: u64 = 64 << 20;
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(print_and_power_off()));
+    let path = files.0.join("output");
+    let mut output = File::create(&path).unwrap();
+    // The RAM is a file too, so the limit cannot be smaller than it.
+    output.seek(SeekFrom::Start(LIMIT - 100_000)).unwrap();
+    let mut command = run(&kernel, 1);
+    limit(command.stdout(output), libc::RLIMIT_FSIZE, LIMIT);
+    let (code, _, errors) = Process::start(&mut command).finish();
+    assert_eq!(code, Some(0), "{errors}");
+    assert!(errors.contains("File too large"), "{errors}");
+    assert!(errors.contains("were lost"), "{errors}");
+    assert_eq!(fs::metadata(&path).unwrap().len(), LIMIT);
+
+    let mut command = run(&kernel, 1);
+    limit(&mut command, libc::RLIMIT_FSIZE, LIMIT - 0x1000);
+    let (code, _, errors) = Process::start(&mut command).finish();
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(errors.contains("File too large"), "{errors}");
+    assert!(errors.contains("ulimit -f"), "{errors}");
+}
+
+#[test]
+fn a_full_disk_does_not_end_the_vm_but_fails_other_commands() {
+    let full = || File::options().write(true).open("/dev/full").unwrap();
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(power_off()));
+    let process = Process::start(run(&kernel, 1).stdout(full()));
+    let (code, _, errors) = process.finish();
+    assert_eq!(code, Some(0), "{errors}");
+    assert_eq!(errors.matches("No space left").count(), 1, "{errors}");
+    assert!(errors.contains("15 bytes of the output"), "{errors}");
+    for command in ["help", "check"] {
+        let process = Process::start(tivisor(&[command]).stdout(full()));
+        let (code, _, errors) = process.finish();
+        assert_eq!(code, Some(1), "{errors}");
+        assert!(errors.contains("No space left"), "{errors}");
     }
 }
 
@@ -652,21 +805,23 @@ fn an_output_that_nobody_reads_does_not_stop_the_vm() {
 fn a_signal_ends_a_vm_whose_output_nobody_reads() {
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(print_forever()));
-    let (mut process, errors, _output) = start_unread(&kernel);
+    let (mut process, errors, _output) = start_unread(&kernel, 1);
     process.signal(libc::SIGTERM);
     assert_eq!(process.wait().code(), Some(143));
-    let errors = String::from_utf8(errors.join().unwrap()).unwrap();
-    assert!(errors.ends_with("SIGTERM ended the VM\n"), "{errors}");
+    let errors = messages(&errors.join().unwrap());
+    // The process has waited for the output, but the reason did not have to.
+    assert!(errors.starts_with("SIGTERM ended the VM\n"), "{errors}");
+    assert!(errors.contains("were lost"), "{errors}");
 }
 
 /// Starts a VM whose output nobody reads, and waits until the output is full.
-fn start_unread(kernel: &Path) -> (Process, JoinHandle<Vec<u8>>, impl Drop + use<>) {
-    let mut process = Process::start(&mut run(kernel, 1));
+fn start_unread(kernel: &Path, cpus: u32) -> (Process, JoinHandle<Vec<u8>>, impl Drop + use<>) {
+    let mut process = Process::start(&mut run(kernel, cpus));
     let output = process.0.stdout.take().unwrap();
     let mut errors = BufReader::new(process.0.stderr.take().unwrap());
     let mut line = String::new();
     errors.read_line(&mut line).unwrap();
-    if line.starts_with(RAM_WARNING) {
+    if line.contains(RAM_WARNING) {
         line.clear();
         errors.read_line(&mut line).unwrap();
     }
@@ -679,37 +834,70 @@ fn start_unread(kernel: &Path) -> (Process, JoinHandle<Vec<u8>>, impl Drop + use
 fn a_second_signal_ends_the_process_at_once() {
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(print_forever()));
-    let (mut process, errors, _output) = start_unread(&kernel);
+    let (mut process, errors, _output) = start_unread(&kernel, 1);
     // If both wait, the process receives SIGINT first.
     process.signal(libc::SIGINT);
     process.signal(libc::SIGTERM);
     assert_eq!(process.wait().code(), Some(130));
-    assert_eq!(errors.join().unwrap(), b"");
+    let errors = messages(&errors.join().unwrap());
+    assert!(
+        ["", "SIGINT ended the VM\n"].contains(&&*errors),
+        "{errors}"
+    );
+}
+
+/// Waits until only `count` threads of vCPUs or fewer are left.
+fn wait_for_vcpus(process: &Process, count: usize) {
+    let tasks = PathBuf::from(format!("/proc/{}/task", process.0.id()));
+    let vcpus = || {
+        let tasks = fs::read_dir(&tasks).unwrap();
+        let names = tasks.map(|task| fs::read_to_string(task.unwrap().path().join("comm")));
+        // A thread can end while this looks at it.
+        let names = names.filter(|name| name.as_ref().is_ok_and(|n| n.starts_with("vcpu")));
+        names.count()
+    };
+    let start = Instant::now();
+    while vcpus() > count {
+        assert!(start.elapsed() < TIMEOUT, "the VM does not end");
+        thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// The signal arrives while the threads of the VM end, or after that. In both cases, the user
+/// does not want to wait for the output.
+#[test]
+fn a_signal_after_the_end_of_the_vm_keeps_the_exit_code() {
+    const VCPUS: u32 = 64;
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(print_and_power_off()));
+    for left in [VCPUS as usize - 1, VCPUS as usize / 2, 0] {
+        for _ in 0..3 {
+            let (mut process, errors, _output) = start_unread(&kernel, VCPUS);
+            wait_for_vcpus(&process, left);
+            let start = Instant::now();
+            process.signal(libc::SIGTERM);
+            assert_eq!(process.wait().code(), Some(0));
+            // Otherwise, the process waits 10 seconds for the output.
+            assert!(start.elapsed() < Duration::from_secs(9), "{left}");
+            let errors = messages(&errors.join().unwrap());
+            assert!(!errors.contains("SIGTERM"), "{errors}");
+        }
+    }
 }
 
 #[test]
-fn a_signal_after_the_end_of_the_vm_keeps_the_exit_code() {
+fn a_signal_after_a_failure_does_not_hide_the_reason() {
     let files = Directory::new();
-    let kernel = files.file("kernel", &bzimage(print_and_power_off()));
-    let (mut process, errors, _output) = start_unread(&kernel);
-    let tasks = PathBuf::from(format!("/proc/{}/task", process.0.id()));
-    let vcpu_runs = || {
-        fs::read_dir(&tasks).unwrap().any(|task| {
-            let name = fs::read_to_string(task.unwrap().path().join("comm"));
-            name.is_ok_and(|name| name.starts_with("vcpu"))
-        })
-    };
-    let start = Instant::now();
-    while vcpu_runs() {
-        assert!(start.elapsed() < TIMEOUT, "the VM does not end");
-        thread::sleep(Duration::from_millis(5));
+    let kernel = files.file("kernel", &bzimage(print_and_fail()));
+    for _ in 0..5 {
+        let (mut process, errors, _output) = start_unread(&kernel, 1);
+        wait_for_vcpus(&process, 0);
+        process.signal(libc::SIGTERM);
+        assert_eq!(process.wait().code(), Some(3));
+        let errors = messages(&errors.join().unwrap());
+        let expected = "error: the VM cannot continue: vCPU 0";
+        assert!(errors.starts_with(expected), "{errors}");
     }
-    // Only the VM has ended until now. The process still has to notice, and then waits
-    // for the output for much longer than this.
-    thread::sleep(Duration::from_secs(1));
-    process.signal(libc::SIGTERM);
-    assert_eq!(process.wait().code(), Some(0));
-    assert_eq!(errors.join().unwrap(), b"");
 }
 
 #[test]

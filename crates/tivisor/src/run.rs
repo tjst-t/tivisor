@@ -34,6 +34,8 @@ const EXIT_SIGNAL: i32 = 128;
 const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The same for its own messages.
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The same if the user has sent a signal and does not want to wait.
+const SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
 /// A guest can restart as often as it likes, so this is reported at most this often.
 const RESET_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -184,6 +186,9 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
             "increase --memory-mib"
         }
         MachineError::Vm(VmError::Topology(_)) => "change --cpus",
+        MachineError::Vm(VmError::AllocateRam(e)) if e.raw_os_error() == Some(libc::EFBIG) => {
+            "the limit for the size of files (ulimit -f) has to be larger than the RAM"
+        }
         MachineError::Vm(VmError::AllocateRam(_)) => match allocation {
             RamAllocation::OnDemand => "decrease --memory-mib",
             RamAllocation::Prepared => {
@@ -258,7 +263,7 @@ fn lock(interruption: &Mutex<Interruption>) -> MutexGuard<'_, Interruption> {
 }
 
 /// Passes the signals to [`Interruption::signal`].
-fn handle_signals(signals: EndSignals) -> io::Result<Arc<Mutex<Interruption>>> {
+fn handle_signals(signals: EndSignals, messages: Output) -> io::Result<Arc<Mutex<Interruption>>> {
     let interruption = Arc::<Mutex<Interruption>>::default();
     let shared = Arc::clone(&interruption);
     thread::Builder::new()
@@ -268,7 +273,9 @@ fn handle_signals(signals: EndSignals) -> io::Result<Arc<Mutex<Interruption>>> {
                 let signal = signals.wait();
                 let mut shared = lock(&shared);
                 if let Some(code) = shared.signal(signal) {
-                    // The lock is held, so the VM cannot start any more.
+                    // The lock is held, so the VM cannot start any more. If the VM has
+                    // failed, the reason is already among the messages.
+                    messages.finish(SIGNAL_TIMEOUT);
                     process::exit(code);
                 }
             }
@@ -315,7 +322,7 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
                 )
             }
         };
-        messages.line(&text);
+        messages.message(&text);
     }
 }
 
@@ -369,19 +376,20 @@ pub fn run(arguments: &Arguments) -> ExitCode {
             Format::Raw
         };
         let serial = Output::new(duplicate(io::stdout())?, format, Some(messages.clone()))?;
-        io::Result::Ok((messages, serial, handle_signals(signals)?))
+        let interruption = handle_signals(signals, messages.clone())?;
+        io::Result::Ok((messages, serial, interruption))
     };
     let (messages, serial, interruption) = match start() {
         Ok(parts) => parts,
         Err(e) => {
-            crate::print_error(&format!("error: cannot start the VM: {e}\n"));
+            crate::print_error(&format!("error: cannot start the VM: {e}"));
             return ExitCode::from(EXIT_NOT_STARTED);
         }
     };
     let mut machine = match create(arguments, serial.clone(), messages.clone()) {
         Ok(machine) => machine,
         Err(e) => {
-            messages.line(&format!("error: cannot start the VM: {e}"));
+            messages.message(&format!("error: cannot start the VM: {e}"));
             messages.finish(MESSAGE_TIMEOUT);
             return ExitCode::from(EXIT_NOT_STARTED);
         }
@@ -389,41 +397,56 @@ pub fn run(arguments: &Arguments) -> ExitCode {
     let handle = machine.handle();
     lock(&interruption).machine = Some(handle.clone());
     let result = machine.run();
-    let (code, end) = {
+    let (code, timeout) = {
         let mut interruption = lock(&interruption);
+        // The user has already asked for the end, and got another one.
+        let mut timeout = match interruption.signal {
+            Some(_) => Duration::ZERO,
+            None => OUTPUT_TIMEOUT,
+        };
         let (code, end) = match result {
             Ok(End::PoweredOff) => (0, None),
             Ok(End::Requested) => {
+                timeout = OUTPUT_TIMEOUT;
                 // Nothing else asks for this.
                 let signal = interruption.signal.unwrap_or(libc::SIGTERM);
                 let end = format!("{} ended the VM", signals::name(signal));
                 // Both are smaller than 128.
                 ((EXIT_SIGNAL + signal) as u8, Some(end))
             }
+            Err(e) if !handle.has_started() => {
+                let end = format!(
+                    "error: cannot start the VM: {}",
+                    describe(&e, arguments.allocation)
+                );
+                (EXIT_NOT_STARTED, Some(end))
+            }
             Err(e) => {
                 let end = format!("error: the VM cannot continue: {e}");
                 (EXIT_FAILED, Some(end))
             }
         };
+        // All of this is known before the wait for the output, during which the user can end
+        // the process.
+        let resets = handle.reset_statistics();
+        if resets.count > 0 {
+            messages.message(&format!("the VM was restarted {} times", resets.count));
+        }
+        if let Some(fault) = resets.last_triple_fault {
+            messages.message(&format!("the last triple fault: {fault}"));
+        }
+        if let Some(end) = end {
+            messages.message(&end);
+        }
         interruption.code = Some(code);
-        (code, end)
+        (code, timeout)
     };
 
-    let lost = serial.finish(OUTPUT_TIMEOUT);
+    let lost = serial.finish(timeout);
     if lost > 0 {
-        messages.line(&format!(
+        messages.message(&format!(
             "warning: {lost} bytes of the output of the guest were lost"
         ));
-    }
-    let resets = handle.reset_statistics();
-    if resets.count > 0 {
-        messages.line(&format!("the VM was restarted {} times", resets.count));
-    }
-    if let Some(fault) = resets.last_triple_fault {
-        messages.line(&format!("the last triple fault: {fault}"));
-    }
-    if let Some(end) = end {
-        messages.line(&end);
     }
     messages.finish(MESSAGE_TIMEOUT);
     ExitCode::from(code)
