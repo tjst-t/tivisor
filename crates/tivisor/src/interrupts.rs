@@ -24,6 +24,7 @@ use kvm_bindings::{
 use crate::address_map::IOAPIC;
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::ioapic::{self, Ioapic, MsiSink};
+use crate::vcpu_state::{LapicState, RestoredVcpus};
 use crate::vm::VmKeepAlive;
 
 pub use crate::ioapic::{IoapicState, IoapicStateError, Msi, PinState};
@@ -46,6 +47,14 @@ impl KvmMessages {
         }
         let mut routes = self.routes.clone();
         routes.insert(gsi, msi);
+        self.replace_routes(routes)
+    }
+
+    /// Replaces the routes of the IOAPIC with one call, and keeps all others.
+    fn replace_ioapic_routes(&mut self, state: &IoapicState) -> Result<(), kvm_ioctls::Error> {
+        let mut routes = self.routes.clone().split_off(&(ioapic::PINS as u32));
+        let pins = state.pins.iter().zip(0..);
+        routes.extend(pins.filter_map(|(pin, gsi)| Some((gsi, pin.route?))));
         self.replace_routes(routes)
     }
 
@@ -105,6 +114,8 @@ struct State {
     messages: KvmMessages,
     /// The timer thread has to end.
     closed: bool,
+    /// How many [`StoppedInterrupts`] exist. The timer thread waits while there is one.
+    stops: usize,
 }
 
 struct Shared {
@@ -144,7 +155,8 @@ impl Shared {
         let mut state = self.lock();
         while !state.closed {
             let now = Instant::now();
-            state = match state.ioapic.next_deadline() {
+            let deadline = state.ioapic.next_deadline().filter(|_| state.stops == 0);
+            state = match deadline {
                 None => self
                     .changed
                     .wait(state)
@@ -205,6 +217,7 @@ impl Interrupts {
                     routes: BTreeMap::new(),
                 },
                 closed: false,
+                stops: 0,
             }),
             changed: Condvar::new(),
         });
@@ -236,35 +249,11 @@ impl Interrupts {
         })
     }
 
-    /// The state of the IOAPIC and its routes (step 7 of S-L1). All vCPUs and devices must be
-    /// stopped, or the state does not belong to theirs. For another VM, it has to be corrected
-    /// with [`IoapicState::accept_unreported_eois`].
-    pub fn state(&self) -> IoapicState {
-        let state = self.0.shared.lock();
-        state.ioapic.state(&state.messages)
-    }
-
-    /// Restores the IOAPIC, writes all routes at once, and then sends the interrupts that are
-    /// due (steps 10 and 11 of S-L2). This can begin with an interrupt that was waiting for
-    /// another try when the state was saved.
-    ///
-    /// The state of the LAPICs must already be there, because writing it would discard these
-    /// interrupts. The devices must already have set their lines. At this time all inputs are
-    /// still masked, so that causes no edge. A line that becomes active later would.
-    ///
-    /// After an error, nothing has changed.
-    pub fn restore(&self, state: &IoapicState) -> Result<(), IoapicStateError> {
-        state.check()?;
-        let routes = state.pins.iter().zip(0..);
-        let routes = routes.filter_map(|(pin, gsi)| Some((gsi, pin.route?)));
-        let routes = routes.collect();
-        self.0.shared.change(|ioapic, now, messages| {
-            messages
-                .replace_routes(routes)
-                .map_err(IoapicStateError::Kvm)?;
-            ioapic.restore(state, now, messages);
-            Ok(())
-        })
+    /// Stops the timer, which sends interrupts again that no vCPU accepted or that came too
+    /// often. It is the last source of interrupts when all vCPUs and devices are stopped.
+    pub fn stop(&self) -> StoppedInterrupts {
+        self.0.shared.lock().stops += 1;
+        StoppedInterrupts(self.clone())
     }
 
     /// Sends a message of a device. It is lost if it is not a valid interrupt or if no
@@ -281,6 +270,111 @@ impl Interrupts {
         self.0
             .shared
             .change(|ioapic, now, sink| ioapic.end_of_interrupt(vector, now, sink));
+    }
+}
+
+/// While this exists, the IOAPIC sends nothing on its own. Its state can be saved or restored.
+///
+/// Dropping it starts the timer again. What was due in the meantime is then sent at once. A new
+/// VM needs it until its vCPUs and devices may run.
+///
+/// The state is not available without it:
+///
+/// ```compile_fail,E0599
+/// # use tivisor::vm::Vm;
+/// fn save(vm: &Vm) {
+///     vm.interrupts().state();
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "dropping this starts the timer again"]
+pub struct StoppedInterrupts(Interrupts);
+
+impl StoppedInterrupts {
+    /// The state of the IOAPIC and its routes (step 7 of S-L1).
+    ///
+    /// The vCPUs must have been stopped first, then the devices, and then the timer. The state
+    /// of the LAPICs must be read before this one. For another VM, it has to be corrected with
+    /// [`IoapicState::accept_unreported_eois`], or an input can wait forever.
+    pub fn state(&self) -> IoapicState {
+        let state = self.0.0.shared.lock();
+        state.ioapic.state(&state.messages)
+    }
+
+    /// Restores the IOAPIC, writes its routes at once, and then sends the interrupts that are
+    /// due (steps 10 and 11 of S-L2). This can begin with an interrupt that was waiting for
+    /// another try when the state was saved.
+    ///
+    /// The LAPICs come first. In a new VM they are disabled and accept nothing, and writing
+    /// their state later would discard what they have accepted. `vcpus` proves the order:
+    ///
+    /// ```
+    /// # use tivisor::interrupts::{IoapicState, StoppedInterrupts};
+    /// # use tivisor::vcpu::Vcpu;
+    /// # use tivisor::vcpu_state::TimedVcpus;
+    /// fn restore(
+    ///     interrupts: &StoppedInterrupts,
+    ///     ioapic: &IoapicState,
+    ///     vcpus: TimedVcpus,
+    /// ) -> Vec<Vcpu> {
+    ///     let vcpus = vcpus.finish().unwrap();
+    ///     interrupts.restore(ioapic, &vcpus).unwrap();
+    ///     vcpus.vcpus
+    /// }
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// # use tivisor::interrupts::{IoapicState, StoppedInterrupts};
+    /// # use tivisor::vcpu::Vcpu;
+    /// # use tivisor::vcpu_state::TimedVcpus;
+    /// fn restore(
+    ///     interrupts: &StoppedInterrupts,
+    ///     ioapic: &IoapicState,
+    ///     vcpus: TimedVcpus,
+    /// ) -> Vec<Vcpu> {
+    ///     interrupts.restore(ioapic, &vcpus).unwrap();
+    ///     let vcpus = vcpus.finish().unwrap();
+    ///     vcpus.vcpus
+    /// }
+    /// ```
+    ///
+    /// The devices must already have set their lines. At this time all inputs are still masked,
+    /// so that causes no edge. A line that becomes active later would cause one more. Nothing
+    /// checks this here. The type for the whole restore has to ensure it (#73).
+    ///
+    /// Fails if an input waits for an EOI and no LAPIC has its interrupt. After an error,
+    /// nothing has changed.
+    pub fn restore(
+        &self,
+        state: &IoapicState,
+        vcpus: &RestoredVcpus,
+    ) -> Result<(), IoapicStateError> {
+        self.restore_beside(state, vcpus.lapics())
+    }
+
+    /// Like [`Self::restore`]. Only for tests that keep the vCPUs, whose LAPICs are `lapics`.
+    #[doc(hidden)]
+    pub fn restore_beside(
+        &self,
+        state: &IoapicState,
+        lapics: &[LapicState],
+    ) -> Result<(), IoapicStateError> {
+        state.check()?;
+        state.check_eois(lapics)?;
+        self.0.0.shared.change(|ioapic, now, messages| {
+            messages
+                .replace_ioapic_routes(state)
+                .map_err(IoapicStateError::Kvm)?;
+            ioapic.restore(state, now, messages);
+            Ok(())
+        })
+    }
+}
+
+impl Drop for StoppedInterrupts {
+    fn drop(&mut self) {
+        self.0.0.shared.lock().stops -= 1;
+        self.0.0.shared.changed.notify_one();
     }
 }
 
@@ -338,5 +432,47 @@ impl Device for IoapicRegisters {
             .shared
             .change(|ioapic, now, sink| ioapic.write(offset, data, now, sink));
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address_map::{AddressMap, Region, RegionKind};
+    use crate::host::Host;
+    use crate::range_map::AddressRange;
+    use crate::topology::Topology;
+    use crate::vm::VmBuilder;
+
+    #[test]
+    fn a_restore_keeps_the_routes_of_others() {
+        let host = Host::open().expect("these tests need a host that passes `tivisor check`");
+        let map = AddressMap::new([Region {
+            range: AddressRange::new(0, 0x1000).unwrap(),
+            kind: RegionKind::Ram,
+        }]);
+        let vm = VmBuilder::new(&host, &map.unwrap(), Topology::one_package(1))
+            .unwrap()
+            .build();
+        let msi = |vector| Msi {
+            address: 0xfee0_0000,
+            data: vector,
+        };
+        let interrupts = vm.interrupts();
+        let routes = || interrupts.0.shared.lock().messages.routes.clone();
+        let set_route = |gsi, msi| {
+            let mut state = interrupts.0.shared.lock();
+            state.messages.set_route(gsi, msi).unwrap();
+        };
+        let stopped = interrupts.stop();
+        let empty = stopped.state();
+        set_route(23, msi(0x31));
+        let saved = stopped.state();
+        assert_ne!(saved, empty);
+        set_route(24, msi(0x32));
+        stopped.restore_beside(&empty, &[]).unwrap();
+        assert_eq!(routes(), BTreeMap::from([(24, msi(0x32))]));
+        stopped.restore_beside(&saved, &[]).unwrap();
+        assert_eq!(routes(), BTreeMap::from([(23, msi(0x31)), (24, msi(0x32))]));
     }
 }

@@ -14,7 +14,7 @@ use tivisor::clock::ClockState;
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Identity};
 use tivisor::control::Control;
 use tivisor::host::Host;
-use tivisor::interrupts::{IoapicState, IoapicStateError, IrqLine};
+use tivisor::interrupts::{IoapicState, IoapicStateError, IrqLine, StoppedInterrupts};
 use tivisor::msix::{Msix, MsixPlace};
 use tivisor::pm_timer::PmTimer;
 use tivisor::range_map::AddressRange;
@@ -414,13 +414,23 @@ fn level_continues_after_the_vector_changed_before_the_eoi() {
     });
 }
 
+/// A LAPIC that has `vector` in service, as a level-triggered interrupt.
+fn lapic_in_service(vector: u8) -> LapicState {
+    let mut bytes = [0; 1024];
+    for first in [0x100, 0x180] {
+        let n = usize::from(vector);
+        bytes[first + n / 32 * 16 + n % 32 / 8] |= 1 << (n % 8);
+    }
+    LapicState::from_bytes(bytes)
+}
+
 /// The state moves to a new IOAPIC while the handler runs, each time after it has changed the
 /// vector. KVM reports the EOI only if the route is that of the old vector.
 #[test]
 fn level_continues_when_the_ioapic_is_restored_before_the_eoi() {
     const COUNT: u8 = 200;
     let vm = &vm();
-    let empty = vm.interrupts().state();
+    let empty = vm.interrupts().stop().state();
     let source = Source::new(vm, PIN);
     let registers = Registers::new(vm);
     registers.set_entry(PIN, LEVEL | u64::from(VECTOR));
@@ -429,12 +439,14 @@ fn level_continues_when_the_ioapic_is_restored_before_the_eoi() {
     let interrupts = vm.interrupts().clone();
     let on_interrupt = move |vector: u8| {
         from_handler.set_entry(PIN, LEVEL | u64::from(VECTOR + (vector - VECTOR + 1) % 100));
-        let state = interrupts.state();
+        let stopped = interrupts.stop();
+        let state = stopped.state();
         assert!(state.pins[usize::from(PIN)].remote_irr);
-        interrupts.restore(&empty).unwrap();
+        stopped.restore_beside(&empty, &[]).unwrap();
         assert!(!from_handler.remote_irr(PIN));
-        interrupts.restore(&state).unwrap();
-        assert_eq!(interrupts.state(), state);
+        let lapic = lapic_in_service(vector);
+        stopped.restore_beside(&state, &[lapic]).unwrap();
+        assert_eq!(stopped.state(), state);
         report(vector);
     };
     run(vm, &[enable_lapic(), wait()], on_interrupt, move || {
@@ -450,7 +462,7 @@ fn level_continues_when_the_ioapic_is_restored_before_the_eoi() {
 #[test]
 fn a_restored_ioapic_repeats_no_edge() {
     let vm = &vm();
-    let empty = vm.interrupts().state();
+    let empty = vm.interrupts().stop().state();
     let mut line = vm.interrupts().line(PIN).unwrap();
     Registers::new(vm).set_entry(PIN, VECTOR.into());
     let (sender, vectors) = mpsc::channel();
@@ -468,9 +480,10 @@ fn a_restored_ioapic_repeats_no_edge() {
                 if active {
                     assert_eq!(vectors.recv_timeout(TIMEOUT), Ok(VECTOR));
                 }
-                let state = interrupts.state();
-                interrupts.restore(&empty).unwrap();
-                interrupts.restore(&state).unwrap();
+                let stopped = interrupts.stop();
+                let state = stopped.state();
+                stopped.restore_beside(&empty, &[]).unwrap();
+                stopped.restore_beside(&state, &[]).unwrap();
             }
         }
         assert!(vectors.recv_timeout(WATCH).is_err());
@@ -482,13 +495,14 @@ fn a_refused_state_changes_nothing() {
     let vm = &vm();
     let registers = Registers::new(vm);
     registers.set_entry(PIN, LEVEL | u64::from(VECTOR));
-    let before = vm.interrupts().state();
+    let stopped = vm.interrupts().stop();
+    let before = stopped.state();
     let mut state = before.clone();
     state.pins[usize::from(PIN)].entry = 0;
     state.pins[23].remote_irr = true;
-    let result = vm.interrupts().restore(&state);
+    let result = stopped.restore_beside(&state, &[]);
     assert_eq!(result, Err(IoapicStateError::RemoteIrr(23)));
-    assert_eq!(vm.interrupts().state(), before);
+    assert_eq!(stopped.state(), before);
 }
 
 // Masks and unmasks pin 5 all the time.
@@ -977,6 +991,10 @@ fn another_vcpu_can_use_the_vector_of_a_level_interrupt() {
 const CHANGING: std::ops::Range<u8> = 0x30..0x40;
 const CHANGING_PIN: u8 = 6;
 const EDGE_PIN: u8 = 7;
+/// Another level-triggered input with `VECTOR`, for `SHARING_VCPU`. No input with a lower
+/// priority can use this vCPU, because it would hardly get a turn.
+const SHARING_PIN: u8 = 9;
+const SHARING_VCPU: u8 = 0;
 /// Its entry changes, but nobody uses it.
 const UNUSED_PIN: u8 = 8;
 /// The vCPU that gets edges with `VECTOR` if there are several.
@@ -995,18 +1013,24 @@ struct Endless {
     changing: Option<u64>,
     /// Whether `EDGE_VCPU` gets edges with `VECTOR`, one after the other.
     edges: bool,
+    /// Whether `SHARING_PIN` uses `VECTOR` too, with another vCPU.
+    shares: bool,
+    /// Whether each handler of `CHANGING_PIN` also changes the destination.
+    moves: bool,
     /// Whether the vCPUs wait with HLT. Most tests are about the check of the EOIs, and
     /// should not depend on how the vCPUs wait.
     halts: bool,
 }
 
-const ENDLESS: [Endless; 4] = {
+const ENDLESS: [Endless; 5] = {
     const ONE_VCPU: Endless = Endless {
         vcpus: 1,
         xapic: false,
         fixed: Some(0),
         changing: None,
         edges: false,
+        shares: false,
+        moves: false,
         halts: false,
     };
     const FOUR_VCPUS: Endless = Endless {
@@ -1015,6 +1039,8 @@ const ENDLESS: [Endless; 4] = {
         fixed: Some(1 << 56),
         changing: Some(LOGICAL | LOWEST_PRIORITY | 0b1100 << 56),
         edges: true,
+        shares: false,
+        moves: false,
         halts: false,
     };
     [
@@ -1029,6 +1055,12 @@ const ENDLESS: [Endless; 4] = {
             xapic: true,
             ..FOUR_VCPUS
         },
+        Endless {
+            edges: false,
+            shares: true,
+            moves: true,
+            ..FOUR_VCPUS
+        },
     ]
 };
 
@@ -1037,9 +1069,9 @@ struct EndlessDevices {
     setup: Endless,
     registers: Mutex<Registers>,
     edge: Mutex<IrqLine>,
-    _levels: [IrqLine; 2],
-    /// Interrupts of `PIN`, of `CHANGING_PIN` and of `EDGE_PIN`.
-    counts: [AtomicU32; 3],
+    _levels: [IrqLine; 3],
+    /// Interrupts of `PIN`, of `CHANGING_PIN`, of `EDGE_PIN` and of `SHARING_PIN`.
+    counts: [AtomicU32; 4],
 }
 
 impl EndlessDevices {
@@ -1053,7 +1085,7 @@ impl EndlessDevices {
             setup,
             registers: Mutex::new(Registers::new(vm)),
             edge: Mutex::new(line(EDGE_PIN)),
-            _levels: [PIN, CHANGING_PIN].map(line),
+            _levels: [PIN, CHANGING_PIN, SHARING_PIN].map(line),
             counts: Default::default(),
         }
     }
@@ -1070,6 +1102,10 @@ impl EndlessDevices {
                 LEVEL | u64::from(CHANGING.start) | destination,
             );
         }
+        if self.setup.shares {
+            let destination = u64::from(SHARING_VCPU) << 56;
+            registers.set_entry(SHARING_PIN, LEVEL | u64::from(VECTOR) | destination);
+        }
         if self.setup.edges {
             registers.set_entry(EDGE_PIN, u64::from(VECTOR) | u64::from(EDGE_VCPU) << 56);
             self.raise_edge();
@@ -1085,7 +1121,11 @@ impl EndlessDevices {
     fn interrupt(&self, vector: u8, vcpu: u8) {
         let index = if CHANGING.contains(&vector) {
             let next = CHANGING.start + (vector + 1 - CHANGING.start) % CHANGING.len() as u8;
-            let entry = LEVEL | u64::from(next) | self.setup.changing.unwrap();
+            let mut entry = LEVEL | u64::from(next) | self.setup.changing.unwrap();
+            if self.setup.moves {
+                // One of the two vCPUs, and then the other.
+                entry &= !(1 << if next.is_multiple_of(2) { 58 } else { 59 });
+            }
             self.registers
                 .lock()
                 .unwrap()
@@ -1100,19 +1140,28 @@ impl EndlessDevices {
             2
         } else {
             assert_eq!(vector, VECTOR);
-            0
+            if self.setup.shares && vcpu == SHARING_VCPU {
+                3
+            } else {
+                0
+            }
         };
         self.counts[index].fetch_add(1, Ordering::SeqCst);
     }
 
-    fn counts(&self) -> [u32; 3] {
+    fn counts(&self) -> [u32; 4] {
         self.counts.each_ref().map(|c| c.load(Ordering::SeqCst))
     }
 
     /// Which of the counts must grow.
-    fn used(&self) -> [bool; 3] {
+    fn used(&self) -> [bool; 4] {
         let setup = &self.setup;
-        [setup.fixed.is_some(), setup.changing.is_some(), setup.edges]
+        [
+            setup.fixed.is_some(),
+            setup.changing.is_some(),
+            setup.edges,
+            setup.shares,
+        ]
     }
 }
 
@@ -1120,6 +1169,8 @@ impl EndlessDevices {
 struct EndlessVm {
     // Before the VM, so that the threads end first.
     threads: VcpuThreads,
+    /// Exists while the vCPUs are paused.
+    stopped: Option<StoppedInterrupts>,
     devices: Arc<EndlessDevices>,
     vm: Vm,
 }
@@ -1136,16 +1187,18 @@ impl EndlessVm {
             assert_eq!(code, [0xf4, 0xeb, 0xfd]); // hlt; jmp to it
             vm.write_ram(SMP_CODE + hlt, &[0x90]).unwrap(); // nop
         }
-        let mut new = Self::with(vm, vcpus, setup);
-        new.threads.resume(TIMEOUT).unwrap();
+        let stopped = vm.interrupts().stop();
+        let devices = EndlessDevices::new(&vm, setup);
+        let mut new = Self::with(vm, stopped, devices, vcpus);
+        new.resume();
         wait_for_vcpus(&new.vm, setup.vcpus as usize);
         new.devices.start();
         new
     }
 
-    /// Creates the devices and the threads.
-    fn with(vm: Vm, vcpus: Vec<Vcpu>, setup: Endless) -> Self {
-        let devices = Arc::new(EndlessDevices::new(&vm, setup));
+    /// Creates the threads.
+    fn with(vm: Vm, stopped: StoppedInterrupts, devices: EndlessDevices, vcpus: Vec<Vcpu>) -> Self {
+        let devices = Arc::new(devices);
         let (bus, mut editor) = DeviceBus::new(vm.address_map().clone());
         vm.interrupts().attach(&mut editor).unwrap();
         let for_port = Arc::clone(&devices);
@@ -1154,6 +1207,7 @@ impl EndlessVm {
         let threads = VcpuThreads::new(vcpus, Arc::new(bus), Control::new(editor).0);
         Self {
             threads: threads.unwrap(),
+            stopped: Some(stopped),
             devices,
             vm,
         }
@@ -1223,13 +1277,21 @@ impl EndlessVm {
 
     fn pause(&mut self) -> (Vec<VcpuState>, IoapicState) {
         let paused = self.threads.pause(TIMEOUT).unwrap();
+        // The lines of the devices never change, so only the timer is left. The LAPICs come
+        // after that, and the IOAPIC comes last.
+        let stopped = self.stopped.insert(self.vm.interrupts().stop());
         let vcpus = paused.on_each(Vcpu::state).unwrap();
         let vcpus = vcpus.into_iter().map(Result::unwrap).collect();
-        (vcpus, self.vm.interrupts().state())
+        (vcpus, stopped.state())
+    }
+
+    fn resume(&mut self) {
+        self.stopped = None;
+        self.threads.resume(TIMEOUT).unwrap();
     }
 
     /// Creates a new VM with the RAM of this one, which must be paused.
-    fn moved(&self, vcpus: Vec<VcpuState>, ioapic: &IoapicState) -> Self {
+    fn moved(&self, vcpus: Vec<VcpuState>, ioapic: &IoapicState) -> Result<Self, IoapicStateError> {
         let setup = self.devices.setup;
         let vm = vm_with(setup.vcpus);
         let mut ram = vec![0; RAM_SIZE as usize];
@@ -1252,11 +1314,13 @@ impl EndlessVm {
             error: 0,
         };
         let timed = prepared.set_clocks(&clocks, Duration::ZERO, &PmTimer::new());
-        let vcpus = timed.unwrap().finish().unwrap().vcpus;
-        let mut new = Self::with(vm, vcpus, setup);
-        new.vm.interrupts().restore(ioapic).unwrap();
-        new.threads.resume(TIMEOUT).unwrap();
-        new
+        let vcpus = timed.unwrap().finish().unwrap();
+        let stopped = vm.interrupts().stop();
+        let devices = EndlessDevices::new(&vm, setup);
+        stopped.restore(ioapic, &vcpus)?;
+        let mut new = Self::with(vm, stopped, devices, vcpus.vcpus);
+        new.resume();
+        Ok(new)
     }
 
     fn end(self) {
@@ -1288,7 +1352,8 @@ fn move_endless_interrupts(setup: Endless, moves: u32) {
             unfinished += ioapic.pins.iter().filter(|pin| pin.remote_irr).count();
             pauses += 1;
             // The guest that was stopped still gets the reports.
-            assert_eq!(guest.vm.interrupts().state(), before, "after {moved} moves");
+            let now = guest.stopped.as_ref().unwrap().state();
+            assert_eq!(now, before, "after {moved} moves");
             // The EOIs without a report are rare, and a new VM takes long.
             let is_right_moment = if setup.halts {
                 halted
@@ -1296,11 +1361,11 @@ fn move_endless_interrupts(setup: Endless, moves: u32) {
                 accepted > 0 || random(&mut state).is_multiple_of(16)
             };
             if is_right_moment {
-                let new = guest.moved(vcpus, &ioapic);
+                let new = guest.moved(vcpus, &ioapic).unwrap();
                 std::mem::replace(&mut guest, new).end();
                 break;
             }
-            guest.threads.resume(TIMEOUT).unwrap();
+            guest.resume();
         }
     }
     guest.wait_for_interrupts();
@@ -1340,9 +1405,9 @@ fn level_interrupts_continue_in_a_new_vm_long() {
     });
 }
 
-/// The correction is needed, and it makes the difference.
+/// Without the correction, the input would wait forever, so the restore fails.
 #[test]
-fn an_unreported_eoi_would_stop_the_interrupt() {
+fn an_unreported_eoi_must_be_corrected_before_a_restore() {
     let mut guest = EndlessVm::new(ENDLESS[0]);
     let mut state = 1;
     let mut pauses = 0;
@@ -1357,19 +1422,73 @@ fn an_unreported_eoi_would_stop_the_interrupt() {
         if accept_eois(&mut ioapic, &vcpus) > 0 {
             break (vcpus, before, ioapic);
         }
-        guest.threads.resume(TIMEOUT).unwrap();
+        guest.resume();
     };
-    let wrong = guest.moved(vcpus.clone(), &before);
-    std::thread::sleep(WATCH);
-    assert_eq!(wrong.devices.counts(), [0; 3]);
-    wrong.end();
-    let mut right = guest.moved(vcpus, &corrected);
+    let wrong = guest.moved(vcpus.clone(), &before).err();
+    assert_eq!(wrong, Some(IoapicStateError::NoInterrupt(PIN.into())));
+    let mut right = guest.moved(vcpus, &corrected).unwrap();
     right.wait_for_interrupts();
     right.end();
     // The old VM can still continue.
-    guest.threads.resume(TIMEOUT).unwrap();
+    guest.resume();
     guest.wait_for_interrupts();
     guest.end();
+}
+
+/// An input that is active for too long gets no interrupt for a while. If the VM is stopped
+/// at that time, the end of the wait must not change anything.
+fn stop_during_delays(count: u32) {
+    /// Interrupts after which there is a delay.
+    const LIMIT: u32 = 10_000;
+    /// Longer than the delay.
+    const LONG: Duration = Duration::from_millis(30);
+    let mut guest = EndlessVm::new(ENDLESS[0]);
+    let mut found = 0;
+    let start = Instant::now();
+    while found < count {
+        // On a busy host, the delay is often over before this thread sees it.
+        assert!(start.elapsed() < 20 * TIMEOUT, "found {found} delays");
+        guest.wait_for_interrupts();
+        let begin = Instant::now();
+        while !guest.devices.counts()[0].is_multiple_of(LIMIT) && begin.elapsed() < TIMEOUT {
+            std::hint::spin_loop();
+        }
+        // The handler has begun, but its EOI may not have come yet.
+        std::thread::sleep(Duration::from_micros(100));
+        let before = guest.pause();
+        if before.1.pins[usize::from(PIN)].remote_irr {
+            guest.resume();
+            continue;
+        }
+        found += 1;
+        std::thread::sleep(LONG);
+        let stopped = guest.stopped.as_ref().unwrap();
+        let paused = guest.threads.pause(TIMEOUT).unwrap();
+        let after = paused.on_each(Vcpu::state).unwrap();
+        let after: Vec<_> = after.into_iter().map(Result::unwrap).collect();
+        assert_eq!(stopped.state(), before.1);
+        assert!(after[0].lapic == before.0[0].lapic, "the LAPIC has changed");
+        // The interrupts go on, in the same VM or in a new one.
+        if found.is_multiple_of(2) {
+            let new = guest.moved(before.0, &before.1).unwrap();
+            std::mem::replace(&mut guest, new).end();
+        } else {
+            guest.resume();
+        }
+        guest.wait_for_interrupts();
+    }
+    guest.end();
+}
+
+#[test]
+fn a_delayed_interrupt_is_not_sent_while_the_vm_is_stopped() {
+    stop_during_delays(20);
+}
+
+#[test]
+#[ignore = "takes about a minute"]
+fn a_delayed_interrupt_is_not_sent_while_the_vm_is_stopped_long() {
+    stop_during_delays(100);
 }
 
 const MSIX_BAR: u64 = 0xfed4_0000;

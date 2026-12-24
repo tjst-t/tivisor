@@ -124,6 +124,21 @@ pub struct PinState {
     pub route: Option<Msi>,
 }
 
+impl PinState {
+    /// Whether one of the LAPICs has the last message, as a level-triggered interrupt that is
+    /// not finished.
+    fn is_in_a_lapic<'a>(&self, lapics: impl IntoIterator<Item = &'a LapicState>) -> bool {
+        // Not the vector of the entry, which the guest may have changed since.
+        let Some(vector) = self.route.map(Msi::vector) else {
+            return false;
+        };
+        lapics.into_iter().any(|lapic| {
+            (lapic.is_requested(vector) || lapic.is_in_service(vector))
+                && lapic.is_level_triggered(vector)
+        })
+    }
+}
+
 /// The state of the IOAPIC, for saving and restoring a VM (S-L1, S-L2).
 ///
 /// Before it can be restored in another VM, [`Self::accept_unreported_eois`] has to correct it.
@@ -153,6 +168,8 @@ pub enum IoapicStateError {
     Route(usize),
     /// Remote IRR is set, but the entry or the route is not level-triggered.
     RemoteIrr(usize),
+    /// Remote IRR is set, but no LAPIC has the interrupt. The input would wait forever.
+    NoInterrupt(usize),
     /// KVM refused the routes.
     Kvm(kvm_ioctls::Error),
 }
@@ -166,6 +183,10 @@ impl fmt::Display for IoapicStateError {
             Self::RemoteIrr(pin) => write!(
                 f,
                 "IOAPIC input {pin} waits for an EOI, but is not level-triggered"
+            ),
+            Self::NoInterrupt(pin) => write!(
+                f,
+                "IOAPIC input {pin} waits for an EOI, but no LAPIC has its interrupt"
             ),
             Self::Kvm(source) => write!(f, "cannot set the interrupt routes: {source}"),
         }
@@ -200,19 +221,22 @@ impl IoapicState {
         let lapics = lapics.into_iter();
         let mut corrected = 0;
         for pin in &mut self.pins {
-            // Not the vector of the entry, which the guest may have changed since.
-            let is_unfinished = pin.route.map(Msi::vector).is_some_and(|vector| {
-                lapics.clone().any(|lapic| {
-                    (lapic.is_requested(vector) || lapic.is_in_service(vector))
-                        && lapic.is_level_triggered(vector)
-                })
-            });
-            if pin.remote_irr && !is_unfinished {
+            if pin.remote_irr && !pin.is_in_a_lapic(lapics.clone()) {
                 pin.remote_irr = false;
                 corrected += 1;
             }
         }
         corrected
+    }
+
+    /// Fails if an input waits for an EOI that will not come. A saved state that was
+    /// corrected never does.
+    pub(crate) fn check_eois(&self, lapics: &[LapicState]) -> Result<(), IoapicStateError> {
+        let waits_forever = |pin: &PinState| pin.remote_irr && !pin.is_in_a_lapic(lapics);
+        match self.pins.iter().position(waits_forever) {
+            Some(pin) => Err(IoapicStateError::NoInterrupt(pin)),
+            None => Ok(()),
+        }
     }
 
     /// Fails if no guest can bring the IOAPIC into this state.

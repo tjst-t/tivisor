@@ -404,6 +404,15 @@ pub struct RestoredVcpus {
     /// MSRs that KVM has here and the states lack: ID of the vCPU, number of the MSR. They
     /// have their initial values.
     pub missing_msrs: Vec<(u32, u32)>,
+    /// What the LAPICs were given. It is private, so that only [`TimedVcpus::finish`] can
+    /// create this value, which proves that the LAPICs are complete.
+    lapics: Vec<LapicState>,
+}
+
+impl RestoredVcpus {
+    pub(crate) fn lapics(&self) -> &[LapicState] {
+        &self.lapics
+    }
 }
 
 impl PreparedVcpus {
@@ -453,6 +462,7 @@ impl TimedVcpus {
             vcpus: Vec::with_capacity(self.vcpus.len()),
             timer_interrupts_added: Vec::new(),
             missing_msrs: Vec::new(),
+            lapics: Vec::with_capacity(self.vcpus.len()),
         };
         for prepared in self.vcpus {
             let PreparedVcpu {
@@ -471,6 +481,7 @@ impl TimedVcpus {
                 restored.timer_interrupts_added.push(id);
             }
             restored.vcpus.push(vcpu);
+            restored.lapics.push(state.lapic);
         }
         Ok(restored)
     }
