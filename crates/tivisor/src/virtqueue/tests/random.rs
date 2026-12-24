@@ -358,7 +358,7 @@ impl Model {
         let used = self.u16(self.ring.used + 2);
         let distance = i32::from(used.wrapping_sub(self.next_used) as i16).unsigned_abs();
         let ring = Ring::new(memory, self.max_size, &self.ring).unwrap();
-        let queue = Queue::restore(ring, options(self.event_index), &self.state());
+        let queue = restore_and_use(ring, options(self.event_index), &self.state());
         if distance > self.ring.size.into() {
             assert!(queue.is_err());
             return None;

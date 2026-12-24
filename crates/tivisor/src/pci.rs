@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -230,6 +230,8 @@ pub struct PciRoot {
     /// How many of [`Decoding::bus_master_stops`] are complete for each slot: their I/O has
     /// finished.
     finished_stops: [AtomicU64; SLOTS],
+    /// Whether somebody has stopped the devices. They would continue too early if several could.
+    stopped: AtomicBool,
 }
 
 impl Default for PciRoot {
@@ -249,6 +251,7 @@ impl PciRoot {
             host_bridge,
             slots,
             finished_stops: [const { AtomicU64::new(0) }; SLOTS],
+            stopped: AtomicBool::new(false),
         }
     }
 
@@ -315,6 +318,17 @@ impl PciRoot {
     pub(crate) fn functions(&self) -> impl Iterator<Item = (u8, &Arc<dyn PciFunction>)> {
         let slots = (0..).zip(&self.slots);
         slots.filter_map(|(slot, function)| Some((slot, function.as_ref()?)))
+    }
+
+    /// Notes that the caller stops all devices. Returns false if somebody else has done that and
+    /// has not called [`Self::end_stop`] yet.
+    pub(crate) fn begin_stop(&self) -> bool {
+        !self.stopped.swap(true, Ordering::Acquire)
+    }
+
+    /// Notes that all devices continue.
+    pub(crate) fn end_stop(&self) {
+        self.stopped.store(false, Ordering::Release);
     }
 
     /// Whether MMCONFIG responds at [`PCI_CONFIG`].

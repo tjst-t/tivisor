@@ -10,10 +10,19 @@ use std::time::Instant;
 
 use super::Signal;
 use crate::pci::IoCompletion;
-use crate::virtqueue::{Completion, Request, Written};
+use crate::virtqueue::{Completion, Request, Unprocessed, Written};
 
 /// Keeps the VM alive.
 pub(super) type KeepVm = Arc<dyn Any + Send + Sync>;
+
+/// What became of a request after its I/O.
+#[derive(Debug)]
+pub(super) enum EndedIo {
+    /// The guest gets the request back.
+    Finished(Completion),
+    /// The queue gets it back, and takes it again.
+    PutBack(Unprocessed),
+}
 
 #[derive(Default)]
 struct State {
@@ -21,7 +30,7 @@ struct State {
     in_flight: BTreeMap<u64, Instant>,
     next_id: u64,
     /// Requests whose I/O has ended, for the device thread.
-    ended: Vec<Completion>,
+    ended: Vec<EndedIo>,
     /// To complete when nothing is in flight.
     waiting: Vec<IoCompletion>,
     /// `None` after the end of the VM. Then the device does nothing any more, and whoever
@@ -102,7 +111,7 @@ impl IoTracker {
     }
 
     /// The requests whose I/O has ended since the last call.
-    pub(super) fn take_ended(&self) -> Vec<Completion> {
+    pub(super) fn take_ended(&self) -> Vec<EndedIo> {
         mem::take(&mut self.lock().ended)
     }
 
@@ -144,11 +153,11 @@ struct Parts {
 ///
 /// It must stay with whoever learns that the I/O has ended, and not with the backend, which
 /// the end of the VM drops.
-#[must_use = "a reset waits until `finish` is called"]
+#[must_use = "a reset waits until `finish` or `put_back` is called"]
 pub(crate) struct IoInFlight {
     tracker: IoTracker,
     id: u64,
-    /// Always there, except while `finish` runs.
+    /// Always there, except at the end.
     parts: Option<Parts>,
 }
 
@@ -157,13 +166,14 @@ impl IoInFlight {
     ///
     /// Everything that the guest gets apart from the length has to be written here, on
     /// the thread that learns the result: data from a buffer of the VMM, and a status byte.
-    /// Until `finish`, the I/O counts as in flight, so nobody uses the RAM for something else.
+    /// Until [`Self::finish`] or [`Self::put_back`], the I/O counts as in flight, so nobody uses
+    /// the RAM for something else.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "used by the first device with slow I/O")
     )]
     pub(crate) fn parts(&mut self) -> (&mut Request, &OwnedFd) {
-        let parts = self.parts.as_mut().expect("only `finish` takes them");
+        let parts = self.parts.as_mut().expect("only the end takes them");
         (&mut parts.request, &parts.file)
     }
 
@@ -177,7 +187,31 @@ impl IoInFlight {
         not(test),
         expect(dead_code, reason = "used by the first device with slow I/O")
     )]
-    pub(crate) fn finish(mut self, written: Written<'_>, used_len: u32) {
+    pub(crate) fn finish(self, written: Written<'_>, used_len: u32) {
+        self.end(|request| EndedIo::Finished(request.finish(written, used_len)));
+    }
+
+    /// Ends the I/O without a result for the guest, for example because it failed and the
+    /// operator has to do something first (S-J5). As with [`Self::finish`], the kernel no longer
+    /// uses the buffers or the file. If it is not known what the kernel has written, `written`
+    /// has to say so.
+    ///
+    /// The request goes back to its queue. There it is part of the state of the device, so the
+    /// device can stop, continue and be reset. The queue returns it again before all newer ones
+    /// and checks it from the start. **The backend must therefore take nothing until the
+    /// operator lets the device continue.** It has to know that before this is called, because
+    /// the device thread can process the queue at once. The new attempt repeats the whole
+    /// request, also if a part of it was done before.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the first device with slow I/O")
+    )]
+    pub(crate) fn put_back(self, written: Written<'_>) {
+        self.end(|request| EndedIo::PutBack(request.give_up(written)));
+    }
+
+    /// `end` records the changed pages.
+    fn end(mut self, end: impl FnOnce(Request) -> EndedIo) {
         let Some(parts) = self.parts.take() else {
             return;
         };
@@ -189,10 +223,9 @@ impl IoInFlight {
         // First, because whoever waits for the end of the VM looks only for the RAM and the VM
         // (D-37).
         drop(file);
-        // This records the changed pages.
-        let completion = request.finish(written, used_len);
+        let ended = end(request);
         // After the end of the VM nobody takes it, but it keeps nothing.
-        self.tracker.lock().ended.push(completion);
+        self.tracker.lock().ended.push(ended);
     }
 }
 
@@ -214,8 +247,8 @@ impl Drop for Ended<'_> {
 
 impl Drop for IoInFlight {
     fn drop(&mut self) {
-        // Without `finish`, nobody knows whether the kernel still uses the RAM and the file.
-        // They stay forever, and the reset that waits for the I/O never ends.
+        // Without `finish` or `put_back`, nobody knows whether the kernel still uses the RAM and
+        // the file. They stay forever, and the reset that waits for the I/O never ends.
         if let Some(parts) = self.parts.take() {
             mem::forget(parts);
         }

@@ -36,6 +36,10 @@
 //! 3. The device thread returns the request to the guest. If the guest does not allow access
 //!    to RAM, that happens later. It can also happen after the VM was restored, from nothing
 //!    but the number of the request and its length.
+//!
+//! If the request has to be tried again later, the thread for I/O calls
+//! [`in_flight::IoInFlight::put_back`] instead, and the device thread returns the request to
+//! its queue.
 
 mod in_flight;
 mod pci;
@@ -50,10 +54,9 @@ use std::io;
 use std::sync::Arc;
 
 use crate::pci::SlowOperations;
-use crate::virtqueue::{
-    Batch, CompleteError, Completion, DataBudget, Queue, Request, Taken, Violation,
-};
+use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, Violation};
 
+use in_flight::EndedIo;
 pub(crate) use in_flight::IoTracker;
 pub use pci::VirtioPci;
 pub use thread::DeviceThread;
@@ -168,8 +171,9 @@ pub(crate) trait Backend: Send {
     /// The limits for a queue that is about to start.
     fn queue_limits(&self, index: usize) -> QueueLimits;
 
-    /// Prepares for the features that the driver chose. This runs on the control thread and
-    /// must not wait for I/O. An error stops the device.
+    /// Prepares for the features that the driver chose. This runs on the control thread, or on
+    /// the thread that lets the devices continue if the driver started the device while they
+    /// were stopped. It must not wait for I/O. An error stops the device.
     fn start(&mut self, features: u64, operations: &mut SlowOperations) -> io::Result<()> {
         let _ = (features, operations);
         Ok(())
@@ -188,8 +192,8 @@ pub(crate) trait Backend: Send {
     /// Requests that wait for a limit of the rate begin now, and what exceeds the limit is
     /// subtracted later. Requests that wait for something that may never come, such as a
     /// frame, go back with [`Queue::put_back`]. If `may_begin` is false, the guest does not
-    /// allow I/O now, and all of them go back. What is done with a request at once is returned
-    /// as in `process`.
+    /// allow I/O now, or a vCPU waits for the end of it, and all of them go back. What is done
+    /// with a request at once is returned as in `process`, also without access to RAM.
     ///
     /// The device has stopped when the I/O has ended. [`Self::process`] is called again when it
     /// continues, also if it was not stopped until then.
@@ -233,10 +237,17 @@ impl Queues {
     }
 
     /// Passes a request, whose I/O has ended, to its queue.
-    fn end_later(&mut self, completion: Completion) -> Result<(), CompleteError> {
-        let queue = self.running().find(|queue| queue.has_taken(&completion));
+    fn end_io(&mut self, ended: EndedIo) -> Result<(), CompleteError> {
+        let origin = match &ended {
+            EndedIo::Finished(completion) => completion.origin(),
+            EndedIo::PutBack(request) => request.origin(),
+        };
+        let queue = self.running().find(|queue| queue.has_taken(origin));
         let queue = queue.ok_or(CompleteError::UnknownRequest)?;
-        queue.end_later(completion)
+        match ended {
+            EndedIo::Finished(completion) => queue.end_later(completion),
+            EndedIo::PutBack(request) => queue.put_back_later(request),
+        }
     }
 
     fn next_turn(&mut self) {

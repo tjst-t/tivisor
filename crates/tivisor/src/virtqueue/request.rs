@@ -149,6 +149,28 @@ impl Request {
     /// `used_len` is the length for the guest: bytes written without a gap from the
     /// start of the writable part, or fewer. It is limited to the length of the part.
     pub(crate) fn finish(mut self, written: Written<'_>, used_len: u32) -> Completion {
+        self.record(written);
+        let writable = self.writable.len();
+        debug_assert!(u64::from(used_len) <= writable);
+        Completion {
+            origin: self.origin,
+            used_len: u32::try_from(writable).map_or(used_len, |len| used_len.min(len)),
+        }
+        // `drop` records the rest.
+    }
+
+    /// Ends the request like [`Request::finish`], but without a result for the guest. The queue
+    /// takes it again later, from the start.
+    pub(crate) fn give_up(mut self, written: Written<'_>) -> Unprocessed {
+        self.record(written);
+        Unprocessed {
+            origin: self.origin,
+        }
+        // `drop` records the rest.
+    }
+
+    /// Records exactly what the kernel wrote, if that is known.
+    fn record(&mut self, written: Written<'_>) {
         if let Written::Ranges(ranges) = written {
             self.given = 0..0;
             for range in ranges {
@@ -157,13 +179,6 @@ impl Request {
                     .record_kernel_write(&self.writable, range.start, len);
             }
         }
-        let writable = self.writable.len();
-        debug_assert!(u64::from(used_len) <= writable);
-        Completion {
-            origin: self.origin,
-            used_len: u32::try_from(writable).map_or(used_len, |len| used_len.min(len)),
-        }
-        // `drop` records the rest.
     }
 }
 
@@ -181,6 +196,26 @@ impl Drop for Request {
 pub(crate) struct Completion {
     pub(super) origin: Origin,
     pub(super) used_len: u32,
+}
+
+/// A request without a result on its way to [`super::Queue::put_back_later`]. It has no access
+/// to RAM.
+#[derive(Debug)]
+#[must_use = "the guest waits for the request"]
+pub(crate) struct Unprocessed {
+    pub(super) origin: Origin,
+}
+
+impl Completion {
+    pub(crate) fn origin(&self) -> Origin {
+        self.origin
+    }
+}
+
+impl Unprocessed {
+    pub(crate) fn origin(&self) -> Origin {
+        self.origin
+    }
 }
 
 /// Host addresses of a part of a request, for system calls.

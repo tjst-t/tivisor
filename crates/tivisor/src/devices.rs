@@ -11,6 +11,8 @@ use crate::pci::{PciFunction, PciRoot};
 
 /// The devices of a VM that can work while its vCPUs are paused.
 ///
+/// Several of these can exist for a VM, but only one at a time can stop its devices.
+///
 /// This does not keep the VM alive. Each VM has other devices, also after a reset
 /// ([`Control::devices`](crate::control::Control::devices)).
 pub struct Devices(Option<Weak<PciRoot>>);
@@ -24,11 +26,15 @@ pub struct Unfinished {
     pub since: Option<Instant>,
 }
 
-/// Why the devices did not stop. Those that still exist work again.
+/// Why the devices did not stop. Unless somebody else has stopped them, those that still exist
+/// work again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotStopped {
     /// The I/O of these devices took too long.
     Unfinished(Vec<Unfinished>),
+    /// The devices are stopped already, or somebody else waits for that. This attempt has
+    /// changed nothing.
+    InUse,
     /// The VM has ended.
     Ended,
 }
@@ -47,6 +53,7 @@ impl fmt::Display for NotStopped {
                 }
                 Ok(())
             }
+            Self::InUse => write!(f, "the devices are already being stopped"),
             Self::Ended => write!(f, "the VM has ended"),
         }
     }
@@ -76,6 +83,9 @@ impl Devices {
     pub fn stop(&mut self, timeout: Duration) -> Result<StoppedDevices<'_>, NotStopped> {
         // A time that is too far away for the clock means no limit.
         let deadline = Instant::now().checked_add(timeout);
+        if self.root()?.is_some_and(|root| !root.begin_stop()) {
+            return Err(NotStopped::InUse);
+        }
         // From here on, all devices continue unless this function returns this value.
         let stopped = StoppedDevices(self);
         let (sender, results) = mpsc::channel();
@@ -115,14 +125,18 @@ impl Devices {
         Ok(stopped)
     }
 
+    /// `None` if the VM has no devices. Fails if the VM has ended.
+    fn root(&self) -> Result<Option<Arc<PciRoot>>, NotStopped> {
+        let root = self.0.as_ref().map(Weak::upgrade);
+        root.map(|root| root.ok_or(NotStopped::Ended)).transpose()
+    }
+
     /// Fails if the VM has ended.
     fn for_each(&self, mut f: impl FnMut(u8, &dyn PciFunction)) -> Result<(), NotStopped> {
-        let Some(root) = &self.0 else {
-            return Ok(());
-        };
-        let root = root.upgrade().ok_or(NotStopped::Ended)?;
-        root.functions()
-            .for_each(|(slot, function)| f(slot, &**function));
+        if let Some(root) = self.root()? {
+            root.functions()
+                .for_each(|(slot, function)| f(slot, &**function));
+        }
         Ok(())
     }
 }
@@ -140,5 +154,9 @@ impl Drop for StoppedDevices<'_> {
         let _ = self
             .0
             .for_each(|_, function| function.resume(&mut operations));
+        // Last, so that these devices do not continue after somebody else has stopped them.
+        if let Ok(Some(root)) = self.0.root() {
+            root.end_stop();
+        }
     }
 }

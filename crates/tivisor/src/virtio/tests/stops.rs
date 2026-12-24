@@ -4,8 +4,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{Receiver, channel};
 
+use super::requests::LoneDisk;
 use super::*;
 use crate::devices::{NotStopped, StoppedDevices, Unfinished};
+use crate::host_work::{StopCompletion, StopResult};
+use crate::pci::PciFunction;
 use crate::virtqueue::{Position, QueueOptions, QueueState, Random, Ring, RingAddresses};
 
 const RUNNING: u8 = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
@@ -137,6 +140,9 @@ fn stops_lose_and_repeat_no_request() {
             let stopped = devices.stop(TIMEOUT).unwrap();
             assert_eq!(state.in_flight(), 0);
             assert!(state.waiting.lock().unwrap().is_empty());
+            // The queues have returned everything that has ended (S-Q9).
+            let states = machine.functions[0].queue_states();
+            assert_eq!(states[0].as_ref().unwrap().ended, []);
             let ram = (round % 16 == 0).then(|| snapshot(&machine));
             // The guest hears of every result.
             guest.collect();
@@ -572,4 +578,324 @@ fn a_bug_during_the_stop_is_a_failure_of_the_device() {
         let mut other = machine.device(SLOT + 1).start();
         machine.device(SLOT + 1).read_random(&mut other);
     }
+}
+
+/// There is one guest, so only one can save it at a time.
+#[test]
+fn only_one_caller_can_stop_the_devices() {
+    let (machine, state, mut devices) = two_devices();
+    let mut others = machine.others.lock().unwrap();
+    let mut guest = Guest::new(machine.first());
+    for round in 0..2 {
+        guest.offer(1);
+        wait_until("the request", || state.in_flight() == 1);
+        std::thread::scope(|scope| {
+            let stops = state.stops.load(Ordering::SeqCst);
+            let first = scope.spawn(|| devices.stop(TIMEOUT));
+            wait_until("the stop", || state.stops.load(Ordering::SeqCst) != stops);
+            assert_eq!(others.stop(TIMEOUT).err(), Some(NotStopped::InUse));
+            state.finish_one();
+            let stopped = first.join().unwrap().unwrap();
+            assert_eq!(others.stop(TIMEOUT).err(), Some(NotStopped::InUse));
+            // The first stop is still valid.
+            guest.offer(1);
+            assert_quiet(&machine);
+            assert_eq!(state.in_flight(), 0);
+            drop(stopped);
+        });
+        // The devices continue, also if the last stop did not succeed.
+        guest.finish(&state);
+        guest.offer(1);
+        wait_until("the request", || state.in_flight() == 1);
+        if round == 0 {
+            assert_eq!(unfinished(devices.stop(SHORT)).len(), 1);
+        }
+        guest.finish(&state);
+        drop(others.stop(TIMEOUT).unwrap());
+    }
+}
+
+/// When the stop returns, the guest has everything that ended until then (S-Q9). Whatever the
+/// device still had in its lists would have to be saved.
+#[test]
+fn results_are_in_the_queue_when_the_stop_returns() {
+    let (machine, state, devices) = two_devices();
+    let mut guest = Guest::new(machine.first());
+    guest.offer(3);
+    wait_until("the requests", || state.in_flight() == 3);
+    std::thread::scope(|scope| {
+        let (sender, result) = channel();
+        let stops = state.stops.load(Ordering::SeqCst);
+        let (machine, state) = (&machine, &state);
+        scope.spawn(move || {
+            let mut devices = devices;
+            let stopped = devices.stop(TIMEOUT).unwrap();
+            let states = machine.functions[0].queue_states();
+            sender.send((states, machine.first().messages())).unwrap();
+            drop(stopped);
+        });
+        wait_until("the stop", || state.stops.load(Ordering::SeqCst) != stops);
+        (0..3).for_each(|_| state.finish_one());
+        let (states, messages) = result.recv_timeout(TIMEOUT).unwrap();
+        let position = Position {
+            next_available: 3,
+            next_used: 3,
+        };
+        let expected = QueueState {
+            position,
+            ..QueueState::default()
+        };
+        assert_eq!(states, [Some(expected), None]);
+        assert!(messages.iter().all(|&data| data == 0x41));
+        assert!(!messages.is_empty());
+    });
+    guest.finish(&state);
+}
+
+/// Requests whose I/O failed stay in the queue until the host works again (S-J5). In the
+/// meantime the device can stop and continue, or be reset.
+#[test]
+fn failed_requests_stay_during_stops_and_resets() {
+    for (reset, bus_master) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (machine, state, mut devices) = two_devices();
+        let device = machine.first();
+        let mut guest = Guest::new(device);
+        guest.offer(4);
+        wait_until("the requests", || state.in_flight() == 4);
+        if bus_master {
+            state.fail_one();
+            state.finish_one();
+            // These two end while the device stops.
+            std::thread::scope(|scope| {
+                let result = {
+                    let (sender, result) = channel();
+                    let stops = state.stops.load(Ordering::SeqCst);
+                    let devices = &mut devices;
+                    scope.spawn(move || sender.send(devices.stop(TIMEOUT).err()));
+                    wait_until("the stop", || state.stops.load(Ordering::SeqCst) != stops);
+                    result
+                };
+                state.fail_one();
+                state.finish_one();
+                assert_eq!(result.recv_timeout(TIMEOUT), Ok(None));
+            });
+        } else {
+            std::thread::scope(|scope| {
+                let write = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
+                device.wait_for_stop_during_io();
+                machine.memory.start_recording();
+                let _ = machine.memory.take_changed_pages();
+                for _ in 0..2 {
+                    state.fail_one();
+                    state.finish_one();
+                }
+                write.join().unwrap();
+            });
+            let changed = machine.memory.take_changed_pages();
+            let pages: Vec<_> = changed.iter().flat_map(|c| c.addresses()).collect();
+            assert_eq!(pages, [guest.queue.buffer(0)], "only the buffers");
+        }
+        for _ in 0..2 {
+            let stopped = devices.stop(TIMEOUT).unwrap();
+            let states = machine.functions[0].queue_states();
+            let ended = if bus_master {
+                vec![]
+            } else {
+                vec![(1, 4), (3, 4)]
+            };
+            let expected = QueueState {
+                position: Position {
+                    // The last request is not one of those that failed.
+                    next_available: 4,
+                    next_used: if bus_master { 2 } else { 0 },
+                },
+                put_back: vec![0, 2],
+                ended,
+            };
+            assert_eq!(states, [Some(expected), None]);
+            drop(stopped);
+        }
+        assert_eq!(state.progress(), (4, 4), "tried again too early");
+        if reset {
+            device.reset();
+            state.held.store(false, Ordering::SeqCst);
+            state.begun.store(0, Ordering::SeqCst);
+            guest = Guest::new(device);
+            guest.offer(1);
+            guest.finish(&state);
+            continue;
+        }
+        device.enable_pci();
+        // Neither the guest nor another failure makes the device try again.
+        for attempt in 0..3 {
+            let turns = state.turns.load(Ordering::SeqCst);
+            device.notify(0);
+            wait_until("a turn", || state.turns.load(Ordering::SeqCst) > turns);
+            assert_eq!(state.progress().0, 4 + 2 * attempt, "tried again too early");
+            // The operator lets the device continue.
+            state.held.store(false, Ordering::SeqCst);
+            device.notify(0);
+            wait_until("the next attempts", || state.in_flight() == 2);
+            if attempt < 2 {
+                (0..2).for_each(|_| state.fail_one());
+            }
+        }
+        (0..2).for_each(|_| state.finish_one());
+        // Each request ends once for the guest, with the result of its last attempt.
+        let ends: Vec<_> = (0..4).map(|_| guest.queue.wait_for_used()).collect();
+        assert_eq!(ends, [(1, 4), (3, 4), (0, 4), (2, 4)]);
+        assert_eq!(&guest.queue.read_buffer::<4>(0), b"done");
+        assert!(devices.stop(TIMEOUT).is_ok());
+        assert_eq!(guest.queue.used_index(), 4);
+    }
+}
+
+/// The VM ends while a request has failed. Nothing keeps the RAM.
+#[test]
+fn failed_requests_keep_nothing_of_the_vm() {
+    for end_first in [false, true] {
+        let (machine, state, _) = two_devices();
+        let mut guest = Guest::new(machine.first());
+        guest.offer(2);
+        wait_until("the requests", || state.in_flight() == 2);
+        state.fail_one();
+        if !end_first {
+            state.fail_one();
+        }
+        drop(guest);
+        let (_, memory) = machine.end();
+        if end_first {
+            state.fail_one();
+        }
+        assert_eq!(Arc::strong_count(&memory), 1);
+    }
+}
+
+/// Requests that have ended reach the guest before older ones begin again.
+#[test]
+fn results_come_before_requests_that_were_put_back() {
+    let (machine, state, mut devices) = two_devices();
+    let device = machine.first();
+    let mut queue = device.start();
+    state.limited.store(true, Ordering::SeqCst);
+    queue.offer_buffer(0, 64);
+    device.notify(0);
+    wait_until("the first request", || {
+        state.waiting.lock().unwrap().len() == 1
+    });
+    // The first one waits. `process` must not begin it before the others are in flight.
+    let first = std::mem::take(&mut *state.waiting.lock().unwrap());
+    state.limited.store(false, Ordering::SeqCst);
+    (1..3).for_each(|head| queue.offer_buffer(head, 64));
+    device.notify(0);
+    wait_until("the other requests", || state.in_flight() == 2);
+    state.limited.store(true, Ordering::SeqCst);
+    *state.waiting.lock().unwrap() = first;
+    std::thread::scope(|scope| {
+        let write = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
+        device.wait_for_stop_during_io();
+        (0..2).for_each(|_| state.finish_one());
+        write.join().unwrap();
+    });
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    let states = machine.functions[0].queue_states();
+    let queue_state = states[0].as_ref().unwrap();
+    assert_eq!(queue_state.put_back, [0]);
+    assert_eq!(queue_state.ended, [(1, 4), (2, 4)]);
+    state.limited.store(false, Ordering::SeqCst);
+    // From now on, a request ends as soon as it is taken.
+    state.immediate.store(true, Ordering::SeqCst);
+    device.enable_pci();
+    drop(stopped);
+    let used = [(); 3].map(|()| queue.wait_for_used());
+    assert_eq!(used, [(1, 4), (2, 4), (0, 0)]);
+}
+
+/// While a vCPU waits for the end of the I/O, a stop begins no more of it. Another vCPU has
+/// allowed it again.
+#[test]
+fn a_stop_does_not_extend_a_wait_for_io() {
+    let mut disk = LoneDisk::with_request();
+    let state = Arc::clone(&disk.state);
+    state.limited.store(true, Ordering::SeqCst);
+    disk.add_request(1);
+    wait_until("the second request", || {
+        state.waiting.lock().unwrap().len() == 1
+    });
+    disk.stop();
+    disk.device.bus_master_enabled(&mut disk.work.operations);
+    let (sender, stopped) = channel();
+    disk.device.stop(StopCompletion::new(SLOT, sender));
+    assert_eq!(state.progress(), (1, 0), "a request began");
+    assert!(state.waiting.lock().unwrap().is_empty());
+    state.finish_one();
+    assert_eq!(
+        stopped.recv_timeout(TIMEOUT).unwrap().1,
+        StopResult::Stopped
+    );
+    assert!(disk.work.io[0].is_done());
+    let states = disk.device.queue_states();
+    let position = Position {
+        next_available: 1,
+        next_used: 1,
+    };
+    let expected = QueueState {
+        position,
+        ..QueueState::default()
+    };
+    assert_eq!(states, [Some(expected), None]);
+}
+
+/// The operator changes the device while it is saved. The driver sees that afterwards.
+#[test]
+fn changes_of_the_configuration_wait_for_the_end_of_a_stop() {
+    let (machine, _, mut devices) = two_devices();
+    let device = machine.first();
+    let _queue = device.start();
+    let config = || device.read_bytes::<4>(pci::CONFIG);
+    let generation = || device.read8(common::GENERATION);
+    let first = generation();
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    let change = |change: fn(&mut [u8])| machine.functions[0].change_config_for_test(change);
+    change(|config| config[0] = 7);
+    change(|config| config[2] += 7);
+    assert_eq!((config(), generation()), ([0, 1, 2, 3], first));
+    assert_eq!(device.read8(pci::ISR), 0);
+    assert_quiet(&machine);
+    drop(stopped);
+    assert_eq!(config(), [7, 1, 9, 3]);
+    assert_ne!(generation(), first);
+    assert_eq!(device.messages(), [0x40]);
+    assert_eq!(device.read8(pci::ISR), 0b10);
+    // Only once.
+    drop(devices.stop(TIMEOUT).unwrap());
+    assert_eq!(config(), [7, 1, 9, 3]);
+    assert_eq!(device.messages(), [0; 0]);
+}
+
+/// A device ends requests while it stops, but the guest does not allow access to RAM.
+#[test]
+fn requests_that_end_in_the_stop_wait_for_access_to_ram() {
+    let (machine, state, mut devices) = two_devices();
+    let device = machine.first();
+    let mut guest = Guest::new(device);
+    state.limited.store(true, Ordering::SeqCst);
+    guest.offer(2);
+    wait_until("the requests", || state.waiting.lock().unwrap().len() == 2);
+    device.config_write(COMMAND, MEMORY);
+    state.immediate.store(true, Ordering::SeqCst);
+    let ram = snapshot(&machine);
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    assert!(snapshot(&machine) == ram, "RAM changed");
+    assert_eq!(device.messages(), [0; 0]);
+    let states = machine.functions[0].queue_states();
+    assert_eq!(states[0].as_ref().unwrap().ended, [(0, 0), (1, 0)]);
+    drop(stopped);
+    assert_quiet(&machine);
+    device.enable_pci();
+    assert_eq!(
+        [(); 2].map(|()| guest.queue.wait_for_used()),
+        [(0, 0), (1, 0)]
+    );
+    wait_until("the interrupt", || !device.messages().is_empty());
 }

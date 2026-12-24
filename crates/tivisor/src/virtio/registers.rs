@@ -215,6 +215,11 @@ impl Registers {
         std::mem::take(&mut self.isr)
     }
 
+    /// The device configuration.
+    pub(super) fn config(&self) -> &[u8] {
+        &self.config
+    }
+
     /// Reads from the device configuration. The access is inside.
     pub(super) fn read_config(&self, offset: u64, data: &mut [u8]) {
         copy(&self.config, offset, data);

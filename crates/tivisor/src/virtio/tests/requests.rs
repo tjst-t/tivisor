@@ -721,7 +721,7 @@ pub(super) struct LoneDisk {
 }
 
 impl LoneDisk {
-    fn with_request() -> Self {
+    pub(super) fn with_request() -> Self {
         let disk = Self::started();
         disk.begin_request();
         disk

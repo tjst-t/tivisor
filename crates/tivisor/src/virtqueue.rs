@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering, fence};
 use crate::memory::{GuestMemory, Segments};
 pub(crate) use budget::DataBudget;
 use budget::Place;
-pub(crate) use request::{Completion, KernelBuffers, Request, Written};
+pub(crate) use request::{Completion, KernelBuffers, Request, Unprocessed, Written};
 
 /// Largest queue that a device can offer, and largest indirect table (S-Q6).
 pub(crate) const MAX_QUEUE_SIZE: u16 = 1024;
@@ -391,8 +391,19 @@ pub(crate) enum Taken {
     /// When the budget wakes the device, it processes the queue again. A device that
     /// does not want to do that calls [`Queue::stop`].
     DataLimit,
-    /// The queue is stopped. After the next start, the device processes it once.
+    /// The queue is stopped, or the guest does not allow access to RAM. When that is over, the
+    /// device processes the queue once.
     Stopped,
+}
+
+/// What the first access to the ring has to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstAccess {
+    Start,
+    /// The indexes in RAM must fit the saved position.
+    Restore,
+    /// It has happened.
+    Done,
 }
 
 /// A running split virtqueue, on the side of the device.
@@ -423,18 +434,25 @@ pub(crate) struct Queue {
     /// The last decision, which was made when the queue failed.
     owes_interrupt: bool,
     stopped: bool,
+    /// Whether the guest allows access to RAM (S-E7).
+    may_access: bool,
+    first_access: FirstAccess,
     violation: Option<Violation>,
 }
 
 impl Queue {
-    /// Starts a queue that the driver has just set up.
+    /// Starts a queue that the driver has just set up. Like [`Self::restore`], this does not
+    /// access RAM.
     pub(crate) fn start(ring: Ring, options: QueueOptions) -> Self {
         Self::at(ring, options, Position::default())
     }
 
-    /// Starts a queue where it was saved. The indexes in RAM must fit the position, but the
-    /// guest can change them. A violation therefore stops only the device, not the restore
+    /// Starts a queue where it was saved. A violation stops only the device, not the restore
     /// (S-Q9).
+    ///
+    /// The indexes in RAM must fit the position, but the guest can change them. They are
+    /// checked when the queue is used for the first time, because the guest may not allow
+    /// access to RAM before ([`Self::allow_access`]). The violation is reported then.
     ///
     /// Not used for a device that was saved after a violation (S-Q5).
     pub(crate) fn restore(
@@ -447,14 +465,9 @@ impl Queue {
             put_back,
             ended,
         } = state;
-        let distance = |a: u16, b: u16| a.wrapping_sub(b).min(b.wrapping_sub(a));
-        let used = ring.load(&ring.used, INDEX);
         let open = position.next_available.wrapping_sub(position.next_used);
         // Together with the lengths of the lists, this also limits what the loop does.
-        if open > ring.size
-            || put_back.len().saturating_add(ended.len()) != usize::from(open)
-            || distance(used, position.next_used) > ring.size
-        {
+        if open > ring.size || put_back.len().saturating_add(ended.len()) != usize::from(open) {
             return Err(Violation::Position(*position));
         }
         let mut in_use = vec![false; ring.size.into()];
@@ -475,14 +488,12 @@ impl Queue {
         // One number is missing, so that none of these can go back to the ring: other requests
         // may have come after them.
         queue.next_number = queue.put_back.len() as u64 + 1;
-        queue.update_available()?;
+        queue.first_access = FirstAccess::Restore;
         Ok(queue)
     }
 
     fn at(ring: Ring, options: QueueOptions, position: Position) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        // With EVENT_IDX the flags must be 0. Otherwise 0 turns notifications on.
-        ring.store_used(FLAGS, 0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             id,
@@ -499,8 +510,17 @@ impl Queue {
             undecided: 0,
             owes_interrupt: false,
             stopped: false,
+            may_access: true,
+            first_access: FirstAccess::Start,
             violation: None,
         }
+    }
+
+    /// Sets whether the guest allows access to RAM (S-E7). It does at first. While it does not,
+    /// the queue returns no requests, and [`Queue::complete`] only notes the results, for
+    /// [`Queue::complete_ended`].
+    pub(crate) fn allow_access(&mut self, allowed: bool) {
+        self.may_access = allowed;
     }
 
     /// Stops taking requests. Returns the number of requests that the device has.
@@ -544,6 +564,29 @@ impl Queue {
         self.violation.map_or(Ok(()), Err)
     }
 
+    /// Called before each use of the ring, except where another one has come before.
+    fn begin_access(&mut self) -> Result<(), Violation> {
+        self.check()?;
+        debug_assert!(self.may_access);
+        let first = std::mem::replace(&mut self.first_access, FirstAccess::Done);
+        if first == FirstAccess::Done {
+            return Ok(());
+        }
+        if first == FirstAccess::Restore {
+            let used = self.ring.load(&self.ring.used, INDEX);
+            let next = self.position.next_used;
+            if used.wrapping_sub(next).min(next.wrapping_sub(used)) > self.ring.size {
+                return Err(self.fail(Violation::Position(self.position)));
+            }
+        }
+        // With EVENT_IDX the flags must be 0. Otherwise 0 turns notifications on.
+        self.ring.store_used(FLAGS, 0);
+        if first == FirstAccess::Restore {
+            self.update_available()?;
+        }
+        Ok(())
+    }
+
     /// Reads the index of the available ring. Entries before it are read later
     /// (`Acquire` in [`GuestMemory::load_u16`]).
     fn update_available(&mut self) -> Result<(), Violation> {
@@ -559,9 +602,10 @@ impl Queue {
     /// Takes the next request.
     pub(crate) fn take(&mut self, batch: &mut Batch) -> Result<Taken, Violation> {
         self.check()?;
-        if self.stopped {
+        if self.stopped || !self.may_access {
             return Ok(Taken::Stopped);
         }
+        self.begin_access()?;
         let next = self.position.next_available;
         let again = self.put_back.front().copied();
         if again.is_none() && next == self.available {
@@ -624,19 +668,25 @@ impl Queue {
         })
     }
 
-    /// Undoes [`Queue::take`] for a request that the device has not begun to process, when the
-    /// queue stops. The queue takes it again before all newer ones. Several requests can be
-    /// put back in any order.
+    /// Undoes [`Queue::take`] for a request, for example because the queue stops before the
+    /// device has begun to process it. The queue takes it again before all newer ones. Several
+    /// requests can be put back in any order.
     ///
     /// This does not access RAM, so it is possible at any time.
     ///
     /// A device that waits for more buffers keeps the ones it has. If it put them
     /// back, [`Queue::resume_notifications`] would find them again at once.
     pub(crate) fn put_back(&mut self, request: Request) -> Result<(), CompleteError> {
-        let Origin { number, head, .. } = request.origin();
-        if !self.is_in_progress(request.origin()) {
+        self.put_back_later(request.give_up(Written::Unknown))
+    }
+
+    /// As [`Queue::put_back`], for a request that another thread has given up.
+    pub(crate) fn put_back_later(&mut self, request: Unprocessed) -> Result<(), CompleteError> {
+        let origin = request.origin;
+        if !self.is_in_progress(origin) {
             return Err(CompleteError::UnknownRequest);
         }
+        let Origin { number, head, .. } = origin;
         self.in_progress -= 1;
         let index = self.put_back.partition_point(|p| p.number < number);
         self.put_back.insert(index, PutBack { number, head });
@@ -657,9 +707,9 @@ impl Queue {
         origin.queue == self.id && self.in_use[usize::from(origin.head)]
     }
 
-    /// Whether a completion belongs to this queue.
-    pub(crate) fn has_taken(&self, completion: &Completion) -> bool {
-        completion.origin.queue == self.id
+    /// Whether a request came from this queue.
+    pub(crate) fn has_taken(&self, origin: Origin) -> bool {
+        origin.queue == self.id
     }
 
     /// Notes a request that has ended. The device may not access the ring now.
@@ -675,9 +725,14 @@ impl Queue {
     }
 
     /// Returns all requests to the guest that have ended in the meantime. Like after
-    /// [`Queue::complete`], the device then calls [`Queue::needs_interrupt`].
+    /// [`Queue::complete`], the device then calls [`Queue::needs_interrupt`]. Nothing happens
+    /// while the guest does not allow access to RAM.
     pub(crate) fn complete_ended(&mut self) -> Result<(), Violation> {
         self.check()?;
+        if self.ended.is_empty() || !self.may_access {
+            return Ok(());
+        }
+        self.begin_access()?;
         let mut used = self.position.next_used;
         for (head, len) in std::mem::take(&mut self.ended) {
             self.in_use[usize::from(head)] = false;
@@ -688,7 +743,8 @@ impl Queue {
     }
 
     /// Returns requests to the guest. The guest sees all of them at the same time,
-    /// which a frame in several receive buffers needs (S-N3).
+    /// which a frame in several receive buffers needs (S-N3). If the guest does not allow
+    /// access to RAM now, that happens later ([`Queue::allow_access`]).
     ///
     /// Then the device calls [`Queue::needs_interrupt`].
     pub(crate) fn complete(
@@ -704,6 +760,10 @@ impl Queue {
                 continue;
             }
             self.in_progress -= 1;
+            if !self.may_access {
+                self.ended.push((origin.head, completion.used_len));
+                continue;
+            }
             self.in_use[usize::from(origin.head)] = false;
             if self.violation.is_none() {
                 self.write_used(&mut used, origin.head, completion.used_len);
@@ -771,7 +831,11 @@ impl Queue {
     pub(crate) fn pause_notifications(&mut self) {
         // With EVENT_IDX the guest notifies only for the entry that was last asked
         // for, so there is nothing to do.
-        if !self.options.event_index && !self.stopped && self.violation.is_none() {
+        if self.options.event_index || self.stopped || !self.may_access {
+            return;
+        }
+        // The next call of `take` returns the error.
+        if self.begin_access().is_ok() {
             self.ring.store_used(FLAGS, NO_NOTIFY);
         }
     }
@@ -782,9 +846,10 @@ impl Queue {
     #[must_use = "a request that is already there causes no notification"]
     pub(crate) fn resume_notifications(&mut self) -> Result<bool, Violation> {
         self.check()?;
-        if self.stopped {
+        if self.stopped || !self.may_access {
             return Ok(false);
         }
+        self.begin_access()?;
         if self.options.event_index {
             self.ring
                 .store_available_event(self.position.next_available);
@@ -801,7 +866,7 @@ impl Queue {
 
 /// Where a request came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Origin {
+pub(crate) struct Origin {
     queue: u64,
     /// Counts the requests from the ring.
     number: u64,

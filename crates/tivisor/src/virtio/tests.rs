@@ -130,6 +130,8 @@ struct Machine {
     events: Mutex<mpsc::Receiver<Event>>,
     memory: Arc<GuestMemory>,
     logs: Vec<Arc<Log>>,
+    /// The same devices as `with_devices` returns, for another thread that stops them.
+    others: Mutex<Devices>,
 }
 
 /// Builds the backend of one device.
@@ -175,7 +177,9 @@ impl Machine {
             let _ = sender.send(event);
         });
         let devices = control.devices();
+        let others = Mutex::new(control.devices());
         let machine = Self {
+            others,
             bus: Some(bus),
             handle,
             functions,
@@ -549,6 +553,8 @@ struct DiskState {
     begun: AtomicUsize,
     /// Requests are kept in `waiting` instead of beginning.
     limited: AtomicBool,
+    /// No requests are taken, because one has failed.
+    held: AtomicBool,
     waiting: Mutex<Vec<(usize, Request)>>,
     /// What the requests use.
     file: Mutex<Weak<OwnedFd>>,
@@ -593,6 +599,18 @@ impl DiskState {
         let mut in_flight = self.in_flight.lock().unwrap();
         let (_, io) = in_flight.remove(0);
         finish(io);
+    }
+
+    /// The oldest I/O fails, and its request has to be tried again later.
+    fn fail_one(&self) {
+        let mut in_flight = self.in_flight.lock().unwrap();
+        let (_, mut io) = in_flight.remove(0);
+        // The kernel got the whole buffer.
+        let request = io.parts().0;
+        let len = request.writable_len();
+        assert!(request.kernel_writes(0, len, 1024).is_some());
+        self.held.store(true, Ordering::SeqCst);
+        io.put_back(Written::Unknown);
     }
 }
 
@@ -684,6 +702,9 @@ impl Backend for Disk {
         if !self.state.limited.load(Ordering::SeqCst) {
             self.begin_waiting();
         }
+        if self.state.held.load(Ordering::SeqCst) {
+            return Ok(Turn::Finished);
+        }
         let mut turn = Turn::Finished;
         for index in queues.order() {
             let Some(queue) = queues.get(index) else {
@@ -712,6 +733,12 @@ impl Backend for Disk {
         self.state.enter("stop");
         if may_begin {
             self.begin_waiting();
+        }
+        if self.state.immediate.load(Ordering::SeqCst) {
+            for (index, request) in self.state.waiting.lock().unwrap().drain(..) {
+                let queue = queues.get(index).expect("a request came from it");
+                queue.complete([request.finish(Written::Ranges(&[]), 0)])?;
+            }
         }
         for (index, request) in self.state.waiting.lock().unwrap().drain(..) {
             let queue = queues.get(index).expect("a request came from it");

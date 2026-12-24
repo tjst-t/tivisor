@@ -188,6 +188,17 @@ impl Driver {
     }
 }
 
+/// Restores a queue and does what its first use does.
+fn restore_and_use(
+    ring: Ring,
+    options: QueueOptions,
+    state: &QueueState,
+) -> Result<Queue, Violation> {
+    let mut queue = Queue::restore(ring, options, state)?;
+    queue.begin_access()?;
+    Ok(queue)
+}
+
 /// The state of a queue without any requests.
 fn at(position: Position) -> QueueState {
     QueueState {
@@ -1280,7 +1291,7 @@ fn indexes_are_checked_on_restore() {
             driver.set_available(saved.wrapping_add(available));
             let used = saved.wrapping_add(used);
             driver.memory.guest_store_u16(driver.ring.used + 2, used);
-            let result = Queue::restore(driver.ring_for(8), options(true), &at(position));
+            let result = restore_and_use(driver.ring_for(8), options(true), &at(position));
             assert_eq!(result.is_ok(), valid, "{saved} {available} {used}");
         }
     }
@@ -1292,6 +1303,173 @@ fn indexes_are_checked_on_restore() {
     driver.memory.guest_store_u16(driver.ring.used + 2, 0);
     let error = Queue::restore(driver.ring_for(8), options(true), &at(position)).unwrap_err();
     assert_eq!(error, Violation::Position(position));
+}
+
+/// The guest does not allow access to RAM when the queue is created, and uses the RAM for
+/// something else until then.
+#[test]
+fn a_new_queue_waits_for_access_to_ram() {
+    for restore in [false, true] {
+        for valid in [false, true] {
+            let mut driver = Driver::new(4);
+            let memory = Arc::clone(&driver.memory);
+            driver.descriptor(0, 0, 1, 0, 0);
+            memory.guest_store_u16(driver.ring.used, 0x5555);
+            memory.guest_store_u16(driver.ring.used + 2, 100);
+            memory.guest_store_u16(driver.ring.available + 2, 200);
+            memory.start_recording();
+            let mut queue = if restore {
+                let state = QueueState {
+                    position: Position {
+                        next_available: 1,
+                        next_used: 0,
+                    },
+                    put_back: vec![],
+                    ended: vec![(3, 7)],
+                };
+                Queue::restore(driver.ring_for(4), options(false), &state).unwrap()
+            } else {
+                driver.start(false)
+            };
+            queue.allow_access(false);
+            queue.pause_notifications();
+            assert!(matches!(take(&mut queue), Ok(Taken::Stopped)));
+            assert_eq!(queue.resume_notifications(), Ok(false));
+            assert_eq!(queue.complete_ended(), Ok(()));
+            assert!(!queue.needs_interrupt());
+            assert_eq!(changed(&memory), [], "accessed the ring");
+            assert_eq!(driver.used_flags(), 0x5555);
+
+            queue.allow_access(true);
+            if !valid {
+                let error = if restore {
+                    Violation::Position(queue.position)
+                } else {
+                    Violation::AvailableIndex {
+                        index: 200,
+                        next: 0,
+                    }
+                };
+                assert_eq!(take(&mut queue).unwrap_err(), error);
+                continue;
+            }
+            memory.guest_store_u16(driver.ring.used + 2, 0);
+            driver.set_available(u16::from(restore));
+            driver.offer(0);
+            assert_eq!(queue.complete_ended(), Ok(()));
+            assert_eq!(driver.used_index(), u16::from(restore));
+            request(&mut queue);
+            assert_eq!(driver.used_flags(), 0);
+        }
+    }
+}
+
+/// The queue is saved again, or reset, before the guest has allowed access to RAM. The checks
+/// that were postponed stay with the saved state, and end with the queue.
+#[test]
+fn a_queue_without_access_to_ram_can_be_saved_and_reset() {
+    let state = QueueState {
+        position: Position {
+            next_available: 2,
+            next_used: 0,
+        },
+        put_back: vec![2],
+        ended: vec![(3, 7)],
+    };
+    for (valid, reset) in [(true, false), (false, false), (false, true)] {
+        let mut driver = Driver::new(4);
+        let memory = Arc::clone(&driver.memory);
+        driver.descriptor(2, 0, 1, 0, 0);
+        memory.guest_store_u16(driver.ring.used, 0x5555);
+        let used = if valid { 0 } else { 100 };
+        memory.guest_store_u16(driver.ring.used + 2, used);
+        driver.set_available(2);
+        memory.start_recording();
+        let restore = || Queue::restore(driver.ring_for(4), options(false), &state).unwrap();
+        for _ in 0..3 {
+            let mut queue = restore();
+            queue.allow_access(false);
+            // It continues in the same VM and stops once more.
+            for _ in 0..2 {
+                assert!(matches!(take(&mut queue), Ok(Taken::Stopped)));
+                assert_eq!(queue.stop(), 0);
+                assert_eq!(queue.state().as_ref(), Some(&state));
+                queue.resume();
+            }
+        }
+        let mut queue = restore();
+        if reset {
+            queue.allow_access(false);
+            drop(queue);
+            assert_eq!(changed(&memory), [], "accessed the ring");
+            // The driver starts again with the same RAM.
+            memory.guest_store_u16(driver.ring.used + 2, 0);
+            driver.set_available(0);
+            let mut queue = driver.start(false);
+            assert!(matches!(take(&mut queue), Ok(Taken::Empty)));
+            assert_eq!((driver.used_flags(), driver.used_index()), (0, 0));
+            continue;
+        }
+        assert_eq!(changed(&memory), [], "accessed the ring");
+        if valid {
+            assert_eq!(queue.complete_ended(), Ok(()));
+            assert_eq!((driver.used_flags(), driver.used_index()), (0, 1));
+            request(&mut queue);
+        } else {
+            let error = Violation::Position(state.position);
+            assert_eq!(queue.complete_ended(), Err(error));
+            assert_eq!(driver.used_index(), 100);
+        }
+    }
+}
+
+/// A device ends a request at once when it stops, although it may not access RAM.
+#[test]
+fn results_without_access_to_ram_wait() {
+    let mut driver = Driver::new(4);
+    let mut queue = driver.start(false);
+    offer_numbered(&mut driver, 0..3);
+    let requests = take_numbered(&mut queue);
+    let done = requests.into_iter().map(|(_, request)| done(request, 0));
+    assert_eq!(queue.stop(), 3);
+    queue.allow_access(false);
+    driver.memory.start_recording();
+    queue.complete(done).unwrap();
+    assert!(!queue.needs_interrupt());
+    assert_eq!(changed(&driver.memory), [], "accessed the ring");
+    assert_eq!(queue.state().unwrap().ended, [(0, 0), (1, 0), (2, 0)]);
+    // The descriptors are not free yet.
+    assert_eq!(queue.position.next_used, 0);
+    assert!(queue.in_use[..3].iter().all(|&in_use| in_use));
+    queue.allow_access(true);
+    queue.complete_ended().unwrap();
+    assert!(queue.needs_interrupt());
+    assert_eq!(driver.used_index(), 3);
+}
+
+/// The I/O of a request failed, and the kernel may have written to a part of it.
+#[test]
+fn a_request_that_is_given_up_records_its_changes() {
+    let (first, second) = (DATA, DATA + 0x2000);
+    let part = 4..5;
+    for (written, pages) in [
+        (Written::Unknown, &[first, second][..]),
+        (Written::Ranges(std::slice::from_ref(&part)), &[second]),
+        (Written::Ranges(&[]), &[]),
+    ] {
+        let mut driver = Driver::new(4);
+        driver.chain(&[(first, 4, WRITE), (second, 4, WRITE)]);
+        driver.offer(0);
+        let mut queue = driver.start(false);
+        let mut request = request(&mut queue);
+        driver.memory.start_recording();
+        assert_eq!(request.kernel_writes(0, 8, 8).unwrap().len(), 8);
+        let request = request.give_up(written);
+        assert_eq!(changed(&driver.memory), pages);
+        assert_eq!(queue.stop(), 1);
+        queue.put_back_later(request).unwrap();
+        assert_eq!(queue.state(), Some(at(Position::default())));
+    }
 }
 
 #[test]
@@ -1352,9 +1530,9 @@ fn event_index_suppresses_notifications() {
     driver.set_no_interrupt(1);
     driver.memory.guest_store_u16(driver.ring.used, 1);
     let mut queue = driver.start_at(65_535, true);
-    assert_eq!(driver.used_flags(), 0);
     driver.descriptor(0, 0, 1, 0, 0);
     assert_eq!(queue.resume_notifications(), Ok(false));
+    assert_eq!(driver.used_flags(), 0);
     assert_eq!(driver.available_event(), 65_535);
     driver.offer(0);
     queue.pause_notifications();
@@ -1407,6 +1585,8 @@ fn writes_of_the_device_are_recorded() {
     driver.ring.used = RINGS + 0x5ffc;
     let used = driver.ring.used;
     let mut queue = driver.start(true);
+    // The first use of the ring changes it.
+    queue.begin_access().unwrap();
     driver.chain(&[
         (0x3000, 0x1000, 0),
         (0x5fff, 2, WRITE),
@@ -1432,6 +1612,7 @@ fn writes_of_the_device_are_recorded() {
     assert_eq!(changed(&driver.memory), [first + 0x3000]);
 
     let mut queue = driver.start_at(0, false);
+    queue.begin_access().unwrap();
     assert_eq!(changed(&driver.memory), [first], "flags at the start");
     queue.pause_notifications();
     assert_eq!(changed(&driver.memory), [first]);

@@ -117,6 +117,18 @@ struct Engine {
     resetting: bool,
     /// The backend panicked in its reset. The device does not work again in this VM.
     unusable: bool,
+    /// The device configuration, if it was changed while the VM is stopped. The driver sees it
+    /// when the device continues.
+    new_config: Option<Box<[u8]>>,
+}
+
+impl Engine {
+    fn set_bus_master(&mut self, enabled: bool) {
+        self.bus_master = enabled;
+        for queue in self.queues.running() {
+            queue.allow_access(enabled);
+        }
+    }
 }
 
 /// A lock that the device thread cannot keep to itself.
@@ -288,6 +300,8 @@ impl Core {
     }
 
     /// Changes the device configuration and tells the driver, if it has started the device.
+    /// While the device is stopped, the change waits, because it would be missing in what was
+    /// saved already.
     #[cfg_attr(
         not(test),
         expect(
@@ -296,7 +310,17 @@ impl Core {
         )
     )]
     fn change_config(&self, change: impl FnOnce(&mut [u8])) {
-        let _engine = self.engine.lock();
+        let engine = &mut *self.engine.lock();
+        if matches!(engine.pause, Pause::Off) {
+            self.change_config_now(change);
+        } else {
+            let old = || self.registers().config().into();
+            change(engine.new_config.get_or_insert_with(old));
+        }
+    }
+
+    /// Called with the lock of the engine.
+    fn change_config_now(&self, change: impl FnOnce(&mut [u8])) {
         let started = {
             let mut registers = self.registers();
             registers.change_config(change);
@@ -344,7 +368,7 @@ impl Core {
 
     fn enable_bus_master(&self, operations: &mut SlowOperations) {
         let engine = &mut *self.engine.lock();
-        engine.bus_master = true;
+        engine.set_bus_master(true);
         self.allow_interrupts(engine);
         self.start_if_allowed(engine, operations);
         // Notifications and the ends of I/O had no effect until now.
@@ -353,7 +377,7 @@ impl Core {
 
     fn disable_bus_master(&self, io: IoCompletion) {
         let engine = &mut *self.engine.lock();
-        engine.bus_master = false;
+        engine.set_bus_master(false);
         self.allow_interrupts(engine);
         self.io.wait(io);
         self.finish_io(engine);
@@ -367,14 +391,12 @@ impl Core {
 
     /// Passes the requests whose I/O has ended to their queues, and from there to the guest if
     /// the device may access RAM. The interrupts are sent later.
-    fn return_ended(&self, queues: &mut Queues, bus_master: bool) -> Result<(), Fault> {
-        for completion in self.io.take_ended() {
-            queues.end_later(completion)?;
+    fn return_ended(&self, queues: &mut Queues) -> Result<(), Fault> {
+        for ended in self.io.take_ended() {
+            queues.end_io(ended)?;
         }
-        if bus_master {
-            for queue in queues.running() {
-                queue.complete_ended()?;
-            }
+        for queue in queues.running() {
+            queue.complete_ended()?;
         }
         Ok(())
     }
@@ -407,10 +429,8 @@ impl Core {
             return;
         }
         if matches!(engine.state, State::Running) {
-            let Engine {
-                queues, bus_master, ..
-            } = engine;
-            let mut result = self.return_ended(queues, *bus_master);
+            let queues = &mut engine.queues;
+            let mut result = self.return_ended(queues);
             self.queue_interrupts(queues);
             // The backend has forgotten a request. The guest would wait for it forever.
             if result.is_ok() && queues.running().any(|queue| queue.stop() != 0) {
@@ -432,6 +452,9 @@ impl Core {
         engine.pause = Pause::Off;
         engine.queues.running().for_each(Queue::resume);
         self.allow_interrupts(engine);
+        if let Some(config) = engine.new_config.take() {
+            self.change_config_now(|old| old.copy_from_slice(&config));
+        }
         self.start_if_allowed(engine, operations);
         // Notifications and the ends of I/O had no effect until now.
         self.signal.send();
@@ -472,7 +495,7 @@ impl thread::Work for Core {
         let mut batch = Batch::new(BATCH);
         // The reset of the device gives the backend a new start, also after a panic.
         let result = self
-            .return_ended(queues, true)
+            .return_ended(queues)
             .and_then(|()| contain(|| backend.process(queues, &mut batch)).flatten());
         self.queue_interrupts(queues);
         match result {
@@ -573,6 +596,7 @@ impl VirtioPci {
                     pause: Pause::Off,
                     resetting: false,
                     unusable: false,
+                    new_config: None,
                 }),
                 memory: host.memory,
                 msix,
