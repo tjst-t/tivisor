@@ -9,12 +9,15 @@
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("TiVisor supports only x86-64 Linux hosts");
 
+mod acpi;
 pub mod address_map;
 pub mod bus;
 pub mod control;
 mod cpuid;
 pub mod host;
+pub mod linux;
 mod memory;
 pub mod range_map;
+pub mod serial;
 pub mod vcpu;
 pub mod vm;

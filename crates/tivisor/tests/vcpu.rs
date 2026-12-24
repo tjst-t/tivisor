@@ -3,12 +3,15 @@
 //! These tests fail, rather than being skipped, when `/dev/kvm` is unavailable.
 //! `cargo test --lib` runs only the tests that do not need KVM.
 
-use std::arch::global_asm;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use kvm_bindings::{
+    KVM_EXIT_DEBUG, KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_USE_SW_BP, KVM_MP_STATE_RUNNABLE,
+    kvm_guest_debug, kvm_mp_state,
+};
 use tivisor::address_map::{AddressMap, Region, RegionKind};
 use tivisor::bus::{Bus, ConfigChange, Device, DeviceBus};
 use tivisor::control::{Control, ControlEnd, ControlHandle};
@@ -17,6 +20,10 @@ use tivisor::range_map::AddressRange;
 use tivisor::vcpu::{ExitReason, Registers, Stop, Vcpu};
 use tivisor::vm::{Vm, VmBuilder, VmError};
 
+#[macro_use]
+mod common;
+use common::{Kicker, SIGNALS};
+
 const RAM_SIZE: u64 = 0x1_0000;
 const CODE: u64 = 0x1000;
 const DATA: u64 = 0x2000;
@@ -24,30 +31,13 @@ const DATA: u64 = 0x2000;
 const MMIO_SEGMENT: u16 = 0xd000;
 const MMIO: u64 = 0xd_0000;
 const PORT: u16 = 0x3f8;
+/// A write to this port ends the test guests. HLT cannot, because KVM handles it.
+const END_PORT: u16 = 0xf4;
 
 /// Defines a function that returns position-independent 16-bit guest code.
 macro_rules! guest_code {
     ($name:ident, $($line:literal),+ $(,)?) => {
-        global_asm!(
-            ".pushsection .rodata",
-            concat!("tivisor_guest_", stringify!($name), "_start:"),
-            ".code16",
-            $($line,)+
-            ".code64",
-            concat!("tivisor_guest_", stringify!($name), "_end:"),
-            ".popsection",
-        );
-        fn $name() -> &'static [u8] {
-            unsafe extern "C" {
-                #[link_name = concat!("tivisor_guest_", stringify!($name), "_start")]
-                static START: u8;
-                #[link_name = concat!("tivisor_guest_", stringify!($name), "_end")]
-                static END: u8;
-            }
-            let (start, end) = (&raw const START, &raw const END);
-            // SAFETY: both symbols are in the read-only block above, start first.
-            unsafe { std::slice::from_raw_parts(start, end.offset_from(start) as usize) }
-        }
+        machine_code!($name, ".code16", $($line),+);
     };
 }
 
@@ -66,7 +56,7 @@ fn vm() -> Vm {
 }
 
 /// A handle for guests whose devices never ask for a change. Any request ends with
-/// [`Stop::Terminated`], which the tests would notice.
+/// [`Stop::Terminated`].
 fn no_control() -> ControlHandle {
     let map = AddressMap::new([]).unwrap();
     Control::new(DeviceBus::new(map).1).0
@@ -91,9 +81,37 @@ fn vcpu(vm: &Vm, id: u32, code: &[u8], change: impl FnOnce(&mut Registers)) -> V
     vcpu
 }
 
-fn run(vcpu: &mut Vcpu, bus: &dyn Bus) -> Stop {
-    vcpu.run(bus, &no_control(), &AtomicBool::new(false))
-        .unwrap_or_else(|e| panic!("{e}"))
+/// Runs the guest until it writes to `END_PORT`.
+fn run_to_end(vcpu: &mut Vcpu, bus: &dyn Bus) {
+    let bus = EndPort(bus, AtomicBool::new(false));
+    let stop = vcpu
+        .run(&bus, &no_control(), &AtomicBool::new(false))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(stop, Stop::Terminated);
+    assert!(bus.1.into_inner(), "something else ended the guest");
+}
+
+/// Handles `END_PORT` and passes everything else on. The flag is set at the end.
+struct EndPort<'a>(&'a dyn Bus, AtomicBool);
+
+impl Bus for EndPort<'_> {
+    fn port_read(&self, port: u16, data: &mut [u8]) -> Option<ConfigChange> {
+        self.0.port_read(port, data)
+    }
+    fn port_write(&self, port: u16, data: &[u8]) -> Option<ConfigChange> {
+        if port == END_PORT {
+            self.1.store(true, Ordering::Relaxed);
+            // `no_control` answers any request by ending the run.
+            return Some(ConfigChange::Reset);
+        }
+        self.0.port_write(port, data)
+    }
+    fn mmio_read(&self, address: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        self.0.mmio_read(address, data)
+    }
+    fn mmio_write(&self, address: u64, data: &[u8]) -> Option<ConfigChange> {
+        self.0.mmio_write(address, data)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,17 +210,17 @@ guest_code!(
     "jz 3f",
     "out dx, al",
     "jmp 2b",
-    "3: hlt",
+    "3: out 0xf4, al",
 );
 
 #[test]
-fn guest_prints_a_string_and_halts() {
+fn guest_prints_a_string() {
     let vm = vm();
     vm.write_ram(DATA, b"Hello from TiVisor\n\0").unwrap();
     let mut vcpu = vcpu(&vm, 0, print_string(), |_| {});
     let bus = TestBus::new();
 
-    assert_eq!(run(&mut vcpu, &bus), Stop::Halted);
+    run_to_end(&mut vcpu, &bus);
     assert_eq!(bus.port_output(), b"Hello from TiVisor\n");
 }
 
@@ -215,7 +233,7 @@ guest_code!(
     "in eax, dx",
     "out dx, eax",
     "mov [si], eax",
-    "hlt",
+    "out 0xf4, al",
 );
 
 #[test]
@@ -224,7 +242,7 @@ fn port_values_match_in_both_directions() {
     let mut vcpu = vcpu(&vm, 0, port_round_trip(), |_| {});
     let bus = TestBus::new();
 
-    assert_eq!(run(&mut vcpu, &bus), Stop::Halted);
+    run_to_end(&mut vcpu, &bus);
     assert_eq!(
         bus.log(),
         [
@@ -250,7 +268,7 @@ guest_code!(
     "mov di, 0x3000",
     "mov cx, 5",
     "rep insb",
-    "hlt",
+    "out 0xf4, al",
 );
 
 #[test]
@@ -260,7 +278,7 @@ fn string_port_access_is_split_into_elements() {
     let mut vcpu = vcpu(&vm, 0, port_strings(), |_| {});
     let bus = TestBus::new();
 
-    assert_eq!(run(&mut vcpu, &bus), Stop::Halted);
+    run_to_end(&mut vcpu, &bus);
     let mut expected = vec![
         PortWrite(PORT, vec![1, 2]),
         PortWrite(PORT, vec![3, 4]),
@@ -281,7 +299,7 @@ guest_code!(
     "mov es:[0x22], ax",
     "mov eax, es:[0x14]",
     "mov es:[0x24], eax",
-    "hlt",
+    "out 0xf4, al",
 );
 
 #[test]
@@ -291,7 +309,7 @@ fn mmio_values_match_in_both_directions() {
     let bus = TestBus::new();
     let source = bus.mmio.borrow()[0x10..0x18].to_vec();
 
-    assert_eq!(run(&mut vcpu, &bus), Stop::Halted);
+    run_to_end(&mut vcpu, &bus);
     assert_eq!(
         bus.log(),
         [
@@ -309,7 +327,7 @@ guest_code!(
     mmio_across_pages,
     "mov eax, es:[0xffe]",
     "mov es:[0xffd], eax",
-    "hlt",
+    "out 0xf4, al",
 );
 
 #[test]
@@ -319,7 +337,7 @@ fn mmio_across_a_page_boundary_needs_several_exits() {
     let bus = TestBus::new();
     let source = bus.mmio.borrow()[0xffe..0x1002].to_vec();
 
-    assert_eq!(run(&mut vcpu, &bus), Stop::Halted);
+    run_to_end(&mut vcpu, &bus);
     assert_eq!(bus.mmio.borrow()[0xffd..0x1001], source);
     assert!(bus.log().len() > 2, "{:?}", bus.log());
 }
@@ -332,7 +350,7 @@ guest_code!(
     "mov es:[0], ebx",
     "mov eax, es:[0]",
     "mov [si + 4], eax",
-    "hlt",
+    "out 0xf4, al",
 );
 
 #[test]
@@ -343,31 +361,87 @@ fn reads_without_a_device_return_ones() {
         r.general.rbx = 0x1234_5678;
     });
 
-    assert_eq!(run(&mut vcpu, &EmptyBus), Stop::Halted);
+    run_to_end(&mut vcpu, &EmptyBus);
     let mut in_ram = [0; 8];
     vm.read_ram(DATA, &mut in_ram).unwrap();
     assert_eq!(in_ram, [0xff; 8]);
 }
 
+// Sends INIT and then SIPI for `CODE` + 0x1000 to APIC ID 3, through the x2APIC.
+guest_code!(
+    start_ap,
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400",
+    "wrmsr",
+    "mov ecx, 0x830",
+    "mov edx, 3",
+    "mov eax, 0x4500",
+    "wrmsr",
+    "mov eax, 0x4602",
+    "wrmsr",
+    "out 0xf4, al",
+);
+
 guest_code!(
     read_cpuid,
+    "mov si, 0x3000",
     "mov eax, 1",
     "cpuid",
     "mov [si], ebx",
     "mov [si + 4], ecx",
-    "hlt",
+    "mov eax, 0xb",
+    "mov ecx, 1",
+    "cpuid",
+    "mov [si + 8], ebx",
+    "mov [si + 12], edx",
+    "out 0xf4, al",
 );
 
 #[test]
-fn cpuid_shows_the_vcpu_id_and_a_hypervisor() {
+fn started_ap_sees_its_id_and_topology() {
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 3, read_cpuid(), |_| {});
+    let mut ap = vm.create_vcpu(3).unwrap();
+    let mut bsp = vcpu(&vm, 0, start_ap(), |_| {});
+    vm.write_ram(CODE + 0x1000, read_cpuid()).unwrap();
 
-    assert_eq!(run(&mut vcpu, &EmptyBus), Stop::Halted);
-    let mut in_ram = [0; 8];
-    vm.read_ram(DATA, &mut in_ram).unwrap();
+    // The AP waits in KVM until the other vCPU starts it.
+    let (sender, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        run_to_end(&mut ap, &EmptyBus);
+        sender.send(()).unwrap();
+    });
+    run_to_end(&mut bsp, &EmptyBus);
+    finished.recv_timeout(TIMEOUT).expect("the AP must run");
+
+    let mut in_ram = [0; 16];
+    vm.read_ram(0x3000, &mut in_ram).unwrap();
     assert_eq!(in_ram[3], 3, "initial APIC ID");
-    assert_eq!(in_ram[7] & 0x80, 0x80, "hypervisor bit");
+    assert_eq!(in_ram[7] & 0x81, 0x81, "hypervisor and TSC deadline timer");
+    assert_eq!(in_ram[8..12], [1, 0, 0, 0], "threads in the package");
+    assert_eq!(in_ram[12..], [3, 0, 0, 0], "x2APIC ID");
+}
+
+guest_code!(halt, "hlt");
+
+#[test]
+fn halted_guest_can_be_stopped() {
+    let vm = vm();
+    let mut vcpu = vcpu(&vm, 0, halt(), |_| {});
+    let kicker = &Kicker::for_this_thread();
+    let (stop, returned) = (&AtomicBool::new(false), &AtomicBool::new(false));
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let returned_early = returned.load(Ordering::SeqCst);
+            kicker.stop(stop, returned);
+            assert!(!returned_early, "HLT alone ended the run");
+        });
+        let result = vcpu.run(&EmptyBus, &no_control(), stop);
+        returned.store(true, Ordering::SeqCst);
+        assert_eq!(result.unwrap(), Stop::Requested);
+    });
+    assert_eq!(vcpu.registers().unwrap().general.rip, CODE + 1);
 }
 
 guest_code!(invalid_instruction, "ud2");
@@ -413,15 +487,6 @@ fn internal_error_is_an_error_with_registers() {
     assert!(error.to_string().contains("KVM internal error"));
 }
 
-guest_code!(
-    lower_task_priority,
-    ".code64",
-    "mov cr8, rax",
-    "xor eax, eax",
-    "mov cr8, rax",
-    "hlt",
-);
-
 /// Switches to 64-bit mode with the first 2 MiB mapped to the same addresses.
 fn enter_long_mode(vm: &Vm, r: &mut Registers) {
     const PRESENT_WRITABLE: u64 = 0b11;
@@ -440,56 +505,53 @@ fn enter_long_mode(vm: &Vm, r: &mut Registers) {
     r.special.cs.l = 1;
 }
 
+/// Makes breakpoints of the vCPU exit to the VMM, and lets it run without INIT/SIPI.
+///
+/// TiVisor enables nothing that causes an exit which it does not handle, and offers no
+/// way to do so. The test therefore finds the descriptor of the vCPU by its name.
+fn exit_on_breakpoints(id: u32) {
+    let name = format!("anon_inode:kvm-vcpu:{id}");
+    let mut descriptors = std::fs::read_dir("/proc/self/fd").unwrap().flatten();
+    let entry = descriptors
+        .find(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.as_os_str() == name.as_str()))
+        .expect("the vCPU has a descriptor");
+    let fd: i32 = entry.file_name().to_str().unwrap().parse().unwrap();
+    let debug = kvm_guest_debug {
+        control: KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_SW_BP,
+        ..Default::default()
+    };
+    let state = kvm_mp_state {
+        mp_state: KVM_MP_STATE_RUNNABLE,
+    };
+    const KVM_SET_GUEST_DEBUG: libc::c_ulong = 0x4048_ae9b;
+    const KVM_SET_MP_STATE: libc::c_ulong = 0x4004_ae99;
+    // SAFETY: `fd` belongs to a vCPU that the caller keeps, and each argument has the
+    // type that its request reads.
+    unsafe {
+        assert_eq!(libc::ioctl(fd, KVM_SET_GUEST_DEBUG, &debug), 0);
+        assert_eq!(libc::ioctl(fd, KVM_SET_MP_STATE, &state), 0);
+    }
+}
+
+guest_code!(breakpoint, "int3");
+
 #[test]
 fn unexpected_exit_is_an_error_with_registers() {
+    // No other test in this process uses this ID.
+    const ID: u32 = 77;
     let vm = vm();
-    let mut vcpu = vcpu(&vm, 0, lower_task_priority(), |r| {
-        enter_long_mode(&vm, r);
-        r.general.rax = 5;
-    });
+    let mut vcpu = vcpu(&vm, ID, breakpoint(), |r| r.general.rbx = 0xabcd);
+    exit_on_breakpoints(ID);
 
-    // Without a LAPIC in KVM, lowering the task priority causes KVM_EXIT_SET_TPR,
-    // which the run loop does not handle.
     let error = vcpu
         .run(&EmptyBus, &no_control(), &AtomicBool::new(false))
         .expect_err("the exit is not handled");
-    let expected = ExitReason::Unexpected {
-        number: 11,
-        detail: "SetTpr".to_owned(),
+    let ExitReason::Unexpected { number, detail } = &error.reason else {
+        panic!("{error}");
     };
-    assert_eq!(error.reason, expected, "{error}");
-    assert_eq!(error.registers.as_ref().unwrap().general.rax, 0);
-}
-
-static SIGNALS: AtomicU32 = AtomicU32::new(0);
-
-extern "C" fn count_signal(_: libc::c_int) {
-    SIGNALS.fetch_add(1, Ordering::SeqCst);
-}
-
-/// Sends the signal to a thread that is known to be running.
-struct Kicker(libc::pthread_t);
-
-impl Kicker {
-    /// Installs the handler and targets the calling thread.
-    fn for_this_thread() -> Self {
-        // SAFETY: an all-zero `sigaction` is valid, and the handler only uses an
-        // atomic, which is allowed in a signal handler.
-        unsafe {
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = count_signal as extern "C" fn(libc::c_int) as usize;
-            assert_eq!(
-                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
-                0
-            );
-            Self(libc::pthread_self())
-        }
-    }
-
-    fn kick(&self) {
-        // SAFETY: callers send only from scoped threads, which the target joins.
-        assert_eq!(unsafe { libc::pthread_kill(self.0, libc::SIGUSR1) }, 0);
-    }
+    assert_eq!(*number, KVM_EXIT_DEBUG);
+    assert!(detail.starts_with("Debug("), "{detail}");
+    assert_eq!(error.registers.as_ref().unwrap().general.rbx, 0xabcd);
 }
 
 guest_code!(
@@ -498,7 +560,7 @@ guest_code!(
     "2: cmp byte ptr [si], 0",
     "je 2b",
     "out dx, al",
-    "hlt",
+    "out 0xf4, al",
 );
 
 /// Reports each port write through a channel.
@@ -546,11 +608,7 @@ fn signals_interrupt_the_guest_only_when_a_stop_is_requested() {
                 }
             }
             let returned_early = returned.load(Ordering::SeqCst);
-            stop.store(true, Ordering::Release);
-            while !returned.load(Ordering::SeqCst) {
-                kicker.kick();
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            kicker.stop(stop, returned);
             ready.unwrap();
             assert!(!returned_early, "a signal alone ended the run");
         });
@@ -562,7 +620,7 @@ fn signals_interrupt_the_guest_only_when_a_stop_is_requested() {
     // 2. The guest continues where it was interrupted.
     vm.write_ram(DATA, &[1]).unwrap();
     let (sender, finished) = mpsc::channel();
-    assert_eq!(run(&mut vcpu, &NotifyBus(sender)), Stop::Halted);
+    run_to_end(&mut vcpu, &NotifyBus(sender));
     assert_eq!(finished.try_iter().count(), 1);
 }
 
@@ -586,7 +644,7 @@ impl Bus for StopOnRead<'_> {
     }
 }
 
-guest_code!(port_read_once, "in al, dx", "hlt");
+guest_code!(port_read_once, "in al, dx", "out 0xf4, al");
 
 #[test]
 fn stop_completes_a_pending_port_read() {
@@ -600,7 +658,7 @@ fn stop_completes_a_pending_port_read() {
     assert_eq!(r.rax & 0xff, 0x11, "the value reached the register");
     assert_eq!(r.rip, CODE + 1, "the instruction is complete");
 
-    assert_eq!(run(&mut vcpu, &bus), Stop::Halted);
+    run_to_end(&mut vcpu, &bus);
     assert_eq!(bus.log(), [PortRead(PORT, 1)], "the read is not repeated");
 }
 
@@ -630,7 +688,7 @@ fn vcpu_keeps_guest_ram_alive() {
     drop(vm);
 
     let bus = TestBus::new();
-    assert_eq!(run(&mut vcpu, &bus), Stop::Halted);
+    run_to_end(&mut vcpu, &bus);
     assert_eq!(bus.port_output(), b"ok");
 }
 
@@ -673,7 +731,7 @@ guest_code!(
     "mov r8, [rsi]",
     "mov r9, [rdi]",
     "mov r10, [rsi + 8]",
-    "hlt",
+    "out 0xf4, al",
 );
 
 #[test]
@@ -705,7 +763,7 @@ fn guest_uses_ram_on_both_sides_of_the_32_bit_hole() {
         r.general.rdi = HIGH_START;
     });
 
-    assert_eq!(run(&mut vcpu, &EmptyBus), Stop::Halted);
+    run_to_end(&mut vcpu, &EmptyBus);
     let r = vcpu.registers().unwrap().general;
     assert_eq!((r.rax, r.rbx), (LOW, HIGH), "values from the VMM");
     assert_eq!((r.r8, r.r9), (HIGH, LOW), "values from the guest");
@@ -760,7 +818,7 @@ guest_code!(
     "mov r8d, [rdi + 8]",
     "mov r9d, [rbx + 8]",
     "mov [rbx + 4], eax",
-    "hlt",
+    "out 0xf4, al",
 );
 
 /// Runs `move_device` with a control thread, twice if `stop_on_write`: the first

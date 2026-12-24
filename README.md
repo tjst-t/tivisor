@@ -2,7 +2,7 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM.
 
-> **Status: early development.** The specification and design are written; the implementation has just started and can only run small test code on a single vCPU. TiVisor cannot boot an operating system yet.
+> **Status: early development.** The specification and design are written, and the implementation has just started. The library can boot a Linux kernel with an initramfs on a single vCPU, with output on a serial port. There are no disks, network devices or device interrupts yet, and no command to start a VM.
 
 The name combines Ti (titanium — strong and light) with *hypervisor*. It is unrelated to the ARM research hypervisor "T-Visor".
 
@@ -32,6 +32,17 @@ The specification lives in [`docs/spec/`](docs/spec/):
 3. **Devices, storage, networking**, then the management API and the host daemon.
 
 See [`docs/plan/index.html`](docs/plan/index.html) for the implementation plan (Japanese).
+
+## Tests
+
+The tests need a host that passes `cargo run -- check`, and a Linux kernel from an official Ubuntu package:
+
+```sh
+scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel in .tmp/
+cargo test
+```
+
+Without KVM or the kernel, the affected tests fail; they are never skipped.
 
 ## License
 

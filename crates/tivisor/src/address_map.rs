@@ -24,10 +24,13 @@ const PHYSICAL_ADDRESS_LIMIT: u64 = 1 << 52;
 pub(crate) const IDENTITY_MAP: AddressRange = AddressRange::constant(0xfef0_0000, PAGE_SIZE);
 pub(crate) const TSS: AddressRange = AddressRange::constant(0xfef0_1000, 3 * PAGE_SIZE);
 
+/// LAPIC registers and the addresses of MSIs.
+pub(crate) const LAPIC: AddressRange = AddressRange::constant(0xfee0_0000, MIB);
+
 /// Regions that no layout can use for anything else.
 const FIXED_REGIONS: [Region; 4] = [
     Region {
-        range: AddressRange::constant(0xfee0_0000, MIB),
+        range: LAPIC,
         kind: RegionKind::LocalApic,
     },
     Region {

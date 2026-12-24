@@ -3,18 +3,27 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use kvm_bindings::{kvm_regs, kvm_segment, kvm_sregs};
+use kvm_bindings::{Msrs, kvm_fpu, kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs};
 use kvm_ioctls::{VcpuExit, VcpuFd};
 
 use crate::bus::{Bus, ConfigChange};
 use crate::control::{ControlHandle, Outcome};
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
 
+const MSR_IA32_MISC_ENABLE: u32 = 0x1a0;
+const FAST_STRINGS: u64 = 1 << 0;
+const MSR_MTRR_DEF_TYPE: u32 = 0x2ff;
+const MTRR_ENABLE: u64 = 1 << 11;
+const MTRR_WRITE_BACK: u64 = 6;
+
+const LAPIC_LINT0: usize = 0x350;
+const LAPIC_LINT1: usize = 0x360;
+const LVT_NMI: u32 = 0b100 << 8;
+const LVT_EXTINT: u32 = 0b111 << 8;
+
 /// Why [`Vcpu::run`] returned without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
-    /// The guest executed HLT. This happens only without a LAPIC in KVM.
-    Halted,
     /// The caller asked to stop. No PIO, MMIO or MSR access is pending, and every
     /// change that this vCPU requested is done.
     Requested,
@@ -175,6 +184,24 @@ impl fmt::Display for AbnormalExit {
 
 impl std::error::Error for AbnormalExit {}
 
+fn one_msr(index: u32, data: u64) -> Result<Msrs, VmError> {
+    Msrs::from_entries(&[kvm_msr_entry {
+        index,
+        data,
+        ..Default::default()
+    }])
+    .map_err(|_| kvm_ioctls::Error::new(libc::E2BIG))
+    .map_err(kvm_error("list an MSR"))
+}
+
+/// KVM reports a refused MSR only through the number of MSRs that it handled.
+fn only_msr_done(count: Result<usize, kvm_ioctls::Error>) -> Result<(), kvm_ioctls::Error> {
+    match count? {
+        1 => Ok(()),
+        _ => Err(kvm_ioctls::Error::new(libc::EINVAL)),
+    }
+}
+
 /// Result of one `KVM_RUN`.
 #[derive(Debug, PartialEq, Eq)]
 enum Step {
@@ -182,7 +209,6 @@ enum Step {
     Continue,
     /// `KVM_RUN` returned `EINTR`. Pending accesses were completed before that.
     Interrupted,
-    Halted,
     Terminated,
     Abnormal(ExitReason),
 }
@@ -212,6 +238,11 @@ impl Vcpu {
         Self { id, fd, _vm: vm }
     }
 
+    /// The ID, which is also the APIC ID.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
     /// Reads the registers.
     pub fn registers(&self) -> Result<Registers, VmError> {
         Ok(Registers {
@@ -236,7 +267,49 @@ impl Vcpu {
             .map_err(kvm_error("write the general registers"))
     }
 
-    /// Runs the guest until it halts, `stop` becomes true, or an error occurs.
+    fn msr(&self, index: u32) -> Result<u64, VmError> {
+        let mut msrs = one_msr(index, 0)?;
+        let count = self.fd.get_msrs(&mut msrs);
+        only_msr_done(count).map_err(kvm_error("read an MSR"))?;
+        Ok(msrs.as_slice()[0].data)
+    }
+
+    fn set_msr(&self, index: u32, data: u64) -> Result<(), VmError> {
+        let count = self.fd.set_msrs(&one_msr(index, data)?);
+        only_msr_done(count).map_err(kvm_error("write an MSR"))
+    }
+
+    /// Makes the settings that firmware would make, for guests without it (S-V2).
+    pub(crate) fn set_firmware_defaults(&mut self) -> Result<(), VmError> {
+        self.fd
+            .set_fpu(&kvm_fpu {
+                fcw: 0x37f,
+                mxcsr: 0x1f80,
+                ..Default::default()
+            })
+            .map_err(kvm_error("write the FPU state"))?;
+
+        let misc = self.msr(MSR_IA32_MISC_ENABLE)?;
+        self.set_msr(MSR_IA32_MISC_ENABLE, misc | FAST_STRINGS)?;
+        self.set_msr(MSR_MTRR_DEF_TYPE, MTRR_ENABLE | MTRR_WRITE_BACK)?;
+
+        let mut lapic = self
+            .fd
+            .get_lapic()
+            .map_err(kvm_error("read the LAPIC state"))?;
+        for (register, value) in [(LAPIC_LINT0, LVT_EXTINT), (LAPIC_LINT1, LVT_NMI)] {
+            for (to, from) in lapic.regs[register..].iter_mut().zip(value.to_le_bytes()) {
+                *to = from as _;
+            }
+        }
+        self.fd
+            .set_lapic(&lapic)
+            .map_err(kvm_error("write the LAPIC state"))
+    }
+
+    /// Runs the guest until `stop` becomes true, the VM ends, or an error occurs.
+    ///
+    /// A guest that executes HLT waits inside `KVM_RUN` for its next interrupt.
     ///
     /// `stop` is checked before each `KVM_RUN`. To interrupt a guest that does not
     /// exit by itself, set `stop` and then send this thread a signal that has a
@@ -263,7 +336,6 @@ impl Vcpu {
             }
             match self.step(bus, control) {
                 Step::Continue | Step::Interrupted => {}
-                Step::Halted => return Ok(Stop::Halted),
                 Step::Terminated => return Ok(Stop::Terminated),
                 Step::Abnormal(reason) => return Err(self.abnormal_exit(reason)),
             }
@@ -284,7 +356,6 @@ impl Vcpu {
             match self.step(bus, control) {
                 Step::Continue => {}
                 Step::Interrupted => return Ok(Stop::Requested),
-                Step::Halted => return Ok(Stop::Halted),
                 Step::Terminated => return Ok(Stop::Terminated),
                 Step::Abnormal(reason) => return Err(self.abnormal_exit(reason)),
             }
@@ -344,7 +415,6 @@ impl Vcpu {
                 }
                 Step::Continue
             }
-            VcpuExit::Hlt => Step::Halted,
             VcpuExit::Shutdown => Step::Abnormal(ExitReason::TripleFault),
             VcpuExit::FailEntry(hardware_reason, cpu) => Step::Abnormal(ExitReason::EntryFailure {
                 hardware_reason,

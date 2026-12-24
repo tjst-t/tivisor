@@ -3,8 +3,12 @@
 use std::fmt;
 use std::sync::Arc;
 
-use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES, kvm_userspace_memory_region};
-use kvm_ioctls::VmFd;
+use kvm_bindings::{
+    CpuId, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_X2APIC_API, KVM_MAX_CPUID_ENTRIES,
+    KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK, KVM_X2APIC_API_USE_32BIT_IDS, kvm_enable_cap,
+    kvm_userspace_memory_region,
+};
+use kvm_ioctls::{Cap, VmFd};
 
 use crate::address_map::{AddressMap, IDENTITY_MAP, TSS};
 use crate::cpuid;
@@ -12,6 +16,9 @@ use crate::host::Host;
 use crate::memory::GuestMemory;
 use crate::range_map::AddressRange;
 use crate::vcpu::Vcpu;
+
+/// Number of IOAPIC pins, whose GSIs KVM reserves (S-I2, S-I3).
+const IOAPIC_PINS: u64 = 24;
 
 /// Why an operation on a VM failed.
 #[derive(Debug)]
@@ -89,6 +96,8 @@ struct VmResources {
 pub struct VmBuilder {
     resources: VmResources,
     supported_cpuid: CpuId,
+    tsc_deadline: bool,
+    map: AddressMap,
 }
 
 impl VmBuilder {
@@ -115,6 +124,12 @@ impl VmBuilder {
             .map_err(kvm_error("set the identity map address"))?;
         fd.set_tss_address(TSS.start() as usize)
             .map_err(kvm_error("set the TSS address"))?;
+        // LAPICs in KVM, the IOAPIC in the VMM (D-1).
+        enable(&fd, KVM_CAP_SPLIT_IRQCHIP, IOAPIC_PINS)
+            .map_err(kvm_error("enable the split irqchip"))?;
+        let x2apic = KVM_X2APIC_API_USE_32BIT_IDS | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK;
+        enable(&fd, KVM_CAP_X2APIC_API, x2apic.into())
+            .map_err(kvm_error("enable 32-bit APIC IDs"))?;
         for (slot, (range, host_address)) in ram.host_addresses().enumerate() {
             let slot = kvm_userspace_memory_region {
                 slot: slot as u32,
@@ -131,6 +146,8 @@ impl VmBuilder {
         Ok(Self {
             resources: VmResources { fd, ram },
             supported_cpuid,
+            tsc_deadline: kvm.check_extension(Cap::TscDeadlineTimer),
+            map: map.clone(),
         })
     }
 
@@ -139,8 +156,19 @@ impl VmBuilder {
         Vm {
             resources: Arc::new(self.resources),
             supported_cpuid: self.supported_cpuid,
+            tsc_deadline: self.tsc_deadline,
+            map: self.map,
         }
     }
+}
+
+/// Enables a capability of the VM that takes one argument.
+fn enable(fd: &VmFd, cap: u32, argument: u64) -> Result<(), kvm_ioctls::Error> {
+    fd.enable_cap(&kvm_enable_cap {
+        cap,
+        args: [argument, 0, 0, 0],
+        ..Default::default()
+    })
 }
 
 /// Keeps the VM and its RAM alive.
@@ -152,9 +180,16 @@ pub(crate) struct VmKeepAlive(#[expect(dead_code, reason = "held for its drop")]
 pub struct Vm {
     resources: Arc<VmResources>,
     supported_cpuid: CpuId,
+    tsc_deadline: bool,
+    map: AddressMap,
 }
 
 impl Vm {
+    /// The layout that the VM was created with.
+    pub fn address_map(&self) -> &AddressMap {
+        &self.map
+    }
+
     /// Creates a vCPU whose APIC ID is `id`, with its final CPUID (S-V1).
     pub fn create_vcpu(&self, id: u32) -> Result<Vcpu, VmError> {
         let fd = self
@@ -162,8 +197,9 @@ impl Vm {
             .fd
             .create_vcpu(u64::from(id))
             .map_err(kvm_error("create a vCPU"))?;
-        // The TSC deadline timer needs a LAPIC in KVM, which does not exist yet (S-I1).
-        let cpuid = cpuid::for_vcpu(&self.supported_cpuid, id, false);
+        let cpuid = cpuid::for_vcpu(&self.supported_cpuid, id, self.tsc_deadline)
+            .ok_or(kvm_ioctls::Error::new(libc::E2BIG))
+            .map_err(kvm_error("build the CPUID"))?;
         fd.set_cpuid2(&cpuid).map_err(kvm_error("set the CPUID"))?;
         Ok(Vcpu::new(id, fd, VmKeepAlive(Arc::clone(&self.resources))))
     }
