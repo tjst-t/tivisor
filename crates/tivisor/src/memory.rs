@@ -4,6 +4,8 @@ use std::ffi::CStr;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
+#[cfg(miri)]
+use std::os::fd::AsFd;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
@@ -25,7 +27,7 @@ const NAME: &CStr = c"tivisor-ram";
 ///
 /// Without the seals, a process that shares the file could shrink it, and the next
 /// access of the VMM would end in SIGBUS (S-M3).
-fn sealed_memfd(len: u64) -> io::Result<File> {
+pub(crate) fn sealed_memfd(len: u64) -> io::Result<File> {
     // SAFETY: `NAME` is a valid C string and the call has no other memory operand.
     let fd = unsafe {
         libc::memfd_create(
@@ -110,9 +112,11 @@ impl Watch {
 struct Mapping {
     host: NonNull<AtomicU8>,
     len: usize,
+    /// It also keeps the memory, so it is closed before `presence` tells that the memory is gone.
+    file: File,
     #[cfg(test)]
     after_unmap: DropHook,
-    /// Drops after the memory is unmapped.
+    /// Drops after the memory is unmapped and the file is closed.
     presence: Presence,
 }
 
@@ -123,7 +127,7 @@ unsafe impl Sync for Mapping {}
 
 impl Mapping {
     /// Maps `len` bytes of `file`, which must be the size of the file.
-    fn new(file: &File, len: usize) -> io::Result<Self> {
+    fn new(file: File, len: usize) -> io::Result<Self> {
         if !len.is_multiple_of(0x1000) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -167,6 +171,7 @@ impl Mapping {
         let mapping = Self {
             host,
             len,
+            file,
             #[cfg(test)]
             after_unmap: DropHook::default(),
             presence: Presence::default(),
@@ -238,8 +243,7 @@ impl Drop for Mapping {
 /// Allocates zeroed memory for the RAM of a VM.
 #[cfg(not(miri))]
 fn allocate(len: usize) -> io::Result<Mapping> {
-    // The mapping keeps the file alive after the descriptor is closed.
-    Mapping::new(&sealed_memfd(len as u64)?, len)
+    Mapping::new(sealed_memfd(len as u64)?, len)
 }
 
 /// Miri has no shared memory files, so it checks the rest with private memory.
@@ -257,6 +261,8 @@ fn allocate(len: usize) -> io::Result<Mapping> {
     Ok(Mapping {
         host,
         len,
+        // Any file, because nothing uses it.
+        file: io::stderr().as_fd().try_clone_to_owned()?.into(),
         #[cfg(test)]
         after_unmap: DropHook::default(),
         presence: Presence::default(),
@@ -375,6 +381,17 @@ impl GuestMemory {
     /// For checking later that the memory is unmapped.
     pub(crate) fn watch(&self) -> Watch {
         self.mapping.presence.watch()
+    }
+
+    /// The file with the RAM, and each range with its offset there.
+    ///
+    /// Reading the file allocates nothing, but reading the mapping allocates every page that
+    /// has not been used. Whoever writes to the file must record the changed pages.
+    #[cfg(not(miri))]
+    pub(crate) fn file(&self) -> (&File, Vec<(AddressRange, u64)>) {
+        let placements = self.placements.iter();
+        let ranges = placements.map(|p| (p.guest, p.offset as u64)).collect();
+        (&self.mapping.file, ranges)
     }
 
     /// Each range with the host address of its first byte.
@@ -620,8 +637,8 @@ mod tests {
     fn mapping_shares_the_file() {
         use std::os::unix::fs::FileExt;
         let file = sealed_memfd(0x1000).unwrap();
-        let mapping = Mapping::new(&file, 0x1000).unwrap();
-        file.write_all_at(&[7], 5).unwrap();
+        let mapping = Mapping::new(file, 0x1000).unwrap();
+        mapping.file.write_all_at(&[7], 5).unwrap();
         assert_eq!(mapping.bytes(5, 1).unwrap()[0].load(Ordering::Relaxed), 7);
         assert!(mapping.bytes(0x1000, 0).is_some());
         assert!(mapping.bytes(0xfff, 2).is_none());
@@ -748,6 +765,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no memfd")]
     fn memory_is_gone_only_after_it_is_unmapped() {
+        use std::os::unix::fs::MetadataExt;
         let ram = Arc::new(memory(&[(0, 0x1000)]));
         // Another mapping could get the same address later, but not the same file.
         let start = format!("{:x}-", ram.mapping.host.as_ptr().addr());
@@ -757,12 +775,20 @@ mod tests {
             .find(|l| l.starts_with(&start))
             .unwrap()
             .to_owned();
+        // The descriptor would keep the memory, too.
+        let link = format!("/proc/self/fd/{}", ram.mapping.file.as_raw_fd());
+        let inode = |path: &str| std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
+        let file = inode(&link).unwrap();
         let watch = Arc::new(ram.watch());
         let (sender, unmapped) = std::sync::mpsc::channel();
         let seen = Arc::clone(&watch);
         ram.mapping.after_unmap.set(move || {
             sender
-                .send((maps().contains(&line), seen.is_gone()))
+                .send((
+                    maps().contains(&line),
+                    inode(&link) == Some(file),
+                    seen.is_gone(),
+                ))
                 .unwrap();
         });
         let other = Arc::clone(&ram);
@@ -770,7 +796,7 @@ mod tests {
         assert!(!watch.is_gone());
         assert!(unmapped.try_recv().is_err());
         drop(other);
-        assert_eq!(unmapped.try_recv(), Ok((false, false)));
+        assert_eq!(unmapped.try_recv(), Ok((false, false, false)));
         assert!(watch.is_gone());
     }
 

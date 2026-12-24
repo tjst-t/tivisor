@@ -480,7 +480,7 @@ fn a_status_shows_what_is_known() {
 #[cfg_attr(miri, ignore = "Miri has no memfd")]
 fn missing_memory_is_an_error_and_not_a_signal() {
     let file = sealed_memfd(MIB as u64).unwrap();
-    let mapping = Mapping::new(&file, 4 * MIB).unwrap();
+    let mapping = Mapping::new(file, 4 * MIB).unwrap();
     for (allocation, start) in [
         (RamAllocation::Prepared, 0),
         (RamAllocation::OnDemand, 2 * MIB),

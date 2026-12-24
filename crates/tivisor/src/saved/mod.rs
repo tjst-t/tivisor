@@ -11,11 +11,16 @@ use std::io::{self, Read, Write};
 
 mod configuration;
 pub(crate) mod format;
+// Miri has no shared memory files.
+#[cfg(not(miri))]
+mod ram;
 #[cfg(test)]
 mod tests;
 
 pub use configuration::{Configuration, CpuidEntry, DeviceKind, DeviceSlot, VcpuConfiguration};
 pub use format::{FormatError, ItemError};
+#[cfg(not(miri))]
+pub use ram::RamFileError;
 
 use format::{HEADER_LEN, Header, decode, encode, sections};
 
