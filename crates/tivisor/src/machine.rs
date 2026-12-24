@@ -392,8 +392,9 @@ pub enum PowerButtonError {
     NotRunning,
     /// The VM is starting, for example during a reset. The caller can try again later.
     Starting,
-    /// The guest has stopped, and it is not known yet whether this is a reset. The caller can
-    /// try again, and then learns more.
+    /// The VM is ending, or [`MachineHandle::reset`] was accepted and it ends soon. It is not
+    /// known yet whether another VM follows, because the guest can turn its power off at the
+    /// same time. The caller can try again, and then learns more.
     Ending,
 }
 
@@ -472,10 +473,10 @@ impl MachineHandle {
     /// Presses the power button ([`PowerManagement::press_power_button`]). This does not
     /// wait: during a reset, which can take long, it is an error.
     ///
-    /// The button belongs to the VM that runs. If the guest resets it before it has handled
-    /// the button, or at the same time, this was successful, but the next VM does not know
-    /// about it. Whoever waits for the guest to turn its power off has to press the button
-    /// again after a reset.
+    /// The button belongs to the VM that runs. If the guest or [`Self::reset`] resets it
+    /// before the guest has handled the button, or at the same time, this was successful, but
+    /// the next VM does not know about it. Whoever waits for the guest to turn its power off
+    /// has to press the button again after a reset.
     pub fn press_power_button(&self) -> Result<(), PowerButtonError> {
         let state = self.0.lock();
         match &state.phase {
@@ -485,9 +486,9 @@ impl MachineHandle {
                 power.press_power_button();
                 Ok(())
             }
-            Phase::Ending => Err(PowerButtonError::Ending),
-            // This VM ends, and only the next one could react to the button.
-            Phase::Running { .. } | Phase::Starting => Err(PowerButtonError::Starting),
+            // A reset was accepted, but the VM can still end for another reason.
+            Phase::Running { .. } | Phase::Ending => Err(PowerButtonError::Ending),
+            Phase::Starting => Err(PowerButtonError::Starting),
         }
     }
 

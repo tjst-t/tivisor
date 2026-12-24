@@ -883,6 +883,116 @@ fn guest_with_io() -> (Remote, Receiver<IoCompletion>) {
     (guest, in_flight)
 }
 
+/// Waits as long as the button gives `before`, and returns what it gives then.
+fn button_after(
+    guest: &Remote,
+    before: Result<(), PowerButtonError>,
+) -> Result<(), PowerButtonError> {
+    let start = Instant::now();
+    loop {
+        let result = guest.handle.press_power_button();
+        if result != before {
+            return result;
+        }
+        assert!(start.elapsed() < TIMEOUT, "still {before:?}");
+        std::thread::yield_now();
+    }
+}
+
+/// A device keeps the control thread busy, so the VM still runs when the request to reset it
+/// was accepted.
+#[test]
+fn the_power_button_knows_about_a_reset_that_was_only_accepted() {
+    let (entered, is_entered) = channel();
+    let (leave, may_leave) = channel::<()>();
+    let gate = Arc::new(Mutex::new((entered, may_leave)));
+    let extra = Box::new(move |_: &_, root: &mut PciRoot, _: &mut _| {
+        let gate = Arc::clone(&gate);
+        OnStop::add(root, move |_, io| {
+            io.complete();
+            let gate = gate.lock().unwrap();
+            // Without the other side, the test does not block this anymore.
+            let _ = gate.0.send(());
+            let _ = gate.1.recv();
+        })
+    });
+    let mut guest = Remote::start(Remote::create(1, 0, extra));
+    guest.wait_for_start();
+    stop_bus_master(&mut guest);
+    is_entered.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(guest.handle.press_power_button(), Ok(()));
+    assert!(guest.handle.reset());
+    let ending = Err(PowerButtonError::Ending);
+    assert_eq!(guest.handle.press_power_button(), ending);
+    drop(leave);
+    guest.wait_for_start();
+    power_off(guest);
+}
+
+/// Each step of a reset is held until the button was pressed.
+#[test]
+fn the_power_button_tells_whether_the_vm_ends_or_starts() {
+    // mov dx, 0x300; in al, dx; hlt
+    const READ_GATE: &[u8] = &[0xba, 0x00, 0x03, 0xec, 0xf4];
+    let ending = Err(PowerButtonError::Ending);
+    let starting = Err(PowerButtonError::Starting);
+
+    let (gate, entered, leave) = Gate::new();
+    let (sender, in_flight) = channel();
+    let sender = Arc::new(Mutex::new(sender));
+    let (building, is_building) = channel();
+    let (build, may_build) = channel::<()>();
+    let mut calls = 0;
+    let extra = Box::new(
+        move |_: &_, root: &mut PciRoot, editor: &mut BusEditor| -> Result<(), DeviceError> {
+            calls += 1;
+            if calls == 2 {
+                building.send(())?;
+                may_build.recv()?;
+            }
+            editor.add_ports(GATE, 1, Arc::clone(&gate) as _)?;
+            let sender = Arc::clone(&sender);
+            OnStop::add(root, move |_, io| {
+                // The test may have ended.
+                let _ = sender.lock().unwrap().send(io);
+            })
+        },
+    );
+    let mut guest = Remote::start(Remote::create(2, 0, extra));
+    guest.wait_for_start();
+
+    // A vCPU does not end.
+    start_others(&mut guest, READ_GATE);
+    entered.recv_timeout(TIMEOUT).unwrap();
+    guest.last_out8(KEYBOARD, 0xfe);
+    assert_eq!(button_after(&guest, Ok(())), ending);
+    leave.send(Leave::Continue).unwrap();
+    // The I/O of the old VM is not finished.
+    let io = in_flight.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(button_after(&guest, ending), starting);
+    assert!(is_building.try_recv().is_err());
+    io.complete();
+    // The devices of the new VM are not ready.
+    is_building.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(guest.handle.press_power_button(), starting);
+    build.send(()).unwrap();
+    guest.wait_for_start();
+    assert_eq!(guest.handle.press_power_button(), Ok(()));
+
+    // The same without a next VM.
+    start_others(&mut guest, READ_GATE);
+    entered.recv_timeout(TIMEOUT).unwrap();
+    guest.last_out8(0x600 + u16::from(PM1_CONTROL_HIGH), 0x20);
+    assert_eq!(button_after(&guest, Ok(())), ending);
+    leave.send(Leave::Continue).unwrap();
+    let handle = guest.handle.clone();
+    let (_machine, result, _) = guest.join();
+    assert_eq!(result.unwrap(), End::PoweredOff);
+    let not_running = Err(PowerButtonError::NotRunning);
+    assert_eq!(handle.press_power_button(), not_running);
+    in_flight.recv_timeout(TIMEOUT).unwrap().complete();
+}
+
 /// The I/O could overwrite what the next VM writes. A vCPU waits for it too, but that wait
 /// ends with the VM.
 #[test]
