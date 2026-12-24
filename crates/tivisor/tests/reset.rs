@@ -348,7 +348,12 @@ fn every_combination_of_requests_ends_the_machine() {
         (random >> 8) % limit
     };
     let mut counts = [0; 5];
-    for round in 0..256 {
+    // On a busy host, the vCPUs are often too late to do anything. Then it takes more rounds
+    // until each kind of end has happened.
+    for round in 0..4096 {
+        if round >= 256 && counts.iter().all(|&n| n > 0) {
+            break;
+        }
         let (even, odd) = (round % 4, round / 4 % 4);
         let mut guest = Remote::new(5);
         start_others_later(&mut guest, &either(kinds[even], kinds[odd]));

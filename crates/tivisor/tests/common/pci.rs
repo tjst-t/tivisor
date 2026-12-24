@@ -141,6 +141,9 @@ impl MsixSerial {
         table: 0x8000,
         pending_bits: 0x4000,
     };
+    /// In the interrupt enable register, and the number of the interrupt in the
+    /// identification.
+    const TRANSMITTER_EMPTY: u8 = 1 << 1;
 
     pub fn new(interrupts: &Interrupts) -> Self {
         let mut space = ConfigSpace::new(&Identity {
@@ -175,20 +178,33 @@ impl MsixSerial {
         u16::from_le_bytes(self.space.lock().unwrap().get(0x42))
     }
 
+    /// Changes an interrupt identification that says "none" to "transmitter empty" while
+    /// the driver has enabled that interrupt.
+    ///
+    /// A read of the register normally ends the interrupt. Linux tests that when it opens
+    /// the port, and its interrupt handler on another CPU can be the first to read. Then
+    /// Linux takes the port for a broken one, and sends without waiting for interrupts.
+    fn keep_transmitter_interrupt(&self, identification: &mut u8) {
+        const NONE: u8 = 1 << 0;
+        let [_, enabled] = *self.registers.lock().unwrap();
+        if enabled & Self::TRANSMITTER_EMPTY != 0 && *identification & NONE != 0 {
+            *identification ^= NONE | Self::TRANSMITTER_EMPTY;
+        }
+    }
+
     /// Requests an interrupt each time the transmitter becomes empty, or when the driver
     /// enables that interrupt.
     fn after_write(&self, register: u64, value: u8) {
         const DIVISOR_ACCESS: u8 = 1 << 7;
-        const TRANSMITTER_EMPTY: u8 = 1 << 1;
         let mut registers = self.registers.lock().unwrap();
         let [line_control, enabled] = &mut *registers;
         let event = match register {
             0 | 1 if *line_control & DIVISOR_ACCESS != 0 => false,
-            0 => *enabled & TRANSMITTER_EMPTY != 0,
+            0 => *enabled & Self::TRANSMITTER_EMPTY != 0,
             1 => {
                 let new = value & !*enabled;
                 *enabled = value;
-                new & TRANSMITTER_EMPTY != 0
+                new & Self::TRANSMITTER_EMPTY != 0
             }
             3 => {
                 *line_control = value;
@@ -220,7 +236,11 @@ impl PciFunction for MsixSerial {
 
     fn bar_read(&self, bar: u8, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
         if !self.msix.read(bar, offset, data) && bar == 0 {
-            return self.serial.read(offset, data);
+            let change = self.serial.read(offset, data);
+            if offset == 2 {
+                self.keep_transmitter_interrupt(&mut data[0]);
+            }
+            return change;
         }
         None
     }
