@@ -22,6 +22,7 @@ TiVisor は、x86 の IaaS 向けの、セキュアで軽量な VMM です。KVM
 - コミットの author は、リポジトリの git config に設定した author を使う。GitHub とのやり取りも `@tjst-t` のアカウントで行う。
 - コミットの題に Backlog の番号を入れる（例：`vcpu: 最小の実行ループ（#12）`）。
 - マージは早送り（`git merge --ff-only`）で 1 つずつ。main の履歴は書き換えない。
+- GitHub の remote 名は `github`。push するのは `main` だけで、Base がマージ後に差分を確認してから行う。Fork は push しない。
 
 ## 公開しないもの
 
@@ -40,4 +41,4 @@ TiVisor は、x86 の IaaS 向けの、セキュアで軽量な VMM です。KVM
 
 ## 事故から足した決まり
 
-（事故が起きたら、原因と防ぐ手順をここに 1 行ずつ足す）
+- remote を `origin` という名前で登録すると、作業管理用のブランチが自動で push される。`origin` は作らず、push の後に `git ls-remote github` で `main` だけがあることを確認する。
