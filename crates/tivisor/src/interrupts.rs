@@ -237,7 +237,8 @@ impl Interrupts {
     }
 
     /// The state of the IOAPIC and its routes (step 7 of S-L1). All vCPUs and devices must be
-    /// stopped, or the state does not belong to theirs.
+    /// stopped, or the state does not belong to theirs. For another VM, it has to be corrected
+    /// with [`IoapicState::accept_unreported_eois`].
     pub fn state(&self) -> IoapicState {
         let state = self.0.shared.lock();
         state.ioapic.state(&state.messages)

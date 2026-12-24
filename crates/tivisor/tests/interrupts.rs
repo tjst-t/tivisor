@@ -7,17 +7,21 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use kvm_bindings::KVM_MP_STATE_HALTED;
 use tivisor::address_map::{AddressMap, Region, RegionKind};
 use tivisor::bus::{Bus, ConfigChange, Device, DeviceBus};
+use tivisor::clock::ClockState;
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Identity};
 use tivisor::control::Control;
 use tivisor::host::Host;
-use tivisor::interrupts::{IoapicStateError, IrqLine};
+use tivisor::interrupts::{IoapicState, IoapicStateError, IrqLine};
 use tivisor::msix::{Msix, MsixPlace};
+use tivisor::pm_timer::PmTimer;
 use tivisor::range_map::AddressRange;
 use tivisor::serial::{self, Serial};
 use tivisor::topology::Topology;
-use tivisor::vcpu::Stop;
+use tivisor::vcpu::{Stop, Vcpu};
+use tivisor::vcpu_state::{LapicState, VcpuState};
 use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::vm::{Vm, VmBuilder};
 
@@ -789,6 +793,37 @@ impl<F: Fn(u8, u8) + Send + Sync> Device for SmpPort<F> {
     }
 }
 
+/// Creates vCPUs that begin at `smp_start`. Later, vCPU 0 runs `code`.
+fn smp_vcpus(vm: &Vm, xapic: bool, code: &[u8]) -> Vec<Vcpu> {
+    write_handlers(vm, smp_handler());
+    vm.write_ram(SMP_CODE, smp_start()).unwrap();
+    vm.write_ram(FIRST_VCPU_CODE, code).unwrap();
+    vm.write_ram(COUNTER, &[xapic.into(), 0]).unwrap();
+    // The descriptor of the table, and the table: nothing, and flat data.
+    let table: [u64; 2] = [0, 0x00cf_9300_0000_ffff];
+    vm.write_ram(COUNTER + 0x10, &[15, 0, 0x20, 0x20, 0, 0])
+        .unwrap();
+    vm.write_ram(COUNTER + 0x20, table.map(u64::to_le_bytes).as_flattened())
+        .unwrap();
+
+    let mut vcpus = vm.create_vcpus().unwrap();
+    let mut r = vcpus[0].registers().unwrap();
+    r.special.cs.selector = 0;
+    r.special.cs.base = 0;
+    r.general.rip = SMP_CODE;
+    r.general.rflags = 2;
+    vcpus[0].set_registers(&r).unwrap();
+    vcpus
+}
+
+fn wait_for_vcpus(vm: &Vm, count: usize) {
+    wait_until("all vCPUs are ready", || {
+        let mut ready = [0];
+        vm.read_ram(COUNTER + 1, &mut ready).unwrap();
+        usize::from(ready[0]) == count
+    });
+}
+
 /// Runs `test` while all vCPUs of `vm` wait for interrupts.
 fn run_smp(
     vm: &Vm,
@@ -808,26 +843,8 @@ fn run_smp_with(
     on_interrupt: impl Fn(u8, u8) + Send + Sync + 'static,
     test: impl FnOnce(),
 ) {
-    write_handlers(vm, smp_handler());
-    vm.write_ram(SMP_CODE, smp_start()).unwrap();
-    vm.write_ram(FIRST_VCPU_CODE, code).unwrap();
-    vm.write_ram(COUNTER, &[xapic.into(), 0]).unwrap();
-    // The descriptor of the table, and the table: nothing, and flat data.
-    let table: [u64; 2] = [0, 0x00cf_9300_0000_ffff];
-    vm.write_ram(COUNTER + 0x10, &[15, 0, 0x20, 0x20, 0, 0])
-        .unwrap();
-    vm.write_ram(COUNTER + 0x20, table.map(u64::to_le_bytes).as_flattened())
-        .unwrap();
-
-    let mut vcpus = vm.create_vcpus().unwrap();
+    let vcpus = smp_vcpus(vm, xapic, code);
     let count = vcpus.len();
-    let mut r = vcpus[0].registers().unwrap();
-    r.special.cs.selector = 0;
-    r.special.cs.base = 0;
-    r.general.rip = SMP_CODE;
-    r.general.rflags = 2;
-    vcpus[0].set_registers(&r).unwrap();
-
     let (bus, mut editor) = DeviceBus::new(vm.address_map().clone());
     vm.interrupts().attach(&mut editor).unwrap();
     editor
@@ -839,11 +856,7 @@ fn run_smp_with(
     let control = Control::new(editor).0;
     let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), control).unwrap();
     threads.resume(TIMEOUT).unwrap();
-    wait_until("all vCPUs are ready", || {
-        let mut ready = [0];
-        vm.read_ram(COUNTER + 1, &mut ready).unwrap();
-        usize::from(ready[0]) == count
-    });
+    wait_for_vcpus(vm, count);
     // If this panics, dropping `threads` ends the guest.
     test();
     let ended = threads.end(TIMEOUT).unwrap();
@@ -958,6 +971,405 @@ fn another_vcpu_can_use_the_vector_of_a_level_interrupt() {
         "{} level-triggered interrupts for {COUNT} requests",
         levels.load(Ordering::SeqCst)
     );
+}
+
+/// The vectors of `CHANGING_PIN`. They have a lower priority than `VECTOR`.
+const CHANGING: std::ops::Range<u8> = 0x30..0x40;
+const CHANGING_PIN: u8 = 6;
+const EDGE_PIN: u8 = 7;
+/// Its entry changes, but nobody uses it.
+const UNUSED_PIN: u8 = 8;
+/// The vCPU that gets edges with `VECTOR` if there are several.
+const EDGE_VCPU: u8 = 0;
+
+machine_code!(spin, ".code16", "2: pause", "jmp 2b");
+
+/// A guest with level-triggered interrupts that never end.
+#[derive(Debug, Clone, Copy)]
+struct Endless {
+    vcpus: u32,
+    xapic: bool,
+    /// The destination of `PIN`, which always uses `VECTOR`.
+    fixed: Option<u64>,
+    /// The destination of `CHANGING_PIN`. Each handler changes its vector before the EOI.
+    changing: Option<u64>,
+    /// Whether `EDGE_VCPU` gets edges with `VECTOR`, one after the other.
+    edges: bool,
+    /// Whether the vCPUs wait with HLT. Most tests are about the check of the EOIs, and
+    /// should not depend on how the vCPUs wait.
+    halts: bool,
+}
+
+const ENDLESS: [Endless; 4] = {
+    const ONE_VCPU: Endless = Endless {
+        vcpus: 1,
+        xapic: false,
+        fixed: Some(0),
+        changing: None,
+        edges: false,
+        halts: false,
+    };
+    const FOUR_VCPUS: Endless = Endless {
+        vcpus: 4,
+        xapic: false,
+        fixed: Some(1 << 56),
+        changing: Some(LOGICAL | LOWEST_PRIORITY | 0b1100 << 56),
+        edges: true,
+        halts: false,
+    };
+    [
+        ONE_VCPU,
+        Endless {
+            fixed: None,
+            changing: Some(0),
+            ..ONE_VCPU
+        },
+        FOUR_VCPUS,
+        Endless {
+            xapic: true,
+            ..FOUR_VCPUS
+        },
+    ]
+};
+
+/// The devices of one VM. Their lines are always active.
+struct EndlessDevices {
+    setup: Endless,
+    registers: Mutex<Registers>,
+    edge: Mutex<IrqLine>,
+    _levels: [IrqLine; 2],
+    /// Interrupts of `PIN`, of `CHANGING_PIN` and of `EDGE_PIN`.
+    counts: [AtomicU32; 3],
+}
+
+impl EndlessDevices {
+    fn new(vm: &Vm, setup: Endless) -> Self {
+        let line = |pin| {
+            let mut line = vm.interrupts().line(pin).unwrap();
+            line.set(true);
+            line
+        };
+        Self {
+            setup,
+            registers: Mutex::new(Registers::new(vm)),
+            edge: Mutex::new(line(EDGE_PIN)),
+            _levels: [PIN, CHANGING_PIN].map(line),
+            counts: Default::default(),
+        }
+    }
+
+    /// Does what the guest does when it starts, after its LAPICs are ready.
+    fn start(&self) {
+        let registers = self.registers.lock().unwrap();
+        if let Some(destination) = self.setup.fixed {
+            registers.set_entry(PIN, LEVEL | u64::from(VECTOR) | destination);
+        }
+        if let Some(destination) = self.setup.changing {
+            registers.set_entry(
+                CHANGING_PIN,
+                LEVEL | u64::from(CHANGING.start) | destination,
+            );
+        }
+        if self.setup.edges {
+            registers.set_entry(EDGE_PIN, u64::from(VECTOR) | u64::from(EDGE_VCPU) << 56);
+            self.raise_edge();
+        }
+    }
+
+    fn raise_edge(&self) {
+        let mut edge = self.edge.lock().unwrap();
+        edge.set(false);
+        edge.set(true);
+    }
+
+    fn interrupt(&self, vector: u8, vcpu: u8) {
+        let index = if CHANGING.contains(&vector) {
+            let next = CHANGING.start + (vector + 1 - CHANGING.start) % CHANGING.len() as u8;
+            let entry = LEVEL | u64::from(next) | self.setup.changing.unwrap();
+            self.registers
+                .lock()
+                .unwrap()
+                .set_entry(CHANGING_PIN, entry);
+            1
+        } else if self.setup.edges && vcpu == EDGE_VCPU {
+            // The new route makes KVM look for vectors in service.
+            let count = self.counts[2].load(Ordering::SeqCst);
+            let entry = u64::from(0x50 + count as u8 % 2) | 3 << 56;
+            self.registers.lock().unwrap().set_entry(UNUSED_PIN, entry);
+            self.raise_edge();
+            2
+        } else {
+            assert_eq!(vector, VECTOR);
+            0
+        };
+        self.counts[index].fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn counts(&self) -> [u32; 3] {
+        self.counts.each_ref().map(|c| c.load(Ordering::SeqCst))
+    }
+
+    /// Which of the counts must grow.
+    fn used(&self) -> [bool; 3] {
+        let setup = &self.setup;
+        [setup.fixed.is_some(), setup.changing.is_some(), setup.edges]
+    }
+}
+
+/// A VM with an [`Endless`] guest.
+struct EndlessVm {
+    // Before the VM, so that the threads end first.
+    threads: VcpuThreads,
+    devices: Arc<EndlessDevices>,
+    vm: Vm,
+}
+
+impl EndlessVm {
+    fn new(setup: Endless) -> Self {
+        let vm = vm_with(setup.vcpus);
+        let vcpus = smp_vcpus(&vm, setup.xapic, if setup.halts { wait() } else { spin() });
+        if !setup.halts {
+            // The other vCPUs, too.
+            let hlt = smp_start().len() as u64 - 3;
+            let mut code = [0; 3];
+            vm.read_ram(SMP_CODE + hlt, &mut code).unwrap();
+            assert_eq!(code, [0xf4, 0xeb, 0xfd]); // hlt; jmp to it
+            vm.write_ram(SMP_CODE + hlt, &[0x90]).unwrap(); // nop
+        }
+        let mut new = Self::with(vm, vcpus, setup);
+        new.threads.resume(TIMEOUT).unwrap();
+        wait_for_vcpus(&new.vm, setup.vcpus as usize);
+        new.devices.start();
+        new
+    }
+
+    /// Creates the devices and the threads.
+    fn with(vm: Vm, vcpus: Vec<Vcpu>, setup: Endless) -> Self {
+        let devices = Arc::new(EndlessDevices::new(&vm, setup));
+        let (bus, mut editor) = DeviceBus::new(vm.address_map().clone());
+        vm.interrupts().attach(&mut editor).unwrap();
+        let for_port = Arc::clone(&devices);
+        let port = SmpPort(move |vector, vcpu| for_port.interrupt(vector, vcpu));
+        editor.add_ports(0xf0, 2, Arc::new(port)).unwrap();
+        let threads = VcpuThreads::new(vcpus, Arc::new(bus), Control::new(editor).0);
+        Self {
+            threads: threads.unwrap(),
+            devices,
+            vm,
+        }
+    }
+
+    /// Waits for any moment, or for one soon after a handler has begun. The EOI is then near.
+    fn spin(&mut self, random: u64) {
+        let any_moment = random.is_multiple_of(4);
+        let range = if any_moment { 100_000 } else { 10_000 };
+        let before = self.devices.counts();
+        let start = Instant::now();
+        while !any_moment && self.devices.counts() == before {
+            if start.elapsed() >= TIMEOUT {
+                panic!("no interrupt after {before:?}\n{}", self.describe());
+            }
+            std::hint::spin_loop();
+        }
+        let end = Instant::now() + Duration::from_nanos((random >> 8) % range);
+        while Instant::now() < end {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Waits until each input has caused more interrupts.
+    fn wait_for_interrupts(&mut self) {
+        let before = self.devices.counts();
+        let used = self.devices.used();
+        for (index, _) in used.iter().enumerate().filter(|(_, used)| **used) {
+            let start = Instant::now();
+            while self.devices.counts()[index].wrapping_sub(before[index]) < 3 {
+                if start.elapsed() >= TIMEOUT {
+                    let now = self.devices.counts();
+                    let state = self.describe();
+                    panic!("input {index}: {before:?} {now:?}\n{state}");
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// Where the interrupts are. If the EOIs were checked wrongly, an input waits for an EOI,
+    /// and no LAPIC has its interrupt. Otherwise, a LAPIC still has it.
+    fn describe(&mut self) -> String {
+        let (vcpus, ioapic) = self.pause();
+        let mut text = format!("{:?}\n", self.devices.setup);
+        for (index, pin) in ioapic.pins.iter().enumerate() {
+            if pin.route.is_some() {
+                text += &format!("input {index}: {pin:x?}\n");
+            }
+        }
+        for vcpu in &vcpus {
+            let vectors = |has: fn(&LapicState, u8) -> bool| -> Vec<u8> {
+                (0..=255).filter(|&v| has(&vcpu.lapic, v)).collect()
+            };
+            text += &format!(
+                "vCPU {}: state {}, RIP {:#x}, IRR {:x?}, ISR {:x?}, TMR {:x?}\n",
+                vcpu.id,
+                vcpu.mp_state,
+                vcpu.general.rip,
+                vectors(LapicState::is_requested),
+                vectors(LapicState::is_in_service),
+                vectors(LapicState::is_level_triggered),
+            );
+        }
+        text
+    }
+
+    fn pause(&mut self) -> (Vec<VcpuState>, IoapicState) {
+        let paused = self.threads.pause(TIMEOUT).unwrap();
+        let vcpus = paused.on_each(Vcpu::state).unwrap();
+        let vcpus = vcpus.into_iter().map(Result::unwrap).collect();
+        (vcpus, self.vm.interrupts().state())
+    }
+
+    /// Creates a new VM with the RAM of this one, which must be paused.
+    fn moved(&self, vcpus: Vec<VcpuState>, ioapic: &IoapicState) -> Self {
+        let setup = self.devices.setup;
+        let vm = vm_with(setup.vcpus);
+        let mut ram = vec![0; RAM_SIZE as usize];
+        self.vm.read_ram(0, &mut ram).unwrap();
+        vm.write_ram(0, &ram).unwrap();
+        let prepared = vm.create_vcpus_to_restore().unwrap().prepare(vcpus);
+        let prepared = prepared.unwrap();
+        // The guest uses no clock, so it does not matter that they begin at 0 again.
+        let host_khz = vm.tsc_frequency().unwrap().host_khz();
+        let clocks = ClockState {
+            kvmclock: 0,
+            tsc: vec![0; setup.vcpus as usize],
+            tsc_khz: host_khz,
+            host_khz,
+            tsc_was_scaled: false,
+            tsc_offsets: Vec::new(),
+            pm_timer: 0,
+            real_time: 0,
+            was_common: true,
+            error: 0,
+        };
+        let timed = prepared.set_clocks(&clocks, Duration::ZERO, &PmTimer::new());
+        let vcpus = timed.unwrap().finish().unwrap().vcpus;
+        let mut new = Self::with(vm, vcpus, setup);
+        new.vm.interrupts().restore(ioapic).unwrap();
+        new.threads.resume(TIMEOUT).unwrap();
+        new
+    }
+
+    fn end(self) {
+        let ended = self.threads.end(TIMEOUT).unwrap();
+        assert!(ended.failures.is_empty(), "{:?}", ended.failures);
+    }
+}
+
+fn accept_eois(ioapic: &mut IoapicState, vcpus: &[VcpuState]) -> usize {
+    ioapic.accept_unreported_eois(vcpus.iter().map(|vcpu| &vcpu.lapic))
+}
+
+/// Stops the guest at random moments, and moves it to a new VM each time, or lets it continue.
+fn move_endless_interrupts(setup: Endless, moves: u32) {
+    let mut guest = EndlessVm::new(setup);
+    let mut state = 1;
+    let [mut corrected, mut unfinished, mut pauses] = [0; 3];
+    for moved in 0..moves {
+        loop {
+            guest.wait_for_interrupts();
+            guest.spin(random(&mut state));
+            let (vcpus, before) = guest.pause();
+            let halted = vcpus
+                .iter()
+                .any(|vcpu| vcpu.mp_state == KVM_MP_STATE_HALTED);
+            let mut ioapic = before.clone();
+            let accepted = accept_eois(&mut ioapic, &vcpus);
+            corrected += accepted;
+            unfinished += ioapic.pins.iter().filter(|pin| pin.remote_irr).count();
+            pauses += 1;
+            // The guest that was stopped still gets the reports.
+            assert_eq!(guest.vm.interrupts().state(), before, "after {moved} moves");
+            // The EOIs without a report are rare, and a new VM takes long.
+            let is_right_moment = if setup.halts {
+                halted
+            } else {
+                accepted > 0 || random(&mut state).is_multiple_of(16)
+            };
+            if is_right_moment {
+                let new = guest.moved(vcpus, &ioapic);
+                std::mem::replace(&mut guest, new).end();
+                break;
+            }
+            guest.threads.resume(TIMEOUT).unwrap();
+        }
+    }
+    guest.wait_for_interrupts();
+    guest.end();
+    println!(
+        "{setup:?}: {moves} moves, {pauses} pauses, {corrected} EOIs without a report, \
+         {unfinished} unfinished interrupts"
+    );
+}
+
+#[test]
+fn level_interrupts_continue_in_a_new_vm() {
+    for setup in ENDLESS {
+        move_endless_interrupts(setup, 100);
+    }
+}
+
+/// Each move happens while at least one vCPU is halted.
+#[test]
+fn level_interrupts_continue_after_a_move_during_hlt() {
+    for setup in ENDLESS.into_iter().filter(|setup| setup.vcpus > 1) {
+        let setup = Endless {
+            halts: true,
+            ..setup
+        };
+        move_endless_interrupts(setup, 20);
+    }
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn level_interrupts_continue_in_a_new_vm_long() {
+    std::thread::scope(|s| {
+        for setup in ENDLESS {
+            s.spawn(move || move_endless_interrupts(setup, 10_000));
+        }
+    });
+}
+
+/// The correction is needed, and it makes the difference.
+#[test]
+fn an_unreported_eoi_would_stop_the_interrupt() {
+    let mut guest = EndlessVm::new(ENDLESS[0]);
+    let mut state = 1;
+    let mut pauses = 0;
+    let (vcpus, before, corrected) = loop {
+        // On the hosts where this was measured, it takes some hundred.
+        pauses += 1;
+        assert!(pauses < 100_000, "KVM reported every EOI");
+        guest.wait_for_interrupts();
+        guest.spin(random(&mut state));
+        let (vcpus, before) = guest.pause();
+        let mut ioapic = before.clone();
+        if accept_eois(&mut ioapic, &vcpus) > 0 {
+            break (vcpus, before, ioapic);
+        }
+        guest.threads.resume(TIMEOUT).unwrap();
+    };
+    let wrong = guest.moved(vcpus.clone(), &before);
+    std::thread::sleep(WATCH);
+    assert_eq!(wrong.devices.counts(), [0; 3]);
+    wrong.end();
+    let mut right = guest.moved(vcpus, &corrected);
+    right.wait_for_interrupts();
+    right.end();
+    // The old VM can still continue.
+    guest.threads.resume(TIMEOUT).unwrap();
+    guest.wait_for_interrupts();
+    guest.end();
 }
 
 const MSIX_BAR: u64 = 0xfed4_0000;

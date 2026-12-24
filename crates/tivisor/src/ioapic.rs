@@ -10,6 +10,8 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use crate::vcpu_state::LapicState;
+
 /// Number of interrupt inputs.
 pub(crate) const PINS: usize = 24;
 
@@ -124,6 +126,8 @@ pub struct PinState {
 
 /// The state of the IOAPIC, for saving and restoring a VM (S-L1, S-L2).
 ///
+/// Before it can be restored in another VM, [`Self::accept_unreported_eois`] has to correct it.
+///
 /// These parts of the IOAPIC are not in the state:
 ///
 /// - Which devices request an interrupt. The devices know it, and set their lines again.
@@ -178,6 +182,39 @@ impl std::error::Error for IoapicStateError {
 }
 
 impl IoapicState {
+    /// Clears Remote IRR where the guest has already executed the EOI. `lapics` are those of
+    /// all vCPUs, from the same moment. Returns the number of inputs that were corrected.
+    ///
+    /// KVM can keep the report of an EOI until the vCPU runs again, and then the report is not
+    /// in any state that can be saved. In another VM, the input would wait for it forever. So
+    /// an interrupt is only unfinished if a LAPIC still has the vector that was sent, as a
+    /// level-triggered interrupt (S-L1). If the device still requests one, the restore sends
+    /// it again.
+    ///
+    /// The IOAPIC of the VM that was stopped must stay as it is, because it gets the report
+    /// when the VM continues.
+    pub fn accept_unreported_eois<'a>(
+        &mut self,
+        lapics: impl IntoIterator<Item = &'a LapicState, IntoIter: Clone>,
+    ) -> usize {
+        let lapics = lapics.into_iter();
+        let mut corrected = 0;
+        for pin in &mut self.pins {
+            // Not the vector of the entry, which the guest may have changed since.
+            let is_unfinished = pin.route.map(Msi::vector).is_some_and(|vector| {
+                lapics.clone().any(|lapic| {
+                    (lapic.is_requested(vector) || lapic.is_in_service(vector))
+                        && lapic.is_level_triggered(vector)
+                })
+            });
+            if pin.remote_irr && !is_unfinished {
+                pin.remote_irr = false;
+                corrected += 1;
+            }
+        }
+        corrected
+    }
+
     /// Fails if no guest can bring the IOAPIC into this state.
     pub(crate) fn check(&self) -> Result<(), IoapicStateError> {
         if self.id > (ID_MASK >> 24) as u8 {
@@ -1244,5 +1281,66 @@ mod tests {
             assert!(m.sink.sent.iter().all(|(_, msi)| msi.is_interrupt()));
         }
         assert!((5_000..19_000).contains(&accepted), "{accepted}");
+    }
+
+    #[test]
+    fn unreported_eois_are_found_in_the_lapics() {
+        const IN_SERVICE: usize = 0x100;
+        const TRIGGER_MODE: usize = 0x180;
+        const REQUEST: usize = 0x200;
+        let lapic = |bits: &[(usize, u64)]| {
+            let mut bytes = [0; 1024];
+            for &(first, vector) in bits {
+                let n = vector as usize;
+                bytes[first + n / 32 * 16 + n % 32 / 8] |= 1 << (n % 8);
+            }
+            LapicState::from_bytes(bytes)
+        };
+        let idle = lapic(&[]);
+        // The guest has changed the vector since the interrupt was sent.
+        let mut m = Machine::with_entry(LEVEL | VECTOR);
+        m.request(true);
+        m.set_entry(PIN, LEVEL | 0x55);
+        // This pin is not unfinished, whatever the LAPICs say.
+        m.set_entry(PIN + 1, LEVEL | VECTOR);
+        let saved = m.state();
+
+        for (bits, finished) in [
+            (vec![(REQUEST, VECTOR), (TRIGGER_MODE, VECTOR)], false),
+            (vec![(IN_SERVICE, VECTOR), (TRIGGER_MODE, VECTOR)], false),
+            (vec![], true),
+            // From the last interrupt, which has ended.
+            (vec![(TRIGGER_MODE, VECTOR)], true),
+            // Edge-triggered, so it is not the one of this pin.
+            (vec![(REQUEST, VECTOR)], true),
+            (vec![(IN_SERVICE, VECTOR)], true),
+            (vec![(IN_SERVICE, VECTOR), (TRIGGER_MODE, VECTOR + 1)], true),
+            // The vector that comes next.
+            (vec![(IN_SERVICE, 0x55), (TRIGGER_MODE, 0x55)], true),
+        ] {
+            let used = lapic(&bits);
+            for lapics in [[&used, &idle, &idle], [&idle, &idle, &used]] {
+                let mut state = saved.clone();
+                assert_eq!(state.accept_unreported_eois(lapics), finished.into());
+                let mut expected = saved.clone();
+                expected.pins[PIN].remote_irr = !finished;
+                assert_eq!(state, expected, "{bits:x?}");
+                assert_eq!(state.check(), Ok(()));
+                // Only the first call finds something.
+                assert_eq!(state.accept_unreported_eois(lapics), 0);
+            }
+        }
+        // The trigger mode counts only on the same vCPU.
+        let mut state = saved.clone();
+        let split = [
+            lapic(&[(REQUEST, VECTOR)]),
+            lapic(&[(TRIGGER_MODE, VECTOR)]),
+        ];
+        assert_eq!(state.accept_unreported_eois(&split), 1);
+        // The IOAPIC itself still waits for the report.
+        assert_eq!(m.state(), saved);
+        assert_eq!(m.sent(), [VECTOR]);
+        m.eoi(VECTOR);
+        assert_eq!(m.sent(), [0x55]);
     }
 }
