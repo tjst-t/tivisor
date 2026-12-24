@@ -8,11 +8,21 @@ use std::path::{Path, PathBuf};
 /// The fetched kernel, or the one that `TIVISOR_TEST_KERNEL` names. Other versions can
 /// boot and still fail a test, because they word some messages differently.
 pub fn kernel() -> Vec<u8> {
-    let fetched = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/test-kernel/vmlinuz");
-    let path = std::env::var_os("TIVISOR_TEST_KERNEL").map_or(fetched, PathBuf::from);
+    fetched("TIVISOR_TEST_KERNEL", "vmlinuz")
+}
+
+/// The driver for virtio-rng, which is a module of that kernel. `TIVISOR_TEST_VIRTIO_RNG`
+/// can name another one.
+pub fn virtio_rng_module() -> Vec<u8> {
+    fetched("TIVISOR_TEST_VIRTIO_RNG", "virtio-rng.ko.zst")
+}
+
+fn fetched(variable: &str, name: &str) -> Vec<u8> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/test-kernel");
+    let path = std::env::var_os(variable).map_or(directory.join(name), PathBuf::from);
     std::fs::read(&path).unwrap_or_else(|e| {
         panic!(
-            "cannot read the test kernel {}: {e}\nRun scripts/fetch-test-kernel.sh first.",
+            "cannot read {}: {e}\nRun scripts/fetch-test-kernel.sh first.",
             path.display()
         )
     })
@@ -75,8 +85,14 @@ pub fn elf(code: &[u8]) -> Vec<u8> {
 
 /// A cpio archive in the `newc` format with one executable file.
 pub fn cpio(name: &str, content: &[u8]) -> Vec<u8> {
+    cpio_files(&[(name, content)])
+}
+
+/// A cpio archive in the `newc` format with executable files.
+pub fn cpio_files(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut archive = Vec::new();
-    for (name, mode, content) in [(name, 0o100_755, content), ("TRAILER!!!", 0, &[])] {
+    let files = files.iter().map(|&(name, file)| (name, 0o100_755, file));
+    for (name, mode, content) in files.chain([("TRAILER!!!", 0, &[][..])]) {
         archive.extend(b"070701");
         let name_size = name.len() + 1;
         for value in [1, mode, 0, 0, 1, 0, content.len(), 0, 0, 0, 0, name_size, 0] {
@@ -174,4 +190,43 @@ pub fn program_output(text: &str) -> String {
         };
     }
     output + rest
+}
+
+/// Fails if the kernel complains about something.
+pub fn has_no_problems(text: &str) {
+    for problem in [
+        "WARNING:",
+        "BUG:",
+        "Call Trace",
+        "Firmware Bug",
+        "Firmware Warn",
+        "FW_BUG",
+        "stall",
+        "lockup",
+        "not responding",
+        "failed to come online",
+        "CPU topo:  Boot",
+        "TSC synchronization",
+        "MTRR: Disabled",
+        "mtrr: your CPUs",
+        "Disabled fast string",
+        "Marking TSC unstable",
+        "Marking clocksource",
+        "APIC timer disabled",
+        "MADT or MP tables are not detected",
+        "nobody cared",
+        "ACPI Error",
+        "ACPI Warning",
+        "ACPI BIOS",
+        "ACPI Exception",
+        "ACPI: Unable",
+        "AcpiEnable",
+        "PCI: Fatal",
+        "PCI: not using",
+        "PCI: Ignoring",
+        "conflict",
+        "can't claim",
+    ] {
+        assert!(!text.contains(problem), "{problem:?} in:\n{text}");
+    }
 }

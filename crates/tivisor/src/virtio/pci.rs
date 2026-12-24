@@ -1,0 +1,653 @@
+//! Connects a [`Backend`] to PCI: BAR, capabilities, interrupts and notifications (S-Q2).
+
+use std::fmt;
+use std::io;
+use std::os::fd::BorrowedFd;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+use super::registers::{self, Registers, Start, Work, common};
+use super::rng::Rng;
+use super::thread::{self, DeviceThread, Signal};
+use super::{BATCH, Backend, Description, Fault, Queues, Turn};
+use crate::bus::ConfigChange;
+use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
+use crate::ioapic::Msi;
+use crate::memory::GuestMemory;
+use crate::msix::{Msix, MsixPlace};
+use crate::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations};
+use crate::range_map::AddressRange;
+use crate::virtqueue::{Batch, Queue, QueueOptions};
+use crate::vm::Vm;
+
+const VENDOR: u16 = 0x1af4;
+/// The device ID is this plus the device type.
+const FIRST_DEVICE_ID: u16 = 0x1040;
+/// The drivers for Windows look for exactly this subsystem and revision.
+const SUBSYSTEM: u16 = 0x1100;
+const REVISION: u8 = 1;
+
+// The only BAR (D-30). Each part has a page of its own.
+pub(super) const BAR: u8 = 0;
+const BAR_SIZE: u64 = 0x1_0000;
+pub(super) const COMMON: u64 = 0x0000;
+pub(super) const ISR: u64 = 0x1000;
+pub(super) const CONFIG: u64 = 0x2000;
+pub(super) const NOTIFY: u64 = 0x3000;
+pub(super) const PENDING_BITS: u64 = 0x4000;
+pub(super) const VECTOR_TABLE: u64 = 0x8000;
+
+/// Distance between the places for notifications of two queues.
+pub(super) const NOTIFY_MULTIPLIER: u64 = 4;
+
+/// All virtio capabilities are vendor-specific.
+const CAPABILITY_ID: u8 = 0x09;
+// Offsets in a virtio capability.
+const CAPABILITY_BAR: usize = 4;
+const CAPABILITY_OFFSET: usize = 8;
+const CAPABILITY_LEN: usize = 12;
+/// What follows the fields that all virtio capabilities have.
+const CAPABILITY_EXTRA: usize = 16;
+
+/// The PCI status register has this bit in its lower byte.
+const PCI_STATUS: usize = 0x06;
+const PCI_INTERRUPT_STATUS: u8 = 1 << 3;
+
+/// Starts or ends that KVM signals an event when the guest writes to an address.
+pub(super) type SetIoeventfd =
+    Box<dyn Fn(u64, BorrowedFd<'_>, bool) -> io::Result<()> + Send + Sync>;
+
+/// What a device needs from the VM.
+pub(super) struct Host {
+    pub(super) memory: Arc<GuestMemory>,
+    /// Returns whether a vCPU accepted the message.
+    pub(super) send_message: Box<dyn Fn(Msi) -> bool + Send + Sync>,
+    pub(super) set_ioeventfd: SetIoeventfd,
+}
+
+impl Host {
+    fn of(vm: &Vm) -> Self {
+        let interrupts = vm.interrupts().clone();
+        let vm_fd = vm.keep_alive();
+        Self {
+            memory: vm.ram(),
+            send_message: Box::new(move |msi| interrupts.send_message(msi)),
+            set_ioeventfd: Box::new(move |address, event, add| {
+                vm_fd.set_ioeventfd(address, event, add)
+            }),
+        }
+    }
+}
+
+/// Whether the device works.
+#[derive(Debug)]
+enum State {
+    /// The driver has not started the device, or the device has failed.
+    Stopped,
+    /// The driver has started the device, but the device may not access RAM yet (S-E7).
+    Starting(Start),
+    Running,
+}
+
+/// Everything that the device thread and the control thread share.
+struct Engine {
+    backend: Box<dyn Backend>,
+    queues: Queues,
+    state: State,
+    /// Whether the device may access RAM.
+    bus_master: bool,
+    /// A reset waits for the end of I/O.
+    resetting: bool,
+    /// To complete when the backend has no I/O.
+    waiting: Vec<IoCompletion>,
+}
+
+/// The device without its PCI function. The device thread keeps it.
+struct Core {
+    memory: Arc<GuestMemory>,
+    msix: Msix,
+    registers: Mutex<Registers>,
+    engine: Mutex<Engine>,
+    signal: Signal,
+    failures: OnceLock<FailureReporter>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Core {
+    fn registers(&self) -> MutexGuard<'_, Registers> {
+        lock(&self.registers)
+    }
+
+    /// Completes everything that waits for the end of I/O, if there is none.
+    fn finish_io(&self, engine: &mut Engine) {
+        if engine.backend.has_io() {
+            return;
+        }
+        if std::mem::take(&mut engine.resetting) {
+            engine.backend.reset();
+            // The queues are gone, so nothing requests another interrupt. Only now may the
+            // guest see the end of the reset (S-Q4).
+            self.msix.discard_pending();
+            self.registers().reset();
+        }
+        engine.waiting.drain(..).for_each(IoCompletion::complete);
+    }
+
+    fn start_if_allowed(&self, engine: &mut Engine, operations: &mut SlowOperations) {
+        if !engine.bus_master {
+            return;
+        }
+        let start = match std::mem::replace(&mut engine.state, State::Stopped) {
+            State::Starting(start) => start,
+            other => {
+                engine.state = other;
+                return;
+            }
+        };
+        if let Err(e) = engine.backend.start(start.features, operations) {
+            self.fail(engine, &Fault::Host(e));
+            return;
+        }
+        let queues = start.rings.into_iter().enumerate().map(|(index, ring)| {
+            let limits = engine.backend.queue_limits(index);
+            let options = QueueOptions {
+                event_index: start.features & super::EVENT_INDEX != 0,
+                max_request: limits.max_request,
+                budget: limits.budget,
+            };
+            ring.map(|ring| Queue::start(ring, options))
+        });
+        engine.queues = Queues {
+            list: queues.collect(),
+            first: 0,
+        };
+        engine.state = State::Running;
+        // The guest can have added requests already.
+        self.signal.send();
+    }
+
+    /// Stops the device until the guest resets it (S-Q5). The driver has set DRIVER_OK, so
+    /// it gets an interrupt.
+    fn fail(&self, engine: &mut Engine, fault: &Fault) {
+        engine.state = State::Stopped;
+        engine.queues = Queues::default();
+        self.registers().set_needs_reset();
+        self.config_interrupt();
+        self.report(fault);
+    }
+
+    fn report(&self, fault: &Fault) {
+        if let Some(failures) = self.failures.get() {
+            failures.report(fault.to_string());
+        }
+    }
+
+    /// Tells the driver that the configuration or the status has changed. Called with the
+    /// lock of the engine.
+    fn config_interrupt(&self) {
+        let vector = {
+            let mut registers = self.registers();
+            registers.add_to_isr(registers::CONFIG_INTERRUPT);
+            registers.config_vector()
+        };
+        self.msix.request(vector);
+    }
+
+    /// Sends the interrupts for all requests that were returned. Called with the lock of
+    /// the engine.
+    fn queue_interrupts(&self, queues: &mut Queues) {
+        for (index, queue) in queues.list.iter_mut().enumerate() {
+            if queue.as_mut().is_some_and(Queue::needs_interrupt) {
+                let vector = self.registers().queue_vector(index);
+                if !self.msix.request(vector) {
+                    self.registers().add_to_isr(registers::QUEUE_INTERRUPT);
+                }
+            }
+        }
+    }
+
+    /// Changes the device configuration and tells the driver, if it has started the device.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the first device whose configuration changes"
+        )
+    )]
+    fn change_config(&self, change: impl FnOnce(&mut [u8])) {
+        let _engine = lock(&self.engine);
+        let started = {
+            let mut registers = self.registers();
+            registers.change_config(change);
+            registers.status() & registers::DRIVER_OK != 0
+        };
+        if started {
+            self.config_interrupt();
+        }
+    }
+
+    /// Does what the driver asked for with the status register.
+    fn apply_registers(
+        &self,
+        operations: &mut SlowOperations,
+        wait_for_io: &mut dyn FnMut() -> IoCompletion,
+    ) {
+        // Usually there is nothing to do. Then this must not wait for the device thread.
+        // Only the control thread takes work out, so none is lost.
+        if !self.registers().has_work() {
+            return;
+        }
+        let engine = &mut *lock(&self.engine);
+        // This is also called for changes of other devices while the reset waits. A second
+        // write of 0 waits for the same reset.
+        if engine.resetting {
+            return;
+        }
+        let work = self.registers().work();
+        match work {
+            None => {}
+            Some(Work::Start(start)) => {
+                engine.state = State::Starting(start);
+                self.start_if_allowed(engine, operations);
+            }
+            Some(Work::Reset) => {
+                engine.state = State::Stopped;
+                engine.queues = Queues::default();
+                engine.resetting = true;
+                engine.waiting.push(wait_for_io());
+                self.finish_io(engine);
+            }
+        }
+    }
+
+    fn enable_bus_master(&self, operations: &mut SlowOperations) {
+        let engine = &mut *lock(&self.engine);
+        engine.bus_master = true;
+        self.msix.set_bus_master(true);
+        self.start_if_allowed(engine, operations);
+        // Notifications and the ends of I/O had no effect until now.
+        self.signal.send();
+    }
+
+    fn disable_bus_master(&self, io: IoCompletion) {
+        let engine = &mut *lock(&self.engine);
+        engine.bus_master = false;
+        self.msix.set_bus_master(false);
+        engine.waiting.push(io);
+        self.finish_io(engine);
+    }
+
+    /// Ends all use of the queues, because the VM is gone.
+    fn close(&self) {
+        let mut engine = lock(&self.engine);
+        engine.state = State::Stopped;
+        engine.queues = Queues::default();
+    }
+}
+
+impl thread::Work for Core {
+    fn run(&self) -> bool {
+        let engine = &mut *lock(&self.engine);
+        self.finish_io(engine);
+        if !engine.bus_master || !matches!(engine.state, State::Running) {
+            return false;
+        }
+        let Engine {
+            backend, queues, ..
+        } = engine;
+        queues.next_turn();
+        let mut batch = Batch::new(BATCH);
+        // A panic ends only this device. Its reset gives the backend a new start.
+        let result = catch_unwind(AssertUnwindSafe(|| backend.process(queues, &mut batch)));
+        self.queue_interrupts(queues);
+        match result.unwrap_or(Err(Fault::Bug)) {
+            Ok(turn) => turn == Turn::Again,
+            Err(fault) => {
+                self.fail(engine, &fault);
+                false
+            }
+        }
+    }
+
+    fn has_io(&self) -> bool {
+        lock(&self.engine).backend.has_io()
+    }
+}
+
+/// A virtio device as a PCI function.
+pub struct VirtioPci {
+    core: Arc<Core>,
+    space: Mutex<ConfigSpace>,
+    /// Offset of the capability for accesses through the configuration space.
+    window: usize,
+    config_len: u64,
+    queue_count: u64,
+    set_ioeventfd: SetIoeventfd,
+    /// How many queues, from the first, KVM reports notifications for.
+    ioeventfds: Mutex<u64>,
+    /// Ends when the last device is gone.
+    _thread: Arc<DeviceThread>,
+}
+
+impl fmt::Debug for VirtioPci {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VirtioPci")
+            .field("registers", &self.core.registers)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VirtioPci {
+    /// A device that gives the guest random numbers of the host.
+    pub fn rng(vm: &Vm, thread: &Arc<DeviceThread>) -> io::Result<Arc<Self>> {
+        Self::new(Host::of(vm), thread, &Rng::description(), |signal| {
+            Ok(Box::new(Rng::new(signal)?))
+        })
+    }
+
+    /// Creates a device. `create` builds its backend, which can keep the signal.
+    ///
+    /// Panics if the description is not possible: at least one queue is needed, and at most
+    /// 127, because of the limit for MSI-X vectors.
+    pub(super) fn new(
+        host: Host,
+        thread: &Arc<DeviceThread>,
+        description: &Description,
+        create: impl FnOnce(Signal) -> io::Result<Box<dyn Backend>>,
+    ) -> io::Result<Arc<Self>> {
+        const PAGE: u64 = 0x1000;
+        let config_len = description.config.len() as u64;
+        assert!((4..=PAGE).contains(&config_len));
+        let queue_count = description.queue_sizes.len() as u64;
+        // One for each queue and one for changes of the configuration.
+        let vectors = queue_count as u16 + 1;
+
+        let mut space = ConfigSpace::new(&Identity {
+            vendor: VENDOR,
+            device: FIRST_DEVICE_ID + description.device_type,
+            revision: REVISION,
+            class: description.class,
+            subsystem_vendor: VENDOR,
+            subsystem: SUBSYSTEM,
+        });
+        let kind = BarKind::Memory64 { prefetchable: true };
+        let size = BAR_SIZE;
+        space.add_bar(BAR, Bar { kind, size });
+        // The guest sees the order, so it must stay as it is.
+        let multiplier = (NOTIFY_MULTIPLIER as u32).to_le_bytes();
+        let notify_len = queue_count * NOTIFY_MULTIPLIER;
+        add_capability(&mut space, 1, COMMON, common::LEN, &[]);
+        add_capability(&mut space, 2, NOTIFY, notify_len, &multiplier);
+        add_capability(&mut space, 3, ISR, 1, &[]);
+        add_capability(&mut space, 4, CONFIG, config_len, &[]);
+        let window = add_capability(&mut space, 5, 0, 0, &[0; 4]);
+        space.make_writable(window + CAPABILITY_BAR, [0xff]);
+        space.make_writable(window + CAPABILITY_OFFSET, [0xff; 12]);
+        let place = MsixPlace {
+            bar: BAR,
+            table: VECTOR_TABLE as u32,
+            pending_bits: PENDING_BITS as u32,
+        };
+        let msix = Msix::with_sender(host.send_message, &mut space, vectors, place);
+
+        let core = thread.add(|signal| {
+            Ok(Core {
+                memory: host.memory,
+                msix,
+                registers: Mutex::new(Registers::new(description, vectors)),
+                engine: Mutex::new(Engine {
+                    backend: create(signal.clone())?,
+                    queues: Queues::default(),
+                    state: State::Stopped,
+                    bus_master: false,
+                    resetting: false,
+                    waiting: Vec::new(),
+                }),
+                signal,
+                failures: OnceLock::new(),
+            })
+        })?;
+        Ok(Arc::new(Self {
+            core,
+            space: Mutex::new(space),
+            window,
+            config_len,
+            queue_count,
+            set_ioeventfd: host.set_ioeventfd,
+            ioeventfds: Mutex::new(0),
+            _thread: Arc::clone(thread),
+        }))
+    }
+
+    /// The number of interrupts that no vCPU accepted ([`Msix::lost_messages`]).
+    pub fn lost_messages(&self) -> u64 {
+        self.core.msix.lost_messages()
+    }
+
+    #[cfg(test)]
+    pub(super) fn memory_for_test(&self) -> &GuestMemory {
+        &self.core.memory
+    }
+
+    #[cfg(test)]
+    pub(super) fn change_config_for_test(&self, change: impl FnOnce(&mut [u8])) {
+        self.core.change_config(change);
+    }
+
+    /// Finds the part of the BAR that contains the whole access, and the offset in there.
+    /// The parts for MSI-X are not included.
+    fn find(&self, offset: u64, len: usize) -> Option<(Part, u64)> {
+        let end = offset.checked_add(len as u64)?;
+        [
+            (Part::Common, COMMON, common::LEN),
+            (Part::Isr, ISR, 1),
+            (Part::Config, CONFIG, self.config_len),
+            (Part::Notify, NOTIFY, self.queue_count * NOTIFY_MULTIPLIER),
+        ]
+        .into_iter()
+        .find(|&(_, start, len)| offset >= start && end <= start + len)
+        .map(|(part, start, _)| (part, offset - start))
+    }
+
+    fn read_part(&self, part: Part, offset: u64, data: &mut [u8]) {
+        let mut registers = self.core.registers();
+        match part {
+            Part::Common => registers.read_common(offset, data),
+            Part::Isr => data.fill(registers.take_isr()),
+            Part::Config => registers.read_config(offset, data),
+            Part::Notify => {}
+        }
+    }
+
+    fn write_part(&self, part: Part, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        match part {
+            Part::Common => {
+                let mut registers = self.core.registers();
+                match registers.write_common(&self.core.memory, offset, data) {
+                    Ok(work) => return work.then_some(ConfigChange::UpdatePci(None)),
+                    Err(violation) => {
+                        // The device has not started, so nothing has to stop, and no
+                        // interrupt is allowed.
+                        registers.set_needs_reset();
+                        drop(registers);
+                        self.core.report(&violation.into());
+                    }
+                }
+            }
+            Part::Notify => self.core.signal.send(),
+            // The driver cannot change anything in the device configuration.
+            Part::Isr | Part::Config => {}
+        }
+        None
+    }
+
+    /// The place that the window in the configuration space shows, if it is allowed. The
+    /// last value is the number of bytes.
+    fn window_target(&self, space: &ConfigSpace) -> Option<(Part, u64, usize)> {
+        let [bar] = space.get(self.window + CAPABILITY_BAR);
+        let field = |at| u32::from_le_bytes(space.get(self.window + at));
+        let offset = u64::from(field(CAPABILITY_OFFSET));
+        let len = field(CAPABILITY_LEN) as usize;
+        if bar != BAR || !matches!(len, 1 | 2 | 4) || !offset.is_multiple_of(len as u64) {
+            return None;
+        }
+        let (part, offset) = self.find(offset, len)?;
+        Some((part, offset, len))
+    }
+
+    /// Whether an access in the configuration space touches the data of the window. Accesses
+    /// never cross a multiple of 4.
+    fn is_window(&self, offset: usize) -> bool {
+        offset / 4 * 4 == self.window + CAPABILITY_EXTRA
+    }
+}
+
+impl Drop for VirtioPci {
+    fn drop(&mut self) {
+        // The device thread keeps the core until the I/O has ended.
+        self.core.close();
+    }
+}
+
+/// The parts of the BAR that virtio capabilities describe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Common,
+    Isr,
+    Config,
+    Notify,
+}
+
+/// Adds a virtio capability for a part of the BAR. Returns its offset.
+fn add_capability(space: &mut ConfigSpace, kind: u8, offset: u64, len: u64, extra: &[u8]) -> usize {
+    // Without the ID and the pointer to the next one, which `space` adds.
+    let mut body = vec![(CAPABILITY_EXTRA + extra.len()) as u8, kind, BAR, 0, 0, 0];
+    body.extend((offset as u32).to_le_bytes());
+    body.extend((len as u32).to_le_bytes());
+    body.extend(extra);
+    space.add_capability(CAPABILITY_ID, &body)
+}
+
+impl PciFunction for VirtioPci {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        let space = lock(&self.space);
+        space.read(offset, data);
+        if (offset..offset + data.len()).contains(&PCI_STATUS)
+            && self.core.registers().isr() != 0
+            && !self.core.msix.is_enabled_in(&space)
+        {
+            data[PCI_STATUS - offset] |= PCI_INTERRUPT_STATUS;
+        }
+        if !self.is_window(offset) {
+            return;
+        }
+        let Some((part, at, len)) = self.window_target(&space) else {
+            data.fill(0xff);
+            return;
+        };
+        // The bytes after the length keep what the guest wrote.
+        let mut window: [u8; 4] = space.get(self.window + CAPABILITY_EXTRA);
+        drop(space);
+        window[..len].fill(0xff);
+        self.read_part(part, at, &mut window[..len]);
+        data.copy_from_slice(&window[offset % 4..][..data.len()]);
+    }
+
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        let mut space = lock(&self.space);
+        let change = space.write(offset, data);
+        self.core.msix.config_written(&space);
+        if !self.is_window(offset) {
+            return change;
+        }
+        // Nothing else is in these four bytes, so `change` is `None`.
+        let (part, at, len) = self.window_target(&space)?;
+        let window: [u8; 4] = space.get(self.window + CAPABILITY_EXTRA);
+        drop(space);
+        self.write_part(part, at, &window[..len])
+    }
+
+    fn decoding(&self) -> Decoding {
+        lock(&self.space).decoding()
+    }
+
+    fn bar_read(&self, bar: u8, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        if !self.core.msix.read(bar, offset, data)
+            && let Some((part, at)) = self.find(offset, data.len())
+        {
+            self.read_part(part, at, data);
+        }
+        None
+    }
+
+    fn bar_write(&self, bar: u8, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        if self.core.msix.write(bar, offset, data) {
+            return None;
+        }
+        let (part, at) = self.find(offset, data.len())?;
+        self.write_part(part, at, data)
+    }
+
+    fn attach_bar(
+        &self,
+        _: u8,
+        range: AddressRange,
+        operations: &mut SlowOperations,
+    ) -> io::Result<()> {
+        let mut registered = lock(&self.ioeventfds);
+        while *registered < self.queue_count {
+            let address = range.start() + NOTIFY + *registered * NOTIFY_MULTIPLIER;
+            operations.add(1);
+            if (self.set_ioeventfd)(address, self.core.signal.as_fd(), true).is_err() {
+                // The others reach `bar_write`, which does the same (S-E5).
+                break;
+            }
+            *registered += 1;
+        }
+        Ok(())
+    }
+
+    fn detach_bar(
+        &self,
+        _: u8,
+        range: AddressRange,
+        operations: &mut SlowOperations,
+    ) -> io::Result<()> {
+        let mut registered = lock(&self.ioeventfds);
+        while let Some(index) = registered.checked_sub(1) {
+            let address = range.start() + NOTIFY + index * NOTIFY_MULTIPLIER;
+            operations.add(1);
+            (self.set_ioeventfd)(address, self.core.signal.as_fd(), false)?;
+            *registered = index;
+        }
+        Ok(())
+    }
+
+    fn bars_attached(&self) {
+        self.core.signal.send();
+    }
+
+    fn bus_master_enabled(&self, operations: &mut SlowOperations) {
+        self.core.enable_bus_master(operations);
+    }
+
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        self.core.disable_bus_master(io);
+    }
+
+    fn apply_registers(
+        &self,
+        operations: &mut SlowOperations,
+        wait_for_io: &mut dyn FnMut() -> IoCompletion,
+    ) {
+        self.core.apply_registers(operations, wait_for_io);
+    }
+
+    fn connect(&self, failures: FailureReporter) {
+        // The control thread connects each function only once.
+        let _ = self.core.failures.set(failures);
+    }
+}

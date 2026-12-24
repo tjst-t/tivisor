@@ -1,0 +1,413 @@
+//! Requests, and resets and pauses while some are in progress.
+
+use super::*;
+use crate::host_work::HostWork;
+use crate::pci::PciFunction;
+
+const RUNNING: u8 = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
+
+#[test]
+fn the_guest_reads_random_numbers() {
+    let machine = Machine::with_rng();
+    let device = machine.first();
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        let mut queue = device.start();
+        for _ in 0..5 {
+            seen.push(device.read_random(&mut queue));
+        }
+        device.reset();
+        assert_eq!(device.messages(), [0; 0]);
+    }
+    let count = seen.len();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), count, "the same numbers came twice");
+}
+
+#[test]
+fn random_numbers_have_a_limit_for_each_request() {
+    const WRITE: u16 = 2;
+    let machine = Machine::with_rng();
+    let device = machine.first();
+    let mut queue = device.start();
+    let buffer = 0x20_0000;
+    let limit = rng::MAX_BYTES as u32;
+    for (len, expected) in [
+        (1, 1),
+        (limit - 1, limit - 1),
+        (limit, limit),
+        (limit + 1, limit),
+        (1 << 20, limit),
+    ] {
+        machine.memory.guest_write(buffer, &vec![0; 2 << 20]);
+        queue.descriptor(3, buffer, len, WRITE);
+        queue.offer(3);
+        device.notify(0);
+        assert_eq!(queue.wait_for_used(), (3, expected));
+        let mut data = vec![0; 2 << 20];
+        machine.memory.read(buffer, &mut data).unwrap();
+        let (written, rest) = data.split_at(expected as usize);
+        assert!(rest.iter().all(|&b| b == 0));
+        // 16 zeros in a row do not happen by chance.
+        assert!(written.as_chunks::<16>().0.iter().all(|c| *c != [0; 16]));
+    }
+    // A request without space for a result is returned too.
+    queue.descriptor(3, buffer, 64, 0);
+    queue.offer(3);
+    device.notify(0);
+    assert_eq!(queue.wait_for_used(), (3, 0));
+    assert_eq!(device.status(), RUNNING);
+}
+
+/// There are more requests than a device may process at once, and only one notification.
+#[test]
+fn one_notification_is_enough_for_any_number_of_requests() {
+    let (disk, state) = Disk::device();
+    state.immediate.store(true, Ordering::SeqCst);
+    let machine = Machine::new([disk]);
+    let device = machine.first();
+    device.enable_pci();
+    device.negotiate(VERSION_1);
+    let mut queues = [0, 1].map(|index| device.enable_queue(index, 256));
+    device.set_status(RUNNING);
+    for _ in 0..3 {
+        for queue in &mut queues {
+            (0..200).for_each(|head| queue.offer_buffer(head, 16));
+        }
+        device.notify(1);
+        for queue in &mut queues {
+            (0..200).for_each(|head| assert_eq!(queue.wait_for_used(), (head, 0)));
+        }
+    }
+}
+
+#[test]
+fn every_turn_begins_with_another_queue() {
+    let mut queues = Queues {
+        list: vec![None, None, None],
+        first: 0,
+    };
+    for expected in [[1, 2, 0], [2, 0, 1], [0, 1, 2], [1, 2, 0]] {
+        queues.next_turn();
+        assert!(queues.order().eq(expected));
+    }
+    let mut empty = Queues::default();
+    empty.next_turn();
+    assert_eq!(empty.order().count(), 0);
+}
+
+/// Requests from before DRIVER_OK are not lost, although nothing follows.
+#[test]
+fn a_start_processes_all_queues() {
+    let (disk, state) = Disk::device();
+    let machine = Machine::new([disk]);
+    let device = machine.first();
+    device.enable_pci();
+    device.negotiate(VERSION_1);
+    // Only the second queue is used.
+    let mut queue = device.enable_queue(1, 8);
+    queue.offer_buffer(0, 64);
+    device.notify(1);
+    std::thread::sleep(WATCH);
+    assert_eq!(state.in_flight(), 0, "used before DRIVER_OK");
+    device.set_status(RUNNING);
+    wait_until("the request", || state.in_flight() == 1);
+    assert_eq!(state.in_flight.lock().unwrap()[0].0, 1);
+    state.finish_one();
+    assert_eq!(queue.wait_for_used(), (0, 4));
+}
+
+/// A disk, whose I/O the test controls, and an entropy device.
+fn two_devices() -> (Machine, Arc<DiskState>) {
+    let (disk, state) = Disk::device();
+    (Machine::new([disk, rng()]), state)
+}
+
+/// Starts the disk with this number of requests in progress.
+fn start_busy(device: &Device, state: &DiskState, count: u16) -> DriverQueue {
+    let mut queue = device.start();
+    (0..count).for_each(|head| queue.offer_buffer(head, 64));
+    device.notify(0);
+    wait_until("the requests", || state.in_flight() == usize::from(count));
+    queue
+}
+
+#[test]
+fn a_reset_waits_for_io() {
+    let (machine, state) = two_devices();
+    let machine = &machine;
+    let device = machine.first();
+    for _ in 0..5 {
+        let queue = start_busy(&device, &state, 2);
+        std::thread::scope(|scope| {
+            let resets = [(); 2].map(|()| scope.spawn(|| machine.first().set_status(0)));
+            // From now on, the vector does not change any more.
+            wait_until("the reset", || {
+                let new = device.read16(common::CONFIG_VECTOR) ^ 1;
+                device.write16(common::CONFIG_VECTOR, new);
+                device.read16(common::CONFIG_VECTOR) != new
+            });
+            std::thread::sleep(WATCH);
+            assert!(resets.iter().all(|r| !r.is_finished()));
+            assert_eq!(device.status(), RUNNING);
+
+            // Other writes have no effect now, and another device works.
+            device.set_status(RUNNING | FAILED);
+            device.write32(common::DEVICE_FEATURE_SELECT, 1);
+            assert_eq!(device.status(), RUNNING);
+            assert_eq!(device.read32(common::DEVICE_FEATURE_SELECT), 0);
+            let other = machine.device(SLOT + 1);
+            other.read_random(&mut other.start());
+            other.reset();
+
+            state.finish_one();
+            std::thread::sleep(WATCH);
+            assert!(resets.iter().all(|r| !r.is_finished()));
+            state.finish_one();
+            resets.into_iter().for_each(|r| r.join().unwrap());
+        });
+        // After the reset the device neither writes to RAM nor sends an interrupt.
+        assert_eq!(device.status(), 0);
+        let content = queue.content();
+        device.notify(0);
+        std::thread::sleep(WATCH);
+        assert_eq!(queue.content(), content);
+        assert_eq!(queue.used_index(), 0);
+        assert_eq!(device.messages(), [0; 0]);
+        assert!(state.finished.lock().unwrap().is_empty());
+    }
+    let mut queue = start_busy(&device, &state, 1);
+    state.finish_one();
+    assert_eq!(queue.wait_for_used(), (0, 4));
+}
+
+/// An interrupt that waits because of a mask does not survive a reset.
+#[test]
+fn a_reset_discards_pending_interrupts() {
+    let machine = Machine::with_rng();
+    let device = machine.first();
+    let mut queue = device.start();
+    let mask = pci::VECTOR_TABLE + 16 + 12;
+    device.write32(mask, 1);
+    queue.offer_buffer(0, 64);
+    device.notify(0);
+    wait_until("a pending interrupt", || {
+        device.read32(pci::PENDING_BITS) == 0b10
+    });
+    device.reset();
+    assert_eq!(device.read32(pci::PENDING_BITS), 0);
+    device.write32(mask, 0);
+    assert_eq!(device.messages(), [0; 0]);
+    // The table is still there.
+    assert_eq!(device.read32(pci::VECTOR_TABLE + 16 + 8), 0x41);
+}
+
+#[test]
+fn bus_master_stops_everything() {
+    let (machine, state) = two_devices();
+    let machine = &machine;
+    let device = machine.first();
+    let mut queue = start_busy(&device, &state, 2);
+    let content = queue.content();
+    std::thread::scope(|scope| {
+        let stop = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
+        let is_off = || device.config_read(COMMAND) & BUS_MASTER == 0;
+        wait_until("the write", is_off);
+        std::thread::sleep(WATCH);
+        assert!(!stop.is_finished());
+        // The control thread works while the vCPU waits.
+        let other = machine.device(SLOT + 1);
+        other.read_random(&mut other.start());
+        state.finish_one();
+        state.finish_one();
+        stop.join().unwrap();
+    });
+    // The results wait, and nothing new begins.
+    std::thread::sleep(WATCH);
+    assert_eq!(queue.content(), content);
+    assert_eq!(device.messages(), [0; 0]);
+    queue.offer_buffer(2, 64);
+    device.notify(0);
+    std::thread::sleep(WATCH);
+    assert_eq!(state.in_flight(), 0);
+
+    // All of it continues without another notification.
+    device.enable_pci();
+    assert_eq!(queue.wait_for_used(), (0, 4));
+    assert_eq!(queue.wait_for_used(), (1, 4));
+    assert_eq!(queue.read_buffer(0), *b"done");
+    wait_until("the third request", || state.in_flight() == 1);
+    wait_until("an interrupt", || device.messages() == [0x41]);
+    state.finish_one();
+    assert_eq!(queue.wait_for_used(), (2, 4));
+
+    // A reset instead of the continuation.
+    queue.offer_buffer(0, 64);
+    device.notify(0);
+    wait_until("the request", || state.in_flight() == 1);
+    std::thread::scope(|scope| {
+        let stop = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
+        wait_until("the write", || {
+            device.config_read(COMMAND) & BUS_MASTER == 0
+        });
+        state.finish_one();
+        stop.join().unwrap();
+    });
+    device.reset();
+    let content = queue.content();
+    device.enable_pci();
+    device.notify(0);
+    std::thread::sleep(WATCH);
+    assert_eq!(queue.content(), content);
+    assert!(state.finished.lock().unwrap().is_empty());
+}
+
+/// Without the bus master bit, the start itself has to wait, because it writes to RAM.
+#[test]
+fn a_start_without_bus_master_happens_later() {
+    let (disk, state) = Disk::device();
+    let machine = Machine::new([disk]);
+    let device = machine.first();
+    let mut queue = {
+        device.config_write(COMMAND, MEMORY);
+        device.negotiate(VERSION_1);
+        device.enable_queue(0, 8)
+    };
+    // The device sets this to 0 when it starts.
+    machine.memory.guest_store_u16(queue.used(), 0x5555);
+    queue.offer_buffer(0, 64);
+    let content = queue.content();
+    device.set_status(RUNNING);
+    device.notify(0);
+    std::thread::sleep(WATCH);
+    assert_eq!(device.status(), RUNNING);
+    assert_eq!(queue.content(), content);
+    assert_eq!(*state.features.lock().unwrap(), None);
+
+    device.enable_pci();
+    wait_until("the request", || state.in_flight() == 1);
+    state.finish_one();
+    assert_eq!(queue.wait_for_used(), (0, 4));
+
+    // A reset forgets a start that has not happened yet.
+    device.config_write(COMMAND, MEMORY);
+    device.reset();
+    device.negotiate(VERSION_1);
+    let queue = device.enable_queue(0, 8);
+    machine.memory.guest_store_u16(queue.used(), 0x5555);
+    device.set_status(RUNNING);
+    device.reset();
+    device.enable_pci();
+    std::thread::sleep(WATCH);
+    assert_eq!(machine.memory.guest_load_u16(queue.used()), 0x5555);
+}
+
+/// The end of the VM waits for I/O too, but no request begins any more.
+#[test]
+fn the_end_of_the_vm_waits_for_io() {
+    let (machine, state) = two_devices();
+    let mut queue = start_busy(&machine.first(), &state, 1);
+    // The device drops its part of the host after it has closed the queues.
+    let log = Arc::clone(&machine.logs[0]);
+    let users = Arc::strong_count(&log);
+    let end = std::thread::spawn(|| machine.end());
+    wait_until("the end", || Arc::strong_count(&log) < users);
+    queue.offer_buffer(1, 64);
+    std::thread::sleep(WATCH);
+    assert!(!end.is_finished());
+    state.finish_one();
+    let (result, memory) = end.join().unwrap();
+    assert_eq!(result, ControlEnd::Unused);
+    assert_eq!(state.in_flight(), 0);
+    drop(queue);
+    // The finished request still belongs to the test.
+    state.finished.lock().unwrap().clear();
+    assert_eq!(Arc::strong_count(&memory), 1, "something of the VM is left");
+}
+
+#[test]
+fn a_change_of_the_configuration_reaches_the_driver() {
+    let (device, _) = lone_disk();
+    let isr = || {
+        let mut data = [0xff];
+        assert_eq!(device.bar_read(pci::BAR, pci::ISR, &mut data), None);
+        data[0]
+    };
+    let write = |offset, data: &[u8]| device.bar_write(pci::BAR, offset, data);
+    // Before DRIVER_OK the driver reads the configuration anyway.
+    device.change_config_for_test(|config| config[0] = 7);
+    assert_eq!(isr(), 0);
+    assert_eq!(write(common::DRIVER_FEATURE_SELECT, &[1, 0, 0, 0]), None);
+    assert_eq!(write(common::DRIVER_FEATURE, &[1, 0, 0, 0]), None);
+    assert!(write(common::STATUS, &[RUNNING]).is_some());
+    device.change_config_for_test(|config| config[0] = 8);
+    let mut data = [0];
+    assert_eq!(device.bar_read(pci::BAR, pci::CONFIG, &mut data), None);
+    assert_eq!(data, [8]);
+    // Without MSI-X, the PCI status register says the same.
+    let pci_status = || {
+        let mut data = [0xff];
+        device.config_read(0x06, &mut data);
+        data[0] & 1 << 3 != 0
+    };
+    assert!(pci_status());
+    let enable = |value| device.config_write(0x9b, &[value]);
+    assert_eq!(enable(1 << 7), None);
+    assert!(!pci_status());
+    assert_eq!(enable(0), None);
+    assert!(pci_status());
+    assert_eq!(isr(), 0b10);
+    assert_eq!(isr(), 0);
+    assert!(!pci_status());
+}
+
+/// A device without a machine. The caller takes the place of the control thread.
+fn lone_disk() -> (Arc<VirtioPci>, Arc<DiskState>) {
+    let ((description, create), state) = Disk::device();
+    let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
+    let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
+    let host = Arc::new(Log::default()).host(&memory);
+    let thread = DeviceThread::new().unwrap();
+    let device = VirtioPci::new(host, &thread, &description, create);
+    (device.unwrap(), state)
+}
+
+/// While a reset waits, changes of other devices do not make it wait for more. The guest
+/// could otherwise fill the memory of the host with them.
+#[test]
+fn a_reset_waits_only_once() {
+    let (device, state) = lone_disk();
+    let mut work = HostWork::without_control();
+    let (operations, mut wait_for_io) = work.for_function(SLOT);
+    device.bus_master_enabled(operations);
+    let write = |offset, data: &[u8]| device.bar_write(pci::BAR, offset, data).is_some();
+    write(common::DRIVER_FEATURE_SELECT, &[1, 0, 0, 0]);
+    write(common::DRIVER_FEATURE, &[1, 0, 0, 0]);
+    write(common::STATUS, &[ACKNOWLEDGE | DRIVER | FEATURES_OK]);
+    for (field, address) in [
+        (common::QUEUE_DESCRIPTORS, 0x10_0000u64),
+        (common::QUEUE_AVAILABLE, 0x10_4000),
+        (common::QUEUE_USED, 0x10_6000),
+    ] {
+        write(field, &address.to_le_bytes());
+    }
+    // The first descriptor uses unused RAM as its buffer.
+    let memory = device.memory_for_test();
+    memory.guest_write(0x10_0000, &0x10_8000u64.to_le_bytes());
+    memory.guest_write(0x10_0008, &[64, 0, 0, 0, 2, 0]);
+    memory.guest_store_u16(0x10_4002, 1);
+    write(common::QUEUE_ENABLE, &[1, 0]);
+    assert!(write(common::STATUS, &[RUNNING]));
+    device.apply_registers(operations, &mut wait_for_io);
+    wait_until("the request", || state.in_flight() == 1);
+    assert!(write(common::STATUS, &[0]));
+    for _ in 0..10 {
+        device.apply_registers(operations, &mut wait_for_io);
+    }
+    drop(wait_for_io);
+    assert_eq!(work.io.len(), 1);
+    assert!(!work.io[0].is_done());
+    state.finish_one();
+    wait_until("the reset", || work.io[0].is_done());
+}

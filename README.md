@@ -70,6 +70,7 @@ The guest only shows messages if the command line of the kernel contains `consol
 | 130, 143 | SIGINT or SIGTERM ended the VM |
 
 - **Signals:** SIGINT (Ctrl-C) and SIGTERM end the VM at once. The guest is not asked, so it cannot save anything. This is only acceptable while there are no disks, and will change with them. A signal while the process already ends makes it exit without waiting any longer. The exit code is then still the result of the VM, if there is one.
+- **Devices:** the VM has a serial port and a virtio-rng for random numbers. There are no disks and no network yet.
 - **Restart:** when the guest restarts, the VM starts again in the same process.
 - **RAM:** a VM is faster if the host backs its RAM with 2 MiB pages. By default (`--memory-allocation on-demand`), memory is allocated when the guest uses it, and it gets such pages only if `/sys/kernel/mm/transparent_hugepage/shmem_enabled` is `advise` or more. Otherwise a warning appears once, and the VM runs anyway. Only the first 2 MiB are checked. With `--memory-allocation prepared`, TiVisor allocates all RAM first and then combines it to 2 MiB pages, which needs no setting. In return, every start and restart takes longer (1 to 2 seconds for each GiB on a busy host), and the VM uses all of its RAM from the beginning. If the memory of the host is fragmented, only a part of the RAM gets such pages, and a warning tells how much. If less memory is available, the VM does not start, or ends with an error when it restarts. This check is only an estimate: if a cgroup has a lower limit, or other processes take the memory at the same time, the kernel can kill the process. This argument can still change, like the others.
 - **Output:** the serial port goes to the standard output, and messages of TiVisor go to the standard error. The VM never waits for whoever reads the output. If the reader is too slow, up to 256 KiB wait and the rest is lost. If the output is closed or a write fails, the VM continues without it. A warning tells how much was lost, and the exit code stays the same. After the VM has ended, the process waits up to 10 seconds for the reader.
@@ -80,7 +81,7 @@ The guest only shows messages if the command line of the kernel contains `consol
 The tests need a host that passes `cargo run -- check`, and a Linux kernel from an official Ubuntu package:
 
 ```sh
-scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel in .tmp/
+scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel and a driver in .tmp/
 cargo test
 ```
 

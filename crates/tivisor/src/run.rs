@@ -17,6 +17,7 @@ use tivisor::host::{Host, HostError};
 use tivisor::linux::BootError;
 use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
 use tivisor::topology::Topology;
+use tivisor::virtio::{DeviceThread, VirtioPci};
 use tivisor::vm::{RamAllocation, VmError};
 
 use crate::output::{Format, Output};
@@ -35,6 +36,9 @@ const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// A guest can restart as often as it likes, so this is reported at most this often.
 const RESET_INTERVAL: Duration = Duration::from_secs(60);
+
+/// PCI slot of the device for random numbers.
+const RNG_SLOT: u8 = 1;
 
 /// The kernel and the initramfs have to be in the RAM below this address.
 const LOW_RAM: u64 = 3 << 30;
@@ -295,6 +299,12 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
             Event::IoNotFinished { slot } => {
                 format!("warning: I/O of the device in PCI slot {slot} is still not finished")
             }
+            Event::DeviceFailed { slot, error } => {
+                format!(
+                    "warning: the device in PCI slot {slot} has stopped until the guest resets \
+                     it: {error}"
+                )
+            }
         };
         messages.line(&text);
     }
@@ -320,7 +330,12 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
         command_line: arguments.command_line.as_bytes().to_vec(),
         serial: Box::new(serial),
         clock_offset: 0,
-        add_devices: Box::new(|_, _, _| Ok(())),
+        add_devices: Box::new(|vm, root, _| {
+            // Every VM has this device (S-W5).
+            let thread = DeviceThread::new()?;
+            root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
+            Ok(())
+        }),
         on_event: Box::new(report_events(messages)),
     };
     Machine::new(host, config).map_err(|e| describe(&e))

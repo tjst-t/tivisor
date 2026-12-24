@@ -26,6 +26,8 @@ mod budget;
 mod request;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::Random;
 
 use std::fmt;
 use std::sync::Arc;

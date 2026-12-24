@@ -241,6 +241,8 @@ fn linux_boots_and_turns_the_power_off() {
     let (code, output, errors) = Process::start(&mut command).finish();
     assert_eq!((code, &*errors), (Some(0), ""), "{output}");
     assert!(output.contains("Brought up 1 node, 2 CPUs"), "{output}");
+    // Every VM has a virtio-rng.
+    assert!(output.contains("pci 0000:00:01.0: [1af4:1044]"), "{output}");
     assert!(program_output(&output).contains("init: hello."), "{output}");
 }
 

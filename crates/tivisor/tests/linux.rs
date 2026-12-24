@@ -28,7 +28,7 @@ mod common;
 mod boot;
 #[path = "common/pci.rs"]
 mod test_device;
-use boot::{cpio, elf, kernel, program_output};
+use boot::{cpio, elf, has_no_problems, kernel, program_output};
 use test_device::{MsixSerial, TestDevice};
 
 const MIB: u64 = 1 << 20;
@@ -982,45 +982,6 @@ fn linux_runs_a_program_from_the_initramfs() {
     // Linux uses MMCONFIG for the registers after 0xFF.
     assert!(pci.mmconfig.load(Ordering::Relaxed) > 0);
     has_no_problems(&text);
-}
-
-/// Fails if the kernel complains about something.
-fn has_no_problems(text: &str) {
-    for problem in [
-        "WARNING:",
-        "BUG:",
-        "Call Trace",
-        "Firmware Bug",
-        "Firmware Warn",
-        "FW_BUG",
-        "stall",
-        "lockup",
-        "not responding",
-        "failed to come online",
-        "CPU topo:  Boot",
-        "TSC synchronization",
-        "MTRR: Disabled",
-        "mtrr: your CPUs",
-        "Disabled fast string",
-        "Marking TSC unstable",
-        "Marking clocksource",
-        "APIC timer disabled",
-        "MADT or MP tables are not detected",
-        "nobody cared",
-        "ACPI Error",
-        "ACPI Warning",
-        "ACPI BIOS",
-        "ACPI Exception",
-        "ACPI: Unable",
-        "AcpiEnable",
-        "PCI: Fatal",
-        "PCI: not using",
-        "PCI: Ignoring",
-        "conflict",
-        "can't claim",
-    ] {
-        assert!(!text.contains(problem), "{problem:?} in:\n{text}");
-    }
 }
 
 fn finds_the_pci_devices(text: &str) {

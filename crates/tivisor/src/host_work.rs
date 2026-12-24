@@ -1,8 +1,10 @@
-//! What a PCI function reports while it does something for the control thread: how much
-//! the host kernel had to do, and when I/O is finished (S-E7, D-28).
+//! What a PCI function reports to the control thread: how much the host kernel had to do,
+//! when I/O is finished (S-E7, D-28), and that the device is broken (S-Q5).
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Counts slow operations of the host kernel, for which there is a limit (D-28): adding
 /// or removing an ioeventfd, an irqfd or a memory region, for example.
@@ -68,6 +70,57 @@ impl UnfinishedIo {
     }
 }
 
+/// Why devices failed, for each slot, until the control thread has looked at it.
+type Failures = Arc<Mutex<BTreeMap<u8, String>>>;
+
+/// Lets a function tell the operator that its device does not work until the guest resets
+/// it (S-Q5).
+pub struct FailureReporter {
+    slot: u8,
+    failures: Failures,
+    control: Weak<dyn Wake>,
+}
+
+impl FailureReporter {
+    /// Reports a failure. This does not block, and any thread can call it. However often
+    /// it is called, at most one failure of each device is stored.
+    pub fn report(&self, error: String) {
+        let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_first = failures.insert(self.slot, error).is_none();
+        drop(failures);
+        if is_first && let Some(control) = self.control.upgrade() {
+            control.wake();
+        }
+    }
+}
+
+impl fmt::Debug for FailureReporter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FailureReporter")
+            .field("slot", &self.slot)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The other side of all [`FailureReporter`]s of a VM.
+#[derive(Debug, Default)]
+pub(crate) struct ReportedFailures(Failures);
+
+impl ReportedFailures {
+    pub(crate) fn reporter(&self, slot: u8, control: Weak<dyn Wake>) -> FailureReporter {
+        FailureReporter {
+            slot,
+            failures: Arc::clone(&self.0),
+            control,
+        }
+    }
+
+    /// The failures since the last call.
+    pub(crate) fn take(&self) -> BTreeMap<u8, String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 /// What one update causes in the functions.
 #[derive(Debug)]
 pub(crate) struct HostWork {
@@ -97,14 +150,31 @@ impl HostWork {
 
     /// Begins to wait for the I/O of the device in this slot.
     pub(crate) fn wait_for_io(&mut self, slot: u8) -> IoCompletion {
-        let done = Arc::<AtomicBool>::default();
-        self.io.push(UnfinishedIo {
-            slot,
-            done: Arc::clone(&done),
-        });
-        IoCompletion {
-            done,
-            control: Weak::clone(&self.control),
-        }
+        self.for_function(slot).1()
+    }
+
+    /// What the function in this slot needs for its work. The second part begins to wait
+    /// for its I/O.
+    pub(crate) fn for_function(
+        &mut self,
+        slot: u8,
+    ) -> (&mut SlowOperations, impl FnMut() -> IoCompletion) {
+        let Self {
+            operations,
+            io,
+            control,
+        } = self;
+        let wait_for_io = move || {
+            let done = Arc::<AtomicBool>::default();
+            io.push(UnfinishedIo {
+                slot,
+                done: Arc::clone(&done),
+            });
+            IoCompletion {
+                done,
+                control: Weak::clone(control),
+            }
+        };
+        (operations, wait_for_io)
     }
 }

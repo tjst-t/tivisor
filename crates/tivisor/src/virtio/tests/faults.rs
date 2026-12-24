@@ -1,0 +1,273 @@
+//! Drivers that break the rules, and a host that refuses something (S-Q5).
+
+use super::*;
+use crate::pci::{PciFunction, SlowOperations};
+use crate::range_map::AddressRange;
+
+const READY: u8 = ACKNOWLEDGE | DRIVER | FEATURES_OK;
+const RUNNING: u8 = READY | DRIVER_OK;
+
+#[track_caller]
+fn failure(machine: &Machine) -> String {
+    match machine.events.lock().unwrap().recv_timeout(TIMEOUT) {
+        Ok(Event::DeviceFailed { slot: SLOT, error }) => error,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_violation_stops_only_this_device() {
+    let machine = Machine::new([rng(), rng()]);
+    let device = machine.first();
+    let other = machine.device(SLOT + 1);
+    let mut other_queue = other.start();
+    for round in 0..3 {
+        let mut queue = device.start();
+        device.read_random(&mut queue);
+        // The first request is good, and the second one does not exist.
+        queue.offer_buffer(0, 64);
+        queue.offer(100);
+        device.notify(0);
+        wait_until("NEEDS_RESET", || device.status() == RUNNING | NEEDS_RESET);
+        let mut messages = Vec::new();
+        wait_until("both interrupts", || {
+            messages.extend(device.messages());
+            messages.contains(&0x40)
+        });
+        // The configuration interrupt also sets its bit with MSI-X.
+        assert_eq!(device.read8(pci::ISR), 0b10);
+
+        // The queue is not used any more.
+        let content = queue.content();
+        queue.offer_buffer(1, 64);
+        let changed = queue.content();
+        assert_ne!(changed, content);
+        device.notify(0);
+        std::thread::sleep(WATCH);
+        assert_eq!(queue.content(), changed);
+        assert_eq!(device.messages(), [0; 0]);
+
+        // A driver that does not know the bit can write the status.
+        device.set_status(RUNNING);
+        assert_eq!(device.status(), RUNNING | NEEDS_RESET);
+        other.read_random(&mut other_queue);
+
+        // The operator is told once a minute at most.
+        if round == 0 {
+            let error = failure(&machine);
+            assert!(error.contains("descriptor 100 does not exist"), "{error}");
+        }
+        device.reset();
+    }
+    device.read_random(&mut device.start());
+    let more: Vec<_> = machine.events.lock().unwrap().try_iter().collect();
+    assert_eq!(more, []);
+}
+
+#[test]
+fn an_invalid_queue_cannot_be_enabled() {
+    type Break = fn(&Device);
+    let cases: [(Break, &str); 7] = [
+        (|d| d.write16(common::QUEUE_SIZE, 0), "size 0"),
+        (|d| d.write16(common::QUEUE_SIZE, 3), "size 3"),
+        (|d| d.write16(common::QUEUE_SIZE, 16), "size 16"),
+        (
+            |d| d.write32(common::QUEUE_DESCRIPTORS, 0x1008),
+            "not aligned",
+        ),
+        (
+            |d| d.write32(common::QUEUE_AVAILABLE, 0x1001),
+            "not aligned",
+        ),
+        (|d| d.write32(common::QUEUE_USED, 0x1002), "not aligned"),
+        (
+            |d| d.write32(common::QUEUE_USED + 4, 0xffff_ffff),
+            "not RAM",
+        ),
+    ];
+    for (break_it, expected) in cases {
+        let machine = Machine::with_rng();
+        let device = machine.first();
+        device.enable_pci();
+        device.enable_msix();
+        device.write16(common::CONFIG_VECTOR, 0);
+        device.negotiate(VERSION_1);
+        for (field, address) in [
+            (common::QUEUE_DESCRIPTORS, 0x10_0000),
+            (common::QUEUE_AVAILABLE, 0x10_1000),
+            (common::QUEUE_USED, 0x10_2000),
+        ] {
+            device.write32(field, address);
+        }
+        break_it(&device);
+        device.write16(common::QUEUE_ENABLE, 1);
+        assert_eq!(device.read16(common::QUEUE_ENABLE), 0);
+        assert_eq!(device.status(), READY | NEEDS_RESET);
+        let error = failure(&machine);
+        assert!(error.contains(expected), "{error}");
+        // It cannot start, and before DRIVER_OK there is no interrupt.
+        device.set_status(RUNNING);
+        assert_eq!(device.status(), RUNNING | NEEDS_RESET);
+        device.notify(0);
+        std::thread::sleep(WATCH);
+        assert_eq!(device.messages(), [0; 0]);
+
+        device.reset();
+        device.read_random(&mut device.start());
+    }
+}
+
+/// After a failure the driver finds nothing of the last attempt.
+#[test]
+fn a_device_that_cannot_start_needs_a_reset() {
+    let (disk, state) = Disk::device();
+    let machine = Machine::new([disk]);
+    let device = machine.first();
+    state.refuse_start.store(true, Ordering::SeqCst);
+    let queue = device.start();
+    assert_eq!(device.status(), RUNNING | NEEDS_RESET);
+    assert_eq!(device.messages(), [0x40]);
+    assert!(failure(&machine).contains("the host returned an error"));
+    state.refuse_start.store(false, Ordering::SeqCst);
+    drop(queue);
+
+    device.reset();
+    assert_eq!(device.read16(common::QUEUE_ENABLE), 0);
+    assert_eq!(device.read16(common::QUEUE_VECTOR), NO_VECTOR);
+    assert_eq!(device.read16(common::CONFIG_VECTOR), NO_VECTOR);
+    device.write32(common::DRIVER_FEATURE_SELECT, 1);
+    assert_eq!(device.read32(common::DRIVER_FEATURE), 0);
+    let mut queue = device.start();
+    queue.offer_buffer(0, 64);
+    device.notify(0);
+    wait_until("the request", || state.in_flight() == 1);
+    state.finish_one();
+    assert_eq!(queue.wait_for_used(), (0, 4));
+}
+
+#[test]
+fn a_failed_device_keeps_the_reset_waiting_for_io() {
+    let (disk, state) = Disk::device();
+    let machine = &Machine::new([disk]);
+    let device = machine.first();
+    let mut queue = device.start();
+    queue.offer_buffer(0, 64);
+    device.notify(0);
+    wait_until("the request", || state.in_flight() == 1);
+    queue.offer(300);
+    device.notify(0);
+    wait_until("NEEDS_RESET", || device.status() & NEEDS_RESET != 0);
+    std::thread::scope(|scope| {
+        let reset = scope.spawn(|| machine.first().reset());
+        std::thread::sleep(WATCH);
+        assert!(!reset.is_finished());
+        state.finish_one();
+        reset.join().unwrap();
+    });
+    assert_eq!(queue.used_index(), 0);
+}
+
+#[test]
+fn a_bug_in_a_backend_stops_only_this_device() {
+    let (disk, state) = Disk::device();
+    let machine = Machine::new([disk, rng()]);
+    let device = machine.first();
+    state.panic.store(true, Ordering::SeqCst);
+    let _queue = device.start();
+    wait_until("NEEDS_RESET", || device.status() == RUNNING | NEEDS_RESET);
+    assert_eq!(failure(&machine), "a bug in the VMM");
+    let other = machine.device(SLOT + 1);
+    other.read_random(&mut other.start());
+    state.panic.store(false, Ordering::SeqCst);
+    device.reset();
+    let mut queue = device.start();
+    queue.offer_buffer(0, 64);
+    device.notify(0);
+    wait_until("the request", || state.in_flight() == 1);
+    state.finish_one();
+    queue.wait_for_used();
+}
+
+#[test]
+fn a_host_without_random_numbers_is_an_error() {
+    fn works_once(bytes: &mut [u8]) -> io::Result<()> {
+        match bytes.len() {
+            1 => Ok(()),
+            _ => Err(io::Error::from_raw_os_error(libc::ENOSYS)),
+        }
+    }
+    fn never(_: &mut [u8]) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EAGAIN))
+    }
+    let create: Create = Box::new(|signal| Ok(Box::new(Rng::with_source(works_once, signal)?)));
+    let machine = Machine::new([(Rng::description(), create)]);
+    let device = machine.first();
+    let mut queue = device.start();
+    queue.offer_buffer(0, 64);
+    device.notify(0);
+    wait_until("NEEDS_RESET", || device.status() == RUNNING | NEEDS_RESET);
+    assert_eq!(queue.used_index(), 0);
+
+    let log = Arc::new(Log::default());
+    let thread = DeviceThread::new().unwrap();
+    let host = log.host(&machine.memory);
+    let result = VirtioPci::new(host, &thread, &Rng::description(), |signal| {
+        Ok(Box::new(Rng::with_source(never, signal)?))
+    });
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
+}
+
+#[test]
+fn notifications_reach_the_device_with_and_without_ioeventfds() {
+    let (disk, state) = Disk::device();
+    let machine = Machine::new([disk]);
+    let device = machine.first();
+    let log = &machine.logs[0];
+    let registered = || log.ioeventfds.lock().unwrap().clone();
+    // The host refuses all, the second one, and none.
+    for left in 0..=2 {
+        log.ioeventfds_left.store(left, Ordering::SeqCst);
+        device.enable_pci();
+        let first = device.bar + pci::NOTIFY;
+        assert_eq!(registered(), &[first, first + 4][..left]);
+        // This host never sends the signal itself, so the test uses the registers.
+        let mut queue = device.start();
+        queue.offer_buffer(0, 64);
+        device.notify(0);
+        wait_until("the request", || state.in_flight() == 1);
+        state.finish_one();
+        queue.wait_for_used();
+        device.reset();
+        device.config_write(COMMAND, 0);
+        assert_eq!(registered(), [0; 0]);
+    }
+    let events: Vec<_> = machine.events.lock().unwrap().try_iter().collect();
+    assert_eq!(events, []);
+}
+
+/// Every call of the host counts for the limit, also those that fail (D-28).
+#[test]
+fn slow_operations_are_counted() {
+    let ((description, create), _) = Disk::device();
+    let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
+    let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
+    let log = Arc::new(Log::default());
+    let thread = DeviceThread::new().unwrap();
+    let device = VirtioPci::new(log.host(&memory), &thread, &description, create).unwrap();
+    let range = AddressRange::new(0x1_0000, 0x1_0000).unwrap();
+    for (left, attach, detach) in [(9, 2, 2), (1, 2, 1), (0, 1, 0)] {
+        log.ioeventfds_left.store(left, Ordering::SeqCst);
+        let mut operations = SlowOperations::default();
+        device.attach_bar(0, range, &mut operations).unwrap();
+        assert_eq!(operations.count(), attach);
+        let mut operations = SlowOperations::default();
+        device.detach_bar(0, range, &mut operations).unwrap();
+        assert_eq!(operations.count(), detach);
+    }
+    log.ioeventfds_left.store(2, Ordering::SeqCst);
+    let mut operations = SlowOperations::default();
+    device.attach_bar(0, range, &mut operations).unwrap();
+    log.keep_ioeventfds.store(true, Ordering::SeqCst);
+    device.detach_bar(0, range, &mut operations).unwrap_err();
+    assert_eq!(operations.count(), 3);
+}

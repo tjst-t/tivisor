@@ -1,14 +1,15 @@
 //! Makes the BARs of the PCI functions and MMCONFIG appear and disappear (S-E5, D-28).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::address_map::PCI_CONFIG;
 use crate::bars::{BarId, Placement, Wanted, place};
 use crate::bus::{BusEditor, ConfigChange, Device, Space};
 use crate::config_space::Decoding;
-use crate::host_work::{HostWork, SlowOperations};
+use crate::host_work::{HostWork, ReportedFailures, SlowOperations, Wake};
 use crate::pci::{Mmconfig, PciFunction, PciRoot, SLOTS};
 use crate::range_map::AddressRange;
 
@@ -29,6 +30,7 @@ pub(crate) struct PciLayout {
     bus_masters: [bool; SLOTS],
     /// BARs that the host refused since the last call of `take_failures`.
     failures: Vec<(BarId, io::Error)>,
+    device_failures: ReportedFailures,
 }
 
 impl PciLayout {
@@ -40,6 +42,7 @@ impl PciLayout {
             mmconfig: false,
             bus_masters: [false; SLOTS],
             failures: Vec::new(),
+            device_failures: ReportedFailures::default(),
         }
     }
 
@@ -60,7 +63,24 @@ impl PciLayout {
         self.tell_bus_masters(&functions, false, work);
         self.move_bars(&functions, editor, &mut work.operations)?;
         self.tell_bus_masters(&functions, true, work);
+        for (slot, function, _) in &functions {
+            let (operations, mut wait_for_io) = work.for_function(*slot);
+            function.apply_registers(operations, &mut wait_for_io);
+        }
         Ok(())
+    }
+
+    /// Lets the functions report failures to the control thread.
+    pub(crate) fn connect(&self, control: &Weak<dyn Wake>) {
+        for (slot, function) in self.root.functions() {
+            let reporter = self.device_failures.reporter(slot, Weak::clone(control));
+            function.connect(reporter);
+        }
+    }
+
+    /// The devices that failed since the last call.
+    pub(crate) fn take_device_failures(&self) -> BTreeMap<u8, String> {
+        self.device_failures.take()
     }
 
     /// The BARs that the host refused since the last call.

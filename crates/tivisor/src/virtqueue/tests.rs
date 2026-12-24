@@ -3,6 +3,8 @@
 mod random;
 mod threads;
 
+pub(crate) use random::Random;
+
 use std::collections::VecDeque;
 
 use super::*;

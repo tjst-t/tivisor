@@ -1,0 +1,582 @@
+//! Tests with the PCI bus, the control thread and the device thread, but without a VM. The
+//! test takes the place of the vCPUs and the driver.
+
+mod faults;
+mod random;
+mod registers;
+mod requests;
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use super::pci::{Host, SetIoeventfd};
+use super::registers::{
+    ACKNOWLEDGE, DRIVER, DRIVER_OK, FAILED, FEATURES_OK, NEEDS_RESET, NO_VECTOR, common,
+};
+use super::rng::Rng;
+use super::*;
+use crate::address_map::AddressMap;
+use crate::bus::{Bus, ConfigChange, DeviceBus};
+use crate::control::{Control, ControlEnd, ControlHandle, Event, Outcome};
+use crate::ioapic::Msi;
+use crate::memory::GuestMemory;
+use crate::pci::PciRoot;
+use crate::virtqueue::Written;
+
+/// Limit for everything that must happen.
+const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to watch something that must not happen.
+const WATCH: Duration = Duration::from_millis(50);
+
+const SLOT: u8 = 1;
+const COMMAND: u16 = 0x04;
+const MEMORY: u32 = 1 << 1;
+const BUS_MASTER: u32 = 1 << 2;
+
+/// RAM for the rings and buffers of a queue.
+const QUEUE_RAM: u64 = 0x1_0000;
+
+#[track_caller]
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < TIMEOUT, "timeout: {what}");
+        std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// What the fake host has seen.
+#[derive(Default)]
+struct Log {
+    messages: Mutex<Vec<Msi>>,
+    /// Addresses that KVM would watch.
+    ioeventfds: Mutex<Vec<u64>>,
+    /// How many more can be added before the host refuses.
+    ioeventfds_left: AtomicUsize,
+    /// Whether the host refuses to remove one.
+    keep_ioeventfds: AtomicBool,
+}
+
+impl Log {
+    fn host(self: &Arc<Self>, memory: &Arc<GuestMemory>) -> Host {
+        let messages = Arc::clone(self);
+        let ioeventfds = Arc::clone(self);
+        let set_ioeventfd: SetIoeventfd = Box::new(move |address, _, add| {
+            let refused = || io::Error::from_raw_os_error(libc::ENOSPC);
+            let log = &ioeventfds;
+            let mut list = log.ioeventfds.lock().unwrap();
+            if add {
+                let left = log.ioeventfds_left.load(Ordering::SeqCst);
+                let left = left.checked_sub(1).ok_or_else(refused)?;
+                log.ioeventfds_left.store(left, Ordering::SeqCst);
+                list.push(address);
+            } else {
+                if log.keep_ioeventfds.load(Ordering::SeqCst) {
+                    return Err(refused());
+                }
+                let index = list.iter().position(|&a| a == address);
+                list.remove(index.expect("only what was added is removed"));
+            }
+            Ok(())
+        });
+        Host {
+            memory: Arc::clone(memory),
+            send_message: Box::new(move |msi| {
+                messages.messages.lock().unwrap().push(msi);
+                true
+            }),
+            set_ioeventfd,
+        }
+    }
+}
+
+/// A machine without vCPUs. The devices are in the slots from [`SLOT`].
+struct Machine {
+    bus: Option<DeviceBus>,
+    handle: ControlHandle,
+    control: Option<JoinHandle<ControlEnd>>,
+    events: Mutex<mpsc::Receiver<Event>>,
+    memory: Arc<GuestMemory>,
+    logs: Vec<Arc<Log>>,
+}
+
+/// Builds the backend of one device.
+type Create = Box<dyn FnOnce(Signal) -> io::Result<Box<dyn Backend>>>;
+
+fn rng() -> (Description, Create) {
+    let create = |signal| Ok(Box::new(Rng::new(signal)?) as _);
+    (Rng::description(), Box::new(create))
+}
+
+impl Machine {
+    fn new(devices: impl IntoIterator<Item = (Description, Create)>) -> Self {
+        let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
+        let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
+        let thread = DeviceThread::new().unwrap();
+        let mut root = PciRoot::new();
+        let mut logs = Vec::new();
+        for (slot, (description, create)) in (SLOT..).zip(devices) {
+            let log = Arc::new(Log::default());
+            log.ioeventfds_left.store(usize::MAX, Ordering::SeqCst);
+            let device = VirtioPci::new(log.host(&memory), &thread, &description, create);
+            root.add(slot, device.unwrap()).unwrap();
+            logs.push(log);
+        }
+        root.configure(&map).unwrap();
+        let (bus, mut editor) = DeviceBus::new(map);
+        root.attach(&mut editor).unwrap();
+        let (handle, mut control) = Control::new(editor);
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| {
+            let _ = sender.send(event);
+        });
+        Self {
+            bus: Some(bus),
+            handle,
+            control: Some(std::thread::spawn(move || control.run())),
+            events: Mutex::new(events),
+            memory,
+            logs,
+        }
+    }
+
+    fn with_rng() -> Self {
+        Self::new([rng()])
+    }
+
+    fn device(&self, slot: u8) -> Device<'_> {
+        let mut device = Device {
+            machine: self,
+            slot,
+            bar: 0,
+        };
+        let [low, high] = [0x10, 0x14].map(|register| device.config_read(register));
+        assert_eq!(low & 0xf, 0b1100, "64 bits and prefetchable");
+        device.bar = u64::from(high) << 32 | u64::from(low & !0xf);
+        device
+    }
+
+    fn first(&self) -> Device<'_> {
+        self.device(SLOT)
+    }
+
+    fn bus(&self) -> &DeviceBus {
+        self.bus.as_ref().unwrap()
+    }
+
+    /// Continues like a vCPU after an access.
+    fn finish(&self, change: Option<ConfigChange>) {
+        if let Some(change) = change {
+            assert_eq!(self.handle.request(change), Outcome::Done);
+        }
+    }
+
+    /// Ends the VM. Returns after all devices are gone.
+    fn end(mut self) -> (ControlEnd, Arc<GuestMemory>) {
+        let control = self.control.take().unwrap();
+        let Self { handle, bus, .. } = self;
+        drop((handle, bus));
+        (control.join().unwrap(), self.memory)
+    }
+}
+
+/// The view of a driver.
+#[derive(Clone, Copy)]
+struct Device<'a> {
+    machine: &'a Machine,
+    slot: u8,
+    bar: u64,
+}
+
+impl Device<'_> {
+    fn config_address(&self, register: u16) -> u64 {
+        0xe000_0000 | u64::from(self.slot) << 15 | u64::from(register)
+    }
+
+    fn config_read_bytes<const N: usize>(&self, register: u16) -> [u8; N] {
+        let mut data = [0xff; N];
+        let bus = self.machine.bus();
+        self.machine
+            .finish(bus.mmio_read(self.config_address(register), &mut data));
+        data
+    }
+
+    fn config_read(&self, register: u16) -> u32 {
+        u32::from_le_bytes(self.config_read_bytes(register))
+    }
+
+    fn config_write_bytes(&self, register: u16, data: &[u8]) {
+        let bus = self.machine.bus();
+        self.machine
+            .finish(bus.mmio_write(self.config_address(register), data));
+    }
+
+    fn config_write(&self, register: u16, value: u32) {
+        self.config_write_bytes(register, &value.to_le_bytes());
+    }
+
+    fn read_bytes<const N: usize>(&self, offset: u64) -> [u8; N] {
+        let mut data = [0xff; N];
+        let bus = self.machine.bus();
+        self.machine
+            .finish(bus.mmio_read(self.bar + offset, &mut data));
+        data
+    }
+
+    fn write_bytes(&self, offset: u64, data: &[u8]) {
+        let bus = self.machine.bus();
+        self.machine.finish(bus.mmio_write(self.bar + offset, data));
+    }
+
+    fn read8(&self, offset: u64) -> u8 {
+        self.read_bytes::<1>(offset)[0]
+    }
+    fn read16(&self, offset: u64) -> u16 {
+        u16::from_le_bytes(self.read_bytes(offset))
+    }
+    fn read32(&self, offset: u64) -> u32 {
+        u32::from_le_bytes(self.read_bytes(offset))
+    }
+    fn write8(&self, offset: u64, value: u8) {
+        self.write_bytes(offset, &[value]);
+    }
+    fn write16(&self, offset: u64, value: u16) {
+        self.write_bytes(offset, &value.to_le_bytes());
+    }
+    fn write32(&self, offset: u64, value: u32) {
+        self.write_bytes(offset, &value.to_le_bytes());
+    }
+
+    fn status(&self) -> u8 {
+        self.read8(common::STATUS)
+    }
+    fn set_status(&self, value: u8) {
+        self.write8(common::STATUS, value);
+    }
+
+    fn enable_pci(&self) {
+        self.config_write(COMMAND, MEMORY | BUS_MASTER);
+    }
+
+    /// Moves the BAR to `self.bar`, and leaves the device disabled.
+    fn move_bar(&self) {
+        self.config_write(COMMAND, 0);
+        self.config_write(0x10, self.bar as u32);
+        self.config_write(0x14, (self.bar >> 32) as u32);
+    }
+
+    /// Offset of the MSI-X capability.
+    fn msix(&self) -> u16 {
+        *self.capabilities(0x11).first().unwrap()
+    }
+
+    /// Offsets of the capabilities with this ID.
+    fn capabilities(&self, id: u8) -> Vec<u16> {
+        let mut found = Vec::new();
+        let [mut next] = self.config_read_bytes(0x34);
+        while next != 0 {
+            let [this, pointer] = self.config_read_bytes(next.into());
+            if this == id {
+                found.push(next.into());
+            }
+            next = pointer;
+        }
+        found
+    }
+
+    /// Enables MSI-X. The data of vector n is 0x40 + n.
+    fn enable_msix(&self) {
+        let control = self.config_read(self.msix());
+        for vector in 0..u64::from(control >> 16 & 0x7ff) + 1 {
+            let entry = pci::VECTOR_TABLE + vector * 16;
+            for (i, value) in (0..).zip([0xfee0_0000, 0, 0x40 + vector as u32, 0]) {
+                self.write32(entry + i * 4, value);
+            }
+        }
+        self.config_write(self.msix(), control | 1 << 31);
+    }
+
+    /// The data of the messages since the last call.
+    fn messages(&self) -> Vec<u32> {
+        let log = &self.machine.logs[usize::from(self.slot - SLOT)];
+        let messages = std::mem::take(&mut *log.messages.lock().unwrap());
+        messages.iter().map(|m| m.data).collect()
+    }
+
+    /// Selects features in both halves.
+    fn choose_features(&self, features: u64) {
+        for (half, value) in [(0, features as u32), (1, (features >> 32) as u32)] {
+            self.write32(common::DRIVER_FEATURE_SELECT, half);
+            self.write32(common::DRIVER_FEATURE, value);
+        }
+    }
+
+    /// The steps before the queues.
+    fn negotiate(&self, features: u64) {
+        self.set_status(ACKNOWLEDGE);
+        self.set_status(ACKNOWLEDGE | DRIVER);
+        self.choose_features(features);
+        self.set_status(ACKNOWLEDGE | DRIVER | FEATURES_OK);
+        assert_eq!(self.status(), ACKNOWLEDGE | DRIVER | FEATURES_OK);
+    }
+
+    /// Prepares a queue with new rings, and enables it. The vector is `index + 1`.
+    fn enable_queue(&self, index: u16, size: u16) -> DriverQueue {
+        let device = u64::from(self.slot - SLOT) * 4;
+        let ram = 0x10_0000 + (device + u64::from(index)) * QUEUE_RAM;
+        self.machine
+            .memory
+            .guest_write(ram, &[0; QUEUE_RAM as usize]);
+        let queue = DriverQueue {
+            memory: Arc::clone(&self.machine.memory),
+            size,
+            ram,
+            next_available: 0,
+            next_used: 0,
+        };
+        self.write16(common::QUEUE_SELECT, index);
+        self.write16(common::QUEUE_SIZE, size);
+        self.write16(common::QUEUE_VECTOR, index + 1);
+        for (field, address) in [
+            (common::QUEUE_DESCRIPTORS, queue.descriptors()),
+            (common::QUEUE_AVAILABLE, queue.available()),
+            (common::QUEUE_USED, queue.used()),
+        ] {
+            self.write32(field, address as u32);
+            self.write32(field + 4, (address >> 32) as u32);
+        }
+        self.write16(common::QUEUE_ENABLE, 1);
+        queue
+    }
+
+    /// Does everything until DRIVER_OK for a device with one queue.
+    fn start(&self) -> DriverQueue {
+        self.enable_pci();
+        self.enable_msix();
+        self.write16(common::CONFIG_VECTOR, 0);
+        self.negotiate(VERSION_1);
+        let queue = self.enable_queue(0, 8);
+        self.set_status(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+        queue
+    }
+
+    fn reset(&self) {
+        self.set_status(0);
+        assert_eq!(self.status(), 0);
+    }
+
+    fn notify(&self, queue: u16) {
+        let offset = pci::NOTIFY + u64::from(queue) * pci::NOTIFY_MULTIPLIER;
+        self.write16(offset, queue);
+    }
+
+    /// Lets the entropy device fill a buffer of 64 bytes, and checks the interrupt.
+    fn read_random(&self, queue: &mut DriverQueue) -> [u8; 64] {
+        queue.offer_buffer(0, 64);
+        self.notify(0);
+        assert_eq!(queue.wait_for_used(), (0, 64));
+        wait_until("an interrupt", || self.messages() == [0x41]);
+        queue.read_buffer(0)
+    }
+}
+
+/// The driver's side of a queue. Descriptor n has a buffer of its own.
+struct DriverQueue {
+    memory: Arc<GuestMemory>,
+    size: u16,
+    ram: u64,
+    next_available: u16,
+    next_used: u16,
+}
+
+impl DriverQueue {
+    const BUFFER: u64 = 0x40;
+
+    fn descriptors(&self) -> u64 {
+        self.ram
+    }
+    fn available(&self) -> u64 {
+        self.ram + 0x4000
+    }
+    fn used(&self) -> u64 {
+        self.ram + 0x6000
+    }
+    fn buffer(&self, head: u16) -> u64 {
+        self.ram + 0x8000 + u64::from(head) * Self::BUFFER
+    }
+
+    fn descriptor(&self, head: u16, address: u64, len: u32, flags: u16) {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&address.to_le_bytes());
+        bytes[8..12].copy_from_slice(&len.to_le_bytes());
+        bytes[12..14].copy_from_slice(&flags.to_le_bytes());
+        self.memory
+            .guest_write(self.descriptors() + u64::from(head) * 16, &bytes);
+    }
+
+    fn offer(&mut self, head: u16) {
+        let slot = u64::from(self.next_available % self.size);
+        self.memory
+            .guest_store_u16(self.available() + 4 + slot * 2, head);
+        self.next_available = self.next_available.wrapping_add(1);
+        self.memory
+            .guest_store_u16(self.available() + 2, self.next_available);
+    }
+
+    /// Offers the buffer of a descriptor for writing.
+    fn offer_buffer(&mut self, head: u16, len: u32) {
+        const WRITE: u16 = 2;
+        self.descriptor(head, self.buffer(head), len, WRITE);
+        self.offer(head);
+    }
+
+    fn read_buffer<const N: usize>(&self, head: u16) -> [u8; N] {
+        let mut data = [0; N];
+        self.memory.read(self.buffer(head), &mut data).unwrap();
+        data
+    }
+
+    fn used_index(&self) -> u16 {
+        self.memory.guest_load_u16(self.used() + 2)
+    }
+
+    /// Waits for the next used entry. Returns its head and length.
+    #[track_caller]
+    fn wait_for_used(&mut self) -> (u32, u32) {
+        wait_until("a used entry", || self.used_index() != self.next_used);
+        let mut entry = [0; 8];
+        let slot = u64::from(self.next_used % self.size);
+        self.memory
+            .read(self.used() + 4 + slot * 8, &mut entry)
+            .unwrap();
+        self.next_used = self.next_used.wrapping_add(1);
+        let entry = u64::from_le_bytes(entry);
+        (entry as u32, (entry >> 32) as u32)
+    }
+
+    /// All bytes that the device could write.
+    fn content(&self) -> Vec<u8> {
+        let mut data = vec![0; QUEUE_RAM as usize];
+        self.memory.read(self.ram, &mut data).unwrap();
+        data
+    }
+}
+
+/// Requests that a [`Disk`] has given to the kernel, as the test sees them.
+#[derive(Default)]
+struct DiskState {
+    in_flight: Mutex<Vec<(usize, Request)>>,
+    finished: Mutex<Vec<(usize, Request)>>,
+    signal: Mutex<Option<Signal>>,
+    /// Features of the last start.
+    features: Mutex<Option<u64>>,
+    refuse_start: AtomicBool,
+    panic: AtomicBool,
+    /// End all requests at once instead of waiting for the test.
+    immediate: AtomicBool,
+}
+
+impl DiskState {
+    fn in_flight(&self) -> usize {
+        self.in_flight.lock().unwrap().len()
+    }
+
+    /// Ends the oldest I/O.
+    fn finish_one(&self) {
+        // Both locks, so that no request is missing for a moment.
+        let mut in_flight = self.in_flight.lock().unwrap();
+        self.finished.lock().unwrap().push(in_flight.remove(0));
+        drop(in_flight);
+        self.signal.lock().unwrap().as_ref().unwrap().send();
+    }
+}
+
+/// A device with two queues, whose I/O ends only when the test says so.
+struct Disk {
+    state: Arc<DiskState>,
+    budget: Arc<DataBudget>,
+}
+
+impl Disk {
+    const QUEUE_SIZE: u16 = 256;
+    /// The first feature needs the second one.
+    const FEATURES: u64 = 0b11;
+
+    fn device() -> ((Description, Create), Arc<DiskState>) {
+        let state = Arc::new(DiskState::default());
+        let description = Description {
+            device_type: 2,
+            class: [1, 0, 0],
+            features: Self::FEATURES,
+            accepts_features: |features| features & 0b11 != 0b01,
+            queue_sizes: vec![Self::QUEUE_SIZE; 2],
+            config: (0..64).collect(),
+        };
+        let for_backend = Arc::clone(&state);
+        let create = move |signal: Signal| {
+            *for_backend.signal.lock().unwrap() = Some(signal.clone());
+            let budget = DataBudget::new(1 << 30, move || signal.send());
+            let state = for_backend;
+            Ok(Box::new(Self { state, budget }) as _)
+        };
+        ((description, Box::new(create)), state)
+    }
+}
+
+impl Backend for Disk {
+    fn queue_limits(&self, _: usize) -> QueueLimits {
+        QueueLimits {
+            max_request: 1 << 20,
+            budget: Arc::clone(&self.budget),
+        }
+    }
+
+    fn start(&mut self, features: u64, operations: &mut SlowOperations) -> io::Result<()> {
+        operations.add(1);
+        if self.state.refuse_start.load(Ordering::SeqCst) {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        *self.state.features.lock().unwrap() = Some(features);
+        Ok(())
+    }
+
+    fn process(&mut self, queues: &mut Queues, batch: &mut Batch) -> Result<Turn, Fault> {
+        assert!(!self.state.panic.load(Ordering::SeqCst), "asked to panic");
+        for (index, request) in std::mem::take(&mut *self.state.finished.lock().unwrap()) {
+            request.write(0, b"done").unwrap();
+            let queue = queues.get(index).expect("a request came from it");
+            queue.complete([request.finish(Written::Ranges(&[]), 4)])?;
+        }
+        let mut turn = Turn::Finished;
+        for index in queues.order() {
+            let Some(queue) = queues.get(index) else {
+                continue;
+            };
+            let result = take_all(queue, batch, |queue, request, length| {
+                assert_eq!(length, Length::Allowed);
+                if self.state.immediate.load(Ordering::SeqCst) {
+                    queue.complete([request.finish(Written::Ranges(&[]), 0)])?;
+                } else {
+                    self.state.in_flight.lock().unwrap().push((index, request));
+                }
+                Ok(())
+            })?;
+            if result == Turn::Again {
+                turn = result;
+            }
+        }
+        Ok(turn)
+    }
+
+    fn has_io(&self) -> bool {
+        self.state.in_flight() != 0
+    }
+
+    fn reset(&mut self) {
+        assert!(!self.has_io());
+        self.state.finished.lock().unwrap().clear();
+        *self.state.features.lock().unwrap() = None;
+    }
+}

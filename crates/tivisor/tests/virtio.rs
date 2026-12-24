@@ -1,0 +1,383 @@
+//! Linux uses the virtio devices with its standard drivers.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::channel;
+
+use tivisor::bus::ConfigChange;
+use tivisor::config_space::Decoding;
+use tivisor::control::{Event, ResetReason};
+use tivisor::host::Host;
+use tivisor::machine::{Config, End, Machine};
+use tivisor::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations};
+use tivisor::range_map::AddressRange;
+use tivisor::topology::Topology;
+use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::vm::RamAllocation;
+
+#[macro_use]
+mod common;
+#[path = "common/boot.rs"]
+mod boot;
+#[path = "common/remote.rs"]
+mod remote;
+use boot::{cpio_files, elf, has_no_problems, kernel, program_output, virtio_rng_module};
+use remote::{Output, TIMEOUT};
+
+/// How often the program attaches the driver again.
+const REPEATS: usize = 20;
+
+// Loads the driver and reads random numbers. Then it removes the driver from the first
+// device and gives it back many times, and reads from each device in turn. At the end it
+// restarts the machine. A failed system call ends the program with the error number, and
+// the kernel panic that follows shows that number.
+//
+// The second device always keeps its driver. If the last source of random numbers goes away
+// right after it came, this version of Linux can wait forever for its own thread
+// (CVE-2026-45949).
+machine_code!(
+    rng_init,
+    "sub rsp, 4096",
+    "lea rdi, [rip + 20f]",
+    "lea rsi, [rip + 21f]",
+    "call 3f",
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 22f]",
+    "xor esi, esi",
+    "call 4f",
+    "lea rdi, [rip + 22f]",
+    "lea rsi, [rip + 23f]",
+    "call 3f",
+    "mov eax, 83",
+    "lea rdi, [rip + 24f]",
+    "xor esi, esi",
+    "call 4f",
+    "lea rdi, [rip + 24f]",
+    "lea rsi, [rip + 25f]",
+    "call 3f",
+    "lea rdi, [rip + 26f]",
+    "xor esi, esi",
+    "call 5f",
+    "mov edi, eax",
+    "mov eax, 313", // finit_module
+    "lea rsi, [rip + 27f]",
+    "mov edx, 4", // MODULE_INIT_COMPRESSED_FILE
+    "call 4f",
+    "call 7f",
+    // Print /proc/interrupts.
+    "lea rdi, [rip + 28f]",
+    "xor esi, esi",
+    "call 5f",
+    "mov ebx, eax",
+    "10: xor eax, eax", // read
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 4096",
+    "call 4f",
+    "mov edx, eax",
+    "mov rsi, rsp",
+    "test eax, eax",
+    "jz 11f",
+    "call 2f",
+    "jmp 10b",
+    "11: mov ebx, 20", // REPEATS
+    "12: lea rdi, [rip + 29f]",
+    "lea r14, [rip + 32f]",
+    "mov r15d, 7",
+    "call 6f",
+    "call 7f",
+    "lea rdi, [rip + 30f]",
+    "call 6f",
+    "lea rdi, [rip + 35f]",
+    "lea r14, [rip + 36f]",
+    "mov r15d, 12",
+    "call 6f",
+    "call 7f",
+    "dec ebx",
+    "jnz 12b",
+    "lea rsi, [rip + 31f]",
+    "mov edx, 27",
+    "call 2f",
+    "mov eax, 16", // ioctl
+    "mov edi, 1",
+    "mov esi, 0x5409", // TCSBRK, with an argument that means tcdrain
+    "mov edx, 1",
+    "call 4f",
+    "mov eax, 169", // reboot
+    "mov edi, 0xfee1dead",
+    "mov esi, 672274793",
+    "mov edx, 0x1234567", // LINUX_REBOOT_CMD_RESTART
+    "call 4f",
+    // Writes `edx` bytes at `rsi` to the console.
+    "2: mov eax, 1",
+    "mov edi, 1",
+    "jmp 4f",
+    // Mounts the file system `rsi` at `rdi`.
+    "3: mov eax, 165",
+    "mov rdx, rsi",
+    "xchg rsi, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "jmp 4f",
+    // Opens `rdi` with the flags `esi`.
+    "5: mov eax, 2",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "mov eax, 60", // exit
+    "syscall",
+    // Writes `r15d` bytes at `r14` to the file `rdi`.
+    "6: mov esi, 1",
+    "call 5b",
+    "mov r12d, eax",
+    "mov edi, eax",
+    "mov eax, 1",
+    "mov rsi, r14",
+    "mov edx, r15d",
+    "call 4b",
+    "mov eax, 3", // close
+    "mov edi, r12d",
+    "jmp 4b",
+    // Reads 16 bytes and prints them as a line of hexadecimal digits.
+    "7: sub rsp, 64",
+    "lea rdi, [rip + 33f]",
+    "xor esi, esi",
+    "call 5b",
+    "mov r12d, eax",
+    "xor r13d, r13d",
+    "13: xor eax, eax", // read
+    "mov edi, r12d",
+    "lea rsi, [rsp + r13]",
+    "mov edx, 16",
+    "sub edx, r13d",
+    "call 4b",
+    "add r13d, eax",
+    "cmp r13d, 16",
+    "jne 13b",
+    "mov eax, 3",
+    "mov edi, r12d",
+    "call 4b",
+    "lea rdx, [rip + 34f]",
+    "xor ecx, ecx",
+    "14: movzx eax, byte ptr [rsp + rcx]",
+    "mov esi, eax",
+    "shr esi, 4",
+    "and eax, 15",
+    "mov al, [rdx + rax]",
+    "mov ah, al",
+    "mov al, [rdx + rsi]",
+    "mov [rsp + rcx * 2 + 17], ax",
+    "inc ecx",
+    "cmp ecx, 16",
+    "jne 14b",
+    "mov byte ptr [rsp + 16], 61", // '='
+    "mov byte ptr [rsp + 49], 10",
+    "lea rsi, [rsp + 16]",
+    "mov edx, 34",
+    "call 2b",
+    "add rsp, 64",
+    "ret",
+    "20: .asciz \"/dev\"",
+    "21: .asciz \"devtmpfs\"",
+    "22: .asciz \"/proc\"",
+    "23: .asciz \"proc\"",
+    "24: .asciz \"/sys\"",
+    "25: .asciz \"sysfs\"",
+    "26: .asciz \"/virtio-rng\"",
+    "27: .asciz \"\"",
+    "28: .asciz \"/proc/interrupts\"",
+    "29: .asciz \"/sys/bus/virtio/drivers/virtio_rng/unbind\"",
+    "30: .asciz \"/sys/bus/virtio/drivers/virtio_rng/bind\"",
+    "31: .ascii \"TiVisor: virtio-rng works.\\n\"",
+    "32: .ascii \"virtio0\"",
+    "33: .asciz \"/dev/hwrng\"",
+    "34: .ascii \"0123456789abcdef\"",
+    "35: .asciz \"/sys/class/misc/hw_random/rng_current\"",
+    "36: .ascii \"virtio_rng.0\"",
+);
+
+/// What the test counts for a device, over all VMs.
+#[derive(Default)]
+struct Counts {
+    slow_operations: AtomicU32,
+    /// Notifications that reached the VMM because KVM did not take them.
+    notifications: AtomicU32,
+    lost_messages: AtomicU64,
+}
+
+/// Watches what reaches a device.
+struct Watched {
+    device: Arc<VirtioPci>,
+    counts: Arc<Counts>,
+}
+
+impl Watched {
+    /// Calls the device and counts its slow operations.
+    fn count<T>(
+        &self,
+        operations: &mut SlowOperations,
+        f: impl FnOnce(&mut SlowOperations) -> T,
+    ) -> T {
+        let before = operations.count();
+        let result = f(operations);
+        let count = operations.count() - before;
+        self.counts
+            .slow_operations
+            .fetch_add(count, Ordering::Relaxed);
+        result
+    }
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        let lost = self.device.lost_messages();
+        self.counts.lost_messages.fetch_add(lost, Ordering::Relaxed);
+    }
+}
+
+impl PciFunction for Watched {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.device.config_read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.device.config_write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        self.device.decoding()
+    }
+    fn bar_read(&self, bar: u8, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        self.device.bar_read(bar, offset, data)
+    }
+    fn bar_write(&self, bar: u8, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        if (0x3000..0x4000).contains(&offset) {
+            self.counts.notifications.fetch_add(1, Ordering::Relaxed);
+        }
+        self.device.bar_write(bar, offset, data)
+    }
+    fn attach_bar(
+        &self,
+        bar: u8,
+        range: AddressRange,
+        operations: &mut SlowOperations,
+    ) -> io::Result<()> {
+        self.count(operations, |o| self.device.attach_bar(bar, range, o))
+    }
+    fn detach_bar(
+        &self,
+        bar: u8,
+        range: AddressRange,
+        operations: &mut SlowOperations,
+    ) -> io::Result<()> {
+        self.count(operations, |o| self.device.detach_bar(bar, range, o))
+    }
+    fn bars_attached(&self) {
+        self.device.bars_attached();
+    }
+    fn bus_master_enabled(&self, operations: &mut SlowOperations) {
+        self.count(operations, |o| self.device.bus_master_enabled(o));
+    }
+    fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
+        self.count(operations, |o| self.device.bus_master_disabled(o, io));
+    }
+    fn apply_registers(
+        &self,
+        operations: &mut SlowOperations,
+        wait_for_io: &mut dyn FnMut() -> IoCompletion,
+    ) {
+        self.count(operations, |o| self.device.apply_registers(o, wait_for_io));
+    }
+    fn connect(&self, failures: FailureReporter) {
+        self.device.connect(failures);
+    }
+}
+
+#[test]
+fn linux_reads_random_numbers() {
+    let output = Output::default();
+    let (sender, events) = channel();
+    let counts = [(); 2].map(|()| Arc::new(Counts::default()));
+    let for_devices = counts.clone();
+    let program = elf(rng_init());
+    let module = virtio_rng_module();
+    let config = Config {
+        topology: Topology::one_package(2),
+        ram: 256 << 20,
+        ram_allocation: RamAllocation::OnDemand,
+        kernel: kernel(),
+        initramfs: cpio_files(&[("init", &program), ("virtio-rng", &module)]),
+        command_line: b"console=ttyS0 panic=-1".to_vec(),
+        serial: Box::new(output.clone()),
+        clock_offset: 0,
+        add_devices: Box::new(move |vm, root, _| {
+            let thread = DeviceThread::new()?;
+            for (slot, counts) in (3..).zip(&for_devices) {
+                let device = VirtioPci::rng(vm, &thread)?;
+                let counts = Arc::clone(counts);
+                root.add(slot, Arc::new(Watched { device, counts }))?;
+            }
+            Ok(())
+        }),
+        on_event: Box::new(move |event| {
+            // Whether 2 MiB pages are missing depends on the host.
+            if !matches!(event, Event::HugePagesMissing(_)) {
+                sender.send(event).unwrap();
+            }
+        }),
+    };
+    let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    let handle = machine.handle();
+    let thread = std::thread::spawn(move || machine.run());
+    let text = || String::from_utf8_lossy(&output.0.lock().unwrap()).into_owned();
+    // The devices work in the first VM, and also in the one after a reset.
+    for boot in 1..=2 {
+        let event = events.recv_timeout(TIMEOUT);
+        assert_eq!(event, Ok(Event::Reset(ResetReason::Guest)), "{}", text());
+        // One notification of the queue is added and removed. That is all that Linux
+        // needs, however often it starts the devices.
+        for counts in &counts {
+            let slow_operations = counts.slow_operations.load(Ordering::Relaxed);
+            assert!(
+                (boot..=2 * boot + 1).contains(&slow_operations),
+                "{slow_operations}"
+            );
+        }
+    }
+    handle.end();
+    assert_eq!(thread.join().unwrap().unwrap(), End::Requested);
+    let delays = handle.delay_statistics();
+    assert_eq!(delays.count, 0, "{delays:?}");
+    let text = text();
+    has_no_problems(&text);
+    for counts in &counts {
+        // KVM took every notification, and every interrupt reached a vCPU.
+        assert_eq!(counts.notifications.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.lost_messages.load(Ordering::Relaxed), 0);
+    }
+
+    let program = program_output(&text);
+    assert!(program.matches("TiVisor: virtio-rng works.").count() >= 2);
+    for name in ["virtio0", "virtio1"] {
+        for (vector, kind) in ["config", "input"].iter().enumerate() {
+            let name = format!("{name}-{kind}");
+            let line = program.lines().find(|l| l.contains(&name));
+            let line = line.unwrap_or_else(|| panic!("no {name} in:\n{text}"));
+            assert!(line.contains("PCI-MSIX-0000:00:0"), "{line}");
+            assert!(line.contains(&format!("{vector}-edge")), "{line}");
+        }
+    }
+    // The third VM may have printed more.
+    let numbers: Vec<_> = program
+        .lines()
+        .filter_map(|l| l.strip_prefix('='))
+        .collect();
+    assert!(numbers.len() >= 2 * (1 + 2 * REPEATS), "{program}");
+    assert!(numbers.iter().all(|n| n.len() == 32), "{numbers:?}");
+    let different: BTreeSet<_> = numbers.iter().collect();
+    assert_eq!(different.len(), numbers.len(), "{numbers:?}");
+}

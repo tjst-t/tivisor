@@ -37,9 +37,14 @@ pub mod stop;
 pub mod topology;
 pub mod vcpu;
 pub mod vcpu_threads;
+pub mod virtio;
 #[cfg_attr(
     not(test),
-    expect(dead_code, unused_imports, reason = "used by the first virtio device")
+    expect(
+        dead_code,
+        unused_imports,
+        reason = "some parts are only for the disk and the NIC"
+    )
 )]
 mod virtqueue;
 pub mod vm;

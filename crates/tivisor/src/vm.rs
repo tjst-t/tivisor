@@ -1,12 +1,13 @@
 //! Creation of a VM in the order that KVM requires (1.1, S-G2).
 
 use std::fmt;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::{Arc, Weak};
 
 use kvm_bindings::{
     CpuId, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_X2APIC_API, KVM_MAX_CPUID_ENTRIES,
     KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK, KVM_X2APIC_API_USE_32BIT_IDS, kvm_enable_cap,
-    kvm_userspace_memory_region,
+    kvm_ioeventfd, kvm_ioeventfd_flag_nr_deassign, kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Cap, VmFd};
 
@@ -231,6 +232,38 @@ impl VmKeepAlive {
     pub(crate) fn fd(&self) -> &VmFd {
         &self.0.fd
     }
+
+    /// Lets KVM signal `event` when a vCPU writes to `address`, with any length, instead of
+    /// stopping the vCPU. With `add` false, ends that.
+    pub(crate) fn set_ioeventfd(
+        &self,
+        address: u64,
+        event: BorrowedFd<'_>,
+        add: bool,
+    ) -> std::io::Result<()> {
+        // `_IOW(KVMIO, 0x79, struct kvm_ioeventfd)`. The method of `VmFd` needs a type of a
+        // crate that this one does not use.
+        const KVM_IOEVENTFD: libc::Ioctl = 0x4040_ae79;
+        const { assert!(size_of::<kvm_ioeventfd>() == 0x40) };
+        let flags = if add {
+            0
+        } else {
+            1 << kvm_ioeventfd_flag_nr_deassign
+        };
+        let argument = kvm_ioeventfd {
+            addr: address,
+            fd: event.as_raw_fd(),
+            flags,
+            ..Default::default()
+        };
+        // SAFETY: the kernel only reads the argument, which has the size that the number of
+        // the operation says. It takes its own reference to `event`.
+        let result = unsafe { libc::ioctl(self.0.fd.as_raw_fd(), KVM_IOEVENTFD, &argument) };
+        if result < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 /// Tells whether everything of a VM is gone, without keeping it alive.
@@ -307,11 +340,12 @@ impl Vm {
         Vcpu::new(id, fd, vm, self.interrupts.clone())
     }
 
+    /// Keeps the VM alive for a device that uses its descriptor.
+    pub(crate) fn keep_alive(&self) -> VmKeepAlive {
+        VmKeepAlive(Arc::clone(&self.resources))
+    }
+
     /// The RAM, for devices.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the first virtio device")
-    )]
     pub(crate) fn ram(&self) -> Arc<GuestMemory> {
         Arc::clone(&self.resources.ram)
     }

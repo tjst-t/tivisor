@@ -168,12 +168,20 @@ pub enum Event {
         /// What the host said.
         error: String,
     },
-    /// The guest turned off the bus master bit of the device in this slot 30 seconds ago,
-    /// and I/O of the device is still not finished. The vCPU that did this waits until it
-    /// is finished or the VM ends (S-Q4, D-37).
+    /// The guest reset the device in this slot, or turned off its bus master bit, 30 seconds
+    /// ago, and I/O of the device is still not finished. The vCPU that did this waits until
+    /// it is finished or the VM ends (S-Q4, D-37).
     IoNotFinished {
         /// The slot.
         slot: u8,
+    },
+    /// The device in this slot stopped, because its driver broke a rule or the host returned
+    /// an error. It works again after the guest has reset it (S-Q5).
+    DeviceFailed {
+        /// The slot.
+        slot: u8,
+        /// What happened.
+        error: String,
     },
     /// The host refused to remove a BAR, which ends the VM.
     BarNotRemoved {
@@ -233,6 +241,8 @@ pub(crate) struct Limits {
     failed_event: BTreeMap<BarId, Instant>,
     /// When [`Event::IoNotFinished`] was last sent for each slot.
     io_event: BTreeMap<u8, Instant>,
+    /// When [`Event::DeviceFailed`] was last sent for each slot.
+    device_event: BTreeMap<u8, Instant>,
     /// Whether [`Event::HugePagesMissing`] was sent.
     ram_event: bool,
 }
@@ -249,6 +259,7 @@ impl Limits {
             hidden_event: BTreeMap::new(),
             failed_event: BTreeMap::new(),
             io_event: BTreeMap::new(),
+            device_event: BTreeMap::new(),
             ram_event: false,
         }
     }
@@ -343,6 +354,9 @@ impl Control {
         let (sender, requests) = mpsc::channel();
         let sender = Arc::new(sender);
         let wake = Arc::downgrade(&sender);
+        if let Some(pci) = &editor.pci {
+            pci.connect(&(Weak::clone(&wake) as _));
+        }
         let handle = ControlHandle {
             requests: sender,
             delays: Arc::clone(&limits.delays),
@@ -365,8 +379,8 @@ impl Control {
     ///
     /// `f` must not block: until it returns, no request is handled, not even a power
     /// off. The guest can cause [`Event::BarHidden`] and [`Event::BarFailed`], but each
-    /// at most once a minute for each BAR, and [`Event::IoNotFinished`] at most once a
-    /// minute for each slot.
+    /// at most once a minute for each BAR, and [`Event::IoNotFinished`] and
+    /// [`Event::DeviceFailed`], each at most once a minute for each slot.
     pub fn on_event(&mut self, f: impl FnMut(Event) + Send + 'static) {
         self.limits.on_event = Box::new(f);
     }
@@ -427,6 +441,7 @@ impl Control {
             self.answer_requests(now);
             self.report_hidden(now);
             self.report_io(now);
+            self.report_devices(now);
             self.repeat_end(now);
         }
     }
@@ -545,6 +560,19 @@ impl Control {
                 self.io[i].reported = true;
                 self.limits.io_event.insert(slot, now);
                 (self.limits.on_event)(Event::IoNotFinished { slot });
+            }
+        }
+    }
+
+    fn report_devices(&mut self, now: Instant) {
+        let Some(pci) = &self.editor.pci else {
+            return;
+        };
+        for (slot, error) in pci.take_device_failures() {
+            let last = self.limits.device_event.get(&slot);
+            if last.is_none_or(|&last| now >= last + EVENT_INTERVAL) {
+                self.limits.device_event.insert(slot, now);
+                (self.limits.on_event)(Event::DeviceFailed { slot, error });
             }
         }
     }

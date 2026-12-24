@@ -16,7 +16,7 @@ use crate::host_work::HostWork;
 use crate::pci_layout::PciLayout;
 use crate::range_map::AddressRange;
 
-pub use crate::host_work::{IoCompletion, SlowOperations};
+pub use crate::host_work::{FailureReporter, IoCompletion, SlowOperations};
 
 /// The address register, followed by the data register. The reset control register is
 /// at the second port.
@@ -44,7 +44,7 @@ pub trait PciFunction: Send + Sync {
 
     /// Writes to the configuration space, under the same conditions. It must return
     /// [`ConfigChange::UpdatePci`] with `None` whenever the result of `decoding` has
-    /// changed.
+    /// changed, or if there is something to do for `apply_registers`.
     #[must_use = "the device needs this change"]
     fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange>;
 
@@ -114,6 +114,28 @@ pub trait PciFunction: Send + Sync {
     fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
         let _ = operations;
         io.complete();
+    }
+
+    /// Does what else the guest asked for through registers and only the control thread may
+    /// do, such as starting or resetting the device (D-28). This is called for every
+    /// function after each [`ConfigChange::UpdatePci`], whichever function asked for it, so
+    /// most calls have nothing to do.
+    ///
+    /// If I/O has to finish first, the function calls `wait_for_io` once, and
+    /// [`IoCompletion::complete`] when everything is done. Until then, the vCPUs that write
+    /// to registers of this function wait.
+    fn apply_registers(
+        &self,
+        operations: &mut SlowOperations,
+        wait_for_io: &mut dyn FnMut() -> IoCompletion,
+    ) {
+        let _ = (operations, wait_for_io);
+    }
+
+    /// Called once, before the guest runs. The function uses `failures` to report that the
+    /// device is broken.
+    fn connect(&self, failures: FailureReporter) {
+        let _ = failures;
     }
 }
 

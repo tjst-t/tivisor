@@ -151,7 +151,7 @@ impl Msix {
         Self::with_sender(Box::new(send), space, vectors, place)
     }
 
-    fn with_sender(
+    pub(crate) fn with_sender(
         send: Box<dyn Fn(Msi) -> bool + Send + Sync>,
         space: &mut ConfigSpace,
         vectors: u16,
@@ -195,6 +195,11 @@ impl Msix {
                 lost_messages: 0,
             }),
         }
+    }
+
+    /// Whether the guest has enabled MSI-X, as the registers in `space` say.
+    pub(crate) fn is_enabled_in(&self, space: &ConfigSpace) -> bool {
+        u16::from_le_bytes(space.get(self.control)) & ENABLE != 0
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

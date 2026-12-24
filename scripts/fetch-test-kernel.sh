@@ -1,42 +1,56 @@
 #!/bin/sh
-# Fetches the Linux kernel that the boot test uses, from the official Ubuntu package.
+# Fetches the Linux kernel that the boot tests use, and its driver for virtio-rng, from the
+# official Ubuntu packages.
 #
-# The package is only unpacked. None of its scripts run. The result is .tmp/test-kernel/vmlinuz,
-# which is not part of the repository.
+# The packages are only unpacked. None of their scripts run. The results are
+# .tmp/test-kernel/vmlinuz and .tmp/test-kernel/virtio-rng.ko.zst, which are not part of the
+# repository.
 set -eu
 
-package=linux-image-6.8.0-31-generic_6.8.0-31.31_amd64.deb
+version=6.8.0-31
 # The snapshot service keeps this version after the archive has dropped it.
-url=https://snapshot.ubuntu.com/ubuntu/20240501T000000Z/pool/main/l/linux-signed/$package
-package_sha256=fd2ed023c84163e62c73d3b7b613a9b004bd31e335641c23d42bd249e489fbe6
-kernel=boot/vmlinuz-6.8.0-31-generic
-kernel_sha256=cee36e261749483e951c8229eb1aeeb768af6c28f493421a52b3916885ce913f
+pool=https://snapshot.ubuntu.com/ubuntu/20240501T000000Z/pool/main/l
 
 check() {
     echo "$1  $2" | sha256sum --check --status
 }
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-target=$root/.tmp/test-kernel/vmlinuz
-if [ -f "$target" ] && check "$kernel_sha256" "$target"; then
-    echo "already present: $target"
-    exit 0
-fi
-
-mkdir -p "$root/.tmp/test-kernel"
+target=$root/.tmp/test-kernel
+mkdir -p "$target"
 work=$(mktemp -d "$root/.tmp/fetch-kernel.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-curl --fail --silent --show-error --location --output "$work/package.deb" "$url"
-check "$package_sha256" "$work/package.deb" || {
-    echo "error: wrong checksum of $package" >&2
-    exit 1
+# Arguments: name of the result, its checksum, its path in the package, URL of the package,
+# checksum of the package.
+fetch() {
+    if [ -f "$target/$1" ] && check "$2" "$target/$1"; then
+        echo "already present: $target/$1"
+        return
+    fi
+    curl --fail --silent --show-error --location --output "$work/package.deb" "$4"
+    check "$5" "$work/package.deb" || {
+        echo "error: wrong checksum of $4" >&2
+        exit 1
+    }
+    rm -rf "$work/content"
+    mkdir "$work/content"
+    dpkg-deb --extract "$work/package.deb" "$work/content"
+    check "$2" "$work/content/$3" || {
+        echo "error: wrong checksum of $3" >&2
+        exit 1
+    }
+    mv "$work/content/$3" "$target/$1"
+    echo "fetched: $target/$1"
 }
-mkdir "$work/content"
-dpkg-deb --extract "$work/package.deb" "$work/content"
-check "$kernel_sha256" "$work/content/$kernel" || {
-    echo "error: wrong checksum of $kernel" >&2
-    exit 1
-}
-mv "$work/content/$kernel" "$target"
-echo "fetched: $target"
+
+fetch vmlinuz \
+    cee36e261749483e951c8229eb1aeeb768af6c28f493421a52b3916885ce913f \
+    "boot/vmlinuz-$version-generic" \
+    "$pool/linux-signed/linux-image-$version-generic_$version.31_amd64.deb" \
+    fd2ed023c84163e62c73d3b7b613a9b004bd31e335641c23d42bd249e489fbe6
+fetch virtio-rng.ko.zst \
+    9614c2255e119a2db0737f62a630c23feca0b05eceeaab02ee60c3d9114a1217 \
+    "lib/modules/$version-generic/kernel/drivers/char/hw_random/virtio-rng.ko.zst" \
+    "$pool/linux/linux-modules-${version}-generic_$version.31_amd64.deb" \
+    3f17f2c279257eb50e40da44390bdf8272c440ca078831c348773d1314b5c2fe
