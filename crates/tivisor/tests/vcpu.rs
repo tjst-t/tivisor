@@ -442,6 +442,77 @@ fn started_ap_sees_its_id_and_topology() {
     assert_eq!(in_ram[12..], [3, 0, 0, 0], "x2APIC ID");
 }
 
+// Tries to set the bits in EBX of CR4, and those in EDI of an MSR. Counts exceptions, and
+// stores the counts after each of the two. The handler skips an instruction of 3 bytes for
+// CR4 and of 2 bytes for the MSR.
+guest_code!(
+    enable_feature,
+    "xor bp, bp",
+    "mov eax, cr4",
+    "or eax, ebx",
+    "mov cr4, eax",
+    "mov [si], bp",
+    "mov word ptr [si + 4], 2",
+    "rdmsr",
+    "or eax, edi",
+    "wrmsr",
+    "mov [si + 2], bp",
+    "out 0xf4, al",
+);
+
+// The handler of the general protection fault. In real mode it gets no error code.
+guest_code!(
+    skip_instruction,
+    "inc bp",
+    "push bp",
+    "mov bp, sp",
+    "push ax",
+    "mov ax, [si + 4]",
+    "add [bp + 2], ax",
+    "pop ax",
+    "pop bp",
+    "iret",
+);
+
+/// The guest cannot enable what its CPUID does not show.
+#[test]
+fn hidden_features_cannot_be_enabled() {
+    const PCE: u64 = 1 << 8;
+    const VMXE: u64 = 1 << 13;
+    const CET: u64 = 1 << 23;
+    const EFER: u64 = 0xc000_0080;
+    const SVME: u64 = 1 << 12;
+    const LBR_SELECT: u64 = 0x1c8;
+    // What the guest sets, and the number of exceptions for CR4 and for the MSR, which the
+    // guest reads first.
+    for (cr4, msr, bits, expected) in [
+        (PCE, EFER, 1, [0, 0]), // SCE. Both are available.
+        (VMXE, EFER, SVME, [1, 1]),
+        (CET, LBR_SELECT, 1, [1, 2]),
+    ] {
+        let vm = vm();
+        let mut vcpu = vcpu(&vm, enable_feature(), |r| {
+            r.general.rbx = cr4;
+            r.general.rcx = msr;
+            r.general.rdi = bits;
+        });
+        // The entry of the vector table: offset, segment.
+        let handler = 0x3000u32;
+        vm.write_ram(13 * 4, &handler.to_le_bytes()).unwrap();
+        vm.write_ram(handler.into(), skip_instruction()).unwrap();
+        vm.write_ram(DATA + 4, &3u16.to_le_bytes()).unwrap();
+        run_to_end(&mut vcpu, &EmptyBus);
+        let mut faults = [0; 4];
+        vm.read_ram(DATA, &mut faults).unwrap();
+        let faults = [[faults[0], faults[1]], [faults[2], faults[3]]].map(u16::from_le_bytes);
+        assert_eq!(
+            faults,
+            [expected[0], expected[0] + expected[1]],
+            "CR4 {cr4:#x}, MSR {msr:#x}"
+        );
+    }
+}
+
 guest_code!(halt, "hlt");
 
 #[test]

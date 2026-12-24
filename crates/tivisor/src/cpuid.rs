@@ -1,4 +1,23 @@
 //! CPUID of a vCPU (S-V1).
+//!
+//! The guest sees what KVM supports, except for features with state that a saved VM would
+//! lose (S-L1, D-10, D-12):
+//!
+//! | Hidden | Where | Why |
+//! |---|---|---|
+//! | VMX | leaf 1 ECX 5 | Nested virtualization is off by default, and its state is not saved. |
+//! | SVM | leaf 0x80000001 ECX 2, leaf 0x8000000A | As VMX. |
+//! | Shadow stacks, indirect branch tracking (CET) | leaf 7 ECX 7 and EDX 20, leaf 7.1 EDX 18, leaves 0xD.11 and 0xD.12, leaf 0xD.1 ECX 11 and 12 | Not supported yet. The shadow stack pointer is not saved. |
+//! | Last branch records (LBR) | leaf 1 ECX 15 (PDCM), leaf 7 EDX 19, leaf 0x1C, leaf 0xD.15, leaf 0xD.1 ECX 15 | KVM does not list the MSRs. It reads them as 0 when the CPU has been used by others, and drops what is written. |
+//! | SGX | leaf 7 EBX 2, ECX 30 and EDX 1, leaf 0x12 | Nothing outside of an enclave can read its memory. |
+//! | Memory encryption (SME, SEV) | leaf 0x8000001F | The key stays in the CPU. |
+//!
+//! PDCM announces `IA32_PERF_CAPABILITIES`, which has the format of the LBR. Without it,
+//! guests also do not write performance counters in full width.
+//!
+//! The rest has no state, or has state that KVM lists or returns: XSAVE components (x87 to
+//! AVX-512, MPX, PKRU, AMX), performance counters, TSC deadline, `IA32_SPEC_CTRL`,
+//! `IA32_TSX_CTRL`, `IA32_UMWAIT_CONTROL`, and the paravirtual features of KVM.
 
 use kvm_bindings::{CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, kvm_cpuid_entry2};
 
@@ -10,6 +29,58 @@ const LEAF1_EDX_HTT: u32 = 1 << 28;
 const LEAF1_EBX_THREADS_SHIFT: u32 = 16;
 const LEAF7_EDX_ARCH_CAPABILITIES: u32 = 1 << 29;
 const LEAF80000001_ECX_CMP_LEGACY: u32 = 1 << 1;
+
+#[derive(Clone, Copy)]
+enum Register {
+    Ebx,
+    Ecx,
+    Edx,
+}
+
+/// Leaf, subleaf, register and bits of the features that the guest does not see.
+const HIDDEN_BITS: [(u32, u32, Register, u32); 7] = [
+    // VMX, PDCM.
+    (0x1, 0, Register::Ecx, 1 << 5 | 1 << 15),
+    // SGX.
+    (0x7, 0, Register::Ebx, 1 << 2),
+    // Shadow stacks, SGX launch control.
+    (0x7, 0, Register::Ecx, 1 << 7 | 1 << 30),
+    // SGX attestation, architectural LBR, indirect branch tracking.
+    (0x7, 0, Register::Edx, 1 << 1 | 1 << 19 | 1 << 20),
+    // Supervisor shadow stacks.
+    (0x7, 1, Register::Edx, 1 << 18),
+    // Supervisor components of XSAVE.
+    (0xd, 1, Register::Ecx, HIDDEN_COMPONENTS),
+    // SVM.
+    (0x8000_0001, 0, Register::Ecx, 1 << 2),
+];
+
+/// XSAVE components: CET of user mode, CET of supervisor mode, architectural LBR.
+const HIDDEN_COMPONENTS: u32 = 1 << 11 | 1 << 12 | 1 << 15;
+
+/// Whether an entry only describes a feature that the guest does not see.
+fn is_hidden(e: &kvm_cpuid_entry2) -> bool {
+    match e.function {
+        // SGX, architectural LBR, SVM, memory encryption.
+        0x12 | 0x1c | 0x8000_000a | 0x8000_001f => true,
+        0xd => e.index < 32 && HIDDEN_COMPONENTS & 1 << e.index != 0,
+        _ => false,
+    }
+}
+
+/// Removes the hidden features from an entry.
+fn hide_bits(e: &mut kvm_cpuid_entry2) {
+    for (function, index, register, bits) in HIDDEN_BITS {
+        if (e.function, e.index) == (function, index) {
+            let register = match register {
+                Register::Ebx => &mut e.ebx,
+                Register::Ecx => &mut e.ecx,
+                Register::Edx => &mut e.edx,
+            };
+            *register &= !bits;
+        }
+    }
+}
 
 /// Builds the CPUID of one vCPU from what KVM supports.
 ///
@@ -36,12 +107,16 @@ pub(crate) fn for_vcpu(
     // that finds them empty uses leaf 0xB.
     let is_topology = |e: &kvm_cpuid_entry2| matches!(e.function, 0xb | 0x1f | 0x8000_0026);
     let entries = supported.as_slice().iter();
-    let mut entries: Vec<_> = entries.filter(|e| !is_topology(e)).copied().collect();
+    let mut entries: Vec<_> = entries
+        .filter(|e| !is_topology(e) && !is_hidden(e))
+        .copied()
+        .collect();
     if max_leaf >= 0xb {
         entries.extend(topology_leaf(apic_id, topology));
     }
 
     for e in &mut entries {
+        hide_bits(e);
         match e.function {
             0x1 => {
                 // The number of IDs in the package has 8 bits.
@@ -380,7 +455,102 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(get(&amd, 0x7).edx, !(1 << 29));
-        assert_eq!(get(&intel, 0x7).edx, u32::MAX);
+        assert_eq!(get(&amd, 0x7).edx >> 29 & 1, 0);
+        assert_eq!(get(&intel, 0x7).edx >> 29 & 1, 1);
+    }
+
+    /// Leaf, subleaf, EAX, EBX, ECX and EDX.
+    type Leaf = (u32, u32, [u32; 4]);
+
+    /// What the guest sees of `leaves` on a CPU of `vendor`.
+    fn visible(vendor: &[u8; 12], leaves: &[Leaf]) -> Vec<Leaf> {
+        let entry = |&(function, index, [eax, ebx, ecx, edx]): &Leaf| kvm_cpuid_entry2 {
+            function,
+            index,
+            eax,
+            ebx,
+            ecx,
+            edx,
+            ..Default::default()
+        };
+        let entries: Vec<_> = [vendor_leaf(vendor)]
+            .into_iter()
+            .chain(leaves.iter().map(entry))
+            .collect();
+        let supported = CpuId::from_entries(&entries).unwrap();
+        let cpuid = for_vcpu(&supported, 0, &Topology::one_package(1), true).unwrap();
+        let shown = cpuid.as_slice().iter();
+        shown
+            .filter(|e| !matches!(e.function, 0 | 0xb))
+            .map(|e| (e.function, e.index, [e.eax, e.ebx, e.ecx, e.edx]))
+            .collect()
+    }
+
+    /// Based on what KVM lists on a Xeon, with every hidden feature added.
+    #[test]
+    fn intel_features_whose_state_is_not_saved_are_hidden() {
+        let shown = visible(
+            b"GenuineIntel",
+            &[
+                (0x1, 0, [0x5_0657, 0x1_0800, 0xf7fa_b223, 0x0f8b_fbff]),
+                (0x7, 0, [1, 0xd19f_67ef, 0x4000_088c, 0xbc18_0402]),
+                (0x7, 1, [0x10, 0, 0, 0x4_0010]),
+                (0xa, 0, [0x0730_0404, 0, 0, 0x603]),
+                (0xd, 0, [0x2ff, 0xa88, 0xa88, 0]),
+                (0xd, 1, [0xf, 0xa08, 0x9900, 0]),
+                (0xd, 9, [8, 0xa80, 0, 0]),
+                (0xd, 11, [16, 0, 1, 0]),
+                (0xd, 12, [24, 0, 1, 0]),
+                (0xd, 15, [808, 0, 1, 0]),
+                (0x12, 0, [3, 0, 0, 0x241f]),
+                (0x12, 1, [0x36, 0, 0x2e7, 0]),
+                (0x1c, 0, [0x4000_0007, 7, 7, 0]),
+                (0x8000_0001, 0, [0, 0, 0x121, 0x2c10_0800]),
+            ],
+        );
+        assert_eq!(
+            shown,
+            [
+                (0x1, 0, [0x5_0657, 0x1_0800, 0xf7fa_3203, 0x0f8b_fbff]),
+                (0x7, 0, [1, 0xd19f_67eb, 0x80c, 0xbc00_0400]),
+                (0x7, 1, [0x10, 0, 0, 0x10]),
+                (0xa, 0, [0x0730_0404, 0, 0, 0x603]),
+                (0xd, 0, [0x2ff, 0xa88, 0xa88, 0]),
+                (0xd, 1, [0xf, 0xa08, 0x100, 0]),
+                (0xd, 9, [8, 0xa80, 0, 0]),
+                (0x8000_0001, 0, [0, 0, 0x121, 0x2c10_0800]),
+            ]
+        );
+    }
+
+    /// No AMD machine was available. The values follow the public manual.
+    #[test]
+    fn amd_features_whose_state_is_not_saved_are_hidden() {
+        let shown = visible(
+            b"AuthenticAMD",
+            &[
+                (0x1, 0, [0xa0_0f11, 0x1_0800, 0xf6fa_3203, 0x078b_fbff]),
+                (0x7, 0, [1, 0x219c_07a9, 0x40_0684, 0x10]),
+                (0xd, 1, [0xf, 0x348, 0x1800, 0]),
+                (0xd, 9, [8, 0x980, 0, 0]),
+                (0xd, 11, [16, 0, 1, 0]),
+                (0xd, 12, [24, 0, 1, 0]),
+                (0x8000_0001, 0, [0xa0_0f11, 0, 0x0040_03f7, 0x2fd3_fbff]),
+                (0x8000_000a, 0, [1, 8, 0, 0x101_9cff]),
+                (0x8000_001f, 0, [0x1_780f, 0x173, 0x1fd, 1]),
+                (0x8000_0021, 0, [0x45, 0, 0, 0]),
+            ],
+        );
+        assert_eq!(
+            shown,
+            [
+                (0x1, 0, [0xa0_0f11, 0x1_0800, 0xf7fa_3203, 0x078b_fbff]),
+                (0x7, 0, [1, 0x219c_07a9, 0x40_0604, 0x10]),
+                (0xd, 1, [0xf, 0x348, 0, 0]),
+                (0xd, 9, [8, 0x980, 0, 0]),
+                (0x8000_0001, 0, [0xa0_0f11, 0, 0x0040_03f1, 0x2fd3_fbff]),
+                (0x8000_0021, 0, [0x45, 0, 0, 0]),
+            ]
+        );
     }
 }

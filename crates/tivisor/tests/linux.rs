@@ -1424,6 +1424,7 @@ machine_code!(
     ".asciz \"proc\"",
     ".asciz \"/sys\"",
     ".asciz \"sysfs\"",
+    ".asciz \"/proc/cpuinfo\"", // its first 4 KiB, which end anywhere
     ".asciz \"/sys/devices/system/cpu/online\"",
     ".asciz \"/sys/devices/system/cpu/cpu1/topology/package_cpus_list\"",
     ".asciz \"/sys/devices/system/cpu/cpu1/topology/core_cpus_list\"",
@@ -1460,6 +1461,27 @@ fn every_missing_cpu_is_noticed() {
     assert_eq!(cpus_used("....\r\n"), None);
 }
 
+/// The guest does not see features whose state TiVisor does not save.
+fn hides_unsaved_features(program: &str) {
+    let mut lines = program.lines().filter_map(|line| line.split_once(':'));
+    let flags = lines.find(|(name, _)| name.trim() == "flags");
+    let (_, flags) = flags.unwrap_or_else(|| panic!("no flags in:\n{program}"));
+    let flags: Vec<_> = flags.split_whitespace().collect();
+    assert!(flags.contains(&"hypervisor"), "{flags:?}");
+    for hidden in [
+        "vmx",
+        "svm",
+        "user_shstk",
+        "ibt",
+        "pdcm",
+        "arch_lbr",
+        "sgx",
+        "sev",
+    ] {
+        assert!(!flags.contains(&hidden), "{hidden} in {flags:?}");
+    }
+}
+
 /// The output of `smp_init` on a machine with all of its CPUs.
 fn all_cpus_work(vcpus: u32, text: &str) {
     let program = program_output(text);
@@ -1477,6 +1499,7 @@ fn all_cpus_work(vcpus: u32, text: &str) {
         let line = format!("/sys/devices/system/{file} {content}\r\n");
         assert!(program.contains(&line), "no {line:?} in:\n{text}");
     }
+    hides_unsaved_features(&program);
     let used = cpus_used(&program);
     assert_eq!(used, Some(vcpus as usize), "not all CPUs in:\n{text}");
     has_no_problems(text);
