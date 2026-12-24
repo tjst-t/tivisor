@@ -154,9 +154,15 @@ fn restore(old: &Vm, states: &[VcpuState]) -> (Vm, Vec<Vcpu>) {
     vm.write_ram(0, &ram).unwrap();
     let new = vm.create_vcpus_to_restore().unwrap();
     let vcpus = finish(new, states.to_vec()).unwrap().vcpus;
+    // The RAM of the guest is not part of the states, so they must not change it.
+    let mut now = vec![0; RAM_SIZE as usize];
+    vm.read_ram(0, &mut now).unwrap();
+    let changed = now.iter().zip(&ram).position(|(now, old)| now != old);
+    assert_eq!(changed, None, "address of the first byte that has changed");
     for (vcpu, state) in vcpus.iter().zip(states) {
         let mut state = state.clone();
         state.discarded_smi = false;
+        state.discarded_shadow = false;
         assert_same(&vcpu.state().unwrap(), &state);
     }
     (vm, vcpus)
@@ -999,6 +1005,19 @@ fn a_lapic_that_contradicts_other_items_is_refused() {
     }
     let error = refused(&state, |s| s.tsc_deadline = 1);
     assert_eq!(error, StateError::Conflict("TSC deadline", "LAPIC"));
+    // The guest has turned the LAPIC off as a whole.
+    let (_, waiting) = with_timer(TSC_DEADLINE_MODE | 0x41);
+    let error = refused(&waiting, |s| s.special.apic_base &= !(1 << 11 | 1 << 10));
+    assert_eq!(error, StateError::Conflict("TSC deadline", "LAPIC"));
+    for mode in [0, 1 << 17] {
+        let error = refused(&state, |s| {
+            set_lapic(s, 0x320, mode | 0x41);
+            set_lapic(s, 0x380, 1000);
+            set_lapic(s, 0x390, 1001);
+        });
+        let expected = StateError::Conflict("count of the timer", "initial count");
+        assert_eq!(error, expected);
+    }
     let error = refused(&state, |s| set_lapic(s, 0x30, 0));
     assert_eq!(error, StateError::Changed("LAPIC"));
 
@@ -1057,6 +1076,82 @@ guest_code!(
 );
 
 #[test]
+fn important_msrs_cannot_be_missing() {
+    let (_, state) = stopped(stop_and_end(), None);
+    let without = |index: u32| {
+        let mut state = state.clone();
+        state.msrs.retain(|m| m.index != index);
+        finish(vm(1).create_vcpus_to_restore().unwrap(), vec![state])
+    };
+    let mut important = vec![
+        0x174,       // SYSENTER_CS
+        0x175,       // SYSENTER_ESP
+        0x176,       // SYSENTER_EIP
+        0xc000_0081, // STAR
+        0xc000_0082, // LSTAR
+        0xc000_0083, // CSTAR
+        0xc000_0084, // SYSCALL_MASK
+        0xc000_0102, // KERNEL_GS_BASE
+        0xc000_0103, // TSC_AUX
+        0x3b,        // TSC_ADJUST
+        0x277,       // PAT
+        0x1a0,       // MISC_ENABLE
+        0x1d9,       // DEBUGCTL
+        0x400,       // machine checks
+        0x4b56_4d01, // clock of KVM
+        0x4b56_4d03, // steal time
+        0x4b56_4d06, // vector for asynchronous page faults
+    ];
+    // SPEC_CTRL depends on the CPU.
+    important.extend(state.msrs.iter().map(|m| m.index).filter(|i| *i == 0x48));
+    for index in important {
+        let error = RestoreError::Vcpu {
+            id: 0,
+            error: StateError::MissingMsr(index),
+        };
+        assert_eq!(without(index).unwrap_err(), error);
+    }
+    // The number of SMIs.
+    assert_eq!(without(0x34).unwrap().missing_msrs, [(0, 0x34)]);
+    assert_eq!(without(0).unwrap().missing_msrs, []);
+}
+
+/// This is found before the clocks are set, when another host can still take the VM (D-6).
+#[test]
+fn a_feature_that_the_host_lacks_is_found_early() {
+    const FEATURE_CONTROL: u32 = 0x3a;
+    if !is_intel() {
+        println!("skipped: only CPUs of Intel have this MSR");
+        return;
+    }
+    let (_, mut state) = stopped(stop_and_end(), None);
+    set_msr(&mut state, FEATURE_CONTROL, u64::MAX);
+    let new = vm(1).create_vcpus_to_restore().unwrap();
+    let error = RestoreError::Vcpu {
+        id: 0,
+        error: StateError::WriteMsr(FEATURE_CONTROL),
+    };
+    assert_eq!(new.prepare(vec![state]).err(), Some(error));
+}
+
+#[test]
+fn every_vcpu_is_compared() {
+    let vm = vm(3);
+    let vcpus = vm.create_vcpus().unwrap();
+    let states: Vec<_> = vcpus.iter().map(|v| v.state().unwrap()).collect();
+    for id in 0..3 {
+        let mut states = states.clone();
+        states[id as usize].events.interrupt.shadow = 4;
+        let error = RestoreError::Vcpu {
+            id,
+            error: StateError::Changed("events"),
+        };
+        let new = crate::vm(3).create_vcpus_to_restore().unwrap();
+        assert_eq!(finish(new, states).unwrap_err(), error);
+    }
+}
+
+#[test]
 fn msrs_that_the_guest_wrote_are_kept() {
     const TABLE: u64 = 0x4000;
     // One or more of each kind. All CPUs that TiVisor supports have these.
@@ -1080,7 +1175,6 @@ fn msrs_that_the_guest_wrote_are_kept() {
         (0x2ff, 0xc06),                       // MTRR default type
         (0x400, u64::MAX),                    // machine checks: control of the first bank
         (0x47c, u64::MAX),                    // and of the last one
-        (0x4b56_4d00, 0x5000),                // wall clock of KVM
         (0x4b56_4d01, 0x5101),                // clock of KVM
         (0x4b56_4d03, 0x5201),                // steal time
         (0x4b56_4d04, 0x5301),                // PV EOI
@@ -1119,11 +1213,17 @@ fn msrs_that_the_guest_wrote_are_kept() {
         table.extend(index.to_le_bytes());
         table.extend(value.to_le_bytes());
     }
+    // The guest also asks KVM for the time. This is over when the state is read.
+    const WALL_CLOCK: u32 = 0x4b56_4d00;
+    assert!(!has(WALL_CLOCK));
+    msrs.push((WALL_CLOCK, 0));
+    table.extend(WALL_CLOCK.to_le_bytes());
+    table.extend(0x5000u64.to_le_bytes());
     vm.write_ram(TABLE, &table).unwrap();
     start(&vm, &mut vcpu, write_and_read_msrs(), |_| {});
     run_to_stop(&mut vcpu);
     let state = vcpu.state().unwrap();
-    for &(index, value) in &msrs {
+    for &(index, value) in msrs.iter().filter(|(index, _)| *index != WALL_CLOCK) {
         assert!(state.msrs.contains(&Msr { index, value }), "MSR {index:#x}");
     }
 
@@ -1345,6 +1445,16 @@ fn a_counting_timer_continues() {
     let restored = finish(vcpus, vec![state.clone()]).unwrap();
     let now = restored.vcpus[0].state().unwrap().lapic.timer();
     assert!(now.remaining > 0 && now.remaining <= timer.remaining);
+    // It does not begin from the start.
+    for mode in [0, 1 << 17] {
+        let mut state = state.clone();
+        set_lapic(&mut state, 0x320, mode | 0x41);
+        set_lapic(&mut state, 0x390, 1 << 30);
+        let new = crate::vm(1).create_vcpus_to_restore().unwrap();
+        let restored = finish(new, vec![state]).unwrap();
+        let now = restored.vcpus[0].state().unwrap().lapic.timer();
+        assert!(now.remaining <= 1 << 30, "{now:?}");
+    }
     drop(vm);
 
     // It ends while the state is compared, or later.
@@ -1359,5 +1469,57 @@ fn a_counting_timer_continues() {
         .unwrap();
     let vcpus = new.create_vcpus_to_restore().unwrap();
     let mut restored = finish(vcpus, vec![state]).unwrap();
+    run_to_end(&mut restored.vcpus[0]);
+}
+
+/// A timer that had ended when the state was read.
+fn with_ended_timer(mode: u32, change: fn(&mut VcpuState)) -> (Vm, RestoredVcpus) {
+    let (vm, mut state) = with_timer(mode | 0x41);
+    set_lapic(&mut state, 0x390, 0);
+    change(&mut state);
+    let new = crate::vm(1);
+    let mut ram = vec![0; RAM_SIZE as usize];
+    vm.read_ram(0, &mut ram).unwrap();
+    new.write_ram(0, &ram).unwrap();
+    let vcpus = new.create_vcpus_to_restore().unwrap();
+    (new, finish(vcpus, vec![state]).unwrap())
+}
+
+/// The guest may have handled the interrupt already. The state does not show it.
+#[test]
+fn a_one_shot_timer_that_has_ended_gets_one_interrupt_and_is_counted() {
+    let (_vm, mut restored) = with_ended_timer(0, |_| {});
+    assert_eq!(restored.timer_interrupts_added, [0]);
+    run_to_end(&mut restored.vcpus[0]);
+
+    let changes: [fn(&mut VcpuState); 5] = [
+        |s| set_lapic(s, 0x390, 1 << 30),
+        |s| set_lapic(s, 0x380, 0), // never started
+        |s| set_lapic(s, 0x320, 1 << 16 | 0x41),
+        |s| set_lapic(s, 0x220, 2),
+        |s| set_lapic(s, 0x120, 2),
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let (_vm, restored) = with_ended_timer(0, change);
+        assert_eq!(restored.timer_interrupts_added, [], "{index}");
+    }
+}
+
+/// A whole period of this timer takes several seconds or more.
+#[test]
+fn the_interrupt_of_a_period_that_has_ended_comes_at_once() {
+    const PERIODIC: u32 = 1 << 17;
+    let (_vm, mut restored) = with_ended_timer(PERIODIC, |s| set_lapic(s, 0x3e0, 0xa));
+    assert_eq!(restored.timer_interrupts_added, []);
+    let before = Instant::now();
+    // The timer has already ended here, or ends in a moment.
+    let lapic = loop {
+        let lapic = restored.vcpus[0].state().unwrap().lapic;
+        if lapic.timer().remaining == 0 {
+            break lapic;
+        }
+        assert!(before.elapsed() < TIMEOUT, "{lapic:?}");
+    };
+    assert!(!lapic.is_in_service(0x41));
     run_to_end(&mut restored.vcpus[0]);
 }

@@ -126,18 +126,26 @@ impl LapicState {
         self.set_register(TIMER_CURRENT, remaining);
     }
 
-    /// The registers without those that can change while the vCPU is stopped, and without
-    /// the one that KVM calculates.
-    pub(super) fn without_changes(mut self) -> Self {
-        let timer = self.timer();
-        self.set_register(TIMER_CURRENT, 0);
-        self.set_register(PROCESSOR_PRIORITY, 0);
-        // The timer can end at any moment.
-        if !timer.masked {
+    pub(super) fn uses_tsc_deadline(&self) -> bool {
+        self.timer().mode == Some(TimerMode::TscDeadline)
+    }
+
+    /// Whether these registers, which KVM has now, are those that it was given. What the
+    /// time can change, and what KVM calculates, does not matter.
+    pub(super) fn has_kept(mut self, given: &Self) -> bool {
+        let mut given = *given;
+        let timer = given.timer();
+        for state in [&mut self, &mut given] {
+            state.set_register(TIMER_CURRENT, 0);
+            state.set_register(PROCESSOR_PRIORITY, 0);
+        }
+        // The timer can end at any moment, and request its interrupt. With a deadline, it
+        // does not run yet.
+        if !timer.masked && !given.uses_tsc_deadline() && !given.is_requested(timer.vector) {
             let (offset, bit) = place(INTERRUPT_REQUEST, timer.vector);
             self.set_register(offset, self.register(offset) & !(1 << bit));
         }
-        self
+        self == given
     }
 }
 
@@ -211,18 +219,28 @@ mod tests {
 
     #[test]
     fn only_what_time_changes_is_ignored() {
-        let state = |register, value| {
+        const TIMER: u32 = 0x30;
+        const REQUEST: (usize, u32) = (0x210, 1 << 16);
+        let state = |timer, changes: &[(usize, u32)]| {
             let mut state = LapicState::from_bytes([0; 1024]);
-            state.set_register(0x320, 0x30);
-            state.set_register(register, value);
-            state.without_changes()
+            state.set_register(0x320, timer);
+            for (register, value) in changes {
+                state.set_register(*register, *value);
+            }
+            state
         };
-        let same = state(0x320, 0x30);
-        assert_eq!(state(0x390, 5), same);
-        assert_eq!(state(0xa0, 5), same);
-        assert_eq!(state(0x210, 1 << 16), same);
-        for (register, value) in [(0x210, 1 << 17), (0x380, 1), (0x80, 1), (0x110, 1 << 16)] {
-            assert_ne!(state(register, value), same);
+        let given = state(TIMER, &[]);
+        for change in [(0x390, 5), (0xa0, 5), REQUEST] {
+            assert!(state(TIMER, &[change]).has_kept(&given), "{change:x?}");
+        }
+        for change in [(0x210, 1 << 17), (0x380, 1), (0x80, 1), (0x110, 1 << 16)] {
+            assert!(!state(TIMER, &[change]).has_kept(&given), "{change:x?}");
+        }
+        // A request must not get lost, and a timer that does not run cannot add one.
+        assert!(!given.has_kept(&state(TIMER, &[REQUEST])));
+        assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST])));
+        for timer in [TIMER | LVT_MASKED, TIMER | 0b10 << 17] {
+            assert!(!state(timer, &[REQUEST]).has_kept(&state(timer, &[])));
         }
     }
 }

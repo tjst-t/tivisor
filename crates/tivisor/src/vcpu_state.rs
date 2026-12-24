@@ -24,6 +24,8 @@
 //! - The vector of a SIPI. Reading the MP state makes KVM deliver it.
 //! - An SMI for a vCPU that waits for a SIPI. Linux 6.12 cannot restore both, and the VMs
 //!   have no SMM. [`VcpuState::discarded_smi`] tells that it happened.
+//! - The interrupt shadow of a guest that executes single steps. KVM cannot set the debug
+//!   exception that belongs to it. [`VcpuState::discarded_shadow`] tells that it happened.
 //! - The EOI of a level-triggered interrupt that KVM has not reported to the IOAPIC yet.
 //!   No call shows it. The state of the IOAPIC has to be corrected instead (S-L1).
 //! - `SREGS` and `FPU` contain nothing that is not in the table.
@@ -33,10 +35,9 @@
 //! ignores or changes others without an error. [`PreparedVcpus::finish`] therefore reads
 //! everything again, and fails if anything differs. Only these values are not compared,
 //! because they change with the time or KVM calculates them: what is left of the timer of
-//! the LAPIC, the request of its interrupt, the processor priority, and the TSC deadline.
-//! Some values that no CPU can have stay
-//! as they are, such as reserved bits of RFLAGS. The guest then stops when it runs, and
-//! nothing else is harmed.
+//! the LAPIC, a new request of its interrupt, the processor priority, and the TSC deadline.
+//! Some values that no CPU can have stay as they are, such as reserved bits of RFLAGS. The
+//! guest then stops when it runs, and nothing else is harmed.
 
 use std::fmt;
 use std::os::fd::AsRawFd;
@@ -46,8 +47,8 @@ use kvm_bindings::{
     KVM_MP_STATE_UNINITIALIZED, KVM_STATE_NESTED_FORMAT_SVM, KVM_STATE_NESTED_FORMAT_VMX,
     KVM_STATE_NESTED_GIF_SET, KVM_VCPUEVENT_VALID_NMI_PENDING, KVM_VCPUEVENT_VALID_PAYLOAD,
     KVM_VCPUEVENT_VALID_SHADOW, KVM_VCPUEVENT_VALID_SMM, KVM_VCPUEVENT_VALID_TRIPLE_FAULT,
-    kvm_debugregs, kvm_mp_state, kvm_nested_state, kvm_regs, kvm_segment, kvm_sregs2,
-    kvm_vcpu_events, kvm_xcr, kvm_xcrs, kvm_xsave,
+    KVM_X86_SHADOW_INT_MOV_SS, kvm_debugregs, kvm_mp_state, kvm_nested_state, kvm_regs,
+    kvm_segment, kvm_sregs2, kvm_vcpu_events, kvm_xcr, kvm_xcrs, kvm_xsave,
 };
 use kvm_ioctls::{Cap, KvmNestedStateBuffer, VcpuFd};
 
@@ -188,6 +189,8 @@ pub struct VcpuState {
     /// Whether an SMI was removed from `events`. This is only for the log. A restore
     /// ignores it.
     pub discarded_smi: bool,
+    /// Whether an interrupt shadow was removed from `events`. This is only for the log too.
+    pub discarded_shadow: bool,
 }
 
 impl VcpuState {
@@ -208,6 +211,7 @@ impl VcpuState {
             tsc_deadline: _,
             events,
             discarded_smi: _,
+            discarded_shadow: _,
         } = self;
         let items = [
             (*id == given.id, "ID"),
@@ -217,10 +221,7 @@ impl VcpuState {
             (*xsave == given.xsave, "XSAVE data"),
             (*xcr0 == given.xcr0, "XCR0"),
             (*debug == given.debug, "debug registers"),
-            (
-                lapic.without_changes() == given.lapic.without_changes(),
-                "LAPIC",
-            ),
+            (lapic.has_kept(&given.lapic), "LAPIC"),
             (*events == given.events, "events"),
         ];
         if let Some((_, item)) = items.iter().find(|(same, _)| !same) {
@@ -262,17 +263,23 @@ impl Vcpu {
             xcr0: xcr0(fd)?,
             debug: debug_registers(fd)?,
             msrs: self.msrs().read(fd)?,
-            // Before the LAPIC. If the timer ends in between, its interrupt is then in the
-            // LAPIC and does not get lost.
+            // Before the LAPIC. KVM 7.0 kept a deadline that had passed until the vCPU ran
+            // again, so the order did not matter. If KVM delivers the interrupt at once, this
+            // order has the deadline, and the other could have neither of them.
             tsc_deadline: msrs::read_tsc_deadline(fd)?,
             lapic: lapic(fd)?,
             // Last, because the other calls can change the events.
             events: events(fd)?,
             discarded_smi: false,
+            discarded_shadow: false,
         };
         if state.mp_state == KVM_MP_STATE_INIT_RECEIVED && state.events.smi.pending != 0 {
             state.events.smi.pending = 0;
             state.discarded_smi = true;
+        }
+        if has_impossible_shadow(&state) {
+            state.events.interrupt.shadow = 0;
+            state.discarded_shadow = true;
         }
         Ok(state)
     }
@@ -355,6 +362,10 @@ pub struct ClocksSet(());
 
 impl ClocksSet {
     /// The guest gets the clocks of the new VM instead of those that were saved.
+    ///
+    /// Only for tests, until the clocks are saved. The TSC begins at 0 again, so a timer
+    /// with a TSC deadline waits as long as the old VM had run. The guest would seem to hang.
+    #[doc(hidden)]
     pub fn as_in_a_new_vm(_: &PreparedVcpus) -> Self {
         Self(())
     }
@@ -370,8 +381,11 @@ pub struct RestoredVcpus {
     /// The vCPUs, in the order of their IDs.
     pub vcpus: Vec<Vcpu>,
     /// IDs of those that get an interrupt of their timer at once, although it may not have
-    /// been due (TIME-07d).
+    /// been due (TIME-07d, S-T3).
     pub timer_interrupts_added: Vec<u32>,
+    /// MSRs that KVM has here and the states lack: ID of the vCPU, number of the MSR. They
+    /// have their initial values.
+    pub missing_msrs: Vec<(u32, u32)>,
 }
 
 impl PreparedVcpus {
@@ -383,13 +397,21 @@ impl PreparedVcpus {
         let mut restored = RestoredVcpus {
             vcpus: Vec::with_capacity(self.0.len()),
             timer_interrupts_added: Vec::new(),
+            missing_msrs: Vec::new(),
         };
-        for PreparedVcpu { vcpu, state } in self.0 {
+        for prepared in self.0 {
+            let PreparedVcpu {
+                vcpu,
+                state,
+                missing_msrs,
+            } = prepared;
             let id = vcpu.id();
+            let missing = missing_msrs.into_iter().map(|index| (id, index));
+            restored.missing_msrs.extend(missing);
             let result = set_lapic(&vcpu, &state, &clocks)
                 .and_then(|lapic| set_msrs(&vcpu, &state, lapic))
                 .and_then(|msrs| finish(&vcpu, &state, msrs))
-                .and_then(|()| set_timer(&vcpu, &state));
+                .and_then(|compared| set_timer(&vcpu, &state, compared));
             if result.map_err(|error| RestoreError::Vcpu { id, error })? {
                 restored.timer_interrupts_added.push(id);
             }
@@ -404,6 +426,7 @@ struct PreparedVcpu {
     vcpu: Vcpu,
     /// Checked, and in the form that KVM returns.
     state: VcpuState,
+    missing_msrs: Vec<u32>,
 }
 
 /// Step 4 of S-L2.
@@ -420,15 +443,23 @@ fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError>
     if state.mp_state == KVM_MP_STATE_INIT_RECEIVED && (smi.pending != 0 || smi.smm != 0) {
         return Err(StateError::Conflict("MP state", "SMI"));
     }
+    if has_impossible_shadow(&state) {
+        return Err(StateError::Conflict("single step", "interrupt shadow"));
+    }
     // Both are the same register. KVM would use the one that is written last.
     if state.special.cr8 != u64::from(state.lapic.task_priority() >> 4) {
         return Err(StateError::Conflict("CR8", "LAPIC"));
     }
     // KVM would ignore the value.
-    if state.tsc_deadline != 0 && state.lapic.timer().mode != Some(TimerMode::TscDeadline) {
+    if state.tsc_deadline != 0 && !(lapic_is_enabled(&state) && state.lapic.uses_tsc_deadline()) {
         return Err(StateError::Conflict("TSC deadline", "LAPIC"));
     }
-    state.msrs = vcpu.msrs().sort(&state.msrs)?;
+    let timer = state.lapic.timer();
+    if timer.remaining > timer.initial {
+        return Err(StateError::Conflict("count of the timer", "initial count"));
+    }
+    let (msrs, missing_msrs) = vcpu.msrs().sort(&state.msrs)?;
+    state.msrs = msrs;
     fit_xsave(&mut state.xsave, xsave_size(&vcpu)?)?;
 
     let fd = vcpu.fd();
@@ -447,7 +478,11 @@ fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError>
         .map_err(failed("write the debug registers"))?;
     // All MSRs are written later. This finds out early whether the host has these (D-6).
     msrs::write(fd, msrs::features(&state.msrs))?;
-    Ok(PreparedVcpu { vcpu, state })
+    Ok(PreparedVcpu {
+        vcpu,
+        state,
+        missing_msrs,
+    })
 }
 
 /// Proof that the LAPIC of one vCPU is written.
@@ -456,9 +491,20 @@ struct LapicSet(());
 /// Proof that the MSRs of one vCPU are written.
 struct MsrsSet(());
 
+/// Proof that the state of one vCPU is complete but for the TSC deadline, and compared.
+struct Compared(());
+
 /// Step 6 of S-L2.
 fn set_lapic(vcpu: &Vcpu, state: &VcpuState, _: &ClocksSet) -> Result<LapicSet, StateError> {
-    let result = vcpu.fd().set_lapic(&state.lapic.to_kvm());
+    let mut lapic = state.lapic;
+    let timer = lapic.timer();
+    // The period has ended while the vCPU was stopped, and the interrupt is not in the LAPIC
+    // yet. KVM would start a whole period. This way, the interrupt comes at once, and the
+    // next one after a period (S-T3).
+    if timer.mode == Some(TimerMode::Periodic) && timer.remaining == 0 && timer.initial != 0 {
+        lapic.set_timer_remaining(1);
+    }
+    let result = vcpu.fd().set_lapic(&lapic.to_kvm());
     result.map_err(failed("write the LAPIC"))?;
     Ok(LapicSet(()))
 }
@@ -470,27 +516,62 @@ fn set_msrs(vcpu: &Vcpu, state: &VcpuState, _: LapicSet) -> Result<MsrsSet, Stat
 }
 
 /// Step 8 of S-L2, and the comparison of everything until here.
-fn finish(vcpu: &Vcpu, state: &VcpuState, _: MsrsSet) -> Result<(), StateError> {
+fn finish(vcpu: &Vcpu, state: &VcpuState, _: MsrsSet) -> Result<Compared, StateError> {
     // After all registers, because writing them discards exceptions.
     let result = vcpu.fd().set_vcpu_events(&state.events);
     result.map_err(failed("write the events"))?;
-    vcpu.state()?.check_kept(state)
+    vcpu.state()?.check_kept(state)?;
+    Ok(Compared(()))
 }
 
 /// Step 9 of S-L2. Returns whether the guest gets an interrupt that it may not expect.
-fn set_timer(vcpu: &Vcpu, state: &VcpuState) -> Result<bool, StateError> {
+fn set_timer(vcpu: &Vcpu, state: &VcpuState, _: Compared) -> Result<bool, StateError> {
     let timer = state.lapic.timer();
-    // The deadline is 0 after the interrupt, and if the guest does not use the timer. It was
-    // also seen when the interrupt had not arrived, and then the timer never works again. An
-    // additional interrupt does no harm (TIME-07d).
-    let add = state.tsc_deadline == 0
-        && timer.mode == Some(TimerMode::TscDeadline)
+    let is_over = match timer.mode {
+        // The deadline is 0 after the interrupt, and if the guest does not use the timer. It
+        // was also seen when the interrupt had not arrived, and then the timer never works
+        // again. An additional interrupt does no harm (TIME-07d).
+        Some(TimerMode::TscDeadline) => state.tsc_deadline == 0,
+        // The same is true for this count. KVM starts the timer, which ends at once.
+        Some(TimerMode::OneShot) => timer.initial != 0 && timer.remaining == 0,
+        // The interrupt was due.
+        Some(TimerMode::Periodic) | None => false,
+    };
+    let add = is_over
+        && lapic_is_enabled(state)
         && !timer.masked
         && !state.lapic.is_requested(timer.vector)
         && !state.lapic.is_in_service(timer.vector);
-    // 1 is always in the past.
-    msrs::write_tsc_deadline(vcpu.fd(), if add { 1 } else { state.tsc_deadline })?;
+    let deadline = if add && state.lapic.uses_tsc_deadline() {
+        // Always in the past.
+        1
+    } else {
+        state.tsc_deadline
+    };
+    msrs::write_tsc_deadline(vcpu.fd(), deadline)?;
     Ok(add)
+}
+
+/// Whether the LAPIC exists for the guest, which can turn it off as a whole.
+fn lapic_is_enabled(state: &VcpuState) -> bool {
+    const ENABLE: u64 = 1 << 11;
+    state.special.apic_base & ENABLE != 0
+}
+
+/// Whether the interrupt shadow has to be left out of the state.
+///
+/// With a single step (RFLAGS.TF), the shadow needs a debug exception that waits for its
+/// end. KVM has no call to read or write it. Only if KVM itself has executed the instruction
+/// that loads SS, the exception is in the events.
+fn has_impossible_shadow(state: &VcpuState) -> bool {
+    const TRAP_FLAG: u64 = 1 << 8;
+    const DEBUG: u8 = 1;
+    let exception = &state.events.exception;
+    let shadow = u32::from(state.events.interrupt.shadow);
+    let has_exception = exception.nr == DEBUG && (exception.pending | exception.injected) != 0;
+    state.general.rflags & TRAP_FLAG != 0
+        && shadow != 0
+        && !(has_exception && shadow == KVM_X86_SHADOW_INT_MOV_SS)
 }
 
 /// Gives the data the size that KVM uses here. A host with more CPU features has more data,
@@ -628,7 +709,12 @@ fn debug_registers(fd: &VcpuFd) -> Result<kvm_debugregs, StateError> {
 
 fn lapic(fd: &VcpuFd) -> Result<LapicState, StateError> {
     let state = fd.get_lapic().map_err(failed("read the LAPIC"))?;
-    Ok(LapicState::from_kvm(&state))
+    let mut state = LapicState::from_kvm(&state);
+    // KVM makes very short periods longer, and what is left can then be more than the guest
+    // has set.
+    let timer = state.timer();
+    state.set_timer_remaining(timer.remaining.min(timer.initial));
+    Ok(state)
 }
 
 fn events(fd: &VcpuFd) -> Result<kvm_vcpu_events, StateError> {
@@ -704,7 +790,7 @@ mod tests {
     use crate::control::Control;
     use crate::host::Host;
     use crate::topology::Topology;
-    use crate::vcpu::ExitReason;
+    use crate::vcpu::{ExitReason, Stop};
     use crate::vm::{Vm, VmBuilder};
 
     fn nested(format: u32, flags: u32) -> KvmNestedStateBuffer {
@@ -772,6 +858,92 @@ mod tests {
         };
         vcpu.fd().set_nested_state(&state).unwrap();
         assert_eq!(vcpu.state(), Err(StateError::Nested));
+    }
+
+    /// Ends the run when the guest writes to a port.
+    struct EndBus;
+
+    impl Bus for EndBus {
+        fn port_read(&self, _: u16, _: &mut [u8]) -> Option<ConfigChange> {
+            None
+        }
+        fn port_write(&self, _: u16, _: &[u8]) -> Option<ConfigChange> {
+            Some(ConfigChange::Reset)
+        }
+        fn mmio_read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+            None
+        }
+        fn mmio_write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+            None
+        }
+    }
+
+    /// The first instruction has a shadow and a debug exception that KVM does not show.
+    #[test]
+    fn a_guest_that_executes_single_steps_continues_after_an_interrupt_shadow() {
+        const COUNT: u64 = 0x2000;
+        const TRAP_FLAG: u64 = 1 << 8;
+        let load = |vm: &Vm| {
+            vm.write_ram(0x1000, &[0x90, 0x90, 0xe6, 0xf4]).unwrap(); // nop; nop; out 0xf4, al
+            vm.write_ram(0x3000, &[0xff, 0x06, 0x00, 0x20, 0xcf])
+                .unwrap(); // inc word ptr [0x2000]; iret
+            vm.write_ram(4, &0x3000u32.to_le_bytes()).unwrap();
+        };
+        // STI, MOV SS.
+        for shadow in [2, KVM_X86_SHADOW_INT_MOV_SS as u8] {
+            let old = vm();
+            load(&old);
+            let mut vcpu = old.create_vcpus().unwrap().remove(0);
+            let mut registers = vcpu.registers().unwrap();
+            registers.special.cs.selector = 0;
+            registers.special.cs.base = 0;
+            registers.general.rip = 0x1000;
+            registers.general.rsp = 0x8000;
+            registers.general.rflags = 2 | TRAP_FLAG;
+            vcpu.set_registers(&registers).unwrap();
+            let mut events = vcpu.fd().get_vcpu_events().unwrap();
+            events.interrupt.shadow = shadow;
+            vcpu.fd().set_vcpu_events(&events).unwrap();
+
+            let state = vcpu.state().unwrap();
+            assert!(state.discarded_shadow);
+            assert_eq!(state.events.interrupt.shadow, 0);
+            let mut with_shadow = state.clone();
+            with_shadow.events.interrupt.shadow = shadow;
+            let new = vm().create_vcpus_to_restore().unwrap();
+            let error = new.prepare(vec![with_shadow]).unwrap_err();
+            let RestoreError::Vcpu { error, .. } = error else {
+                panic!("{error}");
+            };
+            let expected = StateError::Conflict("single step", "interrupt shadow");
+            assert_eq!(error, expected);
+
+            let new = vm();
+            load(&new);
+            let prepared = new.create_vcpus_to_restore().unwrap().prepare(vec![state]);
+            let prepared = prepared.unwrap();
+            let clocks = ClocksSet::as_in_a_new_vm(&prepared);
+            let mut vcpu = prepared.finish(clocks).unwrap().vcpus.remove(0);
+            let control = Control::new(DeviceBus::new(AddressMap::new([]).unwrap()).1).0;
+            let end = vcpu
+                .run(&EndBus, &control)
+                .unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(end, Stop::Terminated);
+            let mut count = [0; 2];
+            new.read_ram(COUNT, &mut count).unwrap();
+            assert_eq!(count, [2, 0], "debug exceptions after the two instructions");
+        }
+
+        // Without single steps, it is kept.
+        let vcpu = vm().create_vcpus().unwrap().remove(0);
+        let mut events = vcpu.fd().get_vcpu_events().unwrap();
+        events.interrupt.shadow = 2;
+        vcpu.fd().set_vcpu_events(&events).unwrap();
+        let state = vcpu.state().unwrap();
+        assert_eq!(
+            (state.events.interrupt.shadow, state.discarded_shadow),
+            (2, false)
+        );
     }
 
     struct NoBus;

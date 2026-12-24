@@ -17,9 +17,13 @@
 //! | `TSC_ADJUST`. Writing it from here does not move the TSC | KVM lists it |
 //! | `SPEC_CTRL`, `TSX_CTRL`, `MISC_ENABLE`, `MISC_FEATURES_ENABLES`, `POWER_CTL`, `HWCR`, `BNDCFGS` | KVM lists them |
 //! | `SMBASE`, `SMI_COUNT`. The VMs have no SMM, but this makes the state complete without an exception | KVM lists them |
-//! | Debugging and performance counters | KVM lists them |
-//! | MSRs of KVM: clock, wall clock, steal time, asynchronous page faults, PV EOI, polling | KVM lists them |
+//! | `DEBUGCTL` | always. Linux 6.12 does not list it |
+//! | Last branch records, DS area, performance counters | KVM lists them |
+//! | MSRs of KVM: clock, steal time, asynchronous page faults, PV EOI, polling | KVM lists them |
 //! | MSRs of Hyper-V, without the clocks | KVM lists them, and the CPUID offers Hyper-V |
+//!
+//! The bits of the CPUID also tell which MSRs a state must have ([`of_features`]). If KVM
+//! refuses to read one of them, saving fails.
 //!
 //! `APIC_BASE`, `EFER`, `FS_BASE` and `GS_BASE` are in the special registers. The CPUID
 //! hides features with MSRs that KVM does not return, such as the branch records (LBR).
@@ -34,6 +38,7 @@ use kvm_ioctls::VcpuFd;
 use super::StateError;
 
 const TSC: u32 = 0x10;
+const TSC_ADJUST: u32 = 0x3b;
 const FEATURE_CONTROL: u32 = 0x3a;
 const BIOS_SIGN_ID: u32 = 0x8b;
 const PLATFORM_INFO: u32 = 0xce;
@@ -44,6 +49,11 @@ const XFD_ERR: u32 = 0x1c5;
 const PERF_CAPABILITIES: u32 = 0x345;
 const TSC_DEADLINE: u32 = 0x6e0;
 const XSS: u32 = 0xda0;
+const DEBUGCTL: u32 = 0x1d9;
+const KVM_WALL_CLOCK: u32 = 0x4b56_4d00;
+const TSX_CTRL: u32 = 0x122;
+const PAT: u32 = 0x277;
+const VIRT_SPEC_CTRL: u32 = 0xc001_011f;
 const DE_CFG: u32 = 0xc001_1029;
 const VMX: RangeInclusive<u32> = 0x480..=0x493;
 const HYPERV: RangeInclusive<u32> = 0x4000_0000..=0x4000_01ff;
@@ -66,8 +76,13 @@ const EXCLUDED: &[RangeInclusive<u32>] = &[
     TSC..=TSC,
     // Written last, so it is an item of its own.
     TSC_DEADLINE..=TSC_DEADLINE,
-    // Other numbers for the wall clock and the clock of KVM.
-    0x11..=0x12,
+    // The wall clock of KVM, and the older number for it. Writing its address makes KVM write
+    // the time to the RAM of the guest at once. The guest reads 0 afterwards, but it only
+    // uses this MSR to ask for the time.
+    KVM_WALL_CLOCK..=KVM_WALL_CLOCK,
+    0x11..=0x11,
+    // The older number for the clock of KVM.
+    0x12..=0x12,
     // Clocks of Hyper-V: the run time of the vCPU and the reference time.
     0x4000_0010..=0x4000_0010,
     0x4000_0020..=0x4000_0020,
@@ -94,13 +109,14 @@ pub(crate) struct MsrList(Vec<Item>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Item {
     index: u32,
-    /// Whether every saved state has it. A state from an older kernel can lack what only a
-    /// newer KVM lists. The guest cannot have used it there.
+    /// Whether every saved state has it, because the CPUID offers its feature or Linux 6.12
+    /// lists it. A state from an older kernel can lack what only a newer KVM lists.
     required: bool,
 }
 
 enum Register {
     Eax,
+    Ebx,
     Ecx,
     Edx,
 }
@@ -111,9 +127,87 @@ fn cpuid_register(cpuid: &CpuId, function: u32, index: u32, register: Register) 
     let leaf = leaves.find(|l| l.function == function && l.index == index);
     leaf.map_or(0, |l| match register {
         Register::Eax => l.eax,
+        Register::Ebx => l.ebx,
         Register::Ecx => l.ecx,
         Register::Edx => l.edx,
     })
+}
+
+/// The MSRs that a guest with this CPUID can use. `bit` tells whether the CPUID has a bit.
+///
+/// `TSX_CTRL` depends on another MSR, so [`check_tsx_ctrl`] handles it.
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "a list of ranges can have a single one"
+)]
+fn of_features(bit: &impl Fn(u32, u32, Register, u32) -> bool, cpuid: &CpuId) -> Vec<u32> {
+    // Linux 6.12 does not list DEBUGCTL.
+    let mut msrs = vec![DEBUGCTL];
+    let mut add = |offered: bool, ranges: &[RangeInclusive<u32>]| {
+        if offered {
+            msrs.extend(ranges.iter().cloned().flatten());
+        }
+    };
+    let one = |index: u32| [index..=index];
+    // SYSENTER.
+    add(bit(1, 0, Register::Edx, 11), &[0x174..=0x176]);
+    // SYSCALL and KERNEL_GS_BASE belong to the long mode.
+    let long_mode = bit(0x8000_0001, 0, Register::Edx, 29);
+    add(
+        long_mode,
+        &[0xc000_0081..=0xc000_0084, 0xc000_0102..=0xc000_0102],
+    );
+    add(bit(1, 0, Register::Edx, 16), &one(PAT));
+    // TSC_AUX: RDTSCP or RDPID.
+    let tsc_aux = bit(0x8000_0001, 0, Register::Edx, 27) || bit(7, 0, Register::Ecx, 22);
+    add(tsc_aux, &one(0xc000_0103));
+    // Its bits are in different leaves for Intel and AMD.
+    let spec_ctrl = [26, 27, 31]
+        .map(|b| bit(7, 0, Register::Edx, b))
+        .contains(&true)
+        || [12, 14, 15, 24]
+            .map(|b| bit(0x8000_0008, 0, Register::Ebx, b))
+            .contains(&true);
+    add(spec_ctrl, &one(0x48));
+    add(bit(0x8000_0008, 0, Register::Ebx, 25), &one(VIRT_SPEC_CTRL));
+    add(bit(7, 0, Register::Ebx, 1), &one(TSC_ADJUST));
+    // BNDCFGS of MPX.
+    add(bit(7, 0, Register::Ebx, 14), &one(0xd90));
+    add(bit(7, 0, Register::Ecx, 5), &one(UMWAIT_CONTROL));
+    add(bit(7, 0, Register::Edx, 29), &one(ARCH_CAPABILITIES));
+    add(bit(1, 0, Register::Ecx, 15), &one(PERF_CAPABILITIES));
+    add(bit(0xd, 1, Register::Eax, 3), &one(XSS));
+    add(bit(0xd, 1, Register::Eax, 4), &[XFD..=XFD_ERR]);
+    add(bit(1, 0, Register::Edx, 12), &MTRRS);
+    // MCG_STATUS and MCG_CTL come with the banks.
+    let machine_check = bit(1, 0, Register::Edx, 7) && bit(1, 0, Register::Edx, 14);
+    add(
+        machine_check,
+        &[0x17a..=0x17b, MACHINE_CHECK_BANKS, MACHINE_CHECK_CONTROLS],
+    );
+    // The performance counters of Intel: at most 8 general and 3 fixed ones, as in the list
+    // of Linux 6.12.
+    let counters = cpuid_register(cpuid, 0xa, 0, Register::Eax);
+    let (version, general) = (counters & 0xff, (counters >> 8 & 0xff).min(8));
+    let fixed = (cpuid_register(cpuid, 0xa, 0, Register::Edx) & 0x1f).min(3);
+    // The counters and what they count.
+    for i in 0..if version >= 1 { general } else { 0 } {
+        add(true, &[0xc1 + i..=0xc1 + i, 0x186 + i..=0x186 + i]);
+    }
+    for i in 0..if version >= 2 { fixed } else { 0 } {
+        add(true, &one(0x309 + i));
+    }
+    add(version >= 2, &[0x38d..=0x38f]);
+    msrs
+}
+
+/// Fails if `TSX_CTRL` is missing although `ARCH_CAPABILITIES` tells the guest that it exists.
+fn check_tsx_ctrl(msrs: &[Msr]) -> Result<(), StateError> {
+    let offered = |msr: &Msr| msr.index == ARCH_CAPABILITIES && msr.value >> 7 & 1 == 1;
+    if msrs.iter().any(offered) && !msrs.iter().any(|msr| msr.index == TSX_CTRL) {
+        return Err(StateError::MissingMsr(TSX_CTRL));
+    }
+    Ok(())
 }
 
 impl MsrList {
@@ -136,23 +230,24 @@ impl MsrList {
             }
             _ => true,
         };
-        let mut items: BTreeMap<u32, bool> = listed.iter().map(|&i| (i, false)).collect();
+        // No bit of the CPUID belongs to these. Linux 6.12 lists them, some only for one vendor.
+        let is_important = |index: u32| match index {
+            // MISC_FEATURES_ENABLES, POWER_CTL.
+            FEATURE_CONTROL | BIOS_SIGN_ID | PLATFORM_INFO | 0x140 | 0x1fc => true,
+            // MISC_ENABLE, MCG_EXT_CTL, HWCR.
+            0x1a0 | 0x4d0 | 0xc001_0015 => true,
+            // Paravirtual features of KVM.
+            0x4b56_4d01..=0x4b56_4d07 => true,
+            _ => false,
+        };
+        let listed = listed.iter().map(|&i| (i, is_important(i)));
+        let mut items: BTreeMap<u32, bool> = listed.collect();
         // The only feature MSR that a guest can write and KVM does not list.
         if features.contains(&DE_CFG) {
             items.insert(DE_CFG, false);
         }
-        items.extend([(XSS, true), (XFD, true), (XFD_ERR, true)]);
-        // The guest sees the feature, so its MSR must be there.
-        if bit(7, 0, Register::Ecx, 5) {
-            items.insert(UMWAIT_CONTROL, true);
-        }
-        if bit(1, 0, Register::Edx, 12) {
-            items.extend(MTRRS.into_iter().flatten().map(|i| (i, true)));
-        }
-        if bit(1, 0, Register::Edx, 7) && bit(1, 0, Register::Edx, 14) {
-            items.extend(MACHINE_CHECK_BANKS.map(|i| (i, true)));
-            items.extend(MACHINE_CHECK_CONTROLS.map(|i| (i, true)));
-        }
+        // The guest sees the features, so these are needed even if KVM does not list them.
+        items.extend(of_features(&bit, cpuid).into_iter().map(|i| (i, true)));
         items.retain(|i, _| is_usable(*i) && !is_excluded(*i));
         let mut items: Vec<_> = items
             .into_iter()
@@ -165,11 +260,14 @@ impl MsrList {
     /// Reads all of them.
     pub(super) fn read(&self, fd: &VcpuFd) -> Result<Vec<Msr>, StateError> {
         let indices: Vec<_> = self.0.iter().map(|item| item.index).collect();
-        read(fd, &indices)
+        let msrs = read(fd, &indices)?;
+        check_tsx_ctrl(&msrs)?;
+        Ok(msrs)
     }
 
-    /// Checks that `msrs` are the MSRs of this list, and puts them into its order.
-    pub(super) fn sort(&self, msrs: &[Msr]) -> Result<Vec<Msr>, StateError> {
+    /// Checks that `msrs` are the MSRs of this list, and puts them into its order. Also
+    /// returns those that they lack.
+    pub(super) fn sort(&self, msrs: &[Msr]) -> Result<(Vec<Msr>, Vec<u32>), StateError> {
         let mut values = BTreeMap::new();
         for msr in msrs {
             if !self.0.iter().any(|item| item.index == msr.index) {
@@ -180,14 +278,16 @@ impl MsrList {
             }
         }
         let mut sorted = Vec::with_capacity(values.len());
+        let mut missing = Vec::new();
         for &Item { index, required } in &self.0 {
             match values.get(&index) {
                 Some(&value) => sorted.push(Msr { index, value }),
                 None if required => return Err(StateError::MissingMsr(index)),
-                None => {}
+                None => missing.push(index),
             }
         }
-        Ok(sorted)
+        check_tsx_ctrl(&sorted)?;
+        Ok((sorted, missing))
     }
 }
 
@@ -274,8 +374,6 @@ mod tests {
 
     use super::*;
 
-    const PAT: u32 = 0x277;
-
     #[test]
     fn more_msrs_than_fit_into_one_call_are_handled() {
         let vm = super::super::tests::vm();
@@ -320,7 +418,118 @@ mod tests {
     fn list(listed: &[u32], features: &[u32], cpuid: &[kvm_cpuid_entry2]) -> Vec<u32> {
         let cpuid = CpuId::from_entries(cpuid).unwrap();
         let list = MsrList::new(listed, features, &cpuid).0;
-        list.iter().map(|item| item.index).collect()
+        let mut indices: Vec<_> = list.iter().map(|item| item.index).collect();
+        // Every guest has this one.
+        let always = indices.iter().position(|i| *i == DEBUGCTL).unwrap();
+        indices.remove(always);
+        indices
+    }
+
+    /// A kernel that does not list an MSR must not make it disappear from the state.
+    #[test]
+    fn msrs_of_visible_features_are_required_even_if_kvm_does_not_list_them() {
+        let cases: [(u32, u32, [u32; 4], &[u32]); 14] = [
+            (1, 0, [0, 0, 0, 1 << 11], &[0x174, 0x175, 0x176]),
+            (1, 0, [0, 0, 0, 1 << 16], &[PAT]),
+            (1, 0, [0, 0, 1 << 15, 0], &[PERF_CAPABILITIES]),
+            (7, 0, [0, 1 << 1, 0, 0], &[TSC_ADJUST]),
+            (7, 0, [0, 1 << 14, 0, 0], &[0xd90]),
+            (7, 0, [0, 0, 1 << 22, 0], &[0xc000_0103]),
+            (7, 0, [0, 0, 0, 1 << 26], &[0x48]),
+            (7, 0, [0, 0, 0, 1 << 31], &[0x48]),
+            (7, 0, [0, 0, 0, 1 << 29], &[ARCH_CAPABILITIES]),
+            (0x8000_0001, 0, [0, 0, 0, 1 << 27], &[0xc000_0103]),
+            (
+                0x8000_0001,
+                0,
+                [0, 0, 0, 1 << 29],
+                &[
+                    0xc000_0081,
+                    0xc000_0082,
+                    0xc000_0083,
+                    0xc000_0084,
+                    0xc000_0102,
+                ],
+            ),
+            (0x8000_0008, 0, [0, 1 << 14, 0, 0], &[0x48]),
+            (0x8000_0008, 0, [0, 1 << 24, 0, 0], &[0x48]),
+            (0x8000_0008, 0, [0, 1 << 25, 0, 0], &[VIRT_SPEC_CTRL]),
+        ];
+        for (function, index, [eax, ebx, ecx, edx], expected) in cases {
+            let leaf = kvm_cpuid_entry2 {
+                function,
+                index,
+                eax,
+                ebx,
+                ecx,
+                edx,
+                ..Default::default()
+            };
+            let cpuid = CpuId::from_entries(&[leaf]).unwrap();
+            let list = MsrList::new(&[], &[], &cpuid).0;
+            assert!(list.iter().all(|item| item.required));
+            let indices = list.iter().map(|item| item.index);
+            let indices: Vec<_> = indices.filter(|i| *i != DEBUGCTL).collect();
+            assert_eq!(indices, expected, "{function:#x}");
+        }
+    }
+
+    #[test]
+    fn a_feature_whose_msr_kvm_refuses_makes_saving_fail() {
+        // Stands for an MSR that this kernel does not have.
+        const UNKNOWN: u32 = 0x1234;
+        let vm = super::super::tests::vm();
+        let vcpu = vm.create_vcpus().unwrap().remove(0);
+        let mut list = MsrList(vec![]);
+        assert_eq!(list.read(vcpu.fd()), Ok(vec![]));
+        for index in [PAT, UNKNOWN] {
+            let required = true;
+            list.0.push(Item { index, required });
+        }
+        assert_eq!(list.read(vcpu.fd()), Err(StateError::ReadMsr(UNKNOWN)));
+    }
+
+    #[test]
+    fn tsx_ctrl_is_required_if_the_guest_has_it() {
+        let msr = |index, value| Msr { index, value };
+        let item = |index, required| Item { index, required };
+        let list = MsrList(vec![item(ARCH_CAPABILITIES, true), item(TSX_CTRL, false)]);
+        let without = msr(ARCH_CAPABILITIES, !(1 << 7));
+        let with = msr(ARCH_CAPABILITIES, 1 << 7);
+        assert_eq!(list.sort(&[without]), Ok((vec![without], vec![TSX_CTRL])));
+        assert_eq!(list.sort(&[with]), Err(StateError::MissingMsr(TSX_CTRL)));
+        let both = vec![with, msr(TSX_CTRL, 0)];
+        assert_eq!(list.sort(&both), Ok((both, vec![])));
+
+        // If KVM offers it but does not list it, saving fails.
+        let vm = super::super::tests::vm();
+        let vcpu = vm.create_vcpus().unwrap().remove(0);
+        write(vcpu.fd(), &[with]).unwrap();
+        let list = MsrList(vec![item(ARCH_CAPABILITIES, true)]);
+        let error = StateError::MissingMsr(TSX_CTRL);
+        assert_eq!(list.read(vcpu.fd()), Err(error));
+    }
+
+    #[test]
+    fn the_counters_that_the_guest_has_are_required() {
+        let required = |eax, edx| {
+            let leaf = kvm_cpuid_entry2 {
+                function: 0xa,
+                eax,
+                edx,
+                ..Default::default()
+            };
+            let cpuid = CpuId::from_entries(&[leaf]).unwrap();
+            let list = MsrList::new(&[], &[], &cpuid).0;
+            let required = list.iter().filter(|i| i.required && i.index != DEBUGCTL);
+            required.map(|item| item.index).collect::<Vec<_>>()
+        };
+        assert_eq!(required(0, 0), []);
+        assert_eq!(required(2 << 8 | 1, 0), [0xc1, 0xc2, 0x186, 0x187]);
+        let expected = [0xc1, 0x186, 0x309, 0x30a, 0x38d, 0x38e, 0x38f];
+        assert_eq!(required(1 << 8 | 2, 2), expected);
+        // Newer CPUs have more than Linux 6.12 lists.
+        assert_eq!(required(10 << 8 | 5, 4).len(), 8 + 8 + 3 + 3);
     }
 
     #[test]
@@ -377,7 +586,36 @@ mod tests {
         basic.edx = 1 << 7;
         assert_eq!(list(&[], &[], &[basic]), []);
         basic.edx = 1 << 7 | 1 << 14;
-        assert_eq!(list(&[], &[], &[basic]).len(), 5 * 32);
+        assert_eq!(list(&[], &[], &[basic]).len(), 5 * 32 + 2);
+    }
+
+    #[test]
+    fn the_first_msrs_are_those_that_others_depend_on() {
+        let listed = [
+            0x174,
+            FEATURE_CONTROL,
+            BIOS_SIGN_ID,
+            0x277,
+            PLATFORM_INFO,
+            0x480,
+        ];
+        let vmx = kvm_cpuid_entry2 {
+            function: 1,
+            ecx: 1 << 5,
+            ..Default::default()
+        };
+        let cpuid = CpuId::from_entries(&[vmx]).unwrap();
+        let list = MsrList::new(&listed, &[DE_CFG], &cpuid).0;
+        let msrs: Vec<_> = list
+            .iter()
+            .map(|item| Msr {
+                index: item.index,
+                value: 0,
+            })
+            .collect();
+        let first: Vec<_> = features(&msrs).iter().map(|msr| msr.index).collect();
+        let expected = [FEATURE_CONTROL, BIOS_SIGN_ID, PLATFORM_INFO, 0x480, DE_CFG];
+        assert_eq!(first, expected);
     }
 
     #[test]
@@ -393,8 +631,11 @@ mod tests {
             },
         ]);
         let msr = |index| Msr { index, value: 7 };
-        assert_eq!(list.sort(&[msr(2), msr(1)]), Ok(vec![msr(1), msr(2)]));
-        assert_eq!(list.sort(&[msr(1)]), Ok(vec![msr(1)]));
+        assert_eq!(
+            list.sort(&[msr(2), msr(1)]),
+            Ok((vec![msr(1), msr(2)], vec![]))
+        );
+        assert_eq!(list.sort(&[msr(1)]), Ok((vec![msr(1)], vec![2])));
         assert_eq!(list.sort(&[msr(2)]), Err(StateError::MissingMsr(1)));
     }
 }

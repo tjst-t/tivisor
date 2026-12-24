@@ -35,9 +35,13 @@ mod boot;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What Linux writes and is not in the list of MSRs, and why.
-const OTHERS: [(RangeInclusive<u32>, &str); 6] = [
+const OTHERS: [(RangeInclusive<u32>, &str); 7] = [
     (0x1b..=0x1b, "APIC_BASE is in the special registers"),
     (0x6e0..=0x6e0, "TSC_DEADLINE is an item of its own"),
+    (
+        0x4b56_4d00..=0x4b56_4d00,
+        "the wall clock of KVM is a request, and Linux repeats it when it needs the time",
+    ),
     (
         0xc000_0080..=0xc000_0080,
         "EFER is in the special registers",
