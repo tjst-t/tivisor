@@ -261,6 +261,11 @@ impl Vcpu {
             VmError::Kvm { operation, source } => StateError::Kvm { operation, source },
             _ => StateError::Unknown("TSC offset"),
         })?;
+        // KVM handles a pending INIT here, which resets the LAPIC. If that came later, the timer
+        // would not belong to the state (S-L1).
+        self.fd()
+            .get_mp_state()
+            .map_err(failed("read the MP state"))?;
         // The deadline first, as in `read_state`.
         let tsc_deadline = msrs::read_tsc_deadline(self.fd())?;
         let before = Instant::now();
@@ -291,6 +296,8 @@ impl Vcpu {
             ..
         } = &mut state;
         lapic.move_timer_to_clocks(tsc_deadline, known, since, until_clocks);
+        // The state was changed, and a mistake should show while the VM still exists.
+        check_items(&state)?;
         Ok(state)
     }
 
@@ -529,6 +536,32 @@ struct PreparedVcpu {
     missing_msrs: Vec<u32>,
 }
 
+/// Fails if the items contradict each other. A state that was read from a VM never does.
+fn check_items(state: &VcpuState) -> Result<(), StateError> {
+    check_mp_state(state.mp_state)?;
+    check_events(&state.events)?;
+    let smi = &state.events.smi;
+    if state.mp_state == KVM_MP_STATE_INIT_RECEIVED && (smi.pending != 0 || smi.smm != 0) {
+        return Err(StateError::Conflict("MP state", "SMI"));
+    }
+    if has_impossible_shadow(state) {
+        return Err(StateError::Conflict("single step", "interrupt shadow"));
+    }
+    // Both are the same register. KVM would use the one that is written last.
+    if state.special.cr8 != u64::from(state.lapic.task_priority() >> 4) {
+        return Err(StateError::Conflict("CR8", "LAPIC"));
+    }
+    // KVM would ignore the value.
+    if state.tsc_deadline != 0 && !(lapic_is_enabled(state) && state.lapic.uses_tsc_deadline()) {
+        return Err(StateError::Conflict("TSC deadline", "LAPIC"));
+    }
+    let timer = state.lapic.timer();
+    if timer.remaining > timer.initial {
+        return Err(StateError::Conflict("count of the timer", "initial count"));
+    }
+    Ok(())
+}
+
 /// Step 4 of S-L2.
 fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError> {
     if state.id != vcpu.id() {
@@ -537,27 +570,7 @@ fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError>
             state: state.id,
         });
     }
-    check_mp_state(state.mp_state)?;
-    check_events(&state.events)?;
-    let smi = &state.events.smi;
-    if state.mp_state == KVM_MP_STATE_INIT_RECEIVED && (smi.pending != 0 || smi.smm != 0) {
-        return Err(StateError::Conflict("MP state", "SMI"));
-    }
-    if has_impossible_shadow(&state) {
-        return Err(StateError::Conflict("single step", "interrupt shadow"));
-    }
-    // Both are the same register. KVM would use the one that is written last.
-    if state.special.cr8 != u64::from(state.lapic.task_priority() >> 4) {
-        return Err(StateError::Conflict("CR8", "LAPIC"));
-    }
-    // KVM would ignore the value.
-    if state.tsc_deadline != 0 && !(lapic_is_enabled(&state) && state.lapic.uses_tsc_deadline()) {
-        return Err(StateError::Conflict("TSC deadline", "LAPIC"));
-    }
-    let timer = state.lapic.timer();
-    if timer.remaining > timer.initial {
-        return Err(StateError::Conflict("count of the timer", "initial count"));
-    }
+    check_items(&state)?;
     let (msrs, missing_msrs) = vcpu.msrs().sort(&state.msrs)?;
     state.msrs = msrs;
     fit_xsave(&mut state.xsave, xsave_size(&vcpu)?)?;
@@ -1106,6 +1119,30 @@ mod tests {
         let control = Control::new(DeviceBus::new(AddressMap::new([]).unwrap()).1).0;
         let end = vcpu.run(&NoBus, &control).unwrap_err();
         assert_eq!(end.reason, ExitReason::TripleFault);
+    }
+
+    /// Changes the LAPIC after the timer was read, as the handling of an INIT would do.
+    #[test]
+    fn a_state_that_cannot_be_restored_is_an_error_of_the_save() {
+        let vm = vm();
+        let vcpu = vm.create_vcpus().unwrap().remove(0);
+        // The initial count of the timer.
+        let write = |initial: u32| {
+            let mut lapic = vcpu.state().unwrap().lapic.to_kvm();
+            for (to, from) in lapic.regs[0x380..].iter_mut().zip(initial.to_le_bytes()) {
+                *to = from as _;
+            }
+            for (to, from) in lapic.regs[0x390..].iter_mut().zip(initial.to_le_bytes()) {
+                *to = from as _;
+            }
+            vcpu.fd().set_lapic(&lapic).unwrap();
+        };
+        write(1 << 30);
+        let moment = vm.clocks(vec![vcpu.clock().unwrap()]).unwrap().1;
+        assert!(vcpu.state_since(&moment).is_ok());
+        write(0);
+        let conflict = StateError::Conflict("count of the timer", "initial count");
+        assert_eq!(vcpu.state_since(&moment).err(), Some(conflict));
     }
 
     #[test]

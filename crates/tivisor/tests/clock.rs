@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use kvm_bindings::KVM_MP_STATE_RUNNABLE;
+use kvm_bindings::{KVM_MP_STATE_INIT_RECEIVED, KVM_MP_STATE_RUNNABLE};
 use tivisor::address_map::{AddressMap, Region, RegionKind};
 use tivisor::bus::{Bus, BusEditor, ConfigChange, DeviceBus};
 use tivisor::clock::{ClockError, ClockMoment, ClockState, ClockStatus, VcpuClock};
@@ -121,6 +121,26 @@ machine_code!(
     "wrmsr",
     "out 0xf0, al",
     "iret",
+);
+
+// Sends an INIT to vCPU 1.
+machine_code!(
+    send_init,
+    ".code16",
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0xc00",
+    "wrmsr",
+    "xor edx, edx",
+    "mov ecx, 0x80f",
+    "mov eax, 0x1ff",
+    "wrmsr",
+    "mov edx, 1",
+    "mov ecx, 0x830",
+    "mov eax, 0x4500",
+    "wrmsr",
+    "2: out 0xf0, al",
+    "jmp 2b",
 );
 
 /// The devices, and the port that stops the vCPU.
@@ -742,6 +762,29 @@ fn the_time_after_the_clocks_are_set_counts_for_the_timer() {
     // It ends in between.
     check_timer(false, [1000, 0, 1600]);
     check_timer(true, [1000, 0, 1600]);
+}
+
+/// KVM handles the INIT, which resets the LAPIC, when something reads the MP state. The timer
+/// must not be read before that.
+#[test]
+fn an_init_that_waits_ends_the_timer_before_it_is_saved() {
+    let code = [use_timer(), send_init()].concat();
+    let mut guest = Guest::start(2, None, &code, |id, state| {
+        state.general.rdi = u64::from(1u32 << 17 | u32::from(TIMER_VECTOR));
+        state.general.rsi = 1 << 30;
+        if id == 0 {
+            state.general.rip += use_timer().len() as u64;
+        }
+    });
+    guest.run(1);
+    guest.run(0);
+    let saved = guest.save(Duration::ZERO);
+    assert_eq!(saved.vcpus[1].mp_state, KVM_MP_STATE_INIT_RECEIVED);
+    let timer = saved.vcpus[1].lapic.timer();
+    assert_eq!((timer.initial, timer.remaining), (0, 0));
+    let (guest, _) = Guest::restore(&saved, Duration::ZERO);
+    let state = guest.vcpus[1].state().unwrap();
+    assert!(state == saved.vcpus[1], "the vCPU has another state");
 }
 
 #[test]
