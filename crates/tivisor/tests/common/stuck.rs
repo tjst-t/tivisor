@@ -59,8 +59,13 @@ impl Usage {
 /// nothing about the guest. Only the rest counts: if all vCPUs together ran for 1 second
 /// and waited for 9, a tenth of the time has passed. A guest that stands still waits for
 /// nothing, so for it all of the time counts.
+///
+/// Only the threads of the vCPUs are looked at. If the guest waits for a thread of a device
+/// that gets no CPU, that time counts in full. Counting all threads of the process would be
+/// wrong, because other tests run in it at the same time.
 pub struct Patience {
-    left: Duration,
+    limit: Duration,
+    counted: Duration,
     end: Instant,
     last: (Instant, Duration, Duration),
 }
@@ -73,7 +78,8 @@ impl Patience {
 
     pub fn new(threads: &Threads, limit: Duration) -> Self {
         Self {
-            left: limit,
+            limit,
+            counted: Duration::ZERO,
             end: Instant::now() + Self::LONGEST,
             last: threads.total(),
         }
@@ -82,15 +88,84 @@ impl Patience {
     /// Call this often. Returns whether the time is over.
     pub fn is_over(&mut self, threads: &Threads) -> bool {
         if self.last.0.elapsed() >= Self::INTERVAL {
-            let now = threads.total();
-            let ran = now.1.saturating_sub(self.last.1);
-            let waited = now.2.saturating_sub(self.last.2);
-            let passed = effective(now.0 - self.last.0, ran, waited);
-            self.left = self.left.saturating_sub(passed);
-            self.last = now;
+            self.count(threads);
         }
-        self.left.is_zero() || Instant::now() >= self.end
+        self.counted >= self.limit || Instant::now() >= self.end
     }
+
+    /// The time that counts, until now.
+    fn count(&mut self, threads: &Threads) -> Duration {
+        let now = threads.total();
+        let ran = now.1.saturating_sub(self.last.1);
+        let waited = now.2.saturating_sub(self.last.2);
+        self.counted += effective(now.0 - self.last.0, ran, waited);
+        self.last = now;
+        self.counted
+    }
+}
+
+/// Finds a guest that stood still for a while and then went on. Its test succeeds, so
+/// nobody would notice.
+pub struct Silence {
+    /// When the last output came, and the time that counted until then.
+    last: (Instant, Duration),
+    longest: Duration,
+}
+
+impl Silence {
+    /// Without much load, the longest silence of all tests was 7 s.
+    const SUSPICIOUS: Duration = Duration::from_secs(20);
+
+    pub fn new() -> Self {
+        Self {
+            last: (Instant::now(), Duration::ZERO),
+            longest: Duration::ZERO,
+        }
+    }
+
+    /// Call this after each output, and at the end.
+    pub fn ends(&mut self, patience: &mut Patience, threads: &Threads) {
+        // Short ones do not matter, and there are many.
+        if self.last.0.elapsed() >= Patience::INTERVAL {
+            let silence = patience.count(threads).saturating_sub(self.last.1);
+            self.longest = self.longest.max(silence);
+        }
+        self.last = (Instant::now(), patience.counted);
+    }
+
+    /// The warning, if there is a reason for one.
+    pub fn warning(&self) -> Option<String> {
+        (self.longest >= Self::SUSPICIOUS).then(|| {
+            let test = thread::current().name().unwrap_or("?").to_owned();
+            format!(
+                "WARNING: {test}: the guest printed nothing for {:?}, not counting the time without a CPU",
+                self.longest
+            )
+        })
+    }
+}
+
+#[test]
+fn a_long_silence_gives_a_warning_after_the_guest_went_on() {
+    let ago = |seconds| Instant::now() - Duration::from_secs(seconds);
+    let threads = Threads(Vec::new());
+    for (seconds, expected) in [(0, false), (15, false), (25, true)] {
+        let mut patience = Patience::new(&threads, TIMEOUT);
+        let mut silence = Silence::new();
+        patience.last.0 = ago(seconds);
+        silence.last.0 = ago(seconds);
+        silence.ends(&mut patience, &threads);
+        // More output, without a pause.
+        silence.ends(&mut patience, &threads);
+        assert_eq!(silence.warning().is_some(), expected, "{seconds} s");
+    }
+}
+
+/// Prints a line that is also visible if the test succeeds. `cargo test` hides only what
+/// the print macros write.
+pub fn print_always(line: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(format!("\n{line}\n").as_bytes());
 }
 
 /// The part of `time` that says something about a guest whose vCPUs together ran and waited

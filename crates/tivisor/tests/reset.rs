@@ -318,6 +318,7 @@ fn start_others(guest: &mut Remote, code: &[u8]) {
 /// ends each time, and for a reason that is one of them.
 #[test]
 fn every_combination_of_requests_ends_the_machine() {
+    const LIMIT: Duration = Duration::from_secs(300);
     // The vCPUs begin at almost the same time.
     const RESET: &[u8] = &[0xba, 0xf9, 0x0c, 0xb0, 0x06, 0xee]; // mov dx, 0xcf9; mov al, 6; out dx, al
     const POWER_OFF: &[u8] = &[0xba, 0x05, 0x06, 0xb0, 0x20, 0xee]; // the same for 0x605 and 0x20
@@ -348,15 +349,42 @@ fn every_combination_of_requests_ends_the_machine() {
         (random >> 8) % limit
     };
     let mut counts = [0; 5];
-    // On a busy host, the vCPUs are often too late to do anything. Then it takes more rounds
-    // until each kind of end has happened.
-    for round in 0..4096 {
-        if round >= 256 && counts.iter().all(|&n| n > 0) {
+    let begin = Instant::now();
+    for round in 0..256 {
+        // Every kind of end has happened then, whatever the load is.
+        if round >= 32 && begin.elapsed() > LIMIT {
+            println!("stopped after {round} rounds");
             break;
         }
         let (even, odd) = (round % 4, round / 4 % 4);
         let mut guest = Remote::new(5);
         start_others_later(&mut guest, &either(kinds[even], kinds[odd]));
+        // On a busy host, the vCPUs are often too late to do anything. In these rounds, only
+        // one thing can happen, and the test waits for it.
+        let only = match (even, odd) {
+            _ if round / 16 % 4 != 1 => None,
+            (0, 0 | 3) | (3, 0) => Some((2, Some(ResetReason::Guest))),
+            (2, 2 | 3) | (3, 2) => Some((3, Some(ResetReason::TripleFault))),
+            (3, 3) => Some((4, Some(ResetReason::Operator))),
+            (1, 1 | 3) | (3, 1) => Some((0, None)),
+            _ => None,
+        };
+        if let Some((kind, reset)) = only {
+            if (even, odd) == (3, 3) {
+                assert!(guest.handle.reset());
+            }
+            let end = if let Some(reason) = reset {
+                assert_eq!(guest.event().0, Event::Reset(reason));
+                assert!(guest.handle.end());
+                counts[1] += 1;
+                End::Requested
+            } else {
+                End::PoweredOff
+            };
+            assert_eq!(guest.join().1.unwrap(), end);
+            counts[kind] += 1;
+            continue;
+        }
         std::thread::sleep(Duration::from_micros(random(1000)));
         // If the vCPUs do nothing, the action causes a reset, and this waits for it.
         let alone = (even, odd) == (3, 3);

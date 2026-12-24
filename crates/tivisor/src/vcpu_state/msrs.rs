@@ -8,6 +8,7 @@
 //! |---|---|
 //! | Feature MSRs: `FEATURE_CONTROL`, `BIOS_SIGN_ID`, `PLATFORM_INFO`, `ARCH_CAPABILITIES`, `PERF_CAPABILITIES`, those of VMX, `DE_CFG` | KVM lists them, and the CPUID offers the feature |
 //! | `XFD`, `XFD_ERR`, `XSS` | the CPUID offers them. KVM lists them only on some hosts |
+//! | `UMWAIT_CONTROL` | the CPUID offers WAITPKG |
 //! | MTRRs: default type, variable and fixed ranges | the CPUID offers them. KVM never lists them |
 //! | Machine checks: the 32 banks that a vCPU of KVM has without `KVM_X86_SETUP_MCE` | the CPUID offers them. KVM never lists them |
 //! | Machine checks: `MCi_CTL2` of the banks. Always 0, because TiVisor does not offer interrupts for corrected errors (CMCI) | as the banks |
@@ -36,6 +37,7 @@ const TSC: u32 = 0x10;
 const FEATURE_CONTROL: u32 = 0x3a;
 const BIOS_SIGN_ID: u32 = 0x8b;
 const PLATFORM_INFO: u32 = 0xce;
+const UMWAIT_CONTROL: u32 = 0xe1;
 const ARCH_CAPABILITIES: u32 = 0x10a;
 const XFD: u32 = 0x1c4;
 const XFD_ERR: u32 = 0x1c5;
@@ -140,6 +142,10 @@ impl MsrList {
             items.insert(DE_CFG, false);
         }
         items.extend([(XSS, true), (XFD, true), (XFD_ERR, true)]);
+        // The guest sees the feature, so its MSR must be there.
+        if bit(7, 0, Register::Ecx, 5) {
+            items.insert(UMWAIT_CONTROL, true);
+        }
         if bit(1, 0, Register::Edx, 12) {
             items.extend(MTRRS.into_iter().flatten().map(|i| (i, true)));
         }
@@ -352,6 +358,10 @@ mod tests {
         let mut hyperv = leaf(0x4000_0001, 0);
         hyperv.eax = u32::from_le_bytes(*b"Hv#1");
         assert_eq!(list(&listed, &[], &[hyperv]), [SYSENTER_CS, GUEST_OS_ID]);
+
+        let mut waitpkg = leaf(7, 0);
+        waitpkg.ecx = 1 << 5;
+        assert_eq!(list(&[], &[], &[waitpkg]), [UMWAIT_CONTROL]);
 
         let mut xsave = leaf(0xd, 1);
         xsave.eax = 1 << 4;

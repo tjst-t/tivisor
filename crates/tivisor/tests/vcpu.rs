@@ -475,6 +475,9 @@ guest_code!(
 );
 
 /// The guest cannot enable what its CPUID does not show.
+///
+/// If the CPU of the host lacks a feature, this succeeds without the CPUID too. The Xeon
+/// that the tests ran on has VMX, but no SVM and no CET, so only VMX shows the effect there.
 #[test]
 fn hidden_features_cannot_be_enabled() {
     const PCE: u64 = 1 << 8;

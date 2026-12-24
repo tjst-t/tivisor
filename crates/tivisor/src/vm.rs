@@ -14,6 +14,7 @@ use kvm_ioctls::{Cap, VmFd};
 
 use crate::address_map::{AddressMap, IDENTITY_MAP, TSS};
 use crate::cpuid;
+pub use crate::cpuid::HiddenFeature;
 use crate::host::Host;
 use crate::interrupts::{Interrupts, RESERVED_GSIS};
 #[cfg(test)]
@@ -356,6 +357,11 @@ impl Vm {
     /// The interrupt controllers.
     pub fn interrupts(&self) -> &Interrupts {
         &self.interrupts
+    }
+
+    /// What KVM supports and the guest does not see, because its state may not be saved.
+    pub fn hidden_features(&self) -> Vec<HiddenFeature> {
+        cpuid::hidden_features(&self.supported_cpuid)
     }
 
     /// Creates all vCPUs, with their final CPUID (S-V1). This can only be done once.

@@ -912,11 +912,13 @@ fn run(
     let mut longest_silence = (Duration::ZERO, 0);
     let mut done = false;
     let mut patience = stuck::Patience::new(&watched, TIMEOUT);
+    let mut silence = stuck::Silence::new();
     // The control thread returns in every case in which the VM ends.
     while !control.is_finished() && !patience.is_over(&watched) {
         if let Ok(data) = output.recv_timeout(Duration::from_millis(100)) {
             longest_silence = longest_silence.max((last_output.elapsed(), text.len()));
             last_output = Instant::now();
+            silence.ends(&mut patience, &watched);
             text.extend(data);
             text.extend(output.try_iter().flatten());
             let program = program_output(&String::from_utf8_lossy(&text));
@@ -938,13 +940,17 @@ fn run(
         };
         println!("{}", watched.describe(&mut controls.threads, bytes));
     }
+    silence.ends(&mut patience, &watched);
+    if let Some(warning) = silence.warning() {
+        stuck::print_always(&warning);
+    }
     let ended = controls.threads.end(TIMEOUT).unwrap();
     text.extend(output.try_iter().flatten());
-    let (silence, place) = longest_silence;
+    let (longest, place) = longest_silence;
     let before = String::from_utf8_lossy(&text[place.saturating_sub(60)..place]).into_owned();
     let text = String::from_utf8_lossy(&text).into_owned();
     println!(
-        "{text}\nran for {:?}, and printed nothing for {silence:?} after {before:?}",
+        "{text}\nran for {:?}, and printed nothing for {longest:?} after {before:?}",
         start.elapsed()
     );
     if let Some(failure) = ended.failures.first() {

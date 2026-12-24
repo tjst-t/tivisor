@@ -1,24 +1,11 @@
 //! CPUID of a vCPU (S-V1).
 //!
-//! The guest sees what KVM supports, except for features with state that a saved VM would
-//! lose (S-L1, D-10, D-12):
-//!
-//! | Hidden | Where | Why |
-//! |---|---|---|
-//! | VMX | leaf 1 ECX 5 | Nested virtualization is off by default, and its state is not saved. |
-//! | SVM | leaf 0x80000001 ECX 2, leaf 0x8000000A | As VMX. |
-//! | Shadow stacks, indirect branch tracking (CET) | leaf 7 ECX 7 and EDX 20, leaf 7.1 EDX 18, leaves 0xD.11 and 0xD.12, leaf 0xD.1 ECX 11 and 12 | Not supported yet. The shadow stack pointer is not saved. |
-//! | Last branch records (LBR) | leaf 1 ECX 15 (PDCM), leaf 7 EDX 19, leaf 0x1C, leaf 0xD.15, leaf 0xD.1 ECX 15 | KVM does not list the MSRs. It reads them as 0 when the CPU has been used by others, and drops what is written. |
-//! | SGX | leaf 7 EBX 2, ECX 30 and EDX 1, leaf 0x12 | Nothing outside of an enclave can read its memory. |
-//! | Memory encryption (SME, SEV) | leaf 0x8000001F | The key stays in the CPU. |
-//!
-//! PDCM announces `IA32_PERF_CAPABILITIES`, which has the format of the LBR. Without it,
-//! guests also do not write performance counters in full width.
-//!
-//! The rest has no state, or its state is saved: `vcpu_state.rs` has XSAVE components (x87
-//! to AVX-512, MPX, PKRU, AMX), and the table in `vcpu_state/msrs.rs` has the MSRs. That
-//! table adds the MTRRs and the machine check banks, which KVM does not list, and leaves out
-//! the MSRs of the features that are hidden here, which KVM lists and refuses to read.
+//! `features.rs` decides which features the guest sees. This file adapts the rest to the
+//! topology.
+
+mod features;
+
+pub use features::HiddenFeature;
 
 use kvm_bindings::{CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, kvm_cpuid_entry2};
 
@@ -31,56 +18,9 @@ const LEAF1_EBX_THREADS_SHIFT: u32 = 16;
 const LEAF7_EDX_ARCH_CAPABILITIES: u32 = 1 << 29;
 const LEAF80000001_ECX_CMP_LEGACY: u32 = 1 << 1;
 
-#[derive(Clone, Copy)]
-enum Register {
-    Ebx,
-    Ecx,
-    Edx,
-}
-
-/// Leaf, subleaf, register and bits of the features that the guest does not see.
-const HIDDEN_BITS: [(u32, u32, Register, u32); 7] = [
-    // VMX, PDCM.
-    (0x1, 0, Register::Ecx, 1 << 5 | 1 << 15),
-    // SGX.
-    (0x7, 0, Register::Ebx, 1 << 2),
-    // Shadow stacks, SGX launch control.
-    (0x7, 0, Register::Ecx, 1 << 7 | 1 << 30),
-    // SGX attestation, architectural LBR, indirect branch tracking.
-    (0x7, 0, Register::Edx, 1 << 1 | 1 << 19 | 1 << 20),
-    // Supervisor shadow stacks.
-    (0x7, 1, Register::Edx, 1 << 18),
-    // Supervisor components of XSAVE.
-    (0xd, 1, Register::Ecx, HIDDEN_COMPONENTS),
-    // SVM.
-    (0x8000_0001, 0, Register::Ecx, 1 << 2),
-];
-
-/// XSAVE components: CET of user mode, CET of supervisor mode, architectural LBR.
-const HIDDEN_COMPONENTS: u32 = 1 << 11 | 1 << 12 | 1 << 15;
-
-/// Whether an entry only describes a feature that the guest does not see.
-fn is_hidden(e: &kvm_cpuid_entry2) -> bool {
-    match e.function {
-        // SGX, architectural LBR, SVM, memory encryption.
-        0x12 | 0x1c | 0x8000_000a | 0x8000_001f => true,
-        0xd => e.index < 32 && HIDDEN_COMPONENTS & 1 << e.index != 0,
-        _ => false,
-    }
-}
-
-/// Removes the hidden features from an entry.
-fn hide_bits(e: &mut kvm_cpuid_entry2) {
-    for (function, index, register, bits) in HIDDEN_BITS {
-        if (e.function, e.index) == (function, index) {
-            let register = match register {
-                Register::Ebx => &mut e.ebx,
-                Register::Ecx => &mut e.ecx,
-                Register::Edx => &mut e.edx,
-            };
-            *register &= !bits;
-        }
-    }
+/// What KVM supports and the guest does not see.
+pub(crate) fn hidden_features(supported: &CpuId) -> Vec<HiddenFeature> {
+    features::split(supported).1
 }
 
 /// Builds the CPUID of one vCPU from what KVM supports.
@@ -104,20 +44,14 @@ pub(crate) fn for_vcpu(
     let is_amd = leaf0.is_some_and(is_amd_vendor);
     let max_leaf = leaf0.map_or(0, |e| e.eax);
 
-    // Leaf 0xB is built below. The others are optional extensions of it, and a guest
-    // that finds them empty uses leaf 0xB.
-    let is_topology = |e: &kvm_cpuid_entry2| matches!(e.function, 0xb | 0x1f | 0x8000_0026);
-    let entries = supported.as_slice().iter();
-    let mut entries: Vec<_> = entries
-        .filter(|e| !is_topology(e) && !is_hidden(e))
-        .copied()
-        .collect();
+    let (mut entries, _) = features::split(supported);
+    // Leaves 0x1F and 0x80000026 are optional extensions of this one, and a guest that does
+    // not find them uses it.
     if max_leaf >= 0xb {
         entries.extend(topology_leaf(apic_id, topology));
     }
 
     for e in &mut entries {
-        hide_bits(e);
         match e.function {
             0x1 => {
                 // The number of IDs in the package has 8 bits.
@@ -517,7 +451,7 @@ mod tests {
                 (0x7, 1, [0x10, 0, 0, 0x10]),
                 (0xa, 0, [0x0730_0404, 0, 0, 0x603]),
                 (0xd, 0, [0x2ff, 0xa88, 0xa88, 0]),
-                (0xd, 1, [0xf, 0xa08, 0x100, 0]),
+                (0xd, 1, [0xf, 0xa08, 0, 0]),
                 (0xd, 9, [8, 0xa80, 0, 0]),
                 (0x8000_0001, 0, [0, 0, 0x121, 0x2c10_0800]),
             ]
@@ -549,9 +483,172 @@ mod tests {
                 (0x7, 0, [1, 0x219c_07a9, 0x40_0604, 0x10]),
                 (0xd, 1, [0xf, 0x348, 0, 0]),
                 (0xd, 9, [8, 0x980, 0, 0]),
-                (0x8000_0001, 0, [0xa0_0f11, 0, 0x0040_03f1, 0x2fd3_fbff]),
+                (0x8000_0001, 0, [0xa0_0f11, 0, 0x0040_01f1, 0x2fd3_fbff]),
                 (0x8000_0021, 0, [0x45, 0, 0, 0]),
             ]
         );
+    }
+
+    /// Features of new CPUs, with registers that are not saved: leaf, subleaf, register
+    /// (0 is EAX), bit.
+    const UNKNOWN: [(u32, u32, usize, u32); 11] = [
+        (0x7, 0, 2, 23),         // Key Locker
+        (0x7, 0, 2, 29),         // PASID (ENQCMD)
+        (0x7, 0, 2, 31),         // PKS
+        (0x7, 0, 3, 5),          // user interrupts
+        (0x7, 1, 0, 17),         // FRED
+        (0x7, 1, 0, 22),         // HRESET
+        (0x7, 1, 3, 21),         // APX
+        (0xd, 0, 0, 19),         // XSAVE component of APX
+        (0xd, 1, 2, 14),         // that of user interrupts
+        (0x8000_0001, 0, 2, 10), // instruction-based sampling
+        (0x8000_0022, 0, 0, 1),  // LBR of AMD
+    ];
+
+    #[test]
+    fn features_of_new_cpus_are_hidden_until_somebody_has_checked_them() {
+        // Every bit is set, also those that have no name yet.
+        let all = [u32::MAX; 4];
+        let mut leaves: Vec<_> = [0x1, 0x8000_0001, 0x8000_0008, 0x8000_0021, 0x8000_0022]
+            .map(|leaf| (leaf, 0, all))
+            .into();
+        leaves.extend([(0x7, 0, all), (0x7, 1, all), (0x7, 2, all), (0x7, 3, all)]);
+        leaves.extend([(0xd, 0, all), (0xd, 1, all), (0xd, 9, [8, 0xa80, 0, 0])]);
+        leaves.extend([(0xd, 19, [128, 960, 0, 0]), (0xd, 62, [128, 0x340, 0, 0])]);
+        let new = [
+            0x14,
+            0x19,
+            0x20,
+            0x23,
+            0x29,
+            0x4000_0002,
+            0x8000_001b,
+            0x8000_0030,
+        ];
+        leaves.extend(new.map(|leaf| (leaf, 0, all)));
+        let shown = visible(b"GenuineIntel", &leaves);
+
+        let get = |leaf, subleaf| shown.iter().find(|l| (l.0, l.1) == (leaf, subleaf));
+        for (leaf, subleaf, register, bit) in UNKNOWN {
+            let value = get(leaf, subleaf).unwrap().2[register];
+            assert_eq!(value >> bit & 1, 0, "{leaf:#x}.{subleaf} {register} {bit}");
+        }
+        for (leaf, subleaf) in [(0x7, 3), (0xd, 19), (0xd, 62)] {
+            assert_eq!(get(leaf, subleaf), None, "{leaf:#x}.{subleaf}");
+        }
+        for leaf in new {
+            assert_eq!(get(leaf, 0), None, "{leaf:#x}");
+        }
+        // What depends on the rest: the last subleaf, and the size of the XSAVE data.
+        assert_eq!(get(0x7, 0).unwrap().2[0], 2);
+        assert_eq!(get(0xd, 0).unwrap().2[0..3], [0x2ff, u32::MAX, 0xa88]);
+    }
+
+    #[test]
+    fn the_operator_can_see_what_is_hidden() {
+        let entry = |function, index, eax, ecx| kvm_cpuid_entry2 {
+            function,
+            index,
+            eax,
+            ecx,
+            ..Default::default()
+        };
+        // SSE3 and VMX. A new leaf. Topology, which this file calculates.
+        let entries = [
+            entry(0x1, 0, 0, 1 | 1 << 5),
+            entry(0x19, 0, 7, 0),
+            entry(0x20, 0, 0, 0),
+            entry(0x1f, 1, 7, 7),
+        ];
+        let hidden = hidden_features(&CpuId::from_entries(&entries).unwrap());
+        let hidden: Vec<_> = hidden.iter().map(ToString::to_string).collect();
+        let expected = [
+            "CPUID 0x1.0x0 ECX: 0x00000020",
+            "CPUID 0x19.0x0 EAX: 0x00000007",
+        ];
+        assert_eq!(hidden, expected);
+    }
+
+    /// The additions to the instructions that compilers and libraries look for, and what
+    /// protects the kernel of the guest: leaf, subleaf, register (0 is EAX), bits.
+    #[test]
+    fn features_that_guests_use_are_shown() {
+        const INTEL: &[(u32, u32, usize, &[u32])] = &[
+            // SSE3, PCLMULQDQ, SSSE3, FMA, CMPXCHG16B, PCID, SSE4.1, SSE4.2, x2APIC,
+            // MOVBE, POPCNT, AES, XSAVE, AVX, F16C, RDRAND.
+            (
+                0x1,
+                0,
+                2,
+                &[0, 1, 9, 12, 13, 17, 19, 20, 21, 22, 23, 25, 26, 28, 29, 30],
+            ),
+            // TSC, PAE, machine checks, APIC, SYSENTER, MTRR, PAT, CLFLUSH, FXSR, SSE2.
+            (0x1, 0, 3, &[4, 6, 7, 8, 9, 11, 12, 14, 16, 19, 24, 26]),
+            // FSGSBASE, TSC_ADJUST, BMI1, HLE, AVX2, SMEP, BMI2, ERMS, INVPCID, RTM,
+            // AVX512F, AVX512DQ, RDSEED, ADX, SMAP, IFMA, CLFLUSHOPT, CLWB, AVX512CD, SHA,
+            // AVX512BW, AVX512VL.
+            (
+                0x7,
+                0,
+                1,
+                &[
+                    0, 1, 3, 4, 5, 7, 8, 9, 10, 11, 16, 17, 18, 19, 20, 21, 23, 24, 28, 29, 30, 31,
+                ],
+            ),
+            // VBMI, UMIP, PKU, WAITPKG, VBMI2, GFNI, VAES, VPCLMULQDQ, VNNI, BITALG,
+            // VPOPCNTDQ, LA57, RDPID, bus lock detection, CLDEMOTE, MOVDIRI, MOVDIR64B.
+            (
+                0x7,
+                0,
+                2,
+                &[1, 2, 3, 5, 6, 8, 9, 10, 11, 12, 14, 16, 22, 24, 25, 27, 28],
+            ),
+            // FSRM, MD_CLEAR, SERIALIZE, TSXLDTRK, AVX512_FP16, SPEC_CTRL, STIBP,
+            // L1D_FLUSH, ARCH_CAPABILITIES, SSBD.
+            (0x7, 0, 3, &[4, 10, 14, 16, 23, 26, 27, 28, 29, 31]),
+            // SHA512, SM3, SM4, AVX-VNNI, AVX512_BF16, CMPCCXADD, fast strings, AVX-IFMA.
+            (0x7, 1, 0, &[0, 1, 2, 4, 5, 7, 10, 11, 12, 23]),
+            // AVX-VNNI-INT8, AVX-NE-CONVERT, AVX-VNNI-INT16, PREFETCHI, AVX10.
+            (0x7, 1, 3, &[4, 5, 10, 14, 19]),
+            // The bits of SPEC_CTRL.
+            (0x7, 2, 3, &[0, 1, 2, 3, 4, 5]),
+            // The timer of the LAPIC does not stop.
+            (0x6, 0, 0, &[2]),
+            (0xd, 1, 0, &[0, 1, 2, 3]),
+            // LAHF, LZCNT, PREFETCHW. SYSCALL, NX, 1 GiB pages, RDTSCP, 64-bit mode.
+            (0x8000_0001, 0, 2, &[0, 5, 8]),
+            (0x8000_0001, 0, 3, &[11, 20, 26, 27, 29]),
+            // The TSC has a constant rate.
+            (0x8000_0007, 0, 3, &[8]),
+        ];
+        const AMD: &[(u32, u32, usize, &[u32])] = &[
+            // CR8, LZCNT, SSE4A, misaligned SSE, topology, performance counters.
+            (0x8000_0001, 0, 2, &[0, 4, 5, 6, 7, 8, 22, 23]),
+            // MMXEXT, FXSR_OPT.
+            (0x8000_0001, 0, 3, &[11, 20, 22, 25, 26, 27, 29]),
+            // CLZERO, XSAVEERPTR, WBNOINVD, IBPB, IBRS, STIBP, SSBD, PSFD, BTC_NO.
+            (0x8000_0008, 0, 1, &[0, 2, 9, 12, 14, 15, 17, 24, 28, 29]),
+            // LFENCE, null selectors, automatic IBRS, SBPB, SRSO.
+            (0x8000_0021, 0, 0, &[0, 2, 5, 6, 8, 27, 28, 29, 30]),
+            (0x8000_0022, 0, 0, &[0]),
+        ];
+        for (vendor, features) in [
+            (b"GenuineIntel", INTEL),
+            (b"AuthenticAMD", INTEL),
+            (b"AuthenticAMD", AMD),
+        ] {
+            for &(leaf, subleaf, register, bits) in features {
+                let mut registers = [0; 4];
+                registers[register] = bits.iter().fold(0, |all, bit| all | 1 << bit);
+                let shown = visible(vendor, &[(leaf, subleaf, registers)]);
+                let hidden = registers[register] & !shown[0].2[register];
+                // Windows stops when it sees ARCH_CAPABILITIES there.
+                let expected = match (vendor, (leaf, subleaf), register) {
+                    (b"AuthenticAMD", (0x7, 0), 3) => 1 << 29,
+                    _ => 0,
+                };
+                assert_eq!(hidden, expected, "{leaf:#x}.{subleaf} {register}");
+            }
+        }
     }
 }
