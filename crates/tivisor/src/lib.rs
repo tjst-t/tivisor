@@ -36,6 +36,7 @@ pub mod serial;
 pub mod stop;
 pub mod topology;
 pub mod vcpu;
+pub mod vcpu_state;
 pub mod vcpu_threads;
 pub mod virtio;
 #[cfg_attr(

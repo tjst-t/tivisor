@@ -11,10 +11,15 @@ use std::ffi::{CStr, c_ulong};
 use std::fmt;
 
 use kvm_bindings::{
-    KVM_API_VERSION, KVM_MAX_CPUID_ENTRIES, KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK,
+    KVM_API_VERSION, KVM_CAP_DEBUGREGS, KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_EXT_CPUID,
+    KVM_CAP_GET_MSR_FEATURES, KVM_CAP_IMMEDIATE_EXIT, KVM_CAP_IOEVENTFD, KVM_CAP_IRQ_ROUTING,
+    KVM_CAP_IRQFD, KVM_CAP_MP_STATE, KVM_CAP_SET_IDENTITY_MAP_ADDR, KVM_CAP_SET_TSS_ADDR,
+    KVM_CAP_SIGNAL_MSI, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_SREGS2, KVM_CAP_USER_MEMORY,
+    KVM_CAP_VCPU_EVENTS, KVM_CAP_X2APIC_API, KVM_CAP_X86_TRIPLE_FAULT_EVENT, KVM_CAP_XCRS,
+    KVM_CAP_XSAVE, KVM_CAP_XSAVE2, KVM_MAX_CPUID_ENTRIES, KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK,
     KVM_X2APIC_API_USE_32BIT_IDS,
 };
-use kvm_ioctls::{Cap, Kvm};
+use kvm_ioctls::Kvm;
 
 use crate::cpuid;
 use crate::vm::{VmError, kvm_error};
@@ -49,7 +54,8 @@ impl Expect {
 
 struct Requirement {
     name: &'static str,
-    cap: Cap,
+    /// `KVM_CAP_*`.
+    cap: u32,
     expect: Expect,
     /// Section of the specification that needs the feature.
     spec: &'static str,
@@ -58,7 +64,7 @@ struct Requirement {
 
 const fn present(
     name: &'static str,
-    cap: Cap,
+    cap: u32,
     spec: &'static str,
     purpose: &'static str,
 ) -> Requirement {
@@ -74,25 +80,25 @@ const fn present(
 const REQUIREMENTS: &[Requirement] = &[
     present(
         "KVM_CAP_SET_TSS_ADDR",
-        Cap::SetTssAddr,
+        KVM_CAP_SET_TSS_ADDR,
         "1.1, S-M1",
         "place the TSS region",
     ),
     present(
         "KVM_CAP_SET_IDENTITY_MAP_ADDR",
-        Cap::SetIdentityMapAddr,
+        KVM_CAP_SET_IDENTITY_MAP_ADDR,
         "1.1, S-M1",
         "place the identity map page",
     ),
     present(
         "KVM_CAP_SPLIT_IRQCHIP",
-        Cap::SplitIrqchip,
+        KVM_CAP_SPLIT_IRQCHIP,
         "1.1, S-I1, D-1",
         "LAPIC in KVM, IOAPIC in the VMM",
     ),
     Requirement {
         name: "KVM_CAP_X2APIC_API",
-        cap: Cap::X2ApicApi,
+        cap: KVM_CAP_X2APIC_API,
         expect: Expect::Flags(
             KVM_X2APIC_API_USE_32BIT_IDS | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK,
         ),
@@ -101,57 +107,95 @@ const REQUIREMENTS: &[Requirement] = &[
     },
     present(
         "KVM_CAP_USER_MEMORY",
-        Cap::UserMemory,
+        KVM_CAP_USER_MEMORY,
         "1.1, S-M4",
         "register guest RAM",
     ),
     present(
         "KVM_CAP_EXT_CPUID",
-        Cap::ExtCpuid,
+        KVM_CAP_EXT_CPUID,
         "S-V1",
         "read and set CPUID",
     ),
     present(
         "KVM_CAP_GET_MSR_FEATURES",
-        Cap::GetMsrFeatures,
+        KVM_CAP_GET_MSR_FEATURES,
         "S-V1",
         "read the feature MSRs of the host",
     ),
     present(
         "KVM_CAP_MP_STATE",
-        Cap::MpState,
+        KVM_CAP_MP_STATE,
         "S-V2",
         "INIT/SIPI state of vCPUs",
     ),
     present(
         "KVM_CAP_IMMEDIATE_EXIT",
-        Cap::ImmediateExit,
+        KVM_CAP_IMMEDIATE_EXIT,
         "S-V3, S-V4",
         "finish pending I/O and stop vCPUs",
     ),
     present(
         "KVM_CAP_SIGNAL_MSI",
-        Cap::SignalMsi,
+        KVM_CAP_SIGNAL_MSI,
         "S-I3, D-2",
         "deliver interrupts as MSIs",
     ),
     present(
         "KVM_CAP_IRQ_ROUTING",
-        Cap::IrqRouting,
+        KVM_CAP_IRQ_ROUTING,
         "S-I3, S-I4",
         "interrupt routes",
     ),
     present(
         "KVM_CAP_IRQFD",
-        Cap::Irqfd,
+        KVM_CAP_IRQFD,
         "S-I4",
         "interrupts from eventfds",
     ),
     present(
         "KVM_CAP_IOEVENTFD",
-        Cap::Ioeventfd,
+        KVM_CAP_IOEVENTFD,
         "S-M5",
         "device notifications through eventfds",
+    ),
+    present("KVM_CAP_SREGS2", KVM_CAP_SREGS2, "S-L1", "save the PDPTRs"),
+    present(
+        "KVM_CAP_XSAVE",
+        KVM_CAP_XSAVE,
+        "S-L2",
+        "restore the XSAVE data",
+    ),
+    present(
+        "KVM_CAP_XSAVE2",
+        KVM_CAP_XSAVE2,
+        "S-L1",
+        "save the XSAVE data",
+    ),
+    present("KVM_CAP_XCRS", KVM_CAP_XCRS, "S-L1", "save XCR0"),
+    present(
+        "KVM_CAP_DEBUGREGS",
+        KVM_CAP_DEBUGREGS,
+        "S-L1",
+        "save the debug registers",
+    ),
+    present(
+        "KVM_CAP_VCPU_EVENTS",
+        KVM_CAP_VCPU_EVENTS,
+        "S-L1",
+        "save pending events",
+    ),
+    present(
+        "KVM_CAP_EXCEPTION_PAYLOAD",
+        KVM_CAP_EXCEPTION_PAYLOAD,
+        "1.1, S-L1",
+        "save the details of exceptions",
+    ),
+    present(
+        "KVM_CAP_X86_TRIPLE_FAULT_EVENT",
+        KVM_CAP_X86_TRIPLE_FAULT_EVENT,
+        "1.1, S-L1",
+        "save a pending triple fault",
     ),
 ];
 
@@ -183,7 +227,7 @@ impl HostReport {
     fn evaluate(
         kernel_release: &str,
         api_version: i32,
-        check_extension: impl Fn(Cap) -> i32,
+        check_extension: impl Fn(u32) -> i32,
     ) -> Self {
         let mut items = vec![
             CheckItem {
@@ -299,7 +343,7 @@ impl Host {
         let kvm = Kvm::new_with_path(kvm_path).map_err(HostError::OpenKvm)?;
         let release = std::fs::read_to_string(OS_RELEASE_PATH).map_err(HostError::KernelRelease)?;
         let report = HostReport::evaluate(release.trim(), kvm.get_api_version(), |cap| {
-            kvm.check_extension_raw(cap as c_ulong)
+            kvm.check_extension_raw(c_ulong::from(cap))
         });
         if report.is_ok() {
             Ok(Self { kvm, report })
@@ -333,7 +377,7 @@ mod tests {
     const GOOD_API: i32 = 12;
 
     /// Every capability reported with all flags.
-    fn all_present(_: Cap) -> i32 {
+    fn all_present(_: u32) -> i32 {
         i32::MAX
     }
 
@@ -352,11 +396,7 @@ mod tests {
     fn each_missing_capability_is_reported_alone() {
         for r in REQUIREMENTS {
             let report = HostReport::evaluate(GOOD_KERNEL, GOOD_API, |cap| {
-                if cap as u32 == r.cap as u32 {
-                    0
-                } else {
-                    i32::MAX
-                }
+                if cap == r.cap { 0 } else { i32::MAX }
             });
             assert!(!report.is_ok());
             assert_eq!(missing_names(&report), [r.name]);

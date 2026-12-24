@@ -1,0 +1,620 @@
+//! Moves the state of vCPUs to new VMs on the real KVM (S-L1, S-L2).
+//!
+//! These tests fail, rather than being skipped, when `/dev/kvm` is unavailable. The host
+//! CPU must have AVX.
+
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use kvm_bindings::{
+    KVM_MP_STATE_HALTED, KVM_MP_STATE_INIT_RECEIVED, KVM_MP_STATE_RUNNABLE,
+    KVM_MP_STATE_UNINITIALIZED, KVM_SREGS2_FLAGS_PDPTRS_VALID, KVM_X86_SHADOW_INT_MOV_SS,
+};
+use tivisor::address_map::{AddressMap, Region, RegionKind};
+use tivisor::bus::{Bus, ConfigChange, DeviceBus};
+use tivisor::control::{Control, ControlHandle};
+use tivisor::host::Host;
+use tivisor::range_map::AddressRange;
+use tivisor::stop::StopHandle;
+use tivisor::topology::Topology;
+use tivisor::vcpu::{AbnormalExit, ExitReason, Registers, Stop, Vcpu};
+use tivisor::vcpu_state::{StateError, VcpuState};
+use tivisor::vcpu_threads::VcpuThreads;
+use tivisor::vm::{Vm, VmBuilder};
+
+#[macro_use]
+mod common;
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+const RAM_SIZE: u64 = 0x1_0000;
+const CODE: u64 = 0x1000;
+/// Where the guests leave their results.
+const DATA: u64 = 0x2000;
+const HANDLER: u64 = 0x3000;
+/// The real-mode segment of a range without RAM.
+const MMIO_SEGMENT: u16 = 0xd000;
+/// A write to this port asks for a stop.
+const STOP_PORT: u16 = 0xf0;
+/// A write to this port ends the run.
+const END_PORT: u16 = 0xf4;
+
+/// Defines a function that returns 16-bit guest code.
+macro_rules! guest_code {
+    ($name:ident, $($line:literal),+ $(,)?) => {
+        machine_code!($name, ".code16", $($line),+);
+    };
+}
+
+fn vm(vcpus: u32) -> Vm {
+    let host = Host::open().expect("these tests need a host that passes `tivisor check`");
+    let ram = Region {
+        range: AddressRange::new(0, RAM_SIZE).unwrap(),
+        kind: RegionKind::Ram,
+    };
+    let map = AddressMap::new([ram]).unwrap();
+    VmBuilder::new(&host, &map, Topology::one_package(vcpus))
+        .unwrap()
+        .build()
+}
+
+/// Puts the vCPU into real mode at `CODE`, with DS=0 and ES=`MMIO_SEGMENT`.
+fn start(vm: &Vm, vcpu: &mut Vcpu, code: &[u8], change: impl FnOnce(&mut Registers)) {
+    vm.write_ram(CODE, code).unwrap();
+    let mut r = vcpu.registers().unwrap();
+    r.special.cs.selector = 0;
+    r.special.cs.base = 0;
+    r.special.es.selector = MMIO_SEGMENT;
+    r.special.es.base = u64::from(MMIO_SEGMENT) << 4;
+    r.general.rip = CODE;
+    r.general.rflags = 2;
+    r.general.rsp = 0x8000;
+    change(&mut r);
+    vcpu.set_registers(&r).unwrap();
+}
+
+/// Handles the two ports. Other reads return 0.
+struct Ports(Option<StopHandle>);
+
+impl Bus for Ports {
+    fn port_read(&self, _: u16, data: &mut [u8]) -> Option<ConfigChange> {
+        data.fill(0);
+        None
+    }
+    fn port_write(&self, port: u16, _: &[u8]) -> Option<ConfigChange> {
+        if port == STOP_PORT {
+            self.stop();
+        }
+        // Without a control thread, any request ends the run.
+        (port == END_PORT).then_some(ConfigChange::Reset)
+    }
+    fn mmio_read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        data.fill(0);
+        self.stop();
+        None
+    }
+    fn mmio_write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+}
+
+impl Ports {
+    fn stop(&self) {
+        self.0.iter().for_each(StopHandle::request);
+    }
+}
+
+fn no_control() -> ControlHandle {
+    Control::new(DeviceBus::new(AddressMap::new([]).unwrap()).1).0
+}
+
+/// Runs until the guest asks for a stop, with a write to `STOP_PORT` or by using MMIO.
+fn run_to_stop(vcpu: &mut Vcpu) {
+    let stop = vcpu.stop_handle();
+    let result = run(vcpu, &Ports(Some(stop.clone())));
+    assert_eq!(result.unwrap_or_else(|e| panic!("{e}")), Stop::Requested);
+    stop.withdraw();
+}
+
+fn run_to_end(vcpu: &mut Vcpu) {
+    let result = run(vcpu, &Ports(None));
+    assert_eq!(result.unwrap_or_else(|e| panic!("{e}")), Stop::Terminated);
+}
+
+/// Fails if the guest does not end the run. A wrong state can lead it anywhere.
+fn run(vcpu: &mut Vcpu, ports: &Ports) -> Result<Stop, Box<AbnormalExit>> {
+    let stop = vcpu.stop_handle();
+    let (sender, ended) = mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        let watch = s.spawn(move || {
+            let late = ended.recv_timeout(TIMEOUT) == Err(RecvTimeoutError::Timeout);
+            if late {
+                stop.request();
+            }
+            late
+        });
+        let result = vcpu.run(ports, &no_control());
+        drop(sender);
+        assert!(!watch.join().unwrap(), "the guest does not end the run");
+        result
+    })
+}
+
+/// Creates a VM with the RAM of `old` and with these vCPUs. Their states must read the
+/// same again.
+fn restore(old: &Vm, states: &[VcpuState]) -> (Vm, Vec<Vcpu>) {
+    let vm = vm(states.len() as u32);
+    let mut ram = vec![0; RAM_SIZE as usize];
+    old.read_ram(0, &mut ram).unwrap();
+    vm.write_ram(0, &ram).unwrap();
+    let new = vm.create_vcpus_to_restore().unwrap().into_iter();
+    // All vCPUs do each step together, as they have to for the clocks.
+    let prepared: Vec<_> = new
+        .zip(states)
+        .map(|(vcpu, state)| vcpu.prepare(state.clone()).unwrap())
+        .collect();
+    let vcpus: Vec<_> = prepared.into_iter().map(|v| v.finish().unwrap()).collect();
+    for (vcpu, state) in vcpus.iter().zip(states) {
+        assert_same(&vcpu.state().unwrap(), state);
+    }
+    (vm, vcpus)
+}
+
+/// Compares item by item, because the XSAVE data makes the whole state hard to read.
+fn assert_same(new: &VcpuState, old: &VcpuState) {
+    assert_eq!(new.id, old.id);
+    assert_eq!(new.mp_state, old.mp_state);
+    assert_eq!(new.general, old.general);
+    assert_eq!(new.special, old.special);
+    let differs = new.xsave.iter().zip(&old.xsave).position(|(n, o)| n != o);
+    assert_eq!(differs, None, "offset of the first different XSAVE byte");
+    assert_eq!(new.xcr0, old.xcr0);
+    assert_eq!(new.debug, old.debug);
+    assert_eq!(new.events, old.events);
+    assert_eq!(new, old, "an item is missing above");
+}
+
+/// Runs `code` on the only vCPU until it stops. Returns its state too.
+fn stopped(code: &[u8], handler: Option<(u8, &[u8])>) -> (Vm, VcpuState) {
+    let vm = vm(1);
+    if let Some((vector, code)) = handler {
+        vm.write_ram(HANDLER, code).unwrap();
+        vm.write_ram(u64::from(vector) * 4, &(HANDLER as u32).to_le_bytes())
+            .unwrap();
+    }
+    let mut vcpu = vm.create_vcpus().unwrap().remove(0);
+    start(&vm, &mut vcpu, code, |_| {});
+    run_to_stop(&mut vcpu);
+    let state = vcpu.state().unwrap();
+    (vm, state)
+}
+
+fn read_u32(vm: &Vm, address: u64) -> u32 {
+    let mut data = [0; 4];
+    vm.read_ram(address, &mut data).unwrap();
+    u32::from_le_bytes(data)
+}
+
+fn read_u64(vm: &Vm, address: u64) -> u64 {
+    let mut data = [0; 8];
+    vm.read_ram(address, &mut data).unwrap();
+    u64::from_le_bytes(data)
+}
+
+// Counts in RBX and in all four parts of YMM0 until the first byte at `DATA` is set. Then
+// it stores everything that it has set up.
+machine_code!(
+    compute,
+    "xor ecx, ecx",
+    "xor edx, edx",
+    "mov eax, 7", // x87, SSE and AVX
+    "xsetbv",
+    "mov eax, 0x11111000",
+    "mov dr0, rax",
+    "mov eax, 0x22222000",
+    "mov dr3, rax",
+    "mov eax, 0x401", // the breakpoint at DR0 is on
+    "mov dr7, rax",
+    "mov eax, 0x33333000",
+    "mov cr2, rax",
+    "mov eax, 5",
+    "mov cr8, rax",
+    "fldpi",
+    "mov eax, 0x3ff00000", // the upper half of 1.0
+    "shl rax, 32",
+    "vmovq xmm1, rax",
+    "vmovddup xmm1, xmm1",
+    "vinsertf128 ymm1, ymm1, xmm1, 1",
+    "vxorpd ymm0, ymm0, ymm0",
+    "xor ebx, ebx",
+    "mov r12, 1",
+    "2: imul r12, r12, 0x5851f42d",
+    "add r12, 0x3039",
+    "vaddpd ymm0, ymm0, ymm1",
+    "inc rbx",
+    "cmp rbx, 1000",
+    "jne 3f",
+    "out 0xf0, al", // tells the test that everything is in use
+    "3: cmp byte ptr [0x2000], 0",
+    "je 2b",
+    "mov [0x2008], rbx",
+    "mov [0x2010], r12",
+    "vmovupd [0x2020], ymm0",
+    "fstp qword ptr [0x2040]",
+    "mov rax, dr0",
+    "mov [0x2048], rax",
+    "mov rax, dr3",
+    "mov [0x2050], rax",
+    "mov rax, dr7",
+    "mov [0x2058], rax",
+    "mov rax, cr2",
+    "mov [0x2060], rax",
+    "mov rax, cr8",
+    "mov [0x2068], rax",
+    "out 0xf4, al",
+);
+
+/// Maps the first 2 MiB to the same addresses, and allows AVX.
+fn enter_long_mode(vm: &Vm, r: &mut Registers) {
+    for (table, entry) in [(0x4000, 0x5003u64), (0x5000, 0x6003), (0x6000, 0x83)] {
+        vm.write_ram(table, &entry.to_le_bytes()).unwrap();
+    }
+    r.special.cr3 = 0x4000;
+    r.special.cr4 = 1 << 5 | 1 << 9 | 1 << 10 | 1 << 18; // PAE, SSE and XSAVE
+    r.special.cr0 = 1 << 31 | 1; // PG, PE
+    r.special.efer = 1 << 10 | 1 << 8; // LMA, LME
+    r.special.cs.l = 1;
+}
+
+/// Tells the test when the guest writes to `STOP_PORT`, but does not stop it.
+struct Notify(Mutex<mpsc::Sender<()>>);
+
+impl Bus for Notify {
+    fn port_read(&self, _: u16, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn port_write(&self, _: u16, _: &[u8]) -> Option<ConfigChange> {
+        // The test may have failed already.
+        let _ = self.0.lock().unwrap().send(());
+        None
+    }
+    fn mmio_read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn mmio_write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+}
+
+/// Starts the threads, and waits until the guest writes to `STOP_PORT`.
+fn start_threads(vcpus: Vec<Vcpu>) -> VcpuThreads {
+    let (sender, ready) = mpsc::channel();
+    let bus = Arc::new(Notify(Mutex::new(sender)));
+    let mut threads = VcpuThreads::new(vcpus, bus, no_control()).unwrap();
+    threads.resume(TIMEOUT).unwrap();
+    ready.recv_timeout(TIMEOUT).expect("the guest started");
+    threads
+}
+
+fn states(threads: &mut VcpuThreads) -> Vec<VcpuState> {
+    let paused = threads.pause(TIMEOUT).unwrap();
+    let states = paused.on_each(|vcpu| vcpu.state()).unwrap();
+    states.into_iter().map(Result::unwrap).collect()
+}
+
+#[test]
+fn a_computation_with_avx_and_debug_registers_continues() {
+    let vm = vm(1);
+    let mut vcpus = vm.create_vcpus().unwrap();
+    start(&vm, &mut vcpus[0], compute(), |r| enter_long_mode(&vm, r));
+    let mut threads = start_threads(vcpus);
+    let states = states(&mut threads);
+    assert_eq!(states[0].mp_state, KVM_MP_STATE_RUNNABLE);
+    assert_eq!(states[0].xcr0, 7);
+
+    let (vm, mut vcpus) = restore(&vm, &states);
+    vm.write_ram(DATA, &[1]).unwrap();
+    run_to_end(&mut vcpus[0]);
+    let count = read_u64(&vm, DATA + 8);
+    assert!(count >= 1000);
+    let product = (0..count).fold(1u64, |x, _| {
+        x.wrapping_mul(0x5851_f42d).wrapping_add(0x3039)
+    });
+    assert_eq!(read_u64(&vm, DATA + 0x10), product);
+    for part in 0..4 {
+        let value = f64::from_bits(read_u64(&vm, DATA + 0x20 + part * 8));
+        assert_eq!(value, count as f64, "part {part} of YMM0");
+    }
+    let pi = f64::from_bits(read_u64(&vm, DATA + 0x40));
+    assert_eq!(pi, std::f64::consts::PI);
+    let others = [0x48, 0x50, 0x58, 0x60, 0x68].map(|offset| read_u64(&vm, DATA + offset));
+    assert_eq!(others, [0x1111_1000, 0x2222_2000, 0x401, 0x3333_3000, 5]);
+}
+
+guest_code!(halt, "out 0xf0, al", "hlt", "out 0xf0, al");
+
+#[test]
+fn a_halted_vcpu_stays_halted() {
+    let vm = vm(1);
+    let mut vcpus = vm.create_vcpus().unwrap();
+    start(&vm, &mut vcpus[0], halt(), |_| {});
+    let mut threads = start_threads(vcpus);
+    // The first pause can come before the HLT.
+    let begin = Instant::now();
+    let states = loop {
+        let states = states(&mut threads);
+        if states[0].mp_state == KVM_MP_STATE_HALTED {
+            break states;
+        }
+        assert!(begin.elapsed() < TIMEOUT, "{:?}", states[0].general);
+        threads.resume(TIMEOUT).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    };
+
+    let (_vm, vcpus) = restore(&vm, &states);
+    let (sender, writes) = mpsc::channel();
+    let bus = Arc::new(Notify(Mutex::new(sender)));
+    let mut threads = VcpuThreads::new(vcpus, bus, no_control()).unwrap();
+    threads.resume(TIMEOUT).unwrap();
+    let paused = threads.pause(TIMEOUT).unwrap();
+    let state = paused.on_each(|vcpu| vcpu.state()).unwrap().remove(0);
+    assert_same(&state.unwrap(), &states[0]);
+    assert!(writes.try_recv().is_err());
+}
+
+// The LAPIC of the first vCPU gets into x2APIC mode. vCPU 1 gets nothing, vCPU 2 an INIT
+// and vCPU 3 an INIT and a SIPI. After the stop, vCPU 1 and 2 get what is missing.
+guest_code!(
+    start_others,
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400",
+    "wrmsr",
+    "mov ecx, 0x830",  // interrupt command register
+    "mov eax, 0x4500", // INIT
+    "mov edx, 2",
+    "wrmsr",
+    "mov edx, 3",
+    "wrmsr",
+    "mov eax, 0x4603", // SIPI with vector 3
+    "wrmsr",
+    "out 0xf0, al",
+    "mov edx, 2",
+    "wrmsr",
+    "mov eax, 0x4500",
+    "mov edx, 1",
+    "wrmsr",
+    "mov eax, 0x4603",
+    "wrmsr",
+    "out 0xf4, al",
+);
+
+// Counts how many vCPUs got here.
+guest_code!(other, "inc dword ptr [0x2000]", "out 0xf4, al");
+
+#[test]
+fn vcpus_that_wait_for_init_or_sipi_can_be_started() {
+    const SIPI_VECTOR: u16 = (HANDLER >> 12) as u16;
+    let vm = vm(4);
+    vm.write_ram(HANDLER, other()).unwrap();
+    let mut vcpus = vm.create_vcpus().unwrap();
+    start(&vm, &mut vcpus[0], start_others(), |_| {});
+    run_to_stop(&mut vcpus[0]);
+    // The others have not run, so what they got is still waiting for them.
+    let states: Vec<_> = vcpus.iter().map(|v| v.state().unwrap()).collect();
+    let mp_states: Vec<_> = states.iter().map(|s| s.mp_state).collect();
+    assert_eq!(
+        mp_states,
+        [
+            KVM_MP_STATE_RUNNABLE,
+            KVM_MP_STATE_UNINITIALIZED,
+            KVM_MP_STATE_INIT_RECEIVED,
+            KVM_MP_STATE_RUNNABLE,
+        ]
+    );
+    // The registers belong to the same moment as the MP state.
+    assert_eq!(states[3].special.cs.selector, SIPI_VECTOR << 8);
+    assert_eq!(states[3].general.rip, 0);
+
+    let (vm, mut vcpus) = restore(&vm, &states);
+    for (vcpu, count) in vcpus.iter_mut().zip(0..) {
+        run_to_end(vcpu);
+        assert_eq!(read_u32(&vm, DATA), count);
+    }
+}
+
+// The exception for the single step comes after the OUT.
+guest_code!(
+    single_step,
+    "pushf",
+    "or word ptr [0x7ffe], 0x100",
+    "popf",
+    "out 0xf0, al",
+    "2: jmp 2b",
+);
+
+// Stores DR6 and the address to return to.
+guest_code!(
+    debug_handler,
+    "mov eax, dr6",
+    "mov [0x2000], eax",
+    "pop word ptr [0x2004]",
+    "out 0xf4, al",
+);
+
+#[test]
+fn a_pending_exception_is_delivered() {
+    const SINGLE_STEP: u32 = 1 << 14;
+    let (vm, state) = stopped(single_step(), Some((1, debug_handler())));
+    let exception = state.events.exception;
+    assert_eq!((exception.pending, exception.nr), (1, 1), "{exception:?}");
+    // DR6 changes only when the guest receives the exception.
+    assert_eq!(state.events.exception_has_payload, 1);
+    assert_eq!(state.events.exception_payload, SINGLE_STEP.into());
+    assert_eq!(state.debug.dr6 as u32 & SINGLE_STEP, 0);
+
+    let next = state.general.rip;
+    let (vm, mut vcpus) = restore(&vm, &[state]);
+    run_to_end(&mut vcpus[0]);
+    assert_eq!(read_u32(&vm, DATA) & SINGLE_STEP, SINGLE_STEP);
+    assert_eq!(u64::from(read_u32(&vm, DATA + 4)), next);
+}
+
+guest_code!(
+    send_nmi,
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400", // x2APIC mode
+    "wrmsr",
+    "mov ecx, 0x830",
+    "mov eax, 0x4400", // NMI
+    "xor edx, edx",
+    "wrmsr",
+    "2: jmp 2b",
+);
+
+// The first NMI sends another one, which has to wait for the IRET.
+guest_code!(
+    nmi_handler,
+    "inc dword ptr [0x2000]",
+    "cmp dword ptr [0x2000], 2",
+    "je 2f",
+    "wrmsr",
+    "out 0xf0, al",
+    "mov dword ptr [0x2004], 1",
+    ".byte 0xcf", // iret with 16-bit operands
+    "2: out 0xf4, al",
+);
+
+#[test]
+fn an_nmi_waits_for_the_end_of_the_handler() {
+    let (vm, state) = stopped(send_nmi(), Some((2, nmi_handler())));
+    let nmi = state.events.nmi;
+    assert_eq!((nmi.masked, nmi.pending), (1, 1), "{nmi:?}");
+
+    let (vm, mut vcpus) = restore(&vm, &[state]);
+    run_to_end(&mut vcpus[0]);
+    assert_eq!(read_u32(&vm, DATA), 2, "number of NMIs");
+    assert_eq!(read_u32(&vm, DATA + 4), 1, "the first handler has ended");
+}
+
+guest_code!(load_ss, "mov ss, es:[0]", "out 0xf4, al");
+
+#[test]
+fn an_interrupt_shadow_is_kept() {
+    let (vm, state) = stopped(load_ss(), None);
+    let shadow = u32::from(state.events.interrupt.shadow);
+    assert_eq!(shadow, KVM_X86_SHADOW_INT_MOV_SS);
+    let (_vm, mut vcpus) = restore(&vm, &[state]);
+    run_to_end(&mut vcpus[0]);
+}
+
+machine_code!(
+    in_32_bit_mode,
+    ".code32",
+    "out 0xf0, al",
+    "mov dword ptr [0x2000], 1",
+    "out 0xf4, al",
+);
+
+#[test]
+fn page_directory_pointers_are_not_read_from_ram_again() {
+    const DIRECTORY: u64 = 0x5001;
+    let vm = vm(1);
+    vm.write_ram(0x4000, &DIRECTORY.to_le_bytes()).unwrap();
+    // A page of 2 MiB.
+    vm.write_ram(0x5000, &0x83u64.to_le_bytes()).unwrap();
+    let mut vcpu = vm.create_vcpus().unwrap().remove(0);
+    start(&vm, &mut vcpu, in_32_bit_mode(), |r| {
+        r.special.cr3 = 0x4000;
+        r.special.cr4 = 1 << 5; // PAE
+        r.special.cr0 = 1 << 31 | 1; // PG, PE
+        r.special.cs.db = 1;
+        r.special.cs.limit = u32::MAX;
+        r.special.cs.g = 1;
+    });
+    // The CPU keeps what it loaded together with CR3.
+    vm.write_ram(0x4000, &[0; 8]).unwrap();
+    run_to_stop(&mut vcpu);
+    let state = vcpu.state().unwrap();
+    let flags = KVM_SREGS2_FLAGS_PDPTRS_VALID.into();
+    assert_eq!(state.special.flags, flags);
+    assert_eq!(state.special.pdptrs, [DIRECTORY, 0, 0, 0]);
+
+    let (vm, mut vcpus) = restore(&vm, &[state]);
+    run_to_end(&mut vcpus[0]);
+    assert_eq!(read_u32(&vm, DATA), 1);
+}
+
+guest_code!(stop_and_end, "out 0xf0, al", "out 0xf4, al");
+
+#[test]
+fn a_pending_triple_fault_is_kept() {
+    let (vm, mut state) = stopped(stop_and_end(), None);
+    assert_eq!(state.events.triple_fault.pending, 0);
+    state.events.triple_fault.pending = 1;
+    let (_vm, mut vcpus) = restore(&vm, &[state]);
+    let error = run(&mut vcpus[0], &Ports(None)).unwrap_err();
+    assert_eq!(error.reason, ExitReason::TripleFault);
+}
+
+#[test]
+fn an_incomplete_vcpu_has_no_state() {
+    let vm = vm(1);
+    let mut vcpu = vm.create_vcpus().unwrap().remove(0);
+    assert!(vcpu.state().is_ok());
+    start(&vm, &mut vcpu, stop_and_end(), |_| {});
+    run_to_stop(&mut vcpu);
+    assert!(vcpu.state().is_ok());
+    // The OUT that ends the run is not complete.
+    run_to_end(&mut vcpu);
+    assert_eq!(vcpu.state(), Err(StateError::NotPaused));
+}
+
+/// The error for a state that `change` made invalid.
+fn refused(state: &VcpuState, change: impl FnOnce(&mut VcpuState)) -> StateError {
+    let mut state = state.clone();
+    change(&mut state);
+    let vcpu = vm(1).create_vcpus_to_restore().unwrap().remove(0);
+    let result = vcpu.prepare(state).and_then(|vcpu| vcpu.finish());
+    result.expect_err("the state is invalid")
+}
+
+#[test]
+fn invalid_states_are_refused() {
+    let (_, state) = stopped(stop_and_end(), None);
+    let expected = state.xsave.len();
+    for found in [0, 1, 576, expected - 1, expected + 1, 2 * expected] {
+        let error = refused(&state, |s| s.xsave.resize(found, 0));
+        assert_eq!(error, StateError::XsaveSize { expected, found });
+    }
+    let error = refused(&state, |s| s.id = 1);
+    assert_eq!(error, StateError::WrongVcpu { vcpu: 0, state: 1 });
+    // KVM would ignore the parts that are not marked as valid.
+    for bit in 0..32 {
+        let error = refused(&state, |s| s.events.flags ^= 1 << bit);
+        assert_eq!(error, StateError::Unknown("events"), "bit {bit}");
+    }
+
+    type Change = fn(&mut VcpuState);
+    let refused_by_kvm: [(Change, &str); 6] = [
+        (|s| s.mp_state = 99, "write the MP state"),
+        // Paging without protected mode.
+        (|s| s.special.cr0 = 1 << 31, "write the special registers"),
+        // Unknown features in the header.
+        (|s| s.xsave[512..520].fill(0xff), "write the XSAVE data"),
+        (|s| s.xcr0 = 0, "write XCR0"),
+        (|s| s.debug.dr7 = 1 << 32, "write the debug registers"),
+        (
+            |s| (s.events.exception.pending, s.events.exception.nr) = (1, 40),
+            "write the events",
+        ),
+    ];
+    for (change, expected) in refused_by_kvm {
+        match refused(&state, change) {
+            StateError::Kvm { operation, .. } => assert_eq!(operation, expected),
+            other => panic!("{expected}: {other}"),
+        }
+    }
+}

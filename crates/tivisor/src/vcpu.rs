@@ -230,11 +230,13 @@ impl Step {
 #[derive(Debug)]
 pub struct Vcpu {
     id: u32,
-    // Dropped before `_vm`, so guest RAM outlives the vCPU.
+    // Dropped before `vm`, so guest RAM outlives the vCPU.
     fd: VcpuFd,
-    _vm: VmKeepAlive,
+    vm: VmKeepAlive,
     interrupts: Interrupts,
     stop: StopHandle,
+    /// No access is pending. False during and after a run that a stop request did not end.
+    complete: bool,
 }
 
 impl Vcpu {
@@ -248,9 +250,10 @@ impl Vcpu {
         Ok(Self {
             id,
             fd,
-            _vm: vm,
+            vm,
             interrupts,
             stop,
+            complete: true,
         })
     }
 
@@ -262,6 +265,19 @@ impl Vcpu {
     /// The ID, which is also the APIC ID.
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    pub(crate) fn fd(&self) -> &VcpuFd {
+        &self.fd
+    }
+
+    pub(crate) fn vm(&self) -> &VmKeepAlive {
+        &self.vm
+    }
+
+    /// Whether KVM knows the complete state of the vCPU (S-V3).
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
     }
 
     /// Reads the registers.
@@ -346,6 +362,17 @@ impl Vcpu {
     /// request does not make it shorter. [`VcpuThreads`](crate::vcpu_threads::VcpuThreads)
     /// takes care of that.
     pub fn run(
+        &mut self,
+        bus: &dyn Bus,
+        control: &ControlHandle,
+    ) -> Result<Stop, Box<AbnormalExit>> {
+        self.complete = false;
+        let result = self.run_until_stop(bus, control);
+        self.complete = matches!(result, Ok(Stop::Requested));
+        result
+    }
+
+    fn run_until_stop(
         &mut self,
         bus: &dyn Bus,
         control: &ControlHandle,

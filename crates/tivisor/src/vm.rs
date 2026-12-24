@@ -5,9 +5,10 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::Arc;
 
 use kvm_bindings::{
-    CpuId, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_X2APIC_API, KVM_MAX_CPUID_ENTRIES,
-    KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK, KVM_X2APIC_API_USE_32BIT_IDS, kvm_enable_cap,
-    kvm_ioeventfd, kvm_ioeventfd_flag_nr_deassign, kvm_userspace_memory_region,
+    CpuId, KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_X2APIC_API,
+    KVM_CAP_X86_TRIPLE_FAULT_EVENT, KVM_MAX_CPUID_ENTRIES, KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK,
+    KVM_X2APIC_API_USE_32BIT_IDS, kvm_enable_cap, kvm_ioeventfd, kvm_ioeventfd_flag_nr_deassign,
+    kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Cap, VmFd};
 
@@ -20,6 +21,7 @@ pub use crate::memory::{RamAllocation, RamStatus};
 use crate::range_map::AddressRange;
 use crate::topology::{Topology, TopologyError};
 use crate::vcpu::Vcpu;
+use crate::vcpu_state::NewVcpu;
 
 /// Why an operation on a VM failed.
 #[derive(Debug)]
@@ -175,6 +177,11 @@ impl VmBuilder {
         let x2apic = KVM_X2APIC_API_USE_32BIT_IDS | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK;
         enable(&fd, KVM_CAP_X2APIC_API, x2apic.into())
             .map_err(kvm_error("enable 32-bit APIC IDs"))?;
+        // Without these, the state of a vCPU does not show all of its events (S-L1).
+        enable(&fd, KVM_CAP_EXCEPTION_PAYLOAD, 1)
+            .map_err(kvm_error("enable the details of exceptions"))?;
+        enable(&fd, KVM_CAP_X86_TRIPLE_FAULT_EVENT, 1)
+            .map_err(kvm_error("enable the event for triple faults"))?;
         for (slot, (range, host_address)) in ram.host_addresses().enumerate() {
             let slot = kvm_userspace_memory_region {
                 slot: slot as u32,
@@ -327,6 +334,12 @@ impl Vm {
         (0..self.topology.vcpus())
             .map(|index| self.create_vcpu(self.topology.apic_id(index)))
             .collect()
+    }
+
+    /// As [`Self::create_vcpus`], for vCPUs that get a saved state (S-L2).
+    pub fn create_vcpus_to_restore(&self) -> Result<Vec<NewVcpu>, VmError> {
+        let vcpus = self.create_vcpus()?;
+        Ok(vcpus.into_iter().map(NewVcpu::new).collect())
     }
 
     fn create_vcpu(&self, id: u32) -> Result<Vcpu, VmError> {
