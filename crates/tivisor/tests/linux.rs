@@ -862,7 +862,7 @@ const SMALL: Machine = Machine {
     vcpus: 1,
 };
 
-/// Boots until `end` appears in the output. Returns the output.
+/// Boots until the program prints `end`. Returns the output.
 fn boot_until(
     machine: Machine,
     initramfs: &[u8],
@@ -870,17 +870,63 @@ fn boot_until(
     pci: &Arc<PciAccess>,
     end: &str,
 ) -> String {
-    let watch = |text: &[u8], _: &mut Controls| count(text, end) > 0;
+    let watch = |text: &str, _: &mut Controls| text.contains(end);
     let (ended, text) = run(machine, initramfs, command_line, pci, watch);
     assert_eq!(ended, ControlEnd::Unused, "{text}");
-    assert!(text.contains(end), "{end:?} did not appear:\n{text}");
+    let found = program_output(&text).contains(end);
+    assert!(found, "{end:?} did not appear:\n{text}");
     text
 }
 
-fn count(text: &[u8], part: &str) -> usize {
-    text.windows(part.len())
-        .filter(|w| *w == part.as_bytes())
-        .count()
+/// What programs printed, without the messages of the kernel.
+///
+/// The kernel can print a message at any time, also in the middle of what a program
+/// prints. It never interrupts a message, and each line of one begins with the time.
+fn program_output(text: &str) -> String {
+    /// Whether the text begins with a time such as `[    1.234567] `.
+    fn begins_with_time(text: &str) -> bool {
+        let time = text.strip_prefix('[').and_then(|t| t.split_once("] "));
+        let Some((seconds, fraction)) = time.and_then(|(time, _)| time.split_once('.')) else {
+            return false;
+        };
+        let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        seconds.len() >= 5
+            && is_number(seconds.trim_start_matches(' '))
+            && fraction.len() == 6
+            && is_number(fraction)
+    }
+
+    let mut output = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('[') {
+        let (before, message) = rest.split_at(start);
+        output += before;
+        rest = if begins_with_time(message) {
+            message.split_once('\n').map_or("", |(_, rest)| rest)
+        } else {
+            output.push('[');
+            &message[1..]
+        };
+    }
+    output + rest
+}
+
+#[test]
+fn messages_of_the_kernel_are_removed_anywhere() {
+    let program = "a [1] [ 2.5] b\r\n....\r\nend\r\n";
+    let message = "[   12.345678] clocksource: [x] took ..... long\r\n";
+    assert_eq!(program_output(program), program);
+    for place in 0..=program.len() {
+        let (before, after) = program.split_at(place);
+        for messages in [1, 2] {
+            let text = before.to_owned() + &message.repeat(messages) + after;
+            assert_eq!(program_output(&text), program, "{text:?}");
+        }
+    }
+    let large = "[123456.000001] x\r\n";
+    assert_eq!(program_output(&format!(".{large}.")), "..");
+    // The end of the message has not arrived yet.
+    assert_eq!(program_output("..[   12.345678] clock"), "..");
 }
 
 /// What a test can do while the guest runs.
@@ -890,13 +936,13 @@ struct Controls {
 }
 
 /// Boots until the guest ends itself, the time is over, or `watch` returns true. That
-/// function is called with all of the output each time there is more.
+/// function is called with all output of the programs each time there is more.
 fn run(
     machine: Machine,
     initramfs: &[u8],
     command_line: &str,
     pci: &Arc<PciAccess>,
-    mut watch: impl FnMut(&[u8], &mut Controls) -> bool,
+    mut watch: impl FnMut(&str, &mut Controls) -> bool,
 ) -> (ControlEnd, String) {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
     let bits = host.guest_address_bits().unwrap();
@@ -953,7 +999,8 @@ fn run(
         if let Ok(data) = output.recv_timeout(Duration::from_millis(100)) {
             text.extend(data);
             text.extend(output.try_iter().flatten());
-            if watch(&text, &mut controls) {
+            let program = program_output(&String::from_utf8_lossy(&text));
+            if watch(&program, &mut controls) {
                 break;
             }
         }
@@ -979,10 +1026,11 @@ fn linux_runs_a_program_from_the_initramfs() {
     let text = boot_until(SMALL, &initramfs, COMMAND_LINE, &pci, LAST_LINE);
     let has = |line: &str| assert!(text.contains(line), "no {line:?} in:\n{text}");
 
-    has("TiVisor: init started.\r\n");
+    let program = program_output(&text);
+    assert!(program.contains("TiVisor: init started.\r\n"), "{text}");
     // The driver waited for the end of 100 writes, and each needed an interrupt. If it
     // had fallen back to polling, the count would be lower.
-    let counts = text.lines().find(|l| l.ends_with("ttyS0"));
+    let counts = program.lines().find(|l| l.ends_with("ttyS0"));
     let counts: Vec<_> = counts
         .expect("ttyS0 has an interrupt")
         .split_whitespace()
@@ -1147,7 +1195,8 @@ fn linux_uses_msix() {
     let has = |line: &str| assert!(text.contains(line), "no {line:?} in:\n{text}");
     has("0000:00:07.0: ttyS4 at I/O 0x1020 (irq = 24,");
     has_no_problems(&text);
-    let counts = text
+    let program = program_output(&text);
+    let counts = program
         .lines()
         .find(|l| l.ends_with("ttyS4") && l.contains("24:"));
     let counts = counts.expect("ttyS4 has an interrupt").split_whitespace();
@@ -1215,18 +1264,21 @@ fn power_button(vcpus: u32, command_line: &str) -> String {
     let initramfs = cpio("init", &elf(power_init()));
     let pci = Arc::new(PciAccess::default());
     let machine = Machine { vcpus, ..SMALL };
+    let mut presses = 0;
     let (end, text) = run(machine, &initramfs, command_line, &pci, |text, controls| {
-        let ready = text.ends_with(b"TiVisor: ready.\r\n");
+        let ready = text.contains("TiVisor: ready.\r\n");
         // The second press only comes after the program has seen the first.
-        let first = text.ends_with(b"TiVisor: pressed.\r\n") && count(text, "pressed.") == 1;
-        if ready || first {
+        let seen = text.matches("TiVisor: pressed.\r\n").count();
+        if ready && presses < 2 && presses == seen {
             controls.power.press_power_button();
+            presses += 1;
         }
         false
     });
     assert_eq!(end, ControlEnd::PoweredOff, "{text}");
-    assert_eq!(text.matches("TiVisor: pressed.").count(), 2, "{text}");
-    let sci = text
+    let program = program_output(&text);
+    assert_eq!(program.matches("TiVisor: pressed.").count(), 2, "{text}");
+    let sci = program
         .lines()
         .find(|l| l.ends_with(" acpi") && l.contains("IO-APIC"));
     let sci: Vec<_> = sci.expect("the SCI").split_whitespace().collect();
@@ -1264,7 +1316,8 @@ fn linux_reads_and_sets_the_clock() {
     let seconds = line.split(['(', ')']).nth(1).unwrap();
     assert!(while_running.contains(&number(seconds)), "{line}");
 
-    let clock = text
+    let program = program_output(&text);
+    let clock = program
         .lines()
         .filter_map(|l| l.strip_prefix("TiVisor: clock "));
     let clock: Vec<_> = clock.filter(|l| *l != "set.").map(number).collect();
@@ -1486,8 +1539,32 @@ machine_code!(
 
 const SMP_WORKS: &str = "\r\nTiVisor: SMP works.\r\n";
 
+/// How many CPUs `smp_init` has used. It prints a line with a dot for each.
+fn cpus_used(program: &str) -> Option<usize> {
+    let (before, _) = program.split_once(SMP_WORKS)?;
+    let dots = before.lines().last()?;
+    dots.bytes().all(|b| b == b'.').then_some(dots.len())
+}
+
+#[test]
+fn every_missing_cpu_is_noticed() {
+    let output = |cpus| format!("/sys/x 1\r\n{}{SMP_WORKS}tick\r\n", ".".repeat(cpus));
+    let message = "[    9.876543] hrtimer: interrupt took ... ns\r\n";
+    for cpus in [254, 255] {
+        let program = output(cpus);
+        for place in 0..=program.len() {
+            let (before, after) = program.split_at(place);
+            let text = [before, message, after].concat();
+            assert_eq!(cpus_used(&program_output(&text)), Some(cpus), "{text}");
+        }
+    }
+    assert_eq!(cpus_used("...x...\r\nTiVisor: SMP works.\r\n"), None);
+    assert_eq!(cpus_used("....\r\n"), None);
+}
+
 /// The output of `smp_init` on a machine with all of its CPUs.
 fn all_cpus_work(vcpus: u32, text: &str) {
+    let program = program_output(text);
     let all = format!("0-{}", vcpus - 1);
     for (file, content) in [
         ("cpu/online", all.as_str()),
@@ -1500,10 +1577,10 @@ fn all_cpus_work(vcpus: u32, text: &str) {
         ("clocksource/clocksource0/current_clocksource", "tsc"),
     ] {
         let line = format!("/sys/devices/system/{file} {content}\r\n");
-        assert!(text.contains(&line), "no {line:?} in:\n{text}");
+        assert!(program.contains(&line), "no {line:?} in:\n{text}");
     }
-    let dots = ".".repeat(vcpus as usize) + SMP_WORKS;
-    assert!(text.contains(&dots), "not all CPUs in:\n{text}");
+    let used = cpus_used(&program);
+    assert_eq!(used, Some(vcpus as usize), "not all CPUs in:\n{text}");
     has_no_problems(text);
 }
 
@@ -1545,7 +1622,7 @@ fn linux_continues_after_every_pause() {
     let mut ticks = 0;
     let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |text, controls| {
         // Also while the kernel boots. After the last pause, the guest has to go on.
-        let now = count(text, "tick\r\n");
+        let now = text.matches("tick\r\n").count();
         if pauses < PAUSES || now < 20 {
             for _ in 0..10 {
                 let start = Instant::now();
@@ -1562,7 +1639,7 @@ fn linux_continues_after_every_pause() {
     assert_eq!(end, ControlEnd::Unused);
     println!("{pauses} pauses, the longest took {longest:?}");
     assert!(
-        ticks > 0 && count(text.as_bytes(), "tick\r\n") >= ticks + 20,
+        ticks > 0 && program_output(&text).matches("tick\r\n").count() >= ticks + 20,
         "{text}"
     );
     all_cpus_work(4, &text);
