@@ -2,9 +2,9 @@
 
 use std::io::{self, ErrorKind, Write};
 use std::os::fd::{AsFd, AsRawFd};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bytes that can wait until the receiver takes them. The guest decides how much it sends,
 /// so there must be a limit (S-G3).
@@ -19,6 +19,44 @@ pub enum Format {
     Raw,
     /// Safe for a terminal. See [`Escaper`].
     Escaped,
+}
+
+/// What is at the end of the last line of a receiver. Two outputs with the same receiver share
+/// this, and only one of them writes at a time.
+#[derive(Clone, Default)]
+pub struct Line(Arc<Mutex<LineState>>);
+
+#[derive(Default)]
+struct LineState {
+    /// The guest has begun the line and not ended it.
+    open: bool,
+}
+
+impl Line {
+    /// Writes a piece. A message does not continue a line of the guest.
+    fn write(
+        &self,
+        receiver: &mut (impl Write + AsFd),
+        data: &[u8],
+        is_message: bool,
+    ) -> Result<(), (usize, io::Error)> {
+        // If this has to wait, the other output has the same receiver and would wait too.
+        let mut line = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if is_message && line.open {
+            write(receiver, b"\n").map_err(|(_, e)| (data.len(), e))?;
+            line.open = false;
+        }
+        let result = write(receiver, data);
+        let len = result
+            .as_ref()
+            .map_or_else(|(lost, _)| data.len() - lost, |()| data.len());
+        if let Some(last) = data[..len].last()
+            && !is_message
+        {
+            line.open = *last != b'\n';
+        }
+        result
+    }
 }
 
 #[derive(Default)]
@@ -54,11 +92,16 @@ pub struct Output(Arc<Shared>);
 impl Output {
     /// Starts the thread. It ends with the process, because nothing can end a write to a
     /// pipe that nobody reads.
+    ///
+    /// The output of a guest has another output for `warnings`. Without one, this is for
+    /// messages. If both have the same receiver, they need the same `line`.
     pub fn new(
         mut receiver: impl Write + AsFd + Send + 'static,
         format: Format,
+        line: Line,
         warnings: Option<Output>,
     ) -> io::Result<Self> {
+        let is_message = warnings.is_none();
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -79,9 +122,16 @@ impl Output {
                     state.writing = taken.len();
                     drop(state);
                     for piece in taken.chunks(PIECE) {
+                        let mut write = |data: &_| line.write(&mut receiver, data, is_message);
                         let result = match format {
-                            Format::Raw => write(&mut receiver, piece),
-                            Format::Escaped => write(&mut receiver, &escaper.escape(piece)),
+                            Format::Raw => write(piece),
+                            Format::Escaped => {
+                                let before = escaper.clone();
+                                let text = escaper.escape(piece);
+                                write(&text).map_err(|(lost, e)| {
+                                    (before.count_lost(piece, text.len() - lost), e)
+                                })
+                            }
                         };
                         shared.written(piece.len(), result);
                     }
@@ -95,8 +145,30 @@ impl Output {
         self.push(crate::message(text).as_bytes());
     }
 
+    /// Adds a message about a panic of this thread, and waits until it is written, but not
+    /// longer than `timeout`. The panic can be anywhere, even while this thread holds the lock
+    /// of the state, so this does not wait for the lock without a limit either.
+    pub fn message_of_panic(&self, text: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let state = loop {
+            match self.0.state.try_lock() {
+                Ok(state) => break state,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(TryLockError::WouldBlock) => return,
+            }
+        };
+        self.push_to(state, crate::message(text).as_bytes());
+        self.finish(deadline.saturating_duration_since(Instant::now()));
+    }
+
     fn push(&self, data: &[u8]) {
-        let mut state = self.0.lock();
+        self.push_to(self.0.lock(), data);
+    }
+
+    fn push_to(&self, mut state: MutexGuard<'_, State>, data: &[u8]) {
         // The thread only waits while nothing is here. The guest sends single bytes, so a
         // system call for each would be slow.
         let wake = state.waiting.is_empty();
@@ -198,7 +270,7 @@ fn write(receiver: &mut (impl Write + AsFd), data: &[u8]) -> Result<(), (usize, 
 /// terminals also accept them as characters above 0x7f, so those are escaped too. A
 /// backspace, or a carriage return that does not end a line, would let it write over what
 /// is there already, for example a message of TiVisor.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Escaper {
     /// The last byte was a carriage return, and only the next one tells what it means. At
     /// the end of all output, it is never shown.
@@ -233,6 +305,21 @@ impl Escaper {
             }
         }
         text
+    }
+
+    /// How many bytes of `data` were lost if only the first `written` bytes of the escaped
+    /// form were written. `self` is from before `data`. A byte whose form was written only
+    /// partly is lost, and so is a carriage return directly before it.
+    fn count_lost(mut self, data: &[u8], written: usize) -> usize {
+        let mut len = 0;
+        for (i, &byte) in data.iter().enumerate() {
+            len += self.escape(&[byte]).len();
+            if len > written {
+                let returns = usize::from(i > 0 && data[i - 1] == b'\r');
+                return data.len() - i + returns;
+            }
+        }
+        0
     }
 }
 
@@ -277,12 +364,98 @@ mod tests {
         }
     }
 
+    /// The number is for the bytes of the guest, which are fewer than those for the terminal.
+    #[test]
+    fn a_terminal_that_fails_loses_what_the_guest_has_sent() {
+        let full = std::fs::File::options().write(true).open("/dev/full");
+        let (messages, _warnings) = io::pipe().map(|(r, w)| (w, r)).unwrap();
+        let messages = Output::new(messages, Format::Raw, Line::default(), None).unwrap();
+        let line = Line::default();
+        let output = Output::new(full.unwrap(), Format::Escaped, line, Some(messages)).unwrap();
+        output.push(b"\x1b[31m\xff\n");
+        assert_eq!(output.finish(TIMEOUT), 7);
+
+        // The form is "a^[M-^?^Mb\r\n".
+        let data = b"a\x1b\xff\rb\r\n";
+        for (written, lost) in [
+            (0, 7),
+            (1, 6),
+            (2, 6),
+            (3, 5),
+            (6, 5),
+            (7, 4),
+            (9, 4),
+            (10, 2),
+            (11, 2),
+            (12, 0),
+        ] {
+            let count = Escaper::default().count_lost(data, written);
+            assert_eq!(count, lost, "{written}");
+        }
+    }
+
+    #[test]
+    fn a_message_does_not_continue_a_line_of_the_guest() {
+        for (is_same, expected) in [
+            (true, "log\nin: \ntivisor: one\n x\ntivisor: two\n"),
+            (false, "log\nin: tivisor: one\n x\ntivisor: two\n"),
+        ] {
+            let (mut reader, writer) = io::pipe().unwrap();
+            let line = Line::default();
+            let guest_line = if is_same {
+                line.clone()
+            } else {
+                Line::default()
+            };
+            let other = writer.try_clone().unwrap();
+            let messages = Output::new(other, Format::Raw, line, None).unwrap();
+            let guest =
+                Output::new(writer, Format::Raw, guest_line, Some(messages.clone())).unwrap();
+            for (is_message, text) in [(false, "log\nin: "), (true, "one"), (false, " x\n")] {
+                if is_message {
+                    messages.message(text);
+                    messages.finish(TIMEOUT);
+                } else {
+                    guest.push(text.as_bytes());
+                    guest.finish(TIMEOUT);
+                }
+            }
+            messages.message("two");
+            messages.finish(TIMEOUT);
+            // Everything is in the pipe already. The threads keep it open, so it has no end.
+            let mut text = [0; 1000];
+            let len = reader.read(&mut text).unwrap();
+            assert_eq!(str::from_utf8(&text[..len]).unwrap(), expected);
+        }
+    }
+
+    /// The panic can be in the function that holds the lock. It must not wait forever.
+    #[test]
+    fn a_message_of_a_panic_does_not_wait_for_a_lock() {
+        let output = Output::new(io::stderr(), Format::Raw, Line::default(), None).unwrap();
+        let (sender, returned) = std::sync::mpsc::channel();
+        let state = output.0.lock();
+        let other = output.clone();
+        thread::spawn(move || {
+            other.message_of_panic("lost", SOON);
+            sender.send(())
+        });
+        returned.recv_timeout(TIMEOUT).unwrap();
+        assert!(state.waiting.is_empty());
+    }
+
     #[test]
     fn a_receiver_that_does_not_read_costs_only_output() {
         let (receiver, mut reader) = io::pipe().map(|(r, w)| (w, r)).unwrap();
         let (messages, mut warnings) = io::pipe().map(|(r, w)| (w, r)).unwrap();
-        let messages = Output::new(messages, Format::Raw, None).unwrap();
-        let mut output = Output::new(receiver, Format::Raw, Some(messages.clone())).unwrap();
+        let messages = Output::new(messages, Format::Raw, Line::default(), None).unwrap();
+        let mut output = Output::new(
+            receiver,
+            Format::Raw,
+            Line::default(),
+            Some(messages.clone()),
+        )
+        .unwrap();
         let data: Vec<u8> = (0..3 * LIMIT).map(|i| (i % 251) as u8).collect();
         for part in data.chunks(1000) {
             output.write_all(part).unwrap();
@@ -316,7 +489,7 @@ mod tests {
     fn a_receiver_that_is_gone_costs_only_output() {
         let (reader, receiver) = io::pipe().unwrap();
         drop(reader);
-        let output = Output::new(receiver, Format::Raw, None).unwrap();
+        let output = Output::new(receiver, Format::Raw, Line::default(), None).unwrap();
         output.push(b"one\n");
         assert_eq!(output.finish(TIMEOUT), 4);
         output.push(b"two\n");
@@ -329,7 +502,7 @@ mod tests {
         // SAFETY: the call has no memory operand.
         let result = unsafe { libc::fcntl(receiver.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
         assert_eq!(result, 0);
-        let mut output = Output::new(receiver, Format::Raw, None).unwrap();
+        let mut output = Output::new(receiver, Format::Raw, Line::default(), None).unwrap();
         let data = vec![7; LIMIT];
         output.write_all(&data).unwrap();
         assert!(output.finish(SOON) > 0, "the pipe has no room for all");

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::bus::Bus;
 use crate::control::ControlHandle;
 use crate::stop::{REPEAT, StopHandle};
-use crate::vcpu::{AbnormalExit, Stop, Vcpu};
+use crate::vcpu::{AbnormalExit, ExitReason, Stop, Vcpu};
 use crate::vm::VmError;
 
 /// What all vCPUs have to do.
@@ -49,7 +49,29 @@ struct State {
     control: Option<ControlHandle>,
 }
 
+/// Why vCPUs have failed until now, except for triple faults, which can be a reset. This is
+/// known before the threads have ended, and keeps nothing of the VM.
+#[derive(Debug, Default)]
+pub(crate) struct Failures(Mutex<Vec<String>>);
+
+impl Failures {
+    fn lock(&self) -> MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn add(&self, failure: String) {
+        self.lock().push(failure);
+    }
+
+    /// The text of all failures, or `None` if there is none.
+    pub(crate) fn text(&self) -> Option<String> {
+        let failures = self.lock();
+        (!failures.is_empty()).then(|| failures.join("\n"))
+    }
+}
+
 struct Shared {
+    failures: Arc<Failures>,
     state: Mutex<State>,
     /// Signalled when the goal changes or there is work.
     goal_changed: Condvar,
@@ -168,11 +190,19 @@ impl Shared {
 }
 
 /// Ends all vCPUs when one has ended, also when a device panicked.
-struct EndOthers(Arc<Shared>);
+struct EndOthers {
+    shared: Arc<Shared>,
+    /// The ID of the vCPU that this belongs to.
+    id: u32,
+}
 
 impl Drop for EndOthers {
     fn drop(&mut self) {
-        self.0.set_goal(Goal::End);
+        if thread::panicking() {
+            let failure = Failure::Panicked(self.id).to_string();
+            self.shared.failures.add(failure);
+        }
+        self.shared.set_goal(Goal::End);
     }
 }
 
@@ -330,6 +360,7 @@ impl VcpuThreads {
         control: ControlHandle,
     ) -> Result<Self, VmError> {
         let shared = Arc::new(Shared {
+            failures: Arc::default(),
             state: Mutex::new(State {
                 goal: Goal::Pause,
                 phases: vec![Phase::Paused; vcpus.len()],
@@ -358,8 +389,18 @@ impl VcpuThreads {
                     let end = ReportEnd { shared, index };
                     let bus = bus;
                     let control = control;
-                    let _others = EndOthers(Arc::clone(&end.shared));
-                    run_vcpu(vcpu, index, &end.shared, &*bus, &control)
+                    let _others = EndOthers {
+                        shared: Arc::clone(&end.shared),
+                        id: vcpu.id(),
+                    };
+                    let (vcpu, result) = run_vcpu(vcpu, index, &end.shared, &*bus, &control);
+                    if let Err(e) = &result
+                        && e.reason != ExitReason::TripleFault
+                    {
+                        // Before anybody can see that this vCPU ends.
+                        end.shared.failures.add(e.to_string());
+                    }
+                    (vcpu, result)
                 });
             match thread {
                 Ok(thread) => threads.threads.push(thread),
@@ -384,6 +425,10 @@ impl VcpuThreads {
     /// Lets another thread end all vCPUs. It keeps the VM alive.
     pub(crate) fn end_request(&self) -> EndRequest {
         EndRequest(Arc::clone(&self.shared))
+    }
+
+    pub(crate) fn failures(&self) -> Arc<Failures> {
+        Arc::clone(&self.shared.failures)
     }
 
     /// Lets all vCPUs run. Returns when all of them have left the pause.

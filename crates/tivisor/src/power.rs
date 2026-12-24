@@ -158,6 +158,8 @@ fn bytes(words: [u16; 3]) -> [u8; LEN] {
 
 struct State {
     registers: Registers,
+    /// The guest has asked for a sleep type that is not offered. The operator knows it.
+    sleep_reported: bool,
     sci: IrqLine,
 }
 
@@ -196,6 +198,7 @@ impl PowerManagement {
             state: Mutex::new(State {
                 registers: Registers::default(),
                 sci,
+                sleep_reported: false,
             }),
             timer: Arc::new(PmTimer::new()),
         }
@@ -253,10 +256,13 @@ impl Device for PowerManagement {
         let mut state = self.lock();
         let request = state.registers.write(offset as usize, data);
         state.update_sci();
-        Some(match request? {
-            Request::PowerOff => ConfigChange::PowerOff,
-            Request::Unsupported(sleep_type) => ConfigChange::IgnoredSleep(sleep_type),
-        })
+        match request? {
+            Request::PowerOff => Some(ConfigChange::PowerOff),
+            Request::Unsupported(sleep_type) => {
+                let reported = std::mem::replace(&mut state.sleep_reported, true);
+                (!reported).then_some(ConfigChange::IgnoredSleep(sleep_type))
+            }
+        }
     }
 }
 
@@ -455,6 +461,26 @@ mod tests {
         assert!(first <= second && second < u32::MAX, "{first} {second}");
     }
 
+    /// Each request needs the control thread, and the operator is told only once.
+    #[test]
+    fn a_sleep_type_that_is_not_offered_is_reported_once() {
+        const OTHER: u8 = 1;
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1))
+            .unwrap()
+            .build();
+        let (_bus, mut editor) = DeviceBus::new(map);
+        let power = PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
+        let write = |value: u16| Device::write(&*power, CONTROL as u64, &value.to_le_bytes());
+        let other = SLEEP_ENABLE | u16::from(OTHER) << 10;
+        assert_eq!(write(other), Some(ConfigChange::IgnoredSleep(OTHER)));
+        for value in [other, SLEEP_ENABLE | 2 << 10, other] {
+            assert_eq!(write(value), None);
+        }
+        assert_eq!(write(POWER_OFF), Some(ConfigChange::PowerOff));
+    }
+
     #[test]
     fn no_access_panics_or_creates_an_event() {
         for offset in 0..LEN + 2 {
@@ -524,6 +550,10 @@ mod tests {
                     "{state:x?}"
                 );
                 let access = random();
+                // What the operator knows is not a part of the state.
+                for power in [&saved, &restored] {
+                    power.lock().sleep_reported = false;
+                }
                 assert_eq!(
                     random_access(&restored, access),
                     random_access(&saved, access)

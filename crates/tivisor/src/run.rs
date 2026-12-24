@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, IsTerminal, Read};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,7 +21,8 @@ use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
 use tivisor::vm::{RamAllocation, VmError};
 
-use crate::output::{Format, Output};
+use crate::output::{Format, Line, Output};
+use crate::panics;
 use crate::signals::{self, EndSignals};
 
 /// Exit code when the VM could not start.
@@ -143,7 +145,9 @@ fn number(value: &OsString, name: &str) -> Result<u64, String> {
 /// API. The VMM will then receive open descriptors instead.
 fn read(name: &str, path: &Path, memory: u64) -> Result<Vec<u8>, String> {
     let limit = memory.min(LOW_RAM);
-    let failed = |e: io::Error| format!("cannot read {name} {}: {e}", path.display());
+    // The name can contain anything, so it is printed with quotes and without control
+    // characters.
+    let failed = |e: io::Error| format!("cannot read {name} {path:?}: {e}");
     let too_large = || {
         let advice = if memory < LOW_RAM {
             "check the file or increase --memory-mib"
@@ -151,8 +155,8 @@ fn read(name: &str, path: &Path, memory: u64) -> Result<Vec<u8>, String> {
             "check the file"
         };
         format!(
-            "{name} {} does not fit into the {} MiB of RAM that are possible for it; {advice}",
-            path.display(),
+            "{name} {path:?} does not fit into the {} MiB of RAM that are possible for it; \
+             {advice}",
             limit >> 20
         )
     };
@@ -169,7 +173,7 @@ fn read(name: &str, path: &Path, memory: u64) -> Result<Vec<u8>, String> {
         return Err(too_large());
     }
     if data.is_empty() {
-        return Err(format!("{name} {} is empty", path.display()));
+        return Err(format!("{name} {path:?} is empty"));
     }
     Ok(data)
 }
@@ -187,7 +191,7 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
         }
         MachineError::Vm(VmError::Topology(_)) => "change --cpus",
         MachineError::Vm(VmError::AllocateRam(e)) if e.raw_os_error() == Some(libc::EFBIG) => {
-            "the limit for the size of files (ulimit -f) has to be larger than the RAM"
+            "the limit for the size of files (ulimit -f) has to be at least as large as the RAM"
         }
         MachineError::Vm(VmError::AllocateRam(_)) => match allocation {
             RamAllocation::OnDemand => "decrease --memory-mib",
@@ -235,14 +239,22 @@ struct Interruption {
     machine: Option<MachineHandle>,
     /// The first signal.
     signal: Option<libc::c_int>,
-    /// The exit code, once the VM has ended.
+    /// The exit code, once it is known. The reason is then already among the messages.
     code: Option<u8>,
 }
 
 impl Interruption {
     /// Ends the VM. If there is none, or it ends already, the user does not want to wait
     /// any longer: returns the exit code with which the process has to end now.
-    fn signal(&mut self, signal: libc::c_int) -> Option<i32> {
+    fn signal(&mut self, signal: libc::c_int, messages: &Output) -> Option<i32> {
+        if self.code.is_none()
+            && let Some(machine) = &self.machine
+            && let Some(result) = machine.result()
+            && result != Ok(End::Requested)
+        {
+            // The threads of the VM may still end, which can take long.
+            self.code = Some(report_end(machine, result, None, messages));
+        }
         if let Some(code) = self.code {
             return Some(code.into());
         }
@@ -262,6 +274,45 @@ fn lock(interruption: &Mutex<Interruption>) -> MutexGuard<'_, Interruption> {
     interruption.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Tells the user how the VM has ended. Returns the exit code. `signal` is the one that asked
+/// for the end, if there was one.
+fn report_end(
+    machine: &MachineHandle,
+    result: Result<End, String>,
+    signal: Option<libc::c_int>,
+    messages: &Output,
+) -> u8 {
+    let (code, end) = match result {
+        Ok(End::PoweredOff) => (0, None),
+        Ok(End::Requested) => {
+            // Nothing else asks for this.
+            let signal = signal.unwrap_or(libc::SIGTERM);
+            let end = format!("{} ended the VM", signals::name(signal));
+            // Both are smaller than 128.
+            ((EXIT_SIGNAL + signal) as u8, Some(end))
+        }
+        Err(e) if !machine.has_started() => {
+            let end = format!("error: cannot start the VM: {e}");
+            (EXIT_NOT_STARTED, Some(end))
+        }
+        Err(e) => {
+            let end = format!("error: the VM cannot continue: {e}");
+            (EXIT_FAILED, Some(end))
+        }
+    };
+    let resets = machine.reset_statistics();
+    if resets.count > 0 {
+        messages.message(&format!("the VM was restarted {} times", resets.count));
+    }
+    if let Some(fault) = resets.last_triple_fault {
+        messages.message(&format!("the last triple fault: {fault}"));
+    }
+    if let Some(end) = end {
+        messages.message(&end);
+    }
+    code
+}
+
 /// Passes the signals to [`Interruption::signal`].
 fn handle_signals(signals: EndSignals, messages: Output) -> io::Result<Arc<Mutex<Interruption>>> {
     let interruption = Arc::<Mutex<Interruption>>::default();
@@ -272,9 +323,8 @@ fn handle_signals(signals: EndSignals, messages: Output) -> io::Result<Arc<Mutex
             loop {
                 let signal = signals.wait();
                 let mut shared = lock(&shared);
-                if let Some(code) = shared.signal(signal) {
-                    // The lock is held, so the VM cannot start any more. If the VM has
-                    // failed, the reason is already among the messages.
+                if let Some(code) = shared.signal(signal, &messages) {
+                    // The lock is held, so the VM cannot start any more.
                     messages.finish(SIGNAL_TIMEOUT);
                     process::exit(code);
                 }
@@ -311,8 +361,8 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
                 format!("warning: ignored a request of the guest for sleep type {sleep_type}")
             }
             Event::SignalNotSent { error } => format!(
-                "warning: the host refused to send the signal that stops a vCPU: {error}; it was \
-                 sent again"
+                "warning: the host refused to send the signal that stops a vCPU: {error}; this \
+                 is repeated while the vCPU does not stop, and can delay a restart or the end"
             ),
             Event::BarHidden(bar) => {
                 format!("warning: {bar} does not respond, because its address is not usable")
@@ -374,25 +424,42 @@ fn duplicate(stream: impl AsFd) -> io::Result<File> {
     Ok(stream.as_fd().try_clone_to_owned()?.into())
 }
 
+/// Whether both are the same terminal, pipe or file.
+fn is_same(one: &File, other: &File) -> bool {
+    let id = |file: &File| file.metadata().map(|m| (m.dev(), m.ino())).ok();
+    id(one).is_some_and(|one| Some(one) == id(other))
+}
+
 /// Runs a VM until it ends.
 ///
 /// This must be called before the process starts any thread.
 pub fn run(arguments: &Arguments) -> ExitCode {
     let signals = EndSignals::block();
     let start = || {
-        let messages = Output::new(duplicate(io::stderr())?, Format::Raw, None)?;
+        let (stdout, stderr) = (duplicate(io::stdout())?, duplicate(io::stderr())?);
+        // Otherwise each of them has lines of its own.
+        let line = Line::default();
+        let serial_line = if is_same(&stdout, &stderr) {
+            line.clone()
+        } else {
+            Line::default()
+        };
+        let messages = Output::new(stderr, Format::Raw, line, None)?;
+        panics::report_to(messages.clone());
         let format = if io::stdout().is_terminal() {
             Format::Escaped
         } else {
             Format::Raw
         };
-        let serial = Output::new(duplicate(io::stdout())?, format, Some(messages.clone()))?;
+        let serial = Output::new(stdout, format, serial_line, Some(messages.clone()))?;
         let interruption = handle_signals(signals, messages.clone())?;
         io::Result::Ok((messages, serial, interruption))
     };
     let (messages, serial, interruption) = match start() {
         Ok(parts) => parts,
         Err(e) => {
+            // The message can wait for a reader, and nobody waits for the signals.
+            signals.unblock();
             crate::print_error(&format!("error: cannot start the VM: {e}"));
             return ExitCode::from(EXIT_NOT_STARTED);
         }
@@ -400,55 +467,36 @@ pub fn run(arguments: &Arguments) -> ExitCode {
     let mut machine = match create(arguments, serial.clone(), messages.clone()) {
         Ok(machine) => machine,
         Err(e) => {
-            messages.message(&format!("error: cannot start the VM: {e}"));
+            {
+                // Together, so that a signal from now on does not change the result.
+                let mut interruption = lock(&interruption);
+                messages.message(&format!("error: cannot start the VM: {e}"));
+                interruption.code = Some(EXIT_NOT_STARTED);
+            }
             messages.finish(MESSAGE_TIMEOUT);
             return ExitCode::from(EXIT_NOT_STARTED);
         }
     };
     let handle = machine.handle();
     lock(&interruption).machine = Some(handle.clone());
-    let result = machine.run();
+    let result = machine.run().map_err(|e| {
+        if handle.has_started() {
+            e.to_string()
+        } else {
+            describe(&e, arguments.allocation)
+        }
+    });
     let (code, timeout) = {
         let mut interruption = lock(&interruption);
-        // The user has already asked for the end, and got another one.
-        let mut timeout = match interruption.signal {
-            Some(_) => Duration::ZERO,
-            None => OUTPUT_TIMEOUT,
-        };
-        let (code, end) = match result {
-            Ok(End::PoweredOff) => (0, None),
-            Ok(End::Requested) => {
-                timeout = OUTPUT_TIMEOUT;
-                // Nothing else asks for this.
-                let signal = interruption.signal.unwrap_or(libc::SIGTERM);
-                let end = format!("{} ended the VM", signals::name(signal));
-                // Both are smaller than 128.
-                ((EXIT_SIGNAL + signal) as u8, Some(end))
-            }
-            Err(e) if !handle.has_started() => {
-                let end = format!(
-                    "error: cannot start the VM: {}",
-                    describe(&e, arguments.allocation)
-                );
-                (EXIT_NOT_STARTED, Some(end))
-            }
-            Err(e) => {
-                let end = format!("error: the VM cannot continue: {e}");
-                (EXIT_FAILED, Some(end))
-            }
+        let signal = interruption.signal;
+        let timeout = match (&result, signal) {
+            (Ok(End::Requested), _) | (_, None) => OUTPUT_TIMEOUT,
+            // The user has already asked for the end, and got another one.
+            _ => Duration::ZERO,
         };
         // All of this is known before the wait for the output, during which the user can end
         // the process.
-        let resets = handle.reset_statistics();
-        if resets.count > 0 {
-            messages.message(&format!("the VM was restarted {} times", resets.count));
-        }
-        if let Some(fault) = resets.last_triple_fault {
-            messages.message(&format!("the last triple fault: {fault}"));
-        }
-        if let Some(end) = end {
-            messages.message(&end);
-        }
+        let code = report_end(&handle, result, signal, &messages);
         interruption.code = Some(code);
         (code, timeout)
     };

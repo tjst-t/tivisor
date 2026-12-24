@@ -258,8 +258,8 @@ pub enum Event {
         /// The number of the sleep type.
         sleep_type: u8,
     },
-    /// The host refused at least once to send the signal that stops a vCPU. It was sent again
-    /// (S-V4). This is sent once, when the vCPUs of a VM have ended.
+    /// The host refused at least once to send the signal that stops a vCPU. It is sent again
+    /// while the vCPU does not stop (S-V4). This is sent once, when the vCPUs of a VM have ended.
     SignalNotSent {
         /// What the host said.
         error: String,
@@ -564,6 +564,7 @@ impl Control {
     /// [`Limits::report_last_failures`].
     pub(crate) fn run_and_keep_limits(mut self) -> (ControlEnd, Limits, Vec<UnfinishedIo>) {
         let end = self.handle_requests();
+        self.ending.set_control(end);
         let io = std::mem::take(&mut self.io);
         let mut io: Vec<_> = io.into_iter().map(|io| io.unfinished).collect();
         // Also I/O that no vCPU waits for.

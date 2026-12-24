@@ -5,6 +5,7 @@ use std::ptr;
 
 /// SIGINT and SIGTERM, without those that the parent process told this one to ignore. A
 /// shell does that with SIGINT for commands in the background.
+#[derive(Clone, Copy)]
 pub struct EndSignals(libc::sigset_t);
 
 impl EndSignals {
@@ -31,6 +32,12 @@ impl EndSignals {
             set.assume_init()
         };
         Self(set)
+    }
+
+    /// Lets the signals end the process again, because nothing calls [`Self::wait`].
+    pub fn unblock(&self) {
+        // SAFETY: the first pointer is valid, and the second may be null.
+        unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &self.0, ptr::null_mut()) };
     }
 
     /// Waits for the next of the signals.

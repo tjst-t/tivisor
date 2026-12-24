@@ -38,7 +38,8 @@ pub enum ConfigChange {
     PowerOff,
     /// Change nothing, but tell the operator that the guest asked for a sleep type that is
     /// not offered (S-A5). A vCPU must not write messages itself, because it would stop
-    /// when nobody reads them.
+    /// when nobody reads them. A device asks for this only once, because the answer takes time
+    /// and the operator is told only once.
     IgnoredSleep(u8),
 }
 

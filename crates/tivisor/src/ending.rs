@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::control::ControlEnd;
 use crate::stop::REPEAT;
 
 /// How long the vCPUs may take to end.
@@ -30,6 +31,8 @@ struct State {
     request: Option<Request>,
     /// Asks the vCPUs again. `None` before they were asked.
     repeat: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// How the control thread has ended.
+    control: Option<ControlEnd>,
 }
 
 /// Whether the vCPUs have to end, and when to give up.
@@ -50,6 +53,7 @@ impl Ending {
             timeout: END_TIMEOUT,
             request: None,
             repeat: None,
+            control: None,
         }))
     }
 
@@ -79,6 +83,16 @@ impl Ending {
     pub(crate) fn begin_with(&self, repeat: impl Fn() + Send + Sync + 'static) {
         self.begin();
         self.lock().repeat.get_or_insert_with(|| Arc::new(repeat));
+    }
+
+    /// The control thread ends for this reason. It says so before any vCPU can notice.
+    pub(crate) fn set_control(&self, end: ControlEnd) {
+        self.lock().control = Some(end);
+    }
+
+    /// How the control thread has ended, if it has.
+    pub(crate) fn control(&self) -> Option<ControlEnd> {
+        self.lock().control
     }
 
     pub(crate) fn has_begun(&self) -> bool {

@@ -27,7 +27,7 @@ use crate::rtc::{Battery, Rtc};
 use crate::serial::{self, Serial};
 use crate::topology::Topology;
 use crate::vcpu::{ExitReason, Vcpu};
-use crate::vcpu_threads::{EndRequest, Failure, NotEnded, RepeatedEnd, VcpuThreads};
+use crate::vcpu_threads::{EndRequest, Failure, Failures, NotEnded, RepeatedEnd, VcpuThreads};
 use crate::vm::{RamAllocation, RamStatus, Vm, VmBuilder, VmError, VmWatch};
 
 /// How long the rest of a VM may take to disappear before the next one starts: I/O that is
@@ -283,10 +283,30 @@ enum Phase {
     Running {
         power: Arc<PowerManagement>,
         vcpus: EndRequest,
-        /// Also knows what the guest has asked for.
-        ending: Arc<Ending>,
     },
     Finished,
+}
+
+/// Knows why the VM ends before it has ended. This keeps nothing of the VM.
+struct Progress {
+    ending: Arc<Ending>,
+    failures: Arc<Failures>,
+}
+
+impl Progress {
+    /// The result of [`Machine::run`] if it is known. `None` if the VM runs, or if another one
+    /// can follow.
+    fn result(&self) -> Option<Result<End, String>> {
+        // Errors are more important than what the guest asked for (S-V6).
+        if let Some(failures) = self.failures.text() {
+            return Some(Err(failures));
+        }
+        match self.ending.control()? {
+            ControlEnd::PoweredOff => Some(Ok(End::PoweredOff)),
+            ControlEnd::BarNotRemoved => Some(Err(MachineError::BarNotRemoved.to_string())),
+            ControlEnd::ResetRequested | ControlEnd::Unused | ControlEnd::NotEnded => None,
+        }
+    }
 }
 
 struct State {
@@ -295,6 +315,10 @@ struct State {
     reset: bool,
     /// Whether a guest was ever started.
     started: bool,
+    /// Of the VM that runs or ends.
+    progress: Option<Progress>,
+    /// What [`Machine::run`] returns, or has returned last.
+    result: Option<Result<End, String>>,
     statistics: ResetStatistics,
     /// Of the newest VM.
     ram: RamStatus,
@@ -323,6 +347,8 @@ impl Shared {
                 end: false,
                 reset: false,
                 started: false,
+                progress: None,
+                result: None,
                 statistics: ResetStatistics::default(),
                 ram,
             }),
@@ -483,14 +509,19 @@ impl MachineHandle {
     /// has to press the button again after a reset.
     pub fn press_power_button(&self) -> Result<(), PowerButtonError> {
         let state = self.0.lock();
+        // Also if only the guest has asked for that.
+        let has_to_end = state
+            .progress
+            .as_ref()
+            .is_some_and(|p| p.ending.has_begun());
         match &state.phase {
             Phase::Created | Phase::Finished => Err(PowerButtonError::NotRunning),
             _ if state.end => Err(PowerButtonError::NotRunning),
-            Phase::Running { power, ending, .. } if !state.reset && !ending.has_begun() => {
+            Phase::Running { power, .. } if !state.reset && !has_to_end => {
                 power.press_power_button();
                 Ok(())
             }
-            // It has to end, but nobody knows yet for which reason.
+            // It ends, but another one can follow.
             Phase::Running { .. } | Phase::Ending => Err(PowerButtonError::Ending),
             Phase::Starting => Err(PowerButtonError::Starting),
         }
@@ -500,6 +531,21 @@ impl MachineHandle {
     /// VM could not start, for example because the host has no more threads.
     pub fn has_started(&self) -> bool {
         self.0.lock().started
+    }
+
+    /// How the machine ends, as soon as that is known. [`Machine::run`] can need much longer to
+    /// return, because it waits for the threads and frees the RAM. Whoever does not want to
+    /// wait can end the process with this result.
+    ///
+    /// An error is the text of the [`MachineError`]. Another vCPU can still add an error until
+    /// [`Machine::run`] has returned. Its last result stays here until the next call.
+    ///
+    /// `None` means that the machine does not end, or that this is not known yet: after
+    /// [`Self::end`], the guest can still turn its power off, for example.
+    pub fn result(&self) -> Option<Result<End, String>> {
+        let state = self.0.lock();
+        let progress = || state.progress.as_ref()?.result();
+        state.result.clone().or_else(progress)
     }
 
     /// The resets until now.
@@ -728,7 +774,17 @@ impl Machine {
     /// Only this machine waits. The disks of the VM must therefore not be given to another VM
     /// before [`Self::wait_until_unused`] has succeeded or this process has ended (D-37).
     pub fn run(&mut self) -> Result<End, MachineError> {
+        let _finish = Finish(Arc::clone(&self.shared));
+        self.shared.lock().result = None;
         let result = self.run_vms();
+        {
+            let mut state = self.shared.lock();
+            state.result = Some(match &result {
+                Ok(end) => Ok(*end),
+                Err(e) => Err(e.to_string()),
+            });
+            state.progress = None;
+        }
         let kept = match &mut self.stage {
             Stage::Empty(kept) => Some(kept),
             Stage::Leaving(last) => Some(&mut last.kept),
@@ -743,7 +799,6 @@ impl Machine {
 
     fn run_vms(&mut self) -> Result<End, MachineError> {
         let shared = Arc::clone(&self.shared);
-        let _finish = Finish(Arc::clone(&shared));
         // The guest can cause many resets. This delays them (D-28). Nothing of a VM exists
         // during the delay.
         let mut start = None;
@@ -788,6 +843,7 @@ impl Machine {
                 (_, fault) => reset_reason(end.control, fault.is_some(), state.reset),
             };
             state.phase = Phase::Starting;
+            state.progress = None;
             drop(state);
             if !self.wait_for_last_vm()? {
                 return Ok(End::Requested);
@@ -917,8 +973,11 @@ impl Machine {
             state.phase = Phase::Running {
                 power: Arc::clone(power),
                 vcpus: threads.end_request(),
-                ending: Arc::clone(&ending),
             };
+            state.progress = Some(Progress {
+                ending: Arc::clone(&ending),
+                failures: threads.failures(),
+            });
             state.started = true;
             // This VM is as new as the operator can ask for.
             state.reset = false;

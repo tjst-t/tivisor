@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use tivisor::host::{Host, HostError};
 
 mod output;
+mod panics;
 mod run;
 mod signals;
 

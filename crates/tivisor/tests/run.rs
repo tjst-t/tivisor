@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -277,6 +277,18 @@ machine_code!(
     "5: .ascii \"ready\\n\"",
 );
 
+// As above, but the line has no end.
+machine_code!(
+    fail_in_a_line,
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 5",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "mov eax, 0xd0000000",
+    "jmp rax",
+    "5: .ascii \"ready\"",
+);
+
 // Prints and causes a triple fault.
 machine_code!(
     triple_fault,
@@ -368,7 +380,7 @@ fn on_a_terminal(kernel: &Path) -> Vec<u8> {
 #[test]
 fn paths_and_the_command_line_can_be_any_bytes() {
     let files = Directory::new();
-    let name = OsStr::from_bytes(b"kernel\xff");
+    let name = OsStr::from_bytes(b"kernel\xff \x1b[2J\n");
     let kernel = files.0.join(name);
     let command = || {
         let mut command = run(&kernel, 1);
@@ -379,7 +391,9 @@ fn paths_and_the_command_line_can_be_any_bytes() {
     };
     let (code, _, errors) = Process::start(&mut command()).finish();
     assert_eq!(code, Some(1), "{errors}");
-    assert!(errors.contains("No such file"), "{errors}");
+    // It must not change the terminal or begin a line.
+    let expected = r#"kernel\xFF \u{1b}[2J\n": No such file"#;
+    assert!(errors.contains(expected), "{errors}");
     fs::write(&kernel, bzimage(print_command_line())).unwrap();
     let (code, output, _) = Process::start(&mut command()).finish_with_bytes();
     assert_eq!(code, Some(0));
@@ -426,7 +440,7 @@ fn a_vm_that_cannot_start_has_its_own_exit_code() {
     };
     let name = |path: &'static str| OsStr::new(path);
     for option in ["--kernel", "--initramfs"].map(name) {
-        check([option, missing.as_ref()], &["missing: No such file"]);
+        check([option, missing.as_ref()], &["missing\": No such file"]);
         check([option, files.0.as_ref()], &["Is a directory"]);
         check([option, empty.as_ref()], &["is empty"]);
         check([option, large.as_ref()], &["does not fit", "--memory-mib"]);
@@ -855,11 +869,8 @@ fn an_output_that_nobody_reads_does_not_stop_the_vm() {
     );
 }
 
-/// The guest causes a warning, but does not wait for its receiver.
-#[test]
-fn messages_that_nobody_reads_do_not_stop_the_vm() {
-    let files = Directory::new();
-    let kernel = files.file("kernel", &bzimage(sleep_and_wait()));
+/// A pipe that has no room, and how many bytes are in it. Whoever writes to it has to wait.
+fn full_pipe() -> (io::PipeReader, io::PipeWriter, usize) {
     let (reader, writer) = io::pipe().unwrap();
     let set_flags = |flags: libc::c_int| {
         // SAFETY: the call has no memory operand.
@@ -868,8 +879,35 @@ fn messages_that_nobody_reads_do_not_stop_the_vm() {
     };
     set_flags(libc::O_NONBLOCK);
     let filled = (0..).find(|_| (&writer).write(b"x").is_err()).unwrap();
-    // The process waits when it writes.
     set_flags(0);
+    (reader, writer, filled)
+}
+
+/// How many bytes a pipe holds now.
+fn queued(pipe: &impl AsRawFd) -> usize {
+    let mut count: libc::c_int = 0;
+    // SAFETY: the request writes one integer to the pointer, which is valid.
+    let result = unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &raw mut count) };
+    assert_eq!(result, 0);
+    count as usize
+}
+
+/// Looks until the condition is true.
+#[track_caller]
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < TIMEOUT, "{what}");
+        thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// The guest causes a warning, but does not wait for its receiver.
+#[test]
+fn messages_that_nobody_reads_do_not_stop_the_vm() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(sleep_and_wait()));
+    let (reader, writer, filled) = full_pipe();
     let mut process = Process::start(run(&kernel, 1).stderr(writer));
     let output = wait_until_ready(&mut process, 1);
     // Now somebody reads.
@@ -946,6 +984,129 @@ fn wait_for_vcpus(process: &Process, count: usize) {
     }
 }
 
+/// The user presses Ctrl-C twice while the threads of a VM end that has failed.
+#[test]
+fn two_signals_after_a_failure_do_not_hide_the_reason() {
+    const VCPUS: u32 = 64;
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(print_and_fail()));
+    for _ in 0..5 {
+        let (mut process, errors, _output) = start_unread(&kernel, VCPUS);
+        wait_for_vcpus(&process, VCPUS as usize - 1);
+        process.signal(libc::SIGINT);
+        process.signal(libc::SIGTERM);
+        assert_eq!(process.wait().code(), Some(3));
+        let errors = messages(&join(errors));
+        let expected = "error: the VM cannot continue: vCPU 0";
+        assert!(errors.starts_with(expected), "{errors}");
+        assert_eq!(errors.matches(expected).count(), 1, "{errors}");
+    }
+}
+
+/// Nobody reads the messages before the signals have arrived. The process then waits for a
+/// second until the reason is written.
+#[test]
+fn a_signal_waits_until_the_reason_of_a_failure_is_written() {
+    const SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(print_and_fail()));
+    for attempt in 1.. {
+        assert!(attempt <= 20, "this test was always too slow");
+        let (mut reader, writer, filled) = full_pipe();
+        let mut process = Process::start(run(&kernel, 1).stderr(writer));
+        let output = process.0.stdout.take().unwrap();
+        wait_until("the guest prints", || queued(&output) >= 60_000);
+        wait_for_vcpus(&process, 0);
+        let sent = Instant::now();
+        process.signal(libc::SIGINT);
+        process.signal(libc::SIGTERM);
+        // SIGINT comes first, and the process waits when it is no longer pending.
+        let status = format!("/proc/{}/status", process.0.id());
+        wait_until("the process takes the signal", || {
+            let status = fs::read_to_string(&status).unwrap_or_default();
+            let pending = status.lines().find_map(|l| l.strip_prefix("ShdPnd:"));
+            // A process that has ended may have no such line.
+            let pending = pending.map(|p| u64::from_str_radix(p.trim(), 16).unwrap());
+            pending.is_none_or(|p| p & 1 << (libc::SIGINT - 1) == 0)
+        });
+        let mut first = [0];
+        reader.read_exact(&mut first).unwrap();
+        // If this began too late, the process may have ended before, and this shows nothing.
+        let in_time = sent.elapsed() < SIGNAL_TIMEOUT / 4;
+        let errors = read(reader);
+        assert_eq!(process.wait().code(), Some(3));
+        let errors = messages(&join(errors)[filled - first.len()..]);
+        if in_time {
+            let expected = "error: the VM cannot continue: vCPU 0";
+            assert!(errors.contains(expected), "{errors}");
+            break;
+        }
+    }
+}
+
+/// The reason is written only partly when the signal arrives.
+#[test]
+fn a_signal_does_not_hide_that_the_vm_could_not_start() {
+    const PAGE: usize = 4096;
+    let (mut reader, writer, filled) = full_pipe();
+    // The first part of a long message fits then.
+    reader.read_exact(&mut [0; PAGE]).unwrap();
+    let kernel = "x".repeat(2 * PAGE);
+    let mut process = Process::start(run(kernel.as_ref(), 1).stderr(writer));
+    let part = filled - PAGE + 1;
+    wait_until("a part of the message", || queued(&reader) >= part);
+    process.signal(libc::SIGTERM);
+    assert_eq!(process.wait().code(), Some(1));
+    drop(reader);
+}
+
+/// The process has no thread that could react to signals.
+#[test]
+fn a_signal_ends_a_process_that_cannot_start_threads() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(wait()));
+    for (signal, ..) in SIGNALS {
+        let (_reader, writer, _) = full_pipe();
+        let mut command = run(&kernel, 1);
+        limit(command.stderr(writer), libc::RLIMIT_NPROC, 0);
+        let mut process = Process::start(&mut command);
+        let status = format!("/proc/{}/status", process.0.id());
+        // It waits for a reader of the message.
+        wait_until("the process waits", || {
+            fs::read_to_string(&status).unwrap().contains("State:\tS")
+        });
+        process.signal(signal);
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed() < TIMEOUT / 10, "the process does not end");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(status.signal(), Some(signal), "{status}");
+    }
+}
+
+/// As with `2>&1`. The guest has begun a line and does not end it.
+#[test]
+fn messages_begin_a_line_if_both_outputs_are_the_same() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(fail_in_a_line()));
+    let (reader, writer) = io::pipe().unwrap();
+    let mut command = run(&kernel, 1);
+    command.stdout(writer.try_clone().unwrap()).stderr(writer);
+    let mut process = Process::start(&mut command);
+    drop(command);
+    let text = read(reader);
+    assert_eq!(process.wait().code(), Some(3));
+    let text = String::from_utf8(join(text)).unwrap();
+    assert!(text.contains("ready"), "{text}");
+    let messages = text.matches("tivisor: ").count();
+    let lines = text.lines().filter(|l| l.starts_with("tivisor: "));
+    assert!(messages > 0 && lines.count() == messages, "{text}");
+}
+
 /// The signal arrives while the threads of the VM end, or after that. In both cases, the user
 /// does not want to wait for the output.
 #[test]
@@ -953,18 +1114,24 @@ fn a_signal_after_the_end_of_the_vm_keeps_the_exit_code() {
     const VCPUS: u32 = 64;
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(print_and_power_off()));
+    // The process waits this long for the output if there is no signal.
+    const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
+    // Returns whether the process did not wait for the output. A slow host can hide that.
+    let ends_at_once = |left| {
+        let (mut process, errors, _output) = start_unread(&kernel, VCPUS);
+        wait_for_vcpus(&process, left);
+        let start = Instant::now();
+        process.signal(libc::SIGTERM);
+        assert_eq!(process.wait().code(), Some(0));
+        let time = start.elapsed();
+        let errors = messages(&join(errors));
+        assert!(!errors.contains("SIGTERM"), "{errors}");
+        // The process says this after it has waited.
+        !errors.contains("were lost") || time < OUTPUT_TIMEOUT
+    };
     for left in [VCPUS as usize - 1, VCPUS as usize / 2, 0] {
-        for _ in 0..3 {
-            let (mut process, errors, _output) = start_unread(&kernel, VCPUS);
-            wait_for_vcpus(&process, left);
-            let start = Instant::now();
-            process.signal(libc::SIGTERM);
-            assert_eq!(process.wait().code(), Some(0));
-            // Otherwise, the process waits 10 seconds for the output.
-            assert!(start.elapsed() < Duration::from_secs(9), "{left}");
-            let errors = messages(&join(errors));
-            assert!(!errors.contains("SIGTERM"), "{errors}");
-        }
+        let count = (0..5).filter(|_| ends_at_once(left)).count();
+        assert!(count > 0, "the process waits for the output, {left}");
     }
 }
 

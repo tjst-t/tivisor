@@ -154,6 +154,10 @@ enum Next {
     MoveDevices,
     /// The device asks for this change.
     Ask(ConfigChange),
+    /// The guest causes a triple fault.
+    TripleFault,
+    /// The device has a defect.
+    Panic,
 }
 
 /// Blocks each vCPU that reads it until there is a value, or until the test has ended.
@@ -244,19 +248,24 @@ impl Blocked {
             0xec, // in al, dx
             0xeb, 0xfe, // jmp to itself
         ];
-        // In real mode. Turns MMCONFIG off if the value is not 0.
+        // In real mode. The value 0 does nothing, 2 causes a triple fault, and others turn
+        // MMCONFIG off.
         const OTHERS: &[u8] = &[
             0xba, 0x11, 0x03, // mov dx, 0x311
             0xec, // in al, dx
             0x84, 0xc0, // test al, al
             0x74, 0xfb, // je to the read
+            0x3c, 0x02, // cmp al, 2
+            0x75, 0x07, // jne to the line after the next two
+            0x2e, 0x0f, 0x01, 0x1e, 0x00, 0x01, // lidt cs:[0x100]
+            0xcc, // int3
             0xba, 0xf8, 0x0c, // mov dx, 0xcf8
             0x66, 0xb8, 0x60, 0x00, 0x00, 0x80, // mov eax, 0x80000060
             0x66, 0xef, // out dx, eax
             0xba, 0xfc, 0x0c, // mov dx, 0xcfc
             0x66, 0x31, 0xc0, // xor eax, eax
             0x66, 0xef, // out dx, eax
-            0xeb, 0xe3, // jmp to the start
+            0xeb, 0xd8, // jmp to the start
         ];
         const START: u64 = 0x9000;
         const ENTRY: usize = 3 * 512 + 0x200;
@@ -275,11 +284,18 @@ impl Blocked {
                 data.fill(1);
                 None
             }
+            Next::TripleFault => {
+                data.fill(2);
+                None
+            }
             Next::Ask(change) => Some(change),
+            Next::Panic => panic!("a part of the test"),
         });
         let (sender, updates) = channel();
         config.add_devices = Box::new(move |vm, root, editor| {
             vm.ram().write(START, OTHERS).ok_or("no RAM")?;
+            // A table without entries.
+            vm.ram().write(START + 0x100, &[0; 6]).ok_or("no RAM")?;
             editor.add_ports(BLOCK, 1, Arc::clone(&block) as _)?;
             editor.add_ports(NEXT, 1, Arc::clone(&others) as _)?;
             root.add(5, Arc::new(Watched(Mutex::new(sender.clone()))))?;
@@ -315,8 +331,11 @@ impl Blocked {
 
     /// One vCPU asks for this. Then the device blocks nobody but vCPU 0 any more.
     fn ask(&mut self, change: ConfigChange) {
-        let next = self.next.take().unwrap();
-        next.send(Next::Ask(change)).unwrap();
+        self.last(Next::Ask(change));
+    }
+
+    fn last(&mut self, what: Next) {
+        self.next.take().unwrap().send(what).unwrap();
     }
 
     /// Only the vCPU that the device blocks could not end.
@@ -395,5 +414,83 @@ fn the_power_button_knows_what_the_guest_has_asked_for() {
             assert_eq!(result.unwrap(), End::PoweredOff);
         }
         assert_eq!(vm.handle.press_power_button(), not_running);
+    }
+}
+
+/// Whoever does not want to wait for the threads needs the result before.
+#[test]
+fn the_result_is_known_before_the_threads_have_ended() {
+    for what in [Next::Ask(ConfigChange::PowerOff), Next::Panic] {
+        let is_panic = matches!(what, Next::Panic);
+        let mut vm = Blocked::new(TIMEOUT * 10);
+        assert_eq!(vm.handle.result(), None);
+        vm.last(what);
+        let start = Instant::now();
+        let early = loop {
+            if let Some(result) = vm.handle.result() {
+                break result;
+            }
+            assert!(start.elapsed() < TIMEOUT);
+            thread::yield_now();
+        };
+        assert!(vm.result.try_recv().is_err());
+        vm.unblock.send(()).unwrap();
+        let result = vm.result.recv_timeout(TIMEOUT).unwrap();
+        let result = result.map_err(|e| e.to_string());
+        assert_eq!(early, result);
+        assert_eq!(vm.handle.result(), Some(result.clone()));
+        if is_panic {
+            let error = result.unwrap_err();
+            assert!(error.contains("panicked"), "{error}");
+        } else {
+            assert_eq!(result, Ok(End::PoweredOff));
+        }
+    }
+}
+
+/// After these, another VM can follow, or the guest can still turn its power off.
+#[test]
+fn a_result_that_can_change_is_not_known() {
+    for what in [Next::Ask(ConfigChange::Reset), Next::TripleFault] {
+        let mut vm = Blocked::new(TIMEOUT * 10);
+        vm.last(what);
+        let start = Instant::now();
+        while vm.handle.press_power_button() != Err(PowerButtonError::Ending) {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::yield_now();
+        }
+        assert_eq!(vm.handle.result(), None);
+        assert!(vm.handle.end());
+        assert_eq!(vm.handle.result(), None);
+        vm.unblock.send(()).unwrap();
+        let result = vm.result.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(result.unwrap(), End::Requested);
+        assert_eq!(vm.handle.result(), Some(Ok(End::Requested)));
+    }
+}
+
+#[test]
+fn a_failure_is_more_important_than_the_end_of_the_control_thread() {
+    let progress = |control| {
+        let ending = Arc::new(Ending::new());
+        ending.set_control(control);
+        Progress {
+            ending,
+            failures: Arc::default(),
+        }
+    };
+    let removed = MachineError::BarNotRemoved.to_string();
+    for (control, result) in [
+        (ControlEnd::PoweredOff, Some(Ok(End::PoweredOff))),
+        (ControlEnd::BarNotRemoved, Some(Err(removed))),
+        (ControlEnd::ResetRequested, None),
+        (ControlEnd::Unused, None),
+        (ControlEnd::NotEnded, None),
+    ] {
+        let progress = progress(control);
+        assert_eq!(progress.result(), result);
+        progress.failures.add("a".into());
+        progress.failures.add("b".into());
+        assert_eq!(progress.result(), Some(Err("a\nb".into())));
     }
 }
