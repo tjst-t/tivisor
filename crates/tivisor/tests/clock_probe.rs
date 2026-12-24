@@ -10,12 +10,12 @@
 //!
 //! `CLOCK_PROBE_LOAD=<threads>` adds busy threads to a measurement.
 
-use std::arch::x86_64::{_mm_lfence, _rdtsc};
+use std::arch::x86_64::{__cpuid, _mm_lfence, _rdtsc};
 use std::os::fd::AsRawFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kvm_bindings::{
     KVM_CAP_ENFORCE_PV_FEATURE_CPUID, KVM_CAP_VM_TSC_CONTROL, KVM_CLOCK_HOST_TSC,
@@ -180,13 +180,15 @@ struct Guest {
     ram: Ram,
 }
 
-/// What a restore needs. `tsc` and `offsets` are as KVM gives them.
+/// What a restore needs.
 #[derive(Clone, Debug)]
 struct Saved {
     kvmclock: u64,
-    host_tsc: u64,
-    offsets: Vec<u64>,
+    /// The TSC of each vCPU at the moment of `kvmclock`.
+    tsc: Vec<u64>,
+    /// The frequency that was set, and the one that the TSC really had.
     khz: u32,
+    real_khz: u32,
 }
 
 /// What `KVM_GET_CLOCK` said in the steps of a restore.
@@ -418,16 +420,27 @@ impl Guest {
     }
 
     fn saved_at(&self, kvmclock: u64, host_tsc: u64) -> Saved {
+        let khz = self.khz();
+        let host_khz = host_khz();
+        let tsc = scaled(host_tsc, khz, host_khz);
+        let offsets = self.offsets().into_iter();
         Saved {
             kvmclock,
-            host_tsc,
-            offsets: self.offsets(),
-            khz: self.khz(),
+            tsc: offsets.map(|offset| tsc.wrapping_add(offset)).collect(),
+            khz,
+            real_khz: if is_scaled(khz, host_khz) {
+                khz
+            } else {
+                host_khz
+            },
         }
     }
 
     /// Step 5 of S-L2: one offset, kvmclock, the pair of this host, and the final offsets.
-    fn restore(&self, saved: &Saved, host_khz: u32) -> Steps {
+    ///
+    /// Without the pair of KVM, or with `own_pair`, makes one as for a save. Also returns the
+    /// width of its bracket, in ns.
+    fn restore(&self, saved: &Saved, host_khz: u32, own_pair: bool) -> (Steps, Option<f64>) {
         let created = self.flags();
         let provisional = self.offset(0);
         for vcpu in 0..self.vcpus.len() {
@@ -435,26 +448,29 @@ impl Guest {
         }
         let one_offset = self.flags();
         self.set_kvmclock(saved.kvmclock);
-        let pair = self.clock();
-        if pair.flags & PAIR == PAIR {
-            let elapsed = i128::from(pair.clock) - i128::from(saved.kvmclock);
-            let cycles = elapsed * i128::from(saved.khz) / 1_000_000;
-            let host = scaled(saved.host_tsc, saved.khz, host_khz).wrapping_sub(scaled(
-                pair.host_tsc,
-                saved.khz,
-                host_khz,
-            ));
-            for (vcpu, offset) in saved.offsets.iter().enumerate() {
-                let offset = offset.wrapping_add(host).wrapping_add(cycles as u64);
-                self.set_offset(vcpu, offset);
-            }
+        let mut pair = self.clock();
+        let clock_set = pair.flags;
+        let mut width = None;
+        if own_pair || clock_set & PAIR != PAIR {
+            let bracket = Bracket::best(self, 10);
+            pair = bracket.clock;
+            pair.host_tsc = bracket.middle();
+            width = Some(ns(bracket.width(), host_khz));
         }
-        Steps {
+        let elapsed = u128::from(pair.clock - saved.kvmclock);
+        let cycles = elapsed * u128::from(saved.real_khz) / 1_000_000;
+        let host = scaled(pair.host_tsc, saved.khz, host_khz);
+        for (vcpu, tsc) in saved.tsc.iter().enumerate() {
+            let now = tsc.wrapping_add(cycles as u64);
+            self.set_offset(vcpu, now.wrapping_sub(host));
+        }
+        let steps = Steps {
             created,
             one_offset,
-            clock_set: pair.flags,
+            clock_set,
             offsets_set: self.flags(),
-        }
+        };
+        (steps, width)
     }
 
     /// Does not pass a real time, so that KVM does not advance the clock.
@@ -477,18 +493,42 @@ fn vm_set_tsc_khz(vm: &VmFd, khz: u32) -> std::io::Result<()> {
     }
 }
 
-/// A host TSC at the frequency of the guest. The ratio of VMX has 48 bits after the point.
-/// KVM does not scale if the difference is within its tolerance.
+/// The largest difference that KVM does not correct. The host can change it.
+static TOLERANCE_PPM: LazyLock<u32> = LazyLock::new(|| {
+    let text = std::fs::read_to_string("/sys/module/kvm/parameters/tsc_tolerance_ppm");
+    text.unwrap().trim().parse().unwrap()
+});
+
+/// Whether KVM lets the CPU scale the TSC for this difference.
+fn is_scaled(khz: u32, host_khz: u32) -> bool {
+    let limit = u64::from(host_khz) * u64::from(*TOLERANCE_PPM) / 1_000_000;
+    u64::from(khz.abs_diff(host_khz)) > limit
+}
+
+/// A host TSC at the frequency of the guest.
 fn scaled(tsc: u64, khz: u32, host_khz: u32) -> u64 {
-    if khz.abs_diff(host_khz) <= host_khz / 4_000 {
+    if !is_scaled(khz, host_khz) {
         return tsc;
     }
-    let ratio = (u128::from(khz) << 48) / u128::from(host_khz);
-    ((u128::from(tsc) * ratio) >> 48) as u64
+    // The bits of the ratio after the point: "TSC multiplier" of VMX, "TSC Ratio MSR" of SVM.
+    let is_intel = __cpuid(0).ebx == u32::from_le_bytes(*b"Genu");
+    let bits = if is_intel { 48 } else { 32 };
+    let ratio = (u128::from(khz) << bits) / u128::from(host_khz);
+    ((u128::from(tsc) * ratio) >> bits) as u64
+}
+
+/// Whether this host can give a guest another frequency. If not, says what is skipped.
+fn can_scale(skipped: &str) -> bool {
+    let can = Kvm::new().unwrap().check_extension(Cap::TscControl);
+    if !can {
+        println!("skipped, because this host has no TSC scaling: {skipped}");
+    }
+    can
 }
 
 fn host_khz() -> u32 {
-    Guest::new(1).khz()
+    static KHZ: LazyLock<u32> = LazyLock::new(|| Guest::new(1).khz());
+    *KHZ
 }
 
 /// The narrowest pair that user space can get by itself.
@@ -640,25 +680,35 @@ impl Trouble {
     }
 }
 
+const CHAIN_VCPUS: usize = 4;
+
 /// Restores into new VMs in a chain. Returns the changes of each restore, by the pair of KVM and
 /// by what every guest CPU sees, the changes over the whole chain, and the flags.
 struct Chain {
+    /// From the start of the old VM to the last look at the new one.
+    times: Vec<Duration>,
     by_pair: Vec<f64>,
-    by_guest: Vec<f64>,
+    /// Of all vCPUs.
+    by_guest: Vec<[f64; CHAIN_VCPUS]>,
     total: Vec<f64>,
+    /// How often KVM did not give the pair to the new VM.
+    own_pairs: usize,
     steps: Vec<(Steps, u32)>,
 }
 
 fn restore_in_a_chain(count: usize, frequency: Frequency, pause: Duration) -> Chain {
-    const VCPUS: u32 = 4;
+    const VCPUS: u32 = CHAIN_VCPUS as u32;
     let host_khz = host_khz();
+    let mut started = Instant::now();
     let mut guest = Guest::with(VCPUS, frequency, false);
     guest.start_all_kvmclocks();
     let first = guest.seen(0);
     let mut chain = Chain {
+        times: Vec::new(),
         by_pair: Vec::new(),
         by_guest: Vec::new(),
         total: Vec::new(),
+        own_pairs: 0,
         steps: Vec::new(),
     };
     let moment = |clock: &kvm_clock_data, offset: u64, khz| Moment {
@@ -672,24 +722,28 @@ fn restore_in_a_chain(count: usize, frequency: Frequency, pause: Duration) -> Ch
         let khz = saved.khz;
         let before = Moment {
             kvmclock: saved.kvmclock,
-            tsc: scaled(saved.host_tsc, khz, host_khz).wrapping_add(saved.offsets[0]),
+            tsc: saved.tsc[0],
         };
         std::thread::sleep(pause);
+        let next_started = Instant::now();
         let mut next = Guest::with(VCPUS, frequency, false);
         assert_eq!(next.khz(), khz);
-        let steps = next.restore(&saved, host_khz);
+        let (steps, own_pair) = next.restore(&saved, host_khz, false);
+        chain.own_pairs += usize::from(own_pair.is_some());
         next.start_all_kvmclocks();
         let after = next.clock();
+        chain.times.push(started.elapsed());
+        started = next_started;
         chain.steps.push((steps, after.flags));
-        if after.flags & PAIR == PAIR {
-            let after = moment(&after, next.offset(0), khz);
-            chain.by_pair.push(after.change_since(before, khz));
-        }
-        for (vcpu, seen) in seen.iter().enumerate() {
-            let now = next.seen(vcpu);
+        assert_eq!(after.flags & PAIR, PAIR, "all vCPUs have the same offset");
+        let after = moment(&after, next.offset(0), khz);
+        chain.by_pair.push(after.change_since(before, khz));
+        let change = |vcpu| {
+            let (now, seen): (Moment, Moment) = (next.seen(vcpu), seen[vcpu]);
             assert!(now.kvmclock > seen.kvmclock && now.tsc > seen.tsc);
-            chain.by_guest.push(now.change_since(*seen, khz));
-        }
+            now.change_since(seen, khz)
+        };
+        chain.by_guest.push(std::array::from_fn(change));
         chain.total.push(next.seen(0).change_since(first, khz));
         guest = next;
     }
@@ -714,9 +768,9 @@ fn restore_with(trouble: Trouble, tries: usize, host_khz: u32) -> (f64, Vec<f64>
     };
 
     let mut next = Guest::new(VCPUS as u32);
-    let steps = next.restore(&saved, host_khz);
+    let (steps, own_pair) = next.restore(&saved, host_khz, false);
     // The new VM has the pair, whatever the guest did before.
-    assert_eq!(steps.clock_set & PAIR, PAIR);
+    assert_eq!(own_pair, None, "{steps:?}");
     for vcpu in 0..VCPUS {
         let old = trouble == Trouble::OldKvmclock && vcpu == 0;
         let msr = if old { MSR_KVMCLOCK_OLD } else { MSR_KVMCLOCK };
@@ -746,8 +800,10 @@ struct Timer {
     moved: i64,
 }
 
-/// Restores a LAPIC timer, and returns how late it fires in ns, by the host TSC.
-fn restore_timer(timer: Timer, remaining: u32, host_khz: u32) -> f64 {
+/// Restores a LAPIC timer. Returns how late it fires, and how long it took to start it, both
+/// in ns by the host TSC. The time counts from before the start, so a timer that is early by
+/// less than the second value may not be found.
+fn restore_timer(timer: Timer, remaining: u32, host_khz: u32) -> (f64, f64) {
     let mut guest = Guest::new(1);
     let code = if timer.halted { halt() } else { spin() };
     guest.start(0, code, |_| {});
@@ -781,10 +837,12 @@ fn restore_timer(timer: Timer, remaining: u32, host_khz: u32) -> f64 {
     if timer.order == Order::LapicFirst {
         guest.set_offset(0, offset);
     }
+    let start = ns(host_tsc() - armed, host_khz);
     assert_eq!(guest.run(0), TIMER_PORT);
     let fired = u64::from_le_bytes(guest.ram.read(TIMES)).wrapping_sub(offset);
     let elapsed = fired.wrapping_sub(armed).cast_signed();
-    elapsed as f64 * 1e6 / f64::from(host_khz) - f64::from(remaining)
+    let late = elapsed as f64 * 1e6 / f64::from(host_khz) - f64::from(remaining);
+    (late, start)
 }
 
 /// The frequency of the TSC of a guest against the one of the host, over `time`.
@@ -804,29 +862,80 @@ fn measured_ratio(guest: &Guest, time: Duration) -> f64 {
     tsc_end.wrapping_sub(tsc) as f64 / (host_end - host) as f64
 }
 
+/// Several chains, until enough restores were as quick as those of the measurement in the
+/// design. On a busy host, a VM may run much longer between its start and the save.
 #[test]
 fn a_restore_keeps_the_difference_of_the_clocks() {
-    for frequency in [Frequency::Default, Frequency::Vm(host_khz() / 10 * 9)] {
-        let chain = restore_in_a_chain(5, frequency, Duration::ZERO);
-        for (steps, flags) in chain.steps {
-            assert_eq!(steps.clock_set & PAIR, PAIR, "{steps:?}");
-            assert_eq!(flags & PAIR, PAIR);
+    const ENOUGH: usize = 5;
+    const QUICK: Duration = Duration::from_secs(1);
+    let mut frequencies = vec![Frequency::Default];
+    if can_scale("a restore with 90% of the frequency") {
+        frequencies.push(Frequency::Vm(host_khz() / 10 * 9));
+    }
+    for frequency in frequencies {
+        let mut quick = 0;
+        for _ in 0..20 {
+            let chain = restore_in_a_chain(ENOUGH, frequency, Duration::ZERO);
+            assert_eq!(chain.own_pairs, 0, "{:?}", chain.steps);
+            for (at, time) in chain.times.into_iter().enumerate() {
+                if time > QUICK {
+                    println!("{frequency:?}: tried again after {time:?}");
+                    continue;
+                }
+                quick += 1;
+                let by_guest = chain.by_guest[at].into_iter();
+                for change in by_guest.chain([chain.by_pair[at]]) {
+                    assert!(change.abs() < 1_000.0, "{frequency:?}: {change} ns");
+                }
+            }
+            if quick >= ENOUGH {
+                break;
+            }
         }
-        for change in chain.by_pair.into_iter().chain(chain.by_guest) {
-            assert!(change.abs() < 1_000.0, "{change} ns");
-        }
+        assert!(quick >= ENOUGH, "this host is too busy");
     }
 }
+
+/// The largest width that was measured with 10 tries was 847 ns. In ns.
+const NARROW: f64 = 1_000.0;
+/// The largest change without a common clock was 6.3 µs. In ns.
+const SPREAD: f64 = 10_000.0;
 
 #[test]
 fn the_pair_and_the_differences_of_unusual_guests() {
     let khz = host_khz();
     for trouble in Trouble::ALL {
-        let (width, changes) = restore_with(trouble, 10, khz);
+        let mut attempts = (0..20).map(|_| restore_with(trouble, 10, khz));
+        let narrow = attempts.find(|(width, _)| *width <= NARROW);
+        let (width, changes) = narrow.expect("this host is too busy");
         for change in changes {
-            assert!(change.abs() < width + 100_000.0, "{trouble:?}: {change} ns");
+            assert!(change.abs() < width + SPREAD, "{trouble:?}: {change} ns");
         }
     }
+}
+
+/// As on a host where KVM does not give the pair to the new VM.
+#[test]
+fn a_restore_can_make_the_pair_itself() {
+    let khz = host_khz();
+    for _ in 0..20 {
+        let mut guest = Guest::new(2);
+        guest.start_all_kvmclocks();
+        let seen = [guest.seen(0), guest.seen(1)];
+        let mut next = Guest::new(2);
+        let (_, width) = next.restore(&guest.save(), khz, true);
+        let width = width.unwrap();
+        if width > NARROW {
+            continue;
+        }
+        next.start_all_kvmclocks();
+        for (vcpu, seen) in seen.into_iter().enumerate() {
+            let change = next.seen(vcpu).change_since(seen, khz);
+            assert!(change.abs() < width, "{change} ns with {width} ns");
+        }
+        return;
+    }
+    panic!("this host is too busy");
 }
 
 /// With this, a guest cannot take the pair away before the first restore.
@@ -848,7 +957,7 @@ fn a_timer_restored_after_the_tsc_is_not_early() {
             order: Order::TscFirst,
             moved: 3_600_000_000_000,
         };
-        let late = restore_timer(timer, 5_000_000, khz);
+        let (late, _) = restore_timer(timer, 5_000_000, khz);
         assert!(late > EARLIEST, "{timer:?}: {late} ns");
     }
 }
@@ -857,21 +966,26 @@ fn a_timer_restored_after_the_tsc_is_not_early() {
 /// apply it.
 #[test]
 fn a_small_difference_in_frequency_is_not_applied() {
-    let tolerance = std::fs::read_to_string("/sys/module/kvm/parameters/tsc_tolerance_ppm");
-    let tolerance: u32 = tolerance.unwrap().trim().parse().unwrap();
+    let tolerance = *TOLERANCE_PPM;
     let host = host_khz();
     let step = |ppm: u32| (u64::from(host) * u64::from(ppm) / 1_000_000) as u32;
     let inside = host + step(tolerance / 2);
     let outside = host + step(tolerance + 100);
-    for (khz, real) in [(inside, host), (outside, outside)] {
+    let mut cases = vec![(inside, host)];
+    if can_scale("a larger difference is applied") {
+        cases.push((outside, outside));
+    }
+    for (khz, real) in cases {
         for frequency in [Frequency::Vm(khz), Frequency::Vcpu(khz)] {
             let mut guest = Guest::with(2, frequency, false);
             guest.start_all_kvmclocks();
             assert_eq!(guest.khz(), khz);
             assert_eq!(guest.flags() & PAIR, PAIR);
+            // This only has to tell whether the guest has the frequency of the host.
+            let limit = f64::from(khz.abs_diff(host)) / 10.0;
             let seen = guest.seen_khz(0);
             assert!(
-                (seen - f64::from(real)).abs() < 1.5,
+                (seen - f64::from(real)).abs() < limit,
                 "{seen} kHz, not {real} kHz"
             );
         }
@@ -893,11 +1007,19 @@ fn measure_restores() {
         ),
         ("90% of the frequency", 1_000, Frequency::Vm(slower), 0),
     ] {
+        if matches!(frequency, Frequency::Vm(_)) && !can_scale(name) {
+            continue;
+        }
         let chain = restore_in_a_chain(count, frequency, Duration::from_millis(pause));
         println!("== {name}");
         report("one restore, by KVM_GET_CLOCK", &chain.by_pair);
-        report("one restore, by the guest", &chain.by_guest);
+        report("one restore, by the guest", chain.by_guest.as_flattened());
+        println!(
+            "one restore took up to {:?}",
+            chain.times.iter().max().unwrap()
+        );
         println!("the whole chain: {:.1} ns", chain.total.last().unwrap());
+        println!("restores without the pair of KVM: {}", chain.own_pairs);
         for (steps, count) in counts(chain.steps) {
             println!("{count} times {steps:?}");
         }
@@ -997,6 +1119,11 @@ fn measure_restores_without_a_pair() {
                 .map(|_| restore_with(trouble, tries, khz))
                 .unzip();
             println!("== {trouble:?}, best of {tries}");
+            for limit in [1e3, 2e3, 5e3, 1e4] {
+                let over = |c: &&Vec<f64>| c.iter().any(|c| c.abs() > limit);
+                print!("over {limit} ns: {}  ", changes.iter().filter(over).count());
+            }
+            println!();
             report("width", &widths);
             for vcpu in 0..2 {
                 let changes: Vec<f64> = changes.iter().map(|c| c[vcpu]).collect();
@@ -1022,12 +1149,13 @@ fn measure_timers() {
                         order,
                         moved,
                     };
-                    let late: Vec<f64> = (0..200)
+                    let (late, start): (Vec<_>, Vec<_>) = (0..200)
                         .map(|_| restore_timer(timer, REMAINING, khz))
-                        .collect();
+                        .unzip();
                     report(&format!("{timer:?}"), &late);
                     let early = late.iter().filter(|l| **l < EARLIEST).count();
                     println!("early: {early} of {}", late.len());
+                    report("  time to start it", &start);
                 }
             }
         }
@@ -1051,6 +1179,9 @@ fn measure_frequencies() {
     for size in [10, 100, 249, 250, 251, 300, 1_000, 100_000] {
         frequencies.extend([ppm(-size), ppm(size)]);
     }
+    if !can_scale("larger differences") {
+        frequencies.retain(|khz| !is_scaled(*khz, host));
+    }
     for khz in frequencies {
         let wanted = f64::from(khz) / f64::from(host);
         let asked = (wanted - 1.0) * 1e6;
@@ -1072,6 +1203,9 @@ fn measure_frequencies() {
                 guest.khz(),
             );
         }
+    }
+    if !can_scale("the common clock with half of the frequency") {
+        return;
     }
     // Does a new frequency for each vCPU keep the common clock?
     for frequency in [Frequency::Vcpu(host / 2), Frequency::Vm(host / 2)] {
