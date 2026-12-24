@@ -96,7 +96,7 @@ impl fmt::Display for RangeError {
 impl std::error::Error for RangeError {}
 
 /// Values assigned to ranges, sorted by address and free of overlaps.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RangeMap<T>(Vec<(AddressRange, T)>);
 
 impl<T> RangeMap<T> {

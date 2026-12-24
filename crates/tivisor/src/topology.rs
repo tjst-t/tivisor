@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::saved::format::record;
+
 /// The largest APIC ID (S-I6). 255 addresses all vCPUs, and larger IDs do not fit into
 /// the messages of devices without an extension that is not implemented yet.
 const MAX_APIC_ID: u32 = 254;
@@ -16,6 +18,15 @@ pub struct Topology {
     cores_per_package: u32,
     threads_per_core: u32,
 }
+
+record!(Topology {
+    packages: u32,
+    cores_per_package: u32,
+    threads_per_core: u32,
+} check |topology: &Topology| {
+    // The limits of the host are only known when the VM is created.
+    topology.check(u32::MAX, u32::MAX).map_err(|_| "the topology of the vCPUs")
+});
 
 impl Topology {
     /// One package with `cores` cores of one thread. Each core is a vCPU.

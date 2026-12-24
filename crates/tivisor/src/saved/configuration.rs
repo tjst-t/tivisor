@@ -1,0 +1,176 @@
+//! What never changes while a VM exists (S-G5).
+
+use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES, kvm_cpuid_entry2};
+
+use super::format::{codes, record};
+use crate::address_map::AddressMap;
+use crate::pci::SLOTS;
+use crate::topology::Topology;
+
+const MAX_VCPUS: usize = 255;
+const MAX_CPUID_ENTRIES: usize = 256;
+/// KVM for the vCPU takes no more, and no other number may be in the format without a new
+/// version of the section.
+const _: () = assert!(MAX_CPUID_ENTRIES == KVM_MAX_CPUID_ENTRIES);
+
+/// The configuration of a saved VM. A restored VM uses these values and does not calculate them
+/// again, because a newer version could get other results (S-M1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Configuration {
+    /// How the vCPUs form packages, cores and threads.
+    pub topology: Topology,
+    /// Each vCPU, in the order of the APIC IDs.
+    pub vcpus: Vec<VcpuConfiguration>,
+    /// The guest physical addresses.
+    pub addresses: AddressMap,
+    /// The PCI devices, in the order of the slots. The host bridge is not here.
+    pub devices: Vec<DeviceSlot>,
+}
+
+record!(Configuration {
+    topology: Topology,
+    vcpus: Vec<VcpuConfiguration> [MAX_VCPUS],
+    addresses: AddressMap,
+    devices: Vec<DeviceSlot> [SLOTS],
+} check Configuration::check);
+
+impl Configuration {
+    fn check(&self) -> Result<(), &'static str> {
+        if self.vcpus.len() as u64 != u64::from(self.topology.vcpus()) {
+            return Err("the number of vCPUs");
+        }
+        if self.addresses.ram_ranges().is_empty() {
+            return Err("there is no RAM");
+        }
+        let slots: Vec<_> = self.devices.iter().map(|d| usize::from(d.slot)).collect();
+        // Slot 0 has the host bridge.
+        if !slots.iter().all(|slot| (1..SLOTS).contains(slot)) || !slots.is_sorted_by(|a, b| a < b)
+        {
+            return Err("the slot of a device");
+        }
+        Ok(())
+    }
+}
+
+/// The configuration of one vCPU.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VcpuConfiguration {
+    /// All of its CPUID.
+    pub cpuid: Vec<CpuidEntry>,
+}
+
+record!(VcpuConfiguration {
+    cpuid: Vec<CpuidEntry> [MAX_CPUID_ENTRIES],
+});
+
+impl VcpuConfiguration {
+    /// Takes the CPUID that a vCPU has in KVM.
+    pub fn new(cpuid: &CpuId) -> Self {
+        let cpuid = cpuid.as_slice().iter().map(CpuidEntry::from).collect();
+        Self { cpuid }
+    }
+
+    /// The CPUID for KVM. `None` if there are too many entries, which is impossible after
+    /// reading a saved state.
+    pub fn cpuid(&self) -> Option<CpuId> {
+        let entries: Vec<_> = self.cpuid.iter().map(kvm_cpuid_entry2::from).collect();
+        CpuId::from_entries(&entries).ok()
+    }
+}
+
+/// `kvm_cpuid_entry2` without the padding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(missing_docs, reason = "the names are those of the KVM API")]
+pub struct CpuidEntry {
+    pub function: u32,
+    pub index: u32,
+    pub flags: u32,
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
+
+record!(CpuidEntry {
+    function: u32,
+    index: u32,
+    flags: u32,
+    eax: u32,
+    ebx: u32,
+    ecx: u32,
+    edx: u32,
+});
+
+impl From<&kvm_cpuid_entry2> for CpuidEntry {
+    fn from(entry: &kvm_cpuid_entry2) -> Self {
+        let &kvm_cpuid_entry2 {
+            function,
+            index,
+            flags,
+            eax,
+            ebx,
+            ecx,
+            edx,
+            padding: _,
+        } = entry;
+        Self {
+            function,
+            index,
+            flags,
+            eax,
+            ebx,
+            ecx,
+            edx,
+        }
+    }
+}
+
+impl From<&CpuidEntry> for kvm_cpuid_entry2 {
+    fn from(entry: &CpuidEntry) -> Self {
+        let &CpuidEntry {
+            function,
+            index,
+            flags,
+            eax,
+            ebx,
+            ecx,
+            edx,
+        } = entry;
+        Self {
+            function,
+            index,
+            flags,
+            eax,
+            ebx,
+            ecx,
+            edx,
+            padding: [0; 3],
+        }
+    }
+}
+
+/// A PCI device and its place, which never changes (S-E1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceSlot {
+    /// The device number on bus 0.
+    pub slot: u8,
+    /// What is there.
+    pub kind: DeviceKind,
+}
+
+record!(DeviceSlot {
+    slot: u8,
+    kind: DeviceKind,
+});
+
+/// A kind of PCI device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeviceKind {
+    /// Random numbers over virtio.
+    VirtioRng,
+}
+
+codes!(DeviceKind: u16 as "the kind of a device" {
+    VirtioRng = 1,
+});

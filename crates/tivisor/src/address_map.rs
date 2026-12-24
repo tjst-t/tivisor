@@ -7,6 +7,8 @@
 use std::fmt;
 
 use crate::range_map::{AddressRange, RangeError, RangeMap};
+use crate::saved::ItemError;
+use crate::saved::format::{Item, LIST_MIN_LEN, Reader, codes, read_list, record, write_list};
 
 pub(crate) const PAGE_SIZE: u64 = 0x1000;
 const MIB: u64 = 1 << 20;
@@ -29,6 +31,9 @@ pub(crate) const IOAPIC: AddressRange = AddressRange::constant(0xfec0_0000, PAGE
 
 /// LAPIC registers and the addresses of MSIs.
 pub(crate) const LAPIC: AddressRange = AddressRange::constant(0xfee0_0000, MIB);
+
+/// More than any layout has. This limits what a saved state can contain.
+const MAX_REGIONS: usize = 32;
 
 /// Regions that no layout can use for anything else.
 const FIXED_REGIONS: [Region; 4] = [
@@ -102,6 +107,19 @@ pub enum RegionKind {
     HostReserved,
 }
 
+codes!(RegionKind: u8 as "the use of an address range" {
+    Ram = 1,
+    LegacyRam = 2,
+    PciWindow = 3,
+    PciConfig = 4,
+    IoApic = 5,
+    Tpm = 6,
+    LocalApic = 7,
+    IdentityMap = 8,
+    Tss = 9,
+    HostReserved = 10,
+});
+
 impl RegionKind {
     /// Whether a memslot backs the region.
     fn is_ram(self) -> bool {
@@ -132,6 +150,19 @@ pub struct Region {
     /// What they are used for.
     pub kind: RegionKind,
 }
+
+/// A region in a saved state, where the range can still be wrong.
+struct SavedRegion {
+    start: u64,
+    len: u64,
+    kind: RegionKind,
+}
+
+record!(SavedRegion {
+    start: u64,
+    len: u64,
+    kind: RegionKind,
+});
 
 /// Why a layout cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +254,7 @@ fn pci_window_64(
 }
 
 /// The regions of a VM, sorted by address and free of overlaps.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddressMap(RangeMap<RegionKind>);
 
 impl AddressMap {
@@ -347,6 +378,42 @@ impl AddressMap {
             memory_32: window(true),
             memory_64: window(false),
             ports: PCI_PORTS,
+        }
+    }
+}
+
+/// A list of all regions, also of those that every VM has.
+impl Item for AddressMap {
+    const MIN_LEN: usize = LIST_MIN_LEN;
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
+        // Fails to compile if there is more than the regions.
+        let Self(_) = self;
+        let regions = self.regions().map(|Region { range, kind }| SavedRegion {
+            start: range.start(),
+            len: range.len(),
+            kind,
+        });
+        write_list(&regions.collect::<Vec<_>>(), MAX_REGIONS, out)
+    }
+
+    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
+        const WRONG: ItemError = ItemError::Value("the address ranges");
+
+        let regions = read_list(input, MAX_REGIONS)?.into_iter();
+        let regions = regions.map(|SavedRegion { start, len, kind }| {
+            let range = AddressRange::new(start, len).map_err(|_| WRONG)?;
+            Ok(Region { range, kind })
+        });
+        let regions = regions.collect::<Result<Vec<_>, _>>()?;
+        let is_fixed = |region: &Region| FIXED_REGIONS.iter().any(|f| f.kind == region.kind);
+        let map = Self::new(regions.iter().copied().filter(|r| !is_fixed(r)));
+        let map = map.map_err(|_| WRONG)?;
+        // This also finds a wrong order, and fixed regions that are missing or somewhere else.
+        if map.regions().eq(regions) {
+            Ok(map)
+        } else {
+            Err(WRONG)
         }
     }
 }
