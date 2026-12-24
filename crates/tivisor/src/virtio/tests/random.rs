@@ -76,15 +76,6 @@ fn begin(device: &Device, random: &mut Random) {
     }
 }
 
-/// Calls a function at the end, also after a panic.
-struct OnDrop<F: Fn()>(F);
-
-impl<F: Fn()> Drop for OnDrop<F> {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
 /// Two vCPUs use the same devices at the same time, while the I/O of the disk needs some time
 /// and the host refuses some ioeventfds. In the end the devices must work again, and the last
 /// one must never have stopped.

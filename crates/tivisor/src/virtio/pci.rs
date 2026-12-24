@@ -6,10 +6,11 @@ use std::os::fd::BorrowedFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use super::in_flight::KeepVm;
 use super::registers::{self, Registers, Start, Work, common};
 use super::rng::Rng;
 use super::thread::{self, DeviceThread, Signal};
-use super::{BATCH, Backend, Description, Fault, Queues, Turn};
+use super::{BATCH, Backend, Description, Fault, IoTracker, Queues, Turn};
 use crate::bus::ConfigChange;
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use crate::ioapic::Msi;
@@ -64,18 +65,21 @@ pub(super) struct Host {
     /// Returns whether a vCPU accepted the message.
     pub(super) send_message: Box<dyn Fn(Msi) -> bool + Send + Sync>,
     pub(super) set_ioeventfd: SetIoeventfd,
+    pub(super) keep_vm: KeepVm,
 }
 
 impl Host {
-    fn of(vm: &Vm) -> Self {
+    pub(super) fn of(vm: &Vm) -> Self {
         let interrupts = vm.interrupts().clone();
         let vm_fd = vm.keep_alive();
+        let keep_vm = Arc::new(vm_fd.clone());
         Self {
             memory: vm.ram(),
             send_message: Box::new(move |msi| interrupts.send_message(msi)),
             set_ioeventfd: Box::new(move |address, event, add| {
                 vm_fd.set_ioeventfd(address, event, add)
             }),
+            keep_vm,
         }
     }
 }
@@ -99,11 +103,6 @@ struct Engine {
     bus_master: bool,
     /// A reset waits for the end of I/O.
     resetting: bool,
-    /// To complete when the backend has no I/O.
-    waiting: Vec<IoCompletion>,
-    /// The backend panicked when it was asked for its I/O. Nobody knows whether there is
-    /// some, so everything that waits for the end of it waits until the VM ends.
-    io_unknown: bool,
     /// The backend panicked in its reset. The device does not work again in this VM.
     unusable: bool,
 }
@@ -147,6 +146,7 @@ struct Core {
     registers: Mutex<Registers>,
     engine: EngineLock,
     signal: Signal,
+    io: IoTracker,
     failures: OnceLock<FailureReporter>,
 }
 
@@ -161,7 +161,7 @@ impl Core {
 
     /// Completes everything that waits for the end of I/O, if there is none.
     fn finish_io(&self, engine: &mut Engine) {
-        if engine.waiting.is_empty() || self.has_io(engine) {
+        if !self.io.is_waited_for() || self.io.has_io() {
             return;
         }
         if std::mem::take(&mut engine.resetting) {
@@ -183,20 +183,7 @@ impl Core {
                 }
             }
         }
-        engine.waiting.drain(..).for_each(IoCompletion::complete);
-    }
-
-    /// Whether the kernel still works on requests, or could do so.
-    fn has_io(&self, engine: &mut Engine) -> bool {
-        // Not asked again, because each panic writes to the log.
-        if engine.io_unknown {
-            return true;
-        }
-        contain(|| engine.backend.has_io()).unwrap_or_else(|fault| {
-            engine.io_unknown = true;
-            self.fail(engine, &fault);
-            true
-        })
+        self.io.complete_waits();
     }
 
     fn start_if_allowed(&self, engine: &mut Engine, operations: &mut SlowOperations) {
@@ -332,7 +319,7 @@ impl Core {
                 engine.state = State::Stopped;
                 engine.queues = Queues::default();
                 engine.resetting = true;
-                engine.waiting.push(wait_for_io());
+                self.io.wait(wait_for_io());
                 self.finish_io(engine);
             }
         }
@@ -351,15 +338,16 @@ impl Core {
         let engine = &mut *self.engine.lock();
         engine.bus_master = false;
         self.msix.set_bus_master(false);
-        engine.waiting.push(io);
+        self.io.wait(io);
         self.finish_io(engine);
     }
 
-    /// Ends all use of the queues, because the VM is gone.
+    /// Ends all use of the queues, because the VM is gone. This does not wait for I/O.
     fn close(&self) {
         let mut engine = self.engine.lock();
         engine.state = State::Stopped;
         engine.queues = Queues::default();
+        self.io.close();
     }
 }
 
@@ -370,7 +358,7 @@ impl thread::Work for Core {
         // While a vCPU waits for the end of I/O, no other I/O begins, although the guest may
         // have allowed it again. Otherwise there could always be some, and it would wait
         // forever. The signal for the end of the I/O brings the thread back here.
-        if !engine.waiting.is_empty() {
+        if self.io.is_waited_for() {
             return false;
         }
         if !engine.bus_master || !matches!(engine.state, State::Running) {
@@ -391,10 +379,6 @@ impl thread::Work for Core {
                 false
             }
         }
-    }
-
-    fn has_io(&self) -> bool {
-        self.has_io(&mut self.engine.lock())
     }
 }
 
@@ -424,12 +408,13 @@ impl fmt::Debug for VirtioPci {
 impl VirtioPci {
     /// A device that gives the guest random numbers of the host.
     pub fn rng(vm: &Vm, thread: &Arc<DeviceThread>) -> io::Result<Arc<Self>> {
-        Self::new(Host::of(vm), thread, &Rng::description(), |signal| {
+        Self::new(Host::of(vm), thread, &Rng::description(), |signal, _| {
             Ok(Box::new(Rng::new(signal)?))
         })
     }
 
-    /// Creates a device. `create` builds its backend, which can keep the signal.
+    /// Creates a device. `create` builds its backend, which can keep the signal and the
+    /// tracker.
     ///
     /// Panics if the description is not possible: at least one queue is needed, and at most
     /// 127, because of the limit for MSI-X vectors.
@@ -437,7 +422,7 @@ impl VirtioPci {
         host: Host,
         thread: &Arc<DeviceThread>,
         description: &Description,
-        create: impl FnOnce(Signal) -> io::Result<Box<dyn Backend>>,
+        create: impl FnOnce(Signal, IoTracker) -> io::Result<Box<dyn Backend>>,
     ) -> io::Result<Arc<Self>> {
         const PAGE: u64 = 0x1000;
         let config_len = description.config.len() as u64;
@@ -475,21 +460,21 @@ impl VirtioPci {
         let msix = Msix::with_sender(host.send_message, &mut space, vectors, place);
 
         let core = thread.add(|signal| {
+            let io = IoTracker::new(signal.clone(), host.keep_vm);
             Ok(Core {
                 memory: host.memory,
                 msix,
                 registers: Mutex::new(Registers::new(description, vectors)),
                 engine: EngineLock::new(Engine {
-                    backend: create(signal.clone())?,
+                    backend: create(signal.clone(), io.clone())?,
                     queues: Queues::default(),
                     state: State::Stopped,
                     bus_master: false,
                     resetting: false,
-                    waiting: Vec::new(),
-                    io_unknown: false,
                     unusable: false,
                 }),
                 signal,
+                io,
                 failures: OnceLock::new(),
             })
         })?;
@@ -591,7 +576,7 @@ impl VirtioPci {
 
 impl Drop for VirtioPci {
     fn drop(&mut self) {
-        // The device thread keeps the core until the I/O has ended.
+        // I/O that is in flight keeps what it needs.
         self.core.close();
     }
 }

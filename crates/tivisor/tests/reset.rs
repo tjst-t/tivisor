@@ -695,7 +695,8 @@ fn stop_bus_master(guest: &mut Remote) {
     guest.last_out32(CONFIG_DATA, 0);
 }
 
-/// A guest with a device whose I/O takes until the test finishes it.
+/// A guest with a device whose I/O takes until the test finishes it. The device is told to
+/// stop by the guest, and again at the end of each VM.
 fn guest_with_io() -> (Remote, Receiver<IoCompletion>) {
     let (sender, in_flight) = channel();
     let sender = Arc::new(Mutex::new(sender));
@@ -719,6 +720,8 @@ fn the_next_vm_waits_for_the_io_of_the_last_one() {
         assert!(guest.handle.reset());
         assert!(!guest.starts_within(WATCH));
         io.complete();
+        assert!(!guest.starts_within(WATCH));
+        in_flight.recv_timeout(TIMEOUT).unwrap().complete();
         guest.wait_for_start();
     }
 
@@ -734,6 +737,7 @@ fn the_next_vm_waits_for_the_io_of_the_last_one() {
     let mut guest = Remote::start((machine, parts));
     assert!(!guest.starts_within(WATCH));
     io.complete();
+    in_flight.recv_timeout(TIMEOUT).unwrap().complete();
     guest.wait_for_start();
     assert_eq!(guest.handle.reset_statistics().count, 2);
     power_off(guest);
@@ -792,6 +796,7 @@ fn the_next_vm_waits_for_the_io_of_every_stop() {
         value.send(0).unwrap();
         io.push(in_flight.recv_timeout(TIMEOUT).unwrap());
         assert!(guest.handle.reset());
+        io.push(in_flight.recv_timeout(TIMEOUT).unwrap());
         if last_first {
             io.reverse();
         }
@@ -819,6 +824,7 @@ fn there_is_no_second_vm_if_io_does_not_finish() {
         "cannot reset the VM: I/O of the devices in PCI slots [5] is not finished"
     );
     io.complete();
+    in_flight.recv_timeout(TIMEOUT).unwrap().complete();
     let mut guest = Remote::start((machine, parts));
     guest.wait_for_start();
     assert_eq!(cmos(&mut guest, 0x40), 0x42);

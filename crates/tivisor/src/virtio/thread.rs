@@ -7,18 +7,13 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-
-/// How long the thread waits at the end of the VM for I/O that the kernel still works on
-/// (D-37).
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Asks the device thread to look at a device. Any number of signals can become one.
 #[derive(Debug, Clone)]
 pub(crate) struct Signal(Arc<OwnedFd>);
 
 impl Signal {
-    fn new() -> io::Result<Self> {
+    pub(super) fn new() -> io::Result<Self> {
         // SAFETY: the call has no memory operand.
         let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if fd < 0 {
@@ -54,9 +49,6 @@ impl Signal {
 pub(super) trait Work: Send + Sync {
     /// Processes its queues for a limited time. Returns whether there is more to do.
     fn run(&self) -> bool;
-
-    /// Whether the kernel still works on requests.
-    fn has_io(&self) -> bool;
 }
 
 struct Shared {
@@ -96,12 +88,12 @@ impl Shared {
         Ok(())
     }
 
-    /// Waits for signals and adds the devices to `ready`.
-    fn wait(&self, timeout: Option<Duration>, ready: &mut BTreeSet<usize>) {
+    /// Adds the devices with a signal to `ready`. Waits for one if there is nothing else to
+    /// do.
+    fn wait(&self, ready: &mut BTreeSet<usize>) {
         // The kernel reports the others in the next call.
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 32];
-        // Rounded up, so that a short rest does not become a busy loop.
-        let timeout = timeout.map_or(-1, |t| t.as_micros().div_ceil(1000) as libc::c_int);
+        let timeout = if ready.is_empty() { -1 } else { 0 };
         // SAFETY: the buffer is valid for the given number of events.
         let count = unsafe {
             libc::epoll_wait(
@@ -124,27 +116,8 @@ impl Shared {
 
     fn run(&self) {
         let mut ready = BTreeSet::new();
-        let mut end = None;
-        loop {
-            let mut timeout = (!ready.is_empty()).then_some(Duration::ZERO);
-            if self.closing.load(Ordering::Acquire) {
-                let now = Instant::now();
-                let end = *end.get_or_insert(now + IO_TIMEOUT);
-                let has_io = self.devices().iter().any(|(_, device)| device.has_io());
-                if !has_io {
-                    // The signal for the end of the I/O may not have arrived yet, but the
-                    // next VM waits until the devices report it.
-                    for (_, device) in self.devices().iter() {
-                        device.run();
-                    }
-                    return;
-                }
-                if now >= end {
-                    return;
-                }
-                timeout = timeout.or(Some(end - now));
-            }
-            self.wait(timeout, &mut ready);
+        while !self.closing.load(Ordering::Acquire) {
+            self.wait(&mut ready);
             for index in std::mem::take(&mut ready) {
                 let device = self.devices().get(index).cloned();
                 let Some((signal, device)) = device else {
@@ -162,9 +135,8 @@ impl Shared {
 
 /// Processes the queues of all virtio devices of a VM, on a thread of its own.
 ///
-/// The devices keep it. When the last one is dropped, the thread ends. If the kernel still
-/// works on a request then, dropping it waits for up to 30 seconds. After that time the
-/// request keeps the RAM, so that the VM cannot be reset (S-Q4, D-37).
+/// The devices keep it. When the last one is dropped, the thread ends. This does not wait
+/// for the I/O that the kernel still works on (D-37).
 ///
 /// The guest can keep this thread busy all the time. It should therefore have the same limit
 /// for CPU time as the vCPUs (D-35).
@@ -224,6 +196,7 @@ impl Drop for DeviceThread {
         self.shared.closing.store(true, Ordering::Release);
         self.shared.wake.send();
         if let Some(thread) = self.thread.take() {
+            // The turn of a device has a limit, so this does not take long.
             // A panic was already reported by the panic hook.
             let _ = thread.join();
         }

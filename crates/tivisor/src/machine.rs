@@ -681,6 +681,9 @@ impl Machine {
     /// be the case after every return. The next call waits for it, but for 30 seconds at
     /// most. It then fails with [`MachineError::IoNotFinished`] or
     /// [`MachineError::StillInUse`], and can be tried again.
+    ///
+    /// Only this machine waits. The disks of the VM must therefore not be given to another VM
+    /// before [`Self::wait_until_unused`] has succeeded or this process has ended (D-37).
     pub fn run(&mut self) -> Result<End, MachineError> {
         let shared = Arc::clone(&self.shared);
         let _finish = Finish(Arc::clone(&shared));
@@ -740,6 +743,23 @@ impl Machine {
                 return Err(MachineError::StillInUse);
             };
             start = kept.limits.reset(reason);
+        }
+    }
+
+    /// After [`Self::run`] has returned, waits until nothing of the VM is left: no I/O is in
+    /// flight, and nobody uses its RAM or its disks. If that takes longer than `timeout`,
+    /// this fails like [`Self::run`] and can be called again.
+    ///
+    /// If the machine has not run yet, there is nothing to wait for.
+    pub fn wait_until_unused(&mut self, timeout: Duration) -> Result<(), MachineError> {
+        match &mut self.stage {
+            Stage::Empty(_) | Stage::Built(_) => Ok(()),
+            Stage::InUse => Err(MachineError::StillInUse),
+            Stage::Leaving(last) => match self.shared.wait_until_gone(|| last.is_gone(), timeout) {
+                Wait::Gone => Ok(()),
+                // The operator cannot end a machine that does not run.
+                Wait::Ended | Wait::TimedOut => Err(last.error()),
+            },
         }
     }
 

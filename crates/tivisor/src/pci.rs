@@ -119,6 +119,10 @@ pub trait PciFunction: Send + Sync {
     /// no other I/O, even if the guest allows it again. Otherwise there could always be some,
     /// and the vCPU would wait forever.
     ///
+    /// At the end of the VM, this is called for every function, even if it may not access RAM
+    /// now. The next VM starts only when all of the I/O is finished, although the function
+    /// itself is dropped before that.
+    ///
     /// There is no default, because a device with I/O that forgets this would let the guest
     /// reuse RAM too early.
     fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion);

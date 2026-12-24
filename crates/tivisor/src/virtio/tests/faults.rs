@@ -1,7 +1,5 @@
 //! Drivers that break the rules, and a host that refuses something (S-Q5).
 
-use std::sync::Weak;
-
 use super::requests::LoneDisk;
 use super::*;
 use crate::host_work::{ReportedFailures, Wake};
@@ -249,31 +247,6 @@ fn a_device_whose_reset_fails_never_works_again() {
     assert_eq!(machine.end().0, ControlEnd::Unused);
 }
 
-/// There could be I/O that still writes to the RAM, so only the end of the VM ends the wait.
-#[test]
-fn a_device_with_unknown_io_never_ends_its_reset() {
-    let (disk, state) = Disk::device();
-    let machine = Machine::new([disk, rng()]);
-    let device = machine.first();
-    device.start();
-    state.panic_in("has_io");
-    let change = machine.bus().mmio_write(device.bar + common::STATUS, &[0]);
-    let handle = machine.handle.clone();
-    let reset = std::thread::spawn(move || handle.request(change.unwrap()));
-    wait_until("NEEDS_RESET", || device.status() == RUNNING | NEEDS_RESET);
-    assert_eq!(failure(&machine), "a bug in the VMM");
-    let other = machine.device(SLOT + 1);
-    other.read_random(&mut other.start());
-    // It is not asked again.
-    state.panic_in(None);
-    device.notify(0);
-    std::thread::sleep(WATCH);
-    assert!(!reset.is_finished());
-    assert_eq!(device.status(), RUNNING | NEEDS_RESET);
-    machine.handle.begin_end(|| {});
-    assert_eq!(reset.join().unwrap(), Outcome::Terminated);
-}
-
 /// The operator does not have to know about a failure that is already over.
 #[test]
 fn a_reset_ends_a_failure() {
@@ -320,7 +293,7 @@ fn a_host_without_random_numbers_is_an_error() {
     fn never(_: &mut [u8]) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::EAGAIN))
     }
-    let create: Create = Box::new(|signal| Ok(Box::new(Rng::with_source(works_once, signal)?)));
+    let create: Create = Box::new(|signal, _| Ok(Box::new(Rng::with_source(works_once, signal)?)));
     let machine = Machine::new([(Rng::description(), create)]);
     let device = machine.first();
     let mut queue = device.start();
@@ -332,7 +305,7 @@ fn a_host_without_random_numbers_is_an_error() {
     let log = Arc::new(Log::default());
     let thread = DeviceThread::new().unwrap();
     let host = log.host(&machine.memory);
-    let result = VirtioPci::new(host, &thread, &Rng::description(), |signal| {
+    let result = VirtioPci::new(host, &thread, &Rng::description(), |signal, _| {
         Ok(Box::new(Rng::with_source(never, signal)?))
     });
     assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EAGAIN));

@@ -95,6 +95,15 @@ impl PciLayout {
         self.placement.hidden()
     }
 
+    /// Stops all functions, because the VM ends. Whatever the guest does from now on, none of
+    /// them begins I/O. The next VM waits for what is in flight.
+    pub(crate) fn stop_functions(&self, work: &mut HostWork) {
+        for (slot, function) in self.root.functions() {
+            let io = work.wait_for_io(slot);
+            function.bus_master_disabled(&mut work.operations, io);
+        }
+    }
+
     /// Notes which functions have no I/O left that a vCPU has to wait for.
     pub(crate) fn finish_stops(&self, is_waited_for: impl Fn(u8) -> bool) {
         for (slot, stops) in (0..).zip(self.bus_master_stops) {

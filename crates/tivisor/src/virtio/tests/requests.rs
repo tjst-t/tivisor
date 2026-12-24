@@ -319,11 +319,11 @@ fn new_requests_do_not_extend_a_stop() {
     (0..ROUNDS).for_each(|_| disk.state.finish_one());
 }
 
-/// The VM ends after the I/O has ended, but before the device thread knows. The next VM waits
-/// for every stop, so all must be complete.
+/// The next VM waits for every stop, so the last I/O of each device completes all of them,
+/// although the devices do not exist any more. It does not matter if the reset of one device
+/// panics.
 #[test]
-fn the_end_of_the_vm_completes_every_stop() {
-    // Nor does it matter to the others if the reset of the first device panics.
+fn io_after_the_end_of_the_vm_completes_every_stop() {
     for first_panics in [false, true] {
         let thread = DeviceThread::new().unwrap();
         let mut disks = [(); 2].map(|()| LoneDisk::from(lone_disk_with(&thread)));
@@ -335,29 +335,70 @@ fn the_end_of_the_vm_completes_every_stop() {
             disk.stop();
         }
         if first_panics {
-            disks[0].write(common::STATUS, &[0]);
-            disks[0].apply_registers();
-            disks[0].state.panic_in("reset");
+            let disk = &mut disks[0];
+            disk.write(common::STATUS, &[0]);
+            disk.apply_registers();
+            assert_eq!(disk.work.io.len(), 3);
+            disk.state.panic_in("reset");
+            disk.state.finish_one();
+            let io = &disk.work.io;
+            wait_until("the reset", || io.iter().all(UnfinishedIo::is_done));
         }
-        let count = disks.each_ref().map(|disk| disk.work.io.len());
-        assert_eq!(count, [2 + usize::from(first_panics), 2]);
-        for disk in &disks {
-            assert!(disk.work.io.iter().all(|io| !io.is_done()));
-        }
-        // The device thread has handled all signals then, and there is no other one.
-        std::thread::sleep(WATCH);
-        let end = |disk: LoneDisk| {
-            let request = disk.state.in_flight.lock().unwrap().pop();
-            (disk.work.io, disk.device, request)
-        };
-        let [first, second] = disks.map(end);
-        // The last one waits for the device thread.
-        drop((first.1, second.1));
-        for (number, io) in [first.0, second.0].iter().enumerate() {
+        let disks = disks.map(|disk| {
+            let file = disk.state.file.lock().unwrap().clone();
+            drop(disk.device);
+            (disk.state, disk.work.io, file)
+        });
+        for (number, (state, io, file)) in disks.iter().enumerate() {
+            if number == 1 || !first_panics {
+                assert!(io.iter().all(|io| !io.is_done()));
+                assert!(file.upgrade().is_some(), "the I/O uses the file");
+                state.finish_one();
+            }
             assert!(io.iter().all(UnfinishedIo::is_done), "device {number}");
+            assert!(file.upgrade().is_none());
         }
-        drop((first.2, second.2));
     }
+}
+
+/// The I/O ends at the same time as the VM. Whoever comes last completes the stops.
+#[test]
+fn io_that_ends_with_the_vm_completes_every_stop() {
+    for round in 0..200 {
+        let mut disk = LoneDisk::with_request();
+        disk.stop();
+        let state = Arc::clone(&disk.state);
+        let kernel = std::thread::spawn(move || state.finish_one());
+        (0..round % 8).for_each(|_| std::thread::yield_now());
+        drop(disk.device);
+        kernel.join().unwrap();
+        assert!(disk.work.io[0].is_done());
+    }
+}
+
+/// The I/O has ended, but the device thread has not completed the stops before the VM ends.
+#[test]
+fn the_end_of_the_vm_completes_stops_whose_io_has_ended() {
+    let tracker = IoTracker::new(Signal::new().unwrap(), Arc::new(()));
+    let mut work = HostWork::without_control();
+    (0..2).for_each(|_| tracker.wait(work.wait_for_io(SLOT)));
+    assert!(work.io.iter().all(|io| !io.is_done()));
+    tracker.close();
+    assert!(work.io.iter().all(UnfinishedIo::is_done));
+}
+
+/// Without a result, the kernel could still use the RAM and the file.
+#[test]
+fn io_without_an_end_keeps_everything() {
+    let mut disk = LoneDisk::with_request();
+    disk.stop();
+    let file = disk.state.file.lock().unwrap().clone();
+    let memory = Arc::downgrade(disk.device.memory_for_test());
+    drop(disk.device);
+    disk.state.in_flight.lock().unwrap().clear();
+    assert!(!disk.work.io[0].is_done());
+    assert!(file.upgrade().is_some());
+    assert!(memory.upgrade().is_some());
 }
 
 /// Several vCPUs turn the bus master bit on and off, while the driver has requests all the
@@ -470,27 +511,26 @@ fn a_start_without_bus_master_happens_later() {
     assert_eq!(machine.memory.guest_load_u16(queue.used()), 0x5555);
 }
 
-/// The end of the VM waits for I/O too, but no request begins any more.
+/// The I/O keeps what it needs, but not the thread that ends the VM.
 #[test]
-fn the_end_of_the_vm_waits_for_io() {
+fn the_end_of_the_vm_does_not_wait_for_io() {
     let (machine, state) = two_devices();
     let mut queue = start_busy(&machine.first(), &state, 1);
-    // The device drops its part of the host after it has closed the queues.
-    let log = Arc::clone(&machine.logs[0]);
-    let users = Arc::strong_count(&log);
-    let end = std::thread::spawn(|| machine.end());
-    wait_until("the end", || Arc::strong_count(&log) < users);
-    queue.offer_buffer(1, 64);
-    std::thread::sleep(WATCH);
-    assert!(!end.is_finished());
-    state.finish_one();
-    let (result, memory) = end.join().unwrap();
+    // Every request that uses the RAM or the VM keeps this.
+    let log = Arc::downgrade(&machine.logs[0]);
+    let (result, memory) = machine.end();
     assert_eq!(result, ControlEnd::Unused);
-    assert_eq!(state.in_flight(), 0);
+    queue.offer_buffer(1, 64);
     drop(queue);
+    std::thread::sleep(WATCH);
+    assert_eq!(state.progress(), (1, 0), "a request began");
+    assert!(log.upgrade().is_some(), "the I/O uses the VM");
+    assert!(Arc::strong_count(&memory) > 1, "the I/O uses the RAM");
+    state.finish_one();
     // The finished request still belongs to the test.
     state.finished.lock().unwrap().clear();
     assert_eq!(Arc::strong_count(&memory), 1, "something of the VM is left");
+    assert!(log.upgrade().is_none());
 }
 
 #[test]
@@ -558,7 +598,7 @@ impl LoneDisk {
     }
 
     /// Adds the first request and waits until the kernel has it.
-    fn begin_request(&self) {
+    pub(super) fn begin_request(&self) {
         self.add_request(0);
         wait_until("the request", || self.state.in_flight() == 1);
     }
@@ -569,7 +609,7 @@ impl LoneDisk {
     }
 
     /// Starts a device that was just created.
-    fn from((device, state): (Arc<VirtioPci>, Arc<DiskState>)) -> Self {
+    pub(super) fn from((device, state): (Arc<VirtioPci>, Arc<DiskState>)) -> Self {
         let work = HostWork::without_control();
         let mut disk = Self {
             device,

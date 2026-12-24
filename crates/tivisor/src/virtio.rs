@@ -21,10 +21,11 @@
 //! # Adding a device
 //!
 //! Implement [`Backend`], and add a constructor like [`VirtioPci::rng`]. The function that
-//! builds the backend gets a [`Signal`]. Each time it is sent, the device thread calls
-//! [`Backend::process`] once. Threads for I/O send it after each finished request, and a
-//! [`DataBudget`] sends it when there is room again.
+//! builds the backend gets a [`Signal`] and an [`IoTracker`]. Each time the signal is sent,
+//! the device thread calls [`Backend::process`] once. [`IoTracker`] sends it when I/O ends,
+//! and a [`DataBudget`] sends it when there is room again.
 
+mod in_flight;
 mod pci;
 mod registers;
 mod rng;
@@ -39,6 +40,7 @@ use std::sync::Arc;
 use crate::pci::SlowOperations;
 use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, Violation};
 
+pub(crate) use in_flight::IoTracker;
 pub use pci::VirtioPci;
 pub use thread::DeviceThread;
 pub(crate) use thread::Signal;
@@ -127,6 +129,12 @@ pub(crate) enum Turn {
 
 /// What a device does. The calls never overlap.
 ///
+/// Before the kernel gets a request, the backend calls [`IoTracker::begin`]. Requests that
+/// wait for anything else, such as a rate limit or a frame, do not count as I/O (S-Q4).
+///
+/// The end of the VM drops the backend, even if I/O is in flight. The drop must not wait for
+/// it (D-37).
+///
 /// An access to a queue or to the RAM is allowed only in [`Self::process`]. Between the
 /// calls the device can be paused, for example while the guest forbids it to access RAM. A
 /// backend whose I/O ends at such a time keeps the request, and returns it to the guest in
@@ -149,17 +157,9 @@ pub(crate) trait Backend: Send {
     /// for returned requests are sent after this returns, also after an error.
     fn process(&mut self, queues: &mut Queues, batch: &mut Batch) -> Result<Turn, Fault>;
 
-    /// Whether the kernel still works on a request. Requests that wait for anything else,
-    /// such as a rate limit or a frame, do not count (S-Q4).
-    ///
-    /// When this becomes false, a [`Signal`] must follow.
-    fn has_io(&self) -> bool {
-        false
-    }
-
-    /// Forgets all requests, features and settings of the driver. [`Self::has_io`] is false
-    /// now. The queues are gone already, so the requests are only dropped. After a panic in
-    /// here, the device does not work any more.
+    /// Forgets all requests, features and settings of the driver. No I/O is in flight now.
+    /// The queues are gone already, so the requests are only dropped. After a panic in here,
+    /// the device does not work any more.
     fn reset(&mut self) {}
 }
 

@@ -2,16 +2,20 @@
 //! test takes the place of the vCPUs and the driver.
 
 mod faults;
+mod machine;
 mod random;
 mod registers;
 mod requests;
 mod waits;
 
+use std::fs::File;
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::in_flight::IoInFlight;
 use super::pci::{Host, SetIoeventfd};
 use super::registers::{
     ACKNOWLEDGE, DRIVER, DRIVER_OK, FAILED, FEATURES_OK, NEEDS_RESET, NO_VECTOR, common,
@@ -45,6 +49,15 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     while !condition() {
         assert!(start.elapsed() < TIMEOUT, "timeout: {what}");
         std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// Calls a function at the end, also after a panic.
+struct OnDrop<F: Fn()>(F);
+
+impl<F: Fn()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
@@ -100,6 +113,7 @@ impl Log {
                 true
             }),
             set_ioeventfd,
+            keep_vm: Arc::clone(self) as _,
         }
     }
 }
@@ -115,10 +129,10 @@ struct Machine {
 }
 
 /// Builds the backend of one device.
-type Create = Box<dyn FnOnce(Signal) -> io::Result<Box<dyn Backend>>>;
+type Create = Box<dyn FnOnce(Signal, IoTracker) -> io::Result<Box<dyn Backend>>>;
 
 fn rng() -> (Description, Create) {
-    let create = |signal| Ok(Box::new(Rng::new(signal)?) as _);
+    let create = |signal, _| Ok(Box::new(Rng::new(signal)?) as _);
     (Rng::description(), Box::new(create))
 }
 
@@ -483,11 +497,12 @@ impl DriverQueue {
 /// Requests that a [`Disk`] has given to the kernel, as the test sees them.
 #[derive(Default)]
 struct DiskState {
-    in_flight: Mutex<Vec<(usize, Request)>>,
+    in_flight: Mutex<Vec<(usize, IoInFlight)>>,
     /// All that were ever in `in_flight`.
     begun: AtomicUsize,
     finished: Mutex<Vec<(usize, Request)>>,
-    signal: Mutex<Option<Signal>>,
+    /// What the requests use.
+    file: Mutex<Weak<OwnedFd>>,
     /// Features of the last start.
     features: Mutex<Option<u64>>,
     refuse_start: AtomicBool,
@@ -525,9 +540,8 @@ impl DiskState {
     fn finish_one(&self) {
         // Both locks, so that no request is missing for a moment.
         let mut in_flight = self.in_flight.lock().unwrap();
-        self.finished.lock().unwrap().push(in_flight.remove(0));
-        drop(in_flight);
-        self.signal.lock().unwrap().as_ref().unwrap().send();
+        let (index, io) = in_flight.remove(0);
+        io.finish(|request| self.finished.lock().unwrap().push((index, request)));
     }
 }
 
@@ -535,6 +549,8 @@ impl DiskState {
 struct Disk {
     state: Arc<DiskState>,
     budget: Arc<DataBudget>,
+    io: IoTracker,
+    file: Arc<OwnedFd>,
 }
 
 impl Disk {
@@ -553,11 +569,17 @@ impl Disk {
             config: (0..64).collect(),
         };
         let for_backend = Arc::clone(&state);
-        let create = move |signal: Signal| {
-            *for_backend.signal.lock().unwrap() = Some(signal.clone());
+        let create = move |signal: Signal, io| {
+            let file = Arc::new(File::open("/dev/null")?.into());
+            *for_backend.file.lock().unwrap() = Arc::downgrade(&file);
             let budget = DataBudget::new(1 << 30, move || signal.send());
             let state = for_backend;
-            Ok(Box::new(Self { state, budget }) as _)
+            Ok(Box::new(Self {
+                state,
+                budget,
+                io,
+                file,
+            }) as _)
         };
         ((description, Box::new(create)), state)
     }
@@ -601,8 +623,9 @@ impl Backend for Disk {
                 if self.state.immediate.load(Ordering::SeqCst) {
                     queue.complete([request.finish(Written::Ranges(&[]), 0)])?;
                 } else {
+                    let io = self.io.begin(request, &self.file);
                     let mut in_flight = self.state.in_flight.lock().unwrap();
-                    in_flight.push((index, request));
+                    in_flight.push((index, io));
                     self.state.begun.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(())
@@ -614,14 +637,9 @@ impl Backend for Disk {
         Ok(turn)
     }
 
-    fn has_io(&self) -> bool {
-        self.state.enter("has_io");
-        self.state.in_flight() != 0
-    }
-
     fn reset(&mut self) {
         self.state.enter("reset");
-        assert!(!self.has_io());
+        assert_eq!(self.state.in_flight(), 0);
         self.state.finished.lock().unwrap().clear();
         *self.state.features.lock().unwrap() = None;
     }

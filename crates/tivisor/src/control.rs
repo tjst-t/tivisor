@@ -510,7 +510,14 @@ impl Control {
     pub(crate) fn run_and_keep_limits(mut self) -> (ControlEnd, Limits, Vec<UnfinishedIo>) {
         let end = self.handle_requests();
         let io = std::mem::take(&mut self.io);
-        let io = io.into_iter().map(|io| io.unfinished).collect();
+        let mut io: Vec<_> = io.into_iter().map(|io| io.unfinished).collect();
+        // Also I/O that no vCPU waits for.
+        if let Some(pci) = &self.editor.pci {
+            let mut work = HostWork::without_control();
+            pci.stop_functions(&mut work);
+            io.append(&mut work.io);
+        }
+        io.retain(|io| !io.is_done());
         (end, self.into_limits(), io)
     }
 
