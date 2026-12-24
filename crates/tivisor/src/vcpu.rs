@@ -327,7 +327,8 @@ impl Vcpu {
     /// Signals without a stop request do not disturb the guest.
     ///
     /// Changes that devices ask for are sent to `control`. The guest continues when
-    /// they are done (D-5).
+    /// they are done (D-5). That can take long if it asks for many of them, so whoever
+    /// sets `stop` should also call [`ControlHandle::end_delays`].
     pub fn run(
         &mut self,
         bus: &dyn Bus,
@@ -372,7 +373,6 @@ impl Vcpu {
     /// Calls `KVM_RUN` once and handles the exit.
     fn step(&mut self, bus: &dyn Bus, control: &ControlHandle) -> Step {
         // Makes the change that a device returned, and tells whether the VM is ending.
-        // After a refused change the guest goes on with the old configuration.
         let ends = |change: Option<ConfigChange>| {
             change.is_some_and(|c| control.request(c) == Outcome::Terminated)
         };

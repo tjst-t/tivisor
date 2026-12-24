@@ -4,8 +4,8 @@
 //! `cargo test --lib` runs only the tests that do not need KVM.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use kvm_bindings::{
@@ -13,9 +13,11 @@ use kvm_bindings::{
     kvm_guest_debug, kvm_mp_state,
 };
 use tivisor::address_map::{AddressMap, Region, RegionKind};
-use tivisor::bus::{Bus, ConfigChange, Device, DeviceBus};
+use tivisor::bus::{Bus, ConfigChange, DeviceBus};
+use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::control::{Control, ControlEnd, ControlHandle};
 use tivisor::host::Host;
+use tivisor::pci::{PciFunction, PciRoot};
 use tivisor::range_map::AddressRange;
 use tivisor::vcpu::{ExitReason, Registers, Stop, Vcpu};
 use tivisor::vm::{Vm, VmBuilder, VmError};
@@ -704,7 +706,7 @@ fn ram_that_the_host_cannot_map_is_rejected() {
     let map = AddressMap::new([page]).unwrap();
     match VmBuilder::new(&host, &map) {
         Ok(_) => {}
-        Err(e) => assert!(matches!(e, VmError::RamTooHigh { .. }), "{e}"),
+        Err(e) => assert!(matches!(e, VmError::AddressTooHigh { .. }), "{e}"),
     }
 }
 
@@ -713,6 +715,11 @@ fn ram_access_of_the_vmm_is_checked() {
     let vm = vm();
     assert!(vm.write_ram(RAM_SIZE - 1, &[0; 2]).is_err());
     assert!(vm.read_ram(RAM_SIZE, &mut [0]).is_err());
+}
+
+fn address_bits() -> u32 {
+    let host = Host::open().expect("these tests need a host that passes `tivisor check`");
+    host.guest_address_bits().unwrap()
 }
 
 const GIB: u64 = 1 << 30;
@@ -739,7 +746,7 @@ fn guest_uses_ram_on_both_sides_of_the_32_bit_hole() {
     const LOW: u64 = 0x1111_2222_3333_4444;
     const HIGH: u64 = 0x5555_6666_7777_8888;
     // 2 MiB of RAM do not fit below 3 GiB and continue at 4 GiB.
-    let vm = vm_with(&AddressMap::direct_boot(LOW_END + (2 << 20)).unwrap());
+    let vm = vm_with(&AddressMap::direct_boot(LOW_END + (2 << 20), address_bits()).unwrap());
     vm.write_ram(LOW_END - 8, &LOW.to_le_bytes()).unwrap();
     vm.write_ram(HIGH_START, &HIGH.to_le_bytes()).unwrap();
     assert!(vm.write_ram(LOW_END - 4, &[0; 8]).is_err());
@@ -776,48 +783,48 @@ fn guest_uses_ram_on_both_sides_of_the_32_bit_hole() {
     assert_eq!((read(LOW_END - 8), read(HIGH_START)), (HIGH, LOW));
 }
 
-/// Offset 0 moves the device to the written address, offset 4 resets the VM, and
-/// offset 8 reads as 0x55. Any write also sets `stop`, if there is one.
+/// A device whose BAR reads as 0x55. Any write to its registers also sets `stop`, if
+/// there is one.
 struct Movable {
-    address: AtomicU32,
+    space: Mutex<ConfigSpace>,
     stop: Option<Arc<AtomicBool>>,
 }
 
-impl Device for Movable {
-    fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
-        if offset == 8 {
-            data.fill(0x55);
-        }
-        None
+impl PciFunction for Movable {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.space.lock().unwrap().read(offset, data);
     }
 
-    fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
         if let Some(stop) = &self.stop {
             stop.store(true, Ordering::Release);
         }
-        match offset {
-            0 => {
-                let to = u32::from_le_bytes(data.try_into().ok()?);
-                let from = self.address.swap(to, Ordering::Relaxed);
-                Some(ConfigChange::MoveMmio {
-                    from: from.into(),
-                    to: to.into(),
-                })
-            }
-            4 => Some(ConfigChange::Reset),
-            _ => None,
-        }
+        self.space.lock().unwrap().write(offset, data)
+    }
+
+    fn decoding(&self) -> Decoding {
+        self.space.lock().unwrap().decoding()
+    }
+
+    fn bar_read(&self, _: u8, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        data.fill(0x55);
+        None
     }
 }
 
-// `edi` is the old and `ebx` the new address of the device.
+// `edi` is the old and `ebx` the new address of the device, whose register for the
+// address is selected.
 guest_code!(
     move_device,
     ".code64",
-    "mov [rdi], ebx",
+    "mov eax, ebx",
+    "mov edx, 0xcfc",
+    "out dx, eax",
     "mov r8d, [rdi + 8]",
     "mov r9d, [rbx + 8]",
-    "mov [rbx + 4], eax",
+    "mov edx, 0xcf9",
+    "mov al, 6",
+    "out dx, al",
     "out 0xf4, al",
 );
 
@@ -826,7 +833,7 @@ guest_code!(
 fn move_device_and_reset(stop_on_write: bool) {
     const OLD: u32 = 0xc000_0000;
     const NEW: u32 = 0xc000_4000;
-    let map = AddressMap::direct_boot(2 << 20).unwrap();
+    let map = AddressMap::direct_boot(2 << 20, address_bits()).unwrap();
     let vm = vm_with(&map);
     let mut vcpu = vcpu(&vm, 0, move_device(), |r| {
         enter_long_mode(&vm, r);
@@ -839,24 +846,36 @@ fn move_device_and_reset(stop_on_write: bool) {
         r.general.rbx = NEW.into();
     });
 
+    let mut space = ConfigSpace::new(&Identity::default());
+    let kind = BarKind::Memory32;
+    space.add_bar(0, Bar { kind, size: 0x1000 });
+    space.set(0x10, OLD.to_le_bytes());
+    space.set(0x04, [0b010]);
     let stop = Arc::new(AtomicBool::new(false));
     let device = Movable {
-        address: AtomicU32::new(OLD),
+        space: Mutex::new(space),
         stop: stop_on_write.then(|| Arc::clone(&stop)),
     };
+    let mut root = PciRoot::new();
+    root.add(1, Arc::new(device)).unwrap();
     let (bus, mut editor) = DeviceBus::new(map);
-    editor
-        .add_mmio(OLD.into(), 0x1000, Arc::new(device))
-        .unwrap();
+    root.attach(&mut editor).unwrap();
+    // Register 0x10 of slot 1.
+    let select = bus.port_write(0xcf8, &0x8000_0810_u32.to_le_bytes());
+    assert_eq!(select, None);
+    let read = |address: u32| {
+        let mut value = [0xff];
+        assert_eq!(bus.mmio_read(address.into(), &mut value), None);
+        value[0]
+    };
+    assert_eq!((read(OLD), read(NEW)), (0x55, 0xff));
     let (handle, control) = Control::new(editor);
     let control = std::thread::spawn(move || control.run());
 
     if stop_on_write {
         // "Requested" includes that the move is complete.
         assert_eq!(vcpu.run(&bus, &handle, &stop).unwrap(), Stop::Requested);
-        let mut value = [0xff];
-        assert_eq!(bus.mmio_read(u64::from(NEW) + 8, &mut value), None);
-        assert_eq!(value, [0x55]);
+        assert_eq!((read(OLD), read(NEW)), (0xff, 0x55));
         stop.store(false, Ordering::Release);
     }
     // The vCPU that asked for a reset does not run any further.

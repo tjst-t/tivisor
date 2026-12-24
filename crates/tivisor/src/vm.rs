@@ -32,8 +32,8 @@ pub enum VmError {
     AllocateRam(std::io::Error),
     /// The thread for delayed interrupts could not be started.
     StartThread(std::io::Error),
-    /// The host CPU cannot give the guest RAM at such high addresses.
-    RamTooHigh {
+    /// The host CPU cannot give the guest RAM or BARs at such high addresses.
+    AddressTooHigh {
         /// The range that does not fit.
         range: AddressRange,
         /// Number of physical address bits that guests can use on this host.
@@ -54,9 +54,10 @@ impl fmt::Display for VmError {
             Self::Kvm { operation, source } => write!(f, "cannot {operation}: {source}"),
             Self::AllocateRam(e) => write!(f, "cannot allocate guest RAM: {e}"),
             Self::StartThread(e) => write!(f, "cannot start a thread: {e}"),
-            Self::RamTooHigh { range, bits } => write!(
+            Self::AddressTooHigh { range, bits } => write!(
                 f,
-                "RAM at {range} needs more than the {bits} physical address bits of this host"
+                "RAM or BARs at {range} need more than the {bits} physical address bits of this \
+                 host; give the VM less RAM"
             ),
             Self::NotRam { address, len } => {
                 write!(f, "{len} bytes at {address:#x} are not inside guest RAM")
@@ -70,7 +71,7 @@ impl std::error::Error for VmError {
         match self {
             Self::Kvm { source, .. } => Some(source),
             Self::AllocateRam(e) | Self::StartThread(e) => Some(e),
-            Self::RamTooHigh { .. } | Self::NotRam { .. } => None,
+            Self::AddressTooHigh { .. } | Self::NotRam { .. } => None,
         }
     }
 }
@@ -112,8 +113,9 @@ impl VmBuilder {
             .map_err(kvm_error("read the supported CPUID"))?;
         let ranges = map.ram_ranges();
         let bits = cpuid::physical_address_bits(&supported_cpuid);
-        if let Some(&range) = ranges.iter().find(|r| (r.end() - 1) >> bits != 0) {
-            return Err(VmError::RamTooHigh { range, bits });
+        let used = ranges.iter().copied().chain(map.pci_windows().memory_64);
+        if let Some(range) = used.into_iter().find(|r| (r.end() - 1) >> bits != 0) {
+            return Err(VmError::AddressTooHigh { range, bits });
         }
         let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
         // Creation can be interrupted when the host is busy.
@@ -257,7 +259,7 @@ mod tests {
     #[test]
     fn devices_can_keep_the_ram() {
         let host = Host::open().unwrap();
-        let map = AddressMap::direct_boot(64 << 20).unwrap();
+        let map = AddressMap::direct_boot(64 << 20, host.guest_address_bits().unwrap()).unwrap();
         let vm = VmBuilder::new(&host, &map).unwrap().build();
         let ram = vm.ram();
         vm.write_ram(0x1000, &[7]).unwrap();

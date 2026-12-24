@@ -170,7 +170,8 @@ impl std::error::Error for BootError {
 /// The tables for the kernel describe the interrupt controllers, the power management
 /// and the PCI root, so the caller also has to call
 /// [`Interrupts::attach`](crate::interrupts::Interrupts::attach),
-/// [`PowerManagement::attach`](crate::power::PowerManagement::attach) and
+/// [`PowerManagement::attach`](crate::power::PowerManagement::attach),
+/// [`PciRoot::configure`](crate::pci::PciRoot::configure) and
 /// [`PciRoot::attach`](crate::pci::PciRoot::attach).
 pub fn boot(vm: &Vm, vcpu: &mut Vcpu, source: &LinuxBoot) -> Result<(), BootError> {
     let plan = Plan::new(vm.address_map(), source)?;
@@ -530,7 +531,7 @@ mod tests {
             initramfs,
             command_line,
         };
-        Plan::new(&AddressMap::direct_boot(ram).unwrap(), &source)
+        Plan::new(&AddressMap::direct_boot(ram, 46).unwrap(), &source)
     }
 
     /// The error for an image with one changed field.
@@ -722,7 +723,7 @@ mod tests {
 
     #[test]
     fn e820_matches_the_layout() {
-        let map = AddressMap::direct_boot(4 * GIB).unwrap();
+        let map = AddressMap::direct_boot(4 * GIB, 46).unwrap();
         assert_eq!(
             e820_ranges(&map),
             [

@@ -10,22 +10,27 @@ use std::fmt;
 use std::sync::{Arc, PoisonError, RwLock, mpsc};
 
 use crate::address_map::AddressMap;
+use crate::pci_layout::PciLayout;
 use crate::range_map::{AddressRange, RangeError, RangeMap};
 
 /// A change of the VM that a device asks for but must not make itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigChange {
-    /// Move the MMIO range that begins at `from` so that it begins at `to`.
-    MoveMmio {
-        /// Current first address.
-        from: u64,
-        /// New first address.
-        to: u64,
-    },
+    /// Place the BARs and MMCONFIG again, because registers that decide about them or
+    /// about a bus master have changed (S-E4). The control thread reads the registers
+    /// itself.
+    UpdatePci,
     /// Reset the VM.
     Reset,
     /// End the VM, because the guest turned its power off.
     PowerOff,
+}
+
+/// The two kinds of addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Space {
+    Memory,
+    Ports,
 }
 
 /// Receives port and MMIO accesses of the guest.
@@ -77,10 +82,8 @@ pub trait Device: Send + Sync {
 pub enum BusError {
     /// The range is invalid or overlaps another device.
     Range(RangeError),
-    /// The address map has no region for devices that contains the range.
+    /// The address map does not intend the range for this use.
     NotForDevices(AddressRange),
-    /// No device begins at this address.
-    NoDevice(u64),
 }
 
 impl From<RangeError> for BusError {
@@ -94,7 +97,6 @@ impl fmt::Display for BusError {
         match self {
             Self::Range(e) => write!(f, "cannot place a device: {e}"),
             Self::NotForDevices(range) => write!(f, "{range} is not reserved for devices"),
-            Self::NoDevice(address) => write!(f, "no device begins at {address:#x}"),
         }
     }
 }
@@ -132,6 +134,7 @@ impl DeviceBus {
             map,
             current: Arc::clone(&current),
             unused,
+            pci: None,
         };
         (Self(current), editor)
     }
@@ -190,10 +193,15 @@ pub struct BusEditor {
     current: Current,
     /// Disconnected once the current table is dropped.
     unused: mpsc::Receiver<Infallible>,
+    /// The PCI functions, whose BARs come and go.
+    pub(crate) pci: Option<PciLayout>,
 }
 
+/// A range and what belongs there.
+pub(crate) type Placed = (Space, AddressRange, Arc<dyn Device>);
+
 impl BusEditor {
-    /// Adds a device at `len` I/O ports from `start`.
+    /// Adds a device at `len` I/O ports from `start`. It stays there.
     pub fn add_ports(
         &mut self,
         start: u16,
@@ -204,16 +212,13 @@ impl BusEditor {
         if range.end() > 1 << 16 {
             return Err(RangeError::TooHigh(range).into());
         }
-        let table = table(&self.current);
-        let mut ports = table.ports.clone();
-        ports.insert(range, device)?;
-        let mmio = table.mmio.clone();
-        drop(table);
-        self.publish(ports, mmio);
-        Ok(())
+        if !self.map.accepts_fixed_ports(range) {
+            return Err(BusError::NotForDevices(range));
+        }
+        self.insert([(Space::Ports, range, device)])
     }
 
-    /// Adds a device at `len` guest physical addresses from `start`.
+    /// Adds a device at `len` guest physical addresses from `start`. It stays there.
     pub fn add_mmio(
         &mut self,
         start: u64,
@@ -221,29 +226,50 @@ impl BusEditor {
         device: Arc<dyn Device>,
     ) -> Result<(), BusError> {
         let range = AddressRange::new(start, len)?;
-        self.edit_mmio(|map, mmio| insert_mmio(map, mmio, range, device))
+        if !self.map.accepts_fixed_device(range) {
+            return Err(BusError::NotForDevices(range));
+        }
+        self.insert([(Space::Memory, range, device)])
     }
 
-    /// Moves the MMIO range that begins at `from` to `to`.
-    pub(crate) fn move_mmio(&mut self, from: u64, to: u64) -> Result<(), BusError> {
-        self.edit_mmio(|map, mmio| {
-            let (old, device) = mmio.remove(from).ok_or(BusError::NoDevice(from))?;
-            insert_mmio(map, mmio, AddressRange::new(to, old.len())?, device)
-        })
+    pub(crate) fn map(&self) -> &AddressMap {
+        &self.map
     }
 
-    /// Publishes a changed copy of the MMIO table, unless `edit` fails.
-    fn edit_mmio(
+    /// Adds devices at ranges that the caller has checked with the address map.
+    pub(crate) fn insert(
         &mut self,
-        edit: impl FnOnce(&AddressMap, &mut DeviceMap) -> Result<(), BusError>,
+        devices: impl IntoIterator<Item = Placed>,
     ) -> Result<(), BusError> {
-        let table = table(&self.current);
-        let mut mmio = table.mmio.clone();
-        edit(&self.map, &mut mmio)?;
-        let ports = table.ports.clone();
-        drop(table);
+        let [mut mmio, mut ports] = self.copy();
+        for (space, range, device) in devices {
+            let table = match space {
+                Space::Memory => &mut mmio,
+                Space::Ports => &mut ports,
+            };
+            table.insert(range, device)?;
+        }
         self.publish(ports, mmio);
         Ok(())
+    }
+
+    /// Removes the devices at these ranges.
+    pub(crate) fn remove(&mut self, ranges: impl IntoIterator<Item = (Space, AddressRange)>) {
+        let [mut mmio, mut ports] = self.copy();
+        for (space, range) in ranges {
+            let table = match space {
+                Space::Memory => &mut mmio,
+                Space::Ports => &mut ports,
+            };
+            table.remove(range.start());
+        }
+        self.publish(ports, mmio);
+    }
+
+    /// Copies of the tables for memory and for ports.
+    fn copy(&self) -> [DeviceMap; 2] {
+        let table = table(&self.current);
+        [table.mmio.clone(), table.ports.clone()]
     }
 
     /// Replaces the table and waits until the old one is not used any more.
@@ -264,23 +290,12 @@ impl BusEditor {
     }
 }
 
-fn insert_mmio(
-    map: &AddressMap,
-    mmio: &mut DeviceMap,
-    range: AddressRange,
-    device: Arc<dyn Device>,
-) -> Result<(), BusError> {
-    if !map.accepts_device(range) {
-        return Err(BusError::NotForDevices(range));
-    }
-    Ok(mmio.insert(range, device)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const WINDOW: u64 = 0xc000_0000;
+    /// The region for the TPM, which has 6 pages.
+    const TPM: u64 = 0xfed4_0000;
 
     /// Reads return the offset.
     struct Offset;
@@ -296,7 +311,7 @@ mod tests {
     }
 
     fn bus() -> (DeviceBus, BusEditor) {
-        DeviceBus::new(AddressMap::direct_boot(2 << 20).unwrap())
+        DeviceBus::new(AddressMap::direct_boot(2 << 20, 46).unwrap())
     }
 
     fn mmio(bus: &DeviceBus, address: u64) -> [u8; 2] {
@@ -308,58 +323,69 @@ mod tests {
     #[test]
     fn only_accesses_inside_one_device_reach_it() {
         let (bus, mut editor) = bus();
-        editor.add_mmio(WINDOW, 0x10, Arc::new(Offset)).unwrap();
-        editor.add_mmio(WINDOW + 0x10, 8, Arc::new(Offset)).unwrap();
-        assert_eq!(mmio(&bus, WINDOW + 0xe), [0xe; 2]);
-        assert_eq!(mmio(&bus, WINDOW + 0x10), [0; 2]);
-        for address in [WINDOW - 1, WINDOW + 0xf, WINDOW + 0x17, u64::MAX] {
+        editor.add_mmio(TPM, 0x10, Arc::new(Offset)).unwrap();
+        editor.add_mmio(TPM + 0x10, 8, Arc::new(Offset)).unwrap();
+        assert_eq!(mmio(&bus, TPM + 0xe), [0xe; 2]);
+        assert_eq!(mmio(&bus, TPM + 0x10), [0; 2]);
+        for address in [TPM - 1, TPM + 0xf, TPM + 0x17, u64::MAX] {
             assert_eq!(mmio(&bus, address), [0xff; 2], "{address:#x}");
         }
 
-        editor.add_ports(0xfffc, 4, Arc::new(Offset)).unwrap();
+        editor.add_ports(0xffc, 4, Arc::new(Offset)).unwrap();
         let mut data = [0xff; 2];
-        assert_eq!(bus.port_read(0xfffe, &mut data), None);
+        assert_eq!(bus.port_read(0xffe, &mut data), None);
         assert_eq!(data, [2; 2]);
         let mut data = [0xff; 2];
-        assert_eq!(bus.port_read(0xffff, &mut data), None);
+        assert_eq!(bus.port_read(0xfff, &mut data), None);
         assert_eq!(data, [0xff; 2]);
     }
 
     #[test]
     fn failed_changes_have_no_effect() {
         let (bus, mut editor) = bus();
-        editor.add_mmio(WINDOW, 0x1000, Arc::new(Offset)).unwrap();
-        editor
-            .add_mmio(WINDOW + 0x1000, 0x1000, Arc::new(Offset))
-            .unwrap();
-
-        let mut fails = |to| editor.move_mmio(WINDOW, to).unwrap_err();
+        editor.add_mmio(TPM, 0x1000, Arc::new(Offset)).unwrap();
+        let mut fails = |start, len| {
+            let error = editor.add_mmio(start, len, Arc::new(Offset));
+            error.unwrap_err()
+        };
         assert!(matches!(
-            fails(WINDOW + 0x800),
+            fails(TPM + 0x800, 0x1000),
             BusError::Range(RangeError::Overlap { .. })
         ));
         assert!(matches!(
-            fails(u64::MAX - 1),
+            fails(u64::MAX - 1, 0x1000),
             BusError::Range(RangeError::Invalid { .. })
         ));
-        for to in [0x1000, 0xdfff_f800, 0xfee0_0000, 0xfef0_0000] {
-            assert!(matches!(fails(to), BusError::NotForDevices(_)), "{to:#x}");
+        // RAM, the window for BARs, MMCONFIG, and the addresses of the LAPIC and of KVM.
+        for start in [0x1000, 0xc000_0000, 0xe000_0000, 0xfee0_0000, 0xfef0_0000] {
+            assert!(
+                matches!(fails(start, 0x1000), BusError::NotForDevices(_)),
+                "{start:#x}"
+            );
         }
-        assert_eq!(editor.move_mmio(5, WINDOW), Err(BusError::NoDevice(5)));
-        assert!(editor.add_ports(0xffff, 2, Arc::new(Offset)).is_err());
+        // The first is outside the address space, and the others are for BARs.
+        for (start, len) in [(0xffff, 2), (0xffff, 1), (0xfff, 2)] {
+            assert!(editor.add_ports(start, len, Arc::new(Offset)).is_err());
+        }
 
-        assert_eq!(mmio(&bus, WINDOW + 4), [4; 2]);
-        assert_eq!(mmio(&bus, WINDOW + 0x1004), [4; 2]);
+        // The second of these overlaps the device, so the first is not added either.
+        let range = |start| AddressRange::new(start, 0x1000).unwrap();
+        let device = |start| (Space::Memory, range(start), Arc::new(Offset) as _);
+        assert!(editor.insert([device(TPM + 0x1000), device(TPM)]).is_err());
+        assert_eq!(mmio(&bus, TPM + 0x1004), [0xff; 2]);
+        assert_eq!(mmio(&bus, TPM + 4), [4; 2]);
     }
 
     #[test]
-    fn a_range_can_move_over_its_old_place() {
+    fn a_range_can_be_used_again() {
         let (bus, mut editor) = bus();
-        editor.add_mmio(WINDOW, 0x1000, Arc::new(Offset)).unwrap();
-        editor.move_mmio(WINDOW, WINDOW + 0x800).unwrap();
-        assert_eq!(mmio(&bus, WINDOW), [0xff; 2]);
-        assert_eq!(mmio(&bus, WINDOW + 0x1001), [1; 2]);
-        // The old range is free again.
-        editor.add_mmio(WINDOW, 0x800, Arc::new(Offset)).unwrap();
+        editor.add_mmio(TPM, 0x1000, Arc::new(Offset)).unwrap();
+        let old = AddressRange::new(TPM, 0x1000).unwrap();
+        editor.remove([(Space::Memory, old)]);
+        assert_eq!(mmio(&bus, TPM), [0xff; 2]);
+        editor
+            .add_mmio(TPM + 0x800, 0x1000, Arc::new(Offset))
+            .unwrap();
+        assert_eq!(mmio(&bus, TPM + 0x801), [1; 2]);
     }
 }

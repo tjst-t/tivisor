@@ -77,17 +77,16 @@ pub(crate) fn ports(start: u16, len: u8) -> Vec<u8> {
     vec![0x47, 1, low, high, low, high, 1, len]
 }
 
-/// `Memory32Fixed (ReadWrite, start, len)`: addresses that the device itself uses.
-/// They must be below 4 GiB.
+/// `Memory32Fixed (ReadWrite, start, len)`, or `QWordMemory` above 4 GiB: addresses that
+/// the device itself uses.
 pub(crate) fn fixed_memory(range: AddressRange) -> Vec<u8> {
-    let number = |value| {
-        let value = u32::try_from(value).expect("the range is below 4 GiB");
-        value.to_le_bytes()
+    let (Ok(start), Ok(len)) = (u32::try_from(range.start()), u32::try_from(range.len())) else {
+        return address_space(Window::Memory, range, FIXED | CONSUMER);
     };
     [
         &[0x86, 9, 0, 1][..],
-        &number(range.start()),
-        &number(range.len()),
+        &start.to_le_bytes(),
+        &len.to_le_bytes(),
     ]
     .concat()
 }
@@ -103,8 +102,15 @@ pub(crate) enum Window {
 /// `WordBusNumber`, `WordIO`, `DWordMemory` or `QWordMemory`: a range that a bridge
 /// passes on to the devices behind it.
 pub(crate) fn window(kind: Window, range: AddressRange) -> Vec<u8> {
-    // The bridge produces the range, decodes all of it, and both ends are fixed.
-    const FLAGS: u8 = 1 << 2 | 1 << 3;
+    address_space(kind, range, FIXED)
+}
+
+/// The range can neither move nor change its size.
+const FIXED: u8 = 1 << 2 | 1 << 3;
+/// The device uses the range itself instead of passing it on.
+const CONSUMER: u8 = 1 << 0;
+
+fn address_space(kind: Window, range: AddressRange, flags: u8) -> Vec<u8> {
     let (kind, kind_flags) = match kind {
         Window::Memory => (0, 1), // read-write, not cacheable
         Window::Ports => (1, 3),  // the entire range
@@ -116,7 +122,7 @@ pub(crate) fn window(kind: Window, range: AddressRange) -> Vec<u8> {
         ..=0xffff_ffff => (0x87, 4),
         _ => (0x8a, 8),
     };
-    let mut descriptor = vec![tag, 3 + 5 * width as u8, 0, kind, FLAGS, kind_flags];
+    let mut descriptor = vec![tag, 3 + 5 * width as u8, 0, kind, flags, kind_flags];
     // Granularity, first, last, translation and length.
     for value in [0, range.start(), last, 0, range.len()] {
         descriptor.extend(&value.to_le_bytes()[..width]);
@@ -179,6 +185,19 @@ mod tests {
             b"\x12\x05\x02\x00\x0a\x07"
         );
         assert_eq!(resources(&[]), [0x11, 5, 0x0a, 2, 0x79, 0]);
+    }
+
+    #[test]
+    fn fixed_memory_can_be_above_4_gib() {
+        assert_eq!(
+            fixed_memory(range(0xe000_0000, 0x1000_0000)),
+            b"\x86\x09\0\x01\0\0\0\xe0\0\0\0\x10"
+        );
+        let high = fixed_memory(range(0xfd_0000_0000, 0x3_0000_0000));
+        assert_eq!(high[..6], [0x8a, 43, 0, 0, 0b1101, 1]);
+        assert_eq!(high.len(), 46);
+        assert_eq!(high[14..22], 0xfd_0000_0000_u64.to_le_bytes());
+        assert_eq!(high[22..30], 0xff_ffff_ffff_u64.to_le_bytes());
     }
 
     #[test]

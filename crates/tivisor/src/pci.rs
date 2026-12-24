@@ -5,11 +5,15 @@
 //! that.
 
 use std::fmt;
+use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::address_map::PCI_CONFIG;
+use crate::address_map::{AddressMap, PCI_CONFIG};
+use crate::bars::{self, BarId, BarsDoNotFit};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
-use crate::config_space::{ConfigSpace, Identity};
+use crate::config_space::{ConfigSpace, Decoding, Identity};
+use crate::pci_layout::PciLayout;
+use crate::range_map::AddressRange;
 
 /// The address register, followed by the data register. The reset control register is
 /// at the second port.
@@ -17,18 +21,69 @@ pub(crate) const CONFIG_PORTS: u16 = 0xcf8;
 pub(crate) const CONFIG_PORTS_LEN: u8 = 8;
 
 /// Number of device numbers on a bus.
-const SLOTS: usize = 32;
+pub(crate) const SLOTS: usize = 32;
 
 /// A PCI function as its bus sees it.
 ///
-/// The bus passes only accesses of 1, 2 or 4 bytes that do not cross a multiple of 4.
-/// `offset` is less than 4096. Otherwise the rules of [`Device`] apply.
+/// Several vCPUs can access a function at the same time, and the rules of [`Device`]
+/// apply. The control thread calls the methods after `bar_write`, one at a time. They
+/// must return soon too, and must not wait for I/O.
 pub trait PciFunction: Send + Sync {
     /// Reads from the configuration space.
+    ///
+    /// The bus passes only accesses of 1, 2 or 4 bytes that do not cross a multiple of
+    /// 4. `offset` is less than 4096.
     fn config_read(&self, offset: usize, data: &mut [u8]);
-    /// Writes to the configuration space.
+
+    /// Writes to the configuration space, under the same conditions. It must return
+    /// [`ConfigChange::UpdatePci`] whenever the result of `decoding` has changed.
     #[must_use = "the device needs this change"]
     fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange>;
+
+    /// What the registers say now. The BARs that exist never change.
+    fn decoding(&self) -> Decoding;
+
+    /// Reads from the BAR whose first register has the index `bar`.
+    fn bar_read(&self, bar: u8, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        let _ = (bar, offset, data);
+        None
+    }
+
+    /// Writes to a BAR.
+    fn bar_write(&self, bar: u8, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        let _ = (bar, offset, data);
+        None
+    }
+
+    /// Registers what the host kernel needs to know about a BAR that is about to
+    /// respond at `range`, such as eventfds and memory. Returns the number of slow
+    /// operations (D-28).
+    ///
+    /// After an error the BAR does not respond, and nothing may stay registered. The
+    /// device counts as broken (S-E5). A device that works without the registration
+    /// should do so instead of returning an error.
+    fn attach_bar(&self, bar: u8, range: AddressRange) -> io::Result<u32> {
+        let _ = (bar, range);
+        Ok(0)
+    }
+
+    /// Reverts `attach_bar`. An error ends the VM. vCPUs can still access the BAR
+    /// until this returns, and a moment longer.
+    fn detach_bar(&self, bar: u8, range: AddressRange) -> io::Result<u32> {
+        let _ = (bar, range);
+        Ok(0)
+    }
+
+    /// Called after some BARs of the function began to respond at new addresses.
+    /// Notifications may have been lost before that, so a device with queues must look
+    /// at all of them once.
+    fn bars_attached(&self) {}
+
+    /// Called after the guest changed whether the function may access RAM and send
+    /// interrupts (S-E7). At first it may not.
+    fn bus_master_changed(&self, enabled: bool) {
+        let _ = enabled;
+    }
 }
 
 /// A function that does nothing but follow the rules of its registers.
@@ -38,8 +93,11 @@ impl PciFunction for Mutex<ConfigSpace> {
     }
 
     fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
-        lock(self).write(offset, data);
-        None
+        lock(self).write(offset, data)
+    }
+
+    fn decoding(&self) -> Decoding {
+        lock(self).decoding()
     }
 }
 
@@ -61,6 +119,7 @@ impl std::error::Error for SlotUnavailable {}
 
 /// PCI bus 0 with the host bridge. There are no other buses.
 pub struct PciRoot {
+    host_bridge: Arc<HostBridge>,
     /// Function 0 of each device. No device has more functions.
     slots: [Option<Arc<dyn PciFunction>>; SLOTS],
 }
@@ -72,11 +131,13 @@ impl Default for PciRoot {
 }
 
 impl PciRoot {
-    /// Creates a bus with only the host bridge, which is device 0.
+    /// Creates a bus with only the host bridge, which is device 0. MMCONFIG does not
+    /// respond until firmware enables it.
     pub fn new() -> Self {
+        let host_bridge = Arc::new(HostBridge::new());
         let mut slots = [const { None }; SLOTS];
-        slots[0] = Some(Arc::new(Mutex::new(host_bridge())) as _);
-        Self { slots }
+        slots[0] = Some(Arc::<HostBridge>::clone(&host_bridge) as _);
+        Self { host_bridge, slots }
     }
 
     /// Adds a device with one function. Its slot must stay the same as long as the VM
@@ -91,20 +152,62 @@ impl PciRoot {
         }
     }
 
+    /// Does what firmware would do, for guests without it (S-K3): enables MMCONFIG and
+    /// chooses an address for every BAR. The BARs stay disabled until a driver needs
+    /// them. `map` must be the layout of the VM.
+    ///
+    /// Call this after all devices were added.
+    pub fn configure(&self, map: &AddressMap) -> Result<(), BarsDoNotFit> {
+        const BARS: usize = 0x10;
+        let mut bars = Vec::new();
+        for (slot, function) in self.functions() {
+            for (index, bar) in (0..).zip(function.decoding().bars) {
+                bars.extend(bar.map(|(bar, _)| (BarId { slot, bar: index }, bar)));
+            }
+        }
+        for (id, address) in bars::assign(&bars, &map.pci_windows())? {
+            let function = self.slots[usize::from(id.slot)].as_ref();
+            let function = function.expect("this function has the BAR");
+            let register = BARS + usize::from(id.bar) * 4;
+            let [low, high] = [address as u32, (address >> 32) as u32];
+            // Nothing is attached yet, so there is nothing to update.
+            let _ = function.config_write(register, &low.to_le_bytes());
+            if high != 0 {
+                let _ = function.config_write(register + 4, &high.to_le_bytes());
+            }
+        }
+        self.host_bridge.enable_mmconfig();
+        Ok(())
+    }
+
     /// Makes the configuration space available to the guest, through the ports and
     /// through MMCONFIG. Every VM needs this once, because the ACPI tables describe it.
     pub fn attach(self, editor: &mut BusEditor) -> Result<(), BusError> {
+        if !editor.map().has_pci_config() {
+            return Err(BusError::NotForDevices(PCI_CONFIG));
+        }
         let root = Arc::new(self);
         let ports = ConfigPorts {
             root: Arc::clone(&root),
             registers: Mutex::default(),
         };
         editor.add_ports(CONFIG_PORTS, CONFIG_PORTS_LEN.into(), Arc::new(ports))?;
-        editor.add_mmio(
-            PCI_CONFIG.start(),
-            PCI_CONFIG.len(),
-            Arc::new(Mmconfig(root)),
-        )
+        let mut layout = PciLayout::new(root);
+        let result = layout.update(editor);
+        result.expect("nothing was attached that could fail to detach");
+        editor.pci = Some(layout);
+        Ok(())
+    }
+
+    /// All functions with their slots.
+    pub(crate) fn functions(&self) -> impl Iterator<Item = (u8, &Arc<dyn PciFunction>)> {
+        let slots = (0..).zip(&self.slots);
+        slots.filter_map(|(slot, function)| Some((slot, function.as_ref()?)))
+    }
+
+    /// Whether MMCONFIG responds at [`PCI_CONFIG`].
+    pub(crate) fn mmconfig_enabled(&self) -> bool {
+        self.host_bridge.mmconfig_enabled()
     }
 
     /// Finds the function and the register for an offset in MMCONFIG. Nothing is found
@@ -136,28 +239,68 @@ impl PciRoot {
 }
 
 /// The host bridge of the Q35 family, which firmware looks for (S-F2).
-fn host_bridge() -> ConfigSpace {
-    const COMMAND: usize = 0x04;
-    const MEMORY_AND_BUS_MASTER: u16 = 1 << 1 | 1 << 2;
-    const PCIEXBAR: usize = 0x60;
-    // Bits 1 and 2 are 0 for a size of 256 MiB.
-    const ENABLED: u64 = 1 << 0;
-    const { assert!(PCI_CONFIG.len() == 256 << 20) };
+struct HostBridge(Mutex<ConfigSpace>);
 
-    let mut space = ConfigSpace::new(&Identity {
-        vendor: 0x8086,
-        device: 0x29c0,
-        class: [0x06, 0x00, 0x00],
-        ..Identity::default()
-    });
-    // Always on, as in the real device.
-    space.set(COMMAND, MEMORY_AND_BUS_MASTER.to_le_bytes());
-    // The position of MMCONFIG, which is fixed (S-K3).
-    space.set(PCIEXBAR, (PCI_CONFIG.start() | ENABLED).to_le_bytes());
-    space
+impl HostBridge {
+    const PCIEXBAR: usize = 0x60;
+    /// Bit 0 enables MMCONFIG. Bits 1 and 2 are 0 for a size of 256 MiB.
+    const ENABLED: u64 = PCI_CONFIG.start() | 1 << 0;
+
+    fn new() -> Self {
+        const COMMAND: usize = 0x04;
+        const MEMORY_AND_BUS_MASTER: u16 = 1 << 1 | 1 << 2;
+        // The enable bit, the size, and the address in units of 64 MiB, which is the
+        // smallest size.
+        const WRITABLE: u64 = 0x7f_fc00_0007;
+        const { assert!(PCI_CONFIG.len() == 256 << 20) };
+
+        let mut space = ConfigSpace::new(&Identity {
+            vendor: 0x8086,
+            device: 0x29c0,
+            class: [0x06, 0x00, 0x00],
+            ..Identity::default()
+        });
+        // Always on, as in the real device.
+        space.make_writable(COMMAND, [0; 2]);
+        space.set(COMMAND, MEMORY_AND_BUS_MASTER.to_le_bytes());
+        space.make_writable(Self::PCIEXBAR, WRITABLE.to_le_bytes());
+        Self(Mutex::new(space))
+    }
+
+    fn enable_mmconfig(&self) {
+        lock(&self.0).set(Self::PCIEXBAR, Self::ENABLED.to_le_bytes());
+    }
+
+    /// Whether the register selects the only position and size that exist. With any
+    /// other value MMCONFIG is nowhere (D-28).
+    fn is_enabled(space: &ConfigSpace) -> bool {
+        u64::from_le_bytes(space.get(Self::PCIEXBAR)) == Self::ENABLED
+    }
+
+    fn mmconfig_enabled(&self) -> bool {
+        Self::is_enabled(&lock(&self.0))
+    }
 }
 
-struct Mmconfig(Arc<PciRoot>);
+impl PciFunction for HostBridge {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        lock(&self.0).read(offset, data);
+    }
+
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        let mut space = lock(&self.0);
+        let before = Self::is_enabled(&space);
+        let change = space.write(offset, data);
+        let changed = Self::is_enabled(&space) != before;
+        change.or(changed.then_some(ConfigChange::UpdatePci))
+    }
+
+    fn decoding(&self) -> Decoding {
+        lock(&self.0).decoding()
+    }
+}
+
+pub(crate) struct Mmconfig(pub(crate) Arc<PciRoot>);
 
 impl Device for Mmconfig {
     fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
@@ -248,8 +391,8 @@ impl Device for ConfigPorts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::address_map::AddressMap;
     use crate::bus::{Bus, DeviceBus};
+    use crate::config_space::{Bar, BarKind};
 
     const SLOT: u8 = 3;
     const DATA_PORT: u16 = 0xcfc;
@@ -269,21 +412,36 @@ mod tests {
     struct Machine {
         bus: DeviceBus,
         function: Arc<Mutex<ConfigSpace>>,
-        _editor: BusEditor,
+        editor: Mutex<BusEditor>,
     }
 
     impl Machine {
         fn new() -> Self {
-            let (bus, mut editor) = DeviceBus::new(AddressMap::direct_boot(2 << 20).unwrap());
+            let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+            let (bus, mut editor) = DeviceBus::new(map.clone());
             let function = Arc::new(Mutex::new(test_function()));
             let mut root = PciRoot::new();
             root.add(SLOT, Arc::<Mutex<_>>::clone(&function)).unwrap();
+            root.configure(&map).unwrap();
             root.attach(&mut editor).unwrap();
             Self {
                 bus,
                 function,
-                _editor: editor,
+                editor: Mutex::new(editor),
             }
+        }
+
+        /// Does the work of the control thread. Returns whether there was a change.
+        fn apply(&self, change: Option<ConfigChange>) -> bool {
+            let Some(change) = change else {
+                return false;
+            };
+            assert_eq!(change, ConfigChange::UpdatePci);
+            let mut editor = self.editor.lock().unwrap();
+            let mut layout = editor.pci.take().unwrap();
+            layout.update(&mut editor).unwrap();
+            editor.pci = Some(layout);
+            true
         }
 
         fn set_address(&self, address: u32) {
@@ -320,7 +478,7 @@ mod tests {
                 }
                 Way::Mmconfig => self.bus.mmio_write(at.mmconfig_address(), data),
             };
-            assert_eq!(result, None);
+            self.apply(result);
         }
 
         fn function(&self) -> ConfigSpace {
@@ -380,7 +538,7 @@ mod tests {
                 function: 0,
                 register,
             };
-            machine.write(way, at(0x60), &[0; 4]);
+            machine.write(way, at(0x04), &[0; 4]);
             for (register, value) in [
                 (0x00, [0x86, 0x80, 0xc0, 0x29]),
                 (0x04, [6, 0, 0, 0]),
@@ -408,7 +566,7 @@ mod tests {
                     let data: Vec<_> = (0..len).map(|i| (n * 7 + i * 31 + len) as u8).collect();
                     let at = register(offset as u16);
                     machine.write(written, at, &data);
-                    expected.write(offset, &data);
+                    let _ = expected.write(offset, &data);
                     assert_eq!(machine.function(), expected, "{at:?} {len}");
                     let value = machine.read(other, at, len);
                     assert_eq!(value, machine.read(written, at, len), "{at:?} {len}");
@@ -542,6 +700,131 @@ mod tests {
         machine.set_address(0xffff_ffff);
     }
 
+    /// Writes as firmware does, through the ports. Returns whether MMCONFIG responds.
+    fn set_pciexbar(machine: &Machine, offset: u16, data: &[u8]) -> bool {
+        let at = |register| Place {
+            bus: 0,
+            slot: 0,
+            function: 0,
+            register,
+        };
+        machine.write(Way::Ports, at(0x60 + offset), data);
+        let mut id = [0xff; 4];
+        let result = machine.bus.mmio_read(at(0).mmconfig_address(), &mut id);
+        assert_eq!(result, None);
+        id != [0xff; 4]
+    }
+
+    #[test]
+    fn mmconfig_follows_the_register_of_the_host_bridge() {
+        let machine = Machine::new();
+        let set = |offset, data: &[u8]| set_pciexbar(&machine, offset, data);
+        let read = |offset: u32| {
+            machine.set_address(0x8000_0060 + offset);
+            u32::from_le_bytes(machine.port_read(DATA_PORT, 4).try_into().unwrap())
+        };
+        assert!(set(0, &0xe000_0001_u32.to_le_bytes()));
+        // Off, another address, other sizes, and an address above 4 GiB. The register
+        // keeps these values.
+        for value in [
+            0xe000_0000,
+            0xb000_0001,
+            0xe000_0003,
+            0xe000_0005,
+            0xe400_0001_u32,
+        ] {
+            assert!(!set(0, &value.to_le_bytes()), "{value:#x}");
+            assert_eq!(read(0), value);
+            assert!(set(0, &0xe000_0001_u32.to_le_bytes()));
+        }
+        assert!(!set(4, &[1]));
+        assert_eq!(read(4), 1);
+        assert!(set(4, &[0; 4]));
+        // One byte is enough, and reserved bits stay 0.
+        assert!(!set(0, &[0]));
+        assert!(set(0, &[1]));
+        assert!(set(1, &[0xff]));
+        assert_eq!(read(0), 0xe000_0001);
+        // MMCONFIG can turn itself off.
+        assert!(machine.apply(machine.bus.mmio_write(0xe000_0060, &[0])));
+        assert!(!set(4, &[0]));
+        assert!(set(0, &[1]));
+    }
+
+    #[test]
+    fn mmconfig_is_off_until_it_is_configured() {
+        let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+        let (bus, mut editor) = DeviceBus::new(map);
+        PciRoot::new().attach(&mut editor).unwrap();
+        let mut id = [0xff; 4];
+        assert_eq!(bus.mmio_read(0xe000_0000, &mut id), None);
+        assert_eq!(id, [0xff; 4]);
+        let change = |port, value: u32| bus.port_write(port, &value.to_le_bytes());
+        assert_eq!(change(CONFIG_PORTS, 0x8000_0060), None);
+        assert_eq!(
+            change(DATA_PORT, 0xe000_0001),
+            Some(ConfigChange::UpdatePci)
+        );
+
+        // A layout without MMCONFIG cannot have PCI.
+        let (_bus, mut editor) = DeviceBus::new(AddressMap::new([]).unwrap());
+        assert!(PciRoot::new().attach(&mut editor).is_err());
+    }
+
+    #[test]
+    fn configure_assigns_every_bar_and_leaves_it_disabled() {
+        let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+        let mut root = PciRoot::new();
+        let functions = [1, 2].map(|slot| {
+            let mut space = ConfigSpace::new(&Identity::default());
+            for (index, kind, size) in [
+                (0, BarKind::Memory32, 0x1000),
+                (1, BarKind::Ports, 0x20),
+                (2, BarKind::Memory64 { prefetchable: true }, 0x1_0000),
+            ] {
+                space.add_bar(index, Bar { kind, size });
+            }
+            let function = Arc::new(Mutex::new(space));
+            root.add(slot, Arc::<Mutex<_>>::clone(&function)).unwrap();
+            function
+        });
+        root.configure(&map).unwrap();
+        let registers = functions.each_ref().map(|function| {
+            let space = lock(function);
+            assert_eq!(space.get(0x04), [0, 0]);
+            assert!(
+                space
+                    .decoding()
+                    .bars
+                    .iter()
+                    .flatten()
+                    .all(|(_, a)| a.is_none())
+            );
+            std::array::from_fn(|i| u32::from_le_bytes(space.get(0x10 + i * 4)))
+        });
+        assert_eq!(
+            registers,
+            [
+                [0xc000_0000, 0x1001, 0x0000_000c, 0x3000, 0, 0],
+                [0xc000_1000, 0x1021, 0x0001_000c, 0x3000, 0, 0],
+            ]
+        );
+
+        let mut space = ConfigSpace::new(&Identity::default());
+        let kind = BarKind::Memory32;
+        space.add_bar(
+            0,
+            Bar {
+                kind,
+                size: 1 << 30,
+            },
+        );
+        let mut root = PciRoot::new();
+        root.add(9, Arc::new(Mutex::new(space))).unwrap();
+        let error = root.configure(&map).unwrap_err();
+        assert_eq!((error.slot, error.missing), (9, 512 << 20));
+    }
+
     #[test]
     fn a_slot_holds_one_device() {
         let mut root = PciRoot::new();
@@ -591,9 +874,11 @@ mod tests {
                 5 | 6 => machine.bus.mmio_read(address, &mut buffer),
                 _ => machine.bus.port_write(CONFIG_PORTS, &latch.to_le_bytes()),
             };
-            if let Some(change) = change {
-                assert_eq!((change, port, len), (ConfigChange::Reset, 0xcf9, 1));
+            if change == Some(ConfigChange::Reset) {
+                assert_eq!((port, len), (0xcf9, 1));
                 resets += 1;
+            } else {
+                machine.apply(change);
             }
         }
         assert!(resets > 0, "the sequence is too short");

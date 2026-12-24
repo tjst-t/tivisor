@@ -11,9 +11,13 @@ use std::ffi::{CStr, c_ulong};
 use std::fmt;
 
 use kvm_bindings::{
-    KVM_API_VERSION, KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK, KVM_X2APIC_API_USE_32BIT_IDS,
+    KVM_API_VERSION, KVM_MAX_CPUID_ENTRIES, KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK,
+    KVM_X2APIC_API_USE_32BIT_IDS,
 };
 use kvm_ioctls::{Cap, Kvm};
+
+use crate::cpuid;
+use crate::vm::{VmError, kvm_error};
 
 const KVM_PATH: &CStr = c"/dev/kvm";
 const OS_RELEASE_PATH: &str = "/proc/sys/kernel/osrelease";
@@ -306,6 +310,13 @@ impl Host {
 
     pub(crate) fn kvm(&self) -> &Kvm {
         &self.kvm
+    }
+
+    /// Number of physical address bits that guests can use on this host.
+    pub fn guest_address_bits(&self) -> Result<u32, VmError> {
+        let supported = self.kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES);
+        let supported = supported.map_err(kvm_error("read the supported CPUID"))?;
+        Ok(cpuid::physical_address_bits(&supported))
     }
 
     /// The report of the check that this host passed.

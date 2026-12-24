@@ -6,12 +6,11 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use tivisor::address_map::AddressMap;
-use tivisor::bus::{Bus, ConfigChange, DeviceBus};
-use tivisor::config_space::{ConfigSpace, Identity};
+use tivisor::address_map::{AddressMap, RegionKind};
+use tivisor::bus::{Bus, BusEditor, ConfigChange, DeviceBus};
 use tivisor::control::{Control, ControlEnd};
 use tivisor::host::Host;
 use tivisor::linux::{self, LinuxBoot};
@@ -24,6 +23,9 @@ use tivisor::vm::{Vm, VmBuilder};
 #[macro_use]
 mod common;
 use common::Kicker;
+#[path = "common/pci.rs"]
+mod test_device;
+use test_device::TestDevice;
 
 const MIB: u64 = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -214,6 +216,107 @@ machine_code!(
     "17: .asciz \"/proc/interrupts\"",
 );
 
+// Enables the device in slot 5, checks the ID in each BAR, and writes to offset 8 of it.
+machine_code!(
+    bar_init,
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 12f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 13f]",
+    "lea rsi, [rip + 12f]",
+    "mov rdx, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "mov eax, 80", // chdir
+    "lea rdi, [rip + 14f]",
+    "call 4f",
+    "lea rdi, [rip + 15f]",
+    "call 3f",
+    "mov edi, eax",
+    "mov eax, 1", // write
+    "lea rsi, [rip + 16f]",
+    "mov edx, 1",
+    "call 4f",
+    "lea rdi, [rip + 17f]",
+    "mov ebx, 0x32323232",
+    "call 7f",
+    "lea rdi, [rip + 19f]",
+    "mov ebx, 0x64646464",
+    "call 7f",
+    // The ports are read and written through the file.
+    "lea rdi, [rip + 18f]",
+    "call 3f",
+    "mov ebx, eax",
+    "push 0",
+    "mov eax, 17", // pread64
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 4",
+    "xor r10d, r10d",
+    "call 4f",
+    "mov edi, 200",
+    "cmp dword ptr [rsp], 5",
+    "jne 10f",
+    "mov dword ptr [rsp], 0x10101010",
+    "mov eax, 18", // pwrite64
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 4",
+    "mov r10d, 8",
+    "call 4f",
+    "mov eax, 1",
+    "xor edi, edi",
+    "lea rsi, [rip + 5f]",
+    "mov edx, 20",
+    "call 4f",
+    "8: mov eax, 34", // pause
+    "syscall",
+    "jmp 8b",
+    // Opens the file at `rdi` for reading and writing.
+    "3: mov eax, 2",
+    "mov esi, 2",
+    "jmp 4f",
+    // Maps the file at `rdi`, checks the ID and writes `ebx`.
+    "7: call 3b",
+    "mov r8d, eax",
+    "mov eax, 9", // mmap
+    "xor edi, edi",
+    "mov esi, 4096",
+    "mov edx, 3",
+    "mov r10d, 1",
+    "xor r9d, r9d",
+    "call 4f",
+    "mov edi, 201",
+    "cmp dword ptr [rax], 5",
+    "jne 10f",
+    "mov [rax + 8], ebx",
+    "mov edi, 202",
+    "cmp [rax + 8], ebx",
+    "jne 10f",
+    "ret",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "10: mov eax, 60", // exit
+    "syscall",
+    "5: .ascii \"TiVisor: BARs work.\\n\"",
+    "12: .asciz \"/sys\"",
+    "13: .asciz \"sysfs\"",
+    "14: .asciz \"/sys/bus/pci/devices/0000:00:05.0\"",
+    "15: .asciz \"enable\"",
+    "16: .ascii \"1\"",
+    "17: .asciz \"resource0\"",
+    "18: .asciz \"resource1\"",
+    "19: .asciz \"resource2\"",
+);
+
 /// A static ELF executable that consists of `code`.
 fn elf(code: &[u8]) -> Vec<u8> {
     const BASE: u64 = 0x40_0000;
@@ -279,6 +382,10 @@ struct PciAccess {
     hide_ports: bool,
     ports: AtomicU32,
     mmconfig: AtomicU32,
+    /// Requests to place the BARs again.
+    updates: AtomicU32,
+    /// The device in slot 5, once the guest runs.
+    device: OnceLock<Arc<TestDevice>>,
 }
 
 struct PciWatch<'a>(DeviceBus, &'a PciAccess);
@@ -298,6 +405,13 @@ impl PciWatch<'_> {
             self.1.mmconfig.fetch_add(1, Ordering::Relaxed);
         }
     }
+
+    fn count(&self, change: Option<ConfigChange>) -> Option<ConfigChange> {
+        if change == Some(ConfigChange::UpdatePci) {
+            self.1.updates.fetch_add(1, Ordering::Relaxed);
+        }
+        change
+    }
 }
 
 impl Bus for PciWatch<'_> {
@@ -305,7 +419,7 @@ impl Bus for PciWatch<'_> {
         self.port(port).then(|| self.0.port_read(port, data))?
     }
     fn port_write(&self, port: u16, data: &[u8]) -> Option<ConfigChange> {
-        self.port(port).then(|| self.0.port_write(port, data))?
+        self.count(self.port(port).then(|| self.0.port_write(port, data))?)
     }
     fn mmio_read(&self, address: u64, data: &mut [u8]) -> Option<ConfigChange> {
         self.mmio(address);
@@ -313,21 +427,17 @@ impl Bus for PciWatch<'_> {
     }
     fn mmio_write(&self, address: u64, data: &[u8]) -> Option<ConfigChange> {
         self.mmio(address);
-        self.0.mmio_write(address, data)
+        self.count(self.0.mmio_write(address, data))
     }
 }
 
-/// The host bridge and, in slot 5, a device that no driver uses.
-fn pci_root() -> PciRoot {
-    let device = ConfigSpace::new(&Identity {
-        vendor: 0x1234,
-        device: 0x5678,
-        class: [0xff, 0, 0],
-        ..Identity::default()
-    });
+/// Adds two devices that no driver uses, and does what firmware would do.
+fn attach_pci(map: &AddressMap, editor: &mut BusEditor) -> [Arc<TestDevice>; 2] {
     let mut root = PciRoot::new();
-    root.add(5, Arc::new(Mutex::new(device))).unwrap();
-    root
+    let devices = TestDevice::add_two(&mut root);
+    root.configure(map).unwrap();
+    root.attach(editor).unwrap();
+    devices
 }
 
 /// How a guest ended.
@@ -366,7 +476,7 @@ fn run(
     mut watch: impl FnMut(&[u8], &PowerManagement) -> bool + Send,
 ) -> (End, String) {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
-    let map = AddressMap::direct_boot(ram).unwrap();
+    let map = AddressMap::direct_boot(ram, host.guest_address_bits().unwrap()).unwrap();
     let vm = VmBuilder::new(&host, &map).unwrap().build();
     let mut vcpu = vm.create_vcpu(0).unwrap();
     let kernel = kernel();
@@ -380,10 +490,11 @@ fn run(
     println!("loaded in {:?}", load.elapsed());
 
     let (sender, output) = mpsc::channel();
-    let (bus, mut editor) = DeviceBus::new(map);
+    let (bus, mut editor) = DeviceBus::new(map.clone());
     vm.interrupts().attach(&mut editor).unwrap();
     let power = &PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
-    pci_root().attach(&mut editor).unwrap();
+    let [device, _] = attach_pci(&map, &mut editor);
+    assert!(pci.device.set(device).is_ok());
     let irq = vm.interrupts().line(serial::COM1_IRQ);
     let device = Arc::new(Serial::new(Channel(sender), irq));
     editor
@@ -527,7 +638,58 @@ fn finds_the_pci_devices(text: &str) {
         assert!(text.contains(line), "no {line:?} in:\n{text}");
     }
     let count = text.lines().filter(|l| l.contains("] type 0")).count();
-    assert_eq!(count, 2, "no other functions in:\n{text}");
+    assert_eq!(count, 3, "no other functions in:\n{text}");
+}
+
+#[test]
+fn linux_uses_every_kind_of_bar() {
+    let initramfs = cpio("init", &elf(bar_init()));
+    let pci = PciAccess::default();
+    let end = "TiVisor: BARs work.\r\n";
+    let text = boot_until(256 * MIB, &initramfs, COMMAND_LINE, &pci, end);
+    let host = Host::open().unwrap();
+    let window = AddressMap::direct_boot(256 * MIB, host.guest_address_bits().unwrap());
+    let window = window.unwrap().regions().last().unwrap().range;
+    let start = window.start();
+    let has = |line: &str| assert!(text.contains(line), "no {line:?} in:\n{text}");
+    has(&format!(
+        "root bus resource [mem {window_first:#x}-{:#x} window]",
+        window.end() - 1,
+        window_first = start
+    ));
+    // Linux keeps the addresses that the VMM chose.
+    for (register, bar, resource) in [
+        (0x10, 0, "[mem 0xc0000000-0xc0000fff]".to_owned()),
+        (0x14, 1, "[io  0x1000-0x100f]".to_owned()),
+        (
+            0x18,
+            2,
+            format!("[mem {start:#x}-{:#x} 64bit pref]", start + 0xffff),
+        ),
+    ] {
+        // Linux 6.9 changed this line.
+        let old = format!("pci 0000:00:05.0: reg {register:#x}: {resource}");
+        let new = format!("pci 0000:00:05.0: BAR {bar} {resource}");
+        assert!(
+            text.contains(&old) || text.contains(&new),
+            "no {old:?} in:\n{text}"
+        );
+    }
+    has("[mem 0xfd00000000-0xffffffffff] has been reserved");
+    for problem in [
+        "can't claim",
+        "no compatible bridge window",
+        "failed to assign",
+    ] {
+        assert!(!text.contains(problem), "{problem:?} in:\n{text}");
+    }
+    let device = pci.device.get().unwrap();
+    assert_eq!(device.content(0, 8), 0x3232_3232);
+    assert_eq!(device.content(1, 8), 0x1010_1010);
+    assert_eq!(device.content(2, 8), 0x6464_6464);
+    // Linux looks for the sizes while the BARs are off, so only enabling the device is a
+    // change.
+    assert_eq!(pci.updates.into_inner(), 1);
 }
 
 #[test]
@@ -658,7 +820,7 @@ fn kernel_with(code: &[u8]) -> Vec<u8> {
 #[test]
 fn kernel_starts_in_the_documented_state() {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
-    let map = AddressMap::direct_boot(256 * MIB).unwrap();
+    let map = AddressMap::direct_boot(256 * MIB, host.guest_address_bits().unwrap()).unwrap();
     let vm = VmBuilder::new(&host, &map).unwrap().build();
     let mut vcpu = vm.create_vcpu(0).unwrap();
     let source = LinuxBoot {
@@ -753,6 +915,13 @@ machine_code!(
     "call 5f",
     "dec r9d",
     "jnz 2b",
+    // The accesses have changed the position of MMCONFIG. Set it as firmware does.
+    "mov eax, 0x80000064",
+    "xor ecx, ecx",
+    "call 7f",
+    "mov eax, 0x80000060",
+    "mov ecx, 0xe0000001",
+    "call 7f",
     "mov edi, 0x8000",
     "mov edx, 0xcf8",
     "mov eax, 0x80000000",
@@ -779,6 +948,13 @@ machine_code!(
     "je 6f",
     "out dx, al",
     "6: ret",
+    // Writes `ecx` to the register in `eax`.
+    "7: mov edx, 0xcf8",
+    "out dx, eax",
+    "mov edx, 0xcfc",
+    "mov eax, ecx",
+    "out dx, eax",
+    "ret",
 );
 
 #[test]
@@ -787,7 +963,7 @@ fn random_configuration_accesses_do_not_stop_the_vm() {
     // A guest that hangs fails the test instead of blocking it.
     std::thread::spawn(move || {
         let host = Host::open().expect("these tests need a host that passes `tivisor check`");
-        let map = AddressMap::direct_boot(256 * MIB).unwrap();
+        let map = AddressMap::direct_boot(256 * MIB, host.guest_address_bits().unwrap()).unwrap();
         let vm = VmBuilder::new(&host, &map).unwrap().build();
         let mut vcpu = vm.create_vcpu(0).unwrap();
         let source = LinuxBoot {
@@ -796,8 +972,8 @@ fn random_configuration_accesses_do_not_stop_the_vm() {
             command_line: b"",
         };
         linux::boot(&vm, &mut vcpu, &source).unwrap();
-        let (bus, mut editor) = DeviceBus::new(map);
-        pci_root().attach(&mut editor).unwrap();
+        let (bus, mut editor) = DeviceBus::new(map.clone());
+        attach_pci(&map, &mut editor);
         let (handle, control) = Control::new(editor);
         let control = std::thread::spawn(move || control.run());
         let stop = vcpu.run(&bus, &handle, &AtomicBool::new(false));
@@ -815,4 +991,471 @@ fn random_configuration_accesses_do_not_stop_the_vm() {
     assert_eq!(end, reset);
     let id = [0x86, 0x80, 0xc0, 0x29];
     assert_eq!(ids, *[id, id].as_flattened());
+}
+
+// Executes the steps at `SCRIPT`, and then resets the VM. A step has a kind, an address
+// and a value, which is written or replaced by what was read.
+machine_code!(
+    run_script,
+    "mov esi, 0x8000000",
+    "2: mov eax, [rsi]",
+    "mov rdx, [rsi + 8]",
+    "mov rbx, [rsi + 16]",
+    "lea rsi, [rsi + 24]",
+    "dec eax",
+    "js 9f",
+    "jz 3f",
+    "dec eax",
+    "jz 4f",
+    "dec eax",
+    "jz 5f",
+    "dec eax",
+    "jz 6f",
+    "in eax, dx", // 5
+    "mov [rsi - 8], eax",
+    "jmp 2b",
+    "3: mov ebx, [rdx]", // 1
+    "mov [rsi - 8], ebx",
+    "jmp 2b",
+    "4: mov [rdx], ebx", // 2
+    "jmp 2b",
+    "5: mov eax, ebx", // 3
+    "out dx, eax",
+    "jmp 2b",
+    "6: mov eax, ebx", // 4
+    "out dx, al",
+    "jmp 2b",
+    "9: mov edx, 0xcf9",
+    "mov al, 6",
+    "out dx, al",
+    "ud2",
+);
+const SCRIPT: u64 = 0x800_0000;
+
+#[derive(Debug, Clone, Copy)]
+enum Do {
+    Read(u64),
+    Write(u64, u32),
+    PortWrite(u16, u32),
+    PortWriteByte(u16, u8),
+    PortRead(u16),
+}
+
+/// Writes a register of a PCI device.
+fn configure(slot: u8, register: u8, value: u32) -> [Do; 2] {
+    let address = 1 << 31 | u32::from(slot) << 11 | u32::from(register);
+    [Do::PortWrite(0xcf8, address), Do::PortWrite(0xcfc, value)]
+}
+
+/// Start of the window for 64-bit BARs on this host.
+fn high_window(map: &AddressMap) -> u64 {
+    let mut windows = map.regions().filter(|r| r.kind == RegionKind::PciWindow);
+    windows.nth(1).unwrap().range.start()
+}
+
+/// Lets a guest with two test devices execute the script, and returns the values of all
+/// steps. `check` can look at the VM afterwards. The first 8 GiB of the window for
+/// 64-bit BARs are mapped, at the same address.
+fn execute(script: impl Fn(u64) -> Vec<Do>, check: impl FnOnce(&Vm) + Send + 'static) -> Vec<u32> {
+    let host = Host::open().expect("these tests need a host that passes `tivisor check`");
+    let bits = host.guest_address_bits().unwrap();
+    let map = AddressMap::direct_boot(256 * MIB, bits).unwrap();
+    let high = high_window(&map);
+    let script = script(high);
+    let (sender, finished) = mpsc::channel();
+    // A guest that hangs fails the test instead of blocking it.
+    std::thread::spawn(move || {
+        let vm = VmBuilder::new(&host, &map).unwrap().build();
+        let mut vcpu = vm.create_vcpu(0).unwrap();
+        let source = LinuxBoot {
+            kernel: &kernel_with(run_script()),
+            initramfs: &[],
+            command_line: b"",
+        };
+        linux::boot(&vm, &mut vcpu, &source).unwrap();
+
+        // Two more levels of page tables, and one page directory for each GiB.
+        const PDPT: u64 = 0x2_0000;
+        let entry = |table: u64, index: u64, value: u64| {
+            let data = (value | 0b11).to_le_bytes();
+            vm.write_ram(table + (index & 0x1ff) * 8, &data).unwrap();
+        };
+        let top = vcpu.registers().unwrap().special.cr3;
+        let mut old = [0; 8];
+        vm.read_ram(top + (high >> 39) * 8, &mut old).unwrap();
+        // The first 512 GiB have a table already.
+        let pdpt = match u64::from_le_bytes(old) & !0xfff {
+            0 => PDPT,
+            table => table,
+        };
+        entry(top, high >> 39, pdpt);
+        for gib in 0..8 {
+            let directory = PDPT + 0x1000 + gib * 0x1000;
+            entry(pdpt, (high >> 30) + gib, directory);
+            for page in 0..512 {
+                let address = high + (gib << 30) + (page << 21);
+                entry(directory, page, address | 1 << 7);
+            }
+        }
+
+        let mut bytes = Vec::new();
+        for step in &script {
+            let (kind, address, value) = match *step {
+                Do::Read(address) => (1, address, 0),
+                Do::Write(address, value) => (2, address, value),
+                Do::PortWrite(port, value) => (3, port.into(), value),
+                Do::PortWriteByte(port, value) => (4, port.into(), value.into()),
+                Do::PortRead(port) => (5, port.into(), 0),
+            };
+            for field in [kind, address, value.into()] {
+                bytes.extend(field.to_le_bytes());
+            }
+        }
+        let len = bytes.len();
+        bytes.extend([0; 24]);
+        vm.write_ram(SCRIPT, &bytes).unwrap();
+
+        let (bus, mut editor) = DeviceBus::new(map.clone());
+        vm.interrupts().attach(&mut editor).unwrap();
+        attach_pci(&map, &mut editor);
+        let (handle, control) = Control::new(editor);
+        let control = std::thread::spawn(move || control.run());
+        let stop = vcpu.run(&bus, &handle, &AtomicBool::new(false));
+        let end = End {
+            vcpu: stop.unwrap_or_else(|e| panic!("{e}")),
+            control: control.join().unwrap(),
+        };
+        vm.read_ram(SCRIPT, &mut bytes[..len]).unwrap();
+        check(&vm);
+        let values = bytes[..len].chunks(24).map(|step| {
+            let value = step[16..20].try_into().unwrap();
+            u32::from_le_bytes(value)
+        });
+        sender.send((end, values.collect())).unwrap();
+    });
+    let (end, values) = finished.recv_timeout(TIMEOUT).expect("the guest ends");
+    let reset = End {
+        vcpu: Stop::Terminated,
+        control: ControlEnd::ResetRequested,
+    };
+    assert_eq!(end, reset);
+    values
+}
+
+const COMMAND: u8 = 0x04;
+const BAR0: u8 = 0x10;
+const BAR2: u8 = 0x18;
+const LOW: u32 = 0xc000_0000;
+const NOTHING: u32 = u32::MAX;
+
+/// Executes steps, some of which must read a certain value.
+fn expect(script: impl Fn(u64) -> Vec<(Do, Option<u32>)>) {
+    let steps = std::sync::Mutex::new(Vec::new());
+    let values = execute(
+        |high| {
+            let script = script(high);
+            *steps.lock().unwrap() = script.clone();
+            script.iter().map(|(step, _)| *step).collect()
+        },
+        |_| {},
+    );
+    for (n, ((step, expected), value)) in steps.lock().unwrap().iter().zip(values).enumerate() {
+        if let Some(expected) = expected {
+            assert_eq!(value, *expected, "step {n}: {step:x?}");
+        }
+    }
+}
+
+/// Collects steps for [`expect`].
+#[derive(Default)]
+struct Steps(Vec<(Do, Option<u32>)>);
+
+impl Steps {
+    fn set(&mut self, slot: u8, register: u8, value: u32) {
+        let steps = configure(slot, register, value);
+        self.0.extend(steps.map(|step| (step, None)));
+    }
+
+    fn read(&mut self, address: u64, expected: u32) {
+        self.0.push((Do::Read(address), Some(expected)));
+    }
+
+    fn write(&mut self, address: u64, value: u32) {
+        self.0.push((Do::Write(address, value), None));
+    }
+}
+
+#[test]
+fn a_guest_swaps_bars() {
+    expect(|high| {
+        let mut steps = Steps::default();
+        for slot in [5, 6] {
+            steps.set(slot, COMMAND, 0b011);
+        }
+        steps.0.push((Do::PortRead(0x1000), Some(5)));
+        steps.0.push((Do::PortRead(0x1010), Some(6)));
+        // First 32-bit BARs, and then 64-bit ones, of which only the lower half changes.
+        for (register, flags, a, size) in [
+            (BAR0, 0, u64::from(LOW), 0x1000),
+            (BAR2, 0b1100, high, 0x1_0000),
+        ] {
+            let b = a + size;
+            let set = |steps: &mut Steps, slot, address: u64| {
+                steps.set(slot, register, address as u32 | flags);
+            };
+            steps.read(a, 5);
+            steps.read(b, 6);
+            steps.write(a + 4, 0x5555);
+            steps.write(b + 4, 0x6666);
+            // Both are at `b`, and the one that was there before responds.
+            set(&mut steps, 5, b);
+            steps.read(a, NOTHING);
+            steps.read(b, 6);
+            set(&mut steps, 6, a);
+            for (address, id, content) in [(a, 6, 0x6666), (b, 5, 0x5555)] {
+                steps.read(address, id);
+                steps.read(address + 4, content);
+                steps.write(address + 8, content + 1);
+                steps.read(address + 8, content + 1);
+            }
+        }
+        steps.0
+    });
+}
+
+#[test]
+fn a_guest_moves_a_bar_in_parts() {
+    const GIB: u64 = 1 << 30;
+    expect(|high| {
+        let mut steps = Steps::default();
+        steps.set(5, COMMAND, 0b010);
+        // Only the upper half, and then only the lower half.
+        let upper = (high >> 32) as u32;
+        steps.set(5, BAR2 + 4, upper + 1);
+        steps.read(high, NOTHING);
+        steps.read(high + 4 * GIB, 5);
+        steps.set(5, BAR2, 0x4000_0000);
+        steps.read(high + 4 * GIB, NOTHING);
+        steps.read(high + 5 * GIB, 5);
+        // Out of the window and back.
+        steps.set(5, BAR2 + 4, 0);
+        steps.read(high + 5 * GIB, NOTHING);
+        steps.read(0x4000_0000, NOTHING);
+        steps.set(5, BAR2 + 4, upper);
+        steps.read(high + GIB, 5);
+
+        // One byte in the middle of the register.
+        steps.0.push((configure(5, BAR0, 0)[0], None));
+        steps.0.push((Do::PortWriteByte(0xcfe, 0x12), None));
+        steps.read(LOW.into(), NOTHING);
+        steps.read(0xc012_0000, 5);
+        // A size check of an enabled BAR hides it for a moment.
+        steps.set(5, BAR0, NOTHING);
+        steps.0.push((Do::PortRead(0xcfc), Some(0xffff_f000)));
+        steps.read(0xc012_0000, NOTHING);
+        steps.set(5, BAR0, 0xc012_0000);
+        steps.read(0xc012_0000, 5);
+        steps.set(5, COMMAND, 0);
+        steps.read(0xc012_0000, NOTHING);
+        steps.read(high + GIB, NOTHING);
+        // The address can change while the BAR is off.
+        steps.set(5, BAR0, 0xc034_0000);
+        steps.read(0xc034_0000, NOTHING);
+        steps.set(5, COMMAND, 0b010);
+        steps.read(0xc034_0000, 5);
+        steps.read(high + GIB, 5);
+        steps.0
+    });
+}
+
+#[test]
+fn a_guest_turns_mmconfig_off_and_on() {
+    const PCIEXBAR: u8 = 0x60;
+    const ID: u32 = 0x29c0_8086;
+    expect(|_| {
+        let mut steps = Steps::default();
+        steps.read(0xe000_0000, ID);
+        for (value, expected) in [
+            (0, NOTHING),
+            (0xe000_0001, ID),
+            (0xb000_0001, NOTHING),
+            (0xe000_0001, ID),
+        ] {
+            steps.set(0, PCIEXBAR, value);
+            steps.read(0xe000_0000, expected);
+            // The ports work in any case.
+            steps.0.push((Do::PortWrite(0xcf8, 0x8000_0000), None));
+            steps.0.push((Do::PortRead(0xcfc), Some(ID)));
+        }
+        // Through MMCONFIG itself.
+        steps.write(0xe000_0060, 0);
+        steps.read(0xe000_0000, NOTHING);
+        steps.0
+    });
+}
+
+/// Moves BARs to addresses that are allowed or not, and looks after each change at all
+/// of these addresses.
+#[test]
+fn random_bar_addresses_do_no_harm() {
+    const RAM: u64 = 0x900_0000;
+    const IOAPIC: u64 = 0xfec0_0000;
+    const LAPIC_VERSION: u64 = 0xfee0_0030;
+    const PATTERN: u32 = 0x5a5a_0000;
+    const CHANGES: usize = 3000;
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    let choices: Vec<_> = (0..CHANGES)
+        .map(|_| {
+            (
+                5 + random(2) as u8,
+                random(8),
+                random(12) as usize,
+                random(1 << 32) as u32,
+            )
+        })
+        .collect();
+
+    let places = |high: u64| {
+        let window = u64::from(LOW);
+        [
+            RAM,
+            window,
+            window + 0x1000,
+            window + 0xf000,
+            window + 0x1_0000,
+            0xdfff_f000,
+            0xe002_8000, // the registers of slot 5
+            IOAPIC,
+            0xfee0_0000,
+            0xffff_0000,
+            high,
+            high + 0x1_0000,
+        ]
+    };
+    /// What the registers of a device say: whether the BARs are on, and their addresses.
+    #[derive(Clone, Copy)]
+    struct Registers {
+        on: bool,
+        bars: [(u64, u64); 2],
+    }
+    let probes = std::sync::Mutex::new(Vec::new());
+    let values = execute(
+        |high| {
+            let places = places(high);
+            let mut registers = [0x1000, 0x1_0000].map(|_| Registers {
+                on: false,
+                bars: [(0, 0x1000), (0, 0x1_0000)],
+            });
+            for (i, device) in registers.iter_mut().enumerate() {
+                device.bars[0].0 = u64::from(LOW) + 0x1000 * i as u64;
+                device.bars[1].0 = high + 0x1_0000 * i as u64;
+            }
+            let mut script = vec![Do::Write(RAM, PATTERN), Do::Write(RAM + 0xfffc, PATTERN)];
+            let mut probes = probes.lock().unwrap();
+            for &(slot, action, place, noise) in &choices {
+                let device = &mut registers[usize::from(slot) - 5];
+                let place = places[place];
+                match action {
+                    0 => {
+                        device.on = !device.on;
+                        let command = u32::from(device.on) << 1 | noise & 0b101;
+                        script.extend(configure(slot, COMMAND, command));
+                    }
+                    1 => {
+                        // One half of the 64-bit BAR.
+                        let (address, _) = &mut device.bars[1];
+                        let half = noise & 1;
+                        let part = if half == 0 {
+                            place as u32 & !0xffff
+                        } else {
+                            (place >> 32) as u32
+                        };
+                        let shift = 32 * half;
+                        *address = *address & !(0xffff_ffff << shift) | u64::from(part) << shift;
+                        script.extend(configure(slot, BAR2 + 4 * half as u8, part));
+                    }
+                    2 | 3 => {
+                        device.bars[1].0 = place & !0xffff;
+                        script.extend(configure(slot, BAR2, place as u32));
+                        script.extend(configure(slot, BAR2 + 4, (place >> 32) as u32));
+                    }
+                    _ => {
+                        device.bars[0].0 = u64::from(place as u32);
+                        script.extend(configure(slot, BAR0, place as u32));
+                    }
+                }
+                for place in places {
+                    // Which devices may respond here: those with a BAR in a window.
+                    let in_window = |start: u64, size: u64| {
+                        let low = (LOW.into()..0xe000_0000).contains(&start);
+                        (low && start + size <= 0xe000_0000) || start >= high
+                    };
+                    let mut ids = Vec::new();
+                    for (id, device) in (5u32..).zip(&registers) {
+                        for (start, size) in device.bars {
+                            let here = (start..start + size).contains(&place);
+                            if device.on && here && in_window(start, size) {
+                                let offset = place - start;
+                                ids.push(if offset == 0 { id } else { 0 });
+                            }
+                        }
+                    }
+                    probes.push((script.len(), place, ids));
+                    script.push(Do::Read(place));
+                }
+                script.push(Do::Read(LAPIC_VERSION));
+                script.push(Do::Read(RAM + 0xfffc));
+            }
+            script
+        },
+        |vm| {
+            let content = read::<0x1_0000>(vm, RAM);
+            let pattern = PATTERN.to_le_bytes();
+            assert_eq!(
+                (&content[..4], &content[0xfffc..]),
+                (&pattern[..], &pattern[..])
+            );
+            assert!(content[4..0xfffc].iter().all(|b| *b == 0));
+        },
+    );
+
+    let probes = probes.into_inner().unwrap();
+    let mut seen = [0; 3];
+    for (index, place, ids) in &probes {
+        let value = values[*index];
+        let context = || format!("step {index}: {value:#x} at {place:#x}, possible {ids:?}");
+        match *place {
+            RAM => assert_eq!(value, PATTERN, "{}", context()),
+            // The selected register, which nothing changes.
+            IOAPIC => assert_eq!(value, 0, "{}", context()),
+            0xe002_8000 => assert_eq!(value, 0x5678_1234, "{}", context()),
+            // The APIC ID.
+            0xfee0_0000 => assert_eq!(value, 0, "{}", context()),
+            _ => match &ids[..] {
+                [] => assert_eq!(value, NOTHING, "{}", context()),
+                [id] if value != NOTHING => assert_eq!(value, *id, "{}", context()),
+                // Another BAR can overlap a part of it that is not at this place.
+                [_] => seen[2] += 1,
+                ids => assert!(ids.contains(&value) || value == NOTHING, "{}", context()),
+            },
+        }
+        seen[usize::from(ids.len() > 1)] += usize::from(!ids.is_empty());
+    }
+    let lapic: Vec<_> = probes
+        .chunks(12)
+        .map(|probes| values[probes[11].0 + 1])
+        .collect();
+    assert!(lapic.iter().all(|v| *v == lapic[0] && *v != NOTHING));
+    println!(
+        "one BAR {}, several {}, hidden {}",
+        seen[0], seen[1], seen[2]
+    );
+    assert!(seen[0] > 1000 && seen[1] > 100, "{seen:?} is too tame");
+    assert!(seen[2] < seen[0] / 5, "{seen:?}: BARs are missing");
 }

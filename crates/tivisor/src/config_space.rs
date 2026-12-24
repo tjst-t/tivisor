@@ -1,4 +1,7 @@
-//! The configuration space of a PCI function and the rules for writing to it (S-E2).
+//! The configuration space of a PCI function and the rules for writing to it (S-E2,
+//! S-E3).
+
+use crate::bus::{ConfigChange, Space};
 
 /// Size of the space of a conventional PCI function. Functions on bus 0 look like
 /// those (S-E1).
@@ -6,11 +9,75 @@ const CONVENTIONAL_SIZE: usize = 256;
 
 const VENDOR_ID: usize = 0x00;
 const DEVICE_ID: usize = 0x02;
+const COMMAND: usize = 0x04;
 const REVISION: usize = 0x08;
 const CLASS: usize = 0x09;
+const BARS: usize = 0x10;
 const SUBSYSTEM_VENDOR_ID: usize = 0x2c;
 const SUBSYSTEM_ID: usize = 0x2e;
 const INTERRUPT_LINE: usize = 0x3c;
+
+// Bits of the command register.
+const PORTS_ENABLE: u16 = 1 << 0;
+const MEMORY_ENABLE: u16 = 1 << 1;
+const BUS_MASTER: u16 = 1 << 2;
+
+/// Number of registers for BARs. A 64-bit BAR needs two of them.
+const BAR_COUNT: usize = 6;
+
+/// What a BAR contains and where it can be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarKind {
+    /// Memory below 4 GiB.
+    Memory32,
+    /// Memory anywhere.
+    Memory64 {
+        /// Whether reads have no side effects.
+        prefetchable: bool,
+    },
+    /// I/O ports.
+    Ports,
+}
+
+/// The fixed properties of a BAR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bar {
+    /// Its kind.
+    pub kind: BarKind,
+    /// Its size, a power of two.
+    pub size: u64,
+}
+
+impl Bar {
+    pub(crate) fn space(self) -> Space {
+        match self.kind {
+            BarKind::Memory32 | BarKind::Memory64 { .. } => Space::Memory,
+            BarKind::Ports => Space::Ports,
+        }
+    }
+
+    /// Checks the size.
+    fn is_valid(self) -> bool {
+        let sizes = match self.kind {
+            BarKind::Memory32 => 1 << 4..=1 << 31,
+            BarKind::Memory64 { .. } => 1 << 4..=1 << 63,
+            BarKind::Ports => 1 << 2..=1 << 8,
+        };
+        self.size.is_power_of_two() && sizes.contains(&self.size)
+    }
+}
+
+/// What the registers of a function say about its place in the VM.
+///
+/// The control thread has to know about every change of these values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Decoding {
+    /// Each BAR at the index of its first register. The address is `None` while the
+    /// guest has disabled the BAR.
+    pub bars: [Option<(Bar, Option<u64>)>; BAR_COUNT],
+    /// Whether the function may access RAM and send interrupts (S-E7).
+    pub bus_master: bool,
+}
 
 /// What a function is. The guest chooses its driver by these values, so they belong to
 /// the machine definition (S-G5).
@@ -37,24 +104,28 @@ pub struct Identity {
 /// of the register after the write, not at the written data. Then accesses of every
 /// width have the same effect.
 ///
-/// The methods for the VMM panic if an offset is outside the space. Those for the
-/// guest accept everything.
+/// The methods for the VMM panic if an offset is outside the space or a BAR is not
+/// possible. Those for the guest accept everything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigSpace {
     values: Box<[u8]>,
     writable: Box<[u8]>,
     cleared_by_ones: Box<[u8]>,
+    bars: [Option<Bar>; BAR_COUNT],
 }
 
 impl ConfigSpace {
     /// A conventional function with a header of type 0. It has no BARs, capabilities or
-    /// interrupt pin (S-X5). Only the interrupt line is writable.
+    /// interrupt pin (S-X5). Only the interrupt line and three bits of the command
+    /// register are writable. The guest can always read those bits back, because
+    /// firmware gives up a feature whose bit does not stay (S-W1).
     pub fn new(identity: &Identity) -> Self {
         let zeros = || vec![0; CONVENTIONAL_SIZE].into_boxed_slice();
         let mut space = Self {
             values: zeros(),
             writable: zeros(),
             cleared_by_ones: zeros(),
+            bars: [None; BAR_COUNT],
         };
         let [base, sub, interface] = identity.class;
         space.set(VENDOR_ID, identity.vendor.to_le_bytes());
@@ -64,7 +135,63 @@ impl ConfigSpace {
         space.set(SUBSYSTEM_VENDOR_ID, identity.subsystem_vendor.to_le_bytes());
         space.set(SUBSYSTEM_ID, identity.subsystem.to_le_bytes());
         space.make_writable(INTERRUPT_LINE, [0xff]);
+        let command = PORTS_ENABLE | MEMORY_ENABLE | BUS_MASTER;
+        space.make_writable(COMMAND, command.to_le_bytes());
         space
+    }
+
+    /// Adds a BAR whose first register has this index.
+    ///
+    /// The bits below the size are read-only, so the guest finds the size by writing
+    /// ones, without any special case here (S-E3).
+    pub fn add_bar(&mut self, index: u8, bar: Bar) {
+        let index = usize::from(index);
+        let is_64 = |bar: Bar| matches!(bar.kind, BarKind::Memory64 { .. });
+        let before = index.checked_sub(1).and_then(|i| self.bars[i]);
+        assert!(
+            bar.is_valid()
+                && self.bars[index].is_none()
+                && !before.is_some_and(is_64)
+                && (!is_64(bar) || self.bars[index + 1].is_none()),
+            "BAR {index} cannot be {bar:?}"
+        );
+        let flags = match bar.kind {
+            BarKind::Memory32 => 0,
+            BarKind::Memory64 { prefetchable } => 0b0100 | u8::from(prefetchable) << 3,
+            BarKind::Ports => 0b01,
+        };
+        let register = BARS + index * 4;
+        let address_bits = !(bar.size - 1);
+        self.set(register, [flags]);
+        if is_64(bar) {
+            self.make_writable(register, address_bits.to_le_bytes());
+        } else {
+            self.make_writable(register, (address_bits as u32).to_le_bytes());
+        }
+        self.bars[index] = Some(bar);
+    }
+
+    /// Where the registers put the function now.
+    pub fn decoding(&self) -> Decoding {
+        let command = u16::from_le_bytes(self.get(COMMAND));
+        let decode = |index: usize| {
+            let bar = self.bars[index]?;
+            let register = BARS + index * 4;
+            let value = match bar.kind {
+                BarKind::Memory64 { .. } => u64::from_le_bytes(self.get(register)),
+                _ => u32::from_le_bytes(self.get(register)).into(),
+            };
+            let enable = match bar.space() {
+                Space::Memory => MEMORY_ENABLE,
+                Space::Ports => PORTS_ENABLE,
+            };
+            let address = (command & enable != 0).then_some(value & !(bar.size - 1));
+            Some((bar, address))
+        };
+        Decoding {
+            bars: std::array::from_fn(decode),
+            bus_master: command & BUS_MASTER != 0,
+        }
     }
 
     /// Bytes of a register.
@@ -96,13 +223,17 @@ impl ConfigSpace {
         }
     }
 
-    /// Writes for the guest, as far as the rules allow it.
-    pub fn write(&mut self, offset: usize, data: &[u8]) {
+    /// Writes for the guest, as far as the rules allow it. Returns the change that the
+    /// function has to ask for if its [`Decoding`] is not the same as before.
+    #[must_use = "the device needs this change"]
+    pub fn write(&mut self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        let before = self.decoding();
         let rules = self.writable.iter().zip(&self.cleared_by_ones);
         let bytes = self.values.iter_mut().zip(rules).skip(offset);
         for ((value, (writable, cleared_by_ones)), new) in bytes.zip(data) {
             *value = (*value & !writable | new & writable) & !(new & cleared_by_ones);
         }
+        (self.decoding() != before).then_some(ConfigChange::UpdatePci)
     }
 }
 
@@ -141,24 +272,28 @@ mod tests {
         expected[0x2c..0x30].copy_from_slice(&[0xaa, 0x99, 0xcc, 0xbb]);
         assert_eq!(space.get(0), expected);
 
-        // Only the interrupt line keeps what the guest writes.
-        space.write(0, &[0xff; CONVENTIONAL_SIZE]);
+        // Only the interrupt line and the command keep what the guest writes.
+        let change = space.write(0, &[0xff; CONVENTIONAL_SIZE]);
+        assert_eq!(change, Some(ConfigChange::UpdatePci), "the bus master bit");
         expected[0x3c] = 0xff;
+        expected[4] = 0b111;
         assert_eq!(space.get(0), expected);
-        space.write(0, &[0; CONVENTIONAL_SIZE]);
+        let change = space.write(0, &[0; CONVENTIONAL_SIZE]);
+        assert_eq!(change, Some(ConfigChange::UpdatePci));
         expected[0x3c] = 0;
+        expected[4] = 0;
         assert_eq!(space.get(0), expected);
     }
 
     #[test]
     fn each_bit_follows_its_rule() {
         let mut space = space();
-        space.write(REGISTER, &[0; 4]);
+        assert_eq!(space.write(REGISTER, &[0; 4]), None);
         assert_eq!(register(&space), 0xff00_00f0);
-        space.write(REGISTER, &[0xff; 4]);
+        assert_eq!(space.write(REGISTER, &[0xff; 4]), None);
         assert_eq!(register(&space), 0xf000_ffff);
         // A cleared bit does not come back, except by the VMM.
-        space.write(REGISTER, &[0; 4]);
+        assert_eq!(space.write(REGISTER, &[0; 4]), None);
         assert_eq!(register(&space), 0xf000_00f0);
         space.set(REGISTER, [0xff; 4]);
         assert_eq!(register(&space), 0xffff_ffff);
@@ -169,11 +304,11 @@ mod tests {
         for value in [0, 0xffff_ffff, 0x1234_5678, 0x0f0f_a5a5_u32] {
             let data = value.to_le_bytes();
             let mut whole = space();
-            whole.write(REGISTER, &data);
+            assert_eq!(whole.write(REGISTER, &data), None);
             for width in [1, 2] {
                 let mut parts = space();
                 for (i, part) in data.chunks(width).enumerate() {
-                    parts.write(REGISTER + i * width, part);
+                    assert_eq!(parts.write(REGISTER + i * width, part), None);
                 }
                 assert_eq!(parts, whole, "{value:#x} in parts of {width}");
             }
@@ -185,11 +320,127 @@ mod tests {
         let mut space = space();
         let before = space.clone();
         for offset in [CONVENTIONAL_SIZE, 0xffc, usize::MAX] {
-            space.write(offset, &[0xff; 4]);
+            assert_eq!(space.write(offset, &[0xff; 4]), None);
             let mut data = [0xa5; 4];
             space.read(offset, &mut data);
             assert_eq!(data, [0xa5; 4], "{offset:#x}");
         }
         assert_eq!(space, before);
+    }
+
+    const COMMAND_ALL: [u8; 2] = [0b111, 0];
+
+    fn with_bar(index: u8, kind: BarKind, size: u64) -> ConfigSpace {
+        let mut space = ConfigSpace::new(&Identity::default());
+        space.add_bar(index, Bar { kind, size });
+        space
+    }
+
+    /// Writes registers of 4 bytes and returns what they contain then.
+    fn write_and_read<const N: usize>(
+        space: &mut ConfigSpace,
+        offset: usize,
+        values: [u32; N],
+    ) -> [u32; N] {
+        for (i, value) in values.into_iter().enumerate() {
+            let _ = space.write(offset + i * 4, &value.to_le_bytes());
+        }
+        std::array::from_fn(|i| u32::from_le_bytes(space.get(offset + i * 4)))
+    }
+
+    #[test]
+    fn ones_show_the_size_of_a_bar() {
+        const ONES: u32 = u32::MAX;
+        let prefetchable = BarKind::Memory64 { prefetchable: true };
+        let other = BarKind::Memory64 {
+            prefetchable: false,
+        };
+        for (kind, size, low, high) in [
+            (BarKind::Memory32, 0x10, 0xffff_fff0, 0),
+            (BarKind::Memory32, 0x1000, 0xffff_f000, 0),
+            (BarKind::Memory32, 1 << 31, 0x8000_0000, 0),
+            (BarKind::Ports, 4, 0xffff_fffd, 0),
+            (BarKind::Ports, 0x100, 0xffff_ff01, 0),
+            (prefetchable, 0x1_0000, 0xffff_000c, ONES),
+            (other, 1 << 32, 0x4, ONES),
+            (prefetchable, 1 << 63, 0xc, 0x8000_0000),
+        ] {
+            let mut space = with_bar(2, kind, size);
+            let _ = space.write(COMMAND, &COMMAND_ALL);
+            // The registers around the BAR do not exist.
+            let values = write_and_read(&mut space, BARS + 4, [ONES; 4]);
+            assert_eq!(values, [0, low, high, 0], "{kind:?} {size:#x}");
+            let values = write_and_read(&mut space, BARS + 4, [0; 4]);
+            let flags = low & (size as u32).wrapping_sub(1);
+            assert_eq!(values, [0, flags, 0, 0], "{kind:?} {size:#x}");
+        }
+    }
+
+    #[test]
+    fn each_enable_bit_controls_its_own_kind() {
+        let mut space = with_bar(0, BarKind::Memory32, 0x1000);
+        space.add_bar(
+            1,
+            Bar {
+                kind: BarKind::Ports,
+                size: 0x10,
+            },
+        );
+        write_and_read(&mut space, BARS, [0xc000_0000, 0x1230]);
+        for command in 0..8u8 {
+            let _ = space.write(COMMAND, &[command]);
+            let decoding = space.decoding();
+            let address = |i: usize| decoding.bars[i].unwrap().1;
+            assert_eq!(address(0), (command & 2 != 0).then_some(0xc000_0000));
+            assert_eq!(address(1), (command & 1 != 0).then_some(0x1230));
+            assert_eq!(decoding.bus_master, command & 4 != 0);
+            assert_eq!(space.get(COMMAND), [command, 0]);
+        }
+    }
+
+    #[test]
+    fn only_a_new_decoding_is_a_change() {
+        let changed = Some(ConfigChange::UpdatePci);
+        let mut space = with_bar(2, BarKind::Memory64 { prefetchable: true }, 0x1_0000);
+        let low = BARS + 8;
+        // Nothing changes while the BAR is disabled.
+        assert_eq!(space.write(low, &[0, 0, 0x34, 0x12]), None);
+        assert_eq!(space.write(COMMAND, &[0b10]), changed);
+        assert_eq!(space.write(COMMAND, &[0b10]), None);
+        assert_eq!(space.write(low, &[0, 0, 0x34, 0x12]), None);
+        // Each half counts alone, in every width, and read-only bits do not count.
+        assert_eq!(space.write(low + 4, &[1, 0, 0, 0]), changed);
+        assert_eq!(space.write(low + 2, &[0x35]), changed);
+        assert_eq!(space.write(low + 2, &[0x36, 0x12]), changed);
+        assert_eq!(space.write(low, &[0xff, 0xff]), None);
+        let (_, address) = space.decoding().bars[2].unwrap();
+        assert_eq!(address, Some(0x1_1236_0000));
+        assert_eq!(space.write(INTERRUPT_LINE, &[5]), None);
+        assert_eq!(space.write(COMMAND, &[0]), changed);
+    }
+
+    #[test]
+    fn impossible_bars_are_refused() {
+        use std::panic::catch_unwind;
+        const MEMORY_64: BarKind = BarKind::Memory64 { prefetchable: true };
+        for (index, kind, size) in [
+            (0, BarKind::Memory32, 0),
+            (0, BarKind::Memory32, 8),
+            (0, BarKind::Memory32, 0x1800),
+            (0, BarKind::Memory32, 1 << 32),
+            (0, BarKind::Ports, 2),
+            (0, BarKind::Ports, 0x200),
+            (6, BarKind::Memory32, 0x1000),
+            (5, MEMORY_64, 0x1000),
+            // The BAR at index 2 is a 64-bit one.
+            (1, MEMORY_64, 0x1000),
+            (2, BarKind::Memory32, 0x1000),
+            (3, BarKind::Memory32, 0x1000),
+        ] {
+            let result = catch_unwind(|| {
+                with_bar(2, MEMORY_64, 0x1000).add_bar(index, Bar { kind, size });
+            });
+            assert!(result.is_err(), "{index} {kind:?} {size:#x}");
+        }
     }
 }

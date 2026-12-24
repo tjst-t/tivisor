@@ -24,8 +24,6 @@ const CREATOR_ID: &[u8; 4] = b"TIVI";
 const HEADER_LEN: usize = 36;
 const RSDP_LEN: usize = 36;
 
-/// Ports for PCI devices. The devices of the VMM all use lower ports (S-A3).
-const PCI_PORTS: AddressRange = AddressRange::constant(0x1000, 0xf000);
 /// Buses that MMCONFIG has room for. Each needs 1 MiB.
 const PCI_BUSES: AddressRange = AddressRange::constant(0, PCI_CONFIG.len() >> 20);
 
@@ -162,13 +160,15 @@ fn dsdt(map: &AddressMap) -> Vec<u8> {
 
     // The root uses the configuration ports itself and passes the windows on. Exactly
     // the addresses in the windows can hold BARs (S-E4).
+    let windows = map.pci_windows();
     let mut resources = vec![
         aml::window(Window::Buses, PCI_BUSES),
         aml::ports(CONFIG_PORTS, CONFIG_PORTS_LEN),
-        aml::window(Window::Ports, PCI_PORTS),
+        aml::window(Window::Ports, windows.ports),
     ];
-    let windows = map.regions().filter(|r| r.kind == RegionKind::PciWindow);
-    resources.extend(windows.map(|r| aml::window(Window::Memory, r.range)));
+    let memory = windows.memory_32.into_iter().chain(windows.memory_64);
+    // Not marked as prefetchable, because only prefetchable BARs could then be there.
+    resources.extend(memory.map(|range| aml::window(Window::Memory, range)));
     let root = aml::device(
         b"PCI0",
         &[
@@ -178,13 +178,17 @@ fn dsdt(map: &AddressMap) -> Vec<u8> {
             aml::name(b"_CRS", &aml::resources(&resources)),
         ],
     );
-    // The PCI Firmware Specification wants MMCONFIG to be reserved outside the root.
+    // The PCI Firmware Specification wants MMCONFIG to be reserved outside the root. The
+    // addresses that nothing may use have no other device to belong to (S-A3).
+    let unusable = map.regions().filter(|r| r.kind == RegionKind::HostReserved);
+    let reserved = [PCI_CONFIG].into_iter().chain(unusable.map(|r| r.range));
+    let reserved: Vec<_> = reserved.map(aml::fixed_memory).collect();
     let reserved = aml::device(
         b"RES0",
         &[
             aml::name(b"_HID", &aml::pnp_id(RESERVED_RESOURCES)),
             aml::name(b"_UID", &aml::integer(1)),
-            aml::name(b"_CRS", &aml::resources(&[aml::fixed_memory(PCI_CONFIG)])),
+            aml::name(b"_CRS", &aml::resources(&reserved)),
         ],
     );
     let code = [
@@ -260,7 +264,7 @@ mod tests {
     }
 
     fn map() -> AddressMap {
-        AddressMap::direct_boot(2 << 20).unwrap()
+        AddressMap::direct_boot(2 << 20, 46).unwrap()
     }
 
     fn number(data: &[u8]) -> u64 {
@@ -355,12 +359,12 @@ mod tests {
         assert_eq!(sum(&dsdt), 0);
         let code = [
             &b"\x08_S5_\x12\x06\x04\0\0\0\0"[..],
-            b"\x10\x45\x0a\\_SB_",
-            b"\x5b\x82\x4e\x06PCI0",
+            b"\x10\x42\x10\\_SB_",
+            b"\x5b\x82\x4c\x09PCI0",
             b"\x08_HID\x0c\x41\xd0\x0a\x08",
             b"\x08_CID\x0c\x41\xd0\x0a\x03",
             b"\x08_UID\x00",
-            b"\x08_CRS\x11\x48\x04\x0a\x44",
+            b"\x08_CRS\x11\x46\x07\x0a\x72",
             // Buses 0 to 0xFF.
             b"\x88\x0d\0\x02\x0c\0\0\0\0\0\xff\0\0\0\0\x01",
             b"\x47\x01\xf8\x0c\xf8\x0c\x01\x08",
@@ -369,12 +373,20 @@ mod tests {
             // Memory from 0xC0000000 to 0xDFFFFFFF.
             b"\x87\x17\0\0\x0c\x01\0\0\0\0\0\0\0\xc0",
             b"\xff\xff\xff\xdf\0\0\0\0\0\0\0\x20",
+            // Memory from 0x300000000000 to 0x3FFFFFFEFFFF.
+            b"\x8a\x2b\0\0\x0c\x01\0\0\0\0\0\0\0\0",
+            b"\0\0\0\0\0\x30\0\0\xff\xff\xfe\xff\xff\x3f\0\0",
+            b"\0\0\0\0\0\0\0\0\0\0\xff\xff\xff\x0f\0\0",
             b"\x79\0",
-            b"\x5b\x82\x2cRES0",
+            b"\x5b\x82\x4b\x05RES0",
             b"\x08_HID\x0c\x41\xd0\x0c\x02",
             b"\x08_UID\x01",
-            b"\x08_CRS\x11\x11\x0a\x0e",
+            b"\x08_CRS\x11\x3f\x0a\x3c",
             b"\x86\x09\0\x01\0\0\0\xe0\0\0\0\x10",
+            // 12 GiB from 0xFD00000000.
+            b"\x8a\x2b\0\0\x0d\x01\0\0\0\0\0\0\0\0",
+            b"\0\0\0\0\xfd\0\0\0\xff\xff\xff\xff\xff\0\0\0",
+            b"\0\0\0\0\0\0\0\0\0\0\0\0\x03\0\0\0",
             b"\x79\0",
         ];
         assert_eq!(dsdt[36..], code.concat());

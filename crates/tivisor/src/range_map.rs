@@ -46,7 +46,7 @@ impl AddressRange {
         start >= self.start && start.checked_add(len).is_some_and(|end| end <= self.end())
     }
 
-    fn overlaps(self, other: Self) -> bool {
+    pub(crate) fn overlaps(self, other: Self) -> bool {
         self.start < other.end() && other.start < self.end()
     }
 }
