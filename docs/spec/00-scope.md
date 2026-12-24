@@ -11,7 +11,7 @@ TiVisor（x86 の IaaS 向け VMM）の、製品全体で必要になる機能�
 |---|---|---|
 | 1 | VM の起動と実行（vCPU、メモリ、割り込み、時刻） | 仕様書と設計案が完成（レビュー反映済み、実機では未確認） |
 | 2 | ファームウェアと起動の信頼性 | 仕様書と設計案が完成（[03-firmware-boot](03-firmware-boot/README.md)）。レビュー反映済み。実機では未確認 |
-| 3 | 装置の土台とストレージ、ネットワーク | PCI Express、MSI-X、virtio、ホットプラグの仕様書と設計案が完成（[04-devices](04-devices/README.md)）。一部を除き、実機では未確認。AHCI、NVMe、CD-ROM は第 4 回で調べる。製品の範囲に関わる変更は未決定 |
+| 3 | 装置の土台とストレージ、ネットワーク | PCI Express、MSI-X、virtio、ホットプラグの仕様書と設計案が完成（[04-devices](04-devices/README.md)）。一部を除き、実機では未確認。AHCI、NVMe、CD-ROM は第 4 回で調べる |
 | 4 | 画面と操作、ゲストとの連携 | 未着手 |
 | 5 | 管理、隔離、移行、更新 | 管理 API の設計案の初版あり（[design.md](02-management-api/design.md)）。解析は未着手 |
 | 6 | デバイスの直接割り当てと機密 VM | 未着手 |
@@ -34,14 +34,16 @@ TiVisor（x86 の IaaS 向け VMM）の、製品全体で必要になる機能�
 | SMBIOS | 必須 | VM の識別情報。Windows のライセンスや cloud-init が使うことがある |
 | Linux の直接起動 | 必須 | 軽い VM と開発用 |
 | BIOS | 互換（決定済み） | 古いディスクイメージ |
-| ネットワーク起動（PXE、HTTP） | 後期 | IaaS の OS 導入方法による |
+| ネットワーク起動：UEFI の IPv4 の PXE | 段階 3 の後半（決定済み） | OS の導入の自動化と、ベアメタルの再現に使う。既定は無効（[D-40](04-devices/03-design.md)） |
+| ネットワーク起動：HTTP、HTTPS、IPv6、BIOS 用の PXE | 後期 | IaaS の OS 導入方法による |
 
 ### 回 3：装置の土台とストレージ、ネットワーク
 
 | 機能 | 採否の案 | 理由、決めること |
 |---|---|---|
 | PCI Express と MSI-X | 必須 | すべての装置の土台 |
-| virtio-blk、virtio-scsi、virtio-net | 必須 | 標準のディスクと NIC |
+| virtio-blk、virtio-net | 必須 | 標準のディスクと NIC |
+| virtio-scsi | 後期（決定済み） | ディスクを数十台つなぐ要望が出てから作る（[D-38](04-devices/03-design.md)） |
 | virtio-rng、バルーン | 必須／後期 | 乱数の供給／メモリの回収 |
 | NVMe または AHCI | 必須（どちらか） | virtio ドライバーのない Windows の導入に使う |
 | CD-ROM | 必須 | OS の導入、ドライバーの提供、cloud-init |
@@ -49,7 +51,8 @@ TiVisor（x86 の IaaS 向け VMM）の、製品全体で必要になる機能�
 | ディスク形式（raw、qcow2） | raw は必須、qcow2 は要検討 | qcow2 は複雑で、不具合と攻撃の原因になりやすい |
 | スナップショット、バックアップ | ストレージ側で行う（決定済み） | VMM は静止点、拡張の通知、I/O エラー時の待機などで助ける |
 | 帯域と IOPS の制限 | 必須 | ほかの利用者への影響を防ぐ |
-| vhost-net、vhost-user | 必須／後期 | 性能と、装置の別プロセス化 |
+| vhost-net | 後期（決定済み） | VMM の中での処理で性能が足りないときに足す（[D-39](04-devices/03-design.md)） |
+| vhost-user | 後期 | 装置の別プロセス化 |
 | ホットプラグ | 必須 | ディスクと NIC の後付け |
 
 ### 回 4：画面と操作、ゲストとの連携
