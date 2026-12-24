@@ -246,8 +246,9 @@ pub enum Event {
     /// Nobody knows whether the host gave all the 2 MiB pages, because their state could not
     /// be read (D-11). None are known to be missing. This is also sent only once.
     HugePagesUnknown(RamStatus),
-    /// The RAM was allocated at once, without the check that the host has enough memory for
-    /// it ([`RamStatus::available_error`]). This is sent only once.
+    /// All RAM is allocated at once, without the check that the host has enough memory for it
+    /// ([`RamStatus::available_error`]). This is sent before that, because it takes long and the
+    /// kernel can end this process meanwhile. It is sent only once.
     AvailableMemoryUnknown {
         /// Why the host could not be checked.
         error: String,
@@ -349,15 +350,17 @@ impl Limits {
         }
     }
 
-    /// Reports 2 MiB pages that are missing or unknown, and that the available memory is
-    /// unknown, but each only the first time.
-    pub(crate) fn report_ram(&mut self, status: &RamStatus) {
-        if let Some(error) = &status.available_error
-            && !std::mem::replace(&mut self.available_event, true)
-        {
-            let error = error.clone();
+    /// Reports that the RAM is allocated although the available memory is unknown, but only
+    /// the first time.
+    pub(crate) fn report_available_memory(&mut self, error: &str) {
+        if !std::mem::replace(&mut self.available_event, true) {
+            let error = error.into();
             (self.on_event)(Event::AvailableMemoryUnknown { error });
         }
+    }
+
+    /// Reports 2 MiB pages that are missing or unknown, but each only the first time.
+    pub(crate) fn report_ram(&mut self, status: &RamStatus) {
         let (sent, event): (_, fn(_) -> _) = if status.pages_missing() {
             (&mut self.missing_event, Event::HugePagesMissing)
         } else if !status.check_passed() {
@@ -1724,11 +1727,6 @@ mod tests {
             checked_huge: 2 << 20,
             ..passed.clone()
         };
-        let unchecked = RamStatus {
-            available_error: Some("no file".into()),
-            ..passed.clone()
-        };
-        let error = "no file".into();
         for (status, event) in [
             (&unknown, Some(Event::HugePagesUnknown(unknown.clone()))),
             (&unknown, None),
@@ -1736,12 +1734,35 @@ mod tests {
             (&missing, None),
             (&unknown, None),
             (&passed, None),
-            (&unchecked, Some(Event::AvailableMemoryUnknown { error })),
-            (&unchecked, None),
         ] {
             limits.report_ram(status);
             assert_eq!(events.try_recv().ok(), event);
             assert!(events.try_recv().is_err());
+        }
+    }
+
+    /// They have the same cause if the process cannot read `/proc`.
+    #[test]
+    fn every_problem_of_the_same_ram_is_reported() {
+        let (sender, events) = mpsc::channel();
+        let mut limits = Limits::new(Box::new(move |event| sender.send(event).unwrap()));
+        let error = "no file";
+        let status = RamStatus {
+            unknown: 2 << 20,
+            check_error: Some(error.into()),
+            available_error: Some(error.into()),
+            ..RamStatus::default()
+        };
+        for is_first in [true, false] {
+            limits.report_available_memory(error);
+            limits.report_ram(&status);
+            let error = error.into();
+            let expected = [
+                Event::AvailableMemoryUnknown { error },
+                Event::HugePagesUnknown(status.clone()),
+            ];
+            let events: Vec<_> = events.try_iter().collect();
+            assert_eq!(events, if is_first { &expected[..] } else { &[] });
         }
     }
 

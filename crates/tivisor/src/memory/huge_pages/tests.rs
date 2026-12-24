@@ -8,6 +8,11 @@ use crate::range_map::AddressRange;
 
 const MIB: usize = 1 << 20;
 
+thread_local! {
+    /// Makes [`GuestMemory::prepare`] fail to read how much memory is available.
+    pub(crate) static MEMINFO_IS_FORBIDDEN: Cell<bool> = const { Cell::new(false) };
+}
+
 /// Whether the settings of the host allow 2 MiB pages in shared memory with
 /// `MADV_HUGEPAGE`.
 pub(crate) fn shmem_thp_is_allowed() -> bool {
@@ -206,7 +211,9 @@ fn prepared_ram_is_in_huge_pages() {
     let layout = [(MIB, 5 * MIB + 0x1000), (17 * MIB, 3 * MIB)];
     let (ram, status) = create_huge(|| {
         let ram = memory(&layout);
-        let status = ram.prepare(RamAllocation::Prepared, &|| false).unwrap();
+        let status = ram
+            .prepare(RamAllocation::Prepared, &|| false, &mut |_| {})
+            .unwrap();
         (ram, status)
     });
     assert_eq!(status.checked, 3 * HUGE_PAGE as u64);
@@ -234,7 +241,9 @@ fn prepared_ram_is_in_huge_pages() {
 fn ram_on_demand_depends_on_the_host() {
     let create = || {
         let ram = memory(&[(0x1000, 0x1000), (2 * MIB, 16 * MIB)]);
-        let status = ram.prepare(RamAllocation::OnDemand, &|| true).unwrap();
+        let status = ram
+            .prepare(RamAllocation::OnDemand, &|| true, &mut |_| {})
+            .unwrap();
         (ram, status)
     };
     let allowed = shmem_thp_is_allowed();
@@ -267,7 +276,7 @@ fn ram_on_demand_depends_on_the_host() {
 fn ram_without_a_whole_block_needs_no_huge_page() {
     for allocation in [RamAllocation::OnDemand, RamAllocation::Prepared] {
         let ram = memory(&[(MIB, 2 * MIB)]);
-        let status = ram.prepare(allocation, &|| false).unwrap();
+        let status = ram.prepare(allocation, &|| false, &mut |_| {}).unwrap();
         assert_eq!((status.checked, status.checked_huge), (0, 0));
         assert!(status.check_passed());
     }
@@ -311,7 +320,7 @@ fn preparing_ends_when_it_is_canceled() {
         calls.set(calls.get() + 1);
         calls.get() == 2
     };
-    let result = ram.prepare(RamAllocation::Prepared, &canceled);
+    let result = ram.prepare(RamAllocation::Prepared, &canceled, &mut |_| {});
     assert!(matches!(result, Err(VmError::Canceled)), "{result:?}");
     assert_eq!(calls.get(), 2);
     assert!(smaps(&ram.mapping).0 <= PART);
@@ -427,9 +436,14 @@ fn pages_whose_state_cannot_be_read_are_unknown() {
         ] {
             let ram = memory(&[(0, LEN)]);
             let ranges = std::slice::from_ref(&(0..LEN));
-            let status = prepare(&ram.mapping, ranges, allocation, files(pagemap()), &|| {
-                false
-            })
+            let status = prepare(
+                &ram.mapping,
+                ranges,
+                allocation,
+                files(pagemap()),
+                &|| false,
+                &mut |_| {},
+            )
             .unwrap();
             assert_eq!((status.checked, status.checked_huge), (0, 0));
             assert_eq!(status.unknown, expected as u64);
@@ -477,6 +491,7 @@ fn missing_memory_is_an_error_and_not_a_signal() {
             allocation,
             files(pagemap()),
             &|| false,
+            &mut |_| {},
         );
         let Err(VmError::AllocateRam(error)) = result else {
             panic!("{result:?}");
@@ -491,7 +506,7 @@ fn missing_memory_is_an_error_and_not_a_signal() {
 fn ram_that_the_host_does_not_have_is_refused_at_once() {
     let ram = memory(&[(0, 1 << 46)]);
     let never = || panic!("it began");
-    let result = ram.prepare(RamAllocation::Prepared, &never);
+    let result = ram.prepare(RamAllocation::Prepared, &never, &mut |_| {});
     let Err(VmError::AllocateRam(error)) = result else {
         panic!("{result:?}");
     };
@@ -499,7 +514,8 @@ fn ram_that_the_host_does_not_have_is_refused_at_once() {
     assert!(error.to_string().starts_with("67108864 MiB"), "{error}");
     assert_eq!(smaps(&ram.mapping).0, 0);
     // The same RAM is possible if the guest does not use all of it.
-    ram.prepare(RamAllocation::OnDemand, &never).unwrap();
+    ram.prepare(RamAllocation::OnDemand, &never, &mut |_| {})
+        .unwrap();
 }
 
 #[test]
@@ -525,7 +541,22 @@ fn unknown_available_memory_is_told() {
             meminfo,
         };
         let ranges = std::slice::from_ref(&(0..HUGE_PAGE));
-        let result = prepare(&ram.mapping, ranges, allocation, files, &|| false);
+        // Allocating can take long, or end this process.
+        let mut told = None;
+        let mut unchecked = |error: &str| {
+            assert_eq!(smaps(&ram.mapping).0, 0);
+            told = Some(error.to_owned());
+        };
+        let result = prepare(
+            &ram.mapping,
+            ranges,
+            allocation,
+            files,
+            &|| false,
+            &mut unchecked,
+        );
+        let error = result.as_ref().map_or(&None, |s| &s.available_error);
+        assert_eq!(&told, error);
         (result, smaps(&ram.mapping).0)
     };
     for (meminfo, message) in [

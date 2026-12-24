@@ -189,6 +189,19 @@ impl VmBuilder {
         allocation: RamAllocation,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, VmError> {
+        Self::with_ram_and_report(host, map, topology, allocation, canceled, &mut |_| {})
+    }
+
+    /// As `with_ram`, but tells `unchecked` why the available memory is not checked
+    /// ([`RamStatus::available_error`]), before the RAM is prepared.
+    pub(crate) fn with_ram_and_report(
+        host: &Host,
+        map: &AddressMap,
+        topology: Topology,
+        allocation: RamAllocation,
+        canceled: &dyn Fn() -> bool,
+        unchecked: &mut dyn FnMut(&str),
+    ) -> Result<Self, VmError> {
         let kvm = host.kvm();
         topology
             .check(kvm.get_max_vcpus() as u32, kvm.get_max_vcpu_id() as u32)
@@ -210,7 +223,7 @@ impl VmBuilder {
         }
         let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
         // Before the memslots, whose pages KVM can use at once (S-M3).
-        let ram_status = ram.prepare(allocation, canceled)?;
+        let ram_status = ram.prepare(allocation, canceled, unchecked)?;
         // Creation can be interrupted when the host is busy.
         let fd = loop {
             match kvm.create_vm() {
@@ -558,7 +571,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
-    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::FileExt;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -583,6 +596,27 @@ mod tests {
         assert_eq!(byte, [7]);
     }
 
+    /// Whether this process has another descriptor of the same open file. The numbers of
+    /// other files do not matter, although other threads can open and close them now.
+    fn is_open_elsewhere(file: &OwnedFd) -> bool {
+        const KCMP_FILE: libc::c_int = 0;
+        let own = file.as_raw_fd();
+        let is_same = |other: i32| {
+            let pid = std::process::id();
+            // SAFETY: the call has no memory operand.
+            let result = unsafe { libc::syscall(libc::SYS_kcmp, pid, pid, KCMP_FILE, own, other) };
+            let error = std::io::Error::last_os_error();
+            // The other one can be closed by now.
+            let is_known = result >= 0 || error.raw_os_error() == Some(libc::EBADF);
+            assert!(is_known, "{error}");
+            result == 0
+        };
+        let entries = std::fs::read_dir("/proc/self/fd").unwrap();
+        let numbers = entries.map(|e| e.unwrap().file_name().into_string().unwrap());
+        let mut numbers = numbers.map(|n| n.parse().unwrap());
+        numbers.any(|n: i32| n != own && is_same(n))
+    }
+
     /// The machine starts the next VM only if both parts are gone.
     #[test]
     fn a_vm_is_gone_only_after_it_is_closed_and_its_ram_unmapped() {
@@ -595,12 +629,20 @@ mod tests {
         let watch = Arc::new(vm.watch());
         let (sender, closed) = mpsc::channel();
         let seen = Arc::clone(&watch);
-        let hook = &vm.resources.open.after_close;
-        hook.set(move || sender.send(seen.vm.is_gone()).unwrap());
+        let open = &vm.resources.open;
+        // The VM itself stays open with this, but the test can recognize its descriptor.
+        // SAFETY: the VM is open.
+        let fd = unsafe { BorrowedFd::borrow_raw(open.fd.as_raw_fd()) };
+        let duplicate = fd.try_clone_to_owned().unwrap();
+        assert!(is_open_elsewhere(&duplicate));
+        open.after_close.set(move || {
+            let is_closed = !is_open_elsewhere(&duplicate);
+            sender.send((is_closed, seen.vm.is_gone())).unwrap();
+        });
         let ram = vm.ram();
         assert!(!watch.is_gone());
         drop(vm);
-        assert_eq!(closed.recv_timeout(TIMEOUT), Ok(false));
+        assert_eq!(closed.recv_timeout(TIMEOUT), Ok((true, false)));
         // Another thread can be the last user.
         let start = Instant::now();
         while !watch.vm.is_gone() {

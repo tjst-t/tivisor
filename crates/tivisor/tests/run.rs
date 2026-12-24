@@ -695,41 +695,52 @@ fn prepared_ram_is_in_use_from_the_beginning() {
 #[test]
 fn a_signal_ends_the_process_while_the_ram_is_prepared() {
     const RAM_MIB: u64 = 512;
+    /// For each signal.
+    const CHECKS: usize = 8;
+    /// In all checks. The host can still be too busy to end the process in time.
+    const MAX_LATE: usize = 2;
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(wait()));
+    let mut late = Vec::new();
     for (signal, code, _) in SIGNALS {
-        // On a busy host, this test can look too late, or the signal can arrive too late. The
-        // VM then starts, and there are messages.
-        let mut last = String::new();
-        for attempt in 1.. {
-            assert!(attempt <= 50, "the RAM was always ready first: {last}");
+        let mut checks = 0;
+        let mut attempts = 0;
+        while checks < CHECKS {
+            attempts += 1;
+            assert!(attempts <= 100, "this test always looked too late");
             let process = Process::start(&mut prepared(&kernel, RAM_MIB));
             let status = format!("/proc/{}/status", process.0.id());
             let used = || kib(&status, "RssShmem:").unwrap_or(0);
-            let start = Instant::now();
-            while used() == 0 {
-                assert!(start.elapsed() < TIMEOUT);
-                thread::sleep(Duration::from_micros(100));
-            }
+            wait_until("the process uses its RAM", || used() > 0);
             // Nothing changes between this look and the signal.
             process.signal(libc::SIGSTOP);
-            while !fs::read_to_string(&status).unwrap().contains("State:\tT") {
-                assert!(start.elapsed() < TIMEOUT);
-                thread::sleep(Duration::from_micros(100));
-            }
-            // This number is not exact.
-            let preparing = used() < (RAM_MIB << 10) * 3 / 4;
+            wait_until("the process stops", || {
+                fs::read_to_string(&status).unwrap().contains("State:\tT")
+            });
+            // Most of the work is left. This number is not exact.
+            let is_preparing = used() < (RAM_MIB << 10) / 4;
+            // Of the main thread, which prepares the RAM. The one for the signals then does not
+            // have to wait for it on a busy host.
+            // SAFETY: the call has no memory operand.
+            let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, process.0.id(), 19) };
+            assert_eq!(result, 0);
             process.signal(signal);
             process.signal(libc::SIGCONT);
             let (result, output, errors) = process.finish();
             assert_eq!(result, Some(code), "{errors}");
-            // It did not even wait until the RAM was ready.
-            if preparing && output.is_empty() && errors.is_empty() {
-                break;
+            // Otherwise, the VM may have started, which causes messages.
+            if is_preparing {
+                checks += 1;
+                if !output.is_empty() || !errors.is_empty() {
+                    late.push(errors);
+                }
             }
-            last = errors;
         }
     }
+    assert!(
+        late.len() <= MAX_LATE,
+        "the process did not end while it prepared the RAM: {late:?}"
+    );
 }
 
 /// The state of the pages is then unknown, and the warning must not say that they are

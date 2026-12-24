@@ -16,7 +16,7 @@ mod huge_pages;
 
 use huge_pages::HUGE_PAGE;
 #[cfg(test)]
-pub(crate) use huge_pages::tests::{create_huge, shmem_thp_is_allowed};
+pub(crate) use huge_pages::tests::{MEMINFO_IS_FORBIDDEN, create_huge, shmem_thp_is_allowed};
 pub use huge_pages::{RamAllocation, RamStatus};
 
 const NAME: &CStr = c"tivisor-ram";

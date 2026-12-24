@@ -140,11 +140,16 @@ impl GuestMemory {
     /// the host gave. Without 2 MiB pages, the RAM is still usable.
     ///
     /// This must be called before anything uses the RAM: the request has no effect on pages
-    /// that exist. The RAM stays zero. It ends early with [`VmError::Canceled`] if `canceled` returns true.
+    /// that exist. The RAM stays zero. It ends early with [`VmError::Canceled`] if `canceled`
+    /// returns true.
+    ///
+    /// `unchecked` gets [`RamStatus::available_error`] before all pages are allocated: that
+    /// takes long, and the kernel can end this process before there is a result.
     pub(crate) fn prepare(
         &self,
         allocation: RamAllocation,
         canceled: &dyn Fn() -> bool,
+        unchecked: &mut dyn FnMut(&str),
     ) -> Result<RamStatus, VmError> {
         // Miri knows neither the advice nor the pages of the host.
         if cfg!(miri) {
@@ -157,9 +162,16 @@ impl GuestMemory {
             .collect();
         let files = HostFiles {
             pagemap: File::open("/proc/self/pagemap"),
-            meminfo: fs::read_to_string("/proc/meminfo"),
+            meminfo: read_meminfo(),
         };
-        prepare(&self.mapping, &parts, allocation, files, canceled)
+        prepare(
+            &self.mapping,
+            &parts,
+            allocation,
+            files,
+            canceled,
+            unchecked,
+        )
     }
 }
 
@@ -167,6 +179,14 @@ impl GuestMemory {
 fn whole_blocks(range: &Range<usize>) -> Range<usize> {
     let end = range.end - range.end % HUGE_PAGE;
     range.start.next_multiple_of(HUGE_PAGE).min(end)..end
+}
+
+fn read_meminfo() -> io::Result<String> {
+    #[cfg(test)]
+    if tests::MEMINFO_IS_FORBIDDEN.get() {
+        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    }
+    fs::read_to_string("/proc/meminfo")
 }
 
 /// What the kernel tells in `/proc`. A process may not be allowed to read it.
@@ -183,6 +203,7 @@ fn prepare(
     allocation: RamAllocation,
     files: HostFiles,
     canceled: &dyn Fn() -> bool,
+    unchecked: &mut dyn FnMut(&str),
 ) -> Result<RamStatus, VmError> {
     let (mut error, mut available_error) = (None, None);
     // This fails only if the kernel has no support for such pages.
@@ -207,7 +228,7 @@ fn prepare(
             match files.meminfo.and_then(|text| available(&text)) {
                 Ok(available) => check_available(total, available).map_err(VmError::AllocateRam)?,
                 // The user has chosen this way to allocate, so continue without the check.
-                Err(e) => available_error = Some(e.to_string()),
+                Err(e) => unchecked(available_error.insert(e.to_string())),
             }
             allocate_all(mapping, ranges, canceled, &mut error)?;
             ranges.iter().map(whole_blocks).collect()
@@ -242,8 +263,9 @@ fn describe(error: &io::Error, allocation: RamAllocation) -> String {
     match error.raw_os_error() {
         Some(libc::EINVAL) if allocation == RamAllocation::Prepared => format!(
             "{error}; the host forbids them, for example with \"deny\" in \
-             /sys/kernel/mm/transparent_hugepage/shmem_enabled or \"never\" in \
-             hugepages-2048kB/shmem_enabled there"
+             /sys/kernel/mm/transparent_hugepage/shmem_enabled, with \"never\" in \
+             hugepages-2048kB/shmem_enabled there, or with \"force\" in the first one unless \
+             the second one is \"inherit\""
         ),
         _ => error.to_string(),
     }
