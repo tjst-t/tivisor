@@ -218,6 +218,12 @@ pub enum Event {
     /// Nobody knows whether the host gave all the 2 MiB pages, because their state could not
     /// be read (D-11). None are known to be missing. This is also sent only once.
     HugePagesUnknown(RamStatus),
+    /// The RAM was allocated at once, without the check that the host has enough memory for
+    /// it ([`RamStatus::available_error`]). This is sent only once.
+    AvailableMemoryUnknown {
+        /// Why the host could not be checked.
+        error: String,
+    },
     /// The guest asked for a sleep type that is not offered (S-A5). It continues to run. This
     /// is sent once, and not again after a reset.
     SleepIgnored {
@@ -283,6 +289,8 @@ pub(crate) struct Limits {
     missing_event: bool,
     /// Whether [`Event::HugePagesUnknown`] was sent.
     unknown_event: bool,
+    /// Whether [`Event::AvailableMemoryUnknown`] was sent.
+    available_event: bool,
     /// Whether [`Event::SleepIgnored`] was sent.
     sleep_event: bool,
     /// Whether [`Event::SignalNotSent`] was sent.
@@ -304,13 +312,21 @@ impl Limits {
             device_event: BTreeMap::new(),
             missing_event: false,
             unknown_event: false,
+            available_event: false,
             sleep_event: false,
             signal_event: false,
         }
     }
 
-    /// Reports 2 MiB pages that are missing or unknown, but each only the first time.
+    /// Reports 2 MiB pages that are missing or unknown, and that the available memory is
+    /// unknown, but each only the first time.
     pub(crate) fn report_ram(&mut self, status: &RamStatus) {
+        if let Some(error) = &status.available_error
+            && !std::mem::replace(&mut self.available_event, true)
+        {
+            let error = error.clone();
+            (self.on_event)(Event::AvailableMemoryUnknown { error });
+        }
         let (sent, event): (_, fn(_) -> _) = if status.pages_missing() {
             (&mut self.missing_event, Event::HugePagesMissing)
         } else if !status.check_passed() {
@@ -1424,6 +1440,45 @@ mod tests {
         }
         assert!(matches!(events.try_recv(), Ok(Event::BarFailed { .. })));
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn each_problem_of_the_ram_is_reported_once() {
+        let (sender, events) = mpsc::channel();
+        let mut limits = Limits::new(Box::new(move |event| sender.send(event).unwrap()));
+        let passed = RamStatus {
+            checked: 4 << 20,
+            checked_huge: 4 << 20,
+            ..RamStatus::default()
+        };
+        let unknown = RamStatus {
+            unknown: 2 << 20,
+            check_error: Some("unknown".into()),
+            ..passed.clone()
+        };
+        let missing = RamStatus {
+            checked_huge: 2 << 20,
+            ..passed.clone()
+        };
+        let unchecked = RamStatus {
+            available_error: Some("no file".into()),
+            ..passed.clone()
+        };
+        let error = "no file".into();
+        for (status, event) in [
+            (&unknown, Some(Event::HugePagesUnknown(unknown.clone()))),
+            (&unknown, None),
+            (&missing, Some(Event::HugePagesMissing(missing.clone()))),
+            (&missing, None),
+            (&unknown, None),
+            (&passed, None),
+            (&unchecked, Some(Event::AvailableMemoryUnknown { error })),
+            (&unchecked, None),
+        ] {
+            limits.report_ram(status);
+            assert_eq!(events.try_recv().ok(), event);
+            assert!(events.try_recv().is_err());
+        }
     }
 
     #[test]

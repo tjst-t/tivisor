@@ -674,9 +674,11 @@ fn a_signal_ends_the_process_while_the_ram_is_prepared() {
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(wait()));
     for (signal, code, _) in SIGNALS {
-        // On a busy host, this test can look too late.
+        // On a busy host, this test can look too late, or the signal can arrive too late. The
+        // VM then starts, and there are messages.
+        let mut last = String::new();
         for attempt in 1.. {
-            assert!(attempt <= 50, "the RAM was always ready first");
+            assert!(attempt <= 50, "the RAM was always ready first: {last}");
             let process = Process::start(&mut prepared(&kernel, RAM_MIB));
             let status = format!("/proc/{}/status", process.0.id());
             let used = || kib(&status, "RssShmem:").unwrap_or(0);
@@ -697,11 +699,11 @@ fn a_signal_ends_the_process_while_the_ram_is_prepared() {
             process.signal(libc::SIGCONT);
             let (result, output, errors) = process.finish();
             assert_eq!(result, Some(code), "{errors}");
-            if preparing {
-                // It did not even wait until the RAM was ready.
-                assert_eq!((&*output, &*errors), ("", ""));
+            // It did not even wait until the RAM was ready.
+            if preparing && output.is_empty() && errors.is_empty() {
                 break;
             }
+            last = errors;
         }
     }
 }

@@ -38,7 +38,8 @@ fn settings_allow(all: &str, own: &str) -> bool {
     } else if own.is_empty() || chosen(own, &["inherit"]) {
         chosen(all, &allowed) || chosen(all, &["force"])
     } else {
-        chosen(own, &allowed)
+        // Although `force` allows more than `always` elsewhere, it has no effect here.
+        !chosen(all, &["force"]) && chosen(own, &allowed)
     }
 }
 
@@ -51,15 +52,18 @@ fn both_settings_of_the_host_matter() {
     for (setting, inherited) in [
         ("never", false),
         ("advise", true),
+        ("within_size", true),
         ("always", true),
+        ("force", true),
         ("deny", false),
     ] {
         assert_eq!(settings_allow(&all(setting), ""), inherited);
         assert_eq!(settings_allow(&all(setting), &own("inherit")), inherited);
         assert!(!settings_allow(&all(setting), &own("never")));
-        for own_setting in ["advise", "always"] {
+        for own_setting in ["advise", "within_size", "always"] {
             let allowed = settings_allow(&all(setting), &own(own_setting));
-            assert_eq!(allowed, setting != "deny", "{setting} {own_setting}");
+            let expected = !["deny", "force"].contains(&setting);
+            assert_eq!(allowed, expected, "{setting} {own_setting}");
         }
     }
     assert!(!settings_allow("", ""));
@@ -95,6 +99,13 @@ pub(crate) fn create_huge<T>(mut create: impl FnMut() -> (T, RamStatus)) -> (T, 
 
 fn pagemap() -> io::Result<File> {
     File::open("/proc/self/pagemap")
+}
+
+fn files(pagemap: io::Result<File>) -> HostFiles {
+    HostFiles {
+        pagemap,
+        meminfo: fs::read_to_string("/proc/meminfo"),
+    }
 }
 
 /// Bytes of a range that are in 2 MiB pages.
@@ -416,7 +427,10 @@ fn pages_whose_state_cannot_be_read_are_unknown() {
         ] {
             let ram = memory(&[(0, LEN)]);
             let ranges = std::slice::from_ref(&(0..LEN));
-            let status = prepare(&ram.mapping, ranges, allocation, pagemap(), &|| false).unwrap();
+            let status = prepare(&ram.mapping, ranges, allocation, files(pagemap()), &|| {
+                false
+            })
+            .unwrap();
             assert_eq!((status.checked, status.checked_huge), (0, 0));
             assert_eq!(status.unknown, expected as u64);
             assert!(!status.check_passed() && !status.pages_missing());
@@ -438,6 +452,7 @@ fn a_status_shows_what_is_known() {
         unknown: 8 << 20,
         error: Some("first".into()),
         check_error: Some("second".into()),
+        available_error: None,
     };
     assert!(status.pages_missing());
     let text = status.to_string();
@@ -460,7 +475,7 @@ fn missing_memory_is_an_error_and_not_a_signal() {
             &mapping,
             std::slice::from_ref(&(start..4 * MIB)),
             allocation,
-            pagemap(),
+            files(pagemap()),
             &|| false,
         );
         let Err(VmError::AllocateRam(error)) = result else {
@@ -490,8 +505,41 @@ fn ram_that_the_host_does_not_have_is_refused_at_once() {
 #[test]
 fn meminfo_is_understood() {
     let text = "MemTotal:       100 kB\nMemAvailable:    2048 kB\nBuffers: 1 kB\n";
-    assert_eq!(available(text), Some(2 << 20));
+    assert_eq!(available(text).unwrap(), 2 << 20);
     for text in ["", "MemAvailable: x kB", "MemAvailable: 5"] {
-        assert_eq!(available(text), None);
+        assert!(available(text).is_err());
     }
+}
+
+/// Without the number, the RAM is prepared all the same, but the user can be told.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no memfd")]
+fn unknown_available_memory_is_told() {
+    let forbidden = || Err(io::Error::from_raw_os_error(libc::EACCES));
+    let empty = || Ok(String::new());
+    let small = || Ok("MemAvailable: 1 kB".into());
+    let run = |allocation, meminfo| {
+        let ram = memory(&[(0, HUGE_PAGE)]);
+        let files = HostFiles {
+            pagemap: pagemap(),
+            meminfo,
+        };
+        let ranges = std::slice::from_ref(&(0..HUGE_PAGE));
+        let result = prepare(&ram.mapping, ranges, allocation, files, &|| false);
+        (result, smaps(&ram.mapping).0)
+    };
+    for (meminfo, message) in [
+        (&forbidden as &dyn Fn() -> _, "os error 13"),
+        (&empty, "MemAvailable"),
+    ] {
+        let (status, allocated) = run(RamAllocation::Prepared, meminfo());
+        let error = status.unwrap().available_error.unwrap();
+        assert!(error.contains(message), "{error}");
+        assert_eq!(allocated, HUGE_PAGE);
+        let (status, _) = run(RamAllocation::OnDemand, meminfo());
+        assert_eq!(status.unwrap().available_error, None);
+    }
+    let (result, allocated) = run(RamAllocation::Prepared, small());
+    assert!(matches!(result, Err(VmError::AllocateRam(_))), "{result:?}");
+    assert_eq!(allocated, 0);
 }

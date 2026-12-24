@@ -472,7 +472,7 @@ fn the_power_button_works_after_a_reset() {
         assert!(guest.handle.reset());
         let start = Instant::now();
         while let Err(e) = guest.handle.press_power_button() {
-            assert_eq!(e, PowerButtonError::Starting);
+            assert_ne!(e, PowerButtonError::NotRunning);
             assert!(start.elapsed() < TIMEOUT);
             std::thread::sleep(Duration::from_micros(100));
         }

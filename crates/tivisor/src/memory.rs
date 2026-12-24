@@ -66,6 +66,35 @@ impl Drop for Presence {
     }
 }
 
+/// Calls a function of a test when this is dropped. As a field, it shows what is known
+/// between the drops of two other fields.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct DropHook(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl DropHook {
+    pub(crate) fn set(&self, call: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(call));
+    }
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for DropHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DropHook")
+    }
+}
+
+#[cfg(test)]
+impl Drop for DropHook {
+    fn drop(&mut self) {
+        if let Some(call) = self.0.get_mut().unwrap().take() {
+            call();
+        }
+    }
+}
+
 /// The other side of [`Presence`].
 #[derive(Debug)]
 pub(crate) struct Watch(Arc<AtomicBool>);
@@ -81,6 +110,8 @@ impl Watch {
 struct Mapping {
     host: NonNull<AtomicU8>,
     len: usize,
+    #[cfg(test)]
+    after_unmap: DropHook,
     /// Drops after the memory is unmapped.
     presence: Presence,
 }
@@ -136,6 +167,8 @@ impl Mapping {
         let mapping = Self {
             host,
             len,
+            #[cfg(test)]
+            after_unmap: DropHook::default(),
             presence: Presence::default(),
         };
         // Core dumps must not contain data of the guest (D-9).
@@ -224,6 +257,8 @@ fn allocate(len: usize) -> io::Result<Mapping> {
     Ok(Mapping {
         host,
         len,
+        #[cfg(test)]
+        after_unmap: DropHook::default(),
         presence: Presence::default(),
     })
 }
@@ -710,15 +745,10 @@ mod tests {
         }
     }
 
-    /// This cannot prove that it is not told a moment too early.
     #[test]
     #[cfg_attr(miri, ignore = "Miri has no memfd")]
-    fn memory_is_gone_when_its_last_user_has_unmapped_it() {
-        const LEN: usize = 64 << 20;
-        let ram = Arc::new(memory(&[(0, LEN as u64)]));
-        ram.mapping
-            .advise(0..LEN, libc::MADV_POPULATE_WRITE)
-            .unwrap();
+    fn memory_is_gone_only_after_it_is_unmapped() {
+        let ram = Arc::new(memory(&[(0, 0x1000)]));
         // Another mapping could get the same address later, but not the same file.
         let start = format!("{:x}-", ram.mapping.host.as_ptr().addr());
         let maps = || std::fs::read_to_string("/proc/self/maps").unwrap();
@@ -727,16 +757,21 @@ mod tests {
             .find(|l| l.starts_with(&start))
             .unwrap()
             .to_owned();
-        let watch = ram.watch();
+        let watch = Arc::new(ram.watch());
+        let (sender, unmapped) = std::sync::mpsc::channel();
+        let seen = Arc::clone(&watch);
+        ram.mapping.after_unmap.set(move || {
+            sender
+                .send((maps().contains(&line), seen.is_gone()))
+                .unwrap();
+        });
         let other = Arc::clone(&ram);
         drop(ram);
         assert!(!watch.is_gone());
-        let user = std::thread::spawn(move || drop(other));
-        while !watch.is_gone() {
-            std::thread::yield_now();
-        }
-        assert!(!maps().contains(&line), "{line}");
-        user.join().unwrap();
+        assert!(unmapped.try_recv().is_err());
+        drop(other);
+        assert_eq!(unmapped.try_recv(), Ok((false, false)));
+        assert!(watch.is_gone());
     }
 
     #[test]

@@ -258,6 +258,8 @@ enum Phase {
     Created,
     /// The VM is being built, or waits until it may start.
     Starting,
+    /// The guest has stopped for good. Whether another VM follows is not known yet.
+    Ending,
     Running {
         power: Arc<PowerManagement>,
         vcpus: EndRequest,
@@ -368,6 +370,9 @@ pub enum PowerButtonError {
     NotRunning,
     /// The VM is starting, for example during a reset. The caller can try again later.
     Starting,
+    /// The guest has stopped, and it is not known yet whether this is a reset. The caller can
+    /// try again, and then learns more.
+    Ending,
 }
 
 impl fmt::Display for PowerButtonError {
@@ -375,6 +380,7 @@ impl fmt::Display for PowerButtonError {
         f.write_str(match self {
             Self::NotRunning => "the VM does not run",
             Self::Starting => "the VM is starting, so it cannot react to the power button yet",
+            Self::Ending => "the VM is ending, so it cannot react to the power button",
         })
     }
 }
@@ -423,7 +429,7 @@ impl MachineHandle {
         let mut state = self.0.lock();
         match &state.phase {
             Phase::Created | Phase::Finished => return false,
-            Phase::Starting => {}
+            Phase::Starting | Phase::Ending => {}
             Phase::Running { vcpus, .. } => vcpus.send(),
         }
         state.reset = true;
@@ -433,6 +439,11 @@ impl MachineHandle {
 
     /// Presses the power button ([`PowerManagement::press_power_button`]). This does not
     /// wait: during a reset, which can take long, it is an error.
+    ///
+    /// The button belongs to the VM that runs. If the guest resets it before it has handled
+    /// the button, or at the same time, this was successful, but the next VM does not know
+    /// about it. Whoever waits for the guest to turn its power off has to press the button
+    /// again after a reset.
     pub fn press_power_button(&self) -> Result<(), PowerButtonError> {
         let state = self.0.lock();
         match &state.phase {
@@ -442,6 +453,7 @@ impl MachineHandle {
                 power.press_power_button();
                 Ok(())
             }
+            Phase::Ending => Err(PowerButtonError::Ending),
             // This VM ends, and only the next one could react to the button.
             Phase::Running { .. } | Phase::Starting => Err(PowerButtonError::Starting),
         }
@@ -715,6 +727,7 @@ impl Machine {
                 _ if state.end => return Ok(End::Requested),
                 (_, fault) => reset_reason(end.control, fault.is_some(), state.reset),
             };
+            state.phase = Phase::Starting;
             drop(state);
             if !self.wait_for_last_vm()? {
                 return Ok(End::Requested);
@@ -829,7 +842,7 @@ impl Machine {
         // cases the control thread has to handle requests now.
         let _ = threads.resume(END_TIMEOUT);
         let (control, mut limits, io) = control.run_and_keep_limits();
-        self.shared.set_phase(Phase::Starting);
+        self.shared.set_phase(Phase::Ending);
         let timeout = match control {
             ControlEnd::NotEnded => Duration::ZERO,
             _ => END_TIMEOUT,
@@ -925,6 +938,9 @@ mod tests {
         assert_eq!(handle.press_power_button(), Err(PowerButtonError::Starting));
         assert!(handle.reset());
         assert_eq!(handle.press_power_button(), Err(PowerButtonError::Starting));
+        shared.set_phase(Phase::Ending);
+        assert_eq!(handle.press_power_button(), Err(PowerButtonError::Ending));
+        assert!(handle.reset());
         // There will be no VM.
         assert!(handle.end());
         let not_running = Err(PowerButtonError::NotRunning);

@@ -16,6 +16,8 @@ use crate::address_map::{AddressMap, IDENTITY_MAP, TSS};
 use crate::cpuid;
 use crate::host::Host;
 use crate::interrupts::{Interrupts, RESERVED_GSIS};
+#[cfg(test)]
+use crate::memory::DropHook;
 use crate::memory::{GuestMemory, Presence, Watch};
 pub use crate::memory::{RamAllocation, RamStatus};
 use crate::range_map::AddressRange;
@@ -98,15 +100,23 @@ pub(crate) fn kvm_error(operation: &'static str) -> impl FnOnce(kvm_ioctls::Erro
     move |source| VmError::Kvm { operation, source }
 }
 
+/// The file descriptor of the VM.
+#[derive(Debug)]
+struct OpenVm {
+    fd: VmFd,
+    #[cfg(test)]
+    after_close: DropHook,
+}
+
 /// What must live as long as any file descriptor of the VM.
 ///
 /// Fields drop in this order: the VM is closed before its RAM is unmapped. Devices
 /// can share the RAM and keep it for longer, never for less.
 #[derive(Debug)]
 struct VmResources {
-    fd: VmFd,
+    open: OpenVm,
     ram: Arc<GuestMemory>,
-    /// After `fd`, so that the VM is closed when this tells that it is gone.
+    /// After `open`, so that the VM is closed when this tells that it is gone.
     presence: Presence,
 }
 
@@ -197,7 +207,15 @@ impl VmBuilder {
         }
         let ram = Arc::new(ram);
         let presence = Presence::default();
-        let resources = Arc::new(VmResources { fd, ram, presence });
+        let resources = Arc::new(VmResources {
+            open: OpenVm {
+                fd,
+                #[cfg(test)]
+                after_close: DropHook::default(),
+            },
+            ram,
+            presence,
+        });
         let interrupts =
             Interrupts::new(VmKeepAlive(Arc::clone(&resources))).map_err(VmError::StartThread)?;
         Ok(Self {
@@ -240,7 +258,7 @@ pub(crate) struct VmKeepAlive(Arc<VmResources>);
 
 impl VmKeepAlive {
     pub(crate) fn fd(&self) -> &VmFd {
-        &self.0.fd
+        &self.0.open.fd
     }
 
     /// Lets KVM signal `event` when a vCPU writes to `address`, with any length, instead of
@@ -268,7 +286,7 @@ impl VmKeepAlive {
         };
         // SAFETY: the kernel only reads the argument, which has the size that the number of
         // the operation says. It takes its own reference to `event`.
-        let result = unsafe { libc::ioctl(self.0.fd.as_raw_fd(), KVM_IOEVENTFD, &argument) };
+        let result = unsafe { libc::ioctl(self.0.open.fd.as_raw_fd(), KVM_IOEVENTFD, &argument) };
         if result < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -345,6 +363,7 @@ impl Vm {
     fn create_vcpu(&self, id: u32) -> Result<Vcpu, VmError> {
         let fd = self
             .resources
+            .open
             .fd
             .create_vcpu(u64::from(id))
             .map_err(kvm_error("create a vCPU"))?;
@@ -386,6 +405,8 @@ mod tests {
     use std::fs::File;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::FileExt;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     use kvm_bindings::kvm_pre_fault_memory;
 
@@ -407,13 +428,42 @@ mod tests {
         assert_eq!(byte, [7]);
     }
 
+    /// The machine starts the next VM only if both parts are gone.
+    #[test]
+    fn a_vm_is_gone_only_after_it_is_closed_and_its_ram_unmapped() {
+        const TIMEOUT: Duration = Duration::from_secs(60);
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(4 << 20, host.guest_address_bits().unwrap()).unwrap();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1))
+            .unwrap()
+            .build();
+        let watch = Arc::new(vm.watch());
+        let (sender, closed) = mpsc::channel();
+        let seen = Arc::clone(&watch);
+        let hook = &vm.resources.open.after_close;
+        hook.set(move || sender.send(seen.vm.is_gone()).unwrap());
+        let ram = vm.ram();
+        assert!(!watch.is_gone());
+        drop(vm);
+        assert_eq!(closed.recv_timeout(TIMEOUT), Ok(false));
+        // Another thread can be the last user.
+        let start = Instant::now();
+        while !watch.vm.is_gone() {
+            assert!(start.elapsed() < TIMEOUT);
+            std::thread::yield_now();
+        }
+        assert!(!watch.is_gone());
+        drop(ram);
+        assert!(watch.is_gone());
+    }
+
     /// Lets KVM map all RAM as if the guest had read it, and returns how many pages of
     /// 2 MiB it used for that.
     fn huge_pages_of_the_guest(vm: &Vm) -> u64 {
         // `_IOWR(KVMIO, 0xd5, struct kvm_pre_fault_memory)` and `_IO(KVMIO, 0xce)`
         const KVM_PRE_FAULT_MEMORY: libc::Ioctl = 0xc040_aed5_u32 as libc::Ioctl;
         const KVM_GET_STATS_FD: libc::Ioctl = 0xaece;
-        let vcpu = vm.resources.fd.create_vcpu(0).unwrap();
+        let vcpu = vm.resources.open.fd.create_vcpu(0).unwrap();
         for range in vm.map.ram_ranges() {
             let mut argument = kvm_pre_fault_memory {
                 gpa: range.start(),
@@ -432,7 +482,7 @@ mod tests {
         }
         // SAFETY: the call has no memory operand, and the new descriptor has no other owner.
         let stats = unsafe {
-            let fd = libc::ioctl(vm.resources.fd.as_raw_fd(), KVM_GET_STATS_FD);
+            let fd = libc::ioctl(vm.resources.open.fd.as_raw_fd(), KVM_GET_STATS_FD);
             assert!(fd >= 0, "{}", std::io::Error::last_os_error());
             File::from_raw_fd(fd)
         };

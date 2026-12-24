@@ -303,6 +303,10 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
             Event::HugePagesMissing(status) | Event::HugePagesUnknown(status) => {
                 format!("warning: {status}")
             }
+            Event::AvailableMemoryUnknown { error } => format!(
+                "warning: cannot check whether the host has enough memory for the guest RAM: \
+                 {error}; without it, the host can end this or another process"
+            ),
             Event::SleepIgnored { sleep_type } => {
                 format!("warning: ignored a request of the guest for sleep type {sleep_type}")
             }
