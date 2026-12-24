@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
@@ -58,6 +59,15 @@ fn tivisor(arguments: &[&str]) -> Command {
     command
 }
 
+/// Begins the warning that appears if the host gives no 2 MiB pages, which most tests do not
+/// depend on.
+const RAM_WARNING: &str = "warning: the host gave no 2 MiB page";
+
+fn without_ram_warning(errors: &str) -> String {
+    let lines = errors.split_inclusive('\n');
+    lines.filter(|l| !l.starts_with(RAM_WARNING)).collect()
+}
+
 fn run(kernel: &Path, cpus: u32) -> Command {
     let mut command = tivisor(&["run", "--memory-mib=64"]);
     command.arg(format!("--cpus={cpus}"));
@@ -89,8 +99,13 @@ impl Process {
         }
     }
 
-    /// Reads both outputs and waits for the end.
-    fn finish(mut self) -> (Option<i32>, String, String) {
+    /// Reads both outputs and waits for the end. The warning about the RAM is removed.
+    fn finish(self) -> (Option<i32>, String, String) {
+        let (code, output, errors) = self.finish_with_warning();
+        (code, output, without_ram_warning(&errors))
+    }
+
+    fn finish_with_warning(mut self) -> (Option<i32>, String, String) {
         let output = self.0.stdout.take().map(read);
         let errors = self.0.stderr.take().map(read);
         let code = self.wait().code();
@@ -236,7 +251,8 @@ fn the_output_is_unchanged_in_a_pipe_and_escaped_on_a_terminal() {
     let result = run(&kernel, 1).output().unwrap();
     assert_eq!(result.status.code(), Some(0));
     assert_eq!(result.stdout, b"red: \x1b[31m \xff\r\n\0");
-    assert_eq!(result.stderr, b"");
+    let errors = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(without_ram_warning(&errors), "");
 
     let (mut ours, mut theirs) = (0, 0);
     // SAFETY: the first two pointers are valid, and the others may be null.
@@ -407,6 +423,94 @@ fn a_signal_ends_the_vm() {
     }
 }
 
+/// Forbids 2 MiB pages for the process, whatever the settings of the host are.
+fn forbid_huge_pages(command: &mut Command) {
+    // SAFETY: the function only makes one system call, which is allowed after a fork. The
+    // call has no memory operand.
+    unsafe {
+        command.pre_exec(|| match libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        })
+    };
+}
+
+#[test]
+fn a_vm_without_2_mib_pages_warns_once() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(triple_fault()));
+    let mut command = run(&kernel, 1);
+    forbid_huge_pages(&mut command);
+    let mut process = Process::start(&mut command);
+    let output = wait_until_ready(&mut process, 4);
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish_with_warning();
+    output.join().unwrap();
+    assert_eq!(code, Some(143), "{errors}");
+    assert!(errors.starts_with(RAM_WARNING), "{errors}");
+    assert_eq!(errors.matches("2 MiB page").count(), 1, "{errors}");
+}
+
+fn prepared(kernel: &Path, memory_mib: u64) -> Command {
+    let mut command = tivisor(&["run", "--cpus=1", "--memory-allocation=prepared"]);
+    command.arg(format!("--memory-mib={memory_mib}"));
+    command.arg("--kernel").arg(kernel);
+    command
+}
+
+/// A value of a file in `/proc`, in KiB.
+fn kib(path: &str, name: &str) -> Option<u64> {
+    let text = fs::read_to_string(path).ok()?;
+    let value = text.lines().find_map(|l| l.strip_prefix(name))?;
+    value.trim().strip_suffix(" kB")?.parse().ok()
+}
+
+#[test]
+fn prepared_ram_is_in_use_from_the_beginning() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(wait()));
+    for (mut command, all) in [(prepared(&kernel, 64), true), (run(&kernel, 1), false)] {
+        let mut process = Process::start(&mut command);
+        let output = wait_until_ready(&mut process, 1);
+        let status = format!("/proc/{}/status", process.0.id());
+        let used = kib(&status, "RssShmem:").unwrap();
+        // This number is not exact.
+        assert_eq!(used > 32 << 10, all, "{used} KiB");
+        process.signal(libc::SIGTERM);
+        assert_eq!(process.finish().0, Some(143));
+        output.join().unwrap();
+    }
+}
+
+/// The process is still allocating, so there is no VM yet.
+#[test]
+fn a_signal_ends_the_process_while_the_ram_is_prepared() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(wait()));
+    for (signal, code, _) in SIGNALS {
+        let process = Process::start(&mut prepared(&kernel, 512));
+        let status = format!("/proc/{}/status", process.0.id());
+        let start = Instant::now();
+        while kib(&status, "RssShmem:").unwrap_or(0) == 0 {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::sleep(Duration::from_micros(100));
+        }
+        process.signal(signal);
+        assert_eq!(process.finish().0, Some(code));
+    }
+}
+
+#[test]
+fn more_prepared_ram_than_the_host_has_is_an_error() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(wait()));
+    let total = kib("/proc/meminfo", "MemTotal:").unwrap() >> 10;
+    let (code, output, errors) = Process::start(&mut prepared(&kernel, total + 1024)).finish();
+    assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+    assert!(errors.contains("are needed at once"), "{errors}");
+    assert!(errors.contains("hint: decrease --memory-mib"), "{errors}");
+}
+
 /// The process waits for a kernel that nobody writes.
 #[test]
 fn a_signal_ends_the_process_before_there_is_a_vm() {
@@ -493,6 +597,10 @@ fn start_unread(kernel: &Path) -> (Process, JoinHandle<Vec<u8>>, impl Drop + use
     let mut errors = BufReader::new(process.0.stderr.take().unwrap());
     let mut line = String::new();
     errors.read_line(&mut line).unwrap();
+    if line.starts_with(RAM_WARNING) {
+        line.clear();
+        errors.read_line(&mut line).unwrap();
+    }
     assert!(line.contains("nobody reads the output"), "{line}");
     (process, read(errors), OwnedFd::from(output))
 }

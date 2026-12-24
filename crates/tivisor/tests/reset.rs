@@ -13,6 +13,7 @@ use tivisor::linux::BootError;
 use tivisor::machine::{Config, End, Machine, MachineError};
 use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations};
 use tivisor::topology::Topology;
+use tivisor::vm::RamAllocation;
 
 #[macro_use]
 mod common;
@@ -615,6 +616,7 @@ fn a_wrong_configuration_is_found_before_the_start() {
         let mut config = Config {
             topology: Topology::one_package(1),
             ram: RAM,
+            ram_allocation: RamAllocation::OnDemand,
             kernel: remote::image(),
             initramfs: Vec::new(),
             command_line: Vec::new(),
@@ -648,13 +650,19 @@ fn linux_reboots(option: &str, reason: ResetReason) {
     let config = Config {
         topology: Topology::one_package(4),
         ram: 256 << 20,
+        ram_allocation: RamAllocation::OnDemand,
         kernel: kernel(),
         initramfs: reboot_initramfs(),
         command_line: command_line.into_bytes(),
         serial: Box::new(output.clone()),
         clock_offset: 0,
         add_devices: nothing(),
-        on_event: Box::new(move |event| sender.send(event).unwrap()),
+        on_event: Box::new(move |event| {
+            // This depends on the host.
+            if !matches!(event, Event::HugePagesMissing(_)) {
+                sender.send(event).unwrap();
+            }
+        }),
     };
     let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
     let handle = machine.handle();

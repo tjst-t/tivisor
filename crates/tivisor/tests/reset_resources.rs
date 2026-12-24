@@ -11,6 +11,7 @@ use tivisor::control::Event;
 use tivisor::host::Host;
 use tivisor::machine::{Config, End, Machine};
 use tivisor::topology::Topology;
+use tivisor::vm::RamAllocation;
 
 #[macro_use]
 mod common;
@@ -132,13 +133,19 @@ fn linux_restarts_for_a_long_time() {
     let config = Config {
         topology: Topology::one_package(4),
         ram: 256 << 20,
+        ram_allocation: RamAllocation::OnDemand,
         kernel: kernel(),
         initramfs: reboot_initramfs(),
         command_line: b"console=ttyS0 panic=-1".to_vec(),
         serial: Box::new(output.clone()),
         clock_offset: 0,
         add_devices: nothing(),
-        on_event: Box::new(move |event| sender.send(event).unwrap()),
+        on_event: Box::new(move |event| {
+            // This depends on the host.
+            if !matches!(event, Event::HugePagesMissing(_)) {
+                sender.send(event).unwrap();
+            }
+        }),
     };
     let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
     let handle = machine.handle();
@@ -188,16 +195,23 @@ fn linux_restarts_for_a_long_time() {
 fn measure_the_time_of_a_reset() {
     println!("load: {}", load());
     let size = kernel().len();
-    for (vcpus, ram, used) in [
-        (1, 256 << 20, 0),
-        (4, 256 << 20, 0),
-        (16, 256 << 20, 0),
-        (64, 256 << 20, 0),
-        (4, 4 << 30, 0),
-        (4, 4 << 30, 1 << 30),
+    use RamAllocation::{OnDemand, Prepared};
+    for (vcpus, ram, used, allocation) in [
+        (1, 256 << 20, 0, OnDemand),
+        (4, 256 << 20, 0, OnDemand),
+        (16, 256 << 20, 0, OnDemand),
+        (64, 256 << 20, 0, OnDemand),
+        (4, 4 << 30, 0, OnDemand),
+        (4, 4 << 30, 1 << 30, OnDemand),
+        (4, 256 << 20, 0, Prepared),
+        (4, 1 << 30, 0, Prepared),
+        (4, 4 << 30, 0, Prepared),
     ] {
         let mut times = Vec::new();
-        for _ in 0..5 {
+        let (mut checked, mut huge) = (0, 0);
+        // Preparing the RAM takes longer.
+        let machines = if allocation == Prepared { 2 } else { 5 };
+        for _ in 0..machines {
             let filling = Arc::new(Mutex::new(Duration::ZERO));
             let filled = Arc::clone(&filling);
             let extra: remote::Extra = Box::new(move |vm, _, _| {
@@ -212,6 +226,7 @@ fn measure_the_time_of_a_reset() {
             });
             let mut guest = Remote::start(Remote::create_with(vcpus, extra, |config| {
                 config.ram = ram;
+                config.ram_allocation = allocation;
                 // As large as Linux.
                 let start = config.kernel.len();
                 config.kernel.resize(size, 1);
@@ -226,18 +241,23 @@ fn measure_the_time_of_a_reset() {
                 guest.last_out8(0xcf9, 0x06);
                 let time = guest.wait_for_start() - request;
                 times.push(time - *filling.lock().unwrap());
+                let status = guest.handle.ram_status();
+                checked += status.checked;
+                huge += status.checked_huge;
             }
             guest.handle.end();
             guest.join().1.unwrap();
         }
         times.sort_unstable();
         println!(
-            "{vcpus} vCPUs, {} MiB RAM, {} MiB used: median {:?}, 90 % {:?}, longest {:?}",
+            "{vcpus} vCPUs, {} MiB RAM {allocation:?}, {} MiB used: median {:?}, 90 % {:?}, longest {:?}, \
+             {} % of the checked RAM in 2 MiB pages",
             ram >> 20,
             used >> 20,
             times[times.len() / 2],
             times[times.len() * 9 / 10],
-            times.last().unwrap()
+            times.last().unwrap(),
+            100 * huge / checked
         );
     }
     println!("load: {}", load());

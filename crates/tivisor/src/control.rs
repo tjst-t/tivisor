@@ -19,6 +19,7 @@ use crate::bus::{BusEditor, ConfigChange};
 use crate::host_work::{HostWork, UnfinishedIo, Wake};
 use crate::pci_layout::NotDetached;
 use crate::stop::REPEAT;
+use crate::vm::RamStatus;
 
 /// How long a BAR has to be hidden before that is reported. It is normal for a moment
 /// while the guest moves several BARs (D-27).
@@ -181,6 +182,10 @@ pub enum Event {
         /// What the host said.
         error: String,
     },
+    /// The host did not give all the 2 MiB pages that were checked when the RAM was
+    /// allocated (D-11). The VM runs, but probably slower. This is sent once, and not again
+    /// after a reset.
+    HugePagesMissing(RamStatus),
     /// The VM was reset. A new one starts next, after a delay if there were many resets.
     Reset(ResetReason),
 }
@@ -228,6 +233,8 @@ pub(crate) struct Limits {
     failed_event: BTreeMap<BarId, Instant>,
     /// When [`Event::IoNotFinished`] was last sent for each slot.
     io_event: BTreeMap<u8, Instant>,
+    /// Whether [`Event::HugePagesMissing`] was sent.
+    ram_event: bool,
 }
 
 impl Limits {
@@ -242,6 +249,15 @@ impl Limits {
             hidden_event: BTreeMap::new(),
             failed_event: BTreeMap::new(),
             io_event: BTreeMap::new(),
+            ram_event: false,
+        }
+    }
+
+    /// Reports missing 2 MiB pages, but only the first time.
+    pub(crate) fn report_ram(&mut self, status: &RamStatus) {
+        if !status.check_passed() && !self.ram_event {
+            self.ram_event = true;
+            (self.on_event)(Event::HugePagesMissing(status.clone()));
         }
     }
 

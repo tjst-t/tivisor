@@ -3,12 +3,20 @@
 use std::ffi::CStr;
 use std::fs::File;
 use std::io;
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 
 use crate::dirty::{ChangedPages, WriteRecord};
 use crate::range_map::AddressRange;
+
+mod huge_pages;
+
+use huge_pages::HUGE_PAGE;
+#[cfg(test)]
+pub(crate) use huge_pages::tests::{create_huge, shmem_thp_is_allowed};
+pub use huge_pages::{RamAllocation, RamStatus};
 
 const NAME: &CStr = c"tivisor-ram";
 
@@ -38,7 +46,7 @@ fn sealed_memfd(len: u64) -> io::Result<File> {
     Ok(file)
 }
 
-/// A shared, writable mapping of a whole file.
+/// A shared, writable mapping of a whole file. It begins at a multiple of 2 MiB.
 #[derive(Debug)]
 struct Mapping {
     host: NonNull<AtomicU8>,
@@ -53,31 +61,71 @@ unsafe impl Sync for Mapping {}
 impl Mapping {
     /// Maps `len` bytes of `file`, which must be the size of the file.
     fn new(file: &File, len: usize) -> io::Result<Self> {
+        if !len.is_multiple_of(0x1000) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // The kernel would choose any address, so reserve enough to find an aligned one.
+        let reserved = len
+            .checked_add(HUGE_PAGE)
+            .ok_or(io::ErrorKind::OutOfMemory)?;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         // SAFETY: a new mapping at an address chosen by the kernel does not affect
         // existing memory. The result is checked below.
-        let host = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if host == libc::MAP_FAILED {
+        let start = unsafe { libc::mmap(ptr::null_mut(), reserved, libc::PROT_NONE, flags, -1, 0) };
+        if start == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
+        let before = start.addr().next_multiple_of(HUGE_PAGE) - start.addr();
+        // SAFETY: `before` is less than `HUGE_PAGE`, so all of this is inside the
+        // reservation, which nothing else uses. The parts around the new mapping are
+        // released.
+        let host = unsafe {
+            let host = libc::mmap(
+                start.byte_add(before),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                file.as_raw_fd(),
+                0,
+            );
+            if host == libc::MAP_FAILED {
+                let error = io::Error::last_os_error();
+                libc::munmap(start, reserved);
+                return Err(error);
+            }
+            if before > 0 {
+                libc::munmap(start, before);
+            }
+            libc::munmap(host.byte_add(len), HUGE_PAGE - before);
+            host
+        };
         let host = NonNull::new(host.cast())
             .ok_or_else(|| io::Error::other("mmap returned a null address"))?;
         let mapping = Self { host, len };
         // Core dumps must not contain data of the guest (D-9).
-        // SAFETY: the range is exactly the new mapping, and the advice does not
-        // change its content.
-        if unsafe { libc::madvise(host.as_ptr().cast(), len, libc::MADV_DONTDUMP) } < 0 {
+        mapping.advise(0..len, libc::MADV_DONTDUMP)?;
+        Ok(mapping)
+    }
+
+    /// Gives the kernel an advice for the pages at these offsets. It must be one that does
+    /// not change the content.
+    fn advise(&self, offsets: Range<usize>, advice: libc::c_int) -> io::Result<()> {
+        let part = self.bytes(offsets.start, offsets.len());
+        let part = part.ok_or(io::ErrorKind::InvalidInput)?;
+        debug_assert!(matches!(
+            advice,
+            libc::MADV_DONTDUMP
+                | libc::MADV_HUGEPAGE
+                | libc::MADV_POPULATE_WRITE
+                | libc::MADV_COLLAPSE
+        ));
+        let start = part.as_ptr().cast_mut().cast();
+        // SAFETY: the range is inside the mapping, and the advice does not change the
+        // content.
+        if unsafe { libc::madvise(start, part.len(), advice) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(mapping)
+        Ok(())
     }
 
     /// The `len` bytes at `offset`, if they are inside.
@@ -224,15 +272,23 @@ pub(crate) struct GuestMemory {
 
 impl GuestMemory {
     /// Allocates zeroed RAM for ranges that do not overlap.
+    ///
+    /// Guest addresses, host addresses and offsets in the file have the same position in a
+    /// block of 2 MiB (D-11). The file can therefore have holes, which never use memory
+    /// unless a 2 MiB page covers them, and which no guest can access.
     pub(crate) fn new(ranges: &[AddressRange]) -> io::Result<Self> {
         let mut placements = Vec::new();
         let mut len = 0usize;
         for &guest in ranges {
-            placements.push(Placement { guest, offset: len });
-            len = usize::try_from(guest.len())
-                .ok()
-                .and_then(|l| len.checked_add(l))
-                .ok_or_else(|| io::Error::from(io::ErrorKind::FileTooLarge))?;
+            let position = guest.start() as usize % HUGE_PAGE;
+            let hole = (position + HUGE_PAGE - len % HUGE_PAGE) % HUGE_PAGE;
+            let offset = len.checked_add(hole);
+            let end = offset.and_then(|o| o.checked_add(usize::try_from(guest.len()).ok()?));
+            let (Some(offset), Some(end)) = (offset, end) else {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            };
+            placements.push(Placement { guest, offset });
+            len = end;
         }
         Ok(Self {
             mapping: allocate(len)?,

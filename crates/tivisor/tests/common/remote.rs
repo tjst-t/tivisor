@@ -17,7 +17,7 @@ use tivisor::host::Host;
 use tivisor::machine::{Config, DeviceError, End, Machine, MachineError, MachineHandle};
 use tivisor::pci::PciRoot;
 use tivisor::topology::Topology;
-use tivisor::vm::Vm;
+use tivisor::vm::{RamAllocation, Vm};
 
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 pub const RAM: u64 = 64 << 20;
@@ -230,6 +230,7 @@ impl Remote {
         let mut config = Config {
             topology: Topology::one_package(vcpus),
             ram: RAM,
+            ram_allocation: RamAllocation::OnDemand,
             kernel: image(),
             initramfs: Vec::new(),
             command_line: Vec::new(),
@@ -346,8 +347,15 @@ impl Remote {
         self.send((Command::TripleFault, 0, 0));
     }
 
+    /// The next event. Whether 2 MiB pages are missing depends on the host, so that event
+    /// is only in `events`.
     pub fn event(&mut self) -> (Event, Instant) {
-        self.events.recv_timeout(TIMEOUT).expect("an event")
+        loop {
+            let event = self.events.recv_timeout(TIMEOUT).expect("an event");
+            if !matches!(event.0, Event::HugePagesMissing(_)) {
+                return event;
+            }
+        }
     }
 
     /// Waits until the machine has ended.

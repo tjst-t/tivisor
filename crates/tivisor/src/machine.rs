@@ -24,7 +24,7 @@ use crate::serial::{self, Serial};
 use crate::topology::Topology;
 use crate::vcpu::{ExitReason, Vcpu};
 use crate::vcpu_threads::{EndRequest, Failure, ThreadsError, VcpuThreads};
-use crate::vm::{Vm, VmBuilder, VmError};
+use crate::vm::{RamAllocation, RamStatus, Vm, VmBuilder, VmError};
 
 /// How long the vCPUs may take to end. A device has the same time for its I/O (S-Q4).
 const END_TIMEOUT: Duration = Duration::from_secs(30);
@@ -47,6 +47,8 @@ pub struct Config {
     pub topology: Topology,
     /// Bytes of RAM.
     pub ram: u64,
+    /// How the RAM is allocated, also after each reset.
+    pub ram_allocation: RamAllocation,
     /// The bzImage.
     pub kernel: Vec<u8>,
     /// The initramfs. Empty for none.
@@ -70,6 +72,7 @@ impl fmt::Debug for Config {
         f.debug_struct("Config")
             .field("topology", &self.topology)
             .field("ram", &self.ram)
+            .field("ram_allocation", &self.ram_allocation)
             .finish_non_exhaustive()
     }
 }
@@ -226,6 +229,8 @@ struct State {
     end: bool,
     reset: bool,
     statistics: ResetStatistics,
+    /// Of the newest VM.
+    ram: RamStatus,
 }
 
 struct Shared {
@@ -235,13 +240,14 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(phase: Phase, delays: Arc<Mutex<DelayStatistics>>) -> Arc<Self> {
+    fn new(phase: Phase, delays: Arc<Mutex<DelayStatistics>>, ram: RamStatus) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
                 phase,
                 end: false,
                 reset: false,
                 statistics: ResetStatistics::default(),
+                ram,
             }),
             changed: Condvar::new(),
             delays,
@@ -288,7 +294,8 @@ impl fmt::Debug for MachineHandle {
 }
 
 impl MachineHandle {
-    /// Ends the VM without asking the guest, also during a reset. This does not wait.
+    /// Ends the VM without asking the guest, also during a reset and while its RAM is
+    /// prepared. This does not wait.
     /// [`Machine::run`] returns soon.
     pub fn end(&self) {
         let mut state = self.0.lock();
@@ -340,6 +347,14 @@ impl MachineHandle {
         self.0.lock().statistics.clone()
     }
 
+    /// Which 2 MiB pages the RAM of the newest VM had when it was allocated (D-11).
+    ///
+    /// This is the state at that moment and not the current one. With
+    /// [`RamAllocation::OnDemand`], only the first 2 MiB were checked.
+    pub fn ram_status(&self) -> RamStatus {
+        self.0.lock().ram.clone()
+    }
+
     /// How often and how long the limit of D-28 delayed the guest, over all resets.
     pub fn delay_statistics(&self) -> DelayStatistics {
         *self.0.delays.lock().unwrap_or_else(PoisonError::into_inner)
@@ -380,6 +395,7 @@ struct Plan {
     host: Host,
     map: AddressMap,
     topology: Topology,
+    ram_allocation: RamAllocation,
     kernel: Vec<u8>,
     initramfs: Vec<u8>,
     command_line: Vec<u8>,
@@ -389,9 +405,15 @@ struct Plan {
 
 impl Plan {
     /// Builds a VM up to the point where only its vCPUs have to start. If this fails,
-    /// `kept` is returned, unless something of the VM is left.
-    fn build(&mut self, kept: Box<Kept>) -> Result<Built, (MachineError, Option<Box<Kept>>)> {
-        let vm = match VmBuilder::new(&self.host, &self.map, self.topology) {
+    /// `kept` is returned, unless something of the VM is left. It also fails if `canceled`
+    /// returns true while the RAM is prepared.
+    fn build(
+        &mut self,
+        kept: Box<Kept>,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<Built, (MachineError, Option<Box<Kept>>)> {
+        let (topology, allocation) = (self.topology, self.ram_allocation);
+        let vm = match VmBuilder::with_ram(&self.host, &self.map, topology, allocation, canceled) {
             Ok(builder) => builder.build(),
             Err(e) => return Err((e.into(), Some(kept))),
         };
@@ -470,12 +492,16 @@ impl fmt::Debug for Machine {
 impl Machine {
     /// Creates the VM completely, but does not start it. All errors of the configuration
     /// are found here.
+    ///
+    /// With [`RamAllocation::Prepared`], this can take long, and there is no
+    /// [`MachineHandle`] yet. The process can end at any time.
     pub fn new(host: Host, config: Config) -> Result<Self, MachineError> {
         let map = AddressMap::direct_boot(config.ram, host.guest_address_bits()?)?;
         let mut plan = Plan {
             host,
             map,
             topology: config.topology,
+            ram_allocation: config.ram_allocation,
             kernel: config.kernel,
             initramfs: config.initramfs,
             command_line: config.command_line,
@@ -488,11 +514,12 @@ impl Machine {
             sleep_warning: SleepWarning::default(),
         };
         let delays = kept.limits.delays();
-        let built = plan.build(Box::new(kept)).map_err(|(e, _)| e)?;
+        let built = plan.build(Box::new(kept), &|| false).map_err(|(e, _)| e)?;
+        let ram = built.vm.ram_status().clone();
         Ok(Self {
             plan,
             stage: Stage::Built(Box::new(built)),
-            shared: Shared::new(Phase::Created, delays),
+            shared: Shared::new(Phase::Created, delays, ram),
         })
     }
 
@@ -523,7 +550,13 @@ impl Machine {
             if !starts {
                 return Ok(End::Requested);
             }
-            let built = self.build()?;
+            let mut built = match self.build(&|| shared.lock().end) {
+                Err(MachineError::Vm(VmError::Canceled)) => return Ok(End::Requested),
+                result => result?,
+            };
+            let ram = built.vm.ram_status();
+            shared.lock().ram = ram.clone();
+            built.kept.limits.report_ram(ram);
             let end = self.run_vm(built)?;
 
             let triple_fault = |f: &Failure| match f {
@@ -555,10 +588,10 @@ impl Machine {
     }
 
     /// The VM that was built already, or a new one.
-    fn build(&mut self) -> Result<Built, MachineError> {
+    fn build(&mut self, canceled: &dyn Fn() -> bool) -> Result<Built, MachineError> {
         match std::mem::replace(&mut self.stage, Stage::InUse) {
             Stage::Built(built) => Ok(*built),
-            Stage::Empty(kept) => self.plan.build(kept).map_err(|(e, kept)| {
+            Stage::Empty(kept) => self.plan.build(kept, canceled).map_err(|(e, kept)| {
                 if let Some(kept) = kept {
                     self.stage = Stage::Empty(kept);
                 }
@@ -671,7 +704,7 @@ mod tests {
             (MachineHandle::end as fn(&MachineHandle), false),
             (|handle| assert!(handle.reset()), true),
         ] {
-            let shared = Shared::new(Phase::Starting, Arc::default());
+            let shared = Shared::new(Phase::Starting, Arc::default(), RamStatus::default());
             let handle = MachineHandle(Arc::clone(&shared));
             let start = Instant::now() + Duration::from_secs(3600);
             let (sender, waited) = mpsc::channel();
@@ -680,5 +713,62 @@ mod tests {
             act(&handle);
             assert_eq!(waited.recv_timeout(END_TIMEOUT), Ok(starts));
         }
+    }
+
+    /// A machine whose last VM is gone, and whose next one needs `ram` bytes at once.
+    fn after_a_vm(ram: u64) -> Machine {
+        let host = Host::open().unwrap();
+        let kept = Kept {
+            battery: Battery::new(0),
+            limits: Limits::new(Box::new(|_| {})),
+            sleep_warning: SleepWarning::default(),
+        };
+        Machine {
+            plan: Plan {
+                map: AddressMap::direct_boot(ram, host.guest_address_bits().unwrap()).unwrap(),
+                host,
+                topology: Topology::one_package(1),
+                ram_allocation: RamAllocation::Prepared,
+                kernel: Vec::new(),
+                initramfs: Vec::new(),
+                command_line: Vec::new(),
+                serial: Output(Arc::new(Mutex::new(Box::new(io::sink())))),
+                add_devices: Box::new(|_, _, _| Ok(())),
+            },
+            shared: Shared::new(Phase::Created, kept.limits.delays(), RamStatus::default()),
+            stage: Stage::Empty(Box::new(kept)),
+        }
+    }
+
+    /// Nothing else is tried instead, but the operator can try again.
+    #[test]
+    fn a_reset_without_enough_memory_is_an_error() {
+        let memory = std::fs::read_to_string("/proc/meminfo").unwrap();
+        let total = memory.lines().find_map(|l| l.strip_prefix("MemTotal:"));
+        let total = total.unwrap().trim().strip_suffix(" kB").unwrap();
+        let total: u64 = total.parse::<u64>().unwrap() << 10;
+        let mut machine = after_a_vm(total.next_multiple_of(1 << 30));
+        for _ in 0..2 {
+            let result = machine.run();
+            assert!(
+                matches!(result, Err(MachineError::Vm(VmError::AllocateRam(_)))),
+                "{result:?}"
+            );
+            assert!(matches!(machine.stage, Stage::Empty(_)));
+        }
+    }
+
+    #[test]
+    fn a_canceled_vm_leaves_the_machine_usable() {
+        let mut machine = after_a_vm(4 << 20);
+        let handle = machine.handle();
+        let result = machine.build(&|| {
+            // As if it came from another thread at this moment.
+            handle.end();
+            handle.0.lock().end
+        });
+        let error = result.map(|_| ()).unwrap_err();
+        assert!(matches!(error, MachineError::Vm(VmError::Canceled)));
+        assert!(matches!(machine.stage, Stage::Empty(_)));
     }
 }

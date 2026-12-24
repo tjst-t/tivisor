@@ -15,6 +15,7 @@ use crate::cpuid;
 use crate::host::Host;
 use crate::interrupts::{Interrupts, RESERVED_GSIS};
 use crate::memory::GuestMemory;
+pub use crate::memory::{RamAllocation, RamStatus};
 use crate::range_map::AddressRange;
 use crate::topology::{Topology, TopologyError};
 use crate::vcpu::Vcpu;
@@ -31,6 +32,8 @@ pub enum VmError {
     },
     /// Memory for guest RAM could not be allocated.
     AllocateRam(std::io::Error),
+    /// The VM was no longer wanted before its RAM was complete.
+    Canceled,
     /// The state that KVM shares with a vCPU could not be mapped.
     MapVcpu(std::io::Error),
     /// The VM cannot have these vCPUs.
@@ -58,6 +61,7 @@ impl fmt::Display for VmError {
         match self {
             Self::Kvm { operation, source } => write!(f, "cannot {operation}: {source}"),
             Self::AllocateRam(e) => write!(f, "cannot allocate guest RAM: {e}"),
+            Self::Canceled => write!(f, "the creation of the VM was canceled"),
             Self::MapVcpu(e) => write!(f, "cannot map the state of a vCPU: {e}"),
             Self::Topology(e) => e.fmt(f),
             Self::StartThread(e) => write!(f, "cannot start a thread: {e}"),
@@ -78,7 +82,10 @@ impl std::error::Error for VmError {
         match self {
             Self::Kvm { source, .. } => Some(source),
             Self::AllocateRam(e) | Self::MapVcpu(e) | Self::StartThread(e) => Some(e),
-            Self::Topology(_) | Self::AddressTooHigh { .. } | Self::NotRam { .. } => None,
+            Self::Topology(_)
+            | Self::AddressTooHigh { .. }
+            | Self::NotRam { .. }
+            | Self::Canceled => None,
         }
     }
 }
@@ -110,6 +117,7 @@ pub struct VmBuilder {
     tsc_deadline: bool,
     topology: Topology,
     map: AddressMap,
+    ram_status: RamStatus,
 }
 
 impl VmBuilder {
@@ -117,6 +125,20 @@ impl VmBuilder {
     ///
     /// The configuration is checked before anything is created.
     pub fn new(host: &Host, map: &AddressMap, topology: Topology) -> Result<Self, VmError> {
+        Self::with_ram(host, map, topology, RamAllocation::default(), &|| false)
+    }
+
+    /// As `new`, with a choice how the RAM is allocated.
+    ///
+    /// Preparing the RAM can take long. This gives up with [`VmError::Canceled`] when
+    /// `canceled` returns true, which it asks again and again until the RAM is ready.
+    pub fn with_ram(
+        host: &Host,
+        map: &AddressMap,
+        topology: Topology,
+        allocation: RamAllocation,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<Self, VmError> {
         let kvm = host.kvm();
         topology
             .check(kvm.get_max_vcpus() as u32, kvm.get_max_vcpu_id() as u32)
@@ -131,6 +153,8 @@ impl VmBuilder {
             return Err(VmError::AddressTooHigh { range, bits });
         }
         let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
+        // Before the memslots, whose pages KVM can use at once (S-M3).
+        let ram_status = ram.prepare(allocation, canceled)?;
         // Creation can be interrupted when the host is busy.
         let fd = loop {
             match kvm.create_vm() {
@@ -172,6 +196,7 @@ impl VmBuilder {
             tsc_deadline: kvm.check_extension(Cap::TscDeadlineTimer),
             topology,
             map: map.clone(),
+            ram_status,
         })
     }
 
@@ -184,6 +209,7 @@ impl VmBuilder {
             tsc_deadline: self.tsc_deadline,
             topology: self.topology,
             map: self.map,
+            ram_status: self.ram_status,
         }
     }
 }
@@ -230,12 +256,18 @@ pub struct Vm {
     tsc_deadline: bool,
     topology: Topology,
     map: AddressMap,
+    ram_status: RamStatus,
 }
 
 impl Vm {
     /// The layout that the VM was created with.
     pub fn address_map(&self) -> &AddressMap {
         &self.map
+    }
+
+    /// Which 2 MiB pages the RAM had when it was allocated, and how much of it was checked.
+    pub fn ram_status(&self) -> &RamStatus {
+        &self.ram_status
     }
 
     /// For checking later that the VM is gone.
@@ -301,7 +333,14 @@ impl Vm {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::FileExt;
+
+    use kvm_bindings::kvm_pre_fault_memory;
+
     use super::*;
+    use crate::memory::{create_huge, shmem_thp_is_allowed};
 
     #[test]
     fn devices_can_keep_the_ram() {
@@ -316,5 +355,89 @@ mod tests {
         let mut byte = [0];
         ram.read(0x1000, &mut byte).unwrap();
         assert_eq!(byte, [7]);
+    }
+
+    /// Lets KVM map all RAM as if the guest had read it, and returns how many pages of
+    /// 2 MiB it used for that.
+    fn huge_pages_of_the_guest(vm: &Vm) -> u64 {
+        // `_IOWR(KVMIO, 0xd5, struct kvm_pre_fault_memory)` and `_IO(KVMIO, 0xce)`
+        const KVM_PRE_FAULT_MEMORY: libc::Ioctl = 0xc040_aed5_u32 as libc::Ioctl;
+        const KVM_GET_STATS_FD: libc::Ioctl = 0xaece;
+        let vcpu = vm.resources.fd.create_vcpu(0).unwrap();
+        for range in vm.map.ram_ranges() {
+            let mut argument = kvm_pre_fault_memory {
+                gpa: range.start(),
+                size: range.len(),
+                ..Default::default()
+            };
+            // The kernel stops early for signals, and stores what is left.
+            while argument.size > 0 {
+                // SAFETY: the kernel only accesses the argument, whose size is right.
+                let result =
+                    unsafe { libc::ioctl(vcpu.as_raw_fd(), KVM_PRE_FAULT_MEMORY, &mut argument) };
+                let error = std::io::Error::last_os_error();
+                let retry = matches!(error.raw_os_error(), Some(libc::EINTR | libc::EAGAIN));
+                assert!(result == 0 || retry, "{error}");
+            }
+        }
+        // SAFETY: the call has no memory operand, and the new descriptor has no other owner.
+        let stats = unsafe {
+            let fd = libc::ioctl(vm.resources.fd.as_raw_fd(), KVM_GET_STATS_FD);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            File::from_raw_fd(fd)
+        };
+        let read = |offset: usize, len: usize| {
+            let mut data = vec![0; len];
+            stats.read_exact_at(&mut data, offset as u64).unwrap();
+            data
+        };
+        let u32_at = |data: &[u8], at| u32::from_ne_bytes(data[at..at + 4].try_into().unwrap());
+        // `struct kvm_stats_header`, then `struct kvm_stats_desc`, each with its name.
+        let header = read(0, 24);
+        let [name_size, count, descriptions, values] =
+            [4, 8, 16, 20].map(|at| u32_at(&header, at) as usize);
+        for i in 0..count {
+            let description = read(descriptions + i * (16 + name_size), 16 + name_size);
+            if description[16..].starts_with(b"pages_2m\0") {
+                let value = read(values + u32_at(&description, 8) as usize, 8);
+                return u64::from_ne_bytes(value.try_into().unwrap());
+            }
+        }
+        panic!("KVM does not count its pages");
+    }
+
+    #[test]
+    fn kvm_uses_the_2_mib_pages() {
+        let host = Host::open().unwrap();
+        let bits = host.guest_address_bits().unwrap();
+        // The last 4 KiB cannot be in such a page.
+        let map = AddressMap::direct_boot((4 << 20) + 0x1000, bits).unwrap();
+        let create = |allocation| {
+            let topology = Topology::one_package(1);
+            let vm = VmBuilder::with_ram(&host, &map, topology, allocation, &|| false);
+            let vm = vm.unwrap().build();
+            let status = vm.ram_status().clone();
+            assert_eq!(status.allocation, allocation);
+            (vm, status)
+        };
+        let (vm, _) = create_huge(|| create(RamAllocation::Prepared));
+        assert_eq!(huge_pages_of_the_guest(&vm), 2);
+        // Nothing else combines pages.
+        let (vm, _) = create(RamAllocation::OnDemand);
+        let huge = huge_pages_of_the_guest(&vm);
+        if shmem_thp_is_allowed() {
+            assert!(huge <= 2);
+        } else {
+            assert_eq!(huge, 0);
+        }
+    }
+
+    #[test]
+    fn a_canceled_vm_is_not_created() {
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(4 << 20, host.guest_address_bits().unwrap()).unwrap();
+        let topology = Topology::one_package(1);
+        let result = VmBuilder::with_ram(&host, &map, topology, RamAllocation::Prepared, &|| true);
+        assert!(matches!(result, Err(VmError::Canceled)));
     }
 }

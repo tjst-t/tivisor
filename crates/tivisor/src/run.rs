@@ -17,7 +17,7 @@ use tivisor::host::{Host, HostError};
 use tivisor::linux::BootError;
 use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
 use tivisor::topology::Topology;
-use tivisor::vm::VmError;
+use tivisor::vm::{RamAllocation, VmError};
 
 use crate::output::{Format, Output};
 use crate::signals::{self, EndSignals};
@@ -48,17 +48,19 @@ pub struct Arguments {
     cpus: u32,
     /// Bytes.
     memory: u64,
+    allocation: RamAllocation,
 }
 
 impl Arguments {
     /// Reads the arguments after `run`. The error is a message for the user.
     pub fn parse(arguments: &[OsString]) -> Result<Self, String> {
-        const NAMES: [&str; 5] = [
+        const NAMES: [&str; 6] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
             "--cpus",
             "--memory-mib",
+            "--memory-allocation",
         ];
         let mut values = [const { None::<OsString> }; NAMES.len()];
         let mut arguments = arguments.iter();
@@ -89,11 +91,21 @@ impl Arguments {
                 return Err(format!("{name} is given twice"));
             }
         }
-        let [kernel, initramfs, command_line, cpus, memory] = values;
+        let [kernel, initramfs, command_line, cpus, memory, allocation] = values;
         let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
         let kernel = required(kernel, "--kernel")?.into();
         let cpus = number(&required(cpus, "--cpus")?, "--cpus")?;
         let memory = number(&required(memory, "--memory-mib")?, "--memory-mib")?;
+        let allocation = match allocation {
+            None => RamAllocation::default(),
+            Some(value) if value == "on-demand" => RamAllocation::OnDemand,
+            Some(value) if value == "prepared" => RamAllocation::Prepared,
+            Some(value) => {
+                return Err(format!(
+                    "--memory-allocation is on-demand or prepared, not {value:?}"
+                ));
+            }
+        };
         Ok(Self {
             kernel,
             initramfs: initramfs.map(PathBuf::from),
@@ -104,6 +116,7 @@ impl Arguments {
             memory: memory
                 .checked_mul(1 << 20)
                 .ok_or(format!("--memory-mib {memory} is too large"))?,
+            allocation,
         })
     }
 }
@@ -269,6 +282,7 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
                     ResetReason::Operator => "the VM restarts".into(),
                 }
             }
+            Event::HugePagesMissing(status) => format!("warning: {status}"),
             Event::BarHidden(bar) => {
                 format!("warning: {bar} does not respond, because its address is not usable")
             }
@@ -300,6 +314,7 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
     let config = Config {
         topology: Topology::one_package(arguments.cpus),
         ram: arguments.memory,
+        ram_allocation: arguments.allocation,
         kernel,
         initramfs,
         command_line: arguments.command_line.as_bytes().to_vec(),
@@ -406,9 +421,11 @@ mod tests {
             command_line: "--x console=ttyS0".into(),
             cpus: 2,
             memory: 512 << 20,
+            allocation: RamAllocation::Prepared,
         };
         let result = parse(&[
             "--memory-mib=512",
+            "--memory-allocation=prepared",
             "--cmdline=--x console=ttyS0",
             "--kernel",
             "a=b",
@@ -420,6 +437,7 @@ mod tests {
         assert_eq!(result, Ok(expected));
         let result = parse(&["--kernel", "k", "--cpus", "1", "--memory-mib", "64"]).unwrap();
         assert_eq!((result.initramfs, result.command_line), (None, "".into()));
+        assert_eq!(result.allocation, RamAllocation::OnDemand);
     }
 
     #[test]
@@ -430,6 +448,10 @@ mod tests {
             (&["disk"], "unknown argument \"disk\""),
             (&["--cpus=1"], "--cpus is given twice"),
             (&["--cmdline"], "--cmdline needs a value"),
+            (
+                &["--memory-allocation=all"],
+                "--memory-allocation is on-demand or prepared",
+            ),
             (&["--cmdline", "--cpus"], "--cmdline needs a value, but"),
         ] {
             let error = parse(&[&complete, extra].concat()).unwrap_err();
