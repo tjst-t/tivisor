@@ -856,7 +856,7 @@ fn changes_of_the_configuration_wait_for_the_end_of_a_stop() {
     let generation = || device.read8(common::GENERATION);
     let first = generation();
     let stopped = devices.stop(TIMEOUT).unwrap();
-    let change = |change: fn(&mut [u8])| machine.functions[0].change_config_for_test(change);
+    let change = |change: fn(&mut [u8])| machine.functions[0].change_config(change);
     change(|config| config[0] = 7);
     change(|config| config[2] += 7);
     assert_eq!((config(), generation()), ([0, 1, 2, 3], first));

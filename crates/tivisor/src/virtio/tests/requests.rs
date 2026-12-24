@@ -673,12 +673,12 @@ fn a_change_of_the_configuration_reaches_the_driver() {
     };
     let write = |offset, data: &[u8]| device.bar_write(pci::BAR, offset, data);
     // Before DRIVER_OK the driver reads the configuration anyway.
-    device.change_config_for_test(|config| config[0] = 7);
+    device.change_config(|config| config[0] = 7);
     assert_eq!(isr(), 0);
     assert_eq!(write(common::DRIVER_FEATURE_SELECT, &[1, 0, 0, 0]), None);
     assert_eq!(write(common::DRIVER_FEATURE, &[1, 0, 0, 0]), None);
     assert!(write(common::STATUS, &[RUNNING]).is_some());
-    device.change_config_for_test(|config| config[0] = 8);
+    device.change_config(|config| config[0] = 8);
     let mut data = [0];
     assert_eq!(device.bar_read(pci::BAR, pci::CONFIG, &mut data), None);
     assert_eq!(data, [8]);

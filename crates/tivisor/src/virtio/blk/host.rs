@@ -1,0 +1,282 @@
+//! Files and block devices of the host as disks (S-J1, S-J3, S-J4).
+
+use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+
+use super::pool::{Buffer, Storage};
+use super::{DiskError, DiskOptions};
+
+fn check(result: libc::c_int) -> io::Result<()> {
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Repeats a call that a signal has interrupted.
+fn repeat<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
+/// A position or length. All of them were compared with the size of the disk, which the host
+/// has as the same type.
+fn offset(value: u64) -> io::Result<libc::off_t> {
+    value
+        .try_into()
+        .map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+/// The real operations, on a descriptor with `O_DIRECT`.
+#[derive(Debug)]
+pub(super) struct HostFile {
+    pub(super) is_block_device: bool,
+}
+
+impl HostFile {
+    /// Returns false if the host does not support this mode.
+    fn allocate(
+        file: BorrowedFd<'_>,
+        mode: libc::c_int,
+        position: u64,
+        len: u64,
+    ) -> io::Result<bool> {
+        let (position, len) = (offset(position)?, offset(len)?);
+        let mode = mode | libc::FALLOC_FL_KEEP_SIZE;
+        // SAFETY: the call has no memory operand.
+        let result =
+            repeat(|| check(unsafe { libc::fallocate(file.as_raw_fd(), mode, position, len) }));
+        supported(result)
+    }
+}
+
+fn supported(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+impl Storage for HostFile {
+    unsafe fn read(
+        &self,
+        file: BorrowedFd<'_>,
+        ranges: &[libc::iovec],
+        position: u64,
+    ) -> io::Result<usize> {
+        let position = offset(position)?;
+        repeat(|| {
+            // SAFETY: the caller guarantees that the ranges are valid for writes.
+            let count = unsafe {
+                libc::preadv2(
+                    file.as_raw_fd(),
+                    ranges.as_ptr(),
+                    ranges.len() as libc::c_int,
+                    position,
+                    0,
+                )
+            };
+            usize::try_from(count).map_err(|_| io::Error::last_os_error())
+        })
+    }
+
+    unsafe fn write(
+        &self,
+        file: BorrowedFd<'_>,
+        ranges: &[libc::iovec],
+        position: u64,
+        durable: bool,
+    ) -> io::Result<usize> {
+        let position = offset(position)?;
+        let flags = if durable { libc::RWF_DSYNC } else { 0 };
+        repeat(|| {
+            // SAFETY: the caller guarantees that the ranges are valid for reads.
+            let count = unsafe {
+                libc::pwritev2(
+                    file.as_raw_fd(),
+                    ranges.as_ptr(),
+                    ranges.len() as libc::c_int,
+                    position,
+                    flags,
+                )
+            };
+            usize::try_from(count).map_err(|_| io::Error::last_os_error())
+        })
+    }
+
+    fn flush(&self, file: BorrowedFd<'_>) -> io::Result<()> {
+        // Not repeated after any error: the host reports a lost write only once, so a second
+        // call could succeed although the data is gone (S-J3).
+        // SAFETY: the call has no memory operand.
+        check(unsafe { libc::fdatasync(file.as_raw_fd()) })
+    }
+
+    fn zero(&self, file: BorrowedFd<'_>, position: u64, len: u64, unmap: bool) -> io::Result<bool> {
+        // Both modes guarantee zeros, for files and for block devices.
+        Ok(
+            unmap && Self::allocate(file, libc::FALLOC_FL_PUNCH_HOLE, position, len)?
+                || Self::allocate(file, libc::FALLOC_FL_ZERO_RANGE, position, len)?,
+        )
+    }
+
+    fn discard(&self, file: BorrowedFd<'_>, position: u64, len: u64) -> io::Result<bool> {
+        if !self.is_block_device {
+            return Self::allocate(file, libc::FALLOC_FL_PUNCH_HOLE, position, len);
+        }
+        /// `_IO(0x12, 119)` in `linux/fs.h`.
+        const BLKDISCARD: libc::Ioctl = 0x1277;
+        let range = [position, len];
+        // SAFETY: the kernel only reads the two numbers.
+        let result =
+            repeat(|| check(unsafe { libc::ioctl(file.as_raw_fd(), BLKDISCARD, range.as_ptr()) }));
+        supported(result)
+    }
+}
+
+/// What direct I/O on a file needs (S-J4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in super::super) struct Alignment {
+    /// Of the addresses in memory.
+    pub(in super::super) memory: u32,
+    /// Of the position in the file, and of the length of each buffer.
+    pub(in super::super) offset: u32,
+}
+
+/// What was found out about a file.
+pub(super) struct Checked {
+    pub(super) storage: HostFile,
+    /// Bytes.
+    pub(super) size: u64,
+    pub(super) alignment: Alignment,
+}
+
+/// Checks whether a file can be a disk with these options.
+pub(super) fn examine(file: &OwnedFd, options: &DiskOptions) -> Result<Checked, DiskError> {
+    let file = file.as_fd();
+    // SAFETY: the call has no memory operand.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    check(flags)?;
+    if flags & libc::O_DIRECT == 0 {
+        return Err(DiskError::NotDirect);
+    }
+    // The host would ignore the positions of all writes.
+    if flags & libc::O_APPEND != 0 {
+        return Err(DiskError::Appends);
+    }
+    let access = if options.read_only {
+        libc::O_RDONLY
+    } else {
+        libc::O_RDWR
+    };
+    // This also refuses descriptors that only name a file (`O_PATH`).
+    if flags & (libc::O_ACCMODE | libc::O_PATH) != access {
+        return Err(DiskError::Access {
+            read_only: options.read_only,
+        });
+    }
+    let status = status(file)?;
+    let is_block_device = match u32::from(status.stx_mode) & libc::S_IFMT {
+        libc::S_IFREG => false,
+        libc::S_IFBLK => true,
+        _ => return Err(DiskError::NotADisk),
+    };
+    let size = size(file)?;
+    // A size of 0 would make the tests below meaningless.
+    super::sectors(size, options.logical_block)?;
+    let storage = HostFile { is_block_device };
+    let alignment = if status.stx_mask & libc::STATX_DIOALIGN != 0 {
+        Alignment {
+            memory: status.stx_dio_mem_align,
+            offset: status.stx_dio_offset_align,
+        }
+    } else {
+        find_alignment(&storage, file, size)?
+    };
+    check_alignment(alignment, options.logical_block)?;
+    Ok(Checked {
+        storage,
+        size,
+        alignment,
+    })
+}
+
+pub(super) fn check_alignment(alignment: Alignment, logical_block: u32) -> Result<(), DiskError> {
+    let Alignment { memory, offset } = alignment;
+    if memory == 0 || offset == 0 {
+        return Err(DiskError::NoDirectIo);
+    }
+    if offset > logical_block || memory > Buffer::ALIGNMENT {
+        return Err(DiskError::Alignment {
+            memory,
+            offset,
+            logical_block,
+        });
+    }
+    Ok(())
+}
+
+fn status(file: BorrowedFd<'_>) -> io::Result<libc::statx> {
+    // SAFETY: all bytes of this structure can be zero.
+    let mut status: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is an empty string, and the kernel writes only the structure.
+    check(unsafe {
+        libc::statx(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_TYPE | libc::STATX_DIOALIGN,
+            &mut status,
+        )
+    })?;
+    Ok(status)
+}
+
+/// Bytes of a file or block device.
+pub(super) fn size(file: BorrowedFd<'_>) -> io::Result<u64> {
+    // The position of the descriptor is not used for anything.
+    // SAFETY: the call has no memory operand.
+    let size = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_END) };
+    size.try_into().map_err(|_| io::Error::last_os_error())
+}
+
+/// Finds the alignment with reads, for file systems that do not tell it.
+pub(super) fn find_alignment(
+    storage: &dyn Storage,
+    file: BorrowedFd<'_>,
+    size: u64,
+) -> Result<Alignment, DiskError> {
+    let mut buffer = Buffer::new();
+    let buffer = buffer.get()?;
+    let mut refused = None;
+    for len in [512, 1024, 2048, Buffer::ALIGNMENT] {
+        // As many bytes after the beginning as possible without a larger alignment. A smaller
+        // one in memory may be possible, but nobody can be sure of it.
+        let bytes = &mut buffer[len as usize..][..len as usize];
+        let range = libc::iovec {
+            iov_base: bytes.as_mut_ptr().cast(),
+            iov_len: bytes.len(),
+        };
+        let position = if size >= u64::from(len) * 2 {
+            u64::from(len)
+        } else {
+            0
+        };
+        // SAFETY: the range belongs to `buffer`.
+        match unsafe { storage.read(file, &[range], position) } {
+            Ok(_) => {
+                return Ok(Alignment {
+                    memory: len,
+                    offset: len,
+                });
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => refused = Some(e),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(refused.map_or(DiskError::NoDirectIo, DiskError::AlignmentUnknown))
+}

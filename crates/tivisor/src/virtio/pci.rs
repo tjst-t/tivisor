@@ -11,7 +11,7 @@ use super::in_flight::KeepVm;
 use super::registers::{self, Registers, Start, Work, common};
 use super::rng::Rng;
 use super::thread::{self, DeviceThread, Signal};
-use super::{BATCH, Backend, Description, Fault, IoTracker, Queues, Turn};
+use super::{BATCH, Backend, Description, Disk, Fault, IoTracker, Queues, Turn};
 use crate::bus::ConfigChange;
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use crate::ioapic::Msi;
@@ -302,13 +302,6 @@ impl Core {
     /// Changes the device configuration and tells the driver, if it has started the device.
     /// While the device is stopped, the change waits, because it would be missing in what was
     /// saved already.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "used by the first device whose configuration changes"
-        )
-    )]
     fn change_config(&self, change: impl FnOnce(&mut [u8])) {
         let engine = &mut *self.engine.lock();
         if matches!(engine.pause, Pause::Off) {
@@ -539,6 +532,17 @@ impl VirtioPci {
         })
     }
 
+    /// A disk. Nobody else may use it at the same time, also not the last VM: see
+    /// [`Machine::wait_until_unused`](crate::machine::Machine::wait_until_unused).
+    pub fn disk(vm: &Vm, thread: &Arc<DeviceThread>, disk: &Disk) -> io::Result<Arc<Self>> {
+        disk.connect(|description, create| Self::new(Host::of(vm), thread, description, create))
+    }
+
+    /// Changes the device configuration and tells the driver ([`Core::change_config`]).
+    pub(super) fn change_config(&self, change: impl FnOnce(&mut [u8])) {
+        self.core.change_config(change);
+    }
+
     /// Creates a device. `create` builds its backend, which can keep the signal and the
     /// tracker.
     ///
@@ -640,11 +644,6 @@ impl VirtioPci {
     #[cfg(test)]
     pub(super) fn memory_for_test(&self) -> &Arc<GuestMemory> {
         &self.core.memory
-    }
-
-    #[cfg(test)]
-    pub(super) fn change_config_for_test(&self, change: impl FnOnce(&mut [u8])) {
-        self.core.change_config(change);
     }
 
     /// Finds the part of the BAR that contains the whole access, and the offset in there.
@@ -862,6 +861,7 @@ impl PciFunction for VirtioPci {
 
     fn connect(&self, failures: FailureReporter) {
         // The control thread connects each function only once.
+        self.core.engine.lock().backend.connect(&failures);
         let _ = self.core.failures.set(failures);
     }
 

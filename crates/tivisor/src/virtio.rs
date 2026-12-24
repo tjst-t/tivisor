@@ -41,6 +41,7 @@
 //! [`in_flight::IoInFlight::put_back`] instead, and the device thread returns the request to
 //! its queue.
 
+mod blk;
 mod in_flight;
 mod pci;
 mod registers;
@@ -53,9 +54,10 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use crate::pci::SlowOperations;
+use crate::pci::{FailureReporter, SlowOperations};
 use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, Violation};
 
+pub use blk::{Disk, DiskError, DiskOptions, WriteErrors};
 use in_flight::EndedIo;
 pub(crate) use in_flight::IoTracker;
 pub use pci::VirtioPci;
@@ -104,6 +106,8 @@ pub(crate) struct QueueLimits {
 pub(crate) enum Fault {
     /// The guest broke a rule of the queues.
     Violation(Violation),
+    /// The driver broke a rule of the device.
+    Driver(&'static str),
     /// The host returned an error that cannot be told to the guest in another way.
     Host(io::Error),
     /// The backend panicked, or returned a request to the wrong queue.
@@ -132,6 +136,7 @@ impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Violation(v) => write!(f, "the driver broke a rule: {v}"),
+            Self::Driver(rule) => write!(f, "the driver broke a rule: {rule}"),
             Self::Host(e) => write!(f, "the host returned an error: {e}"),
             Self::Bug => write!(f, "a bug in the VMM"),
             Self::ResetFailed => write!(
@@ -170,6 +175,12 @@ pub(crate) enum Turn {
 pub(crate) trait Backend: Send {
     /// The limits for a queue that is about to start.
     fn queue_limits(&self, index: usize) -> QueueLimits;
+
+    /// Called once, before the guest runs. The backend can use `failures` to report errors that
+    /// do not stop the device.
+    fn connect(&mut self, failures: &FailureReporter) {
+        let _ = failures;
+    }
 
     /// Prepares for the features that the driver chose. This runs on the control thread, or on
     /// the thread that lets the devices continue if the driver started the device while they

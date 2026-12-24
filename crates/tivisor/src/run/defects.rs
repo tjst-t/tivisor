@@ -85,6 +85,7 @@ fn process_with_defects() {
 
 fn run_vm(kernel: &OsString) -> u8 {
     exit_code(&Arguments {
+        disks: Vec::new(),
         kernel: kernel.into(),
         initramfs: None,
         command_line: OsString::new(),

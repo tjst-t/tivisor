@@ -274,12 +274,12 @@ fn a_reset_ends_a_failure() {
         }
         wait_until("the failure", || {
             assert_eq!(failures.take(|_| false), []);
-            failures.delayed() == [SLOT]
+            !failures.delayed().is_empty()
         });
         disk.state.panic_in(None);
         assert!(disk.write(common::STATUS, &[0]));
         disk.apply_registers();
-        assert_eq!(failures.delayed(), [0; 0]);
+        assert!(failures.delayed().is_empty());
     }
 }
 

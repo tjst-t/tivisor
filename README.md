@@ -2,7 +2,7 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM.
 
-> **Status: early development.** The specification and design are written, and the implementation is in its first stage. The command `tivisor run` boots a Linux kernel with an initramfs on up to 255 vCPUs and shows its serial output. The guest can restart and turn the power off. There are no disks, network devices or serial input yet.
+> **Status: early development.** The specification and design are written, and the implementation is in its first stage. The command `tivisor run` boots a Linux kernel on up to 255 vCPUs, from a raw disk or an initramfs, and shows its serial output. The guest can restart and turn the power off. There are no network devices and no serial input yet.
 
 The name combines Ti (titanium — strong and light) with *hypervisor*. It is unrelated to the ARM research hypervisor "T-Visor".
 
@@ -69,8 +69,14 @@ The guest only shows messages if the command line of the kernel contains `consol
 | 3 | The VM started, but could not continue. Also after a defect of `tivisor` itself (a panic), at any time |
 | 130, 143 | SIGINT or SIGTERM ended the VM |
 
-- **Signals:** SIGINT (Ctrl-C) and SIGTERM end the VM at once. The guest is not asked, so it cannot save anything. This is only acceptable while there are no disks, and will change with them. A signal while the process already ends makes it exit without waiting any longer for the VM or for the reader of the output. The exit code is then still the result of the VM, if there is one, and the reason of a failure still appears if somebody reads it within a second. If a part of the VM fails only after the guest has turned the power off, the exit code is 3, or 0 if a signal ended the process before.
-- **Devices:** the VM has a serial port and a virtio-rng for random numbers. There are no disks and no network yet.
+- **Signals:** SIGINT (Ctrl-C) and SIGTERM end the VM at once. The guest is not asked, so everything is lost that it has not flushed to its disks yet, as with a power failure. This will change. Until then, turn the power off in the guest if it can write to a disk. A signal while the process already ends makes it exit without waiting any longer for the VM or for the reader of the output. The exit code is then still the result of the VM, if there is one, and the reason of a failure still appears if somebody reads it within a second. If a part of the VM fails only after the guest has turned the power off, the exit code is 3, or 0 if a signal ended the process before.
+- **Devices:** the VM has a serial port, a virtio-rng for random numbers, and the disks of the command line. There is no network yet.
+- **Disks:** `--disk FILE` and `--read-only-disk FILE` add a virtio-blk disk each, in the order of the command line. To boot from the first one without an initramfs, add `root=/dev/vda` (or a partition of it) to `--cmdline`.
+  - `FILE` is a raw image or a block device. Other formats are not recognized: a qcow2 file would appear as a disk with the bytes of that file. Convert it first.
+  - TiVisor always uses direct I/O (`O_DIRECT`), which asks the host not to cache the data a second time. The guest sees blocks of 512 bytes, which cannot be changed on the command line. **A file system or device that needs larger units for direct I/O, for example 4096 bytes, therefore cannot be used.** Disks with native 4K sectors are an example. The error message says which units the host needs. Some file systems accept direct I/O and use the cache of the host nevertheless. This was seen with btrfs, where disks work, but the data can be in memory twice.
+  - Data is safe after the guest has flushed it, as far as the storage of the host keeps its promises. This was tested by killing the process while a guest writes, and with a simulated disk that loses its cache. A real power failure of the host was not tested.
+  - If the host cannot read, write or flush, the guest gets an I/O error, and a warning appears at most once a minute for each disk. After a failed flush, data can be lost that the guest wrote before it. That a later flush succeeds does not mean that this data is back.
+  - The files are locked, so two VMs cannot write to the same disk. Other programs do not notice this lock, and it may not work between hosts that share a file. Do not mount an image or change it while a VM uses it.
 - **Restart:** when the guest restarts, the VM starts again in the same process.
 - **RAM:** a VM is faster if the host backs its RAM with 2 MiB pages. By default (`--memory-allocation on-demand`), memory is allocated when the guest uses it, and it gets such pages only if the settings of the host in `/sys/kernel/mm/transparent_hugepage/` allow them. `advise` in `shmem_enabled` and `inherit` (the default) in `hugepages-2048kB/shmem_enabled` are recommended. Otherwise a warning appears once, and the VM runs anyway. Only the first 2 MiB are checked. If the state of the pages cannot be read, a different warning says so. With `--memory-allocation prepared`, TiVisor allocates all RAM first and then combines it to 2 MiB pages, which works with the default settings. It does not work with `deny` in `shmem_enabled`, and with some versions of Linux also not with `never` in `hugepages-2048kB/shmem_enabled`, or with `force` in `shmem_enabled` unless the other setting is `inherit`. In return, every start and restart takes longer, and the VM uses all of its RAM from the beginning. On a busy host, a restart typically took 2 seconds with 1 GiB of RAM and 7 seconds with 4 GiB, and at most 4.2 and 12 seconds. If the memory of the host is fragmented, only a part of the RAM gets such pages, and a warning tells how much. If less memory is available, the VM does not start, or ends with an error when it restarts. This check is only an estimate: if a cgroup has a lower limit, or other processes take the memory at the same time, the kernel can kill the process. If the available memory cannot be read, the check is skipped with a warning. This argument can still change, like the others.
 - **Output:** the serial port goes to the standard output, and messages of TiVisor go to the standard error. The VM never waits for whoever reads the output. If the reader is too slow, up to 256 KiB wait and the rest is lost. If the output is closed while the VM runs, or a write fails, for example because of a full disk or `ulimit -f`, the VM continues without it. A warning tells how much was lost, and the exit code stays the same. After the VM has ended, the process waits up to 10 seconds for the reader of the serial port, and then up to 2 seconds for the reader of the messages. If the standard output is already closed when `tivisor` starts (`>&-`), the output disappears without a warning.
@@ -85,7 +91,9 @@ scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel and 
 cargo test
 ```
 
-Without KVM or the kernel, the affected tests fail; they are never skipped.
+The tests of the disks also need `mke2fs` (package `e2fsprogs`), and a `target` directory on a file system with direct I/O in units of 512 bytes, such as ext4 on most disks.
+
+Without KVM, the kernel or one of these, the affected tests fail; they are never skipped.
 
 ## License
 

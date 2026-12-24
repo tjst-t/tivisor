@@ -1,6 +1,7 @@
 //! Tests with the PCI bus, the control thread and the device thread, but without a VM. The
 //! test takes the place of the vCPUs and the driver.
 
+mod disk;
 mod faults;
 mod machine;
 mod random;
@@ -137,6 +138,9 @@ struct Machine {
 /// Builds the backend of one device.
 type Create = Box<dyn FnOnce(Signal, IoTracker) -> io::Result<Box<dyn Backend>>>;
 
+/// Builds one device.
+type Build = Box<dyn FnOnce(Host, &Arc<DeviceThread>) -> io::Result<Arc<VirtioPci>>>;
+
 fn rng() -> (Description, Create) {
     let create = |signal, _| Ok(Box::new(Rng::new(signal)?) as _);
     (Rng::description(), Box::new(create))
@@ -149,6 +153,12 @@ impl Machine {
 
     /// Also returns what stops the devices.
     fn with_devices(devices: impl IntoIterator<Item = (Description, Create)>) -> (Self, Devices) {
+        Self::build(devices.into_iter().map(|(description, create)| -> Build {
+            Box::new(move |host, thread| VirtioPci::new(host, thread, &description, create))
+        }))
+    }
+
+    fn build(devices: impl IntoIterator<Item = Build>) -> (Self, Devices) {
         let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
         let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
         let thread = DeviceThread::new().unwrap();
@@ -156,14 +166,13 @@ impl Machine {
         let mut logs = Vec::new();
         let mut functions = Vec::new();
         let all_ioeventfds = Arc::default();
-        for (slot, (description, create)) in (SLOT..).zip(devices) {
+        for (slot, build) in (SLOT..).zip(devices) {
             let log = Arc::new(Log {
                 all_ioeventfds: Arc::clone(&all_ioeventfds),
                 ..Log::default()
             });
             log.ioeventfds_left.store(usize::MAX, Ordering::SeqCst);
-            let device = VirtioPci::new(log.host(&memory), &thread, &description, create);
-            let device = device.unwrap();
+            let device = build(log.host(&memory), &thread).unwrap();
             root.add(slot, Arc::<VirtioPci>::clone(&device)).unwrap();
             functions.push(device);
             logs.push(log);
@@ -415,11 +424,15 @@ impl Device<'_> {
 
     /// Does everything until DRIVER_OK for a device with one queue.
     fn start(&self) -> DriverQueue {
+        self.start_with(VERSION_1, 8)
+    }
+
+    fn start_with(&self, features: u64, size: u16) -> DriverQueue {
         self.enable_pci();
         self.enable_msix();
         self.write16(common::CONFIG_VECTOR, 0);
-        self.negotiate(VERSION_1);
-        let queue = self.enable_queue(0, 8);
+        self.negotiate(features);
+        let queue = self.enable_queue(0, size);
         self.set_status(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
         queue
     }

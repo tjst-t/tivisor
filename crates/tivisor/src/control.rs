@@ -23,7 +23,8 @@ use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
 use crate::devices::Devices;
 use crate::ending::Ending;
-use crate::host_work::{HostWork, ReportedFailures, UnfinishedIo, Wake};
+pub use crate::host_work::WaitCause;
+use crate::host_work::{FailureKind, HostWork, ReportedFailures, UnfinishedIo, Wake};
 use crate::pci_layout::UpdateError;
 use crate::stop::REPEAT;
 use crate::vm::RamStatus;
@@ -235,6 +236,27 @@ pub enum Event {
         /// What happened.
         error: String,
     },
+    /// The host returned an error for a request to the disk in this slot, and the guest got an
+    /// error too (S-J3, S-J5). After a failed flush, data can be lost that the guest wrote
+    /// earlier, also if the next flush succeeds. This is sent at most once a minute for each
+    /// disk, with the last error, but possibly once more when no other VM follows.
+    DiskError {
+        /// The slot.
+        slot: u8,
+        /// What the host said.
+        error: String,
+    },
+    /// The host could not write to the disk in this slot. The disk keeps the requests of the
+    /// guest until [`Disk::retry`](crate::virtio::Disk::retry) is called, and takes no others
+    /// (S-J5). The same limit applies, unless the disk still waits after that time.
+    DiskWaits {
+        /// The slot.
+        slot: u8,
+        /// Why the disk waits.
+        cause: WaitCause,
+        /// What the host said.
+        error: String,
+    },
     /// The host refused to remove a BAR, which ends the VM.
     BarNotRemoved {
         /// The BAR.
@@ -317,8 +339,9 @@ pub(crate) struct Limits {
     failed_event: BTreeMap<BarId, Instant>,
     /// When [`Event::IoNotFinished`] was last sent for each slot.
     io_event: BTreeMap<u8, Instant>,
-    /// When [`Event::DeviceFailed`] was last sent for each slot.
-    device_event: BTreeMap<u8, Instant>,
+    /// When [`Event::DeviceFailed`], [`Event::DiskError`] and [`Event::DiskWaits`] were last
+    /// sent for each slot.
+    device_event: BTreeMap<(u8, FailureKind), Instant>,
     /// Whether [`Event::HugePagesMissing`] was sent.
     missing_event: bool,
     /// Whether [`Event::HugePagesUnknown`] was sent.
@@ -421,10 +444,17 @@ impl Limits {
     /// for each device, and the others stay for a later call.
     fn report_failures(&mut self, failures: &ReportedFailures, limited: bool) {
         let now = Instant::now();
-        let may_report = |slot| !limited || self.device_event_time(slot).is_none_or(|t| now >= t);
-        for (slot, error) in failures.take(may_report) {
-            self.device_event.insert(slot, now);
-            (self.on_event)(Event::DeviceFailed { slot, error });
+        let may_report = |key| !limited || self.device_event_time(key).is_none_or(|t| now >= t);
+        for (key, error, cause) in failures.take(may_report) {
+            self.device_event.insert(key, now);
+            let (slot, kind) = key;
+            (self.on_event)(match (kind, cause) {
+                (FailureKind::DiskWaits, Some(cause)) => Event::DiskWaits { slot, cause, error },
+                (FailureKind::Device, _) => Event::DeviceFailed { slot, error },
+                (FailureKind::DiskError | FailureKind::DiskWaits, _) => {
+                    Event::DiskError { slot, error }
+                }
+            });
         }
     }
 
@@ -436,9 +466,9 @@ impl Limits {
         }
     }
 
-    /// When the next [`Event::DeviceFailed`] is allowed for this slot, unless there was none.
-    fn device_event_time(&self, slot: u8) -> Option<Instant> {
-        let last = self.device_event.get(&slot);
+    /// When the next event of this kind is allowed for this slot, unless there was none.
+    fn device_event_time(&self, key: (u8, FailureKind)) -> Option<Instant> {
+        let last = self.device_event.get(&key);
         last.map(|&last| last + EVENT_INTERVAL)
     }
 
@@ -540,9 +570,10 @@ impl Control {
     ///
     /// `f` must not block: until it returns, no request is handled, not even a power
     /// off. The guest can cause [`Event::BarHidden`] and [`Event::BarFailed`], but each
-    /// at most once a minute for each BAR, and [`Event::IoNotFinished`] and
-    /// [`Event::DeviceFailed`], each at most once a minute for each slot. When no other VM
-    /// follows, one more of the last kind can come earlier for each slot.
+    /// at most once a minute for each BAR, and [`Event::IoNotFinished`],
+    /// [`Event::DeviceFailed`], [`Event::DiskError`] and [`Event::DiskWaits`], each at most once
+    /// a minute for each slot. When no other VM follows, one more of the last three can come
+    /// earlier for each slot.
     pub fn on_event(&mut self, f: impl FnMut(Event) + Send + 'static) {
         self.limits.on_event = Box::new(f);
     }
@@ -708,7 +739,7 @@ impl Control {
         delays
             .chain(hidden.filter_map(|(bar, &since)| Some(self.hidden_event_time(bar, since?))))
             .chain(io.map(|io| self.io_event_time(io)))
-            .chain(failures.filter_map(|slot| self.limits.device_event_time(slot)))
+            .chain(failures.filter_map(|key| self.limits.device_event_time(key)))
             .chain(self.ending.next_time())
             .min()
     }
@@ -1188,7 +1219,10 @@ mod tests {
         let next = Instant::now() + Duration::from_secs(1);
         for slot in [1, 2] {
             let last = next.checked_sub(EVENT_INTERVAL).unwrap();
-            control.limits.device_event.insert(slot, last);
+            control
+                .limits
+                .device_event
+                .insert((slot, FailureKind::Device), last);
         }
         spawn(move || control.run());
         let [first, second] = functions.each_ref().map(|f| f.failures.get().unwrap());
@@ -1220,7 +1254,8 @@ mod tests {
         let [first, second, third] = functions.each_ref().map(|f| f.failures.get().unwrap());
         // The limit does not allow these yet. One device recovers in the meantime.
         for (slot, failures) in [(2, second), (3, third)] {
-            control.limits.device_event.insert(slot, Instant::now());
+            let key = (slot, FailureKind::Device);
+            control.limits.device_event.insert(key, Instant::now());
             failures.report(slot.to_string());
         }
         control.report_devices();

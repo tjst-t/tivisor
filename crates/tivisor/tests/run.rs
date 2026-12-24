@@ -29,7 +29,11 @@ struct Directory(PathBuf);
 
 impl Directory {
     fn new() -> Self {
-        let template = std::env::temp_dir().join("tivisor-test.XXXXXX");
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    fn new_in(parent: &Path) -> Self {
+        let template = parent.join("tivisor-test.XXXXXX");
         let template = CString::new(template.into_os_string().into_vec()).unwrap();
         let template = template.into_raw();
         // SAFETY: the string is writable and belongs to this function.
@@ -495,7 +499,7 @@ fn a_wrong_command_line_has_its_own_exit_code() {
             "--kernel=k",
             "--cpus=1",
             "--memory-mib=64",
-            "--disk=d",
+            "--no-such-option=d",
         ],
     ] {
         let (code, output, errors) = Process::start(&mut tivisor(arguments)).finish();
@@ -1225,4 +1229,238 @@ fn closed_streams_do_not_change_the_exit_code() {
         command.stdout(closed()).stderr(closed());
         assert_eq!(Process::start(&mut command).finish().0, Some(expected));
     }
+}
+
+// A program for Linux on the root disk. It prints what is in a file, adds a record to the file
+// again and again, and prints each record after it is on the disk.
+machine_code!(
+    record_init,
+    "mov eax, 2", // open
+    "lea rdi, [rip + 11f]",
+    "mov esi, 0x442", // O_RDWR | O_CREAT | O_APPEND
+    "mov edx, 0x180",
+    "call 4f",
+    "mov ebx, eax",
+    "lea rsi, [rip + 12f]",
+    "mov edx, 6",
+    "call 2f",
+    "sub rsp, 4096",
+    "mov r15, rsp",
+    "5: xor eax, eax", // read
+    "mov edi, ebx",
+    "mov rsi, r15",
+    "mov edx, 4096",
+    "call 4f",
+    "mov edx, eax",
+    "mov rsi, r15",
+    "test eax, eax",
+    "jz 6f",
+    "call 2f",
+    "jmp 5b",
+    "6: lea rsi, [rip + 13f]",
+    "mov edx, 6",
+    "call 2f",
+    "mov rax, [rip + 14f]",
+    "mov [r15], rax",
+    "7: mov eax, 1", // write
+    "mov edi, ebx",
+    "mov rsi, r15",
+    "mov edx, 8",
+    "call 4f",
+    "mov eax, 74", // fsync
+    "mov edi, ebx",
+    "call 4f",
+    "mov rsi, r15",
+    "mov edx, 8",
+    "call 2f",
+    // Count with decimal digits.
+    "lea rdi, [r15 + 6]",
+    "8: inc byte ptr [rdi]",
+    "cmp byte ptr [rdi], 0x3a",
+    "jne 7b",
+    "mov byte ptr [rdi], 0x30",
+    "dec rdi",
+    "jmp 8b",
+    // Writes `edx` bytes at `rsi` to the console.
+    "2: mov eax, 1",
+    "mov edi, 1",
+    "jmp 4f",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "mov eax, 60", // exit
+    "syscall",
+    "11: .asciz \"/records\"",
+    "12: .ascii \"found\\n\"",
+    "13: .ascii \"begin\\n\"",
+    "14: .ascii \"n=00000\\n\"",
+);
+
+/// Files in units of 512 bytes with direct I/O. The directory for temporary files can be on a
+/// file system without that, so these are next to the results of the build.
+fn disk_directory() -> Directory {
+    Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")))
+}
+
+/// Creates a disk with a file system that contains only this program and `/dev`.
+fn root_disk(files: &Directory, init: &[u8]) -> PathBuf {
+    let content = files.0.join("content");
+    fs::create_dir_all(content.join("dev")).unwrap();
+    let program = files.file("content/init", &elf(init));
+    fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
+    let disk = files.0.join("root");
+    // Not every user has the second directory in the path.
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut path = path.into_vec();
+    path.extend(b":/usr/sbin:/sbin");
+    let result = Command::new("mke2fs")
+        .env("PATH", OsString::from_vec(path))
+        .args(["-q", "-t", "ext4", "-d"])
+        .args([&content, &disk])
+        .arg("32M")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run mke2fs, of the package e2fsprogs: {e}"));
+    let errors = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{errors}");
+    disk
+}
+
+fn boot_disk(files: &Directory, disk: &Path) -> Command {
+    let mut command = tivisor(&["run", "--cpus", "2", "--memory-mib", "256"]);
+    command.args([
+        "--cmdline",
+        "console=ttyS0 panic=-1 root=/dev/vda rw init=/init",
+    ]);
+    let kernel = files.file("kernel", &kernel());
+    command.arg("--kernel").arg(kernel).arg("--disk").arg(disk);
+    command
+}
+
+/// Linux starts from a disk and turns the power off.
+#[test]
+fn linux_boots_from_its_root_disk() {
+    let files = disk_directory();
+    let disk = root_disk(&files, linux_init());
+    let other = files.file("other", &[b'x'; 5 * 512]);
+    let mut command = boot_disk(&files, &disk);
+    command.arg("--read-only-disk").arg(&other);
+    let (code, output, errors) = Process::start(&mut command).finish();
+    assert_eq!((code, &*errors), (Some(0), ""), "{output}");
+    assert!(program_output(&output).contains("init: hello."), "{output}");
+    assert!(
+        output.contains("[vda] 65536 512-byte logical blocks"),
+        "{output}"
+    );
+    assert!(
+        output.contains("[vdb] 5 512-byte logical blocks"),
+        "{output}"
+    );
+    assert_eq!(fs::read(&other).unwrap(), [b'x'; 5 * 512]);
+}
+
+/// The process is killed while Linux writes. Everything that Linux has flushed is there at the
+/// next start. This says nothing about a power failure of the host.
+#[test]
+fn flushed_records_survive_the_end_of_the_process() {
+    let files = disk_directory();
+    let disk = root_disk(&files, record_init());
+    let mut expected = 0;
+    for turn in 0..3 {
+        let mut process = Process::start(boot_disk(&files, &disk).stderr(Stdio::inherit()));
+        let (sender, lines) = mpsc::channel();
+        let output = process.0.stdout.take().unwrap();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(output).split(b'\n') {
+                let line = String::from_utf8_lossy(&line.unwrap())
+                    .trim_end()
+                    .to_owned();
+                let _ = sender.send(line);
+            }
+        });
+        let next = || {
+            let line = lines.recv_timeout(TIMEOUT).expect("the VM prints more");
+            println!("{line}");
+            line
+        };
+        while !next().ends_with("found") {}
+        let mut found = 0;
+        loop {
+            let line = next();
+            if line == "begin" {
+                break;
+            }
+            // The kernel can print between the records.
+            found += usize::from(line.starts_with("n="));
+        }
+        assert!(found >= expected, "{found} of {expected}");
+        assert_eq!(found == 0, turn == 0);
+        let mut new = 0;
+        while new < 50 {
+            new += usize::from(next().starts_with("n="));
+        }
+        process.0.kill().unwrap();
+        process.wait();
+        join(reader);
+        // Everything that was printed until the end, and not only until the signal.
+        new += lines
+            .try_iter()
+            .filter(|l| l.len() == 7 && l.starts_with("n="))
+            .count();
+        expected = found + new;
+    }
+}
+
+#[test]
+fn an_unusable_disk_is_explained() {
+    let files = disk_directory();
+    let kernel = files.file("kernel", &bzimage(wait()));
+    let good = files.file("good", &[0; 4096]);
+    let odd = files.file("odd", &[0; 513]);
+    let empty = files.file("empty", b"");
+    let missing = files.0.join("missing");
+    let fails = |disks: &[(&str, &Path)], expected: &str| {
+        let mut command = run(&kernel, 1);
+        for (name, path) in disks {
+            command.arg(name).arg(path);
+        }
+        let (code, _, errors) = Process::start(&mut command).finish();
+        assert_eq!(code, Some(1), "{errors}");
+        assert!(errors.starts_with("error: cannot start the VM: cannot use the disk"));
+        assert!(errors.contains(expected), "{errors}");
+    };
+    fails(&[("--disk", &missing)], "No such file");
+    fails(
+        &[("--disk", &files.0)],
+        "neither a regular file nor a block device",
+    );
+    fails(&[("--disk", &odd)], "513 bytes is not a multiple");
+    fails(&[("--disk", &empty)], "it is empty");
+    fails(
+        &[("--disk", &good), ("--disk", &good)],
+        "somebody else uses it",
+    );
+    fails(
+        &[("--disk", &good), ("--read-only-disk", &good)],
+        "somebody else can write",
+    );
+
+    // Another process has the disk until it ends. Several can read it.
+    let start = |name: &str| {
+        let mut process = Process::start(run(&kernel, 1).arg(name).arg(&good));
+        let mut line = String::new();
+        let mut output = BufReader::new(process.0.stdout.take().unwrap());
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        process
+    };
+    let mut writer = start("--disk");
+    fails(&[("--read-only-disk", &good)], "somebody else can write");
+    writer.0.kill().unwrap();
+    writer.wait();
+    let _readers = [start("--read-only-disk"), start("--read-only-disk")];
+    fails(&[("--disk", &good)], "somebody else uses it");
 }

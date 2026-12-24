@@ -1,0 +1,248 @@
+//! Tests with real files. They are next to the test program, whose file system must support
+//! direct I/O in units of 512 bytes.
+
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+use super::host::{HostFile, check_alignment, examine, find_alignment};
+use super::*;
+
+const SIZE: u64 = 1 << 20;
+
+/// Opens a new file without a name.
+fn open(access: libc::c_int, size: u64) -> File {
+    let program = std::env::current_exe().unwrap();
+    let directory = program.parent().unwrap();
+    let mut options = OpenOptions::new();
+    // The access mode of the options is always for reading and writing here. `O_TMPFILE` needs
+    // that.
+    options.read(true).write(true);
+    options.custom_flags(libc::O_TMPFILE | libc::O_DIRECT);
+    let file = options.open(directory).unwrap();
+    file.set_len(size).unwrap();
+    if access == libc::O_RDWR | libc::O_DIRECT {
+        return file;
+    }
+    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let mut options = OpenOptions::new();
+    options.read(access & libc::O_ACCMODE != libc::O_WRONLY);
+    options.write(access & libc::O_ACCMODE != libc::O_RDONLY);
+    options.custom_flags(access & !libc::O_ACCMODE);
+    options.open(path).unwrap()
+}
+
+const READ_WRITE: libc::c_int = libc::O_RDWR | libc::O_DIRECT;
+const READ_ONLY: libc::c_int = libc::O_RDONLY | libc::O_DIRECT;
+
+fn read_only() -> DiskOptions {
+    DiskOptions {
+        read_only: true,
+        ..DiskOptions::default()
+    }
+}
+
+#[test]
+fn only_suitable_files_are_accepted() {
+    let new = |file: File, options| Disk::new(file.into(), options);
+    let usual = DiskOptions::default;
+    let disk = new(open(READ_WRITE, SIZE), usual()).unwrap();
+    assert_eq!(disk.size(), SIZE);
+    new(open(READ_ONLY, 512), read_only()).unwrap();
+    let error = |access, size, options| new(open(access, size), options).unwrap_err();
+    for (access, options) in [
+        (READ_ONLY, usual()),
+        (libc::O_WRONLY | libc::O_DIRECT, usual()),
+        (libc::O_WRONLY | libc::O_DIRECT, read_only()),
+        (READ_WRITE, read_only()),
+    ] {
+        let error = error(access, SIZE, options);
+        assert!(matches!(error, DiskError::Access { .. }), "{error}");
+    }
+    assert!(matches!(
+        error(libc::O_RDWR, SIZE, usual()),
+        DiskError::NotDirect
+    ));
+    assert!(matches!(
+        error(READ_WRITE | libc::O_APPEND, SIZE, usual()),
+        DiskError::Appends
+    ));
+    for size in [0, 511, SIZE + 1] {
+        let error = error(READ_WRITE, size, usual());
+        assert!(matches!(error, DiskError::Size { .. }), "{error}");
+    }
+    let large = DiskOptions {
+        logical_block: 4096,
+        ..usual()
+    };
+    let error = new(open(READ_WRITE, 512 * 9), large).unwrap_err();
+    assert!(matches!(error, DiskError::Size { .. }), "{error}");
+    let (pipe, _writer) = std::io::pipe().unwrap();
+    // SAFETY: the call has no memory operand.
+    let result = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_DIRECT) };
+    assert_eq!(result, 0);
+    let error = Disk::new(pipe.into(), read_only()).unwrap_err();
+    assert!(matches!(error, DiskError::NotADisk), "{error}");
+    for options in [
+        DiskOptions {
+            logical_block: 1024,
+            ..usual()
+        },
+        DiskOptions {
+            logical_block: 4096,
+            physical_block: 512,
+            ..usual()
+        },
+        DiskOptions {
+            physical_block: 5000,
+            ..usual()
+        },
+        DiskOptions {
+            optimal_io: 512,
+            ..usual()
+        },
+        DiskOptions {
+            id: "x".repeat(21),
+            ..usual()
+        },
+    ] {
+        let error = new(open(READ_WRITE, SIZE), options).unwrap_err();
+        assert!(matches!(error, DiskError::Option(_)), "{error}");
+    }
+}
+
+#[test]
+fn an_impossible_alignment_is_explained() {
+    let check = |memory, offset, block| check_alignment(Alignment { memory, offset }, block);
+    for (memory, offset, block) in [(4, 512, 512), (4096, 4096, 4096), (512, 512, 4096)] {
+        check(memory, offset, block).unwrap();
+    }
+    let error = check(512, 4096, 512).unwrap_err().to_string();
+    assert!(
+        error.contains("positions and lengths in multiples of 4096 bytes")
+            && error.contains("logical block of the disk is 512 bytes"),
+        "{error}"
+    );
+    let error = check(8192, 512, 512).unwrap_err().to_string();
+    assert!(error.contains("memory at multiples of 8192"), "{error}");
+    for (memory, offset) in [(0, 512), (512, 0)] {
+        let error = check(memory, offset, 512).unwrap_err();
+        assert!(matches!(error, DiskError::NoDirectIo), "{error}");
+    }
+}
+
+/// A host that only accepts one alignment, and does not tell which.
+struct Strict(u64);
+
+impl Storage for Strict {
+    unsafe fn read(
+        &self,
+        _: BorrowedFd<'_>,
+        ranges: &[libc::iovec],
+        position: u64,
+    ) -> io::Result<usize> {
+        let [range] = ranges else { panic!() };
+        let len = range.iov_len;
+        if self.0 == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        let all = [position, len as u64, range.iov_base as u64];
+        if all.iter().any(|n| !n.is_multiple_of(self.0)) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        Ok(len)
+    }
+    unsafe fn write(
+        &self,
+        _: BorrowedFd<'_>,
+        _: &[libc::iovec],
+        _: u64,
+        _: bool,
+    ) -> io::Result<usize> {
+        panic!()
+    }
+    fn flush(&self, _: BorrowedFd<'_>) -> io::Result<()> {
+        panic!()
+    }
+    fn zero(&self, _: BorrowedFd<'_>, _: u64, _: u64, _: bool) -> io::Result<bool> {
+        panic!()
+    }
+    fn discard(&self, _: BorrowedFd<'_>, _: u64, _: u64) -> io::Result<bool> {
+        panic!()
+    }
+}
+
+#[test]
+fn an_unknown_alignment_is_found_with_reads() {
+    let file = File::open("/dev/null").unwrap();
+    let find = |unit| find_alignment(&Strict(unit), file.as_fd(), SIZE);
+    for (unit, expected) in [(1, 512), (512, 512), (2048, 2048), (4096, 4096)] {
+        let expected = Alignment {
+            memory: expected,
+            offset: expected,
+        };
+        assert_eq!(find(unit).unwrap(), expected);
+    }
+    let error = find(8192).unwrap_err();
+    assert!(matches!(error, DiskError::AlignmentUnknown(_)), "{error}");
+    let error = find(0).unwrap_err();
+    assert!(matches!(error, DiskError::Host(_)), "{error}");
+    // The answer for a real file is one that works.
+    let file: OwnedFd = open(READ_WRITE, SIZE).into();
+    let told = examine(&file, &DiskOptions::default()).unwrap().alignment;
+    let storage = HostFile {
+        is_block_device: false,
+    };
+    let found = find_alignment(&storage, file.as_fd(), SIZE).unwrap();
+    assert!(found.offset >= told.offset && found.memory >= told.memory);
+}
+
+#[test]
+fn the_operations_change_a_real_file() {
+    let file = open(READ_WRITE, SIZE);
+    let storage = HostFile {
+        is_block_device: false,
+    };
+    let mut buffer = Buffer::new();
+    let mut other = Buffer::new();
+    let bytes = &mut buffer.get().unwrap()[..16384];
+    let read = &mut other.get().unwrap()[..16384];
+    bytes.fill(0xab);
+    let mut expected = bytes.to_vec();
+    let fd = file.as_fd();
+    for durable in [false, true] {
+        let ranges = {
+            let (first, second) = bytes.split_at_mut(4096);
+            [range(first), range(second)]
+        };
+        // SAFETY: the ranges belong to `buffer`.
+        let count = unsafe { storage.write(fd, &ranges, 4096, durable) }.unwrap();
+        assert_eq!(count, 16384);
+        storage.flush(fd).unwrap();
+    }
+    let check = |read: &mut [u8], expected: &[u8]| {
+        // SAFETY: the range belongs to the buffer.
+        let count = unsafe { storage.read(fd, &[range(read)], 4096) }.unwrap();
+        assert_eq!(count, 16384);
+        assert!(read == expected);
+    };
+    check(read, &expected);
+    // Every file system of a test machine that we know supports holes.
+    for (position, unmap) in [(4096, true), (8192, false)] {
+        if storage.zero(fd, position, 4096, unmap).unwrap() {
+            expected[position as usize - 4096..][..4096].fill(0);
+        }
+        check(read, &expected);
+    }
+    storage.discard(fd, 12288, 4096).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), SIZE);
+    // The end of the file is a short read and no error.
+    // SAFETY: the range belongs to the buffer.
+    let count = unsafe { storage.read(fd, &[range(read)], SIZE - 4096) }.unwrap();
+    assert_eq!(count, 4096);
+    // The cache of the host was not used, and the data is in the file for others.
+    let reader = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+    let mut last = [0; 4096];
+    reader.read_exact_at(&mut last, 16384).unwrap();
+    assert_eq!(last, [0xab; 4096]);
+}

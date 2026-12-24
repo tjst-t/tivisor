@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 
@@ -124,21 +125,59 @@ impl Drop for StopCompletion {
 #[derive(Debug)]
 struct Failure {
     error: String,
+    /// Only for [`FailureKind::DiskWaits`].
+    cause: Option<WaitCause>,
     /// The device works again.
     recovered: bool,
     /// The control thread has seen this, but may not report it yet.
     delayed: bool,
 }
 
-/// The failures of the devices, for each slot.
-type Failures = Arc<Mutex<BTreeMap<u8, Failure>>>;
+/// Why a disk waits for the operator (S-J5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitCause {
+    /// The file system or the device has no space (`ENOSPC`).
+    NoSpace,
+    /// The limit for the space of a user or project is reached (`EDQUOT`).
+    QuotaExceeded,
+    /// The device could not write (`EIO`).
+    IoError,
+}
 
-fn lock(failures: &Failures) -> MutexGuard<'_, BTreeMap<u8, Failure>> {
+impl WaitCause {
+    /// The cause for an error of a write, or `None` if the operator cannot be expected to
+    /// remove it.
+    pub(crate) fn of(error: &io::Error) -> Option<Self> {
+        match error.raw_os_error()? {
+            libc::ENOSPC => Some(Self::NoSpace),
+            libc::EDQUOT => Some(Self::QuotaExceeded),
+            libc::EIO => Some(Self::IoError),
+            _ => None,
+        }
+    }
+}
+
+/// What has failed. The operator learns about each kind separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FailureKind {
+    /// The device does not work.
+    Device,
+    /// The host returned an error for a request to a disk, and the guest knows it.
+    DiskError,
+    /// A disk does not work until the operator lets it continue.
+    DiskWaits,
+}
+
+/// The failures of the devices, for each slot and kind.
+type Failures = Arc<Mutex<BTreeMap<(u8, FailureKind), Failure>>>;
+
+fn lock(failures: &Failures) -> MutexGuard<'_, BTreeMap<(u8, FailureKind), Failure>> {
     failures.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Lets a function tell the operator that its device does not work until the guest resets
-/// it (S-Q5).
+/// it (S-Q5), or that a disk has errors (S-J5).
+#[derive(Clone)]
 pub struct FailureReporter {
     slot: u8,
     failures: Failures,
@@ -149,15 +188,31 @@ impl FailureReporter {
     /// Reports a failure. This does not block, and any thread can call it. However often
     /// it is called, only the last failure of each device is stored.
     pub fn report(&self, error: String) {
+        self.report_kind(FailureKind::Device, error, None);
+    }
+
+    /// Reports that a request to a disk has failed. Otherwise like [`Self::report`].
+    pub(crate) fn report_disk_error(&self, error: String) {
+        self.report_kind(FailureKind::DiskError, error, None);
+    }
+
+    /// Reports that a disk waits for the operator. Otherwise like [`Self::report`].
+    pub(crate) fn report_waiting_disk(&self, error: String, cause: WaitCause) {
+        self.report_kind(FailureKind::DiskWaits, error, Some(cause));
+    }
+
+    fn report_kind(&self, kind: FailureKind, error: String, cause: Option<WaitCause>) {
+        let key = (self.slot, kind);
         let mut failures = lock(&self.failures);
-        let old = failures.get(&self.slot);
+        let old = failures.get(&key);
         let (is_new, delayed) = (old.is_none(), old.is_some_and(|f| f.delayed));
         let failure = Failure {
             error,
+            cause,
             recovered: false,
             delayed,
         };
-        failures.insert(self.slot, failure);
+        failures.insert(key, failure);
         drop(failures);
         if is_new && let Some(control) = self.control.upgrade() {
             control.wake();
@@ -168,7 +223,16 @@ impl FailureReporter {
     /// was not told about the failure because of the limit for events, that is no longer
     /// necessary. This does not block.
     pub fn recovered(&self) {
-        if let Entry::Occupied(mut failure) = lock(&self.failures).entry(self.slot) {
+        self.recovered_kind(FailureKind::Device);
+    }
+
+    /// Reports that a disk no longer waits. Otherwise like [`Self::recovered`].
+    pub(crate) fn disk_continues(&self) {
+        self.recovered_kind(FailureKind::DiskWaits);
+    }
+
+    fn recovered_kind(&self, kind: FailureKind) {
+        if let Entry::Occupied(mut failure) = lock(&self.failures).entry((self.slot, kind)) {
             if failure.get().delayed {
                 failure.remove();
             } else {
@@ -201,10 +265,13 @@ impl ReportedFailures {
 
     /// The failures that may be reported now. The others stay as long as the device does not
     /// work.
-    pub(crate) fn take(&self, may_report: impl Fn(u8) -> bool) -> Vec<(u8, String)> {
+    pub(crate) fn take(
+        &self,
+        may_report: impl Fn((u8, FailureKind)) -> bool,
+    ) -> Vec<((u8, FailureKind), String, Option<WaitCause>)> {
         let mut failures = lock(&self.0);
-        let now = failures.extract_if(.., |&slot, _| may_report(slot));
-        let now = now.map(|(slot, failure)| (slot, failure.error)).collect();
+        let now = failures.extract_if(.., |&key, _| may_report(key));
+        let now = now.map(|(key, f)| (key, f.error, f.cause)).collect();
         failures.retain(|_, failure| {
             failure.delayed = true;
             !failure.recovered
@@ -212,11 +279,11 @@ impl ReportedFailures {
         now
     }
 
-    /// The slots whose failures were not reported because of the limit.
-    pub(crate) fn delayed(&self) -> Vec<u8> {
+    /// The failures that were not reported because of the limit.
+    pub(crate) fn delayed(&self) -> Vec<(u8, FailureKind)> {
         let failures = lock(&self.0);
         let delayed = failures.iter().filter(|(_, failure)| failure.delayed);
-        delayed.map(|(&slot, _)| slot).collect()
+        delayed.map(|(&key, _)| key).collect()
     }
 }
 
@@ -282,6 +349,7 @@ impl HostWork {
 mod tests {
     use std::sync::atomic::AtomicU32;
 
+    use super::FailureKind::{Device, DiskError, DiskWaits};
     use super::*;
 
     #[test]
@@ -312,7 +380,7 @@ mod tests {
         // Although the device works again, nobody has decided about this failure yet.
         first.report("a".into());
         first.recovered();
-        assert_eq!(failures.take(|_| true), [(1, "a".into())]);
+        assert_eq!(failures.take(|_| true), [((1, Device), "a".into(), None)]);
         first.report("b".into());
         first.recovered();
         assert_eq!(failures.take(|_| false), []);
@@ -324,21 +392,45 @@ mod tests {
         first.report("d".into());
         second.report("e".into());
         assert_eq!(control.0.load(Ordering::SeqCst), 4);
-        assert_eq!(failures.delayed(), [0; 0]);
-        assert_eq!(failures.take(|slot| slot == 2), [(2, "e".into())]);
-        assert_eq!(failures.delayed(), [1]);
+        assert_eq!(failures.delayed(), []);
+        assert_eq!(
+            failures.take(|(slot, _)| slot == 2),
+            [((2, Device), "e".into(), None)]
+        );
+        assert_eq!(failures.delayed(), [(1, Device)]);
         first.report("f".into());
-        assert_eq!(failures.delayed(), [1]);
-        assert_eq!(failures.take(|_| true), [(1, "f".into())]);
-        assert_eq!(failures.delayed(), [0; 0]);
+        assert_eq!(failures.delayed(), [(1, Device)]);
+        assert_eq!(failures.take(|_| true), [((1, Device), "f".into(), None)]);
+        assert_eq!(failures.delayed(), []);
 
         first.report("g".into());
         assert_eq!(failures.take(|_| false), []);
         first.recovered();
         assert_eq!(failures.take(|_| true), []);
+        // The other kinds are independent.
+        assert_eq!(control.0.load(Ordering::SeqCst), 5);
+        first.report_disk_error("read".into());
+        first.report_waiting_disk("write".into(), WaitCause::IoError);
+        assert_eq!(failures.take(|(_, kind)| kind == DiskError).len(), 1);
+        assert_eq!(failures.delayed(), [(1, DiskWaits)]);
+        first.recovered();
+        assert_eq!(failures.delayed(), [(1, DiskWaits)]);
+        first.disk_continues();
+        assert_eq!(failures.take(|_| true), []);
+        // The cause belongs to the last error.
+        first.report_waiting_disk("full".into(), WaitCause::NoSpace);
+        first.report_waiting_disk("limit".into(), WaitCause::QuotaExceeded);
+        assert_eq!(
+            failures.take(|_| true),
+            [(
+                (1, DiskWaits),
+                "limit".into(),
+                Some(WaitCause::QuotaExceeded)
+            )]
+        );
         // Nothing is left that could hide the next one.
         first.report("h".into());
-        assert_eq!(control.0.load(Ordering::SeqCst), 6);
-        assert_eq!(failures.take(|_| true), [(1, "h".into())]);
+        assert_eq!(control.0.load(Ordering::SeqCst), 9);
+        assert_eq!(failures.take(|_| true), [((1, Device), "h".into(), None)]);
     }
 }

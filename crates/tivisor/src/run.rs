@@ -22,6 +22,7 @@ use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
 use tivisor::vm::{RamAllocation, VmError};
 
+use crate::disk_file::DiskArgument;
 use crate::output::{Format, Line, Output};
 use crate::panics;
 use crate::signals::{self, EndSignals};
@@ -47,6 +48,8 @@ const RESET_INTERVAL: Duration = Duration::from_secs(60);
 
 /// PCI slot of the device for random numbers.
 const RNG_SLOT: u8 = 1;
+/// PCI slots of the disks, in the order of the command line.
+const DISK_SLOTS: std::ops::RangeInclusive<u8> = 2..=31;
 
 /// The kernel and the initramfs have to be in the RAM below this address.
 const LOW_RAM: u64 = 3 << 30;
@@ -61,20 +64,27 @@ pub struct Arguments {
     /// Bytes.
     memory: u64,
     allocation: RamAllocation,
+    disks: Vec<DiskArgument>,
 }
 
 impl Arguments {
     /// Reads the arguments after `run`. The error is a message for the user.
     pub fn parse(arguments: &[OsString]) -> Result<Self, String> {
-        const NAMES: [&str; 6] = [
+        /// The last ones can be repeated.
+        const DISK: usize = 6;
+        const READ_ONLY_DISK: usize = 7;
+        const NAMES: [&str; 8] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
             "--cpus",
             "--memory-mib",
             "--memory-allocation",
+            "--disk",
+            "--read-only-disk",
         ];
-        let mut values = [const { None::<OsString> }; NAMES.len()];
+        let mut values = [const { None::<OsString> }; DISK];
+        let mut disks = Vec::new();
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             let bytes = argument.as_bytes();
@@ -99,6 +109,16 @@ impl Arguments {
                     None => return Err(format!("{name} needs a value")),
                 },
             };
+            if i >= DISK {
+                disks.push(DiskArgument {
+                    path: value.into(),
+                    read_only: i == READ_ONLY_DISK,
+                });
+                if disks.len() > DISK_SLOTS.len() {
+                    return Err(format!("more than {} disks", DISK_SLOTS.len()));
+                }
+                continue;
+            }
             if values[i].replace(value).is_some() {
                 return Err(format!("{name} is given twice"));
             }
@@ -129,6 +149,7 @@ impl Arguments {
                 .checked_mul(1 << 20)
                 .ok_or(format!("--memory-mib {memory} is too large"))?,
             allocation,
+            disks,
         })
     }
 }
@@ -386,6 +407,12 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
                      {error}"
                 )
             }
+            Event::DiskError { slot, error } => {
+                format!("warning: the disk in PCI slot {slot} has an error: {error}")
+            }
+            Event::DiskWaits { slot, error, .. } => {
+                format!("warning: the disk in PCI slot {slot} has stopped: {error}")
+            }
         };
         messages.message(&text);
     }
@@ -403,6 +430,8 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
         Some(path) => read("--initramfs", path, arguments.memory)?,
         None => Vec::new(),
     };
+    let disks = arguments.disks.iter().map(DiskArgument::open);
+    let disks = disks.collect::<Result<Vec<_>, _>>()?;
     let config = Config {
         topology: Topology::one_package(arguments.cpus),
         ram: arguments.memory,
@@ -412,12 +441,15 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
         command_line: arguments.command_line.as_bytes().to_vec(),
         serial: Box::new(serial),
         clock_offset: 0,
-        add_devices: Box::new(|vm, root, _editor| {
+        add_devices: Box::new(move |vm, root, _editor| {
             #[cfg(test)]
             defects::add_device(_editor)?;
             // Every VM has this device (S-W5).
             let thread = DeviceThread::new()?;
             root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
+            for (slot, disk) in DISK_SLOTS.zip(&disks) {
+                root.add(slot, VirtioPci::disk(vm, &thread, disk)?)?;
+            }
             Ok(())
         }),
         on_event: Box::new(report_events(messages)),
@@ -558,9 +590,20 @@ mod tests {
             cpus: 2,
             memory: 512 << 20,
             allocation: RamAllocation::Prepared,
+            disks: [("d", false), ("r", true), ("e", false)]
+                .map(|(path, read_only)| DiskArgument {
+                    path: path.into(),
+                    read_only,
+                })
+                .into(),
         };
         let result = parse(&[
             "--memory-mib=512",
+            "--disk=d",
+            "--read-only-disk",
+            "r",
+            "--disk",
+            "e",
             "--memory-allocation=prepared",
             "--cmdline=--x console=ttyS0",
             "--kernel",
@@ -593,6 +636,8 @@ mod tests {
             let error = parse(&[&complete, extra].concat()).unwrap_err();
             assert!(error.starts_with(message), "{error}");
         }
+        let error = parse(&[&complete[..], &["--disk=d"; 31]].concat()).unwrap_err();
+        assert_eq!(error, "more than 30 disks");
         for missing in 0..3 {
             let mut arguments = complete.to_vec();
             let name = arguments.remove(missing).split('=').next().unwrap();

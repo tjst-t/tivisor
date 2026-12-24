@@ -1,0 +1,1236 @@
+//! The disk, with a host whose I/O the test controls.
+
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::sync::Condvar;
+
+use super::super::blk::{Alignment, Disk, Storage, THREADS};
+use super::super::{DiskError, DiskOptions, WriteErrors};
+use super::*;
+use crate::host_work::WaitCause;
+use crate::virtqueue::Random;
+
+const SECTORS: u64 = 256;
+const FLUSH_FEATURE: u64 = 1 << 9;
+
+const READ: u32 = 0;
+const WRITE: u32 = 1;
+const FLUSH: u32 = 4;
+const GET_ID: u32 = 8;
+const DISCARD: u32 = 11;
+const WRITE_ZEROES: u32 = 13;
+
+const OK: u8 = 0;
+const IO_ERROR: u8 = 1;
+const UNSUPPORTED: u8 = 2;
+
+/// What the host was asked to do, with the position and the length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Read(u64, u64),
+    Write(u64, u64, Durable),
+    Flush,
+    Zero(u64, u64, Unmap),
+    Discard(u64, u64),
+}
+type Durable = bool;
+type Unmap = bool;
+
+struct Medium {
+    /// What a read returns.
+    content: Vec<u8>,
+    /// What is left after a power failure.
+    durable: Vec<u8>,
+    /// All calls that began to have an effect.
+    calls: Vec<Call>,
+    /// Calls that wait for `open`.
+    blocked: usize,
+    open: bool,
+    /// The errors of the next calls. `None` for success.
+    errors: std::collections::VecDeque<Option<libc::c_int>>,
+    /// Error of every write until the operator removes the reason.
+    full: bool,
+    /// Most bytes for one call.
+    longest: usize,
+    can_zero: bool,
+}
+
+/// The host. Its cache loses everything at a power failure that was not flushed.
+struct FakeHost {
+    medium: Mutex<Medium>,
+    changed: Condvar,
+    alignment: Alignment,
+}
+
+impl FakeHost {
+    fn new(alignment: Alignment) -> Arc<Self> {
+        let content: Vec<_> = (0..SECTORS * 512).map(|i| (i / 512 + i) as u8).collect();
+        Arc::new(Self {
+            medium: Mutex::new(Medium {
+                durable: content.clone(),
+                content,
+                calls: Vec::new(),
+                blocked: 0,
+                open: true,
+                errors: Default::default(),
+                full: false,
+                longest: usize::MAX,
+                can_zero: true,
+            }),
+            changed: Condvar::new(),
+            alignment,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Medium> {
+        self.medium.lock().unwrap()
+    }
+
+    fn disk(self: &Arc<Self>, options: DiskOptions) -> Disk {
+        let file = File::open("/dev/null").unwrap().into();
+        self.disk_with_file(file, options)
+    }
+
+    fn disk_with_file(self: &Arc<Self>, file: OwnedFd, options: DiskOptions) -> Disk {
+        let storage = Arc::clone(self) as _;
+        Disk::with_storage(file, storage, SECTORS * 512, self.alignment, options).unwrap()
+    }
+
+    fn block(&self) {
+        self.lock().open = false;
+    }
+
+    fn unblock(&self) {
+        self.lock().open = true;
+        self.changed.notify_all();
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        std::mem::take(&mut self.lock().calls)
+    }
+
+    /// Waits until the call may have an effect.
+    fn enter(&self, call: Call) -> io::Result<std::sync::MutexGuard<'_, Medium>> {
+        let mut medium = self.lock();
+        medium.blocked += 1;
+        while !medium.open {
+            medium = self.changed.wait(medium).unwrap();
+        }
+        medium.blocked -= 1;
+        medium.calls.push(call);
+        let writes = matches!(call, Call::Write(..) | Call::Zero(..));
+        let error = if medium.full && writes {
+            Some(libc::ENOSPC)
+        } else {
+            medium.errors.pop_front().flatten()
+        };
+        match error {
+            Some(error) => Err(io::Error::from_raw_os_error(error)),
+            None => Ok(medium),
+        }
+    }
+
+    fn check_ranges(&self, ranges: &[libc::iovec], position: u64) -> u64 {
+        let Alignment { memory, offset } = self.alignment;
+        assert!(position.is_multiple_of(offset.into()));
+        for range in ranges {
+            assert!((range.iov_base as usize).is_multiple_of(memory as usize));
+            assert!(range.iov_len.is_multiple_of(offset as usize));
+        }
+        ranges.iter().map(|r| r.iov_len as u64).sum()
+    }
+}
+
+impl Storage for FakeHost {
+    unsafe fn read(
+        &self,
+        _: BorrowedFd<'_>,
+        ranges: &[libc::iovec],
+        position: u64,
+    ) -> io::Result<usize> {
+        let len = self.check_ranges(ranges, position);
+        let medium = self.enter(Call::Read(position, len))?;
+        let mut data = medium.content.get(position as usize..).unwrap_or(&[]);
+        data = &data[..data.len().min(medium.longest)];
+        let mut count = 0;
+        for range in ranges {
+            let (now, later) = data.split_at(range.iov_len.min(data.len()));
+            // SAFETY: the caller guarantees that the range is valid for writes.
+            unsafe { std::ptr::copy(now.as_ptr(), range.iov_base.cast(), now.len()) };
+            data = later;
+            count += now.len();
+        }
+        Ok(count)
+    }
+
+    unsafe fn write(
+        &self,
+        _: BorrowedFd<'_>,
+        ranges: &[libc::iovec],
+        position: u64,
+        durable: bool,
+    ) -> io::Result<usize> {
+        let len = self.check_ranges(ranges, position);
+        let mut medium = self.enter(Call::Write(position, len, durable))?;
+        let mut data = Vec::new();
+        for range in ranges {
+            let start = data.len();
+            data.resize(start + range.iov_len, 0);
+            // SAFETY: the caller guarantees that the range is valid for reads.
+            unsafe {
+                std::ptr::copy(
+                    range.iov_base.cast(),
+                    data[start..].as_mut_ptr(),
+                    range.iov_len,
+                );
+            }
+        }
+        data.truncate(medium.longest);
+        let place = position as usize..position as usize + data.len();
+        medium.content[place.clone()].copy_from_slice(&data);
+        if durable {
+            medium.durable[place].copy_from_slice(&data);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&self, _: BorrowedFd<'_>) -> io::Result<()> {
+        let mut medium = self.enter(Call::Flush)?;
+        medium.durable = medium.content.clone();
+        Ok(())
+    }
+
+    fn zero(&self, _: BorrowedFd<'_>, position: u64, len: u64, unmap: bool) -> io::Result<bool> {
+        let mut medium = self.enter(Call::Zero(position, len, unmap))?;
+        if medium.can_zero {
+            medium.content[position as usize..][..len as usize].fill(0);
+        }
+        Ok(medium.can_zero)
+    }
+
+    fn discard(&self, _: BorrowedFd<'_>, position: u64, len: u64) -> io::Result<bool> {
+        let medium = self.enter(Call::Discard(position, len))?;
+        Ok(medium.can_zero)
+    }
+}
+
+const DIRECT: Alignment = Alignment {
+    memory: 512,
+    offset: 512,
+};
+
+fn machine(disks: &[&Disk]) -> (Machine, Devices) {
+    Machine::build(disks.iter().map(|&disk| -> Build {
+        let disk = disk.clone();
+        Box::new(move |host, thread| {
+            disk.connect(|description, create| VirtioPci::new(host, thread, description, create))
+        })
+    }))
+}
+
+/// Lets blocked I/O end, also if the test fails. Otherwise the end of the test would wait.
+fn unblock_at_the_end(host: &Arc<FakeHost>) -> OnDrop<impl Fn() + use<>> {
+    let host = Arc::clone(host);
+    OnDrop(move || host.unblock())
+}
+
+/// A driver whose requests have a number each, with 4 descriptors and 32 KiB of RAM.
+struct Driver<'a> {
+    device: Device<'a>,
+    queue: DriverQueue,
+}
+
+impl<'a> Driver<'a> {
+    const COUNT: u16 = 64;
+    const MAX_DATA: u64 = 0x6000;
+
+    fn new(device: Device<'a>, features: u64) -> Self {
+        Self {
+            device,
+            queue: device.start_with(VERSION_1 | features, 256),
+        }
+    }
+
+    fn header(n: u16) -> u64 {
+        0x20_0000 + u64::from(n) * 0x8000
+    }
+    fn status_at(n: u16) -> u64 {
+        Self::header(n) + 0x800
+    }
+    fn data(n: u16) -> u64 {
+        Self::header(n) + 0x1000
+    }
+
+    /// Offers a chain. Each part has an address, a length, and whether the device can write.
+    fn offer(&mut self, n: u16, parts: &[(u64, u64, bool)]) {
+        let first = n * 4;
+        for (i, &(address, len, write)) in (first..).zip(parts) {
+            let more = usize::from(i - first) + 1 < parts.len();
+            let flags = u64::from(more) | u64::from(write) << 1 | u64::from(i + 1) << 16;
+            let mut bytes = address.to_le_bytes().to_vec();
+            bytes.extend((len | flags << 32).to_le_bytes());
+            let place = self.queue.descriptors() + u64::from(i) * 16;
+            self.queue.memory.guest_write(place, &bytes);
+        }
+        self.queue.offer(first);
+    }
+
+    fn write_header(&self, n: u16, kind: u32, sector: u64) {
+        let memory = &self.queue.memory;
+        let header = u128::from(kind) | u128::from(sector) << 64;
+        memory.guest_write(Self::header(n), &header.to_le_bytes());
+        // Neither success nor any other status.
+        memory.guest_write(Self::status_at(n), &[0xaa; 2]);
+    }
+
+    /// Offers a request that writes `data`.
+    fn send(&mut self, n: u16, kind: u32, sector: u64, data: &[u8]) {
+        self.queue.memory.guest_write(Self::data(n), data);
+        self.write_header(n, kind, sector);
+        let (header, status) = ((Self::header(n), 16, false), (Self::status_at(n), 1, true));
+        let data = (Self::data(n), data.len() as u64, false);
+        if data.1 == 0 {
+            self.offer(n, &[header, status]);
+        } else {
+            self.offer(n, &[header, data, status]);
+        }
+        self.device.notify(0);
+    }
+
+    /// Offers a request that reads.
+    fn receive(&mut self, n: u16, kind: u32, sector: u64, len: u64) {
+        self.queue
+            .memory
+            .guest_write(Self::data(n), &[0x55; Self::MAX_DATA as usize]);
+        self.write_header(n, kind, sector);
+        self.offer(
+            n,
+            &[
+                (Self::header(n), 16, false),
+                (Self::data(n), len, true),
+                (Self::status_at(n), 1, true),
+            ],
+        );
+        self.device.notify(0);
+    }
+
+    fn status(&self, n: u16) -> u8 {
+        let mut status = [0; 2];
+        let memory = &self.queue.memory;
+        memory.read(Self::status_at(n), &mut status).unwrap();
+        assert_eq!(status[1], 0xaa, "wrote more than the status");
+        status[0]
+    }
+
+    fn content(&self, n: u16, len: usize) -> Vec<u8> {
+        let mut data = vec![0; len];
+        let memory = &self.queue.memory;
+        memory.read(Self::data(n), &mut data).unwrap();
+        data
+    }
+
+    /// Waits for the end of any request. Returns its number, status and length.
+    #[track_caller]
+    fn wait(&mut self) -> (u16, u8, u32) {
+        let (head, len) = self.queue.wait_for_used();
+        let n = head as u16 / 4;
+        (n, self.status(n), len)
+    }
+
+    /// The status and the length of the only request.
+    #[track_caller]
+    fn result(&mut self) -> (u8, u32) {
+        let (_, status, len) = self.wait();
+        (status, len)
+    }
+}
+
+/// The ranges of DISCARD and WRITE_ZEROES.
+fn ranges(ranges: &[(u64, u32, u32)]) -> Vec<u8> {
+    let bytes = ranges.iter().flat_map(|&(sector, count, flags)| {
+        let numbers = u64::from(count) | u64::from(flags) << 32;
+        [sector.to_le_bytes(), numbers.to_le_bytes()].concat()
+    });
+    bytes.collect()
+}
+
+fn options() -> DiskOptions {
+    DiskOptions {
+        write_errors: WriteErrors::Report,
+        ..DiskOptions::default()
+    }
+}
+
+#[test]
+fn the_guest_sees_the_properties_of_the_disk() {
+    let host = FakeHost::new(DIRECT);
+    let base = 1 << 2 | 1 << 6 | 1 << 9 | 1 << 10;
+    for (options, features, config) in [
+        (DiskOptions::default(), base | 1 << 14, [512, 3, 8, 0]),
+        (
+            DiskOptions {
+                logical_block: 4096,
+                physical_block: 8192,
+                optimal_io: 1 << 20,
+                discard: true,
+                ..DiskOptions::default()
+            },
+            base | 1 << 13 | 1 << 14,
+            [4096, 1, 2, 256],
+        ),
+        (
+            DiskOptions {
+                read_only: true,
+                discard: true,
+                ..DiskOptions::default()
+            },
+            base | 1 << 5,
+            [512, 3, 8, 0],
+        ),
+    ] {
+        let disk = host.disk(options.clone());
+        let (machine, _) = machine(&[&disk]);
+        let device = machine.first();
+        device.enable_pci();
+        let id = device.config_read(0);
+        assert_eq!(id, 0x1042_1af4);
+        assert_eq!(device.config_read(8) >> 8, 0x01_0000);
+        let offered = [0, 1].map(|half| {
+            device.write32(common::DEVICE_FEATURE_SELECT, half);
+            u64::from(device.read32(common::DEVICE_FEATURE))
+        });
+        let offered = offered[0] | offered[1] << 32;
+        let queues = INDIRECT_DESCRIPTORS | EVENT_INDEX | VERSION_1;
+        assert_eq!(offered, features | queues);
+        let read32 = |offset| device.read32(pci::CONFIG + offset);
+        assert_eq!((read32(0), read32(4)), (SECTORS as u32, 0));
+        assert_eq!(read32(12), 254);
+        let topology = read32(24);
+        let seen = [read32(20), topology & 0xff, topology >> 16, read32(28)];
+        assert_eq!(seen, config);
+        let zeroes = [read32(48), read32(52), read32(56)];
+        if options.read_only {
+            assert_eq!(zeroes, [0; 3]);
+        } else {
+            assert_eq!(zeroes, [1 << 17, 1, 1]);
+        }
+        let discard = [read32(36), read32(40), read32(44)];
+        if features & 1 << 13 == 0 {
+            assert_eq!(discard, [0; 3]);
+        } else {
+            assert_eq!(discard, [1 << 17, 16, 16]);
+        }
+    }
+}
+
+#[test]
+fn valid_requests_reach_the_host() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions {
+        id: "12345678901234567890".into(),
+        discard: true,
+        ..options()
+    });
+    let (machine, _) = machine(&[&disk]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    let original = host.lock().content.clone();
+
+    driver.receive(0, READ, 3, 1024);
+    assert_eq!(driver.result(), (OK, 1025));
+    assert_eq!(driver.content(0, 1024), original[1536..2560]);
+    assert_eq!(driver.content(0, 1025)[1024], 0x55);
+    // The last sector, and nothing at the end.
+    driver.receive(0, READ, SECTORS - 1, 512);
+    assert_eq!(driver.result(), (OK, 513));
+    driver.send(0, WRITE, SECTORS, &[]);
+    assert_eq!(driver.result(), (OK, 1));
+    host.calls();
+
+    driver.send(0, WRITE, 4, &[7; 1024]);
+    assert_eq!(driver.result(), (OK, 1));
+    assert_eq!(host.lock().content[2048..3072], [7; 1024]);
+    assert_eq!(host.lock().content[3072..], original[3072..]);
+    driver.send(0, FLUSH, 0, &[]);
+    assert_eq!(driver.result(), (OK, 1));
+    driver.send(0, WRITE_ZEROES, 0, &ranges(&[(4, 1, 0)]));
+    assert_eq!(driver.result(), (OK, 1));
+    driver.send(0, WRITE_ZEROES, 0, &ranges(&[(5, 1, 1)]));
+    assert_eq!(driver.result(), (OK, 1));
+    assert_eq!(host.lock().content[2048..3072], [0; 1024]);
+    driver.send(0, DISCARD, 0, &ranges(&[(8, 8, 0), (0, 0, 0), (32, 1, 0)]));
+    assert_eq!(driver.result(), (OK, 1));
+    assert_eq!(
+        host.calls(),
+        [
+            Call::Write(2048, 1024, false),
+            Call::Flush,
+            Call::Zero(2048, 512, false),
+            Call::Zero(2560, 512, true),
+            Call::Discard(4096, 4096),
+            Call::Discard(16384, 512),
+        ]
+    );
+
+    driver.receive(0, GET_ID, 0, 20);
+    assert_eq!(driver.result(), (OK, 21));
+    assert_eq!(driver.content(0, 21), *b"12345678901234567890\x55");
+    // A longer buffer has a gap before the status.
+    driver.receive(0, GET_ID, 0, 30);
+    assert_eq!(driver.result(), (OK, 20));
+}
+
+#[test]
+fn wrong_requests_have_no_effect() {
+    let host = FakeHost::new(DIRECT);
+    let writable = host.disk(DiskOptions {
+        discard: true,
+        ..options()
+    });
+    let large = host.disk(DiskOptions {
+        logical_block: 4096,
+        discard: true,
+        ..options()
+    });
+    let read_only = host.disk(DiskOptions {
+        read_only: true,
+        discard: true,
+        ..options()
+    });
+    let plain = host.disk(options());
+    let (machine, _) = machine(&[&writable, &large, &read_only, &plain]);
+    const WRITABLE: usize = 0;
+    const LARGE: usize = 1;
+    const READ_ONLY: usize = 2;
+    const PLAIN: usize = 3;
+    let mut drivers = [0, 1, 2, 3].map(|i| Driver::new(machine.device(SLOT + i), 0));
+    let sector = &[0; 512][..];
+    for (driver, kind, position, data, status) in [
+        (WRITABLE, WRITE, SECTORS, sector, IO_ERROR),
+        (WRITABLE, WRITE, SECTORS - 1, &[0; 1024], IO_ERROR),
+        (WRITABLE, WRITE, u64::MAX, sector, IO_ERROR),
+        (WRITABLE, WRITE, 1 << 55, sector, IO_ERROR),
+        (WRITABLE, WRITE, SECTORS + 1, &[], IO_ERROR),
+        (WRITABLE, WRITE, 0, &[0; 511], IO_ERROR),
+        (LARGE, WRITE, 1, &[0; 4096], IO_ERROR),
+        (LARGE, WRITE, 8, sector, IO_ERROR),
+        (LARGE, WRITE_ZEROES, 0, &ranges(&[(8, 1, 0)]), IO_ERROR),
+        (READ_ONLY, WRITE, 0, sector, IO_ERROR),
+        (READ_ONLY, DISCARD, 0, &ranges(&[(0, 1, 0)]), IO_ERROR),
+        (READ_ONLY, WRITE_ZEROES, 0, &ranges(&[(0, 1, 0)]), IO_ERROR),
+        (PLAIN, DISCARD, 0, &ranges(&[(0, 1, 0)]), UNSUPPORTED),
+        (WRITABLE, 2, 0, sector, UNSUPPORTED),
+        (WRITABLE, 14, 0, &ranges(&[(0, 1, 0)]), UNSUPPORTED),
+        (WRITABLE, u32::MAX, 0, &[], UNSUPPORTED),
+        (WRITABLE, DISCARD, 0, &ranges(&[(0, 1, 1)]), UNSUPPORTED),
+        (
+            WRITABLE,
+            WRITE_ZEROES,
+            0,
+            &ranges(&[(0, 1, 2)]),
+            UNSUPPORTED,
+        ),
+        (WRITABLE, DISCARD, 0, &[0; 17], IO_ERROR),
+        (WRITABLE, WRITE_ZEROES, 0, &[0; 32], IO_ERROR),
+        (WRITABLE, DISCARD, 0, &[0; 17 * 16], IO_ERROR),
+        // The first range is not used either.
+        (
+            WRITABLE,
+            DISCARD,
+            0,
+            &ranges(&[(0, 1, 0), (SECTORS, 1, 0)]),
+            IO_ERROR,
+        ),
+        (
+            WRITABLE,
+            WRITE_ZEROES,
+            0,
+            &ranges(&[(0, u32::MAX, 0)]),
+            IO_ERROR,
+        ),
+    ] {
+        let driver = &mut drivers[driver];
+        driver.send(0, kind, position, data);
+        assert_eq!(driver.result(), (status, 1), "{kind} {position}");
+    }
+    let [mut writable, ..] = drivers;
+    writable.receive(0, READ, SECTORS - 1, 1024);
+    assert_eq!(writable.result(), (IO_ERROR, 0));
+    assert_eq!(writable.content(0, 1024), [0x55; 1024]);
+    // The header is too short, but the place for the status is known.
+    writable.write_header(0, READ, 0);
+    let (header, status) = (Driver::header(0), Driver::status_at(0));
+    writable.offer(0, &[(header, 15, false), (status, 1, true)]);
+    writable.device.notify(0);
+    assert_eq!(writable.result(), (IO_ERROR, 1));
+    assert_eq!(host.calls(), []);
+
+    // Without that place, the device stops.
+    writable.offer(0, &[(header, 16, false)]);
+    writable.device.notify(0);
+    let status = || writable.device.status();
+    wait_until("the failure", || status() & NEEDS_RESET != 0);
+    writable.device.reset();
+    let mut driver = Driver::new(writable.device, 0);
+    driver.receive(0, READ, 0, 512);
+    assert_eq!(driver.result(), (OK, 513));
+}
+
+/// How the guest divides a request does not matter, and neither does where its memory is.
+#[test]
+fn any_layout_of_a_request_works() {
+    let alignment = Alignment {
+        memory: 4,
+        offset: 512,
+    };
+    for alignment in [DIRECT, alignment] {
+        let host = FakeHost::new(alignment);
+        let disk = host.disk(options());
+        let (machine, _) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), 0);
+        let memory = Arc::clone(&driver.queue.memory);
+        let expected = host.lock().content[..2048].to_vec();
+        let (header, data) = (Driver::header(0), Driver::data(0));
+        for (first, second) in [(0, 512), (2, 512), (4, 1024), (1, 700), (0, 1)] {
+            // The header and the first data share a descriptor. The status follows the data.
+            let start = data + first;
+            memory.guest_write(data, &[0x55; 0x3000]);
+            driver.write_header(0, READ, 0);
+            driver.offer(
+                0,
+                &[
+                    (header, 16, false),
+                    (start, second, true),
+                    (data + 0x2000, 2048 - second + 1, true),
+                ],
+            );
+            driver.device.notify(0);
+            assert_eq!(driver.queue.wait_for_used(), (0, 2049));
+            let mut read = vec![0; 2049];
+            memory.read(start, &mut read[..second as usize]).unwrap();
+            let rest = &mut read[second as usize..];
+            memory.read(data + 0x2000, rest).unwrap();
+            assert_eq!(read[..2048], expected);
+            assert_eq!(read[2048], OK);
+
+            let new: Vec<_> = (0..1024).map(|i| (i * 7 + first) as u8).collect();
+            driver.write_header(0, WRITE, 8);
+            let mut both = vec![0; 16];
+            memory.read(header, &mut both).unwrap();
+            both.extend(&new[..second.min(1023) as usize]);
+            memory.guest_write(start, &both);
+            memory.guest_write(data + 0x2001, &new[second.min(1023) as usize..]);
+            driver.offer(
+                0,
+                &[
+                    (start, 5, false),
+                    (start + 5, both.len() as u64 - 5, false),
+                    (data + 0x2001, 1024 - second.min(1023), false),
+                    (Driver::status_at(0), 1, true),
+                ],
+            );
+            driver.device.notify(0);
+            assert_eq!(driver.result(), (OK, 1));
+            assert_eq!(host.lock().content[4096..5120], new);
+        }
+    }
+}
+
+/// More than a buffer of the VMM, from memory that is not aligned.
+#[test]
+fn long_requests_are_complete() {
+    for short in [false, true] {
+        let host = FakeHost::new(DIRECT);
+        {
+            let mut medium = host.lock();
+            medium.content = (0..4 << 20).map(|i| (i / 512 + i) as u8).collect();
+            medium.durable = medium.content.clone();
+            if short {
+                medium.longest = 100_000;
+            }
+        }
+        let file = File::open("/dev/null").unwrap().into();
+        let storage = Arc::clone(&host) as _;
+        let disk = Disk::with_storage(file, storage, 4 << 20, DIRECT, options()).unwrap();
+        let (machine, _) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), 0);
+        const LEN: u64 = 1_400_832;
+        for offset in [0, 1] {
+            let start = Driver::data(8) + offset;
+            driver.write_header(0, READ, 0);
+            let parts = [
+                (Driver::header(0), 16),
+                (start, LEN),
+                (Driver::status_at(0), 1),
+            ];
+            let [header, data, status] = parts;
+            driver.offer(
+                0,
+                &[
+                    (header.0, header.1, false),
+                    (data.0, data.1, true),
+                    (status.0, status.1, true),
+                ],
+            );
+            driver.device.notify(0);
+            assert_eq!(driver.result(), (OK, LEN as u32 + 1));
+            let mut read = vec![0; LEN as usize];
+            driver.queue.memory.read(start, &mut read).unwrap();
+            assert!(read == host.lock().content[..LEN as usize]);
+            driver.write_header(0, WRITE, 2048);
+            driver.offer(
+                0,
+                &[
+                    (header.0, header.1, false),
+                    (data.0, data.1, false),
+                    (status.0, status.1, true),
+                ],
+            );
+            driver.device.notify(0);
+            assert_eq!(driver.result(), (OK, 1));
+            assert!(read == host.lock().content[1 << 20..][..LEN as usize]);
+            host.lock().content[1 << 20..].fill(0);
+        }
+    }
+}
+
+/// The host does less than it was asked for (S-J4).
+#[test]
+fn short_transfers_continue_until_there_is_no_progress() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let (machine, _) = machine(&[&disk]);
+    let mut driver = Driver::new(machine.first(), 0);
+    host.lock().longest = 1000;
+    driver.receive(0, READ, 0, 2048);
+    assert_eq!(driver.result(), (OK, 2049));
+    assert_eq!(driver.content(0, 2048), host.lock().content[..2048]);
+    let calls = (0..4).map(|i| Call::Read(i * 512, 2048 - i * 512));
+    assert_eq!(host.calls(), calls.collect::<Vec<_>>());
+    driver.send(0, WRITE, 0, &[9; 2048]);
+    assert_eq!(driver.result(), (OK, 1));
+    assert_eq!(host.lock().content[..2048], [9; 2048]);
+    host.lock().longest = 511;
+    driver.receive(0, READ, 0, 512);
+    assert_eq!(driver.result(), (IO_ERROR, 0));
+    driver.send(0, WRITE, 0, &[1; 512]);
+    assert_eq!(driver.result(), (IO_ERROR, 1));
+    // The file has become shorter. The guest gets what there is.
+    {
+        let mut medium = host.lock();
+        medium.longest = usize::MAX;
+        medium.content.truncate(1100);
+    }
+    driver.receive(0, READ, 0, 2048);
+    assert_eq!(driver.result(), (IO_ERROR, 1024));
+    assert!(matches!(
+        machine.next_event(),
+        Event::DiskError { slot: SLOT, .. }
+    ));
+}
+
+/// The threads use their buffers again. If the host returns less than it should, the rest of
+/// the buffer must not reach the guest, because it is from another request.
+#[test]
+fn a_short_read_returns_nothing_of_other_requests() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let (machine, _) = machine(&[&disk]);
+    let _unblock = unblock_at_the_end(&host);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    // The addresses are not aligned, so the threads need their buffers.
+    let send = |driver: &mut Driver, n: u16, kind: u32| {
+        driver.write_header(n, kind, 0);
+        driver.offer(
+            n,
+            &[
+                (Driver::header(n), 16, false),
+                (Driver::data(n) + 1, 512, kind == READ),
+                (Driver::status_at(n), 1, true),
+            ],
+        );
+        driver.device.notify(0);
+    };
+    let count = THREADS as u16;
+    // Every thread has one of these at the same time.
+    host.block();
+    for n in 0..count {
+        let secret = [0x55; 512];
+        let memory = &driver.queue.memory;
+        memory.write(Driver::data(n) + 1, &secret).unwrap();
+        send(&mut driver, n, WRITE);
+    }
+    wait_until("all threads", || host.lock().blocked == THREADS);
+    host.unblock();
+    for _ in 0..count {
+        assert_eq!(driver.wait().1, OK);
+    }
+    {
+        let mut medium = host.lock();
+        medium.content.fill(0x11);
+        medium.longest = 100;
+    }
+    let memory = &driver.queue.memory;
+    memory.write(Driver::data(0) + 1, &[0x22; 512]).unwrap();
+    send(&mut driver, 0, READ);
+    assert_eq!(driver.result().0, IO_ERROR);
+    let mut data = [0; 512];
+    let memory = &driver.queue.memory;
+    memory.read(Driver::data(0) + 1, &mut data).unwrap();
+    assert_eq!(data[..100], [0x11; 100]);
+    assert_eq!(data[100..], [0x22; 412]);
+}
+
+/// If the guest does not know flushes, each change is durable before its end (S-J3).
+#[test]
+fn changes_are_durable_at_once_without_flushes() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let (machine, _) = machine(&[&disk]);
+    for features in [0, FLUSH_FEATURE, 0] {
+        let durable = features == 0;
+        let mut driver = Driver::new(machine.first(), features);
+        driver.send(0, WRITE, 0, &[1; 512]);
+        assert_eq!(driver.result(), (OK, 1));
+        driver.send(0, WRITE_ZEROES, 0, &ranges(&[(1, 1, 0)]));
+        assert_eq!(driver.result(), (OK, 1));
+        host.lock().can_zero = false;
+        driver.send(0, WRITE_ZEROES, 0, &ranges(&[(2, 200, 1)]));
+        assert_eq!(driver.result(), (OK, 1));
+        let mut medium = host.lock();
+        medium.can_zero = true;
+        assert_eq!(medium.content[512..][..201 * 512], [0; 201 * 512]);
+        assert_eq!(medium.durable == medium.content, durable);
+        let mut expected = vec![
+            Call::Write(0, 512, durable),
+            Call::Zero(512, 512, false),
+            Call::Zero(1024, 200 * 512, true),
+            Call::Write(1024, 200 * 512, false),
+        ];
+        if durable {
+            expected.insert(2, Call::Flush);
+            expected.push(Call::Flush);
+        }
+        assert_eq!(std::mem::take(&mut medium.calls), expected);
+        medium.content.fill(0xee);
+        drop(medium);
+        driver.device.reset();
+    }
+}
+
+/// A host that cannot zero must not be mistaken for success, and the guest learns that it
+/// cannot discard.
+#[test]
+fn unsupported_operations_are_no_success() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions {
+        discard: true,
+        ..options()
+    });
+    let (machine, _) = machine(&[&disk]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    host.lock().can_zero = false;
+    driver.send(0, DISCARD, 0, &ranges(&[(0, 8, 0)]));
+    assert_eq!(driver.result(), (UNSUPPORTED, 1));
+    driver.send(0, WRITE_ZEROES, 0, &ranges(&[(0, 8, 0)]));
+    assert_eq!(driver.result(), (OK, 1));
+    assert_eq!(host.lock().content[..4096], [0; 4096]);
+}
+
+impl Machine {
+    #[track_caller]
+    fn next_event(&self) -> Event {
+        self.events.lock().unwrap().recv_timeout(TIMEOUT).unwrap()
+    }
+}
+
+/// A failed flush means that earlier writes can be lost. It is never repeated, and never
+/// waits (S-J3).
+#[test]
+fn a_failed_flush_reaches_the_guest() {
+    for error in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EINTR] {
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(DiskOptions::default());
+        let (machine, _) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        host.lock().errors.push_back(Some(error));
+        driver.send(0, FLUSH, 0, &[]);
+        assert_eq!(driver.result(), (IO_ERROR, 1));
+        assert_eq!(host.calls(), [Call::Flush]);
+        assert!(!disk.is_waiting());
+        let event = machine.next_event();
+        let expected = io::Error::from_raw_os_error(error);
+        assert_eq!(
+            event,
+            Event::DiskError {
+                slot: SLOT,
+                error: format!("cannot flush the disk: {expected}"),
+            }
+        );
+        // The guest can ask again.
+        driver.send(0, FLUSH, 0, &[]);
+        assert_eq!(driver.result(), (OK, 1));
+    }
+}
+
+#[test]
+fn failed_writes_wait_for_the_operator() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions::default());
+    let (machine, _) = machine(&[&disk]);
+    for features in [0, FLUSH_FEATURE] {
+        host.calls();
+        let mut driver = Driver::new(machine.first(), features);
+        assert!(!disk.retry(), "nothing waits");
+        // The first part of the write succeeds.
+        {
+            let mut medium = host.lock();
+            medium.longest = 512;
+            medium.errors.extend([None, Some(libc::EIO)]);
+        }
+        driver.send(0, WRITE, 0, &[3; 1024]);
+        wait_until("the failure", || disk.is_waiting());
+        // Nothing else begins, whatever the guest does.
+        host.lock().longest = usize::MAX;
+        driver.send(1, FLUSH, 0, &[]);
+        driver.receive(2, READ, 0, 512);
+        std::thread::sleep(WATCH);
+        assert_eq!(host.calls().len(), 2);
+        assert_eq!(driver.queue.used_index(), 0);
+        // The reason is still there.
+        host.lock().full = true;
+        assert!(disk.retry());
+        wait_until("the second failure", || {
+            disk.is_waiting()
+                && host
+                    .lock()
+                    .calls
+                    .contains(&Call::Write(0, 1024, features == 0))
+        });
+        // The others may have ended.
+        assert_eq!(driver.status(0), 0xaa);
+        host.lock().full = false;
+        assert!(disk.retry());
+        // All of it is written again, and the guest sees one end for each request.
+        let mut ends: Vec<_> = (0..3).map(|_| driver.wait()).collect();
+        ends.sort_unstable();
+        assert_eq!(ends, [(0, OK, 1), (1, OK, 1), (2, OK, 513)]);
+        assert_eq!(host.lock().content[..1024], [3; 1024]);
+        let write = Call::Write(0, 1024, features == 0);
+        assert_eq!(host.calls().iter().filter(|&&c| c == write).count(), 2);
+        assert!(!disk.is_waiting());
+
+        // The same for zeros, also if only the flush for them fails.
+        if features == 0 {
+            host.lock().errors.extend([None, Some(libc::EIO)]);
+        } else {
+            host.lock().errors.push_back(Some(libc::ENOSPC));
+        }
+        driver.send(0, WRITE_ZEROES, 0, &ranges(&[(0, 2, 0)]));
+        wait_until("the failure", || disk.is_waiting());
+        assert_eq!(driver.queue.used_index(), 3);
+        assert!(disk.retry());
+        assert_eq!(driver.result(), (OK, 1));
+        assert_eq!(host.lock().content[..1024], [0; 1024]);
+        driver.device.reset();
+    }
+    let Event::DiskWaits {
+        slot: SLOT, error, ..
+    } = machine.next_event()
+    else {
+        panic!("no event");
+    };
+    assert!(error.starts_with("cannot write to the disk: "), "{error}");
+}
+
+/// The operator can remove each of these causes, and learns which one it is.
+#[test]
+fn the_cause_of_a_wait_is_reported() {
+    for (code, expected) in [
+        (libc::ENOSPC, WaitCause::NoSpace),
+        (libc::EDQUOT, WaitCause::QuotaExceeded),
+        (libc::EIO, WaitCause::IoError),
+    ] {
+        for kind in [WRITE, WRITE_ZEROES] {
+            let host = FakeHost::new(DIRECT);
+            let disk = host.disk(DiskOptions::default());
+            let (machine, _) = machine(&[&disk]);
+            let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+            host.lock().errors.push_back(Some(code));
+            let data = ranges(&[(0, 1, 0); 32]);
+            let len = if kind == WRITE { 512 } else { 16 };
+            driver.send(0, kind, 0, &data[..len]);
+            let error = io::Error::from_raw_os_error(code);
+            assert_eq!(
+                machine.next_event(),
+                Event::DiskWaits {
+                    slot: SLOT,
+                    cause: expected,
+                    error: format!("cannot write to the disk: {error}"),
+                }
+            );
+            assert_eq!(driver.queue.used_index(), 0);
+            assert!(disk.retry());
+            assert_eq!(driver.result(), (OK, 1));
+        }
+    }
+}
+
+/// Everything else is an error for the guest.
+#[test]
+fn other_errors_reach_the_guest() {
+    let host = FakeHost::new(DIRECT);
+    for (write_errors, error, kind) in [
+        (WriteErrors::Report, libc::ENOSPC, WRITE),
+        (WriteErrors::Report, libc::EDQUOT, WRITE),
+        (WriteErrors::Report, libc::EIO, WRITE),
+        (WriteErrors::Report, libc::EIO, WRITE_ZEROES),
+        (WriteErrors::Wait, libc::EINVAL, WRITE),
+        (WriteErrors::Wait, libc::EIO, READ),
+        (WriteErrors::Wait, libc::EDQUOT, DISCARD),
+        (WriteErrors::Wait, libc::EIO, DISCARD),
+    ] {
+        let disk = host.disk(DiskOptions {
+            write_errors,
+            discard: true,
+            ..DiskOptions::default()
+        });
+        let (machine, _) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        host.lock().errors.push_back(Some(error));
+        if kind == READ {
+            driver.receive(0, kind, 0, 512);
+            assert_eq!(driver.result(), (IO_ERROR, 0));
+        } else {
+            let data = ranges(&[(0, 1, 0); 32]);
+            let len = if kind == WRITE { 512 } else { 16 };
+            driver.send(0, kind, 0, &data[..len]);
+            assert_eq!(driver.result(), (IO_ERROR, 1));
+        }
+        assert!(!disk.is_waiting());
+        assert!(matches!(machine.next_event(), Event::DiskError { .. }));
+        driver.receive(0, READ, 0, 512);
+        assert_eq!(driver.result(), (OK, 513));
+    }
+}
+
+/// Requests of the old queue never reach the disk after the reset (S-Q4).
+#[test]
+fn a_reset_waits_for_all_threads() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let (machine, _) = machine(&[&disk]);
+    let _unblock = unblock_at_the_end(&host);
+    let device = machine.first();
+    let mut driver = Driver::new(device, FLUSH_FEATURE);
+    host.block();
+    for n in 0..THREADS as u16 * 2 {
+        driver.send(n, WRITE, n.into(), &[1; 512]);
+    }
+    wait_until("all threads", || host.lock().blocked == THREADS);
+    std::thread::scope(|scope| {
+        let reset = scope.spawn(|| machine.first().reset());
+        device.wait_for_reset_during_io();
+        assert!(!reset.is_finished(), "did not wait");
+        assert_eq!(host.calls(), []);
+        host.unblock();
+        reset.join().unwrap();
+    });
+    // Those that had begun, and no others.
+    assert_eq!(host.calls().len(), THREADS);
+    let mut driver = Driver::new(device, FLUSH_FEATURE);
+    driver.send(0, WRITE, 0, &[2; 512]);
+    assert_eq!(driver.result(), (OK, 1));
+    device.reset();
+    let medium = host.lock();
+    assert_eq!(medium.calls, [Call::Write(0, 512, false)]);
+    let begun = 512..THREADS * 512;
+    assert_eq!(medium.content[begun.clone()], vec![1; begun.len()]);
+    let later = &medium.content[begun.end..];
+    assert_eq!(*later, medium.durable[begun.end..]);
+}
+
+/// Any number of requests end, although only a few can be in progress.
+#[test]
+fn more_requests_than_threads_all_end() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let (machine, mut devices) = machine(&[&disk]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    for turn in 0..20_u8 {
+        for n in 0..Driver::COUNT {
+            driver.send(n, WRITE, n.into(), &[turn.wrapping_add(n as u8); 512]);
+        }
+        // The device stops in the middle, and nothing is lost.
+        drop(devices.stop(TIMEOUT).unwrap());
+        let mut ends: Vec<_> = (0..Driver::COUNT).map(|_| driver.wait()).collect();
+        ends.sort_unstable();
+        let expected = (0..Driver::COUNT).map(|n| (n, OK, 1));
+        assert_eq!(ends, expected.collect::<Vec<_>>());
+        for n in 0..Driver::COUNT {
+            let content = &host.lock().content[usize::from(n) * 512..][..512];
+            assert_eq!(content, [turn.wrapping_add(n as u8); 512]);
+        }
+    }
+    assert_eq!(host.calls().len(), 20 * usize::from(Driver::COUNT));
+}
+
+/// A reset forgets the failed requests, and the disk works again.
+#[test]
+fn a_reset_ends_the_wait_for_the_operator() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions::default());
+    let (machine, mut devices) = machine(&[&disk]);
+    let device = machine.first();
+    let mut driver = Driver::new(device, FLUSH_FEATURE);
+    host.lock().full = true;
+    driver.send(0, WRITE, 0, &[1; 512]);
+    wait_until("the failure", || disk.is_waiting());
+    // A stop does not end it, and does not wait for it.
+    drop(devices.stop(TIMEOUT).unwrap());
+    assert!(disk.is_waiting());
+    device.reset();
+    assert!(!disk.is_waiting());
+    host.lock().full = false;
+    let writes = host.calls().len();
+    assert_eq!(writes, 1);
+    let mut driver = Driver::new(device, FLUSH_FEATURE);
+    driver.receive(0, READ, 0, 512);
+    assert_eq!(driver.result(), (OK, 513));
+    assert_eq!(host.calls(), [Call::Read(0, 512)]);
+}
+
+/// The end of the VM does not wait for the host. The file, and with it the lock on it, stays
+/// until the I/O has ended (S-J6, D-37).
+#[test]
+fn the_file_stays_locked_until_the_io_ends() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let path = std::env::current_exe().unwrap();
+    let directory = path.parent().unwrap();
+    let path = directory.join(format!("lock-test-{}", std::process::id()));
+    let open = || {
+        let mut options = File::options();
+        options.read(true).write(true).create(true).truncate(false);
+        options.open(&path).unwrap()
+    };
+    let try_lock = |file: &File| {
+        // SAFETY: all bytes of this structure can be zero.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        // SAFETY: the kernel only reads the structure.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) == 0 }
+    };
+    let (file, other) = (open(), open());
+    std::fs::remove_file(&path).unwrap();
+    assert!(try_lock(&file));
+    let disk = host.disk_with_file(file.into(), options());
+    let (machine, _) = machine(&[&disk]);
+    let mut driver = Driver::new(machine.first(), 0);
+    host.block();
+    for n in 0..THREADS as u16 + 1 {
+        driver.send(n, WRITE, 0, &[1; 512]);
+    }
+    wait_until("the I/O", || host.lock().blocked == THREADS);
+    drop(driver);
+    let (_, memory) = machine.end();
+    drop(disk);
+    assert!(!try_lock(&other), "the lock was lost");
+    assert!(Arc::strong_count(&memory) > 1);
+    host.unblock();
+    wait_until("the end of the I/O", || try_lock(&other));
+    wait_until("the RAM", || Arc::strong_count(&memory) == 1);
+    assert_eq!(host.calls().len(), THREADS);
+}
+
+#[test]
+fn the_disk_can_grow() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let (machine, mut devices) = machine(&[&disk]);
+    let device = machine.first();
+    let mut driver = Driver::new(device, 0);
+    device.messages();
+    let capacity = || device.read32(pci::CONFIG);
+    driver.receive(0, READ, SECTORS, 512);
+    assert_eq!(driver.result(), (IO_ERROR, 0));
+    wait_until("an interrupt", || device.messages() == [0x41]);
+
+    host.lock().content.resize((SECTORS as usize + 8) * 512, 7);
+    let size = (SECTORS + 8) * 512;
+    assert_eq!(disk.set_size(size).unwrap(), size);
+    assert_eq!((disk.size(), capacity()), (size, SECTORS as u32 + 8));
+    assert_eq!(device.messages(), [0x40]);
+    driver.receive(0, READ, SECTORS, 512);
+    assert_eq!(driver.result(), (OK, 513));
+    wait_until("an interrupt", || device.messages() == [0x41]);
+    // The same size is no change, and nothing else is possible.
+    assert_eq!(disk.set_size(size).unwrap(), size);
+    for wrong in [0, size - 512, size + 1] {
+        let error = disk.set_size(wrong).unwrap_err();
+        assert_eq!(
+            matches!(error, DiskError::Shrunk { .. }),
+            wrong == size - 512
+        );
+    }
+    assert_eq!((disk.size(), device.messages()), (size, vec![]));
+
+    // While the VM is stopped, the guest does not learn it.
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    disk.set_size(size + 512).unwrap();
+    assert_eq!(
+        (capacity(), device.messages()),
+        (SECTORS as u32 + 8, vec![])
+    );
+    drop(stopped);
+    assert_eq!(
+        (capacity(), device.messages()),
+        (SECTORS as u32 + 9, vec![0x40])
+    );
+    // The next VM has the new size from the beginning.
+    drop(driver);
+    machine.end();
+    let (machine, _) = self::machine(&[&disk]);
+    machine.first().enable_pci();
+    let capacity = machine.first().read32(pci::CONFIG);
+    assert_eq!(capacity, SECTORS as u32 + 9);
+}
+
+/// The host loses its power while the guest writes. What was flushed is still there, and what
+/// was written later is either old or new.
+#[test]
+fn flushed_data_survives_a_power_failure() {
+    const BLOCKS: u64 = 16;
+    let mut random = Random(0x5eed_cafe);
+    for turn in 0..40 {
+        let features = if turn % 4 == 0 { 0 } else { FLUSH_FEATURE };
+        let host = FakeHost::new(DIRECT);
+        {
+            let mut medium = host.lock();
+            medium.content.fill(0);
+            medium.durable.fill(0);
+        }
+        let disk = host.disk(options());
+        let (machine, _) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), features);
+        // The first value that must be there after a failure, and the last one that can be.
+        let mut safe = [0_u8; BLOCKS as usize];
+        let mut newest = safe;
+        for value in 1..=8 {
+            let block = random.within(0..BLOCKS);
+            driver.send(0, WRITE, block, &[value; 512]);
+            assert_eq!(driver.result(), (OK, 1));
+            newest[block as usize] = value;
+            if features == 0 {
+                safe = newest;
+            } else if random.one_in(3) {
+                driver.send(0, FLUSH, 0, &[]);
+                assert_eq!(driver.result(), (OK, 1));
+                safe = newest;
+            }
+            let durable = host.lock().durable.clone();
+            for (block, (&safe, &newest)) in safe.iter().zip(&newest).enumerate() {
+                let found = durable[block * 512];
+                assert!((safe..=newest).contains(&found), "{found}: {safe} {newest}");
+            }
+        }
+    }
+}

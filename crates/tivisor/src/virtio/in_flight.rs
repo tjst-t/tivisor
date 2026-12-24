@@ -78,10 +78,6 @@ impl IoTracker {
 
     /// Call this before the kernel gets the request, in [`super::Backend::process`] or
     /// [`super::Backend::stop`]. `file` is what the I/O uses, such as the disk.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the first device with slow I/O")
-    )]
     pub(crate) fn begin(&self, request: Request, file: &Arc<OwnedFd>) -> IoInFlight {
         let mut state = self.lock();
         let id = state.next_id;
@@ -168,10 +164,6 @@ impl IoInFlight {
     /// the thread that learns the result: data from a buffer of the VMM, and a status byte.
     /// Until [`Self::finish`] or [`Self::put_back`], the I/O counts as in flight, so nobody uses
     /// the RAM for something else.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the first device with slow I/O")
-    )]
     pub(crate) fn parts(&mut self) -> (&mut Request, &OwnedFd) {
         let parts = self.parts.as_mut().expect("only the end takes them");
         (&mut parts.request, &parts.file)
@@ -183,10 +175,6 @@ impl IoInFlight {
     ///
     /// The arguments are the same as for [`Request::finish`]. In particular, `used_len` covers
     /// only what was really written, also if the kernel read less than was asked for.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the first device with slow I/O")
-    )]
     pub(crate) fn finish(self, written: Written<'_>, used_len: u32) {
         self.end(|request| EndedIo::Finished(request.finish(written, used_len)));
     }
@@ -202,10 +190,6 @@ impl IoInFlight {
     /// operator lets the device continue.** It has to know that before this is called, because
     /// the device thread can process the queue at once. The new attempt repeats the whole
     /// request, also if a part of it was done before.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the first device with slow I/O")
-    )]
     pub(crate) fn put_back(self, written: Written<'_>) {
         self.end(|request| EndedIo::PutBack(request.give_up(written)));
     }

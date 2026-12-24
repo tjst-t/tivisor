@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use tivisor::host::{Host, HostError};
 
+mod disk_file;
 mod output;
 mod panics;
 mod run;
@@ -35,12 +36,17 @@ Arguments of run:
                       pages, which works unless the settings forbid it. Every start and
                       restart takes longer then.
   --initramfs FILE    Initramfs (optional)
+  --disk FILE         Raw disk: a file or a block device. The first one is /dev/vda. This
+                      can be repeated.
+  --read-only-disk FILE
+                      The same, but the guest cannot write to it
   --cmdline TEXT      Command line of the kernel (optional). The guest only shows
                       messages if this contains console=ttyS0.
 
 The serial port of the guest goes to the standard output. Messages of TiVisor go to
 the standard error, and each line begins with the name of the program. SIGINT and
-SIGTERM end the VM at once, without asking the guest.
+SIGTERM end the VM at once, without asking the guest. What it has not written to its
+disks yet is lost.
 
 Exit codes of run:
   0      The guest turned the power off

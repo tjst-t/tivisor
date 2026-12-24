@@ -1,0 +1,90 @@
+//! Opens and locks the files of disks for `tivisor run`.
+//!
+//! That this process opens them itself is only for the time until there is a management API.
+//! The VMM will then receive open descriptors, with the lock on them.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use tivisor::virtio::{Disk, DiskError, DiskOptions, WriteErrors};
+
+/// A disk on the command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskArgument {
+    pub path: PathBuf,
+    pub read_only: bool,
+}
+
+impl DiskArgument {
+    /// Opens the disk. The error is a message for the user.
+    pub fn open(&self) -> Result<Disk, String> {
+        // The name can contain anything, so it is printed with quotes and without control
+        // characters.
+        let path = &self.path;
+        let failed = |e: &dyn std::fmt::Display| format!("cannot use the disk {path:?}: {e}");
+        let file = open(path, self.read_only).map_err(|e| match e.raw_os_error() {
+            Some(libc::EINVAL) => failed(&format!(
+                "{e}\nhint: the file system must support direct I/O (O_DIRECT)"
+            )),
+            Some(libc::EBUSY) => failed(&format!("{e}\nhint: the host uses this block device")),
+            _ => failed(&e),
+        })?;
+        lock(&file, self.read_only).map_err(|e| match e.raw_os_error() {
+            Some(libc::EAGAIN | libc::EACCES) => failed(&if self.read_only {
+                "somebody else can write to it, probably another VM"
+            } else {
+                "somebody else uses it, probably another VM"
+            }),
+            _ => failed(&format!("cannot lock it: {e}")),
+        })?;
+        let options = DiskOptions {
+            read_only: self.read_only,
+            // Nobody could let the VM continue.
+            write_errors: WriteErrors::Report,
+            ..DiskOptions::default()
+        };
+        Disk::new(file.into(), options).map_err(|e| match e {
+            DiskError::Alignment { .. } => failed(&format!(
+                "{e}\nhint: this command always uses blocks of 512 bytes, so the file has to be \
+                 on a file system or device that allows them"
+            )),
+            _ => failed(&e),
+        })
+    }
+}
+
+fn open(path: &Path, read_only: bool) -> io::Result<File> {
+    let kind = path.metadata()?.file_type();
+    let mut flags = libc::O_DIRECT;
+    if kind.is_block_device() {
+        // The lock below is not known to file systems that are mounted. This is.
+        flags |= libc::O_EXCL;
+    } else if !kind.is_file() {
+        // Opening some others has an effect, or waits.
+        return Err(io::Error::other(DiskError::NotADisk));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(!read_only).custom_flags(flags);
+    options.open(path)
+}
+
+/// Locks the file for as long as it is open, also by I/O that is still in flight. Only
+/// programs that ask for such a lock too notice it (S-J6).
+fn lock(file: &File, read_only: bool) -> io::Result<()> {
+    // SAFETY: all bytes of this structure can be zero. It then covers the whole file.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = if read_only {
+        libc::F_RDLCK
+    } else {
+        libc::F_WRLCK
+    } as libc::c_short;
+    // SAFETY: the kernel only reads the structure.
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
