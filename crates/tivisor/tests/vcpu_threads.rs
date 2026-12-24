@@ -2,8 +2,9 @@
 //!
 //! These tests fail, rather than being skipped, when `/dev/kvm` is unavailable.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 use std::{array, io, thread};
 
@@ -23,9 +24,71 @@ use tivisor::vm::{Vm, VmBuilder, VmError};
 mod common;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// `VcpuThreads` repeats a request after this time. One request has to be enough, so
-/// a pause that takes longer means that a request was lost.
-const REPEAT: Duration = Duration::from_secs(1);
+
+/// The threads that receive only one signal for each pause, and whether that was sent.
+///
+/// `VcpuThreads` repeats a request after a second. One request has to be enough, but the
+/// repetition would hide a mistake. The time of a pause does not show it either, because it
+/// depends on the load of the host. Without the repetition, a lost request makes the pause
+/// fail.
+static ONE_SIGNAL: Mutex<BTreeMap<libc::pthread_t, bool>> = Mutex::new(BTreeMap::new());
+
+fn one_signal() -> MutexGuard<'static, BTreeMap<libc::pthread_t, bool>> {
+    ONE_SIGNAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Replaces the function of the C library in this program.
+///
+/// # Safety
+///
+/// As for that function.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_kill(thread: libc::pthread_t, signal: libc::c_int) -> libc::c_int {
+    if let Some(sent) = one_signal().get_mut(&thread)
+        && std::mem::replace(sent, true)
+    {
+        return 0;
+    }
+    type Function = unsafe extern "C" fn(libc::pthread_t, libc::c_int) -> libc::c_int;
+    static ORIGINAL: OnceLock<Function> = OnceLock::new();
+    let original = ORIGINAL.get_or_init(|| {
+        // SAFETY: the name is a valid string.
+        let function = unsafe { libc::dlsym(libc::RTLD_NEXT, c"pthread_kill".as_ptr()) };
+        assert!(!function.is_null());
+        // SAFETY: this is the type of the function.
+        unsafe { std::mem::transmute::<*mut libc::c_void, Function>(function) }
+    });
+    // SAFETY: the caller keeps the conditions.
+    unsafe { original(thread, signal) }
+}
+
+/// Pauses in which each request is sent only once.
+struct SinglePauses(Vec<libc::pthread_t>);
+
+impl SinglePauses {
+    fn new(threads: &mut VcpuThreads) -> Self {
+        let paused = threads.pause(TIMEOUT).unwrap();
+        // SAFETY: this call has no preconditions.
+        let ids = paused.on_each(|_| unsafe { libc::pthread_self() }).unwrap();
+        threads.resume(TIMEOUT).unwrap();
+        one_signal().extend(ids.iter().map(|&id| (id, false)));
+        Self(ids)
+    }
+
+    fn pause<'a>(&self, threads: &'a mut VcpuThreads) -> Paused<'a> {
+        one_signal().extend(self.0.iter().map(|&id| (id, false)));
+        threads
+            .pause(TIMEOUT)
+            .unwrap_or_else(|e| panic!("a request was lost: {e}"))
+    }
+}
+
+impl Drop for SinglePauses {
+    fn drop(&mut self) {
+        // Another thread can get the same ID later.
+        one_signal().retain(|id, _| !self.0.contains(id));
+    }
+}
 
 const CODE: u64 = 0x1000;
 /// One counter of 32 bits for each vCPU, which grows as long as the vCPU runs.
@@ -525,6 +588,7 @@ fn a_pause_is_complete_whatever_the_vcpus_are_doing() {
     let counts = |i: usize| !matches!(ROLES[i], Role::Halt | Role::Absent);
     let mut guest = Guest::started(&ROLES, 0, no_event());
     guest.wait_for_progress(counts);
+    let pauses = SinglePauses::new(&mut guest.threads);
     let mut random = Random(0x1234_5678_9abc_def1);
     let mut longest = Duration::ZERO;
     let mut total = Duration::ZERO;
@@ -534,7 +598,7 @@ fn a_pause_is_complete_whatever_the_vcpus_are_doing() {
         // Often no time at all, so that a pause also meets vCPUs that are about to run.
         spin(Duration::from_micros(random.below(200).saturating_sub(100)));
         let start = Instant::now();
-        let paused = guest.threads.pause(TIMEOUT).unwrap();
+        let paused = pauses.pause(&mut guest.threads);
         let time = start.elapsed();
         (longest, total) = (longest.max(time), total + time);
 
@@ -581,7 +645,7 @@ fn a_pause_is_complete_whatever_the_vcpus_are_doing() {
         guest.counters()
     );
     assert!(waiting_for_sipi > 0);
-    assert!(longest < REPEAT, "a request was lost");
+    drop(pauses);
     let (failures, end) = guest.end();
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(end, ControlEnd::Unused);
@@ -592,15 +656,16 @@ fn a_pause_is_complete_whatever_the_vcpus_are_doing() {
 fn no_request_is_lost_between_two_runs() {
     const PAUSES: u32 = 100_000;
     let mut guest = Guest::started(&[Role::Halt, Role::Compute], 0, no_event());
+    let pauses = SinglePauses::new(&mut guest.threads);
     let mut longest = Duration::ZERO;
     for _ in 0..PAUSES {
         let start = Instant::now();
-        guest.threads.pause(TIMEOUT).unwrap();
+        pauses.pause(&mut guest.threads);
         longest = longest.max(start.elapsed());
         guest.threads.resume(TIMEOUT).unwrap();
     }
     println!("{PAUSES} pauses, the longest took {longest:?}");
-    assert!(longest < REPEAT, "a request was lost");
+    drop(pauses);
     guest.wait_for_progress(|i| i == 1);
     guest.end();
 }
@@ -611,11 +676,12 @@ fn the_largest_number_of_vcpus_can_pause() {
     let mut roles = [Role::Timer; 255];
     roles[1..32].fill(Role::Compute);
     let mut guest = Guest::started(&roles, 0, no_event());
+    let pauses = SinglePauses::new(&mut guest.threads);
     let mut longest = Duration::ZERO;
     let mut total = Duration::ZERO;
     for _ in 0..PAUSES {
         let start = Instant::now();
-        guest.threads.pause(TIMEOUT).unwrap();
+        pauses.pause(&mut guest.threads);
         longest = longest.max(start.elapsed());
         total += start.elapsed();
         let before = guest.counters();
@@ -628,21 +694,19 @@ fn the_largest_number_of_vcpus_can_pause() {
         "{PAUSES} pauses, the longest took {longest:?}, on average {:?}",
         total / PAUSES
     );
-    assert!(longest < REPEAT, "a request was lost");
+    drop(pauses);
     let (failures, _) = guest.end();
     assert!(failures.is_empty(), "{failures:?}");
 }
 
-/// The limit for slow operations can make a vCPU wait for minutes.
+/// The limit for slow operations can make a vCPU wait for much longer than `TIMEOUT`.
 #[test]
 fn a_pause_does_not_wait_for_the_limit_of_slow_operations() {
     let mut guest = Guest::started(&[Role::Compute, Role::MoveBar], 100_000, no_event());
     // From now on, each move waits until the next pause.
     wait_until("the first move begins", || guest.bar() != BAR);
     for _ in 0..20 {
-        let start = Instant::now();
         guest.threads.pause(TIMEOUT).unwrap();
-        assert!(start.elapsed() < REPEAT);
         let (before, bar) = (guest.counters()[1], guest.bar());
         guest.threads.resume(TIMEOUT).unwrap();
         wait_until("the next move begins", || guest.bar() != bar);

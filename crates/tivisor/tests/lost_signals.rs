@@ -13,7 +13,7 @@ use tivisor::address_map::AddressMap;
 use tivisor::bus::DeviceBus;
 use tivisor::control::{Control, ControlEnd, Event, ResetReason};
 use tivisor::host::Host;
-use tivisor::machine::End;
+use tivisor::machine::{End, MachineError};
 use tivisor::topology::Topology;
 use tivisor::vcpu::Vcpu;
 use tivisor::vcpu_threads::VcpuThreads;
@@ -233,6 +233,35 @@ fn a_machine_resets_and_ends_although_signals_failed() {
     guest.handle.end();
     assert_eq!(guest.join().1.unwrap(), End::Requested);
     assert!(failures.take() > 0);
+}
+
+/// The same for a machine, which can be started again.
+#[test]
+fn a_reset_without_enough_threads_can_be_tried_again() {
+    let _failures = Failures::begin();
+    let mut calls = 0;
+    let extra = Box::new(move |_: &_, _: &mut _, _: &mut _| {
+        calls += 1;
+        if calls == 2 {
+            // The next threads are those of the vCPUs.
+            THREADS_LEFT.set(2);
+        }
+        Ok(())
+    });
+    let mut guest = Remote::start(Remote::create(4, 0, extra));
+    guest.wait_for_start();
+    assert!(guest.handle.reset());
+    let (machine, result, parts) = guest.join();
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, MachineError::Vm(VmError::StartThread(_))),
+        "{error}"
+    );
+    // This is another thread, which has no limit.
+    let mut guest = Remote::start((machine, parts));
+    guest.wait_for_start();
+    guest.last_out8(0x605, 0x20);
+    assert_eq!(guest.join().1.unwrap(), End::PoweredOff);
 }
 
 /// The threads that exist end, although the host has no more.

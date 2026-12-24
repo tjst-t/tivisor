@@ -325,7 +325,7 @@ fn linux_reads_random_numbers() {
         }),
         on_event: Box::new(move |event| {
             // Whether 2 MiB pages are missing depends on the host.
-            if !matches!(event, Event::HugePagesMissing(_)) {
+            if !matches!(event, Event::Started(_) | Event::HugePagesMissing(_)) {
                 sender.send(event).unwrap();
             }
         }),

@@ -284,6 +284,15 @@ impl Remote {
         }
     }
 
+    /// Whether the guest starts within this time.
+    pub fn starts_within(&mut self, time: Duration) -> bool {
+        match self.answers.recv_timeout(time) {
+            Ok(Answer::Started(_)) => true,
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => false,
+        }
+    }
+
     fn send(&self, request: Request) {
         *self.link.request.lock().unwrap() = Some(request);
     }
@@ -347,13 +356,13 @@ impl Remote {
         self.send((Command::TripleFault, 0, 0));
     }
 
-    /// The next event. Whether 2 MiB pages are missing depends on the host, so that event
-    /// is only in `events`.
+    /// The next event, except for those that come with each start. Whether 2 MiB pages are
+    /// missing depends on the host, so that event is only in `events` too.
     pub fn event(&mut self) -> (Event, Instant) {
         loop {
-            let event = self.events.recv_timeout(TIMEOUT).expect("an event");
-            if !matches!(event.0, Event::HugePagesMissing(_)) {
-                return event;
+            match self.events.recv_timeout(TIMEOUT).expect("an event") {
+                (Event::Started(_) | Event::HugePagesMissing(_), _) => {}
+                other => return other,
             }
         }
     }

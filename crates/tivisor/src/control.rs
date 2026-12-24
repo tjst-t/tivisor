@@ -32,6 +32,9 @@ const EVENT_INTERVAL: Duration = Duration::from_secs(60);
 /// How long the I/O of a device may take until that is reported (D-37).
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the vCPUs may take to end (S-V6).
+pub(crate) const END_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How a request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -142,6 +145,9 @@ pub enum ControlEnd {
     BarNotRemoved,
     /// Every [`ControlHandle`] was dropped.
     Unused,
+    /// The vCPUs were asked to end 30 seconds ago, and at least one still has its
+    /// [`ControlHandle`], for example because a device blocks it.
+    NotEnded,
 }
 
 /// Why a VM was reset.
@@ -155,9 +161,22 @@ pub enum ResetReason {
     Operator,
 }
 
+/// A vCPU and its thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VcpuThread {
+    /// The ID of the vCPU.
+    pub vcpu: u32,
+    /// The ID of the thread, as `gettid` returns it.
+    pub thread: i32,
+}
+
 /// Something that the operator of the VM should know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// The threads of all vCPUs exist. The guest starts after the function that receives
+    /// this event has returned. Each reset creates new threads, so whoever pins them to CPUs
+    /// has to do that again (S-L3).
+    Started(Vec<VcpuThread>),
     /// The guest enabled a BAR that has not responded for a second, because its address
     /// is not possible or another BAR is there.
     BarHidden(BarId),
@@ -170,7 +189,8 @@ pub enum Event {
     },
     /// The guest reset the device in this slot, or turned off its bus master bit, 30 seconds
     /// ago, and I/O of the device is still not finished. The vCPU that did this waits until
-    /// it is finished or the VM ends (S-Q4, D-37).
+    /// it is finished or the VM ends (S-Q4, D-37). Or the VM ended 30 seconds ago, and the
+    /// next one cannot start because of this I/O.
     IoNotFinished {
         /// The slot.
         slot: u8,
@@ -284,6 +304,18 @@ impl Limits {
         }
     }
 
+    /// Reports I/O that keeps the next VM from starting.
+    pub(crate) fn report_unfinished_io(&mut self, slots: &[u8]) {
+        let now = Instant::now();
+        for &slot in slots {
+            let last = self.io_event.get(&slot);
+            if last.is_none_or(|&last| now >= last + EVENT_INTERVAL) {
+                self.io_event.insert(slot, now);
+                (self.on_event)(Event::IoNotFinished { slot });
+            }
+        }
+    }
+
     /// Counts a delay that ends now.
     pub(crate) fn count_delay(&self, since: Instant) {
         let mut delays = self.delays.lock().unwrap_or_else(PoisonError::into_inner);
@@ -316,6 +348,15 @@ struct Io {
     reported: bool,
 }
 
+/// The vCPUs were asked to end.
+struct Ending {
+    /// When to give up.
+    deadline: Instant,
+    /// When to ask them again.
+    next: Instant,
+    repeat: RepeatEnd,
+}
+
 /// Handles the requests, one at a time.
 pub struct Control {
     editor: BusEditor,
@@ -324,9 +365,8 @@ pub struct Control {
     wake: Weak<mpsc::Sender<Request>>,
     limits: Limits,
     delays_allowed: bool,
-    /// Set when the VM is ending, so that no request may wait. The time is that of the
-    /// next call.
-    ending: Option<(Instant, RepeatEnd)>,
+    /// Set when the VM is ending, so that no request may wait.
+    ending: Option<Ending>,
     /// At most one for each vCPU.
     waiting: Vec<Waiting>,
     io: Vec<Io>,
@@ -393,15 +433,23 @@ impl Control {
         self.run_and_keep_limits().0
     }
 
-    /// As `run`, and returns the limits for the next VM.
-    pub(crate) fn run_and_keep_limits(mut self) -> (ControlEnd, Limits) {
+    /// As `run`, and returns the limits for the next VM and the I/O that has to finish
+    /// before there can be one.
+    pub(crate) fn run_and_keep_limits(mut self) -> (ControlEnd, Limits, Vec<UnfinishedIo>) {
         let end = self.handle_requests();
-        (end, self.into_limits())
+        let io = std::mem::take(&mut self.io);
+        let io = io.into_iter().map(|io| io.unfinished).collect();
+        (end, self.into_limits(), io)
     }
 
-    /// Ends the use of the VM.
+    /// Ends the use of the VM, whose vCPUs have never run.
     pub(crate) fn into_limits(self) -> Limits {
         self.limits
+    }
+
+    /// Sends an event that is not about a request.
+    pub(crate) fn send_event(&mut self, event: Event) {
+        (self.limits.on_event)(event);
     }
 
     fn handle_requests(&mut self) -> ControlEnd {
@@ -431,7 +479,12 @@ impl Control {
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,
                 Ok(Request::AllowDelays(allowed)) => self.delays_allowed = allowed,
                 Ok(Request::End(repeat)) => {
-                    self.ending = Some((Instant::now() + REPEAT, repeat));
+                    let now = Instant::now();
+                    self.ending = Some(Ending {
+                        deadline: now + END_TIMEOUT,
+                        next: now + REPEAT,
+                        repeat,
+                    });
                 }
                 Ok(Request::Wake) => {}
                 Err(RecvTimeoutError::Timeout) => {}
@@ -442,17 +495,22 @@ impl Control {
             self.report_hidden(now);
             self.report_io(now);
             self.report_devices(now);
-            self.repeat_end(now);
+            if self.repeat_end(now) {
+                return ControlEnd::NotEnded;
+            }
         }
     }
 
-    fn repeat_end(&mut self, now: Instant) {
-        if let Some((time, repeat)) = &mut self.ending
-            && now >= *time
-        {
-            repeat();
-            *time = now + REPEAT;
+    /// Returns whether to give up.
+    fn repeat_end(&mut self, now: Instant) -> bool {
+        let Some(ending) = &mut self.ending else {
+            return false;
+        };
+        if now >= ending.next {
+            (ending.repeat)();
+            ending.next = now + REPEAT;
         }
+        now >= ending.deadline
     }
 
     /// Returns when the limit allows the answer, unless that is now.
@@ -509,7 +567,7 @@ impl Control {
         delays
             .chain(hidden.filter_map(|(bar, &since)| Some(self.hidden_event_time(bar, since?))))
             .chain(io.map(|io| self.io_event_time(io)))
-            .chain(self.ending.iter().map(|(time, _)| *time))
+            .chain(self.ending.iter().map(|e| e.next.min(e.deadline)))
             .min()
     }
 

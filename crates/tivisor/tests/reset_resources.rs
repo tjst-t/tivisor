@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 use tivisor::control::Event;
 use tivisor::host::Host;
 use tivisor::machine::{Config, End, Machine};
+use tivisor::pci::PciRoot;
 use tivisor::topology::Topology;
-use tivisor::vm::RamAllocation;
+use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::vm::{RamAllocation, Vm};
 
 #[macro_use]
 mod common;
@@ -92,11 +94,13 @@ fn load() -> String {
     std::fs::read_to_string("/proc/loadavg").unwrap()
 }
 
-/// Resets in all ways, with a RAM that is partly in use.
+/// Resets in all ways, with a RAM that is partly in use, and with a device that has a
+/// thread, which refers to the RAM and the VM.
 #[test]
 fn resets_do_not_use_more_and_more_resources() {
     const RESETS: usize = 200;
-    let extra = Box::new(|vm: &tivisor::vm::Vm, _: &mut _, _: &mut _| {
+    let extra = Box::new(|vm: &Vm, root: &mut PciRoot, _: &mut _| {
+        root.add(1, VirtioPci::rng(vm, &DeviceThread::new()?)?)?;
         vm.write_ram(0x100_0000 + 0x10_0000, &vec![1; 1 << 20])?;
         Ok(())
     });
@@ -141,8 +145,8 @@ fn linux_restarts_for_a_long_time() {
         clock_offset: 0,
         add_devices: nothing(),
         on_event: Box::new(move |event| {
-            // This depends on the host.
-            if !matches!(event, Event::HugePagesMissing(_)) {
+            // The second one depends on the host.
+            if !matches!(event, Event::Started(_) | Event::HugePagesMissing(_)) {
                 sender.send(event).unwrap();
             }
         }),

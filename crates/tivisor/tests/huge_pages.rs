@@ -74,7 +74,7 @@ fn every_reset_prepares_the_ram_again() {
             0 => guest.last_out8(0xcf9, 0x06),
             1 => assert!(guest.handle.reset()),
             2 => guest.triple_fault(),
-            _ => guest.handle.end(),
+            _ => assert!(guest.handle.end()),
         }
     }
     assert_eq!(ram_events(&guest), usize::from(missing));

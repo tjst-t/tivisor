@@ -275,6 +275,7 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
     let mut last_reset: Option<Instant> = None;
     move |event| {
         let text = match event {
+            Event::Started(_) => return,
             Event::Reset(reason) => {
                 if last_reset.is_some_and(|last| last.elapsed() < RESET_INTERVAL) {
                     return;
