@@ -99,6 +99,7 @@ fn a_stop_counts_although_the_bit_is_set_again() {
         // The device works again, so the next stop has I/O to wait for too.
         let next = [machine.send(1, [0])];
         all_wait(&next);
+        machine.wait_for_stops(1, 1);
         machine.finish(1, 0);
         all_continue(next.into());
     }

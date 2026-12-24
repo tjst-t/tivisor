@@ -214,8 +214,7 @@ fn bus_master_stops_everything() {
     let machine = &machine;
     let device = machine.first();
     let mut queue = start_busy(&device, &state, 2);
-    let content = queue.content();
-    std::thread::scope(|scope| {
+    let content = std::thread::scope(|scope| {
         let stop = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
         let is_off = || device.config_read(COMMAND) & BUS_MASTER == 0;
         wait_until("the write", is_off);
@@ -224,9 +223,13 @@ fn bus_master_stops_everything() {
         // The control thread works while the vCPU waits.
         let other = machine.device(SLOT + 1);
         other.read_random(&mut other.start());
+        // The device thread has worked for the other device since, so it does not write to
+        // this queue any more.
+        let content = queue.content();
         state.finish_one();
         state.finish_one();
         stop.join().unwrap();
+        content
     });
     // The results wait, and nothing new begins.
     std::thread::sleep(WATCH);
