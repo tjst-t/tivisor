@@ -1,7 +1,14 @@
 //! Pauses and ends VMs with several vCPUs on the real KVM (S-V4, S-V6).
 //!
 //! These tests fail, rather than being skipped, when `/dev/kvm` is unavailable.
+//!
+//! Some have a long version, which `cargo test` ignores. To run these:
+//!
+//! ```text
+//! cargo test --release -p tivisor --test vcpu_threads -- --ignored --nocapture --test-threads=1
+//! ```
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
@@ -63,7 +70,10 @@ unsafe extern "C" fn pthread_kill(thread: libc::pthread_t, signal: libc::c_int) 
 }
 
 /// Pauses in which each request is sent only once.
-struct SinglePauses(Vec<libc::pthread_t>);
+struct SinglePauses {
+    threads: Vec<libc::pthread_t>,
+    count: Cell<u32>,
+}
 
 impl SinglePauses {
     fn new(threads: &mut VcpuThreads) -> Self {
@@ -72,21 +82,26 @@ impl SinglePauses {
         let ids = paused.on_each(|_| unsafe { libc::pthread_self() }).unwrap();
         threads.resume(TIMEOUT).unwrap();
         one_signal().extend(ids.iter().map(|&id| (id, false)));
-        Self(ids)
+        Self {
+            threads: ids,
+            count: Cell::new(0),
+        }
     }
 
     fn pause<'a>(&self, threads: &'a mut VcpuThreads) -> Paused<'a> {
-        one_signal().extend(self.0.iter().map(|&id| (id, false)));
+        let count = self.count.get() + 1;
+        self.count.set(count);
+        one_signal().extend(self.threads.iter().map(|&id| (id, false)));
         threads
             .pause(TIMEOUT)
-            .unwrap_or_else(|e| panic!("a request was lost: {e}"))
+            .unwrap_or_else(|e| panic!("a request was lost in pause {count}: {e}"))
     }
 }
 
 impl Drop for SinglePauses {
     fn drop(&mut self) {
         // Another thread can get the same ID later.
-        one_signal().retain(|id, _| !self.0.contains(id));
+        one_signal().retain(|id, _| !self.threads.contains(id));
     }
 }
 
@@ -555,6 +570,26 @@ fn no_event() -> OnEvent {
     Box::new(|| None)
 }
 
+/// How often a test repeats something.
+#[derive(Clone, Copy)]
+enum Rounds {
+    /// For some seconds, but at least this often. On a busy host, each pause waits for a CPU
+    /// several times.
+    AtLeast(u32),
+    /// The long version of a test.
+    All(u32),
+}
+
+impl Rounds {
+    fn numbers(self) -> impl Iterator<Item = u32> {
+        let start = Instant::now();
+        (0..).take_while(move |&round| match self {
+            Self::AtLeast(least) => round < least || start.elapsed() < Duration::from_secs(8),
+            Self::All(all) => round < all,
+        })
+    }
+}
+
 /// Pseudorandom numbers, the same in each run.
 struct Random(u64);
 
@@ -573,7 +608,16 @@ fn all_registers(paused: &Paused) -> Vec<Registers> {
 
 #[test]
 fn a_pause_is_complete_whatever_the_vcpus_are_doing() {
-    const PAUSES: u32 = 50_000;
+    check_pauses(Rounds::AtLeast(1_000));
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn a_pause_is_complete_whatever_the_vcpus_are_doing_long() {
+    check_pauses(Rounds::All(50_000));
+}
+
+fn check_pauses(rounds: Rounds) {
     const ROLES: [Role; 9] = [
         Role::Restart,
         Role::Compute,
@@ -594,7 +638,8 @@ fn a_pause_is_complete_whatever_the_vcpus_are_doing() {
     let mut total = Duration::ZERO;
     // How often the last vCPU had received INIT and not yet SIPI.
     let mut waiting_for_sipi = 0;
-    for pause in 0..PAUSES {
+    // Mistakes in what a pause completes show at once. The next test looks for lost requests.
+    for pause in rounds.numbers() {
         // Often no time at all, so that a pause also meets vCPUs that are about to run.
         spin(Duration::from_micros(random.below(200).saturating_sub(100)));
         let start = Instant::now();
@@ -618,19 +663,27 @@ fn a_pause_is_complete_whatever_the_vcpus_are_doing() {
         }
         let halves = guest.bus.halves.load(Ordering::SeqCst);
         assert_eq!(halves % 2, 0, "one half of an access is missing");
+        if halves > 0 {
+            let r = &registers[4].general;
+            let number = u64::from((halves / 2) as u16);
+            // The guest shifts the value after it has checked the first half.
+            assert!([number << 16 | number, number].contains(&r.rax), "{r:?}");
+        }
         // The BAR is where the guest has put it.
         let mut data = [0xff];
         let address = guest.bar().into();
         assert_eq!(guest.bus.mmio_read(address, &mut data), None);
         assert_eq!(data, [0x55], "{address:#x}");
-        // Nothing runs.
-        let before = (guest.counters(), registers);
-        if pause.is_multiple_of(64) {
-            spin(Duration::from_micros(500));
+        // Nothing runs. This takes as long as the rest together.
+        if pause.is_multiple_of(8) {
+            let before = (guest.counters(), registers);
+            if pause.is_multiple_of(64) {
+                spin(Duration::from_micros(500));
+            }
+            let paused = guest.threads.pause(TIMEOUT).unwrap();
+            let registers = all_registers(&paused);
+            assert!(before == (guest.counters(), registers));
         }
-        let paused = guest.threads.pause(TIMEOUT).unwrap();
-        let registers = all_registers(&paused);
-        assert!(before == (guest.counters(), registers));
 
         guest.threads.resume(TIMEOUT).unwrap();
         if pause.is_multiple_of(500) {
@@ -638,10 +691,11 @@ fn a_pause_is_complete_whatever_the_vcpus_are_doing() {
         }
     }
     guest.wait_for_progress(counts);
+    let count = pauses.count.get();
     println!(
-        "{PAUSES} pauses, the longest took {longest:?}, on average {:?}; \
+        "{count} pauses, the longest took {longest:?}, on average {:?}; \
          {waiting_for_sipi} while a vCPU waited for SIPI; counters {:?}",
-        total / PAUSES,
+        total / count,
         guest.counters()
     );
     assert!(waiting_for_sipi > 0);
@@ -651,20 +705,33 @@ fn a_pause_is_complete_whatever_the_vcpus_are_doing() {
     assert_eq!(end, ControlEnd::Unused);
 }
 
-/// Nothing but the start and the end of `KVM_RUN`, as often as possible.
+/// Nothing but the start and the end of `KVM_RUN`, as often as possible. A request that is
+/// lost once in several thousand pauses is still found nearly always.
 #[test]
 fn no_request_is_lost_between_two_runs() {
-    const PAUSES: u32 = 100_000;
+    look_for_lost_requests(Rounds::AtLeast(20_000));
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn no_request_is_lost_between_two_runs_long() {
+    look_for_lost_requests(Rounds::All(100_000));
+}
+
+fn look_for_lost_requests(rounds: Rounds) {
     let mut guest = Guest::started(&[Role::Halt, Role::Compute], 0, no_event());
     let pauses = SinglePauses::new(&mut guest.threads);
     let mut longest = Duration::ZERO;
-    for _ in 0..PAUSES {
+    for _ in rounds.numbers() {
         let start = Instant::now();
         pauses.pause(&mut guest.threads);
         longest = longest.max(start.elapsed());
         guest.threads.resume(TIMEOUT).unwrap();
     }
-    println!("{PAUSES} pauses, the longest took {longest:?}");
+    println!(
+        "{} pauses, the longest took {longest:?}",
+        pauses.count.get()
+    );
     drop(pauses);
     guest.wait_for_progress(|i| i == 1);
     guest.end();
@@ -672,14 +739,23 @@ fn no_request_is_lost_between_two_runs() {
 
 #[test]
 fn the_largest_number_of_vcpus_can_pause() {
-    const PAUSES: u32 = 300;
+    pause_the_largest_number(Rounds::AtLeast(50));
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn the_largest_number_of_vcpus_can_pause_long() {
+    pause_the_largest_number(Rounds::All(300));
+}
+
+fn pause_the_largest_number(rounds: Rounds) {
     let mut roles = [Role::Timer; 255];
     roles[1..32].fill(Role::Compute);
     let mut guest = Guest::started(&roles, 0, no_event());
     let pauses = SinglePauses::new(&mut guest.threads);
     let mut longest = Duration::ZERO;
     let mut total = Duration::ZERO;
-    for _ in 0..PAUSES {
+    for _ in rounds.numbers() {
         let start = Instant::now();
         pauses.pause(&mut guest.threads);
         longest = longest.max(start.elapsed());
@@ -690,9 +766,10 @@ fn the_largest_number_of_vcpus_can_pause() {
         guest.threads.resume(TIMEOUT).unwrap();
         guest.wait_for_progress(|_| true);
     }
+    let count = pauses.count.get();
     println!(
-        "{PAUSES} pauses, the longest took {longest:?}, on average {:?}",
-        total / PAUSES
+        "{count} pauses, the longest took {longest:?}, on average {:?}",
+        total / count
     );
     drop(pauses);
     let (failures, _) = guest.end();

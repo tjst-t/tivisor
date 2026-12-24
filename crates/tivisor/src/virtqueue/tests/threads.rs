@@ -43,6 +43,35 @@ fn spin_until(done: impl Fn() -> bool) -> bool {
     false
 }
 
+/// How much a test does. The time is not looked at before that, because this contains a
+/// barrier on some CPUs.
+#[derive(Clone, Copy)]
+struct Amount {
+    least: u64,
+    /// The test goes on for this long. On a busy host, the least amount can take longer.
+    time: Duration,
+}
+
+impl Amount {
+    /// What Miri does in a short version, which is slow, and what others do.
+    fn short(miri: u64, least: u64, time: Duration) -> Self {
+        if cfg!(miri) {
+            Self::exactly(miri)
+        } else {
+            Self { least, time }
+        }
+    }
+
+    fn exactly(least: u64) -> Self {
+        let time = Duration::ZERO;
+        Self { least, time }
+    }
+
+    fn is_done(self, count: u64, start: Instant) -> bool {
+        count >= self.least && start.elapsed() >= self.time
+    }
+}
+
 /// A notification that is remembered until someone waits for it.
 #[derive(Default)]
 struct Signal {
@@ -75,9 +104,10 @@ fn answer(number: u64) -> u64 {
     number.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555
 }
 
-/// Sends `count` requests and checks that each one is answered exactly once. Descriptor
-/// `2 * n` holds a number and `2 * n + 1` the place for the answer.
-fn drive(mut driver: Driver, shared: &Shared, count: u64, event_index: bool, seed: u64) {
+/// Sends requests and checks that each one is answered exactly once. Descriptor `2 * n`
+/// holds a number and `2 * n + 1` the place for the answer. Returns how many it has sent.
+fn drive(mut driver: Driver, shared: &Shared, amount: Amount, event_index: bool, seed: u64) -> u64 {
+    let start = Instant::now();
     let mut random = Random(seed);
     let memory = Arc::clone(&driver.memory);
     let size = driver.ring.size;
@@ -91,7 +121,12 @@ fn drive(mut driver: Driver, shared: &Shared, count: u64, event_index: bool, see
     }
     let (mut sent, mut received) = (0, 0);
     let mut next_used = 0u16;
+    // How many to send, once that is known.
+    let mut count = u64::MAX;
     while received < count {
+        if count == u64::MAX && amount.is_done(sent, start) {
+            count = sent;
+        }
         // Add some requests, and notify the device if it wants that.
         let burst = random.within(0..u64::from(slots) + 1).min(count - sent);
         let first = driver.next_available;
@@ -163,6 +198,7 @@ fn drive(mut driver: Driver, shared: &Shared, count: u64, event_index: bool, see
     }
     shared.end.store(true, Ordering::Release);
     shared.to_device.send();
+    sent
 }
 
 /// Answers requests in a random order until the driver has all of them.
@@ -215,7 +251,7 @@ fn serve(mut queue: Queue, shared: &Shared, seed: u64) {
     }
 }
 
-fn exchange(size: u16, count: u64, event_index: bool, seed: u64) {
+fn exchange(size: u16, amount: Amount, event_index: bool, seed: u64) {
     let driver = Driver::new(size);
     if !event_index {
         driver.set_no_interrupt(1);
@@ -223,9 +259,10 @@ fn exchange(size: u16, count: u64, event_index: bool, seed: u64) {
     let queue = driver.start(event_index);
     let shared = Shared::default();
     let start = Instant::now();
-    thread::scope(|scope| {
+    let count = thread::scope(|scope| {
         scope.spawn(|| serve(queue, &shared, seed));
-        scope.spawn(|| drive(driver, &shared, count, event_index, seed));
+        let driver = scope.spawn(|| drive(driver, &shared, amount, event_index, seed));
+        driver.join().unwrap()
     });
     println!(
         "size {size}, EVENT_IDX {event_index}: {count} requests, {} notifications, {} interrupts, {:?}",
@@ -236,23 +273,23 @@ fn exchange(size: u16, count: u64, event_index: bool, seed: u64) {
 }
 
 /// Small queues are empty more often, so both sides sleep more often.
-fn exchange_all(count: u64) {
+fn exchange_all(amount: Amount) {
     for (seed, size) in (0..).zip([2, 4, 16, 256]) {
         for event_index in [true, false] {
-            exchange(size, count, event_index, seed);
+            exchange(size, amount, event_index, seed);
         }
     }
 }
 
 #[test]
 fn no_request_is_lost_between_threads() {
-    exchange_all(if cfg!(miri) { 40 } else { 20_000 });
+    exchange_all(Amount::short(40, 500, Duration::from_secs(1)));
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn no_request_is_lost_between_threads_long() {
-    exchange_all(12_000_000);
+    exchange_all(Amount::exactly(12_000_000));
 }
 
 /// Limit of the budget that several queues share.
@@ -267,10 +304,11 @@ struct Contest {
     used: AtomicU64,
 }
 
-/// Processes `count` requests of one queue. Now and then the queue is stopped or reset,
+/// Processes the requests of one queue. Now and then the queue is stopped or reset,
 /// or its guest breaks a request, mostly while it waits for the budget. The other
 /// queues must be woken each time.
-fn compete(contest: &Contest, thread: usize, count: u64) {
+fn compete(contest: &Contest, thread: usize, amount: Amount) {
+    let begin = Instant::now();
     let mut random = Random(thread as u64);
     let mut driver = Driver::new(8);
     let start = |driver: &mut Driver| {
@@ -287,7 +325,7 @@ fn compete(contest: &Contest, thread: usize, count: u64) {
     let mut queue = start(&mut driver);
     let mut held: Vec<Request> = Vec::new();
     let (mut taken, mut waits, mut resets) = (0, 0, 0);
-    while taken < count {
+    while !amount.is_done(taken, begin) {
         let mut reset = random.one_in(64);
         match take(&mut queue) {
             Ok(Taken::Request(request)) => {
@@ -347,7 +385,7 @@ fn compete(contest: &Contest, thread: usize, count: u64) {
     println!("queue {thread}: {taken} requests, {waits} waits, {resets} resets");
 }
 
-fn compete_all(count: u64) {
+fn compete_all(amount: Amount) {
     let threads = 4;
     let wake: Arc<Vec<Signal>> = Arc::new((0..threads).map(|_| Signal::default()).collect());
     let all = Arc::clone(&wake);
@@ -359,7 +397,7 @@ fn compete_all(count: u64) {
     thread::scope(|scope| {
         for thread in 0..threads {
             let contest = &contest;
-            scope.spawn(move || compete(contest, thread, count));
+            scope.spawn(move || compete(contest, thread, amount));
         }
     });
     assert_eq!(contest.used.load(Ordering::Relaxed), 0);
@@ -368,13 +406,13 @@ fn compete_all(count: u64) {
 
 #[test]
 fn queues_that_share_a_budget_are_all_served() {
-    compete_all(if cfg!(miri) { 40 } else { 20_000 });
+    compete_all(Amount::short(40, 1_000, Duration::from_secs(8)));
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn queues_that_share_a_budget_are_all_served_long() {
-    compete_all(10_000_000);
+    compete_all(Amount::exactly(10_000_000));
 }
 
 /// Starts to record and copies a page while the other thread writes to it. Each round
