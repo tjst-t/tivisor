@@ -339,7 +339,10 @@ impl Vcpu {
         &self.vm
     }
 
-    /// Whether KVM knows the complete state of the vCPU (S-V3).
+    /// Whether no access is pending (S-V3).
+    ///
+    /// KVM can still hold an EOI that it has not reported to the IOAPIC. The next run
+    /// reports it, but the saved state does not contain it (S-L1).
     pub(crate) fn is_complete(&self) -> bool {
         self.complete
     }

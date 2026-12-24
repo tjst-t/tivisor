@@ -18,7 +18,8 @@ use tivisor::power::PowerManagement;
 use tivisor::rtc::Rtc;
 use tivisor::serial::{self, Serial};
 use tivisor::topology::Topology;
-use tivisor::vcpu::Stop;
+use tivisor::vcpu::{Stop, Vcpu};
+use tivisor::vcpu_state::PreparedVcpu;
 use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::vm::{Vm, VmBuilder};
 
@@ -1566,6 +1567,39 @@ fn linux_continues_after_every_pause() {
         "{text}"
     );
     all_cpus_work(4, &text);
+}
+
+/// KVM must keep every state that a real guest can have, because a restore fails if it
+/// does not (S-L2).
+#[test]
+fn every_state_of_linux_can_be_restored() {
+    const STATES: usize = 200;
+    let initramfs = cpio("init", &elf(smp_init()));
+    let pci = Arc::new(PciAccess::default());
+    let machine = Machine { vcpus: 4, ..SMALL };
+    let host = Host::open().unwrap();
+    let map = AddressMap::direct_boot(machine.ram, host.guest_address_bits().unwrap()).unwrap();
+    let mut count = 0;
+    let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |text, controls| {
+        for _ in 0..5 {
+            let paused = controls.threads.pause(TIMEOUT).unwrap();
+            let states = paused.on_each(Vcpu::state).unwrap();
+            controls.threads.resume(TIMEOUT).unwrap();
+            let vm = VmBuilder::new(&host, &map, Topology::one_package(machine.vcpus));
+            let vcpus = vm.unwrap().build().create_vcpus_to_restore().unwrap();
+            for (vcpu, state) in vcpus.into_iter().zip(states) {
+                let state = state.unwrap();
+                let result = vcpu.prepare(state.clone()).and_then(PreparedVcpu::finish);
+                let state = (state.general, state.special, state.events);
+                result.unwrap_or_else(|e| panic!("{e}: {state:#x?}"));
+            }
+            count += 1;
+        }
+        // Until the programs run on all CPUs.
+        count >= STATES && text.contains(SMP_WORKS)
+    });
+    assert_eq!(end, ControlEnd::Unused);
+    assert!(count >= STATES, "only {count} states:\n{text}");
 }
 
 #[test]

@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use kvm_bindings::{
     KVM_MP_STATE_HALTED, KVM_MP_STATE_INIT_RECEIVED, KVM_MP_STATE_RUNNABLE,
-    KVM_MP_STATE_UNINITIALIZED, KVM_SREGS2_FLAGS_PDPTRS_VALID, KVM_X86_SHADOW_INT_MOV_SS,
+    KVM_MP_STATE_SIPI_RECEIVED, KVM_MP_STATE_UNINITIALIZED, KVM_SREGS2_FLAGS_PDPTRS_VALID,
+    KVM_X86_SHADOW_INT_MOV_SS,
 };
 use tivisor::address_map::{AddressMap, Region, RegionKind};
 use tivisor::bus::{Bus, ConfigChange, DeviceBus};
@@ -156,7 +157,9 @@ fn restore(old: &Vm, states: &[VcpuState]) -> (Vm, Vec<Vcpu>) {
         .collect();
     let vcpus: Vec<_> = prepared.into_iter().map(|v| v.finish().unwrap()).collect();
     for (vcpu, state) in vcpus.iter().zip(states) {
-        assert_same(&vcpu.state().unwrap(), state);
+        let mut state = state.clone();
+        state.discarded_smi = false;
+        assert_same(&vcpu.state().unwrap(), &state);
     }
     (vm, vcpus)
 }
@@ -212,6 +215,10 @@ machine_code!(
     "xsetbv",
     "mov eax, 0x11111000",
     "mov dr0, rax",
+    "mov eax, 0x44444000",
+    "mov dr1, rax",
+    "mov eax, 0x55555000",
+    "mov dr2, rax",
     "mov eax, 0x22222000",
     "mov dr3, rax",
     "mov eax, 0x401", // the breakpoint at DR0 is on
@@ -252,6 +259,10 @@ machine_code!(
     "mov [0x2060], rax",
     "mov rax, cr8",
     "mov [0x2068], rax",
+    "mov rax, dr1",
+    "mov [0x2070], rax",
+    "mov rax, dr2",
+    "mov [0x2078], rax",
     "out 0xf4, al",
 );
 
@@ -328,8 +339,19 @@ fn a_computation_with_avx_and_debug_registers_continues() {
     }
     let pi = f64::from_bits(read_u64(&vm, DATA + 0x40));
     assert_eq!(pi, std::f64::consts::PI);
-    let others = [0x48, 0x50, 0x58, 0x60, 0x68].map(|offset| read_u64(&vm, DATA + offset));
-    assert_eq!(others, [0x1111_1000, 0x2222_2000, 0x401, 0x3333_3000, 5]);
+    let others = [0x48, 0x70, 0x78, 0x50, 0x58, 0x60, 0x68];
+    assert_eq!(
+        others.map(|offset| read_u64(&vm, DATA + offset)),
+        [
+            0x1111_1000,
+            0x4444_4000,
+            0x5555_5000,
+            0x2222_2000,
+            0x401,
+            0x3333_3000,
+            5
+        ]
+    );
 }
 
 guest_code!(halt, "out 0xf0, al", "hlt", "out 0xf0, al");
@@ -361,6 +383,15 @@ fn a_halted_vcpu_stays_halted() {
     let state = paused.on_each(|vcpu| vcpu.state()).unwrap().remove(0);
     assert_same(&state.unwrap(), &states[0]);
     assert!(writes.try_recv().is_err());
+}
+
+#[test]
+fn a_vcpu_that_halted_at_the_reset_vector_stays_halted() {
+    let vm = vm(1);
+    let mut state = vm.create_vcpus().unwrap()[0].state().unwrap();
+    assert_eq!(state.general.rip, 0xfff0);
+    state.mp_state = KVM_MP_STATE_HALTED;
+    restore(&vm, &[state]);
 }
 
 // The LAPIC of the first vCPU gets into x2APIC mode. vCPU 1 gets nothing, vCPU 2 an INIT
@@ -424,6 +455,92 @@ fn vcpus_that_wait_for_init_or_sipi_can_be_started() {
     }
 }
 
+// Sends vCPU 1 an INIT, an SMI and a SIPI.
+guest_code!(
+    send_smi_between,
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400",
+    "wrmsr",
+    "mov ecx, 0x830",
+    "mov edx, 1",
+    "mov eax, 0x4500", // INIT
+    "wrmsr",
+    "out 0xf0, al",
+    "mov eax, 0x4200", // SMI
+    "wrmsr",
+    "out 0xf0, al",
+    "mov eax, 0x4603", // SIPI with vector 3
+    "wrmsr",
+    "out 0xf4, al",
+);
+
+#[test]
+fn an_smi_before_the_sipi_does_not_prevent_the_restore() {
+    let vm = vm(2);
+    vm.write_ram(HANDLER, other()).unwrap();
+    let mut vcpus = vm.create_vcpus().unwrap();
+    start(&vm, &mut vcpus[0], send_smi_between(), |_| {});
+    run_to_stop(&mut vcpus[0]);
+    // KVM handles the INIT here. It would remove the SMI.
+    assert_eq!(
+        vcpus[1].state().unwrap().mp_state,
+        KVM_MP_STATE_INIT_RECEIVED
+    );
+    run_to_stop(&mut vcpus[0]);
+    let states: Vec<_> = vcpus.iter().map(|v| v.state().unwrap()).collect();
+    assert_eq!(states[1].mp_state, KVM_MP_STATE_INIT_RECEIVED);
+    // Linux 6.12 refuses the combination.
+    assert_eq!(states[1].events.smi.pending, 0);
+    assert!(states[1].discarded_smi && !states[0].discarded_smi);
+
+    let (vm, mut vcpus) = restore(&vm, &states);
+    for vcpu in &mut vcpus {
+        run_to_end(vcpu);
+    }
+    assert_eq!(read_u32(&vm, DATA), 1);
+}
+
+// Starts vCPU 1 and sends it an SMI.
+guest_code!(
+    send_smi_after,
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400",
+    "wrmsr",
+    "mov ecx, 0x830",
+    "mov edx, 1",
+    "mov eax, 0x4500", // INIT
+    "wrmsr",
+    "mov eax, 0x4603", // SIPI with vector 3
+    "wrmsr",
+    "out 0xf0, al",
+    "mov eax, 0x4200", // SMI
+    "wrmsr",
+    "out 0xf0, al",
+);
+
+#[test]
+fn an_smi_and_its_handling_are_kept() {
+    let vm = vm(2);
+    let mut vcpus = vm.create_vcpus().unwrap();
+    start(&vm, &mut vcpus[0], send_smi_after(), |_| {});
+    run_to_stop(&mut vcpus[0]);
+    // KVM handles the INIT here. It would remove the SMI.
+    assert_eq!(vcpus[1].state().unwrap().mp_state, KVM_MP_STATE_RUNNABLE);
+    run_to_stop(&mut vcpus[0]);
+    let mut states: Vec<_> = vcpus.iter().map(|v| v.state().unwrap()).collect();
+    let smi = &mut states[1].events.smi;
+    assert_eq!((smi.pending, smi.smm), (1, 0), "{smi:?}");
+    assert!(!states[1].discarded_smi);
+    restore(&vm, &states);
+
+    // The VM has no memory for SMM, so no guest gets this far.
+    let smi = &mut states[1].events.smi;
+    (smi.smm, smi.smm_inside_nmi, smi.latched_init) = (1, 1, 1);
+    restore(&vm, &states);
+}
+
 // The exception for the single step comes after the OUT.
 guest_code!(
     single_step,
@@ -459,6 +576,85 @@ fn a_pending_exception_is_delivered() {
     run_to_end(&mut vcpus[0]);
     assert_eq!(read_u32(&vm, DATA) & SINGLE_STEP, SINGLE_STEP);
     assert_eq!(u64::from(read_u32(&vm, DATA + 4)), next);
+}
+
+// Starts vCPU 1, sends it another INIT, and starts it again.
+guest_code!(
+    start_twice,
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400",
+    "wrmsr",
+    "mov ecx, 0x830",
+    "mov edx, 1",
+    "mov eax, 0x4500", // INIT
+    "wrmsr",
+    "mov eax, 0x4603", // SIPI with vector 3
+    "wrmsr",
+    "out 0xf0, al",
+    "mov eax, 0x4500",
+    "wrmsr",
+    "out 0xf0, al",
+    "mov eax, 0x4603",
+    "wrmsr",
+    "out 0xf4, al",
+);
+
+guest_code!(
+    single_step_with_stack,
+    "mov sp, 0x8000",
+    "pushf",
+    "or word ptr [0x7ffe], 0x100",
+    "popf",
+    "out 0xf0, al",
+    "2: jmp 2b",
+);
+
+#[test]
+fn an_init_leaves_nothing_of_an_exception() {
+    const DEBUG_HANDLER: u64 = HANDLER + 0x800;
+    let vm = vm(2);
+    vm.write_ram(HANDLER, single_step_with_stack()).unwrap();
+    vm.write_ram(DEBUG_HANDLER, debug_handler()).unwrap();
+    vm.write_ram(4, &(DEBUG_HANDLER as u32).to_le_bytes())
+        .unwrap();
+    let mut vcpus = vm.create_vcpus().unwrap();
+    start(&vm, &mut vcpus[0], start_twice(), |_| {});
+    run_to_stop(&mut vcpus[0]);
+    run_to_stop(&mut vcpus[1]);
+    assert_eq!(vcpus[1].state().unwrap().events.exception.pending, 1);
+    run_to_stop(&mut vcpus[0]);
+    let states: Vec<_> = vcpus.iter().map(|v| v.state().unwrap()).collect();
+    assert_eq!(states[1].mp_state, KVM_MP_STATE_INIT_RECEIVED);
+    let events = states[1].events;
+    assert_eq!(events.exception.pending, 0);
+    assert_eq!(
+        (events.exception_has_payload, events.exception_payload),
+        (0, 0)
+    );
+
+    let (vm, mut vcpus) = restore(&vm, &states);
+    for vcpu in &mut vcpus {
+        run_to_end(vcpu);
+    }
+    assert_ne!(read_u32(&vm, DATA), 0, "DR6");
+}
+
+guest_code!(end, "out 0xf4, al");
+
+#[test]
+fn an_injected_interrupt_is_delivered() {
+    const VECTOR: u8 = 0x21;
+    let (vm, mut state) = stopped(load_ss(), Some((VECTOR, end())));
+    // The CPU has accepted the interrupt, but something stopped its delivery.
+    state.general.rflags |= 1 << 9;
+    state.events.interrupt.shadow = 0;
+    state.events.interrupt.injected = 1;
+    state.events.interrupt.nr = VECTOR;
+    let (_vm, mut vcpus) = restore(&vm, &[state]);
+    run_to_end(&mut vcpus[0]);
+    let general = vcpus[0].registers().unwrap().general;
+    assert_eq!(general.rip & !0xf, HANDLER);
 }
 
 guest_code!(
@@ -521,6 +717,10 @@ machine_code!(
 #[test]
 fn page_directory_pointers_are_not_read_from_ram_again() {
     const DIRECTORY: u64 = 0x5001;
+    if !is_intel() {
+        println!("skipped: with nested paging, AMD CPUs read the pointers whenever they need them");
+        return;
+    }
     let vm = vm(1);
     vm.write_ram(0x4000, &DIRECTORY.to_le_bytes()).unwrap();
     // A page of 2 MiB.
@@ -545,6 +745,10 @@ fn page_directory_pointers_are_not_read_from_ram_again() {
     let (vm, mut vcpus) = restore(&vm, &[state]);
     run_to_end(&mut vcpus[0]);
     assert_eq!(read_u32(&vm, DATA), 1);
+}
+
+fn is_intel() -> bool {
+    std::arch::x86_64::__cpuid(0).ebx == u32::from_le_bytes(*b"Genu")
 }
 
 guest_code!(stop_and_end, "out 0xf0, al", "out 0xf4, al");
@@ -598,8 +802,7 @@ fn invalid_states_are_refused() {
     }
 
     type Change = fn(&mut VcpuState);
-    let refused_by_kvm: [(Change, &str); 6] = [
-        (|s| s.mp_state = 99, "write the MP state"),
+    let refused_by_kvm: [(Change, &str); 5] = [
         // Paging without protected mode.
         (|s| s.special.cr0 = 1 << 31, "write the special registers"),
         // Unknown features in the header.
@@ -615,6 +818,110 @@ fn invalid_states_are_refused() {
         match refused(&state, change) {
             StateError::Kvm { operation, .. } => assert_eq!(operation, expected),
             other => panic!("{expected}: {other}"),
+        }
+    }
+}
+
+#[test]
+fn values_that_kvm_does_not_keep_are_refused() {
+    let (_, state) = stopped(stop_and_end(), None);
+    type Change = fn(&mut VcpuState);
+    let changes: [(Change, &str); 14] = [
+        (|s| s.general.rflags = 0, "general registers"),
+        (|s| s.special.cr8 = 16, "special registers"),
+        (|s| s.special.pdptrs[0] = 0x5001, "special registers"),
+        (|s| s.special.cs.padding = 1, "special registers"),
+        (|s| s.xsave[464] = 1, "XSAVE data"),
+        (|s| s.debug.reserved[0] = 1, "debug registers"),
+        (|s| s.events.sipi_vector = 3, "events"),
+        (|s| s.events.exception_has_payload = 1, "events"),
+        (
+            |s| {
+                s.events.exception.pending = 1;
+                s.events.exception.injected = 1;
+                s.events.exception.nr = 13;
+            },
+            "events",
+        ),
+        (
+            |s| {
+                // KVM does not inject the exception of INT3.
+                s.events.exception.injected = 1;
+                s.events.exception.nr = 3;
+            },
+            "events",
+        ),
+        (|s| s.events.interrupt.shadow = 4, "events"),
+        (|s| s.events.nmi.pending = 200, "events"),
+        (|s| s.events.reserved[0] = 1, "events"),
+        // KVM handles this INIT when it is asked for the MP state.
+        (|s| s.events.smi.latched_init = 1, "general registers"),
+    ];
+    for (change, item) in changes {
+        assert_eq!(refused(&state, change), StateError::Changed(item));
+    }
+}
+
+#[test]
+fn an_unknown_mp_state_is_refused_at_once() {
+    let (_, state) = stopped(stop_and_end(), None);
+    let prepare = |change: fn(&mut VcpuState)| {
+        let mut state = state.clone();
+        change(&mut state);
+        let vcpu = vm(1).create_vcpus_to_restore().unwrap().remove(0);
+        vcpu.prepare(state).err()
+    };
+    assert_eq!(prepare(|_| {}), None);
+    let changes: [fn(&mut VcpuState); 3] = [
+        |s| s.mp_state = KVM_MP_STATE_SIPI_RECEIVED,
+        |s| s.mp_state = 5,
+        |s| s.mp_state = u32::MAX,
+    ];
+    for change in changes {
+        assert_eq!(prepare(change), Some(StateError::Unknown("MP state")));
+    }
+    let conflict = Some(StateError::Conflict("MP state", "SMI"));
+    let changes: [fn(&mut VcpuState); 2] = [|s| s.events.smi.pending = 1, |s| s.events.smi.smm = 1];
+    for change in changes {
+        let mut state = state.clone();
+        state.mp_state = KVM_MP_STATE_INIT_RECEIVED;
+        change(&mut state);
+        let vcpu = vm(1).create_vcpus_to_restore().unwrap().remove(0);
+        assert_eq!(vcpu.prepare(state).err(), conflict);
+    }
+}
+
+/// KVM accepts these values. They must not harm the VMM.
+#[test]
+fn a_guest_with_impossible_registers_only_stops() {
+    const GENERAL_PROTECTION: u8 = 13;
+    let long_mode = {
+        let vm = vm(1);
+        let mut vcpu = vm.create_vcpus().unwrap().remove(0);
+        start(&vm, &mut vcpu, compute(), |r| enter_long_mode(&vm, r));
+        run_to_stop(&mut vcpu);
+        let state = vcpu.state().unwrap();
+        vm.write_ram(DATA, &[1]).unwrap();
+        (vm, state)
+    };
+    let real_mode = stopped(stop_and_end(), Some((GENERAL_PROTECTION, end())));
+    type Change = fn(&mut VcpuState);
+    let changes: [Change; 5] = [
+        |s| s.general.rflags = u64::MAX,
+        |s| s.general.rflags |= 1 << 15 | 1 << 63,
+        |s| s.general.rflags |= 1 << 17, // virtual-8086 mode
+        |s| s.general.rip = 1 << 63,
+        |s| s.general.rip = 0x8000_0000_0000,
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        for (vm, state) in [&long_mode, &real_mode] {
+            let mut state = state.clone();
+            change(&mut state);
+            let (_vm, mut vcpus) = restore(vm, &[state]);
+            match run(&mut vcpus[0], &Ports(None)) {
+                Ok(stop) => println!("{index}: {stop:?}"),
+                Err(e) => println!("{index}: {e}"),
+            }
         }
     }
 }
