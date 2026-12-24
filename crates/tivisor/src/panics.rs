@@ -7,28 +7,83 @@
 use std::any::Any;
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::collections::HashMap;
+use std::io;
 use std::panic::{self, PanicHookInfo};
 use std::process;
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use tivisor::on_panic;
 
 use crate::output::Output;
 
 /// How long the process waits for the message if it ends just after the panic, and how long a
 /// thread waits for the lock of the messages.
 const TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the process waits at its end until it knows the names of the functions in the
+/// backtraces. That does not depend on anybody else, but takes long on a busy host.
+pub const BACKTRACE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The guest may be able to repeat a panic of a device by resetting the device. Those of one
 /// place in the source are reported at most this often.
 const INTERVAL: Duration = Duration::from_secs(60);
+
+enum Work {
+    /// The first line, and what follows it.
+    Report(String, Backtrace),
+    Flush(mpsc::Sender<()>),
+}
+
+/// The thread that turns backtraces into messages.
+///
+/// The one that panicked cannot do it. It takes long, and until this thread is done, nobody
+/// knows what a panic during the cleanup does. Also, some threads must not open the files with
+/// the names.
+#[derive(Clone)]
+pub struct Backtraces(mpsc::Sender<Work>);
+
+impl Backtraces {
+    fn new(messages: Output) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::channel();
+        thread::Builder::new()
+            .name("backtraces".into())
+            .spawn(move || {
+                for work in receiver {
+                    match work {
+                        Work::Report(title, backtrace) => {
+                            #[cfg(test)]
+                            crate::run::defects::before_backtrace();
+                            messages.message(&format!("{title}\n{backtrace}"));
+                        }
+                        Work::Flush(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })?;
+        Ok(Self(sender))
+    }
+
+    /// Waits until all backtraces are messages, but not longer than `timeout`.
+    pub fn finish(&self, timeout: Duration) {
+        let (done, is_done) = mpsc::channel();
+        if self.0.send(Work::Flush(done)).is_ok() {
+            let _ = is_done.recv_timeout(timeout);
+        }
+    }
+}
 
 /// Lets all threads report panics as messages.
 ///
 /// They do not wait until these are written, because whoever wants to know how the VM ends
 /// would have to wait too. If the main thread panics, its caller has to do that.
-pub fn report_to(messages: Output) {
+pub fn report_to(messages: Output) -> io::Result<Backtraces> {
     let reports = Reports::default();
+    let backtraces = Backtraces::new(messages.clone())?;
+    let for_hook = backtraces.clone();
     panic::set_hook(Box::new(move |info| {
+        // Before everything else, so that nothing that happens from now on can hide it.
+        on_panic::record();
         let place = info.location().map(ToString::to_string).unwrap_or_default();
         let ends_process = !can_unwind(info);
         let omitted = match reports.begin(&place, Instant::now()) {
@@ -39,15 +94,20 @@ pub fn report_to(messages: Output) {
         };
         let thread = thread::current();
         let name = thread.name().unwrap_or("without a name");
-        let mut text = describe(name, &place, info.payload(), omitted);
-        // Only if the user has asked for it with the variables of the standard library.
-        let backtrace = Backtrace::capture();
-        if backtrace.status() == BacktraceStatus::Captured {
-            text.push_str(&format!("\n{backtrace}"));
-        }
+        let text = describe(name, &place, info.payload(), omitted);
         let fits = messages.message_of_panic(&text, TIMEOUT);
+        if fits {
+            // Only if the user has asked for it with the variables of the standard library.
+            // This can wait while the other thread looks for names.
+            let backtrace = Backtrace::capture();
+            if backtrace.status() == BacktraceStatus::Captured {
+                let title = format!("backtrace of thread '{name}' at {place}:");
+                let _ = for_hook.0.send(Work::Report(title, backtrace));
+            }
+        }
         if ends_process {
             if fits {
+                for_hook.finish(BACKTRACE_TIMEOUT);
                 messages.finish(TIMEOUT);
             }
             // The standard library would do this too, but first write to the standard error
@@ -58,10 +118,12 @@ pub fn report_to(messages: Output) {
             reports.was_lost(&place, omitted);
         }
     }));
+    Ok(backtraces)
 }
 
 /// Whether the process continues after the panic. It does not if a destructor panics during
 /// another panic, for example. The standard library only tells this in its text for debugging.
+/// If that changes, `a_panic_that_ends_the_process_does_not_need_a_reader` fails.
 fn can_unwind(info: &PanicHookInfo<'_>) -> bool {
     !format!("{info:?}").contains("can_unwind: false")
 }
@@ -189,7 +251,7 @@ mod tests {
         let stream = io::stderr().as_fd().try_clone_to_owned().unwrap();
         let stream = std::fs::File::from(stream);
         let messages = Output::new(stream, Format::Raw, Line::default(), None).unwrap();
-        report_to(messages.clone());
+        report_to(messages.clone()).unwrap();
         messages
     }
 

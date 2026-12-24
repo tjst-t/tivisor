@@ -66,7 +66,8 @@ The guest only shows messages if the command line of the kernel contains `consol
 | 0 | The guest turned the power off |
 | 1 | The VM could not start, for example because a file is not a kernel |
 | 2 | The command line of `tivisor` is wrong |
-| 3 | The VM started, but could not continue. Also after a defect of `tivisor` itself (a panic), at any time |
+| 3 | The VM started, but could not continue. Also if a thread of a vCPU or the main thread panicked, which is a defect of `tivisor` itself |
+| 134 | `tivisor` ended itself with the signal SIGABRT, because it could not continue after a panic |
 | 130, 143 | SIGINT or SIGTERM ended the VM |
 
 - **Restricted threads:** the threads that process the requests of the guest to its devices can only make a few system calls (seccomp). A forbidden one is a bug of TiVisor, or an attack by the guest. The host then ends the process with the signal SIGSYS, without a message of TiVisor. A shell shows the exit code 159. If the host has an audit log, it contains the name of the thread (`virtio` or `disk`) and the number of the system call. Please report such an end.

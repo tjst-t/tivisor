@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::bus::Bus;
 use crate::control::ControlHandle;
+use crate::on_panic;
 use crate::stop::{REPEAT, StopHandle};
 use crate::vcpu::{AbnormalExit, ExitReason, Stop, Vcpu, keep_causes};
 use crate::vm::VmError;
@@ -197,19 +198,12 @@ impl Shared {
 }
 
 /// Ends all vCPUs when one has ended, also when a device panicked.
-struct EndOthers {
-    shared: Arc<Shared>,
-    /// The ID of the vCPU that this belongs to.
-    id: u32,
-}
+struct EndOthers(Arc<Shared>);
 
 impl Drop for EndOthers {
     fn drop(&mut self) {
-        if thread::panicking() {
-            let failure = Failure::Panicked(self.id).to_string();
-            self.shared.failures.add(failure);
-        }
-        self.shared.set_goal(Goal::End);
+        on_panic::record_if_panicking();
+        self.0.set_goal(Goal::End);
     }
 }
 
@@ -396,10 +390,10 @@ impl VcpuThreads {
                     let end = ReportEnd { shared, index };
                     let bus = bus;
                     let control = control;
-                    let _others = EndOthers {
-                        shared: Arc::clone(&end.shared),
-                        id: vcpu.id(),
-                    };
+                    let failure = Failure::Panicked(vcpu.id()).to_string();
+                    let failures = Arc::clone(&end.shared.failures);
+                    on_panic::set(move || failures.add(failure));
+                    let _others = EndOthers(Arc::clone(&end.shared));
                     let (vcpu, result) = run_vcpu(vcpu, index, &end.shared, &*bus, &control);
                     if let Err(e) = &result
                         && e.reason != ExitReason::TripleFault

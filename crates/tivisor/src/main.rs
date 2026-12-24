@@ -53,8 +53,10 @@ Exit codes of run:
   0      The guest turned the power off
   1      The VM could not start
   2      The command line of tivisor is wrong
-  3      The VM started, but could not continue, or tivisor has a defect (panic)
+  3      The VM started, but could not continue, or a thread of a vCPU or the main
+         thread had a panic, which is a defect of tivisor
   130    SIGINT ended the VM
+  134    tivisor ended itself with SIGABRT, because it could not continue after a panic
   143    SIGTERM ended the VM
 ";
 

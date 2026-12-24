@@ -3,7 +3,6 @@
 use std::fmt;
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -17,6 +16,7 @@ use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
 use crate::msix::{Msix, MsixPlace};
+use crate::on_panic;
 use crate::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations, StopCompletion};
 use crate::range_map::AddressRange;
 use crate::virtqueue::{Batch, Queue, QueueOptions};
@@ -160,7 +160,7 @@ impl EngineLock {
 
 /// Calls the backend. A panic is a fault of this device only.
 fn contain<T>(f: impl FnOnce() -> T) -> Result<T, Fault> {
-    catch_unwind(AssertUnwindSafe(f)).map_err(|_| Fault::Bug)
+    on_panic::contain(f).ok_or(Fault::Bug)
 }
 
 /// The device without its PCI function. The device thread keeps it.

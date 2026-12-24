@@ -27,15 +27,60 @@ const BLOCK: u64 = 0;
 const IS_BLOCKED: u64 = 1;
 const PANIC: u64 = 2;
 const PANIC_LATER: u64 = 3;
-const PORT_COUNT: u32 = 4;
+/// The next one stops at [`before_report`].
+const STOP_LATER: u64 = 4;
+/// Like [`PANIC_LATER`], but the main thread stops while it drops its variables.
+const PANIC_AND_STOP_LATER: u64 = 5;
+/// Like [`PANIC`], but [`before_backtrace`] stops.
+const PANIC_WITH_SLOW_BACKTRACE: u64 = 6;
+const PORT_COUNT: u32 = 7;
 
 /// The test that is the process. Its thread has the same name.
 const PROCESS: &str = "run::defects::process_with_defects";
-/// What the process prints just before a panic of a vCPU.
+/// What the process prints just before a panic of a vCPU, or before it stops.
 const MARK: &str = "now\n";
 
 static BLOCKED: AtomicBool = AtomicBool::new(false);
 static PANIC_IN_NEXT_VM: AtomicBool = AtomicBool::new(false);
+static STOP_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
+static STOP_BEFORE_REPORT: AtomicBool = AtomicBool::new(false);
+static STOP_BEFORE_BACKTRACE: AtomicBool = AtomicBool::new(false);
+
+fn print_mark() {
+    let _ = io::stdout().write_all(MARK.as_bytes());
+}
+
+/// Tells the test and never returns, as if this took very long.
+fn stop() -> ! {
+    print_mark();
+    loop {
+        thread::park();
+    }
+}
+
+/// The main thread knows how the VM has ended, and nobody else does yet.
+pub(super) fn before_report() {
+    if STOP_BEFORE_REPORT.load(Ordering::SeqCst) {
+        stop();
+    }
+}
+
+/// Called before the names of the functions in a backtrace are looked up.
+pub(crate) fn before_backtrace() {
+    if STOP_BEFORE_BACKTRACE.load(Ordering::SeqCst) {
+        stop();
+    }
+}
+
+struct StopIfPanicking;
+
+impl Drop for StopIfPanicking {
+    fn drop(&mut self) {
+        if thread::panicking() && STOP_AFTER_PANIC.load(Ordering::SeqCst) {
+            stop();
+        }
+    }
+}
 
 struct Defects;
 
@@ -51,10 +96,19 @@ impl Device for Defects {
             }
             IS_BLOCKED => data.fill(BLOCKED.load(Ordering::SeqCst).into()),
             PANIC => {
-                let _ = io::stdout().write_all(MARK.as_bytes());
+                print_mark();
                 panic!("a vCPU, as the test wants");
             }
             PANIC_LATER => PANIC_IN_NEXT_VM.store(true, Ordering::SeqCst),
+            STOP_LATER => STOP_BEFORE_REPORT.store(true, Ordering::SeqCst),
+            PANIC_AND_STOP_LATER => {
+                STOP_AFTER_PANIC.store(true, Ordering::SeqCst);
+                PANIC_IN_NEXT_VM.store(true, Ordering::SeqCst);
+            }
+            PANIC_WITH_SLOW_BACKTRACE => {
+                STOP_BEFORE_BACKTRACE.store(true, Ordering::SeqCst);
+                panic!("a vCPU, as the test wants");
+            }
             _ => {}
         }
         None
@@ -67,6 +121,7 @@ impl Device for Defects {
 
 /// Adds the device above to every VM. The main thread calls this.
 pub(super) fn add_device(editor: &mut BusEditor) -> Result<(), BusError> {
+    let _stop = StopIfPanicking;
     assert!(
         !PANIC_IN_NEXT_VM.load(Ordering::SeqCst),
         "the main thread, as the test wants"
@@ -110,6 +165,24 @@ impl Kernel {
         Process::start(PROCESS, self.0.as_os_str(), stdout, stderr)
     }
 
+    /// Starts the process and waits until it has printed [`MARK`].
+    fn start_and_wait_for_mark(&self, stderr: Stdio, backtrace: bool) -> Process {
+        let (output, stdout) = io::pipe().unwrap();
+        let value = self.0.as_os_str();
+        let process = Process::start_with(PROCESS, value, stdout.into(), stderr, backtrace);
+        let (sender, marked) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let lines = BufReader::new(output).lines();
+            for line in lines.map_while(Result::ok) {
+                if line.ends_with(MARK.trim_end()) {
+                    let _ = sender.send(());
+                }
+            }
+        });
+        marked.recv_timeout(TIMEOUT).unwrap();
+        process
+    }
+
     /// Returns the exit code and the messages.
     fn run(&self) -> (Option<i32>, String) {
         let (reader, writer) = io::pipe().unwrap();
@@ -146,36 +219,62 @@ machine_code!(
 );
 
 // Starts the other vCPU, which a device then blocks, and turns the power off.
+macro_rules! block_and_power_off {
+    ($name:ident $(, $first:literal)*) => {
+        machine_code!(
+            $name,
+            $($first,)*
+            "lea rsi, [rip + 5f]",
+            "mov edi, 0x9000",
+            "mov ecx, 8",
+            "rep movsb",
+            "mov ecx, 0x1b", // the x2APIC mode
+            "rdmsr",
+            "or eax, 1 << 10",
+            "wrmsr",
+            "xor edx, edx",
+            "mov ecx, 0x80f",
+            "mov eax, 0x1ff",
+            "wrmsr",
+            "mov ecx, 0x830", // INIT and SIPI to all others
+            "mov eax, 0xc4500",
+            "wrmsr",
+            "mov eax, 0xc4609",
+            "wrmsr",
+            "mov edx, 0x311",
+            "3: in al, dx",
+            "test al, al",
+            "je 3b",
+            "mov edx, 0x605",
+            "mov al, 0x20",
+            "out dx, al",
+            "2: hlt",
+            "jmp 2b",
+            // In real mode: mov dx, 0x310; in al, dx; hlt; jmp to the hlt
+            "5: .byte 0xba, 0x10, 0x03, 0xec, 0xf4, 0xeb, 0xfd, 0",
+        );
+    };
+}
+
+block_and_power_off!(block_and_power_off);
+block_and_power_off!(stop_after_power_off, "mov edx, 0x314", "in al, dx");
+
 machine_code!(
-    block_and_power_off,
-    "lea rsi, [rip + 5f]",
-    "mov edi, 0x9000",
-    "mov ecx, 8",
-    "rep movsb",
-    "mov ecx, 0x1b", // the x2APIC mode
-    "rdmsr",
-    "or eax, 1 << 10",
-    "wrmsr",
-    "xor edx, edx",
-    "mov ecx, 0x80f",
-    "mov eax, 0x1ff",
-    "wrmsr",
-    "mov ecx, 0x830", // INIT and SIPI to all others
-    "mov eax, 0xc4500",
-    "wrmsr",
-    "mov eax, 0xc4609",
-    "wrmsr",
-    "mov edx, 0x311",
-    "3: in al, dx",
-    "test al, al",
-    "je 3b",
-    "mov edx, 0x605",
-    "mov al, 0x20",
-    "out dx, al",
+    panic_main_and_stop,
+    "mov edx, 0x315",
+    "in al, dx",
+    "mov al, 0xfe",
+    "out 0x64, al",
     "2: hlt",
     "jmp 2b",
-    // In real mode: mov dx, 0x310; in al, dx; hlt; jmp to the hlt
-    "5: .byte 0xba, 0x10, 0x03, 0xec, 0xf4, 0xeb, 0xfd, 0",
+);
+
+machine_code!(
+    panic_vcpu_with_slow_backtrace,
+    "mov edx, 0x316",
+    "in al, dx",
+    "2: hlt",
+    "jmp 2b",
 );
 
 /// Also shows that `run` reports panics as messages.
@@ -204,7 +303,7 @@ fn a_vcpu_that_does_not_end_does_not_change_that_the_power_is_off() {
     let (code, errors) = Kernel::new("block", block_and_power_off()).run();
     assert_eq!(code, Some(0), "{errors}");
     let warning = "warning: the power of the VM is off, but its end is not complete: \
-                   vCPUs [1] did not answer in time";
+                   cannot end the VM: vCPUs [1] did not answer in time";
     assert!(errors.contains(warning), "{errors}");
 }
 
@@ -214,18 +313,7 @@ fn a_vcpu_that_does_not_end_does_not_change_that_the_power_is_off() {
 fn two_signals_after_a_panic_do_not_hide_the_failure() {
     let kernel = Kernel::new("signals", panic_vcpu());
     let (_errors, full) = full_pipe();
-    let (output, stdout) = io::pipe().unwrap();
-    let mut process = kernel.start(stdout.into(), full.into());
-    let (sender, marked) = std::sync::mpsc::channel();
-    thread::spawn(move || {
-        let lines = BufReader::new(output).lines();
-        for line in lines.map_while(Result::ok) {
-            if line.ends_with(MARK.trim_end()) {
-                let _ = sender.send(());
-            }
-        }
-    });
-    marked.recv_timeout(TIMEOUT).unwrap();
+    let mut process = kernel.start_and_wait_for_mark(full.into(), false);
     // Until the thread has ended, or waits for something for longer than it needs.
     let start = Instant::now();
     let mut waits = 0;
@@ -236,11 +324,69 @@ fn two_signals_after_a_panic_do_not_hide_the_failure() {
         waits = if state == 'S' { waits + 1 } else { 0 };
         thread::sleep(Duration::from_millis(1));
     }
+    send_two_signals(&process);
+    assert_eq!(process.wait().code(), Some(3));
+}
+
+fn send_two_signals(process: &Process) {
     for signal in [libc::SIGINT, libc::SIGTERM] {
-        // SAFETY: the process was not waited for yet, so the ID is still its own.
+        // SAFETY: nobody has waited for the process yet, so the ID is still its own.
         assert_eq!(unsafe { libc::kill(process.0.id() as i32, signal) }, 0);
     }
+}
+
+/// The process stops where it already knows the result, but has not said so yet.
+#[test]
+fn two_signals_do_not_change_a_result_that_is_known() {
+    for (name, code, expected, message) in [
+        (
+            "slow-backtrace",
+            panic_vcpu_with_slow_backtrace(),
+            3,
+            "error: the VM cannot continue: the thread of vCPU 0 panicked\n",
+        ),
+        (
+            "stop-main",
+            panic_main_and_stop(),
+            3,
+            "error: the main thread panicked\n",
+        ),
+        // This takes 30 seconds, until the VM gives up the other vCPU.
+        (
+            "stop-report",
+            stop_after_power_off(),
+            0,
+            "warning: the power of the VM is off, but its end is not complete: ",
+        ),
+    ] {
+        let kernel = Kernel::new(name, code);
+        let (reader, writer) = io::pipe().unwrap();
+        let mut process = kernel.start_and_wait_for_mark(writer.into(), true);
+        let errors = read(reader);
+        send_two_signals(&process);
+        let code = process.wait().code();
+        let errors = errors.join().unwrap();
+        assert_eq!(code, Some(expected), "{name}: {errors}");
+        assert!(errors.contains(message), "{name}: {errors}");
+    }
+}
+
+/// The names come from another thread, and the process waits for it at the end.
+#[test]
+fn a_backtrace_is_a_message() {
+    let kernel = Kernel::new("backtrace", panic_vcpu());
+    let (reader, writer) = io::pipe().unwrap();
+    let mut process = kernel.start_and_wait_for_mark(writer.into(), true);
+    let errors = read(reader);
     assert_eq!(process.wait().code(), Some(3));
+    let errors = errors.join().unwrap();
+    let begin = "tivisor: backtrace of thread 'vcpu-0' at ";
+    let (_, backtrace) = errors.split_once(begin).expect(&errors);
+    assert!(backtrace.contains("Defects"), "{errors}");
+    assert!(
+        errors.lines().all(|l| l.starts_with("tivisor: ")),
+        "{errors}"
+    );
 }
 
 /// The state of the first thread with this name, for example `S` if it waits.

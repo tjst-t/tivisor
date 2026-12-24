@@ -1,3 +1,5 @@
+# When this changes, run at least the tests in crates/tivisor/src/panics.rs. Whether a panic ends
+# the process is only known from a debugging text of the standard library, which can change.
 [toolchain]
 channel = "1.100.1"
 profile = "minimal"

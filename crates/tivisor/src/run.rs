@@ -9,6 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use tivisor::control::{Event, ResetReason};
 use tivisor::host::{Host, HostError};
 use tivisor::linux::BootError;
 use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
+use tivisor::on_panic;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
@@ -28,7 +30,7 @@ use crate::panics;
 use crate::signals::{self, EndSignals};
 
 #[cfg(test)]
-mod defects;
+pub(crate) mod defects;
 
 /// Exit code when the VM could not start.
 const EXIT_NOT_STARTED: u8 = 1;
@@ -266,12 +268,20 @@ struct Interruption {
     signal: Option<libc::c_int>,
     /// The exit code, once it is known. The reason is then already among the messages.
     code: Option<u8>,
+    /// The main thread has panicked, which is more important than everything else. It can hold
+    /// the lock at that moment, so this does not need it.
+    panicked: Arc<AtomicBool>,
 }
 
 impl Interruption {
     /// Ends the VM. If there is none, or it ends already, the user does not want to wait
     /// any longer: returns the exit code with which the process has to end now.
     fn signal(&mut self, signal: libc::c_int, messages: &Output) -> Option<i32> {
+        if self.panicked.load(Ordering::SeqCst) {
+            // The message about the panic itself may come too late.
+            messages.message("error: the main thread panicked");
+            return Some(EXIT_FAILED.into());
+        }
         if self.code.is_none()
             && let Some(machine) = &self.machine
             && let Some(result) = machine.result()
@@ -309,6 +319,12 @@ fn report_end(
 ) -> u8 {
     let (code, end) = match result {
         Ok(End::PoweredOff) => (0, None),
+        // The process ends now, and with it what is left of the VM.
+        Err(e) if machine.has_powered_off() => {
+            let end =
+                format!("warning: the power of the VM is off, but its end is not complete: {e}");
+            (0, Some(end))
+        }
         Ok(End::Requested) => {
             // Nothing else asks for this.
             let signal = signal.unwrap_or(libc::SIGTERM);
@@ -505,7 +521,7 @@ fn exit_code(arguments: &Arguments) -> u8 {
             Line::default()
         };
         let messages = Output::new(stderr, Format::Raw, line, None)?;
-        panics::report_to(messages.clone());
+        let backtraces = panics::report_to(messages.clone())?;
         let format = if io::stdout().is_terminal() {
             Format::Escaped
         } else {
@@ -513,9 +529,9 @@ fn exit_code(arguments: &Arguments) -> u8 {
         };
         let serial = Output::new(stdout, format, serial_line, Some(messages.clone()))?;
         let interruption = handle_signals(signals, messages.clone())?;
-        io::Result::Ok((messages, serial, interruption))
+        io::Result::Ok((messages, backtraces, serial, interruption))
     };
-    let (messages, serial, interruption) = match start() {
+    let (messages, backtraces, serial, interruption) = match start() {
         Ok(parts) => parts,
         Err(e) => {
             // The message can wait for a reader, and nobody waits for the signals.
@@ -524,12 +540,12 @@ fn exit_code(arguments: &Arguments) -> u8 {
             return EXIT_NOT_STARTED;
         }
     };
+    let panicked = Arc::clone(&lock(&interruption).panicked);
+    on_panic::set(move || panicked.store(true, Ordering::SeqCst));
     let run = || run_vm(arguments, &messages, serial, &interruption);
-    let code = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
-        // The panic has already caused a message.
-        lock(&interruption).code = Some(EXIT_FAILED);
-        EXIT_FAILED
-    });
+    // A panic has already caused a message, and a signal uses the same exit code.
+    let code = catch_unwind(AssertUnwindSafe(run)).unwrap_or(EXIT_FAILED);
+    backtraces.finish(panics::BACKTRACE_TIMEOUT);
     messages.finish(MESSAGE_TIMEOUT);
     code
 }
@@ -555,17 +571,12 @@ fn run_vm(
     let handle = machine.handle();
     lock(interruption).machine = Some(handle.clone());
     let result = match machine.run() {
-        // The process ends now, and with it what is left of the VM.
-        Err(MachineError::NotEnded(left)) if handle.has_powered_off() => {
-            messages.message(&format!(
-                "warning: the power of the VM is off, but its end is not complete: {left}"
-            ));
-            Ok(End::PoweredOff)
-        }
         Err(e) if handle.has_started() => Err(e.to_string()),
         Err(e) => Err(describe(&e, arguments.allocation)),
         Ok(end) => Ok(end),
     };
+    #[cfg(test)]
+    defects::before_report();
     let (code, timeout) = {
         let mut interruption = lock(interruption);
         let signal = interruption.signal;

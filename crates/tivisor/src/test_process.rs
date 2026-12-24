@@ -22,14 +22,25 @@ impl Process {
     /// SIGINT and SIGTERM are blocked, because the test is not on the first thread, and that one
     /// must not receive them.
     pub fn start(test: &str, value: &OsStr, stdout: Stdio, stderr: Stdio) -> Self {
+        Self::start_with(test, value, stdout, stderr, false)
+    }
+
+    /// As `start`. The user can ask for backtraces.
+    pub fn start_with(
+        test: &str,
+        value: &OsStr,
+        stdout: Stdio,
+        stderr: Stdio,
+        backtrace: bool,
+    ) -> Self {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             // Otherwise the tests keep what the standard library writes.
             .args(["--ignored", "--exact", "--nocapture", "--test-threads=1"])
             .arg(test)
             .env(VARIABLE, value)
-            .env_remove("RUST_BACKTRACE")
             .env_remove("RUST_LIB_BACKTRACE")
+            .env("RUST_BACKTRACE", if backtrace { "1" } else { "0" })
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);

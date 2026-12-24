@@ -30,6 +30,7 @@ pub mod linux;
 pub mod machine;
 mod memory;
 pub mod msix;
+pub mod on_panic;
 pub mod pci;
 mod pci_layout;
 pub mod pm_timer;
