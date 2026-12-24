@@ -24,6 +24,8 @@ mod remote;
 #[path = "common/pci.rs"]
 #[expect(dead_code, reason = "another test uses the rest")]
 mod test_device;
+#[path = "common/wait.rs"]
+mod wait;
 use boot::{READY, kernel, program_output, reboot_initramfs};
 use remote::{Output, RAM, Remote, TIMEOUT, nothing, ram};
 use test_device::TestDevice;
@@ -1370,7 +1372,7 @@ fn linux_reboots(option: &str, reason: ResetReason) {
         assert_eq!(event, Ok(Event::Reset(reason)), "{option}:\n{}", text());
     }
     handle.end();
-    let end = thread.join().unwrap().unwrap();
+    let end = wait::join(thread, TIMEOUT).unwrap();
     assert_eq!(end, End::Requested);
     let text = String::from_utf8_lossy(&output.0.lock().unwrap()).into_owned();
     let count = |part: &str| text.matches(part).count();

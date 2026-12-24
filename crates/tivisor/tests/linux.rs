@@ -31,6 +31,8 @@ mod boot;
 mod stuck;
 #[path = "common/pci.rs"]
 mod test_device;
+#[path = "common/wait.rs"]
+mod wait;
 use boot::{cpio, elf, has_no_problems, kernel, program_output};
 use test_device::{MsixSerial, TestDevice};
 
@@ -987,7 +989,7 @@ fn run(
         panic!("{failure}\n{text}");
     }
     assert_eq!(ended.vcpus.len(), machine.vcpus as usize);
-    (control.join().unwrap(), text)
+    (wait::join(control, TIMEOUT), text)
 }
 
 const COMMAND_LINE: &str = "console=ttyS0 panic=-1 reboot=t";

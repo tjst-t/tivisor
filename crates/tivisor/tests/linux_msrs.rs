@@ -31,6 +31,8 @@ use tivisor::vm::VmBuilder;
 mod common;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/wait.rs"]
+mod wait;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -172,7 +174,7 @@ fn every_msr_that_linux_writes_is_saved() {
         );
     }
     let ended = threads.end(TIMEOUT).unwrap();
-    control.join().unwrap();
+    wait::join(control, TIMEOUT);
     text.extend(output.try_iter().flatten());
     // The error has the number of the MSR.
     for failure in ended.failures {

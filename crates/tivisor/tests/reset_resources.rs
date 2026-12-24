@@ -21,6 +21,8 @@ mod common;
 mod boot;
 #[path = "common/remote.rs"]
 mod remote;
+#[path = "common/wait.rs"]
+mod wait;
 use boot::{kernel, reboot_initramfs};
 use remote::{Output, Remote, TIMEOUT, nothing};
 
@@ -203,7 +205,7 @@ fn linux_restarts_for_a_long_time() {
     after.check(before.unwrap(), 256 << 10);
     println!("load: {}", load());
     handle.end();
-    assert_eq!(thread.join().unwrap().unwrap(), End::Requested);
+    assert_eq!(wait::join(thread, TIMEOUT).unwrap(), End::Requested);
 }
 
 /// Measures the time from the request in the guest to the first instruction after it. Run

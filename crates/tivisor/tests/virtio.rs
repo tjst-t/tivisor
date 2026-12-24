@@ -24,6 +24,8 @@ mod common;
 mod boot;
 #[path = "common/remote.rs"]
 mod remote;
+#[path = "common/wait.rs"]
+mod wait;
 use boot::{cpio_files, elf, has_no_problems, kernel, program_output, virtio_rng_module};
 use remote::{Output, Remote, TIMEOUT};
 
@@ -350,7 +352,7 @@ fn linux_reads_random_numbers() {
         }
     }
     handle.end();
-    assert_eq!(thread.join().unwrap().unwrap(), End::Requested);
+    assert_eq!(wait::join(thread, TIMEOUT).unwrap(), End::Requested);
     let delays = handle.delay_statistics();
     assert_eq!(delays.count, 0, "{delays:?}");
     let text = text();

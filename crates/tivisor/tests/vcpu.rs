@@ -26,6 +26,8 @@ use tivisor::vm::{Vm, VmBuilder, VmError};
 
 #[macro_use]
 mod common;
+#[path = "common/wait.rs"]
+mod wait;
 
 const RAM_SIZE: u64 = 0x1_0000;
 const CODE: u64 = 0x1000;
@@ -1010,7 +1012,7 @@ fn move_device_and_reset(stop_on_write: bool) {
     }
     // The vCPU that asked for a reset does not run any further.
     assert_eq!(vcpu.run(&bus, &handle).unwrap(), Stop::Terminated);
-    assert_eq!(control.join().unwrap(), ControlEnd::ResetRequested);
+    assert_eq!(wait::join(control, TIMEOUT), ControlEnd::ResetRequested);
 
     let r = vcpu.registers().unwrap().general;
     assert_eq!(r.r8, 0xffff_ffff, "nothing is left at the old address");
