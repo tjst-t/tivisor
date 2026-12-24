@@ -318,6 +318,171 @@ machine_code!(
     "5: .ascii \"ready\\n\"",
 );
 
+// Enables the power button, prints, and turns the power off when the button is pressed.
+machine_code!(
+    react,
+    "mov edx, 0x602",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "3: pause",
+    "mov edx, 0x600",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 3b",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "4: hlt",
+    "jmp 4b",
+    "5: .ascii \"ready\\n\"",
+);
+
+// Prints and enables the power button only a second later. If the button was pressed before, this
+// is printed. Turns the power off when the button is pressed.
+machine_code!(
+    react_late,
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "mov edx, 0x608",
+    "in eax, dx",
+    "mov ebx, eax",
+    "2: pause",
+    "in eax, dx",
+    "sub eax, ebx",
+    "and eax, 0xffffff",
+    "cmp eax, 3579545",
+    "jb 2b",
+    "mov edx, 0x600",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 7f",
+    "lea rsi, [rip + 6f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "7:",
+    "mov edx, 0x602",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "3: pause",
+    "mov edx, 0x600",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 3b",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "4: hlt",
+    "jmp 4b",
+    "5: .ascii \"ready\\n\"",
+    "6: .ascii \"early\\n\"",
+);
+
+// Enables the power button, prints, and prints again whenever the button is pressed.
+machine_code!(
+    ignore,
+    "mov edx, 0x602",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "3: pause",
+    "mov edx, 0x600",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 3b",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "lea rsi, [rip + 6f]",
+    "mov ecx, 8",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "jmp 3b",
+    "5: .ascii \"ready\\n\"",
+    "6: .ascii \"pressed\\n\"",
+);
+
+// Enables the power button, prints, and restarts when the button is pressed.
+machine_code!(
+    restart,
+    "mov edx, 0x602",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "3: pause",
+    "mov edx, 0x600",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 3b",
+    "mov al, 0xfe",
+    "out 0x64, al",
+    "4: hlt",
+    "jmp 4b",
+    "5: .ascii \"ready\\n\"",
+);
+
+// A program for Linux that turns the power off when the power button is pressed.
+machine_code!(
+    button_init,
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 13f]",
+    "lea rsi, [rip + 12f]",
+    "mov rdx, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 14f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov ebx, eax",
+    "sub rsp, 4096",
+    "mov eax, 1", // write
+    "mov edi, 1",
+    "lea rsi, [rip + 5f]",
+    "mov edx, 16",
+    "call 4f",
+    "3: xor eax, eax", // read one event
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 24",
+    "call 4f",
+    "cmp dword ptr [rsp + 16], 0x740001", // EV_KEY, KEY_POWER
+    "jne 3b",
+    "cmp dword ptr [rsp + 20], 1", // pressed
+    "jne 3b",
+    "mov eax, 169", // reboot
+    "mov edi, 0xfee1dead",
+    "mov esi, 672274793",
+    "mov edx, 0x4321fedc", // LINUX_REBOOT_CMD_POWER_OFF
+    "call 4f",
+    "ud2",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "mov eax, 60", // exit
+    "syscall",
+    "5: .ascii \"TiVisor: ready.\\n\"",
+    "12: .asciz \"/dev\"",
+    "13: .asciz \"devtmpfs\"",
+    "14: .asciz \"/dev/input/event0\"",
+);
+
 // A program for Linux that prints and turns the power off.
 machine_code!(
     linux_init,
@@ -1472,4 +1637,151 @@ fn an_unusable_disk_is_explained() {
     writer.wait();
     let _readers = [start("--read-only-disk"), start("--read-only-disk")];
     fails(&[("--disk", &good)], "somebody else uses it");
+}
+
+/// The limit in `run.rs`.
+const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A VM with a disk that the guest can write to.
+fn run_with_disk(files: &Directory, code: &[u8]) -> Process {
+    let kernel = files.file("kernel", &bzimage(code));
+    let disk = files.file("disk", &[0; 4096]);
+    Process::start(run(&kernel, 1).arg("--disk").arg(disk))
+}
+
+fn waits(signal: &str) -> String {
+    format!(
+        "{signal}: waiting up to 30 seconds for the guest to turn its power off; another signal \
+         ends the VM at once\n"
+    )
+}
+
+/// The guest decides when it ends, also if it can react only after the signal.
+#[test]
+fn a_guest_with_a_disk_can_turn_its_power_off_after_a_signal() {
+    let files = disk_directory();
+    for (signal, _, end) in SIGNALS {
+        for code in [react(), react_late()] {
+            let mut process = run_with_disk(&files, code);
+            let output = wait_until_ready(&mut process, 1);
+            process.signal(signal);
+            let (code, _, errors) = process.finish();
+            let name = end.split(' ').next().unwrap();
+            assert_eq!((code, errors), (Some(0), waits(name)));
+            assert_eq!(join(output), b"", "the button was pressed too early");
+        }
+    }
+}
+
+#[test]
+fn linux_with_a_disk_can_turn_its_power_off_after_a_signal() {
+    let files = disk_directory();
+    let kernel = files.file("kernel", &kernel());
+    let initramfs = files.file("initramfs", &cpio("init", &elf(button_init())));
+    let disk = files.file("disk", &[0; 4096]);
+    let mut command = tivisor(&["run", "--cpus", "2", "--memory-mib", "256"]);
+    command.args(["--cmdline", "console=ttyS0 panic=-1"]);
+    command.arg("--kernel").arg(kernel).arg("--disk").arg(disk);
+    command.arg("--initramfs").arg(initramfs);
+    let mut process = Process::start(&mut command);
+    let (sender, ready) = mpsc::channel();
+    let mut output = BufReader::new(process.0.stdout.take().unwrap());
+    let reading = thread::spawn(move || {
+        let mut text = Vec::new();
+        while output.read_until(b'\n', &mut text).unwrap() > 0 {
+            if text.ends_with(b"TiVisor: ready.\r\n") {
+                let _ = sender.send(());
+            }
+        }
+        String::from_utf8_lossy(&text).into_owned()
+    });
+    let is_ready = ready.recv_timeout(TIMEOUT);
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish();
+    let output = join(reading);
+    assert!(is_ready.is_ok(), "{output}");
+    assert_eq!((code, errors), (Some(0), waits("SIGTERM")), "{output}");
+}
+
+/// The button is pressed once, however long the guest takes.
+#[test]
+fn a_guest_that_does_not_react_to_a_signal_is_ended() {
+    let files = disk_directory();
+    let mut process = run_with_disk(&files, ignore());
+    let output = wait_until_ready(&mut process, 1);
+    let start = Instant::now();
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish();
+    assert!(start.elapsed() >= POWER_OFF_TIMEOUT);
+    let expected = waits("SIGTERM")
+        + "warning: the guest did not turn its power off within 30 seconds\n\
+           SIGTERM ended the VM\n";
+    assert_eq!((code, errors), (Some(143), expected));
+    assert_eq!(join(output), b"pressed\n");
+}
+
+#[test]
+fn a_second_signal_does_not_wait_for_the_guest() {
+    let files = disk_directory();
+    let mut process = run_with_disk(&files, ignore());
+    let mut output = BufReader::new(process.0.stdout.take().unwrap());
+    let (sender, lines) = mpsc::channel();
+    let reading = thread::spawn(move || {
+        for _ in 0..2 {
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            let _ = sender.send(line);
+        }
+    });
+    let next = || lines.recv_timeout(TIMEOUT).expect("the guest prints");
+    assert_eq!(next(), "ready\n");
+    process.signal(libc::SIGINT);
+    // The first signal has had its effect.
+    assert_eq!(next(), "pressed\n");
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish();
+    join(reading);
+    let expected = waits("SIGINT") + "SIGINT ended the VM, without waiting for the guest\n";
+    assert_eq!((code, errors), (Some(130), expected));
+}
+
+/// The new VM does not know about the button, so it is pressed again.
+#[test]
+fn a_guest_that_restarts_after_a_signal_is_asked_again() {
+    let files = disk_directory();
+    let mut process = run_with_disk(&files, restart());
+    let mut output = BufReader::new(process.0.stdout.take().unwrap());
+    let (sender, lines) = mpsc::channel();
+    let reading = thread::spawn(move || {
+        let mut line = String::new();
+        while output.read_line(&mut line).unwrap() > 0 {
+            let _ = sender.send(std::mem::take(&mut line));
+        }
+    });
+    let next = || lines.recv_timeout(TIMEOUT).expect("the VM restarts");
+    assert_eq!(next(), "ready\n");
+    process.signal(libc::SIGTERM);
+    // Each of them only restarts because of the button.
+    for _ in 0..3 {
+        assert_eq!(next(), "ready\n");
+    }
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish();
+    join(reading);
+    assert_eq!(code, Some(143), "{errors}");
+    assert!(errors.starts_with(&waits("SIGTERM")), "{errors}");
+}
+
+/// A guest that cannot write to a disk has nothing to lose.
+#[test]
+fn a_guest_without_a_writable_disk_is_not_asked() {
+    let files = disk_directory();
+    let kernel = files.file("kernel", &bzimage(ignore()));
+    let disk = files.file("disk", &[0; 4096]);
+    let mut process = Process::start(run(&kernel, 1).arg("--read-only-disk").arg(disk));
+    let output = wait_until_ready(&mut process, 1);
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish();
+    assert_eq!((code, &*errors), (Some(143), "SIGTERM ended the VM\n"));
+    assert_eq!(join(output), b"");
 }

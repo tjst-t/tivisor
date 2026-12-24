@@ -429,6 +429,9 @@ pub enum PowerButtonError {
     /// for that. It is not known yet whether another VM follows, because the guest can turn its
     /// power off at the same time. The caller can try again, and then learns more.
     Ending,
+    /// The guest has not enabled the event of the button, for example early during its boot. The
+    /// caller can try again later. Only [`MachineHandle::ask_to_turn_off`] returns this.
+    NotEnabled,
 }
 
 impl fmt::Display for PowerButtonError {
@@ -437,6 +440,7 @@ impl fmt::Display for PowerButtonError {
             Self::NotRunning => "the VM does not run",
             Self::Starting => "the VM is starting, so it cannot react to the power button yet",
             Self::Ending => "the VM is ending, so it cannot react to the power button",
+            Self::NotEnabled => "the guest does not react to the power button yet",
         })
     }
 }
@@ -511,6 +515,28 @@ impl MachineHandle {
     /// the next VM does not know about it. Whoever waits for the guest to turn its power off
     /// has to press the button again after a reset.
     pub fn press_power_button(&self) -> Result<(), PowerButtonError> {
+        self.with_power(|power, _| power.press_power_button())
+    }
+
+    /// Presses the power button like [`Self::press_power_button`], but only if the guest has
+    /// enabled its event. Otherwise the guest would forget it, which is an error here.
+    ///
+    /// Returns the number of resets before this VM ([`ResetStatistics::count`]). When there are
+    /// more, the VM that knew about the button is gone. Whoever waits for the end then has to
+    /// call this again, but not before: a guest can understand a second press as something else.
+    /// That the event is enabled does not mean that a program in the guest already waits for it.
+    pub fn ask_to_turn_off(&self) -> Result<u64, PowerButtonError> {
+        let pressed =
+            |power: &PowerManagement, resets| power.press_enabled_power_button().then_some(resets);
+        self.with_power(pressed)?
+            .ok_or(PowerButtonError::NotEnabled)
+    }
+
+    /// Calls a function for the VM that runs, with the number of resets before it.
+    fn with_power<T>(
+        &self,
+        f: impl FnOnce(&PowerManagement, u64) -> T,
+    ) -> Result<T, PowerButtonError> {
         let state = self.0.lock();
         // Also if only the guest has asked for that.
         let has_to_end = state
@@ -521,8 +547,7 @@ impl MachineHandle {
             Phase::Created | Phase::Finished => Err(PowerButtonError::NotRunning),
             _ if state.end => Err(PowerButtonError::NotRunning),
             Phase::Running { power, .. } if !state.reset && !has_to_end => {
-                power.press_power_button();
-                Ok(())
+                Ok(f(power, state.statistics.count))
             }
             // It ends, but another one can follow.
             Phase::Running { .. } | Phase::Ending => Err(PowerButtonError::Ending),

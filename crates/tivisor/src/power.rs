@@ -235,6 +235,18 @@ impl PowerManagement {
         state.update_sci();
     }
 
+    /// Presses the power button if the guest has enabled its event. Returns whether it has. If
+    /// not, nothing changes, and the guest does not find an old request later.
+    pub(crate) fn press_enabled_power_button(&self) -> bool {
+        let mut state = self.lock();
+        let is_enabled = state.registers.enable & POWER_BUTTON != 0;
+        if is_enabled {
+            state.registers.status |= POWER_BUTTON;
+            state.update_sci();
+        }
+        is_enabled
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }

@@ -45,9 +45,11 @@ Arguments of run:
                       messages if this contains console=ttyS0.
 
 The serial port of the guest goes to the standard output. Messages of TiVisor go to
-the standard error, and each line begins with the name of the program. SIGINT and
-SIGTERM end the VM at once, without asking the guest. What it has not written to its
-disks yet is lost.
+the standard error, and each line begins with the name of the program.
+
+SIGINT and SIGTERM end the VM. If the guest can write to a disk, the first of them presses
+its power button and waits up to 30 seconds. What the guest has not written to its disks
+after that is lost. The next signal ends the VM at once.
 
 Exit codes of run:
   0      The guest turned the power off

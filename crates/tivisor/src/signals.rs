@@ -2,6 +2,7 @@
 
 use std::mem::MaybeUninit;
 use std::ptr;
+use std::time::Duration;
 
 /// SIGINT and SIGTERM, without those that the parent process told this one to ignore. A
 /// shell does that with SIGINT for commands in the background.
@@ -46,6 +47,18 @@ impl EndSignals {
         // SAFETY: both pointers are valid. An error is only possible for invalid signals.
         while unsafe { libc::sigwait(&self.0, &mut signal) } != 0 {}
         signal
+    }
+
+    /// The next of the signals, if there is one within this time. The result can also be `None`
+    /// earlier.
+    pub fn wait_for(&self, timeout: Duration) -> Option<libc::c_int> {
+        let timeout = libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos().into(),
+        };
+        // SAFETY: the set and the time are valid, and the information is not needed.
+        let signal = unsafe { libc::sigtimedwait(&self.0, ptr::null_mut(), &timeout) };
+        (signal > 0).then_some(signal)
     }
 }
 

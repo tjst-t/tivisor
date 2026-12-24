@@ -45,6 +45,10 @@ const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
 const MESSAGE_TIMEOUT: Duration = Duration::from_secs(2);
 /// The same if the user has sent a signal and does not want to wait.
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the guest may take to turn its power off after a signal.
+const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the power button is tried again, and how late the end of that time can be noticed.
+const POWER_OFF_INTERVAL: Duration = Duration::from_millis(100);
 /// A guest can restart as often as it likes, so this is reported at most this often.
 const RESET_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -264,7 +268,12 @@ fn describe_host(error: &HostError) -> String {
 #[derive(Default)]
 struct Interruption {
     machine: Option<MachineHandle>,
-    /// The first signal.
+    /// The guest can write to a disk, so it gets time to do that before the end.
+    asks_guest: bool,
+    /// What the first signal has asked the guest for, until the time is over.
+    request: Option<PowerOffRequest>,
+    /// The signal that ended the VM without asking the guest, or after the guest has not
+    /// reacted.
     signal: Option<libc::c_int>,
     /// The exit code, once it is known. The reason is then already among the messages.
     code: Option<u8>,
@@ -273,9 +282,20 @@ struct Interruption {
     panicked: Arc<AtomicBool>,
 }
 
+/// The guest was asked to turn its power off.
+struct PowerOffRequest {
+    /// The reason.
+    signal: libc::c_int,
+    until: Instant,
+    /// Which VM knows about it, as its number of resets. After a reset, the guest has to be
+    /// asked again.
+    asked: Option<u64>,
+}
+
 impl Interruption {
-    /// Ends the VM. If there is none, or it ends already, the user does not want to wait
-    /// any longer: returns the exit code with which the process has to end now.
+    /// Ends the VM, or asks the guest to do that. If there is no VM, it ends already, or the
+    /// guest was asked before, the user does not want to wait any longer: returns the exit code
+    /// with which the process has to end now.
     fn signal(&mut self, signal: libc::c_int, messages: &Output) -> Option<i32> {
         if self.panicked.load(Ordering::SeqCst) {
             // The message about the panic itself may come too late.
@@ -296,12 +316,59 @@ impl Interruption {
         if let Some(first) = self.signal {
             return Some(EXIT_SIGNAL + first);
         }
+        if let Some(request) = &self.request {
+            let name = signals::name(request.signal);
+            messages.message(&format!(
+                "{name} ended the VM, without waiting for the guest"
+            ));
+            return Some(EXIT_SIGNAL + request.signal);
+        }
         let Some(machine) = &self.machine else {
             return Some(EXIT_SIGNAL + signal);
         };
+        // A guest that has not run has nothing to lose.
+        if self.asks_guest && machine.has_started() {
+            messages.message(&format!(
+                "{}: waiting up to {} seconds for the guest to turn its power off; another \
+                 signal ends the VM at once",
+                signals::name(signal),
+                POWER_OFF_TIMEOUT.as_secs()
+            ));
+            self.request = Some(PowerOffRequest {
+                signal,
+                until: Instant::now() + POWER_OFF_TIMEOUT,
+                asked: None,
+            });
+            self.ask_guest(messages);
+            return None;
+        }
         machine.end();
         self.signal = Some(signal);
         None
+    }
+
+    /// Continues with the request to the guest. Returns whether it has to be called again.
+    fn ask_guest(&mut self, messages: &Output) -> bool {
+        let (Some(machine), Some(request)) = (&self.machine, &mut self.request) else {
+            return false;
+        };
+        let has_panicked = self.panicked.load(Ordering::SeqCst);
+        if has_panicked || self.code.is_some() || machine.result().is_some() {
+            // The VM or the process ends already.
+            self.request = None;
+        } else if Instant::now() >= request.until {
+            messages.message(&format!(
+                "warning: the guest did not turn its power off within {} seconds",
+                POWER_OFF_TIMEOUT.as_secs()
+            ));
+            machine.end();
+            self.signal = Some(request.signal);
+            self.request = None;
+        } else if request.asked != Some(machine.reset_statistics().count) {
+            // An error means that this VM does not react yet, or that another one follows.
+            request.asked = machine.ask_to_turn_off().ok();
+        }
+        self.request.is_some()
     }
 }
 
@@ -361,14 +428,24 @@ fn handle_signals(signals: EndSignals, messages: Output) -> io::Result<Arc<Mutex
     thread::Builder::new()
         .name("signals".into())
         .spawn(move || {
+            let mut is_asking = false;
             loop {
-                let signal = signals.wait();
+                let signal = if is_asking {
+                    signals.wait_for(POWER_OFF_INTERVAL)
+                } else {
+                    Some(signals.wait())
+                };
                 let mut shared = lock(&shared);
+                let Some(signal) = signal else {
+                    is_asking = shared.ask_guest(&messages);
+                    continue;
+                };
                 if let Some(code) = shared.signal(signal, &messages) {
                     // The lock is held, so the VM cannot start any more.
                     messages.finish(SIGNAL_TIMEOUT);
                     process::exit(code);
                 }
+                is_asking = shared.request.is_some();
             }
         })?;
     Ok(interruption)
@@ -569,7 +646,11 @@ fn run_vm(
         }
     };
     let handle = machine.handle();
-    lock(interruption).machine = Some(handle.clone());
+    {
+        let mut interruption = lock(interruption);
+        interruption.machine = Some(handle.clone());
+        interruption.asks_guest = arguments.disks.iter().any(|disk| !disk.read_only);
+    }
     let result = match machine.run() {
         Err(e) if handle.has_started() => Err(e.to_string()),
         Err(e) => Err(describe(&e, arguments.allocation)),
