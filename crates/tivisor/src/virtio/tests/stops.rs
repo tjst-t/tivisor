@@ -113,7 +113,7 @@ fn stops_lose_and_repeat_no_request() {
     let (machine, state, mut devices) = two_devices();
     let ending = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let kernel = scope.spawn(|| {
             let mut random = Random(1);
             while !ending.load(Ordering::SeqCst) {
                 if state.in_flight() > 0 {
@@ -122,7 +122,7 @@ fn stops_lose_and_repeat_no_request() {
                 (0..random.within(0..20)).for_each(|_| std::thread::yield_now());
             }
         });
-        let _end = OnDrop(|| ending.store(true, Ordering::SeqCst));
+        let end = OnDrop(|| ending.store(true, Ordering::SeqCst));
         let random = &mut Random(2);
         let mut guest = Guest::new(machine.first());
         let mut other = machine.device(SLOT + 1).start();
@@ -157,6 +157,9 @@ fn stops_lose_and_repeat_no_request() {
         assert!(kinds[..2].iter().all(|&count| count > STOPS / 100));
         state.limited.store(false, Ordering::SeqCst);
         machine.first().notify(0);
+        // From now on, only this thread ends I/O.
+        drop(end);
+        kernel.join().unwrap();
         guest.finish(&state);
     });
 }
@@ -370,15 +373,12 @@ fn results_without_bus_master_can_be_saved() {
         (4..6).for_each(|head| queue.offer_buffer(head, 64));
         device.notify(0);
         wait_until("the others", || state.waiting.lock().unwrap().len() == 2);
-        machine.memory.start_recording();
-        let _ = machine.memory.take_changed_pages();
         std::thread::scope(|scope| {
             let write = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
-            wait_until("the write", || {
-                device.config_read(COMMAND) & BUS_MASTER == 0
-            });
-            // With any change, the control thread reads the registers of all devices.
-            machine.device(SLOT + 1).enable_pci();
+            // Before that, the device thread can still write to the used ring.
+            device.wait_for_stop_during_io();
+            machine.memory.start_recording();
+            let _ = machine.memory.take_changed_pages();
             // In another order than they came.
             for (index, position) in [(2, 2), (0, 0), (3, 1), (1, 0)] {
                 let (_, io) = state.in_flight.lock().unwrap().remove(position);
@@ -388,8 +388,13 @@ fn results_without_bus_master_can_be_saved() {
         });
         // The record has the pages of the results, which are all in the buffers.
         let changed = machine.memory.take_changed_pages();
-        let pages = changed.iter().flat_map(|changed| changed.addresses());
-        assert!(pages.eq([queue.buffer(0)]));
+        let pages: Vec<_> = changed.iter().flat_map(|c| c.addresses()).collect();
+        assert_eq!(
+            pages,
+            [queue.buffer(0)],
+            "the used ring is at {:#x}",
+            queue.used()
+        );
         let stopped = devices.stop(TIMEOUT).unwrap();
         assert_eq!(queue.used_index(), 0);
         assert_eq!(device.messages(), [0; 0]);
@@ -476,6 +481,7 @@ fn a_stop_that_waits_delays_nothing_else() {
         machine.device(SLOT + 1).enable_pci();
         // The reset waits for the I/O like the stop.
         let reset = scope.spawn(|| machine.first().set_status(0));
+        device.wait_for_reset_during_io();
         std::thread::sleep(WATCH);
         assert!(!reset.is_finished());
         assert!(result.try_recv().is_err());

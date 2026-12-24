@@ -164,6 +164,7 @@ fn a_failed_device_keeps_the_reset_waiting_for_io() {
     wait_until("NEEDS_RESET", || device.status() & NEEDS_RESET != 0);
     std::thread::scope(|scope| {
         let reset = scope.spawn(|| machine.first().reset());
+        device.wait_for_reset_during_io();
         std::thread::sleep(WATCH);
         assert!(!reset.is_finished());
         state.finish_one();

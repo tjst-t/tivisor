@@ -218,6 +218,14 @@ impl Machine {
         }
     }
 
+    /// Returns when the control thread has done everything that is visible in the registers
+    /// now, except for what waits for I/O.
+    fn update(&self) {
+        // Whatever the slot is, all devices are updated. But the answer waits only for the I/O
+        // of this one, which does not exist.
+        self.finish(Some(ConfigChange::UpdatePci(Some(0))));
+    }
+
     /// Ends the VM. Returns after all devices are gone.
     fn end(mut self) -> (ControlEnd, Arc<GuestMemory>) {
         let control = self.control.take().unwrap();
@@ -417,6 +425,25 @@ impl Device<'_> {
         assert_eq!(self.status(), 0);
     }
 
+    /// Waits until another thread has reset the device, as far as that is possible before the
+    /// end of its I/O. The device does not use its queues any more.
+    fn wait_for_reset_during_io(&self) {
+        // From then on, the vector does not change any more.
+        wait_until("the reset", || {
+            let new = self.read16(common::CONFIG_VECTOR) ^ 1;
+            self.write16(common::CONFIG_VECTOR, new);
+            self.read16(common::CONFIG_VECTOR) != new
+        });
+        self.machine.update();
+    }
+
+    /// Waits until another thread has turned the bus master bit off, as far as that is
+    /// possible before the end of the I/O. The device does not use its queues any more.
+    fn wait_for_stop_during_io(&self) {
+        wait_until("the write", || self.config_read(COMMAND) & BUS_MASTER == 0);
+        self.machine.update();
+    }
+
     fn notify(&self, queue: u16) {
         let offset = pci::NOTIFY + u64::from(queue) * pci::NOTIFY_MULTIPLIER;
         self.write16(offset, queue);
@@ -560,7 +587,7 @@ impl DiskState {
         (begun, begun - in_flight.len())
     }
 
-    /// Ends the oldest I/O.
+    /// Ends the oldest I/O. There must be one, so only one thread at a time may call this.
     fn finish_one(&self) {
         // Both locks, so that no request is missing for a moment.
         let mut in_flight = self.in_flight.lock().unwrap();

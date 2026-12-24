@@ -149,12 +149,7 @@ fn a_reset_waits_for_io() {
         let queue = start_busy(&device, &state, 2);
         std::thread::scope(|scope| {
             let resets = [(); 2].map(|()| scope.spawn(|| machine.first().set_status(0)));
-            // From now on, the vector does not change any more.
-            wait_until("the reset", || {
-                let new = device.read16(common::CONFIG_VECTOR) ^ 1;
-                device.write16(common::CONFIG_VECTOR, new);
-                device.read16(common::CONFIG_VECTOR) != new
-            });
+            device.wait_for_reset_during_io();
             std::thread::sleep(WATCH);
             assert!(resets.iter().all(|r| !r.is_finished()));
             assert_eq!(device.status(), RUNNING);
@@ -239,8 +234,7 @@ fn bus_master_stops_everything() {
     let mut queue = start_busy(&device, &state, 2);
     let content = std::thread::scope(|scope| {
         let stop = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
-        let is_off = || device.config_read(COMMAND) & BUS_MASTER == 0;
-        wait_until("the write", is_off);
+        device.wait_for_stop_during_io();
         std::thread::sleep(WATCH);
         assert!(!stop.is_finished());
         // The control thread works while the vCPU waits.
@@ -278,9 +272,7 @@ fn bus_master_stops_everything() {
     wait_until("the request", || state.in_flight() == 1);
     std::thread::scope(|scope| {
         let stop = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
-        wait_until("the write", || {
-            device.config_read(COMMAND) & BUS_MASTER == 0
-        });
+        device.wait_for_stop_during_io();
         state.finish_one();
         stop.join().unwrap();
     });
