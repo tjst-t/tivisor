@@ -19,11 +19,26 @@ pub enum ConfigChange {
     /// Place the BARs and MMCONFIG again, because registers that decide about them or
     /// about a bus master have changed (S-E4). The control thread reads the registers
     /// itself.
-    UpdatePci,
+    ///
+    /// This contains the slot of the function that asks. The function does not know it,
+    /// so it uses `None`, and [`crate::pci`] fills it in. The vCPU then waits until this
+    /// function has finished the I/O that it must finish first (S-E7). With `None` it
+    /// would wait for the I/O of all functions.
+    UpdatePci(Option<u8>),
     /// Reset the VM.
     Reset,
     /// End the VM, because the guest turned its power off.
     PowerOff,
+}
+
+impl ConfigChange {
+    /// Adds which function asks for the change.
+    pub(crate) fn asked_by(self, slot: u8) -> Self {
+        match self {
+            Self::UpdatePci(_) => Self::UpdatePci(Some(slot)),
+            Self::Reset | Self::PowerOff => self,
+        }
+    }
 }
 
 /// The two kinds of addresses.
@@ -292,6 +307,10 @@ impl BusEditor {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
+
     use super::*;
 
     /// The region for the TPM, which has 6 pages.
@@ -374,6 +393,53 @@ mod tests {
         assert!(editor.insert([device(TPM + 0x1000), device(TPM)]).is_err());
         assert_eq!(mmio(&bus, TPM + 0x1004), [0xff; 2]);
         assert_eq!(mmio(&bus, TPM + 4), [4; 2]);
+    }
+
+    /// Adding a device publishes a new table too, and when that returns, the caller can
+    /// rely on it that nobody uses the old one.
+    #[test]
+    fn every_change_waits_for_accesses_that_use_the_old_table() {
+        /// Reads do not return until the test allows it.
+        struct Slow(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+        impl Device for Slow {
+            fn read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+                self.0.send(()).unwrap();
+                self.1.lock().unwrap().recv().unwrap();
+                None
+            }
+            fn write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+                None
+            }
+        }
+        const TIMEOUT: Duration = Duration::from_secs(20);
+
+        let (bus, mut editor) = bus();
+        let (entered, is_reading) = mpsc::channel();
+        let (leave, wait) = mpsc::channel();
+        let slow = Slow(entered, Mutex::new(wait));
+        editor.add_mmio(TPM, 0x1000, Arc::new(slow)).unwrap();
+        let new = AddressRange::new(TPM + 0x1000, 0x1000).unwrap();
+        let changes: [fn(&mut BusEditor, AddressRange); 2] = [
+            |editor, range| {
+                let device = (Space::Memory, range, Arc::new(Offset) as _);
+                editor.insert([device]).unwrap();
+            },
+            |editor, range| editor.remove([(Space::Memory, range)]),
+        ];
+        for change in changes {
+            let reader = bus.clone();
+            thread::spawn(move || mmio(&reader, TPM));
+            is_reading.recv_timeout(TIMEOUT).unwrap();
+            let (sender, changed) = mpsc::channel();
+            thread::spawn(move || {
+                change(&mut editor, new);
+                sender.send(editor).unwrap();
+            });
+            let result = changed.recv_timeout(Duration::from_millis(200));
+            assert!(result.is_err(), "the access has not ended");
+            leave.send(()).unwrap();
+            editor = changed.recv_timeout(TIMEOUT).unwrap();
+        }
     }
 
     #[test]

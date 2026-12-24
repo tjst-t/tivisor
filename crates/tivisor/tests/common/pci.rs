@@ -7,7 +7,7 @@ use tivisor::bus::{ConfigChange, Device};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::interrupts::Interrupts;
 use tivisor::msix::{Msix, MsixPlace};
-use tivisor::pci::{PciFunction, PciRoot};
+use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations};
 use tivisor::serial::Serial;
 
 /// Its BARs contain nothing but memory. The first 4 bytes of each are its ID.
@@ -230,7 +230,12 @@ impl PciFunction for MsixSerial {
         None
     }
 
-    fn bus_master_changed(&self, enabled: bool) {
-        self.msix.set_bus_master(enabled);
+    fn bus_master_enabled(&self, _: &mut SlowOperations) {
+        self.msix.set_bus_master(true);
+    }
+
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        self.msix.set_bus_master(false);
+        io.complete();
     }
 }

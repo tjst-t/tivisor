@@ -75,6 +75,9 @@ impl Shared {
         if let Some(control) = &state.control {
             // Under the lock, so that the last goal is also the last message.
             control.allow_delays(goal == Goal::Run);
+            if goal == Goal::End {
+                control.abandon_waits();
+            }
         }
         if goal == Goal::End {
             state.control = None;
@@ -322,7 +325,8 @@ impl VcpuThreads {
     }
 
     /// Stops all vCPUs. When this returns, none of them has a pending access, and all
-    /// changes that they asked for are done.
+    /// changes that they asked for are done. A vCPU that waits for the I/O of a device
+    /// therefore does not answer before that is finished (S-E7).
     ///
     /// The vCPUs stay paused until [`Self::resume`], also if the result is dropped. After
     /// [`ThreadsError::NoAnswer`] the request is still valid, so the owner can wait again

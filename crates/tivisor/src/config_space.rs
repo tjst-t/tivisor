@@ -266,7 +266,7 @@ impl ConfigSpace {
         for ((value, (writable, cleared_by_ones)), new) in bytes.zip(data) {
             *value = (*value & !writable | new & writable) & !(new & cleared_by_ones);
         }
-        (self.decoding() != before).then_some(ConfigChange::UpdatePci)
+        (self.decoding() != before).then_some(ConfigChange::UpdatePci(None))
     }
 }
 
@@ -307,12 +307,16 @@ mod tests {
 
         // Only the interrupt line and the command keep what the guest writes.
         let change = space.write(0, &[0xff; CONVENTIONAL_SIZE]);
-        assert_eq!(change, Some(ConfigChange::UpdatePci), "the bus master bit");
+        assert_eq!(
+            change,
+            Some(ConfigChange::UpdatePci(None)),
+            "the bus master bit"
+        );
         expected[0x3c] = 0xff;
         expected[4] = 0b111;
         assert_eq!(space.get(0), expected);
         let change = space.write(0, &[0; CONVENTIONAL_SIZE]);
-        assert_eq!(change, Some(ConfigChange::UpdatePci));
+        assert_eq!(change, Some(ConfigChange::UpdatePci(None)));
         expected[0x3c] = 0;
         expected[4] = 0;
         assert_eq!(space.get(0), expected);
@@ -433,7 +437,7 @@ mod tests {
 
     #[test]
     fn only_a_new_decoding_is_a_change() {
-        let changed = Some(ConfigChange::UpdatePci);
+        let changed = Some(ConfigChange::UpdatePci(None));
         let mut space = with_bar(2, BarKind::Memory64 { prefetchable: true }, 0x1_0000);
         let low = BARS + 8;
         // Nothing changes while the BAR is disabled.

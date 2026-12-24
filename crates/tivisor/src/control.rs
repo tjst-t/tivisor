@@ -5,16 +5,18 @@
 //! table, so the control thread never has to wait for it.
 //!
 //! A change is made at once. If the VM causes too much work in the host kernel, only
-//! the answer is delayed (D-28).
+//! the answer is delayed (D-28). The answer also waits for I/O that has to finish before
+//! the guest continues (S-E7). The control thread itself never waits for either.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
+use crate::host_work::{HostWork, UnfinishedIo, Wake};
 use crate::pci_layout::NotDetached;
 
 /// How long a BAR has to be hidden before that is reported. It is normal for a moment
@@ -24,6 +26,9 @@ const HIDDEN_BAR_DELAY: Duration = Duration::from_secs(1);
 /// The guest can cause the events about a BAR as often as it likes, so each kind is
 /// reported at most this often for each BAR.
 const EVENT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long the I/O of a device may take until that is reported (D-37).
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How a request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +45,16 @@ type Reply = mpsc::Sender<()>;
 enum Request {
     Change(ConfigChange, Reply),
     AllowDelays(bool),
+    AbandonWaits,
+    /// Look again at what is waited for.
+    Wake,
+}
+
+impl Wake for mpsc::Sender<Request> {
+    fn wake(&self) {
+        // Without a control thread nobody waits.
+        let _ = self.send(Request::Wake);
+    }
 }
 
 /// How often and how long vCPUs had to wait because of the limit for slow operations.
@@ -54,7 +69,9 @@ pub struct DelayStatistics {
 /// Sends changes to the control thread.
 #[derive(Debug, Clone)]
 pub struct ControlHandle {
-    requests: mpsc::Sender<Request>,
+    /// The strong references belong to the handles, so that the control thread notices
+    /// when the last handle is gone.
+    requests: Arc<mpsc::Sender<Request>>,
     delays: Arc<Mutex<DelayStatistics>>,
 }
 
@@ -78,10 +95,18 @@ impl ControlHandle {
     ///
     /// Without delays, a vCPU can stop soon ([`VcpuThreads`](crate::vcpu_threads::VcpuThreads)).
     /// Waiting vCPUs continue at once, because their changes are already made. The
-    /// operations still count for the limit.
+    /// operations still count for the limit. This has no effect on a vCPU that waits for
+    /// I/O.
     pub fn allow_delays(&self, allowed: bool) {
         // Without a control thread nobody waits.
         let _ = self.requests.send(Request::AllowDelays(allowed));
+    }
+
+    /// From now on, a request that would have to wait ends with [`Outcome::Terminated`]
+    /// at once, and so do those that wait already. Without this, I/O that never ends
+    /// would keep the vCPUs from ending.
+    pub(crate) fn abandon_waits(&self) {
+        let _ = self.requests.send(Request::AbandonWaits);
     }
 
     /// The delays until now.
@@ -99,6 +124,12 @@ pub enum ControlEnd {
     PoweredOff,
     /// The host kernel refused to remove a BAR. The VM must not continue, because its
     /// addresses are not what they should be (S-E5).
+    ///
+    /// All vCPUs have to end at once, and not only the one that asked for the change: the
+    /// others can still run and access the wrong addresses.
+    /// [`VcpuThreads`](crate::vcpu_threads::VcpuThreads) does that by itself, because the
+    /// request ends with [`Outcome::Terminated`]. Any other owner of vCPUs has to do it
+    /// when [`Control::run`] returns this.
     BarNotRemoved,
     /// Every [`ControlHandle`] was dropped.
     Unused,
@@ -116,6 +147,13 @@ pub enum Event {
         bar: BarId,
         /// What the host said.
         error: String,
+    },
+    /// The guest turned off the bus master bit of the device in this slot 30 seconds ago,
+    /// and I/O of the device is still not finished. The vCPU that did this waits until it
+    /// is finished or the VM ends (S-Q4, D-37).
+    IoNotFinished {
+        /// The slot.
+        slot: u8,
     },
     /// The host refused to remove a BAR, which ends the VM.
     BarNotRemoved {
@@ -153,21 +191,39 @@ impl Limit {
     }
 }
 
-struct Delayed {
+/// A request whose change is made, but that has no answer yet.
+struct Waiting {
     since: Instant,
-    until: Instant,
+    /// When the limit for slow operations allows the answer. `None` if it already does.
+    until: Option<Instant>,
+    /// The answer has to wait for the I/O of the function in this slot, whichever request
+    /// began that. Registers are read when any request arrives, so it can have been the
+    /// request of another vCPU.
+    slot: Option<u8>,
     reply: Reply,
+}
+
+/// I/O that has to finish before a vCPU can continue.
+struct Io {
+    unfinished: UnfinishedIo,
+    since: Instant,
+    reported: bool,
 }
 
 /// Handles the requests, one at a time.
 pub struct Control {
     editor: BusEditor,
     requests: mpsc::Receiver<Request>,
+    /// Sends to `requests`. Weak, because `run` ends when every handle was dropped.
+    wake: Weak<mpsc::Sender<Request>>,
     on_event: Box<dyn FnMut(Event) + Send>,
     limit: Limit,
     delays_allowed: bool,
+    /// Whether the VM is ending, so that no request may wait.
+    waits_abandoned: bool,
     /// At most one for each vCPU.
-    delayed: Vec<Delayed>,
+    waiting: Vec<Waiting>,
+    io: Vec<Io>,
     delays: Arc<Mutex<DelayStatistics>>,
     /// Since when each hidden BAR is hidden. `None` after it was reported.
     hidden: BTreeMap<BarId, Option<Instant>>,
@@ -175,6 +231,8 @@ pub struct Control {
     hidden_event: BTreeMap<BarId, Instant>,
     /// When [`Event::BarFailed`] was last sent.
     failed_event: BTreeMap<BarId, Instant>,
+    /// When [`Event::IoNotFinished`] was last sent for each slot.
+    io_event: BTreeMap<u8, Instant>,
 }
 
 impl fmt::Debug for Control {
@@ -190,6 +248,8 @@ impl Control {
     /// Takes over the bus after the initial devices were added.
     pub fn new(editor: BusEditor) -> (ControlHandle, Self) {
         let (sender, requests) = mpsc::channel();
+        let sender = Arc::new(sender);
+        let wake = Arc::downgrade(&sender);
         let delays = Arc::<Mutex<DelayStatistics>>::default();
         let handle = ControlHandle {
             requests: sender,
@@ -198,16 +258,20 @@ impl Control {
         let control = Self {
             editor,
             requests,
+            wake,
             on_event: Box::new(|_| {}),
             limit: Limit {
                 paid: Instant::now(),
             },
             delays_allowed: true,
-            delayed: Vec::new(),
+            waits_abandoned: false,
+            waiting: Vec::new(),
+            io: Vec::new(),
             delays,
             hidden: BTreeMap::new(),
             hidden_event: BTreeMap::new(),
             failed_event: BTreeMap::new(),
+            io_event: BTreeMap::new(),
         };
         (handle, control)
     }
@@ -216,7 +280,8 @@ impl Control {
     ///
     /// `f` must not block: until it returns, no request is handled, not even a power
     /// off. The guest can cause [`Event::BarHidden`] and [`Event::BarFailed`], but each
-    /// at most once a minute for each BAR.
+    /// at most once a minute for each BAR, and [`Event::IoNotFinished`] at most once a
+    /// minute for each slot.
     pub fn on_event(&mut self, f: impl FnMut(Event) + Send + 'static) {
         self.on_event = Box::new(f);
     }
@@ -236,50 +301,56 @@ impl Control {
                 }
             };
             match request {
-                Ok(Request::Change(ConfigChange::UpdatePci, reply)) => {
+                Ok(Request::Change(ConfigChange::UpdatePci(slot), reply)) => {
                     let since = Instant::now();
-                    let Ok(operations) = self.update_pci() else {
+                    let Ok(until) = self.update_pci() else {
                         return ControlEnd::BarNotRemoved;
                     };
-                    match self.limit.charge(operations, Instant::now()) {
-                        Some(until) if self.delays_allowed => self.delayed.push(Delayed {
-                            since,
-                            until,
-                            reply,
-                        }),
-                        _ => answer(&reply),
-                    }
+                    self.waiting.push(Waiting {
+                        since,
+                        until: until.filter(|_| self.delays_allowed),
+                        slot,
+                        reply,
+                    });
                 }
                 Ok(Request::Change(ConfigChange::Reset, _)) => return ControlEnd::ResetRequested,
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,
-                Ok(Request::AllowDelays(allowed)) => {
-                    self.delays_allowed = allowed;
-                    if !allowed {
-                        self.answer_delayed(|_| true);
-                    }
-                }
+                Ok(Request::AllowDelays(allowed)) => self.delays_allowed = allowed,
+                Ok(Request::AbandonWaits) => self.waits_abandoned = true,
+                Ok(Request::Wake) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return ControlEnd::Unused,
             }
             let now = Instant::now();
-            self.answer_delayed(|delayed| delayed.until <= now);
+            self.answer_requests(now);
             self.report_hidden(now);
+            self.report_io(now);
         }
     }
 
-    fn update_pci(&mut self) -> Result<u32, NotDetached> {
+    /// Returns when the limit allows the answer, unless that is now.
+    fn update_pci(&mut self) -> Result<Option<Instant>, NotDetached> {
         let Some(mut pci) = self.editor.pci.take() else {
-            return Ok(0);
+            return Ok(None);
         };
-        let result = pci.update(&mut self.editor);
+        let mut work = HostWork::new(Weak::<mpsc::Sender<_>>::clone(&self.wake));
+        let result = pci.update(&mut self.editor, &mut work);
         self.editor.pci = Some(pci);
         self.report_pci();
+        let now = Instant::now();
+        self.io.extend(work.io.into_iter().map(|unfinished| Io {
+            unfinished,
+            since: now,
+            reported: false,
+        }));
+        let until = self.limit.charge(work.operations.count(), now);
         result.inspect_err(|NotDetached { bar, error }| {
             (self.on_event)(Event::BarNotRemoved {
                 bar: *bar,
                 error: error.to_string(),
             });
-        })
+        })?;
+        Ok(until)
     }
 
     /// Reports refused BARs, and notes which BARs are hidden now.
@@ -302,10 +373,12 @@ impl Control {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        let delays = self.delayed.iter().map(|d| d.until);
+        let delays = self.waiting.iter().filter_map(|w| w.until);
         let hidden = self.hidden.iter();
+        let io = self.io.iter().filter(|io| !io.reported);
         delays
             .chain(hidden.filter_map(|(bar, &since)| Some(self.hidden_event_time(bar, since?))))
+            .chain(io.map(|io| self.io_event_time(io)))
             .min()
     }
 
@@ -316,13 +389,49 @@ impl Control {
         last.map_or(time, |&last| time.max(last + EVENT_INTERVAL))
     }
 
-    fn answer_delayed(&mut self, is_due: impl Fn(&Delayed) -> bool) {
-        for delayed in self.delayed.extract_if(.., |d| is_due(d)) {
-            let mut delays = self.delays.lock().unwrap_or_else(PoisonError::into_inner);
-            delays.count += 1;
-            delays.total += delayed.since.elapsed();
-            drop(delays);
-            answer(&delayed.reply);
+    /// Answers the requests that have nothing left to wait for.
+    fn answer_requests(&mut self, now: Instant) {
+        self.io.retain(|io| !io.unfinished.is_done());
+        for waiting in &mut self.waiting {
+            if waiting
+                .until
+                .is_some_and(|until| until <= now || !self.delays_allowed)
+            {
+                let mut delays = self.delays.lock().unwrap_or_else(PoisonError::into_inner);
+                delays.count += 1;
+                delays.total += now.duration_since(waiting.since);
+                waiting.until = None;
+            }
+        }
+        let io = &self.io;
+        let blocks = |io: &Io, slot: Option<u8>| slot.is_none_or(|s| s == io.unfinished.slot);
+        let ready = |w: &mut Waiting| w.until.is_none() && !io.iter().any(|io| blocks(io, w.slot));
+        for waiting in self.waiting.extract_if(.., ready) {
+            // The requester waits for the answer, unless its thread panicked.
+            let _ = waiting.reply.send(());
+        }
+        if self.waits_abandoned {
+            // Without an answer, a request ends with `Outcome::Terminated`.
+            self.waiting.clear();
+        }
+    }
+
+    /// When to report that this I/O takes too long.
+    fn io_event_time(&self, io: &Io) -> Instant {
+        let time = io.since + IO_TIMEOUT;
+        let last = self.io_event.get(&io.unfinished.slot);
+        last.map_or(time, |&last| time.max(last + EVENT_INTERVAL))
+    }
+
+    fn report_io(&mut self, now: Instant) {
+        for i in 0..self.io.len() {
+            let io = &self.io[i];
+            if !io.reported && now >= self.io_event_time(io) {
+                let slot = io.unfinished.slot;
+                self.io[i].reported = true;
+                self.io_event.insert(slot, now);
+                (self.on_event)(Event::IoNotFinished { slot });
+            }
         }
     }
 
@@ -341,22 +450,17 @@ impl Control {
     }
 }
 
-/// The requester waits for the answer, unless its thread panicked.
-fn answer(reply: &Reply) {
-    let _ = reply.send(());
-}
-
 #[cfg(test)]
 mod tests {
     use std::io;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;
 
     use super::*;
     use crate::address_map::AddressMap;
     use crate::bus::{Bus, Device, DeviceBus};
     use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
-    use crate::pci::{PciFunction, PciRoot};
+    use crate::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations};
     use crate::range_map::AddressRange;
 
     /// Limit for everything that must finish.
@@ -373,14 +477,18 @@ mod tests {
     const COMMAND: usize = 0x04;
     const BAR: usize = 0x10;
     const ENABLED: [u8; 1] = [0b010];
+    const BUS_MASTER: [u8; 1] = [0b100];
 
     /// A function with one 32-bit BAR, whose content is another device.
     struct Function<D> {
         space: Mutex<ConfigSpace>,
         device: D,
-        /// Slow operations that attaching the BAR needs, or `None` if the host refuses
-        /// it. Detaching needs none, and is refused in the same case.
-        operations: Mutex<Option<u32>>,
+        /// Slow operations that attaching the BAR needs, or that are made before the host
+        /// refuses it. Detaching needs none, and is refused in the same case.
+        operations: Mutex<Result<u32, u32>>,
+        /// Whether I/O is always in flight when the bus master bit is turned off.
+        busy: AtomicBool,
+        in_flight: Mutex<Vec<IoCompletion>>,
     }
 
     impl<D> Function<D> {
@@ -396,7 +504,9 @@ mod tests {
             Arc::new(Self {
                 space: Mutex::new(space),
                 device,
-                operations: Mutex::new(Some(0)),
+                operations: Mutex::new(Ok(0)),
+                busy: AtomicBool::new(false),
+                in_flight: Mutex::default(),
             })
         }
 
@@ -409,9 +519,16 @@ mod tests {
             self.write(BAR, &address.to_le_bytes())
         }
 
-        fn host_result(&self) -> io::Result<u32> {
-            let operations = *self.operations.lock().unwrap();
-            operations.ok_or(io::Error::from_raw_os_error(libc::ENOSPC))
+        fn host_result(&self) -> io::Result<()> {
+            let result = *self.operations.lock().unwrap();
+            result.map_err(|_| io::Error::from_raw_os_error(libc::ENOSPC))?;
+            Ok(())
+        }
+
+        fn finish_io(&self) {
+            let in_flight = std::mem::take(&mut *self.in_flight.lock().unwrap());
+            assert!(!in_flight.is_empty());
+            in_flight.into_iter().for_each(IoCompletion::complete);
         }
     }
 
@@ -431,11 +548,27 @@ mod tests {
         fn bar_write(&self, _: u8, offset: u64, data: &[u8]) -> Option<ConfigChange> {
             self.device.write(offset, data)
         }
-        fn attach_bar(&self, _: u8, _: AddressRange) -> io::Result<u32> {
+        fn attach_bar(
+            &self,
+            _: u8,
+            _: AddressRange,
+            operations: &mut SlowOperations,
+        ) -> io::Result<()> {
+            let (Ok(count) | Err(count)) = *self.operations.lock().unwrap();
+            operations.add(count);
             self.host_result()
         }
-        fn detach_bar(&self, _: u8, _: AddressRange) -> io::Result<u32> {
-            self.host_result().map(|_| 0)
+        fn detach_bar(&self, _: u8, _: AddressRange, _: &mut SlowOperations) -> io::Result<()> {
+            self.host_result()
+        }
+        fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
+            let (Ok(count) | Err(count)) = *self.operations.lock().unwrap();
+            operations.add(count);
+            if self.busy.load(Ordering::SeqCst) {
+                self.in_flight.lock().unwrap().push(io);
+            } else {
+                io.complete();
+            }
         }
     }
 
@@ -619,7 +752,7 @@ mod tests {
         let function = Function::new(Constant(7));
         let (bus, handle, control) = control([Arc::clone(&function) as _]);
         spawn(move || control.run());
-        *function.operations.lock().unwrap() = Some(1005);
+        *function.operations.lock().unwrap() = Ok(1005);
         let start = Instant::now();
         enable(&function, A, &handle);
         assert!(start.elapsed() >= Duration::from_millis(40));
@@ -629,7 +762,7 @@ mod tests {
 
         // This would take more than two hours. The change is already visible, and other
         // changes are made in the meantime.
-        *function.operations.lock().unwrap() = Some(1_000_000);
+        *function.operations.lock().unwrap() = Ok(1_000_000);
         let change = function.set_address(B).unwrap();
         let waiting = {
             let handle = handle.clone();
@@ -640,7 +773,7 @@ mod tests {
             waiting.recv_timeout(WATCH),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
-        *function.operations.lock().unwrap() = Some(0);
+        *function.operations.lock().unwrap() = Ok(0);
         let change = function.write(COMMAND, &[0]).unwrap();
         let other = handle.clone();
         let disabled = spawn(move || other.request(change));
@@ -652,12 +785,12 @@ mod tests {
         assert_eq!(handle.delay_statistics().count, 2);
 
         // Requests that arrive later are not delayed either.
-        *function.operations.lock().unwrap() = Some(1);
+        *function.operations.lock().unwrap() = Ok(1);
         let change = function.write(COMMAND, &ENABLED).unwrap();
         let other = handle.clone();
         let not_delayed = spawn(move || other.request(change));
         assert_eq!(not_delayed.recv_timeout(TIMEOUT), Ok(Outcome::Done));
-        *function.operations.lock().unwrap() = Some(0);
+        *function.operations.lock().unwrap() = Ok(0);
         assert_eq!(
             handle.request(function.write(COMMAND, &[0]).unwrap()),
             Outcome::Done
@@ -665,7 +798,7 @@ mod tests {
 
         // The operations are still not paid for.
         handle.allow_delays(true);
-        *function.operations.lock().unwrap() = Some(1);
+        *function.operations.lock().unwrap() = Ok(1);
         let change = function.write(COMMAND, &ENABLED).unwrap();
         let other = handle.clone();
         let waiting = spawn(move || other.request(change));
@@ -678,6 +811,189 @@ mod tests {
         assert_eq!(waiting.recv_timeout(TIMEOUT), Ok(Outcome::Done));
     }
 
+    fn is_waiting(request: &mpsc::Receiver<Outcome>) -> bool {
+        request.recv_timeout(WATCH) == Err(RecvTimeoutError::Timeout)
+    }
+
+    /// Sends a request on another thread.
+    fn send(handle: &ControlHandle, change: ConfigChange) -> mpsc::Receiver<Outcome> {
+        let handle = handle.clone();
+        spawn(move || handle.request(change))
+    }
+
+    /// The host can refuse a BAR after many operations, and the device then reverts them.
+    #[test]
+    fn a_refused_bar_counts_for_the_limit() {
+        let function = Function::new(Constant(7));
+        let (bus, handle, control) = control([Arc::clone(&function) as _]);
+        spawn(move || control.run());
+        *function.operations.lock().unwrap() = Err(1_000_000);
+        assert_eq!(function.set_address(A), None);
+        let change = function.write(COMMAND, &ENABLED).unwrap();
+        let waiting = send(&handle, change);
+        assert!(is_waiting(&waiting));
+        assert_eq!(read(&bus, A), 0xff);
+        handle.allow_delays(false);
+        assert_eq!(waiting.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+        assert_eq!(handle.delay_statistics().count, 1);
+    }
+
+    #[test]
+    fn work_for_the_bus_master_bit_counts_for_the_limit() {
+        let function = Function::new(Constant(7));
+        let (_bus, handle, control) = control([Arc::clone(&function) as _]);
+        spawn(move || control.run());
+        *function.operations.lock().unwrap() = Ok(1_000_000);
+        let change = function.write(COMMAND, &BUS_MASTER).unwrap();
+        assert_eq!(handle.request(change), Outcome::Done);
+        let change = function.write(COMMAND, &[0]).unwrap();
+        let waiting = send(&handle, change);
+        assert!(is_waiting(&waiting));
+        handle.allow_delays(false);
+        assert_eq!(waiting.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+    }
+
+    /// Two devices in the slots 1 and 2, of which the first is a bus master with I/O in
+    /// flight. The third value turns that off, and the last is the end of the thread.
+    fn busy_bus_master() -> (
+        [Arc<Function<Constant>>; 2],
+        ControlHandle,
+        ConfigChange,
+        mpsc::Receiver<ControlEnd>,
+    ) {
+        let functions = [1, 2].map(|n| Function::new(Constant(n)));
+        let (_bus, handle, control) = control(functions.each_ref().map(|f| Arc::clone(f) as _));
+        let ended = spawn(move || control.run());
+        let one = &functions[0];
+        one.busy.store(true, Ordering::SeqCst);
+        let change = one.write(COMMAND, &BUS_MASTER).unwrap().asked_by(1);
+        assert_eq!(handle.request(change), Outcome::Done);
+        let change = one.write(COMMAND, &[0]).unwrap().asked_by(1);
+        (functions, handle, change, ended)
+    }
+
+    #[test]
+    fn a_bus_master_is_off_only_after_its_io() {
+        let ([one, two], handle, off, _) = busy_bus_master();
+        let waiting = send(&handle, off);
+        wait_until(|| !one.in_flight.lock().unwrap().is_empty());
+        // Other devices can change in the meantime, and only this one is waited for.
+        assert_eq!(two.set_address(A), None);
+        let change = two.write(COMMAND, &ENABLED).unwrap().asked_by(2);
+        let other = send(&handle, change);
+        assert_eq!(other.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+        // A pause does not end the wait, because the I/O can still write to RAM.
+        handle.allow_delays(false);
+        assert!(is_waiting(&waiting));
+        one.finish_io();
+        assert_eq!(waiting.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+        assert_eq!(handle.delay_statistics().count, 0, "that is for the limit");
+
+        // The wait is over for good.
+        one.busy.store(false, Ordering::SeqCst);
+        for command in [BUS_MASTER, [0]] {
+            let change = one.write(COMMAND, &command).unwrap().asked_by(1);
+            let request = send(&handle, change);
+            assert_eq!(request.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+        }
+    }
+
+    /// The request of another vCPU arrives between the write to the register and the
+    /// request that belongs to it.
+    #[test]
+    fn the_right_request_waits_for_io_whoever_began_the_wait() {
+        let ([one, two], handle, off, _) = busy_bus_master();
+        let change = two.write(COMMAND, &BUS_MASTER).unwrap().asked_by(2);
+        let other = send(&handle, change);
+        assert_eq!(other.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+        assert_eq!(
+            one.in_flight.lock().unwrap().len(),
+            1,
+            "it was told already"
+        );
+        let waiting = send(&handle, off);
+        assert!(is_waiting(&waiting));
+        // Without a slot, a request waits for everything.
+        let unknown = send(&handle, ConfigChange::UpdatePci(None));
+        assert!(is_waiting(&unknown));
+        one.finish_io();
+        for request in [waiting, unknown] {
+            assert_eq!(request.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+        }
+    }
+
+    #[test]
+    fn io_that_never_ends_does_not_keep_the_vm() {
+        let ([one, _two], handle, off, ended) = busy_bus_master();
+        let waiting = send(&handle, off);
+        assert!(is_waiting(&waiting));
+        handle.abandon_waits();
+        assert_eq!(waiting.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
+        // Later requests do not wait either.
+        let late = send(&handle, off);
+        assert_eq!(late.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
+        drop(handle);
+        assert_eq!(ended.recv_timeout(TIMEOUT), Ok(ControlEnd::Unused));
+        // Nobody listens any more.
+        one.finish_io();
+    }
+
+    #[test]
+    fn io_that_takes_too_long_is_reported() {
+        let function = Function::new(Constant(1));
+        let (_bus, handle, mut control) = control([Arc::clone(&function) as _]);
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| sender.send(event).unwrap());
+        function.busy.store(true, Ordering::SeqCst);
+        let stop = |control: &mut Control| {
+            function.write(COMMAND, &BUS_MASTER);
+            control.update_pci().unwrap();
+            function.write(COMMAND, &[0]);
+            control.update_pci().unwrap();
+            control.io.last().unwrap().since
+        };
+        let start = stop(&mut control);
+        let event = Event::IoNotFinished { slot: 1 };
+        let ms = Duration::from_millis(1);
+        assert_eq!(control.next_deadline(), Some(start + IO_TIMEOUT));
+        control.report_io(start + IO_TIMEOUT - ms);
+        assert!(events.try_recv().is_err());
+        control.report_io(start + IO_TIMEOUT);
+        assert_eq!(events.try_recv().as_ref(), Ok(&event));
+        // Once is enough, and the wait goes on.
+        assert_eq!(control.next_deadline(), None);
+        control.answer_requests(start + IO_TIMEOUT * 100);
+        assert_eq!(control.io.len(), 1);
+
+        // The next event of this device comes later.
+        function.finish_io();
+        control.answer_requests(Instant::now());
+        assert!(control.io.is_empty());
+        stop(&mut control);
+        let next = start + IO_TIMEOUT + EVENT_INTERVAL;
+        assert_eq!(control.next_deadline(), Some(next));
+        control.report_io(next - ms);
+        assert!(events.try_recv().is_err());
+        control.report_io(next);
+        assert_eq!(events.try_recv(), Ok(event));
+        drop(handle);
+    }
+
+    /// The guest may have written the registers before the control thread exists, for
+    /// example after a restore.
+    #[test]
+    fn a_bar_that_is_hidden_at_the_start_is_reported() {
+        let function = Function::new(Constant(1));
+        function.set_address(0x1000);
+        function.write(COMMAND, &ENABLED);
+        let (_bus, _handle, mut control) = control([function as _]);
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| sender.send(event).unwrap());
+        spawn(move || control.run());
+        let hidden = Event::BarHidden(BarId { slot: 1, bar: 0 });
+        assert_eq!(events.recv_timeout(TIMEOUT), Ok(hidden));
+    }
+
     /// Otherwise a guest could avoid the limit whenever the VM is paused often.
     #[test]
     fn changes_without_delays_count_for_the_limit() {
@@ -685,7 +1001,7 @@ mod tests {
         let (_bus, handle, control) = control([Arc::clone(&function) as _]);
         spawn(move || control.run());
         handle.allow_delays(false);
-        *function.operations.lock().unwrap() = Some(1000);
+        *function.operations.lock().unwrap() = Ok(1000);
         for _ in 0..100 {
             enable(&function, A, &handle);
             handle.request(function.write(COMMAND, &[0]).unwrap());
@@ -693,7 +1009,7 @@ mod tests {
         assert_eq!(handle.delay_statistics().count, 0);
 
         handle.allow_delays(true);
-        *function.operations.lock().unwrap() = Some(1);
+        *function.operations.lock().unwrap() = Ok(1);
         let change = function.write(COMMAND, &ENABLED).unwrap();
         let waiting = spawn(move || handle.request(change));
         assert_eq!(
@@ -710,10 +1026,10 @@ mod tests {
         let start = Instant::now();
         let (_bus, handle, control) = control(functions.iter().map(|f| Arc::clone(f) as _));
         spawn(move || control.run());
-        *functions[0].operations.lock().unwrap() = Some(1000);
+        *functions[0].operations.lock().unwrap() = Ok(1000);
         for (function, i) in functions.iter().zip(0..) {
             enable(function, A + i * SIZE, &handle);
-            *function.operations.lock().unwrap() = Some(1);
+            *function.operations.lock().unwrap() = Ok(1);
         }
         let finished: Vec<_> = functions
             .into_iter()
@@ -746,7 +1062,7 @@ mod tests {
         let function = Function::new(Constant(7));
         let (_bus, handle, control) = control([Arc::clone(&function) as _]);
         spawn(move || control.run());
-        *function.operations.lock().unwrap() = Some(1_000_000);
+        *function.operations.lock().unwrap() = Ok(1_000_000);
         assert_eq!(function.set_address(A), None);
         let change = function.write(COMMAND, &ENABLED).unwrap();
         let other = handle.clone();
@@ -789,7 +1105,7 @@ mod tests {
         );
         assert!(events.recv_timeout(HIDDEN_BAR_DELAY + WATCH).is_err());
 
-        *one.operations.lock().unwrap() = None;
+        *one.operations.lock().unwrap() = Err(0);
         let change = one.set_address(C);
         // The host refuses to remove the BAR, so the VM ends.
         assert_eq!(handle.request(change.unwrap()), Outcome::Terminated);
@@ -841,7 +1157,7 @@ mod tests {
         control.update_pci().unwrap();
         two.write(COMMAND, &[0]);
         control.update_pci().unwrap();
-        *two.operations.lock().unwrap() = None;
+        *two.operations.lock().unwrap() = Err(0);
         two.write(COMMAND, &ENABLED);
         for n in 0..10 {
             two.set_address(C + n * SIZE);
@@ -858,13 +1174,13 @@ mod tests {
         let (sender, events) = mpsc::channel();
         control.on_event(move |event| sender.send(event).unwrap());
         spawn(move || control.run());
-        *function.operations.lock().unwrap() = None;
+        *function.operations.lock().unwrap() = Err(0);
         enable(&function, A, &handle);
         let event = events.try_recv().unwrap();
         assert!(matches!(event, Event::BarFailed { bar, .. } if bar.slot == 1));
         assert_eq!(read(&bus, A), 0xff);
         // The guest and the VM go on.
-        *function.operations.lock().unwrap() = Some(0);
+        *function.operations.lock().unwrap() = Ok(0);
         let change = function.set_address(B).unwrap();
         assert_eq!(handle.request(change), Outcome::Done);
         assert_eq!(read(&bus, B), 7);

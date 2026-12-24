@@ -803,7 +803,7 @@ impl PciWatch {
     }
 
     fn count(&self, change: Option<ConfigChange>) -> Option<ConfigChange> {
-        if change == Some(ConfigChange::UpdatePci) {
+        if let Some(ConfigChange::UpdatePci(_)) = change {
             self.1.updates.fetch_add(1, Ordering::Relaxed);
         }
         change

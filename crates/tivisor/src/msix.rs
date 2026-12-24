@@ -114,7 +114,7 @@ struct State {
 ///
 /// - After each write to its configuration space it calls [`Self::config_written`].
 /// - `bar_read` and `bar_write` first call [`Self::read`] and [`Self::write`].
-/// - `bus_master_changed` calls [`Self::set_bus_master`].
+/// - `bus_master_enabled` and `bus_master_disabled` call [`Self::set_bus_master`].
 pub struct Msix {
     /// Returns whether a vCPU accepted the message.
     send: Box<dyn Fn(Msi) -> bool + Send + Sync>,

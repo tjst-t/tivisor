@@ -383,6 +383,11 @@ mod tests {
         assert_eq!(step(&mut placement, &[one, two]), [(2, LOW)]);
         assert_eq!(step(&mut placement, &[one]), []);
         assert_eq!(placement.state(one.id), Some(BarState::Failed(LOW)));
+        assert_eq!(
+            placement.hidden().count(),
+            0,
+            "it does not wait for a place"
+        );
         let moved = memory(1, HIGH, MIB);
         assert_eq!(step(&mut placement, &[moved]), [(1, HIGH)]);
         // Neither does the refusal come back.

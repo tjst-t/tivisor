@@ -19,6 +19,7 @@ pub mod control;
 mod cpuid;
 mod dirty;
 pub mod host;
+mod host_work;
 pub mod interrupts;
 mod ioapic;
 pub mod linux;

@@ -12,8 +12,11 @@ use crate::address_map::{AddressMap, PCI_CONFIG};
 use crate::bars::{self, BarId, BarsDoNotFit};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::config_space::{ConfigSpace, Decoding, Identity};
+use crate::host_work::HostWork;
 use crate::pci_layout::PciLayout;
 use crate::range_map::AddressRange;
+
+pub use crate::host_work::{IoCompletion, SlowOperations};
 
 /// The address register, followed by the data register. The reset control register is
 /// at the second port.
@@ -36,7 +39,8 @@ pub trait PciFunction: Send + Sync {
     fn config_read(&self, offset: usize, data: &mut [u8]);
 
     /// Writes to the configuration space, under the same conditions. It must return
-    /// [`ConfigChange::UpdatePci`] whenever the result of `decoding` has changed.
+    /// [`ConfigChange::UpdatePci`] with `None` whenever the result of `decoding` has
+    /// changed.
     #[must_use = "the device needs this change"]
     fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange>;
 
@@ -56,22 +60,31 @@ pub trait PciFunction: Send + Sync {
     }
 
     /// Registers what the host kernel needs to know about a BAR that is about to
-    /// respond at `range`, such as eventfds and memory. Returns the number of slow
-    /// operations (D-28).
+    /// respond at `range`, such as eventfds and memory.
     ///
     /// After an error the BAR does not respond, and nothing may stay registered. The
     /// device counts as broken (S-E5). A device that works without the registration
     /// should do so instead of returning an error.
-    fn attach_bar(&self, bar: u8, range: AddressRange) -> io::Result<u32> {
-        let _ = (bar, range);
-        Ok(0)
+    fn attach_bar(
+        &self,
+        bar: u8,
+        range: AddressRange,
+        operations: &mut SlowOperations,
+    ) -> io::Result<()> {
+        let _ = (bar, range, operations);
+        Ok(())
     }
 
     /// Reverts `attach_bar`. An error ends the VM. vCPUs can still access the BAR
     /// until this returns, and a moment longer.
-    fn detach_bar(&self, bar: u8, range: AddressRange) -> io::Result<u32> {
-        let _ = (bar, range);
-        Ok(0)
+    fn detach_bar(
+        &self,
+        bar: u8,
+        range: AddressRange,
+        operations: &mut SlowOperations,
+    ) -> io::Result<()> {
+        let _ = (bar, range, operations);
+        Ok(())
     }
 
     /// Called after some BARs of the function began to respond at new addresses.
@@ -79,10 +92,24 @@ pub trait PciFunction: Send + Sync {
     /// at all of them once.
     fn bars_attached(&self) {}
 
-    /// Called after the guest changed whether the function may access RAM and send
-    /// interrupts (S-E7). At first it may not.
-    fn bus_master_changed(&self, enabled: bool) {
-        let _ = enabled;
+    /// Called after the guest allowed the function to access RAM and to send interrupts
+    /// (S-E7). At first it may not. A device with queues must look at all of them once.
+    ///
+    /// I/O from before the last call of `bus_master_disabled` can still be in flight.
+    fn bus_master_enabled(&self, operations: &mut SlowOperations) {
+        let _ = operations;
+    }
+
+    /// Called after the guest forbade what `bus_master_enabled` allows.
+    ///
+    /// The function starts no more I/O and sends no more interrupts. It does not wait for
+    /// the I/O that is in flight now. When all of that is finished, it calls
+    /// [`IoCompletion::complete`], and the vCPU that wrote the register continues. If
+    /// there is none, it does so at once. It writes the results of this I/O to the queues
+    /// only after the next call of `bus_master_enabled`.
+    fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
+        let _ = operations;
+        io.complete();
     }
 }
 
@@ -193,7 +220,7 @@ impl PciRoot {
         };
         editor.add_ports(CONFIG_PORTS, CONFIG_PORTS_LEN.into(), Arc::new(ports))?;
         let mut layout = PciLayout::new(root);
-        let result = layout.update(editor);
+        let result = layout.update(editor, &mut HostWork::without_control());
         result.expect("nothing was attached that could fail to detach");
         editor.pci = Some(layout);
         Ok(())
@@ -210,31 +237,33 @@ impl PciRoot {
         self.host_bridge.mmconfig_enabled()
     }
 
-    /// Finds the function and the register for an offset in MMCONFIG. Nothing is found
-    /// where no function exists and for accesses that are not allowed.
-    fn find(&self, offset: u64, len: usize) -> Option<(&dyn PciFunction, usize)> {
+    /// Finds the slot, the function and the register for an offset in MMCONFIG. Nothing
+    /// is found where no function exists and for accesses that are not allowed.
+    fn find(&self, offset: u64, len: usize) -> Option<(u8, &dyn PciFunction, usize)> {
         let register = (offset & 0xfff) as usize;
         if !matches!(len, 1 | 2 | 4) || register % 4 + len > 4 {
             return None;
         }
         let function = offset >> 12 & 0b111;
         // This includes the bus number, so devices on other buses are not found.
-        let slot = usize::try_from(offset >> 15).ok()?;
+        let slot = u8::try_from(offset >> 15).ok()?;
         if function != 0 {
             return None;
         }
-        Some((&**self.slots.get(slot)?.as_ref()?, register))
+        let found = self.slots.get(usize::from(slot))?.as_ref()?;
+        Some((slot, &**found, register))
     }
 
     fn read(&self, offset: u64, data: &mut [u8]) {
-        if let Some((function, register)) = self.find(offset, data.len()) {
+        if let Some((_, function, register)) = self.find(offset, data.len()) {
             function.config_read(register, data);
         }
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
-        let (function, register) = self.find(offset, data.len())?;
-        function.config_write(register, data)
+        let (slot, function, register) = self.find(offset, data.len())?;
+        let change = function.config_write(register, data)?;
+        Some(change.asked_by(slot))
     }
 }
 
@@ -292,7 +321,7 @@ impl PciFunction for HostBridge {
         let before = Self::is_enabled(&space);
         let change = space.write(offset, data);
         let changed = Self::is_enabled(&space) != before;
-        change.or(changed.then_some(ConfigChange::UpdatePci))
+        change.or(changed.then_some(ConfigChange::UpdatePci(None)))
     }
 
     fn decoding(&self) -> Decoding {
@@ -436,10 +465,11 @@ mod tests {
             let Some(change) = change else {
                 return false;
             };
-            assert_eq!(change, ConfigChange::UpdatePci);
+            assert!(matches!(change, ConfigChange::UpdatePci(Some(0 | SLOT))));
             let mut editor = self.editor.lock().unwrap();
             let mut layout = editor.pci.take().unwrap();
-            layout.update(&mut editor).unwrap();
+            let mut work = HostWork::without_control();
+            layout.update(&mut editor, &mut work).unwrap();
             editor.pci = Some(layout);
             true
         }
@@ -576,6 +606,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Without the slot, a vCPU would wait for the I/O of other devices.
+    #[test]
+    fn a_change_says_which_function_asks_for_it() {
+        let machine = Machine::new();
+        let command = register(0x04);
+        let change = |slot, on: bool| {
+            let expected = Some(ConfigChange::UpdatePci(Some(slot)));
+            (expected, [u8::from(on) << 2])
+        };
+        let (expected, data) = change(SLOT, true);
+        machine.set_address(command.port_address());
+        assert_eq!(machine.bus.port_write(DATA_PORT, &data), expected);
+        let (expected, data) = change(SLOT, false);
+        let address = command.mmconfig_address();
+        assert_eq!(machine.bus.mmio_write(address, &data), expected);
     }
 
     #[test]
@@ -739,6 +786,15 @@ mod tests {
         }
         assert!(!set(4, &[1]));
         assert_eq!(read(4), 1);
+        // Every bit of the address counts, and the register keeps those that exist.
+        for bit in 0..7 {
+            assert!(!set(4, &[1 << bit]));
+            assert_eq!(read(4), 1 << bit);
+        }
+        assert!(!set(4, &[0x5a, 0xff, 0xff, 0xff]));
+        assert_eq!(read(4), 0x5a);
+        assert!(!set(4, &[0xff; 4]));
+        assert_eq!(read(4), 0x7f);
         assert!(set(4, &[0; 4]));
         // One byte is enough, and reserved bits stay 0.
         assert!(!set(0, &[0]));
@@ -763,7 +819,7 @@ mod tests {
         assert_eq!(change(CONFIG_PORTS, 0x8000_0060), None);
         assert_eq!(
             change(DATA_PORT, 0xe000_0001),
-            Some(ConfigChange::UpdatePci)
+            Some(ConfigChange::UpdatePci(Some(0)))
         );
 
         // A layout without MMCONFIG cannot have PCI.

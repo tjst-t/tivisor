@@ -3,7 +3,7 @@
 //! These tests fail, rather than being skipped, when `/dev/kvm` is unavailable.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use std::{array, io, thread};
 
@@ -12,7 +12,7 @@ use tivisor::bus::{Bus, ConfigChange, DeviceBus};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::control::{Control, ControlEnd};
 use tivisor::host::Host;
-use tivisor::pci::{PciFunction, PciRoot};
+use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations};
 use tivisor::range_map::AddressRange;
 use tivisor::topology::{Topology, TopologyError};
 use tivisor::vcpu::{ExitReason, Registers, Vcpu};
@@ -298,6 +298,10 @@ struct Function {
     space: Mutex<ConfigSpace>,
     /// How many slow operations each move counts as.
     operations: u32,
+    /// Whether the host refuses to remove the BAR.
+    refuse_detach: AtomicBool,
+    /// I/O that is in flight since the bus master bit was turned off.
+    io: Mutex<Option<IoCompletion>>,
 }
 
 impl PciFunction for Function {
@@ -314,8 +318,23 @@ impl PciFunction for Function {
         data.fill(0x55);
         None
     }
-    fn attach_bar(&self, _: u8, _: AddressRange) -> io::Result<u32> {
-        Ok(self.operations)
+    fn attach_bar(
+        &self,
+        _: u8,
+        _: AddressRange,
+        operations: &mut SlowOperations,
+    ) -> io::Result<()> {
+        operations.add(self.operations);
+        Ok(())
+    }
+    fn detach_bar(&self, _: u8, _: AddressRange, _: &mut SlowOperations) -> io::Result<()> {
+        if self.refuse_detach.load(Ordering::SeqCst) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(())
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        *self.io.lock().unwrap() = Some(io);
     }
 }
 
@@ -367,6 +386,8 @@ impl Guest {
         let function = Arc::new(Function {
             space: Mutex::new(space),
             operations,
+            refuse_detach: AtomicBool::new(false),
+            io: Mutex::new(None),
         });
         let mut root = PciRoot::new();
         root.add(1, Arc::clone(&function) as _).unwrap();
@@ -395,13 +416,24 @@ impl Guest {
     /// Lets the vCPUs begin with their roles.
     fn started(roles: &[Role], operations: u32, on_event: OnEvent) -> Self {
         let mut guest = Self::new(roles, operations, on_event);
-        guest.threads.resume(TIMEOUT).unwrap();
+        guest.start(roles);
+        guest
+    }
+
+    fn start(&mut self, roles: &[Role]) {
+        self.threads.resume(TIMEOUT).unwrap();
         let ready = roles.iter().filter(|&&r| (r as u8) < 10).count();
         wait_until("all vCPUs are ready", || {
-            guest.words::<1>(READY) == [ready as u32]
+            self.words::<1>(READY) == [ready as u32]
         });
-        guest.vm.write_ram(GO, &[1]).unwrap();
-        guest
+        self.vm.write_ram(GO, &[1]).unwrap();
+    }
+
+    /// Waits until a vCPU waits for the I/O of the function.
+    fn wait_for_io(&self) {
+        wait_until("the bus master bit is turned off", || {
+            self.function.io.lock().unwrap().is_some()
+        });
     }
 
     fn words<const N: usize>(&self, address: u64) -> [u32; N] {
@@ -778,6 +810,86 @@ fn a_blocked_device_is_reported_and_the_request_stays_valid() {
     guest.wait_for_progress(|i| i < 2);
     let (failures, _) = guest.end();
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// The other vCPUs must not go on with a BAR at an address where it should not be.
+#[test]
+fn all_vcpus_end_if_a_bar_cannot_be_removed() {
+    let roles = [Role::Compute, Role::MoveBar, Role::Halt, Role::ReadPort];
+    let guest = Guest::started(&roles, 0, no_event());
+    guest.wait_for_progress(|i| i != 2);
+    guest.function.refuse_detach.store(true, Ordering::SeqCst);
+    let end = guest.control_end.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(end, ControlEnd::BarNotRemoved);
+    // The owner does nothing. Each thread drops the bus when it ends.
+    wait_until("all threads have ended", || {
+        Arc::strong_count(&guest.bus) == 1
+    });
+    let ended = guest.threads.end(TIMEOUT).unwrap();
+    assert!(ended.failures.is_empty(), "{:?}", ended.failures);
+}
+
+/// A guest whose vCPU 1 has turned off the bus master bit, while I/O is in flight.
+fn waits_for_io() -> Guest {
+    let function = Arc::new(OnceLock::<Arc<Function>>::new());
+    let events = AtomicU32::new(0);
+    let on_event = {
+        let function = Arc::clone(&function);
+        move || {
+            // Like a guest that turns the bit on and off all the time.
+            let on = events.fetch_add(1, Ordering::SeqCst).is_multiple_of(2);
+            let command = [0b010 | u8::from(on) << 2];
+            function.get().unwrap().config_write(0x04, &command)
+        }
+    };
+    let roles = [Role::Compute, Role::Event, Role::Halt];
+    let mut guest = Guest::new(&roles, 0, Box::new(on_event));
+    assert!(function.set(Arc::clone(&guest.function)).is_ok());
+    guest.start(&roles);
+    guest.wait_for_io();
+    guest
+}
+
+#[test]
+fn a_pause_waits_for_the_io_that_a_vcpu_waits_for() {
+    let mut guest = waits_for_io();
+    let finish_io = |guest: &Guest| {
+        let io = guest.function.io.lock().unwrap().take();
+        io.map(IoCompletion::complete).is_some()
+    };
+    for _ in 0..20 {
+        let short = Duration::from_millis(20);
+        // On a busy host, the other vCPUs can need longer.
+        wait_until("only the vCPU that waits for I/O is missing", || {
+            let error = guest.threads.pause(short).unwrap_err();
+            let ThreadsError::NoAnswer(missing) = error else {
+                panic!("{error}")
+            };
+            assert!(missing.contains(&1), "{missing:?}");
+            missing.len() == 1
+        });
+        // The owner gives up, and the VM goes on (D-37).
+        guest.threads.resume(TIMEOUT).unwrap();
+        assert!(finish_io(&guest));
+        guest.wait_for_io();
+    }
+    // The pause is still possible, once the I/O is finished.
+    assert!(guest.threads.pause(Duration::from_millis(20)).is_err());
+    assert!(finish_io(&guest));
+    guest.threads.pause(TIMEOUT).unwrap();
+    let (failures, end) = guest.end();
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(end, ControlEnd::Unused);
+}
+
+#[test]
+fn all_threads_end_during_io_that_never_ends() {
+    let guest = waits_for_io();
+    let function = Arc::clone(&guest.function);
+    let (failures, end) = guest.end();
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(end, ControlEnd::Unused);
+    assert!(function.io.lock().unwrap().is_some());
 }
 
 #[test]

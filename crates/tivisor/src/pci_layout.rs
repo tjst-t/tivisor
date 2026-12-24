@@ -8,6 +8,7 @@ use crate::address_map::PCI_CONFIG;
 use crate::bars::{BarId, Placement, Wanted, place};
 use crate::bus::{BusEditor, ConfigChange, Device, Space};
 use crate::config_space::Decoding;
+use crate::host_work::{HostWork, SlowOperations};
 use crate::pci::{Mmconfig, PciFunction, PciRoot, SLOTS};
 use crate::range_map::AddressRange;
 
@@ -42,20 +43,24 @@ impl PciLayout {
         }
     }
 
-    /// Makes the VM agree with the registers of all functions. Returns how many slow
-    /// operations of the host kernel this needed.
+    /// Makes the VM agree with the registers of all functions, and adds to `work` what
+    /// that needed.
     ///
     /// If a register changes while this runs, its function asks for another update.
-    pub(crate) fn update(&mut self, editor: &mut BusEditor) -> Result<u32, NotDetached> {
+    pub(crate) fn update(
+        &mut self,
+        editor: &mut BusEditor,
+        work: &mut HostWork,
+    ) -> Result<(), NotDetached> {
         let root = Arc::clone(&self.root);
         let functions: Vec<_> = root
             .functions()
             .map(|(slot, function)| (slot, function, function.decoding()))
             .collect();
-        self.tell_bus_masters(&functions, false);
-        let operations = self.move_bars(&functions, editor)?;
-        self.tell_bus_masters(&functions, true);
-        Ok(operations)
+        self.tell_bus_masters(&functions, false, work);
+        self.move_bars(&functions, editor, &mut work.operations)?;
+        self.tell_bus_masters(&functions, true, work);
+        Ok(())
     }
 
     /// The BARs that the host refused since the last call.
@@ -69,12 +74,17 @@ impl PciLayout {
     }
 
     /// Tells the functions whose bus master bit has changed to `enabled`.
-    fn tell_bus_masters(&mut self, functions: &[Function], enabled: bool) {
+    fn tell_bus_masters(&mut self, functions: &[Function], enabled: bool, work: &mut HostWork) {
         for (slot, function, decoding) in functions {
             let told = &mut self.bus_masters[usize::from(*slot)];
             if decoding.bus_master == enabled && *told != enabled {
                 *told = enabled;
-                function.bus_master_changed(enabled);
+                if enabled {
+                    function.bus_master_enabled(&mut work.operations);
+                } else {
+                    let io = work.wait_for_io(*slot);
+                    function.bus_master_disabled(&mut work.operations, io);
+                }
             }
         }
     }
@@ -83,7 +93,8 @@ impl PciLayout {
         &mut self,
         functions: &[Function],
         editor: &mut BusEditor,
-    ) -> Result<u32, NotDetached> {
+        operations: &mut SlowOperations,
+    ) -> Result<(), NotDetached> {
         let find = |id: BarId| {
             let mut functions = functions.iter();
             let found = functions.find(|(slot, ..)| *slot == id.slot);
@@ -97,16 +108,14 @@ impl PciLayout {
             .collect();
         let ports = [windows.ports];
         let wanted = wanted(functions, &memory, &ports);
-        let mut operations = 0u32;
         loop {
             let mut next = place(&wanted, &self.placement);
             let mmconfig = self.root.mmconfig_enabled();
 
             let gone = self.placement.visible_only_here(&next);
             for &(id, _, range) in &gone {
-                let result = find(id).detach_bar(id.bar, range);
-                let count = result.map_err(|error| NotDetached { bar: id, error })?;
-                operations = operations.saturating_add(count);
+                let result = find(id).detach_bar(id.bar, range, operations);
+                result.map_err(|error| NotDetached { bar: id, error })?;
             }
             let mut ranges: Vec<_> = gone.iter().map(|&(_, space, r)| (space, r)).collect();
             if self.mmconfig && !mmconfig {
@@ -123,12 +132,10 @@ impl PciLayout {
             let mut devices = Vec::new();
             for (id, space, range) in next.visible_only_here(&self.placement) {
                 let function = find(id);
-                match function.attach_bar(id.bar, range) {
-                    Ok(count) => {
-                        operations = operations.saturating_add(count);
+                match function.attach_bar(id.bar, range, operations) {
+                    Ok(()) => {
                         let function = Arc::clone(function);
-                        let bar = id.bar;
-                        devices.push((space, range, Arc::new(BarDevice { function, bar }) as _));
+                        devices.push((space, range, Arc::new(BarDevice { function, id }) as _));
                         if moved.last() != Some(&id.slot) {
                             moved.push(id.slot);
                         }
@@ -156,7 +163,7 @@ impl PciLayout {
             }
             // Another BAR may be able to use the place of one that was refused.
             if !refused {
-                return Ok(operations);
+                return Ok(());
             }
         }
     }
@@ -197,16 +204,18 @@ fn wanted<'a>(
 /// Connects a visible BAR to its function.
 struct BarDevice {
     function: Arc<dyn PciFunction>,
-    bar: u8,
+    id: BarId,
 }
 
 impl Device for BarDevice {
     fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
-        self.function.bar_read(self.bar, offset, data)
+        let change = self.function.bar_read(self.id.bar, offset, data)?;
+        Some(change.asked_by(self.id.slot))
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
-        self.function.bar_write(self.bar, offset, data)
+        let change = self.function.bar_write(self.id.bar, offset, data)?;
+        Some(change.asked_by(self.id.slot))
     }
 }
 
@@ -227,14 +236,22 @@ mod tests {
     use crate::address_map::AddressMap;
     use crate::bus::{Bus, DeviceBus};
     use crate::config_space::{Bar, BarKind, ConfigSpace, Identity};
+    use crate::host_work::IoCompletion;
 
     const LOW: u64 = 0xc000_0000;
     const SIZE: u64 = 0x1000;
+    /// Slow operations of a call, all different.
+    const ATTACH: u32 = 3;
+    const DETACH: u32 = 2;
+    const REFUSED: u32 = 100;
+    const BUS_MASTER_ON: u32 = 1000;
+    const BUS_MASTER_OFF: u32 = 10_000;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Call {
-        Attach(u8, u64),
-        Detach(u8, u64),
+        /// Slot, index of the BAR, address.
+        Attach(u8, u8, u64),
+        Detach(u8, u8, u64),
         Attached(u8),
         BusMaster(u8, bool),
     }
@@ -249,9 +266,14 @@ mod tests {
         /// Used to see which devices respond during a call.
         bus: Option<DeviceBus>,
         responding: Vec<(Call, Vec<u8>)>,
+        /// I/O that is still in flight.
+        io: Vec<IoCompletion>,
     }
 
-    /// A function whose BAR reads as its slot.
+    /// The second BAR of each function.
+    const OTHER: u8 = 2;
+
+    /// A function with two BARs, which read as the slot plus 16 times the index.
     struct Fake {
         slot: u8,
         space: Mutex<ConfigSpace>,
@@ -284,29 +306,53 @@ mod tests {
         fn decoding(&self) -> Decoding {
             self.space.lock().unwrap().decoding()
         }
-        fn bar_read(&self, _: u8, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
-            data.fill(self.slot);
+        fn bar_read(&self, bar: u8, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
+            data.fill(self.slot + bar * 16);
             None
         }
-        fn attach_bar(&self, _: u8, range: AddressRange) -> io::Result<u32> {
-            let host = self.record(Attach(self.slot, range.start()));
+        fn bar_write(&self, bar: u8, _: u64, data: &[u8]) -> Option<ConfigChange> {
+            assert_eq!(data, [bar]);
+            Some(ConfigChange::UpdatePci(None))
+        }
+        fn attach_bar(
+            &self,
+            bar: u8,
+            range: AddressRange,
+            operations: &mut SlowOperations,
+        ) -> io::Result<()> {
+            assert_eq!(range.len(), SIZE);
+            let host = self.record(Attach(self.slot, bar, range.start()));
             if host.refuse_attach.contains(&range.start()) {
+                operations.add(REFUSED);
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
-            Ok(3)
+            operations.add(ATTACH);
+            Ok(())
         }
-        fn detach_bar(&self, _: u8, range: AddressRange) -> io::Result<u32> {
-            let host = self.record(Detach(self.slot, range.start()));
+        fn detach_bar(
+            &self,
+            bar: u8,
+            range: AddressRange,
+            operations: &mut SlowOperations,
+        ) -> io::Result<()> {
+            assert_eq!(range.len(), SIZE);
+            let host = self.record(Detach(self.slot, bar, range.start()));
             if host.refuse_detach {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             }
-            Ok(2)
+            operations.add(DETACH);
+            Ok(())
         }
         fn bars_attached(&self) {
             drop(self.record(Attached(self.slot)));
         }
-        fn bus_master_changed(&self, enabled: bool) {
-            drop(self.record(BusMaster(self.slot, enabled)));
+        fn bus_master_enabled(&self, operations: &mut SlowOperations) {
+            drop(self.record(BusMaster(self.slot, true)));
+            operations.add(BUS_MASTER_ON);
+        }
+        fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
+            self.record(BusMaster(self.slot, false)).io.push(io);
+            operations.add(BUS_MASTER_OFF);
         }
     }
 
@@ -326,7 +372,9 @@ mod tests {
                 .map(|slot| {
                     let mut space = ConfigSpace::new(&Identity::default());
                     let kind = BarKind::Memory64 { prefetchable: true };
-                    space.add_bar(0, Bar { kind, size: SIZE });
+                    for index in [0, OTHER] {
+                        space.add_bar(index, Bar { kind, size: SIZE });
+                    }
                     let function = Arc::new(Fake {
                         slot,
                         space: Mutex::new(space),
@@ -346,30 +394,46 @@ mod tests {
             }
         }
 
-        fn update(&mut self) -> Result<u32, NotDetached> {
+        fn update(&mut self) -> Result<HostWork, NotDetached> {
             let mut layout = self.editor.pci.take().unwrap();
-            let result = layout.update(&mut self.editor);
+            let mut work = HostWork::without_control();
+            let result = layout.update(&mut self.editor, &mut work);
             self.editor.pci = Some(layout);
-            result
+            result.map(|()| work)
         }
 
-        /// Sets the command and the address of a function, and returns the calls that
-        /// an update makes and the number of operations.
+        /// Updates, and returns the calls and the number of operations.
+        fn calls(&mut self) -> (Vec<Call>, u32) {
+            let operations = self.update().unwrap().operations.count();
+            let calls = std::mem::take(&mut self.host.lock().unwrap().calls);
+            (calls, operations)
+        }
+
+        fn write_address(&self, slot: u8, bar: u8, address: u64) {
+            let function = &self.functions[usize::from(slot) - 1];
+            let register = 0x10 + usize::from(bar) * 4;
+            let [low, high] = [address as u32, (address >> 32) as u32];
+            let _ = function.config_write(register, &low.to_le_bytes());
+            let _ = function.config_write(register + 4, &high.to_le_bytes());
+        }
+
+        /// Sets the command and the address of the first BAR of a function, and returns
+        /// the calls that an update makes and the number of operations.
         fn set(&mut self, slot: u8, command: u8, address: u64) -> (Vec<Call>, u32) {
             let function = &self.functions[usize::from(slot) - 1];
             let _ = function.config_write(0x04, &[command]);
-            let [low, high] = [address as u32, (address >> 32) as u32];
-            let _ = function.config_write(0x10, &low.to_le_bytes());
-            let _ = function.config_write(0x14, &high.to_le_bytes());
-            let operations = self.update().unwrap();
-            let calls = std::mem::take(&mut self.host.lock().unwrap().calls);
-            (calls, operations)
+            self.write_address(slot, 0, address);
+            self.calls()
         }
 
         fn read(&self, address: u64) -> u8 {
             let mut data = [0xff];
             assert_eq!(self.bus.mmio_read(address, &mut data), None);
             data[0]
+        }
+
+        fn hidden(&self) -> Vec<BarId> {
+            self.editor.pci.as_ref().unwrap().hidden().collect()
         }
 
         fn failures(&mut self) -> Vec<u8> {
@@ -386,21 +450,21 @@ mod tests {
         let (a, b) = (LOW, LOW + SIZE);
         assert_eq!(
             machine.set(1, MEMORY, a),
-            (vec![Attach(1, a), Attached(1)], 3)
+            (vec![Attach(1, 0, a), Attached(1)], 3)
         );
         assert_eq!(
             machine.set(2, MEMORY, b),
-            (vec![Attach(2, b), Attached(2)], 3)
+            (vec![Attach(2, 0, b), Attached(2)], 3)
         );
-        assert_eq!(machine.set(1, MEMORY, b), (vec![Detach(1, a)], 2));
+        assert_eq!(machine.set(1, MEMORY, b), (vec![Detach(1, 0, a)], 2));
         assert_eq!((machine.read(a), machine.read(b)), (0xff, 2));
 
         // Moving the second BAR also makes the first appear.
         machine.host.lock().unwrap().bus = Some(machine.bus.clone());
         let calls = [
-            Detach(2, b),
-            Attach(1, b),
-            Attach(2, a),
+            Detach(2, 0, b),
+            Attach(1, 0, b),
+            Attach(2, 0, a),
             Attached(1),
             Attached(2),
         ];
@@ -421,8 +485,81 @@ mod tests {
             ]
         );
         assert_eq!(machine.set(2, MEMORY, a), (vec![], 0), "nothing changes");
-        assert_eq!(machine.set(2, 0, a), (vec![Detach(2, a)], 2));
+        assert_eq!(machine.set(2, 0, a), (vec![Detach(2, 0, a)], 2));
         assert_eq!((machine.read(a), machine.read(b)), (0xff, 1));
+    }
+
+    #[test]
+    fn each_bar_is_passed_with_its_index() {
+        let mut machine = Machine::new();
+        let at = |n| LOW + n * SIZE;
+        for (slot, bar, n) in [(1, 0, 0), (1, OTHER, 1), (2, 0, 2), (2, OTHER, 3)] {
+            machine.write_address(slot, bar, at(n));
+        }
+        for function in &machine.functions {
+            let _ = function.config_write(0x04, &[MEMORY]);
+        }
+        // Each device looks at its queues once, whatever the number of its BARs is.
+        let calls = [
+            Attach(1, 0, at(0)),
+            Attach(1, OTHER, at(1)),
+            Attach(2, 0, at(2)),
+            Attach(2, OTHER, at(3)),
+            Attached(1),
+            Attached(2),
+        ];
+        assert_eq!(machine.calls(), (calls.to_vec(), 4 * ATTACH));
+        let values = [0, 1, 2, 3].map(|n| machine.read(at(n)));
+        assert_eq!(values, [1, 0x21, 2, 0x22]);
+        // A write reaches the same BAR, and the change says who asks.
+        for (n, bar, slot) in [(0, 0, 1), (1, OTHER, 1), (2, 0, 2), (3, OTHER, 2)] {
+            let change = machine.bus.mmio_write(at(n), &[bar]);
+            assert_eq!(change, Some(ConfigChange::UpdatePci(Some(slot))));
+        }
+
+        // Only one BAR moves.
+        machine.write_address(1, OTHER, at(4));
+        let calls = [
+            Detach(1, OTHER, at(1)),
+            Attach(1, OTHER, at(4)),
+            Attached(1),
+        ];
+        assert_eq!(machine.calls(), (calls.to_vec(), DETACH + ATTACH));
+        assert_eq!((machine.read(at(0)), machine.read(at(4))), (1, 0x21));
+        let calls = [Detach(1, 0, at(0)), Detach(1, OTHER, at(4))];
+        assert_eq!(machine.set(1, 0, 0), (calls.to_vec(), 2 * DETACH));
+    }
+
+    /// A refusal costs as much as the device did before it.
+    #[test]
+    fn a_refused_bar_counts_and_is_not_hidden() {
+        let mut machine = Machine::new();
+        machine.set(1, MEMORY, LOW);
+        assert_eq!(
+            machine.hidden(),
+            [BarId {
+                slot: 1,
+                bar: OTHER
+            }]
+        );
+        machine.host.lock().unwrap().refuse_attach = vec![LOW + 2 * SIZE];
+        machine.write_address(1, OTHER, LOW + 2 * SIZE);
+        let (calls, operations) = machine.set(1, MEMORY, LOW + SIZE);
+        assert_eq!(
+            calls,
+            [
+                Detach(1, 0, LOW),
+                Attach(1, 0, LOW + SIZE),
+                Attach(1, OTHER, LOW + 2 * SIZE),
+                Attached(1)
+            ]
+        );
+        assert_eq!(operations, DETACH + ATTACH + REFUSED);
+        assert_eq!(machine.failures(), [1]);
+        assert_eq!(machine.hidden(), []);
+        // Nor is it later, while it is still refused.
+        assert_eq!(machine.calls(), (vec![], 0));
+        assert_eq!(machine.hidden(), []);
     }
 
     #[test]
@@ -436,9 +573,9 @@ mod tests {
         assert_eq!(
             calls,
             [
-                Detach(2, LOW + SIZE),
-                Attach(1, LOW + SIZE),
-                Attach(2, LOW),
+                Detach(2, 0, LOW + SIZE),
+                Attach(1, 0, LOW + SIZE),
+                Attach(2, 0, LOW),
                 Attached(2)
             ]
         );
@@ -460,13 +597,13 @@ mod tests {
         }
         machine.host.lock().unwrap().refuse_attach = vec![LOW];
         let (calls, _) = machine.set(1, MEMORY, LOW);
-        assert_eq!(calls, [Attach(1, LOW), Attach(2, LOW)]);
+        assert_eq!(calls, [Attach(1, 0, LOW), Attach(2, 0, LOW)]);
         assert_eq!(machine.failures(), [1, 2]);
         // A new address is tried.
         let next = LOW + SIZE;
         assert_eq!(
             machine.set(1, MEMORY, next).0,
-            [Attach(1, next), Attached(1)]
+            [Attach(1, 0, next), Attached(1)]
         );
         assert_eq!(machine.read(next), 1);
     }
@@ -488,12 +625,37 @@ mod tests {
         let mut machine = Machine::new();
         let on = |slot| BusMaster(slot, true);
         // A device starts to work only after its BAR responds, and stops before it goes.
-        let calls = [Attach(1, LOW), Attached(1), on(1)];
+        let calls = [Attach(1, 0, LOW), Attached(1), on(1)];
         assert_eq!(machine.set(1, BUS_MASTER | MEMORY, LOW).0, calls);
         assert_eq!(machine.set(2, BUS_MASTER, 0).0, [on(2)]);
         assert_eq!(machine.set(2, BUS_MASTER, 0).0, []);
-        let calls = [BusMaster(1, false), Detach(1, LOW)];
+        let calls = [BusMaster(1, false), Detach(1, 0, LOW)];
         assert_eq!(machine.set(1, 0, LOW).0, calls);
         assert_eq!(machine.set(1, BUS_MASTER, LOW).0, [on(1)]);
+    }
+
+    #[test]
+    fn turning_a_bus_master_off_waits_for_its_io() {
+        let mut machine = Machine::new();
+        let command = |machine: &Machine, value| {
+            for function in &machine.functions {
+                let _ = function.config_write(0x04, &[value]);
+            }
+        };
+        command(&machine, 0b100);
+        let work = machine.update().unwrap();
+        assert!(work.io.is_empty());
+        assert_eq!(work.operations.count(), 2 * BUS_MASTER_ON);
+        command(&machine, 0);
+        let work = machine.update().unwrap();
+        assert_eq!(work.operations.count(), 2 * BUS_MASTER_OFF);
+        let state = || work.io.iter().map(|io| (io.slot, io.is_done()));
+        assert!(state().eq([(1, false), (2, false)]));
+        let mut in_flight = std::mem::take(&mut machine.host.lock().unwrap().io);
+        in_flight.remove(1).complete();
+        assert!(state().eq([(1, false), (2, true)]));
+        // A device that drops this value has not finished its I/O.
+        drop(in_flight);
+        assert!(state().eq([(1, false), (2, true)]));
     }
 }
