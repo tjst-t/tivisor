@@ -22,6 +22,7 @@
 //! [`Queue::restore`]), stop ([`Queue::stop`]), position ([`Queue::position`]) and the
 //! changed pages ([`GuestMemory::take_changed_pages`], which covers all queues).
 
+mod budget;
 mod request;
 #[cfg(test)]
 mod tests;
@@ -31,8 +32,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use crate::memory::{GuestMemory, Segments};
-use request::Charge;
-pub(crate) use request::{Completion, DataBudget, KernelBuffers, Request, Written};
+pub(crate) use budget::DataBudget;
+use budget::Place;
+pub(crate) use request::{Completion, KernelBuffers, Request, Written};
 
 /// Largest queue that a device can offer, and largest indirect table (S-Q6).
 pub(crate) const MAX_QUEUE_SIZE: u16 = 1024;
@@ -315,7 +317,8 @@ pub(crate) struct QueueOptions {
     /// Longest request, counting all its buffers. A longer one is returned as
     /// [`Taken::TooLong`].
     pub(crate) max_request: u64,
-    /// Limit for the data of all requests in progress. The queues of a device share it.
+    /// Limit for all requests in progress. Which queues share it is described at
+    /// [`DataBudget`].
     pub(crate) budget: Arc<DataBudget>,
 }
 
@@ -354,10 +357,13 @@ pub(crate) enum Taken {
     /// Nothing is available. The device calls [`Queue::resume_notifications`].
     Empty,
     /// The limit of the [`Batch`] was reached. The device continues later, without
-    /// waiting for a notification of the guest.
+    /// waiting for a notification of the guest. It starts with the queues that had no
+    /// turn yet, or a busy queue would keep them waiting forever.
     BatchLimit,
-    /// The next request does not fit in the [`DataBudget`]. When any request of the
-    /// device ends, the device processes all its queues again.
+    /// The next request does not fit in the [`DataBudget`], or other queues wait for
+    /// longer. The queue now has a place in the line and blocks the queues behind it.
+    /// When the budget wakes the device, it processes the queue again. A device that
+    /// does not want to do that calls [`Queue::stop`].
     DataLimit,
     /// The queue is stopped. After the next start, the device processes it once.
     Stopped,
@@ -370,6 +376,8 @@ pub(crate) struct Queue {
     id: u64,
     ring: Ring,
     options: QueueOptions,
+    /// Where the queue waits for its budget.
+    place: Place,
     position: Position,
     /// The last checked index of the available ring. Entries before it can be read.
     available: u16,
@@ -415,8 +423,10 @@ impl Queue {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         // With EVENT_IDX the flags must be 0. Otherwise 0 turns notifications on.
         ring.store_used(FLAGS, 0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         Self {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id,
+            place: Place::new(Arc::clone(&options.budget), id),
             in_use: vec![false; ring.size.into()].into(),
             ring,
             options,
@@ -432,11 +442,17 @@ impl Queue {
     /// Stops taking requests. Returns the number of requests in progress.
     ///
     /// The queue has stopped when this returns 0. Until then the device completes its
-    /// requests or puts them back, and calls this again. The device decides how long
-    /// it waits. If it gives up, it calls [`Queue::resume`].
+    /// requests, and calls this again. Requests that wait for a rate limit are processed
+    /// at once, and what exceeds the limit is subtracted after the queue resumes
+    /// (S-Q4). Only requests that were not processed at all, and are the last ones, can
+    /// be put back instead ([`Queue::put_back`]).
+    ///
+    /// The device decides how long it waits. If it gives up, it calls
+    /// [`Queue::resume`].
     #[must_use]
     pub(crate) fn stop(&mut self) -> u16 {
         self.stopped = true;
+        self.place.leave();
         self.in_progress
     }
 
@@ -454,6 +470,7 @@ impl Queue {
     /// Stops all use of the ring.
     fn fail(&mut self, violation: Violation) -> Violation {
         self.violation = Some(violation);
+        self.place.leave();
         violation
     }
 
@@ -489,6 +506,10 @@ impl Queue {
         if batch.left == 0 {
             return Ok(Taken::BatchLimit);
         }
+        // Checked before the chain is read, which can take long.
+        if self.place.must_wait() {
+            return Ok(Taken::DataLimit);
+        }
 
         let entry = ENTRIES + self.ring.slot(next) * 2;
         let head = self.ring.load(&self.ring.available, entry);
@@ -502,8 +523,9 @@ impl Queue {
         let len = buffers.readable.len() + buffers.writable.len();
         let too_long = len > self.options.max_request;
         // The data of a request that is too long is never processed.
-        let charged = if too_long { 0 } else { len };
-        let Some(charge) = Charge::new(&self.options.budget, charged) else {
+        let data = if too_long { 0 } else { len };
+        let management = buffers.readable.management_size() + buffers.writable.management_size();
+        let Some(charge) = self.place.charge(data + management) else {
             return Ok(Taken::DataLimit);
         };
 
@@ -525,9 +547,13 @@ impl Queue {
         })
     }
 
-    /// Undoes the last [`Queue::take`], for a request that cannot be processed before
-    /// the queue stops. Several requests are put back in reverse order. Returns any
-    /// other request unchanged.
+    /// Undoes the last [`Queue::take`] when the queue stops, for a request that the
+    /// device has not begun to process. Several requests are put back in reverse order.
+    /// Returns any other request unchanged.
+    ///
+    /// This works only if later requests did not end first. It is therefore meant for
+    /// devices that keep the order, such as the receive buffers of a NIC. Other devices
+    /// process their requests to the end, as described at [`Queue::stop`].
     ///
     /// A device that waits for more buffers keeps the ones it has. If it put them
     /// back, [`Queue::resume_notifications`] would find them again at once.

@@ -4,58 +4,10 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::budget::Charge;
 use super::{Buffers, Origin};
 use crate::memory::{GuestMemory, Segments};
-
-/// Limit for the data of all requests that a device has in progress (S-Q6).
-#[derive(Debug)]
-pub(crate) struct DataBudget {
-    limit: u64,
-    in_progress: AtomicU64,
-}
-
-impl DataBudget {
-    /// Allows `limit` bytes. A longer request is still accepted when it is the only
-    /// one, because it would wait forever otherwise.
-    pub(crate) fn new(limit: u64) -> Arc<Self> {
-        Arc::new(Self {
-            limit,
-            in_progress: AtomicU64::new(0),
-        })
-    }
-}
-
-/// The share of a request in the budget.
-#[derive(Debug)]
-pub(super) struct Charge {
-    budget: Arc<DataBudget>,
-    len: u64,
-}
-
-impl Charge {
-    /// Returns `None` if the budget is used up.
-    pub(super) fn new(budget: &Arc<DataBudget>, len: u64) -> Option<Self> {
-        // The number protects no other memory, so no order is needed.
-        let add = |sum: u64| {
-            let new = sum.checked_add(len)?;
-            (sum == 0 || len == 0 || new <= budget.limit).then_some(new)
-        };
-        let sum = &budget.in_progress;
-        sum.try_update(Ordering::Relaxed, Ordering::Relaxed, add)
-            .ok()?;
-        let budget = Arc::clone(budget);
-        Some(Self { budget, len })
-    }
-}
-
-impl Drop for Charge {
-    fn drop(&mut self) {
-        let sum = &self.budget.in_progress;
-        sum.fetch_sub(self.len, Ordering::Relaxed);
-    }
-}
 
 /// Which bytes the kernel wrote for a request, as offsets in its writable part.
 ///
@@ -118,6 +70,12 @@ impl Request {
     #[cfg(test)]
     pub(super) fn memory_for_test(&self) -> &GuestMemory {
         &self.memory
+    }
+
+    /// Bytes that the lists of segments take up in the VMM.
+    #[cfg(test)]
+    pub(super) fn memory_of_segments_for_test(&self) -> u64 {
+        self.readable.allocated_for_test() + self.writable.allocated_for_test()
     }
 
     /// Number of bytes that the device can read.

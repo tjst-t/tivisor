@@ -1,6 +1,6 @@
 //! A driver and a device in two threads, and the start of the record of changed pages
 //! during writes. They find missing barriers, because then a notification or a page
-//! is lost once in a while.
+//! is lost once in a while. Another test has several devices that share a budget.
 //!
 //! Recording a write contains a full barrier too. A missing barrier in `Queue` is
 //! therefore found only if the one in `WriteRecord::record` is missing as well.
@@ -253,6 +253,128 @@ fn no_request_is_lost_between_threads() {
 #[ignore = "takes minutes"]
 fn no_request_is_lost_between_threads_long() {
     exchange_all(12_000_000);
+}
+
+/// Limit of the budget that several queues share.
+const LIMIT: u64 = 10_000;
+
+/// What the threads of [`compete`] share.
+struct Contest {
+    budget: Arc<DataBudget>,
+    /// One for each thread.
+    wake: Arc<Vec<Signal>>,
+    /// Data in progress, as the devices see it.
+    used: AtomicU64,
+}
+
+/// Processes `count` requests of one queue. Now and then the queue is stopped or reset,
+/// or its guest breaks a request, mostly while it waits for the budget. The other
+/// queues must be woken each time.
+fn compete(contest: &Contest, thread: usize, count: u64) {
+    let mut random = Random(thread as u64);
+    let mut driver = Driver::new(8);
+    let start = |driver: &mut Driver| {
+        driver.set_available(0);
+        let mut options = options(true);
+        options.budget = Arc::clone(&contest.budget);
+        Queue::start(driver.ring_for(8), options)
+    };
+    let release = |request: Request| {
+        let len = request.writable_len();
+        contest.used.fetch_sub(len, Ordering::Relaxed);
+        done(request, 0)
+    };
+    let mut queue = start(&mut driver);
+    let mut held: Vec<Request> = Vec::new();
+    let (mut taken, mut waits, mut resets) = (0, 0, 0);
+    while taken < count {
+        let mut reset = random.one_in(64);
+        match take(&mut queue) {
+            Ok(Taken::Request(request)) => {
+                let len = request.writable_len();
+                let before = contest.used.fetch_add(len, Ordering::Relaxed);
+                assert!(before == 0 || before + len <= LIMIT, "{before} and {len}");
+                held.push(request);
+                taken += 1;
+                if random.one_in(2) {
+                    let index = random.within(0..held.len() as u64) as usize;
+                    let some = release(held.swap_remove(index));
+                    queue.complete([some]).unwrap();
+                }
+            }
+            Ok(Taken::Empty) => {
+                queue.complete(held.drain(..).map(release)).unwrap();
+                for _ in 0..random.within(1..9) {
+                    let len = match random.within(0..8) {
+                        0 => LIMIT + 2000,
+                        1 | 2 => random.within(LIMIT / 2..LIMIT),
+                        _ => random.within(1..LIMIT / 20),
+                    };
+                    let head = driver.next_available % 8;
+                    driver.descriptor(head, 0, len as u32, WRITE, 0);
+                    driver.offer(head);
+                }
+            }
+            Ok(Taken::DataLimit) => {
+                waits += 1;
+                match random.within(0..32) {
+                    0 => reset = true,
+                    1 => {
+                        let _ = queue.stop();
+                        thread::yield_now();
+                        queue.resume();
+                    }
+                    2 => {
+                        let head = queue.position.next_available % 8;
+                        driver.descriptor(head, u64::MAX, 2, WRITE, 0);
+                    }
+                    _ => {
+                        queue.complete(held.drain(..).map(release)).unwrap();
+                        assert!(contest.wake[thread].wait(), "not woken");
+                    }
+                }
+            }
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => reset = true,
+        }
+        if reset {
+            held.drain(..).for_each(|request| drop(release(request)));
+            queue = start(&mut driver);
+            resets += 1;
+        }
+    }
+    held.drain(..).for_each(|request| drop(release(request)));
+    println!("queue {thread}: {taken} requests, {waits} waits, {resets} resets");
+}
+
+fn compete_all(count: u64) {
+    let threads = 4;
+    let wake: Arc<Vec<Signal>> = Arc::new((0..threads).map(|_| Signal::default()).collect());
+    let all = Arc::clone(&wake);
+    let contest = Contest {
+        budget: DataBudget::new(LIMIT, move || all.iter().for_each(Signal::send)),
+        wake,
+        used: AtomicU64::new(0),
+    };
+    thread::scope(|scope| {
+        for thread in 0..threads {
+            let contest = &contest;
+            scope.spawn(move || compete(contest, thread, count));
+        }
+    });
+    assert_eq!(contest.used.load(Ordering::Relaxed), 0);
+    assert!(contest.budget.is_unused());
+}
+
+#[test]
+fn queues_that_share_a_budget_are_all_served() {
+    compete_all(if cfg!(miri) { 40 } else { 20_000 });
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn queues_that_share_a_budget_are_all_served_long() {
+    compete_all(10_000_000);
 }
 
 /// Starts to record and copies a page while the other thread writes to it. Each round

@@ -97,11 +97,15 @@ impl Mapping {
         let bytes = self.bytes(offset, 2)?;
         let host = bytes.as_ptr().cast::<AtomicU16>();
         // SAFETY: `bytes` covers two bytes that stay valid while `self` is borrowed,
-        // the alignment is checked first, and any value is a valid `AtomicU16`. The
-        // same bytes can be accessed as `AtomicU8` at the same time, but only if the
-        // guest puts a buffer over its own ring. Each access is then still a single
-        // x86 instruction, exactly like the accesses of the guest itself, and every
-        // value that it can read is handled as untrusted.
+        // the alignment is checked first, and any value is a valid `AtomicU16`.
+        //
+        // One thing is outside of what the language guarantees. If the guest puts a
+        // buffer over its own ring, threads access the same bytes as `AtomicU8` and as
+        // `AtomicU16` at the same time, and Rust does not define atomic accesses of
+        // different sizes that race. This relies on x86, where each access is one
+        // instruction that is atomic, and on the compiler, which translates each one
+        // on its own and assumes nothing about the other. The accesses of the guest
+        // itself need the same. Every value read is handled as untrusted.
         host.is_aligned().then(|| unsafe { &*host })
     }
 }
@@ -166,6 +170,19 @@ impl Segments {
     /// Number of bytes.
     pub(crate) fn len(&self) -> u64 {
         self.len
+    }
+
+    /// Bytes of the VMM that this list needs, with the host ranges of one system call
+    /// for all of it.
+    pub(crate) fn management_size(&self) -> u64 {
+        let list = self.list.capacity() * size_of::<Segment>();
+        let ranges = self.list.len() * size_of::<libc::iovec>();
+        (list + ranges) as u64
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_for_test(&self) -> u64 {
+        (self.list.capacity() * size_of::<Segment>()) as u64
     }
 
     /// The segments that make up `len` bytes from `offset`, if all of them exist.
@@ -341,8 +358,10 @@ impl GuestMemory {
         max: usize,
     ) -> Option<(Vec<libc::iovec>, u64)> {
         let mut covered = 0;
-        let mut ranges = Vec::new();
-        for segment in segments.part(offset, len)?.take(max) {
+        // Allocated exactly, because `Segments::management_size` counts on it.
+        let count = segments.part(offset, len)?.take(max).count();
+        let mut ranges = Vec::with_capacity(count);
+        for segment in segments.part(offset, len)?.take(count) {
             let bytes = self.bytes(segment);
             covered += bytes.len() as u64;
             ranges.push(libc::iovec {
@@ -373,7 +392,8 @@ impl GuestMemory {
     }
 
     /// Starts to record the pages that the VMM changes. After this returns, copying
-    /// pages can start (S-Q8).
+    /// pages can start (S-Q8). There is one record, so only one operation, such as a
+    /// migration, can use it at a time.
     #[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be saved"))]
     pub(crate) fn start_recording(&self) {
         self.changed.enable();

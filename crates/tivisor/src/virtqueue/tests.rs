@@ -3,6 +3,8 @@
 mod random;
 mod threads;
 
+use std::collections::VecDeque;
+
 use super::*;
 use crate::dirty::ChangedPages;
 use crate::range_map::AddressRange;
@@ -37,8 +39,29 @@ fn options(event_index: bool) -> QueueOptions {
     QueueOptions {
         event_index,
         max_request: 1 << 30,
-        budget: DataBudget::new(1 << 40),
+        budget: budget(1 << 40),
     }
+}
+
+fn budget(limit: u64) -> Arc<DataBudget> {
+    DataBudget::new(limit, || {})
+}
+
+/// A budget that counts how often it wakes the device.
+fn counting_budget(limit: u64) -> (Arc<DataBudget>, Arc<AtomicU64>) {
+    let count = Arc::new(AtomicU64::new(0));
+    let wake = {
+        let count = Arc::clone(&count);
+        move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    (DataBudget::new(limit, wake), count)
+}
+
+/// Bytes that a buffer in one range of RAM costs in addition to its data.
+fn management() -> u64 {
+    ram().segments(DATA, 1).unwrap().management_size()
 }
 
 fn changed(memory: &GuestMemory) -> Vec<u64> {
@@ -470,11 +493,15 @@ fn descriptor_in_use_is_rejected() {
     driver.offer(0);
     assert_eq!(take(&mut queue).unwrap_err(), Violation::HeadInUse(0));
 
-    // The I/O of the device can still end, but the ring stays as it is.
+    // The I/O of the device can still end, but the ring stays as it is. The first
+    // request causes no interrupt any more.
     assert_eq!(queue.stop(), 1);
+    driver.memory.start_recording();
     let result = queue.complete([done(second, 0)]);
     let expected = CompleteError::Violation(Violation::HeadInUse(0));
     assert_eq!(result, Err(expected));
+    assert_eq!(changed(&driver.memory), [], "wrote after the violation");
+    assert!(!queue.needs_interrupt());
     assert_eq!(queue.stop(), 0);
     assert_eq!(driver.used_index(), 1);
 }
@@ -484,16 +511,17 @@ fn long_requests_are_marked() {
     let mut driver = Driver::new(8);
     let mut options = options(false);
     options.max_request = 0x100;
-    options.budget = DataBudget::new(0x100);
+    // Room for the longest request and the buffers of the other one, not for its data.
+    options.budget = budget(0x100 + 4 * management());
     let mut queue = Queue::start(driver.ring_for(8), options);
     driver.chain(&[(0, 0x80, 0), (0, 0x80, WRITE)]);
     driver.offer(0);
     let longest = request(&mut queue);
 
-    driver.descriptor(2, 0, 0x100, NEXT, 3);
-    driver.descriptor(3, 0x200, 1, WRITE, 0);
+    driver.descriptor(2, 0, 0x1000, NEXT, 3);
+    driver.descriptor(3, 0x2000, 1, WRITE, 0);
     driver.offer(2);
-    // It is returned although the budget is used up, because its data is not used.
+    // Its data does not count, because it is not used.
     let Ok(Taken::TooLong(long)) = take(&mut queue) else {
         panic!("not marked");
     };
@@ -599,6 +627,24 @@ fn indirect_table_can_have_all_segments() {
             } else {
                 assert_eq!(take(&mut queue).unwrap_err(), Violation::ChainTooLong);
             }
+        }
+    }
+}
+
+/// The limit for the buffers is what the device offers, also if the driver chose a
+/// smaller queue.
+#[test]
+fn indirect_table_can_be_longer_than_the_queue() {
+    for (entries, valid) in [(5, true), (8, true), (9, false)] {
+        let mut driver = Driver::new(4);
+        driver.descriptor(0, 0x8000, entries * 16, INDIRECT, 0);
+        driver.chain_in(0x8000, &vec![(0, 1, 0); entries as usize]);
+        let mut queue = Queue::start(driver.ring_for(8), options(false));
+        driver.offer(0);
+        if valid {
+            assert_eq!(request(&mut queue).readable_len(), entries.into());
+        } else {
+            assert_eq!(take(&mut queue).unwrap_err(), Violation::ChainTooLong);
         }
     }
 }
@@ -723,9 +769,10 @@ fn batch_limits_the_number_of_requests() {
 fn budget_limits_the_data_in_progress() {
     let mut driver = Driver::new(8);
     let mut options = options(false);
-    options.budget = DataBudget::new(100);
+    // The first two fit exactly.
+    options.budget = budget(10_000 + 2 * management());
     let mut queue = Queue::start(driver.ring_for(8), options);
-    for (head, len) in [(0, 60), (1, 40), (2, 1), (3, 500)] {
+    for (head, len) in [(0, 6000), (1, 4000), (2, 1), (3, 50_000)] {
         driver.descriptor(head, 0, len, WRITE, 0);
         driver.offer(head);
     }
@@ -741,7 +788,205 @@ fn budget_limits_the_data_in_progress() {
     queue.complete([done(first, 0), second]).unwrap();
     assert!(matches!(take(&mut queue), Ok(Taken::DataLimit)));
     drop(third);
-    assert_eq!(request(&mut queue).writable_len(), 500);
+    assert_eq!(request(&mut queue).writable_len(), 50_000);
+}
+
+/// The driver offers these buffers, one request each, in a new queue.
+fn queue_with(budget: &Arc<DataBudget>, lens: &[u32]) -> (Driver, Queue) {
+    let mut driver = Driver::new(8);
+    let mut options = options(false);
+    options.budget = Arc::clone(budget);
+    let queue = Queue::start(driver.ring_for(8), options);
+    for (head, &len) in (0..).zip(lens) {
+        driver.descriptor(head, 0, len, WRITE, 0);
+        driver.offer(head);
+    }
+    (driver, queue)
+}
+
+/// Such a request needs nothing that the budget limits.
+#[test]
+fn empty_requests_are_accepted_without_room() {
+    let budget = budget(1000);
+    let (_first, mut first) = queue_with(&budget, &[5000, 0]);
+    let (_second, mut second) = queue_with(&budget, &[10]);
+    let (_third, mut third) = queue_with(&budget, &[0, 10]);
+    let _held = request(&mut first);
+    assert!(matches!(take(&mut second), Ok(Taken::DataLimit)));
+    assert_eq!(request(&mut first).writable_len(), 0);
+    assert_eq!(request(&mut third).writable_len(), 0);
+    assert!(matches!(take(&mut third), Ok(Taken::DataLimit)));
+}
+
+/// The queues get room in the order in which they came, and each one is woken.
+#[test]
+fn queues_wait_in_a_line() {
+    let (budget, wakes) = counting_budget(100_000);
+    let woken = || wakes.swap(0, Ordering::Relaxed);
+    let (_a, mut a) = queue_with(&budget, &[60_000, 1000]);
+    let (_b, mut b) = queue_with(&budget, &[50_000]);
+    let (_c, mut c) = queue_with(&budget, &[40_000]);
+    let held = request(&mut a);
+    for queue in [&mut b, &mut c, &mut a] {
+        assert!(matches!(take(queue), Ok(Taken::DataLimit)));
+    }
+    assert_eq!(woken(), 0);
+    drop(held);
+    assert_eq!(woken(), 1);
+    // There is room for these, but it is not their turn.
+    assert!(matches!(take(&mut a), Ok(Taken::DataLimit)));
+    assert!(matches!(take(&mut c), Ok(Taken::DataLimit)));
+    let _b = request(&mut b);
+    assert_eq!(woken(), 1, "there is room for the next queue");
+    assert!(matches!(take(&mut a), Ok(Taken::DataLimit)));
+    let _c = request(&mut c);
+    assert_eq!(woken(), 1);
+    let _a = request(&mut a);
+    assert_eq!(woken(), 0);
+}
+
+/// A queue that no longer wants its turn must not hold up the others (S-Q4, S-Q5).
+#[test]
+fn queues_leave_the_line() {
+    type Leave = fn(&Driver, &mut Option<Queue>);
+    let ways: [(&str, Leave); 4] = [
+        ("stop", |_, queue| {
+            assert_eq!(queue.as_mut().unwrap().stop(), 0);
+        }),
+        ("reset", |_, queue| drop(queue.take())),
+        // The next two change the request that waits. The queue notices it only when
+        // it has its turn, which the test makes possible.
+        ("violation", |driver, queue| {
+            driver.descriptor(0, u64::MAX, 2, WRITE, 0);
+            take(queue.as_mut().unwrap()).unwrap_err();
+        }),
+        ("shorter", |driver, queue| {
+            driver.descriptor(0, 0, 0, WRITE, 0);
+            request(queue.as_mut().unwrap());
+        }),
+    ];
+    for (name, leave) in ways {
+        let changes = matches!(name, "violation" | "shorter");
+        let (budget, wakes) = counting_budget(100_000);
+        let (_holder, mut holder) = queue_with(&budget, &[20_000, 40_000]);
+        let (driver, first) = queue_with(&budget, &[50_000]);
+        let (_last, mut last) = queue_with(&budget, &[30_000]);
+        let small = request(&mut holder);
+        let large = request(&mut holder);
+        let mut first = Some(first);
+        assert!(matches!(
+            take(first.as_mut().unwrap()),
+            Ok(Taken::DataLimit)
+        ));
+        assert!(matches!(take(&mut last), Ok(Taken::DataLimit)));
+        if changes {
+            drop(small);
+        }
+        wakes.store(0, Ordering::Relaxed);
+        leave(&driver, &mut first);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "{name}");
+        assert_eq!(request(&mut last).writable_len(), 30_000, "{name}");
+        drop(large);
+    }
+}
+
+/// A request that became longer while it waited keeps its place and gets its turn.
+#[test]
+fn waiting_requests_can_become_longer_than_the_limit() {
+    let (budget, wakes) = counting_budget(50_000);
+    let (_holder, mut holder) = queue_with(&budget, &[20_000, 20_000]);
+    let (driver, mut first) = queue_with(&budget, &[25_000]);
+    let (_last, mut last) = queue_with(&budget, &[1]);
+    let held = [request(&mut holder), request(&mut holder)];
+    assert!(matches!(take(&mut first), Ok(Taken::DataLimit)));
+    assert!(matches!(take(&mut last), Ok(Taken::DataLimit)));
+    driver.descriptor(0, 0, 60_000, WRITE, 0);
+    let [one, two] = held;
+    drop(one);
+    assert!(matches!(take(&mut first), Ok(Taken::DataLimit)));
+    assert!(matches!(take(&mut last), Ok(Taken::DataLimit)));
+    wakes.store(0, Ordering::Relaxed);
+    drop(two);
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert_eq!(request(&mut first).writable_len(), 60_000);
+}
+
+/// Many small buffers need more memory in the VMM than they have data. That memory
+/// counts as well (S-Q6).
+#[test]
+fn budget_limits_the_memory_of_the_vmm() {
+    const LIMIT: u64 = 1 << 20;
+    let mut driver = Driver::new(1024);
+    let entries = 1023;
+    driver.chain_in(0x8000, &vec![(0, 1, WRITE); entries]);
+    let mut options = options(false);
+    options.budget = budget(LIMIT);
+    let mut queue = Queue::start(driver.ring_for(1024), options);
+    for head in 0..1024 {
+        driver.descriptor(head, 0x8000, entries as u32 * 16, INDIRECT, 0);
+        driver.offer(head);
+    }
+    let mut held = Vec::new();
+    let mut batch = Batch::new(u32::MAX);
+    while let Taken::Request(request) = queue.take(&mut batch).unwrap() {
+        held.push(request);
+    }
+    let needed = |request: &mut Request| {
+        let segments = request.memory_of_segments_for_test();
+        let ranges = request.kernel_writes(0, entries as u64, usize::MAX);
+        segments + size_of_val(ranges.unwrap().ranges()) as u64
+    };
+    let sum: u64 = held.iter_mut().map(needed).sum();
+    println!("{} requests need {sum} bytes", held.len());
+    assert!(!held.is_empty());
+    assert!(sum <= LIMIT, "{sum} bytes in {} requests", held.len());
+}
+
+/// Two queues share a budget. One always has a small request in progress, and the
+/// other waits for a large one.
+#[test]
+fn large_requests_are_not_overtaken_forever() {
+    let budget = budget(100_000);
+    let (mut small_driver, mut small) = queue_with(&budget, &[10_000; 8]);
+    let (_large_driver, mut large) = queue_with(&budget, &[95_000]);
+    let mut held = VecDeque::from([request(&mut small)]);
+    for round in 0..1000 {
+        if let Taken::Request(request) = take(&mut large).unwrap() {
+            assert_eq!(request.writable_len(), 95_000);
+            println!("taken in round {round}");
+            return;
+        }
+        // The next small request starts before the last one ends.
+        if let Taken::Request(request) = take(&mut small).unwrap() {
+            held.push_back(request);
+        }
+        if let Some(request) = held.pop_front() {
+            let head = request.origin().head;
+            small.complete([done(request, 0)]).unwrap();
+            small_driver.offer(head);
+        }
+    }
+    panic!("the large request never started");
+}
+
+/// A request that has to wait is not read again until there is room for it.
+#[test]
+fn waiting_requests_are_not_read_again() {
+    let mut driver = Driver::new(8);
+    let mut options = options(false);
+    options.budget = budget(50_000);
+    let mut queue = Queue::start(driver.ring_for(8), options);
+    for head in 0..2 {
+        driver.descriptor(head, 0, 40_000, WRITE, 0);
+        driver.offer(head);
+    }
+    let first = request(&mut queue);
+    assert!(matches!(take(&mut queue), Ok(Taken::DataLimit)));
+    // This would be noticed when the request is read.
+    driver.descriptor(1, u64::MAX, 40_000, WRITE, 0);
+    assert!(matches!(take(&mut queue), Ok(Taken::DataLimit)));
+    drop(first);
+    assert!(take(&mut queue).is_err());
 }
 
 #[test]

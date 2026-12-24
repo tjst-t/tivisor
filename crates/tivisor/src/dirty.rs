@@ -3,8 +3,8 @@
 //! KVM records what vCPUs write. This is the other part: everything that devices in
 //! this process write, including what the kernel writes for them.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use crate::range_map::AddressRange;
 
@@ -34,10 +34,16 @@ impl ChangedPages {
 }
 
 /// One bitmap for each range of RAM, kept only while someone needs it.
+///
+/// It has one user at a time, which calls [`WriteRecord::enable`],
+/// [`WriteRecord::take`] and [`WriteRecord::disable`]. A second one would take pages
+/// away from the first, or end its record.
 #[derive(Debug)]
 pub(crate) struct WriteRecord {
     ranges: Vec<AddressRange>,
     enabled: AtomicBool,
+    /// Held while the record is enabled or disabled.
+    switch: Mutex<()>,
     /// Allocated when the record is first enabled.
     bitmaps: OnceLock<Vec<Box<[AtomicU64]>>>,
 }
@@ -47,6 +53,7 @@ impl WriteRecord {
         Self {
             ranges,
             enabled: AtomicBool::new(false),
+            switch: Mutex::new(()),
             bitmaps: OnceLock::new(),
         }
     }
@@ -54,8 +61,11 @@ impl WriteRecord {
     /// Starts to record. A page copied after this returns either contains a write or
     /// the write is recorded.
     ///
-    /// Starting twice loses nothing.
+    /// Starting twice loses nothing, not even at the same time.
     pub(crate) fn enable(&self) {
+        // Without the lock, a second call could clear the bitmaps after the first one
+        // has returned.
+        let _switch = self.switch.lock().unwrap_or_else(PoisonError::into_inner);
         let bitmaps = self.bitmaps.get_or_init(|| {
             let words = |range: &AddressRange| range.len().div_ceil(PAGE).div_ceil(64);
             let bitmap = |range| (0..words(range)).map(|_| AtomicU64::new(0)).collect();
@@ -76,6 +86,7 @@ impl WriteRecord {
 
     /// Stops to record.
     pub(crate) fn disable(&self) {
+        let _switch = self.switch.lock().unwrap_or_else(PoisonError::into_inner);
         self.enabled.store(false, Ordering::Relaxed);
     }
 
@@ -174,5 +185,26 @@ mod tests {
         record.record(0, 0, 1);
         record.enable();
         assert_eq!(taken(&record), [], "pages of the previous use are left");
+    }
+
+    /// Two threads start at the same time. A write after the first start must stay.
+    #[test]
+    fn simultaneous_starts_lose_nothing() {
+        let record = record(&[(0, 1 << 14)]);
+        for _ in 0..if cfg!(miri) { 5 } else { 2000 } {
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for page in [0, 1 << 13] {
+                    let (record, barrier) = (&record, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        record.enable();
+                        record.record(0, page * PAGE, 1);
+                    });
+                }
+            });
+            assert_eq!(taken(&record), [0, PAGE << 13]);
+            record.disable();
+        }
     }
 }
