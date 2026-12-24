@@ -131,7 +131,15 @@ impl Shared {
                 let now = Instant::now();
                 let end = *end.get_or_insert(now + IO_TIMEOUT);
                 let has_io = self.devices().iter().any(|(_, device)| device.has_io());
-                if !has_io || now >= end {
+                if !has_io {
+                    // The signal for the end of the I/O may not have arrived yet, but the
+                    // next VM waits until the devices report it.
+                    for (_, device) in self.devices().iter() {
+                        device.run();
+                    }
+                    return;
+                }
+                if now >= end {
                     return;
                 }
                 timeout = timeout.or(Some(end - now));

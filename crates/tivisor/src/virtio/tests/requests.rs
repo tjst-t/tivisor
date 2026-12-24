@@ -1,7 +1,7 @@
 //! Requests, and resets and pauses while some are in progress.
 
 use super::*;
-use crate::host_work::HostWork;
+use crate::host_work::{HostWork, UnfinishedIo};
 use crate::pci::PciFunction;
 use crate::virtqueue::Random;
 
@@ -268,43 +268,49 @@ fn bus_master_stops_everything() {
     assert!(state.finished.lock().unwrap().is_empty());
 }
 
-/// Another vCPU allows I/O again while the first still waits. New requests must not make it
-/// wait longer, because there can always be more of them.
+/// Other vCPUs turn the bus master bit on and off and add requests all the time. The device
+/// begins none of them before the I/O from before the first stop has ended, which would
+/// otherwise never be the case.
 #[test]
 fn new_requests_do_not_extend_a_stop() {
-    let (disk, state) = Disk::device();
-    let machine = &Machine::new([disk]);
-    let device = machine.first();
-    let mut queue = start_busy(&device, &state, 2);
-    let (in_flight, waited) = std::thread::scope(|scope| {
-        let stop = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
-        wait_until("the write", || {
-            device.config_read(COMMAND) & BUS_MASTER == 0
-        });
-        let start = scope.spawn(|| machine.first().enable_pci());
-        wait_until("the other write", || {
-            device.config_read(COMMAND) & BUS_MASTER != 0
-        });
-        queue.offer_buffer(2, 64);
-        device.notify(0);
-        std::thread::sleep(WATCH);
-        // The scope waits for both threads, so the checks come after it.
-        let seen = (state.in_flight(), !stop.is_finished());
-        wait_until("the end of both writes", || {
-            if state.in_flight() > 0 && !stop.is_finished() {
-                state.finish_one();
-            }
-            stop.is_finished() && start.is_finished()
-        });
-        seen
+    const ROUNDS: u16 = 5;
+    let mut disk = LoneDisk::with_request();
+    for request in 1..=ROUNDS {
+        disk.stop();
+        disk.device.bus_master_enabled(&mut disk.work.operations);
+        disk.add_request(request);
+    }
+    std::thread::sleep(WATCH);
+    assert_eq!(disk.state.progress(), (1, 0), "a request began");
+    assert!(disk.work.io.iter().all(|io| !io.is_done()));
+    disk.state.finish_one();
+    wait_until("the end of all stops", || {
+        disk.work.io.iter().all(UnfinishedIo::is_done)
     });
-    assert_eq!(in_flight, 2, "a request began");
-    assert!(waited);
-    // The new one begins without another notification.
-    wait_until("all requests", || {
-        (0..state.in_flight()).for_each(|_| state.finish_one());
-        queue.used_index() == 3
+    // The others begin without another notification.
+    wait_until("the other requests", || {
+        disk.state.progress() == (1 + usize::from(ROUNDS), 1)
     });
+    (0..ROUNDS).for_each(|_| disk.state.finish_one());
+}
+
+/// The VM ends after the I/O has ended, but before the device thread knows. The next VM waits
+/// for every stop, so all must be complete.
+#[test]
+fn the_end_of_the_vm_completes_every_stop() {
+    let mut disk = LoneDisk::with_request();
+    disk.stop();
+    disk.device.bus_master_enabled(&mut disk.work.operations);
+    disk.stop();
+    assert!(disk.work.io.iter().all(|io| !io.is_done()));
+    // The device thread has handled all signals then, and there is no other one.
+    std::thread::sleep(WATCH);
+    let request = disk.state.in_flight.lock().unwrap().pop();
+    // This waits for the device thread.
+    drop(disk.device);
+    assert_eq!(disk.work.io.len(), 2);
+    assert!(disk.work.io.iter().all(UnfinishedIo::is_done));
+    drop(request);
 }
 
 /// Several vCPUs turn the bus master bit on and off, while the driver has requests all the
@@ -487,41 +493,81 @@ fn lone_disk() -> (Arc<VirtioPci>, Arc<DiskState>) {
     (device.unwrap(), state)
 }
 
+/// A device that works on its first request. The test takes the place of the control thread.
+struct LoneDisk {
+    device: Arc<VirtioPci>,
+    state: Arc<DiskState>,
+    work: HostWork,
+}
+
+impl LoneDisk {
+    fn with_request() -> Self {
+        let (device, state) = lone_disk();
+        let work = HostWork::without_control();
+        let mut disk = Self {
+            device,
+            state,
+            work,
+        };
+        disk.device.bus_master_enabled(&mut disk.work.operations);
+        disk.write(common::DRIVER_FEATURE_SELECT, &[1, 0, 0, 0]);
+        disk.write(common::DRIVER_FEATURE, &[1, 0, 0, 0]);
+        disk.write(common::STATUS, &[ACKNOWLEDGE | DRIVER | FEATURES_OK]);
+        for (field, address) in [
+            (common::QUEUE_DESCRIPTORS, 0x10_0000u64),
+            (common::QUEUE_AVAILABLE, 0x10_4000),
+            (common::QUEUE_USED, 0x10_6000),
+        ] {
+            disk.write(field, &address.to_le_bytes());
+        }
+        disk.write(common::QUEUE_ENABLE, &[1, 0]);
+        assert!(disk.write(common::STATUS, &[RUNNING]));
+        disk.apply_registers();
+        disk.add_request(0);
+        wait_until("the request", || disk.state.in_flight() == 1);
+        disk
+    }
+
+    /// Returns whether the control thread has something to do.
+    fn write(&self, offset: u64, data: &[u8]) -> bool {
+        self.device.bar_write(pci::BAR, offset, data).is_some()
+    }
+
+    fn apply_registers(&mut self) {
+        let (operations, mut wait_for_io) = self.work.for_function(SLOT);
+        self.device.apply_registers(operations, &mut wait_for_io);
+    }
+
+    /// Adds the request with this number, counted from 0, and notifies the device.
+    fn add_request(&self, number: u16) {
+        // All use the same unused RAM as their buffer.
+        let descriptor = 0x10_0000 + 16 * u64::from(number);
+        let memory = self.device.memory_for_test();
+        memory.guest_write(descriptor, &0x10_8000u64.to_le_bytes());
+        memory.guest_write(descriptor + 8, &[64, 0, 0, 0, 2, 0]);
+        memory.guest_store_u16(0x10_4004 + 2 * u64::from(number), number);
+        memory.guest_store_u16(0x10_4002, number + 1);
+        self.write(pci::NOTIFY, &[0, 0]);
+    }
+
+    fn stop(&mut self) {
+        let io = self.work.wait_for_io(SLOT);
+        self.device
+            .bus_master_disabled(&mut self.work.operations, io);
+    }
+}
+
 /// While a reset waits, changes of other devices do not make it wait for more. The guest
 /// could otherwise fill the memory of the host with them.
 #[test]
 fn a_reset_waits_only_once() {
-    let (device, state) = lone_disk();
-    let mut work = HostWork::without_control();
-    let (operations, mut wait_for_io) = work.for_function(SLOT);
-    device.bus_master_enabled(operations);
-    let write = |offset, data: &[u8]| device.bar_write(pci::BAR, offset, data).is_some();
-    write(common::DRIVER_FEATURE_SELECT, &[1, 0, 0, 0]);
-    write(common::DRIVER_FEATURE, &[1, 0, 0, 0]);
-    write(common::STATUS, &[ACKNOWLEDGE | DRIVER | FEATURES_OK]);
-    for (field, address) in [
-        (common::QUEUE_DESCRIPTORS, 0x10_0000u64),
-        (common::QUEUE_AVAILABLE, 0x10_4000),
-        (common::QUEUE_USED, 0x10_6000),
-    ] {
-        write(field, &address.to_le_bytes());
-    }
-    // The first descriptor uses unused RAM as its buffer.
-    let memory = device.memory_for_test();
-    memory.guest_write(0x10_0000, &0x10_8000u64.to_le_bytes());
-    memory.guest_write(0x10_0008, &[64, 0, 0, 0, 2, 0]);
-    memory.guest_store_u16(0x10_4002, 1);
-    write(common::QUEUE_ENABLE, &[1, 0]);
-    assert!(write(common::STATUS, &[RUNNING]));
-    device.apply_registers(operations, &mut wait_for_io);
-    wait_until("the request", || state.in_flight() == 1);
-    assert!(write(common::STATUS, &[0]));
+    let mut disk = LoneDisk::with_request();
+    assert!(disk.write(common::STATUS, &[0]));
     for _ in 0..10 {
-        device.apply_registers(operations, &mut wait_for_io);
+        disk.apply_registers();
     }
-    drop(wait_for_io);
-    assert_eq!(work.io.len(), 1);
-    assert!(!work.io[0].is_done());
-    state.finish_one();
-    wait_until("the reset", || work.io[0].is_done());
+    assert_eq!(disk.work.io.len(), 1);
+    assert!(!disk.work.io[0].is_done());
+    disk.state.finish_one();
+    wait_until("the reset", || disk.work.io[0].is_done());
 }

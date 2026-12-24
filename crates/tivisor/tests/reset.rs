@@ -643,6 +643,8 @@ fn a_blocked_vcpu_does_not_block_the_machine() {
 struct OnStop<F> {
     space: Mutex<ConfigSpace>,
     stop: F,
+    /// How often the bit was turned on.
+    starts: Arc<AtomicU32>,
 }
 
 impl<F: Fn(&mut SlowOperations, IoCompletion) + Send + Sync + 'static> OnStop<F> {
@@ -651,8 +653,17 @@ impl<F: Fn(&mut SlowOperations, IoCompletion) + Send + Sync + 'static> OnStop<F>
     const BUS_MASTER: u32 = 1 << 2;
 
     fn add(root: &mut PciRoot, stop: F) -> Result<(), DeviceError> {
+        Self::add_with(root, stop, Arc::default())
+    }
+
+    fn add_with(root: &mut PciRoot, stop: F, starts: Arc<AtomicU32>) -> Result<(), DeviceError> {
         let space = Mutex::new(ConfigSpace::new(&Identity::default()));
-        root.add(Self::SLOT, Arc::new(Self { space, stop }))?;
+        let function = Self {
+            space,
+            stop,
+            starts,
+        };
+        root.add(Self::SLOT, Arc::new(function))?;
         Ok(())
     }
 }
@@ -666,6 +677,9 @@ impl<F: Fn(&mut SlowOperations, IoCompletion) + Send + Sync> PciFunction for OnS
     }
     fn decoding(&self) -> Decoding {
         self.space.decoding()
+    }
+    fn bus_master_enabled(&self, _: &mut SlowOperations) {
+        self.starts.fetch_add(1, Ordering::SeqCst);
     }
     fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
         (self.stop)(operations, io);
@@ -721,6 +735,72 @@ fn the_next_vm_waits_for_the_io_of_the_last_one() {
     assert!(!guest.starts_within(WATCH));
     io.complete();
     guest.wait_for_start();
+    assert_eq!(guest.handle.reset_statistics().count, 2);
+    power_off(guest);
+}
+
+/// Gives each vCPU that reads it the next value from the test.
+struct Values(Mutex<Receiver<u32>>);
+
+impl Device for Values {
+    fn read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        // Without a sender, the test has ended.
+        if let Ok(value) = self.0.lock().unwrap().recv() {
+            data.copy_from_slice(&value.to_le_bytes());
+        }
+        None
+    }
+    fn write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+}
+
+/// Three vCPUs turn the bus master bit off, on and off again, and wait for I/O from before
+/// both stops when the VM is reset.
+#[test]
+fn the_next_vm_waits_for_the_io_of_every_stop() {
+    // mov dx, 0x300; in eax, dx; mov dx, 0xcfc; out dx, eax; hlt
+    const WRITE_VALUE: &[u8] = &[
+        0xba, 0x00, 0x03, 0x66, 0xed, 0xba, 0xfc, 0x0c, 0x66, 0xef, 0xf4,
+    ];
+    const BUS_MASTER: u32 = 1 << 2;
+    let (value, values) = channel();
+    let values = Arc::new(Values(Mutex::new(values)));
+    let (sender, in_flight) = channel();
+    let sender = Arc::new(Mutex::new(sender));
+    let starts = Arc::new(AtomicU32::new(0));
+    let for_device = Arc::clone(&starts);
+    let extra = Box::new(move |_: &_, root: &mut PciRoot, editor: &mut BusEditor| {
+        editor.add_ports(GATE, 4, Arc::clone(&values) as _)?;
+        let sender = Arc::clone(&sender);
+        let stop = move |_: &mut _, io| sender.lock().unwrap().send(io).unwrap();
+        OnStop::add_with(root, stop, Arc::clone(&for_device))
+    });
+    let mut guest = Remote::start(Remote::create(3, 0, extra));
+    guest.wait_for_start();
+    for (last_first, vm) in [false, true].into_iter().zip(0..) {
+        start_others(&mut guest, WRITE_VALUE);
+        stop_bus_master(&mut guest);
+        let mut io = vec![in_flight.recv_timeout(TIMEOUT).unwrap()];
+        value.send(BUS_MASTER).unwrap();
+        // The other one would have no effect before this.
+        let start = Instant::now();
+        while starts.load(Ordering::SeqCst) < 2 * (vm + 1) {
+            assert!(start.elapsed() < TIMEOUT);
+            std::thread::yield_now();
+        }
+        value.send(0).unwrap();
+        io.push(in_flight.recv_timeout(TIMEOUT).unwrap());
+        assert!(guest.handle.reset());
+        if last_first {
+            io.reverse();
+        }
+        for io in io {
+            assert!(!guest.starts_within(WATCH));
+            io.complete();
+        }
+        guest.wait_for_start();
+    }
     assert_eq!(guest.handle.reset_statistics().count, 2);
     power_off(guest);
 }
