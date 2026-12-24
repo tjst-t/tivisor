@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use kvm_bindings::{kvm_regs, kvm_segment, kvm_sregs};
 use kvm_ioctls::{VcpuExit, VcpuFd};
 
-use crate::bus::Bus;
+use crate::bus::{Bus, ConfigChange};
+use crate::control::{ControlHandle, Outcome};
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
 
 /// Why [`Vcpu::run`] returned without an error.
@@ -14,8 +15,11 @@ use crate::vm::{VmError, VmKeepAlive, kvm_error};
 pub enum Stop {
     /// The guest executed HLT. This happens only without a LAPIC in KVM.
     Halted,
-    /// The caller asked to stop. No PIO, MMIO or MSR access is pending.
+    /// The caller asked to stop. No PIO, MMIO or MSR access is pending, and every
+    /// change that this vCPU requested is done.
     Requested,
+    /// The VM is ending, for example because of a reset. The vCPU must not run again.
+    Terminated,
 }
 
 /// An exit after which the vCPU cannot continue.
@@ -179,6 +183,7 @@ enum Step {
     /// `KVM_RUN` returned `EINTR`. Pending accesses were completed before that.
     Interrupted,
     Halted,
+    Terminated,
     Abnormal(ExitReason),
 }
 
@@ -240,17 +245,26 @@ impl Vcpu {
     /// closes this gap by letting the sender set `immediate_exit` (S-V4).
     ///
     /// Signals without a stop request do not disturb the guest.
-    pub fn run(&mut self, bus: &dyn Bus, stop: &AtomicBool) -> Result<Stop, Box<AbnormalExit>> {
+    ///
+    /// Changes that devices ask for are sent to `control`. The guest continues when
+    /// they are done (D-5).
+    pub fn run(
+        &mut self,
+        bus: &dyn Bus,
+        control: &ControlHandle,
+        stop: &AtomicBool,
+    ) -> Result<Stop, Box<AbnormalExit>> {
         loop {
             // Clear the flag first. The other order could erase a request that
             // arrives after the check (S-V4).
             self.fd.set_kvm_immediate_exit(0);
             if stop.load(Ordering::Acquire) {
-                return self.complete_pending_access(bus);
+                return self.complete_pending_access(bus, control);
             }
-            match self.step(bus) {
+            match self.step(bus, control) {
                 Step::Continue | Step::Interrupted => {}
                 Step::Halted => return Ok(Stop::Halted),
+                Step::Terminated => return Ok(Stop::Terminated),
                 Step::Abnormal(reason) => return Err(self.abnormal_exit(reason)),
             }
         }
@@ -260,20 +274,30 @@ impl Vcpu {
     ///
     /// KVM finishes such an access only in the next `KVM_RUN`, and one instruction
     /// can need several of them, so repeat until `EINTR` (S-V3).
-    fn complete_pending_access(&mut self, bus: &dyn Bus) -> Result<Stop, Box<AbnormalExit>> {
+    fn complete_pending_access(
+        &mut self,
+        bus: &dyn Bus,
+        control: &ControlHandle,
+    ) -> Result<Stop, Box<AbnormalExit>> {
         loop {
             self.fd.set_kvm_immediate_exit(1);
-            match self.step(bus) {
+            match self.step(bus, control) {
                 Step::Continue => {}
                 Step::Interrupted => return Ok(Stop::Requested),
                 Step::Halted => return Ok(Stop::Halted),
+                Step::Terminated => return Ok(Stop::Terminated),
                 Step::Abnormal(reason) => return Err(self.abnormal_exit(reason)),
             }
         }
     }
 
     /// Calls `KVM_RUN` once and handles the exit.
-    fn step(&mut self, bus: &dyn Bus) -> Step {
+    fn step(&mut self, bus: &dyn Bus, control: &ControlHandle) -> Step {
+        // Makes the change that a device returned, and tells whether the VM is ending.
+        // After a refused change the guest goes on with the old configuration.
+        let ends = |change: Option<ConfigChange>| {
+            change.is_some_and(|c| control.request(c) == Outcome::Terminated)
+        };
         let exit = match self.fd.run() {
             Ok(exit) => exit,
             Err(e) => return Step::from_error(e),
@@ -289,7 +313,9 @@ impl Vcpu {
                 // Never show the guest what earlier accesses left in the buffer (S-V5).
                 data.fill(0xff);
                 for item in data.chunks_mut(size) {
-                    bus.port_read(port, item);
+                    if ends(bus.port_read(port, item)) {
+                        return Step::Terminated;
+                    }
                 }
                 Step::Continue
             }
@@ -299,17 +325,23 @@ impl Vcpu {
                 // SAFETY: as for `IoIn`.
                 let data = unsafe { &*data };
                 for item in data.chunks(size) {
-                    bus.port_write(port, item);
+                    if ends(bus.port_write(port, item)) {
+                        return Step::Terminated;
+                    }
                 }
                 Step::Continue
             }
             VcpuExit::MmioRead(address, data) => {
                 data.fill(0xff);
-                bus.mmio_read(address, data);
+                if ends(bus.mmio_read(address, data)) {
+                    return Step::Terminated;
+                }
                 Step::Continue
             }
             VcpuExit::MmioWrite(address, data) => {
-                bus.mmio_write(address, data);
+                if ends(bus.mmio_write(address, data)) {
+                    return Step::Terminated;
+                }
                 Step::Continue
             }
             VcpuExit::Hlt => Step::Halted,

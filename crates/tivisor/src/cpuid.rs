@@ -40,6 +40,21 @@ pub(crate) fn for_vcpu(supported: &CpuId, apic_id: u32, tsc_deadline: bool) -> C
     cpuid
 }
 
+/// Number of guest physical address bits that the guest can use.
+pub(crate) fn physical_address_bits(supported: &CpuId) -> u32 {
+    let mut leaves = supported.as_slice().iter();
+    leaves.find(|e| e.function == 0x8000_0008).map_or(36, |e| {
+        let (all, mappable) = (e.eax & 0xff, e.eax >> 16 & 0xff);
+        // KVM sets the second field when its page tables cover fewer bits than the
+        // CPU has. Zero means that there is no such limit.
+        if mappable == 0 {
+            all
+        } else {
+            all.min(mappable)
+        }
+    })
+}
+
 fn is_amd_vendor(leaf0: &kvm_cpuid_entry2) -> bool {
     let vendor = [leaf0.ebx, leaf0.edx, leaf0.ecx].map(u32::to_le_bytes);
     vendor.as_flattened() == b"AuthenticAMD"
@@ -105,6 +120,21 @@ mod tests {
         assert_eq!(with & (1 << 24), 1 << 24);
         assert_eq!(without & (1 << 31), 1 << 31);
         assert_eq!(without & (1 << 24), 0);
+    }
+
+    #[test]
+    fn physical_address_bits_use_the_smaller_limit() {
+        let bits = |eax| {
+            let leaf = kvm_cpuid_entry2 {
+                function: 0x8000_0008,
+                eax,
+                ..Default::default()
+            };
+            physical_address_bits(&CpuId::from_entries(&[leaf]).unwrap())
+        };
+        assert_eq!(bits(0x3034), 52);
+        assert_eq!(bits(0x30_3034), 48);
+        assert_eq!(bits(0x34_3027), 39);
     }
 
     #[test]

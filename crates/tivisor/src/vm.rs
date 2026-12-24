@@ -6,18 +6,12 @@ use std::sync::Arc;
 use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES, kvm_userspace_memory_region};
 use kvm_ioctls::VmFd;
 
+use crate::address_map::{AddressMap, IDENTITY_MAP, TSS};
 use crate::cpuid;
 use crate::host::Host;
-use crate::memory::RamRegion;
+use crate::memory::GuestMemory;
+use crate::range_map::AddressRange;
 use crate::vcpu::Vcpu;
-
-/// Identity map page and TSS region (S-M1).
-///
-/// KVM uses them on Intel hosts without unrestricted guest mode. They are always
-/// reserved, right after the MSI address range (0xFEE00000-0xFEEFFFFF) and before
-/// the UEFI variable device (0xFEF10000).
-const IDENTITY_MAP_ADDRESS: u64 = 0xfef0_0000;
-const TSS_ADDRESS: usize = 0xfef0_1000;
 
 /// Why an operation on a VM failed.
 #[derive(Debug)]
@@ -31,7 +25,14 @@ pub enum VmError {
     },
     /// Memory for guest RAM could not be allocated.
     AllocateRam(std::io::Error),
-    /// The range is not inside guest RAM.
+    /// The host CPU cannot give the guest RAM at such high addresses.
+    RamTooHigh {
+        /// The range that does not fit.
+        range: AddressRange,
+        /// Number of physical address bits that guests can use on this host.
+        bits: u32,
+    },
+    /// The range is not inside one range of guest RAM.
     NotRam {
         /// Guest physical address of the range.
         address: u64,
@@ -45,6 +46,10 @@ impl fmt::Display for VmError {
         match self {
             Self::Kvm { operation, source } => write!(f, "cannot {operation}: {source}"),
             Self::AllocateRam(e) => write!(f, "cannot allocate guest RAM: {e}"),
+            Self::RamTooHigh { range, bits } => write!(
+                f,
+                "RAM at {range} needs more than the {bits} physical address bits of this host"
+            ),
             Self::NotRam { address, len } => {
                 write!(f, "{len} bytes at {address:#x} are not inside guest RAM")
             }
@@ -57,7 +62,7 @@ impl std::error::Error for VmError {
         match self {
             Self::Kvm { source, .. } => Some(source),
             Self::AllocateRam(e) => Some(e),
-            Self::NotRam { .. } => None,
+            Self::RamTooHigh { .. } | Self::NotRam { .. } => None,
         }
     }
 }
@@ -73,7 +78,7 @@ pub(crate) fn kvm_error(operation: &'static str) -> impl FnOnce(kvm_ioctls::Erro
 #[derive(Debug)]
 struct VmResources {
     fd: VmFd,
-    ram: Vec<RamRegion>,
+    ram: GuestMemory,
 }
 
 /// A VM without vCPUs.
@@ -87,12 +92,18 @@ pub struct VmBuilder {
 }
 
 impl VmBuilder {
-    /// Creates the VM and reserves the addresses that KVM itself uses.
-    pub fn new(host: &Host) -> Result<Self, VmError> {
+    /// Creates the VM with zeroed RAM where `map` declares it.
+    pub fn new(host: &Host, map: &AddressMap) -> Result<Self, VmError> {
         let kvm = host.kvm();
         let supported_cpuid = kvm
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .map_err(kvm_error("read the supported CPUID"))?;
+        let ranges = map.ram_ranges();
+        let bits = cpuid::physical_address_bits(&supported_cpuid);
+        if let Some(&range) = ranges.iter().find(|r| (r.end() - 1) >> bits != 0) {
+            return Err(VmError::RamTooHigh { range, bits });
+        }
+        let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
         // Creation can be interrupted when the host is busy.
         let fd = loop {
             match kvm.create_vm() {
@@ -100,36 +111,27 @@ impl VmBuilder {
                 result => break result.map_err(kvm_error("create a VM"))?,
             }
         };
-        fd.set_identity_map_address(IDENTITY_MAP_ADDRESS)
+        fd.set_identity_map_address(IDENTITY_MAP.start())
             .map_err(kvm_error("set the identity map address"))?;
-        fd.set_tss_address(TSS_ADDRESS)
+        fd.set_tss_address(TSS.start() as usize)
             .map_err(kvm_error("set the TSS address"))?;
+        for (slot, (range, host_address)) in ram.host_addresses().enumerate() {
+            let slot = kvm_userspace_memory_region {
+                slot: slot as u32,
+                flags: 0,
+                guest_phys_addr: range.start(),
+                memory_size: range.len(),
+                userspace_addr: host_address,
+            };
+            // SAFETY: the address and size describe a part of the mapping owned by
+            // `ram`. If this function fails, `fd` is dropped before `ram`. Otherwise
+            // `VmResources` closes every descriptor of the VM first.
+            unsafe { fd.set_user_memory_region(slot) }.map_err(kvm_error("register guest RAM"))?;
+        }
         Ok(Self {
-            resources: VmResources {
-                fd,
-                ram: Vec::new(),
-            },
+            resources: VmResources { fd, ram },
             supported_cpuid,
         })
-    }
-
-    /// Adds zeroed RAM. KVM rejects overlapping and unaligned ranges.
-    pub fn add_ram(&mut self, guest_address: u64, len: usize) -> Result<(), VmError> {
-        let region = RamRegion::new(guest_address, len).map_err(VmError::AllocateRam)?;
-        let slot = kvm_userspace_memory_region {
-            slot: self.resources.ram.len() as u32,
-            flags: 0,
-            guest_phys_addr: region.guest_address(),
-            memory_size: region.len() as u64,
-            userspace_addr: region.host_address(),
-        };
-        // SAFETY: the address and size describe a mapping owned by `region`, which
-        // is kept until every file descriptor of the VM is closed. On failure KVM
-        // does not use the mapping.
-        unsafe { self.resources.fd.set_user_memory_region(slot) }
-            .map_err(kvm_error("register guest RAM"))?;
-        self.resources.ram.push(region);
-        Ok(())
     }
 
     /// Ends the VM-wide setup. vCPUs can be created from now on.
@@ -166,21 +168,17 @@ impl Vm {
         Ok(Vcpu::new(id, fd, VmKeepAlive(Arc::clone(&self.resources))))
     }
 
-    /// Copies `data` to guest RAM. The range must be inside one RAM region.
+    /// Copies `data` to guest RAM. All of it must be inside one range of RAM.
     pub fn write_ram(&self, address: u64, data: &[u8]) -> Result<(), VmError> {
-        let mut ram = self.resources.ram.iter();
-        ram.find_map(|r| r.write(address, data))
-            .ok_or(VmError::NotRam {
-                address,
-                len: data.len(),
-            })
+        let len = data.len();
+        let result = self.resources.ram.write(address, data);
+        result.ok_or(VmError::NotRam { address, len })
     }
 
-    /// Fills `data` from guest RAM. The range must be inside one RAM region.
+    /// Fills `data` from guest RAM. All of it must be inside one range of RAM.
     pub fn read_ram(&self, address: u64, data: &mut [u8]) -> Result<(), VmError> {
         let len = data.len();
-        let mut ram = self.resources.ram.iter();
-        ram.find_map(|r| r.read(address, data))
-            .ok_or(VmError::NotRam { address, len })
+        let result = self.resources.ram.read(address, data);
+        result.ok_or(VmError::NotRam { address, len })
     }
 }

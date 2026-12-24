@@ -6,15 +6,18 @@
 use std::arch::global_asm;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use tivisor::bus::Bus;
+use tivisor::address_map::{AddressMap, Region, RegionKind};
+use tivisor::bus::{Bus, ConfigChange, Device, DeviceBus};
+use tivisor::control::{Control, ControlEnd, ControlHandle};
 use tivisor::host::Host;
+use tivisor::range_map::AddressRange;
 use tivisor::vcpu::{ExitReason, Registers, Stop, Vcpu};
-use tivisor::vm::{Vm, VmBuilder};
+use tivisor::vm::{Vm, VmBuilder, VmError};
 
-const RAM_SIZE: usize = 0x1_0000;
+const RAM_SIZE: u64 = 0x1_0000;
 const CODE: u64 = 0x1000;
 const DATA: u64 = 0x2000;
 /// Segment and address of a range without RAM.
@@ -48,11 +51,25 @@ macro_rules! guest_code {
     };
 }
 
-fn vm() -> Vm {
+fn vm_with(map: &AddressMap) -> Vm {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
-    let mut builder = VmBuilder::new(&host).unwrap();
-    builder.add_ram(0, RAM_SIZE).unwrap();
-    builder.build()
+    VmBuilder::new(&host, map).unwrap().build()
+}
+
+/// A VM with nothing but `RAM_SIZE` bytes of RAM at address 0.
+fn vm() -> Vm {
+    let ram = Region {
+        range: AddressRange::new(0, RAM_SIZE).unwrap(),
+        kind: RegionKind::Ram,
+    };
+    vm_with(&AddressMap::new([ram]).unwrap())
+}
+
+/// A handle for guests whose devices never ask for a change. Any request ends with
+/// [`Stop::Terminated`], which the tests would notice.
+fn no_control() -> ControlHandle {
+    let map = AddressMap::new([]).unwrap();
+    Control::new(DeviceBus::new(map).1).0
 }
 
 /// A vCPU in real mode at `code`, with DS=0, ES=`MMIO_SEGMENT` and DX=`PORT`.
@@ -66,7 +83,7 @@ fn vcpu(vm: &Vm, id: u32, code: &[u8], change: impl FnOnce(&mut Registers)) -> V
     r.special.es.base = MMIO;
     r.general.rip = CODE;
     r.general.rflags = 2;
-    r.general.rsp = RAM_SIZE as u64 - 0x10;
+    r.general.rsp = RAM_SIZE - 0x10;
     r.general.rsi = DATA;
     r.general.rdx = PORT.into();
     change(&mut r);
@@ -75,7 +92,7 @@ fn vcpu(vm: &Vm, id: u32, code: &[u8], change: impl FnOnce(&mut Registers)) -> V
 }
 
 fn run(vcpu: &mut Vcpu, bus: &dyn Bus) -> Stop {
-    vcpu.run(bus, &AtomicBool::new(false))
+    vcpu.run(bus, &no_control(), &AtomicBool::new(false))
         .unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -120,29 +137,33 @@ impl TestBus {
 }
 
 impl Bus for TestBus {
-    fn port_read(&self, port: u16, data: &mut [u8]) {
+    fn port_read(&self, port: u16, data: &mut [u8]) -> Option<ConfigChange> {
         for byte in data.iter_mut() {
             *byte = self.next_port_byte.replace_with(|b| b.wrapping_add(0x11));
         }
         self.log.borrow_mut().push(PortRead(port, data.len()));
+        None
     }
 
-    fn port_write(&self, port: u16, data: &[u8]) {
+    fn port_write(&self, port: u16, data: &[u8]) -> Option<ConfigChange> {
         self.log.borrow_mut().push(PortWrite(port, data.to_vec()));
+        None
     }
 
-    fn mmio_read(&self, address: u64, data: &mut [u8]) {
+    fn mmio_read(&self, address: u64, data: &mut [u8]) -> Option<ConfigChange> {
         let start = (address - MMIO) as usize;
         data.copy_from_slice(&self.mmio.borrow()[start..start + data.len()]);
         self.log.borrow_mut().push(MmioRead(address, data.len()));
+        None
     }
 
-    fn mmio_write(&self, address: u64, data: &[u8]) {
+    fn mmio_write(&self, address: u64, data: &[u8]) -> Option<ConfigChange> {
         let start = (address - MMIO) as usize;
         self.mmio.borrow_mut()[start..start + data.len()].copy_from_slice(data);
         self.log
             .borrow_mut()
             .push(MmioWrite(address, data.to_vec()));
+        None
     }
 }
 
@@ -150,10 +171,18 @@ impl Bus for TestBus {
 struct EmptyBus;
 
 impl Bus for EmptyBus {
-    fn port_read(&self, _: u16, _: &mut [u8]) {}
-    fn port_write(&self, _: u16, _: &[u8]) {}
-    fn mmio_read(&self, _: u64, _: &mut [u8]) {}
-    fn mmio_write(&self, _: u64, _: &[u8]) {}
+    fn port_read(&self, _: u16, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn port_write(&self, _: u16, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn mmio_read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn mmio_write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
 }
 
 guest_code!(
@@ -353,7 +382,7 @@ fn triple_fault_is_an_error_with_registers() {
     });
 
     let error = vcpu
-        .run(&EmptyBus, &AtomicBool::new(false))
+        .run(&EmptyBus, &no_control(), &AtomicBool::new(false))
         .expect_err("a triple fault is not a normal end");
     assert_eq!(error.reason, ExitReason::TripleFault);
     assert_eq!(error.registers.as_ref().unwrap().general.rip, CODE);
@@ -373,7 +402,7 @@ fn internal_error_is_an_error_with_registers() {
 
     // KVM cannot fetch instructions from an address without RAM.
     let error = vcpu
-        .run(&EmptyBus, &AtomicBool::new(false))
+        .run(&EmptyBus, &no_control(), &AtomicBool::new(false))
         .expect_err("the guest cannot continue");
     assert!(
         matches!(error.reason, ExitReason::InternalError { .. }),
@@ -422,7 +451,7 @@ fn unexpected_exit_is_an_error_with_registers() {
     // Without a LAPIC in KVM, lowering the task priority causes KVM_EXIT_SET_TPR,
     // which the run loop does not handle.
     let error = vcpu
-        .run(&EmptyBus, &AtomicBool::new(false))
+        .run(&EmptyBus, &no_control(), &AtomicBool::new(false))
         .expect_err("the exit is not handled");
     let expected = ExitReason::Unexpected {
         number: 11,
@@ -476,12 +505,19 @@ guest_code!(
 struct NotifyBus(mpsc::Sender<()>);
 
 impl Bus for NotifyBus {
-    fn port_read(&self, _: u16, _: &mut [u8]) {}
-    fn port_write(&self, _: u16, _: &[u8]) {
-        self.0.send(()).unwrap();
+    fn port_read(&self, _: u16, _: &mut [u8]) -> Option<ConfigChange> {
+        None
     }
-    fn mmio_read(&self, _: u64, _: &mut [u8]) {}
-    fn mmio_write(&self, _: u64, _: &[u8]) {}
+    fn port_write(&self, _: u16, _: &[u8]) -> Option<ConfigChange> {
+        self.0.send(()).unwrap();
+        None
+    }
+    fn mmio_read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn mmio_write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
 }
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -518,7 +554,7 @@ fn signals_interrupt_the_guest_only_when_a_stop_is_requested() {
             ready.unwrap();
             assert!(!returned_early, "a signal alone ended the run");
         });
-        let result = vcpu.run(&bus, stop);
+        let result = vcpu.run(&bus, &no_control(), stop);
         returned.store(true, Ordering::SeqCst);
         assert_eq!(result.unwrap(), Stop::Requested);
     });
@@ -534,19 +570,19 @@ fn signals_interrupt_the_guest_only_when_a_stop_is_requested() {
 struct StopOnRead<'a>(&'a AtomicBool, &'a TestBus);
 
 impl Bus for StopOnRead<'_> {
-    fn port_read(&self, port: u16, data: &mut [u8]) {
+    fn port_read(&self, port: u16, data: &mut [u8]) -> Option<ConfigChange> {
         self.0.store(true, Ordering::Release);
-        self.1.port_read(port, data);
+        self.1.port_read(port, data)
     }
-    fn port_write(&self, port: u16, data: &[u8]) {
-        self.1.port_write(port, data);
+    fn port_write(&self, port: u16, data: &[u8]) -> Option<ConfigChange> {
+        self.1.port_write(port, data)
     }
-    fn mmio_read(&self, address: u64, data: &mut [u8]) {
+    fn mmio_read(&self, address: u64, data: &mut [u8]) -> Option<ConfigChange> {
         self.0.store(true, Ordering::Release);
-        self.1.mmio_read(address, data);
+        self.1.mmio_read(address, data)
     }
-    fn mmio_write(&self, address: u64, data: &[u8]) {
-        self.1.mmio_write(address, data);
+    fn mmio_write(&self, address: u64, data: &[u8]) -> Option<ConfigChange> {
+        self.1.mmio_write(address, data)
     }
 }
 
@@ -558,7 +594,7 @@ fn stop_completes_a_pending_port_read() {
     let mut vcpu = vcpu(&vm, 0, port_read_once(), |_| {});
     let (stop, bus) = (AtomicBool::new(false), TestBus::new());
 
-    let result = vcpu.run(&StopOnRead(&stop, &bus), &stop);
+    let result = vcpu.run(&StopOnRead(&stop, &bus), &no_control(), &stop);
     assert_eq!(result.unwrap(), Stop::Requested);
     let r = vcpu.registers().unwrap().general;
     assert_eq!(r.rax & 0xff, 0x11, "the value reached the register");
@@ -575,7 +611,7 @@ fn stop_completes_an_mmio_read_split_into_several_exits() {
     let (stop, bus) = (AtomicBool::new(false), TestBus::new());
     let expected = bus.mmio.borrow()[0xffe..0x1002].to_vec();
 
-    let result = vcpu.run(&StopOnRead(&stop, &bus), &stop);
+    let result = vcpu.run(&StopOnRead(&stop, &bus), &no_control(), &stop);
     assert_eq!(result.unwrap(), Stop::Requested);
     let r = vcpu.registers().unwrap().general;
     assert_eq!((r.rax as u32).to_le_bytes(), *expected);
@@ -599,15 +635,197 @@ fn vcpu_keeps_guest_ram_alive() {
 }
 
 #[test]
-fn invalid_ram_is_rejected() {
+fn ram_that_the_host_cannot_map_is_rejected() {
     let host = Host::open().expect("these tests need a host that passes `tivisor check`");
-    let mut builder = VmBuilder::new(&host).unwrap();
-    builder.add_ram(0, RAM_SIZE).unwrap();
-    assert!(builder.add_ram(0x1000, 0x1000).is_err(), "overlap");
-    assert!(builder.add_ram(0x2_0800, 0x1000).is_err(), "unaligned");
+    // The last page that x86-64 defines. Only hosts on which guests can use all 52
+    // physical address bits may accept it.
+    let page = Region {
+        range: AddressRange::new((1 << 52) - 0x1000, 0x1000).unwrap(),
+        kind: RegionKind::Ram,
+    };
+    let map = AddressMap::new([page]).unwrap();
+    match VmBuilder::new(&host, &map) {
+        Ok(_) => {}
+        Err(e) => assert!(matches!(e, VmError::RamTooHigh { .. }), "{e}"),
+    }
+}
 
-    let vm = builder.build();
-    let end = RAM_SIZE as u64;
-    assert!(vm.write_ram(end - 1, &[0; 2]).is_err());
-    assert!(vm.read_ram(end, &mut [0]).is_err());
+#[test]
+fn ram_access_of_the_vmm_is_checked() {
+    let vm = vm();
+    assert!(vm.write_ram(RAM_SIZE - 1, &[0; 2]).is_err());
+    assert!(vm.read_ram(RAM_SIZE, &mut [0]).is_err());
+}
+
+const GIB: u64 = 1 << 30;
+const LOW_END: u64 = 3 * GIB;
+const HIGH_START: u64 = 4 * GIB;
+
+guest_code!(
+    copy_over_the_hole,
+    ".code64",
+    // Swap the values on both sides of the hole.
+    "mov rax, [rsi]",
+    "mov rbx, [rdi]",
+    "mov [rdi], rax",
+    "mov [rsi], rbx",
+    // Read them again, and the first bytes of the hole.
+    "mov r8, [rsi]",
+    "mov r9, [rdi]",
+    "mov r10, [rsi + 8]",
+    "hlt",
+);
+
+#[test]
+fn guest_uses_ram_on_both_sides_of_the_32_bit_hole() {
+    const LOW: u64 = 0x1111_2222_3333_4444;
+    const HIGH: u64 = 0x5555_6666_7777_8888;
+    // 2 MiB of RAM do not fit below 3 GiB and continue at 4 GiB.
+    let vm = vm_with(&AddressMap::direct_boot(LOW_END + (2 << 20)).unwrap());
+    vm.write_ram(LOW_END - 8, &LOW.to_le_bytes()).unwrap();
+    vm.write_ram(HIGH_START, &HIGH.to_le_bytes()).unwrap();
+    assert!(vm.write_ram(LOW_END - 4, &[0; 8]).is_err());
+
+    let mut vcpu = vcpu(&vm, 0, copy_over_the_hole(), |r| {
+        enter_long_mode(&vm, r);
+        // Map the large pages before 3 GiB, at 3 GiB and at 4 GiB.
+        for (table, page) in [
+            (0x7000, LOW_END - (2 << 20)),
+            (0x8000, LOW_END),
+            (0x9000, HIGH_START),
+        ] {
+            let directory = 0x5000 + (page >> 30) * 8;
+            let entry = table + (page >> 21 & 0x1ff) * 8;
+            vm.write_ram(directory, &(table | 0b11).to_le_bytes())
+                .unwrap();
+            vm.write_ram(entry, &(page | 1 << 7 | 0b11).to_le_bytes())
+                .unwrap();
+        }
+        r.general.rsi = LOW_END - 8;
+        r.general.rdi = HIGH_START;
+    });
+
+    assert_eq!(run(&mut vcpu, &EmptyBus), Stop::Halted);
+    let r = vcpu.registers().unwrap().general;
+    assert_eq!((r.rax, r.rbx), (LOW, HIGH), "values from the VMM");
+    assert_eq!((r.r8, r.r9), (HIGH, LOW), "values from the guest");
+    assert_eq!(r.r10, u64::MAX, "no RAM in the hole");
+    let read = |address| {
+        let mut data = [0; 8];
+        vm.read_ram(address, &mut data).unwrap();
+        u64::from_le_bytes(data)
+    };
+    assert_eq!((read(LOW_END - 8), read(HIGH_START)), (HIGH, LOW));
+}
+
+/// Offset 0 moves the device to the written address, offset 4 resets the VM, and
+/// offset 8 reads as 0x55. Any write also sets `stop`, if there is one.
+struct Movable {
+    address: AtomicU32,
+    stop: Option<Arc<AtomicBool>>,
+}
+
+impl Device for Movable {
+    fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        if offset == 8 {
+            data.fill(0x55);
+        }
+        None
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        if let Some(stop) = &self.stop {
+            stop.store(true, Ordering::Release);
+        }
+        match offset {
+            0 => {
+                let to = u32::from_le_bytes(data.try_into().ok()?);
+                let from = self.address.swap(to, Ordering::Relaxed);
+                Some(ConfigChange::MoveMmio {
+                    from: from.into(),
+                    to: to.into(),
+                })
+            }
+            4 => Some(ConfigChange::Reset),
+            _ => None,
+        }
+    }
+}
+
+// `edi` is the old and `ebx` the new address of the device.
+guest_code!(
+    move_device,
+    ".code64",
+    "mov [rdi], ebx",
+    "mov r8d, [rdi + 8]",
+    "mov r9d, [rbx + 8]",
+    "mov [rbx + 4], eax",
+    "hlt",
+);
+
+/// Runs `move_device` with a control thread, twice if `stop_on_write`: the first
+/// run then ends right after the move.
+fn move_device_and_reset(stop_on_write: bool) {
+    const OLD: u32 = 0xc000_0000;
+    const NEW: u32 = 0xc000_4000;
+    let map = AddressMap::direct_boot(2 << 20).unwrap();
+    let vm = vm_with(&map);
+    let mut vcpu = vcpu(&vm, 0, move_device(), |r| {
+        enter_long_mode(&vm, r);
+        // Map the first large page of the PCI window.
+        vm.write_ram(0x5000 + 3 * 8, &(0x7000u64 | 0b11).to_le_bytes())
+            .unwrap();
+        let page = u64::from(OLD) | 1 << 7 | 0b11;
+        vm.write_ram(0x7000, &page.to_le_bytes()).unwrap();
+        r.general.rdi = OLD.into();
+        r.general.rbx = NEW.into();
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let device = Movable {
+        address: AtomicU32::new(OLD),
+        stop: stop_on_write.then(|| Arc::clone(&stop)),
+    };
+    let (bus, mut editor) = DeviceBus::new(map);
+    editor
+        .add_mmio(OLD.into(), 0x1000, Arc::new(device))
+        .unwrap();
+    let (handle, control) = Control::new(editor);
+    let control = std::thread::spawn(move || control.run());
+
+    if stop_on_write {
+        // "Requested" includes that the move is complete.
+        assert_eq!(vcpu.run(&bus, &handle, &stop).unwrap(), Stop::Requested);
+        let mut value = [0xff];
+        assert_eq!(bus.mmio_read(u64::from(NEW) + 8, &mut value), None);
+        assert_eq!(value, [0x55]);
+        stop.store(false, Ordering::Release);
+    }
+    // The vCPU that asked for a reset does not run any further.
+    assert_eq!(vcpu.run(&bus, &handle, &stop).unwrap(), Stop::Terminated);
+    assert_eq!(control.join().unwrap(), ControlEnd::ResetRequested);
+
+    let r = vcpu.registers().unwrap().general;
+    assert_eq!(r.r8, 0xffff_ffff, "nothing is left at the old address");
+    assert_eq!(r.r9, 0x5555_5555, "the device is at the new address");
+}
+
+/// Fails, instead of blocking, if `f` does not end.
+fn with_timeout(f: impl FnOnce() + Send + 'static) {
+    let (sender, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        f();
+        sender.send(()).unwrap();
+    });
+    finished.recv_timeout(TIMEOUT).expect("deadlock or panic");
+}
+
+#[test]
+fn guest_continues_after_the_device_moved() {
+    with_timeout(|| move_device_and_reset(false));
+}
+
+#[test]
+fn stop_waits_for_a_requested_change() {
+    with_timeout(|| move_device_and_reset(true));
 }
