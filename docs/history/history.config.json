@@ -1,0 +1,46 @@
+{
+  "title": "TiVisor 開発の記録",
+  "project": "TiVisor",
+  "timezone": "Asia/Tokyo",
+  "startDate": "2026-12-24",
+  "ref": "main",
+  "firstParent": true,
+  "refPattern": "#(\\d+)",
+  "backlog": { "gitRef": "backlog", "path": "tasks.json" },
+  "areas": [
+    { "key": "vm", "name": "VM・ホスト", "color": "#8a5722", "colorDark": "#d9a066",
+      "paths": ["crates/"] },
+    { "key": "vcpu", "name": "vCPU", "color": "#1d63a8", "colorDark": "#7db4ec",
+      "paths": ["crates/tivisor/src/vcpu", "crates/tivisor/src/cpuid", "crates/tivisor/tests/vcpu"] },
+    { "key": "io", "name": "装置・構成変更", "color": "#806500", "colorDark": "#d8bb4a",
+      "paths": ["crates/tivisor/src/bus", "crates/tivisor/src/control"] },
+    { "key": "mem", "name": "メモリ", "color": "#17756a", "colorDark": "#63c7b8",
+      "paths": ["crates/tivisor/src/memory", "crates/tivisor/src/address_map", "crates/tivisor/src/range_map"] },
+    { "key": "spec", "name": "仕様・設計", "color": "#6a4a9c", "colorDark": "#b79be6",
+      "paths": ["docs/spec/", "docs/plan/"], "weight": 0.25 },
+    { "key": "base", "name": "開発基盤・文書", "color": "#5f6b78", "colorDark": "#9aa7b5",
+      "paths": [], "weight": 0.25, "default": true }
+  ],
+  "stats": {
+    "exclude": ["docs/history/"],
+    "lines": [
+      { "key": "rust", "name": "Rust（src）", "include": ["*.rs"], "exclude": ["crates/*/tests/*"] },
+      { "key": "rustTest", "name": "Rust（tests）", "include": ["crates/*/tests/*.rs"] },
+      { "key": "doc", "name": "文書", "include": ["*.md", "docs/*.html"] }
+    ],
+    "counts": [
+      { "key": "modules", "name": "Rust のソースファイル", "regex": "^crates/[^/]+/src/.*\\.rs$" }
+    ],
+    "commands": [
+      { "key": "tests", "name": "テスト関数", "command": "git grep -h '#\\[test\\]' main -- 'crates/*.rs' | wc -l" }
+    ],
+    "tags": [
+      { "key": "ci", "name": "全体のテストの成功", "pattern": "ci-pass-*" }
+    ],
+    "trend": [
+      { "title": "日ごとのコミット", "kind": "bar", "keys": ["commits"] },
+      { "title": "Rust の行数", "kind": "line", "keys": ["rust", "rustTest"], "names": ["src", "tests"] },
+      { "title": "Backlog の完了（累計）", "kind": "step", "keys": ["backlogDone"] }
+    ]
+  }
+}

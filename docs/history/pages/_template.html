@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YYYY-MM-DD：開発の記録</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/areas.css">
+</head>
+<!-- 日ごとのページのひな形（資料の一覧には出ない）。コピーして pages/YYYY-MM-DD.html にし、data-date と内容を書き換える。
+     領域のクラスは history.config.json の areas のキー（vm・vcpu・io・mem・spec・base）。
+     SVG の中は g の class に、HTML は class="c-キー" に書く。バグは bugc。
+     図はインラインの SVG。色は style.css と areas.css のクラスで付け、fill や stroke に色の値を直に書かない（ライト・ダークで切り替わらなくなる）。
+     矢印は下の defs の marker（#ah：普通、#ah-bug：バグの経路、#ah-soft：補助）を marker-end="url(#ah)" で使う。 -->
+<body data-date="YYYY-MM-DD">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink)"/></marker>
+    <marker id="ah-bug" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--bug)"/></marker>
+    <marker id="ah-soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink-2)"/></marker>
+  </defs>
+</svg>
+<main class="page">
+
+  <header>
+    <div class="dayhead">
+      <div class="dayhead-date">MM/DD<small>YYYY 年・○曜日</small></div>
+      <div>
+        <h1>その日をひとことで表す見出し</h1>
+        <div class="counts">main へのコミット N、追加された機能 N、修正されたバグ N、設計の決定 N</div>
+      </div>
+    </div>
+    <p class="lede">その日の流れを 2〜4 文で。何が前提で、何が進み、何が残ったか。</p>
+    <div class="strata" aria-hidden="true"></div>
+    <nav class="toc" aria-label="この日の内容">
+      <div><h4>追加された機能</h4><ul><li><a href="#f-1">機能の見出し</a></li></ul></div>
+      <div><h4>修正されたバグ</h4><ul><li><a href="#b-1">バグの見出し</a></li></ul></div>
+      <div><h4>設計の決定</h4><ul><li><a href="#d-1">決定の見出し</a></li></ul></div>
+    </nav>
+  </header>
+
+  <h2>追加された機能</h2>
+
+  <article class="entry c-vcpu" id="f-1">
+    <h3>機能の見出し</h3>
+    <!-- area-tag の名前は data-area から page.js が入れる（空のままでよい） -->
+    <p class="refs"><span class="area-tag" data-area="vcpu"></span><span>commit <span class="hash">0000000</span></span><span>Backlog #N</span><span>仕様の節</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>何が足りなかったか・何に困っていたか。</dd>
+      <dt>仕組み</dt><dd>どう実装したか（データの流れ・型・フロー・API）。</dd>
+      <dt>理由</dt><dd>なぜこの案か。採らなかった案があれば、それと理由。</dd>
+    </dl>
+    <!-- 構成図の例：コンポーネントの箱と矢印。領域の色は g の class で付ける -->
+    <figure>
+      <svg viewBox="0 0 760 200" role="img" aria-label="構成図の例">
+        <g class="vm">
+          <rect class="tint" x="20" y="60" width="170" height="70" rx="4"/>
+          <text x="105" y="92" text-anchor="middle" class="t-b">コンポーネント A</text>
+          <text x="105" y="112" text-anchor="middle" class="t-s">役割</text>
+        </g>
+        <g class="vcpu">
+          <rect class="tint" x="560" y="20" width="170" height="52" rx="4"/>
+          <text x="645" y="51" text-anchor="middle">コンポーネント B</text>
+        </g>
+        <g class="mem">
+          <rect class="tint" x="560" y="118" width="170" height="52" rx="4"/>
+          <text x="645" y="149" text-anchor="middle">コンポーネント C</text>
+        </g>
+        <path class="ln" d="M190,85 C380,85 380,46 556,46" marker-end="url(#ah)"/>
+        <path class="ln-soft" d="M190,105 C380,105 380,144 556,144" marker-end="url(#ah-soft)"/>
+        <text x="375" y="40" text-anchor="middle" class="t-s">主な経路</text>
+        <text x="375" y="160" text-anchor="middle" class="t-s">補助の経路</text>
+      </svg>
+      <figcaption>図の説明：何を示す図か、読み方の要点。</figcaption>
+    </figure>
+  </article>
+
+  <h2>修正されたバグ</h2>
+
+  <article class="entry bug c-mem" id="b-1">
+    <h3>バグの見出し</h3>
+    <p class="refs"><span class="area-tag" data-area="mem"></span><span>commit <span class="hash">0000000</span></span><span>Backlog #N</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>何が起きたか（どこで・どう見えたか）。</dd>
+      <dt>原因</dt><dd>なぜ起きたか。</dd>
+      <dt>修正</dt><dd>どう修正したか。再発を防ぐテストがあれば書く。</dd>
+    </dl>
+    <!-- シーケンス図の例：縦の生存線（.life）と横のメッセージ。バグの経路は .ln-bug と #ah-bug -->
+    <figure>
+      <svg viewBox="0 0 760 250" role="img" aria-label="シーケンス図の例">
+        <g class="vm"><rect class="tint" x="40" y="10" width="140" height="34" rx="4"/><text x="110" y="32" text-anchor="middle">スレッド A</text></g>
+        <g class="mem"><rect class="tint" x="310" y="10" width="140" height="34" rx="4"/><text x="380" y="32" text-anchor="middle">共有の状態</text></g>
+        <g class="vcpu"><rect class="tint" x="580" y="10" width="140" height="34" rx="4"/><text x="650" y="32" text-anchor="middle">スレッド B</text></g>
+        <line class="life" x1="110" y1="44" x2="110" y2="240"/><line class="life" x1="380" y1="44" x2="380" y2="240"/><line class="life" x1="650" y1="44" x2="650" y2="240"/>
+        <path class="ln" d="M110,80 H376" marker-end="url(#ah)"/><text x="243" y="73" text-anchor="middle" class="t-s">読み取り（v1）</text>
+        <path class="ln" d="M650,118 H384" marker-end="url(#ah)"/><text x="517" y="111" text-anchor="middle" class="t-s">書き込み（v2）</text>
+        <path class="ln-bug" d="M110,180 H376" marker-end="url(#ah-bug)"/><text x="243" y="173" text-anchor="middle" class="t-s">v1 をもとに上書き</text>
+        <circle class="bad" cx="380" cy="212" r="5"/><text x="394" y="216" class="t-s">v2 の変更が消える</text>
+      </svg>
+      <figcaption>シーケンス図：赤い線がバグの経路。</figcaption>
+    </figure>
+    <!-- 前後の比較の例：fig-pair で 2 つの図を並べる -->
+    <div class="fig-pair">
+      <figure>
+        <svg viewBox="0 0 360 120" role="img" aria-label="修正前">
+          <text x="10" y="20" class="t-b">修正前</text>
+          <g class="bugc"><rect class="tint" x="10" y="36" width="340" height="70" rx="4"/></g>
+          <text x="24" y="66">修正前の動作</text>
+          <text x="24" y="88" class="t-s">起きる問題</text>
+        </svg>
+      </figure>
+      <figure>
+        <svg viewBox="0 0 360 120" role="img" aria-label="修正後">
+          <text x="10" y="20" class="t-b">修正後</text>
+          <g class="mem"><rect class="tint" x="10" y="36" width="340" height="70" rx="4"/></g>
+          <text x="24" y="66">修正後の動作</text>
+          <text x="24" y="88" class="t-s">問題が起きない理由</text>
+        </svg>
+      </figure>
+    </div>
+  </article>
+
+  <h2>設計の決定</h2>
+
+  <article class="entry c-spec" id="d-1">
+    <h3>決定の見出し</h3>
+    <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">0000000</span></span><span>docs/spec/ のファイルと節</span></p>
+    <dl class="why">
+      <dt>論点</dt><dd>何を決める必要があったか。</dd>
+      <dt>決定</dt><dd>何に決めたか。</dd>
+      <dt>理由</dt><dd>比べた案と、選んだ理由。</dd>
+    </dl>
+    <!-- 状態遷移の例。状態の箱は rx を大きく、遷移は .ln と #ah -->
+    <figure>
+      <svg viewBox="0 0 760 90" role="img" aria-label="状態遷移の例">
+        <g class="vm">
+          <rect class="tint" x="20" y="34" width="130" height="40" rx="20"/><text x="85" y="59" text-anchor="middle">状態 1</text>
+          <rect class="tint" x="230" y="34" width="130" height="40" rx="20"/><text x="295" y="59" text-anchor="middle">状態 2</text>
+        </g>
+        <path class="ln" d="M150,54 H226" marker-end="url(#ah)"/>
+        <text x="188" y="26" text-anchor="middle" class="t-s">きっかけ</text>
+      </svg>
+    </figure>
+  </article>
+
+  <h2>この日のコミット</h2>
+  <details class="commits">
+    <summary>N 件の一覧（時刻は日本時間）</summary>
+    <ol>
+      <li><span class="hash">0000000</span><span class="time">00:00</span><span>自分で書いた短い要約（コミットメッセージをそのままコピーしない）</span></li>
+    </ol>
+  </details>
+
+  <nav class="pager" aria-label="前後の日"></nav>
+</main>
+<script src="../assets/config.js"></script>
+<script src="../assets/days.js"></script>
+<script src="../assets/page.js"></script>
+</body>
+</html>

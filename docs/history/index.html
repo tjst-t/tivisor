@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TiVisor 開発の記録</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/areas.css">
+</head>
+<body>
+<div class="shell">
+  <nav class="index" id="index" aria-label="日ごとの更新">
+    <div class="index-head">
+      <a href="#top"><span class="wordmark" id="wordmark">開発の記録</span><span class="wordmark-sub" id="span"></span></a>
+      <button class="menu-btn" id="menu" aria-expanded="false" aria-controls="index">日付</button>
+    </div>
+    <a class="toplink" href="#top" data-target="top">
+      <svg width="22" height="16" viewBox="0 0 22 16" aria-hidden="true">
+        <rect x="0" y="0" width="22" height="4" rx="1" fill="var(--area-1, var(--ink-2))"/>
+        <rect x="0" y="6" width="22" height="4" rx="1" fill="var(--area-2, var(--ink-2))"/>
+        <rect x="0" y="12" width="10" height="4" rx="1" fill="var(--area-3, var(--ink-2))"/>
+        <rect x="12" y="12" width="10" height="4" rx="1" fill="var(--area-4, var(--ink-2))"/>
+      </svg>
+      いまの全体像
+    </a>
+    <a class="toplink sublink" href="#features" data-target="features">
+      <svg width="22" height="16" viewBox="0 0 22 16" aria-hidden="true">
+        <rect x="0" y="1" width="4" height="3" rx="1" fill="var(--area-1, var(--ink-2))"/><rect x="6" y="1" width="16" height="3" rx="1" fill="var(--rule)"/>
+        <rect x="0" y="7" width="4" height="3" rx="1" fill="var(--area-2, var(--ink-2))"/><rect x="6" y="7" width="16" height="3" rx="1" fill="var(--rule)"/>
+        <rect x="0" y="13" width="4" height="3" rx="1" fill="var(--area-3, var(--ink-2))"/><rect x="6" y="13" width="12" height="3" rx="1" fill="var(--rule)"/>
+      </svg>
+      いま持っている機能の一覧
+    </a>
+    <div id="months"></div>
+    <div class="legend" id="legend"></div>
+  </nav>
+  <iframe class="viewer" id="viewer" title="説明資料" src="pages/top.html"></iframe>
+</div>
+<script src="assets/config.js"></script>
+<script src="assets/days.js"></script>
+<script src="assets/shell.js"></script>
+</body>
+</html>

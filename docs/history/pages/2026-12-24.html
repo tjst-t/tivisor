@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2026-12-24：開発の記録</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/areas.css">
+</head>
+<body data-date="2026-12-24">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink)"/></marker>
+    <marker id="ah-soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink-2)"/></marker>
+  </defs>
+</svg>
+<main class="page">
+
+  <header>
+    <div class="dayhead">
+      <div class="dayhead-date">12/24<small>2026 年・木曜日</small></div>
+      <div>
+        <h1>最初の公開。ゲストコードの実行とアドレスマップ</h1>
+        <div class="counts">main へのコミット 4、追加された機能 5、設計と運用の決定 3</div>
+      </div>
+    </div>
+    <p class="lede">最初の公開コミットに、仕様書、設計案、実装計画と、KVM を使う最初のコードが入った。小さなゲストコードを実行し、文字を出力して終わるところまでを、実際の KVM を使うテストで確認できる。続いて、ゲストの RAM とアドレスの配置、装置の構成を変更する仕組みが入った。割り込みと装置の実装はまだなく、Linux は起動できない。</p>
+    <div class="strata" aria-hidden="true"></div>
+    <nav class="toc" aria-label="この日の内容">
+      <div><h4>追加された機能</h4><ul>
+        <li><a href="#f-host">ホストの機能確認</a></li>
+        <li><a href="#f-vm">順序を固定した VM の作成</a></li>
+        <li><a href="#f-run">vCPU の実行ループ</a></li>
+        <li><a href="#f-mem">アドレスマップと封印した RAM</a></li>
+        <li><a href="#f-change">制御スレッドによる構成変更</a></li>
+      </ul></div>
+      <div><h4>設計と運用の決定</h4><ul>
+        <li><a href="#d-scope">対象範囲と仕様書</a></li>
+        <li><a href="#d-bmc">管理デーモンなしで使う API と、BMC の分離</a></li>
+        <li><a href="#d-push">GitHub への push の決まり</a></li>
+      </ul></div>
+    </nav>
+  </header>
+
+  <h2>追加された機能</h2>
+
+  <article class="entry c-vm" id="f-host">
+    <h3>ホストの機能確認</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">ebe2b10</span></span><span>Backlog #9</span><span>S-G1、D-12</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>KVM の機能はカーネルのバージョンと構成で変わる。足りないまま進むと、VM の作成や実行の途中で失敗し、原因が分かりにくい。</dd>
+      <dt>仕組み</dt><dd><code>Host::open()</code> が <code>/dev/kvm</code> を開き、カーネルが 6.12 以上か、KVM API のバージョンが 12 か、必要なケイパビリティ 13 個がそろっているかを確認する。<code>KVM_CAP_X2APIC_API</code> は、値の有無だけでなく必要なフラグも調べる。<code>tivisor check</code> は 15 項目の結果と、その機能を必要とする仕様の番号を表示する。</dd>
+      <dt>理由</dt><dd>全部を調べてから不足を一覧で返すので、1 つ直すたびに次の不足が出ることがない。また、VM の作成には確認を通った <code>Host</code> の参照が要るので、確認を省いたコードは書けない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 196" role="img" aria-label="ホストの確認の流れ。すべて満たせば Host を返し、1 つでも不足すれば一覧を付けたエラーを返す">
+        <g class="vm">
+          <rect class="tint" x="10" y="62" width="150" height="56" rx="4"/><text x="85" y="86" text-anchor="middle" class="t-b">Host::open()</text><text x="85" y="104" text-anchor="middle" class="t-s">/dev/kvm を開く</text>
+          <rect class="tint" x="210" y="40" width="200" height="100" rx="4"/><text x="310" y="64" text-anchor="middle" class="t-b">15 項目をすべて確認</text>
+          <text x="230" y="87" class="t-s">カーネルのバージョン　1</text><text x="230" y="105" class="t-s">KVM API のバージョン　1</text><text x="230" y="123" class="t-s">ケイパビリティ　13</text>
+          <rect class="tint" x="510" y="20" width="240" height="56" rx="4"/><text x="630" y="44" text-anchor="middle" class="t-b">Host</text><text x="630" y="62" text-anchor="middle" class="t-s">VmBuilder::new() に渡せる</text>
+        </g>
+        <g class="bugc"><rect class="tint" x="510" y="112" width="240" height="56" rx="4"/><text x="630" y="136" text-anchor="middle" class="t-b">HostError::Missing</text><text x="630" y="154" text-anchor="middle" class="t-s">不足の一覧と仕様の番号。終了コード 1</text></g>
+        <path class="ln" d="M160,90 H206" marker-end="url(#ah)"/>
+        <path class="ln" d="M410,76 H460 V48 H506" marker-end="url(#ah)"/><text x="466" y="38" text-anchor="end" class="t-s">すべてあり</text>
+        <path class="ln" d="M410,104 H460 V140 H506" marker-end="url(#ah)"/><text x="466" y="158" text-anchor="end" class="t-s">不足あり</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-vm" id="f-vm">
+    <h3>順序を固定した VM の作成</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">ebe2b10</span>、<span class="hash">f94de80</span></span><span>Backlog #10、#11</span><span>1.1 節、S-G2、S-M1、S-V1</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>KVM には、最初の vCPU を作る前に終えるべき設定がある。順序を誤っても、エラーにならずに受け付けられるものがある。</dd>
+      <dt>仕組み</dt><dd>vCPU を作る前の設定は <code>VmBuilder</code> だけが持ち、vCPU を作る操作は <code>Vm</code> だけが持つ。<code>build()</code> は <code>VmBuilder</code> を消費して <code>Vm</code> を返すので、vCPU を作った後に設定へ戻るコードはコンパイルできない。</dd>
+      <dt>解放</dt><dd>VM と RAM は vCPU からも参照する。<code>Vm</code> を先に破棄しても、最後の vCPU がなくなるまで RAM を解放しない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 178" role="img" aria-label="VM の作成の順序。VmBuilder で RAM の確保、VM の作成、アドレスの予約、RAM の登録を行い、build の後に Vm で vCPU の作成と CPUID の設定を行う">
+        <g class="vm">
+          <rect class="tint" x="4" y="10" width="486" height="158" rx="4"/><text x="18" y="34" class="t-b">VmBuilder</text><text x="100" y="34" class="t-s">vCPU を作る前</text>
+          <rect class="tint" x="556" y="10" width="200" height="158" rx="4"/><text x="570" y="34" class="t-b">Vm</text><text x="600" y="34" class="t-s">設定の完了後</text>
+        </g>
+        <rect class="box" x="16" y="54" width="102" height="84" rx="4"/><text x="67" y="82" text-anchor="middle">1. RAM 確保</text><text x="67" y="103" text-anchor="middle" class="t-s">配置と上限を</text><text x="67" y="119" text-anchor="middle" class="t-s">確認</text>
+        <rect class="box" x="138" y="54" width="102" height="84" rx="4"/><text x="189" y="82" text-anchor="middle">2. VM 作成</text><text x="189" y="103" text-anchor="middle" class="t-s">EINTR なら</text><text x="189" y="119" text-anchor="middle" class="t-s">再試行</text>
+        <rect class="box" x="260" y="54" width="102" height="84" rx="4"/><text x="311" y="82" text-anchor="middle">3. 領域予約</text><text x="311" y="103" text-anchor="middle" class="t-s">identity map</text><text x="311" y="119" text-anchor="middle" class="t-s">TSS</text>
+        <rect class="box" x="382" y="54" width="96" height="84" rx="4"/><text x="430" y="82" text-anchor="middle">4. 登録</text><text x="430" y="103" text-anchor="middle" class="t-s">RAM を</text><text x="430" y="119" text-anchor="middle" class="t-s">memslot に</text>
+        <rect class="box" x="566" y="54" width="80" height="84" rx="4"/><text x="606" y="82" text-anchor="middle">5. vCPU</text><text x="606" y="103" text-anchor="middle" class="t-s">作成</text>
+        <rect class="box" x="666" y="54" width="80" height="84" rx="4"/><text x="706" y="82" text-anchor="middle">6. CPUID</text><text x="706" y="103" text-anchor="middle" class="t-s">APIC ID など</text>
+        <path class="ln" d="M118,96 H134" marker-end="url(#ah)"/><path class="ln" d="M240,96 H256" marker-end="url(#ah)"/><path class="ln" d="M362,96 H378" marker-end="url(#ah)"/><path class="ln" d="M478,96 H562" marker-end="url(#ah)"/><path class="ln" d="M646,96 H662" marker-end="url(#ah)"/>
+        <text x="523" y="88" text-anchor="middle" class="t-s">build()</text>
+      </svg>
+      <figcaption>左から右への一方向だけに進める。仕様の順序のうち、割り込みコントローラーの方式などの設定は、使う機能がまだないので入っていない。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-vcpu" id="f-run">
+    <h3>vCPU の実行ループ</h3>
+    <p class="refs"><span class="area-tag" data-area="vcpu"></span><span>commit <span class="hash">ebe2b10</span>、<span class="hash">f94de80</span></span><span>Backlog #10、#11</span><span>S-V3、S-V4、S-V5、D-9</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>ゲストの PIO と MMIO は、VMM が処理しただけでは完了せず、次に <code>KVM_RUN</code> に入ったときに完了する。1 つの命令が複数回のアクセスに分かれることもある。停止の要求を受けてすぐ戻ると、途中の命令が残る。</dd>
+      <dt>仕組み</dt><dd><code>Vcpu::run()</code> は、毎回 <code>KVM_RUN</code> の前に停止の要求を確認する。要求があれば <code>immediate_exit</code> を 1 にして <code>KVM_RUN</code> に入る。この状態ではゲストの新しい命令は進まず、残りのアクセスだけが完了する。<code>EINTR</code> が返るまで繰り返してから戻る。</dd>
+      <dt>理由</dt><dd>分割の回数は命令とアドレスで変わるので、回数を固定せず、<code>EINTR</code> を完了の合図にした。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 316" role="img" aria-label="実行ループ。停止の要求がなければ KVM_RUN と終了理由の処理を繰り返す。要求があれば immediate_exit を 1 にして EINTR が返るまで繰り返す">
+        <g class="vcpu">
+          <rect class="tint" x="20" y="24" width="190" height="56" rx="4"/><text x="115" y="48" text-anchor="middle" class="t-b">停止の要求を確認</text><text x="115" y="66" text-anchor="middle" class="t-s">先に immediate_exit を 0 に戻す</text>
+          <rect class="tint" x="300" y="24" width="150" height="56" rx="4"/><text x="375" y="48" text-anchor="middle" class="t-b">KVM_RUN</text><text x="375" y="66" text-anchor="middle" class="t-s">ゲストを実行</text>
+          <rect class="tint" x="540" y="24" width="200" height="56" rx="4"/><text x="640" y="48" text-anchor="middle" class="t-b">終了理由を処理</text><text x="640" y="66" text-anchor="middle" class="t-s">PIO と MMIO は Bus に渡す</text>
+        </g>
+        <path class="ln" d="M210,52 H296" marker-end="url(#ah)"/><text x="253" y="44" text-anchor="middle" class="t-s">要求なし</text>
+        <path class="ln" d="M450,52 H536" marker-end="url(#ah)"/>
+        <path class="ln" d="M590,80 V112 H115 V84" marker-end="url(#ah)"/><text x="352" y="106" text-anchor="middle" class="t-s">PIO、MMIO、EINTR、EAGAIN なら続ける</text>
+        <path class="ln" d="M690,80 V136" marker-end="url(#ah)"/>
+        <rect class="box" x="560" y="140" width="190" height="64" rx="4"/><text x="655" y="166" text-anchor="middle">戻る</text><text x="655" y="186" text-anchor="middle" class="t-s">HLT、VM の終了、異常終了</text>
+
+        <path class="ln" d="M50,80 V218" marker-end="url(#ah)"/><text x="58" y="160" class="t-s">要求あり</text>
+        <g class="vcpu">
+          <rect class="tint" x="20" y="222" width="240" height="56" rx="4"/><text x="140" y="246" text-anchor="middle" class="t-b">immediate_exit = 1 で KVM_RUN</text><text x="140" y="264" text-anchor="middle" class="t-s">処理済みのアクセスだけを完了</text>
+        </g>
+        <path class="ln" d="M100,278 V302 H180 V282" marker-end="url(#ah)"/><text x="190" y="304" class="t-s">まだアクセスがあれば、処理して繰り返す</text>
+        <path class="ln" d="M260,250 H376" marker-end="url(#ah)"/><text x="316" y="242" text-anchor="middle" class="t-s">EINTR</text>
+        <rect class="box" x="380" y="222" width="180" height="56" rx="4"/><text x="470" y="246" text-anchor="middle">Stop::Requested</text><text x="470" y="264" text-anchor="middle" class="t-s">途中のアクセスは残らない</text>
+      </svg>
+    </figure>
+    <table>
+      <thead><tr><th>KVM から戻った理由</th><th>処理</th></tr></thead>
+      <tbody>
+        <tr><td>PIO、MMIO の読み</td><td>バッファーを全ビット 1 で埋めてから <code>Bus</code> に渡す。以前の内容はゲストに見えない</td></tr>
+        <tr><td>PIO の文字列命令</td><td>1 回の終了に複数の要素が入るので、要素ごとに分けて渡す</td></tr>
+        <tr><td>HLT</td><td><code>Stop::Halted</code> を返す</td></tr>
+        <tr><td>PIO、MMIO で装置がリセットを要求（#11 で追加）</td><td><code>Stop::Terminated</code> を返す。この vCPU は再開しない</td></tr>
+        <tr><td>トリプルフォールト、内部エラー、開始失敗、想定外の理由</td><td>理由を区別し、レジスターの内容と一緒に <code>AbnormalExit</code> で返す</td></tr>
+      </tbody>
+    </table>
+    <p class="prose">停止には制約が残っている。要求の確認から <code>KVM_RUN</code> に入るまでの間に届いたシグナルは効かないため、要求側は <code>run()</code> が戻るまでシグナルを送り直す必要がある。#14 で解消する。</p>
+  </article>
+
+  <article class="entry c-mem" id="f-mem">
+    <h3>アドレスマップと封印した RAM</h3>
+    <p class="refs"><span class="area-tag" data-area="mem"></span><span>commit <span class="hash">f94de80</span></span><span>Backlog #11</span><span>S-M1、S-M3、D-4、D-11</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>最初の公開では、RAM はただの匿名メモリで、配置の重なりの検査も KVM に任せていた。4 GiB の手前には装置と予約済みの範囲があるので、大きな RAM は分けて配置する必要がある。</dd>
+      <dt>配置</dt><dd><code>AddressMap</code> は、宣言した範囲から重なりのない表を作り、VM がある間は変わらない。重なり、桁あふれ、ページ境界の違反は、VM を作る前に拒否する。LAPIC、identity map、TSS と、AMD の IOMMU が使えない範囲は、宣言がなくても予約する。<code>direct_boot()</code> は、Linux の直接起動用の配置を RAM の大きさから作る。</dd>
+      <dt>RAM</dt><dd>RAM の全範囲を 1 つの共有 memfd に置き、<code>F_SEAL_SHRINK</code> と <code>F_SEAL_GROW</code> で大きさを固定する。</dd>
+      <dt>理由</dt><dd>共有 memfd なら、装置を別プロセスに分ける構成に後から対応できる。ただし、共有した相手がファイルを縮めると、VMM は次のアクセスで SIGBUS になる。封印でこれを防ぐ。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 146" role="img" aria-label="直接起動用のアドレスの配置。RAM は 0 から 3 GiB、4 GiB から 1012 GiB、1 TiB 以降の 3 か所に分かれる">
+        <g class="mem">
+          <rect class="tint" x="16" y="34" width="150" height="54"/><text x="91" y="66" text-anchor="middle" class="t-b">RAM</text>
+          <rect class="tint" x="500" y="34" width="90" height="54"/><text x="545" y="66" text-anchor="middle" class="t-b">RAM</text>
+          <rect class="tint" x="674" y="34" width="76" height="54"/><text x="712" y="66" text-anchor="middle" class="t-b">RAM</text>
+        </g>
+        <g class="io">
+          <rect class="tint" x="166" y="34" width="112" height="54"/><text x="222" y="58" text-anchor="middle">PCI の BAR</text><text x="222" y="76" text-anchor="middle" class="t-s">32 ビット</text>
+          <rect class="tint" x="278" y="34" width="106" height="54"/><text x="331" y="66" text-anchor="middle">PCI 設定空間</text>
+        </g>
+        <rect class="box" x="384" y="34" width="116" height="54"/><text x="442" y="58" text-anchor="middle" class="t-s">IOAPIC、TPM、</text><text x="442" y="74" text-anchor="middle" class="t-s">LAPIC、KVM 用</text>
+        <rect class="box-soft" x="590" y="34" width="84" height="54"/><text x="632" y="58" text-anchor="middle" class="t-s">AMD の IOMMU</text><text x="632" y="74" text-anchor="middle" class="t-s">で使えない</text>
+        <text x="16" y="108" class="t-s">0</text><text x="166" y="108" text-anchor="middle" class="t-s">3 GiB</text><text x="278" y="108" text-anchor="middle" class="t-s">3.5 GiB</text><text x="384" y="108" text-anchor="middle" class="t-s">3.75 GiB</text><text x="500" y="108" text-anchor="middle" class="t-s">4 GiB</text><text x="590" y="108" text-anchor="middle" class="t-s">1012 GiB</text><text x="674" y="108" text-anchor="middle" class="t-s">1 TiB</text>
+        <text x="16" y="20" class="t-s">まずここに置く</text><text x="500" y="20" class="t-s">3 GiB を超えた分</text><text x="750" y="20" text-anchor="end" class="t-s">さらに超えた分</text>
+        <text x="16" y="136" class="t-s">幅は実際の大きさに比例しない</text>
+      </svg>
+      <figcaption>直接起動用の配置。装置用の範囲は確保しただけで、装置はまだない。統合テストでは、3 GiB の手前と 4 GiB の先頭をゲストから読み書きし、間の範囲に RAM がないことを確認している。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-io" id="f-change">
+    <h3>制御スレッドによる構成変更</h3>
+    <p class="refs"><span class="area-tag" data-area="io"></span><span>commit <span class="hash">f94de80</span></span><span>Backlog #11</span><span>S-M5、D-5</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>PCI の BAR の移動のように、ゲストの書き込みで装置のアドレスが変わることがある。装置の処理の中でアドレスの表を直接変えると、その表を使っているほかの vCPU と互いに待ち合って止まるおそれがある。</dd>
+      <dt>仕組み</dt><dd>装置は表を変えず、必要な変更を <code>ConfigChange</code> として戻り値で返す。vCPU は装置の処理を抜けてから、制御スレッドに変更を頼んで待つ。制御スレッドは変更した表を新しく作って差し替え、古い表を使う処理がすべて終わってから完了を返す。</dd>
+      <dt>理由</dt><dd>待っている vCPU は、装置のロックも古い表も持っていない。このため、制御スレッドがその vCPU を待つことはない。ロックの順序を人が守る方法より、止まる不具合を作りにくい。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 330" role="img" aria-label="構成変更のシーケンス図。装置が変更を返し、vCPU が制御スレッドに要求し、表の差し替えの後に再開する">
+        <g class="vcpu"><rect class="tint" x="60" y="10" width="140" height="34" rx="4"/><text x="130" y="32" text-anchor="middle">vCPU スレッド</text></g>
+        <g class="io"><rect class="tint" x="310" y="10" width="140" height="34" rx="4"/><text x="380" y="32" text-anchor="middle">装置</text><rect class="tint" x="560" y="10" width="140" height="34" rx="4"/><text x="630" y="32" text-anchor="middle">制御スレッド</text></g>
+        <line class="life" x1="130" y1="44" x2="130" y2="320"/><line class="life" x1="380" y1="44" x2="380" y2="130"/><line class="life" x1="630" y1="44" x2="630" y2="320"/>
+        <path class="ln" d="M130,78 H376" marker-end="url(#ah)"/><text x="255" y="71" text-anchor="middle" class="t-s">いまの表で装置を探して書き込む</text>
+        <path class="ln" d="M380,114 H134" marker-end="url(#ah)"/><text x="255" y="107" text-anchor="middle" class="t-s">ConfigChange::MoveMmio</text>
+        <path class="ln" d="M130,154 H626" marker-end="url(#ah)"/><text x="380" y="147" text-anchor="middle" class="t-s">変更の要求。表も装置のロックも持たずに待つ</text>
+        <rect class="box" x="520" y="172" width="220" height="82" rx="4"/><text x="534" y="194" class="t-s">1. 新しい配置を検査する</text><text x="534" y="215" class="t-s">2. 新しい表に差し替える</text><text x="534" y="236" class="t-s">3. 古い表の使用が終わるのを待つ</text>
+        <path class="ln" d="M630,284 H134" marker-end="url(#ah)"/><text x="380" y="277" text-anchor="middle" class="t-s">完了。拒否したときは、元の構成のまま</text>
+        <text x="142" y="312" class="t-s">ゲストを再開する</text>
+      </svg>
+      <figcaption>リセットの要求では、制御スレッドが終わり、待っている vCPU は <code>Stop::Terminated</code> で戻る。VM を作り直す処理は #16 で作る。</figcaption>
+    </figure>
+  </article>
+
+  <h2>設計と運用の決定</h2>
+
+  <article class="entry c-spec" id="d-scope">
+    <h3>対象範囲と仕様書</h3>
+    <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">ebe2b10</span></span><span>docs/spec/00-scope.md</span></p>
+    <dl class="why">
+      <dt>論点</dt><dd>IaaS で使う VMM として、どのゲストとホストを対象にし、何を作らないか。</dd>
+      <dt>決定</dt><dd>対象ゲストは、Windows 11 と、BIOS 用の既存イメージで動く ACPI 対応の Linux と Windows Server まで。ホストは Linux 6.12 以上。Secure Boot、TPM 2.0、GPU の直接割り当て、入れ子仮想化を対象に含める。ディスクのスナップショットとバックアップはストレージ側で行い、libvirt 互換は VMM の外の層にする。</dd>
+      <dt>仕様書</dt><dd>「VM の起動と実行」と「ファームウェアと起動の信頼性」は、それぞれ動作仕様、採否の分類、設計案の 3 文書に分けた。管理 API は設計案だけがある。コードのコメントは <code>S-V3</code> や <code>D-9</code> の番号で仕様を参照する。</dd>
+      <dt>状態</dt><dd>設計案のうち、決定済みと書いたもの以外は提案で、試作で裏付けてから確定する。</dd>
+    </dl>
+  </article>
+
+  <article class="entry c-spec" id="d-bmc">
+    <h3>管理デーモンなしで使う API と、BMC の分離</h3>
+    <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">105ce1c</span></span><span>Backlog #8</span><span>docs/spec/02-management-api/design.md の 3.1、6.1</span></p>
+    <dl class="why">
+      <dt>論点</dt><dd>管理デーモンのない環境で VM を 1 台だけ動かす使い方と、物理サーバーの BMC を模した操作を、どこまで VMM に入れるか。</dd>
+      <dt>決定</dt><dd>VMM の API だけで 1 台を動かせるようにする。Redfish と IPMI は VMM に入れず、別プロセスの qemu-bmc を対応させる。BMC 専用の API は作らず、管理デーモンと同じ API を使う。このために、起動順、コンソールの接続、CD-ROM の入れ替えを操作の一覧に足した。</dd>
+      <dt>理由</dt><dd>VMM はネットワークに接続を公開せず、利用者の認証も持たない。また、BMC は VM の電源が切れている間も応答するので、VM と一緒に終わる VMM の中には置けない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 190" role="img" aria-label="VMM の 2 つの使い方。管理デーモンから使う場合と、qemu-bmc から使う場合で、同じ VMM の API を使う">
+        <rect class="box" x="10" y="20" width="150" height="50" rx="4"/><text x="85" y="50" text-anchor="middle">管理 API の利用者</text>
+        <rect class="box" x="10" y="120" width="150" height="50" rx="4"/><text x="85" y="142" text-anchor="middle">物理サーバー用の</text><text x="85" y="159" text-anchor="middle">管理ツール</text>
+        <g class="spec">
+          <rect class="tint" x="270" y="20" width="170" height="50" rx="4"/><text x="355" y="42" text-anchor="middle" class="t-b">tivisord</text><text x="355" y="59" text-anchor="middle" class="t-s">管理デーモン。ホストに 1 つ</text>
+          <rect class="tint" x="270" y="120" width="170" height="50" rx="4"/><text x="355" y="142" text-anchor="middle" class="t-b">qemu-bmc</text><text x="355" y="159" text-anchor="middle" class="t-s">VM の電源が切れても応答</text>
+          <rect class="tint" x="560" y="62" width="180" height="66" rx="4"/><text x="650" y="90" text-anchor="middle" class="t-b">tivisor</text><text x="650" y="109" text-anchor="middle" class="t-s">VMM。VM ごとに 1 プロセス</text>
+        </g>
+        <path class="ln" d="M160,45 H266" marker-end="url(#ah)"/>
+        <path class="ln" d="M160,145 H266" marker-end="url(#ah)"/><text x="213" y="137" text-anchor="middle" class="t-s">Redfish、IPMI</text>
+        <path class="ln" d="M440,45 H500 V84 H556" marker-end="url(#ah)"/>
+        <path class="ln" d="M440,145 H500 V106 H556" marker-end="url(#ah)"/>
+        <text x="508" y="99" class="t-s">同じ API</text>
+      </svg>
+      <figcaption>設計上の構成。VMM の API、管理デーモン、qemu-bmc の対応は、どれもまだ実装していない。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-base" id="d-push">
+    <h3>GitHub への push の決まり</h3>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">5b4f48e</span></span><span>Backlog #17</span><span>CLAUDE.md</span></p>
+    <dl class="why">
+      <dt>論点</dt><dd>remote を <code>origin</code> という名前で登録すると、作業管理用のブランチまで自動で push される。</dd>
+      <dt>決定</dt><dd>remote の名前は <code>github</code> にし、<code>main</code> だけを push する。push の後に <code>git ls-remote github</code> で、<code>main</code> だけがあることを確認する。</dd>
+    </dl>
+  </article>
+
+  <h2>この日のコミット</h2>
+  <details class="commits">
+    <summary>4 件の一覧（時刻は日本時間）</summary>
+    <ol>
+      <li><span class="hash">ebe2b10</span><span class="time">08:23</span><span>最初の公開。仕様書、設計案、実装計画、ホストの機能確認（#9）、vCPU 1 個の実行（#10）</span></li>
+      <li><span class="hash">105ce1c</span><span class="time">08:24</span><span>管理 API の設計案に、管理デーモンなしの使い方と BMC の分離を追加（#8）</span></li>
+      <li><span class="hash">5b4f48e</span><span class="time">14:46</span><span>push の対象と確認の手順を開発の決まりに追加（#17）</span></li>
+      <li><span class="hash">f94de80</span><span class="time">14:59</span><span>ゲスト RAM の共有メモリ化、アドレスマップ、制御スレッドによる構成変更（#11）</span></li>
+    </ol>
+  </details>
+
+  <nav class="pager" aria-label="前後の日"></nav>
+</main>
+<script src="../assets/config.js"></script>
+<script src="../assets/days.js"></script>
+<script src="../assets/page.js"></script>
+</body>
+</html>

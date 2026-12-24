@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>いまの全体像：開発の記録</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/areas.css">
+<style>
+  /* 全体像のページ専用。色は style.css と areas.css の CSS 変数だけを使う */
+  .top-head { display: grid; grid-template-columns: 1fr auto; gap: 8px 28px; align-items: end; margin-bottom: 10px; }
+  .top-head h1 { font-size: 40px; margin: 0; }
+  .asof { font-size: 12px; color: var(--ink-2); text-align: right; line-height: 1.6; }
+  .asof .hash { color: var(--ink); }
+
+  /* 構成図：本文の幅いっぱいに。レイヤーごとに領域の色の帯を敷く */
+  figure.hero { margin: 22px 0 10px; }
+  figure.hero svg { max-width: none; }
+  svg .band { fill: color-mix(in srgb, var(--c) 7%, var(--sky)); }
+  svg .band-l { font-family: var(--serif); font-weight: 700; font-size: 14px; fill: var(--c); }
+
+  .num { font-family: var(--serif); font-weight: 700; font-size: 1.18em; font-variant-numeric: tabular-nums; }
+
+  /* 推移のグラフ */
+  .trend-wrap { position: relative; }
+  .trend svg .t-panel { font-family: var(--serif); font-weight: 700; font-size: 13px; }
+  .trend svg .bar { fill: var(--ink-2); }
+  .trend svg .line { stroke: var(--ink); stroke-width: 2; fill: none; stroke-linejoin: round; }
+  .trend svg .line-2 { stroke: var(--ink-2); stroke-width: 2; fill: none; stroke-dasharray: 5 3; }
+  .trend svg .cross { stroke: var(--ink-2); stroke-width: 1; }
+  .trend svg .dot { fill: var(--ink); stroke: var(--paper); stroke-width: 2; }
+  .trend svg .hit { fill: transparent; cursor: crosshair; }
+  .tip { position: absolute; pointer-events: none; background: var(--paper); border: 1px solid var(--rule); border-radius: 6px;
+         padding: 6px 10px; font-size: 12px; line-height: 1.6; white-space: nowrap; display: none; }
+  .tip b { font-family: var(--serif); }
+  .tip span { display: block; font-variant-numeric: tabular-nums; }
+  details.data-table summary { cursor: pointer; font-size: 13px; color: var(--ink-2); margin: 6px 0; }
+  .strata-fig svg .seg-gap { stroke: var(--paper); stroke-width: 2; }
+
+  .flows h3 { margin-top: 34px; }
+  .flows h3 small { font-family: var(--sans); font-weight: 400; color: var(--ink-2); margin-left: 8px; }
+  .flows ol { max-width: 46em; padding-left: 1.6em; }
+  table.parts td:first-child { white-space: nowrap; font-family: var(--mono); font-size: 12.5px; }
+  table.parts td i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; background: var(--c); }
+
+  @media (width <= 760px) {
+    .top-head { grid-template-columns: 1fr; }
+    .top-head h1 { font-size: 30px; }
+    .asof { text-align: left; }
+    figure.hero svg { min-width: 760px; }
+  }
+</style>
+</head>
+<!-- 数値は HTML に直接書かず、data-stat の要素に assets/stats.js から入る。
+     新しいコンポーネントが増えた日に、構成図・主な流れ・コンポーネントの表を更新する。 -->
+<body data-date="top">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink)"/></marker>
+    <marker id="ah-soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink-2)"/></marker>
+  </defs>
+</svg>
+<main class="page">
+
+  <header>
+    <div class="top-head">
+      <h1>いまの全体像</h1>
+      <div class="asof">データの時点 <span data-stat="generatedAt">—</span><br>main の <span class="hash" data-stat="head">—</span></div>
+    </div>
+    <p class="lede">TiVisor は、x86 の IaaS 向けに KVM の上で動く VMM で、Rust で実装している。いまのコードは、小さなゲストコードを実行するライブラリと、ホストの機能を確認するコマンドだけである。割り込みと装置の実装がなく、Linux はまだ起動できない。仕様のマスターは <code>docs/spec/</code>、この先の予定は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
+  </header>
+
+  <figure class="hero">
+    <svg viewBox="0 0 960 560" role="img" aria-label="いまの構成図。上から、呼び出し元、VM・ホスト、vCPU、装置・構成変更、メモリ、Linux の KVM">
+      <g class="base"><rect class="band" x="0" y="0" width="960" height="90"/><text class="band-l" x="20" y="26">呼び出し元</text></g>
+      <g class="vm"><rect class="band" x="0" y="90" width="960" height="110"/><text class="band-l" x="20" y="116">VM・ホスト</text></g>
+      <g class="vcpu"><rect class="band" x="0" y="200" width="960" height="100"/><text class="band-l" x="20" y="226">vCPU</text></g>
+      <g class="io"><rect class="band" x="0" y="300" width="960" height="100"/><text class="band-l" x="20" y="326">装置・構成変更</text></g>
+      <g class="mem"><rect class="band" x="0" y="400" width="960" height="96"/><text class="band-l" x="20" y="426">メモリ</text></g>
+      <text class="t-serif" x="20" y="537">ホストの Linux</text>
+
+      <g class="base">
+        <rect class="tint" x="180" y="20" width="160" height="50" rx="4"/><text x="260" y="42" text-anchor="middle" class="t-b">tivisor check</text><text x="260" y="59" text-anchor="middle" class="t-s">コマンド</text>
+        <rect class="tint" x="450" y="20" width="270" height="50" rx="4"/><text x="585" y="42" text-anchor="middle" class="t-b">統合テスト（tests/vcpu.rs）</text><text x="585" y="59" text-anchor="middle" class="t-s">ゲストコードとテスト用の装置を用意</text>
+      </g>
+      <g class="vm">
+        <rect class="tint" x="180" y="124" width="160" height="56" rx="4"/><text x="260" y="148" text-anchor="middle" class="t-b">Host</text><text x="260" y="166" text-anchor="middle" class="t-s">必要な機能の確認</text>
+        <rect class="tint" x="450" y="124" width="170" height="56" rx="4"/><text x="535" y="148" text-anchor="middle" class="t-b">VmBuilder</text><text x="535" y="166" text-anchor="middle" class="t-s">vCPU を作る前の設定</text>
+        <rect class="tint" x="700" y="124" width="200" height="56" rx="4"/><text x="800" y="148" text-anchor="middle" class="t-b">Vm</text><text x="800" y="166" text-anchor="middle" class="t-s">設定が完了した VM</text>
+      </g>
+      <g class="vcpu">
+        <rect class="tint" x="450" y="226" width="170" height="52" rx="4"/><text x="535" y="249" text-anchor="middle" class="t-b">cpuid</text><text x="535" y="266" text-anchor="middle" class="t-s">ゲストに見せる CPU の情報</text>
+        <rect class="tint" x="700" y="226" width="200" height="52" rx="4"/><text x="800" y="249" text-anchor="middle" class="t-b">Vcpu</text><text x="800" y="266" text-anchor="middle" class="t-s">実行ループ</text>
+      </g>
+      <g class="io">
+        <rect class="tint" x="180" y="326" width="160" height="52" rx="4"/><text x="260" y="349" text-anchor="middle" class="t-b">Control</text><text x="260" y="366" text-anchor="middle" class="t-s">制御スレッド</text>
+        <rect class="tint" x="450" y="326" width="170" height="52" rx="4"/><text x="535" y="349" text-anchor="middle" class="t-b">DeviceBus</text><text x="535" y="366" text-anchor="middle" class="t-s">アドレスから装置を探す</text>
+        <rect class="tint" x="700" y="326" width="200" height="52" rx="4" stroke-dasharray="5 4"/><text x="800" y="349" text-anchor="middle" class="t-b">Device トレイト</text><text x="800" y="366" text-anchor="middle" class="t-s">実装した装置はまだない</text>
+      </g>
+      <g class="mem">
+        <rect class="tint" x="180" y="426" width="160" height="52" rx="4"/><text x="260" y="449" text-anchor="middle" class="t-b">AddressMap</text><text x="260" y="466" text-anchor="middle" class="t-s">重なりのない配置</text>
+        <rect class="tint" x="450" y="426" width="170" height="52" rx="4"/><text x="535" y="449" text-anchor="middle" class="t-b">GuestMemory</text><text x="535" y="466" text-anchor="middle" class="t-s">封印した共有メモリ</text>
+      </g>
+      <rect class="box" x="180" y="514" width="720" height="36" rx="4"/><text x="540" y="537" text-anchor="middle">KVM（/dev/kvm、Linux 6.12 以上）</text>
+
+      <path class="ln" d="M260,70 V120" marker-end="url(#ah)"/>
+      <path class="ln" d="M535,70 V120" marker-end="url(#ah)"/>
+      <path class="ln" d="M340,152 H446" marker-end="url(#ah)"/><text x="393" y="145" text-anchor="middle" class="t-s">&amp;Host</text>
+      <path class="ln" d="M620,152 H696" marker-end="url(#ah)"/><text x="658" y="145" text-anchor="middle" class="t-s">build()</text>
+      <path class="ln" d="M800,180 V222" marker-end="url(#ah)"/><text x="808" y="214" class="t-s">create_vcpu()</text>
+      <path class="ln-soft" d="M620,252 H696" marker-end="url(#ah-soft)"/>
+      <path class="ln" d="M720,278 V292 H260 V322" marker-end="url(#ah)"/><text x="270" y="286" class="t-s">構成変更の要求</text>
+      <path class="ln" d="M780,278 V308 H535 V322" marker-end="url(#ah)"/><text x="788" y="296" class="t-s">PIO、MMIO</text>
+      <path class="ln" d="M620,352 H696" marker-end="url(#ah)"/>
+      <path class="ln" d="M340,352 H446" marker-end="url(#ah)"/><text x="393" y="345" text-anchor="middle" class="t-s">表の差し替え</text>
+      <path class="ln" d="M260,378 V422" marker-end="url(#ah)"/><text x="268" y="394" class="t-s">配置の検査</text>
+      <path class="ln" d="M340,452 H446" marker-end="url(#ah)"/><text x="393" y="445" text-anchor="middle" class="t-s">RAM の範囲</text>
+      <path class="ln" d="M535,478 V510" marker-end="url(#ah)"/><text x="543" y="492" class="t-s">memslot に登録</text>
+      <path class="ln" d="M900,252 H930 V532 H904" marker-end="url(#ah)"/><text x="922" y="412" text-anchor="end" class="t-s">KVM_RUN</text>
+    </svg>
+    <figcaption>色は領域を表す。VM を作って実行する経路は、いまは統合テストからだけ呼ばれる。VM を起動するコマンドはない。</figcaption>
+  </figure>
+
+  <h2>主な流れ</h2>
+  <div class="flows">
+    <h3>ホストの確認<small>S-G1、D-12</small></h3>
+    <p class="prose"><code>Host::open()</code> が <code>/dev/kvm</code> を開き、カーネルのバージョン、KVM API のバージョン、必要なケイパビリティを確認する。1 つでも足りなければ <code>Host</code> を返さない。VM の作成には <code>&amp;Host</code> が要るので、機能が足りないホストでは VM を作れない。</p>
+
+    <h3>VM の作成から終了まで<small>1.1 節、S-V3、S-V5、D-4、D-5</small></h3>
+    <ol>
+      <li><code>AddressMap</code> で RAM、装置、予約済みの範囲の配置を決める。重なりがあればここで拒否する。</li>
+      <li><code>VmBuilder::new()</code> で VM を作り、配置に従って RAM を登録する。<code>build()</code> で <code>Vm</code> にする。</li>
+      <li><code>write_ram()</code> でゲストコードを置き、<code>create_vcpu()</code> で CPUID を設定した vCPU を作る。</li>
+      <li><code>Vcpu::run()</code> がゲストを実行し、PIO と MMIO を装置に振り分ける。装置が構成の変更を求めたら、制御スレッドの処理を待ってから続ける。</li>
+      <li>HLT、停止の要求、VM の終了で <code>Stop</code> を、異常なら終了理由とレジスターを返す。</li>
+    </ol>
+    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a> のページにある。</p>
+  </div>
+
+  <h2>コンポーネント</h2>
+  <table class="parts">
+    <thead><tr><th>ファイル</th><th>役割</th></tr></thead>
+    <tbody>
+      <tr class="c-vm"><td><i></i>main.rs</td><td>コマンド <code>check</code> と <code>help</code></td></tr>
+      <tr class="c-vm"><td><i></i>host.rs</td><td>必要な機能の一覧と、確認結果のレポート</td></tr>
+      <tr class="c-vm"><td><i></i>vm.rs</td><td>VM の作成順序、RAM の登録、vCPU の作成</td></tr>
+      <tr class="c-vcpu"><td><i></i>vcpu.rs</td><td>実行ループ、停止、異常終了の記録</td></tr>
+      <tr class="c-vcpu"><td><i></i>cpuid.rs</td><td>KVM が対応する CPUID から、vCPU ごとの値を作る</td></tr>
+      <tr class="c-io"><td><i></i>bus.rs</td><td>vCPU と装置の間のトレイト、アドレスから装置を探す表</td></tr>
+      <tr class="c-io"><td><i></i>control.rs</td><td>構成の変更を 1 つずつ処理する制御スレッド</td></tr>
+      <tr class="c-mem"><td><i></i>address_map.rs</td><td>ゲスト物理アドレスの配置。直接起動用の配置を含む</td></tr>
+      <tr class="c-mem"><td><i></i>range_map.rs</td><td>重なりを許さない範囲の表。アドレスマップと装置の表で使う</td></tr>
+      <tr class="c-mem"><td><i></i>memory.rs</td><td>ゲスト RAM の確保と、範囲を検査する読み書き</td></tr>
+    </tbody>
+  </table>
+  <p class="small muted">いずれも <code>crates/tivisor/src/</code> にある。</p>
+
+  <h2>ここまでの規模</h2>
+  <p class="prose">開発の開始は <span data-stat="firstDay">—</span>。<span data-stat="lastDay">—</span> までの main へのコミットは <span class="num" data-stat="commits">—</span> 件、テスト関数は <span class="num" data-stat="now.tests">—</span> 個。</p>
+  <p class="prose muted" data-stat-empty hidden>まだ集計がない。<code>tools/collect.py stats</code> を実行すると、ここに数値と推移が出る。</p>
+
+  <figure class="strata-fig">
+    <svg id="strata" viewBox="0 0 760 170" role="img" aria-label="いまの行数の内訳と、Backlog の項目の完了と残り"></svg>
+    <figcaption>上は行数の内訳で、この資料（<code>docs/history/</code>）は含まない。下は Backlog の項目数で、残りには作業中の項目を含む。</figcaption>
+  </figure>
+
+  <figure class="trend">
+    <div class="trend-wrap" id="trend-wrap">
+      <svg id="trend" viewBox="0 0 760 240" role="img" aria-label="日ごとのコミット数、Rust の行数、Backlog の完了数の推移"></svg>
+      <div class="tip" id="trend-tip"></div>
+    </div>
+    <figcaption>日ごとの推移。縦の目盛りはグラフごとに違う。ポインタを置くと、その日の値が出る。行数はその日の最後のコミットの時点。</figcaption>
+    <details class="data-table"><summary>数値の表で見る</summary><div id="trend-table"></div></details>
+  </figure>
+</main>
+<script src="../assets/config.js"></script>
+<script src="../assets/stats.js"></script>
+<script src="../assets/page.js"></script>
+<script src="../assets/top.js"></script>
+</body>
+</html>

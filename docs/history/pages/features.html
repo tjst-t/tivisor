@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>いま持っている機能：開発の記録</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/areas.css">
+<style>
+  /* 機能一覧のページ専用。色は style.css と areas.css の CSS 変数だけを使う */
+  .top-head { display: grid; grid-template-columns: 1fr auto; gap: 8px 28px; align-items: end; margin-bottom: 10px; }
+  .top-head h1 { font-size: 40px; margin: 0; }
+  .asof { font-size: 12px; color: var(--ink-2); text-align: right; line-height: 1.6; }
+  .asof .hash { color: var(--ink); }
+
+  /* 領域ごとの機能の数（タイル。assets/features.js が描く） */
+  figure.tiles { margin: 22px 0 6px; }
+  .tiles-legend { display: flex; flex-wrap: wrap; gap: 2px 18px; font-size: 12px; color: var(--ink-2); margin-top: 4px; }
+  .tiles-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .tiles-legend i.full { background: var(--ink-2); }
+  .tiles-legend i.part { background: var(--haze); border: 1.4px dashed var(--ink-2); }
+
+  /* 領域への目次（assets/features.js が作る） */
+  .area-toc { display: grid; grid-template-columns: repeat(5, 1fr); column-gap: 24px; margin: 22px 0 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+  .area-toc a { display: flex; align-items: baseline; gap: 8px; padding: 9px 0; color: var(--ink); text-decoration: none; font-size: 14px; }
+  .area-toc a::before { content: ""; flex: none; width: 10px; height: 10px; border-radius: 2px; background: var(--c, var(--ink-2)); transform: translateY(1px); }
+  .area-toc a span { margin-left: auto; color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .area-toc a:hover { background: var(--haze); }
+
+  /* 領域の先頭 */
+  .area-head { margin: 60px 0 16px; }
+  .area-head h2 { margin: 0; border-top-color: var(--c); }
+  .area-head h2 small { font-family: var(--sans); font-weight: 400; font-size: 13px; color: var(--ink-2); margin-left: 10px; }
+  .area-head p { margin: 4px 0 0; font-size: 14px; color: var(--ink-2); max-width: 56em; }
+
+  /* 機能のカード。一部だけのものは枠線を点線にする */
+  .feat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; margin-top: 14px; }
+  .feat { display: flex; flex-direction: column; background: var(--paper); border: 1px solid var(--rule); border-radius: 4px; padding: 13px 16px 10px; font-size: 13.5px; line-height: 1.7; }
+  .feat.partial { border: 1px dashed var(--c); }
+  .feat h3 { font-size: 15.5px; margin: 0 0 5px; }
+  .feat p { margin: 0 0 7px; }
+  .feat .keys { list-style: none; margin: 0 0 7px; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 5px; }
+  .feat .keys code { font-size: 11.5px; }
+  .feat .rest { font-size: 12.5px; color: var(--ink-2); }
+  .feat .fref { margin: auto 0 0; padding-top: 2px; font-size: 12px; color: var(--ink-2); }
+  .feat .fref a { color: var(--ink-2); }
+  .badge { display: inline-block; font-family: var(--sans); font-size: 11px; font-weight: 600; line-height: 1.5; padding: 0 6px; margin-left: 6px; border: 1px dashed var(--c); border-radius: 3px; color: var(--c); vertical-align: 2px; }
+
+  @media (width <= 760px) {
+    .top-head { grid-template-columns: 1fr; }
+    .top-head h1 { font-size: 30px; }
+    .asof { text-align: left; }
+    .area-toc { grid-template-columns: 1fr 1fr; }
+  }
+</style>
+</head>
+<!-- 領域ごとに section を 1 つ置き、その中に機能のカード（article.feat）を並べる。
+     section の class と data-area は history.config.json の areas のキー。一部だけのものは class="feat partial"。
+     実装の有無は仕様ではなくコードとテストで確認して書く。
+     タイル・目次・件数は assets/features.js がカードから数えて作る。基準の commit と日付は手で更新する。 -->
+<body>
+<main class="page">
+
+  <header>
+    <div class="top-head">
+      <h1>いま持っている機能</h1>
+      <div class="asof">基準 2026-12-24<br>main の <span class="hash">f94de80</span></div>
+    </div>
+    <p class="lede">コードに入っている機能を領域ごとに並べた。実装の有無は、仕様書ではなくコードとテストで確認した。<code>tivisor check</code> 以外はライブラリの機能で、コマンドからは使えない。</p>
+
+    <figure class="tiles">
+      <svg id="tiles" viewBox="0 0 760 60" role="img" aria-label="領域ごとの機能の数"></svg>
+      <div class="tiles-legend"><span><i class="full"></i>実装済み（1 マスが 1 機能）</span><span><i class="part"></i>一部だけ実装</span><span id="tiles-total"></span></div>
+    </figure>
+
+    <nav class="area-toc" id="area-toc" aria-label="領域">
+      <a href="#todo" data-toc-last>これから<span></span></a>
+    </nav>
+  </header>
+
+  <section class="c-vm" id="vm" data-area="vm">
+    <div class="area-head">
+      <h2 data-area-name><small data-feat-count></small></h2>
+      <p>ホストで動かせるかの確認と、VM の作成。</p>
+    </div>
+    <div class="feat-grid">
+      <article class="feat">
+        <h3>ホストの機能確認</h3>
+        <p>Linux 6.12 以上、KVM API のバージョン 12、KVM のケイパビリティ 13 個を確認し、結果を一覧で表示する。不足があれば、足りない項目を示して終了コード 1 で終わる。</p>
+        <ul class="keys"><li><code>tivisor check</code></li><li><code>Host::open</code></li><li><code>HostReport</code></li></ul>
+        <p class="fref">S-G1、D-12・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>順序を固定した VM の作成</h3>
+        <p>最初の vCPU より前に必要な設定を <code>VmBuilder</code> にまとめた。RAM の位置がホストの CPU で使えるアドレスの上限を超えると、作成を拒否する。<code>build()</code> の後は設定に戻れず、vCPU は <code>build()</code> の後でなければ作れない。</p>
+        <ul class="keys"><li><code>VmBuilder</code></li><li><code>Vm::create_vcpu</code></li></ul>
+        <p class="fref">1.1 節、S-G2・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+    </div>
+  </section>
+
+  <section class="c-vcpu" id="vcpu" data-area="vcpu">
+    <div class="area-head">
+      <h2 data-area-name><small data-feat-count></small></h2>
+      <p>ゲストの命令の実行と、KVM から戻った後の処理。テストで動かしたのは vCPU 1 個の構成だけである。</p>
+    </div>
+    <div class="feat-grid">
+      <article class="feat">
+        <h3>実行ループ</h3>
+        <p><code>KVM_RUN</code> を繰り返し、終了理由ごとに処理する。ゲストの HLT、停止の要求、VM の終了を区別して戻る。</p>
+        <ul class="keys"><li><code>Vcpu::run</code></li><li><code>Stop</code></li></ul>
+        <p class="fref">S-V3、S-V5・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>PIO と MMIO の受け渡し</h3>
+        <p>ゲストのアクセスを <code>Bus</code> トレイトに渡す。文字列命令は要素ごとに分ける。読み出し用のバッファーは毎回すべて 1 で埋めるので、装置がないアドレスは全ビット 1 と読める。</p>
+        <ul class="keys"><li><code>Bus</code></li><li><code>port_read</code></li><li><code>mmio_write</code></li></ul>
+        <p class="fref">S-V3、S-V5・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>異常終了の記録</h3>
+        <p>トリプルフォールト、KVM の内部エラー、ゲストの開始失敗、想定外の終了理由を区別し、理由とレジスターの内容を返す。</p>
+        <ul class="keys"><li><code>AbnormalExit</code></li><li><code>ExitReason</code></li></ul>
+        <p class="fref">S-V5、D-9・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>別スレッドからの停止<span class="badge">一部</span></h3>
+        <p>停止の要求を受けると、処理中の PIO や MMIO と、要求済みの構成変更を完了させてから戻る。ゲストの次の命令は実行しない。</p>
+        <p class="rest">残り：確認から <code>KVM_RUN</code> までの間に届いたシグナルは効かないので、要求側が送り直す必要がある（#14）。</p>
+        <ul class="keys"><li><code>Stop::Requested</code></li></ul>
+        <p class="fref">S-V3、S-V4・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>CPUID の設定<span class="badge">一部</span></h3>
+        <p>KVM が対応する CPUID をもとに、APIC ID とハイパーバイザーのビットを設定する。AMD のホストでは <code>ARCH_CAPABILITIES</code> を隠す。</p>
+        <p class="rest">残り：APIC ID 以外のトポロジーの欄は、ホストの値のまま。</p>
+        <p class="fref">S-V1・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+    </div>
+  </section>
+
+  <section class="c-io" id="io" data-area="io">
+    <div class="area-head">
+      <h2 data-area-name><small data-feat-count></small></h2>
+      <p>装置をつなぐための仕組み。シリアルやディスクなどの装置そのものは、まだない。</p>
+    </div>
+    <div class="feat-grid">
+      <article class="feat">
+        <h3>装置への振り分け</h3>
+        <p>PIO と MMIO のアドレスから装置を探し、範囲の先頭からの位置に直して渡す。装置は、アドレスマップで装置用とした範囲にだけ置ける。</p>
+        <ul class="keys"><li><code>DeviceBus</code></li><li><code>BusEditor</code></li><li><code>Device</code></li></ul>
+        <p class="fref">S-M5、D-5・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>実行中の構成変更<span class="badge">一部</span></h3>
+        <p>装置が求めた MMIO の範囲の移動を、制御スレッドが処理する。失敗した変更は影響を残さない。リセットの要求を受けると、vCPU を <code>Stop::Terminated</code> で終わらせる。</p>
+        <p class="rest">残り：VM を作り直して起動するリセット（#16）。</p>
+        <ul class="keys"><li><code>Control</code></li><li><code>ConfigChange</code></li></ul>
+        <p class="fref">D-5・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+    </div>
+  </section>
+
+  <section class="c-mem" id="mem" data-area="mem">
+    <div class="area-head">
+      <h2 data-area-name><small data-feat-count></small></h2>
+      <p>ゲスト物理アドレスの配置と、RAM の確保。</p>
+    </div>
+    <div class="feat-grid">
+      <article class="feat">
+        <h3>アドレスマップ</h3>
+        <p>宣言した範囲から、重なりのない配置を作る。重なり、桁あふれ、ページ境界の違反を拒否する。LAPIC など全 VM で必要な範囲は自動で予約する。Linux の直接起動に使う配置も用意した。</p>
+        <ul class="keys"><li><code>AddressMap::new</code></li><li><code>AddressMap::direct_boot</code></li></ul>
+        <p class="fref">S-M1、D-4・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>封印した共有メモリの RAM</h3>
+        <p>ゲストの RAM を 1 つの memfd に置き、後から大きさを変えられないように封印する。VMM のコアダンプには含めない。VMM からの読み書きは、1 つの範囲に収まるものだけを許す。</p>
+        <ul class="keys"><li><code>Vm::read_ram</code></li><li><code>Vm::write_ram</code></li></ul>
+        <p class="fref">S-M3、D-11・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+    </div>
+  </section>
+
+  <h2 id="todo">これから</h2>
+  <p class="prose">次の作業は #12「Linuxカーネルの直接起動とシリアル出力」。割り込み、シリアルなどの装置、Linux の起動は未実装である。順序と完了条件は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
+</main>
+<script src="../assets/config.js"></script>
+<script src="../assets/page.js"></script>
+<script src="../assets/features.js"></script>
+</body>
+</html>

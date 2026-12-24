@@ -1,0 +1,33 @@
+/* collect.py config が history.config.json の areas から書き出す。手で編集しない。
+   --a-<キー> が領域の色、--area-<番号> は設定の並びの順の別名。
+   SVG の中は <g class="<キー>">、HTML は class="c-<キー>" で --c にその色が入る。 */
+:root {
+  --a-vm: #8a5722;  /* VM・ホスト */
+  --a-vcpu: #1d63a8;  /* vCPU */
+  --a-io: #806500;  /* 装置・構成変更 */
+  --a-mem: #17756a;  /* メモリ */
+  --a-spec: #6a4a9c;  /* 仕様・設計 */
+  --a-base: #5f6b78;  /* 開発基盤・文書 */
+  --area-1: var(--a-vm);
+  --area-2: var(--a-vcpu);
+  --area-3: var(--a-io);
+  --area-4: var(--a-mem);
+  --area-5: var(--a-spec);
+  --area-6: var(--a-base);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --a-vm: #d9a066;
+    --a-vcpu: #7db4ec;
+    --a-io: #d8bb4a;
+    --a-mem: #63c7b8;
+    --a-spec: #b79be6;
+    --a-base: #9aa7b5;
+  }
+}
+svg .vm { --c: var(--a-vm); }  .c-vm { --c: var(--a-vm); }
+svg .vcpu { --c: var(--a-vcpu); }  .c-vcpu { --c: var(--a-vcpu); }
+svg .io { --c: var(--a-io); }  .c-io { --c: var(--a-io); }
+svg .mem { --c: var(--a-mem); }  .c-mem { --c: var(--a-mem); }
+svg .spec { --c: var(--a-spec); }  .c-spec { --c: var(--a-spec); }
+svg .base { --c: var(--a-base); }  .c-base { --c: var(--a-base); }
