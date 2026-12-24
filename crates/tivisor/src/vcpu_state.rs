@@ -124,6 +124,8 @@ pub enum StateError {
     RepeatedMsr(u32),
     /// The clocks were read from another VM.
     OtherClocks,
+    /// The vCPU has run since the clocks were read.
+    OldClocks,
 }
 
 impl fmt::Display for StateError {
@@ -151,6 +153,7 @@ impl fmt::Display for StateError {
             Self::MissingMsr(index) => write!(f, "the state lacks MSR {index:#x}"),
             Self::RepeatedMsr(index) => write!(f, "the state has MSR {index:#x} twice"),
             Self::OtherClocks => write!(f, "the clocks belong to another VM"),
+            Self::OldClocks => write!(f, "the vCPU has run since the clocks were read"),
         }
     }
 }
@@ -266,17 +269,15 @@ impl Vcpu {
         self.fd()
             .get_mp_state()
             .map_err(failed("read the MP state"))?;
-        // The deadline first, as in `read_state`.
-        let tsc_deadline = msrs::read_tsc_deadline(self.fd())?;
-        let before = Instant::now();
-        let lapic = lapic(self.fd())?;
+        let (tsc_deadline, lapic, read) = read_timer(self.fd())?;
         Ok(VcpuClock {
             vm: self.vm().id(),
             vcpu: self.id(),
+            runs: self.runs(),
             tsc_offset,
             lapic,
             tsc_deadline,
-            read: [before, Instant::now()],
+            read,
         })
     }
 
@@ -284,18 +285,22 @@ impl Vcpu {
     /// were read (S-L1). It goes on while the devices are stopped, which can take long, and the
     /// guest would get its interrupt too early after a restore.
     ///
-    /// The vCPU must not have run since [`Self::clock`].
+    /// Fails if the vCPU has run since [`Self::clock`].
     pub fn state_since(&self, clocks: &ClockMoment) -> Result<VcpuState, StateError> {
         let known = clocks.of(self.vm().id(), self.id());
         let (known, until_clocks) = known.ok_or(StateError::OtherClocks)?;
+        if known.runs != self.runs() {
+            return Err(StateError::OldClocks);
+        }
         let mut state = self.read_state()?;
         let since = known.read[0].elapsed();
+        let lapic_is_enabled = lapic_is_enabled(&state);
         let VcpuState {
             lapic,
             tsc_deadline,
             ..
         } = &mut state;
-        lapic.move_timer_to_clocks(tsc_deadline, known, since, until_clocks);
+        lapic.move_timer_to_clocks(tsc_deadline, known, since, until_clocks, lapic_is_enabled);
         // The state was changed, and a mistake should show while the VM still exists.
         check_items(&state)?;
         Ok(state)
@@ -313,22 +318,22 @@ impl Vcpu {
         if !nested_state_is_empty(self)? {
             return Err(StateError::Nested);
         }
+        let special = special_registers(fd)?;
+        let msrs = self.msrs().read(fd)?;
+        let (tsc_deadline, lapic, _) = read_timer(fd)?;
         let mut state = VcpuState {
             id: self.id(),
             mp_state,
             general: fd
                 .get_regs()
                 .map_err(failed("read the general registers"))?,
-            special: special_registers(fd)?,
+            special,
             xsave: xsave(self)?,
             xcr0: xcr0(fd)?,
             debug: debug_registers(fd)?,
-            msrs: self.msrs().read(fd)?,
-            // Before the LAPIC. KVM 7.0 kept a deadline that had passed until the vCPU ran
-            // again, so the order did not matter. If KVM delivers the interrupt at once, this
-            // order has the deadline, and the other could have neither of them.
-            tsc_deadline: msrs::read_tsc_deadline(fd)?,
-            lapic: lapic(fd)?,
+            msrs,
+            tsc_deadline,
+            lapic,
             // Last, because the other calls can change the events.
             events: events(fd)?,
             discarded_smi: false,
@@ -618,7 +623,7 @@ fn set_lapic(vcpu: &Vcpu, state: &VcpuState, clocks: &ClocksSet) -> Result<Lapic
         lapic.set_timer_remaining(1);
     } else {
         // With many vCPUs, this comes much later than the clocks.
-        lapic.count(clocks.since.elapsed());
+        lapic.count(clocks.since.elapsed(), lapic_is_enabled(state));
     }
     let result = vcpu.fd().set_lapic(&lapic.to_kvm());
     result.map_err(failed("write the LAPIC"))?;
@@ -831,6 +836,17 @@ fn lapic(fd: &VcpuFd) -> Result<LapicState, StateError> {
     let mut state = LapicState::from_kvm(&state);
     state.limit_timer();
     Ok(state)
+}
+
+/// Reads the TSC deadline and the LAPIC. Also returns the times before and after the LAPIC was
+/// read.
+fn read_timer(fd: &VcpuFd) -> Result<(u64, LapicState, [Instant; 2]), StateError> {
+    let deadline = msrs::read_tsc_deadline(fd)?;
+    let before = Instant::now();
+    let lapic = lapic(fd)?;
+    let read = [before, Instant::now()];
+    let deadline = lapic.open_deadline(deadline, msrs::read_tsc_deadline(fd)?);
+    Ok((deadline, lapic, read))
 }
 
 fn events(fd: &VcpuFd) -> Result<kvm_vcpu_events, StateError> {
@@ -1143,6 +1159,47 @@ mod tests {
         write(0);
         let conflict = StateError::Conflict("count of the timer", "initial count");
         assert_eq!(vcpu.state_since(&moment).err(), Some(conflict));
+    }
+
+    /// The timer can have ended at any time since the LAPIC was read for the first time, or
+    /// shortly before.
+    #[test]
+    fn a_request_of_the_timer_is_taken_back_if_it_may_have_ended() {
+        const VECTOR: u8 = 0x40;
+        let vm = vm();
+        let vcpu = vm.create_vcpus().unwrap().remove(0);
+        let write = |requested: bool| {
+            let mut bytes = *vcpu.state().unwrap().lapic.as_bytes();
+            // One shot, with steps of 1 ns, that ends after about 1 s.
+            for (register, value) in [
+                (0xf0, 0x1ff),
+                (0x320, u32::from(VECTOR)),
+                (0x3e0, 0b1011),
+                (0x380, 1 << 30),
+                (0x390, 1 << 30),
+                (0x220, u32::from(requested)),
+            ] {
+                bytes[register..register + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let lapic = LapicState::from_bytes(bytes).to_kvm();
+            vcpu.fd().set_lapic(&lapic).unwrap();
+        };
+        // How long before the end of the reading it began, and whether the timer may have ended.
+        for (age, ended) in [(0, false), (3600, true)] {
+            write(false);
+            let start = Instant::now();
+            let mut clock = vcpu.clock().unwrap();
+            assert!(!clock.lapic.is_requested(VECTOR));
+            clock.read[0] -= Duration::from_secs(age);
+            let moment = vm.clocks(vec![clock]).unwrap().1;
+            write(true);
+            let state = vcpu.state_since(&moment).unwrap();
+            if !ended && start.elapsed() > Duration::from_secs(1) {
+                println!("skipped: the host was too busy");
+                continue;
+            }
+            assert_eq!(state.lapic.is_requested(VECTOR), !ended, "{age}");
+        }
     }
 
     #[test]

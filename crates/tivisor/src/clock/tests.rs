@@ -431,7 +431,10 @@ fn a_restore_waits_until_the_host_is_less_busy() {
     // While it reads the clocks of the host, or while it checks the TSC of the first vCPU.
     for before in [0, 1] {
         BUSY.set((before, RETRIES - 1));
-        assert_common(set().unwrap().0);
+        let (status, since) = set().unwrap();
+        assert_common(status);
+        // The clocks went on during all attempts, so the timers have to go on too.
+        assert!(since.elapsed() >= Duration::from_millis(RETRIES as u64 - 1));
         BUSY.set((before, RETRIES));
         assert!(matches!(set(), Err(ClockError::Imprecise { .. })));
         assert_eq!(BUSY.get(), (0, 0));

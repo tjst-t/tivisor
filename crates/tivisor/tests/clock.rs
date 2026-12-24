@@ -16,7 +16,7 @@ use tivisor::range_map::AddressRange;
 use tivisor::stop::StopHandle;
 use tivisor::topology::Topology;
 use tivisor::vcpu::{Stop, Vcpu};
-use tivisor::vcpu_state::VcpuState;
+use tivisor::vcpu_state::{LapicState, StateError, TimerMode, VcpuState};
 use tivisor::vm::{Vm, VmBuilder, VmError};
 
 #[macro_use]
@@ -103,7 +103,14 @@ machine_code!(
     "xor edx, edx",
     "mov ecx, 0x838",
     "mov eax, esi",
-    "wrmsr",
+    "test edi, 0x40000", // the mode with the TSC deadline
+    "jz 3f",
+    "mov eax, [0x3000]",
+    "mov edx, [0x3004]",
+    "add eax, esi",
+    "adc edx, 0",
+    "mov ecx, 0x6e0",
+    "3: wrmsr",
     "out 0xf0, al",
     "sti",
     "2: hlt",
@@ -665,7 +672,7 @@ fn guests_without_a_common_clock_can_be_moved() {
 /// How a LAPIC timer is moved to another VM.
 #[derive(Debug, Clone, Copy)]
 struct TimerMove {
-    periodic: bool,
+    mode: TimerMode,
     length: Duration,
     /// Between the clocks and the rest of the state.
     wait: Duration,
@@ -676,23 +683,39 @@ struct TimerMove {
 /// Returns when the interrupts came, after the timer was set in the first VM.
 fn move_timer(case: TimerMove) -> Vec<Duration> {
     const STEP: u64 = 16;
-    let steps = case.length.as_nanos() as u64 / STEP;
-    let mode = u32::from(case.periodic) << 17;
+    let (mode, steps) = match case.mode {
+        TimerMode::OneShot => (0, case.length.as_nanos() as u64 / STEP),
+        TimerMode::Periodic => (1, case.length.as_nanos() as u64 / STEP),
+        TimerMode::TscDeadline => {
+            let khz = new_vm(1, None).tsc_frequency().unwrap().guest_khz();
+            (2, case.length.as_millis() as u64 * u64::from(khz))
+        }
+    };
+    let mode = mode << 17;
     let mut guest = Guest::start(1, None, use_timer(), |_, state| {
         state.general.rdi = u64::from(mode | u32::from(TIMER_VECTOR));
         state.general.rsi = steps;
     });
     guest.run(0);
-    let before = guest.vcpus[0].state().unwrap().lapic.timer();
+    let before = guest.vcpus[0].state().unwrap();
+    let deadline = before.tsc_deadline;
+    let before = before.lapic.timer();
     let saved = guest.save(case.wait);
     drop(guest);
     let timer = saved.vcpus[0].lapic.timer();
-    assert_eq!(timer.initial, steps as u32);
+    if case.mode == TimerMode::TscDeadline {
+        // It was not over when the clocks were read.
+        assert!(deadline != 0, "{case:?}");
+        assert_eq!(saved.vcpus[0].tsc_deadline, deadline);
+    } else {
+        assert_eq!(timer.initial, steps as u32);
+    }
     assert_eq!(timer.mode, before.mode);
     assert!(timer.remaining <= before.remaining);
 
     let (mut guest, _) = Guest::restore_slowly(&saved, Duration::ZERO, case.pause);
-    let count = if case.periodic { 3 } else { 1 };
+    let periodic = case.mode == TimerMode::Periodic;
+    let count = if periodic { 3 } else { 1 };
     let mut interrupts = Vec::new();
     for _ in 0..count {
         guest.run(0);
@@ -703,18 +726,18 @@ fn move_timer(case: TimerMove) -> Vec<Duration> {
             (u128::from(cycles) * 1_000_000 / u128::from(saved.clocks.tsc_khz)) as u64,
         ));
     }
-    if !case.periodic {
+    if !periodic {
         assert!(!guest.run_for(0, case.length / 2), "another interrupt");
     }
     interrupts
 }
 
 /// Each interrupt must come once and not too early. A busy host can delay it, but not always.
-fn check_timer(periodic: bool, [length, wait, pause]: [u64; 3]) {
+fn check_timer(mode: TimerMode, [length, wait, pause]: [u64; 3]) {
     const LATE: Duration = Duration::from_millis(250);
     let [length, wait, pause] = [length, wait, pause].map(Duration::from_millis);
     let case = TimerMove {
-        periodic,
+        mode,
         length,
         wait,
         pause,
@@ -739,29 +762,88 @@ fn check_timer(periodic: bool, [length, wait, pause]: [u64; 3]) {
 
 #[test]
 fn a_one_shot_timer_ends_in_time() {
-    check_timer(false, [1000, 500, 0]);
+    check_timer(TimerMode::OneShot, [1000, 500, 0]);
 }
 
 #[test]
 fn a_periodic_timer_ends_in_time() {
-    check_timer(true, [1000, 500, 0]);
+    check_timer(TimerMode::Periodic, [1000, 500, 0]);
 }
 
 /// The devices are stopped in between, which can take longer than a period.
 #[test]
 fn a_timer_that_ends_during_the_save_is_neither_lost_nor_early() {
-    check_timer(false, [1000, 2500, 0]);
-    check_timer(true, [1000, 2500, 0]);
+    check_timer(TimerMode::OneShot, [1000, 2500, 0]);
+    check_timer(TimerMode::Periodic, [1000, 2500, 0]);
+}
+
+#[test]
+fn a_tsc_deadline_ends_in_time() {
+    let check = |times| check_timer(TimerMode::TscDeadline, times);
+    check([1000, 500, 0]);
+    // It passes while the devices are stopped, or while the vCPUs are restored.
+    check([1000, 2500, 0]);
+    check([1000, 0, 1600]);
 }
 
 /// With many vCPUs, their timers are set long after the clocks.
 #[test]
 fn the_time_after_the_clocks_are_set_counts_for_the_timer() {
-    check_timer(false, [2000, 0, 1000]);
-    check_timer(true, [2000, 0, 1000]);
+    check_timer(TimerMode::OneShot, [2000, 0, 1000]);
+    check_timer(TimerMode::Periodic, [2000, 0, 1000]);
     // It ends in between.
-    check_timer(false, [1000, 0, 1600]);
-    check_timer(true, [1000, 0, 1600]);
+    check_timer(TimerMode::OneShot, [1000, 0, 1600]);
+    check_timer(TimerMode::Periodic, [1000, 0, 1600]);
+}
+
+/// The guest turns the whole LAPIC off, and the registers of its periodic timer stay.
+#[test]
+fn a_disabled_lapic_gets_no_request_from_its_timer() {
+    let mut guest = Guest::start(1, None, use_timer(), |_, state| {
+        state.general.rdi = u64::from(1u32 << 17 | u32::from(TIMER_VECTOR));
+        // 1 ms.
+        state.general.rsi = 62_500;
+    });
+    guest.run(0);
+    let mut saved = guest.save(Duration::ZERO);
+    let state = &mut saved.vcpus[0];
+    // Off, and in xAPIC mode. The ID is 0 in both.
+    state.special.apic_base &= !0xc00;
+    let mut lapic = *state.lapic.as_bytes();
+    lapic[0x390..0x394].copy_from_slice(&1000u32.to_le_bytes());
+    lapic[0x200..0x280].fill(0);
+    state.lapic = LapicState::from_bytes(lapic);
+    let (guest, _) = Guest::restore_slowly(&saved, Duration::ZERO, Duration::from_millis(20));
+    let state = guest.vcpus[0].state().unwrap();
+    assert!(!state.lapic.is_requested(TIMER_VECTOR));
+    // The same when a period ends between the timer and the clocks of a save.
+    let values = vcpu_clocks(&guest.vcpus);
+    std::thread::sleep(Duration::from_millis(20));
+    let moment = guest.vm.clocks(values).unwrap().1;
+    let state = guest.vcpus[0].state_since(&moment).unwrap();
+    assert!(!state.lapic.is_requested(TIMER_VECTOR));
+}
+
+/// The state would get a timer from the past.
+#[test]
+fn clocks_from_before_a_run_are_refused() {
+    let mut guest = Guest::that_looks(2, None, |_, _| {});
+    let error = |guest: &Guest, vcpu: usize, moment: &ClockMoment| {
+        guest.vcpus[vcpu].state_since(moment).err()
+    };
+    let old = clocks(&guest.vm, &guest.vcpus).1;
+    assert_eq!(error(&guest, 0, &old), None);
+    guest.run(0);
+    assert_eq!(error(&guest, 0, &old), Some(StateError::OldClocks));
+    assert_eq!(error(&guest, 1, &old), None);
+    // One of the values is from before the next run.
+    let values = vcpu_clocks(&guest.vcpus);
+    guest.run(1);
+    let mixed = guest.vm.clocks(values).unwrap().1;
+    assert_eq!(error(&guest, 0, &mixed), None);
+    assert_eq!(error(&guest, 1, &mixed), Some(StateError::OldClocks));
+    let new = clocks(&guest.vm, &guest.vcpus).1;
+    assert_eq!([0, 1].map(|vcpu| error(&guest, vcpu, &new)), [None, None]);
 }
 
 /// KVM handles the INIT, which resets the LAPIC, when something reads the MP state. The timer

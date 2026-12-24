@@ -155,16 +155,17 @@ impl LapicState {
 
     /// Makes the timer, and the TSC deadline of the vCPU, what they were at the moment of the
     /// clocks (S-L1). `known` was read at most `since` ago, and at least `until_clocks` before
-    /// that moment. The vCPU did not run in between.
+    /// that moment. The vCPU did not run in between. `is_enabled` is as for [`Self::count`].
     pub(super) fn move_timer_to_clocks(
         &mut self,
         tsc_deadline: &mut u64,
         known: &VcpuClock,
         since: Duration,
         until_clocks: Duration,
+        is_enabled: bool,
     ) {
         self.take_back_timer(&known.lapic, since);
-        self.count(until_clocks);
+        self.count(until_clocks, is_enabled);
         if known.tsc_deadline != 0 && *tsc_deadline == 0 {
             // It has passed since then. The restored vCPU gets the interrupt from the deadline.
             self.take_back_request(&known.lapic);
@@ -177,7 +178,10 @@ impl LapicState {
     /// is about to end.
     ///
     /// At 0, nothing changes. The timer has ended before, and the restore handles that (S-T3).
-    pub(super) fn count(&mut self, time: Duration) {
+    ///
+    /// The guest can turn the whole LAPIC off, which these registers do not show. The timer then
+    /// counts, but nothing can request an interrupt.
+    pub(super) fn count(&mut self, time: Duration, is_enabled: bool) {
         if !self.counts() {
             return;
         }
@@ -189,13 +193,26 @@ impl LapicState {
         } else if timer.mode == Some(TimerMode::OneShot) {
             1
         } else {
-            if !timer.masked {
+            if is_enabled && !timer.masked {
                 self.set_requested(timer.vector, true);
             }
             let initial = u128::from(timer.initial);
             initial - (steps - left) % initial
         };
         self.set_timer_remaining(remaining as u32);
+    }
+
+    /// The TSC deadline that belongs to these registers. It was read before them and again after
+    /// them, while the vCPU was stopped, and becomes 0 when KVM requests the interrupt.
+    ///
+    /// KVM 7.0 did that only when the vCPU ran again. If another version does it at once, the
+    /// state must have the deadline or the request. With both, the guest would get two
+    /// interrupts, and with neither, the timer would never work again.
+    pub(super) fn open_deadline(&self, before: u64, after: u64) -> u64 {
+        if after == 0 && self.is_requested(self.timer().vector) {
+            return 0;
+        }
+        before
     }
 
     /// Takes back what the timer has done since `earlier`, at most this long ago. The vCPU did
@@ -417,7 +434,7 @@ mod tests {
             // A part of a step does not count, so the timer is never early.
             for more in [0, 15] {
                 let mut state = counting(mode, requested, remaining);
-                state.count(Duration::from_nanos(time * 16 + more));
+                state.count(Duration::from_nanos(time * 16 + more), true);
                 let expected = counting(mode, requests, left);
                 assert_eq!(state, expected, "{mode:#x} {requested} {remaining} {time}");
             }
@@ -425,8 +442,68 @@ mod tests {
         let mut state = counting(PERIODIC, false, 5);
         state.set_register(TIMER_INITIAL, 0);
         let before = state;
-        state.count(Duration::from_secs(1));
+        state.count(Duration::from_secs(1), true);
         assert_eq!(state, before);
+    }
+
+    /// The guest has turned the LAPIC off.
+    #[test]
+    fn a_disabled_lapic_requests_no_interrupt() {
+        let mut state = counting(PERIODIC, false, 300);
+        state.count(Duration::from_nanos(301 * 16), false);
+        assert_eq!(state, counting(PERIODIC, false, 999));
+        // One that has been requested before stays.
+        let mut state = counting(PERIODIC, true, 300);
+        state.count(Duration::from_nanos(301 * 16), false);
+        assert_eq!(state, counting(PERIODIC, true, 999));
+    }
+
+    /// The clocks and the state are read one after the other. Each time, the deadline is read,
+    /// then the LAPIC, then the deadline again. KVM can handle the end of the timer at any
+    /// moment in between.
+    #[test]
+    fn a_deadline_is_saved_with_the_time_or_with_the_request() {
+        const TIME: u64 = 7;
+        /// Later than the last reading.
+        const NEVER: usize = 6;
+        for end in 0..=NEVER {
+            for older in [false, true] {
+                let deadline = |moment| if moment < end { TIME } else { 0 };
+                let lapic = |moment| counting(DEADLINE, older || moment >= end, 0);
+                let read = |first| {
+                    let lapic = lapic(first + 1);
+                    let deadline = lapic.open_deadline(deadline(first), deadline(first + 2));
+                    (lapic, deadline)
+                };
+                let (lapic, tsc_deadline) = read(0);
+                // Also without the clocks.
+                if older {
+                    assert!(lapic.is_requested(VECTOR));
+                } else {
+                    assert_ne!(lapic.is_requested(VECTOR), tsc_deadline == TIME, "{end}");
+                }
+                let known = VcpuClock {
+                    vm: 0,
+                    vcpu: 0,
+                    runs: 0,
+                    tsc_offset: 0,
+                    lapic,
+                    tsc_deadline,
+                    read: [Instant::now(); 2],
+                };
+                let (mut state, mut left) = read(3);
+                let (since, until) = (Duration::from_nanos(900), Duration::from_nanos(100));
+                state.move_timer_to_clocks(&mut left, &known, since, until, true);
+                let requested = state.is_requested(VECTOR);
+                if older {
+                    // The guest cannot distinguish two requests, so the timer may add one.
+                    assert!(requested, "{end}");
+                } else {
+                    assert_ne!(requested, left == TIME, "{end}: {requested} {left}");
+                }
+                assert!(left == 0 || left == TIME);
+            }
+        }
     }
 
     #[test]
@@ -453,6 +530,7 @@ mod tests {
             let known = VcpuClock {
                 vm: 0,
                 vcpu: 0,
+                runs: 0,
                 tsc_offset: 0,
                 lapic,
                 tsc_deadline,
@@ -460,7 +538,7 @@ mod tests {
             };
             let (mut state, mut deadline) = read(now);
             let [until_clocks, since] = [100, 900].map(|steps| Duration::from_nanos(steps * 16));
-            state.move_timer_to_clocks(&mut deadline, &known, since, until_clocks);
+            state.move_timer_to_clocks(&mut deadline, &known, since, until_clocks, true);
             assert_eq!(
                 (state, deadline),
                 read(result),

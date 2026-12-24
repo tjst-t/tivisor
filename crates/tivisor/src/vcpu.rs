@@ -298,6 +298,8 @@ pub struct Vcpu {
     stop: StopHandle,
     /// No access is pending. False during and after a run that a stop request did not end.
     complete: bool,
+    /// How often [`Self::run`] was called. What was read before a run is out of date after it.
+    runs: u64,
 }
 
 impl Vcpu {
@@ -317,6 +319,7 @@ impl Vcpu {
             msrs,
             stop,
             complete: true,
+            runs: 0,
         })
     }
 
@@ -349,6 +352,11 @@ impl Vcpu {
     /// reports it, but the saved state does not contain it (S-L1).
     pub(crate) fn is_complete(&self) -> bool {
         self.complete
+    }
+
+    /// Changes with each run.
+    pub(crate) fn runs(&self) -> u64 {
+        self.runs
     }
 
     /// Reads the registers.
@@ -489,6 +497,7 @@ impl Vcpu {
         control: &ControlHandle,
     ) -> Result<Stop, Box<AbnormalExit>> {
         self.complete = false;
+        self.runs += 1;
         let result = self.run_until_stop(bus, control);
         self.complete = matches!(result, Ok(Stop::Requested));
         result

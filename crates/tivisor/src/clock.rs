@@ -422,6 +422,8 @@ pub struct VcpuClock {
     /// The VM, by [`VmKeepAlive::id`].
     pub(crate) vm: u64,
     pub(crate) vcpu: u32,
+    /// [`Vcpu::runs`] at that time.
+    pub(crate) runs: u64,
     pub(crate) tsc_offset: u64,
     /// With the timer, which goes on while the vCPU is stopped.
     pub(crate) lapic: LapicState,
@@ -661,8 +663,9 @@ pub(crate) fn set(
     // KVM returns the TSC of the host only while all offsets are the same.
     write_first_offset(vcpus)?;
     set_kvmclock(vm.fd(), kvmclock)?;
-    let reading = retry(|| Reading::take(vm.fd(), &frequency))?;
+    // Before the clocks are read, which can need many attempts.
     let since = Instant::now();
+    let reading = retry(|| Reading::take(vm.fd(), &frequency))?;
     // The time that has passed since kvmclock was set.
     let elapsed = reading.kvmclock.saturating_sub(kvmclock);
     let host_tsc = frequency.scale(reading.host_tsc);
