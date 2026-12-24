@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use kvm_bindings::{
     CpuId, KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_X2APIC_API,
@@ -13,7 +13,7 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, VmFd};
 
 use crate::address_map::{AddressMap, IDENTITY_MAP, TSS};
-use crate::clock::{self, ClockStatus};
+use crate::clock::{self, ClockError, ClockMoment, ClockState, ClockStatus, TscFrequency};
 use crate::cpuid;
 pub use crate::cpuid::HiddenFeature;
 use crate::host::Host;
@@ -22,6 +22,7 @@ use crate::interrupts::{Interrupts, RESERVED_GSIS};
 use crate::memory::DropHook;
 use crate::memory::{GuestMemory, Presence, Watch};
 pub use crate::memory::{RamAllocation, RamStatus};
+use crate::pm_timer::PmTimer;
 use crate::range_map::AddressRange;
 use crate::topology::{Topology, TopologyError};
 use crate::vcpu::Vcpu;
@@ -134,6 +135,8 @@ struct VmResources {
     ram: Arc<GuestMemory>,
     /// After `open`, so that the VM is closed when this tells that it is gone.
     presence: Presence,
+    /// Does not change after the setup. `None` if the host does not know it.
+    tsc_frequency: Mutex<Option<TscFrequency>>,
 }
 
 /// A VM without vCPUs.
@@ -229,6 +232,7 @@ impl VmBuilder {
             // `VmResources` closes every descriptor of the VM first.
             unsafe { fd.set_user_memory_region(slot) }.map_err(kvm_error("register guest RAM"))?;
         }
+        let tsc_frequency = Mutex::new(TscFrequency::of_host(&fd)?);
         let ram = Arc::new(ram);
         let presence = Presence::default();
         let resources = Arc::new(VmResources {
@@ -239,6 +243,7 @@ impl VmBuilder {
             },
             ram,
             presence,
+            tsc_frequency,
         });
         let interrupts =
             Interrupts::new(VmKeepAlive(Arc::clone(&resources))).map_err(VmError::StartThread)?;
@@ -253,6 +258,21 @@ impl VmBuilder {
             map: map.clone(),
             ram_status,
         })
+    }
+
+    /// Gives the guest a TSC with this frequency instead of the one of the host, for a VM that
+    /// was saved ([`ClockState::tsc_khz`]).
+    ///
+    /// Differences up to 250 ppm are accepted without a correction (S-T2). The result tells
+    /// about them. This fails if the guest cannot get the frequency.
+    pub fn set_tsc_khz(&mut self, khz: u32) -> Result<TscFrequency, ClockError> {
+        let vm = &self.resources.open.fd;
+        let mut frequency = self.resources.lock_tsc_frequency();
+        let new = frequency
+            .ok_or(ClockError::UnknownFrequency)?
+            .set(vm, khz)?;
+        *frequency = Some(new);
+        Ok(new)
     }
 
     /// Ends the VM-wide setup. vCPUs can be created from now on.
@@ -280,6 +300,14 @@ fn enable(fd: &VmFd, cap: u32, argument: u64) -> Result<(), kvm_ioctls::Error> {
     })
 }
 
+impl VmResources {
+    fn lock_tsc_frequency(&self) -> std::sync::MutexGuard<'_, Option<TscFrequency>> {
+        self.tsc_frequency
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// Keeps the VM and its RAM alive.
 #[derive(Debug, Clone)]
 pub(crate) struct VmKeepAlive(Arc<VmResources>);
@@ -287,6 +315,10 @@ pub(crate) struct VmKeepAlive(Arc<VmResources>);
 impl VmKeepAlive {
     pub(crate) fn fd(&self) -> &VmFd {
         &self.0.open.fd
+    }
+
+    pub(crate) fn tsc_frequency(&self) -> Option<TscFrequency> {
+        *self.0.lock_tsc_frequency()
     }
 
     /// Lets KVM signal `event` when a vCPU writes to `address`, with any length, instead of
@@ -408,13 +440,7 @@ impl Vm {
     /// [`Vcpu::tsc_offset`] for all vCPUs. Another number of them is an error, because the clock
     /// of a forgotten vCPU could be different.
     pub fn clock_status(&self, tsc_offsets: &[u64]) -> Result<ClockStatus, VmError> {
-        let vcpus = self.topology.vcpus() as usize;
-        if tsc_offsets.len() != vcpus {
-            return Err(VmError::VcpuCount {
-                vcpus,
-                values: tsc_offsets.len(),
-            });
-        }
+        self.check_count(tsc_offsets)?;
         ClockStatus::read(&self.resources.open.fd, tsc_offsets)
     }
 
@@ -437,6 +463,41 @@ impl Vm {
         let vm = VmKeepAlive(Arc::clone(&self.resources));
         let msrs = MsrList::new(&self.listed_msrs, &self.feature_msrs, &cpuid);
         Vcpu::new(id, fd, vm, self.interrupts.clone(), msrs)
+    }
+
+    /// The TSC frequency of all vCPUs. `None` if the TSC of the host was not stable when the VM
+    /// was created. Such a VM cannot be saved (S-T2).
+    pub fn tsc_frequency(&self) -> Option<TscFrequency> {
+        *self.resources.lock_tsc_frequency()
+    }
+
+    /// Reads all clocks for one moment (S-L1). All vCPUs must be stopped, and `tsc_offsets`
+    /// are the results of [`Vcpu::tsc_offset`] for all of them. `timer` is the one of this VM
+    /// ([`PowerManagement::timer`](crate::power::PowerManagement::timer)).
+    ///
+    /// The clocks go on after that. [`Vcpu::state_since`] needs the moment.
+    pub fn clocks(
+        &self,
+        tsc_offsets: &[u64],
+        timer: &PmTimer,
+    ) -> Result<(ClockState, ClockMoment), ClockError> {
+        self.check_count(tsc_offsets)?;
+        clock::read(&self.keep_alive(), tsc_offsets, timer)
+    }
+
+    fn check_count(&self, values: &[u64]) -> Result<(), VmError> {
+        let vcpus = self.topology.vcpus() as usize;
+        if values.len() != vcpus {
+            let values = values.len();
+            return Err(VmError::VcpuCount { vcpus, values });
+        }
+        Ok(())
+    }
+
+    /// As on a host whose TSC is not stable.
+    #[cfg(test)]
+    pub(crate) fn forget_tsc_frequency(&self) {
+        *self.resources.lock_tsc_frequency() = None;
     }
 
     /// Keeps the VM alive for a device that uses its descriptor.

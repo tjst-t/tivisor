@@ -4,7 +4,7 @@
 //! CPU must have AVX.
 
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use kvm_bindings::{
@@ -14,15 +14,16 @@ use kvm_bindings::{
 };
 use tivisor::address_map::{AddressMap, Region, RegionKind};
 use tivisor::bus::{Bus, ConfigChange, DeviceBus};
+use tivisor::clock::ClockState;
 use tivisor::control::{Control, ControlHandle};
 use tivisor::host::Host;
+use tivisor::pm_timer::PmTimer;
 use tivisor::range_map::AddressRange;
 use tivisor::stop::StopHandle;
 use tivisor::topology::Topology;
 use tivisor::vcpu::{AbnormalExit, ExitReason, Registers, Stop, Vcpu};
 use tivisor::vcpu_state::{
-    ClocksSet, LapicState, Msr, NewVcpus, RestoreError, RestoredVcpus, StateError, TimerMode,
-    VcpuState,
+    LapicState, Msr, NewVcpus, RestoreError, RestoredVcpus, StateError, TimerMode, VcpuState,
 };
 use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::vm::{Vm, VmBuilder};
@@ -169,9 +170,23 @@ fn restore(old: &Vm, states: &[VcpuState]) -> (Vm, Vec<Vcpu>) {
 }
 
 fn finish(new: NewVcpus, states: Vec<VcpuState>) -> Result<RestoredVcpus, RestoreError> {
+    static HOST_KHZ: LazyLock<u32> = LazyLock::new(|| vm(1).tsc_frequency().unwrap().host_khz());
+    // The clocks of a VM that has not run. `clock.rs` tests the others.
+    let clocks = ClockState {
+        kvmclock: 0,
+        tsc: vec![0; states.len()],
+        tsc_khz: *HOST_KHZ,
+        host_khz: *HOST_KHZ,
+        tsc_was_scaled: false,
+        tsc_offsets: Vec::new(),
+        pm_timer: 0,
+        real_time: 0,
+        was_common: true,
+        error: 0,
+    };
     let prepared = new.prepare(states)?;
-    let clocks = ClocksSet::as_in_a_new_vm(&prepared);
-    prepared.finish(clocks)
+    let timed = prepared.set_clocks(&clocks, Duration::ZERO, &PmTimer::new());
+    timed.unwrap().finish()
 }
 
 /// Compares item by item, because the XSAVE data makes the whole state hard to read.

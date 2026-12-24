@@ -202,7 +202,7 @@ impl PowerManagement {
     }
 
     /// The timer, whose state has to be taken together with the other clocks (S-L1).
-    pub(crate) fn timer(&self) -> Arc<PmTimer> {
+    pub fn timer(&self) -> Arc<PmTimer> {
         Arc::clone(&self.timer)
     }
 

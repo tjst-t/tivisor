@@ -4,7 +4,10 @@
 //! systems use it to check other clocks. The ACPI specification describes it in chapter
 //! 4.8.2.1. There is no event when the highest bit changes, so its status bit stays 0.
 
+use std::sync::atomic::{AtomicI64, Ordering};
+
 use crate::bus::{ConfigChange, Device};
+use crate::clock::host_clock;
 
 /// Size of the register. All 32 bits count, and the ACPI tables say so.
 pub(crate) const LEN: u8 = 4;
@@ -15,23 +18,48 @@ const SECOND: u128 = 1_000_000_000;
 
 /// The timer of a VM. Its value is 0 when the VM is created.
 ///
-/// Nothing here changes, so vCPUs can read it at the same time without a lock (S-A2).
+/// This changes only before the guest runs, so vCPUs can read it at the same time without a
+/// lock (S-A2).
 #[derive(Debug)]
-pub(crate) struct PmTimer {
+pub struct PmTimer {
     /// The time of the host when the value was 0. The difference to the current time, in
     /// nanoseconds, is the whole state. The number of ticks would not be enough to
     /// continue exactly.
-    start: u64,
+    ///
+    /// It is negative if the VM was saved after a longer time than this host has run.
+    start: AtomicI64,
+}
+
+impl Default for PmTimer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PmTimer {
-    pub(crate) fn new() -> Self {
-        Self { start: host_time() }
+    /// A timer that is 0 now.
+    pub fn new() -> Self {
+        Self {
+            start: AtomicI64::new(host_time().cast_signed()),
+        }
+    }
+
+    /// Nanoseconds since the value was 0, when [`host_time`] was `now`.
+    pub(crate) fn elapsed_at(&self, now: u64) -> u64 {
+        let start = self.start.load(Ordering::Relaxed);
+        // The clock never goes back, not even between CPUs.
+        now.cast_signed().saturating_sub(start).max(0) as u64
+    }
+
+    /// Continues as if `elapsed` nanoseconds had passed since the value was 0, when
+    /// [`host_time`] was `now`. No vCPU may have run.
+    pub(crate) fn set(&self, now: u64, elapsed: u64) {
+        let start = now.cast_signed().wrapping_sub(elapsed.cast_signed());
+        self.start.store(start, Ordering::Relaxed);
     }
 
     fn value(&self) -> u32 {
-        // The clock never goes back, not even between CPUs.
-        ticks(host_time().saturating_sub(self.start))
+        ticks(self.elapsed_at(host_time()))
     }
 }
 
@@ -47,14 +75,7 @@ fn ticks(nanoseconds: u64) -> u32 {
 /// the clocks of a guest agree. `Instant` would follow the corrections of NTP, which
 /// change its rate.
 fn host_time() -> u64 {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `time` is valid for writes.
-    let result = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &raw mut time) };
-    assert_eq!(result, 0, "every supported host has this clock");
-    time.tv_sec as u64 * SECOND as u64 + time.tv_nsec as u64
+    host_clock(libc::CLOCK_MONOTONIC_RAW)
 }
 
 impl Device for PmTimer {
@@ -83,9 +104,9 @@ mod tests {
 
     /// A timer that was at 0 this long ago.
     fn running_for(nanoseconds: u64) -> PmTimer {
-        PmTimer {
-            start: host_time() - nanoseconds,
-        }
+        let timer = PmTimer::new();
+        timer.set(host_time(), nanoseconds);
+        timer
     }
 
     fn read<const N: usize>(timer: &PmTimer, offset: u64) -> [u8; N] {
@@ -161,11 +182,12 @@ mod tests {
         };
         let before = raw();
         let timer = PmTimer::new();
-        assert!((before..=raw()).contains(&timer.start));
+        let start = timer.start.load(Ordering::Relaxed) as u64;
+        assert!((before..=raw()).contains(&start));
         for _ in 0..1000 {
-            let earliest = ticks(raw() - timer.start);
+            let earliest = ticks(raw() - start);
             let now = value(&timer);
-            let latest = ticks(raw() - timer.start);
+            let latest = ticks(raw() - start);
             assert!((earliest..=latest).contains(&now));
         }
     }
@@ -263,5 +285,17 @@ mod tests {
             assert_eq!(bus.port_read(port, &mut data), None);
             assert_eq!(data, [0xff; 4]);
         }
+    }
+
+    #[test]
+    fn a_timer_can_be_older_than_the_host() {
+        let timer = PmTimer::new();
+        // The host has just started, and the VM had run for ten years.
+        let years = 10 * 365 * 24 * 3600 * 1_000_000_000;
+        timer.set(5, years);
+        assert_eq!(timer.elapsed_at(5), years);
+        assert_eq!(timer.elapsed_at(1005), years + 1000);
+        let now = host_time();
+        assert_eq!(timer.elapsed_at(now), years + now - 5);
     }
 }

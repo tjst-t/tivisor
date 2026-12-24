@@ -32,7 +32,7 @@ mod memory;
 pub mod msix;
 pub mod pci;
 mod pci_layout;
-mod pm_timer;
+pub mod pm_timer;
 pub mod power;
 pub mod range_map;
 pub mod rtc;

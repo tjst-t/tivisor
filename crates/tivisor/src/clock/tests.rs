@@ -1,0 +1,367 @@
+use std::thread;
+use std::time::Duration;
+
+use super::*;
+use crate::address_map::AddressMap;
+use crate::host::Host;
+use crate::topology::Topology;
+use crate::vm::{Vm, VmBuilder};
+
+fn vm(vcpus: u32) -> Vm {
+    let host = Host::open().unwrap();
+    let map = AddressMap::direct_boot(4 << 20, host.guest_address_bits().unwrap()).unwrap();
+    let vm = VmBuilder::new(&host, &map, Topology::one_package(vcpus));
+    vm.unwrap().build()
+}
+
+fn status(vm: &Vm, vcpus: &[Vcpu]) -> ClockStatus {
+    let offsets: Vec<u64> = vcpus.iter().map(|v| v.tsc_offset().unwrap()).collect();
+    vm.clock_status(&offsets).unwrap()
+}
+
+const COMMON: ClockStatus = ClockStatus {
+    same_tsc_offset: true,
+    kvm_has_one_clock: true,
+};
+
+fn assert_common(status: ClockStatus) {
+    assert_eq!(status, COMMON, "is the clocksource of this host the TSC?");
+}
+
+#[test]
+fn many_vcpus_share_one_clock() {
+    let vm = vm(255);
+    let vcpus = vm.create_vcpus().unwrap();
+    assert_eq!(vcpus.len(), 255);
+    assert_common(status(&vm, &vcpus));
+    assert!(COMMON.is_common());
+}
+
+#[test]
+fn the_time_between_the_creation_of_two_vcpus_does_not_matter() {
+    let vm = vm(3);
+    let vcpus = vm.create_vcpus_with(|_| thread::sleep(Duration::from_secs(2)));
+    let vcpus = vcpus.unwrap();
+    assert_common(status(&vm, &vcpus));
+}
+
+#[test]
+fn a_different_offset_shows_in_the_status() {
+    let vm = vm(4);
+    let vcpus = vm.create_vcpus().unwrap();
+    let offset = vcpus[0].tsc_offset().unwrap();
+    for changed in [0, 2, 3] {
+        vcpus[changed].set_tsc_offset(offset + 1).unwrap();
+        let now = status(&vm, &vcpus);
+        assert!(!now.same_tsc_offset && !now.is_common(), "{now:?}");
+        // KVM notices it now.
+        set_kvmclock(vm.keep_alive().fd(), 0).unwrap();
+        assert!(!status(&vm, &vcpus).kvm_has_one_clock);
+
+        unify(vm.keep_alive().fd(), &vcpus).unwrap();
+        assert_common(status(&vm, &vcpus));
+        for vcpu in &vcpus[1..] {
+            let offset = vcpus[0].tsc_offset().unwrap();
+            assert_eq!(vcpu.tsc_offset().unwrap(), offset);
+        }
+        vcpus[0].set_tsc_offset(offset).unwrap();
+        unify(vm.keep_alive().fd(), &vcpus).unwrap();
+    }
+}
+
+/// Four vCPUs, of which the last one has another clock.
+#[test]
+fn the_status_needs_the_offsets_of_all_vcpus() {
+    let vm = vm(4);
+    let vcpus = vm.create_vcpus().unwrap();
+    let offset = vcpus[0].tsc_offset().unwrap();
+    vcpus[3].set_tsc_offset(offset + 1).unwrap();
+    for given in [0, 1, 3, 5, 9] {
+        let error = vm.clock_status(&vec![offset; given]).unwrap_err();
+        let expected = format!("there are {given} values for the 4 vCPUs of the VM");
+        assert_eq!(error.to_string(), expected);
+    }
+    assert!(!status(&vm, &vcpus).same_tsc_offset);
+}
+
+#[test]
+fn kvmclock_goes_on_while_the_offsets_are_unified() {
+    let vm = vm(2);
+    let vcpus = vm.create_vcpus().unwrap();
+    let fd = vm.keep_alive();
+    let clock = || fd.fd().get_clock().unwrap().clock;
+    // Now it is far from 0.
+    thread::sleep(Duration::from_millis(50));
+    for _ in 0..100 {
+        let start = Instant::now();
+        let before = clock();
+        unify(fd.fd(), &vcpus).unwrap();
+        let after = clock();
+        let time = start.elapsed().as_nanos() as u64;
+        assert!(after >= before, "{after} after {before}");
+        // The two clocks of the host can differ by 0.05%.
+        let limit = time + time / 1000 + 100;
+        assert!(after - before <= limit, "{} in {time} ns", after - before);
+    }
+}
+
+/// Without this, the other tests would pass because of what KVM does.
+#[test]
+fn the_creation_repairs_different_offsets() {
+    let vm = vm(3);
+    let vcpus = vm.create_vcpus_with(|vcpu| {
+        let offset = 1_000_000 * u64::from(vcpu.id());
+        vcpu.set_tsc_offset(offset).unwrap();
+    });
+    assert_common(status(&vm, &vcpus.unwrap()));
+}
+
+#[test]
+fn each_part_of_the_status_counts() {
+    for (same_tsc_offset, kvm_has_one_clock) in [(true, false), (false, true), (false, false)] {
+        let status = ClockStatus {
+            same_tsc_offset,
+            kvm_has_one_clock,
+        };
+        assert!(!status.is_common());
+    }
+}
+
+#[test]
+fn a_guest_gets_its_frequency_or_an_error() {
+    const HOST: u32 = 2_000_000;
+    // 250 ppm of the host are 500 kHz.
+    let near = [HOST - 500, HOST - 1, HOST, HOST + 1, HOST + 500];
+    let far = [1, HOST / 2, HOST - 501, HOST + 501, HOST * 2, u32::MAX];
+    for can_scale in [false, true] {
+        for guest in near {
+            let result = needs_scaling(HOST, guest, 250, can_scale);
+            assert!(matches!(result, Ok(false)), "{guest}: {result:?}");
+        }
+        for guest in far {
+            match needs_scaling(HOST, guest, 250, can_scale) {
+                Ok(true) => assert!(can_scale),
+                Err(ClockError::NoScaling { host, guest: g }) => {
+                    assert!(!can_scale);
+                    assert_eq!((host, g), (HOST, guest));
+                }
+                other => panic!("{guest}: {other:?}"),
+            }
+        }
+        // KVM does nothing within its tolerance, and that would be wrong by too much.
+        for guest in [HOST - 501, HOST + 501, HOST + 2000] {
+            let result = needs_scaling(HOST, guest, 1000, can_scale);
+            assert!(matches!(result, Err(ClockError::Ignored { .. })));
+        }
+        // With a smaller tolerance, KVM needs the CPU for a small difference, too.
+        let result = needs_scaling(HOST, HOST + 1, 0, can_scale);
+        assert_eq!(result.ok(), can_scale.then_some(true));
+        assert!(needs_scaling(HOST, 0, u32::MAX, can_scale).is_err());
+    }
+}
+
+#[test]
+fn a_frequency_converts_between_cycles_and_time() {
+    let host = TscFrequency {
+        host_khz: 3_000_000,
+        guest_khz: 3_000_000,
+        ratio: None,
+    };
+    assert_eq!(host.scale(u64::MAX), u64::MAX);
+    assert_eq!(cycles(1_000, 3_000_000), 3_000);
+    assert_eq!(host.nanoseconds(5, 3_005), 1_000);
+    assert_eq!(host.nanoseconds(3_005, 5), -1_000);
+    assert_eq!(host.error_ppm(), 0.0);
+    // The host counts for the time between two of its values, the guest for its cycles.
+    let half = TscFrequency {
+        guest_khz: 1_500_000,
+        ratio: Some((1 << 31, 32)),
+        ..host
+    };
+    assert_eq!(half.scale(u64::MAX), u64::MAX / 2);
+    assert_eq!(cycles(u64::MAX, 1_000_000), u64::MAX);
+    assert_eq!(half.nanoseconds(5, 3_005), 1_000);
+    assert!(half.is_exact());
+    assert_eq!(half.error_ppm(), 0.0);
+    let ignored = TscFrequency {
+        guest_khz: 3_000_300,
+        ..host
+    };
+    assert!(!ignored.is_exact());
+    assert!((ignored.error_ppm() + 100.0).abs() < 0.1);
+}
+
+#[test]
+fn the_most_exact_of_several_readings_is_used() {
+    let count = std::cell::Cell::new(0);
+    let read = || {
+        let n = count.replace(count.get() + 1);
+        if n != 7 {
+            thread::sleep(Duration::from_millis(2));
+        }
+        Ok(n)
+    };
+    let before = host_tsc();
+    let (tsc, n, cycles) = bracket(read).unwrap();
+    assert!((before..host_tsc()).contains(&tsc));
+    assert_eq!(count.get(), ATTEMPTS);
+    // On a busy host, another one may have been faster.
+    assert!(n == 7 || cycles > 1_000_000, "{n} with {cycles}");
+}
+
+#[test]
+fn each_error_says_what_is_wrong() {
+    let error = || kvm_error("read kvmclock")(kvm_ioctls::Error::new(libc::EIO));
+    let errors = [
+        (ClockError::Vm(error()), "read kvmclock"),
+        (ClockError::Imprecise { nanoseconds: 12345 }, "12345 ns"),
+        (ClockError::TooLarge("kvmclock"), "kvmclock is too large"),
+        (
+            ClockError::WrongFrequency { vm: 10, saved: 20 },
+            "VM has 10 kHz, but the saved one had 20 kHz",
+        ),
+        (
+            ClockError::Impossible {
+                host: 10,
+                guest: 20,
+            },
+            "host with 10 kHz cannot have saved a TSC with 20 kHz",
+        ),
+        (
+            ClockError::NoScaling {
+                host: 10,
+                guest: 20,
+            },
+            "with 20 kHz, but this host has 10 kHz",
+        ),
+        (
+            ClockError::Ignored {
+                host: 10,
+                guest: 20,
+                tolerance: 30,
+            },
+            "up to 30 ppm (tsc_tolerance_ppm)",
+        ),
+        (
+            ClockError::ReadTolerance(io::Error::other("no")),
+            "tsc_tolerance_ppm: no",
+        ),
+        (ClockError::UnknownFrequency, "not stable"),
+    ];
+    for (error, part) in errors {
+        let text = error.to_string();
+        assert!(text.contains(part), "{text}");
+    }
+}
+
+#[test]
+fn a_pair_that_is_not_exact_enough_is_an_error() {
+    check_error(MAX_ERROR).unwrap();
+    let result = check_error(MAX_ERROR + 1);
+    assert!(matches!(
+        result,
+        Err(ClockError::Imprecise {
+            nanoseconds: 10_001
+        })
+    ));
+}
+
+#[test]
+fn a_vm_on_a_host_without_a_stable_tsc_works_but_has_no_clocks() {
+    let vm = vm(2);
+    let timer = PmTimer::new();
+    let first = vm.clocks(&[0, 0], &timer).unwrap().0;
+    vm.forget_tsc_frequency();
+    let vcpus = vm.create_vcpus().unwrap();
+    assert_common(status(&vm, &vcpus));
+    assert_eq!(vm.tsc_frequency(), None);
+    let result = vm.clocks(&[0, 0], &timer);
+    assert!(matches!(result, Err(ClockError::UnknownFrequency)));
+    let vcpus: Vec<&Vcpu> = vcpus.iter().collect();
+    let result = set(&vm.keep_alive(), &vcpus, &first, Duration::ZERO, &timer);
+    assert!(matches!(result, Err(ClockError::UnknownFrequency)));
+}
+
+/// The TSC of the guest was as fast as the one of the old host, although the guest expected
+/// something else.
+#[test]
+fn the_tsc_is_advanced_as_fast_as_it_was() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let vm = vm(1);
+    let vcpus = vm.create_vcpus().unwrap();
+    let timer = PmTimer::new();
+    let offsets = [vcpus[0].tsc_offset().unwrap()];
+    let saved = vm.clocks(&offsets, &timer).unwrap().0;
+    assert_eq!(saved.host_khz, saved.tsc_khz);
+    assert!(!saved.tsc_was_scaled);
+    assert_eq!(saved.tsc_offsets, offsets);
+    // 200 ppm less. In an hour, this is 720 ms.
+    let other = saved.tsc_khz - saved.tsc_khz / 5_000;
+    for (host_khz, tsc_was_scaled, real) in [
+        (saved.tsc_khz, false, saved.tsc_khz),
+        (other, false, other),
+        (other, true, saved.tsc_khz),
+    ] {
+        let state = ClockState {
+            host_khz,
+            tsc_was_scaled,
+            ..saved.clone()
+        };
+        set(&vm.keep_alive(), &[&vcpus[0]], &state, HOUR, &timer).unwrap();
+        let offsets = [vcpus[0].tsc_offset().unwrap()];
+        let now = vm.clocks(&offsets, &timer).unwrap().0;
+        // The clock went on after it was set, which does not count.
+        let after = now.kvmclock - saved.kvmclock - HOUR.as_nanos() as u64;
+        let advanced = now.tsc[0] - saved.tsc[0] - cycles(after, saved.tsc_khz);
+        let wrong = advanced.abs_diff(cycles(HOUR.as_nanos() as u64, real));
+        let limit = cycles(after + 10_000, saved.tsc_khz);
+        assert!(wrong <= limit, "{wrong} of {advanced} cycles");
+    }
+    // Only scaling could do this.
+    let state = ClockState {
+        host_khz: saved.tsc_khz / 2,
+        ..saved
+    };
+    let result = set(
+        &vm.keep_alive(),
+        &[&vcpus[0]],
+        &state,
+        Duration::ZERO,
+        &timer,
+    );
+    assert!(matches!(result, Err(ClockError::Impossible { .. })));
+}
+
+#[test]
+fn the_time_since_the_clocks_has_two_limits() {
+    let pause = || thread::sleep(Duration::from_millis(20));
+    let before = Instant::now();
+    pause();
+    let moment = ClockMoment {
+        before,
+        after: Instant::now(),
+    };
+    let reading = || {
+        pause();
+        let now = Instant::now();
+        pause();
+        now
+    };
+    let (now, [least, most]) = moment.elapsed_at(reading);
+    // The moment was at any time between `before` and `after`.
+    assert!(least + Duration::from_millis(20) <= now - moment.after);
+    assert!(most >= now - moment.before + Duration::from_millis(20));
+}
+
+#[test]
+fn an_unstable_tsc_is_no_error() {
+    let frequency = |khz, errno| TscFrequency::from_kvm(khz, kvm_ioctls::Error::new(errno));
+    assert_eq!(frequency(0, 0).unwrap(), None);
+    assert_eq!(frequency(-1, libc::EIO).unwrap(), None);
+    assert!(frequency(-1, libc::EINVAL).is_err());
+    let found = frequency(3_000_000, 0).unwrap().unwrap();
+    assert_eq!(
+        (found.host_khz(), found.guest_khz()),
+        (3_000_000, 3_000_000)
+    );
+}

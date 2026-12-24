@@ -14,12 +14,12 @@ use tivisor::control::{Control, ControlEnd};
 use tivisor::host::Host;
 use tivisor::linux::{self, LinuxBoot};
 use tivisor::pci::PciRoot;
+use tivisor::pm_timer::PmTimer;
 use tivisor::power::PowerManagement;
 use tivisor::rtc::Rtc;
 use tivisor::serial::{self, Serial};
 use tivisor::topology::Topology;
-use tivisor::vcpu::{Stop, Vcpu};
-use tivisor::vcpu_state::ClocksSet;
+use tivisor::vcpu::Stop;
 use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::vm::{Vm, VmBuilder};
 
@@ -845,6 +845,7 @@ fn messages_of_the_kernel_are_removed_anywhere() {
 
 /// What a test can do while the guest runs.
 struct Controls {
+    vm: Vm,
     power: Arc<PowerManagement>,
     threads: VcpuThreads,
     output: mpsc::Receiver<Vec<u8>>,
@@ -921,6 +922,7 @@ fn run(
     let start = Instant::now();
     let threads = VcpuThreads::new(vcpus, bus, handle).unwrap();
     let mut controls = Controls {
+        vm,
         power,
         threads,
         output,
@@ -1625,14 +1627,17 @@ fn every_state_of_linux_can_be_restored() {
     let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |text, controls| {
         for _ in 0..5 {
             let paused = controls.threads.pause(TIMEOUT).unwrap();
-            let states = paused.on_each(Vcpu::state).unwrap();
+            let offsets = paused.on_each(|v| v.tsc_offset().unwrap()).unwrap();
+            let timer = controls.power.timer();
+            let (clocks, moment) = controls.vm.clocks(&offsets, &timer).unwrap();
+            let states = paused.on_each(move |v| v.state_since(moment)).unwrap();
             controls.threads.resume(TIMEOUT).unwrap();
             let vm = VmBuilder::new(&host, &map, Topology::one_package(machine.vcpus));
             let new = vm.unwrap().build().create_vcpus_to_restore().unwrap();
             let states: Vec<_> = states.into_iter().map(Result::unwrap).collect();
             let result = new.prepare(states.clone()).and_then(|prepared| {
-                let clocks = ClocksSet::as_in_a_new_vm(&prepared);
-                prepared.finish(clocks)
+                let timed = prepared.set_clocks(&clocks, Duration::ZERO, &PmTimer::new());
+                timed.unwrap().finish()
             });
             result.unwrap_or_else(|e| panic!("{e}: {states:#x?}"));
             count += 1;
