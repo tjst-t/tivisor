@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 /// Bytes that can wait until the receiver takes them. The guest decides how much it sends,
 /// so there must be a limit (S-G3).
 const LIMIT: usize = 256 << 10;
-/// Bytes that are written at once.
-const PIECE: usize = 4096;
+/// Bytes that are written at once. No line of a message is longer, see [`crate::message`].
+pub const PIECE: usize = 4096;
 
 /// How the bytes are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +70,8 @@ struct State {
 }
 
 struct Shared {
+    /// Only whole lines are kept and written. The output of a guest can end anywhere.
+    is_message: bool,
     state: Mutex<State>,
     changed: Condvar,
     /// Receives a warning when bytes are lost for the first time.
@@ -103,6 +105,7 @@ impl Output {
     ) -> io::Result<Self> {
         let is_message = warnings.is_none();
         let shared = Arc::new(Shared {
+            is_message,
             state: Mutex::default(),
             changed: Condvar::new(),
             warnings,
@@ -121,7 +124,7 @@ impl Output {
                     let taken = std::mem::take(&mut state.waiting);
                     state.writing = taken.len();
                     drop(state);
-                    for piece in taken.chunks(PIECE) {
+                    for piece in pieces(&taken, is_message) {
                         let mut write = |data: &_| line.write(&mut receiver, data, is_message);
                         let result = match format {
                             Format::Raw => write(piece),
@@ -145,10 +148,10 @@ impl Output {
         self.push(crate::message(text).as_bytes());
     }
 
-    /// Adds a message about a panic of this thread, and waits until it is written, but not
-    /// longer than `timeout`. The panic can be anywhere, even while this thread holds the lock
-    /// of the state, so this does not wait for the lock without a limit either.
-    pub fn message_of_panic(&self, text: &str, timeout: Duration) {
+    /// Adds a message about a panic of this thread. Returns whether there was room for all of
+    /// it. The panic can be anywhere, even while this thread holds the lock of the state, so
+    /// this waits for the lock not longer than `timeout`.
+    pub fn message_of_panic(&self, text: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let state = loop {
             match self.0.state.try_lock() {
@@ -157,23 +160,27 @@ impl Output {
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(1));
                 }
-                Err(TryLockError::WouldBlock) => return,
+                Err(TryLockError::WouldBlock) => return false,
             }
         };
-        self.push_to(state, crate::message(text).as_bytes());
-        self.finish(deadline.saturating_duration_since(Instant::now()));
+        self.push_to(state, crate::message(text).as_bytes())
     }
 
     fn push(&self, data: &[u8]) {
         self.push_to(self.0.lock(), data);
     }
 
-    fn push_to(&self, mut state: MutexGuard<'_, State>, data: &[u8]) {
+    /// Returns whether there was room for everything.
+    fn push_to(&self, mut state: MutexGuard<'_, State>, data: &[u8]) -> bool {
         // The thread only waits while nothing is here. The guest sends single bytes, so a
         // system call for each would be slow.
         let wake = state.waiting.is_empty();
         let room = LIMIT.saturating_sub(state.waiting.len() + state.writing);
-        let (fits, rest) = data.split_at(room.min(data.len()));
+        let mut len = room.min(data.len());
+        if self.0.is_message && len < data.len() {
+            len = end_of_line(&data[..len]).unwrap_or(0);
+        }
+        let (fits, rest) = data.split_at(len);
         state.waiting.extend(fits);
         state.lost += rest.len() as u64;
         let warn = !rest.is_empty() && !std::mem::replace(&mut state.overflowed, true);
@@ -187,6 +194,7 @@ impl Output {
                  and some output is lost",
             );
         }
+        rest.is_empty()
     }
 
     /// Waits until everything is written, but not longer than `timeout`. Returns how many
@@ -236,6 +244,24 @@ impl Shared {
         drop(state);
         self.changed.notify_all();
     }
+}
+
+/// The length of all whole lines at the beginning, if there is one.
+fn end_of_line(data: &[u8]) -> Option<usize> {
+    data.iter().rposition(|&b| b == b'\n').map(|i| i + 1)
+}
+
+/// The parts that are written at once. Something else can be written between them, so for
+/// messages they end with a line.
+fn pieces(mut data: &[u8], is_message: bool) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let mut len = data.len().min(PIECE);
+        if is_message && len < data.len() {
+            len = end_of_line(&data[..len]).unwrap_or(len);
+        }
+        let piece = data.split_off(..len)?;
+        (!piece.is_empty()).then_some(piece)
+    })
 }
 
 /// Writes everything. After an error, returns how many bytes were not written.
@@ -429,6 +455,82 @@ mod tests {
         }
     }
 
+    /// Keeps what each call has written.
+    struct Calls(Arc<Mutex<Vec<String>>>, io::Stderr);
+
+    impl Write for Calls {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let text = String::from_utf8(data.to_vec()).unwrap();
+            self.0.lock().unwrap().push(text);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AsFd for Calls {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.1.as_fd()
+        }
+    }
+
+    /// The guest can write between two calls.
+    #[test]
+    fn a_message_is_only_interrupted_between_lines() {
+        let calls = Arc::default();
+        let receiver = Calls(Arc::clone(&calls), io::stderr());
+        let output = Output::new(receiver, Format::Raw, Line::default(), None).unwrap();
+        // Characters of 2 bytes, at even and odd places, and lines that fill a piece exactly.
+        let exact = "x".repeat(PIECE - "tivisor: \n".len());
+        let long = "\u{e9}".repeat(3 * PIECE);
+        let lines = "a line\n".repeat(PIECE);
+        let text = format!("{exact}\n{exact}y\n{long}\nz{long}\n\n{lines}");
+        output.message(&text);
+        assert_eq!(output.finish(TIMEOUT), 0);
+        let calls = calls.lock().unwrap();
+        for call in &*calls {
+            assert!(call.len() <= PIECE && call.ends_with('\n'), "{call}");
+            assert!(call.lines().all(|l| l.starts_with("tivisor: ")), "{call}");
+        }
+        assert!(calls[0].starts_with(&format!("tivisor: {exact}\n")));
+        let without = |text: &str| text.replace("tivisor: ", "").replace('\n', "");
+        assert_eq!(without(&calls.concat()), without(&text));
+    }
+
+    /// Otherwise the next message, or the guest, would continue a line that was cut.
+    #[test]
+    fn only_whole_lines_of_messages_are_kept() {
+        let (mut reader, writer) = crate::test_process::full_pipe();
+        let mut filled = Vec::new();
+        let output = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+        let line = "x".repeat(1000);
+        let len = crate::message(&line).len();
+        for _ in 0..LIMIT / len {
+            assert!(output.message_of_panic(&line, TIMEOUT));
+        }
+        // Now there is room for less than such a line.
+        assert!(!output.message_of_panic(&format!("fits\n{line}\nlost"), TIMEOUT));
+        assert!(output.message_of_panic("next", TIMEOUT));
+        let expected = crate::message(&line).repeat(LIMIT / len) + &crate::message("fits\nnext");
+        let state = output.0.lock();
+        let lost = len + crate::message("lost").len();
+        assert_eq!(state.lost, lost as u64);
+        drop(state);
+        let reading = thread::spawn(move || {
+            // What was there before the messages has no end of a line.
+            let mut byte = [0];
+            while byte != *b"t" {
+                reader.read_exact(&mut byte)?;
+            }
+            filled.resize(expected.len() - 1, 0);
+            reader.read_exact(&mut filled)?;
+            io::Result::Ok(filled == expected.as_bytes()[1..])
+        });
+        assert_eq!(output.finish(TIMEOUT), lost as u64);
+        assert!(reading.join().unwrap().unwrap());
+    }
+
     /// The panic can be in the function that holds the lock. It must not wait forever.
     #[test]
     fn a_message_of_a_panic_does_not_wait_for_a_lock() {
@@ -436,11 +538,8 @@ mod tests {
         let (sender, returned) = std::sync::mpsc::channel();
         let state = output.0.lock();
         let other = output.clone();
-        thread::spawn(move || {
-            other.message_of_panic("lost", SOON);
-            sender.send(())
-        });
-        returned.recv_timeout(TIMEOUT).unwrap();
+        thread::spawn(move || sender.send(other.message_of_panic("lost", SOON)));
+        assert_eq!(returned.recv_timeout(TIMEOUT), Ok(false));
         assert!(state.waiting.is_empty());
     }
 

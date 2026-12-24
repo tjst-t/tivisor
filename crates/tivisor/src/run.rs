@@ -6,6 +6,7 @@ use std::io::{self, IsTerminal, Read};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -25,9 +26,12 @@ use crate::output::{Format, Line, Output};
 use crate::panics;
 use crate::signals::{self, EndSignals};
 
+#[cfg(test)]
+mod defects;
+
 /// Exit code when the VM could not start.
 const EXIT_NOT_STARTED: u8 = 1;
-/// Exit code when the VM started and could not continue.
+/// Exit code when the VM started and could not continue, and when this program has a defect.
 const EXIT_FAILED: u8 = 3;
 /// Added to the number of the signal that ended the VM, as shells do.
 const EXIT_SIGNAL: i32 = 128;
@@ -408,7 +412,9 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
         command_line: arguments.command_line.as_bytes().to_vec(),
         serial: Box::new(serial),
         clock_offset: 0,
-        add_devices: Box::new(|vm, root, _| {
+        add_devices: Box::new(|vm, root, _editor| {
+            #[cfg(test)]
+            defects::add_device(_editor)?;
             // Every VM has this device (S-W5).
             let thread = DeviceThread::new()?;
             root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
@@ -434,6 +440,10 @@ fn is_same(one: &File, other: &File) -> bool {
 ///
 /// This must be called before the process starts any thread.
 pub fn run(arguments: &Arguments) -> ExitCode {
+    ExitCode::from(exit_code(arguments))
+}
+
+fn exit_code(arguments: &Arguments) -> u8 {
     let signals = EndSignals::block();
     let start = || {
         let (stdout, stderr) = (duplicate(io::stdout())?, duplicate(io::stderr())?);
@@ -461,33 +471,53 @@ pub fn run(arguments: &Arguments) -> ExitCode {
             // The message can wait for a reader, and nobody waits for the signals.
             signals.unblock();
             crate::print_error(&format!("error: cannot start the VM: {e}"));
-            return ExitCode::from(EXIT_NOT_STARTED);
+            return EXIT_NOT_STARTED;
         }
     };
+    let run = || run_vm(arguments, &messages, serial, &interruption);
+    let code = catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        // The panic has already caused a message.
+        lock(&interruption).code = Some(EXIT_FAILED);
+        EXIT_FAILED
+    });
+    messages.finish(MESSAGE_TIMEOUT);
+    code
+}
+
+/// Creates the VM and runs it until it ends. Returns the exit code. The reason and the warnings
+/// are then among the messages.
+fn run_vm(
+    arguments: &Arguments,
+    messages: &Output,
+    serial: Output,
+    interruption: &Mutex<Interruption>,
+) -> u8 {
     let mut machine = match create(arguments, serial.clone(), messages.clone()) {
         Ok(machine) => machine,
         Err(e) => {
-            {
-                // Together, so that a signal from now on does not change the result.
-                let mut interruption = lock(&interruption);
-                messages.message(&format!("error: cannot start the VM: {e}"));
-                interruption.code = Some(EXIT_NOT_STARTED);
-            }
-            messages.finish(MESSAGE_TIMEOUT);
-            return ExitCode::from(EXIT_NOT_STARTED);
+            // Together, so that a signal from now on does not change the result.
+            let mut interruption = lock(interruption);
+            messages.message(&format!("error: cannot start the VM: {e}"));
+            interruption.code = Some(EXIT_NOT_STARTED);
+            return EXIT_NOT_STARTED;
         }
     };
     let handle = machine.handle();
-    lock(&interruption).machine = Some(handle.clone());
-    let result = machine.run().map_err(|e| {
-        if handle.has_started() {
-            e.to_string()
-        } else {
-            describe(&e, arguments.allocation)
+    lock(interruption).machine = Some(handle.clone());
+    let result = match machine.run() {
+        // The process ends now, and with it what is left of the VM.
+        Err(MachineError::NotEnded(left)) if handle.has_powered_off() => {
+            messages.message(&format!(
+                "warning: the power of the VM is off, but its end is not complete: {left}"
+            ));
+            Ok(End::PoweredOff)
         }
-    });
+        Err(e) if handle.has_started() => Err(e.to_string()),
+        Err(e) => Err(describe(&e, arguments.allocation)),
+        Ok(end) => Ok(end),
+    };
     let (code, timeout) = {
-        let mut interruption = lock(&interruption);
+        let mut interruption = lock(interruption);
         let signal = interruption.signal;
         let timeout = match (&result, signal) {
             (Ok(End::Requested), _) | (_, None) => OUTPUT_TIMEOUT,
@@ -496,7 +526,7 @@ pub fn run(arguments: &Arguments) -> ExitCode {
         };
         // All of this is known before the wait for the output, during which the user can end
         // the process.
-        let code = report_end(&handle, result, signal, &messages);
+        let code = report_end(&handle, result, signal, messages);
         interruption.code = Some(code);
         (code, timeout)
     };
@@ -507,8 +537,7 @@ pub fn run(arguments: &Arguments) -> ExitCode {
             "warning: {lost} bytes of the output of the guest were lost"
         ));
     }
-    messages.finish(MESSAGE_TIMEOUT);
-    ExitCode::from(code)
+    code
 }
 
 #[cfg(test)]

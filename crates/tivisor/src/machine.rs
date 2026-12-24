@@ -319,6 +319,8 @@ struct State {
     progress: Option<Progress>,
     /// What [`Machine::run`] returns, or has returned last.
     result: Option<Result<End, String>>,
+    /// See [`MachineHandle::has_powered_off`].
+    powered_off: bool,
     statistics: ResetStatistics,
     /// Of the newest VM.
     ram: RamStatus,
@@ -349,6 +351,7 @@ impl Shared {
                 started: false,
                 progress: None,
                 result: None,
+                powered_off: false,
                 statistics: ResetStatistics::default(),
                 ram,
             }),
@@ -537,8 +540,10 @@ impl MachineHandle {
     /// return, because it waits for the threads and frees the RAM. Whoever does not want to
     /// wait can end the process with this result.
     ///
-    /// An error is the text of the [`MachineError`]. Another vCPU can still add an error until
-    /// [`Machine::run`] has returned. Its last result stays here until the next call.
+    /// An error is the text of the [`MachineError`]. Until [`Machine::run`] has returned,
+    /// another vCPU can still add an error, and [`End::PoweredOff`] can still become one: if
+    /// another vCPU fails, or does not end in time ([`Self::has_powered_off`]). The last result
+    /// of [`Machine::run`] stays here until the next call.
     ///
     /// `None` means that the machine does not end, or that this is not known yet: after
     /// [`Self::end`], the guest can still turn its power off, for example.
@@ -546,6 +551,15 @@ impl MachineHandle {
         let state = self.0.lock();
         let progress = || state.progress.as_ref()?.result();
         state.result.clone().or_else(progress)
+    }
+
+    /// Whether the guest turned its power off in the last call of [`Machine::run`], and no vCPU
+    /// failed. False until that has returned.
+    ///
+    /// [`Machine::run`] can return [`MachineError::NotEnded`] although this is true, because
+    /// something of the VM is left. Whoever ends the process anyway can ignore that error.
+    pub fn has_powered_off(&self) -> bool {
+        self.0.lock().powered_off
     }
 
     /// The resets until now.
@@ -782,10 +796,16 @@ impl Machine {
     /// before [`Self::wait_until_unused`] has succeeded or this process has ended (D-37).
     pub fn run(&mut self) -> Result<End, MachineError> {
         let _finish = Finish(Arc::clone(&self.shared));
-        self.shared.lock().result = None;
+        {
+            let mut state = self.shared.lock();
+            state.result = None;
+            state.powered_off = false;
+        }
         let result = self.run_vms();
         {
             let mut state = self.shared.lock();
+            let known = state.progress.as_ref().and_then(Progress::result);
+            state.powered_off = known == Some(Ok(End::PoweredOff));
             state.result = Some(match &result {
                 Ok(end) => Ok(*end),
                 Err(e) => Err(e.to_string()),

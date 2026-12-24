@@ -7,125 +7,200 @@
 use std::any::Any;
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::collections::HashMap;
-use std::panic;
-use std::sync::{Mutex, TryLockError};
+use std::panic::{self, PanicHookInfo};
+use std::process;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::output::Output;
 
-/// How long a thread that panics waits until its message is written. The process can end just
-/// after that, for example if the panic is on the main thread or cannot unwind.
+/// How long the process waits for the message if it ends just after the panic, and how long a
+/// thread waits for the lock of the messages.
 const TIMEOUT: Duration = Duration::from_secs(1);
 /// The guest may be able to repeat a panic of a device by resetting the device. Those of one
 /// place in the source are reported at most this often.
 const INTERVAL: Duration = Duration::from_secs(60);
 
 /// Lets all threads report panics as messages.
+///
+/// They do not wait until these are written, because whoever wants to know how the VM ends
+/// would have to wait too. If the main thread panics, its caller has to do that.
 pub fn report_to(messages: Output) {
     let reports = Reports::default();
     panic::set_hook(Box::new(move |info| {
         let place = info.location().map(ToString::to_string).unwrap_or_default();
-        if !reports.may_report(&place, Instant::now()) {
-            return;
-        }
+        let ends_process = !can_unwind(info);
+        let omitted = match reports.begin(&place, Instant::now()) {
+            Some(omitted) => omitted,
+            // There is no later one.
+            None if ends_process => 0,
+            None => return,
+        };
         let thread = thread::current();
         let name = thread.name().unwrap_or("without a name");
-        let mut text = describe(name, &place, info.payload());
+        let mut text = describe(name, &place, info.payload(), omitted);
         // Only if the user has asked for it with the variables of the standard library.
         let backtrace = Backtrace::capture();
         if backtrace.status() == BacktraceStatus::Captured {
             text.push_str(&format!("\n{backtrace}"));
         }
-        messages.message_of_panic(&text, TIMEOUT);
+        let fits = messages.message_of_panic(&text, TIMEOUT);
+        if ends_process {
+            if fits {
+                messages.finish(TIMEOUT);
+            }
+            // The standard library would do this too, but first write to the standard error
+            // itself, without a time limit.
+            process::abort();
+        }
+        if !fits {
+            reports.was_lost(&place, omitted);
+        }
     }));
 }
 
-fn describe(thread: &str, place: &str, payload: &dyn Any) -> String {
+/// Whether the process continues after the panic. It does not if a destructor panics during
+/// another panic, for example. The standard library only tells this in its text for debugging.
+fn can_unwind(info: &PanicHookInfo<'_>) -> bool {
+    !format!("{info:?}").contains("can_unwind: false")
+}
+
+/// `omitted` is the number of panics at this place that no message has told about.
+fn describe(thread: &str, place: &str, payload: &dyn Any, omitted: u64) -> String {
     let what = payload
         .downcast_ref::<&str>()
         .copied()
         .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
         .unwrap_or("unknown reason");
-    format!("error in TiVisor: thread '{thread}' panicked at {place}:\n{what}")
+    let mut text = format!("error in TiVisor: thread '{thread}' panicked at {place}:\n{what}");
+    if omitted > 0 {
+        text.push_str(&format!("\npanics here that were not reported: {omitted}"));
+    }
+    text
 }
 
-/// When each place in the source last had a report.
+/// The panics of one place in the source.
 #[derive(Default)]
-struct Reports(Mutex<HashMap<String, Instant>>);
+struct Reported {
+    last: Option<Instant>,
+    /// How many there were since then.
+    omitted: u64,
+}
+
+#[derive(Default)]
+struct Reports(Mutex<HashMap<String, Reported>>);
 
 impl Reports {
-    /// Whether a panic at this place may be reported now. Never waits: if another thread
-    /// panics at the same moment, both may.
-    fn may_report(&self, place: &str, now: Instant) -> bool {
-        let mut last = match self.0.try_lock() {
-            Ok(last) => last,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => return true,
-        };
-        let is_recent = |last: &Instant| now.saturating_duration_since(*last) < INTERVAL;
-        if last.get(place).is_some_and(is_recent) {
-            return false;
+    /// Never waits. The result is `None` if another thread panics at the same moment.
+    fn lock(&self) -> Option<MutexGuard<'_, HashMap<String, Reported>>> {
+        match self.0.try_lock() {
+            Ok(places) => Some(places),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
         }
-        last.insert(place.to_owned(), now);
-        true
+    }
+
+    /// Counts a panic at this place. If it may be reported now, returns how many were not
+    /// reported before it. If in doubt, it may.
+    fn begin(&self, place: &str, now: Instant) -> Option<u64> {
+        let Some(mut places) = self.lock() else {
+            return Some(0);
+        };
+        let place = places.entry(place.to_owned()).or_default();
+        let is_recent = |last| now.saturating_duration_since(last) < INTERVAL;
+        if place.last.is_some_and(is_recent) {
+            place.omitted += 1;
+            return None;
+        }
+        place.last = Some(now);
+        Some(std::mem::take(&mut place.omitted))
+    }
+
+    /// There was no room for the message for which [`Self::begin`] returned `omitted`. The next
+    /// one may therefore be reported at once.
+    fn was_lost(&self, place: &str, omitted: u64) {
+        if let Some(mut places) = self.lock() {
+            let place = places.entry(place.to_owned()).or_default();
+            place.last = None;
+            place.omitted += omitted + 1;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Read, Write};
-    use std::os::fd::AsRawFd;
-    use std::process::{Child, Command, Stdio};
+    use std::io::{self, Read};
+    use std::os::fd::AsFd;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
 
     use super::*;
     use crate::output::{Format, Line};
-
-    /// Tells the process below that it may change the hook and end itself.
-    const MARKER: &str = "TIVISOR_TEST_PANICS";
-    /// Longer than everything on a busy host.
-    const LIMIT: Duration = Duration::from_secs(120);
+    use crate::test_process::{Process, VARIABLE, full_pipe, read};
 
     #[test]
     fn panics_of_one_place_are_reported_once_a_minute() {
         let reports = Reports::default();
         let start = Instant::now();
-        assert!(reports.may_report("a:1", start));
-        assert!(reports.may_report("b:1", start));
+        assert_eq!(reports.begin("a:1", start), Some(0));
+        assert_eq!(reports.begin("b:1", start), Some(0));
         for ms in [0, 1, 59_999] {
-            assert!(!reports.may_report("a:1", start + Duration::from_millis(ms)));
+            let now = start + Duration::from_millis(ms);
+            assert_eq!(reports.begin("a:1", now), None);
         }
-        assert!(reports.may_report("a:1", start + INTERVAL));
-        assert!(!reports.may_report("a:1", start + INTERVAL * 3 / 2));
+        assert_eq!(reports.begin("a:1", start + INTERVAL), Some(3));
+        assert_eq!(reports.begin("a:1", start + INTERVAL * 3 / 2), None);
+        assert_eq!(reports.begin("a:1", start + INTERVAL * 2), Some(1));
+        assert_eq!(reports.begin("b:1", start + INTERVAL), Some(0));
         // Another thread is in the same function. A panic must not wait for it.
         let _held = reports.0.lock().unwrap();
-        assert!(reports.may_report("a:1", start));
+        assert_eq!(reports.begin("a:1", start), Some(0));
+        reports.was_lost("a:1", 0);
+    }
+
+    /// There was no room for the message, so the next panic is reported and tells about it.
+    #[test]
+    fn a_lost_message_does_not_count_as_a_report() {
+        let reports = Reports::default();
+        let start = Instant::now();
+        assert_eq!(reports.begin("a:1", start), Some(0));
+        assert_eq!(reports.begin("a:1", start), None);
+        assert_eq!(reports.begin("a:1", start + INTERVAL), Some(1));
+        reports.was_lost("a:1", 1);
+        assert_eq!(reports.begin("a:1", start + INTERVAL), Some(2));
+        assert_eq!(reports.begin("a:1", start + INTERVAL), None);
     }
 
     #[test]
     fn the_message_contains_every_usual_kind_of_payload() {
         for payload in [&"why" as &dyn Any, &"why".to_string()] {
+            let text = "error in TiVisor: thread 'vcpu-1' panicked at a.rs:2:3:\nwhy";
+            assert_eq!(describe("vcpu-1", "a.rs:2:3", payload, 0), text);
             assert_eq!(
-                describe("vcpu-1", "a.rs:2:3", payload),
-                "error in TiVisor: thread 'vcpu-1' panicked at a.rs:2:3:\nwhy"
+                describe("vcpu-1", "a.rs:2:3", payload, 7),
+                format!("{text}\npanics here that were not reported: 7")
             );
         }
-        assert!(describe("a", "b", &1).ends_with("unknown reason"));
+        assert!(describe("a", "b", &1, 0).ends_with("unknown reason"));
     }
 
-    /// What the test below runs in a process of its own, because all threads share the hook.
+    fn report_to_stderr() -> Output {
+        let stream = io::stderr().as_fd().try_clone_to_owned().unwrap();
+        let stream = std::fs::File::from(stream);
+        let messages = Output::new(stream, Format::Raw, Line::default(), None).unwrap();
+        report_to(messages.clone());
+        messages
+    }
+
+    /// What the tests below run in a process of its own, because all threads share the hook.
     #[test]
     #[ignore = "another test runs this"]
     fn panicking_process() {
-        // Not together with other tests.
-        if std::env::var_os(MARKER).is_none() {
+        let Some(waits) = std::env::var_os(VARIABLE) else {
             return;
-        }
-        let stderr = io::stderr();
-        let stream = std::os::fd::AsFd::as_fd(&stderr).try_clone_to_owned();
-        let stream = std::fs::File::from(stream.unwrap());
-        let messages = Output::new(stream, Format::Raw, Line::default(), None).unwrap();
-        report_to(messages.clone());
+        };
+        let messages = report_to_stderr();
         for name in ["one", "two"] {
             let thread = thread::Builder::new().name(name.into());
             let thread = thread.spawn(|| {
@@ -137,69 +212,31 @@ mod tests {
             });
             assert!(thread.unwrap().join().is_err());
         }
-        // Nobody waits any more.
-        std::process::exit(0);
+        if waits == "wait" {
+            messages.finish(crate::test_process::TIMEOUT);
+        }
+        process::exit(0);
     }
 
-    struct Process(Child);
-
-    impl Drop for Process {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    impl Process {
-        fn start(stderr: Stdio) -> Self {
-            let mut command = Command::new(std::env::current_exe().unwrap());
-            command
-                .args(["--ignored", "--exact", "panics::tests::panicking_process"])
-                // Otherwise the tests keep what the standard library writes.
-                .arg("--nocapture")
-                .env(MARKER, "")
-                .env_remove("RUST_BACKTRACE")
-                .env_remove("RUST_LIB_BACKTRACE")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(stderr);
-            Self(command.spawn().unwrap())
-        }
-
-        fn wait(&mut self) {
-            let start = Instant::now();
-            while self.0.try_wait().unwrap().is_none() {
-                assert!(start.elapsed() < LIMIT, "a panic waits for a reader");
-                thread::sleep(Duration::from_millis(1));
-            }
-            assert!(self.0.wait().unwrap().success());
-        }
+    fn start(test: &str, value: &str, stderr: Stdio) -> Process {
+        let test = format!("panics::tests::{test}");
+        Process::start(&test, value.as_ref(), Stdio::null(), stderr)
     }
 
     #[test]
     fn a_panic_does_not_wait_for_whoever_reads_the_messages() {
-        let (_reader, writer) = io::pipe().unwrap();
-        let set_flags = |flags: libc::c_int| {
-            // SAFETY: the call has no memory operand.
-            let result = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) };
-            assert_eq!(result, 0);
-        };
-        set_flags(libc::O_NONBLOCK);
-        while (&writer).write(b"x").is_ok() {}
-        set_flags(0);
-        Process::start(writer.into()).wait();
+        let (_reader, writer) = full_pipe();
+        let mut process = start("panicking_process", "no", writer.into());
+        assert!(process.wait().success());
     }
 
     #[test]
     fn panics_are_messages() {
-        let (mut reader, writer) = io::pipe().unwrap();
-        let mut process = Process::start(writer.into());
-        let reading = thread::spawn(move || {
-            let mut text = String::new();
-            reader.read_to_string(&mut text).map(|_| text)
-        });
-        process.wait();
-        let text = reading.join().unwrap().unwrap();
+        let (reader, writer) = io::pipe().unwrap();
+        let mut process = start("panicking_process", "wait", writer.into());
+        let reading = read(reader);
+        assert!(process.wait().success());
+        let text = reading.join().unwrap();
         for line in text.lines() {
             assert!(line.starts_with("tivisor: "), "{text}");
         }
@@ -212,5 +249,56 @@ mod tests {
         ] {
             assert_eq!(text.matches(part).count(), count, "{part} in {text}");
         }
+    }
+
+    /// More than a pipe can hold, so the message is only complete if the process waits for it.
+    const LONG: usize = 200 << 10;
+
+    /// Panics during another panic. The process ends then.
+    #[test]
+    #[ignore = "another test runs this"]
+    fn aborting_process() {
+        struct PanicAgain;
+
+        impl Drop for PanicAgain {
+            fn drop(&mut self) {
+                panic!("the second");
+            }
+        }
+
+        if std::env::var_os(VARIABLE).is_some() {
+            report_to_stderr();
+            let _again = PanicAgain;
+            panic!("{}", "x".repeat(LONG));
+        }
+    }
+
+    /// The standard library would write one more line itself, and wait for a reader.
+    #[test]
+    fn a_panic_that_ends_the_process_does_not_need_a_reader() {
+        let (_reader, writer) = full_pipe();
+        let mut process = start("aborting_process", "", writer.into());
+        assert_eq!(process.wait().signal(), Some(libc::SIGABRT));
+    }
+
+    #[test]
+    fn a_panic_that_ends_the_process_waits_for_its_message() {
+        // On a busy host, the process can give up before everything is written.
+        let is_complete = (0..20).any(|_| {
+            let (mut reader, writer) = io::pipe().unwrap();
+            let mut process = start("aborting_process", "", writer.into());
+            // Without the wait, the process ends before anybody reads the rest.
+            let mut first = [0];
+            reader.read_exact(&mut first).unwrap();
+            thread::sleep(TIMEOUT / 5);
+            let reading = read(reader);
+            assert_eq!(process.wait().signal(), Some(libc::SIGABRT));
+            let text = reading.join().unwrap();
+            assert!(text.starts_with("ivisor: error in TiVisor: "), "{text}");
+            text.matches('x').count() == LONG
+                && text.contains("tivisor: the second\n")
+                && text.contains("tivisor: panic in a destructor during cleanup\n")
+        });
+        assert!(is_complete, "the process does not wait for its messages");
     }
 }

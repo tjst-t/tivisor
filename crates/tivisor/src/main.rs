@@ -12,6 +12,8 @@ mod output;
 mod panics;
 mod run;
 mod signals;
+#[cfg(test)]
+mod test_process;
 
 const USAGE: &str = "\
 Usage: tivisor <command>
@@ -44,7 +46,7 @@ Exit codes of run:
   0      The guest turned the power off
   1      The VM could not start
   2      The command line of tivisor is wrong
-  3      The VM started, but could not continue
+  3      The VM started, but could not continue, or tivisor has a defect (panic)
   130    SIGINT ended the VM
   143    SIGTERM ended the VM
 ";
@@ -69,11 +71,23 @@ fn print(text: &str) -> ExitCode {
 }
 
 /// Adds the name of the program to each line. On a terminal, the output of a guest appears
-/// between the messages.
+/// between the messages. That can happen after every [`output::PIECE`], so longer lines are
+/// divided.
 fn message(text: &str) -> String {
-    text.lines()
-        .map(|line| format!("tivisor: {line}\n"))
-        .collect()
+    const NAME: &str = "tivisor: ";
+    const LONGEST: usize = output::PIECE - NAME.len() - 1;
+    let mut message = String::new();
+    for mut line in text.lines() {
+        loop {
+            let (part, rest) = line.split_at(line.floor_char_boundary(LONGEST));
+            message.extend([NAME, part, "\n"]);
+            line = rest;
+            if line.is_empty() {
+                break;
+            }
+        }
+    }
+    message
 }
 
 fn print_error(text: &str) {

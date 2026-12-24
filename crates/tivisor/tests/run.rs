@@ -209,6 +209,20 @@ machine_code!(
     "jmp 2b",
 );
 
+// Prints four pages and turns the power off.
+machine_code!(
+    print_a_little_and_power_off,
+    "mov edx, 0x3f8",
+    "mov esi, 0x200000",
+    "mov ecx, 0x4000",
+    "rep outsb",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
 // Prints more than all buffers can hold, and continues at an address without RAM.
 machine_code!(
     print_and_fail,
@@ -1124,27 +1138,56 @@ fn messages_begin_a_line_if_both_outputs_are_the_same() {
 /// does not want to wait for the output.
 #[test]
 fn a_signal_after_the_end_of_the_vm_keeps_the_exit_code() {
-    const VCPUS: u32 = 64;
+    const VCPUS: u32 = 16;
     let files = Directory::new();
-    let kernel = files.file("kernel", &bzimage(print_and_power_off()));
+    let kernel = files.file("kernel", &bzimage(print_a_little_and_power_off()));
     // The process waits this long for the output if there is no signal.
     const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
-    // Returns whether the process did not wait for the output. A slow host can hide that.
-    let ends_at_once = |left| {
-        let (mut process, errors, _output) = start_unread(&kernel, VCPUS);
+    // Returns whether the process did not wait for the output. `None` if the signal was too late
+    // to find out.
+    let ends_at_once = |left, delay| {
+        let (output, writer) = io::pipe().unwrap();
+        // Room for one page, so not for everything. SAFETY: the call has no memory operand.
+        let room = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        assert_eq!(room, 4096);
+        let mut process = Process::start(run(&kernel, VCPUS).stdout(writer));
+        let errors = read(process.0.stderr.take().unwrap());
+        // The VM ends after the last look at which the pipe was empty.
+        let begin = Instant::now();
+        let (mut start, mut next) = (begin, begin);
+        while queued(&output) == 0 {
+            assert!(begin.elapsed() < TIMEOUT, "the guest does not print");
+            thread::sleep(Duration::from_micros(100));
+            (start, next) = (next, Instant::now());
+        }
         wait_for_vcpus(&process, left);
-        let start = Instant::now();
+        thread::sleep(delay);
         process.signal(libc::SIGTERM);
+        let in_time = start.elapsed() < OUTPUT_TIMEOUT / 2;
         assert_eq!(process.wait().code(), Some(0));
         let time = start.elapsed();
         let errors = messages(&join(errors));
         assert!(!errors.contains("SIGTERM"), "{errors}");
         // The process says this after it has waited.
-        !errors.contains("were lost") || time < OUTPUT_TIMEOUT
+        in_time.then_some(!errors.contains("were lost") || time < OUTPUT_TIMEOUT)
     };
-    for left in [VCPUS as usize - 1, VCPUS as usize / 2, 0] {
-        let count = (0..5).filter(|_| ends_at_once(left)).count();
-        assert!(count > 0, "the process waits for the output, {left}");
+    // With the delay, the process most likely waits for the output already.
+    let (none, delay) = (Duration::ZERO, Duration::from_millis(300));
+    for (left, delay) in [
+        (VCPUS as usize - 1, none),
+        (VCPUS as usize / 2, none),
+        (0, none),
+        (0, delay),
+    ] {
+        let results = (0..30).filter_map(|_| ends_at_once(left, delay)).take(5);
+        let results: Vec<_> = results.collect();
+        assert_eq!(results.len(), 5, "this test was too slow too often");
+        // A slow host can also make the process slow.
+        let count = results.iter().filter(|r| **r).count();
+        assert!(
+            count >= 3,
+            "the process waits for the output, {left} {delay:?}: {results:?}"
+        );
     }
 }
 

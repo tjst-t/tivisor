@@ -381,6 +381,8 @@ fn requests_of_the_guest_do_not_extend_the_time_limit() {
         assert!(vm.handle.end());
         vm.ask(change);
         vm.assert_not_ended(LIMIT);
+        let is_off = change == ConfigChange::PowerOff;
+        assert_eq!(vm.handle.has_powered_off(), is_off);
     }
 }
 
@@ -439,6 +441,7 @@ fn the_result_is_known_before_the_threads_have_ended() {
         let result = result.map_err(|e| e.to_string());
         assert_eq!(early, result);
         assert_eq!(vm.handle.result(), Some(result.clone()));
+        assert_eq!(vm.handle.has_powered_off(), !is_panic);
         if is_panic {
             let error = result.unwrap_err();
             assert!(error.contains("panicked"), "{error}");
