@@ -1026,7 +1026,9 @@ fn a_signal_waits_until_the_reason_of_a_failure_is_written() {
         let (mut reader, writer, filled) = full_pipe();
         let mut process = Process::start(run(&kernel, 1).stderr(writer));
         let output = process.0.stdout.take().unwrap();
-        wait_until("the guest prints", || queued(&output) >= 60_000);
+        // The thread of the vCPU exists then. The host can make pipes small, so this does not
+        // look for a certain size.
+        wait_until("the guest prints", || queued(&output) > 0);
         wait_for_vcpus(&process, 0);
         let sent = Instant::now();
         process.signal(libc::SIGINT);
