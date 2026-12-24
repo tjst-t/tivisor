@@ -24,6 +24,9 @@ const PHYSICAL_ADDRESS_LIMIT: u64 = 1 << 52;
 pub(crate) const IDENTITY_MAP: AddressRange = AddressRange::constant(0xfef0_0000, PAGE_SIZE);
 pub(crate) const TSS: AddressRange = AddressRange::constant(0xfef0_1000, 3 * PAGE_SIZE);
 
+/// IOAPIC registers.
+pub(crate) const IOAPIC: AddressRange = AddressRange::constant(0xfec0_0000, PAGE_SIZE);
+
 /// LAPIC registers and the addresses of MSIs.
 pub(crate) const LAPIC: AddressRange = AddressRange::constant(0xfee0_0000, MIB);
 
@@ -187,7 +190,7 @@ impl AddressMap {
                 RegionKind::PciWindow,
             ),
             (PCI_CONFIG_START, 256 * MIB, RegionKind::PciConfig),
-            (0xfec0_0000, PAGE_SIZE, RegionKind::IoApic),
+            (IOAPIC.start(), IOAPIC.len(), RegionKind::IoApic),
             (0xfed4_0000, 6 * PAGE_SIZE, RegionKind::Tpm),
             (HIGH_RAM_START, below_hole, RegionKind::Ram),
             (TIB, above_hole, RegionKind::Ram),

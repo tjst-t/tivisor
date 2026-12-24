@@ -1,16 +1,18 @@
 //! A 16550A UART that only sends.
 //!
 //! The register behaviour follows the data sheet of the 16550A. There is no receive
-//! path and no interrupt line yet, so drivers have to poll. The interrupt
-//! identification register is still correct, because pollers read it as well.
+//! path, so the empty transmitter is the only cause of interrupts.
 
 use std::io::Write;
 use std::sync::{Mutex, PoisonError};
 
 use crate::bus::{ConfigChange, Device};
+use crate::interrupts::IrqLine;
 
 /// First I/O port of the first serial port of a PC.
 pub const COM1: u16 = 0x3f8;
+/// Interrupt input of the first serial port of a PC.
+pub const COM1_IRQ: u8 = 4;
 /// Number of I/O ports of a UART.
 pub const PORTS: u32 = 8;
 
@@ -20,6 +22,8 @@ const IIR_TRANSMITTER_EMPTY: u8 = 0x02;
 const IIR_FIFO_ENABLED: u8 = 0xc0;
 const FCR_ENABLE: u8 = 1 << 0;
 const LCR_DIVISOR_ACCESS: u8 = 1 << 7;
+/// PCs connect the interrupt only while this output is active.
+const MCR_OUT2: u8 = 1 << 3;
 const MCR_LOOPBACK: u8 = 1 << 4;
 /// The transmitter is always empty, because bytes are passed on immediately.
 const LSR_TRANSMITTER_EMPTY: u8 = 0x60;
@@ -28,6 +32,7 @@ const MSR_CONNECTED: u8 = 0xb0;
 
 struct Registers<W> {
     output: W,
+    irq: Option<IrqLine>,
     divisor: [u8; 2],
     interrupt_enable: u8,
     fifo_enabled: bool,
@@ -46,10 +51,11 @@ struct Registers<W> {
 pub struct Serial<W>(Mutex<Registers<W>>);
 
 impl<W: Write + Send> Serial<W> {
-    /// Creates a UART in its reset state.
-    pub fn new(output: W) -> Self {
+    /// Creates a UART in its reset state. Without `irq`, drivers have to poll.
+    pub fn new(output: W, irq: Option<IrqLine>) -> Self {
         Self(Mutex::new(Registers {
             output,
+            irq,
             divisor: [0; 2],
             interrupt_enable: 0,
             fifo_enabled: false,
@@ -88,6 +94,10 @@ impl<W: Write> Registers<W> {
                 if self.modem_control & MCR_LOOPBACK == 0 {
                     let _ = self.output.write_all(&[value]);
                 }
+                // The byte ends the current interrupt, and is sent at once. A driver
+                // that does not read the IIR needs the new edge.
+                self.transmitter_event = false;
+                self.update_irq();
                 self.transmitter_event = true;
             }
             1 => {
@@ -106,10 +116,21 @@ impl<W: Write> Registers<W> {
         }
     }
 
+    fn interrupt_pending(&self) -> bool {
+        self.transmitter_event && self.interrupt_enable & IER_TRANSMITTER_EMPTY != 0
+    }
+
+    fn update_irq(&mut self) {
+        let connected = self.modem_control & (MCR_OUT2 | MCR_LOOPBACK) == MCR_OUT2;
+        let active = connected && self.interrupt_pending();
+        if let Some(irq) = &mut self.irq {
+            irq.set(active);
+        }
+    }
+
     /// Reading this register acknowledges the event that it reports.
     fn identify_interrupt(&mut self) -> u8 {
-        let enabled = self.interrupt_enable & IER_TRANSMITTER_EMPTY != 0;
-        let cause = if enabled && self.transmitter_event {
+        let cause = if self.interrupt_pending() {
             self.transmitter_event = false;
             IIR_TRANSMITTER_EMPTY
         } else {
@@ -140,6 +161,7 @@ impl<W: Write + Send> Device for Serial<W> {
         for (register, byte) in (offset..).zip(data) {
             *byte = registers.read(register);
         }
+        registers.update_irq();
         None
     }
 
@@ -147,6 +169,7 @@ impl<W: Write + Send> Device for Serial<W> {
         let mut registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         for (register, &byte) in (offset..).zip(data) {
             registers.write(register, byte);
+            registers.update_irq();
         }
         None
     }
@@ -175,7 +198,7 @@ mod tests {
 
     fn serial() -> (Serial<Sink>, mpsc::Receiver<u8>) {
         let (sender, output) = mpsc::channel();
-        (Serial::new(Sink(sender)), output)
+        (Serial::new(Sink(sender), None), output)
     }
 
     fn read(serial: &Serial<Sink>, register: u64) -> u8 {

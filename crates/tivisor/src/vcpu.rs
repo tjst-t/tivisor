@@ -8,6 +8,7 @@ use kvm_ioctls::{VcpuExit, VcpuFd};
 
 use crate::bus::{Bus, ConfigChange};
 use crate::control::{ControlHandle, Outcome};
+use crate::interrupts::Interrupts;
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
 
 const MSR_IA32_MISC_ENABLE: u32 = 0x1a0;
@@ -231,11 +232,17 @@ pub struct Vcpu {
     // Dropped before `_vm`, so guest RAM outlives the vCPU.
     fd: VcpuFd,
     _vm: VmKeepAlive,
+    interrupts: Interrupts,
 }
 
 impl Vcpu {
-    pub(crate) fn new(id: u32, fd: VcpuFd, vm: VmKeepAlive) -> Self {
-        Self { id, fd, _vm: vm }
+    pub(crate) fn new(id: u32, fd: VcpuFd, vm: VmKeepAlive, interrupts: Interrupts) -> Self {
+        Self {
+            id,
+            fd,
+            _vm: vm,
+            interrupts,
+        }
     }
 
     /// The ID, which is also the APIC ID.
@@ -413,6 +420,10 @@ impl Vcpu {
                 if ends(bus.mmio_write(address, data)) {
                     return Step::Terminated;
                 }
+                Step::Continue
+            }
+            VcpuExit::IoapicEoi(vector) => {
+                self.interrupts.end_of_interrupt(vector);
                 Step::Continue
             }
             VcpuExit::Shutdown => Step::Abnormal(ExitReason::TripleFault),

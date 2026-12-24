@@ -166,6 +166,9 @@ impl std::error::Error for BootError {
 
 /// Loads the kernel into the RAM of `vm` and prepares `vcpu`, the first one, to
 /// start it.
+///
+/// The tables for the kernel describe the interrupt controllers, so the caller also has
+/// to call [`Interrupts::attach`](crate::interrupts::Interrupts::attach).
 pub fn boot(vm: &Vm, vcpu: &mut Vcpu, source: &LinuxBoot) -> Result<(), BootError> {
     let plan = Plan::new(vm.address_map(), source)?;
 

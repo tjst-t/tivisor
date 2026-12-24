@@ -13,12 +13,10 @@ use kvm_ioctls::{Cap, VmFd};
 use crate::address_map::{AddressMap, IDENTITY_MAP, TSS};
 use crate::cpuid;
 use crate::host::Host;
+use crate::interrupts::{Interrupts, RESERVED_GSIS};
 use crate::memory::GuestMemory;
 use crate::range_map::AddressRange;
 use crate::vcpu::Vcpu;
-
-/// Number of IOAPIC pins, whose GSIs KVM reserves (S-I2, S-I3).
-const IOAPIC_PINS: u64 = 24;
 
 /// Why an operation on a VM failed.
 #[derive(Debug)]
@@ -32,6 +30,8 @@ pub enum VmError {
     },
     /// Memory for guest RAM could not be allocated.
     AllocateRam(std::io::Error),
+    /// The thread for delayed interrupts could not be started.
+    StartThread(std::io::Error),
     /// The host CPU cannot give the guest RAM at such high addresses.
     RamTooHigh {
         /// The range that does not fit.
@@ -53,6 +53,7 @@ impl fmt::Display for VmError {
         match self {
             Self::Kvm { operation, source } => write!(f, "cannot {operation}: {source}"),
             Self::AllocateRam(e) => write!(f, "cannot allocate guest RAM: {e}"),
+            Self::StartThread(e) => write!(f, "cannot start a thread: {e}"),
             Self::RamTooHigh { range, bits } => write!(
                 f,
                 "RAM at {range} needs more than the {bits} physical address bits of this host"
@@ -68,7 +69,7 @@ impl std::error::Error for VmError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Kvm { source, .. } => Some(source),
-            Self::AllocateRam(e) => Some(e),
+            Self::AllocateRam(e) | Self::StartThread(e) => Some(e),
             Self::RamTooHigh { .. } | Self::NotRam { .. } => None,
         }
     }
@@ -94,7 +95,8 @@ struct VmResources {
 /// because [`VmBuilder::build`] consumes the builder.
 #[derive(Debug)]
 pub struct VmBuilder {
-    resources: VmResources,
+    resources: Arc<VmResources>,
+    interrupts: Interrupts,
     supported_cpuid: CpuId,
     tsc_deadline: bool,
     map: AddressMap,
@@ -125,7 +127,7 @@ impl VmBuilder {
         fd.set_tss_address(TSS.start() as usize)
             .map_err(kvm_error("set the TSS address"))?;
         // LAPICs in KVM, the IOAPIC in the VMM (D-1).
-        enable(&fd, KVM_CAP_SPLIT_IRQCHIP, IOAPIC_PINS)
+        enable(&fd, KVM_CAP_SPLIT_IRQCHIP, RESERVED_GSIS)
             .map_err(kvm_error("enable the split irqchip"))?;
         let x2apic = KVM_X2APIC_API_USE_32BIT_IDS | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK;
         enable(&fd, KVM_CAP_X2APIC_API, x2apic.into())
@@ -143,8 +145,12 @@ impl VmBuilder {
             // `VmResources` closes every descriptor of the VM first.
             unsafe { fd.set_user_memory_region(slot) }.map_err(kvm_error("register guest RAM"))?;
         }
+        let resources = Arc::new(VmResources { fd, ram });
+        let interrupts =
+            Interrupts::new(VmKeepAlive(Arc::clone(&resources))).map_err(VmError::StartThread)?;
         Ok(Self {
-            resources: VmResources { fd, ram },
+            resources,
+            interrupts,
             supported_cpuid,
             tsc_deadline: kvm.check_extension(Cap::TscDeadlineTimer),
             map: map.clone(),
@@ -154,7 +160,8 @@ impl VmBuilder {
     /// Ends the VM-wide setup. vCPUs can be created from now on.
     pub fn build(self) -> Vm {
         Vm {
-            resources: Arc::new(self.resources),
+            resources: self.resources,
+            interrupts: self.interrupts,
             supported_cpuid: self.supported_cpuid,
             tsc_deadline: self.tsc_deadline,
             map: self.map,
@@ -173,12 +180,19 @@ fn enable(fd: &VmFd, cap: u32, argument: u64) -> Result<(), kvm_ioctls::Error> {
 
 /// Keeps the VM and its RAM alive.
 #[derive(Debug, Clone)]
-pub(crate) struct VmKeepAlive(#[expect(dead_code, reason = "held for its drop")] Arc<VmResources>);
+pub(crate) struct VmKeepAlive(Arc<VmResources>);
+
+impl VmKeepAlive {
+    pub(crate) fn fd(&self) -> &VmFd {
+        &self.0.fd
+    }
+}
 
 /// A VM whose VM-wide setup is complete.
 #[derive(Debug)]
 pub struct Vm {
     resources: Arc<VmResources>,
+    interrupts: Interrupts,
     supported_cpuid: CpuId,
     tsc_deadline: bool,
     map: AddressMap,
@@ -188,6 +202,11 @@ impl Vm {
     /// The layout that the VM was created with.
     pub fn address_map(&self) -> &AddressMap {
         &self.map
+    }
+
+    /// The interrupt controllers.
+    pub fn interrupts(&self) -> &Interrupts {
+        &self.interrupts
     }
 
     /// Creates a vCPU whose APIC ID is `id`, with its final CPUID (S-V1).
@@ -201,7 +220,8 @@ impl Vm {
             .ok_or(kvm_ioctls::Error::new(libc::E2BIG))
             .map_err(kvm_error("build the CPUID"))?;
         fd.set_cpuid2(&cpuid).map_err(kvm_error("set the CPUID"))?;
-        Ok(Vcpu::new(id, fd, VmKeepAlive(Arc::clone(&self.resources))))
+        let vm = VmKeepAlive(Arc::clone(&self.resources));
+        Ok(Vcpu::new(id, fd, vm, self.interrupts.clone()))
     }
 
     /// Copies `data` to guest RAM. All of it must be inside one range of RAM.

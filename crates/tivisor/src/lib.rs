@@ -15,6 +15,8 @@ pub mod bus;
 pub mod control;
 mod cpuid;
 pub mod host;
+pub mod interrupts;
+mod ioapic;
 pub mod linux;
 mod memory;
 pub mod range_map;

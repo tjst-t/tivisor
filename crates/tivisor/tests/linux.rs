@@ -42,29 +42,51 @@ fn kernel() -> Vec<u8> {
 // number, and the kernel panic that follows shows that number.
 machine_code!(
     init,
-    // Interrupts of the serial port do not arrive without an IOAPIC, so switch the
-    // driver to polling: read `serial_struct`, set `irq` to 0 and write it back.
-    "sub rsp, 256",
-    "mov esi, 0x541e", // TIOCGSERIAL
-    "call 3f",
-    "mov dword ptr [rsp + 12], 0",
-    "mov esi, 0x541f", // TIOCSSERIAL
-    "call 3f",
-    // The terminal keeps its error state until it is closed and opened again.
-    "mov ebx, 2",
-    "10: mov eax, 3", // close
-    "mov edi, ebx",
-    "call 4f",
-    "dec ebx",
-    "jns 10b",
-    "mov eax, 2", // open
-    "lea rdi, [rip + 11f]",
-    "mov esi, 2", // O_RDWR
-    "xor edx, edx",
-    "call 4f",
     "lea rsi, [rip + 5f]",
     "mov edx, 23",
     "call 2f",
+    // Write 100 lines and wait each time until the driver has sent everything.
+    "mov ebx, 100",
+    "10: lea rsi, [rip + 11f]",
+    "mov edx, 22",
+    "call 2f",
+    "mov eax, 16", // ioctl
+    "mov edi, 1",
+    "mov esi, 0x5409", // TCSBRK, with an argument that means tcdrain
+    "mov edx, 1",
+    "call 4f",
+    "dec ebx",
+    "jnz 10b",
+    // Print /proc/interrupts.
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 12f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 13f]",
+    "lea rsi, [rip + 12f]",
+    "mov rdx, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 14f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov ebx, eax",
+    "sub rsp, 4096",
+    "15: xor eax, eax", // read
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 4096",
+    "call 4f",
+    "mov edx, eax",
+    "mov rsi, rsp",
+    "test eax, eax",
+    "jz 16f",
+    "call 2f",
+    "jmp 15b",
+    "16:",
     // Sleep for 100 ms, which needs the timer interrupt.
     "mov eax, 35", // nanosleep
     "lea rdi, [rip + 7f]",
@@ -80,10 +102,6 @@ machine_code!(
     "2: mov eax, 1",
     "xor edi, edi",
     "jmp 4f",
-    // Calls ioctl `esi` of the console with the buffer of the caller.
-    "3: mov eax, 16",
-    "mov edi, 1",
-    "lea rdx, [rsp + 8]",
     // Makes a system call and ends the program if it fails.
     "4: syscall",
     "test rax, rax",
@@ -95,7 +113,10 @@ machine_code!(
     "syscall",
     "5: .ascii \"TiVisor: init started.\\n\"",
     "6: .ascii \"TiVisor: timer works.\\n\"",
-    "11: .asciz \"/dev/console\"",
+    "11: .ascii \"TiVisor: serial test.\\n\"",
+    "12: .asciz \"/proc\"",
+    "13: .asciz \"proc\"",
+    "14: .asciz \"/proc/interrupts\"",
     ".balign 8",
     "7: .quad 0, 100000000",
 );
@@ -177,7 +198,9 @@ fn boot_until(ram: u64, initramfs: &[u8], command_line: &str, end: &str) -> Stri
 
     let (sender, output) = mpsc::channel();
     let (bus, mut editor) = DeviceBus::new(map);
-    let device = Arc::new(Serial::new(Channel(sender)));
+    vm.interrupts().attach(&mut editor).unwrap();
+    let irq = vm.interrupts().line(serial::COM1_IRQ);
+    let device = Arc::new(Serial::new(Channel(sender), irq));
     editor
         .add_ports(serial::COM1, serial::PORTS, device)
         .unwrap();
@@ -228,6 +251,18 @@ fn linux_runs_a_program_from_the_initramfs() {
     let has = |line: &str| assert!(text.contains(line), "no {line:?} in:\n{text}");
 
     has("TiVisor: init started.\r\n");
+    // The driver waited for the end of 100 writes, and each needed an interrupt. If it
+    // had fallen back to polling, the count would be lower.
+    let counts = text.lines().find(|l| l.ends_with("ttyS0"));
+    let counts: Vec<_> = counts
+        .expect("ttyS0 has an interrupt")
+        .split_whitespace()
+        .collect();
+    let ["4:", count, "IO-APIC", "4-edge", "ttyS0"] = counts[..] else {
+        panic!("{counts:?}");
+    };
+    assert!(count.parse::<u32>().unwrap() >= 100, "{count}");
+    has("IOAPIC[0]: apic_id 0, version 17, address 0xfec00000, GSI 0-23");
     has(&format!("Kernel command line: {COMMAND_LINE}\r\n"));
     has("Hypervisor detected: KVM");
     has("kvm-clock: Using msrs 4b564d01 and 4b564d00");
@@ -268,6 +303,7 @@ fn linux_runs_a_program_from_the_initramfs() {
         "Marking clocksource",
         "APIC timer disabled",
         "MADT or MP tables are not detected",
+        "nobody cared",
     ] {
         assert!(!text.contains(problem), "{problem:?} in:\n{text}");
     }

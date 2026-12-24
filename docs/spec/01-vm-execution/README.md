@@ -4,7 +4,7 @@ QEMU v11.2.0、Cloud Hypervisor v55.0、Firecracker v1.19.0 を解析し、新�
 
 | 文書 | 内容 | 状態 |
 |---|---|---|
-| [01-behavior.md](01-behavior.md) | 満たすべき動作 | 読解による。実機では未確認 |
+| [01-behavior.md](01-behavior.md) | 満たすべき動作 | 読解による。実機での確認は一部だけ |
 | [02-classification.md](02-classification.md) | 機能ごとの分類（A 本質、B 外部との約束、C 運用要件、D 実装の都合）と採否 | 採否は提案 |
 | [03-design.md](03-design.md) | 前提になる決定、設計の選択肢、推奨案、試作の項目 | 提案 |
 

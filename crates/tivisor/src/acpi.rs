@@ -5,7 +5,8 @@
 //! LAPIC timer of a machine that describes no LAPIC. The layouts come from the ACPI
 //! specification, chapter 5.2.
 
-use crate::address_map::LAPIC;
+use crate::address_map::{IOAPIC, LAPIC};
+use crate::ioapic;
 
 /// Where the tables are. Guests search this range for the RSDP, on 16-byte
 /// boundaries.
@@ -91,6 +92,12 @@ fn madt(apic_ids: &[u32]) -> Vec<u8> {
             }
         }
     }
+    // The only IOAPIC. Its first input has GSI 0. ISA interrupt n is input n and has
+    // the default polarity and trigger, so no input needs an override. There is no PIT,
+    // which would be at input 2 instead of 0.
+    content.extend([1, 12, ioapic::RESET_ID, 0]);
+    content.extend((IOAPIC.start() as u32).to_le_bytes());
+    content.extend(0u32.to_le_bytes());
     // LINT1 is the NMI input of every LAPIC, with the default polarity and trigger.
     content.extend([4, 6, 0xff, 0, 0, 1]);
     table(b"APIC", 5, &content)
@@ -126,7 +133,9 @@ mod tests {
         let madt = table_at(&tables, &xsdt[36..]);
         assert_eq!(madt[..4], *b"APIC");
         assert_eq!(madt[36..44], [0, 0, 0xe0, 0xfe, 0, 0, 0, 0]);
-        assert_eq!(madt[44..], [0, 8, 0, 0, 1, 0, 0, 0, 4, 6, 0xff, 0, 0, 1]);
+        assert_eq!(madt[44..52], [0, 8, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(madt[52..64], [1, 12, 0, 0, 0, 0, 0xc0, 0xfe, 0, 0, 0, 0]);
+        assert_eq!(madt[64..], [4, 6, 0xff, 0, 0, 1]);
     }
 
     #[test]

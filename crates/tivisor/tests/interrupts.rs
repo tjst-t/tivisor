@@ -1,0 +1,573 @@
+//! Delivers interrupts to small guests on the real KVM (S-I2, S-I3).
+//!
+//! These tests fail, rather than being skipped, when `/dev/kvm` is unavailable.
+
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use tivisor::address_map::{AddressMap, Region, RegionKind};
+use tivisor::bus::{Bus, ConfigChange, Device, DeviceBus};
+use tivisor::control::Control;
+use tivisor::host::Host;
+use tivisor::interrupts::IrqLine;
+use tivisor::range_map::AddressRange;
+use tivisor::serial::{self, Serial};
+use tivisor::vcpu::Stop;
+use tivisor::vm::{Vm, VmBuilder};
+
+#[macro_use]
+mod common;
+use common::Kicker;
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to watch for something that must not happen.
+const WATCH: Duration = Duration::from_millis(50);
+
+const RAM_SIZE: u64 = 0x1_0000;
+const CODE: u64 = 0x1000;
+const COUNTER: u64 = 0x2000;
+const HANDLER: u64 = 0x3000;
+const STUBS: u64 = 0x4000;
+const IOAPIC: u64 = 0xfec0_0000;
+
+const PIN: u8 = 5;
+const VECTOR: u8 = 0x40;
+const LEVEL: u64 = 1 << 15;
+const MASKED: u64 = 1 << 16;
+const REMOTE_IRR: u64 = 1 << 14;
+
+// All guests run in real mode, with ES at the registers of the IOAPIC and the LAPIC in
+// x2APIC mode.
+
+machine_code!(
+    enable_lapic,
+    ".code16",
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400", // x2APIC mode
+    "wrmsr",
+    "mov ecx, 0x80f",
+    "xor edx, edx",
+    "mov eax, 0x1ff", // enabled, spurious vector 0xff
+    "wrmsr",
+    "sti",
+);
+
+// Edges are lost before the LAPIC is enabled, so some tests have to wait for this.
+machine_code!(set_flag, ".code16", "mov byte ptr [0x2000], 1");
+
+machine_code!(wait, ".code16", "2: hlt", "jmp 2b");
+
+// The stub of each vector pushes EAX and puts the vector into AL.
+machine_code!(
+    handler,
+    ".code16",
+    "out 0xf0, al",
+    "push ecx",
+    "push edx",
+    "mov ecx, 0x80b", // EOI
+    "xor eax, eax",
+    "xor edx, edx",
+    "wrmsr",
+    "pop edx",
+    "pop ecx",
+    "pop eax",
+    ".byte 0xcf", // iret with 16-bit operands
+);
+
+/// Calls a function for each byte that the guest writes to the port.
+struct Port<F>(Mutex<F>);
+
+impl<F: FnMut(u8) + Send> Device for Port<F> {
+    fn read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn write(&self, _: u64, data: &[u8]) -> Option<ConfigChange> {
+        self.0.lock().unwrap()(data[0]);
+        None
+    }
+}
+
+/// Accesses the IOAPIC from the test.
+struct Registers(DeviceBus);
+
+impl Registers {
+    fn new(vm: &Vm) -> Self {
+        let (bus, mut editor) = DeviceBus::new(vm.address_map().clone());
+        vm.interrupts().attach(&mut editor).unwrap();
+        Self(bus)
+    }
+
+    fn write(&self, address: u64, data: &[u8]) {
+        assert_eq!(self.0.mmio_write(IOAPIC + address, data), None);
+    }
+
+    fn set_entry(&self, pin: u8, entry: u64) {
+        self.write(0, &[0x11 + 2 * pin]);
+        self.write(0x10, &((entry >> 32) as u32).to_le_bytes());
+        self.write(0, &[0x10 + 2 * pin]);
+        self.write(0x10, &(entry as u32).to_le_bytes());
+    }
+
+    fn remote_irr(&self, pin: u8) -> bool {
+        self.write(0, &[0x10 + 2 * pin]);
+        let mut data = [0; 4];
+        assert_eq!(self.0.mmio_read(IOAPIC + 0x10, &mut data), None);
+        u64::from(u32::from_le_bytes(data)) & REMOTE_IRR != 0
+    }
+}
+
+fn vm() -> Vm {
+    let host = Host::open().expect("these tests need a host that passes `tivisor check`");
+    let region = |start, len, kind| Region {
+        range: AddressRange::new(start, len).unwrap(),
+        kind,
+    };
+    let map = AddressMap::new([
+        region(0, RAM_SIZE, RegionKind::Ram),
+        region(IOAPIC, 0x1000, RegionKind::IoApic),
+    ]);
+    VmBuilder::new(&host, &map.unwrap()).unwrap().build()
+}
+
+/// Runs a guest that consists of `code`, while `test` runs on another thread.
+///
+/// `on_interrupt` is called at the beginning of each interrupt handler, before the
+/// EOI. The guest runs until `test` returns.
+fn run(
+    vm: &Vm,
+    code: &[&[u8]],
+    on_interrupt: impl FnMut(u8) + Send + 'static,
+    test: impl FnOnce() + Send,
+) {
+    vm.write_ram(CODE, &code.concat()).unwrap();
+    vm.write_ram(HANDLER, handler()).unwrap();
+    for vector in 0..=255u8 {
+        let stub = STUBS + u64::from(vector) * 8;
+        let to_handler = (HANDLER.wrapping_sub(stub + 7) as u16).to_le_bytes();
+        // push eax; mov al, vector; jmp handler
+        let code = [0x66, 0x50, 0xb0, vector, 0xe9, to_handler[0], to_handler[1]];
+        vm.write_ram(stub, &code).unwrap();
+        // Segment 0 in the upper half.
+        vm.write_ram(u64::from(vector) * 4, &(stub as u32).to_le_bytes())
+            .unwrap();
+    }
+
+    let mut vcpu = vm.create_vcpu(0).unwrap();
+    let mut r = vcpu.registers().unwrap();
+    r.special.cs.selector = 0;
+    r.special.cs.base = 0;
+    r.special.es.base = IOAPIC;
+    r.general.rip = CODE;
+    r.general.rflags = 2;
+    r.general.rsp = 0x8000;
+    vcpu.set_registers(&r).unwrap();
+
+    let (bus, mut editor) = DeviceBus::new(vm.address_map().clone());
+    vm.interrupts().attach(&mut editor).unwrap();
+    let interrupt = Port(Mutex::new(on_interrupt));
+    editor.add_ports(0xf0, 1, Arc::new(interrupt)).unwrap();
+    // No device asks for a change, so the control thread does not have to run.
+    let control = Control::new(editor).0;
+
+    let kicker = &Kicker::for_this_thread();
+    let (stop, returned) = (&AtomicBool::new(false), &AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let test = s.spawn(move || {
+            // Stop the guest in any case. Otherwise a failure would block the test.
+            let result = catch_unwind(AssertUnwindSafe(test));
+            kicker.stop(stop, returned);
+            result
+        });
+        let result = vcpu.run(&bus, &control, stop);
+        returned.store(true, Ordering::SeqCst);
+        let test = test.join().unwrap();
+        let stop = result.unwrap_or_else(|e| panic!("{e}"));
+        if let Err(panic) = test {
+            resume_unwind(panic);
+        }
+        assert_eq!(stop, Stop::Requested);
+    });
+}
+
+/// A line whose device is satisfied after a number of interrupts.
+#[derive(Clone)]
+struct Source(Arc<Mutex<(IrqLine, u32)>>);
+
+impl Source {
+    fn new(vm: &Vm, pin: u8) -> Self {
+        let line = vm.interrupts().line(pin).unwrap();
+        Self(Arc::new(Mutex::new((line, 0))))
+    }
+
+    fn request(&self, interrupts: u32) {
+        let mut source = self.0.lock().unwrap();
+        source.1 = interrupts;
+        source.0.set(true);
+    }
+
+    fn acknowledge(&self) {
+        let (line, left) = &mut *self.0.lock().unwrap();
+        *left = left.saturating_sub(1);
+        if *left == 0 {
+            line.set(false);
+        }
+    }
+}
+
+/// Reports each vector through a channel and acknowledges it at `source`.
+fn reporting(source: &Source) -> (impl FnMut(u8) + Send + 'static, mpsc::Receiver<u8>) {
+    let (sender, vectors) = mpsc::channel();
+    let source = source.clone();
+    let on_interrupt = move |vector| {
+        source.acknowledge();
+        // The test may have ended already.
+        let _ = sender.send(vector);
+    };
+    (on_interrupt, vectors)
+}
+
+fn wait_for_flag(vm: &Vm) {
+    wait_until("the guest sets its flag", || {
+        let mut flag = [0];
+        vm.read_ram(COUNTER, &mut flag).unwrap();
+        flag == [1]
+    });
+}
+
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < TIMEOUT, "{what}");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn every_edge_is_delivered_once() {
+    let vm = &vm();
+    let source = Source::new(vm, PIN);
+    let registers = Registers::new(vm);
+    registers.set_entry(PIN, VECTOR.into());
+    let (on_interrupt, vectors) = reporting(&source);
+    run(
+        vm,
+        &[enable_lapic(), set_flag(), wait()],
+        on_interrupt,
+        move || {
+            wait_for_flag(vm);
+            for _ in 0..10_000 {
+                source.request(1);
+                assert_eq!(vectors.recv_timeout(TIMEOUT), Ok(VECTOR));
+            }
+            // The line stays active, but there is no further edge.
+            source.request(2);
+            assert_eq!(vectors.recv_timeout(TIMEOUT), Ok(VECTOR));
+            assert!(vectors.recv_timeout(WATCH).is_err());
+            assert!(!registers.remote_irr(PIN));
+        },
+    );
+}
+
+#[test]
+fn serial_port_interrupts_when_the_transmitter_is_empty() {
+    let vm = &vm();
+    let registers = Registers::new(vm);
+    registers.set_entry(serial::COM1_IRQ, VECTOR.into());
+    let (sender, vectors) = mpsc::channel();
+    let on_interrupt = move |vector| {
+        let _ = sender.send(vector);
+    };
+    let serial = &Serial::new(std::io::sink(), vm.interrupts().line(serial::COM1_IRQ));
+    let write = |register, value| assert_eq!(serial.write(register, &[value]), None);
+    let code = [enable_lapic(), set_flag(), wait()];
+    run(vm, &code, on_interrupt, move || {
+        let interrupts = |expected| {
+            if expected {
+                assert_eq!(vectors.recv_timeout(TIMEOUT), Ok(VECTOR));
+            }
+            vectors.recv_timeout(WATCH).is_err()
+        };
+        wait_for_flag(vm);
+        write(1, 0x02);
+        assert!(interrupts(false), "OUT2 is inactive");
+        write(4, 0x08);
+        assert!(interrupts(true), "the event is still there");
+        // A driver may send the next byte without reading the IIR.
+        for _ in 0..3 {
+            write(0, b'a');
+            assert!(interrupts(true));
+        }
+        // Reading the IIR ends the event.
+        let mut iir = [0];
+        assert_eq!(serial.read(2, &mut iir), None);
+        assert_eq!(iir, [0x02]);
+        // Only a level-triggered entry shows whether the line itself is inactive.
+        registers.set_entry(serial::COM1_IRQ, LEVEL | u64::from(VECTOR));
+        assert!(interrupts(false), "the read makes the line inactive");
+        registers.set_entry(serial::COM1_IRQ, VECTOR.into());
+        write(4, 0);
+        write(4, 0x08);
+        assert!(interrupts(false));
+        write(4, 0x18);
+        write(0, b'a');
+        assert!(interrupts(false), "loopback disconnects OUT2");
+        write(4, 0x08);
+        assert!(interrupts(true));
+        write(1, 0);
+        write(0, b'a');
+        assert!(interrupts(false), "not enabled");
+    });
+}
+
+/// Without a report of each EOI from KVM, only the first interrupt would arrive (D-2).
+#[test]
+fn level_is_delivered_again_after_each_eoi() {
+    const COUNT: u32 = 5_000;
+    let vm = &vm();
+    let source = Source::new(vm, PIN);
+    let registers = Registers::new(vm);
+    registers.set_entry(PIN, LEVEL | u64::from(VECTOR));
+    let (on_interrupt, vectors) = reporting(&source);
+    run(vm, &[enable_lapic(), wait()], on_interrupt, move || {
+        for _ in 0..3 {
+            source.request(COUNT);
+            for i in 0..COUNT {
+                assert_eq!(vectors.recv_timeout(TIMEOUT), Ok(VECTOR), "{i}");
+            }
+            assert!(vectors.recv_timeout(WATCH).is_err(), "nothing is requested");
+            assert!(!registers.remote_irr(PIN));
+        }
+    });
+}
+
+machine_code!(
+    enable_lapic_later,
+    ".code16",
+    "2: cmp byte ptr [0x2000], 0",
+    "je 2b",
+);
+
+#[test]
+fn a_vcpu_that_becomes_ready_later_gets_the_level_interrupt() {
+    let vm = &vm();
+    let source = Source::new(vm, PIN);
+    let registers = Registers::new(vm);
+    registers.set_entry(PIN, LEVEL | u64::from(VECTOR));
+    let (on_interrupt, vectors) = reporting(&source);
+    let code = [enable_lapic_later(), enable_lapic(), wait()];
+    run(vm, &code, on_interrupt, move || {
+        source.request(2);
+        assert!(vectors.recv_timeout(WATCH).is_err());
+        assert!(!registers.remote_irr(PIN), "no vCPU has accepted it");
+        // Nothing accesses the IOAPIC from now on.
+        vm.write_ram(COUNTER, &[1]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(vectors.recv_timeout(TIMEOUT), Ok(VECTOR));
+        }
+        assert!(vectors.recv_timeout(WATCH).is_err());
+    });
+}
+
+#[test]
+fn level_continues_after_the_vector_changed_before_the_eoi() {
+    const COUNT: u8 = 200;
+    let vm = &vm();
+    let source = Source::new(vm, PIN);
+    let registers = Registers::new(vm);
+    registers.set_entry(PIN, LEVEL | u64::from(VECTOR));
+    let (mut report, vectors) = reporting(&source);
+    let from_handler = Registers::new(vm);
+    // Each handler moves the interrupt to the next vector before its EOI.
+    let on_interrupt = move |vector: u8| {
+        from_handler.set_entry(PIN, LEVEL | u64::from(VECTOR + (vector - VECTOR + 1) % 100));
+        assert!(from_handler.remote_irr(PIN));
+        report(vector);
+    };
+    run(vm, &[enable_lapic(), wait()], on_interrupt, move || {
+        source.request(COUNT.into());
+        for i in 0..COUNT {
+            assert_eq!(vectors.recv_timeout(TIMEOUT), Ok(VECTOR + i % 100));
+        }
+        assert!(vectors.recv_timeout(WATCH).is_err());
+        assert!(!registers.remote_irr(PIN), "the last EOI arrived too");
+    });
+}
+
+// Masks and unmasks pin 5 all the time.
+machine_code!(
+    toggle_mask,
+    ".code16",
+    "mov byte ptr es:[0], 0x1a",
+    "2: mov dword ptr es:[0x10], 0x18040",
+    "mov dword ptr es:[0x10], 0x8040",
+    "inc dword ptr [0x2000]",
+    "jmp 2b",
+);
+
+#[test]
+fn mask_changes_lose_no_level_interrupt() {
+    const REQUESTS: u32 = 20_000;
+    const CHANGES: u32 = 40_000;
+    let vm = &vm();
+    let source = Source::new(vm, PIN);
+    let (on_interrupt, vectors) = reporting(&source);
+    run(
+        vm,
+        &[enable_lapic(), toggle_mask()],
+        on_interrupt,
+        move || {
+            let changes = || {
+                let mut data = [0; 4];
+                vm.read_ram(COUNTER, &mut data).unwrap();
+                u32::from_le_bytes(data)
+            };
+            let mut requests = 0;
+            while requests < REQUESTS || changes() < CHANGES {
+                source.request(1);
+                let vector = vectors.recv_timeout(TIMEOUT);
+                assert_eq!(vector, Ok(VECTOR), "after {requests} requests");
+                requests += 1;
+            }
+            println!("{requests} requests, {} mask changes", changes());
+        },
+    );
+}
+
+#[test]
+fn an_unhandled_level_interrupt_is_slowed_down() {
+    const COUNT: u32 = 35_000;
+    let vm = &vm();
+    let source = Source::new(vm, PIN);
+    Registers::new(vm).set_entry(PIN, LEVEL | u64::from(VECTOR));
+    let (mut report, vectors) = reporting(&source);
+    let pauses = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&pauses);
+    let mut last = Instant::now();
+    let on_interrupt = move |vector| {
+        if last.elapsed() >= Duration::from_millis(10) {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+        last = Instant::now();
+        report(vector);
+    };
+    run(vm, &[enable_lapic(), wait()], on_interrupt, move || {
+        source.request(COUNT);
+        for _ in 0..COUNT {
+            assert_eq!(vectors.recv_timeout(TIMEOUT), Ok(VECTOR));
+        }
+        assert!(vectors.recv_timeout(WATCH).is_err());
+    });
+    // The host may add pauses of its own.
+    let pauses = pauses.load(Ordering::Relaxed);
+    assert!(pauses >= 3, "{pauses}");
+}
+
+fn all_lines(vm: &Vm) -> Vec<IrqLine> {
+    assert!(vm.interrupts().line(24).is_none());
+    (0..24)
+        .map(|pin| vm.interrupts().line(pin).unwrap())
+        .collect()
+}
+
+/// A small pseudo-random generator, so that failures are repeatable.
+fn random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+// Writes random values to random registers of the IOAPIC, and reads some. Bits 8-10
+// stay 0, because the guest could otherwise reset itself with an INIT.
+machine_code!(
+    random_accesses,
+    ".code16",
+    "mov ebp, 100000",
+    "mov ebx, 1",
+    "2: imul ebx, ebx, 1103515245",
+    "add ebx, 12345",
+    "mov eax, ebx",
+    "shr eax, 16",
+    "and al, 0x3e",
+    "or al, 0x10",
+    "mov es:[0], al",
+    "imul ebx, ebx, 1103515245",
+    "add ebx, 12345",
+    "mov eax, ebx",
+    "ror eax, 16",
+    "and eax, 0xfffff8ff",
+    "mov es:[0x10], eax",
+    "imul ebx, ebx, 1103515245",
+    "add ebx, 12345",
+    "mov edi, ebx",
+    "shr edi, 16",
+    "mov ecx, edi",
+    "and di, 0xffc",
+    "test cx, 0x6000",
+    "jnz 3f",
+    "and di, 0x1c",
+    "3: test cx, 0x1000",
+    "jz 4f",
+    "mov es:[di], eax",
+    "mov es:[di + 1], al",
+    "mov es:[di + 2], ax",
+    "4: mov eax, es:[di]",
+    "mov al, es:[di + 3]",
+    "mov ax, es:[di + 1]",
+    "dec ebp",
+    "jnz 2b",
+    "mov byte ptr [0x2000], 1",
+);
+
+#[test]
+fn random_guest_accesses_do_not_stop_the_vmm() {
+    let vm = &vm();
+    let lines = Arc::new(Mutex::new(all_lines(vm)));
+    let from_handler = Arc::clone(&lines);
+    let count = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&count);
+    let on_interrupt = move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        // Otherwise the guest would only run its interrupt handler.
+        for line in from_handler.lock().unwrap().iter_mut() {
+            line.set(false);
+        }
+    };
+    let code = [enable_lapic(), random_accesses(), wait()];
+    run(vm, &code, on_interrupt, move || {
+        let mut state = 1;
+        wait_until("the guest is done", || {
+            let r = random(&mut state);
+            lines.lock().unwrap()[(r >> 8) as usize % 24].set(r & 1 != 0);
+            let mut done = [0];
+            vm.read_ram(COUNTER, &mut done).unwrap();
+            done == [1]
+        });
+    });
+    let count = count.load(Ordering::Relaxed);
+    println!("{count} interrupts");
+    assert!(count > 100, "{count}");
+}
+
+/// Every delivery mode and destination is accepted or refused by the real KVM.
+#[test]
+fn random_accesses_with_all_values_do_not_panic() {
+    let vm = &vm();
+    let _vcpu = vm.create_vcpu(0).unwrap();
+    let registers = Registers::new(vm);
+    let mut lines = all_lines(vm);
+    let mut state = 1;
+    for _ in 0..100_000 {
+        let r = random(&mut state);
+        let data = random(&mut state).to_le_bytes();
+        let offset = [0, 0, 0x10, 0x10, r >> 16 & 0xff0][(r >> 8) as usize % 5];
+        registers.write(offset, &data[..1 + (r >> 32) as usize % 8]);
+        lines[(r >> 40) as usize % 24].set(r & 1 != 0);
+    }
+    // A known entry still works.
+    registers.set_entry(PIN, LEVEL | MASKED);
+    assert!(!registers.remote_irr(PIN));
+}
