@@ -36,6 +36,8 @@ type Durable = bool;
 type Unmap = bool;
 
 struct Medium {
+    /// The kernel's number of the last thread that made a call.
+    thread: libc::pid_t,
     /// What a read returns.
     content: Vec<u8>,
     /// What is left after a power failure.
@@ -66,6 +68,7 @@ impl FakeHost {
         let content: Vec<_> = (0..SECTORS * 512).map(|i| (i / 512 + i) as u8).collect();
         Arc::new(Self {
             medium: Mutex::new(Medium {
+                thread: 0,
                 durable: content.clone(),
                 content,
                 calls: Vec::new(),
@@ -116,6 +119,8 @@ impl FakeHost {
             medium = self.changed.wait(medium).unwrap();
         }
         medium.blocked -= 1;
+        // SAFETY: the call has no memory operand.
+        medium.thread = unsafe { libc::gettid() };
         medium.calls.push(call);
         let writes = matches!(call, Call::Write(..) | Call::Zero(..));
         let error = if medium.full && writes {
@@ -1233,4 +1238,47 @@ fn flushed_data_survives_a_power_failure() {
             }
         }
     }
+}
+
+/// How many filters for system calls this thread has. The tests can already have some, for
+/// example from a container.
+fn filters(thread: libc::pid_t) -> u32 {
+    let status = std::fs::read_to_string(format!("/proc/self/task/{thread}/status")).unwrap();
+    let mut lines = status.lines();
+    let count = lines.find_map(|line| line.strip_prefix("Seccomp_filters:"));
+    count.unwrap().trim().parse().unwrap()
+}
+
+/// The threads that process requests of the guest (D-35).
+#[test]
+fn the_threads_are_restricted() {
+    struct Recorder(Arc<std::sync::atomic::AtomicI32>);
+    impl super::super::thread::Work for Recorder {
+        fn run(&self) -> bool {
+            // SAFETY: the call has no memory operand.
+            self.0.store(unsafe { libc::gettid() }, Ordering::SeqCst);
+            false
+        }
+    }
+    // SAFETY: the call has no memory operand.
+    let own = filters(unsafe { libc::gettid() });
+    let device_thread = DeviceThread::new().unwrap();
+    let number = Arc::default();
+    let recorder = Recorder(Arc::clone(&number));
+    let _device = device_thread
+        .add(|signal| {
+            signal.send();
+            Ok(recorder)
+        })
+        .unwrap();
+    wait_until("the device thread", || number.load(Ordering::SeqCst) != 0);
+    assert_eq!(filters(number.load(Ordering::SeqCst)), own + 1);
+
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let (machine, _) = machine(&[&disk]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    driver.send(0, FLUSH, 0, &[]);
+    assert_eq!(driver.result(), (OK, 1));
+    assert_eq!(filters(host.lock().thread), own + 1);
 }

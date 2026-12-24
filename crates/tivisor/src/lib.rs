@@ -36,6 +36,7 @@ pub mod pm_timer;
 pub mod power;
 pub mod range_map;
 pub mod rtc;
+mod seccomp;
 pub mod serial;
 pub mod stop;
 pub mod topology;

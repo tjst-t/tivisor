@@ -891,7 +891,10 @@ impl Blk {
             failures: OnceLock::new(),
         });
         let for_threads = Arc::clone(&io);
-        let pool = Pool::new(move |io, durable, buffer| for_threads.execute(io, durable, buffer))?;
+        let allowed = host::allowed(io.disk.0.file.as_fd());
+        let pool = Pool::new(allowed, move |io, durable, buffer| {
+            for_threads.execute(io, durable, buffer)
+        })?;
         Ok(Self {
             io,
             pool,

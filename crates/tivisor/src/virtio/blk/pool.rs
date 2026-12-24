@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::super::in_flight::IoInFlight;
+use crate::seccomp::{self, Allowed};
 use crate::virtqueue::Written;
 
 /// How many requests of a disk the kernel works on at the same time. More of them wait in the
@@ -90,7 +91,9 @@ type Execute = dyn Fn(&mut IoInFlight, bool, &mut Buffer) -> End + Send + Sync;
 pub(super) struct Pool(Arc<Shared>);
 
 impl Pool {
+    /// The threads can only make the system calls in `allowed`.
     pub(super) fn new(
+        allowed: Allowed,
         execute: impl Fn(&mut IoInFlight, bool, &mut Buffer) -> End + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let pool = Self(Arc::new(Shared {
@@ -106,9 +109,7 @@ impl Pool {
             let shared = Arc::clone(&pool.0);
             let execute = Arc::clone(&execute);
             // After an error, the drop of the pool ends the other threads.
-            std::thread::Builder::new()
-                .name("disk".into())
-                .spawn(move || shared.run(&*execute))?;
+            seccomp::spawn("disk", allowed.clone(), move || shared.run(&*execute))?;
         }
         Ok(pool)
     }

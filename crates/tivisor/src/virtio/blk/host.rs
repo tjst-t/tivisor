@@ -5,6 +5,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
 use super::pool::{Buffer, Storage};
 use super::{DiskError, DiskOptions};
+use crate::seccomp::{Allowed, Argument};
 
 fn check(result: libc::c_int) -> io::Result<()> {
     if result < 0 {
@@ -29,6 +30,29 @@ fn offset(value: u64) -> io::Result<libc::off_t> {
     value
         .try_into()
         .map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+/// `_IO(0x12, 119)` in `linux/fs.h`.
+const BLKDISCARD: libc::Ioctl = 0x1277;
+
+/// The system calls for the operations below, only on this file.
+pub(super) fn allowed(file: BorrowedFd<'_>) -> Allowed {
+    let file = file.as_raw_fd();
+    let mut allowed = Allowed::common();
+    for call in [
+        libc::SYS_preadv2,
+        libc::SYS_pwritev2,
+        libc::SYS_fdatasync,
+        libc::SYS_fallocate,
+    ] {
+        allowed.add_for_file(call, file);
+    }
+    let conditions = [
+        Argument::Is(0, file as u32),
+        Argument::Is(1, BLKDISCARD as u32),
+    ];
+    allowed.add(libc::SYS_ioctl, conditions);
+    allowed
 }
 
 /// The real operations, on a descriptor with `O_DIRECT`.
@@ -128,8 +152,6 @@ impl Storage for HostFile {
         if !self.is_block_device {
             return Self::allocate(file, libc::FALLOC_FL_PUNCH_HOLE, position, len);
         }
-        /// `_IO(0x12, 119)` in `linux/fs.h`.
-        const BLKDISCARD: libc::Ioctl = 0x1277;
         let range = [position, len];
         // SAFETY: the kernel only reads the two numbers.
         let result =

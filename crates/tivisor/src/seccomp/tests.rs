@@ -1,0 +1,300 @@
+use std::fs::File;
+use std::hint::black_box;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
+
+use super::*;
+
+/// `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_I386` in `linux/audit.h`.
+const X86_64: u32 = 0xc000_003e;
+const I386: u32 = 0x4000_0003;
+
+impl Allowed {
+    /// What the kernel does for a call. This executes the program like the kernel.
+    fn action(&self, arch: u32, call: u32, arguments: [u64; 6]) -> u32 {
+        let data = |offset: u32| match offset {
+            0 => call,
+            4 => arch,
+            _ => {
+                let offset = offset as usize - 16;
+                (arguments[offset / 8] >> (offset % 8 * 8)) as u32
+            }
+        };
+        let program = self.program();
+        assert!(program.len() <= libc::BPF_MAXINSNS as usize);
+        let (mut position, mut value) = (0, 0);
+        loop {
+            let instruction = program[position];
+            position += 1;
+            let k = instruction.k;
+            let test = match u32::from(instruction.code) {
+                0x20 => {
+                    value = data(k);
+                    continue;
+                }
+                0x06 => return k,
+                0x15 => value == k,
+                0x45 => value & k != 0,
+                code => panic!("unexpected instruction {code:#x}"),
+            };
+            position += usize::from(if test { instruction.jt } else { instruction.jf });
+        }
+    }
+
+    pub(crate) fn permits<const N: usize>(&self, call: libc::c_long, arguments: [u64; N]) -> bool {
+        let mut all = [0; 6];
+        all[..N].copy_from_slice(&arguments);
+        match self.action(X86_64, call as u32, all) {
+            libc::SECCOMP_RET_ALLOW => true,
+            libc::SECCOMP_RET_KILL_PROCESS => false,
+            action => panic!("unexpected action {action:#x}"),
+        }
+    }
+}
+
+#[test]
+fn only_the_calls_in_the_list_are_allowed() {
+    let mut allowed = Allowed::common();
+    allowed.add_for_file(libc::SYS_fdatasync, 7);
+    allowed.add(
+        libc::SYS_ioctl,
+        [Argument::Is(0, 7), Argument::Is(1, 0x1277)],
+    );
+    assert!(allowed.permits(libc::SYS_futex, []));
+    assert!(allowed.permits(libc::SYS_fdatasync, [7]));
+    assert!(!allowed.permits(libc::SYS_fdatasync, [8]));
+    assert!(allowed.permits(libc::SYS_ioctl, [7, 0x1277]));
+    assert!(!allowed.permits(libc::SYS_ioctl, [7, 0x1278]));
+    assert!(!allowed.permits(libc::SYS_ioctl, [6, 0x1277]));
+    for call in [libc::SYS_mmap, libc::SYS_mprotect] {
+        for (protection, expected) in [(0, true), (3, true), (4, false), (5, false), (7, false)] {
+            assert_eq!(allowed.permits(call, [0, 4096, protection]), expected);
+        }
+    }
+    // The kernel ignores the upper half of a descriptor, but not of the protection.
+    let upper = 1 << 32;
+    assert!(allowed.permits(libc::SYS_fdatasync, [upper | 7]));
+    assert!(!allowed.permits(libc::SYS_mprotect, [0, 4096, upper | 1]));
+    let process = u64::from(std::process::id());
+    assert!(allowed.permits(libc::SYS_tgkill, [process, 1, 6]));
+    assert!(!allowed.permits(libc::SYS_tgkill, [process, 1, 9]));
+    assert!(!allowed.permits(libc::SYS_tgkill, [process + 1, 1, 6]));
+    assert!(allowed.permits(libc::SYS_fcntl, [3, 1]));
+    assert!(!allowed.permits(libc::SYS_fcntl, [3, 4, 0]));
+    // No thread without the filter can be created, and no other program can run.
+    for call in [
+        libc::SYS_clone,
+        libc::SYS_clone3,
+        libc::SYS_fork,
+        libc::SYS_vfork,
+        libc::SYS_execve,
+        libc::SYS_execveat,
+    ] {
+        assert!(!allowed.permits(call, []));
+    }
+    // Everything else.
+    let listed = |call| allowed.0.iter().any(|rule| rule.call == call);
+    for call in (0..1000).filter(|&call| !listed(call)) {
+        assert!(!allowed.permits(call, []), "{call}");
+    }
+    for call in 0..1000 {
+        // Programs with 32 bits, and the x32 ABI.
+        for (arch, call) in [(I386, call), (X86_64, call | 0x4000_0000)] {
+            let action = allowed.action(arch, call, [0; 6]);
+            assert_eq!(
+                action,
+                libc::SECCOMP_RET_KILL_PROCESS,
+                "{arch:#x} {call:#x}"
+            );
+        }
+    }
+}
+
+/// Nothing continues without the filter.
+#[test]
+fn a_thread_that_cannot_be_restricted_does_nothing() {
+    let mut allowed = Allowed::common();
+    // More than the kernel accepts.
+    for _ in 0..libc::BPF_MAXINSNS {
+        allowed.add(libc::SYS_futex, []);
+    }
+    let (sender, receiver) = mpsc::channel();
+    let error = spawn("restricted", allowed, move || sender.send(()).unwrap()).unwrap_err();
+    assert!(error.to_string().contains("seccomp"), "{error}");
+    // It ends without a message.
+    assert!(receiver.recv().is_err());
+}
+
+/// Tells the process below what its restricted thread does.
+const SCENARIO: &str = "TIVISOR_TEST_SECCOMP";
+/// Longer than everything on a busy host.
+const LIMIT: Duration = Duration::from_secs(120);
+
+/// The exit code if the thread did everything and has ended.
+const FINISHED: i32 = 40;
+/// The exit code if the thread has panicked.
+const PANICKED: i32 = 41;
+
+#[expect(unconditional_recursion, reason = "the test needs an overflow")]
+fn overflow_the_stack(depth: u64) -> u64 {
+    let large = black_box([depth; 1000]);
+    overflow_the_stack(depth + 1) + large[1]
+}
+
+fn act(scenario: &str, other_file: &File) {
+    let number = |call: libc::c_long, a: u64, b: u64, c: u64| {
+        // SAFETY: none of these calls has access to memory that is in use.
+        unsafe { libc::syscall(call, a, b, c) }
+    };
+    match scenario {
+        "socket" => drop(std::net::UdpSocket::bind("127.0.0.1:0")),
+        "execute" => drop(Command::new("/bin/true").spawn()),
+        "thread" => drop(thread::spawn(|| {})),
+        "signal" => {
+            number(libc::SYS_kill, u64::from(std::process::id()), 0, 0);
+        }
+        "executable memory" => {
+            number(libc::SYS_mmap, 0, 4096, libc::PROT_EXEC as u64);
+        }
+        "other file" => {
+            number(libc::SYS_fdatasync, other_file.as_raw_fd() as u64, 0, 0);
+        }
+        "ioctl" => {
+            number(libc::SYS_ioctl, 2, libc::TCGETS, 0);
+        }
+        // From here on, nothing is forbidden.
+        "memory" => {
+            let mut parts = Vec::new();
+            for i in 0..2000 {
+                parts.push(vec![1_u8; i * 1000]);
+                if i % 3 == 0 {
+                    parts.swap_remove(i / 2);
+                }
+            }
+            let mut long: Vec<u8> = Vec::new();
+            for _ in 0..100 {
+                long.extend([2; 100_000]);
+            }
+            black_box((parts, long));
+        }
+        "waits" => {
+            let start = Instant::now();
+            thread::sleep(Duration::from_millis(2));
+            thread::yield_now();
+            let (_sender, receiver) = mpsc::channel::<()>();
+            assert!(receiver.recv_timeout(Duration::from_millis(2)).is_err());
+            assert!(start.elapsed() >= Duration::from_millis(4));
+            let map: std::collections::HashMap<_, _> = [(1, 2)].into();
+            assert_eq!(map[&1], 2);
+        }
+        "open" => {
+            let error = File::open("/dev/null").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        "panic" => panic!("the reason"),
+        "abort" => std::process::abort(),
+        "stack" => {
+            black_box(overflow_the_stack(0));
+        }
+        _ => unreachable!("{scenario}"),
+    }
+}
+
+/// What the tests below run in a process of its own, because it can end.
+#[test]
+#[ignore = "another test runs this"]
+fn restricted_process() {
+    // Not together with other tests.
+    let Ok(scenario) = std::env::var(SCENARIO) else {
+        return;
+    };
+    let null = File::open("/dev/null").unwrap();
+    let mut allowed = Allowed::common();
+    allowed.add_for_file(libc::SYS_fdatasync, null.as_raw_fd());
+    let other = null.try_clone().unwrap();
+    let thread = spawn("restricted", allowed, move || act(&scenario, &other)).unwrap();
+    let code = match thread.join() {
+        Ok(()) => FINISHED,
+        Err(_) => PANICKED,
+    };
+    // Only that thread is restricted.
+    drop(std::net::UdpSocket::bind("127.0.0.1:0"));
+    std::process::exit(code);
+}
+
+fn run(scenario: &str, backtrace: &str) -> (ExitStatus, String) {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "seccomp::tests::restricted_process"])
+        // Otherwise the tests keep what the standard library writes.
+        .arg("--nocapture")
+        .env(SCENARIO, scenario)
+        .env("RUST_BACKTRACE", backtrace)
+        .env_remove("RUST_LIB_BACKTRACE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let reading = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = stderr.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).into_owned()
+    });
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{scenario} does not end");
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    (status, reading.join().unwrap())
+}
+
+#[test]
+fn a_forbidden_call_ends_the_process() {
+    for scenario in [
+        "socket",
+        "execute",
+        "thread",
+        "signal",
+        "executable memory",
+        "other file",
+        "ioctl",
+    ] {
+        let (status, text) = run(scenario, "0");
+        assert_eq!(status.signal(), Some(libc::SIGSYS), "{scenario}: {text}");
+    }
+}
+
+#[test]
+fn everything_a_thread_needs_is_allowed() {
+    for scenario in ["memory", "waits", "open"] {
+        let (status, text) = run(scenario, "0");
+        assert_eq!(status.code(), Some(FINISHED), "{scenario}: {text}");
+    }
+}
+
+/// These calls are easy to forget, because they are rare.
+#[test]
+fn a_thread_can_report_its_errors() {
+    for backtrace in ["0", "1", "full"] {
+        let (status, text) = run("panic", backtrace);
+        assert_eq!(status.code(), Some(PANICKED), "{backtrace}: {text}");
+        assert!(text.contains("the reason"), "{text}");
+        assert_eq!(text.contains("stack backtrace:"), backtrace != "0");
+    }
+    for (scenario, reason) in [("abort", ""), ("stack", "has overflowed its stack")] {
+        let (status, text) = run(scenario, "0");
+        assert_eq!(status.signal(), Some(libc::SIGABRT), "{scenario}: {text}");
+        assert!(text.contains(reason), "{text}");
+    }
+}

@@ -8,6 +8,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+use crate::seccomp::{self, Allowed, Argument};
+
+/// The system calls of the thread. The devices are created on other threads.
+fn allowed() -> Allowed {
+    /// `KVM_SIGNAL_MSI` in `linux/kvm.h`.
+    const SEND_MESSAGE: libc::Ioctl =
+        libc::_IOW::<kvm_bindings::kvm_msi>(kvm_bindings::KVMIO, 0xa5);
+    let mut allowed = Allowed::common();
+    allowed.add(libc::SYS_epoll_wait, []);
+    // Clears a signal.
+    allowed.add(libc::SYS_read, []);
+    allowed.add(libc::SYS_ioctl, [Argument::Is(1, SEND_MESSAGE as u32)]);
+    allowed
+}
+
 /// Asks the device thread to look at a device. Any number of signals can become one.
 #[derive(Debug, Clone)]
 pub(crate) struct Signal(Arc<OwnedFd>);
@@ -168,9 +183,7 @@ impl DeviceThread {
         });
         shared.watch(&shared.wake, Shared::WAKE)?;
         let for_thread = Arc::clone(&shared);
-        let thread = std::thread::Builder::new()
-            .name("virtio".into())
-            .spawn(move || for_thread.run())?;
+        let thread = seccomp::spawn("virtio", allowed(), move || for_thread.run())?;
         Ok(Arc::new(Self {
             shared,
             thread: Some(thread),

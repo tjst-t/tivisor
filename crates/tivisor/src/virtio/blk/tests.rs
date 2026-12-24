@@ -5,8 +5,9 @@ use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
-use super::host::{HostFile, check_alignment, examine, find_alignment};
+use super::host::{HostFile, allowed, check_alignment, examine, find_alignment};
 use super::*;
+use crate::seccomp;
 
 const SIZE: u64 = 1 << 20;
 
@@ -197,9 +198,23 @@ fn an_unknown_alignment_is_found_with_reads() {
     assert!(found.offset >= told.offset && found.memory >= told.memory);
 }
 
+/// The operations only need the system calls that the threads of a disk may make.
 #[test]
 fn the_operations_change_a_real_file() {
-    let file = open(READ_WRITE, SIZE);
+    let file = Arc::new(open(READ_WRITE, SIZE));
+    let for_thread = Arc::clone(&file);
+    let change = move || change_a_file(&for_thread);
+    let thread = seccomp::spawn("disk", allowed(file.as_fd()), change).unwrap();
+    thread.join().unwrap();
+    assert_eq!(file.metadata().unwrap().len(), SIZE);
+    // The cache of the host was not used, and the data is in the file for others.
+    let reader = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+    let mut last = [0; 4096];
+    reader.read_exact_at(&mut last, 16384).unwrap();
+    assert_eq!(last, [0xab; 4096]);
+}
+
+fn change_a_file(file: &File) {
     let storage = HostFile {
         is_block_device: false,
     };
@@ -235,14 +250,35 @@ fn the_operations_change_a_real_file() {
         check(read, &expected);
     }
     storage.discard(fd, 12288, 4096).unwrap();
-    assert_eq!(file.metadata().unwrap().len(), SIZE);
     // The end of the file is a short read and no error.
     // SAFETY: the range belongs to the buffer.
     let count = unsafe { storage.read(fd, &[range(read)], SIZE - 4096) }.unwrap();
     assert_eq!(count, 4096);
-    // The cache of the host was not used, and the data is in the file for others.
-    let reader = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
-    let mut last = [0; 4096];
-    reader.read_exact_at(&mut last, 16384).unwrap();
-    assert_eq!(last, [0xab; 4096]);
+    // The operations for block devices are allowed too, but this is none.
+    let storage = HostFile {
+        is_block_device: true,
+    };
+    let error = storage.discard(fd, 0, 4096).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENOTTY));
+}
+
+/// A thread of a disk cannot use the other files of the process.
+#[test]
+fn the_threads_only_use_their_file() {
+    let file = File::open("/dev/null").unwrap();
+    let allowed = allowed(file.as_fd());
+    let file = file.as_raw_fd() as u64;
+    for call in [
+        libc::SYS_preadv2,
+        libc::SYS_pwritev2,
+        libc::SYS_fdatasync,
+        libc::SYS_fallocate,
+    ] {
+        assert!(allowed.permits(call, [file]));
+        assert!(!allowed.permits(call, [file + 1]));
+    }
+    // Only BLKDISCARD.
+    assert!(allowed.permits(libc::SYS_ioctl, [file, 0x1277]));
+    assert!(!allowed.permits(libc::SYS_ioctl, [file + 1, 0x1277]));
+    assert!(!allowed.permits(libc::SYS_ioctl, [file, 0x127f]));
 }
