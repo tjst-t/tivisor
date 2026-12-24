@@ -185,11 +185,10 @@ impl IoInFlight {
         // file again, and must find the changed pages and the ended request. The variables are
         // dropped in reverse order.
         let _ended = Ended(&self.tracker, self.id);
-        let Parts {
-            request,
-            file: _file,
-            _vm,
-        } = parts;
+        let Parts { request, file, _vm } = parts;
+        // First, because whoever waits for the end of the VM looks only for the RAM and the VM
+        // (D-37).
+        drop(file);
         // This records the changed pages.
         let completion = request.finish(written, used_len);
         // After the end of the VM nobody takes it, but it keeps nothing.

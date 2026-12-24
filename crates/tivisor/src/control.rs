@@ -323,7 +323,7 @@ pub(crate) struct Limits {
     sleep_event: bool,
     /// Whether [`Event::SignalNotSent`] was sent.
     signal_event: bool,
-    /// The failures of the devices of the last VM, as long as no other VM follows.
+    /// The failures of the devices of the last VM that ran.
     last_failures: Option<ReportedFailures>,
 }
 
@@ -388,10 +388,9 @@ impl Limits {
     /// Reports a reset. If the guest caused it, counts it and returns when the next VM may
     /// start, unless that is now.
     ///
-    /// The next VM gets new devices. Failures of the old ones that the limit still delays are
-    /// over then.
+    /// Failures that the limit still delays are not reported here, or a guest could avoid the
+    /// limit. They stay until the next VM ends, because it may never be created.
     pub(crate) fn reset(&mut self, reason: ResetReason) -> Option<Instant> {
-        self.last_failures = None;
         (self.on_event)(Event::Reset(reason));
         match reason {
             ResetReason::Operator => None,
@@ -534,7 +533,8 @@ impl Control {
     /// `f` must not block: until it returns, no request is handled, not even a power
     /// off. The guest can cause [`Event::BarHidden`] and [`Event::BarFailed`], but each
     /// at most once a minute for each BAR, and [`Event::IoNotFinished`] and
-    /// [`Event::DeviceFailed`], each at most once a minute for each slot.
+    /// [`Event::DeviceFailed`], each at most once a minute for each slot. When no other VM
+    /// follows, one more of the last kind can come earlier for each slot.
     pub fn on_event(&mut self, f: impl FnMut(Event) + Send + 'static) {
         self.limits.on_event = Box::new(f);
     }
@@ -1232,6 +1232,28 @@ mod tests {
             error: slot.to_string(),
         };
         assert_eq!(events, [failed(1), failed(2)]);
+    }
+
+    /// The control thread handles the reset before it knows about the failure.
+    #[test]
+    fn a_failure_before_a_reset_is_reported_before_the_reset() {
+        let function = Function::new(Constant(1));
+        let (_bus, handle, mut control) = control([Arc::clone(&function) as _]);
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| sender.send(event).unwrap());
+        let (reply, _answer) = mpsc::channel();
+        let reset = Request::Change(ConfigChange::Reset, reply);
+        handle.requests.send(reset).unwrap();
+        function.failures.get().unwrap().report("broken".into());
+        let (end, mut limits, _) = control.run_and_keep_limits();
+        assert_eq!(end, ControlEnd::ResetRequested);
+        limits.reset(ResetReason::Guest);
+        let failed = Event::DeviceFailed {
+            slot: 1,
+            error: "broken".into(),
+        };
+        let events: Vec<_> = events.try_iter().collect();
+        assert_eq!(events, [failed, Event::Reset(ResetReason::Guest)]);
     }
 
     #[test]

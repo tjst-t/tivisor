@@ -1125,34 +1125,56 @@ fn there_is_no_second_vm_if_io_does_not_finish() {
     power_off(guest);
 }
 
-/// The guest has caused so much work that the next VM would start after a quarter of an
-/// hour (D-28).
-#[test]
-fn the_operator_can_end_the_wait_for_the_limit() {
-    // mov dx, 0x300; in al, dx; mov dx, 0xcf9; mov al, 6; out dx, al; hlt
-    const RESET_AFTER_GATE: &[u8] = &[
-        0xba, 0x00, 0x03, 0xec, 0xba, 0xf9, 0x0c, 0xb0, 0x06, 0xee, 0xf4,
-    ];
+/// A guest that can cause so much work that the next VM would start after a quarter of an
+/// hour (D-28), see [`reset_after_much_work`]. The device in slot 6 can be broken.
+fn guest_that_waits_after_a_reset(
+    is_broken: bool,
+) -> (Remote, Receiver<()>, Receiver<()>, Sender<Leave>) {
     let (gate, entered, leave) = Gate::new();
     let (sender, stopped) = channel();
     let sender = Arc::new(Mutex::new(sender));
     let extra = Box::new(move |_: &_, root: &mut PciRoot, editor: &mut BusEditor| {
         editor.add_ports(GATE, 1, Arc::clone(&gate) as _)?;
+        if is_broken {
+            Broken::add(root, 6)?;
+        }
         let sender = Arc::clone(&sender);
         OnStop::add(root, move |operations, io| {
             operations.add(100_000);
             io.complete();
-            sender.lock().unwrap().send(()).unwrap();
+            // The end of each VM does this too.
+            let _ = sender.lock().unwrap().send(());
         })
     });
-    let mut guest = Remote::start(Remote::create(2, 0, extra));
-    guest.wait_for_start();
-    start_others(&mut guest, RESET_AFTER_GATE);
+    let guest = Remote::start(Remote::create(2, 0, extra));
+    (guest, entered, stopped, leave)
+}
+
+fn reset_after_much_work(
+    guest: &mut Remote,
+    entered: &Receiver<()>,
+    stopped: &Receiver<()>,
+    leave: &Sender<Leave>,
+) {
+    // mov dx, 0x300; in al, dx; mov dx, 0xcf9; mov al, 6; out dx, al; hlt
+    const RESET_AFTER_GATE: &[u8] = &[
+        0xba, 0x00, 0x03, 0xec, 0xba, 0xf9, 0x0c, 0xb0, 0x06, 0xee, 0xf4,
+    ];
+    start_others(guest, RESET_AFTER_GATE);
     entered.recv_timeout(TIMEOUT).unwrap();
+    // Those of earlier VMs.
+    while stopped.try_recv().is_ok() {}
     // This vCPU waits now, so the other one asks for the reset.
-    stop_bus_master(&mut guest);
+    stop_bus_master(guest);
     stopped.recv_timeout(TIMEOUT).unwrap();
     leave.send(Leave::Continue).unwrap();
+}
+
+#[test]
+fn the_operator_can_end_the_wait_for_the_limit() {
+    let (mut guest, entered, stopped, leave) = guest_that_waits_after_a_reset(false);
+    guest.wait_for_start();
+    reset_after_much_work(&mut guest, &entered, &stopped, &leave);
     assert_eq!(guest.event().0, Event::Reset(ResetReason::Guest));
     guest.assert_no_start();
     assert!(guest.handle.reset());
@@ -1249,6 +1271,14 @@ fn the_guest_starts_after_the_event_was_handled() {
 /// A device that is broken from the beginning.
 struct Broken(Mutex<ConfigSpace>);
 
+impl Broken {
+    fn add(root: &mut PciRoot, slot: u8) -> Result<(), DeviceError> {
+        let space = Mutex::new(ConfigSpace::new(&Identity::default()));
+        root.add(slot, Arc::new(Self(space)))?;
+        Ok(())
+    }
+}
+
 impl PciFunction for Broken {
     fn config_read(&self, offset: usize, data: &mut [u8]) {
         self.0.config_read(offset, data);
@@ -1282,11 +1312,7 @@ impl PciFunction for Broken {
 #[test]
 fn a_reset_does_not_repeat_the_event_of_a_broken_device() {
     const RESETS: usize = 5;
-    let extra = Box::new(|_: &_, root: &mut PciRoot, _: &mut _| {
-        let space = Mutex::new(ConfigSpace::new(&Identity::default()));
-        root.add(5, Arc::new(Broken(space)))?;
-        Ok(())
-    });
+    let extra = Box::new(|_: &_, root: &mut PciRoot, _: &mut _| Broken::add(root, 5));
     let start = Instant::now();
     let mut guest = Remote::start(Remote::create(1, 0, extra));
     for _ in 0..RESETS {
@@ -1312,6 +1338,61 @@ fn a_reset_does_not_repeat_the_event_of_a_broken_device() {
     let is_failure = |event: &_| matches!(event, Event::DeviceFailed { .. });
     let failures = events.try_iter().filter(|(event, _)| is_failure(event));
     assert_eq!(failures.count(), 1);
+}
+
+/// How often the operator was told about the device in this slot.
+fn count_failures(events: &Receiver<(Event, Instant)>, slot: u8) -> usize {
+    let of_slot = |event: &_| matches!(event, Event::DeviceFailed { slot: s, .. } if *s == slot);
+    events
+        .try_iter()
+        .filter(|(event, _)| of_slot(event))
+        .count()
+}
+
+/// The device of the second VM is broken too, which the limit delays. There is no third VM, so
+/// nothing else would tell the operator.
+#[test]
+fn a_failure_is_reported_although_the_next_vm_cannot_be_created() {
+    let mut calls = 0;
+    let extra = Box::new(move |_: &_, root: &mut PciRoot, _: &mut _| {
+        calls += 1;
+        if calls == 3 {
+            return Err("not now".into());
+        }
+        Broken::add(root, 5)
+    });
+    let mut guest = Remote::start(Remote::create(1, 0, extra));
+    guest.wait_for_start();
+    assert!(guest.handle.reset());
+    guest.wait_for_start();
+    guest.last_out8(KEYBOARD, 0xfe);
+    let (_, result, (_, _, events, _)) = guest.join();
+    let error = result.unwrap_err();
+    assert_eq!(error.to_string(), "cannot add a device: not now");
+    assert_eq!(count_failures(&events, 5), 2);
+}
+
+/// As above, but the operator ends the machine while the next VM waits for the limit.
+#[test]
+fn a_failure_is_reported_although_the_machine_ends_during_the_delay() {
+    let (mut guest, entered, stopped, leave) = guest_that_waits_after_a_reset(true);
+    guest.wait_for_start();
+    assert!(guest.handle.reset());
+    guest.wait_for_start();
+    reset_after_much_work(&mut guest, &entered, &stopped, &leave);
+    let mut failures = 0;
+    loop {
+        match guest.event().0 {
+            Event::DeviceFailed { .. } => failures += 1,
+            Event::Reset(ResetReason::Guest) => break,
+            _ => {}
+        }
+    }
+    guest.assert_no_start();
+    assert!(guest.handle.end());
+    let (_, result, (_, _, events, _)) = guest.join();
+    assert_eq!(result.unwrap(), End::Requested);
+    assert_eq!(failures + count_failures(&events, 6), 2);
 }
 
 /// The guest must not fill the log of the host with resets either.

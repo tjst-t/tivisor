@@ -487,12 +487,18 @@ fn a_device_closes_its_files_before_the_vm_is_gone() {
 #[test]
 fn io_ends_after_everything_it_used_is_released() {
     /// Looks at something when the VM is released.
-    struct Vm(mpsc::Sender<(bool, usize)>, Arc<OnceLock<IoTracker>>);
+    struct Vm {
+        sender: mpsc::Sender<(bool, usize, bool)>,
+        tracker: Arc<OnceLock<IoTracker>>,
+        file: Weak<OwnedFd>,
+    }
     impl Drop for Vm {
         fn drop(&mut self) {
-            let tracker = self.1.get().unwrap();
+            let tracker = self.tracker.get().unwrap();
             let ended = tracker.take_ended().len();
-            self.0.send((tracker.has_io(), ended)).unwrap();
+            let is_closed = self.file.strong_count() == 0;
+            let state = (tracker.has_io(), ended, is_closed);
+            self.sender.send(state).unwrap();
         }
     }
     /// Looks at the file when the waits end.
@@ -513,9 +519,13 @@ fn io_ends_after_everything_it_used_is_released() {
     };
     let tracker = Arc::<OnceLock<_>>::default();
     let (has_io, had_io) = mpsc::channel();
-    let vm = Arc::new(Vm(has_io, Arc::clone(&tracker)));
-    let tracker = tracker.get_or_init(|| IoTracker::new(Signal::new().unwrap(), vm));
     let file: Arc<OwnedFd> = Arc::new(File::open("/dev/null").unwrap().into());
+    let vm = Arc::new(Vm {
+        sender: has_io,
+        tracker: Arc::clone(&tracker),
+        file: Arc::downgrade(&file),
+    });
+    let tracker = tracker.get_or_init(|| IoTracker::new(Signal::new().unwrap(), vm));
     let (closed, was_closed) = mpsc::channel();
     let waiter = Arc::new(Waiter(closed, Arc::downgrade(&file)));
     let weak: Weak<dyn Wake> = Arc::<Waiter>::downgrade(&waiter);
@@ -526,7 +536,7 @@ fn io_ends_after_everything_it_used_is_released() {
     // Now the I/O has the last references.
     tracker.close();
     io.finish(Written::Ranges(&[]), 0);
-    assert_eq!(had_io.try_recv(), Ok((true, 1)));
+    assert_eq!(had_io.try_recv(), Ok((true, 1, true)));
     assert_eq!(was_closed.try_recv(), Ok(true));
     assert!(work.io[0].is_done());
 }
