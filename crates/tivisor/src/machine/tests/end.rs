@@ -360,6 +360,8 @@ fn a_blocked_control_thread_does_not_keep_the_guest_from_ending() {
         vm.block_control();
         vm.ask(change);
         vm.assert_not_ended(LIMIT);
+        let is_off = change == ConfigChange::PowerOff;
+        assert_eq!(vm.handle.has_powered_off(), is_off);
     }
 }
 
@@ -383,6 +385,48 @@ fn requests_of_the_guest_do_not_extend_the_time_limit() {
         vm.assert_not_ended(LIMIT);
         let is_off = change == ConfigChange::PowerOff;
         assert_eq!(vm.handle.has_powered_off(), is_off);
+    }
+}
+
+/// The operator has asked for a reset, and the control thread has given up. The guest turns its
+/// power off before the time for the vCPUs is over, which counts more (D-8).
+#[test]
+fn a_power_off_after_the_control_thread_has_given_up_is_not_lost() {
+    let mut attempts = 0;
+    loop {
+        let mut vm = Blocked::new(Duration::from_millis(100));
+        vm.block_control();
+        assert!(vm.handle.reset());
+        let has_given_up = || {
+            let state = vm.handle.0.lock();
+            let control = state.progress.as_ref().map(|p| p.ending.control());
+            control.is_none_or(|end| end.is_some())
+        };
+        let start = Instant::now();
+        while !has_given_up() {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::yield_now();
+        }
+        vm.ask(ConfigChange::PowerOff);
+        vm.unblock.send(()).unwrap();
+        let result = loop {
+            assert!(start.elapsed() < TIMEOUT);
+            if let Ok(result) = vm.result.recv_timeout(Duration::from_millis(1)) {
+                break result;
+            }
+            let is_reset = |event| matches!(event, Event::Reset(_));
+            assert!(!vm.events.try_iter().any(is_reset), "the VM restarts");
+        };
+        match result {
+            Ok(end) => {
+                assert_eq!(end, End::PoweredOff);
+                assert!(vm.handle.has_powered_off());
+                break;
+            }
+            // The time was over on a busy host.
+            Err(MachineError::NotEnded(_)) if attempts < 20 => attempts += 1,
+            Err(e) => panic!("{e}"),
+        }
     }
 }
 

@@ -18,6 +18,9 @@ pub(crate) const END_TIMEOUT: Duration = Duration::from_secs(30);
 /// is over. Those that only waited for the control thread end then.
 const LEAST_TIME: Duration = Duration::from_secs(2);
 
+/// A vCPU looks this often whether it still has to wait for the control thread.
+const _: () = assert!(LEAST_TIME.as_nanos() > REPEAT.as_nanos());
+
 struct Request {
     /// When to give up.
     deadline: Instant,
@@ -33,6 +36,8 @@ struct State {
     repeat: Option<Arc<dyn Fn() + Send + Sync>>,
     /// How the control thread has ended.
     control: Option<ControlEnd>,
+    /// What the guest has asked for first.
+    guest: Option<ControlEnd>,
 }
 
 /// Whether the vCPUs have to end, and when to give up.
@@ -54,6 +59,7 @@ impl Ending {
             request: None,
             repeat: None,
             control: None,
+            guest: None,
         }))
     }
 
@@ -78,6 +84,13 @@ impl Ending {
         });
     }
 
+    /// As `begin`, because the guest has asked for this end. The control thread may never learn
+    /// it, if it has already given up.
+    pub(crate) fn begin_for_guest(&self, end: ControlEnd) {
+        self.lock().guest.get_or_insert(end);
+        self.begin();
+    }
+
     /// As `begin`. The vCPUs were asked to end just now, and `repeat` does it again. Only the
     /// first `repeat` is used.
     pub(crate) fn begin_with(&self, repeat: impl Fn() + Send + Sync + 'static) {
@@ -90,9 +103,14 @@ impl Ending {
         self.lock().control = Some(end);
     }
 
-    /// How the control thread has ended, if it has.
+    /// How the control thread has ended, if it has, or what the guest has asked for. The guest
+    /// can still do that until all vCPUs have ended, so this can change until then.
     pub(crate) fn control(&self) -> Option<ControlEnd> {
-        self.lock().control
+        let state = self.lock();
+        match state.control? {
+            ControlEnd::BarNotRemoved => Some(ControlEnd::BarNotRemoved),
+            end => Some(state.guest.unwrap_or(end)),
+        }
     }
 
     pub(crate) fn has_begun(&self) -> bool {

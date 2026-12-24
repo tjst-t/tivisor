@@ -460,9 +460,9 @@ impl MachineHandle {
     /// [`Machine::run`] returns soon. If a device blocks a vCPU, or the vCPU does not end for
     /// another reason, it returns [`MachineError::NotEnded`] after about 30 seconds, and at
     /// most 32. That time begins with the first reason to end, which can also be a reset, a
-    /// power off or a failure, and nothing extends it. There is no limit if a device blocks the thread that calls [`Machine::run`],
-    /// for example with a lock that it holds while it blocks a vCPU
-    /// ([`Device`](crate::bus::Device)).
+    /// power off or a failure, and nothing extends it. There is no limit if a device blocks the
+    /// thread that calls [`Machine::run`]: with a lock that it holds while it blocks a vCPU
+    /// ([`Device`](crate::bus::Device)), or because it takes long to drop the device.
     ///
     /// Although this returned true, the result of [`Machine::run`] is not always
     /// [`End::Requested`]: it is [`End::PoweredOff`] if the guest turned its power off at the
@@ -1021,7 +1021,8 @@ impl Machine {
         let signals = threads.end_request();
         let result = match threads.end(ending.time_left(Instant::now())) {
             Ok(ended) => Ok(VmEnd {
-                control,
+                // The guest can have asked for something after the control thread has ended.
+                control: ending.control().unwrap_or(control),
                 failures: ended.failures,
             }),
             Err(e) => Err(MachineError::NotEnded(e)),

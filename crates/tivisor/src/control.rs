@@ -91,9 +91,11 @@ impl ControlHandle {
     /// Never call this from a [`Device`](crate::bus::Device), which must return the
     /// change instead.
     pub fn request(&self, change: ConfigChange) -> Outcome {
-        if let ConfigChange::Reset | ConfigChange::PowerOff = change {
-            // Also if the control thread cannot handle this, because it waits for a device.
-            self.ending.begin();
+        // Also if the control thread cannot handle this, because it waits for a device.
+        match change {
+            ConfigChange::Reset => self.ending.begin_for_guest(ControlEnd::ResetRequested),
+            ConfigChange::PowerOff => self.ending.begin_for_guest(ControlEnd::PoweredOff),
+            ConfigChange::UpdatePci(_) | ConfigChange::IgnoredSleep(_) => {}
         }
         let (reply, answer) = mpsc::channel();
         if self.requests.send(Request::Change(change, reply)).is_err() {
@@ -225,7 +227,8 @@ pub enum Event {
     /// bug is in that reset, which the error then says, it works again only in the next VM.
     ///
     /// If the device fails again within a minute, this is sent after that minute, unless the
-    /// device works again by then. It is sent earlier if no other VM follows the last one.
+    /// device works again by then. It is sent earlier if no other VM follows the last one, also
+    /// after [`Self::Reset`] if the next VM could not be created.
     DeviceFailed {
         /// The slot.
         slot: u8,
@@ -266,6 +269,8 @@ pub enum Event {
         error: String,
     },
     /// The VM was reset. A new one starts next, after a delay if there were many resets.
+    ///
+    /// If the new one cannot be created, [`Self::DeviceFailed`] of the old one can still follow.
     Reset(ResetReason),
 }
 
@@ -568,6 +573,7 @@ impl Control {
     pub(crate) fn run_and_keep_limits(mut self) -> (ControlEnd, Limits, Vec<UnfinishedIo>) {
         let end = self.handle_requests();
         self.ending.set_control(end);
+        let end = self.ending.control().unwrap_or(end);
         let io = std::mem::take(&mut self.io);
         let mut io: Vec<_> = io.into_iter().map(|io| io.unfinished).collect();
         // Also I/O that no vCPU waits for.
@@ -613,7 +619,7 @@ impl Control {
                     let until = match self.update_pci() {
                         Ok(until) => until,
                         Err(UpdateError::NotDetached { .. }) => return ControlEnd::BarNotRemoved,
-                        Err(UpdateError::StillInUse) => return self.give_up(),
+                        Err(UpdateError::StillInUse) => return ControlEnd::NotEnded,
                     };
                     self.waiting.push(Waiting {
                         since,
@@ -640,21 +646,9 @@ impl Control {
             self.report_io(now);
             self.report_devices();
             if self.ending.repeat(now) {
-                return self.give_up();
+                return ControlEnd::NotEnded;
             }
         }
-    }
-
-    /// The end when the time for it is over. The vCPUs can still end now, so what the guest
-    /// has asked for must not be lost.
-    fn give_up(&self) -> ControlEnd {
-        let mut requests = self.requests.try_iter();
-        let end = requests.find_map(|request| match request {
-            Request::Change(ConfigChange::Reset, _) => Some(ControlEnd::ResetRequested),
-            Request::Change(ConfigChange::PowerOff, _) => Some(ControlEnd::PoweredOff),
-            _ => None,
-        });
-        end.unwrap_or(ControlEnd::NotEnded)
     }
 
     /// Returns when the limit allows the answer, unless that is now.
@@ -1094,12 +1088,15 @@ mod tests {
     }
 
     /// The device can return just after the control thread has given up. The vCPUs then end, and
-    /// the VM must not be reset if its power is off.
+    /// the VM must not be reset if its power is off. The request can also come after that.
     #[test]
     fn a_request_of_the_guest_is_not_lost_when_the_control_thread_gives_up() {
-        for (change, end) in [
-            (ConfigChange::Reset, ControlEnd::ResetRequested),
-            (ConfigChange::PowerOff, ControlEnd::PoweredOff),
+        let (reset, off) = (ControlEnd::ResetRequested, ControlEnd::PoweredOff);
+        for (change, end, is_late) in [
+            (ConfigChange::Reset, reset, false),
+            (ConfigChange::PowerOff, off, false),
+            (ConfigChange::Reset, reset, true),
+            (ConfigChange::PowerOff, off, true),
         ] {
             let (entered_sender, entered) = mpsc::channel();
             let (_leave, leave_receiver) = mpsc::channel();
@@ -1115,14 +1112,19 @@ mod tests {
             entered.recv_timeout(TIMEOUT).unwrap();
             let moved = send(&handle, slow.set_address(B).unwrap());
             assert!(is_waiting(&moved));
-            // The time limit begins only when the request has arrived, whatever the load is.
-            let (reply, answer) = mpsc::channel();
-            let request = Request::Change(change, reply);
-            handle.requests.send(request).unwrap();
-            handle.ending.begin();
-            assert_eq!(ended.recv_timeout(TIMEOUT), Ok(end));
-            let disconnected = Err(RecvTimeoutError::Disconnected);
-            assert_eq!(answer.recv_timeout(TIMEOUT), disconnected);
+            let ending = Arc::clone(&handle.ending);
+            if is_late {
+                ending.begin();
+                assert_eq!(ended.recv_timeout(TIMEOUT), Ok(ControlEnd::NotEnded));
+                assert_eq!(handle.request(change), Outcome::Terminated);
+            } else {
+                assert_eq!(handle.request(change), Outcome::Terminated);
+                assert_eq!(ended.recv_timeout(TIMEOUT), Ok(end));
+            }
+            assert_eq!(ending.control(), Some(end));
+            // Only the first request counts.
+            handle.request(ConfigChange::Reset);
+            assert_eq!(ending.control(), Some(end));
             assert_eq!(moved.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
         }
     }
