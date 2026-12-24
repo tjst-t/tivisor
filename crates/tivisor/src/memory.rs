@@ -5,8 +5,9 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering};
 
+use crate::dirty::{ChangedPages, WriteRecord};
 use crate::range_map::AddressRange;
 
 const NAME: &CStr = c"tivisor-ram";
@@ -79,12 +80,29 @@ impl Mapping {
         Ok(mapping)
     }
 
+    /// The `len` bytes at `offset`, if they are inside.
+    ///
     /// The guest may change the bytes at any time, hence atomics instead of `&[u8]`.
-    fn bytes(&self) -> &[AtomicU8] {
-        // SAFETY: `host` is valid for `len` bytes until `self` is dropped, because the
-        // seals keep the file at its size. Any byte is a valid `AtomicU8`, and this
-        // process accesses them only as atomics.
-        unsafe { std::slice::from_raw_parts(self.host.as_ptr(), self.len) }
+    fn bytes(&self, offset: usize, len: usize) -> Option<&[AtomicU8]> {
+        offset.checked_add(len).filter(|&end| end <= self.len)?;
+        // SAFETY: the range was just checked to be inside the `self.len` bytes at
+        // `host`. They are valid until `self` is dropped, because the seals keep the
+        // file at its size. Any byte is a valid `AtomicU8`, and this process accesses
+        // them only as atomics.
+        Some(unsafe { std::slice::from_raw_parts(self.host.as_ptr().add(offset), len) })
+    }
+
+    /// The two bytes at `offset`, if they are inside and aligned.
+    fn u16(&self, offset: usize) -> Option<&AtomicU16> {
+        let bytes = self.bytes(offset, 2)?;
+        let host = bytes.as_ptr().cast::<AtomicU16>();
+        // SAFETY: `bytes` covers two bytes that stay valid while `self` is borrowed,
+        // the alignment is checked first, and any value is a valid `AtomicU16`. The
+        // same bytes can be accessed as `AtomicU8` at the same time, but only if the
+        // guest puts a buffer over its own ring. Each access is then still a single
+        // x86 instruction, exactly like the accesses of the guest itself, and every
+        // value that it can read is handled as untrusted.
+        host.is_aligned().then(|| unsafe { &*host })
     }
 }
 
@@ -96,6 +114,28 @@ impl Drop for Mapping {
     }
 }
 
+/// Allocates zeroed memory for the RAM of a VM.
+#[cfg(not(miri))]
+fn allocate(len: usize) -> io::Result<Mapping> {
+    // The mapping keeps the file alive after the descriptor is closed.
+    Mapping::new(&sealed_memfd(len as u64)?, len)
+}
+
+/// Miri has no shared memory files, so it checks the rest with private memory.
+#[cfg(miri)]
+fn allocate(len: usize) -> io::Result<Mapping> {
+    let protection = libc::PROT_READ | libc::PROT_WRITE;
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    // SAFETY: a new mapping at an address chosen by the kernel does not affect
+    // existing memory. The result is checked below.
+    let host = unsafe { libc::mmap(ptr::null_mut(), len, protection, flags, -1, 0) };
+    if host == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    let host = NonNull::new(host.cast()).ok_or(io::ErrorKind::OutOfMemory)?;
+    Ok(Mapping { host, len })
+}
+
 /// A range of guest RAM and where it is in the mapping.
 #[derive(Debug, Clone, Copy)]
 struct Placement {
@@ -103,14 +143,66 @@ struct Placement {
     offset: usize,
 }
 
+/// A part of the mapping that is inside one [`Placement`].
+#[derive(Debug, Clone, Copy)]
+struct Segment {
+    placement: usize,
+    offset: usize,
+    len: usize,
+}
+
+/// Ranges of guest addresses that were checked to be RAM, joined to one sequence of
+/// bytes.
+///
+/// Only [`GuestMemory::append`] adds to it. It must be used with the memory that
+/// created it.
+#[derive(Debug, Default)]
+pub(crate) struct Segments {
+    list: Vec<Segment>,
+    len: u64,
+}
+
+impl Segments {
+    /// Number of bytes.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// The segments that make up `len` bytes from `offset`, if all of them exist.
+    fn part(&self, offset: u64, len: u64) -> Option<impl Iterator<Item = Segment>> {
+        let end = offset.checked_add(len).filter(|&end| end <= self.len)?;
+        let mut next = 0;
+        let overlaps = self.list.iter().map_while(move |segment| {
+            let start = next;
+            next += segment.len as u64;
+            (start < end).then(|| {
+                let skipped = offset.saturating_sub(start).min(segment.len as u64);
+                let last = segment.len as u64 - next.saturating_sub(end);
+                Segment {
+                    offset: segment.offset + skipped as usize,
+                    len: last.saturating_sub(skipped) as usize,
+                    ..*segment
+                }
+            })
+        });
+        Some(overlaps.filter(|segment| segment.len != 0))
+    }
+}
+
 /// All RAM of a VM, in one file.
 ///
-/// [`GuestMemory::write`] is the only way for the VMM to change it, so that no write
-/// can miss the record of changed pages (S-M6).
+/// It is shared through an `Arc`. Whoever can still access RAM, or has given an
+/// address inside it to the kernel, holds one, so the mapping outlives every user.
+/// The VM holds one until its file descriptors are closed.
+///
+/// Every write of the VMM ends in [`GuestMemory::record_write`], so that none can miss
+/// the record of changed pages (S-M6). The kernel can also write on behalf of the VMM.
+/// Then the holder of the [`Segments`] calls [`GuestMemory::record_kernel_write`].
 #[derive(Debug)]
 pub(crate) struct GuestMemory {
     mapping: Mapping,
     placements: Vec<Placement>,
+    changed: WriteRecord,
 }
 
 impl GuestMemory {
@@ -125,12 +217,10 @@ impl GuestMemory {
                 .and_then(|l| len.checked_add(l))
                 .ok_or_else(|| io::Error::from(io::ErrorKind::FileTooLarge))?;
         }
-        // The mapping keeps the file alive after the descriptor is closed.
-        let file = sealed_memfd(len as u64)?;
-        let mapping = Mapping::new(&file, len)?;
         Ok(Self {
-            mapping,
+            mapping: allocate(len)?,
             placements,
+            changed: WriteRecord::new(ranges.to_vec()),
         })
     }
 
@@ -141,35 +231,203 @@ impl GuestMemory {
         placements.map(move |p| (p.guest, base + p.offset as u64))
     }
 
-    /// The `len` bytes at `address`, if all of them are in one range.
-    fn bytes(&self, address: u64, len: usize) -> Option<&[AtomicU8]> {
-        let mut placements = self.placements.iter();
-        let p = placements.find(|p| p.guest.contains(address, len as u64))?;
-        let start = p.offset + usize::try_from(address - p.guest.start()).ok()?;
-        self.mapping.bytes().get(start..start.checked_add(len)?)
+    /// Adds the `len` bytes at `address` to `segments`. They can be in several ranges
+    /// of RAM that follow each other. Returns `None`, without a change, if any byte is
+    /// not RAM.
+    #[must_use]
+    pub(crate) fn append(&self, segments: &mut Segments, address: u64, len: u64) -> Option<()> {
+        let end = address.checked_add(len)?;
+        let total = segments.len.checked_add(len)?;
+        let before = segments.list.len();
+        let mut next = address;
+        while next < end {
+            let mut placements = self.placements.iter().enumerate();
+            let found = placements.find(|(_, p)| p.guest.contains(next, 1));
+            let Some((placement, p)) = found else {
+                segments.list.truncate(before);
+                return None;
+            };
+            let part_end = end.min(p.guest.end());
+            // Both fit, because the range is a part of the mapping.
+            segments.list.push(Segment {
+                placement,
+                offset: p.offset + (next - p.guest.start()) as usize,
+                len: (part_end - next) as usize,
+            });
+            next = part_end;
+        }
+        segments.len = total;
+        Some(())
     }
 
-    /// Copies `data` to RAM. Returns `None`, without writing, if it does not fit.
-    pub(crate) fn write(&self, address: u64, data: &[u8]) -> Option<()> {
-        for (to, from) in self.bytes(address, data.len())?.iter().zip(data) {
-            to.store(*from, Ordering::Relaxed);
+    /// Checks that the `len` bytes at `address` are RAM.
+    pub(crate) fn segments(&self, address: u64, len: u64) -> Option<Segments> {
+        let mut segments = Segments::default();
+        self.append(&mut segments, address, len)?;
+        Some(segments)
+    }
+
+    /// The bytes of a segment.
+    fn bytes(&self, segment: Segment) -> &[AtomicU8] {
+        let bytes = self.mapping.bytes(segment.offset, segment.len);
+        debug_assert!(bytes.is_some(), "segment of another memory");
+        bytes.unwrap_or_default()
+    }
+
+    /// Copies `data` to `offset` of `segments`. Returns `None`, without writing, if it
+    /// does not fit.
+    #[must_use]
+    pub(crate) fn write_at(&self, segments: &Segments, offset: u64, data: &[u8]) -> Option<()> {
+        let mut rest = data.iter();
+        for segment in segments.part(offset, data.len() as u64)? {
+            for (to, from) in self.bytes(segment).iter().zip(&mut rest) {
+                to.store(*from, Ordering::Relaxed);
+            }
+            self.record_write(segment);
         }
-        self.record_write(address, data.len());
         Some(())
+    }
+
+    /// Fills `data` from `offset` of `segments`. Returns `None` if they are too short.
+    #[must_use]
+    pub(crate) fn read_at(&self, segments: &Segments, offset: u64, data: &mut [u8]) -> Option<()> {
+        let mut rest = data;
+        for segment in segments.part(offset, rest.len() as u64)? {
+            let (part, after) = rest.split_at_mut_checked(segment.len)?;
+            for (from, to) in self.bytes(segment).iter().zip(part) {
+                *to = from.load(Ordering::Relaxed);
+            }
+            rest = after;
+        }
+        Some(())
+    }
+
+    /// The number at `offset` of `segments`, if it is inside and aligned.
+    fn u16(&self, segments: &Segments, offset: u64) -> Option<(Segment, &AtomicU16)> {
+        // Ranges of RAM consist of pages, so an aligned number is in one segment.
+        let segment = segments.part(offset, 2)?.next().filter(|s| s.len == 2)?;
+        Some((segment, self.mapping.u16(segment.offset)?))
+    }
+
+    /// Reads a number in one access. Later reads of this thread stay after it
+    /// (`Acquire`).
+    #[must_use]
+    pub(crate) fn load_u16(&self, segments: &Segments, offset: u64) -> Option<u16> {
+        let (_, number) = self.u16(segments, offset)?;
+        Some(u16::from_le(number.load(Ordering::Acquire)))
+    }
+
+    /// Writes a number in one access. Earlier accesses of this thread stay before it
+    /// (`Release`).
+    #[must_use]
+    pub(crate) fn store_u16(&self, segments: &Segments, offset: u64, value: u16) -> Option<()> {
+        let (segment, number) = self.u16(segments, offset)?;
+        number.store(value.to_le(), Ordering::Release);
+        self.record_write(segment);
+        Some(())
+    }
+
+    /// Adds up to `max` host ranges for `len` bytes from `offset` of `segments`, for
+    /// use by the kernel. Returns how many bytes they cover.
+    ///
+    /// Whoever passes them to the kernel must keep this memory until the kernel is
+    /// done, and must record what the kernel wrote.
+    #[must_use]
+    pub(crate) fn host_ranges(
+        &self,
+        segments: &Segments,
+        offset: u64,
+        len: u64,
+        max: usize,
+    ) -> Option<(Vec<libc::iovec>, u64)> {
+        let mut covered = 0;
+        let mut ranges = Vec::new();
+        for segment in segments.part(offset, len)?.take(max) {
+            let bytes = self.bytes(segment);
+            covered += bytes.len() as u64;
+            ranges.push(libc::iovec {
+                // The bytes are atomics, so writing through this pointer is allowed.
+                iov_base: bytes.as_ptr().cast_mut().cast(),
+                iov_len: bytes.len(),
+            });
+        }
+        Some((ranges, covered))
+    }
+
+    /// Records that the kernel may have written `len` bytes from `offset` of
+    /// `segments`. Called after the kernel is done. A part outside is ignored.
+    pub(crate) fn record_kernel_write(&self, segments: &Segments, offset: u64, len: u64) {
+        let len = len.min(segments.len.saturating_sub(offset));
+        for segment in segments.part(offset, len).into_iter().flatten() {
+            self.record_write(segment);
+        }
     }
 
     /// Records changed pages. Called after the bytes are written, with the length
     /// that was written (S-M6).
+    fn record_write(&self, segment: Segment) {
+        let start = self.placements.get(segment.placement).map(|p| p.offset);
+        let offset = segment.offset - start.unwrap_or_default();
+        self.changed
+            .record(segment.placement, offset as u64, segment.len as u64);
+    }
+
+    /// Starts to record the pages that the VMM changes. After this returns, copying
+    /// pages can start (S-Q8).
+    #[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be saved"))]
+    pub(crate) fn start_recording(&self) {
+        self.changed.enable();
+    }
+
+    /// Stops to record changed pages.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be saved"))]
+    pub(crate) fn stop_recording(&self) {
+        self.changed.disable();
+    }
+
+    /// Returns the pages changed since the last call. The caller must read the pages
+    /// after this, not before.
     ///
-    /// Nothing reads the record until VMs can be saved, so it is not kept yet.
-    fn record_write(&self, _address: u64, _len: usize) {}
+    /// Writes of the kernel are recorded when their request is finished. The last
+    /// call must therefore come after the devices have stopped (S-Q8).
+    #[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be saved"))]
+    pub(crate) fn take_changed_pages(&self) -> Vec<ChangedPages> {
+        self.changed.take()
+    }
+
+    /// Copies `data` to RAM. Returns `None`, without writing, if it does not fit.
+    #[must_use]
+    pub(crate) fn write(&self, address: u64, data: &[u8]) -> Option<()> {
+        self.write_at(&self.segments(address, data.len() as u64)?, 0, data)
+    }
 
     /// Fills `data` from RAM. Returns `None` if the range is not inside it.
+    #[must_use]
     pub(crate) fn read(&self, address: u64, data: &mut [u8]) -> Option<()> {
-        for (from, to) in self.bytes(address, data.len())?.iter().zip(data) {
-            *to = from.load(Ordering::Relaxed);
+        self.read_at(&self.segments(address, data.len() as u64)?, 0, data)
+    }
+}
+
+/// Accesses of a guest, which the VMM does not see and therefore does not record.
+#[cfg(test)]
+impl GuestMemory {
+    pub(crate) fn guest_write(&self, address: u64, data: &[u8]) {
+        let segments = self.segments(address, data.len() as u64).unwrap();
+        let bytes = segments.list.iter().flat_map(|&s| self.bytes(s));
+        for (to, from) in bytes.zip(data) {
+            to.store(*from, Ordering::Relaxed);
         }
-        Some(())
+    }
+
+    pub(crate) fn guest_store_u16(&self, address: u64, value: u16) {
+        let segments = self.segments(address, 2).unwrap();
+        let (_, number) = self.u16(&segments, 0).unwrap();
+        number.store(value.to_le(), Ordering::Release);
+    }
+
+    pub(crate) fn guest_load_u16(&self, address: u64) -> u16 {
+        self.load_u16(&self.segments(address, 2).unwrap(), 0)
+            .unwrap()
     }
 }
 
@@ -186,6 +444,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no memfd")]
     fn size_of_the_file_is_sealed() {
         let file = sealed_memfd(0x2000).unwrap();
         // SAFETY: the call has no memory operand.
@@ -201,16 +460,20 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri has no memfd")]
     fn mapping_shares_the_file() {
         use std::os::unix::fs::FileExt;
         let file = sealed_memfd(0x1000).unwrap();
         let mapping = Mapping::new(&file, 0x1000).unwrap();
         file.write_all_at(&[7], 5).unwrap();
-        assert_eq!(mapping.bytes()[5].load(Ordering::Relaxed), 7);
+        assert_eq!(mapping.bytes(5, 1).unwrap()[0].load(Ordering::Relaxed), 7);
+        assert!(mapping.bytes(0x1000, 0).is_some());
+        assert!(mapping.bytes(0xfff, 2).is_none());
+        assert!(mapping.bytes(usize::MAX, 2).is_none());
     }
 
     #[test]
-    fn access_stays_inside_one_range() {
+    fn access_does_not_cross_a_gap() {
         let ram = memory(&[(0x1000, 0x1000), (0x8000, 0x1000)]);
         let mut two = [0xff; 2];
 
@@ -232,6 +495,84 @@ mod tests {
         assert_eq!(two, [1, 2]);
         ram.read(0x8000, &mut two).unwrap();
         assert_eq!(two, [3, 4]);
+    }
+
+    #[test]
+    fn access_crosses_adjacent_ranges() {
+        // In guest order, the middle range is last in the file.
+        let ram = memory(&[(0x1000, 0x1000), (0x3000, 0x1000), (0x2000, 0x1000)]);
+        ram.start_recording();
+        let data: Vec<u8> = (0..0x1004u32).map(|i| (i % 251) as u8 + 1).collect();
+        ram.write(0x1ffe, &data).unwrap();
+        let mut copy = vec![0; data.len()];
+        ram.read(0x1ffe, &mut copy).unwrap();
+        assert_eq!(copy, data);
+        for (address, index) in [(0x1fff, 1), (0x2000, 2), (0x2fff, 0x1001), (0x3001, 0x1003)] {
+            let mut byte = [0];
+            ram.read(address, &mut byte).unwrap();
+            assert_eq!(byte, [data[index]], "{address:#x}");
+        }
+        let changed = ram.take_changed_pages();
+        let mut pages: Vec<_> = changed.iter().flat_map(ChangedPages::addresses).collect();
+        pages.sort_unstable();
+        assert_eq!(pages, [0x1000, 0x2000, 0x3000]);
+
+        assert!(ram.write(0x3fff, &[1, 1]).is_none());
+        assert!(ram.write(0xfff, &[1; 0x3001]).is_none());
+        assert_eq!(
+            ram.take_changed_pages()
+                .iter()
+                .map(|c| c.addresses().count())
+                .sum::<usize>(),
+            0
+        );
+    }
+
+    #[test]
+    fn parts_of_segments() {
+        let ram = memory(&[(0x1000, 0x1000), (0x2000, 0x1000)]);
+        let mut segments = ram.segments(0x1ffc, 8).unwrap();
+        ram.append(&mut segments, 0x1000, 0).unwrap();
+        ram.append(&mut segments, 0x1000, 3).unwrap();
+        assert!(ram.append(&mut segments, 0x2ffc, 5).is_none());
+        assert_eq!(segments.len(), 11);
+
+        ram.write_at(&segments, 0, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+            .unwrap();
+        for offset in 0..=11u8 {
+            for len in 0..=11 - offset {
+                let mut data = vec![0; len.into()];
+                ram.read_at(&segments, offset.into(), &mut data).unwrap();
+                let expected: Vec<u8> = (offset + 1..=offset + len).collect();
+                assert_eq!(data, expected);
+                let (ranges, covered) = ram
+                    .host_ranges(&segments, offset.into(), len.into(), 9)
+                    .unwrap();
+                assert_eq!(covered, u64::from(len));
+                assert!(ranges.iter().all(|range| range.iov_len != 0));
+            }
+        }
+        let (ranges, covered) = ram.host_ranges(&segments, 2, 9, 2).unwrap();
+        assert_eq!((ranges.len(), covered), (2, 6));
+        assert!(ram.host_ranges(&segments, 2, 10, 2).is_none());
+        assert!(ram.write_at(&segments, 11, &[1]).is_none());
+        assert!(ram.write_at(&segments, u64::MAX, &[1]).is_none());
+        assert!(ram.read_at(&segments, 10, &mut [0, 0]).is_none());
+    }
+
+    #[test]
+    fn numbers_are_aligned_and_little_endian() {
+        let ram = memory(&[(0x1000, 0x1000)]);
+        let segments = ram.segments(0x1ff0, 0x10).unwrap();
+        ram.store_u16(&segments, 14, 0x1234).unwrap();
+        let mut bytes = [0; 2];
+        ram.read(0x1ffe, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x34, 0x12]);
+        assert_eq!(ram.load_u16(&segments, 14), Some(0x1234));
+        assert_eq!(ram.load_u16(&segments, 13), None);
+        assert_eq!(ram.load_u16(&segments, 15), None);
+        assert_eq!(ram.load_u16(&segments, 16), None);
+        assert!(ram.store_u16(&segments, 1, 1).is_none());
     }
 
     #[test]

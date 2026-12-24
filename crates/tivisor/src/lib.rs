@@ -16,6 +16,7 @@ pub mod bus;
 pub mod config_space;
 pub mod control;
 mod cpuid;
+mod dirty;
 pub mod host;
 pub mod interrupts;
 mod ioapic;
@@ -26,4 +27,9 @@ pub mod power;
 pub mod range_map;
 pub mod serial;
 pub mod vcpu;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, unused_imports, reason = "used by the first virtio device")
+)]
+mod virtqueue;
 pub mod vm;

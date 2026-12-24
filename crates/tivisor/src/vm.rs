@@ -39,7 +39,7 @@ pub enum VmError {
         /// Number of physical address bits that guests can use on this host.
         bits: u32,
     },
-    /// The range is not inside one range of guest RAM.
+    /// A part of the range is not guest RAM.
     NotRam {
         /// Guest physical address of the range.
         address: u64,
@@ -82,11 +82,12 @@ pub(crate) fn kvm_error(operation: &'static str) -> impl FnOnce(kvm_ioctls::Erro
 
 /// What must live as long as any file descriptor of the VM.
 ///
-/// Fields drop in this order: the VM is closed before its RAM is unmapped.
+/// Fields drop in this order: the VM is closed before its RAM is unmapped. Devices
+/// can share the RAM and keep it for longer, never for less.
 #[derive(Debug)]
 struct VmResources {
     fd: VmFd,
-    ram: GuestMemory,
+    ram: Arc<GuestMemory>,
 }
 
 /// A VM without vCPUs.
@@ -145,6 +146,7 @@ impl VmBuilder {
             // `VmResources` closes every descriptor of the VM first.
             unsafe { fd.set_user_memory_region(slot) }.map_err(kvm_error("register guest RAM"))?;
         }
+        let ram = Arc::new(ram);
         let resources = Arc::new(VmResources { fd, ram });
         let interrupts =
             Interrupts::new(VmKeepAlive(Arc::clone(&resources))).map_err(VmError::StartThread)?;
@@ -224,17 +226,44 @@ impl Vm {
         Ok(Vcpu::new(id, fd, vm, self.interrupts.clone()))
     }
 
-    /// Copies `data` to guest RAM. All of it must be inside one range of RAM.
+    /// The RAM, for devices.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by the first virtio device")
+    )]
+    pub(crate) fn ram(&self) -> Arc<GuestMemory> {
+        Arc::clone(&self.resources.ram)
+    }
+
+    /// Copies `data` to guest RAM. All of it must be RAM.
     pub fn write_ram(&self, address: u64, data: &[u8]) -> Result<(), VmError> {
         let len = data.len();
         let result = self.resources.ram.write(address, data);
         result.ok_or(VmError::NotRam { address, len })
     }
 
-    /// Fills `data` from guest RAM. All of it must be inside one range of RAM.
+    /// Fills `data` from guest RAM. All of it must be RAM.
     pub fn read_ram(&self, address: u64, data: &mut [u8]) -> Result<(), VmError> {
         let len = data.len();
         let result = self.resources.ram.read(address, data);
         result.ok_or(VmError::NotRam { address, len })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_can_keep_the_ram() {
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(64 << 20).unwrap();
+        let vm = VmBuilder::new(&host, &map).unwrap().build();
+        let ram = vm.ram();
+        vm.write_ram(0x1000, &[7]).unwrap();
+        drop(vm);
+        let mut byte = [0];
+        ram.read(0x1000, &mut byte).unwrap();
+        assert_eq!(byte, [7]);
     }
 }
