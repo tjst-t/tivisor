@@ -4,17 +4,26 @@
 //! The vCPU clears `immediate_exit` before it looks for a request. Whatever the timing,
 //! the vCPU finds the request before it enters `KVM_RUN`, or `KVM_RUN` finds
 //! `immediate_exit`, or the signal interrupts `KVM_RUN`.
+//!
+//! The signal carries no information. A second one is dropped while the first is still
+//! pending, but that loses nothing: the thread receives the first one after the second
+//! sender has recorded its request, so it finds that request too.
 
-use std::io;
+use std::io::{self, Write};
 use std::mem::{MaybeUninit, offset_of};
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
+use std::time::Duration;
 
 use kvm_bindings::kvm_run;
 
 use crate::vm::VmKeepAlive;
+
+/// How long to wait for a vCPU before sending a request again. One request is enough
+/// unless the host refuses to send the signal, which should not happen.
+pub(crate) const REPEAT: Duration = Duration::from_secs(1);
 
 /// The field `immediate_exit` of a vCPU.
 ///
@@ -81,6 +90,8 @@ struct Shared {
     /// The thread that runs the vCPU at the moment. The lock is held while a signal is
     /// sent, so the thread still exists then.
     thread: Mutex<Option<libc::pthread_t>>,
+    /// How many signals the host refused to send.
+    failed: AtomicU64,
     // The mapping keeps the VM alive in KVM, so its RAM has to stay too.
     _vm: VmKeepAlive,
 }
@@ -103,6 +114,7 @@ impl StopHandle {
             requested: AtomicBool::new(false),
             immediate_exit: ImmediateExit::new(vcpu)?,
             thread: Mutex::new(None),
+            failed: AtomicU64::new(0),
             _vm: vm,
         })))
     }
@@ -111,16 +123,29 @@ impl StopHandle {
     /// [`Stop::Requested`](crate::vcpu::Stop::Requested).
     ///
     /// The request stays until [`Self::withdraw`]. If the vCPU is not running, its next
-    /// run ends before it executes any instruction. Calling this once is enough.
+    /// run ends before it executes any instruction.
+    ///
+    /// Calling this once is enough, unless the host refuses to send the signal
+    /// ([`Self::failed_signals`]). Whoever waits for the vCPU should therefore call this
+    /// again after some time.
     pub fn request(&self) {
         self.0.requested.store(true, Ordering::Release);
         self.0.immediate_exit.get().store(1, Ordering::Release);
-        if let Some(thread) = *self.0.thread() {
+        let error = match *self.0.thread() {
             // SAFETY: the thread is alive, because it has to take the lock before it
             // ends.
-            let result = unsafe { libc::pthread_kill(thread, signal()) };
-            debug_assert_eq!(result, 0);
+            Some(thread) => unsafe { libc::pthread_kill(thread, SIGNAL) },
+            None => 0,
+        };
+        if error != 0 {
+            self.0.failed.fetch_add(1, Ordering::Relaxed);
+            warn_once(&io::Error::from_raw_os_error(error));
         }
+    }
+
+    /// How many signals to this vCPU the host refused to send.
+    pub fn failed_signals(&self) -> u64 {
+        self.0.failed.load(Ordering::Relaxed)
     }
 
     /// Lets the vCPU run again.
@@ -164,8 +189,22 @@ impl Drop for Running<'_> {
 }
 
 /// The signal that interrupts `KVM_RUN`. The process must not use it for anything else.
-fn signal() -> libc::c_int {
-    libc::SIGRTMIN()
+///
+/// It is not a real-time signal, because the host refuses to send those when all processes
+/// of the user together have too many pending signals (`RLIMIT_SIGPENDING`).
+const SIGNAL: libc::c_int = libc::SIGUSR1;
+
+/// Tells the operator once that a signal was not sent. It is sent again, so one message
+/// for the process is enough.
+fn warn_once(error: &io::Error) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        // Unlike `eprintln`, this does not panic when stderr is closed.
+        let _ = writeln!(
+            io::stderr(),
+            "warning: cannot send the signal that stops a vCPU: {error}; trying again"
+        );
+    }
 }
 
 /// Gives the signal a handler and lets the calling thread receive it.
@@ -182,7 +221,7 @@ fn accept_signal() {
             action.sa_sigaction = ignore as extern "C" fn(libc::c_int) as usize;
             // System calls of devices continue. This has no effect on KVM_RUN.
             action.sa_flags = libc::SA_RESTART;
-            libc::sigaction(signal(), &action, ptr::null_mut())
+            libc::sigaction(SIGNAL, &action, ptr::null_mut())
         };
         assert_eq!(result, 0, "the signal exists");
     });
@@ -191,7 +230,7 @@ fn accept_signal() {
     // SAFETY: `sigemptyset` initializes the set before it is used.
     unsafe {
         libc::sigemptyset(signals.as_mut_ptr());
-        libc::sigaddset(signals.as_mut_ptr(), signal());
+        libc::sigaddset(signals.as_mut_ptr(), SIGNAL);
         libc::pthread_sigmask(libc::SIG_UNBLOCK, signals.as_ptr(), ptr::null_mut());
     }
 }

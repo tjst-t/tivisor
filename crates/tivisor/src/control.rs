@@ -18,6 +18,7 @@ use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
 use crate::host_work::{HostWork, UnfinishedIo, Wake};
 use crate::pci_layout::NotDetached;
+use crate::stop::REPEAT;
 
 /// How long a BAR has to be hidden before that is reported. It is normal for a moment
 /// while the guest moves several BARs (D-27).
@@ -42,10 +43,13 @@ pub enum Outcome {
 /// Dropped without an answer when the VM ends.
 type Reply = mpsc::Sender<()>;
 
+/// Asks the vCPUs again to end.
+type RepeatEnd = Box<dyn Fn() + Send>;
+
 enum Request {
     Change(ConfigChange, Reply),
     AllowDelays(bool),
-    AbandonWaits,
+    End(RepeatEnd),
     /// Look again at what is waited for.
     Wake,
 }
@@ -106,8 +110,11 @@ impl ControlHandle {
     /// From now on, a request that would have to wait ends with [`Outcome::Terminated`]
     /// at once, and so do those that wait already. Without this, I/O that never ends
     /// would keep the vCPUs from ending.
-    pub(crate) fn abandon_waits(&self) {
-        let _ = self.requests.send(Request::AbandonWaits);
+    ///
+    /// The vCPUs were asked to end. The control thread calls `repeat` from time to time
+    /// as long as it runs, because its owner may wait for its end and nothing else.
+    pub(crate) fn begin_end(&self, repeat: impl Fn() + Send + 'static) {
+        let _ = self.requests.send(Request::End(Box::new(repeat)));
     }
 
     /// The delays until now.
@@ -290,8 +297,9 @@ pub struct Control {
     wake: Weak<mpsc::Sender<Request>>,
     limits: Limits,
     delays_allowed: bool,
-    /// Whether the VM is ending, so that no request may wait.
-    waits_abandoned: bool,
+    /// Set when the VM is ending, so that no request may wait. The time is that of the
+    /// next call.
+    ending: Option<(Instant, RepeatEnd)>,
     /// At most one for each vCPU.
     waiting: Vec<Waiting>,
     io: Vec<Io>,
@@ -329,7 +337,7 @@ impl Control {
             wake,
             limits,
             delays_allowed: true,
-            waits_abandoned: false,
+            ending: None,
             waiting: Vec::new(),
             io: Vec::new(),
             hidden: BTreeMap::new(),
@@ -392,7 +400,9 @@ impl Control {
                 Ok(Request::Change(ConfigChange::Reset, _)) => return ControlEnd::ResetRequested,
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,
                 Ok(Request::AllowDelays(allowed)) => self.delays_allowed = allowed,
-                Ok(Request::AbandonWaits) => self.waits_abandoned = true,
+                Ok(Request::End(repeat)) => {
+                    self.ending = Some((Instant::now() + REPEAT, repeat));
+                }
                 Ok(Request::Wake) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return ControlEnd::Unused,
@@ -401,6 +411,16 @@ impl Control {
             self.answer_requests(now);
             self.report_hidden(now);
             self.report_io(now);
+            self.repeat_end(now);
+        }
+    }
+
+    fn repeat_end(&mut self, now: Instant) {
+        if let Some((time, repeat)) = &mut self.ending
+            && now >= *time
+        {
+            repeat();
+            *time = now + REPEAT;
         }
     }
 
@@ -458,6 +478,7 @@ impl Control {
         delays
             .chain(hidden.filter_map(|(bar, &since)| Some(self.hidden_event_time(bar, since?))))
             .chain(io.map(|io| self.io_event_time(io)))
+            .chain(self.ending.iter().map(|(time, _)| *time))
             .min()
     }
 
@@ -487,7 +508,7 @@ impl Control {
             // The requester waits for the answer, unless its thread panicked.
             let _ = waiting.reply.send(());
         }
-        if self.waits_abandoned {
+        if self.ending.is_some() {
             // Without an answer, a request ends with `Outcome::Terminated`.
             self.waiting.clear();
         }
@@ -1004,7 +1025,7 @@ mod tests {
         let ([one, _two], handle, off, ended) = busy_bus_master();
         let waiting = send(&handle, off);
         assert!(is_waiting(&waiting));
-        handle.abandon_waits();
+        handle.begin_end(|| {});
         assert_eq!(waiting.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
         // Later requests do not wait either.
         let late = send(&handle, off);

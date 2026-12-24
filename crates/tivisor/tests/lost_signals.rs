@@ -1,0 +1,255 @@
+//! The VM stops and ends although signals cannot be sent (S-V4, S-V6).
+//!
+//! This program replaces two functions of the C library, so that they can fail. That is
+//! why these tests are in a file of their own.
+
+use std::cell::Cell;
+use std::ffi::{CStr, c_void};
+use std::mem::transmute;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::time::Duration;
+
+use tivisor::address_map::AddressMap;
+use tivisor::bus::DeviceBus;
+use tivisor::control::{Control, ControlEnd, Event, ResetReason};
+use tivisor::host::Host;
+use tivisor::machine::End;
+use tivisor::topology::Topology;
+use tivisor::vcpu::Vcpu;
+use tivisor::vcpu_threads::VcpuThreads;
+use tivisor::vm::{Vm, VmBuilder, VmError};
+
+#[macro_use]
+mod common;
+#[path = "common/boot.rs"]
+mod boot;
+#[path = "common/remote.rs"]
+mod remote;
+use remote::{Remote, TIMEOUT};
+
+/// The next function with this name after the one in this program.
+fn original(name: &CStr) -> *mut c_void {
+    // SAFETY: the name is a valid string.
+    let function = unsafe { libc::dlsym(libc::RTLD_NEXT, name.as_ptr()) };
+    assert!(!function.is_null());
+    function
+}
+
+/// The threads whose first signal was refused. `None` while signals work.
+static REFUSED: Mutex<Option<Vec<libc::pthread_t>>> = Mutex::new(None);
+
+fn refused() -> MutexGuard<'static, Option<Vec<libc::pthread_t>>> {
+    REFUSED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// # Safety
+///
+/// As for the function of the C library.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_kill(thread: libc::pthread_t, signal: libc::c_int) -> libc::c_int {
+    if let Some(threads) = &mut *refused()
+        && !threads.contains(&thread)
+    {
+        threads.push(thread);
+        return libc::EAGAIN;
+    }
+    type Function = unsafe extern "C" fn(libc::pthread_t, libc::c_int) -> libc::c_int;
+    // SAFETY: this is the type of the function, and the caller keeps its conditions.
+    unsafe { transmute::<*mut c_void, Function>(original(c"pthread_kill"))(thread, signal) }
+}
+
+thread_local! {
+    /// How many threads this thread can still create.
+    static THREADS_LEFT: Cell<u32> = const { Cell::new(u32::MAX) };
+}
+
+type Start = extern "C" fn(*mut c_void) -> *mut c_void;
+
+/// # Safety
+///
+/// As for the function of the C library.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_create(
+    thread: *mut libc::pthread_t,
+    attributes: *const libc::pthread_attr_t,
+    start: Start,
+    argument: *mut c_void,
+) -> libc::c_int {
+    let left = THREADS_LEFT.get();
+    if left == 0 {
+        return libc::EAGAIN;
+    }
+    THREADS_LEFT.set(left - 1);
+    type Function = unsafe extern "C" fn(
+        *mut libc::pthread_t,
+        *const libc::pthread_attr_t,
+        Start,
+        *mut c_void,
+    ) -> libc::c_int;
+    // SAFETY: as in `pthread_kill`.
+    unsafe {
+        transmute::<*mut c_void, Function>(original(c"pthread_create"))(
+            thread, attributes, start, argument,
+        )
+    }
+}
+
+/// While this exists, the first signal to each thread fails. Only one test at a time can
+/// have it.
+struct Failures(#[expect(dead_code, reason = "held until the drop")] MutexGuard<'static, ()>);
+
+impl Failures {
+    fn begin() -> Self {
+        static ONE_TEST: Mutex<()> = Mutex::new(());
+        let guard = ONE_TEST.lock().unwrap_or_else(PoisonError::into_inner);
+        *refused() = Some(Vec::new());
+        Self(guard)
+    }
+
+    /// Returns how many signals have failed, and begins again.
+    fn take(&self) -> usize {
+        refused().replace(Vec::new()).unwrap().len()
+    }
+}
+
+impl Drop for Failures {
+    fn drop(&mut self) {
+        *refused() = None;
+    }
+}
+
+/// The first vCPU executes `code`, and the others wait for SIPI.
+fn small_vm(vcpus: u32, code: &[u8]) -> (Vm, Vec<Vcpu>) {
+    const CODE: u64 = 0x1000;
+    let host = Host::open().expect("these tests need a host that passes `tivisor check`");
+    let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+    let vm = VmBuilder::new(&host, &map, Topology::one_package(vcpus)).unwrap();
+    let vm = vm.build();
+    vm.write_ram(CODE, code).unwrap();
+    let mut vcpus = vm.create_vcpus().unwrap();
+    let mut r = vcpus[0].registers().unwrap();
+    (r.special.cs.selector, r.special.cs.base) = (0, 0);
+    (r.general.rip, r.general.rflags) = (CODE, 2);
+    vcpus[0].set_registers(&r).unwrap();
+    (vm, vcpus)
+}
+
+/// Time for the vCPUs to get into `KVM_RUN`. Only there do they need a signal.
+const SETTLE: Duration = Duration::from_millis(200);
+
+#[test]
+fn a_pause_and_the_end_repeat_a_signal_that_failed() {
+    let failures = Failures::begin();
+    let (vm, vcpus) = small_vm(3, &[0xeb, 0xfe]); // jmp to itself
+    let stops: Vec<_> = vcpus.iter().map(Vcpu::stop_handle).collect();
+    let (bus, editor) = DeviceBus::new(vm.address_map().clone());
+    let (handle, control) = Control::new(editor);
+    let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), handle).unwrap();
+    threads.resume(TIMEOUT).unwrap();
+    std::thread::sleep(SETTLE);
+    threads.pause(TIMEOUT).unwrap();
+    let count = failures.take();
+    assert!(count > 0);
+    let recorded = || stops.iter().map(|s| s.failed_signals()).sum::<u64>();
+    assert_eq!(recorded(), count as u64);
+
+    threads.resume(TIMEOUT).unwrap();
+    std::thread::sleep(SETTLE);
+    let ended = threads.end(TIMEOUT).unwrap();
+    assert!(ended.failures.is_empty(), "{:?}", ended.failures);
+    assert_eq!(recorded(), (count + failures.take()) as u64);
+    drop(control);
+}
+
+/// The owner only waits for the control thread. Nobody has called `end`.
+#[test]
+fn the_control_thread_returns_although_signals_failed() {
+    // lidt [0x1010]; int3: a triple fault. The other vCPUs are in `KVM_RUN` before that,
+    // because the first one counts for a while.
+    const CODE: &[u8] = &[
+        0x66, 0xb9, 0, 0, 0, 0x10, // mov ecx, 1 << 28
+        0x66, 0x49, // dec ecx
+        0x75, 0xfc, // jnz to the line above
+        0x0f, 0x01, 0x1e, 0x00, 0x20, 0xcc, // lidt [0x2000]; int3
+    ];
+    let failures = Failures::begin();
+    let (vm, vcpus) = small_vm(3, CODE);
+    let (bus, editor) = DeviceBus::new(vm.address_map().clone());
+    let (handle, control) = Control::new(editor);
+    let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), handle).unwrap();
+    let (sender, end) = mpsc::channel();
+    std::thread::spawn(move || sender.send(control.run()));
+    threads.resume(TIMEOUT).unwrap();
+    assert_eq!(end.recv_timeout(TIMEOUT), Ok(ControlEnd::Unused));
+    assert!(failures.take() > 0);
+    assert_eq!(threads.end(TIMEOUT).unwrap().failures.len(), 1);
+}
+
+/// Dropping the threads does not wait, but they end.
+#[test]
+fn the_threads_end_after_a_drop_although_signals_failed() {
+    let failures = Failures::begin();
+    let (vm, vcpus) = small_vm(3, &[0xeb, 0xfe]);
+    let (bus, editor) = DeviceBus::new(vm.address_map().clone());
+    let (handle, control) = Control::new(editor);
+    let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), handle).unwrap();
+    threads.resume(TIMEOUT).unwrap();
+    std::thread::sleep(SETTLE);
+    drop(threads);
+    let (sender, end) = mpsc::channel();
+    std::thread::spawn(move || sender.send(control.run()));
+    assert_eq!(end.recv_timeout(TIMEOUT), Ok(ControlEnd::Unused));
+    assert!(failures.take() > 0);
+}
+
+/// Every way in which a machine ends its vCPUs.
+#[test]
+fn a_machine_resets_and_ends_although_signals_failed() {
+    use ResetReason::{Guest, Operator, TripleFault};
+    let failures = Failures::begin();
+    let mut guest = Remote::new(3);
+    let actions: [(fn(&Remote), _); 3] = [
+        (|guest| assert!(guest.handle.reset()), Operator),
+        (|guest| guest.last_out8(0xcf9, 0x06), Guest),
+        (Remote::triple_fault, TripleFault),
+    ];
+    for (act, reason) in actions {
+        std::thread::sleep(SETTLE);
+        failures.take();
+        act(&guest);
+        assert_eq!(guest.event().0, Event::Reset(reason));
+        assert!(failures.take() > 0, "{reason:?}");
+        guest.wait_for_start();
+    }
+    std::thread::sleep(SETTLE);
+    guest.last_out8(0x605, 0x20);
+    let (machine, result, parts) = guest.join();
+    assert_eq!(result.unwrap(), End::PoweredOff);
+    assert!(failures.take() > 0);
+
+    let mut guest = Remote::start((machine, parts));
+    guest.wait_for_start();
+    std::thread::sleep(SETTLE);
+    guest.handle.end();
+    assert_eq!(guest.join().1.unwrap(), End::Requested);
+    assert!(failures.take() > 0);
+}
+
+/// The threads that exist end, although the host has no more.
+#[test]
+fn a_thread_that_cannot_be_created_ends_the_others() {
+    let _failures = Failures::begin();
+    let (sender, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (vm, vcpus) = small_vm(4, &[0xeb, 0xfe]);
+        let (bus, editor) = DeviceBus::new(vm.address_map().clone());
+        let bus = Arc::new(bus);
+        let (handle, control) = Control::new(editor);
+        THREADS_LEFT.set(2);
+        let result = VcpuThreads::new(vcpus, Arc::clone(&bus) as _, handle);
+        assert!(matches!(result, Err(VmError::StartThread(_))));
+        assert_eq!(Arc::strong_count(&bus), 1, "a thread is left");
+        sender.send(control.run()).unwrap();
+    });
+    assert_eq!(result.recv_timeout(TIMEOUT), Ok(ControlEnd::Unused));
+}

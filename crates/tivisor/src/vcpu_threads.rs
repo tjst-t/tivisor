@@ -13,13 +13,9 @@ use std::time::{Duration, Instant};
 
 use crate::bus::Bus;
 use crate::control::ControlHandle;
-use crate::stop::StopHandle;
+use crate::stop::{REPEAT, StopHandle};
 use crate::vcpu::{AbnormalExit, Stop, Vcpu};
 use crate::vm::VmError;
-
-/// How long to wait for an answer before sending a request again. One request should
-/// be enough, so this only limits the damage of an unknown error.
-const REPEAT: Duration = Duration::from_secs(1);
 
 /// What all vCPUs have to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +41,7 @@ type Work = Arc<dyn Fn(&Vcpu) + Send + Sync>;
 
 struct State {
     goal: Goal,
-    /// Indexed like `Shared::stops`.
+    /// Indexed like `Shared::stops`, which is not always the ID.
     phases: Vec<Phase>,
     work: Vec<Option<Work>>,
     /// Dropped at the end, so that it does not keep the control thread waiting.
@@ -59,6 +55,10 @@ struct Shared {
     /// Signalled when a phase changes.
     phase_changed: Condvar,
     stops: Vec<StopHandle>,
+    /// The IDs of the vCPUs.
+    ids: Vec<u32>,
+    /// Held while there is work, because each vCPU has a place for only one.
+    working: Mutex<()>,
 }
 
 impl Shared {
@@ -66,7 +66,7 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn set_goal(&self, goal: Goal) {
+    fn set_goal(self: &Arc<Self>, goal: Goal) {
         let mut state = self.lock();
         if state.goal == Goal::End {
             return;
@@ -76,7 +76,13 @@ impl Shared {
             // Under the lock, so that the last goal is also the last message.
             control.allow_delays(goal == Goal::Run);
             if goal == Goal::End {
-                control.abandon_waits();
+                // Weak, because a control thread that never runs must not keep the VM.
+                let shared = Arc::downgrade(self);
+                control.begin_end(move || {
+                    if let Some(shared) = shared.upgrade() {
+                        shared.request_stops();
+                    }
+                });
             }
         }
         if goal == Goal::End {
@@ -87,19 +93,25 @@ impl Shared {
         if goal != Goal::Run {
             // After the goal, because a vCPU withdraws the request only when it sees the
             // goal to run.
-            self.stops.iter().for_each(StopHandle::request);
+            self.request_stops();
         }
+    }
+
+    /// Those that are not running keep the request until they run.
+    fn request_stops(&self) {
+        self.stops.iter().for_each(StopHandle::request);
     }
 
     /// Waits until every vCPU is in `phase`.
     fn wait_for(&self, phase: Phase, timeout: Duration) -> Result<(), ThreadsError> {
-        let deadline = Instant::now() + timeout;
+        // Without a deadline if it is too far away for the clock.
+        let deadline = Instant::now().checked_add(timeout);
         let mut state = self.lock();
         loop {
             if state.goal == Goal::End && phase != Phase::Ended {
                 return Err(ThreadsError::Ended);
             }
-            let phases = (0u32..).zip(&state.phases);
+            let phases = state.phases.iter().enumerate();
             let missing: Vec<_> = phases
                 .filter(|(_, p)| **p != phase)
                 .map(|(i, _)| i)
@@ -107,9 +119,10 @@ impl Shared {
             if missing.is_empty() {
                 return Ok(());
             }
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.map_or(REPEAT, |d| d.saturating_duration_since(Instant::now()));
             if left.is_zero() {
-                return Err(ThreadsError::NoAnswer(missing));
+                let ids = missing.into_iter().map(|i| self.ids[i]);
+                return Err(ThreadsError::NoAnswer(ids.collect()));
             }
             let (next, result) = self
                 .phase_changed
@@ -117,9 +130,7 @@ impl Shared {
                 .unwrap_or_else(PoisonError::into_inner);
             state = next;
             if result.timed_out() && phase != Phase::Running {
-                missing
-                    .iter()
-                    .for_each(|&i| self.stops[i as usize].request());
+                missing.iter().for_each(|&i| self.stops[i].request());
             }
         }
     }
@@ -155,7 +166,16 @@ impl Shared {
     }
 }
 
-/// Reports the end of a thread, also when a device panicked.
+/// Ends all vCPUs when one has ended, also when a device panicked.
+struct EndOthers(Arc<Shared>);
+
+impl Drop for EndOthers {
+    fn drop(&mut self) {
+        self.0.set_goal(Goal::End);
+    }
+}
+
+/// Reports the end of a thread. Afterwards, the thread does nothing that can take long.
 struct ReportEnd {
     shared: Arc<Shared>,
     index: usize,
@@ -163,7 +183,6 @@ struct ReportEnd {
 
 impl Drop for ReportEnd {
     fn drop(&mut self) {
-        self.shared.set_goal(Goal::End);
         let mut state = self.shared.lock();
         state.phases[self.index] = Phase::Ended;
         // Whoever waits for the result must not wait any longer.
@@ -202,7 +221,8 @@ pub enum ThreadsError {
     /// At least one vCPU has ended, so the others end too. [`VcpuThreads::end`] tells
     /// the reason.
     Ended,
-    /// These vCPUs did not answer in time, for example because a device blocks them.
+    /// The vCPUs with these IDs did not answer in time, for example because a device
+    /// blocks them.
     NoAnswer(Vec<u32>),
 }
 
@@ -222,7 +242,7 @@ impl std::error::Error for ThreadsError {}
 pub enum Failure {
     /// The vCPU cannot continue.
     Abnormal(Box<AbnormalExit>),
-    /// The thread of this vCPU panicked, which is an error of the VMM.
+    /// The thread of the vCPU with this ID panicked, which is an error of the VMM.
     Panicked(u32),
 }
 
@@ -260,6 +280,10 @@ pub struct Ended {
 /// asked for.
 ///
 /// Dropping this value asks the threads to end, but does not wait for them.
+///
+/// If the host refuses to send a signal to a vCPU, the request is repeated until the vCPU
+/// answers. The method that waits does this. While none does,
+/// [`Control::run`](crate::control::Control::run) does it for a request to end.
 pub struct VcpuThreads {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<ThreadResult>>,
@@ -296,19 +320,26 @@ impl VcpuThreads {
             goal_changed: Condvar::new(),
             phase_changed: Condvar::new(),
             stops: vcpus.iter().map(Vcpu::stop_handle).collect(),
+            ids: vcpus.iter().map(Vcpu::id).collect(),
+            working: Mutex::new(()),
         });
         let mut threads = Self {
             shared,
             threads: Vec::with_capacity(vcpus.len()),
         };
         for (index, vcpu) in vcpus.into_iter().enumerate() {
-            debug_assert_eq!(index, vcpu.id() as usize);
             let shared = Arc::clone(&threads.shared);
             let (bus, control) = (Arc::clone(&bus), control.clone());
             let thread = thread::Builder::new()
-                .name(format!("vcpu-{index}"))
+                .name(format!("vcpu-{}", vcpu.id()))
                 .spawn(move || {
+                    // Dropped in the reverse order. Dropping the last reference to a
+                    // device can take long. The time limit of the owner includes that,
+                    // and the control thread does not wait for it.
                     let end = ReportEnd { shared, index };
+                    let bus = bus;
+                    let control = control;
+                    let _others = EndOthers(Arc::clone(&end.shared));
                     run_vcpu(vcpu, index, &end.shared, &*bus, &control)
                 });
             match thread {
@@ -366,7 +397,8 @@ impl VcpuThreads {
             vcpus: Vec::with_capacity(self.threads.len()),
             failures: Vec::new(),
         };
-        for (id, thread) in (0..).zip(std::mem::take(&mut self.threads)) {
+        let threads = std::mem::take(&mut self.threads);
+        for (&id, thread) in self.shared.ids.iter().zip(threads) {
             match thread.join() {
                 Ok((vcpu, result)) => {
                     ended.vcpus.push(vcpu);
@@ -410,10 +442,14 @@ impl fmt::Debug for Shared {
 impl Paused<'_> {
     /// Calls `f` for every vCPU on its own thread, all at the same time. Returns the
     /// results in the order of the IDs, or `None` if a call panicked, which ends the VM.
+    ///
+    /// If several threads call this, one waits for the other.
     pub fn on_each<T: Send + 'static>(
         &self,
         f: impl Fn(&Vcpu) -> T + Send + Sync + 'static,
     ) -> Option<Vec<T>> {
+        let working = self.0.working.lock();
+        let _working = working.unwrap_or_else(PoisonError::into_inner);
         let (sender, results) = mpsc::channel();
         let work: Work = Arc::new(move |vcpu| {
             // The receiver exists until all senders are gone.

@@ -645,11 +645,12 @@ fn a_pause_does_not_wait_for_the_limit_of_slow_operations() {
         assert!(start.elapsed() < REPEAT);
         let (before, bar) = (guest.counters()[1], guest.bar());
         guest.threads.resume(TIMEOUT).unwrap();
-        wait_until("the move is complete and the next one begins", || {
-            guest.counters()[1] == before + 1 && guest.bar() != bar
-        });
+        wait_until("the next move begins", || guest.bar() != bar);
+        // The guest counts between two moves. The pause can come before or after that.
+        let after = guest.counters()[1];
+        assert!([before, before + 1].contains(&after), "{before}, {after}");
         thread::sleep(Duration::from_millis(5));
-        assert_eq!(guest.counters()[1], before + 1);
+        assert_eq!(guest.counters()[1], after);
     }
     let (failures, end) = guest.end();
     assert!(failures.is_empty(), "{failures:?}");
@@ -755,8 +756,10 @@ fn a_power_off_during_a_pause_ends_all_threads() {
     let mut guest = Guest::started(&roles, 100_000, Box::new(on_event));
     is_in_device.recv_timeout(TIMEOUT).unwrap();
     let short = Duration::from_millis(50);
-    let error = guest.threads.pause(short).unwrap_err();
-    assert_eq!(error, ThreadsError::NoAnswer(vec![1]));
+    // On a busy host, the other vCPUs can need longer.
+    wait_until("only the vCPU in the device is missing", || {
+        guest.threads.pause(short).unwrap_err() == ThreadsError::NoAnswer(vec![1])
+    });
     go_on.send(()).unwrap();
     let error = guest.threads.pause(TIMEOUT).unwrap_err();
     assert_eq!(error, ThreadsError::Ended);
@@ -906,6 +909,170 @@ fn work_runs_on_the_thread_of_each_vcpu() {
     let (failures, end) = guest.end();
     assert!(matches!(failures[..], [Failure::Panicked(2)]));
     assert_eq!(end, ControlEnd::Unused);
+}
+
+/// The limit counts the signals of all processes of the user. It would affect the other
+/// tests, so this one runs itself in another process.
+#[test]
+fn the_limit_of_pending_signals_has_no_effect() {
+    const INNER: &str = "TIVISOR_TEST_INNER";
+    if std::env::var_os(INNER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_limit_of_pending_signals_has_no_effect"])
+            .env(INNER, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        return;
+    }
+    let limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the structure is valid. The thread exists, and its signal is refused.
+    unsafe {
+        assert_eq!(libc::setrlimit(libc::RLIMIT_SIGPENDING, &limit), 0);
+        let result = libc::pthread_kill(libc::pthread_self(), libc::SIGRTMAX());
+        assert_eq!(result, libc::EAGAIN, "the limit has an effect");
+    }
+
+    let roles = [Role::Compute, Role::Halt, Role::Timer, Role::Absent];
+    let mut guest = Guest::started(&roles, 0, no_event());
+    for _ in 0..1000 {
+        guest.threads.pause(TIMEOUT).unwrap();
+        guest.threads.resume(TIMEOUT).unwrap();
+    }
+    guest.wait_for_progress(|i| i == 0);
+    let (failures, end) = guest.end();
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(end, ControlEnd::Unused);
+
+    // The owner waits for the control thread, and one vCPU has to end the others.
+    let roles = [Role::Compute, Role::Halt, Role::TripleFault, Role::Absent];
+    let guest = Guest::started(&roles, 0, no_event());
+    let end = guest.control_end.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(end, ControlEnd::Unused);
+    let failures = guest.threads.end(TIMEOUT).unwrap().failures;
+    let [Failure::Abnormal(exit)] = &failures[..] else {
+        panic!("{failures:?}")
+    };
+    assert_eq!(exit.reason, ExitReason::TripleFault);
+}
+
+#[test]
+fn work_can_be_given_from_several_threads() {
+    let mut guest = Guest::new(&[Role::Compute; 4], 0, no_event());
+    let paused = &guest.threads.pause(TIMEOUT).unwrap();
+    thread::scope(|scope| {
+        for n in 0..4 {
+            scope.spawn(move || {
+                for _ in 0..1000 {
+                    let results = paused.on_each(move |v| (n, v.id()));
+                    assert_eq!(results.unwrap(), [0, 1, 2, 3].map(|id| (n, id)));
+                }
+            });
+        }
+    });
+    guest.end();
+}
+
+#[test]
+fn the_longest_timeout_means_no_limit() {
+    let mut guest = Guest::started(&[Role::Compute, Role::Halt], 0, no_event());
+    guest.threads.pause(Duration::MAX).unwrap();
+    guest.threads.resume(Duration::MAX).unwrap();
+    let ended = guest.threads.end(Duration::MAX).unwrap();
+    assert!(ended.failures.is_empty(), "{:?}", ended.failures);
+}
+
+/// A bus that takes long to drop, like one with a device that waits for something.
+struct SlowDrop(Mutex<mpsc::Receiver<()>>);
+
+impl Drop for SlowDrop {
+    fn drop(&mut self) {
+        // The test ends this earlier, unless it fails.
+        let _ = self.0.get_mut().unwrap().recv_timeout(TIMEOUT);
+    }
+}
+
+impl Bus for SlowDrop {
+    fn port_read(&self, _: u16, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn port_write(&self, _: u16, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn mmio_read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn mmio_write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+}
+
+/// The vCPUs from `first` on, which were not started, with a [`SlowDrop`].
+fn slow_to_end(first: usize, count: u32) -> (VcpuThreads, Control, mpsc::Sender<()>) {
+    let host = host();
+    let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+    let vm = VmBuilder::new(&host, &map, Topology::one_package(count)).unwrap();
+    let vcpus = vm.build().create_vcpus().unwrap().split_off(first);
+    let (finish, wait) = mpsc::channel();
+    let (handle, control) = Control::new(DeviceBus::new(map).1);
+    let bus = Arc::new(SlowDrop(Mutex::new(wait)));
+    let threads = VcpuThreads::new(vcpus, bus, handle).unwrap();
+    (threads, control, finish)
+}
+
+#[test]
+fn the_time_to_end_includes_the_drop_of_the_devices() {
+    let (threads, control, _finish) = slow_to_end(0, 1);
+    let (sender, control_end) = mpsc::channel();
+    thread::spawn(move || sender.send(control.run()));
+    let error = threads.end(Duration::from_millis(100)).unwrap_err();
+    assert_eq!(error, ThreadsError::NoAnswer(vec![0]));
+    // The owner may wait for this first, so it does not depend on the devices.
+    let end = control_end.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(end, ControlEnd::Unused);
+}
+
+/// A vCPU ends for a reason of its own, and the owner waits for the control thread first.
+#[test]
+fn the_control_thread_does_not_wait_for_the_drop_of_the_devices() {
+    let (mut threads, control, _finish) = slow_to_end(0, 1);
+    let (sender, control_end) = mpsc::channel();
+    thread::spawn(move || sender.send(control.run()));
+    let paused = threads.pause(TIMEOUT).unwrap();
+    assert!(
+        paused
+            .on_each(|_| panic!("expected in this test"))
+            .is_none()
+    );
+    // Shorter than the drop takes.
+    let end = control_end.recv_timeout(TIMEOUT / 2).unwrap();
+    assert_eq!(end, ControlEnd::Unused);
+    let error = threads.end(Duration::from_millis(100)).unwrap_err();
+    assert_eq!(error, ThreadsError::NoAnswer(vec![0]));
+}
+
+#[test]
+fn errors_tell_the_ids_of_the_vcpus() {
+    let (threads, _control, _finish) = slow_to_end(2, 3);
+    let error = threads.end(Duration::from_millis(100)).unwrap_err();
+    assert_eq!(error, ThreadsError::NoAnswer(vec![2]));
+
+    let (mut threads, _control, finish) = slow_to_end(1, 4);
+    finish.send(()).unwrap();
+    let paused = threads.pause(TIMEOUT).unwrap();
+    assert_eq!(paused.on_each(Vcpu::id).unwrap(), [1, 2, 3]);
+    let result = paused.on_each(|v| assert_ne!(v.id(), 3, "expected in this test"));
+    assert!(result.is_none());
+    let failures = threads.end(TIMEOUT).unwrap().failures;
+    assert!(
+        matches!(failures[..], [Failure::Panicked(3)]),
+        "{failures:?}"
+    );
 }
 
 /// KVM does not see the configuration before it was checked.

@@ -622,7 +622,7 @@ impl Kicker {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = count_signal as extern "C" fn(libc::c_int) as usize;
             assert_eq!(
-                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
                 0
             );
             Self(libc::pthread_self())
@@ -631,7 +631,7 @@ impl Kicker {
 
     fn kick(&self) {
         // SAFETY: callers send only from scoped threads, which the target joins.
-        assert_eq!(unsafe { libc::pthread_kill(self.0, libc::SIGUSR1) }, 0);
+        assert_eq!(unsafe { libc::pthread_kill(self.0, libc::SIGUSR2) }, 0);
     }
 }
 
