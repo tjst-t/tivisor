@@ -112,6 +112,8 @@ struct Item {
     /// Whether every saved state has it, because the CPUID offers its feature or Linux 6.12
     /// lists it. A state from an older kernel can lack what only a newer KVM lists.
     required: bool,
+    /// Whether KVM does not list it. It may refuse the MSR then.
+    unlisted: bool,
 }
 
 enum Register {
@@ -161,11 +163,12 @@ fn of_features(bit: &impl Fn(u32, u32, Register, u32) -> bool, cpuid: &CpuId) ->
     // TSC_AUX: RDTSCP or RDPID.
     let tsc_aux = bit(0x8000_0001, 0, Register::Edx, 27) || bit(7, 0, Register::Ecx, 22);
     add(tsc_aux, &one(0xc000_0103));
-    // Its bits are in different leaves for Intel and AMD.
+    // Its bits are in different leaves for Intel and AMD. IBPB, bit 12 of AMD, does not belong
+    // to it.
     let spec_ctrl = [26, 27, 31]
         .map(|b| bit(7, 0, Register::Edx, b))
         .contains(&true)
-        || [12, 14, 15, 24]
+        || [14, 15, 24]
             .map(|b| bit(0x8000_0008, 0, Register::Ebx, b))
             .contains(&true);
     add(spec_ctrl, &one(0x48));
@@ -240,8 +243,8 @@ impl MsrList {
             0x4b56_4d01..=0x4b56_4d07 => true,
             _ => false,
         };
-        let listed = listed.iter().map(|&i| (i, is_important(i)));
-        let mut items: BTreeMap<u32, bool> = listed.collect();
+        let important = listed.iter().map(|&i| (i, is_important(i)));
+        let mut items: BTreeMap<u32, bool> = important.collect();
         // The only feature MSR that a guest can write and KVM does not list.
         if features.contains(&DE_CFG) {
             items.insert(DE_CFG, false);
@@ -251,7 +254,11 @@ impl MsrList {
         items.retain(|i, _| is_usable(*i) && !is_excluded(*i));
         let mut items: Vec<_> = items
             .into_iter()
-            .map(|(index, required)| Item { index, required })
+            .map(|(index, required)| Item {
+                index,
+                required,
+                unlisted: !listed.contains(&index),
+            })
             .collect();
         items.sort_by_key(|item| step(item.index));
         Self(items)
@@ -279,7 +286,10 @@ impl MsrList {
         }
         let mut sorted = Vec::with_capacity(values.len());
         let mut missing = Vec::new();
-        for &Item { index, required } in &self.0 {
+        for &Item {
+            index, required, ..
+        } in &self.0
+        {
             match values.get(&index) {
                 Some(&value) => sorted.push(Msr { index, value }),
                 None if required => return Err(StateError::MissingMsr(index)),
@@ -288,6 +298,14 @@ impl MsrList {
         }
         check_tsx_ctrl(&sorted)?;
         Ok((sorted, missing))
+    }
+
+    /// Those of `msrs` that this host may refuse, although the CPUID of the guest fits: what
+    /// tells the features of the CPU, and what KVM does not list. The order stays the same.
+    pub(super) fn uncertain(&self, msrs: &[Msr]) -> Vec<Msr> {
+        let is_unlisted = |index| self.0.iter().any(|i| i.index == index && i.unlisted);
+        let uncertain = |msr: &&Msr| step(msr.index) == 0 || is_unlisted(msr.index);
+        msrs.iter().filter(uncertain).copied().collect()
     }
 }
 
@@ -349,11 +367,6 @@ fn entries(msrs: impl Iterator<Item = (u32, u64)>) -> Msrs {
     Msrs::from_entries(&entries).expect("the number of MSRs is within the limit")
 }
 
-/// Those of `msrs`, which must be sorted, that tell what the CPU has.
-pub(super) fn features(msrs: &[Msr]) -> &[Msr] {
-    &msrs[..msrs.partition_point(|msr| step(msr.index) == 0)]
-}
-
 pub(super) fn read_tsc_deadline(fd: &VcpuFd) -> Result<u64, StateError> {
     Ok(read(fd, &[TSC_DEADLINE])?[0].value)
 }
@@ -373,6 +386,14 @@ mod tests {
     use kvm_bindings::kvm_cpuid_entry2;
 
     use super::*;
+
+    fn item(index: u32, required: bool) -> Item {
+        Item {
+            index,
+            required,
+            unlisted: false,
+        }
+    }
 
     #[test]
     fn more_msrs_than_fit_into_one_call_are_handled() {
@@ -428,7 +449,7 @@ mod tests {
     /// A kernel that does not list an MSR must not make it disappear from the state.
     #[test]
     fn msrs_of_visible_features_are_required_even_if_kvm_does_not_list_them() {
-        let cases: [(u32, u32, [u32; 4], &[u32]); 14] = [
+        let cases: [(u32, u32, [u32; 4], &[u32]); 17] = [
             (1, 0, [0, 0, 0, 1 << 11], &[0x174, 0x175, 0x176]),
             (1, 0, [0, 0, 0, 1 << 16], &[PAT]),
             (1, 0, [0, 0, 1 << 15, 0], &[PERF_CAPABILITIES]),
@@ -436,6 +457,7 @@ mod tests {
             (7, 0, [0, 1 << 14, 0, 0], &[0xd90]),
             (7, 0, [0, 0, 1 << 22, 0], &[0xc000_0103]),
             (7, 0, [0, 0, 0, 1 << 26], &[0x48]),
+            (7, 0, [0, 0, 0, 1 << 27], &[0x48]),
             (7, 0, [0, 0, 0, 1 << 31], &[0x48]),
             (7, 0, [0, 0, 0, 1 << 29], &[ARCH_CAPABILITIES]),
             (0x8000_0001, 0, [0, 0, 0, 1 << 27], &[0xc000_0103]),
@@ -451,7 +473,10 @@ mod tests {
                     0xc000_0102,
                 ],
             ),
+            // IBPB has only PRED_CMD, which has no state. Some CPUs of AMD have nothing more.
+            (0x8000_0008, 0, [0, 1 << 12, 0, 0], &[]),
             (0x8000_0008, 0, [0, 1 << 14, 0, 0], &[0x48]),
+            (0x8000_0008, 0, [0, 1 << 15, 0, 0], &[0x48]),
             (0x8000_0008, 0, [0, 1 << 24, 0, 0], &[0x48]),
             (0x8000_0008, 0, [0, 1 << 25, 0, 0], &[VIRT_SPEC_CTRL]),
         ];
@@ -483,8 +508,7 @@ mod tests {
         let mut list = MsrList(vec![]);
         assert_eq!(list.read(vcpu.fd()), Ok(vec![]));
         for index in [PAT, UNKNOWN] {
-            let required = true;
-            list.0.push(Item { index, required });
+            list.0.push(item(index, true));
         }
         assert_eq!(list.read(vcpu.fd()), Err(StateError::ReadMsr(UNKNOWN)));
     }
@@ -492,7 +516,6 @@ mod tests {
     #[test]
     fn tsx_ctrl_is_required_if_the_guest_has_it() {
         let msr = |index, value| Msr { index, value };
-        let item = |index, required| Item { index, required };
         let list = MsrList(vec![item(ARCH_CAPABILITIES, true), item(TSX_CTRL, false)]);
         let without = msr(ARCH_CAPABILITIES, !(1 << 7));
         let with = msr(ARCH_CAPABILITIES, 1 << 7);
@@ -590,46 +613,51 @@ mod tests {
     }
 
     #[test]
-    fn the_first_msrs_are_those_that_others_depend_on() {
+    fn what_a_host_may_refuse_is_written_early() {
+        const SYSENTER_CS: u32 = 0x174;
         let listed = [
-            0x174,
+            SYSENTER_CS,
             FEATURE_CONTROL,
             BIOS_SIGN_ID,
-            0x277,
             PLATFORM_INFO,
             0x480,
         ];
-        let vmx = kvm_cpuid_entry2 {
+        let features = kvm_cpuid_entry2 {
             function: 1,
-            ecx: 1 << 5,
+            ecx: 1 << 5,            // VMX
+            edx: 1 << 11 | 1 << 16, // SYSENTER, PAT
             ..Default::default()
         };
-        let cpuid = CpuId::from_entries(&[vmx]).unwrap();
-        let list = MsrList::new(&listed, &[DE_CFG], &cpuid).0;
-        let msrs: Vec<_> = list
-            .iter()
-            .map(|item| Msr {
-                index: item.index,
-                value: 0,
-            })
-            .collect();
-        let first: Vec<_> = features(&msrs).iter().map(|msr| msr.index).collect();
-        let expected = [FEATURE_CONTROL, BIOS_SIGN_ID, PLATFORM_INFO, 0x480, DE_CFG];
-        assert_eq!(first, expected);
+        let cpuid = CpuId::from_entries(&[features]).unwrap();
+        let list = MsrList::new(&listed, &[DE_CFG], &cpuid);
+        let msrs = list.0.iter().map(|item| Msr {
+            index: item.index,
+            value: 0,
+        });
+        let msrs: Vec<_> = msrs.collect();
+        let early = list.uncertain(&msrs);
+        // KVM lists the others. The first ones are those that others depend on.
+        let expected = [
+            FEATURE_CONTROL,
+            BIOS_SIGN_ID,
+            PLATFORM_INFO,
+            0x480,
+            DE_CFG,
+            0x175,
+            0x176,
+            DEBUGCTL,
+            PAT,
+        ];
+        assert_eq!(
+            early.iter().map(|msr| msr.index).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(msrs.len(), expected.len() + 1);
     }
 
     #[test]
     fn only_msrs_that_another_kernel_may_lack_can_be_missing() {
-        let list = MsrList(vec![
-            Item {
-                index: 1,
-                required: true,
-            },
-            Item {
-                index: 2,
-                required: false,
-            },
-        ]);
+        let list = MsrList(vec![item(1, true), item(2, false)]);
         let msr = |index| Msr { index, value: 7 };
         assert_eq!(
             list.sort(&[msr(2), msr(1)]),

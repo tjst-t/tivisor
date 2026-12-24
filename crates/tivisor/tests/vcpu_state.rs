@@ -145,6 +145,12 @@ fn run(vcpu: &mut Vcpu, ports: &Ports) -> Result<Stop, Box<AbnormalExit>> {
     })
 }
 
+fn copy_ram(from: &Vm, to: &Vm) {
+    let mut ram = vec![0; RAM_SIZE as usize];
+    from.read_ram(0, &mut ram).unwrap();
+    to.write_ram(0, &ram).unwrap();
+}
+
 /// Creates a VM with the RAM of `old` and with these vCPUs. Their states must read the
 /// same again.
 fn restore(old: &Vm, states: &[VcpuState]) -> (Vm, Vec<Vcpu>) {
@@ -733,6 +739,36 @@ fn an_interrupt_shadow_is_kept() {
     run_to_end(&mut vcpus[0]);
 }
 
+guest_code!(
+    load_ss_in_a_single_step,
+    "pushf",
+    "or word ptr [0x7ffe], 0x100",
+    "popf",
+    "mov ss, es:[0]",
+    "2: jmp 2b",
+);
+
+/// KVM executes this MOV SS itself, so it knows the debug exception that belongs to the shadow.
+#[test]
+fn an_interrupt_shadow_with_its_debug_exception_is_kept() {
+    let (vm, state) = stopped(load_ss_in_a_single_step(), Some((1, debug_handler())));
+    let (exception, shadow) = (state.events.exception, state.events.interrupt.shadow);
+    assert_eq!((exception.pending, exception.nr), (1, 1), "{exception:?}");
+    assert_eq!(u32::from(shadow), KVM_X86_SHADOW_INT_MOV_SS);
+    assert!(!state.discarded_shadow);
+
+    // No CPU has the exception and the shadow of STI.
+    let error = refused(&state, |s| s.events.interrupt.shadow = 2);
+    let expected = StateError::Conflict("single step", "interrupt shadow");
+    assert_eq!(error, expected);
+
+    let next = state.general.rip;
+    let (vm, mut vcpus) = restore(&vm, &[state]);
+    run_to_end(&mut vcpus[0]);
+    assert_ne!(read_u32(&vm, DATA) & 1 << 14, 0, "DR6");
+    assert_eq!(u64::from(read_u32(&vm, DATA + 4)), next);
+}
+
 machine_code!(
     in_32_bit_mode,
     ".code32",
@@ -967,6 +1003,11 @@ fn set_lapic(state: &mut VcpuState, register: usize, value: u32) {
     state.lapic = LapicState::from_bytes(bytes);
 }
 
+/// As the guest can do it with the MSR for the base address.
+fn turn_lapic_off(state: &mut VcpuState) {
+    state.special.apic_base &= !(1 << 11 | 1 << 10);
+}
+
 fn set_msr(state: &mut VcpuState, index: u32, value: u64) {
     let msr = state.msrs.iter_mut().find(|msr| msr.index == index);
     msr.unwrap().value = value;
@@ -1021,7 +1062,7 @@ fn a_lapic_that_contradicts_other_items_is_refused() {
     assert_eq!(error, StateError::Conflict("TSC deadline", "LAPIC"));
     // The guest has turned the LAPIC off as a whole.
     let (_, waiting) = with_timer(TSC_DEADLINE_MODE | 0x41);
-    let error = refused(&waiting, |s| s.special.apic_base &= !(1 << 11 | 1 << 10));
+    let error = refused(&waiting, turn_lapic_off);
     assert_eq!(error, StateError::Conflict("TSC deadline", "LAPIC"));
     for mode in [0, 1 << 17] {
         let error = refused(&state, |s| {
@@ -1144,6 +1185,20 @@ fn a_feature_that_the_host_lacks_is_found_early() {
     let error = RestoreError::Vcpu {
         id: 0,
         error: StateError::WriteMsr(FEATURE_CONTROL),
+    };
+    assert_eq!(new.prepare(vec![state]).err(), Some(error));
+}
+
+/// KVM does not list the MTRRs, so TiVisor has added them.
+#[test]
+fn an_msr_that_kvm_does_not_list_is_checked_early() {
+    const MTRR_DEFAULT_TYPE: u32 = 0x2ff;
+    let (_, mut state) = stopped(stop_and_end(), None);
+    set_msr(&mut state, MTRR_DEFAULT_TYPE, 2);
+    let new = vm(1).create_vcpus_to_restore().unwrap();
+    let error = RestoreError::Vcpu {
+        id: 0,
+        error: StateError::WriteMsr(MTRR_DEFAULT_TYPE),
     };
     assert_eq!(new.prepare(vec![state]).err(), Some(error));
 }
@@ -1433,7 +1488,8 @@ fn a_timer_without_a_deadline_gets_one_interrupt_and_is_counted() {
     run_to_end(&mut restored.vcpus[0]);
 
     // Nothing is missing here.
-    let changes: [fn(&mut VcpuState); 5] = [
+    let changes: [fn(&mut VcpuState); 6] = [
+        turn_lapic_off,
         |s| s.tsc_deadline = u64::MAX,
         |s| set_lapic(s, 0x320, TSC_DEADLINE_MODE | 1 << 16 | 0x41),
         |s| set_lapic(s, 0x320, 0x41),
@@ -1486,6 +1542,44 @@ fn a_counting_timer_continues() {
     run_to_end(&mut restored.vcpus[0]);
 }
 
+// Starts a very short period again and again.
+guest_code!(
+    use_short_periods,
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400", // x2APIC mode
+    "wrmsr",
+    "xor edx, edx",
+    "mov ecx, 0x80f",
+    "mov eax, 0x1ff",
+    "wrmsr",
+    "mov ecx, 0x832", // timer
+    "mov eax, 0x20041",
+    "wrmsr",
+    "mov ecx, 0x838", // initial count
+    "2: mov eax, 1",
+    "wrmsr",
+    "out 0xf0, al",
+    "jmp 2b",
+);
+
+/// KVM makes the period longer. Without a correction, the restore would refuse the state.
+#[test]
+fn a_very_short_period_can_be_restored() {
+    let vm = vm(1);
+    let mut vcpu = vm.create_vcpus().unwrap().remove(0);
+    start(&vm, &mut vcpu, use_short_periods(), |_| {});
+    for _ in 0..20 {
+        run_to_stop(&mut vcpu);
+        let state = vcpu.state().unwrap();
+        let timer = state.lapic.timer();
+        assert_eq!((timer.mode, timer.initial), (Some(TimerMode::Periodic), 1));
+        assert!(timer.remaining <= 1, "{timer:?}");
+        let new = crate::vm(1).create_vcpus_to_restore().unwrap();
+        finish(new, vec![state]).unwrap();
+    }
+}
+
 /// A timer that had ended when the state was read.
 fn with_ended_timer(mode: u32, change: fn(&mut VcpuState)) -> (Vm, RestoredVcpus) {
     let (vm, mut state) = with_timer(mode | 0x41);
@@ -1511,7 +1605,7 @@ fn a_one_shot_timer_that_has_ended_gets_one_interrupt_and_is_counted() {
         |s| set_lapic(s, 0x380, 0), // never started
         |s| set_lapic(s, 0x320, 1 << 16 | 0x41),
         |s| set_lapic(s, 0x220, 2),
-        |s| set_lapic(s, 0x120, 2),
+        turn_lapic_off,
     ];
     for (index, change) in changes.into_iter().enumerate() {
         let (_vm, restored) = with_ended_timer(0, change);
@@ -1536,4 +1630,96 @@ fn the_interrupt_of_a_period_that_has_ended_comes_at_once() {
     };
     assert!(!lapic.is_in_service(0x41));
     run_to_end(&mut restored.vcpus[0]);
+}
+
+// Starts the timer, whose handler stops the test while it runs. EDX is what the handler starts
+// the timer with again, if it is not 0. Then the guest waits, and counts the interrupts.
+guest_code!(
+    handle_timer,
+    "mov edi, edx",
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400", // x2APIC mode
+    "wrmsr",
+    "xor edx, edx",
+    "mov ecx, 0x80f",
+    "mov eax, 0x1ff",
+    "wrmsr",
+    "mov ecx, 0x832", // timer
+    "mov eax, 0x41",
+    "wrmsr",
+    "mov ecx, 0x838", // initial count
+    "mov eax, 1",
+    "wrmsr",
+    "sti",
+    "2: cmp dword ptr [0x2000], 0",
+    "je 2b",
+    // The interrupts that are due come here.
+    "mov ebx, 10",
+    "3: call 9f",
+    "dec ebx",
+    "jnz 3b",
+    "out 0xf4, al",
+    // Waits for 2^24 cycles.
+    "9: rdtsc",
+    "mov esi, eax",
+    "8: rdtsc",
+    "sub eax, esi",
+    "cmp eax, 0x1000000",
+    "jb 8b",
+    "ret",
+    ".org tivisor_test_handle_timer_start + 0x100",
+    "pushad",
+    "inc dword ptr [0x2000]",
+    "cmp dword ptr [0x2000], 1",
+    "jne 4f",
+    "test edi, edi",
+    "jz 5f",
+    "xor edx, edx",
+    "mov ecx, 0x838",
+    "mov eax, edi",
+    "wrmsr",
+    "call 9b",
+    "5: out 0xf0, al",
+    "4: xor edx, edx",
+    "xor eax, eax",
+    "mov ecx, 0x80b", // EOI
+    "wrmsr",
+    "popad",
+    ".byte 0xcf", // iret with 16-bit operands
+);
+
+/// A restore cannot tell whether the timer has ended before the handler or in it. The guest
+/// gets the interrupt in both cases, and it is counted unless the LAPIC has requested it.
+#[test]
+fn a_one_shot_timer_in_its_handler_ends_once_more() {
+    // Not started again, over before the stop, and still counting.
+    for again in [0u32, 1, 1 << 22] {
+        let old = vm(1);
+        let handler = (CODE + 0x100) as u32;
+        old.write_ram(0x41 * 4, &handler.to_le_bytes()).unwrap();
+        let mut vcpu = old.create_vcpus().unwrap().remove(0);
+        start(&old, &mut vcpu, handle_timer(), |r| {
+            r.general.rdx = again.into();
+        });
+        run_to_stop(&mut vcpu);
+        let state = vcpu.state().unwrap();
+        let lapic = state.lapic;
+        assert!(lapic.is_in_service(0x41), "{lapic:?}");
+        if again == 0 {
+            assert_eq!(lapic.timer().remaining, 0);
+            assert!(!lapic.is_requested(0x41));
+        }
+        // If this host is slow, the timer may still have ended before the stop.
+        let is_unknown = lapic.timer().remaining == 0 && !lapic.is_requested(0x41);
+
+        let new = vm(1);
+        copy_ram(&old, &new);
+        let vcpus = new.create_vcpus_to_restore().unwrap();
+        let mut restored = finish(vcpus, vec![state]).unwrap();
+        let added: &[u32] = if is_unknown { &[0] } else { &[] };
+        assert_eq!(restored.timer_interrupts_added, added, "{again}");
+        run_to_end(&mut restored.vcpus[0]);
+        assert_eq!(read_u32(&new, DATA), 2, "{again}");
+    }
 }

@@ -577,7 +577,7 @@ fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError>
     fd.set_debug_regs(&state.debug)
         .map_err(failed("write the debug registers"))?;
     // All MSRs are written later. This finds out early whether the host has these (D-6).
-    msrs::write(fd, msrs::features(&state.msrs))?;
+    msrs::write(fd, &vcpu.msrs().uncertain(&state.msrs))?;
     Ok(PreparedVcpu {
         vcpu,
         state,
@@ -634,8 +634,12 @@ fn set_timer(vcpu: &Vcpu, state: &VcpuState, _: Compared) -> Result<bool, StateE
         // The deadline is 0 after the interrupt, and if the guest does not use the timer. It
         // was also seen when the interrupt had not arrived, and then the timer never works
         // again. An additional interrupt does no harm (TIME-07d).
-        Some(TimerMode::TscDeadline) => state.tsc_deadline == 0,
-        // The same is true for this count. KVM starts the timer, which ends at once.
+        Some(TimerMode::TscDeadline) => {
+            state.tsc_deadline == 0 && !state.lapic.is_in_service(timer.vector)
+        }
+        // The same is true for this count. KVM starts the timer, which ends at once. This is
+        // also so while the guest handles the interrupt. The handler can have started the timer
+        // again, and the state does not show whether it did.
         Some(TimerMode::OneShot) => timer.initial != 0 && timer.remaining == 0,
         // The interrupt was due.
         Some(TimerMode::Periodic) | None => false,
@@ -643,8 +647,7 @@ fn set_timer(vcpu: &Vcpu, state: &VcpuState, _: Compared) -> Result<bool, StateE
     let add = is_over
         && lapic_is_enabled(state)
         && !timer.masked
-        && !state.lapic.is_requested(timer.vector)
-        && !state.lapic.is_in_service(timer.vector);
+        && !state.lapic.is_requested(timer.vector);
     let deadline = if add && state.lapic.uses_tsc_deadline() {
         // Always in the past.
         1
@@ -813,10 +816,7 @@ fn debug_registers(fd: &VcpuFd) -> Result<kvm_debugregs, StateError> {
 fn lapic(fd: &VcpuFd) -> Result<LapicState, StateError> {
     let state = fd.get_lapic().map_err(failed("read the LAPIC"))?;
     let mut state = LapicState::from_kvm(&state);
-    // KVM makes very short periods longer, and what is left can then be more than the guest
-    // has set.
-    let timer = state.timer();
-    state.set_timer_remaining(timer.remaining.min(timer.initial));
+    state.limit_timer();
     Ok(state)
 }
 

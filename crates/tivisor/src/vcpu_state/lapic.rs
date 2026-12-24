@@ -130,6 +130,13 @@ impl LapicState {
         self.set_register(TIMER_CURRENT, remaining);
     }
 
+    /// Removes what is left above the initial count. KVM makes very short periods longer, and
+    /// then more can be left than the guest has set.
+    pub(super) fn limit_timer(&mut self) {
+        let timer = self.timer();
+        self.set_timer_remaining(timer.remaining.min(timer.initial));
+    }
+
     /// How many nanoseconds the timer needs for one step. The clock of its bus has 1 GHz in
     /// KVM.
     fn timer_step(&self) -> u32 {
@@ -371,6 +378,15 @@ mod tests {
         state.set_requested(VECTOR + 1, true);
         state.set_requested(VECTOR, requested);
         state
+    }
+
+    #[test]
+    fn a_timer_has_at_most_its_initial_count_left() {
+        for (remaining, expected) in [(0, 0), (999, 999), (1000, 1000), (1001, 1000)] {
+            let mut state = counting(PERIODIC, false, remaining);
+            state.limit_timer();
+            assert_eq!(state, counting(PERIODIC, false, expected));
+        }
     }
 
     #[test]
