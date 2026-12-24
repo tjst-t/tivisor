@@ -25,7 +25,7 @@ use kvm_ioctls::{Cap, VmFd};
 #[cfg(doc)]
 use crate::pm_timer::PmTimer;
 use crate::vcpu::Vcpu;
-use crate::vcpu_state::LapicState;
+use crate::vcpu_state::{LapicState, VcpuState};
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
 
 /// The largest difference between the frequency that a guest expects and the one that it gets
@@ -446,6 +446,19 @@ impl ClockMoment {
     pub(crate) fn of(&self, vm: u64, vcpu: u32) -> Option<(&VcpuClock, Duration)> {
         let known = self.vcpus.iter().find(|c| (c.vm, c.vcpu) == (vm, vcpu))?;
         Some((known, self.time[0].saturating_duration_since(known.read[1])))
+    }
+
+    /// Fails if these are not the states of all vCPUs of this VM, in the order of their IDs.
+    pub(crate) fn check_states(&self, vm: u64, states: &[VcpuState]) -> Result<(), VmError> {
+        if states.len() != self.vcpus.len() {
+            let (vcpus, values) = (self.vcpus.len(), states.len());
+            return Err(VmError::VcpuCount { vcpus, values });
+        }
+        let mut pairs = self.vcpus.iter().zip(states);
+        if !pairs.all(|(known, state)| (known.vm, known.vcpu) == (vm, state.id)) {
+            return Err(VmError::OtherVcpus);
+        }
+        Ok(())
     }
 }
 

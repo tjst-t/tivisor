@@ -193,7 +193,10 @@ impl LapicState {
         } else if timer.mode == Some(TimerMode::OneShot) {
             1
         } else {
-            if is_enabled && !timer.masked {
+            if is_enabled && !timer.masked && !self.is_requested(timer.vector) {
+                // As the CPU does when it accepts an edge-triggered interrupt. The bit can be
+                // left from a level-triggered one.
+                self.set_bit(TRIGGER_MODE, timer.vector, false);
                 self.set_requested(timer.vector, true);
             }
             let initial = u128::from(timer.initial);
@@ -242,9 +245,13 @@ impl LapicState {
     }
 
     fn set_requested(&mut self, vector: u8, requested: bool) {
-        let (offset, bit) = place(INTERRUPT_REQUEST, vector);
+        self.set_bit(INTERRUPT_REQUEST, vector, requested);
+    }
+
+    fn set_bit(&mut self, first: usize, vector: u8, value: bool) {
+        let (offset, bit) = place(first, vector);
         let others = self.register(offset) & !(1 << bit);
-        self.set_register(offset, others | u32::from(requested) << bit);
+        self.set_register(offset, others | u32::from(value) << bit);
     }
 
     pub(super) fn uses_tsc_deadline(&self) -> bool {
@@ -262,8 +269,14 @@ impl LapicState {
         }
         // The timer can end at any moment, and request its interrupt. With a deadline, it
         // does not run yet.
-        if !timer.masked && !given.uses_tsc_deadline() && !given.is_requested(timer.vector) {
+        let can_end = !timer.masked && !given.uses_tsc_deadline();
+        if can_end && !given.is_requested(timer.vector) && self.is_requested(timer.vector) {
             self.set_requested(timer.vector, false);
+            // The new request is edge-triggered, which clears the bit of an older one.
+            if !self.is_level_triggered(timer.vector) {
+                let was_level = given.is_level_triggered(timer.vector);
+                self.set_bit(TRIGGER_MODE, timer.vector, was_level);
+            }
         }
         self == given
     }
@@ -359,6 +372,14 @@ mod tests {
         for change in [(0x210, 1 << 17), (0x380, 1), (0x80, 1), (0x110, 1 << 16)] {
             assert!(!state(TIMER, &[change]).has_kept(&given), "{change:x?}");
         }
+        // The request clears the trigger mode that an older interrupt has left, but nothing else
+        // changes it.
+        const LEVEL: (usize, u32) = (0x190, 1 << 16);
+        let level = state(TIMER, &[LEVEL]);
+        assert!(state(TIMER, &[REQUEST]).has_kept(&level));
+        assert!(!state(TIMER, &[]).has_kept(&level));
+        assert!(!state(TIMER, &[REQUEST, LEVEL]).has_kept(&given));
+        assert!(!state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST, LEVEL])));
         // A request must not get lost, and a timer that does not run cannot add one.
         assert!(!given.has_kept(&state(TIMER, &[REQUEST])));
         assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST])));
@@ -444,6 +465,32 @@ mod tests {
         let before = state;
         state.count(Duration::from_secs(1), true);
         assert_eq!(state, before);
+    }
+
+    /// Whether the IOAPIC has an input that waits for the EOI of a level-triggered interrupt
+    /// with the vector of the timer, which has already come, depends on this.
+    #[test]
+    fn a_request_of_the_timer_is_edge_triggered() {
+        let level = |requested, remaining| {
+            let mut state = counting(PERIODIC, requested, remaining);
+            state.set_bit(TRIGGER_MODE, VECTOR, true);
+            state.set_bit(TRIGGER_MODE, VECTOR + 1, true);
+            state
+        };
+        let count = |mut state: LapicState, steps: u64| {
+            state.count(Duration::from_nanos(steps * 16), true);
+            state
+        };
+        // The bit is left from an interrupt that has ended.
+        let mut expected = counting(PERIODIC, true, 999);
+        expected.set_bit(TRIGGER_MODE, VECTOR + 1, true);
+        let ended = count(level(false, 300), 301);
+        assert_eq!(ended, expected);
+        let mut ioapic = waiting_ioapic();
+        assert_eq!(ioapic.accept_unreported_eois([&ended]), 24);
+        // The new request joins the one that is there, or there is none.
+        assert_eq!(count(level(true, 300), 301), level(true, 999));
+        assert_eq!(count(level(false, 300), 100), level(false, 200));
     }
 
     /// The guest has turned the LAPIC off.
@@ -547,16 +594,8 @@ mod tests {
         }
     }
 
-    /// A device can use the vector of the timer. Its request then goes away too, so the IOAPIC
-    /// must send it again after the restore.
-    #[test]
-    fn a_level_interrupt_that_goes_away_is_not_unfinished() {
-        let requested = |remaining| {
-            let mut state = counting(PERIODIC, true, remaining);
-            let (offset, bit) = place(TRIGGER_MODE, VECTOR);
-            state.set_register(offset, 1 << bit);
-            state
-        };
+    /// Each input waits for the EOI of a level-triggered interrupt with `VECTOR`.
+    fn waiting_ioapic() -> IoapicState {
         let pin = PinState {
             entry: 1 << 15 | u64::from(VECTOR),
             remote_irr: true,
@@ -565,11 +604,23 @@ mod tests {
                 data: 1 << 15 | u32::from(VECTOR),
             }),
         };
-        let mut ioapic = IoapicState {
+        IoapicState {
             selected: 0,
             id: 0,
             pins: [pin; 24],
+        }
+    }
+
+    /// A device can use the vector of the timer. Its request then goes away too, so the IOAPIC
+    /// must send it again after the restore.
+    #[test]
+    fn a_level_interrupt_that_goes_away_is_not_unfinished() {
+        let requested = |remaining| {
+            let mut state = counting(PERIODIC, true, remaining);
+            state.set_bit(TRIGGER_MODE, VECTOR, true);
+            state
         };
+        let mut ioapic = waiting_ioapic();
         let mut lapic = requested(0);
         assert_eq!(ioapic.accept_unreported_eois([&lapic]), 0);
         let earlier = counting(PERIODIC, false, 300);

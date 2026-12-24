@@ -141,7 +141,7 @@ impl PinState {
 
 /// The state of the IOAPIC, for saving and restoring a VM (S-L1, S-L2).
 ///
-/// Before it can be restored in another VM, [`Self::accept_unreported_eois`] has to correct it.
+/// [`StoppedInterrupts::state`](crate::interrupts::StoppedInterrupts::state) returns it.
 ///
 /// These parts of the IOAPIC are not in the state:
 ///
@@ -170,6 +170,8 @@ pub enum IoapicStateError {
     RemoteIrr(usize),
     /// Remote IRR is set, but no LAPIC has the interrupt. The input would wait forever.
     NoInterrupt(usize),
+    /// The vCPUs belong to another VM.
+    OtherVm,
     /// KVM refused the routes.
     Kvm(kvm_ioctls::Error),
 }
@@ -188,6 +190,7 @@ impl fmt::Display for IoapicStateError {
                 f,
                 "IOAPIC input {pin} waits for an EOI, but no LAPIC has its interrupt"
             ),
+            Self::OtherVm => write!(f, "the vCPUs belong to another VM than the IOAPIC"),
             Self::Kvm(source) => write!(f, "cannot set the interrupt routes: {source}"),
         }
     }
@@ -214,7 +217,7 @@ impl IoapicState {
     ///
     /// The IOAPIC of the VM that was stopped must stay as it is, because it gets the report
     /// when the VM continues.
-    pub fn accept_unreported_eois<'a>(
+    pub(crate) fn accept_unreported_eois<'a>(
         &mut self,
         lapics: impl IntoIterator<Item = &'a LapicState, IntoIter: Clone>,
     ) -> usize {

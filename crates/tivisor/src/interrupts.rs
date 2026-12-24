@@ -23,10 +23,11 @@ use kvm_bindings::{
 
 use crate::address_map::IOAPIC;
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
+use crate::clock::ClockMoment;
 use crate::ioapic::{self, Ioapic, MsiSink};
 use crate::pm_timer::PmTimer;
-use crate::vcpu_state::{LapicState, RestoredVcpus};
-use crate::vm::VmKeepAlive;
+use crate::vcpu_state::{LapicState, RestoredVcpus, VcpuState};
+use crate::vm::{VmError, VmKeepAlive};
 
 pub use crate::ioapic::{IoapicState, IoapicStateError, Msi, PinState};
 
@@ -297,12 +298,39 @@ impl Interrupts {
 pub struct StoppedInterrupts(Interrupts);
 
 impl StoppedInterrupts {
-    /// The state of the IOAPIC and its routes (step 7 of S-L1).
+    /// The state of the IOAPIC and its routes (step 7 of S-L1). `vcpus` are the states that are
+    /// saved with it, from [`Vcpu::state_since`](crate::vcpu::Vcpu::state_since) with `clocks`,
+    /// of all vCPUs in the order of their IDs.
     ///
-    /// The vCPUs must have been stopped first, then the devices, and then the timer. The state
-    /// of the LAPICs must be read before this one. For another VM, it has to be corrected with
-    /// [`IoapicState::accept_unreported_eois`], or an input can wait forever.
-    pub fn state(&self) -> IoapicState {
+    /// The vCPUs must have been stopped first, then the devices, and then the timer.
+    ///
+    /// KVM can keep the report of an EOI until the vCPU runs again, and no state that can be
+    /// saved has it. In another VM, the input would wait for it forever. So this looks for the
+    /// interrupts in the LAPICs, and clears Remote IRR where the guest has already executed the
+    /// EOI. Also returns the number of inputs that were corrected, for the log. The IOAPIC of
+    /// this VM stays as it is, because it gets the report when the VM continues.
+    ///
+    /// ```compile_fail,E0061
+    /// # use tivisor::interrupts::{IoapicState, StoppedInterrupts};
+    /// fn save(interrupts: &StoppedInterrupts) -> (IoapicState, usize) {
+    ///     interrupts.state().unwrap()
+    /// }
+    /// ```
+    pub fn state(
+        &self,
+        clocks: &ClockMoment,
+        vcpus: &[VcpuState],
+    ) -> Result<(IoapicState, usize), VmError> {
+        clocks.check_states(self.0.0.shared.vm.id(), vcpus)?;
+        let mut state = self.state_beside();
+        let corrected = state.accept_unreported_eois(vcpus.iter().map(|vcpu| &vcpu.lapic));
+        Ok((state, corrected))
+    }
+
+    /// The state of the IOAPIC, which can wait for EOIs that have already come. Only for tests
+    /// that do not stop the vCPUs.
+    #[doc(hidden)]
+    pub fn state_beside(&self) -> IoapicState {
         let state = self.0.0.shared.lock();
         state.ioapic.state(&state.messages)
     }
@@ -348,13 +376,17 @@ impl StoppedInterrupts {
     /// so that causes no edge. A line that becomes active later would cause one more. Nothing
     /// checks this here. The type for the whole restore has to ensure it (#73).
     ///
-    /// Fails if an input waits for an EOI and no LAPIC has its interrupt. After an error,
+    /// Fails if an input waits for an EOI and no LAPIC has its interrupt, or if `vcpus` belong to
+    /// another VM. After an error,
     /// nothing has changed.
     pub fn restore(
         &self,
         state: &IoapicState,
         vcpus: &RestoredVcpus,
     ) -> Result<(), IoapicStateError> {
+        if vcpus.vm() != self.0.0.shared.vm.id() {
+            return Err(IoapicStateError::OtherVm);
+        }
         self.restore_beside(state, vcpus.lapics())
     }
 
@@ -443,23 +475,105 @@ impl Device for IoapicRegisters {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::address_map::{AddressMap, Region, RegionKind};
     use crate::host::Host;
     use crate::range_map::AddressRange;
     use crate::topology::Topology;
-    use crate::vm::VmBuilder;
+    use crate::vm::{Vm, VmBuilder};
 
-    #[test]
-    fn a_restore_keeps_the_routes_of_others() {
+    fn vm(vcpus: u32) -> Vm {
         let host = Host::open().expect("these tests need a host that passes `tivisor check`");
         let map = AddressMap::new([Region {
             range: AddressRange::new(0, 0x1000).unwrap(),
             kind: RegionKind::Ram,
         }]);
-        let vm = VmBuilder::new(&host, &map.unwrap(), Topology::one_package(1))
+        VmBuilder::new(&host, &map.unwrap(), Topology::one_package(vcpus))
             .unwrap()
-            .build();
+            .build()
+    }
+
+    /// The timer sets a new deadline each time it tries to send the interrupt again.
+    #[test]
+    fn the_timer_waits_until_the_last_stop_has_ended() {
+        const TIMEOUT: Duration = Duration::from_secs(60);
+        let vm = vm(1);
+        // The LAPIC of the vCPU is off, so nobody accepts the interrupt.
+        let _vcpus = vm.create_vcpus().unwrap();
+        let interrupts = vm.interrupts();
+        let next = || interrupts.0.shared.lock().ioapic.next_deadline();
+        let registers = IoapicRegisters(interrupts.clone());
+        let mut line = interrupts.line(0).unwrap();
+        let [first, second] = [interrupts.stop(), interrupts.stop()];
+        line.set(true);
+        // The entry of input 0: level-triggered, with vector 0x40.
+        for (register, value) in [(0x11, 0), (0x10, 0x8040u32)] {
+            assert_eq!(registers.write(0, &[register]), None);
+            assert_eq!(registers.write(0x10, &value.to_le_bytes()), None);
+        }
+        let due = next().expect("the interrupt was not accepted");
+        drop(first);
+        // Long after it is due.
+        let end = due.max(Instant::now()) + Duration::from_millis(100);
+        thread::sleep(end - Instant::now());
+        assert_eq!(next(), Some(due), "one stop is left");
+        drop(second);
+        let start = Instant::now();
+        while next() == Some(due) {
+            assert!(start.elapsed() < TIMEOUT, "the timer does not go on");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn the_lapics_must_be_those_of_all_vcpus_of_the_vm() {
+        let [one, other] = [vm(2), vm(2)];
+        let states = |vm: &Vm| {
+            let vcpus = vm.create_vcpus().unwrap();
+            let clocks = vcpus.iter().map(|v| v.clock().unwrap()).collect();
+            let moment = vm.clocks(clocks).unwrap().1;
+            let states = vcpus.iter().map(|v| v.state_since(&moment).unwrap());
+            (states.collect::<Vec<_>>(), moment)
+        };
+        let ((vcpus, clocks), (_, other_clocks)) = (states(&one), states(&other));
+        let stopped = one.interrupts().stop();
+        assert_eq!(stopped.state(&clocks, &vcpus).unwrap().1, 0);
+        for wrong in [0, 1] {
+            let result = stopped.state(&clocks, &vcpus[..wrong]);
+            let is_right =
+                |e| matches!(e, VmError::VcpuCount { vcpus: 2, values } if values == wrong);
+            assert!(result.is_err_and(is_right));
+        }
+        let reversed = [vcpus[1].clone(), vcpus[0].clone()];
+        for (clocks, vcpus) in [(&clocks, &reversed[..]), (&other_clocks, &vcpus[..])] {
+            let result = stopped.state(clocks, vcpus);
+            assert!(matches!(result, Err(VmError::OtherVcpus)));
+        }
+    }
+
+    #[test]
+    fn a_restore_needs_the_vcpus_of_the_same_vm() {
+        let [one, other] = [vm(1), vm(1)];
+        let old = one.create_vcpus().unwrap().remove(0);
+        let (clocks, moment) = one.clocks(vec![old.clock().unwrap()]).unwrap();
+        let saved = vec![old.state_since(&moment).unwrap()];
+        let ioapic = one.interrupts().stop().state(&moment, &saved).unwrap().0;
+        let new = other.create_vcpus_to_restore().unwrap();
+        let timed = new
+            .prepare(saved)
+            .unwrap()
+            .set_clocks(&clocks, Duration::ZERO);
+        let vcpus = timed.unwrap().finish().unwrap();
+        let restore = |vm: &Vm| vm.interrupts().stop().restore(&ioapic, &vcpus);
+        assert_eq!(restore(&one), Err(IoapicStateError::OtherVm));
+        assert_eq!(restore(&other), Ok(()));
+    }
+
+    #[test]
+    fn a_restore_keeps_the_routes_of_others() {
+        let vm = vm(1);
         let msi = |vector| Msi {
             address: 0xfee0_0000,
             data: vector,
@@ -471,9 +585,9 @@ mod tests {
             state.messages.set_route(gsi, msi).unwrap();
         };
         let stopped = interrupts.stop();
-        let empty = stopped.state();
+        let empty = stopped.state_beside();
         set_route(23, msi(0x31));
-        let saved = stopped.state();
+        let saved = stopped.state_beside();
         assert_ne!(saved, empty);
         set_route(24, msi(0x32));
         stopped.restore_beside(&empty, &[]).unwrap();

@@ -27,7 +27,8 @@
 //! - The interrupt shadow of a guest that executes single steps. KVM cannot set the debug
 //!   exception that belongs to it. [`VcpuState::discarded_shadow`] tells that it happened.
 //! - The EOI of a level-triggered interrupt that KVM has not reported to the IOAPIC yet.
-//!   No call shows it. The state of the IOAPIC has to be corrected instead (S-L1).
+//!   No call shows it. [`StoppedInterrupts::state`](crate::interrupts::StoppedInterrupts::state)
+//!   corrects the state of the IOAPIC instead (S-L1).
 //! - `SREGS` and `FPU` contain nothing that is not in the table.
 //! - The CPUID belongs to the configuration of the VM, and the TSC to its clocks
 //!   ([`crate::clock`]).
@@ -36,7 +37,7 @@
 //! ignores or changes others without an error. [`TimedVcpus::finish`] therefore reads
 //! everything again, and fails if anything differs. Only these values are not compared,
 //! because they change with the time or KVM calculates them: what is left of the timer of
-//! the LAPIC, a new request of its interrupt, the processor priority, and the TSC deadline.
+//! the LAPIC, a new request of its interrupt with its trigger mode, the processor priority, and the TSC deadline.
 //! Some values that no CPU can have stay as they are, such as reserved bits of RFLAGS. The
 //! guest then stops when it runs, and nothing else is harmed.
 
@@ -436,6 +437,8 @@ pub struct PreparedVcpus(Vec<PreparedVcpu>);
 /// As [`PreparedVcpus`], but the clocks of the VM are set and go on.
 #[derive(Debug)]
 pub struct TimedVcpus {
+    /// The VM of all of them.
+    vm: u64,
     vcpus: Vec<PreparedVcpu>,
     clocks: ClocksSet,
     clock_status: ClockStatus,
@@ -455,9 +458,15 @@ pub struct RestoredVcpus {
     /// What the LAPICs were given. It is private, so that only [`TimedVcpus::finish`] can
     /// create this value, which proves that the LAPICs are complete.
     lapics: Vec<LapicState>,
+    /// The VM of the vCPUs, by [`VmKeepAlive::id`](crate::vm::VmKeepAlive::id).
+    vm: u64,
 }
 
 impl RestoredVcpus {
+    pub(crate) fn vm(&self) -> u64 {
+        self.vm
+    }
+
     pub(crate) fn lapics(&self) -> &[LapicState] {
         &self.lapics
     }
@@ -484,8 +493,10 @@ impl PreparedVcpus {
             let values = state.tsc.len();
             return Err(VmError::VcpuCount { vcpus: 0, values }.into());
         };
+        let vm = first.vm().id();
         let (clock_status, since) = clock::set(first.vm(), &vcpus, state, advance)?;
         Ok(TimedVcpus {
+            vm,
             vcpus: prepared,
             clocks: ClocksSet { since },
             clock_status,
@@ -509,6 +520,7 @@ impl TimedVcpus {
             timer_interrupts_added: Vec::new(),
             missing_msrs: Vec::new(),
             lapics: Vec::with_capacity(self.vcpus.len()),
+            vm: self.vm,
         };
         for prepared in self.vcpus {
             let PreparedVcpu {
