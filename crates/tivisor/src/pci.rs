@@ -6,12 +6,13 @@
 
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::address_map::{AddressMap, PCI_CONFIG};
 use crate::bars::{self, BarId, BarsDoNotFit};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
-use crate::config_space::{ConfigSpace, Decoding, Identity};
+use crate::config_space::{ConfigSpace, Decoding, Identity, clears_bus_master};
 use crate::host_work::HostWork;
 use crate::pci_layout::PciLayout;
 use crate::range_map::AddressRange;
@@ -104,17 +105,22 @@ pub trait PciFunction: Send + Sync {
         let _ = operations;
     }
 
-    /// Called after the guest forbade what `bus_master_enabled` allows.
+    /// Called after the guest forbade what `bus_master_enabled` allows. The guest can have
+    /// allowed it again in the meantime. Then `bus_master_enabled` follows at once.
     ///
     /// The function starts no more I/O and sends no more interrupts. It does not wait for
     /// the I/O that is in flight now. When all of that is finished, it calls
     /// [`IoCompletion::complete`], and the vCPU that wrote the register continues. If
     /// there is none, it does so at once. It writes the results of this I/O to the queues
     /// only after the next call of `bus_master_enabled`.
-    fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
-        let _ = operations;
-        io.complete();
-    }
+    ///
+    /// This can be called again while I/O from before an earlier call is in flight. The
+    /// function keeps every [`IoCompletion`] and completes each of them. New I/O must not
+    /// delay that forever, although the guest allows it again.
+    ///
+    /// There is no default, because a device with I/O that forgets this would let the guest
+    /// reuse RAM too early.
+    fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion);
 
     /// Does what else the guest asked for through registers and only the control thread may
     /// do, such as starting or resetting the device (D-28). This is called for every
@@ -152,6 +158,10 @@ impl PciFunction for Mutex<ConfigSpace> {
     fn decoding(&self) -> Decoding {
         lock(self).decoding()
     }
+
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -175,6 +185,9 @@ pub struct PciRoot {
     host_bridge: Arc<HostBridge>,
     /// Function 0 of each device. No device has more functions.
     slots: [Option<Arc<dyn PciFunction>>; SLOTS],
+    /// How many of [`Decoding::bus_master_stops`] are complete for each slot: their I/O has
+    /// finished.
+    finished_stops: [AtomicU64; SLOTS],
 }
 
 impl Default for PciRoot {
@@ -190,7 +203,11 @@ impl PciRoot {
         let host_bridge = Arc::new(HostBridge::new());
         let mut slots = [const { None }; SLOTS];
         slots[0] = Some(Arc::<HostBridge>::clone(&host_bridge) as _);
-        Self { host_bridge, slots }
+        Self {
+            host_bridge,
+            slots,
+            finished_stops: [const { AtomicU64::new(0) }; SLOTS],
+        }
     }
 
     /// Adds a device with one function. Its slot must stay the same as long as the VM
@@ -263,6 +280,12 @@ impl PciRoot {
         self.host_bridge.mmconfig_enabled()
     }
 
+    /// Notes that the I/O from before this stop of the bus master, and from before all earlier
+    /// ones, has finished.
+    pub(crate) fn finish_stops(&self, slot: u8, count: u64) {
+        self.finished_stops[usize::from(slot)].store(count, Ordering::Release);
+    }
+
     /// Finds the slot, the function and the register for an offset in MMCONFIG. Nothing
     /// is found where no function exists and for accesses that are not allowed.
     fn find(&self, offset: u64, len: usize) -> Option<(u8, &dyn PciFunction, usize)> {
@@ -288,8 +311,15 @@ impl PciRoot {
 
     fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
         let (slot, function, register) = self.find(offset, data.len())?;
-        let change = function.config_write(register, data)?;
-        Some(change.asked_by(slot))
+        let mut change = function.config_write(register, data);
+        // The bit can be 0 already, while the I/O from before that is still in flight. This
+        // vCPU may not continue earlier than the one that turned the bit off (S-E7).
+        if change.is_none() && clears_bus_master(register, data) {
+            let stops = function.decoding().bus_master_stops;
+            let finished = self.finished_stops[usize::from(slot)].load(Ordering::Acquire);
+            change = (finished < stops).then_some(ConfigChange::UpdatePci(None));
+        }
+        Some(change?.asked_by(slot))
     }
 }
 
@@ -352,6 +382,10 @@ impl PciFunction for HostBridge {
 
     fn decoding(&self) -> Decoding {
         lock(&self.0).decoding()
+    }
+
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
     }
 }
 

@@ -3,6 +3,11 @@
 use super::*;
 use crate::host_work::HostWork;
 use crate::pci::PciFunction;
+use crate::virtqueue::Random;
+
+/// Limit for a test with thousands of steps on several threads. It needs less than a second
+/// on an idle host.
+const LONG_TIMEOUT: Duration = Duration::from_secs(300);
 
 const RUNNING: u8 = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
 
@@ -261,6 +266,115 @@ fn bus_master_stops_everything() {
     std::thread::sleep(WATCH);
     assert_eq!(queue.content(), content);
     assert!(state.finished.lock().unwrap().is_empty());
+}
+
+/// Another vCPU allows I/O again while the first still waits. New requests must not make it
+/// wait longer, because there can always be more of them.
+#[test]
+fn new_requests_do_not_extend_a_stop() {
+    let (disk, state) = Disk::device();
+    let machine = &Machine::new([disk]);
+    let device = machine.first();
+    let mut queue = start_busy(&device, &state, 2);
+    let (in_flight, waited) = std::thread::scope(|scope| {
+        let stop = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
+        wait_until("the write", || {
+            device.config_read(COMMAND) & BUS_MASTER == 0
+        });
+        let start = scope.spawn(|| machine.first().enable_pci());
+        wait_until("the other write", || {
+            device.config_read(COMMAND) & BUS_MASTER != 0
+        });
+        queue.offer_buffer(2, 64);
+        device.notify(0);
+        std::thread::sleep(WATCH);
+        // The scope waits for both threads, so the checks come after it.
+        let seen = (state.in_flight(), !stop.is_finished());
+        wait_until("the end of both writes", || {
+            if state.in_flight() > 0 && !stop.is_finished() {
+                state.finish_one();
+            }
+            stop.is_finished() && start.is_finished()
+        });
+        seen
+    });
+    assert_eq!(in_flight, 2, "a request began");
+    assert!(waited);
+    // The new one begins without another notification.
+    wait_until("all requests", || {
+        (0..state.in_flight()).for_each(|_| state.finish_one());
+        queue.used_index() == 3
+    });
+}
+
+/// Several vCPUs turn the bus master bit on and off, while the driver has requests all the
+/// time. When a write of 0 returns, every request from before it has ended.
+#[test]
+fn no_stop_of_several_vcpus_returns_too_early() {
+    const VCPUS: u64 = 4;
+    /// The vCPUs continue until this number of stops had I/O to wait for.
+    const STOPS: usize = 200;
+    const REQUESTS: u16 = 4;
+    let (disk, state) = Disk::device();
+    let (machine, state) = (&Machine::new([disk]), &state);
+    let device = machine.first();
+    let mut queue = start_busy(&device, state, REQUESTS);
+    let running = &AtomicUsize::new(VCPUS as usize);
+    let stops = &AtomicUsize::new(0);
+    let start = Instant::now();
+    let early: usize = std::thread::scope(|scope| {
+        let vcpus = (0..VCPUS).map(|vcpu| {
+            scope.spawn(move || {
+                let mut random = Random(vcpu + 1);
+                let device = machine.first();
+                let mut early = 0;
+                while stops.load(Ordering::SeqCst) < STOPS && start.elapsed() < LONG_TIMEOUT {
+                    let stop = random.one_in(2);
+                    let (begun, ended) = state.progress();
+                    let bit = if stop { 0 } else { BUS_MASTER };
+                    device.config_write(COMMAND, MEMORY | bit);
+                    if stop && ended < begun {
+                        stops.fetch_add(1, Ordering::SeqCst);
+                    }
+                    early += usize::from(stop && state.progress().1 < begun);
+                }
+                running.fetch_sub(1, Ordering::SeqCst);
+                early
+            })
+        });
+        let vcpus: Vec<_> = vcpus.collect();
+        // The driver and the kernel.
+        while running.load(Ordering::SeqCst) > 0 {
+            if state.in_flight() > 0 {
+                state.finish_one();
+            }
+            if queue.used_index() != queue.next_used {
+                let (head, _) = queue.wait_for_used();
+                // Without new requests, every wait ends, so that a failure ends the test.
+                if start.elapsed() < LONG_TIMEOUT {
+                    queue.offer_buffer(head as u16, 64);
+                    device.notify(0);
+                }
+            }
+            std::thread::yield_now();
+        }
+        vcpus.into_iter().map(|v| v.join().unwrap()).sum()
+    });
+    let stops = stops.load(Ordering::SeqCst);
+    assert_eq!(early, 0, "of {stops} stops during I/O");
+    assert!(stops >= STOPS, "only {stops} stops during I/O");
+    // Nothing is lost.
+    (0..state.in_flight()).for_each(|_| state.finish_one());
+    device.enable_pci();
+    let mut finished = 0;
+    wait_until("the rest of the requests", || {
+        (0..state.in_flight()).for_each(|_| state.finish_one());
+        while queue.used_index() != queue.next_used {
+            queue.wait_for_used();
+            finished += 1;
+        }
+        finished == REQUESTS
+    });
 }
 
 /// Without the bus master bit, the start itself has to wait, because it writes to RAM.

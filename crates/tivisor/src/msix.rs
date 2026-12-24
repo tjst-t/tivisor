@@ -113,7 +113,8 @@ struct State {
 ///
 /// The function has to pass on what concerns them:
 ///
-/// - After each write to its configuration space it calls [`Self::config_written`].
+/// - After each write to its configuration space, and without its lock, it calls
+///   [`Self::config_written`].
 /// - `bar_read` and `bar_write` first call [`Self::read`] and [`Self::write`].
 /// - `bus_master_enabled` and `bus_master_disabled` call [`Self::set_bus_master`].
 pub struct Msix {
@@ -244,15 +245,29 @@ impl Msix {
         self.send_pending(state, 0..state.vectors.len());
     }
 
-    /// Follows the registers in the configuration space.
+    /// Follows the registers in the configuration space, after a write of `len` bytes at
+    /// `offset`.
     ///
-    /// The caller must hold the lock of `space` since before the write. Otherwise this
-    /// could see the writes of two vCPUs in the wrong order.
-    pub fn config_written(&self, space: &ConfigSpace) {
-        let control = u16::from_le_bytes(space.get(self.control));
-        let new = (control & ENABLE != 0, control & FUNCTION_MASK != 0);
+    /// The caller must not hold the lock of `space`. All pending interrupts may be sent here,
+    /// and nobody who needs the configuration space should wait for that.
+    pub fn config_written(&self, space: &Mutex<ConfigSpace>, offset: usize, len: usize) {
+        if offset >= self.control + 2 || offset.saturating_add(len) <= self.control {
+            return;
+        }
+        self.config_restored(space);
+    }
+
+    /// Follows all registers in the configuration space, after they were restored. As with
+    /// [`Self::config_written`], the caller must not hold the lock of `space`.
+    pub fn config_restored(&self, space: &Mutex<ConfigSpace>) {
+        // The registers are read with this lock. Whichever vCPU comes last therefore sees the
+        // last write, and none returns before its own write has an effect.
         let state = &mut *self.lock();
-        // The guest can write other registers and the same value at any rate.
+        let space = space.lock().unwrap_or_else(PoisonError::into_inner);
+        let control = u16::from_le_bytes(space.get(self.control));
+        drop(space);
+        let new = (control & ENABLE != 0, control & FUNCTION_MASK != 0);
+        // The guest can write the same value at any rate.
         if new != (state.enabled, state.function_masked) {
             (state.enabled, state.function_masked) = new;
             self.send_all_pending(state);
@@ -355,8 +370,9 @@ impl Msix {
     /// Resets the registers here and in the configuration space, as a reset of the PCI
     /// function does (S-E8). The bus master bit is not one of them: `space` contains it,
     /// and [`Self::set_bus_master`] reports it.
-    pub fn reset(&self, space: &mut ConfigSpace) {
+    pub fn reset(&self, space: &Mutex<ConfigSpace>) {
         let mut state = self.lock();
+        let mut space = space.lock().unwrap_or_else(PoisonError::into_inner);
         let control = u16::from_le_bytes(space.get(self.control)) & !(ENABLE | FUNCTION_MASK);
         space.set(self.control, control.to_le_bytes());
         state.enabled = false;
@@ -370,7 +386,7 @@ impl Msix {
     }
 
     /// Restores what [`Self::vectors`] returned. Restore the configuration space first,
-    /// and then call [`Self::config_written`], [`Self::set_bus_master`] and this in any
+    /// and then call [`Self::config_restored`], [`Self::set_bus_master`] and this in any
     /// order. The last of them sends the pending interrupts that may be sent.
     pub fn restore_vectors(&self, saved: &[MsixVector]) -> Result<(), WrongVectorCount> {
         let state = &mut *self.lock();
@@ -466,9 +482,8 @@ mod tests {
         }
 
         fn config_write(&self, offset: usize, data: &[u8]) {
-            let mut space = self.space.lock().unwrap();
-            assert_eq!(space.write(offset, data), None);
-            self.msix.config_written(&space);
+            assert_eq!(self.space.lock().unwrap().write(offset, data), None);
+            self.msix.config_written(&self.space, offset, data.len());
         }
 
         /// Writes only the upper byte of Message Control.
@@ -685,6 +700,48 @@ mod tests {
         });
     }
 
+    /// The end of the function mask can send a message for every vector. Meanwhile other
+    /// vCPUs and the control thread use the configuration space.
+    #[test]
+    fn the_configuration_space_does_not_wait_for_messages() {
+        let (begun, sending) = mpsc::channel();
+        let (finish, finished) = mpsc::channel::<()>();
+        let finished = Mutex::new(finished);
+        let function = &Function::new(move |_| {
+            begun.send(()).unwrap();
+            // Ends with an error when the test drops the sender.
+            let _ = finished.lock().unwrap().recv();
+        });
+        function.msix.set_bus_master(true);
+        function.set_control(true, true);
+        function.mask(VECTOR, false);
+        assert!(function.msix.request(VECTOR));
+        thread::scope(|s| {
+            // Dropped before the scope waits for the threads, also after a panic.
+            let finish = finish;
+            s.spawn(|| function.set_control(true, false));
+            sending.recv_timeout(DEADLINE).unwrap();
+            let (done, results) = mpsc::channel();
+            s.spawn(move || {
+                // The interrupt line, and the register before Message Control.
+                function.config_write(0x3c, &[7]);
+                function.config_write(0x40, &[0; 2]);
+                let decoding = function.space.lock().unwrap().decoding();
+                done.send(decoding.bus_master)
+            });
+            assert_eq!(results.recv_timeout(DEADLINE), Ok(false));
+            // A write to Message Control waits, because it has to have an effect.
+            let (done, results) = mpsc::channel();
+            s.spawn(move || {
+                function.set_control(true, true);
+                done.send(())
+            });
+            assert!(results.recv_timeout(Duration::from_millis(50)).is_err());
+            drop(finish);
+            assert_eq!(results.recv_timeout(DEADLINE), Ok(()));
+        });
+    }
+
     #[test]
     fn a_pending_interrupt_uses_the_new_message() {
         let (function, sent) = collecting();
@@ -832,7 +889,7 @@ mod tests {
         function.set_control(true, true);
         function.mask(VECTOR, false);
         assert!(function.msix.request(VECTOR));
-        function.msix.reset(&mut function.space.lock().unwrap());
+        function.msix.reset(&function.space);
         let new = Function::new(|_| {});
         assert_eq!(function.msix.vectors(), new.msix.vectors());
         assert_eq!(*function.space.lock().unwrap(), *new.space.lock().unwrap());
@@ -920,7 +977,7 @@ mod tests {
 
         let (new, sent) = collecting();
         *new.space.lock().unwrap() = old.space.lock().unwrap().clone();
-        new.msix.config_written(&new.space.lock().unwrap());
+        new.msix.config_restored(&new.space);
         new.msix.restore_vectors(&old.msix.vectors()).unwrap();
         assert_eq!(new.pending(), old.pending());
         assert_eq!(sent(), []);
@@ -932,7 +989,7 @@ mod tests {
         let (last, sent) = collecting();
         *last.space.lock().unwrap() = old.space.lock().unwrap().clone();
         last.msix.set_bus_master(true);
-        last.msix.config_written(&last.space.lock().unwrap());
+        last.msix.config_restored(&last.space);
         last.msix.restore_vectors(&old.msix.vectors()).unwrap();
         assert_eq!(sent(), [MESSAGE]);
         assert_eq!(last.pending(), [1 << 3, 0]);
@@ -998,9 +1055,10 @@ mod tests {
             let offset = start + (random() % 0x500) / 4 * 4 + (random() & random() & 3);
             match choice & 7 {
                 0 => {
-                    let mut space = function.space.lock().unwrap();
-                    let _ = space.write(0x40 + (choice >> 16 & 15) as usize, data);
-                    function.msix.config_written(&space);
+                    let offset = 0x40 + (choice >> 16 & 15) as usize;
+                    let _ = function.space.lock().unwrap().write(offset, data);
+                    let (msix, space) = (&function.msix, &function.space);
+                    msix.config_written(space, offset, data.len());
                 }
                 1 => function.msix.set_bus_master(choice >> 16 & 3 != 0),
                 2 | 3 => {

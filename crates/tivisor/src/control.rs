@@ -382,6 +382,8 @@ pub struct Control {
     /// At most one for each vCPU.
     waiting: Vec<Waiting>,
     io: Vec<Io>,
+    /// [`IO_TIMEOUT`], except in tests.
+    io_timeout: Duration,
     /// Since when each hidden BAR is hidden. `None` after it was reported.
     hidden: BTreeMap<BarId, Option<Instant>>,
 }
@@ -422,6 +424,7 @@ impl Control {
             ending: None,
             waiting: Vec::new(),
             io: Vec::new(),
+            io_timeout: IO_TIMEOUT,
             hidden: BTreeMap::new(),
         };
         (handle, control)
@@ -593,6 +596,9 @@ impl Control {
     /// Answers the requests that have nothing left to wait for.
     fn answer_requests(&mut self, now: Instant) {
         self.io.retain(|io| !io.unfinished.is_done());
+        if let Some(pci) = &self.editor.pci {
+            pci.finish_stops(|slot| self.io.iter().any(|io| io.unfinished.slot == slot));
+        }
         for waiting in &mut self.waiting {
             if waiting
                 .until
@@ -617,7 +623,7 @@ impl Control {
 
     /// When to report that this I/O takes too long.
     fn io_event_time(&self, io: &Io) -> Instant {
-        let time = io.since + IO_TIMEOUT;
+        let time = io.since + self.io_timeout;
         let last = self.limits.io_event.get(&io.unfinished.slot);
         last.map_or(time, |&last| time.max(last + EVENT_INTERVAL))
     }
@@ -664,6 +670,8 @@ impl Control {
 
 #[cfg(test)]
 mod tests {
+    mod bus_master;
+
     use std::io;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::thread;

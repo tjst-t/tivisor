@@ -17,7 +17,7 @@ use tivisor::bus::{Bus, ConfigChange, DeviceBus};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::control::{Control, ControlEnd, ControlHandle};
 use tivisor::host::Host;
-use tivisor::pci::{PciFunction, PciRoot};
+use tivisor::pci::{IoCompletion, PciFunction, PciRoot, SlowOperations};
 use tivisor::range_map::AddressRange;
 use tivisor::stop::StopHandle;
 use tivisor::topology::Topology;
@@ -861,6 +861,10 @@ impl PciFunction for Movable {
     fn bar_read(&self, _: u8, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
         data.fill(0x55);
         None
+    }
+
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
     }
 }
 

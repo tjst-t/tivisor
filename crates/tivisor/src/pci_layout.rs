@@ -28,6 +28,8 @@ pub(crate) struct PciLayout {
     mmconfig: bool,
     /// What each function was told last.
     bus_masters: [bool; SLOTS],
+    /// [`Decoding::bus_master_stops`] of each function at the last update.
+    bus_master_stops: [u64; SLOTS],
     /// BARs that the host refused since the last call of `take_failures`.
     failures: Vec<(BarId, io::Error)>,
     device_failures: ReportedFailures,
@@ -41,6 +43,7 @@ impl PciLayout {
             placement: Placement::default(),
             mmconfig: false,
             bus_masters: [false; SLOTS],
+            bus_master_stops: [0; SLOTS],
             failures: Vec::new(),
             device_failures: ReportedFailures::default(),
         }
@@ -60,9 +63,9 @@ impl PciLayout {
             .functions()
             .map(|(slot, function)| (slot, function, function.decoding()))
             .collect();
-        self.tell_bus_masters(&functions, false, work);
+        self.stop_bus_masters(&functions, work);
         self.move_bars(&functions, editor, &mut work.operations)?;
-        self.tell_bus_masters(&functions, true, work);
+        self.start_bus_masters(&functions, work);
         for (slot, function, _) in &functions {
             let (operations, mut wait_for_io) = work.for_function(*slot);
             function.apply_registers(operations, &mut wait_for_io);
@@ -93,18 +96,35 @@ impl PciLayout {
         self.placement.hidden()
     }
 
-    /// Tells the functions whose bus master bit has changed to `enabled`.
-    fn tell_bus_masters(&mut self, functions: &[Function], enabled: bool, work: &mut HostWork) {
+    /// Notes which functions have no I/O left that a vCPU has to wait for.
+    pub(crate) fn finish_stops(&self, is_waited_for: impl Fn(u8) -> bool) {
+        for (slot, stops) in (0..).zip(self.bus_master_stops) {
+            if !is_waited_for(slot) {
+                self.root.finish_stops(slot, stops);
+            }
+        }
+    }
+
+    /// Tells the functions whose bus master bit was turned off, also if it is on again.
+    fn stop_bus_masters(&mut self, functions: &[Function], work: &mut HostWork) {
+        for (slot, function, decoding) in functions {
+            let index = usize::from(*slot);
+            let known =
+                std::mem::replace(&mut self.bus_master_stops[index], decoding.bus_master_stops);
+            let stopped = !decoding.bus_master || decoding.bus_master_stops != known;
+            if stopped && std::mem::take(&mut self.bus_masters[index]) {
+                let io = work.wait_for_io(*slot);
+                function.bus_master_disabled(&mut work.operations, io);
+            }
+        }
+    }
+
+    /// Tells the functions whose bus master bit was turned on.
+    fn start_bus_masters(&mut self, functions: &[Function], work: &mut HostWork) {
         for (slot, function, decoding) in functions {
             let told = &mut self.bus_masters[usize::from(*slot)];
-            if decoding.bus_master == enabled && *told != enabled {
-                *told = enabled;
-                if enabled {
-                    function.bus_master_enabled(&mut work.operations);
-                } else {
-                    let io = work.wait_for_io(*slot);
-                    function.bus_master_disabled(&mut work.operations, io);
-                }
+            if decoding.bus_master && !std::mem::replace(told, true) {
+                function.bus_master_enabled(&mut work.operations);
             }
         }
     }
@@ -652,6 +672,28 @@ mod tests {
         let calls = [BusMaster(1, false), Detach(1, 0, LOW)];
         assert_eq!(machine.set(1, 0, LOW).0, calls);
         assert_eq!(machine.set(1, BUS_MASTER, LOW).0, [on(1)]);
+    }
+
+    /// The guest can write several times before an update.
+    #[test]
+    fn functions_learn_about_every_stop_of_the_bus_master() {
+        const ON: u8 = 0b100;
+        let mut machine = Machine::new();
+        let mut calls = |commands: &[u8]| {
+            for command in commands {
+                let _ = machine.functions[0].config_write(0x04, &[*command]);
+            }
+            machine.calls().0
+        };
+        let [on, off] = [true, false].map(|on| BusMaster(1, on));
+        // The function never knew that it was allowed to begin, so it has no I/O.
+        assert_eq!(calls(&[ON, 0]), []);
+        assert_eq!(calls(&[ON, 0, ON]), std::slice::from_ref(&on));
+        // One call is enough for any number of stops.
+        assert_eq!(calls(&[0, ON]), [off.clone(), on.clone()]);
+        assert_eq!(calls(&[0, ON, 0, ON]), [off.clone(), on]);
+        assert_eq!(calls(&[0, ON, 0]), [off]);
+        assert_eq!(calls(&[0]), []);
     }
 
     #[test]

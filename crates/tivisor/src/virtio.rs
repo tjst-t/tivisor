@@ -15,7 +15,7 @@
 //! requested only with the lock of the engine. Whoever has stopped the queues under that
 //! lock therefore knows that no interrupt follows.
 //!
-//! The order of the locks is: engine, configuration space, registers, MSI-X. A vCPU never
+//! The order of the locks is: engine, MSI-X, configuration space, registers. A vCPU never
 //! takes the lock of the engine.
 //!
 //! # Adding a device

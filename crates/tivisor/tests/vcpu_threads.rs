@@ -363,8 +363,8 @@ struct Function {
     operations: u32,
     /// Whether the host refuses to remove the BAR.
     refuse_detach: AtomicBool,
-    /// I/O that is in flight since the bus master bit was turned off.
-    io: Mutex<Option<IoCompletion>>,
+    /// I/O that was in flight each time the bus master bit was turned off.
+    io: Mutex<Vec<IoCompletion>>,
 }
 
 impl PciFunction for Function {
@@ -397,7 +397,7 @@ impl PciFunction for Function {
         Ok(())
     }
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
-        *self.io.lock().unwrap() = Some(io);
+        self.io.lock().unwrap().push(io);
     }
 }
 
@@ -450,7 +450,7 @@ impl Guest {
             space: Mutex::new(space),
             operations,
             refuse_detach: AtomicBool::new(false),
-            io: Mutex::new(None),
+            io: Mutex::default(),
         });
         let mut root = PciRoot::new();
         root.add(1, Arc::clone(&function) as _).unwrap();
@@ -495,7 +495,7 @@ impl Guest {
     /// Waits until a vCPU waits for the I/O of the function.
     fn wait_for_io(&self) {
         wait_until("the bus master bit is turned off", || {
-            self.function.io.lock().unwrap().is_some()
+            !self.function.io.lock().unwrap().is_empty()
         });
     }
 
@@ -921,8 +921,10 @@ fn waits_for_io() -> Guest {
 fn a_pause_waits_for_the_io_that_a_vcpu_waits_for() {
     let mut guest = waits_for_io();
     let finish_io = |guest: &Guest| {
-        let io = guest.function.io.lock().unwrap().take();
-        io.map(IoCompletion::complete).is_some()
+        let io = std::mem::take(&mut *guest.function.io.lock().unwrap());
+        let found = !io.is_empty();
+        io.into_iter().for_each(IoCompletion::complete);
+        found
     };
     for _ in 0..20 {
         let short = Duration::from_millis(20);
@@ -956,7 +958,7 @@ fn all_threads_end_during_io_that_never_ends() {
     let (failures, end) = guest.end();
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(end, ControlEnd::Unused);
-    assert!(function.io.lock().unwrap().is_some());
+    assert!(!function.io.lock().unwrap().is_empty());
 }
 
 #[test]

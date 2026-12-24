@@ -468,6 +468,8 @@ impl DriverQueue {
 #[derive(Default)]
 struct DiskState {
     in_flight: Mutex<Vec<(usize, Request)>>,
+    /// All that were ever in `in_flight`.
+    begun: AtomicUsize,
     finished: Mutex<Vec<(usize, Request)>>,
     signal: Mutex<Option<Signal>>,
     /// Features of the last start.
@@ -481,6 +483,13 @@ struct DiskState {
 impl DiskState {
     fn in_flight(&self) -> usize {
         self.in_flight.lock().unwrap().len()
+    }
+
+    /// How many requests the kernel got, and how many of them have ended.
+    fn progress(&self) -> (usize, usize) {
+        let in_flight = self.in_flight.lock().unwrap();
+        let begun = self.begun.load(Ordering::SeqCst);
+        (begun, begun - in_flight.len())
     }
 
     /// Ends the oldest I/O.
@@ -559,7 +568,9 @@ impl Backend for Disk {
                 if self.state.immediate.load(Ordering::SeqCst) {
                     queue.complete([request.finish(Written::Ranges(&[]), 0)])?;
                 } else {
-                    self.state.in_flight.lock().unwrap().push((index, request));
+                    let mut in_flight = self.state.in_flight.lock().unwrap();
+                    in_flight.push((index, request));
+                    self.state.begun.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(())
             })?;

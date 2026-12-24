@@ -104,6 +104,10 @@ impl PciFunction for TestDevice {
         }
         None
     }
+
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
 }
 
 /// Collects what a guest writes.
@@ -205,9 +209,8 @@ impl PciFunction for MsixSerial {
     }
 
     fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
-        let mut space = self.space.lock().unwrap();
-        let change = space.write(offset, data);
-        self.msix.config_written(&space);
+        let change = self.space.lock().unwrap().write(offset, data);
+        self.msix.config_written(&self.space, offset, data.len());
         change
     }
 

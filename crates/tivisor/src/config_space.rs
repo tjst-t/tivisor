@@ -83,6 +83,15 @@ pub struct Decoding {
     pub bars: [Option<(Bar, Option<u64>)>; BAR_COUNT],
     /// Whether the function may access RAM and send interrupts (S-E7).
     pub bus_master: bool,
+    /// How often the guest has turned `bus_master` off. It can be on again before the
+    /// control thread looks, but the vCPU that turned it off still has to wait for I/O.
+    pub bus_master_stops: u64,
+}
+
+/// Whether a write to the configuration space of any function sets the bus master bit to 0,
+/// if that bit is writable. A write never crosses a multiple of 4.
+pub(crate) fn clears_bus_master(offset: usize, data: &[u8]) -> bool {
+    offset == COMMAND && data.first().is_some_and(|low| low & BUS_MASTER as u8 == 0)
 }
 
 /// What a function is. The guest chooses its driver by these values, so they belong to
@@ -122,6 +131,8 @@ pub struct ConfigSpace {
     last_pointer: usize,
     /// Where the next capability can begin.
     free: usize,
+    /// As in [`Decoding`].
+    bus_master_stops: u64,
 }
 
 impl ConfigSpace {
@@ -138,6 +149,7 @@ impl ConfigSpace {
             bars: [None; BAR_COUNT],
             last_pointer: CAPABILITIES,
             free: HEADER_SIZE,
+            bus_master_stops: 0,
         };
         let [base, sub, interface] = identity.class;
         space.set(VENDOR_ID, identity.vendor.to_le_bytes());
@@ -224,6 +236,7 @@ impl ConfigSpace {
         Decoding {
             bars: std::array::from_fn(decode),
             bus_master: command & BUS_MASTER != 0,
+            bus_master_stops: self.bus_master_stops,
         }
     }
 
@@ -266,7 +279,9 @@ impl ConfigSpace {
         for ((value, (writable, cleared_by_ones)), new) in bytes.zip(data) {
             *value = (*value & !writable | new & writable) & !(new & cleared_by_ones);
         }
-        (self.decoding() != before).then_some(ConfigChange::UpdatePci(None))
+        let after = self.decoding();
+        self.bus_master_stops += u64::from(before.bus_master && !after.bus_master);
+        (after != before).then_some(ConfigChange::UpdatePci(None))
     }
 }
 
@@ -431,6 +446,8 @@ mod tests {
             assert_eq!(address(0), (command & 2 != 0).then_some(0xc000_0000));
             assert_eq!(address(1), (command & 1 != 0).then_some(0x1230));
             assert_eq!(decoding.bus_master, command & 4 != 0);
+            // The bit is on from 4 to 7 and never turned off.
+            assert_eq!(decoding.bus_master_stops, 0);
             assert_eq!(space.get(COMMAND), [command, 0]);
         }
     }
@@ -454,6 +471,26 @@ mod tests {
         assert_eq!(address, Some(0x1_1236_0000));
         assert_eq!(space.write(INTERRUPT_LINE, &[5]), None);
         assert_eq!(space.write(COMMAND, &[0]), changed);
+    }
+
+    /// In every width that contains the bit, and only when it was 1.
+    #[test]
+    fn stops_of_the_bus_master_are_counted() {
+        let mut space = ConfigSpace::new(&Identity::default());
+        let _ = space.write(COMMAND, &[0]);
+        assert_eq!(space.decoding().bus_master_stops, 0);
+        for (width, count) in [1, 2, 4].into_iter().zip(1..) {
+            let _ = space.write(COMMAND, &BUS_MASTER.to_le_bytes());
+            for _ in 0..2 {
+                let data = &[0; 4][..width];
+                assert!(clears_bus_master(COMMAND, data));
+                let _ = space.write(COMMAND, data);
+                assert_eq!(space.decoding().bus_master_stops, count);
+            }
+        }
+        assert!(!clears_bus_master(COMMAND, &COMMAND_ALL));
+        assert!(!clears_bus_master(COMMAND + 1, &[0]));
+        assert!(!clears_bus_master(STATUS, &[0; 2]));
     }
 
     #[test]

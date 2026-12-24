@@ -34,6 +34,9 @@ pub(crate) trait Wake: Send + Sync {
 /// Tells the control thread that the I/O of a function is finished. Until then, the vCPU
 /// that asked for it waits.
 ///
+/// A function can get another one before it has completed the last. It must keep all of them
+/// and complete each, because the vCPU waits for every one.
+///
 /// Dropping this value does not count as finished: the vCPU then waits until the VM
 /// ends. This is on purpose, because the guest reuses its RAM as soon as it continues.
 #[derive(Debug)]
@@ -176,5 +179,22 @@ impl HostWork {
             }
         };
         (operations, wait_for_io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn too_many_operations_do_not_overflow() {
+        let mut operations = SlowOperations::default();
+        operations.add(3);
+        operations.add(u32::MAX - 4);
+        assert_eq!(operations.count(), u32::MAX - 1);
+        for count in [1, 1, u32::MAX] {
+            operations.add(count);
+            assert_eq!(operations.count(), u32::MAX);
+        }
     }
 }

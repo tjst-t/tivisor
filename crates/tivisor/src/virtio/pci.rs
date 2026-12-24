@@ -292,6 +292,12 @@ impl thread::Work for Core {
     fn run(&self) -> bool {
         let engine = &mut *lock(&self.engine);
         self.finish_io(engine);
+        // While a vCPU waits for the end of I/O, no other I/O begins, although the guest may
+        // have allowed it again. Otherwise there could always be some, and it would wait
+        // forever. The signal for the end of the I/O brings the thread back here.
+        if !engine.waiting.is_empty() {
+            return false;
+        }
         if !engine.bus_master || !matches!(engine.state, State::Running) {
             return false;
         }
@@ -559,8 +565,11 @@ impl PciFunction for VirtioPci {
     fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
         let mut space = lock(&self.space);
         let change = space.write(offset, data);
-        self.core.msix.config_written(&space);
         if !self.is_window(offset) {
+            drop(space);
+            self.core
+                .msix
+                .config_written(&self.space, offset, data.len());
             return change;
         }
         // Nothing else is in these four bytes, so `change` is `None`.

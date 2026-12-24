@@ -851,6 +851,9 @@ impl PciFunction for Broken {
     fn decoding(&self) -> Decoding {
         self.0.decoding()
     }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
     fn connect(&self, failures: FailureReporter) {
         failures.report("broken".into());
     }

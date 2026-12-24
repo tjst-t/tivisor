@@ -495,13 +495,14 @@ fn random(state: &mut u64) -> u64 {
 }
 
 // Writes random values to random registers of the IOAPIC, and reads some. Bits 8-10
-// stay 0, because the guest could otherwise reset itself with an INIT.
+// stay 0, because the guest could otherwise reset itself with an INIT. The number of rounds
+// is at 0x2004. This never ends.
 machine_code!(
     random_accesses,
     ".code16",
-    "mov ebp, 100000",
     "mov ebx, 1",
-    "2: imul ebx, ebx, 1103515245",
+    "2: inc dword ptr [0x2004]",
+    "imul ebx, ebx, 1103515245",
     "add ebx, 12345",
     "mov eax, ebx",
     "shr eax, 16",
@@ -531,13 +532,17 @@ machine_code!(
     "4: mov eax, es:[di]",
     "mov al, es:[di + 3]",
     "mov ax, es:[di + 1]",
-    "dec ebp",
-    "jnz 2b",
-    "mov byte ptr [0x2000], 1",
+    "jmp 2b",
 );
 
+/// The guest runs until there was enough of everything. On a busy host that takes longer, and
+/// the test fails only if the guest stands still or gets no interrupts.
 #[test]
 fn random_guest_accesses_do_not_stop_the_vmm() {
+    const ROUNDS: u32 = 20_000;
+    const INTERRUPTS: u32 = 300;
+    /// Many times the number that a slow host needs for the interrupts.
+    const MOST_ROUNDS: u32 = 2_000_000;
     let vm = &vm();
     let lines = Arc::new(Mutex::new(all_lines(vm)));
     let from_handler = Arc::clone(&lines);
@@ -550,20 +555,31 @@ fn random_guest_accesses_do_not_stop_the_vmm() {
             line.set(false);
         }
     };
-    let code = [enable_lapic(), random_accesses(), wait()];
+    let code = [enable_lapic(), random_accesses()];
     run(vm, &code, on_interrupt, move || {
         let mut state = 1;
-        wait_until("the guest is done", || {
+        let mut last = 0;
+        let mut progress = Instant::now();
+        loop {
             let r = random(&mut state);
             lines.lock().unwrap()[(r >> 8) as usize % 24].set(r & 1 != 0);
-            let mut done = [0];
-            vm.read_ram(COUNTER, &mut done).unwrap();
-            done == [1]
-        });
+            let mut rounds = [0; 4];
+            vm.read_ram(COUNTER + 4, &mut rounds).unwrap();
+            let rounds = u32::from_le_bytes(rounds);
+            let interrupts = count.load(Ordering::Relaxed);
+            if rounds >= ROUNDS && interrupts >= INTERRUPTS {
+                println!("{rounds} rounds, {interrupts} interrupts");
+                break;
+            }
+            if rounds != last {
+                (last, progress) = (rounds, Instant::now());
+            }
+            let seen = format_args!("{rounds} rounds, {interrupts} interrupts");
+            assert!(progress.elapsed() < TIMEOUT, "no progress after {seen}");
+            assert!(rounds < MOST_ROUNDS, "{seen}");
+            std::thread::yield_now();
+        }
     });
-    let count = count.load(Ordering::Relaxed);
-    println!("{count} interrupts");
-    assert!(count > 100, "{count}");
 }
 
 /// Every delivery mode and destination is accepted or refused by the real KVM.
@@ -897,11 +913,10 @@ impl MsixDevice {
     }
 
     fn mask_function(&self, masked: bool) {
-        let mut space = self.space.lock().unwrap();
         // The upper byte of Message Control, with the enable bit.
-        let change = space.write(0x43, &[0x80 | u8::from(masked) << 6]);
-        assert_eq!(change, None);
-        self.msix.config_written(&space);
+        let value = [0x80 | u8::from(masked) << 6];
+        assert_eq!(self.space.lock().unwrap().write(0x43, &value), None);
+        self.msix.config_written(&self.space, 0x43, value.len());
     }
 
     fn set_entry(&self, vector: u64, address: u64, data: u32) {
