@@ -17,7 +17,6 @@ use tivisor::bus::{Bus, ConfigChange, DeviceBus};
 use tivisor::clock::ClockState;
 use tivisor::control::{Control, ControlHandle};
 use tivisor::host::Host;
-use tivisor::pm_timer::PmTimer;
 use tivisor::range_map::AddressRange;
 use tivisor::stop::StopHandle;
 use tivisor::topology::Topology;
@@ -185,7 +184,7 @@ fn finish(new: NewVcpus, states: Vec<VcpuState>) -> Result<RestoredVcpus, Restor
         error: 0,
     };
     let prepared = new.prepare(states)?;
-    let timed = prepared.set_clocks(&clocks, Duration::ZERO, &PmTimer::new());
+    let timed = prepared.set_clocks(&clocks, Duration::ZERO);
     timed.unwrap().finish()
 }
 

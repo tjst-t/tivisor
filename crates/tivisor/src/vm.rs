@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use kvm_bindings::{
@@ -13,7 +14,9 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, VmFd};
 
 use crate::address_map::{AddressMap, IDENTITY_MAP, TSS};
-use crate::clock::{self, ClockError, ClockMoment, ClockState, ClockStatus, TscFrequency};
+use crate::clock::{
+    self, ClockError, ClockMoment, ClockState, ClockStatus, TscFrequency, VcpuClock,
+};
 use crate::cpuid;
 pub use crate::cpuid::HiddenFeature;
 use crate::host::Host;
@@ -69,6 +72,8 @@ pub enum VmError {
         /// Number of values that were given.
         values: usize,
     },
+    /// The values belong to vCPUs of another VM, or are not in the order of the IDs.
+    OtherVcpus,
 }
 
 impl fmt::Display for VmError {
@@ -94,6 +99,10 @@ impl fmt::Display for VmError {
                     "there are {values} values for the {vcpus} vCPUs of the VM"
                 )
             }
+            Self::OtherVcpus => write!(
+                f,
+                "the values belong to other vCPUs, or are not in the order of their IDs"
+            ),
         }
     }
 }
@@ -107,6 +116,7 @@ impl std::error::Error for VmError {
             | Self::AddressTooHigh { .. }
             | Self::NotRam { .. }
             | Self::VcpuCount { .. }
+            | Self::OtherVcpus
             | Self::Canceled => None,
         }
     }
@@ -137,6 +147,10 @@ struct VmResources {
     presence: Presence,
     /// Does not change after the setup. `None` if the host does not know it.
     tsc_frequency: Mutex<Option<TscFrequency>>,
+    /// One of the clocks of the VM, which are saved and restored together (S-L1).
+    pm_timer: Arc<PmTimer>,
+    /// Different for all VMs of this process.
+    id: u64,
 }
 
 /// A VM without vCPUs.
@@ -235,6 +249,7 @@ impl VmBuilder {
         let tsc_frequency = Mutex::new(TscFrequency::of_host(&fd)?);
         let ram = Arc::new(ram);
         let presence = Presence::default();
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let resources = Arc::new(VmResources {
             open: OpenVm {
                 fd,
@@ -244,6 +259,8 @@ impl VmBuilder {
             ram,
             presence,
             tsc_frequency,
+            pm_timer: Arc::new(PmTimer::new()),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         });
         let interrupts =
             Interrupts::new(VmKeepAlive(Arc::clone(&resources))).map_err(VmError::StartThread)?;
@@ -319,6 +336,15 @@ impl VmKeepAlive {
 
     pub(crate) fn tsc_frequency(&self) -> Option<TscFrequency> {
         *self.0.lock_tsc_frequency()
+    }
+
+    pub(crate) fn pm_timer(&self) -> &Arc<PmTimer> {
+        &self.0.pm_timer
+    }
+
+    /// Different for all VMs of this process, also for those that no longer exist.
+    pub(crate) fn id(&self) -> u64 {
+        self.0.id
     }
 
     /// Lets KVM signal `event` when a vCPU writes to `address`, with any length, instead of
@@ -436,12 +462,13 @@ impl Vm {
         Ok(vcpus)
     }
 
-    /// Whether the vCPUs share one clock now. `tsc_offsets` are the results of
-    /// [`Vcpu::tsc_offset`] for all vCPUs. Another number of them is an error, because the clock
-    /// of a forgotten vCPU could be different.
-    pub fn clock_status(&self, tsc_offsets: &[u64]) -> Result<ClockStatus, VmError> {
-        self.check_count(tsc_offsets)?;
-        ClockStatus::read(&self.resources.open.fd, tsc_offsets)
+    /// Whether the vCPUs share one clock now. `vcpus` are the results of [`Vcpu::clock`] for all
+    /// vCPUs, in the order of their IDs. Anything else is an error, because the clock of a
+    /// forgotten vCPU could be different.
+    pub fn clock_status(&self, vcpus: &[VcpuClock]) -> Result<ClockStatus, VmError> {
+        self.check_vcpus(vcpus)?;
+        let offsets: Vec<u64> = vcpus.iter().map(|vcpu| vcpu.tsc_offset).collect();
+        ClockStatus::read(&self.resources.open.fd, &offsets)
     }
 
     /// As [`Self::create_vcpus`], for vCPUs that get a saved state (S-L2).
@@ -471,25 +498,27 @@ impl Vm {
         *self.resources.lock_tsc_frequency()
     }
 
-    /// Reads all clocks for one moment (S-L1). All vCPUs must be stopped, and `tsc_offsets`
-    /// are the results of [`Vcpu::tsc_offset`] for all of them. `timer` is the one of this VM
-    /// ([`PowerManagement::timer`](crate::power::PowerManagement::timer)).
+    /// Reads all clocks for one moment (S-L1). `vcpus` are the results of [`Vcpu::clock`] for all
+    /// vCPUs, in the order of their IDs. The vCPUs must be stopped since then.
     ///
     /// The clocks go on after that. [`Vcpu::state_since`] needs the moment.
-    pub fn clocks(
-        &self,
-        tsc_offsets: &[u64],
-        timer: &PmTimer,
-    ) -> Result<(ClockState, ClockMoment), ClockError> {
-        self.check_count(tsc_offsets)?;
-        clock::read(&self.keep_alive(), tsc_offsets, timer)
+    pub fn clocks(&self, vcpus: Vec<VcpuClock>) -> Result<(ClockState, ClockMoment), ClockError> {
+        self.check_vcpus(&vcpus)?;
+        clock::read(&self.keep_alive(), vcpus)
     }
 
-    fn check_count(&self, values: &[u64]) -> Result<(), VmError> {
-        let vcpus = self.topology.vcpus() as usize;
-        if values.len() != vcpus {
-            let values = values.len();
-            return Err(VmError::VcpuCount { vcpus, values });
+    fn check_vcpus(&self, clocks: &[VcpuClock]) -> Result<(), VmError> {
+        let vcpus = self.topology.vcpus();
+        if clocks.len() != vcpus as usize {
+            return Err(VmError::VcpuCount {
+                vcpus: vcpus as usize,
+                values: clocks.len(),
+            });
+        }
+        let ids = (0..vcpus).map(|index| self.topology.apic_id(index));
+        let mut pairs = ids.zip(clocks);
+        if !pairs.all(|(id, clock)| (clock.vm, clock.vcpu) == (self.resources.id, id)) {
+            return Err(VmError::OtherVcpus);
         }
         Ok(())
     }

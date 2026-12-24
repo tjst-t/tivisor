@@ -387,7 +387,7 @@ impl Vcpu {
 
     /// The difference between the TSC of the guest and that of the host, which is scaled
     /// first if the guest has another frequency. It wraps around.
-    pub fn tsc_offset(&self) -> Result<u64, VmError> {
+    pub(crate) fn tsc_offset(&self) -> Result<u64, VmError> {
         let mut offset = 0;
         self.tsc_offset_call(KVM_GET_DEVICE_ATTR, &mut offset)
             .map_err(kvm_error("read a TSC offset"))?;

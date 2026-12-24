@@ -24,6 +24,7 @@ use kvm_bindings::{
 use crate::address_map::IOAPIC;
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::ioapic::{self, Ioapic, MsiSink};
+use crate::pm_timer::PmTimer;
 use crate::vcpu_state::{LapicState, RestoredVcpus};
 use crate::vm::VmKeepAlive;
 
@@ -229,6 +230,11 @@ impl Interrupts {
             shared,
             timer: Some(timer),
         })))
+    }
+
+    /// The power management timer of the VM.
+    pub(crate) fn pm_timer(&self) -> Arc<PmTimer> {
+        Arc::clone(self.0.shared.vm.pm_timer())
     }
 
     /// Makes the registers of the controllers available to the guest. Every VM needs

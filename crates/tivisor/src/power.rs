@@ -51,7 +51,7 @@ const CONTROL_STORED: u16 = BUS_MASTER_RELOAD | SLEEP_TYPE;
 const SLEEP_ENABLE: u16 = 1 << 13;
 
 /// The state of the PM1 registers, for saving and restoring a VM. The timer belongs to the
-/// clocks of the VM ([`PowerManagement::timer`]).
+/// clocks of the VM ([`Vm::clocks`](crate::vm::Vm::clocks)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pm1State {
     /// The events that have happened.
@@ -185,7 +185,7 @@ impl PowerManagement {
         let sci = interrupts
             .line(SCI_INPUT)
             .expect("the IOAPIC has an input for the SCI");
-        let device = Arc::new(Self::new(sci));
+        let device = Arc::new(Self::new(sci, interrupts.pm_timer()));
         editor.add_ports(PM1_EVENT, LEN as u32, Arc::<Self>::clone(&device))?;
         // A device of its own, so that reading it never waits for the lock above (S-A2).
         editor.add_ports(PM_TIMER, pm_timer::LEN.into(), device.timer())?;
@@ -193,19 +193,19 @@ impl PowerManagement {
         Ok(device)
     }
 
-    fn new(sci: IrqLine) -> Self {
+    fn new(sci: IrqLine, timer: Arc<PmTimer>) -> Self {
         Self {
             state: Mutex::new(State {
                 registers: Registers::default(),
                 sci,
                 sleep_reported: false,
             }),
-            timer: Arc::new(PmTimer::new()),
+            timer,
         }
     }
 
-    /// The timer, whose state has to be taken together with the other clocks (S-L1).
-    pub fn timer(&self) -> Arc<PmTimer> {
+    /// The timer. It belongs to the clocks of the VM ([`Vm::clocks`](crate::vm::Vm::clocks)).
+    fn timer(&self) -> Arc<PmTimer> {
         Arc::clone(&self.timer)
     }
 
@@ -505,7 +505,10 @@ mod tests {
         let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
         let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
         let vm = vm.unwrap().build();
-        [SCI_INPUT, 10].map(|input| PowerManagement::new(vm.interrupts().line(input).unwrap()))
+        [SCI_INPUT, 10].map(|input| {
+            let interrupts = vm.interrupts();
+            PowerManagement::new(interrupts.line(input).unwrap(), interrupts.pm_timer())
+        })
     }
 
     fn sci_is_active(power: &PowerManagement) -> bool {

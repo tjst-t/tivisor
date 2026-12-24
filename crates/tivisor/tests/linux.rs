@@ -15,7 +15,6 @@ use tivisor::control::{Control, ControlEnd};
 use tivisor::host::Host;
 use tivisor::linux::{self, LinuxBoot};
 use tivisor::pci::PciRoot;
-use tivisor::pm_timer::PmTimer;
 use tivisor::power::PowerManagement;
 use tivisor::rtc::Rtc;
 use tivisor::serial::{self, Serial};
@@ -1628,19 +1627,20 @@ fn every_state_of_linux_can_be_restored() {
     let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |text, controls| {
         for _ in 0..5 {
             let paused = controls.threads.pause(TIMEOUT).unwrap();
-            let offsets = paused.on_each(|v| v.tsc_offset().unwrap()).unwrap();
-            let timer = controls.power.timer();
             // The host can be too busy, but not every time.
-            let mut attempts = (0..100).map(|_| controls.vm.clocks(&offsets, &timer));
+            let mut attempts = (0..100).map(|_| {
+                let vcpus = paused.on_each(|v| v.clock().unwrap()).unwrap();
+                controls.vm.clocks(vcpus)
+            });
             let clocks = attempts.find(|c| !matches!(c, Err(ClockError::Imprecise { .. })));
             let (clocks, moment) = clocks.expect("the clocks can be read").unwrap();
-            let states = paused.on_each(move |v| v.state_since(moment)).unwrap();
+            let states = paused.on_each(move |v| v.state_since(&moment)).unwrap();
             controls.threads.resume(TIMEOUT).unwrap();
             let vm = VmBuilder::new(&host, &map, Topology::one_package(machine.vcpus));
             let new = vm.unwrap().build().create_vcpus_to_restore().unwrap();
             let states: Vec<_> = states.into_iter().map(Result::unwrap).collect();
             let result = new.prepare(states.clone()).and_then(|prepared| {
-                let timed = prepared.set_clocks(&clocks, Duration::ZERO, &PmTimer::new());
+                let timed = prepared.set_clocks(&clocks, Duration::ZERO);
                 timed.unwrap().finish()
             });
             result.unwrap_or_else(|e| panic!("{e}: {states:#x?}"));

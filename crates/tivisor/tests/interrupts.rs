@@ -16,7 +16,6 @@ use tivisor::control::Control;
 use tivisor::host::Host;
 use tivisor::interrupts::{IoapicState, IoapicStateError, IrqLine, StoppedInterrupts};
 use tivisor::msix::{Msix, MsixPlace};
-use tivisor::pm_timer::PmTimer;
 use tivisor::range_map::AddressRange;
 use tivisor::serial::{self, Serial};
 use tivisor::topology::Topology;
@@ -1313,7 +1312,7 @@ impl EndlessVm {
             was_common: true,
             error: 0,
         };
-        let timed = prepared.set_clocks(&clocks, Duration::ZERO, &PmTimer::new());
+        let timed = prepared.set_clocks(&clocks, Duration::ZERO);
         let vcpus = timed.unwrap().finish().unwrap();
         let stopped = vm.interrupts().stop();
         let devices = EndlessDevices::new(&vm, setup);

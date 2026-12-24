@@ -30,15 +30,9 @@ pub struct PmTimer {
     start: AtomicI64,
 }
 
-impl Default for PmTimer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl PmTimer {
     /// A timer that is 0 now.
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             start: AtomicI64::new(host_time().cast_signed()),
         }

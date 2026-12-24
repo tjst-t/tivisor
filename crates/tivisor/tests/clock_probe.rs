@@ -1231,3 +1231,154 @@ fn measure_frequencies() {
         println!("{frequency:?}: flags {created:#x}, after a run {run:#x}, offsets {offsets:x?}");
     }
 }
+
+// Counts the interrupts of the timer. ES begins at the LAPIC.
+machine_code!(
+    count_timer,
+    ".code16",
+    "rdtsc",
+    "mov [di], eax",
+    "mov [di+4], edx",
+    "mov dword ptr es:[0xb0], 0", // EOI
+    "out 0x12, al",
+    "iret",
+);
+
+/// Where the LAPIC is when KVM cannot use APICv.
+const MOVED_APIC: u64 = 0xfed0_0000;
+
+#[derive(Clone, Copy, Debug)]
+struct Stopped {
+    apicv: bool,
+    halted: bool,
+    /// The bits of the mode in the register: 0 for one shot, 1 for periodic, 2 for the deadline.
+    mode: u32,
+    /// Whether the LAPIC is also read while the time passes.
+    watched: bool,
+}
+
+extern "C" fn ignore(_: libc::c_int) {}
+
+/// Stops a vCPU, lets its timer end, and shows what KVM returns then and what the guest gets.
+fn end_while_stopped(stopped: Stopped, period: u32, host_khz: u32) {
+    // SAFETY: the handler does nothing.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = ignore as *const () as usize;
+        libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut());
+    }
+    let mut guest = Guest::new(1);
+    guest.ram.write(TIMER_HANDLER, count_timer());
+    if stopped.mode == 2 {
+        let kvm = Kvm::new().unwrap();
+        let mut cpuid = kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES).unwrap();
+        for entry in cpuid.as_mut_slice() {
+            if entry.function == 1 {
+                entry.ecx |= 1 << 24;
+            }
+        }
+        guest.vcpus[0].set_cpuid2(&cpuid).unwrap();
+    }
+    guest.start(0, if stopped.halted { halt() } else { spin() }, |_| {});
+    let mut special = guest.vcpus[0].get_sregs().unwrap();
+    if !stopped.apicv {
+        special.apic_base = special.apic_base & 0xfff | MOVED_APIC;
+    }
+    special.es.base = special.apic_base & !0xfff;
+    guest.vcpus[0].set_sregs(&special).unwrap();
+    let mut lapic = guest.vcpus[0].get_lapic().unwrap();
+    let mut set = |register: usize, value: u32| {
+        for (at, byte) in value.to_le_bytes().into_iter().enumerate() {
+            lapic.regs[register + at] = byte.cast_signed();
+        }
+    };
+    set(0xf0, 0x1ff);
+    set(0x320, u32::from(TIMER_VECTOR) | stopped.mode << 17);
+    set(0x3e0, 0xb);
+    if stopped.mode != 2 {
+        set(0x380, period);
+        set(0x390, period);
+    }
+    let offset = guest.offset(0);
+    let armed = host_tsc();
+    guest.vcpus[0].set_lapic(&lapic).unwrap();
+    if stopped.mode == 2 {
+        let deadline =
+            armed.wrapping_add(offset) + u64::from(period) * u64::from(host_khz) / 1_000_000;
+        let entry = kvm_msr_entry {
+            index: 0x6e0,
+            data: deadline,
+            ..Default::default()
+        };
+        let msrs = Msrs::from_entries(&[entry]).unwrap();
+        assert_eq!(guest.vcpus[0].set_msrs(&msrs).unwrap(), 1);
+    }
+    let since = |tsc: u64| ns(tsc.wrapping_sub(armed), host_khz) / f64::from(period);
+    println!("== {stopped:?}");
+    if stopped.mode == 1 {
+        assert_eq!(guest.run(0), TIMER_PORT);
+    }
+    // SAFETY: the thread that gets the signals lives longer.
+    let me = unsafe { libc::pthread_self() };
+    let wait = Duration::from_nanos(u64::from(period) / 4);
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(wait);
+        // SAFETY: see above.
+        unsafe { libc::pthread_kill(me, libc::SIGUSR1) };
+    });
+    match guest.vcpus[0].run() {
+        Err(e) if e.errno() == libc::EINTR => {}
+        other => panic!("{other:?}"),
+    }
+    sender.join().unwrap();
+    println!("stopped at {:.3} periods", since(host_tsc()));
+    let show = |guest: &Guest| {
+        let lapic = guest.vcpus[0].get_lapic().unwrap();
+        let register = |at: usize| {
+            let bytes = [0, 1, 2, 3].map(|n| lapic.regs[at + n].cast_unsigned());
+            u32::from_le_bytes(bytes)
+        };
+        println!(
+            "  at {:.3}: left {:.3}, IRR {}, ISR {}, deadline {:#x}",
+            since(host_tsc()),
+            f64::from(register(0x390)) / f64::from(period),
+            register(0x200 + 0x20) & 1,
+            register(0x100 + 0x20) & 1,
+            guest.msr(0, 0x6e0),
+        );
+    };
+    for step in 0..5 {
+        if stopped.watched || step == 4 {
+            show(&guest);
+        }
+        std::thread::sleep(wait * 2);
+    }
+    println!("continues at {:.3}", since(host_tsc()));
+    let count = if stopped.mode == 1 { 4 } else { 1 };
+    for _ in 0..count {
+        assert_eq!(guest.run(0), TIMER_PORT);
+        let tsc = u64::from_le_bytes(guest.ram.read(TIMES));
+        println!("  interrupt at {:.3}", since(tsc.wrapping_sub(offset)));
+    }
+}
+
+#[test]
+#[ignore = "only measures"]
+fn measure_timers_that_end_while_stopped() {
+    let host = host_khz();
+    for apicv in [true, false] {
+        for halted in [false, true] {
+            for mode in 0..3 {
+                for watched in [true, false] {
+                    let stopped = Stopped {
+                        apicv,
+                        halted,
+                        mode,
+                        watched,
+                    };
+                    end_while_stopped(stopped, 100_000_000, host);
+                }
+            }
+        }
+    }
+}

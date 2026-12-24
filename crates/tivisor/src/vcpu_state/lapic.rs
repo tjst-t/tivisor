@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use kvm_bindings::kvm_lapic_state;
 
+use crate::clock::VcpuClock;
+
 /// Offsets of the registers. Those with 256 bits have 32 bits at every 16 bytes.
 const TASK_PRIORITY: usize = 0x80;
 const PROCESSOR_PRIORITY: usize = 0xa0;
@@ -137,40 +139,88 @@ impl LapicState {
         1 << ((number + 1) % 8)
     }
 
-    /// Makes what is left of the timer as it was this much earlier (S-L1). The time is known
-    /// only as the least and the most that it can be.
-    ///
-    /// The result can be too long, but never too short.
-    pub(super) fn turn_back_timer(&mut self, [least, most]: [Duration; 2]) {
+    /// Whether the timer counts now, in a mode without the TSC.
+    fn counts(&self) -> bool {
         let timer = self.timer();
-        let counts = matches!(timer.mode, Some(TimerMode::OneShot | TimerMode::Periodic));
-        // At 0, the interrupt has not reached the LAPIC yet. It comes after the restore.
-        if !counts || timer.remaining == 0 || timer.initial == 0 {
+        let has_count = matches!(timer.mode, Some(TimerMode::OneShot | TimerMode::Periodic));
+        has_count && timer.initial != 0 && timer.remaining != 0
+    }
+
+    /// Makes the timer, and the TSC deadline of the vCPU, what they were at the moment of the
+    /// clocks (S-L1). `known` was read at most `since` ago, and at least `until_clocks` before
+    /// that moment. The vCPU did not run in between.
+    pub(super) fn move_timer_to_clocks(
+        &mut self,
+        tsc_deadline: &mut u64,
+        known: &VcpuClock,
+        since: Duration,
+        until_clocks: Duration,
+    ) {
+        self.take_back_timer(&known.lapic, since);
+        self.count(until_clocks);
+        if known.tsc_deadline != 0 && *tsc_deadline == 0 {
+            // It has passed since then. The restored vCPU gets the interrupt from the deadline.
+            self.take_back_request(&known.lapic);
+            *tsc_deadline = known.tsc_deadline;
+        }
+    }
+
+    /// Lets the timer count for this time. If it ends, its interrupt is still to come: a
+    /// periodic timer requests it here and begins the next period, and a timer for one shot
+    /// is about to end.
+    ///
+    /// At 0, nothing changes. The timer has ended before, and the restore handles that (S-T3).
+    pub(super) fn count(&mut self, time: Duration) {
+        if !self.counts() {
             return;
         }
-        let step = self.timer_step().into();
+        let timer = self.timer();
+        let steps = time.as_nanos() / u128::from(self.timer_step());
         let left = u128::from(timer.remaining);
-        let least = left + least.as_nanos() / step;
-        // One more, because a part of a step was cut off.
-        let most = left + most.as_nanos().div_ceil(step) + 1;
-        let initial = u128::from(timer.initial);
-        // How many periods have ended in between. At the start of a period, all of it is left.
-        let ended = |left: u128| (left - 1) / initial;
-        let seen = timer.mode == Some(TimerMode::OneShot) || self.is_requested(timer.vector);
-        let remaining = if most <= initial {
-            most
-        } else if seen || ended(least) != ended(most) {
-            // A one-shot timer cannot have started later. If an interrupt waits, the guest gets
-            // it at once, and the next one after a whole period. If it is not certain in which
-            // period the moment was, it was close to the start of one. What is left would seem
-            // to be almost nothing, and the interrupt would come a whole period too early.
-            initial
+        let remaining = if steps < left {
+            left - steps
+        } else if timer.mode == Some(TimerMode::OneShot) {
+            1
         } else {
-            // At least one period has ended, and its interrupt will never be seen. It has to
-            // come again.
-            most - ended(most) * initial
+            if !timer.masked {
+                self.set_requested(timer.vector, true);
+            }
+            let initial = u128::from(timer.initial);
+            initial - (steps - left) % initial
         };
         self.set_timer_remaining(remaining as u32);
+    }
+
+    /// Takes back what the timer has done since `earlier`, at most this long ago. The vCPU did
+    /// not run in between.
+    ///
+    /// If the timer has ended, KVM can have requested its interrupt already. The request goes
+    /// away, because the timer will end again. A device that uses the same vector does not lose
+    /// its interrupt: the guest gets one at the end of the timer, and could not distinguish two.
+    fn take_back_timer(&mut self, earlier: &Self, time: Duration) {
+        if !earlier.counts() {
+            return;
+        }
+        let timer = earlier.timer();
+        let most = time.as_nanos().div_ceil(self.timer_step().into());
+        if most >= timer.remaining.into() {
+            self.take_back_request(earlier);
+        }
+        self.set_timer_remaining(timer.remaining);
+    }
+
+    /// Takes back the request of the timer, if it is new since `earlier`.
+    fn take_back_request(&mut self, earlier: &Self) {
+        let timer = earlier.timer();
+        if !timer.masked && !earlier.is_requested(timer.vector) {
+            self.set_requested(timer.vector, false);
+        }
+    }
+
+    fn set_requested(&mut self, vector: u8, requested: bool) {
+        let (offset, bit) = place(INTERRUPT_REQUEST, vector);
+        let others = self.register(offset) & !(1 << bit);
+        self.set_register(offset, others | u32::from(requested) << bit);
     }
 
     pub(super) fn uses_tsc_deadline(&self) -> bool {
@@ -189,8 +239,7 @@ impl LapicState {
         // The timer can end at any moment, and request its interrupt. With a deadline, it
         // does not run yet.
         if !timer.masked && !given.uses_tsc_deadline() && !given.is_requested(timer.vector) {
-            let (offset, bit) = place(INTERRUPT_REQUEST, timer.vector);
-            self.set_register(offset, self.register(offset) & !(1 << bit));
+            self.set_requested(timer.vector, false);
         }
         self == given
     }
@@ -213,7 +262,10 @@ impl fmt::Debug for LapicState {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+    use crate::ioapic::{IoapicState, Msi, PinState};
 
     #[test]
     fn each_vector_has_its_own_bit() {
@@ -303,73 +355,178 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_timer_that_was_never_set_stays_as_it_is() {
+    const ONE_SHOT: u32 = 0;
+    const PERIODIC: u32 = 1 << 17;
+    const DEADLINE: u32 = 2 << 17;
+    const VECTOR: u8 = 0x45;
+
+    /// A timer with 1000 steps of 16 ns.
+    fn counting(mode: u32, requested: bool, remaining: u32) -> LapicState {
         let mut state = LapicState::from_bytes([0; 1024]);
-        // Only in a state that nobody has checked.
-        state.set_timer_remaining(5);
+        state.set_register(TIMER_DIVIDE, 0b0011);
+        state.set_register(LVT_TIMER, mode | u32::from(VECTOR));
+        state.set_register(TIMER_INITIAL, 1000);
+        state.set_timer_remaining(remaining);
+        // Another request always stays.
+        state.set_requested(VECTOR + 1, true);
+        state.set_requested(VECTOR, requested);
+        state
+    }
+
+    #[test]
+    fn a_timer_can_count() {
+        // Mode, whether its interrupt is requested, what is left, the time in steps, and both
+        // afterwards.
+        let cases = [
+            (ONE_SHOT, false, 300, 0, (false, 300)),
+            (ONE_SHOT, false, 300, 299, (false, 1)),
+            (ONE_SHOT, false, 300, 300, (false, 1)),
+            (ONE_SHOT, false, 300, 1 << 40, (false, 1)),
+            (ONE_SHOT, true, 300, 100, (true, 200)),
+            (ONE_SHOT, false, 0, 100, (false, 0)),
+            (PERIODIC, false, 300, 100, (false, 200)),
+            (PERIODIC, false, 300, 299, (false, 1)),
+            // A whole period begins.
+            (PERIODIC, false, 300, 300, (true, 1000)),
+            (PERIODIC, false, 300, 301, (true, 999)),
+            (PERIODIC, false, 300, 1299, (true, 1)),
+            (PERIODIC, false, 300, 1300, (true, 1000)),
+            (PERIODIC, false, 300, 5301, (true, 999)),
+            (PERIODIC, true, 300, 100, (true, 200)),
+            (PERIODIC, false, 0, 100, (false, 0)),
+            (PERIODIC | LVT_MASKED, false, 300, 301, (false, 999)),
+            (DEADLINE, false, 300, 100, (false, 300)),
+        ];
+        for (mode, requested, remaining, time, (requests, left)) in cases {
+            // A part of a step does not count, so the timer is never early.
+            for more in [0, 15] {
+                let mut state = counting(mode, requested, remaining);
+                state.count(Duration::from_nanos(time * 16 + more));
+                let expected = counting(mode, requests, left);
+                assert_eq!(state, expected, "{mode:#x} {requested} {remaining} {time}");
+            }
+        }
+        let mut state = counting(PERIODIC, false, 5);
+        state.set_register(TIMER_INITIAL, 0);
         let before = state;
-        state.turn_back_timer([Duration::from_secs(1); 2]);
+        state.count(Duration::from_secs(1));
         assert_eq!(state, before);
     }
 
     #[test]
-    fn a_timer_can_be_turned_back() {
-        const ONE_SHOT: u32 = 0;
-        const PERIODIC: u32 = 1 << 17;
-        const DEADLINE: u32 = 2 << 17;
-        const VECTOR: u8 = 0x45;
-        // Mode, whether its interrupt waits, what is left, the least and the most time in
-        // steps, the result. One step more is always added.
+    fn a_timer_is_moved_to_the_clocks() {
+        // Mode; whether the interrupt is requested, what is left and the deadline, each time:
+        // when the timer was read, now, and in the result. The clocks came 100 steps after the
+        // first reading, and the second one 900 steps after it.
         let cases = [
-            (ONE_SHOT, false, 300, [0, 0], 301),
-            (ONE_SHOT, false, 300, [90, 100], 401),
-            (ONE_SHOT, false, 300, [699, 699], 1000),
-            (ONE_SHOT, false, 300, [700, 700], 1000),
-            (ONE_SHOT, false, 300, [1 << 40, 1 << 40], 1000),
-            (ONE_SHOT, false, 0, [100, 100], 0),
-            (PERIODIC, false, 300, [90, 100], 401),
-            (PERIODIC, false, 300, [699, 699], 1000),
-            // The timer had just started, or was about to end.
-            (PERIODIC, false, 300, [700, 700], 1000),
-            (PERIODIC, false, 990, [5, 30], 1000),
-            (PERIODIC, false, 300, [1690, 1710], 1000),
-            // The time was not measured well enough for this period.
-            (PERIODIC, false, 300, [100, 5000], 1000),
-            // The end of a period was not seen, so it comes again.
-            (PERIODIC, false, 300, [701, 701], 2),
-            (PERIODIC, false, 300, [1699, 1699], 1000),
-            (PERIODIC, false, 300, [2790, 2800], 101),
-            // It waits in the LAPIC, so the next one comes after a whole period.
-            (PERIODIC, true, 300, [750, 750], 1000),
-            (PERIODIC, true, 300, [100, 100], 401),
-            (PERIODIC, false, 0, [100, 100], 0),
-            (DEADLINE, false, 300, [100, 100], 300),
+            (PERIODIC, (false, 300, 0), (true, 400, 0), (false, 200, 0)),
+            (PERIODIC, (false, 50, 0), (true, 150, 0), (true, 950, 0)),
+            (ONE_SHOT, (false, 300, 0), (true, 0, 0), (false, 200, 0)),
+            // The deadline has not passed, or KVM keeps it.
+            (DEADLINE, (false, 0, 7), (false, 0, 7), (false, 0, 7)),
+            // KVM has requested the interrupt instead.
+            (DEADLINE, (false, 0, 7), (true, 0, 0), (false, 0, 7)),
+            // An older request belongs to the guest.
+            (DEADLINE, (true, 0, 7), (true, 0, 0), (true, 0, 7)),
+            // There was no deadline, so a device has sent this.
+            (DEADLINE, (false, 0, 0), (true, 0, 0), (true, 0, 0)),
         ];
-        for (mode, waits, remaining, [least, most], result) in cases {
-            let mut state = LapicState::from_bytes([0; 1024]);
-            state.set_register(TIMER_DIVIDE, 0b0011);
-            state.set_register(0x320, mode | u32::from(VECTOR));
-            state.set_register(0x380, 1000);
-            state.set_timer_remaining(remaining);
-            let (offset, bit) = place(INTERRUPT_REQUEST, VECTOR);
-            state.set_register(offset, u32::from(waits) << bit);
-            let before = state;
-            // 16 ns for each step. A part of a step counts for the most, but not for the least.
-            for (more, less) in [(0, 0), (15, 15)] {
-                state = before;
-                let least = Duration::from_nanos(least * 16 + more);
-                let most = Duration::from_nanos(u64::saturating_sub(most * 16, less));
-                state.turn_back_timer([least, most]);
-                let left = state.register(TIMER_CURRENT);
-                assert_eq!(
-                    left, result,
-                    "{mode:#x} {waits} {remaining} {least:?} {most:?}"
-                );
-            }
-            // Nothing else changes.
-            state.set_timer_remaining(remaining);
-            assert_eq!(state, before);
+        for (mode, earlier, now, result) in cases {
+            let read = |(requested, left, deadline)| (counting(mode, requested, left), deadline);
+            let (lapic, tsc_deadline) = read(earlier);
+            let known = VcpuClock {
+                vm: 0,
+                vcpu: 0,
+                tsc_offset: 0,
+                lapic,
+                tsc_deadline,
+                read: [Instant::now(); 2],
+            };
+            let (mut state, mut deadline) = read(now);
+            let [until_clocks, since] = [100, 900].map(|steps| Duration::from_nanos(steps * 16));
+            state.move_timer_to_clocks(&mut deadline, &known, since, until_clocks);
+            assert_eq!(
+                (state, deadline),
+                read(result),
+                "{mode:#x} {earlier:?} {now:?}"
+            );
         }
+    }
+
+    /// A device can use the vector of the timer. Its request then goes away too, so the IOAPIC
+    /// must send it again after the restore.
+    #[test]
+    fn a_level_interrupt_that_goes_away_is_not_unfinished() {
+        let requested = |remaining| {
+            let mut state = counting(PERIODIC, true, remaining);
+            let (offset, bit) = place(TRIGGER_MODE, VECTOR);
+            state.set_register(offset, 1 << bit);
+            state
+        };
+        let pin = PinState {
+            entry: 1 << 15 | u64::from(VECTOR),
+            remote_irr: true,
+            route: Some(Msi {
+                address: 0xfee0_0000,
+                data: 1 << 15 | u32::from(VECTOR),
+            }),
+        };
+        let mut ioapic = IoapicState {
+            selected: 0,
+            id: 0,
+            pins: [pin; 24],
+        };
+        let mut lapic = requested(0);
+        assert_eq!(ioapic.accept_unreported_eois([&lapic]), 0);
+        let earlier = counting(PERIODIC, false, 300);
+        lapic.take_back_timer(&earlier, Duration::from_nanos(300 * 16));
+        assert_eq!(ioapic.accept_unreported_eois([&lapic]), 24);
+        assert_eq!(ioapic.check_eois(&[lapic]), Ok(()));
+    }
+
+    #[test]
+    fn a_timer_can_be_taken_back() {
+        // Mode, both values earlier, the time in steps, both values now and in the result.
+        let cases = [
+            (ONE_SHOT, (false, 300), 100, (false, 200), (false, 300)),
+            // KVM has not requested the interrupt, or it has.
+            (ONE_SHOT, (false, 300), 900, (false, 0), (false, 300)),
+            (ONE_SHOT, (false, 300), 900, (true, 0), (false, 300)),
+            (PERIODIC, (false, 300), 900, (false, 0), (false, 300)),
+            (PERIODIC, (false, 300), 900, (true, 400), (false, 300)),
+            (PERIODIC, (false, 300), 300, (true, 1000), (false, 300)),
+            // An older request belongs to the guest.
+            (PERIODIC, (true, 300), 900, (true, 400), (true, 300)),
+            // The timer has not ended, so a device has sent this.
+            (PERIODIC, (false, 300), 299, (true, 1), (true, 300)),
+            // It had ended before.
+            (ONE_SHOT, (false, 0), 900, (true, 0), (true, 0)),
+            (PERIODIC, (false, 0), 900, (false, 0), (false, 0)),
+            (PERIODIC, (false, 0), 900, (true, 400), (true, 400)),
+        ];
+        let masked = (
+            PERIODIC | LVT_MASKED,
+            (false, 300),
+            900,
+            (true, 0),
+            (true, 300),
+        );
+        for (mode, earlier, time, now, result) in cases.into_iter().chain([masked]) {
+            let state = |(requested, left)| counting(mode, requested, left);
+            let mut taken_back = state(now);
+            taken_back.take_back_timer(&state(earlier), Duration::from_nanos(time * 16));
+            assert_eq!(
+                taken_back,
+                state(result),
+                "{mode:#x} {earlier:?} {time} {now:?}"
+            );
+        }
+        // A part of a step can be the end.
+        let mut state = counting(PERIODIC, true, 1);
+        state.take_back_timer(
+            &counting(PERIODIC, false, 300),
+            Duration::from_nanos(299 * 16 + 1),
+        );
+        assert_eq!(state, counting(PERIODIC, false, 300));
     }
 }

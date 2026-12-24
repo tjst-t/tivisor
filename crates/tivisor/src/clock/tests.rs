@@ -16,8 +16,11 @@ fn vm(vcpus: u32) -> Vm {
 }
 
 fn status(vm: &Vm, vcpus: &[Vcpu]) -> ClockStatus {
-    let offsets: Vec<u64> = vcpus.iter().map(|v| v.tsc_offset().unwrap()).collect();
-    vm.clock_status(&offsets).unwrap()
+    vm.clock_status(&vcpu_clocks(vcpus)).unwrap()
+}
+
+fn vcpu_clocks<'a>(vcpus: impl IntoIterator<Item = &'a Vcpu>) -> Vec<VcpuClock> {
+    vcpus.into_iter().map(|v| v.clock().unwrap()).collect()
 }
 
 thread_local! {
@@ -93,7 +96,8 @@ fn the_status_needs_the_offsets_of_all_vcpus() {
     let offset = vcpus[0].tsc_offset().unwrap();
     vcpus[3].set_tsc_offset(offset + 1).unwrap();
     for given in [0, 1, 3, 5, 9] {
-        let error = vm.clock_status(&vec![offset; given]).unwrap_err();
+        let clocks = vec![vcpus[0].clock().unwrap(); given];
+        let error = vm.clock_status(&clocks).unwrap_err();
         let expected = format!("there are {given} values for the 4 vCPUs of the VM");
         assert_eq!(error.to_string(), expected);
     }
@@ -219,7 +223,7 @@ fn a_frequency_converts_between_cycles_and_time() {
 
 #[test]
 fn the_most_exact_of_several_readings_is_used() {
-    let count = std::cell::Cell::new(0);
+    let count = Cell::new(0);
     let read = || {
         let n = count.replace(count.get() + 1);
         if n != 7 {
@@ -302,16 +306,15 @@ fn a_pair_that_is_not_exact_enough_is_an_error() {
 #[test]
 fn a_vm_on_a_host_without_a_stable_tsc_works_but_has_no_clocks() {
     let vm = vm(2);
-    let timer = PmTimer::new();
-    let first = vm.clocks(&[0, 0], &timer).unwrap().0;
-    vm.pretend_tsc_frequency(None);
     let vcpus = vm.create_vcpus().unwrap();
+    let first = vm.clocks(vcpu_clocks(&vcpus)).unwrap().0;
+    vm.pretend_tsc_frequency(None);
     assert_common(status(&vm, &vcpus));
     assert_eq!(vm.tsc_frequency(), None);
-    let result = vm.clocks(&[0, 0], &timer);
+    let result = vm.clocks(vcpu_clocks(&vcpus));
     assert!(matches!(result, Err(ClockError::UnknownFrequency)));
     let vcpus: Vec<&Vcpu> = vcpus.iter().collect();
-    let result = set(&vm.keep_alive(), &vcpus, &first, Duration::ZERO, &timer);
+    let result = set(&vm.keep_alive(), &vcpus, &first, Duration::ZERO);
     assert!(matches!(result, Err(ClockError::UnknownFrequency)));
 }
 
@@ -322,9 +325,8 @@ fn the_tsc_is_advanced_as_fast_as_it_was() {
     const HOUR: Duration = Duration::from_secs(3600);
     let vm = vm(1);
     let vcpus = vm.create_vcpus().unwrap();
-    let timer = PmTimer::new();
     let offsets = [vcpus[0].tsc_offset().unwrap()];
-    let saved = vm.clocks(&offsets, &timer).unwrap().0;
+    let saved = vm.clocks(vcpu_clocks(&vcpus)).unwrap().0;
     assert_eq!(saved.host_khz, saved.tsc_khz);
     assert!(!saved.tsc_was_scaled);
     assert_eq!(saved.tsc_offsets, offsets);
@@ -340,9 +342,8 @@ fn the_tsc_is_advanced_as_fast_as_it_was() {
             tsc_was_scaled,
             ..saved.clone()
         };
-        set(&vm.keep_alive(), &[&vcpus[0]], &state, HOUR, &timer).unwrap();
-        let offsets = [vcpus[0].tsc_offset().unwrap()];
-        let now = vm.clocks(&offsets, &timer).unwrap().0;
+        set(&vm.keep_alive(), &[&vcpus[0]], &state, HOUR).unwrap();
+        let now = vm.clocks(vcpu_clocks(&vcpus)).unwrap().0;
         // The clock went on after it was set, which does not count.
         let after = now.kvmclock - saved.kvmclock - HOUR.as_nanos() as u64;
         let advanced = now.tsc[0] - saved.tsc[0] - cycles(after, saved.tsc_khz);
@@ -355,35 +356,40 @@ fn the_tsc_is_advanced_as_fast_as_it_was() {
         host_khz: saved.tsc_khz / 2,
         ..saved
     };
-    let result = set(
-        &vm.keep_alive(),
-        &[&vcpus[0]],
-        &state,
-        Duration::ZERO,
-        &timer,
-    );
+    let result = set(&vm.keep_alive(), &[&vcpus[0]], &state, Duration::ZERO);
     assert!(matches!(result, Err(ClockError::Impossible { .. })));
 }
 
 #[test]
-fn the_time_since_the_clocks_has_two_limits() {
-    let pause = || thread::sleep(Duration::from_millis(20));
+fn a_moment_belongs_to_one_vm() {
+    let [one, other] = [vm(2), vm(2)];
+    let [vcpus, others] = [&one, &other].map(|vm| vm.create_vcpus().unwrap());
+    let clocks = vcpu_clocks(&vcpus);
+    thread::sleep(Duration::from_millis(20));
     let before = Instant::now();
-    pause();
-    let moment = ClockMoment {
-        before,
-        after: Instant::now(),
+    let moment = one.clocks(clocks.clone()).unwrap().1;
+    for (vcpu, clock) in vcpus.iter().zip(&clocks) {
+        let (known, until) = moment.of(vcpu.vm().id(), vcpu.id()).unwrap();
+        assert_eq!(known.vcpu, vcpu.id());
+        // The shortest time that is possible.
+        let time = moment.time[0] - clock.read[1];
+        assert_eq!(until, time);
+        assert!(time >= Duration::from_millis(20) && moment.time[0] >= before);
+        assert!(vcpu.state_since(&moment).is_ok());
+    }
+    let state = others[0].state_since(&moment);
+    assert_eq!(state, Err(crate::vcpu_state::StateError::OtherClocks));
+
+    let refused = |clocks: Vec<VcpuClock>| {
+        let status = one.clock_status(&clocks);
+        assert!(matches!(status, Err(VmError::OtherVcpus)), "{status:?}");
+        let result = one.clocks(clocks);
+        assert!(matches!(result, Err(ClockError::Vm(VmError::OtherVcpus))));
     };
-    let reading = || {
-        pause();
-        let now = Instant::now();
-        pause();
-        now
-    };
-    let (now, [least, most]) = moment.elapsed_at(reading);
-    // The moment was at any time between `before` and `after`.
-    assert!(least + Duration::from_millis(20) <= now - moment.after);
-    assert!(most >= now - moment.before + Duration::from_millis(20));
+    refused(vcpu_clocks(&others));
+    refused(vec![clocks[0].clone(), others[1].clock().unwrap()]);
+    refused(vec![clocks[1].clone(), clocks[0].clone()]);
+    refused(vec![clocks[0].clone(), clocks[0].clone()]);
 }
 
 #[test]
@@ -418,22 +424,21 @@ fn only_an_imprecise_reading_is_repeated_and_not_forever() {
 #[test]
 fn a_restore_waits_until_the_host_is_less_busy() {
     let vm = vm(2);
-    let timer = PmTimer::new();
     let vcpus = vm.create_vcpus().unwrap();
-    let saved = vm.clocks(&[0, 0], &timer).unwrap().0;
+    let saved = vm.clocks(vcpu_clocks(&vcpus)).unwrap().0;
     let vcpus: Vec<&Vcpu> = vcpus.iter().collect();
-    let set = || set(&vm.keep_alive(), &vcpus, &saved, Duration::ZERO, &timer);
+    let set = || set(&vm.keep_alive(), &vcpus, &saved, Duration::ZERO);
     // While it reads the clocks of the host, or while it checks the TSC of the first vCPU.
     for before in [0, 1] {
         BUSY.set((before, RETRIES - 1));
-        assert_common(set().unwrap());
+        assert_common(set().unwrap().0);
         BUSY.set((before, RETRIES));
         assert!(matches!(set(), Err(ClockError::Imprecise { .. })));
         assert_eq!(BUSY.get(), (0, 0));
     }
     // The caller of a save can decide itself.
     BUSY.set((0, 1));
-    let clocks = || vm.clocks(&[0, 0], &timer);
+    let clocks = || vm.clocks(vcpu_clocks(vcpus.iter().copied()));
     assert!(matches!(clocks(), Err(ClockError::Imprecise { .. })));
     clocks().unwrap();
 }
@@ -495,10 +500,9 @@ fn clocks_are_not_set_if_kvm_scales_the_tsc_differently() {
         let vm = builder.build();
         let vcpus = vm.create_vcpus().unwrap();
         let vcpus: Vec<&Vcpu> = vcpus.iter().collect();
-        let timer = PmTimer::new();
-        let mut saved = vm.clocks(&[0, 0], &timer).unwrap().0;
-        let set = |saved: &ClockState| set(&vm.keep_alive(), &vcpus, saved, Duration::ZERO, &timer);
-        assert_common(set(&saved).unwrap());
+        let mut saved = vm.clocks(vcpu_clocks(vcpus.iter().copied())).unwrap().0;
+        let set = |saved: &ClockState| set(&vm.keep_alive(), &vcpus, saved, Duration::ZERO);
+        assert_common(set(&saved).unwrap().0);
         let right = vm.tsc_frequency().unwrap();
         vm.pretend_tsc_frequency(Some(TscFrequency { ratio, ..right }));
         saved.tsc_was_scaled = true;
@@ -522,11 +526,9 @@ fn many_vcpus_without_a_common_clock_do_not_prevent_a_save() {
     }
     // KVM notices it now.
     set_kvmclock(vm.keep_alive().fd(), 0).unwrap();
-    let offsets: Vec<u64> = vcpus.iter().map(|v| v.tsc_offset().unwrap()).collect();
-    let timer = PmTimer::new();
     let errors = (0..100).map(|_| {
         // Other work on the host can prevent it, but not every time.
-        let clocks = retry(|| vm.clocks(&offsets, &timer)).unwrap().0;
+        let clocks = retry(|| vm.clocks(vcpu_clocks(&vcpus))).unwrap().0;
         assert!(!clocks.was_common);
         clocks.error
     });

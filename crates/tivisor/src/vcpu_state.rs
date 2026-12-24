@@ -42,7 +42,7 @@
 
 use std::fmt;
 use std::os::fd::AsRawFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kvm_bindings::{
     KVM_MP_STATE_HALTED, KVM_MP_STATE_INIT_RECEIVED, KVM_MP_STATE_RUNNABLE,
@@ -54,8 +54,7 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{Cap, KvmNestedStateBuffer, VcpuFd};
 
-use crate::clock::{self, ClockError, ClockMoment, ClockState, ClockStatus};
-use crate::pm_timer::PmTimer;
+use crate::clock::{self, ClockError, ClockMoment, ClockState, ClockStatus, VcpuClock};
 use crate::vcpu::Vcpu;
 use crate::vm::VmError;
 
@@ -123,6 +122,8 @@ pub enum StateError {
     MissingMsr(u32),
     /// The state has this MSR more than once.
     RepeatedMsr(u32),
+    /// The clocks were read from another VM.
+    OtherClocks,
 }
 
 impl fmt::Display for StateError {
@@ -149,6 +150,7 @@ impl fmt::Display for StateError {
             Self::UnknownMsr(index) => write!(f, "this VM does not have MSR {index:#x}"),
             Self::MissingMsr(index) => write!(f, "the state lacks MSR {index:#x}"),
             Self::RepeatedMsr(index) => write!(f, "the state has MSR {index:#x} twice"),
+            Self::OtherClocks => write!(f, "the clocks belong to another VM"),
         }
     }
 }
@@ -249,19 +251,50 @@ impl Vcpu {
     /// A LAPIC timer goes on while the vCPU is stopped. If the clocks of the VM are saved too,
     /// use [`Self::state_since`].
     pub fn state(&self) -> Result<VcpuState, StateError> {
-        self.read_state(None)
+        self.read_state()
     }
 
-    /// As [`Self::state`], but what is left of the LAPIC timer belongs to the moment at which
-    /// the clocks were read (S-L1). It would be too short otherwise, because the devices are
-    /// stopped in between, which can take long.
+    /// Reads what [`Vm::clocks`] needs of every vCPU. The vCPU must be stopped. It is best to
+    /// call both quickly one after the other, because the timer of the LAPIC goes on.
+    pub fn clock(&self) -> Result<VcpuClock, StateError> {
+        let tsc_offset = self.tsc_offset().map_err(|error| match error {
+            VmError::Kvm { operation, source } => StateError::Kvm { operation, source },
+            _ => StateError::Unknown("TSC offset"),
+        })?;
+        // The deadline first, as in `read_state`.
+        let tsc_deadline = msrs::read_tsc_deadline(self.fd())?;
+        let before = Instant::now();
+        let lapic = lapic(self.fd())?;
+        Ok(VcpuClock {
+            vm: self.vm().id(),
+            vcpu: self.id(),
+            tsc_offset,
+            lapic,
+            tsc_deadline,
+            read: [before, Instant::now()],
+        })
+    }
+
+    /// As [`Self::state`], but the timer of the LAPIC is as at the moment at which the clocks
+    /// were read (S-L1). It goes on while the devices are stopped, which can take long, and the
+    /// guest would get its interrupt too early after a restore.
     ///
-    /// A timer that has ended in between, and whose interrupt was seen, stays as it is.
-    pub fn state_since(&self, clocks: ClockMoment) -> Result<VcpuState, StateError> {
-        self.read_state(Some(clocks))
+    /// The vCPU must not have run since [`Self::clock`].
+    pub fn state_since(&self, clocks: &ClockMoment) -> Result<VcpuState, StateError> {
+        let known = clocks.of(self.vm().id(), self.id());
+        let (known, until_clocks) = known.ok_or(StateError::OtherClocks)?;
+        let mut state = self.read_state()?;
+        let since = known.read[0].elapsed();
+        let VcpuState {
+            lapic,
+            tsc_deadline,
+            ..
+        } = &mut state;
+        lapic.move_timer_to_clocks(tsc_deadline, known, since, until_clocks);
+        Ok(state)
     }
 
-    fn read_state(&self, clocks: Option<ClockMoment>) -> Result<VcpuState, StateError> {
+    fn read_state(&self) -> Result<VcpuState, StateError> {
         if !self.is_complete() {
             return Err(StateError::NotPaused);
         }
@@ -288,7 +321,7 @@ impl Vcpu {
             // again, so the order did not matter. If KVM delivers the interrupt at once, this
             // order has the deadline, and the other could have neither of them.
             tsc_deadline: msrs::read_tsc_deadline(fd)?,
-            lapic: lapic(fd, clocks)?,
+            lapic: lapic(fd)?,
             // Last, because the other calls can change the events.
             events: events(fd)?,
             discarded_smi: false,
@@ -379,7 +412,10 @@ impl NewVcpus {
 /// Proof that the clocks of a VM are set (step 5 of S-L2). The timers of the LAPICs begin
 /// to count when they are written, so this must come first.
 #[derive(Debug)]
-struct ClocksSet(());
+struct ClocksSet {
+    /// They had the saved values at this time, or earlier.
+    since: Instant,
+}
 
 /// All vCPUs of a VM, with a part of their states. They need the clocks of the VM next.
 #[derive(Debug)]
@@ -417,8 +453,7 @@ impl RestoredVcpus {
 
 impl PreparedVcpus {
     /// Sets the clocks of the VM to the saved ones (step 5 of S-L2). `advance` is the time that
-    /// the guest is to miss; if it is 0, the clocks continue from the save. `timer` is the one
-    /// of this VM ([`PowerManagement::timer`](crate::power::PowerManagement::timer)).
+    /// the guest is to miss; if it is 0, the clocks continue from the save.
     ///
     /// The clocks go on from here, so the guest should run soon.
     ///
@@ -429,7 +464,6 @@ impl PreparedVcpus {
         self,
         state: &ClockState,
         advance: Duration,
-        timer: &PmTimer,
     ) -> Result<TimedVcpus, ClockError> {
         let Self(prepared) = self;
         let vcpus: Vec<_> = prepared.iter().map(|p| &p.vcpu).collect();
@@ -438,10 +472,10 @@ impl PreparedVcpus {
             let values = state.tsc.len();
             return Err(VmError::VcpuCount { vcpus: 0, values }.into());
         };
-        let clock_status = clock::set(first.vm(), &vcpus, state, advance, timer)?;
+        let (clock_status, since) = clock::set(first.vm(), &vcpus, state, advance)?;
         Ok(TimedVcpus {
             vcpus: prepared,
-            clocks: ClocksSet(()),
+            clocks: ClocksSet { since },
             clock_status,
         })
     }
@@ -561,7 +595,7 @@ struct MsrsSet(());
 struct Compared(());
 
 /// Step 6 of S-L2.
-fn set_lapic(vcpu: &Vcpu, state: &VcpuState, _: &ClocksSet) -> Result<LapicSet, StateError> {
+fn set_lapic(vcpu: &Vcpu, state: &VcpuState, clocks: &ClocksSet) -> Result<LapicSet, StateError> {
     let mut lapic = state.lapic;
     let timer = lapic.timer();
     // The period has ended while the vCPU was stopped, and the interrupt is not in the LAPIC
@@ -569,6 +603,9 @@ fn set_lapic(vcpu: &Vcpu, state: &VcpuState, _: &ClocksSet) -> Result<LapicSet, 
     // next one after a period (S-T3).
     if timer.mode == Some(TimerMode::Periodic) && timer.remaining == 0 && timer.initial != 0 {
         lapic.set_timer_remaining(1);
+    } else {
+        // With many vCPUs, this comes much later than the clocks.
+        lapic.count(clocks.since.elapsed());
     }
     let result = vcpu.fd().set_lapic(&lapic.to_kvm());
     result.map_err(failed("write the LAPIC"))?;
@@ -773,23 +810,13 @@ fn debug_registers(fd: &VcpuFd) -> Result<kvm_debugregs, StateError> {
     }
 }
 
-fn lapic(fd: &VcpuFd, clocks: Option<ClockMoment>) -> Result<LapicState, StateError> {
-    let read = || fd.get_lapic().map_err(failed("read the LAPIC"));
-    let (state, elapsed) = match clocks {
-        Some(clocks) => {
-            let (state, elapsed) = clocks.elapsed_at(read);
-            (state?, Some(elapsed))
-        }
-        None => (read()?, None),
-    };
+fn lapic(fd: &VcpuFd) -> Result<LapicState, StateError> {
+    let state = fd.get_lapic().map_err(failed("read the LAPIC"))?;
     let mut state = LapicState::from_kvm(&state);
     // KVM makes very short periods longer, and what is left can then be more than the guest
     // has set.
     let timer = state.timer();
     state.set_timer_remaining(timer.remaining.min(timer.initial));
-    if let Some(elapsed) = elapsed {
-        state.turn_back_timer(elapsed);
-    }
     Ok(state)
 }
 
@@ -908,10 +935,9 @@ mod tests {
 
     /// For tests in which the clocks do not matter.
     fn with_new_clocks(prepared: PreparedVcpus) -> TimedVcpus {
-        let timer = PmTimer::new();
-        let vm = prepared.0[0].vcpu.vm();
-        let (state, _) = clock::read(vm, &[0], &timer).unwrap();
-        prepared.set_clocks(&state, Duration::ZERO, &timer).unwrap()
+        let vcpu = &prepared.0[0].vcpu;
+        let (state, _) = clock::read(vcpu.vm(), vec![vcpu.clock().unwrap()]).unwrap();
+        prepared.set_clocks(&state, Duration::ZERO).unwrap()
     }
 
     #[test]

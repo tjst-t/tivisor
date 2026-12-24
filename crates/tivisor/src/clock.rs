@@ -16,13 +16,16 @@ use std::arch::x86_64::{__cpuid, _mm_lfence, _rdtsc};
 use std::fmt;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kvm_bindings::{KVM_CLOCK_HOST_TSC, KVM_CLOCK_REALTIME, KVM_CLOCK_TSC_STABLE, kvm_clock_data};
 use kvm_ioctls::{Cap, VmFd};
 
+#[cfg(doc)]
 use crate::pm_timer::PmTimer;
 use crate::vcpu::Vcpu;
+use crate::vcpu_state::LapicState;
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
 
 /// The largest difference between the frequency that a guest expects and the one that it gets
@@ -413,20 +416,34 @@ pub struct ClockState {
     pub error: u64,
 }
 
-/// The moment to which a [`ClockState`] belongs, on this host.
-#[derive(Debug, Clone, Copy)]
+/// What has to be read from a stopped vCPU before the clocks of the VM ([`Vcpu::clock`]).
+#[derive(Debug, Clone)]
+pub struct VcpuClock {
+    /// The VM, by [`VmKeepAlive::id`].
+    pub(crate) vm: u64,
+    pub(crate) vcpu: u32,
+    pub(crate) tsc_offset: u64,
+    /// With the timer, which goes on while the vCPU is stopped.
+    pub(crate) lapic: LapicState,
+    pub(crate) tsc_deadline: u64,
+    /// Before and after the LAPIC was read.
+    pub(crate) read: [Instant; 2],
+}
+
+/// The moment to which a [`ClockState`] belongs, and the timers at about that time.
+#[derive(Debug, Clone)]
 pub struct ClockMoment {
-    before: Instant,
-    after: Instant,
+    /// Before and after the clocks were read.
+    time: [Instant; 2],
+    vcpus: Arc<[VcpuClock]>,
 }
 
 impl ClockMoment {
-    /// Reads something, and returns with it the least and the most time that can be between
-    /// this moment and the reading.
-    pub(crate) fn elapsed_at<T>(self, read: impl FnOnce() -> T) -> (T, [Duration; 2]) {
-        let least = self.after.elapsed();
-        let value = read();
-        (value, [least, self.before.elapsed()])
+    /// What was read from this vCPU, and the least time that has passed from there until the
+    /// moment of the clocks. `None` if the clocks belong to another VM.
+    pub(crate) fn of(&self, vm: u64, vcpu: u32) -> Option<(&VcpuClock, Duration)> {
+        let known = self.vcpus.iter().find(|c| (c.vm, c.vcpu) == (vm, vcpu))?;
+        Some((known, self.time[0].saturating_duration_since(known.read[1])))
     }
 }
 
@@ -563,18 +580,18 @@ pub(crate) fn host_clock(clock: libc::clockid_t) -> u64 {
     time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
-/// Reads all clocks for one moment. `offsets` are those of all vCPUs, which must be stopped.
+/// Reads all clocks for one moment. `vcpus` belong to all vCPUs, which must be stopped.
 pub(crate) fn read(
     vm: &VmKeepAlive,
-    offsets: &[u64],
-    timer: &PmTimer,
+    vcpus: Vec<VcpuClock>,
 ) -> Result<(ClockState, ClockMoment), ClockError> {
+    let offsets: Vec<u64> = vcpus.iter().map(|vcpu| vcpu.tsc_offset).collect();
     let before = Instant::now();
     let frequency = vm.tsc_frequency().ok_or(ClockError::UnknownFrequency)?;
     let reading = Reading::take(vm.fd(), &frequency)?;
     let moment = ClockMoment {
-        before,
-        after: Instant::now(),
+        time: [before, Instant::now()],
+        vcpus: vcpus.into(),
     };
     let host_tsc = frequency.scale(reading.host_tsc);
     let state = ClockState {
@@ -583,10 +600,10 @@ pub(crate) fn read(
         tsc_khz: frequency.guest_khz,
         host_khz: frequency.host_khz,
         tsc_was_scaled: frequency.ratio.is_some(),
-        pm_timer: timer.elapsed_at(reading.raw_time),
+        pm_timer: vm.pm_timer().elapsed_at(reading.raw_time),
         real_time: reading.real_time,
-        tsc_offsets: offsets.to_vec(),
-        was_common: reading.kvm_has_one_clock && all_equal(offsets),
+        was_common: reading.kvm_has_one_clock && all_equal(&offsets),
+        tsc_offsets: offsets,
         error: reading.error,
     };
     Ok((state, moment))
@@ -595,14 +612,14 @@ pub(crate) fn read(
 /// Sets all clocks to the saved values plus `advance`, before any vCPU has run (step 5 of
 /// S-L2). They go on from here, although the vCPUs do not run yet.
 ///
-/// Returns whether the vCPUs will share one clock.
+/// Returns whether the vCPUs will share one clock, and a time at which the clocks already had
+/// the saved values or more.
 pub(crate) fn set(
     vm: &VmKeepAlive,
     vcpus: &[&Vcpu],
     state: &ClockState,
     advance: Duration,
-    timer: &PmTimer,
-) -> Result<ClockStatus, ClockError> {
+) -> Result<(ClockStatus, Instant), ClockError> {
     // Names all fields, so that none can be forgotten.
     let ClockState {
         kvmclock,
@@ -645,6 +662,7 @@ pub(crate) fn set(
     write_first_offset(vcpus)?;
     set_kvmclock(vm.fd(), kvmclock)?;
     let reading = retry(|| Reading::take(vm.fd(), &frequency))?;
+    let since = Instant::now();
     // The time that has passed since kvmclock was set.
     let elapsed = reading.kvmclock.saturating_sub(kvmclock);
     let host_tsc = frequency.scale(reading.host_tsc);
@@ -658,13 +676,14 @@ pub(crate) fn set(
         vcpu.set_tsc_offset(offset)?;
         retry(|| check_tsc(vcpu, &frequency, offset))?;
     }
-    timer.set(reading.raw_time, pm_timer + elapsed);
+    vm.pm_timer().set(reading.raw_time, pm_timer + elapsed);
     let same_tsc_offset = all_equal(tsc);
-    Ok(ClockStatus {
+    let status = ClockStatus {
         same_tsc_offset,
         // KVM finds out about different offsets when a vCPU runs.
         kvm_has_one_clock: reading.kvm_has_one_clock && same_tsc_offset,
-    })
+    };
+    Ok((status, since))
 }
 
 #[cfg(test)]

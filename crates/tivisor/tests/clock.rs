@@ -1,13 +1,14 @@
 //! The clocks of a guest on the real KVM (S-T1 to S-T6), and how they move to new VMs (S-L1,
 //! S-L2).
 
-use std::sync::Arc;
+use std::cell::Cell;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use kvm_bindings::KVM_MP_STATE_RUNNABLE;
 use tivisor::address_map::{AddressMap, Region, RegionKind};
 use tivisor::bus::{Bus, BusEditor, ConfigChange, DeviceBus};
-use tivisor::clock::{ClockError, ClockMoment, ClockState, ClockStatus};
+use tivisor::clock::{ClockError, ClockMoment, ClockState, ClockStatus, VcpuClock};
 use tivisor::control::Control;
 use tivisor::host::Host;
 use tivisor::power::PowerManagement;
@@ -36,6 +37,8 @@ const HANDLER: u64 = 0x4000;
 const TIMER_VECTOR: u8 = 0x40;
 /// A write to this port stops the vCPU.
 const STOP_PORT: u16 = 0xf0;
+/// Longer than any run.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 const MSR_KVMCLOCK_OLD: u32 = 0x12;
 const MSR_KVMCLOCK: u32 = 0x4b56_4d01;
@@ -124,6 +127,8 @@ machine_code!(
 struct GuestBus {
     devices: DeviceBus,
     stop: StopHandle,
+    /// Whether the guest has asked for the stop.
+    stopped_itself: Cell<bool>,
 }
 
 impl Bus for GuestBus {
@@ -132,6 +137,7 @@ impl Bus for GuestBus {
     }
     fn port_write(&self, port: u16, data: &[u8]) -> Option<ConfigChange> {
         if port == STOP_PORT {
+            self.stopped_itself.set(true);
             self.stop.request();
             return None;
         }
@@ -156,7 +162,7 @@ struct Saved {
 struct Guest {
     vcpus: Vec<Vcpu>,
     vm: Vm,
-    power: Arc<PowerManagement>,
+    _power: Arc<PowerManagement>,
     devices: DeviceBus,
     _editor: BusEditor,
 }
@@ -205,7 +211,6 @@ impl Guest {
         change: impl Fn(u32, &mut VcpuState),
     ) -> Self {
         let vm = new_vm(vcpus, khz);
-        let power = attach(&vm).0;
         let new = vm.create_vcpus().unwrap();
         let mut ram = vec![0; RAM_SIZE as usize];
         ram[CODE as usize..][..code.len()].copy_from_slice(code);
@@ -226,7 +231,7 @@ impl Guest {
         });
         let states = states.collect();
         let saved = Saved {
-            clocks: clocks(&vm, &new, &power),
+            clocks: clocks(&vm, &new).0,
             vcpus: states,
             ram,
         };
@@ -246,19 +251,25 @@ impl Guest {
 
     /// Also returns whether the vCPUs share one clock.
     fn restore(saved: &Saved, advance: Duration) -> (Self, ClockStatus) {
+        Self::restore_slowly(saved, advance, Duration::ZERO)
+    }
+
+    /// With a pause after the clocks are set.
+    fn restore_slowly(saved: &Saved, advance: Duration, pause: Duration) -> (Self, ClockStatus) {
         let vm = new_vm(saved.vcpus.len() as u32, Some(saved.clocks.tsc_khz));
         vm.write_ram(0, &saved.ram).unwrap();
         let (power, devices, editor) = attach(&vm);
         let new = vm.create_vcpus_to_restore().unwrap();
         let prepared = new.prepare(saved.vcpus.clone()).unwrap();
-        let timed = prepared.set_clocks(&saved.clocks, advance, &power.timer());
+        let timed = prepared.set_clocks(&saved.clocks, advance);
         let timed = timed.unwrap();
         let status = timed.clock_status();
+        std::thread::sleep(pause);
         let vcpus = timed.finish().unwrap().vcpus;
         let guest = Self {
             vcpus,
             vm,
-            power,
+            _power: power,
             devices,
             _editor: editor,
         };
@@ -267,9 +278,9 @@ impl Guest {
 
     /// Reads the clocks, waits, and reads the rest.
     fn save(&self, wait: Duration) -> Saved {
-        let (clocks, moment) = read_clocks(&self.vm, &self.vcpus, &self.power);
+        let (clocks, moment) = clocks(&self.vm, &self.vcpus);
         std::thread::sleep(wait);
-        let states = self.vcpus.iter().map(|v| v.state_since(moment).unwrap());
+        let states = self.vcpus.iter().map(|v| v.state_since(&moment).unwrap());
         let vcpus = states.collect();
         let mut ram = vec![0; RAM_SIZE as usize];
         self.vm.read_ram(0, &mut ram).unwrap();
@@ -278,16 +289,36 @@ impl Guest {
 
     /// Runs one vCPU until it stops itself.
     fn run(&mut self, vcpu: usize) {
+        assert!(self.run_for(vcpu, TIMEOUT), "the guest does not stop");
+    }
+
+    /// Runs one vCPU until it stops itself or the time is over. Returns whether it has stopped
+    /// itself.
+    fn run_for(&mut self, vcpu: usize, time: Duration) -> bool {
         let vcpu = &mut self.vcpus[vcpu];
         let stop = vcpu.stop_handle();
         let bus = GuestBus {
             devices: self.devices.clone(),
             stop: stop.clone(),
+            stopped_itself: Cell::new(false),
         };
         let control = Control::new(DeviceBus::new(AddressMap::new([]).unwrap()).1).0;
-        let result = vcpu.run(&bus, &control);
+        let (ended, end) = mpsc::channel::<()>();
+        let result = std::thread::scope(|s| {
+            s.spawn(|| {
+                if end.recv_timeout(time) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    stop.request();
+                }
+                // Nothing may request a stop after this.
+                drop(end);
+            });
+            let result = vcpu.run(&bus, &control);
+            drop(ended);
+            result
+        });
         assert_eq!(result.unwrap_or_else(|e| panic!("{e}")), Stop::Requested);
         stop.withdraw();
+        bus.stopped_itself.get()
     }
 
     /// Lets all vCPUs look at the clocks, one after the other. `last` is what they saw before.
@@ -323,18 +354,14 @@ fn assert_common(status: ClockStatus) {
     assert_eq!(status, COMMON, "is the clocksource of this host the TSC?");
 }
 
-fn tsc_offsets(vcpus: &[Vcpu]) -> Vec<u64> {
-    vcpus.iter().map(|v| v.tsc_offset().unwrap()).collect()
-}
-
-fn clocks(vm: &Vm, vcpus: &[Vcpu], power: &PowerManagement) -> ClockState {
-    read_clocks(vm, vcpus, power).0
+fn vcpu_clocks(vcpus: &[Vcpu]) -> Vec<VcpuClock> {
+    vcpus.iter().map(|v| v.clock().unwrap()).collect()
 }
 
 /// The host can be too busy to read the clocks at one moment, but not every time.
-fn read_clocks(vm: &Vm, vcpus: &[Vcpu], power: &PowerManagement) -> (ClockState, ClockMoment) {
+fn clocks(vm: &Vm, vcpus: &[Vcpu]) -> (ClockState, ClockMoment) {
     for _ in 0..100 {
-        match vm.clocks(&tsc_offsets(vcpus), &power.timer()) {
+        match vm.clocks(vcpu_clocks(vcpus)) {
             Err(ClockError::Imprecise { .. }) => std::thread::sleep(Duration::from_millis(1)),
             result => return result.unwrap(),
         }
@@ -484,7 +511,7 @@ fn move_often(moves: u32, wait: Duration) {
     let khz = guest.vm.tsc_frequency().unwrap().guest_khz();
     guest.look(None);
     let mut comparison = Comparison::new(khz, guest.look(None));
-    let first = clocks(&guest.vm, &guest.vcpus, &guest.power);
+    let first = clocks(&guest.vm, &guest.vcpus).0;
     let mut timer = 0f64;
     for _ in 0..moves {
         let saved = guest.save(wait);
@@ -504,7 +531,7 @@ fn move_often(moves: u32, wait: Duration) {
         assert!(passed < limit * 1.001, "{passed} ns in {limit} ns");
         comparison.add(seen, true);
         // It also holds after the vCPUs have run.
-        let status = guest.vm.clock_status(&tsc_offsets(&guest.vcpus));
+        let status = guest.vm.clock_status(&vcpu_clocks(&guest.vcpus));
         assert_common(status.unwrap());
     }
     let time = comparison.nanoseconds(comparison.last[0].tsc[0] - comparison.first[0].tsc[0]);
@@ -545,7 +572,7 @@ fn all_clocks_can_be_advanced_by_the_same_time() {
     drop(guest);
     let before = Instant::now();
     let (guest, status) = Guest::restore(&saved, HOUR);
-    let now = clocks(&guest.vm, &guest.vcpus, &guest.power);
+    let now = clocks(&guest.vm, &guest.vcpus).0;
     let limit = HOUR + before.elapsed();
     assert_common(status);
     let cycles = |time: Duration| time.as_nanos() as u64 * u64::from(now.tsc_khz) / 1_000_000;
@@ -590,7 +617,7 @@ fn guests_without_a_common_clock_can_be_moved() {
         guest.look(None);
         let mut comparison = Comparison::new(khz, guest.look(None));
         for _ in 0..50 {
-            let status = guest.vm.clock_status(&tsc_offsets(&guest.vcpus)).unwrap();
+            let status = guest.vm.clock_status(&vcpu_clocks(&guest.vcpus)).unwrap();
             assert!(!status.is_common());
             assert_eq!(status.same_tsc_offset, distance == 0);
             let saved = guest.save(Duration::ZERO);
@@ -615,48 +642,106 @@ fn guests_without_a_common_clock_can_be_moved() {
     }
 }
 
-/// With the wait, the timer has almost ended when its state is read.
-fn move_timer(mode: u32) {
+/// How a LAPIC timer is moved to another VM.
+#[derive(Debug, Clone, Copy)]
+struct TimerMove {
+    periodic: bool,
+    length: Duration,
+    /// Between the clocks and the rest of the state.
+    wait: Duration,
+    /// Between the setting of the clocks and of the timer.
+    pause: Duration,
+}
+
+/// Returns when the interrupts came, after the timer was set in the first VM.
+fn move_timer(case: TimerMove) -> Vec<Duration> {
     const STEP: u64 = 16;
-    const LENGTH: Duration = Duration::from_secs(6);
-    let steps = LENGTH.as_nanos() as u64 / STEP;
+    let steps = case.length.as_nanos() as u64 / STEP;
+    let mode = u32::from(case.periodic) << 17;
     let mut guest = Guest::start(1, None, use_timer(), |_, state| {
         state.general.rdi = u64::from(mode | u32::from(TIMER_VECTOR));
         state.general.rsi = steps;
     });
     guest.run(0);
     let before = guest.vcpus[0].state().unwrap().lapic.timer();
-    let saved = guest.save(Duration::from_secs(5));
+    let saved = guest.save(case.wait);
     drop(guest);
     let timer = saved.vcpus[0].lapic.timer();
     assert_eq!(timer.initial, steps as u32);
     assert_eq!(timer.mode, before.mode);
-    assert!(timer.remaining <= timer.initial);
+    assert!(timer.remaining <= before.remaining);
 
-    let (mut guest, _) = Guest::restore(&saved, Duration::ZERO);
-    let rounds = if mode == 0 { 1 } else { 2 };
-    for round in 1..=rounds {
+    let (mut guest, _) = Guest::restore_slowly(&saved, Duration::ZERO, case.pause);
+    let count = if case.periodic { 3 } else { 1 };
+    let mut interrupts = Vec::new();
+    for _ in 0..count {
         guest.run(0);
         let mut times = [0; 16];
         guest.vm.read_ram(TIMES, &mut times).unwrap();
         let cycles = u64_at(&times, 8) - u64_at(&times, 0);
-        let time = Duration::from_nanos(
+        interrupts.push(Duration::from_nanos(
             (u128::from(cycles) * 1_000_000 / u128::from(saved.clocks.tsc_khz)) as u64,
-        );
-        println!("interrupt {round} after {time:?}");
-        // The clock of the timer may be 500 ppm slower than the TSC while NTP corrects it.
-        assert!(time > LENGTH * round * 9_995 / 10_000, "{time:?}");
+        ));
     }
+    if !case.periodic {
+        assert!(!guest.run_for(0, case.length / 2), "another interrupt");
+    }
+    interrupts
+}
+
+/// Each interrupt must come once and not too early. A busy host can delay it, but not always.
+fn check_timer(periodic: bool, [length, wait, pause]: [u64; 3]) {
+    const LATE: Duration = Duration::from_millis(250);
+    let [length, wait, pause] = [length, wait, pause].map(Duration::from_millis);
+    let case = TimerMove {
+        periodic,
+        length,
+        wait,
+        pause,
+    };
+    for _ in 0..5 {
+        let interrupts = move_timer(case);
+        println!("{case:?}: {interrupts:?}");
+        let mut in_time = true;
+        for (time, round) in interrupts.iter().zip(1..) {
+            // The clock of the timer may be 500 ppm slower than the TSC while NTP corrects it.
+            let due = length * round;
+            assert!(*time > due * 9_995 / 10_000, "{case:?}: {interrupts:?}");
+            // It cannot come before the vCPU runs.
+            in_time &= *time < due.max(pause) + LATE;
+        }
+        if in_time {
+            return;
+        }
+    }
+    panic!("{case:?}: always too late");
 }
 
 #[test]
-fn a_one_shot_timer_does_not_end_too_early() {
-    move_timer(0);
+fn a_one_shot_timer_ends_in_time() {
+    check_timer(false, [1000, 500, 0]);
 }
 
 #[test]
-fn a_periodic_timer_does_not_end_too_early() {
-    move_timer(1 << 17);
+fn a_periodic_timer_ends_in_time() {
+    check_timer(true, [1000, 500, 0]);
+}
+
+/// The devices are stopped in between, which can take longer than a period.
+#[test]
+fn a_timer_that_ends_during_the_save_is_neither_lost_nor_early() {
+    check_timer(false, [1000, 2500, 0]);
+    check_timer(true, [1000, 2500, 0]);
+}
+
+/// With many vCPUs, their timers are set long after the clocks.
+#[test]
+fn the_time_after_the_clocks_are_set_counts_for_the_timer() {
+    check_timer(false, [2000, 0, 1000]);
+    check_timer(true, [2000, 0, 1000]);
+    // It ends in between.
+    check_timer(false, [1000, 0, 1600]);
+    check_timer(true, [1000, 0, 1600]);
 }
 
 #[test]
@@ -676,8 +761,10 @@ fn a_guest_keeps_another_frequency_than_the_host() {
         }
         Err(e) => panic!("{e}"),
     }
+    // This compares only the TSC and the power management timer. What was measured of kvmclock
+    // is in chapter 6 of the design.
     let mut guest = Guest::that_looks(2, Some(khz), |_, _| {});
-    let first = clocks(&guest.vm, &guest.vcpus, &guest.power);
+    let first = clocks(&guest.vm, &guest.vcpus).0;
     assert_eq!((first.tsc_khz, first.host_khz), (khz, host.host_khz()));
     assert!(first.tsc_was_scaled);
     let mut last: Option<Vec<Seen>> = None;
@@ -710,6 +797,12 @@ fn frequencies_that_the_host_cannot_give_are_errors() {
         println!("{khz}: {error}");
     }
     // KVM does not correct this one, and the caller learns it.
+    let tolerance = std::fs::read_to_string("/sys/module/kvm/parameters/tsc_tolerance_ppm");
+    let tolerance: u32 = tolerance.unwrap().trim().parse().unwrap();
+    if tolerance <= 100 {
+        println!("skipped, because KVM tolerates only {tolerance} ppm: a smaller difference");
+        return;
+    }
     let khz = host + host / 10_000;
     let mut vm = builder(1);
     let frequency = vm.set_tsc_khz(khz).unwrap();
@@ -728,12 +821,11 @@ fn clocks_that_do_not_fit_to_the_vm_are_refused() {
     let saved = guest.save(Duration::ZERO);
     let try_with = |change: &dyn Fn(&mut ClockState), advance| {
         let vm = new_vm(2, None);
-        let power = attach(&vm).0;
         let new = vm.create_vcpus_to_restore().unwrap();
         let prepared = new.prepare(saved.vcpus.clone()).unwrap();
         let mut clocks = saved.clocks.clone();
         change(&mut clocks);
-        prepared.set_clocks(&clocks, advance, &power.timer())
+        prepared.set_clocks(&clocks, advance)
     };
     const ZERO: Duration = Duration::ZERO;
     assert!(try_with(&|_| {}, ZERO).is_ok());
@@ -756,7 +848,7 @@ fn clocks_that_do_not_fit_to_the_vm_are_refused() {
     for result in too_large {
         assert!(matches!(result, Err(ClockError::TooLarge(_))));
     }
-    let result = guest.vm.clocks(&[0], &guest.power.timer());
+    let result = guest.vm.clocks(vcpu_clocks(&guest.vcpus[..1]));
     assert!(matches!(
         result,
         Err(ClockError::Vm(VmError::VcpuCount { .. }))
