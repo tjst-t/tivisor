@@ -1,11 +1,13 @@
-//! What happens after a VM did not end in time.
+//! VMs whose vCPUs cannot end, and what happens after that.
 
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use super::*;
 use crate::bus::{ConfigChange, Device};
+use crate::config_space::{ConfigSpace, Decoding, Identity};
 use crate::host_work::HostWork;
 use crate::memory::GuestMemory;
+use crate::pci::{IoCompletion, PciFunction, SlowOperations, StopCompletion};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// The guest continues when this is not 0.
@@ -140,4 +142,258 @@ fn the_wait_for_an_old_vm_can_have_no_limit() {
         looks == 3
     };
     assert_eq!(shared.wait_until_gone(is_gone, Duration::MAX), Wait::Gone);
+}
+
+/// Reading the first port blocks a vCPU, and the second one does what the test says.
+const BLOCK: u16 = 0x310;
+const NEXT: u16 = 0x311;
+
+/// What the read of [`NEXT`] does.
+enum Next {
+    /// The guest turns MMCONFIG off. The control thread then waits for all accesses.
+    MoveDevices,
+    /// The device asks for this change.
+    Ask(ConfigChange),
+}
+
+/// Blocks each vCPU that reads it until there is a value, or until the test has ended.
+struct Steps<T> {
+    entered: Mutex<Sender<()>>,
+    values: Mutex<Receiver<T>>,
+    act: fn(T, &mut [u8]) -> Option<ConfigChange>,
+}
+
+impl<T: Send> Device for Steps<T> {
+    fn read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        data.fill(0);
+        let _ = self.entered.lock().unwrap().send(());
+        let value = self.values.lock().unwrap().recv().ok()?;
+        (self.act)(value, data)
+    }
+    fn write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+}
+
+fn steps<T: Send + 'static>(
+    act: fn(T, &mut [u8]) -> Option<ConfigChange>,
+) -> (Arc<Steps<T>>, Receiver<()>, Sender<T>) {
+    let (sender, entered) = channel();
+    let (values, receiver) = channel();
+    let device = Steps {
+        entered: Mutex::new(sender),
+        values: Mutex::new(receiver),
+        act,
+    };
+    (Arc::new(device), entered, values)
+}
+
+/// Tells when the control thread begins to move devices.
+struct Watched(Mutex<Sender<()>>);
+
+impl PciFunction for Watched {
+    fn config_read(&self, _: usize, _: &mut [u8]) {}
+    fn config_write(&self, _: usize, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn decoding(&self) -> Decoding {
+        let _ = self.0.lock().unwrap().send(());
+        ConfigSpace::new(&Identity::default()).decoding()
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+    fn resume(&self, _: &mut SlowOperations) {}
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
+}
+
+/// A VM in which a device blocks vCPU 0, and two others wait for the test. The threads of a
+/// test that failed can be left.
+struct Blocked {
+    handle: MachineHandle,
+    result: Receiver<Result<End, MachineError>>,
+    events: Receiver<Event>,
+    updates: Receiver<()>,
+    next: Option<Sender<Next>>,
+    unblock: Sender<()>,
+}
+
+impl Blocked {
+    fn new(timeout: Duration) -> Self {
+        // Enables the x2APIC mode, sends INIT and SIPI to the others, and reads `BLOCK`.
+        const FIRST: &[u8] = &[
+            0xb9, 0x1b, 0x00, 0x00, 0x00, // mov ecx, 0x1b
+            0x0f, 0x32, // rdmsr
+            0x0d, 0x00, 0x04, 0x00, 0x00, // or eax, 1 << 10
+            0x0f, 0x30, // wrmsr
+            0x31, 0xd2, // xor edx, edx
+            0xb9, 0x0f, 0x08, 0x00, 0x00, // mov ecx, 0x80f
+            0xb8, 0xff, 0x01, 0x00, 0x00, // mov eax, 0x1ff
+            0x0f, 0x30, // wrmsr
+            0xb9, 0x30, 0x08, 0x00, 0x00, // mov ecx, 0x830
+            0xb8, 0x00, 0x45, 0x0c, 0x00, // mov eax, 0xc4500
+            0x0f, 0x30, // wrmsr
+            0xb8, 0x09, 0x46, 0x0c, 0x00, // mov eax, 0xc4609
+            0x0f, 0x30, // wrmsr
+            0x66, 0xba, 0x10, 0x03, // mov dx, 0x310
+            0xec, // in al, dx
+            0xeb, 0xfe, // jmp to itself
+        ];
+        // In real mode. Turns MMCONFIG off if the value is not 0.
+        const OTHERS: &[u8] = &[
+            0xba, 0x11, 0x03, // mov dx, 0x311
+            0xec, // in al, dx
+            0x84, 0xc0, // test al, al
+            0x74, 0xfb, // je to the read
+            0xba, 0xf8, 0x0c, // mov dx, 0xcf8
+            0x66, 0xb8, 0x60, 0x00, 0x00, 0x80, // mov eax, 0x80000060
+            0x66, 0xef, // out dx, eax
+            0xba, 0xfc, 0x0c, // mov dx, 0xcfc
+            0x66, 0x31, 0xc0, // xor eax, eax
+            0x66, 0xef, // out dx, eax
+            0xeb, 0xe3, // jmp to the start
+        ];
+        const START: u64 = 0x9000;
+        const ENTRY: usize = 3 * 512 + 0x200;
+        let mut kernel = linux::tests::image();
+        kernel[ENTRY..ENTRY + FIRST.len()].copy_from_slice(FIRST);
+        let mut config = config(&kernel, b"");
+        config.ram_allocation = RamAllocation::OnDemand;
+        config.topology = Topology::one_package(3);
+        let (sender, events) = channel();
+        config.on_event = Box::new(move |event| {
+            let _ = sender.send(event);
+        });
+        let (block, blocked, unblock) = steps(|(), _: &mut _| None);
+        let (others, waiting, next) = steps(|next, data: &mut [u8]| match next {
+            Next::MoveDevices => {
+                data.fill(1);
+                None
+            }
+            Next::Ask(change) => Some(change),
+        });
+        let (sender, updates) = channel();
+        config.add_devices = Box::new(move |vm, root, editor| {
+            vm.ram().write(START, OTHERS).ok_or("no RAM")?;
+            editor.add_ports(BLOCK, 1, Arc::clone(&block) as _)?;
+            editor.add_ports(NEXT, 1, Arc::clone(&others) as _)?;
+            root.add(5, Arc::new(Watched(Mutex::new(sender.clone()))))?;
+            editor.ending.set_timeout_for_test(timeout);
+            Ok(())
+        });
+        let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        let handle = machine.handle();
+        let (sender, result) = channel();
+        thread::spawn(move || sender.send(machine.run()));
+        blocked.recv_timeout(TIMEOUT).unwrap();
+        for _ in 0..2 {
+            waiting.recv_timeout(TIMEOUT).unwrap();
+        }
+        // The first update made the devices visible, before the guest started.
+        while updates.try_recv().is_ok() {}
+        Self {
+            handle,
+            result,
+            events,
+            updates,
+            next: Some(next),
+            unblock,
+        }
+    }
+
+    /// One vCPU makes the control thread wait for the vCPU that is blocked.
+    fn block_control(&self) {
+        let next = self.next.as_ref().unwrap();
+        next.send(Next::MoveDevices).unwrap();
+        self.updates.recv_timeout(TIMEOUT).unwrap();
+    }
+
+    /// One vCPU asks for this. Then the device blocks nobody but vCPU 0 any more.
+    fn ask(&mut self, change: ConfigChange) {
+        let next = self.next.take().unwrap();
+        next.send(Next::Ask(change)).unwrap();
+    }
+
+    /// Only the vCPU that the device blocks could not end.
+    fn assert_not_ended(&self, limit: Duration) {
+        let result = self.result.recv_timeout(limit).expect("a result in time");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "cannot end the VM: vCPUs [0] did not answer in time"
+        );
+    }
+}
+
+/// Shorter than [`END_TIMEOUT`], so that a test finds out if the time begins again.
+const LIMIT: Duration = Duration::from_secs(20);
+
+/// The control thread waits for a device, so it cannot handle what the guest asks for. The
+/// time limit begins anyway. The vCPUs that only wait for the control thread end.
+#[test]
+fn a_blocked_control_thread_does_not_keep_the_guest_from_ending() {
+    for change in [ConfigChange::Reset, ConfigChange::PowerOff] {
+        let mut vm = Blocked::new(Duration::from_millis(300));
+        vm.block_control();
+        vm.ask(change);
+        vm.assert_not_ended(LIMIT);
+    }
+}
+
+/// They could end only after the control thread had given up.
+#[test]
+fn vcpus_that_wait_for_the_control_thread_are_not_reported() {
+    let mut vm = Blocked::new(Duration::from_millis(300));
+    vm.block_control();
+    vm.ask(ConfigChange::UpdatePci(None));
+    assert!(vm.handle.end());
+    vm.assert_not_ended(LIMIT);
+}
+
+/// The time limit begins with the first request, whatever is asked for later.
+#[test]
+fn requests_of_the_guest_do_not_extend_the_time_limit() {
+    for change in [ConfigChange::Reset, ConfigChange::PowerOff] {
+        let mut vm = Blocked::new(Duration::from_secs(1));
+        assert!(vm.handle.end());
+        vm.ask(change);
+        vm.assert_not_ended(LIMIT);
+    }
+}
+
+/// The guest has asked for a reset, but the control thread does not know that yet.
+#[test]
+fn the_power_button_knows_what_the_guest_has_asked_for() {
+    let not_running = Err(PowerButtonError::NotRunning);
+    for change in [ConfigChange::Reset, ConfigChange::PowerOff] {
+        let mut vm = Blocked::new(TIMEOUT * 10);
+        vm.block_control();
+        assert_eq!(vm.handle.press_power_button(), Ok(()));
+        vm.ask(change);
+        let start = Instant::now();
+        while vm.handle.press_power_button() != Err(PowerButtonError::Ending) {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::yield_now();
+        }
+        assert!(vm.result.try_recv().is_err());
+        // The request is not lost.
+        vm.unblock.send(()).unwrap();
+        if change == ConfigChange::Reset {
+            let is_reset = |event| event == Event::Reset(ResetReason::Guest);
+            while !is_reset(vm.events.recv_timeout(TIMEOUT).unwrap()) {}
+            assert!(vm.handle.end());
+            // For the threads of the next VM.
+            drop(vm.unblock);
+            let result = vm.result.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(result.unwrap(), End::Requested);
+        } else {
+            let result = vm.result.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(result.unwrap(), End::PoweredOff);
+        }
+        assert_eq!(vm.handle.press_power_button(), not_running);
+    }
 }

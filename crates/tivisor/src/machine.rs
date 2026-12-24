@@ -17,7 +17,7 @@ use crate::bus::{BusEditor, BusError, DeviceBus};
 use crate::control::{
     Control, ControlEnd, DelayStatistics, Event, Limits, ResetReason, VcpuThread,
 };
-use crate::ending::END_TIMEOUT;
+use crate::ending::{END_TIMEOUT, Ending};
 use crate::host::Host;
 use crate::host_work::UnfinishedIo;
 use crate::linux::{self, BootError, LinuxBoot};
@@ -283,6 +283,8 @@ enum Phase {
     Running {
         power: Arc<PowerManagement>,
         vcpus: EndRequest,
+        /// Also knows what the guest has asked for.
+        ending: Arc<Ending>,
     },
     Finished,
 }
@@ -394,9 +396,9 @@ pub enum PowerButtonError {
     NotRunning,
     /// The VM is starting, for example during a reset. The caller can try again later.
     Starting,
-    /// The VM is ending, or [`MachineHandle::reset`] was accepted and it ends soon. It is not
-    /// known yet whether another VM follows, because the guest can turn its power off at the
-    /// same time. The caller can try again, and then learns more.
+    /// The VM is ending, or it ends soon because the guest or [`MachineHandle::reset`] has asked
+    /// for that. It is not known yet whether another VM follows, because the guest can turn its
+    /// power off at the same time. The caller can try again, and then learns more.
     Ending,
 }
 
@@ -427,9 +429,9 @@ impl MachineHandle {
     /// prepared. This does not wait.
     ///
     /// [`Machine::run`] returns soon. If a device blocks a vCPU, or the vCPU does not end for
-    /// another reason, it returns [`MachineError::NotEnded`] after 30 seconds, or after up to
-    /// 60 if the guest asks for a reset or turns its power off, or another vCPU fails, in the
-    /// meantime. There is no limit if a device blocks the thread that calls [`Machine::run`],
+    /// another reason, it returns [`MachineError::NotEnded`] after about 30 seconds, and at
+    /// most 32. That time begins with the first reason to end, which can also be a reset, a
+    /// power off or a failure, and nothing extends it. There is no limit if a device blocks the thread that calls [`Machine::run`],
     /// for example with a lock that it holds while it blocks a vCPU
     /// ([`Device`](crate::bus::Device)).
     ///
@@ -484,11 +486,11 @@ impl MachineHandle {
         match &state.phase {
             Phase::Created | Phase::Finished => Err(PowerButtonError::NotRunning),
             _ if state.end => Err(PowerButtonError::NotRunning),
-            Phase::Running { power, .. } if !state.reset => {
+            Phase::Running { power, ending, .. } if !state.reset && !ending.has_begun() => {
                 power.press_power_button();
                 Ok(())
             }
-            // A reset was accepted, but the VM can still end for another reason.
+            // It has to end, but nobody knows yet for which reason.
             Phase::Running { .. } | Phase::Ending => Err(PowerButtonError::Ending),
             Phase::Starting => Err(PowerButtonError::Starting),
         }
@@ -899,6 +901,7 @@ impl Machine {
         mut control: Control,
         power: &Arc<PowerManagement>,
     ) -> (Result<VmEnd, MachineError>, Limits, Vec<UnfinishedIo>) {
+        let ending = control.ending();
         // Nobody can end the vCPUs yet, and they have not run, so none of this can fail.
         if let Ok(paused) = threads.pause(END_TIMEOUT)
             && let Some(ids) = paused.on_each(|vcpu| VcpuThread {
@@ -914,6 +917,7 @@ impl Machine {
             state.phase = Phase::Running {
                 power: Arc::clone(power),
                 vcpus: threads.end_request(),
+                ending: Arc::clone(&ending),
             };
             state.started = true;
             // This VM is as new as the operator can ask for.
@@ -928,12 +932,8 @@ impl Machine {
         let _ = threads.resume(END_TIMEOUT);
         let (control, mut limits, io) = control.run_and_keep_limits();
         self.shared.set_phase(Phase::Ending);
-        let timeout = match control {
-            ControlEnd::NotEnded => Duration::ZERO,
-            _ => END_TIMEOUT,
-        };
         let signals = threads.end_request();
-        let result = match threads.end(timeout) {
+        let result = match threads.end(ending.time_left(Instant::now())) {
             Ok(ended) => Ok(VmEnd {
                 control,
                 failures: ended.failures,

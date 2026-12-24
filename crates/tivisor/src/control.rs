@@ -91,6 +91,10 @@ impl ControlHandle {
     /// Never call this from a [`Device`](crate::bus::Device), which must return the
     /// change instead.
     pub fn request(&self, change: ConfigChange) -> Outcome {
+        if let ConfigChange::Reset | ConfigChange::PowerOff = change {
+            // Also if the control thread cannot handle this, because it waits for a device.
+            self.ending.begin();
+        }
         let (reply, answer) = mpsc::channel();
         if self.requests.send(Request::Change(change, reply)).is_err() {
             return Outcome::Terminated;
@@ -128,7 +132,7 @@ impl ControlHandle {
     /// as long as it runs, because its owner may wait for its end and nothing else.
     pub(crate) fn begin_end(&self, repeat: impl Fn() + Send + Sync + 'static) {
         // First, because the control thread looks for it when it is woken up.
-        self.ending.begin(repeat);
+        self.ending.begin_with(repeat);
         let _ = self.requests.send(Request::Wake);
     }
 
@@ -159,6 +163,9 @@ pub enum ControlEnd {
     /// The vCPUs were asked to end 30 seconds ago, and at least one still has its
     /// [`ControlHandle`], for example because a device blocks it. If the control thread was
     /// moving a BAR then, it has given that up.
+    ///
+    /// If the guest has asked for a reset or turned its power off in the meantime, that is the
+    /// result instead.
     NotEnded,
 }
 
@@ -532,6 +539,11 @@ impl Control {
         self.limits.on_event = Box::new(f);
     }
 
+    /// Knows whether the VM has to end, also if this thread has not noticed yet.
+    pub(crate) fn ending(&self) -> Arc<Ending> {
+        Arc::clone(&self.ending)
+    }
+
     /// The devices of the VM, to stop them.
     pub fn devices(&self) -> Devices {
         Devices::new(self.editor.pci.as_ref().map(|pci| pci.root()))
@@ -597,7 +609,7 @@ impl Control {
                     let until = match self.update_pci() {
                         Ok(until) => until,
                         Err(UpdateError::NotDetached { .. }) => return ControlEnd::BarNotRemoved,
-                        Err(UpdateError::StillInUse) => return ControlEnd::NotEnded,
+                        Err(UpdateError::StillInUse) => return self.give_up(),
                     };
                     self.waiting.push(Waiting {
                         since,
@@ -624,9 +636,21 @@ impl Control {
             self.report_io(now);
             self.report_devices();
             if self.ending.repeat(now) {
-                return ControlEnd::NotEnded;
+                return self.give_up();
             }
         }
+    }
+
+    /// The end when the time for it is over. The vCPUs can still end now, so what the guest
+    /// has asked for must not be lost.
+    fn give_up(&self) -> ControlEnd {
+        let mut requests = self.requests.try_iter();
+        let end = requests.find_map(|request| match request {
+            Request::Change(ConfigChange::Reset, _) => Some(ControlEnd::ResetRequested),
+            Request::Change(ConfigChange::PowerOff, _) => Some(ControlEnd::PoweredOff),
+            _ => None,
+        });
+        end.unwrap_or(ControlEnd::NotEnded)
     }
 
     /// Returns when the limit allows the answer, unless that is now.
@@ -1016,6 +1040,12 @@ mod tests {
     /// and nothing appears where the access could be confused with it.
     #[test]
     fn a_device_that_blocks_a_change_does_not_keep_the_vm() {
+        // On another thread, because the accesses block if the device is still there.
+        let test = spawn(blocks_a_change);
+        test.recv_timeout(TIMEOUT * 2).expect("the test ends");
+    }
+
+    fn blocks_a_change() {
         let (entered_sender, entered) = mpsc::channel();
         let (leave, leave_receiver) = mpsc::channel();
         let slow = Function::new(Slow {
@@ -1057,6 +1087,40 @@ mod tests {
         leave.send(()).unwrap();
         assert_eq!(read_result.recv_timeout(TIMEOUT), Ok(1));
         wait_until(|| Arc::strong_count(&slow) == references - 1);
+    }
+
+    /// The device can return just after the control thread has given up. The vCPUs then end, and
+    /// the VM must not be reset if its power is off.
+    #[test]
+    fn a_request_of_the_guest_is_not_lost_when_the_control_thread_gives_up() {
+        for (change, end) in [
+            (ConfigChange::Reset, ControlEnd::ResetRequested),
+            (ConfigChange::PowerOff, ControlEnd::PoweredOff),
+        ] {
+            let (entered_sender, entered) = mpsc::channel();
+            let (_leave, leave_receiver) = mpsc::channel();
+            let slow = Function::new(Slow {
+                entered: Mutex::new(entered_sender),
+                leave: Mutex::new(leave_receiver),
+            });
+            let (bus, handle, control) = control([Arc::clone(&slow) as _]);
+            control.ending.set_timeout_for_test(WATCH);
+            let ended = spawn(move || control.run());
+            enable(&slow, A, &handle);
+            spawn(move || read(&bus, A));
+            entered.recv_timeout(TIMEOUT).unwrap();
+            let moved = send(&handle, slow.set_address(B).unwrap());
+            assert!(is_waiting(&moved));
+            // The time limit begins only when the request has arrived, whatever the load is.
+            let (reply, answer) = mpsc::channel();
+            let request = Request::Change(change, reply);
+            handle.requests.send(request).unwrap();
+            handle.ending.begin();
+            assert_eq!(ended.recv_timeout(TIMEOUT), Ok(end));
+            let disconnected = Err(RecvTimeoutError::Disconnected);
+            assert_eq!(answer.recv_timeout(TIMEOUT), disconnected);
+            assert_eq!(moved.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
+        }
     }
 
     #[test]

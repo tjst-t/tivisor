@@ -1,4 +1,5 @@
-//! The request to end the vCPUs of a VM (S-V6).
+//! The request to end the vCPUs of a VM (S-V6), also if the guest makes it: a reset, or
+//! turning its power off.
 //!
 //! This is not only a message to the control thread, because that thread sometimes waits for
 //! something else: the end of accesses to devices ([`crate::bus`]). It looks here then too.
@@ -12,22 +13,26 @@ use crate::stop::REPEAT;
 /// How long the vCPUs may take to end.
 pub(crate) const END_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long they may take at least after the control thread has ended, also if the time above
+/// is over. Those that only waited for the control thread end then.
+const LEAST_TIME: Duration = Duration::from_secs(2);
+
 struct Request {
     /// When to give up.
     deadline: Instant,
     /// When to ask the vCPUs again.
     next: Instant,
-    /// Asks them again.
-    repeat: Arc<dyn Fn() + Send + Sync>,
 }
 
 struct State {
     /// [`END_TIMEOUT`], except in tests.
     timeout: Duration,
     request: Option<Request>,
+    /// Asks the vCPUs again. `None` before they were asked.
+    repeat: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// Whether the vCPUs were asked to end, and when to give up.
+/// Whether the vCPUs have to end, and when to give up.
 pub(crate) struct Ending(Mutex<State>);
 
 impl fmt::Debug for Ending {
@@ -44,6 +49,7 @@ impl Ending {
         Self(Mutex::new(State {
             timeout: END_TIMEOUT,
             request: None,
+            repeat: None,
         }))
     }
 
@@ -56,21 +62,36 @@ impl Ending {
         self.lock().timeout = timeout;
     }
 
-    /// The vCPUs were asked to end just now, and `repeat` does it again. Only the first call
-    /// has an effect.
-    pub(crate) fn begin(&self, repeat: impl Fn() + Send + Sync + 'static) {
+    /// The vCPUs have to end from now on. Only the first call has an effect, so whatever is
+    /// asked for later, the time limit stays the same.
+    pub(crate) fn begin(&self) {
         let mut state = self.lock();
         let now = Instant::now();
         let deadline = now + state.timeout;
-        state.request.get_or_insert_with(|| Request {
+        state.request.get_or_insert(Request {
             deadline,
             next: now + REPEAT,
-            repeat: Arc::new(repeat),
         });
+    }
+
+    /// As `begin`. The vCPUs were asked to end just now, and `repeat` does it again. Only the
+    /// first `repeat` is used.
+    pub(crate) fn begin_with(&self, repeat: impl Fn() + Send + Sync + 'static) {
+        self.begin();
+        self.lock().repeat.get_or_insert_with(|| Arc::new(repeat));
     }
 
     pub(crate) fn has_begun(&self) -> bool {
         self.lock().request.is_some()
+    }
+
+    /// How long the vCPUs may still take when the control thread has ended.
+    pub(crate) fn time_left(&self, now: Instant) -> Duration {
+        let state = self.lock();
+        let left = state.request.as_ref().map_or(state.timeout, |request| {
+            request.deadline.saturating_duration_since(now)
+        });
+        left.max(LEAST_TIME)
     }
 
     /// When to call [`Self::repeat`] next.
@@ -88,9 +109,11 @@ impl Ending {
         let expired = now >= request.deadline;
         if now >= request.next {
             request.next = now + REPEAT;
-            let repeat = Arc::clone(&request.repeat);
+            let repeat = state.repeat.clone();
             drop(state);
-            repeat();
+            if let Some(repeat) = repeat {
+                repeat();
+            }
         }
         expired
     }
@@ -110,12 +133,15 @@ mod tests {
         assert_eq!(ending.next_time(), None);
         let count = Arc::new(AtomicU32::new(0));
         let for_repeat = Arc::clone(&count);
-        ending.begin(move || {
+        // The guest asks first.
+        ending.begin();
+        let next = ending.next_time().unwrap();
+        // Other requests do not move the deadline.
+        ending.begin_with(move || {
             for_repeat.fetch_add(1, Ordering::SeqCst);
         });
-        let next = ending.next_time().unwrap();
-        // A second request does not move the deadline.
-        ending.begin(|| panic!("this is not used"));
+        ending.begin_with(|| panic!("this is not used"));
+        ending.begin();
         assert!(ending.has_begun());
         assert_eq!(ending.next_time(), Some(next));
         let ms = Duration::from_millis(1);
@@ -129,5 +155,28 @@ mod tests {
         assert!(!ending.repeat(deadline - ms));
         assert_eq!(ending.next_time(), Some(deadline));
         assert!(ending.repeat(deadline));
+    }
+
+    #[test]
+    fn the_time_that_is_left_has_a_lower_limit() {
+        let ending = Ending::new();
+        assert_eq!(ending.time_left(Instant::now()), END_TIMEOUT);
+        ending.begin();
+        let deadline = ending.next_time().unwrap() - REPEAT + END_TIMEOUT;
+        let left = |before| ending.time_left(deadline.checked_sub(before).unwrap());
+        for time in [END_TIMEOUT, LEAST_TIME * 2, LEAST_TIME] {
+            assert_eq!(left(time), time);
+        }
+        assert_eq!(left(LEAST_TIME / 2), LEAST_TIME);
+        assert_eq!(ending.time_left(deadline + END_TIMEOUT), LEAST_TIME);
+    }
+
+    /// The guest asked, but the vCPUs were not told yet.
+    #[test]
+    fn the_time_limit_does_not_need_a_way_to_ask_the_vcpus() {
+        let ending = Ending::new();
+        ending.set_timeout_for_test(Duration::ZERO);
+        ending.begin();
+        assert!(ending.repeat(Instant::now() + REPEAT * 2));
     }
 }

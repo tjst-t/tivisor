@@ -96,7 +96,8 @@ pub trait Bus {
 /// must not wait for the control thread, because changes wait for them. While a method
 /// blocks, no device can move, and the VM ends only after a time limit. If it also holds a
 /// lock that another method of the same device needs, the control thread can wait for that
-/// lock without any limit.
+/// lock without any limit. Dropping a device must not take long either, for the same reason:
+/// the last reference can belong to the thread that ends the VM.
 pub trait Device: Send + Sync {
     /// Reads `data.len()` bytes.
     #[must_use = "the device needs this change"]
@@ -362,6 +363,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::ending::END_TIMEOUT;
 
     /// The region for the TPM, which has 6 pages.
     const TPM: u64 = 0xfed4_0000;
@@ -495,6 +497,18 @@ mod tests {
     /// The old table must not be freed while something uses it, also if nobody waits any more.
     #[test]
     fn a_change_gives_up_when_the_vm_ends() {
+        // The time limit is 0 here, so a longer one is an error, and so is none.
+        const LIMIT: Duration = Duration::from_secs(15);
+        const { assert!(LIMIT.as_secs() * 2 <= END_TIMEOUT.as_secs()) };
+        let (sender, finished) = mpsc::channel();
+        thread::spawn(move || {
+            gives_up();
+            sender.send(())
+        });
+        finished.recv_timeout(LIMIT).expect("the test ends");
+    }
+
+    fn gives_up() {
         let (bus, mut editor) = bus();
         editor.ending.set_timeout_for_test(Duration::ZERO);
         let device = Arc::new(Offset);
@@ -502,7 +516,7 @@ mod tests {
         editor
             .add_mmio(TPM, 0x1000, Arc::clone(&device) as _)
             .unwrap();
-        editor.ending.begin(|| {});
+        editor.ending.begin();
         let access = bus.table();
         assert_eq!(editor.remove([(Space::Memory, range)]), Err(StillInUse));
         assert_eq!(mmio(&bus, TPM), [0xff; 2]);
@@ -515,7 +529,7 @@ mod tests {
         // Without such an access, the end does not matter.
         let (bus, mut editor) = super::tests::bus();
         editor.ending.set_timeout_for_test(Duration::ZERO);
-        editor.ending.begin(|| {});
+        editor.ending.begin();
         editor.add_mmio(TPM, 0x1000, device).unwrap();
         assert_eq!(mmio(&bus, TPM + 1), [1; 2]);
         let access = bus.table();
