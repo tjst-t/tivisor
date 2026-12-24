@@ -551,6 +551,10 @@ fn no_stop_of_several_vcpus_returns_too_early() {
     let early: usize = std::thread::scope(|scope| {
         let vcpus = (0..VCPUS).map(|vcpu| {
             scope.spawn(move || {
+                // Also after a panic, because the other thread waits for this.
+                let _end = OnDrop(|| {
+                    running.fetch_sub(1, Ordering::SeqCst);
+                });
                 let mut random = Random(vcpu + 1);
                 let device = machine.first();
                 let mut early = 0;
@@ -564,7 +568,6 @@ fn no_stop_of_several_vcpus_returns_too_early() {
                     }
                     early += usize::from(stop && state.progress().1 < begun);
                 }
-                running.fetch_sub(1, Ordering::SeqCst);
                 early
             })
         });

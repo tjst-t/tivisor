@@ -225,9 +225,18 @@ impl Machine {
     }
 
     /// Continues like a vCPU after an access.
+    #[track_caller]
     fn finish(&self, change: Option<ConfigChange>) {
-        if let Some(change) = change {
-            assert_eq!(self.handle.request(change), Outcome::Done);
+        let Some(change) = change else {
+            return;
+        };
+        // On another thread, because the request has no limit if the device loses I/O.
+        let (sender, answer) = mpsc::channel();
+        let handle = self.handle.clone();
+        std::thread::spawn(move || sender.send(handle.request(change)));
+        match answer.recv_timeout(TIMEOUT) {
+            Ok(outcome) => assert_eq!(outcome, Outcome::Done),
+            Err(e) => panic!("the control thread has not finished {change:?}: {e}"),
         }
     }
 
@@ -249,6 +258,7 @@ impl Machine {
             ..
         } = self;
         drop((handle, bus, functions));
+        wait_until("the end of the control thread", || control.is_finished());
         (control.join().unwrap(), self.memory)
     }
 }
