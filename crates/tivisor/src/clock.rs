@@ -33,6 +33,8 @@ const KVM_TOLERANCE_PATH: &str = "/sys/module/kvm/parameters/tsc_tolerance_ppm";
 
 /// How often the clocks are read to find the most exact result.
 const ATTEMPTS: usize = 10;
+/// How often this is repeated during a restore, which could not start again.
+const RETRIES: usize = 100;
 /// The largest accepted error between the clocks, in nanoseconds (S-L1).
 const MAX_ERROR: u64 = 10_000;
 /// No clock can be further from its start, in nanoseconds. This is 146 years.
@@ -50,7 +52,8 @@ const KVM_GET_TSC_KHZ: libc::Ioctl = 0xaea3;
 pub enum ClockError {
     /// KVM refused an operation.
     Vm(VmError),
-    /// The host was too busy to read the clocks at one moment. Another attempt can work.
+    /// The host was too busy to read the clocks at one moment. Another attempt can work. If
+    /// all attempts fail, VMs cannot be saved on this host (S-L1).
     Imprecise {
         /// The possible error, in nanoseconds.
         nanoseconds: u64,
@@ -86,6 +89,14 @@ pub enum ClockError {
         guest: u32,
         /// The tolerance of KVM in ppm.
         tolerance: u32,
+    },
+    /// A vCPU does not have the TSC that was set. KVM scales it in another way than expected,
+    /// or not at all.
+    WrongTsc {
+        /// The ID of the vCPU.
+        vcpu: u32,
+        /// What the guest would read minus the least possible value.
+        cycles: i64,
     },
     /// The tolerance of KVM could not be read, and the frequencies differ.
     ReadTolerance(io::Error),
@@ -125,6 +136,11 @@ impl fmt::Display for ClockError {
                 f,
                 "the guest needs a TSC with {guest} kHz, but this host has {host} kHz and KVM \
                  ignores differences up to {tolerance} ppm (tsc_tolerance_ppm)"
+            ),
+            Self::WrongTsc { vcpu, cycles } => write!(
+                f,
+                "the TSC of vCPU {vcpu} is wrong after it was set: it is {cycles:+} cycles from \
+                 the least possible value"
             ),
             Self::ReadTolerance(e) => write!(f, "cannot read {KVM_TOLERANCE_PATH}: {e}"),
             Self::UnknownFrequency => write!(
@@ -414,6 +430,45 @@ impl ClockMoment {
     }
 }
 
+/// Repeats what only fails because the host is busy, but not without an end.
+fn retry<T>(mut read: impl FnMut() -> Result<T, ClockError>) -> Result<T, ClockError> {
+    for _ in 1..RETRIES {
+        match read() {
+            // The other work on this CPU needs some time.
+            Err(ClockError::Imprecise { .. }) => std::thread::sleep(Duration::from_millis(1)),
+            result => return result,
+        }
+    }
+    read()
+}
+
+/// Checks that the guest would read the TSC that `frequency` and `offset` give. Whether KVM
+/// scales the TSC, and how it rounds, is only known from outside (S-T2).
+fn check_tsc(vcpu: &Vcpu, frequency: &TscFrequency, offset: u64) -> Result<(), ClockError> {
+    #[cfg(test)]
+    tests::be_too_busy()?;
+    let mut nanoseconds = 0;
+    for _ in 0..ATTEMPTS {
+        let before = host_tsc();
+        let tsc = vcpu.tsc()?;
+        let after = host_tsc();
+        let least = frequency.scale(before);
+        let cycles = tsc.wrapping_sub(offset).wrapping_sub(least);
+        if cycles > frequency.scale(after).wrapping_sub(least) {
+            return Err(ClockError::WrongTsc {
+                vcpu: vcpu.id(),
+                cycles: cycles.cast_signed(),
+            });
+        }
+        // A long interruption would hide a wrong value.
+        nanoseconds = frequency.nanoseconds(before, after).unsigned_abs();
+        if nanoseconds <= MAX_ERROR {
+            return Ok(());
+        }
+    }
+    Err(ClockError::Imprecise { nanoseconds })
+}
+
 /// The clocks of the host and kvmclock at one moment.
 struct Reading {
     host_tsc: u64,
@@ -428,6 +483,8 @@ struct Reading {
 
 impl Reading {
     fn take(vm: &VmFd, frequency: &TscFrequency) -> Result<Self, ClockError> {
+        #[cfg(test)]
+        tests::be_too_busy()?;
         let read = || vm.get_clock().map_err(kvm_error("read kvmclock"));
         let clock = read()?;
         let has_pair = clock.flags & PAIR == PAIR;
@@ -587,7 +644,7 @@ pub(crate) fn set(
     // KVM returns the TSC of the host only while all offsets are the same.
     write_first_offset(vcpus)?;
     set_kvmclock(vm.fd(), kvmclock)?;
-    let reading = Reading::take(vm.fd(), &frequency)?;
+    let reading = retry(|| Reading::take(vm.fd(), &frequency))?;
     // The time that has passed since kvmclock was set.
     let elapsed = reading.kvmclock.saturating_sub(kvmclock);
     let host_tsc = frequency.scale(reading.host_tsc);
@@ -597,7 +654,9 @@ pub(crate) fn set(
     for (vcpu, tsc) in vcpus.iter().zip(tsc) {
         // Different values stay different.
         let now = tsc.wrapping_add(cycles);
-        vcpu.set_tsc_offset(now.wrapping_sub(host_tsc))?;
+        let offset = now.wrapping_sub(host_tsc);
+        vcpu.set_tsc_offset(offset)?;
+        retry(|| check_tsc(vcpu, &frequency, offset))?;
     }
     timer.set(reading.raw_time, pm_timer + elapsed);
     let same_tsc_offset = all_equal(tsc);

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use kvm_bindings::KVM_MP_STATE_RUNNABLE;
 use tivisor::address_map::{AddressMap, Region, RegionKind};
 use tivisor::bus::{Bus, BusEditor, ConfigChange, DeviceBus};
-use tivisor::clock::{ClockError, ClockState, ClockStatus};
+use tivisor::clock::{ClockError, ClockMoment, ClockState, ClockStatus};
 use tivisor::control::Control;
 use tivisor::host::Host;
 use tivisor::power::PowerManagement;
@@ -267,8 +267,7 @@ impl Guest {
 
     /// Reads the clocks, waits, and reads the rest.
     fn save(&self, wait: Duration) -> Saved {
-        let offsets = tsc_offsets(&self.vcpus);
-        let (clocks, moment) = self.vm.clocks(&offsets, &self.power.timer()).unwrap();
+        let (clocks, moment) = read_clocks(&self.vm, &self.vcpus, &self.power);
         std::thread::sleep(wait);
         let states = self.vcpus.iter().map(|v| v.state_since(moment).unwrap());
         let vcpus = states.collect();
@@ -329,7 +328,18 @@ fn tsc_offsets(vcpus: &[Vcpu]) -> Vec<u64> {
 }
 
 fn clocks(vm: &Vm, vcpus: &[Vcpu], power: &PowerManagement) -> ClockState {
-    vm.clocks(&tsc_offsets(vcpus), &power.timer()).unwrap().0
+    read_clocks(vm, vcpus, power).0
+}
+
+/// The host can be too busy to read the clocks at one moment, but not every time.
+fn read_clocks(vm: &Vm, vcpus: &[Vcpu], power: &PowerManagement) -> (ClockState, ClockMoment) {
+    for _ in 0..100 {
+        match vm.clocks(&tsc_offsets(vcpus), &power.timer()) {
+            Err(ClockError::Imprecise { .. }) => std::thread::sleep(Duration::from_millis(1)),
+            result => return result.unwrap(),
+        }
+    }
+    panic!("the clocks cannot be read");
 }
 
 /// Calculates kvmclock like a guest, as the documentation of KVM says.

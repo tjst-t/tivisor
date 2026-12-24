@@ -504,8 +504,10 @@ static TOLERANCE_PPM: LazyLock<u32> = LazyLock::new(|| {
 
 /// Whether KVM lets the CPU scale the TSC for this difference.
 fn is_scaled(khz: u32, host_khz: u32) -> bool {
-    let limit = u64::from(host_khz) * u64::from(*TOLERANCE_PPM) / 1_000_000;
-    u64::from(khz.abs_diff(host_khz)) > limit
+    let limit = |parts: u32| (u64::from(host_khz) * u64::from(parts) / 1_000_000) as u32;
+    let tolerance = *TOLERANCE_PPM;
+    !(limit(1_000_000u32.saturating_sub(tolerance))..=limit(1_000_000u32.saturating_add(tolerance)))
+        .contains(&khz)
 }
 
 /// A host TSC at the frequency of the guest.
@@ -974,7 +976,12 @@ fn a_small_difference_in_frequency_is_not_applied() {
     let step = |ppm: u32| (u64::from(host) * u64::from(ppm) / 1_000_000) as u32;
     let inside = host + step(tolerance / 2);
     let outside = host + step(tolerance + 100);
-    let mut cases = vec![(inside, host)];
+    let mut cases = Vec::new();
+    if inside == host {
+        println!("skipped, because KVM tolerates only {tolerance} ppm: a smaller difference");
+    } else {
+        cases.push((inside, host));
+    }
     if can_scale("a larger difference is applied") {
         cases.push((outside, outside));
     }
@@ -1181,6 +1188,11 @@ fn measure_frequencies() {
     let mut frequencies = vec![host, host - 1, host + 1];
     for size in [10, 100, 249, 250, 251, 300, 1_000, 100_000] {
         frequencies.extend([ppm(-size), ppm(size)]);
+    }
+    // KVM changes its behavior at one of these.
+    let limit = (u64::from(host) * u64::from(*TOLERANCE_PPM) / 1_000_000) as u32;
+    for difference in limit.saturating_sub(1)..=limit + 3 {
+        frequencies.extend([host - difference, host + difference]);
     }
     if !can_scale("larger differences") {
         frequencies.retain(|khz| !is_scaled(*khz, host));

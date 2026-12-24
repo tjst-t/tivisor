@@ -494,10 +494,11 @@ impl Vm {
         Ok(())
     }
 
-    /// As on a host whose TSC is not stable.
+    /// Changes what is known about the frequency, but not the frequency. `None` is known about
+    /// a host whose TSC is not stable.
     #[cfg(test)]
-    pub(crate) fn forget_tsc_frequency(&self) {
-        *self.resources.lock_tsc_frequency() = None;
+    pub(crate) fn pretend_tsc_frequency(&self, frequency: Option<TscFrequency>) {
+        *self.resources.lock_tsc_frequency() = frequency;
     }
 
     /// Keeps the VM alive for a device that uses its descriptor.

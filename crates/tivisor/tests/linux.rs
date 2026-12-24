@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tivisor::address_map::{AddressMap, RegionKind};
 use tivisor::bus::{Bus, BusEditor, ConfigChange, Device, DeviceBus};
+use tivisor::clock::ClockError;
 use tivisor::control::{Control, ControlEnd};
 use tivisor::host::Host;
 use tivisor::linux::{self, LinuxBoot};
@@ -1629,7 +1630,10 @@ fn every_state_of_linux_can_be_restored() {
             let paused = controls.threads.pause(TIMEOUT).unwrap();
             let offsets = paused.on_each(|v| v.tsc_offset().unwrap()).unwrap();
             let timer = controls.power.timer();
-            let (clocks, moment) = controls.vm.clocks(&offsets, &timer).unwrap();
+            // The host can be too busy, but not every time.
+            let mut attempts = (0..100).map(|_| controls.vm.clocks(&offsets, &timer));
+            let clocks = attempts.find(|c| !matches!(c, Err(ClockError::Imprecise { .. })));
+            let (clocks, moment) = clocks.expect("the clocks can be read").unwrap();
             let states = paused.on_each(move |v| v.state_since(moment)).unwrap();
             controls.threads.resume(TIMEOUT).unwrap();
             let vm = VmBuilder::new(&host, &map, Topology::one_package(machine.vcpus));

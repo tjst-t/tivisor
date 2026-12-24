@@ -359,7 +359,7 @@ impl Vcpu {
         Ok(InterruptReport {
             lapic: LapicState::from_kvm(&state),
             tsc_deadline,
-            tsc: self.msr(MSR_IA32_TSC)?,
+            tsc: self.tsc()?,
         })
     }
 
@@ -392,6 +392,11 @@ impl Vcpu {
         self.tsc_offset_call(KVM_GET_DEVICE_ATTR, &mut offset)
             .map_err(kvm_error("read a TSC offset"))?;
         Ok(offset)
+    }
+
+    /// The TSC that the guest would read now.
+    pub(crate) fn tsc(&self) -> Result<u64, VmError> {
+        self.msr(MSR_IA32_TSC)
     }
 
     pub(crate) fn set_tsc_offset(&self, mut offset: u64) -> Result<(), VmError> {
