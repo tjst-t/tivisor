@@ -1389,7 +1389,7 @@ fn linux_reboots(option: &str, reason: ResetReason) {
     let handle = machine.handle();
     let thread = std::thread::spawn(move || machine.run());
     for _ in 0..RESETS {
-        let event = events.recv_timeout(TIMEOUT);
+        let event = remote::event_of_linux(&events, &output);
         let text = || String::from_utf8_lossy(&output.0.lock().unwrap()).into_owned();
         assert_eq!(event, Ok(Event::Reset(reason)), "{option}:\n{}", text());
     }

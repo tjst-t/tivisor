@@ -1061,6 +1061,8 @@ fn msix_changes_lose_and_repeat_nothing_and_leave_no_old_destination() {
 #[test]
 fn invalid_msix_messages_do_no_harm() {
     const NMI_AND_INIT: u32 = 4;
+    /// The valid vector with the lowest priority.
+    const LAST: u8 = 0x10;
     let vm = &vm_with(SMP_VCPUS);
     let device = MsixDevice::new(vm, 4);
     let (sender, reports) = mpsc::channel();
@@ -1120,14 +1122,21 @@ fn invalid_msix_messages_do_no_harm() {
         for _ in 0..50_000 {
             let r = random(&mut state);
             let data = random(&mut state) as u32;
-            // Real interrupts would end or disturb this guest.
-            if data >> 8 & 0b110 != NMI_AND_INIT {
+            // Real interrupts would end or disturb this guest. One vector is needed below.
+            if data >> 8 & 0b110 != NMI_AND_INIT && data as u8 != LAST {
                 let address = 0xfee0_0000 | r & 0xf_ffff;
                 send(if r >> 32 & 7 == 0 { r } else { address }, data);
             }
         }
-        // Wait for what is still on its way.
-        while reports.recv_timeout(WATCH).is_ok() {}
+        // Wait for what is still on its way. A vCPU takes this vector after all others.
+        for vcpu in 0..SMP_VCPUS as u8 {
+            send(0xfee0_0000 | u64::from(vcpu) << 12, LAST.into());
+        }
+        let mut left = SMP_VCPUS;
+        while left > 0 {
+            let (vector, _) = reports.recv_timeout(TIMEOUT).unwrap();
+            left -= u32::from(vector == LAST);
+        }
         all_work();
     });
 }

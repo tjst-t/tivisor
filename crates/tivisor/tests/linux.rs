@@ -1864,9 +1864,7 @@ machine_code!(
 
 #[test]
 fn random_configuration_accesses_do_not_stop_the_vm() {
-    let (sender, finished) = mpsc::channel();
-    // A guest that hangs fails the test instead of blocking it.
-    std::thread::spawn(move || {
+    let (end, ids) = stuck::run_or_fail(|| {
         let host = Host::open().expect("these tests need a host that passes `tivisor check`");
         let map = AddressMap::direct_boot(256 * MIB, host.guest_address_bits().unwrap()).unwrap();
         let vm = VmBuilder::new(&host, &map, Topology::one_package(1))
@@ -1888,9 +1886,8 @@ fn random_configuration_accesses_do_not_stop_the_vm() {
             vcpu: stop.unwrap_or_else(|e| panic!("{e}")),
             control: control.join().unwrap(),
         };
-        sender.send((end, read::<8>(&vm, 0x8000))).unwrap();
+        (end, read::<8>(&vm, 0x8000))
     });
-    let (end, ids) = finished.recv_timeout(TIMEOUT).expect("the guest ends");
     let reset = End {
         vcpu: Stop::Terminated,
         control: ControlEnd::ResetRequested,
@@ -1969,9 +1966,7 @@ fn execute(script: impl Fn(u64) -> Vec<Do>, check: impl FnOnce(&Vm) + Send + 'st
     let map = AddressMap::direct_boot(256 * MIB, bits).unwrap();
     let high = high_window(&map);
     let script = script(high);
-    let (sender, finished) = mpsc::channel();
-    // A guest that hangs fails the test instead of blocking it.
-    std::thread::spawn(move || {
+    let (end, values) = stuck::run_or_fail(move || {
         let vm = VmBuilder::new(&host, &map, Topology::one_package(1))
             .unwrap()
             .build();
@@ -2040,9 +2035,8 @@ fn execute(script: impl Fn(u64) -> Vec<Do>, check: impl FnOnce(&Vm) + Send + 'st
             let value = step[16..20].try_into().unwrap();
             u32::from_le_bytes(value)
         });
-        sender.send((end, values.collect())).unwrap();
+        (end, values.collect())
     });
-    let (end, values) = finished.recv_timeout(TIMEOUT).expect("the guest ends");
     let reset = End {
         vcpu: Stop::Terminated,
         control: ControlEnd::ResetRequested,

@@ -8,7 +8,7 @@ use std::ffi::{CStr, c_void};
 use std::mem::transmute;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tivisor::address_map::AddressMap;
 use tivisor::bus::DeviceBus;
@@ -126,6 +126,28 @@ impl Drop for Failures {
     }
 }
 
+/// The guest of [`LOOP`] writes to this address.
+const FLAG: u64 = 0x3000;
+
+/// Sets the flag again and again.
+const LOOP: &[u8] = &[
+    0xc6, 0x06, 0x00, 0x30, 0x01, // mov byte [0x3000], 1
+    0xeb, 0xf9, // jmp to the line above
+];
+
+/// Waits until a vCPU that executes [`LOOP`] is in `KVM_RUN`. Only there does it need a
+/// signal.
+fn wait_for_loop(vm: &Vm) {
+    vm.write_ram(FLAG, &[0]).unwrap();
+    let start = Instant::now();
+    let mut flag = [0];
+    while flag == [0] {
+        assert!(start.elapsed() < TIMEOUT, "the vCPU does not run");
+        std::thread::sleep(Duration::from_millis(1));
+        vm.read_ram(FLAG, &mut flag).unwrap();
+    }
+}
+
 /// The first vCPU executes `code`, and the others wait for SIPI.
 fn small_vm(vcpus: u32, code: &[u8]) -> (Vm, Vec<Vcpu>) {
     const CODE: u64 = 0x1000;
@@ -142,19 +164,31 @@ fn small_vm(vcpus: u32, code: &[u8]) -> (Vm, Vec<Vcpu>) {
     (vm, vcpus)
 }
 
-/// Time for the vCPUs to get into `KVM_RUN`. Only there do they need a signal.
+/// Repeats an attempt that needs vCPUs in `KVM_RUN`, although nothing tells when those that
+/// wait for SIPI are there. The attempt gets the time to wait for them, and returns whether a
+/// signal has failed. If none has, the vCPUs may not have been there yet.
+#[track_caller]
+fn until_a_signal_fails(mut attempt: impl FnMut(Duration) -> bool) {
+    let mut settle = SETTLE;
+    while !attempt(settle) {
+        settle *= 2;
+        assert!(settle < TIMEOUT, "no signal was sent");
+    }
+}
+
+/// Usually enough time for the vCPUs to get into `KVM_RUN`.
 const SETTLE: Duration = Duration::from_millis(200);
 
 #[test]
 fn a_pause_and_the_end_repeat_a_signal_that_failed() {
     let failures = Failures::begin();
-    let (vm, vcpus) = small_vm(3, &[0xeb, 0xfe]); // jmp to itself
+    let (vm, vcpus) = small_vm(3, LOOP);
     let stops: Vec<_> = vcpus.iter().map(Vcpu::stop_handle).collect();
     let (bus, editor) = DeviceBus::new(vm.address_map().clone());
     let (handle, control) = Control::new(editor);
     let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), handle).unwrap();
     threads.resume(TIMEOUT).unwrap();
-    std::thread::sleep(SETTLE);
+    wait_for_loop(&vm);
     threads.pause(TIMEOUT).unwrap();
     let count = failures.take();
     assert!(count > 0);
@@ -162,7 +196,7 @@ fn a_pause_and_the_end_repeat_a_signal_that_failed() {
     assert_eq!(recorded(), count as u64);
 
     threads.resume(TIMEOUT).unwrap();
-    std::thread::sleep(SETTLE);
+    wait_for_loop(&vm);
     let ended = threads.end(TIMEOUT).unwrap();
     assert!(ended.failures.is_empty(), "{:?}", ended.failures);
     assert_eq!(recorded(), (count + failures.take()) as u64);
@@ -172,37 +206,40 @@ fn a_pause_and_the_end_repeat_a_signal_that_failed() {
 /// The owner only waits for the control thread. Nobody has called `end`.
 #[test]
 fn the_control_thread_returns_although_signals_failed() {
-    // lidt [0x1010]; int3: a triple fault. The other vCPUs are in `KVM_RUN` before that,
-    // because the first one counts for a while.
-    const CODE: &[u8] = &[
-        0x66, 0xb9, 0, 0, 0, 0x10, // mov ecx, 1 << 28
-        0x66, 0x49, // dec ecx
-        0x75, 0xfc, // jnz to the line above
+    // A triple fault, after the flag was set.
+    const WAIT_AND_FAIL: &[u8] = &[
+        0x80, 0x3e, 0x00, 0x30, 0x00, // cmp byte [0x3000], 0
+        0x74, 0xf9, // je to the line above
         0x0f, 0x01, 0x1e, 0x00, 0x20, 0xcc, // lidt [0x2000]; int3
     ];
     let failures = Failures::begin();
-    let (vm, vcpus) = small_vm(3, CODE);
-    let (bus, editor) = DeviceBus::new(vm.address_map().clone());
-    let (handle, control) = Control::new(editor);
-    let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), handle).unwrap();
-    let (sender, end) = mpsc::channel();
-    std::thread::spawn(move || sender.send(control.run()));
-    threads.resume(TIMEOUT).unwrap();
-    assert_eq!(end.recv_timeout(TIMEOUT), Ok(ControlEnd::Unused));
-    assert!(failures.take() > 0);
-    assert_eq!(threads.end(TIMEOUT).unwrap().failures.len(), 1);
+    until_a_signal_fails(|settle| {
+        failures.take();
+        let (vm, vcpus) = small_vm(3, WAIT_AND_FAIL);
+        let (bus, editor) = DeviceBus::new(vm.address_map().clone());
+        let (handle, control) = Control::new(editor);
+        let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), handle).unwrap();
+        let (sender, end) = mpsc::channel();
+        std::thread::spawn(move || sender.send(control.run()));
+        threads.resume(TIMEOUT).unwrap();
+        std::thread::sleep(settle);
+        vm.write_ram(FLAG, &[1]).unwrap();
+        assert_eq!(end.recv_timeout(TIMEOUT), Ok(ControlEnd::Unused));
+        assert_eq!(threads.end(TIMEOUT).unwrap().failures.len(), 1);
+        failures.take() > 0
+    });
 }
 
 /// Dropping the threads does not wait, but they end.
 #[test]
 fn the_threads_end_after_a_drop_although_signals_failed() {
     let failures = Failures::begin();
-    let (vm, vcpus) = small_vm(3, &[0xeb, 0xfe]);
+    let (vm, vcpus) = small_vm(3, LOOP);
     let (bus, editor) = DeviceBus::new(vm.address_map().clone());
     let (handle, control) = Control::new(editor);
     let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), handle).unwrap();
     threads.resume(TIMEOUT).unwrap();
-    std::thread::sleep(SETTLE);
+    wait_for_loop(&vm);
     drop(threads);
     let (sender, end) = mpsc::channel();
     std::thread::spawn(move || sender.send(control.run()));
@@ -223,30 +260,41 @@ fn a_machine_resets_and_ends_although_signals_failed() {
     ];
     let mut reported = 0;
     for (act, reason) in actions {
-        std::thread::sleep(SETTLE);
-        failures.take();
-        act(&guest);
-        let mut event = guest.event().0;
-        if let Event::SignalNotSent { error } = event {
-            assert!(error.contains("os error 11"), "{error}");
-            reported += 1;
-            event = guest.event().0;
-        }
-        assert_eq!(event, Event::Reset(reason));
-        assert!(failures.take() > 0, "{reason:?}");
-        guest.wait_for_start();
+        until_a_signal_fails(|settle| {
+            std::thread::sleep(settle);
+            failures.take();
+            act(&guest);
+            let mut event = guest.event().0;
+            if let Event::SignalNotSent { error } = event {
+                assert!(error.contains("os error 11"), "{error}");
+                reported += 1;
+                event = guest.event().0;
+            }
+            assert_eq!(event, Event::Reset(reason));
+            let failed = failures.take() > 0;
+            guest.wait_for_start();
+            failed
+        });
     }
     // Only the first of these failures.
     assert_eq!(reported, 1);
-    std::thread::sleep(SETTLE);
-    guest.last_out8(0x605, 0x20);
-    let (machine, result, parts) = guest.join();
-    assert_eq!(result.unwrap(), End::PoweredOff);
-    assert!(failures.take() > 0);
+    let mut running = Some(guest);
+    until_a_signal_fails(|settle| {
+        let guest = running.take().unwrap();
+        std::thread::sleep(settle);
+        failures.take();
+        guest.last_out8(0x605, 0x20);
+        let (machine, result, parts) = guest.join();
+        assert_eq!(result.unwrap(), End::PoweredOff);
+        let failed = failures.take() > 0;
+        running
+            .insert(Remote::start((machine, parts)))
+            .wait_for_start();
+        failed
+    });
 
-    let mut guest = Remote::start((machine, parts));
-    guest.wait_for_start();
-    std::thread::sleep(SETTLE);
+    // The first vCPU has started, so it needs a signal whatever the others do.
+    let guest = running.unwrap();
     guest.handle.end();
     assert_eq!(guest.join().1.unwrap(), End::Requested);
     assert!(failures.take() > 0);

@@ -524,19 +524,31 @@ guest_code!(halt, "hlt");
 fn halted_guest_can_be_stopped() {
     let vm = vm();
     let mut vcpu = vcpu(&vm, halt(), |_| {});
-    let (stop, returned) = (vcpu.stop_handle(), &AtomicBool::new(false));
-    std::thread::scope(|s| {
-        s.spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            let returned_early = returned.load(Ordering::SeqCst);
-            stop.request();
-            assert!(!returned_early, "HLT alone ended the run");
+    let stop = &vcpu.stop_handle();
+    let mut wait = Duration::from_millis(50);
+    loop {
+        let returned = &AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(wait);
+                let returned_early = returned.load(Ordering::SeqCst);
+                stop.request();
+                assert!(!returned_early, "HLT alone ended the run");
+            });
+            let result = vcpu.run(&EmptyBus, &no_control());
+            returned.store(true, Ordering::SeqCst);
+            assert_eq!(result.unwrap(), Stop::Requested);
         });
-        let result = vcpu.run(&EmptyBus, &no_control());
-        returned.store(true, Ordering::SeqCst);
-        assert_eq!(result.unwrap(), Stop::Requested);
-    });
-    assert_eq!(vcpu.registers().unwrap().general.rip, CODE + 1);
+        let rip = vcpu.registers().unwrap().general.rip;
+        if rip == CODE + 1 {
+            break;
+        }
+        // On a busy host, the request can come before the guest has executed anything.
+        assert_eq!(rip, CODE);
+        stop.withdraw();
+        wait *= 2;
+        assert!(wait < TIMEOUT, "the guest does not reach HLT");
+    }
 }
 
 guest_code!(invalid_instruction, "ud2");

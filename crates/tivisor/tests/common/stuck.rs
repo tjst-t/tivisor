@@ -5,6 +5,7 @@
 //! pending, so a guest that only continues afterwards had missed something.
 
 use std::fmt::Write;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
@@ -190,6 +191,30 @@ fn only_the_time_without_a_cpu_does_not_count() {
     assert_eq!(effective(1, 9), 991);
     assert_eq!(effective(100, 900), 100);
     assert_eq!(effective(8_000, 192_000), 40);
+}
+
+/// Runs a guest with one vCPU on another thread, and returns the result of `run`. A guest that
+/// hangs fails the test instead of blocking it.
+pub fn run_or_fail<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, result) = mpsc::channel();
+    let (thread_sender, thread) = mpsc::channel();
+    thread::spawn(move || {
+        // SAFETY: this call has no preconditions.
+        thread_sender.send(unsafe { libc::gettid() }).unwrap();
+        // The test may have failed already.
+        let _ = sender.send(run());
+    });
+    let watched = Threads(vec![thread.recv().unwrap()]);
+    let mut patience = Patience::new(&watched, TIMEOUT);
+    loop {
+        match result.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => return result,
+            Err(RecvTimeoutError::Disconnected) => panic!("the thread of the guest has failed"),
+            Err(RecvTimeoutError::Timeout) => {
+                assert!(!patience.is_over(&watched), "the guest does not end");
+            }
+        }
+    }
 }
 
 impl Threads {

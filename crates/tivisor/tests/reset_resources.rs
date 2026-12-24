@@ -173,7 +173,7 @@ fn linux_restarts_for_a_long_time() {
     let start = Instant::now();
     let mut before = None;
     for n in 1..=resets {
-        let event = events.recv_timeout(TIMEOUT);
+        let event = remote::event_of_linux(&events, &output);
         let mut text = output.0.lock().unwrap();
         let last = String::from_utf8_lossy(&text).into_owned();
         assert!(

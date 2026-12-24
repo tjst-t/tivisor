@@ -34,7 +34,8 @@ mod boot;
 #[path = "common/wait.rs"]
 mod wait;
 
-const TIMEOUT: Duration = Duration::from_secs(120);
+/// Only for something that has gone wrong. On a busy host, a boot of Linux can take minutes.
+const TIMEOUT: Duration = Duration::from_secs(600);
 
 /// What Linux writes and is not in the list of MSRs, and why.
 const OTHERS: [(RangeInclusive<u32>, &str); 7] = [

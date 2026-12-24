@@ -351,7 +351,7 @@ fn linux_reads_random_numbers() {
     let text = || String::from_utf8_lossy(&output.0.lock().unwrap()).into_owned();
     // The devices work in the first VM, and also in the one after a reset.
     for boot in 1..=2 {
-        let event = events.recv_timeout(TIMEOUT);
+        let event = remote::event_of_linux(&events, &output);
         assert_eq!(event, Ok(Event::Reset(ResetReason::Guest)), "{}", text());
         // One notification of the queue is added and removed. That is all that Linux
         // needs, however often it starts the devices.

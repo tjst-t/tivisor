@@ -21,7 +21,8 @@ mod boot;
 mod wait;
 use boot::{bzimage, cpio, elf, kernel, program_output};
 
-const TIMEOUT: Duration = Duration::from_secs(120);
+/// Only for something that has gone wrong. On a busy host, a boot of Linux can take minutes.
+const TIMEOUT: Duration = Duration::from_secs(600);
 
 /// A new directory that is deleted at the end.
 struct Directory(PathBuf);
