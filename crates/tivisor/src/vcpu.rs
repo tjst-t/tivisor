@@ -3,7 +3,9 @@
 use std::fmt;
 use std::os::fd::AsRawFd;
 
-use kvm_bindings::{Msrs, kvm_fpu, kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs};
+use kvm_bindings::{
+    Msrs, kvm_fpu, kvm_lapic_state, kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs,
+};
 use kvm_ioctls::{VcpuExit, VcpuFd};
 
 use crate::bus::{Bus, ConfigChange};
@@ -12,6 +14,8 @@ use crate::interrupts::Interrupts;
 use crate::stop::{Running, StopHandle};
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
 
+const MSR_IA32_TSC: u32 = 0x10;
+const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
 const MSR_IA32_MISC_ENABLE: u32 = 0x1a0;
 const FAST_STRINGS: u64 = 1 << 0;
 const MSR_MTRR_DEF_TYPE: u32 = 0x2ff;
@@ -163,6 +167,66 @@ impl fmt::Display for Registers {
     }
 }
 
+/// Registers of the local APIC that show which interrupts wait, and for what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalApic {
+    /// Vectors that wait for delivery (IRR), 32 in each element.
+    pub requested: [u32; 8],
+    /// Vectors that the guest is handling (ISR).
+    pub in_service: [u32; 8],
+    /// The spurious interrupt vector register. Bit 8 enables the APIC.
+    pub spurious: u32,
+    /// The task priority.
+    pub task_priority: u32,
+    /// The entry of the timer in the local vector table.
+    pub timer: u32,
+    /// When a TSC deadline timer fires, or 0.
+    pub tsc_deadline: u64,
+    /// The time stamp counter of the guest.
+    pub tsc: u64,
+}
+
+impl LocalApic {
+    fn new(state: &kvm_lapic_state, tsc_deadline: u64, tsc: u64) -> Self {
+        let register = |offset: usize| {
+            let bytes = std::array::from_fn(|i| state.regs[offset + i] as u8);
+            u32::from_le_bytes(bytes)
+        };
+        let vectors = |offset| std::array::from_fn(|i| register(offset + 0x10 * i));
+        Self {
+            requested: vectors(0x200),
+            in_service: vectors(0x100),
+            spurious: register(0xf0),
+            task_priority: register(0x80),
+            timer: register(0x320),
+            tsc_deadline,
+            tsc,
+        }
+    }
+}
+
+impl fmt::Display for LocalApic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let list = |words: &[u32; 8]| -> Vec<String> {
+            let set = |v: &usize| words[v / 32] >> (v % 32) & 1 != 0;
+            (0..256).filter(set).map(|v| format!("{v:02x}")).collect()
+        };
+        write!(
+            f,
+            "irr [{}] isr [{}] svr {:x} tpr {:x} timer {:x} deadline ",
+            list(&self.requested).join(" "),
+            list(&self.in_service).join(" "),
+            self.spurious,
+            self.task_priority,
+            self.timer,
+        )?;
+        match self.tsc_deadline {
+            0 => write!(f, "none"),
+            deadline => write!(f, "{:+}", deadline.wrapping_sub(self.tsc).cast_signed()),
+        }
+    }
+}
+
 /// Record of a vCPU that stopped because of an error (D-9).
 #[derive(Debug)]
 pub struct AbnormalExit {
@@ -292,6 +356,15 @@ impl Vcpu {
                 .get_sregs()
                 .map_err(kvm_error("read the special registers"))?,
         })
+    }
+
+    /// Reads what the local APIC waits for, to find out why a guest stands still.
+    pub fn local_apic(&self) -> Result<LocalApic, VmError> {
+        let state = self.fd.get_lapic();
+        let state = state.map_err(kvm_error("read the LAPIC state"))?;
+        // Before the TSC, so that a deadline that has passed is not overlooked.
+        let deadline = self.msr(MSR_IA32_TSC_DEADLINE)?;
+        Ok(LocalApic::new(&state, deadline, self.msr(MSR_IA32_TSC)?))
     }
 
     /// Writes the registers.
@@ -529,6 +602,21 @@ mod tests {
             step(libc::EFAULT),
             Step::Abnormal(ExitReason::RunFailed(kvm_ioctls::Error::new(libc::EFAULT)))
         );
+    }
+
+    #[test]
+    fn waiting_interrupts_are_named_by_their_vectors() {
+        let mut state = kvm_lapic_state::default();
+        // The second word of the IRR, the last one of the ISR, and the spurious vector.
+        state.regs[0x210] = 0b10;
+        state.regs[0x173] = 0x80_u8 as _;
+        state.regs[0xf1] = 1;
+        let mut apic = LocalApic::new(&state, 1000, 1500);
+        assert_eq!((apic.requested[1], apic.in_service[7]), (2, 1 << 31));
+        let text = "irr [21] isr [ff] svr 100 tpr 0 timer 0 deadline ";
+        assert_eq!(apic.to_string(), format!("{text}-500"));
+        apic.tsc_deadline = 0;
+        assert_eq!(apic.to_string(), format!("{text}none"));
     }
 
     #[test]

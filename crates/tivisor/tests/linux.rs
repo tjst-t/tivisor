@@ -26,6 +26,8 @@ use tivisor::vm::{Vm, VmBuilder};
 mod common;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/stuck.rs"]
+mod stuck;
 #[path = "common/pci.rs"]
 mod test_device;
 use boot::{cpio, elf, has_no_problems, kernel, program_output};
@@ -901,23 +903,49 @@ fn run(
     let start = Instant::now();
     let threads = VcpuThreads::new(vcpus, bus, handle).unwrap();
     let mut controls = Controls { power, threads };
+    let watched = stuck::Threads::new(&mut controls.threads);
     controls.threads.resume(TIMEOUT).unwrap();
     let mut text = Vec::new();
+    let mut last_output = start;
+    // How long the guest printed nothing, and how much it had printed before.
+    let mut longest_silence = (Duration::ZERO, 0);
+    let mut done = false;
+    let mut patience = stuck::Patience::new(&watched, TIMEOUT);
     // The control thread returns in every case in which the VM ends.
-    while !control.is_finished() && start.elapsed() < TIMEOUT {
+    while !control.is_finished() && !patience.is_over(&watched) {
         if let Ok(data) = output.recv_timeout(Duration::from_millis(100)) {
+            longest_silence = longest_silence.max((last_output.elapsed(), text.len()));
+            last_output = Instant::now();
             text.extend(data);
             text.extend(output.try_iter().flatten());
             let program = program_output(&String::from_utf8_lossy(&text));
             if watch(&program, &mut controls) {
+                done = true;
                 break;
             }
         }
     }
+    if !done && !control.is_finished() {
+        println!(
+            "The guest is not done after {:?}, and printed nothing for {:?}.",
+            start.elapsed(),
+            last_output.elapsed()
+        );
+        let bytes = || {
+            text.extend(output.try_iter().flatten());
+            text.len()
+        };
+        println!("{}", watched.describe(&mut controls.threads, bytes));
+    }
     let ended = controls.threads.end(TIMEOUT).unwrap();
     text.extend(output.try_iter().flatten());
+    let (silence, place) = longest_silence;
+    let before = String::from_utf8_lossy(&text[place.saturating_sub(60)..place]).into_owned();
     let text = String::from_utf8_lossy(&text).into_owned();
-    println!("{text}\nran for {:?}", start.elapsed());
+    println!(
+        "{text}\nran for {:?}, and printed nothing for {silence:?} after {before:?}",
+        start.elapsed()
+    );
     if let Some(failure) = ended.failures.first() {
         panic!("{failure}\n{text}");
     }
@@ -1489,12 +1517,13 @@ fn linux_continues_after_every_pause() {
     let machine = Machine { vcpus: 4, ..SMALL };
     let mut pauses = 0;
     let mut longest = Duration::ZERO;
+    // How many ticks the guest had printed before the last pauses.
     let mut ticks = 0;
     let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |text, controls| {
-        // Also while the kernel boots. After the last pause, the guest has to go on.
-        // On a busy host, the first ticks can arrive all at once.
+        // While the kernel boots and while the programs run, also if much output arrives at
+        // once. After the last pause, the guest has to go on.
         let now = text.matches("tick\r\n").count();
-        if pauses < PAUSES || now < 20 || ticks == 0 {
+        if pauses < PAUSES || ticks < 20 {
             for _ in 0..10 {
                 let start = Instant::now();
                 controls.threads.pause(TIMEOUT).unwrap();
@@ -1510,7 +1539,7 @@ fn linux_continues_after_every_pause() {
     assert_eq!(end, ControlEnd::Unused);
     println!("{pauses} pauses, the longest took {longest:?}");
     assert!(
-        ticks > 0 && program_output(&text).matches("tick\r\n").count() >= ticks + 20,
+        ticks >= 20 && program_output(&text).matches("tick\r\n").count() >= ticks + 20,
         "{text}"
     );
     all_cpus_work(4, &text);
