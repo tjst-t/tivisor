@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -217,6 +218,18 @@ pub enum Event {
     /// Nobody knows whether the host gave all the 2 MiB pages, because their state could not
     /// be read (D-11). None are known to be missing. This is also sent only once.
     HugePagesUnknown(RamStatus),
+    /// The guest asked for a sleep type that is not offered (S-A5). It continues to run. This
+    /// is sent once, and not again after a reset.
+    SleepIgnored {
+        /// The number of the sleep type.
+        sleep_type: u8,
+    },
+    /// The host refused at least once to send the signal that stops a vCPU. It was sent again
+    /// (S-V4). This is sent once, when the vCPUs of a VM have ended.
+    SignalNotSent {
+        /// What the host said.
+        error: String,
+    },
     /// The VM was reset. A new one starts next, after a delay if there were many resets.
     Reset(ResetReason),
 }
@@ -270,6 +283,10 @@ pub(crate) struct Limits {
     missing_event: bool,
     /// Whether [`Event::HugePagesUnknown`] was sent.
     unknown_event: bool,
+    /// Whether [`Event::SleepIgnored`] was sent.
+    sleep_event: bool,
+    /// Whether [`Event::SignalNotSent`] was sent.
+    signal_event: bool,
 }
 
 impl Limits {
@@ -287,6 +304,8 @@ impl Limits {
             device_event: BTreeMap::new(),
             missing_event: false,
             unknown_event: false,
+            sleep_event: false,
+            signal_event: false,
         }
     }
 
@@ -301,6 +320,21 @@ impl Limits {
         };
         if !std::mem::replace(sent, true) {
             (self.on_event)(event(status.clone()));
+        }
+    }
+
+    /// Reports that a request of the guest was ignored, but only the first time.
+    fn report_sleep(&mut self, sleep_type: u8) {
+        if !std::mem::replace(&mut self.sleep_event, true) {
+            (self.on_event)(Event::SleepIgnored { sleep_type });
+        }
+    }
+
+    /// Reports that a signal was not sent, but only the first time.
+    pub(crate) fn report_signal(&mut self, error: &io::Error) {
+        if !std::mem::replace(&mut self.signal_event, true) {
+            let error = error.to_string();
+            (self.on_event)(Event::SignalNotSent { error });
         }
     }
 
@@ -489,6 +523,11 @@ impl Control {
                         slot,
                         reply,
                     });
+                }
+                Ok(Request::Change(ConfigChange::IgnoredSleep(sleep_type), reply)) => {
+                    self.limits.report_sleep(sleep_type);
+                    // The requester waits for the answer, unless its thread panicked.
+                    let _ = reply.send(());
                 }
                 Ok(Request::Change(ConfigChange::Reset, _)) => return ControlEnd::ResetRequested,
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,

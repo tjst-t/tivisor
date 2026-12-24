@@ -213,14 +213,23 @@ fn a_machine_resets_and_ends_although_signals_failed() {
         (|guest| guest.last_out8(0xcf9, 0x06), Guest),
         (Remote::triple_fault, TripleFault),
     ];
+    let mut reported = 0;
     for (act, reason) in actions {
         std::thread::sleep(SETTLE);
         failures.take();
         act(&guest);
-        assert_eq!(guest.event().0, Event::Reset(reason));
+        let mut event = guest.event().0;
+        if let Event::SignalNotSent { error } = event {
+            assert!(error.contains("os error 11"), "{error}");
+            reported += 1;
+            event = guest.event().0;
+        }
+        assert_eq!(event, Event::Reset(reason));
         assert!(failures.take() > 0, "{reason:?}");
         guest.wait_for_start();
     }
+    // Only the first of these failures.
+    assert_eq!(reported, 1);
     std::thread::sleep(SETTLE);
     guest.last_out8(0x605, 0x20);
     let (machine, result, parts) = guest.join();

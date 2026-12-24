@@ -303,6 +303,13 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
             Event::HugePagesMissing(status) | Event::HugePagesUnknown(status) => {
                 format!("warning: {status}")
             }
+            Event::SleepIgnored { sleep_type } => {
+                format!("warning: ignored a request of the guest for sleep type {sleep_type}")
+            }
+            Event::SignalNotSent { error } => format!(
+                "warning: the host refused to send the signal that stops a vCPU: {error}; it was \
+                 sent again"
+            ),
             Event::BarHidden(bar) => {
                 format!("warning: {bar} does not respond, because its address is not usable")
             }

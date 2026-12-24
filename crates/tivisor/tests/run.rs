@@ -2,13 +2,14 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -207,6 +208,21 @@ machine_code!(
     "rep outsb",
     "mov eax, 0xd0000000",
     "jmp rax",
+);
+
+// Asks for a sleep state that does not exist, prints and waits forever.
+machine_code!(
+    sleep_and_wait,
+    "mov edx, 0x605",
+    "mov al, 0x24",
+    "out dx, al",
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "2: hlt",
+    "jmp 2b",
+    "5: .ascii \"ready\\n\"",
 );
 
 // Prints characters that move the cursor back, and turns the power off.
@@ -474,12 +490,21 @@ const SIGNALS: [(libc::c_int, i32, &str); 2] = [
 /// Reads lines until the guest has printed `count` times that it is ready.
 fn wait_until_ready(process: &mut Process, count: usize) -> JoinHandle<Vec<u8>> {
     let mut output = BufReader::new(process.0.stdout.take().unwrap());
+    let (sender, lines) = mpsc::channel();
+    let reading = thread::spawn(move || {
+        for _ in 0..count {
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            // The test can have failed already.
+            let _ = sender.send(line);
+        }
+        read(output).join().unwrap()
+    });
     for _ in 0..count {
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
+        let line = lines.recv_timeout(TIMEOUT).expect("the guest is not ready");
         assert_eq!(line, "ready\n");
     }
-    read(output)
+    reading
 }
 
 #[test]
@@ -799,6 +824,32 @@ fn an_output_that_nobody_reads_does_not_stop_the_vm() {
         errors.contains("bytes of the output of the guest were lost"),
         "{errors}"
     );
+}
+
+/// The guest causes a warning, but does not wait for its receiver.
+#[test]
+fn messages_that_nobody_reads_do_not_stop_the_vm() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(sleep_and_wait()));
+    let (reader, writer) = io::pipe().unwrap();
+    let set_flags = |flags: libc::c_int| {
+        // SAFETY: the call has no memory operand.
+        let result = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) };
+        assert_eq!(result, 0);
+    };
+    set_flags(libc::O_NONBLOCK);
+    let filled = (0..).find(|_| (&writer).write(b"x").is_err()).unwrap();
+    // The process waits when it writes.
+    set_flags(0);
+    let mut process = Process::start(run(&kernel, 1).stderr(writer));
+    let output = wait_until_ready(&mut process, 1);
+    // Now somebody reads.
+    let errors = read(reader);
+    process.signal(libc::SIGTERM);
+    assert_eq!(process.finish().0, Some(143));
+    output.join().unwrap();
+    let errors = messages(&errors.join().unwrap()[filled..]);
+    assert_eq!(errors.matches("sleep type 1").count(), 1, "{errors}");
 }
 
 #[test]

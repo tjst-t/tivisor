@@ -7,6 +7,7 @@
 //! the reason is, so no thread is left behind.
 
 use std::fmt;
+use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -418,6 +419,11 @@ impl EndRequest {
     /// Does not wait. The owner still has to call [`VcpuThreads::end`].
     pub(crate) fn send(&self) {
         self.0.set_goal(Goal::End);
+    }
+
+    /// Why the host refused to send a signal to one of the vCPUs, if that ever happened.
+    pub(crate) fn signal_error(&self) -> Option<io::Error> {
+        self.0.stops.iter().find_map(StopHandle::signal_error)
     }
 }
 

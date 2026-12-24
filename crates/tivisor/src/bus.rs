@@ -29,6 +29,10 @@ pub enum ConfigChange {
     Reset,
     /// End the VM, because the guest turned its power off.
     PowerOff,
+    /// Change nothing, but tell the operator that the guest asked for a sleep type that is
+    /// not offered (S-A5). A vCPU must not write messages itself, because it would stop
+    /// when nobody reads them.
+    IgnoredSleep(u8),
 }
 
 impl ConfigChange {
@@ -36,7 +40,7 @@ impl ConfigChange {
     pub(crate) fn asked_by(self, slot: u8) -> Self {
         match self {
             Self::UpdatePci(_) => Self::UpdatePci(Some(slot)),
-            Self::Reset | Self::PowerOff => self,
+            Self::Reset | Self::PowerOff | Self::IgnoredSleep(_) => self,
         }
     }
 }

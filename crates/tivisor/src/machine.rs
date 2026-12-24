@@ -21,7 +21,7 @@ use crate::host::Host;
 use crate::host_work::UnfinishedIo;
 use crate::linux::{self, BootError, LinuxBoot};
 use crate::pci::PciRoot;
-use crate::power::{PowerManagement, SleepWarning};
+use crate::power::PowerManagement;
 use crate::rtc::{Battery, Rtc};
 use crate::serial::{self, Serial};
 use crate::topology::Topology;
@@ -198,7 +198,6 @@ pub struct ResetStatistics {
 struct Kept {
     battery: Battery,
     limits: Limits,
-    sleep_warning: SleepWarning,
 }
 
 /// What a VM needs to run, besides the VM itself.
@@ -556,8 +555,7 @@ impl Plan {
         let (bus, mut editor) = DeviceBus::new(self.map.clone());
         let interrupts = vm.interrupts();
         interrupts.attach(&mut editor)?;
-        let warning = SleepWarning::clone(&kept.sleep_warning);
-        let power = PowerManagement::attach_with(interrupts, &mut editor, warning)?;
+        let power = PowerManagement::attach(interrupts, &mut editor)?;
         let clock = Rtc::attach_with(&mut editor, kept.battery.clone())?;
         let com1 = Serial::new(self.serial.clone(), interrupts.line(serial::COM1_IRQ));
         editor.add_ports(serial::COM1, serial::PORTS, Arc::new(com1))?;
@@ -644,7 +642,6 @@ impl Machine {
         let kept = Kept {
             battery: Battery::new(config.clock_offset),
             limits: Limits::new(config.on_event),
-            sleep_warning: SleepWarning::default(),
         };
         let delays = kept.limits.delays();
         let built = plan.build(Box::new(kept), canceled).map_err(|(e, _)| e)?;
@@ -779,12 +776,7 @@ impl Machine {
             clock,
         } = parts;
         let watch = vm.watch();
-        let Kept {
-            limits,
-            sleep_warning,
-            ..
-        } = *kept;
-        let (handle, control) = Control::with_limits(editor, limits);
+        let (handle, control) = Control::with_limits(editor, kept.limits);
         let (result, limits, io) = match VcpuThreads::new(vcpus, Arc::new(bus), handle) {
             Ok(threads) => self.run_threads(threads, control, &power),
             Err(e) => (Err(e.into()), control.into_limits(), Vec::new()),
@@ -792,7 +784,6 @@ impl Machine {
         let kept = Box::new(Kept {
             battery: clock.battery_after_reset(),
             limits,
-            sleep_warning,
         });
         // The other variables that keep the VM alive are dropped at the end of this function.
         self.stage = Stage::Leaving(Box::new(Leaving {
@@ -837,12 +828,13 @@ impl Machine {
         // An error only means that the VM ends already or that the host is slow. In both
         // cases the control thread has to handle requests now.
         let _ = threads.resume(END_TIMEOUT);
-        let (control, limits, io) = control.run_and_keep_limits();
+        let (control, mut limits, io) = control.run_and_keep_limits();
         self.shared.set_phase(Phase::Starting);
         let timeout = match control {
             ControlEnd::NotEnded => Duration::ZERO,
             _ => END_TIMEOUT,
         };
+        let signals = threads.end_request();
         let result = match threads.end(timeout) {
             Ok(ended) => Ok(VmEnd {
                 control,
@@ -850,6 +842,9 @@ impl Machine {
             }),
             Err(e) => Err(MachineError::NotEnded(e)),
         };
+        if let Some(error) = signals.signal_error() {
+            limits.report_signal(&error);
+        }
         (result, limits, io)
     }
 }
@@ -904,7 +899,6 @@ mod tests {
         let kept = Kept {
             battery: Battery::new(0),
             limits: Limits::new(Box::new(|_| {})),
-            sleep_warning: SleepWarning::default(),
         };
         Machine {
             plan: Plan {

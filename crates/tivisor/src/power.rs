@@ -5,8 +5,6 @@
 //! There are no general-purpose events.
 
 use std::fmt;
-use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
@@ -106,15 +104,9 @@ fn bytes(words: [u16; 3]) -> [u8; LEN] {
     bytes
 }
 
-/// Whether an unsupported sleep type was logged. The guest must not fill the log (S-G3),
-/// also not with resets, so all VMs of one process share this.
-pub(crate) type SleepWarning = Arc<AtomicBool>;
-
 struct State {
     registers: Registers,
     sci: IrqLine,
-    /// See [`SleepWarning`].
-    warned: SleepWarning,
 }
 
 /// The power management of a VM.
@@ -133,22 +125,12 @@ impl PowerManagement {
     /// Creates the registers, the timer and the port 0x64, and makes them available to the
     /// guest. Every VM needs this once, because the ACPI tables describe them.
     pub fn attach(interrupts: &Interrupts, editor: &mut BusEditor) -> Result<Arc<Self>, BusError> {
-        Self::attach_with(interrupts, editor, SleepWarning::default())
-    }
-
-    /// As `attach`, but does not repeat a warning that an earlier VM has caused.
-    pub(crate) fn attach_with(
-        interrupts: &Interrupts,
-        editor: &mut BusEditor,
-        warned: SleepWarning,
-    ) -> Result<Arc<Self>, BusError> {
         let sci = interrupts
             .line(SCI_INPUT)
             .expect("the IOAPIC has an input for the SCI");
         let device = Arc::new(Self(Mutex::new(State {
             registers: Registers::default(),
             sci,
-            warned,
         })));
         editor.add_ports(PM1_EVENT, LEN as u32, Arc::<Self>::clone(&device))?;
         // A device of its own, so that reading it never waits for the lock above (S-A2).
@@ -189,21 +171,10 @@ impl Device for PowerManagement {
         let mut state = self.lock();
         let request = state.registers.write(offset as usize, data);
         state.update_sci();
-        match request? {
-            Request::PowerOff => Some(ConfigChange::PowerOff),
-            Request::Unsupported(sleep_type) => {
-                let warned = state.warned.swap(true, Ordering::Relaxed);
-                drop(state);
-                if !warned {
-                    // Unlike `eprintln`, this does not panic when stderr is closed.
-                    let _ = writeln!(
-                        io::stderr(),
-                        "warning: ignored a request of the guest for sleep type {sleep_type}"
-                    );
-                }
-                None
-            }
-        }
+        Some(match request? {
+            Request::PowerOff => ConfigChange::PowerOff,
+            Request::Unsupported(sleep_type) => ConfigChange::IgnoredSleep(sleep_type),
+        })
     }
 }
 

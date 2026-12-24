@@ -970,30 +970,21 @@ fn a_reset_does_not_repeat_the_event_of_a_broken_device() {
     power_off(guest);
 }
 
-/// The guest must not fill the log of the host with resets either. The warning goes to the
-/// standard error of the process, so this test runs itself in another one.
+/// The guest must not fill the log of the host with resets either.
 #[test]
 fn a_warning_about_the_guest_is_not_repeated_after_a_reset() {
-    const INNER: &str = "TIVISOR_TEST_INNER";
-    if std::env::var_os(INNER).is_some() {
-        let mut guest = Remote::new(1);
-        for _ in 0..3 {
-            guest.out8(0x605, 0x20 | 1 << 2);
-            guest.last_out8(KEYBOARD, 0xfe);
-            guest.wait_for_start();
-        }
-        power_off(guest);
-        return;
+    let mut guest = Remote::new(1);
+    for _ in 0..3 {
+        guest.out8(0x605, 0x20 | 1 << 2);
+        guest.out8(0x605, 0x20 | 2 << 2);
+        guest.last_out8(KEYBOARD, 0xfe);
+        guest.wait_for_start();
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "--nocapture"])
-        .arg("a_warning_about_the_guest_is_not_repeated_after_a_reset")
-        .env(INNER, "1")
-        .output()
-        .unwrap();
-    let errors = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{errors}");
-    assert_eq!(errors.matches("sleep type 1").count(), 1, "{errors}");
+    assert_eq!(guest.event().0, Event::SleepIgnored { sleep_type: 1 });
+    for _ in 0..3 {
+        assert_eq!(guest.event().0, Event::Reset(ResetReason::Guest));
+    }
+    power_off(guest);
 }
 
 #[test]

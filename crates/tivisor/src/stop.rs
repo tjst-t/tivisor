@@ -9,11 +9,11 @@
 //! pending, but that loses nothing: the thread receives the first one after the second
 //! sender has recorded its request, so it finds that request too.
 
-use std::io::{self, Write};
+use std::io;
 use std::mem::{MaybeUninit, offset_of};
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 use std::time::Duration;
 
@@ -92,6 +92,8 @@ struct Shared {
     thread: Mutex<Option<libc::pthread_t>>,
     /// How many signals the host refused to send.
     failed: AtomicU64,
+    /// The last error of these, or 0.
+    error: AtomicI32,
     // The mapping keeps the VM alive in KVM, so its RAM has to stay too.
     _vm: VmKeepAlive,
 }
@@ -115,6 +117,7 @@ impl StopHandle {
             immediate_exit: ImmediateExit::new(vcpu)?,
             thread: Mutex::new(None),
             failed: AtomicU64::new(0),
+            error: AtomicI32::new(0),
             _vm: vm,
         })))
     }
@@ -139,13 +142,19 @@ impl StopHandle {
         };
         if error != 0 {
             self.0.failed.fetch_add(1, Ordering::Relaxed);
-            warn_once(&io::Error::from_raw_os_error(error));
+            self.0.error.store(error, Ordering::Relaxed);
         }
     }
 
     /// How many signals to this vCPU the host refused to send.
     pub fn failed_signals(&self) -> u64 {
         self.0.failed.load(Ordering::Relaxed)
+    }
+
+    /// Why the host refused to send the last of these signals.
+    pub fn signal_error(&self) -> Option<io::Error> {
+        let error = self.0.error.load(Ordering::Relaxed);
+        (error != 0).then(|| io::Error::from_raw_os_error(error))
     }
 
     /// Lets the vCPU run again.
@@ -193,19 +202,6 @@ impl Drop for Running<'_> {
 /// It is not a real-time signal, because the host refuses to send those when all processes
 /// of the user together have too many pending signals (`RLIMIT_SIGPENDING`).
 const SIGNAL: libc::c_int = libc::SIGUSR1;
-
-/// Tells the operator once that a signal was not sent. It is sent again, so one message
-/// for the process is enough.
-fn warn_once(error: &io::Error) {
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    if !WARNED.swap(true, Ordering::Relaxed) {
-        // Unlike `eprintln`, this does not panic when stderr is closed.
-        let _ = writeln!(
-            io::stderr(),
-            "warning: cannot send the signal that stops a vCPU: {error}; trying again"
-        );
-    }
-}
 
 /// Gives the signal a handler and lets the calling thread receive it.
 fn accept_signal() {
