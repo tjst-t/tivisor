@@ -1,13 +1,20 @@
 //! Helpers for several test files.
 
 /// Defines a function that returns assembled code. It begins in 64-bit mode.
+///
+/// The symbols are global, because with optimization the function can be in another object file
+/// than the code.
 macro_rules! machine_code {
     ($name:ident, $($line:literal),+ $(,)?) => {
         std::arch::global_asm!(
             ".pushsection .rodata",
+            concat!(".globl tivisor_test_", stringify!($name), "_start"),
+            concat!(".hidden tivisor_test_", stringify!($name), "_start"),
             concat!("tivisor_test_", stringify!($name), "_start:"),
             $($line,)+
             ".code64",
+            concat!(".globl tivisor_test_", stringify!($name), "_end"),
+            concat!(".hidden tivisor_test_", stringify!($name), "_end"),
             concat!("tivisor_test_", stringify!($name), "_end:"),
             ".popsection",
         );
