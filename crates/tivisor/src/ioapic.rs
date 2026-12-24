@@ -51,6 +51,24 @@ pub(crate) struct Msi {
     pub data: u32,
 }
 
+impl Msi {
+    /// Whether this is an interrupt that a device may send. The guest can program any
+    /// address and data, and KVM checks neither the upper part of the address nor
+    /// whether TiVisor supports the delivery mode.
+    pub fn is_interrupt(self) -> bool {
+        const ADDRESSES: std::ops::RangeInclusive<u64> = 0xfee0_0000..=0xfeef_ffff;
+        let valid_mode = match self.data >> 8 & 0b111 {
+            // Fixed and lowest priority.
+            0 | 1 => self.data as u8 >= MIN_VECTOR,
+            // NMI and INIT.
+            4 | 5 => true,
+            // There is no SMM and no PIC, and the other modes are reserved.
+            _ => false,
+        };
+        valid_mode && ADDRESSES.contains(&self.address)
+    }
+}
+
 /// Delivers messages.
 pub(crate) trait MsiSink {
     /// Makes `msi` the route of `gsi` and then sends it. The route stays, so that the
@@ -139,13 +157,6 @@ impl Pin {
         const MSI_ASSERT: u32 = 1 << 14;
         const MSI_LEVEL: u32 = 1 << 15;
 
-        match self.delivery_mode() {
-            0 | 1 if self.vector() < MIN_VECTOR => return None,
-            // Fixed, lowest priority, NMI and INIT.
-            0 | 1 | 4 | 5 => {}
-            // There is no SMM and no PIC, and the other modes are reserved.
-            _ => return None,
-        }
         let mut address = MSI_BASE | (self.entry >> 56) << 12;
         if self.entry & LOGICAL_DESTINATION != 0 {
             address |= MSI_LOGICAL;
@@ -154,7 +165,7 @@ impl Pin {
         if self.level() {
             data |= MSI_ASSERT | MSI_LEVEL;
         }
-        Some(Msi { address, data })
+        Some(Msi { address, data }).filter(|msi| msi.is_interrupt())
     }
 }
 

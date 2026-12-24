@@ -1,10 +1,14 @@
-//! A PCI device for tests.
+//! PCI devices for tests.
 
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
-use tivisor::bus::ConfigChange;
+use tivisor::bus::{ConfigChange, Device};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
+use tivisor::interrupts::Interrupts;
+use tivisor::msix::{Msix, MsixPlace};
 use tivisor::pci::{PciFunction, PciRoot};
+use tivisor::serial::Serial;
 
 /// Its BARs contain nothing but memory. The first 4 bytes of each are its ID.
 pub struct TestDevice {
@@ -99,5 +103,134 @@ impl PciFunction for TestDevice {
             content[i] = *byte;
         }
         None
+    }
+}
+
+/// Collects what a guest writes.
+#[derive(Clone, Default)]
+struct Output(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Output {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A serial port with MSI-X and no other interrupt. It has the IDs of a card for which
+/// the standard driver of Linux uses MSI-X.
+pub struct MsixSerial {
+    space: Mutex<ConfigSpace>,
+    pub msix: Msix,
+    serial: Serial<Output>,
+    output: Output,
+    /// Line control and interrupt enable.
+    registers: Mutex<[u8; 2]>,
+}
+
+impl MsixSerial {
+    const PLACE: MsixPlace = MsixPlace {
+        bar: 2,
+        table: 0x8000,
+        pending_bits: 0x4000,
+    };
+
+    pub fn new(interrupts: &Interrupts) -> Self {
+        let mut space = ConfigSpace::new(&Identity {
+            vendor: 0x9710,
+            device: 0x9900,
+            class: [0x07, 0x00, 0x02],
+            subsystem_vendor: 0xa000,
+            subsystem: 0x1000,
+            ..Identity::default()
+        });
+        let (kind, size) = (BarKind::Ports, 8);
+        space.add_bar(0, Bar { kind, size });
+        let kind = BarKind::Memory64 { prefetchable: true };
+        let size = 0x1_0000;
+        space.add_bar(Self::PLACE.bar, Bar { kind, size });
+        let output = Output::default();
+        Self {
+            msix: Msix::new(interrupts, &mut space, 4, Self::PLACE),
+            space: Mutex::new(space),
+            serial: Serial::new(output.clone(), None),
+            output,
+            registers: Mutex::default(),
+        }
+    }
+
+    pub fn output(&self) -> Vec<u8> {
+        self.output.0.lock().unwrap().clone()
+    }
+
+    /// The Message Control register.
+    pub fn message_control(&self) -> u16 {
+        u16::from_le_bytes(self.space.lock().unwrap().get(0x42))
+    }
+
+    /// Requests an interrupt each time the transmitter becomes empty, or when the driver
+    /// enables that interrupt.
+    fn after_write(&self, register: u64, value: u8) {
+        const DIVISOR_ACCESS: u8 = 1 << 7;
+        const TRANSMITTER_EMPTY: u8 = 1 << 1;
+        let mut registers = self.registers.lock().unwrap();
+        let [line_control, enabled] = &mut *registers;
+        let event = match register {
+            0 | 1 if *line_control & DIVISOR_ACCESS != 0 => false,
+            0 => *enabled & TRANSMITTER_EMPTY != 0,
+            1 => {
+                let new = value & !*enabled;
+                *enabled = value;
+                new & TRANSMITTER_EMPTY != 0
+            }
+            3 => {
+                *line_control = value;
+                false
+            }
+            _ => false,
+        };
+        drop(registers);
+        if event {
+            self.msix.request(0);
+        }
+    }
+}
+
+impl PciFunction for MsixSerial {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.space.lock().unwrap().read(offset, data);
+    }
+
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        let mut space = self.space.lock().unwrap();
+        let change = space.write(offset, data);
+        self.msix.config_written(&space);
+        change
+    }
+
+    fn decoding(&self) -> Decoding {
+        self.space.lock().unwrap().decoding()
+    }
+
+    fn bar_read(&self, bar: u8, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        if !self.msix.read(bar, offset, data) && bar == 0 {
+            return self.serial.read(offset, data);
+        }
+        None
+    }
+
+    fn bar_write(&self, bar: u8, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        if !self.msix.write(bar, offset, data) && bar == 0 {
+            let _ = self.serial.write(offset, data);
+            self.after_write(offset, data[0]);
+        }
+        None
+    }
+
+    fn bus_master_changed(&self, enabled: bool) {
+        self.msix.set_bus_master(enabled);
     }
 }

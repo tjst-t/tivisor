@@ -10,17 +10,23 @@ const CONVENTIONAL_SIZE: usize = 256;
 const VENDOR_ID: usize = 0x00;
 const DEVICE_ID: usize = 0x02;
 const COMMAND: usize = 0x04;
+const STATUS: usize = 0x06;
 const REVISION: usize = 0x08;
 const CLASS: usize = 0x09;
 const BARS: usize = 0x10;
 const SUBSYSTEM_VENDOR_ID: usize = 0x2c;
 const SUBSYSTEM_ID: usize = 0x2e;
+const CAPABILITIES: usize = 0x34;
 const INTERRUPT_LINE: usize = 0x3c;
+const HEADER_SIZE: usize = 0x40;
 
 // Bits of the command register.
 const PORTS_ENABLE: u16 = 1 << 0;
 const MEMORY_ENABLE: u16 = 1 << 1;
 const BUS_MASTER: u16 = 1 << 2;
+
+/// Bit of the status register: the function has a list of capabilities.
+const HAS_CAPABILITIES: u8 = 1 << 4;
 
 /// Number of registers for BARs. A 64-bit BAR needs two of them.
 const BAR_COUNT: usize = 6;
@@ -112,6 +118,10 @@ pub struct ConfigSpace {
     writable: Box<[u8]>,
     cleared_by_ones: Box<[u8]>,
     bars: [Option<Bar>; BAR_COUNT],
+    /// Register with the pointer that ends the list of capabilities.
+    last_pointer: usize,
+    /// Where the next capability can begin.
+    free: usize,
 }
 
 impl ConfigSpace {
@@ -126,6 +136,8 @@ impl ConfigSpace {
             writable: zeros(),
             cleared_by_ones: zeros(),
             bars: [None; BAR_COUNT],
+            last_pointer: CAPABILITIES,
+            free: HEADER_SIZE,
         };
         let [base, sub, interface] = identity.class;
         space.set(VENDOR_ID, identity.vendor.to_le_bytes());
@@ -169,6 +181,27 @@ impl ConfigSpace {
             self.make_writable(register, (address_bits as u32).to_le_bytes());
         }
         self.bars[index] = Some(bar);
+    }
+
+    /// Adds a capability to the end of the list and returns its offset. `body` is what
+    /// follows the ID and the pointer to the next capability.
+    ///
+    /// The capabilities are next to each other from 0x40 in the order in which they are
+    /// added. That order belongs to the machine definition (S-E2). A function that has
+    /// other registers after the header must not use this.
+    ///
+    /// Panics if the space is full.
+    pub fn add_capability(&mut self, id: u8, body: &[u8]) -> usize {
+        let start = self.free;
+        let end = start + 2 + body.len();
+        assert!(end <= self.values.len(), "no room for capability {id:#x}");
+        self.set(self.last_pointer, [start as u8]);
+        self.set(start, [id, 0]);
+        self.values[start + 2..end].copy_from_slice(body);
+        self.values[STATUS] |= HAS_CAPABILITIES;
+        self.last_pointer = start + 1;
+        self.free = end.next_multiple_of(4);
+        start
     }
 
     /// Where the registers put the function now.
@@ -417,6 +450,31 @@ mod tests {
         assert_eq!(address, Some(0x1_1236_0000));
         assert_eq!(space.write(INTERRUPT_LINE, &[5]), None);
         assert_eq!(space.write(COMMAND, &[0]), changed);
+    }
+
+    #[test]
+    fn capabilities_form_a_list() {
+        let mut space = ConfigSpace::new(&Identity::default());
+        let (status, pointer) = (space.get(STATUS), space.get(CAPABILITIES));
+        assert_eq!((status, pointer), ([0, 0], [0]));
+        // The second begins at the next multiple of 4.
+        assert_eq!(space.add_capability(9, &[0xa, 0xb, 0xc]), 0x40);
+        assert_eq!(space.add_capability(0x11, &[0xd; 10]), 0x48);
+        assert_eq!(space.add_capability(9, &[]), 0x54);
+        let _ = space.write(0, &[0xff; CONVENTIONAL_SIZE]);
+        assert_eq!(space.get(STATUS), [0x10, 0]);
+        assert_eq!(space.get(CAPABILITIES), [0x40]);
+        assert_eq!(space.get(0x40), [9, 0x48, 0xa, 0xb, 0xc, 0, 0, 0]);
+        assert_eq!(space.get(0x48), [0x11, 0x54, 0xd, 0xd]);
+        assert_eq!(space.get(0x54), [9, 0, 0, 0]);
+    }
+
+    #[test]
+    fn capabilities_fill_the_space_and_not_more() {
+        let mut space = ConfigSpace::new(&Identity::default());
+        assert_eq!(space.add_capability(9, &[1; 0xbe]), 0x40);
+        let result = std::panic::catch_unwind(move || space.add_capability(9, &[]));
+        assert!(result.is_err());
     }
 
     #[test]

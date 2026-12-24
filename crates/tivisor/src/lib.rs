@@ -23,6 +23,7 @@ pub mod interrupts;
 mod ioapic;
 pub mod linux;
 mod memory;
+pub mod msix;
 pub mod pci;
 mod pci_layout;
 mod pm_timer;

@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 use tivisor::address_map::{AddressMap, Region, RegionKind};
 use tivisor::bus::{Bus, ConfigChange, Device, DeviceBus};
+use tivisor::config_space::{Bar, BarKind, ConfigSpace, Identity};
 use tivisor::control::Control;
 use tivisor::host::Host;
 use tivisor::interrupts::IrqLine;
+use tivisor::msix::{Msix, MsixPlace};
 use tivisor::range_map::AddressRange;
 use tivisor::serial::{self, Serial};
 use tivisor::topology::Topology;
@@ -120,6 +122,7 @@ impl Registers {
     }
 }
 
+/// A VM with room for the IOAPIC and an [`MsixDevice`].
 fn vm() -> Vm {
     vm_with(1)
 }
@@ -133,6 +136,7 @@ fn vm_with(vcpus: u32) -> Vm {
     let map = AddressMap::new([
         region(0, RAM_SIZE, RegionKind::Ram),
         region(IOAPIC, 0x1000, RegionKind::IoApic),
+        region(MSIX_BAR, MSIX_BAR_SIZE, RegionKind::Tpm),
     ]);
     VmBuilder::new(&host, &map.unwrap(), Topology::one_package(vcpus))
         .unwrap()
@@ -640,6 +644,10 @@ machine_code!(
     "mov dword ptr fs:[ebp + 0x300], 0xc4605",
     "5: lock inc byte ptr [0x2001]",
     "sti",
+    "test edi, edi",
+    "jnz 6f",
+    "mov bx, 0x6000",
+    "jmp bx",
     "6: hlt",
     "jmp 6b",
 );
@@ -669,6 +677,8 @@ machine_code!(
 );
 
 const SMP_CODE: u64 = 0x5000;
+/// What vCPU 0 does after the start. The others only wait.
+const FIRST_VCPU_CODE: u64 = 0x6000;
 const SMP_VCPUS: u32 = 4;
 const LOGICAL: u64 = 1 << 11;
 const LOWEST_PRIORITY: u64 = 1 << 8;
@@ -693,8 +703,21 @@ fn run_smp(
     on_interrupt: impl Fn(u8, u8) + Send + Sync + 'static,
     test: impl FnOnce(),
 ) {
+    run_smp_with(vm, xapic, None, wait(), on_interrupt, test);
+}
+
+/// The same, while vCPU 0 runs `code` and can use one more device.
+fn run_smp_with(
+    vm: &Vm,
+    xapic: bool,
+    device: Option<Arc<MsixDevice>>,
+    code: &[u8],
+    on_interrupt: impl Fn(u8, u8) + Send + Sync + 'static,
+    test: impl FnOnce(),
+) {
     write_handlers(vm, smp_handler());
     vm.write_ram(SMP_CODE, smp_start()).unwrap();
+    vm.write_ram(FIRST_VCPU_CODE, code).unwrap();
     vm.write_ram(COUNTER, &[xapic.into(), 0]).unwrap();
     // The descriptor of the table, and the table: nothing, and flat data.
     let table: [u64; 2] = [0, 0x00cf_9300_0000_ffff];
@@ -716,6 +739,9 @@ fn run_smp(
     editor
         .add_ports(0xf0, 2, Arc::new(SmpPort(on_interrupt)))
         .unwrap();
+    if let Some(device) = device {
+        editor.add_mmio(MSIX_BAR, MSIX_BAR_SIZE, device).unwrap();
+    }
     let control = Control::new(editor).0;
     let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), control).unwrap();
     threads.resume(TIMEOUT).unwrap();
@@ -838,4 +864,248 @@ fn another_vcpu_can_use_the_vector_of_a_level_interrupt() {
         "{} level-triggered interrupts for {COUNT} requests",
         levels.load(Ordering::SeqCst)
     );
+}
+
+const MSIX_BAR: u64 = 0xfed4_0000;
+const MSIX_BAR_SIZE: u64 = 0x1_0000;
+const MSIX_PLACE: MsixPlace = MsixPlace {
+    bar: 0,
+    table: 0x8000,
+    pending_bits: 0x4000,
+};
+
+/// A device with MSI-X whose BAR is always at the same place. The test does what the
+/// guest would do in the configuration space.
+struct MsixDevice {
+    space: Mutex<ConfigSpace>,
+    msix: Msix,
+}
+
+impl MsixDevice {
+    /// Enables MSI-X. All vectors are still masked.
+    fn new(vm: &Vm) -> Arc<Self> {
+        let mut space = ConfigSpace::new(&Identity::default());
+        let (kind, size) = (BarKind::Memory32, MSIX_BAR_SIZE);
+        space.add_bar(MSIX_PLACE.bar, Bar { kind, size });
+        let msix = Msix::new(vm.interrupts(), &mut space, 4, MSIX_PLACE);
+        let space = Mutex::new(space);
+        let device = Arc::new(Self { space, msix });
+        device.msix.set_bus_master(true);
+        device.mask_function(false);
+        device
+    }
+
+    fn mask_function(&self, masked: bool) {
+        let mut space = self.space.lock().unwrap();
+        // The upper byte of Message Control, with the enable bit.
+        let change = space.write(0x43, &[0x80 | u8::from(masked) << 6]);
+        assert_eq!(change, None);
+        self.msix.config_written(&space);
+    }
+
+    fn set_entry(&self, vector: u64, address: u64, data: u32) {
+        let write = |offset, value: u32| {
+            let offset = 0x8000 + vector * 16 + offset;
+            assert!(self.msix.write(0, offset, &value.to_le_bytes()));
+        };
+        write(12, 1);
+        write(0, address as u32);
+        write(4, (address >> 32) as u32);
+        write(8, data);
+        write(12, 0);
+    }
+}
+
+impl Device for MsixDevice {
+    fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        self.msix.read(0, offset, data);
+        None
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        self.msix.write(0, offset, data);
+        None
+    }
+}
+
+// Moves vector 0 of the device all the time, as Linux does: mask, message, unmask. After
+// n changes it goes to the vector 0x40 + n % 100 of the vCPU n % 4. The numbers of
+// changes that have begun and ended are at 0x2004 and 0x2008.
+machine_code!(
+    move_msix,
+    ".code16",
+    "mov esi, 0xfed48000",
+    "xor ebx, ebx",
+    "2: mov dword ptr fs:[esi + 12], 1",
+    "inc dword ptr [0x2004]",
+    "inc ebx",
+    "cmp ebx, 100",
+    "jb 3f",
+    "xor ebx, ebx",
+    "3: mov eax, ebx",
+    "and eax, 3",
+    "shl eax, 12",
+    "or eax, 0xfee00000",
+    "mov fs:[esi], eax",
+    "lea eax, [ebx + 0x40]",
+    "mov fs:[esi + 8], eax",
+    "mov dword ptr fs:[esi + 12], 0",
+    "inc dword ptr [0x2008]",
+    "jmp 2b",
+);
+
+/// Another thread requests interrupts while the guest changes their destination, and
+/// while the function mask and the bus master bit change.
+#[test]
+fn msix_changes_lose_and_repeat_nothing_and_leave_no_old_destination() {
+    const REQUESTS: u32 = 20_000;
+    const CHANGES: u32 = 50_000;
+    const TOGGLES: u32 = 20_000;
+    let vm = &vm_with(SMP_VCPUS);
+    let device = &MsixDevice::new(vm);
+    let (sender, reports) = mpsc::channel();
+    let on_interrupt = move |vector, vcpu| {
+        let _ = sender.send((vector, vcpu));
+    };
+    let read = |address| {
+        let mut data = [0; 4];
+        vm.read_ram(address, &mut data).unwrap();
+        u32::from_le_bytes(data)
+    };
+    // The guest can change the number between the reads of its bytes.
+    let number = |address| {
+        let mut last = read(address);
+        loop {
+            let new = read(address);
+            if new == last {
+                return new;
+            }
+            last = new;
+        }
+    };
+    let (begun, ended) = (|| number(COUNTER + 4), || number(COUNTER + 8));
+    let extra = Some(Arc::clone(device));
+    run_smp_with(vm, false, extra, move_msix(), on_interrupt, move || {
+        wait_until("the guest sets a destination", || ended() > 0);
+        let toggles = &AtomicU32::new(0);
+        let finished = &std::sync::atomic::AtomicBool::new(false);
+        let mut requests = 0;
+        let mut vcpus = [0; SMP_VCPUS as usize];
+        let mut vague = 0;
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                while !finished.load(Ordering::SeqCst) {
+                    let n = toggles.fetch_add(1, Ordering::SeqCst);
+                    if n.is_multiple_of(2) {
+                        device.mask_function(true);
+                        device.mask_function(false);
+                    } else {
+                        device.msix.set_bus_master(false);
+                        device.msix.set_bus_master(true);
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                while requests < REQUESTS
+                    || ended() < CHANGES
+                    || toggles.load(Ordering::SeqCst) < TOGGLES
+                {
+                    let first = ended();
+                    assert!(device.msix.request(0));
+                    let report = reports.recv_timeout(TIMEOUT);
+                    let (vector, vcpu) = report.expect("no interrupt is lost");
+                    let last = begun();
+                    requests += 1;
+                    vcpus[usize::from(vcpu)] += 1;
+                    let state = u32::from(vector - VECTOR);
+                    assert_eq!(u32::from(vcpu), state % 4, "address and data agree");
+                    // The message was valid at some time after the request.
+                    let after = (state + 100 - first % 100) % 100;
+                    assert!(after <= last - first, "{vector:#x} {first} {last}");
+                    vague += u32::from(last - first >= 50);
+                }
+            }));
+            finished.store(true, Ordering::SeqCst);
+            if let Err(panic) = result {
+                resume_unwind(panic);
+            }
+        });
+        assert!(reports.recv_timeout(WATCH).is_err(), "too many interrupts");
+        println!(
+            "{requests} requests to {vcpus:?}, {} moves, {} toggles, {vague} vague",
+            ended(),
+            toggles.load(Ordering::SeqCst)
+        );
+        assert!(vcpus.iter().all(|&count| count > 100), "{vcpus:?}");
+        assert!(vague < requests / 10, "{vague}");
+    });
+}
+
+/// KVM would accept some of these messages.
+#[test]
+fn invalid_msix_messages_do_no_harm() {
+    const NMI_AND_INIT: u32 = 4;
+    let vm = &vm_with(SMP_VCPUS);
+    let device = MsixDevice::new(vm);
+    let (sender, reports) = mpsc::channel();
+    let on_interrupt = move |vector, vcpu| {
+        let _ = sender.send((vector, vcpu));
+    };
+    run_smp(vm, false, on_interrupt, move || {
+        let send = |address, data| {
+            device.set_entry(3, address, data);
+            assert!(device.msix.request(3));
+        };
+        let all_work = || {
+            for vcpu in 0..SMP_VCPUS as u8 {
+                send(0xfee0_0000 | u64::from(vcpu) << 12, 0x77);
+                assert_eq!(reports.recv_timeout(TIMEOUT), Ok((0x77, vcpu)));
+            }
+        };
+        all_work();
+        assert_eq!(device.msix.lost_messages(), 0);
+        let vector = u32::from(VECTOR);
+        for (address, data) in [
+            // Not the address of a message.
+            (0, vector),
+            (0x2000, vector),
+            (0xfed0_0000, vector),
+            (0xfef0_0000, vector),
+            (0x1_fee0_0000, vector),
+            (0xfee0_0000_fee0_0000, vector),
+            (u64::MAX, u32::MAX),
+            // Not a vector for devices.
+            (0xfee0_0000, 0),
+            (0xfee0_0000, 15),
+            // Not a delivery mode that exists here.
+            (0xfee0_0000, 0x200 | vector),
+            (0xfee0_0000, 0x300 | vector),
+            (0xfee0_0000, 0x600 | vector),
+            (0xfee0_0000, 0x700 | vector),
+            // Not a vCPU.
+            (0xfeec_8000, vector),
+        ] {
+            let before = device.msix.lost_messages();
+            send(address, data);
+            let lost = device.msix.lost_messages() - before;
+            assert_eq!(lost, 1, "{address:#x} {data:#x}");
+            let report = reports.recv_timeout(Duration::from_millis(10));
+            assert!(report.is_err(), "{address:#x} {data:#x}: {report:?}");
+        }
+        all_work();
+
+        let mut state = 1;
+        for _ in 0..50_000 {
+            let r = random(&mut state);
+            let data = random(&mut state) as u32;
+            // Real interrupts would end or disturb this guest.
+            if data >> 8 & 0b110 != NMI_AND_INIT {
+                let address = 0xfee0_0000 | r & 0xf_ffff;
+                send(if r >> 32 & 7 == 0 { r } else { address }, data);
+            }
+        }
+        // Wait for what is still on its way.
+        while reports.recv_timeout(WATCH).is_ok() {}
+        all_work();
+    });
 }

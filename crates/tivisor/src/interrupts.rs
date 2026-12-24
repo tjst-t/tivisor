@@ -1,4 +1,4 @@
-//! Interrupts of devices (S-I1 to S-I4, D-1, D-2).
+//! Interrupts of devices (S-I1 to S-I4, D-1, D-2). [`crate::msix`] contains MSI-X.
 //!
 //! Devices use an [`IrqLine`] and do not see which parts of the interrupt controllers
 //! are in KVM: the LAPICs are, the IOAPIC is not. KVM reports the EOI of a
@@ -57,6 +57,18 @@ impl KvmMessages {
     }
 }
 
+/// Sends a message now. Returns whether at least one vCPU accepted it.
+fn send(vm: &VmKeepAlive, msi: Msi) -> bool {
+    let sent = vm.fd().signal_msi(kvm_msi {
+        address_lo: msi.address as u32,
+        address_hi: (msi.address >> 32) as u32,
+        data: msi.data,
+        ..Default::default()
+    });
+    // The number of vCPUs. KVM returns an error if the destination does not exist.
+    matches!(sent, Ok(1..))
+}
+
 fn route(gsi: u32, msi: Msi) -> kvm_irq_routing_entry {
     kvm_irq_routing_entry {
         gsi,
@@ -77,17 +89,7 @@ impl MsiSink for KvmMessages {
     fn send(&mut self, gsi: u32, msi: Msi) -> bool {
         // A failure here is handled like a missing receiver: a level-triggered
         // interrupt is tried again.
-        if self.set_route(gsi, msi).is_err() {
-            return false;
-        }
-        let sent = self.vm.fd().signal_msi(kvm_msi {
-            address_lo: msi.address as u32,
-            address_hi: (msi.address >> 32) as u32,
-            data: msi.data,
-            ..Default::default()
-        });
-        // The number of vCPUs. KVM returns an error if the destination does not exist.
-        matches!(sent, Ok(1..))
+        self.set_route(gsi, msi).is_ok() && send(&self.vm, msi)
     }
 }
 
@@ -99,6 +101,8 @@ struct State {
 }
 
 struct Shared {
+    /// For messages that do not concern the IOAPIC, which need no lock.
+    vm: VmKeepAlive,
     state: Mutex<State>,
     /// Signalled when the timer thread has to look at the state again.
     changed: Condvar,
@@ -185,6 +189,7 @@ impl Interrupts {
     /// [`RESERVED_GSIS`].
     pub(crate) fn new(vm: VmKeepAlive) -> io::Result<Self> {
         let shared = Arc::new(Shared {
+            vm: vm.clone(),
             state: Mutex::new(State {
                 ioapic: Ioapic::new(),
                 messages: KvmMessages {
@@ -221,6 +226,12 @@ impl Interrupts {
             pin,
             active: false,
         })
+    }
+
+    /// Sends a message of a device. It is lost if it is not a valid interrupt or if no
+    /// vCPU accepts it, as in a real machine. Returns whether a vCPU accepted it.
+    pub(crate) fn send_message(&self, msi: Msi) -> bool {
+        msi.is_interrupt() && send(&self.0.shared.vm, msi)
     }
 
     /// Handles the EOI that KVM reported for a level-triggered interrupt.

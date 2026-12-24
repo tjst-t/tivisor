@@ -27,7 +27,7 @@ use tivisor::vm::{Vm, VmBuilder};
 mod common;
 #[path = "common/pci.rs"]
 mod test_device;
-use test_device::TestDevice;
+use test_device::{MsixSerial, TestDevice};
 
 const MIB: u64 = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -483,6 +483,110 @@ machine_code!(
     "16: .quad 0, 10000000",
 );
 
+// Sends 400 lines through the serial port with MSI-X and waits each time until the driver
+// has sent everything. Before each line it moves the interrupt to the next of 4 CPUs.
+machine_code!(
+    msix_init,
+    "lea rdi, [rip + 12f]",
+    "lea rsi, [rip + 13f]",
+    "call 3f",
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 14f]",
+    "xor esi, esi",
+    "call 4f",
+    "lea rdi, [rip + 14f]",
+    "lea rsi, [rip + 15f]",
+    "call 3f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 16f]",
+    "mov esi, 0x101", // O_WRONLY | O_NOCTTY
+    "call 4f",
+    "mov r12d, eax",
+    "mov eax, 2",
+    "lea rdi, [rip + 17f]",
+    "mov esi, 1",
+    "call 4f",
+    "mov r13d, eax",
+    "mov ebx, 400",
+    "5: mov eax, 1", // write
+    "mov edi, r13d",
+    "mov esi, ebx",
+    "and esi, 3",
+    "lea rdx, [rip + 18f]",
+    "add rsi, rdx",
+    "mov edx, 1",
+    "call 4f",
+    "mov eax, 1",
+    "mov edi, r12d",
+    "lea rsi, [rip + 19f]",
+    "mov edx, 12",
+    "call 4f",
+    "mov eax, 16", // ioctl
+    "mov edi, r12d",
+    "mov esi, 0x5409", // TCSBRK, with an argument that means tcdrain
+    "mov edx, 1",
+    "call 4f",
+    "dec ebx",
+    "jnz 5b",
+    // Print /proc/interrupts.
+    "mov eax, 2",
+    "lea rdi, [rip + 20f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov ebx, eax",
+    "sub rsp, 4096",
+    "6: xor eax, eax", // read
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 4096",
+    "call 4f",
+    "mov edx, eax",
+    "mov rsi, rsp",
+    "test eax, eax",
+    "jz 7f",
+    "call 2f",
+    "jmp 6b",
+    // Closing the port frees the interrupt.
+    "7: mov eax, 3",
+    "mov edi, r12d",
+    "call 4f",
+    "lea rsi, [rip + 21f]",
+    "mov edx, 21",
+    "call 2f",
+    "8: mov eax, 34", // pause
+    "syscall",
+    "jmp 8b",
+    // Writes `edx` bytes at `rsi` to the console.
+    "2: mov eax, 1",
+    "xor edi, edi",
+    "jmp 4f",
+    // Mounts the file system `rsi` at `rdi`.
+    "3: mov eax, 165",
+    "mov rdx, rsi",
+    "xchg rsi, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "mov eax, 60", // exit
+    "syscall",
+    "12: .asciz \"/dev\"",
+    "13: .asciz \"devtmpfs\"",
+    "14: .asciz \"/proc\"",
+    "15: .asciz \"proc\"",
+    "16: .asciz \"/dev/ttyS4\"",
+    "17: .asciz \"/proc/irq/24/smp_affinity\"",
+    "18: .ascii \"1248\"",
+    "19: .ascii \"MSI-X works\\n\"",
+    "20: .asciz \"/proc/interrupts\"",
+    "21: .ascii \"TiVisor: MSI-X works.\\n\"",
+);
+
 /// A static ELF executable that consists of `code`.
 fn elf(code: &[u8]) -> Vec<u8> {
     const BASE: u64 = 0x40_0000;
@@ -554,6 +658,9 @@ struct PciAccess {
     device: OnceLock<Arc<TestDevice>>,
     /// An additional device at `CLOCK_PORT`.
     clock: Option<Arc<ClockCheck>>,
+    /// Whether slot 7 has a serial port with MSI-X, and that port once the guest runs.
+    with_serial: bool,
+    serial: OnceLock<Arc<MsixSerial>>,
 }
 
 const CLOCK_PORT: u16 = 0xf4;
@@ -722,7 +829,15 @@ impl Bus for PciWatch {
 
 /// Adds two devices that no driver uses, and does what firmware would do.
 fn attach_pci(map: &AddressMap, editor: &mut BusEditor) -> [Arc<TestDevice>; 2] {
-    let mut root = PciRoot::new();
+    attach_pci_to(PciRoot::new(), map, editor)
+}
+
+/// The same, with a root that can already have other devices.
+fn attach_pci_to(
+    mut root: PciRoot,
+    map: &AddressMap,
+    editor: &mut BusEditor,
+) -> [Arc<TestDevice>; 2] {
     let devices = TestDevice::add_two(&mut root);
     root.configure(map).unwrap();
     root.attach(editor).unwrap();
@@ -805,7 +920,13 @@ fn run(
     vm.interrupts().attach(&mut editor).unwrap();
     let power = PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
     Rtc::attach(&mut editor, 0).unwrap();
-    let [device, _] = attach_pci(&map, &mut editor);
+    let mut root = PciRoot::new();
+    if pci.with_serial {
+        let serial = Arc::new(MsixSerial::new(vm.interrupts()));
+        root.add(7, Arc::<MsixSerial>::clone(&serial)).unwrap();
+        assert!(pci.serial.set(serial).is_ok());
+    }
+    let [device, _] = attach_pci_to(root, &map, &mut editor);
     assert!(pci.device.set(device).is_ok());
     if let Some(clock) = &pci.clock {
         // The guest writes 4 bytes at the port.
@@ -1011,6 +1132,51 @@ fn linux_uses_every_kind_of_bar() {
     // Linux looks for the sizes while the BARs are off, so only enabling the device is a
     // change.
     assert_eq!(pci.updates.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn linux_uses_msix() {
+    let initramfs = cpio("init", &elf(msix_init()));
+    let pci = Arc::new(PciAccess {
+        with_serial: true,
+        ..PciAccess::default()
+    });
+    let machine = Machine { vcpus: 4, ..SMALL };
+    let end = "TiVisor: MSI-X works.";
+    let text = boot_until(machine, &initramfs, COMMAND_LINE, &pci, end);
+    let has = |line: &str| assert!(text.contains(line), "no {line:?} in:\n{text}");
+    has("0000:00:07.0: ttyS4 at I/O 0x1020 (irq = 24,");
+    has_no_problems(&text);
+    let counts = text
+        .lines()
+        .find(|l| l.ends_with("ttyS4") && l.contains("24:"));
+    let counts = counts.expect("ttyS4 has an interrupt").split_whitespace();
+    let counts: Vec<_> = counts.collect();
+    let [
+        "24:",
+        ref counts @ ..,
+        "PCI-MSIX-0000:00:07.0",
+        "0-edge",
+        "ttyS4",
+    ] = counts[..]
+    else {
+        panic!("{counts:?}");
+    };
+    // The program waited for the end of each of 400 lines, which needs the interrupts.
+    // Their number can be smaller: Linux does not count one that arrives while it still
+    // handles the last one.
+    let counts: Vec<u32> = counts.iter().map(|c| c.parse().unwrap()).collect();
+    assert_eq!(counts.len(), 4);
+    assert!(counts.iter().all(|&count| count > 0), "{counts:?}");
+
+    let device = pci.serial.get().unwrap();
+    assert!(device.output().ends_with(&b"MSI-X works\r\n".repeat(400)));
+    assert_eq!(device.msix.lost_messages(), 0);
+    // Linux has enabled MSI-X with four vectors, and masked its vector at the end.
+    assert_eq!(device.message_control(), 0x8003);
+    let vectors = device.msix.vectors();
+    assert!(vectors.iter().all(|v| v.masked && !v.pending));
+    println!("{counts:?}");
 }
 
 #[test]
