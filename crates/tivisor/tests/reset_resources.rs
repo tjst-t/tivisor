@@ -1,0 +1,244 @@
+//! Resets do not use more and more resources of the host (S-L3).
+//!
+//! These tests look at the whole process, so this file must not have two tests that run
+//! at the same time.
+
+use std::fmt;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use tivisor::control::Event;
+use tivisor::host::Host;
+use tivisor::machine::{Config, End, Machine};
+use tivisor::topology::Topology;
+
+#[macro_use]
+mod common;
+#[path = "common/boot.rs"]
+mod boot;
+#[path = "common/remote.rs"]
+mod remote;
+use boot::{kernel, reboot_initramfs};
+use remote::{Output, Remote, TIMEOUT, nothing};
+
+/// What the process uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Usage {
+    descriptors: usize,
+    threads: usize,
+    mappings: usize,
+    /// Private memory in KiB.
+    private: usize,
+    /// Shared memory in KiB, which is the RAM of guests.
+    shared: usize,
+}
+
+impl Usage {
+    fn now() -> Self {
+        let entries = |path| std::fs::read_dir(path).unwrap().count();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let kib = |name| {
+            let line = status.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+            line.trim().trim_end_matches(" kB").parse().unwrap()
+        };
+        Self {
+            descriptors: entries("/proc/self/fd"),
+            threads: entries("/proc/self/task"),
+            mappings: std::fs::read_to_string("/proc/self/maps")
+                .unwrap()
+                .lines()
+                .count(),
+            private: kib("RssAnon:"),
+            shared: kib("RssShmem:"),
+        }
+    }
+
+    /// A thread that has ended can still be listed for a moment.
+    fn with_threads(threads: usize) -> Self {
+        let start = Instant::now();
+        loop {
+            let now = Self::now();
+            if now.threads == threads || start.elapsed() > TIMEOUT {
+                return now;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Fails if there is more than before. `memory` is how much may be added, in KiB.
+    fn check(self, before: Self, memory: usize) {
+        println!("before: {before}\nafter:  {self}");
+        assert_eq!(self.descriptors, before.descriptors);
+        assert_eq!(self.threads, before.threads);
+        // The allocator can add a few, one for each arena.
+        assert!(self.mappings <= before.mappings + 20);
+        assert!(self.private <= before.private + memory);
+        assert!(self.shared <= before.shared + memory);
+    }
+}
+
+impl fmt::Display for Usage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} descriptors, {} threads, {} mappings, {} KiB private, {} KiB shared",
+            self.descriptors, self.threads, self.mappings, self.private, self.shared
+        )
+    }
+}
+
+fn load() -> String {
+    std::fs::read_to_string("/proc/loadavg").unwrap()
+}
+
+/// Resets in all ways, with a RAM that is partly in use.
+#[test]
+fn resets_do_not_use_more_and_more_resources() {
+    const RESETS: usize = 200;
+    let extra = Box::new(|vm: &tivisor::vm::Vm, _: &mut _, _: &mut _| {
+        vm.write_ram(0x100_0000 + 0x10_0000, &vec![1; 1 << 20])?;
+        Ok(())
+    });
+    let mut guest = Remote::start(Remote::create(4, 0, extra));
+    guest.wait_for_start();
+    let mut reset = |n: usize| {
+        match n % 40 {
+            // Not more, because the guest would have to wait.
+            0 => guest.last_out8(0xcf9, 0x06),
+            20 => guest.triple_fault(),
+            _ => assert!(guest.handle.reset()),
+        }
+        guest.wait_for_start();
+    };
+    // The allocator and the stacks need some time to reach their size.
+    (1..20).for_each(&mut reset);
+    let before = Usage::now();
+    (20..20 + RESETS).for_each(&mut reset);
+    let after = Usage::with_threads(before.threads);
+    // 1 MiB that is left over each time would be 200 MiB.
+    after.check(before, 8 << 10);
+    guest.handle.end();
+    assert_eq!(guest.join().1.unwrap(), End::Requested);
+}
+
+/// Linux with 4 vCPUs restarts itself. This takes several minutes. Run it with
+/// `cargo test --release --test reset_resources -- --ignored --nocapture linux`.
+#[test]
+#[ignore = "takes several minutes"]
+fn linux_restarts_for_a_long_time() {
+    let resets = std::env::var("TIVISOR_RESETS").map_or(300, |n| n.parse().unwrap());
+    let (sender, events) = mpsc::channel();
+    let output = Output::default();
+    let config = Config {
+        topology: Topology::one_package(4),
+        ram: 256 << 20,
+        kernel: kernel(),
+        initramfs: reboot_initramfs(),
+        command_line: b"console=ttyS0 panic=-1".to_vec(),
+        serial: Box::new(output.clone()),
+        clock_offset: 0,
+        add_devices: nothing(),
+        on_event: Box::new(move |event| sender.send(event).unwrap()),
+    };
+    let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    let handle = machine.handle();
+    let thread = std::thread::spawn(move || machine.run());
+    let start = Instant::now();
+    let mut before = None;
+    for n in 1..=resets {
+        let event = events.recv_timeout(TIMEOUT);
+        let mut text = output.0.lock().unwrap();
+        let last = String::from_utf8_lossy(&text).into_owned();
+        assert!(
+            matches!(event, Ok(Event::Reset(_))),
+            "{n}: {event:?}\n{last}"
+        );
+        assert!(
+            boot::program_output(&last).contains(&format!("....{}", boot::READY)),
+            "{n}:\n{last}"
+        );
+        // Only so that the output does not count as memory.
+        text.clear();
+        drop(text);
+        // At this moment there is no VM, or the next one is being built.
+        if n % 50 == 10 || n == resets {
+            // Wait for the same state each time: the kernel has begun to print.
+            let wait = Instant::now();
+            while output.0.lock().unwrap().is_empty() {
+                assert!(wait.elapsed() < TIMEOUT);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let usage = Usage::now();
+            println!("{n} resets in {:?}: {usage}", start.elapsed());
+            before.get_or_insert(usage);
+        }
+    }
+    let after = Usage::now();
+    // How much of its RAM the guest has used depends on the moment.
+    after.check(before.unwrap(), 256 << 10);
+    println!("load: {}", load());
+    handle.end();
+    assert_eq!(thread.join().unwrap().unwrap(), End::Requested);
+}
+
+/// Measures the time from the request in the guest to the first instruction after it. Run
+/// it with `cargo test --release --test reset_resources -- --ignored --nocapture measure`.
+#[test]
+#[ignore = "measures and checks nothing"]
+fn measure_the_time_of_a_reset() {
+    println!("load: {}", load());
+    let size = kernel().len();
+    for (vcpus, ram, used) in [
+        (1, 256 << 20, 0),
+        (4, 256 << 20, 0),
+        (16, 256 << 20, 0),
+        (64, 256 << 20, 0),
+        (4, 4 << 30, 0),
+        (4, 4 << 30, 1 << 30),
+    ] {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let filling = Arc::new(Mutex::new(Duration::ZERO));
+            let filled = Arc::clone(&filling);
+            let extra: remote::Extra = Box::new(move |vm, _, _| {
+                // Memory that the old guest has used has to be freed.
+                let start = Instant::now();
+                let part = vec![1; 16 << 20];
+                for i in 0..used >> 24 {
+                    vm.write_ram((64 << 20) + (i << 24), &part)?;
+                }
+                *filled.lock().unwrap() = start.elapsed();
+                Ok(())
+            });
+            let mut guest = Remote::start(Remote::create_with(vcpus, extra, |config| {
+                config.ram = ram;
+                // As large as Linux.
+                let start = config.kernel.len();
+                config.kernel.resize(size, 1);
+                let paragraphs = ((size - 3 * 512) / 16) as u32;
+                assert!(start < size);
+                config.kernel[0x1f4..0x1f8].copy_from_slice(&paragraphs.to_le_bytes());
+            }));
+            guest.wait_for_start();
+            // Later ones would have to wait.
+            for _ in 0..9 {
+                let request = Instant::now();
+                guest.last_out8(0xcf9, 0x06);
+                let time = guest.wait_for_start() - request;
+                times.push(time - *filling.lock().unwrap());
+            }
+            guest.handle.end();
+            guest.join().1.unwrap();
+        }
+        times.sort_unstable();
+        println!(
+            "{vcpus} vCPUs, {} MiB RAM, {} MiB used: median {:?}, 90 % {:?}, longest {:?}",
+            ram >> 20,
+            used >> 20,
+            times[times.len() / 2],
+            times[times.len() * 9 / 10],
+            times.last().unwrap()
+        );
+    }
+    println!("load: {}", load());
+}

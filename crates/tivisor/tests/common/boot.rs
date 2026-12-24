@@ -1,0 +1,151 @@
+//! The test kernel and programs for it.
+
+#![allow(dead_code, reason = "no test file uses everything")]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// The fetched kernel, or the one that `TIVISOR_TEST_KERNEL` names. Other versions can
+/// boot and still fail a test, because they word some messages differently.
+pub fn kernel() -> Vec<u8> {
+    let fetched = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/test-kernel/vmlinuz");
+    let path = std::env::var_os("TIVISOR_TEST_KERNEL").map_or(fetched, PathBuf::from);
+    std::fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read the test kernel {}: {e}\nRun scripts/fetch-test-kernel.sh first.",
+            path.display()
+        )
+    })
+}
+
+/// A static ELF executable that consists of `code`.
+pub fn elf(code: &[u8]) -> Vec<u8> {
+    const BASE: u64 = 0x40_0000;
+    const HEADERS: u64 = 64 + 56;
+    let mut file = Vec::new();
+    let mut put = |bytes: &[u8]| file.extend_from_slice(bytes);
+    // ELF header: 64-bit, little endian, version 1, EXEC, x86-64.
+    put(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+    put(&2u16.to_le_bytes());
+    put(&62u16.to_le_bytes());
+    put(&1u32.to_le_bytes());
+    put(&(BASE + HEADERS).to_le_bytes()); // entry
+    put(&64u64.to_le_bytes()); // offset of the program header
+    put(&0u64.to_le_bytes()); // no section headers
+    put(&0u32.to_le_bytes());
+    for size in [64u16, 56, 1, 0, 0, 0] {
+        put(&size.to_le_bytes());
+    }
+    // Program header: LOAD the whole file, readable and executable.
+    put(&1u32.to_le_bytes());
+    put(&5u32.to_le_bytes());
+    let size = HEADERS + code.len() as u64;
+    for value in [0, BASE, BASE, size, size, 0x1000] {
+        put(&value.to_le_bytes());
+    }
+    put(code);
+    file
+}
+
+/// A cpio archive in the `newc` format with one executable file.
+pub fn cpio(name: &str, content: &[u8]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    for (name, mode, content) in [(name, 0o100_755, content), ("TRAILER!!!", 0, &[])] {
+        archive.extend(b"070701");
+        let name_size = name.len() + 1;
+        for value in [1, mode, 0, 0, 1, 0, content.len(), 0, 0, 0, 0, name_size, 0] {
+            write!(archive, "{value:08X}").unwrap();
+        }
+        archive.extend(name.as_bytes());
+        archive.push(0);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+        archive.extend(content);
+        archive.resize(archive.len().next_multiple_of(4), 0);
+    }
+    archive
+}
+
+// Checks that all CPUs work, by running on each of them, and restarts the machine.
+machine_code!(
+    reboot_init,
+    "sub rsp, 128",
+    "xor ebx, ebx",
+    "1: mov rdi, rsp",
+    "mov ecx, 128",
+    "xor eax, eax",
+    "rep stosb",
+    "bts dword ptr [rsp], ebx",
+    "mov eax, 203", // sched_setaffinity
+    "xor edi, edi",
+    "mov esi, 128",
+    "mov rdx, rsp",
+    "syscall",
+    "test eax, eax",
+    "js 2f", // no such CPU
+    "lea rsi, [rip + 5f]",
+    "mov edx, 1",
+    "call 3f",
+    "inc ebx",
+    "jmp 1b",
+    "2: lea rsi, [rip + 6f]",
+    "mov edx, 17",
+    "call 3f",
+    "mov eax, 16", // ioctl
+    "mov edi, 1",
+    "mov esi, 0x5409", // TCSBRK, with an argument that means tcdrain
+    "mov edx, 1",
+    "syscall",
+    "mov eax, 169", // reboot
+    "mov edi, 0xfee1dead",
+    "mov esi, 672274793",
+    "mov edx, 0x1234567", // LINUX_REBOOT_CMD_RESTART
+    "syscall",
+    "ud2",
+    // Writes `edx` bytes at `rsi` to the console.
+    "3: mov eax, 1",
+    "mov edi, 1",
+    "syscall",
+    "ret",
+    "5: .ascii \".\"",
+    "6: .ascii \"\\nTiVisor: ready.\\n\"",
+);
+
+/// An initramfs whose program prints a dot for each CPU and [`READY`], and restarts.
+pub fn reboot_initramfs() -> Vec<u8> {
+    cpio("init", &elf(reboot_init()))
+}
+
+pub const READY: &str = "\r\nTiVisor: ready.\r\n";
+
+/// What programs printed, without the messages of the kernel.
+///
+/// The kernel can print a message at any time, also in the middle of what a program
+/// prints. It never interrupts a message, and each line of one begins with the time.
+pub fn program_output(text: &str) -> String {
+    /// Whether the text begins with a time such as `[    1.234567] `.
+    fn begins_with_time(text: &str) -> bool {
+        let time = text.strip_prefix('[').and_then(|t| t.split_once("] "));
+        let Some((seconds, fraction)) = time.and_then(|(time, _)| time.split_once('.')) else {
+            return false;
+        };
+        let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        seconds.len() >= 5
+            && is_number(seconds.trim_start_matches(' '))
+            && fraction.len() == 6
+            && is_number(fraction)
+    }
+
+    let mut output = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('[') {
+        let (before, message) = rest.split_at(start);
+        output += before;
+        rest = if begins_with_time(message) {
+            message.split_once('\n').map_or("", |(_, rest)| rest)
+        } else {
+            output.push('[');
+            &message[1..]
+        };
+    }
+    output + rest
+}

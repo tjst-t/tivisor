@@ -297,7 +297,6 @@ impl VcpuThreads {
             phase_changed: Condvar::new(),
             stops: vcpus.iter().map(Vcpu::stop_handle).collect(),
         });
-        // Dropping this value after an error ends the threads that exist already.
         let mut threads = Self {
             shared,
             threads: Vec::with_capacity(vcpus.len()),
@@ -311,11 +310,30 @@ impl VcpuThreads {
                 .spawn(move || {
                     let end = ReportEnd { shared, index };
                     run_vcpu(vcpu, index, &end.shared, &*bus, &control)
-                })
-                .map_err(VmError::StartThread)?;
-            threads.threads.push(thread);
+                });
+            match thread {
+                Ok(thread) => threads.threads.push(thread),
+                Err(e) => {
+                    threads.abandon();
+                    return Err(VmError::StartThread(e));
+                }
+            }
         }
         Ok(threads)
+    }
+
+    /// Ends the threads that exist, although not all could be created.
+    fn abandon(mut self) {
+        self.shared.set_goal(Goal::End);
+        for thread in std::mem::take(&mut self.threads) {
+            // They are paused, so none of them can fail or take long.
+            let _ = thread.join();
+        }
+    }
+
+    /// Lets another thread end all vCPUs. It keeps the VM alive.
+    pub(crate) fn end_request(&self) -> EndRequest {
+        EndRequest(Arc::clone(&self.shared))
     }
 
     /// Lets all vCPUs run. Returns when all of them have left the pause.
@@ -358,6 +376,16 @@ impl VcpuThreads {
             }
         }
         Ok(ended)
+    }
+}
+
+/// Asks all vCPUs of a [`VcpuThreads`] to end.
+pub(crate) struct EndRequest(Arc<Shared>);
+
+impl EndRequest {
+    /// Does not wait. The owner still has to call [`VcpuThreads::end`].
+    pub(crate) fn send(&self) {
+        self.0.set_goal(Goal::End);
     }
 }
 

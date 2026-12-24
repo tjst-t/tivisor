@@ -23,6 +23,7 @@ mod host_work;
 pub mod interrupts;
 mod ioapic;
 pub mod linux;
+pub mod machine;
 mod memory;
 pub mod msix;
 pub mod pci;

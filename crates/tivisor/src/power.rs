@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
@@ -20,6 +21,9 @@ pub(crate) const PM1_CONTROL: u16 = PM1_EVENT + PM1_EVENT_LEN as u16;
 pub(crate) const PM1_CONTROL_LEN: u8 = 2;
 /// Port of the timer. Firmware does not look for it elsewhere (S-F2).
 pub(crate) const PM_TIMER: u16 = 0x608;
+/// Command port of the keyboard controller. There is none, but its command to reset the
+/// machine works (S-F2).
+const KEYBOARD_COMMAND: u16 = 0x64;
 /// Interrupt input of the SCI, which is level-triggered.
 pub(crate) const SCI_INPUT: u8 = 9;
 /// Sleep type that turns the power off. The ACPI tables tell it to the guest.
@@ -102,11 +106,15 @@ fn bytes(words: [u16; 3]) -> [u8; LEN] {
     bytes
 }
 
+/// Whether an unsupported sleep type was logged. The guest must not fill the log (S-G3),
+/// also not with resets, so all VMs of one process share this.
+pub(crate) type SleepWarning = Arc<AtomicBool>;
+
 struct State {
     registers: Registers,
     sci: IrqLine,
-    /// An unsupported sleep type was logged. The guest must not fill the log (S-G3).
-    logged: bool,
+    /// See [`SleepWarning`].
+    warned: SleepWarning,
 }
 
 /// The power management of a VM.
@@ -122,20 +130,30 @@ impl fmt::Debug for PowerManagement {
 }
 
 impl PowerManagement {
-    /// Creates the registers and the timer, and makes them available to the guest. Every VM
-    /// needs this once, because the ACPI tables describe them.
+    /// Creates the registers, the timer and the port 0x64, and makes them available to the
+    /// guest. Every VM needs this once, because the ACPI tables describe them.
     pub fn attach(interrupts: &Interrupts, editor: &mut BusEditor) -> Result<Arc<Self>, BusError> {
+        Self::attach_with(interrupts, editor, SleepWarning::default())
+    }
+
+    /// As `attach`, but does not repeat a warning that an earlier VM has caused.
+    pub(crate) fn attach_with(
+        interrupts: &Interrupts,
+        editor: &mut BusEditor,
+        warned: SleepWarning,
+    ) -> Result<Arc<Self>, BusError> {
         let sci = interrupts
             .line(SCI_INPUT)
             .expect("the IOAPIC has an input for the SCI");
         let device = Arc::new(Self(Mutex::new(State {
             registers: Registers::default(),
             sci,
-            logged: false,
+            warned,
         })));
         editor.add_ports(PM1_EVENT, LEN as u32, Arc::<Self>::clone(&device))?;
         // A device of its own, so that reading it never waits for the lock above (S-A2).
         editor.add_ports(PM_TIMER, pm_timer::LEN.into(), Arc::new(PmTimer::new()))?;
+        editor.add_ports(KEYBOARD_COMMAND, 1, Arc::new(KeyboardReset))?;
         Ok(device)
     }
 
@@ -174,9 +192,9 @@ impl Device for PowerManagement {
         match request? {
             Request::PowerOff => Some(ConfigChange::PowerOff),
             Request::Unsupported(sleep_type) => {
-                let logged = std::mem::replace(&mut state.logged, true);
+                let warned = state.warned.swap(true, Ordering::Relaxed);
                 drop(state);
-                if !logged {
+                if !warned {
                     // Unlike `eprintln`, this does not panic when stderr is closed.
                     let _ = writeln!(
                         io::stderr(),
@@ -186,6 +204,22 @@ impl Device for PowerManagement {
                 None
             }
         }
+    }
+}
+
+/// The port of a keyboard controller that does not exist. It reads as all ones, as
+/// without a device.
+struct KeyboardReset;
+
+impl Device for KeyboardReset {
+    fn read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+
+    fn write(&self, _: u64, data: &[u8]) -> Option<ConfigChange> {
+        /// Pulses the output that is connected to the reset input of the CPU.
+        const PULSE_RESET: u8 = 0xfe;
+        (data == [PULSE_RESET]).then_some(ConfigChange::Reset)
     }
 }
 

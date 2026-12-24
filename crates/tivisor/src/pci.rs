@@ -22,6 +22,10 @@ pub use crate::host_work::{IoCompletion, SlowOperations};
 /// at the second port.
 pub(crate) const CONFIG_PORTS: u16 = 0xcf8;
 pub(crate) const CONFIG_PORTS_LEN: u8 = 8;
+/// Port of the reset control register.
+pub(crate) const RESET_PORT: u16 = CONFIG_PORTS + RESET_CONTROL.0 as u16;
+/// What the ACPI tables tell the guest to write there (S-A1).
+pub(crate) const RESET_VALUE: u8 = 0x0f;
 
 /// Number of device numbers on a bus.
 pub(crate) const SLOTS: usize = 32;

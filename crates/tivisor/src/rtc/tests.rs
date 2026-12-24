@@ -310,7 +310,7 @@ fn ports_select_and_access_registers() {
 fn the_clock_can_start_with_an_offset() {
     let now = host_time() / SECOND;
     for offset in [0, 9 * 3600, -5 * 3600, i32::MIN, i32::MAX] {
-        let clock = Rtc::new(offset);
+        let clock = Rtc(Mutex::new(Registers::new(Battery::new(offset))));
         let bytes = TIME.map(|index| {
             let mut data = [0];
             assert_eq!(Device::write(&clock, 0, &[index]), None);

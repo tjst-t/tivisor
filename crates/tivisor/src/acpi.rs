@@ -8,7 +8,7 @@
 use crate::address_map::{AddressMap, IOAPIC, LAPIC, PCI_CONFIG, RegionKind};
 use crate::aml::{self, Window};
 use crate::ioapic;
-use crate::pci::{CONFIG_PORTS, CONFIG_PORTS_LEN};
+use crate::pci::{CONFIG_PORTS, CONFIG_PORTS_LEN, RESET_PORT, RESET_VALUE};
 use crate::pm_timer;
 use crate::power::{
     PM_TIMER, PM1_CONTROL, PM1_CONTROL_LEN, PM1_EVENT, PM1_EVENT_LEN, SCI_INPUT, SLEEP_TYPE_S5,
@@ -117,14 +117,15 @@ fn fadt(facs: u32, dsdt: u32, vcpus: usize) -> Vec<u8> {
     const BOOT_ARCHITECTURE: u16 = 1 << 0 | 1 << 2 | 1 << 4;
     // WBINVD works, C1 works on all processors, and the fixed registers have no sleep
     // button and no RTC event. They have a power button, because bit 4 is not set. The PM
-    // timer has 32 bits instead of 24 (bit 8).
-    const FLAGS: u32 = 1 << 0 | 1 << 2 | 1 << 5 | 1 << 6 | 1 << 8;
+    // timer has 32 bits instead of 24 (bit 8), and there is a reset register (bit 10).
+    const FLAGS: u32 = 1 << 0 | 1 << 2 | 1 << 5 | 1 << 6 | 1 << 8 | 1 << 10;
     // FORCE_APIC_CLUSTER_MODEL: more than 8 vCPUs do not fit into the flat model.
     const CLUSTER_MODEL: u32 = 1 << 18;
     // Latencies above 100 and 1000 mean that C2 and C3 do not exist.
     const NO_C2: u16 = 101;
     const NO_C3: u16 = 1001;
     // Sizes of the accesses to registers.
+    const BYTE_ACCESS: u8 = 1;
     const WORD_ACCESS: u8 = 2;
     const DWORD_ACCESS: u8 = 3;
 
@@ -147,6 +148,8 @@ fn fadt(facs: u32, dsdt: u32, vcpus: usize) -> Vec<u8> {
     put(109, &BOOT_ARCHITECTURE.to_le_bytes());
     let cluster_model = if vcpus > 8 { CLUSTER_MODEL } else { 0 };
     put(112, &(FLAGS | cluster_model).to_le_bytes());
+    put(116, &port_registers(RESET_PORT, 1, BYTE_ACCESS));
+    put(128, &[RESET_VALUE]);
     put(131, &[3]); // minor version
     put(140, &u64::from(dsdt).to_le_bytes());
     put(148, &port_registers(PM1_EVENT, PM1_EVENT_LEN, WORD_ACCESS));
@@ -362,7 +365,9 @@ mod tests {
             (96, &[101, 0, 0xe9, 3]),
             (108, &[0x32]),
             (109, &[0b1_0101, 0]),
-            (112, &[0b110_0101, 1, 0, 0]),
+            (112, &[0b110_0101, 0b101, 0, 0]),
+            (116, &[1, 8, 0, 1, 0xf9, 0x0c, 0, 0, 0, 0, 0, 0]),
+            (128, &[0x0f]),
             (148, &[1, 32, 0, 2, 0x00, 0x06, 0, 0, 0, 0, 0, 0]),
             (172, &[1, 16, 0, 2, 0x04, 0x06, 0, 0, 0, 0, 0, 0]),
             (208, &[1, 32, 0, 3, 0x08, 0x06, 0, 0, 0, 0, 0, 0]),
@@ -380,8 +385,8 @@ mod tests {
             let ids: Vec<_> = (0..vcpus).collect();
             number(&listed_tables(&tables(&ids, &map()))[0][112..116])
         };
-        assert_eq!(flags(8), 0x165);
-        assert_eq!(flags(9), 0x4_0165);
+        assert_eq!(flags(8), 0x565);
+        assert_eq!(flags(9), 0x4_0565);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Creation of a VM in the order that KVM requires (1.1, S-G2).
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use kvm_bindings::{
     CpuId, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_X2APIC_API, KVM_MAX_CPUID_ENTRIES,
@@ -207,6 +207,20 @@ impl VmKeepAlive {
     }
 }
 
+/// Tells whether everything of a VM is gone, without keeping it alive.
+#[derive(Debug)]
+pub(crate) struct VmWatch {
+    vm: Weak<VmResources>,
+    ram: Weak<GuestMemory>,
+}
+
+impl VmWatch {
+    /// Whether KVM has destroyed the VM and nothing can access its RAM any more.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.vm.strong_count() == 0 && self.ram.strong_count() == 0
+    }
+}
+
 /// A VM whose VM-wide setup is complete.
 #[derive(Debug)]
 pub struct Vm {
@@ -222,6 +236,14 @@ impl Vm {
     /// The layout that the VM was created with.
     pub fn address_map(&self) -> &AddressMap {
         &self.map
+    }
+
+    /// For checking later that the VM is gone.
+    pub(crate) fn watch(&self) -> VmWatch {
+        VmWatch {
+            vm: Arc::downgrade(&self.resources),
+            ram: Arc::downgrade(&self.resources.ram),
+        }
     }
 
     /// The interrupt controllers.

@@ -23,6 +23,8 @@ const A: u8 = 0x0a;
 const B: u8 = 0x0b;
 const C: u8 = 0x0c;
 const D: u8 = 0x0d;
+/// Tells firmware what kind of restart this is. It is ordinary memory for the device.
+const RESTART_KIND: u8 = 0x0f;
 
 const A_UPDATE_IN_PROGRESS: u8 = 1 << 7;
 /// The divider is held in reset if both bits are set. Its other values choose
@@ -162,11 +164,22 @@ enum Time {
 }
 
 /// The part with a battery. It has to survive a reset of the VM (S-L3).
-struct Battery {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Battery {
     /// Guest time minus host time, in nanoseconds.
     offset: i128,
     /// All other registers. The places of those above are not used.
     memory: [u8; 128],
+}
+
+impl Battery {
+    /// A new battery. The clock is `offset` seconds ahead of the host.
+    pub(crate) fn new(offset: i32) -> Self {
+        Self {
+            offset: i128::from(offset) * SECOND,
+            memory: [0; 128],
+        }
+    }
 }
 
 /// The state of the device. `now` is always the time of the host, in nanoseconds since
@@ -299,14 +312,25 @@ impl Rtc {
     /// of the host, whose time is in UTC. Every VM needs this once, because the ACPI
     /// tables describe it.
     pub fn attach(editor: &mut BusEditor, offset: i32) -> Result<(), BusError> {
-        editor.add_ports(PORT, PORTS.into(), Arc::new(Self::new(offset)))
+        Self::attach_with(editor, Battery::new(offset)).map(|_| ())
     }
 
-    fn new(offset: i32) -> Self {
-        Self(Mutex::new(Registers::new(Battery {
-            offset: i128::from(offset) * SECOND,
-            memory: [0; 128],
-        })))
+    /// As `attach`, but continues with a battery from [`Self::battery_after_reset`].
+    pub(crate) fn attach_with(
+        editor: &mut BusEditor,
+        battery: Battery,
+    ) -> Result<Arc<Self>, BusError> {
+        let device = Arc::new(Self(Mutex::new(Registers::new(battery))));
+        editor.add_ports(PORT, PORTS.into(), Arc::<Self>::clone(&device))?;
+        Ok(device)
+    }
+
+    /// What the next VM begins with (S-L3). No vCPU may use the device any more.
+    pub(crate) fn battery_after_reset(&self) -> Battery {
+        let registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut battery = registers.battery.clone();
+        battery.memory[usize::from(RESTART_KIND)] = 0;
+        battery
     }
 }
 

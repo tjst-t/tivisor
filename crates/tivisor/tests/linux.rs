@@ -4,7 +4,6 @@
 //! Without it, these tests fail rather than being skipped.
 
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,25 +24,15 @@ use tivisor::vm::{Vm, VmBuilder};
 
 #[macro_use]
 mod common;
+#[path = "common/boot.rs"]
+mod boot;
 #[path = "common/pci.rs"]
 mod test_device;
+use boot::{cpio, elf, kernel, program_output};
 use test_device::{MsixSerial, TestDevice};
 
 const MIB: u64 = 1 << 20;
 const TIMEOUT: Duration = Duration::from_secs(60);
-
-/// The fetched kernel, or the one that `TIVISOR_TEST_KERNEL` names. Other versions can
-/// boot and still fail a test, because they word some messages differently.
-fn kernel() -> Vec<u8> {
-    let fetched = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/test-kernel/vmlinuz");
-    let path = std::env::var_os("TIVISOR_TEST_KERNEL").map_or(fetched, PathBuf::from);
-    std::fs::read(&path).unwrap_or_else(|e| {
-        panic!(
-            "cannot read the test kernel {}: {e}\nRun scripts/fetch-test-kernel.sh first.",
-            path.display()
-        )
-    })
-}
 
 // The only program in the initramfs. A failed system call ends it with the error
 // number, and the kernel panic that follows shows that number.
@@ -587,53 +576,6 @@ machine_code!(
     "21: .ascii \"TiVisor: MSI-X works.\\n\"",
 );
 
-/// A static ELF executable that consists of `code`.
-fn elf(code: &[u8]) -> Vec<u8> {
-    const BASE: u64 = 0x40_0000;
-    const HEADERS: u64 = 64 + 56;
-    let mut file = Vec::new();
-    let mut put = |bytes: &[u8]| file.extend_from_slice(bytes);
-    // ELF header: 64-bit, little endian, version 1, EXEC, x86-64.
-    put(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
-    put(&2u16.to_le_bytes());
-    put(&62u16.to_le_bytes());
-    put(&1u32.to_le_bytes());
-    put(&(BASE + HEADERS).to_le_bytes()); // entry
-    put(&64u64.to_le_bytes()); // offset of the program header
-    put(&0u64.to_le_bytes()); // no section headers
-    put(&0u32.to_le_bytes());
-    for size in [64u16, 56, 1, 0, 0, 0] {
-        put(&size.to_le_bytes());
-    }
-    // Program header: LOAD the whole file, readable and executable.
-    put(&1u32.to_le_bytes());
-    put(&5u32.to_le_bytes());
-    let size = HEADERS + code.len() as u64;
-    for value in [0, BASE, BASE, size, size, 0x1000] {
-        put(&value.to_le_bytes());
-    }
-    put(code);
-    file
-}
-
-/// A cpio archive in the `newc` format with one executable file.
-fn cpio(name: &str, content: &[u8]) -> Vec<u8> {
-    let mut archive = Vec::new();
-    for (name, mode, content) in [(name, 0o100_755, content), ("TRAILER!!!", 0, &[])] {
-        archive.extend(b"070701");
-        let name_size = name.len() + 1;
-        for value in [1, mode, 0, 0, 1, 0, content.len(), 0, 0, 0, 0, name_size, 0] {
-            write!(archive, "{value:08X}").unwrap();
-        }
-        archive.extend(name.as_bytes());
-        archive.push(0);
-        archive.resize(archive.len().next_multiple_of(4), 0);
-        archive.extend(content);
-        archive.resize(archive.len().next_multiple_of(4), 0);
-    }
-    archive
-}
-
 struct Channel(mpsc::Sender<Vec<u8>>);
 
 impl Write for Channel {
@@ -876,39 +818,6 @@ fn boot_until(
     let found = program_output(&text).contains(end);
     assert!(found, "{end:?} did not appear:\n{text}");
     text
-}
-
-/// What programs printed, without the messages of the kernel.
-///
-/// The kernel can print a message at any time, also in the middle of what a program
-/// prints. It never interrupts a message, and each line of one begins with the time.
-fn program_output(text: &str) -> String {
-    /// Whether the text begins with a time such as `[    1.234567] `.
-    fn begins_with_time(text: &str) -> bool {
-        let time = text.strip_prefix('[').and_then(|t| t.split_once("] "));
-        let Some((seconds, fraction)) = time.and_then(|(time, _)| time.split_once('.')) else {
-            return false;
-        };
-        let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        seconds.len() >= 5
-            && is_number(seconds.trim_start_matches(' '))
-            && fraction.len() == 6
-            && is_number(fraction)
-    }
-
-    let mut output = String::new();
-    let mut rest = text;
-    while let Some(start) = rest.find('[') {
-        let (before, message) = rest.split_at(start);
-        output += before;
-        rest = if begins_with_time(message) {
-            message.split_once('\n').map_or("", |(_, rest)| rest)
-        } else {
-            output.push('[');
-            &message[1..]
-        };
-    }
-    output + rest
 }
 
 #[test]

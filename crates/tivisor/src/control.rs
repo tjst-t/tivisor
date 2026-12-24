@@ -57,10 +57,11 @@ impl Wake for mpsc::Sender<Request> {
     }
 }
 
-/// How often and how long vCPUs had to wait because of the limit for slow operations.
+/// How often and how long vCPUs and resets had to wait because of the limit for slow
+/// operations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DelayStatistics {
-    /// Number of delayed answers.
+    /// Number of delayed answers and resets.
     pub count: u64,
     /// Sum of the delays.
     pub total: Duration,
@@ -135,6 +136,17 @@ pub enum ControlEnd {
     Unused,
 }
 
+/// Why a VM was reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetReason {
+    /// The guest asked for it through a port (S-A4).
+    Guest,
+    /// The guest caused a triple fault (S-V5).
+    TripleFault,
+    /// The operator asked for it.
+    Operator,
+}
+
 /// Something that the operator of the VM should know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -162,6 +174,8 @@ pub enum Event {
         /// What the host said.
         error: String,
     },
+    /// The VM was reset. A new one starts next, after a delay if there were many resets.
+    Reset(ResetReason),
 }
 
 /// Limits the slow operations that a guest can cause in the host kernel (D-28).
@@ -180,6 +194,10 @@ impl Limit {
     /// Operations that a guest can cause at once: 1000.
     const BURST: Duration = Duration::from_secs(10);
 
+    /// What a reset costs, as a number of operations. After 10 resets at once, this
+    /// allows one per second, so a guest that needs longer to boot never has to wait.
+    const RESET: u32 = 100;
+
     /// Counts operations. Returns when the guest may continue, unless that is now.
     fn charge(&mut self, operations: u32, now: Instant) -> Option<Instant> {
         if operations == 0 {
@@ -188,6 +206,60 @@ impl Limit {
         self.paid = self.paid.max(now) + Self::COST * operations;
         let end = self.paid.checked_sub(Self::BURST)?;
         (end > now).then_some(end)
+    }
+}
+
+/// The limits for what a guest can cause. They belong to the process and not to the VM,
+/// so that a guest cannot avoid them with a reset.
+pub(crate) struct Limits {
+    on_event: Box<dyn FnMut(Event) + Send>,
+    slow_operations: Limit,
+    delays: Arc<Mutex<DelayStatistics>>,
+    /// When [`Event::BarHidden`] was last sent.
+    hidden_event: BTreeMap<BarId, Instant>,
+    /// When [`Event::BarFailed`] was last sent.
+    failed_event: BTreeMap<BarId, Instant>,
+    /// When [`Event::IoNotFinished`] was last sent for each slot.
+    io_event: BTreeMap<u8, Instant>,
+}
+
+impl Limits {
+    /// Nothing was counted yet.
+    pub(crate) fn new(on_event: Box<dyn FnMut(Event) + Send>) -> Self {
+        Self {
+            on_event,
+            slow_operations: Limit {
+                paid: Instant::now(),
+            },
+            delays: Arc::default(),
+            hidden_event: BTreeMap::new(),
+            failed_event: BTreeMap::new(),
+            io_event: BTreeMap::new(),
+        }
+    }
+
+    /// Reports a reset. If the guest caused it, counts it and returns when the next VM may
+    /// start, unless that is now.
+    pub(crate) fn reset(&mut self, reason: ResetReason) -> Option<Instant> {
+        (self.on_event)(Event::Reset(reason));
+        match reason {
+            ResetReason::Operator => None,
+            ResetReason::Guest | ResetReason::TripleFault => {
+                self.slow_operations.charge(Limit::RESET, Instant::now())
+            }
+        }
+    }
+
+    /// Counts a delay that ends now.
+    pub(crate) fn count_delay(&self, since: Instant) {
+        let mut delays = self.delays.lock().unwrap_or_else(PoisonError::into_inner);
+        delays.count += 1;
+        delays.total += since.elapsed();
+    }
+
+    /// The statistics, which stay the same object over all resets.
+    pub(crate) fn delays(&self) -> Arc<Mutex<DelayStatistics>> {
+        Arc::clone(&self.delays)
     }
 }
 
@@ -216,30 +288,22 @@ pub struct Control {
     requests: mpsc::Receiver<Request>,
     /// Sends to `requests`. Weak, because `run` ends when every handle was dropped.
     wake: Weak<mpsc::Sender<Request>>,
-    on_event: Box<dyn FnMut(Event) + Send>,
-    limit: Limit,
+    limits: Limits,
     delays_allowed: bool,
     /// Whether the VM is ending, so that no request may wait.
     waits_abandoned: bool,
     /// At most one for each vCPU.
     waiting: Vec<Waiting>,
     io: Vec<Io>,
-    delays: Arc<Mutex<DelayStatistics>>,
     /// Since when each hidden BAR is hidden. `None` after it was reported.
     hidden: BTreeMap<BarId, Option<Instant>>,
-    /// When [`Event::BarHidden`] was last sent.
-    hidden_event: BTreeMap<BarId, Instant>,
-    /// When [`Event::BarFailed`] was last sent.
-    failed_event: BTreeMap<BarId, Instant>,
-    /// When [`Event::IoNotFinished`] was last sent for each slot.
-    io_event: BTreeMap<u8, Instant>,
 }
 
 impl fmt::Debug for Control {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Control")
             .field("pci", &self.editor.pci)
-            .field("limit", &self.limit)
+            .field("limit", &self.limits.slow_operations)
             .finish_non_exhaustive()
     }
 }
@@ -247,31 +311,28 @@ impl fmt::Debug for Control {
 impl Control {
     /// Takes over the bus after the initial devices were added.
     pub fn new(editor: BusEditor) -> (ControlHandle, Self) {
+        Self::with_limits(editor, Limits::new(Box::new(|_| {})))
+    }
+
+    /// As `new`, but continues with the limits of an earlier VM.
+    pub(crate) fn with_limits(editor: BusEditor, limits: Limits) -> (ControlHandle, Self) {
         let (sender, requests) = mpsc::channel();
         let sender = Arc::new(sender);
         let wake = Arc::downgrade(&sender);
-        let delays = Arc::<Mutex<DelayStatistics>>::default();
         let handle = ControlHandle {
             requests: sender,
-            delays: Arc::clone(&delays),
+            delays: Arc::clone(&limits.delays),
         };
         let control = Self {
             editor,
             requests,
             wake,
-            on_event: Box::new(|_| {}),
-            limit: Limit {
-                paid: Instant::now(),
-            },
+            limits,
             delays_allowed: true,
             waits_abandoned: false,
             waiting: Vec::new(),
             io: Vec::new(),
-            delays,
             hidden: BTreeMap::new(),
-            hidden_event: BTreeMap::new(),
-            failed_event: BTreeMap::new(),
-            io_event: BTreeMap::new(),
         };
         (handle, control)
     }
@@ -283,14 +344,29 @@ impl Control {
     /// at most once a minute for each BAR, and [`Event::IoNotFinished`] at most once a
     /// minute for each slot.
     pub fn on_event(&mut self, f: impl FnMut(Event) + Send + 'static) {
-        self.on_event = Box::new(f);
+        self.limits.on_event = Box::new(f);
     }
 
     /// Handles requests until the VM has to end.
     ///
     /// This consumes `self`, so that when it returns, waiting and later requests end
     /// with [`Outcome::Terminated`] instead of waiting forever.
-    pub fn run(mut self) -> ControlEnd {
+    pub fn run(self) -> ControlEnd {
+        self.run_and_keep_limits().0
+    }
+
+    /// As `run`, and returns the limits for the next VM.
+    pub(crate) fn run_and_keep_limits(mut self) -> (ControlEnd, Limits) {
+        let end = self.handle_requests();
+        (end, self.into_limits())
+    }
+
+    /// Ends the use of the VM.
+    pub(crate) fn into_limits(self) -> Limits {
+        self.limits
+    }
+
+    fn handle_requests(&mut self) -> ControlEnd {
         self.report_pci();
         loop {
             let request = match self.next_deadline() {
@@ -343,9 +419,12 @@ impl Control {
             since: now,
             reported: false,
         }));
-        let until = self.limit.charge(work.operations.count(), now);
+        let until = self
+            .limits
+            .slow_operations
+            .charge(work.operations.count(), now);
         result.inspect_err(|NotDetached { bar, error }| {
-            (self.on_event)(Event::BarNotRemoved {
+            (self.limits.on_event)(Event::BarNotRemoved {
                 bar: *bar,
                 error: error.to_string(),
             });
@@ -360,11 +439,11 @@ impl Control {
         };
         let now = Instant::now();
         for (bar, error) in pci.take_failures() {
-            let last = self.failed_event.get(&bar);
+            let last = self.limits.failed_event.get(&bar);
             if last.is_none_or(|&last| now >= last + EVENT_INTERVAL) {
-                self.failed_event.insert(bar, now);
+                self.limits.failed_event.insert(bar, now);
                 let error = error.to_string();
-                (self.on_event)(Event::BarFailed { bar, error });
+                (self.limits.on_event)(Event::BarFailed { bar, error });
             }
         }
         let known = std::mem::take(&mut self.hidden);
@@ -385,7 +464,7 @@ impl Control {
     /// When to report a BAR that is hidden since `since`.
     fn hidden_event_time(&self, bar: &BarId, since: Instant) -> Instant {
         let time = since + HIDDEN_BAR_DELAY;
-        let last = self.hidden_event.get(bar);
+        let last = self.limits.hidden_event.get(bar);
         last.map_or(time, |&last| time.max(last + EVENT_INTERVAL))
     }
 
@@ -397,9 +476,7 @@ impl Control {
                 .until
                 .is_some_and(|until| until <= now || !self.delays_allowed)
             {
-                let mut delays = self.delays.lock().unwrap_or_else(PoisonError::into_inner);
-                delays.count += 1;
-                delays.total += now.duration_since(waiting.since);
+                self.limits.count_delay(waiting.since);
                 waiting.until = None;
             }
         }
@@ -419,7 +496,7 @@ impl Control {
     /// When to report that this I/O takes too long.
     fn io_event_time(&self, io: &Io) -> Instant {
         let time = io.since + IO_TIMEOUT;
-        let last = self.io_event.get(&io.unfinished.slot);
+        let last = self.limits.io_event.get(&io.unfinished.slot);
         last.map_or(time, |&last| time.max(last + EVENT_INTERVAL))
     }
 
@@ -429,8 +506,8 @@ impl Control {
             if !io.reported && now >= self.io_event_time(io) {
                 let slot = io.unfinished.slot;
                 self.io[i].reported = true;
-                self.io_event.insert(slot, now);
-                (self.on_event)(Event::IoNotFinished { slot });
+                self.limits.io_event.insert(slot, now);
+                (self.limits.on_event)(Event::IoNotFinished { slot });
             }
         }
     }
@@ -444,8 +521,8 @@ impl Control {
             .collect();
         for bar in due {
             self.hidden.insert(bar, None);
-            self.hidden_event.insert(bar, now);
-            (self.on_event)(Event::BarHidden(bar));
+            self.limits.hidden_event.insert(bar, now);
+            (self.limits.on_event)(Event::BarHidden(bar));
         }
     }
 }
@@ -1165,6 +1242,52 @@ mod tests {
         }
         assert!(matches!(events.try_recv(), Ok(Event::BarFailed { .. })));
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_reset_does_not_avoid_the_limits() {
+        const SECOND: Duration = Duration::from_secs(1);
+        let (sender, events) = mpsc::channel();
+        let mut limits = Limits::new(Box::new(move |event| sender.send(event).unwrap()));
+        let start = Instant::now();
+        let delays = Arc::clone(&limits.delays);
+        for _ in 0..3 {
+            let function = Function::new(Constant(1));
+            let mut root = PciRoot::new();
+            root.add(1, Arc::<Function<_>>::clone(&function)).unwrap();
+            let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+            let (_bus, mut editor) = DeviceBus::new(map);
+            root.attach(&mut editor).unwrap();
+            let (handle, control) = Control::with_limits(editor, limits);
+            assert!(Arc::ptr_eq(&handle.delays, &delays));
+            let ended = spawn(move || control.run_and_keep_limits());
+            // The host refuses the BAR at first. Later it needs 300 operations.
+            *function.operations.lock().unwrap() = Err(0);
+            enable(&function, A, &handle);
+            *function.operations.lock().unwrap() = Ok(300);
+            handle.request(function.set_address(B).unwrap());
+            assert_eq!(handle.request(ConfigChange::Reset), Outcome::Terminated);
+            limits = ended.recv_timeout(TIMEOUT).unwrap().1;
+        }
+        let bar = matches!(events.try_recv(), Ok(Event::BarFailed { .. }));
+        assert!(bar && events.try_recv().is_err(), "one event for all VMs");
+        // Whatever the load is, nothing is paid earlier than this.
+        let paid = limits.slow_operations.paid;
+        assert!(paid >= start + SECOND * 9);
+
+        // Resets use the same limit, except for those of the operator.
+        for (reason, cost) in [
+            (ResetReason::Guest, 1),
+            (ResetReason::TripleFault, 2),
+            (ResetReason::Operator, 2),
+        ] {
+            limits.reset(reason);
+            assert_eq!(events.try_recv(), Ok(Event::Reset(reason)));
+            assert!(limits.slow_operations.paid >= paid + SECOND * cost);
+        }
+        let paid = limits.slow_operations.paid;
+        assert_eq!(limits.reset(ResetReason::Operator), None);
+        assert_eq!(limits.slow_operations.paid, paid);
     }
 
     #[test]
