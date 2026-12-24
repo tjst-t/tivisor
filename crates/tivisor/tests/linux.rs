@@ -845,6 +845,21 @@ fn messages_of_the_kernel_are_removed_anywhere() {
 struct Controls {
     power: Arc<PowerManagement>,
     threads: VcpuThreads,
+    output: mpsc::Receiver<Vec<u8>>,
+    /// Everything that was received from `output`.
+    text: Vec<u8>,
+}
+
+impl Controls {
+    fn receive_output(&mut self) {
+        self.text.extend(self.output.try_iter().flatten());
+    }
+
+    /// The output of the programs until now, also what `run` has not seen yet.
+    fn program_output(&mut self) -> String {
+        self.receive_output();
+        program_output(&String::from_utf8_lossy(&self.text))
+    }
 }
 
 /// Boots until the guest ends itself, the time is over, or `watch` returns true. That
@@ -903,10 +918,14 @@ fn run(
 
     let start = Instant::now();
     let threads = VcpuThreads::new(vcpus, bus, handle).unwrap();
-    let mut controls = Controls { power, threads };
+    let mut controls = Controls {
+        power,
+        threads,
+        output,
+        text: Vec::new(),
+    };
     let watched = stuck::Threads::new(&mut controls.threads);
     controls.threads.resume(TIMEOUT).unwrap();
-    let mut text = Vec::new();
     let mut last_output = start;
     // How long the guest printed nothing, and how much it had printed before.
     let mut longest_silence = (Duration::ZERO, 0);
@@ -915,13 +934,12 @@ fn run(
     let mut silence = stuck::Silence::new();
     // The control thread returns in every case in which the VM ends.
     while !control.is_finished() && !patience.is_over(&watched) {
-        if let Ok(data) = output.recv_timeout(Duration::from_millis(100)) {
-            longest_silence = longest_silence.max((last_output.elapsed(), text.len()));
+        if let Ok(data) = controls.output.recv_timeout(Duration::from_millis(100)) {
+            longest_silence = longest_silence.max((last_output.elapsed(), controls.text.len()));
             last_output = Instant::now();
             silence.ends(&mut patience, &watched);
-            text.extend(data);
-            text.extend(output.try_iter().flatten());
-            let program = program_output(&String::from_utf8_lossy(&text));
+            controls.text.extend(data);
+            let program = controls.program_output();
             if watch(&program, &mut controls) {
                 done = true;
                 break;
@@ -934,17 +952,29 @@ fn run(
             start.elapsed(),
             last_output.elapsed()
         );
+        let Controls {
+            threads,
+            output,
+            text,
+            ..
+        } = &mut controls;
         let bytes = || {
             text.extend(output.try_iter().flatten());
             text.len()
         };
-        println!("{}", watched.describe(&mut controls.threads, bytes));
+        println!("{}", watched.describe(threads, bytes));
     }
     silence.ends(&mut patience, &watched);
     if let Some(warning) = silence.warning() {
         stuck::print_always(&warning);
     }
-    let ended = controls.threads.end(TIMEOUT).unwrap();
+    let Controls {
+        threads,
+        output,
+        mut text,
+        ..
+    } = controls;
+    let ended = threads.end(TIMEOUT).unwrap();
     text.extend(output.try_iter().flatten());
     let (longest, place) = longest_silence;
     let before = String::from_utf8_lossy(&text[place.saturating_sub(60)..place]).into_owned();
@@ -1547,31 +1577,35 @@ fn linux_continues_after_every_pause() {
     let machine = Machine { vcpus: 4, ..SMALL };
     let mut pauses = 0;
     let mut longest = Duration::ZERO;
-    // How many ticks the guest had printed before the last pauses.
+    // How many ticks the guest had printed when the last pause began.
     let mut ticks = 0;
+    let mut went_on = false;
     let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |text, controls| {
         // While the kernel boots and while the programs run, also if much output arrives at
         // once. After the last pause, the guest has to go on.
-        let now = text.matches("tick\r\n").count();
+        let count = |text: &str| text.matches("tick\r\n").count();
         if pauses < PAUSES || ticks < 20 {
-            for _ in 0..10 {
+            for i in 1..=10 {
                 let start = Instant::now();
                 controls.threads.pause(TIMEOUT).unwrap();
                 longest = longest.max(start.elapsed());
+                if i == 10 {
+                    // Nothing follows during the pause, so later ticks are from after it.
+                    ticks = count(&controls.program_output());
+                }
                 controls.threads.resume(TIMEOUT).unwrap();
                 pauses += 1;
             }
-            ticks = now;
             return false;
         }
-        now >= ticks + 20
+        went_on = count(text) >= ticks + 20;
+        went_on
     });
     assert_eq!(end, ControlEnd::Unused);
     println!("{pauses} pauses, the longest took {longest:?}");
-    assert!(
-        ticks >= 20 && program_output(&text).matches("tick\r\n").count() >= ticks + 20,
-        "{text}"
-    );
+    // The text is no proof: if nothing more arrives, `run` pauses and resumes the guest to
+    // describe it, and that could end a pause that should have ended before.
+    assert!(went_on, "{text}");
     all_cpus_work(4, &text);
 }
 

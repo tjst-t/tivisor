@@ -124,7 +124,7 @@ fn a_vm_can_be_ended_while_io_is_in_flight() {
     assert_no_wait(ended.unwrap());
     assert_eq!(result.unwrap(), End::Requested);
 
-    // The caller can find out whether the disk is still in use.
+    // The caller can find out whether the disk is still in use, and is the only one to know.
     for _ in 0..2 {
         let error = machine.wait_until_unused(WATCH).unwrap_err();
         assert!(
@@ -132,11 +132,11 @@ fn a_vm_can_be_ended_while_io_is_in_flight() {
             "{error}"
         );
     }
-    assert_eq!(guest.event(), Event::IoNotFinished { slot: SLOT });
+    assert!(guest.events.try_recv().is_err());
     let first = first.unwrap();
     first.finish_one();
     first.finished.lock().unwrap().clear();
-    machine.wait_until_unused(TIMEOUT).unwrap();
+    machine.wait_until_unused(Duration::MAX).unwrap();
 
     // The power can be turned on again.
     let result = guest.run(&mut machine, || {

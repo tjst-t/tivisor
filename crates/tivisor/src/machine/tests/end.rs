@@ -98,7 +98,7 @@ fn the_battery_is_kept_when_the_last_vcpu_has_ended() {
 }
 
 /// Whoever reads the events has to learn why there is no VM, however often that happens. The
-/// caller of the other function knows it already.
+/// caller of the other function learns it from the result.
 #[test]
 fn every_attempt_that_fails_because_of_io_is_reported() {
     const SLOT: u8 = 5;
@@ -123,11 +123,21 @@ fn every_attempt_that_fails_because_of_io_is_reported() {
     }));
     let is_io = |error| matches!(error, MachineError::IoNotFinished { slots } if slots == [SLOT]);
     for _ in 0..3 {
+        let result = machine.wait_until_unused(Duration::ZERO);
+        assert!(is_io(result.unwrap_err()));
+        assert!(events.try_recv().is_err());
         assert!(is_io(machine.run().unwrap_err()));
         assert_eq!(events.try_recv(), Ok(Event::IoNotFinished { slot: SLOT }));
     }
-    assert!(is_io(
-        machine.wait_until_unused(Duration::ZERO).unwrap_err()
-    ));
-    assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn the_wait_for_an_old_vm_can_have_no_limit() {
+    let shared = Shared::new(Phase::Finished, Arc::default(), RamStatus::default());
+    let mut looks = 0;
+    let is_gone = || {
+        looks += 1;
+        looks == 3
+    };
+    assert_eq!(shared.wait_until_gone(is_gone, Duration::MAX), Wait::Gone);
 }

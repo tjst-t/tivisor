@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
 use crate::ending::Ending;
-use crate::host_work::{HostWork, UnfinishedIo, Wake};
+use crate::host_work::{HostWork, ReportedFailures, UnfinishedIo, Wake};
 use crate::pci_layout::UpdateError;
 use crate::stop::REPEAT;
 use crate::vm::RamStatus;
@@ -203,16 +203,21 @@ pub enum Event {
     /// it is finished or the VM ends (S-Q4, D-37). This is sent at most once a minute for
     /// each device.
     ///
-    /// Or the VM ended 30 seconds ago, and the next one cannot start because of this I/O.
-    /// This is sent each time that [`Machine::run`](crate::machine::Machine::run) fails for
-    /// this reason.
+    /// Or the next VM should have started 30 seconds ago, and cannot because of this I/O of the
+    /// last one. This is sent each time that [`Machine::run`](crate::machine::Machine::run)
+    /// fails for this reason. If
+    /// [`Machine::wait_until_unused`](crate::machine::Machine::wait_until_unused) fails, this
+    /// is not sent.
     IoNotFinished {
         /// The slot.
         slot: u8,
     },
-    /// The device in this slot stopped, because its driver broke a rule or the host returned
-    /// an error. It works again after the guest has reset it (S-Q5). If it fails again within
-    /// a minute, this is sent after that minute, unless the device works again by then.
+    /// The device in this slot stopped, because its driver broke a rule, the host returned an
+    /// error, or the VMM has a bug. It works again after the guest has reset it (S-Q5). If the
+    /// bug is in that reset, which the error then says, it works again only in the next VM.
+    ///
+    /// If the device fails again within a minute, this is sent after that minute, unless the
+    /// device works again by then. It is sent earlier if no other VM follows the last one.
     DeviceFailed {
         /// The slot.
         slot: u8,
@@ -310,6 +315,8 @@ pub(crate) struct Limits {
     sleep_event: bool,
     /// Whether [`Event::SignalNotSent`] was sent.
     signal_event: bool,
+    /// The failures of the devices of the last VM, as long as no other VM follows.
+    last_failures: Option<ReportedFailures>,
 }
 
 impl Limits {
@@ -330,6 +337,7 @@ impl Limits {
             available_event: false,
             sleep_event: false,
             signal_event: false,
+            last_failures: None,
         }
     }
 
@@ -371,7 +379,11 @@ impl Limits {
 
     /// Reports a reset. If the guest caused it, counts it and returns when the next VM may
     /// start, unless that is now.
+    ///
+    /// The next VM gets new devices. Failures of the old ones that the limit still delays are
+    /// over then.
     pub(crate) fn reset(&mut self, reason: ResetReason) -> Option<Instant> {
+        self.last_failures = None;
         (self.on_event)(Event::Reset(reason));
         match reason {
             ResetReason::Operator => None,
@@ -381,16 +393,31 @@ impl Limits {
         }
     }
 
-    /// Reports I/O that keeps the next VM from starting. If `limited`, that is sent at most
-    /// once a minute for each device. Otherwise it is always sent.
-    pub(crate) fn report_unfinished_io(&mut self, slots: &[u8], limited: bool) {
+    /// Reports I/O that keeps the next VM from starting, however often that happens.
+    pub(crate) fn report_unfinished_io(&mut self, slots: &[u8]) {
         let now = Instant::now();
         for &slot in slots {
-            let last = self.io_event.get(&slot);
-            if !limited || last.is_none_or(|&last| now >= last + EVENT_INTERVAL) {
-                self.io_event.insert(slot, now);
-                (self.on_event)(Event::IoNotFinished { slot });
-            }
+            self.io_event.insert(slot, now);
+            (self.on_event)(Event::IoNotFinished { slot });
+        }
+    }
+
+    /// Reports the failures of these devices. If `limited`, that is done at most once a minute
+    /// for each device, and the others stay for a later call.
+    fn report_failures(&mut self, failures: &ReportedFailures, limited: bool) {
+        let now = Instant::now();
+        let may_report = |slot| !limited || self.device_event_time(slot).is_none_or(|t| now >= t);
+        for (slot, error) in failures.take(may_report) {
+            self.device_event.insert(slot, now);
+            (self.on_event)(Event::DeviceFailed { slot, error });
+        }
+    }
+
+    /// Reports the failures that the limit has delayed, because the last VM has ended and no
+    /// later time will come. Only the first call after a VM has an effect.
+    pub(crate) fn report_last_failures(&mut self) {
+        if let Some(failures) = self.last_failures.take() {
+            self.report_failures(&failures, false);
         }
     }
 
@@ -509,11 +536,14 @@ impl Control {
     /// This consumes `self`, so that when it returns, waiting and later requests end
     /// with [`Outcome::Terminated`] instead of waiting forever.
     pub fn run(self) -> ControlEnd {
-        self.run_and_keep_limits().0
+        let (end, mut limits, _) = self.run_and_keep_limits();
+        limits.report_last_failures();
+        end
     }
 
     /// As `run`, and returns the limits for the next VM and the I/O that has to finish
-    /// before there can be one.
+    /// before there can be one. If there is no other VM, the caller has to call
+    /// [`Limits::report_last_failures`].
     pub(crate) fn run_and_keep_limits(mut self) -> (ControlEnd, Limits, Vec<UnfinishedIo>) {
         let end = self.handle_requests();
         let io = std::mem::take(&mut self.io);
@@ -525,6 +555,13 @@ impl Control {
             io.append(&mut work.io);
         }
         io.retain(|io| !io.is_done());
+        // A device can have failed after the last request was handled.
+        self.report_devices();
+        self.limits.last_failures = self
+            .editor
+            .pci
+            .as_ref()
+            .map(|pci| pci.device_failures().clone());
         (end, self.into_limits(), io)
     }
 
@@ -579,7 +616,7 @@ impl Control {
             self.answer_requests(now);
             self.report_hidden(now);
             self.report_io(now);
-            self.report_devices(now);
+            self.report_devices();
             if self.ending.repeat(now) {
                 return ControlEnd::NotEnded;
             }
@@ -702,14 +739,9 @@ impl Control {
         }
     }
 
-    fn report_devices(&mut self, now: Instant) {
-        let Some(pci) = &self.editor.pci else {
-            return;
-        };
-        let may_report = |slot| self.limits.device_event_time(slot).is_none_or(|t| now >= t);
-        for (slot, error) in pci.device_failures().take(may_report) {
-            self.limits.device_event.insert(slot, now);
-            (self.limits.on_event)(Event::DeviceFailed { slot, error });
+    fn report_devices(&mut self) {
+        if let Some(pci) = &self.editor.pci {
+            self.limits.report_failures(pci.device_failures(), true);
         }
     }
 
@@ -1088,6 +1120,36 @@ mod tests {
             assert_eq!(update(), Outcome::Done);
             assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
         }
+    }
+
+    /// After the end of the VM no other event follows, so nobody would ever know.
+    #[test]
+    fn failures_at_the_end_are_reported() {
+        let functions = [1, 2, 3].map(|n| Function::new(Constant(n)));
+        let (_bus, handle, mut control) = control(functions.each_ref().map(|f| Arc::clone(f) as _));
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| sender.send(event).unwrap());
+        let [first, second, third] = functions.each_ref().map(|f| f.failures.get().unwrap());
+        // The limit does not allow these yet. One device recovers in the meantime.
+        for (slot, failures) in [(2, second), (3, third)] {
+            control.limits.device_event.insert(slot, Instant::now());
+            failures.report(slot.to_string());
+        }
+        control.report_devices();
+        third.recovered();
+        // The control thread sees the end of the VM before the last failure.
+        while control.requests.try_recv().is_ok() {}
+        let (reply, _answer) = mpsc::channel();
+        let power_off = Request::Change(ConfigChange::PowerOff, reply);
+        handle.requests.send(power_off).unwrap();
+        first.report("1".into());
+        assert_eq!(control.run(), ControlEnd::PoweredOff);
+        let events: Vec<_> = events.try_iter().collect();
+        let failed = |slot: u8| Event::DeviceFailed {
+            slot,
+            error: slot.to_string(),
+        };
+        assert_eq!(events, [failed(1), failed(2)]);
     }
 
     #[test]

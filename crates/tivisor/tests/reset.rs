@@ -1101,7 +1101,7 @@ fn there_is_no_second_vm_if_io_does_not_finish() {
     let (machine, result, parts) = guest.join();
     assert_eq!(
         result.unwrap_err().to_string(),
-        "cannot reset the VM: I/O of the devices in PCI slots [5] is not finished"
+        "the devices in PCI slots [5] still have unfinished I/O of the last VM"
     );
     io.complete();
     in_flight.recv_timeout(TIMEOUT).unwrap().complete();
@@ -1254,7 +1254,7 @@ impl PciFunction for Broken {
 }
 
 /// The operator is told about a broken device once a minute, however often the guest
-/// restarts.
+/// restarts, and at the end.
 #[test]
 fn a_reset_does_not_repeat_the_event_of_a_broken_device() {
     const RESETS: usize = 5;
@@ -1281,7 +1281,13 @@ fn a_reset_does_not_repeat_the_event_of_a_broken_device() {
     }
     let minutes = start.elapsed().as_secs() / 60;
     assert!((1..=1 + minutes).contains(&failures), "{failures}");
-    power_off(guest);
+    // After the last VM, there is no later time to tell it.
+    guest.last_out8(0x600 + u16::from(PM1_CONTROL_HIGH), 0x20);
+    let (_, result, (_, _, events, _)) = guest.join();
+    assert_eq!(result.unwrap(), End::PoweredOff);
+    let is_failure = |event: &_| matches!(event, Event::DeviceFailed { .. });
+    let failures = events.try_iter().filter(|(event, _)| is_failure(event));
+    assert_eq!(failures.count(), 1);
 }
 
 /// The guest must not fill the log of the host with resets either.

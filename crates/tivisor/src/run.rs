@@ -328,8 +328,8 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
             }
             Event::DeviceFailed { slot, error } => {
                 format!(
-                    "warning: the device in PCI slot {slot} has stopped until the guest resets \
-                     it: {error}"
+                    "warning: the device in PCI slot {slot} has stopped until the next reset: \
+                     {error}"
                 )
             }
         };

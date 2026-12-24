@@ -1,7 +1,10 @@
 //! Requests, and resets and pauses while some are in progress.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::OnceLock;
+
 use super::*;
-use crate::host_work::{HostWork, UnfinishedIo};
+use crate::host_work::{HostWork, UnfinishedIo, Wake};
 use crate::pci::PciFunction;
 use crate::virtqueue::Random;
 
@@ -399,6 +402,149 @@ fn io_without_an_end_keeps_everything() {
     assert!(!disk.work.io[0].is_done());
     assert!(file.upgrade().is_some());
     assert!(memory.upgrade().is_some());
+}
+
+/// As above, but the device still runs. Neither a reset nor a stop may ever end.
+#[test]
+fn io_without_an_end_keeps_a_running_device_waiting() {
+    let stop: fn(&mut LoneDisk) = LoneDisk::stop;
+    let reset: fn(&mut LoneDisk) = |disk| {
+        assert!(disk.write(common::STATUS, &[0]));
+        disk.apply_registers();
+    };
+    for (act, lost_first) in [(stop, false), (stop, true), (reset, false), (reset, true)] {
+        let thread = DeviceThread::new().unwrap();
+        let [mut disk, other] = [(); 2].map(|()| LoneDisk::from(lone_disk_with(&thread)));
+        disk.begin_request();
+        let lose = |disk: &LoneDisk| disk.state.in_flight.lock().unwrap().clear();
+        if lost_first {
+            lose(&disk);
+        }
+        act(&mut disk);
+        lose(&disk);
+        // The device thread looks at this device first.
+        disk.write(pci::NOTIFY, &[0, 0]);
+        other.begin_request();
+        assert!(!disk.work.io[0].is_done());
+        let mut status = [0];
+        disk.device.bar_read(pci::BAR, common::STATUS, &mut status);
+        assert_eq!(status, [RUNNING]);
+        other.state.finish_one();
+    }
+}
+
+/// Whoever waits for the end of an old VM looks for its RAM and for KVM. Neither may go before
+/// the backend, which still has the disk open.
+#[test]
+fn a_device_closes_its_files_before_the_vm_is_gone() {
+    struct Last {
+        budget: Arc<DataBudget>,
+        vm: Weak<Log>,
+        memory: Weak<GuestMemory>,
+        /// Whether both existed at the end.
+        existed: mpsc::Sender<(bool, bool)>,
+    }
+    impl Backend for Last {
+        fn queue_limits(&self, _: usize) -> QueueLimits {
+            QueueLimits {
+                max_request: u64::MAX,
+                budget: Arc::clone(&self.budget),
+            }
+        }
+        fn process(&mut self, _: &mut Queues, _: &mut Batch) -> Result<Turn, Fault> {
+            Ok(Turn::Finished)
+        }
+    }
+    impl Drop for Last {
+        fn drop(&mut self) {
+            let existed = (self.vm.strong_count() > 0, self.memory.strong_count() > 0);
+            self.existed.send(existed).unwrap();
+        }
+    }
+
+    let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
+    let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
+    let log = Arc::new(Log::default());
+    let (existed, result) = mpsc::channel();
+    let host = log.host(&memory);
+    let backend = Last {
+        budget: DataBudget::new(1, || {}),
+        vm: Arc::downgrade(&log),
+        memory: Arc::downgrade(&memory),
+        existed,
+    };
+    drop((log, memory));
+    let thread = DeviceThread::new().unwrap();
+    let device = VirtioPci::new(host, &thread, &Rng::description(), |_, _| {
+        Ok(Box::new(backend))
+    });
+    drop(thread);
+    drop(device.unwrap());
+    assert_eq!(result.try_recv(), Ok((true, true)));
+}
+
+/// Until the last moment, the I/O counts as in flight. A reset could follow at once, and must
+/// find the request to drop it. The next VM could, and must be able to open the file.
+#[test]
+fn io_ends_after_everything_it_used_is_released() {
+    /// Looks at something when the VM is released.
+    struct Vm(mpsc::Sender<bool>, Arc<OnceLock<IoTracker>>);
+    impl Drop for Vm {
+        fn drop(&mut self) {
+            self.0.send(self.1.get().unwrap().has_io()).unwrap();
+        }
+    }
+    /// Looks at the file when the waits end.
+    struct Waiter(mpsc::Sender<bool>, Weak<OwnedFd>);
+    impl Wake for Waiter {
+        fn wake(&self) {
+            self.0.send(self.1.strong_count() == 0).unwrap();
+        }
+    }
+
+    let request = {
+        let mut disk = LoneDisk::with_request();
+        // First, or the device returns the request to the guest.
+        disk.stop();
+        disk.state.finish_one();
+        disk.state.finished.lock().unwrap().pop().unwrap().1
+    };
+    let tracker = Arc::<OnceLock<_>>::default();
+    let (has_io, had_io) = mpsc::channel();
+    let vm = Arc::new(Vm(has_io, Arc::clone(&tracker)));
+    let tracker = tracker.get_or_init(|| IoTracker::new(Signal::new().unwrap(), vm));
+    let file: Arc<OwnedFd> = Arc::new(File::open("/dev/null").unwrap().into());
+    let (closed, was_closed) = mpsc::channel();
+    let waiter = Arc::new(Waiter(closed, Arc::downgrade(&file)));
+    let weak: Weak<dyn Wake> = Arc::<Waiter>::downgrade(&waiter);
+    let mut work = HostWork::new(weak);
+    let io = tracker.begin(request, &file);
+    drop(file);
+    tracker.wait(work.wait_for_io(SLOT));
+    // Now the I/O has the last references.
+    tracker.close();
+    io.finish(|_| assert!(tracker.has_io(), "the request comes too late"));
+    assert_eq!(had_io.try_recv(), Ok(true));
+    assert_eq!(was_closed.try_recv(), Ok(true));
+    assert!(work.io[0].is_done());
+}
+
+/// The I/O has ended, whatever happens to the request.
+#[test]
+fn a_panic_at_the_end_of_io_does_not_keep_the_reset_waiting() {
+    for vm_ends in [false, true] {
+        let mut disk = LoneDisk::with_request();
+        disk.write(common::STATUS, &[0]);
+        disk.apply_registers();
+        let (_, io) = disk.state.in_flight.lock().unwrap().pop().unwrap();
+        let file = disk.state.file.lock().unwrap().clone();
+        let device = (!vm_ends).then_some(disk.device);
+        let end = || io.finish(|_| panic!("expected in this test"));
+        assert!(catch_unwind(AssertUnwindSafe(end)).is_err());
+        wait_until("the reset", || disk.work.io[0].is_done());
+        assert_eq!(file.upgrade().is_none(), vm_ends);
+        drop(device);
+    }
 }
 
 /// Several vCPUs turn the bus master bit on and off, while the driver has requests all the

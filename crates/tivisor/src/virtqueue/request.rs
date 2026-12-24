@@ -32,7 +32,9 @@ pub(crate) enum Written<'a> {
 ///
 /// The way back to the guest is [`Request::finish`]. A request that is dropped is not
 /// returned. That is correct only when the queue is dropped too, as in a reset.
-/// A request must not be passed to `std::mem::forget`: its changed pages would be lost.
+/// A request must not be passed to `std::mem::forget`: its changed pages would be lost. The
+/// only exception is I/O whose end is not known, whose request and RAM have to stay forever
+/// (`IoInFlight`). Then the VM is never saved, and there is no next one.
 #[derive(Debug)]
 pub(crate) struct Request {
     memory: Arc<GuestMemory>,

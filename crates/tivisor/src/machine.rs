@@ -67,8 +67,9 @@ pub struct Config {
     pub clock_offset: i32,
     /// Adds more devices.
     pub add_devices: AddDevices,
-    /// Called for every event on the thread that calls [`Machine::run`], under the
-    /// conditions of [`Control::on_event`]. It must not wait for a [`MachineHandle`].
+    /// Called for every event, always during [`Machine::run`] and on the thread that calls it.
+    /// The conditions are those of [`Control::on_event`], and it must not wait for a
+    /// [`MachineHandle`]. The errors of the other functions cause no event.
     pub on_event: Box<dyn FnMut(Event) + Send>,
 }
 
@@ -106,12 +107,12 @@ pub enum MachineError {
     /// turned its power off.
     NotEnded(NotEnded),
     /// I/O of the last VM did not finish in time. It could still write to the RAM or to a
-    /// disk, so there must not be another VM (S-R1).
+    /// disk, so there must not be another VM, and nobody else may use the disks (S-R1, D-37).
     IoNotFinished {
         /// The PCI slots of the devices.
         slots: Vec<u8>,
     },
-    /// Something still uses the last VM, so there must not be another one.
+    /// Something still uses the last VM, so the same is true.
     StillInUse,
 }
 
@@ -135,9 +136,9 @@ impl fmt::Display for MachineError {
             Self::NotEnded(e) => write!(f, "cannot end the VM: {e}"),
             Self::IoNotFinished { slots } => write!(
                 f,
-                "cannot reset the VM: I/O of the devices in PCI slots {slots:?} is not finished"
+                "the devices in PCI slots {slots:?} still have unfinished I/O of the last VM"
             ),
-            Self::StillInUse => write!(f, "cannot reset the VM: something still uses it"),
+            Self::StillInUse => write!(f, "something still uses the last VM"),
         }
     }
 }
@@ -250,16 +251,14 @@ impl Leaving {
         kept
     }
 
-    /// Why there is no next VM. If `limited`, the event about it is sent at most once a
-    /// minute for each device.
-    fn error(&mut self, limited: bool) -> MachineError {
+    /// What is left.
+    fn error(&self) -> MachineError {
         let mut slots: Vec<_> = self.io.iter().map(|io| io.slot).collect();
         slots.sort_unstable();
         slots.dedup();
         if slots.is_empty() {
             return MachineError::StillInUse;
         }
-        self.kept.limits.report_unfinished_io(&slots, limited);
         MachineError::IoNotFinished { slots }
     }
 }
@@ -344,11 +343,14 @@ impl Shared {
     /// reference can take long.
     fn wait_until_gone(&self, mut is_gone: impl FnMut() -> bool, timeout: Duration) -> Wait {
         const LONGEST: Duration = Duration::from_millis(20);
-        let deadline = Instant::now() + timeout;
+        // Without one if it is too far in the future.
+        let deadline = Instant::now().checked_add(timeout);
         let mut interval = Duration::from_micros(100);
         loop {
             // Before the other reasons, so that the last look is after the deadline.
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.map_or(Duration::MAX, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
             if is_gone() {
                 return Wait::Gone;
             }
@@ -724,6 +726,20 @@ impl Machine {
     /// Only this machine waits. The disks of the VM must therefore not be given to another VM
     /// before [`Self::wait_until_unused`] has succeeded or this process has ended (D-37).
     pub fn run(&mut self) -> Result<End, MachineError> {
+        let result = self.run_vms();
+        let kept = match &mut self.stage {
+            Stage::Empty(kept) => Some(kept),
+            Stage::Leaving(last) => Some(&mut last.kept),
+            // These have not run.
+            Stage::Built(_) | Stage::InUse => None,
+        };
+        if let Some(kept) = kept {
+            kept.limits.report_last_failures();
+        }
+        result
+    }
+
+    fn run_vms(&mut self) -> Result<End, MachineError> {
         let shared = Arc::clone(&self.shared);
         let _finish = Finish(Arc::clone(&shared));
         // The guest can cause many resets. This delays them (D-28). Nothing of a VM exists
@@ -787,7 +803,8 @@ impl Machine {
 
     /// After [`Self::run`] has returned, waits until nothing of the VM is left: no I/O is in
     /// flight, and nobody uses its RAM or its disks. If that takes longer than `timeout`,
-    /// this fails like [`Self::run`] and can be called again.
+    /// this fails like [`Self::run`], but without an event, and can be called again.
+    /// [`Duration::MAX`] stands for no limit.
     ///
     /// If the machine has not run yet, there is nothing to wait for.
     pub fn wait_until_unused(&mut self, timeout: Duration) -> Result<(), MachineError> {
@@ -797,7 +814,7 @@ impl Machine {
             Stage::Leaving(last) => match self.shared.wait_until_gone(|| last.is_gone(), timeout) {
                 Wait::Gone => Ok(()),
                 // The operator cannot end a machine that does not run.
-                Wait::Ended | Wait::TimedOut => Err(last.error(true)),
+                Wait::Ended | Wait::TimedOut => Err(last.error()),
             },
         }
     }
@@ -814,7 +831,13 @@ impl Machine {
         match wait {
             Wait::Gone => {}
             Wait::Ended => return Ok(false),
-            Wait::TimedOut => return Err(last.error(false)),
+            Wait::TimedOut => {
+                let error = last.error();
+                if let MachineError::IoNotFinished { slots } = &error {
+                    last.kept.limits.report_unfinished_io(slots);
+                }
+                return Err(error);
+            }
         }
         if let Stage::Leaving(last) = std::mem::replace(&mut self.stage, Stage::InUse) {
             self.stage = Stage::Empty(last.into_kept());

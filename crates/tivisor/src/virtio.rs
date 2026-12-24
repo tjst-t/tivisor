@@ -81,15 +81,19 @@ pub(crate) struct QueueLimits {
     pub(crate) budget: Arc<DataBudget>,
 }
 
-/// Why a device stopped. Only a reset by the guest makes it work again (S-Q5).
+/// Why a device stopped. Only a reset by the guest makes it work again, with one exception
+/// (S-Q5).
 #[derive(Debug)]
 pub(crate) enum Fault {
     /// The guest broke a rule of the queues.
     Violation(Violation),
     /// The host returned an error that cannot be told to the guest in another way.
     Host(io::Error),
-    /// The backend panicked in any of its methods, or returned a request to the wrong queue.
+    /// The backend panicked, or returned a request to the wrong queue.
     Bug,
+    /// The backend panicked in [`Backend::reset`]. The device does not work any more, also not
+    /// after another reset of it.
+    ResetFailed,
 }
 
 impl From<Violation> for Fault {
@@ -113,6 +117,10 @@ impl fmt::Display for Fault {
             Self::Violation(v) => write!(f, "the driver broke a rule: {v}"),
             Self::Host(e) => write!(f, "the host returned an error: {e}"),
             Self::Bug => write!(f, "a bug in the VMM"),
+            Self::ResetFailed => write!(
+                f,
+                "a bug in the VMM during the reset of the device, so only a reset of the VM helps"
+            ),
         }
     }
 }

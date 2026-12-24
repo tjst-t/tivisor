@@ -142,7 +142,8 @@ impl IoInFlight {
 
     /// Ends the I/O. The kernel no longer uses the buffers or the file.
     ///
-    /// `give` puts the request where [`super::Backend::process`] finds it. It must not wait.
+    /// `give` puts the request where [`super::Backend::process`] finds it. It must not wait. If
+    /// it panics, the I/O has ended anyway, but the guest gets the request back only by a reset.
     /// After the end of the VM nobody looks there, so that place must not exist longer than
     /// the backend and the threads for its I/O.
     #[cfg_attr(
@@ -150,20 +151,35 @@ impl IoInFlight {
         expect(dead_code, reason = "used by the first device with slow I/O")
     )]
     pub(crate) fn finish(mut self, give: impl FnOnce(Request)) {
-        let Some(Parts { request, file, _vm }) = self.parts.take() else {
+        let Some(parts) = self.parts.take() else {
             return;
         };
+        // The order matters, and stays the same after a panic in `give`, which drops the
+        // request. The variables are dropped in reverse order.
+        let _ended = Ended(&self.tracker);
+        let Parts {
+            request,
+            file: _file,
+            _vm,
+        } = parts;
         // First, because a reset can follow at once, and drops all finished requests.
         give(request);
-        drop((file, _vm));
-        let mut state = self.tracker.lock();
+    }
+}
+
+/// Counts one I/O as ended when it is dropped, after everything that the I/O used.
+struct Ended<'a>(&'a IoTracker);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
         state.in_flight -= 1;
         let ends_waits = state.in_flight == 0 && state.vm.is_none();
         drop(state);
         if ends_waits {
-            self.tracker.complete_waits();
+            self.0.complete_waits();
         }
-        self.tracker.0.signal.send();
+        self.0.0.signal.send();
     }
 }
 

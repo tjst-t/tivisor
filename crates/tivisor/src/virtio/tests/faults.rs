@@ -230,7 +230,7 @@ fn a_device_whose_reset_fails_never_works_again() {
     state.panic_in("reset");
     device.set_status(0);
     assert_eq!(device.status(), RUNNING | NEEDS_RESET);
-    assert_eq!(failure(&machine), "a bug in the VMM");
+    assert!(failure(&machine).contains("only a reset of the VM helps"));
     state.panic_in(None);
     let turns = state.turns.load(Ordering::SeqCst);
     for status in [0, RUNNING, 0] {

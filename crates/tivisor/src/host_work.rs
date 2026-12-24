@@ -140,8 +140,8 @@ impl fmt::Debug for FailureReporter {
     }
 }
 
-/// The other side of all [`FailureReporter`]s of a VM.
-#[derive(Debug, Default)]
+/// The other side of all [`FailureReporter`]s of a VM. The clones share the failures.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ReportedFailures(Failures);
 
 impl ReportedFailures {

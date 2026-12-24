@@ -141,10 +141,13 @@ fn contain<T>(f: impl FnOnce() -> T) -> Result<T, Fault> {
 
 /// The device without its PCI function. The device thread keeps it.
 struct Core {
+    /// First, because fields are dropped in this order. Whoever waits for the end of the VM
+    /// looks for the RAM and for KVM, which `memory` and `msix` keep. The backend must have
+    /// closed its files by then.
+    engine: EngineLock,
     memory: Arc<GuestMemory>,
     msix: Msix,
     registers: Mutex<Registers>,
-    engine: EngineLock,
     signal: Signal,
     io: IoTracker,
     failures: OnceLock<FailureReporter>,
@@ -176,10 +179,10 @@ impl Core {
                     // Only now may the guest see the end of the reset (S-Q4).
                     self.registers().reset();
                 }
-                Err(fault) => {
+                Err(_) => {
                     engine.unusable = true;
                     self.registers().refuse_reset();
-                    self.report(&fault);
+                    self.report(&Fault::ResetFailed);
                 }
             }
         }
@@ -462,9 +465,6 @@ impl VirtioPci {
         let core = thread.add(|signal| {
             let io = IoTracker::new(signal.clone(), host.keep_vm);
             Ok(Core {
-                memory: host.memory,
-                msix,
-                registers: Mutex::new(Registers::new(description, vectors)),
                 engine: EngineLock::new(Engine {
                     backend: create(signal.clone(), io.clone())?,
                     queues: Queues::default(),
@@ -473,6 +473,9 @@ impl VirtioPci {
                     resetting: false,
                     unusable: false,
                 }),
+                memory: host.memory,
+                msix,
+                registers: Mutex::new(Registers::new(description, vectors)),
                 signal,
                 io,
                 failures: OnceLock::new(),
