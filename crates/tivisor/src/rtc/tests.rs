@@ -1,4 +1,5 @@
 use super::*;
+use crate::device_state::random_numbers;
 
 /// 2026-12-24 08:54:31, a Thursday, and 0.25 s.
 const NOW: i128 = 1_798_102_471_250_000_000;
@@ -328,13 +329,7 @@ fn the_clock_can_start_with_an_offset() {
 
 #[test]
 fn no_sequence_of_accesses_panics() {
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut random = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
+    let mut random = random_numbers(0);
     let mut clock = new();
     let mut now = NOW;
     let mut set = 0;
@@ -356,9 +351,186 @@ fn no_sequence_of_accesses_panics() {
         for index in 0..128 {
             clock.get(index, now);
         }
-        if bits % 1000 == 0 {
+        if bits.is_multiple_of(1000) {
             now = NOW;
         }
     }
     assert!(set > 1000, "{set} is too tame");
+}
+
+/// Selects a register, and mostly writes a byte to it that is often valid.
+fn random_access(clock: &mut Registers, bits: u64, now: i128) {
+    let index = match bits & 7 {
+        0 => (bits >> 8) as u8 & 0x7f,
+        1 => A,
+        2 => B,
+        _ => TIME[(bits >> 8) as usize % 8],
+    };
+    let mask = [0xff, 0x7f, 0x11, 0x33][(bits >> 16) as usize % 4];
+    clock.index = index;
+    if bits & 0x700_0000 != 0 {
+        clock.write((bits >> 32) as u8 & mask, now);
+    }
+}
+
+#[test]
+fn a_restored_clock_behaves_like_the_saved_one() {
+    let mut kinds = [0; 3];
+    for seed in 0..1000 {
+        let mut random = random_numbers(seed);
+        let mut now = NOW;
+        let mut saved = Registers::new(Battery::new(random() as i32));
+        for _ in 0..random() % 100 {
+            let mut access = random();
+            if seed % 2 == 0 {
+                // Only registers A and B, so that no incomplete time stays forever.
+                access = access & !7 | (1 + (access >> 3 & 1));
+            }
+            random_access(&mut saved, access, now);
+            now += i128::from(random() % (1 << (random() % 40)));
+        }
+        let state = saved.state(now);
+        kinds[match state.time {
+            Time::Running => 0,
+            Time::Stopped(_) => 1,
+            Time::Written(_) => 2,
+        }] += 1;
+        assert_eq!(state.host_time, now);
+        let mut restored = Registers::from_state(&state).unwrap();
+        assert_eq!(restored, saved);
+        // At any later time, and also if the host is another one whose time is earlier.
+        for step in 0..100 {
+            let now = now + i128::from(random() as i64 >> (random() % 64));
+            assert_eq!(restored.read(now), saved.read(now), "{state:x?}");
+            for index in 0..128 {
+                assert_eq!(
+                    restored.get(index, now),
+                    saved.get(index, now),
+                    "{index:#x}"
+                );
+            }
+            let access = random();
+            random_access(&mut restored, access, now);
+            random_access(&mut saved, access, now);
+            assert_eq!(restored, saved, "step {step}");
+        }
+    }
+    assert!(kinds.iter().all(|n| *n > 20), "{kinds:?}");
+}
+
+/// Unlike all other clocks of the VM.
+#[test]
+fn a_restored_clock_shows_the_real_time() {
+    let mut clock = new();
+    clock.set(4, 0x10, NOW); // two hours ahead of the host
+    let state = clock.state(NOW);
+    let mut restored = Registers::from_state(&state).unwrap();
+    let later = NOW + 86_400 * SECOND + 3 * SECOND;
+    let time = [0x34, 0x54, 0x10, 6, 0x25, 0x12, 0x26, 0x20];
+    assert_eq!(restored.get_time(later), time);
+}
+
+#[test]
+fn a_state_that_the_clock_can_never_have_is_refused() {
+    let good = || {
+        let mut clock = new();
+        clock.set(0x40, 0x77, NOW);
+        clock.state(NOW)
+    };
+    let limit = i128::from(LIMIT) * SECOND;
+    let stopped = |time| {
+        move |s: &mut RtcState| {
+            s.b |= B_SET;
+            s.time = time;
+        }
+    };
+    type Change = Box<dyn Fn(&mut RtcState)>;
+    let valid: [Change; 9] = [
+        Box::new(|s| s.index = 127),
+        Box::new(|s| s.a = 0x2f),
+        Box::new(|s| s.b = 0x7f),
+        Box::new(stopped(Time::Stopped(-LIMIT))),
+        Box::new(stopped(Time::Stopped(LIMIT))),
+        Box::new(stopped(Time::Written([0xff; 8]))),
+        Box::new(stopped(Time::Written([1; 8]))),
+        // The guest has written only a part of the date.
+        Box::new(|s| s.time = Time::Written([0, 0, 0, 1, 0x31, 0x02, 0x26, 0x20])),
+        Box::new(move |s| (s.offset, s.host_time) = (-limit, limit)),
+    ];
+    for (i, change) in valid.iter().enumerate() {
+        let mut state = good();
+        change(&mut state);
+        let mut clock = Registers::from_state(&state).unwrap_or_else(|e| panic!("{i}: {e}"));
+        assert_eq!(clock.state(state.host_time), state);
+        // No arithmetic overflows.
+        for index in 0..128 {
+            for now in [NOW, i64::MIN.into(), i64::MAX.into()] {
+                clock.get(index, now);
+            }
+        }
+        clock.set(B, B_24_HOURS, NOW);
+        clock.set_time([1; 8], NOW);
+        assert_eq!(clock.get_time(NOW)[..3], [1; 3]);
+    }
+
+    let wrong: [(&str, Change); 14] = [
+        (
+            "number of the selected register",
+            Box::new(|s| s.index = 128),
+        ),
+        ("register A", Box::new(|s| s.a = 0xa6)),
+        ("register B", {
+            let stop = stopped(Time::Stopped(0));
+            Box::new(move |s| {
+                stop(s);
+                s.b |= B_UPDATE_INTERRUPT;
+            })
+        }),
+        ("time", Box::new(stopped(Time::Running))),
+        ("time", Box::new(|s| s.a = DIVIDER_RESET)),
+        ("time", Box::new(|s| s.time = Time::Stopped(0))),
+        ("time", Box::new(|s| s.time = Time::Written([1; 8]))),
+        ("time", Box::new(stopped(Time::Stopped(LIMIT + 1)))),
+        ("time", Box::new(stopped(Time::Stopped(i64::MIN)))),
+        (
+            "difference to the host",
+            Box::new(move |s| s.offset = limit + 1),
+        ),
+        ("difference to the host", Box::new(|s| s.offset = i128::MIN)),
+        ("memory", Box::new(|s| s.memory[usize::from(CENTURY)] = 1)),
+        ("memory", Box::new(|s| s.memory[usize::from(D)] = 1)),
+        ("time of the host", Box::new(|s| s.host_time = i128::MAX)),
+    ];
+    for (item, change) in wrong {
+        let mut state = good();
+        change(&mut state);
+        let device = "real-time clock";
+        assert_eq!(
+            Registers::from_state(&state),
+            Err(InvalidState { device, item }),
+            "{state:x?}"
+        );
+    }
+}
+
+#[test]
+fn the_device_gives_and_takes_its_state() {
+    let clock = |offset| Rtc(Mutex::new(Registers::new(Battery::new(offset))));
+    let saved = clock(5000);
+    assert_eq!(Device::write(&saved, 0, &[0x40, 0x77]), None);
+    let before = host_time();
+    let mut state = saved.state();
+    assert!((before..=host_time()).contains(&state.host_time));
+    assert_eq!((state.index, state.memory[0x40]), (0x40, 0x77));
+    assert_eq!(state.offset, 5000 * SECOND);
+
+    let restored = clock(0);
+    restored.set_state(&state).unwrap();
+    let same = |a: &Rtc, b: &Rtc| *a.0.lock().unwrap() == *b.0.lock().unwrap();
+    assert!(same(&restored, &saved));
+    // After an error, nothing has changed.
+    state.offset = 0;
+    state.index = 0x80;
+    restored.set_state(&state).unwrap_err();
+    assert!(same(&restored, &saved));
 }

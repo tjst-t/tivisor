@@ -3,12 +3,16 @@
 //! The registers follow the data sheet of the MC146818, at the ports that PCs use. The
 //! clock follows the time of the host in UTC. When the guest sets it, only the difference
 //! to the host changes. There are no interrupts, so the flags in register C stay 0.
+//!
+//! A restored VM has the same difference to the host as before. Its clock therefore shows the
+//! real time, although the other clocks continue from the moment of the save (D-7).
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
+use crate::device_state::InvalidState;
 
 /// Port that selects a register. The next port accesses that register.
 pub(crate) const PORT: u16 = 0x70;
@@ -55,6 +59,10 @@ const DAYS_IN_400_YEARS: i64 = 400 * 365 + 97;
 /// The time registers: seconds, minutes, hours, day of the week, day, month, year and
 /// century.
 type TimeBytes = [u8; TIME.len()];
+
+/// The highest possible distance of any time to 1970 or to the host, in seconds. A guest can
+/// set the years 0 to 9999, and this is twice as much.
+const LIMIT: i64 = 20_000 * 366 * DAY;
 
 /// Days from 1970-01-01 to the first day of the month.
 fn days_before(year: i64, month: i64) -> i64 {
@@ -151,16 +159,17 @@ fn decode(bytes: TimeBytes, b: u8) -> Option<i64> {
     Some(days * DAY + hour * 3600 + number(minute, 0, 59)? * 60 + number(second, 0, 59)?)
 }
 
-/// What the time registers contain.
-#[derive(Debug, Clone, Copy)]
-enum Time {
+/// What the time registers contain. The bytes are seconds, minutes, hours, day of the week,
+/// day, month, year and century, in the format that register B selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Time {
     /// The time of the host plus the offset.
     Running,
     /// The guest has stopped updates. The registers keep this many seconds since 1970.
     Stopped(i64),
     /// Bytes from the guest that do not count yet, because updates are stopped or because
     /// they are no valid time. A date can be invalid until all of it is written.
-    Written(TimeBytes),
+    Written([u8; 8]),
 }
 
 /// The part with a battery. It has to survive a reset of the VM (S-L3).
@@ -187,8 +196,29 @@ impl Battery {
     }
 }
 
-/// The state of the device. `now` is always the time of the host, in nanoseconds since
+/// The state of the clock, for saving and restoring a VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RtcState {
+    /// Number of the selected register, without the bit that masks NMIs.
+    pub index: u8,
+    /// Register A, without the bit for an update in progress.
+    pub a: u8,
+    /// Register B.
+    pub b: u8,
+    /// The registers of the time.
+    pub time: Time,
+    /// Guest time minus host time, in nanoseconds.
+    pub offset: i128,
+    /// The memory with a battery. The places of the clock's own registers are 0.
+    pub memory: [u8; 128],
+    /// The time of the host when the state was taken, in nanoseconds since 1970. The clock
+    /// does not need it. It tells how much time has passed since then.
+    pub host_time: i128,
+}
+
+/// The registers. `now` is always the time of the host, in nanoseconds since
 /// 1970.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Registers {
     battery: Battery,
     index: u8,
@@ -206,6 +236,71 @@ impl Registers {
             b: B_24_HOURS,
             time: Time::Running,
         }
+    }
+
+    fn state(&self, now: i128) -> RtcState {
+        // Names all fields, so that none can be forgotten.
+        let Self {
+            battery: Battery { offset, memory },
+            index,
+            a,
+            b,
+            time,
+        } = self;
+        RtcState {
+            index: *index,
+            a: *a,
+            b: *b,
+            time: *time,
+            offset: *offset,
+            memory: *memory,
+            host_time: now,
+        }
+    }
+
+    fn from_state(state: &RtcState) -> Result<Self, InvalidState> {
+        // Names all fields, so that none can be forgotten.
+        let &RtcState {
+            index,
+            a,
+            b,
+            time,
+            offset,
+            memory,
+            host_time,
+        } = state;
+        let registers = Self {
+            battery: Battery { offset, memory },
+            index,
+            a,
+            b,
+            time,
+        };
+        let limit = i128::from(LIMIT) * SECOND;
+        let stopped = registers.stopped();
+        let time_fits = match time {
+            Time::Running => !stopped,
+            Time::Stopped(seconds) => stopped && (-LIMIT..=LIMIT).contains(&seconds),
+            // While the clock runs, a valid time takes effect at once.
+            Time::Written(bytes) => stopped || decode(bytes, b).is_none(),
+        };
+        let own = |i: &u8| TIME.contains(i) || (A..=D).contains(i);
+        InvalidState::check(
+            "real-time clock",
+            &[
+                (index < 128, "number of the selected register"),
+                (a & A_UPDATE_IN_PROGRESS == 0, "register A"),
+                (b & B_SET == 0 || b & B_UPDATE_INTERRUPT == 0, "register B"),
+                (time_fits, "time"),
+                ((-limit..=limit).contains(&offset), "difference to the host"),
+                (
+                    (0..128).filter(own).all(|i| memory[usize::from(i)] == 0),
+                    "memory",
+                ),
+                ((-limit..=limit).contains(&host_time), "time of the host"),
+            ],
+        )?;
+        Ok(registers)
     }
 
     /// Reads the selected register.
@@ -328,6 +423,19 @@ impl Rtc {
         let device = Arc::new(Self(Mutex::new(Registers::new(battery))));
         editor.add_ports(PORT, PORTS.into(), Arc::<Self>::clone(&device))?;
         Ok(device)
+    }
+
+    /// Takes the state while all vCPUs are stopped.
+    pub fn state(&self) -> RtcState {
+        let registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        registers.state(host_time())
+    }
+
+    /// Continues with a state, before any vCPU has run.
+    pub fn set_state(&self, state: &RtcState) -> Result<(), InvalidState> {
+        let registers = Registers::from_state(state)?;
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = registers;
+        Ok(())
     }
 
     /// What the next VM begins with (S-L3). No vCPU may use the device any more.

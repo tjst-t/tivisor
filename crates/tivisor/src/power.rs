@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
+use crate::device_state::InvalidState;
 use crate::interrupts::{Interrupts, IrqLine};
 use crate::pm_timer::{self, PmTimer};
 
@@ -44,8 +45,22 @@ const SCI_ENABLE: u16 = 1 << 0;
 const BUS_MASTER_RELOAD: u16 = 1 << 1;
 const SLEEP_TYPE_SHIFT: u32 = 10;
 const SLEEP_TYPE: u16 = 0b111 << SLEEP_TYPE_SHIFT;
+/// The bits that keep what the guest writes.
+const CONTROL_STORED: u16 = BUS_MASTER_RELOAD | SLEEP_TYPE;
 /// Always reads as 0.
 const SLEEP_ENABLE: u16 = 1 << 13;
+
+/// The state of the PM1 registers, for saving and restoring a VM. The timer belongs to the
+/// clocks of the VM ([`PowerManagement::timer`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pm1State {
+    /// The events that have happened.
+    pub status: u16,
+    /// The events that cause an interrupt.
+    pub enable: u16,
+    /// The control register, without the bits that are always 0 or 1.
+    pub control: u16,
+}
 
 /// What the guest asked for with a write.
 #[derive(Debug, PartialEq, Eq)]
@@ -64,6 +79,43 @@ struct Registers {
 }
 
 impl Registers {
+    fn state(&self) -> Pm1State {
+        // Names all fields, so that none can be forgotten.
+        let &Self {
+            status,
+            enable,
+            control,
+        } = self;
+        Pm1State {
+            status,
+            enable,
+            control,
+        }
+    }
+
+    fn from_state(state: &Pm1State) -> Result<Self, InvalidState> {
+        // Names all fields, so that none can be forgotten.
+        let &Pm1State {
+            status,
+            enable,
+            control,
+        } = state;
+        InvalidState::check(
+            "power management",
+            &[
+                // Nothing raises another event.
+                (status & !POWER_BUTTON == 0, "status"),
+                (enable & !EVENTS == 0, "enabled events"),
+                (control & !CONTROL_STORED == 0, "control"),
+            ],
+        )?;
+        Ok(Self {
+            status,
+            enable,
+            control,
+        })
+    }
+
     fn read(&self, offset: usize, data: &mut [u8]) {
         let bytes = bytes([self.status, self.enable, self.control | SCI_ENABLE]);
         for (to, from) in data.iter_mut().zip(bytes.iter().skip(offset)) {
@@ -82,7 +134,7 @@ impl Registers {
         let control = word(4);
         self.status &= !word(0);
         self.enable = word(2) & EVENTS;
-        self.control = control & (BUS_MASTER_RELOAD | SLEEP_TYPE);
+        self.control = control & CONTROL_STORED;
         // No other bit matters, not even SCI_EN, which firmware can write as 0.
         let sleep_type = ((control & SLEEP_TYPE) >> SLEEP_TYPE_SHIFT) as u8;
         (control & SLEEP_ENABLE != 0).then_some(match sleep_type {
@@ -113,7 +165,10 @@ struct State {
 ///
 /// It keeps the VM alive like every device with an [`IrqLine`], so whoever controls the
 /// VM has to drop it when the VM ends.
-pub struct PowerManagement(Mutex<State>);
+pub struct PowerManagement {
+    state: Mutex<State>,
+    timer: Arc<PmTimer>,
+}
 
 impl fmt::Debug for PowerManagement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -128,15 +183,42 @@ impl PowerManagement {
         let sci = interrupts
             .line(SCI_INPUT)
             .expect("the IOAPIC has an input for the SCI");
-        let device = Arc::new(Self(Mutex::new(State {
-            registers: Registers::default(),
-            sci,
-        })));
+        let device = Arc::new(Self::new(sci));
         editor.add_ports(PM1_EVENT, LEN as u32, Arc::<Self>::clone(&device))?;
         // A device of its own, so that reading it never waits for the lock above (S-A2).
-        editor.add_ports(PM_TIMER, pm_timer::LEN.into(), Arc::new(PmTimer::new()))?;
+        editor.add_ports(PM_TIMER, pm_timer::LEN.into(), device.timer())?;
         editor.add_ports(KEYBOARD_COMMAND, 1, Arc::new(KeyboardReset))?;
         Ok(device)
+    }
+
+    fn new(sci: IrqLine) -> Self {
+        Self {
+            state: Mutex::new(State {
+                registers: Registers::default(),
+                sci,
+            }),
+            timer: Arc::new(PmTimer::new()),
+        }
+    }
+
+    /// The timer, whose state has to be taken together with the other clocks (S-L1).
+    pub(crate) fn timer(&self) -> Arc<PmTimer> {
+        Arc::clone(&self.timer)
+    }
+
+    /// Takes the state while all vCPUs are stopped. The power button can still be pressed
+    /// afterwards, which is then not part of the state.
+    pub fn state(&self) -> Pm1State {
+        self.lock().registers.state()
+    }
+
+    /// Continues with a state, before any vCPU has run. This also sets the interrupt line.
+    pub fn set_state(&self, state: &Pm1State) -> Result<(), InvalidState> {
+        let registers = Registers::from_state(state)?;
+        let mut state = self.lock();
+        state.registers = registers;
+        state.update_sci();
+        Ok(())
     }
 
     /// Presses the power button, which asks the guest to shut down.
@@ -151,7 +233,7 @@ impl PowerManagement {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -179,7 +261,7 @@ impl Device for PowerManagement {
 }
 
 /// The port of a keyboard controller that does not exist. It reads as all ones, as
-/// without a device.
+/// without a device. It has no state.
 struct KeyboardReset;
 
 impl Device for KeyboardReset {
@@ -388,5 +470,131 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Two devices of one VM. Each has an interrupt input of its own, so that they do not
+    /// disturb each other.
+    fn two_devices() -> [PowerManagement; 2] {
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
+        let vm = vm.unwrap().build();
+        [SCI_INPUT, 10].map(|input| PowerManagement::new(vm.interrupts().line(input).unwrap()))
+    }
+
+    fn sci_is_active(power: &PowerManagement) -> bool {
+        power.lock().sci.is_active()
+    }
+
+    fn read_all(power: &PowerManagement) -> [u8; LEN] {
+        let mut data = [0xff; LEN];
+        assert_eq!(power.read(0, &mut data), None);
+        data
+    }
+
+    fn random_access(power: &PowerManagement, bits: u64) -> Option<ConfigChange> {
+        if bits & 0x30 == 0 {
+            power.press_power_button();
+            return None;
+        }
+        let (offset, len) = ((bits & 7) % 6, 1 + (bits >> 3 & 1) as usize);
+        power.write(offset, &bits.to_le_bytes()[4..4 + len])
+    }
+
+    #[test]
+    fn a_restored_device_behaves_like_the_saved_one() {
+        let [saved, restored] = two_devices();
+        let mut active = 0;
+        for seed in 0..1000 {
+            let mut random = crate::device_state::random_numbers(seed);
+            saved.set_state(&Pm1State::default()).unwrap();
+            // What this one has now must not matter.
+            for _ in 0..random() % 50 {
+                random_access(&saved, random());
+            }
+            let state = saved.state();
+            restored.set_state(&state).unwrap();
+            assert_eq!(restored.state(), state);
+            active += u32::from(sci_is_active(&saved));
+            for _ in 0..20 {
+                assert_eq!(read_all(&restored), read_all(&saved), "{state:x?}");
+                assert_eq!(
+                    sci_is_active(&restored),
+                    sci_is_active(&saved),
+                    "{state:x?}"
+                );
+                let access = random();
+                assert_eq!(
+                    random_access(&restored, access),
+                    random_access(&saved, access)
+                );
+            }
+        }
+        assert!((50..950).contains(&active), "{active}");
+    }
+
+    #[test]
+    fn a_state_that_the_registers_can_never_have_is_refused() {
+        let [power, _] = two_devices();
+        let good = Pm1State {
+            status: POWER_BUTTON,
+            enable: EVENTS,
+            control: CONTROL_STORED,
+        };
+        power.set_state(&good).unwrap();
+        for bit in (0..16).map(|bit| 1 << bit) {
+            let mut wrong = Vec::new();
+            if bit != POWER_BUTTON {
+                wrong.push((
+                    "status",
+                    Pm1State {
+                        status: bit,
+                        ..good
+                    },
+                ));
+            }
+            if bit & EVENTS == 0 {
+                wrong.push((
+                    "enabled events",
+                    Pm1State {
+                        enable: bit,
+                        ..good
+                    },
+                ));
+            }
+            if bit & CONTROL_STORED == 0 {
+                wrong.push((
+                    "control",
+                    Pm1State {
+                        control: bit,
+                        ..good
+                    },
+                ));
+            }
+            for (item, state) in wrong {
+                let device = "power management";
+                assert_eq!(power.set_state(&state), Err(InvalidState { device, item }));
+                assert_eq!(power.state(), good, "unchanged");
+            }
+        }
+    }
+
+    #[test]
+    fn the_timer_of_the_guest_is_the_one_that_can_be_saved() {
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
+        let vm = vm.unwrap().build();
+        let (bus, mut editor) = DeviceBus::new(map);
+        let power = PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
+        let read = |device: &dyn Fn(&mut [u8])| {
+            let mut data = [0; 4];
+            device(&mut data);
+            u32::from_le_bytes(data)
+        };
+        let of_the_owner = || read(&|data| assert_eq!(power.timer().read(0, data), None));
+        let before = of_the_owner();
+        let of_the_guest = read(&|data| assert_eq!(bus.port_read(PM_TIMER, data), None));
+        assert!((before..=of_the_owner()).contains(&of_the_guest));
     }
 }

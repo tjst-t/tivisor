@@ -272,6 +272,13 @@ impl IrqLine {
     }
 }
 
+#[cfg(test)]
+impl IrqLine {
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
 impl Drop for IrqLine {
     fn drop(&mut self) {
         self.set(false);

@@ -18,6 +18,7 @@ pub mod clock;
 pub mod config_space;
 pub mod control;
 mod cpuid;
+pub mod device_state;
 mod dirty;
 mod ending;
 pub mod host;

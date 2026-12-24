@@ -7,6 +7,7 @@ use std::io::Write;
 use std::sync::{Mutex, PoisonError};
 
 use crate::bus::{ConfigChange, Device};
+use crate::device_state::InvalidState;
 use crate::interrupts::IrqLine;
 
 /// First I/O port of the first serial port of a PC.
@@ -16,12 +17,14 @@ pub const COM1_IRQ: u8 = 4;
 /// Number of I/O ports of a UART.
 pub const PORTS: u32 = 8;
 
+const IER_BITS: u8 = 0x0f;
 const IER_TRANSMITTER_EMPTY: u8 = 1 << 1;
 const IIR_NONE: u8 = 0x01;
 const IIR_TRANSMITTER_EMPTY: u8 = 0x02;
 const IIR_FIFO_ENABLED: u8 = 0xc0;
 const FCR_ENABLE: u8 = 1 << 0;
 const LCR_DIVISOR_ACCESS: u8 = 1 << 7;
+const MCR_BITS: u8 = 0x1f;
 /// PCs connect the interrupt only while this output is active.
 const MCR_OUT2: u8 = 1 << 3;
 const MCR_LOOPBACK: u8 = 1 << 4;
@@ -29,6 +32,26 @@ const MCR_LOOPBACK: u8 = 1 << 4;
 const LSR_TRANSMITTER_EMPTY: u8 = 0x60;
 /// Carrier detect, data set ready and clear to send: a terminal is connected.
 const MSR_CONNECTED: u8 = 0xb0;
+
+/// The state of a UART, for saving and restoring a VM. Bytes that were sent are already in the
+/// output, so nothing of them is left here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SerialState {
+    /// The divisor of the baud rate, which has no effect.
+    pub divisor: [u8; 2],
+    /// The interrupt enable register (IER).
+    pub interrupt_enable: u8,
+    /// Whether the FIFOs are enabled, which is the only bit of the FCR that is stored.
+    pub fifo_enabled: bool,
+    /// The line control register (LCR).
+    pub line_control: u8,
+    /// The modem control register (MCR).
+    pub modem_control: u8,
+    /// The scratch register.
+    pub scratch: u8,
+    /// The transmitter became empty and nobody has read that from the IIR yet.
+    pub transmitter_event: bool,
+}
 
 struct Registers<W> {
     output: W,
@@ -64,6 +87,68 @@ impl<W: Write + Send> Serial<W> {
             scratch: 0,
             transmitter_event: false,
         }))
+    }
+
+    /// Takes the state while all vCPUs are stopped.
+    pub fn state(&self) -> SerialState {
+        let registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Names all fields, so that none can be forgotten.
+        let &Registers {
+            output: _,
+            // Follows from the others.
+            irq: _,
+            divisor,
+            interrupt_enable,
+            fifo_enabled,
+            line_control,
+            modem_control,
+            scratch,
+            transmitter_event,
+        } = &*registers;
+        SerialState {
+            divisor,
+            interrupt_enable,
+            fifo_enabled,
+            line_control,
+            modem_control,
+            scratch,
+            transmitter_event,
+        }
+    }
+
+    /// Continues with a state, before any vCPU has run. The output stays the same. This also
+    /// sets the interrupt line.
+    pub fn set_state(&self, state: &SerialState) -> Result<(), InvalidState> {
+        // Names all fields, so that none can be forgotten.
+        let &SerialState {
+            divisor,
+            interrupt_enable,
+            fifo_enabled,
+            line_control,
+            modem_control,
+            scratch,
+            transmitter_event,
+        } = state;
+        InvalidState::check(
+            "serial port",
+            &[
+                (
+                    interrupt_enable & !IER_BITS == 0,
+                    "interrupt enable register",
+                ),
+                (modem_control & !MCR_BITS == 0, "modem control register"),
+            ],
+        )?;
+        let mut registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        registers.divisor = divisor;
+        registers.interrupt_enable = interrupt_enable;
+        registers.fifo_enabled = fifo_enabled;
+        registers.line_control = line_control;
+        registers.modem_control = modem_control;
+        registers.scratch = scratch;
+        registers.transmitter_event = transmitter_event;
+        registers.update_irq();
+        Ok(())
     }
 }
 
@@ -105,11 +190,11 @@ impl<W: Write> Registers<W> {
                 if enabled & IER_TRANSMITTER_EMPTY != 0 {
                     self.transmitter_event = true;
                 }
-                self.interrupt_enable = value & 0x0f;
+                self.interrupt_enable = value & IER_BITS;
             }
             2 => self.fifo_enabled = value & FCR_ENABLE != 0,
             3 => self.line_control = value,
-            4 => self.modem_control = value & 0x1f,
+            4 => self.modem_control = value & MCR_BITS,
             7 => self.scratch = value,
             // The status registers are read-only.
             _ => {}
@@ -181,6 +266,11 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+    use crate::address_map::AddressMap;
+    use crate::device_state::random_numbers;
+    use crate::host::Host;
+    use crate::topology::Topology;
+    use crate::vm::VmBuilder;
 
     struct Sink(mpsc::Sender<u8>);
 
@@ -283,5 +373,120 @@ mod tests {
         drop(output);
         write(&serial, 0, b'a');
         assert_eq!(read(&serial, 5), 0x60);
+    }
+
+    /// Two UARTs of one VM, each with an interrupt input of its own.
+    fn connected() -> [(Serial<Sink>, mpsc::Receiver<u8>); 2] {
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
+        let vm = vm.unwrap().build();
+        [COM1_IRQ, 3].map(|input| {
+            let (sender, output) = mpsc::channel();
+            let line = vm.interrupts().line(input);
+            assert!(line.is_some());
+            (Serial::new(Sink(sender), line), output)
+        })
+    }
+
+    fn irq_is_active(serial: &Serial<Sink>) -> bool {
+        serial.0.lock().unwrap().irq.as_ref().unwrap().is_active()
+    }
+
+    /// Accesses a register, and returns what was read.
+    fn random_access(serial: &Serial<Sink>, bits: u64) -> Option<u8> {
+        let register = bits & 7;
+        if bits & 0x18 == 0 {
+            return Some(read(serial, register));
+        }
+        // Often what a driver uses.
+        let value = match bits >> 8 & 3 {
+            0 => (bits >> 16) as u8,
+            1 => 0x0b,
+            _ => 0x02,
+        };
+        write(serial, register, value);
+        None
+    }
+
+    #[test]
+    fn a_restored_uart_behaves_like_the_saved_one() {
+        let [(saved, saved_output), (restored, restored_output)] = connected();
+        let mut active = 0;
+        for seed in 0..1000 {
+            let mut random = random_numbers(seed);
+            saved.set_state(&SerialState::default()).unwrap();
+            for _ in 0..random() % 50 {
+                random_access(&saved, random());
+            }
+            let state = saved.state();
+            assert_eq!(saved.state(), state, "taking it changes nothing");
+            restored.set_state(&state).unwrap();
+            assert_eq!(restored.state(), state);
+            assert_eq!(
+                restored_output.try_iter().count(),
+                0,
+                "nothing is sent again"
+            );
+            saved_output.try_iter().for_each(drop);
+            active += u32::from(irq_is_active(&saved));
+            for _ in 0..20 {
+                assert_eq!(
+                    irq_is_active(&restored),
+                    irq_is_active(&saved),
+                    "{state:x?}"
+                );
+                let access = random();
+                assert_eq!(
+                    random_access(&restored, access),
+                    random_access(&saved, access)
+                );
+            }
+            for register in 0..8 {
+                assert_eq!(read(&restored, register), read(&saved, register));
+            }
+            let sent: Vec<_> = saved_output.try_iter().collect();
+            assert_eq!(restored_output.try_iter().collect::<Vec<_>>(), sent);
+        }
+        assert!((50..950).contains(&active), "{active}");
+    }
+
+    #[test]
+    fn a_state_with_bits_that_do_not_exist_is_refused() {
+        let (serial, _output) = serial();
+        let good = SerialState {
+            divisor: [0xff; 2],
+            interrupt_enable: 0x0f,
+            fifo_enabled: true,
+            line_control: 0xff,
+            modem_control: 0x1f,
+            scratch: 0xff,
+            transmitter_event: true,
+        };
+        serial.set_state(&good).unwrap();
+        for bit in (0..8).map(|bit| 1 << bit) {
+            let mut wrong = Vec::new();
+            if bit > 0x0f {
+                let interrupt_enable = bit;
+                let state = SerialState {
+                    interrupt_enable,
+                    ..good
+                };
+                wrong.push(("interrupt enable register", state));
+            }
+            if bit > 0x1f {
+                let modem_control = bit;
+                let state = SerialState {
+                    modem_control,
+                    ..good
+                };
+                wrong.push(("modem control register", state));
+            }
+            for (item, state) in wrong {
+                let device = "serial port";
+                assert_eq!(serial.set_state(&state), Err(InvalidState { device, item }));
+                assert_eq!(serial.state(), good, "unchanged");
+            }
+        }
     }
 }
