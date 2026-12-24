@@ -1492,8 +1492,9 @@ fn linux_continues_after_every_pause() {
     let mut ticks = 0;
     let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |text, controls| {
         // Also while the kernel boots. After the last pause, the guest has to go on.
+        // On a busy host, the first ticks can arrive all at once.
         let now = text.matches("tick\r\n").count();
-        if pauses < PAUSES || now < 20 {
+        if pauses < PAUSES || now < 20 || ticks == 0 {
             for _ in 0..10 {
                 let start = Instant::now();
                 controls.threads.pause(TIMEOUT).unwrap();
