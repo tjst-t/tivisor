@@ -16,8 +16,9 @@ use crate::config_space::{BarKind, ConfigSpace};
 use crate::interrupts::Interrupts;
 use crate::ioapic::Msi;
 
-/// The largest number of vectors that a function can have.
-pub const MAX_VECTORS: u16 = 2048;
+/// The largest number of vectors that a function can have here. PCI allows 2048, but all
+/// of them can be sent while the lock is held, and other vCPUs wait for it (D-32).
+pub const MAX_VECTORS: u16 = 128;
 
 const CAPABILITY_ID: u8 = 0x11;
 /// Offset of the Message Control register in the capability.
@@ -121,6 +122,8 @@ pub struct Msix {
     place: MsixPlace,
     /// Offset of the Message Control register in the configuration space.
     control: usize,
+    /// Number of vectors, for everything that does not need the lock.
+    vectors: u16,
     state: Mutex<State>,
 }
 
@@ -183,6 +186,7 @@ impl Msix {
             send,
             place,
             control,
+            vectors,
             state: Mutex::new(State {
                 enabled: false,
                 function_masked: false,
@@ -241,29 +245,34 @@ impl Msix {
     /// could see the writes of two vCPUs in the wrong order.
     pub fn config_written(&self, space: &ConfigSpace) {
         let control = u16::from_le_bytes(space.get(self.control));
+        let new = (control & ENABLE != 0, control & FUNCTION_MASK != 0);
         let state = &mut *self.lock();
-        state.enabled = control & ENABLE != 0;
-        state.function_masked = control & FUNCTION_MASK != 0;
-        self.send_all_pending(state);
+        // The guest can write other registers and the same value at any rate.
+        if new != (state.enabled, state.function_masked) {
+            (state.enabled, state.function_masked) = new;
+            self.send_all_pending(state);
+        }
     }
 
     /// Follows the bus master bit, without which nothing may be sent (S-E7).
     pub fn set_bus_master(&self, enabled: bool) {
         let state = &mut *self.lock();
-        state.bus_master = enabled;
-        self.send_all_pending(state);
+        if enabled != state.bus_master {
+            state.bus_master = enabled;
+            self.send_all_pending(state);
+        }
     }
 
     /// Reads from the table or the pending bits. Returns false if other registers are at
     /// this offset.
     pub fn read(&self, bar: u8, offset: u64, data: &mut [u8]) -> bool {
-        let state = self.lock();
-        let Some((area, offset)) = self.find(&state, bar, offset) else {
+        let Some((area, offset)) = self.find(bar, offset) else {
             return false;
         };
         if !is_allowed(offset, data.len()) {
             return true;
         }
+        let state = self.lock();
         for (i, register) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let offset = offset as usize + i * 4;
             let value = match area {
@@ -286,12 +295,12 @@ impl Msix {
     /// Writes to the table or the pending bits. Returns false if other registers are at
     /// this offset.
     pub fn write(&self, bar: u8, offset: u64, data: &[u8]) -> bool {
-        let state = &mut *self.lock();
-        let Some((area, offset)) = self.find(state, bar, offset) else {
+        let Some((area, offset)) = self.find(bar, offset) else {
             return false;
         };
         // The pending bits are read-only.
         if matches!(area, Area::Table) && is_allowed(offset, data.len()) {
+            let state = &mut *self.lock();
             let index = (offset / ENTRY_SIZE) as usize;
             let vector = &mut state.vectors[index];
             let mut registers = vector.registers();
@@ -305,9 +314,10 @@ impl Msix {
         true
     }
 
-    /// Finds what is at an offset of a BAR, and the offset in there.
-    fn find(&self, state: &State, bar: u8, offset: u64) -> Option<(Area, u64)> {
-        let vectors = state.vectors.len() as u64;
+    /// Finds what is at an offset of a BAR, and the offset in there. This works without
+    /// the lock, so that accesses to other registers never wait for messages.
+    fn find(&self, bar: u8, offset: u64) -> Option<(Area, u64)> {
+        let vectors = self.vectors.into();
         let areas = [
             (Area::Table, table_range(self.place, vectors)),
             (Area::PendingBits, pending_range(self.place, vectors)),
@@ -355,8 +365,8 @@ impl Msix {
     }
 
     /// Restores what [`Self::vectors`] returned. Restore the configuration space first,
-    /// and then call [`Self::config_written`] and this in any order. Pending interrupts
-    /// are not sent before [`Self::set_bus_master`] allows it.
+    /// and then call [`Self::config_written`], [`Self::set_bus_master`] and this in any
+    /// order. The last of them sends the pending interrupts that may be sent.
     pub fn restore_vectors(&self, saved: &[MsixVector]) -> Result<(), WrongVectorCount> {
         let state = &mut *self.lock();
         if saved.len() != state.vectors.len() {
@@ -396,8 +406,8 @@ fn is_allowed(offset: u64, len: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -412,6 +422,7 @@ mod tests {
     /// The last words of the table and of the pending bits are only partly used.
     const VECTORS: u16 = 70;
     const VECTOR: u16 = 66;
+    const BIT: [u64; 2] = [0, 1 << (VECTOR - 64)];
     const MESSAGE: Msi = Msi {
         address: 0xfee0_1000,
         data: 0x41,
@@ -534,7 +545,6 @@ mod tests {
     /// Every combination of reasons, which end in every order.
     #[test]
     fn a_request_is_sent_once_when_the_last_reason_against_it_ends() {
-        const BIT: [u64; 2] = [0, 1 << (VECTOR - 64)];
         let mut cases = 0;
         for combination in 0..16 {
             let reasons = (0..4).filter(|i| combination & 1 << i != 0);
@@ -601,7 +611,7 @@ mod tests {
                 set(&function, Disabled, &reasons);
                 assert!(!function.msix.request(VECTOR));
                 for (i, reason) in order.iter().enumerate() {
-                    assert_eq!(function.pending(), [0, 1 << (VECTOR - 64)], "{order:?} {i}");
+                    assert_eq!(function.pending(), BIT, "{order:?} {i}");
                     assert_eq!(sent(), [], "{order:?} {i}");
                     set(&function, *reason, &order[i + 1..]);
                 }
@@ -611,6 +621,63 @@ mod tests {
             }
         }
         assert_eq!(cases, 3 * 2 + 3 * 6 + 24);
+    }
+
+    /// The guest can write the same value at any rate, so nothing may be searched then.
+    #[test]
+    fn the_same_value_again_changes_nothing() {
+        let (function, sent) = collecting();
+        function.msix.set_bus_master(true);
+        function.set_control(true, false);
+        function.mask(VECTOR, false);
+        // This state is not possible. It shows whether the vectors are searched.
+        let pretend = || function.msix.lock().vectors[usize::from(VECTOR)].pending = true;
+        pretend();
+        function.set_control(true, false);
+        // Another register.
+        function.config_write(0x3c, &[1]);
+        function.msix.set_bus_master(true);
+        assert_eq!(sent(), []);
+        assert_eq!(function.pending(), BIT);
+
+        function.set_control(true, true);
+        function.set_control(true, false);
+        assert_eq!(sent(), [MESSAGE]);
+        pretend();
+        function.msix.set_bus_master(false);
+        function.msix.set_bus_master(true);
+        assert_eq!(sent(), [MESSAGE]);
+    }
+
+    /// Sending can take long, and other registers of the device have nothing to do with
+    /// it.
+    #[test]
+    fn other_registers_do_not_wait_for_a_message() {
+        let (begun, sending) = mpsc::channel();
+        let (finish, finished) = mpsc::channel::<()>();
+        let finished = Mutex::new(finished);
+        let function = &Function::new(move |_| {
+            begun.send(()).unwrap();
+            // Ends with an error when the test drops the sender.
+            let _ = finished.lock().unwrap().recv();
+        });
+        function.msix.set_bus_master(true);
+        function.set_control(true, false);
+        function.mask(VECTOR, false);
+        thread::scope(|s| {
+            // Dropped before the scope waits for the threads, also after a panic.
+            let finish = finish;
+            s.spawn(|| function.msix.request(VECTOR));
+            sending.recv_timeout(DEADLINE).unwrap();
+            let (done, results) = mpsc::channel();
+            s.spawn(move || {
+                let msix = &function.msix;
+                let read = msix.read(PLACE.bar, 0, &mut [0; 4]);
+                done.send(read || msix.write(PLACE.bar, 0, &[0; 4]))
+            });
+            assert_eq!(results.recv_timeout(DEADLINE), Ok(false));
+            drop(finish);
+        });
     }
 
     #[test]
@@ -651,7 +718,7 @@ mod tests {
                 assert!(function.msix.request(vector));
             }
         }
-        for vector in [VECTORS, MAX_VECTORS, u16::MAX] {
+        for vector in [VECTORS, 2047, u16::MAX] {
             assert!(function.msix.request(vector), "ignored");
         }
         let bits = |select: fn(u16) -> bool| {
@@ -856,6 +923,15 @@ mod tests {
         assert_eq!(sent(), [MESSAGE]);
         assert_eq!(new.pending(), [1 << 3, 0]);
 
+        // The table comes last.
+        let (last, sent) = collecting();
+        *last.space.lock().unwrap() = old.space.lock().unwrap().clone();
+        last.msix.set_bus_master(true);
+        last.msix.config_written(&last.space.lock().unwrap());
+        last.msix.restore_vectors(&old.msix.vectors()).unwrap();
+        assert_eq!(sent(), [MESSAGE]);
+        assert_eq!(last.pending(), [1 << 3, 0]);
+
         let error = new.msix.restore_vectors(&old.msix.vectors()[1..]);
         let (saved, device) = (69, 70);
         assert_eq!(error, Err(WrongVectorCount { saved, device }));
@@ -877,19 +953,18 @@ mod tests {
         };
         for (vectors, place) in [
             (1, at(0, 0x1000)),
-            (2048, at(0x8000, 0x7000)),
-            (2048, at(0, 0x8000)),
+            (128, at(0xf000, 0xe000)),
+            (128, at(0, 0xf000)),
         ] {
             assert!(new(vectors, place).is_ok(), "{vectors} {place:?}");
         }
         for (vectors, place) in [
             (0, PLACE),
-            (2049, at(0, 0xf000)),
+            (129, at(0, 0xf000)),
             (1, at(0x800, 0x1000)),
             (1, at(0, 0x1008)),
             (1, at(0, 0)),
-            (257, at(0, 0x1000)),
-            (257, at(0xf000, 0)),
+            (1, at(0x1_0000, 0)),
             (1, at(0, 0x1_0000)),
             (1, MsixPlace { bar: 0, ..PLACE }),
             (1, MsixPlace { bar: 3, ..PLACE }),

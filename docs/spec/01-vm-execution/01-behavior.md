@@ -276,6 +276,7 @@ QEMU の pc と q35、FC は full。CH と QEMU の microvm は split。方式�
 
 - 判断の基準は vCPU 数ではなく APIC ID の最大値である。
 - 当面の上限は 255 vCPU、APIC ID は 254 までとする。超える構成は、VM を作る前に理由を示して拒否する。
+- x2APIC モードでは、割り込みの物理宛先 0xFF は「APIC ID 255 の vCPU」を表し、全 vCPU への送信にはならない。該当する vCPU がないので届かない。これは意図した動作である。xAPIC モードの 0xFF は全 vCPU に届く。
 - 255 以上の ID を使うなら、X2APIC_API の設定、ゲストの x2APIC モード、MADT の x2APIC 形式の項目、デバイス割り込みの宛先拡張が要る。
 - 宛先の拡張は、Linux なら KVM の拡張 destination ID で足りる。KVM は MSI アドレスの下位にある拡張ビットを解釈しないので、VMM が上位側へ移す。経路の登録と `KVM_SIGNAL_MSI` の両方で同じ変換をする。
 - Windows で 255 vCPU を超えるには、割り込みリマッピングが要る見込みである。

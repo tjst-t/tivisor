@@ -230,8 +230,11 @@ impl Interrupts {
 
     /// Sends a message of a device. It is lost if it is not a valid interrupt or if no
     /// vCPU accepts it, as in a real machine. Returns whether a vCPU accepted it.
+    ///
+    /// Level-triggered messages are lost too. A device cannot withdraw its request, and
+    /// the EOI could be mistaken for one of the IOAPIC (S-X2).
     pub(crate) fn send_message(&self, msi: Msi) -> bool {
-        msi.is_interrupt() && send(&self.0.shared.vm, msi)
+        msi.is_interrupt() && !msi.is_level() && send(&self.0.shared.vm, msi)
     }
 
     /// Handles the EOI that KVM reported for a level-triggered interrupt.

@@ -35,6 +35,9 @@ const MASKED: u64 = 1 << 16;
 /// Delivery Status and Remote IRR are read-only, and the other bits do not exist.
 const WRITABLE: u64 = 0xff00_0000_0001_afff;
 
+/// The bit in the data of a message that makes it level-triggered.
+const MSI_LEVEL: u32 = 1 << 15;
+
 /// Lower vectors belong to the exceptions.
 const MIN_VECTOR: u8 = 0x10;
 
@@ -66,6 +69,11 @@ impl Msi {
             _ => false,
         };
         valid_mode && ADDRESSES.contains(&self.address)
+    }
+
+    /// Whether the interrupt is level-triggered, which only the IOAPIC supports.
+    pub fn is_level(self) -> bool {
+        self.data & MSI_LEVEL != 0
     }
 }
 
@@ -155,7 +163,6 @@ impl Pin {
         const MSI_BASE: u64 = 0xfee0_0000;
         const MSI_LOGICAL: u64 = 1 << 2;
         const MSI_ASSERT: u32 = 1 << 14;
-        const MSI_LEVEL: u32 = 1 << 15;
 
         let mut address = MSI_BASE | (self.entry >> 56) << 12;
         if self.entry & LOGICAL_DESTINATION != 0 {
@@ -353,6 +360,38 @@ mod tests {
         fn send(&mut self, gsi: u32, msi: Msi) -> bool {
             self.sent.push((gsi, msi));
             !self.refuse
+        }
+    }
+
+    #[test]
+    fn only_some_messages_are_interrupts() {
+        let is_interrupt = |address, data| Msi { address, data }.is_interrupt();
+        for (address, valid) in [
+            (0, false),
+            (0xfedf_ffff, false),
+            (0xfee0_0000, true),
+            (0xfeef_ffff, true),
+            (0xfef0_0000, false),
+            (0x1_fee0_0000, false),
+            (0x100_fee0_0000, false),
+            (0x8000_0000_fee0_0000, false),
+            // For KVM this means all vCPUs.
+            (0xffff_ff00_feef_f000, false),
+        ] {
+            assert_eq!(is_interrupt(address, 0x40), valid, "{address:#x}");
+        }
+        for mode in 0..8 {
+            for (vector, valid) in [(0, false), (0xf, false), (0x10, true), (0xff, true)] {
+                let valid = match mode {
+                    0 | 1 => valid,
+                    4 | 5 => true,
+                    _ => false,
+                };
+                // The other bits do not matter.
+                for data in [0, 0xffff_f800].map(|rest| rest | mode << 8 | vector) {
+                    assert_eq!(is_interrupt(0xfee0_0000, data), valid, "{data:#x}");
+                }
+            }
         }
     }
 

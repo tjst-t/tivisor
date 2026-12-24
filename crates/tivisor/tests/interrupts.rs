@@ -696,7 +696,7 @@ impl<F: Fn(u8, u8) + Send + Sync> Device for SmpPort<F> {
     }
 }
 
-/// Runs `test` while all `SMP_VCPUS` vCPUs of `vm` wait for interrupts.
+/// Runs `test` while all vCPUs of `vm` wait for interrupts.
 fn run_smp(
     vm: &Vm,
     xapic: bool,
@@ -727,6 +727,7 @@ fn run_smp_with(
         .unwrap();
 
     let mut vcpus = vm.create_vcpus().unwrap();
+    let count = vcpus.len();
     let mut r = vcpus[0].registers().unwrap();
     r.special.cs.selector = 0;
     r.special.cs.base = 0;
@@ -748,7 +749,7 @@ fn run_smp_with(
     wait_until("all vCPUs are ready", || {
         let mut ready = [0];
         vm.read_ram(COUNTER + 1, &mut ready).unwrap();
-        u32::from(ready[0]) == SMP_VCPUS
+        usize::from(ready[0]) == count
     });
     // If this panics, dropping `threads` ends the guest.
     test();
@@ -883,11 +884,11 @@ struct MsixDevice {
 
 impl MsixDevice {
     /// Enables MSI-X. All vectors are still masked.
-    fn new(vm: &Vm) -> Arc<Self> {
+    fn new(vm: &Vm, vectors: u16) -> Arc<Self> {
         let mut space = ConfigSpace::new(&Identity::default());
         let (kind, size) = (BarKind::Memory32, MSIX_BAR_SIZE);
         space.add_bar(MSIX_PLACE.bar, Bar { kind, size });
-        let msix = Msix::new(vm.interrupts(), &mut space, 4, MSIX_PLACE);
+        let msix = Msix::new(vm.interrupts(), &mut space, vectors, MSIX_PLACE);
         let space = Mutex::new(space);
         let device = Arc::new(Self { space, msix });
         device.msix.set_bus_master(true);
@@ -961,7 +962,7 @@ fn msix_changes_lose_and_repeat_nothing_and_leave_no_old_destination() {
     const CHANGES: u32 = 50_000;
     const TOGGLES: u32 = 20_000;
     let vm = &vm_with(SMP_VCPUS);
-    let device = &MsixDevice::new(vm);
+    let device = &MsixDevice::new(vm, 4);
     let (sender, reports) = mpsc::channel();
     let on_interrupt = move |vector, vcpu| {
         let _ = sender.send((vector, vcpu));
@@ -1046,7 +1047,7 @@ fn msix_changes_lose_and_repeat_nothing_and_leave_no_old_destination() {
 fn invalid_msix_messages_do_no_harm() {
     const NMI_AND_INIT: u32 = 4;
     let vm = &vm_with(SMP_VCPUS);
-    let device = MsixDevice::new(vm);
+    let device = MsixDevice::new(vm, 4);
     let (sender, reports) = mpsc::channel();
     let on_interrupt = move |vector, vcpu| {
         let _ = sender.send((vector, vcpu));
@@ -1073,6 +1074,8 @@ fn invalid_msix_messages_do_no_harm() {
             (0xfef0_0000, vector),
             (0x1_fee0_0000, vector),
             (0xfee0_0000_fee0_0000, vector),
+            // All vCPUs, if KVM received it.
+            (0xffff_ff00_feef_f000, vector),
             (u64::MAX, u32::MAX),
             // Not a vector for devices.
             (0xfee0_0000, 0),
@@ -1082,8 +1085,12 @@ fn invalid_msix_messages_do_no_harm() {
             (0xfee0_0000, 0x300 | vector),
             (0xfee0_0000, 0x600 | vector),
             (0xfee0_0000, 0x700 | vector),
-            // Not a vCPU.
+            // Level-triggered.
+            (0xfee0_0000, 0x8000 | vector),
+            (0xfee0_0000, 0xc000 | vector),
+            // Not a vCPU. In x2APIC mode 0xff does not mean all of them.
             (0xfeec_8000, vector),
+            (0xfeef_f000, vector),
         ] {
             let before = device.msix.lost_messages();
             send(address, data);
@@ -1108,4 +1115,47 @@ fn invalid_msix_messages_do_no_harm() {
         while reports.recv_timeout(WATCH).is_ok() {}
         all_work();
     });
+}
+
+/// How long the device is locked while the guest removes the function mask and all
+/// vectors are pending (D-32).
+#[test]
+#[ignore = "only measures"]
+fn time_to_send_all_vectors() {
+    const VCPUS: u32 = 64;
+    const ROUNDS: usize = 1000;
+    const VECTORS: u16 = tivisor::msix::MAX_VECTORS;
+    let vm = &vm_with(VCPUS);
+    let device = MsixDevice::new(vm, VECTORS);
+    // xAPIC mode, because there a message can go to all vCPUs.
+    run_smp(
+        vm,
+        true,
+        |_, _| {},
+        move || {
+            for (what, address) in [("one vCPU", 0xfee0_1000), ("all vCPUs", 0xfeef_f000)] {
+                for vector in 0..VECTORS {
+                    device.set_entry(vector.into(), address, 0x20 + u32::from(vector));
+                }
+                let mut times: Vec<_> = (0..ROUNDS)
+                    .map(|_| {
+                        device.mask_function(true);
+                        for vector in 0..VECTORS {
+                            assert!(device.msix.request(vector));
+                        }
+                        let start = Instant::now();
+                        device.mask_function(false);
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort();
+                let [median, p99] = [50, 99].map(|percent| times[ROUNDS * percent / 100]);
+                let max = times[ROUNDS - 1];
+                println!(
+                    "{VECTORS} vectors to {what} of {VCPUS}: {median:?}, 99% {p99:?}, max {max:?}"
+                );
+            }
+            assert_eq!(device.msix.lost_messages(), 0);
+        },
+    );
 }
