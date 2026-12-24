@@ -1112,7 +1112,8 @@ mod tests {
             let Built { vm, parts, kept } = machine.build(&|| false).unwrap();
             let offsets = parts.vcpus.iter().map(|v| v.tsc_offset().unwrap());
             let status = vm.clock_status(&offsets.collect::<Vec<_>>()).unwrap();
-            assert!(status.is_common(), "{status:?}");
+            let hint = "is the clocksource of this host the TSC?";
+            assert!(status.is_common(), "{status:?}, {hint}");
             machine.stage = Stage::Empty(kept);
         }
     }

@@ -180,6 +180,9 @@ struct Guest {
     ram: Ram,
 }
 
+/// Why there can be no pair, although all vCPUs have the same offset.
+const NEEDS_TSC: &str = "is the clocksource of this host the TSC?";
+
 /// What a restore needs.
 #[derive(Clone, Debug)]
 struct Saved {
@@ -415,7 +418,7 @@ impl Guest {
     /// Saves with the pair of KVM.
     fn save(&self) -> Saved {
         let clock = self.clock();
-        assert_eq!(clock.flags & PAIR, PAIR);
+        assert_eq!(clock.flags & PAIR, PAIR, "{NEEDS_TSC}");
         self.saved_at(clock.clock, clock.host_tsc)
     }
 
@@ -735,7 +738,7 @@ fn restore_in_a_chain(count: usize, frequency: Frequency, pause: Duration) -> Ch
         chain.times.push(started.elapsed());
         started = next_started;
         chain.steps.push((steps, after.flags));
-        assert_eq!(after.flags & PAIR, PAIR, "all vCPUs have the same offset");
+        assert_eq!(after.flags & PAIR, PAIR, "{NEEDS_TSC}");
         let after = moment(&after, next.offset(0), khz);
         chain.by_pair.push(after.change_since(before, khz));
         let change = |vcpu| {
@@ -770,7 +773,7 @@ fn restore_with(trouble: Trouble, tries: usize, host_khz: u32) -> (f64, Vec<f64>
     let mut next = Guest::new(VCPUS as u32);
     let (steps, own_pair) = next.restore(&saved, host_khz, false);
     // The new VM has the pair, whatever the guest did before.
-    assert_eq!(own_pair, None, "{steps:?}");
+    assert_eq!(own_pair, None, "{steps:?}, {NEEDS_TSC}");
     for vcpu in 0..VCPUS {
         let old = trouble == Trouble::OldKvmclock && vcpu == 0;
         let msr = if old { MSR_KVMCLOCK_OLD } else { MSR_KVMCLOCK };
@@ -876,7 +879,7 @@ fn a_restore_keeps_the_difference_of_the_clocks() {
         let mut quick = 0;
         for _ in 0..20 {
             let chain = restore_in_a_chain(ENOUGH, frequency, Duration::ZERO);
-            assert_eq!(chain.own_pairs, 0, "{:?}", chain.steps);
+            assert_eq!(chain.own_pairs, 0, "{:?}, {NEEDS_TSC}", chain.steps);
             for (at, time) in chain.times.into_iter().enumerate() {
                 if time > QUICK {
                     println!("{frequency:?}: tried again after {time:?}");
@@ -944,7 +947,7 @@ fn kvm_can_refuse_the_old_kvmclock() {
     let mut guest = Guest::with(2, Frequency::Default, true);
     assert!(!guest.start_kvmclock(0, MSR_KVMCLOCK_OLD));
     guest.start_all_kvmclocks();
-    assert_eq!(guest.flags() & PAIR, PAIR);
+    assert_eq!(guest.flags() & PAIR, PAIR, "{NEEDS_TSC}");
 }
 
 #[test]
@@ -980,7 +983,7 @@ fn a_small_difference_in_frequency_is_not_applied() {
             let mut guest = Guest::with(2, frequency, false);
             guest.start_all_kvmclocks();
             assert_eq!(guest.khz(), khz);
-            assert_eq!(guest.flags() & PAIR, PAIR);
+            assert_eq!(guest.flags() & PAIR, PAIR, "{NEEDS_TSC}");
             // This only has to tell whether the guest has the frequency of the host.
             let limit = f64::from(khz.abs_diff(host)) / 10.0;
             let seen = guest.seen_khz(0);

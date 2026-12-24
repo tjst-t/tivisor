@@ -61,6 +61,13 @@ pub enum VmError {
         /// Length of the range.
         len: usize,
     },
+    /// There must be one value for each vCPU.
+    VcpuCount {
+        /// Number of vCPUs of the VM.
+        vcpus: usize,
+        /// Number of values that were given.
+        values: usize,
+    },
 }
 
 impl fmt::Display for VmError {
@@ -80,6 +87,12 @@ impl fmt::Display for VmError {
             Self::NotRam { address, len } => {
                 write!(f, "{len} bytes at {address:#x} are not inside guest RAM")
             }
+            Self::VcpuCount { vcpus, values } => {
+                write!(
+                    f,
+                    "there are {values} values for the {vcpus} vCPUs of the VM"
+                )
+            }
         }
     }
 }
@@ -92,6 +105,7 @@ impl std::error::Error for VmError {
             Self::Topology(_)
             | Self::AddressTooHigh { .. }
             | Self::NotRam { .. }
+            | Self::VcpuCount { .. }
             | Self::Canceled => None,
         }
     }
@@ -391,8 +405,16 @@ impl Vm {
     }
 
     /// Whether the vCPUs share one clock now. `tsc_offsets` are the results of
-    /// [`Vcpu::tsc_offset`] for all vCPUs.
+    /// [`Vcpu::tsc_offset`] for all vCPUs. Another number of them is an error, because the clock
+    /// of a forgotten vCPU could be different.
     pub fn clock_status(&self, tsc_offsets: &[u64]) -> Result<ClockStatus, VmError> {
+        let vcpus = self.topology.vcpus() as usize;
+        if tsc_offsets.len() != vcpus {
+            return Err(VmError::VcpuCount {
+                vcpus,
+                values: tsc_offsets.len(),
+            });
+        }
         ClockStatus::read(&self.resources.open.fd, tsc_offsets)
     }
 

@@ -411,8 +411,10 @@ impl Rtc {
     /// Creates a clock and makes it available to the guest. It is `offset` seconds ahead
     /// of the host, whose time is in UTC. Every VM needs this once, because the ACPI
     /// tables describe it.
-    pub fn attach(editor: &mut BusEditor, offset: i32) -> Result<(), BusError> {
-        Self::attach_with(editor, Battery::new(offset)).map(|_| ())
+    ///
+    /// The result is needed only to save and restore the clock.
+    pub fn attach(editor: &mut BusEditor, offset: i32) -> Result<Arc<Self>, BusError> {
+        Self::attach_with(editor, Battery::new(offset))
     }
 
     /// As `attach`, but continues with a battery from [`Self::battery_after_reset`].
