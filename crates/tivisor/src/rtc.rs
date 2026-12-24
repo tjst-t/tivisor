@@ -1,0 +1,349 @@
+//! The real-time clock and its battery-backed memory (S-T6, S-F2).
+//!
+//! The registers follow the data sheet of the MC146818, at the ports that PCs use. The
+//! clock follows the time of the host in UTC. When the guest sets it, only the difference
+//! to the host changes. There are no interrupts, so the flags in register C stay 0.
+
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::bus::{BusEditor, BusError, ConfigChange, Device};
+
+/// Port that selects a register. The next port accesses that register.
+pub(crate) const PORT: u16 = 0x70;
+pub(crate) const PORTS: u8 = 2;
+/// Register with the first two digits of the year. The data sheet has none, so the ACPI
+/// tables tell it to the guest.
+pub(crate) const CENTURY: u8 = 0x32;
+
+/// The registers of the time, in the order of [`TimeBytes`].
+const TIME: [u8; 8] = [0, 2, 4, 6, 7, 8, 9, CENTURY];
+const A: u8 = 0x0a;
+const B: u8 = 0x0b;
+const C: u8 = 0x0c;
+const D: u8 = 0x0d;
+
+const A_UPDATE_IN_PROGRESS: u8 = 1 << 7;
+/// The divider is held in reset if both bits are set. Its other values choose
+/// frequencies and tests, which make no difference here.
+const A_DIVIDER_RESET: u8 = 0b11 << 5;
+/// A 32.768 kHz crystal, and the usual rate of the periodic interrupt.
+const A_INITIAL: u8 = 0x26;
+
+const B_24_HOURS: u8 = 1 << 1;
+const B_BINARY: u8 = 1 << 2;
+const B_UPDATE_INTERRUPT: u8 = 1 << 4;
+/// Stops updates, so that the guest can set the time.
+const B_SET: u8 = 1 << 7;
+
+/// The battery is good and the time is valid.
+const D_VALID: u8 = 1 << 7;
+
+const HOUR_PM: u8 = 1 << 7;
+
+const SECOND: i128 = 1_000_000_000;
+/// How long before an update the guest is warned: 8 cycles of the crystal. A guest that
+/// sees no warning has this much time to read all registers.
+const WARNING: i128 = 244_141;
+
+const DAY: i64 = 24 * 60 * 60;
+const DAYS_IN_400_YEARS: i64 = 400 * 365 + 97;
+
+/// The time registers: seconds, minutes, hours, day of the week, day, month, year and
+/// century.
+type TimeBytes = [u8; TIME.len()];
+
+/// Days from 1970-01-01 to the first day of the month.
+fn days_before(year: i64, month: i64) -> i64 {
+    // Count years from March, so that a leap day is the last day of its year.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let leap_days = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    // The months from March on have 31, 30, 31, 30, 31 days, over and over.
+    let days = year * 365 + leap_days + (month * 153 + 2) / 5;
+    days - 719_468 // 1970-01-01, counted from 0000-03-01
+}
+
+/// The year, month and day that is `days` after 1970-01-01.
+fn date(days: i64) -> (i64, i64, i64) {
+    // This year or the next one is right, and the same holds for the month.
+    let mut year = 1970 + (days * 400).div_euclid(DAYS_IN_400_YEARS) - 1;
+    while days_before(year + 1, 1) <= days {
+        year += 1;
+    }
+    let mut month = 1;
+    while month < 12 && days_before(year, month + 1) <= days {
+        month += 1;
+    }
+    (year, month, days - days_before(year, month) + 1)
+}
+
+/// The registers for a number of seconds since 1970, in the format that register B
+/// selects.
+fn encode(seconds: i64, b: u8) -> TimeBytes {
+    let days = seconds.div_euclid(DAY);
+    let time = seconds.rem_euclid(DAY);
+    let (year, month, day) = date(days);
+    // The registers have room for four digits.
+    let year = year.rem_euclid(10_000);
+    let number = |value: i64| {
+        let value = value as u8;
+        if b & B_BINARY != 0 {
+            value
+        } else {
+            ((value / 10) << 4) | (value % 10)
+        }
+    };
+    let hour = time / 3600;
+    let hour = if b & B_24_HOURS != 0 {
+        number(hour)
+    } else {
+        let pm = if hour >= 12 { HOUR_PM } else { 0 };
+        number((hour + 11) % 12 + 1) | pm
+    };
+    [
+        number(time % 60),
+        number(time / 60 % 60),
+        hour,
+        number((days + 4).rem_euclid(7) + 1), // 1970-01-01 was a Thursday, and Sunday is 1
+        number(day),
+        number(month),
+        number(year % 100),
+        number(year / 100),
+    ]
+}
+
+/// The opposite of [`encode`], or `None` if this is no valid time. The day of the week is
+/// ignored, because it follows from the date.
+fn decode(bytes: TimeBytes, b: u8) -> Option<i64> {
+    let number = |byte: u8, min: i64, max: i64| {
+        let value = if b & B_BINARY != 0 {
+            byte
+        } else if byte & 0x0f < 10 && byte >> 4 < 10 {
+            (byte >> 4) * 10 + (byte & 0x0f)
+        } else {
+            return None;
+        };
+        let value = i64::from(value);
+        (min..=max).contains(&value).then_some(value)
+    };
+    let [second, minute, hour, _, day, month, year, century] = bytes;
+    let hour = if b & B_24_HOURS != 0 {
+        number(hour, 0, 23)?
+    } else {
+        let pm = if hour & HOUR_PM != 0 { 12 } else { 0 };
+        number(hour & !HOUR_PM, 1, 12)? % 12 + pm
+    };
+    let year = number(century, 0, 99)? * 100 + number(year, 0, 99)?;
+    let month = number(month, 1, 12)?;
+    let start = days_before(year, month);
+    let next = match month {
+        12 => days_before(year + 1, 1),
+        _ => days_before(year, month + 1),
+    };
+    let days = start + number(day, 1, next - start)? - 1;
+    Some(days * DAY + hour * 3600 + number(minute, 0, 59)? * 60 + number(second, 0, 59)?)
+}
+
+/// What the time registers contain.
+#[derive(Debug, Clone, Copy)]
+enum Time {
+    /// The time of the host plus the offset.
+    Running,
+    /// The guest has stopped updates. The registers keep this many seconds since 1970.
+    Stopped(i64),
+    /// Bytes from the guest that do not count yet, because updates are stopped or because
+    /// they are no valid time. A date can be invalid until all of it is written.
+    Written(TimeBytes),
+}
+
+/// The part with a battery. It has to survive a reset of the VM (S-L3).
+struct Battery {
+    /// Guest time minus host time, in nanoseconds.
+    offset: i128,
+    /// All other registers. The places of those above are not used.
+    memory: [u8; 128],
+}
+
+/// The state of the device. `now` is always the time of the host, in nanoseconds since
+/// 1970.
+struct Registers {
+    battery: Battery,
+    index: u8,
+    a: u8,
+    b: u8,
+    time: Time,
+}
+
+impl Registers {
+    fn new(battery: Battery) -> Self {
+        Self {
+            battery,
+            index: 0,
+            a: A_INITIAL,
+            b: B_24_HOURS,
+            time: Time::Running,
+        }
+    }
+
+    /// Reads the selected register.
+    fn read(&self, now: i128) -> u8 {
+        if let Some(i) = TIME.iter().position(|r| *r == self.index) {
+            return self.time_bytes(now)[i];
+        }
+        match self.index {
+            A => {
+                let phase = (now + self.battery.offset).rem_euclid(SECOND);
+                let update_soon = !self.stopped() && phase >= SECOND - WARNING;
+                self.a | if update_soon { A_UPDATE_IN_PROGRESS } else { 0 }
+            }
+            B => self.b,
+            C => 0,
+            D => D_VALID,
+            index => self.battery.memory[usize::from(index)],
+        }
+    }
+
+    /// Writes the selected register.
+    fn write(&mut self, value: u8, now: i128) {
+        if let Some(i) = TIME.iter().position(|r| *r == self.index) {
+            let mut bytes = self.time_bytes(now);
+            bytes[i] = value;
+            self.time = Time::Written(bytes);
+            self.update_time(now);
+            return;
+        }
+        match self.index {
+            A => {
+                let was_reset = self.divider_reset();
+                self.a = value & !A_UPDATE_IN_PROGRESS;
+                if was_reset && !self.divider_reset() {
+                    // The first update comes half a second later.
+                    let seconds = match self.time {
+                        Time::Stopped(seconds) => seconds,
+                        _ => self.running_seconds(now),
+                    };
+                    self.battery.offset = i128::from(seconds) * SECOND + SECOND / 2 - now;
+                }
+                self.update_time(now);
+            }
+            B => {
+                self.b = value;
+                if value & B_SET != 0 {
+                    self.b &= !B_UPDATE_INTERRUPT;
+                }
+                self.update_time(now);
+            }
+            C | D => {}
+            index => self.battery.memory[usize::from(index)] = value,
+        }
+    }
+
+    fn divider_reset(&self) -> bool {
+        self.a & A_DIVIDER_RESET == A_DIVIDER_RESET
+    }
+
+    /// Whether the guest has stopped updates.
+    fn stopped(&self) -> bool {
+        self.b & B_SET != 0 || self.divider_reset()
+    }
+
+    /// Seconds since 1970 for a guest that lets the clock run.
+    fn running_seconds(&self, now: i128) -> i64 {
+        (now + self.battery.offset).div_euclid(SECOND) as i64
+    }
+
+    fn time_bytes(&self, now: i128) -> TimeBytes {
+        match self.time {
+            Time::Running => encode(self.running_seconds(now), self.b),
+            Time::Stopped(seconds) => encode(seconds, self.b),
+            Time::Written(bytes) => bytes,
+        }
+    }
+
+    /// Stops or continues the clock after a register has changed. A time from the guest
+    /// takes effect here, and does not move the start of the next second.
+    fn update_time(&mut self, now: i128) {
+        let running = self.running_seconds(now);
+        self.time = match self.time {
+            Time::Running if self.stopped() => Time::Stopped(running),
+            // The guest has only looked at the time, so none is lost.
+            Time::Stopped(_) if !self.stopped() => Time::Running,
+            Time::Written(bytes) if !self.stopped() => match decode(bytes, self.b) {
+                Some(seconds) => {
+                    self.battery.offset += i128::from(seconds - running) * SECOND;
+                    Time::Running
+                }
+                None => return,
+            },
+            _ => return,
+        };
+    }
+}
+
+/// The real-time clock of a VM.
+pub struct Rtc(Mutex<Registers>);
+
+impl fmt::Debug for Rtc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rtc").finish_non_exhaustive()
+    }
+}
+
+impl Rtc {
+    /// Creates a clock and makes it available to the guest. It is `offset` seconds ahead
+    /// of the host, whose time is in UTC. Every VM needs this once, because the ACPI
+    /// tables describe it.
+    pub fn attach(editor: &mut BusEditor, offset: i32) -> Result<(), BusError> {
+        editor.add_ports(PORT, PORTS.into(), Arc::new(Self::new(offset)))
+    }
+
+    fn new(offset: i32) -> Self {
+        Self(Mutex::new(Registers::new(Battery {
+            offset: i128::from(offset) * SECOND,
+            memory: [0; 128],
+        })))
+    }
+}
+
+/// The time of the host in nanoseconds since 1970.
+fn host_time() -> i128 {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(time) => time.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
+    }
+}
+
+impl Device for Rtc {
+    fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        let registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // The selected register cannot be read back.
+        if let Some(byte) = (offset..)
+            .zip(data)
+            .find_map(|(o, b)| (o == 1).then_some(b))
+        {
+            *byte = registers.read(host_time());
+        }
+        None
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        let mut registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A write of 16 bits selects a register and then writes to it.
+        for (port, &byte) in (offset..).zip(data) {
+            match port {
+                // The highest bit masks NMIs on PCs and is not part of the number.
+                0 => registers.index = byte & 0x7f,
+                _ => registers.write(byte, host_time()),
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,9 +1,9 @@
 //! ACPI tables for guests without firmware (S-K3, S-A1).
 //!
 //! They describe only hardware that exists: the interrupt controllers, the power
-//! management and the PCI root. The layouts come from the ACPI specification,
-//! chapter 5.2, and the encoding of the DSDT from chapter 20. The MCFG is defined in
-//! the PCI Firmware Specification.
+//! management, the real-time clock and the PCI root. The layouts come from the ACPI
+//! specification, chapter 5.2, and the encoding of the DSDT from chapter 20. The MCFG is
+//! defined in the PCI Firmware Specification.
 
 use crate::address_map::{AddressMap, IOAPIC, LAPIC, PCI_CONFIG, RegionKind};
 use crate::aml::{self, Window};
@@ -13,6 +13,7 @@ use crate::power::{
     PM1_CONTROL, PM1_CONTROL_LEN, PM1_EVENT, PM1_EVENT_LEN, SCI_INPUT, SLEEP_TYPE_S5,
 };
 use crate::range_map::AddressRange;
+use crate::rtc;
 
 /// Where the tables are. Guests search this range for the RSDP, on 16-byte
 /// boundaries.
@@ -105,10 +106,10 @@ fn facs() -> [u8; 64] {
 /// machine is always in ACPI mode, the PM timer and the general-purpose events.
 fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
     const LEN: usize = 276;
-    // Boot architecture flags: ISA devices such as COM1 can exist, but no VGA and no
-    // RTC. The flag for a keyboard controller is not set either. The guest must not
-    // control ASPM (bit 4), because the host manages the only links that are real.
-    const BOOT_ARCHITECTURE: u16 = 1 << 0 | 1 << 2 | 1 << 4 | 1 << 5;
+    // Boot architecture flags: ISA devices such as COM1 can exist, but no VGA. The
+    // flag for a keyboard controller is not set either. The guest must not control ASPM
+    // (bit 4), because the host manages the only links that are real.
+    const BOOT_ARCHITECTURE: u16 = 1 << 0 | 1 << 2 | 1 << 4;
     // WBINVD works, C1 works on all processors, and the fixed registers have no sleep
     // button and no RTC event. They have a power button, because bit 4 is not set.
     const FLAGS: u32 = 1 << 0 | 1 << 2 | 1 << 5 | 1 << 6;
@@ -129,6 +130,7 @@ fn fadt(facs: u32, dsdt: u32) -> Vec<u8> {
     put(88, &[PM1_EVENT_LEN, PM1_CONTROL_LEN]);
     put(96, &NO_C2.to_le_bytes());
     put(98, &NO_C3.to_le_bytes());
+    put(108, &[rtc::CENTURY]);
     put(109, &BOOT_ARCHITECTURE.to_le_bytes());
     put(112, &FLAGS.to_le_bytes());
     put(131, &[3]); // minor version
@@ -148,12 +150,13 @@ fn port_registers(port: u16, len: u8) -> [u8; 12] {
     address
 }
 
-/// The AML code: the values that turn the power off, and the PCI root. The other sleep
-/// states are not offered (S-A5).
+/// The AML code: the values that turn the power off, the PCI root and the real-time
+/// clock. The other sleep states are not offered (S-A5).
 fn dsdt(map: &AddressMap) -> Vec<u8> {
     const PCI_EXPRESS_ROOT: u16 = 0x0a08;
     const PCI_ROOT: u16 = 0x0a03;
     const RESERVED_RESOURCES: u16 = 0x0c02;
+    const REAL_TIME_CLOCK: u16 = 0x0b00;
 
     let sleep_type = || aml::integer(SLEEP_TYPE_S5.into());
     let s5 = aml::package([sleep_type(), sleep_type(), aml::integer(0), aml::integer(0)]);
@@ -191,9 +194,19 @@ fn dsdt(map: &AddressMap) -> Vec<u8> {
             aml::name(b"_CRS", &aml::resources(&reserved)),
         ],
     );
+    // Without an interrupt here, guests know that there are no alarms. If the clock were
+    // missing, Linux would assume interrupt 8.
+    let clock = [aml::ports(rtc::PORT, rtc::PORTS)];
+    let clock = aml::device(
+        b"RTC0",
+        &[
+            aml::name(b"_HID", &aml::pnp_id(REAL_TIME_CLOCK)),
+            aml::name(b"_CRS", &aml::resources(&clock)),
+        ],
+    );
     let code = [
         aml::name(b"_S5_", &s5),
-        aml::scope(b"_SB_", &[root, reserved]),
+        aml::scope(b"_SB_", &[root, reserved, clock]),
     ];
     // Revision 2 makes integers 64 bits wide.
     table(b"DSDT", 2, &code.concat())
@@ -331,7 +344,8 @@ mod tests {
             (64, &[0x04, 0x06, 0, 0]),
             (88, &[4, 2]),
             (96, &[101, 0, 0xe9, 3]),
-            (109, &[0b11_0101, 0]),
+            (108, &[0x32]),
+            (109, &[0b1_0101, 0]),
             (112, &[0b110_0101, 0, 0, 0]),
             (148, &[1, 32, 0, 2, 0x00, 0x06, 0, 0, 0, 0, 0, 0]),
             (172, &[1, 16, 0, 2, 0x04, 0x06, 0, 0, 0, 0, 0, 0]),
@@ -354,12 +368,12 @@ mod tests {
     }
 
     #[test]
-    fn dsdt_describes_the_power_off_state_and_the_pci_root() {
+    fn dsdt_describes_the_power_off_state_and_the_devices() {
         let dsdt = dsdt(&map());
         assert_eq!(sum(&dsdt), 0);
         let code = [
             &b"\x08_S5_\x12\x06\x04\0\0\0\0"[..],
-            b"\x10\x42\x10\\_SB_",
+            b"\x10\x46\x12\\_SB_",
             b"\x5b\x82\x4c\x09PCI0",
             b"\x08_HID\x0c\x41\xd0\x0a\x08",
             b"\x08_CID\x0c\x41\xd0\x0a\x03",
@@ -387,6 +401,11 @@ mod tests {
             b"\x8a\x2b\0\0\x0d\x01\0\0\0\0\0\0\0\0",
             b"\0\0\0\0\xfd\0\0\0\xff\xff\xff\xff\xff\0\0\0",
             b"\0\0\0\0\0\0\0\0\0\0\0\0\x03\0\0\0",
+            b"\x79\0",
+            b"\x5b\x82\x22RTC0",
+            b"\x08_HID\x0c\x41\xd0\x0b\x00",
+            b"\x08_CRS\x11\x0d\x0a\x0a",
+            b"\x47\x01\x70\x00\x70\x00\x01\x02",
             b"\x79\0",
         ];
         assert_eq!(dsdt[36..], code.concat());

@@ -28,9 +28,11 @@ const LEN: usize = (PM1_EVENT_LEN + PM1_CONTROL_LEN) as usize;
 // Bits of the status and enable registers.
 const GLOBAL_LOCK: u16 = 1 << 5;
 const POWER_BUTTON: u16 = 1 << 8;
-/// Events that can be enabled. Nothing raises the event of the global lock, because no
-/// firmware shares it, but guests check that they can enable it.
-const EVENTS: u16 = GLOBAL_LOCK | POWER_BUTTON;
+const REAL_TIME_CLOCK: u16 = 1 << 10;
+/// Events that can be enabled. Only the power button raises one: no firmware shares the
+/// global lock, and the clock has no alarm. But guests check that they can enable them,
+/// Linux even though the ACPI tables say that the clock has no event.
+const EVENTS: u16 = GLOBAL_LOCK | POWER_BUTTON | REAL_TIME_CLOCK;
 
 // Bits of the control register.
 const SCI_ENABLE: u16 = 1 << 0;
@@ -244,9 +246,24 @@ mod tests {
     fn only_existing_events_can_be_enabled() {
         let mut registers = Registers::default();
         write(&mut registers, ENABLE, 0xffff);
-        assert_eq!(read(&registers, ENABLE), 0x0120);
+        assert_eq!(read(&registers, ENABLE), 0x0520);
         write(&mut registers, ENABLE, 0);
         assert_eq!(read(&registers, ENABLE), 0);
+    }
+
+    #[test]
+    fn the_clock_event_can_be_enabled_but_never_happens() {
+        let mut registers = Registers::default();
+        write(&mut registers, ENABLE, REAL_TIME_CLOCK);
+        assert_eq!(read(&registers, ENABLE), REAL_TIME_CLOCK);
+        for value in [0, REAL_TIME_CLOCK, 0xffff] {
+            write(&mut registers, STATUS, value);
+            assert_eq!(read(&registers, STATUS), 0);
+            assert!(!registers.sci());
+        }
+        // The button does not cause an interrupt through this bit either.
+        registers.status |= POWER_BUTTON;
+        assert!(!registers.sci());
     }
 
     #[test]

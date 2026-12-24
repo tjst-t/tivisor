@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tivisor::address_map::{AddressMap, RegionKind};
 use tivisor::bus::{Bus, BusEditor, ConfigChange, DeviceBus};
@@ -16,6 +16,7 @@ use tivisor::host::Host;
 use tivisor::linux::{self, LinuxBoot};
 use tivisor::pci::PciRoot;
 use tivisor::power::PowerManagement;
+use tivisor::rtc::Rtc;
 use tivisor::serial::{self, Serial};
 use tivisor::vcpu::Stop;
 use tivisor::vm::{Vm, VmBuilder};
@@ -317,6 +318,94 @@ machine_code!(
     "19: .asciz \"resource2\"",
 );
 
+// Prints the time of the clock, sets it to the last second of a February without a leap
+// day, and prints it again after 0.7 s.
+machine_code!(
+    clock_init,
+    "lea r12, [rip + 12f]",
+    "lea r13, [rip + 13f]",
+    "call 3f",
+    "lea r12, [rip + 14f]",
+    "lea r13, [rip + 15f]",
+    "call 3f",
+    "call 7f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 16f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov edi, eax",
+    "mov eax, 16",         // ioctl
+    "mov esi, 0x4024700a", // RTC_SET_TIME
+    "lea rdx, [rip + 18f]",
+    "call 4f",
+    "mov eax, 35", // nanosleep
+    "lea rdi, [rip + 19f]",
+    "xor esi, esi",
+    "call 4f",
+    "call 7f",
+    "lea rsi, [rip + 5f]",
+    "mov edx, 20",
+    "call 2f",
+    "8: mov eax, 34", // pause
+    "syscall",
+    "jmp 8b",
+    // Creates the directory `r12` and mounts the file system `r13` there.
+    "3: mov eax, 83", // mkdir
+    "mov rdi, r12",
+    "xor esi, esi",
+    "syscall",      // fails if it exists
+    "mov eax, 165", // mount
+    "mov rdi, r13",
+    "mov rsi, r12",
+    "mov rdx, r13",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "jmp 4f",
+    // Prints the time in seconds since 1970.
+    "7: lea rsi, [rip + 6f]",
+    "mov edx, 15",
+    "call 2f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 17f]",
+    "xor esi, esi",
+    "call 4f",
+    "sub rsp, 64",
+    "mov edi, eax",
+    "xor eax, eax", // read
+    "mov rsi, rsp",
+    "mov edx, 64",
+    "call 4f",
+    "mov edx, eax",
+    "mov rsi, rsp",
+    "call 2f",
+    "add rsp, 64",
+    "ret",
+    // Writes `edx` bytes at `rsi` to the console.
+    "2: mov eax, 1",
+    "xor edi, edi",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "mov eax, 60", // exit
+    "syscall",
+    "5: .ascii \"TiVisor: clock set.\\n\"",
+    "6: .ascii \"TiVisor: clock \"",
+    "12: .asciz \"/sys\"",
+    "13: .asciz \"sysfs\"",
+    "14: .asciz \"/dev\"",
+    "15: .asciz \"devtmpfs\"",
+    "16: .asciz \"/dev/rtc0\"",
+    "17: .asciz \"/sys/class/rtc/rtc0/since_epoch\"",
+    ".balign 8",
+    "18: .long 59, 59, 23, 28, 1, 200, 0, 0, 0", // 2100-02-28 23:59:59
+    ".balign 8",
+    "19: .quad 0, 700000000",
+);
+
 /// A static ELF executable that consists of `code`.
 fn elf(code: &[u8]) -> Vec<u8> {
     const BASE: u64 = 0x40_0000;
@@ -493,6 +582,7 @@ fn run(
     let (bus, mut editor) = DeviceBus::new(map.clone());
     vm.interrupts().attach(&mut editor).unwrap();
     let power = &PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
+    Rtc::attach(&mut editor, 0).unwrap();
     let [device, _] = attach_pci(&map, &mut editor);
     assert!(pci.device.set(device).is_ok());
     let irq = vm.interrupts().line(serial::COM1_IRQ);
@@ -728,6 +818,55 @@ fn linux_receives_the_power_button_twice_and_turns_the_power_off() {
     let sci: Vec<_> = sci.expect("the SCI").split_whitespace().collect();
     assert_eq!(sci, ["9:", "2", "IO-APIC", "9-fasteoi", "acpi"]);
     assert!(text.contains("ACPI: PM: (supports S0 S5)"), "{text}");
+}
+
+#[test]
+fn linux_reads_and_sets_the_clock() {
+    let now = || {
+        let time = SystemTime::now().duration_since(UNIX_EPOCH);
+        time.unwrap().as_secs()
+    };
+    let initramfs = cpio("init", &elf(clock_init()));
+    let end = "TiVisor: clock set.\r\n";
+    let start = now();
+    let text = boot_until(
+        256 * MIB,
+        &initramfs,
+        COMMAND_LINE,
+        &PciAccess::default(),
+        end,
+    );
+    let while_running = start..=now();
+
+    let number = |text: &str| {
+        text.parse::<u64>()
+            .unwrap_or_else(|e| panic!("{e}: {text}"))
+    };
+    // The kernel sets its own clock to this time.
+    let line = text.lines().find(|l| l.contains("setting system clock to"));
+    let line = line.unwrap_or_else(|| panic!("no system time in:\n{text}"));
+    let seconds = line.split(['(', ')']).nth(1).unwrap();
+    assert!(while_running.contains(&number(seconds)), "{line}");
+
+    let clock = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("TiVisor: clock "));
+    let clock: Vec<_> = clock.filter(|l| *l != "set.").map(number).collect();
+    let [first, second] = clock[..] else {
+        panic!("{clock:?} in:\n{text}");
+    };
+    assert!(while_running.contains(&first), "{first}");
+    // Setting it starts a second whose first half is already over, so 0.7 s later it is
+    // 2100-03-01 00:00:00. A slow host can need longer.
+    let new_day = 4_107_542_400;
+    assert!((new_day..new_day + 5).contains(&second), "{second}");
+
+    let has = |line: &str| assert!(text.contains(line), "no {line:?} in:\n{text}");
+    has("registered as rtc0");
+    has("no alarms, y3k, 114 bytes nvram");
+    for problem in ["ACPI Error", "ACPI Warning", "WARNING:", "Unable to read"] {
+        assert!(!text.contains(problem), "{problem:?} in:\n{text}");
+    }
 }
 
 #[test]

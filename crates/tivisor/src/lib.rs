@@ -27,6 +27,7 @@ pub mod pci;
 mod pci_layout;
 pub mod power;
 pub mod range_map;
+pub mod rtc;
 pub mod serial;
 pub mod vcpu;
 #[cfg_attr(
