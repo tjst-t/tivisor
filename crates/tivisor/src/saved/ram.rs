@@ -2,7 +2,8 @@
 //!
 //! `docs/spec/01-vm-execution/04-saved-state.md` describes the format. The file has a header and
 //! then each range of RAM, page by page at a place that follows from the address. Pages with only
-//! zeros are holes.
+//! zeros can be holes. Here, more than 32 KiB of them always become a hole. Fewer are written as
+//! zeros, except where one step of copying ends and the next one begins.
 //!
 //! Nothing here accesses RAM through a reference, so changes at the same time do no harm. The
 //! pages are then a mix of several moments, so all vCPUs and devices have to be stopped.
@@ -234,8 +235,10 @@ impl Layout {
 /// Replaces the content of `file` by the RAM, and returns when it is on the disk.
 ///
 /// All vCPUs and devices must be stopped, and the states of the devices must have been taken. It
-/// ends early if `canceled` returns true. After a failure, the caller has to delete the content:
-/// [`read_ram`] refuses it, except when only the last wait for the disk has failed.
+/// ends early if `canceled` returns true.
+///
+/// After a failure, the caller has to delete the content, because it contains secrets of the
+/// guest. [`read_ram`] refuses it, except when only the last wait for the disk has failed.
 ///
 /// Memory that the guest has never used is not allocated by this.
 #[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be saved"))]
@@ -449,6 +452,7 @@ fn page_of(offset: u64) -> u64 {
 }
 
 /// The runs of pages to write. Between two of them are more than [`MAX_GAP`] bytes of zeros.
+/// Zeros at the start and at the end of `data` are left out, however few they are.
 fn used_pages(data: &[u8]) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
     for (index, page) in data.chunks(PAGE).enumerate() {

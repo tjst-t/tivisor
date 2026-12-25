@@ -8,7 +8,7 @@ use std::time::Instant;
 use super::*;
 use crate::address_map::AddressMap;
 use crate::device_state::random_numbers;
-use crate::memory::{RamAllocation, shmem_thp_is_allowed};
+use crate::memory::{MEMINFO_IS_FORBIDDEN, RamAllocation, shmem_thp_is_allowed};
 
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
@@ -258,7 +258,13 @@ fn other_files_are_rejected() {
     fill(&ram, 0..MIB, 1);
     let file = written(&ram);
     let len = file.metadata().unwrap().len();
-    let read = |file: &File| read_to_new(small(), file, &|| panic!("it began")).unwrap_err();
+    // Preparing the RAM would ask first whether it is canceled. A damaged file must not be a
+    // reason to allocate all of the RAM.
+    let read = |file: &File| {
+        let began = || panic!("it began");
+        let allocation = RamAllocation::Prepared;
+        read_ram(small(), allocation, ID, file, &began, &mut |_| {}).unwrap_err()
+    };
     let mut header = [0; HEADER_LEN];
     file.read_exact_at(&mut header, 0).unwrap();
     let with = |at: usize, value: u8, repair: bool| {
@@ -536,6 +542,44 @@ fn copying_can_be_canceled_at_any_time() {
     }
 }
 
+/// The user sees no difference between the steps.
+#[test]
+fn preparing_the_ram_can_be_canceled_like_the_rest() {
+    let file = written(&small());
+    let allocation = RamAllocation::Prepared;
+    // There is one question for each of the three ranges while the RAM is prepared.
+    for count in 0..3 {
+        let asked = Cell::new(0);
+        let canceled = || asked.replace(asked.get() + 1) == count;
+        let error = read_ram(small(), allocation, ID, &file, &canceled, &mut |_| {}).unwrap_err();
+        assert!(matches!(error, RamFileError::Canceled), "{count}: {error}");
+        assert_eq!(asked.get(), count + 1);
+    }
+}
+
+#[test]
+fn unknown_available_memory_is_told_before_the_ram_is_prepared() {
+    let file = written(&small());
+    let read = |canceled: &dyn Fn() -> bool| {
+        let mut told = Vec::new();
+        let mut unchecked = |error: &str| told.push(error.to_owned());
+        let allocation = RamAllocation::Prepared;
+        let result = read_ram(small(), allocation, ID, &file, canceled, &mut unchecked);
+        (result, told)
+    };
+    MEMINFO_IS_FORBIDDEN.set(true);
+    let complete = read(&never);
+    let canceled = read(&|| true);
+    MEMINFO_IS_FORBIDDEN.set(false);
+    let (_, status) = complete.0.unwrap();
+    let error = status.available_error.unwrap();
+    assert_eq!(complete.1, [error.as_str()]);
+    // It has no result, so this is the only way to tell it.
+    assert!(matches!(canceled.0, Err(RamFileError::Canceled)));
+    assert_eq!(canceled.1, [error]);
+    assert_eq!(read(&never).1, [""; 0]);
+}
+
 #[test]
 fn what_is_read_is_in_the_record_of_changed_pages() {
     let ram = small();
@@ -578,7 +622,8 @@ fn ram_can_change_while_it_is_written() {
 
 #[test]
 fn small_gaps_are_written_with_the_pages_around_them() {
-    const GAP: usize = MAX_GAP / PAGE;
+    // The document has this number.
+    const GAP: usize = 8;
     let mut data = vec![0; (2 * GAP + 9) * PAGE + 10];
     assert!(used_pages(&data).is_empty());
     let last = 2 * GAP + 9;
@@ -621,15 +666,21 @@ fn scattered_pages_need_few_writes() {
     let copy = read_to_new(memory(&[(0, 8 * MIB)]), &target.file, &never).unwrap();
     assert_same(&ram, &copy);
 
-    // Gaps that are just too long.
-    let pages = MAX_GAP as u64 / (4 * KIB) + 2;
-    let ram = one_page_of(pages, 48 * MIB);
+    // Gaps of 9 pages are too long. All numbers are written out, because they must not follow
+    // a change of the constants: the document has the same.
+    let ram = one_page_of(10, 96 * MIB);
     write_to(&ram, ID, &target, &never).unwrap();
     let writes = writes_at_once(&target);
-    let all: usize = writes.iter().sum();
-    assert_eq!(all as u64, (48 * MIB).div_ceil(pages * 4 * KIB));
-    let most = SYNC_AFTER_WRITES + CHUNK / (MAX_GAP + PAGE) + 1;
-    assert!(writes.iter().all(|&count| count <= most), "{writes:?}");
+    // One page in every 40 KiB.
+    assert_eq!(writes.iter().sum::<usize>(), 2458, "{writes:?}");
+    // Twice after 1,024 writes and up to 26 more in the same MiB. Then before and after the
+    // header.
+    let [first, second, _, 0, 0] = writes[..] else {
+        panic!("{writes:?}");
+    };
+    for count in [first, second] {
+        assert!((1024..1024 + 26).contains(&count), "{writes:?}");
+    }
 }
 
 #[test]
@@ -666,6 +717,8 @@ struct Unusual {
     error: i32,
     /// Where data are said to begin after the start of the page.
     late: u64,
+    /// Whether data are a hole as soon as they were found.
+    vanishing: bool,
     /// The offsets of all calls.
     offsets: RefCell<Vec<u64>>,
 }
@@ -678,6 +731,7 @@ impl Unusual {
             failures: Cell::new(0),
             error: 0,
             late: 0,
+            vanishing: false,
             offsets: RefCell::default(),
         }
     }
@@ -694,6 +748,7 @@ impl Source for Unusual {
         let found = self.file.seek(from, content)?;
         Ok(match content {
             Content::Data => found.map(|at| at + self.late),
+            Content::Hole if self.vanishing => Some(from),
             Content::Hole => found,
         })
     }
@@ -743,6 +798,23 @@ fn unusual_results_of_the_file_system_do_no_harm() {
     let offsets = source.offsets.take();
     assert!(!offsets.is_empty());
     assert!(offsets.iter().all(|o| o % PAGE as u64 == 0), "{offsets:?}");
+
+    // Somebody makes a hole where data were just found. Reading goes on after that, page by
+    // page, and does not look at the same place forever.
+    let source = Unusual {
+        vanishing: true,
+        ..Unusual::new(written(&ram))
+    };
+    let asked = Cell::new(0);
+    let limited = || {
+        asked.set(asked.get() + 1);
+        // There are 514 pages with data. It asks twice for each, and once for each range.
+        assert!(asked.get() < 2000, "there is no progress");
+        false
+    };
+    let copy = read_to_new(small(), &source, &limited).unwrap();
+    assert_same(&ram, &copy);
+    assert_eq!(source.offsets.take().len(), 514);
 
     // The host has no memory for the page, or the disk is broken.
     for (code, kind) in [

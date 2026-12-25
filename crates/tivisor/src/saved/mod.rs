@@ -213,7 +213,9 @@ impl SavedState {
     /// Replaces the content of `file` by the data, and returns when they are on the disk.
     ///
     /// The data contain secrets of the guest, so only the owner should have access to the file.
-    /// After creating it, the caller also has to wait until its name is on the disk.
+    /// After creating it, the caller also has to wait until its name is on the disk. After a
+    /// failure, the caller has to delete the file: it can contain a part of the secrets, or even
+    /// a complete state that was not on the disk yet.
     pub fn write_to(&self, file: &File) -> Result<(), SavedStateError> {
         self.store_in(file)
     }
