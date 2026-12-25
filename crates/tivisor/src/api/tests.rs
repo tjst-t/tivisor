@@ -701,7 +701,7 @@ fn another_thread_closes_the_descriptors() {
     pair.shared.closer = Closer::new().unwrap();
     for _ in 0..40 {
         // Not a pipe, because reading that has no time limit.
-        let (mut reader, writer) = UnixStream::pair().unwrap();
+        let (reader, writer) = UnixStream::pair().unwrap();
         reader.set_read_timeout(Some(TIMEOUT)).unwrap();
         pair.send_with(&terminated(PAUSE), &[writer.as_raw_fd(); 4]);
         drop(writer);
@@ -713,7 +713,7 @@ fn another_thread_closes_the_descriptors() {
         }
         pair.work().unwrap();
         // The end only comes after all four are closed.
-        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        assert_eq!(read(&reader, &mut [0]).unwrap(), 0);
     }
 }
 
@@ -776,6 +776,17 @@ impl Drop for Running {
     }
 }
 
+/// Receives something. With a time limit, a pause of the whole process ends the call with an error,
+/// also without any handler of a signal.
+fn read(mut socket: &UnixStream, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match socket.read(buffer) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+}
+
 /// Sends a request and receives the reply. An error or `None` means that the connection was
 /// closed.
 fn call(client: &mut UnixStream, request: &str) -> io::Result<Option<Vec<u8>>> {
@@ -783,7 +794,7 @@ fn call(client: &mut UnixStream, request: &str) -> io::Result<Option<Vec<u8>>> {
     let mut reply = Vec::new();
     let mut byte = [0];
     while reply.last() != Some(&0) {
-        if client.read(&mut byte)? == 0 {
+        if read(client, &mut byte)? == 0 {
             return Ok(None);
         }
         reply.push(byte[0]);
@@ -792,7 +803,7 @@ fn call(client: &mut UnixStream, request: &str) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn is_closed(client: &mut UnixStream) -> bool {
-    match client.read(&mut [0]) {
+    match read(client, &mut [0]) {
         Ok(length) => length == 0,
         Err(e) => e.kind() == ErrorKind::ConnectionReset,
     }
