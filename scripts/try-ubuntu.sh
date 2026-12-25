@@ -45,25 +45,50 @@ need() {
     [ -z "$missing" ] || fail "commands are missing:$missing"
 }
 
+# Waits until a process in the background has ended, and stores its exit code in $code. A signal
+# with a trap ends `wait` early, with a different code.
+wait_for() {
+    while :; do
+        code=0
+        wait "$1" || code=$?
+        [ -d "/proc/$1" ] || break
+    done
+    # The process can end just after such a signal. The code is 127 if the shell has forgotten it.
+    last=0
+    wait "$1" 2>/dev/null || last=$?
+    [ "$last" -eq 127 ] || code=$last
+}
+
+# Takes the two locks for commands that change files of the VM. A start keeps the first one, as
+# descriptor 8, until the VM has ended. The part in the namespace has the second one, which stays
+# if the shell of the start is killed. The programs that this shell starts inherit the locks, so
+# these also cover programs that still write to the files after a signal has ended the shell.
+lock_files() {
+    exec 8>start.lock 9>lock
+    flock --nonblock 8 && flock --nonblock 9 || fail "the VM is running, or a start prepares it"
+}
+
 script=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 root=$(cd "$(dirname "$script")/.." && pwd)
 tivisor=$root/target/release/tivisor
 directory=$root/.tmp/try-ubuntu
 
 # The part in the namespace that needs privileges there. Arguments: how to drop them ("user" or
-# "root"), the IDs of the user and the group, the number of vCPUs, and the RAM in MiB.
+# "root"), the IDs of the user and the group, the network namespace of the host, the number of
+# vCPUs, and the RAM in MiB.
 if [ "${1-}" = --in-namespace ]; then
     kind=$2
     user=$3
     group=$4
-    # Make sure that this is not the network of the host.
-    [ "$(ip -o link show | wc -l)" -eq 1 ] || fail "the namespace is not new"
+    # Make sure that this is not the network of the host. Its interfaces do not tell that: some
+    # hosts have drivers that add interfaces for tunnels to every new namespace.
+    [ -n "$5" ] && [ "$(readlink /proc/self/ns/net)" != "$5" ] || fail "the namespace is not new"
     ip link set lo up
     ip tuntap add tap0 mode tap user "$user" vnet_hdr
     ip link set tap0 addrgenmode none
     ip address add 10.0.0.1/24 dev tap0
     ip link set tap0 up
-    set -- "$script" --run "$5" "$6"
+    set -- "$script" --run "$6" "$7"
     if [ "$kind" = root ]; then
         # The groups of the user can be necessary for /dev/kvm.
         set -- --reuid "$user" --regid "$group" --init-groups "$@"
@@ -72,25 +97,64 @@ if [ "${1-}" = --in-namespace ]; then
 fi
 
 # The part in the namespace without privileges. Arguments: the number of vCPUs and the RAM.
+# This shell stays until TiVisor has ended, because it holds the lock that says that the VM is
+# running. TiVisor does not get the lock, and may close whatever it inherits.
 if [ "${1-}" = --run ]; then
     [ "$(id -u)" -ne 0 ] || fail "TiVisor must not run as root"
     grep -q '^CapEff:[[:space:]]*0*$' /proc/self/status || fail "there are capabilities left"
     cd "$directory"
+    vm=
+    signal=
+    # SIGHUP and SIGQUIT would end TiVisor without asking the guest to turn its power off. After
+    # SIGHUP, which means that the terminal has gone, it does ask. SIGQUIT stays a way to skip that.
+    trap 'signal=TERM; pass_on' TERM HUP
+    trap 'signal=INT; pass_on' INT
+    trap 'signal=QUIT; pass_on' QUIT
+    pass_on() {
+        [ -n "$vm" ] || return 0
+        # Signals are lost while the new process is still a copy of this shell. This usually takes
+        # some milliseconds. The limit is for a process that has already failed.
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            case $(cat "/proc/$vm/comm" 2>/dev/null) in
+            '' | tivisor*) break ;;
+            esac
+            sleep 0.1
+        done
+        kill -s "$signal" "$vm" 2>/dev/null || :
+    }
+    # The start has released the lock just before this. A short wait, because `ssh` holds it for a
+    # moment to see whether the VM is running.
     exec 9>lock
-    flock --nonblock 9 || fail "the VM is already running"
-    rm -f ssh.sock
+    flock --timeout 5 9 || fail "the VM is already running"
+    [ -f disk.raw ] && [ -f seed.iso ] || fail "the VM was removed during the start"
+    echo $$ >pid
     # A socket in the file system connects the SSH client outside of the namespace with the guest.
-    # It ends with TiVisor, which replaces this shell. It retries until the guest is ready.
-    setpriv --pdeathsig TERM socat UNIX-LISTEN:ssh.sock,fork,mode=600 \
-        TCP:10.0.0.2:22,connect-timeout=2,retry=240,interval=0.5 </dev/null >socat.log 2>&1 9>&- &
+    # It retries until the guest is ready.
+    rm -f ssh.sock
+    setsid setpriv --pdeathsig TERM socat UNIX-LISTEN:ssh.sock,fork,mode=600 \
+        TCP:10.0.0.2:22,connect-timeout=2,retry=240,interval=0.5 \
+        </dev/null >socat.log 2>&1 8>&- 9>&- &
+    socat=$!
     # snapd cannot reach its server, and then needs 30 seconds to stop. TiVisor waits only that
     # long for the guest after Ctrl-C.
     snapd="systemd.mask=snapd.service systemd.mask=snapd.socket systemd.mask=snapd.seeded.service"
-    exec "$tivisor" run --kernel "download/$name-vmlinuz-generic" \
+    # In its own session, TiVisor gets each signal once: from this shell, and not also from the
+    # terminal. The shell ignores SIGINT for commands in the background, which `env` undoes.
+    env --default-signal=INT,QUIT setsid setpriv --pdeathsig TERM \
+        "$tivisor" run --kernel "download/$name-vmlinuz-generic" \
         --initramfs "download/$name-initrd-generic" \
         --cmdline "root=LABEL=cloudimg-rootfs ro console=ttyS0 panic=-1 $snapd" \
         --cpus "$2" --memory-mib "$3" \
-        --disk disk.raw --read-only-disk seed.iso --nic "tap0,$mac"
+        --disk disk.raw --read-only-disk seed.iso --nic "tap0,$mac" </dev/null 8>&- 9>&- &
+    vm=$!
+    [ -z "$signal" ] || pass_on
+    wait_for "$vm"
+    # Also the processes for open connections, which are in the same group. They have no data to
+    # save. The group does not exist yet if TiVisor has failed very early.
+    kill -s KILL -- "-$socat" 2>/dev/null || kill -s KILL "$socat" 2>/dev/null || :
+    wait "$socat" 2>/dev/null || :
+    rm -f ssh.sock pid
+    exit "$code"
 fi
 
 # Arguments: name of the file, its checksum, its URL.
@@ -173,13 +237,14 @@ END
 }
 
 start() {
-    need curl flock genisoimage ip qemu-img setpriv sha256sum socat ssh ssh-keygen unshare
+    need curl flock genisoimage ip qemu-img setpriv setsid sha256sum socat ssh ssh-keygen unshare
     [ -x "$tivisor" ] || fail "there is no $tivisor. Run: cargo build --release"
     "$tivisor" check >/dev/null || fail "this host cannot run TiVisor. Run: $tivisor check"
     umask 077
     mkdir -p "$directory/download"
     cd "$directory"
-    flock --nonblock lock true || fail "the VM is already running"
+    lock_files
+    rm -f ssh.sock pid
     fetch "$name-vmlinuz-generic" "$kernel_sum" "$url/unpacked/$name-vmlinuz-generic"
     fetch "$name-initrd-generic" "$initramfs_sum" "$url/unpacked/$name-initrd-generic"
     if [ ! -f disk.raw ]; then
@@ -187,12 +252,35 @@ start() {
         create
     fi
     echo "Starting the VM. To log in, run this in another terminal: scripts/try-ubuntu.sh ssh"
+    set -- "$(id -u)" "$(id -g)" "$(readlink /proc/self/ns/net)" "$1" "$2"
+    # The part in the namespace takes this lock again, because `sudo` would close it.
+    exec 9>&-
     if unshare --user --map-current-user --keep-caps --net ip link set lo up 2>/dev/null; then
         exec unshare --user --map-current-user --keep-caps --net \
-            "$script" --in-namespace user "$(id -u)" "$(id -g)" "$1" "$2"
+            "$script" --in-namespace user "$@"
     fi
     echo "This host allows no user namespaces, so this uses sudo to create a network namespace."
-    exec sudo unshare --net "$script" --in-namespace root "$(id -u)" "$(id -g)" "$1" "$2"
+    # This shell stays, because the user may not send signals to `sudo`. It passes them on to the
+    # shell in the namespace. Ctrl-C arrives there through `sudo`, so this must not send it again.
+    # It therefore also ignores a SIGINT that does not come from the terminal.
+    sudo=
+    signal=
+    trap 'signal=TERM; pass_on' TERM HUP
+    trap : INT QUIT
+    pass_on() {
+        [ -n "$sudo" ] || return 0
+        # `sudo` may still ask for the password.
+        while [ ! -s pid ] && [ -d "/proc/$sudo" ]; do sleep 0.2; done
+        [ ! -s pid ] || kill -s "$signal" "$(cat pid)" 2>/dev/null || :
+    }
+    # The shell would replace the standard input of a command in the background.
+    exec 3<&0
+    env --default-signal=INT,QUIT sudo unshare --net "$script" --in-namespace root "$@" \
+        <&3 3<&- 8>&- &
+    sudo=$!
+    [ -z "$signal" ] || pass_on
+    wait_for "$sudo"
+    exit "$code"
 }
 
 [ "$(id -u)" -ne 0 ] || fail "run this as a normal user"
@@ -206,14 +294,15 @@ ssh)
     need flock socat ssh
     cd "$directory" 2>/dev/null || fail "there is no VM. Run: scripts/try-ubuntu.sh start"
     ! flock --nonblock lock true || fail "the VM is not running. Run: scripts/try-ubuntu.sh start"
+    [ -S ssh.sock ] || fail "the VM has not started yet. Try again when the other terminal shows it"
     exec ssh -F ssh_config try-ubuntu "$@"
     ;;
 remove)
     cd "$directory" 2>/dev/null || fail "there is no VM"
-    flock --nonblock lock true || fail "the VM is running. Turn its power off first"
+    lock_files
     rm -rf seed
     rm -f disk.raw disk.partial seed.iso id_ed25519 id_ed25519.pub host_key host_key.pub \
-        known_hosts ssh_config ssh.sock socat.log
+        known_hosts ssh_config ssh.sock pid socat.log
     echo "The download is still in $directory/download"
     ;;
 help | --help)

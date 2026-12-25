@@ -34,7 +34,7 @@ The user is `ubuntu`, who can use `sudo` without a password. No password works, 
 
 - **apt** works as usual while you are logged in, for example `sudo apt-get update` and `sudo apt-get install hello`. The guest has no network connection except to its own namespace, so its apt uses your SSH connection as a proxy. That proxy runs on the host, uses the network of the host, and only connects to port 80 of `archive.ubuntu.com` and `security.ubuntu.com`. If you log in twice, SSH warns that the port of the proxy is in use, and only the first connection provides it.
 - **Restart** with `sudo reboot`. The VM starts again in the same process. If `ssh` ends with `Connection closed`, the guest was still shutting down, so repeat the command.
-- **Power off** with `sudo poweroff`, or with Ctrl-C in the terminal of the VM. The exit code is then 0. The [README](../README.md#running-a-vm) lists the others.
+- **Power off** with `sudo poweroff`, or with Ctrl-C in the terminal of the VM. The exit code is then 0. Ctrl-Z does not pause the VM. The [README](../README.md#running-a-vm) lists the others.
 - **Continue** with `scripts/try-ubuntu.sh start`. The disk keeps its data. It can grow to 10 GiB.
 - **Delete** the disk and the keys with `scripts/try-ubuntu.sh remove`. The next start then creates a new VM. The download stays in `.tmp/try-ubuntu/download`, which you can delete too.
 
