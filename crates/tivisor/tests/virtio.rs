@@ -1,18 +1,21 @@
 //! Linux uses the virtio devices with its standard drivers.
 
 use std::collections::BTreeSet;
-use std::io;
-use std::sync::Arc;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use tivisor::bus::ConfigChange;
+use tivisor::address_map::AddressMap;
+use tivisor::bus::{ConfigChange, DeviceBus};
 use tivisor::config_space::Decoding;
-use tivisor::control::{Event, ResetReason};
+use tivisor::control::{Control, Event, ResetReason};
 use tivisor::host::Host;
 use tivisor::machine::{Config, End, Machine};
-use tivisor::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations, StopCompletion};
+use tivisor::pci::{
+    FailureReporter, IoCompletion, PciFunction, PciRoot, Saveable, SlowOperations, StopCompletion,
+};
 use tivisor::range_map::AddressRange;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
@@ -395,6 +398,267 @@ fn linux_reads_random_numbers() {
         .collect();
     assert!(numbers.len() >= 2 * (1 + 2 * REPEATS), "{program}");
     assert!(numbers.iter().all(|n| n.len() == 32), "{numbers:?}");
+    let different: BTreeSet<_> = numbers.iter().collect();
+    assert_eq!(different.len(), numbers.len(), "{numbers:?}");
+}
+
+/// A device that is replaced by new ones, which continue with its state.
+///
+/// The devices stay in the same VM, because a new one with the same vCPUs is not possible yet.
+/// Everything else happens as in a restore: an unused VM, which exists only for the move, gets
+/// the state of the whole PCI bus.
+struct Moving {
+    slot: u8,
+    device: Mutex<Arc<VirtioPci>>,
+    /// Those that were not used yet.
+    others: Mutex<Vec<Arc<VirtioPci>>>,
+    /// Where the BAR is.
+    range: Mutex<Option<AddressRange>>,
+    failures: Mutex<Option<FailureReporter>>,
+    moves: Arc<AtomicU32>,
+    /// Of the VM.
+    map: AddressMap,
+}
+
+impl Moving {
+    fn device(&self) -> Arc<VirtioPci> {
+        Arc::clone(&self.device.lock().unwrap())
+    }
+
+    /// Replaces the device, unless no other is left. No vCPU may run.
+    fn replace(&self) {
+        let Some(new) = self.others.lock().unwrap().pop() else {
+            return;
+        };
+        let old = self.device();
+        let map = &self.map;
+        let state = {
+            let mut root = PciRoot::new();
+            root.add(self.slot, Arc::new(OnlyStops(Arc::clone(&old))))
+                .unwrap();
+            let mut editor = DeviceBus::new(map.clone()).1;
+            root.attach(&mut editor).unwrap();
+            let (_handle, control) = Control::new(editor);
+            let mut devices = control.devices();
+            let stopped = devices.stop(TIMEOUT).unwrap();
+            let state = control.pci_state().unwrap();
+            drop(stopped);
+            state
+        };
+        let range = *self.range.lock().unwrap();
+        if let Some(range) = range {
+            let operations = &mut SlowOperations::default();
+            old.detach_bar(0, range, operations).unwrap();
+        }
+        let mut root = PciRoot::new();
+        root.add(self.slot, Arc::<VirtioPci>::clone(&new)).unwrap();
+        let mut editor = DeviceBus::new(map.clone()).1;
+        let restored = root.restore(map, &state).unwrap();
+        let restored = restored.attach(&mut editor).unwrap();
+        if let Some(failures) = self.failures.lock().unwrap().clone() {
+            new.connect(failures);
+        }
+        // From here on, the VM uses the new device.
+        *self.device.lock().unwrap() = new;
+        restored.resume();
+        self.moves.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl PciFunction for Moving {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.device().config_read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.device().config_write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        self.device().decoding()
+    }
+    fn bar_read(&self, bar: u8, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        self.device().bar_read(bar, offset, data)
+    }
+    fn bar_write(&self, bar: u8, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        self.device().bar_write(bar, offset, data)
+    }
+    fn attach_bar(
+        &self,
+        bar: u8,
+        range: AddressRange,
+        operations: &mut SlowOperations,
+    ) -> io::Result<()> {
+        *self.range.lock().unwrap() = Some(range);
+        self.device().attach_bar(bar, range, operations)
+    }
+    fn detach_bar(
+        &self,
+        bar: u8,
+        range: AddressRange,
+        operations: &mut SlowOperations,
+    ) -> io::Result<()> {
+        *self.range.lock().unwrap() = None;
+        self.device().detach_bar(bar, range, operations)
+    }
+    fn bars_attached(&self) {
+        self.device().bars_attached();
+    }
+    fn bus_master_enabled(&self, operations: &mut SlowOperations) {
+        self.device().bus_master_enabled(operations);
+    }
+    fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
+        self.device().bus_master_disabled(operations, io);
+    }
+    fn apply_registers(
+        &self,
+        operations: &mut SlowOperations,
+        wait_for_io: &mut dyn FnMut() -> IoCompletion,
+    ) {
+        self.device().apply_registers(operations, wait_for_io);
+    }
+    fn connect(&self, failures: FailureReporter) {
+        *self.failures.lock().unwrap() = Some(failures.clone());
+        self.device().connect(failures);
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        self.device().stop(stopped);
+    }
+    fn resume(&self, operations: &mut SlowOperations) {
+        self.device().resume(operations);
+    }
+    fn oldest_io(&self) -> Option<Instant> {
+        self.device().oldest_io()
+    }
+}
+
+/// The old device, in the VM that only takes its state. It works no more after the stop.
+struct OnlyStops(Arc<VirtioPci>);
+
+impl PciFunction for OnlyStops {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.0.config_read(offset, data);
+    }
+    fn config_write(&self, _: usize, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn decoding(&self) -> Decoding {
+        self.0.decoding()
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        self.0.stop(stopped);
+    }
+    fn resume(&self, _: &mut SlowOperations) {}
+    fn oldest_io(&self) -> Option<Instant> {
+        self.0.oldest_io()
+    }
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        self.0.saveable()
+    }
+}
+
+const MOVING_RAM: u64 = 256 << 20;
+/// How often each device is replaced in a VM.
+const MOVES: usize = 20;
+
+/// Replaces the devices when the guest prints a number. The only vCPU waits for that.
+struct MovesDevices {
+    output: Output,
+    line_begins: bool,
+    devices: Arc<Mutex<Vec<Weak<Moving>>>>,
+}
+
+impl Write for MovesDevices {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        for &byte in data {
+            if self.line_begins && byte == b'=' {
+                for device in &*self.devices.lock().unwrap() {
+                    device.upgrade().unwrap().replace();
+                }
+            }
+            self.line_begins = byte == b'\n';
+        }
+        self.output.write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The driver notices nothing when the device continues in another process.
+#[test]
+fn linux_reads_random_numbers_after_moves() {
+    let output = Output::default();
+    let (sender, events) = channel();
+    let mut config = Config::new(
+        Topology::one_package(1),
+        MOVING_RAM,
+        kernel(),
+        Duration::ZERO,
+    );
+    let program = elf(rng_init());
+    let module = virtio_rng_module();
+    config.initramfs = cpio_files(&[("init", &program), ("virtio-rng", &module)]);
+    config.command_line = b"console=ttyS0 panic=-1".to_vec();
+    let devices = Arc::new(Mutex::new(Vec::new()));
+    config.serial = Box::new(MovesDevices {
+        output: output.clone(),
+        line_begins: true,
+        devices: Arc::clone(&devices),
+    });
+    let moves = Arc::new(AtomicU32::new(0));
+    let for_devices = Arc::clone(&moves);
+    let bits = Host::open().unwrap().guest_address_bits().unwrap();
+    let map = AddressMap::direct_boot(MOVING_RAM, bits).unwrap();
+    config.add_devices = Box::new(move |vm, root, _| {
+        let thread = DeviceThread::new()?;
+        let mut devices = devices.lock().unwrap();
+        devices.clear();
+        for slot in 3..5 {
+            let device = Arc::new(Moving {
+                slot,
+                device: Mutex::new(VirtioPci::rng(vm, &thread)?),
+                others: Mutex::new(
+                    (0..MOVES)
+                        .map(|_| VirtioPci::rng(vm, &thread))
+                        .collect::<Result<_, _>>()?,
+                ),
+                range: Mutex::default(),
+                failures: Mutex::default(),
+                moves: Arc::clone(&for_devices),
+                map: map.clone(),
+            });
+            devices.push(Arc::downgrade(&device));
+            root.add(slot, device)?;
+        }
+        Ok(())
+    });
+    config.on_event = Box::new(move |event| {
+        // Whether 2 MiB pages are missing depends on the host.
+        if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
+            sender.send(event).unwrap();
+        }
+    });
+    let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    let handle = machine.handle();
+    let thread = std::thread::spawn(move || machine.run());
+    let text = || String::from_utf8_lossy(&output.0.lock().unwrap()).into_owned();
+    let event = linux_events::next(&events, &output);
+    assert_eq!(event, Ok(Event::Reset(ResetReason::Guest)), "{}", text());
+    handle.end();
+    assert_eq!(wait::join(thread, TIMEOUT).unwrap(), End::Requested);
+    let text = text();
+    has_no_problems(&text);
+    // The next VM may have done some too.
+    assert!(moves.load(Ordering::Relaxed) as usize >= 2 * MOVES);
+    let program = program_output(&text);
+    assert!(program.contains("TiVisor: virtio-rng works."), "{text}");
+    let numbers: Vec<_> = program
+        .lines()
+        .filter_map(|l| l.strip_prefix('='))
+        .collect();
+    assert!(numbers.len() > 2 * REPEATS, "{program}");
     let different: BTreeSet<_> = numbers.iter().collect();
     assert_eq!(different.len(), numbers.len(), "{numbers:?}");
 }

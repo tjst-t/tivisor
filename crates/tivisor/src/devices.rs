@@ -141,6 +141,34 @@ impl Devices {
     }
 }
 
+/// The devices of a restored VM. They access no RAM and send no interrupts until
+/// [`Self::resume`] is called, and nobody else can stop them.
+///
+/// If this is dropped, they never work. A restore that fails later must have no effect, because
+/// the old VM can still use the same disks.
+#[must_use = "the devices do not work until `resume` is called"]
+pub struct RestoredDevices(Devices);
+
+impl fmt::Debug for RestoredDevices {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestoredDevices").finish_non_exhaustive()
+    }
+}
+
+impl RestoredDevices {
+    /// `root` counts as stopped already.
+    pub(crate) fn new(root: &Arc<PciRoot>) -> Self {
+        Self(Devices::new(Some(root)))
+    }
+
+    /// Lets the devices work, right before the vCPUs run. Each looks at its queues once and
+    /// sends an interrupt for each of them, because some can have been lost with the old VM
+    /// (S-L2).
+    pub fn resume(self) {
+        drop(StoppedDevices(&self.0));
+    }
+}
+
 /// All devices of a VM are stopped. They continue when this is dropped.
 #[derive(Debug)]
 #[must_use = "the devices continue when this is dropped"]

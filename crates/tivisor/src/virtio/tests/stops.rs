@@ -9,14 +9,14 @@ use super::*;
 use crate::devices::{NotStopped, StoppedDevices, Unfinished};
 use crate::host_work::{StopCompletion, StopResult};
 use crate::pci::PciFunction;
-use crate::virtqueue::{Position, QueueOptions, QueueState, Random, Ring, RingAddresses};
+use crate::virtqueue::{Position, QueueState, Random};
 
-const RUNNING: u8 = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
+pub(super) const RUNNING: u8 = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
 /// A limit for stops that must fail. The result does not depend on it.
 const SHORT: Duration = Duration::from_millis(20);
 
 /// A disk, whose I/O the test controls, and an entropy device.
-fn two_devices() -> (Machine, Arc<DiskState>, Devices) {
+pub(super) fn two_devices() -> (Machine, Arc<DiskState>, Devices) {
     let (disk, state) = Disk::device();
     let (machine, devices) = Machine::with_devices([disk, rng()]);
     (machine, state, devices)
@@ -25,13 +25,13 @@ fn two_devices() -> (Machine, Arc<DiskState>, Devices) {
 /// What the guest and the devices can see and change.
 fn snapshot(machine: &Machine) -> Vec<u8> {
     let mut ram = vec![0; 8 * QUEUE_RAM as usize];
-    machine.memory.read(0x10_0000, &mut ram).unwrap();
+    machine.memory.read(QUEUES, &mut ram).unwrap();
     ram
 }
 
 /// Watches that nothing works for a moment.
 #[track_caller]
-fn assert_quiet(machine: &Machine) {
+pub(super) fn assert_quiet(machine: &Machine) {
     let ram = snapshot(machine);
     let sent = || -> usize {
         let logs = machine.logs.iter();
@@ -50,17 +50,19 @@ fn unfinished(result: Result<StoppedDevices, NotStopped>) -> Vec<Unfinished> {
     }
 }
 
+pub(super) type GuestParts = (DriverQueue, VecDeque<u16>, usize, usize);
+
 /// The driver of a disk. It knows which requests the device has.
-struct Guest<'a> {
-    device: Device<'a>,
-    queue: DriverQueue,
+pub(super) struct Guest<'a> {
+    pub(super) device: Device<'a>,
+    pub(super) queue: DriverQueue,
     free: VecDeque<u16>,
-    offered: usize,
-    returned: usize,
+    pub(super) offered: usize,
+    pub(super) returned: usize,
 }
 
 impl<'a> Guest<'a> {
-    fn new(device: Device<'a>) -> Self {
+    pub(super) fn new(device: Device<'a>) -> Self {
         let queue = device.start();
         let free = (0..queue.size).collect();
         Self {
@@ -72,7 +74,24 @@ impl<'a> Guest<'a> {
         }
     }
 
-    fn offer(&mut self, count: usize) {
+    /// What the driver knows. It stays the same if the VM moves.
+    pub(super) fn into_parts(self) -> GuestParts {
+        (self.queue, self.free, self.offered, self.returned)
+    }
+
+    /// The same driver in another VM, which has a copy of the RAM.
+    pub(super) fn from_parts(device: Device<'a>, parts: GuestParts) -> Self {
+        let (queue, free, offered, returned) = parts;
+        Self {
+            device,
+            queue: queue.moved(device.machine),
+            free,
+            offered,
+            returned,
+        }
+    }
+
+    pub(super) fn offer(&mut self, count: usize) {
         for _ in 0..count {
             let Some(head) = self.free.pop_front() else {
                 break;
@@ -86,7 +105,7 @@ impl<'a> Guest<'a> {
     }
 
     /// Takes the requests that the device has returned.
-    fn collect(&mut self) {
+    pub(super) fn collect(&mut self) {
         while self.queue.used_index() != self.queue.next_used {
             let (head, len) = self.queue.wait_for_used();
             let head = head as u16;
@@ -99,7 +118,7 @@ impl<'a> Guest<'a> {
     }
 
     /// Returns when nothing is missing.
-    fn finish(&mut self, state: &DiskState) {
+    pub(super) fn finish(&mut self, state: &DiskState) {
         wait_until("all requests", || {
             (0..state.in_flight()).for_each(|_| state.finish_one());
             self.collect();
@@ -428,28 +447,20 @@ fn results_without_bus_master_can_be_saved() {
             ended: vec![(2, 10), (0, 64), (3, 0), (1, 64)],
         };
         assert_eq!(states, [Some(expected), None]);
+        // Exists until the results are checked.
+        let _new;
         if then == "restore" {
-            let state = states.into_iter().flatten().next().unwrap();
-            let addresses = RingAddresses {
-                size: queue.size,
-                descriptors: queue.descriptors(),
-                available: queue.available(),
-                used: queue.used(),
-            };
-            let ring = Ring::new(&machine.memory, 256, &addresses).unwrap();
-            let options = QueueOptions {
-                event_index: false,
-                max_request: 1 << 20,
-                budget: DataBudget::new(1 << 20, || {}),
-            };
-            let mut restored = Queue::restore(ring, options, &state).unwrap();
-            restored.complete_ended().unwrap();
-            assert!(restored.needs_interrupt());
-            let mut batch = Batch::new(8);
-            for _ in 4..6 {
-                let taken = restored.take(&mut batch);
-                assert!(matches!(taken, Ok(Taken::Request(_))), "{taken:?}");
-            }
+            let mut moved = moves::restore(&Saved::of(&machine));
+            queue = queue.moved(&moved.machine);
+            moved.restored.resume();
+            assert_quiet(&moved.machine);
+            // Another stop does not write the results either.
+            drop(moved.devices.stop(TIMEOUT).unwrap());
+            assert_eq!(queue.used_index(), 0);
+            moved.machine.first().enable_pci();
+            // The device takes the others again.
+            wait_until("the others", || moved.state.in_flight() == 2);
+            _new = Some((moved.machine, moved.state));
         } else if then == "enable later" {
             drop(stopped);
             assert_quiet(&machine);

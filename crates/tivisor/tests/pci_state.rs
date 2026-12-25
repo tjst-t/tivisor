@@ -186,7 +186,10 @@ impl Parts {
     }
 
     fn restore(mut self, state: &PciState) -> Result<(Control, Machine), PciNotRestored> {
-        self.root.restore(&map(), state)?.attach(&mut self.editor)?;
+        self.root
+            .restore(&map(), state)?
+            .attach(&mut self.editor)?
+            .resume();
         let (handle, control) = Control::new(self.editor);
         let machine = Machine {
             bus: self.bus,
@@ -534,7 +537,7 @@ fn functions_are_asked_for_nothing_before_their_registers_are_complete() {
     assert_eq!(parts.bus.port_read(ADDRESS_PORT, &mut data), None);
     assert_eq!(data, [0xff; 4]);
 
-    restored.attach(&mut parts.editor).unwrap();
+    let restored = restored.attach(&mut parts.editor).unwrap();
     let first = vec![
         Call::Attach(0, LOW.into()),
         Call::Attach(1, 0x1000),
@@ -544,6 +547,11 @@ fn functions_are_asked_for_nothing_before_their_registers_are_complete() {
     ];
     let others = || vec![Call::ApplyRegisters];
     assert_eq!(calls(&parts.functions), [first, others(), others()]);
+    // Last, they may work.
+    restored.resume();
+    let resume = || vec![Call::Other("resume")];
+    let expected = [resume(), resume(), resume()];
+    assert_eq!(calls(&parts.functions), expected);
 }
 
 /// The same random numbers in every run.
@@ -824,9 +832,11 @@ fn the_bus_needs_the_layout_that_was_checked() {
     };
     let restored = Parts::new().root.restore(&map(), &state).unwrap();
     let smaller = AddressMap::direct_boot(2 << 20, 40).unwrap();
-    let error = restored.attach(&mut DeviceBus::new(smaller.clone()).1);
+    let error = restored
+        .attach(&mut DeviceBus::new(smaller.clone()).1)
+        .unwrap_err();
     let bar = BarId { slot: 2, bar: 0 };
-    assert_eq!(error, Err(PciNotRestored::Placement(bar)));
+    assert_eq!(error, PciNotRestored::Placement(bar));
     let error = Parts::new().root.restore(&smaller, &state).unwrap_err();
     assert_eq!(error, PciNotRestored::Placement(bar));
 

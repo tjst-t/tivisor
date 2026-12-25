@@ -3,7 +3,9 @@
 use std::io;
 use std::sync::Arc;
 
-use super::{Backend, Description, Fault, QueueLimits, Queues, Signal, Turn, take_all};
+use super::{
+    Backend, BackendState, Description, Fault, QueueLimits, Queues, Signal, Turn, take_all,
+};
 use crate::virtqueue::{Batch, DataBudget, Written};
 
 /// Most bytes for one request. The device may return less than the driver asks for, but
@@ -72,6 +74,10 @@ impl Backend for Rng {
     fn stop(&mut self, _: &mut Queues, _: bool) -> Result<(), Fault> {
         // Each request ends in `process`.
         Ok(())
+    }
+
+    fn state(&self) -> Option<BackendState> {
+        Some(BackendState::Empty)
     }
 }
 

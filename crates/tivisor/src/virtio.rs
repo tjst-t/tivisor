@@ -46,6 +46,7 @@ mod in_flight;
 mod pci;
 mod registers;
 mod rng;
+mod state;
 #[cfg(test)]
 mod tests;
 mod thread;
@@ -54,6 +55,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
+use crate::device_state::InvalidState;
 use crate::pci::{FailureReporter, SlowOperations};
 use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, Violation};
 
@@ -61,8 +63,12 @@ pub use blk::{Disk, DiskError, DiskOptions, WriteErrors};
 use in_flight::EndedIo;
 pub(crate) use in_flight::IoTracker;
 pub use pci::VirtioPci;
+pub use registers::{QueueRegistersState, RegistersState};
+pub use state::{BackendState, VirtioState};
 pub use thread::DeviceThread;
 pub(crate) use thread::Signal;
+
+pub use crate::virtqueue::{Position, QueueState};
 
 /// Feature bits that belong to the queues and to this transport.
 const INDIRECT_DESCRIPTORS: u64 = 1 << 28;
@@ -216,6 +222,21 @@ pub(crate) trait Backend: Send {
     /// The queues are gone already, so the requests are only dropped. After a panic in here,
     /// the device does not work any more.
     fn reset(&mut self) {}
+
+    /// The state that is not in the registers, the queues or RAM. The device is stopped.
+    ///
+    /// Without this, a VM with the device cannot be saved. The answer must be the same as long
+    /// as the device exists.
+    fn state(&self) -> Option<BackendState> {
+        None
+    }
+
+    /// Continues with a state in a new VM, after [`Self::start`] if the device was running.
+    /// Nothing may begin before the next call of [`Self::process`]. An error ends the restore.
+    fn set_state(&mut self, state: &BackendState) -> Result<(), InvalidState> {
+        let BackendState::Empty = state;
+        Ok(())
+    }
 }
 
 /// The queues of a running device. A queue that the driver did not enable is missing.

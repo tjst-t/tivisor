@@ -7,19 +7,23 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use super::in_flight::KeepVm;
-use super::registers::{self, Registers, Start, Work, common};
+use super::registers::{self, QueueRegistersState, Registers, Start, Work, common};
 use super::rng::Rng;
 use super::thread::{self, DeviceThread, Signal};
-use super::{BATCH, Backend, Description, Disk, Fault, IoTracker, Queues, Turn};
+use super::{BATCH, Backend, Description, Disk, Fault, IoTracker, Queues, Turn, VirtioState};
 use crate::bus::ConfigChange;
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
+use crate::device_state::InvalidState;
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
 use crate::msix::{Msix, MsixPlace};
 use crate::on_panic;
-use crate::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations, StopCompletion};
+use crate::pci::{
+    DeviceNotRestored, DeviceState, FailureReporter, IoCompletion, PciFunction, Saveable,
+    SlowOperations, StopCompletion,
+};
 use crate::range_map::AddressRange;
-use crate::virtqueue::{Batch, Queue, QueueOptions};
+use crate::virtqueue::{Batch, Queue, QueueOptions, QueueState, Ring};
 use crate::vm::Vm;
 
 const VENDOR: u16 = 0x1af4;
@@ -120,6 +124,8 @@ struct Engine {
     /// The device configuration, if it was changed while the VM is stopped. The driver sees it
     /// when the device continues.
     new_config: Option<Box<[u8]>>,
+    /// The state came from another VM, and the device has not continued yet.
+    restored: bool,
 }
 
 impl Engine {
@@ -163,6 +169,31 @@ fn contain<T>(f: impl FnOnce() -> T) -> Result<T, Fault> {
     on_panic::contain(f).ok_or(Fault::Bug)
 }
 
+/// Prepares the backend for the features of the driver, and makes a queue of each ring.
+fn start_backend(
+    backend: &mut dyn Backend,
+    start: Start,
+    operations: &mut SlowOperations,
+    mut queue: impl FnMut(usize, Ring, QueueOptions) -> Result<Queue, Fault>,
+) -> Result<Queues, Fault> {
+    let Start { features, rings } = start;
+    let result = contain(|| {
+        backend.start(features, operations).map_err(Fault::Host)?;
+        let queues = rings.into_iter().enumerate().map(|(index, ring)| {
+            let limits = backend.queue_limits(index);
+            let options = QueueOptions {
+                event_index: features & super::EVENT_INDEX != 0,
+                max_request: limits.max_request,
+                budget: limits.budget,
+            };
+            ring.map(|ring| queue(index, ring, options)).transpose()
+        });
+        queues.collect()
+    });
+    let list = result.flatten()?;
+    Ok(Queues { list, first: 0 })
+}
+
 /// The device without its PCI function. The device thread keeps it.
 struct Core {
     /// First, because fields are dropped in this order. Whoever waits for the end of the VM
@@ -175,6 +206,8 @@ struct Core {
     signal: Signal,
     io: IoTracker,
     failures: OnceLock<FailureReporter>,
+    /// A failure from before `failures` was set, which only a restore can cause.
+    early_failure: Mutex<Option<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -226,31 +259,139 @@ impl Core {
                 return;
             }
         };
-        let backend = &mut engine.backend;
-        let result = contain(|| {
-            backend.start(start.features, operations)?;
-            let queues = start.rings.into_iter().enumerate().map(|(index, ring)| {
-                let limits = backend.queue_limits(index);
-                let options = QueueOptions {
-                    event_index: start.features & super::EVENT_INDEX != 0,
-                    max_request: limits.max_request,
-                    budget: limits.budget,
-                };
-                ring.map(|ring| Queue::start(ring, options))
-            });
-            Ok(queues.collect())
+        let backend = &mut *engine.backend;
+        let result = start_backend(backend, start, operations, |_, ring, options| {
+            Ok(Queue::start(ring, options))
         });
-        let list = match result.and_then(|r| r.map_err(Fault::Host)) {
-            Ok(list) => list,
-            Err(fault) => {
-                self.fail(engine, &fault);
-                return;
+        match result {
+            Ok(queues) => {
+                engine.queues = queues;
+                engine.state = State::Running;
+                // The guest can have added requests already.
+                self.signal.send();
             }
+            Err(fault) => self.fail(engine, &fault),
+        }
+    }
+
+    /// The state, if the device is stopped and nothing is left to do.
+    fn state(&self) -> Option<VirtioState> {
+        let engine = &mut *self.engine.lock();
+        if !matches!(engine.pause, Pause::Stopped) || engine.resetting {
+            return None;
+        }
+        let registers = self.registers().state()?;
+        let running = matches!(engine.state, State::Running);
+        let rings = if running {
+            let states = engine.queues.list.iter().map(|queue| match queue {
+                Some(queue) => queue.state().map(Some),
+                None => Some(None),
+            });
+            states.collect::<Option<_>>()?
+        } else {
+            vec![None; registers.queues.len()]
         };
-        engine.queues = Queues { list, first: 0 };
-        engine.state = State::Running;
-        // The guest can have added requests already.
-        self.signal.send();
+        Some(VirtioState {
+            registers,
+            running,
+            rings,
+            vectors: self.msix.vectors(),
+            // A panic is like an answer that does not come.
+            backend: contain(|| engine.backend.state()).ok()??,
+        })
+    }
+
+    /// Continues with a state. The registers in `space` are restored already. The device is
+    /// stopped afterwards, and the guest does not allow it to access RAM until
+    /// `enable_bus_master` is called.
+    ///
+    /// The guest can write the indexes in RAM, so positions that are not possible stop only
+    /// this device (S-Q9).
+    fn set_state(
+        &self,
+        space: &Mutex<ConfigSpace>,
+        state: &VirtioState,
+    ) -> Result<(), DeviceNotRestored> {
+        // Names all fields, so that none can be forgotten.
+        let VirtioState {
+            registers,
+            running,
+            rings,
+            vectors,
+            backend,
+        } = state;
+        let engine = &mut *self.engine.lock();
+        engine.pause = Pause::Stopped;
+        engine.restored = true;
+        self.msix.config_restored(space);
+        self.msix.restore_vectors(vectors)?;
+        let start = self.registers().set_state(&self.memory, registers)?;
+        let has_ring = |(ring, queue): (&Option<_>, &QueueRegistersState)| {
+            ring.is_some() == (*running && queue.enabled)
+        };
+        InvalidState::check(
+            registers::DEVICE,
+            &[
+                (start.is_some() || !running, "a device that must not run"),
+                (
+                    rings.len() == registers.queues.len()
+                        && rings.iter().zip(&registers.queues).all(has_ring),
+                    "the positions of the queues",
+                ),
+            ],
+        )?;
+        match start {
+            Some(start) if *running => self.restore_queues(engine, start, rings)?,
+            Some(start) => engine.state = State::Starting(start),
+            None if registers.status & registers::NEEDS_RESET != 0 => {
+                self.report_text("the device had failed before the VM was saved".into());
+            }
+            None => {}
+        }
+        let set = contain(|| engine.backend.set_state(backend));
+        set.map_err(|fault| DeviceNotRestored::Host(fault.to_string()))??;
+        Ok(())
+    }
+
+    fn restore_queues(
+        &self,
+        engine: &mut Engine,
+        start: Start,
+        rings: &[Option<QueueState>],
+    ) -> Result<(), DeviceNotRestored> {
+        // The guest did not cause this, so there is no limit for these operations.
+        let operations = &mut SlowOperations::default();
+        let backend = &mut *engine.backend;
+        let result = start_backend(backend, start, operations, |index, ring, options| {
+            let state = rings.get(index).and_then(Option::as_ref);
+            // The caller has checked that there is one.
+            let state = state.ok_or(Fault::Bug)?;
+            Ok(Queue::restore(ring, options, state)?)
+        });
+        match result {
+            Ok(queues) => {
+                engine.queues = queues;
+                engine.state = State::Running;
+                for queue in engine.queues.running() {
+                    queue.stop();
+                }
+                engine.set_bus_master(false);
+            }
+            Err(fault @ Fault::Violation(_)) => self.fail(engine, &fault),
+            // The VM can continue on another host.
+            Err(fault) => return Err(DeviceNotRestored::Host(fault.to_string())),
+        }
+        Ok(())
+    }
+
+    fn connect(&self, failures: FailureReporter) {
+        self.engine.lock().backend.connect(&failures);
+        // The control thread connects each function only once.
+        let _ = self.failures.set(failures);
+        let early = lock(&self.early_failure).take();
+        if let Some(error) = early {
+            self.report_text(error);
+        }
     }
 
     /// Stops the device until the guest resets it (S-Q5). The driver gets an interrupt if it
@@ -270,8 +411,13 @@ impl Core {
     }
 
     fn report(&self, fault: &Fault) {
-        if let Some(failures) = self.failures.get() {
-            failures.report(fault.to_string());
+        self.report_text(fault.to_string());
+    }
+
+    fn report_text(&self, error: String) {
+        match self.failures.get() {
+            Some(failures) => failures.report(error),
+            None => *lock(&self.early_failure) = Some(error),
         }
     }
 
@@ -291,11 +437,16 @@ impl Core {
     fn queue_interrupts(&self, queues: &mut Queues) {
         for (index, queue) in queues.list.iter_mut().enumerate() {
             if queue.as_mut().is_some_and(Queue::needs_interrupt) {
-                let vector = self.registers().queue_vector(index);
-                if !self.msix.request(vector) {
-                    self.registers().add_to_isr(registers::QUEUE_INTERRUPT);
-                }
+                self.queue_interrupt(index);
             }
+        }
+    }
+
+    /// Called with the lock of the engine.
+    fn queue_interrupt(&self, index: usize) {
+        let vector = self.registers().queue_vector(index);
+        if !self.msix.request(vector) {
+            self.registers().add_to_isr(registers::QUEUE_INTERRUPT);
         }
     }
 
@@ -447,6 +598,14 @@ impl Core {
         self.io.set_stopping(false);
         engine.queues.running().for_each(Queue::resume);
         self.allow_interrupts(engine);
+        if std::mem::take(&mut engine.restored) {
+            // An interrupt can have been lost with the old VM. The driver looks at its queues
+            // again, also if it wants no interrupts (S-L2). The list is empty if the device
+            // does not run.
+            for (index, _) in (0..).zip(&engine.queues.list).filter(|(_, q)| q.is_some()) {
+                self.queue_interrupt(index);
+            }
+        }
         if let Some(config) = engine.new_config.take() {
             self.change_config_now(|old| old.copy_from_slice(&config));
         }
@@ -514,6 +673,8 @@ pub struct VirtioPci {
     set_ioeventfd: SetIoeventfd,
     /// How many queues, from the first, KVM reports notifications for.
     ioeventfds: Mutex<u64>,
+    /// Whether the backend can be saved.
+    has_state: bool,
     /// Ends when the last device is gone.
     _thread: Arc<DeviceThread>,
 }
@@ -603,6 +764,7 @@ impl VirtioPci {
                     resetting: false,
                     unusable: false,
                     new_config: None,
+                    restored: false,
                 }),
                 memory: host.memory,
                 msix,
@@ -610,9 +772,12 @@ impl VirtioPci {
                 signal,
                 io,
                 failures: OnceLock::new(),
+                early_failure: Mutex::default(),
             })
         })?;
+        let has_state = core.engine.lock().backend.state().is_some();
         Ok(Arc::new(Self {
+            has_state,
             core,
             space: Mutex::new(space),
             window,
@@ -867,9 +1032,7 @@ impl PciFunction for VirtioPci {
     }
 
     fn connect(&self, failures: FailureReporter) {
-        // The control thread connects each function only once.
-        self.core.engine.lock().backend.connect(&failures);
-        let _ = self.core.failures.set(failures);
+        self.core.connect(failures);
     }
 
     fn stop(&self, stopped: StopCompletion) {
@@ -882,5 +1045,26 @@ impl PciFunction for VirtioPci {
 
     fn oldest_io(&self) -> Option<Instant> {
         self.core.io.oldest_io()
+    }
+
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        self.has_state.then_some(self)
+    }
+}
+
+impl Saveable for VirtioPci {
+    fn config_space(&self) -> &Mutex<ConfigSpace> {
+        &self.space
+    }
+
+    fn state(&self) -> Option<DeviceState> {
+        self.core.state().map(DeviceState::Virtio)
+    }
+
+    fn set_state(&self, state: &DeviceState) -> Result<(), DeviceNotRestored> {
+        match state {
+            DeviceState::Virtio(state) => self.core.set_state(&self.space, state),
+            _ => Err(DeviceNotRestored::OtherKind),
+        }
     }
 }

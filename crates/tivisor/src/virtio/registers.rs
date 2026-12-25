@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::{Description, EVENT_INDEX, INDIRECT_DESCRIPTORS, VERSION_1};
+use crate::device_state::InvalidState;
 use crate::memory::GuestMemory;
 use crate::virtqueue::{Ring, RingAddresses, Violation};
 
@@ -15,6 +16,9 @@ pub(super) const DRIVER_OK: u8 = 1 << 2;
 pub(super) const FEATURES_OK: u8 = 1 << 3;
 pub(super) const NEEDS_RESET: u8 = 1 << 6;
 pub(super) const FAILED: u8 = 1 << 7;
+
+/// The name in errors about a saved state.
+pub(super) const DEVICE: &str = "virtio device";
 
 /// Vector of a queue or of the configuration that sends no interrupt.
 pub(super) const NO_VECTOR: u16 = 0xffff;
@@ -45,6 +49,56 @@ pub(super) mod common {
     pub(in super::super) const LEN: u64 = 0x38;
 }
 
+/// The registers of a virtio device, for saving them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistersState {
+    /// All features that the driver could choose. A newer version of the device must not show
+    /// others.
+    pub offered_features: u64,
+    /// The features that the driver has written.
+    pub driver_features: u64,
+    /// Which half of the offered features the driver sees.
+    pub device_feature_select: u32,
+    /// Which half of its features the driver writes.
+    pub driver_feature_select: u32,
+    /// The device status.
+    pub status: u8,
+    /// The vector for changes of the configuration.
+    pub config_vector: u16,
+    /// The number of the selected queue, which may not exist.
+    pub queue_select: u16,
+    /// The registers of each queue.
+    pub queues: Vec<QueueRegistersState>,
+    /// The ISR status.
+    pub isr: u8,
+    /// The device configuration.
+    pub config: Vec<u8>,
+    /// Counts the changes of the configuration.
+    pub generation: u8,
+    /// Whether the driver has read this generation.
+    pub generation_read: bool,
+}
+
+/// The registers of a queue, for saving them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueRegistersState {
+    /// The number of descriptors that the driver finds after a reset. The device must have the
+    /// same, because the driver can remember it.
+    pub max_size: u16,
+    /// The number of descriptors.
+    pub size: u16,
+    /// The vector for its interrupts.
+    pub vector: u16,
+    /// Address of the descriptors.
+    pub descriptors: u64,
+    /// Address of the available ring.
+    pub available: u64,
+    /// Address of the used ring.
+    pub used: u64,
+    /// Whether the driver has enabled it.
+    pub enabled: bool,
+}
+
 #[derive(Debug)]
 struct QueueRegisters {
     max_size: u16,
@@ -70,6 +124,70 @@ impl QueueRegisters {
             enabled: false,
             ring: None,
         }
+    }
+
+    fn state(&self) -> QueueRegistersState {
+        // Names all fields, so that none can be forgotten.
+        let Self {
+            max_size,
+            size,
+            vector,
+            descriptors,
+            available,
+            used,
+            enabled,
+            // Follows from the others.
+            ring: _,
+        } = self;
+        QueueRegistersState {
+            max_size: *max_size,
+            size: *size,
+            vector: *vector,
+            descriptors: *descriptors,
+            available: *available,
+            used: *used,
+            enabled: *enabled,
+        }
+    }
+
+    /// Checks the addresses of an enabled queue, but reads nothing there.
+    fn restored(memory: &Arc<GuestMemory>, state: &QueueRegistersState) -> Result<Self, Violation> {
+        // Names all fields, so that none can be forgotten.
+        let &QueueRegistersState {
+            max_size,
+            size,
+            vector,
+            descriptors,
+            available,
+            used,
+            enabled,
+        } = state;
+        let addresses = RingAddresses {
+            size,
+            descriptors,
+            available,
+            used,
+        };
+        let ring = enabled.then(|| Ring::new(memory, max_size, &addresses));
+        Ok(Self {
+            max_size,
+            size,
+            vector,
+            descriptors,
+            available,
+            used,
+            enabled,
+            ring: ring.transpose()?,
+        })
+    }
+
+    /// Whether the driver has not set up anything but the vector.
+    fn is_new(&self) -> bool {
+        let new = Self {
+            vector: self.vector,
+            ..Self::new(self.max_size)
+        };
+        self.state() == new.state()
     }
 }
 
@@ -184,13 +302,157 @@ impl Registers {
         if self.reset_requested {
             return Some(Work::Reset);
         }
-        std::mem::take(&mut self.start_requested).then(|| {
-            let rings = self.queues.iter_mut().map(|queue| queue.ring.take());
-            Work::Start(Start {
-                features: self.driver_features,
-                rings: rings.collect(),
-            })
+        std::mem::take(&mut self.start_requested).then(|| Work::Start(self.take_start()))
+    }
+
+    /// What the device needs to start. The driver has set DRIVER_OK.
+    fn take_start(&mut self) -> Start {
+        let rings = self.queues.iter_mut().map(|queue| queue.ring.take());
+        Start {
+            features: self.driver_features,
+            rings: rings.collect(),
+        }
+    }
+
+    /// The state, unless the control thread still has something to do.
+    pub(super) fn state(&self) -> Option<RegistersState> {
+        // Names all fields, so that none can be forgotten.
+        let Self {
+            offered,
+            accepts_features: _,
+            vectors: _,
+            status,
+            device_feature_select,
+            driver_feature_select,
+            driver_features,
+            config_vector,
+            queue_select,
+            queues,
+            isr,
+            config,
+            generation,
+            generation_read,
+            reset_requested: _,
+            start_requested: _,
+        } = self;
+        (!self.has_work()).then(|| RegistersState {
+            offered_features: *offered,
+            driver_features: *driver_features,
+            device_feature_select: *device_feature_select,
+            driver_feature_select: *driver_feature_select,
+            status: *status,
+            config_vector: *config_vector,
+            queue_select: *queue_select,
+            queues: queues.iter().map(QueueRegisters::state).collect(),
+            isr: *isr,
+            config: config.to_vec(),
+            generation: *generation,
+            generation_read: *generation_read,
         })
+    }
+
+    /// Continues with a state. If the driver has started the device and it has not failed, this
+    /// returns what the device needs for that. After an error nothing has changed.
+    pub(super) fn set_state(
+        &mut self,
+        memory: &Arc<GuestMemory>,
+        state: &RegistersState,
+    ) -> Result<Option<Start>, InvalidState> {
+        const STATUS: u8 = ACKNOWLEDGE | DRIVER | DRIVER_OK | FEATURES_OK | NEEDS_RESET | FAILED;
+        // Names all fields, so that none can be forgotten.
+        let &RegistersState {
+            offered_features,
+            driver_features,
+            device_feature_select,
+            driver_feature_select,
+            status,
+            config_vector,
+            queue_select,
+            ref queues,
+            isr,
+            ref config,
+            generation,
+            generation_read,
+        } = state;
+        let has = |bit| status & bit != 0;
+        let is_vector = |vector| self.valid_vector(vector) == vector;
+        InvalidState::check(
+            DEVICE,
+            &[
+                (
+                    offered_features & !self.offered == 0 && offered_features & VERSION_1 != 0,
+                    "the offered features",
+                ),
+                (
+                    status & !STATUS == 0 && (has(FEATURES_OK) || !has(DRIVER_OK)),
+                    "the status",
+                ),
+                (
+                    is_vector(config_vector) && queues.iter().all(|q| is_vector(q.vector)),
+                    "a vector",
+                ),
+                (queues.len() == self.queues.len(), "the number of queues"),
+                (
+                    self.queues
+                        .iter()
+                        .zip(queues)
+                        .all(|(queue, state)| queue.max_size == state.max_size),
+                    "the largest size of a queue",
+                ),
+                (
+                    isr & !(QUEUE_INTERRUPT | CONFIG_INTERRUPT) == 0,
+                    "the ISR status",
+                ),
+                (
+                    config.len() == self.config.len(),
+                    "the size of the device configuration",
+                ),
+            ],
+        )?;
+        let restored = queues
+            .iter()
+            .map(|state| QueueRegisters::restored(memory, state));
+        let queues = restored
+            .collect::<Result<Box<[_]>, _>>()
+            .map_err(|_| InvalidState {
+                device: DEVICE,
+                item: "the size or the addresses of a queue",
+            })?;
+        let mut new = Self {
+            offered: offered_features,
+            accepts_features: self.accepts_features,
+            vectors: self.vectors,
+            status,
+            device_feature_select,
+            driver_feature_select,
+            driver_features,
+            config_vector,
+            queue_select,
+            queues,
+            isr,
+            config: config.as_slice().into(),
+            generation,
+            generation_read,
+            reset_requested: false,
+            start_requested: false,
+        };
+        InvalidState::check(
+            DEVICE,
+            &[
+                (
+                    !has(FEATURES_OK) || new.can_accept_features(),
+                    "the features of the driver",
+                ),
+                (
+                    has(FEATURES_OK) || new.queues.iter().all(QueueRegisters::is_new),
+                    "a queue before the features",
+                ),
+            ],
+        )?;
+        let start = has(DRIVER_OK) && !has(NEEDS_RESET);
+        let start = start.then(|| new.take_start());
+        *self = new;
+        Ok(start)
     }
 
     /// The vector of a queue.

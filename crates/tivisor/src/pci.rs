@@ -20,8 +20,8 @@ use crate::range_map::AddressRange;
 
 pub use crate::host_work::{FailureReporter, IoCompletion, SlowOperations, StopCompletion};
 pub use crate::pci_state::{
-    BarPlacement, DeviceItem, PciBarState, PciFunctionState, PciNotRestored, PciNotSaved, PciState,
-    RestoredPci, Saveable,
+    BarPlacement, DeviceItem, DeviceNotRestored, DeviceState, PciBarState, PciFunctionState,
+    PciNotRestored, PciNotSaved, PciState, RestoredPci, Saveable,
 };
 
 /// The address register, followed by the data register. The reset control register is

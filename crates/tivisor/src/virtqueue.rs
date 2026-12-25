@@ -327,11 +327,11 @@ pub(crate) struct QueueOptions {
 
 /// The next entries to use. They count all entries since the start and wrap at 65536.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct Position {
+pub struct Position {
     /// Next entry of the available ring.
-    pub(crate) next_available: u16,
+    pub next_available: u16,
     /// Next entry of the used ring.
-    pub(crate) next_used: u16,
+    pub next_used: u16,
 }
 
 /// Everything about a stopped queue that is not in RAM.
@@ -339,15 +339,16 @@ pub(crate) struct Position {
 /// The guest waits for the requests of both lists, and has added nothing with the same
 /// descriptors. Together they are the entries between the two positions.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct QueueState {
-    pub(crate) position: Position,
+pub struct QueueState {
+    /// Where the queue continues.
+    pub position: Position,
     /// The first descriptors of the requests that were put back, the oldest one first. The
     /// buffers are not saved: the queue reads and checks the descriptors again.
-    pub(crate) put_back: Vec<u16>,
+    pub put_back: Vec<u16>,
     /// The requests that have ended, but that the device could not return because it may not
     /// access RAM (S-E7): the first descriptor and the length. All that the device had to
     /// write for them is in RAM already.
-    pub(crate) ended: Vec<(u16, u32)>,
+    pub ended: Vec<(u16, u32)>,
 }
 
 /// A request that the device returned to the queue, and that is taken again first.

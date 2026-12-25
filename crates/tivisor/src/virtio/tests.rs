@@ -4,6 +4,7 @@
 pub(super) mod disk;
 mod faults;
 mod machine;
+mod moves;
 mod random;
 mod registers;
 mod requests;
@@ -27,10 +28,10 @@ use super::*;
 use crate::address_map::AddressMap;
 use crate::bus::{Bus, ConfigChange, DeviceBus};
 use crate::control::{Control, ControlEnd, ControlHandle, Event, Outcome};
-use crate::devices::Devices;
+use crate::devices::{Devices, RestoredDevices};
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
-use crate::pci::PciRoot;
+use crate::pci::{PciNotRestored, PciRoot, PciState};
 use crate::virtqueue::Written;
 
 /// Limit for everything that must happen.
@@ -45,6 +46,8 @@ const BUS_MASTER: u32 = 1 << 2;
 
 /// RAM for the rings and buffers of a queue.
 const QUEUE_RAM: u64 = 0x1_0000;
+/// Where those of the first two devices are, with 4 queues each.
+const QUEUES: u64 = 0x10_0000;
 
 #[track_caller]
 pub(super) fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
@@ -135,6 +138,25 @@ struct Machine {
     others: Mutex<Devices>,
 }
 
+/// What is left of a machine whose devices are stopped.
+#[derive(Clone, PartialEq)]
+struct Saved {
+    pci: PciState,
+    /// Only the part that the tests use.
+    ram: Vec<u8>,
+}
+
+impl Saved {
+    fn of(machine: &Machine) -> Self {
+        let mut ram = vec![0; 8 * QUEUE_RAM as usize];
+        machine.memory.read(QUEUES, &mut ram).unwrap();
+        Self {
+            pci: machine.handle.pci_state().unwrap(),
+            ram,
+        }
+    }
+}
+
 /// Builds the backend of one device.
 type Create = Box<dyn FnOnce(Signal, IoTracker) -> io::Result<Box<dyn Backend>>>;
 
@@ -159,6 +181,15 @@ impl Machine {
     }
 
     fn build(devices: impl IntoIterator<Item = Build>) -> (Self, Devices) {
+        let (machine, devices, _) = Self::build_from(devices, None).unwrap();
+        (machine, devices)
+    }
+
+    /// Continues with a saved machine, if there is one. The devices then wait.
+    fn build_from(
+        devices: impl IntoIterator<Item = Build>,
+        saved: Option<&Saved>,
+    ) -> Result<(Self, Devices, Option<RestoredDevices>), PciNotRestored> {
         let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
         let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
         let thread = DeviceThread::new().unwrap();
@@ -177,9 +208,15 @@ impl Machine {
             functions.push(device);
             logs.push(log);
         }
-        root.configure(&map).unwrap();
-        let (bus, mut editor) = DeviceBus::new(map);
-        root.attach(&mut editor).unwrap();
+        let (bus, mut editor) = DeviceBus::new(map.clone());
+        let restored = if let Some(Saved { pci, ram }) = saved {
+            memory.write(QUEUES, ram).unwrap();
+            Some(root.restore(&map, pci)?.attach(&mut editor)?)
+        } else {
+            root.configure(&map).unwrap();
+            root.attach(&mut editor).unwrap();
+            None
+        };
         let (handle, mut control) = Control::new(editor);
         let (sender, events) = mpsc::channel();
         control.on_event(move |event| {
@@ -197,7 +234,7 @@ impl Machine {
             memory,
             logs,
         };
-        (machine, devices)
+        Ok((machine, devices, restored))
     }
 
     fn with_rng() -> Self {
@@ -403,20 +440,24 @@ impl Device<'_> {
         assert_eq!(self.status(), ACKNOWLEDGE | DRIVER | FEATURES_OK);
     }
 
-    /// Prepares a queue with new rings, and enables it. The vector is `index + 1`.
-    fn enable_queue(&self, index: u16, size: u16) -> DriverQueue {
+    /// The place of a queue that the device has not used yet.
+    fn queue(&self, index: u16, size: u16) -> DriverQueue {
         let device = u64::from(self.slot - SLOT) * 4;
-        let ram = 0x10_0000 + (device + u64::from(index)) * QUEUE_RAM;
-        self.machine
-            .memory
-            .guest_write(ram, &[0; QUEUE_RAM as usize]);
-        let queue = DriverQueue {
+        DriverQueue {
             memory: Arc::clone(&self.machine.memory),
             size,
-            ram,
+            ram: QUEUES + (device + u64::from(index)) * QUEUE_RAM,
             next_available: 0,
             next_used: 0,
-        };
+        }
+    }
+
+    /// Prepares a queue with new rings, and enables it. The vector is `index + 1`.
+    fn enable_queue(&self, index: u16, size: u16) -> DriverQueue {
+        let queue = self.queue(index, size);
+        self.machine
+            .memory
+            .guest_write(queue.ram, &[0; QUEUE_RAM as usize]);
         self.write16(common::QUEUE_SELECT, index);
         self.write16(common::QUEUE_SIZE, size);
         self.write16(common::QUEUE_VECTOR, index + 1);
@@ -496,6 +537,12 @@ struct DriverQueue {
 }
 
 impl DriverQueue {
+    /// The same queue in another VM, which has a copy of the RAM.
+    fn moved(self, machine: &Machine) -> Self {
+        let memory = Arc::clone(&machine.memory);
+        Self { memory, ..self }
+    }
+
     const BUFFER: u64 = 0x40;
 
     fn descriptors(&self) -> u64 {
@@ -584,6 +631,8 @@ struct DiskState {
     /// Features of the last start.
     features: Mutex<Option<u64>>,
     refuse_start: AtomicBool,
+    /// The device does not support to be saved.
+    has_no_state: AtomicBool,
     /// The method that panics.
     panic_in: Mutex<Option<&'static str>>,
     /// End all requests at once instead of waiting for the test.
@@ -771,6 +820,18 @@ impl Backend for Disk {
             let queue = queues.get(index).expect("a request came from it");
             queue.put_back(request)?;
         }
+        Ok(())
+    }
+
+    fn state(&self) -> Option<BackendState> {
+        self.state.enter("state");
+        let supported = !self.state.has_no_state.load(Ordering::SeqCst);
+        supported.then_some(BackendState::Empty)
+    }
+
+    fn set_state(&mut self, state: &BackendState) -> Result<(), InvalidState> {
+        self.state.enter("set_state");
+        assert_eq!(*state, BackendState::Empty);
         Ok(())
     }
 
