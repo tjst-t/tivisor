@@ -49,6 +49,11 @@ mod ioapic;
 )]
 mod json;
 pub mod linux;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when a VM can start from firmware")
+)]
+mod lpc;
 pub mod machine;
 mod memory;
 pub mod msix;
