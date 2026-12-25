@@ -18,7 +18,7 @@ use tivisor::host::Host;
 use tivisor::machine::{Config, DeviceError, End, Machine, MachineError, MachineHandle};
 use tivisor::pci::PciRoot;
 use tivisor::topology::Topology;
-use tivisor::vm::{RamAllocation, Vm};
+use tivisor::vm::Vm;
 
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 pub const RAM: u64 = 64 << 20;
@@ -241,28 +241,19 @@ impl Remote {
         let (sender, events) = mpsc::channel();
         let output = Output::default();
         let for_devices = Arc::clone(&link);
-        let mut config = Config {
-            topology: Topology::one_package(vcpus),
-            ram: RAM,
-            ram_allocation: RamAllocation::OnDemand,
-            kernel: image(),
-            initramfs: Vec::new(),
-            command_line: Vec::new(),
-            serial: Box::new(output.clone()),
-            clock_offset: 0,
-            failure_timeout: Duration::ZERO,
-            add_devices: Box::new(move |vm, root, editor| {
-                let ports = Ports {
-                    link: Arc::clone(&for_devices),
-                    operands: Mutex::default(),
-                };
-                editor.add_ports(PORTS, 12, Arc::new(ports))?;
-                extra(vm, root, editor)
-            }),
-            on_event: Box::new(move |event| {
-                let _ = sender.send((event, Instant::now()));
-            }),
-        };
+        let mut config = Config::new(Topology::one_package(vcpus), RAM, image(), Duration::ZERO);
+        config.serial = Box::new(output.clone());
+        config.add_devices = Box::new(move |vm, root, editor| {
+            let ports = Ports {
+                link: Arc::clone(&for_devices),
+                operands: Mutex::default(),
+            };
+            editor.add_ports(PORTS, 12, Arc::new(ports))?;
+            extra(vm, root, editor)
+        });
+        config.on_event = Box::new(move |event| {
+            let _ = sender.send((event, Instant::now()));
+        });
         change(&mut config);
         let host = Host::open().expect("these tests need a host that passes `tivisor check`");
         let machine = Machine::new(host, config).unwrap_or_else(|e| panic!("{e}"));
@@ -383,7 +374,7 @@ impl Remote {
     pub fn event(&mut self) -> (Event, Instant) {
         loop {
             match self.events.recv_timeout(TIMEOUT).expect("an event") {
-                (Event::Started(_) | Event::HugePagesMissing(_), _) => {}
+                (Event::Started { .. } | Event::HugePagesMissing(_), _) => {}
                 other => return other,
             }
         }

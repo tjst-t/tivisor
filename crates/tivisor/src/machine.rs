@@ -10,6 +10,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use crate::address_map::{AddressMap, LayoutError};
@@ -27,6 +28,7 @@ use crate::pci::PciRoot;
 use crate::power::PowerManagement;
 use crate::rtc::{Battery, Rtc};
 use crate::serial::{self, Serial};
+use crate::stop::REPEAT;
 use crate::topology::Topology;
 use crate::vcpu::{ExitReason, Vcpu};
 use crate::vcpu_threads::{
@@ -57,6 +59,10 @@ pub type AddDevices =
     Box<dyn FnMut(&Vm, &mut PciRoot, &mut BusEditor) -> Result<(), DeviceError> + Send>;
 
 /// A VM that boots Linux without firmware.
+///
+/// [`Self::new`] creates it, and the caller then changes what it wants. More fields can follow
+/// in later versions.
+#[non_exhaustive]
 pub struct Config {
     /// The vCPUs.
     pub topology: Topology,
@@ -83,9 +89,34 @@ pub struct Config {
     /// Adds more devices.
     pub add_devices: AddDevices,
     /// Called for every event, always during [`Machine::run`] and on the thread that calls it.
-    /// The conditions are those of [`Control::on_event`], and it must not wait for a
-    /// [`MachineHandle`]. The errors of the other functions cause no event.
+    /// The conditions are those of [`Control::on_event`]. It can use a [`MachineHandle`], except
+    /// for [`MachineHandle::pause`] and [`MachineHandle::resume`], which would wait for this
+    /// thread. The errors of the other functions cause no event.
     pub on_event: Box<dyn FnMut(Event) + Send>,
+}
+
+impl Config {
+    /// A VM with these vCPUs, bytes of RAM and bzImage, and nothing that is optional: its RAM is
+    /// allocated on demand, its clock is that of the host, the output and the events are
+    /// dropped, and there are no other devices.
+    ///
+    /// `failure_timeout` has no default, because the right value depends on who can react to a
+    /// failure ([`Self::failure_timeout`]).
+    pub fn new(topology: Topology, ram: u64, kernel: Vec<u8>, failure_timeout: Duration) -> Self {
+        Self {
+            topology,
+            ram,
+            ram_allocation: RamAllocation::OnDemand,
+            kernel,
+            initramfs: Vec::new(),
+            command_line: Vec::new(),
+            serial: Box::new(io::sink()),
+            clock_offset: 0,
+            failure_timeout,
+            add_devices: Box::new(|_, _, _| Ok(())),
+            on_event: Box::new(|_| {}),
+        }
+    }
 }
 
 impl fmt::Debug for Config {
@@ -100,6 +131,7 @@ impl fmt::Debug for Config {
 
 /// Why a VM could not be created or could not continue.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MachineError {
     /// The addresses cannot be laid out.
     Layout(LayoutError),
@@ -370,6 +402,12 @@ impl Progress {
             ControlEnd::ResetRequested | ControlEnd::Unused | ControlEnd::NotEnded => None,
         }
     }
+
+    /// Whether no other VM follows without the operator. The power can be off before the control
+    /// thread knows that, and before the result is known.
+    fn is_last(&self) -> bool {
+        self.ending.power_is_off() || self.result().is_some()
+    }
 }
 
 /// Whether the vCPUs may run. This belongs to the machine and not to one VM.
@@ -386,12 +424,19 @@ enum Hold {
 struct State {
     phase: Phase,
     end: bool,
+    /// Whether [`Machine::run`] returns soon, whatever is asked for. It can still need long to
+    /// free the RAM.
+    over: bool,
+    /// Whether nobody can reset a VM that has failed, because [`Machine::run`] returns then.
+    failures_are_final: bool,
     reset: bool,
     hold: Hold,
     /// Whether there is an [`Operation`].
     operating: bool,
     /// How often [`Machine::run`] was called.
     runs: u64,
+    /// The thread that calls [`Machine::run`] now.
+    runner: Option<ThreadId>,
     /// Whether a guest was ever started.
     started: bool,
     /// Of the VM that runs or ends.
@@ -419,10 +464,25 @@ impl State {
     /// Whether no other VM follows, as far as that is known already, unless the operator resets
     /// one that has failed.
     fn is_last(&self) -> bool {
-        let progress = self.progress.as_ref();
         self.end
+            || self.over
             || matches!(self.vm_state(), VmState::Failed | VmState::Ended)
-            || progress.is_some_and(|p| p.result().is_some())
+            || self.progress.as_ref().is_some_and(Progress::is_last)
+    }
+
+    /// Whether it is known already that a reset would not be done. This is false if a VM has
+    /// failed or is about to, and the operator can still reset it.
+    fn is_too_late_for_reset(&self) -> bool {
+        if self.end || self.over {
+            return true;
+        }
+        // A vCPU that is left of the failed VM decides nothing any more.
+        if let Phase::Failed = self.phase {
+            return false;
+        }
+        self.progress.as_ref().is_some_and(|progress| {
+            progress.ending.power_is_off() || self.failures_are_final && progress.result().is_some()
+        })
     }
 }
 
@@ -447,10 +507,13 @@ impl Shared {
             state: Mutex::new(State {
                 phase,
                 end: false,
+                over: false,
+                failures_are_final: false,
                 reset: false,
                 hold: Hold::No,
                 operating: false,
                 runs: 0,
+                runner: None,
                 started: false,
                 progress: None,
                 result: None,
@@ -469,6 +532,17 @@ impl Shared {
 
     fn set_phase(&self, phase: Phase) {
         self.lock().phase = phase;
+        self.changed.notify_all();
+    }
+
+    /// The guest has turned its power off, so nobody has to wait for a VM any more. The vCPUs
+    /// would learn it from the control thread, but a device can block that.
+    fn power_is_off(&self) {
+        let state = self.lock();
+        if let Phase::Running { vcpus, .. } = &state.phase {
+            vcpus.end();
+        }
+        drop(state);
         self.changed.notify_all();
     }
 
@@ -523,6 +597,7 @@ impl Shared {
 
 /// What did not happen in time.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LateAnswer {
     /// The vCPUs with these IDs did not answer, for example because a device blocks them, or
     /// because they wait for I/O.
@@ -534,8 +609,9 @@ pub enum LateAnswer {
     NextVm,
 }
 
-/// Why the VM was not paused or did not continue.
+/// Why the VM was not paused or reset, or did not continue in time.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OperationError {
     /// This is not possible in this state. Nothing was changed.
     NotAllowed(VmState),
@@ -543,9 +619,15 @@ pub enum OperationError {
     Busy,
     /// The VM ends or has failed, and no other one follows without the operator.
     Ended,
-    /// The time was over. A pause is withdrawn, so the VM runs. It also runs if a resume waited
-    /// for vCPUs, but it is still paused if a resume waited for the next VM.
+    /// The time was over, and the VM is as before: a pause is withdrawn, so the VM runs. After a
+    /// resume, it is still paused.
     TimedOut(LateAnswer),
+    /// The VM is not paused any more, but the time was over before the vCPUs with these IDs ran.
+    /// They follow as soon as the host lets them. Only [`MachineHandle::resume`] returns this.
+    ResumedLate(Vec<u32>),
+    /// The thread that calls [`Machine::run`] cannot pause or resume the VM, for example in
+    /// [`Config::on_event`], because this waits for that thread. Nothing was changed.
+    WrongThread,
 }
 
 impl fmt::Display for OperationError {
@@ -561,6 +643,12 @@ impl fmt::Display for OperationError {
             Self::TimedOut(LateAnswer::NextVm) => {
                 write!(f, "the reset did not finish in time")
             }
+            Self::ResumedLate(ids) => {
+                write!(f, "the VM continues, but vCPUs {ids:?} did not run in time")
+            }
+            Self::WrongThread => {
+                write!(f, "the thread that runs the VM cannot wait for it")
+            }
         }
     }
 }
@@ -572,11 +660,16 @@ impl Error for OperationError {}
 /// Dropping this gives the right back. If the VM is not completely paused then, whatever the
 /// reason is, the vCPUs run again. This is decided under one lock, so a pause that has failed
 /// leaves nothing behind for the next VM or the next operation.
-struct Operation<'a>(&'a Shared);
+struct Operation<'a> {
+    shared: &'a Shared,
+    /// [`State::runs`] when the operation began. Afterwards, the machine can end and start
+    /// again, and the operation must not have an effect on that VM.
+    runs: u64,
+}
 
 impl Drop for Operation<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
+        let mut state = self.shared.lock();
         if state.hold != Hold::Complete {
             state.hold = Hold::No;
             // This has no effect on a VM that runs or ends.
@@ -592,6 +685,9 @@ impl<'a> Operation<'a> {
     /// Fails if the VM does not allow this action now.
     fn begin(shared: &'a Shared, action: Action) -> Result<Self, OperationError> {
         let mut state = shared.lock();
+        if state.runner == Some(thread::current().id()) {
+            return Err(OperationError::WrongThread);
+        }
         let now = state.vm_state();
         let exists = matches!(now, VmState::Running | VmState::Paused);
         if exists && state.is_last() {
@@ -604,54 +700,58 @@ impl<'a> Operation<'a> {
             return Err(OperationError::NotAllowed(now));
         }
         state.operating = true;
-        Ok(Self(shared))
+        let runs = state.runs;
+        Ok(Self { shared, runs })
+    }
+
+    /// Fails if the VM of this operation has ended, or no other one follows it. The machine can
+    /// even have been started again.
+    fn check(&self, state: &State) -> Result<(), OperationError> {
+        if state.is_last() || state.runs != self.runs {
+            return Err(OperationError::Ended);
+        }
+        Ok(())
     }
 
     /// Waits until there is a VM that does not end already, and returns with the lock. The
     /// result keeps the VM alive, so it has to be dropped before the next wait.
     fn wait_for_vm(
         &self,
-        runs: u64,
         deadline: Option<Instant>,
     ) -> Result<(MutexGuard<'a, State>, ThreadsHandle), OperationError> {
-        let mut state = self.0.lock();
+        let mut state = self.shared.lock();
         loop {
-            // The machine can even have been started again.
-            if state.is_last() || state.runs != runs {
-                return Err(OperationError::Ended);
-            }
+            self.check(&state)?;
             if let Phase::Running { vcpus, .. } = &state.phase
                 && !vcpus.is_ending()
             {
                 let vcpus = vcpus.clone();
                 return Ok((state, vcpus));
             }
-            state = match deadline {
-                None => {
-                    let result = self.0.changed.wait(state);
-                    result.unwrap_or_else(PoisonError::into_inner)
-                }
-                Some(deadline) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(OperationError::TimedOut(LateAnswer::NextVm));
-                    }
-                    let result = self.0.changed.wait_timeout(state, left);
-                    result.unwrap_or_else(PoisonError::into_inner).0
-                }
-            };
+            let left = deadline.map_or(REPEAT, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return Err(OperationError::TimedOut(LateAnswer::NextVm));
+            }
+            // A vCPU that fails while the VM ends already does not wake this up.
+            let changed = &self.shared.changed;
+            let result = changed.wait_timeout(state, left.min(REPEAT));
+            state = result.unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 
     /// Pauses the VM. If it is reset meanwhile, this pauses the next one before its first
     /// instruction. Otherwise a guest that resets itself all the time could never be paused.
     fn pause(&self, deadline: Option<Instant>) -> Result<(), OperationError> {
-        let mut state = self.0.lock();
+        let mut state = self.shared.lock();
+        self.check(&state)?;
         state.hold = Hold::Wanted;
-        let runs = state.runs;
         drop(state);
+        #[cfg(test)]
+        tests::hook::reach(tests::hook::Point::PauseWanted);
         loop {
-            let (state, vcpus) = self.wait_for_vm(runs, deadline)?;
+            let (state, vcpus) = self.wait_for_vm(deadline)?;
             vcpus.pause();
             drop(state);
             let is_ending = match vcpus.wait_until_paused(deadline) {
@@ -667,8 +767,10 @@ impl<'a> Operation<'a> {
                     Ok(()) => false,
                 },
             };
+            #[cfg(test)]
+            tests::hook::reach(tests::hook::Point::Paused);
             if !is_ending {
-                let mut state = self.0.lock();
+                let mut state = self.shared.lock();
                 // Somebody can have asked for the end or a reset just now, but not after this.
                 if vcpus.is_paused() {
                     state.hold = Hold::Complete;
@@ -683,8 +785,7 @@ impl<'a> Operation<'a> {
     /// Lets the vCPUs run again. During a reset, this first waits for the next VM. Until then,
     /// nothing changes, so the VM stays paused if that fails.
     fn resume(&self, deadline: Option<Instant>) -> Result<(), OperationError> {
-        let runs = self.0.lock().runs;
-        let (mut state, vcpus) = self.wait_for_vm(runs, deadline)?;
+        let (mut state, vcpus) = self.wait_for_vm(deadline)?;
         state.hold = Hold::No;
         // First, so that it comes before the events that the guest causes.
         vcpus.send_event(Event::Resumed);
@@ -692,10 +793,8 @@ impl<'a> Operation<'a> {
         drop(state);
         match vcpus.wait_until_running(deadline) {
             Ok(()) => Ok(()),
-            Err(ThreadsError::NoAnswer(ids)) => {
-                Err(OperationError::TimedOut(LateAnswer::Vcpus(ids)))
-            }
-            Err(ThreadsError::Ended) if self.0.lock().end => Err(OperationError::Ended),
+            Err(ThreadsError::NoAnswer(ids)) => Err(OperationError::ResumedLate(ids)),
+            Err(ThreadsError::Ended) if self.shared.lock().end => Err(OperationError::Ended),
             // A vCPU did run, and has ended the VM.
             Err(ThreadsError::Ended) => Ok(()),
         }
@@ -785,7 +884,9 @@ impl MachineHandle {
     /// no other [`Event::Paused`] then.
     ///
     /// If this fails for any reason, the VM is not paused, and continues unless it ends. A pause
-    /// waits for the I/O that a vCPU waits for (S-E7), so a slow disk can make it fail.
+    /// waits for the I/O that a vCPU waits for (S-E7), so a slow disk can make it fail. If the
+    /// guest turns its power off or the VM fails, this stops waiting at once
+    /// ([`OperationError::Ended`]).
     ///
     /// Only one thread can pause or resume the VM at a time, and pauses are not counted. A pause
     /// of a VM that is paused is therefore an error: whoever has paused it could resume it at any
@@ -799,9 +900,9 @@ impl MachineHandle {
     /// Lets a paused VM continue. Returns when all vCPUs can run. During a reset, this waits for
     /// the next VM.
     ///
-    /// If that takes too long ([`LateAnswer::NextVm`]), the VM is still paused. If the vCPUs do
-    /// ([`LateAnswer::Vcpus`]), it is not, because some of them run already. The others follow as
-    /// soon as the host lets them.
+    /// If that takes too long ([`OperationError::TimedOut`]), the VM is still paused. If the
+    /// vCPUs do ([`OperationError::ResumedLate`]), it is not, because some of them can run
+    /// already.
     pub fn resume(&self, timeout: Duration) -> Result<(), OperationError> {
         let deadline = Instant::now().checked_add(timeout);
         Operation::begin(&self.0, Action::Resume)?.resume(deadline)
@@ -814,16 +915,23 @@ impl MachineHandle {
 
     /// Resets the VM without asking the guest. This does not wait. During a reset, the next
     /// VM starts without a delay. A paused VM stays paused ([`Self::pause`]), and one that has
-    /// failed is replaced. The only error is [`OperationError::NotAllowed`].
+    /// failed is replaced. The errors are [`OperationError::NotAllowed`], and
+    /// [`OperationError::Ended`] if it is decided already that no other VM follows: the guest
+    /// has turned its power off, [`Self::end`] was called, or [`Config::failure_timeout`] is
+    /// over.
     ///
-    /// If the VM ends for another reason at the same time, there is no reset although this was
-    /// successful. For example, [`Machine::run`] returns [`End::PoweredOff`] if the guest
-    /// turns its power off.
+    /// After a success, there is a reset, unless something that counts more happens before the
+    /// VM has ended: the guest turns its power off, somebody calls [`Self::end`], or a vCPU
+    /// fails and [`Config::failure_timeout`] is 0. A reset that begins but fails leads to
+    /// [`VmState::Failed`], or to the error of [`Machine::run`] without that time.
     pub fn reset(&self) -> Result<(), OperationError> {
         let mut state = self.0.lock();
         let now = state.vm_state();
         if !now.allows(Action::Reset) {
             return Err(OperationError::NotAllowed(now));
+        }
+        if state.is_too_late_for_reset() {
+            return Err(OperationError::Ended);
         }
         if let Phase::Running { vcpus, .. } = &state.phase {
             vcpus.end();
@@ -943,7 +1051,8 @@ struct Finish(Arc<Shared>);
 impl Drop for Finish {
     fn drop(&mut self) {
         let mut state = self.0.lock();
-        (state.end, state.reset) = (false, false);
+        (state.end, state.over, state.reset) = (false, false, false);
+        state.runner = None;
         state.hold = Hold::No;
         state.phase = Phase::Finished;
         drop(state);
@@ -1163,13 +1272,19 @@ impl Machine {
         {
             let mut state = self.shared.lock();
             state.runs += 1;
+            state.runner = Some(thread::current().id());
+            state.failures_are_final = self.failure_timeout.is_zero();
             state.result = None;
             state.powered_off = false;
         }
         let result = self.run_vms();
+        #[cfg(test)]
+        tests::hook::reach(tests::hook::Point::Over);
         self.stage.drop_remains();
         {
             let mut state = self.shared.lock();
+            // From now on, `progress` does not tell this any more.
+            state.over = true;
             let known = state.progress.as_ref().and_then(Progress::result);
             state.powered_off = known == Some(Ok(End::PoweredOff));
             state.result = Some(match &result {
@@ -1201,7 +1316,7 @@ impl Machine {
     }
 
     /// Reports the error, and waits until the operator decides what to do. Returns false if no
-    /// other VM follows.
+    /// other VM follows, and refuses resets from the moment when that is decided.
     fn wait_after_error(&mut self, error: &MachineError) -> bool {
         let shared = Arc::clone(&self.shared);
         let text = error.to_string();
@@ -1210,6 +1325,7 @@ impl Machine {
         // The guest wanted the end, although not all of the VM could end.
         let has_powered_off = known == Some(Ok(End::PoweredOff));
         if self.failure_timeout.is_zero() || state.end || has_powered_off {
+            state.over = true;
             return false;
         }
         // A reset that somebody wants because the VM ran is still to do. If it was the reset that
@@ -1232,6 +1348,7 @@ impl Machine {
             }
             let mut state = shared.lock();
             if state.end {
+                state.over = true;
                 return false;
             }
             if state.reset {
@@ -1244,6 +1361,7 @@ impl Machine {
                 deadline.saturating_duration_since(Instant::now())
             });
             if left.is_zero() {
+                state.over = true;
                 return false;
             }
             let _ = shared
@@ -1420,15 +1538,26 @@ impl Machine {
         power: &Arc<PowerManagement>,
     ) -> (Result<VmEnd, MachineError>, Limits, Vec<UnfinishedIo>) {
         let ending = control.ending();
+        let shared = Arc::downgrade(&self.shared);
+        ending.on_power_off(move || {
+            if let Some(shared) = shared.upgrade() {
+                shared.power_is_off();
+            }
+        });
+        // Nobody can resume a paused VM before it is there, so this does not change until then.
+        let is_paused = self.shared.lock().hold == Hold::Complete;
         // Nobody can end the vCPUs yet, and they have not run, so none of this can fail.
         if let Ok(paused) = threads.pause(END_TIMEOUT)
-            && let Some(ids) = paused.on_each(|vcpu| VcpuThread {
+            && let Some(threads) = paused.on_each(|vcpu| VcpuThread {
                 vcpu: vcpu.id(),
                 // SAFETY: this call has no preconditions.
                 thread: unsafe { libc::gettid() },
             })
         {
-            control.send_event(Event::Started(ids));
+            control.send_event(Event::Started {
+                threads,
+                paused: is_paused,
+            });
         }
         {
             let mut state = self.shared.lock();
@@ -1472,15 +1601,12 @@ impl Machine {
 
 #[cfg(test)]
 mod tests {
-    #[macro_use]
-    #[path = "../../../tests/common/mod.rs"]
-    mod common;
     mod end;
     mod failed;
+    pub(super) mod hook;
     mod pause;
 
     use std::sync::mpsc;
-    use std::thread;
 
     use super::*;
     use crate::memory::MEMINFO_IS_FORBIDDEN;
@@ -1592,19 +1718,11 @@ mod tests {
     }
 
     fn config(kernel: &[u8], command_line: &[u8]) -> Config {
-        Config {
-            topology: Topology::one_package(1),
-            ram: 64 << 20,
-            ram_allocation: RamAllocation::Prepared,
-            kernel: kernel.to_vec(),
-            initramfs: Vec::new(),
-            command_line: command_line.to_vec(),
-            serial: Box::new(io::sink()),
-            clock_offset: 0,
-            failure_timeout: Duration::ZERO,
-            add_devices: Box::new(|_, _, _| Ok(())),
-            on_event: Box::new(|_| {}),
-        }
+        let topology = Topology::one_package(1);
+        let mut config = Config::new(topology, 64 << 20, kernel.to_vec(), Duration::ZERO);
+        config.ram_allocation = RamAllocation::Prepared;
+        config.command_line = command_line.to_vec();
+        config
     }
 
     #[test]

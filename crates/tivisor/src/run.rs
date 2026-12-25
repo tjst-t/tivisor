@@ -512,7 +512,9 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
     move |event| {
         let text = match event {
             // This command does not pause the VM, and does not wait after a failure.
-            Event::Started(_) | Event::Paused | Event::Resumed | Event::Failed { .. } => return,
+            Event::Started { .. } | Event::Paused | Event::Resumed | Event::Failed { .. } => {
+                return;
+            }
             Event::Reset(reason) => {
                 if last_reset.is_some_and(|last| last.elapsed() < RESET_INTERVAL) {
                     return;
@@ -568,6 +570,8 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
             Event::DiskWaits { slot, error, .. } => {
                 format!("warning: the disk in PCI slot {slot} has stopped: {error}")
             }
+            // Every event needs a text above. If somebody forgets that, the user still learns it.
+            event => format!("warning: {event:?}"),
         };
         messages.message(&text);
     }
@@ -602,30 +606,26 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
     };
     let disks = arguments.disks.iter().map(DiskArgument::open);
     let disks = disks.collect::<Result<Vec<_>, _>>()?;
-    let config = Config {
-        topology: Topology::one_package(arguments.cpus),
-        ram: arguments.memory,
-        ram_allocation: arguments.allocation,
-        kernel,
-        initramfs,
-        command_line: arguments.command_line.as_bytes().to_vec(),
-        serial: Box::new(serial),
-        clock_offset: 0,
-        // Whoever has started this command learns at once that the VM has failed.
-        failure_timeout: Duration::ZERO,
-        add_devices: Box::new(move |vm, root, _editor| {
-            #[cfg(test)]
-            defects::add_device(_editor)?;
-            // Every VM has this device (S-W5).
-            let thread = DeviceThread::new()?;
-            root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
-            for (slot, disk) in DISK_SLOTS.zip(&disks) {
-                root.add(slot, VirtioPci::disk(vm, &thread, disk)?)?;
-            }
-            Ok(())
-        }),
-        on_event: Box::new(report_events(messages.clone())),
-    };
+    // Whoever has started this command learns at once that the VM has failed.
+    let failure_timeout = Duration::ZERO;
+    let topology = Topology::one_package(arguments.cpus);
+    let mut config = Config::new(topology, arguments.memory, kernel, failure_timeout);
+    config.ram_allocation = arguments.allocation;
+    config.initramfs = initramfs;
+    config.command_line = arguments.command_line.as_bytes().to_vec();
+    config.serial = Box::new(serial);
+    config.add_devices = Box::new(move |vm, root, _editor| {
+        #[cfg(test)]
+        defects::add_device(_editor)?;
+        // Every VM has this device (S-W5).
+        let thread = DeviceThread::new()?;
+        root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
+        for (slot, disk) in DISK_SLOTS.zip(&disks) {
+            root.add(slot, VirtioPci::disk(vm, &thread, disk)?)?;
+        }
+        Ok(())
+    });
+    config.on_event = Box::new(report_events(messages.clone()));
     let machine = Machine::new(host, config).map_err(describe)?;
     if let Some(unknown) = unknown {
         messages.message(&unknown);

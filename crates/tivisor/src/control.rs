@@ -211,11 +211,19 @@ pub struct VcpuThread {
 
 /// Something that the operator of the VM should know.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The threads of all vCPUs exist. The guest starts after the function that receives
-    /// this event has returned. Each reset creates new threads, so whoever pins them to CPUs
-    /// has to do that again (S-L3).
-    Started(Vec<VcpuThread>),
+    /// this event has returned, unless the VM is paused. Each reset creates new threads, so
+    /// whoever pins them to CPUs has to do that again (S-L3).
+    Started {
+        /// The vCPUs, in the order of their IDs.
+        threads: Vec<VcpuThread>,
+        /// Whether this VM is paused because the last one was. Its guest then starts only after
+        /// [`Self::Resumed`]. If this is false, [`Self::Paused`] can still come before the first
+        /// instruction of the guest.
+        paused: bool,
+    },
     /// The guest enabled a BAR that has not responded for a second, because its address
     /// is not possible or another BAR is there.
     BarHidden(BarId),
@@ -245,8 +253,8 @@ pub enum Event {
     /// bug is in that reset, which the error then says, it works again only in the next VM.
     ///
     /// If the device fails again within a minute, this is sent after that minute, unless the
-    /// device works again by then. It is sent earlier if no other VM follows the last one, also
-    /// after [`Self::Reset`] if the next VM could not be created.
+    /// device works again by then. It is sent earlier if no other VM follows the last one, and before
+    /// [`Self::Failed`]. Both can be after [`Self::Reset`], if the next VM could not be created.
     DeviceFailed {
         /// The slot.
         slot: u8,
@@ -256,7 +264,8 @@ pub enum Event {
     /// The host returned an error for a request to the disk in this slot, and the guest got an
     /// error too (S-J3, S-J5). After a failed flush, data can be lost that the guest wrote
     /// earlier, also if the next flush succeeds. This is sent at most once a minute for each
-    /// disk, with the last error, but possibly once more when no other VM follows.
+    /// disk, with the last error, but possibly once more when no other VM follows, and before
+    /// [`Self::Failed`].
     DiskError {
         /// The slot.
         slot: u8,
@@ -311,8 +320,12 @@ pub enum Event {
     /// sent once, before the VM starts, and not again after a reset.
     ClockNotShared(ClockStatus),
     /// All vCPUs are paused ([`MachineHandle::pause`](crate::machine::MachineHandle::pause)).
-    /// This can come after that function has returned. It is missing if the pause failed. A reset
-    /// of a paused VM does not repeat it: the next VM is paused too, until [`Self::Resumed`].
+    /// This can come after that function has returned. It is missing if the pause failed.
+    ///
+    /// The pause lasts until [`Self::Resumed`] or until
+    /// [`Machine::run`](crate::machine::Machine::run) returns. A reset does not end it, and
+    /// neither does [`Self::Failed`]. This event is not repeated then, but [`Self::Started`]
+    /// tells that the next VM is paused too.
     Paused,
     /// The vCPUs continue after a pause. This is sent before anything that the guest does then.
     Resumed,
@@ -325,7 +338,8 @@ pub enum Event {
     },
     /// The VM was reset. A new one starts next, after a delay if there were many resets.
     ///
-    /// If the new one cannot be created, [`Self::DeviceFailed`] of the old one can still follow.
+    /// If the new one cannot be created, [`Self::DeviceFailed`], [`Self::DiskError`] and
+    /// [`Self::DiskWaits`] of the old one can still follow.
     Reset(ResetReason),
 }
 
@@ -474,8 +488,10 @@ impl Limits {
         }
     }
 
-    /// Reports why the VM cannot continue.
+    /// Reports why the VM cannot continue. The failures that the limit has delayed come first,
+    /// because they can be the reason, and a reset would forget them.
     pub(crate) fn report_error(&mut self, error: String) {
+        self.report_last_failures();
         (self.on_event)(Event::Failed { error });
     }
 
@@ -507,9 +523,10 @@ impl Limits {
     }
 
     /// Reports the failures that the limit has delayed, because the last VM has ended and no
-    /// later time will come. Only the first call after a VM has an effect.
+    /// later time will come. Each failure is reported once, however often this is called.
     pub(crate) fn report_last_failures(&mut self) {
-        if let Some(failures) = self.last_failures.take() {
+        // I/O that is still in flight can fail later, so this is not removed here.
+        if let Some(failures) = self.last_failures.clone() {
             self.report_failures(&failures, false);
         }
     }
@@ -620,8 +637,8 @@ impl Control {
     /// off. The guest can cause [`Event::BarHidden`] and [`Event::BarFailed`], but each
     /// at most once a minute for each BAR, and [`Event::IoNotFinished`],
     /// [`Event::DeviceFailed`], [`Event::DiskError`] and [`Event::DiskWaits`], each at most once
-    /// a minute for each slot. When no other VM follows, one more of the last three can come
-    /// earlier for each slot.
+    /// a minute for each slot. When no other VM follows, and before [`Event::Failed`], one more
+    /// of the last three can come earlier for each slot.
     pub fn on_event(&mut self, f: impl FnMut(Event) + Send + 'static) {
         self.limits.on_event = Box::new(f);
     }

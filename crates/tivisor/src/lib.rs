@@ -9,6 +9,12 @@
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("TiVisor supports only x86-64 Linux hosts");
 
+// For all tests of machine code, so it has to be first.
+#[cfg(test)]
+#[macro_use]
+#[path = "../tests/common/mod.rs"]
+mod machine_code;
+
 mod acpi;
 pub mod address_map;
 mod aml;

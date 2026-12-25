@@ -28,7 +28,7 @@ mod stuck;
 #[path = "common/wait.rs"]
 mod wait;
 use boot::{kernel, reboot_initramfs};
-use remote::{Output, Remote, TIMEOUT, nothing};
+use remote::{Output, Remote, TIMEOUT};
 
 /// What the process uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,24 +154,21 @@ fn linux_restarts_for_a_long_time() {
     let resets = std::env::var("TIVISOR_RESETS").map_or(300, |n| n.parse().unwrap());
     let (sender, events) = mpsc::channel();
     let output = Output::default();
-    let config = Config {
-        topology: Topology::one_package(4),
-        ram: 256 << 20,
-        ram_allocation: RamAllocation::OnDemand,
-        kernel: kernel(),
-        initramfs: reboot_initramfs(),
-        command_line: b"console=ttyS0 panic=-1".to_vec(),
-        serial: Box::new(output.clone()),
-        clock_offset: 0,
-        failure_timeout: Duration::ZERO,
-        add_devices: nothing(),
-        on_event: Box::new(move |event| {
-            // The second one depends on the host.
-            if !matches!(event, Event::Started(_) | Event::HugePagesMissing(_)) {
-                sender.send(event).unwrap();
-            }
-        }),
-    };
+    let mut config = Config::new(
+        Topology::one_package(4),
+        256 << 20,
+        kernel(),
+        Duration::ZERO,
+    );
+    config.initramfs = reboot_initramfs();
+    config.command_line = b"console=ttyS0 panic=-1".to_vec();
+    config.serial = Box::new(output.clone());
+    config.on_event = Box::new(move |event| {
+        // The second one depends on the host.
+        if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
+            sender.send(event).unwrap();
+        }
+    });
     let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
     let handle = machine.handle();
     let thread = std::thread::spawn(move || machine.run());

@@ -38,6 +38,8 @@ struct State {
     control: Option<ControlEnd>,
     /// What the guest has asked for first.
     guest: Option<ControlEnd>,
+    /// Called when the guest turns its power off.
+    on_power_off: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Whether the vCPUs have to end, and when to give up.
@@ -60,6 +62,7 @@ impl Ending {
             repeat: None,
             control: None,
             guest: None,
+            on_power_off: None,
         }))
     }
 
@@ -87,8 +90,30 @@ impl Ending {
     /// As `begin`, because the guest has asked for this end. The control thread may never learn
     /// it, if it has already given up.
     pub(crate) fn begin_for_guest(&self, end: ControlEnd) {
-        self.lock().guest.get_or_insert(end);
+        let mut state = self.lock();
+        let is_first = state.guest.is_none();
+        state.guest.get_or_insert(end);
+        let on_power_off = state.on_power_off.clone();
+        drop(state);
         self.begin();
+        if is_first
+            && end == ControlEnd::PoweredOff
+            && let Some(f) = on_power_off
+        {
+            f();
+        }
+    }
+
+    /// Calls `f` as soon as [`Self::power_is_off`], on the thread of the vCPU that did it. The
+    /// control thread can need much longer to notice.
+    pub(crate) fn on_power_off(&self, f: impl Fn() + Send + Sync + 'static) {
+        self.lock().on_power_off = Some(Arc::new(f));
+    }
+
+    /// Whether the guest has turned its power off, and has not asked for a reset before. No
+    /// other VM follows then, unless something fails and the operator resets it.
+    pub(crate) fn power_is_off(&self) -> bool {
+        self.lock().guest == Some(ControlEnd::PoweredOff)
     }
 
     /// As `begin`. The vCPUs were asked to end just now, and `repeat` does it again. Only the
@@ -201,6 +226,36 @@ mod tests {
         }
         assert_eq!(left(LEAST_TIME / 2), LEAST_TIME);
         assert_eq!(ending.time_left(deadline + END_TIMEOUT), LEAST_TIME);
+    }
+
+    /// Whoever waits for another VM has to know at once that there is none.
+    #[test]
+    fn a_power_off_is_told_once_unless_a_reset_came_first() {
+        use ControlEnd::{PoweredOff, ResetRequested};
+        for (requests, is_off) in [
+            ([PoweredOff, PoweredOff], true),
+            ([PoweredOff, ResetRequested], true),
+            ([ResetRequested, PoweredOff], false),
+            ([ResetRequested, ResetRequested], false),
+        ] {
+            let ending = Arc::new(Ending::new());
+            let count = Arc::new(AtomicU32::new(0));
+            let (for_hook, for_count) = (Arc::downgrade(&ending), Arc::clone(&count));
+            ending.on_power_off(move || {
+                // Everything is recorded already, and there is no lock.
+                let ending = for_hook.upgrade().unwrap();
+                assert!(ending.power_is_off() && ending.has_begun());
+                for_count.fetch_add(1, Ordering::SeqCst);
+            });
+            assert!(!ending.power_is_off());
+            for end in requests {
+                ending.begin_for_guest(end);
+            }
+            assert_eq!(ending.power_is_off(), is_off, "{requests:?}");
+            assert_eq!(count.load(Ordering::SeqCst), u32::from(is_off));
+            // The control thread does not know it yet.
+            assert_eq!(ending.control(), None);
+        }
     }
 
     /// The guest asked, but the vCPUs were not told yet.

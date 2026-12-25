@@ -109,10 +109,24 @@ impl<'a> Guest<'a> {
     }
 }
 
-/// Requests wait for a limit, are in flight or were not taken when the devices stop.
+/// When the synchronization was broken on purpose, 34 stops or fewer were enough to find it. On
+/// a busy host, there are about 10 per second.
 #[test]
 fn stops_lose_and_repeat_no_request() {
-    const STOPS: usize = 10_000;
+    println!("without and with requests: {:?}", stop_and_continue(500));
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn stops_lose_and_repeat_no_request_long() {
+    let kinds = stop_and_continue(10_000);
+    println!("without and with requests: {kinds:?}");
+    assert!(kinds.iter().all(|&count| count > 100));
+}
+
+/// Requests wait for a limit, are in flight or were not taken when the devices stop.
+/// Returns how many stops left no requests in the queue, and how many left some.
+fn stop_and_continue(stops: usize) -> [usize; 2] {
     let (machine, state, mut devices) = two_devices();
     let ending = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -129,8 +143,8 @@ fn stops_lose_and_repeat_no_request() {
         let random = &mut Random(2);
         let mut guest = Guest::new(machine.first());
         let mut other = machine.device(SLOT + 1).start();
-        let mut kinds = [0; 3];
-        for round in 0..STOPS {
+        let mut kinds = [0; 2];
+        for round in 0..stops {
             state.limited.store(random.one_in(2), Ordering::SeqCst);
             guest.offer(random.within(0..5) as usize);
             other.offer_buffer(0, 64);
@@ -159,15 +173,14 @@ fn stops_lose_and_repeat_no_request() {
                 other.wait_for_used();
             }
         }
-        println!("stops without and with requests: {kinds:?}");
-        assert!(kinds[..2].iter().all(|&count| count > STOPS / 100));
         state.limited.store(false, Ordering::SeqCst);
         machine.first().notify(0);
         // From now on, only this thread ends I/O.
         drop(end);
         kernel.join().unwrap();
         guest.finish(&state);
-    });
+        kinds
+    })
 }
 
 /// Whatever else is asked of a stopped device, it does not touch RAM and sends nothing.

@@ -16,7 +16,7 @@ use tivisor::address_map::AddressMap;
 use tivisor::bus::DeviceBus;
 use tivisor::control::{Control, ControlEnd, Event, ResetReason};
 use tivisor::host::Host;
-use tivisor::machine::{End, MachineError};
+use tivisor::machine::{End, Machine, MachineError, VmState};
 use tivisor::topology::Topology;
 use tivisor::vcpu::Vcpu;
 use tivisor::vcpu_threads::VcpuThreads;
@@ -334,25 +334,27 @@ fn a_machine_resets_and_ends_although_signals_failed() {
 fn wait_for_event_of_start(guest: &Remote) {
     loop {
         let (event, _) = guest.events.recv_timeout(TIMEOUT).expect("an event");
-        if matches!(event, Event::Started(_)) {
+        if matches!(event, Event::Started { .. }) {
             return;
         }
     }
 }
 
-/// No signal arrives until the machine has given up. Nothing but another one can end the vCPU
-/// then, because its guest causes no exits.
+/// The guest of the only vCPU causes no exits, so nothing but a signal can end the vCPU.
+fn create_halted(failure_timeout: Duration) -> (Machine, remote::Parts) {
+    Remote::create_with(1, remote::nothing(), |config| {
+        config.kernel = boot::bzimage(&[0xfa, 0xf4, 0xeb, 0xfd]); // cli; hlt; jmp to hlt
+        config.failure_timeout = failure_timeout;
+    })
+}
+
+/// No signal arrives until the machine has given up.
 #[test]
 fn a_vcpu_that_did_not_end_is_asked_again() {
     let _failures = Failures::begin();
-    let create = || {
-        Remote::create_with(1, remote::nothing(), |config| {
-            config.kernel = boot::bzimage(&[0xfa, 0xf4, 0xeb, 0xfd]); // cli; hlt; jmp to hlt
-        })
-    };
     REFUSE_ALL.store(true, Ordering::SeqCst);
     let guests = [1, 2].map(|vms| {
-        let guest = Remote::start(create());
+        let guest = Remote::start(create_halted(Duration::ZERO));
         wait_for_event_of_start(&guest);
         wait_until_asleep(vms, 0..1);
         assert!(guest.handle.end());
@@ -374,7 +376,32 @@ fn a_vcpu_that_did_not_end_is_asked_again() {
     assert_eq!(guest.join().1.unwrap(), End::Requested);
 }
 
-/// The same for a machine, which can be started again.
+/// While a machine waits for the operator, it also asks again. Nobody does anything.
+#[test]
+fn a_failed_machine_asks_its_vcpu_again() {
+    let _failures = Failures::begin();
+    REFUSE_ALL.store(true, Ordering::SeqCst);
+    let guest = Remote::start(create_halted(Duration::MAX));
+    wait_for_event_of_start(&guest);
+    wait_until_asleep(1, 0..1);
+    guest.handle.reset().unwrap();
+    let has_failed = |(event, _): &_| matches!(event, Event::Failed { .. });
+    let mut events = std::iter::from_fn(|| guest.events.recv_timeout(TIMEOUT).ok());
+    assert!(events.any(|event| has_failed(&event)), "no failure");
+    assert_eq!(vcpu_threads().len(), 1);
+    REFUSE_ALL.store(false, Ordering::SeqCst);
+    let start = Instant::now();
+    while !vcpu_threads().is_empty() {
+        assert!(start.elapsed() < TIMEOUT, "the vCPU does not end");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(guest.handle.state(), VmState::Failed);
+    assert!(guest.handle.end());
+    let error = guest.join().1.unwrap_err();
+    assert!(matches!(error, MachineError::NotEnded(_)), "{error}");
+}
+
+/// The host has no more threads during a reset. The machine can be started again.
 #[test]
 fn a_reset_without_enough_threads_can_be_tried_again() {
     let _failures = Failures::begin();

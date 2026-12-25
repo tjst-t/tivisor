@@ -5,10 +5,10 @@ use super::*;
 
 /// A host that does everything at once, except for the first call.
 #[derive(Default)]
-struct Endless {
+pub(super) struct Endless {
     /// The length of each call.
-    calls: Mutex<Vec<u64>>,
-    open: AtomicBool,
+    pub(super) calls: Mutex<Vec<u64>>,
+    pub(super) open: AtomicBool,
 }
 
 impl Endless {
@@ -17,11 +17,11 @@ impl Endless {
         wait_until("the end of the call", || self.open.load(Ordering::SeqCst));
     }
 
-    fn calls(&self) -> usize {
+    pub(super) fn calls(&self) -> usize {
         self.calls.lock().unwrap().len()
     }
 
-    fn sum(&self) -> u64 {
+    pub(super) fn sum(&self) -> u64 {
         self.calls.lock().unwrap().iter().sum()
     }
 }
@@ -60,7 +60,7 @@ const PARTS: u64 = 254;
 const START: u64 = 0x22_0000;
 const PART: u64 = 0x1e_0000;
 
-fn endless() -> (Arc<Endless>, Disk) {
+pub(super) fn endless() -> (Arc<Endless>, Disk) {
     let storage = Arc::new(Endless::default());
     let file = File::open("/dev/null").unwrap().into();
     let options = DiskOptions {

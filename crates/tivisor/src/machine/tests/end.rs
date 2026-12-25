@@ -329,7 +329,7 @@ impl Blocked {
     }
 
     /// One vCPU makes the control thread wait for the vCPU that is blocked.
-    fn block_control(&self) {
+    pub(super) fn block_control(&self) {
         let next = self.next.as_ref().unwrap();
         next.send(Next::MoveDevices).unwrap();
         self.updates.recv_timeout(TIMEOUT).unwrap();

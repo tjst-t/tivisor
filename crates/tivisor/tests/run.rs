@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 #[macro_use]
 mod common;
+#[macro_use]
+#[path = "common/long_request.rs"]
+mod long_request;
 #[path = "common/boot.rs"]
 mod boot;
 #[path = "common/wait.rs"]
@@ -1818,53 +1821,9 @@ fn a_slow_reader_gets_the_output_after_a_signal() {
     assert!(gets_all, "the process does not wait for a slow reader");
 }
 
-// Sends a request to the virtio-blk device in slot 2, which reads nearly 4 GiB to the same RAM
-// again and again. Then it prints and waits forever.
-machine_code!(
+// Then it prints and waits forever.
+long_request!(
     read_much,
-    "mov ebx, 0xe0010000", // configuration space of slot 2
-    "mov dword ptr [rbx + 0x10], 0xc0000000",
-    "mov dword ptr [rbx + 0x14], 0",
-    "mov word ptr [rbx + 4], 6", // memory and bus master
-    "mov ebx, 0xc0000000",
-    "mov byte ptr [rbx + 0x14], 3", // ACKNOWLEDGE and DRIVER
-    "mov dword ptr [rbx + 8], 1",
-    "mov dword ptr [rbx + 12], 1",   // VERSION_1
-    "mov byte ptr [rbx + 0x14], 11", // FEATURES_OK
-    "mov word ptr [rbx + 0x16], 0",
-    "mov word ptr [rbx + 0x18], 256",
-    "mov dword ptr [rbx + 0x20], 0x3000000",
-    "mov dword ptr [rbx + 0x24], 0",
-    "mov dword ptr [rbx + 0x28], 0x3010000",
-    "mov dword ptr [rbx + 0x2c], 0",
-    "mov dword ptr [rbx + 0x30], 0x3020000",
-    "mov dword ptr [rbx + 0x34], 0",
-    "mov word ptr [rbx + 0x1c], 1",
-    "mov byte ptr [rbx + 0x14], 15", // DRIVER_OK
-    // The header, which asks for a read of sector 0.
-    "mov edi, 0x3000000",
-    "mov dword ptr [rdi], 0x3030000",
-    "mov dword ptr [rdi + 8], 16",
-    "mov dword ptr [rdi + 12], 0x10001",
-    "mov ecx, 1",
-    "2: add edi, 16",
-    "mov dword ptr [rdi], 0x2000000",
-    "mov dword ptr [rdi + 8], 0x1000000",
-    "lea eax, [rcx + 1]",
-    "shl eax, 16",
-    "or eax, 3",
-    "mov [rdi + 12], eax",
-    "inc ecx",
-    "cmp ecx, 255",
-    "jne 2b",
-    // The status.
-    "add edi, 16",
-    "mov dword ptr [rdi], 0x3031000",
-    "mov dword ptr [rdi + 8], 1",
-    "mov dword ptr [rdi + 12], 2",
-    "mov word ptr [0x3010002], 1", // the index of the available ring
-    "mfence",
-    "mov word ptr [rbx + 0x3000], 0",
     "lea rsi, [rip + 5f]",
     "mov ecx, 6",
     "mov edx, 0x3f8",
@@ -1874,38 +1833,92 @@ machine_code!(
     "5: .ascii \"ready\\n\"",
 );
 
-/// The guest cannot delay the end with a large request either.
+// Then it enables the power button, prints, and turns the power off when the button is pressed.
+long_request!(
+    read_much_and_react,
+    "mov edx, 0x602",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "3: pause",
+    "mov edx, 0x600",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 3b",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "4: hlt",
+    "jmp 4b",
+    "5: .ascii \"ready\\n\"",
+);
+
+/// The guest cannot delay the end with a large request either. Nothing depends on what the
+/// request does, so it only reads, and the disk needs no space on the host.
 #[test]
 fn a_large_request_does_not_delay_the_end() {
-    /// How long the end takes at most without a guest that is asked, see the README.
-    const LIMIT: Duration = Duration::from_secs(35);
-    let files = disk_directory();
-    let kernel = files.file("kernel", &bzimage(read_much()));
-    let disk = files.file("disk", b"");
-    let file = fs::OpenOptions::new().write(true).open(&disk).unwrap();
-    // A hole, which the host reads as zeros.
-    file.set_len(8 << 30).unwrap();
-    // On a busy host, the request can be nearly complete before the signal.
-    let was_in_progress = (0..20).any(|_| {
-        let mut process = Process::start(run(&kernel, 1).arg("--read-only-disk").arg(&disk));
-        let output = wait_until_ready(&mut process, 1);
-        let read = || {
-            let text = fs::read_to_string(format!("/proc/{}/io", process.0.id())).unwrap();
-            let line = text.lines().find_map(|line| line.strip_prefix("rchar: "));
-            line.unwrap().parse::<u64>().unwrap()
-        };
-        wait_until("the request", || read() > 64 << 20);
-        let start = Instant::now();
-        process.signal(libc::SIGTERM);
-        let was_in_progress = read() < 2 << 30;
-        let (code, _, errors) = process.finish();
-        let took = start.elapsed();
-        assert_eq!((code, &*errors), (Some(143), "SIGTERM ended the VM\n"));
-        assert!(took < LIMIT, "{took:?}");
-        join(output);
-        was_in_progress
-    });
-    assert!(was_in_progress);
+    // See the README. With a disk for writing, there is time for the guest too.
+    let without_guest = Duration::from_secs(44);
+    let with_guest = Duration::from_secs(74);
+    let both = [libc::SIGINT, libc::SIGTERM];
+    let at_once = "SIGINT ended the VM, without waiting for the guest\n";
+    for (code, option, signals, limit, expected) in [
+        (
+            read_much(),
+            "--read-only-disk",
+            &both[1..],
+            without_guest,
+            (143, "SIGTERM ended the VM\n".into()),
+        ),
+        (
+            read_much_and_react(),
+            "--disk",
+            &both[1..],
+            with_guest,
+            (0, waits("SIGTERM")),
+        ),
+        // The second signal comes before the guest has done anything.
+        (
+            read_much(),
+            "--disk",
+            &both[..],
+            without_guest,
+            (130, waits("SIGINT") + at_once),
+        ),
+    ] {
+        println!("{option}, {signals:?}");
+        let files = disk_directory();
+        let kernel = files.file("kernel", &bzimage(code));
+        let disk = files.file("disk", b"");
+        let file = fs::OpenOptions::new().write(true).open(&disk).unwrap();
+        // A hole, which the host reads as zeros.
+        file.set_len(8 << 30).unwrap();
+        // On a busy host, the request can be nearly complete before the signal.
+        let was_in_progress = (0..20).any(|_| {
+            let mut process = Process::start(run(&kernel, 1).arg(option).arg(&disk));
+            let output = wait_until_ready(&mut process, 1);
+            let read = || {
+                let text = fs::read_to_string(format!("/proc/{}/io", process.0.id())).unwrap();
+                let line = text.lines().find_map(|line| line.strip_prefix("rchar: "));
+                line.unwrap().parse::<u64>().unwrap()
+            };
+            wait_until("the request", || read() > 64 << 20);
+            let start = Instant::now();
+            let was_in_progress = read() < 2 << 30;
+            signals.iter().for_each(|&signal| process.signal(signal));
+            let (code, _, errors) = process.finish();
+            let took = start.elapsed();
+            assert_eq!((code.unwrap(), errors), expected);
+            assert!(took < limit, "{took:?}");
+            join(output);
+            println!("ended after {took:?}, during the request: {was_in_progress}");
+            was_in_progress
+        });
+        assert!(was_in_progress);
+    }
 }
 
 /// The guest cannot delay the end with restarts. This takes 30 seconds.

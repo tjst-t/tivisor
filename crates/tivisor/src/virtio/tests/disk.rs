@@ -2,6 +2,7 @@
 
 mod flushes;
 mod long;
+mod long_in_vm;
 
 use std::collections::VecDeque;
 use std::ops::Range;

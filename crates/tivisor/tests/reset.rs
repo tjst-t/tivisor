@@ -17,7 +17,6 @@ use tivisor::pci::{
     FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion,
 };
 use tivisor::topology::Topology;
-use tivisor::vm::RamAllocation;
 
 #[macro_use]
 mod common;
@@ -1268,7 +1267,7 @@ fn an_event_tells_the_threads_of_each_vm() {
     for _ in 0..3 {
         let (threads, time) = loop {
             match guest.events.recv_timeout(TIMEOUT).unwrap() {
-                (Event::Started(threads), time) => break (threads, time),
+                (Event::Started { threads, .. }, time) => break (threads, time),
                 (Event::Reset(_) | Event::HugePagesMissing(_), _) => {}
                 other => panic!("{other:?}"),
             }
@@ -1293,7 +1292,7 @@ fn the_guest_starts_after_the_event_was_handled() {
     let (finish, wait) = channel::<()>();
     let (machine, parts) = Remote::create_with(2, nothing(), |config| {
         config.on_event = Box::new(move |event| {
-            if let Event::Started(_) = event {
+            if let Event::Started { .. } = event {
                 sender.send(()).unwrap();
                 // Without a sender, the test has ended.
                 let _ = wait.recv();
@@ -1461,19 +1460,13 @@ fn a_warning_about_the_guest_is_not_repeated_after_a_reset() {
 #[test]
 fn a_wrong_configuration_is_found_before_the_start() {
     let error = |change: fn(&mut Config)| {
-        let mut config = Config {
-            topology: Topology::one_package(1),
-            ram: RAM,
-            ram_allocation: RamAllocation::OnDemand,
-            kernel: remote::image(),
-            initramfs: Vec::new(),
-            command_line: Vec::new(),
-            serial: Box::new(Output::default()),
-            clock_offset: 0,
-            failure_timeout: Duration::ZERO,
-            add_devices: nothing(),
-            on_event: Box::new(|_| {}),
-        };
+        let mut config = Config::new(
+            Topology::one_package(1),
+            RAM,
+            remote::image(),
+            Duration::ZERO,
+        );
+        config.serial = Box::new(Output::default());
         change(&mut config);
         let result = Machine::new(Host::open().unwrap(), config);
         result.map(|_| ()).unwrap_err()
@@ -1496,24 +1489,21 @@ fn linux_reboots(option: &str, reason: ResetReason) {
     let output = Output::default();
     let (sender, events) = std::sync::mpsc::channel();
     let command_line = format!("console=ttyS0 panic=-1 {option}");
-    let config = Config {
-        topology: Topology::one_package(4),
-        ram: 256 << 20,
-        ram_allocation: RamAllocation::OnDemand,
-        kernel: kernel(),
-        initramfs: reboot_initramfs(),
-        command_line: command_line.into_bytes(),
-        serial: Box::new(output.clone()),
-        clock_offset: 0,
-        failure_timeout: Duration::ZERO,
-        add_devices: nothing(),
-        on_event: Box::new(move |event| {
-            // The second one depends on the host.
-            if !matches!(event, Event::Started(_) | Event::HugePagesMissing(_)) {
-                sender.send(event).unwrap();
-            }
-        }),
-    };
+    let mut config = Config::new(
+        Topology::one_package(4),
+        256 << 20,
+        kernel(),
+        Duration::ZERO,
+    );
+    config.initramfs = reboot_initramfs();
+    config.command_line = command_line.into_bytes();
+    config.serial = Box::new(output.clone());
+    config.on_event = Box::new(move |event| {
+        // The second one depends on the host.
+        if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
+            sender.send(event).unwrap();
+        }
+    });
     let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
     let handle = machine.handle();
     let thread = std::thread::spawn(move || machine.run());

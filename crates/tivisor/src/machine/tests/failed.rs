@@ -1,15 +1,20 @@
 //! A VM that cannot continue waits for the operator (S-L5, D-9).
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use super::end::{Blocked, Next};
+use super::hook::{self, Point};
 use super::pause::{Ram, counters, image_with, run, vm_is_paused, wait_until};
 use super::*;
 use crate::bus::{ConfigChange, Device};
+use crate::config_space::{ConfigSpace, Decoding, Identity};
+use crate::device_state::random_numbers;
+use crate::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations, StopCompletion};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
-/// The guest fails when this port returns 1.
+/// The guest fails when this port returns 1. The port can also turn the power off.
 const FAIL: u16 = 0x320;
 
 machine_code!(
@@ -23,15 +28,49 @@ machine_code!(
     "jmp rax",
 );
 
-struct Fail(AtomicBool);
+#[derive(Default)]
+struct Fail(AtomicBool, AtomicBool);
 
 impl Device for Fail {
     fn read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
         // Only once, so that the next VM runs.
         data.fill(u8::from(self.0.swap(false, SeqCst)));
-        None
+        self.1.swap(false, SeqCst).then_some(ConfigChange::PowerOff)
     }
     fn write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+}
+
+/// The slot of [`Broken`].
+const SLOT: u8 = 5;
+
+/// After the end of the VM, the test asks for a reset when it hears of this error.
+const LATE: &str = "late";
+
+/// A device that fails when the test wants it. This is how the newest one reports that.
+#[derive(Default)]
+struct Broken(Arc<Mutex<Option<FailureReporter>>>);
+
+impl PciFunction for Broken {
+    fn config_read(&self, _: usize, _: &mut [u8]) {}
+    fn config_write(&self, _: usize, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn decoding(&self) -> Decoding {
+        ConfigSpace::new(&Identity::default()).decoding()
+    }
+    fn connect(&self, failures: FailureReporter) {
+        *self.0.lock().unwrap() = Some(failures);
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+    fn resume(&self, _: &mut SlowOperations) {}
+    fn oldest_io(&self) -> Option<Instant> {
         None
     }
 }
@@ -42,37 +81,61 @@ struct Guest {
     events: Receiver<Event>,
     result: Receiver<Result<End, MachineError>>,
     fail: Arc<Fail>,
+    broken: Broken,
+    /// Whether [`LATE`] allowed a reset.
+    late_resets: Receiver<Result<(), OperationError>>,
     /// Each VM after the first one waits for this, and its creation fails after `Err`.
     build: Sender<Result<(), &'static str>>,
 }
 
 impl Guest {
     fn new(failure_timeout: Duration) -> Self {
+        Self::start(failure_timeout, run)
+    }
+
+    fn start(
+        failure_timeout: Duration,
+        run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
+    ) -> Self {
         let mut config = config(&image_with(can_fail()), b"");
         config.ram_allocation = RamAllocation::OnDemand;
         config.failure_timeout = failure_timeout;
         let (sender, events) = channel();
+        let handle = Arc::new(OnceLock::<MachineHandle>::new());
+        let for_events = Arc::clone(&handle);
+        let (for_late, late_resets) = channel();
         config.on_event = Box::new(move |event| {
+            if let (Event::DeviceFailed { error, .. }, Some(handle)) = (&event, for_events.get())
+                && error == LATE
+            {
+                let _ = for_late.send(handle.reset());
+            }
             let _ = sender.send(event);
         });
-        let fail = Arc::new(Fail(AtomicBool::new(false)));
+        let fail = Arc::new(Fail::default());
         let ram = Ram::default();
         let (build, builds) = channel();
         build.send(Ok(())).unwrap();
         let (for_guest, newest) = (Arc::clone(&fail), Arc::clone(&ram));
-        config.add_devices = Box::new(move |vm, _, editor| {
+        let broken = Broken::default();
+        let reporter = Arc::clone(&broken.0);
+        config.add_devices = Box::new(move |vm, root, editor| {
             builds.recv_timeout(TIMEOUT)??;
             *newest.lock().unwrap() = Arc::downgrade(&vm.ram());
             editor.add_ports(FAIL, 1, Arc::clone(&for_guest) as _)?;
+            root.add(SLOT, Arc::new(Broken(Arc::clone(&reporter))))?;
             Ok(())
         });
         let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        let _ = handle.set(machine.handle());
         let guest = Self {
             handle: machine.handle(),
             ram,
             events,
             result: run(machine),
             fail,
+            broken,
+            late_resets,
             build,
         };
         guest.wait_for(VmState::Running);
@@ -91,14 +154,35 @@ impl Guest {
         wait_until("the guest runs", || count() != before);
     }
 
-    fn fail(&self) {
+    fn fail_soon(&self) {
         self.fail.0.store(true, SeqCst);
+    }
+
+    fn fail(&self) {
+        self.fail_soon();
         self.wait_for(VmState::Failed);
     }
 
     /// The next event about a reset or an error.
     fn event(&self) -> Event {
         next_event(&self.events)
+    }
+
+    /// The device fails.
+    fn report(&self, error: &str) {
+        let reporter = self.broken.0.lock().unwrap();
+        reporter.as_ref().unwrap().report(error.into());
+    }
+
+    /// The next event about an error. The one of the device is only its text.
+    fn error(&self) -> Result<String, Event> {
+        loop {
+            match self.events.recv_timeout(TIMEOUT).unwrap() {
+                Event::DeviceFailed { slot: SLOT, error } => return Ok(error),
+                event @ (Event::Failed { .. } | Event::Reset(_)) => return Err(event),
+                _ => {}
+            }
+        }
     }
 
     fn assert_not_returned(&self) {
@@ -189,6 +273,157 @@ fn a_failed_vm_ends_after_some_time() {
     }
 }
 
+/// When it is decided that the machine ends, the RAM still exists, and freeing it can take long.
+/// A reset would then get lost.
+#[test]
+fn a_reset_is_refused_from_the_decision_to_end() {
+    let act: [(_, fn(&Guest)); 5] = [
+        (Duration::from_millis(50), Guest::fail_soon),
+        (Duration::ZERO, Guest::fail_soon),
+        (Duration::MAX, |guest| {
+            guest.fail();
+            assert!(guest.handle.end());
+        }),
+        (Duration::MAX, |guest| assert!(guest.handle.end())),
+        // The next VM cannot be created.
+        (Duration::ZERO, |guest| {
+            guest.build.send(Err("a part of the test")).unwrap();
+            guest.handle.reset().unwrap();
+        }),
+    ];
+    for (timeout, act) in act {
+        let (sender, answers) = channel();
+        let guest = Guest::start(timeout, |mut machine| {
+            let handle = machine.handle();
+            let (for_result, result) = channel();
+            thread::spawn(move || {
+                hook::set(Point::Over, move || {
+                    let count = handle.reset_statistics().count;
+                    sender
+                        .send((handle.state(), handle.reset(), count))
+                        .unwrap();
+                });
+                for_result.send(machine.run())
+            });
+            result
+        });
+        guest.assert_runs();
+        act(&guest);
+        let (state, reset, count) = answers.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(reset, Err(OperationError::Ended), "{state:?}, {timeout:?}");
+        assert!(matches!(state, VmState::Failed | VmState::Running));
+        let _ = guest.result.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(guest.handle.reset_statistics().count, count);
+    }
+}
+
+/// Whether the time is over or not, a reset that was successful is done.
+#[test]
+fn a_reset_is_done_or_refused_when_the_time_is_over() {
+    const LIMIT: Duration = Duration::from_millis(20);
+    let (go, next) = channel::<()>();
+    let guest = Guest::start(LIMIT, |mut machine| {
+        let (sender, result) = channel();
+        thread::spawn(move || {
+            loop {
+                let _ = sender.send(machine.run());
+                if next.recv().is_err() {
+                    break;
+                }
+            }
+        });
+        result
+    });
+    let mut random = random_numbers(11);
+    let mut counts = [0; 2];
+    for _ in 0..100 {
+        // For the next VM, whoever starts it.
+        guest.build.send(Ok(())).unwrap();
+        guest.wait_for(VmState::Running);
+        guest.fail.0.store(true, SeqCst);
+        assert!(matches!(guest.event(), Event::Failed { .. }));
+        let wait = LIMIT.mul_f64((random() % 1000) as f64 / 600.0);
+        let start = Instant::now();
+        while start.elapsed() < wait {
+            thread::yield_now();
+        }
+        match guest.handle.reset() {
+            Ok(()) => {
+                assert_eq!(guest.event(), Event::Reset(ResetReason::Operator));
+                guest.assert_not_returned();
+                counts[0] += 1;
+            }
+            Err(OperationError::Ended | OperationError::NotAllowed(VmState::Ended)) => {
+                assert_failed(&guest.result);
+                go.send(()).unwrap();
+                counts[1] += 1;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    println!("resets that were done and refused: {counts:?}");
+    guest.wait_for(VmState::Running);
+    assert!(guest.handle.end());
+    let end = guest.result.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(end.unwrap(), End::Requested);
+}
+
+/// The limit for events delays the second failure of a device. It can be the reason why the VM
+/// has failed, and a reset forgets it.
+#[test]
+fn delayed_failures_of_devices_are_reported_before_the_failure_of_the_vm() {
+    let guest = Guest::new(Duration::MAX);
+    guest.assert_runs();
+    guest.report("first");
+    assert_eq!(guest.error(), Ok("first".into()));
+    for error in ["second", "third"] {
+        guest.report(error);
+        guest.fail();
+        assert_eq!(guest.error(), Ok(error.into()));
+        assert!(matches!(guest.error(), Err(Event::Failed { .. })));
+        guest.build.send(Ok(())).unwrap();
+        guest.handle.reset().unwrap();
+        assert!(matches!(guest.error(), Err(Event::Reset(_))));
+        guest.assert_runs();
+    }
+    guest.fail();
+    assert!(matches!(guest.error(), Err(Event::Failed { .. })));
+    // I/O can still fail while the VM waits for the operator.
+    guest.report(LATE);
+    assert!(guest.handle.end());
+    assert_failed(&guest.result);
+    assert_eq!(guest.error(), Ok(LATE.into()));
+    assert!(guest.events.try_iter().next().is_none());
+}
+
+/// This event is the last one, and the VM does not exist any more.
+#[test]
+fn a_reset_is_refused_during_the_last_event() {
+    let guest = Guest::new(Duration::MAX);
+    guest.assert_runs();
+    guest.report("first");
+    assert_eq!(guest.error(), Ok("first".into()));
+    guest.report(LATE);
+    guest.fail.1.store(true, SeqCst);
+    let end = guest.result.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(end.unwrap(), End::PoweredOff);
+    let resets: Vec<_> = guest.late_resets.try_iter().collect();
+    assert_eq!(resets, [Err(OperationError::Ended)]);
+}
+
+/// Nobody can decide anything any more, so there is no event that asks for it.
+#[test]
+fn a_failure_during_the_end_does_not_wait_for_the_operator() {
+    let mut vm = Blocked::with_failure_timeout(TIMEOUT, Duration::MAX);
+    assert!(vm.handle.end());
+    vm.last(Next::Panic);
+    vm.unblock.send(()).unwrap();
+    assert_failed(&vm.result);
+    let is_failure = |event: &Event| matches!(event, Event::Failed { .. });
+    let failures: Vec<_> = vm.events.try_iter().filter(is_failure).collect();
+    assert_eq!(failures, []);
+}
+
 /// After several attempts, the VM is still paused, because nobody has resumed it.
 #[test]
 fn a_reset_that_fails_can_be_repeated() {
@@ -221,6 +456,13 @@ fn a_reset_that_fails_can_be_repeated() {
         guest.build.send(Ok(())).unwrap();
         handle.reset().unwrap();
         assert_eq!(guest.event(), Event::Reset(ResetReason::Operator));
+        let paused = loop {
+            let event = guest.events.recv_timeout(TIMEOUT).unwrap();
+            if let Event::Started { paused, .. } = event {
+                break paused;
+            }
+        };
+        assert_eq!(paused, is_paused);
         if is_paused {
             wait_until("the VM exists", || vm_is_paused(&handle.0.lock()));
             assert_eq!(counters(&guest.ram).unwrap()[0], 0);

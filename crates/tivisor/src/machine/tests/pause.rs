@@ -6,11 +6,12 @@
 //! cargo test --release -p tivisor --lib random_requests -- --ignored --nocapture
 //! ```
 
-use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{OnceLock, Weak};
 
 use super::end::{Blocked, Next};
+use super::hook::{self, Point};
 use super::*;
 use crate::bus::{ConfigChange, Device};
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
@@ -163,6 +164,8 @@ struct Choice {
     reads: AtomicU64,
     /// When the guest may reset the VM again. `None` if it must not.
     next_reset: Mutex<Option<Instant>>,
+    /// While a test has this, no other VM can be created.
+    creation: Mutex<()>,
 }
 
 impl Choice {
@@ -171,6 +174,7 @@ impl Choice {
             random: Mutex::new(Box::new(random_numbers(7))),
             reads: AtomicU64::new(0),
             next_reset: Mutex::new(resets.then(Instant::now)),
+            creation: Mutex::default(),
         })
     }
 }
@@ -258,6 +262,7 @@ fn busy_machine(choice: &Arc<Choice>) -> (Machine, Ram, Receiver<Event>) {
     let ram = Ram::default();
     let (choice, newest) = (Arc::clone(choice), Arc::clone(&ram));
     config.add_devices = Box::new(move |vm, root, editor| {
+        drop(choice.creation.lock().unwrap());
         vm.write_ram(OTHERS, others())?;
         vm.write_ram(HANDLER, timer_handler())?;
         vm.write_ram(VECTOR, &(HANDLER as u32).to_le_bytes())?;
@@ -655,6 +660,179 @@ fn a_power_off_and_a_failure_end_a_pause() {
     }
 }
 
+/// The control thread waits for a device, so it does not know that the power is off.
+#[test]
+fn a_power_off_ends_a_pause_although_the_control_thread_is_blocked() {
+    // How long the pause took to notice it, once for each kind.
+    let mut fastest = [Duration::MAX; 2];
+    for round in 0..10 {
+        let is_reset = round % 2 == 1;
+        let mut vm = Blocked::new(TIMEOUT * 10);
+        vm.block_control();
+        if is_reset {
+            // The pause then waits for the next VM and not for the vCPUs.
+            vm.handle.reset().unwrap();
+        }
+        let pause = pause_elsewhere(&vm.handle);
+        assert!(pause.recv_timeout(Duration::from_millis(50)).is_err());
+        let start = Instant::now();
+        vm.last(Next::Ask(ConfigChange::PowerOff));
+        let result = pause.recv_timeout(TIMEOUT).unwrap();
+        let fastest = &mut fastest[usize::from(is_reset)];
+        *fastest = start.elapsed().min(*fastest);
+        assert_eq!(result, Err(OperationError::Ended));
+        assert!(vm.result.try_recv().is_err());
+        // The same is true for whoever asks later.
+        assert_eq!(vm.handle.pause(TIMEOUT), Err(OperationError::Ended));
+        assert_eq!(vm.handle.reset(), Err(OperationError::Ended));
+        vm.unblock.send(()).unwrap();
+        let result = vm.result.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(result.unwrap(), End::PoweredOff);
+        assert_eq!(vm.handle.reset_statistics().count, 0);
+    }
+    println!("a pause ended after {fastest:?}");
+    // Not only because it looks from time to time.
+    assert!(fastest.iter().all(|&time| time < REPEAT / 2));
+}
+
+/// The vCPUs have paused, but the VM is reset or ends before the pause is complete.
+#[test]
+fn a_request_at_the_last_moment_of_a_pause_is_not_overlooked() {
+    let choice = Choice::new(false);
+    let (machine, ram, events) = busy_machine(&choice);
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the machine runs", || handle.has_started());
+    wait_for_progress(&ram);
+    let for_hook = handle.clone();
+    hook::set(Point::Paused, move || for_hook.reset().unwrap());
+    handle.pause(TIMEOUT).unwrap();
+    // This is the next VM.
+    assert_eq!(handle.reset_statistics().count, 1);
+    assert!(vm_is_paused(&handle.0.lock()));
+    assert_eq!(counters(&ram), Some([0; VCPUS]));
+    handle.resume(TIMEOUT).unwrap();
+    let for_hook = handle.clone();
+    hook::set(Point::Paused, move || assert!(for_hook.end()));
+    assert_eq!(handle.pause(TIMEOUT), Err(OperationError::Ended));
+    assert_requested(&result);
+    let is_pause = |event: &Event| matches!(event, Event::Paused | Event::Resumed);
+    let events: Vec<_> = events.iter().filter(is_pause).collect();
+    assert_eq!(events, [Event::Paused, Event::Resumed]);
+}
+
+/// The machine ends and starts again after the operation has begun.
+#[test]
+fn an_operation_has_no_effect_on_a_vm_that_was_started_later() {
+    for action in [Action::Pause, Action::Resume] {
+        let choice = Choice::new(false);
+        let (mut machine, ram, events) = busy_machine(&choice);
+        let handle = machine.handle();
+        let (sender, results) = channel();
+        thread::spawn(move || {
+            for _ in 0..2 {
+                let _ = sender.send(machine.run());
+            }
+        });
+        wait_until("the machine runs", || handle.has_started());
+        if action == Action::Resume {
+            handle.pause(TIMEOUT).unwrap();
+        }
+        let operation = Operation::begin(&handle.0, action).unwrap();
+        assert!(handle.end());
+        assert_requested(&results);
+        wait_until("the machine runs again", || {
+            let state = handle.0.lock();
+            state.runs == 2 && matches!(state.phase, Phase::Running { .. })
+        });
+        let deadline = Some(Instant::now() + TIMEOUT);
+        let result = match action {
+            Action::Pause => operation.pause(deadline),
+            _ => operation.resume(deadline),
+        };
+        assert_eq!(result, Err(OperationError::Ended), "{action:?}");
+        drop(operation);
+        // It has left nothing behind either.
+        assert_eq!(handle.state(), VmState::Running);
+        wait_for_progress(&ram);
+        assert!(handle.end());
+        assert_requested(&results);
+        let events: Vec<_> = events.iter().collect();
+        assert!(!events.contains(&Event::Resumed), "{events:?}");
+        let pauses = events.iter().filter(|e| **e == Event::Paused).count();
+        assert_eq!(pauses, usize::from(action == Action::Resume));
+    }
+}
+
+/// It would wait for itself.
+#[test]
+fn the_thread_that_runs_the_vm_cannot_pause_or_resume_it() {
+    let mut config = config(&image_with(first()), b"");
+    config.ram_allocation = RamAllocation::OnDemand;
+    let handle = Arc::new(OnceLock::<MachineHandle>::new());
+    let (sender, results) = channel();
+    let for_event = Arc::clone(&handle);
+    config.on_event = Box::new(move |event| {
+        let handle = for_event.get().unwrap();
+        let timeout = Duration::from_secs(1);
+        match event {
+            // Here, there is no VM that could be paused, and later there is one.
+            Event::Started { .. } | Event::Paused => {
+                let results = [handle.pause(timeout), handle.resume(timeout)];
+                sender.send(results).unwrap();
+            }
+            _ => {}
+        }
+    });
+    let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    assert!(handle.set(machine.handle()).is_ok());
+    let handle = handle.get().unwrap();
+    let result = run(machine);
+    let refused = [const { Err(OperationError::WrongThread) }; 2];
+    assert_eq!(results.recv_timeout(TIMEOUT).unwrap(), refused);
+    // Other threads can.
+    wait_until("the machine runs", || handle.has_started());
+    handle.pause(TIMEOUT).unwrap();
+    assert_eq!(results.recv_timeout(TIMEOUT).unwrap(), refused);
+    assert_eq!(handle.state(), VmState::Paused);
+    handle.resume(TIMEOUT).unwrap();
+    assert!(handle.end());
+    assert_requested(&result);
+}
+
+/// The guest can run already when the time is over, so whoever has resumed the VM must not think
+/// that it is still paused.
+#[test]
+fn a_late_resume_is_another_error_than_a_paused_vm() {
+    let choice = Choice::new(false);
+    let (machine, ram, _events) = busy_machine(&choice);
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the machine runs", || handle.has_started());
+    let mut late = 0;
+    // The vCPUs hardly ever leave the pause without any time.
+    for _ in 0..1000 {
+        handle.pause(TIMEOUT).unwrap();
+        let result = handle.resume(Duration::ZERO);
+        assert_eq!(handle.state(), VmState::Running);
+        match result {
+            Ok(()) => {}
+            Err(OperationError::ResumedLate(ids)) => {
+                assert!(!ids.is_empty() && ids.iter().all(|&id| id < VCPUS as u32));
+                late += 1;
+            }
+            Err(e) => panic!("{e}"),
+        }
+        if late == 3 {
+            break;
+        }
+    }
+    assert!(late > 0);
+    wait_for_progress(&ram);
+    assert!(handle.end());
+    assert_requested(&result);
+}
+
 /// The control thread does not handle requests while it delivers an event.
 #[test]
 fn a_pause_waits_for_the_control_thread() {
@@ -698,6 +876,12 @@ fn a_pause_waits_for_the_control_thread() {
     assert_requested(&result);
 }
 
+/// Without the threads, which are different each time.
+fn started(paused: bool) -> Event {
+    let threads = Vec::new();
+    Event::Started { threads, paused }
+}
+
 /// A guest or an operator that resets the VM does not avoid the pause.
 #[test]
 fn a_pause_during_a_reset_stops_the_next_vm_before_its_first_instruction() {
@@ -708,8 +892,26 @@ fn a_pause_during_a_reset_stops_the_next_vm_before_its_first_instruction() {
     wait_until("the machine runs", || handle.has_started());
     for round in 0..20 {
         wait_for_progress(&ram);
+        // Without this, the next VM could run before the pause begins.
+        let creation = choice.creation.lock().unwrap();
         handle.reset().unwrap();
-        handle.pause(TIMEOUT).unwrap();
+        if round % 2 == 0 {
+            let pause = pause_elsewhere(&handle);
+            drop(creation);
+            pause.recv_timeout(TIMEOUT).unwrap().unwrap();
+        } else {
+            // The same, but the pause learns late that the VM exists.
+            let operation = Operation::begin(&handle.0, Action::Pause).unwrap();
+            handle.0.lock().hold = Hold::Wanted;
+            drop(creation);
+            wait_until("the next VM exists", || {
+                let state = handle.0.lock();
+                state.statistics.count == round + 1 && matches!(state.phase, Phase::Running { .. })
+            });
+            thread::sleep(Duration::from_millis(20));
+            assert_eq!(counters(&ram), Some([0; VCPUS]));
+            operation.pause(Some(Instant::now() + TIMEOUT)).unwrap();
+        }
         assert_eq!(handle.reset_statistics().count, round + 1);
         assert_eq!(counters(&ram), Some([0; VCPUS]));
         spin(Duration::from_millis(1));
@@ -722,24 +924,27 @@ fn a_pause_during_a_reset_stops_the_next_vm_before_its_first_instruction() {
         .try_iter()
         .filter(|e| !matches!(e, Event::HugePagesMissing(_) | Event::ClockNotShared(_)))
         .map(|e| match e {
-            Event::Started(_) => Event::Started(Vec::new()),
+            Event::Started { paused, .. } => started(paused),
             e => e,
         })
         .collect();
     let round = [
         Event::Reset(ResetReason::Operator),
-        Event::Started(Vec::new()),
+        // This VM is paused only by the event after this one.
+        started(false),
         Event::Paused,
         Event::Resumed,
     ];
-    assert_eq!(events[0], Event::Started(Vec::new()));
+    assert_eq!(events[0], started(false));
     assert_eq!(events.len(), 1 + 20 * round.len());
     for events in events[1..].chunks(round.len()) {
         assert_eq!(events, round);
     }
 }
 
-/// Whichever comes first, the VM is paused afterwards and has not run since the reset.
+/// Whichever comes first, the VM is paused afterwards. It has not run since the reset, unless it
+/// did so before the pause began. The tests with [`Choice::creation`] and [`Point::Paused`] do not
+/// depend on time.
 #[test]
 fn a_reset_at_the_moment_of_the_pause_is_not_overlooked() {
     let choice = Choice::new(false);
@@ -748,7 +953,7 @@ fn a_reset_at_the_moment_of_the_pause_is_not_overlooked() {
     let result = run(machine);
     wait_until("the machine runs", || handle.has_started());
     let mut random = random_numbers(3);
-    let mut before = 0;
+    let (mut before, mut ran) = (0, 0);
     let mut typical = Duration::from_millis(1);
     for resets in 1..=300 {
         let for_thread = handle.clone();
@@ -761,6 +966,14 @@ fn a_reset_at_the_moment_of_the_pause_is_not_overlooked() {
             for_thread.reset().unwrap();
         });
         begin.wait();
+        // The host can delay this thread until the next VM runs.
+        let (sender, can_have_run) = channel();
+        let for_hook = handle.clone();
+        hook::set(Point::PauseWanted, move || {
+            let state = for_hook.0.lock();
+            let is_running = matches!(state.phase, Phase::Running { .. });
+            let _ = sender.send(is_running && state.statistics.count == resets);
+        });
         let start = Instant::now();
         handle.pause(TIMEOUT).unwrap();
         let time = start.elapsed();
@@ -775,10 +988,15 @@ fn a_reset_at_the_moment_of_the_pause_is_not_overlooked() {
         wait_until("the next VM is paused", || {
             handle.reset_statistics().count == resets && vm_is_paused(&handle.0.lock())
         });
-        assert_eq!(counters(&ram), Some([0; VCPUS]));
+        if can_have_run.recv().unwrap() {
+            ran += 1;
+        } else {
+            assert_eq!(counters(&ram), Some([0; VCPUS]));
+        }
         handle.resume(TIMEOUT).unwrap();
     }
-    println!("{before} resets came before the pause, which took about {typical:?}");
+    println!("{before} resets came before the end of the pause, which took about {typical:?}");
+    println!("{ran} of these VMs could run before the pause began");
     assert!(handle.end());
     assert_requested(&result);
 }
@@ -826,9 +1044,15 @@ fn reset_during_pauses(count: u64) {
     wait_for_progress(&ram);
     assert!(handle.end());
     assert_requested(&result);
-    let count_events = |event| events.iter().filter(|e| *e == event).count() as u64;
-    // The iterator ends because nobody can send any more. Only one kind can be counted.
-    assert_eq!(count_events(Event::Paused), count);
+    // The iterator ends because nobody can send any more.
+    let events: Vec<_> = events.iter().collect();
+    let count_events = |f: fn(&Event) -> bool| events.iter().filter(|&e| f(e)).count() as u64;
+    assert_eq!(count_events(|e| *e == Event::Paused), count);
+    assert_eq!(count_events(|e| *e == Event::Resumed), count);
+    // Whoever reads the events can see why the guest does not run after a reset.
+    let started = count_events(|e| matches!(e, Event::Started { .. }));
+    let paused = count_events(|e| matches!(e, Event::Started { paused: true, .. }));
+    assert_eq!((started, paused), (resets + 1, resets));
 }
 
 /// Requests while a paused VM is reset. The next one cannot be built before the test wants it.
@@ -880,14 +1104,22 @@ fn a_resume_during_a_reset_waits_for_the_next_vm() {
     let events: Vec<_> = events
         .try_iter()
         .filter_map(|e| match e {
-            Event::Started(_) => Some("started"),
+            Event::Started { paused: false, .. } => Some("started"),
+            Event::Started { paused: true, .. } => Some("started, paused"),
             Event::Reset(_) => Some("reset"),
             Event::Paused => Some("paused"),
             Event::Resumed => Some("resumed"),
             _ => None,
         })
         .collect();
-    let expected = ["started", "paused", "reset", "started", "resumed", "paused"];
+    let expected = [
+        "started",
+        "paused",
+        "reset",
+        "started, paused",
+        "resumed",
+        "paused",
+    ];
     assert_eq!(events[..expected.len()], expected);
     // The last reset has an event if it began before the end.
     assert!(!events[expected.len()..].contains(&"resumed"));

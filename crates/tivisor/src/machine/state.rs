@@ -5,6 +5,7 @@ use std::fmt;
 
 /// What a [`Machine`](super::Machine) is doing (S-L5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VmState {
     /// [`Machine::run`](super::Machine::run) was not called yet.
     NotStarted,
@@ -17,7 +18,8 @@ pub enum VmState {
     /// and the next VM.
     Paused,
     /// The VM cannot continue, or the next one could not be created. Only the operator can
-    /// change that (D-9).
+    /// change that (D-9). When the time for that is over, this stays until
+    /// [`Machine::run`](super::Machine::run) returns, but a reset is refused.
     Failed,
     /// [`Machine::run`](super::Machine::run) has returned.
     Ended,
@@ -37,7 +39,10 @@ impl fmt::Display for VmState {
 }
 
 /// What an operator can want from a VM. Reading its state is always possible.
+///
+/// Not all of this can be done yet, see [`VmState::allows`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Action {
     /// Turn the power on.
     Start,
@@ -61,7 +66,11 @@ pub enum Action {
 
 impl VmState {
     /// Whether this state allows the action. Something else can still prevent it, for example
-    /// another operation that is not finished.
+    /// another operation that is not finished, or that the VM ends already.
+    ///
+    /// This is the rule only. [`Action::SendNmi`], [`Action::Reconfigure`] and [`Action::Save`]
+    /// are not implemented yet: no function does them, although this returns true. No VM is in
+    /// [`Self::Prepared`] yet either.
     pub fn allows(self, action: Action) -> bool {
         use Action::{End, Pause, Reset, Resume, Save, SendNmi, Start};
         match self {

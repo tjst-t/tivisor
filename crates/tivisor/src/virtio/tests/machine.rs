@@ -9,7 +9,6 @@ use crate::control::ResetReason;
 use crate::linux;
 use crate::machine::{AddDevices, Config, End, Machine, MachineError, MachineHandle};
 use crate::topology::Topology;
-use crate::vm::RamAllocation;
 
 /// The machine waits this long for I/O, so everything that does not wait for it must be
 /// much faster.
@@ -23,21 +22,11 @@ fn machine(add_devices: AddDevices) -> (Receiver<Event>, Machine) {
     let mut kernel = linux::tests::image();
     kernel[SETUP..].as_chunks_mut().0.fill(JUMP_TO_ITSELF);
     let (sender, events) = mpsc::channel();
-    let config = Config {
-        topology: Topology::one_package(1),
-        ram: 64 << 20,
-        ram_allocation: RamAllocation::OnDemand,
-        kernel,
-        initramfs: Vec::new(),
-        command_line: Vec::new(),
-        serial: Box::new(io::sink()),
-        clock_offset: 0,
-        failure_timeout: Duration::ZERO,
-        add_devices,
-        on_event: Box::new(move |event| {
-            let _ = sender.send(event);
-        }),
-    };
+    let mut config = Config::new(Topology::one_package(1), 64 << 20, kernel, Duration::ZERO);
+    config.add_devices = add_devices;
+    config.on_event = Box::new(move |event| {
+        let _ = sender.send(event);
+    });
     let host = crate::host::Host::open().unwrap();
     (events, Machine::new(host, config).unwrap())
 }
@@ -76,7 +65,7 @@ impl Guest {
 
     /// Waits for the next VM, which has begun its I/O already. Returns its disk.
     fn wait_for_start(&self) -> Arc<DiskState> {
-        while !matches!(self.event(), Event::Started(_)) {}
+        while !matches!(self.event(), Event::Started { .. }) {}
         // Until the VM runs, which is soon after the event, a reset has no effect.
         let deadline = Instant::now() + TIMEOUT;
         while self.handle.press_power_button().is_err() {

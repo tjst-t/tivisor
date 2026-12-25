@@ -16,7 +16,6 @@ use tivisor::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations, S
 use tivisor::range_map::AddressRange;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
-use tivisor::vm::RamAllocation;
 
 #[macro_use]
 mod common;
@@ -324,32 +323,30 @@ fn linux_reads_random_numbers() {
     let for_devices = counts.clone();
     let program = elf(rng_init());
     let module = virtio_rng_module();
-    let config = Config {
-        topology: Topology::one_package(2),
-        ram: 256 << 20,
-        ram_allocation: RamAllocation::OnDemand,
-        kernel: kernel(),
-        initramfs: cpio_files(&[("init", &program), ("virtio-rng", &module)]),
-        command_line: b"console=ttyS0 panic=-1".to_vec(),
-        serial: Box::new(output.clone()),
-        clock_offset: 0,
-        failure_timeout: Duration::ZERO,
-        add_devices: Box::new(move |vm, root, _| {
-            let thread = DeviceThread::new()?;
-            for (slot, counts) in (3..).zip(&for_devices) {
-                let device = VirtioPci::rng(vm, &thread)?;
-                let counts = Arc::clone(counts);
-                root.add(slot, Arc::new(Watched { device, counts }))?;
-            }
-            Ok(())
-        }),
-        on_event: Box::new(move |event| {
-            // Whether 2 MiB pages are missing depends on the host.
-            if !matches!(event, Event::Started(_) | Event::HugePagesMissing(_)) {
-                sender.send(event).unwrap();
-            }
-        }),
-    };
+    let mut config = Config::new(
+        Topology::one_package(2),
+        256 << 20,
+        kernel(),
+        Duration::ZERO,
+    );
+    config.initramfs = cpio_files(&[("init", &program), ("virtio-rng", &module)]);
+    config.command_line = b"console=ttyS0 panic=-1".to_vec();
+    config.serial = Box::new(output.clone());
+    config.add_devices = Box::new(move |vm, root, _| {
+        let thread = DeviceThread::new()?;
+        for (slot, counts) in (3..).zip(&for_devices) {
+            let device = VirtioPci::rng(vm, &thread)?;
+            let counts = Arc::clone(counts);
+            root.add(slot, Arc::new(Watched { device, counts }))?;
+        }
+        Ok(())
+    });
+    config.on_event = Box::new(move |event| {
+        // Whether 2 MiB pages are missing depends on the host.
+        if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
+            sender.send(event).unwrap();
+        }
+    });
     let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
     let handle = machine.handle();
     let thread = std::thread::spawn(move || machine.run());
