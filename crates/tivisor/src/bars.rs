@@ -56,12 +56,13 @@ pub(crate) enum BarState {
 /// The state of every enabled BAR.
 ///
 /// The visible ranges never overlap. Together with the registers this is all that has
-/// to be saved with a VM: [`place`] then gives the same result again (S-E6).
+/// to be saved with a VM: [`place`] then gives the same result again (S-E6). A refused BAR
+/// must stay [`BarState::Failed`] for that.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Placement(BTreeMap<BarId, (Space, BarState)>);
 
 impl Placement {
-    fn state(&self, id: BarId) -> Option<BarState> {
+    pub(crate) fn state(&self, id: BarId) -> Option<BarState> {
         Some(self.0.get(&id)?.1)
     }
 
@@ -86,6 +87,23 @@ impl Placement {
     pub(crate) fn hidden(&self) -> impl Iterator<Item = BarId> {
         let bars = self.0.iter();
         bars.filter_map(|(&id, (_, state))| (*state == BarState::Hidden).then_some(id))
+    }
+
+    /// The BARs that the host refused.
+    pub(crate) fn failed(&self) -> impl Iterator<Item = BarId> {
+        let bars = self.0.iter();
+        bars.filter_map(|(&id, (_, state))| matches!(state, BarState::Failed(_)).then_some(id))
+    }
+
+    /// Adds a BAR of a saved VM.
+    pub(crate) fn insert(&mut self, id: BarId, space: Space, state: BarState) {
+        self.0.insert(id, (space, state));
+    }
+
+    /// The first BAR whose state is another one in `other`.
+    pub(crate) fn first_difference(&self, other: &Self) -> Option<BarId> {
+        let ids = self.0.keys().chain(other.0.keys()).copied();
+        ids.filter(|&id| self.state(id) != other.state(id)).min()
     }
 
     /// Records that the host refused to register a visible BAR.

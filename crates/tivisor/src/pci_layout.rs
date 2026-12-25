@@ -4,12 +4,13 @@ use std::fmt;
 use std::io;
 use std::sync::{Arc, Weak};
 
-use crate::address_map::PCI_CONFIG;
+use crate::address_map::{AddressMap, PCI_CONFIG};
 use crate::bars::{BarId, Placement, Wanted, place};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device, Space, StillInUse};
 use crate::config_space::Decoding;
 use crate::host_work::{HostWork, ReportedFailures, SlowOperations, Wake};
 use crate::pci::{Mmconfig, PciFunction, PciRoot, SLOTS};
+use crate::pci_state::{self, PciNotSaved, PciState};
 use crate::range_map::AddressRange;
 
 /// Why an update was not completed. The VM cannot continue.
@@ -41,11 +42,14 @@ pub(crate) struct PciLayout {
     /// BARs that the host refused since the last call of `take_failures`.
     failures: Vec<(BarId, io::Error)>,
     device_failures: ReportedFailures,
+    /// Where the BARs were when the VM was saved, until the first update.
+    restored: Option<Placement>,
 }
 
 impl PciLayout {
-    /// Nothing is visible until the first update.
-    pub(crate) fn new(root: Arc<PciRoot>) -> Self {
+    /// Nothing is visible until the first update. That one gives priority to the BARs that
+    /// were visible in `restored`.
+    pub(crate) fn new(root: Arc<PciRoot>, restored: Option<Placement>) -> Self {
         Self {
             root,
             placement: Placement::default(),
@@ -54,6 +58,7 @@ impl PciLayout {
             bus_master_stops: [0; SLOTS],
             failures: Vec::new(),
             device_failures: ReportedFailures::default(),
+            restored,
         }
     }
 
@@ -67,10 +72,7 @@ impl PciLayout {
         work: &mut HostWork,
     ) -> Result<(), UpdateError> {
         let root = Arc::clone(&self.root);
-        let functions: Vec<_> = root
-            .functions()
-            .map(|(slot, function)| (slot, function, function.decoding()))
-            .collect();
+        let functions = functions(&root);
         self.stop_bus_masters(&functions, work);
         self.move_bars(&functions, editor, &mut work.operations)?;
         self.start_bus_masters(&functions, work);
@@ -79,6 +81,33 @@ impl PciLayout {
             function.apply_registers(operations, &mut wait_for_io);
         }
         Ok(())
+    }
+
+    /// The state of the bus and its functions, for saving it. No vCPU may run.
+    pub(crate) fn state(&self, map: &AddressMap) -> Result<PciState, PciNotSaved> {
+        let functions = functions(&self.root);
+        // Otherwise the state could not be restored.
+        let is_complete = functions.iter().all(|(slot, _, decoding)| {
+            let index = usize::from(*slot);
+            self.bus_masters[index] == decoding.bus_master
+                && self.bus_master_stops[index] == decoding.bus_master_stops
+        });
+        if !is_complete
+            || self.mmconfig != self.root.mmconfig_enabled()
+            || self.placement != placement_now(&functions, map, &self.placement)
+        {
+            return Err(PciNotSaved::Changing);
+        }
+        pci_state::state(&self.root, &self.placement)
+    }
+
+    pub(crate) fn placement(&self) -> &Placement {
+        &self.placement
+    }
+
+    /// Reports a refused BAR with the next call of `take_failures`.
+    pub(crate) fn add_failure(&mut self, bar: BarId, error: io::Error) {
+        self.failures.push((bar, error));
     }
 
     /// Lets the functions report failures to the control thread.
@@ -161,16 +190,10 @@ impl PciLayout {
             let found = functions.find(|(slot, ..)| *slot == id.slot);
             found.expect("a function is never removed").1
         };
-        let windows = editor.map().pci_windows();
-        let memory: Vec<_> = windows
-            .memory_32
-            .into_iter()
-            .chain(windows.memory_64)
-            .collect();
-        let ports = [windows.ports];
-        let wanted = wanted(functions, &memory, &ports);
         loop {
-            let mut next = place(&wanted, &self.placement);
+            let restored = self.restored.take();
+            let previous = restored.as_ref().unwrap_or(&self.placement);
+            let mut next = placement_now(functions, editor.map(), previous);
             let mmconfig = self.root.mmconfig_enabled();
 
             let gone = self.placement.visible_only_here(&next);
@@ -233,6 +256,36 @@ impl PciLayout {
 }
 
 type Function<'a> = (u8, &'a Arc<dyn PciFunction>, Decoding);
+
+/// All functions with what their registers say now.
+fn functions(root: &PciRoot) -> Vec<Function<'_>> {
+    let functions = root.functions();
+    functions
+        .map(|(slot, function)| (slot, function, function.decoding()))
+        .collect()
+}
+
+/// Where the BARs belong after `previous`.
+fn placement_now(functions: &[Function], map: &AddressMap, previous: &Placement) -> Placement {
+    let windows = map.pci_windows();
+    let memory: Vec<_> = windows
+        .memory_32
+        .into_iter()
+        .chain(windows.memory_64)
+        .collect();
+    let ports = [windows.ports];
+    place(&wanted(functions, &memory, &ports), previous)
+}
+
+/// Where the first update will place the BARs of functions with restored registers. This is
+/// `saved` again if that is possible (S-E6).
+pub(crate) fn placement_after_restore(
+    root: &PciRoot,
+    map: &AddressMap,
+    saved: &Placement,
+) -> Placement {
+    placement_now(&functions(root), map, saved)
+}
 
 /// The enabled BARs of all functions. This is the only place that knows how a function
 /// is connected, so the windows of bridges belong here too.
@@ -297,7 +350,6 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::address_map::AddressMap;
     use crate::bus::{Bus, DeviceBus};
     use crate::config_space::{Bar, BarKind, ConfigSpace, Identity};
     use crate::host_work::{IoCompletion, StopCompletion};

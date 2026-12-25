@@ -39,6 +39,7 @@ pub mod msix;
 pub mod on_panic;
 pub mod pci;
 mod pci_layout;
+mod pci_state;
 pub mod pm_timer;
 pub mod power;
 pub mod range_map;

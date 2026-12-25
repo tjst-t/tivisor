@@ -29,7 +29,7 @@ const BUS_MASTER: u16 = 1 << 2;
 const HAS_CAPABILITIES: u8 = 1 << 4;
 
 /// Number of registers for BARs. A 64-bit BAR needs two of them.
-const BAR_COUNT: usize = 6;
+pub(crate) const BAR_COUNT: usize = 6;
 
 /// What a BAR contains and where it can be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +260,24 @@ impl ConfigSpace {
     /// others of these bytes.
     pub fn make_cleared_by_ones<const N: usize>(&mut self, offset: usize, mask: [u8; N]) {
         self.cleared_by_ones[offset..offset + N].copy_from_slice(&mask);
+    }
+
+    /// All bytes, for saving them.
+    pub(crate) fn values(&self) -> &[u8] {
+        &self.values
+    }
+
+    /// The bits of each byte that only the VMM can change. They are the same as long as the
+    /// device exists.
+    pub(crate) fn read_only(&self) -> impl Iterator<Item = u8> {
+        let rules = self.writable.iter().zip(&self.cleared_by_ones);
+        rules.map(|(writable, cleared_by_ones)| !(writable | cleared_by_ones))
+    }
+
+    /// Replaces all bytes by saved ones, without any effect on the device. The caller has
+    /// checked the size and the read-only bits.
+    pub(crate) fn set_values(&mut self, values: &[u8]) {
+        self.values.copy_from_slice(values);
     }
 
     /// Reads for the guest. Bytes outside the space are left as they are.

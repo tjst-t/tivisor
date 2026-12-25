@@ -26,6 +26,7 @@ use crate::devices::Devices;
 use crate::ending::Ending;
 pub use crate::host_work::WaitCause;
 use crate::host_work::{FailureKind, HostWork, ReportedFailures, UnfinishedIo, Wake};
+use crate::pci::{PciNotSaved, PciState};
 use crate::pci_layout::UpdateError;
 use crate::stop::REPEAT;
 use crate::vm::RamStatus;
@@ -57,6 +58,8 @@ enum Request {
     Change(ConfigChange, Reply),
     AllowDelays(bool),
     Event(Event),
+    /// Answer with the state of the PCI bus.
+    PciState(mpsc::Sender<Result<PciState, PciNotSaved>>),
     /// Answer, without anything to do. All requests before this one are then handled.
     Answer(Reply),
     /// Look again at what is waited for, and whether the VM ends.
@@ -142,6 +145,20 @@ impl ControlHandle {
         let (reply, answer) = mpsc::channel();
         let _ = self.requests.send(Request::Answer(reply));
         answer
+    }
+
+    /// The state of the PCI bus and its devices, for saving the VM. All vCPUs must be paused.
+    /// As with [`Self::request`], never call this from a device.
+    pub fn pci_state(&self) -> Result<PciState, PciNotSaved> {
+        let (reply, answer) = mpsc::channel();
+        let _ = self.requests.send(Request::PciState(reply));
+        loop {
+            match answer.recv_timeout(REPEAT) {
+                Ok(state) => return state,
+                Err(RecvTimeoutError::Timeout) if !self.ending.has_begun() => {}
+                Err(_) => return Err(PciNotSaved::Ended),
+            }
+        }
     }
 
     /// From now on, a request that would have to wait ends with [`Outcome::Terminated`]
@@ -653,6 +670,13 @@ impl Control {
         Devices::new(self.editor.pci.as_ref().map(|pci| pci.root()))
     }
 
+    /// The state of the PCI bus and its devices, before the VM runs. Later,
+    /// [`ControlHandle::pci_state`] returns it.
+    pub fn pci_state(&self) -> Result<PciState, PciNotSaved> {
+        let pci = self.editor.pci.as_ref().ok_or(PciNotSaved::NoBus)?;
+        pci.state(self.editor.map())
+    }
+
     /// Handles requests until the VM has to end.
     ///
     /// This consumes `self`, so that when it returns, waiting and later requests end
@@ -733,6 +757,10 @@ impl Control {
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,
                 Ok(Request::AllowDelays(allowed)) => self.delays_allowed = allowed,
                 Ok(Request::Event(event)) => self.send_event(event),
+                Ok(Request::PciState(reply)) => {
+                    // Nobody waits for the answer if the VM is ending.
+                    let _ = reply.send(self.pci_state());
+                }
                 Ok(Request::Answer(reply)) => {
                     // Nobody waits for the answer if the time is over.
                     let _ = reply.send(());
@@ -1058,6 +1086,17 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || sender.send(f()));
         receiver
+    }
+
+    /// The control thread can wait for a device then.
+    #[test]
+    fn nobody_waits_for_the_pci_state_after_the_end() {
+        let (_bus, handle, control) = control([]);
+        handle.begin_end(|| {});
+        // Nobody handles the request, but the control still exists.
+        let state = spawn(move || handle.pci_state());
+        assert_eq!(state.recv_timeout(TIMEOUT), Ok(Err(PciNotSaved::Ended)));
+        drop(control);
     }
 
     /// Reads one byte. Ones mean that no device is there.

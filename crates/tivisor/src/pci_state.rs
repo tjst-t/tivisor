@@ -1,0 +1,458 @@
+//! The state of PCI bus 0, for saving and restoring a VM (S-E6, S-L1, S-L2).
+//!
+//! [`ControlHandle::pci_state`](crate::control::ControlHandle::pci_state) takes the state
+//! while all vCPUs are paused. In the new VM, two steps follow each other, and the types leave
+//! no other order:
+//!
+//! 1. [`PciRoot::restore`] checks the state and sets the registers of all functions. No
+//!    function is asked to do anything, and the guest could not reach any of them.
+//! 2. [`RestoredPci::attach`] updates the layout once, without a vCPU that asks for it. Only
+//!    here do the BARs respond, and the functions learn that they are bus masters.
+//!
+//! A state that comes from a file is not trusted.
+
+use std::fmt;
+use std::io;
+use std::sync::{Mutex, PoisonError};
+
+use crate::address_map::AddressMap;
+use crate::bars::{BarId, BarState, Placement};
+use crate::bus::{BusEditor, BusError};
+use crate::config_space::{BAR_COUNT, ConfigSpace};
+use crate::pci::PciRoot;
+use crate::pci_layout::placement_after_restore;
+use crate::range_map::AddressRange;
+
+/// A function whose whole state can be saved.
+pub trait Saveable {
+    /// The registers in the configuration space. Whoever restores them does not tell the
+    /// function about it.
+    fn config_space(&self) -> &Mutex<ConfigSpace>;
+}
+
+impl Saveable for Mutex<ConfigSpace> {
+    fn config_space(&self) -> &Mutex<ConfigSpace> {
+        self
+    }
+}
+
+/// The state of the bus and of all functions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciState {
+    /// The address that was written to port 0xCF8.
+    pub config_address: u32,
+    /// What port 0xCF9 reads as.
+    pub reset_control: u8,
+    /// The functions in the order of their slots, beginning with the host bridge.
+    pub functions: Vec<PciFunctionState>,
+}
+
+/// The state of a function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciFunctionState {
+    /// The device number on bus 0.
+    pub slot: u8,
+    /// All bytes of the configuration space. Those that the guest cannot write identify the
+    /// device.
+    pub registers: Vec<u8>,
+    /// Each BAR at the index of its first register.
+    pub bars: [Option<PciBarState>; BAR_COUNT],
+}
+
+/// The state of a BAR. Its address is in the registers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciBarState {
+    /// Its size. The registers do not always show it.
+    pub size: u64,
+    /// Whether it responds.
+    pub placement: BarPlacement,
+}
+
+/// What became of a BAR (S-E4, S-E5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarPlacement {
+    /// The guest has not enabled it.
+    Disabled,
+    /// It responds.
+    Visible,
+    /// Its address is not possible, or another BAR was there first.
+    Hidden,
+    /// The host refused to register it at this address. It is not tried again there.
+    Failed,
+}
+
+/// Why the state of the bus could not be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PciNotSaved {
+    /// The VM has ended.
+    Ended,
+    /// The VM has no PCI bus.
+    NoBus,
+    /// The device in this slot cannot be saved.
+    NotSaveable {
+        /// The slot.
+        slot: u8,
+    },
+    /// The layout does not agree with the registers yet, so a vCPU still runs or waits for a
+    /// change.
+    Changing,
+}
+
+impl fmt::Display for PciNotSaved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ended => write!(f, "the VM has ended"),
+            Self::NoBus => write!(f, "the VM has no PCI bus"),
+            Self::NotSaveable { slot } => {
+                write!(f, "the device in PCI slot {slot} cannot be saved")
+            }
+            Self::Changing => write!(f, "the guest is still changing the PCI devices"),
+        }
+    }
+}
+
+impl std::error::Error for PciNotSaved {}
+
+/// Why a state cannot be restored. The new VM cannot be used then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PciNotRestored {
+    /// Port 0xCF9 cannot have this value.
+    ResetControl(u8),
+    /// The slots are not in ascending order.
+    Order,
+    /// The state has a device in this slot, but the VM has none.
+    MissingDevice {
+        /// The slot.
+        slot: u8,
+    },
+    /// The VM has a device in this slot, but the state has none.
+    ExtraDevice {
+        /// The slot.
+        slot: u8,
+    },
+    /// The device in this slot cannot be restored.
+    NotSaveable {
+        /// The slot.
+        slot: u8,
+    },
+    /// The device in this slot is another one.
+    OtherDevice {
+        /// The slot.
+        slot: u8,
+        /// What differs.
+        item: DeviceItem,
+        /// The value in the state.
+        saved: u64,
+        /// The value of the device.
+        device: u64,
+    },
+    /// The registers and the other BARs lead to another [`BarPlacement`].
+    Placement(BarId),
+    /// The host refused to register a BAR that responded before.
+    BarRefused {
+        /// The BAR.
+        bar: BarId,
+        /// What the host said.
+        error: String,
+    },
+    /// The bus of the VM has no place for PCI.
+    Bus(BusError),
+}
+
+/// What can differ between a saved device and that of the new VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceItem {
+    /// The vendor ID.
+    Vendor,
+    /// The device ID.
+    Device,
+    /// The size of the BAR with this index. It is 0 if the BAR does not exist.
+    BarSize(u8),
+    /// The size of the configuration space.
+    ConfigSpaceSize,
+    /// The bits of the byte at this offset of the configuration space that are read-only.
+    ReadOnly(u16),
+}
+
+impl fmt::Display for DeviceItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Vendor => write!(f, "the vendor ID"),
+            Self::Device => write!(f, "the device ID"),
+            Self::BarSize(bar) => write!(f, "the size of BAR {bar}"),
+            Self::ConfigSpaceSize => write!(f, "the size of the configuration space"),
+            Self::ReadOnly(offset) => {
+                write!(
+                    f,
+                    "the read-only bits at {offset:#x} of the configuration space"
+                )
+            }
+        }
+    }
+}
+
+impl fmt::Display for PciNotRestored {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ResetControl(value) => {
+                write!(f, "the saved reset control register cannot be {value:#x}")
+            }
+            Self::Order => write!(
+                f,
+                "the saved PCI devices are not in the order of their slots"
+            ),
+            Self::MissingDevice { slot } => {
+                write!(
+                    f,
+                    "the VM has no device in PCI slot {slot}, but the saved one had"
+                )
+            }
+            Self::ExtraDevice { slot } => {
+                write!(f, "the saved VM had no device in PCI slot {slot}")
+            }
+            Self::NotSaveable { slot } => {
+                write!(f, "the device in PCI slot {slot} cannot be restored")
+            }
+            Self::OtherDevice {
+                slot,
+                item,
+                saved,
+                device,
+            } => write!(
+                f,
+                "the device in PCI slot {slot} is not the saved one: {item} was {saved:#x} and \
+                 is {device:#x}"
+            ),
+            Self::Placement(bar) => {
+                write!(f, "{bar} cannot be as it was saved")
+            }
+            Self::BarRefused { bar, error } => {
+                write!(f, "the host refused to register {bar}: {error}")
+            }
+            Self::Bus(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for PciNotRestored {}
+
+impl From<BusError> for PciNotRestored {
+    fn from(e: BusError) -> Self {
+        Self::Bus(e)
+    }
+}
+
+impl PciFunctionState {
+    /// The state of a function without the placement of its BARs, which is `Disabled` here.
+    fn of(slot: u8, space: &ConfigSpace) -> Self {
+        let bar = |bar: Option<(crate::config_space::Bar, _)>| {
+            bar.map(|(bar, _)| PciBarState {
+                size: bar.size,
+                placement: BarPlacement::Disabled,
+            })
+        };
+        Self {
+            slot,
+            registers: space.values().to_vec(),
+            bars: space.decoding().bars.map(bar),
+        }
+    }
+
+    /// Fails with the first item in which the device in `space` is another one.
+    fn check_device(&self, space: &ConfigSpace) -> Result<(), PciNotRestored> {
+        let Self {
+            slot,
+            registers,
+            bars,
+        } = self;
+        let check = |item, saved: u64, device: u64| {
+            if saved == device {
+                return Ok(());
+            }
+            Err(PciNotRestored::OtherDevice {
+                slot: *slot,
+                item,
+                saved,
+                device,
+            })
+        };
+        let new = Self::of(*slot, space);
+        check(
+            DeviceItem::ConfigSpaceSize,
+            registers.len() as u64,
+            new.registers.len() as u64,
+        )?;
+        let id = |registers: &[u8], at: usize| {
+            u16::from_le_bytes([registers[at], registers[at + 1]]).into()
+        };
+        for (item, at) in [(DeviceItem::Vendor, 0), (DeviceItem::Device, 2)] {
+            check(item, id(registers, at), id(&new.registers, at))?;
+        }
+        let size = |bar: &Option<PciBarState>| bar.map_or(0, |bar| bar.size);
+        for (index, (saved, device)) in (0..).zip(bars.iter().zip(&new.bars)) {
+            let item = DeviceItem::BarSize(index);
+            check(item, size(saved), size(device))?;
+            if saved.is_some() != device.is_some() {
+                return Err(PciNotRestored::Placement(BarId {
+                    slot: *slot,
+                    bar: index,
+                }));
+            }
+        }
+        let bytes = space.read_only().zip(registers).zip(&new.registers);
+        for (offset, ((mask, saved), device)) in (0..).zip(bytes) {
+            let item = DeviceItem::ReadOnly(offset);
+            check(item, (saved & mask).into(), (device & mask).into())?;
+        }
+        Ok(())
+    }
+}
+
+/// The functions with their slots, or the slot of the first that cannot be saved.
+fn saveable(root: &PciRoot) -> Result<Vec<(u8, &dyn Saveable)>, u8> {
+    root.functions()
+        .map(|(slot, function)| Ok((slot, function.saveable().ok_or(slot)?)))
+        .collect()
+}
+
+fn lock(function: &dyn Saveable) -> std::sync::MutexGuard<'_, ConfigSpace> {
+    let space = function.config_space();
+    space.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes the state. `placement` agrees with the registers.
+pub(crate) fn state(root: &PciRoot, placement: &Placement) -> Result<PciState, PciNotSaved> {
+    let functions = saveable(root).map_err(|slot| PciNotSaved::NotSaveable { slot })?;
+    let functions = functions.into_iter().map(|(slot, function)| {
+        let mut state = PciFunctionState::of(slot, &lock(function));
+        for (index, bar) in (0..).zip(&mut state.bars) {
+            if let Some(bar) = bar {
+                bar.placement = match placement.state(BarId { slot, bar: index }) {
+                    None => BarPlacement::Disabled,
+                    Some(BarState::Visible(_)) => BarPlacement::Visible,
+                    Some(BarState::Hidden) => BarPlacement::Hidden,
+                    Some(BarState::Failed(_)) => BarPlacement::Failed,
+                };
+            }
+        }
+        state
+    });
+    let functions = functions.collect();
+    let (config_address, reset_control) = root.port_registers();
+    Ok(PciState {
+        config_address,
+        reset_control,
+        functions,
+    })
+}
+
+/// The functions of a new VM, whose registers have the saved values. Nothing else has
+/// happened: no function knows about it, and the guest reaches none of them.
+#[must_use = "the guest reaches the devices only after `attach`"]
+pub struct RestoredPci {
+    root: PciRoot,
+    placement: Placement,
+}
+
+impl fmt::Debug for RestoredPci {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestoredPci")
+            .field("placement", &self.placement)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PciRoot {
+    /// Continues with a saved state instead of [`Self::configure`]. All devices must have been
+    /// added, in the same slots as before. `map` must be the saved layout of the VM.
+    ///
+    /// This checks the whole state. After an error, some registers may be changed, so the
+    /// devices cannot be used for another VM.
+    pub fn restore(
+        self,
+        map: &AddressMap,
+        state: &PciState,
+    ) -> Result<RestoredPci, PciNotRestored> {
+        // Names all fields, so that none can be forgotten.
+        let PciState {
+            config_address,
+            reset_control,
+            functions: saved,
+        } = state;
+        if !self.set_port_registers(*config_address, *reset_control) {
+            return Err(PciNotRestored::ResetControl(*reset_control));
+        }
+        if !saved.is_sorted_by(|a, b| a.slot < b.slot) {
+            return Err(PciNotRestored::Order);
+        }
+        let functions = saveable(&self).map_err(|slot| PciNotRestored::NotSaveable { slot })?;
+        let has_saved = |slot| saved.iter().any(|f| f.slot == slot);
+        if let Some(&(slot, _)) = functions.iter().find(|&&(slot, _)| !has_saved(slot)) {
+            return Err(PciNotRestored::ExtraDevice { slot });
+        }
+        let mut placement = Placement::default();
+        for state in saved {
+            let slot = state.slot;
+            let function = functions.iter().find(|(s, _)| *s == slot);
+            let &(_, function) = function.ok_or(PciNotRestored::MissingDevice { slot })?;
+            let mut space = lock(function);
+            state.check_device(&space)?;
+            space.set_values(&state.registers);
+            for (index, (bar, saved)) in (0..).zip(space.decoding().bars.iter().zip(&state.bars)) {
+                let (Some((bar, address)), Some(saved)) = (bar, saved) else {
+                    continue;
+                };
+                let id = BarId { slot, bar: index };
+                // A refused BAR stays `Failed`. As a hidden one, it would appear now.
+                let state = match (saved.placement, *address) {
+                    (BarPlacement::Disabled, None) => continue,
+                    (BarPlacement::Visible, Some(address)) => AddressRange::new(address, bar.size)
+                        .map(BarState::Visible)
+                        .map_err(|_| PciNotRestored::Placement(id))?,
+                    (BarPlacement::Hidden, Some(_)) => BarState::Hidden,
+                    (BarPlacement::Failed, Some(address)) => BarState::Failed(address),
+                    _ => return Err(PciNotRestored::Placement(id)),
+                };
+                placement.insert(id, bar.space(), state);
+            }
+        }
+        let same = placement_after_restore(&self, map, &placement);
+        if let Some(bar) = placement.first_difference(&same) {
+            return Err(PciNotRestored::Placement(bar));
+        }
+        Ok(RestoredPci {
+            root: self,
+            placement,
+        })
+    }
+}
+
+impl RestoredPci {
+    /// Makes the bus available to the guest as it was: BARs, MMCONFIG and everything that the
+    /// host registers for them. Then the functions learn that they may access RAM, if they may.
+    /// Therefore everything that they need for that must be restored before.
+    ///
+    /// The BARs that the host had refused are reported again, because this process does not
+    /// know them.
+    pub fn attach(self, editor: &mut BusEditor) -> Result<(), PciNotRestored> {
+        let Self { root, placement } = self;
+        let layout = root.attach_at(editor, Some(&placement))?;
+        if let Some(bar) = placement.first_difference(layout.placement()) {
+            let mut failures = layout.take_failures().into_iter();
+            return Err(match failures.next() {
+                Some((bar, error)) => PciNotRestored::BarRefused {
+                    bar,
+                    error: error.to_string(),
+                },
+                None => PciNotRestored::Placement(bar),
+            });
+        }
+        for bar in placement.failed() {
+            let error = io::Error::other("the host refused it before the VM was saved");
+            layout.add_failure(bar, error);
+        }
+        Ok(())
+    }
+}

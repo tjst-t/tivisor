@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use crate::address_map::{AddressMap, PCI_CONFIG};
-use crate::bars::{self, BarId, BarsDoNotFit};
+use crate::bars::{self, BarId, BarsDoNotFit, Placement};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::config_space::{ConfigSpace, Decoding, Identity, clears_bus_master};
 use crate::host_work::HostWork;
@@ -19,6 +19,10 @@ use crate::pci_layout::PciLayout;
 use crate::range_map::AddressRange;
 
 pub use crate::host_work::{FailureReporter, IoCompletion, SlowOperations, StopCompletion};
+pub use crate::pci_state::{
+    BarPlacement, DeviceItem, PciBarState, PciFunctionState, PciNotRestored, PciNotSaved, PciState,
+    RestoredPci, Saveable,
+};
 
 /// The address register, followed by the data register. The reset control register is
 /// at the second port.
@@ -175,6 +179,12 @@ pub trait PciFunction: Send + Sync {
     /// When the oldest I/O began that is still in flight. This tells the operator which device
     /// does not stop.
     fn oldest_io(&self) -> Option<Instant>;
+
+    /// The function itself, if its state can be saved. Without this, a VM with the device can
+    /// be neither saved nor restored.
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        None
+    }
 }
 
 /// A function that does nothing but follow the rules of its registers.
@@ -204,6 +214,10 @@ impl PciFunction for Mutex<ConfigSpace> {
     fn oldest_io(&self) -> Option<Instant> {
         None
     }
+
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        Some(self)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -232,6 +246,7 @@ pub struct PciRoot {
     finished_stops: [AtomicU64; SLOTS],
     /// Whether somebody has stopped the devices. They would continue too early if several could.
     stopped: AtomicBool,
+    port_registers: Mutex<PortRegisters>,
 }
 
 impl Default for PciRoot {
@@ -252,6 +267,7 @@ impl PciRoot {
             slots,
             finished_stops: [const { AtomicU64::new(0) }; SLOTS],
             stopped: AtomicBool::new(false),
+            port_registers: Mutex::default(),
         }
     }
 
@@ -298,20 +314,44 @@ impl PciRoot {
     /// Makes the configuration space available to the guest, through the ports and
     /// through MMCONFIG. Every VM needs this once, because the ACPI tables describe it.
     pub fn attach(self, editor: &mut BusEditor) -> Result<(), BusError> {
+        self.attach_at(editor, None).map(|_| ())
+    }
+
+    /// As `attach`, but the BARs that were visible in `restored` have priority. All of them can
+    /// be visible again unless the host refuses one.
+    pub(crate) fn attach_at<'a>(
+        self,
+        editor: &'a mut BusEditor,
+        restored: Option<&Placement>,
+    ) -> Result<&'a mut PciLayout, BusError> {
         if !editor.map().has_pci_config() {
             return Err(BusError::NotForDevices(PCI_CONFIG));
         }
         let root = Arc::new(self);
-        let ports = ConfigPorts {
-            root: Arc::clone(&root),
-            registers: Mutex::default(),
-        };
+        let ports = ConfigPorts(Arc::clone(&root));
         editor.add_ports(CONFIG_PORTS, CONFIG_PORTS_LEN.into(), Arc::new(ports))?;
-        let mut layout = PciLayout::new(root);
+        let mut layout = PciLayout::new(root, restored.cloned());
         let result = layout.update(editor, &mut HostWork::without_control());
         result.expect("nothing was attached that could fail to detach");
-        editor.pci = Some(layout);
-        Ok(())
+        Ok(editor.pci.insert(layout))
+    }
+
+    /// What the ports 0xCF8 and 0xCF9 read as.
+    pub(crate) fn port_registers(&self) -> (u32, u8) {
+        let registers = lock(&self.port_registers);
+        (registers.address, registers.reset_control)
+    }
+
+    /// Restores what [`Self::port_registers`] returned. Returns false if that is not possible.
+    pub(crate) fn set_port_registers(&self, address: u32, reset_control: u8) -> bool {
+        let possible = reset_control & !RESET_CONTROL_KEPT == 0;
+        if possible {
+            *lock(&self.port_registers) = PortRegisters {
+                address,
+                reset_control,
+            };
+        }
+        possible
     }
 
     /// All functions with their slots.
@@ -453,6 +493,10 @@ impl PciFunction for HostBridge {
     fn oldest_io(&self) -> Option<Instant> {
         None
     }
+
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        Some(&self.0)
+    }
 }
 
 pub(crate) struct Mmconfig(pub(crate) Arc<PciRoot>);
@@ -492,26 +536,30 @@ impl PortRegisters {
 }
 
 /// The ports 0xCF8 to 0xCFF.
-struct ConfigPorts {
-    root: Arc<PciRoot>,
-    registers: Mutex<PortRegisters>,
-}
+struct ConfigPorts(Arc<PciRoot>);
 
 // What an access means depends on its offset and its width.
 const ADDRESS: (u64, usize) = (0, 4);
 const RESET_CONTROL: (u64, usize) = (1, 1);
 const DATA: u64 = 4;
 
+// Bits of the reset control register. The others are reserved.
+const SYSTEM_RESET: u8 = 1 << 1;
+const RESET: u8 = 1 << 2;
+const FULL_RESET: u8 = 1 << 3;
+/// The bits that can be read back.
+const RESET_CONTROL_KEPT: u8 = SYSTEM_RESET | FULL_RESET;
+
 impl Device for ConfigPorts {
     fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
-        let registers = lock(&self.registers);
+        let registers = lock(&self.0.port_registers);
         match (offset, data.len()) {
             ADDRESS => data.copy_from_slice(&registers.address.to_le_bytes()),
             RESET_CONTROL => data[0] = registers.reset_control,
             (DATA.., _) => {
                 let offset = registers.data_offset(offset - DATA)?;
                 drop(registers);
-                self.root.read(offset, data);
+                self.0.read(offset, data);
             }
             _ => {}
         }
@@ -519,23 +567,18 @@ impl Device for ConfigPorts {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
-        // Bits of the reset control register. The others are reserved.
-        const SYSTEM_RESET: u8 = 1 << 1;
-        const RESET: u8 = 1 << 2;
-        const FULL_RESET: u8 = 1 << 3;
-
-        let mut registers = lock(&self.registers);
+        let mut registers = lock(&self.0.port_registers);
         match (offset, data.len()) {
             ADDRESS => registers.address = u32::from_le_bytes(data.try_into().ok()?),
             RESET_CONTROL => {
-                registers.reset_control = data[0] & (SYSTEM_RESET | FULL_RESET);
+                registers.reset_control = data[0] & RESET_CONTROL_KEPT;
                 // Only this bit causes a reset (S-A4).
                 return (data[0] & RESET != 0).then_some(ConfigChange::Reset);
             }
             (DATA.., _) => {
                 let offset = registers.data_offset(offset - DATA)?;
                 drop(registers);
-                return self.root.write(offset, data);
+                return self.0.write(offset, data);
             }
             _ => {}
         }
