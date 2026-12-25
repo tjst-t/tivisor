@@ -2,10 +2,10 @@
 //! (S-T1, S-T2, S-L1, S-L2).
 //!
 //! These tests use KVM directly and none of the code of tivisor. The short ones check what the
-//! design relies on. The long ones only measure:
+//! design relies on. The long ones only measure, and only if they are asked to:
 //!
 //! ```text
-//! cargo test --release --test clock_probe -- --ignored --nocapture --test-threads=1
+//! TIVISOR_MEASURE=1 cargo test --release --test clock_probe -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! `CLOCK_PROBE_LOAD=<threads>` adds busy threads to a measurement.
@@ -27,6 +27,8 @@ use kvm_ioctls::{Cap, Kvm, VcpuExit, VcpuFd, VmFd};
 
 #[macro_use]
 mod common;
+#[path = "common/measure.rs"]
+mod measure;
 
 const RAM_SIZE: usize = 0x1_0000;
 const CODE: u64 = 0x1000;
@@ -1005,6 +1007,9 @@ fn a_small_difference_in_frequency_is_not_applied() {
 #[test]
 #[ignore = "only measures"]
 fn measure_restores() {
+    if !measure::wanted() {
+        return;
+    }
     let _load = Load::from_environment();
     let slower = host_khz() / 10 * 9;
     for (name, count, frequency, pause) in [
@@ -1039,6 +1044,9 @@ fn measure_restores() {
 #[test]
 #[ignore = "only measures"]
 fn measure_the_drift_of_a_running_vm() {
+    if !measure::wanted() {
+        return;
+    }
     let _load = Load::from_environment();
     let host = host_khz();
     for (name, frequency) in [
@@ -1074,6 +1082,9 @@ fn measure_the_drift_of_a_running_vm() {
 #[test]
 #[ignore = "only measures"]
 fn measure_brackets() {
+    if !measure::wanted() {
+        return;
+    }
     const COUNT: usize = 10_000;
     let _load = Load::from_environment();
     let khz = host_khz();
@@ -1121,6 +1132,9 @@ fn measure_brackets() {
 #[test]
 #[ignore = "only measures"]
 fn measure_restores_without_a_pair() {
+    if !measure::wanted() {
+        return;
+    }
     let _load = Load::from_environment();
     let khz = host_khz();
     for trouble in Trouble::ALL {
@@ -1146,6 +1160,9 @@ fn measure_restores_without_a_pair() {
 #[test]
 #[ignore = "only measures"]
 fn measure_timers() {
+    if !measure::wanted() {
+        return;
+    }
     const REMAINING: u32 = 20_000_000;
     let _load = Load::from_environment();
     let khz = host_khz();
@@ -1175,6 +1192,9 @@ fn measure_timers() {
 #[test]
 #[ignore = "only measures"]
 fn measure_frequencies() {
+    if !measure::wanted() {
+        return;
+    }
     let _load = Load::from_environment();
     let kvm = Kvm::new().unwrap();
     let vm_control = kvm.check_extension_raw(KVM_CAP_VM_TSC_CONTROL.into());
@@ -1365,6 +1385,9 @@ fn end_while_stopped(stopped: Stopped, period: u32, host_khz: u32) {
 #[test]
 #[ignore = "only measures"]
 fn measure_timers_that_end_while_stopped() {
+    if !measure::wanted() {
+        return;
+    }
     let host = host_khz();
     for apicv in [true, false] {
         for halted in [false, true] {

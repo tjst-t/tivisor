@@ -1757,6 +1757,9 @@ mod tests {
             handle.request(ConfigChange::PowerOff);
             return false;
         }
+        // The first time must not count for the second one, which would then be reported too
+        // early by at least this.
+        thread::sleep(Duration::from_millis(200));
         // The event comes once, although other changes happen in between. They do not postpone
         // it, which `a_guest_cannot_cause_many_events` checks.
         let hidden_at = Instant::now();

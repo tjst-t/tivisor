@@ -1,10 +1,9 @@
 //! Resets do not use more and more resources of the host (S-L3).
 //!
-//! These tests look at the whole process, so this file must not have two tests that run
-//! at the same time.
+//! These tests look at the whole process, so each of them begins with [`alone`].
 
 use std::fmt;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use tivisor::control::Event;
@@ -21,6 +20,8 @@ mod common;
 mod boot;
 #[path = "common/linux_events.rs"]
 mod linux_events;
+#[path = "common/measure.rs"]
+mod measure;
 #[path = "common/remote.rs"]
 mod remote;
 #[path = "common/stuck.rs"]
@@ -110,6 +111,13 @@ impl fmt::Display for Usage {
     }
 }
 
+/// Waits until no other test of this file runs. Its threads, files and RAM would count too.
+fn alone() -> MutexGuard<'static, ()> {
+    static RUNNING: Mutex<()> = Mutex::new(());
+    // A test that failed says so itself.
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn load() -> String {
     std::fs::read_to_string("/proc/loadavg").unwrap()
 }
@@ -118,6 +126,7 @@ fn load() -> String {
 /// thread, which refers to the RAM and the VM.
 #[test]
 fn resets_do_not_use_more_and_more_resources() {
+    let _alone = alone();
     const RESETS: usize = 200;
     let extra = Box::new(|vm: &Vm, root: &mut PciRoot, _: &mut _| {
         root.add(1, VirtioPci::rng(vm, &DeviceThread::new()?)?)?;
@@ -151,6 +160,7 @@ fn resets_do_not_use_more_and_more_resources() {
 #[test]
 #[ignore = "takes several minutes"]
 fn linux_restarts_for_a_long_time() {
+    let _alone = alone();
     let resets = std::env::var("TIVISOR_RESETS").map_or(300, |n| n.parse().unwrap());
     let (sender, events) = mpsc::channel();
     let output = Output::default();
@@ -211,10 +221,15 @@ fn linux_restarts_for_a_long_time() {
 }
 
 /// Measures the time from the request in the guest to the first instruction after it. Run
-/// it with `cargo test --release --test reset_resources -- --ignored --nocapture measure`.
+/// it with
+/// `TIVISOR_MEASURE=1 cargo test --release --test reset_resources -- --ignored --nocapture measure`.
 #[test]
-#[ignore = "measures and checks nothing"]
+#[ignore = "only measures"]
 fn measure_the_time_of_a_reset() {
+    if !measure::wanted() {
+        return;
+    }
+    let _alone = alone();
     println!("load: {}", load());
     let size = kernel().len();
     use RamAllocation::{OnDemand, Prepared};

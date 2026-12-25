@@ -26,6 +26,8 @@ use tivisor::vm::{Vm, VmBuilder};
 
 #[macro_use]
 mod common;
+#[path = "common/measure.rs"]
+mod measure;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to watch for something that must not happen.
@@ -1847,10 +1849,13 @@ fn invalid_msix_messages_do_no_harm() {
 }
 
 /// How long the device is locked while the guest removes the function mask and all
-/// vectors are pending (D-32).
+/// vectors are pending (D-32). It only runs if `TIVISOR_MEASURE` is set.
 #[test]
 #[ignore = "only measures"]
 fn time_to_send_all_vectors() {
+    if !measure::wanted() {
+        return;
+    }
     const VCPUS: u32 = 64;
     const ROUNDS: usize = 1000;
     const VECTORS: u16 = tivisor::msix::MAX_VECTORS;

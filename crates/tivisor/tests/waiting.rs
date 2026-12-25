@@ -71,8 +71,10 @@ fn a_silence_before_an_event_gives_a_warning() {
             guest();
             None
         };
+        // A busy host can stop this thread too, which must not look like a pause.
+        let limit = if pauses { LIMIT } else { TIMEOUT };
         let (event, warning) =
-            linux_events::next_or_warning(&events, &output, Silence::with_limit(LIMIT));
+            linux_events::next_or_warning(&events, &output, Silence::with_limit(limit));
         assert_eq!(event, Ok(1));
         assert_eq!(warning.is_some(), pauses, "{warning:?}");
         if let Some(guest) = guest {

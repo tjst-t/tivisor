@@ -1,0 +1,59 @@
+#!/bin/sh
+# Runs the long tests, which `cargo test` skips. Takes about 40 minutes, but
+# hours on a very busy host.
+#
+# Without arguments, all of them. Otherwise only these steps, for example
+# `scripts/long-tests.sh lib clock`: "lib" (the tests in src/) and the names of the files in
+# crates/tivisor/tests/.
+#
+# The end shows the exit code and the time of each step. The exit code is 1 if any step failed.
+# They need what `cargo test` needs, and also 16 GiB of available memory and 4 GiB in $TMPDIR
+# or /tmp. The tests that only measure are not included, see tests/common/measure.rs.
+set -u
+
+cd "$(dirname "$0")/.." || exit 1
+tests=crates/tivisor/tests
+
+if [ $# -eq 0 ]; then
+    set -- lib
+    for file in "$tests"/*.rs; do
+        set -- "$@" "$(basename "$file" .rs)"
+    done
+else
+    for step in "$@"; do
+        case $step in
+        lib) ;;
+        *)
+            [ -f "$tests/$step.rs" ] || {
+                echo "error: there is no step $step" >&2
+                exit 2
+            }
+            ;;
+        esac
+    done
+fi
+
+# Optimized, but with the checks of a debug build, also for overflows.
+run() {
+    cargo test --release --config profile.release.debug-assertions=true -p tivisor "$@" -- \
+        --ignored --nocapture --test-threads=1
+}
+
+results=
+failed=0
+for step in "$@"; do
+    echo "=== $step, load average $(cut -d ' ' -f 1-3 /proc/loadavg)"
+    start=$(date +%s)
+    case $step in
+    lib) run --lib --bins ;;
+    *) run --test "$step" ;;
+    esac
+    code=$?
+    [ $code -eq 0 ] || failed=1
+    results="$results$(printf '%-16s exit code %3d, %5d s' "$step" $code $(($(date +%s) - start)))
+"
+done
+
+echo "=== results, load average $(cut -d ' ' -f 1-3 /proc/loadavg)"
+printf '%s' "$results"
+exit $failed

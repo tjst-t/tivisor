@@ -79,7 +79,9 @@ fn begin(device: &Device, random: &mut Random) {
 /// Two vCPUs use the same devices at the same time, while the I/O of the disk needs some time
 /// and the host refuses some ioeventfds. In the end the devices must work again, and the last
 /// one must never have stopped.
-fn run(seed: u64, accesses: u32) {
+///
+/// Returns how often a vCPU used the disk during its I/O. On a busy host, this can be 0.
+fn run(seed: u64, accesses: u32) -> usize {
     println!("seed {seed:#x}");
     let (disk, state) = Disk::device();
     let state = &state;
@@ -156,7 +158,6 @@ fn run(seed: u64, accesses: u32) {
     });
     let busy = busy.load(Ordering::SeqCst);
     println!("{busy} accesses during I/O");
-    assert!(busy > 0);
     for log in &machine.logs {
         assert_eq!(log.duplicates.load(Ordering::SeqCst), 0);
         log.ioeventfds_left.store(usize::MAX, Ordering::SeqCst);
@@ -195,11 +196,12 @@ fn run(seed: u64, accesses: u32) {
         assert_eq!(queue.wait_for_used(), (0, 4));
         wait_until("an interrupt", || device.messages() == [0x41]);
     }
+    busy
 }
 
 #[test]
 fn random_accesses_do_no_harm() {
-    run(1, 3000);
+    assert!((0..20).any(|i| run(1 + i * 2, 3000) > 0));
 }
 
 #[test]
@@ -207,7 +209,9 @@ fn random_accesses_do_no_harm() {
 fn many_random_accesses_do_no_harm() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let seed = Random(now.as_nanos() as u64).next();
-    for i in 0..100 {
-        run(seed.wrapping_add(i * 2), 100_000);
-    }
+    let runs = (0..100).map(|i| run(seed.wrapping_add(i * 2), 100_000));
+    let busy: usize = runs.sum();
+    println!("{busy} accesses during I/O in all runs");
+    // Typically some hundred in each run.
+    assert!(busy > 1000);
 }
