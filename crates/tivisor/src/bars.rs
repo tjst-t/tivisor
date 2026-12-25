@@ -1,8 +1,8 @@
 //! Where the BARs of all PCI functions are (S-E4, S-F4, D-27).
 //!
-//! Nothing here changes the VM. [`place`] decides from the registers of all functions
-//! which BARs respond, and [`assign`] chooses first addresses for guests without
-//! firmware. [`crate::pci_layout`] applies the result.
+//! Nothing here changes the VM. `place` decides from the registers of all functions
+//! which BARs respond, and `assign` chooses first addresses for guests without
+//! firmware. `pci_layout` applies the result.
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -1,7 +1,7 @@
 //! Virtio devices on PCI (S-Q1 to S-Q5, D-30, D-35).
 //!
 //! [`VirtioPci`] contains everything that all devices have in common. What a device does
-//! with its requests is a [`Backend`], which knows nothing about PCI, registers or
+//! with its requests is a `Backend`, which knows nothing about PCI, registers or
 //! interrupts.
 //!
 //! # Threads
@@ -22,23 +22,23 @@
 //!
 //! # Adding a device
 //!
-//! Implement [`Backend`], and add a constructor like [`VirtioPci::rng`]. The function that
-//! builds the backend gets a [`Signal`] and an [`IoTracker`]. Each time the signal is sent,
-//! the device thread calls [`Backend::process`] once. [`IoTracker`] sends it when I/O ends,
-//! and a [`DataBudget`] sends it when there is room again.
+//! Implement `Backend`, and add a constructor like [`VirtioPci::rng`]. The function that
+//! builds the backend gets a `Signal` and an `IoTracker`. Each time the signal is sent,
+//! the device thread calls `Backend::process` once. `IoTracker` sends it when I/O ends,
+//! and a `DataBudget` sends it when there is room again.
 //!
 //! # Requests with slow I/O
 //!
-//! 1. [`Backend::process`] takes a request, calls [`IoTracker::begin`], and passes the
-//!    [`in_flight::IoInFlight`] to a thread for I/O.
+//! 1. `Backend::process` takes a request, calls `IoTracker::begin`, and passes the
+//!    `IoInFlight` to a thread for I/O.
 //! 2. That thread writes the result to the buffers and calls
-//!    [`in_flight::IoInFlight::finish`].
+//!    `IoInFlight::finish`.
 //! 3. The device thread returns the request to the guest. If the guest does not allow access
 //!    to RAM, that happens later. It can also happen after the VM was restored, from nothing
 //!    but the number of the request and its length.
 //!
 //! If the request has to be tried again later, the thread for I/O calls
-//! [`in_flight::IoInFlight::put_back`] instead, and the device thread returns the request to
+//! `IoInFlight::put_back` instead, and the device thread returns the request to
 //! its queue.
 
 mod blk;

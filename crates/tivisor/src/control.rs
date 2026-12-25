@@ -10,7 +10,7 @@
 //!
 //! It does wait for accesses to devices that are in progress: before a range can be used
 //! for something else, and for the locks of the devices. Devices must therefore return
-//! soon. The first of these waits ends when the vCPUs did not end in time ([`crate::ending`]).
+//! soon. The first of these waits ends when the vCPUs did not end in time (`ending`).
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -1,7 +1,7 @@
 //! A VM that can be reset (S-L3, S-V6, D-8).
 //!
 //! A reset destroys the VM and builds another one with the code that built the first, so
-//! no state can be left behind by mistake. What has to survive is in [`Kept`]. The end of
+//! no state can be left behind by mistake. What has to survive is in `Kept`. The end of
 //! a VM returns it only after the whole VM is gone and its I/O is finished, and the next
 //! one cannot be built without it. The RAM of each VM is new, so it is zero.
 
