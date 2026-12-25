@@ -124,6 +124,8 @@ impl Allowed {
         // The messages of the standard library about panics.
         let stderr = Argument::Is(0, libc::STDERR_FILENO as u32);
         allowed.add(libc::SYS_write, [stderr]);
+        // Those of the C library, for example if it finds a broken heap.
+        allowed.add(libc::SYS_writev, [stderr]);
         // The allocator names its memory if the user asks for that
         // (`glibc.mem.decorate_maps`).
         let name = [
@@ -133,7 +135,10 @@ impl Allowed {
         allowed.add(libc::SYS_prctl, name);
         // Memory must not become executable.
         let not_executable = Argument::LongWithout(2, libc::PROT_EXEC as u32);
-        allowed.add(libc::SYS_mmap, [not_executable]);
+        // Nor show a file, which the thread could then read or change without a call. The C
+        // library may extend the -1 for no file to 64 bits or not, and this accepts both.
+        let no_file = Argument::Is(4, -1_i32 as u32);
+        allowed.add(libc::SYS_mmap, [not_executable, no_file]);
         allowed.add(libc::SYS_mprotect, [not_executable]);
         let this_process = Argument::Is(0, std::process::id());
         let abort = Argument::Is(2, libc::SIGABRT as u32);

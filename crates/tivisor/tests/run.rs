@@ -1121,13 +1121,21 @@ fn messages_that_nobody_reads_do_not_stop_the_vm() {
 fn a_signal_ends_a_vm_whose_output_nobody_reads() {
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(print_forever()));
-    let (mut process, errors, _output) = start_unread(&kernel, 1);
-    process.signal(libc::SIGTERM);
-    assert_eq!(process.wait().code(), Some(143));
-    let errors = messages(&join(errors));
-    // The process has waited for the output, but the reason did not have to.
-    assert!(errors.starts_with("SIGTERM ended the VM\n"), "{errors}");
-    assert!(errors.contains("were lost"), "{errors}");
+    // On a busy host, everything can take longer. Without a signal, this takes 10 seconds.
+    let is_fast = (0..10).any(|_| {
+        let (mut process, errors, _output) = start_unread(&kernel, 1);
+        process.signal(libc::SIGTERM);
+        wait_for_vcpus(&process, 0);
+        let start = Instant::now();
+        assert_eq!(process.wait().code(), Some(143));
+        let took = start.elapsed();
+        let errors = messages(&join(errors));
+        // The process has waited for the output, but the reason did not have to.
+        assert!(errors.starts_with("SIGTERM ended the VM\n"), "{errors}");
+        assert!(errors.contains("were lost"), "{errors}");
+        took < Duration::from_secs(8)
+    });
+    assert!(is_fast, "the process waits for the reader");
 }
 
 /// Starts a VM whose output nobody reads, and waits until the output is full.
@@ -1652,8 +1660,8 @@ fn run_kernel_with_disk(files: &Directory, kernel: &[u8]) -> Process {
 
 fn waits(signal: &str) -> String {
     format!(
-        "{signal}: waiting up to 30 seconds for the guest to turn its power off; another signal \
-         ends the VM at once\n"
+        "{signal}: waiting up to 30 seconds for the guest to turn its power off; a second signal \
+         ends the VM at once, but if it is the same one, only after 1 second\n"
     )
 }
 

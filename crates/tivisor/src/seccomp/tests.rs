@@ -71,11 +71,28 @@ fn only_the_calls_in_the_list_are_allowed() {
     assert!(!allowed.permits(libc::SYS_ioctl, [6, 0x1277]));
     for call in [libc::SYS_mmap, libc::SYS_mprotect] {
         for (protection, expected) in [(0, true), (3, true), (4, false), (5, false), (7, false)] {
-            assert_eq!(allowed.permits(call, [0, 4096, protection]), expected);
+            let arguments = [0, 4096, protection, 0, u64::MAX];
+            assert_eq!(allowed.permits(call, arguments), expected);
         }
     }
     // The kernel ignores the upper half of a descriptor, but not of the protection.
     let upper = 1 << 32;
+    // Only memory without a file.
+    for (file, expected) in [
+        (upper - 1, true),
+        (0, false),
+        (7, false),
+        (upper | 7, false),
+        (upper - 2, false),
+    ] {
+        assert_eq!(
+            allowed.permits(libc::SYS_mmap, [0, 4096, 3, 0, file]),
+            expected
+        );
+    }
+    for (file, expected) in [(2, true), (upper | 2, true), (1, false), (7, false)] {
+        assert_eq!(allowed.permits(libc::SYS_writev, [file, 0, 1]), expected);
+    }
     assert!(allowed.permits(libc::SYS_fdatasync, [upper | 7]));
     assert!(!allowed.permits(libc::SYS_mprotect, [0, 4096, upper | 1]));
     // An eventfd or the standard error.
@@ -195,6 +212,19 @@ fn act(scenario: &str, other_file: &File) {
                 data.len() as u64,
             );
         }
+        "file as memory" => {
+            // SAFETY: a new mapping does not affect other memory.
+            unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    other_file.as_raw_fd(),
+                    0,
+                )
+            };
+        }
         // From here on, nothing is forbidden.
         "memory" => {
             let mut parts = Vec::new();
@@ -228,6 +258,13 @@ fn act(scenario: &str, other_file: &File) {
         "abort" => std::process::abort(),
         "stack" => {
             black_box(overflow_the_stack(0));
+        }
+        "broken heap" => {
+            let mut memory = [0_u8; 64];
+            let wrong = black_box(memory.as_mut_ptr().wrapping_add(8));
+            // SAFETY: this is wrong on purpose. The allocator notices that the address is not
+            // aligned, and ends the process.
+            unsafe { libc::free(wrong.cast()) };
         }
         _ => unreachable!("{scenario}"),
     }
@@ -304,6 +341,7 @@ fn a_forbidden_call_ends_the_process() {
         "other file",
         "ioctl",
         "write",
+        "file as memory",
     ] {
         let (status, text) = run(scenario, "0");
         assert_eq!(status.signal(), Some(libc::SIGSYS), "{scenario}: {text}");
@@ -318,12 +356,24 @@ fn everything_a_thread_needs_is_allowed() {
     }
 }
 
-/// The user can change what the allocator does. This makes it name its memory.
+/// The user can change what the allocator does: name its memory, or use huge pages.
 #[test]
-fn the_allocator_can_name_its_memory() {
-    let variable = ("GLIBC_TUNABLES", "glibc.mem.decorate_maps=1");
-    let (status, text) = run_with("memory", &[("RUST_BACKTRACE", "0"), variable]);
-    assert_eq!(status.code(), Some(FINISHED), "{text}");
+fn the_allocator_can_have_other_settings() {
+    for setting in [
+        "glibc.mem.decorate_maps=1",
+        "glibc.malloc.hugetlb=1",
+        "glibc.malloc.hugetlb=2",
+    ] {
+        for (scenario, backtrace, code) in [
+            ("memory", "0", FINISHED),
+            ("waits", "0", FINISHED),
+            ("panic", "full", PANICKED),
+        ] {
+            let variables = [("RUST_BACKTRACE", backtrace), ("GLIBC_TUNABLES", setting)];
+            let (status, text) = run_with(scenario, &variables);
+            assert_eq!(status.code(), Some(code), "{setting} {scenario}: {text}");
+        }
+    }
 }
 
 /// These calls are easy to forget, because they are rare.
@@ -335,7 +385,11 @@ fn a_thread_can_report_its_errors() {
         assert!(text.contains("the reason"), "{text}");
         assert_eq!(text.contains("stack backtrace:"), backtrace != "0");
     }
-    for (scenario, reason) in [("abort", ""), ("stack", "has overflowed its stack")] {
+    for (scenario, reason) in [
+        ("abort", ""),
+        ("stack", "has overflowed its stack"),
+        ("broken heap", "invalid pointer"),
+    ] {
         let (status, text) = run(scenario, "0");
         assert_eq!(status.signal(), Some(libc::SIGABRT), "{scenario}: {text}");
         assert!(text.contains(reason), "{text}");

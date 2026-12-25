@@ -378,10 +378,11 @@ impl Interruption {
         // A guest that has not run has nothing to lose.
         if self.asks_guest && machine.has_started() {
             messages.message(&format!(
-                "{}: waiting up to {} seconds for the guest to turn its power off; another \
-                 signal ends the VM at once",
+                "{}: waiting up to {} seconds for the guest to turn its power off; a second \
+                 signal ends the VM at once, but if it is the same one, only after {} second",
                 signals::name(signal),
-                limit(POWER_OFF_TIMEOUT).as_secs()
+                limit(POWER_OFF_TIMEOUT).as_secs(),
+                REPEAT_INTERVAL.as_secs()
             ));
             self.request = Some(PowerOffRequest::new(signal, now));
             self.ask_guest(messages);
