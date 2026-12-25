@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fmt::Display;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Read};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -31,7 +31,7 @@ use crate::disk_file::DiskArgument;
 use crate::nic::NicArgument;
 use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
-use crate::preparation;
+use crate::preparation::{self, ArgumentFile};
 use crate::signals::{self, EndSignals};
 
 #[cfg(test)]
@@ -216,6 +216,40 @@ impl Arguments {
             .chain(self.initramfs.as_deref())
             .chain(disks)
     }
+
+    /// Finds these files. The error is a message for the user.
+    fn find_files(&self) -> Result<Files, String> {
+        let find = |name, path: &PathBuf| {
+            ArgumentFile::find(path).map_err(|e| cannot_read(name, path, &e))
+        };
+        let disks = self.disks.iter().map(DiskArgument::find);
+        Ok(Files {
+            kernel: find("--kernel", &self.kernel)?,
+            initramfs: self
+                .initramfs
+                .as_ref()
+                .map(|path| find("--initramfs", path))
+                .transpose()?,
+            disks: disks.collect::<Result<_, _>>()?,
+            inherited: Vec::new(),
+        })
+    }
+}
+
+/// The files of the arguments, before they are opened.
+struct Files {
+    kernel: ArgumentFile,
+    initramfs: Option<ArgumentFile>,
+    /// In the order of the arguments.
+    disks: Vec<ArgumentFile>,
+    /// Descriptors that the paths need.
+    inherited: Vec<OwnedFd>,
+}
+
+fn cannot_read(name: &str, path: &Path, error: &io::Error) -> String {
+    // The name can contain anything, so it is printed with quotes and without control
+    // characters.
+    format!("cannot read {name} {path:?}: {error}")
 }
 
 fn number(value: &OsString, name: &str) -> Result<u64, String> {
@@ -232,11 +266,10 @@ fn number(value: &OsString, name: &str) -> Result<u64, String> {
 ///
 /// That this process opens files itself is only for the time until there is a management
 /// API. The VMM will then receive open descriptors instead.
-fn read(name: &str, path: &Path, memory: u64) -> Result<Vec<u8>, String> {
+fn read(name: &str, file: &ArgumentFile, memory: u64) -> Result<Vec<u8>, String> {
     let limit = memory.min(LOW_RAM);
-    // The name can contain anything, so it is printed with quotes and without control
-    // characters.
-    let failed = |e: io::Error| format!("cannot read {name} {path:?}: {e}");
+    let path = file.path();
+    let failed = |e: io::Error| cannot_read(name, path, &e);
     let too_large = || {
         let advice = if memory < LOW_RAM {
             "check the file or increase --memory-mib"
@@ -249,7 +282,7 @@ fn read(name: &str, path: &Path, memory: u64) -> Result<Vec<u8>, String> {
             limit >> 20
         )
     };
-    let file = File::open(path).map_err(failed)?;
+    let file = file.open(OpenOptions::new().read(true)).map_err(failed)?;
     if file.metadata().map_err(failed)?.len() > limit {
         return Err(too_large());
     }
@@ -654,7 +687,7 @@ fn describe_unknown(hidden: &HiddenFeatures) -> Option<String> {
 /// Creates the VM. The error is a message for the user.
 fn create(
     arguments: &Arguments,
-    inherited: Vec<OwnedFd>,
+    files: Result<Files, String>,
     serial: Output,
     messages: Output,
     backtraces: &Backtraces,
@@ -665,17 +698,19 @@ fn create(
     // Before the files are read, because their limit depends on it.
     let describe = |e: MachineError| describe(&e, arguments.allocation);
     AddressMap::direct_boot(arguments.memory, bits).map_err(|e| describe(e.into()))?;
-    let kernel = read("--kernel", &arguments.kernel, arguments.memory)?;
-    let initramfs = match &arguments.initramfs {
-        Some(path) => read("--initramfs", path, arguments.memory)?,
+    let files = files?;
+    let kernel = read("--kernel", &files.kernel, arguments.memory)?;
+    let initramfs = match &files.initramfs {
+        Some(file) => read("--initramfs", file, arguments.memory)?,
         None => Vec::new(),
     };
-    let disks = arguments.disks.iter().map(DiskArgument::open);
+    let disks = arguments.disks.iter().zip(&files.disks);
+    let disks = disks.map(|(disk, file)| disk.open(file));
     let disks = disks.collect::<Result<Vec<_>, _>>()?;
     let limit = OffloadLimit::new();
     let nics = arguments.nics.iter().map(|nic| nic.open(limit.clone()));
     let nics = nics.collect::<Result<Vec<_>, _>>()?;
-    drop(inherited);
+    drop(files);
     backtraces.wait_until_ready();
     // From here on, no thread opens a file, also not for the VMs after a reset (D-42).
     // Only the C library can still do that if the user wants more than one arena.
@@ -727,6 +762,7 @@ fn is_same(one: &File, other: &File) -> bool {
 /// This must be called before the process opens anything or starts any thread.
 pub fn run(arguments: &Arguments) -> ExitCode {
     preparation::limit_arenas();
+    let files = arguments.find_files();
     let inherited = match preparation::close_inherited(arguments.files()) {
         Ok(inherited) => inherited,
         Err(e) => {
@@ -737,7 +773,11 @@ pub fn run(arguments: &Arguments) -> ExitCode {
             return ExitCode::from(EXIT_NOT_STARTED);
         }
     };
-    ExitCode::from(exit_code(arguments, inherited))
+    let files = files.map(|mut files| {
+        files.inherited = inherited;
+        files
+    });
+    ExitCode::from(exit_code(arguments, files))
 }
 
 /// The socket for the management API and its file, if there is a path. The error is a message for
@@ -769,8 +809,9 @@ fn serve(listener: UnixListener, messages: Output) -> io::Result<Server> {
     })
 }
 
-/// `inherited` are descriptors that the paths of the arguments need.
-fn exit_code(arguments: &Arguments, inherited: Vec<OwnedFd>) -> u8 {
+/// `files` are those of the arguments. If one was not found, this reports it like other errors of
+/// the start, so that a signal does not hide it.
+fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
     let signals = EndSignals::block();
     let failed = |error: &dyn Display| {
         // The message can wait for a reader, and nothing has to be ended by a signal.
@@ -823,7 +864,7 @@ fn exit_code(arguments: &Arguments, inherited: Vec<OwnedFd>) -> u8 {
     let run = || {
         run_vm(
             arguments,
-            inherited,
+            files,
             &messages,
             &backtraces,
             serial,
@@ -842,7 +883,7 @@ fn exit_code(arguments: &Arguments, inherited: Vec<OwnedFd>) -> u8 {
 /// are then among the messages.
 fn run_vm(
     arguments: &Arguments,
-    inherited: Vec<OwnedFd>,
+    files: Result<Files, String>,
     messages: &Output,
     backtraces: &Backtraces,
     serial: Output,
@@ -850,7 +891,7 @@ fn run_vm(
 ) -> u8 {
     let mut machine = match create(
         arguments,
-        inherited,
+        files,
         serial.clone(),
         messages.clone(),
         backtraces,

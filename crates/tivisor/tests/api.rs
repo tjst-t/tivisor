@@ -369,7 +369,8 @@ fn a_signal_removes_the_socket() {
 fn a_vm_that_cannot_start_leaves_no_socket() {
     let files = Directory::new();
     let socket = files.socket();
-    let mut vmm = Vmm::start(&socket, &files.0.join("missing"));
+    // This can be found, so the socket is created, but not read.
+    let mut vmm = Vmm::start(&socket, &files.0);
     assert_eq!(vmm.wait().code(), Some(1));
     assert!(vmm.errors().contains("cannot read --kernel"));
     assert!(!socket.exists());

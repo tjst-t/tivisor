@@ -37,23 +37,20 @@ fn process_with_a_disk() {
     IS_PATIENT.store(true, Ordering::SeqCst);
     WAITS_BEFORE_START.store(directory.join(WAIT_BEFORE_START).exists(), Ordering::SeqCst);
     let initramfs = directory.join("initramfs");
-    let code = exit_code(
-        &Arguments {
-            api: None,
-            disks: vec![DiskArgument {
-                path: directory.join("disk"),
-                read_only: false,
-            }],
-            kernel: directory.join("kernel"),
-            initramfs: initramfs.exists().then_some(initramfs),
-            command_line: "console=ttyS0 panic=-1".into(),
-            cpus: 2,
-            memory: 256 << 20,
-            allocation: RamAllocation::OnDemand,
-            nics: Vec::new(),
-        },
-        Vec::new(),
-    );
+    let code = exit_code_of(Arguments {
+        api: None,
+        disks: vec![DiskArgument {
+            path: directory.join("disk"),
+            read_only: false,
+        }],
+        kernel: directory.join("kernel"),
+        initramfs: initramfs.exists().then_some(initramfs),
+        command_line: "console=ttyS0 panic=-1".into(),
+        cpus: 2,
+        memory: 256 << 20,
+        allocation: RamAllocation::OnDemand,
+        nics: Vec::new(),
+    });
     process::exit(code.into());
 }
 

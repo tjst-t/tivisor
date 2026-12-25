@@ -7,9 +7,11 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tivisor::virtio::{Disk, DiskError, DiskOptions, WriteErrors};
+
+use crate::preparation::ArgumentFile;
 
 /// A disk on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,13 +21,21 @@ pub struct DiskArgument {
 }
 
 impl DiskArgument {
-    /// Opens the disk. The error is a message for the user.
-    pub fn open(&self) -> Result<Disk, String> {
+    /// Finds the file for [`Self::open`]. The error is a message for the user.
+    pub fn find(&self) -> Result<ArgumentFile, String> {
+        ArgumentFile::find(&self.path).map_err(|e| self.failed(&e))
+    }
+
+    fn failed(&self, error: &dyn std::fmt::Display) -> String {
         // The name can contain anything, so it is printed with quotes and without control
         // characters.
-        let path = &self.path;
-        let failed = |e: &dyn std::fmt::Display| format!("cannot use the disk {path:?}: {e}");
-        let file = open(path, self.read_only).map_err(|e| match e.raw_os_error() {
+        format!("cannot use the disk {:?}: {error}", self.path)
+    }
+
+    /// Opens the disk. The error is a message for the user.
+    pub fn open(&self, file: &ArgumentFile) -> Result<Disk, String> {
+        let failed = |e: &dyn std::fmt::Display| self.failed(e);
+        let file = open(file, self.read_only).map_err(|e| match e.raw_os_error() {
             Some(libc::EINVAL) => failed(&format!(
                 "{e}\nhint: the file system must support direct I/O (O_DIRECT)"
             )),
@@ -58,8 +68,8 @@ impl DiskArgument {
     }
 }
 
-fn open(path: &Path, read_only: bool) -> io::Result<File> {
-    let kind = path.metadata()?.file_type();
+fn open(file: &ArgumentFile, read_only: bool) -> io::Result<File> {
+    let kind = file.metadata().file_type();
     let mut flags = libc::O_DIRECT;
     if kind.is_block_device() {
         // The lock below is not known to file systems that are mounted. This is.
@@ -70,7 +80,7 @@ fn open(path: &Path, read_only: bool) -> io::Result<File> {
     }
     let mut options = OpenOptions::new();
     options.read(true).write(!read_only).custom_flags(flags);
-    options.open(path)
+    file.open(&options)
 }
 
 /// Locks the file for as long as it is open, also by I/O that is still in flight. Only

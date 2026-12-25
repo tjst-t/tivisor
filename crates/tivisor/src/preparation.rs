@@ -1,15 +1,62 @@
 //! What `tivisor run` does before everything else, so that less is left to misuse if a guest
 //! takes over the process later (D-41, D-42).
 
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 /// How many arenas the C library uses. More of them let threads allocate at the same time, but
 /// that made no difference for a VM (3.4 in docs/spec/05-isolation/02-design.md). With more than
 /// one, a thread that frees memory can also open `/proc/sys/vm/overcommit_memory`.
 const ARENAS: libc::c_int = 1;
+
+/// The file that the path of an argument meant at the start. Files of arguments are only opened with
+/// this.
+///
+/// A path can lead to an inherited descriptor in ways that [`close_inherited`] does not know. Its
+/// number is then soon used for something else, for example the log, which must not become a disk.
+#[derive(Debug)]
+pub struct ArgumentFile {
+    path: PathBuf,
+    metadata: Metadata,
+}
+
+impl ArgumentFile {
+    /// Finds the file. This must be called before [`close_inherited`].
+    pub fn find(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            metadata: path.metadata()?,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    /// Opens the file. If the path means another one now, that one is not even opened for access,
+    /// so this has no effect on it.
+    pub fn open(&self, options: &OpenOptions) -> io::Result<File> {
+        let mut only_find = OpenOptions::new();
+        only_find.read(true).custom_flags(libc::O_PATH);
+        let found = only_find.open(&self.path)?;
+        let id = |metadata: &Metadata| (metadata.dev(), metadata.ino());
+        if id(&found.metadata()?) != id(&self.metadata) {
+            return Err(io::Error::other(
+                "it became another file while TiVisor started\nhint: the path of an inherited \
+                 descriptor has to be exactly /dev/fd/N or /proc/self/fd/N",
+            ));
+        }
+        options.open(format!("/proc/self/fd/{}", found.as_raw_fd()))
+    }
+}
 
 /// The descriptor that this path means, if it is one of this process. Shells give such paths for
 /// `<(command)`.
@@ -63,32 +110,31 @@ fn close_range(first: u32, last: u32) -> io::Result<()> {
 /// Lets the C library use a fixed number of arenas. Otherwise it calculates one from the number of
 /// CPUs, for which a thread opens a file while the VM runs.
 ///
-/// If the user has chosen a number, that one is used.
+/// If the user has chosen a number, that one is used. It is set here too, because the C library can
+/// understand the same text in another way, and then calculate a number.
 pub fn limit_arenas() {
     let variable = |name| std::env::var(name).unwrap_or_default();
-    if !has_arena_limit(&variable("MALLOC_ARENA_MAX"), &variable("GLIBC_TUNABLES")) {
-        // It only fails if there is no such setting.
-        // SAFETY: the function changes nothing but settings of the allocator, under its lock.
-        unsafe { libc::mallopt(libc::M_ARENA_MAX, ARENAS) };
-    }
+    let chosen = chosen_arenas(&variable("MALLOC_ARENA_MAX"), &variable("GLIBC_TUNABLES"));
+    // It only fails if there is no such setting.
+    // SAFETY: the function changes nothing but settings of the allocator, under its lock.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, chosen.unwrap_or(ARENAS)) };
 }
 
-/// Whether one of the variables of the C library sets the number of arenas. Zero stands for the
-/// calculated one.
-fn has_arena_limit(arena_max: &str, tunables: &str) -> bool {
-    let is_limit = |value: &str| {
+/// The number of arenas that the variables of the C library set, if this can read it. Zero stands
+/// for the calculated one. As in the C library, the second variable is more important, and the last
+/// number in it.
+fn chosen_arenas(arena_max: &str, tunables: &str) -> Option<libc::c_int> {
+    let number = |value: &str| {
         let number = match value.strip_prefix("0x") {
             Some(digits) => u64::from_str_radix(digits, 16),
             None => value.parse(),
         };
-        number.is_ok_and(|number| number > 0)
+        let number = number.ok().filter(|&number| number > 0)?;
+        Some(number.try_into().unwrap_or(libc::c_int::MAX))
     };
-    let mut tunables = tunables.split(':');
-    is_limit(arena_max)
-        || tunables.any(|t| {
-            t.strip_prefix("glibc.malloc.arena_max=")
-                .is_some_and(is_limit)
-        })
+    let tunables = tunables.split(':');
+    let values = tunables.filter_map(|t| t.strip_prefix("glibc.malloc.arena_max="));
+    values.rev().find_map(number).or(number(arena_max))
 }
 
 #[cfg(test)]
@@ -113,16 +159,35 @@ mod tests {
     #[test]
     fn a_limit_of_the_user_is_kept() {
         for (arena_max, tunables, expected) in [
-            ("", "", false),
-            ("0", "", false),
-            ("x", "", false),
-            ("2", "", true),
-            ("", "glibc.malloc.arena_max=1", true),
-            ("", "glibc.malloc.check=1:glibc.malloc.arena_max=0x10", true),
-            ("", "glibc.malloc.arena_max=0", false),
-            ("", "glibc.malloc.arena_test=4", false),
+            ("", "", None),
+            ("0", "", None),
+            ("x", "", None),
+            ("2", "", Some(2)),
+            ("08", "", Some(8)),
+            ("99999999999", "", Some(libc::c_int::MAX)),
+            ("", "glibc.malloc.arena_max=1", Some(1)),
+            (
+                "",
+                "glibc.malloc.check=1:glibc.malloc.arena_max=0x10",
+                Some(16),
+            ),
+            ("", "glibc.malloc.arena_max=0", None),
+            ("", "glibc.malloc.arena_test=4", None),
+            ("", "glibc.malloc.arena_max=8:bad", Some(8)),
+            (
+                "",
+                "glibc.malloc.arena_max=1:glibc.malloc.arena_max=1=2",
+                Some(1),
+            ),
+            (
+                "",
+                "glibc.malloc.arena_max=2:glibc.malloc.arena_max=3",
+                Some(3),
+            ),
+            ("2", "glibc.malloc.arena_max=3", Some(3)),
+            ("2", "glibc.malloc.arena_max=0", Some(2)),
         ] {
-            let result = has_arena_limit(arena_max, tunables);
+            let result = chosen_arenas(arena_max, tunables);
             assert_eq!(result, expected, "{arena_max:?} {tunables:?}");
         }
     }

@@ -89,7 +89,7 @@ fn process_without_files() {
         // This also looks for the available memory.
         allocation: RamAllocation::Prepared,
     };
-    process::exit(exit_code(&arguments, Vec::new()).into());
+    process::exit(exit_code_of(arguments).into());
 }
 
 /// The filter works, or the other tests here would mean nothing.
@@ -146,7 +146,10 @@ fn a_vm_opens_no_files_even_if_it_restarts() {
         let status = process.wait();
         let errors = errors.join().unwrap();
         assert_eq!(status.code(), Some(143), "{status}: {errors}");
-        assert!(!errors.contains("cannot"), "{errors}");
+        // The second one is about the page map, whose file was opened before.
+        for message in ["error:", "warning: cannot check"] {
+            assert!(!errors.contains(message), "{errors}");
+        }
         assert!(!socket.exists());
     }
 }

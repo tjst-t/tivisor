@@ -179,21 +179,22 @@ fn patient_process_with_defects() {
     process_with_defects();
 }
 
+fn exit_code_of(arguments: Arguments) -> u8 {
+    exit_code(&arguments, arguments.find_files())
+}
+
 fn run_vm(kernel: &OsString) -> u8 {
-    exit_code(
-        &Arguments {
-            disks: Vec::new(),
-            nics: Vec::new(),
-            api: None,
-            kernel: kernel.into(),
-            initramfs: None,
-            command_line: OsString::new(),
-            cpus: 2,
-            memory: 64 << 20,
-            allocation: RamAllocation::OnDemand,
-        },
-        Vec::new(),
-    )
+    exit_code_of(Arguments {
+        disks: Vec::new(),
+        nics: Vec::new(),
+        api: None,
+        kernel: kernel.into(),
+        initramfs: None,
+        command_line: OsString::new(),
+        cpus: 2,
+        memory: 64 << 20,
+        allocation: RamAllocation::OnDemand,
+    })
 }
 
 /// A file with a kernel, which is deleted at the end.

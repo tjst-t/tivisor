@@ -1015,21 +1015,33 @@ fn other_arenas(process: &Process) -> usize {
 fn there_is_one_arena_unless_the_user_wants_more() {
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(wait()));
-    for (variable, has_more) in [
-        (None, false),
-        (Some(("MALLOC_ARENA_MAX", "8")), true),
-        (Some(("GLIBC_TUNABLES", "glibc.malloc.arena_max=8")), true),
+    let tunables = |value| Some(("GLIBC_TUNABLES", value));
+    for (variable, limit) in [
+        (None, 1),
+        (Some(("MALLOC_ARENA_MAX", "8")), 8),
+        (tunables("glibc.malloc.arena_max=8"), 8),
+        // The C library ignores these, and would calculate a number.
+        (Some(("MALLOC_ARENA_MAX", "08")), 8),
+        (tunables("glibc.malloc.arena_max=08"), 8),
+        (tunables("glibc.malloc.arena_max=8:bad"), 8),
+        (
+            tunables("glibc.malloc.arena_max=1:glibc.malloc.arena_max=1=2"),
+            1,
+        ),
     ] {
-        let mut command = run(&kernel, 4);
+        // More threads than arenas.
+        let mut command = run(&kernel, 24);
         command.env_remove("MALLOC_ARENA_MAX");
         command.env_remove("GLIBC_TUNABLES");
         command.envs(variable);
         let mut process = Process::start(&mut command);
         let output = wait_until_ready(&mut process, 1);
         let count = other_arenas(&process);
-        assert_eq!(count > 0, has_more, "{variable:?}: {count}");
+        assert_eq!(count > 0, limit > 1, "{variable:?}: {count}");
+        assert!(count < limit, "{variable:?}: {count}");
         process.signal(libc::SIGTERM);
-        assert_eq!(process.finish().0, Some(143));
+        // The C library can write a warning about the variable.
+        assert_eq!(process.finish_with_bytes().0, Some(143));
         join(output);
     }
 }
@@ -1082,8 +1094,12 @@ fn paths_can_mean_inherited_descriptors() {
     let disk = File::open(files.file("disk", &[0; 4096])).unwrap();
     let (reader, mut writer) = io::pipe().unwrap();
     let mut command = run("/dev/fd/960".as_ref(), 1);
-    command.args(["--read-only-disk", "/proc/self/fd/950"]);
+    // One is given twice, and the next number is needed too.
+    for path in ["/proc/self/fd/950", "/dev/fd/951", "/dev/fd/950"] {
+        command.args(["--read-only-disk", path]);
+    }
     inherit(&mut command, reader.into(), 960);
+    inherit(&mut command, disk.try_clone().unwrap().into(), 951);
     inherit(&mut command, disk.into(), 950);
     let (reader, unused) = io::pipe().unwrap();
     inherit(&mut command, unused.into(), 955);
@@ -1093,7 +1109,7 @@ fn paths_can_mean_inherited_descriptors() {
     drop(writer);
     let output = wait_until_ready(&mut process, 1);
     assert_eq!(join(read(reader)), []);
-    for number in [950, 960] {
+    for number in [950, 951, 960] {
         let link = format!("/proc/{}/fd/{number}", process.0.id());
         assert!(fs::symlink_metadata(&link).is_err(), "{link}");
     }
@@ -1101,6 +1117,50 @@ fn paths_can_mean_inherited_descriptors() {
     let (code, _, errors) = process.finish();
     assert_eq!(code, Some(143), "{errors}");
     join(output);
+}
+
+/// The number of a closed descriptor is used again, first for the standard output. If that is a file,
+/// it must not become the disk or the kernel.
+#[test]
+fn paths_that_mean_another_file_later_are_errors() {
+    let files = disk_directory();
+    let image = bzimage(power_off());
+    let kernel = files.file("kernel", &image);
+    let link = files.0.join("link");
+    std::os::unix::fs::symlink("/dev/fd/3", &link).unwrap();
+    let other = "it became another file while TiVisor started";
+    for (path, redirection, expected) in [
+        (Path::new("/proc/thread-self/fd/3"), "3<>\"$0\"", other),
+        (&link, "3<>\"$0\"", other),
+        // The standard output does not get this number before the path is looked up.
+        (Path::new("/dev/fd/3"), "3>&-", "No such file or directory"),
+    ] {
+        for option in ["--disk", "--read-only-disk", "--kernel", "--initramfs"] {
+            // Everything is usable as any of them, so that nothing else is the reason.
+            let file = files.file("file", &image);
+            let log = files.file("log", &image);
+            // The shell can replace a descriptor with such a low number, unlike `inherit`.
+            let mut command = program("sh".as_ref(), &["-c"]);
+            command.arg(format!("exec \"$@\" {redirection}"));
+            command.arg(&file).arg(env!("CARGO_BIN_EXE_tivisor"));
+            command.args(["run", "--memory-mib=64", "--cpus=1", option]);
+            command.arg(path);
+            if option != "--kernel" {
+                command.arg("--kernel").arg(&kernel);
+            }
+            let output = File::options().read(true).append(true).open(&log);
+            command.stdout(output.unwrap());
+            let (code, _, errors) = Process::start(&mut command).finish();
+            assert_eq!(code, Some(1), "{option} {path:?}: {errors}");
+            let what = match option {
+                "--kernel" | "--initramfs" => format!("cannot read {option} {path:?}: "),
+                _ => format!("cannot use the disk {path:?}: "),
+            };
+            let start = format!("error: cannot start the VM: {what}{expected}");
+            assert!(errors.starts_with(&start), "{errors}");
+            assert_eq!(fs::read(&log).unwrap(), image);
+        }
+    }
 }
 
 /// The process has fewer addresses than the RAM needs, but enough for the rest. If it did not
