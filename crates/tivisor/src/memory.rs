@@ -16,9 +16,10 @@ use crate::range_map::AddressRange;
 
 mod huge_pages;
 
+pub(crate) use huge_pages::CheckedAllocation;
 use huge_pages::HUGE_PAGE;
 #[cfg(test)]
-pub(crate) use huge_pages::tests::{MEMINFO_IS_FORBIDDEN, create_huge, shmem_thp_is_allowed};
+pub(crate) use huge_pages::tests::{MEMINFO, create_huge, shmem_thp_is_allowed};
 pub use huge_pages::{RamAllocation, RamStatus};
 
 const NAME: &CStr = c"tivisor-ram";

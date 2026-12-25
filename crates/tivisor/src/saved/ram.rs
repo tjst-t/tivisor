@@ -16,7 +16,7 @@ use std::ops::Range;
 use super::SavedId;
 use super::file::{Content, Source, Target};
 use super::format::crc32;
-use crate::memory::{GuestMemory, RamAllocation, RamStatus};
+use crate::memory::{CheckedAllocation, GuestMemory, RamAllocation, RamStatus};
 use crate::range_map::AddressRange;
 use crate::vm::VmError;
 
@@ -329,8 +329,8 @@ impl Waiting {
 /// `id` is that of the saved state. The RAM is only returned after everything was copied, so no
 /// VM can run with a part of it. Nobody may change the file until then.
 ///
-/// `allocation`, `canceled` and `unchecked` are as for [`GuestMemory::prepare`]. That is done here
-/// because it already uses pages, and then nobody could tell whether the RAM is new.
+/// `canceled` is as for [`GuestMemory::prepare`]. That is done here because it already uses
+/// pages, and then nobody could tell whether the RAM is new.
 #[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be saved"))]
 pub(crate) fn read_ram(
     ram: GuestMemory,
@@ -338,9 +338,8 @@ pub(crate) fn read_ram(
     id: SavedId,
     file: &File,
     canceled: &dyn Fn() -> bool,
-    unchecked: &mut dyn FnMut(&str),
 ) -> Result<(GuestMemory, RamStatus), RamFileError> {
-    read_from(ram, allocation, id, file, canceled, unchecked)
+    read_from(ram, allocation, id, file, canceled)
 }
 
 fn read_from(
@@ -349,7 +348,6 @@ fn read_from(
     id: SavedId,
     source: &impl Source,
     canceled: &dyn Fn() -> bool,
-    unchecked: &mut dyn FnMut(&str),
 ) -> Result<(GuestMemory, RamStatus), RamFileError> {
     let (memory, ranges) = ram.file();
     if memory.seek(0, Content::Data)?.is_some() {
@@ -357,7 +355,9 @@ fn read_from(
     }
     let layout = Layout::new(ranges.iter().map(|&(guest, _)| guest))?;
     layout.check(id, source)?;
-    let prepared = ram.prepare(allocation, canceled, unchecked);
+    let guest_ranges: Vec<_> = ranges.iter().map(|&(guest, _)| guest).collect();
+    let prepared = CheckedAllocation::new(allocation, &guest_ranges)
+        .and_then(|allocation| ram.prepare(&allocation, canceled));
     let status = prepared.map_err(|e| match e {
         VmError::Canceled => RamFileError::Canceled,
         e => RamFileError::Prepare(e),

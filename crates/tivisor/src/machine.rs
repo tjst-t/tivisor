@@ -1117,16 +1117,15 @@ impl Plan {
     /// prepared.
     fn build(
         &mut self,
-        mut kept: Box<Kept>,
+        kept: Box<Kept>,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Built, (MachineError, Stage)> {
-        let builder = VmBuilder::with_ram_and_report(
+        let builder = VmBuilder::with_ram(
             &self.host,
             &self.map,
             self.topology,
             self.ram_allocation,
             canceled,
-            &mut |error| kept.limits.report_available_memory(error),
         );
         let vm = match builder {
             Ok(builder) => builder.build(),
@@ -1633,7 +1632,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::memory::MEMINFO_IS_FORBIDDEN;
+    use crate::memory::MEMINFO;
 
     #[test]
     fn a_request_of_the_operator_counts_more_than_one_of_the_guest() {
@@ -1670,32 +1669,6 @@ mod tests {
             act(&handle);
             assert_eq!(waited.recv_timeout(END_TIMEOUT), Ok(starts));
         }
-    }
-
-    /// If the kernel ends this process while the RAM is prepared, the user has to know why.
-    #[test]
-    fn the_unknown_available_memory_is_reported_before_the_ram_is_prepared() {
-        let mut machine = after_a_vm(4 << 20);
-        let (sender, events) = mpsc::channel();
-        let Stage::Empty(kept) = &mut machine.stage else {
-            unreachable!();
-        };
-        kept.limits = Limits::new(Box::new(move |event| sender.send(event).unwrap()));
-        MEMINFO_IS_FORBIDDEN.set(true);
-        for is_first in [true, false] {
-            // This is asked before the first page is allocated.
-            let canceled = || {
-                let event = events.try_recv().ok();
-                let is_told = matches!(event, Some(Event::AvailableMemoryUnknown { .. }));
-                assert_eq!(is_told, is_first, "{event:?}");
-                true
-            };
-            let result = machine.build(&canceled).map(|_| ());
-            let is_canceled = matches!(result, Err(MachineError::Vm(VmError::Canceled)));
-            assert!(is_canceled, "{result:?}");
-            assert!(events.try_recv().is_err());
-        }
-        MEMINFO_IS_FORBIDDEN.set(false);
     }
 
     /// A machine whose last VM is gone, and whose next one needs `ram` bytes at once.
@@ -1784,21 +1757,32 @@ mod tests {
     }
 
     /// Nothing else is tried instead, but the operator can try again.
+    ///
+    /// The RAM is small, and only the host seems to have less. If the check were missing, this
+    /// test would not use up the memory of the host.
     #[test]
     fn a_reset_without_enough_memory_is_an_error() {
-        let memory = std::fs::read_to_string("/proc/meminfo").unwrap();
-        let total = memory.lines().find_map(|l| l.strip_prefix("MemTotal:"));
-        let total = total.unwrap().trim().strip_suffix(" kB").unwrap();
-        let total: u64 = total.parse::<u64>().unwrap() << 10;
-        let mut machine = after_a_vm(total.next_multiple_of(1 << 30));
-        for _ in 0..2 {
-            let result = machine.run();
-            assert!(
-                matches!(result, Err(MachineError::Vm(VmError::AllocateRam(_)))),
-                "{result:?}"
-            );
-            assert!(matches!(machine.stage, Stage::Empty(_)));
+        let small: fn() -> _ = || Ok("MemAvailable: 1 kB".into());
+        let empty: fn() -> _ = || Ok(String::new());
+        let forbidden: fn() -> _ = || Err(io::Error::from_raw_os_error(libc::EACCES));
+        let mut machine = after_a_vm(64 << 20);
+        for (meminfo, is_known) in [(small, true), (forbidden, false), (empty, false)] {
+            MEMINFO.set(Some(meminfo));
+            for _ in 0..2 {
+                let result = machine.run();
+                let is_expected = match &result {
+                    Err(MachineError::Vm(VmError::AllocateRam(_))) => is_known,
+                    Err(MachineError::Vm(VmError::AvailableMemoryUnknown(_))) => !is_known,
+                    _ => false,
+                };
+                assert!(is_expected, "{result:?}");
+                assert!(matches!(machine.stage, Stage::Empty(_)));
+            }
         }
+        MEMINFO.set(None);
+        machine.plan.kernel = linux::tests::image();
+        let result = machine.build(&|| false).map(|_| ());
+        assert!(result.is_ok(), "{result:?}");
     }
 
     /// Every VM after a reset is built like this.

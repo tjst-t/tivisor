@@ -252,6 +252,9 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
                  the memory that the guest uses"
             }
         },
+        MachineError::Vm(VmError::AvailableMemoryUnknown(_)) => {
+            "use --memory-allocation on-demand, which does not need to know that"
+        }
         MachineError::Boot(InvalidKernel(_) | UnsupportedKernel(_)) => {
             "--kernel needs a bzImage for x86-64 with boot protocol 2.12 or newer, like the \
              vmlinuz files of distributions"
@@ -546,10 +549,6 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
             Event::HugePagesMissing(status) | Event::HugePagesUnknown(status) => {
                 format!("warning: {status}")
             }
-            Event::AvailableMemoryUnknown { error } => format!(
-                "warning: cannot check whether the host has enough memory for the guest RAM: \
-                 {error}; without it, the host can end this or another process"
-            ),
             Event::ClockNotShared(_) => {
                 "warning: the vCPUs do not share one clock, so the time of \
                                          the guest can go back; is the clocksource of the host \
@@ -836,6 +835,18 @@ mod tests {
             let now = start + Duration::from_millis(ms);
             assert_eq!(request.is_repeated(signal, now), expected, "{signal} {ms}");
         }
+    }
+
+    /// Less RAM would not help.
+    #[test]
+    fn on_demand_is_the_advice_if_the_available_memory_is_unknown() {
+        let error = io::Error::from_raw_os_error(libc::EACCES);
+        let error = MachineError::Vm(VmError::AvailableMemoryUnknown(error));
+        let text = describe(&error, RamAllocation::Prepared);
+        assert!(text.contains("/proc/meminfo"), "{text}");
+        assert!(text.contains("Permission denied"), "{text}");
+        let hint = "\nhint: use --memory-allocation on-demand";
+        assert!(text.contains(hint), "{text}");
     }
 
     #[test]

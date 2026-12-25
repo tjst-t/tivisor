@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::{GuestMemory, Mapping};
+use crate::range_map::AddressRange;
 use crate::vm::VmError;
 
 /// Size of the pages.
@@ -50,7 +51,8 @@ pub enum RamAllocation {
     /// `hugepages-2048kB/shmem_enabled` or `force` in `shmem_enabled` without `inherit` in
     /// the other one.
     ///
-    /// This fails if the host has less memory available. That is only an estimate: if a
+    /// This fails if the host has less memory available, or if that is unknown, because the
+    /// RAM could then use up the memory of the host. It is only an estimate: if a
     /// cgroup has a lower limit, or other processes use the memory at the same time, the
     /// kernel can end this process instead.
     Prepared,
@@ -79,9 +81,6 @@ pub struct RamStatus {
     pub error: Option<String>,
     /// Why the state of some bytes is unknown.
     pub check_error: Option<String>,
-    /// Why it was not checked whether the host has enough memory. Only
-    /// [`RamAllocation::Prepared`] needs that check.
-    pub available_error: Option<String>,
 }
 
 impl RamStatus {
@@ -135,6 +134,34 @@ impl fmt::Display for RamStatus {
     }
 }
 
+/// A way to allocate RAM that was checked for its size.
+///
+/// Without the check, [`RamAllocation::Prepared`] could use up the memory of the host. The RAM
+/// is therefore only prepared with this value.
+#[derive(Debug)]
+pub(crate) struct CheckedAllocation {
+    allocation: RamAllocation,
+    /// The size of the RAM.
+    len: u64,
+}
+
+impl CheckedAllocation {
+    /// Checks whether the host has enough memory for RAM in `ranges`, if all of it is
+    /// allocated at once.
+    ///
+    /// This allocates nothing. It belongs after the RAM of the previous VM is gone, and before
+    /// the new RAM is mapped, so that a limit for the addresses of the process comes second.
+    pub(crate) fn new(allocation: RamAllocation, ranges: &[AddressRange]) -> Result<Self, VmError> {
+        let len = ranges.iter().map(|r| r.len()).sum();
+        if allocation == RamAllocation::Prepared {
+            let available = read_meminfo().and_then(|text| available(&text));
+            let available = available.map_err(VmError::AvailableMemoryUnknown)?;
+            check_available(len, available).map_err(VmError::AllocateRam)?;
+        }
+        Ok(Self { allocation, len })
+    }
+}
+
 impl GuestMemory {
     /// Requests 2 MiB pages, allocates what `allocation` says, and finds out which pages
     /// the host gave. Without 2 MiB pages, the RAM is still usable.
@@ -143,14 +170,19 @@ impl GuestMemory {
     /// that exist. The RAM stays zero. It ends early with [`VmError::Canceled`] if `canceled`
     /// returns true.
     ///
-    /// `unchecked` gets [`RamStatus::available_error`] before all pages are allocated: that
-    /// takes long, and the kernel can end this process before there is a result.
+    /// # Panics
+    ///
+    /// If `allocation` was checked for less RAM.
     pub(crate) fn prepare(
         &self,
-        allocation: RamAllocation,
+        allocation: &CheckedAllocation,
         canceled: &dyn Fn() -> bool,
-        unchecked: &mut dyn FnMut(&str),
     ) -> Result<RamStatus, VmError> {
+        let len: u64 = self.placements.iter().map(|p| p.guest.len()).sum();
+        assert!(
+            len <= allocation.len,
+            "the RAM is larger than what was checked"
+        );
         // Miri knows neither the advice nor the pages of the host.
         if cfg!(miri) {
             return Ok(RamStatus::default());
@@ -160,17 +192,13 @@ impl GuestMemory {
             .iter()
             .map(|p| p.offset..p.offset + p.guest.len() as usize)
             .collect();
-        let files = HostFiles {
-            pagemap: File::open("/proc/self/pagemap"),
-            meminfo: read_meminfo(),
-        };
+        let pagemap = File::open("/proc/self/pagemap");
         prepare(
             &self.mapping,
             &parts,
-            allocation,
-            files,
+            allocation.allocation,
+            pagemap,
             canceled,
-            unchecked,
         )
     }
 }
@@ -183,29 +211,21 @@ fn whole_blocks(range: &Range<usize>) -> Range<usize> {
 
 fn read_meminfo() -> io::Result<String> {
     #[cfg(test)]
-    if tests::MEMINFO_IS_FORBIDDEN.get() {
-        return Err(io::Error::from_raw_os_error(libc::EACCES));
+    if let Some(read) = tests::MEMINFO.get() {
+        return read();
     }
     fs::read_to_string("/proc/meminfo")
 }
 
-/// What the kernel tells in `/proc`. A process may not be allowed to read it.
-struct HostFiles {
-    /// Tells the state of the pages.
-    pagemap: io::Result<File>,
-    /// Tells how much memory is available.
-    meminfo: io::Result<String>,
-}
-
+/// `pagemap` tells the state of the pages. A process may not be allowed to read it.
 fn prepare(
     mapping: &Mapping,
     ranges: &[Range<usize>],
     allocation: RamAllocation,
-    files: HostFiles,
+    pagemap: io::Result<File>,
     canceled: &dyn Fn() -> bool,
-    unchecked: &mut dyn FnMut(&str),
 ) -> Result<RamStatus, VmError> {
-    let (mut error, mut available_error) = (None, None);
+    let mut error = None;
     // This fails only if the kernel has no support for such pages.
     if let Err(e) = mapping.advise(0..mapping.len, libc::MADV_HUGEPAGE) {
         error = Some(e);
@@ -224,24 +244,17 @@ fn prepare(
             sample.into_iter().collect()
         }
         RamAllocation::Prepared => {
-            let total = ranges.iter().map(|r| r.len() as u64).sum();
-            match files.meminfo.and_then(|text| available(&text)) {
-                Ok(available) => check_available(total, available).map_err(VmError::AllocateRam)?,
-                // The user has chosen this way to allocate, so continue without the check.
-                Err(e) => unchecked(available_error.insert(e.to_string())),
-            }
             allocate_all(mapping, ranges, canceled, &mut error)?;
             ranges.iter().map(whole_blocks).collect()
         }
     };
     let mut status = RamStatus {
         allocation,
-        available_error,
         ..RamStatus::default()
     };
     for blocks in checked.into_iter().filter(|b| !b.is_empty()) {
         let mut left = blocks.clone();
-        let result = match &files.pagemap {
+        let result = match &pagemap {
             Ok(file) => huge_bytes(mapping, &mut left, file, &mut status.checked_huge),
             Err(e) => Err(e.to_string()),
         };
@@ -385,7 +398,7 @@ fn available(meminfo: &str) -> io::Result<u64> {
     let value = lines.find_map(|l| l.strip_prefix("MemAvailable:"));
     let kib = value.and_then(|v| v.trim().strip_suffix("kB")?.trim().parse::<u64>().ok());
     let bytes = kib.and_then(|kib| kib.checked_mul(1024));
-    bytes.ok_or_else(|| io::Error::other("/proc/meminfo has no valid MemAvailable"))
+    bytes.ok_or_else(|| io::Error::other("it has no valid MemAvailable"))
 }
 
 /// The argument of `PAGEMAP_SCAN`, `struct pm_scan_arg`.

@@ -969,12 +969,29 @@ fn a_program_that_cannot_read_its_page_map_says_so() {
     }
 }
 
+/// The process has fewer addresses than the RAM needs, but enough for the rest. If it did not
+/// check the memory, it could therefore not map the RAM, and would not use up the memory of the
+/// host.
 #[test]
 fn more_prepared_ram_than_the_host_has_is_an_error() {
+    const ADDRESSES: u64 = 1 << 30;
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(wait()));
     let total = kib("/proc/meminfo", "MemTotal:").unwrap() >> 10;
-    let (code, output, errors) = Process::start(&mut prepared(&kernel, total + 1024)).finish();
+    let too_much = |kernel: &Path, allocation| {
+        let mut command = tivisor(&["run", "--cpus=1", "--memory-allocation", allocation]);
+        command.arg(format!("--memory-mib={}", total + 1024));
+        command.arg("--kernel").arg(kernel);
+        limit(&mut command, libc::RLIMIT_AS, ADDRESSES);
+        command
+    };
+
+    // First, the limit has to work. This does not allocate the RAM even without it.
+    let (code, _, errors) = Process::start(&mut too_much(&kernel, "on-demand")).finish();
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(errors.contains("Cannot allocate memory"), "{errors}");
+
+    let (code, output, errors) = Process::start(&mut too_much(&kernel, "prepared")).finish();
     assert_eq!((code, &*output), (Some(1), ""), "{errors}");
     assert!(errors.contains("are needed at once"), "{errors}");
     assert!(errors.contains("hint: decrease --memory-mib"), "{errors}");
@@ -982,7 +999,7 @@ fn more_prepared_ram_than_the_host_has_is_an_error() {
 
     // The kernel is checked before the RAM.
     let text = files.file("text", &[b'x'; 5000]);
-    let (code, _, errors) = Process::start(&mut prepared(&text, total + 1024)).finish();
+    let (code, _, errors) = Process::start(&mut too_much(&text, "prepared")).finish();
     assert_eq!(code, Some(1), "{errors}");
     assert!(errors.contains("not a valid bzImage"), "{errors}");
 }

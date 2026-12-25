@@ -23,7 +23,7 @@ use crate::host::Host;
 use crate::interrupts::{Interrupts, RESERVED_GSIS};
 #[cfg(test)]
 use crate::memory::DropHook;
-use crate::memory::{GuestMemory, Presence, Watch};
+use crate::memory::{CheckedAllocation, GuestMemory, Presence, Watch};
 pub use crate::memory::{RamAllocation, RamStatus};
 use crate::pm_timer::PmTimer;
 use crate::range_map::AddressRange;
@@ -43,6 +43,9 @@ pub enum VmError {
     },
     /// Memory for guest RAM could not be allocated.
     AllocateRam(std::io::Error),
+    /// All guest RAM should be allocated at once, but nobody knows whether the host has enough
+    /// memory. Nothing was allocated.
+    AvailableMemoryUnknown(std::io::Error),
     /// The VM was no longer wanted before its RAM was complete.
     Canceled,
     /// The state that KVM shares with a vCPU could not be mapped.
@@ -83,6 +86,11 @@ impl fmt::Display for VmError {
         match self {
             Self::Kvm { operation, source } => write!(f, "cannot {operation}: {source}"),
             Self::AllocateRam(e) => write!(f, "cannot allocate guest RAM: {e}"),
+            Self::AvailableMemoryUnknown(e) => write!(
+                f,
+                "cannot find out from /proc/meminfo whether the host has enough memory for the \
+                 guest RAM: {e}"
+            ),
             Self::Canceled => write!(f, "the creation of the VM was canceled"),
             Self::MapVcpu(e) => write!(f, "cannot map the state of a vCPU: {e}"),
             Self::Topology(e) => e.fmt(f),
@@ -114,7 +122,10 @@ impl std::error::Error for VmError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Kvm { source, .. } => Some(source),
-            Self::AllocateRam(e) | Self::MapVcpu(e) | Self::StartThread(e) => Some(e),
+            Self::AllocateRam(e)
+            | Self::AvailableMemoryUnknown(e)
+            | Self::MapVcpu(e)
+            | Self::StartThread(e) => Some(e),
             Self::Topology(_)
             | Self::AddressTooHigh { .. }
             | Self::NotRam { .. }
@@ -193,19 +204,6 @@ impl VmBuilder {
         allocation: RamAllocation,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, VmError> {
-        Self::with_ram_and_report(host, map, topology, allocation, canceled, &mut |_| {})
-    }
-
-    /// As `with_ram`, but tells `unchecked` why the available memory is not checked
-    /// ([`RamStatus::available_error`]), before the RAM is prepared.
-    pub(crate) fn with_ram_and_report(
-        host: &Host,
-        map: &AddressMap,
-        topology: Topology,
-        allocation: RamAllocation,
-        canceled: &dyn Fn() -> bool,
-        unchecked: &mut dyn FnMut(&str),
-    ) -> Result<Self, VmError> {
         let kvm = host.kvm();
         topology
             .check(kvm.get_max_vcpus() as u32, kvm.get_max_vcpu_id() as u32)
@@ -225,9 +223,10 @@ impl VmBuilder {
         if let Some(range) = used.into_iter().find(|r| (r.end() - 1) >> bits != 0) {
             return Err(VmError::AddressTooHigh { range, bits });
         }
+        let allocation = CheckedAllocation::new(allocation, &ranges)?;
         let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
         // Before the memslots, whose pages KVM can use at once (S-M3).
-        let ram_status = ram.prepare(allocation, canceled, unchecked)?;
+        let ram_status = ram.prepare(&allocation, canceled)?;
         // Creation can be interrupted when the host is busy.
         let fd = loop {
             match kvm.create_vm() {
