@@ -1058,6 +1058,13 @@ fn reset_during_pauses(count: u64) {
 /// Requests while a paused VM is reset. The next one cannot be built before the test wants it.
 #[test]
 fn a_resume_during_a_reset_waits_for_the_next_vm() {
+    for ends_during_build in [false, true] {
+        requests_during_a_reset(ends_during_build);
+    }
+}
+
+/// The last reset is followed by the end, at any time or while the next VM is being built.
+fn requests_during_a_reset(ends_during_build: bool) {
     use OperationError::{Busy, Ended, NotAllowed, TimedOut};
     let mut config = config(&image_with(first()), b"");
     config.ram_allocation = RamAllocation::OnDemand;
@@ -1067,8 +1074,13 @@ fn a_resume_during_a_reset_waits_for_the_next_vm() {
     });
     let (build, builds) = channel();
     build.send(()).unwrap();
-    config.add_devices = Box::new(move |_, _, _| Ok(builds.recv_timeout(TIMEOUT)?));
+    let (sender, begun) = channel();
+    config.add_devices = Box::new(move |_, _, _| {
+        sender.send(())?;
+        Ok(builds.recv_timeout(TIMEOUT)?)
+    });
     let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    begun.try_recv().unwrap();
     let handle = machine.handle();
     let result = run(machine);
     wait_until("the machine runs", || handle.has_started());
@@ -1091,14 +1103,18 @@ fn a_resume_during_a_reset_waits_for_the_next_vm() {
     build.send(()).unwrap();
     resume.join().unwrap().unwrap();
     assert_eq!(handle.state(), VmState::Running);
+    begun.try_recv().unwrap();
 
     // The end does not wait for the resume, and the resume not for the VM.
     handle.pause(TIMEOUT).unwrap();
     handle.reset().unwrap();
     let resume = resume_elsewhere();
+    if ends_during_build {
+        begun.recv_timeout(TIMEOUT).unwrap();
+    }
     assert!(handle.end());
     assert_eq!(resume.join().unwrap(), Err(Ended));
-    // If the end came before the reset, no other VM is built, and nobody receives this.
+    // If the end came before the next VM is built, there is none, and nobody receives this.
     let _ = build.send(());
     assert_requested(&result);
 
@@ -1122,8 +1138,13 @@ fn a_resume_during_a_reset_waits_for_the_next_vm() {
         "paused",
     ];
     assert_eq!(events[..expected.len()], expected);
-    // The last reset has an event if it began before the end.
-    assert!(!events[expected.len()..].contains(&"resumed"));
+    let rest = &events[expected.len()..];
+    if ends_during_build {
+        assert_eq!(rest, ["reset", "started, paused"]);
+    } else {
+        // The last reset has an event if it began before the end.
+        assert!(!rest.contains(&"resumed"), "{rest:?}");
+    }
 }
 
 /// Nearly all the time, there is no VM that could be paused.

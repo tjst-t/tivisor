@@ -130,28 +130,24 @@ impl<'a> Guest<'a> {
 
 /// When the synchronization was broken on purpose, 34 stops or fewer were enough to find it. On
 /// a busy host, there are about 10 per second.
+///
+/// No request goes back to the queue here, because those that wait for a limit begin when the
+/// device stops. `moves_lose_and_repeat_no_request`,
+/// `requests_that_were_put_back_begin_again_in_the_new_vm` and
+/// `results_without_bus_master_can_be_saved` test requests that go back.
 #[test]
 fn stops_lose_and_repeat_no_request() {
-    // More only until both kinds of stops have happened, which depends on the load.
-    let kinds = stop_and_continue(500, 1500);
-    println!("without and with requests: {kinds:?}");
-    if kinds.contains(&0) {
-        println!("NOT TESTED: one of these kinds did not happen");
-    }
+    stop_and_continue(500);
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn stops_lose_and_repeat_no_request_long() {
-    let kinds = stop_and_continue(10_000, 10_000);
-    println!("without and with requests: {kinds:?}");
-    assert!(kinds.iter().all(|&count| count > 100));
+    stop_and_continue(10_000);
 }
 
 /// Requests wait for a limit, are in flight or were not taken when the devices stop.
-/// Returns how many stops left no requests in the queue, and how many left some. There are at
-/// least `least` stops, and more until both have happened, but `most` at most.
-fn stop_and_continue(least: usize, most: usize) -> [usize; 2] {
+fn stop_and_continue(rounds: usize) {
     let (machine, state, mut devices) = two_devices();
     let ending = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -169,12 +165,29 @@ fn stop_and_continue(least: usize, most: usize) -> [usize; 2] {
         let mut guest = Guest::new(machine.first());
         let mut other = machine.device(SLOT + 1).start();
         let mut kinds = [0; 2];
-        for round in 0..most {
-            if round >= least && !kinds.contains(&0) {
-                break;
+        for round in 0..rounds {
+            // On a busy host, the threads may never leave requests, or always. So these rounds
+            // do not depend on them.
+            let leaves = [Some(false), Some(true)].get(round % 50).copied().flatten();
+            if let Some(leaves) = leaves {
+                state.limited.store(false, Ordering::SeqCst);
+                guest.device.notify(0);
+                wait_until("all requests", || {
+                    guest.collect();
+                    guest.returned == guest.offered
+                });
+                state.held.store(leaves, Ordering::SeqCst);
+                // A turn that began before that could still take the next requests.
+                let turns = state.turns.load(Ordering::SeqCst);
+                guest.device.notify(0);
+                wait_until("another turn", || {
+                    state.turns.load(Ordering::SeqCst) > turns
+                });
+                guest.offer(2 * usize::from(leaves));
+            } else {
+                state.limited.store(random.one_in(2), Ordering::SeqCst);
+                guest.offer(random.within(0..5) as usize);
             }
-            state.limited.store(random.one_in(2), Ordering::SeqCst);
-            guest.offer(random.within(0..5) as usize);
             other.offer_buffer(0, 64);
             machine.device(SLOT + 1).notify(0);
             (0..random.within(0..10)).for_each(|_| std::thread::yield_now());
@@ -191,11 +204,14 @@ fn stop_and_continue(least: usize, most: usize) -> [usize; 2] {
             let interrupts = guest.device.messages();
             assert!(interrupts.iter().all(|&data| data == 0x41));
             assert!(guest.queue.next_used == before || !interrupts.is_empty());
-            kinds[usize::from(guest.free.len() < 8)] += 1;
+            let left = guest.free.len() < 8;
+            kinds[usize::from(left)] += 1;
+            assert!(leaves.is_none_or(|leaves| leaves == left));
             if let Some(ram) = ram {
                 (0..100).for_each(|_| std::thread::yield_now());
                 assert!(snapshot(&machine) == ram, "RAM changed during a stop");
             }
+            state.held.store(false, Ordering::SeqCst);
             drop(stopped);
             if other.used_index() != other.next_used {
                 other.wait_for_used();
@@ -207,8 +223,9 @@ fn stop_and_continue(least: usize, most: usize) -> [usize; 2] {
         drop(end);
         kernel.join().unwrap();
         guest.finish(&state);
-        kinds
-    })
+        println!("without and with requests: {kinds:?}");
+        assert!(!kinds.contains(&0), "{kinds:?}");
+    });
 }
 
 /// Whatever else is asked of a stopped device, it does not touch RAM and sends nothing.

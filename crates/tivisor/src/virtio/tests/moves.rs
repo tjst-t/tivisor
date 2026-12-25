@@ -175,6 +175,14 @@ fn a_driver_can_continue_after_each_of_its_steps() {
     }
 }
 
+/// What the disk has to save in some moves. In the others, it depends on the threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    Nothing,
+    PutBack,
+    Ended,
+}
+
 /// Moves a VM whose guest uses both devices. Requests wait for a limit, are in flight, have
 /// failed or were not taken when the devices stop, and the guest can forbid access to RAM.
 fn move_often(moves: usize) {
@@ -185,14 +193,32 @@ fn move_often(moves: usize) {
     let mut kinds = [0; 4];
     let first = Guest::new(machine.first());
     let mut parts = first.into_parts();
-    for _ in 0..moves {
+    for round in 0..moves {
         let mut guest = Guest::from_parts(machine.first(), parts);
-        state.limited.store(random.one_in(2), Ordering::SeqCst);
-        guest.offer(random.within(0..5) as usize);
+        // On a busy host, the threads may never leave one of these.
+        let left = [Left::Nothing, Left::PutBack, Left::Ended];
+        let left = left.get(round % 50).copied();
+        if let Some(left) = left {
+            wait_until("all requests", || {
+                for _ in 0..state.in_flight() {
+                    state.finish_one();
+                    finished += 1;
+                }
+                guest.collect();
+                guest.returned == guest.offered
+            });
+            if left != Left::Nothing {
+                guest.offer(2);
+                wait_until("the requests", || state.in_flight() == 2);
+            }
+        } else {
+            state.limited.store(random.one_in(2), Ordering::SeqCst);
+            guest.offer(random.within(0..5) as usize);
+        }
         other.offer_buffer(0, 64);
         machine.device(SLOT + 1).notify(0);
         (0..random.within(0..10)).for_each(|_| std::thread::yield_now());
-        let forbids = random.one_in(4);
+        let forbids = left.map_or_else(|| random.one_in(4), |left| left == Left::Ended);
         let stopped = std::thread::scope(|scope| {
             let stop = scope.spawn(|| {
                 if forbids {
@@ -200,9 +226,18 @@ fn move_often(moves: usize) {
                 }
                 devices.stop(TIMEOUT).unwrap()
             });
+            if left == Some(Left::Ended) {
+                // Before that, the requests could still return to the guest.
+                machine.first().wait_for_stop_during_io();
+            }
             wait_until("the stop", || {
                 if state.in_flight() > 0 {
-                    if random.one_in(4) {
+                    let fails = match left {
+                        None => random.one_in(4),
+                        // The second one ends, so the first one cannot go back to the ring.
+                        Some(left) => left == Left::PutBack && state.in_flight() == 2,
+                    };
+                    if fails {
                         state.fail_one();
                     } else {
                         state.finish_one();
@@ -218,6 +253,13 @@ fn move_often(moves: usize) {
         machine.end();
         drop(stopped);
         let queue = disk(&mut saved).rings[0].clone().unwrap();
+        let is_expected = match left {
+            None => true,
+            Some(Left::Nothing) => queue.put_back.is_empty() && queue.ended.is_empty(),
+            Some(Left::PutBack) => queue.put_back.len() == 1,
+            Some(Left::Ended) => queue.ended.len() == 2,
+        };
+        assert!(is_expected, "{left:?}: {queue:?}");
         kinds[0] += usize::from(queue.put_back.is_empty() && queue.ended.is_empty());
         kinds[1] += usize::from(!queue.put_back.is_empty());
         kinds[2] += usize::from(!queue.ended.is_empty());
@@ -240,10 +282,8 @@ fn move_often(moves: usize) {
         assert_eq!(other.wait_for_used(), (0, 64));
     }
     println!("nothing left, put back, ended, not at the beginning of the ring: {kinds:?}");
-    // This depends on the speed of the threads, so it is no failure.
-    if kinds.contains(&0) {
-        println!("NOT TESTED: a kind of state did not occur");
-    }
+    // Two moves that follow each other have different places in the ring.
+    assert!(!kinds.contains(&0), "{kinds:?}");
     let mut guest = Guest::from_parts(machine.first(), parts);
     guest.device.notify(0);
     wait_until("all requests", || {
