@@ -1,9 +1,14 @@
-//! ACPI tables for guests without firmware (S-K3, S-A1).
+//! ACPI tables (S-K3, S-A1).
+//!
+//! Without firmware, the VMM puts them into RAM ([`tables`]). Firmware wants to choose the place
+//! itself, so it gets files instead ([`firmware_files`]).
 //!
 //! They describe only hardware that exists: the interrupt controllers, the power
 //! management, the real-time clock, the PCI root and the VM Generation ID. The layouts
 //! come from the ACPI specification, chapter 5.2, and the encoding of the DSDT from
 //! chapter 20. The MCFG is defined in the PCI Firmware Specification.
+
+use std::ops::Range;
 
 use crate::address_map::{AddressMap, IOAPIC, LAPIC, PCI_CONFIG, RegionKind};
 use crate::aml::{self, Window};
@@ -16,9 +21,10 @@ use crate::power::{
 };
 use crate::range_map::AddressRange;
 use crate::rtc;
+use crate::table_loader::{self, Commands};
 use crate::vmgenid;
 
-/// Where the tables are. Guests search this range for the RSDP, on 16-byte
+/// Where the tables are without firmware. Guests search this range for the RSDP, on 16-byte
 /// boundaries.
 pub(crate) const START: u64 = 0xe_0000;
 
@@ -26,7 +32,14 @@ const OEM_ID: &[u8; 6] = b"TIVISR";
 const OEM_TABLE_ID: &[u8; 8] = b"TIVISOR ";
 const CREATOR_ID: &[u8; 4] = b"TIVI";
 const HEADER_LEN: usize = 36;
+/// The checksum in the header.
+const CHECKSUM: usize = 9;
 const RSDP_LEN: usize = 36;
+/// Every table begins at a multiple of this. The FACS needs it.
+const ALIGNMENT: usize = 64;
+
+/// The name of the file with the tables for firmware.
+const TABLES_FILE: &str = "etc/acpi/tables";
 
 /// Buses that MMCONFIG has room for. Each needs 1 MiB.
 const PCI_BUSES: AddressRange = AddressRange::constant(0, PCI_CONFIG.len() >> 20);
@@ -35,24 +48,109 @@ const PCI_BUSES: AddressRange = AddressRange::constant(0, PCI_CONFIG.len() >> 20
 /// at [`START`] and begins with the RSDP. `has_generation_id` tells whether the VM has a VM
 /// Generation ID.
 pub(crate) fn tables(apic_ids: &[u32], map: &AddressMap, has_generation_id: bool) -> Vec<u8> {
-    let mut tables = vec![0; RSDP_LEN];
-    // Returns the address of the table. The FACS needs the alignment.
-    let mut add = |table: &[u8]| {
-        tables.resize(tables.len().next_multiple_of(64), 0);
-        let address = START as u32 + tables.len() as u32;
-        tables.extend(table);
-        address
-    };
-    let facs = add(&facs());
-    let dsdt = add(&dsdt(map, has_generation_id));
-    let listed = [
-        add(&fadt(facs, dsdt, apic_ids.len())),
-        add(&madt(apic_ids)),
-        add(&mcfg()),
-    ];
-    let xsdt = add(&xsdt(&listed));
-    tables[..RSDP_LEN].copy_from_slice(&rsdp(xsdt));
-    tables
+    const BEFORE: usize = RSDP_LEN.next_multiple_of(ALIGNMENT);
+    let start = START + BEFORE as u64;
+    let tables = Tables::new(apic_ids, map, has_generation_id);
+    let mut result = rsdp(start + tables.xsdt as u64).to_vec();
+    result.resize(BEFORE, 0);
+    result.extend(tables.at(start));
+    result
+}
+
+/// The files from which UEFI firmware takes the tables: their names and contents, in the order in
+/// which the configuration device should have them. `map` must be [`AddressMap::uefi`], because the
+/// windows for BARs come from it.
+///
+/// There is no RSDP, because the firmware makes its own one, and a new XSDT. A VM Generation ID is
+/// not described, because it has no place in these VMs yet.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when a VM can start from firmware")
+)]
+pub(crate) fn firmware_files(apic_ids: &[u32], map: &AddressMap) -> [(&'static str, Vec<u8>); 2] {
+    let tables = Tables::new(apic_ids, map, false);
+    let mut commands = Commands::default();
+    commands.load(TABLES_FILE, ALIGNMENT as u32);
+    for &(offset, width) in &tables.pointers {
+        commands.add_address(TABLES_FILE, offset as u32, width as u8, TABLES_FILE);
+    }
+    // After the addresses, which are part of the sums.
+    for Range { start, end } in &tables.without_checksum {
+        let (start, len) = (*start as u32, (end - start) as u32);
+        commands.set_checksum(TABLES_FILE, start + CHECKSUM as u32, start, len);
+    }
+    [
+        (TABLES_FILE, tables.content),
+        (table_loader::FILE, commands.finish()),
+    ]
+}
+
+/// All tables except the RSDP, before it is known where they will be.
+struct Tables {
+    content: Vec<u8>,
+    /// The offsets and widths of the fields that point to a table. They contain its offset
+    /// instead of its address.
+    pointers: Vec<(usize, usize)>,
+    /// The tables with such fields. Their checksums are still zero.
+    without_checksum: Vec<Range<usize>>,
+    /// The offset of the XSDT.
+    xsdt: usize,
+}
+
+impl Tables {
+    fn new(apic_ids: &[u32], map: &AddressMap, has_generation_id: bool) -> Self {
+        let mut tables = Self {
+            content: Vec::new(),
+            pointers: Vec::new(),
+            without_checksum: Vec::new(),
+            xsdt: 0,
+        };
+        let facs = tables.add(&facs(), &[]);
+        let dsdt = tables.add(&dsdt(map, has_generation_id), &[]);
+        let fadt = fadt(facs as u32, dsdt as u32, apic_ids.len());
+        let listed = [
+            tables.add(&fadt, &FADT_POINTERS),
+            tables.add(&madt(apic_ids), &[]),
+            tables.add(&mcfg(), &[]),
+        ];
+        let entries: [_; 3] = std::array::from_fn(|i| (HEADER_LEN + i * 8, 8));
+        tables.xsdt = tables.add(&xsdt(&listed), &entries);
+        tables
+    }
+
+    /// Adds a table and returns its offset. `pointers` are the fields that contain offsets of
+    /// other tables.
+    fn add(&mut self, table: &[u8], pointers: &[(usize, usize)]) -> usize {
+        let start = self.content.len().next_multiple_of(ALIGNMENT);
+        self.content.resize(start, 0);
+        self.content.extend(table);
+        if !pointers.is_empty() {
+            let pointers = pointers
+                .iter()
+                .map(|&(offset, width)| (start + offset, width));
+            self.pointers.extend(pointers);
+            self.content[start + CHECKSUM] = 0;
+            self.without_checksum.push(start..self.content.len());
+        }
+        start
+    }
+
+    /// The tables for this address. This does the same as the commands for firmware.
+    fn at(self, start: u64) -> Vec<u8> {
+        let mut content = self.content;
+        for (offset, width) in self.pointers {
+            let field = &mut content[offset..offset + width];
+            let mut target = [0; 8];
+            target[..width].copy_from_slice(field);
+            let target = start + u64::from_le_bytes(target);
+            field.copy_from_slice(&target.to_le_bytes()[..width]);
+        }
+        for table in self.without_checksum {
+            let table = &mut content[table];
+            table[CHECKSUM] = checksum(table);
+        }
+        content
+    }
 }
 
 /// The byte that makes the sum of all bytes zero.
@@ -62,7 +160,7 @@ fn checksum(data: &[u8]) -> u8 {
         .wrapping_neg()
 }
 
-fn rsdp(xsdt: u32) -> [u8; RSDP_LEN] {
+fn rsdp(xsdt: u64) -> [u8; RSDP_LEN] {
     let mut rsdp = [0; RSDP_LEN];
     let mut put = |offset: usize, data: &[u8]| {
         rsdp[offset..offset + data.len()].copy_from_slice(data);
@@ -71,7 +169,7 @@ fn rsdp(xsdt: u32) -> [u8; RSDP_LEN] {
     put(9, OEM_ID);
     put(15, &[2]); // revision
     put(20, &(RSDP_LEN as u32).to_le_bytes());
-    put(24, &u64::from(xsdt).to_le_bytes());
+    put(24, &xsdt.to_le_bytes());
     rsdp[8] = checksum(&rsdp[..20]);
     rsdp[32] = checksum(&rsdp);
     rsdp
@@ -89,12 +187,12 @@ fn table(signature: &[u8; 4], revision: u8, content: &[u8]) -> Vec<u8> {
     table.extend(CREATOR_ID);
     table.extend(1u32.to_le_bytes());
     table.extend(content);
-    table[9] = checksum(&table);
+    table[CHECKSUM] = checksum(&table);
     table
 }
 
-fn xsdt(tables: &[u32]) -> Vec<u8> {
-    let addresses: Vec<_> = tables.iter().map(|&t| u64::from(t).to_le_bytes()).collect();
+fn xsdt(tables: &[usize]) -> Vec<u8> {
+    let addresses: Vec<_> = tables.iter().map(|&t| (t as u64).to_le_bytes()).collect();
     table(b"XSDT", 1, addresses.as_flattened())
 }
 
@@ -107,6 +205,10 @@ fn facs() -> [u8; 64] {
     facs[32] = 2; // version
     facs
 }
+
+/// The offsets and widths of the addresses in the FADT: of the FACS, and two of the DSDT.
+/// Because of the short ones, all tables have to be below 4 GiB.
+const FADT_POINTERS: [(usize, usize); 3] = [(36, 4), (40, 4), (140, 8)];
 
 /// The fixed hardware (S-A1, S-A2).
 ///
@@ -327,6 +429,8 @@ fn madt(apic_ids: &[u32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod firmware;
 
     fn sum(data: &[u8]) -> u8 {
         data.iter().fold(0, |sum, b| sum.wrapping_add(*b))

@@ -71,6 +71,7 @@ pub mod saved;
 mod seccomp;
 pub mod serial;
 pub mod stop;
+mod table_loader;
 pub mod topology;
 pub mod vcpu;
 pub mod vcpu_state;
