@@ -17,6 +17,7 @@ use std::fmt;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kvm_bindings::{KVM_CLOCK_HOST_TSC, KVM_CLOCK_REALTIME, KVM_CLOCK_TSC_STABLE, kvm_clock_data};
@@ -435,12 +436,18 @@ pub struct VcpuClock {
 /// The moment to which a [`ClockState`] belongs, and the timers at about that time.
 #[derive(Debug, Clone)]
 pub struct ClockMoment {
+    /// Different for all moments of this process, but the same for clones.
+    id: u64,
     /// Before and after the clocks were read.
     time: [Instant; 2],
     vcpus: Arc<[VcpuClock]>,
 }
 
 impl ClockMoment {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// What was read from this vCPU, and the least time that has passed from there until the
     /// moment of the clocks. `None` if the clocks belong to another VM.
     pub(crate) fn of(&self, vm: u64, vcpu: u32) -> Option<(&VcpuClock, Duration)> {
@@ -449,21 +456,21 @@ impl ClockMoment {
     }
 
     /// Fails if these are not the states of all vCPUs of this VM, in the order of their IDs, or
-    /// if one of them ran between this moment and its state.
+    /// if they belong to another moment. That can be in the same pause, but the timers in the
+    /// states would not fit to the clocks. A vCPU that has run in between has no such state.
     pub(crate) fn check_states(&self, vm: u64, states: &[StateAtClocks]) -> Result<(), VmError> {
         if states.len() != self.vcpus.len() {
             let (vcpus, values) = (self.vcpus.len(), states.len());
             return Err(VmError::VcpuCount { vcpus, values });
         }
-        let pairs = || self.vcpus.iter().zip(states);
         let is_same = |(known, state): (&VcpuClock, &StateAtClocks)| {
             (known.vm, known.vcpu) == (vm, state.id) && state.vm() == vm
         };
-        if !pairs().all(is_same) {
+        if !self.vcpus.iter().zip(states).all(is_same) {
             return Err(VmError::OtherVcpus);
         }
-        if !pairs().all(|(known, state)| known.runs == state.runs()) {
-            return Err(VmError::OtherRun);
+        if states.iter().any(|state| state.moment() != self.id) {
+            return Err(VmError::OtherClocks);
         }
         Ok(())
     }
@@ -611,7 +618,9 @@ pub(crate) fn read(
     let before = Instant::now();
     let frequency = vm.tsc_frequency().ok_or(ClockError::UnknownFrequency)?;
     let reading = Reading::take(vm.fd(), &frequency)?;
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
     let moment = ClockMoment {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         time: [before, Instant::now()],
         vcpus: vcpus.into(),
     };

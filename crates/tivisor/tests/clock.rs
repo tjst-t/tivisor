@@ -882,7 +882,36 @@ fn an_ioapic_is_not_saved_with_states_of_another_run() {
     }
     for (moment, states) in [(&new, &old_states), (&old, &new_states)] {
         let result = stopped.state(moment, states);
-        assert!(matches!(result, Err(VmError::OtherRun)), "{result:?}");
+        assert!(matches!(result, Err(VmError::OtherClocks)), "{result:?}");
+    }
+}
+
+/// The timers in the states are as at the moment of their clocks. With other clocks, they would
+/// be wrong by the time between the two.
+#[test]
+fn an_ioapic_is_not_saved_with_states_of_other_clocks_of_the_same_pause() {
+    let mut guest = Guest::that_looks(2, None, |_, _| {});
+    guest.run(1);
+    let [first, second] = [(); 2].map(|()| clocks(&guest.vm, &guest.vcpus).1);
+    // The order in which the clocks and the states are read does not matter.
+    let [of_first, of_second] = [&first, &second].map(|moment| {
+        let states = guest.vcpus.iter().map(|v| v.state_since(moment).unwrap());
+        states.collect::<Vec<_>>()
+    });
+    let mixed = [of_first[0].clone(), of_second[1].clone()];
+    let stopped = guest.vm.interrupts().stop();
+    let state = |moment: &ClockMoment, states: &[StateAtClocks]| stopped.state(moment, states);
+    assert!(state(&first, &of_first).is_ok());
+    assert!(state(&first.clone(), &of_first).is_ok());
+    assert!(state(&second, &of_second).is_ok());
+    for (moment, states) in [
+        (&second, &of_first[..]),
+        (&first, &of_second),
+        (&first, &mixed),
+        (&second, &mixed),
+    ] {
+        let result = state(moment, states);
+        assert!(matches!(result, Err(VmError::OtherClocks)), "{result:?}");
     }
 }
 

@@ -303,7 +303,7 @@ impl StoppedInterrupts {
     /// of all vCPUs in the order of their IDs.
     ///
     /// The vCPUs must have been stopped first, then the devices, and then the timer. States of
-    /// another VM, or from before or after another run, are errors.
+    /// another VM, or that were read with other clocks, are errors.
     ///
     /// KVM can keep the report of an EOI until the vCPU runs again, and no state that can be
     /// saved has it. In another VM, the input would wait for it forever. So this looks for the

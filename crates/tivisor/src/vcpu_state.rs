@@ -254,8 +254,8 @@ impl VcpuState {
 pub struct StateAtClocks {
     /// The VM, by [`VmKeepAlive::id`](crate::vm::VmKeepAlive::id).
     vm: u64,
-    /// [`Vcpu::runs`] at that time.
-    runs: u64,
+    /// The moment, by [`ClockMoment::id`].
+    moment: u64,
     state: VcpuState,
 }
 
@@ -264,8 +264,8 @@ impl StateAtClocks {
         self.vm
     }
 
-    pub(crate) fn runs(&self) -> u64 {
-        self.runs
+    pub(crate) fn moment(&self) -> u64 {
+        self.moment
     }
 
     /// The state without its origin, for the saved data.
@@ -345,7 +345,7 @@ impl Vcpu {
         check_items(&state)?;
         Ok(StateAtClocks {
             vm: known.vm,
-            runs: known.runs,
+            moment: clocks.id(),
             state,
         })
     }
