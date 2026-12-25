@@ -1,0 +1,282 @@
+//! One connection: receives a request, gets the answer and sends it, and then the next one.
+
+use std::io::{self, ErrorKind};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+use super::descriptors::{Closer, Descriptor, receive};
+use super::rate::Rate;
+use super::request::Answer;
+use crate::json::MESSAGE_SIZE;
+
+/// How long a client may take, and how much it may ask for.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    /// From the first byte of a request to the last one.
+    pub(super) request: Duration,
+    /// Until all of a reply is taken.
+    pub(super) reply: Duration,
+    /// Without a request.
+    pub(super) idle: Duration,
+    /// Requests of one connection in a second. The same number is possible at once.
+    pub(super) requests: u32,
+    /// The same for all together. New connections count too.
+    pub(super) all_requests: u32,
+}
+
+impl Limits {
+    pub(super) const DEFAULT: Self = Self {
+        request: Duration::from_secs(10),
+        reply: Duration::from_secs(10),
+        idle: Duration::from_secs(5 * 60),
+        requests: 50,
+        all_requests: 200,
+    };
+}
+
+/// How long a connection waits after a part of a request. Otherwise a client that sends single
+/// bytes would keep the thread busy, because only whole requests count for the rate.
+pub(super) const PAUSE: Duration = Duration::from_millis(10);
+
+/// What all connections share.
+pub(super) struct Shared {
+    pub(super) limits: Limits,
+    pub(super) rate: Rate,
+    pub(super) closer: Closer,
+    /// Does what a message asks for. The flag tells whether descriptors came with it.
+    pub(super) answer: fn(&[u8], bool) -> Answer,
+}
+
+/// When [`Connection::step`] has to be called again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Next {
+    /// After all others had their turn.
+    Now,
+    /// When the client has sent something, and at the latest at this time.
+    Readable(Instant),
+    /// When there is room for more of the reply, and at the latest at this time.
+    Writable(Instant),
+    /// Not before this time.
+    At(Instant),
+}
+
+/// The connection has to be closed, which happens when it is dropped.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Closed;
+
+#[derive(Debug)]
+enum State {
+    Receiving {
+        deadline: Instant,
+    },
+    /// There is a complete request, but there were too many before it.
+    Delayed {
+        until: Instant,
+    },
+    Sending {
+        reply: Vec<u8>,
+        sent: usize,
+        deadline: Instant,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct Connection {
+    socket: OwnedFd,
+    /// The first `filled` bytes were received. The first of them begins a request.
+    input: Box<[u8]>,
+    filled: usize,
+    /// There is no NUL before this position.
+    searched: usize,
+    /// They came with the first request in `input`.
+    descriptors: Vec<Descriptor>,
+    rate: Rate,
+    state: State,
+}
+
+impl AsFd for Connection {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.socket.as_fd()
+    }
+}
+
+impl Connection {
+    pub(super) fn new(socket: OwnedFd, limits: &Limits, now: Instant) -> Self {
+        Self {
+            socket,
+            input: vec![0; MESSAGE_SIZE].into(),
+            filled: 0,
+            searched: 0,
+            descriptors: Vec::new(),
+            rate: Rate::new(limits.requests, limits.requests, now),
+            state: State::Receiving {
+                deadline: now + limits.idle,
+            },
+        }
+    }
+
+    /// Does the next part of the work, without waiting. That is not more than one request, so
+    /// that the other connections get their turn.
+    ///
+    /// The deadlines only count after that. If this thread is late, what the client has sent in
+    /// time is still used.
+    pub(super) fn step(&mut self, shared: &mut Shared, now: Instant) -> Result<Next, Closed> {
+        match &self.state {
+            State::Receiving { .. } => self.receive(shared, now),
+            State::Delayed { until } if now < *until => Ok(Next::At(*until)),
+            State::Delayed { .. } => self.answer(shared, now),
+            State::Sending { .. } => self.send(shared, now),
+        }
+    }
+
+    /// The length of the first request without its NUL byte, if all of it is there.
+    fn request_length(&mut self) -> Option<usize> {
+        let new = &self.input[self.searched..self.filled];
+        let position = new.iter().position(|&byte| byte == 0);
+        self.searched += position.unwrap_or(new.len());
+        position.map(|_| self.searched)
+    }
+
+    fn receive(&mut self, shared: &mut Shared, now: Instant) -> Result<Next, Closed> {
+        if self.request_length().is_none() {
+            let was_empty = self.filled == 0;
+            let has_received = self.receive_more(&shared.closer)?;
+            if self.request_length().is_none() {
+                if self.filled == self.input.len() {
+                    // Longer than a request may be.
+                    return Err(Closed);
+                }
+                if was_empty && self.filled != 0 {
+                    self.begin_receiving(&shared.limits, now);
+                }
+                return match self.state {
+                    State::Receiving { deadline } if now < deadline => Ok(match has_received {
+                        true => Next::At(now + PAUSE),
+                        false => Next::Readable(deadline),
+                    }),
+                    _ => Err(Closed),
+                };
+            }
+        }
+        let wait = self.rate.count(now).max(shared.rate.count(now));
+        if !wait.is_zero() {
+            let until = now + wait;
+            self.state = State::Delayed { until };
+            return Ok(Next::At(until));
+        }
+        self.answer(shared, now)
+    }
+
+    /// Waits for the rest of a request, or for the next one.
+    fn begin_receiving(&mut self, limits: &Limits, now: Instant) {
+        // Only the time in which the client could send counts, not the one before a reply.
+        let limit = if self.filled == 0 {
+            limits.idle
+        } else {
+            limits.request
+        };
+        self.state = State::Receiving {
+            deadline: now + limit,
+        };
+    }
+
+    /// Receives once. Returns whether there was anything. Fails if the client has closed its side
+    /// or breaks a rule.
+    fn receive_more(&mut self, closer: &Closer) -> Result<bool, Closed> {
+        let received = match receive(&self.socket, &mut self.input[self.filled..], closer) {
+            Ok(received) => received,
+            Err(e) if is_temporary(&e) => return Ok(false),
+            Err(_) => return Err(Closed),
+        };
+        // From here on, the descriptors are closed wherever this ends.
+        if received.is_truncated || received.length == 0 {
+            return Err(Closed);
+        }
+        let new = &self.input[self.filled..][..received.length];
+        if !received.descriptors.is_empty() {
+            // The kernel can return the descriptors together with bytes that were sent before
+            // or after them. They only belong to a request for sure if there is no other one
+            // that they could belong to (5.1).
+            let is_only_request = !new[..new.len() - 1].contains(&0);
+            if self.filled != 0 || !is_only_request {
+                return Err(Closed);
+            }
+            self.descriptors = received.descriptors;
+        }
+        self.filled += received.length;
+        Ok(true)
+    }
+
+    /// Does what the first request asks for. All of it has to be there.
+    fn answer(&mut self, shared: &mut Shared, now: Instant) -> Result<Next, Closed> {
+        let length = self.request_length().ok_or(Closed)?;
+        let descriptors = std::mem::take(&mut self.descriptors);
+        let answer = (shared.answer)(&self.input[..length], !descriptors.is_empty());
+        // No method uses any.
+        drop(descriptors);
+        self.input.copy_within(length + 1..self.filled, 0);
+        self.filled -= length + 1;
+        self.searched = 0;
+        match answer {
+            Answer::Close => Err(Closed),
+            Answer::Nothing => {
+                self.begin_receiving(&shared.limits, now);
+                Ok(Next::Now)
+            }
+            Answer::Reply(reply) => {
+                self.state = State::Sending {
+                    reply,
+                    sent: 0,
+                    deadline: now + shared.limits.reply,
+                };
+                self.send(shared, now)
+            }
+        }
+    }
+
+    fn send(&mut self, shared: &mut Shared, now: Instant) -> Result<Next, Closed> {
+        let State::Sending {
+            reply,
+            sent,
+            deadline,
+        } = &mut self.state
+        else {
+            return Err(Closed);
+        };
+        match send(&self.socket, &reply[*sent..]) {
+            Ok(length) => *sent += length,
+            Err(e) if is_temporary(&e) => {}
+            // Usually, the client is gone.
+            Err(_) => return Err(Closed),
+        }
+        if *sent < reply.len() {
+            return match now < *deadline {
+                true => Ok(Next::Writable(*deadline)),
+                false => Err(Closed),
+            };
+        }
+        self.begin_receiving(&shared.limits, now);
+        Ok(Next::Now)
+    }
+}
+
+/// Flags of `sendto`. It never waits, and there is no signal if the client is gone.
+pub(super) const SEND_FLAGS: libc::c_int = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+
+/// Sends as much as there is room for.
+fn send(socket: &OwnedFd, data: &[u8]) -> io::Result<usize> {
+    // SAFETY: the buffer is valid for the given length.
+    let length = unsafe {
+        libc::send(
+            socket.as_raw_fd(),
+            data.as_ptr().cast(),
+            data.len(),
+            SEND_FLAGS,
+        )
+    };
+    usize::try_from(length).map_err(|_| io::Error::last_os_error())
+}
+
+pub(super) fn is_temporary(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+}

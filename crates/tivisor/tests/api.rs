@@ -1,0 +1,801 @@
+//! The socket of `tivisor run --api`, with the real program. What does not need a VM is tested
+//! in `src/api/tests.rs`.
+
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[macro_use]
+mod common;
+#[path = "common/boot.rs"]
+mod boot;
+#[path = "common/descriptors.rs"]
+mod descriptors;
+use boot::bzimage;
+use descriptors::send_descriptors;
+
+/// Only for something that has gone wrong, also on a busy host.
+const TIMEOUT: Duration = Duration::from_secs(600);
+
+const SERVICE: &str = "org.varlink.service";
+const VM: &str = "io.github.tjst-t.tivisor.vm0";
+const DEFINITION: &str =
+    include_str!("../../../docs/spec/02-management-api/io.github.tjst-t.tivisor.vm0.varlink");
+
+// Prints a character again and again, with pauses.
+machine_code!(
+    tick,
+    "mov edx, 0x3f8",
+    "mov al, 0x2e",
+    "2: out dx, al",
+    "mov ecx, 100000",
+    "3: dec ecx",
+    "jnz 3b",
+    "jmp 2b",
+);
+
+// Prints a character and resets the VM.
+machine_code!(
+    reset,
+    "mov edx, 0x3f8",
+    "mov al, 0x2e",
+    "out dx, al",
+    "mov edx, 0xcf9",
+    "mov al, 0x06",
+    "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
+// Turns the power off.
+machine_code!(
+    power_off,
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
+/// A new directory that is deleted at the end.
+struct Directory(PathBuf);
+
+impl Directory {
+    fn new() -> Self {
+        let output = Command::new("mktemp").arg("-d").output().unwrap();
+        assert!(output.status.success());
+        Self(String::from_utf8(output.stdout).unwrap().trim_end().into())
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.0.join("api")
+    }
+
+    fn kernel(&self, code: &[u8]) -> PathBuf {
+        let path = self.0.join("kernel");
+        fs::write(&path, bzimage(code)).unwrap();
+        path
+    }
+
+    /// A kernel that `tivisor` waits for until the test writes it.
+    fn kernel_pipe(&self) -> PathBuf {
+        let path = self.0.join("kernel");
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name is a valid string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        path
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `tivisor run` with a socket. It is killed if the test fails.
+struct Vmm {
+    process: Child,
+    socket: PathBuf,
+    /// How much the guest has printed.
+    printed: Arc<AtomicU64>,
+}
+
+impl Vmm {
+    fn start(socket: &Path, kernel: &Path) -> Self {
+        Self::start_with(&["--api".as_ref(), socket], socket, kernel)
+    }
+
+    fn start_with(arguments: &[&Path], socket: &Path, kernel: &Path) -> Self {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_tivisor"))
+            .args(["run", "--cpus=1", "--memory-mib=64", "--kernel"])
+            .arg(kernel)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = process.stdout.take().unwrap();
+        let printed = Arc::<AtomicU64>::default();
+        let counter = Arc::clone(&printed);
+        thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(length @ 1..) = output.read(&mut buffer) {
+                counter.fetch_add(length as u64, Ordering::Relaxed);
+            }
+        });
+        Self {
+            process,
+            socket: socket.into(),
+            printed,
+        }
+    }
+
+    /// Waits until the condition is true. The process must not end before that.
+    #[track_caller]
+    fn wait_until(&mut self, what: &str, mut condition: impl FnMut(&Self) -> bool) {
+        let start = Instant::now();
+        while !condition(self) {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                panic!("{what}: {status}, {}", self.errors());
+            }
+            assert!(start.elapsed() < TIMEOUT, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Connects as soon as the socket is there.
+    #[track_caller]
+    fn first_connection(&mut self) -> UnixStream {
+        self.wait_until("the socket", |vmm| UnixStream::connect(&vmm.socket).is_ok());
+        connect(&self.socket).unwrap()
+    }
+
+    /// Waits until the guest does something.
+    #[track_caller]
+    fn wait_for_guest(&mut self) {
+        let before = self.printed.load(Ordering::Relaxed);
+        self.wait_until("the guest continues", |vmm| {
+            vmm.printed.load(Ordering::Relaxed) > before
+        });
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: the process was not waited for yet, so the ID is still its own.
+        assert_eq!(unsafe { libc::kill(self.process.id() as i32, signal) }, 0);
+    }
+
+    fn wait(&mut self) -> ExitStatus {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return status;
+            }
+            assert!(start.elapsed() < TIMEOUT, "the process does not end");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The messages, after the process has ended.
+    fn errors(&mut self) -> String {
+        let mut text = Vec::new();
+        let errors = self.process.stderr.as_mut().unwrap();
+        errors.read_to_end(&mut text).unwrap();
+        String::from_utf8(text).unwrap()
+    }
+
+    fn proc(&self, name: &str) -> PathBuf {
+        format!("/proc/{}/{name}", self.process.id()).into()
+    }
+
+    /// The numbers of the open descriptors.
+    fn descriptors(&self) -> BTreeSet<u64> {
+        let entries = fs::read_dir(self.proc("fd")).unwrap();
+        entries
+            .map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    /// What the open descriptors are of, as `/proc` names it.
+    fn files(&self) -> Vec<String> {
+        let links = self.descriptors().into_iter();
+        // Some can be closed in the meantime.
+        links
+            .filter_map(|number| fs::read_link(self.proc(&format!("fd/{number}"))).ok())
+            .map(|link| link.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The open descriptors when the VM runs and there is no connection.
+    #[track_caller]
+    fn descriptors_without_clients(&mut self) -> BTreeSet<u64> {
+        self.wait_for_guest();
+        // Only the one that listens is left.
+        self.wait_until("the connections are closed", |vmm| {
+            let files = vmm.files();
+            files.iter().filter(|f| f.starts_with("socket:")).count() == 1
+        });
+        self.descriptors()
+    }
+
+    /// The directories in `/proc` of the threads with this name.
+    fn threads(&self, name: &str) -> Vec<PathBuf> {
+        let entries = fs::read_dir(self.proc("task")).unwrap();
+        let paths = entries.map(|e| e.unwrap().path());
+        paths
+            .filter(|path| {
+                let comm = fs::read_to_string(path.join("comm"));
+                comm.is_ok_and(|comm| comm.trim_end() == name)
+            })
+            .collect()
+    }
+}
+
+impl Drop for Vmm {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn connect(path: &Path) -> io::Result<UnixStream> {
+    let client = UnixStream::connect(path)?;
+    client.set_read_timeout(Some(TIMEOUT))?;
+    client.set_write_timeout(Some(TIMEOUT))?;
+    Ok(client)
+}
+
+fn request(method: &str) -> Vec<u8> {
+    format!("{{\"method\":\"{method}\"}}\0").into()
+}
+
+/// Receives one reply. An error means that the connection was closed.
+fn receive(client: &mut UnixStream) -> io::Result<String> {
+    let mut reply = Vec::new();
+    let mut byte = [0];
+    loop {
+        client.read_exact(&mut byte)?;
+        if byte == [0] {
+            return Ok(String::from_utf8(reply).unwrap());
+        }
+        reply.push(byte[0]);
+    }
+}
+
+fn call(client: &mut UnixStream, request: &[u8]) -> io::Result<String> {
+    client.write_all(request)?;
+    receive(client)
+}
+
+#[track_caller]
+fn check_info(client: &mut UnixStream) {
+    let info = call(client, &request("org.varlink.service.GetInfo")).unwrap();
+    assert!(
+        info.starts_with(r#"{"parameters":{"vendor":"TiVisor","#),
+        "{info}"
+    );
+}
+
+/// Whether a new connection gets a reply.
+fn works(socket: &Path) -> bool {
+    let info = request("org.varlink.service.GetInfo");
+    connect(socket)
+        .and_then(|mut c| call(&mut c, &info))
+        .is_ok()
+}
+
+#[test]
+fn the_api_works_before_the_vm_exists_and_until_the_power_is_off() {
+    let files = Directory::new();
+    let (socket, kernel) = (files.socket(), files.kernel_pipe());
+    let mut vmm = Vmm::start(&socket, &kernel);
+    let mut client = vmm.first_connection();
+    check_info(&mut client);
+    let metadata = fs::metadata(&socket).unwrap();
+    assert!(metadata.file_type().is_socket());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    // Only now, the VM can start.
+    let mut pipe = None;
+    vmm.wait_until("the kernel is read", |_| {
+        // Fails while nobody reads, instead of waiting for that.
+        let mut options = File::options();
+        options.write(true).custom_flags(libc::O_NONBLOCK);
+        pipe = options.open(&kernel).ok();
+        pipe.is_some()
+    });
+    fs::write(&kernel, bzimage(power_off())).unwrap();
+    drop(pipe);
+    let status = vmm.wait();
+    assert_eq!(status.code(), Some(0), "{}", vmm.errors());
+    assert!(!socket.exists());
+    assert!(receive(&mut client).is_err());
+}
+
+#[test]
+fn a_reset_does_not_end_a_connection() {
+    let files = Directory::new();
+    let mut vmm = Vmm::start(&files.socket(), &files.kernel(reset()));
+    let mut client = vmm.first_connection();
+    for _ in 0..3 {
+        vmm.wait_for_guest();
+        check_info(&mut client);
+    }
+}
+
+#[test]
+fn a_signal_removes_the_socket() {
+    for has_vm in [false, true] {
+        let files = Directory::new();
+        let socket = files.socket();
+        let kernel = if has_vm {
+            files.kernel(tick())
+        } else {
+            files.kernel_pipe()
+        };
+        let mut vmm = Vmm::start(&socket, &kernel);
+        let mut client = vmm.first_connection();
+        if has_vm {
+            vmm.wait_for_guest();
+        } else {
+            check_info(&mut client);
+        }
+        // It was only changed for the socket.
+        let status = fs::read_to_string(vmm.proc("status")).unwrap();
+        let own = fs::read_to_string("/proc/self/status").unwrap();
+        let umask = |status: &str| {
+            let line = status.lines().find(|line| line.starts_with("Umask:"));
+            line.unwrap().to_owned()
+        };
+        assert_eq!(umask(&status), umask(&own));
+        vmm.signal(libc::SIGTERM);
+        assert_eq!(vmm.wait().code(), Some(143), "{}", vmm.errors());
+        assert!(!socket.exists());
+    }
+}
+
+#[test]
+fn a_vm_that_cannot_start_leaves_no_socket() {
+    let files = Directory::new();
+    let socket = files.socket();
+    let mut vmm = Vmm::start(&socket, &files.0.join("missing"));
+    assert_eq!(vmm.wait().code(), Some(1));
+    assert!(vmm.errors().contains("cannot read --kernel"));
+    assert!(!socket.exists());
+}
+
+/// The thread sleeps while requests are delayed, even if more of them have already arrived.
+#[test]
+fn a_delay_needs_no_cpu_time() {
+    let files = Directory::new();
+    let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
+    let mut client = vmm.first_connection();
+    let info = request("org.varlink.service.GetInfo");
+    // 50 at once, and then 50 in each second.
+    client.write_all(&info.repeat(200)).unwrap();
+    receive(&mut client).unwrap();
+    // This one stays in the socket until the others are done.
+    client.write_all(&info).unwrap();
+    for _ in 0..200 {
+        receive(&mut client).unwrap();
+    }
+    let threads = vmm.threads("api");
+    let stat = fs::read_to_string(threads[0].join("stat")).unwrap();
+    // The fields after the name, which can have spaces. The times are in 1/100 s.
+    let (_, fields) = stat.rsplit_once(") ").unwrap();
+    let fields: Vec<_> = fields.split(' ').collect();
+    let used: u64 = fields[11..13]
+        .iter()
+        .map(|f| f.parse::<u64>().unwrap())
+        .sum();
+    // Of 3 seconds.
+    assert!(used < 50, "{used}");
+}
+
+/// It can belong to another VM.
+#[test]
+fn what_is_already_at_the_path_is_not_changed() {
+    let files = Directory::new();
+    let (socket, kernel) = (files.socket(), files.kernel(tick()));
+    let run = |expected: &str| {
+        let mut vmm = Vmm::start(&socket, &kernel);
+        assert_eq!(vmm.wait().code(), Some(1));
+        let errors = vmm.errors();
+        assert!(errors.contains("cannot create the socket"), "{errors}");
+        assert!(errors.contains(expected), "{errors}");
+    };
+    let listener = UnixListener::bind(&socket).unwrap();
+    run("hint: something is already there");
+    drop(UnixStream::connect(&socket).unwrap());
+    drop(listener);
+    // Also if nobody listens any more.
+    run("hint: something is already there");
+    fs::remove_file(&socket).unwrap();
+    fs::write(&socket, "data").unwrap();
+    run("hint: something is already there");
+    assert_eq!(fs::read(&socket).unwrap(), b"data");
+    fs::remove_file(&socket).unwrap();
+    // Not even what a symbolic link names is created.
+    std::os::unix::fs::symlink(files.0.join("other"), &socket).unwrap();
+    run("hint: something is already there");
+    assert!(!files.0.join("other").exists());
+    fs::remove_file(&socket).unwrap();
+
+    let missing = files.0.join("missing/api");
+    let mut vmm = Vmm::start(&missing, &kernel);
+    assert_eq!(vmm.wait().code(), Some(1));
+    let errors = vmm.errors();
+    assert!(errors.contains("No such file or directory"), "{errors}");
+}
+
+#[test]
+fn a_new_file_at_the_path_is_kept() {
+    let files = Directory::new();
+    let socket = files.socket();
+    let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
+    vmm.first_connection();
+    // Created while the socket exists, so the inode is another one.
+    let new = files.0.join("new");
+    fs::write(&new, "data").unwrap();
+    fs::rename(&new, &socket).unwrap();
+    vmm.signal(libc::SIGTERM);
+    assert_eq!(vmm.wait().code(), Some(143), "{}", vmm.errors());
+    assert_eq!(fs::read(&socket).unwrap(), b"data");
+}
+
+#[test]
+fn without_the_argument_there_is_no_api() {
+    let files = Directory::new();
+    let mut vmm = Vmm::start_with(&[], &files.socket(), &files.kernel(tick()));
+    vmm.wait_for_guest();
+    for name in ["api", "api-close"] {
+        assert_eq!(vmm.threads(name).len(), 0, "{name}");
+    }
+    let files = vmm.files();
+    assert!(!files.iter().any(|f| f.starts_with("socket:")), "{files:?}");
+}
+
+/// The inode of a file that was removed can be used again. The one of the socket is not, also after
+/// somebody has removed the file.
+#[test]
+fn a_new_socket_after_a_removed_one_is_kept() {
+    let files = Directory::new();
+    let socket = files.socket();
+    let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
+    vmm.first_connection();
+    // The VMM has the file open. Its other descriptors do not name the path.
+    let is_open = vmm.files().iter().any(|file| Path::new(file) == socket);
+    assert!(is_open, "{:?}", vmm.files());
+    fs::remove_file(&socket).unwrap();
+    let _new = UnixListener::bind(&socket).unwrap();
+    vmm.signal(libc::SIGTERM);
+    assert_eq!(vmm.wait().code(), Some(143), "{}", vmm.errors());
+    assert!(socket.exists());
+}
+
+/// Sends every kind of request, with and without descriptors. A system call that the thread may
+/// not make would end the process.
+fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
+    let socket = vmm.socket.clone();
+    let connect = || connect(&socket).unwrap();
+    let path = directory.0.join("file");
+    let file = File::create(&path).unwrap();
+    let files = [file.as_raw_fd(); 5];
+    let info = request("org.varlink.service.GetInfo");
+
+    let mut client = connect();
+    check_info(&mut client);
+    for interface in [SERVICE, VM] {
+        let request = format!(
+            "{{\"method\":\"{SERVICE}.GetInterfaceDescription\",\
+             \"parameters\":{{\"interface\":\"{interface}\"}}}}\0"
+        );
+        let reply = call(&mut client, request.as_bytes()).unwrap();
+        assert!(
+            reply.contains(&format!("\\ninterface {interface}\\n")),
+            "{reply}"
+        );
+    }
+
+    // One reply each, and the connection continues.
+    let mut errors = Vec::new();
+    let methods = DEFINITION.lines().filter_map(|l| l.strip_prefix("method "));
+    for method in methods {
+        let (name, _) = method.split_once('(').unwrap();
+        errors.push((request(&format!("{VM}.{name}")), "MethodNotImplemented"));
+    }
+    assert!(errors.len() > 10);
+    errors.push((request(&format!("{VM}.No")), "MethodNotFound"));
+    errors.push((request("org.example.No"), "InterfaceNotFound"));
+    errors.push((b"{}\0".into(), "InvalidParameter"));
+    for (request, error) in &errors {
+        for count in [0, 1, 4] {
+            let sent = send_descriptors(&client, request, &files[..count]).unwrap();
+            assert_eq!(sent, request.len());
+            let reply = receive(&mut client).unwrap();
+            let expected = format!(r#"{{"error":"{SERVICE}.{error}""#);
+            assert!(reply.starts_with(&expected), "{reply}");
+            // On a busy host, too many could wait for that, and the next ones are refused.
+            vmm.wait_until("the descriptors are closed", |vmm| {
+                !vmm.files().iter().any(|file| Path::new(file) == path)
+            });
+        }
+    }
+    client
+        .write_all(b"{\"method\":\"a.B\",\"oneway\":true}\0")
+        .unwrap();
+    check_info(&mut client);
+
+    // No reply, and the connection ends. If the server closes it with data that it has not
+    // read, that is an error for the client.
+    let pause = request(&format!("{VM}.Pause"));
+    let two = [&pause[..], &pause].concat();
+    let long = vec![b' '; 70_000];
+    let cases: [(&[u8], &[RawFd]); 6] = [
+        (&info, &files[..1]),
+        (&pause, &files),
+        (&two, &files[..2]),
+        (b"{\"a\":1,\"a\":1}\0", &files[..2]),
+        (b"no\0", &[]),
+        (&long, &[]),
+    ];
+    for (request, files) in cases {
+        let mut client = connect();
+        let _ = send_descriptors(&client, request, files);
+        let error = receive(&mut client).unwrap_err().kind();
+        let is_end = matches!(
+            error,
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+        );
+        assert!(is_end, "{error}");
+    }
+
+    // The client ends in a request, before it was read, and before it takes the reply.
+    send_descriptors(&connect(), b"{", &files[..4]).unwrap();
+    send_descriptors(&connect(), &pause, &files[..4]).unwrap();
+    drop(connect());
+    check_info(&mut connect());
+}
+
+/// Waits until only these descriptors are open. The others are closed on another thread.
+#[track_caller]
+fn wait_for_descriptors(vmm: &mut Vmm, expected: &BTreeSet<u64>) {
+    vmm.wait_until("all descriptors are closed", |vmm| {
+        vmm.descriptors() == *expected
+    });
+}
+
+#[test]
+fn no_request_leaves_a_descriptor_or_ends_the_process() {
+    let files = Directory::new();
+    let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
+    vmm.first_connection();
+    let before = vmm.descriptors_without_clients();
+    for name in ["api", "api-close"] {
+        let threads = vmm.threads(name);
+        assert_eq!(threads.len(), 1, "{name}");
+        // The system calls are filtered.
+        let status = fs::read_to_string(threads[0].join("status")).unwrap();
+        assert!(status.contains("Seccomp:\t2\n"), "{name}: {status}");
+    }
+    for _ in 0..3 {
+        send_every_request(&mut vmm, &files);
+        wait_for_descriptors(&mut vmm, &before);
+    }
+    vmm.wait_for_guest();
+}
+
+/// Connections as many as possible that all do something wrong. Another one works in time, and
+/// the guest does not wait.
+fn disturb(vmm: &mut Vmm, seconds: u64) {
+    let before = vmm.descriptors_without_clients();
+    let socket = vmm.socket.clone();
+    let describe = format!(
+        "{{\"method\":\"{SERVICE}.GetInterfaceDescription\",\
+         \"parameters\":{{\"interface\":\"{VM}\"}}}}\0"
+    );
+    // None takes its replies, or none completes its request.
+    for data in [describe.repeat(45).as_bytes(), b"{"] {
+        let start = Instant::now();
+        let clients: Vec<_> = (0..16)
+            .map(|_| {
+                let mut client = connect(&socket).unwrap();
+                client.write_all(data).unwrap();
+                client
+            })
+            .collect();
+        vmm.wait_for_guest();
+        vmm.wait_until("a new connection works", |_| works(&socket));
+        // There was room for all of them, so this could not work before. The replies that nobody
+        // takes also have to be more than the buffer of a socket, by default 208 KiB.
+        assert!(start.elapsed() >= Duration::from_secs(10));
+        drop(clients);
+        wait_for_descriptors(vmm, &before);
+    }
+
+    // Requests without a pause, and connections that end at once.
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let guard = SetAtEnd(&is_over);
+        for i in 0..10 {
+            let (socket, is_over) = (&socket, &is_over);
+            scope.spawn(move || {
+                let requests = request(&format!("{SERVICE}.GetInfo")).repeat(100);
+                while !is_over.load(Ordering::Relaxed) {
+                    let Ok(mut client) = connect(socket) else {
+                        continue;
+                    };
+                    let mut taken = [0; 4096];
+                    while i < 5
+                        && !is_over.load(Ordering::Relaxed)
+                        && client.write_all(&requests).is_ok()
+                    {
+                        // About as much as the replies have.
+                        for _ in 0..5 {
+                            let _ = client.read(&mut taken);
+                        }
+                    }
+                }
+            });
+        }
+        let start = Instant::now();
+        loop {
+            vmm.wait_for_guest();
+            vmm.wait_until("a new connection works", |_| works(&socket));
+            if start.elapsed() > Duration::from_secs(seconds) {
+                break;
+            }
+        }
+        drop(guard);
+    });
+}
+
+/// Also ends the other threads if the test fails.
+struct SetAtEnd<'a>(&'a AtomicBool);
+
+impl Drop for SetAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn bad_clients_do_not_stop_the_guest_or_the_api() {
+    let files = Directory::new();
+    let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
+    vmm.first_connection();
+    disturb(&mut vmm, 1);
+}
+
+#[test]
+#[ignore = "only for the long tests"]
+fn bad_clients_for_a_long_time() {
+    let files = Directory::new();
+    let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
+    vmm.first_connection();
+    let before = vmm.descriptors_without_clients();
+    for _ in 0..3 {
+        disturb(&mut vmm, 60);
+        send_every_request(&mut vmm, &files);
+        wait_for_descriptors(&mut vmm, &before);
+    }
+}
+
+/// The process has as many descriptors as it may have. The API waits, but does not use the CPU
+/// for that, and works later.
+#[test]
+fn a_connection_waits_while_there_is_no_descriptor() {
+    let files = Directory::new();
+    let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
+    vmm.first_connection();
+    vmm.wait_for_guest();
+    // The next descriptor would get the lowest free number.
+    let set_limit = |vmm: &Vmm, limit: libc::rlim_t| {
+        let limit = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: 1000,
+        };
+        let id = vmm.process.id() as libc::pid_t;
+        // SAFETY: the pointer is valid, and the old limit is not wanted.
+        let result =
+            unsafe { libc::prlimit(id, libc::RLIMIT_NOFILE, &limit, std::ptr::null_mut()) };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    };
+    // Whatever numbers are free, none of them is below this.
+    set_limit(&vmm, 0);
+    let mut client = connect(&vmm.socket).unwrap();
+    client
+        .write_all(&request("org.varlink.service.GetInfo"))
+        .unwrap();
+    let thread = vmm.threads("api").remove(0);
+    let cpu_time = || -> u64 {
+        let text = fs::read_to_string(thread.join("schedstat")).unwrap();
+        text.split(' ').next().unwrap().parse().unwrap()
+    };
+    let before = cpu_time();
+    thread::sleep(Duration::from_secs(2));
+    let used = Duration::from_nanos(cpu_time() - before);
+    assert!(used < Duration::from_millis(200), "{used:?}");
+    client.set_nonblocking(true).unwrap();
+    let error = client.read(&mut [0]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+    client.set_nonblocking(false).unwrap();
+    set_limit(&vmm, 1000);
+    assert!(receive(&mut client).unwrap().contains("TiVisor"));
+}
+
+/// `scripts/varlink-tests.sh` runs this.
+#[test]
+#[ignore = "needs varlinkctl"]
+fn varlinkctl_can_use_the_api() {
+    let files = Directory::new();
+    let socket = files.socket();
+    let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
+    vmm.first_connection();
+    let varlinkctl = |arguments: &[&str]| {
+        let output = Command::new("varlinkctl")
+            .args(arguments)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.success(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+    let path = socket.to_str().unwrap();
+    let (succeeded, output, errors) = varlinkctl(&["info", path]);
+    assert!(succeeded, "{errors}");
+    for text in ["TiVisor", env!("CARGO_PKG_VERSION"), SERVICE, VM] {
+        assert!(output.contains(text), "{output}");
+    }
+    for interface in [SERVICE, VM] {
+        let (succeeded, output, errors) = varlinkctl(&["introspect", path, interface]);
+        assert!(succeeded, "{errors}");
+        assert!(
+            output.contains(&format!("interface {interface}")),
+            "{output}"
+        );
+        let parameters = format!(r#"{{"interface":"{interface}"}}"#);
+        let method = format!("{SERVICE}.GetInterfaceDescription");
+        let (succeeded, output, errors) =
+            varlinkctl(&["call", "--json=short", path, &method, &parameters]);
+        assert!(succeeded, "{errors}");
+        assert!(
+            output.contains(&format!("\\ninterface {interface}\\n")),
+            "{output}"
+        );
+    }
+    let info = format!("{SERVICE}.GetInfo");
+    for more in [&[][..], &["--more"]] {
+        let (succeeded, output, errors) =
+            varlinkctl(&[&["call"], more, &[path, &info, "{}"]].concat());
+        assert!(succeeded, "{errors}");
+        assert!(output.contains("TiVisor"), "{output}");
+    }
+    let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.GetStatus"), "{}"]);
+    assert!(!succeeded);
+    assert!(errors.contains("MethodNotImplemented"), "{errors}");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for file in [
+        "src/api/org.varlink.service.varlink",
+        "../../docs/spec/02-management-api/io.github.tjst-t.tivisor.vm0.varlink",
+    ] {
+        let file = source.join(file);
+        let (succeeded, _, errors) = varlinkctl(&["validate-idl", file.to_str().unwrap()]);
+        assert!(succeeded, "{errors}");
+    }
+}

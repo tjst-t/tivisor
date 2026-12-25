@@ -150,6 +150,13 @@ fn a_name_cannot_be_written_twice() {
     });
 }
 
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a request is not shortened")]
+fn a_request_cannot_be_shortened() {
+    let _ = write_request(|message| message.member("a").shortened("abc", 100));
+}
+
 #[test]
 fn text_of_the_guest_becomes_valid() {
     assert_eq!(shortened("plain", 100), "plain");

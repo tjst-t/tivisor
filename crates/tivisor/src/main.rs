@@ -48,6 +48,10 @@ Arguments of run:
                       interfaces together.
   --cmdline TEXT      Command line of the kernel (optional). The guest only shows
                       messages if this contains console=ttyS0.
+  --api PATH          Create a socket for the management API (optional). Only the same user
+                      and root can connect. There must be nothing at the path yet. The
+                      socket is removed at the end, but not if the process is killed. The
+                      API can only describe itself so far.
 
 The serial port of the guest goes to the standard output. Messages of TiVisor go to
 the standard error, and each line begins with the name of the program.
@@ -66,8 +70,9 @@ Exit codes of run:
   130    SIGINT ended the VM
   134    tivisor ended itself with SIGABRT, because it could not continue after a panic
   143    SIGTERM ended the VM
-  159    The host ended tivisor with SIGSYS, because a thread for the devices has made a
-         forbidden system call; this is a defect of tivisor or an attack by the guest
+  159    The host ended tivisor with SIGSYS, because a thread for the devices or the
+         management API has made a forbidden system call; this is a defect of tivisor or
+         an attack
 ";
 
 /// Exit code for a wrong command line. A failed command exits with 1.

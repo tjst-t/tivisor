@@ -38,6 +38,7 @@ fn process_with_a_disk() {
     WAITS_BEFORE_START.store(directory.join(WAIT_BEFORE_START).exists(), Ordering::SeqCst);
     let initramfs = directory.join("initramfs");
     let code = exit_code(&Arguments {
+        api: None,
         disks: vec![DiskArgument {
             path: directory.join("disk"),
             read_only: false,

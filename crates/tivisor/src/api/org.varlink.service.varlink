@@ -1,0 +1,32 @@
+# What every Varlink service offers.
+interface org.varlink.service
+
+# Who offers this service, and which interfaces it has.
+method GetInfo() -> (
+  vendor: string,
+  product: string,
+  version: string,
+  url: string,
+  interfaces: []string
+)
+
+# The definition of one of the interfaces.
+method GetInterfaceDescription(interface: string) -> (description: string)
+
+# The service does not have this interface.
+error InterfaceNotFound (interface: string)
+
+# The interface does not have this method.
+error MethodNotFound (method: string)
+
+# The interface has this method, but this version of the service cannot do it.
+error MethodNotImplemented (method: string)
+
+# This parameter is missing, unknown or wrong.
+error InvalidParameter (parameter: string)
+
+# The client may not do this.
+error PermissionDenied ()
+
+# The method only works with the flag "more".
+error ExpectedMore ()

@@ -22,6 +22,7 @@ extern crate self as tivisor;
 mod acpi;
 pub mod address_map;
 mod aml;
+pub mod api;
 pub mod bars;
 pub mod bus;
 pub mod clock;
@@ -36,7 +37,11 @@ pub mod host;
 mod host_work;
 pub mod interrupts;
 mod ioapic;
-#[expect(dead_code, unused_imports, reason = "used when the VMM has a socket")]
+#[expect(
+    dead_code,
+    unused_imports,
+    reason = "some parts are only for later methods of the API"
+)]
 mod json;
 pub mod linux;
 pub mod machine;

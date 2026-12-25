@@ -1,0 +1,396 @@
+//! The thread that serves all connections.
+
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::net::UnixListener;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use std::{fmt, io, mem, ptr};
+
+use super::connection::{Connection, Limits, Next, SEND_FLAGS, Shared, is_temporary};
+use super::descriptors::{Closer, RECEIVE_FLAGS};
+use super::rate::Rate;
+use super::request;
+use crate::seccomp::{self, Allowed, Argument, SIGNAL_LEN};
+use crate::virtio::Signal;
+
+/// How many connections there can be at the same time.
+pub(super) const MAX_CONNECTIONS: usize = 16;
+/// How many connections can wait until they are accepted. The next client then waits in `connect`,
+/// or gets an error if it does not want to wait. Each one that is accepted counts for the rate, so
+/// with the usual number of 4096, a short burst would delay all other clients for a long time.
+const BACKLOG: libc::c_int = 16;
+/// How long no connection is accepted after the host could not create one, for example because
+/// the process has too many descriptors. The next attempt would only fail again.
+const PAUSE: Duration = Duration::from_secs(1);
+
+/// The system calls of the thread, besides those that all threads need.
+///
+/// `sendmsg` is not among them, because it could give the other descriptors of the process, such
+/// as the disks, to a client.
+pub(super) fn allowed(
+    listener: &impl AsRawFd,
+    epoll: &impl AsRawFd,
+    wake: &impl AsRawFd,
+) -> Allowed {
+    let mut allowed = Allowed::common();
+    allowed.add_for_file(libc::SYS_epoll_wait, epoll.as_raw_fd());
+    allowed.add_for_file(libc::SYS_epoll_ctl, epoll.as_raw_fd());
+    allowed.add_for_file(libc::SYS_accept4, listener.as_raw_fd());
+    let peer = [
+        Argument::Is(1, libc::SOL_SOCKET as u32),
+        Argument::Is(2, libc::SO_PEERCRED as u32),
+    ];
+    allowed.add(libc::SYS_getsockopt, peer);
+    let flags = Argument::Is(2, RECEIVE_FLAGS as u32);
+    allowed.add(libc::SYS_recvmsg, [flags]);
+    let without_address = [Argument::Is(3, SEND_FLAGS as u32), Argument::LongIs(4, 0)];
+    allowed.add(libc::SYS_sendto, without_address);
+    // Clears a signal.
+    let wake = Argument::Is(0, wake.as_raw_fd() as u32);
+    allowed.add(libc::SYS_read, [wake, Argument::LongIs(2, SIGNAL_LEN)]);
+    allowed
+}
+
+/// Serves the clients until it is dropped.
+///
+/// The drop only asks the thread to end. It does not wait, because a client could delay that.
+pub struct Server {
+    closing: Arc<AtomicBool>,
+    wake: Signal,
+}
+
+impl fmt::Debug for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Server").finish_non_exhaustive()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        self.wake.send();
+    }
+}
+
+impl Server {
+    /// Accepts connections of this user and of root on a socket that already listens.
+    ///
+    /// `on_failure` is called on the thread of the server if that cannot continue because of a
+    /// defect. The socket and all connections are closed then. It must not make system calls
+    /// that the thread may not make.
+    pub fn start(
+        listener: UnixListener,
+        on_failure: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        // SAFETY: the call has no memory operand and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        Self::start_with(listener, user, Limits::DEFAULT, request::answer, on_failure)
+    }
+
+    /// As `start`, but for another user, and with other limits and answers.
+    pub(super) fn start_with(
+        listener: UnixListener,
+        user: libc::uid_t,
+        limits: Limits,
+        answer: fn(&[u8], bool) -> request::Answer,
+        on_failure: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Self> {
+        // The connection can be gone when `accept4` is called.
+        listener.set_nonblocking(true)?;
+        // It listens already, so this only changes the number.
+        // SAFETY: the call has no memory operand.
+        if unsafe { libc::listen(listener.as_raw_fd(), BACKLOG) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let now = Instant::now();
+        let closing = Arc::new(AtomicBool::new(false));
+        let wake = Signal::new()?;
+        let epoll = Epoll::new()?;
+        epoll.change(wake.as_fd(), WAKE, 0, libc::EPOLLIN as u32)?;
+        let serving = Serving {
+            closing: Arc::clone(&closing),
+            wake: wake.clone(),
+            allowed_user: user,
+            clients: [const { None }; MAX_CONNECTIONS],
+            accepts: Accepts::At(now),
+            shared: Shared {
+                rate: Rate::new(limits.all_requests, limits.all_requests, now),
+                closer: Closer::new()?,
+                limits,
+                answer,
+            },
+            listener,
+            epoll,
+        };
+        let allowed = allowed(&serving.listener, &serving.epoll.0, &serving.wake.as_fd());
+        seccomp::spawn("api", allowed, move || {
+            // The panic hook tells the reason. Everything is closed when the closure ends.
+            if catch_unwind(AssertUnwindSafe(move || serving.run())).is_err() {
+                on_failure();
+            }
+        })?;
+        Ok(Self { closing, wake })
+    }
+}
+
+struct Epoll(OwnedFd);
+
+/// Identify what is not a connection.
+const WAKE: u64 = u64::MAX;
+const LISTENER: u64 = u64::MAX - 1;
+
+impl Epoll {
+    fn new() -> io::Result<Self> {
+        // SAFETY: the call has no memory operand.
+        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just created and has no other owner.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    /// Changes the events of a file from `old` to `new`. Without any, the file is removed,
+    /// because the end of a connection is reported even if nobody asked for it.
+    fn change(&self, file: BorrowedFd<'_>, id: u64, old: u32, new: u32) -> io::Result<()> {
+        let operation = match (old, new) {
+            _ if old == new => return Ok(()),
+            (0, _) => libc::EPOLL_CTL_ADD,
+            (_, 0) => libc::EPOLL_CTL_DEL,
+            _ => libc::EPOLL_CTL_MOD,
+        };
+        let mut event = libc::epoll_event {
+            events: new,
+            u64: id,
+        };
+        let (epoll, file) = (self.0.as_raw_fd(), file.as_raw_fd());
+        // SAFETY: both descriptors are open, and the kernel only reads `event`.
+        match unsafe { libc::epoll_ctl(epoll, operation, file, &mut event) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// Waits for events, but not longer than `timeout`. Returns whom they are for.
+    fn wait(&self, timeout: Option<Duration>) -> impl Iterator<Item = u64> + use<> {
+        // Also for the listener and the signal.
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; MAX_CONNECTIONS + 2];
+        // Rounded up. Otherwise this would return too early again and again.
+        let timeout = timeout.map_or(-1, |timeout| {
+            let ms = timeout.as_nanos().div_ceil(1_000_000);
+            ms.try_into().unwrap_or(libc::c_int::MAX)
+        });
+        // SAFETY: the buffer is valid for the given number of events.
+        let count = unsafe {
+            libc::epoll_wait(
+                self.0.as_raw_fd(),
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                timeout,
+            )
+        };
+        // The only error is an interruption by a signal of the process.
+        events
+            .into_iter()
+            .take(count.max(0) as usize)
+            .map(|e| e.u64)
+    }
+}
+
+struct Client {
+    connection: Connection,
+    next: Next,
+    /// What `epoll` reports for it.
+    events: u32,
+}
+
+/// Whether the next connection can be accepted.
+enum Accepts {
+    /// `epoll` reports the next one.
+    WhenConnected,
+    At(Instant),
+}
+
+struct Serving {
+    closing: Arc<AtomicBool>,
+    wake: Signal,
+    /// Besides root.
+    allowed_user: libc::uid_t,
+    clients: [Option<Client>; MAX_CONNECTIONS],
+    accepts: Accepts,
+    shared: Shared,
+    listener: UnixListener,
+    epoll: Epoll,
+}
+
+impl Serving {
+    fn run(mut self) {
+        while !self.closing.load(Ordering::Acquire) {
+            let mut has_event = [false; MAX_CONNECTIONS];
+            let mut is_connected = false;
+            for id in self.epoll.wait(self.timeout()) {
+                match id {
+                    WAKE => self.wake.clear(),
+                    LISTENER => is_connected = true,
+                    id => has_event[id as usize] = true,
+                }
+            }
+            for (id, has_event) in has_event.into_iter().enumerate() {
+                self.serve(id, has_event);
+            }
+            self.accept(is_connected);
+        }
+    }
+
+    /// How long nothing has to be done if there is no event.
+    fn timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let clients = self
+            .clients
+            .iter()
+            .flatten()
+            .map(|client| match client.next {
+                Next::Now => now,
+                Next::Readable(time) | Next::Writable(time) | Next::At(time) => time,
+            });
+        let accept = match self.accepts {
+            Accepts::WhenConnected => None,
+            Accepts::At(time) => Some(time),
+        };
+        let first = clients.chain(accept).min()?;
+        Some(first.saturating_duration_since(now))
+    }
+
+    /// Lets one connection do something, if it is its turn.
+    fn serve(&mut self, id: usize, has_event: bool) {
+        let Some(client) = &mut self.clients[id] else {
+            return;
+        };
+        let now = Instant::now();
+        let is_next = match client.next {
+            Next::Now => true,
+            Next::Readable(time) | Next::Writable(time) => has_event || now >= time,
+            Next::At(time) => now >= time,
+        };
+        if !is_next {
+            return;
+        }
+        let step = client.connection.step(&mut self.shared, now);
+        let is_open = step.is_ok_and(|next| {
+            let events = match next {
+                Next::Readable(_) => libc::EPOLLIN as u32,
+                Next::Writable(_) => libc::EPOLLOUT as u32,
+                Next::Now | Next::At(_) => 0,
+            };
+            let old = mem::replace(&mut client.events, events);
+            client.next = next;
+            let file = client.connection.as_fd();
+            self.epoll.change(file, id as u64, old, events).is_ok()
+        });
+        if !is_open {
+            // This also removes it from `epoll`, because nobody else has the descriptor.
+            self.clients[id] = None;
+        }
+    }
+
+    /// Accepts one connection, if there is one and it is time for it.
+    fn accept(&mut self, is_connected: bool) {
+        let now = Instant::now();
+        let is_next = match self.accepts {
+            Accepts::WhenConnected => is_connected,
+            Accepts::At(time) => now >= time,
+        };
+        if !is_next {
+            return;
+        }
+        let accepts = match accept(&self.listener) {
+            Ok(socket) => {
+                self.add(socket, now);
+                // It counts like a request. Otherwise a new connection for each one would avoid
+                // the limits.
+                match self.shared.rate.count(now) {
+                    Duration::ZERO => Accepts::WhenConnected,
+                    wait => Accepts::At(now + wait),
+                }
+            }
+            Err(e) if is_temporary(&e) || e.raw_os_error() == Some(libc::ECONNABORTED) => {
+                Accepts::WhenConnected
+            }
+            Err(_) => Accepts::At(now + PAUSE),
+        };
+        let events = |accepts: &Accepts| match accepts {
+            Accepts::WhenConnected => libc::EPOLLIN as u32,
+            Accepts::At(_) => 0,
+        };
+        let (old, new) = (events(&self.accepts), events(&accepts));
+        let changed = self.epoll.change(self.listener.as_fd(), LISTENER, old, new);
+        self.accepts = match changed {
+            Ok(()) => accepts,
+            // Only possible if it was not there before.
+            Err(_) => Accepts::At(now + PAUSE),
+        };
+    }
+
+    /// Begins to serve a new connection. If that is not possible or not allowed, it is closed.
+    fn add(&mut self, socket: OwnedFd, now: Instant) {
+        if !peer(&socket).is_ok_and(|user| is_allowed(user, self.allowed_user)) {
+            return;
+        }
+        if let Some(free) = self.clients.iter_mut().find(|client| client.is_none()) {
+            *free = Some(Client {
+                connection: Connection::new(socket, &self.shared.limits, now),
+                next: Next::Now,
+                events: 0,
+            });
+        }
+    }
+}
+
+fn accept(listener: &UnixListener) -> io::Result<OwnedFd> {
+    let flags = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    // SAFETY: the address is not wanted, so both pointers may be null.
+    let fd = unsafe {
+        libc::accept4(
+            listener.as_raw_fd(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            flags,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just created and has no other owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The effective user of the other side, when it connected.
+pub(super) fn peer(socket: &OwnedFd) -> io::Result<libc::uid_t> {
+    let mut peer = libc::ucred {
+        pid: 0,
+        // Nobody.
+        uid: libc::uid_t::MAX,
+        gid: 0,
+    };
+    let mut size = mem::size_of_val(&peer) as libc::socklen_t;
+    // SAFETY: the buffer is valid for the given size.
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut peer).cast(),
+            &mut size,
+        )
+    };
+    match result {
+        0 => Ok(peer.uid),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+pub(super) fn is_allowed(user: libc::uid_t, allowed: libc::uid_t) -> bool {
+    user == allowed || user == 0
+}

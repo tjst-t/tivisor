@@ -34,7 +34,7 @@ fn allowed(taps: impl IntoIterator<Item = RawFd>) -> Allowed {
 pub(crate) struct Signal(Arc<OwnedFd>);
 
 impl Signal {
-    pub(super) fn new() -> io::Result<Self> {
+    pub(crate) fn new() -> io::Result<Self> {
         // SAFETY: the call has no memory operand.
         let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if fd < 0 {
@@ -53,7 +53,7 @@ impl Signal {
     }
 
     /// Signals from before this call are forgotten.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         let mut count = [0; 8];
         // This fails only if there was no signal.
         // SAFETY: the buffer is valid for the given length.
@@ -61,7 +61,7 @@ impl Signal {
     }
 
     /// For the kernel, which can send the signal by itself.
-    pub(super) fn as_fd(&self) -> BorrowedFd<'_> {
+    pub(crate) fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
 }

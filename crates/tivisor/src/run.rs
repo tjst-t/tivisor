@@ -1,11 +1,13 @@
 //! `tivisor run`: one VM without a daemon.
 
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, IsTerminal, Read};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
@@ -15,6 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor::address_map::{AddressMap, LayoutError};
+use tivisor::api::{self, Server, SocketFile};
 use tivisor::control::{Event, ResetReason};
 use tivisor::host::{Host, HostError};
 use tivisor::linux::BootError;
@@ -79,22 +82,25 @@ pub struct Arguments {
     allocation: RamAllocation,
     disks: Vec<DiskArgument>,
     nics: Vec<NicArgument>,
+    /// The path of the socket for the management API.
+    api: Option<PathBuf>,
 }
 
 impl Arguments {
     /// Reads the arguments after `run`. The error is a message for the user.
     pub fn parse(arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 6;
-        const READ_ONLY_DISK: usize = 7;
-        const NIC: usize = 8;
-        const NAMES: [&str; 9] = [
+        const DISK: usize = 7;
+        const READ_ONLY_DISK: usize = 8;
+        const NIC: usize = 9;
+        const NAMES: [&str; 10] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
             "--cpus",
             "--memory-mib",
             "--memory-allocation",
+            "--api",
             "--disk",
             "--read-only-disk",
             "--nic",
@@ -149,7 +155,15 @@ impl Arguments {
                 return Err(format!("{name} is given twice"));
             }
         }
-        let [kernel, initramfs, command_line, cpus, memory, allocation] = values;
+        let [
+            kernel,
+            initramfs,
+            command_line,
+            cpus,
+            memory,
+            allocation,
+            api,
+        ] = values;
         let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
         let kernel = required(kernel, "--kernel")?.into();
         let cpus = number(&required(cpus, "--cpus")?, "--cpus")?;
@@ -164,6 +178,18 @@ impl Arguments {
                 ));
             }
         };
+        if let Some(path) = &api {
+            // With an empty path, the kernel would choose an address that everybody can use.
+            if path.is_empty() {
+                return Err("--api needs the path of a file".into());
+            }
+            if path.len() > api::MAX_PATH {
+                return Err(format!(
+                    "--api {path:?} is too long; the path of a socket can have {} bytes",
+                    api::MAX_PATH
+                ));
+            }
+        }
         Ok(Self {
             kernel,
             initramfs: initramfs.map(PathBuf::from),
@@ -177,6 +203,7 @@ impl Arguments {
             allocation,
             disks,
             nics,
+            api: api.map(PathBuf::from),
         })
     }
 }
@@ -495,8 +522,12 @@ fn report_end(
     code
 }
 
-/// Passes the signals to [`Interruption::signal`].
-fn handle_signals(signals: EndSignals, messages: Output) -> io::Result<Arc<Mutex<Interruption>>> {
+/// Passes the signals to [`Interruption::signal`]. Removes `socket` if that ends the process.
+fn handle_signals(
+    signals: EndSignals,
+    messages: Output,
+    socket: Option<SocketFile>,
+) -> io::Result<Arc<Mutex<Interruption>>> {
     let interruption = Arc::<Mutex<Interruption>>::default();
     let shared = Arc::clone(&interruption);
     thread::Builder::new()
@@ -517,6 +548,9 @@ fn handle_signals(signals: EndSignals, messages: Output) -> io::Result<Arc<Mutex
                 };
                 if let Some(code) = shared.signal(signal, &messages) {
                     // The lock is held, so the VM cannot start any more.
+                    if let Some(socket) = &socket {
+                        socket.remove();
+                    }
                     messages.finish(limit(SIGNAL_TIMEOUT));
                     process::exit(code);
                 }
@@ -673,8 +707,53 @@ pub fn run(arguments: &Arguments) -> ExitCode {
     ExitCode::from(exit_code(arguments))
 }
 
+/// The socket for the management API and its file, if there is a path. The error is a message for
+/// the user.
+fn create_socket(path: Option<&Path>) -> Result<Option<(UnixListener, SocketFile)>, String> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let socket = api::create_socket(path).map_err(|e| {
+        let advice = match e.raw_os_error() {
+            Some(libc::EADDRINUSE) => {
+                "\nhint: something is already there; remove it if it is a socket whose VMM has \
+                 ended"
+            }
+            _ => "",
+        };
+        format!("cannot create the socket {path:?}: {e}{advice}")
+    })?;
+    Ok(Some(socket))
+}
+
+/// Starts the management API.
+fn serve(listener: UnixListener, messages: Output) -> io::Result<Server> {
+    Server::start(listener, move || {
+        messages.message(
+            "error: the management API has ended after a panic; the VM continues, and signals \
+             can still end it",
+        );
+    })
+}
+
 fn exit_code(arguments: &Arguments) -> u8 {
     let signals = EndSignals::block();
+    let failed = |error: &dyn Display| {
+        // The message can wait for a reader, and nothing has to be ended by a signal.
+        signals.unblock();
+        crate::print_error(&format!("error: cannot start the VM: {error}"));
+        EXIT_NOT_STARTED
+    };
+    // Before there are threads. A signal waits until the file can be removed again.
+    let (listener, socket) = match create_socket(arguments.api.as_deref()) {
+        Ok(socket) => socket.unzip(),
+        Err(e) => return failed(&e),
+    };
+    let remove_socket = || {
+        if let Some(socket) = &socket {
+            socket.remove();
+        }
+    };
     let start = || {
         let (stdout, stderr) = (duplicate(io::stdout())?, duplicate(io::stderr())?);
         // Otherwise each of them has lines of its own.
@@ -692,16 +771,17 @@ fn exit_code(arguments: &Arguments) -> u8 {
             Format::Raw
         };
         let serial = Output::new(stdout, format, serial_line, Some(messages.clone()))?;
-        let interruption = handle_signals(signals, messages.clone())?;
-        io::Result::Ok((messages, backtraces, serial, interruption))
+        let interruption = handle_signals(signals, messages.clone(), socket.clone())?;
+        // It serves until the process ends.
+        let server = listener.map(|listener| serve(listener, messages.clone()));
+        let server = server.transpose()?;
+        io::Result::Ok((messages, backtraces, serial, interruption, server))
     };
-    let (messages, backtraces, serial, interruption) = match start() {
+    let (messages, backtraces, serial, interruption, _server) = match start() {
         Ok(parts) => parts,
         Err(e) => {
-            // The message can wait for a reader, and nobody waits for the signals.
-            signals.unblock();
-            crate::print_error(&format!("error: cannot start the VM: {e}"));
-            return EXIT_NOT_STARTED;
+            remove_socket();
+            return failed(&e);
         }
     };
     let panicked = Arc::clone(&lock(&interruption).panicked);
@@ -709,6 +789,7 @@ fn exit_code(arguments: &Arguments) -> u8 {
     let run = || run_vm(arguments, &messages, serial, &interruption);
     // A panic has already caused a message, and a signal uses the same exit code.
     let code = catch_unwind(AssertUnwindSafe(run)).unwrap_or(EXIT_FAILED);
+    remove_socket();
     backtraces.finish(limit(panics::BACKTRACE_TIMEOUT));
     messages.finish(limit(MESSAGE_TIMEOUT));
     code
@@ -867,6 +948,7 @@ mod tests {
             nics: ["t,02:00:00:00:00:01", "a,02:00:00:00:00:02"]
                 .map(|value| NicArgument::parse(value).unwrap())
                 .into(),
+            api: Some("s".into()),
         };
         let result = parse(&[
             "--nic=t,02:00:00:00:00:01",
@@ -886,11 +968,13 @@ mod tests {
             "i",
             "--nic",
             "a,02:00:00:00:00:02",
+            "--api=s",
         ]);
         assert_eq!(result, Ok(expected));
         let result = parse(&["--kernel", "k", "--cpus", "1", "--memory-mib", "64"]).unwrap();
         assert_eq!((result.initramfs, result.command_line), (None, "".into()));
         assert_eq!(result.allocation, RamAllocation::OnDemand);
+        assert_eq!(result.api, None);
     }
 
     #[test]
@@ -902,6 +986,8 @@ mod tests {
             (&["--cpus=1"], "--cpus is given twice"),
             (&["--nic=tap0"], "--nic \"tap0\": write the name of the tap"),
             (&["--cmdline"], "--cmdline needs a value"),
+            (&["--api="], "--api needs the path of a file"),
+            (&["--api=a", "--api=a"], "--api is given twice"),
             (
                 &["--memory-allocation=all"],
                 "--memory-allocation is on-demand or prepared",
@@ -910,6 +996,11 @@ mod tests {
         ] {
             let error = parse(&[&complete, extra].concat()).unwrap_err();
             assert!(error.starts_with(message), "{error}");
+        }
+        for (length, is_possible) in [(107, true), (108, false)] {
+            let api = format!("--api={}", "s".repeat(length));
+            let result = parse(&[&complete[..], &[&api]].concat());
+            assert_eq!(result.is_ok(), is_possible, "{length}");
         }
         let nic = "--nic=t,02:00:00:00:00:01";
         for (disks, nics) in [(31, 0), (0, 31), (30, 1), (11, 20)] {

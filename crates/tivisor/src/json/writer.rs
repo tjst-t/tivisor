@@ -313,11 +313,12 @@ impl<'a> ValueWriter<'a> {
 
     /// For text that a guest can influence, or whose length is not known. It can contain any
     /// bytes, and what is not UTF-8 is replaced. `limit` is the largest length in the message, in
-    /// bytes and without the quotes. Longer text ends with "…". Not for requests, because it is
-    /// changed there too.
+    /// bytes and without the quotes. Longer text ends with "…". Not for requests, because they
+    /// must not be changed. Only a debug build checks that.
     pub(crate) fn shortened(self, text: impl AsRef<[u8]>, limit: usize) {
         let text = escape_shortened(text.as_ref(), limit);
         let output = self.begin();
+        debug_assert!(!output.is_request, "a request is not shortened");
         output.push("\"");
         output.push(&text);
         output.push("\"");

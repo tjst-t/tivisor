@@ -174,6 +174,7 @@ fn run_vm(kernel: &OsString) -> u8 {
     exit_code(&Arguments {
         disks: Vec::new(),
         nics: Vec::new(),
+        api: None,
         kernel: kernel.into(),
         initramfs: None,
         command_line: OsString::new(),
