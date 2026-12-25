@@ -1297,7 +1297,9 @@ fn messages_begin_a_line_if_both_outputs_are_the_same() {
     let text = read(reader);
     assert_eq!(process.wait().code(), Some(3));
     let text = String::from_utf8(join(text)).unwrap();
-    assert!(text.contains("ready"), "{text}");
+    // A warning can appear at any time, also in the middle of the word.
+    let of_guest = text.lines().filter(|l| !l.starts_with("tivisor: "));
+    assert!(of_guest.collect::<String>().contains("ready"), "{text}");
     let messages = text.matches("tivisor: ").count();
     let lines = text.lines().filter(|l| l.starts_with("tivisor: "));
     assert!(messages > 0 && lines.count() == messages, "{text}");
