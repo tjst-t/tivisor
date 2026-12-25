@@ -74,6 +74,15 @@ impl Driver<'_> {
         (head / 2, result)
     }
 
+    /// The same for several commands, sorted by their heads. The device executes them in their
+    /// order, but may return them in another one.
+    #[track_caller]
+    fn results(&mut self, count: usize) -> Vec<(u16, u8)> {
+        let mut results: Vec<_> = (0..count).map(|_| self.result()).collect();
+        results.sort();
+        results
+    }
+
     #[track_caller]
     fn execute(&mut self, command: &[u8]) -> u8 {
         self.command(0, command);
@@ -327,8 +336,7 @@ fn a_slow_change_delays_only_the_other_commands() {
     driver.settle();
     assert!(!driver.has_result());
     drop(busy);
-    assert_eq!(driver.result(), (0, OK));
-    assert_eq!(driver.result(), (1, OK));
+    assert_eq!(driver.results(2), [(0, OK), (1, OK)]);
 
     // A failed one changes nothing, and can be repeated.
     tap.network().refuses_offloads = Some(libc::EINVAL);
@@ -366,6 +374,45 @@ fn a_slow_change_delays_only_the_other_commands() {
     assert_eq!(driver.received_frame(), Some(frame(60, 5)));
     drop(busy);
     assert_eq!(driver.result(), (0, OK));
+}
+
+/// The last command decides, however long the others take.
+#[test]
+fn commands_take_effect_in_their_order() {
+    let (nic, tap) = nic();
+    let (machine, _) = machine(&nic);
+    let mut driver = Driver::new(&machine, &tap, COMMANDS);
+    driver.offer(0..80, 1000);
+    let mut needs_checksum = frame(60, 1);
+    needs_checksum[0] = 1;
+    let large = GUEST_CHECKSUM | GUEST_TSO4;
+    // Each one is a change, and the last ones have different results.
+    for [first, last] in [[large, 0], [GUEST_CHECKSUM, large], [0, GUEST_CHECKSUM]] {
+        let before = tap.network().offloads.len();
+        let busy = tap.busy.lock().unwrap();
+        driver.command(0, &set_offloads(first));
+        driver.command(1, &[3, 0]);
+        driver.command(2, &set_offloads(last));
+        driver.command(3, &[3, 0]);
+        wait_until("the change", || tap.network().offloads.len() > before);
+        driver.settle();
+        // None overtakes the first one.
+        assert!(!driver.has_result());
+        drop(busy);
+        assert_eq!(driver.results(4), [(0, OK), (1, OK), (2, OK), (3, OK)]);
+        let expected = [offloads(first), offloads(last)];
+        assert_eq!(tap.network().offloads[before..], expected);
+
+        // The device follows the last one too.
+        driver.arrive([large_frame(5000, 2), needs_checksum.clone(), frame(60, 3)]);
+        if last == large {
+            assert_eq!(driver.received_frame(), Some(large_frame(5000, 2)));
+        }
+        if last != 0 {
+            assert_eq!(driver.received_frame().as_ref(), Some(&needs_checksum));
+        }
+        assert_eq!(driver.received_frame(), Some(frame(60, 3)));
+    }
 }
 
 #[test]
@@ -440,10 +487,9 @@ fn the_changes_of_all_interfaces_have_one_limit() {
     drivers.iter().for_each(Driver::settle);
     // Those that wait are in the queue after a stop, and nothing is lost.
     drop(devices.stop(TIMEOUT).unwrap());
-    for index in 0..10 {
-        for driver in &mut drivers {
-            assert_eq!(driver.result(), (index, OK));
-        }
+    let expected: Vec<_> = (0..10).map(|index| (index, OK)).collect();
+    for driver in &mut drivers {
+        assert_eq!(driver.results(10), expected);
     }
     // 10 of the 20 are free, and each of the others costs 100 ms.
     let time = start.elapsed();

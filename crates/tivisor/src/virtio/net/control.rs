@@ -380,6 +380,11 @@ impl Shared {
                         let _ = io.parts().0.write(0, &[status]);
                     }
                     // First, because the signal for the end makes the device look for this.
+                    //
+                    // From here on, the device can execute the next command, and even return it
+                    // to the driver before this one. So the commands take effect in their order,
+                    // but the driver can get the results in another one. That is allowed without
+                    // `VIRTIO_F_IN_ORDER`.
                     lock(&self.state).result = Some(result);
                     match job.reason {
                         Reason::Command(io) => {
