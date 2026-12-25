@@ -1,0 +1,226 @@
+#!/bin/sh
+# Runs an official Ubuntu cloud image with TiVisor, and connects to it with SSH.
+# docs/try-ubuntu.md explains how to use this, and what does not work yet.
+#
+# The VM is connected to a tap in a new network namespace, which ends with the VM. The network of
+# the host does not change, and the guest cannot reach any network by itself. The script uses a
+# user namespace if the host allows that. Otherwise it uses sudo, after saying so, and only to
+# create the namespace and the tap. TiVisor and SSH run without privileges.
+set -eu
+
+release=release-20261213
+url=https://cloud-images.ubuntu.com/releases/noble/$release
+name=ubuntu-24.04-server-cloudimg-amd64
+# From the signed files SHA256SUMS and unpacked/SHA256SUMS of this release.
+image_sum=ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
+kernel_sum=83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd
+initramfs_sum=96de9cf0abbc861b4e1ef1655f9bc76cf026a89a471a6ccac37485242921150d
+mac=52:54:00:12:34:56
+
+usage() {
+    cat <<'END'
+Usage: scripts/try-ubuntu.sh <command>
+
+Commands:
+  start [CPUS [MEMORY_MIB]]  Run the VM and show its serial output, until its power is off.
+                             The default is 2 vCPUs and 2048 MiB. The first start downloads
+                             Ubuntu and creates the disk.
+  ssh [COMMAND]              Log in to the running VM, or run a command in it. Waits until
+                             the VM is ready.
+  remove                     Delete the disk and the keys of the VM, but not the download
+END
+}
+
+fail() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+# Fails if commands are missing, and lists all of them.
+need() {
+    missing=
+    for command in "$@"; do
+        command -v "$command" >/dev/null || missing="$missing $command"
+    done
+    [ -z "$missing" ] || fail "commands are missing:$missing"
+}
+
+script=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+root=$(cd "$(dirname "$script")/.." && pwd)
+tivisor=$root/target/release/tivisor
+directory=$root/.tmp/try-ubuntu
+
+# The part in the namespace that needs privileges there. Arguments: how to drop them ("user" or
+# "root"), the IDs of the user and the group, the number of vCPUs, and the RAM in MiB.
+if [ "${1-}" = --in-namespace ]; then
+    kind=$2
+    user=$3
+    group=$4
+    # Make sure that this is not the network of the host.
+    [ "$(ip -o link show | wc -l)" -eq 1 ] || fail "the namespace is not new"
+    ip link set lo up
+    ip tuntap add tap0 mode tap user "$user" vnet_hdr
+    ip link set tap0 addrgenmode none
+    ip address add 10.0.0.1/24 dev tap0
+    ip link set tap0 up
+    set -- "$script" --run "$5" "$6"
+    if [ "$kind" = root ]; then
+        # The groups of the user can be necessary for /dev/kvm.
+        set -- --reuid "$user" --regid "$group" --init-groups "$@"
+    fi
+    exec setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs "$@"
+fi
+
+# The part in the namespace without privileges. Arguments: the number of vCPUs and the RAM.
+if [ "${1-}" = --run ]; then
+    [ "$(id -u)" -ne 0 ] || fail "TiVisor must not run as root"
+    grep -q '^CapEff:[[:space:]]*0*$' /proc/self/status || fail "there are capabilities left"
+    cd "$directory"
+    exec 9>lock
+    flock --nonblock 9 || fail "the VM is already running"
+    rm -f ssh.sock
+    # A socket in the file system connects the SSH client outside of the namespace with the guest.
+    # It ends with TiVisor, which replaces this shell. It retries until the guest is ready.
+    setpriv --pdeathsig TERM socat UNIX-LISTEN:ssh.sock,fork,mode=600 \
+        TCP:10.0.0.2:22,connect-timeout=2,retry=240,interval=0.5 </dev/null >socat.log 2>&1 9>&- &
+    # snapd cannot reach its server, and then needs 30 seconds to stop. TiVisor waits only that
+    # long for the guest after Ctrl-C.
+    snapd="systemd.mask=snapd.service systemd.mask=snapd.socket systemd.mask=snapd.seeded.service"
+    exec "$tivisor" run --kernel "download/$name-vmlinuz-generic" \
+        --initramfs "download/$name-initrd-generic" \
+        --cmdline "root=LABEL=cloudimg-rootfs ro console=ttyS0 panic=-1 $snapd" \
+        --cpus "$2" --memory-mib "$3" \
+        --disk disk.raw --read-only-disk seed.iso --nic "tap0,$mac"
+fi
+
+# Arguments: name of the file, its checksum, its URL.
+fetch() {
+    if [ -f "download/$1" ]; then
+        echo "$2  download/$1" | sha256sum --check --status && return
+        echo "The file download/$1 is damaged, so this downloads it again."
+    fi
+    echo "Downloading $3"
+    progress=--silent
+    [ ! -t 2 ] || progress=--progress-bar
+    curl --fail --show-error --location "$progress" --output download/partial "$3"
+    echo "$2  download/partial" | sha256sum --check --status || fail "wrong checksum of $3"
+    mv download/partial "download/$1"
+}
+
+# Creates the keys, the configuration for cloud-init and the disk, in the current directory.
+create() {
+    echo "Creating the VM in $directory"
+    rm -rf seed
+    mkdir seed
+    rm -f id_ed25519 id_ed25519.pub host_key host_key.pub
+    ssh-keygen -q -t ed25519 -N '' -C try-ubuntu -f id_ed25519
+    # The key of the guest is created here too, so the first connection already verifies it.
+    ssh-keygen -q -t ed25519 -N '' -C try-ubuntu -f host_key
+    echo "try-ubuntu $(cat host_key.pub)" >known_hosts
+    # With RemoteForward, apt in the guest uses this SSH client as a proxy. The guest can open
+    # connections to the servers of PermitRemoteOpen, and to nothing else.
+    cat >ssh_config <<'END'
+Host try-ubuntu
+    User ubuntu
+    IdentityFile id_ed25519
+    IdentitiesOnly yes
+    IdentityAgent none
+    PasswordAuthentication no
+    HostKeyAlias try-ubuntu
+    UserKnownHostsFile known_hosts
+    GlobalKnownHostsFile none
+    StrictHostKeyChecking yes
+    UpdateHostKeys no
+    ProxyCommand socat - UNIX-CONNECT:ssh.sock
+    ConnectTimeout 120
+    ServerAliveInterval 5
+    ServerAliveCountMax 3
+    RemoteForward 127.0.0.1:1080
+    PermitRemoteOpen archive.ubuntu.com:80 security.ubuntu.com:80
+END
+    cat >seed/meta-data <<'END'
+instance-id: try-ubuntu
+local-hostname: try-ubuntu
+END
+    cat >seed/network-config <<END
+version: 2
+ethernets:
+  nic0:
+    match: {macaddress: "$mac"}
+    addresses: [10.0.0.2/24]
+END
+    # Automatic updates are off, because they would block apt during the first connection.
+    cat >seed/user-data <<END
+#cloud-config
+ssh_authorized_keys:
+  - $(cat id_ed25519.pub)
+ssh_keys:
+  ed25519_public: $(cat host_key.pub)
+  ed25519_private: |
+$(sed 's/^/    /' host_key)
+write_files:
+  - path: /etc/apt/apt.conf.d/90try-ubuntu
+    content: |
+      Acquire::http::Proxy "socks5h://127.0.0.1:1080";
+      APT::Periodic::Enable "0";
+END
+    genisoimage -quiet -output seed.iso -volid cidata -joliet -rock seed
+    rm -rf seed host_key
+    qemu-img convert -f qcow2 -O raw "download/$name.img" disk.partial
+    # Only what the guest writes uses space on the host. Ubuntu extends its file system itself.
+    truncate --size 10G disk.partial
+    mv disk.partial disk.raw
+}
+
+start() {
+    need curl flock genisoimage ip qemu-img setpriv sha256sum socat ssh ssh-keygen unshare
+    [ -x "$tivisor" ] || fail "there is no $tivisor. Run: cargo build --release"
+    "$tivisor" check >/dev/null || fail "this host cannot run TiVisor. Run: $tivisor check"
+    umask 077
+    mkdir -p "$directory/download"
+    cd "$directory"
+    flock --nonblock lock true || fail "the VM is already running"
+    fetch "$name-vmlinuz-generic" "$kernel_sum" "$url/unpacked/$name-vmlinuz-generic"
+    fetch "$name-initrd-generic" "$initramfs_sum" "$url/unpacked/$name-initrd-generic"
+    if [ ! -f disk.raw ]; then
+        fetch "$name.img" "$image_sum" "$url/$name.img"
+        create
+    fi
+    echo "Starting the VM. To log in, run this in another terminal: scripts/try-ubuntu.sh ssh"
+    if unshare --user --map-current-user --keep-caps --net ip link set lo up 2>/dev/null; then
+        exec unshare --user --map-current-user --keep-caps --net \
+            "$script" --in-namespace user "$(id -u)" "$(id -g)" "$1" "$2"
+    fi
+    echo "This host allows no user namespaces, so this uses sudo to create a network namespace."
+    exec sudo unshare --net "$script" --in-namespace root "$(id -u)" "$(id -g)" "$1" "$2"
+}
+
+[ "$(id -u)" -ne 0 ] || fail "run this as a normal user"
+case ${1-} in
+start)
+    [ $# -le 3 ] || fail "too many arguments"
+    start "${2-2}" "${3-2048}"
+    ;;
+ssh)
+    shift
+    need flock socat ssh
+    cd "$directory" 2>/dev/null || fail "there is no VM. Run: scripts/try-ubuntu.sh start"
+    ! flock --nonblock lock true || fail "the VM is not running. Run: scripts/try-ubuntu.sh start"
+    exec ssh -F ssh_config try-ubuntu "$@"
+    ;;
+remove)
+    cd "$directory" 2>/dev/null || fail "there is no VM"
+    flock --nonblock lock true || fail "the VM is running. Turn its power off first"
+    rm -rf seed
+    rm -f disk.raw disk.partial seed.iso id_ed25519 id_ed25519.pub host_key host_key.pub \
+        known_hosts ssh_config ssh.sock socat.log
+    echo "The download is still in $directory/download"
+    ;;
+help | --help)
+    usage
+    ;;
+*)
+    usage >&2
+    exit 2
+    ;;
+esac

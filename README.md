@@ -2,7 +2,9 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM.
 
-> **Status: early development.** The specification and design are written, and the implementation is in its first stage. The command `tivisor run` boots a Linux kernel on up to 255 vCPUs, from a raw disk or an initramfs, and shows its serial output. The guest can restart and turn the power off. There are no network devices and no serial input yet.
+> **Status: early development.** The specification and design are written, and the implementation is in progress. The command `tivisor run` starts a Linux kernel directly on up to 255 vCPUs, with raw disks and network interfaces, and shows its serial output. The guest can restart and turn the power off. There is no serial input, no UEFI and no management API yet, and the process is only partly isolated from the host, so do not use it for guests that you do not trust.
+>
+> **To try it with Ubuntu and SSH, see [`docs/try-ubuntu.md`](docs/try-ubuntu.md).**
 
 The name combines Ti (titanium — strong and light) with *hypervisor*. It is unrelated to the ARM research hypervisor "T-Visor".
 
@@ -36,6 +38,8 @@ The specification lives in [`docs/spec/`](docs/spec/):
 See [`docs/plan/index.html`](docs/plan/index.html) for the implementation plan (Japanese).
 
 ## Running a VM
+
+[`docs/try-ubuntu.md`](docs/try-ubuntu.md) explains how to run Ubuntu with one script and log in with SSH. This section describes `tivisor run` itself.
 
 You need a host that passes `cargo run -- check`, with access to `/dev/kvm`. This example uses the kernel of the tests and a small initramfs with a static [BusyBox](https://busybox.net/) (`busybox-static` on Ubuntu):
 
