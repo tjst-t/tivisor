@@ -7,9 +7,10 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 mod configuration;
+mod file;
 pub(crate) mod format;
 // Miri has no shared memory files.
 #[cfg(not(miri))]
@@ -22,6 +23,7 @@ pub use format::{FormatError, ItemError};
 #[cfg(not(miri))]
 pub use ram::RamFileError;
 
+use file::Target;
 use format::{HEADER_LEN, Header, decode, encode, sections};
 
 /// Connects a saved state with the file of its RAM. It is different each time a VM is saved.
@@ -68,19 +70,43 @@ pub enum MachineVersion {
     DirectBoot1,
 }
 
-impl MachineVersion {
-    const ALL: [Self; 1] = [Self::DirectBoot1];
+/// Gives each machine its type and its version. It does not compile if one is missing.
+macro_rules! machines {
+    ($($machine:ident = $kind:literal, version $version:literal);+ $(;)?) => {
+        impl MachineVersion {
+            /// The type and the version.
+            fn numbers(self) -> (u16, u16) {
+                match self {
+                    $(Self::$machine => ($kind, $version)),+
+                }
+            }
 
-    /// The type and the version.
-    fn numbers(self) -> (u16, u16) {
-        match self {
-            Self::DirectBoot1 => (1, 1),
+            #[deny(unreachable_patterns)]
+            fn from_numbers(kind: u16, version: u16) -> Option<Self> {
+                match (kind, version) {
+                    $(($kind, $version) => Some(Self::$machine),)+
+                    _ => None,
+                }
+            }
         }
-    }
+    };
+}
 
-    fn from_numbers(kind: u16, version: u16) -> Option<Self> {
-        let mut all = Self::ALL.into_iter();
-        all.find(|machine| machine.numbers() == (kind, version))
+// The document has the same list.
+machines! {
+    DirectBoot1 = 1, version 1;
+}
+
+impl MachineVersion {
+    /// Finds what no VM with this machine can have. The text names what is wrong.
+    fn check(self, configuration: &Configuration) -> Result<(), &'static str> {
+        let addresses = &configuration.addresses;
+        let possible = match self {
+            Self::DirectBoot1 => addresses.is_direct_boot(),
+        };
+        possible
+            .then_some(())
+            .ok_or("the address ranges for this type of machine")
     }
 }
 
@@ -102,7 +128,8 @@ pub struct Contents {
     pub configuration: Configuration,
 }
 
-// The document has the same list. Numbers of types are never used again for something else.
+// The document has the same list, and says what to do when it changes. Numbers of types are never
+// used again for something else.
 sections!(Contents {
     configuration: Configuration = 1, version 1;
 });
@@ -151,24 +178,46 @@ impl SavedState {
             machine: *machine,
             id: *id,
         };
-        encode(&header, contents)
+        let data = encode(&header, contents)?;
+        self.check()?;
+        Ok(data)
     }
 
     /// Checks data that may come from anywhere. They must not have anything before or after
     /// the state.
     pub fn from_bytes(data: &[u8]) -> Result<Self, FormatError> {
         let (Header { machine, id }, contents) = decode(data)?;
-        Ok(Self {
+        let state = Self {
             id,
             machine,
             contents,
+        };
+        state.check()?;
+        Ok(state)
+    }
+
+    /// Checks what needs more than one section, or the header.
+    fn check(&self) -> Result<(), FormatError> {
+        let checked = self.machine.check(&self.contents.configuration);
+        checked.map_err(|item| FormatError::Section {
+            section: "configuration",
+            error: ItemError::Value(item),
         })
     }
 
-    /// Writes the data to `file`, and returns when they are on the disk.
-    pub fn write_to(&self, mut file: &File) -> Result<(), SavedStateError> {
-        file.write_all(&self.to_bytes()?)?;
-        file.sync_all()?;
+    /// Replaces the content of `file` by the data, and returns when they are on the disk.
+    ///
+    /// The data contain secrets of the guest, so only the owner should have access to the file.
+    /// After creating it, the caller also has to wait until its name is on the disk.
+    pub fn write_to(&self, file: &File) -> Result<(), SavedStateError> {
+        self.store_in(file)
+    }
+
+    fn store_in(&self, target: &impl Target) -> Result<(), SavedStateError> {
+        let data = self.to_bytes()?;
+        target.set_len(0)?;
+        target.store(&data, 0)?;
+        target.sync()?;
         Ok(())
     }
 

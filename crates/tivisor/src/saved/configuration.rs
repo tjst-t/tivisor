@@ -61,7 +61,7 @@ pub struct VcpuConfiguration {
 
 record!(VcpuConfiguration {
     cpuid: Vec<CpuidEntry> [MAX_CPUID_ENTRIES],
-});
+} check VcpuConfiguration::check);
 
 impl VcpuConfiguration {
     /// Takes the CPUID that a vCPU has in KVM.
@@ -75,6 +75,18 @@ impl VcpuConfiguration {
     pub fn cpuid(&self) -> Option<CpuId> {
         let entries: Vec<_> = self.cpuid.iter().map(kvm_cpuid_entry2::from).collect();
         CpuId::from_entries(&entries).ok()
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        if self.cpuid.is_empty() {
+            return Err("there is no CPUID");
+        }
+        let mut leaves: Vec<_> = self.cpuid.iter().map(|e| (e.function, e.index)).collect();
+        leaves.sort_unstable();
+        if !leaves.is_sorted_by(|a, b| a < b) {
+            return Err("a CPUID leaf exists twice");
+        }
+        Ok(())
     }
 }
 

@@ -284,6 +284,10 @@ impl AddressMap {
     /// guest can use ([`Host::guest_address_bits`]). The position of the window for
     /// 64-bit BARs depends on it.
     ///
+    /// Saved VMs have [`MachineVersion::DirectBoot1`] with exactly these layouts. Other layouts
+    /// need a new version, and the old one must keep these.
+    ///
+    /// [`MachineVersion::DirectBoot1`]: crate::saved::MachineVersion::DirectBoot1
     /// [`Host::guest_address_bits`]: crate::host::Host::guest_address_bits
     pub fn direct_boot(ram_size: u64, address_bits: u32) -> Result<Self, LayoutError> {
         if ram_size <= MIB || !ram_size.is_multiple_of(PAGE_SIZE) {
@@ -324,6 +328,14 @@ impl AddressMap {
             kind: RegionKind::PciWindow,
         });
         Self::new(regions)
+    }
+
+    /// Whether [`Self::direct_boot`] gives this layout for any RAM size and any host.
+    pub(crate) fn is_direct_boot(&self) -> bool {
+        let ram_size = self.ram_ranges().iter().map(|range| range.len()).sum();
+        // More bits make no difference.
+        (0..=MAX_ADDRESS_BITS)
+            .any(|bits| Self::direct_boot(ram_size, bits).is_ok_and(|map| map == *self))
     }
 
     /// All regions in the order of their addresses.
@@ -523,6 +535,90 @@ mod tests {
                 (0xfd_0000_0000, 0x100_0000_0000, RegionKind::HostReserved),
             ]
         );
+    }
+
+    /// Whatever a VM can have must pass, or it cannot be saved.
+    #[test]
+    fn every_layout_for_direct_boot_is_recognized() {
+        let mut sizes = vec![2 * MIB, 3 * MIB - PAGE_SIZE, 128 * MIB, 12 * TIB, 47 * TIB];
+        for border in [3, 32, 33, 224, 352, 480, 511, 735, 959, 1011, 1100, 4096] {
+            let border = border * GIB;
+            sizes.extend([border - PAGE_SIZE, border, border + PAGE_SIZE]);
+        }
+        let mut layouts = 0;
+        for size in sizes {
+            for bits in 0..=64 {
+                if let Ok(map) = AddressMap::direct_boot(size, bits) {
+                    assert!(map.is_direct_boot(), "{size:#x} {bits}");
+                    layouts += 1;
+                }
+            }
+        }
+        assert!(layouts > 300, "{layouts}");
+    }
+
+    #[test]
+    fn other_layouts_are_recognized() {
+        let map = AddressMap::direct_boot(4 * GIB, 39).unwrap();
+        let regions: Vec<_> = map.regions().collect();
+        let changed = |change: &dyn Fn(&mut Vec<Region>)| {
+            let mut regions = regions.clone();
+            change(&mut regions);
+            let is_fixed = |r: &Region| FIXED_REGIONS.contains(r);
+            AddressMap::new(regions.into_iter().filter(|r| !is_fixed(r))).unwrap()
+        };
+        assert!(changed(&|_| {}).is_direct_boot());
+        for index in 0..regions.len() {
+            if FIXED_REGIONS.contains(&regions[index]) {
+                continue;
+            }
+            // Without the region, and with one that is smaller.
+            let Region { range, kind } = regions[index];
+            // A VM can have less RAM at the end.
+            let last_ram = range.start() == HIGH_RAM_START;
+            let without = changed(&|r| r.retain(|r| r.range != range));
+            assert_eq!(without.is_direct_boot(), last_ram, "{index}");
+            if range.len() > PAGE_SIZE {
+                let shorter = region(range.start(), range.len() - PAGE_SIZE, kind);
+                let shorter = changed(&|r| r[index] = shorter);
+                assert_eq!(shorter.is_direct_boot(), last_ram, "{index}");
+            }
+        }
+        for extra in [
+            region(0xfed5_0000, PAGE_SIZE, RegionKind::Tpm),
+            region(0xfec1_0000, PAGE_SIZE, RegionKind::IoApic),
+            region(0xfed6_0000, PAGE_SIZE, RegionKind::Ram),
+            region(5 * TIB, GIB, RegionKind::PciWindow),
+        ] {
+            assert!(!changed(&|r| r.push(extra)).is_direct_boot(), "{extra:?}");
+        }
+        let all_ram = |r: &mut Vec<Region>| {
+            r.iter_mut().for_each(|r| {
+                if r.kind == RegionKind::IoApic {
+                    r.kind = RegionKind::Ram;
+                }
+            })
+        };
+        assert!(!changed(&all_ram).is_direct_boot());
+        assert!(
+            !AddressMap::new([region(0, 4 * MIB, RegionKind::Ram)])
+                .unwrap()
+                .is_direct_boot()
+        );
+    }
+
+    #[test]
+    fn saved_layouts_can_have_32_regions() {
+        let write = |regions: usize| {
+            let added = regions - FIXED_REGIONS.len();
+            let pages = (0..added).map(|i| region(i as u64 * 0x2000, 0x1000, RegionKind::Ram));
+            let map = AddressMap::new(pages).unwrap();
+            let mut data = Vec::new();
+            map.write(&mut data).map(|()| data)
+        };
+        assert_eq!(write(32).unwrap().len(), 4 + 32 * 17);
+        let error = ItemError::TooMany { count: 33, max: 32 };
+        assert_eq!(write(33), Err(error));
     }
 
     #[test]

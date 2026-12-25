@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::process;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
@@ -53,7 +53,7 @@ fn used(file: &File) -> u64 {
 /// Fills a part of the RAM with random bytes, without its mapping.
 fn fill(ram: &GuestMemory, part: Range<u64>, seed: u64) {
     let mut random = random_numbers(seed);
-    let mut data = vec![0; CHUNK];
+    let mut data = vec![0; CHUNK.min((part.end - part.start) as usize)];
     let mut next = part.start;
     while next < part.end {
         for bytes in data.as_chunks_mut::<8>().0 {
@@ -102,12 +102,21 @@ fn written(ram: &GuestMemory) -> File {
     file
 }
 
+/// Copies a file to new RAM.
+fn read_to_new(
+    ram: GuestMemory,
+    source: &impl Source,
+    canceled: &dyn Fn() -> bool,
+) -> Result<GuestMemory, RamFileError> {
+    let allocation = RamAllocation::OnDemand;
+    read_from(ram, allocation, ID, source, canceled, &mut |_| {}).map(|(ram, _)| ram)
+}
+
 #[test]
 fn all_pages_are_the_same_after_reading() {
     let ram = small();
     fill_all(&ram);
-    let copy = small();
-    read_ram(&copy, ID, &written(&ram), &never).unwrap();
+    let copy = read_to_new(small(), &written(&ram), &never).unwrap();
     assert_same(&ram, &copy);
 }
 
@@ -159,8 +168,7 @@ fn single_pages_have_the_documented_place() {
     assert!(data == expected);
     assert_eq!(file.metadata().unwrap().len(), expected.len() as u64);
 
-    let copy = small();
-    read_ram(&copy, ID, &file, &never).unwrap();
+    let copy = read_to_new(small(), &file, &never).unwrap();
     assert_same(&ram, &copy);
     // The holes were not written. With 2 MiB pages, each page allocates more.
     if !shmem_thp_is_allowed() {
@@ -171,13 +179,10 @@ fn single_pages_have_the_documented_place() {
 /// Saves a VM with 4 GiB that has used `size` bytes.
 fn unused_ram_stays_unused(size: u64) {
     let map = AddressMap::direct_boot(4 * GIB, 46).unwrap();
-    let new = || {
-        let ram = GuestMemory::new(&map.ram_ranges()).unwrap();
-        let prepared = ram.prepare(RamAllocation::OnDemand, &never, &mut |_| {});
-        prepared.unwrap();
-        ram
-    };
+    let new = || GuestMemory::new(&map.ram_ranges()).unwrap();
     let ram = new();
+    let prepared = ram.prepare(RamAllocation::OnDemand, &never, &mut |_| {});
+    prepared.unwrap();
     let half = size / 2;
     fill(&ram, 16 * MIB..16 * MIB + half, 1);
     fill(&ram, 4 * GIB..4 * GIB + half, 2);
@@ -186,8 +191,7 @@ fn unused_ram_stays_unused(size: u64) {
     assert_eq!(used(ram.file().0), before);
     let on_disk = used(&file);
     assert!((size..size + 44 * MIB).contains(&on_disk), "{on_disk}");
-    let copy = new();
-    read_ram(&copy, ID, &file, &never).unwrap();
+    let copy = read_to_new(new(), &file, &never).unwrap();
     // A 2 MiB page at the start, if the host gives one.
     assert!(used(copy.file().0) <= size + 2 * MIB);
     assert_same(&ram, &copy);
@@ -207,20 +211,18 @@ fn unused_ram_is_neither_allocated_nor_saved_long() {
 /// Both ways to allocate (D-11).
 #[test]
 fn prepared_ram_can_be_read_and_written() {
-    let new = || {
-        let ram = small();
-        let prepared = ram.prepare(RamAllocation::Prepared, &never, &mut |_| {});
-        prepared.unwrap();
-        ram
-    };
-    let ram = new();
+    let ram = small();
+    let prepared = ram.prepare(RamAllocation::Prepared, &never, &mut |_| {});
+    prepared.unwrap();
     fill(&ram, 3 * MIB..4 * MIB, 1);
     let before = used(ram.file().0);
     let file = written(&ram);
     // Pages with only zeros are not saved, although all are allocated.
     assert!(used(&file) < 2 * MIB, "{}", used(&file));
-    let copy = new();
-    read_ram(&copy, ID, &file, &never).unwrap();
+    let allocation = RamAllocation::Prepared;
+    let read = read_ram(small(), allocation, ID, &file, &never, &mut |_| {});
+    let (copy, status) = read.unwrap();
+    assert_eq!(status.allocation, allocation);
     assert_same(&ram, &copy);
     assert_eq!(used(ram.file().0), before);
     assert_eq!(used(copy.file().0), before);
@@ -244,9 +246,8 @@ fn four_gib_are_the_same_after_reading_long() {
     let start = Instant::now();
     let file = written(&ram);
     println!("written in {:?}", start.elapsed());
-    let copy = new();
     let start = Instant::now();
-    read_ram(&copy, ID, &file, &never).unwrap();
+    let copy = read_to_new(new(), &file, &never).unwrap();
     println!("read in {:?}", start.elapsed());
     assert_same(&ram, &copy);
 }
@@ -257,12 +258,7 @@ fn other_files_are_rejected() {
     fill(&ram, 0..MIB, 1);
     let file = written(&ram);
     let len = file.metadata().unwrap().len();
-    let read = |file: &File| {
-        let copy = small();
-        let error = read_ram(&copy, ID, file, &never).unwrap_err();
-        assert_eq!(used(copy.file().0), 0, "it began");
-        error
-    };
+    let read = |file: &File| read_to_new(small(), file, &|| panic!("it began")).unwrap_err();
     let mut header = [0; HEADER_LEN];
     file.read_exact_at(&mut header, 0).unwrap();
     let with = |at: usize, value: u8, repair: bool| {
@@ -303,7 +299,7 @@ fn other_files_are_rejected() {
             (4 * GIB, 3 * MIB),
         ],
     ] {
-        let error = read_ram(&memory(ranges), ID, &file, &never).unwrap_err();
+        let error = read_to_new(memory(ranges), &file, &never).unwrap_err();
         assert!(matches!(error, RamFileError::OtherRanges), "{error}");
     }
 
@@ -337,7 +333,7 @@ fn a_file_that_is_cut_off_while_it_is_read_is_rejected() {
             }
             false
         };
-        let error = read_ram(&small(), ID, &file, &cut).unwrap_err();
+        let error = read_to_new(small(), &file, &cut).unwrap_err();
         assert!(
             matches!(error, RamFileError::Length { found, .. } if found == len),
             "{after}: {error}"
@@ -353,8 +349,7 @@ fn nothing_is_left_of_an_old_file() {
     file.write_all_at(&[1; 5000], 20 * MIB).unwrap();
     let empty = small();
     write_ram(&empty, ID, &file, &never).unwrap();
-    let copy = small();
-    read_ram(&copy, ID, &file, &never).unwrap();
+    let copy = read_to_new(small(), &file, &never).unwrap();
     assert_same(&empty, &copy);
 }
 
@@ -369,7 +364,12 @@ fn unusable_descriptors_are_errors() {
     fs::remove_file(path).unwrap();
     let error = write_ram(&ram, ID, &append, &never).unwrap_err();
     assert!(matches!(error, RamFileError::Length { .. }), "{error}");
-    let error = read_ram(&small(), ID, &reader, &never).unwrap_err();
+    let error = read_to_new(small(), &reader, &never).unwrap_err();
+    assert!(!matches!(error, RamFileError::Io(_)), "{error}");
+    // Without data, the header is at the wrong place.
+    let error = write_ram(&small(), ID, &append, &never).unwrap_err();
+    assert!(matches!(error, RamFileError::Length { .. }), "{error}");
+    let error = read_to_new(small(), &reader, &never).unwrap_err();
     assert!(matches!(error, RamFileError::Unfinished), "{error}");
     // Files that are only for reading or cannot grow, and pipes.
     let error = write_ram(&ram, ID, &reader, &never).unwrap_err();
@@ -464,7 +464,7 @@ fn every_failure_is_an_error_and_leaves_no_valid_file() {
                 "{result}"
             );
             // Only the last operation makes no difference for the content.
-            let read = read_ram(&small(), ID, &target.file, &never);
+            let read = read_to_new(small(), &target.file, &never);
             assert_eq!(read.is_ok(), left == expected.len() - 1, "{left}");
         }
     }
@@ -501,7 +501,7 @@ fn copying_can_be_canceled_at_any_time() {
     };
     write_ram(&ram, ID, &disk_file(), &canceled_after(u32::MAX)).unwrap();
     let for_writing = asked.get();
-    read_ram(&small(), ID, &file, &canceled_after(u32::MAX)).unwrap();
+    read_to_new(small(), &file, &canceled_after(u32::MAX)).unwrap();
     let for_reading = asked.get();
     // At least once for each chunk.
     assert!(
@@ -513,7 +513,7 @@ fn copying_can_be_canceled_at_any_time() {
         let error = write_ram(&ram, ID, &target, &canceled_after(count)).unwrap_err();
         assert!(matches!(error, RamFileError::Canceled), "{error}");
         assert_eq!(asked.get(), count + 1);
-        let error = read_ram(&small(), ID, &target, &never).unwrap_err();
+        let error = read_to_new(small(), &target, &never).unwrap_err();
         assert!(matches!(error, RamFileError::Unfinished), "{error}");
     }
     // When only the header is missing.
@@ -530,7 +530,7 @@ fn copying_can_be_canceled_at_any_time() {
     let error = write_to(&ram, ID, &target, &all_data).unwrap_err();
     assert!(matches!(error, RamFileError::Canceled), "{error}");
     for count in 0..for_reading {
-        let error = read_ram(&small(), ID, &file, &canceled_after(count)).unwrap_err();
+        let error = read_to_new(small(), &file, &canceled_after(count)).unwrap_err();
         assert!(matches!(error, RamFileError::Canceled), "{error}");
         assert_eq!(asked.get(), count + 1);
     }
@@ -544,7 +544,7 @@ fn what_is_read_is_in_the_record_of_changed_pages() {
     let file = written(&ram);
     let copy = small();
     copy.start_recording();
-    read_ram(&copy, ID, &file, &never).unwrap();
+    let copy = read_to_new(copy, &file, &never).unwrap();
     let changed = copy.take_changed_pages();
     let changed: Vec<_> = changed.iter().flat_map(|c| c.addresses()).collect();
     assert_eq!(changed, [4 * KIB, 4 * GIB + 8 * KIB]);
@@ -570,28 +570,270 @@ fn ram_can_change_while_it_is_written() {
         });
         for _ in 0..20 {
             write_ram(&ram, ID, &file, &never).unwrap();
-            read_ram(&small(), ID, &file, &never).unwrap();
+            read_to_new(small(), &file, &never).unwrap();
         }
         stop.store(true, Ordering::Relaxed);
     });
 }
 
 #[test]
-fn only_pages_with_content_are_used() {
-    let mut data = vec![0; 6 * PAGE + 10];
+fn small_gaps_are_written_with_the_pages_around_them() {
+    const GAP: usize = MAX_GAP / PAGE;
+    let mut data = vec![0; (2 * GAP + 9) * PAGE + 10];
     assert!(used_pages(&data).is_empty());
-    for at in [PAGE, 3 * PAGE - 1, 4 * PAGE + 5, 6 * PAGE + 9] {
-        data[at] = 1;
+    let last = 2 * GAP + 9;
+    // The gap after page 3 is as long as possible, and the next one is longer.
+    for page in [1, 2, 3, GAP + 4, 2 * GAP + 6, last] {
+        data[page * PAGE + 5] = 1;
     }
-    let runs = [PAGE..3 * PAGE, 4 * PAGE..5 * PAGE, 6 * PAGE..data.len()];
+    let runs = [PAGE..(GAP + 5) * PAGE, (2 * GAP + 6) * PAGE..data.len()];
     assert_eq!(used_pages(&data), runs);
+}
+
+/// RAM in which the guest has used one of so many pages.
+fn one_page_of(pages: u64, size: u64) -> GuestMemory {
+    let ram = memory(&[(0, size)]);
+    for page in (0..size).step_by((pages * 4 * KIB) as usize) {
+        fill(&ram, page..page + 4 * KIB, page + 1);
+    }
+    ram
+}
+
+/// How many writes there are between two times of waiting for the disk.
+fn writes_at_once(target: &Failing) -> Vec<usize> {
+    let order = target.order.take();
+    let parts = order.split(|what| *what == "sync");
+    parts
+        .map(|part| part.iter().filter(|what| **what == "data").count())
+        .collect()
+}
+
+/// The guest decides which pages it uses, but not how long saving takes.
+#[test]
+fn scattered_pages_need_few_writes() {
+    let ram = one_page_of(2, 8 * MIB);
+    let before = used(ram.file().0);
+    let target = Failing::new(u32::MAX, 0);
+    write_to(&ram, ID, &target, &never).unwrap();
+    assert_eq!(writes_at_once(&target), [8, 0, 0]);
+    // The gaps were read, but that allocates nothing.
+    assert_eq!(used(ram.file().0), before);
+    let copy = read_to_new(memory(&[(0, 8 * MIB)]), &target.file, &never).unwrap();
+    assert_same(&ram, &copy);
+
+    // Gaps that are just too long.
+    let pages = MAX_GAP as u64 / (4 * KIB) + 2;
+    let ram = one_page_of(pages, 48 * MIB);
+    write_to(&ram, ID, &target, &never).unwrap();
+    let writes = writes_at_once(&target);
+    let all: usize = writes.iter().sum();
+    assert_eq!(all as u64, (48 * MIB).div_ceil(pages * 4 * KIB));
+    let most = SYNC_AFTER_WRITES + CHUNK / (MAX_GAP + PAGE) + 1;
+    assert!(writes.iter().all(|&count| count <= most), "{writes:?}");
+}
+
+#[test]
+fn only_new_ram_is_accepted() {
+    let ram = small();
+    fill(&ram, 0..MIB, 1);
+    let file = written(&ram);
+    let refused = |ram| {
+        let error = read_to_new(ram, &file, &never).unwrap_err();
+        assert!(matches!(error, RamFileError::UsedRam), "{error}");
+    };
+    // A page that the file does not have, a page with only zeros, and the pages of `prepare`.
+    let used = small();
+    used.write(4 * GIB + 3 * MIB, &[1]).unwrap();
+    refused(used);
+    let used = small();
+    used.write(4 * GIB, &[0]).unwrap();
+    refused(used);
+    let used = small();
+    used.prepare(RamAllocation::OnDemand, &never, &mut |_| {})
+        .unwrap();
+    refused(used);
+    // What `read_ram` returns has the content.
+    refused(read_to_new(small(), &file, &never).unwrap());
+}
+
+/// A file whose system calls have unusual results.
+struct Unusual {
+    file: File,
+    /// The most that one call reads.
+    most: usize,
+    /// This many calls fail first, always with the same error.
+    failures: Cell<u32>,
+    error: i32,
+    /// Where data are said to begin after the start of the page.
+    late: u64,
+    /// The offsets of all calls.
+    offsets: RefCell<Vec<u64>>,
+}
+
+impl Unusual {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            most: usize::MAX,
+            failures: Cell::new(0),
+            error: 0,
+            late: 0,
+            offsets: RefCell::default(),
+        }
+    }
+}
+
+impl Source for Unusual {
+    fn len(&self) -> io::Result<u64> {
+        Source::len(&self.file)
+    }
+    fn load(&self, data: &mut [u8], offset: u64) -> io::Result<()> {
+        self.file.load(data, offset)
+    }
+    fn seek(&self, from: u64, content: Content) -> io::Result<Option<u64>> {
+        let found = self.file.seek(from, content)?;
+        Ok(match content {
+            Content::Data => found.map(|at| at + self.late),
+            Content::Hole => found,
+        })
+    }
+    unsafe fn load_to(&self, targets: &[libc::iovec], offset: u64) -> io::Result<u64> {
+        if let Some(left) = self.failures.get().checked_sub(1) {
+            self.failures.set(left);
+            return Err(io::Error::from_raw_os_error(self.error));
+        }
+        self.offsets.borrow_mut().push(offset);
+        let mut first = targets[0];
+        first.iov_len = first.iov_len.min(self.most);
+        // SAFETY: this is a part of `targets`, for which the caller guarantees the same.
+        unsafe { self.file.load_to(&[first], offset) }
+    }
+}
+
+#[test]
+fn unusual_results_of_the_file_system_do_no_harm() {
+    let ram = small();
+    // Data that begin after a hole.
+    fill(&ram, MIB..2 * MIB + 8 * KIB, 1);
+    fill(&ram, 4 * GIB + MIB..4 * GIB + 2 * MIB, 2);
+    let read = |source: &Unusual| read_to_new(small(), source, &never);
+
+    // Each call reads less than there is.
+    let source = Unusual {
+        most: 10_000,
+        ..Unusual::new(written(&ram))
+    };
+    assert_same(&ram, &read(&source).unwrap());
+    assert!(source.offsets.take().len() > 200);
+
+    // A signal arrives before anything is read.
+    let source = Unusual {
+        failures: Cell::new(3),
+        error: libc::EINTR,
+        ..Unusual::new(written(&ram))
+    };
+    assert_same(&ram, &read(&source).unwrap());
+
+    // Holes that end inside of a page. Reading still begins at the page.
+    let source = Unusual {
+        late: 512,
+        ..Unusual::new(written(&ram))
+    };
+    assert_same(&ram, &read(&source).unwrap());
+    let offsets = source.offsets.take();
+    assert!(!offsets.is_empty());
+    assert!(offsets.iter().all(|o| o % PAGE as u64 == 0), "{offsets:?}");
+
+    // The host has no memory for the page, or the disk is broken.
+    for (code, kind) in [
+        (libc::EFAULT, io::ErrorKind::OutOfMemory),
+        (libc::EIO, io::Error::from_raw_os_error(libc::EIO).kind()),
+    ] {
+        let source = Unusual {
+            failures: Cell::new(1),
+            error: code,
+            ..Unusual::new(written(&ram))
+        };
+        let error = read(&source).unwrap_err();
+        assert!(
+            matches!(&error, RamFileError::Io(e) if e.kind() == kind),
+            "{error}"
+        );
+    }
+}
+
+/// Everything else about waiting for the disk is tested with replaced files.
+#[test]
+fn files_really_wait_for_the_disk() {
+    // The kernel refuses this for a pipe, so an error shows that it was asked.
+    let (_reader, writer) = io::pipe().unwrap();
+    let pipe = File::from(std::os::fd::OwnedFd::from(writer));
+    let error = Target::sync(&pipe).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+    Target::sync(&disk_file()).unwrap();
 }
 
 #[test]
 fn impossible_layouts_are_errors() {
     let range = |start, len| AddressRange::new(start, len).unwrap();
-    let many = (0..33).map(|i| range(i * 8192, 4096));
-    assert!(matches!(Layout::new(many), Err(RamFileError::OtherRanges)));
+    let many = |count| Layout::new((0..count).map(|i| range(i * 8192, 4096)));
+    assert_eq!(many(32).unwrap().parts.len(), 32);
+    assert!(matches!(many(33), Err(RamFileError::OtherRanges)));
     let huge = [range(0, 1 << 63)];
     assert!(matches!(Layout::new(huge), Err(RamFileError::Io(_))));
+}
+
+/// Measures how long the disk needs.
+struct Timed {
+    file: File,
+    syncs: RefCell<Vec<std::time::Duration>>,
+    writes: Cell<u32>,
+}
+
+impl Target for Timed {
+    fn len(&self) -> io::Result<u64> {
+        Target::len(&self.file)
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
+    }
+    fn store(&self, data: &[u8], offset: u64) -> io::Result<()> {
+        self.writes.set(self.writes.get() + 1);
+        self.file.store(data, offset)
+    }
+    fn sync(&self) -> io::Result<()> {
+        let start = Instant::now();
+        self.file.sync()?;
+        self.syncs.borrow_mut().push(start.elapsed());
+        Ok(())
+    }
+}
+
+/// The results are in the document. The disk is also used by others, so this checks no time.
+#[test]
+#[ignore = "writes 5 GiB to the disk"]
+fn time_for_ram_that_is_used_in_different_ways_long() {
+    const SIZE: u64 = 512 * MIB;
+    let above_gap = MAX_GAP as u64 / (4 * KIB) + 2;
+    for round in 1..=3 {
+        for pages in [1, 2, above_gap] {
+            let ram = one_page_of(pages, SIZE);
+            let target = Timed {
+                file: disk_file(),
+                syncs: RefCell::default(),
+                writes: Cell::new(0),
+            };
+            let start = Instant::now();
+            write_to(&ram, ID, &target, &never).unwrap();
+            let time = start.elapsed();
+            let syncs = target.syncs.take();
+            println!(
+                "{round}: one page of {pages}: {time:.2?}, {} writes, {} syncs, longest {:.3?}, {} MiB",
+                target.writes.get(),
+                syncs.len(),
+                syncs.iter().max().unwrap(),
+                used(&target.file) / MIB,
+            );
+        }
+    }
 }

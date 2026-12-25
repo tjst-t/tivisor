@@ -11,13 +11,13 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::FileExt;
 
 use super::SavedId;
+use super::file::{Content, Source, Target};
 use super::format::crc32;
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, RamAllocation, RamStatus};
 use crate::range_map::AddressRange;
+use crate::vm::VmError;
 
 const MAGIC: [u8; 8] = *b"TVRAM\0\0\0";
 /// Changes whenever anything in the file changes.
@@ -33,9 +33,16 @@ const PAGE: usize = 4096;
 const BLOCK: u64 = 2 << 20;
 /// How much is copied between two checks for a request to end.
 const CHUNK: usize = 1 << 20;
+/// Zeros between used pages are written up to this length. A guest that uses every other page
+/// would otherwise cause so many small writes that saving takes several times as long.
+///
+/// The document has the measurements for this and the next two values.
+const MAX_GAP: usize = 32 << 10;
 /// How much is written before waiting for the disk. The kernel would otherwise collect a lot of
 /// it, and nobody could end the wait for that.
-const SYNC_AFTER: u64 = 64 << 20;
+const SYNC_AFTER_BYTES: usize = 64 << 20;
+/// The same for the number of writes. The disk needs long for many small ones.
+const SYNC_AFTER_WRITES: usize = 1024;
 
 /// Why the RAM was not written or read.
 #[derive(Debug)]
@@ -45,6 +52,10 @@ pub enum RamFileError {
     Io(io::Error),
     /// The operation was canceled.
     Canceled,
+    /// The RAM for the saved content is not new.
+    UsedRam,
+    /// The RAM for the saved content could not be prepared.
+    Prepare(VmError),
     /// The file is no file with RAM.
     NotRamFile,
     /// Writing the file has not been finished.
@@ -81,6 +92,8 @@ impl fmt::Display for RamFileError {
         match self {
             Self::Io(e) => write!(f, "cannot access the file with the RAM: {e}"),
             Self::Canceled => write!(f, "copying the RAM was canceled"),
+            Self::UsedRam => write!(f, "the RAM for the saved content was used before"),
+            Self::Prepare(e) => e.fmt(f),
             Self::NotRamFile => write!(f, "this is not a file with the RAM of a TiVisor VM"),
             Self::Unfinished => write!(f, "the file with the RAM was not written completely"),
             Self::Version { found, supported } => write!(
@@ -167,14 +180,14 @@ impl Layout {
     }
 
     /// Checks that a file has exactly this layout, and the ID.
-    fn check(&self, id: SavedId, file: &File) -> Result<(), RamFileError> {
+    fn check(&self, id: SavedId, file: &impl Source) -> Result<(), RamFileError> {
         let expected = self.len;
-        let found = file.metadata()?.len();
+        let found = file.len()?;
         if found < HEADER_LEN as u64 {
             return Err(RamFileError::Length { found, expected });
         }
         let mut header = [0; HEADER_LEN];
-        file.read_exact_at(&mut header, 0)?;
+        file.load(&mut header, 0)?;
         let number = |at: usize| {
             let bytes = header[at..at + 4].try_into().expect("there are 4 bytes");
             u32::from_le_bytes(bytes)
@@ -206,36 +219,15 @@ impl Layout {
         if header != self.header(id) {
             return Err(RamFileError::OtherRanges);
         }
+        self.check_len(found)
+    }
+
+    fn check_len(&self, found: u64) -> Result<(), RamFileError> {
+        let expected = self.len;
         if found != expected {
             return Err(RamFileError::Length { found, expected });
         }
         Ok(())
-    }
-}
-
-/// Where RAM is written to. Tests let it fail.
-trait Target {
-    fn len(&self) -> io::Result<u64>;
-    fn set_len(&self, len: u64) -> io::Result<()>;
-    fn store(&self, data: &[u8], offset: u64) -> io::Result<()>;
-    fn sync(&self) -> io::Result<()>;
-}
-
-impl Target for File {
-    fn len(&self) -> io::Result<u64> {
-        Ok(self.metadata()?.len())
-    }
-
-    fn set_len(&self, len: u64) -> io::Result<()> {
-        File::set_len(self, len)
-    }
-
-    fn store(&self, data: &[u8], offset: u64) -> io::Result<()> {
-        FileExt::write_all_at(self, data, offset)
-    }
-
-    fn sync(&self) -> io::Result<()> {
-        self.sync_all()
     }
 }
 
@@ -269,104 +261,174 @@ fn write_to(
     target.set_len(layout.len)?;
 
     let mut buffer = vec![0; CHUNK];
-    let mut waiting = 0;
+    let mut waiting = Waiting::default();
     for (part, &(guest, offset)) in layout.parts.iter().zip(&ranges) {
-        copy_chunks(memory, offset..offset + guest.len(), canceled, |chunk| {
+        let end = offset + guest.len();
+        let mut next = offset;
+        while next < end {
+            if canceled() {
+                return Err(RamFileError::Canceled);
+            }
             // Not through the mapping, because that would allocate each unused page that is read.
-            // There should be none here, but the kernel may report holes as data.
-            let data = &mut buffer[..(chunk.end - chunk.start) as usize];
-            memory.read_exact_at(data, chunk.start)?;
-            let to = part.start + (chunk.start - offset);
+            let data = memory.seek(next, Content::Data)?;
+            let Some(start) = data.map(page_of).filter(|&start| start < end) else {
+                break;
+            };
+            // Holes in this part are read as zeros. If the guest has used every other page,
+            // looking for each of them would take longer.
+            next = end.min(start + CHUNK as u64);
+            let data = &mut buffer[..(next - start) as usize];
+            memory.load(data, start)?;
             for run in used_pages(data) {
-                target.store(&data[run.clone()], to + run.start as u64)?;
-                waiting += run.len() as u64;
+                let place = part.start + (start - offset) + run.start as u64;
+                target.store(&data[run.clone()], place)?;
+                waiting.add(run.len());
             }
-            if waiting >= SYNC_AFTER {
+            if waiting.is_enough() {
                 target.sync()?;
-                waiting = 0;
+                waiting = Waiting::default();
             }
-            Ok(())
-        })?;
+        }
     }
     if canceled() {
         return Err(RamFileError::Canceled);
     }
-    // A file that was opened for appending has everything at the wrong place.
-    let (found, expected) = (target.len()?, layout.len);
-    if found != expected {
-        return Err(RamFileError::Length { found, expected });
-    }
     // The header comes last, so that a file without all of the RAM has none.
     target.sync()?;
     target.store(&layout.header(id), 0)?;
+    // A file that was opened for appending has everything at the wrong place. If the RAM has only
+    // zeros, that is just the header.
+    layout.check_len(target.len()?)?;
     target.sync()?;
     Ok(())
 }
 
-/// Copies the RAM of a saved VM from `file` to `ram`, which must still have only zeros.
+/// What was written since the last time that everything was on the disk.
+#[derive(Default)]
+struct Waiting {
+    bytes: usize,
+    writes: usize,
+}
+
+impl Waiting {
+    fn add(&mut self, bytes: usize) {
+        self.bytes += bytes;
+        self.writes += 1;
+    }
+
+    fn is_enough(&self) -> bool {
+        self.bytes >= SYNC_AFTER_BYTES || self.writes >= SYNC_AFTER_WRITES
+    }
+}
+
+/// Prepares `ram` and copies the RAM of a saved VM from `file` to it. `ram` must be new.
 ///
-/// `id` is that of the saved state. After a failure, the RAM may have a part of the content, and
-/// the VM must not be used.
+/// `id` is that of the saved state. The RAM is only returned after everything was copied, so no
+/// VM can run with a part of it. Nobody may change the file until then.
+///
+/// `allocation`, `canceled` and `unchecked` are as for [`GuestMemory::prepare`]. That is done here
+/// because it already uses pages, and then nobody could tell whether the RAM is new.
 #[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be saved"))]
 pub(crate) fn read_ram(
-    ram: &GuestMemory,
+    ram: GuestMemory,
+    allocation: RamAllocation,
     id: SavedId,
     file: &File,
     canceled: &dyn Fn() -> bool,
-) -> Result<(), RamFileError> {
-    let (_, ranges) = ram.file();
+    unchecked: &mut dyn FnMut(&str),
+) -> Result<(GuestMemory, RamStatus), RamFileError> {
+    read_from(ram, allocation, id, file, canceled, unchecked)
+}
+
+fn read_from(
+    ram: GuestMemory,
+    allocation: RamAllocation,
+    id: SavedId,
+    source: &impl Source,
+    canceled: &dyn Fn() -> bool,
+    unchecked: &mut dyn FnMut(&str),
+) -> Result<(GuestMemory, RamStatus), RamFileError> {
+    let (memory, ranges) = ram.file();
+    if memory.seek(0, Content::Data)?.is_some() {
+        return Err(RamFileError::UsedRam);
+    }
     let layout = Layout::new(ranges.iter().map(|&(guest, _)| guest))?;
-    layout.check(id, file)?;
+    layout.check(id, source)?;
+    let prepared = ram.prepare(allocation, canceled, unchecked);
+    let status = prepared.map_err(|e| match e {
+        VmError::Canceled => RamFileError::Canceled,
+        e => RamFileError::Prepare(e),
+    })?;
     for part in &layout.parts {
-        let segments = ram.segments(part.guest.start(), part.guest.len());
-        let segments = segments.expect("the range is one of this RAM");
-        let places = part.start..part.start + part.guest.len();
-        // Holes are left out, so they need no memory.
-        copy_chunks(file, places, canceled, |chunk| {
-            let mut next = chunk.start;
-            while next < chunk.end {
+        copy_part(&ram, part, &layout, source, canceled)?;
+    }
+    // Data that were cut off since the first check look like a hole.
+    layout.check_len(source.len()?)?;
+    Ok((ram, status))
+}
+
+/// Copies everything in a part that is not a hole. Holes are left out, so they need no memory.
+fn copy_part(
+    ram: &GuestMemory,
+    part: &Part,
+    layout: &Layout,
+    source: &impl Source,
+    canceled: &dyn Fn() -> bool,
+) -> Result<(), RamFileError> {
+    let segments = ram.segments(part.guest.start(), part.guest.len());
+    let segments = segments.expect("the range is one of this RAM");
+    let part_end = part.start + part.guest.len();
+    let mut next = part.start;
+    while next < part_end {
+        if canceled() {
+            return Err(RamFileError::Canceled);
+        }
+        let Some(data) = source.seek(next, Content::Data)? else {
+            break;
+        };
+        let start = page_of(data);
+        if start >= part_end {
+            break;
+        }
+        let hole = source.seek(data, Content::Hole)?.unwrap_or(part_end);
+        // If somebody makes a hole there right now, this still goes on.
+        let end = hole.max(data + 1).next_multiple_of(PAGE as u64);
+        let end = end.min(part_end);
+        next = start;
+        while next < end {
+            if canceled() {
+                return Err(RamFileError::Canceled);
+            }
+            let chunk_end = end.min(next + CHUNK as u64);
+            while next < chunk_end {
                 let offset = next - part.start;
-                let targets = ram.host_ranges(&segments, offset, chunk.end - next, 1);
+                let targets = ram.host_ranges(&segments, offset, chunk_end - next, 1);
                 let (targets, _) = targets.expect("the chunk is inside of the range");
-                let count = read_to(file, next, &targets)?;
+                let count = read_to(source, next, &targets)?;
                 if count == 0 {
                     return Err(RamFileError::Length {
-                        found: file.metadata()?.len(),
+                        found: source.len()?,
                         expected: layout.len,
                     });
                 }
                 ram.record_kernel_write(&segments, offset, count);
                 next += count;
             }
-            Ok(())
-        })?;
-    }
-    // Data that were cut off since the first check look like a hole.
-    let (found, expected) = (file.metadata()?.len(), layout.len);
-    if found != expected {
-        return Err(RamFileError::Length { found, expected });
+        }
     }
     Ok(())
 }
 
 /// Lets the kernel copy directly to the RAM. It then allocates pages as for an access of the
 /// guest, so they can be 2 MiB pages (D-11). Writing to the file of the RAM probably ignores that.
-fn read_to(file: &File, offset: u64, targets: &[libc::iovec]) -> io::Result<u64> {
+fn read_to(source: &impl Source, offset: u64, targets: &[libc::iovec]) -> io::Result<u64> {
     loop {
         // SAFETY: `targets` are parts of the mapping of the RAM, whose owner the caller has
         // borrowed. They are only used as atomics, so the kernel may write to them.
-        let count = unsafe {
-            libc::preadv(
-                file.as_raw_fd(),
-                targets.as_ptr(),
-                targets.len() as libc::c_int,
-                offset as libc::off_t,
-            )
+        let error = match unsafe { source.load_to(targets, offset) } {
+            Ok(count) => return Ok(count),
+            Err(e) => e,
         };
-        if let Ok(count) = u64::try_from(count) {
-            return Ok(count);
-        }
-        let error = io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::EINTR) => {}
             // An access of the guest would have caused SIGBUS.
@@ -381,62 +443,12 @@ fn read_to(file: &File, offset: u64, targets: &[libc::iovec]) -> io::Result<u64>
     }
 }
 
-/// Calls `copy` for everything in a range of `file` that is not a hole, in parts of whole pages.
-/// The range must begin at a page.
-fn copy_chunks(
-    file: &File,
-    range: Range<u64>,
-    canceled: &dyn Fn() -> bool,
-    mut copy: impl FnMut(Range<u64>) -> Result<(), RamFileError>,
-) -> Result<(), RamFileError> {
-    let page = PAGE as u64;
-    let mut next = range.start;
-    while next < range.end {
-        if canceled() {
-            return Err(RamFileError::Canceled);
-        }
-        let Some(data) = seek(file, next, libc::SEEK_DATA)? else {
-            break;
-        };
-        // Some file systems have holes that are smaller than a page.
-        let start = data - data % page;
-        if start >= range.end {
-            break;
-        }
-        let hole = seek(file, data, libc::SEEK_HOLE)?.unwrap_or(range.end);
-        // If somebody makes a hole there right now, this still goes on.
-        let end = hole.max(data + 1).next_multiple_of(page).min(range.end);
-        next = start;
-        while next < end {
-            if canceled() {
-                return Err(RamFileError::Canceled);
-            }
-            let chunk = next..end.min(next + CHUNK as u64);
-            next = chunk.end;
-            copy(chunk)?;
-        }
-    }
-    Ok(())
+/// The start of the page. Some file systems have holes that are smaller than a page.
+fn page_of(offset: u64) -> u64 {
+    offset - offset % PAGE as u64
 }
 
-/// Finds the next data or the next hole. `None` if there is none until the end of the file.
-///
-/// This changes the position of the descriptor, which nothing here uses.
-fn seek(file: &File, from: u64, what: libc::c_int) -> io::Result<Option<u64>> {
-    // SAFETY: the call has no memory operand.
-    let found = unsafe { libc::lseek(file.as_raw_fd(), from as libc::off_t, what) };
-    if let Ok(found) = u64::try_from(found) {
-        // A smaller result would be a mistake of the file system, and this would never end.
-        return Ok(Some(found.max(from)));
-    }
-    let error = io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::ENXIO) => Ok(None),
-        _ => Err(error),
-    }
-}
-
-/// The longest runs of pages in which something is not zero.
+/// The runs of pages to write. Between two of them are more than [`MAX_GAP`] bytes of zeros.
 fn used_pages(data: &[u8]) -> Vec<Range<usize>> {
     let mut runs: Vec<Range<usize>> = Vec::new();
     for (index, page) in data.chunks(PAGE).enumerate() {
@@ -446,7 +458,7 @@ fn used_pages(data: &[u8]) -> Vec<Range<usize>> {
         let start = index * PAGE;
         let end = start + page.len();
         match runs.last_mut() {
-            Some(last) if last.end == start => last.end = end,
+            Some(last) if start - last.end <= MAX_GAP => last.end = end,
             _ => runs.push(start..end),
         }
     }

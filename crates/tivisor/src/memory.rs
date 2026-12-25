@@ -800,6 +800,16 @@ mod tests {
         assert!(watch.is_gone());
     }
 
+    /// Another program that this process starts must not get the RAM.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri has no memfd")]
+    fn the_descriptor_is_closed_for_other_programs() {
+        let file = sealed_memfd(0x1000).unwrap();
+        // SAFETY: the call has no memory operand.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags, libc::FD_CLOEXEC);
+    }
+
     #[test]
     fn a_vm_without_ram_is_rejected() {
         assert!(GuestMemory::new(&[]).is_err());

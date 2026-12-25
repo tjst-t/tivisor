@@ -1,12 +1,14 @@
 //! Tests of the framework with sections that only exist here.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use super::format::{
-    FoundSections, Item, ItemError, Reader, SectionType, Sections, codes, crc32, decode, encode,
-    record, sections,
+    FoundSections, Item, ItemError, Reader, SectionType, Sections, VERSION, codes, crc32, decode,
+    encode, record, sections,
 };
 use super::*;
+use crate::address_map::AddressMap;
+use crate::topology::Topology;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Color {
@@ -335,4 +337,170 @@ fn ids_are_different() {
     assert_ne!(a, b);
     assert_ne!(a.0, [0; 16]);
     assert_eq!(SavedId([0xa1; 16]).to_string(), "a1".repeat(16));
+}
+
+/// An option can need far more memory than its byte in the data.
+#[test]
+fn the_memory_for_all_lists_is_limited() {
+    #[derive(Debug, Clone, PartialEq)]
+    struct Options {
+        list: Vec<Option<[u64; 64]>>,
+    }
+    record!(Options { list: Vec<Option<[u64; 64]>> [1 << 16] });
+    #[derive(Debug, Clone, PartialEq)]
+    struct TwoLists {
+        first: Options,
+        second: Options,
+    }
+    sections!(TwoLists {
+        first: Options = 1, version 1;
+        second: Options = 2, version 1;
+    });
+
+    const SIZE: usize = size_of::<Option<[u64; 64]>>();
+    let content = |count: usize| {
+        let mut content = (count as u32).to_le_bytes().to_vec();
+        content.resize(4 + count, 0);
+        content
+    };
+    let read = |first, second| {
+        let data = file(&[
+            section(1, 1, &content(first)),
+            section(2, 1, &content(second)),
+        ]);
+        decode::<TwoLists>(&data).map(|(_, lists)| lists)
+    };
+    let error = |section| {
+        let error = ItemError::Memory;
+        Err(FormatError::Section { section, error })
+    };
+    assert_eq!(read(65_500, 0), error("first"));
+    // Each of them would be small enough.
+    let half = (300 << 10) / SIZE;
+    assert!(read(half, 0).is_ok() && read(0, half).is_ok());
+    assert_eq!(read(half, half), error("second"));
+
+    // The same is an error while the VM still exists.
+    let list = vec![None; half];
+    let lists = TwoLists {
+        first: Options { list: list.clone() },
+        second: Options { list },
+    };
+    let refused = encode(&HEADER, &lists);
+    assert_eq!(refused.map(drop), error("second").map(drop));
+
+    // Data that are really there always fit, also in arrays.
+    let list = vec![Some([7; 64]); 4000];
+    let lists = TwoLists {
+        first: Options { list: list.clone() },
+        second: Options { list },
+    };
+    let data = encode(&HEADER, &lists).unwrap();
+    assert_eq!(decode(&data), Ok((HEADER, lists)));
+}
+
+/// Which sections each version of the format has.
+///
+/// If this fails because you have added or removed a section: increase `VERSION` in `format.rs`,
+/// and add a line here. Never change a line. The document says what else to do.
+#[test]
+fn another_list_of_sections_has_another_version() {
+    const HISTORY: &[(u32, &[u16])] = &[(1, &[1])];
+    for (line, (version, _)) in (1..).zip(HISTORY) {
+        assert_eq!(*version, line);
+    }
+    let kinds: Vec<_> = Contents::TYPES.iter().map(|t| t.kind).collect();
+    assert_eq!(HISTORY.last(), Some(&(VERSION, &kinds[..])));
+}
+
+fn state(vcpus: Vec<VcpuConfiguration>, topology: Topology, addresses: AddressMap) -> SavedState {
+    let configuration = Configuration {
+        topology,
+        vcpus,
+        addresses,
+        devices: Vec::new(),
+    };
+    SavedState {
+        id: HEADER.id,
+        machine: HEADER.machine,
+        contents: Contents { configuration },
+    }
+}
+
+#[test]
+fn the_file_is_emptied_then_written_and_then_on_the_disk() {
+    #[derive(Default)]
+    struct Steps(RefCell<Vec<(&'static str, u64)>>);
+    impl Target for Steps {
+        fn len(&self) -> io::Result<u64> {
+            unreachable!("not needed")
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            self.0.borrow_mut().push(("length", len));
+            Ok(())
+        }
+        fn store(&self, _: &[u8], offset: u64) -> io::Result<()> {
+            self.0.borrow_mut().push(("data", offset));
+            Ok(())
+        }
+        fn sync(&self) -> io::Result<()> {
+            self.0.borrow_mut().push(("sync", 0));
+            Err(io::ErrorKind::StorageFull.into())
+        }
+    }
+    let entry = CpuidEntry {
+        function: 0,
+        index: 0,
+        flags: 0,
+        eax: 0,
+        ebx: 0,
+        ecx: 0,
+        edx: 0,
+    };
+    let vcpu = VcpuConfiguration { cpuid: vec![entry] };
+    let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+    let mut state = state(vec![vcpu], Topology::one_package(1), map);
+    let steps = Steps::default();
+    let error = state.store_in(&steps).unwrap_err();
+    assert!(matches!(error, SavedStateError::Io(_)), "{error}");
+    assert_eq!(steps.0.take(), [("length", 0), ("data", 0), ("sync", 0)]);
+    // An old file stays if there is nothing to write.
+    state.contents.configuration.vcpus.clear();
+    state.store_in(&steps).unwrap_err();
+    assert_eq!(steps.0.take(), []);
+}
+
+/// Everything that a VM on this host can have must pass, or it cannot be saved.
+#[test]
+#[cfg_attr(miri, ignore = "needs KVM")]
+fn the_configurations_of_real_vms_are_accepted() {
+    use crate::host::Host;
+    use crate::vm::VmBuilder;
+    use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
+
+    let host = Host::open().unwrap();
+    let bits = host.guest_address_bits().unwrap();
+    let topologies = [
+        Topology::one_package(1),
+        Topology::one_package(6),
+        Topology::new(1, 1, 2),
+        Topology::new(2, 3, 2),
+        Topology::new(3, 5, 1),
+    ];
+    for (topology, ram) in
+        topologies
+            .into_iter()
+            .zip([2 << 20, 3 << 30, 8 << 30, 40 << 30, 4 << 20])
+    {
+        let map = AddressMap::direct_boot(ram, bits).unwrap();
+        let vm = VmBuilder::new(&host, &map, topology).unwrap().build();
+        let vcpus = vm.create_vcpus().unwrap();
+        let vcpus = vcpus.iter().map(|vcpu| {
+            let cpuid = vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES).unwrap();
+            VcpuConfiguration::new(&cpuid)
+        });
+        let state = state(vcpus.collect(), topology, vm.address_map().clone());
+        let data = state.to_bytes().unwrap();
+        assert_eq!(SavedState::from_bytes(&data).unwrap(), state);
+    }
 }

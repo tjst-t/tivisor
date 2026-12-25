@@ -6,13 +6,16 @@
 //! [`record`], [`codes`] and [`sections`] create both directions from one list. The list has to
 //! name every field or variant, otherwise it does not compile.
 
+use std::cell::Cell;
 use std::fmt;
 
 use super::{MachineVersion, SavedId};
 
 const MAGIC: [u8; 8] = *b"TVSTATE\0";
 /// Changes whenever something changes that is not inside of a section.
-const VERSION: u32 = 1;
+///
+/// A test has the history of it.
+pub(super) const VERSION: u32 = 1;
 /// Magic number, version, machine, ID and length.
 pub(super) const HEADER_LEN: usize = 40;
 const CHECKSUM_LEN: usize = 4;
@@ -20,6 +23,10 @@ const CHECKSUM_LEN: usize = 4;
 const SECTION_HEADER_LEN: usize = 8;
 /// No VM needs so much. 255 vCPUs need about 4 MiB.
 const MAX_LEN: usize = 64 << 20;
+/// How much memory the lists of a state can need, in addition to the length of the sections.
+/// With the data themselves and everything else, that stays below the limit of the document:
+/// twice the length and 1 MiB.
+const EXTRA_MEMORY: usize = 512 << 10;
 
 /// Why data are not a saved state that this version can use.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +95,8 @@ pub enum ItemError {
         /// How many there can be.
         max: usize,
     },
+    /// The lists up to here need too much memory for the length of the data.
+    Memory,
     /// An item has a value that it can never have.
     Value(&'static str),
 }
@@ -146,6 +155,7 @@ impl fmt::Display for ItemError {
             Self::TooMany { count, max } => {
                 write!(f, "has a list of {count} items, but {max} are the limit")
             }
+            Self::Memory => write!(f, "needs too much memory for its length"),
             Self::Value(item) => write!(f, "has an impossible value: {item}"),
         }
     }
@@ -155,12 +165,16 @@ impl std::error::Error for FormatError {}
 impl std::error::Error for ItemError {}
 
 /// The bytes of a section that were not read yet.
-pub(crate) struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a> {
+    data: &'a [u8],
+    /// How many bytes can still be allocated.
+    memory: usize,
+}
 
 impl Reader<'_> {
     fn array<const N: usize>(&mut self) -> Result<[u8; N], ItemError> {
-        let (taken, rest) = self.0.split_first_chunk().ok_or(ItemError::Truncated)?;
-        self.0 = rest;
+        let (taken, rest) = self.data.split_first_chunk().ok_or(ItemError::Truncated)?;
+        self.data = rest;
         Ok(*taken)
     }
 }
@@ -233,16 +247,22 @@ impl<T: Item, const N: usize> Item for [T; N] {
     }
 
     fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
-        let values = read_items(input, N)?;
+        let values: Vec<T> = read_items(input, N)?;
+        // The vector does not stay.
+        input.memory += N * size_of::<T>();
         values.try_into().map_err(|_| ItemError::Truncated)
     }
 }
 
 fn read_items<T: Item>(input: &mut Reader<'_>, count: usize) -> Result<Vec<T>, ItemError> {
     const { assert!(T::MIN_LEN > 0) };
-    if count > input.0.len() / T::MIN_LEN {
+    if count > input.data.len() / T::MIN_LEN {
         return Err(ItemError::Truncated);
     }
+    // A value can need far more memory than bytes, for example an option that is not there.
+    let memory = count.checked_mul(size_of::<T>());
+    let left = memory.and_then(|memory| input.memory.checked_sub(memory));
+    input.memory = left.ok_or(ItemError::Memory)?;
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
         items.push(T::read(input)?);
@@ -441,11 +461,16 @@ pub(crate) fn write_section(
 }
 
 /// The content of each section, not checked yet.
-pub(crate) struct FoundSections<'a>(Vec<(SectionType, &'a [u8])>);
+pub(crate) struct FoundSections<'a> {
+    list: Vec<(SectionType, &'a [u8])>,
+    /// How many bytes can still be allocated for all of them.
+    memory: Cell<usize>,
+}
 
 impl<'a> FoundSections<'a> {
     /// Finds the sections in `data`, which must have nothing else.
     pub(super) fn new(mut data: &'a [u8], types: &[SectionType]) -> Result<Self, FormatError> {
+        let memory = Cell::new(data.len() + EXTRA_MEMORY);
         let mut found: Vec<(SectionType, _)> = Vec::with_capacity(types.len());
         while !data.is_empty() {
             let (header, rest) = data
@@ -474,18 +499,25 @@ impl<'a> FoundSections<'a> {
             found.push((section, content));
             data = rest;
         }
-        Ok(Self(found))
+        Ok(Self {
+            list: found,
+            memory,
+        })
     }
 
     pub(crate) fn read<T: Item>(&self, section: Option<&SectionType>) -> Result<T, FormatError> {
         let section = section.expect("there is a type for each field");
-        let found = self.0.iter().find(|(known, _)| known == section);
+        let found = self.list.iter().find(|(known, _)| known == section);
         let (_, content) = found.ok_or(FormatError::MissingSection(section.name))?;
-        let mut input = Reader(content);
-        let item = T::read(&mut input).and_then(|item| match input.0 {
+        let mut input = Reader {
+            data: content,
+            memory: self.memory.get(),
+        };
+        let item = T::read(&mut input).and_then(|item| match input.data {
             [] => Ok(item),
             _ => Err(ItemError::ExtraData),
         });
+        self.memory.set(input.memory);
         item.map_err(|error| FormatError::Section {
             section: section.name,
             error,
@@ -518,17 +550,17 @@ impl Header {
     /// The checksum is not known here. An unknown version has to be reported although nobody
     /// knows where that version has a checksum.
     pub(super) fn read(data: &[u8; HEADER_LEN]) -> Result<(Self, usize), FormatError> {
-        let mut input = Reader(data);
+        let mut input = Reader { data, memory: 0 };
         let mut read = || -> Result<_, ItemError> {
             Ok((
-                <[u8; 8]>::read(&mut input)?,
+                input.array()?,
                 u32::read(&mut input)?,
                 [u16::read(&mut input)?, u16::read(&mut input)?],
                 SavedId(input.array()?),
                 u64::read(&mut input)?,
             ))
         };
-        let (magic, version, [kind, machine], id, len) =
+        let (magic, version, [kind, machine], id, len): ([u8; 8], _, _, _, _) =
             read().map_err(|_| FormatError::Truncated)?;
         if magic != MAGIC {
             return Err(FormatError::NotSavedState);
@@ -550,13 +582,15 @@ impl Header {
     }
 }
 
-pub(super) fn encode(header: &Header, sections: &impl Sections) -> Result<Vec<u8>, FormatError> {
+pub(super) fn encode<S: Sections>(header: &Header, sections: &S) -> Result<Vec<u8>, FormatError> {
     let mut out = vec![0; HEADER_LEN];
     sections.write(&mut out)?;
     let len = out.len() + CHECKSUM_LEN;
     if len > MAX_LEN {
         return Err(FormatError::Length(len as u64));
     }
+    // If this fails, the VM still exists. Later it would be lost.
+    S::read(&FoundSections::new(&out[HEADER_LEN..], S::TYPES)?)?;
     out[..HEADER_LEN].copy_from_slice(&header.write(len));
     out.extend(crc32(&out).to_le_bytes());
     Ok(out)

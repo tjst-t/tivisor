@@ -149,7 +149,7 @@ fn memory_file() -> File {
 fn what_is_written_is_read() {
     let gib = 1 << 30;
     for state in [
-        state(1, 0, 2 << 20),
+        state(1, 1, 2 << 20),
         state(2, 3, 8 * gib),
         // RAM on both sides of the hole at 1 TiB.
         state(4, 5, 1100 * gib),
@@ -170,18 +170,21 @@ fn what_is_written_is_read() {
 /// This is the document as code, so that the format cannot change by accident.
 #[test]
 fn the_configuration_has_the_documented_bytes() {
-    let mut state = state(2, 1, 8 << 30);
+    let state = state(2, 1, 2 << 20);
     let regions = [
-        (0, 0x10_0000, RegionKind::Ram),
-        (0xfee0_0000, 0x10_0000, RegionKind::LocalApic),
-        (0xfef0_0000, 0x1000, RegionKind::IdentityMap),
-        (0xfef0_1000, 0x3000, RegionKind::Tss),
-        (0xfd_0000_0000, 0x3_0000_0000, RegionKind::HostReserved),
+        (0, 0xa_0000, 1),
+        (0xa_0000, 0x6_0000, 2),
+        (0x10_0000, 0x10_0000, 1),
+        (0xc000_0000, 0x2000_0000, 3),
+        (0xe000_0000, 0x1000_0000, 4),
+        (0xfec0_0000, 0x1000, 5),
+        (0xfed4_0000, 0x6000, 6),
+        (0xfee0_0000, 0x10_0000, 7),
+        (0xfef0_0000, 0x1000, 8),
+        (0xfef0_1000, 0x3000, 9),
+        (0xfd_0000_0000, 0x3_0000_0000, 10),
+        (0x3000_0000_0000, 0xfff_ffff_0000, 3),
     ];
-    let ram = AddressRange::new(0, 0x10_0000).unwrap();
-    let kind = RegionKind::Ram;
-    state.contents.configuration.addresses =
-        AddressMap::new([Region { range: ram, kind }]).unwrap();
 
     let mut content = Vec::new();
     let u32s = |out: &mut Vec<u8>, values: &[u32]| {
@@ -195,8 +198,8 @@ fn the_configuration_has_the_documented_bytes() {
         u32s(&mut content, &[0, 1, 1]);
         u32s(&mut content, &registers);
     }
-    u32s(&mut content, &[5]);
-    for ((start, len, _), kind) in regions.into_iter().zip([1, 7, 8, 9, 10]) {
+    u32s(&mut content, &[regions.len() as u32]);
+    for (start, len, kind) in regions {
         content.extend(u64::to_le_bytes(start));
         content.extend(u64::to_le_bytes(len));
         content.push(kind);
@@ -284,6 +287,44 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
         &|c| c.addresses = AddressMap::new([]).unwrap(),
         "there is no RAM",
     );
+    wrong(&|c| c.vcpus[1].cpuid.clear(), "there is no CPUID");
+    let twice = "a CPUID leaf exists twice";
+    wrong(&|c| c.vcpus[1].cpuid.push(entry(0)), twice);
+    // The flags and the values make no difference.
+    let other = CpuidEntry {
+        flags: 0,
+        eax: 0,
+        ..entry(0)
+    };
+    wrong(&|c| c.vcpus[0].cpuid.insert(0, other), twice);
+    // Layouts of no machine: without the IOAPIC, with two TPMs, and with too much RAM.
+    let layout = "the address ranges for this type of machine";
+    let region = |start, len, kind| {
+        let range = AddressRange::new(start, len).unwrap();
+        Region { range, kind }
+    };
+    let is_fixed = |kind| {
+        use RegionKind::{HostReserved, IdentityMap, LocalApic, Tss};
+        matches!(kind, HostReserved | IdentityMap | LocalApic | Tss)
+    };
+    let change = |c: &mut Configuration, change: &dyn Fn(&mut Vec<Region>)| {
+        let mut regions: Vec<_> = c.addresses.regions().collect();
+        regions.retain(|r| !is_fixed(r.kind));
+        change(&mut regions);
+        c.addresses = AddressMap::new(regions).unwrap();
+    };
+    wrong(
+        &|c| change(c, &|r| r.retain(|r| r.kind != RegionKind::IoApic)),
+        layout,
+    );
+    wrong(
+        &|c| change(c, &|r| r.push(region(0xfed5_0000, 0x1000, RegionKind::Tpm))),
+        layout,
+    );
+    wrong(
+        &|c| change(c, &|r| r.push(region(1 << 50, 1 << 50, RegionKind::Ram))),
+        layout,
+    );
     let device = "the slot of a device";
     wrong(&|c| c.devices[0].slot = 0, device);
     wrong(&|c| c.devices[1].slot = 32, device);
@@ -291,8 +332,8 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
     wrong(&|c| c.devices.reverse(), device);
 
     // Where the values are in the section, which begins at 48.
-    let data = state(1, 0, 2 << 20).to_bytes().unwrap();
-    let regions = 48 + 12 + 4 + 4 + 4;
+    let data = state(1, 1, 2 << 20).to_bytes().unwrap();
+    let regions = 48 + 12 + 4 + 4 + 28 + 4;
     let count = usize::from(data[regions - 4]);
     let devices = regions + 17 * count + 4;
     assert_eq!(data.len(), devices + 6 + 4);
@@ -346,6 +387,13 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
             ranges
         );
     }
+    // RAM at the place of the IOAPIC, and at the place of the memory for the tables.
+    for index in [5, 1] {
+        assert_eq!(
+            read_with(&|d| d[regions + 17 * index + 16] = 1),
+            value(layout)
+        );
+    }
     assert_eq!(
         read_with(&|d| d[regions + 16] = 11),
         value("the use of an address range")
@@ -396,13 +444,22 @@ fn an_error_of_the_file_is_reported() {
         let result = SavedState::read_from(Broken(&data[..len]));
         assert!(matches!(result, Err(SavedStateError::Io(_))), "{len}");
     }
-    // Every write to it fails.
-    let full = File::options().write(true).open("/dev/full").unwrap();
-    let error = state(1, 1, 2 << 20).write_to(&full).unwrap_err();
-    let SavedStateError::Io(error) = error else {
-        panic!("{error}")
-    };
-    assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    // Only for reading.
+    let null = File::open("/dev/null").unwrap();
+    let error = state(1, 1, 2 << 20).write_to(&null).unwrap_err();
+    assert!(matches!(error, SavedStateError::Io(_)), "{error}");
+}
+
+#[test]
+fn nothing_is_left_of_an_old_file() {
+    let mut file = memory_file();
+    state(4, 9, 2 << 20).write_to(&file).unwrap();
+    // The position is at the end now, or anywhere else.
+    file.seek(io::SeekFrom::Start(7)).unwrap();
+    let state = state(1, 1, 2 << 20);
+    state.write_to(&file).unwrap();
+    file.rewind().unwrap();
+    assert_eq!(SavedState::read_from(&file).unwrap(), state);
 }
 
 /// The same random numbers in every run.
