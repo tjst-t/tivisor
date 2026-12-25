@@ -127,7 +127,7 @@ fn resets_do_not_use_more_and_more_resources() {
             // Not more, because the guest would have to wait.
             0 => guest.last_out8(0xcf9, 0x06),
             20 => guest.triple_fault(),
-            _ => assert!(guest.handle.reset()),
+            _ => guest.handle.reset().unwrap(),
         }
         guest.wait_for_start();
     };
@@ -159,6 +159,7 @@ fn linux_restarts_for_a_long_time() {
         command_line: b"console=ttyS0 panic=-1".to_vec(),
         serial: Box::new(output.clone()),
         clock_offset: 0,
+        failure_timeout: Duration::ZERO,
         add_devices: nothing(),
         on_event: Box::new(move |event| {
             // The second one depends on the host.

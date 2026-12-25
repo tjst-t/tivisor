@@ -41,6 +41,7 @@ impl Guest {
             command_line: Vec::new(),
             serial: Box::new(io::sink()),
             clock_offset: 0,
+            failure_timeout: Duration::ZERO,
             add_devices: Box::new(move |vm, root, _| {
                 let ((description, create), state) = Disk::device();
                 let thread = DeviceThread::new()?;
@@ -151,7 +152,7 @@ fn a_reset_waits_for_io_and_can_be_ended() {
     let mut ended = None;
     let result = guest.run(&mut machine, || {
         let first = guest.wait_for_start();
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
         std::thread::sleep(4 * WATCH);
         assert!(guest.disks.try_recv().is_err(), "there is a second VM");
         first.finish_one();
@@ -159,7 +160,7 @@ fn a_reset_waits_for_io_and_can_be_ended() {
         assert_eq!(guest.event(), Event::Reset(ResetReason::Operator));
         guest.wait_for_start();
 
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
         std::thread::sleep(4 * WATCH);
         assert!(guest.disks.try_recv().is_err(), "there is a third VM");
         ended = Some(guest.end());
@@ -178,7 +179,7 @@ fn a_reset_can_be_tried_again_after_late_io() {
     let result = guest.run(&mut machine, || {
         first = Some(guest.wait_for_start());
         reset = Some(Instant::now());
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
         assert_eq!(guest.event(), Event::IoNotFinished { slot: SLOT });
     });
     assert!(reset.unwrap().elapsed() >= IO_TIMEOUT);

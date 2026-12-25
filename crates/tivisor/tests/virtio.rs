@@ -329,6 +329,7 @@ fn linux_reads_random_numbers() {
         command_line: b"console=ttyS0 panic=-1".to_vec(),
         serial: Box::new(output.clone()),
         clock_offset: 0,
+        failure_timeout: Duration::ZERO,
         add_devices: Box::new(move |vm, root, _| {
             let thread = DeviceThread::new()?;
             for (slot, counts) in (3..).zip(&for_devices) {

@@ -120,6 +120,7 @@ fn every_attempt_that_fails_because_of_io_is_reported() {
         kept: Box::new(Kept { battery, limits }),
         clock: None,
         vm,
+        remains: None,
         vcpus: None,
         io: work.io,
     }));
@@ -229,6 +230,10 @@ pub(super) struct Blocked {
 
 impl Blocked {
     pub(super) fn new(timeout: Duration) -> Self {
+        Self::with_failure_timeout(timeout, Duration::ZERO)
+    }
+
+    pub(super) fn with_failure_timeout(timeout: Duration, failure_timeout: Duration) -> Self {
         // Enables the x2APIC mode, sends INIT and SIPI to the others, and reads `BLOCK`.
         const FIRST: &[u8] = &[
             0xb9, 0x1b, 0x00, 0x00, 0x00, // mov ecx, 0x1b
@@ -302,6 +307,7 @@ impl Blocked {
             editor.ending.set_timeout_for_test(timeout);
             Ok(())
         });
+        config.failure_timeout = failure_timeout;
         let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
         let handle = machine.handle();
         let (sender, result) = channel();
@@ -396,7 +402,7 @@ fn a_power_off_after_the_control_thread_has_given_up_is_not_lost() {
     loop {
         let mut vm = Blocked::new(Duration::from_millis(100));
         vm.block_control();
-        assert!(vm.handle.reset());
+        vm.handle.reset().unwrap();
         let has_given_up = || {
             let state = vm.handle.0.lock();
             let control = state.progress.as_ref().map(|p| p.ending.control());

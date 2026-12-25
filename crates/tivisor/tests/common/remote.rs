@@ -268,6 +268,7 @@ impl Remote {
             command_line: Vec::new(),
             serial: Box::new(output.clone()),
             clock_offset: 0,
+            failure_timeout: Duration::ZERO,
             add_devices: Box::new(move |vm, root, editor| {
                 let ports = Ports {
                     link: Arc::clone(&for_devices),

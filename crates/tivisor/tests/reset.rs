@@ -11,7 +11,7 @@ use tivisor::control::{Event, ResetReason, VcpuThread};
 use tivisor::host::Host;
 use tivisor::linux::BootError;
 use tivisor::machine::{
-    Config, DeviceError, End, Machine, MachineError, PowerButtonError, VmState,
+    Config, DeviceError, End, Machine, MachineError, OperationError, PowerButtonError, VmState,
 };
 use tivisor::pci::{
     FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion,
@@ -110,7 +110,7 @@ fn every_way_to_reset_works() {
     guest.wait_for_start();
     guest.triple_fault();
     guest.wait_for_start();
-    assert!(guest.handle.reset());
+    guest.handle.reset().unwrap();
     guest.wait_for_start();
 
     use ResetReason::{Guest, Operator, TripleFault};
@@ -294,7 +294,7 @@ fn a_guest_cannot_reset_as_often_as_it_likes() {
     // The operator does not wait. With the limit, this would take 100 s.
     let begin = Instant::now();
     for _ in 0..100 {
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
         guest.wait_for_start();
     }
     println!("100 resets by the operator took {:?}", begin.elapsed());
@@ -377,7 +377,7 @@ fn every_combination_of_requests_ends_the_machine() {
         };
         if let Some((kind, reset)) = only {
             if (even, odd) == (3, 3) {
-                assert!(guest.handle.reset());
+                guest.handle.reset().unwrap();
             }
             let end = if let Some(reason) = reset {
                 assert_eq!(guest.event().0, Event::Reset(reason));
@@ -400,7 +400,7 @@ fn every_combination_of_requests_ends_the_machine() {
                 guest.handle.end();
             }
             1 => {
-                guest.handle.reset();
+                let _ = guest.handle.reset();
             }
             2 => {
                 let _ = guest.handle.press_power_button();
@@ -445,7 +445,10 @@ fn every_combination_of_requests_ends_the_machine() {
             handle.press_power_button(),
             Err(PowerButtonError::NotRunning)
         );
-        assert!(!handle.reset());
+        assert_eq!(
+            handle.reset(),
+            Err(OperationError::NotAllowed(VmState::Ended))
+        );
         assert!(!handle.end());
     }
     println!("power off, end, reset by the guest, triple fault, operator: {counts:?}");
@@ -490,7 +493,10 @@ fn a_machine_can_be_ended_before_it_runs() {
     let (machine, parts) = Remote::create(1, 0, nothing());
     let handle = machine.handle();
     let not_running = Err(PowerButtonError::NotRunning);
-    assert!(!handle.reset());
+    assert_eq!(
+        handle.reset(),
+        Err(OperationError::NotAllowed(VmState::NotStarted))
+    );
     assert_eq!(handle.press_power_button(), not_running);
     assert!(handle.end());
     let (machine, result, parts) = Remote::start((machine, parts)).join();
@@ -508,7 +514,7 @@ fn the_power_button_works_after_a_reset() {
     let mut guest = Remote::new(1);
     for _ in 0..50 {
         assert_eq!(guest.in32(0x600) & PRESSED, 0);
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
         let start = Instant::now();
         while let Err(e) = guest.handle.press_power_button() {
             assert_ne!(e, PowerButtonError::NotRunning);
@@ -562,7 +568,10 @@ fn a_failed_reset_can_be_tried_again() {
     let (machine, result, parts) = guest.join();
     let error = result.unwrap_err();
     assert_eq!(error.to_string(), "cannot add a device: not now");
-    assert!(!handle.reset());
+    assert_eq!(
+        handle.reset(),
+        Err(OperationError::NotAllowed(VmState::Ended))
+    );
     let not_running = Err(PowerButtonError::NotRunning);
     assert_eq!(handle.press_power_button(), not_running);
 
@@ -670,7 +679,7 @@ fn there_is_no_second_vm_while_the_first_is_in_use() {
 #[test]
 fn a_blocked_vcpu_does_not_block_the_machine() {
     let end = |guest: &Remote| assert!(guest.handle.end());
-    let reset = |guest: &Remote| assert!(guest.handle.reset());
+    let reset = |guest: &Remote| guest.handle.reset().unwrap();
     std::thread::scope(|scope| {
         for act in [end as fn(&Remote), reset] {
             scope.spawn(move || {
@@ -713,7 +722,7 @@ const WRITE_VALUE: &[u8] = &[
 fn a_blocked_vcpu_does_not_block_the_machine_while_a_bar_is_moved() {
     const BLOCKING: u16 = 0x310;
     let end = |guest: &Remote| assert!(guest.handle.end());
-    let reset = |guest: &Remote| assert!(guest.handle.reset());
+    let reset = |guest: &Remote| guest.handle.reset().unwrap();
     std::thread::scope(|scope| {
         for act in [end as fn(&Remote), reset] {
             scope.spawn(move || {
@@ -957,7 +966,7 @@ fn the_power_button_knows_about_a_reset_that_was_only_accepted() {
     stop_bus_master(&mut guest);
     is_entered.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(guest.handle.press_power_button(), Ok(()));
-    assert!(guest.handle.reset());
+    guest.handle.reset().unwrap();
     let ending = Err(PowerButtonError::Ending);
     assert_eq!(guest.handle.press_power_button(), ending);
     drop(leave);
@@ -1037,7 +1046,7 @@ fn the_next_vm_waits_for_the_io_of_the_last_one() {
     for _ in 0..2 {
         stop_bus_master(&mut guest);
         let io = in_flight.recv_timeout(TIMEOUT).unwrap();
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
         guest.assert_no_start();
         io.complete();
         guest.assert_no_start();
@@ -1048,7 +1057,7 @@ fn the_next_vm_waits_for_the_io_of_the_last_one() {
     // The operator does not have to wait.
     stop_bus_master(&mut guest);
     let io = in_flight.recv_timeout(TIMEOUT).unwrap();
-    assert!(guest.handle.reset());
+    guest.handle.reset().unwrap();
     guest.assert_no_start();
     assert!(guest.handle.end());
     let (machine, result, parts) = guest.join();
@@ -1111,7 +1120,7 @@ fn the_next_vm_waits_for_the_io_of_every_stop() {
         }
         value.send(0).unwrap();
         io.push(in_flight.recv_timeout(TIMEOUT).unwrap());
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
         io.push(in_flight.recv_timeout(TIMEOUT).unwrap());
         if last_first {
             io.reverse();
@@ -1132,7 +1141,7 @@ fn there_is_no_second_vm_if_io_does_not_finish() {
     set_cmos(&mut guest, 0x40, 0x42);
     stop_bus_master(&mut guest);
     let io = in_flight.recv_timeout(TIMEOUT).unwrap();
-    assert!(guest.handle.reset());
+    guest.handle.reset().unwrap();
     assert_eq!(guest.event().0, Event::IoNotFinished { slot: 5 });
     let (machine, result, parts) = guest.join();
     assert_eq!(
@@ -1199,7 +1208,7 @@ fn the_operator_can_end_the_wait_for_the_limit() {
     reset_after_much_work(&mut guest, &entered, &stopped, &leave);
     assert_eq!(guest.event().0, Event::Reset(ResetReason::Guest));
     guest.assert_no_start();
-    assert!(guest.handle.reset());
+    guest.handle.reset().unwrap();
     guest.wait_for_start();
 
     guest.last_out8(KEYBOARD, 0xfe);
@@ -1216,7 +1225,7 @@ fn the_operator_can_end_the_wait_for_the_limit() {
 #[test]
 fn an_error_is_not_a_reset() {
     let nothing = |_: &Remote| {};
-    let reset = |guest: &Remote| assert!(guest.handle.reset());
+    let reset = |guest: &Remote| guest.handle.reset().unwrap();
     let end = |guest: &Remote| assert!(guest.handle.end());
     for act in [nothing as fn(&Remote), reset, end] {
         let (gate, entered, leave) = Gate::new();
@@ -1256,7 +1265,7 @@ fn an_event_tells_the_threads_of_each_vm() {
             let name = std::fs::read_to_string(format!("/proc/self/task/{thread}/comm"));
             assert_eq!(name.unwrap().trim_end(), format!("vcpu-{vcpu}"));
         }
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
     }
     guest.handle.end();
     assert_eq!(guest.join().1.unwrap(), End::Requested);
@@ -1282,7 +1291,7 @@ fn the_guest_starts_after_the_event_was_handled() {
         guest.assert_no_start();
         finish.send(()).unwrap();
         guest.wait_for_start();
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
     }
     is_started.recv_timeout(TIMEOUT).unwrap();
     assert!(guest.handle.end());
@@ -1340,7 +1349,7 @@ fn a_reset_does_not_repeat_the_event_of_a_broken_device() {
     for _ in 0..RESETS {
         guest.wait_for_start();
         // The control thread handles this after the failure, which was reported earlier.
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
     }
     guest.wait_for_start();
     let (mut failures, mut resets) = (0, 0);
@@ -1385,7 +1394,7 @@ fn a_failure_is_reported_although_the_next_vm_cannot_be_created() {
     });
     let mut guest = Remote::start(Remote::create(1, 0, extra));
     guest.wait_for_start();
-    assert!(guest.handle.reset());
+    guest.handle.reset().unwrap();
     guest.wait_for_start();
     guest.last_out8(KEYBOARD, 0xfe);
     let (_, result, (_, _, events, _)) = guest.join();
@@ -1399,7 +1408,7 @@ fn a_failure_is_reported_although_the_next_vm_cannot_be_created() {
 fn a_failure_is_reported_although_the_machine_ends_during_the_delay() {
     let (mut guest, entered, stopped, leave) = guest_that_waits_after_a_reset(true);
     guest.wait_for_start();
-    assert!(guest.handle.reset());
+    guest.handle.reset().unwrap();
     guest.wait_for_start();
     reset_after_much_work(&mut guest, &entered, &stopped, &leave);
     let mut failures = 0;
@@ -1446,6 +1455,7 @@ fn a_wrong_configuration_is_found_before_the_start() {
             command_line: Vec::new(),
             serial: Box::new(Output::default()),
             clock_offset: 0,
+            failure_timeout: Duration::ZERO,
             add_devices: nothing(),
             on_event: Box::new(|_| {}),
         };
@@ -1480,6 +1490,7 @@ fn linux_reboots(option: &str, reason: ResetReason) {
         command_line: command_line.into_bytes(),
         serial: Box::new(output.clone()),
         clock_offset: 0,
+        failure_timeout: Duration::ZERO,
         add_devices: nothing(),
         on_event: Box::new(move |event| {
             // The second one depends on the host.

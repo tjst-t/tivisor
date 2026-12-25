@@ -72,7 +72,7 @@ fn every_reset_prepares_the_ram_again() {
         }
         match reset {
             0 => guest.last_out8(0xcf9, 0x06),
-            1 => assert!(guest.handle.reset()),
+            1 => guest.handle.reset().unwrap(),
             2 => guest.triple_fault(),
             _ => assert!(guest.handle.end()),
         }
@@ -120,7 +120,7 @@ fn a_vm_without_2_mib_pages_runs_and_warns_once() {
         for _ in 0..3 {
             guest.wait_for_start();
             assert_eq!(guest.handle.ram_status(), status);
-            assert!(guest.handle.reset());
+            guest.handle.reset().unwrap();
         }
         guest.wait_for_start();
         let (first, _) = guest.events.recv_timeout(TIMEOUT).unwrap();
@@ -150,7 +150,7 @@ fn the_end_does_not_wait_until_the_ram_is_prepared() {
             config.ram_allocation = RamAllocation::Prepared;
         }));
         guest.wait_for_start();
-        assert!(guest.handle.reset());
+        guest.handle.reset().unwrap();
         let start = Instant::now();
         let used = || ram_memory("Rss:");
         // First the old RAM disappears.

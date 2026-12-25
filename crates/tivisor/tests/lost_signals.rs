@@ -254,7 +254,7 @@ fn a_machine_resets_and_ends_although_signals_failed() {
     let failures = Failures::begin();
     let mut guest = Remote::new(3);
     let actions: [(fn(&Remote), _); 3] = [
-        (|guest| assert!(guest.handle.reset()), Operator),
+        (|guest| guest.handle.reset().unwrap(), Operator),
         (|guest| guest.last_out8(0xcf9, 0x06), Guest),
         (Remote::triple_fault, TripleFault),
     ];
@@ -368,7 +368,7 @@ fn a_reset_without_enough_threads_can_be_tried_again() {
     });
     let mut guest = Remote::start(Remote::create(4, 0, extra));
     guest.wait_for_start();
-    assert!(guest.handle.reset());
+    guest.handle.reset().unwrap();
     let (machine, result, parts) = guest.join();
     let error = result.unwrap_err();
     assert!(

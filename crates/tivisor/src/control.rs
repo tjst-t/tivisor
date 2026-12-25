@@ -311,10 +311,18 @@ pub enum Event {
     /// sent once, before the VM starts, and not again after a reset.
     ClockNotShared(ClockStatus),
     /// All vCPUs are paused ([`MachineHandle::pause`](crate::machine::MachineHandle::pause)).
-    /// This can come after that function has returned. It is missing if the pause failed.
+    /// This can come after that function has returned. It is missing if the pause failed. A reset
+    /// of a paused VM does not repeat it: the next VM is paused too, until [`Self::Resumed`].
     Paused,
     /// The vCPUs continue after a pause. This is sent before anything that the guest does then.
     Resumed,
+    /// The VM cannot continue, or the next one could not be created. It waits for the operator
+    /// ([`Config::failure_timeout`](crate::machine::Config::failure_timeout)). Without that time,
+    /// this is not sent, because [`Machine::run`](crate::machine::Machine::run) returns the error.
+    Failed {
+        /// What happened, with the registers of the vCPU if one has failed.
+        error: String,
+    },
     /// The VM was reset. A new one starts next, after a delay if there were many resets.
     ///
     /// If the new one cannot be created, [`Self::DeviceFailed`] of the old one can still follow.
@@ -464,6 +472,11 @@ impl Limits {
                 self.slow_operations.charge(Limit::RESET, Instant::now())
             }
         }
+    }
+
+    /// Reports why the VM cannot continue.
+    pub(crate) fn report_error(&mut self, error: String) {
+        (self.on_event)(Event::Failed { error });
     }
 
     /// Reports I/O that keeps the next VM from starting, however often that happens.

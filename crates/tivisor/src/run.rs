@@ -456,7 +456,8 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
     let mut last_reset: Option<Instant> = None;
     move |event| {
         let text = match event {
-            Event::Started(_) | Event::Paused | Event::Resumed => return,
+            // This command does not pause the VM, and does not wait after a failure.
+            Event::Started(_) | Event::Paused | Event::Resumed | Event::Failed { .. } => return,
             Event::Reset(reason) => {
                 if last_reset.is_some_and(|last| last.elapsed() < RESET_INTERVAL) {
                     return;
@@ -554,6 +555,8 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
         command_line: arguments.command_line.as_bytes().to_vec(),
         serial: Box::new(serial),
         clock_offset: 0,
+        // Whoever has started this command learns at once that the VM has failed.
+        failure_timeout: Duration::ZERO,
         add_devices: Box::new(move |vm, root, _editor| {
             #[cfg(test)]
             defects::add_device(_editor)?;
