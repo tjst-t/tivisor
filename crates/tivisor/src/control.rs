@@ -58,6 +58,8 @@ enum Request {
     Change(ConfigChange, Reply),
     AllowDelays(bool),
     Event(Event),
+    /// Report that the guest was not told about a pause. This is what the host said.
+    PauseError(String),
     /// Answer with the state of the PCI bus.
     PciState(mpsc::Sender<Result<PciState, PciNotSaved>>),
     /// Answer, without anything to do. All requests before this one are then handled.
@@ -137,6 +139,11 @@ impl ControlHandle {
     /// Lets the control thread send an event, in the order of the requests.
     pub(crate) fn send_event(&self, event: Event) {
         let _ = self.requests.send(Request::Event(event));
+    }
+
+    /// Lets the control thread send [`Event::PauseNotAnnounced`], unless it has already.
+    pub(crate) fn report_pause_error(&self, error: &kvm_ioctls::Error) {
+        let _ = self.requests.send(Request::PauseError(error.to_string()));
     }
 
     /// The result gets an answer when the control thread has handled all requests until now. It
@@ -346,6 +353,13 @@ pub enum Event {
         /// What the host said.
         error: String,
     },
+    /// The host refused to tell a vCPU that it was paused (S-T4). The VM continues, but its guest
+    /// can take the pause for a CPU that hangs, and report that. This is sent once, and not again
+    /// after a reset.
+    PauseNotAnnounced {
+        /// What the host said.
+        error: String,
+    },
     /// The vCPUs do not share one clock, so the time of the guest can go back (S-T1). This is
     /// sent once, before the VM starts, and not again after a reset.
     ClockNotShared(ClockStatus),
@@ -429,6 +443,8 @@ pub(crate) struct Limits {
     sleep_event: bool,
     /// Whether [`Event::SignalNotSent`] was sent.
     signal_event: bool,
+    /// Whether [`Event::PauseNotAnnounced`] was sent.
+    pause_event: bool,
     /// The failures of the devices of the last VM that ran.
     last_failures: Option<ReportedFailures>,
 }
@@ -451,6 +467,7 @@ impl Limits {
             clock_event: false,
             sleep_event: false,
             signal_event: false,
+            pause_event: false,
             last_failures: None,
         }
     }
@@ -488,6 +505,13 @@ impl Limits {
         if !std::mem::replace(&mut self.signal_event, true) {
             let error = error.to_string();
             (self.on_event)(Event::SignalNotSent { error });
+        }
+    }
+
+    /// Reports that the guest was not told about a pause, but only the first time.
+    fn report_pause_error(&mut self, error: String) {
+        if !std::mem::replace(&mut self.pause_event, true) {
+            (self.on_event)(Event::PauseNotAnnounced { error });
         }
     }
 
@@ -784,6 +808,7 @@ impl Control {
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,
                 Ok(Request::AllowDelays(allowed)) => self.delays_allowed = allowed,
                 Ok(Request::Event(event)) => self.send_event(event),
+                Ok(Request::PauseError(error)) => self.limits.report_pause_error(error),
                 Ok(Request::PciState(reply)) => {
                     // Nobody waits for the answer if the VM is ending.
                     let _ = reply.send(self.pci_state());

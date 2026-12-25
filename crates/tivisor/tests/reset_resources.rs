@@ -68,6 +68,11 @@ unsafe impl GlobalAlloc for Counter {
 
 /// How many more bytes may be allocated after all resets of a test. An event on its way to the
 /// test needs a few KiB. A leak of 1 KiB in each reset is much more.
+///
+/// This is only about Rust code. Memory that the C library or its callers do not free is part of
+/// the private memory of the process, for which [`Usage::check`] needs a much higher limit in a
+/// short test: 8 MiB for 200 resets, so up to 40 KiB each time are not noticed. Only the long
+/// test with Linux finds less.
 const MORE_ALLOCATED: usize = 8 << 10;
 
 /// What the process uses.
@@ -122,14 +127,17 @@ impl Usage {
     /// Waits until what has ended is not counted any more.
     fn when_settled(before: Self) -> Self {
         let start = Instant::now();
+        let mut now = Self::now();
+        // A leak goes on while this waits. These numbers show how much there was until now.
+        println!("before the wait: {now}");
         loop {
-            let now = Self::now();
             let settled = (now.descriptors, now.threads) == (before.descriptors, before.threads)
                 && now.allocated <= before.allocated + MORE_ALLOCATED;
             if settled || start.elapsed() > TIMEOUT {
                 return now;
             }
             std::thread::sleep(Duration::from_millis(1));
+            now = Self::now();
         }
     }
 
@@ -221,6 +229,9 @@ fn linux_restarts_for_a_long_time() {
     assert!(resets >= 2 * FIRST, "too few to see whether it grows");
     let (sender, events) = mpsc::channel();
     let output = Output::default();
+    // More than the text of one boot, so that this is allocated only once.
+    const OUTPUT: usize = 1 << 20;
+    output.0.lock().unwrap().reserve(OUTPUT);
     let mut config = Config::new(
         Topology::one_package(4),
         256 << 20,
@@ -252,7 +263,9 @@ fn linux_restarts_for_a_long_time() {
             boot::program_output(&last).contains(&format!("....{}", boot::READY)),
             "{n}:\n{last}"
         );
-        // Only so that the output does not count as memory.
+        // Neither this copy nor new text may count as memory.
+        assert!(last.len() <= OUTPUT, "{} bytes of output", last.len());
+        drop(last);
         output.clear();
         // At this moment there is no VM, or the next one is being built.
         if n == 10 || n % FIRST == 0 || n == resets {

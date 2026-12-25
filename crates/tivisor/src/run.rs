@@ -644,6 +644,10 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
                 "warning: the host refused to send the signal that stops a vCPU: {error}; this \
                  is repeated while the vCPU does not stop, and can delay a restart or the end"
             ),
+            Event::PauseNotAnnounced { error } => format!(
+                "warning: the host refused to tell the guest about a pause: {error}; the VM \
+                 continues, but its guest can report that a CPU was stuck"
+            ),
             Event::BarHidden(bar) => {
                 format!("warning: {bar} does not respond, because its address is not usable")
             }

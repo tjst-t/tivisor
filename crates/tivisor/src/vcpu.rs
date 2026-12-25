@@ -300,6 +300,8 @@ pub struct Vcpu {
     complete: bool,
     /// How often [`Self::run`] was called. What was read before a run is out of date after it.
     runs: u64,
+    /// Why the guest was not told about the last pause. The next run reports it.
+    pause_error: Option<kvm_ioctls::Error>,
 }
 
 impl Vcpu {
@@ -320,6 +322,7 @@ impl Vcpu {
             stop,
             complete: true,
             runs: 0,
+            pause_error: None,
         })
     }
 
@@ -476,10 +479,15 @@ impl Vcpu {
 
     /// Tells the guest that it was paused, so that Linux does not report a stuck CPU
     /// (S-T4).
-    pub(crate) fn announce_pause(&self) {
-        // This fails if the guest does not use the clock of KVM, and then nothing is
+    ///
+    /// The guest can run in any case. If this fails, [`Self::run`] lets the control thread
+    /// report it, before the guest runs. Whoever calls this calls that next, so the report is not
+    /// late. It can be lost if the VM ends or resets at that moment, and then it does not matter.
+    pub(crate) fn announce_pause(&mut self) {
+        let result = self.fd.kvmclock_ctrl();
+        // Without an error if the guest does not use the clock of KVM, because then nothing is
         // needed.
-        let _ = self.fd.kvmclock_ctrl();
+        self.pause_error = result.err().filter(|e| e.errno() != libc::EINVAL);
     }
 
     /// Runs the guest until a stop is requested, the VM ends, or an error occurs.
@@ -496,6 +504,9 @@ impl Vcpu {
         bus: &dyn Bus,
         control: &ControlHandle,
     ) -> Result<Stop, Box<AbnormalExit>> {
+        if let Some(error) = self.pause_error.take() {
+            control.report_pause_error(&error);
+        }
         self.complete = false;
         self.runs += 1;
         let result = self.run_until_stop(bus, control);
