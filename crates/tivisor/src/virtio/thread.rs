@@ -73,15 +73,18 @@ pub(super) trait Work: Send + Sync {
 }
 
 struct Shared {
+    /// The files that the thread may read and write. They stay open as long as it exists, so
+    /// that their numbers cannot become those of other files.
+    ///
+    /// Before the devices, because fields are dropped in this order. Whoever waits for the end of
+    /// the VM looks for the RAM, which the devices keep, and may then use the files again (D-37).
+    taps: Vec<Arc<OwnedFd>>,
     epoll: OwnedFd,
     /// A device is never removed, so its index identifies it.
     devices: Mutex<Vec<(Signal, Arc<dyn Work>)>>,
     /// The thread has to end.
     closing: AtomicBool,
     wake: Signal,
-    /// The files that the thread may read and write. They stay open as long as it exists, so
-    /// that their numbers cannot become those of other files.
-    taps: Vec<Arc<OwnedFd>>,
 }
 
 impl Shared {
@@ -184,7 +187,16 @@ impl DeviceThread {
 
     /// Starts a thread without devices. Of all network interfaces, only these can be added
     /// later, because the thread may not read or write any other file.
+    ///
+    /// Fails if they do not have the same [`OffloadLimit`](super::OffloadLimit).
     pub fn with_nics<'a>(nics: impl IntoIterator<Item = &'a Nic>) -> io::Result<Arc<Self>> {
+        let nics: Vec<_> = nics.into_iter().collect();
+        if nics.windows(2).any(|pair| !pair[0].shares_limit(pair[1])) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the network interfaces of a VM must have the same limit for offloads",
+            ));
+        }
         // SAFETY: the call has no memory operand.
         let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if fd < 0 {

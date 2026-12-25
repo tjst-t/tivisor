@@ -28,6 +28,8 @@ pub(super) enum EndedIo {
 struct State {
     /// When each I/O began. The oldest one comes first.
     in_flight: BTreeMap<u64, Instant>,
+    /// When each [`HostWork`] began.
+    host_work: BTreeMap<u64, Instant>,
     next_id: u64,
     /// Requests whose I/O has ended, for the device thread.
     ended: Vec<EndedIo>,
@@ -98,14 +100,37 @@ impl IoTracker {
         }
     }
 
-    /// Whether the kernel still works on something.
+    /// Call this before a change on the host that belongs to no request. A stop waits for its
+    /// end, up to the limit of whoever stops the device. A reset does not, because the change
+    /// does not use the RAM.
+    pub(super) fn begin_host_work(&self) -> HostWork {
+        let mut state = self.lock();
+        let id = state.next_id;
+        state.next_id += 1;
+        state.host_work.insert(id, Instant::now());
+        drop(state);
+        HostWork {
+            tracker: self.clone(),
+            id,
+        }
+    }
+
+    /// Whether the kernel still works on a request.
     pub(super) fn has_io(&self) -> bool {
         !self.lock().in_flight.is_empty()
     }
 
-    /// When the oldest I/O began that the kernel still works on.
+    /// Whether the device still changes something on the host, for a request or for itself.
+    pub(super) fn has_work(&self) -> bool {
+        let state = self.lock();
+        !state.in_flight.is_empty() || !state.host_work.is_empty()
+    }
+
+    /// When the oldest I/O or other work began that has not ended.
     pub(super) fn oldest_io(&self) -> Option<Instant> {
-        self.lock().in_flight.values().next().copied()
+        let state = self.lock();
+        let oldest = [&state.in_flight, &state.host_work].map(|list| list.values().next());
+        oldest.into_iter().flatten().min().copied()
     }
 
     /// The requests whose I/O has ended since the last call.
@@ -163,6 +188,21 @@ impl IoTracker {
         if !has_io {
             self.complete_waits();
         }
+    }
+}
+
+/// A change on the host without a request ([`IoTracker::begin_host_work`]). It ends when this is
+/// dropped, and the device looks for the result then.
+#[must_use = "the work ends with the drop"]
+pub(super) struct HostWork {
+    tracker: IoTracker,
+    id: u64,
+}
+
+impl Drop for HostWork {
+    fn drop(&mut self) {
+        self.tracker.lock().host_work.remove(&self.id);
+        self.tracker.0.signal.send();
     }
 }
 

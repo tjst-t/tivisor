@@ -3,13 +3,14 @@
 use std::fmt;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::header::Offloads;
 use super::{Nic, feature, guest_offloads, lock};
 use crate::seccomp::{self, Allowed, Argument};
-use crate::virtio::in_flight::{IoInFlight, KeepVm};
+use crate::virtio::in_flight::{HostWork, IoInFlight, KeepVm};
 use crate::virtio::{Batch, Fault, IoTracker, Queue, Signal, Turn};
 use crate::virtqueue::{Request, Taken, Written};
 
@@ -21,8 +22,9 @@ const SET_OFFLOADS: [u8; 2] = [5, 0];
 const OK: u8 = 0;
 const ERROR: u8 = 1;
 
-/// How often guests can change the offloads of a tap while the device runs (D-28). The host may
-/// have to lock all of its networks for that, so more interfaces must not allow more changes.
+/// How often guests can change the offloads of a tap, with a command or because a driver starts
+/// the device with others (D-28). The host may have to lock all of its networks for that, so more
+/// interfaces must not allow more changes.
 ///
 /// All interfaces of a VM get clones of one limit. It exists longer than the VM, so that a
 /// reset does not allow more either. What exceeds the limit is done later.
@@ -39,10 +41,21 @@ impl OffloadLimit {
         Self::default()
     }
 
+    /// Whether this is a clone of the other one.
+    pub(super) fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Forgets all changes until now.
     #[cfg(test)]
     pub(crate) fn clear_for_test(&self) {
         *lock(&self.0) = None;
+    }
+
+    /// Allows the next change only after more than a second.
+    #[cfg(test)]
+    pub(crate) fn exhaust_for_test(&self) {
+        *lock(&self.0) = Some(Instant::now() + 2 * Self::COST * Self::BURST);
     }
 
     /// Counts a change. If it would exceed the limit, returns when to ask again.
@@ -94,14 +107,29 @@ fn parse(request: &Request, features: u64) -> Option<Command> {
     }
 }
 
-/// The state of the control queue.
+/// What the thread works on, or has finished without the device knowing it.
+#[derive(Debug, Clone, Copy)]
+enum Change {
+    /// A command. The guest gets its result.
+    Command(Offloads),
+    /// The start of the device.
+    Start,
+    /// The start of the device before the last reset. A reset does not wait for it (D-37), so the
+    /// next start has to.
+    OldStart,
+}
+
+/// The state of the control queue, and the offloads of the tap.
 pub(super) struct Control {
     worker: Worker,
     tracker: IoTracker,
+    /// Identifies this device among all that the interface has had.
+    device: u64,
     /// What the frames for the guest may leave to it, as far as the guest knows.
     offloads: Offloads,
-    /// What the last command changes them to, while the host works on it.
-    changing: Option<Offloads>,
+    /// The tap has had `offloads` since the start. Before that, the device does nothing else.
+    is_ready: bool,
+    change: Option<Change>,
     /// A change has failed, so the tap can have other offloads than the guest thinks.
     has_failed: bool,
     /// A command that waits for the limit.
@@ -113,26 +141,35 @@ impl Control {
         Ok(Self {
             worker: Worker::new(nic, signal, tracker.keep_vm())?,
             tracker,
+            // Never 0, which nobody has.
+            device: nic.0.devices.fetch_add(1, Ordering::Relaxed) + 1,
             offloads: Offloads::default(),
-            changing: None,
+            is_ready: false,
+            change: None,
             has_failed: false,
             held: None,
         })
     }
 
-    /// The driver starts the device with these offloads.
+    /// The driver starts the device with these offloads. [`Self::offloads`] sets them.
     pub(super) fn start(&mut self, offloads: Offloads) {
         self.reset();
         self.offloads = offloads;
     }
 
-    /// Forgets everything. No command is in progress now.
+    /// Forgets everything. No command is in progress now, but the change for a start can be.
     pub(super) fn reset(&mut self) {
         self.offloads = Offloads::default();
-        self.changing = None;
+        self.is_ready = false;
         self.has_failed = false;
         self.held = None;
-        self.worker.take_result();
+        self.change = match self.change {
+            Some(Change::Start | Change::OldStart) => Some(Change::OldStart),
+            Some(Change::Command(_)) | None => {
+                self.worker.take_result();
+                None
+            }
+        };
     }
 
     /// Puts the command that waits back into the queue. One in progress ends by itself.
@@ -143,22 +180,54 @@ impl Control {
         Ok(())
     }
 
-    /// What the frames for the guest may leave to it now. During a change, that is only what is
+    /// What the frames for the guest may leave to it now. During a command, that is only what is
     /// allowed before and after it.
-    pub(super) fn offloads(&mut self) -> Offloads {
-        if let Some(new) = self.changing
-            && let Some(succeeded) = self.worker.take_result()
+    ///
+    /// After a start, this lets the thread set the tap, within the limit. Until that has
+    /// succeeded, the result is `None`. A signal comes when this has to be called again.
+    pub(super) fn offloads(&mut self, nic: &Nic) -> Result<Option<Offloads>, Fault> {
+        if let Some(change) = self.change
+            && let Some(result) = self.worker.take_result()
         {
-            self.changing = None;
-            self.has_failed = !succeeded;
-            if succeeded {
-                self.offloads = new;
+            self.change = None;
+            match change {
+                Change::Command(new) => {
+                    self.has_failed = result.is_err();
+                    if result.is_ok() {
+                        self.offloads = new;
+                    }
+                }
+                Change::Start => {
+                    result.map_err(Fault::Host)?;
+                    self.is_ready = true;
+                }
+                // What the tap has now is known to `nic`.
+                Change::OldStart => {}
             }
         }
-        match self.changing {
-            Some(new) => self.offloads.common(new),
-            None => self.offloads,
+        if !self.is_ready {
+            if self.change.is_some() {
+                return Ok(None);
+            }
+            if !nic.0.has_offloads(self.device, self.offloads) {
+                if let Err(later) = nic.0.limit.take(Instant::now()) {
+                    self.worker.wake_at(later);
+                    return Ok(None);
+                }
+                self.change = Some(Change::Start);
+                self.worker.start(Job {
+                    reason: Reason::Start(self.tracker.begin_host_work()),
+                    device: self.device,
+                    offloads: self.offloads,
+                });
+                return Ok(None);
+            }
+            self.is_ready = true;
         }
+        Ok(Some(match self.change {
+            Some(Change::Command(new)) => self.offloads.common(new),
+            _ => self.offloads,
+        }))
     }
 
     /// Executes commands, until there are no more or one of them takes time.
@@ -170,7 +239,7 @@ impl Control {
         features: u64,
     ) -> Result<Turn, Fault> {
         // The commands are executed in their order, so the others wait for this one.
-        if self.changing.is_some() {
+        if self.change.is_some() {
             return Ok(Turn::Finished);
         }
         loop {
@@ -214,9 +283,13 @@ impl Control {
                     self.worker.wake_at(later);
                     return Ok(Turn::Finished);
                 }
-                self.changing = Some(offloads);
+                self.change = Some(Change::Command(offloads));
                 let io = self.tracker.begin(request, &nic.0.file);
-                self.worker.start(Job { io, offloads });
+                self.worker.start(Job {
+                    reason: Reason::Command(io),
+                    device: self.device,
+                    offloads,
+                });
                 return Ok(Turn::Finished);
             }
             if !queue.resume_notifications()? {
@@ -228,15 +301,24 @@ impl Control {
 
 /// A change of the offloads for the thread.
 struct Job {
-    io: IoInFlight,
+    reason: Reason,
+    /// [`Control::device`].
+    device: u64,
     offloads: Offloads,
+}
+
+/// Why the offloads change, and what to do in the end.
+enum Reason {
+    Command(IoInFlight),
+    /// A stop waits for it, but a reset does not.
+    Start(HostWork),
 }
 
 #[derive(Default)]
 struct State {
     job: Option<Job>,
-    /// Whether the last change has succeeded.
-    result: Option<bool>,
+    /// That of the last change.
+    result: Option<io::Result<()>>,
     /// When the device has to run again.
     wake_at: Option<Instant>,
     closing: bool,
@@ -288,16 +370,23 @@ impl Shared {
             match self.next() {
                 Next::End => return,
                 Next::Wake => signal.send(),
-                Next::Change(Job { mut io, offloads }) => {
-                    // A panic ends this thread and leaves the command in progress, as with the
-                    // threads of a disk (D-35).
-                    let is_changed = nic.0.set_offloads(offloads, None).is_ok();
-                    // The device has checked that there is a place for the result.
-                    let status = if is_changed { OK } else { ERROR };
-                    let _ = io.parts().0.write(0, &[status]);
+                Next::Change(mut job) => {
+                    // A panic ends this thread and leaves a command in progress, as with the
+                    // threads of a disk (D-35). After one in a start, the device does nothing.
+                    let result = nic.0.set_offloads(job.device, job.offloads);
+                    if let Reason::Command(io) = &mut job.reason {
+                        // The device has checked that there is a place for the result.
+                        let status = if result.is_ok() { OK } else { ERROR };
+                        let _ = io.parts().0.write(0, &[status]);
+                    }
                     // First, because the signal for the end makes the device look for this.
-                    lock(&self.state).result = Some(is_changed);
-                    io.finish(Written::Ranges(std::slice::from_ref(&(0..1))), 1);
+                    lock(&self.state).result = Some(result);
+                    match job.reason {
+                        Reason::Command(io) => {
+                            io.finish(Written::Ranges(std::slice::from_ref(&(0..1))), 1);
+                        }
+                        Reason::Start(work) => drop(work),
+                    }
                 }
             }
         }
@@ -359,8 +448,8 @@ impl Worker {
         self.0.changed.notify_one();
     }
 
-    /// Whether the change has succeeded, if it has ended since the last call.
-    fn take_result(&self) -> Option<bool> {
+    /// The result of the change, if it has ended since the last call.
+    fn take_result(&self) -> Option<io::Result<()>> {
         lock(&self.0.state).result.take()
     }
 
@@ -379,8 +468,12 @@ impl Drop for Worker {
         };
         self.0.changed.notify_one();
         // The host has not begun with it. Whoever waits for its end must not wait forever.
-        if let Some(job) = job {
-            job.io.put_back(Written::Ranges(&[]));
+        if let Some(Job {
+            reason: Reason::Command(io),
+            ..
+        }) = job
+        {
+            io.put_back(Written::Ranges(&[]));
         }
     }
 }
@@ -392,7 +485,6 @@ mod tests {
     use super::*;
     use crate::address_map::AddressMap;
     use crate::memory::GuestMemory;
-    use crate::pci::SlowOperations;
     use crate::virtio::DataBudget;
     use crate::virtio::net::{NicOptions, Tap};
     use crate::virtio::tests::wait_until;
@@ -460,18 +552,19 @@ mod tests {
         Nic::with_tap(file, Arc::new(NoTap), options, OffloadLimit::new()).unwrap()
     }
 
-    /// The guest can start the device as often as it wants (D-28).
+    /// The thread of the old VM has taken the change, but gets a CPU only after the next VM has
+    /// begun.
     #[test]
-    fn a_start_that_changes_the_offloads_is_a_slow_operation() {
+    fn a_late_change_of_an_old_vm_has_no_effect() {
         let nic = nic();
-        let count = |offloads| {
-            let mut operations = SlowOperations::default();
-            nic.0.set_offloads(offloads, Some(&mut operations)).unwrap();
-            operations.count()
-        };
-        assert_eq!(count(Offloads::ALL), 1);
-        assert_eq!(count(Offloads::ALL), 0);
-        assert_eq!(count(Offloads::default()), 1);
+        assert!(!nic.0.has_offloads(1, Offloads::ALL));
+        nic.0.set_offloads(1, Offloads::ALL).unwrap();
+        assert!(nic.0.has_offloads(1, Offloads::ALL));
+        assert!(nic.0.has_offloads(2, Offloads::ALL));
+        assert!(nic.0.set_offloads(1, Offloads::default()).is_err());
+        assert!(nic.0.has_offloads(2, Offloads::ALL));
+        nic.0.set_offloads(2, Offloads::default()).unwrap();
+        assert!(!nic.0.has_offloads(2, Offloads::ALL));
     }
 
     /// Whoever waits for the end of the VM may use the tap for another one.
@@ -519,7 +612,8 @@ mod tests {
         // The thread has not looked for work yet, so none is needed.
         let worker = Worker(Arc::default());
         worker.start(Job {
-            io: tracker.begin(request, &nic().0.file),
+            reason: Reason::Command(tracker.begin(request, &nic().0.file)),
+            device: 1,
             offloads: Offloads::ALL,
         });
         assert!(tracker.has_io());

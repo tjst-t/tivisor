@@ -4,6 +4,7 @@
 mod control;
 mod host_tap;
 mod socket;
+mod start;
 
 use std::collections::VecDeque;
 use std::os::fd::FromRawFd;
@@ -54,17 +55,22 @@ struct FakeTap {
 struct FakeNetwork {
     incoming: VecDeque<Vec<u8>>,
     outgoing: Vec<Vec<u8>>,
+    /// How many were sent since the last read, and the most there were between two reads.
+    sent_since_read: usize,
+    most_sent: usize,
     /// How many frames the tap still accepts before it is full.
     room: usize,
     /// The error for the next frames of the guest.
     refuses: Option<libc::c_int>,
-    /// The tap does not exist any more.
-    is_gone: bool,
+    /// The errors for the next reads. With 0, the read has none.
+    read_errors: VecDeque<libc::c_int>,
     /// Frames that were read, and calls that found none.
     reads: usize,
     /// All settings, in their order.
     offloads: Vec<Offloads>,
-    /// The error for the next settings.
+    /// The host does not finish the settings from this one on.
+    unfinished_from: Option<usize>,
+    /// The error for the next settings, when they are finished.
     refuses_offloads: Option<libc::c_int>,
 }
 
@@ -79,8 +85,10 @@ impl Tap for FakeTap {
         assert!((1..=1024).contains(&ranges.len()), "{}", ranges.len());
         let mut network = self.network();
         network.reads += 1;
-        if network.is_gone {
-            return Err(io::Error::from_raw_os_error(libc::EBADFD));
+        network.sent_since_read = 0;
+        let error = network.read_errors.pop_front().unwrap_or(0);
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error));
         }
         let frame = network.incoming.pop_front().or_else(|| {
             let is_flooded = self.is_flooded.load(Ordering::SeqCst);
@@ -117,12 +125,20 @@ impl Tap for FakeTap {
         }
         let len = frame.len();
         network.outgoing.push(frame);
+        network.sent_since_read += 1;
+        network.most_sent = network.most_sent.max(network.sent_since_read);
         Ok(len)
     }
 
     fn set_offloads(&self, offloads: Offloads) -> io::Result<()> {
         let mut network = self.network();
+        let index = network.offloads.len();
         network.offloads.push(offloads);
+        while network.unfinished_from.is_some_and(|from| index >= from) {
+            drop(network);
+            std::thread::sleep(Duration::from_micros(100));
+            network = self.network();
+        }
         let error = network.refuses_offloads;
         drop(network);
         drop(self.busy.lock().unwrap());
@@ -203,6 +219,18 @@ impl<'a> Driver<'a> {
     }
 
     fn of(device: Device<'a>, tap: &'a FakeTap, features: u64, size: u16) -> Self {
+        let reads = tap.network().reads;
+        let driver = Self::start(device, tap, features, size);
+        // The device drops the old frames when the tap has its offloads.
+        wait_until("the start", || {
+            driver.settle();
+            tap.network().reads > reads
+        });
+        driver
+    }
+
+    /// The same, but does not wait until the device has begun its work.
+    fn start(device: Device<'a>, tap: &'a FakeTap, features: u64, size: u16) -> Self {
         device.enable_pci();
         device.enable_msix();
         device.write16(common::CONFIG_VECTOR, 0);
@@ -212,15 +240,13 @@ impl<'a> Driver<'a> {
         let control = features & CONTROL_QUEUE != 0;
         let control = control.then(|| device.enable_queue(CONTROL, 64));
         device.set_status(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
-        let driver = Self {
+        Self {
             device,
             receive,
             transmit,
             control,
             tap,
-        };
-        driver.settle();
-        driver
+        }
     }
 
     fn memory(&self) -> &GuestMemory {
@@ -461,6 +487,58 @@ fn a_wrong_frame_does_not_stop_the_others() {
     assert_eq!((statistics.sent, statistics.dropped_sent), (8, 11));
 }
 
+/// The host creates all segments of a frame in one call, on the thread of all devices.
+#[test]
+fn a_frame_with_too_many_segments_is_dropped() {
+    let (nic, tap) = nic();
+    let (machine, _) = machine(&nic);
+    let mut driver = Driver::new(&machine, &tap, LARGE);
+    let mut frame = large_frame(4000, 1);
+    for (segment_len, is_sent) in [(1, false), (2, true), (0, false), (0xffff, false)] {
+        frame[4..6].copy_from_slice(&u16::to_le_bytes(segment_len));
+        let before = nic.statistics().dropped_sent;
+        driver.send(0, &frame, &[]);
+        assert_eq!(driver.sent(), [0]);
+        let expected = if is_sent { vec![frame.clone()] } else { vec![] };
+        assert_eq!(driver.outgoing(), expected, "{segment_len}");
+        let dropped = nic.statistics().dropped_sent - before;
+        assert_eq!(dropped, u64::from(!is_sent));
+    }
+}
+
+/// The others have their turn in between, and nothing is lost.
+#[test]
+fn the_segments_of_one_turn_have_a_limit() {
+    const COUNT: u16 = 9;
+    let (nic, tap) = nic();
+    let (machine, mut devices) = machine(&nic);
+    let mut driver = Driver::new(&machine, &tap, LARGE);
+    // So that the device thread does not work on them too.
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    // 1500 segments, so 2 of them are possible in one turn, and 3 are not.
+    let frames: Vec<_> = (0..COUNT)
+        .map(|index| {
+            let mut frame = large_frame(3000, index as u8);
+            frame[4..6].copy_from_slice(&2u16.to_le_bytes());
+            frame
+        })
+        .collect();
+    for (head, frame) in (0..).zip(&frames) {
+        driver.prepare(head, frame, &[]);
+        driver.transmit.offer(head);
+    }
+    // Then each turn also looks for a frame of the network.
+    driver.offer([0], 2000);
+    drop(stopped);
+    // The rest follows by itself.
+    wait_until("all frames", || driver.transmit.used_index() == COUNT);
+    assert_eq!(driver.sent(), (0..COUNT.into()).collect::<Vec<_>>());
+    assert_eq!(driver.outgoing(), frames);
+    // Two turns can follow each other without a look, because each begins with another queue.
+    let most = tap.network().most_sent;
+    assert!((2..=4).contains(&most), "{most}");
+}
+
 #[test]
 fn a_full_tap_delays_the_frames_in_their_order() {
     let (nic, tap) = nic();
@@ -689,18 +767,86 @@ fn a_buffer_without_room_for_the_header_stops_the_device() {
 
 #[test]
 fn a_tap_that_is_gone_stops_the_device() {
+    for error in [libc::EBADFD, libc::EBADF, libc::ENODEV, libc::ENXIO] {
+        let (nic, tap) = nic();
+        let (machine, _) = machine(&nic);
+        let mut driver = Driver::new(&machine, &tap, 0);
+        driver.offer([0], 2000);
+        tap.network().read_errors.push_back(error);
+        driver.settle();
+        assert_ne!(driver.device.status() & NEEDS_RESET, 0);
+        let error = failure(&machine);
+        assert!(error.contains("the host returned an error"), "{error}");
+    }
+}
+
+/// The error of one frame says nothing about the next ones.
+#[test]
+fn a_frame_that_cannot_be_read_is_dropped() {
+    const LIMIT: usize = 64;
     let (nic, tap) = nic();
     let (machine, _) = machine(&nic);
+    let mut dropped = 0;
+    // The device uses a buffer of its own if the guest has offered too few.
+    for features in [0, LARGE] {
+        let mut driver = Driver::new(&machine, &tap, features);
+        for round in 0..3 {
+            // Those of the last round do not count, because a frame has come since.
+            let errors = [libc::EIO, libc::EINVAL, libc::ENOMEM, libc::EFAULT];
+            let errors = errors.into_iter().cycle().take(LIMIT - 1);
+            tap.network().read_errors.extend(errors);
+            driver.offer([round], 2000);
+            assert_eq!(driver.received(), None);
+            driver.arrive([frame(60, 1)]);
+            assert_eq!(driver.received_frame(), Some(frame(60, 1)));
+            dropped += LIMIT as u64 - 1;
+            assert_eq!(nic.statistics().dropped_received, dropped);
+        }
+        // The same if the tap is never empty between the errors.
+        driver.offer([3, 4], 2000);
+        assert_eq!(driver.received(), None);
+        for _ in 0..2 {
+            let errors = [libc::EIO; LIMIT - 1].into_iter().chain([0]);
+            tap.network().read_errors.extend(errors);
+        }
+        driver.arrive([frame(60, 2), frame(60, 3)]);
+        assert_eq!(driver.received_frame(), Some(frame(60, 2)));
+        assert_eq!(driver.received_frame(), Some(frame(60, 3)));
+        dropped += 2 * (LIMIT as u64 - 1);
+        assert_eq!(nic.statistics().dropped_received, dropped);
+        assert_eq!(driver.device.status() & NEEDS_RESET, 0);
+        driver.reset();
+    }
+    // Neither do those that have no frame between them, if the tap was empty in the meantime.
     let mut driver = Driver::new(&machine, &tap, 0);
     driver.offer([0], 2000);
-    tap.network().is_gone = true;
-    driver.settle();
-    assert_ne!(driver.device.status() & NEEDS_RESET, 0);
-    let event = machine.events.lock().unwrap().recv_timeout(TIMEOUT);
-    let Ok(Event::DeviceFailed { slot: SLOT, error }) = event else {
-        panic!("{event:?}");
-    };
-    assert!(error.contains("the host returned an error"), "{error}");
+    for _ in 0..3 {
+        let errors = [libc::EIO; LIMIT - 1];
+        tap.network().read_errors.extend(errors);
+        driver.settle();
+    }
+    assert_eq!(driver.device.status() & NEEDS_RESET, 0);
+
+    driver.reset();
+
+    // Without a limit, the device would only be busy with this. The next driver has a new one.
+    // The errors are there from its start, so the tap is never empty in between.
+    for _ in 0..2 {
+        let reads = tap.network().reads;
+        tap.network().read_errors.extend([libc::EIO; 10 * LIMIT]);
+        let mut driver = Driver::new(&machine, &tap, 0);
+        driver.offer([0], 2000);
+        assert_ne!(driver.device.status() & NEEDS_RESET, 0);
+        assert_eq!(tap.network().reads - reads, LIMIT);
+        driver.reset();
+        tap.network().read_errors.clear();
+    }
+    assert!(failure(&machine).contains("the host returned an error"));
+    let mut driver = Driver::new(&machine, &tap, 0);
+    driver.offer([0], 2000);
+    tap.network().read_errors.push_back(libc::EIO);
+    driver.arrive([frame(60, 1)]);
+    assert_eq!(driver.received_frame(), Some(frame(60, 1)));
 }
 
 #[test]
@@ -737,7 +883,8 @@ fn after_a_reset_everything_is_new() {
 
 #[test]
 fn the_tap_has_the_offloads_that_the_driver_has_chosen() {
-    let (nic, tap) = nic();
+    let limit = OffloadLimit::new();
+    let (nic, tap) = nic_with(limit.clone());
     let (machine, _) = machine(&nic);
     let set = |checksum, tcp4, tcp6| Offloads {
         checksum,
@@ -757,6 +904,8 @@ fn the_tap_has_the_offloads_that_the_driver_has_chosen() {
         (GUEST_CHECKSUM | 1 << 8, set(true, false, true), true),
     ] {
         let before = tap.network().offloads.len();
+        // More changes than the limit allows at once would only take longer.
+        limit.clear_for_test();
         Driver::new(&machine, &tap, features).reset();
         let network = tap.network();
         assert_eq!(network.offloads.last(), Some(&expected));
@@ -844,6 +993,46 @@ fn the_link_can_be_down() {
     }
 }
 
+/// The device has not run in the meantime, so it never sees that the link was down.
+#[test]
+fn what_arrives_while_the_link_is_down_for_a_moment_is_dropped() {
+    let (nic, tap) = nic();
+    let (machine, _) = machine(&nic);
+    let mut driver = Driver::new(&machine, &tap, 0);
+    driver.offer([0], 2000);
+    for round in 0..200 {
+        nic.set_link(false);
+        tap.network().incoming.push_back(frame(60, 1));
+        nic.set_link(true);
+        driver.settle();
+        assert_eq!(driver.received(), None, "{round}");
+        assert!(tap.network().incoming.is_empty());
+        assert_eq!(nic.statistics().dropped_received, round + 1);
+    }
+    driver.arrive([frame(60, 2)]);
+    assert_eq!(driver.received_frame(), Some(frame(60, 2)));
+}
+
+/// The device has read the frame already, so it is not in the tap any more.
+#[test]
+fn a_frame_that_waits_for_buffers_is_dropped_with_the_link() {
+    let (nic, tap) = nic();
+    let (machine, _) = machine(&nic);
+    let mut driver = Driver::new(&machine, &tap, LARGE);
+    driver.offer(0..3, 1000);
+    driver.arrive([large_frame(5000, 1)]);
+    assert!(tap.network().incoming.is_empty());
+    nic.set_link(false);
+    driver.settle();
+    nic.set_link(true);
+    driver.settle();
+    // More than enough for it.
+    driver.offer(3..80, 1000);
+    assert_eq!(driver.received(), None);
+    driver.arrive([frame(60, 2)]);
+    assert_eq!(driver.received_frame(), Some(frame(60, 2)));
+}
+
 /// The driver sends no notification, and nothing happens in the tap.
 #[test]
 fn a_change_of_the_link_wakes_the_device() {
@@ -865,7 +1054,8 @@ fn a_new_device_has_the_old_link() {
     for _ in 0..2 {
         let (machine, _) = machine(&nic);
         for _ in 0..2 {
-            let mut driver = Driver::new(&machine, &tap, 0);
+            // Without a link, the test cannot see the start.
+            let mut driver = Driver::start(machine.first(), &tap, 0, 256);
             assert_eq!(driver.device.read16(pci::CONFIG + 6), 0);
             driver.offer([0], 2000);
             driver.arrive([frame(60, 0)]);
@@ -993,9 +1183,11 @@ fn must_arrive(frame: &[u8], features: u64, size: u16, len: u32) -> bool {
 fn run(seed: u64, rounds: u32) {
     println!("seed {seed:#x}");
     let random = &mut Random(seed);
-    let (nic, tap) = nic();
+    let limit = OffloadLimit::new();
+    let (nic, tap) = nic_with(limit.clone());
     let (machine, mut devices) = machine(&nic);
     for _ in 0..rounds {
+        limit.clear_for_test();
         let mergeable = random.one_in(2);
         let mut features = if mergeable { MERGEABLE } else { 0 };
         if random.one_in(2) {
@@ -1082,6 +1274,7 @@ fn run(seed: u64, rounds: u32) {
         driver.reset();
 
         // The device still works.
+        limit.clear_for_test();
         let mut driver = Driver::with_size(&machine, &tap, features, size);
         driver.offer([0], 4096);
         driver.arrive([frame(1000, 1)]);
@@ -1105,4 +1298,12 @@ fn random_frames_and_buffers_long() {
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let seed = time.unwrap().as_nanos() as u64;
     (0..20).for_each(|i| run(seed + i, 500));
+}
+
+#[track_caller]
+fn failure(machine: &Machine) -> String {
+    match machine.events.lock().unwrap().recv_timeout(TIMEOUT) {
+        Ok(Event::DeviceFailed { slot: SLOT, error }) => error,
+        other => panic!("{other:?}"),
+    }
 }

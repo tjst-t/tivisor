@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::virtio::net::HostTap;
+use crate::virtio::thread::Work;
 
 #[path = "../../../../tests/common/boot.rs"]
 mod boot;
@@ -106,6 +107,8 @@ fn the_thread_waits_for_frames_and_for_room() {
     device.negotiate(VERSION_1 | LARGE);
     let mut receive = device.enable_queue(RECEIVE, 256);
     let mut transmit = device.enable_queue(TRANSMIT, 256);
+    // The device drops this one, which shows that it has begun.
+    assert!(network.send(&mut frame(60, 0)));
     device.set_status(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
 
     for round in 0..20 {
@@ -114,8 +117,10 @@ fn the_thread_waits_for_frames_and_for_room() {
             receive.offer(head);
         }
         device.notify(RECEIVE);
-        // Until this has looked, a frame could be one from before the start.
+        // Until the device has looked for them, a frame could be one from before the start.
         if round == 0 {
+            wait_until("the start", || nic.statistics().dropped_received == 1);
+            // The last turn has ended, and this one leaves nothing in the socket.
             machine.functions[0].run_for_test();
         }
         for head in 0..4 {
@@ -154,7 +159,7 @@ fn the_thread_waits_for_frames_and_for_room() {
     let statistics = nic.statistics();
     assert_eq!(
         (statistics.dropped_sent, statistics.dropped_received),
-        (0, 0)
+        (0, 1)
     );
     assert_eq!((statistics.sent, statistics.received), (800, 80));
 }
@@ -177,6 +182,77 @@ fn a_thread_accepts_only_its_own_interfaces_and_each_only_once() {
         add(&first).unwrap_err().kind(),
         io::ErrorKind::AlreadyExists
     );
+}
+
+/// More interfaces must not allow more changes of the offloads.
+#[test]
+fn all_interfaces_of_a_thread_have_the_same_limit() {
+    let limit = OffloadLimit::new();
+    let nics = [limit.clone(), limit, OffloadLimit::new()].map(|limit| nic_with(limit).0);
+    assert!(DeviceThread::with_nics(&nics[..2]).is_ok());
+    let error = DeviceThread::with_nics(&nics).unwrap_err().to_string();
+    assert!(error.contains("must have the same limit"), "{error}");
+}
+
+/// What the thread does for a device that leaves the frames in its tap.
+struct Counting(AtomicUsize);
+
+impl Work for Counting {
+    fn run(&self) -> bool {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        false
+    }
+}
+
+/// While the guest offers no buffers, the frames stay in the tap. The thread must sleep then.
+#[test]
+fn frames_that_stay_in_the_tap_do_not_keep_the_thread_busy() {
+    const FRAMES: usize = 5;
+    let [ours, theirs] = pair();
+    let nic = nic_of(ours, 1);
+    let network = Network(HostTap(theirs));
+    let thread = DeviceThread::with_nics([&nic]).unwrap();
+    let device = thread.add(|_| Ok(Counting(AtomicUsize::new(0)))).unwrap();
+    thread.watch_tap(&device, nic.file()).unwrap();
+    let runs = || device.0.load(Ordering::SeqCst);
+    // There is room for frames at once.
+    wait_until("the first event", || runs() > 0);
+    for _ in 0..FRAMES {
+        let before = runs();
+        assert!(network.send(&mut frame(60, 1)));
+        wait_until("the event of a frame", || runs() > before);
+    }
+    std::thread::sleep(2 * WATCH);
+    // The kernel can report the same frame twice, but not again and again.
+    assert!(runs() <= 4 * (FRAMES + 1), "{}", runs());
+}
+
+/// Whoever waits for the end of the VM looks for its RAM, which the devices keep.
+#[test]
+fn the_thread_closes_the_taps_before_it_drops_the_devices() {
+    struct Last(Weak<OwnedFd>, Arc<AtomicBool>);
+
+    impl Work for Last {
+        fn run(&self) -> bool {
+            false
+        }
+    }
+
+    impl Drop for Last {
+        fn drop(&mut self) {
+            self.1.store(self.0.strong_count() == 0, Ordering::SeqCst);
+        }
+    }
+
+    let [ours, _theirs] = pair();
+    let nic = nic_of(ours, 1);
+    let thread = DeviceThread::with_nics([&nic]).unwrap();
+    let is_closed = Arc::new(AtomicBool::new(false));
+    let last = Last(nic.file_for_test(), Arc::clone(&is_closed));
+    drop(thread.add(|_| Ok(last)).unwrap());
+    drop(nic);
+    drop(thread);
+    assert!(is_closed.load(Ordering::SeqCst));
 }
 
 /// Another VM may get the interface as soon as nobody waits for the old one any more.

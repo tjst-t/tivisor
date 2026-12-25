@@ -20,6 +20,10 @@ const HEADER: u64 = HEADER_LEN as u64;
 /// new ones can arrive all the time.
 const MAX_OLD_FRAMES: u32 = 4096;
 
+/// How many reads in a row can fail before the device does. The next one follows at once, so with
+/// more of them the thread would only be busy.
+const MAX_ERRORS: u32 = 64;
+
 /// What the frames may be like now.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Limits {
@@ -84,6 +88,8 @@ pub(super) struct Receiver {
     waiting: Option<usize>,
     /// How many frames from the time before the start may still be in the tap.
     old_frames: u32,
+    /// How many reads have failed since the last one that did not.
+    errors: u32,
 }
 
 impl Receiver {
@@ -96,6 +102,7 @@ impl Receiver {
             buffer: vec![0; HEADER_LEN + MAX_FRAME + 1].into(),
             waiting: None,
             old_frames: 0,
+            errors: 0,
         }
     }
 
@@ -111,6 +118,7 @@ impl Receiver {
         self.held.clear();
         self.held_len = 0;
         self.waiting = None;
+        self.errors = 0;
     }
 
     /// The guest gets none of the frames that have arrived until now. Nobody has read them for
@@ -194,7 +202,7 @@ impl Receiver {
                 (Supply::Empty | Supply::Full, None) => {
                     // SAFETY: the range belongs to `buffer`.
                     let len = unsafe { tap.receive(&[range(&mut self.buffer)]) };
-                    let Some(len) = frame_len(len)? else {
+                    let Some(len) = self.frame_len(len)? else {
                         return Ok(Turn::Finished);
                     };
                     if limits.check(&self.header(), len).is_some() {
@@ -215,7 +223,7 @@ impl Receiver {
         // The tap drops the rest of a frame that is longer than the buffer.
         // SAFETY: the range belongs to `buffer`.
         let result = unsafe { tap.receive(&[range(&mut self.buffer[..HEADER_LEN])]) };
-        let is_there = frame_len(result)?.is_some();
+        let is_there = self.frame_len(result)?.is_some();
         self.old_frames = if is_there { self.old_frames - 1 } else { 0 };
         Ok(is_there)
     }
@@ -293,9 +301,13 @@ impl Receiver {
         }
         // SAFETY: the ranges are local variables and RAM of the requests in `held`, which exist
         // until this returns.
-        let len = frame_len(unsafe { tap.receive(&ranges) })?;
+        let result = unsafe { tap.receive(&ranges) };
+        let failed = result.is_err();
+        let len = self.frame_len(result)?;
         if let Some(len) = len {
-            self.note_written(len.min(needed) as u64);
+            // Nobody knows how much of a lost frame is there.
+            let written = if failed { needed } else { len.min(needed) };
+            self.note_written(written as u64);
         }
         Ok(len.map(|len| (header, len)))
     }
@@ -308,7 +320,7 @@ impl Receiver {
     ) -> Result<Option<(Header, usize)>, Fault> {
         // SAFETY: the range belongs to `buffer`.
         let result = unsafe { tap.receive(&[range(&mut self.buffer[..=needed])]) };
-        let Some(len) = frame_len(result)? else {
+        let Some(len) = self.frame_len(result)? else {
             return Ok(None);
         };
         self.copy(len.min(needed))?;
@@ -374,14 +386,35 @@ impl Receiver {
         queue.complete(completions)?;
         Ok(())
     }
+
+    /// The result of reading a frame. `None` if there is none. A frame that an error has lost is
+    /// one without content, which is dropped like other wrong ones.
+    fn frame_len(&mut self, result: io::Result<usize>) -> Result<Option<usize>, Fault> {
+        match result {
+            Ok(len) => {
+                self.errors = 0;
+                Ok(Some(len))
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.errors = 0;
+                Ok(None)
+            }
+            Err(e) => {
+                self.errors += 1;
+                if is_gone(&e) || self.errors == MAX_ERRORS {
+                    return Err(Fault::Host(e));
+                }
+                Ok(Some(0))
+            }
+        }
+    }
 }
 
-/// The result of reading a frame. `None` if there is none.
-fn frame_len(result: io::Result<usize>) -> Result<Option<usize>, Fault> {
-    match result {
-        Ok(len) => Ok(Some(len)),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-        // The tap is gone. Nothing would tell the device to try again.
-        Err(e) => Err(Fault::Host(e)),
-    }
+/// Whether the tap can never be read again. If somebody deletes the interface, this is
+/// `EBADFD`. If it is only down, there are no frames, and no error.
+fn is_gone(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EBADFD | libc::EBADF | libc::ENODEV | libc::ENXIO)
+    )
 }

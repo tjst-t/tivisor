@@ -14,7 +14,7 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use super::{
@@ -229,12 +229,26 @@ struct Inner {
     options: NicOptions,
     limit: OffloadLimit,
     counters: Counters,
-    /// Whether the operator has connected the cable.
-    link: AtomicBool,
-    /// What was last set for the tap, or `None` if that is not known.
-    offloads: Mutex<Option<Offloads>>,
+    /// How often the operator has connected or disconnected the cable. It is connected at first,
+    /// so it is each time that the number is even.
+    link_changes: AtomicU64,
+    setting: Mutex<Setting>,
+    /// Whoever changes the offloads of the tap holds this until the host has finished.
+    changing: Mutex<()>,
+    /// The number of devices until now.
+    devices: AtomicU64,
     /// The device of the newest VM.
     device: Mutex<Device>,
+}
+
+/// The offloads of the tap. Its lock is held only for a moment, also during a change.
+#[derive(Default)]
+struct Setting {
+    /// What was last set, or `None` if that is not known.
+    current: Option<Offloads>,
+    /// The number of the device that may change them: the last one that has begun its work. The
+    /// thread of one whose VM has ended can still have a change to make.
+    device: u64,
 }
 
 /// References that do not keep the VM.
@@ -252,7 +266,7 @@ impl fmt::Debug for Nic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Nic")
             .field("options", &self.0.options)
-            .field("link", &self.0.link)
+            .field("has_link", &self.has_link())
             .finish_non_exhaustive()
     }
 }
@@ -260,7 +274,7 @@ impl fmt::Debug for Nic {
 impl Nic {
     /// Checks and prepares a tap. It must be open for reading and writing with `O_NONBLOCK`,
     /// and an interface must have been chosen for it with the flags `IFF_TAP`, `IFF_NO_PI` and
-    /// `IFF_VNET_HDR`. Without `IFF_NO_PI`, which cannot be checked here, the interface does not
+    /// `IFF_VNET_HDR`. Without `IFF_NO_PI`, which is not checked here, the interface does not
     /// work. No permission for the network is needed here.
     ///
     /// This changes the length of the header and the offloads of the tap. Nobody else may use
@@ -270,7 +284,9 @@ impl Nic {
     pub fn new(tap: OwnedFd, options: NicOptions, limit: OffloadLimit) -> Result<Self, NicError> {
         let file = Arc::new(tap);
         let tap = HostTap::new(Arc::clone(&file))?;
-        Self::with_tap(file, Arc::new(tap), options, limit)
+        let nic = Self::with_tap(file, Arc::new(tap), options, limit)?;
+        lock(&nic.0.setting).current = Some(Offloads::ALL);
+        Ok(nic)
     }
 
     pub(super) fn with_tap(
@@ -293,8 +309,10 @@ impl Nic {
             options,
             limit,
             counters: Counters::default(),
-            link: AtomicBool::new(true),
-            offloads: Mutex::new(None),
+            link_changes: AtomicU64::new(0),
+            setting: Mutex::default(),
+            changing: Mutex::default(),
+            devices: AtomicU64::new(0),
             device: Mutex::default(),
         })))
     }
@@ -312,7 +330,7 @@ impl Nic {
 
     /// Whether the link is up.
     pub fn has_link(&self) -> bool {
-        self.0.link.load(Ordering::SeqCst)
+        is_up(self.0.link_changes.load(Ordering::SeqCst))
     }
 
     /// Connects or disconnects the interface, like the cable of a real one. It is connected at
@@ -324,9 +342,10 @@ impl Nic {
     pub fn set_link(&self, is_up: bool) {
         // Until the end, so that calls and new devices come one after another.
         let device = lock(&self.0.device);
-        if self.0.link.swap(is_up, Ordering::SeqCst) == is_up {
+        if self.has_link() == is_up {
             return;
         }
+        self.0.link_changes.fetch_add(1, Ordering::SeqCst);
         if let Some(function) = device.function.upgrade() {
             // This waits for the device thread.
             function.change_config(|config| {
@@ -365,6 +384,11 @@ impl Nic {
         Ok(function)
     }
 
+    /// Whether both have clones of the same limit.
+    pub(super) fn shares_limit(&self, other: &Self) -> bool {
+        self.0.limit.is_same(&other.0.limit)
+    }
+
     #[cfg(test)]
     pub(super) fn file_for_test(&self) -> Weak<OwnedFd> {
         Arc::downgrade(&self.0.file)
@@ -398,28 +422,36 @@ impl Nic {
     }
 }
 
+/// The link after this many changes.
+fn is_up(link_changes: u64) -> bool {
+    link_changes.is_multiple_of(2)
+}
+
 fn link_status(is_up: bool) -> u16 {
     if is_up { LINK_IS_UP } else { 0 }
 }
 
 impl Inner {
-    /// Sets the offloads of the tap, except if it has them already.
-    fn set_offloads(
-        &self,
-        offloads: Offloads,
-        operations: Option<&mut SlowOperations>,
-    ) -> io::Result<()> {
-        let mut current = lock(&self.offloads);
-        if *current == Some(offloads) {
-            return Ok(());
+    /// Whether the tap has these offloads, so that nothing has to change. From now on, no other
+    /// device changes them.
+    fn has_offloads(&self, device: u64, offloads: Offloads) -> bool {
+        let mut setting = lock(&self.setting);
+        setting.device = device;
+        setting.current == Some(offloads)
+    }
+
+    /// Sets the offloads of the tap for a device. This can take long.
+    fn set_offloads(&self, device: u64, offloads: Offloads) -> io::Result<()> {
+        // Waits for a change of an earlier VM.
+        let _changing = lock(&self.changing);
+        let mut setting = lock(&self.setting);
+        if setting.device != device {
+            return Err(io::Error::other("another VM uses the tap"));
         }
-        // Also if it fails.
-        if let Some(operations) = operations {
-            operations.add(1);
-        }
-        *current = None;
+        setting.current = None;
+        drop(setting);
         self.tap.set_offloads(offloads)?;
-        *current = Some(offloads);
+        lock(&self.setting).current = Some(offloads);
         Ok(())
     }
 }
@@ -434,8 +466,8 @@ struct Net {
     receiver: Receiver,
     sender: Sender,
     control: Control,
-    /// The link, as the last turn has seen it.
-    had_link: bool,
+    /// [`Inner::link_changes`], as the last turn has seen it.
+    link_changes: u64,
 }
 
 impl Net {
@@ -452,7 +484,8 @@ impl Net {
             features: 0,
             receiver: Receiver::new(),
             sender: Sender::default(),
-            had_link: true,
+            // Any number will do, because each start drops the old frames too.
+            link_changes: 0,
         })
     }
 }
@@ -470,27 +503,29 @@ impl Backend for Net {
         }
     }
 
-    fn start(&mut self, features: u64, operations: &mut SlowOperations) -> io::Result<()> {
-        let offloads = guest_offloads(features);
-        // Not allowed in a restore, because the old VM may still use the tap. Without
-        // `Self::state` there is none.
-        self.nic.0.set_offloads(offloads, Some(operations))?;
+    fn start(&mut self, features: u64, _: &mut SlowOperations) -> io::Result<()> {
         self.features = features;
-        self.control.start(offloads);
+        // The tap gets them in the first turn. It must not change here, because this can be a
+        // restore while the old VM still uses it.
+        self.control.start(guest_offloads(features));
         self.receiver.start(features & feature::MERGEABLE != 0);
         Ok(())
     }
 
     fn process(&mut self, queues: &mut Queues, batch: &mut Batch) -> Result<Turn, Fault> {
         let nic = Arc::clone(&self.nic.0);
-        let offloads = self.control.offloads();
-        let has_link = nic.link.load(Ordering::SeqCst);
-        if has_link != self.had_link {
-            self.had_link = has_link;
+        // Until the tap has what the driver has chosen, nothing begins. A signal comes then.
+        let Some(offloads) = self.control.offloads(&self.nic)? else {
+            return Ok(Turn::Finished);
+        };
+        let link_changes = nic.link_changes.load(Ordering::SeqCst);
+        // The link can have been down for a moment since the last turn.
+        if link_changes != self.link_changes {
+            self.link_changes = link_changes;
             // What came in the meantime was not for this guest.
             self.receiver.skip_old_frames();
         }
-        let tap = has_link.then_some(&*nic.tap);
+        let tap = is_up(link_changes).then_some(&*nic.tap);
         let mut turn = Turn::Finished;
         for index in queues.order() {
             let Some(queue) = queues.get(index) else {

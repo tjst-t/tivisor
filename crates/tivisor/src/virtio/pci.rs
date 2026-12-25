@@ -608,9 +608,9 @@ impl Core {
         self.finish_stop(engine);
     }
 
-    /// Completes a stop if no I/O is in flight.
+    /// Completes a stop if no I/O is in flight and nothing else changes on the host.
     fn finish_stop(&self, engine: &mut Engine) {
-        if !matches!(engine.pause, Pause::Stopping(_)) || self.io.has_io() {
+        if !matches!(engine.pause, Pause::Stopping(_)) || self.io.has_work() {
             return;
         }
         if matches!(engine.state, State::Running) {

@@ -25,6 +25,7 @@ use boot::{has_no_problems, program_output};
 use net_guest::{SECOND_CLIENT, WORKS};
 
 const MAC: &str = "52:54:00:01:02:03";
+const OTHER_MAC: &str = "52:54:00:01:02:04";
 
 /// How long the guest may need to boot or to exchange its data. Most of the waits end much
 /// earlier. This one only keeps a defect from blocking the script.
@@ -106,7 +107,11 @@ fn linux_exchanges_data_with_the_host_tap() {
     };
     let listener = TcpListener::bind("10.0.0.1:5000").expect("use scripts/tap-tests.sh");
     listener.set_nonblocking(true).unwrap();
-    let mut program = run(&directory, &[format!("tap0,{MAC}")]);
+    let mut program = run(
+        &directory,
+        // The guest uses the last one. The other one is here because all must have one limit.
+        &[format!("tap1,{OTHER_MAC}"), format!("tap0,{MAC}")],
+    );
     for connection in 0..CONNECTIONS {
         let start = Instant::now();
         let stream = loop {

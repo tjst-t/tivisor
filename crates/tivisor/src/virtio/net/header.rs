@@ -23,6 +23,13 @@ const WHOLE: u8 = 0;
 const TCP4: u8 = 1;
 const TCP6: u8 = 4;
 
+/// The most segments of a frame from the guest. The host creates all of them at once in the call
+/// that takes the frame, on the thread of all devices. The specification has no limit.
+///
+/// A limit for the length of a segment would drop frames of correct guests: Linux sends segments
+/// of 36 bytes to a peer that wants small ones. The longest frame with those is allowed here.
+pub(super) const MAX_SEGMENTS: usize = 2048;
+
 /// What the sender of a frame may leave to the receiver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in super::super) struct Offloads {
@@ -64,7 +71,7 @@ impl Offloads {
 ///
 /// Flags that the specification does not define are removed, but are no reason to drop the
 /// frame.
-pub(super) fn check(header: &Header, len: usize, allowed: Offloads) -> Option<Header> {
+fn check(header: &Header, len: usize, allowed: Offloads) -> Option<Header> {
     let field = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
     if !(MIN_FRAME..=MAX_FRAME).contains(&len) {
         return None;
@@ -91,7 +98,8 @@ pub(super) fn check(header: &Header, len: usize, allowed: Offloads) -> Option<He
             _ => false,
         };
         let segment_len = field(4);
-        if !is_allowed || !needs_checksum || segment_len == 0 {
+        // No IP packet has room for a TCP segment of the longest value.
+        if !is_allowed || !needs_checksum || matches!(segment_len, 0 | u16::MAX) {
             return None;
         }
         // Only a hint, and not longer than the frame.
@@ -104,6 +112,28 @@ pub(super) fn check(header: &Header, len: usize, allowed: Offloads) -> Option<He
         checked[0] = NEEDS_CHECKSUM;
     }
     Some(checked)
+}
+
+/// As [`check`], for a frame that comes from the guest.
+///
+/// Frames for the guest have no limit for the segments. The host puts short ones together that
+/// it has received, and it does nothing more with them.
+///
+/// Also returns the number of segments.
+pub(super) fn check_sent(
+    header: &Header,
+    len: usize,
+    allowed: Offloads,
+) -> Option<(Header, usize)> {
+    let checked = check(header, len, allowed)?;
+    let segments = if is_large(&checked) {
+        // A bit too many, because the headers of the frame are not divided. How long they are is
+        // only known from the frame, which the guest can change.
+        len.div_ceil(u16::from_le_bytes([checked[4], checked[5]]).into())
+    } else {
+        1
+    };
+    (segments <= MAX_SEGMENTS).then_some((checked, segments))
 }
 
 /// As [`check`], for a frame that goes to the guest.
@@ -256,6 +286,10 @@ mod tests {
                 segment_len: 0,
                 ..LARGE
             },
+            Fields {
+                segment_len: 0xffff,
+                ..LARGE
+            },
         ] {
             assert_eq!(check(&header(wrong), 3000, Offloads::ALL), None);
         }
@@ -269,6 +303,36 @@ mod tests {
         };
         let result = check(&header(long_hint), 3000, Offloads::ALL);
         assert_eq!(result, Some(header(limited)));
+    }
+
+    /// Each segment costs the host time.
+    #[test]
+    fn a_frame_from_the_guest_has_a_limit_for_its_segments() {
+        for (len, segment_len, expected) in [
+            (2048, 1, true),
+            (2049, 1, false),
+            (65_536, 32, true),
+            (65_537, 32, false),
+            // The smallest segments that Linux was seen to send.
+            (MAX_FRAME, 36, true),
+            (MAX_FRAME, 1, false),
+            (MAX_FRAME, 0xfffe, true),
+        ] {
+            let frame = header(Fields {
+                segment_len,
+                ..LARGE
+            });
+            let sent = check_sent(&frame, len, Offloads::ALL);
+            let segments = len.div_ceil(segment_len.into());
+            let expected = expected.then_some((frame, segments));
+            assert_eq!(sent, expected, "{len} {segment_len}");
+            // The host can have received such segments, and they are no work for it.
+            assert_eq!(check_received(&frame, len, Offloads::ALL), Some(frame));
+        }
+        // Without segments, the value means nothing.
+        let whole = [0; HEADER_LEN];
+        let sent = check_sent(&whole, MAX_FRAME, Offloads::ALL);
+        assert_eq!(sent, Some((whole, 1)));
     }
 
     #[test]

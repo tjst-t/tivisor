@@ -8,10 +8,16 @@ use super::{Counters, MAX_RANGES};
 use crate::virtio::{Batch, Fault, Queue, Turn};
 use crate::virtqueue::{Request, Taken, Written};
 
+/// The most segments of all frames in one turn. With more of them, the other devices would wait
+/// too long. A whole batch of the longest frames with segments of 1448 bytes has fewer.
+const TURN_SEGMENTS: usize = 2 * header::MAX_SEGMENTS;
+
 /// What became of a frame.
 enum Outcome {
     Sent,
     Dropped,
+    /// It would exceed [`TURN_SEGMENTS`].
+    Later,
     /// The tap has no room now.
     Full,
 }
@@ -19,7 +25,7 @@ enum Outcome {
 /// The state of the transmit queue.
 #[derive(Default)]
 pub(super) struct Sender {
-    /// The frame that waits for room in the tap.
+    /// The frame that waits for room in the tap, or for the next turn.
     held: Option<Request>,
 }
 
@@ -45,6 +51,8 @@ impl Sender {
         offloads: Offloads,
         counters: &Counters,
     ) -> Result<Turn, Fault> {
+        // How many segments the host can still create in this turn.
+        let mut segments = TURN_SEGMENTS;
         loop {
             queue.pause_notifications();
             loop {
@@ -62,10 +70,16 @@ impl Sender {
                         Taken::DataLimit | Taken::Stopped => return Ok(Turn::Finished),
                     },
                 };
-                let outcome = tap.map_or(Outcome::Dropped, |tap| send(&request, tap, offloads));
+                let outcome = tap.map_or(Outcome::Dropped, |tap| {
+                    send(&request, tap, offloads, &mut segments)
+                });
                 match outcome {
                     Outcome::Sent => counters.sent.add(),
                     Outcome::Dropped => counters.dropped_sent.add(),
+                    Outcome::Later => {
+                        self.held = Some(request);
+                        return Ok(Turn::Again);
+                    }
                     Outcome::Full => {
                         // The device thread runs the device again when there is room.
                         self.held = Some(request);
@@ -81,8 +95,9 @@ impl Sender {
     }
 }
 
-/// Sends one frame. No error stops the device: the next frame can be a better one.
-fn send(request: &Request, tap: &dyn Tap, offloads: Offloads) -> Outcome {
+/// Sends one frame. `left` is the number of segments that the host can still create. No error
+/// stops the device: the next frame can be a better one.
+fn send(request: &Request, tap: &dyn Tap, offloads: Offloads, left: &mut usize) -> Outcome {
     let mut header = [0; HEADER_LEN];
     let header_len = HEADER_LEN as u64;
     let len = request.readable_len().saturating_sub(header_len);
@@ -92,10 +107,13 @@ fn send(request: &Request, tap: &dyn Tap, offloads: Offloads) -> Outcome {
     }
     // The queue returns no longer requests to the device.
     let checked = usize::try_from(len).ok();
-    let checked = checked.and_then(|len| header::check(&header, len, offloads));
-    let Some(mut header) = checked else {
+    let checked = checked.and_then(|len| header::check_sent(&header, len, offloads));
+    let Some((mut header, segments)) = checked else {
         return Outcome::Dropped;
     };
+    if segments > *left {
+        return Outcome::Later;
+    }
     let Some(frame) = request.kernel_reads(header_len, len, MAX_RANGES - 1) else {
         return Outcome::Dropped;
     };
@@ -108,7 +126,10 @@ fn send(request: &Request, tap: &dyn Tap, offloads: Offloads) -> Outcome {
     ranges.extend_from_slice(frame.ranges());
     // SAFETY: the ranges are a local variable and RAM of the request, which both exist until
     // this returns.
-    match unsafe { tap.send(&ranges) } {
+    let result = unsafe { tap.send(&ranges) };
+    // Also if it fails, because the host can have divided the frame before that.
+    *left -= segments;
+    match result {
         Ok(_) => Outcome::Sent,
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Outcome::Full,
         Err(_) => Outcome::Dropped,

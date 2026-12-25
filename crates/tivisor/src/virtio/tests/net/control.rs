@@ -251,7 +251,10 @@ fn without_the_feature_the_queue_is_ignored() {
     device.notify(CONTROL);
     receive.descriptor(0, FRAMES, 2000, WRITE);
     receive.offer(0);
-    machine.functions[0].run_for_test();
+    wait_until("the start", || {
+        machine.functions[0].run_for_test();
+        tap.network().reads > 0
+    });
     tap.network().incoming.push_back(frame(60, 1));
     machine.functions[0].run_for_test();
     assert_eq!(receive.wait_for_used(), (0, 72));
@@ -408,7 +411,6 @@ fn a_reset_and_the_end_wait_for_a_change() {
 fn the_changes_of_all_interfaces_have_one_limit() {
     let limit = OffloadLimit::new();
     let (nics, taps): (Vec<_>, Vec<_>) = (0..2).map(|_| nic_with(limit.clone())).unzip();
-    let start = Instant::now();
     let (machine, mut devices) = machine_with([&nics[0], &nics[1]]);
     let mut drivers = [0, 1].map(|i| {
         let device = machine.device(SLOT + i);
@@ -416,6 +418,9 @@ fn the_changes_of_all_interfaces_have_one_limit() {
         let tap = &taps[usize::from(i)];
         Driver::of(device, tap, COMMANDS, 256)
     });
+    // The starts have counted too.
+    limit.clear_for_test();
+    let start = Instant::now();
     let changes = |index: u16| {
         set_offloads(if index.is_multiple_of(2) {
             0
@@ -474,6 +479,7 @@ fn random_commands() {
     let (mut succeeded, mut failed) = (0, 0);
     for _ in 0..20 {
         let features = COMMANDS & !if random.one_in(2) { GUEST_TSO6 } else { 0 };
+        limit.clear_for_test();
         let mut driver = Driver::new(&machine, &tap, features);
         for _ in 0..50 {
             limit.clear_for_test();
@@ -510,11 +516,8 @@ fn random_commands() {
 #[test]
 fn the_end_of_the_vm_does_not_wait_for_a_change() {
     let (nic, tap) = nic();
-    let busy = tap.busy.lock().unwrap();
     let before = {
         let (machine, _) = machine(&nic);
-        // The start needs the same lock.
-        drop(busy);
         let mut driver = Driver::new(&machine, &tap, COMMANDS);
         let before = tap.network().offloads.len();
         let busy = tap.busy.lock().unwrap();
