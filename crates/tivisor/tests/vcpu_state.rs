@@ -593,22 +593,104 @@ guest_code!(
     "out 0xf4, al",
 );
 
+/// KVM can describe an exception that waits in two ways: its details are in the events, or
+/// already in the register where the guest finds them. Returns the state as KVM has described it,
+/// and in both ways. A restore expects that KVM then keeps the one that it was given.
+fn descriptions(
+    state: VcpuState,
+    details: u64,
+    set_register: impl Fn(&mut VcpuState, bool),
+) -> [VcpuState; 3] {
+    let describe = |in_events: bool| {
+        let mut state = state.clone();
+        state.events.exception_has_payload = in_events.into();
+        state.events.exception_payload = if in_events { details } else { 0 };
+        set_register(&mut state, !in_events);
+        state
+    };
+    let (in_events, in_register) = (describe(true), describe(false));
+    [state, in_events, in_register]
+}
+
 #[test]
 fn a_pending_exception_is_delivered() {
-    const SINGLE_STEP: u32 = 1 << 14;
-    let (vm, state) = stopped(single_step(), Some((1, debug_handler())));
+    const SINGLE_STEP: u64 = 1 << 14;
+    let (old, state) = stopped(single_step(), Some((1, debug_handler())));
     let exception = state.events.exception;
     assert_eq!((exception.pending, exception.nr), (1, 1), "{exception:?}");
-    // DR6 changes only when the guest receives the exception.
-    assert_eq!(state.events.exception_has_payload, 1);
-    assert_eq!(state.events.exception_payload, SINGLE_STEP.into());
-    assert_eq!(state.debug.dr6 as u32 & SINGLE_STEP, 0);
-
     let next = state.general.rip;
-    let (vm, mut vcpus) = restore(&vm, &[state]);
-    run_to_end(&mut vcpus[0]);
-    assert_eq!(read_u32(&vm, DATA) & SINGLE_STEP, SINGLE_STEP);
-    assert_eq!(u64::from(read_u32(&vm, DATA + 4)), next);
+    let states = descriptions(state, SINGLE_STEP, |state, is_set| {
+        state.debug.dr6 &= !SINGLE_STEP;
+        state.debug.dr6 |= if is_set { SINGLE_STEP } else { 0 };
+    });
+    for (index, state) in states.into_iter().enumerate() {
+        let (vm, mut vcpus) = restore(&old, &[state]);
+        run_to_end(&mut vcpus[0]);
+        // The bits that are always 1, and no other reason.
+        assert_eq!(read_u32(&vm, DATA), 0xffff_4ff0, "{index}: DR6");
+        assert_eq!(u64::from(read_u32(&vm, DATA + 4)), next, "{index}");
+    }
+}
+
+// KVM emulates this MOVSD, because it reads MMIO. Only the write then finds that there is no
+// page.
+machine_code!(
+    copy_to_missing_page,
+    "mov esi, 0xd0000",
+    "mov edi, 0x200010",
+    "movsd",
+    "2: jmp 2b",
+);
+
+// Stores CR2, the error code, and the address to return to.
+machine_code!(
+    page_fault_handler,
+    "mov rax, cr2",
+    "mov [0x2000], rax",
+    "pop qword ptr [0x2008]",
+    "pop qword ptr [0x2010]",
+    "out 0xf4, al",
+);
+
+#[test]
+fn a_pending_page_fault_is_delivered() {
+    const PAGE_FAULT: u8 = 14;
+    const ADDRESS: u64 = 0x20_0010;
+    const OLD_ADDRESS: u64 = 0x7_7000;
+    const DESCRIPTORS: u64 = 0x7000;
+    const GATES: u64 = 0x7100;
+    let old = vm(1);
+    old.write_ram(HANDLER, page_fault_handler()).unwrap();
+    // The second descriptor is for 64-bit code.
+    let code_segment: u64 = 0x00af_9b00_0000_ffff;
+    old.write_ram(DESCRIPTORS + 8, &code_segment.to_le_bytes())
+        .unwrap();
+    let gate = HANDLER | 8 << 16 | 0x8e00 << 32;
+    let place = GATES + u64::from(PAGE_FAULT) * 16;
+    old.write_ram(place, &gate.to_le_bytes()).unwrap();
+    let mut vcpu = old.create_vcpus().unwrap().remove(0);
+    start(&old, &mut vcpu, copy_to_missing_page(), |r| {
+        enter_long_mode(&old, r);
+        r.special.cr2 = OLD_ADDRESS;
+        (r.special.gdt.base, r.special.gdt.limit) = (DESCRIPTORS, 0xf);
+        (r.special.idt.base, r.special.idt.limit) = (GATES, 0xff);
+    });
+    run_to_stop(&mut vcpu);
+    let state = vcpu.state().unwrap();
+    let exception = state.events.exception;
+    let found = (exception.pending, exception.nr);
+    assert_eq!(found, (1, PAGE_FAULT), "{exception:?}");
+    let instruction = state.general.rip;
+    let states = descriptions(state, ADDRESS, |state, is_set| {
+        state.special.cr2 = if is_set { ADDRESS } else { OLD_ADDRESS };
+    });
+    for (index, state) in states.into_iter().enumerate() {
+        let (vm, mut vcpus) = restore(&old, &[state]);
+        run_to_end(&mut vcpus[0]);
+        let found = [0, 8, 16].map(|offset| read_u64(&vm, DATA + offset));
+        // The error code of a write without a page.
+        assert_eq!(found, [ADDRESS, 2, instruction], "{index}");
+    }
 }
 
 // Starts vCPU 1, sends it another INIT, and starts it again.
