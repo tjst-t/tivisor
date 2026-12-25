@@ -23,8 +23,12 @@ use tivisor::vm::RamAllocation;
 mod common;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/linux_events.rs"]
+mod linux_events;
 #[path = "common/remote.rs"]
 mod remote;
+#[path = "common/stuck.rs"]
+mod stuck;
 #[path = "common/pci.rs"]
 #[expect(dead_code, reason = "another test uses the rest")]
 mod test_device;
@@ -271,35 +275,46 @@ fn a_reset_keeps_and_initializes_what_the_specification_says() {
 /// After 10 resets at once, each one costs a second. The operator can always reset.
 #[test]
 fn a_guest_cannot_reset_as_often_as_it_likes() {
+    /// A host that needs less than half a second for a reset reaches the limit after 20.
+    const MOST: usize = 40;
+    const BY_OPERATOR: u32 = 20;
     let mut guest = Remote::new(1);
     let begin = Instant::now();
-    let mut starts = Vec::new();
-    for _ in 0..13 {
+    // When the guest asked for each reset, and when it had started again.
+    let mut resets = Vec::new();
+    // The operator can see the delays. On a slow host, they begin later, or never.
+    while resets.len() < 13 || (guest.handle.delay_statistics().count == 0 && resets.len() < MOST) {
+        let request = begin.elapsed();
         guest.last_out8(KEYBOARD, 0xfe);
-        starts.push(guest.wait_for_start() - begin);
+        resets.push((request, guest.wait_for_start() - begin));
     }
-    println!("{starts:?}");
-    // Only the lower limits do not depend on the load.
-    for (i, seconds) in [(10, 1), (11, 2), (12, 3)] {
-        assert!(starts[i] >= Duration::from_secs(seconds), "{starts:?}");
-    }
-    // The operator can see the delays. On a slow host, they begin later.
-    while guest.handle.delay_statistics().count == 0 {
-        assert!(starts.len() < 100);
-        guest.last_out8(KEYBOARD, 0xfe);
-        starts.push(guest.wait_for_start() - begin);
+    println!("{resets:?}");
+    // This is true at any speed of the host. If each reset takes longer than a second, the
+    // guest never has to wait.
+    for (i, (request, _)) in resets.iter().enumerate() {
+        for ((_, start), count) in resets[i..].iter().zip(1u64..) {
+            let least = Duration::from_secs(count.saturating_sub(10));
+            assert!(*start - *request >= least, "{count} from {i}: {resets:?}");
+        }
     }
     let delays = guest.handle.delay_statistics();
-    assert!(!delays.total.is_zero());
-    // The operator does not wait. With the limit, this would take 100 s.
+    // The operator does not wait.
     let begin = Instant::now();
-    for _ in 0..100 {
+    for _ in 0..BY_OPERATOR {
         guest.handle.reset().unwrap();
         guest.wait_for_start();
     }
-    println!("100 resets by the operator took {:?}", begin.elapsed());
+    let time = begin.elapsed() / BY_OPERATOR;
+    println!("a reset by the operator took {time:?}, delays of the guest: {delays:?}");
+    if delays.count == 0 {
+        // All resets of the guest took as long as the limit wants. Without a delay, only a slow
+        // host can be the reason.
+        assert!(time > Duration::from_millis(100), "a delay is not counted");
+    } else {
+        assert!(!delays.total.is_zero());
+    }
     let count = guest.handle.reset_statistics().count;
-    assert_eq!(count, starts.len() as u64 + 100);
+    assert_eq!(count, resets.len() as u64 + u64::from(BY_OPERATOR));
     assert_eq!(guest.handle.delay_statistics(), delays);
     power_off(guest);
 }
@@ -1503,7 +1518,7 @@ fn linux_reboots(option: &str, reason: ResetReason) {
     let handle = machine.handle();
     let thread = std::thread::spawn(move || machine.run());
     for _ in 0..RESETS {
-        let event = remote::event_of_linux(&events, &output);
+        let event = linux_events::next(&events, &output);
         let text = || String::from_utf8_lossy(&output.0.lock().unwrap()).into_owned();
         assert_eq!(event, Ok(Event::Reset(reason)), "{option}:\n{}", text());
     }

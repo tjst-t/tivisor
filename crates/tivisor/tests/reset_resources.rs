@@ -19,8 +19,12 @@ use tivisor::vm::{RamAllocation, Vm};
 mod common;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/linux_events.rs"]
+mod linux_events;
 #[path = "common/remote.rs"]
 mod remote;
+#[path = "common/stuck.rs"]
+mod stuck;
 #[path = "common/wait.rs"]
 mod wait;
 use boot::{kernel, reboot_initramfs};
@@ -174,7 +178,7 @@ fn linux_restarts_for_a_long_time() {
     let start = Instant::now();
     let mut before = None;
     for n in 1..=resets {
-        let event = remote::event_of_linux(&events, &output);
+        let event = linux_events::next(&events, &output);
         let mut text = output.0.lock().unwrap();
         let last = String::from_utf8_lossy(&text).into_owned();
         assert!(

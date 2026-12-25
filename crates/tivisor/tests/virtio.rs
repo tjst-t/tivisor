@@ -22,8 +22,12 @@ use tivisor::vm::RamAllocation;
 mod common;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/linux_events.rs"]
+mod linux_events;
 #[path = "common/remote.rs"]
 mod remote;
+#[path = "common/stuck.rs"]
+mod stuck;
 #[path = "common/wait.rs"]
 mod wait;
 use boot::{cpio_files, elf, has_no_problems, kernel, program_output, virtio_rng_module};
@@ -352,7 +356,7 @@ fn linux_reads_random_numbers() {
     let text = || String::from_utf8_lossy(&output.0.lock().unwrap()).into_owned();
     // The devices work in the first VM, and also in the one after a reset.
     for boot in 1..=2 {
-        let event = remote::event_of_linux(&events, &output);
+        let event = linux_events::next(&events, &output);
         assert_eq!(event, Ok(Event::Reset(ResetReason::Guest)), "{}", text());
         // One notification of the queue is added and removed. That is all that Linux
         // needs, however often it starts the devices.

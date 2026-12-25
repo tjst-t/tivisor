@@ -26,6 +26,8 @@ use tivisor::vm::{Vm, VmBuilder, VmError};
 
 #[macro_use]
 mod common;
+#[path = "common/stuck.rs"]
+mod stuck;
 #[path = "common/wait.rs"]
 mod wait;
 
@@ -520,8 +522,13 @@ fn hidden_features_cannot_be_enabled() {
 
 guest_code!(halt, "hlt");
 
+/// If the request does not end the run, nothing else would, so this runs on another thread.
 #[test]
 fn halted_guest_can_be_stopped() {
+    stuck::run_or_fail(stop_halted_guest);
+}
+
+fn stop_halted_guest() {
     let vm = vm();
     let mut vcpu = vcpu(&vm, halt(), |_| {});
     let stop = &vcpu.stop_handle();

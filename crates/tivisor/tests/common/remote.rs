@@ -5,6 +5,7 @@
 
 #![allow(dead_code, reason = "no test file uses everything")]
 
+use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -178,45 +179,26 @@ pub fn image() -> Vec<u8> {
     crate::boot::bzimage(guest())
 }
 
+/// What the guest has written to its serial port.
 #[derive(Clone, Default)]
-pub struct Output(pub Arc<Mutex<Vec<u8>>>);
+pub struct Output(pub Arc<Mutex<Vec<u8>>>, Arc<Mutex<BTreeSet<libc::pid_t>>>);
+
+impl Output {
+    /// The threads that have written. These are vCPUs, also of VMs that have ended.
+    pub fn writers(&self) -> BTreeSet<libc::pid_t> {
+        self.1.lock().unwrap().clone()
+    }
+}
 
 impl Write for Output {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        // SAFETY: this call has no preconditions.
+        self.1.lock().unwrap().insert(unsafe { libc::gettid() });
         self.0.lock().unwrap().extend(data);
         Ok(data.len())
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
-    }
-}
-
-/// The next event of a machine in which Linux runs.
-///
-/// On a busy host, a boot can take minutes, but Linux prints something all the time. So the
-/// wait only ends early if there was no output for long, which is a guest that stands still.
-/// Without much load, the longest silence of all tests was 7 s.
-pub fn event_of_linux(
-    events: &mpsc::Receiver<Event>,
-    output: &Output,
-) -> Result<Event, mpsc::RecvTimeoutError> {
-    const SILENCE: Duration = Duration::from_secs(300);
-    const LONGEST: Duration = Duration::from_secs(900);
-    let len = || output.0.lock().unwrap().len();
-    let start = Instant::now();
-    let (mut before, mut last) = (len(), start);
-    loop {
-        let event = events.recv_timeout(Duration::from_millis(100));
-        if event != Err(mpsc::RecvTimeoutError::Timeout) {
-            return event;
-        }
-        let now = len();
-        if now != before {
-            (before, last) = (now, Instant::now());
-        }
-        if last.elapsed() >= SILENCE || start.elapsed() >= LONGEST {
-            return event;
-        }
     }
 }
 

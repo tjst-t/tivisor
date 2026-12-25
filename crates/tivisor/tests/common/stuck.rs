@@ -4,6 +4,8 @@
 //! are doing, before and after a pause. The pause makes KVM look at everything that is
 //! pending, so a guest that only continues afterwards had missed something.
 
+#![allow(dead_code, reason = "no test file uses everything")]
+
 use std::fmt::Write;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -68,12 +70,13 @@ pub struct Patience {
     limit: Duration,
     counted: Duration,
     end: Instant,
-    last: (Instant, Duration, Duration),
+    /// The last time, and how long the threads had run and waited then.
+    pub last: (Instant, Duration, Duration),
 }
 
 impl Patience {
     /// The limit for the time on the clock.
-    const LONGEST: Duration = Duration::from_secs(900);
+    pub const LONGEST: Duration = Duration::from_secs(900);
     /// Reading the usage of 255 threads takes a few milliseconds.
     const INTERVAL: Duration = Duration::from_secs(1);
 
@@ -94,6 +97,12 @@ impl Patience {
         self.counted >= self.limit || Instant::now() >= self.end
     }
 
+    /// Watches other threads from now on. `old` are those until now.
+    pub fn change(&mut self, old: &Threads, new: &Threads) {
+        self.count(old);
+        self.last = new.total();
+    }
+
     /// The time that counts, until now.
     fn count(&mut self, threads: &Threads) -> Duration {
         let now = threads.total();
@@ -109,8 +118,10 @@ impl Patience {
 /// nobody would notice.
 pub struct Silence {
     /// When the last output came, and the time that counted until then.
-    last: (Instant, Duration),
+    pub last: (Instant, Duration),
     longest: Duration,
+    /// A longer one gives a warning.
+    limit: Duration,
 }
 
 impl Silence {
@@ -118,10 +129,20 @@ impl Silence {
     const SUSPICIOUS: Duration = Duration::from_secs(20);
 
     pub fn new() -> Self {
+        Self::with_limit(Self::SUSPICIOUS)
+    }
+
+    pub fn with_limit(limit: Duration) -> Self {
         Self {
             last: (Instant::now(), Duration::ZERO),
             longest: Duration::ZERO,
+            limit,
         }
+    }
+
+    /// Whether the silence at this moment is so long.
+    pub fn is_longer_than(&self, time: Duration, patience: &Patience) -> bool {
+        patience.counted.saturating_sub(self.last.1) >= time
     }
 
     /// Call this after each output, and at the end.
@@ -136,29 +157,13 @@ impl Silence {
 
     /// The warning, if there is a reason for one.
     pub fn warning(&self) -> Option<String> {
-        (self.longest >= Self::SUSPICIOUS).then(|| {
+        (self.longest >= self.limit).then(|| {
             let test = thread::current().name().unwrap_or("?").to_owned();
             format!(
                 "WARNING: {test}: the guest printed nothing for {:?}, not counting the time without a CPU",
                 self.longest
             )
         })
-    }
-}
-
-#[test]
-fn a_long_silence_gives_a_warning_after_the_guest_went_on() {
-    let ago = |seconds| Instant::now() - Duration::from_secs(seconds);
-    let threads = Threads(Vec::new());
-    for (seconds, expected) in [(0, false), (15, false), (25, true)] {
-        let mut patience = Patience::new(&threads, TIMEOUT);
-        let mut silence = Silence::new();
-        patience.last.0 = ago(seconds);
-        silence.last.0 = ago(seconds);
-        silence.ends(&mut patience, &threads);
-        // More output, without a pause.
-        silence.ends(&mut patience, &threads);
-        assert_eq!(silence.warning().is_some(), expected, "{seconds} s");
     }
 }
 
@@ -171,26 +176,12 @@ pub fn print_always(line: &str) {
 
 /// The part of `time` that says something about a guest whose vCPUs together ran and waited
 /// for a CPU for so long.
-fn effective(time: Duration, ran: Duration, waited: Duration) -> Duration {
+pub fn effective(time: Duration, ran: Duration, waited: Duration) -> Duration {
     if waited.is_zero() {
         return time;
     }
     let share = waited.as_secs_f64() / (ran + waited).as_secs_f64();
     time - time.mul_f64(share).min(waited).min(time)
-}
-
-#[test]
-fn only_the_time_without_a_cpu_does_not_count() {
-    let effective = |ran, waited| {
-        let [time, ran, waited] = [1000, ran, waited].map(Duration::from_millis);
-        effective(time, ran, waited).as_millis()
-    };
-    assert_eq!(effective(0, 0), 1000);
-    assert_eq!(effective(200_000, 0), 1000);
-    // Almost idle, so there was hardly anything to wait for.
-    assert_eq!(effective(1, 9), 991);
-    assert_eq!(effective(100, 900), 100);
-    assert_eq!(effective(8_000, 192_000), 40);
 }
 
 /// Runs a guest with one vCPU on another thread, and returns the result of `run`. A guest that
@@ -218,6 +209,11 @@ pub fn run_or_fail<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) 
 }
 
 impl Threads {
+    /// Of this process. They may have ended.
+    pub fn of(ids: impl IntoIterator<Item = libc::pid_t>) -> Self {
+        Self(ids.into_iter().collect())
+    }
+
     /// The vCPUs must be paused or not have been started yet.
     pub fn new(threads: &mut VcpuThreads) -> Self {
         let paused = threads.pause(TIMEOUT).unwrap();

@@ -1099,15 +1099,22 @@ mod tests {
         let read_result = spawn(move || read(&reader, A));
         entered.recv_timeout(TIMEOUT).unwrap();
 
-        // The access to A still uses the old table, so moving any device must wait.
+        // The access to A still uses the old table, so moving any device must wait. New
+        // accesses are not blocked: the device leaves its old place.
         let change = other.set_address(C).unwrap();
         let moved = spawn(move || handle.request(change));
+        let reader = bus.clone();
+        let has_left = spawn(move || {
+            while read(&reader, B) != 0xff {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        has_left.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(
             moved.recv_timeout(WATCH),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
-        // New accesses are not blocked. The device has left its old place, and does not
-        // appear at the new one before the old place is unused.
+        // It does not appear at the new one before the old place is unused.
         let reader = bus.clone();
         let values = spawn(move || (read(&reader, B), read(&reader, C)));
         assert_eq!(values.recv_timeout(TIMEOUT), Ok((0xff, 0xff)));
@@ -1708,6 +1715,13 @@ mod tests {
 
     #[test]
     fn events_tell_about_hidden_and_refused_bars() {
+        // One BAR has to be hidden for less than the delay, which a busy host can prevent.
+        let mut attempts = (0..20).map(|_| hide_and_refuse_bars());
+        assert!(attempts.any(|done| done), "the host was always too slow");
+    }
+
+    /// Returns whether the host was fast enough.
+    fn hide_and_refuse_bars() -> bool {
         let functions = [1, 2].map(|n| Function::new(Constant(n)));
         let [one, two] = &functions;
         let (bus, handle, mut control) = control(functions.each_ref().map(|f| Arc::clone(f) as _));
@@ -1718,10 +1732,16 @@ mod tests {
 
         // Hidden for a moment only.
         enable(one, A, &handle);
+        let start = Instant::now();
         enable(two, A, &handle);
         let change = two.set_address(B).unwrap();
         handle.request(change);
-        // The event comes once, although other changes happen in between.
+        if start.elapsed() >= HIDDEN_BAR_DELAY {
+            handle.request(ConfigChange::PowerOff);
+            return false;
+        }
+        // The event comes once, although other changes happen in between. They do not postpone
+        // it, which `a_guest_cannot_cause_many_events` checks.
         let hidden_at = Instant::now();
         let change = two.set_address(A).unwrap();
         handle.request(change);
@@ -1731,10 +1751,7 @@ mod tests {
         let (event, time) = events.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(event, Event::BarHidden(id(2)));
         let after = time - hidden_at;
-        assert!(
-            after >= HIDDEN_BAR_DELAY && after < HIDDEN_BAR_DELAY * 2,
-            "{after:?}"
-        );
+        assert!(after >= HIDDEN_BAR_DELAY, "{after:?}");
         assert!(events.recv_timeout(HIDDEN_BAR_DELAY + WATCH).is_err());
 
         *one.operations.lock().unwrap() = Err(0);
@@ -1745,6 +1762,7 @@ mod tests {
         let (event, _) = events.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(event, Event::BarNotRemoved { bar, .. } if bar == id(1)));
         assert_eq!(read(&bus, C), 0xff);
+        true
     }
 
     #[test]

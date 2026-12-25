@@ -6,6 +6,8 @@
 use std::cell::Cell;
 use std::ffi::{CStr, c_void};
 use std::mem::transmute;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -164,20 +166,59 @@ fn small_vm(vcpus: u32, code: &[u8]) -> (Vm, Vec<Vcpu>) {
     (vm, vcpus)
 }
 
-/// Repeats an attempt that needs vCPUs in `KVM_RUN`, although nothing tells when those that
-/// wait for SIPI are there. The attempt gets the time to wait for them, and returns whether a
-/// signal has failed. If none has, the vCPUs may not have been there yet.
+/// Waits until these vCPUs sleep in `KVM_RUN`, because their guests are halted or wait for
+/// SIPI. Then only a signal can end the call. `vms` is the number of VMs in this process. All
+/// of them count, so each test here needs [`Failures`].
 #[track_caller]
-fn until_a_signal_fails(mut attempt: impl FnMut(Duration) -> bool) {
-    let mut settle = SETTLE;
-    while !attempt(settle) {
-        settle *= 2;
-        assert!(settle < TIMEOUT, "no signal was sent");
+fn wait_until_asleep(vms: usize, ids: Range<u32>) {
+    let start = Instant::now();
+    loop {
+        let vcpus = vcpu_threads();
+        let mut wanted = ids.clone();
+        let is_asleep = |id| {
+            let threads = vcpus.iter().filter(|(other, _)| *other == id);
+            // Those of an old VM can still be there.
+            let threads: Vec<_> = threads.map(|(_, thread)| thread).collect();
+            threads.len() == vms && threads.into_iter().all(|thread| sleeps_in_run(thread))
+        };
+        if wanted.all(is_asleep) {
+            return;
+        }
+        assert!(
+            start.elapsed() < TIMEOUT,
+            "the vCPUs {ids:?} do not sleep in KVM_RUN: {vcpus:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
-/// Usually enough time for the vCPUs to get into `KVM_RUN`.
-const SETTLE: Duration = Duration::from_millis(200);
+/// The IDs of the vCPUs in this process, and the directories of their threads.
+fn vcpu_threads() -> Vec<(u32, PathBuf)> {
+    let threads = std::fs::read_dir("/proc/self/task").unwrap();
+    let threads = threads.filter_map(|thread| {
+        let directory = thread.ok()?.path();
+        // Fails if the thread has ended.
+        let name = std::fs::read_to_string(directory.join("comm")).ok()?;
+        Some((name.trim().strip_prefix("vcpu-")?.parse().ok()?, directory))
+    });
+    threads.collect()
+}
+
+fn sleeps_in_run(thread: &Path) -> bool {
+    /// `_IO(KVMIO, 0x80)`.
+    const KVM_RUN: &str = "0xae80";
+    let read = |file| std::fs::read_to_string(thread.join(file)).unwrap_or_default();
+    // The name before the last parenthesis can contain anything. A sleep that a signal does not
+    // end has another letter.
+    let sleeps = || read("stat").rsplit(')').next().unwrap().starts_with(" S ");
+    // The number of the call and its arguments, or `running`.
+    let is_in_run = || {
+        let call = read("syscall");
+        let mut parts = call.split_whitespace();
+        parts.next() == Some(&libc::SYS_ioctl.to_string()) && parts.nth(1) == Some(KVM_RUN)
+    };
+    sleeps() && is_in_run() && sleeps()
+}
 
 #[test]
 fn a_pause_and_the_end_repeat_a_signal_that_failed() {
@@ -213,21 +254,19 @@ fn the_control_thread_returns_although_signals_failed() {
         0x0f, 0x01, 0x1e, 0x00, 0x20, 0xcc, // lidt [0x2000]; int3
     ];
     let failures = Failures::begin();
-    until_a_signal_fails(|settle| {
-        failures.take();
-        let (vm, vcpus) = small_vm(3, WAIT_AND_FAIL);
-        let (bus, editor) = DeviceBus::new(vm.address_map().clone());
-        let (handle, control) = Control::new(editor);
-        let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), handle).unwrap();
-        let (sender, end) = mpsc::channel();
-        std::thread::spawn(move || sender.send(control.run()));
-        threads.resume(TIMEOUT).unwrap();
-        std::thread::sleep(settle);
-        vm.write_ram(FLAG, &[1]).unwrap();
-        assert_eq!(end.recv_timeout(TIMEOUT), Ok(ControlEnd::Unused));
-        assert_eq!(threads.end(TIMEOUT).unwrap().failures.len(), 1);
-        failures.take() > 0
-    });
+    let (vm, vcpus) = small_vm(3, WAIT_AND_FAIL);
+    let (bus, editor) = DeviceBus::new(vm.address_map().clone());
+    let (handle, control) = Control::new(editor);
+    let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), handle).unwrap();
+    let (sender, end) = mpsc::channel();
+    std::thread::spawn(move || sender.send(control.run()));
+    threads.resume(TIMEOUT).unwrap();
+    wait_until_asleep(1, 1..3);
+    failures.take();
+    vm.write_ram(FLAG, &[1]).unwrap();
+    assert_eq!(end.recv_timeout(TIMEOUT), Ok(ControlEnd::Unused));
+    assert_eq!(threads.end(TIMEOUT).unwrap().failures.len(), 1);
+    assert!(failures.take() > 0);
 }
 
 /// Dropping the threads does not wait, but they end.
@@ -260,44 +299,45 @@ fn a_machine_resets_and_ends_although_signals_failed() {
     ];
     let mut reported = 0;
     for (act, reason) in actions {
-        until_a_signal_fails(|settle| {
-            std::thread::sleep(settle);
-            failures.take();
-            act(&guest);
-            let mut event = guest.event().0;
-            if let Event::SignalNotSent { error } = event {
-                assert!(error.contains("os error 11"), "{error}");
-                reported += 1;
-                event = guest.event().0;
-            }
-            assert_eq!(event, Event::Reset(reason));
-            let failed = failures.take() > 0;
-            guest.wait_for_start();
-            failed
-        });
+        wait_until_asleep(1, 1..3);
+        failures.take();
+        act(&guest);
+        let mut event = guest.event().0;
+        if let Event::SignalNotSent { error } = event {
+            assert!(error.contains("os error 11"), "{error}");
+            reported += 1;
+            event = guest.event().0;
+        }
+        assert_eq!(event, Event::Reset(reason));
+        assert!(failures.take() > 0, "{reason:?}");
+        guest.wait_for_start();
     }
     // Only the first of these failures.
     assert_eq!(reported, 1);
-    let mut running = Some(guest);
-    until_a_signal_fails(|settle| {
-        let guest = running.take().unwrap();
-        std::thread::sleep(settle);
-        failures.take();
-        guest.last_out8(0x605, 0x20);
-        let (machine, result, parts) = guest.join();
-        assert_eq!(result.unwrap(), End::PoweredOff);
-        let failed = failures.take() > 0;
-        running
-            .insert(Remote::start((machine, parts)))
-            .wait_for_start();
-        failed
-    });
+    wait_until_asleep(1, 1..3);
+    failures.take();
+    guest.last_out8(0x605, 0x20);
+    let (machine, result, parts) = guest.join();
+    assert_eq!(result.unwrap(), End::PoweredOff);
+    assert!(failures.take() > 0);
 
     // The first vCPU has started, so it needs a signal whatever the others do.
-    let guest = running.unwrap();
+    let mut guest = Remote::start((machine, parts));
+    guest.wait_for_start();
     guest.handle.end();
     assert_eq!(guest.join().1.unwrap(), End::Requested);
     assert!(failures.take() > 0);
+}
+
+/// For a guest that does not tell when it runs.
+#[track_caller]
+fn wait_for_event_of_start(guest: &Remote) {
+    loop {
+        let (event, _) = guest.events.recv_timeout(TIMEOUT).expect("an event");
+        if matches!(event, Event::Started(_)) {
+            return;
+        }
+    }
 }
 
 /// No signal arrives until the machine has given up. Nothing but another one can end the vCPU
@@ -307,48 +347,29 @@ fn a_vcpu_that_did_not_end_is_asked_again() {
     let _failures = Failures::begin();
     let create = || {
         Remote::create_with(1, remote::nothing(), |config| {
-            config.kernel = boot::bzimage(&[0xeb, 0xfe]); // jmp to itself
+            config.kernel = boot::bzimage(&[0xfa, 0xf4, 0xeb, 0xfd]); // cli; hlt; jmp to hlt
         })
     };
     REFUSE_ALL.store(true, Ordering::SeqCst);
-    let run_and_end = |created, settle| {
-        let guest = Remote::start(created);
-        while !matches!(
-            guest.events.recv_timeout(TIMEOUT),
-            Ok((Event::Started(_), _))
-        ) {}
-        // A request during `KVM_RUN` needs the signal.
-        std::thread::sleep(settle);
+    let guests = [1, 2].map(|vms| {
+        let guest = Remote::start(create());
+        wait_for_event_of_start(&guest);
+        wait_until_asleep(vms, 0..1);
         assert!(guest.handle.end());
         guest
-    };
-    let guests = [0, 1].map(|_| run_and_end(create(), SETTLE));
-    let [first, second] = guests.map(|mut guest| {
-        let mut settle = SETTLE;
-        loop {
-            let (machine, result, parts) = guest.join();
-            match result {
-                Err(error) => {
-                    assert!(matches!(error, MachineError::NotEnded(_)), "{error}");
-                    return (machine, parts);
-                }
-                // On a busy host, the vCPU can see the request before `KVM_RUN`.
-                Ok(end) => assert_eq!(end, End::Requested),
-            }
-            settle *= 2;
-            assert!(settle < TIMEOUT, "the vCPU always ends");
-            guest = run_and_end((machine, parts), settle);
-        }
+    });
+    let [first, second] = guests.map(|guest| {
+        let (machine, result, parts) = guest.join();
+        let error = result.unwrap_err();
+        assert!(matches!(error, MachineError::NotEnded(_)), "{error}");
+        (machine, parts)
     });
     REFUSE_ALL.store(false, Ordering::SeqCst);
     let (mut machine, _) = first;
     machine.wait_until_unused(TIMEOUT / 2).unwrap();
     // The next attempt to run does the same.
     let guest = Remote::start(second);
-    while !matches!(
-        guest.events.recv_timeout(TIMEOUT),
-        Ok((Event::Started(_), _))
-    ) {}
+    wait_for_event_of_start(&guest);
     guest.handle.end();
     assert_eq!(guest.join().1.unwrap(), End::Requested);
 }
