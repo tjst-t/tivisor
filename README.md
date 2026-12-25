@@ -10,7 +10,7 @@ The name combines Ti (titanium — strong and light) with *hypervisor*. It is un
 
 - **x86-64 VMs for IaaS**, with the legacy device support real guest OSes need: ACPI-based Linux and Windows Server, and Windows 11 with Secure Boot and TPM 2.0.
 - **Secure and small.** No SMM emulation; UEFI variables are managed outside the guest; a minimal, auditable device model.
-- **Modern.** Written in Rust, directly on KVM (`kvm-ioctls`, `kvm-bindings`). Host Linux 6.12 or newer.
+- **Modern.** Written in Rust, directly on KVM (`kvm-ioctls`, `kvm-bindings`). Host Linux 6.12 or newer. So far, only Linux 7.0 on an Intel CPU was tested on a physical host. Linux 6.12 and 6.18 were tested in nested VMs, see [the results](docs/spec/01-vm-execution/05-host-kernels.md) (Japanese). AMD CPUs were not tested.
 
 ## Design
 
@@ -117,6 +117,15 @@ scripts/tap-tests.sh           # needs ip, tc, unshare and setpriv
 ```
 
 The script creates the interfaces in a new network namespace, which ends with it, so the network of the host does not change. If the host does not allow user namespaces, the script says so and uses `sudo` for that step. The tests themselves run without privileges. `cargo test` never uses `sudo`. It covers most of the same code with sockets instead of a tap.
+
+To run the tests with the KVM of another version of Linux, in a VM on this host:
+
+```sh
+scripts/test-on-kernel.sh 6.12         # what `cargo test` runs, without the documentation tests
+scripts/test-on-kernel.sh 6.18 clock   # long tests, named as for long-tests.sh
+```
+
+This needs nested virtualization, QEMU, and 32 GiB of memory by default. The script lists what else it needs, and does not change the host. The KVM of the host is still involved, so this does not replace a test on a physical host.
 
 Tests that only measure run if `TIVISOR_MEASURE` is set. See [`measure.rs`](crates/tivisor/tests/common/measure.rs).
 
