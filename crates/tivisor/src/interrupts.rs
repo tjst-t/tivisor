@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use kvm_bindings::{
@@ -26,6 +26,7 @@ use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::clock::ClockMoment;
 use crate::ioapic::{self, Ioapic, MsiSink};
 use crate::pm_timer::PmTimer;
+use crate::seccomp::{self, Allowed};
 use crate::vcpu_state::{LapicState, RestoredVcpus, StateAtClocks};
 use crate::vm::{VmError, VmKeepAlive};
 
@@ -224,9 +225,9 @@ impl Interrupts {
             changed: Condvar::new(),
         });
         let for_timer = Arc::clone(&shared);
-        let timer = thread::Builder::new()
-            .name("interrupt-timer".to_owned())
-            .spawn(move || for_timer.run_timer())?;
+        let mut allowed = Allowed::common();
+        allowed.add_interrupts();
+        let timer = seccomp::spawn("interrupt-timer", allowed, move || for_timer.run_timer())?;
         Ok(Self(Arc::new(Owner {
             shared,
             timer: Some(timer),
@@ -488,6 +489,7 @@ impl Device for IoapicRegisters {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
     use std::time::Duration;
 
     use super::*;

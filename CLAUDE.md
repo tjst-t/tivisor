@@ -38,6 +38,7 @@ TiVisor は、x86 の IaaS 向けの、セキュアで軽量な VMM です。KVM
 - 実装は Rust。KVM 呼び出しの汎用ライブラリは `kvm-bindings` と `kvm-ioctls` だけを使う。
 - ホストは Linux 6.12 以上。対象ゲストは `docs/spec/00-scope.md` のとおり。
 - ライセンスは Apache-2.0。
+- 製品のスレッドは `seccomp::spawn` か `seccomp::start` で作り、使うシステムコールの一覧を渡す（D-41）。標準ライブラリの関数で作ると clippy がエラーにする。例外は、理由を書いた `expect` で示す。
 
 ## 事故から足した決まり
 

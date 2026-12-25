@@ -4,6 +4,8 @@ use std::mem::MaybeUninit;
 use std::ptr;
 use std::time::Duration;
 
+use tivisor::seccomp::Allowed;
+
 /// SIGINT and SIGTERM, without those that the parent process told this one to ignore. A
 /// shell does that with SIGINT for commands in the background.
 #[derive(Clone, Copy)]
@@ -33,6 +35,11 @@ impl EndSignals {
             set.assume_init()
         };
         Self(set)
+    }
+
+    /// Allows a thread to call [`Self::wait`] and [`Self::wait_for`].
+    pub fn allow_wait(allowed: &mut Allowed) {
+        allowed.add(libc::SYS_rt_sigtimedwait, []);
     }
 
     /// Lets the signals end the process again, because nothing calls [`Self::wait`].

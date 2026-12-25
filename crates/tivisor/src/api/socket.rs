@@ -1,11 +1,16 @@
 //! The file of the socket.
 
+use std::ffi::CString;
 use std::fs::{File, OpenOptions};
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::{fs, io};
+
+use crate::seccomp::Allowed;
 
 /// The longest path of a socket in bytes. The address has room for one more, the NUL byte.
 pub const MAX_PATH: usize = 107;
@@ -48,6 +53,24 @@ pub fn create_socket(path: &Path) -> io::Result<(UnixListener, SocketFile)> {
     Ok((listener, SocketFile(Arc::new(Mutex::new(Some(created))))))
 }
 
+/// The identity of what is at the path. Does not follow a symbolic link.
+///
+/// The functions of the standard library and of the C library use other system calls in some
+/// versions, and a thread with a list cannot make these.
+fn id_at(path: &Path) -> io::Result<Id> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut status = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the path ends with a zero byte, and the kernel writes a `stat` to the other
+    // argument, which has the same layout in the C library on x86-64.
+    let result = unsafe { libc::syscall(libc::SYS_lstat, path.as_ptr(), status.as_mut_ptr()) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call has succeeded.
+    let status = unsafe { status.assume_init() };
+    Ok((status.st_dev, status.st_ino))
+}
+
 #[derive(Debug)]
 struct Created {
     path: PathBuf,
@@ -61,6 +84,13 @@ struct Created {
 pub struct SocketFile(Arc<Mutex<Option<Created>>>);
 
 impl SocketFile {
+    /// Allows a thread to call [`Self::remove`]. This does not limit which files it removes.
+    #[doc(hidden)]
+    pub fn allow_remove(allowed: &mut Allowed) {
+        allowed.add(libc::SYS_lstat, []);
+        allowed.add(libc::SYS_unlink, []);
+    }
+
     /// Removes the file, unless there is another one at the path. Only the first call does
     /// anything, because after it, another process can use the path.
     ///
@@ -69,7 +99,7 @@ impl SocketFile {
         // The lock is held until the end, so that nobody ends the process before that.
         let mut file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(created) = file.take()
-            && fs::symlink_metadata(&created.path).is_ok_and(|now| id(&now) == created.id)
+            && id_at(&created.path).is_ok_and(|now| now == created.id)
         {
             // Whoever starts the VM again has to look for a file in any case, because a process
             // that is killed leaves it.

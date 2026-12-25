@@ -10,10 +10,9 @@ const PROCESS: &str = "run::defects::no_files::process_without_files";
 /// The file with the path of a socket for the management API, if there shall be one.
 const API: &str = "api";
 
-/// Lets the kernel end the process when this thread, or one that it creates, opens a file. With
-/// `all`, also when the other threads do that. This is not possible if they have a list of
-/// system calls already, but then they cannot open files anyway.
-pub(super) fn forbid(all: bool) {
+/// Lets the kernel end the process when this thread, or one that it creates, opens a file. The
+/// others have a list of system calls already, and only get an error.
+pub(super) fn forbid() {
     const CALLS: [libc::c_long; 6] = [
         libc::SYS_open,
         libc::SYS_creat,
@@ -42,11 +41,6 @@ pub(super) fn forbid(all: bool) {
         len: program.len() as u16,
         filter: program.as_mut_ptr(),
     };
-    let flags = if all {
-        libc::SECCOMP_FILTER_FLAG_TSYNC
-    } else {
-        0
-    };
     // SAFETY: the kernel only reads the program, which has the given length.
     let result = unsafe {
         assert_eq!(
@@ -56,7 +50,7 @@ pub(super) fn forbid(all: bool) {
         libc::syscall(
             libc::SYS_seccomp,
             libc::SECCOMP_SET_MODE_FILTER,
-            flags,
+            0,
             &program,
         )
     };
@@ -96,30 +90,26 @@ fn process_without_files() {
 #[test]
 fn a_process_that_opens_a_file_is_ended() {
     let name = "run::defects::no_files::process_that_opens_a_file";
-    for all in ["", "all"] {
-        let mut process = Process::start(name, OsStr::new(all), Stdio::null(), Stdio::null());
+    for new in ["", "new"] {
+        let mut process = Process::start(name, OsStr::new(new), Stdio::null(), Stdio::null());
         let signal = std::os::unix::process::ExitStatusExt::signal(&process.wait());
-        assert_eq!(signal, Some(libc::SIGSYS), "{all}");
+        assert_eq!(signal, Some(libc::SIGSYS), "{new}");
     }
 }
 
 #[test]
 #[ignore = "another test runs this"]
 fn process_that_opens_a_file() {
-    let Some(all) = std::env::var_os(VARIABLE) else {
+    let Some(new) = std::env::var_os(VARIABLE) else {
         return;
     };
-    let (start, is_started) = mpsc::channel();
-    let older = thread::spawn(move || {
-        is_started.recv().unwrap();
-        fs::File::open("/dev/null")
-    });
-    forbid(!all.is_empty());
-    if all.is_empty() {
-        let _ = fs::File::open("/dev/null");
-    }
-    start.send(()).unwrap();
-    let _ = older.join();
+    forbid();
+    let open = || fs::File::open("/dev/null").map(drop);
+    let _ = if new.is_empty() {
+        open()
+    } else {
+        thread::spawn(open).join().unwrap()
+    };
 }
 
 /// Linux uses all vCPUs and the disk, and restarts.

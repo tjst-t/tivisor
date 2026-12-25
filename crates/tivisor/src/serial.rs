@@ -100,6 +100,9 @@ struct Registers<W> {
 /// `W` is called on the thread of the vCPU and must not block for long. The guest
 /// decides how much is written, so `W` must limit what it keeps (S-G3). Bytes that
 /// it fails to write are lost, as on a cable that is not connected.
+///
+/// The thread of a vCPU of [`VcpuThreads`](crate::vcpu_threads::VcpuThreads) can only make a few
+/// system calls. `W` can use locks and channels, but for example not write to a file.
 pub struct Serial<W>(Mutex<Registers<W>>);
 
 impl<W: Write + Send> Serial<W> {

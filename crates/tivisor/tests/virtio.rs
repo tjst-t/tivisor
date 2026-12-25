@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -583,7 +583,8 @@ const WORKS: &[u8] = b"TiVisor: virtio-rng works.";
 struct MovesDevices {
     output: Output,
     line: Vec<u8>,
-    devices: Arc<Mutex<Vec<Weak<Moving>>>>,
+    /// See [`replacer`].
+    replace: Sender<(bool, Sender<()>)>,
     moves: usize,
     /// How many devices have failed, as the events tell.
     failures: Arc<AtomicU32>,
@@ -592,10 +593,25 @@ struct MovesDevices {
 
 impl MovesDevices {
     fn replace(&self, fails: bool) {
-        for device in &*self.devices.lock().unwrap() {
-            device.upgrade().unwrap().replace(fails);
-        }
+        let (done, is_done) = channel();
+        self.replace.send((fails, done)).unwrap();
+        is_done.recv().unwrap();
     }
+}
+
+/// Returns what replaces all devices. This connects them to a VM, which the threads of the vCPUs
+/// may not do (D-35), so another thread does it.
+fn replacer(devices: Arc<Mutex<Vec<Weak<Moving>>>>) -> Sender<(bool, Sender<()>)> {
+    let (sender, receiver) = channel::<(bool, Sender<()>)>();
+    std::thread::spawn(move || {
+        for (fails, done) in receiver {
+            for device in &*devices.lock().unwrap() {
+                device.upgrade().unwrap().replace(fails);
+            }
+            done.send(()).unwrap();
+        }
+    });
+    sender
 }
 
 impl Write for MovesDevices {
@@ -651,7 +667,7 @@ fn linux_reads_random_numbers_after_moves() {
     config.serial = Box::new(MovesDevices {
         output: output.clone(),
         line: Vec::new(),
-        devices: Arc::clone(&devices),
+        replace: replacer(Arc::clone(&devices)),
         moves: 0,
         failures: Arc::clone(&failures),
         is_first_vm: true,

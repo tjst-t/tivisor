@@ -455,6 +455,36 @@ fn a_new_file_at_the_path_is_kept() {
     assert_eq!(fs::read(&socket).unwrap(), b"data");
 }
 
+/// The process ends in the same way if it cannot look at the socket or cannot remove it.
+#[test]
+fn a_socket_that_cannot_be_removed_does_not_change_the_end() {
+    // Without a permission to search the directory, to change it, and without the directory.
+    for mode in [Some(0o600), Some(0o500), None] {
+        let files = Directory::new();
+        let directory = files.0.join("private");
+        fs::create_dir(&directory).unwrap();
+        let socket = directory.join("api");
+        let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
+        vmm.first_connection();
+        vmm.wait_for_guest();
+        match mode {
+            Some(mode) => fs::set_permissions(&directory, PermissionsExt::from_mode(mode)).unwrap(),
+            None => fs::rename(&directory, files.0.join("moved")).unwrap(),
+        }
+        vmm.signal(libc::SIGTERM);
+        let code = vmm.wait().code();
+        if mode.is_some() {
+            fs::set_permissions(&directory, PermissionsExt::from_mode(0o700)).unwrap();
+            // The permissions do not stop root.
+            // SAFETY: the call has no preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(socket.exists(), "{mode:?}");
+            }
+        }
+        assert_eq!(code, Some(143), "{mode:?}: {}", vmm.errors());
+    }
+}
+
 #[test]
 fn without_the_argument_there_is_no_api() {
     let files = Directory::new();

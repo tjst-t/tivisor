@@ -18,6 +18,8 @@
 //! that all hosts see the same record, that [`ReplaceError::Unknown`] is returned whenever a
 //! change could still happen, and that `accepts_lock` refuses the lock of another VM. Whoever implements a store has to test these separately.
 
+#![expect(clippy::disallowed_methods, reason = "these threads belong to a test")]
+
 use std::sync::Barrier;
 use std::thread;
 

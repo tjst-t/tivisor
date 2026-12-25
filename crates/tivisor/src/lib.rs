@@ -5,6 +5,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs, clippy::undocumented_unsafe_blocks)]
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 compile_error!("TiVisor supports only x86-64 Linux hosts");
@@ -69,7 +70,9 @@ pub mod power;
 pub mod range_map;
 pub mod rtc;
 pub mod saved;
-mod seccomp;
+// Public only for the command `tivisor`, whose own threads need lists too.
+#[doc(hidden)]
+pub mod seccomp;
 pub mod serial;
 pub mod stop;
 mod table_loader;

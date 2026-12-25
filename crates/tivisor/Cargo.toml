@@ -11,3 +11,7 @@ publish.workspace = true
 kvm-bindings = "0.14.2"
 kvm-ioctls = "0.25.1"
 libc = "0.2.192"
+
+[lints.clippy]
+# Only for the tests. `lib.rs` and `main.rs` change it for the product.
+disallowed_methods = "allow"

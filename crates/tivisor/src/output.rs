@@ -6,6 +6,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tivisor::seccomp::{self, Allowed, Argument};
+
 /// Bytes that can wait until the receiver takes them. The guest decides how much it sends,
 /// so there must be a limit (S-G3).
 const LIMIT: usize = 256 << 10;
@@ -120,35 +122,40 @@ impl Output {
             warnings,
         });
         let output = Self(Arc::clone(&shared));
-        thread::Builder::new()
-            .name("output".into())
-            .spawn(move || {
-                let mut escaper = Escaper::default();
-                loop {
-                    let mut state = shared.lock();
-                    while state.waiting.is_empty() {
-                        let result = shared.changed.wait(state);
-                        state = result.unwrap_or_else(PoisonError::into_inner);
-                    }
-                    let taken = std::mem::take(&mut state.waiting);
-                    state.writing = taken.len();
-                    drop(state);
-                    for piece in pieces(&taken, size, is_message) {
-                        let mut write = |data: &_| line.write(&mut receiver, data, is_message);
-                        let result = match format {
-                            Format::Raw => write(piece),
-                            Format::Escaped => {
-                                let before = escaper.clone();
-                                let text = escaper.escape(piece);
-                                write(&text).map_err(|(lost, e)| {
-                                    (before.count_lost(piece, text.len() - lost), e)
-                                })
-                            }
-                        };
-                        shared.written(piece.len(), result);
-                    }
+        let mut allowed = Allowed::common();
+        allowed.add_for_file(libc::SYS_write, receiver.as_fd().as_raw_fd());
+        // One descriptor, without a time limit.
+        allowed.add(
+            libc::SYS_poll,
+            [Argument::Is(1, 1), Argument::Is(2, -1_i32 as u32)],
+        );
+        seccomp::spawn("output", allowed, move || {
+            let mut escaper = Escaper::default();
+            loop {
+                let mut state = shared.lock();
+                while state.waiting.is_empty() {
+                    let result = shared.changed.wait(state);
+                    state = result.unwrap_or_else(PoisonError::into_inner);
                 }
-            })?;
+                let taken = std::mem::take(&mut state.waiting);
+                state.writing = taken.len();
+                drop(state);
+                for piece in pieces(&taken, size, is_message) {
+                    let mut write = |data: &_| line.write(&mut receiver, data, is_message);
+                    let result = match format {
+                        Format::Raw => write(piece),
+                        Format::Escaped => {
+                            let before = escaper.clone();
+                            let text = escaper.escape(piece);
+                            write(&text).map_err(|(lost, e)| {
+                                (before.count_lost(piece, text.len() - lost), e)
+                            })
+                        }
+                    };
+                    shared.written(piece.len(), result);
+                }
+            }
+        })?;
         Ok(output)
     }
 

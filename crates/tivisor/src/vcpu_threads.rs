@@ -10,12 +10,18 @@ use std::fmt;
 use std::io;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use kvm_bindings::{
+    KVMIO, kvm_debugregs, kvm_device_attr, kvm_lapic_state, kvm_mp_state, kvm_msrs,
+    kvm_nested_state, kvm_regs, kvm_sregs, kvm_sregs2, kvm_vcpu_events, kvm_xcrs, kvm_xsave,
+};
 
 use crate::bus::Bus;
 use crate::control::{ControlHandle, Event};
 use crate::on_panic;
+use crate::seccomp::{self, Allowed};
 use crate::stop::{REPEAT, StopHandle};
 use crate::vcpu::{AbnormalExit, ExitReason, Stop, Vcpu, keep_causes};
 use crate::vm::VmError;
@@ -235,6 +241,46 @@ impl Drop for ReportEnd {
     }
 }
 
+/// The system calls of the thread of a vCPU. It also runs the devices when the guest accesses
+/// them, and reads the state of the vCPU.
+fn allowed() -> Allowed {
+    /// From `linux/kvm.h`.
+    const fn read<T>(number: u32) -> libc::Ioctl {
+        libc::_IOR::<T>(KVMIO, number)
+    }
+    /// `KVM_GET_NESTED_STATE` and `KVM_GET_MSRS`.
+    const fn read_as_asked<T>(number: u32) -> libc::Ioctl {
+        libc::_IOWR::<T>(KVMIO, number)
+    }
+    let mut allowed = Allowed::common();
+    for operation in [
+        // Every pause.
+        libc::_IO(KVMIO, 0xad), // KVM_KVMCLOCK_CTRL
+        // The report about a vCPU that cannot continue.
+        read::<kvm_regs>(0x81),  // KVM_GET_REGS
+        read::<kvm_sregs>(0x83), // KVM_GET_SREGS
+        // The other parts of the state of a vCPU. A restore writes them on another thread.
+        libc::_IO(KVMIO, 0x03), // KVM_CHECK_EXTENSION
+        read_as_asked::<kvm_msrs>(0x88),
+        read::<kvm_lapic_state>(0x8e), // KVM_GET_LAPIC
+        read::<kvm_mp_state>(0x98),    // KVM_GET_MP_STATE
+        read::<kvm_vcpu_events>(0x9f), // KVM_GET_VCPU_EVENTS
+        read::<kvm_debugregs>(0xa1),   // KVM_GET_DEBUGREGS
+        read::<kvm_xcrs>(0xa6),        // KVM_GET_XCRS
+        read_as_asked::<kvm_nested_state>(0xbe),
+        read::<kvm_sregs2>(0xcc),                   // KVM_GET_SREGS2
+        read::<kvm_xsave>(0xcf),                    // KVM_GET_XSAVE2
+        libc::_IOW::<kvm_device_attr>(KVMIO, 0xe2), // KVM_GET_DEVICE_ATTR
+    ] {
+        allowed.add_operation(operation);
+    }
+    allowed.add_interrupts();
+    // One that ends stops the others.
+    allowed.add_stops();
+    allowed.add_frequent_operation(libc::_IO(KVMIO, 0x80)); // KVM_RUN
+    allowed
+}
+
 type ThreadResult = (Vcpu, Result<(), Box<AbnormalExit>>);
 
 fn run_vcpu(
@@ -366,6 +412,10 @@ impl VcpuThreads {
     ///
     /// `vcpus` are all vCPUs of the VM, in the order of their IDs, as
     /// [`Vm::create_vcpus`](crate::vm::Vm::create_vcpus) returns them.
+    ///
+    /// The threads can only make the system calls that they need (seccomp). This includes the
+    /// devices on `bus`: a guest access may use locks, channels and interrupts there. Any other
+    /// system call, such as a write to a file, ends the process with the signal SIGSYS.
     pub fn new(
         vcpus: Vec<Vcpu>,
         bus: Arc<dyn Bus + Send + Sync>,
@@ -389,31 +439,31 @@ impl VcpuThreads {
             shared,
             threads: Vec::with_capacity(vcpus.len()),
         };
+        let allowed = allowed();
         for (index, vcpu) in vcpus.into_iter().enumerate() {
             let shared = Arc::clone(&threads.shared);
             let (bus, control) = (Arc::clone(&bus), control.clone());
-            let thread = thread::Builder::new()
-                .name(format!("vcpu-{}", vcpu.id()))
-                .spawn(move || {
-                    // Dropped in the reverse order. Dropping the last reference to a
-                    // device can take long. The time limit of the owner includes that,
-                    // and the control thread does not wait for it.
-                    let end = ReportEnd { shared, index };
-                    let bus = bus;
-                    let control = control;
-                    let failure = Failure::Panicked(vcpu.id()).to_string();
-                    let failures = Arc::clone(&end.shared.failures);
-                    on_panic::set(move || failures.add(failure));
-                    let _others = EndOthers(Arc::clone(&end.shared));
-                    let (vcpu, result) = run_vcpu(vcpu, index, &end.shared, &*bus, &control);
-                    if let Err(e) = &result
-                        && e.reason != ExitReason::TripleFault
-                    {
-                        // Before anybody can see that this vCPU ends.
-                        end.shared.failures.add_exit(e);
-                    }
-                    (vcpu, result)
-                });
+            let name = format!("vcpu-{}", vcpu.id());
+            let thread = seccomp::spawn(&name, allowed.clone(), move || {
+                // Dropped in the reverse order. Dropping the last reference to a
+                // device can take long. The time limit of the owner includes that,
+                // and the control thread does not wait for it.
+                let end = ReportEnd { shared, index };
+                let bus = bus;
+                let control = control;
+                let failure = Failure::Panicked(vcpu.id()).to_string();
+                let failures = Arc::clone(&end.shared.failures);
+                on_panic::set(move || failures.add(failure));
+                let _others = EndOthers(Arc::clone(&end.shared));
+                let (vcpu, result) = run_vcpu(vcpu, index, &end.shared, &*bus, &control);
+                if let Err(e) = &result
+                    && e.reason != ExitReason::TripleFault
+                {
+                    // Before anybody can see that this vCPU ends.
+                    end.shared.failures.add_exit(e);
+                }
+                (vcpu, result)
+            });
             match thread {
                 Ok(thread) => threads.threads.push(thread),
                 Err(e) => {
@@ -639,6 +689,8 @@ impl Paused<'_> {
     /// Calls `f` for every vCPU on its own thread, all at the same time. Returns the
     /// results in the order of the IDs, or `None` if a call panicked, which ends the VM.
     ///
+    /// `f` can only make the system calls of these threads, see [`VcpuThreads::new`].
+    ///
     /// If several threads call this, one waits for the other.
     pub fn on_each<T: Send + 'static>(
         &self,
@@ -669,6 +721,67 @@ impl Paused<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The numbers are those that `strace` shows. The tests of a paused VM need all of them.
+    #[test]
+    fn the_thread_of_a_vcpu_can_run_and_read_it_and_nothing_else() {
+        let allowed = allowed();
+        let expected = [
+            0xae03,      // KVM_CHECK_EXTENSION
+            0x4008_ae6a, // KVM_SET_GSI_ROUTING
+            0xae80,      // KVM_RUN
+            0x8090_ae81, // KVM_GET_REGS
+            0x8138_ae83, // KVM_GET_SREGS
+            0xc008_ae88, // KVM_GET_MSRS
+            0x8400_ae8e, // KVM_GET_LAPIC
+            0x8004_ae98, // KVM_GET_MP_STATE
+            0x8040_ae9f, // KVM_GET_VCPU_EVENTS
+            0x8080_aea1, // KVM_GET_DEBUGREGS
+            0x4020_aea5, // KVM_SIGNAL_MSI
+            0x8188_aea6, // KVM_GET_XCRS
+            0xaead,      // KVM_KVMCLOCK_CTRL
+            0xc080_aebe, // KVM_GET_NESTED_STATE
+            0x8140_aecc, // KVM_GET_SREGS2
+            0x9000_aecf, // KVM_GET_XSAVE2
+            0x4018_aee2, // KVM_GET_DEVICE_ATTR
+        ];
+        // All numbers that can belong to KVM.
+        for direction in 0..4_u64 {
+            for size in 0..0x2000 {
+                for operation in 0..0x100 {
+                    let number = direction << 30 | size << 16 | 0xae00 | operation;
+                    let is_expected = expected.contains(&number);
+                    // This is slow, so most others are left out.
+                    if is_expected || (size % 0x111 == 0 && operation % 3 == 0) {
+                        let permits = allowed.permits(libc::SYS_ioctl, [7, number]);
+                        assert_eq!(permits, is_expected, "{number:#x}");
+                    }
+                }
+            }
+        }
+        for number in [
+            0xae01,      // KVM_CREATE_VM
+            0xae41,      // KVM_CREATE_VCPU
+            0x4020_ae46, // KVM_SET_USER_MEMORY_REGION
+            0x4040_ae79, // KVM_IOEVENTFD
+            0x4090_ae82, // KVM_SET_REGS
+            0x4008_ae89, // KVM_SET_MSRS
+            0x4018_aee1, // KVM_SET_DEVICE_ATTR
+        ] {
+            assert!(
+                !allowed.permits(libc::SYS_ioctl, [7, number]),
+                "{number:#x}"
+            );
+        }
+        for call in [
+            libc::SYS_memfd_create,
+            libc::SYS_eventfd2,
+            libc::SYS_read,
+            libc::SYS_exit_group,
+        ] {
+            assert!(!allowed.permits(call, []), "{call}");
+        }
+    }
 
     #[test]
     fn the_text_has_the_cause_of_the_failures() {

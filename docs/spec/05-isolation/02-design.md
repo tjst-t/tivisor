@@ -1,6 +1,6 @@
 # 隔離の設計
 
-[攻撃者と守るもの](01-threats.md)に対する設計。**まだ一部しか実装していない。** 判断の一覧は 8 章に書く。いま実装してあるのは、引き継いだ記述子を閉じること（2 章）、最初の VM を作り始めた後にファイルを開かないこと（3 章。利用者がアリーナを 2 以上にした場合を除く）、装置用のスレッド、ディスクの I/O 用のスレッド、NIC のオフロードを変えるスレッド（[D-35](../04-devices/03-design.md)）、管理 API のスレッドの制限である。
+[攻撃者と守るもの](01-threats.md)に対する設計。**まだ一部しか実装していない。** 判断の一覧は 8 章に書く。いま実装してあるのは、引き継いだ記述子を閉じること（2 章）、最初の VM を作り始めた後にファイルを開かないこと（3 章。利用者がアリーナを 2 以上にした場合を除く）、メインを除くすべてのスレッドの一覧（4 章。装置用のものは [D-35](../04-devices/03-design.md)）である。メインスレッドとプロセス全体には、まだ制限をかけていない（#170）。
 
 ## 1. 全体の形
 
@@ -55,7 +55,7 @@
 
 **5 の順序は変えられない。** 一般ユーザーでは、`PR_SET_DUMPABLE` を 0 にした後に `/proc/self/pagemap` を開くと `EACCES` になる（実測）。また、このファイルから物理アドレスを読めるかは、開いたときのケイパビリティで決まるとされる。捨てる前に開くと、root で起動した場合に、後からも読めるおそれがある。root でもこの順序で開けることは、実装のときに確かめる。
 
-新しいスレッドを足すときは、制限の前に作るなら、自分の一覧が必ず要る。スレッドを作る関数を 1 つにまとめ、一覧を渡さなければ作れないようにする。制限をかけた後に、`/proc/self/task` にある全スレッドに制限が付いていることを、テストで確かめる。この一覧に KVM がカーネルの中で作るスレッドが混ざるかは、確かめていない。
+新しいスレッドを足すときは、制限の前に作るなら、自分の一覧が必ず要る。スレッドを作る関数は `seccomp.rs` の `spawn` と `start` だけとし、どちらも一覧を渡さなければ使えない。標準ライブラリの関数で作ると、`clippy.toml` の設定で clippy がエラーにする。テスト用のスレッドは対象外である。`start` は、一覧を付ける前に行う処理を受け取り、付くのを待たずに戻る。`backtraces` が関数名を調べ終えるまでに時間がかかっても、シグナルで終われるようにするためである。VM を作る直前に、一覧が付いたことを確かめる。制限をかけた後に、`/proc/self/task` にある全スレッドに制限が付いていることを、テストで確かめる。この一覧には、KVM がカーネルの中で作るスレッド（`kvm-nx-lpage-re`）も混ざる（Linux 7.0 で確認）。TiVisor のコードは動かさないので、名前で除く。最初に vCPU を動かしたスレッドの一覧を引き継いでいて、`Seccomp` は 2 になっていた。
 
 ### 2.2 例外
 
@@ -63,7 +63,7 @@
 
 | 機能 | 許可するもの | 使うスレッド |
 |---|---|---|
-| `--api PATH` のソケットを消す（[VMM のソケット](../02-management-api/02-vmm-socket.md)の 3.1） | seccomp では、番号を調べる `lstat` と `unlink`。`lstat` は `SYS_lstat` で直接呼ぶ。C ライブラリの `lstat()` は、版によって `newfstatat` を呼ぶ（glibc 2.39 で確認）。Landlock では、ソケットのあるディレクトリでファイルを消すことだけ | メイン、`signals` |
+| `--api PATH` のソケットを消す（[VMM のソケット](../02-management-api/02-vmm-socket.md)の 3.1） | seccomp では、番号を調べる `lstat` と `unlink`。`lstat` は `SYS_lstat` で直接呼ぶ。C ライブラリの `lstat()` は、版によって `newfstatat` を呼ぶ（glibc 2.39 で確認）。Landlock では、ソケットのあるディレクトリでファイルを消すことだけ。**Landlock を付けるまで（#170 まで）は場所を限れず、`--api` を使う VM の `signals` は、同じユーザーのほかのファイルも消せる** | メイン、`signals` |
 | 実行権の記録（[実行権の記録](../03-firmware-boot/04-ownership-record.md)の 3.1）を書き換える | seccomp では、開く、名前を変える、消す、`flock`、`fsync`。Landlock では、記録のディレクトリの中だけ | メイン |
 
 - Landlock は、ディレクトリの中の 1 つのファイルだけを消す許可を出せない。同じディレクトリのほかのファイルも消せるので、専用のディレクトリを使う。`api-control` は、ソケットを消さず、プロセスも終わらせない。終了の印を付けて `signals` に続きを頼む（VMM のソケットの 10.1）。Linux 7.0 で、指定したディレクトリで消すことだけを許可できることを確かめた。
@@ -92,7 +92,7 @@
 | `/proc/meminfo` | TiVisor | 同上 | RAM を全部先に確保する方式で、空きメモリを調べる | 準備のときに開き、毎回 `pread64` で先頭から読む。新しい値が読めることを確かめた |
 | `/sys/module/kvm/parameters/tsc_tolerance_ppm` | TiVisor | 復元で TSC の周波数を変えるとき | 周波数の差が許される範囲かを調べる | 同上 |
 | `/sys/devices/system/cpu/online` | glibc | スレッドがメモリを確保したとき。vCPU、ディスク、装置、タイマーのスレッドで見られた | メモリの領域（アリーナ）の数の上限を決める | 起動の最初に、`mallopt` の `M_ARENA_MAX` を 1 にする（3.4）。利用者が `MALLOC_ARENA_MAX` か `GLIBC_TUNABLES` で 1 以上の値を選んでいれば、その値を `mallopt` に渡す。glibc が `08` のような値を無効とみなし、上限を計算することがあるためである。読めない値は、指定がないものとして扱う |
-| `/proc/sys/vm/overcommit_memory` | glibc | まれに、メモリを返すとき。テストのスレッドだけで見られ、`tivisor run` では見られていない | 返し方を選ぶ（推測） | アリーナが 1 つなら開かない（3.4）。利用者が 2 以上を選んだときのために、`EACCES` を返す。返された後の動作は、#169 で確かめる |
+| `/proc/sys/vm/overcommit_memory` | glibc | まれに、メモリを返すとき。テストのスレッドだけで見られ、`tivisor run` では見られていない | 返し方を選ぶ（推測） | アリーナが 1 つなら開かない（3.4）。利用者が 2 以上を選んだときのために、`EACCES` を返す。返された後も、`madvise`（`MADV_DONTNEED`）でメモリを返す処理が続き、使用量が減ることを確かめた（glibc 2.39） |
 | 実行ファイル、`/proc/self/maps` | 標準ライブラリ | パニックのとき。`RUST_BACKTRACE` を設定した場合だけ | 関数名を調べる | 設定されている場合だけ、`backtraces` のスレッドに制限をかける前に、1 度バックトレースを作る。読んだ内容が残る。メインスレッドは、これが終わるのを待ってから VM を作る。その後のパニックで、ファイルを開かずに関数名が出ることを確かめた |
 | 実行権の記録、API のソケット | TiVisor | 記録は vCPU を動かす前と終わるとき。ソケットは終わるとき（まだつないでいない） | 開始と停止の記録と、ソケットの削除 | 2.2 の例外で許可する |
 
@@ -154,41 +154,49 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 
 ### 4.1 使っているシステムコール
 
-`strace` を付けた統合テスト（デバッグ版とリリース版）と、コードから調べた。両方の版で、種類はほぼ同じだった。「コードだけ」と書いたものは、実測に出ていない。**まれな経路の漏れがあり得るので、この表をそのまま一覧にせず、実装のときにコードの呼び出しをもう一度たどる。**
+統合テストに `strace` を付けて記録したもの（Linux 7.0、glibc 2.39、デバッグ版）と、コードの呼び出しをたどって分かったものを分けて書く。後者は、記録に出ていない。ただし、`restart_syscall` は、設計のときの記録には出ていた。`pause` は、別に起こして確かめた。メインの行だけは設計のときの調査で、#170 でもう一度たどる。
 
 全スレッドに共通：
 
-| 用途 | システムコール |
-|---|---|
-| スレッドの開始と終了 | `rseq`、`set_robust_list`、`sched_getaffinity`、`sigaltstack`、`prctl`（名前）、`gettid`、`rt_sigprocmask`、`exit` |
-| メモリ | `mmap`（ファイルなし）、`munmap`、`mprotect`、`mremap`、`madvise`、`brk` |
-| 待ちと通知 | `futex`、`write`（eventfd）、`restart_syscall`（一時停止したプロセスの再開など）、`clock_nanosleep`（パニックのときなど） |
-| そのほか | `close`、`getrandom`、`rt_sigreturn`、`fcntl`（`F_GETFD`。デバッグ版）。コードだけ：`clock_gettime`（vDSO を使えないとき）、`sched_yield`、標準エラーへの `writev`（C ライブラリのエラー）、`prctl`（メモリの名前） |
+| 用途 | 記録に出たもの | コードから分かったもの |
+|---|---|---|
+| スレッドの開始と終了 | `rseq`、`set_robust_list`、`sched_getaffinity`、`sigaltstack`、`prctl`（名前）、`gettid`、`rt_sigprocmask`、`exit`。一覧を付けるための `prctl`（`PR_SET_NO_NEW_PRIVS`）と `seccomp`。一覧を付けた後に使うのは、`sigaltstack`、`gettid`、`rt_sigprocmask`、`exit` | |
+| メモリ | `mmap`（ファイルなし）、`munmap`、`mprotect`、`mremap`、`madvise`、`brk` | `prctl`（メモリの名前） |
+| 待ちと通知 | `futex`、`write`（eventfd）、`clock_nanosleep`、`sched_yield` | `restart_syscall`、`pause`（ほかのスレッドがプロセスを終えている間。標準ライブラリが使う） |
+| そのほか | `close`、`rt_sigreturn`、`fcntl`（`F_GETFD`。デバッグ版） | `clock_gettime`（vDSO を使えないとき）、`getrandom`、標準エラーへの `write` と `writev`、`tgkill`（SIGABRT）と `getpid`（中断） |
 
 スレッドごと：
 
-| スレッド | 共通のほかに使うもの |
-|---|---|
-| メイン（VM の作成、リセット） | `memfd_create`、`ftruncate`、`fcntl`（`F_ADD_SEALS`）、`mmap`（RAM の memfd と vCPU の記述子）、`madvise`（2 MiB ページ、先に確保、コアダンプから除く）、`eventfd2`、`epoll_create1`、`epoll_ctl`、`clone3`、`getpid`、`seccomp`（新しいスレッドの側）、`ioctl`（VM と vCPU の作成と設定、`PAGEMAP_SCAN`）。3.1 の移行までは `openat`、`read`、`statx`、移行の後は `pread64` |
-| メイン（実行中の制御） | `clone3`、`tgkill`（vCPU への通知）、`exit_group`、`ioctl`（`KVM_IOEVENTFD`、`KVM_CHECK_EXTENSION`）。コードだけ：保留した割り込みの送信（下の説明） |
-| `vcpu-N`（実行） | `ioctl`（`KVM_RUN`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`、`KVM_IOEVENTFD`、異常のときの `KVM_GET_REGS` と `KVM_GET_SREGS`）、`getpid`、`tgkill`、`rt_sigaction` |
-| `vcpu-N`（一時停止、保存） | `ioctl`（vCPU の状態の取得、`KVM_KVMCLOCK_CTRL`、`KVM_CHECK_EXTENSION`、`KVM_GET_DEVICE_ATTR`） |
-| 復元 | コードだけ：`ioctl`（vCPU の状態の設定）。どのスレッドで行うかは、復元を `Machine` に組み込む #84 で決まる。`vcpu-N` でなければ、その一覧には入れない |
-| `virtio` | `epoll_wait`、`read`（長さ 8）、`ioctl`（`KVM_SIGNAL_MSI`）。NIC があれば、tap への `readv` と `writev`（コードだけ） |
-| `disk` | `preadv2`、`pwritev2`、`fdatasync`、`fallocate`。ブロックデバイスでは `ioctl`（`BLKDISCARD`。コードだけ） |
-| `nic` | コードだけ：`ioctl`（`TUNSETOFFLOAD`） |
-| `interrupt-timer` | `ioctl`（`KVM_SIGNAL_MSI`）。コードだけ：`KVM_SET_GSI_ROUTING` |
-| `signals` | `rt_sigtimedwait`、`getpid`、`tgkill`、`exit_group`。コードだけ：`ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`） |
-| `output`（2 つ） | `write`（標準出力か標準エラー）。コードだけ：`poll`、`fcntl` |
-| `backtraces` | 通常は共通だけ。パニックのときは 3.1 |
+| スレッド | 記録に出たもの | コードから分かったもの |
+|---|---|---|
+| メイン（VM の作成、リセット） | `memfd_create`、`ftruncate`、`fcntl`（`F_ADD_SEALS`）、`mmap`（RAM の memfd と vCPU の記述子）、`madvise`（2 MiB ページ、先に確保、コアダンプから除く）、`eventfd2`、`epoll_create1`、`epoll_ctl`、`clone3`、`getpid`、`seccomp`（新しいスレッドの側）、`ioctl`（VM と vCPU の作成と設定、`PAGEMAP_SCAN`）、`pread64` | |
+| メイン（実行中の制御） | `clone3`、`tgkill`（vCPU への通知）、`exit_group`、`ioctl`（`KVM_IOEVENTFD`、`KVM_CHECK_EXTENSION`） | 保留した割り込みの送信（下の説明） |
+| `vcpu-N`（実行） | `ioctl`（`KVM_RUN`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`、異常のときの `KVM_GET_REGS` と `KVM_GET_SREGS`）、`getpid`、`tgkill`（SIGUSR1）、`rt_sigaction` | |
+| `vcpu-N`（一時停止、保存） | `ioctl`（`KVM_KVMCLOCK_CTRL`、`KVM_CHECK_EXTENSION`、`KVM_GET_DEVICE_ATTR` と、状態を取得する `KVM_GET_REGS`、`KVM_GET_SREGS2`、`KVM_GET_MSRS`、`KVM_GET_LAPIC`、`KVM_GET_MP_STATE`、`KVM_GET_VCPU_EVENTS`、`KVM_GET_DEBUGREGS`、`KVM_GET_XCRS`、`KVM_GET_XSAVE2`、`KVM_GET_NESTED_STATE`） | |
+| 復元 | | `ioctl`（vCPU の状態の設定）。どのスレッドで行うかは、復元を `Machine` に組み込む #84 で決まる。`vcpu-N` の一覧には入れていない |
+| `virtio` | `epoll_wait`、`read`（長さ 8）、`ioctl`（`KVM_SIGNAL_MSI`） | NIC があれば、tap への `readv` と `writev` |
+| `disk` | `preadv2`、`pwritev2`、`fdatasync`、`fallocate` | ブロックデバイスでは `ioctl`（`BLKDISCARD`） |
+| `nic` | | `ioctl`（`TUNSETOFFLOAD`） |
+| `interrupt-timer` | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`） | |
+| `signals` | `rt_sigtimedwait`、`getpid`、`tgkill`（SIGUSR1）、`exit_group`、`ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。`--api` のときは `lstat` と `unlink`（2.2） | |
+| `output`（2 つ） | `write` と `poll`（標準出力か標準エラー） | |
+| `backtraces` | 共通だけ。一覧を付ける前に、関数名を調べる（3.1） | |
+
+- **一覧から 1 つずつ外して、テストが失敗することを確かめた。** 次のものは外しても失敗しないが、残す。
+  - `clock_gettime`：時刻を vDSO で読めないホストで使う。テストのホストでは読める。
+  - `restart_syscall`：一時停止したプロセスの再開などで、カーネルが使う。
+  - `sched_getaffinity`：C ライブラリが CPU の数を調べる。スレッドの開始のときにも使う。
+  - `rseq`、`set_robust_list`：記録では、一覧を付ける前のスレッドの開始だけに出た。ほかの版の glibc は確かめていないので、#171 で外せるかを判断する。一覧を引き継ぐスレッドの開始（#170）には要る。
+  - `statx`（`EACCES` を返す）：標準ライブラリが関数名を調べるときに使う（記録に出ている）。いまの版では、先に `openat` が失敗するので届かない。
+- `signals` が `process::exit` を呼んだときに、メインスレッドも終了処理をしていると、標準ライブラリは `pause` で待つ。許可していないと、正常な終了が SIGSYS に変わる。
+- `vcpu-N` は `KVM_IOEVENTFD` を使わない。装置のアドレスが変わったときの登録し直しは、制御スレッドだけが行う。テストのコードが vCPU のスレッドで行っていた 1 か所は、別のスレッドに移した。
+- 装置の処理のうち、ゲストがレジスターに触れたときに動く部分と、シリアルポートの出力先への書き込みは、`vcpu-N` で動く。ライブラリとして使うプログラムが渡す装置と出力先も、この一覧の中で動く。
 
 **割り込みを送るスレッドには、`KVM_SIGNAL_MSI` と `KVM_SET_GSI_ROUTING` の両方が要る。** 割り込みの経路が変わっていると、送る直前に設定し直すためである。レベル割り込みでは、`vcpu-N` だけでなく、次のスレッドも送る。
 
 - `signals`：SIGTERM などを受けて、電源ボタンのイベントを送るとき。
 - `interrupt-timer`：待たせた割り込みを送るとき。
 - `api-control`：電源ボタンの操作（#149）。
-
-装置用のスレッド（`virtio`、`disk`、`nic`）には、いまも一覧がある。残りに付けるのが、これからの実装である。
 
 ### 4.2 プロセス全体の一覧
 
@@ -205,6 +213,8 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `tgkill` | 自分のプロセスだけ。`kill` は許可しない |
 | `prctl` | スレッドの名前、メモリの名前、`PR_SET_NO_NEW_PRIVS` だけ |
 | `fcntl` | 使っている操作だけ |
+| `rseq`、`set_robust_list` | 許可する。一覧を引き継ぐスレッドは、開始のときに使う |
+| `pause` | 許可する。2 つのスレッドが同時にプロセスを終えるときに使う（4.1） |
 | `openat`、`getcwd`、`readlink`、`statx` | `EACCES` を返す。ライブラリが調べるだけの呼び出しで、VM を終わらせないためである。例外は 2.2 と 3.3。標準ライブラリの `metadata()` は、`statx` が `EACCES` なら `fstat` を使う（実測）ので、`fstat` を許可する |
 | 一覧にないもの | プロセスを SIGSYS で終える。D-35 と同じ |
 
@@ -218,9 +228,9 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 
 | スレッド | 方針 |
 |---|---|
-| `vcpu-N` | 付ける。VM の作成、スレッドの作成、`memfd_create`、記述子を渡す `mmap` を使えないようにする。`KVM_RUN` を最初に調べる |
-| `interrupt-timer`、`signals`、`output`、`backtraces` | 付ける。どれも短い |
-| `virtio`、`disk`、`nic` | いまの一覧を変えない |
+| `vcpu-N` | 実装した。VM の作成、スレッドの作成、`memfd_create`、記述子を渡す `mmap` は使えない。`KVM_RUN` を最初に調べる |
+| `interrupt-timer`、`signals`、`output`、`backtraces` | 実装した。どれも短い。`output` の `write` と `poll` は、受け取り側の記述子と、1 つの記述子を期限なしで待つ形に限る |
+| `virtio`、`disk`、`nic` | 前からの一覧を変えていない |
 | メイン | プロセス全体の一覧だけ。VM を作るので、狭くできない |
 | `api` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり |
 | `api-close` | 共通の一覧だけ |
@@ -237,7 +247,19 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | 短い一覧 1 つ | 232〜269 ns |
 | 80 個の条件を持つ一覧を重ねる | 311〜334 ns |
 
-`KVM_RUN` は、ゲストが VMM に処理を求めるたびに 1 回増えるだけである。ただし、割り込みやディスクの要求が多い VM での影響は、まだ測っていない。実装のときに、付ける前と後の性能を比べる。
+`KVM_RUN` は、ゲストが VMM に処理を求めるたびに 1 回増えるだけである。一覧を付ける前と後の性能を、交互に 20 回ずつ測った（#169）。中央値と、最小から最大までの範囲を示す。
+
+| 測ったもの | 付ける前 | 付けた後 | 中央値の差 |
+|---|---|---|---|
+| ポートの読み取り（回/秒） | 231,594（214,701〜237,888） | 227,499（216,793〜232,226） | -1.8% |
+| シリアルポートへの出力（バイト/秒） | 130,590（119,969〜138,473） | 125,484（116,438〜133,186） | -3.9% |
+| ディスクの読み取り、16 プロセス（回/秒） | 221,638（203,110〜251,379） | 220,809（185,850〜243,443） | -0.4% |
+| ディスクの読み取り、1 プロセス（回/秒） | 25,709（22,055〜28,413） | 24,622（18,302〜30,538） | -4.2% |
+
+- 条件：リリース版、vCPU 8、RAM 1 GiB、スパースファイルのディスク 4 つ、4 KiB の直接読み取り、Linux 7.0。ホストの load average は 14〜24 で、ほかの作業も動いていた。
+- 差はどれも、同じ版を繰り返したときの範囲に収まる。ただし、4 つとも付けた後のほうが遅いので、数 % の低下はあり得る。
+- `virtio` と `disk` のスレッドの一覧は、付ける前の版にもある。ディスクの行は、`vcpu-N` などに一覧を足した影響だけを示す。割り込みだけを測ったものではなく、ディスクの完了の割り込みを含む。
+- メインスレッドの一覧を引き継いで、フィルターが 2 つ重なったときの性能は、#170 で測る。
 
 ### 4.5 一覧の不足への備え
 
@@ -343,17 +365,17 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 
 ## 9. 確かめていないこと
 
-環境が要るものは #171、保存と復元は #76、直接割り当ては #140、ほかは #168〜#170 で確かめる。
+環境が要るものは #171、保存と復元は #76、直接割り当ては #140、ほかは #170 で確かめる。
 
 - Linux 6.12 と、その glibc での動作。Landlock の ABI は文書で確かめただけである。
 - AMD のホスト。
 - NIC（tap）とブロックデバイスを使う VM を、制限の中で動かすこと。
 - ケイパビリティを捨てた後の、tap の `TUNSETOFFLOAD` の動作。
 - 4.2 の条件をすべて付けた一覧。試作では、`ioctl` の番号、`mmap` の保護、`clone` のフラグ、`tgkill` の相手を絞っていない。`clone` のフラグだけは、別の小さなプログラムで確かめた。
-- 先に作るスレッドが自分で制限をかける構成（2.1 の a）を、VMM 全体で動かすこと。試作では、メインと、後から作るスレッドだけにかけた。
+- メインスレッドにも制限をかけ、後から作るスレッドがそれを引き継ぐ構成を、VMM 全体で動かすこと。スレッドが自分の一覧をかけることは、メインを除くすべてのスレッドで確かめた（#169）。
 - 5.1 の systemd の設定と、Docker などのコンテナの中での動作。
 - 保存と復元の経路全体で使うシステムコール。
-- KVM がカーネルの中で作るスレッドの見え方（2.1）と、`RLIMIT_MEMLOCK` の影響（3.3）。
+- `RLIMIT_MEMLOCK` の影響（3.3）。
 
 試作で `tests/run.rs` を実行すると、43 件のうち 39 件が通り、3 件が失敗した。残る 1 件は、ホストのメモリを使い切ったため、結果が出ていない（3.1）。失敗の理由は、3 件とも試作かテストの作り方にある。
 

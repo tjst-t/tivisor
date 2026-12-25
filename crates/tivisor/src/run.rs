@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor::address_map::{AddressMap, LayoutError};
@@ -23,6 +22,7 @@ use tivisor::host::{Host, HostError};
 use tivisor::linux::BootError;
 use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
 use tivisor::on_panic;
+use tivisor::seccomp::{self, Allowed};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
@@ -573,33 +573,38 @@ fn handle_signals(
 ) -> io::Result<Arc<Mutex<Interruption>>> {
     let interruption = Arc::<Mutex<Interruption>>::default();
     let shared = Arc::clone(&interruption);
-    thread::Builder::new()
-        .name("signals".into())
-        .spawn(move || {
-            let mut is_waiting = false;
-            loop {
-                let signal = if is_waiting {
-                    signals.wait_for(POWER_OFF_INTERVAL)
-                } else {
-                    Some(signals.wait())
-                };
-                let mut shared = lock(&shared);
-                let Some(signal) = signal else {
-                    shared.ask_guest(&messages);
-                    is_waiting = shared.is_waiting();
-                    continue;
-                };
-                if let Some(code) = shared.signal(signal, &messages) {
-                    // The lock is held, so the VM cannot start any more.
-                    if let Some(socket) = &socket {
-                        socket.remove();
-                    }
-                    messages.finish(limit(SIGNAL_TIMEOUT));
-                    process::exit(code);
-                }
+    let mut allowed = Allowed::common();
+    EndSignals::allow_wait(&mut allowed);
+    allowed.add_machine_handle();
+    allowed.add(libc::SYS_exit_group, []);
+    if socket.is_some() {
+        SocketFile::allow_remove(&mut allowed);
+    }
+    seccomp::spawn("signals", allowed, move || {
+        let mut is_waiting = false;
+        loop {
+            let signal = if is_waiting {
+                signals.wait_for(POWER_OFF_INTERVAL)
+            } else {
+                Some(signals.wait())
+            };
+            let mut shared = lock(&shared);
+            let Some(signal) = signal else {
+                shared.ask_guest(&messages);
                 is_waiting = shared.is_waiting();
+                continue;
+            };
+            if let Some(code) = shared.signal(signal, &messages) {
+                // The lock is held, so the VM cannot start any more.
+                if let Some(socket) = &socket {
+                    socket.remove();
+                }
+                messages.finish(limit(SIGNAL_TIMEOUT));
+                process::exit(code);
             }
-        })?;
+            is_waiting = shared.is_waiting();
+        }
+    })?;
     Ok(interruption)
 }
 
@@ -711,11 +716,11 @@ fn create(
     let nics = arguments.nics.iter().map(|nic| nic.open(limit.clone()));
     let nics = nics.collect::<Result<Vec<_>, _>>()?;
     drop(files);
-    backtraces.wait_until_ready();
+    backtraces.wait_until_ready().map_err(|e| e.to_string())?;
     // From here on, no thread opens a file, also not for the VMs after a reset (D-42).
     // Only the C library can still do that if the user wants more than one arena.
     #[cfg(test)]
-    defects::before_vm(arguments);
+    defects::before_vm();
     // Whoever has started this command learns at once that the VM has failed.
     let failure_timeout = Duration::ZERO;
     let topology = Topology::one_package(arguments.cpus);

@@ -575,6 +575,45 @@ fn an_unhandled_level_interrupt_is_slowed_down() {
     assert!(pauses >= 3, "{pauses}");
 }
 
+// Gives pin 5 another vector whenever no interrupt keeps the guest busy.
+machine_code!(
+    change_vector,
+    ".code16",
+    "mov byte ptr es:[0], 0x1a",
+    "2: mov dword ptr es:[0x10], 0x8040",
+    "hlt",
+    "mov dword ptr es:[0x10], 0x8041",
+    "hlt",
+    "jmp 2b",
+);
+
+/// The thread that ends the delay has to change the route in KVM then, and not only to send the
+/// interrupt.
+#[test]
+fn a_delayed_interrupt_uses_a_vector_that_the_guest_changed_during_the_delay() {
+    const COUNT: u32 = 65_000;
+    let vm = &vm();
+    let source = Source::new(vm, PIN);
+    let (on_interrupt, vectors) = reporting(&source);
+    let code = [enable_lapic(), change_vector()];
+    run(vm, &code, on_interrupt, move || {
+        source.request(COUNT);
+        let mut changes = 0;
+        let mut last = VECTOR;
+        for i in 0..COUNT {
+            let vector = vectors.recv_timeout(TIMEOUT);
+            let vector = vector.unwrap_or_else(|e| panic!("after {i} interrupts: {e}"));
+            assert!([VECTOR, VECTOR + 1].contains(&vector), "{vector:#x}");
+            changes += u32::from(vector != last);
+            last = vector;
+        }
+        assert!(vectors.recv_timeout(WATCH).is_err());
+        // There are six delays. On a busy host, the guest may not run during some of them.
+        assert!(changes >= 1);
+        println!("{changes} changes");
+    });
+}
+
 fn all_lines(vm: &Vm) -> Vec<IrqLine> {
     assert!(vm.interrupts().line(24).is_none());
     (0..24)

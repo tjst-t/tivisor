@@ -6,6 +6,7 @@
 
 use std::any::Any;
 use std::backtrace::{Backtrace, BacktraceStatus};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
 use std::panic::{self, PanicHookInfo};
@@ -15,6 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor::on_panic;
+use tivisor::seccomp::{self, Allowed, Starting};
 
 use crate::output::Output;
 
@@ -39,16 +41,20 @@ enum Work {
 /// The one that panicked cannot do it. It takes long, and until this thread is done, nobody
 /// knows what a panic during the cleanup does. Also, some threads must not open the files with
 /// the names.
-#[derive(Clone)]
-pub struct Backtraces(mpsc::Sender<Work>);
+pub struct Backtraces {
+    work: mpsc::Sender<Work>,
+    /// Until [`Self::wait_until_ready`].
+    thread: Cell<Option<Starting<()>>>,
+}
 
 impl Backtraces {
     fn new(messages: Output) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel();
-        thread::Builder::new()
-            .name("backtraces".into())
-            .spawn(move || {
-                find_names_early();
+        let thread = seccomp::start(
+            "backtraces",
+            Allowed::common(),
+            find_names_early,
+            move || {
                 for work in receiver {
                     match work {
                         Work::Report(title, backtrace) => {
@@ -61,25 +67,32 @@ impl Backtraces {
                         }
                     }
                 }
-            })?;
-        Ok(Self(sender))
+            },
+        )?;
+        Ok(Self {
+            work: sender,
+            thread: Cell::new(Some(thread)),
+        })
     }
 
-    /// Waits until the thread needs no more files. This takes no time unless the user has asked for
-    /// backtraces. Without a limit, because the signals can already end the process.
-    pub fn wait_until_ready(&self) {
-        let (done, is_done) = mpsc::channel();
-        if self.0.send(Work::Flush(done)).is_ok() {
-            let _ = is_done.recv();
-        }
+    /// Waits until the thread needs no more files and is restricted. This takes no time unless the
+    /// user has asked for backtraces. Without a limit, because the signals can already end the
+    /// process.
+    pub fn wait_until_ready(&self) -> io::Result<()> {
+        self.thread.take().map_or(Ok(()), |t| t.wait().map(drop))
     }
 
     /// Waits until all backtraces are messages, but not longer than `timeout`.
     pub fn finish(&self, timeout: Duration) {
-        let (done, is_done) = mpsc::channel();
-        if self.0.send(Work::Flush(done)).is_ok() {
-            let _ = is_done.recv_timeout(timeout);
-        }
+        finish(&self.work, timeout);
+    }
+}
+
+/// As [`Backtraces::finish`].
+fn finish(work: &mpsc::Sender<Work>, timeout: Duration) {
+    let (done, is_done) = mpsc::channel();
+    if work.send(Work::Flush(done)).is_ok() {
+        let _ = is_done.recv_timeout(timeout);
     }
 }
 
@@ -101,7 +114,7 @@ fn find_names_early() {
 pub fn report_to(messages: Output) -> io::Result<Backtraces> {
     let reports = Reports::default();
     let backtraces = Backtraces::new(messages.clone())?;
-    let for_hook = backtraces.clone();
+    let for_hook = backtraces.work.clone();
     panic::set_hook(Box::new(move |info| {
         // Before everything else, so that nothing that happens from now on can hide it.
         on_panic::record();
@@ -125,12 +138,12 @@ pub fn report_to(messages: Output) -> io::Result<Backtraces> {
             let backtrace = Backtrace::capture();
             if backtrace.status() == BacktraceStatus::Captured {
                 let title = format!("backtrace of thread '{name}' at {place}:");
-                let _ = for_hook.0.send(Work::Report(title, backtrace));
+                let _ = for_hook.send(Work::Report(title, backtrace));
             }
         }
         if ends_process {
             if fits {
-                for_hook.finish(BACKTRACE_TIMEOUT);
+                finish(&for_hook, BACKTRACE_TIMEOUT);
                 messages.finish(TIMEOUT);
             }
             // The standard library would do this too, but first write to the standard error

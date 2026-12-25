@@ -20,6 +20,7 @@ use crate::test_process::{Process, TIMEOUT, VARIABLE, full_pipe, read};
 mod common;
 #[path = "../../tests/common/boot.rs"]
 mod boot;
+mod lists;
 mod no_files;
 mod power_off;
 pub(super) use power_off::before_start;
@@ -44,8 +45,10 @@ const PORT_COUNT: u32 = 8;
 const PROCESS: &str = "run::defects::process_with_defects";
 /// The same with longer limits, see [`is_patient`].
 const PATIENT_PROCESS: &str = "run::defects::patient_process_with_defects";
-/// What the process prints just before a panic of a vCPU, or before it stops.
-const MARK: &str = "now\n";
+/// What the process prints just before a panic of a vCPU, or before it stops. The threads with a
+/// list of system calls can only write this number of bytes, because an eventfd needs it.
+const MARK: &str = "reached\n";
+const _: () = assert!(MARK.len() == 8);
 
 static BLOCKED: AtomicBool = AtomicBool::new(false);
 static PANIC_IN_NEXT_VM: AtomicBool = AtomicBool::new(false);
@@ -96,9 +99,9 @@ pub(super) fn is_patient() -> bool {
 }
 
 /// Ends the process with SIGSYS as soon as it opens a file, if its test wants that.
-pub(super) fn before_vm(arguments: &Arguments) {
+pub(super) fn before_vm() {
     if FORBIDS_FILES.load(Ordering::SeqCst) {
-        no_files::forbid(arguments.api.is_none());
+        no_files::forbid();
     }
 }
 

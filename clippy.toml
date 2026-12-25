@@ -1,0 +1,12 @@
+# The product creates its threads with `tivisor::seccomp`, which gives each of them a list of
+# system calls (D-41). The tests may use these functions, see `lints` in Cargo.toml.
+disallowed-methods = [
+    { path = "std::thread::spawn", replacement = "tivisor::seccomp::spawn" },
+    { path = "std::thread::scope", reason = "its threads have no list of system calls" },
+    { path = "std::thread::Scope::spawn", reason = "its threads have no list of system calls" },
+    { path = "std::thread::Builder::spawn", replacement = "tivisor::seccomp::spawn" },
+    { path = "std::thread::Builder::spawn_unchecked", replacement = "tivisor::seccomp::spawn" },
+    { path = "std::thread::Builder::spawn_scoped", reason = "its threads have no list of system calls" },
+    { path = "libc::pthread_create", replacement = "tivisor::seccomp::spawn" },
+    { path = "libc::clone", replacement = "tivisor::seccomp::spawn" },
+]

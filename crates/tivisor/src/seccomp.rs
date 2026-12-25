@@ -1,20 +1,27 @@
 //! Threads that may only make a few system calls (D-35).
 //!
-//! The threads that work on the requests of the guest need few of them. If the guest finds a
-//! bug that lets it take over such a thread, this keeps it from most of the kernel. It is not a
-//! border, because the thread shares the memory of the whole process.
+//! This is for the library itself and for the command `tivisor`. It is not a part of the interface
+//! for other programs and can change at any time.
+//!
+//! Each thread needs few of them. If the guest finds a bug that lets it take over a thread, this
+//! keeps it from most of the kernel. It is not a border, because the thread shares the memory of
+//! the whole process.
+//!
+//! TiVisor creates all of its threads with [`spawn`] or [`start`], so that none can be without a
+//! list (D-41). Clippy refuses the functions of the standard library for that.
 //!
 //! A call that is not allowed ends the process with the signal `SIGSYS`. The kernel then writes
 //! the name of the thread and the number of the call to its audit log.
 
 use std::io;
 use std::os::fd::RawFd;
+use std::panic;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 /// A condition for an argument of a call.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Argument {
+pub enum Argument {
     /// The argument with this index has this value. Only for arguments that are an `int` for the
     /// kernel, such as a descriptor or the number of an `ioctl`. It ignores their upper 32 bits,
     /// and so does this.
@@ -63,10 +70,10 @@ struct Rule {
 
 /// The system calls that a thread may make.
 #[derive(Debug, Clone)]
-pub(crate) struct Allowed(Vec<Rule>);
+pub struct Allowed(Vec<Rule>);
 
 /// Calls that a thread needs whatever it does.
-const ALWAYS: [libc::c_long; 21] = [
+const ALWAYS: [libc::c_long; 22] = [
     // Locks, and waiting for other threads.
     libc::SYS_futex,
     libc::SYS_sched_yield,
@@ -88,7 +95,9 @@ const ALWAYS: [libc::c_long; 21] = [
     libc::SYS_restart_syscall,
     libc::SYS_rt_sigaction,
     libc::SYS_rt_sigprocmask,
-    // The end of a thread.
+    // The standard library waits with it if another thread already ends the process.
+    libc::SYS_pause,
+    // The start and the end of a thread.
     libc::SYS_sigaltstack,
     libc::SYS_rseq,
     libc::SYS_set_robust_list,
@@ -113,7 +122,7 @@ const REFUSED: [libc::c_long; 4] = [
 
 impl Allowed {
     /// What all threads need.
-    pub(crate) fn common() -> Self {
+    pub fn common() -> Self {
         let mut allowed = Self(Vec::new());
         for call in ALWAYS {
             allowed.add(call, []);
@@ -156,7 +165,7 @@ impl Allowed {
     }
 
     /// Also allows this call if all conditions are true.
-    pub(crate) fn add<const N: usize>(&mut self, call: libc::c_long, conditions: [Argument; N]) {
+    pub fn add<const N: usize>(&mut self, call: libc::c_long, conditions: [Argument; N]) {
         self.0.push(Rule {
             call,
             conditions: conditions.into(),
@@ -165,8 +174,48 @@ impl Allowed {
     }
 
     /// Also allows this call for one file.
-    pub(crate) fn add_for_file(&mut self, call: libc::c_long, file: RawFd) {
+    pub fn add_for_file(&mut self, call: libc::c_long, file: RawFd) {
         self.add(call, [Argument::Is(0, file as u32)]);
+    }
+
+    /// Also allows this operation of `ioctl`, with all descriptors. Those of a VM are not known
+    /// when a thread gets its list, or change with each reset.
+    pub(crate) fn add_operation(&mut self, operation: libc::Ioctl) {
+        self.add(libc::SYS_ioctl, [Argument::Is(1, operation as u32)]);
+    }
+
+    /// As [`Self::add_operation`], for an operation that is much more frequent than all other
+    /// calls. The kernel then compares it first.
+    pub(crate) fn add_frequent_operation(&mut self, operation: libc::Ioctl) {
+        self.add_operation(operation);
+        self.0.rotate_right(1);
+    }
+
+    /// Also allows what sends an interrupt of the IOAPIC. If the guest has changed the route since
+    /// the last one, the thread that sends the next one has to tell KVM.
+    pub(crate) fn add_interrupts(&mut self) {
+        /// `KVM_SIGNAL_MSI` in `linux/kvm.h`.
+        const SEND_MESSAGE: libc::Ioctl =
+            libc::_IOW::<kvm_bindings::kvm_msi>(kvm_bindings::KVMIO, 0xa5);
+        /// `KVM_SET_GSI_ROUTING`.
+        const SET_ROUTES: libc::Ioctl =
+            libc::_IOW::<kvm_bindings::kvm_irq_routing>(kvm_bindings::KVMIO, 0x6a);
+        self.add_operation(SEND_MESSAGE);
+        self.add_operation(SET_ROUTES);
+    }
+
+    /// Also allows what stops a vCPU ([`crate::stop`]).
+    pub(crate) fn add_stops(&mut self) {
+        let this_process = Argument::Is(0, std::process::id());
+        let stop = Argument::Is(2, libc::SIGUSR1 as u32);
+        self.add(libc::SYS_tgkill, [this_process, stop]);
+    }
+
+    /// Also allows what a [`MachineHandle`](crate::machine::MachineHandle) needs.
+    pub fn add_machine_handle(&mut self) {
+        self.add_stops();
+        // The power button.
+        self.add_interrupts();
     }
 
     /// The same as a program for the kernel.
@@ -261,31 +310,64 @@ impl Allowed {
     }
 }
 
-/// Starts a thread that can only make these system calls. Returns an error if the host does not
-/// support that.
-pub(crate) fn spawn(
+/// A thread that [`start`] has created. It may not be restricted yet.
+#[derive(Debug)]
+#[must_use = "nobody else notices if the thread cannot be restricted"]
+pub struct Starting<T> {
+    thread: JoinHandle<T>,
+    result: mpsc::Receiver<io::Result<()>>,
+}
+
+impl<T> Starting<T> {
+    /// Waits until the thread is restricted. Returns an error if the host does not support that.
+    pub fn wait(self) -> io::Result<JoinHandle<T>> {
+        match self.result.recv() {
+            Ok(Ok(())) => Ok(self.thread),
+            Ok(Err(e)) => Err(io::Error::new(
+                e.kind(),
+                format!("cannot restrict the system calls of a thread (seccomp): {e}"),
+            )),
+            Err(_) => Err(io::Error::other("a thread ended at its start")),
+        }
+    }
+}
+
+/// Creates a thread that calls `prepare`, and then can only make these system calls and calls
+/// `run`. If it cannot be restricted, `run` is not called, and only [`Starting::wait`] tells it.
+///
+/// `prepare` is for what the thread must not do later. It must not have anything to do with a
+/// guest.
+pub fn start<T: Send + 'static>(
     name: &str,
     allowed: Allowed,
-    run: impl FnOnce() + Send + 'static,
-) -> io::Result<JoinHandle<()>> {
+    prepare: impl FnOnce() + Send + 'static,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<Starting<T>> {
     let (sender, result) = mpsc::channel();
+    #[expect(clippy::disallowed_methods, reason = "this is the replacement")]
     let thread = thread::Builder::new().name(name.into()).spawn(move || {
+        prepare();
         let applied = allowed.apply();
         let is_applied = applied.is_ok();
         let _ = sender.send(applied);
         drop((sender, allowed));
-        if is_applied {
-            run();
+        if !is_applied {
+            // There is no result. This ends the thread without a message.
+            panic::resume_unwind(Box::new(()));
         }
+        run()
     })?;
-    match result.recv() {
-        Ok(Ok(())) => Ok(thread),
-        Ok(Err(e)) => Err(io::Error::new(
-            e.kind(),
-            format!("cannot restrict the system calls of a thread (seccomp): {e}"),
-        )),
-        Err(_) => Err(io::Error::other("a thread ended at its start")),
-    }
+    Ok(Starting { thread, result })
+}
+
+/// Creates a thread that can only make these system calls. Returns an error if the host does not
+/// support that.
+pub fn spawn<T: Send + 'static>(
+    name: &str,
+    allowed: Allowed,
+    run: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<JoinHandle<T>> {
+    start(name, allowed, || {}, run)?.wait()
 }
 
 #[cfg(test)]

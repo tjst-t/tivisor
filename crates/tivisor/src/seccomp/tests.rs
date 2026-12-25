@@ -2,8 +2,10 @@ use std::fs::File;
 use std::hint::black_box;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -151,6 +153,53 @@ fn only_the_calls_in_the_list_are_allowed() {
     }
 }
 
+/// The threads that send interrupts, and stop vCPUs, can do nothing else with a VM.
+#[test]
+fn the_calls_for_a_vm_are_exact() {
+    let process = u64::from(std::process::id());
+    let mut timer = Allowed::common();
+    timer.add_interrupts();
+    let mut handle = Allowed::common();
+    handle.add_machine_handle();
+    let common = Allowed::common();
+    for operation in 0..0x100 {
+        for size in [0, 0x10, 0x20, 0x90, 0x1000] {
+            for direction in [0, 1, 2, 3_u64] {
+                let number = direction << 30 | size << 16 | 0xae00 | operation;
+                // KVM_SIGNAL_MSI and KVM_SET_GSI_ROUTING.
+                let expected = [0x4020_aea5, 0x4008_ae6a].contains(&number);
+                let permits = |list: &Allowed| list.permits(libc::SYS_ioctl, [7, number]);
+                assert!(!permits(&common));
+                assert_eq!((permits(&timer), permits(&handle)), (expected, expected));
+            }
+        }
+    }
+    for number in [0x4020_aea5, 0x4008_ae6a] {
+        assert!(timer.permits(libc::SYS_ioctl, [7, number]), "{number:#x}");
+    }
+    for signal in 0..65 {
+        let abort = signal == libc::SIGABRT as u64;
+        let stop = signal == libc::SIGUSR1 as u64;
+        let permits = |list: &Allowed, p| list.permits(libc::SYS_tgkill, [p, 1, signal]);
+        assert_eq!(permits(&timer, process), abort, "{signal}");
+        assert_eq!(permits(&handle, process), abort || stop, "{signal}");
+        assert!(!permits(&handle, process + 1), "{signal}");
+    }
+}
+
+/// `prepare` is not restricted.
+#[test]
+fn a_thread_can_prepare_itself_before_it_is_restricted() {
+    let (sender, results) = mpsc::channel();
+    let open = move || sender.send(File::open("/dev/null").map(drop)).unwrap();
+    let again = open.clone();
+    let thread = start("restricted", Allowed::common(), open, again).unwrap();
+    thread.wait().unwrap().join().unwrap();
+    assert!(results.recv().unwrap().is_ok());
+    let error = results.recv().unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+}
+
 /// Nothing continues without the filter.
 #[test]
 fn a_thread_that_cannot_be_restricted_does_nothing() {
@@ -180,6 +229,40 @@ const PANICKED: i32 = 41;
 fn overflow_the_stack(depth: u64) -> u64 {
     let large = black_box([depth; 1000]);
     overflow_the_stack(depth + 1) + large[1]
+}
+
+/// The thread that ends the process second, or 0.
+static SECOND: AtomicI32 = AtomicI32::new(0);
+static IS_ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Runs while the process ends. Returns when [`SECOND`] waits for that, or lets the test fail.
+extern "C" fn wait_for_second_end() {
+    IS_ENDING.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    while start.elapsed() < LIMIT / 2 {
+        let thread = SECOND.load(Ordering::SeqCst);
+        // The number of the call in which the thread waits comes first.
+        let call = std::fs::read_to_string(format!("/proc/self/task/{thread}/syscall"));
+        if call.is_ok_and(|call| call.starts_with(&format!("{} ", libc::SYS_pause))) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    // SAFETY: the call has no preconditions.
+    unsafe { libc::_exit(1) };
+}
+
+/// How much more address space the process gets if there shall be little.
+const LITTLE_MEMORY: usize = 64 << 20;
+/// How much memory the thread returns.
+const RETURNED: usize = 32 << 20;
+
+/// How much memory the process uses. `status` is `/proc/self/statm`.
+fn resident(status: &File) -> usize {
+    let mut text = [0; 100];
+    let len = status.read_at(&mut text, 0).unwrap();
+    let text = str::from_utf8(&text[..len]).unwrap();
+    text.split(' ').nth(1).unwrap().parse::<usize>().unwrap() * 4096
 }
 
 fn act(scenario: &str, other_file: &File) {
@@ -250,9 +333,45 @@ fn act(scenario: &str, other_file: &File) {
             let map: std::collections::HashMap<_, _> = [(1, 2)].into();
             assert_eq!(map[&1], 2);
         }
+        // The rest of the memory that `restricted_process` allows is used, and freed again.
+        "little memory" => {
+            for _ in 0..3 {
+                let mut parts: Vec<Vec<u8>> = Vec::with_capacity(LITTLE_MEMORY / 1000);
+                for size in (1000..).step_by(100) {
+                    let mut part = Vec::new();
+                    if part.try_reserve_exact(size).is_err() {
+                        break;
+                    }
+                    part.resize(size, 1);
+                    parts.push(part);
+                }
+                assert!(parts.len() > 100, "{}", parts.len());
+                black_box(parts);
+            }
+        }
+        "no memory" => {
+            black_box(vec![1_u8; 2 * LITTLE_MEMORY]);
+        }
+        "return memory" => {
+            // Small parts, which are in an arena and not in mappings of their own.
+            let parts: Vec<_> = (0..RETURNED / 1000).map(|_| vec![1_u8; 1000]).collect();
+            let before = resident(other_file);
+            drop(black_box(parts));
+            let after = resident(other_file);
+            assert!(after + RETURNED / 2 < before, "{before} {after}");
+        }
         "open" => {
             let error = File::open("/dev/null").unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        "second end" => {
+            // SAFETY: the call has no preconditions.
+            SECOND.store(unsafe { libc::gettid() }, Ordering::SeqCst);
+            // The other thread is faster.
+            while !IS_ENDING.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            std::process::exit(2);
         }
         "panic" => panic!("the reason"),
         "abort" => std::process::abort(),
@@ -281,8 +400,31 @@ fn restricted_process() {
     let null = File::open("/dev/null").unwrap();
     let mut allowed = Allowed::common();
     allowed.add_for_file(libc::SYS_fdatasync, null.as_raw_fd());
-    let other = null.try_clone().unwrap();
+    let mut other = null.try_clone().unwrap();
+    match &*scenario {
+        "little memory" | "no memory" => {
+            let used = std::fs::read_to_string("/proc/self/statm").unwrap();
+            let used: usize = used.split(' ').next().unwrap().parse().unwrap();
+            let limit = (used * 4096 + LITTLE_MEMORY) as u64;
+            let limit = libc::rlimit {
+                rlim_cur: limit,
+                rlim_max: limit,
+            };
+            // SAFETY: the kernel only reads the limit.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) }, 0);
+        }
+        "return memory" => {
+            other = File::open("/proc/self/statm").unwrap();
+            allowed.add_for_file(libc::SYS_pread64, other.as_raw_fd());
+        }
+        _ => {}
+    }
     let thread = spawn("restricted", allowed, move || act(&scenario, &other)).unwrap();
+    if std::env::var(SCENARIO).unwrap() == "second end" {
+        // SAFETY: the function has the right type and does not unwind.
+        assert_eq!(unsafe { libc::atexit(wait_for_second_end) }, 0);
+        std::process::exit(FINISHED);
+    }
     let code = match thread.join() {
         Ok(()) => FINISHED,
         Err(_) => PANICKED,
@@ -350,7 +492,14 @@ fn a_forbidden_call_ends_the_process() {
 
 #[test]
 fn everything_a_thread_needs_is_allowed() {
-    for scenario in ["memory", "waits", "open"] {
+    for scenario in [
+        "memory",
+        "little memory",
+        "return memory",
+        "waits",
+        "open",
+        "second end",
+    ] {
         let (status, text) = run(scenario, "0");
         assert_eq!(status.code(), Some(FINISHED), "{scenario}: {text}");
     }
@@ -363,12 +512,23 @@ fn the_allocator_can_have_other_settings() {
         "glibc.mem.decorate_maps=1",
         "glibc.malloc.hugetlb=1",
         "glibc.malloc.hugetlb=2",
+        // With more than one arena, and if it calculates the number, the allocator tries to open
+        // files. It has to go on without them.
+        "glibc.malloc.arena_max=1",
+        "glibc.malloc.arena_max=2",
+        "glibc.malloc.arena_max=0",
     ] {
         for (scenario, backtrace, code) in [
             ("memory", "0", FINISHED),
+            ("little memory", "0", FINISHED),
+            ("return memory", "0", FINISHED),
             ("waits", "0", FINISHED),
             ("panic", "full", PANICKED),
         ] {
+            if setting == "glibc.malloc.hugetlb=2" && scenario == "return memory" {
+                // The allocator keeps more memory then, so there is no fixed limit to compare.
+                continue;
+            }
             let variables = [("RUST_BACKTRACE", backtrace), ("GLIBC_TUNABLES", setting)];
             let (status, text) = run_with(scenario, &variables);
             assert_eq!(status.code(), Some(code), "{setting} {scenario}: {text}");
@@ -387,6 +547,7 @@ fn a_thread_can_report_its_errors() {
     }
     for (scenario, reason) in [
         ("abort", ""),
+        ("no memory", "memory allocation of"),
         ("stack", "has overflowed its stack"),
         ("broken heap", "invalid pointer"),
     ] {

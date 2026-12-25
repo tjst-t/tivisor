@@ -2,6 +2,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(clippy::undocumented_unsafe_blocks)]
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
 use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
@@ -74,9 +75,8 @@ Exit codes of run:
   130    SIGINT ended the VM
   134    tivisor ended itself with SIGABRT, because it could not continue after a panic
   143    SIGTERM ended the VM
-  159    The host ended tivisor with SIGSYS, because a thread for the devices or the
-         management API has made a forbidden system call; this is a defect of tivisor or
-         an attack
+  159    The host ended tivisor with SIGSYS, because a restricted thread has made a
+         forbidden system call; this is a defect of tivisor or an attack
 ";
 
 /// Exit code for a wrong command line. A failed command exits with 1.
