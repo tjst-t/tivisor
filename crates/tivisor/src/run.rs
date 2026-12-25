@@ -19,6 +19,7 @@ use tivisor::address_map::{AddressMap, LayoutError};
 use tivisor::api::{self, Server, SocketFile};
 use tivisor::control::{Event, ResetReason};
 use tivisor::host::{Host, HostError};
+use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::BootError;
 use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
 use tivisor::on_panic;
@@ -85,16 +86,18 @@ pub struct Arguments {
     nics: Vec<NicArgument>,
     /// The path of the socket for the management API.
     api: Option<PathBuf>,
+    /// Whether the process restricts itself before it handles anything of the guest.
+    isolation: bool,
 }
 
 impl Arguments {
     /// Reads the arguments after `run`. The error is a message for the user.
     pub fn parse(arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 7;
-        const READ_ONLY_DISK: usize = 8;
-        const NIC: usize = 9;
-        const NAMES: [&str; 10] = [
+        const DISK: usize = 8;
+        const READ_ONLY_DISK: usize = 9;
+        const NIC: usize = 10;
+        const NAMES: [&str; 11] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -102,6 +105,7 @@ impl Arguments {
             "--memory-mib",
             "--memory-allocation",
             "--api",
+            "--isolation",
             "--disk",
             "--read-only-disk",
             "--nic",
@@ -164,6 +168,7 @@ impl Arguments {
             memory,
             allocation,
             api,
+            isolation,
         ] = values;
         let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
         let kernel = required(kernel, "--kernel")?.into();
@@ -178,6 +183,12 @@ impl Arguments {
                     "--memory-allocation is on-demand or prepared, not {value:?}"
                 ));
             }
+        };
+        let isolation = match isolation {
+            None => true,
+            Some(value) if value == "on" => true,
+            Some(value) if value == "off" => false,
+            Some(value) => return Err(format!("--isolation is on or off, not {value:?}")),
         };
         if let Some(path) = &api {
             // With an empty path, the kernel would choose an address that everybody can use.
@@ -205,6 +216,7 @@ impl Arguments {
             disks,
             nics,
             api: api.map(PathBuf::from),
+            isolation,
         })
     }
 
@@ -703,8 +715,9 @@ fn create(
     serial: Output,
     messages: Output,
     backtraces: &Backtraces,
+    isolation: &Isolation,
 ) -> Result<Machine, String> {
-    let host = Host::open().map_err(|e| describe_host(&e))?;
+    let mut host = Host::open().map_err(|e| describe_host(&e))?;
     let bits = host.guest_address_bits().map_err(|e| e.to_string())?;
     let unknown = describe_unknown(&host.hidden_features().map_err(|e| e.to_string())?);
     // Before the files are read, because their limit depends on it.
@@ -724,8 +737,9 @@ fn create(
     let nics = nics.collect::<Result<Vec<_>, _>>()?;
     drop(files);
     backtraces.wait_until_ready().map_err(|e| e.to_string())?;
-    // From here on, no thread opens a file, also not for the VMs after a reset (D-42).
-    // Only the C library can still do that if the user wants more than one arena.
+    // From here on, no thread can open a file, also not for the VMs after a reset (D-41, D-42).
+    // Everything that comes from the guest, or could, is only used after this.
+    isolation.restrict(&mut host).map_err(|e| e.to_string())?;
     #[cfg(test)]
     defects::before_vm();
     // Whoever has started this command learns at once that the VM has failed.
@@ -811,6 +825,51 @@ fn create_socket(path: Option<&Path>) -> Result<Option<(UnixListener, SocketFile
     Ok(Some(socket))
 }
 
+/// Lets all threads that are created from now on restrict themselves. The main thread does that later,
+/// see [`create`].
+fn begin_isolation(arguments: &Arguments, socket: Option<&SocketFile>) -> io::Result<Isolation> {
+    if !arguments.isolation {
+        return Ok(Isolation::off());
+    }
+    Isolation::begin(&Uses {
+        socket,
+        disks: !arguments.disks.is_empty(),
+        nics: !arguments.nics.is_empty(),
+    })
+}
+
+/// What the user should know about the protection of the host from the guest. Nothing if all of it
+/// is there.
+fn isolation_warnings(isolation: &Isolation, arguments: &Arguments) -> Vec<String> {
+    let mut warnings = Vec::new();
+    // SAFETY: the call has no memory operand and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        warnings.push(
+            "warning: TiVisor runs as root and does not need that; if a guest takes over this \
+             process, it can do more damage than with a normal user"
+                .into(),
+        );
+    }
+    if !arguments.isolation {
+        warnings.push(
+            "warning: --isolation off: if a guest takes over this process, it can do everything \
+             that this user can do on the host; use this only to find the reason of a problem"
+                .into(),
+        );
+    }
+    if let Some(e) = isolation.landlock_error() {
+        let mut text = format!(
+            "warning: this host does not support Landlock ({e}); the files of the host are only \
+             protected by the list of system calls"
+        );
+        if let Some(path) = &arguments.api {
+            text.push_str(&format!(", and the socket {path:?} stays there at the end"));
+        }
+        warnings.push(text);
+    }
+    warnings
+}
+
 /// Starts the management API.
 fn serve(listener: UnixListener, messages: Output) -> io::Result<Server> {
     Server::start(listener, move || {
@@ -841,6 +900,13 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
             socket.remove();
         }
     };
+    let isolation = match begin_isolation(arguments, socket.as_ref()) {
+        Ok(isolation) => isolation,
+        Err(e) => {
+            remove_socket();
+            return failed(&e);
+        }
+    };
     let start = || {
         let (stdout, stderr) = (duplicate(io::stdout())?, duplicate(io::stderr())?);
         // Otherwise each of them has lines of its own.
@@ -851,6 +917,9 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
             Line::default()
         };
         let messages = Output::new(stderr, Format::Raw, line, None)?;
+        for warning in isolation_warnings(&isolation, arguments) {
+            messages.message(&warning);
+        }
         let backtraces = panics::report_to(messages.clone())?;
         let format = if io::stdout().is_terminal() {
             Format::Escaped
@@ -858,7 +927,8 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
             Format::Raw
         };
         let serial = Output::new(stdout, format, serial_line, Some(messages.clone()))?;
-        let interruption = handle_signals(signals, messages.clone(), socket.clone())?;
+        let removable = socket.clone().filter(|_| isolation.can_remove_socket());
+        let interruption = handle_signals(signals, messages.clone(), removable)?;
         // It serves until the process ends.
         let server = listener.map(|listener| serve(listener, messages.clone()));
         let server = server.transpose()?;
@@ -881,11 +951,14 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
             &backtraces,
             serial,
             &interruption,
+            &isolation,
         )
     };
     // A panic has already caused a message, and a signal uses the same exit code.
     let code = catch_unwind(AssertUnwindSafe(run)).unwrap_or(EXIT_FAILED);
-    remove_socket();
+    if isolation.main_can_remove_socket() {
+        remove_socket();
+    }
     backtraces.finish(limit(panics::BACKTRACE_TIMEOUT));
     messages.finish(limit(MESSAGE_TIMEOUT));
     code
@@ -900,6 +973,7 @@ fn run_vm(
     backtraces: &Backtraces,
     serial: Output,
     interruption: &Mutex<Interruption>,
+    isolation: &Isolation,
 ) -> u8 {
     let mut machine = match create(
         arguments,
@@ -907,6 +981,7 @@ fn run_vm(
         serial.clone(),
         messages.clone(),
         backtraces,
+        isolation,
     ) {
         Ok(machine) => machine,
         Err(e) => {
@@ -1053,6 +1128,7 @@ mod tests {
                 .map(|value| NicArgument::parse(value).unwrap())
                 .into(),
             api: Some("s".into()),
+            isolation: false,
         };
         let result = parse(&[
             "--nic=t,02:00:00:00:00:01",
@@ -1073,12 +1149,14 @@ mod tests {
             "--nic",
             "a,02:00:00:00:00:02",
             "--api=s",
+            "--isolation=off",
         ]);
         assert_eq!(result, Ok(expected));
         let result = parse(&["--kernel", "k", "--cpus", "1", "--memory-mib", "64"]).unwrap();
         assert_eq!((result.initramfs, result.command_line), (None, "".into()));
         assert_eq!(result.allocation, RamAllocation::OnDemand);
         assert_eq!(result.api, None);
+        assert!(result.isolation);
     }
 
     #[test]
@@ -1097,6 +1175,7 @@ mod tests {
                 "--memory-allocation is on-demand or prepared",
             ),
             (&["--cmdline", "--cpus"], "--cmdline needs a value, but"),
+            (&["--isolation=no"], "--isolation is on or off, not \"no\""),
         ] {
             let error = parse(&[&complete, extra].concat()).unwrap_err();
             assert!(error.starts_with(message), "{error}");

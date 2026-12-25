@@ -25,4 +25,5 @@ mod socket;
 mod tests;
 
 pub use server::Server;
+pub(crate) use server::add_calls;
 pub use socket::{MAX_PATH, SocketFile, create_socket};

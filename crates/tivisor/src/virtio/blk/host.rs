@@ -38,7 +38,7 @@ const BLKDISCARD: libc::Ioctl = 0x1277;
 /// The system calls for the operations below, only on this file.
 pub(super) fn allowed(file: BorrowedFd<'_>) -> Allowed {
     let file = file.as_raw_fd();
-    let mut allowed = Allowed::common();
+    let mut allowed = Allowed::common().always();
     for call in [
         libc::SYS_preadv2,
         libc::SYS_pwritev2,

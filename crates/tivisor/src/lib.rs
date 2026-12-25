@@ -45,6 +45,9 @@ mod host_files;
 mod host_work;
 pub mod interrupts;
 mod ioapic;
+// Public only for the command `tivisor`.
+#[doc(hidden)]
+pub mod isolation;
 #[expect(
     dead_code,
     unused_imports,

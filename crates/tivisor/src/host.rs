@@ -25,6 +25,7 @@ use kvm_ioctls::Kvm;
 
 use crate::cpuid::{self, HiddenFeatures};
 use crate::host_files::HostFiles;
+use crate::isolation;
 use crate::vm::{VmError, kvm_error};
 
 const KVM_PATH: &CStr = c"/dev/kvm";
@@ -234,12 +235,14 @@ pub struct CheckItem {
     pub found: String,
     /// Whether the requirement is met.
     pub ok: bool,
+    /// Whether nothing works without it.
+    pub required: bool,
 }
 
 /// Result of checking every requirement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostReport {
-    /// All requirements, met or not.
+    /// All requirements, met or not, and what is only better to have.
     pub items: Vec<CheckItem>,
 }
 
@@ -258,6 +261,7 @@ impl HostReport {
                 purpose: "oldest supported host kernel",
                 found: kernel_release.to_owned(),
                 ok: parse_kernel_version(kernel_release).is_some_and(|v| v >= MIN_KERNEL),
+                required: true,
             },
             CheckItem {
                 name: "KVM API version 12",
@@ -265,6 +269,7 @@ impl HostReport {
                 purpose: "stable KVM API",
                 found: api_version.to_string(),
                 ok: u32::try_from(api_version) == Ok(KVM_API_VERSION),
+                required: true,
             },
         ];
         items.extend(REQUIREMENTS.iter().map(|r| {
@@ -278,6 +283,7 @@ impl HostReport {
                     Expect::Flags(flags) => format!("{value:#x} (needs {flags:#x})"),
                 },
                 ok: r.expect.is_met_by(value),
+                required: true,
             }
         }));
         Self { items }
@@ -285,7 +291,7 @@ impl HostReport {
 
     /// Requirements that the host does not meet.
     pub fn missing(&self) -> impl Iterator<Item = &CheckItem> {
-        self.items.iter().filter(|i| !i.ok)
+        self.items.iter().filter(|i| i.required && !i.ok)
     }
 
     /// Whether every requirement is met.
@@ -302,7 +308,11 @@ impl fmt::Display for HostReport {
             "STATUS", "FEATURE", "SPEC", "PURPOSE"
         )?;
         for i in &self.items {
-            let status = if i.ok { "ok" } else { "MISSING" };
+            let status = match (i.ok, i.required) {
+                (true, _) => "ok",
+                (false, true) => "MISSING",
+                (false, false) => "absent",
+            };
             writeln!(
                 f,
                 "{status:<8} {:<30} {:<15} {:<37} {}",
@@ -366,9 +376,10 @@ impl Host {
     fn open_at(kvm_path: &CStr) -> Result<Self, HostError> {
         let kvm = Kvm::new_with_path(kvm_path).map_err(HostError::OpenKvm)?;
         let release = std::fs::read_to_string(OS_RELEASE_PATH).map_err(HostError::KernelRelease)?;
-        let report = HostReport::evaluate(release.trim(), kvm.get_api_version(), |cap| {
+        let mut report = HostReport::evaluate(release.trim(), kvm.get_api_version(), |cap| {
             kvm.check_extension_raw(c_ulong::from(cap))
         });
+        report.items.extend(isolation::check_host());
         if report.is_ok() {
             Ok(Self {
                 kvm,
@@ -386,6 +397,13 @@ impl Host {
 
     pub(crate) fn files(&self) -> &Arc<HostFiles> {
         &self.files
+    }
+
+    /// Opens the file about the pages of this process again, with the privileges that it has now.
+    /// Only for the time before the first VM.
+    pub(crate) fn open_page_map(&mut self) {
+        let files = Arc::get_mut(&mut self.files).expect("no VM uses the files yet");
+        files.pagemap = HostFiles::open_page_map();
     }
 
     /// Lets the next VMs use other files.

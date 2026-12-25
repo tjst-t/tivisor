@@ -43,7 +43,7 @@ impl Closer {
         let waiting = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&waiting);
         // It only waits and closes. Everything needs these calls.
-        seccomp::spawn("api-close", Allowed::common(), move || {
+        seccomp::spawn("api-close", Allowed::common().always(), move || {
             for descriptor in descriptors {
                 drop(descriptor);
                 counter.fetch_sub(1, Ordering::Release);

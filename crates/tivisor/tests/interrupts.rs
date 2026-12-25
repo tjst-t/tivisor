@@ -597,19 +597,23 @@ fn a_delayed_interrupt_uses_a_vector_that_the_guest_changed_during_the_delay() {
     let (on_interrupt, vectors) = reporting(&source);
     let code = [enable_lapic(), change_vector()];
     run(vm, &code, on_interrupt, move || {
-        source.request(COUNT);
         let mut changes = 0;
-        let mut last = VECTOR;
-        for i in 0..COUNT {
-            let vector = vectors.recv_timeout(TIMEOUT);
-            let vector = vector.unwrap_or_else(|e| panic!("after {i} interrupts: {e}"));
-            assert!([VECTOR, VECTOR + 1].contains(&vector), "{vector:#x}");
-            changes += u32::from(vector != last);
-            last = vector;
-        }
-        assert!(vectors.recv_timeout(WATCH).is_err());
-        // There are six delays. On a busy host, the guest may not run during some of them.
-        assert!(changes >= 1);
+        // There are six delays in a round. On a busy host, the guest may not run during any of
+        // them.
+        wait_until("the guest changes the vector during a delay", || {
+            source.request(COUNT);
+            // Between the rounds, the guest can change the vector without a delay.
+            let mut last = None;
+            for i in 0..COUNT {
+                let vector = vectors.recv_timeout(TIMEOUT);
+                let vector = vector.unwrap_or_else(|e| panic!("after {i} interrupts: {e}"));
+                assert!([VECTOR, VECTOR + 1].contains(&vector), "{vector:#x}");
+                changes += u32::from(last.is_some_and(|last| last != vector));
+                last = Some(vector);
+            }
+            assert!(vectors.recv_timeout(WATCH).is_err());
+            changes > 0
+        });
         println!("{changes} changes");
     });
 }

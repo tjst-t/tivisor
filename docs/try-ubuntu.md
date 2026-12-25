@@ -1,6 +1,6 @@
 # Trying TiVisor with Ubuntu
 
-`scripts/try-ubuntu.sh` runs the official cloud image of Ubuntu 24.04 with TiVisor, and logs in to it with SSH. Use it to try TiVisor, not for guests that you do not trust or for data that you cannot lose: the isolation of the process from the host is not finished.
+`scripts/try-ubuntu.sh` runs the official cloud image of Ubuntu 24.04 with TiVisor, and logs in to it with SSH. Use it to try TiVisor, not for guests that you do not trust or for data that you cannot lose: TiVisor is new, and so is the isolation of its process from the host.
 
 ## Start
 

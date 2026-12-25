@@ -986,37 +986,18 @@ fn prepared_ram_is_possible_after_a_reset() {
     assert!(!errors.contains("error:"), "{errors}");
 }
 
-/// How many arenas of the C library a process has besides the first one. Each has 64 MiB of
-/// addresses, which begin at a multiple of that, and only the first part is in use.
-fn other_arenas(process: &Process) -> usize {
-    const SIZE: u64 = 64 << 20;
-    let maps = fs::read_to_string(format!("/proc/{}/maps", process.0.id())).unwrap();
-    let mut parts = Vec::new();
-    for line in maps.lines() {
-        let mut fields = line.split_whitespace();
-        let (start, end) = fields.next().unwrap().split_once('-').unwrap();
-        let [start, end] = [start, end].map(|n| u64::from_str_radix(n, 16).unwrap());
-        parts.push((start, end, fields.next().unwrap().to_owned()));
-    }
-    let is_arena = |pair: &&[(u64, u64, String)]| {
-        let [(start, middle, used), (next, end, unused)] = pair else {
-            unreachable!();
-        };
-        (&**used, &**unused) == ("rw-p", "---p")
-            && middle == next
-            && start % SIZE == 0
-            && end - start == SIZE
-    };
-    parts.windows(2).filter(is_arena).count()
-}
-
 /// With several, threads open files of the host while the VM runs. A choice of the user is kept.
+///
+/// Each arena besides the first one has 64 MiB of addresses. The process protects its memory, so
+/// that only the sum of all its addresses is visible.
 #[test]
 fn there_is_one_arena_unless_the_user_wants_more() {
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(wait()));
     let tunables = |value| Some(("GLIBC_TUNABLES", value));
+    let mut with_one = None;
     for (variable, limit) in [
+        (Some(("MALLOC_ARENA_MAX", "1")), 1),
         (None, 1),
         (Some(("MALLOC_ARENA_MAX", "8")), 8),
         (tunables("glibc.malloc.arena_max=8"), 8),
@@ -1036,7 +1017,11 @@ fn there_is_one_arena_unless_the_user_wants_more() {
         command.envs(variable);
         let mut process = Process::start(&mut command);
         let output = wait_until_ready(&mut process, 1);
-        let count = other_arenas(&process);
+        let status = format!("/proc/{}/status", process.0.id());
+        let addresses = kib(&status, "VmSize:").unwrap();
+        let with_one = *with_one.get_or_insert(addresses);
+        // The rest differs by much less.
+        let count = (addresses + (32 << 10)).saturating_sub(with_one) / (64 << 10);
         assert_eq!(count > 0, limit > 1, "{variable:?}: {count}");
         assert!(count < limit, "{variable:?}: {count}");
         process.signal(libc::SIGTERM);
@@ -1091,7 +1076,23 @@ fn inherited_descriptors_are_closed() {
 #[test]
 fn paths_can_mean_inherited_descriptors() {
     let files = disk_directory();
-    let disk = File::open(files.file("disk", &[0; 4096])).unwrap();
+    let path = files.file("disk", &[0; 4096]);
+    let descriptors =
+        |process: &Process| fs::metadata(format!("/proc/{}/fd", process.0.id())).unwrap();
+
+    // The same with other paths.
+    let mut command = run(&files.file("kernel", &bzimage(wait())), 1);
+    for _ in 0..3 {
+        command.arg("--read-only-disk").arg(&path);
+    }
+    let mut process = Process::start(&mut command);
+    let output = wait_until_ready(&mut process, 1);
+    let expected = descriptors(&process).len();
+    process.signal(libc::SIGTERM);
+    assert_eq!(process.finish().0, Some(143));
+    join(output);
+
+    let disk = File::open(path).unwrap();
     let (reader, mut writer) = io::pipe().unwrap();
     let mut command = run("/dev/fd/960".as_ref(), 1);
     // One is given twice, and the next number is needed too.
@@ -1109,10 +1110,7 @@ fn paths_can_mean_inherited_descriptors() {
     drop(writer);
     let output = wait_until_ready(&mut process, 1);
     assert_eq!(join(read(reader)), []);
-    for number in [950, 951, 960] {
-        let link = format!("/proc/{}/fd/{number}", process.0.id());
-        assert!(fs::symlink_metadata(&link).is_err(), "{link}");
-    }
+    assert_eq!(descriptors(&process).len(), expected);
     process.signal(libc::SIGTERM);
     let (code, _, errors) = process.finish();
     assert_eq!(code, Some(143), "{errors}");
@@ -1390,18 +1388,34 @@ fn a_second_signal_ends_the_process_at_once() {
     );
 }
 
+/// The directory in `/proc` of a thread.
+struct Task(PathBuf);
+
+impl Task {
+    /// The state, and the time of the host's CPUs that the thread has used, in units of 10 ms.
+    fn state_and_time(&self) -> (char, u64) {
+        let text = fs::read_to_string(self.0.join("stat")).unwrap();
+        // The name is before this.
+        let fields: Vec<_> = text[text.rfind(')').unwrap() + 2..].split(' ').collect();
+        let time = [11, 12].map(|i| fields[i].parse::<u64>().unwrap());
+        (fields[0].parse().unwrap(), time.iter().sum())
+    }
+}
+
+/// The threads with names that begin like this.
+fn threads(process: &Process, name: &str) -> Vec<Task> {
+    let tasks = fs::read_dir(format!("/proc/{}/task", process.0.id())).unwrap();
+    let tasks = tasks.map(|task| Task(task.unwrap().path()));
+    // A thread can end while this looks at it.
+    tasks
+        .filter(|task| fs::read_to_string(task.0.join("comm")).is_ok_and(|n| n.starts_with(name)))
+        .collect()
+}
+
 /// Waits until only `count` threads of vCPUs or fewer are left.
 fn wait_for_vcpus(process: &Process, count: usize) {
-    let tasks = PathBuf::from(format!("/proc/{}/task", process.0.id()));
-    let vcpus = || {
-        let tasks = fs::read_dir(&tasks).unwrap();
-        let names = tasks.map(|task| fs::read_to_string(task.unwrap().path().join("comm")));
-        // A thread can end while this looks at it.
-        let names = names.filter(|name| name.as_ref().is_ok_and(|n| n.starts_with("vcpu")));
-        names.count()
-    };
     let start = Instant::now();
-    while vcpus() > count {
+    while threads(process, "vcpu").len() > count {
         assert!(start.elapsed() < TIMEOUT, "the VM does not end");
         thread::sleep(Duration::from_micros(100));
     }
@@ -2142,14 +2156,13 @@ fn a_large_request_does_not_delay_the_end() {
         let was_in_progress = (0..20).any(|_| {
             let mut process = Process::start(run(&kernel, 1).arg(option).arg(&disk));
             let output = wait_until_ready(&mut process, 1);
-            let read = || {
-                let text = fs::read_to_string(format!("/proc/{}/io", process.0.id())).unwrap();
-                let line = text.lines().find_map(|line| line.strip_prefix("rchar: "));
-                line.unwrap().parse::<u64>().unwrap()
-            };
-            wait_until("the request", || read() > 64 << 20);
+            // Without the request, the threads do nothing. The whole one takes much longer.
+            // Any of the threads can get it.
+            let disk = threads(&process, "disk");
+            let states = || disk.iter().map(Task::state_and_time);
+            wait_until("the request", || states().map(|s| s.1).sum::<u64>() >= 2);
             let start = Instant::now();
-            let was_in_progress = read() < 2 << 30;
+            let was_in_progress = states().any(|(state, _)| state != 'S');
             signals.iter().for_each(|&signal| process.signal(signal));
             let (code, _, errors) = process.finish();
             let took = start.elapsed();
@@ -2189,4 +2202,152 @@ fn a_guest_without_a_writable_disk_is_not_asked() {
     let (code, _, errors) = process.finish();
     assert_eq!((code, &*errors), (Some(143), "SIGTERM ended the VM\n"));
     assert_eq!(join(output), b"");
+}
+
+/// Lets this system call fail, as if the kernel did not know it. If `flags` are given, only with
+/// this third argument. This needs no privilege.
+fn refuse(command: &mut Command, call: libc::c_long, flags: Option<u32>) {
+    let instruction = |code: u32, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let ret = libc::BPF_RET | libc::BPF_K;
+    // The number of the call is at the start of `seccomp_data`, and the arguments are after 16
+    // bytes.
+    let mut program = vec![
+        instruction(load, 0, 0),
+        instruction(equal, if flags.is_some() { 3 } else { 1 }, call as u32),
+    ];
+    if let Some(flags) = flags {
+        program.push(instruction(load, 0, 16 + 2 * 8));
+        program.push(instruction(equal, 1, flags));
+    }
+    let error = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+    program.push(instruction(ret, 0, error));
+    program.push(instruction(ret, 0, libc::SECCOMP_RET_ALLOW));
+    let prctl = |option, value: libc::c_ulong, pointer: *const libc::sock_fprog| {
+        // SAFETY: the pointer is null or valid, and the kernel only reads.
+        match unsafe { libc::prctl(option, value, pointer, 0_u64, 0_u64) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    // SAFETY: the function only makes two system calls, which are allowed after a fork.
+    unsafe {
+        command.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: program.len() as u16,
+                filter: program.as_ptr().cast_mut(),
+            };
+            prctl(libc::PR_SET_NO_NEW_PRIVS, 1, std::ptr::null())?;
+            let filter = libc::SECCOMP_MODE_FILTER.into();
+            prctl(libc::PR_SET_SECCOMP, filter, &program)
+        })
+    };
+}
+
+/// Without Landlock, the list of system calls still protects the files. But it cannot tell which
+/// file is removed.
+#[test]
+fn a_host_without_landlock_only_causes_a_warning() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(power_off()));
+    let socket = files.0.join("api");
+    let call = libc::SYS_landlock_create_ruleset;
+    for with_api in [false, true] {
+        let mut command = run(&kernel, 1);
+        if with_api {
+            command.arg("--api").arg(&socket);
+        }
+        refuse(&mut command, call, None);
+        let (code, _, errors) = Process::start(&mut command).finish();
+        assert_eq!(code, Some(0), "{errors}");
+        assert_eq!(errors.lines().count(), 1, "{errors}");
+        let begin = "warning: this host does not support Landlock (Function not implemented";
+        assert!(errors.starts_with(begin), "{errors}");
+        assert_eq!(errors.contains("stays there"), with_api, "{errors}");
+        assert_eq!(socket.exists(), with_api);
+    }
+    // The process still has all its possibilities if it fails before the VM exists.
+    fs::remove_file(&socket).unwrap();
+    let mut command = run(&files.0.join("absent"), 1);
+    command.arg("--api").arg(&socket);
+    refuse(&mut command, call, None);
+    let (code, _, errors) = Process::start(&mut command).finish();
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(errors.contains("absent"), "{errors}");
+    assert!(!socket.exists());
+
+    let mut command = tivisor(&["check"]);
+    refuse(&mut command, call, None);
+    let (code, output, errors) = Process::start(&mut command).finish();
+    assert_eq!((code, &*errors), (Some(0), ""), "{output}");
+    let line = output.lines().find(|line| line.contains("Landlock"));
+    let line = line.unwrap();
+    assert!(line.starts_with("absent "), "{line}");
+    assert!(line.contains("Function not implemented"), "{line}");
+}
+
+/// Only a host that does not support Landlock at all is a reason to go on without it.
+#[test]
+fn a_failure_of_landlock_is_an_error() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(power_off()));
+    let socket = files.0.join("api");
+    for (call, message) in [
+        (libc::SYS_landlock_create_ruleset, "prepare the restriction"),
+        (libc::SYS_landlock_add_rule, "find the directory"),
+        (libc::SYS_landlock_restrict_self, "restrict the files"),
+    ] {
+        let mut command = run(&kernel, 1);
+        command.arg("--api").arg(&socket);
+        // With another value, the first one asks for the version.
+        let flags = (call == libc::SYS_landlock_create_ruleset).then_some(0);
+        refuse(&mut command, call, flags);
+        let (code, output, errors) = Process::start(&mut command).finish();
+        assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+        assert!(errors.contains(message), "{errors}");
+        assert!(!socket.exists());
+    }
+}
+
+#[test]
+fn a_host_without_seccomp_is_an_error() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(power_off()));
+    let socket = files.0.join("api");
+    let call = libc::SYS_seccomp;
+    let mut command = run(&kernel, 1);
+    command.arg("--api").arg(&socket);
+    refuse(&mut command, call, None);
+    let (code, output, errors) = Process::start(&mut command).finish();
+    assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+    assert!(errors.contains("(seccomp): Function not"), "{errors}");
+    assert!(!socket.exists());
+
+    let mut command = tivisor(&["check"]);
+    refuse(&mut command, call, None);
+    let (code, output, errors) = Process::start(&mut command).finish();
+    assert_eq!(code, Some(1), "{output}");
+    assert!(errors.starts_with("error: "), "{errors}");
+    let line = output.lines().find(|line| line.contains("seccomp filters"));
+    assert!(line.unwrap().starts_with("MISSING "), "{output}");
+}
+
+#[test]
+fn the_user_is_warned_without_the_isolation() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(power_off()));
+    for (argument, is_warned) in [("--isolation=on", false), ("--isolation=off", true)] {
+        let mut command = run(&kernel, 1);
+        let (code, _, errors) = Process::start(command.arg(argument)).finish();
+        assert_eq!(code, Some(0), "{errors}");
+        let is_warning = errors.starts_with("warning: --isolation off: ");
+        assert_eq!(is_warning, is_warned, "{errors}");
+        assert_eq!(errors.lines().count(), is_warned.into(), "{errors}");
+    }
 }

@@ -433,7 +433,7 @@ struct Kept {
 
 /// The system calls of the thread.
 fn allowed(tap: libc::c_int) -> Allowed {
-    let mut allowed = Allowed::common();
+    let mut allowed = Allowed::common().always();
     allowed.add(
         libc::SYS_ioctl,
         [
@@ -546,6 +546,11 @@ mod tests {
             assert_eq!(limit.take(ms(100_000)), Ok(()));
         }
         assert_eq!(limit.take(ms(100_000)), Err(ms(100_100)));
+    }
+
+    #[test]
+    fn the_process_has_all_calls_of_the_thread() {
+        crate::isolation::tests::check_list_of_nics(&allowed(7));
     }
 
     #[test]

@@ -46,10 +46,15 @@ impl Allowed {
         }
     }
 
-    pub(crate) fn permits<const N: usize>(&self, call: libc::c_long, arguments: [u64; N]) -> bool {
+    /// What the kernel does for a call, for example `SECCOMP_RET_ALLOW`.
+    pub(crate) fn action_of<const N: usize>(&self, call: libc::c_long, arguments: [u64; N]) -> u32 {
         let mut all = [0; 6];
         all[..N].copy_from_slice(&arguments);
-        match self.action(X86_64, call as u32, all) {
+        self.action(X86_64, call as u32, all)
+    }
+
+    pub(crate) fn permits<const N: usize>(&self, call: libc::c_long, arguments: [u64; N]) -> bool {
+        match self.action_of(call, arguments) {
             libc::SECCOMP_RET_ALLOW => true,
             libc::SECCOMP_RET_KILL_PROCESS => false,
             action => panic!("unexpected action {action:#x}"),
@@ -136,7 +141,8 @@ fn only_the_calls_in_the_list_are_allowed() {
         assert!(!allowed.permits(call, []));
     }
     // Everything else.
-    let listed = |call| allowed.0.iter().any(|rule| rule.call == call);
+    let rules = || allowed.rules.iter().chain(&allowed.refused);
+    let listed = |call| rules().any(|rule| rule.call == call);
     for call in (0..1000).filter(|&call| !listed(call)) {
         assert!(!allowed.permits(call, []), "{call}");
     }
@@ -151,6 +157,82 @@ fn only_the_calls_in_the_list_are_allowed() {
             );
         }
     }
+}
+
+#[test]
+fn an_exception_is_stronger_than_a_refusal() {
+    let mut allowed = Allowed::common();
+    let refused = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
+    assert_eq!(allowed.action_of(libc::SYS_statx, [1]), refused);
+    assert_eq!(
+        allowed.action_of(libc::SYS_uname, [1]),
+        libc::SECCOMP_RET_KILL_PROCESS
+    );
+    allowed.add(libc::SYS_statx, [Argument::HasOneOf(0, 6)]);
+    allowed.add(libc::SYS_uname, [Argument::HasOneOf(0, 6)]);
+    allowed.refuse(libc::SYS_uname, libc::ENOSYS);
+    for (value, is_allowed) in [
+        (0, false),
+        (1, false),
+        (2, true),
+        (5, true),
+        (6 << 32, false),
+    ] {
+        for (call, error) in [
+            (libc::SYS_statx, libc::EACCES),
+            (libc::SYS_uname, libc::ENOSYS),
+        ] {
+            let expected = match is_allowed {
+                true => libc::SECCOMP_RET_ALLOW,
+                false => libc::SECCOMP_RET_ERRNO | error as u32,
+            };
+            assert_eq!(allowed.action_of(call, [value]), expected, "{call} {value}");
+        }
+    }
+}
+
+/// This is how the list of the process is compared with those of its threads.
+#[test]
+fn what_a_list_lacks_is_known() {
+    const CALL: libc::c_long = libc::SYS_ioctl;
+    let list = |rules: &[&[Argument]]| {
+        let rule = |conditions: &&[Argument]| Rule {
+            call: CALL,
+            conditions: conditions.to_vec(),
+            action: libc::SECCOMP_RET_ALLOW,
+        };
+        Allowed {
+            rules: rules.iter().map(rule).collect(),
+            ..Allowed::common()
+        }
+    };
+    let [first, second] = [Argument::Is(0, 7), Argument::Is(1, 8)];
+    let long = Argument::LongIs(1, 8);
+    let whole: &[&[Argument]] = &[&[]];
+    for (own, other, is_missing) in [
+        (whole, whole, false),
+        (whole, &[&[first]], false),
+        (&[&[first]], whole, true),
+        (&[&[first]], &[&[first]], false),
+        (&[&[first]], &[&[first, second]], false),
+        (&[&[first, second]], &[&[first]], true),
+        (&[&[first, second]], &[&[second, first]], false),
+        (&[&[first], &[second]], &[&[second]], false),
+        (&[&[first]], &[&[first], &[second]], true),
+        // The longer comparison is the stricter one.
+        (&[&[second]], &[&[long]], false),
+        (&[&[long]], &[&[second]], true),
+        (&[&[Argument::LongIs(1, 9)]], &[&[long]], true),
+        (&[&[Argument::Is(2, 8)]], &[&[long]], true),
+    ] {
+        let missing = list(own).missing(&list(other));
+        assert_eq!(!missing.is_empty(), is_missing, "{own:?} {other:?}");
+    }
+    let other = Allowed {
+        rules: Vec::new(),
+        ..Allowed::common()
+    };
+    assert_eq!(other.missing(&list(&[&[first]])).len(), 1);
 }
 
 /// The threads that send interrupts, and stop vCPUs, can do nothing else with a VM.

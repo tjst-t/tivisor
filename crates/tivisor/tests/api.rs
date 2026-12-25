@@ -1,7 +1,6 @@
 //! The socket of `tivisor run --api`, with the real program. What does not need a VM is tested
 //! in `src/api/tests.rs`.
 
-use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -200,33 +199,24 @@ impl Vmm {
         format!("/proc/{}/{name}", self.process.id()).into()
     }
 
-    /// The numbers of the open descriptors.
-    fn descriptors(&self) -> BTreeSet<u64> {
-        let entries = fs::read_dir(self.proc("fd")).unwrap();
-        entries
-            .map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap())
-            .collect()
+    /// The number of open descriptors. What they are of is not visible to other processes, because
+    /// the process protects its memory.
+    fn descriptors(&self) -> u64 {
+        fs::metadata(self.proc("fd")).unwrap().len()
     }
 
-    /// What the open descriptors are of, as `/proc` names it.
-    fn files(&self) -> Vec<String> {
-        let links = self.descriptors().into_iter();
-        // Some can be closed in the meantime.
-        links
-            .filter_map(|number| fs::read_link(self.proc(&format!("fd/{number}"))).ok())
-            .map(|link| link.to_string_lossy().into_owned())
-            .collect()
+    /// The sockets of the process: the one that listens, and one for each connection.
+    fn sockets(&self) -> usize {
+        let sockets = fs::read_to_string(self.proc("net/unix")).unwrap();
+        let path = self.socket.to_str().unwrap();
+        sockets.lines().filter(|line| line.ends_with(path)).count()
     }
 
-    /// The open descriptors when the VM runs and there is no connection.
+    /// The number of open descriptors when the VM runs and there is no connection.
     #[track_caller]
-    fn descriptors_without_clients(&mut self) -> BTreeSet<u64> {
+    fn descriptors_without_clients(&mut self) -> u64 {
         self.wait_for_guest();
-        // Only the one that listens is left.
-        self.wait_until("the connections are closed", |vmm| {
-            let files = vmm.files();
-            files.iter().filter(|f| f.starts_with("socket:")).count() == 1
-        });
+        self.wait_until("the connections are closed", |vmm| vmm.sockets() == 1);
         self.descriptors()
     }
 
@@ -493,8 +483,11 @@ fn without_the_argument_there_is_no_api() {
     for name in ["api", "api-close"] {
         assert_eq!(vmm.threads(name).len(), 0, "{name}");
     }
-    let files = vmm.files();
-    assert!(!files.iter().any(|f| f.starts_with("socket:")), "{files:?}");
+    assert_eq!(vmm.sockets(), 0);
+    let descriptors = vmm.descriptors();
+    let mut other = Vmm::start(&files.socket(), &files.kernel(tick()));
+    other.wait_for_guest();
+    assert!(other.descriptors() > descriptors);
 }
 
 /// The inode of a file that was removed can be used again. The one of the socket is not, also after
@@ -503,11 +496,16 @@ fn without_the_argument_there_is_no_api() {
 fn a_new_socket_after_a_removed_one_is_kept() {
     let files = Directory::new();
     let socket = files.socket();
-    let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
+    // Without the isolation, the test can see the descriptors.
+    let arguments = ["--isolation=off".as_ref(), "--api".as_ref(), &*socket];
+    let mut vmm = Vmm::start_with(&arguments, &socket, &files.kernel(tick()));
     vmm.first_connection();
     // The VMM has the file open. Its other descriptors do not name the path.
-    let is_open = vmm.files().iter().any(|file| Path::new(file) == socket);
-    assert!(is_open, "{:?}", vmm.files());
+    let entries = fs::read_dir(vmm.proc("fd")).unwrap();
+    let is_open = entries
+        .filter_map(|entry| fs::read_link(entry.unwrap().path()).ok())
+        .any(|file| file == socket);
+    assert!(is_open);
     fs::remove_file(&socket).unwrap();
     let _new = UnixListener::bind(&socket).unwrap();
     vmm.signal(libc::SIGTERM);
@@ -527,6 +525,7 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
 
     let mut client = connect();
     check_info(&mut client);
+    let connected = vmm.descriptors();
     for interface in [SERVICE, VM] {
         let request = format!(
             "{{\"method\":\"{SERVICE}.GetInterfaceDescription\",\
@@ -559,7 +558,7 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
             assert!(reply.starts_with(&expected), "{reply}");
             // On a busy host, too many could wait for that, and the next ones are refused.
             vmm.wait_until("the descriptors are closed", |vmm| {
-                !vmm.files().iter().any(|file| Path::new(file) == path)
+                vmm.descriptors() == connected
             });
         }
     }
@@ -599,11 +598,11 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
     check_info(&mut connect());
 }
 
-/// Waits until only these descriptors are open. The others are closed on another thread.
+/// Waits until only so many descriptors are open. The others are closed on another thread.
 #[track_caller]
-fn wait_for_descriptors(vmm: &mut Vmm, expected: &BTreeSet<u64>) {
+fn wait_for_descriptors(vmm: &mut Vmm, expected: u64) {
     vmm.wait_until("all descriptors are closed", |vmm| {
-        vmm.descriptors() == *expected
+        vmm.descriptors() == expected
     });
 }
 
@@ -622,7 +621,7 @@ fn no_request_leaves_a_descriptor_or_ends_the_process() {
     }
     for _ in 0..3 {
         send_every_request(&mut vmm, &files);
-        wait_for_descriptors(&mut vmm, &before);
+        wait_for_descriptors(&mut vmm, before);
     }
     vmm.wait_for_guest();
 }
@@ -652,7 +651,7 @@ fn disturb(vmm: &mut Vmm, seconds: u64) {
         // takes also have to be more than the buffer of a socket, by default 208 KiB.
         assert!(start.elapsed() >= Duration::from_secs(10));
         drop(clients);
-        wait_for_descriptors(vmm, &before);
+        wait_for_descriptors(vmm, before);
     }
 
     // Requests without a pause, and connections that end at once.
@@ -719,7 +718,7 @@ fn bad_clients_for_a_long_time() {
     for _ in 0..3 {
         disturb(&mut vmm, 60);
         send_every_request(&mut vmm, &files);
-        wait_for_descriptors(&mut vmm, &before);
+        wait_for_descriptors(&mut vmm, before);
     }
 }
 

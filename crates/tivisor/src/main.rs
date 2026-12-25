@@ -54,6 +54,9 @@ Arguments of run:
                       and root can connect. There must be nothing at the path yet. The
                       socket is removed at the end, but not if the process is killed. The
                       API can only describe itself so far.
+  --isolation on|off  Whether the process gives up access to the host before the VM starts
+                      (optional). off is only for finding the reason of a problem, and
+                      causes a warning. See the exit code 159.
 
 Only the standard streams stay open of what the process inherits, and what a FILE names as
 /dev/fd/N or /proc/self/fd/N, as shells do for <(command).
@@ -75,8 +78,9 @@ Exit codes of run:
   130    SIGINT ended the VM
   134    tivisor ended itself with SIGABRT, because it could not continue after a panic
   143    SIGTERM ended the VM
-  159    The host ended tivisor with SIGSYS, because a restricted thread has made a
-         forbidden system call; this is a defect of tivisor or an attack
+  159    The host ended tivisor with SIGSYS, because it has made a forbidden system
+         call; this is a defect of tivisor or an attack. If it is a defect, --isolation off
+         avoids it until there is a new version.
 ";
 
 /// Exit code for a wrong command line. A failed command exits with 1.

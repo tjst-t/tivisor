@@ -1,0 +1,489 @@
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+
+use super::*;
+
+const NOTHING: Parts = Parts {
+    disks: false,
+    nics: false,
+    api: false,
+    remove_socket: false,
+};
+const EVERYTHING: Parts = Parts {
+    disks: true,
+    nics: true,
+    api: true,
+    remove_socket: true,
+};
+
+/// The kernel uses the strictest list. So one of a thread that has more than the one of the
+/// process does not work.
+///
+/// Every start of a VM checks this too. This is for the threads that only a VM with network
+/// interfaces has, because they need a privilege.
+pub(crate) fn check_list_of_nics(allowed: &Allowed) {
+    let without = calls_of_the_process(NOTHING);
+    let with = calls_of_the_process(Parts {
+        nics: true,
+        ..NOTHING
+    });
+    assert_eq!(with.missing(allowed), [""; 0]);
+    assert_ne!(without.missing(allowed), [""; 0]);
+}
+
+/// No thread can get to another file, process or program, or to the network.
+#[test]
+fn nothing_leads_out_of_the_process() {
+    const KILLED: u32 = libc::SECCOMP_RET_KILL_PROCESS;
+    const NO_ACCESS: u32 = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
+    for parts in [NOTHING, EVERYTHING] {
+        let list = calls_of_the_process(parts);
+        for call in [
+            // Files
+            libc::SYS_open,
+            libc::SYS_creat,
+            libc::SYS_openat2,
+            libc::SYS_open_by_handle_at,
+            libc::SYS_open_tree,
+            libc::SYS_mkdir,
+            libc::SYS_mkdirat,
+            libc::SYS_mknod,
+            libc::SYS_mknodat,
+            libc::SYS_link,
+            libc::SYS_linkat,
+            libc::SYS_symlink,
+            libc::SYS_symlinkat,
+            libc::SYS_rename,
+            libc::SYS_renameat,
+            libc::SYS_renameat2,
+            libc::SYS_unlinkat,
+            libc::SYS_rmdir,
+            libc::SYS_truncate,
+            libc::SYS_chmod,
+            libc::SYS_fchmodat,
+            libc::SYS_chown,
+            libc::SYS_mount,
+            libc::SYS_chroot,
+            // Processes and programs
+            libc::SYS_fork,
+            libc::SYS_vfork,
+            libc::SYS_execve,
+            libc::SYS_execveat,
+            libc::SYS_kill,
+            libc::SYS_tkill,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_pidfd_open,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_unshare,
+            libc::SYS_setns,
+            // Network
+            libc::SYS_socket,
+            libc::SYS_socketpair,
+            libc::SYS_connect,
+            libc::SYS_bind,
+            libc::SYS_listen,
+            libc::SYS_sendmsg,
+            // Large parts of the kernel
+            libc::SYS_io_uring_setup,
+            libc::SYS_bpf,
+            libc::SYS_perf_event_open,
+            libc::SYS_userfaultfd,
+            libc::SYS_keyctl,
+            libc::SYS_add_key,
+        ] {
+            assert_eq!(list.action_of(call, []), KILLED, "{call}");
+        }
+        for call in [
+            libc::SYS_openat,
+            libc::SYS_getcwd,
+            libc::SYS_readlink,
+            libc::SYS_statx,
+        ] {
+            assert_eq!(list.action_of(call, []), NO_ACCESS, "{call}");
+        }
+    }
+}
+
+/// The rest of the process continues to work with the threads of the C library.
+#[test]
+fn new_threads_are_possible_but_no_processes() {
+    let list = calls_of_the_process(EVERYTHING);
+    // What the C library uses, with and without what older ones add.
+    let thread = 0x003d_0f00;
+    assert!(list.permits(libc::SYS_clone, [thread]));
+    assert!(list.permits(libc::SYS_clone, [thread | libc::CLONE_DETACHED as u64]));
+    for flags in [
+        0,
+        libc::SIGCHLD as u64,
+        libc::CLONE_VM as u64,
+        thread & !(libc::CLONE_THREAD as u64),
+        thread | libc::CLONE_VFORK as u64,
+        thread | libc::CLONE_PTRACE as u64,
+        thread | libc::CLONE_NEWUSER as u64,
+        thread | libc::CLONE_NEWNS as u64,
+        thread | libc::CLONE_NEWNET as u64,
+        thread | libc::CLONE_PIDFD as u64,
+        thread | 1 << 32,
+    ] {
+        assert!(!list.permits(libc::SYS_clone, [flags]), "{flags:#x}");
+    }
+    // The C library then uses the other one.
+    let missing = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+    assert_eq!(list.action_of(libc::SYS_clone3, [1, 88]), missing);
+}
+
+#[test]
+fn arguments_that_give_more_access_are_not_permitted() {
+    let list = calls_of_the_process(EVERYTHING);
+    let upper = 1 << 32;
+    let permits = |call, arguments: [u64; 5]| list.permits(call, arguments);
+
+    // Memory never becomes executable, also not that of a file.
+    let executable = libc::PROT_EXEC as u64;
+    for (protection, expected) in [
+        (0, true),
+        (3, true),
+        (executable, false),
+        (executable | 1, false),
+        (executable | 3, false),
+        (upper, false),
+    ] {
+        for file in [7, u64::MAX] {
+            let arguments = [0, 4096, protection, 1, file];
+            assert_eq!(permits(libc::SYS_mmap, arguments), expected, "{protection}");
+            assert_eq!(permits(libc::SYS_mprotect, arguments), expected);
+        }
+    }
+
+    // Only the threads of this process, and only the signals that they expect.
+    let process = u64::from(std::process::id());
+    for signal in 0..65 {
+        let expected = [libc::SIGABRT, libc::SIGUSR1].contains(&(signal as i32));
+        assert_eq!(
+            permits(libc::SYS_tgkill, [process, 1, signal, 0, 0]),
+            expected
+        );
+        assert!(!permits(libc::SYS_tgkill, [process + 1, 1, signal, 0, 0]));
+    }
+
+    // Not `PR_SET_DUMPABLE`, which makes the memory readable for others again.
+    for option in (0..100).chain([libc::PR_SET_VMA as u64]) {
+        let expected = [
+            libc::PR_SET_NAME,
+            libc::PR_SET_NO_NEW_PRIVS,
+            libc::PR_SET_VMA,
+        ]
+        .contains(&(option as i32));
+        assert_eq!(
+            permits(libc::SYS_prctl, [option, 0, 0, 0, 0]),
+            expected,
+            "{option}"
+        );
+    }
+
+    // `F_SETFL` and `F_SETOWN`, for example, can send signals.
+    for command in 0..1100 {
+        let expected = [libc::F_GETFD, libc::F_ADD_SEALS].contains(&(command as i32));
+        let is_permitted = permits(libc::SYS_fcntl, [7, command, 0, 0, 0]);
+        assert_eq!(is_permitted, expected, "{command}");
+    }
+
+    // Only stricter rules, and not what lets another process decide.
+    let filter = u64::from(libc::SECCOMP_SET_MODE_FILTER);
+    assert!(permits(libc::SYS_seccomp, [filter, 0, 1, 0, 0]));
+    for arguments in [
+        [0, 0],
+        [filter, libc::SECCOMP_FILTER_FLAG_NEW_LISTENER],
+        [2, 0],
+    ] {
+        let [operation, flags] = arguments;
+        assert!(!permits(libc::SYS_seccomp, [operation, flags, 1, 0, 0]));
+    }
+
+    // Reads only take signals. All data has other calls, or comes from a disk.
+    for (len, expected) in [(8, true), (0, false), (9, false), (upper | 8, false)] {
+        assert_eq!(permits(libc::SYS_read, [7, 0, len, 0, 0]), expected);
+    }
+}
+
+/// Everything besides KVM, and the parts of KVM that TiVisor does not use, stays closed.
+#[test]
+fn only_the_known_operations_are_permitted() {
+    let nothing = calls_of_the_process(NOTHING);
+    let everything = calls_of_the_process(EVERYTHING);
+    let permits = |list: &Allowed, number| list.permits(libc::SYS_ioctl, [7, u64::from(number)]);
+    for number in OPERATIONS.into_iter().chain([0xae80, 0x4020_aea5]) {
+        assert!(permits(&nothing, number), "{number:#x}");
+    }
+    for (number, part) in [
+        (0x1277, "disks"), // BLKDISCARD
+        (libc::TUNSETOFFLOAD as u32, "nics"),
+    ] {
+        assert!(!permits(&nothing, number), "{part}");
+        assert!(permits(&everything, number), "{part}");
+    }
+    for number in [
+        0x5412,                 // TIOCSTI, input for a terminal
+        libc::TUNSETIFF as u32, // another network interface
+        0x1272,                 // BLKGETSIZE64
+        0x127f,                 // BLKZEROOUT
+        0x2285,                 // SG_IO, commands for a disk
+        0xc00c_aee0,            // KVM_CREATE_DEVICE
+        0xc040_aed4,            // KVM_CREATE_GUEST_MEMFD
+        0x4020_ae46 | 1 << 31,
+        0x9401,
+    ] {
+        assert!(!permits(&everything, number), "{number:#x}");
+    }
+}
+
+/// Only Landlock limits which files are removed.
+#[test]
+fn no_file_can_be_removed_without_landlock() {
+    for (files, is_permitted) in [
+        (allowed_files(None), true),
+        (Err(io::ErrorKind::Unsupported.into()), false),
+    ] {
+        let all = Restrictions::new(EVERYTHING, files);
+        assert_eq!(all.calls.permits(libc::SYS_unlink, [0; 3]), is_permitted);
+    }
+}
+
+/// Each part of a VM gets what it needs, and only if the VM has it.
+#[test]
+fn a_vm_without_a_part_has_less() {
+    let nothing = calls_of_the_process(NOTHING);
+    let peer = [7, libc::SOL_SOCKET as u64, libc::SO_PEERCRED as u64];
+    for (parts, call, arguments) in [
+        (
+            Parts {
+                disks: true,
+                ..NOTHING
+            },
+            libc::SYS_preadv2,
+            [0; 3],
+        ),
+        (
+            Parts {
+                disks: true,
+                ..NOTHING
+            },
+            libc::SYS_pwritev2,
+            [0; 3],
+        ),
+        (
+            Parts {
+                disks: true,
+                ..NOTHING
+            },
+            libc::SYS_fdatasync,
+            [0; 3],
+        ),
+        (
+            Parts {
+                disks: true,
+                ..NOTHING
+            },
+            libc::SYS_fallocate,
+            [0; 3],
+        ),
+        (
+            Parts {
+                nics: true,
+                ..NOTHING
+            },
+            libc::SYS_readv,
+            [0; 3],
+        ),
+        (
+            Parts {
+                nics: true,
+                ..NOTHING
+            },
+            libc::SYS_writev,
+            [0; 3],
+        ),
+        (
+            Parts {
+                api: true,
+                ..NOTHING
+            },
+            libc::SYS_accept4,
+            [0; 3],
+        ),
+        (
+            Parts {
+                api: true,
+                ..NOTHING
+            },
+            libc::SYS_getsockopt,
+            peer,
+        ),
+        (
+            Parts {
+                remove_socket: true,
+                ..NOTHING
+            },
+            libc::SYS_unlink,
+            [0; 3],
+        ),
+        (
+            Parts {
+                remove_socket: true,
+                ..NOTHING
+            },
+            libc::SYS_lstat,
+            [0; 3],
+        ),
+    ] {
+        assert!(!nothing.permits(call, arguments), "{call}");
+        let list = calls_of_the_process(parts);
+        assert!(list.permits(call, arguments), "{call}");
+        assert_eq!(list.missing(&nothing), [""; 0]);
+    }
+}
+
+/// This finds a call that somebody has added only to the list of a thread. Without it, the kernel
+/// would end the process when the thread makes the call.
+#[test]
+#[cfg(debug_assertions)]
+fn a_thread_that_needs_more_than_the_process_is_a_defect() {
+    let result = thread::spawn(|| {
+        let _isolation = Isolation::begin(&Uses::default()).unwrap();
+        seccomp::spawn("first", Allowed::common(), || {}).unwrap();
+        let mut allowed = Allowed::common();
+        allowed.add(libc::SYS_uname, []);
+        drop(seccomp::spawn("second", allowed, || {}));
+    })
+    .join();
+    let message = *result.unwrap_err().downcast::<String>().unwrap();
+    assert!(message.contains("of the thread second: "), "{message}");
+}
+
+/// A new directory that is deleted at the end.
+struct Directory(PathBuf);
+
+impl Directory {
+    fn new() -> Self {
+        let output = Command::new("mktemp").arg("-d").output().unwrap();
+        assert!(output.status.success());
+        Self(String::from_utf8(output.stdout).unwrap().trim_end().into())
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Most threads have a list that also refuses to open files. So nothing would tell if Landlock was
+/// missing. This list does not refuse it.
+#[test]
+fn a_thread_that_restricts_itself_also_uses_landlock() {
+    let mut calls = calls_of_the_process(NOTHING);
+    calls.add(libc::SYS_openat, []);
+    let open = |files| {
+        let all = Arc::new(Restrictions {
+            calls: calls.clone(),
+            files,
+        });
+        let own = calls.clone();
+        let thread = thread::spawn(move || {
+            NewThread::Everything(all).apply(&own).unwrap();
+            File::open("/dev/null").map(drop).map_err(|e| e.kind())
+        });
+        thread.join().unwrap()
+    };
+    assert_eq!(open(Err(io::ErrorKind::Unsupported.into())), Ok(()));
+    let refused = Err(io::ErrorKind::PermissionDenied);
+    assert_eq!(open(allowed_files(None)), refused);
+}
+
+/// Without the list of system calls, which would refuse most of these before.
+#[test]
+fn landlock_only_leaves_the_removal_of_files_in_one_directory() {
+    let directory = Directory::new();
+    let (inside, outside) = (directory.0.join("inside"), directory.0.join("outside"));
+    for directory in [&inside, &outside] {
+        fs::create_dir_all(directory.join("empty")).unwrap();
+        for name in ["file", "other", "empty/file"] {
+            fs::write(directory.join(name), "data").unwrap();
+        }
+        fs::create_dir(directory.join("no-files")).unwrap();
+    }
+    let mut open = File::options()
+        .append(true)
+        .open(outside.join("file"))
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let mut rules = Ruleset::new().unwrap();
+    rules.allow_remove(&File::open(&inside).unwrap()).unwrap();
+    let thread = thread::spawn(move || {
+        seccomp::no_new_privileges().unwrap();
+        rules.apply().unwrap();
+        let refused = |what: &str, path: &Path, result: io::Result<()>| {
+            let kind = result.map_err(|e| e.kind());
+            assert_eq!(
+                kind,
+                Err(io::ErrorKind::PermissionDenied),
+                "{what} {path:?}"
+            );
+        };
+        for directory in [&inside, &outside] {
+            let (file, new) = (directory.join("file"), directory.join("new"));
+            refused("read", &file, File::open(&file).map(drop));
+            let write = File::options().write(true).open(&file);
+            refused("write", &file, write.map(drop));
+            refused("list", directory, fs::read_dir(directory).map(drop));
+            refused("create", &new, File::create_new(&new).map(drop));
+            refused("create a directory", &new, fs::create_dir(&new));
+            refused("create a link", &new, symlink("file", &new));
+            refused("rename", &file, fs::rename(&file, &new));
+            refused("create a socket", &new, UnixListener::bind(&new).map(drop));
+            let name = CString::new(new.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the name is a valid string.
+            let result = check(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }.into());
+            refused("create a pipe", &new, result);
+            let name = CString::new(file.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the name is a valid string.
+            let result = check(unsafe { libc::truncate(name.as_ptr(), 0) }.into());
+            refused("truncate", &file, result);
+            let empty = directory.join("no-files");
+            refused("remove a directory", &empty, fs::remove_dir(&empty));
+        }
+        for name in ["file", "empty/file"] {
+            let file = outside.join(name);
+            refused("remove", &file, fs::remove_file(&file));
+            fs::remove_file(inside.join(name)).unwrap();
+        }
+        let program = Command::new("/bin/true").status();
+        refused("execute", "/bin/true".as_ref(), program.map(drop));
+        refused(
+            "connect",
+            "".as_ref(),
+            TcpStream::connect(address).map(drop),
+        );
+        let bind = TcpListener::bind("127.0.0.1:0");
+        refused("bind", "".as_ref(), bind.map(drop));
+        // What was open stays usable.
+        open.write_all(b" and more").unwrap();
+        outside.join("file")
+    });
+    let file = thread.join().unwrap();
+    // Only for that thread.
+    assert_eq!(fs::read(file).unwrap(), b"data and more");
+}

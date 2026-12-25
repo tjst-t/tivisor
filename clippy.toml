@@ -9,4 +9,8 @@ disallowed-methods = [
     { path = "std::thread::Builder::spawn_scoped", reason = "its threads have no list of system calls" },
     { path = "libc::pthread_create", replacement = "tivisor::seccomp::spawn" },
     { path = "libc::clone", replacement = "tivisor::seccomp::spawn" },
+    { path = "libc::timer_create", reason = "it can create a thread without a list of system calls" },
+    { path = "libc::fork", reason = "the product is one process, and the isolation forbids others" },
+    { path = "libc::vfork", reason = "the product is one process, and the isolation forbids others" },
+    { path = "std::process::Command::new", reason = "the product is one process, and the isolation forbids others" },
 ]

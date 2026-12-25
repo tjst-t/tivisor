@@ -17,7 +17,7 @@ fn allowed(taps: impl IntoIterator<Item = RawFd>) -> Allowed {
     /// `KVM_SIGNAL_MSI` in `linux/kvm.h`.
     const SEND_MESSAGE: libc::Ioctl =
         libc::_IOW::<kvm_bindings::kvm_msi>(kvm_bindings::KVMIO, 0xa5);
-    let mut allowed = Allowed::common();
+    let mut allowed = Allowed::common().always();
     allowed.add(libc::SYS_epoll_wait, []);
     // Clears a signal.
     allowed.add(libc::SYS_read, [Argument::LongIs(2, SIGNAL_LEN)]);
@@ -295,6 +295,11 @@ mod tests {
         for call in [libc::SYS_pwritev, libc::SYS_preadv, libc::SYS_sendmsg] {
             assert!(!allowed([7]).permits(call, [7, 0, 3]));
         }
+    }
+
+    #[test]
+    fn the_process_has_all_calls_of_the_thread() {
+        crate::isolation::tests::check_list_of_nics(&allowed([7, 9]));
     }
 
     /// With the same descriptor, the other operations of a VM would be possible.

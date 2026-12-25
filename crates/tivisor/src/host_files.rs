@@ -68,10 +68,15 @@ impl HostFiles {
     /// somebody uses the file.
     pub(crate) fn open() -> Self {
         Self {
-            pagemap: HostFile::open("/proc/self/pagemap"),
+            pagemap: Self::open_page_map(),
             meminfo: HostFile::open("/proc/meminfo"),
             kvm_tolerance: HostFile::open(KVM_TOLERANCE_PATH),
         }
+    }
+
+    /// The privileges of this moment decide what the file tells.
+    pub(crate) fn open_page_map() -> HostFile {
+        HostFile::open("/proc/self/pagemap")
     }
 }
 

@@ -10,6 +10,8 @@
 //! TiVisor creates all of its threads with [`spawn`] or [`start`], so that none can be without a
 //! list (D-41). Clippy refuses the functions of the standard library for that.
 //!
+//! The whole process also has a list, and other restrictions, see [`crate::isolation`].
+//!
 //! A call that is not allowed ends the process with the signal `SIGSYS`. The kernel then writes
 //! the name of the thread and the number of the call to its audit log.
 
@@ -19,8 +21,10 @@ use std::panic;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
+use crate::isolation;
+
 /// A condition for an argument of a call.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Argument {
     /// The argument with this index has this value. Only for arguments that are an `int` for the
     /// kernel, such as a descriptor or the number of an `ioctl`. It ignores their upper 32 bits,
@@ -32,6 +36,8 @@ pub enum Argument {
     /// The argument with this index has this value, with all of its 64 bits. For lengths and
     /// other numbers that are a `long` for the kernel.
     LongIs(usize, u32),
+    /// The argument with this index has at least one of these bits. The others do not matter.
+    HasOneOf(usize, u32),
 }
 
 /// A test of 32 bits of an argument.
@@ -39,6 +45,7 @@ pub enum Argument {
 enum Test {
     Equal(u32),
     NoneOf(u32),
+    OneOf(u32),
 }
 
 impl Argument {
@@ -55,6 +62,15 @@ impl Argument {
                 (8 * index as u32, Test::Equal(value)),
                 (8 * index as u32 + 4, Test::Equal(0)),
             ],
+            Self::HasOneOf(index, bits) => vec![(8 * index as u32, Test::OneOf(bits))],
+        }
+    }
+
+    /// Whether every argument that fulfils this also fulfils `other`. False if in doubt.
+    fn implies(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::LongIs(i, value), Self::Is(j, wanted)) => i == j && value == wanted,
+            _ => self == other,
         }
     }
 }
@@ -68,9 +84,24 @@ struct Rule {
     action: u32,
 }
 
+impl Rule {
+    /// Whether every call that fits `other` also fits this.
+    fn includes(&self, other: &Self) -> bool {
+        let is_fulfilled = |wanted: &Argument| other.conditions.iter().any(|c| c.implies(*wanted));
+        self.call == other.call && self.conditions.iter().all(is_fulfilled)
+    }
+}
+
 /// The system calls that a thread may make.
 #[derive(Debug, Clone)]
-pub struct Allowed(Vec<Rule>);
+pub struct Allowed {
+    rules: Vec<Rule>,
+    /// Calls that fail with an error. The kernel looks at these only if none of the others fits,
+    /// so that an exception can be added later.
+    refused: Vec<Rule>,
+    /// See [`Self::always`].
+    is_optional: bool,
+}
 
 /// Calls that a thread needs whatever it does.
 const ALWAYS: [libc::c_long; 22] = [
@@ -113,6 +144,9 @@ pub(crate) const SIGNAL_LEN: u32 = 8;
 /// The standard library tries these to find the names of functions for a backtrace. They fail,
 /// which only makes the backtrace worse. Ending the process would turn the failure of one
 /// device into the end of the VM.
+///
+/// With more than one arena, the C library also opens a file at times when it returns memory. It
+/// goes on without the file. `tivisor run` has one arena, unless the user chooses more.
 const REFUSED: [libc::c_long; 4] = [
     libc::SYS_openat,
     libc::SYS_getcwd,
@@ -123,7 +157,11 @@ const REFUSED: [libc::c_long; 4] = [
 impl Allowed {
     /// What all threads need.
     pub fn common() -> Self {
-        let mut allowed = Self(Vec::new());
+        let mut allowed = Self {
+            rules: Vec::new(),
+            refused: Vec::new(),
+            is_optional: true,
+        };
         for call in ALWAYS {
             allowed.add(call, []);
         }
@@ -155,18 +193,43 @@ impl Allowed {
         // Builds with more checks do this before they close a descriptor.
         allowed.add(libc::SYS_fcntl, [Argument::Is(1, libc::F_GETFD as u32)]);
         for call in REFUSED {
-            allowed.0.push(Rule {
-                call,
-                conditions: Vec::new(),
-                action: libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
-            });
+            allowed.refuse(call, libc::EACCES);
         }
         allowed
     }
 
+    /// The thread also gets the list if the user turns the isolation off. This is for those that
+    /// handle data of the guest or of a client, and had a list before the whole process did.
+    pub fn always(mut self) -> Self {
+        self.is_optional = false;
+        self
+    }
+
+    /// Whether the thread has no list if the user turns the isolation off.
+    pub(crate) fn is_optional(&self) -> bool {
+        self.is_optional
+    }
+
+    /// Lets this call fail with an error, unless it is allowed too.
+    pub(crate) fn refuse(&mut self, call: libc::c_long, error: libc::c_int) {
+        self.refused.push(Rule {
+            call,
+            conditions: Vec::new(),
+            action: libc::SECCOMP_RET_ERRNO | error as u32,
+        });
+    }
+
+    /// What `other` allows and this does not, for messages. If in doubt, a rule is among them.
+    pub(crate) fn missing(&self, other: &Self) -> Vec<String> {
+        let is_missing = |rule: &&Rule| !self.rules.iter().any(|own| own.includes(rule));
+        let missing = other.rules.iter().filter(is_missing);
+        let text = |rule: &Rule| format!("{} {:x?}", rule.call, rule.conditions);
+        missing.map(text).collect()
+    }
+
     /// Also allows this call if all conditions are true.
     pub fn add<const N: usize>(&mut self, call: libc::c_long, conditions: [Argument; N]) {
-        self.0.push(Rule {
+        self.rules.push(Rule {
             call,
             conditions: conditions.into(),
             action: libc::SECCOMP_RET_ALLOW,
@@ -188,7 +251,7 @@ impl Allowed {
     /// calls. The kernel then compares it first.
     pub(crate) fn add_frequent_operation(&mut self, operation: libc::Ioctl) {
         self.add_operation(operation);
-        self.0.rotate_right(1);
+        self.rules.rotate_right(1);
     }
 
     /// Also allows what sends an interrupt of the IOAPIC. If the guest has changed the route since
@@ -254,7 +317,7 @@ impl Allowed {
             kill,
             statement(LOAD, number),
         ];
-        for rule in &self.0 {
+        for rule in self.rules.iter().chain(&self.refused) {
             // Two instructions for each test, the action, and the number again for the next
             // rule. Without tests, the number is still there.
             let tests = rule
@@ -271,6 +334,7 @@ impl Allowed {
                 program.push(match test {
                     Test::Equal(value) => jump(EQUAL, value, 0, failed),
                     Test::NoneOf(bits) => jump(ANY_BIT, bits, failed, 0),
+                    Test::OneOf(bits) => jump(ANY_BIT, bits, 0, failed),
                 });
             }
             program.push(statement(RETURN, rule.action));
@@ -283,30 +347,59 @@ impl Allowed {
     }
 
     /// Restricts the calling thread, and all that it creates. This cannot be undone.
-    fn apply(&self) -> io::Result<()> {
+    pub(crate) fn apply(&self) -> io::Result<()> {
+        let failed = |e: io::Error| {
+            let text = format!("cannot restrict the system calls of a thread (seccomp): {e}");
+            io::Error::new(e.kind(), text)
+        };
         let check = |result: libc::c_long| match result {
             0 => Ok(()),
-            _ => Err(io::Error::last_os_error()),
+            _ => Err(failed(io::Error::last_os_error())),
         };
         let mut program = self.program();
         let program = libc::sock_fprog {
             len: program.len() as u16,
             filter: program.as_mut_ptr(),
         };
-        let [on, unused] = [1, 0] as [libc::c_ulong; 2];
-        // Without it, only root can use a filter. It affects only this thread.
-        // SAFETY: the call has no memory operand.
-        let result = unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, unused, unused, unused) };
-        check(result.into())?;
+        no_new_privileges().map_err(failed)?;
         // SAFETY: the kernel only reads the program, which has the given length.
         check(unsafe {
             libc::syscall(
                 libc::SYS_seccomp,
                 libc::SECCOMP_SET_MODE_FILTER,
-                unused,
+                0,
                 &program,
             )
         })
+    }
+}
+
+/// Lets no program give this thread more privileges. Without that, only root can restrict itself.
+/// It affects only this thread, and those that it creates.
+pub(crate) fn no_new_privileges() -> io::Result<()> {
+    let [on, unused] = [1, 0] as [libc::c_ulong; 2];
+    // SAFETY: the call has no memory operand.
+    match unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, unused, unused, unused) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Whether the host supports what [`Allowed::apply`] does. This restricts nothing.
+pub(crate) fn check() -> io::Result<()> {
+    let action = libc::SECCOMP_RET_KILL_PROCESS;
+    // SAFETY: the kernel only reads the number.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_GET_ACTION_AVAIL,
+            0,
+            &action,
+        )
+    };
+    match result {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -323,10 +416,7 @@ impl<T> Starting<T> {
     pub fn wait(self) -> io::Result<JoinHandle<T>> {
         match self.result.recv() {
             Ok(Ok(())) => Ok(self.thread),
-            Ok(Err(e)) => Err(io::Error::new(
-                e.kind(),
-                format!("cannot restrict the system calls of a thread (seccomp): {e}"),
-            )),
+            Ok(Err(e)) => Err(e),
             Err(_) => Err(io::Error::other("a thread ended at its start")),
         }
     }
@@ -334,6 +424,7 @@ impl<T> Starting<T> {
 
 /// Creates a thread that calls `prepare`, and then can only make these system calls and calls
 /// `run`. If it cannot be restricted, `run` is not called, and only [`Starting::wait`] tells it.
+/// The other restrictions of the process are for the new thread too, see [`crate::isolation`].
 ///
 /// `prepare` is for what the thread must not do later. It must not have anything to do with a
 /// guest.
@@ -344,13 +435,14 @@ pub fn start<T: Send + 'static>(
     run: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<Starting<T>> {
     let (sender, result) = mpsc::channel();
+    let restrictions = isolation::for_new_thread(name, &allowed);
     #[expect(clippy::disallowed_methods, reason = "this is the replacement")]
     let thread = thread::Builder::new().name(name.into()).spawn(move || {
         prepare();
-        let applied = allowed.apply();
+        let applied = restrictions.apply(&allowed);
         let is_applied = applied.is_ok();
         let _ = sender.send(applied);
-        drop((sender, allowed));
+        drop((sender, allowed, restrictions));
         if !is_applied {
             // There is no result. This ends the thread without a message.
             panic::resume_unwind(Box::new(()));

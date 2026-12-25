@@ -236,6 +236,17 @@ impl Remote {
     /// As `create`, after a change of the configuration.
     pub fn create_with(
         vcpus: u32,
+        extra: Extra,
+        change: impl FnOnce(&mut Config),
+    ) -> (Machine, Parts) {
+        let host = Host::open().expect("these tests need a host that passes `tivisor check`");
+        Self::create_on(host, vcpus, extra, change)
+    }
+
+    /// As `create_with`, on a host that is open already.
+    pub fn create_on(
+        host: Host,
+        vcpus: u32,
         mut extra: Extra,
         change: impl FnOnce(&mut Config),
     ) -> (Machine, Parts) {
@@ -262,7 +273,6 @@ impl Remote {
             let _ = sender.send((event, Instant::now()));
         });
         change(&mut config);
-        let host = Host::open().expect("these tests need a host that passes `tivisor check`");
         let machine = Machine::new(host, config).unwrap_or_else(|e| panic!("{e}"));
         (machine, (link, answers, events, output))
     }

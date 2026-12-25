@@ -49,6 +49,7 @@ fn process_with_a_disk() {
         cpus: 2,
         memory: 256 << 20,
         allocation: RamAllocation::OnDemand,
+        isolation: true,
         nics: Vec::new(),
     });
     process::exit(code.into());

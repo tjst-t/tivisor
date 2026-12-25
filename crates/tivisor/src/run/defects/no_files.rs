@@ -82,6 +82,7 @@ fn process_without_files() {
         memory: 256 << 20,
         // This also looks for the available memory.
         allocation: RamAllocation::Prepared,
+        isolation: true,
     };
     process::exit(exit_code_of(arguments).into());
 }

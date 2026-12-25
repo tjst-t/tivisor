@@ -84,7 +84,22 @@ struct Created {
 pub struct SocketFile(Arc<Mutex<Option<Created>>>);
 
 impl SocketFile {
-    /// Allows a thread to call [`Self::remove`]. This does not limit which files it removes.
+    /// The directory of the file, only to identify it.
+    pub(crate) fn directory(&self) -> io::Result<File> {
+        let file = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = file.as_ref().and_then(|created| created.path.parent());
+        let path = match path {
+            None => return Err(io::ErrorKind::NotFound.into()),
+            // The path is only a name.
+            Some(path) if path.as_os_str().is_empty() => Path::new("."),
+            Some(path) => path,
+        };
+        let flags = libc::O_PATH | libc::O_DIRECTORY;
+        OpenOptions::new().read(true).custom_flags(flags).open(path)
+    }
+
+    /// Allows a thread to call [`Self::remove`]. This does not limit which files it removes, but
+    /// [`crate::isolation`] does.
     #[doc(hidden)]
     pub fn allow_remove(allowed: &mut Allowed) {
         allowed.add(libc::SYS_lstat, []);

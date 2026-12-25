@@ -34,10 +34,20 @@ pub(super) fn allowed(
     epoll: &impl AsRawFd,
     wake: &impl AsRawFd,
 ) -> Allowed {
-    let mut allowed = Allowed::common();
+    // A client may be as dangerous as a guest.
+    let mut allowed = Allowed::common().always();
     allowed.add_for_file(libc::SYS_epoll_wait, epoll.as_raw_fd());
     allowed.add_for_file(libc::SYS_epoll_ctl, epoll.as_raw_fd());
     allowed.add_for_file(libc::SYS_accept4, listener.as_raw_fd());
+    add_transfers(&mut allowed);
+    // Clears a signal.
+    let wake = Argument::Is(0, wake.as_raw_fd() as u32);
+    allowed.add(libc::SYS_read, [wake, Argument::LongIs(2, SIGNAL_LEN)]);
+    allowed
+}
+
+/// Allows what the thread does with a connection.
+fn add_transfers(allowed: &mut Allowed) {
     let peer = [
         Argument::Is(1, libc::SOL_SOCKET as u32),
         Argument::Is(2, libc::SO_PEERCRED as u32),
@@ -47,10 +57,12 @@ pub(super) fn allowed(
     allowed.add(libc::SYS_recvmsg, [flags]);
     let without_address = [Argument::Is(3, SEND_FLAGS as u32), Argument::LongIs(4, 0)];
     allowed.add(libc::SYS_sendto, without_address);
-    // Clears a signal.
-    let wake = Argument::Is(0, wake.as_raw_fd() as u32);
-    allowed.add(libc::SYS_read, [wake, Argument::LongIs(2, SIGNAL_LEN)]);
-    allowed
+}
+
+/// Adds what the thread needs to the list of the process, which has the other calls already.
+pub(crate) fn add_calls(allowed: &mut Allowed) {
+    allowed.add(libc::SYS_accept4, []);
+    add_transfers(allowed);
 }
 
 /// Serves the clients until it is dropped.
