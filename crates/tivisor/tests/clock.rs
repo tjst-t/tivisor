@@ -192,6 +192,8 @@ struct Guest {
     _power: Arc<PowerManagement>,
     devices: DeviceBus,
     _editor: BusEditor,
+    /// [`Seen::kvmclock_delay`] of the page that each vCPU has now.
+    page_delays: Vec<f64>,
 }
 
 /// What one vCPU has seen in one run.
@@ -203,6 +205,12 @@ struct Seen {
     pm_ticks: u64,
     /// The time that a guest calculates from the first TSC.
     kvmclock: u64,
+    /// How much too late that can be, in nanoseconds. Without a common clock, KVM reads the TSC and
+    /// then the time for the page of each vCPU. If something interrupts the CPU in between, for
+    /// example the hypervisor below, the page has a later time for that TSC. Both readings are
+    /// before the guest runs, so the guest can bound the time between them. With a common clock,
+    /// this has no meaning.
+    kvmclock_delay: f64,
 }
 
 fn builder(vcpus: u32) -> VmBuilder {
@@ -294,6 +302,7 @@ impl Guest {
         std::thread::sleep(pause);
         let vcpus = timed.finish().unwrap().vcpus;
         let guest = Self {
+            page_delays: vec![0.0; vcpus.len()],
             vcpus,
             vm,
             _power: power,
@@ -352,19 +361,39 @@ impl Guest {
     fn look(&mut self, last: Option<&[Seen]>) -> Vec<Seen> {
         let mut last_ticks = last.map_or(0, |last| last.last().unwrap().pm_ticks);
         let vcpus = 0..self.vcpus.len();
-        let look = |vcpu| {
-            self.run(vcpu);
+        let khz = f64::from(self.vm.tsc_frequency().unwrap().guest_khz());
+        let read_ram = |vm: &Vm| {
             let mut ram = vec![0; RAM_SIZE as usize];
-            self.vm.read_ram(0, &mut ram).unwrap();
+            vm.read_ram(0, &mut ram).unwrap();
+            ram
+        };
+        let look = |vcpu| {
+            let page = CLOCKS + 64 * vcpu as u64;
+            let version = u64_at(&read_ram(&self.vm), page) as u32;
+            let before = clocks(&self.vm, &self.vcpus).0.tsc[vcpu];
+            self.run(vcpu);
+            let after = clocks(&self.vm, &self.vcpus).0.tsc[vcpu];
+            let ram = read_ram(&self.vm);
             let times = TIMES + 64 * vcpu as u64;
             let tsc = [u64_at(&ram, times), u64_at(&ram, times + 16)];
+            if u64_at(&ram, page) as u32 != version {
+                let cycles = match u64_at(&ram, page + 8) {
+                    // From the common clock, which KVM reads at one moment.
+                    read if read < before => 0,
+                    read if read <= tsc[0] => tsc[0] - read,
+                    // KVM has written the page again after the guest has read its TSC.
+                    read => after - read,
+                };
+                self.page_delays[vcpu] = cycles as f64 * 1e6 / khz;
+            }
             // The timer cannot wrap around between two looks.
             let ticks = u64_at(&ram, times + 8) as u32;
             last_ticks += u64::from(ticks.wrapping_sub(last_ticks as u32));
             Seen {
                 tsc,
                 pm_ticks: last_ticks,
-                kvmclock: kvmclock(&ram, CLOCKS + 64 * vcpu as u64, tsc[0]),
+                kvmclock: kvmclock(&ram, page, tsc[0]),
+                kvmclock_delay: self.page_delays[vcpu],
             }
         };
         vcpus.map(look).collect()
@@ -454,6 +483,9 @@ struct Comparison {
     /// The largest change of kvmclock against the TSC, over all and in one move.
     kvmclock: f64,
     kvmclock_in_one_move: f64,
+    /// For each move, the largest change, and by how much one is larger than
+    /// [`Seen::kvmclock_delay`] explains.
+    moves: Vec<[f64; 2]>,
 }
 
 impl Comparison {
@@ -468,6 +500,7 @@ impl Comparison {
             },
             kvmclock: 0.0,
             kvmclock_in_one_move: 0.0,
+            moves: Vec::new(),
         };
         for vcpu in 0..this.first.len() {
             this.narrow_timer(this.first[vcpu]);
@@ -496,6 +529,7 @@ impl Comparison {
     /// The vCPUs must not see any clock go back, not even against another vCPU if they share
     /// one.
     fn add(&mut self, seen: Vec<Seen>, share: bool) {
+        let (mut largest, mut unexplained) = (0f64, 0f64);
         for (vcpu, now) in seen.iter().enumerate() {
             let before = match share {
                 true if vcpu > 0 => seen[vcpu - 1],
@@ -504,20 +538,30 @@ impl Comparison {
             };
             assert!(now.tsc[0] > before.tsc[1], "{now:?} after {before:?}");
             assert!(now.tsc[1] > now.tsc[0]);
-            assert!(now.kvmclock > before.kvmclock, "{now:?} after {before:?}");
+            let delay = if share { 0.0 } else { before.kvmclock_delay };
+            let kvmclock = now.kvmclock as f64 + delay;
+            assert!(
+                kvmclock > before.kvmclock as f64,
+                "{now:?} after {before:?}"
+            );
             assert!(now.pm_ticks >= before.pm_ticks);
             let change = |from: Seen| {
-                let time = (now.kvmclock - from.kvmclock) as f64;
-                (time - self.nanoseconds(now.tsc[0] - from.tsc[0])).abs()
+                let time = now.kvmclock.wrapping_sub(from.kvmclock).cast_signed() as f64;
+                time - self.nanoseconds(now.tsc[0] - from.tsc[0])
             };
-            let (all, one) = (change(self.first[vcpu]), change(self.last[vcpu]));
-            self.kvmclock = self.kvmclock.max(all);
-            self.kvmclock_in_one_move = self.kvmclock_in_one_move.max(one);
+            let last = self.last[vcpu];
+            let (all, one) = (change(self.first[vcpu]), change(last));
+            self.kvmclock = self.kvmclock.max(all.abs());
+            self.kvmclock_in_one_move = self.kvmclock_in_one_move.max(one.abs());
+            let [old, new] = [last, *now].map(|seen| seen.kvmclock_delay);
+            largest = largest.max(one.abs());
+            unexplained = unexplained.max(one - new).max(-one - old);
             if share {
                 self.narrow_timer(*now);
             }
         }
         self.last = seen;
+        self.moves.push([largest, unexplained]);
     }
 }
 
@@ -620,12 +664,15 @@ fn all_clocks_can_be_advanced_by_the_same_time() {
 /// The guest can cause both. Neither may prevent a save.
 #[test]
 fn guests_without_a_common_clock_can_be_moved() {
-    // The error of one reading, and the largest spread of the vCPUs of a new VM (S-L1 and
-    // chapter 6 of the design).
-    const LIMIT: f64 = 10_000.0 + 10_000.0;
+    /// For the median of the changes, in nanoseconds. Interruptions are rare, so they do not
+    /// change it, but an error in every move does.
+    const USUAL: f64 = 2_000.0;
     /// Between the TSCs of the two vCPUs.
     const DISTANCE: u64 = 1_000_000;
+    // Both let KVM write the page just before the guest reads its TSC, in every run. After a
+    // restore, the first instructions of the guest are slow.
     fn different_tsc(id: u32, state: &mut VcpuState) {
+        state.general.rbx = 1;
         state.general.rbp = DISTANCE * u64::from(id);
     }
     fn old_kvmclock(id: u32, state: &mut VcpuState) {
@@ -660,12 +707,23 @@ fn guests_without_a_common_clock_can_be_moved() {
             guest = restored;
             let last = comparison.last.clone();
             comparison.add(guest.look(Some(&last)), false);
+            let time = comparison.nanoseconds(comparison.last[0].tsc[0] - last[0].tsc[0]);
+            let error = saved.clocks.error as f64;
+            let [_, unexplained] = *comparison.moves.last().unwrap();
+            assert!(
+                unexplained < error + drift(time),
+                "{unexplained} ns with an error of {error} ns, {last:?} {:?}",
+                comparison.last
+            );
         }
+        let mut changes: Vec<_> = comparison.moves.iter().map(|[change, _]| *change).collect();
+        changes.sort_by(f64::total_cmp);
+        let usual = changes[changes.len() / 2];
         println!(
-            "kvmclock in one move: {} ns, in all {} ns",
+            "kvmclock in one move: usually {usual} ns, up to {} ns, in all {} ns",
             comparison.kvmclock_in_one_move, comparison.kvmclock
         );
-        assert!(comparison.kvmclock_in_one_move < LIMIT);
+        assert!(usual < USUAL, "{changes:?}");
     }
 }
 

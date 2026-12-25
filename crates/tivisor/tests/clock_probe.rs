@@ -180,6 +180,8 @@ struct Guest {
     vcpus: Vec<VcpuFd>,
     vm: VmFd,
     ram: Ram,
+    /// For each vCPU, [`Guest::page_delay`] of the last run in which KVM wrote its page.
+    page_delays: Vec<f64>,
 }
 
 /// Why there can be no pair, although all vCPUs have the same offset.
@@ -249,7 +251,7 @@ impl Guest {
                 _ => {}
             }
         }
-        let vcpus = (0..vcpus)
+        let vcpus: Vec<_> = (0..vcpus)
             .map(|id| {
                 let vcpu = vm.create_vcpu(id.into()).unwrap();
                 if let Frequency::Vcpu(khz) = frequency {
@@ -275,7 +277,12 @@ impl Guest {
                 vcpu
             })
             .collect();
-        Self { vcpus, vm, ram }
+        Self {
+            page_delays: vec![0.0; vcpus.len()],
+            vcpus,
+            vm,
+            ram,
+        }
     }
 
     /// Puts a vCPU at the start of the code.
@@ -294,14 +301,51 @@ impl Guest {
 
     /// Runs until the guest writes to a port.
     fn run(&mut self, vcpu: usize) -> u16 {
-        loop {
+        let version = self.page_version(vcpu);
+        let before = host_tsc();
+        let port = loop {
             match self.vcpus[vcpu].run() {
-                Ok(VcpuExit::IoOut(port, _)) => return port,
+                Ok(VcpuExit::IoOut(port, _)) => break port,
                 Ok(exit) => panic!("{exit:?}"),
                 Err(e) if matches!(e.errno(), libc::EINTR | libc::EAGAIN) => {}
                 Err(e) => panic!("{e}"),
             }
+        };
+        let after = host_tsc();
+        if self.page_version(vcpu) != version {
+            self.page_delays[vcpu] = self.page_delay(vcpu, before, after);
         }
+        port
+    }
+
+    fn page_version(&self, vcpu: usize) -> u32 {
+        u32::from_le_bytes(self.ram.read(CLOCKS + 64 * vcpu as u64))
+    }
+
+    /// How much too late the kvmclock in the page can be, in ns, after a run between two values
+    /// of the host TSC that wrote the page and in which the guest has read its TSC.
+    ///
+    /// Without a common clock, KVM reads the TSC and then the time for each page. If something
+    /// interrupts the CPU in between, the page has a later time for that TSC. In a VM, this can
+    /// be the hypervisor below, which can take any time. Both readings are before the guest runs,
+    /// so the guest can bound the time between them.
+    fn page_delay(&self, vcpu: usize, before: u64, after: u64) -> f64 {
+        let khz = self.khz();
+        if is_scaled(khz, host_khz()) {
+            return f64::INFINITY; // not needed yet
+        }
+        let offset = self.offset(vcpu);
+        let host = |address| {
+            let tsc = u64::from_le_bytes(self.ram.read(address));
+            tsc.wrapping_sub(offset)
+        };
+        let page = host(CLOCKS + 64 * vcpu as u64 + 8);
+        let guest = host(TIMES + 64 * vcpu as u64);
+        if page < before {
+            return 0.0; // from the common clock, which KVM reads at one moment
+        }
+        // KVM can write the page again after the guest has read its TSC.
+        ns(if page <= guest { guest } else { after } - page, khz)
     }
 
     /// Returns whether the guest could write the MSR.
@@ -346,15 +390,16 @@ impl Guest {
         assert!(version != 0 && version.is_multiple_of(2), "{version}");
         let multiplier = u32::from_le_bytes(page[24..28].try_into().unwrap());
         let shift = page[28].cast_signed();
-        let cycles = u128::from(tsc.checked_sub(u64_at(8)).unwrap());
+        // Below 0 if KVM has written the page again after the guest has read its TSC.
+        let cycles = i128::from(tsc) - i128::from(u64_at(8));
         let shifted = if shift < 0 {
             cycles >> -shift
         } else {
             cycles << shift
         };
-        let ns = (shifted * u128::from(multiplier)) >> 32;
+        let ns = (shifted * i128::from(multiplier)) >> 32;
         Moment {
-            kvmclock: u64_at(16) + ns as u64,
+            kvmclock: u64_at(16).checked_add_signed(ns as i64).unwrap(),
             tsc,
         }
     }
@@ -757,9 +802,54 @@ fn restore_in_a_chain(count: usize, frequency: Frequency, pause: Duration) -> Ch
     chain
 }
 
-/// Saves such a guest and restores it. Returns the width of the bracket, or 0 with the pair of
-/// KVM, and the changes that its CPUs see, both in ns.
-fn restore_with(trouble: Trouble, tries: usize, host_khz: u32) -> (f64, Vec<f64>) {
+/// What the vCPUs of such a guest see after it was saved and restored. In ns.
+struct Restored {
+    /// Of the bracket, or 0 with the pair of KVM.
+    width: f64,
+    vcpus: Vec<Change>,
+}
+
+struct Change {
+    /// Of kvmclock against the TSC.
+    change: f64,
+    /// [`Guest::page_delay`] before the save and after the restore.
+    delays: [f64; 2],
+}
+
+impl Restored {
+    /// By how much the changes are larger than the inexact readings can explain. Below 0 if they
+    /// are smaller.
+    fn unexplained(&self) -> f64 {
+        let vcpus = self.vcpus.iter().map(|c| {
+            let [old, new] = c.delays;
+            (c.change - new).max(-c.change - old) - self.width / 2.0
+        });
+        vcpus.fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    fn largest_change(&self) -> f64 {
+        self.vcpus
+            .iter()
+            .map(|c| c.change.abs())
+            .fold(0.0, f64::max)
+    }
+}
+
+impl std::fmt::Display for Restored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "width {:.0} ns", self.width)?;
+        for (vcpu, Change { change, delays }) in self.vcpus.iter().enumerate() {
+            write!(
+                f,
+                "; vCPU {vcpu}: {change:.0} ns, page delays {delays:.0?} ns"
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Saves such a guest and restores it.
+fn restore_with(trouble: Trouble, tries: usize, host_khz: u32) -> Restored {
     const VCPUS: usize = 2;
     let mut guest = Guest::new(VCPUS as u32);
     guest.start_all_kvmclocks();
@@ -787,8 +877,14 @@ fn restore_with(trouble: Trouble, tries: usize, host_khz: u32) -> (f64, Vec<f64>
     assert_eq!(next.flags() & PAIR, 0, "{trouble:?}");
     let distance = |g: &Guest| g.offset(1).wrapping_sub(g.offset(0));
     assert_eq!(distance(&next), distance(&guest));
-    let changes = (0..VCPUS).map(|v| next.seen(v).change_since(seen[v], saved.khz));
-    (ns(width, host_khz), changes.collect())
+    let vcpus = (0..VCPUS).map(|v| Change {
+        change: next.seen(v).change_since(seen[v], saved.khz),
+        delays: [guest.page_delays[v], next.page_delays[v]],
+    });
+    Restored {
+        width: ns(width, host_khz),
+        vcpus: vcpus.collect(),
+    }
 }
 
 /// The order in which the TSC and the LAPIC are restored.
@@ -905,19 +1001,29 @@ fn a_restore_keeps_the_difference_of_the_clocks() {
 
 /// The largest width that was measured with 10 tries was 847 ns. In ns.
 const NARROW: f64 = 1_000.0;
-/// The largest change without a common clock was 6.3 µs. In ns.
-const SPREAD: f64 = 10_000.0;
+/// For the median of the changes in the test below, in ns.
+const USUAL: f64 = 2_000.0;
 
 #[test]
 fn the_pair_and_the_differences_of_unusual_guests() {
     let khz = host_khz();
     for trouble in Trouble::ALL {
-        let mut attempts = (0..20).map(|_| restore_with(trouble, 10, khz));
-        let narrow = attempts.find(|(width, _)| *width <= NARROW);
-        let (width, changes) = narrow.expect("this host is too busy");
-        for change in changes {
-            assert!(change.abs() < width + SPREAD, "{trouble:?}: {change} ns");
-        }
+        let mut changes: Vec<_> = (0..21)
+            .map(|_| {
+                let start = Instant::now();
+                let restored = restore_with(trouble, 10, khz);
+                // The kernel knows the frequency of the TSC in whole kHz, so its other clocks
+                // differ from the TSC by a part of 1 ppm.
+                let drift = 1_000.0 + start.elapsed().as_nanos() as f64 / 1e6;
+                assert!(restored.unexplained() < drift, "{trouble:?}: {restored}");
+                restored.largest_change()
+            })
+            .collect();
+        // Interruptions are rare, so they do not change the median, but an error in every
+        // restore does.
+        changes.sort_by(f64::total_cmp);
+        let usual = changes[changes.len() / 2];
+        assert!(usual < USUAL, "{trouble:?}: {changes:.0?} ns");
     }
 }
 
@@ -1139,19 +1245,34 @@ fn measure_restores_without_a_pair() {
     let khz = host_khz();
     for trouble in Trouble::ALL {
         for tries in [1, 10] {
-            let (widths, changes): (Vec<_>, Vec<_>) = (0..1_000)
+            let all: Vec<_> = (0..1_000)
                 .map(|_| restore_with(trouble, tries, khz))
-                .unzip();
+                .collect();
             println!("== {trouble:?}, best of {tries}");
             for limit in [1e3, 2e3, 5e3, 1e4] {
-                let over = |c: &&Vec<f64>| c.iter().any(|c| c.abs() > limit);
-                print!("over {limit} ns: {}  ", changes.iter().filter(over).count());
+                let over = |r: &&Restored| r.vcpus.iter().any(|c| c.change.abs() > limit);
+                print!("over {limit} ns: {}  ", all.iter().filter(over).count());
             }
             println!();
-            report("width", &widths);
+            report("width", &all.iter().map(|r| r.width).collect::<Vec<_>>());
             for vcpu in 0..2 {
-                let changes: Vec<f64> = changes.iter().map(|c| c[vcpu]).collect();
-                report(&format!("change that vCPU {vcpu} sees"), &changes);
+                let of = |value: fn(&Change) -> f64| -> Vec<f64> {
+                    all.iter().map(|r| value(&r.vcpus[vcpu])).collect()
+                };
+                report(&format!("change that vCPU {vcpu} sees"), &of(|c| c.change));
+                report("  page delay before", &of(|c| c.delays[0]));
+                report("  page delay after", &of(|c| c.delays[1]));
+            }
+            let most = all.iter().map(Restored::unexplained);
+            let most = most.fold(f64::NEG_INFINITY, f64::max);
+            println!("the most that is not explained: {most:.0} ns");
+            let large = |r: &&Restored| {
+                let large = |c: &Change| c.change.abs() > r.width / 2.0 + 5_000.0;
+                r.vcpus.iter().any(large) || r.unexplained() > 200.0
+            };
+            for restored in all.iter().filter(large).take(20) {
+                let unexplained = restored.unexplained();
+                println!("  {restored}; not explained: {unexplained:.0} ns");
             }
         }
     }
