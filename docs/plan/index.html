@@ -126,7 +126,7 @@ td:first-child { white-space: nowrap; }
   <div class="vm">
     <section class="zone">
       <h3>VMM <code>tivisor</code></h3>
-      <p>VMごとに1プロセス。ファイルを自分で開かず、渡された記述子だけを使います。</p>
+      <p>VMごとに1プロセス。準備が終わると自分の権限を減らし、新しいファイルを開けなくします。</p>
       <ul class="parts">
         <li data-s="1"><i>段階1</i><b>制御スレッド</b>VMの状態と構成の変更を1つずつ処理</li>
         <li data-s="1"><i>段階1</i><b>vCPUスレッド</b>ゲストの実行と、確実な停止</li>
