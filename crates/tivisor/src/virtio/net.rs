@@ -21,7 +21,7 @@ use super::{
     BATCH, Backend, Description, Fault, IoTracker, QueueLimits, Queues, Signal, Turn, VirtioPci,
     blk,
 };
-use crate::pci::SlowOperations;
+use crate::pci::{FailureReporter, SlowOperations};
 use crate::virtqueue::{Batch, DataBudget};
 use control::Control;
 pub use control::OffloadLimit;
@@ -501,6 +501,10 @@ impl Backend for Net {
             },
             budget: Arc::clone(&self.budgets[index]),
         }
+    }
+
+    fn connect(&mut self, failures: &FailureReporter) {
+        self.control.connect(failures);
     }
 
     fn start(&mut self, features: u64, _: &mut SlowOperations) -> io::Result<()> {

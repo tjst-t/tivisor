@@ -1,6 +1,6 @@
 //! What a PCI function reports to the control thread: how much the host kernel had to do,
-//! when I/O is finished (S-E7, D-28), and that the device is broken (S-Q5). To whoever stops
-//! the devices, it reports that it has stopped (S-Q9).
+//! when I/O is finished (S-E7, D-28), and that the device is broken (S-Q5) or waits for the host
+//! (D-37). To whoever stops the devices, it reports that it has stopped (S-Q9).
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -8,6 +8,7 @@ use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::time::Instant;
 
 /// Counts slow operations of the host kernel, for which there is a limit (D-28): adding
 /// or removing an ioeventfd, an irqfd or a memory region, for example.
@@ -171,8 +172,8 @@ pub(crate) enum FailureKind {
 /// The failures of the devices, for each slot and kind.
 type Failures = Arc<Mutex<BTreeMap<(u8, FailureKind), Failure>>>;
 
-fn lock(failures: &Failures) -> MutexGuard<'_, BTreeMap<(u8, FailureKind), Failure>> {
-    failures.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Lets a function tell the operator that its device does not work until the guest resets
@@ -181,10 +182,68 @@ fn lock(failures: &Failures) -> MutexGuard<'_, BTreeMap<(u8, FailureKind), Failu
 pub struct FailureReporter {
     slot: u8,
     failures: Failures,
+    changes: Changes,
     control: Weak<dyn Wake>,
 }
 
+/// Changes on the host that no vCPU waits for, but that keep a device from its work.
+#[derive(Debug, Default)]
+struct HostChanges {
+    next_id: u64,
+    unfinished: BTreeMap<u64, HostChange>,
+}
+
+type Changes = Arc<Mutex<HostChanges>>;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostChange {
+    pub(crate) id: u64,
+    pub(crate) slot: u8,
+    pub(crate) since: Instant,
+    /// The operator knows about it.
+    reported: bool,
+}
+
+/// The change lasts until this is dropped ([`FailureReporter::begin_change`]).
+#[derive(Debug)]
+#[must_use = "the change ends with the drop"]
+pub(crate) struct UnfinishedChange {
+    id: u64,
+    changes: Changes,
+}
+
+impl Drop for UnfinishedChange {
+    fn drop(&mut self) {
+        // The control thread may still wake up for it once, and then finds nothing.
+        lock(&self.changes).unfinished.remove(&self.id);
+    }
+}
+
 impl FailureReporter {
+    /// Begins a change on the host that no vCPU waits for. If it takes too long, the operator
+    /// learns that, as with I/O (D-37). This does not block.
+    pub(crate) fn begin_change(&self) -> UnfinishedChange {
+        let mut changes = lock(&self.changes);
+        let id = changes.next_id;
+        changes.next_id += 1;
+        let change = HostChange {
+            id,
+            slot: self.slot,
+            since: Instant::now(),
+            reported: false,
+        };
+        changes.unfinished.insert(id, change);
+        drop(changes);
+        // It has to look at the time later.
+        if let Some(control) = self.control.upgrade() {
+            control.wake();
+        }
+        UnfinishedChange {
+            id,
+            changes: Arc::clone(&self.changes),
+        }
+    }
+
     /// Reports a failure. This does not block, and any thread can call it. However often
     /// it is called, only the last failure of each device is stored.
     pub fn report(&self, error: String) {
@@ -252,15 +311,33 @@ impl fmt::Debug for FailureReporter {
 
 /// The other side of all [`FailureReporter`]s of a VM. The clones share the failures.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ReportedFailures(Failures);
+pub(crate) struct ReportedFailures {
+    failures: Failures,
+    changes: Changes,
+}
 
 impl ReportedFailures {
     pub(crate) fn reporter(&self, slot: u8, control: Weak<dyn Wake>) -> FailureReporter {
         FailureReporter {
             slot,
-            failures: Arc::clone(&self.0),
+            failures: Arc::clone(&self.failures),
+            changes: Arc::clone(&self.changes),
             control,
         }
+    }
+
+    /// The changes that have not ended, and that the operator does not know about.
+    pub(crate) fn unreported_changes(&self) -> Vec<HostChange> {
+        let changes = lock(&self.changes);
+        let unfinished = changes.unfinished.values();
+        unfinished.filter(|c| !c.reported).copied().collect()
+    }
+
+    /// Returns false if the change has ended in the meantime.
+    pub(crate) fn set_reported(&self, change: HostChange) -> bool {
+        let mut changes = lock(&self.changes);
+        let change = changes.unfinished.get_mut(&change.id);
+        change.map(|change| change.reported = true).is_some()
     }
 
     /// The failures that may be reported now. The others stay as long as the device does not
@@ -269,7 +346,7 @@ impl ReportedFailures {
         &self,
         may_report: impl Fn((u8, FailureKind)) -> bool,
     ) -> Vec<((u8, FailureKind), String, Option<WaitCause>)> {
-        let mut failures = lock(&self.0);
+        let mut failures = lock(&self.failures);
         let now = failures.extract_if(.., |&key, _| may_report(key));
         let now = now.map(|(key, f)| (key, f.error, f.cause)).collect();
         failures.retain(|_, failure| {
@@ -281,7 +358,7 @@ impl ReportedFailures {
 
     /// The failures that were not reported because of the limit.
     pub(crate) fn delayed(&self) -> Vec<(u8, FailureKind)> {
-        let failures = lock(&self.0);
+        let failures = lock(&self.failures);
         let delayed = failures.iter().filter(|(_, failure)| failure.delayed);
         delayed.map(|(&key, _)| key).collect()
     }

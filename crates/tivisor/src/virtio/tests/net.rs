@@ -55,7 +55,8 @@ struct FakeTap {
 struct FakeNetwork {
     incoming: VecDeque<Vec<u8>>,
     outgoing: Vec<Vec<u8>>,
-    /// How many were sent since the last read, and the most there were between two reads.
+    /// How many the guest has tried to send since the last read, and the most there were between
+    /// two reads.
     sent_since_read: usize,
     most_sent: usize,
     /// How many frames the tap still accepts before it is full.
@@ -64,6 +65,8 @@ struct FakeNetwork {
     refuses: Option<libc::c_int>,
     /// The errors for the next reads. With 0, the read has none.
     read_errors: VecDeque<libc::c_int>,
+    /// A read with an error has written something to all of its buffers before.
+    errors_come_late: bool,
     /// Frames that were read, and calls that found none.
     reads: usize,
     /// All settings, in their order.
@@ -72,6 +75,8 @@ struct FakeNetwork {
     unfinished_from: Option<usize>,
     /// The error for the next settings, when they are finished.
     refuses_offloads: Option<libc::c_int>,
+    /// The next settings do not return, because of a bug.
+    panics: bool,
 }
 
 impl FakeTap {
@@ -88,6 +93,10 @@ impl Tap for FakeTap {
         network.sent_since_read = 0;
         let error = network.read_errors.pop_front().unwrap_or(0);
         if error != 0 {
+            for range in ranges.iter().filter(|_| network.errors_come_late) {
+                // SAFETY: the caller guarantees that the range is valid for writes.
+                unsafe { range.iov_base.cast::<u8>().write_bytes(0xff, range.iov_len) };
+            }
             return Err(io::Error::from_raw_os_error(error));
         }
         let frame = network.incoming.pop_front().or_else(|| {
@@ -108,6 +117,8 @@ impl Tap for FakeTap {
     unsafe fn send(&self, ranges: &[libc::iovec]) -> io::Result<usize> {
         assert!((1..=1024).contains(&ranges.len()), "{}", ranges.len());
         let mut network = self.network();
+        network.sent_since_read += 1;
+        network.most_sent = network.most_sent.max(network.sent_since_read);
         if let Some(error) = network.refuses {
             return Err(io::Error::from_raw_os_error(error));
         }
@@ -125,8 +136,6 @@ impl Tap for FakeTap {
         }
         let len = frame.len();
         network.outgoing.push(frame);
-        network.sent_since_read += 1;
-        network.most_sent = network.most_sent.max(network.sent_since_read);
         Ok(len)
     }
 
@@ -139,9 +148,10 @@ impl Tap for FakeTap {
             std::thread::sleep(Duration::from_micros(100));
             network = self.network();
         }
-        let error = network.refuses_offloads;
+        let (error, panics) = (network.refuses_offloads, network.panics);
         drop(network);
         drop(self.busy.lock().unwrap());
+        assert!(!panics, "expected in a test");
         error.map_or(Ok(()), |error| Err(io::Error::from_raw_os_error(error)))
     }
 }
@@ -509,8 +519,19 @@ fn a_frame_with_too_many_segments_is_dropped() {
 /// The others have their turn in between, and nothing is lost.
 #[test]
 fn the_segments_of_one_turn_have_a_limit() {
+    check_segments_of_a_turn(None);
+}
+
+/// The host can have divided a frame before it refuses it.
+#[test]
+fn the_segments_of_refused_frames_count_too() {
+    check_segments_of_a_turn(Some(libc::EIO));
+}
+
+fn check_segments_of_a_turn(refuses: Option<libc::c_int>) {
     const COUNT: u16 = 9;
     let (nic, tap) = nic();
+    tap.network().refuses = refuses;
     let (machine, mut devices) = machine(&nic);
     let mut driver = Driver::new(&machine, &tap, LARGE);
     // So that the device thread does not work on them too.
@@ -533,7 +554,8 @@ fn the_segments_of_one_turn_have_a_limit() {
     // The rest follows by itself.
     wait_until("all frames", || driver.transmit.used_index() == COUNT);
     assert_eq!(driver.sent(), (0..COUNT.into()).collect::<Vec<_>>());
-    assert_eq!(driver.outgoing(), frames);
+    let expected = if refuses.is_none() { frames } else { vec![] };
+    assert_eq!(driver.outgoing(), expected);
     // Two turns can follow each other without a look, because each begins with another queue.
     let most = tap.network().most_sent;
     assert!((2..=4).contains(&most), "{most}");
@@ -717,6 +739,25 @@ fn frames_from_the_host_are_checked() {
 /// The dropped frame has changed more of the buffer than the next one does.
 #[test]
 fn all_changes_of_the_ram_are_recorded() {
+    check_changes(|network| {
+        let mut wrong = frame(1518, 0xff);
+        wrong[1] = 1;
+        network.incoming.push_back(wrong);
+    });
+}
+
+/// Nobody knows how much the kernel has written before the error.
+#[test]
+fn changes_by_a_failed_read_are_recorded() {
+    check_changes(|network| {
+        network.errors_come_late = true;
+        network.read_errors.push_back(libc::EFAULT);
+    });
+}
+
+/// `add_dropped` adds a frame that the guest does not get.
+#[track_caller]
+fn check_changes(add_dropped: impl FnOnce(&mut FakeNetwork)) {
     let (nic, tap) = nic();
     let (machine, _) = machine(&nic);
     let mut driver = Driver::new(&machine, &tap, 0);
@@ -726,10 +767,15 @@ fn all_changes_of_the_ram_are_recorded() {
     driver.receive.offer(0);
     driver.settle();
     machine.memory.start_recording();
-    let mut wrong = frame(1518, 0xff);
-    wrong[1] = 1;
-    driver.arrive([wrong, frame(60, 1)]);
+    {
+        // Both at once, so that the device does not run in between.
+        let mut network = tap.network();
+        add_dropped(&mut network);
+        network.incoming.push_back(frame(60, 1));
+    }
+    driver.settle();
     assert_eq!(driver.receive.wait_for_used(), (0, 72));
+    assert_eq!(nic.statistics().dropped_received, 1);
     let changed = machine.memory.take_changed_pages();
     let changed: Vec<_> = changed.iter().flat_map(ChangedPages::addresses).collect();
     let mut content = [0];

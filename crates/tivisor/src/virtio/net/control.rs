@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use super::header::Offloads;
 use super::{Nic, feature, guest_offloads, lock};
+use crate::host_work::UnfinishedChange;
+use crate::on_panic;
+use crate::pci::FailureReporter;
 use crate::seccomp::{self, Allowed, Argument};
 use crate::virtio::in_flight::{HostWork, IoInFlight, KeepVm};
 use crate::virtio::{Batch, Fault, IoTracker, Queue, Signal, Turn};
@@ -123,6 +126,8 @@ enum Change {
 pub(super) struct Control {
     worker: Worker,
     tracker: IoTracker,
+    /// Learns about changes that take too long. `None` until there is a control thread.
+    failures: Option<FailureReporter>,
     /// Identifies this device among all that the interface has had.
     device: u64,
     /// What the frames for the guest may leave to it, as far as the guest knows.
@@ -141,6 +146,7 @@ impl Control {
         Ok(Self {
             worker: Worker::new(nic, signal, tracker.keep_vm())?,
             tracker,
+            failures: None,
             // Never 0, which nobody has.
             device: nic.0.devices.fetch_add(1, Ordering::Relaxed) + 1,
             offloads: Offloads::default(),
@@ -149,6 +155,11 @@ impl Control {
             has_failed: false,
             held: None,
         })
+    }
+
+    /// Keeps the first one ([`Backend::connect`](crate::virtio::Backend::connect)).
+    pub(super) fn connect(&mut self, failures: &FailureReporter) {
+        self.failures.get_or_insert_with(|| failures.clone());
     }
 
     /// The driver starts the device with these offloads. [`Self::offloads`] sets them.
@@ -184,7 +195,8 @@ impl Control {
     /// allowed before and after it.
     ///
     /// After a start, this lets the thread set the tap, within the limit. Until that has
-    /// succeeded, the result is `None`. A signal comes when this has to be called again.
+    /// succeeded, the result is `None`. A signal comes when this has to be called again. If the
+    /// change has failed or panicked, the device does.
     pub(super) fn offloads(&mut self, nic: &Nic) -> Result<Option<Offloads>, Fault> {
         if let Some(change) = self.change
             && let Some(result) = self.worker.take_result()
@@ -198,7 +210,7 @@ impl Control {
                     }
                 }
                 Change::Start => {
-                    result.map_err(Fault::Host)?;
+                    result?;
                     self.is_ready = true;
                 }
                 // What the tap has now is known to `nic`.
@@ -216,7 +228,10 @@ impl Control {
                 }
                 self.change = Some(Change::Start);
                 self.worker.start(Job {
-                    reason: Reason::Start(self.tracker.begin_host_work()),
+                    reason: Reason::Start {
+                        _reported: self.failures.as_ref().map(FailureReporter::begin_change),
+                        _work: self.tracker.begin_host_work(),
+                    },
                     device: self.device,
                     offloads: self.offloads,
                 });
@@ -310,15 +325,19 @@ struct Job {
 /// Why the offloads change, and what to do in the end.
 enum Reason {
     Command(IoInFlight),
-    /// A stop waits for it, but a reset does not.
-    Start(HostWork),
+    /// A stop waits for it, but a reset does not. Both end with the drop.
+    Start {
+        /// First, because the end of the work makes the device continue.
+        _reported: Option<UnfinishedChange>,
+        _work: HostWork,
+    },
 }
 
 #[derive(Default)]
 struct State {
     job: Option<Job>,
     /// That of the last change.
-    result: Option<io::Result<()>>,
+    result: Option<Result<(), Fault>>,
     /// When the device has to run again.
     wake_at: Option<Instant>,
     closing: bool,
@@ -371,9 +390,16 @@ impl Shared {
                 Next::End => return,
                 Next::Wake => signal.send(),
                 Next::Change(mut job) => {
-                    // A panic ends this thread and leaves a command in progress, as with the
-                    // threads of a disk (D-35). After one in a start, the device does nothing.
-                    let result = nic.0.set_offloads(job.device, job.offloads);
+                    let change = || nic.0.set_offloads(job.device, job.offloads);
+                    let result = match job.reason {
+                        // A panic ends this thread and leaves the command in progress, as with
+                        // the threads of a disk (D-35).
+                        Reason::Command(_) => Ok(change()),
+                        // Nothing waits for a start, so the device has to learn about a panic
+                        // here. This thread goes on, for the next start after a reset.
+                        Reason::Start { .. } => on_panic::contain(change).ok_or(Fault::Bug),
+                    };
+                    let result = result.and_then(|result| result.map_err(Fault::Host));
                     if let Reason::Command(io) = &mut job.reason {
                         // The device has checked that there is a place for the result.
                         let status = if result.is_ok() { OK } else { ERROR };
@@ -390,7 +416,7 @@ impl Shared {
                         Reason::Command(io) => {
                             io.finish(Written::Ranges(std::slice::from_ref(&(0..1))), 1);
                         }
-                        Reason::Start(work) => drop(work),
+                        start @ Reason::Start { .. } => drop(start),
                     }
                 }
             }
@@ -454,7 +480,7 @@ impl Worker {
     }
 
     /// The result of the change, if it has ended since the last call.
-    fn take_result(&self) -> Option<io::Result<()>> {
+    fn take_result(&self) -> Option<Result<(), Fault>> {
         lock(&self.0.state).result.take()
     }
 

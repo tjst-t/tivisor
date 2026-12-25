@@ -271,6 +271,11 @@ pub enum Event {
     /// fails for this reason. If
     /// [`Machine::wait_until_unused`](crate::machine::Machine::wait_until_unused) fails, this
     /// is not sent.
+    ///
+    /// Or the driver of a network interface has started the device, and the host has not finished
+    /// the change of its tap for that after 30 seconds. The interface does not work until the
+    /// host has finished, but no vCPU waits. This is also sent if the driver has reset the
+    /// device since then. The limit of once a minute applies.
     IoNotFinished {
         /// The slot.
         slot: u8,
@@ -855,10 +860,14 @@ impl Control {
         let hidden = self.hidden.iter();
         let io = self.io.iter().filter(|io| !io.reported);
         let pci = self.editor.pci.iter();
+        let changes = pci
+            .clone()
+            .flat_map(|pci| pci.device_failures().unreported_changes());
         let failures = pci.flat_map(|pci| pci.device_failures().delayed());
         delays
             .chain(hidden.filter_map(|(bar, &since)| Some(self.hidden_event_time(bar, since?))))
-            .chain(io.map(|io| self.io_event_time(io)))
+            .chain(io.map(|io| self.io_event_time(io.unfinished.slot, io.since)))
+            .chain(changes.map(|change| self.io_event_time(change.slot, change.since)))
             .chain(failures.filter_map(|key| self.limits.device_event_time(key)))
             .chain(self.ending.next_time())
             .min()
@@ -899,19 +908,30 @@ impl Control {
         }
     }
 
-    /// When to report that this I/O takes too long.
-    fn io_event_time(&self, io: &Io) -> Instant {
-        let time = io.since + self.io_timeout;
-        let last = self.limits.io_event.get(&io.unfinished.slot);
+    /// When to report that this I/O, or another change on the host, takes too long.
+    fn io_event_time(&self, slot: u8, since: Instant) -> Instant {
+        let time = since + self.io_timeout;
+        let last = self.limits.io_event.get(&slot);
         last.map_or(time, |&last| time.max(last + EVENT_INTERVAL))
     }
 
     fn report_io(&mut self, now: Instant) {
         for i in 0..self.io.len() {
             let io = &self.io[i];
-            if !io.reported && now >= self.io_event_time(io) {
-                let slot = io.unfinished.slot;
+            let slot = io.unfinished.slot;
+            if !io.reported && now >= self.io_event_time(slot, io.since) {
                 self.io[i].reported = true;
+                self.limits.io_event.insert(slot, now);
+                (self.limits.on_event)(Event::IoNotFinished { slot });
+            }
+        }
+        let Some(pci) = &self.editor.pci else {
+            return;
+        };
+        let failures = pci.device_failures();
+        for change in failures.unreported_changes() {
+            let slot = change.slot;
+            if now >= self.io_event_time(slot, change.since) && failures.set_reported(change) {
                 self.limits.io_event.insert(slot, now);
                 (self.limits.on_event)(Event::IoNotFinished { slot });
             }
@@ -1693,6 +1713,47 @@ mod tests {
         assert!(control.io.is_empty());
         stop(&mut control);
         let next = start + IO_TIMEOUT + EVENT_INTERVAL;
+        assert_eq!(control.next_deadline(), Some(next));
+        control.report_io(next - ms);
+        assert!(events.try_recv().is_err());
+        control.report_io(next);
+        assert_eq!(events.try_recv(), Ok(event));
+        drop(handle);
+    }
+
+    /// As with I/O, but no vCPU waits, and the device tells when it begins and ends.
+    #[test]
+    fn a_change_on_the_host_that_takes_too_long_is_reported() {
+        let function = Function::new(Constant(1));
+        let (_bus, handle, mut control) = control([Arc::clone(&function) as _]);
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| sender.send(event).unwrap());
+        let reporter = function.failures.get().unwrap();
+        let event = Event::IoNotFinished { slot: 1 };
+        let ms = Duration::from_millis(1);
+
+        // One that ends in time is no event.
+        drop(reporter.begin_change());
+        assert_eq!(control.next_deadline(), None);
+
+        let change = reporter.begin_change();
+        // The control thread has to know when to look.
+        assert!(matches!(control.requests.try_recv(), Ok(Request::Wake)));
+        let since = control.next_deadline().unwrap() - IO_TIMEOUT;
+        assert!(since <= Instant::now());
+        control.report_io(since + IO_TIMEOUT - ms);
+        assert!(events.try_recv().is_err());
+        control.report_io(since + IO_TIMEOUT);
+        assert_eq!(events.try_recv().as_ref(), Ok(&event));
+        // Once is enough.
+        assert_eq!(control.next_deadline(), None);
+        control.report_io(since + IO_TIMEOUT * 100);
+        assert!(events.try_recv().is_err());
+
+        // The next event of this device comes later.
+        drop(change);
+        let _change = reporter.begin_change();
+        let next = since + IO_TIMEOUT + EVENT_INTERVAL;
         assert_eq!(control.next_deadline(), Some(next));
         control.report_io(next - ms);
         assert!(events.try_recv().is_err());

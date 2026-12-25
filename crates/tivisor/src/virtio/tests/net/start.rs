@@ -88,6 +88,95 @@ fn offloads_that_the_host_refuses_stop_the_device() {
     assert_eq!(settings(&tap), [NONE, NONE]);
 }
 
+/// Without a failure, the device would do nothing, and nobody would know why.
+#[test]
+fn a_panic_during_the_change_stops_the_device() {
+    let (nic, tap) = nic();
+    let (machine, _) = machine(&nic);
+    tap.network().panics = true;
+    // The failure of the second one comes only after a minute, so it has no event here.
+    for round in 0..2 {
+        let driver = Driver::start(machine.first(), &tap, 0, 256);
+        wait_until("the failure", || driver.device.status() & NEEDS_RESET != 0);
+        if round == 0 {
+            let error = failure(&machine);
+            assert_eq!(error, Fault::Bug.to_string());
+        }
+        assert_eq!(tap.network().reads, 0);
+        driver.reset();
+    }
+    // The thread for the changes still exists.
+    tap.network().panics = false;
+    assert_works(&mut Driver::new(&machine, &tap, EVERYTHING));
+    assert_eq!(settings(&tap), [NONE, NONE, ALL]);
+}
+
+/// Resets and stops do not make it one either.
+#[test]
+fn a_panic_for_the_last_driver_is_no_failure_of_the_next_one() {
+    let (nic, tap) = nic();
+    let (machine, mut devices) = machine(&nic);
+    tap.network().panics = true;
+    // The change panics only after this is released.
+    let busy = tap.busy.lock().unwrap();
+    begin(&machine, &tap, EVERYTHING).reset();
+    tap.network().panics = false;
+    let mut driver = Driver::start(machine.first(), &tap, 0, 256);
+    assert!(devices.stop(WATCH).is_err());
+    drop(busy);
+    drop(devices.stop(TIMEOUT).unwrap());
+    wait_until("the new change", || settings(&tap) == [ALL, NONE]);
+    assert_works(&mut driver);
+    assert_eq!(driver.device.status() & NEEDS_RESET, 0);
+}
+
+/// The VM ends before the change panics.
+#[test]
+fn a_panic_for_an_ended_vm_does_not_affect_the_next_one() {
+    let (nic, tap) = nic();
+    tap.network().panics = true;
+    let busy = tap.busy.lock().unwrap();
+    {
+        let (machine, _) = machine(&nic);
+        let _ = begin(&machine, &tap, EVERYTHING);
+    }
+    tap.network().panics = false;
+    let (machine, _) = machine(&nic);
+    let mut driver = Driver::start(machine.first(), &tap, 0, 256);
+    drop(busy);
+    wait_until("the new change", || settings(&tap) == [ALL, NONE]);
+    assert_works(&mut driver);
+    assert_eq!(driver.device.status() & NEEDS_RESET, 0);
+    assert!(machine.events.lock().unwrap().try_recv().is_err());
+}
+
+/// The operator learns that the host does not answer. The guest cannot delay that with resets, and
+/// the interface works as soon as the host has finished.
+#[test]
+fn a_change_that_takes_too_long_is_reported() {
+    let (nic, tap) = nic();
+    let (machine, _) = machine(&nic);
+    let busy = tap.busy.lock().unwrap();
+    let start = Instant::now();
+    begin(&machine, &tap, EVERYTHING).reset();
+    std::thread::sleep(Duration::from_secs(20));
+    let restart = Instant::now();
+    let mut driver = Driver::start(machine.first(), &tap, EVERYTHING, 256);
+    let events = machine.events.lock().unwrap();
+    let event = events.recv_timeout(TIMEOUT);
+    let time = start.elapsed();
+    assert_eq!(event, Ok(Event::IoNotFinished { slot: SLOT }));
+    assert!(time >= Duration::from_secs(30), "{time:?}");
+    // The time did not begin again with the second start.
+    let time = restart.elapsed();
+    assert!(time < Duration::from_secs(30), "{time:?}");
+    assert_eq!(driver.device.status() & NEEDS_RESET, 0);
+    drop(busy);
+    assert_works(&mut driver);
+    // It was no failure, and there is only one event.
+    assert!(events.try_recv().is_err());
+}
+
 /// A guest cannot avoid the limit with resets, and the control thread never waits for it.
 #[test]
 fn a_start_counts_for_the_limit() {
