@@ -12,6 +12,7 @@ mod disk_file;
 mod nic;
 mod output;
 mod panics;
+mod preparation;
 mod run;
 mod signals;
 #[cfg(test)]
@@ -52,6 +53,9 @@ Arguments of run:
                       and root can connect. There must be nothing at the path yet. The
                       socket is removed at the end, but not if the process is killed. The
                       API can only describe itself so far.
+
+Only the standard streams stay open of what the process inherits, and what a FILE names as
+/dev/fd/N or /proc/self/fd/N, as shells do for <(command).
 
 The serial port of the guest goes to the standard output. Messages of TiVisor go to
 the standard error, and each line begins with the name of the program.

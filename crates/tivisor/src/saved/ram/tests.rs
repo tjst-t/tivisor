@@ -8,6 +8,7 @@ use std::time::Instant;
 use super::*;
 use crate::address_map::AddressMap;
 use crate::device_state::random_numbers;
+use crate::host_files::HostFiles;
 use crate::memory::{MEMINFO, RamAllocation, shmem_thp_is_allowed};
 
 const KIB: u64 = 1 << 10;
@@ -36,7 +37,10 @@ fn small() -> GuestMemory {
 
 fn prepare(ram: &GuestMemory, allocation: RamAllocation) -> Result<RamStatus, VmError> {
     let ranges: Vec<_> = ram.file().1.iter().map(|&(guest, _)| guest).collect();
-    ram.prepare(&CheckedAllocation::new(allocation, &ranges)?, &never)
+    ram.prepare(
+        &CheckedAllocation::new(&HostFiles::open(), allocation, &ranges)?,
+        &never,
+    )
 }
 
 /// A file on a disk that is already deleted.
@@ -114,7 +118,7 @@ fn read_to_new(
     canceled: &dyn Fn() -> bool,
 ) -> Result<GuestMemory, RamFileError> {
     let allocation = RamAllocation::OnDemand;
-    read_from(ram, allocation, ID, source, canceled).map(|(ram, _)| ram)
+    read_from(&HostFiles::open(), ram, allocation, ID, source, canceled).map(|(ram, _)| ram)
 }
 
 #[test]
@@ -225,7 +229,7 @@ fn prepared_ram_can_be_read_and_written() {
     // Pages with only zeros are not saved, although all are allocated.
     assert!(used(&file) < 2 * MIB, "{}", used(&file));
     let allocation = RamAllocation::Prepared;
-    let read = read_ram(small(), allocation, ID, &file, &never);
+    let read = read_ram(&HostFiles::open(), small(), allocation, ID, &file, &never);
     let (copy, status) = read.unwrap();
     assert_eq!(status.allocation, allocation);
     assert_same(&ram, &copy);
@@ -268,7 +272,7 @@ fn other_files_are_rejected() {
     let read = |file: &File| {
         let began = || panic!("it began");
         let allocation = RamAllocation::Prepared;
-        read_ram(small(), allocation, ID, file, &began).unwrap_err()
+        read_ram(&HostFiles::open(), small(), allocation, ID, file, &began).unwrap_err()
     };
     let mut header = [0; HEADER_LEN];
     file.read_exact_at(&mut header, 0).unwrap();
@@ -556,7 +560,15 @@ fn preparing_the_ram_can_be_canceled_like_the_rest() {
     for count in 0..3 {
         let asked = Cell::new(0);
         let canceled = || asked.replace(asked.get() + 1) == count;
-        let error = read_ram(small(), allocation, ID, &file, &canceled).unwrap_err();
+        let error = read_ram(
+            &HostFiles::open(),
+            small(),
+            allocation,
+            ID,
+            &file,
+            &canceled,
+        )
+        .unwrap_err();
         assert!(matches!(error, RamFileError::Canceled), "{count}: {error}");
         assert_eq!(asked.get(), count + 1);
     }
@@ -567,7 +579,14 @@ fn no_ram_is_allocated_if_the_available_memory_is_unknown() {
     let file = written(&small());
     let began = || panic!("it began");
     MEMINFO.set(Some(|| Err(io::Error::from_raw_os_error(libc::EACCES))));
-    let result = read_ram(small(), RamAllocation::Prepared, ID, &file, &began);
+    let result = read_ram(
+        &HostFiles::open(),
+        small(),
+        RamAllocation::Prepared,
+        ID,
+        &file,
+        &began,
+    );
     MEMINFO.set(None);
     let error = result.unwrap_err();
     let is_unknown = matches!(

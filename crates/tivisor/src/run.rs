@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, IsTerminal, Read};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
@@ -30,7 +30,8 @@ use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
 use crate::disk_file::DiskArgument;
 use crate::nic::NicArgument;
 use crate::output::{Format, Line, Output};
-use crate::panics;
+use crate::panics::{self, Backtraces};
+use crate::preparation;
 use crate::signals::{self, EndSignals};
 
 #[cfg(test)]
@@ -205,6 +206,15 @@ impl Arguments {
             nics,
             api: api.map(PathBuf::from),
         })
+    }
+
+    /// The files that are opened with their paths.
+    fn files(&self) -> impl Iterator<Item = &Path> {
+        let disks = self.disks.iter().map(|disk| disk.path.as_path());
+        [&*self.kernel]
+            .into_iter()
+            .chain(self.initramfs.as_deref())
+            .chain(disks)
     }
 }
 
@@ -642,7 +652,13 @@ fn describe_unknown(hidden: &HiddenFeatures) -> Option<String> {
 }
 
 /// Creates the VM. The error is a message for the user.
-fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Machine, String> {
+fn create(
+    arguments: &Arguments,
+    inherited: Vec<OwnedFd>,
+    serial: Output,
+    messages: Output,
+    backtraces: &Backtraces,
+) -> Result<Machine, String> {
     let host = Host::open().map_err(|e| describe_host(&e))?;
     let bits = host.guest_address_bits().map_err(|e| e.to_string())?;
     let unknown = describe_unknown(&host.hidden_features().map_err(|e| e.to_string())?);
@@ -659,6 +675,12 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
     let limit = OffloadLimit::new();
     let nics = arguments.nics.iter().map(|nic| nic.open(limit.clone()));
     let nics = nics.collect::<Result<Vec<_>, _>>()?;
+    drop(inherited);
+    backtraces.wait_until_ready();
+    // From here on, no thread opens a file, also not for the VMs after a reset (D-42).
+    // Only the C library can still do that if the user wants more than one arena.
+    #[cfg(test)]
+    defects::before_vm(arguments);
     // Whoever has started this command learns at once that the VM has failed.
     let failure_timeout = Duration::ZERO;
     let topology = Topology::one_package(arguments.cpus);
@@ -702,9 +724,20 @@ fn is_same(one: &File, other: &File) -> bool {
 
 /// Runs a VM until it ends.
 ///
-/// This must be called before the process starts any thread.
+/// This must be called before the process opens anything or starts any thread.
 pub fn run(arguments: &Arguments) -> ExitCode {
-    ExitCode::from(exit_code(arguments))
+    preparation::limit_arenas();
+    let inherited = match preparation::close_inherited(arguments.files()) {
+        Ok(inherited) => inherited,
+        Err(e) => {
+            crate::print_error(&format!(
+                "error: cannot start the VM: cannot close the files that this process has \
+                 inherited: {e}"
+            ));
+            return ExitCode::from(EXIT_NOT_STARTED);
+        }
+    };
+    ExitCode::from(exit_code(arguments, inherited))
 }
 
 /// The socket for the management API and its file, if there is a path. The error is a message for
@@ -736,7 +769,8 @@ fn serve(listener: UnixListener, messages: Output) -> io::Result<Server> {
     })
 }
 
-fn exit_code(arguments: &Arguments) -> u8 {
+/// `inherited` are descriptors that the paths of the arguments need.
+fn exit_code(arguments: &Arguments, inherited: Vec<OwnedFd>) -> u8 {
     let signals = EndSignals::block();
     let failed = |error: &dyn Display| {
         // The message can wait for a reader, and nothing has to be ended by a signal.
@@ -786,7 +820,16 @@ fn exit_code(arguments: &Arguments) -> u8 {
     };
     let panicked = Arc::clone(&lock(&interruption).panicked);
     on_panic::set(move || panicked.store(true, Ordering::SeqCst));
-    let run = || run_vm(arguments, &messages, serial, &interruption);
+    let run = || {
+        run_vm(
+            arguments,
+            inherited,
+            &messages,
+            &backtraces,
+            serial,
+            &interruption,
+        )
+    };
     // A panic has already caused a message, and a signal uses the same exit code.
     let code = catch_unwind(AssertUnwindSafe(run)).unwrap_or(EXIT_FAILED);
     remove_socket();
@@ -799,11 +842,19 @@ fn exit_code(arguments: &Arguments) -> u8 {
 /// are then among the messages.
 fn run_vm(
     arguments: &Arguments,
+    inherited: Vec<OwnedFd>,
     messages: &Output,
+    backtraces: &Backtraces,
     serial: Output,
     interruption: &Mutex<Interruption>,
 ) -> u8 {
-    let mut machine = match create(arguments, serial.clone(), messages.clone()) {
+    let mut machine = match create(
+        arguments,
+        inherited,
+        serial.clone(),
+        messages.clone(),
+        backtraces,
+    ) {
         Ok(machine) => machine,
         Err(e) => {
             // Together, so that a signal from now on does not change the result.

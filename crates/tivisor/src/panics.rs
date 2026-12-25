@@ -48,6 +48,7 @@ impl Backtraces {
         thread::Builder::new()
             .name("backtraces".into())
             .spawn(move || {
+                find_names_early();
                 for work in receiver {
                     match work {
                         Work::Report(title, backtrace) => {
@@ -64,12 +65,32 @@ impl Backtraces {
         Ok(Self(sender))
     }
 
+    /// Waits until the thread needs no more files. This takes no time unless the user has asked for
+    /// backtraces. Without a limit, because the signals can already end the process.
+    pub fn wait_until_ready(&self) {
+        let (done, is_done) = mpsc::channel();
+        if self.0.send(Work::Flush(done)).is_ok() {
+            let _ = is_done.recv();
+        }
+    }
+
     /// Waits until all backtraces are messages, but not longer than `timeout`.
     pub fn finish(&self, timeout: Duration) {
         let (done, is_done) = mpsc::channel();
         if self.0.send(Work::Flush(done)).is_ok() {
             let _ = is_done.recv_timeout(timeout);
         }
+    }
+}
+
+/// Lets the standard library open the files with the names of the functions, if there will be
+/// backtraces. It keeps the content for later ones, when the process must not open files any more
+/// (D-42).
+fn find_names_early() {
+    let backtrace = Backtrace::capture();
+    if backtrace.status() == BacktraceStatus::Captured {
+        // The names are only looked up for this.
+        let _ = backtrace.to_string();
     }
 }
 

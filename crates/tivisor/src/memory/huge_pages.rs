@@ -5,7 +5,7 @@
 //! arranges that. This file asks for the pages and finds out whether they are there.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
@@ -13,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::{GuestMemory, Mapping};
+use crate::host_files::HostFiles;
 use crate::range_map::AddressRange;
 use crate::vm::VmError;
 
@@ -139,26 +140,35 @@ impl fmt::Display for RamStatus {
 /// Without the check, [`RamAllocation::Prepared`] could use up the memory of the host. The RAM
 /// is therefore only prepared with this value.
 #[derive(Debug)]
-pub(crate) struct CheckedAllocation {
+pub(crate) struct CheckedAllocation<'a> {
     allocation: RamAllocation,
     /// The size of the RAM.
     len: u64,
+    files: &'a HostFiles,
 }
 
-impl CheckedAllocation {
+impl<'a> CheckedAllocation<'a> {
     /// Checks whether the host has enough memory for RAM in `ranges`, if all of it is
     /// allocated at once.
     ///
     /// This allocates nothing. It belongs after the RAM of the previous VM is gone, and before
     /// the new RAM is mapped, so that a limit for the addresses of the process comes second.
-    pub(crate) fn new(allocation: RamAllocation, ranges: &[AddressRange]) -> Result<Self, VmError> {
+    pub(crate) fn new(
+        files: &'a HostFiles,
+        allocation: RamAllocation,
+        ranges: &[AddressRange],
+    ) -> Result<Self, VmError> {
         let len = ranges.iter().map(|r| r.len()).sum();
         if allocation == RamAllocation::Prepared {
-            let available = read_meminfo().and_then(|text| available(&text));
+            let available = read_meminfo(files).and_then(|text| available(&text));
             let available = available.map_err(VmError::AvailableMemoryUnknown)?;
             check_available(len, available).map_err(VmError::AllocateRam)?;
         }
-        Ok(Self { allocation, len })
+        Ok(Self {
+            allocation,
+            len,
+            files,
+        })
     }
 }
 
@@ -175,7 +185,7 @@ impl GuestMemory {
     /// If `allocation` was checked for less RAM.
     pub(crate) fn prepare(
         &self,
-        allocation: &CheckedAllocation,
+        allocation: &CheckedAllocation<'_>,
         canceled: &dyn Fn() -> bool,
     ) -> Result<RamStatus, VmError> {
         let len: u64 = self.placements.iter().map(|p| p.guest.len()).sum();
@@ -192,12 +202,11 @@ impl GuestMemory {
             .iter()
             .map(|p| p.offset..p.offset + p.guest.len() as usize)
             .collect();
-        let pagemap = File::open("/proc/self/pagemap");
         prepare(
             &self.mapping,
             &parts,
             allocation.allocation,
-            pagemap,
+            allocation.files.pagemap.file(),
             canceled,
         )
     }
@@ -209,12 +218,12 @@ fn whole_blocks(range: &Range<usize>) -> Range<usize> {
     range.start.next_multiple_of(HUGE_PAGE).min(end)..end
 }
 
-fn read_meminfo() -> io::Result<String> {
+fn read_meminfo(files: &HostFiles) -> io::Result<String> {
     #[cfg(test)]
     if let Some(read) = tests::MEMINFO.get() {
         return read();
     }
-    fs::read_to_string("/proc/meminfo")
+    files.meminfo.read()
 }
 
 /// `pagemap` tells the state of the pages. A process may not be allowed to read it.
@@ -222,7 +231,7 @@ fn prepare(
     mapping: &Mapping,
     ranges: &[Range<usize>],
     allocation: RamAllocation,
-    pagemap: io::Result<File>,
+    pagemap: io::Result<&File>,
     canceled: &dyn Fn() -> bool,
 ) -> Result<RamStatus, VmError> {
     let mut error = None;

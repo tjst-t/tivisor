@@ -39,6 +39,7 @@ mod ending;
 )]
 mod fw_cfg;
 pub mod host;
+mod host_files;
 mod host_work;
 pub mod interrupts;
 mod ioapic;

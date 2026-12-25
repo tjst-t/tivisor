@@ -1,8 +1,10 @@
 use std::cell::Cell;
+use std::fs;
 use std::time::Instant;
 
 use super::*;
 use crate::address_map::AddressMap;
+use crate::host_files::HostFile;
 use crate::memory::sealed_memfd;
 use crate::range_map::AddressRange;
 
@@ -115,7 +117,10 @@ fn prepare_ram(
     canceled: &dyn Fn() -> bool,
 ) -> Result<RamStatus, VmError> {
     let ranges: Vec<_> = ram.placements.iter().map(|p| p.guest).collect();
-    ram.prepare(&CheckedAllocation::new(allocation, &ranges)?, canceled)
+    ram.prepare(
+        &CheckedAllocation::new(&HostFiles::open(), allocation, &ranges)?,
+        canceled,
+    )
 }
 
 /// Bytes of a range that are in 2 MiB pages.
@@ -427,17 +432,16 @@ fn pages_whose_state_cannot_be_read_are_unknown() {
     let forbidden = || Err(io::Error::from_raw_os_error(libc::EACCES));
     // This file does not know the operation.
     let wrong = || File::open("/dev/null");
-    for (pagemap, message) in [
-        (&forbidden as &dyn Fn() -> _, "os error 13"),
-        (&wrong, "os error 25"),
-    ] {
+    for (pagemap, message) in [(forbidden(), "os error 13"), (wrong(), "os error 25")] {
+        let pagemap = HostFile::from(pagemap);
         for (allocation, expected) in [
             (RamAllocation::OnDemand, HUGE_PAGE),
             (RamAllocation::Prepared, LEN),
         ] {
             let ram = memory(&[(0, LEN)]);
             let ranges = std::slice::from_ref(&(0..LEN));
-            let status = prepare(&ram.mapping, ranges, allocation, pagemap(), &|| false).unwrap();
+            let status =
+                prepare(&ram.mapping, ranges, allocation, pagemap.file(), &|| false).unwrap();
             assert_eq!((status.checked, status.checked_huge), (0, 0));
             assert_eq!(status.unknown, expected as u64);
             assert!(!status.check_passed() && !status.pages_missing());
@@ -481,7 +485,7 @@ fn missing_memory_is_an_error_and_not_a_signal() {
             &mapping,
             std::slice::from_ref(&(start..4 * MIB)),
             allocation,
-            pagemap(),
+            Ok(&pagemap().unwrap()),
             &|| false,
         );
         let Err(VmError::AllocateRam(error)) = result else {
@@ -492,19 +496,24 @@ fn missing_memory_is_an_error_and_not_a_signal() {
     }
 }
 
+/// Whether RAM in these ranges may be allocated.
+fn check(allocation: RamAllocation, ranges: &[AddressRange]) -> Result<(), VmError> {
+    CheckedAllocation::new(&HostFiles::open(), allocation, ranges).map(|_| ())
+}
+
 /// This does not even create the RAM, so it is safe if the check is wrong.
 #[test]
 #[cfg_attr(miri, ignore = "Miri cannot read /proc")]
 fn ram_that_the_host_does_not_have_is_refused() {
     let ranges = [AddressRange::new(0, 1 << 46).unwrap()];
-    let result = CheckedAllocation::new(RamAllocation::Prepared, &ranges);
+    let result = check(RamAllocation::Prepared, &ranges);
     let Err(VmError::AllocateRam(error)) = result else {
         panic!("{result:?}");
     };
     assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
     assert!(error.to_string().starts_with("67108864 MiB"), "{error}");
     // The same RAM is possible if the guest does not use all of it.
-    CheckedAllocation::new(RamAllocation::OnDemand, &ranges).unwrap();
+    check(RamAllocation::OnDemand, &ranges).unwrap();
 }
 
 #[test]
@@ -512,9 +521,9 @@ fn all_ranges_count_for_the_available_memory() {
     let range = |start| AddressRange::new(start, 2 << 20).unwrap();
     let ranges = [range(0), range(4 << 20)];
     MEMINFO.set(Some(|| Ok("MemAvailable: 4096 kB".into())));
-    CheckedAllocation::new(RamAllocation::Prepared, &ranges).unwrap();
+    check(RamAllocation::Prepared, &ranges).unwrap();
     MEMINFO.set(Some(|| Ok("MemAvailable: 4095 kB".into())));
-    let result = CheckedAllocation::new(RamAllocation::Prepared, &ranges);
+    let result = check(RamAllocation::Prepared, &ranges);
     MEMINFO.set(None);
     assert!(matches!(result, Err(VmError::AllocateRam(_))), "{result:?}");
 }
@@ -536,8 +545,8 @@ fn unknown_available_memory_is_an_error() {
     let empty: fn() -> _ = || Ok(String::new());
     for (meminfo, message) in [(forbidden, "os error 13"), (empty, "MemAvailable")] {
         MEMINFO.set(Some(meminfo));
-        let result = CheckedAllocation::new(RamAllocation::Prepared, &ranges);
-        let on_demand = CheckedAllocation::new(RamAllocation::OnDemand, &ranges);
+        let result = check(RamAllocation::Prepared, &ranges);
+        let on_demand = check(RamAllocation::OnDemand, &ranges);
         MEMINFO.set(None);
         let Err(error @ VmError::AvailableMemoryUnknown(_)) = result else {
             panic!("{result:?}");
@@ -556,7 +565,8 @@ fn unknown_available_memory_is_an_error() {
 #[cfg_attr(miri, ignore = "Miri has no memfd")]
 fn ram_that_was_not_checked_is_not_prepared() {
     let checked = [AddressRange::new(0, MIB as u64).unwrap()];
-    let checked = CheckedAllocation::new(RamAllocation::Prepared, &checked).unwrap();
+    let files = HostFiles::open();
+    let checked = CheckedAllocation::new(&files, RamAllocation::Prepared, &checked).unwrap();
     let ram = memory(&[(0, 2 * MIB)]);
     let _ = ram.prepare(&checked, &|| false);
 }

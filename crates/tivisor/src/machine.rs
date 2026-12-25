@@ -1785,6 +1785,41 @@ mod tests {
         assert!(result.is_ok(), "{result:?}");
     }
 
+    /// The file is opened only once. The number in it must still be the current one after a reset,
+    /// or the RAM could use up the memory of the host. Here it is small, and only the file claims
+    /// something else.
+    #[test]
+    fn every_reset_checks_the_memory_that_is_available_then() {
+        use std::os::unix::fs::FileExt;
+
+        // SAFETY: the name is a valid string, and the result is a new descriptor.
+        let file = unsafe {
+            let fd = libc::memfd_create(c"meminfo".as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd)
+        };
+        let claim = |kib: u32| {
+            let text = format!("MemTotal: 99 kB\nMemAvailable: {kib:8} kB\n");
+            file.write_all_at(text.as_bytes(), 0).unwrap();
+        };
+        let mut machine = after_a_vm(64 << 20);
+        machine.plan.kernel = linux::tests::image();
+        let mut files = crate::host_files::HostFiles::open();
+        files.meminfo = file.try_clone().into();
+        machine.plan.host.replace_files(files);
+        for _ in 0..2 {
+            claim(64 << 10);
+            let Built { kept, .. } = machine.build(&|| false).unwrap();
+            machine.stage = Stage::Empty(kept);
+            claim((64 << 10) - 1);
+            let result = machine.build(&|| false).map(|_| ());
+            assert!(
+                matches!(result, Err(MachineError::Vm(VmError::AllocateRam(_)))),
+                "{result:?}"
+            );
+        }
+    }
+
     /// Every VM after a reset is built like this.
     #[test]
     fn the_vcpus_share_one_clock_after_every_reset() {

@@ -20,6 +20,7 @@ use crate::clock::{
 use crate::cpuid;
 pub use crate::cpuid::{HiddenFeature, HiddenFeatures};
 use crate::host::Host;
+use crate::host_files::HostFiles;
 use crate::interrupts::{Interrupts, RESERVED_GSIS};
 #[cfg(test)]
 use crate::memory::DropHook;
@@ -183,6 +184,7 @@ pub struct VmBuilder {
     topology: Topology,
     map: AddressMap,
     ram_status: RamStatus,
+    files: Arc<HostFiles>,
 }
 
 impl VmBuilder {
@@ -223,7 +225,7 @@ impl VmBuilder {
         if let Some(range) = used.into_iter().find(|r| (r.end() - 1) >> bits != 0) {
             return Err(VmError::AddressTooHigh { range, bits });
         }
-        let allocation = CheckedAllocation::new(allocation, &ranges)?;
+        let allocation = CheckedAllocation::new(host.files(), allocation, &ranges)?;
         let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
         // Before the memslots, whose pages KVM can use at once (S-M3).
         let ram_status = ram.prepare(&allocation, canceled)?;
@@ -290,6 +292,7 @@ impl VmBuilder {
             topology,
             map: map.clone(),
             ram_status,
+            files: Arc::clone(host.files()),
         })
     }
 
@@ -301,9 +304,11 @@ impl VmBuilder {
     pub fn set_tsc_khz(&mut self, khz: u32) -> Result<TscFrequency, ClockError> {
         let vm = &self.resources.open.fd;
         let mut frequency = self.resources.lock_tsc_frequency();
-        let new = frequency
-            .ok_or(ClockError::UnknownFrequency)?
-            .set(vm, khz)?;
+        let new = frequency.ok_or(ClockError::UnknownFrequency)?.set(
+            vm,
+            khz,
+            &self.files.kvm_tolerance,
+        )?;
         *frequency = Some(new);
         Ok(new)
     }

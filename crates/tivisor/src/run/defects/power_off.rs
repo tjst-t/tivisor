@@ -37,28 +37,31 @@ fn process_with_a_disk() {
     IS_PATIENT.store(true, Ordering::SeqCst);
     WAITS_BEFORE_START.store(directory.join(WAIT_BEFORE_START).exists(), Ordering::SeqCst);
     let initramfs = directory.join("initramfs");
-    let code = exit_code(&Arguments {
-        api: None,
-        disks: vec![DiskArgument {
-            path: directory.join("disk"),
-            read_only: false,
-        }],
-        kernel: directory.join("kernel"),
-        initramfs: initramfs.exists().then_some(initramfs),
-        command_line: "console=ttyS0 panic=-1".into(),
-        cpus: 2,
-        memory: 256 << 20,
-        allocation: RamAllocation::OnDemand,
-        nics: Vec::new(),
-    });
+    let code = exit_code(
+        &Arguments {
+            api: None,
+            disks: vec![DiskArgument {
+                path: directory.join("disk"),
+                read_only: false,
+            }],
+            kernel: directory.join("kernel"),
+            initramfs: initramfs.exists().then_some(initramfs),
+            command_line: "console=ttyS0 panic=-1".into(),
+            cpus: 2,
+            memory: 256 << 20,
+            allocation: RamAllocation::OnDemand,
+            nics: Vec::new(),
+        },
+        Vec::new(),
+    );
     process::exit(code.into());
 }
 
 /// The files for one process.
-struct Files(PathBuf);
+pub(super) struct Files(PathBuf);
 
 impl Files {
-    fn new(name: &str, kernel: &[u8]) -> Self {
+    pub(super) fn new(name: &str, kernel: &[u8]) -> Self {
         // Next to this program, because the directory for temporary files can be on a file
         // system without direct I/O.
         let program = std::env::current_exe().unwrap();
@@ -70,15 +73,30 @@ impl Files {
         files
     }
 
-    fn add(&self, name: &str, content: &[u8]) {
+    pub(super) fn add(&self, name: &str, content: &[u8]) {
         fs::write(self.0.join(name), content).unwrap();
     }
 
     /// Returns the process, the lines of the guest, and the messages.
     fn start(&self) -> (Process, mpsc::Receiver<String>, thread::JoinHandle<String>) {
+        self.start_test(PROCESS, false)
+    }
+
+    /// As `start`, with another test as the process. The user can ask for backtraces.
+    pub(super) fn start_test(
+        &self,
+        test: &str,
+        backtrace: bool,
+    ) -> (Process, mpsc::Receiver<String>, thread::JoinHandle<String>) {
         let (output, stdout) = io::pipe().unwrap();
         let (errors, stderr) = io::pipe().unwrap();
-        let process = Process::start(PROCESS, self.0.as_os_str(), stdout.into(), stderr.into());
+        let process = Process::start_with(
+            test,
+            self.0.as_os_str(),
+            stdout.into(),
+            stderr.into(),
+            backtrace,
+        );
         let (sender, lines) = mpsc::channel();
         thread::spawn(move || {
             let mut output = BufReader::new(output);
@@ -98,18 +116,22 @@ impl Drop for Files {
     }
 }
 
-fn send(process: &Process, signal: libc::c_int) {
+pub(super) fn send(process: &Process, signal: libc::c_int) {
     // SAFETY: nobody has waited for the process yet, so the ID is still its own.
     assert_eq!(unsafe { libc::kill(process.0.id() as i32, signal) }, 0);
 }
 
-fn wait_for(lines: &mpsc::Receiver<String>, end: &str) {
+pub(super) fn wait_for(lines: &mpsc::Receiver<String>, end: &str) {
+    try_wait_for(lines, end).unwrap_or_else(|e| panic!("{e}"));
+}
+
+pub(super) fn try_wait_for(lines: &mpsc::Receiver<String>, end: &str) -> Result<(), String> {
     let mut all = Vec::new();
     loop {
         let line = lines.recv_timeout(TIMEOUT);
-        let line = line.unwrap_or_else(|e| panic!("{e} before {end:?}: {all:#?}"));
+        let line = line.map_err(|e| format!("{e} before {end:?}: {all:#?}"))?;
         if line.ends_with(end) {
-            return;
+            return Ok(());
         }
         all.push(line);
     }

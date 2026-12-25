@@ -40,6 +40,8 @@ impl Process {
             .arg(test)
             .env(VARIABLE, value)
             .env_remove("RUST_LIB_BACKTRACE")
+            // The program does this itself, but the tests have threads before they can do it.
+            .env("MALLOC_ARENA_MAX", "1")
             .env("RUST_BACKTRACE", if backtrace { "1" } else { "0" })
             .stdin(Stdio::null())
             .stdout(stdout)

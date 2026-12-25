@@ -16,6 +16,7 @@ use std::ops::Range;
 use super::SavedId;
 use super::file::{Content, Source, Target};
 use super::format::crc32;
+use crate::host_files::HostFiles;
 use crate::memory::{CheckedAllocation, GuestMemory, RamAllocation, RamStatus};
 use crate::range_map::AddressRange;
 use crate::vm::VmError;
@@ -333,16 +334,18 @@ impl Waiting {
 /// pages, and then nobody could tell whether the RAM is new.
 #[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be saved"))]
 pub(crate) fn read_ram(
+    files: &HostFiles,
     ram: GuestMemory,
     allocation: RamAllocation,
     id: SavedId,
     file: &File,
     canceled: &dyn Fn() -> bool,
 ) -> Result<(GuestMemory, RamStatus), RamFileError> {
-    read_from(ram, allocation, id, file, canceled)
+    read_from(files, ram, allocation, id, file, canceled)
 }
 
 fn read_from(
+    files: &HostFiles,
     ram: GuestMemory,
     allocation: RamAllocation,
     id: SavedId,
@@ -356,7 +359,7 @@ fn read_from(
     let layout = Layout::new(ranges.iter().map(|&(guest, _)| guest))?;
     layout.check(id, source)?;
     let guest_ranges: Vec<_> = ranges.iter().map(|&(guest, _)| guest).collect();
-    let prepared = CheckedAllocation::new(allocation, &guest_ranges)
+    let prepared = CheckedAllocation::new(files, allocation, &guest_ranges)
         .and_then(|allocation| ram.prepare(&allocation, canceled));
     let status = prepared.map_err(|e| match e {
         VmError::Canceled => RamFileError::Canceled,

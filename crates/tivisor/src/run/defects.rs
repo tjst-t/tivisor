@@ -20,6 +20,7 @@ use crate::test_process::{Process, TIMEOUT, VARIABLE, full_pipe, read};
 mod common;
 #[path = "../../tests/common/boot.rs"]
 mod boot;
+mod no_files;
 mod power_off;
 pub(super) use power_off::before_start;
 
@@ -53,6 +54,7 @@ static STOP_BEFORE_REPORT: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_BACKTRACE: AtomicBool = AtomicBool::new(false);
 static STOP_IN_HOOK: AtomicBool = AtomicBool::new(false);
 static IS_PATIENT: AtomicBool = AtomicBool::new(false);
+static FORBIDS_FILES: AtomicBool = AtomicBool::new(false);
 
 fn print_mark() {
     let _ = io::stdout().write_all(MARK.as_bytes());
@@ -91,6 +93,13 @@ pub(crate) fn in_panic_hook() {
 /// these limits, on a busy host.
 pub(super) fn is_patient() -> bool {
     IS_PATIENT.load(Ordering::SeqCst)
+}
+
+/// Ends the process with SIGSYS as soon as it opens a file, if its test wants that.
+pub(super) fn before_vm(arguments: &Arguments) {
+    if FORBIDS_FILES.load(Ordering::SeqCst) {
+        no_files::forbid(arguments.api.is_none());
+    }
 }
 
 struct StopIfPanicking;
@@ -171,17 +180,20 @@ fn patient_process_with_defects() {
 }
 
 fn run_vm(kernel: &OsString) -> u8 {
-    exit_code(&Arguments {
-        disks: Vec::new(),
-        nics: Vec::new(),
-        api: None,
-        kernel: kernel.into(),
-        initramfs: None,
-        command_line: OsString::new(),
-        cpus: 2,
-        memory: 64 << 20,
-        allocation: RamAllocation::OnDemand,
-    })
+    exit_code(
+        &Arguments {
+            disks: Vec::new(),
+            nics: Vec::new(),
+            api: None,
+            kernel: kernel.into(),
+            initramfs: None,
+            command_line: OsString::new(),
+            cpus: 2,
+            memory: 64 << 20,
+            allocation: RamAllocation::OnDemand,
+        },
+        Vec::new(),
+    )
 }
 
 /// A file with a kernel, which is deleted at the end.

@@ -969,6 +969,140 @@ fn a_program_that_cannot_read_its_page_map_says_so() {
     }
 }
 
+/// The available memory is checked again after each reset. If that did not work, the VM would end.
+/// The limit is only for safety.
+#[test]
+fn prepared_ram_is_possible_after_a_reset() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(triple_fault()));
+    let mut command = prepared(&kernel, 64);
+    limit(&mut command, libc::RLIMIT_AS, 2 << 30);
+    let mut process = Process::start(&mut command);
+    let output = wait_until_ready(&mut process, 4);
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish();
+    join(output);
+    assert_eq!(code, Some(143), "{errors}");
+    assert!(!errors.contains("error:"), "{errors}");
+}
+
+/// How many arenas of the C library a process has besides the first one. Each has 64 MiB of
+/// addresses, which begin at a multiple of that, and only the first part is in use.
+fn other_arenas(process: &Process) -> usize {
+    const SIZE: u64 = 64 << 20;
+    let maps = fs::read_to_string(format!("/proc/{}/maps", process.0.id())).unwrap();
+    let mut parts = Vec::new();
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let (start, end) = fields.next().unwrap().split_once('-').unwrap();
+        let [start, end] = [start, end].map(|n| u64::from_str_radix(n, 16).unwrap());
+        parts.push((start, end, fields.next().unwrap().to_owned()));
+    }
+    let is_arena = |pair: &&[(u64, u64, String)]| {
+        let [(start, middle, used), (next, end, unused)] = pair else {
+            unreachable!();
+        };
+        (&**used, &**unused) == ("rw-p", "---p")
+            && middle == next
+            && start % SIZE == 0
+            && end - start == SIZE
+    };
+    parts.windows(2).filter(is_arena).count()
+}
+
+/// With several, threads open files of the host while the VM runs. A choice of the user is kept.
+#[test]
+fn there_is_one_arena_unless_the_user_wants_more() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(wait()));
+    for (variable, has_more) in [
+        (None, false),
+        (Some(("MALLOC_ARENA_MAX", "8")), true),
+        (Some(("GLIBC_TUNABLES", "glibc.malloc.arena_max=8")), true),
+    ] {
+        let mut command = run(&kernel, 4);
+        command.env_remove("MALLOC_ARENA_MAX");
+        command.env_remove("GLIBC_TUNABLES");
+        command.envs(variable);
+        let mut process = Process::start(&mut command);
+        let output = wait_until_ready(&mut process, 1);
+        let count = other_arenas(&process);
+        assert_eq!(count > 0, has_more, "{variable:?}: {count}");
+        process.signal(libc::SIGTERM);
+        assert_eq!(process.finish().0, Some(143));
+        join(output);
+    }
+}
+
+/// Gives the process a copy of a descriptor with this number.
+///
+/// The new process first has all descriptors of this one, also those of tests that run at the
+/// same time. The number must be higher than all of them, or it could replace one that is needed.
+fn inherit(command: &mut Command, descriptor: OwnedFd, number: i32) {
+    const UNUSED: i32 = 900;
+    assert!(number >= UNUSED && descriptor.as_raw_fd() < UNUSED);
+    // SAFETY: the function only makes one system call, which is allowed after a fork. Nothing
+    // uses the number, because the kernel gives the lowest free ones, and those are lower.
+    unsafe {
+        command.pre_exec(move || match libc::dup2(descriptor.as_raw_fd(), number) {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        })
+    };
+}
+
+/// Whoever starts the process can have forgotten to close something.
+#[test]
+fn inherited_descriptors_are_closed() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &bzimage(wait()));
+    let mut command = run(&kernel, 1);
+    let mut readers = Vec::new();
+    for number in [900, 901, 950] {
+        let (reader, writer) = io::pipe().unwrap();
+        inherit(&mut command, writer.into(), number);
+        readers.push(reader);
+    }
+    let mut process = Process::start(&mut command);
+    // It contains the other descriptors for writing.
+    drop(command);
+    let output = wait_until_ready(&mut process, 1);
+    for reader in readers {
+        assert_eq!(join(read(reader)), []);
+    }
+    process.signal(libc::SIGTERM);
+    assert_eq!(process.finish().0, Some(143));
+    join(output);
+}
+
+/// Shells give such paths for `--kernel <(command)`. They work, and nothing is left of them.
+#[test]
+fn paths_can_mean_inherited_descriptors() {
+    let files = disk_directory();
+    let disk = File::open(files.file("disk", &[0; 4096])).unwrap();
+    let (reader, mut writer) = io::pipe().unwrap();
+    let mut command = run("/dev/fd/960".as_ref(), 1);
+    command.args(["--read-only-disk", "/proc/self/fd/950"]);
+    inherit(&mut command, reader.into(), 960);
+    inherit(&mut command, disk.into(), 950);
+    let (reader, unused) = io::pipe().unwrap();
+    inherit(&mut command, unused.into(), 955);
+    let mut process = Process::start(&mut command);
+    drop(command);
+    writer.write_all(&bzimage(wait())).unwrap();
+    drop(writer);
+    let output = wait_until_ready(&mut process, 1);
+    assert_eq!(join(read(reader)), []);
+    for number in [950, 960] {
+        let link = format!("/proc/{}/fd/{number}", process.0.id());
+        assert!(fs::symlink_metadata(&link).is_err(), "{link}");
+    }
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish();
+    assert_eq!(code, Some(143), "{errors}");
+    join(output);
+}
+
 /// The process has fewer addresses than the RAM needs, but enough for the rest. If it did not
 /// check the memory, it could therefore not map the RAM, and would not use up the memory of the
 /// host.

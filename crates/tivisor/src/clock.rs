@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use kvm_bindings::{KVM_CLOCK_HOST_TSC, KVM_CLOCK_REALTIME, KVM_CLOCK_TSC_STABLE, kvm_clock_data};
 use kvm_ioctls::{Cap, VmFd};
 
+use crate::host_files::{HostFile, KVM_TOLERANCE_PATH};
 #[cfg(doc)]
 use crate::pm_timer::PmTimer;
 use crate::saved::format::record;
@@ -34,8 +35,6 @@ use crate::vm::{VmError, VmKeepAlive, kvm_error};
 /// The largest difference between the frequency that a guest expects and the one that it gets
 /// (S-T2). KVM does not correct smaller differences.
 const TOLERANCE_PPM: u32 = 250;
-/// The same limit of KVM, which the host can change.
-const KVM_TOLERANCE_PATH: &str = "/sys/module/kvm/parameters/tsc_tolerance_ppm";
 
 /// How often the clocks are read to find the most exact result.
 const ATTEMPTS: usize = 10;
@@ -244,11 +243,12 @@ impl TscFrequency {
     }
 
     /// Sets the frequency for all vCPUs that are created later. `self` is what the VM has now.
-    pub(crate) fn set(self, vm: &VmFd, khz: u32) -> Result<Self, ClockError> {
+    /// `tolerance` is the file with the largest difference that KVM ignores.
+    pub(crate) fn set(self, vm: &VmFd, khz: u32, tolerance: &HostFile) -> Result<Self, ClockError> {
         if khz == self.guest_khz {
             return Ok(self);
         }
-        let tolerance = kvm_tolerance().map_err(ClockError::ReadTolerance)?;
+        let tolerance = kvm_tolerance(tolerance).map_err(ClockError::ReadTolerance)?;
         let can_scale = vm.check_extension(Cap::TscControl);
         let is_scaled = needs_scaling(self.host_khz, khz, tolerance, can_scale)?;
         // SAFETY: the argument is a number and no pointer.
@@ -323,9 +323,8 @@ fn is_intel() -> bool {
     __cpuid(0).ebx == u32::from_le_bytes(*b"Genu")
 }
 
-fn kvm_tolerance() -> io::Result<u32> {
-    let text = std::fs::read_to_string(KVM_TOLERANCE_PATH)?;
-    text.trim().parse().map_err(io::Error::other)
+fn kvm_tolerance(file: &HostFile) -> io::Result<u32> {
+    file.read()?.trim().parse().map_err(io::Error::other)
 }
 
 /// Whether KVM would call the two frequencies equal with this tolerance.

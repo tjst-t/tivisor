@@ -9,6 +9,7 @@
 
 use std::ffi::{CStr, c_ulong};
 use std::fmt;
+use std::sync::Arc;
 
 use kvm_bindings::{
     CpuId, KVM_API_VERSION, KVM_CAP_ADJUST_CLOCK, KVM_CAP_DEBUGREGS, KVM_CAP_EXCEPTION_PAYLOAD,
@@ -23,6 +24,7 @@ use kvm_bindings::{
 use kvm_ioctls::Kvm;
 
 use crate::cpuid::{self, HiddenFeatures};
+use crate::host_files::HostFiles;
 use crate::vm::{VmError, kvm_error};
 
 const KVM_PATH: &CStr = c"/dev/kvm";
@@ -351,10 +353,12 @@ impl std::error::Error for HostError {}
 pub struct Host {
     kvm: Kvm,
     report: HostReport,
+    files: Arc<HostFiles>,
 }
 
 impl Host {
-    /// Opens `/dev/kvm` and checks every requirement.
+    /// Opens `/dev/kvm` and checks every requirement. Also opens the other files that VMs need, so
+    /// that nothing opens a file when the first of them is created or after that.
     pub fn open() -> Result<Self, HostError> {
         Self::open_at(KVM_PATH)
     }
@@ -366,7 +370,11 @@ impl Host {
             kvm.check_extension_raw(c_ulong::from(cap))
         });
         if report.is_ok() {
-            Ok(Self { kvm, report })
+            Ok(Self {
+                kvm,
+                report,
+                files: Arc::new(HostFiles::open()),
+            })
         } else {
             Err(HostError::Missing(report))
         }
@@ -374,6 +382,16 @@ impl Host {
 
     pub(crate) fn kvm(&self) -> &Kvm {
         &self.kvm
+    }
+
+    pub(crate) fn files(&self) -> &Arc<HostFiles> {
+        &self.files
+    }
+
+    /// Lets the next VMs use other files.
+    #[cfg(test)]
+    pub(crate) fn replace_files(&mut self, files: HostFiles) {
+        self.files = Arc::new(files);
     }
 
     /// Number of physical address bits that guests can use on this host.
