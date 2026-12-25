@@ -184,6 +184,27 @@ pub fn effective(time: Duration, ran: Duration, waited: Duration) -> Duration {
     time - time.mul_f64(share).min(waited).min(time)
 }
 
+/// Waits until `look` returns something. This is only for tests that run alone in their process,
+/// because here the time without a CPU of all other threads does not count. So it is right for
+/// what a machine does with several threads, also before its vCPUs exist.
+#[track_caller]
+pub fn wait_alone<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let mut threads = Threads::of_others();
+    let mut patience = Patience::new(&threads, TIMEOUT);
+    loop {
+        if let Some(result) = look() {
+            return result;
+        }
+        if patience.last.0.elapsed() >= Patience::INTERVAL {
+            let now = Threads::of_others();
+            patience.change(&threads, &now);
+            threads = now;
+            assert!(!patience.is_over(&threads), "timeout: {what}");
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// Runs a guest with one vCPU on another thread, and returns the result of `run`. A guest that
 /// hangs fails the test instead of blocking it.
 pub fn run_or_fail<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
@@ -212,6 +233,16 @@ impl Threads {
     /// Of this process. They may have ended.
     pub fn of(ids: impl IntoIterator<Item = libc::pid_t>) -> Self {
         Self(ids.into_iter().collect())
+    }
+
+    /// All of this process except for the one that calls this. That one looks for something again
+    /// and again, and how long it waits for a CPU says nothing about the others.
+    fn of_others() -> Self {
+        // SAFETY: this call has no preconditions.
+        let own = unsafe { libc::gettid() };
+        let threads = fs::read_dir("/proc/self/task").unwrap();
+        let ids = threads.filter_map(|thread| thread.ok()?.file_name().to_str()?.parse().ok());
+        Self(ids.filter(|&id| id != own).collect())
     }
 
     /// The vCPUs must be paused or not have been started yet.

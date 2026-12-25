@@ -575,12 +575,17 @@ fn no_stop_of_several_vcpus_returns_too_early() {
     /// The vCPUs continue until this number of stops had I/O to wait for.
     const STOPS: usize = 200;
     const REQUESTS: u16 = 4;
+    /// If no vCPU has begun a write for this time, most likely all of them wait for I/O. That is
+    /// much longer than a write that does not wait. If a vCPU only got no CPU, some I/O ends too
+    /// early to count, and the test takes a little longer.
+    const QUIET: Duration = Duration::from_millis(5);
     let (disk, state) = Disk::device();
     let (machine, state) = (&Machine::new([disk]), &state);
     let device = machine.first();
     let mut queue = start_busy(&device, state, REQUESTS);
     let running = &AtomicUsize::new(VCPUS as usize);
     let stops = &AtomicUsize::new(0);
+    let writes = &AtomicUsize::new(0);
     let start = Instant::now();
     let early: usize = std::thread::scope(|scope| {
         let vcpus = (0..VCPUS).map(|vcpu| {
@@ -596,6 +601,7 @@ fn no_stop_of_several_vcpus_returns_too_early() {
                     let stop = random.one_in(2);
                     let (begun, ended) = state.progress();
                     let bit = if stop { 0 } else { BUS_MASTER };
+                    writes.fetch_add(1, Ordering::SeqCst);
                     device.config_write(COMMAND, MEMORY | bit);
                     if stop && ended < begun {
                         stops.fetch_add(1, Ordering::SeqCst);
@@ -606,10 +612,23 @@ fn no_stop_of_several_vcpus_returns_too_early() {
             })
         });
         let vcpus: Vec<_> = vcpus.collect();
-        // The driver and the kernel.
+        // The driver and the kernel. Half of the I/O goes on until all vCPUs wait for it, so that
+        // there is I/O to wait for, however long the device needs to begin it. The other half can
+        // end at any moment of a stop.
+        let mut random = Random(VCPUS + 1);
+        let mut goes_on = None;
+        let mut last_write = (0, Instant::now());
         while running.load(Ordering::SeqCst) > 0 {
+            let count = writes.load(Ordering::SeqCst);
+            if count != last_write.0 {
+                last_write = (count, Instant::now());
+            }
             if state.in_flight() > 0 {
-                state.finish_one();
+                let goes_on_now = *goes_on.get_or_insert_with(|| random.one_in(2));
+                if !goes_on_now || last_write.1.elapsed() >= QUIET {
+                    state.finish_one();
+                    goes_on = None;
+                }
             }
             if queue.used_index() != queue.next_used {
                 let (head, _) = queue.wait_for_used();
