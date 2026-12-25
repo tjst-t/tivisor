@@ -37,6 +37,7 @@ pub mod machine;
 mod memory;
 pub mod msix;
 pub mod on_panic;
+pub mod ownership;
 pub mod pci;
 mod pci_layout;
 mod pci_state;

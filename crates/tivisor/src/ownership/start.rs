@@ -1,0 +1,462 @@
+//! When a VM may start, and what the record says before and after it runs (S-R4, S-A7).
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::io;
+
+#[cfg(not(miri))]
+use super::RunLock;
+use super::{
+    Contents, Generation, GenerationNumber, Generations, HostId, Owner, Record, RecordStore,
+    ReplaceError, Revision, Rollback, StoreError, Usage,
+};
+
+/// What somebody wants to start, and what is known about it.
+#[derive(Debug, Clone)]
+pub struct StartRequest {
+    /// This host.
+    pub host: HostId,
+    /// The number under which this host owns the VM, as whoever starts it remembers it. `None` if
+    /// nobody does. Then only the host is compared.
+    pub number: Option<u64>,
+    /// Why it starts.
+    pub cause: Cause,
+    /// The newest complete generation in each store, among those of the owner in the record and
+    /// the one that the record names (S-R4). Generations that are being prepared or were
+    /// discarded do not count.
+    pub found: Generations,
+    /// What to do after the VM ended without being stopped.
+    pub unverified: Unverified,
+    /// Random, and never used before. It becomes the VM Generation ID if that has to change.
+    pub new_generation_id: [u8; 16],
+}
+
+/// Why a VM starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// The VM is new. Whoever says so has made sure that it never existed.
+    Create,
+    /// The host starts the VM by itself, for example after a loss of power. Nobody can say
+    /// whether something was set back, and nobody can accept a problem.
+    Automatic,
+    /// Somebody wants the VM to start.
+    Requested {
+        /// What they know about its state.
+        claim: Claim,
+        /// Somebody with the permission to do so accepts the problems of [`Refusal::Problems`].
+        accept_problems: bool,
+    },
+}
+
+/// Whether the VM continues where it ended. The disks have no generation, so TiVisor cannot find
+/// out by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Claim {
+    /// It continues.
+    Continues,
+    /// Something was set back to an earlier state.
+    RolledBack(Rollback),
+    /// Nobody knows.
+    Unknown,
+}
+
+/// What to do if the last generations are not known, because the VM was not stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Unverified {
+    /// Start and tell the user.
+    #[default]
+    Start,
+    /// Start only if somebody accepts it.
+    Refuse,
+}
+
+/// What is wrong with the state of a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Problems {
+    /// The variables or the TPM are not those of the record: they were set back, damaged, or
+    /// changed without the record.
+    pub mismatch: bool,
+    /// Only a part of the disks, the variables and the TPM was set back, so they do not fit
+    /// together (S-P5).
+    pub incomplete_rollback: bool,
+    /// The VM was not stopped, so nobody can say whether the variables and the TPM are the last
+    /// ones. They are at least not older than when it started.
+    pub unverified: bool,
+}
+
+impl Problems {
+    fn any(self) -> bool {
+        self.mismatch || self.incomplete_rollback || self.unverified
+    }
+}
+
+impl fmt::Display for Problems {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let all = [
+            (
+                self.mismatch,
+                "the UEFI variables or the TPM do not match the ownership record",
+            ),
+            (
+                self.incomplete_rollback,
+                "only a part of the disks, the UEFI variables and the TPM was rolled back",
+            ),
+            (
+                self.unverified,
+                "the VM was not stopped properly, so its state cannot be verified",
+            ),
+        ];
+        let mut separator = "";
+        for (_, text) in all.iter().filter(|(exists, _)| *exists) {
+            write!(f, "{separator}{text}")?;
+            separator = "; ";
+        }
+        Ok(())
+    }
+}
+
+/// Why a VM must not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Another host may run the VM, or this one under another number.
+    NotOwner(Owner),
+    /// There is no record. Either the VM is new, or the record was lost.
+    NoRecord,
+    /// The VM should be new, but it has a record.
+    Exists,
+    /// A generation belongs to neither the record nor its owner. It must never be used.
+    ForeignGeneration(GenerationNumber),
+    /// Somebody has to accept these problems first.
+    Problems(Problems),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotOwner(Owner { host, number }) => {
+                write!(
+                    f,
+                    "the VM belongs to the host {host} with the number {number}"
+                )
+            }
+            Self::NoRecord => write!(f, "the VM has no ownership record"),
+            Self::Exists => write!(f, "the VM is not new: it has an ownership record"),
+            Self::ForeignGeneration(GenerationNumber { owner, sequence }) => write!(
+                f,
+                "the generation {sequence} of the owner {owner} does not belong to the \
+                 ownership record"
+            ),
+            Self::Problems(problems) => problems.fmt(f),
+        }
+    }
+}
+
+/// A VM may start as soon as the record has these contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Start {
+    /// What the record has to say before the first vCPU runs.
+    pub contents: Contents,
+    /// The VM Generation ID is new, so the guest has to be told.
+    pub generation_id_changed: bool,
+    /// What the user has to know, although the VM starts.
+    pub problems: Problems,
+}
+
+/// Applies the tables of S-R4 and S-A7. `record` is the one that is stored.
+///
+/// It cannot know whether the VM is running at this moment. [`begin`](super::begin) makes sure
+/// that it does not run on this host.
+pub fn decide(record: Option<&Contents>, request: &StartRequest) -> Result<Start, Refusal> {
+    let Some(record) = record else {
+        return create(request);
+    };
+    if request.cause == Cause::Create {
+        return Err(Refusal::Exists);
+    }
+    let owner = &record.owner;
+    if request.host != owner.host || request.number.is_some_and(|n| n != owner.number) {
+        return Err(Refusal::NotOwner(owner.clone()));
+    }
+    // Nobody can claim anything at an automatic start. It continues, unless the record says
+    // something else.
+    let (claim, accept_problems) = match request.cause {
+        Cause::Requested {
+            claim,
+            accept_problems,
+        } => (claim, accept_problems),
+        Cause::Automatic | Cause::Create => (Claim::Continues, false),
+    };
+
+    let found = &request.found;
+    let compared = [
+        compare(&record.generations.variables, &found.variables, owner)?,
+        compare(&record.generations.tpm, &found.tpm, owner)?,
+    ];
+    let mismatch = compared.iter().any(|state| match record.usage {
+        Usage::Stopped => *state != Comparison::Same,
+        Usage::InUse => *state == Comparison::RolledBack,
+    });
+
+    let claimed = match claim {
+        Claim::RolledBack(rollback) => Some(rollback),
+        Claim::Continues | Claim::Unknown => None,
+    };
+    let rollback = match (claimed, record.rollback) {
+        (Some(a), Some(b)) => Some(a.and(b)),
+        (a, b) => a.or(b),
+    };
+    let has_variables = record.generations.variables.is_some() || found.variables.is_some();
+    let has_tpm = record.generations.tpm.is_some() || found.tpm.is_some();
+    let incomplete_rollback = rollback.is_some_and(|rollback| {
+        let states = [
+            Some(rollback.disk()),
+            has_variables.then_some(rollback.variables()),
+            has_tpm.then_some(rollback.tpm()),
+        ];
+        states.contains(&Some(true)) && states.contains(&Some(false))
+    });
+
+    let problems = Problems {
+        mismatch,
+        incomplete_rollback,
+        unverified: record.usage == Usage::InUse && !mismatch,
+    };
+    let must_accept = Problems {
+        unverified: problems.unverified && request.unverified == Unverified::Refuse,
+        ..problems
+    };
+    if must_accept.any() && !accept_problems {
+        return Err(Refusal::Problems(problems));
+    }
+
+    // Of the claim, the record and the comparison, the most dangerous one counts (S-A7).
+    let generation_id_changed = claim != Claim::Continues || rollback.is_some() || mismatch;
+    Ok(Start {
+        contents: Contents {
+            owner: owner.clone(),
+            generations: found.clone(),
+            usage: Usage::InUse,
+            generation_id: if generation_id_changed {
+                request.new_generation_id
+            } else {
+                record.generation_id
+            },
+            rollback: None,
+        },
+        generation_id_changed,
+        problems,
+    })
+}
+
+fn create(request: &StartRequest) -> Result<Start, Refusal> {
+    if request.cause != Cause::Create {
+        return Err(Refusal::NoRecord);
+    }
+    let owner = Owner {
+        host: request.host.clone(),
+        number: request.number.unwrap_or(1),
+    };
+    // Nothing can be older than what does not exist.
+    compare(&None, &request.found.variables, &owner)?;
+    compare(&None, &request.found.tpm, &owner)?;
+    Ok(Start {
+        contents: Contents {
+            owner,
+            generations: request.found.clone(),
+            usage: Usage::InUse,
+            generation_id: request.new_generation_id,
+            rollback: None,
+        },
+        generation_id_changed: true,
+        problems: Problems::default(),
+    })
+}
+
+/// How a generation in a store relates to the one in the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comparison {
+    Same,
+    /// The owner wrote it after the record.
+    Newer,
+    /// It is older, has another content, or is missing.
+    RolledBack,
+}
+
+fn compare(
+    recorded: &Option<Generation>,
+    found: &Option<Generation>,
+    owner: &Owner,
+) -> Result<Comparison, Refusal> {
+    let Some(found) = found else {
+        return Ok(match recorded {
+            None => Comparison::Same,
+            Some(_) => Comparison::RolledBack,
+        });
+    };
+    let order = recorded
+        .as_ref()
+        .map_or(Ordering::Greater, |r| found.number.cmp(&r.number));
+    Ok(match order {
+        Ordering::Less => Comparison::RolledBack,
+        Ordering::Equal if recorded.as_ref() == Some(found) => Comparison::Same,
+        Ordering::Equal => Comparison::RolledBack,
+        Ordering::Greater if found.number.owner == owner.number => Comparison::Newer,
+        // A former owner wrote it when it was not allowed to any more, or a later one did.
+        Ordering::Greater => return Err(Refusal::ForeignGeneration(found.number)),
+    })
+}
+
+/// Why the VM must not start, or why the record does not say what it should.
+#[derive(Debug)]
+pub enum OwnershipError {
+    /// The rules forbid it.
+    Refused(Refusal),
+    /// The record cannot be read or written. It was not changed.
+    Store(StoreError),
+    /// Somebody else changed the record at the same time.
+    Conflict,
+    /// The record can be the old one or the new one. The VM must neither start nor continue
+    /// elsewhere until it can be read.
+    Unknown(io::Error),
+}
+
+impl fmt::Display for OwnershipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(e) => e.fmt(f),
+            Self::Store(e) => e.fmt(f),
+            Self::Conflict => ReplaceError::Conflict.fmt(f),
+            Self::Unknown(e) => write!(
+                f,
+                "it is not known whether the ownership record was changed: {e}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OwnershipError {}
+
+impl<E: Into<StoreError>> From<E> for OwnershipError {
+    fn from(e: E) -> Self {
+        Self::Store(e.into())
+    }
+}
+
+/// How often something is tried again that depends on others.
+const ATTEMPTS: usize = 100;
+
+/// Replaces the record. If the result is not known, tries to find out.
+fn replace(
+    store: &dyn RecordStore,
+    expected: Option<Revision>,
+    record: &Record,
+) -> Result<(), OwnershipError> {
+    let mut unknown = None;
+    for _ in 0..3 {
+        match (store.replace(expected, record), unknown.take()) {
+            (Ok(()), _) => return Ok(()),
+            // Even if the record was the new one for some time, it is not any more.
+            (Err(ReplaceError::Conflict), _) => return Err(OwnershipError::Conflict),
+            (Err(ReplaceError::Unknown(e)), _) => unknown = Some(e),
+            // This attempt did nothing, but an earlier one can have.
+            (Err(ReplaceError::NotReplaced(_)), Some(e)) => unknown = Some(e),
+            (Err(ReplaceError::NotReplaced(e)), None) => return Err(OwnershipError::Store(e)),
+        }
+    }
+    Err(unknown.map_or(OwnershipError::Conflict, OwnershipError::Unknown))
+}
+
+/// Changes the record that exists, also if others change it at the same time.
+fn update(
+    store: &dyn RecordStore,
+    change: impl Fn(&mut Contents) -> Result<(), Refusal>,
+) -> Result<Record, OwnershipError> {
+    for _ in 0..ATTEMPTS {
+        let old = store.read()?;
+        let old = old.ok_or(OwnershipError::Refused(Refusal::NoRecord))?;
+        let mut contents = old.contents().clone();
+        change(&mut contents).map_err(OwnershipError::Refused)?;
+        let new = Record::new(contents)?;
+        match replace(store, Some(old.revision()), &new) {
+            Ok(()) => return Ok(new),
+            Err(OwnershipError::Conflict) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(OwnershipError::Conflict)
+}
+
+/// Remembers that something of a stopped VM was set back to an earlier state. The next start
+/// tells the guest, whatever is claimed then (S-A7).
+///
+/// What was registered before stays registered.
+pub fn register_rollback(
+    store: &dyn RecordStore,
+    rollback: Rollback,
+) -> Result<Record, OwnershipError> {
+    update(store, |contents| {
+        let earlier = contents.rollback.unwrap_or(rollback);
+        contents.rollback = Some(earlier.and(rollback));
+        Ok(())
+    })
+}
+
+/// A VM that may run now.
+#[cfg(not(miri))]
+#[derive(Debug)]
+pub struct Started {
+    /// What the record says now.
+    pub record: Record,
+    /// The VM Generation ID is new, so the guest has to be told.
+    pub generation_id_changed: bool,
+    /// What the user has to know.
+    pub problems: Problems,
+}
+
+/// Decides whether the VM may start, and writes that it is in use. No vCPU may run before this
+/// succeeded.
+///
+/// The process that runs the VM has to keep the lock until it ends. Without the lock, a VM that
+/// runs would look like one that ended without being stopped.
+#[cfg(not(miri))]
+pub fn begin(
+    store: &dyn RecordStore,
+    _lock: &RunLock,
+    request: &StartRequest,
+) -> Result<Started, OwnershipError> {
+    let old = store.read()?;
+    let start =
+        decide(old.as_ref().map(Record::contents), request).map_err(OwnershipError::Refused)?;
+    let record = Record::new(start.contents)?;
+    // After a conflict, this does not try again: whoever changed the record can have started the
+    // VM somewhere else.
+    replace(store, old.as_ref().map(Record::revision), &record)?;
+    Ok(Started {
+        record,
+        generation_id_changed: start.generation_id_changed,
+        problems: start.problems,
+    })
+}
+
+/// Writes that the VM was stopped, with its last generations. All vCPUs have ended, and the
+/// generations are on the disk.
+///
+/// `owner` is the one of [`Started::record`]. If the VM belongs to somebody else by now, the
+/// record does not change (S-R3).
+#[cfg(not(miri))]
+pub fn finish(
+    store: &dyn RecordStore,
+    _lock: &RunLock,
+    owner: &Owner,
+    generations: &Generations,
+) -> Result<Record, OwnershipError> {
+    update(store, |contents| {
+        if contents.owner != *owner {
+            return Err(Refusal::NotOwner(contents.owner.clone()));
+        }
+        // A rollback that somebody registered in the meantime stays.
+        contents.generations = generations.clone();
+        contents.usage = Usage::Stopped;
+        Ok(())
+    })
+}

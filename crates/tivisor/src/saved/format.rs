@@ -179,6 +179,16 @@ impl Reader<'_> {
     }
 }
 
+/// Reads a value from data that must have nothing else. Lists can allocate `memory` bytes.
+pub(crate) fn read_all<T: Item>(data: &[u8], memory: usize) -> Result<T, ItemError> {
+    let mut input = Reader { data, memory };
+    let item = T::read(&mut input)?;
+    match input.data {
+        [] => Ok(item),
+        _ => Err(ItemError::ExtraData),
+    }
+}
+
 /// A value with a fixed place in a section.
 pub(crate) trait Item: Sized {
     /// The least number of bytes that any value needs. Never zero, because it limits how many
@@ -616,7 +626,7 @@ pub(super) fn decode<S: Sections>(data: &[u8]) -> Result<(Header, S), FormatErro
 }
 
 /// The CRC-32 of Ethernet, gzip and PNG. It finds damage, but not changes made on purpose.
-pub(super) fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0; 256];
         let mut i = 0;
