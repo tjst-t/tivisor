@@ -442,12 +442,23 @@ mod tests {
                 let map = AddressMap::uefi(4 * GIB, bits).unwrap();
                 let range = map.pci_windows().memory_64.unwrap();
                 assert_eq!((range.start(), range.end()), window);
-                // The guest sees what the calculation used.
+                // The CPUID of the guest leads to the same result. This does not check that the
+                // field for the guest contains it.
                 let guest = for_vcpu(&supported, 0, &Topology::one_package(1), true).unwrap();
                 assert_eq!(uefi_address_bits(&guest), bits);
             }
         }
-        // A CPU without the leaves.
+        // Without the leaf for 1 GiB pages, there are none.
+        let width = kvm_cpuid_entry2 {
+            function: 0x8000_0008,
+            eax: 46,
+            ..Default::default()
+        };
+        assert_eq!(
+            uefi_address_bits(&CpuId::from_entries(&[width]).unwrap()),
+            40
+        );
+        // A CPU without both leaves.
         assert_eq!(uefi_address_bits(&CpuId::from_entries(&[]).unwrap()), 36);
     }
 
