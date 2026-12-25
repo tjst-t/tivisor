@@ -398,6 +398,13 @@ pub enum Event {
         /// Each with the ID of its vCPU.
         msrs: Vec<(u32, u32)>,
     },
+    /// The state of a restored VM has values for some MSRs that KVM does not have here,
+    /// probably because another version of the kernel has saved it. The values were 0 and the guest
+    /// cannot use these MSRs, so it does not notice (S-L2). This is sent once.
+    MsrsLeftOut {
+        /// Each with the ID of its vCPU.
+        msrs: Vec<(u32, u32)>,
+    },
     /// All vCPUs are paused ([`MachineHandle::pause`](crate::machine::MachineHandle::pause) or
     /// [`MachineHandle::save`](crate::machine::MachineHandle::save)). This can come after that
     /// function has returned. It is missing if the pause failed, and if [`Self::Started`] has told

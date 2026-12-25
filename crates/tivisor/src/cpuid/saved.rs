@@ -22,12 +22,18 @@ use super::physical_address_bits;
 pub struct CpuidMismatch {
     /// Leaf and subleaf.
     pub leaf: (u32, u32),
-    /// Name of the register, or `flags` if the host has other subleaves.
+    /// Name of the register, `flags` if the host has other subleaves, or [`Self::ABOVE_HIGHEST`].
     pub register: &'static str,
     /// The value in the saved state.
     pub saved: u32,
     /// The value on this host.
     pub host: u32,
+}
+
+impl CpuidMismatch {
+    /// The name of the register if the saved CPUID contradicts itself: it has this leaf, but its
+    /// highest leaf is lower. The values are the highest leaves.
+    pub const ABOVE_HIGHEST: &str = "highest leaf";
 }
 
 impl fmt::Display for CpuidMismatch {
@@ -38,6 +44,13 @@ impl fmt::Display for CpuidMismatch {
             saved,
             host,
         } = self;
+        if *register == Self::ABOVE_HIGHEST {
+            return write!(
+                f,
+                "the saved CPUID contradicts itself: it has leaf {leaf:#x}, but its highest leaf \
+                 is {saved:#x}"
+            );
+        }
         write!(
             f,
             "this host cannot provide the saved CPUID: {register} of leaf {leaf:#x}.{subleaf:#x} \
@@ -86,9 +99,12 @@ const LEAF7_ECX_STATE: u32 = 1 << 4;
 /// These bits tell what the CPU lacks: x87 does not save all pointers. A guest without them would
 /// rely on that.
 const LEAF7_EBX_LACKS: u32 = 1 << 6 | 1 << 13;
-/// The same for AMD: data breakpoints that are not nested, and writes to the base of FS and GS that
-/// do not wait for other instructions.
-const LEAF80000021_EAX_LACKS: u32 = 1 << 0 | 1 << 1;
+/// The same for AMD: data breakpoints that are not nested, writes to the base of FS and GS that do
+/// not wait for other instructions, and a missing MSR (`SMM_CTL`).
+const LEAF80000021_EAX_LACKS: u32 = 1 << 0 | 1 << 1 | 1 << 9;
+/// This bit is a unit: the sizes of the L2 TLBs in leaf 0x80000006 are multiples of 32. The guest
+/// would calculate wrong sizes with the other value.
+const LEAF80000021_EAX_UNIT: u32 = 1 << 14;
 
 /// Whether the leaf belongs to one feature: performance counters, XSAVE components, frequencies,
 /// AVX10. The guest may also have had nothing there. Only all registers together tell that,
@@ -115,7 +131,7 @@ fn rules(function: u32, index: u32) -> [Rule; 4] {
         }
         (0x6 | 0x4000_0001 | 0x8000_0007, _) => [FEATURES; 4],
         (0x8000_0021, _) => {
-            let eax = features(!LEAF80000021_EAX_LACKS);
+            let eax = features(!(LEAF80000021_EAX_LACKS | LEAF80000021_EAX_UNIT));
             [eax, FEATURES, FEATURES, FEATURES]
         }
         (0x7, 0) => {
@@ -210,8 +226,40 @@ fn find(cpuid: &CpuId, (function, index): (u32, u32)) -> Option<&kvm_cpuid_entry
     entries.find(|e| (e.function, e.index) == (function, index))
 }
 
+/// Checks that the `saved` CPUID of a vCPU is consistent, and that this host can provide it. `host`
+/// is that of a new vCPU.
+pub(crate) fn check_saved(saved: &CpuId, host: &CpuId) -> Result<(), CpuidMismatch> {
+    check_highest_leaves(saved, host)?;
+    check_offered(saved, host)
+}
+
+/// Fails if there is a leaf above the highest one. KVM ignores some of these, for example the
+/// widths of addresses, and TiVisor would not. No CPUID of KVM is like this.
+fn check_highest_leaves(saved: &CpuId, host: &CpuId) -> Result<(), CpuidMismatch> {
+    const EXTENDED: u32 = 0x8000_0000;
+    let highest = |cpuid, first| find(cpuid, (first, 0)).map_or(0, |e| e.eax);
+    for entry in saved.as_slice() {
+        let first = match entry.function {
+            0..0x4000_0000 => 0,
+            EXTENDED.. => EXTENDED,
+            // Those of the hypervisor.
+            _ => continue,
+        };
+        let saved = highest(saved, first);
+        if entry.function > saved.max(first) {
+            return Err(CpuidMismatch {
+                leaf: (entry.function, entry.index),
+                register: CpuidMismatch::ABOVE_HIGHEST,
+                saved,
+                host: highest(host, first),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Compares the `saved` CPUID of a vCPU with that of a new one, which is `host`.
-pub(crate) fn check_offered(saved: &CpuId, host: &CpuId) -> Result<(), CpuidMismatch> {
+fn check_offered(saved: &CpuId, host: &CpuId) -> Result<(), CpuidMismatch> {
     for entry in saved.as_slice() {
         let same_leaf = |e: &&kvm_cpuid_entry2| e.function == entry.function;
         let on_host = host.as_slice().iter().find(same_leaf);
@@ -334,6 +382,10 @@ mod tests {
             (0x8000_0021, 0, 0, 1 << 2, 0, false),
             (0x8000_0021, 0, 0, 0, 1, false),
             (0x8000_0021, 0, 0, 0, 1 << 1, false),
+            (0x8000_0021, 0, 0, 0, 1 << 9, false),
+            (0x8000_0021, 0, 0, 1 << 9, 0, false),
+            (0x8000_0021, 0, 0, 0, 1 << 14, false),
+            (0x8000_0021, 0, 0, 1 << 14, 0, false),
             (0x8000_0021, 0, 2, 0, 1 << 1, true),
             (0x8000_0022, 0, 1, 0, 6, true),
             (0x8000_0022, 0, 1, 4, 6, false),
@@ -394,6 +446,36 @@ mod tests {
                 assert!(!check(guest), "{leaf:#x}.{subleaf}: {register}");
             }
         }
+    }
+
+    /// KVM would ignore the widths of the addresses, for example, and the guest would have fewer.
+    #[test]
+    fn no_leaf_can_be_above_the_highest_one() {
+        let highest = |first, last| entry(first, 0, [last, 0, 0, 0]);
+        let check = |entries: &[kvm_cpuid_entry2]| {
+            let cpuid = list(entries);
+            check_saved(&cpuid, &cpuid).map_err(|e| (e.leaf, e.register, e.saved))
+        };
+        let widths = entry(0x8000_0008, 0, [0x302e, 0, 0, 0]);
+        let basic = [highest(0, 7), entry(0x7, 1, [1, 0, 0, 0])];
+        assert_eq!(check(&basic), Ok(()));
+        assert_eq!(check(&[highest(0x8000_0000, 0x8000_0008), widths]), Ok(()));
+        // The ranges are separate, and those of the hypervisor are not checked.
+        let hypervisor = entry(0x4000_0001, 0, [1, 0, 0, 0]);
+        assert_eq!(check(&[highest(0, 0), hypervisor]), Ok(()));
+
+        let above = |leaf, last| Err((leaf, CpuidMismatch::ABOVE_HIGHEST, last));
+        let low = [highest(0x8000_0000, 0x8000_0007), widths];
+        assert_eq!(check(&low), above((0x8000_0008, 0), 0x8000_0007));
+        // Then KVM does not know the highest leaf either.
+        assert_eq!(check(&[widths]), above((0x8000_0008, 0), 0));
+        assert_eq!(
+            check(&[highest(0, 6), basic[1], highest(0x8000_0000, 0x8000_0008)]),
+            above((0x7, 1), 6)
+        );
+        let error = check_saved(&list(&low), &list(&low)).unwrap_err();
+        let text = "leaf 0x80000008, but its highest leaf is 0x80000007";
+        assert!(error.to_string().contains(text), "{error}");
     }
 
     #[test]

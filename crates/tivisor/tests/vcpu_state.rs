@@ -1388,6 +1388,74 @@ fn msrs_that_the_guest_wrote_are_kept() {
     }
 }
 
+// Reads the MSR in EDI, writes 0 and 0x1000 to it, and reads it again. Both halves of each value go
+// to the RAM together. If a read fails, EAX keeps what it had.
+guest_code!(
+    access_msr,
+    "mov ecx, edi",
+    "rdmsr",
+    "or eax, edx",
+    "mov [0x2004], eax",
+    "xor eax, eax",
+    "xor edx, edx",
+    "wrmsr",
+    "mov eax, 0x1000",
+    "wrmsr",
+    "rdmsr",
+    "or eax, edx",
+    "mov [0x2008], eax",
+    "out 0xf0, al",
+);
+
+// Counts the failures, and skips the instruction, which has 2 bytes.
+guest_code!(
+    skip_msr_access,
+    "inc dword ptr [0x2000]",
+    "push bp",
+    "mov bp, sp",
+    "add word ptr [bp + 2], 2",
+    "pop bp",
+    ".byte 0xcf", // IRET
+);
+
+/// A restore leaves these MSRs out if KVM does not list them here. That is right only if the guest
+/// sees the same with and without them (S-L2), so this has to succeed on every host.
+#[test]
+fn msrs_that_a_restore_can_leave_out_are_the_same_on_every_host() {
+    const GENERAL_PROTECTION: u64 = 13;
+    const NOT_READ: u32 = 0xffff;
+    if !is_intel() {
+        println!("skipped: on other CPUs, a restore does not leave them out");
+        return;
+    }
+    // Each with the number of accesses that fail, and what the two reads return.
+    let ignored = (0, 0, 0);
+    let read_only = (2, 0, 0);
+    let absent = (4, NOT_READ, 0x1000);
+    let mut cases = vec![(0xc001_0117, ignored), (0x3f1, absent), (0x600, absent)];
+    cases.extend((0xc001_0000..=0xc001_0007).map(|index| (index, ignored)));
+    cases.extend((0x1db..=0x1de).map(|index| (index, read_only)));
+    for (index, expected) in cases {
+        let vm = vm(1);
+        vm.write_ram(HANDLER, skip_msr_access()).unwrap();
+        let handler = (HANDLER as u32).to_le_bytes();
+        vm.write_ram(GENERAL_PROTECTION * 4, &handler).unwrap();
+        let mut vcpu = vm.create_vcpus().unwrap().remove(0);
+        start(&vm, &mut vcpu, access_msr(), |r| {
+            r.general.rdi = u64::from(index);
+            r.general.rax = u64::from(NOT_READ);
+            r.general.rdx = 0;
+        });
+        run_to_stop(&mut vcpu);
+        let [failures, before, after] = [0x2000, 0x2004, 0x2008].map(|a| read_u32(&vm, a));
+        assert_eq!((failures, before, after), expected, "MSR {index:#x}");
+        // Where KVM lists it, the state has the value that a restore can leave out.
+        let state = vcpu.state().unwrap();
+        let saved = state.msrs.iter().find(|msr| msr.index == index);
+        assert_eq!(saved.map_or(0, |msr| msr.value), 0, "MSR {index:#x}");
+    }
+}
+
 // Sends itself interrupts, in the mode that DX selects: with the MSRs of x2APIC, or in memory.
 // The handler of 0x61 sends 0x51 and 0x71. The CPU does not accept them before the handler
 // ends, so the test stops it with 0x61 in the ISR and the others in the IRR.

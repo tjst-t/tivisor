@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use kvm_bindings::{CpuId, Msrs, kvm_msr_entry};
-use kvm_ioctls::VcpuFd;
+use kvm_ioctls::{Kvm, VcpuFd};
 
 use super::StateError;
 use crate::saved::format::record;
@@ -98,6 +98,48 @@ const EXCLUDED: &[RangeInclusive<u32>] = &[
     0x4000_0022..=0x4000_0023,
 ];
 
+/// MSRs that a restore can leave out if KVM does not list them here and their value is 0, with
+/// the reason (S-L2). KVM lists some MSRs that a guest cannot use, and which ones depends
+/// on its version. Whether KVM lists them or not, a guest sees the same.
+///
+/// This is only for CPUs of Intel. On those of AMD, guests can use some of them, and the initial
+/// value is not defined.
+const NOT_NEEDED: &[NotNeeded] = &[
+    // The first performance counters of AMD, and the area where SVM saves the state of the host.
+    // CPUs of Intel do not have them. The guest reads 0, and KVM ignores what it writes.
+    NotNeeded {
+        msrs: 0xc001_0000..=0xc001_0007,
+        without: None,
+    },
+    NotNeeded {
+        msrs: 0xc001_0117..=0xc001_0117,
+        without: None,
+    },
+    // PEBS_ENABLE and DS_AREA belong to the debug store. Without it, the guest cannot access them.
+    NotNeeded {
+        msrs: 0x3f1..=0x3f1,
+        without: Some((1, Register::Edx, 21)),
+    },
+    NotNeeded {
+        msrs: 0x600..=0x600,
+        without: Some((1, Register::Edx, 21)),
+    },
+    // The last branch and the last exception. A CPU that is switched on has 0 there, and a guest
+    // cannot write them.
+    NotNeeded {
+        msrs: 0x1db..=0x1de,
+        without: None,
+    },
+];
+
+/// MSRs that a guest cannot use, so that the value 0 has no meaning.
+#[derive(Debug)]
+struct NotNeeded {
+    msrs: RangeInclusive<u32>,
+    /// The guest must not have this feature: leaf, register and bit of the CPUID.
+    without: Option<(u32, Register, u32)>,
+}
+
 /// KVM handles at most this many MSRs in one call.
 const AT_ONCE: usize = 255;
 
@@ -115,9 +157,57 @@ record!(Msr {
     value: u64,
 });
 
+/// What KVM tells about the MSRs of this host.
+#[derive(Debug)]
+pub(crate) struct HostMsrs {
+    /// What it lists.
+    listed: Vec<u32>,
+    /// What it lists as MSRs that tell about features.
+    features: Vec<u32>,
+    /// `ARCH_CAPABILITIES` of a new vCPU. If KVM does not tell it, the CPU counts as one that has
+    /// all weaknesses and no features.
+    capabilities: u64,
+}
+
+impl HostMsrs {
+    pub(crate) fn read(kvm: &Kvm) -> Result<Self, kvm_ioctls::Error> {
+        let features = kvm.get_msr_feature_index_list()?.as_slice().to_vec();
+        let mut capabilities = WEAKNESSES;
+        if features.contains(&ARCH_CAPABILITIES) {
+            let mut msrs = entries([(ARCH_CAPABILITIES, 0)].into_iter());
+            if kvm.get_msrs(&mut msrs)? != 1 {
+                return Err(kvm_ioctls::Error::new(libc::EIO));
+            }
+            capabilities = msrs.as_slice()[0].data;
+        }
+        Ok(Self {
+            listed: kvm.get_msr_index_list()?.as_slice().to_vec(),
+            features,
+            capabilities,
+        })
+    }
+}
+
 /// Which MSRs of a vCPU are saved, in the order in which they are written.
 #[derive(Debug)]
-pub(crate) struct MsrList(Vec<Item>);
+pub(crate) struct MsrList {
+    items: Vec<Item>,
+    /// What a state can have besides them, if the value is 0 ([`NOT_NEEDED`]).
+    not_needed: Vec<RangeInclusive<u32>>,
+    /// `ARCH_CAPABILITIES` that a new guest would have here, if it would have the MSR.
+    capabilities: Option<u64>,
+}
+
+/// The MSRs of a saved state, compared with an [`MsrList`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Sorted {
+    /// What can be written, in the order of the list.
+    pub msrs: Vec<Msr>,
+    /// What the list has and the state lacks.
+    pub missing: Vec<u32>,
+    /// What the state has and this host does not need ([`NOT_NEEDED`]), in ascending order.
+    pub left_out: Vec<u32>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Item {
@@ -129,6 +219,7 @@ struct Item {
     unlisted: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
 enum Register {
     Eax,
     Ebx,
@@ -227,9 +318,13 @@ fn check_tsx_ctrl(msrs: &[Msr]) -> Result<(), StateError> {
 }
 
 impl MsrList {
-    /// `listed` is what KVM lists, `features` its list of feature MSRs. `cpuid` belongs to
-    /// the guest.
-    pub(crate) fn new(listed: &[u32], features: &[u32], cpuid: &CpuId) -> Self {
+    /// `cpuid` belongs to the guest. `offered` is what it would get here if it had no saved one.
+    pub(crate) fn new(host: &HostMsrs, cpuid: &CpuId, offered: &CpuId) -> Self {
+        let HostMsrs {
+            listed,
+            features,
+            capabilities,
+        } = host;
         let bit = |function, index, register, bit: u32| {
             cpuid_register(cpuid, function, index, register) >> bit & 1 == 1
         };
@@ -274,23 +369,37 @@ impl MsrList {
             })
             .collect();
         items.sort_by_key(|item| step(item.index));
-        Self(items)
+        let offers_capabilities = cpuid_register(offered, 7, 0, Register::Edx) >> 29 & 1 == 1;
+        let not_needed = NOT_NEEDED.iter().filter(|m| {
+            let has_feature = |(leaf, register, number)| bit(leaf, 0, register, number);
+            is_intel(cpuid) && !m.without.is_some_and(has_feature)
+        });
+        Self {
+            items,
+            not_needed: not_needed.map(|m| m.msrs.clone()).collect(),
+            capabilities: offers_capabilities.then_some(*capabilities),
+        }
     }
 
     /// Reads all of them.
     pub(super) fn read(&self, fd: &VcpuFd) -> Result<Vec<Msr>, StateError> {
-        let indices: Vec<_> = self.0.iter().map(|item| item.index).collect();
+        let indices: Vec<_> = self.items.iter().map(|item| item.index).collect();
         let msrs = read(fd, &indices)?;
         check_tsx_ctrl(&msrs)?;
         Ok(msrs)
     }
 
-    /// Checks that `msrs` are the MSRs of this list, and puts them into its order. Also
-    /// returns those that they lack.
-    pub(super) fn sort(&self, msrs: &[Msr]) -> Result<(Vec<Msr>, Vec<u32>), StateError> {
+    /// Whether a guest cannot notice that this host lacks the MSR.
+    fn can_be_left_out(&self, msr: &Msr) -> bool {
+        msr.value == 0 && self.not_needed.iter().any(|m| m.contains(&msr.index))
+    }
+
+    /// Checks that `msrs` are the MSRs of this list, and puts them into its order.
+    pub(super) fn sort(&self, msrs: &[Msr]) -> Result<Sorted, StateError> {
         let mut values = BTreeMap::new();
         for msr in msrs {
-            if !self.0.iter().any(|item| item.index == msr.index) {
+            let is_listed = self.items.iter().any(|item| item.index == msr.index);
+            if !is_listed && !self.can_be_left_out(msr) {
                 return Err(StateError::UnknownMsr(msr.index));
             }
             if values.insert(msr.index, msr.value).is_some() {
@@ -301,46 +410,63 @@ impl MsrList {
         let mut missing = Vec::new();
         for &Item {
             index, required, ..
-        } in &self.0
+        } in &self.items
         {
-            match values.get(&index) {
-                Some(&value) => sorted.push(Msr { index, value }),
+            match values.remove(&index) {
+                Some(value) => sorted.push(Msr { index, value }),
                 None if required => return Err(StateError::MissingMsr(index)),
                 None => missing.push(index),
             }
         }
         check_tsx_ctrl(&sorted)?;
-        Ok((sorted, missing))
+        Ok(Sorted {
+            msrs: sorted,
+            missing,
+            left_out: values.into_keys().collect(),
+        })
     }
 
     /// Those of `msrs` that this host may refuse, although the CPUID of the guest fits: what
     /// tells the features of the CPU, and what KVM does not list. The order stays the same.
     pub(super) fn uncertain(&self, msrs: &[Msr]) -> Vec<Msr> {
-        let is_unlisted = |index| self.0.iter().any(|i| i.index == index && i.unlisted);
+        let is_unlisted = |index| self.items.iter().any(|i| i.index == index && i.unlisted);
         let uncertain = |msr: &&Msr| step(msr.index) == 0 || is_unlisted(msr.index);
         msrs.iter().filter(uncertain).copied().collect()
     }
-}
 
-/// Fails if the guest expects features in `ARCH_CAPABILITIES` that this host does not have. KVM
-/// accepts every value. `fd` belongs to a new vCPU, which has what KVM offers here.
-pub(super) fn check_capabilities(fd: &VcpuFd, msrs: &[Msr]) -> Result<(), StateError> {
-    let Some(saved) = msrs.iter().find(|msr| msr.index == ARCH_CAPABILITIES) else {
-        return Ok(());
-    };
-    let host = read(fd, &[ARCH_CAPABILITIES])?;
-    let host = host.first().map_or(0, |msr| msr.value);
-    if capabilities_fit(saved.value, host) {
-        Ok(())
-    } else {
-        Err(StateError::OtherFeatures(ARCH_CAPABILITIES))
+    /// Fails if the guest expects features in `ARCH_CAPABILITIES` that this host does not have, or
+    /// does not know about its weaknesses. KVM accepts every value, and a vCPU whose CPUID lacks
+    /// the MSR does not tell what the host has.
+    pub(super) fn check_capabilities(&self, msrs: &[Msr]) -> Result<(), StateError> {
+        let saved = msrs.iter().find(|msr| msr.index == ARCH_CAPABILITIES);
+        let (saved, host) = match (saved, self.capabilities) {
+            (None, None) => return Ok(()),
+            // A guest without the MSR knows about nothing.
+            (saved, host) => (saved.map_or(0, |msr| msr.value), host.unwrap_or(0)),
+        };
+        compare_capabilities(saved, host)
     }
 }
 
-fn capabilities_fit(saved: u64, host: u64) -> bool {
-    let missing = saved & !host & !WEAKNESSES & !SKIP_L1DFL_VMENTRY;
-    let not_told = host & !saved & WEAKNESSES;
-    missing | not_told == 0
+fn is_intel(cpuid: &CpuId) -> bool {
+    // The registers have the text in this order.
+    [
+        (Register::Ebx, *b"Genu"),
+        (Register::Edx, *b"ineI"),
+        (Register::Ecx, *b"ntel"),
+    ]
+    .into_iter()
+    .all(|(register, text)| cpuid_register(cpuid, 0, 0, register) == u32::from_le_bytes(text))
+}
+
+fn compare_capabilities(saved: u64, host: u64) -> Result<(), StateError> {
+    if saved & !host & !WEAKNESSES & !SKIP_L1DFL_VMENTRY != 0 {
+        return Err(StateError::OtherFeatures(ARCH_CAPABILITIES));
+    }
+    if host & !saved & WEAKNESSES != 0 {
+        return Err(StateError::UnknownWeakness(ARCH_CAPABILITIES));
+    }
+    Ok(())
 }
 
 fn is_excluded(index: u32) -> bool {
@@ -429,6 +555,24 @@ mod tests {
         }
     }
 
+    /// For a host with these lists, and a guest whose CPUID is as here.
+    fn new_list(listed: &[u32], features: &[u32], cpuid: &CpuId) -> MsrList {
+        let host = HostMsrs {
+            listed: listed.to_vec(),
+            features: features.to_vec(),
+            capabilities: 0,
+        };
+        MsrList::new(&host, cpuid, cpuid)
+    }
+
+    fn list_of(items: Vec<Item>) -> MsrList {
+        MsrList {
+            items,
+            not_needed: vec![],
+            capabilities: None,
+        }
+    }
+
     #[test]
     fn more_msrs_than_fit_into_one_call_are_handled() {
         let vm = super::super::tests::vm();
@@ -452,7 +596,7 @@ mod tests {
         let kvm = kvm_ioctls::Kvm::new().unwrap();
         let vm = super::super::tests::vm();
         let vcpu = vm.create_vcpus().unwrap().remove(0);
-        let saved = |index: u32| vcpu.msrs().0.iter().any(|item| item.index == index);
+        let saved = |index: u32| vcpu.msrs().items.iter().any(|item| item.index == index);
         let mut refused = Vec::new();
         for &index in kvm.get_msr_index_list().unwrap().as_slice() {
             if saved(index) || is_excluded(index) || HYPERV.contains(&index) {
@@ -472,7 +616,7 @@ mod tests {
     /// The numbers in the list for a guest with these registers of its CPUID.
     fn list(listed: &[u32], features: &[u32], cpuid: &[kvm_cpuid_entry2]) -> Vec<u32> {
         let cpuid = CpuId::from_entries(cpuid).unwrap();
-        let list = MsrList::new(listed, features, &cpuid).0;
+        let list = new_list(listed, features, &cpuid).items;
         let mut indices: Vec<_> = list.iter().map(|item| item.index).collect();
         // Every guest has this one.
         let always = indices.iter().position(|i| *i == DEBUGCTL).unwrap();
@@ -525,7 +669,7 @@ mod tests {
                 ..Default::default()
             };
             let cpuid = CpuId::from_entries(&[leaf]).unwrap();
-            let list = MsrList::new(&[], &[], &cpuid).0;
+            let list = new_list(&[], &[], &cpuid).items;
             assert!(list.iter().all(|item| item.required));
             let indices = list.iter().map(|item| item.index);
             let indices: Vec<_> = indices.filter(|i| *i != DEBUGCTL).collect();
@@ -539,10 +683,10 @@ mod tests {
         const UNKNOWN: u32 = 0x1234;
         let vm = super::super::tests::vm();
         let vcpu = vm.create_vcpus().unwrap().remove(0);
-        let mut list = MsrList(vec![]);
+        let mut list = list_of(vec![]);
         assert_eq!(list.read(vcpu.fd()), Ok(vec![]));
         for index in [PAT, UNKNOWN] {
-            list.0.push(item(index, true));
+            list.items.push(item(index, true));
         }
         assert_eq!(list.read(vcpu.fd()), Err(StateError::ReadMsr(UNKNOWN)));
     }
@@ -550,19 +694,26 @@ mod tests {
     #[test]
     fn tsx_ctrl_is_required_if_the_guest_has_it() {
         let msr = |index, value| Msr { index, value };
-        let list = MsrList(vec![item(ARCH_CAPABILITIES, true), item(TSX_CTRL, false)]);
+        let list = list_of(vec![item(ARCH_CAPABILITIES, true), item(TSX_CTRL, false)]);
         let without = msr(ARCH_CAPABILITIES, !(1 << 7));
         let with = msr(ARCH_CAPABILITIES, 1 << 7);
-        assert_eq!(list.sort(&[without]), Ok((vec![without], vec![TSX_CTRL])));
+        let sorted = |msrs, missing| {
+            Ok(Sorted {
+                msrs,
+                missing,
+                left_out: vec![],
+            })
+        };
+        assert_eq!(list.sort(&[without]), sorted(vec![without], vec![TSX_CTRL]));
         assert_eq!(list.sort(&[with]), Err(StateError::MissingMsr(TSX_CTRL)));
         let both = vec![with, msr(TSX_CTRL, 0)];
-        assert_eq!(list.sort(&both), Ok((both, vec![])));
+        assert_eq!(list.sort(&both), sorted(both, vec![]));
 
         // If KVM offers it but does not list it, saving fails.
         let vm = super::super::tests::vm();
         let vcpu = vm.create_vcpus().unwrap().remove(0);
         write(vcpu.fd(), &[with]).unwrap();
-        let list = MsrList(vec![item(ARCH_CAPABILITIES, true)]);
+        let list = list_of(vec![item(ARCH_CAPABILITIES, true)]);
         let error = StateError::MissingMsr(TSX_CTRL);
         assert_eq!(list.read(vcpu.fd()), Err(error));
     }
@@ -577,7 +728,7 @@ mod tests {
                 ..Default::default()
             };
             let cpuid = CpuId::from_entries(&[leaf]).unwrap();
-            let list = MsrList::new(&[], &[], &cpuid).0;
+            let list = new_list(&[], &[], &cpuid).items;
             let required = list.iter().filter(|i| i.required && i.index != DEBUGCTL);
             required.map(|item| item.index).collect::<Vec<_>>()
         };
@@ -663,8 +814,8 @@ mod tests {
             ..Default::default()
         };
         let cpuid = CpuId::from_entries(&[features]).unwrap();
-        let list = MsrList::new(&listed, &[DE_CFG], &cpuid);
-        let msrs = list.0.iter().map(|item| Msr {
+        let list = new_list(&listed, &[DE_CFG], &cpuid);
+        let msrs = list.items.iter().map(|item| Msr {
             index: item.index,
             value: 0,
         });
@@ -691,32 +842,186 @@ mod tests {
 
     #[test]
     fn only_msrs_that_another_kernel_may_lack_can_be_missing() {
-        let list = MsrList(vec![item(1, true), item(2, false)]);
+        let list = list_of(vec![item(1, true), item(2, false)]);
         let msr = |index| Msr { index, value: 7 };
+        let sorted = |msrs, missing| {
+            Ok(Sorted {
+                msrs,
+                missing,
+                left_out: vec![],
+            })
+        };
         assert_eq!(
             list.sort(&[msr(2), msr(1)]),
-            Ok((vec![msr(1), msr(2)], vec![]))
+            sorted(vec![msr(1), msr(2)], vec![])
         );
-        assert_eq!(list.sort(&[msr(1)]), Ok((vec![msr(1)], vec![2])));
+        assert_eq!(list.sort(&[msr(1)]), sorted(vec![msr(1)], vec![2]));
         assert_eq!(list.sort(&[msr(2)]), Err(StateError::MissingMsr(1)));
+    }
+
+    /// The CPUID of a CPU of this vendor, with these bits of leaf 1 EDX.
+    fn cpu(vendor: &[u8; 12], edx: u32) -> CpuId {
+        let part = |i: usize| u32::from_le_bytes(vendor[i..i + 4].try_into().unwrap());
+        let vendor = kvm_cpuid_entry2 {
+            ebx: part(0),
+            edx: part(4),
+            ecx: part(8),
+            ..Default::default()
+        };
+        let features = kvm_cpuid_entry2 {
+            function: 1,
+            edx,
+            ..Default::default()
+        };
+        CpuId::from_entries(&[vendor, features]).unwrap()
+    }
+
+    #[test]
+    fn msrs_that_no_guest_can_use_can_be_left_out() {
+        const DEBUG_STORE: u32 = 1 << 21;
+        const INTEL: &[u8; 12] = b"GenuineIntel";
+        let without_feature = [0x3f1, 0x600];
+        let always = (0xc001_0000..=0xc001_0007).chain([0xc001_0117]);
+        let always: Vec<_> = always.chain(0x1db..=0x1de).collect();
+        let debugctl = Msr {
+            index: DEBUGCTL,
+            value: 0,
+        };
+        // Whether a host that lists nothing takes a state with this MSR.
+        let restored = |cpuid: &CpuId, index, value| {
+            let list = new_list(&[], &[], cpuid);
+            match list.sort(&[Msr { index, value }, debugctl]) {
+                Ok(sorted) => {
+                    let expected = Sorted {
+                        msrs: vec![debugctl],
+                        missing: vec![],
+                        left_out: vec![index],
+                    };
+                    assert_eq!(sorted, expected);
+                    true
+                }
+                Err(error) => {
+                    assert_eq!(error, StateError::UnknownMsr(index));
+                    false
+                }
+            }
+        };
+        let (intel, with_store) = (cpu(INTEL, 0), cpu(INTEL, DEBUG_STORE));
+        for &index in always.iter().chain(&without_feature) {
+            assert!(restored(&intel, index, 0), "{index:#x}");
+            for value in [1, 1 << 63] {
+                assert!(!restored(&intel, index, value), "{index:#x}");
+            }
+            let needs_store = without_feature.contains(&index);
+            assert_eq!(restored(&with_store, index, 0), !needs_store, "{index:#x}");
+            assert!(!restored(&cpu(b"AuthenticAMD", 0), index, 0), "{index:#x}");
+        }
+        // The neighbors, and others that some kernels do not list. The list has nothing else.
+        let others = [0x1da, 0x1df, 0x3f0, 0x3f2, 0x5ff, 0x601];
+        let others = others.into_iter().chain([0xc000_ffff, 0xc001_0008]);
+        let others = others.chain([0xc001_0116, 0xc001_0118, 0x34, 0x1c4, 0xe1, 0x1234]);
+        for index in others {
+            assert!(!restored(&intel, index, 0), "{index:#x}");
+        }
+        let in_table: usize = NOT_NEEDED.iter().map(|m| m.msrs.clone().count()).sum();
+        assert_eq!(in_table, always.len() + without_feature.len());
+    }
+
+    #[test]
+    fn an_msr_that_the_host_has_is_written_also_if_it_could_be_left_out() {
+        const PEBS_ENABLE: u32 = 0x3f1;
+        let cpuid = cpu(b"GenuineIntel", 0);
+        let list = new_list(&[PEBS_ENABLE], &[], &cpuid);
+        for value in [0, 7] {
+            let msrs = [PEBS_ENABLE, DEBUGCTL].map(|index| Msr { index, value });
+            let mut sorted = list.sort(&msrs).unwrap();
+            assert_eq!((sorted.missing, sorted.left_out), (vec![], vec![]));
+            sorted.msrs.sort_by_key(|msr| msr.index);
+            assert_eq!(sorted.msrs, [msrs[1], msrs[0]]);
+        }
+        // Twice is a mistake for every MSR.
+        let twice = [0x600, 0x600].map(|index| Msr { index, value: 0 });
+        assert_eq!(list.sort(&twice), Err(StateError::RepeatedMsr(0x600)));
+    }
+
+    /// Such a guest would not protect itself.
+    #[test]
+    fn a_guest_without_capabilities_is_compared_if_new_guests_have_them() {
+        const WEAK: u64 = 1 << 19;
+        let leaf = |edx| {
+            let leaf = kvm_cpuid_entry2 {
+                function: 7,
+                edx,
+                ..Default::default()
+            };
+            CpuId::from_entries(&[leaf]).unwrap()
+        };
+        let (without, with) = (leaf(0), leaf(1 << 29));
+        let not_told = Err(StateError::UnknownWeakness(ARCH_CAPABILITIES));
+        let missing = Err(StateError::OtherFeatures(ARCH_CAPABILITIES));
+        for (capabilities, saved, offered, expected) in [
+            (WEAK, None, &with, not_told.clone()),
+            (WEAK, None, &without, Ok(())),
+            (1 << 5, None, &with, Ok(())),
+            (WEAK, Some(WEAK), &with, Ok(())),
+            (WEAK, Some(0), &with, not_told),
+            (0, Some(1 << 5), &with, missing.clone()),
+            // The guest has the MSR, but a new one would not.
+            (WEAK, Some(1 << 5), &without, missing),
+        ] {
+            let host = HostMsrs {
+                listed: vec![],
+                features: vec![],
+                capabilities,
+            };
+            let saved = saved.map(|value| Msr {
+                index: ARCH_CAPABILITIES,
+                value,
+            });
+            let list = MsrList::new(&host, &without, offered);
+            let result = list.check_capabilities(saved.as_slice());
+            assert_eq!(result, expected, "{:x?}", (capabilities, saved));
+        }
+    }
+
+    /// What KVM tells without a vCPU is what a new vCPU has. A vCPU does not tell it if its CPUID
+    /// lacks the MSR.
+    #[test]
+    fn a_new_vcpu_has_the_capabilities_of_the_host() {
+        let host = HostMsrs::read(&kvm_ioctls::Kvm::new().unwrap()).unwrap();
+        let vm = super::super::tests::vm();
+        let vcpu = vm.create_vcpus().unwrap().remove(0);
+        let index = ARCH_CAPABILITIES;
+        println!("{:#x}", host.capabilities);
+        if vcpu.msrs().items.iter().any(|item| item.index == index) {
+            let value = host.capabilities;
+            assert_eq!(vcpu.msrs().capabilities, Some(value));
+            assert_eq!(read(vcpu.fd(), &[index]), Ok(vec![Msr { index, value }]));
+        } else {
+            println!("NOT TESTED, this host does not show the MSR");
+            assert_eq!(vcpu.msrs().capabilities, None);
+        }
     }
 
     #[test]
     fn a_guest_may_know_fewer_features_and_more_weaknesses() {
+        let fit = compare_capabilities;
+        let missing = Err(StateError::OtherFeatures(ARCH_CAPABILITIES));
+        let not_told = Err(StateError::UnknownWeakness(ARCH_CAPABILITIES));
         // A feature that the host has not.
         const FEATURE: u64 = 1 << 5;
         for bits in [FEATURE, 1 << 63] {
-            assert!(capabilities_fit(0, bits));
-            assert!(capabilities_fit(bits, bits));
-            assert!(!capabilities_fit(bits, 0));
+            assert_eq!(fit(0, bits), Ok(()));
+            assert_eq!(fit(bits, bits), Ok(()));
+            assert_eq!(fit(bits, 0), missing);
         }
         // RSBA and RRSBA: returns may be predicted from elsewhere.
         for bit in [1 << 2, 1 << 19] {
-            assert!(!capabilities_fit(FEATURE, FEATURE | bit));
-            assert!(capabilities_fit(FEATURE | bit, FEATURE | bit));
-            assert!(capabilities_fit(FEATURE | bit, FEATURE));
+            assert_eq!(fit(FEATURE, FEATURE | bit), not_told);
+            assert_eq!(fit(FEATURE | bit, FEATURE | bit), Ok(()));
+            assert_eq!(fit(FEATURE | bit, FEATURE), Ok(()));
         }
-        assert!(capabilities_fit(SKIP_L1DFL_VMENTRY, 0));
-        assert!(capabilities_fit(0, SKIP_L1DFL_VMENTRY));
+        assert_eq!(fit(SKIP_L1DFL_VMENTRY, 0), Ok(()));
+        assert_eq!(fit(0, SKIP_L1DFL_VMENTRY), Ok(()));
     }
 }

@@ -38,7 +38,7 @@ use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr, RestoreError, StateError, VcpuState};
 use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::virtio::{DeviceThread, VirtioPci};
-use tivisor::vm::{RamAllocation, Vm, VmError};
+use tivisor::vm::{CpuidMismatch, RamAllocation, Vm, VmError};
 
 #[macro_use]
 mod common;
@@ -590,6 +590,87 @@ fn msrs_that_were_not_saved_are_reported() {
     println!("only {tested} of the {msrs} MSRs of this host can be missing");
 }
 
+/// Whether KVM lists an MSR depends on the version of the kernel. These have only 0 on a CPU of
+/// Intel, and no guest of TiVisor can use them.
+#[test]
+fn msrs_that_no_guest_can_use_need_not_exist_here() {
+    let files = Files::in_memory();
+    let (mut state, next) = save_small(2, &files);
+    let is_intel = leaf(&mut state, 0).ebx == u32::from_le_bytes(*b"Genu");
+    let not_needed = (0x1db..=0x1de).chain([0x3f1, 0x600]);
+    let not_needed = not_needed.chain(0xc001_0000..=0xc001_0007);
+    // In the order of the event. All are in the state then, and this host lacks some.
+    let mut left_out = Vec::new();
+    for vcpu in &mut state.contents.vcpus {
+        for index in not_needed.clone().chain([0xc001_0117]) {
+            if !vcpu.msrs.iter().any(|msr| msr.index == index) {
+                vcpu.msrs.push(Msr { index, value: 0 });
+                left_out.push((vcpu.id, index));
+            }
+        }
+    }
+    println!("this host lacks {left_out:x?}");
+    let Some(&(_, first)) = left_out.first() else {
+        println!("NOT TESTED, this host has all of them");
+        return;
+    };
+    let output = Output::default();
+    let prepared = prepare(state.clone(), &files.ram, &output);
+    if is_intel {
+        let vm = prepared.unwrap().commit().unwrap().start().unwrap();
+        assert_eq!(vm.restored.msrs_left_out, left_out);
+        assert_eq!(vm.restored.missing_msrs, []);
+        let vm = Running::new(vm);
+        wait_for_output(&output, 10);
+        let mut events = vm.end();
+        events.retain(|event| matches!(event, Event::MsrsLeftOut { .. }));
+        assert_eq!(events, [Event::MsrsLeftOut { msrs: left_out }]);
+        check_numbers(&output_of(&output), next);
+    } else {
+        // Guests can use some of them on CPUs of AMD.
+        assert_unknown_msr(prepared, first);
+    }
+    *msr(&mut state, first) = 1;
+    let output = Output::default();
+    assert_unknown_msr(prepare(state, &files.ram, &output), first);
+    assert_eq!(output_of(&output), []);
+}
+
+fn assert_unknown_msr(result: Result<PreparedVm, VmNotRestored>, index: u32) {
+    match result {
+        Err(VmNotRestored::Vcpus(RestoreError::Vcpu {
+            error: StateError::UnknownMsr(unknown),
+            ..
+        })) => assert_eq!(unknown, index),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("no error"),
+    }
+}
+
+/// The deadline of the second vCPU was over before the save, and nobody knows whether the guest got
+/// its interrupt (TIME-07d).
+#[test]
+fn the_vcpus_that_get_an_interrupt_of_their_timer_are_reported() {
+    const TSC_DEADLINE_MODE: u32 = 2 << 17;
+    let files = Files::in_memory();
+    let (mut state, _) = save_small(2, &files);
+    let vcpu = &mut state.contents.vcpus[1];
+    let mut lapic = *vcpu.lapic.as_bytes();
+    let mut set = |register: usize, value: u32| {
+        lapic[register..register + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    // The LAPIC is on, and its timer has vector 0x41.
+    set(0xf0, 0x1ff);
+    set(0x320, TSC_DEADLINE_MODE | 0x41);
+    vcpu.lapic = LapicState::from_bytes(lapic);
+    vcpu.tsc_deadline = 0;
+    let vm = prepare(state, &files.ram, &Output::default()).unwrap();
+    let vm = vm.commit().unwrap();
+    let vm = vm.start().unwrap();
+    assert_eq!(vm.restored.timer_interrupts_added, [1]);
+    Running::new(vm).end();
+}
+
 /// A small pseudo-random generator.
 fn random_numbers(seed: u64) -> impl FnMut() -> u64 {
     let mut state = 0x9e37_79b9_7f4a_7c15 ^ seed;
@@ -828,6 +909,19 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
                 let widths = &mut leaf(state, 0x8000_0008).eax;
                 *widths = *widths & 0xff00 | 32;
             },
+        ),
+        (
+            "a leaf above the highest one, which KVM would ignore",
+            Prepare,
+            error!(VmNotRestored::Vm(VmError::SavedCpuid {
+                mismatch: CpuidMismatch {
+                    leaf: (0x8000_0008, 0),
+                    register: CpuidMismatch::ABOVE_HIGHEST,
+                    ..
+                },
+                ..
+            })),
+            |state, _| leaf(state, 0x8000_0000).eax = 0x8000_0007,
         ),
         (
             "a feature that TiVisor hides",
@@ -1205,6 +1299,32 @@ fn unknown_features_in_an_msr_are_refused() {
         })
     );
     assert!(is_expected, "{error}");
+}
+
+/// The guest would not know about a weakness of this CPU, because it never saw the MSR.
+#[test]
+fn a_state_without_the_msr_of_the_weaknesses_is_compared() {
+    const ARCH_CAPABILITIES: u32 = 0x10a;
+    // RSBA and RRSBA.
+    const WEAKNESSES: u64 = 1 << 2 | 1 << 19;
+    let files = Files::in_memory();
+    let (mut state, _) = save_small(1, &files);
+    let msrs = &mut state.contents.vcpus[0].msrs;
+    let Some(place) = msrs.iter().position(|msr| msr.index == ARCH_CAPABILITIES) else {
+        println!("NOT TESTED, this CPU does not have the MSR");
+        return;
+    };
+    let is_weak = msrs.remove(place).value & WEAKNESSES != 0;
+    leaf(&mut state, 0x7).edx &= !(1 << 29);
+    match prepare(state, &files.ram, &Output::default()) {
+        Err(VmNotRestored::Vcpus(RestoreError::Vcpu {
+            error: StateError::UnknownWeakness(ARCH_CAPABILITIES),
+            ..
+        })) => assert!(is_weak),
+        Err(e) => panic!("{e}"),
+        Ok(_) => assert!(!is_weak, "the guest does not know about the weakness"),
+    }
+    println!("this CPU has a weakness that the MSR tells: {is_weak}");
 }
 
 /// The files of [`without_new_threads`].

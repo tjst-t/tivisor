@@ -67,7 +67,7 @@ mod msrs;
 
 pub use lapic::{LapicState, Timer, TimerMode};
 pub use msrs::Msr;
-pub(crate) use msrs::MsrList;
+pub(crate) use msrs::{HostMsrs, MsrList};
 
 #[cfg(doc)]
 use crate::vm::Vm;
@@ -126,9 +126,11 @@ pub enum StateError {
     MissingMsr(u32),
     /// The state has this MSR more than once.
     RepeatedMsr(u32),
-    /// This MSR tells the guest about features that this host does not have, or not about a
-    /// weakness that this host has.
+    /// This MSR tells the guest about features that this host does not have.
     OtherFeatures(u32),
+    /// The CPU of this host has a weakness that this MSR tells, and the guest does not know about
+    /// it: the state has another value, or lacks the MSR.
+    UnknownWeakness(u32),
     /// The clocks were read from another VM.
     OtherClocks,
     /// The vCPU has run since the clocks were read.
@@ -162,6 +164,11 @@ impl fmt::Display for StateError {
             Self::OtherFeatures(index) => write!(
                 f,
                 "this host cannot provide the features that MSR {index:#x} tells the guest"
+            ),
+            Self::UnknownWeakness(index) => write!(
+                f,
+                "the CPU of this host has a weakness that the guest does not know about \
+                 (MSR {index:#x})"
             ),
             Self::OtherClocks => write!(f, "the clocks belong to another VM"),
             Self::OldClocks => write!(f, "the vCPU has run since the clocks were read"),
@@ -534,6 +541,9 @@ pub struct RestoredVcpus {
     /// MSRs that KVM has here and the states lack: ID of the vCPU, number of the MSR. They
     /// have their initial values.
     pub missing_msrs: Vec<(u32, u32)>,
+    /// MSRs that the states have and KVM lacks here: ID of the vCPU, number of the MSR. Their
+    /// values were 0, and no guest can notice that they are gone (S-L2).
+    pub msrs_left_out: Vec<(u32, u32)>,
     /// What the LAPICs were given. It is private, so that only [`TimedVcpus::finish`] can
     /// create this value, which proves that the LAPICs are complete.
     lapics: Vec<LapicState>,
@@ -598,6 +608,7 @@ impl TimedVcpus {
             vcpus: Vec::with_capacity(self.vcpus.len()),
             timer_interrupts_added: Vec::new(),
             missing_msrs: Vec::new(),
+            msrs_left_out: Vec::new(),
             lapics: Vec::with_capacity(self.vcpus.len()),
             vm: self.vm,
         };
@@ -606,10 +617,14 @@ impl TimedVcpus {
                 vcpu,
                 state,
                 missing_msrs,
+                msrs_left_out,
             } = prepared;
             let id = vcpu.id();
-            let missing = missing_msrs.into_iter().map(|index| (id, index));
+            let with_id = |index| (id, index);
+            let missing = missing_msrs.into_iter().map(with_id);
             restored.missing_msrs.extend(missing);
+            let left_out = msrs_left_out.into_iter().map(with_id);
+            restored.msrs_left_out.extend(left_out);
             let result = set_lapic(&vcpu, &state, &self.clocks)
                 .and_then(|lapic| set_msrs(&vcpu, &state, lapic))
                 .and_then(|msrs| finish(&vcpu, &state, msrs))
@@ -630,6 +645,7 @@ struct PreparedVcpu {
     /// Checked, and in the form that KVM returns.
     state: VcpuState,
     missing_msrs: Vec<u32>,
+    msrs_left_out: Vec<u32>,
 }
 
 /// Fails if the items contradict each other. A state that was read from a VM never does.
@@ -667,9 +683,9 @@ fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError>
         });
     }
     check_items(&state)?;
-    let (msrs, missing_msrs) = vcpu.msrs().sort(&state.msrs)?;
-    state.msrs = msrs;
-    msrs::check_capabilities(vcpu.fd(), &state.msrs)?;
+    let sorted = vcpu.msrs().sort(&state.msrs)?;
+    state.msrs = sorted.msrs;
+    vcpu.msrs().check_capabilities(&state.msrs)?;
     fit_xsave(&mut state.xsave, xsave_size(&vcpu)?)?;
 
     let fd = vcpu.fd();
@@ -691,7 +707,8 @@ fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError>
     Ok(PreparedVcpu {
         vcpu,
         state,
-        missing_msrs,
+        missing_msrs: sorted.missing,
+        msrs_left_out: sorted.left_out,
     })
 }
 

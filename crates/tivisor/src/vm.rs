@@ -31,7 +31,7 @@ use crate::range_map::AddressRange;
 use crate::saved::{Configuration, VcpuConfiguration};
 use crate::topology::{Topology, TopologyError};
 use crate::vcpu::Vcpu;
-use crate::vcpu_state::{MsrList, NewVcpus};
+use crate::vcpu_state::{HostMsrs, MsrList, NewVcpus};
 
 /// Why an operation on a VM failed.
 #[derive(Debug)]
@@ -184,8 +184,7 @@ struct VmResources {
 #[derive(Debug)]
 struct Offer {
     supported_cpuid: CpuId,
-    listed_msrs: Vec<u32>,
-    feature_msrs: Vec<u32>,
+    msrs: HostMsrs,
     tsc_deadline: bool,
 }
 
@@ -199,16 +198,9 @@ impl Offer {
         let supported_cpuid = kvm
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .map_err(kvm_error("read the supported CPUID"))?;
-        let listed_msrs = kvm
-            .get_msr_index_list()
-            .map_err(kvm_error("list the MSRs"))?;
-        let feature_msrs = kvm
-            .get_msr_feature_index_list()
-            .map_err(kvm_error("list the feature MSRs"))?;
         Ok(Self {
             supported_cpuid,
-            listed_msrs: listed_msrs.as_slice().to_vec(),
-            feature_msrs: feature_msrs.as_slice().to_vec(),
+            msrs: HostMsrs::read(kvm).map_err(kvm_error("list the MSRs"))?,
             tsc_deadline: kvm.check_extension(Cap::TscDeadlineTimer),
         })
     }
@@ -240,7 +232,7 @@ impl Offer {
         for (index, saved) in (0..).zip(vcpus) {
             let id = topology.apic_id(index);
             let saved = saved_cpuid(saved)?;
-            cpuid::check_offered(&saved, &self.cpuid(id, topology)?)
+            cpuid::check_saved(&saved, &self.cpuid(id, topology)?)
                 .map_err(|mismatch| VmError::SavedCpuid { vcpu: id, mismatch })?;
             check_addresses(addresses, &saved)?;
         }
@@ -576,7 +568,8 @@ impl Vm {
         let vcpus = (0..self.topology.vcpus())
             .map(|index| {
                 let id = self.topology.apic_id(index);
-                self.create_vcpu(id, &self.offer.cpuid(id, &self.topology)?)
+                let cpuid = self.offer.cpuid(id, &self.topology)?;
+                self.create_vcpu(id, &cpuid, &cpuid)
             })
             .map(|vcpu| vcpu.inspect(&mut created))
             .collect::<Result<Vec<_>, _>>()?;
@@ -613,7 +606,8 @@ impl Vm {
         let create = |(index, saved): (u32, &VcpuConfiguration)| {
             let id = self.topology.apic_id(index);
             let saved = saved_cpuid(saved)?;
-            let vcpu = self.create_vcpu(id, &saved)?;
+            let offered = self.offer.cpuid(id, &self.topology)?;
+            let vcpu = self.create_vcpu(id, &saved, &offered)?;
             let now = vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES);
             cpuid::check_kept(&saved, &now.map_err(kvm_error("read the CPUID"))?)
                 .map_err(|mismatch| VmError::SavedCpuid { vcpu: id, mismatch })?;
@@ -624,7 +618,8 @@ impl Vm {
         Ok(NewVcpus::new(vcpus))
     }
 
-    fn create_vcpu(&self, id: u32, cpuid: &CpuId) -> Result<Vcpu, VmError> {
+    /// `offered` is the CPUID that this vCPU would get if it had no saved one.
+    fn create_vcpu(&self, id: u32, cpuid: &CpuId, offered: &CpuId) -> Result<Vcpu, VmError> {
         let fd = self
             .resources
             .open
@@ -633,7 +628,7 @@ impl Vm {
             .map_err(kvm_error("create a vCPU"))?;
         fd.set_cpuid2(cpuid).map_err(kvm_error("set the CPUID"))?;
         let vm = VmKeepAlive(Arc::clone(&self.resources));
-        let msrs = MsrList::new(&self.offer.listed_msrs, &self.offer.feature_msrs, cpuid);
+        let msrs = MsrList::new(&self.offer.msrs, cpuid, offered);
         Vcpu::new(id, fd, vm, self.interrupts.clone(), msrs)
     }
 
@@ -726,6 +721,21 @@ mod tests {
         let mut byte = [0];
         ram.read(0x1000, &mut byte).unwrap();
         assert_eq!(byte, [7]);
+    }
+
+    /// A saved CPUID that this host has made itself is never refused, whatever the kernel.
+    #[test]
+    fn every_new_vcpu_could_be_restored() {
+        let host = Host::open().unwrap();
+        for vcpus in [1, 3, 64] {
+            let topology = Topology::one_package(vcpus);
+            let offer = Offer::new(&host, &topology).unwrap();
+            for id in (0..vcpus).map(|index| topology.apic_id(index)) {
+                let cpuid = offer.cpuid(id, &topology).unwrap();
+                let result = cpuid::check_saved(&cpuid, &cpuid);
+                assert_eq!(result, Ok(()), "vCPU {id} of {vcpus}");
+            }
+        }
     }
 
     /// Whether this process has another descriptor of the same open file. The numbers of

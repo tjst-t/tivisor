@@ -133,6 +133,12 @@ pub type AddSavedDevices<'a> =
     &'a mut dyn FnMut(&Vm, &mut PciRoot, &mut BusEditor) -> Result<(), DeviceError>;
 
 /// What a restore needs besides the [`SavedState`].
+///
+/// **Only one VM may continue from the same saved data.** The data can be restored again after a
+/// failure, or if the last VM has ended and nobody has seen what it did. But two VMs that have run
+/// would use the same random numbers, keys, IDs and addresses of the network, and both would write
+/// to the same disks. TiVisor cannot find that out, and the guest cannot either, because TiVisor has
+/// no VM Generation ID yet.
 pub struct RestoreConfig<'a> {
     /// The file with the RAM, which was saved with the state.
     ///
@@ -314,6 +320,9 @@ pub struct Restored {
     /// The MSRs that KVM has here and the saved data lack, each with the ID of its vCPU. They have
     /// their initial values. [`Event::MsrsNotSaved`] has them too.
     pub missing_msrs: Vec<(u32, u32)>,
+    /// The MSRs that the saved data have and KVM lacks here, each with the ID of its vCPU. Their
+    /// values were 0, and the guest does not notice. [`Event::MsrsLeftOut`] has them too.
+    pub msrs_left_out: Vec<(u32, u32)>,
 }
 
 /// What all steps have in common.
@@ -586,6 +595,7 @@ impl TimedVm {
                 clock,
                 timer_interrupts_added: vcpus.timer_interrupts_added.clone(),
                 missing_msrs: vcpus.missing_msrs.clone(),
+                msrs_left_out: vcpus.msrs_left_out.clone(),
             },
             common,
             vcpus,
@@ -678,6 +688,11 @@ impl CommittedVm {
                 msrs: restored.missing_msrs.clone(),
             });
         }
+        if !restored.msrs_left_out.is_empty() {
+            handle.send_event(Event::MsrsLeftOut {
+                msrs: restored.msrs_left_out.clone(),
+            });
+        }
         let (keep_alive, clock) = (vm.keep_alive(), restored.clock);
         // If KVM does not answer, its last answer counts.
         control.check_clock_later(move || clock.again(&keep_alive).unwrap_or(clock));
@@ -744,6 +759,7 @@ mod tests {
     use std::io;
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::FileExt;
+    use std::sync::mpsc::channel;
 
     use super::*;
     use crate::linux::{self, Kernel};
@@ -764,9 +780,9 @@ mod tests {
         }
     }
 
-    fn saved_vm() -> (SavedState, File) {
+    fn saved_vm(vcpus: u32) -> (SavedState, File) {
         let [state, ram] = [(); 2].map(|()| memory_file());
-        let topology = Topology::one_package(1);
+        let topology = Topology::one_package(vcpus);
         let mut image = linux::tests::image();
         // The guest jumps to itself, wherever it starts after the setup sectors.
         image[3 * 512..].as_chunks_mut().0.fill([0xeb, 0xfe]);
@@ -796,11 +812,23 @@ mod tests {
         (SavedState::from_bytes(&data).unwrap(), ram)
     }
 
+    fn commit(state: SavedState, ram: &File) -> CommittedVm {
+        let config = RestoreConfig {
+            ram,
+            ram_allocation: RamAllocation::OnDemand,
+            max_ram: RAM,
+            serial: Box::new(io::sink()),
+            add_devices: &mut |_, _, _| Ok(()),
+        };
+        let vm = PreparedVm::new(&Host::open().unwrap(), state, config, &|| false);
+        vm.unwrap().commit().unwrap()
+    }
+
     /// The RAM is small, and only the host seems to have less. If the check were missing, this
     /// test would not use up the memory of the host.
     #[test]
     fn a_restore_checks_the_available_memory_before_it_allocates_all_of_the_ram() {
-        let (state, ram) = saved_vm();
+        let (state, ram) = saved_vm(1);
         let restore = || {
             let config = RestoreConfig {
                 ram: &ram,
@@ -828,19 +856,40 @@ mod tests {
         assert_eq!(vm.restored.ram.allocation, RamAllocation::Prepared);
     }
 
+    /// KVM can change its mind when the vCPUs run. This VM pretends that KVM had said yes before.
+    #[test]
+    fn kvm_is_asked_about_the_clock_again_after_the_start() {
+        let (mut state, ram) = saved_vm(2);
+        state.contents.clocks.tsc[1] += 1_000_000_000;
+        let mut vm = commit(state, &ram);
+        let shared = ClockStatus {
+            same_tsc_offset: true,
+            kvm_has_one_clock: true,
+        };
+        assert_ne!(vm.restored.clock, shared);
+        vm.restored.clock = shared;
+        let RunningVm {
+            vcpus, mut control, ..
+        } = vm.start().unwrap();
+        let (sender, events) = channel();
+        control.on_event(move |event| drop(sender.send(event)));
+        thread::scope(|scope| {
+            scope.spawn(|| control.run());
+            let event = events.recv_timeout(TIMEOUT);
+            vcpus.end(TIMEOUT).unwrap();
+            let expected = ClockStatus {
+                kvm_has_one_clock: false,
+                ..shared
+            };
+            assert_eq!(event, Ok(Event::ClockNotShared(expected)));
+        });
+    }
+
     /// Without this, a level-triggered interrupt that had no receiver would never come again.
     #[test]
     fn interrupts_are_tried_again_only_after_the_start() {
-        let (state, ram) = saved_vm();
-        let config = RestoreConfig {
-            ram: &ram,
-            ram_allocation: RamAllocation::OnDemand,
-            max_ram: RAM,
-            serial: Box::new(io::sink()),
-            add_devices: &mut |_, _, _| Ok(()),
-        };
-        let vm = PreparedVm::new(&Host::open().unwrap(), state, config, &|| false);
-        let vm = vm.unwrap().commit().unwrap();
+        let (state, ram) = saved_vm(1);
+        let vm = commit(state, &ram);
         assert!(vm.vm().interrupts().is_stopped());
         let RunningVm {
             vcpus, control, vm, ..
