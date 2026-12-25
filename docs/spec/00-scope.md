@@ -18,7 +18,7 @@ TiVisor（x86 の IaaS 向け VMM）の、製品全体で必要になる機能�
 
 ## 2. 機能の一覧
 
-採否の案：必須＝最初の正式版に入れる、後期＝構造だけ先に考えておく、互換＝BIOS や古い OS に対応する VM だけ。
+採否の案：必須＝製品として必ず作る、後期＝構造だけ先に考えておく、互換＝BIOS や古い OS に対応する VM だけ。必須でも、最初の公開版に入るとは限らない。公開版ごとの範囲は 4 章に書く。
 
 ### 回 2：ファームウェアと起動の信頼性
 
@@ -107,3 +107,19 @@ TiVisor（x86 の IaaS 向け VMM）の、製品全体で必要になる機能�
 - [Windows 11 の要件（Microsoft）](https://learn.microsoft.com/en-us/windows/whats-new/windows-11-requirements)
 - [QEMU の uefi-vars の文書](https://www.qemu.org/docs/master/devel/uefi-vars.html)：変数の管理をホスト側に移し、SMM を不要にする方式。ホスト側の攻撃対象は広がる
 - [Cloud Hypervisor の Windows の文書](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/windows.md)：以前は、TPM 2.0 を付けた Windows 11 の動作は実証できていないとの注意があった。原因は修正され、注意は v55.0 で削除された。ただし、試験は Windows Server 2025 で行われている
+
+## 4. 公開版ごとの範囲
+
+**決定済み：** 最初の公開版は、次の範囲に絞る。早く使えるようにし、確かめる組み合わせを減らすためである。
+
+| 最初の公開版に入れる | 後の公開版で作る |
+|---|---|
+| UEFI で起動する Linux、Linux の直接起動 | Windows、TPM 2.0 |
+| virtio のディスクとネットワーク | ライブマイグレーション |
+| 保存と復元 | GPU の直接割り当て |
+| 1 台を起動するコマンドと、そのプロセスの隔離 | BIOS 用の既存イメージ |
+
+- 後の公開版の機能を、作らないという意味ではない。設計では、後から足せるようにしておく。
+- **Windows での確認だけは先に行う。** 既存の QEMU で、ファームウェアと装置の構成を試す（[第 2 回の設計案](03-firmware-boot/03-design.md)の 5.1）。後で合わないと分かると、割り込みや保存データの形式まで直すことになるためである。
+- 保存と復元の操作は、1 台の VMM の管理 API（ソケット）として作る。API の最小版を先に作る。
+- まだ決めていないもの：Secure Boot を最初の公開版に含めるか、管理デーモンを含めるか、対象の Linux の一覧、互換性の約束を始める時期。
