@@ -8,12 +8,13 @@
 
 use std::fmt;
 use std::io;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::bus::Bus;
-use crate::control::ControlHandle;
+use crate::control::{ControlHandle, Event};
 use crate::on_panic;
 use crate::stop::{REPEAT, StopHandle};
 use crate::vcpu::{AbnormalExit, ExitReason, Stop, Vcpu, keep_causes};
@@ -121,6 +122,10 @@ impl Shared {
         }
         drop(state);
         self.goal_changed.notify_all();
+        if goal == Goal::End {
+            // Whoever waits for something else can stop that now.
+            self.phase_changed.notify_all();
+        }
         if goal != Goal::Run {
             // After the goal, because a vCPU withdraws the request only when it sees the
             // goal to run.
@@ -133,10 +138,8 @@ impl Shared {
         self.stops.iter().for_each(StopHandle::request);
     }
 
-    /// Waits until every vCPU is in `phase`.
-    fn wait_for(&self, phase: Phase, timeout: Duration) -> Result<(), ThreadsError> {
-        // Without a deadline if it is too far away for the clock.
-        let deadline = Instant::now().checked_add(timeout);
+    /// Waits until every vCPU is in `phase`. Without a deadline, there is no limit.
+    fn wait_for(&self, phase: Phase, deadline: Option<Instant>) -> Result<(), ThreadsError> {
         let mut state = self.lock();
         loop {
             if state.goal == Goal::End && phase != Phase::Ended {
@@ -150,7 +153,7 @@ impl Shared {
             if missing.is_empty() {
                 return Ok(());
             }
-            let left = deadline.map_or(REPEAT, |d| d.saturating_duration_since(Instant::now()));
+            let left = time_left(deadline);
             if left.is_zero() {
                 let ids = missing.into_iter().map(|i| self.ids[i]);
                 return Err(ThreadsError::NoAnswer(ids.collect()));
@@ -195,6 +198,11 @@ impl Shared {
             }
         }
     }
+}
+
+/// How long to wait until the next look, which is 0 after the deadline.
+fn time_left(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(REPEAT, |d| d.saturating_duration_since(Instant::now()))
 }
 
 /// Ends all vCPUs when one has ended, also when a device panicked.
@@ -423,9 +431,9 @@ impl VcpuThreads {
         }
     }
 
-    /// Lets another thread end all vCPUs. It keeps the VM alive.
-    pub(crate) fn end_request(&self) -> EndRequest {
-        EndRequest(Arc::clone(&self.shared))
+    /// Lets other threads control the vCPUs. It keeps the VM alive.
+    pub(crate) fn handle(&self) -> ThreadsHandle {
+        ThreadsHandle(Arc::clone(&self.shared))
     }
 
     pub(crate) fn failures(&self) -> Arc<Failures> {
@@ -435,7 +443,9 @@ impl VcpuThreads {
     /// Lets all vCPUs run. Returns when all of them have left the pause.
     pub fn resume(&mut self, timeout: Duration) -> Result<(), ThreadsError> {
         self.shared.set_goal(Goal::Run);
-        self.shared.wait_for(Phase::Running, timeout)
+        // Without a deadline if it is too far away for the clock.
+        let deadline = Instant::now().checked_add(timeout);
+        self.shared.wait_for(Phase::Running, deadline)
     }
 
     /// Stops all vCPUs. When this returns, none of them has a pending access, and all
@@ -446,8 +456,9 @@ impl VcpuThreads {
     /// [`ThreadsError::NoAnswer`] the request is still valid, so the owner can wait again
     /// with another call, resume, or end.
     pub fn pause(&mut self, timeout: Duration) -> Result<Paused<'_>, ThreadsError> {
+        let deadline = Instant::now().checked_add(timeout);
         self.shared.set_goal(Goal::Pause);
-        self.shared.wait_for(Phase::Paused, timeout)?;
+        self.shared.wait_for(Phase::Paused, deadline)?;
         Ok(Paused(&self.shared))
     }
 
@@ -458,7 +469,8 @@ impl VcpuThreads {
     pub fn end(mut self, timeout: Duration) -> Result<Ended, NotEnded> {
         self.shared.set_goal(Goal::End);
         // The phases tell the result too, and a thread can end just after the deadline.
-        let _ = self.shared.wait_for(Phase::Ended, timeout);
+        let deadline = Instant::now().checked_add(timeout);
+        let _ = self.shared.wait_for(Phase::Ended, deadline);
         let phases = self.shared.lock().phases.clone();
         let mut left = Vec::new();
         let mut ended = Ended {
@@ -493,13 +505,79 @@ impl VcpuThreads {
     }
 }
 
-/// Asks all vCPUs of a [`VcpuThreads`] to end.
-pub(crate) struct EndRequest(Arc<Shared>);
+/// Controls the vCPUs of a [`VcpuThreads`] from any thread. Only the functions whose names say
+/// so wait, and these must not be called on the control thread.
+///
+/// The threads do not count who has asked for a pause. The callers have to agree on that.
+#[derive(Clone)]
+pub(crate) struct ThreadsHandle(Arc<Shared>);
 
-impl EndRequest {
-    /// Does not wait. The owner still has to call [`VcpuThreads::end`].
-    pub(crate) fn send(&self) {
+impl ThreadsHandle {
+    /// Asks all vCPUs to end. The owner still has to call [`VcpuThreads::end`].
+    pub(crate) fn end(&self) {
         self.0.set_goal(Goal::End);
+    }
+
+    /// Whether the vCPUs have to end, for any reason.
+    pub(crate) fn is_ending(&self) -> bool {
+        self.0.lock().goal == Goal::End
+    }
+
+    /// Asks all vCPUs to pause.
+    pub(crate) fn pause(&self) {
+        self.0.set_goal(Goal::Pause);
+    }
+
+    /// Lets all vCPUs run.
+    pub(crate) fn run(&self) {
+        self.0.set_goal(Goal::Run);
+    }
+
+    /// Whether all vCPUs are paused, and stay so until somebody changes that.
+    pub(crate) fn is_paused(&self) -> bool {
+        let state = self.0.lock();
+        state.goal == Goal::Pause && state.phases.iter().all(|p| *p == Phase::Paused)
+    }
+
+    /// Waits until all vCPUs are paused.
+    pub(crate) fn wait_until_paused(&self, deadline: Option<Instant>) -> Result<(), ThreadsError> {
+        self.0.wait_for(Phase::Paused, deadline)
+    }
+
+    /// Waits until the control thread has handled everything that vCPUs and devices have sent
+    /// to it until now (S-L1). The error is `Disconnected` if the vCPUs have to end.
+    pub(crate) fn wait_for_control(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<(), RecvTimeoutError> {
+        let answer = match &self.0.lock().control {
+            Some(control) => control.ask_for_answer(),
+            None => return Err(RecvTimeoutError::Disconnected),
+        };
+        loop {
+            let left = time_left(deadline);
+            match answer.recv_timeout(left.min(REPEAT)) {
+                // The control thread can be blocked, and then does not end soon.
+                Err(RecvTimeoutError::Timeout) if self.is_ending() => {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                Err(RecvTimeoutError::Timeout) if !left.is_zero() => {}
+                result => return result,
+            }
+        }
+    }
+
+    /// Waits until all vCPUs have left the pause.
+    pub(crate) fn wait_until_running(&self, deadline: Option<Instant>) -> Result<(), ThreadsError> {
+        self.0.wait_for(Phase::Running, deadline)
+    }
+
+    /// Lets the control thread send an event, before it handles anything that a vCPU asks for
+    /// later. Nothing happens if the vCPUs have to end.
+    pub(crate) fn send_event(&self, event: Event) {
+        if let Some(control) = &self.0.lock().control {
+            control.send_event(event);
+        }
     }
 
     /// To repeat the request later, beginning now.

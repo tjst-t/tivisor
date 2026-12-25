@@ -149,7 +149,7 @@ const BLOCK: u16 = 0x310;
 const NEXT: u16 = 0x311;
 
 /// What the read of [`NEXT`] does.
-enum Next {
+pub(super) enum Next {
     /// The guest turns MMCONFIG off. The control thread then waits for all accesses.
     MoveDevices,
     /// The device asks for this change.
@@ -218,17 +218,17 @@ impl PciFunction for Watched {
 
 /// A VM in which a device blocks vCPU 0, and two others wait for the test. The threads of a
 /// test that failed can be left.
-struct Blocked {
-    handle: MachineHandle,
-    result: Receiver<Result<End, MachineError>>,
-    events: Receiver<Event>,
+pub(super) struct Blocked {
+    pub(super) handle: MachineHandle,
+    pub(super) result: Receiver<Result<End, MachineError>>,
+    pub(super) events: Receiver<Event>,
     updates: Receiver<()>,
-    next: Option<Sender<Next>>,
-    unblock: Sender<()>,
+    pub(super) next: Option<Sender<Next>>,
+    pub(super) unblock: Sender<()>,
 }
 
 impl Blocked {
-    fn new(timeout: Duration) -> Self {
+    pub(super) fn new(timeout: Duration) -> Self {
         // Enables the x2APIC mode, sends INIT and SIPI to the others, and reads `BLOCK`.
         const FIRST: &[u8] = &[
             0xb9, 0x1b, 0x00, 0x00, 0x00, // mov ecx, 0x1b
@@ -334,7 +334,7 @@ impl Blocked {
         self.last(Next::Ask(change));
     }
 
-    fn last(&mut self, what: Next) {
+    pub(super) fn last(&mut self, what: Next) {
         self.next.take().unwrap().send(what).unwrap();
     }
 

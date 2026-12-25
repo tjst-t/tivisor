@@ -456,7 +456,7 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
     let mut last_reset: Option<Instant> = None;
     move |event| {
         let text = match event {
-            Event::Started(_) => return,
+            Event::Started(_) | Event::Paused | Event::Resumed => return,
             Event::Reset(reason) => {
                 if last_reset.is_some_and(|last| last.elapsed() < RESET_INTERVAL) {
                     return;
@@ -475,6 +475,12 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
                 "warning: cannot check whether the host has enough memory for the guest RAM: \
                  {error}; without it, the host can end this or another process"
             ),
+            Event::ClockNotShared(_) => {
+                "warning: the vCPUs do not share one clock, so the time of \
+                                         the guest can go back; is the clocksource of the host \
+                                         the TSC?"
+                    .into()
+            }
             Event::SleepIgnored { sleep_type } => {
                 format!("warning: ignored a request of the guest for sleep type {sleep_type}")
             }

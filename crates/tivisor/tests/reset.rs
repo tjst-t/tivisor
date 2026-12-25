@@ -10,7 +10,9 @@ use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::control::{Event, ResetReason, VcpuThread};
 use tivisor::host::Host;
 use tivisor::linux::BootError;
-use tivisor::machine::{Config, DeviceError, End, Machine, MachineError, PowerButtonError};
+use tivisor::machine::{
+    Config, DeviceError, End, Machine, MachineError, PowerButtonError, VmState,
+};
 use tivisor::pci::{
     FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion,
 };
@@ -517,6 +519,26 @@ fn the_power_button_works_after_a_reset() {
         assert_ne!(guest.in32(0x600) & PRESSED, 0);
         guest.out32(0x600, PRESSED);
     }
+    power_off(guest);
+}
+
+/// Whoever wants to end a paused VM can ask the guest. It learns that after the pause, but only
+/// if it has enabled the button.
+#[test]
+fn a_paused_guest_can_be_asked_to_turn_its_power_off() {
+    const PRESSED: u32 = 1 << 8;
+    let mut guest = Remote::new(1);
+    let handle = guest.handle.clone();
+    handle.pause(TIMEOUT).unwrap();
+    assert_eq!(handle.ask_to_turn_off(), Err(PowerButtonError::NotEnabled));
+    handle.resume(TIMEOUT).unwrap();
+    assert_eq!(guest.in32(0x600) & PRESSED, 0);
+    guest.out8(PM1_ENABLE + 1, 1);
+    handle.pause(TIMEOUT).unwrap();
+    assert_eq!(handle.ask_to_turn_off(), Ok(0));
+    assert_eq!(handle.state(), VmState::Paused);
+    handle.resume(TIMEOUT).unwrap();
+    assert_ne!(guest.in32(0x600) & PRESSED, 0);
     power_off(guest);
 }
 

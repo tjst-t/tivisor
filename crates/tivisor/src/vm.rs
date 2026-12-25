@@ -479,6 +479,12 @@ impl Vm {
         ClockStatus::read(&self.resources.open.fd, &offsets)
     }
 
+    /// As `clock_status`, for all vCPUs, which have not run yet.
+    pub(crate) fn initial_clock_status(&self, vcpus: &[Vcpu]) -> Result<ClockStatus, VmError> {
+        let offsets: Result<Vec<_>, _> = vcpus.iter().map(Vcpu::tsc_offset).collect();
+        ClockStatus::read(&self.resources.open.fd, &offsets?)
+    }
+
     /// As [`Self::create_vcpus`], for vCPUs that get a saved state (S-L2).
     pub fn create_vcpus_to_restore(&self) -> Result<NewVcpus, VmError> {
         Ok(NewVcpus::new(self.create_vcpus()?))

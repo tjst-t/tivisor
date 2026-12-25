@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
+use crate::clock::ClockStatus;
 use crate::devices::Devices;
 use crate::ending::Ending;
 pub use crate::host_work::WaitCause;
@@ -55,6 +56,9 @@ type Reply = mpsc::Sender<()>;
 enum Request {
     Change(ConfigChange, Reply),
     AllowDelays(bool),
+    Event(Event),
+    /// Answer, without anything to do. All requests before this one are then handled.
+    Answer(Reply),
     /// Look again at what is waited for, and whether the VM ends.
     Wake,
 }
@@ -125,6 +129,19 @@ impl ControlHandle {
     pub fn allow_delays(&self, allowed: bool) {
         // Without a control thread nobody waits.
         let _ = self.requests.send(Request::AllowDelays(allowed));
+    }
+
+    /// Lets the control thread send an event, in the order of the requests.
+    pub(crate) fn send_event(&self, event: Event) {
+        let _ = self.requests.send(Request::Event(event));
+    }
+
+    /// The result gets an answer when the control thread has handled all requests until now. It
+    /// is disconnected if the VM ends first.
+    pub(crate) fn ask_for_answer(&self) -> mpsc::Receiver<()> {
+        let (reply, answer) = mpsc::channel();
+        let _ = self.requests.send(Request::Answer(reply));
+        answer
     }
 
     /// From now on, a request that would have to wait ends with [`Outcome::Terminated`]
@@ -290,6 +307,14 @@ pub enum Event {
         /// What the host said.
         error: String,
     },
+    /// The vCPUs do not share one clock, so the time of the guest can go back (S-T1). This is
+    /// sent once, before the VM starts, and not again after a reset.
+    ClockNotShared(ClockStatus),
+    /// All vCPUs are paused ([`MachineHandle::pause`](crate::machine::MachineHandle::pause)).
+    /// This can come after that function has returned. It is missing if the pause failed.
+    Paused,
+    /// The vCPUs continue after a pause. This is sent before anything that the guest does then.
+    Resumed,
     /// The VM was reset. A new one starts next, after a delay if there were many resets.
     ///
     /// If the new one cannot be created, [`Self::DeviceFailed`] of the old one can still follow.
@@ -348,6 +373,8 @@ pub(crate) struct Limits {
     unknown_event: bool,
     /// Whether [`Event::AvailableMemoryUnknown`] was sent.
     available_event: bool,
+    /// Whether [`Event::ClockNotShared`] was sent.
+    clock_event: bool,
     /// Whether [`Event::SleepIgnored`] was sent.
     sleep_event: bool,
     /// Whether [`Event::SignalNotSent`] was sent.
@@ -372,6 +399,7 @@ impl Limits {
             missing_event: false,
             unknown_event: false,
             available_event: false,
+            clock_event: false,
             sleep_event: false,
             signal_event: false,
             last_failures: None,
@@ -398,6 +426,13 @@ impl Limits {
         };
         if !std::mem::replace(sent, true) {
             (self.on_event)(event(status.clone()));
+        }
+    }
+
+    /// Reports that the vCPUs do not share one clock, but only the first time.
+    pub(crate) fn report_clock(&mut self, status: ClockStatus) {
+        if !status.is_common() && !std::mem::replace(&mut self.clock_event, true) {
+            (self.on_event)(Event::ClockNotShared(status));
         }
     }
 
@@ -667,6 +702,11 @@ impl Control {
                 Ok(Request::Change(ConfigChange::Reset, _)) => return ControlEnd::ResetRequested,
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,
                 Ok(Request::AllowDelays(allowed)) => self.delays_allowed = allowed,
+                Ok(Request::Event(event)) => self.send_event(event),
+                Ok(Request::Answer(reply)) => {
+                    // Nobody waits for the answer if the time is over.
+                    let _ = reply.send(());
+                }
                 Ok(Request::Wake) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return ControlEnd::Unused,
