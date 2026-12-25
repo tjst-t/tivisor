@@ -36,6 +36,8 @@ pub mod host;
 mod host_work;
 pub mod interrupts;
 mod ioapic;
+#[expect(dead_code, unused_imports, reason = "used when the VMM has a socket")]
+mod json;
 pub mod linux;
 pub mod machine;
 mod memory;
