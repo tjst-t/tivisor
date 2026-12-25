@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use tivisor::control::Event;
 use tivisor::host::Host;
-use tivisor::machine::{Config, End, Machine};
+use tivisor::linux::Kernel;
+use tivisor::machine::{BootSource, Config, End, Machine};
 use tivisor::pci::PciRoot;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
@@ -232,14 +233,12 @@ fn linux_restarts_for_a_long_time() {
     // More than the text of one boot, so that this is allocated only once.
     const OUTPUT: usize = 1 << 20;
     output.0.lock().unwrap().reserve(OUTPUT);
-    let mut config = Config::new(
-        Topology::one_package(4),
-        256 << 20,
-        kernel(),
-        Duration::ZERO,
-    );
-    config.initramfs = reboot_initramfs();
-    config.command_line = b"console=ttyS0 panic=-1".to_vec();
+    let boot = BootSource::Kernel(Kernel {
+        image: kernel(),
+        initramfs: reboot_initramfs(),
+        command_line: b"console=ttyS0 panic=-1".to_vec(),
+    });
+    let mut config = Config::new(Topology::one_package(4), 256 << 20, boot, Duration::ZERO);
     config.serial = Box::new(output.clone());
     config.on_event = Box::new(move |event| {
         // The second one depends on the host.
@@ -339,11 +338,12 @@ fn measure_the_time_of_a_reset() {
                 config.ram = ram;
                 config.ram_allocation = allocation;
                 // As large as Linux.
-                let start = config.kernel.len();
-                config.kernel.resize(size, 1);
+                let mut image = remote::image();
+                assert!(image.len() < size);
+                image.resize(size, 1);
                 let paragraphs = ((size - 3 * 512) / 16) as u32;
-                assert!(start < size);
-                config.kernel[0x1f4..0x1f8].copy_from_slice(&paragraphs.to_le_bytes());
+                image[0x1f4..0x1f8].copy_from_slice(&paragraphs.to_le_bytes());
+                config.boot = BootSource::Kernel(Kernel::new(image));
             }));
             guest.wait_for_start();
             // Later ones would have to wait.

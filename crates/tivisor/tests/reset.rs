@@ -9,9 +9,10 @@ use tivisor::bus::{BusEditor, ConfigChange, Device};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::control::{Event, ResetReason, VcpuThread};
 use tivisor::host::Host;
-use tivisor::linux::BootError;
+use tivisor::linux::{BootError, Kernel};
 use tivisor::machine::{
-    Config, DeviceError, End, Machine, MachineError, OperationError, PowerButtonError, VmState,
+    BootSource, Config, DeviceError, End, Machine, MachineError, OperationError, PowerButtonError,
+    VmState,
 };
 use tivisor::pci::{
     FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion,
@@ -1460,12 +1461,8 @@ fn a_warning_about_the_guest_is_not_repeated_after_a_reset() {
 #[test]
 fn a_wrong_configuration_is_found_before_the_start() {
     let error = |change: fn(&mut Config)| {
-        let mut config = Config::new(
-            Topology::one_package(1),
-            RAM,
-            remote::image(),
-            Duration::ZERO,
-        );
+        let boot = BootSource::Kernel(Kernel::new(remote::image()));
+        let mut config = Config::new(Topology::one_package(1), RAM, boot, Duration::ZERO);
         config.serial = Box::new(Output::default());
         change(&mut config);
         let result = Machine::new(Host::open().unwrap(), config);
@@ -1476,7 +1473,7 @@ fn a_wrong_configuration_is_found_before_the_start() {
     assert!(matches!(result, Layout(_)), "{result}");
     let result = error(|c| c.topology = Topology::one_package(0));
     assert!(matches!(result, Vm(_)), "{result}");
-    let result = error(|c| c.kernel.clear());
+    let result = error(|c| c.boot = BootSource::Kernel(Kernel::new(Vec::new())));
     assert!(
         matches!(result, Boot(BootError::InvalidKernel(_))),
         "{result}"
@@ -1489,14 +1486,12 @@ fn linux_reboots(option: &str, reason: ResetReason) {
     let output = Output::default();
     let (sender, events) = std::sync::mpsc::channel();
     let command_line = format!("console=ttyS0 panic=-1 {option}");
-    let mut config = Config::new(
-        Topology::one_package(4),
-        256 << 20,
-        kernel(),
-        Duration::ZERO,
-    );
-    config.initramfs = reboot_initramfs();
-    config.command_line = command_line.into_bytes();
+    let boot = BootSource::Kernel(Kernel {
+        image: kernel(),
+        initramfs: reboot_initramfs(),
+        command_line: command_line.into_bytes(),
+    });
+    let mut config = Config::new(Topology::one_package(4), 256 << 20, boot, Duration::ZERO);
     config.serial = Box::new(output.clone());
     config.on_event = Box::new(move |event| {
         // The second one depends on the host.

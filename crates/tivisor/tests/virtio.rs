@@ -13,7 +13,8 @@ use tivisor::bus::{ConfigChange, DeviceBus};
 use tivisor::config_space::Decoding;
 use tivisor::control::{Control, Event, ResetReason};
 use tivisor::host::Host;
-use tivisor::machine::{Config, End, Machine};
+use tivisor::linux::Kernel;
+use tivisor::machine::{BootSource, Config, End, Machine};
 use tivisor::pci::{
     DeviceState, FailureReporter, IoCompletion, PciFunction, PciRoot, Saveable, SlowOperations,
     StopCompletion,
@@ -328,14 +329,12 @@ fn linux_reads_random_numbers() {
     let for_devices = counts.clone();
     let program = elf(rng_init());
     let module = virtio_rng_module();
-    let mut config = Config::new(
-        Topology::one_package(2),
-        256 << 20,
-        kernel(),
-        Duration::ZERO,
-    );
-    config.initramfs = cpio_files(&[("init", &program), ("virtio-rng", &module)]);
-    config.command_line = b"console=ttyS0 panic=-1".to_vec();
+    let boot = BootSource::Kernel(Kernel {
+        image: kernel(),
+        initramfs: cpio_files(&[("init", &program), ("virtio-rng", &module)]),
+        command_line: b"console=ttyS0 panic=-1".to_vec(),
+    });
+    let mut config = Config::new(Topology::one_package(2), 256 << 20, boot, Duration::ZERO);
     config.serial = Box::new(output.clone());
     config.add_devices = Box::new(move |vm, root, _| {
         let thread = DeviceThread::new()?;
@@ -652,16 +651,14 @@ impl Write for MovesDevices {
 fn linux_reads_random_numbers_after_moves() {
     let output = Output::default();
     let (sender, events) = channel();
-    let mut config = Config::new(
-        Topology::one_package(1),
-        MOVING_RAM,
-        kernel(),
-        Duration::ZERO,
-    );
     let program = elf(rng_init());
     let module = virtio_rng_module();
-    config.initramfs = cpio_files(&[("init", &program), ("virtio-rng", &module)]);
-    config.command_line = b"console=ttyS0 panic=-1".to_vec();
+    let boot = BootSource::Kernel(Kernel {
+        image: kernel(),
+        initramfs: cpio_files(&[("init", &program), ("virtio-rng", &module)]),
+        command_line: b"console=ttyS0 panic=-1".to_vec(),
+    });
+    let mut config = Config::new(Topology::one_package(1), MOVING_RAM, boot, Duration::ZERO);
     let devices = Arc::new(Mutex::new(Vec::new()));
     let failures = Arc::new(AtomicU32::new(0));
     config.serial = Box::new(MovesDevices {

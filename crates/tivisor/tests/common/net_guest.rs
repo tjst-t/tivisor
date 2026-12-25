@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use tivisor::control::{Event, ResetReason};
 use tivisor::host::Host;
-use tivisor::machine::{AddDevices, Config, End, Machine, MachineError, MachineHandle};
+use tivisor::linux::Kernel;
+use tivisor::machine::{AddDevices, BootSource, Config, End, Machine, MachineError, MachineHandle};
 use tivisor::topology::Topology;
 
 use super::boot::{cpio, elf, has_no_problems, kernel, program_output};
@@ -81,9 +82,12 @@ impl Guest {
         let output = Output::default();
         let (sender, events) = channel();
         let topology = Topology::one_package(2);
-        let mut config = Config::new(topology, 256 << 20, kernel(), Duration::ZERO);
-        config.initramfs = initramfs();
-        config.command_line = command_line(role).into_bytes();
+        let boot = BootSource::Kernel(Kernel {
+            image: kernel(),
+            initramfs: initramfs(),
+            command_line: command_line(role).into_bytes(),
+        });
+        let mut config = Config::new(topology, 256 << 20, boot, Duration::ZERO);
         config.serial = Box::new(output.clone());
         config.add_devices = add_devices;
         config.on_event = Box::new(move |event| {

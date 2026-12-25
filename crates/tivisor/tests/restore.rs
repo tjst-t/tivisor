@@ -24,7 +24,8 @@ use tivisor::clock::ClockState;
 use tivisor::config_space::Decoding;
 use tivisor::control::{ControlEnd, Event};
 use tivisor::host::Host;
-use tivisor::machine::{Config, DeviceError, End, Machine};
+use tivisor::linux::Kernel;
+use tivisor::machine::{BootSource, Config, DeviceError, End, Machine};
 use tivisor::pci::{
     FailureReporter, IoCompletion, PciFunction, PciNotRestored, PciRoot, Saveable, SlowOperations,
     StopCompletion,
@@ -117,8 +118,8 @@ fn check_numbers(output: &[u8], next: u8) -> u8 {
 fn save_small(vcpus: u32, files: &Files) -> (SavedState, u8) {
     let output = Output::default();
     let topology = Topology::one_package(vcpus);
-    let image = boot::bzimage(counts());
-    let mut config = Config::new(topology, SMALL_RAM, image, Duration::ZERO);
+    let boot = BootSource::Kernel(Kernel::new(boot::bzimage(counts())));
+    let mut config = Config::new(topology, SMALL_RAM, boot, Duration::ZERO);
     config.serial = Box::new(output.clone());
     config.add_devices = Box::new(|vm, root, _| add_rng(vm, root));
     let mut machine = Machine::new(host(), config).unwrap();

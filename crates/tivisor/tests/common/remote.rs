@@ -15,7 +15,10 @@ use tivisor::address_map::AddressMap;
 use tivisor::bus::{BusEditor, ConfigChange, Device};
 use tivisor::control::Event;
 use tivisor::host::Host;
-use tivisor::machine::{Config, DeviceError, End, Machine, MachineError, MachineHandle};
+use tivisor::linux::Kernel;
+use tivisor::machine::{
+    BootSource, Config, DeviceError, End, Machine, MachineError, MachineHandle,
+};
 use tivisor::pci::PciRoot;
 use tivisor::topology::Topology;
 use tivisor::vm::Vm;
@@ -259,7 +262,8 @@ impl Remote {
         let (sender, events) = mpsc::channel();
         let output = Output::default();
         let for_devices = Arc::clone(&link);
-        let mut config = Config::new(Topology::one_package(vcpus), RAM, image(), Duration::ZERO);
+        let boot = BootSource::Kernel(Kernel::new(image()));
+        let mut config = Config::new(Topology::one_package(vcpus), RAM, boot, Duration::ZERO);
         config.serial = Box::new(output.clone());
         config.add_devices = Box::new(move |vm, root, editor| {
             let ports = Ports {

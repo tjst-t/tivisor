@@ -28,7 +28,7 @@ use crate::ending::{END_TIMEOUT, Ending};
 use crate::host::Host;
 use crate::host_work::UnfinishedIo;
 use crate::limit::Limit;
-use crate::linux::{self, BootError, LinuxBoot};
+use crate::linux::{self, BootError, Kernel};
 use crate::pci::PciRoot;
 use crate::power::PowerManagement;
 use crate::rtc::{Battery, Rtc};
@@ -67,7 +67,30 @@ pub type DeviceError = Box<dyn Error + Send + Sync>;
 pub type AddDevices =
     Box<dyn FnMut(&Vm, &mut PciRoot, &mut BusEditor) -> Result<(), DeviceError> + Send>;
 
-/// A VM that boots Linux without firmware.
+/// How a VM starts, at first and after each reset (D-17).
+#[non_exhaustive]
+pub enum BootSource {
+    /// Boots Linux without firmware.
+    Kernel(Kernel),
+}
+
+impl BootSource {
+    /// Finds the errors of [`Self::load`] that do not depend on the VM, before there is one.
+    fn check(&self, map: &AddressMap) -> Result<(), BootError> {
+        match self {
+            Self::Kernel(kernel) => linux::check(map, &kernel.source()),
+        }
+    }
+
+    /// Prepares the RAM and all vCPUs of a new VM for the start. The devices must be complete.
+    fn load(&self, vm: &Vm, vcpus: &mut [Vcpu]) -> Result<(), BootError> {
+        match self {
+            Self::Kernel(kernel) => linux::boot(vm, vcpus, &kernel.source()),
+        }
+    }
+}
+
+/// What a VM consists of.
 ///
 /// [`Self::new`] creates it, and the caller then changes what it wants. More fields can follow
 /// in later versions.
@@ -79,12 +102,8 @@ pub struct Config {
     pub ram: u64,
     /// How the RAM is allocated, also after each reset.
     pub ram_allocation: RamAllocation,
-    /// The bzImage.
-    pub kernel: Vec<u8>,
-    /// The initramfs. Empty for none.
-    pub initramfs: Vec<u8>,
-    /// The command line, without a terminating zero.
-    pub command_line: Vec<u8>,
+    /// How the VM starts.
+    pub boot: BootSource,
     /// Receives what the guest sends to COM1, under the conditions of [`Serial`]. The
     /// output of all VMs follows each other here.
     pub serial: Box<dyn Write + Send>,
@@ -105,20 +124,18 @@ pub struct Config {
 }
 
 impl Config {
-    /// A VM with these vCPUs, bytes of RAM and bzImage, and nothing that is optional: its RAM is
+    /// A VM with these vCPUs, bytes of RAM and start, and nothing that is optional: its RAM is
     /// allocated on demand, its clock is that of the host, the output and the events are
     /// dropped, and there are no other devices.
     ///
     /// `failure_timeout` has no default, because the right value depends on who can react to a
     /// failure ([`Self::failure_timeout`]).
-    pub fn new(topology: Topology, ram: u64, kernel: Vec<u8>, failure_timeout: Duration) -> Self {
+    pub fn new(topology: Topology, ram: u64, boot: BootSource, failure_timeout: Duration) -> Self {
         Self {
             topology,
             ram,
             ram_allocation: RamAllocation::OnDemand,
-            kernel,
-            initramfs: Vec::new(),
-            command_line: Vec::new(),
+            boot,
             serial: Box::new(io::sink()),
             clock_offset: 0,
             failure_timeout,
@@ -1264,24 +1281,12 @@ struct Plan {
     map: AddressMap,
     topology: Topology,
     ram_allocation: RamAllocation,
-    kernel: Vec<u8>,
-    initramfs: Vec<u8>,
-    command_line: Vec<u8>,
+    boot: BootSource,
     serial: Output,
     add_devices: AddDevices,
 }
 
 impl Plan {
-    fn linux(&self) -> LinuxBoot<'_> {
-        LinuxBoot {
-            kernel: &self.kernel,
-            initramfs: &self.initramfs,
-            command_line: &self.command_line,
-            // Nothing restores or copies a VM yet, so it would never change.
-            generation_id: None,
-        }
-    }
-
     /// Builds a VM up to the point where only its vCPUs have to start. If this fails, the
     /// next stage is returned too. It also fails if `canceled` returns true while the RAM is
     /// prepared.
@@ -1333,7 +1338,7 @@ impl Plan {
         (self.add_devices)(vm, &mut root, &mut editor)?;
         root.configure(&self.map)?;
         root.attach(&mut editor)?;
-        linux::boot(vm, &mut vcpus, &self.linux())?;
+        self.boot.load(vm, &mut vcpus)?;
         // It never changes, so nobody has to ask for it while the VM runs.
         let configuration = vcpus.iter().map(|vcpu| {
             let cpuid = vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES);
@@ -1417,13 +1422,11 @@ impl Machine {
             map,
             topology: config.topology,
             ram_allocation: config.ram_allocation,
-            kernel: config.kernel,
-            initramfs: config.initramfs,
-            command_line: config.command_line,
+            boot: config.boot,
             serial: Output(Arc::new(Mutex::new(config.serial))),
             add_devices: config.add_devices,
         };
-        linux::check(&plan.map, &plan.linux())?;
+        plan.boot.check(&plan.map)?;
         let kept = Kept {
             battery: Battery::new(config.clock_offset),
             limits: Limits::new(config.on_event),
@@ -1904,9 +1907,7 @@ mod tests {
                 host,
                 topology: Topology::one_package(1),
                 ram_allocation: RamAllocation::Prepared,
-                kernel: Vec::new(),
-                initramfs: Vec::new(),
-                command_line: Vec::new(),
+                boot: BootSource::Kernel(Kernel::new(Vec::new())),
                 serial: Output(Arc::new(Mutex::new(Box::new(io::sink())))),
                 add_devices: Box::new(|_, _, _| Ok(())),
             },
@@ -1934,9 +1935,12 @@ mod tests {
 
     fn config(kernel: &[u8], command_line: &[u8]) -> Config {
         let topology = Topology::one_package(1);
-        let mut config = Config::new(topology, 64 << 20, kernel.to_vec(), Duration::ZERO);
+        let boot = BootSource::Kernel(Kernel {
+            command_line: command_line.to_vec(),
+            ..Kernel::new(kernel.to_vec())
+        });
+        let mut config = Config::new(topology, 64 << 20, boot, Duration::ZERO);
         config.ram_allocation = RamAllocation::Prepared;
-        config.command_line = command_line.to_vec();
         config
     }
 
@@ -1944,7 +1948,10 @@ mod tests {
     fn errors_are_found_before_the_ram_is_prepared() {
         let kernel = linux::tests::image();
         let mut large = config(&kernel, b"");
-        large.initramfs = vec![0; 64 << 20];
+        large.boot = BootSource::Kernel(Kernel {
+            initramfs: vec![0; 64 << 20],
+            ..Kernel::new(kernel.clone())
+        });
         let mut cpus = config(&kernel, b"");
         cpus.topology = Topology::one_package(0);
         for (config, message) in [
@@ -1998,7 +2005,7 @@ mod tests {
             }
         }
         MEMINFO.set(None);
-        machine.plan.kernel = linux::tests::image();
+        machine.plan.boot = BootSource::Kernel(Kernel::new(linux::tests::image()));
         let result = machine.build(&|| false).map(|_| ());
         assert!(result.is_ok(), "{result:?}");
     }
@@ -2021,7 +2028,7 @@ mod tests {
             file.write_all_at(text.as_bytes(), 0).unwrap();
         };
         let mut machine = after_a_vm(64 << 20);
-        machine.plan.kernel = linux::tests::image();
+        machine.plan.boot = BootSource::Kernel(Kernel::new(linux::tests::image()));
         let mut files = crate::host_files::HostFiles::open();
         files.meminfo = file.try_clone().into();
         machine.plan.host.replace_files(files);
@@ -2042,7 +2049,7 @@ mod tests {
     #[test]
     fn the_vcpus_share_one_clock_after_every_reset() {
         let mut machine = after_a_vm(64 << 20);
-        machine.plan.kernel = linux::tests::image();
+        machine.plan.boot = BootSource::Kernel(Kernel::new(linux::tests::image()));
         machine.plan.topology = Topology::one_package(4);
         for _ in 0..3 {
             let Built { vm, parts, kept } = machine.build(&|| false).unwrap();

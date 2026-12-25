@@ -746,8 +746,8 @@ mod tests {
     use std::os::unix::fs::FileExt;
 
     use super::*;
-    use crate::linux;
-    use crate::machine::{Config, Machine, OperationError, VmState};
+    use crate::linux::{self, Kernel};
+    use crate::machine::{BootSource, Config, Machine, OperationError, VmState};
     use crate::memory::MEMINFO;
     use crate::save::{SaveError, SaveFiles};
     use crate::topology::Topology;
@@ -770,7 +770,8 @@ mod tests {
         let mut image = linux::tests::image();
         // The guest jumps to itself, wherever it starts after the setup sectors.
         image[3 * 512..].as_chunks_mut().0.fill([0xeb, 0xfe]);
-        let config = Config::new(topology, RAM, image, Duration::ZERO);
+        let boot = BootSource::Kernel(Kernel::new(image));
+        let config = Config::new(topology, RAM, boot, Duration::ZERO);
         let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
         let handle = machine.handle();
         thread::scope(|scope| {

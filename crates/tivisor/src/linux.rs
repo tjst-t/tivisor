@@ -89,6 +89,38 @@ pub struct LinuxBoot<'a> {
     pub generation_id: Option<GenerationId>,
 }
 
+/// A kernel to boot without firmware, with what belongs to it. It is kept to boot it again
+/// after each reset.
+pub struct Kernel {
+    /// The bzImage.
+    pub image: Vec<u8>,
+    /// The initramfs. Empty for none.
+    pub initramfs: Vec<u8>,
+    /// The command line, without a terminating zero.
+    pub command_line: Vec<u8>,
+}
+
+impl Kernel {
+    /// This bzImage without an initramfs, and with an empty command line.
+    pub fn new(image: Vec<u8>) -> Self {
+        Self {
+            image,
+            initramfs: Vec::new(),
+            command_line: Vec::new(),
+        }
+    }
+
+    pub(crate) fn source(&self) -> LinuxBoot<'_> {
+        LinuxBoot {
+            kernel: &self.image,
+            initramfs: &self.initramfs,
+            command_line: &self.command_line,
+            // No `Machine` is restored or copied yet, so it would never change.
+            generation_id: None,
+        }
+    }
+}
+
 /// Why a kernel cannot be booted.
 #[derive(Debug)]
 pub enum BootError {

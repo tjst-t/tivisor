@@ -6,8 +6,8 @@ use super::disk::{Call, DIRECT, FakeHost, options, unblock_at_the_end};
 use super::requests::LoneDisk;
 use super::*;
 use crate::control::{ResetReason, WaitCause};
-use crate::linux;
-use crate::machine::{AddDevices, Config, End, Machine, MachineError, MachineHandle};
+use crate::linux::{self, Kernel};
+use crate::machine::{AddDevices, BootSource, Config, End, Machine, MachineError, MachineHandle};
 use crate::topology::Topology;
 
 /// The machine waits this long for I/O, so everything that does not wait for it must be
@@ -21,8 +21,9 @@ pub(super) fn machine(add_devices: AddDevices) -> (Receiver<Event>, Machine) {
     const JUMP_TO_ITSELF: [u8; 2] = [0xeb, 0xfe];
     let mut kernel = linux::tests::image();
     kernel[SETUP..].as_chunks_mut().0.fill(JUMP_TO_ITSELF);
+    let boot = BootSource::Kernel(Kernel::new(kernel));
     let (sender, events) = mpsc::channel();
-    let mut config = Config::new(Topology::one_package(1), 64 << 20, kernel, Duration::ZERO);
+    let mut config = Config::new(Topology::one_package(1), 64 << 20, boot, Duration::ZERO);
     config.add_devices = add_devices;
     config.on_event = Box::new(move |event| {
         let _ = sender.send(event);

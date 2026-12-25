@@ -11,8 +11,8 @@ use super::long::{Endless, endless};
 use super::*;
 use crate::blockers::{Blocker, Code, IO_LIMIT};
 use crate::control::ResetReason;
-use crate::linux;
-use crate::machine::{Config, End, Machine, MachineError, MachineHandle, VmState};
+use crate::linux::{self, Kernel};
+use crate::machine::{BootSource, Config, End, Machine, MachineError, MachineHandle, VmState};
 use crate::topology::Topology;
 
 /// The slot that the guest uses.
@@ -70,7 +70,8 @@ impl Guest {
         let mut kernel = linux::tests::image();
         kernel[ENTRY..][..read_and_fail().len()].copy_from_slice(read_and_fail());
         let topology = Topology::one_package(1);
-        let mut config = Config::new(topology, 64 << 20, kernel, Duration::MAX);
+        let boot = BootSource::Kernel(Kernel::new(kernel));
+        let mut config = Config::new(topology, 64 << 20, boot, Duration::MAX);
         let (sender, events) = mpsc::channel();
         config.on_event = Box::new(move |event| {
             let _ = sender.send(event);

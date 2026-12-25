@@ -20,8 +20,8 @@ use tivisor::api::{self, Server, SocketFile};
 use tivisor::control::{Event, ResetReason};
 use tivisor::host::{Host, HostError};
 use tivisor::isolation::{Isolation, Uses};
-use tivisor::linux::BootError;
-use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
+use tivisor::linux::{BootError, Kernel};
+use tivisor::machine::{BootSource, Config, End, Machine, MachineError, MachineHandle};
 use tivisor::on_panic;
 use tivisor::seccomp::{self, Allowed};
 use tivisor::topology::Topology;
@@ -724,7 +724,7 @@ fn create(
     let describe = |e: MachineError| describe(&e, arguments.allocation);
     AddressMap::direct_boot(arguments.memory, bits).map_err(|e| describe(e.into()))?;
     let files = files?;
-    let kernel = read("--kernel", &files.kernel, arguments.memory)?;
+    let image = read("--kernel", &files.kernel, arguments.memory)?;
     let initramfs = match &files.initramfs {
         Some(file) => read("--initramfs", file, arguments.memory)?,
         None => Vec::new(),
@@ -745,10 +745,13 @@ fn create(
     // Whoever has started this command learns at once that the VM has failed.
     let failure_timeout = Duration::ZERO;
     let topology = Topology::one_package(arguments.cpus);
-    let mut config = Config::new(topology, arguments.memory, kernel, failure_timeout);
+    let boot = BootSource::Kernel(Kernel {
+        image,
+        initramfs,
+        command_line: arguments.command_line.as_bytes().to_vec(),
+    });
+    let mut config = Config::new(topology, arguments.memory, boot, failure_timeout);
     config.ram_allocation = arguments.allocation;
-    config.initramfs = initramfs;
-    config.command_line = arguments.command_line.as_bytes().to_vec();
     config.serial = Box::new(serial);
     config.add_devices = Box::new(move |vm, root, _editor| {
         #[cfg(test)]

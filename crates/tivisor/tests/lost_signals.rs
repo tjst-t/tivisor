@@ -14,7 +14,8 @@ use tivisor::address_map::AddressMap;
 use tivisor::bus::DeviceBus;
 use tivisor::control::{Control, ControlEnd, Event, ResetReason};
 use tivisor::host::Host;
-use tivisor::machine::{End, Machine, MachineError, VmState};
+use tivisor::linux::Kernel;
+use tivisor::machine::{BootSource, End, Machine, MachineError, VmState};
 use tivisor::topology::Topology;
 use tivisor::vcpu::Vcpu;
 use tivisor::vcpu_threads::VcpuThreads;
@@ -355,7 +356,8 @@ fn a_machine_resets_and_ends_although_signals_failed() {
 /// The guest of the only vCPU causes no exits, so nothing but a signal can end the vCPU.
 fn create_halted(failure_timeout: Duration) -> (Machine, remote::Parts) {
     Remote::create_with(1, remote::nothing(), |config| {
-        config.kernel = boot::bzimage(&[0xfa, 0xf4, 0xeb, 0xfd]); // cli; hlt; jmp to hlt
+        let image = boot::bzimage(&[0xfa, 0xf4, 0xeb, 0xfd]); // cli; hlt; jmp to hlt
+        config.boot = BootSource::Kernel(Kernel::new(image));
         config.failure_timeout = failure_timeout;
     })
 }

@@ -16,7 +16,10 @@ use std::time::Duration;
 
 use tivisor::control::Event;
 use tivisor::host::Host;
-use tivisor::machine::{Config, DeviceError, End, Machine, MachineError, MachineHandle};
+use tivisor::linux::Kernel;
+use tivisor::machine::{
+    BootSource, Config, DeviceError, End, Machine, MachineError, MachineHandle,
+};
 use tivisor::pci::PciRoot;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
@@ -137,13 +140,16 @@ impl Guest {
         let output = Output::default();
         let (sender, events) = channel();
         let topology = Topology::one_package(VCPUS);
-        let mut config = Config::new(topology, ram, kernel(), Duration::ZERO);
         let files: [(&str, &[u8]); 2] = [
             ("init", &elf(busy_init())),
             ("virtio-rng", &virtio_rng_module()),
         ];
-        config.initramfs = cpio_files(&files);
-        config.command_line = b"console=ttyS0 panic=-1".to_vec();
+        let boot = BootSource::Kernel(Kernel {
+            image: kernel(),
+            initramfs: cpio_files(&files),
+            command_line: b"console=ttyS0 panic=-1".to_vec(),
+        });
+        let mut config = Config::new(topology, ram, boot, Duration::ZERO);
         config.serial = Box::new(output.clone());
         config.add_devices = Box::new(move |vm, root, _| {
             if fills_ram {
