@@ -337,6 +337,11 @@ fn assert_same_state(saved: &Contents, now: &Contents, time: Duration) {
             now.lapic = LapicState::from_bytes(bytes);
             now.tsc_deadline = saved.tsc_deadline;
         }
+        // The restore adds an interrupt of the timer with a deadline in the past, which KVM may
+        // not have noticed yet.
+        if (saved.tsc_deadline, now.tsc_deadline) == (0, 1) {
+            now.tsc_deadline = 0;
+        }
         now.lapic.set_timer_remaining(timer.remaining);
         assert!(now == *saved, "{now:#x?}\n{saved:#x?}");
     }
@@ -522,7 +527,7 @@ fn different_clocks_are_reported_after_the_start() {
     assert!(!vm.restored.clock.is_common());
     let vm = Running::new(vm);
     match vm.events.recv_timeout(TIMEOUT) {
-        Ok(Event::ClockNotShared(status)) => assert!(!status.is_common()),
+        Ok(Event::ClockNotShared(status)) => assert!(!status.same_tsc_offset),
         event => panic!("{event:?}"),
     }
     assert_eq!(vm.end(), []);

@@ -679,9 +679,12 @@ impl CommittedVm {
             });
         }
         let (keep_alive, clock) = (vm.keep_alive(), restored.clock);
-        control.check_clock_later(move || clock.again(&keep_alive).ok());
+        // If KVM does not answer, its last answer counts.
+        control.check_clock_later(move || clock.again(&keep_alive).unwrap_or(clock));
         let resumed = devices.resume(&control);
         resumed.expect("both belong to this VM");
+        // Not earlier, so that nothing but the devices sends interrupts until now. Without a vCPU
+        // that runs, it would do no harm.
         drop(common.interrupts);
         vcpus.handle().run();
         Ok(RunningVm {

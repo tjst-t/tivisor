@@ -542,3 +542,22 @@ fn many_vcpus_without_a_common_clock_do_not_prevent_a_save() {
     });
     println!("up to {} ns", errors.max().unwrap());
 }
+
+#[test]
+fn the_status_can_be_read_again_without_the_vcpus() {
+    let vm = vm(1);
+    let vcpus = vm.create_vcpus().unwrap();
+    let now = status(&vm, &vcpus);
+    for same_tsc_offset in [true, false] {
+        // KVM has changed its mind since then.
+        let old = ClockStatus {
+            same_tsc_offset,
+            kvm_has_one_clock: !now.kvm_has_one_clock,
+        };
+        let expected = ClockStatus {
+            same_tsc_offset,
+            ..now
+        };
+        assert_eq!(old.again(&vm.keep_alive()).unwrap(), expected);
+    }
+}

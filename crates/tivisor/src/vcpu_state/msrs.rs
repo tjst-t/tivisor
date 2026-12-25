@@ -61,6 +61,9 @@ const VMX: RangeInclusive<u32> = 0x480..=0x493;
 /// does not know about it is not protected. The other bits tell about features, or that the CPU
 /// does not have a weakness.
 const WEAKNESSES: u64 = 1 << 2 | 1 << 19;
+/// Bit of `ARCH_CAPABILITIES` for guests that have VMs too: they do not have to flush the L1 cache.
+/// It depends on settings of the host, and no guest of TiVisor has VMs yet.
+const SKIP_L1DFL_VMENTRY: u64 = 1 << 3;
 const HYPERV: RangeInclusive<u32> = 0x4000_0000..=0x4000_01ff;
 
 /// Four for each of the 32 banks that KVM gives a vCPU.
@@ -335,7 +338,7 @@ pub(super) fn check_capabilities(fd: &VcpuFd, msrs: &[Msr]) -> Result<(), StateE
 }
 
 fn capabilities_fit(saved: u64, host: u64) -> bool {
-    let missing = saved & !host & !WEAKNESSES;
+    let missing = saved & !host & !WEAKNESSES & !SKIP_L1DFL_VMENTRY;
     let not_told = host & !saved & WEAKNESSES;
     missing | not_told == 0
 }
@@ -713,5 +716,7 @@ mod tests {
             assert!(capabilities_fit(FEATURE | bit, FEATURE | bit));
             assert!(capabilities_fit(FEATURE | bit, FEATURE));
         }
+        assert!(capabilities_fit(SKIP_L1DFL_VMENTRY, 0));
+        assert!(capabilities_fit(0, SKIP_L1DFL_VMENTRY));
     }
 }

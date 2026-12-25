@@ -53,18 +53,16 @@ struct Rule {
     features: u32,
     /// Numbers of several bits. The guest may have had a smaller one.
     limits: &'static [u32],
-    /// What KVM calculates from the registers of the vCPU. It is the same for all vCPUs that have
-    /// not run. [`check_kept`] finds out whether it was right.
+    /// What is compared elsewhere. Most of it is what KVM calculates from the registers of the
+    /// vCPU, which is the same for all vCPUs that have not run. [`check_kept`] finds out whether it
+    /// was right.
     state: u32,
-    /// The guest may also have had nothing here.
-    can_be_missing: bool,
 }
 
 const SAME: Rule = Rule {
     features: 0,
     limits: &[],
     state: 0,
-    can_be_missing: false,
 };
 
 const fn features(features: u32) -> Rule {
@@ -74,11 +72,6 @@ const fn features(features: u32) -> Rule {
 const FEATURES: Rule = features(u32::MAX);
 const LIMIT: Rule = Rule {
     limits: &[u32::MAX],
-    ..SAME
-};
-/// All of a feature that has a leaf of its own.
-const OPTIONAL: Rule = Rule {
-    can_be_missing: true,
     ..SAME
 };
 const STATE: Rule = Rule {
@@ -93,6 +86,20 @@ const LEAF7_ECX_STATE: u32 = 1 << 4;
 /// These bits tell what the CPU lacks: x87 does not save all pointers. A guest without them would
 /// rely on that.
 const LEAF7_EBX_LACKS: u32 = 1 << 6 | 1 << 13;
+/// The same for AMD: data breakpoints that are not nested, and writes to the base of FS and GS that
+/// do not wait for other instructions.
+const LEAF80000021_EAX_LACKS: u32 = 1 << 0 | 1 << 1;
+
+/// Whether the leaf belongs to one feature: performance counters, XSAVE components, frequencies,
+/// AVX10. The guest may also have had nothing there. Only all registers together tell that,
+/// because 0 has a meaning in some of them.
+fn is_optional(function: u32, index: u32) -> bool {
+    match function {
+        0xa | 0x15 | 0x16 | 0x24 | 0x8000_0022 => true,
+        0xd => index > 1,
+        _ => false,
+    }
+}
 
 /// The rules for EAX, EBX, ECX and EDX.
 fn rules(function: u32, index: u32) -> [Rule; 4] {
@@ -106,7 +113,11 @@ fn rules(function: u32, index: u32) -> [Rule; 4] {
             };
             [SAME, SAME, ecx, features(!super::LEAF1_EDX_HTT)]
         }
-        (0x6 | 0x4000_0001 | 0x8000_0007 | 0x8000_0021, _) => [FEATURES; 4],
+        (0x6 | 0x4000_0001 | 0x8000_0007, _) => [FEATURES; 4],
+        (0x8000_0021, _) => {
+            let eax = features(!LEAF80000021_EAX_LACKS);
+            [eax, FEATURES, FEATURES, FEATURES]
+        }
         (0x7, 0) => {
             let ecx = Rule {
                 state: LEAF7_ECX_STATE,
@@ -119,21 +130,20 @@ fn rules(function: u32, index: u32) -> [Rule; 4] {
         // components.
         (0xd, 0) => [FEATURES, STATE, LIMIT, FEATURES],
         (0xd, 1) => [FEATURES, STATE, FEATURES, FEATURES],
-        // Performance counters, XSAVE components, frequencies, AVX10.
-        (0xa | 0xd | 0x15 | 0x16 | 0x24, _) => [OPTIONAL; 4],
         (0x8000_0001, _) => {
             let ecx = features(!super::LEAF80000001_ECX_CMP_LEGACY);
             [SAME, SAME, ecx, FEATURES]
         }
-        // Widths of physical and virtual addresses, and of those that KVM can map.
+        // Widths of physical and virtual addresses, and of those that KVM can map. 0 as the last
+        // one means that there is no such limit, so `check_offered` compares what follows from it.
         (0x8000_0008, _) => {
             let widths = Rule {
-                limits: &[0xff, 0xff << 8, 0xff << 16],
+                limits: &[0xff, 0xff << 8],
+                state: 0xff << 16,
                 ..SAME
             };
             [widths, FEATURES, SAME, SAME]
         }
-        (0x8000_0022, _) => [FEATURES, OPTIONAL, SAME, SAME],
         _ => [SAME; 4],
     }
 }
@@ -144,11 +154,7 @@ impl Rule {
             features,
             limits,
             state,
-            can_be_missing,
         } = *self;
-        if can_be_missing && saved == 0 {
-            return true;
-        }
         let limited = limits.iter().fold(0, |all, field| all | field);
         let fixed = !(features | limited | state);
         saved & fixed == host & fixed
@@ -160,7 +166,7 @@ impl Rule {
 /// Compares the CPUID that a vCPU was given with the one that it has now, before it has run. KVM
 /// changes what follows from its registers.
 pub(crate) fn check_kept(given: &CpuId, now: &CpuId) -> Result<(), CpuidMismatch> {
-    compare(given, now, |_, _| [SAME; 4])
+    compare(given, now, |_, _| [SAME; 4], |_, _| false)
 }
 
 /// Compares all registers with their rules. A leaf that does not exist counts as 0.
@@ -168,6 +174,7 @@ fn compare(
     saved: &CpuId,
     host: &CpuId,
     rules: impl Fn(u32, u32) -> [Rule; 4],
+    is_optional: impl Fn(u32, u32) -> bool,
 ) -> Result<(), CpuidMismatch> {
     let leaves = |cpuid: &CpuId| -> BTreeSet<_> {
         let entries = cpuid.as_slice().iter();
@@ -179,6 +186,9 @@ fn compare(
             entry.map_or([0; 4], |e| [e.eax, e.ebx, e.ecx, e.edx])
         };
         let (saved, host) = (registers(saved), registers(host));
+        if saved == [0; 4] && is_optional(leaf.0, leaf.1) {
+            continue;
+        }
         let rules = rules(leaf.0, leaf.1);
         for (register, name) in ["EAX", "EBX", "ECX", "EDX"].into_iter().enumerate() {
             let (saved, host) = (saved[register], host[register]);
@@ -218,8 +228,7 @@ pub(crate) fn check_offered(saved: &CpuId, host: &CpuId) -> Result<(), CpuidMism
             });
         }
     }
-    compare(saved, host, rules)?;
-    // One of the widths can be 0, which means that there is no such limit.
+    compare(saved, host, rules, is_optional)?;
     if physical_address_bits(saved) > physical_address_bits(host) {
         let leaf = (0x8000_0008, 0);
         let widths = |cpuid| find(cpuid, leaf).map_or(0, |e| e.eax);
@@ -321,7 +330,11 @@ mod tests {
             (0x8000_0001, 0, 2, 1, 1 | 1 << 5, true),
             (0x8000_0001, 0, 3, 1 << 29, 0, false),
             (0x8000_0007, 0, 3, 1 << 8, 0, false),
-            (0x8000_0021, 0, 0, 0, 1, true),
+            (0x8000_0021, 0, 0, 0, 1 << 2, true),
+            (0x8000_0021, 0, 0, 1 << 2, 0, false),
+            (0x8000_0021, 0, 0, 0, 1, false),
+            (0x8000_0021, 0, 0, 0, 1 << 1, false),
+            (0x8000_0021, 0, 2, 0, 1 << 1, true),
             (0x8000_0022, 0, 1, 0, 6, true),
             (0x8000_0022, 0, 1, 4, 6, false),
             // Addresses: each width counts for itself.
@@ -353,6 +366,33 @@ mod tests {
                 assert_eq!(check_kept(cpuid, cpuid), Ok(()), "{name}");
             }
             assert!(check_kept(&guest, &host).is_err(), "{name}");
+        }
+    }
+
+    /// A single 0 can have a meaning: in EBX of leaf 0xA, it is that all events exist.
+    #[test]
+    fn a_feature_with_its_own_leaf_is_missing_only_as_a_whole() {
+        for (leaf, subleaf) in [
+            (0xa, 0),
+            (0xd, 2),
+            (0xd, 9),
+            (0x15, 0),
+            (0x16, 0),
+            (0x24, 0),
+            (0x8000_0022, 0),
+        ] {
+            let host = [1, 2, 3, 4];
+            let check = |guest| {
+                let list = |registers| list(&[entry(leaf, subleaf, registers)]);
+                check_offered(&list(guest), &list(host)).is_ok()
+            };
+            assert!(check([0; 4]));
+            assert!(check(host));
+            for register in 0..4 {
+                let mut guest = host;
+                guest[register] = 0;
+                assert!(!check(guest), "{leaf:#x}.{subleaf}: {register}");
+            }
         }
     }
 
@@ -392,8 +432,12 @@ mod tests {
     /// The first width counts if the last one is 0 (S-V1).
     #[test]
     fn a_guest_without_a_lower_limit_for_addresses_can_have_more() {
-        let host = list(&[entry(0x8000_0008, 0, [48 << 16 | 0x3934, 0, 0, 0])]);
         let guest = |eax| list(&[entry(0x8000_0008, 0, [eax, 0, 0, 0])]);
+        // Both have 48 bits, which only one of them says.
+        for (saved, host) in [(48 << 16 | 0x3930, 0x3930), (0x3930, 48 << 16 | 0x3930)] {
+            assert_eq!(check_offered(&guest(saved), &guest(host)), Ok(()));
+        }
+        let host = guest(48 << 16 | 0x3934);
         assert_eq!(check_offered(&guest(48 << 16 | 0x3934), &host), Ok(()));
         assert_eq!(check_offered(&guest(46 << 16 | 0x3934), &host), Ok(()));
         assert_eq!(check_offered(&guest(0x302e), &host), Ok(()));

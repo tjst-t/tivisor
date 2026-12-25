@@ -718,7 +718,7 @@ pub struct Control {
     clock_check: Option<(Instant, ClockCheck)>,
 }
 
-type ClockCheck = Box<dyn FnOnce() -> Option<ClockStatus> + Send>;
+type ClockCheck = Box<dyn FnOnce() -> ClockStatus + Send>;
 
 impl fmt::Debug for Control {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -787,10 +787,10 @@ impl Control {
     }
 
     /// Reports whether the vCPUs share one clock when they have run for a second. They must be
-    /// about to start. `check` returns `None` if it cannot tell.
+    /// about to start.
     pub(crate) fn check_clock_later(
         &mut self,
-        check: impl FnOnce() -> Option<ClockStatus> + Send + 'static,
+        check: impl FnOnce() -> ClockStatus + Send + 'static,
     ) {
         self.clock_check = Some((Instant::now() + CLOCK_CHECK_DELAY, Box::new(check)));
     }
@@ -914,10 +914,8 @@ impl Control {
             self.report_hidden(now);
             self.report_io(now);
             self.report_devices();
-            if let Some((_, check)) = self.clock_check.take_if(|(time, _)| *time <= now)
-                && let Some(status) = check()
-            {
-                self.limits.report_clock(status);
+            if let Some((_, check)) = self.clock_check.take_if(|(time, _)| *time <= now) {
+                self.limits.report_clock(check());
             }
             if self.ending.repeat(now) {
                 return ControlEnd::NotEnded;
