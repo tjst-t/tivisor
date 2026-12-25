@@ -21,7 +21,7 @@ use crate::clock::{ClockError, fail_readings};
 use crate::config_space::{ConfigSpace, Decoding};
 use crate::devices::NotStopped;
 use crate::host_files::HostFiles;
-use crate::memory::GuestMemory;
+use crate::memory::{CheckedAllocation, GuestMemory};
 use crate::pci::{
     DeviceNotRestored, DeviceNotSaved, DeviceState, IoCompletion, PciFunction, PciNotSaved,
     Saveable, SlowOperations, StopCompletion,
@@ -198,8 +198,8 @@ impl Files {
         let ranges: Vec<_> = map.ram_ranges().to_vec();
         let ram = GuestMemory::new(&ranges).unwrap();
         let host = HostFiles::open();
-        let allocation = RamAllocation::OnDemand;
-        let ram = read_ram(&host, ram, allocation, state.id, &self.ram, &|| false);
+        let allocation = CheckedAllocation::new(&host, RamAllocation::OnDemand, &ranges).unwrap();
+        let ram = read_ram(ram, &allocation, state.id, &self.ram, &|| false);
 
         let host = Host::open().unwrap();
         let vm = VmBuilder::new(&host, map, topology).unwrap().build();

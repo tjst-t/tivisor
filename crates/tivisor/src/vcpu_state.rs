@@ -126,6 +126,9 @@ pub enum StateError {
     MissingMsr(u32),
     /// The state has this MSR more than once.
     RepeatedMsr(u32),
+    /// This MSR tells the guest about features that this host does not have, or not about a
+    /// weakness that this host has.
+    OtherFeatures(u32),
     /// The clocks were read from another VM.
     OtherClocks,
     /// The vCPU has run since the clocks were read.
@@ -156,6 +159,10 @@ impl fmt::Display for StateError {
             Self::UnknownMsr(index) => write!(f, "this VM does not have MSR {index:#x}"),
             Self::MissingMsr(index) => write!(f, "the state lacks MSR {index:#x}"),
             Self::RepeatedMsr(index) => write!(f, "the state has MSR {index:#x} twice"),
+            Self::OtherFeatures(index) => write!(
+                f,
+                "this host cannot provide the features that MSR {index:#x} tells the guest"
+            ),
             Self::OtherClocks => write!(f, "the clocks belong to another VM"),
             Self::OldClocks => write!(f, "the vCPU has run since the clocks were read"),
         }
@@ -662,6 +669,7 @@ fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError>
     check_items(&state)?;
     let (msrs, missing_msrs) = vcpu.msrs().sort(&state.msrs)?;
     state.msrs = msrs;
+    msrs::check_capabilities(vcpu.fd(), &state.msrs)?;
     fit_xsave(&mut state.xsave, xsave_size(&vcpu)?)?;
 
     let fd = vcpu.fd();

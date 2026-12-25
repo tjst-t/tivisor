@@ -1,11 +1,14 @@
 //! CPUID of a vCPU (S-V1).
 //!
 //! `features.rs` decides which features the guest sees. This file adapts the rest to the
-//! topology.
+//! topology. `saved.rs` compares the CPUID of a saved VM with that of this host.
 
 mod features;
+mod saved;
 
 pub use features::{HiddenFeature, HiddenFeatures};
+pub use saved::CpuidMismatch;
+pub(crate) use saved::{check_kept, check_offered};
 
 use kvm_bindings::{CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, kvm_cpuid_entry2};
 

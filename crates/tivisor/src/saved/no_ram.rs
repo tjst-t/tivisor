@@ -6,9 +6,9 @@ use std::fs::File;
 use std::io;
 
 use super::SavedId;
-use crate::memory::GuestMemory;
+use crate::memory::{CheckedAllocation, GuestMemory, RamStatus};
 
-/// Why the RAM was not written.
+/// Why the RAM was not written or read.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RamFileError {
@@ -28,6 +28,16 @@ impl fmt::Display for RamFileError {
 }
 
 impl std::error::Error for RamFileError {}
+
+pub(crate) fn read_ram(
+    _: GuestMemory,
+    _: &CheckedAllocation<'_>,
+    _: SavedId,
+    _: &File,
+    _: &dyn Fn() -> bool,
+) -> Result<(GuestMemory, RamStatus), RamFileError> {
+    Err(RamFileError::Io(io::ErrorKind::Unsupported.into()))
+}
 
 pub(crate) fn write_ram(
     _: &GuestMemory,

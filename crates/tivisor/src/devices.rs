@@ -156,12 +156,9 @@ impl Devices {
     /// The devices for the saved configuration. The host bridge in slot 0 is not one of them, and
     /// [`Self::facts`] tells about others without a kind.
     pub(crate) fn kinds(&self) -> Vec<DeviceSlot> {
-        let mut devices = Vec::new();
         // Fails only if the VM has ended.
-        let _ = self.for_each(|slot, function| {
-            devices.extend(kind_of(function).map(|kind| DeviceSlot { slot, kind }));
-        });
-        devices
+        let root = self.root().ok().flatten();
+        root.map_or_else(Vec::new, |root| kinds(&root))
     }
 
     /// Whether both are the devices of the same VM.
@@ -186,6 +183,15 @@ impl Devices {
         }
         Ok(())
     }
+}
+
+/// As [`Devices::kinds`], before the VM is complete.
+pub(crate) fn kinds(root: &PciRoot) -> Vec<DeviceSlot> {
+    let functions = root.functions();
+    let kinds = functions.filter_map(|(slot, function)| Some((slot, kind_of(&**function)?)));
+    kinds
+        .map(|(slot, kind)| DeviceSlot { slot, kind })
+        .collect()
 }
 
 /// What the saved configuration calls the device. `None` if it cannot be saved.

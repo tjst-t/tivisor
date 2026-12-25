@@ -39,6 +39,9 @@ const HIDDEN_BAR_DELAY: Duration = Duration::from_secs(1);
 /// reported at most this often for each BAR.
 const EVENT_INTERVAL: Duration = Duration::from_secs(60);
 
+/// When a restored VM has run for this long, KVM has decided whether its vCPUs share one clock.
+const CLOCK_CHECK_DELAY: Duration = Duration::from_secs(1);
+
 /// How long the I/O of a device may take until that is reported (D-37).
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -386,8 +389,15 @@ pub enum Event {
         error: String,
     },
     /// The vCPUs do not share one clock, so the time of the guest can go back (S-T1). This is
-    /// sent once, before the VM starts, and not again after a reset.
+    /// sent once, before the VM starts, and not again after a reset. For a VM that was restored, it
+    /// can also come a second after the start, because KVM decides then whether they do (D-6).
     ClockNotShared(ClockStatus),
+    /// The state of a restored VM has no values for some MSRs that KVM has here, probably because
+    /// an older kernel has saved it. They have their initial values. This is sent once.
+    MsrsNotSaved {
+        /// Each with the ID of its vCPU.
+        msrs: Vec<(u32, u32)>,
+    },
     /// All vCPUs are paused ([`MachineHandle::pause`](crate::machine::MachineHandle::pause) or
     /// [`MachineHandle::save`](crate::machine::MachineHandle::save)). This can come after that
     /// function has returned. It is missing if the pause failed, and if [`Self::Started`] has told
@@ -704,7 +714,11 @@ pub struct Control {
     io_timeout: Duration,
     /// Since when each hidden BAR is hidden. `None` after it was reported.
     hidden: BTreeMap<BarId, Option<Instant>>,
+    /// Asks whether the vCPUs share one clock, once at this time.
+    clock_check: Option<(Instant, ClockCheck)>,
 }
+
+type ClockCheck = Box<dyn FnOnce() -> Option<ClockStatus> + Send>;
 
 impl fmt::Debug for Control {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -755,6 +769,7 @@ impl Control {
             io: Vec::new(),
             io_timeout: IO_TIMEOUT,
             hidden: BTreeMap::new(),
+            clock_check: None,
         };
         (handle, control)
     }
@@ -769,6 +784,15 @@ impl Control {
     /// of the last three can come earlier for each slot.
     pub fn on_event(&mut self, f: impl FnMut(Event) + Send + 'static) {
         self.limits.on_event = Box::new(f);
+    }
+
+    /// Reports whether the vCPUs share one clock when they have run for a second. They must be
+    /// about to start. `check` returns `None` if it cannot tell.
+    pub(crate) fn check_clock_later(
+        &mut self,
+        check: impl FnOnce() -> Option<ClockStatus> + Send + 'static,
+    ) {
+        self.clock_check = Some((Instant::now() + CLOCK_CHECK_DELAY, Box::new(check)));
     }
 
     /// Knows whether the VM has to end, also if this thread has not noticed yet.
@@ -890,6 +914,11 @@ impl Control {
             self.report_hidden(now);
             self.report_io(now);
             self.report_devices();
+            if let Some((_, check)) = self.clock_check.take_if(|(time, _)| *time <= now)
+                && let Some(status) = check()
+            {
+                self.limits.report_clock(status);
+            }
             if self.ending.repeat(now) {
                 return ControlEnd::NotEnded;
             }
@@ -959,6 +988,7 @@ impl Control {
             .chain(changes.map(|change| self.io_event_time(change.slot, change.since)))
             .chain(failures.filter_map(|key| self.limits.device_event_time(key)))
             .chain(self.ending.next_time())
+            .chain(self.clock_check.as_ref().map(|(time, _)| *time))
             .min()
     }
 

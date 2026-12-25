@@ -18,7 +18,7 @@ use crate::clock::{
     self, ClockError, ClockMoment, ClockState, ClockStatus, TscFrequency, VcpuClock,
 };
 use crate::cpuid;
-pub use crate::cpuid::{HiddenFeature, HiddenFeatures};
+pub use crate::cpuid::{CpuidMismatch, HiddenFeature, HiddenFeatures};
 use crate::host::Host;
 use crate::host_files::HostFiles;
 use crate::interrupts::{Interrupts, RESERVED_GSIS};
@@ -28,6 +28,7 @@ use crate::memory::{CheckedAllocation, GuestMemory, Presence, Watch};
 pub use crate::memory::{RamAllocation, RamStatus};
 use crate::pm_timer::PmTimer;
 use crate::range_map::AddressRange;
+use crate::saved::{Configuration, VcpuConfiguration};
 use crate::topology::{Topology, TopologyError};
 use crate::vcpu::Vcpu;
 use crate::vcpu_state::{MsrList, NewVcpus};
@@ -55,12 +56,20 @@ pub enum VmError {
     Topology(TopologyError),
     /// A thread of the VM could not be started.
     StartThread(std::io::Error),
-    /// The host CPU cannot give the guest RAM or BARs at such high addresses.
+    /// The guest cannot use RAM or BARs at such high addresses.
     AddressTooHigh {
         /// The range that does not fit.
         range: AddressRange,
-        /// Number of physical address bits that guests can use on this host.
+        /// Number of physical address bits that guests can use on this host. For a saved VM, it is
+        /// the number that its CPUID tells the guest.
         bits: u32,
+    },
+    /// The vCPU with this ID cannot have the CPUID that it had when the VM was saved.
+    SavedCpuid {
+        /// The ID.
+        vcpu: u32,
+        /// What differs.
+        mismatch: CpuidMismatch,
     },
     /// A part of the range is not guest RAM.
     NotRam {
@@ -98,9 +107,10 @@ impl fmt::Display for VmError {
             Self::StartThread(e) => write!(f, "cannot start a thread: {e}"),
             Self::AddressTooHigh { range, bits } => write!(
                 f,
-                "RAM or BARs at {range} need more than the {bits} physical address bits of this \
-                 host; give the VM less RAM"
+                "RAM or BARs at {range} need more than the {bits} physical address bits that the \
+                 guest can use on this host; give the VM less RAM"
             ),
+            Self::SavedCpuid { vcpu, mismatch } => write!(f, "vCPU {vcpu}: {mismatch}"),
             Self::NotRam { address, len } => {
                 write!(f, "{len} bytes at {address:#x} are not inside guest RAM")
             }
@@ -129,6 +139,7 @@ impl std::error::Error for VmError {
             | Self::StartThread(e) => Some(e),
             Self::Topology(_)
             | Self::AddressTooHigh { .. }
+            | Self::SavedCpuid { .. }
             | Self::NotRam { .. }
             | Self::VcpuCount { .. }
             | Self::OtherVcpus
@@ -169,6 +180,92 @@ struct VmResources {
     id: u64,
 }
 
+/// What KVM offers for a new VM.
+#[derive(Debug)]
+struct Offer {
+    supported_cpuid: CpuId,
+    listed_msrs: Vec<u32>,
+    feature_msrs: Vec<u32>,
+    tsc_deadline: bool,
+}
+
+impl Offer {
+    /// Checks the topology first, because nothing else can be calculated with an impossible one.
+    fn new(host: &Host, topology: &Topology) -> Result<Self, VmError> {
+        let kvm = host.kvm();
+        topology
+            .check(kvm.get_max_vcpus() as u32, kvm.get_max_vcpu_id() as u32)
+            .map_err(VmError::Topology)?;
+        let supported_cpuid = kvm
+            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
+            .map_err(kvm_error("read the supported CPUID"))?;
+        let listed_msrs = kvm
+            .get_msr_index_list()
+            .map_err(kvm_error("list the MSRs"))?;
+        let feature_msrs = kvm
+            .get_msr_feature_index_list()
+            .map_err(kvm_error("list the feature MSRs"))?;
+        Ok(Self {
+            supported_cpuid,
+            listed_msrs: listed_msrs.as_slice().to_vec(),
+            feature_msrs: feature_msrs.as_slice().to_vec(),
+            tsc_deadline: kvm.check_extension(Cap::TscDeadlineTimer),
+        })
+    }
+
+    /// The CPUID of a new vCPU.
+    fn cpuid(&self, id: u32, topology: &Topology) -> Result<CpuId, VmError> {
+        cpuid::for_vcpu(&self.supported_cpuid, id, topology, self.tsc_deadline)
+            .ok_or(kvm_ioctls::Error::new(libc::E2BIG))
+            .map_err(kvm_error("build the CPUID"))
+    }
+
+    /// Checks everything in the configuration of a saved VM that depends on this host.
+    fn check_saved(&self, configuration: &Configuration) -> Result<(), VmError> {
+        // Names all fields, so that none can be forgotten.
+        let Configuration {
+            topology,
+            vcpus,
+            addresses,
+            // The VM does not know them.
+            devices: _,
+        } = configuration;
+        if vcpus.len() != topology.vcpus() as usize {
+            return Err(VmError::VcpuCount {
+                vcpus: topology.vcpus() as usize,
+                values: vcpus.len(),
+            });
+        }
+        check_addresses(addresses, &self.supported_cpuid)?;
+        for (index, saved) in (0..).zip(vcpus) {
+            let id = topology.apic_id(index);
+            let saved = saved_cpuid(saved)?;
+            cpuid::check_offered(&saved, &self.cpuid(id, topology)?)
+                .map_err(|mismatch| VmError::SavedCpuid { vcpu: id, mismatch })?;
+            check_addresses(addresses, &saved)?;
+        }
+        Ok(())
+    }
+}
+
+/// Checks that a guest with this CPUID can use all RAM and BARs.
+fn check_addresses(map: &AddressMap, cpuid: &CpuId) -> Result<(), VmError> {
+    let bits = cpuid::physical_address_bits(cpuid);
+    let ranges = map.ram_ranges().into_iter();
+    let mut used = ranges.chain(map.pci_windows().memory_64);
+    // The number can come from a file.
+    let is_too_high = |r: &AddressRange| (r.end() - 1).checked_shr(bits).unwrap_or(0) != 0;
+    match used.find(is_too_high) {
+        Some(range) => Err(VmError::AddressTooHigh { range, bits }),
+        None => Ok(()),
+    }
+}
+
+fn saved_cpuid(saved: &VcpuConfiguration) -> Result<CpuId, VmError> {
+    let cpuid = saved.cpuid().ok_or(kvm_ioctls::Error::new(libc::E2BIG));
+    cpuid.map_err(kvm_error("build the CPUID"))
+}
+
 /// A VM without vCPUs.
 ///
 /// Everything that KVM accepts only before the first vCPU exists is done here,
@@ -177,10 +274,7 @@ struct VmResources {
 pub struct VmBuilder {
     resources: Arc<VmResources>,
     interrupts: Interrupts,
-    supported_cpuid: CpuId,
-    listed_msrs: Vec<u32>,
-    feature_msrs: Vec<u32>,
-    tsc_deadline: bool,
+    offer: Offer,
     topology: Topology,
     map: AddressMap,
     ram_status: RamStatus,
@@ -206,29 +300,47 @@ impl VmBuilder {
         allocation: RamAllocation,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, VmError> {
-        let kvm = host.kvm();
-        topology
-            .check(kvm.get_max_vcpus() as u32, kvm.get_max_vcpu_id() as u32)
-            .map_err(VmError::Topology)?;
-        let supported_cpuid = kvm
-            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
-            .map_err(kvm_error("read the supported CPUID"))?;
-        let listed_msrs = kvm
-            .get_msr_index_list()
-            .map_err(kvm_error("list the MSRs"))?;
-        let feature_msrs = kvm
-            .get_msr_feature_index_list()
-            .map_err(kvm_error("list the feature MSRs"))?;
+        let offer = Offer::new(host, &topology)?;
+        check_addresses(map, &offer.supported_cpuid)?;
         let ranges = map.ram_ranges();
-        let bits = cpuid::physical_address_bits(&supported_cpuid);
-        let used = ranges.iter().copied().chain(map.pci_windows().memory_64);
-        if let Some(range) = used.into_iter().find(|r| (r.end() - 1) >> bits != 0) {
-            return Err(VmError::AddressTooHigh { range, bits });
-        }
         let allocation = CheckedAllocation::new(host.files(), allocation, &ranges)?;
         let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
-        // Before the memslots, whose pages KVM can use at once (S-M3).
         let ram_status = ram.prepare(&allocation, canceled)?;
+        Self::with_prepared(host, offer, map, topology, (ram, ram_status))
+    }
+
+    /// Creates a VM with a saved configuration, after checking that this host can provide it
+    /// (S-L2). `read` gets new RAM, and has to prepare it and to fill it with the saved content.
+    pub(crate) fn to_restore<E: From<VmError>>(
+        host: &Host,
+        configuration: &Configuration,
+        allocation: RamAllocation,
+        read: impl FnOnce(GuestMemory, &CheckedAllocation<'_>) -> Result<(GuestMemory, RamStatus), E>,
+    ) -> Result<Self, E> {
+        let Configuration {
+            topology,
+            addresses,
+            ..
+        } = configuration;
+        let offer = Offer::new(host, topology)?;
+        offer.check_saved(configuration)?;
+        let ranges = addresses.ram_ranges();
+        let allocation = CheckedAllocation::new(host.files(), allocation, &ranges)?;
+        let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
+        let ram = read(ram, &allocation)?;
+        Ok(Self::with_prepared(host, offer, addresses, *topology, ram)?)
+    }
+
+    /// The RAM must be prepared before the memslots exist, whose pages KVM can use at once
+    /// (S-M3).
+    fn with_prepared(
+        host: &Host,
+        offer: Offer,
+        map: &AddressMap,
+        topology: Topology,
+        (ram, ram_status): (GuestMemory, RamStatus),
+    ) -> Result<Self, VmError> {
+        let kvm = host.kvm();
         // Creation can be interrupted when the host is busy.
         let fd = loop {
             match kvm.create_vm() {
@@ -285,10 +397,7 @@ impl VmBuilder {
         Ok(Self {
             resources,
             interrupts,
-            supported_cpuid,
-            listed_msrs: listed_msrs.as_slice().to_vec(),
-            feature_msrs: feature_msrs.as_slice().to_vec(),
-            tsc_deadline: kvm.check_extension(Cap::TscDeadlineTimer),
+            offer,
             topology,
             map: map.clone(),
             ram_status,
@@ -318,10 +427,7 @@ impl VmBuilder {
         Vm {
             resources: self.resources,
             interrupts: self.interrupts,
-            supported_cpuid: self.supported_cpuid,
-            listed_msrs: self.listed_msrs,
-            feature_msrs: self.feature_msrs,
-            tsc_deadline: self.tsc_deadline,
+            offer: self.offer,
             topology: self.topology,
             map: self.map,
             ram_status: self.ram_status,
@@ -420,10 +526,7 @@ impl VmWatch {
 pub struct Vm {
     resources: Arc<VmResources>,
     interrupts: Interrupts,
-    supported_cpuid: CpuId,
-    listed_msrs: Vec<u32>,
-    feature_msrs: Vec<u32>,
-    tsc_deadline: bool,
+    offer: Offer,
     topology: Topology,
     map: AddressMap,
     ram_status: RamStatus,
@@ -471,7 +574,10 @@ impl Vm {
         mut created: impl FnMut(&Vcpu),
     ) -> Result<Vec<Vcpu>, VmError> {
         let vcpus = (0..self.topology.vcpus())
-            .map(|index| self.create_vcpu(self.topology.apic_id(index)))
+            .map(|index| {
+                let id = self.topology.apic_id(index);
+                self.create_vcpu(id, &self.offer.cpuid(id, &self.topology)?)
+            })
             .map(|vcpu| vcpu.inspect(&mut created))
             .collect::<Result<Vec<_>, _>>()?;
         clock::unify(&self.resources.open.fd, &vcpus)?;
@@ -498,19 +604,36 @@ impl Vm {
         Ok(NewVcpus::new(self.create_vcpus()?))
     }
 
-    fn create_vcpu(&self, id: u32) -> Result<Vcpu, VmError> {
+    /// As [`Self::create_vcpus_to_restore`], with the CPUID that each vCPU had when it was saved.
+    /// [`VmBuilder::to_restore`] has checked it.
+    pub(crate) fn create_saved_vcpus(
+        &self,
+        saved: &[VcpuConfiguration],
+    ) -> Result<NewVcpus, VmError> {
+        let create = |(index, saved): (u32, &VcpuConfiguration)| {
+            let id = self.topology.apic_id(index);
+            let saved = saved_cpuid(saved)?;
+            let vcpu = self.create_vcpu(id, &saved)?;
+            let now = vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES);
+            cpuid::check_kept(&saved, &now.map_err(kvm_error("read the CPUID"))?)
+                .map_err(|mismatch| VmError::SavedCpuid { vcpu: id, mismatch })?;
+            Ok(vcpu)
+        };
+        let vcpus: Vec<_> = (0..).zip(saved).map(create).collect::<Result<_, _>>()?;
+        clock::unify(&self.resources.open.fd, &vcpus)?;
+        Ok(NewVcpus::new(vcpus))
+    }
+
+    fn create_vcpu(&self, id: u32, cpuid: &CpuId) -> Result<Vcpu, VmError> {
         let fd = self
             .resources
             .open
             .fd
             .create_vcpu(u64::from(id))
             .map_err(kvm_error("create a vCPU"))?;
-        let cpuid = cpuid::for_vcpu(&self.supported_cpuid, id, &self.topology, self.tsc_deadline)
-            .ok_or(kvm_ioctls::Error::new(libc::E2BIG))
-            .map_err(kvm_error("build the CPUID"))?;
-        fd.set_cpuid2(&cpuid).map_err(kvm_error("set the CPUID"))?;
+        fd.set_cpuid2(cpuid).map_err(kvm_error("set the CPUID"))?;
         let vm = VmKeepAlive(Arc::clone(&self.resources));
-        let msrs = MsrList::new(&self.listed_msrs, &self.feature_msrs, &cpuid);
+        let msrs = MsrList::new(&self.offer.listed_msrs, &self.offer.feature_msrs, cpuid);
         Vcpu::new(id, fd, vm, self.interrupts.clone(), msrs)
     }
 

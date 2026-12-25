@@ -199,6 +199,14 @@ impl ClockStatus {
         })
     }
 
+    /// Asks KVM again. The offsets are still the same.
+    pub(crate) fn again(self, vm: &VmKeepAlive) -> Result<Self, VmError> {
+        Ok(Self {
+            same_tsc_offset: self.same_tsc_offset,
+            ..Self::read(vm.fd(), &[0])?
+        })
+    }
+
     /// Whether the vCPUs share one clock.
     pub fn is_common(self) -> bool {
         self.same_tsc_offset && self.kvm_has_one_clock

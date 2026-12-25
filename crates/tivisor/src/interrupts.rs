@@ -388,11 +388,10 @@ impl StoppedInterrupts {
     ///
     /// The devices must already have set their lines. At this time all inputs are still masked,
     /// so that causes no edge. A line that becomes active later would cause one more. Nothing
-    /// checks this here. The type for the whole restore has to ensure it (#73).
+    /// checks this here, but the steps in [`crate::restore`] have this order.
     ///
     /// Fails if an input waits for an EOI and no LAPIC has its interrupt, or if `vcpus` belong to
-    /// another VM. After an error,
-    /// nothing has changed.
+    /// another VM. After an error, nothing has changed.
     pub fn restore(
         &self,
         state: &IoapicState,

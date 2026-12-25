@@ -57,6 +57,10 @@ const PAT: u32 = 0x277;
 const VIRT_SPEC_CTRL: u32 = 0xc001_011f;
 const DE_CFG: u32 = 0xc001_1029;
 const VMX: RangeInclusive<u32> = 0x480..=0x493;
+/// Bits of `ARCH_CAPABILITIES` that tell about a weakness of the CPU: RSBA and RRSBA. A guest that
+/// does not know about it is not protected. The other bits tell about features, or that the CPU
+/// does not have a weakness.
+const WEAKNESSES: u64 = 1 << 2 | 1 << 19;
 const HYPERV: RangeInclusive<u32> = 0x4000_0000..=0x4000_01ff;
 
 /// Four for each of the 32 banks that KVM gives a vCPU.
@@ -313,6 +317,27 @@ impl MsrList {
         let uncertain = |msr: &&Msr| step(msr.index) == 0 || is_unlisted(msr.index);
         msrs.iter().filter(uncertain).copied().collect()
     }
+}
+
+/// Fails if the guest expects features in `ARCH_CAPABILITIES` that this host does not have. KVM
+/// accepts every value. `fd` belongs to a new vCPU, which has what KVM offers here.
+pub(super) fn check_capabilities(fd: &VcpuFd, msrs: &[Msr]) -> Result<(), StateError> {
+    let Some(saved) = msrs.iter().find(|msr| msr.index == ARCH_CAPABILITIES) else {
+        return Ok(());
+    };
+    let host = read(fd, &[ARCH_CAPABILITIES])?;
+    let host = host.first().map_or(0, |msr| msr.value);
+    if capabilities_fit(saved.value, host) {
+        Ok(())
+    } else {
+        Err(StateError::OtherFeatures(ARCH_CAPABILITIES))
+    }
+}
+
+fn capabilities_fit(saved: u64, host: u64) -> bool {
+    let missing = saved & !host & !WEAKNESSES;
+    let not_told = host & !saved & WEAKNESSES;
+    missing | not_told == 0
 }
 
 fn is_excluded(index: u32) -> bool {
@@ -671,5 +696,22 @@ mod tests {
         );
         assert_eq!(list.sort(&[msr(1)]), Ok((vec![msr(1)], vec![2])));
         assert_eq!(list.sort(&[msr(2)]), Err(StateError::MissingMsr(1)));
+    }
+
+    #[test]
+    fn a_guest_may_know_fewer_features_and_more_weaknesses() {
+        // A feature that the host has not.
+        const FEATURE: u64 = 1 << 5;
+        for bits in [FEATURE, 1 << 63] {
+            assert!(capabilities_fit(0, bits));
+            assert!(capabilities_fit(bits, bits));
+            assert!(!capabilities_fit(bits, 0));
+        }
+        // RSBA and RRSBA: returns may be predicted from elsewhere.
+        for bit in [1 << 2, 1 << 19] {
+            assert!(!capabilities_fit(FEATURE, FEATURE | bit));
+            assert!(capabilities_fit(FEATURE | bit, FEATURE | bit));
+            assert!(capabilities_fit(FEATURE | bit, FEATURE));
+        }
     }
 }

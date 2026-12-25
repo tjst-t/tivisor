@@ -69,6 +69,7 @@ mod pci_state;
 pub mod pm_timer;
 pub mod power;
 pub mod range_map;
+pub mod restore;
 pub mod rtc;
 pub mod save;
 pub mod saved;

@@ -24,9 +24,7 @@ mod tests;
 pub use configuration::{Configuration, CpuidEntry, DeviceKind, DeviceSlot, VcpuConfiguration};
 pub use format::{FormatError, ItemError};
 pub use ram::RamFileError;
-#[cfg(all(test, not(miri)))]
-pub(crate) use ram::read_ram;
-pub(crate) use ram::write_ram;
+pub(crate) use ram::{read_ram, write_ram};
 
 use crate::clock::ClockState;
 use crate::interrupts::IoapicState;
