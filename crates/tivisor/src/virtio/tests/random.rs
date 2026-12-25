@@ -77,6 +77,17 @@ fn begin(device: &Device, random: &mut Random) {
     }
 }
 
+/// Moves the BARs of all devices back to their places, and resets the devices.
+fn reset_all(places: &[Device]) {
+    // All of them first. As long as another BAR covers the place of a device, a reset would
+    // reach the wrong one.
+    places.iter().for_each(Device::move_bar);
+    for device in places {
+        device.enable_pci();
+        device.reset();
+    }
+}
+
 /// Two vCPUs use the same devices at the same time, while the I/O of the disk needs some time
 /// and the host refuses some ioeventfds. In the end the devices must work again, and the last
 /// one must never have stopped.
@@ -175,11 +186,7 @@ fn run(seed: u64, accesses: u32) -> usize {
                 std::thread::yield_now();
             }
         });
-        for device in places {
-            device.move_bar();
-            device.enable_pci();
-            device.reset();
-        }
+        reset_all(&places);
     });
     for device in places {
         device.messages();
@@ -198,6 +205,38 @@ fn run(seed: u64, accesses: u32) -> usize {
         wait_until("an interrupt", || device.messages() == [0x41]);
     }
     busy
+}
+
+/// The BAR of a device can be anywhere, also where another one belongs.
+#[test]
+fn devices_whose_bars_overlap_are_all_reset() {
+    let machine = Machine::new([rng(), rng()]);
+    let places = [SLOT, SLOT + 1].map(|slot| machine.device(slot));
+    let running = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK;
+    for (failed, other) in [(places[0], places[1]), (places[1], places[0])] {
+        let mut queue = failed.start();
+        // This descriptor does not exist.
+        queue.offer(100);
+        failed.notify(0);
+        wait_until("NEEDS_RESET", || failed.status() == running | NEEDS_RESET);
+        // The other device takes its place.
+        failed.config_write(COMMAND, 0);
+        let moved = Device {
+            bar: failed.bar,
+            ..other
+        };
+        moved.move_bar();
+        moved.enable_pci();
+        assert_eq!(moved.status(), 0);
+
+        reset_all(&places);
+        for device in places {
+            assert_eq!(device.status(), 0);
+            device.messages();
+            device.read_random(&mut device.start());
+        }
+        reset_all(&places);
+    }
 }
 
 #[test]
