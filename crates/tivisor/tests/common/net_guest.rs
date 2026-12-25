@@ -4,6 +4,9 @@
 //! The guest does that twice after each boot, with a new start of the driver in between. Then
 //! it restarts the VM.
 
+#![allow(dead_code, reason = "no test file uses everything")]
+
+use std::io::{self, Read, Write};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -21,13 +24,48 @@ use super::{linux_events, wait};
 pub const LEN: usize = 32 << 20;
 
 /// What the guest prints each time it has got the right data.
-const WORKS: &str = "TiVisor: TCP works.";
+pub const WORKS: &str = "TiVisor: TCP works.";
 
 /// The arguments for the program, at the end of the command line. The guest waits for a
-/// connection to 10.0.0.1, or connects to that address from 10.0.0.2.
-#[allow(dead_code, reason = "some tests only need a client")]
-pub const SERVER: &str = "-- s";
-pub const CLIENT: &str = "-- c";
+/// connection to 10.0.0.1, or connects to that address from 10.0.0.2. The number of its virtio
+/// device follows, among all of the VM.
+pub const SERVER: &str = "-- s0";
+pub const CLIENT: &str = "-- c0";
+/// For a VM that also has a device for random numbers.
+pub const SECOND_CLIENT: &str = "-- c1";
+
+/// The command line of the kernel.
+pub fn command_line(role: &str) -> String {
+    format!("console=ttyS0 panic=-1 {role}")
+}
+
+/// The only file in it is the program.
+pub fn initramfs() -> Vec<u8> {
+    cpio("init", &elf(net_init()))
+}
+
+/// The next byte of a checksum.
+fn add(sum: u64, byte: u8) -> u64 {
+    sum.rotate_left(5).wrapping_add(byte.into())
+}
+
+/// The other side of a guest that connects.
+pub fn exchange(mut connection: impl Read + Write) -> io::Result<()> {
+    let mut data = vec![0; LEN + 8];
+    connection.read_exact(&mut data)?;
+    let (data, expected) = data.split_at_mut(LEN);
+    let is_same = |sum: u64, bytes: &[u8]| sum.to_le_bytes() == bytes;
+    let sum = data.iter().fold(0, |sum, &byte| add(sum, byte));
+    assert!(is_same(sum, expected), "the data of the guest is wrong");
+    for (position, byte) in data.iter_mut().enumerate() {
+        *byte = (position >> 7) as u8 ^ position as u8;
+    }
+    let sum = data.iter().fold(0, |sum, &byte| add(sum, byte));
+    connection.write_all(data)?;
+    connection.write_all(&sum.to_le_bytes())?;
+    // The guest ends the connection.
+    connection.read(&mut [0]).map(|_| ())
+}
 
 /// The machine with the guest.
 pub struct Guest {
@@ -44,8 +82,8 @@ impl Guest {
         let (sender, events) = channel();
         let topology = Topology::one_package(2);
         let mut config = Config::new(topology, 256 << 20, kernel(), Duration::ZERO);
-        config.initramfs = cpio("init", &elf(net_init()));
-        config.command_line = format!("console=ttyS0 panic=-1 {role}").into_bytes();
+        config.initramfs = initramfs();
+        config.command_line = command_line(role).into_bytes();
         config.serial = Box::new(output.clone());
         config.add_devices = add_devices;
         config.on_event = Box::new(move |event| {
@@ -94,12 +132,12 @@ impl Guest {
     }
 }
 
-// Constant registers: rbp is the role, r15 a buffer of 1 MiB, r14 the rounds that are left.
+// Constant registers: rbp is the argument, r15 a buffer of 1 MiB, r14 the rounds that are left.
 // r13 is the connection. The stack begins with 64 bytes for structures.
 machine_code!(
     net_init,
     "mov rax, [rsp + 16]", // the first argument
-    "movzx ebp, byte ptr [rax]",
+    "movzx ebp, word ptr [rax]",
     "sub rsp, 0x100000",
     "mov r15, rsp",
     "sub rsp, 64",
@@ -127,7 +165,7 @@ machine_code!(
     "mov qword ptr [rsp + 8], 0",
     "mov dword ptr [rsp + 16], 2", // AF_INET
     "mov eax, 0x0100000a",
-    "cmp ebp, 0x73", // s
+    "cmp bpl, 0x73", // s
     "je 11f",
     "mov eax, 0x0200000a",
     "11: mov [rsp + 20], eax",
@@ -143,7 +181,7 @@ machine_code!(
     "mov dword ptr [rsp], 0x88130002",
     "mov dword ptr [rsp + 4], 0x0100000a",
     "mov qword ptr [rsp + 8], 0",
-    "cmp ebp, 0x73",
+    "cmp bpl, 0x73",
     "je 13f",
     // Tries to connect until the other side is ready.
     "12: call 7f",
@@ -270,7 +308,13 @@ machine_code!(
     "mov r12d, eax",
     "mov edi, eax",
     "mov eax, 1",
-    "lea rsi, [rip + 35f]",
+    "mov rcx, 0x6f6974726976", // virtio
+    "movzx esi, bp",
+    "shr esi, 8",
+    "shl rsi, 48",
+    "or rcx, rsi",
+    "mov [rsp + 8], rcx",
+    "lea rsi, [rsp + 8]",
     "mov edx, 7",
     "call 4b",
     "mov edi, r12d",
@@ -345,7 +389,6 @@ machine_code!(
     "32: .asciz \"/sys/bus/virtio/drivers/virtio_net/unbind\"",
     "33: .asciz \"/sys/bus/virtio/drivers/virtio_net/bind\"",
     "34: .ascii \"TiVisor: TCP works.\\n\"",
-    "35: .ascii \"virtio0\"",
     ".balign 8",
     "36: .quad 0, 10000000",
 );

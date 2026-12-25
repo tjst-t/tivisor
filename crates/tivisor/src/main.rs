@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use tivisor::host::{Host, HostError};
 
 mod disk_file;
+mod nic;
 mod output;
 mod panics;
 mod run;
@@ -41,6 +42,10 @@ Arguments of run:
                       can be repeated.
   --read-only-disk FILE
                       The same, but the guest cannot write to it
+  --nic NAME,MAC      Network interface: the name of a tap that exists and belongs to the
+                      user, and the MAC address for the guest. The MTU is the one of the
+                      tap. This can be repeated. There can be 30 disks and network
+                      interfaces together.
   --cmdline TEXT      Command line of the kernel (optional). The guest only shows
                       messages if this contains console=ttyS0.
 

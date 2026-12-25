@@ -10,7 +10,7 @@ TiVisor は、x86 の IaaS 向けの、セキュアで軽量な VMM です。KVM
 |---|---|
 | 仕様のマスター | `docs/spec/`（`00-scope`、`01-vm-execution`、`02-management-api`、`03-firmware-boot`） |
 | 作業場所 | Fork ごとに `.worktrees/<名前>` とブランチ `<名前>`（英小文字と数字）。main の作業ツリーは Base と人のもの |
-| マージ前のテスト | `cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、用語の確認。1 つでも失敗したらマージしない。作業ツリーごとに一度、先に `scripts/fetch-test-kernel.sh` で Linux の起動テスト用のカーネルを取得する（取得していないと起動テストは失敗する。このスクリプトを変えたコミットを取り込んだら、もう一度実行する）。`cargo` が見つからなければ、先に `. "$HOME/.cargo/env"` を実行する（Rust は rustup で入れ、バージョンは `rust-toolchain.toml` で固定） |
+| マージ前のテスト | `cargo test`、`cargo clippy --all-targets -- -D warnings`、`cargo fmt --check`、用語の確認。1 つでも失敗したらマージしない。作業ツリーごとに一度、先に `scripts/fetch-test-kernel.sh` で Linux の起動テスト用のカーネルを取得する（取得していないと起動テストは失敗する。このスクリプトを変えたコミットを取り込んだら、もう一度実行する）。`virtio/net` か tap の処理（`src/nic.rs` を含む）を変えたら、`scripts/tap-tests.sh` も実行する（ユーザー名前空間を使えないホストでは、一時的なネットワーク名前空間を作るために sudo を使う）。`cargo` が見つからなければ、先に `. "$HOME/.cargo/env"` を実行する（Rust は rustup で入れ、バージョンは `rust-toolchain.toml` で固定） |
 | マージ後のテスト | Base が 1 日 1 回まで、全体のテスト（実機 KVM を使う統合テストを含む）を実行する。長いテストは `scripts/long-tests.sh` で実行する（約 40 分。負荷が高いと数時間）。通ればタグ `ci-pass-<日付>`、失敗したら原因のコミットを revert |
 | 同時に動かす数 | 作業中の Fork は常設を除いて 3 つまで |
 | 用語 | Skill `plain-it-japanese` を既定にする。TiVisor の用語はこの表に足す |

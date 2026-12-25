@@ -8,7 +8,8 @@
 #
 # The end shows the exit code and the time of each step. The exit code is 1 if any step failed.
 # They need what `cargo test` needs, and also 16 GiB of available memory and 4 GiB in $TMPDIR
-# or /tmp. The tests that only measure are not included, see tests/common/measure.rs.
+# or /tmp. The tests that only measure are not included, see tests/common/measure.rs. Those that
+# need a tap are in `scripts/tap-tests.sh`.
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
@@ -17,7 +18,8 @@ tests=crates/tivisor/tests
 if [ $# -eq 0 ]; then
     set -- lib
     for file in "$tests"/*.rs; do
-        set -- "$@" "$(basename "$file" .rs)"
+        # `scripts/tap-tests.sh` runs these.
+        [ "$(basename "$file")" = tap.rs ] || set -- "$@" "$(basename "$file" .rs)"
     done
 else
     for step in "$@"; do
@@ -37,7 +39,7 @@ fi
 run() {
     cargo test --release --config profile.release.debug-assertions=true \
         --config profile.release.overflow-checks=true -p tivisor "$@" -- \
-        --ignored --nocapture --test-threads=1
+        --ignored --nocapture --test-threads=1 --skip host_tap
 }
 
 # Without the checks, the tests would succeed and say less than they seem to.

@@ -21,10 +21,11 @@ use tivisor::linux::BootError;
 use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
 use tivisor::on_panic;
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
 
 use crate::disk_file::DiskArgument;
+use crate::nic::NicArgument;
 use crate::output::{Format, Line, Output};
 use crate::panics;
 use crate::signals::{self, EndSignals};
@@ -59,8 +60,9 @@ const RESET_INTERVAL: Duration = Duration::from_secs(60);
 
 /// PCI slot of the device for random numbers.
 const RNG_SLOT: u8 = 1;
-/// PCI slots of the disks, in the order of the command line.
-const DISK_SLOTS: std::ops::RangeInclusive<u8> = 2..=31;
+/// PCI slots of the disks, in the order of the command line. The network interfaces have the
+/// last ones, from the end, so that another disk does not change the slot of an interface.
+const SLOTS: std::ops::RangeInclusive<u8> = 2..=31;
 
 /// The kernel and the initramfs have to be in the RAM below this address.
 const LOW_RAM: u64 = 3 << 30;
@@ -76,6 +78,7 @@ pub struct Arguments {
     memory: u64,
     allocation: RamAllocation,
     disks: Vec<DiskArgument>,
+    nics: Vec<NicArgument>,
 }
 
 impl Arguments {
@@ -84,7 +87,8 @@ impl Arguments {
         /// The last ones can be repeated.
         const DISK: usize = 6;
         const READ_ONLY_DISK: usize = 7;
-        const NAMES: [&str; 8] = [
+        const NIC: usize = 8;
+        const NAMES: [&str; 9] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -93,9 +97,10 @@ impl Arguments {
             "--memory-allocation",
             "--disk",
             "--read-only-disk",
+            "--nic",
         ];
         let mut values = [const { None::<OsString> }; DISK];
-        let mut disks = Vec::new();
+        let (mut disks, mut nics) = (Vec::new(), Vec::new());
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             let bytes = argument.as_bytes();
@@ -121,12 +126,22 @@ impl Arguments {
                 },
             };
             if i >= DISK {
-                disks.push(DiskArgument {
-                    path: value.into(),
-                    read_only: i == READ_ONLY_DISK,
-                });
-                if disks.len() > DISK_SLOTS.len() {
-                    return Err(format!("more than {} disks", DISK_SLOTS.len()));
+                if i == NIC {
+                    let text = value.to_str().ok_or_else(|| {
+                        format!("{name} {value:?}: this cannot be the name of a tap")
+                    })?;
+                    nics.push(NicArgument::parse(text)?);
+                } else {
+                    disks.push(DiskArgument {
+                        path: value.into(),
+                        read_only: i == READ_ONLY_DISK,
+                    });
+                }
+                if disks.len() + nics.len() > SLOTS.len() {
+                    return Err(format!(
+                        "more than {} disks and network interfaces",
+                        SLOTS.len()
+                    ));
                 }
                 continue;
             }
@@ -161,6 +176,7 @@ impl Arguments {
                 .ok_or(format!("--memory-mib {memory} is too large"))?,
             allocation,
             disks,
+            nics,
         })
     }
 }
@@ -607,6 +623,9 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
     };
     let disks = arguments.disks.iter().map(DiskArgument::open);
     let disks = disks.collect::<Result<Vec<_>, _>>()?;
+    let limit = OffloadLimit::new();
+    let nics = arguments.nics.iter().map(|nic| nic.open(limit.clone()));
+    let nics = nics.collect::<Result<Vec<_>, _>>()?;
     // Whoever has started this command learns at once that the VM has failed.
     let failure_timeout = Duration::ZERO;
     let topology = Topology::one_package(arguments.cpus);
@@ -619,10 +638,13 @@ fn create(arguments: &Arguments, serial: Output, messages: Output) -> Result<Mac
         #[cfg(test)]
         defects::add_device(_editor)?;
         // Every VM has this device (S-W5).
-        let thread = DeviceThread::new()?;
+        let thread = DeviceThread::with_nics(&nics)?;
         root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
-        for (slot, disk) in DISK_SLOTS.zip(&disks) {
+        for (slot, disk) in SLOTS.zip(&disks) {
             root.add(slot, VirtioPci::disk(vm, &thread, disk)?)?;
+        }
+        for (slot, nic) in SLOTS.rev().zip(&nics) {
+            root.add(slot, VirtioPci::nic(vm, &thread, nic)?)?;
         }
         Ok(())
     });
@@ -831,8 +853,12 @@ mod tests {
                     read_only,
                 })
                 .into(),
+            nics: ["t,02:00:00:00:00:01", "a,02:00:00:00:00:02"]
+                .map(|value| NicArgument::parse(value).unwrap())
+                .into(),
         };
         let result = parse(&[
+            "--nic=t,02:00:00:00:00:01",
             "--memory-mib=512",
             "--disk=d",
             "--read-only-disk",
@@ -847,6 +873,8 @@ mod tests {
             "2",
             "--initramfs",
             "i",
+            "--nic",
+            "a,02:00:00:00:00:02",
         ]);
         assert_eq!(result, Ok(expected));
         let result = parse(&["--kernel", "k", "--cpus", "1", "--memory-mib", "64"]).unwrap();
@@ -861,6 +889,7 @@ mod tests {
             (&["--cpu=1"][..], "unknown argument \"--cpu=1\""),
             (&["disk"], "unknown argument \"disk\""),
             (&["--cpus=1"], "--cpus is given twice"),
+            (&["--nic=tap0"], "--nic \"tap0\": write the name of the tap"),
             (&["--cmdline"], "--cmdline needs a value"),
             (
                 &["--memory-allocation=all"],
@@ -871,8 +900,16 @@ mod tests {
             let error = parse(&[&complete, extra].concat()).unwrap_err();
             assert!(error.starts_with(message), "{error}");
         }
-        let error = parse(&[&complete[..], &["--disk=d"; 31]].concat()).unwrap_err();
-        assert_eq!(error, "more than 30 disks");
+        let nic = "--nic=t,02:00:00:00:00:01";
+        for (disks, nics) in [(31, 0), (0, 31), (30, 1), (11, 20)] {
+            let mut arguments = [&complete[..], &vec!["--disk=d"; disks]].concat();
+            arguments.extend(vec![nic; nics]);
+            let error = parse(&arguments).unwrap_err();
+            assert_eq!(error, "more than 30 disks and network interfaces");
+            arguments.pop();
+            let result = parse(&arguments).unwrap();
+            assert_eq!(result.disks.len() + result.nics.len(), 30);
+        }
         for missing in 0..3 {
             let mut arguments = complete.to_vec();
             let name = arguments.remove(missing).split('=').next().unwrap();

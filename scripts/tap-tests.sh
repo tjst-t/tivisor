@@ -46,6 +46,9 @@ if [ "${1-}" = --in-namespace ]; then
     # A frame of 9000 bytes takes about 1 ms here.
     tc qdisc add dev tap4 root tbf rate 80mbit burst 20k limit 10m
     ip link set lo up
+    # Interfaces that must be refused.
+    ip tuntap add tun0 mode tun user "$user"
+    ip tuntap add others mode tap user 0 vnet_hdr
 
     set -- --user-of-tests "$@"
     if [ "$kind" = root ]; then
@@ -85,12 +88,13 @@ done
 
 # Prints the paths of the programs.
 programs() {
-    cargo test --no-run --lib 2>&1 | tee /dev/stderr |
+    cargo test --no-run --lib --test tap 2>&1 | tee /dev/stderr |
         sed -n 's/^ *Executable .*(\(.*\))$/\1/p'
 }
 root=$(cd ../.. && pwd)
 paths=$(programs)
-[ -n "$paths" ] || fail "the tests cannot be built"
+# The library and the file `tests/tap.rs`.
+[ "$(printf '%s\n' "$paths" | grep -c .)" -eq 2 ] || fail "the tests cannot be built"
 set --
 for path in $paths; do
     case $path in
