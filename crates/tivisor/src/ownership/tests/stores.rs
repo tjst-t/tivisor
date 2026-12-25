@@ -19,6 +19,7 @@ enum Mistake {
     ComparesContents,
     WritesAtConflict,
     RefusesRepeated,
+    ComparesExpectedOfRepeated,
     AcceptsChangedContents,
     LosesHash,
     IsNotShared,
@@ -68,6 +69,11 @@ impl RecordStore for MemoryStore {
         }
         let repeated = match self.mistake {
             Mistake::RefusesRepeated => false,
+            Mistake::ComparesExpectedOfRepeated => {
+                let mut older = records.iter().rev().map(Record::revision);
+                let replaced = older.find(|revision| *revision != record.revision());
+                stored.as_ref() == Some(record) && replaced == expected
+            }
             Mistake::AcceptsChangedContents => {
                 stored.as_ref().map(Record::revision) == Some(record.revision())
             }
@@ -123,6 +129,7 @@ fn the_test_of_stores_finds_mistakes() {
         Mistake::ComparesContents,
         Mistake::WritesAtConflict,
         Mistake::RefusesRepeated,
+        Mistake::ComparesExpectedOfRepeated,
         Mistake::AcceptsChangedContents,
         Mistake::LosesHash,
         Mistake::IsNotShared,
@@ -146,6 +153,9 @@ enum Event {
     /// The answer is lost after the change, and then somebody else changes the record.
     UnknownThenRegisters,
     GivesAway,
+    /// Only one of the two is different.
+    ChangesHost,
+    ChangesNumber,
 }
 
 use Event::*;
@@ -198,6 +208,8 @@ impl RecordStore for Script {
             UnknownBefore => return lost(),
             Registers => self.change(|c| c.rollback = Some(DISK)),
             GivesAway => self.change(give_away),
+            ChangesHost => self.change(|c| c.owner.host = host("elsewhere")),
+            ChangesNumber => self.change(|c| c.owner.number += 1),
             Works | UnknownAfter | UnknownThenRegisters => {}
         }
         self.store.replace(expected, record)?;
@@ -246,7 +258,7 @@ fn start_request() -> StartRequest {
 #[test]
 fn a_vm_only_starts_if_the_record_says_so() {
     let directory = TestDirectory::new();
-    let lock = directory.store().lock().unwrap();
+    let lock = || directory.store().lock().unwrap();
     // The events, whether the VM starts, and otherwise the error.
     for (events, error) in [
         (&[][..], ""),
@@ -263,13 +275,13 @@ fn a_vm_only_starts_if_the_record_says_so() {
         (&[UnknownAfter, Fails, Fails], "unknown"),
     ] {
         let store = Script::new(Some(stopped()), events);
-        let result = begin(&store, &lock, &start_request());
+        let result = begin(&store, lock(), &start_request());
         let found = match &result {
             Ok(_) => "",
             Err(OwnershipError::Store(_)) => "store",
             Err(OwnershipError::Conflict) => "conflict",
             Err(OwnershipError::Unknown(_)) => "unknown",
-            Err(OwnershipError::Refused(_)) => "refused",
+            Err(OwnershipError::Refused(_) | OwnershipError::WrongLock) => "refused",
         };
         assert_eq!(found, error, "{events:?}");
         if let Ok(started) = result {
@@ -284,17 +296,19 @@ fn a_vm_only_starts_if_the_record_says_so() {
     }
 
     let store = Script::new(None, &[]);
-    let result = begin(&store, &lock, &start_request());
+    let result = begin(&store, lock(), &start_request());
     assert!(matches!(
         result,
         Err(OwnershipError::Refused(Refusal::NoRecord))
     ));
     assert_eq!(store.contents(), None);
     let create = StartRequest {
-        cause: Cause::Create,
+        cause: Cause::Create {
+            prepared: Generations::default(),
+        },
         ..start_request()
     };
-    let started = begin(&store, &lock, &create).unwrap();
+    let started = begin(&store, lock(), &create).unwrap();
     assert!(started.generation_id_changed);
     assert_eq!(store.contents().as_ref(), Some(started.record.contents()));
 }
@@ -302,14 +316,23 @@ fn a_vm_only_starts_if_the_record_says_so() {
 #[test]
 fn a_stopped_vm_is_recorded_unless_it_has_another_owner() {
     let directory = TestDirectory::new();
-    let lock = directory.store().lock().unwrap();
     let in_use = Contents {
         usage: Usage::InUse,
         ..stopped()
     };
+    // Starts the VM, and then stops it while these events happen.
+    let run = |events: &[Event], last: &Generations| {
+        let store = Script::new(Some(stopped()), &[]);
+        let lock = directory.store().lock().unwrap();
+        let started = begin(&store, lock, &start_request()).unwrap();
+        assert_eq!(store.contents().as_ref(), Some(&in_use));
+        *store.events.borrow_mut() = events.iter().rev().copied().collect();
+        let result = finish(&store, started, last);
+        (result, store.contents())
+    };
     let last = Generations {
         variables: Some(generation(0x0102, 9, b"x")),
-        tpm: None,
+        tpm: Some(generation(0x0102, 3, b"y")),
     };
     let done = Contents {
         generations: last.clone(),
@@ -329,28 +352,176 @@ fn a_stopped_vm_is_recorded_unless_it_has_another_owner() {
         (&[Fails], None),
         (&[UnknownBefore; 3], None),
     ] {
-        let store = Script::new(Some(in_use.clone()), events);
-        let result = finish(&store, &lock, &in_use.owner, &last);
+        let (result, contents) = run(events, &last);
         assert_eq!(result.is_ok(), expected.is_some(), "{events:?}");
-        assert_eq!(store.contents().as_ref(), expected.or(Some(&in_use)));
+        assert_eq!(contents.as_ref(), expected.or(Some(&in_use)));
     }
 
-    let store = Script::new(Some(in_use.clone()), &[GivesAway]);
-    let result = finish(&store, &lock, &in_use.owner, &last);
-    let mut elsewhere = in_use.clone();
-    give_away(&mut elsewhere);
-    match result {
-        Err(OwnershipError::Refused(Refusal::NotOwner(owner))) => {
-            assert_eq!(owner, elsewhere.owner);
+    let Owner { host: here, number } = in_use.owner.clone();
+    for (event, host, number) in [
+        (GivesAway, host("elsewhere"), number + 1),
+        (ChangesHost, host("elsewhere"), number),
+        (ChangesNumber, here, number + 1),
+    ] {
+        let (result, contents) = run(&[event], &last);
+        let owner = Owner { host, number };
+        match result {
+            Err(OwnershipError::Refused(Refusal::NotOwner(found))) => assert_eq!(found, owner),
+            other => panic!("{event:?}: {other:?}"),
         }
-        other => panic!("{other:?}"),
+        let elsewhere = Contents {
+            owner,
+            ..in_use.clone()
+        };
+        assert_eq!(contents, Some(elsewhere));
     }
-    assert_eq!(store.contents(), Some(elsewhere));
 
     // Somebody always wins.
-    let store = Script::new(Some(in_use.clone()), &[Registers; 1000]);
-    let result = finish(&store, &lock, &in_use.owner, &last);
+    let (result, _) = run(&[Registers; 1000], &last);
     assert!(matches!(result, Err(OwnershipError::Conflict)));
+}
+
+/// Otherwise the next start would find that everything is correct.
+#[test]
+fn a_vm_with_older_generations_is_not_recorded_as_stopped() {
+    let number = 0x0102;
+    let at_start = generation(number, 5, b"x");
+    let directory = TestDirectory::new();
+    let foreign = Refusal::ForeignGeneration(GenerationNumber {
+        owner: number - 1,
+        sequence: 9,
+    });
+    for (recorded, last, refusal) in [
+        (&at_start, Some(at_start.clone()), None),
+        (&at_start, Some(generation(number, 6, b"y")), None),
+        (
+            &at_start,
+            Some(generation(number, 4, b"x")),
+            Some(Refusal::RolledBackAtEnd),
+        ),
+        (
+            &at_start,
+            Some(generation(number, 5, b"y")),
+            Some(Refusal::RolledBackAtEnd),
+        ),
+        (&at_start, None, Some(Refusal::RolledBackAtEnd)),
+        (
+            &generation(number - 1, 8, b"x"),
+            Some(generation(number - 1, 9, b"x")),
+            Some(foreign),
+        ),
+    ] {
+        for is_tpm in [false, true] {
+            // The other one is always correct.
+            let generations = |generation: Option<Generation>| match is_tpm {
+                false => Generations {
+                    variables: generation,
+                    tpm: Some(at_start.clone()),
+                },
+                true => Generations {
+                    variables: Some(at_start.clone()),
+                    tpm: generation,
+                },
+            };
+            let recorded = generations(Some(recorded.clone()));
+            let before = Contents {
+                generations: recorded.clone(),
+                ..stopped()
+            };
+            let store = Script::new(Some(before.clone()), &[]);
+            let request = StartRequest {
+                found: recorded,
+                ..start_request()
+            };
+            let lock = directory.store().lock().unwrap();
+            let started = begin(&store, lock, &request).unwrap();
+            let last = generations(last.clone());
+            let found = match finish(&store, started, &last) {
+                Ok(_) => None,
+                Err(OwnershipError::Refused(refusal)) => Some(refusal),
+                Err(e) => panic!("{e}"),
+            };
+            assert_eq!(found, refusal, "{last:?}");
+            let expected = match found {
+                None => Contents {
+                    generations: last,
+                    ..before
+                },
+                Some(_) => Contents {
+                    usage: Usage::InUse,
+                    ..before
+                },
+            };
+            assert_eq!(store.contents(), Some(expected));
+        }
+    }
+}
+
+/// Checks that the VM is locked whenever the record changes.
+struct Locked<'a>(FileStore, &'a TestDirectory);
+
+impl RecordStore for Locked<'_> {
+    fn read(&self) -> Result<Option<Record>, StoreError> {
+        self.0.read()
+    }
+
+    fn replace(&self, expected: Option<Revision>, record: &Record) -> Result<(), ReplaceError> {
+        let is_locked = || assert!(matches!(self.1.store().lock(), Err(LockError::Running)));
+        is_locked();
+        let result = self.0.replace(expected, record);
+        is_locked();
+        result
+    }
+}
+
+#[test]
+fn a_vm_is_locked_from_the_first_to_the_last_change() {
+    let directory = TestDirectory::new();
+    let store = Locked(directory.store(), &directory);
+    store
+        .0
+        .replace(None, &Record::new(stopped()).unwrap())
+        .unwrap();
+    let lock = || directory.store().lock();
+    let started = begin(&store, lock().unwrap(), &start_request()).unwrap();
+    assert!(matches!(lock(), Err(LockError::Running)));
+    // Whoever manages the VM can still do this.
+    register_rollback(&directory.store(), DISK).unwrap();
+    finish(&store, started, &Generations::default()).unwrap();
+    // It is free after a VM that does not start, too.
+    let request = StartRequest {
+        host: host("elsewhere"),
+        ..start_request()
+    };
+    let result = begin(&store, lock().unwrap(), &request);
+    assert!(matches!(result, Err(OwnershipError::Refused(_))));
+    // Without `finish`, the record still says that the VM is in use.
+    drop(begin(&store, lock().unwrap(), &start_request()).unwrap());
+    let started = begin(&store, lock().unwrap(), &start_request()).unwrap();
+    assert!(started.problems.unverified);
+}
+
+#[test]
+fn the_lock_of_another_vm_is_refused() {
+    let [directory, other] = [(); 2].map(|()| TestDirectory::new());
+    let store = directory.store();
+    let before = Record::new(stopped()).unwrap();
+    store.replace(None, &before).unwrap();
+    let result = begin(&store, other.store().lock().unwrap(), &start_request());
+    assert!(matches!(result, Err(OwnershipError::WrongLock)));
+    assert_eq!(store.read().unwrap(), Some(before));
+
+    // The way to the directory makes no difference.
+    let link = other.0.join("link");
+    std::os::unix::fs::symlink(&directory.0, &link).unwrap();
+    let lock = RunLock::take(&link).unwrap();
+    let started = begin(&store, lock, &start_request()).unwrap();
+    let other = other.store();
+    other.replace(None, &started.record).unwrap();
+    let result = finish(&other, started, &Generations::default());
+    assert!(matches!(result, Err(OwnershipError::WrongLock)));
+    let record = other.read().unwrap().unwrap();
+    assert_eq!(record.contents().usage, Usage::InUse);
 }
 
 #[test]
@@ -367,9 +538,10 @@ fn rollbacks_are_registered_until_the_next_start() {
     assert_eq!(store.contents(), Some(expected));
 
     let directory = TestDirectory::new();
-    let lock = directory.store().lock().unwrap();
-    let started = begin(&store, &lock, &start_request()).unwrap();
+    let lock = || directory.store().lock().unwrap();
+    let started = begin(&store, lock(), &start_request()).unwrap();
     assert!(started.generation_id_changed);
+    drop(started);
     let expected = Contents {
         usage: Usage::InUse,
         generation_id: [2; 16],
@@ -377,7 +549,7 @@ fn rollbacks_are_registered_until_the_next_start() {
     };
     assert_eq!(store.contents(), Some(expected));
     // If the guest never saw the new ID, the next start still has it.
-    let started = begin(&store, &lock, &start_request()).unwrap();
+    let started = begin(&store, lock(), &start_request()).unwrap();
     assert!(!started.generation_id_changed);
     assert_eq!(started.record.contents().generation_id, [2; 16]);
 

@@ -30,8 +30,8 @@ pub use record::{
     Revision, Rollback, Usage,
 };
 pub use start::{
-    Cause, Claim, OwnershipError, Problems, Refusal, Start, StartRequest, Unverified, decide,
-    register_rollback,
+    Cause, Claim, OwnershipError, Problems, Refusal, Report, Start, StartRequest, Unverified,
+    decide, register_rollback,
 };
 #[cfg(not(miri))]
 pub use start::{Started, begin, finish};
@@ -54,6 +54,17 @@ pub trait RecordStore {
     /// success too. A caller that got [`ReplaceError::Unknown`] therefore finds out what happened
     /// by repeating the same call.
     fn replace(&self, expected: Option<Revision>, record: &Record) -> Result<(), ReplaceError>;
+
+    /// Whether the lock belongs to the VM of this record. [`begin`] and [`finish`] refuse another
+    /// one.
+    ///
+    /// Without an implementation, every lock is accepted. Whoever keeps records somewhere else
+    /// than on this host then has to make sure that a VM always uses the same directory for its
+    /// lock, and that no other VM does.
+    #[cfg(not(miri))]
+    fn accepts_lock(&self, _lock: &RunLock) -> Result<bool, StoreError> {
+        Ok(true)
+    }
 }
 
 /// Why the record could not be read.

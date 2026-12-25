@@ -5,8 +5,10 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::time::{Duration, Instant};
+use std::{process, thread};
 
 use super::record::MAX_LEN;
 use super::{Record, RecordStore, ReplaceError, Revision, StoreError};
@@ -15,8 +17,13 @@ use super::{Record, RecordStore, ReplaceError, Revision, StoreError};
 const RECORD: &CStr = c"record";
 /// The next record, while it is written.
 const NEW_RECORD: &CStr = c"record.new";
-/// Locked while the VM runs.
+/// Locked while the record changes.
 const LOCK: &CStr = c"lock";
+
+/// How long a change waits for other changes. Each of them only takes as long as the disk needs.
+pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
+/// How often it looks whether they are done.
+const INTERVAL: Duration = Duration::from_millis(1);
 
 /// The record of one VM in a directory of its own, on a local file system.
 ///
@@ -37,6 +44,13 @@ impl FileStore {
         Ok(Self { directory })
     }
 
+    /// Changes how long [`replace`](RecordStore::replace) waits while others change the record.
+    /// After that time, which is 10 seconds by default, it fails without changing anything.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.directory.timeout = timeout;
+        self
+    }
+
     /// Fails if a process of this host runs the VM.
     pub fn lock(&self) -> Result<RunLock, LockError> {
         RunLock::take_in(&self.directory)
@@ -51,6 +65,13 @@ impl RecordStore for FileStore {
     fn replace(&self, expected: Option<Revision>, record: &Record) -> Result<(), ReplaceError> {
         replace(&self.directory, expected, record)
     }
+
+    fn accepts_lock(&self, lock: &RunLock) -> Result<bool, StoreError> {
+        // Both are open, so nothing else can have the same number.
+        let [ours, locked] = [&self.directory.file, &lock.0.file].map(File::metadata);
+        let (ours, locked) = (ours?, locked?);
+        Ok((ours.dev(), ours.ino()) == (locked.dev(), locked.ino()))
+    }
 }
 
 /// Shows that no other process of this host runs the VM. The kernel removes the lock when this
@@ -58,10 +79,11 @@ impl RecordStore for FileStore {
 ///
 /// It is not a replacement for the record (S-R3): it says nothing about other hosts. The record
 /// alone cannot tell a VM that runs from one that ended without being stopped, and this can.
+///
+/// What is locked is the directory itself. If the path leads to another directory later, that one
+/// has no record of this VM.
 #[derive(Debug)]
-pub struct RunLock {
-    pub(super) file: File,
-}
+pub struct RunLock(pub(super) Lock);
 
 impl RunLock {
     /// Takes the lock in the directory of a VM, for a record that is somewhere else.
@@ -70,24 +92,9 @@ impl RunLock {
     }
 
     fn take_in(directory: &Directory) -> Result<Self, LockError> {
-        // Nobody ever removes this file. Two processes could then lock different files.
-        let file = directory.open_file(LOCK, libc::O_RDWR | libc::O_CREAT)?;
-        if !file.metadata()?.is_file() {
-            return Err(not_a_file().into());
-        }
-        // Children do not keep it: the descriptor is closed when they start their program.
-        set_lock(&file, libc::F_WRLCK).map_err(|e| match e.raw_os_error() {
-            Some(libc::EAGAIN | libc::EACCES) => LockError::Running,
-            _ => LockError::Io(e),
-        })?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for RunLock {
-    fn drop(&mut self) {
-        // Closing is not enough while a child has not started its program yet.
-        let _ = set_lock(&self.file, libc::F_UNLCK);
+        // The lock belongs to what was opened, so each caller has to open the directory again.
+        let file = directory.open_file(c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
+        Lock::take(file)?.map(Self).map_err(|_| LockError::Running)
     }
 }
 
@@ -175,13 +182,19 @@ pub(super) fn replace(
 /// An open directory. All names are relative to it, so that everything stays together if the path
 /// means something else later.
 #[derive(Debug)]
-pub(super) struct Directory(File);
+pub(super) struct Directory {
+    file: File,
+    /// How long a change waits for others.
+    pub(super) timeout: Duration,
+}
 
 impl Directory {
     pub(super) fn open(path: &Path) -> io::Result<Self> {
         let mut options = OpenOptions::new();
         options.read(true).custom_flags(libc::O_DIRECTORY);
-        options.open(path).map(Self)
+        let file = options.open(path)?;
+        let timeout = TIMEOUT;
+        Ok(Self { file, timeout })
     }
 
     /// Opens a file for this process only. Symbolic links are refused, and opening never waits.
@@ -189,7 +202,7 @@ impl Directory {
         let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         let mode: libc::mode_t = 0o600;
         // SAFETY: the name ends with a zero.
-        let fd = unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), flags, mode) };
+        let fd = unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags, mode) };
         check(fd)?;
         // SAFETY: the descriptor is new, so nobody else owns it.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) }.into())
@@ -198,19 +211,25 @@ impl Directory {
 
 impl Files for Directory {
     type File = File;
-    type Exclusive = DirectoryLock;
+    type Exclusive = Lock;
 
-    fn exclusive(&self) -> io::Result<DirectoryLock> {
-        // The lock belongs to what was opened, so each caller has to open the directory again.
-        let directory = self.open_file(c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
+    fn exclusive(&self) -> io::Result<Lock> {
+        // Nobody ever removes this file. Two processes could then lock different files.
+        let mut file = self.open_file(LOCK, libc::O_RDWR | libc::O_CREAT)?;
+        if !file.metadata()?.is_file() {
+            return Err(not_a_file());
+        }
+        let start = Instant::now();
         loop {
-            // SAFETY: the call has no memory operand.
-            let result = unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX) };
-            match check(result) {
-                Ok(()) => return Ok(DirectoryLock(directory)),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+            file = match Lock::take(file)? {
+                Ok(lock) => return Ok(lock),
+                Err(file) => file,
+            };
+            if start.elapsed() >= self.timeout {
+                let text = "another change of the ownership record does not end";
+                return Err(io::Error::new(io::ErrorKind::TimedOut, text));
             }
+            thread::sleep(INTERVAL);
         }
     }
 
@@ -244,41 +263,58 @@ impl Files for Directory {
     }
 
     fn rename(&self) -> io::Result<()> {
-        let directory = self.0.as_raw_fd();
+        let directory = self.file.as_raw_fd();
         // SAFETY: both names end with a zero.
         check(unsafe { libc::renameat(directory, NEW_RECORD.as_ptr(), directory, RECORD.as_ptr()) })
     }
 
     fn sync_names(&self) -> io::Result<()> {
-        self.0.sync_all()
+        self.file.sync_all()
     }
 
     fn remove(&self) -> io::Result<()> {
         // SAFETY: the name ends with a zero.
-        check(unsafe { libc::unlinkat(self.0.as_raw_fd(), NEW_RECORD.as_ptr(), 0) })
+        check(unsafe { libc::unlinkat(self.file.as_raw_fd(), NEW_RECORD.as_ptr(), 0) })
     }
 }
 
-/// Only for the time of one change. The lock of the VM is another one, because the record can
-/// also change while the VM runs.
-pub(super) struct DirectoryLock(pub(super) File);
+/// An open file or directory that only one holder can have locked, until this is dropped.
+///
+/// The lock belongs to what was opened, and not to the process, so closing another descriptor of
+/// the same file does not remove it. Children do not keep it: the descriptor is closed when they
+/// start their program.
+#[derive(Debug)]
+pub(super) struct Lock {
+    pub(super) file: File,
+    /// The process that has it.
+    process: u32,
+}
 
-impl Drop for DirectoryLock {
-    fn drop(&mut self) {
-        // As for `RunLock`.
+impl Lock {
+    /// Does not wait. Gives the file back if somebody else has locked it.
+    fn take(file: File) -> io::Result<Result<Self, File>> {
         // SAFETY: the call has no memory operand.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        match check(result) {
+            Ok(()) => Ok(Ok(Self {
+                file,
+                process: process::id(),
+            })),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(Err(file)),
+            Err(e) => Err(e),
+        }
     }
 }
 
-/// Changes the lock on the whole file without waiting. It belongs to the open file, and not to
-/// the process, so closing another descriptor of the same file does not remove it.
-fn set_lock(file: &File, kind: libc::c_int) -> io::Result<()> {
-    // SAFETY: all bytes of this structure can be zero. It then covers the whole file.
-    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-    lock.l_type = kind as libc::c_short;
-    // SAFETY: the kernel only reads the structure.
-    check(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) })
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A child that was forked has a copy of this value, but the lock is not its own.
+        if self.process == process::id() {
+            // Closing is not enough while a child has not started its program yet.
+            // SAFETY: the call has no memory operand.
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 fn check(result: libc::c_int) -> io::Result<()> {

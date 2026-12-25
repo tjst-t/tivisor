@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Duration;
 use std::{env, ffi, fs, io};
 
 use tivisor::ownership::{
@@ -28,8 +29,14 @@ impl Directory {
     }
 
     fn store(&self) -> FileStore {
-        FileStore::open(&self.0).unwrap()
+        open(&self.0)
     }
+}
+
+/// With other tests on the same disk, the usual time to wait can be too short.
+fn open(path: &Path) -> FileStore {
+    let store = FileStore::open(path).unwrap();
+    store.with_timeout(Duration::from_secs(600))
 }
 
 impl Drop for Directory {
@@ -124,7 +131,7 @@ impl Drop for Process {
 /// The directory, if this is the other process.
 fn from_parent() -> Option<FileStore> {
     let path = env::var_os(VARIABLE)?;
-    Some(FileStore::open(path.as_ref()).unwrap())
+    Some(open(path.as_ref()))
 }
 
 #[test]
@@ -249,7 +256,10 @@ fn run_until_killed() {
         return;
     };
     let lock = store.lock().unwrap();
-    begin(&store, &lock, &request(Cause::Create)).unwrap();
+    let create = Cause::Create {
+        prepared: Generations::default(),
+    };
+    let _started = begin(&store, lock, &request(create)).unwrap();
     // It gets everything that this process does not keep for itself.
     let mut child = Command::new("sleep");
     child.arg("600").stdin(Stdio::null()).stdout(Stdio::null());
@@ -261,7 +271,7 @@ fn run_until_killed() {
 
 fn start(store: &FileStore) -> Started {
     let lock = store.lock().unwrap();
-    begin(store, &lock, &request(Cause::Automatic)).unwrap()
+    begin(store, lock, &request(Cause::Automatic)).unwrap()
 }
 
 /// The record says the same in both cases: while the VM runs, and after its process was killed.
@@ -297,23 +307,22 @@ fn a_running_vm_is_not_a_killed_one() {
     assert_eq!(started.problems, unverified);
     assert!(!started.generation_id_changed);
 
-    let lock = store.lock().unwrap();
-    let contents = started.record.contents();
-    finish(&store, &lock, &contents.owner, &contents.generations).unwrap();
-    drop(lock);
+    let generations = started.record.contents().generations.clone();
+    finish(&store, started, &generations).unwrap();
     let started = start(&store);
     assert_eq!(started.problems, Problems::default());
+    drop(started);
 
     let lock = store.lock().unwrap();
     let unknown = Cause::Requested {
         claim: Claim::Unknown,
-        accept_problems: false,
+        accepted: None,
     };
     let other = StartRequest {
         new_generation_id: [8; 16],
         ..request(unknown)
     };
-    let started = begin(&store, &lock, &other).unwrap();
+    let started = begin(&store, lock, &other).unwrap();
     assert!(started.generation_id_changed);
     assert_eq!(started.record.contents().generation_id, [8; 16]);
 }

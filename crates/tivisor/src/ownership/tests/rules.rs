@@ -67,7 +67,11 @@ impl State {
     }
 }
 
-fn record(states: [State; 2], usage: Usage, rollback: Option<Rollback>) -> Contents {
+fn record(states: [State; 2], usage: Usage, rollback: Option<Rollback>) -> Record {
+    Record::new(recorded(states, usage, rollback)).unwrap()
+}
+
+fn recorded(states: [State; 2], usage: Usage, rollback: Option<Rollback>) -> Contents {
     let [variables, tpm] = states.map(|state| state.generations()[0].clone());
     Contents {
         owner: Owner {
@@ -96,14 +100,26 @@ fn request(states: [State; 2], cause: Cause) -> StartRequest {
 fn requested(claim: Claim) -> Cause {
     Cause::Requested {
         claim,
-        accept_problems: false,
+        accepted: None,
     }
 }
 
-fn accepted(claim: Claim) -> Cause {
+/// Somebody saw these problems of the record and the request, and accepts them.
+fn accept(record: &Record, request: &StartRequest, claim: Claim, problems: Problems) -> Cause {
     Cause::Requested {
         claim,
-        accept_problems: true,
+        accepted: Some(Report {
+            problems,
+            revision: record.revision(),
+            found: request.found.clone(),
+        }),
+    }
+}
+
+fn create(states: [State; 2]) -> Cause {
+    let [variables, tpm] = states.map(|state| state.generations()[1].clone());
+    Cause::Create {
+        prepared: Generations { variables, tpm },
     }
 }
 
@@ -120,18 +136,22 @@ const UNVERIFIED: Problems = Problems {
     unverified: true,
     ..NONE
 };
+const BOTH: Problems = Problems {
+    mismatch: true,
+    ..UNVERIFIED
+};
 const INCOMPLETE: Problems = Problems {
     incomplete_rollback: true,
     ..NONE
 };
 
 /// Whether the VM starts, with which ID, and with which problems.
-fn outcome(record: &Contents, request: &StartRequest) -> Result<([u8; 16], Problems), Refusal> {
+fn outcome(record: &Record, request: &StartRequest) -> Result<([u8; 16], Problems), Refusal> {
     let start = decide(Some(record), request)?;
     let id = start.contents.generation_id;
     assert_eq!(start.generation_id_changed, id != OLD_ID);
     let expected = Contents {
-        owner: record.owner.clone(),
+        owner: record.contents().owner.clone(),
         generations: request.found.clone(),
         usage: Usage::InUse,
         generation_id: id,
@@ -139,6 +159,18 @@ fn outcome(record: &Contents, request: &StartRequest) -> Result<([u8; 16], Probl
     };
     assert_eq!(start.contents, expected);
     Ok((id, start.problems))
+}
+
+/// The same, but only with the problems of a refusal. What else it reports is checked here.
+fn problems(record: &Record, request: &StartRequest) -> Result<([u8; 16], Problems), Problems> {
+    outcome(record, request).map_err(|refusal| match refusal {
+        Refusal::Problems(report) => {
+            assert_eq!(report.revision, record.revision());
+            assert_eq!(report.found, request.found);
+            report.problems
+        }
+        other => panic!("{other:?}"),
+    })
 }
 
 /// Each row of the table in S-R4, if somebody says that the VM continues, and if the host starts
@@ -170,20 +202,27 @@ fn the_record_is_compared_with_the_stores() {
     ] {
         for states in [[state, Absent], [Absent, state]] {
             let record = record(states, usage, None);
+            // That the VM was not stopped is reported too.
+            let refused = match usage {
+                Stopped => MISMATCH,
+                InUse => BOTH,
+            };
             for cause in [requested(Claim::Continues), Cause::Automatic] {
                 let expected = match expected {
                     Some(problems) => Ok((OLD_ID, problems)),
-                    None => Err(Refusal::Problems(MISMATCH)),
+                    None => Err(refused),
                 };
-                let found = outcome(&record, &request(states, cause));
-                assert_eq!(found, expected, "{usage:?} {states:?} {cause:?}");
+                let found = problems(&record, &request(states, cause));
+                assert_eq!(found, expected, "{usage:?} {states:?}");
             }
             // Whoever accepts a rollback that nobody claimed gets a new ID.
             let expected = match expected {
                 Some(problems) => (OLD_ID, problems),
-                None => (NEW_ID, MISMATCH),
+                None => (NEW_ID, refused),
             };
-            let found = outcome(&record, &request(states, accepted(Claim::Continues)));
+            let mut request = request(states, Cause::Automatic);
+            request.cause = accept(&record, &request, Claim::Continues, expected.1);
+            let found = problems(&record, &request);
             assert_eq!(found, Ok(expected), "{usage:?} {states:?}");
         }
     }
@@ -197,10 +236,14 @@ fn a_foreign_generation_is_never_used() {
     ] {
         for states in [[state, Same], [Same, state]] {
             for usage in [Usage::InUse, Usage::Stopped] {
-                let request = request(states, accepted(Claim::Unknown));
+                let record = record(states, usage, None);
+                let mut request = request(states, Cause::Automatic);
                 let refusal = Refusal::ForeignGeneration(GenerationNumber { owner, sequence });
-                let found = outcome(&record(states, usage, None), &request);
-                assert_eq!(found, Err(refusal));
+                assert_eq!(outcome(&record, &request), Err(refusal.clone()));
+                for problems in [MISMATCH, BOTH] {
+                    request.cause = accept(&record, &request, Claim::Unknown, problems);
+                    assert_eq!(outcome(&record, &request), Err(refusal.clone()));
+                }
             }
         }
     }
@@ -253,13 +296,16 @@ fn everything_has_to_be_rolled_back_together() {
             let record = record(states, Usage::Stopped, registered);
             let expected = match complete {
                 true => Ok((NEW_ID, NONE)),
-                false => Err(Refusal::Problems(INCOMPLETE)),
+                false => Err(INCOMPLETE),
             };
-            let found = outcome(&record, &request(states, cause));
-            assert_eq!(found, expected, "{states:?} {rollback:?} {cause:?}");
+            let request = request(states, cause);
+            assert_eq!(problems(&record, &request), expected, "{request:?}");
         }
         let record = record(states, Usage::Stopped, None);
-        assert!(outcome(&record, &request(states, accepted(claim))).is_ok());
+        let mut request = request(states, Cause::Automatic);
+        let seen = if complete { NONE } else { INCOMPLETE };
+        request.cause = accept(&record, &request, claim, seen);
+        assert_eq!(problems(&record, &request), Ok((NEW_ID, seen)));
     }
     // A part is registered, and the other part claimed.
     let states = [Same, Same];
@@ -278,11 +324,11 @@ fn a_vm_can_refuse_to_start_unverified() {
     };
     let in_use = record(states, Usage::InUse, None);
     for cause in [requested(Claim::Continues), Cause::Automatic] {
-        let found = outcome(&in_use, &refuse(cause));
-        assert_eq!(found, Err(Refusal::Problems(UNVERIFIED)));
+        assert_eq!(problems(&in_use, &refuse(cause)), Err(UNVERIFIED));
     }
-    let found = outcome(&in_use, &refuse(accepted(Claim::Continues)));
-    assert_eq!(found, Ok((OLD_ID, UNVERIFIED)));
+    let mut request = refuse(Cause::Automatic);
+    request.cause = accept(&in_use, &request, Claim::Continues, UNVERIFIED);
+    assert_eq!(problems(&in_use, &request), Ok((OLD_ID, UNVERIFIED)));
     let stopped = record(states, Usage::Stopped, None);
     assert_eq!(
         outcome(&stopped, &refuse(Cause::Automatic)),
@@ -290,12 +336,52 @@ fn a_vm_can_refuse_to_start_unverified() {
     );
 }
 
+/// Whoever accepts problems only accepts the ones that they saw, and only once.
+#[test]
+fn only_what_somebody_saw_can_be_accepted() {
+    let states = [Older, Same];
+    let old = record(states, Usage::InUse, None);
+    let good = |record: &Record| {
+        let mut request = request(states, Cause::Automatic);
+        request.cause = accept(record, &request, Claim::Continues, BOTH);
+        request
+    };
+    assert_eq!(problems(&old, &good(&old)), Ok((NEW_ID, BOTH)));
+
+    for seen in [NONE, UNVERIFIED, MISMATCH, INCOMPLETE] {
+        let mut request = good(&old);
+        request.cause = accept(&old, &request, Claim::Continues, seen);
+        assert_eq!(problems(&old, &request), Err(BOTH), "{seen:?}");
+    }
+    // Somebody wrote the record again.
+    let new = Record::new(old.contents().clone()).unwrap();
+    assert_eq!(problems(&new, &good(&old)), Err(BOTH));
+    // The stores changed, but their problems have the same name.
+    for states in [[OlderOfFormerOwner, Same], [Older, OtherContent]] {
+        let changed = StartRequest {
+            found: request(states, Cause::Automatic).found,
+            ..good(&old)
+        };
+        assert_eq!(problems(&old, &changed), Err(BOTH), "{states:?}");
+    }
+
+    // Even if nothing is wrong any more, whoever accepted something has to look again.
+    let stopped = record([Same, Same], Usage::Stopped, None);
+    let request = StartRequest {
+        cause: good(&old).cause,
+        ..request([Same, Same], Cause::Automatic)
+    };
+    let refusal = outcome(&stopped, &request).unwrap_err();
+    assert_eq!(problems(&stopped, &request), Err(NONE));
+    assert!(!refusal.to_string().is_empty());
+}
+
 #[test]
 fn only_the_owner_starts_the_vm() {
     let states = [Absent, Absent];
     let record = record(states, Usage::Stopped, None);
-    let refused = || Err(Refusal::NotOwner(record.owner.clone()));
-    for cause in [Cause::Automatic, accepted(Claim::Unknown)] {
+    let refused = || Err(Refusal::NotOwner(record.contents().owner.clone()));
+    for cause in [Cause::Automatic, requested(Claim::Unknown)] {
         let good = request(states, cause);
         for number in [Some(OWNER), None] {
             let here = StartRequest {
@@ -326,17 +412,18 @@ fn only_a_new_vm_starts_without_a_record() {
     for cause in [
         Cause::Automatic,
         requested(Claim::Continues),
-        accepted(Claim::Unknown),
+        requested(Claim::Unknown),
     ] {
         let found = decide(None, &request(states, cause));
         assert_eq!(found, Err(Refusal::NoRecord));
     }
-    let create = request([Appeared, Absent], Cause::Create);
-    let start = decide(None, &create).unwrap();
+    let prepared = [Appeared, NewerThanFormerOwner];
+    let new = request(prepared, create(prepared));
+    let start = decide(None, &new).unwrap();
     let expected = Contents {
-        generations: create.found.clone(),
+        generations: new.found.clone(),
         generation_id: NEW_ID,
-        ..record(states, Usage::InUse, None)
+        ..recorded(states, Usage::InUse, None)
     };
     assert_eq!(start.contents, expected);
     assert!(start.generation_id_changed);
@@ -344,19 +431,36 @@ fn only_a_new_vm_starts_without_a_record() {
 
     let first = StartRequest {
         number: None,
-        ..request(states, Cause::Create)
+        ..request(states, create(states))
     };
     let start = decide(None, &first).unwrap();
     assert_eq!(start.contents.owner.number, 1);
 
     for states in [[OfNextOwner, Absent], [Absent, OfNextOwner]] {
-        let found = decide(None, &request(states, Cause::Create));
+        let found = decide(None, &request(states, create(states)));
         assert!(matches!(found, Err(Refusal::ForeignGeneration(_))));
     }
 
     let existing = record(states, Usage::Stopped, None);
-    let found = decide(Some(&existing), &request(states, Cause::Create));
+    let found = decide(Some(&existing), &request(states, create(states)));
     assert_eq!(found, Err(Refusal::Exists));
+}
+
+/// What is left of an earlier VM must not become a part of a new one.
+#[test]
+fn a_new_vm_only_has_what_was_prepared() {
+    for (prepared, found) in [
+        ([Absent, Absent], [Appeared, Absent]),
+        ([Absent, Absent], [Absent, Appeared]),
+        ([Appeared, Absent], [Newer, Absent]),
+        ([Appeared, Absent], [Appeared, Appeared]),
+        ([Same, Absent], [OtherContent, Absent]),
+        ([Appeared, Appeared], [Appeared, Absent]),
+        ([Appeared, Appeared], [Absent, Appeared]),
+    ] {
+        let result = decide(None, &request(found, create(prepared)));
+        assert_eq!(result, Err(Refusal::NotPrepared), "{prepared:?} {found:?}");
+    }
 }
 
 /// All combinations, against the rules in other words.
@@ -366,37 +470,53 @@ fn all_combinations_follow_the_rules() {
     let rollbacks: Vec<Option<Rollback>> = (0..8)
         .map(|bits| Rollback::new(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0))
         .collect();
-    let mut causes = vec![Cause::Automatic];
-    for accept_problems in flags {
-        let claims = [Claim::Continues, Claim::Unknown].into_iter();
-        let claims = claims.chain(rollbacks.iter().flatten().copied().map(Claim::RolledBack));
-        causes.extend(claims.map(|claim| Cause::Requested {
-            claim,
-            accept_problems,
-        }));
+    // What somebody claims, if anybody does, and which problems they accept.
+    let mut causes = vec![(None, None)];
+    let claims = [Claim::Continues, Claim::Unknown].into_iter();
+    for claim in claims.chain(rollbacks.iter().flatten().copied().map(Claim::RolledBack)) {
+        causes.push((Some(claim), None));
+        for mismatch in flags {
+            for incomplete_rollback in flags {
+                causes.extend(flags.map(|unverified| {
+                    let problems = Problems {
+                        mismatch,
+                        incomplete_rollback,
+                        unverified,
+                    };
+                    (Some(claim), Some(problems))
+                }));
+            }
+        }
     }
     let mut combinations = 0;
     for a in STATES {
         for b in STATES {
             for usage in [Usage::InUse, Usage::Stopped] {
                 for &registered in &rollbacks {
-                    for &cause in &causes {
+                    let states = [a, b];
+                    let record = record(states, usage, registered);
+                    for &(claim, accepted) in &causes {
                         for unverified in [Unverified::Start, Unverified::Refuse] {
                             if cfg!(miri) && combinations % 997 != 0 {
                                 combinations += 1;
                                 continue;
                             }
-                            let states = [a, b];
-                            let record = record(states, usage, registered);
-                            let request = StartRequest {
+                            let mut request = StartRequest {
                                 unverified,
-                                ..request(states, cause)
+                                ..request(states, Cause::Automatic)
                             };
+                            if let Some(claim) = claim {
+                                request.cause = match accepted {
+                                    None => requested(claim),
+                                    Some(seen) => accept(&record, &request, claim, seen),
+                                };
+                            }
                             let found = outcome(&record, &request).map_err(|e| match e {
-                                Refusal::Problems(problems) => Some(problems),
+                                Refusal::Problems(report) => Some(report.problems),
                                 Refusal::ForeignGeneration(_) => None,
                                 other => panic!("{other:?}"),
                             });
+                            let cause = (claim, accepted);
                             let expected = expect(states, usage, registered, cause, unverified);
                             assert_eq!(found, expected, "{record:?} {request:?}");
                             combinations += 1;
@@ -406,14 +526,14 @@ fn all_combinations_follow_the_rules() {
             }
         }
     }
-    assert_eq!(combinations, 12 * 12 * 2 * 8 * 19 * 2);
+    assert_eq!(combinations, 12 * 12 * 2 * 8 * 82 * 2);
 }
 
 fn expect(
     states: [State; 2],
     usage: Usage,
     registered: Option<Rollback>,
-    cause: Cause,
+    (claim, accepted): (Option<Claim>, Option<Problems>),
     unverified: Unverified,
 ) -> Result<([u8; 16], Problems), Option<Problems>> {
     if states.contains(&WrittenByFormerOwner) || states.contains(&OfNextOwner) {
@@ -432,18 +552,9 @@ fn expect(
         rolled_back[2] |= rollback.tpm();
     };
     registered.map(&mut add);
-    let (mut unknown, mut accept) = (false, false);
-    if let Cause::Requested {
-        claim,
-        accept_problems,
-    } = cause
-    {
-        accept = accept_problems;
-        match claim {
-            Claim::Continues => {}
-            Claim::Unknown => unknown = true,
-            Claim::RolledBack(rollback) => add(rollback),
-        }
+    let unknown = claim == Some(Claim::Unknown);
+    if let Some(Claim::RolledBack(rollback)) = claim {
+        add(rollback);
     }
     let exists = [true, states[0] != Absent, states[1] != Absent];
     let relevant = || rolled_back.iter().zip(exists).filter(|(_, exists)| *exists);
@@ -452,12 +563,12 @@ fn expect(
     let problems = Problems {
         mismatch,
         incomplete_rollback: count > 0 && count < relevant().count(),
-        unverified: usage == Usage::InUse && !mismatch,
+        unverified: usage == Usage::InUse,
     };
     let refuses = problems.mismatch
         || problems.incomplete_rollback
         || (problems.unverified && unverified == Unverified::Refuse);
-    if refuses && !accept {
+    if accepted.is_some_and(|seen| seen != problems) || refuses && accepted.is_none() {
         return Err(Some(problems));
     }
     let dangerous = mismatch || unknown || rolled_back.contains(&true);
@@ -471,7 +582,12 @@ fn problems_have_a_text() {
         incomplete_rollback: true,
         unverified: true,
     };
-    let text = Refusal::Problems(all).to_string();
+    let report = Report {
+        problems: all,
+        revision: record([Same, Same], Usage::InUse, None).revision(),
+        found: Generations::default(),
+    };
+    let text = Refusal::Problems(report).to_string();
     assert_eq!(text.split("; ").count(), 3, "{text}");
     assert_eq!(MISMATCH.to_string(), text.split("; ").next().unwrap());
     assert_eq!(NONE.to_string(), "");

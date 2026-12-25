@@ -8,8 +8,11 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use super::super::file::{Directory, Files, read, replace};
+use super::super::file::{Directory, Files, Lock, TIMEOUT, read, replace};
 use super::*;
 
 /// Is removed with everything in it.
@@ -25,8 +28,10 @@ impl TestDirectory {
         Self(path)
     }
 
+    /// With many threads on a slow disk, the usual time to wait can be too short.
     pub(super) fn store(&self) -> FileStore {
-        FileStore::open(&self.0).unwrap()
+        let store = FileStore::open(&self.0).unwrap();
+        store.with_timeout(Duration::from_secs(600))
     }
 
     fn names(&self) -> Vec<OsString> {
@@ -171,7 +176,7 @@ fn each_step_can_fail() {
             Step::Create | Step::Write | Step::WriteRest | Step::Sync
         ) {
             expected.push(Step::Remove);
-            assert_eq!(test.names(), ["record"], "after {failing:?}");
+            assert_eq!(test.names(), ["lock", "record"], "after {failing:?}");
         }
         assert_eq!(*steps.borrow(), expected);
         let visible = match failing {
@@ -192,7 +197,7 @@ fn each_step_can_fail() {
         replace(&files, Some(stored.revision()), &next).unwrap();
         assert_eq!(*steps.borrow(), STEPS);
         assert_eq!(read(&files).unwrap().as_ref(), Some(&next));
-        assert_eq!(test.names(), ["record"]);
+        assert_eq!(test.names(), ["lock", "record"]);
         stored = next;
     }
 }
@@ -261,7 +266,7 @@ fn kill_while_changing(count: usize) {
     store
         .replace(Some(record.revision()), &numbered(number + 1))
         .unwrap();
-    assert_eq!(test.names(), ["record"]);
+    assert_eq!(test.names(), ["lock", "record"]);
 }
 
 #[test]
@@ -312,7 +317,7 @@ fn damaged_and_strange_files_are_errors() {
             let kept = matches!(result, Err(ReplaceError::NotReplaced(_)));
             assert!(kept, "{what}: {result:?}");
         }
-        assert_eq!(test.names(), ["record"], "{what}");
+        assert_eq!(test.names(), ["lock", "record"], "{what}");
     };
     // An empty file is damaged. Only a missing one means that there is no record.
     for data in [&b""[..], b"TVOWNER\0", &[0; 100_000]] {
@@ -364,7 +369,7 @@ fn a_link_as_the_next_record_is_not_followed() {
     symlink(&target, test.0.join("record.new")).unwrap();
     test.store().replace(None, &numbered(1)).unwrap();
     assert_eq!(fs::read(&target).unwrap(), b"keep");
-    assert_eq!(test.names(), ["record"]);
+    assert_eq!(test.names(), ["lock", "record"]);
     assert!(test.store().read().unwrap().is_some());
 }
 
@@ -379,8 +384,6 @@ fn the_lock_has_only_one_holder() {
     // The record can still change.
     store.replace(None, &numbered(1)).unwrap();
     drop(lock);
-    // The file stays, otherwise two processes could lock different files.
-    assert_eq!(test.names(), ["lock", "record"]);
     let _lock = RunLock::take(&test.0).unwrap();
     assert!(matches!(store.lock(), Err(LockError::Running)));
 }
@@ -390,28 +393,168 @@ fn the_lock_has_only_one_holder() {
 fn a_dropped_lock_is_free_although_there_are_copies() {
     let test = TestDirectory::new();
     let lock = test.store().lock().unwrap();
-    let _copy = lock.file.try_clone().unwrap();
+    let _copy = lock.0.file.try_clone().unwrap();
     drop(lock);
     let _lock = test.store().lock().unwrap();
 
     let directory = Directory::open(&test.0).unwrap();
     let exclusive = directory.exclusive().unwrap();
-    let _copy = exclusive.0.try_clone().unwrap();
+    let _copy = exclusive.file.try_clone().unwrap();
     // This does not wait, unlike `exclusive`.
-    let other = fs::File::open(&test.0).unwrap();
+    let other = fs::File::open(test.0.join("lock")).unwrap();
     assert!(other.try_lock().is_err());
     drop(exclusive);
     other.try_lock().unwrap();
 }
 
+/// A child that was forked, but does not start a program, also has a copy of the value.
 #[test]
-fn a_strange_lock_is_an_error() {
+fn a_child_does_not_free_the_lock_of_its_parent() {
+    /// Drops the copy in a child.
+    fn drop_copy(lock: Lock) -> Lock {
+        // SAFETY: the child only does what is allowed in a process that had several threads: it
+        // makes system calls, and does not use the heap.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "{}", io::Error::last_os_error());
+        if child == 0 {
+            drop(lock);
+            // SAFETY: the call has no memory operand.
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = -1;
+        // SAFETY: the kernel only writes the status.
+        let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+        assert_eq!((waited, status), (child, 0));
+        lock
+    }
+
+    let test = TestDirectory::new();
+    let lock = drop_copy(test.store().lock().unwrap().0);
+    assert!(matches!(test.store().lock(), Err(LockError::Running)));
+    drop(lock);
+    let _lock = test.store().lock().unwrap();
+
+    let directory = Directory::open(&test.0).unwrap();
+    let exclusive = drop_copy(directory.exclusive().unwrap());
+    let other = fs::File::open(test.0.join("lock")).unwrap();
+    assert!(other.try_lock().is_err());
+    drop(exclusive);
+    other.try_lock().unwrap();
+}
+
+/// Neither the file for changes nor the path decides whether the VM runs.
+#[test]
+fn replaced_files_do_not_let_a_vm_start_twice() {
+    let start = |test: &TestDirectory, lock| {
+        let contents = numbered(1).contents().clone();
+        let request = StartRequest {
+            host: contents.owner.host,
+            number: None,
+            cause: Cause::Automatic,
+            found: contents.generations,
+            unverified: Unverified::Start,
+            new_generation_id: [0; 16],
+        };
+        begin(&test.store(), lock, &request)
+    };
+    let test = TestDirectory::new();
+    let store = test.store();
+    store.replace(None, &numbered(1)).unwrap();
+    let started = start(&test, store.lock().unwrap()).unwrap();
+    for is_replaced in [false, true] {
+        fs::remove_file(test.0.join("lock")).unwrap();
+        if is_replaced {
+            fs::write(test.0.join("lock"), "").unwrap();
+        }
+        assert!(matches!(test.store().lock(), Err(LockError::Running)));
+        // Changes are still possible, and create the file again.
+        register_rollback(&test.store(), Rollback::ALL).unwrap();
+        assert_eq!(test.names(), ["lock", "record"]);
+    }
+
+    let moved = TestDirectory::new();
+    fs::rename(&test.0, &moved.0).unwrap();
+    fs::create_dir(&test.0).unwrap();
+    let result = start(&test, test.store().lock().unwrap());
+    let refused = matches!(result, Err(OwnershipError::Refused(Refusal::NoRecord)));
+    assert!(refused, "{result:?}");
+    assert!(matches!(moved.store().lock(), Err(LockError::Running)));
+    // The VM that runs goes on with its own directory.
+    finish(&store, started, &Generations::default()).unwrap();
+    let record = moved.store().read().unwrap().unwrap();
+    assert_eq!(record.contents().usage, Usage::Stopped);
+}
+
+#[test]
+fn a_change_does_not_wait_forever() {
+    let test = TestDirectory::new();
+    let directory = Directory::open(&test.0).unwrap();
+    assert_eq!(directory.timeout, TIMEOUT);
+    let timeout = Duration::from_millis(50);
+    let store = test.store().with_timeout(timeout);
+    let start = Instant::now();
+    let (sender, receiver) = mpsc::channel();
+    let exclusive = directory.exclusive().unwrap();
+    let result = thread::scope(|scope| {
+        scope.spawn(|| sender.send(store.replace(None, &numbered(1))).unwrap());
+        // If this change waits forever, the test still ends, because the other one does.
+        let result = receiver.recv_timeout(Duration::from_secs(300));
+        drop(exclusive);
+        result.expect("the change ends before the other one")
+    });
+    assert!(start.elapsed() >= timeout);
+    match result {
+        Err(ReplaceError::NotReplaced(StoreError::Io(e))) => {
+            assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(store.read().unwrap(), None);
+    // Even without time to wait, it tries once.
+    let store = store.with_timeout(Duration::ZERO);
+    store.replace(None, &numbered(1)).unwrap();
+}
+
+/// Descriptors that cannot be written to a disk show that the right one is used, and that errors
+/// are not lost. They do not show what a loss of power does.
+#[test]
+fn failures_to_write_to_the_disk_are_errors() {
+    let test = TestDirectory::new();
+    let directory = Directory::open(&test.0).unwrap();
+    let file = directory.create().unwrap();
+    directory.sync(&file).unwrap();
+    directory.sync_names().unwrap();
+
+    let (_reader, writer) = io::pipe().unwrap();
+    let pipe = fs::File::from(std::os::fd::OwnedFd::from(writer));
+    assert!(directory.sync(&pipe).is_err());
+    let virtual_directory = Directory::open("/proc/self".as_ref()).unwrap();
+    assert!(virtual_directory.sync_names().is_err());
+    // This only depends on the file.
+    virtual_directory.sync(&file).unwrap();
+}
+
+#[test]
+fn only_the_beginning_of_a_long_file_is_read() {
+    let test = TestDirectory::new();
+    fs::write(test.0.join("record"), [0; 100_000]).unwrap();
+    let data = Directory::open(&test.0).unwrap().load().unwrap().unwrap();
+    // One byte more than the longest record, so that it is known to be too long.
+    assert_eq!(data.len(), 1025);
+}
+
+#[test]
+fn a_strange_file_as_the_lock_is_an_error() {
     let test = TestDirectory::new();
     let path = test.0.join("lock");
-    let fails = || assert!(matches!(test.store().lock(), Err(LockError::Io(_))));
+    let fails = || {
+        let result = test.store().replace(None, &numbered(1));
+        let kept = matches!(result, Err(ReplaceError::NotReplaced(StoreError::Io(_))));
+        assert!(kept, "{result:?}");
+        assert_eq!(test.names(), ["lock"]);
+    };
     symlink(test.0.join("target"), &path).unwrap();
     fails();
-    assert_eq!(test.names(), ["lock"]);
     fs::remove_file(&path).unwrap();
     make_fifo(&path);
     fails();

@@ -143,6 +143,10 @@ fn a_change_can_be_repeated((a, b): &(impl RecordStore, impl RecordStore)) {
     replace(b, None, &first);
     replace(a, Some(first.revision()), &second);
     replace(b, Some(first.revision()), &second);
+    // The record is there already, so it makes no difference what is expected.
+    for expected in [None, Some(second.revision()), Some(third.revision())] {
+        replace(a, expected, &second);
+    }
     assert_eq!(stored(a).as_ref(), Some(&second));
     replace(a, Some(second.revision()), &third);
     conflicts(b, Some(first.revision()), &second);
