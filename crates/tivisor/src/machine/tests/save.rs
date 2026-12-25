@@ -282,6 +282,10 @@ impl Guest {
 
     /// The vCPUs run, and the device writes.
     fn assert_works(&self) {
+        // Between two VMs, the RAM changes too, although no guest runs.
+        wait_until("the VM is complete", || {
+            matches!(self.handle.0.lock().phase, Phase::Running { .. })
+        });
         wait_until("there is a VM", || {
             counters(&self.ram).is_some_and(|counts| counts.iter().all(|n| *n > 0))
         });
