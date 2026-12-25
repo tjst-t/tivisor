@@ -185,7 +185,8 @@ pub(crate) trait Backend: Send {
     fn queue_limits(&self, index: usize) -> QueueLimits;
 
     /// Called once, before the guest runs. The backend can use `failures` to report errors that
-    /// do not stop the device.
+    /// do not stop the device. If this is called again, it has to keep the first one, as the
+    /// device does.
     fn connect(&mut self, failures: &FailureReporter) {
         let _ = failures;
     }
@@ -240,6 +241,9 @@ pub(crate) trait Backend: Send {
 
     /// Continues with a state in a new VM, after [`Self::start`] if the device was running.
     /// Nothing may begin before the next call of [`Self::process`]. An error ends the restore.
+    ///
+    /// As in [`Self::start`], the old VM can still run and use the same disk or network. So this
+    /// must not change anything on the host either.
     fn set_state(&mut self, state: &BackendState) -> Result<(), InvalidState> {
         let BackendState::Empty = state;
         Ok(())

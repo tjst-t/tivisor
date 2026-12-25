@@ -228,11 +228,14 @@ impl Default for Reporter {
 }
 
 impl Failures {
-    /// Also reports what has happened before.
+    /// Also reports what has happened before. If there is a reporter already, it stays.
     pub(super) fn connect(&self, reporter: FailureReporter) {
         let mut failures = lock(&self.0);
-        if let Reporter::Missing(Some(error)) = &mut *failures {
-            reporter.report(std::mem::take(error));
+        let Reporter::Missing(last) = &mut *failures else {
+            return;
+        };
+        if let Some(error) = last.take() {
+            reporter.report(error);
         }
         *failures = Reporter::Known(reporter);
     }

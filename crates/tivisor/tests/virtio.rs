@@ -14,7 +14,8 @@ use tivisor::control::{Control, Event, ResetReason};
 use tivisor::host::Host;
 use tivisor::machine::{Config, End, Machine};
 use tivisor::pci::{
-    FailureReporter, IoCompletion, PciFunction, PciRoot, Saveable, SlowOperations, StopCompletion,
+    DeviceState, FailureReporter, IoCompletion, PciFunction, PciRoot, Saveable, SlowOperations,
+    StopCompletion,
 };
 use tivisor::range_map::AddressRange;
 use tivisor::topology::Topology;
@@ -425,14 +426,12 @@ impl Moving {
         Arc::clone(&self.device.lock().unwrap())
     }
 
-    /// Replaces the device, unless no other is left. No vCPU may run.
-    fn replace(&self) {
-        let Some(new) = self.others.lock().unwrap().pop() else {
-            return;
-        };
+    /// Replaces the device. No vCPU may run. If `fails`, the new one stops as soon as it works.
+    fn replace(&self, fails: bool) {
+        let new = self.others.lock().unwrap().pop().unwrap();
         let old = self.device();
         let map = &self.map;
-        let state = {
+        let mut state = {
             let mut root = PciRoot::new();
             root.add(self.slot, Arc::new(OnlyStops(Arc::clone(&old))))
                 .unwrap();
@@ -445,6 +444,18 @@ impl Moving {
             drop(stopped);
             state
         };
+        if fails {
+            // As if the guest had changed its indexes, which only the first turn can find.
+            let mut functions = state.functions.iter_mut();
+            let function = functions.find(|f| f.slot == self.slot).unwrap();
+            let DeviceState::Virtio(device) = &mut function.device else {
+                panic!("{function:?}");
+            };
+            let position = &mut device.rings[0].as_mut().unwrap().position;
+            for index in [&mut position.next_available, &mut position.next_used] {
+                *index = index.wrapping_add(1 << 14);
+            }
+        }
         let range = *self.range.lock().unwrap();
         if let Some(range) = range {
             let operations = &mut SlowOperations::default();
@@ -452,16 +463,16 @@ impl Moving {
         }
         let mut root = PciRoot::new();
         root.add(self.slot, Arc::<VirtioPci>::clone(&new)).unwrap();
-        // Before the unused VM connects it.
+        // Before the unused VM connects it, which changes nothing then.
         if let Some(failures) = self.failures.lock().unwrap().clone() {
             new.connect(failures);
         }
         let restored = root.restore(map, &state).unwrap();
         let bus = restored.attach(DeviceBus::new(map.clone()).1).unwrap();
-        let (_handle, _control, restored) = Control::restored(bus);
+        let (_handle, control, restored) = Control::restored(bus);
         // From here on, the VM uses the new device.
         *self.device.lock().unwrap() = new;
-        restored.resume();
+        restored.resume(&control).unwrap();
         self.moves.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -563,22 +574,53 @@ const MOVING_RAM: u64 = 256 << 20;
 /// How often each device is replaced in a VM.
 const MOVES: usize = 20;
 
-/// Replaces the devices when the guest prints a number. The only vCPU waits for that.
+/// What the guest prints at the end.
+const WORKS: &[u8] = b"TiVisor: virtio-rng works.";
+
+/// Replaces the devices when the guest prints a number, and in the first VM once more at the
+/// end, by some that fail. The only vCPU waits for that.
 struct MovesDevices {
     output: Output,
-    line_begins: bool,
+    line: Vec<u8>,
     devices: Arc<Mutex<Vec<Weak<Moving>>>>,
+    moves: usize,
+    /// How many devices have failed, as the events tell.
+    failures: Arc<AtomicU32>,
+    is_first_vm: bool,
+}
+
+impl MovesDevices {
+    fn replace(&self, fails: bool) {
+        for device in &*self.devices.lock().unwrap() {
+            device.upgrade().unwrap().replace(fails);
+        }
+    }
 }
 
 impl Write for MovesDevices {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         for &byte in data {
-            if self.line_begins && byte == b'=' {
-                for device in &*self.devices.lock().unwrap() {
-                    device.upgrade().unwrap().replace();
+            if byte != b'\n' {
+                self.line.push(byte);
+                if self.line == b"=" && self.moves < MOVES {
+                    self.moves += 1;
+                    self.replace(false);
+                }
+                continue;
+            }
+            let line = std::mem::take(&mut self.line);
+            if line.trim_ascii_end().ends_with(WORKS) {
+                self.moves = 0;
+                if std::mem::take(&mut self.is_first_vm) {
+                    self.replace(true);
+                    // The guest resets the devices next, which can hide the failures. If they
+                    // are missing, the test finds it.
+                    let start = Instant::now();
+                    while self.failures.load(Ordering::SeqCst) < 2 && start.elapsed() < TIMEOUT {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
             }
-            self.line_begins = byte == b'\n';
         }
         self.output.write(data)
     }
@@ -587,7 +629,8 @@ impl Write for MovesDevices {
     }
 }
 
-/// The driver notices nothing when the device continues in another process.
+/// The driver notices nothing when the device continues in another process. The last devices
+/// fail, and the operator hears of that although they were not there when the VM began.
 #[test]
 fn linux_reads_random_numbers_after_moves() {
     let output = Output::default();
@@ -603,10 +646,14 @@ fn linux_reads_random_numbers_after_moves() {
     config.initramfs = cpio_files(&[("init", &program), ("virtio-rng", &module)]);
     config.command_line = b"console=ttyS0 panic=-1".to_vec();
     let devices = Arc::new(Mutex::new(Vec::new()));
+    let failures = Arc::new(AtomicU32::new(0));
     config.serial = Box::new(MovesDevices {
         output: output.clone(),
-        line_begins: true,
+        line: Vec::new(),
         devices: Arc::clone(&devices),
+        moves: 0,
+        failures: Arc::clone(&failures),
+        is_first_vm: true,
     });
     let moves = Arc::new(AtomicU32::new(0));
     let for_devices = Arc::clone(&moves);
@@ -621,7 +668,7 @@ fn linux_reads_random_numbers_after_moves() {
                 slot,
                 device: Mutex::new(VirtioPci::rng(vm, &thread)?),
                 others: Mutex::new(
-                    (0..MOVES)
+                    (0..=MOVES)
                         .map(|_| VirtioPci::rng(vm, &thread))
                         .collect::<Result<_, _>>()?,
                 ),
@@ -635,7 +682,11 @@ fn linux_reads_random_numbers_after_moves() {
         }
         Ok(())
     });
+    let failed = Arc::clone(&failures);
     config.on_event = Box::new(move |event| {
+        if let Event::DeviceFailed { .. } = event {
+            failed.fetch_add(1, Ordering::SeqCst);
+        }
         // Whether 2 MiB pages are missing depends on the host.
         if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
             sender.send(event).unwrap();
@@ -645,6 +696,17 @@ fn linux_reads_random_numbers_after_moves() {
     let handle = machine.handle();
     let thread = std::thread::spawn(move || machine.run());
     let text = || String::from_utf8_lossy(&output.0.lock().unwrap()).into_owned();
+    let mut failed = BTreeSet::new();
+    for _ in 0..2 {
+        match linux_events::next(&events, &output) {
+            Ok(Event::DeviceFailed { slot, error }) => {
+                assert!(error.contains("the driver broke a rule"), "{error}");
+                failed.insert(slot);
+            }
+            other => panic!("{other:?}, after the failures of {failed:?}:\n{}", text()),
+        }
+    }
+    assert_eq!(failed, BTreeSet::from([3, 4]));
     let event = linux_events::next(&events, &output);
     assert_eq!(event, Ok(Event::Reset(ResetReason::Guest)), "{}", text());
     handle.end();
@@ -652,7 +714,7 @@ fn linux_reads_random_numbers_after_moves() {
     let text = text();
     has_no_problems(&text);
     // The next VM may have done some too.
-    assert!(moves.load(Ordering::Relaxed) as usize >= 2 * MOVES);
+    assert!(moves.load(Ordering::Relaxed) as usize >= 2 * (MOVES + 1));
     let program = program_output(&text);
     assert!(program.contains("TiVisor: virtio-rng works."), "{text}");
     let numbers: Vec<_> = program

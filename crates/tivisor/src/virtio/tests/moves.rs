@@ -152,7 +152,7 @@ fn a_driver_can_continue_after_each_of_its_steps() {
             ..
         } = restore(&saved);
         let device = machine.first();
-        restored.resume();
+        restored.resume_for_test();
         let running = state.features.lock().unwrap().is_some();
         assert_eq!(running, count == STEPS.len());
         let messages = if running { vec![0x41, 0x42] } else { vec![] };
@@ -225,7 +225,7 @@ fn move_often(moves: usize) {
 
         let moved = restore(&saved);
         (machine, state, devices) = (moved.machine, moved.state, moved.devices);
-        moved.restored.resume();
+        moved.restored.resume_for_test();
         let device = machine.first();
         if forbids {
             assert_eq!(device.messages(), []);
@@ -289,7 +289,7 @@ fn requests_that_were_put_back_begin_again_in_the_new_vm() {
     queue = queue.moved(&moved.machine);
     assert_quiet(&moved.machine);
     assert_eq!(moved.state.in_flight(), 0);
-    moved.restored.resume();
+    moved.restored.resume_for_test();
     wait_until("the next attempts", || moved.state.in_flight() == 2);
     (0..2).for_each(|_| moved.state.finish_one());
     let ends = [(); 4].map(|()| queue.wait_for_used());
@@ -332,7 +332,7 @@ fn each_queue_gets_one_interrupt_after_a_move() {
             (device.messages(), pending, device.read8(pci::ISR))
         };
         assert_eq!(all(device), (vec![], 0, 0));
-        restored.resume();
+        restored.resume_for_test();
         if msix {
             assert_eq!(all(device), (vec![], 0b100, 0));
             device.write32(pci::VECTOR_TABLE + 2 * 16 + 12, 0);
@@ -376,7 +376,7 @@ fn the_isr_status_moves_too() {
         assert_eq!(device.read8(pci::ISR), isr);
         // Reading has cleared it.
         assert_eq!(device.read8(pci::ISR), 0);
-        moved.restored.resume();
+        moved.restored.resume_for_test();
         assert_eq!(device.read8(pci::ISR), 1);
     }
 }
@@ -394,7 +394,7 @@ fn pending_interrupts_move_too() {
     let moved = restore(&save(machine, devices));
     let device = moved.machine.first();
     assert_eq!(device.read32(pci::PENDING_BITS), 0b001);
-    moved.restored.resume();
+    moved.restored.resume_for_test();
     // Only the queue gets an interrupt because of the move.
     assert_eq!(device.messages(), [0x41]);
     device.write32(pci::VECTOR_TABLE + 12, 0);
@@ -423,7 +423,7 @@ fn devices_wait_until_they_are_told_to_continue() {
         let error = moved.devices.stop(TIMEOUT).err();
         assert_eq!(error, Some(NotStopped::InUse));
         if resume {
-            moved.restored.resume();
+            moved.restored.resume_for_test();
             let mut guest = Guest::from_parts(device, parts);
             wait_until("the requests", || moved.state.in_flight() == 2);
             guest.finish(&moved.state);
@@ -458,13 +458,13 @@ fn a_vm_can_be_saved_again_at_once() {
             .machine
             .first()
             .config_write(COMMAND, MEMORY | command);
-        moved.restored.resume();
+        moved.restored.resume_for_test();
         parts = Guest::from_parts(moved.machine.first(), parts).into_parts();
         saved = save(moved.machine, moved.devices);
         assert_eq!(disk(&mut saved).rings[0].as_ref().unwrap().put_back, [0, 1]);
     }
     let moved = restore(&saved);
-    moved.restored.resume();
+    moved.restored.resume_for_test();
     wait_until("the requests", || moved.state.in_flight() == 2);
     let mut guest = Guest::from_parts(moved.machine.first(), parts);
     (0..2).for_each(|_| moved.state.finish_one());
@@ -491,7 +491,7 @@ fn the_generation_of_the_configuration_moves_too() {
         change(8);
         assert_eq!(device.read_bytes(pci::CONFIG), [7, 1, 2, 3]);
         assert_eq!(device.messages(), []);
-        moved.restored.resume();
+        moved.restored.resume_for_test();
         assert_eq!(device.read_bytes(pci::CONFIG), [7, 8, 2, 3]);
         assert_eq!(device.read8(common::GENERATION), 1 + u8::from(read));
         assert_eq!(device.messages(), [0x41, 0x40]);
@@ -510,7 +510,7 @@ fn a_guest_sees_only_the_features_that_it_had() {
     let old = VERSION_1 | INDIRECT_DESCRIPTORS | 0b10;
     disk(&mut saved).registers.offered_features = old;
     let moved = restore(&saved);
-    moved.restored.resume();
+    moved.restored.resume_for_test();
     let device = moved.machine.first();
     for _ in 0..2 {
         let halves = [0, 1].map(|half| {
@@ -549,7 +549,7 @@ fn a_device_that_has_failed_moves_too() {
         queue = queue.moved(&moved.machine);
         let error = failure(&moved.machine);
         assert!(error.contains("before the VM was saved"), "{error}");
-        moved.restored.resume();
+        moved.restored.resume_for_test();
         // The interrupt about the failure was sent before.
         assert_eq!(device.messages(), []);
         queue.offer_buffer(1, 64);
@@ -563,7 +563,7 @@ fn a_device_that_has_failed_moves_too() {
         saved = save(moved.machine, moved.devices);
     }
     let moved = restore(&saved);
-    moved.restored.resume();
+    moved.restored.resume_for_test();
     let device = moved.machine.first();
     device.reset();
     let mut guest = Guest::new(device);
@@ -616,7 +616,7 @@ fn wrong_indexes_in_ram_stop_only_their_device() {
         let machine = &moved.machine;
         machine.memory.guest_store_u16(available, new_available);
         machine.memory.guest_store_u16(used, new_used);
-        moved.restored.resume();
+        moved.restored.resume_for_test();
         let far = new_used.wrapping_sub(10).min(10u16.wrapping_sub(new_used)) > SIZE;
         let device = machine.first();
         if far || new_available.wrapping_sub(12) > SIZE {
@@ -667,7 +667,7 @@ fn wrong_positions_stop_only_their_device() {
         assert_eq!(device.status(), RUNNING | NEEDS_RESET);
         failure(&moved.machine);
         assert_eq!(device.messages(), []);
-        moved.restored.resume();
+        moved.restored.resume_for_test();
         assert_eq!(device.messages(), [0x40]);
         let mut queue = moved.machine.device(SLOT + 1).queue(0, 8);
         moved.machine.device(SLOT + 1).messages();
@@ -859,7 +859,7 @@ fn random_states_do_no_harm() {
             continue;
         };
         restored += 1;
-        moved.restored.resume();
+        moved.restored.resume_for_test();
         let mut queue = moved.machine.device(SLOT + 1).queue(0, 8);
         moved.machine.device(SLOT + 1).messages();
         moved.machine.device(SLOT + 1).read_random(&mut queue);

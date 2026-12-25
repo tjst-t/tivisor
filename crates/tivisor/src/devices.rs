@@ -6,6 +6,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::control::Control;
 use crate::host_work::{SlowOperations, StopCompletion, StopResult};
 use crate::pci::{PciFunction, PciRoot};
 
@@ -125,6 +126,14 @@ impl Devices {
         Ok(stopped)
     }
 
+    /// Whether both are the devices of the same VM.
+    fn is_same(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(root), Some(other)) => Weak::ptr_eq(root, other),
+            _ => false,
+        }
+    }
+
     /// `None` if the VM has no devices. Fails if the VM has ended.
     fn root(&self) -> Result<Option<Arc<PciRoot>>, NotStopped> {
         let root = self.0.as_ref().map(Weak::upgrade);
@@ -141,11 +150,8 @@ impl Devices {
     }
 }
 
-/// The devices of a restored VM. They access no RAM and send no interrupts until
-/// [`Self::resume`] is called, and nobody else can stop them.
-///
-/// [`Control::restored`](crate::control::Control::restored) returns this, so whoever has it
-/// knows that failures of the devices will be reported.
+/// The devices of a restored VM, from [`Control::restored`]. They access no RAM and send no
+/// interrupts until [`Self::resume`] is called, and nobody else can stop them.
 ///
 /// If this is dropped, they never work. A restore that fails later must have no effect, because
 /// the old VM can still use the same disks.
@@ -167,10 +173,41 @@ impl RestoredDevices {
     /// Lets the devices work, right before the vCPUs run. Each looks at its queues once and
     /// sends an interrupt for each of them, because some can have been lost with the old VM
     /// (S-L2).
-    pub fn resume(self) {
+    ///
+    /// `control` came with these devices. It shows that somebody can still learn about their
+    /// failures, which can happen at once. They are reported when [`Control::run`] is called,
+    /// so that has to follow. With the one of another VM, this is an error, and the devices
+    /// never work.
+    pub fn resume(self, control: &Control) -> Result<(), OtherControl> {
+        if !self.0.is_same(&control.devices()) {
+            return Err(OtherControl);
+        }
+        self.continue_all();
+        Ok(())
+    }
+
+    fn continue_all(self) {
         drop(StoppedDevices(&self.0));
     }
+
+    /// As [`Self::resume`], for a test whose control thread runs already.
+    #[cfg(test)]
+    pub(crate) fn resume_for_test(self) {
+        self.continue_all();
+    }
 }
+
+/// The [`Control`] belongs to other devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtherControl;
+
+impl fmt::Display for OtherControl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the control thread belongs to another VM")
+    }
+}
+
+impl std::error::Error for OtherControl {}
 
 /// All devices of a VM are stopped. They continue when this is dropped.
 #[derive(Debug)]

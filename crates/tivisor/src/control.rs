@@ -641,7 +641,8 @@ impl Control {
     }
 
     /// As `new`, for a VM that continues from a saved state. The devices can report failures
-    /// now, so they may work from now on, but only [`RestoredDevices::resume`] lets them.
+    /// now, so they may work from now on, but only [`RestoredDevices::resume`] lets them, which
+    /// needs this value. So call [`Self::run`] after that.
     pub fn restored(bus: RestoredBus) -> (ControlHandle, Self, RestoredDevices) {
         let (handle, control) = Self::new(bus.into_editor());
         let pci = control.editor.pci.as_ref();

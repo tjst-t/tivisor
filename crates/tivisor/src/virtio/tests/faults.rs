@@ -300,6 +300,27 @@ fn no_failure_is_lost_while_the_device_is_connected() {
     assert_eq!(reported(), ["an error"]);
 }
 
+/// A later one does not take the failures away. The errors of a disk follow the same rule.
+#[test]
+fn a_device_reports_to_whoever_was_connected_first() {
+    let [first, second] = [(); 2].map(|()| ReportedFailures::default());
+    let disk = LoneDisk::started();
+    for failures in [&first, &second] {
+        let nobody = Weak::<Nobody>::new();
+        disk.device.connect(failures.reporter(SLOT, nobody));
+    }
+    disk.state.panic_in("process");
+    disk.write(pci::NOTIFY, &[0, 0]);
+    let count = |failures: &ReportedFailures| failures.take(|_| true).len();
+    let mut counts = [0; 2];
+    wait_until("the failure", || {
+        counts[0] += count(&first);
+        counts[1] += count(&second);
+        counts != [0; 2]
+    });
+    assert_eq!(counts, [1, 0]);
+}
+
 /// The operator does not have to know about a failure that is already over.
 #[test]
 fn a_reset_ends_a_failure() {

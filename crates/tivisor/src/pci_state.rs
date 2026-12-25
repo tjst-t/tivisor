@@ -14,7 +14,8 @@
 //! 3. [`Control::restored`](crate::control::Control::restored) lets the functions report
 //!    failures.
 //! 4. [`RestoredDevices::resume`](crate::devices::RestoredDevices::resume) lets the devices
-//!    work, right before the vCPUs run.
+//!    work, right before the vCPUs run. It needs the [`Control`](crate::control::Control) of
+//!    step 3, so nobody can forget who learns about the failures.
 //!
 //! An error in the first two steps ends the restore. The devices have not worked then, and
 //! nothing is left from which a [`Control`](crate::control::Control) with them could be made.

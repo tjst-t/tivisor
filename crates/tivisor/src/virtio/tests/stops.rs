@@ -461,7 +461,7 @@ fn results_without_bus_master_can_be_saved() {
         if then == "restore" {
             let mut moved = moves::restore(&Saved::of(&machine));
             queue = queue.moved(&moved.machine);
-            moved.restored.resume();
+            moved.restored.resume_for_test();
             assert_quiet(&moved.machine);
             // Another stop does not write the results either.
             drop(moved.devices.stop(TIMEOUT).unwrap());

@@ -151,7 +151,7 @@ pub trait PciFunction: Send + Sync {
     }
 
     /// Called once, before the guest runs. The function uses `failures` to report that the
-    /// device is broken.
+    /// device is broken. The virtio devices keep the first one if this is called again.
     fn connect(&self, failures: FailureReporter) {
         let _ = failures;
     }

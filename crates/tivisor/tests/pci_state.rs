@@ -11,6 +11,7 @@ use tivisor::bars::BarId;
 use tivisor::bus::{Bus, BusEditor, ConfigChange, DeviceBus};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::control::{Control, ControlHandle, Event, Outcome};
+use tivisor::devices::OtherControl;
 use tivisor::pci::{
     BarPlacement, DeviceItem, FailureReporter, IoCompletion, PciFunction, PciNotRestored,
     PciNotSaved, PciRoot, PciState, Saveable, SlowOperations, StopCompletion,
@@ -204,7 +205,7 @@ impl Parts {
     fn restore(self, state: &PciState) -> Result<(Control, Machine), PciNotRestored> {
         let restored = self.root.restore(&map(), state)?;
         let (handle, control, devices) = Control::restored(restored.attach(self.editor)?);
-        devices.resume();
+        devices.resume(&control).unwrap();
         let machine = Machine {
             bus: self.bus,
             functions: self.functions,
@@ -561,12 +562,12 @@ fn functions_are_asked_for_nothing_before_their_registers_are_complete() {
     ];
     let others = || vec![Call::ApplyRegisters];
     assert_eq!(calls(&parts.functions), [first, others(), others()]);
-    let (_handle, _control, devices) = Control::restored(bus);
+    let (_handle, control, devices) = Control::restored(bus);
     let connect = || vec![Call::Other("connect")];
     let expected = [connect(), connect(), connect()];
     assert_eq!(calls(&parts.functions), expected);
     // Last, they may work.
-    devices.resume();
+    devices.resume(&control).unwrap();
     let resume = || vec![Call::Other("resume")];
     let expected = [resume(), resume(), resume()];
     assert_eq!(calls(&parts.functions), expected);
@@ -848,6 +849,30 @@ fn a_failure_right_after_the_restore_is_reported() {
     let _machine = machine.run(control);
     let is_failure = |event: &Event| matches!(event, Event::DeviceFailed { slot: 2, .. });
     while !is_failure(&events.recv_timeout(TIMEOUT).unwrap()) {}
+}
+
+/// Without a control thread, the devices would work, but nobody would hear of their failures.
+/// The one of another VM does not help.
+#[test]
+fn devices_need_the_control_thread_of_their_own_vm() {
+    let state = mixed_state();
+    let restore = || {
+        let parts = Parts::new();
+        let bus = parts.root.restore(&map(), &state).unwrap();
+        let restored = Control::restored(bus.attach(parts.editor).unwrap());
+        (parts.functions, restored)
+    };
+    let (_, (_handle, other, _)) = restore();
+    let (_handle, without_devices) = Control::new(DeviceBus::new(map()).1);
+    for control in [&other, &without_devices] {
+        let (functions, (handle, own, devices)) = restore();
+        drop((handle, own));
+        assert_eq!(devices.resume(control), Err(OtherControl));
+        for function in functions {
+            let calls = function.calls.lock().unwrap();
+            assert!(!calls.contains(&Call::Other("resume")), "{calls:?}");
+        }
+    }
 }
 
 /// The old VM can continue after a restore that fails. If the new devices had begun to work, both
