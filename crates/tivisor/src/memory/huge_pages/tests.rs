@@ -91,12 +91,13 @@ pub(crate) fn create_huge<T>(mut create: impl FnMut() -> (T, RamStatus)) -> (T, 
             return (ram, status);
         }
         drop(ram);
-        let error = status.error.as_deref().unwrap_or_default();
+        assert_eq!(status.unknown, 0, "wrong: {status:?}");
         // EAGAIN is a page in use, ENOMEM a lack of free pages, and EBUSY the limit of a
-        // cgroup. An access on demand has no error.
-        let on_demand = status.allocation == RamAllocation::OnDemand;
+        // cgroup. There is no error for an access on demand, or if the kernel has moved a page
+        // after it was combined.
         let errors = ["error 11)", "error 12)", "error 16)"];
-        let shortage = on_demand || errors.iter().any(|e| error.ends_with(e));
+        let shortage = |error: &String| errors.iter().any(|e| error.ends_with(e));
+        let shortage = status.error.as_ref().is_none_or(shortage);
         assert!(shortage, "wrong: {status:?}");
         assert!(
             start.elapsed() < Duration::from_secs(300),

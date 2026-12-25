@@ -1,5 +1,6 @@
 //! 2 MiB pages for the RAM of a VM over its resets (D-11).
 
+use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,24 @@ fn ram_memory(name: &str) -> u64 {
     kib << 10
 }
 
+/// The memory that the file of the guest RAM has, in bytes.
+///
+/// This is exact, even while the kernel moves pages. The mapping is not: if the kernel moves a
+/// page of 2 MiB, or fails to combine small ones because one is in use, the pages stay in the
+/// file, but the page table can lose them until the next access. `Rss` is then smaller.
+fn allocated_ram() -> u64 {
+    let descriptors = std::fs::read_dir("/proc/self/fd").unwrap();
+    // Those of other tests can be closed at any time.
+    let links = descriptors.filter_map(|d| {
+        let path = d.unwrap().path();
+        Some((std::fs::read_link(&path).ok()?, path))
+    });
+    let mut files = links.filter(|(name, _)| name.to_string_lossy().contains("memfd:tivisor-ram"));
+    let (_, path) = files.next().expect("the RAM is a file");
+    assert!(files.next().is_none(), "there is only one VM");
+    path.metadata().unwrap().blocks() * 512
+}
+
 fn ram_events(guest: &Remote) -> usize {
     let events = guest.events.try_iter();
     events
@@ -47,6 +66,9 @@ fn ram_events(guest: &Remote) -> usize {
 
 /// The host can have too few free 2 MiB pages for a moment. This test therefore accepts what
 /// the kernel gave, if the status says the same. Tests with less memory insist on all pages.
+///
+/// The kernel can also move or split a page after the status was made. The two then differ, so the
+/// VM is reset and compared again. The amount of memory must be right each time.
 #[test]
 fn every_reset_prepares_the_ram_again() {
     let _alone = alone();
@@ -55,28 +77,49 @@ fn every_reset_prepares_the_ram_again() {
     });
     let mut guest = Remote::start((machine, parts));
     let mut missing = false;
-    for reset in 0..4 {
+    let mut is_as_the_status_says = |guest: &mut Remote| {
         guest.wait_for_start();
         let status = guest.handle.ram_status();
         assert_eq!(status.allocation, RamAllocation::Prepared);
         assert_eq!(status.checked, RAM);
-        assert_eq!(ram_memory("Rss:"), RAM);
-        assert_eq!(ram_memory("ShmemPmdMapped:"), status.checked_huge);
-        if !status.check_passed() {
-            missing = true;
+        assert_eq!(allocated_ram(), RAM, "{status:?}");
+        missing |= !status.check_passed();
+        if let Some(error) = &status.error {
             // A page in use, no free page, or the limit of a cgroup.
-            let error = status.error.as_deref().unwrap_or_default();
             let errors = ["error 11)", "error 12)", "error 16)"];
-            let shortage = errors.iter().any(|e| error.ends_with(e));
-            assert!(shortage, "{status:?}");
+            assert!(errors.iter().any(|e| error.ends_with(e)), "{status:?}");
         }
-        match reset {
-            0 => guest.last_out8(0xcf9, 0x06),
-            1 => guest.handle.reset().unwrap(),
-            2 => guest.triple_fault(),
-            _ => assert!(guest.handle.end()),
+        let huge = ram_memory("ShmemPmdMapped:");
+        let is_same = huge == status.checked_huge;
+        // Without an error, all pages were combined, so one has changed since then.
+        let is_complete = status.check_passed() || status.error.is_some();
+        if !(is_same && is_complete) {
+            let mapped = ram_memory("Rss:");
+            println!("{huge} bytes in 2 MiB pages, {mapped} mapped, but {status:?}");
+        }
+        is_same && is_complete
+    };
+    let resets: [fn(&mut Remote); 4] = [
+        |_| (),
+        |guest| guest.last_out8(0xcf9, 0x06),
+        |guest| guest.handle.reset().unwrap(),
+        |guest| guest.triple_fault(),
+    ];
+    for (at, reset) in resets.into_iter().enumerate() {
+        reset(&mut guest);
+        let mut attempts = 1;
+        while !is_as_the_status_says(&mut guest) {
+            assert!(
+                attempts < 50,
+                "after reset {at}, the status was always wrong"
+            );
+            attempts += 1;
+            // The first start cannot be repeated.
+            let again = if at == 0 { resets[2] } else { reset };
+            again(&mut guest);
         }
     }
+    assert!(guest.handle.end());
     assert_eq!(ram_events(&guest), usize::from(missing));
     assert_eq!(guest.join().1.unwrap(), End::Requested);
 }
@@ -105,9 +148,11 @@ fn a_vm_without_2_mib_pages_runs_and_warns_once() {
         unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) },
         0
     );
-    for (allocation, checked) in [
-        (RamAllocation::OnDemand, 2 << 20),
-        (RamAllocation::Prepared, RAM),
+    // The guest itself uses almost nothing. Without 2 MiB pages, each page that was forgotten is
+    // missing in the file.
+    for (allocation, checked, allocated) in [
+        (RamAllocation::OnDemand, 2 << 20, 0..RAM / 16),
+        (RamAllocation::Prepared, RAM, RAM..RAM + 1),
     ] {
         let (machine, parts) = Remote::create_with(1, nothing(), |config| {
             config.ram_allocation = allocation;
@@ -120,6 +165,8 @@ fn a_vm_without_2_mib_pages_runs_and_warns_once() {
         for _ in 0..3 {
             guest.wait_for_start();
             assert_eq!(guest.handle.ram_status(), status);
+            let bytes = allocated_ram();
+            assert!(allocated.contains(&bytes), "{allocation:?}: {bytes}");
             guest.handle.reset().unwrap();
         }
         guest.wait_for_start();
