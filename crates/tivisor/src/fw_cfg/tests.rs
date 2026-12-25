@@ -679,3 +679,18 @@ fn e820_has_all_ram_without_gaps() {
     let entries = e820_entries(&map.unwrap());
     assert_eq!(entries[..2], [(0, 0x2000, 1), (0x3000, 0x1000, 1)]);
 }
+
+/// The firmware knows where its own image is. It must not use it as RAM.
+#[test]
+fn the_memory_map_does_not_list_the_image() {
+    const GIB: u64 = 1 << 30;
+    let map = |ram| AddressMap::uefi(ram, 46).unwrap();
+    let kvm = (0xfef0_0000, 0x4000, 2);
+    let iommu = (0xfd_0000_0000, 12 * GIB, 2);
+    assert_eq!(e820_entries(&map(2 * GIB)), [(0, 2 * GIB, 1), kvm, iommu]);
+    // Without a gap between the image and RAM.
+    assert_eq!(
+        e820_entries(&map(4 * GIB)),
+        [(0, 3 * GIB, 1), kvm, (4 * GIB, GIB, 1), iommu]
+    );
+}

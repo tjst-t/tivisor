@@ -9,12 +9,14 @@ pub use features::{HiddenFeature, HiddenFeatures};
 
 use kvm_bindings::{CpuId, KVM_CPUID_FLAG_SIGNIFCANT_INDEX, kvm_cpuid_entry2};
 
+use crate::address_map::MAX_ADDRESS_BITS;
 use crate::topology::Topology;
 
 const LEAF1_ECX_TSC_DEADLINE: u32 = 1 << 24;
 const LEAF1_ECX_HYPERVISOR: u32 = 1 << 31;
 const LEAF1_EDX_HTT: u32 = 1 << 28;
 const LEAF1_EBX_THREADS_SHIFT: u32 = 16;
+const LEAF80000001_EDX_1_GIB_PAGES: u32 = 1 << 26;
 const LEAF80000001_ECX_CMP_LEGACY: u32 = 1 << 1;
 
 /// What KVM supports and the guest does not see.
@@ -159,6 +161,31 @@ pub(crate) fn physical_address_bits(supported: &CpuId) -> u32 {
     })
 }
 
+/// Number of guest physical address bits for a VM that starts from UEFI firmware (S-F4).
+///
+/// The address layout depends on it ([`AddressMap::uefi`]). The guest must find the same number
+/// in bits 16-23 of EAX of leaf 0x80000008, where the firmware looks for it. `cpuid` is what KVM
+/// supports or what the guest sees, which makes no difference.
+///
+/// [`AddressMap::uefi`]: crate::address_map::AddressMap::uefi
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when a VM can start from firmware")
+)]
+pub(crate) fn uefi_address_bits(cpuid: &CpuId) -> u32 {
+    /// The firmware does not use more if it cannot have 1 GiB pages.
+    const MAX_WITHOUT_1_GIB_PAGES: u32 = 40;
+
+    let mut leaves = cpuid.as_slice().iter();
+    let leaf = leaves.find(|e| e.function == 0x8000_0001);
+    let max = if leaf.is_some_and(|e| e.edx & LEAF80000001_EDX_1_GIB_PAGES != 0) {
+        MAX_ADDRESS_BITS
+    } else {
+        MAX_WITHOUT_1_GIB_PAGES
+    };
+    physical_address_bits(cpuid).min(max)
+}
+
 fn is_amd(supported: &CpuId) -> bool {
     let leaf0 = supported.as_slice().iter().find(|e| e.function == 0);
     leaf0.is_some_and(|e| {
@@ -170,6 +197,7 @@ fn is_amd(supported: &CpuId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::address_map::AddressMap;
 
     fn vendor_leaf(vendor: &[u8; 12]) -> kvm_cpuid_entry2 {
         let word = |i: usize| u32::from_le_bytes(vendor[i..i + 4].try_into().unwrap());
@@ -372,6 +400,55 @@ mod tests {
         assert_eq!(bits(0x3034), 52);
         assert_eq!(bits(0x30_3034), 48);
         assert_eq!(bits(0x34_3027), 39);
+    }
+
+    /// The table of S-F4: whether 1 GiB pages can be used, and the bits of the host.
+    #[test]
+    fn uefi_address_bits_have_the_limits_of_the_firmware() {
+        const TIB: u64 = 1 << 40;
+        const GIB: u64 = 1 << 30;
+        let quarter_of_39 = (384 * GIB, 512 * GIB - 0x1_0000);
+        // It would contain the hole of the AMD IOMMU, so it moves down.
+        let quarter_of_40 = (512 * GIB, 768 * GIB);
+        let quarter_of_46 = (48 * TIB, 64 * TIB - 0x1_0000);
+        for (huge_pages, host_bits, bits, window) in [
+            (true, 39, 39, quarter_of_39),
+            (true, 40, 40, quarter_of_40),
+            (true, 46, 46, quarter_of_46),
+            (true, 48, 46, quarter_of_46),
+            (true, 52, 46, quarter_of_46),
+            (false, 39, 39, quarter_of_39),
+            (false, 40, 40, quarter_of_40),
+            (false, 46, 40, quarter_of_40),
+            (false, 48, 40, quarter_of_40),
+            (false, 52, 40, quarter_of_40),
+        ] {
+            // The CPU has these bits, or its page tables for guests have them.
+            for eax in [0x3000 | host_bits, host_bits << 16 | 0x3034] {
+                let leaf = |function, eax, edx| kvm_cpuid_entry2 {
+                    function,
+                    eax,
+                    edx,
+                    ..Default::default()
+                };
+                let features = if huge_pages { 1 << 26 } else { !(1 << 26) };
+                let supported = CpuId::from_entries(&[
+                    vendor_leaf(b"GenuineIntel"),
+                    leaf(0x8000_0001, 0, features),
+                    leaf(0x8000_0008, eax, 0),
+                ])
+                .unwrap();
+                assert_eq!(uefi_address_bits(&supported), bits, "{huge_pages} {eax:#x}");
+                let map = AddressMap::uefi(4 * GIB, bits).unwrap();
+                let range = map.pci_windows().memory_64.unwrap();
+                assert_eq!((range.start(), range.end()), window);
+                // The guest sees what the calculation used.
+                let guest = for_vcpu(&supported, 0, &Topology::one_package(1), true).unwrap();
+                assert_eq!(uefi_address_bits(&guest), bits);
+            }
+        }
+        // A CPU without the leaves.
+        assert_eq!(uefi_address_bits(&CpuId::from_entries(&[]).unwrap()), 36);
     }
 
     #[test]

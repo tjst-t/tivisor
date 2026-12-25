@@ -164,12 +164,13 @@ pub(crate) fn e820(map: &AddressMap) -> Vec<u8> {
         let kind = match region.kind {
             RegionKind::Ram | RegionKind::LegacyRam => RAM,
             RegionKind::IdentityMap | RegionKind::Tss | RegionKind::HostReserved => RESERVED,
-            // BARs could not be in a reserved window.
+            // BARs could not be in a reserved window. The image is not RAM.
             RegionKind::PciWindow
             | RegionKind::PciConfig
             | RegionKind::IoApic
             | RegionKind::LocalApic
-            | RegionKind::Tpm => continue,
+            | RegionKind::Tpm
+            | RegionKind::Firmware => continue,
         };
         let (start, end) = (region.range.start(), region.range.end());
         match entries.last_mut() {

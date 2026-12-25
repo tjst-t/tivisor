@@ -761,8 +761,10 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
             value(layout)
         );
     }
+    // The image of firmware, which this type of machine does not have, and an unknown use.
+    assert_eq!(read_with(&|d| d[regions + 16] = 11), value(layout));
     assert_eq!(
-        read_with(&|d| d[regions + 16] = 11),
+        read_with(&|d| d[regions + 16] = 12),
         value("the use of an address range")
     );
     assert_eq!(read_with(&|d| d[devices + 3] = 1), value(device));

@@ -65,7 +65,7 @@ const PCI_PORTS: AddressRange = AddressRange::constant(0x1000, 0xf000);
 
 /// Largest number of physical address bits that the layout uses. Firmware with 4-level
 /// page tables has the same limit (S-F4).
-const MAX_ADDRESS_BITS: u32 = 46;
+pub(crate) const MAX_ADDRESS_BITS: u32 = 46;
 /// Size of the window for 64-bit BARs if a quarter of the address space is not possible
 /// (S-F4). RAM ends at a multiple of it for this calculation.
 const SMALL_PCI_WINDOW: u64 = 32 * GIB;
@@ -76,6 +76,13 @@ const UNUSED_END: u64 = 64 << 10;
 const HIGH_RAM_START: u64 = 4 * GIB;
 /// End of low RAM for UEFI and direct boot (D-13, D-17).
 const LOW_RAM_END: u64 = 3 * GIB;
+
+/// UEFI firmware puts 32-bit BARs here if low RAM does not go further (S-F4).
+const LOW_PCI_WINDOW_START: u64 = 2 * GIB;
+/// The smallest VM that UEFI firmware was tested with.
+const MIN_UEFI_RAM: u64 = 256 * MIB;
+/// The image of UEFI firmware, right below 4 GiB, where vCPUs begin (S-F1).
+const FIRMWARE: AddressRange = AddressRange::constant(0xffc0_0000, 4 * MIB);
 
 /// PCI configuration space (MMCONFIG) for UEFI and direct boot. It has room for all 256
 /// buses.
@@ -105,6 +112,8 @@ pub enum RegionKind {
     Tss,
     /// Addresses that hosts with an AMD IOMMU cannot use.
     HostReserved,
+    /// The image of the firmware. The guest can read and execute it, but not change it.
+    Firmware,
 }
 
 codes!(RegionKind: u8 as "the use of an address range" {
@@ -118,10 +127,11 @@ codes!(RegionKind: u8 as "the use of an address range" {
     IdentityMap = 8,
     Tss = 9,
     HostReserved = 10,
+    Firmware = 11,
 });
 
 impl RegionKind {
-    /// Whether a memslot backs the region.
+    /// Whether the region is RAM, which the guest can change.
     fn is_ram(self) -> bool {
         matches!(self, Self::Ram | Self::LegacyRam)
     }
@@ -137,7 +147,8 @@ impl RegionKind {
             | Self::LocalApic
             | Self::IdentityMap
             | Self::Tss
-            | Self::HostReserved => false,
+            | Self::HostReserved
+            | Self::Firmware => false,
         }
     }
 }
@@ -171,6 +182,9 @@ pub enum LayoutError {
     Range(RangeError),
     /// The RAM size is not a multiple of the page size or not larger than 1 MiB.
     RamSize(u64),
+    /// The RAM size of a VM that starts from UEFI firmware is not a multiple of the page size or
+    /// is less than 256 MiB.
+    UefiRamSize(u64),
     /// The window for 64-bit BARs, whose place follows from the end of RAM and the size
     /// of the physical address space, overlaps RAM or is outside that space.
     NoPciWindow {
@@ -192,6 +206,11 @@ impl fmt::Display for LayoutError {
             Self::RamSize(size) => write!(
                 f,
                 "RAM size {size:#x} is not a multiple of 4 KiB larger than 1 MiB"
+            ),
+            Self::UefiRamSize(size) => write!(
+                f,
+                "RAM size {size:#x} is not a multiple of 4 KiB of at least 256 MiB, which UEFI \
+                 firmware needs"
             ),
             Self::NoPciWindow { bits } => write!(
                 f,
@@ -218,6 +237,8 @@ pub(crate) struct PciWindows {
 
 /// The window for 64-bit BARs in an address space of `bits` bits whose RAM ends at
 /// `ram_end` (S-F4).
+///
+/// This has to be the window that UEFI firmware chooses, even if another one would be free.
 ///
 /// The result does not overlap `reserved`, but it can overlap RAM if it had to move. The
 /// caller must refuse that.
@@ -293,6 +314,43 @@ impl AddressMap {
         if ram_size <= MIB || !ram_size.is_multiple_of(PAGE_SIZE) {
             return Err(LayoutError::RamSize(ram_size));
         }
+        Self::for_pc(ram_size, address_bits, LOW_RAM_END, None)
+    }
+
+    /// The layout for a VM that starts from UEFI firmware, with `ram_size` bytes of RAM.
+    ///
+    /// The firmware assigns all BARs again, so the windows are where it puts them (S-F4), and a
+    /// VM is refused if they are not free there. RAM is where direct boot has it. `address_bits`
+    /// must come from [`cpuid::uefi_address_bits`], and the guest must find it in its CPUID.
+    ///
+    /// [`cpuid::uefi_address_bits`]: crate::cpuid::uefi_address_bits
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used when a VM can start from firmware")
+    )]
+    pub(crate) fn uefi(ram_size: u64, address_bits: u32) -> Result<Self, LayoutError> {
+        if ram_size < MIN_UEFI_RAM || !ram_size.is_multiple_of(PAGE_SIZE) {
+            return Err(LayoutError::UefiRamSize(ram_size));
+        }
+        let window_32 = if ram_size <= LOW_PCI_WINDOW_START {
+            LOW_PCI_WINDOW_START
+        } else {
+            LOW_RAM_END
+        };
+        let firmware = Region {
+            range: FIRMWARE,
+            kind: RegionKind::Firmware,
+        };
+        Self::for_pc(ram_size, address_bits, window_32, Some(firmware))
+    }
+
+    /// The common part of the layouts. The window for 32-bit BARs begins at `window_32`.
+    fn for_pc(
+        ram_size: u64,
+        address_bits: u32,
+        window_32: u64,
+        firmware: Option<Region>,
+    ) -> Result<Self, LayoutError> {
         let low = ram_size.min(LOW_RAM_END);
         let below_hole = (ram_size - low).min(AMD_IOMMU_HOLE.start() - HIGH_RAM_START);
         let above_hole = ram_size - low - below_hole;
@@ -303,8 +361,8 @@ impl AddressMap {
             (640 << 10, 384 << 10, RegionKind::LegacyRam),
             (MIB, low - MIB, RegionKind::Ram),
             (
-                LOW_RAM_END,
-                PCI_CONFIG.start() - LOW_RAM_END,
+                window_32,
+                PCI_CONFIG.start() - window_32,
                 RegionKind::PciWindow,
             ),
             (PCI_CONFIG.start(), PCI_CONFIG.len(), RegionKind::PciConfig),
@@ -327,6 +385,7 @@ impl AddressMap {
             range: window,
             kind: RegionKind::PciWindow,
         });
+        regions.extend(firmware);
         Self::new(regions)
     }
 
@@ -433,6 +492,7 @@ impl Item for AddressMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::saved::format::read_all;
 
     fn region(start: u64, len: u64, kind: RegionKind) -> Region {
         let range = AddressRange::new(start, len).unwrap();
@@ -622,6 +682,20 @@ mod tests {
     }
 
     #[test]
+    fn layouts_for_uefi_can_be_written_and_read() {
+        let map = AddressMap::uefi(4 * GIB, 46).unwrap();
+        let mut data = Vec::new();
+        map.write(&mut data).unwrap();
+        // The number of the use in the documented format, after the start and the length.
+        let mut image = Vec::new();
+        image.extend(0xffc0_0000_u64.to_le_bytes());
+        image.extend((4 * MIB).to_le_bytes());
+        image.push(11);
+        assert_eq!(data[4..].chunks(17).filter(|r| *r == image).count(), 1);
+        assert_eq!(read_all(&data, 1 << 20), Ok(map));
+    }
+
+    #[test]
     fn direct_boot_rejects_unusable_sizes() {
         for size in [0, MIB, 2 * MIB + 1] {
             let error = AddressMap::direct_boot(size, 52).unwrap_err();
@@ -703,6 +777,154 @@ mod tests {
         assert_eq!(window(735 * GIB + PAGE_SIZE), Ok((768 * GIB, 800 * GIB)));
         assert_eq!(window(959 * GIB), Ok((960 * GIB, 992 * GIB)));
         assert!(window(959 * GIB + PAGE_SIZE).is_err());
+    }
+
+    #[test]
+    fn uefi_lists_all_regions() {
+        let regions = |size| {
+            let map = AddressMap::uefi(size, 39).unwrap();
+            let regions = map.regions();
+            regions
+                .map(|r| (r.range.start(), r.range.end(), r.kind))
+                .collect::<Vec<_>>()
+        };
+        let devices = [
+            (0xe000_0000, 0xf000_0000, RegionKind::PciConfig),
+            (0xfec0_0000, 0xfec0_1000, RegionKind::IoApic),
+            (0xfed4_0000, 0xfed4_6000, RegionKind::Tpm),
+            (0xfee0_0000, 0xfef0_0000, RegionKind::LocalApic),
+            (0xfef0_0000, 0xfef0_1000, RegionKind::IdentityMap),
+            (0xfef0_1000, 0xfef0_4000, RegionKind::Tss),
+            (0xffc0_0000, 0x1_0000_0000, RegionKind::Firmware),
+        ];
+        let end = [
+            (0x60_0000_0000, 0x7f_ffff_0000, RegionKind::PciWindow),
+            (0xfd_0000_0000, 0x100_0000_0000, RegionKind::HostReserved),
+        ];
+        let mut expected = vec![
+            (0, 0xa_0000, RegionKind::Ram),
+            (0xa_0000, 0x10_0000, RegionKind::LegacyRam),
+            (0x10_0000, 0x1000_0000, RegionKind::Ram),
+            (0x8000_0000, 0xe000_0000, RegionKind::PciWindow),
+        ];
+        expected.extend(devices);
+        expected.extend(end);
+        assert_eq!(regions(256 * MIB), expected);
+
+        let mut expected = vec![
+            (0, 0xa_0000, RegionKind::Ram),
+            (0xa_0000, 0x10_0000, RegionKind::LegacyRam),
+            (0x10_0000, 0xc000_0000, RegionKind::Ram),
+            (0xc000_0000, 0xe000_0000, RegionKind::PciWindow),
+        ];
+        expected.extend(devices);
+        expected.push((0x1_0000_0000, 0x1_4000_0000, RegionKind::Ram));
+        expected.extend(end);
+        assert_eq!(regions(4 * GIB), expected);
+
+        // Neither devices nor BARs can hide the image.
+        let map = AddressMap::uefi(256 * MIB, 39).unwrap();
+        assert!(!map.accepts_fixed_device(AddressRange::constant(0xffc0_0000, PAGE_SIZE)));
+        assert!(map.accepts_fixed_device(IOAPIC));
+    }
+
+    /// Step 6 of S-F4.
+    #[test]
+    fn the_32_bit_window_for_uefi_follows_low_ram() {
+        for (size, start) in [
+            (256 * MIB, 2 * GIB),
+            (2 * GIB - PAGE_SIZE, 2 * GIB),
+            (2 * GIB, 2 * GIB),
+            (2 * GIB + PAGE_SIZE, 3 * GIB),
+            (3 * GIB, 3 * GIB),
+            (3 * GIB + PAGE_SIZE, 3 * GIB),
+            (2 * TIB, 3 * GIB),
+        ] {
+            let map = AddressMap::uefi(size, 46).unwrap();
+            let window = map.pci_windows().memory_32.unwrap();
+            assert_eq!((window.start(), window.end()), (start, 0xe000_0000));
+            // RAM is where direct boot has it, and the 64-bit window too.
+            let direct = AddressMap::direct_boot(size, 46).unwrap();
+            assert_eq!(map.ram_ranges(), direct.ram_ranges());
+            let total: u64 = map.ram_ranges().iter().map(|r| r.len()).sum();
+            assert_eq!(total, size);
+            assert_eq!(map.pci_windows().memory_64, direct.pci_windows().memory_64);
+            // No saved VM for direct boot can have this layout.
+            assert!(!map.is_direct_boot());
+        }
+    }
+
+    #[test]
+    fn uefi_needs_256_mib_in_whole_pages() {
+        for size in [
+            0,
+            2 * MIB,
+            256 * MIB - PAGE_SIZE,
+            256 * MIB - 1,
+            256 * MIB + 1,
+            u64::MAX,
+        ] {
+            let error = AddressMap::uefi(size, 46).unwrap_err();
+            assert_eq!(error, LayoutError::UefiRamSize(size));
+        }
+        for size in [1 << 52, u64::MAX - 0xfff] {
+            assert!(AddressMap::uefi(size, 46).is_err(), "{size:#x}");
+        }
+    }
+
+    /// The table and steps 1 and 2 of S-F4.
+    #[test]
+    fn uefi_is_refused_if_the_window_of_the_firmware_is_not_free() {
+        const TOP: u64 = 0x1_0000;
+        let window = |ram, bits| {
+            let map = AddressMap::uefi(ram, bits)?;
+            let range = map.pci_windows().memory_64.unwrap();
+            Ok::<_, LayoutError>((range.start(), range.end()))
+        };
+        let refused = |bits| Err(LayoutError::NoPciWindow { bits });
+        // The last quarter of 1 TiB contains the hole of the AMD IOMMU, so the window moves
+        // down. That is possible until RAM ends at 512 GiB. From 736 GiB, the window is small
+        // and follows RAM. RAM has a hole of 1 GiB below 4 GiB.
+        for (ram_end, expected) in [
+            (5 * GIB, Ok((512 * GIB, 768 * GIB))),
+            (512 * GIB - PAGE_SIZE, Ok((512 * GIB, 768 * GIB))),
+            (512 * GIB, Ok((512 * GIB, 768 * GIB))),
+            (512 * GIB + PAGE_SIZE, refused(40)),
+            (640 * GIB, refused(40)),
+            (736 * GIB - PAGE_SIZE, refused(40)),
+            (736 * GIB, refused(40)),
+            (736 * GIB + PAGE_SIZE, Ok((768 * GIB, 800 * GIB))),
+            (928 * GIB + PAGE_SIZE, Ok((960 * GIB, 992 * GIB))),
+            (960 * GIB, Ok((960 * GIB, 992 * GIB))),
+            // The small window would be in the hole. Below the hole there is RAM.
+            (960 * GIB + PAGE_SIZE, refused(40)),
+            (992 * GIB, refused(40)),
+            // And here it would be after the end of the address space.
+            (992 * GIB + PAGE_SIZE, refused(40)),
+            (1012 * GIB, refused(40)),
+        ] {
+            assert_eq!(window(ram_end - GIB, 40), expected, "{ram_end:#x}");
+        }
+        // RAM after the hole.
+        assert_eq!(window(1012 * GIB, 40), refused(40));
+        assert_eq!(window(1012 * GIB, 46), Ok((48 * TIB, 64 * TIB - TOP)));
+        // Other sizes of the address space.
+        assert_eq!(window(4 * GIB, 36), Ok((32 * GIB, 64 * GIB - TOP)));
+        assert_eq!(window(31 * GIB + PAGE_SIZE, 36), refused(36));
+        assert_eq!(window(4 * GIB, 37), Ok((32 * GIB, 64 * GIB)));
+        assert_eq!(window(351 * GIB, 39), Ok((384 * GIB, 512 * GIB - TOP)));
+        assert_eq!(
+            window(351 * GIB + PAGE_SIZE, 39),
+            Ok((384 * GIB, 416 * GIB))
+        );
+        assert_eq!(window(479 * GIB + PAGE_SIZE, 39), refused(39));
+        // RAM ends at 48 TiB minus 32 GiB, and after it.
+        let last = 48 * TIB - 32 * GIB - 13 * GIB;
+        assert_eq!(window(last, 46), Ok((48 * TIB, 64 * TIB - TOP)));
+        assert_eq!(
+            window(last + PAGE_SIZE, 46),
+            Ok((48 * TIB, 48 * TIB + 32 * GIB))
+        );
     }
 
     #[test]

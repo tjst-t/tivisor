@@ -483,7 +483,8 @@ fn e820(map: &AddressMap) -> Result<Vec<[u8; E820_ENTRY_SIZE]>, BootError> {
             | RegionKind::LocalApic
             | RegionKind::IdentityMap
             | RegionKind::Tss
-            | RegionKind::HostReserved => RESERVED,
+            | RegionKind::HostReserved
+            | RegionKind::Firmware => RESERVED,
         };
         let (start, end) = (region.range.start(), region.range.end());
         match ranges.last_mut() {
@@ -767,6 +768,13 @@ pub(crate) mod tests {
             page[E820_TABLE..E820_TABLE + 9 * E820_ENTRY_SIZE],
             *e820(&map).unwrap().as_flattened()
         );
+    }
+
+    /// Direct boot has no such region. If there were one, the guest could not use it as RAM.
+    #[test]
+    fn e820_reserves_an_image_of_firmware() {
+        let map = AddressMap::uefi(256 * MIB, 46).unwrap();
+        assert!(e820_ranges(&map).contains(&(0xffc0_0000, 4 * MIB, 2)));
     }
 
     #[test]
