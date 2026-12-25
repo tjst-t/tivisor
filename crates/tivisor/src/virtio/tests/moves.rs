@@ -407,9 +407,10 @@ fn pending_interrupts_move_too() {
 #[test]
 fn devices_wait_until_they_are_told_to_continue() {
     let (machine, state, devices) = two_devices();
-    let mut guest = Guest::new(machine.first());
-    // The requests stay in the ring.
+    // The requests stay in the ring. This is before the start, because a turn that has begun
+    // would still take them.
     state.held.store(true, Ordering::SeqCst);
+    let mut guest = Guest::new(machine.first());
     guest.offer(2);
     let parts = guest.into_parts();
     let saved = save(machine, devices);
