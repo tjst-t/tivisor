@@ -146,6 +146,11 @@ impl LapicState {
         1 << ((number + 1) % 8)
     }
 
+    /// What the guest has set. Only the guest or an INIT changes it.
+    fn timer_settings(&self) -> [u32; 3] {
+        [LVT_TIMER, TIMER_INITIAL, TIMER_DIVIDE].map(|offset| self.register(offset))
+    }
+
     /// Whether the timer counts now, in a mode without the TSC.
     fn counts(&self) -> bool {
         let timer = self.timer();
@@ -156,6 +161,10 @@ impl LapicState {
     /// Makes the timer, and the TSC deadline of the vCPU, what they were at the moment of the
     /// clocks (S-L1). `known` was read at most `since` ago, and at least `until_clocks` before
     /// that moment. The vCPU did not run in between. `is_enabled` is as for [`Self::count`].
+    ///
+    /// If the guest's settings of the timer have changed since then, an INIT has reset the
+    /// LAPIC. A device can send one while it is being stopped. The old timer does not exist any
+    /// more, so everything stays as it was read.
     pub(super) fn move_timer_to_clocks(
         &mut self,
         tsc_deadline: &mut u64,
@@ -164,6 +173,9 @@ impl LapicState {
         until_clocks: Duration,
         is_enabled: bool,
     ) {
+        if self.timer_settings() != known.lapic.timer_settings() {
+            return;
+        }
         self.take_back_timer(&known.lapic, since);
         self.count(until_clocks, is_enabled);
         if known.tsc_deadline != 0 && *tsc_deadline == 0 {
@@ -591,6 +603,36 @@ mod tests {
                 read(result),
                 "{mode:#x} {earlier:?} {now:?}"
             );
+        }
+    }
+
+    /// Each register of the timer can be the only one that an INIT changes.
+    #[test]
+    fn a_timer_that_was_reset_does_not_come_back() {
+        let changes = [
+            (LVT_TIMER, LVT_MASKED),
+            (TIMER_INITIAL, 0),
+            (TIMER_DIVIDE, 0),
+        ];
+        for mode in [ONE_SHOT, PERIODIC, DEADLINE] {
+            for (register, value) in changes {
+                let known = VcpuClock {
+                    vm: 0,
+                    vcpu: 0,
+                    runs: 0,
+                    tsc_offset: 0,
+                    lapic: counting(mode, false, 300),
+                    tsc_deadline: if mode == DEADLINE { 7 } else { 0 },
+                    read: [Instant::now(); 2],
+                };
+                let mut state = counting(mode, false, 0);
+                state.set_register(register, value);
+                let (expected, mut deadline) = (state, 0);
+                let [until_clocks, since] =
+                    [100, 900].map(|steps| Duration::from_nanos(steps * 16));
+                state.move_timer_to_clocks(&mut deadline, &known, since, until_clocks, true);
+                assert_eq!((state, deadline), (expected, 0), "{mode:#x} {register:#x}");
+            }
         }
     }
 

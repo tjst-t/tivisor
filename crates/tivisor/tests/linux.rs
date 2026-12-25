@@ -1638,7 +1638,8 @@ fn every_state_of_linux_can_be_restored() {
             controls.threads.resume(TIMEOUT).unwrap();
             let vm = VmBuilder::new(&host, &map, Topology::one_package(machine.vcpus));
             let new = vm.unwrap().build().create_vcpus_to_restore().unwrap();
-            let states: Vec<_> = states.into_iter().map(Result::unwrap).collect();
+            let states = states.into_iter().map(|s| s.unwrap().into_state());
+            let states: Vec<_> = states.collect();
             let result = new.prepare(states.clone()).and_then(|prepared| {
                 let timed = prepared.set_clocks(&clocks, Duration::ZERO);
                 timed.unwrap().finish()

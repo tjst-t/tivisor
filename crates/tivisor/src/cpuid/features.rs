@@ -76,8 +76,8 @@ const LEAVES: &[(u32, Option<u32>, [u32; 4])] = &[
     (0x8000_0004, None, [ALL; 4]),
     (0x8000_0005, None, [ALL; 4]),
     (0x8000_0006, None, [ALL; 4]),
-    // Recovery from machine checks. The TSC has a constant rate.
-    (0x8000_0007, None, [0, bits(0, 1), 0, 1 << 8]),
+    // More errors than a bank can report are not always fatal. The TSC has a constant rate.
+    (0x8000_0007, None, [0, 1 << 0, 0, 1 << 8]),
     // Widths of addresses and IDs, number of threads.
     (
         0x8000_0008,
@@ -350,6 +350,9 @@ const HIDDEN: &[Hidden] = &[
             (0x8000_0008, None, [0, 1 << 27, 0, 0]),
         ],
     ),
+    // Recovery from errors that the CPU cannot correct. The manual describes `MCA_INTR_CFG`
+    // (0xC0000410) for the interrupts of such errors, which is not saved.
+    ("SUCCOR", &[(0x8000_0007, None, [0, 1 << 1, 0, 0])]),
     ("ScalableMca", &[(0x8000_0007, None, [0, 1 << 3, 0, 0])]),
     (
         "size of the microcode",

@@ -74,6 +74,8 @@ pub enum VmError {
     },
     /// The values belong to vCPUs of another VM, or are not in the order of the IDs.
     OtherVcpus,
+    /// A vCPU ran between the moment of the clocks and the state that was given with it.
+    OtherRun,
 }
 
 impl fmt::Display for VmError {
@@ -103,6 +105,7 @@ impl fmt::Display for VmError {
                 f,
                 "the values belong to other vCPUs, or are not in the order of their IDs"
             ),
+            Self::OtherRun => write!(f, "a vCPU has run between the clocks and its state"),
         }
     }
 }
@@ -117,6 +120,7 @@ impl std::error::Error for VmError {
             | Self::NotRam { .. }
             | Self::VcpuCount { .. }
             | Self::OtherVcpus
+            | Self::OtherRun
             | Self::Canceled => None,
         }
     }

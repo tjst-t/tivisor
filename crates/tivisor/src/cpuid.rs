@@ -491,7 +491,7 @@ mod tests {
 
     /// Features of new CPUs, with registers that are not saved: leaf, subleaf, register
     /// (0 is EAX), bit.
-    const UNKNOWN: [(u32, u32, usize, u32); 12] = [
+    const UNKNOWN: [(u32, u32, usize, u32); 13] = [
         (0x1, 0, 2, 11),         // SDBG
         (0x7, 0, 2, 23),         // Key Locker
         (0x7, 0, 2, 29),         // PASID (ENQCMD)
@@ -503,6 +503,7 @@ mod tests {
         (0xd, 0, 0, 19),         // XSAVE component of APX
         (0xd, 1, 2, 14),         // that of user interrupts
         (0x8000_0001, 0, 2, 10), // instruction-based sampling
+        (0x8000_0007, 0, 1, 1),  // SUCCOR
         (0x8000_0022, 0, 0, 1),  // LBR of AMD
     ];
 
@@ -510,9 +511,16 @@ mod tests {
     fn features_of_new_cpus_are_hidden_until_somebody_has_checked_them() {
         // Every bit is set, also those that have no name yet.
         let all = [u32::MAX; 4];
-        let mut leaves: Vec<_> = [0x1, 0x8000_0001, 0x8000_0008, 0x8000_0021, 0x8000_0022]
-            .map(|leaf| (leaf, 0, all))
-            .into();
+        let mut leaves: Vec<_> = [
+            0x1,
+            0x8000_0001,
+            0x8000_0007,
+            0x8000_0008,
+            0x8000_0021,
+            0x8000_0022,
+        ]
+        .map(|leaf| (leaf, 0, all))
+        .into();
         leaves.extend([(0x7, 0, all), (0x7, 1, all), (0x7, 2, all), (0x7, 3, all)]);
         leaves.extend([(0xd, 0, all), (0xd, 1, all), (0xd, 9, [8, 0xa80, 0, 0])]);
         leaves.extend([(0xd, 19, [128, 960, 0, 0]), (0xd, 62, [128, 0x340, 0, 0])]);
@@ -670,6 +678,8 @@ mod tests {
                 1,
                 &[0, 2, 9, 12, 14, 15, 16, 17, 18, 19, 24, 25, 26, 28, 29, 30],
             ),
+            // Overflow of machine checks.
+            (0x8000_0007, 0, 1, &[0]),
             // LFENCE, null selectors, automatic IBRS, fast string instructions, L2 TLBs,
             // PREFETCHI, AVX512_BMM, SBPB, SRSO.
             (

@@ -26,7 +26,7 @@ use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::clock::ClockMoment;
 use crate::ioapic::{self, Ioapic, MsiSink};
 use crate::pm_timer::PmTimer;
-use crate::vcpu_state::{LapicState, RestoredVcpus, VcpuState};
+use crate::vcpu_state::{LapicState, RestoredVcpus, StateAtClocks};
 use crate::vm::{VmError, VmKeepAlive};
 
 pub use crate::ioapic::{IoapicState, IoapicStateError, Msi, PinState};
@@ -302,7 +302,8 @@ impl StoppedInterrupts {
     /// saved with it, from [`Vcpu::state_since`](crate::vcpu::Vcpu::state_since) with `clocks`,
     /// of all vCPUs in the order of their IDs.
     ///
-    /// The vCPUs must have been stopped first, then the devices, and then the timer.
+    /// The vCPUs must have been stopped first, then the devices, and then the timer. States of
+    /// another VM, or from before or after another run, are errors.
     ///
     /// KVM can keep the report of an EOI until the vCPU runs again, and no state that can be
     /// saved has it. In another VM, the input would wait for it forever. So this looks for the
@@ -316,10 +317,22 @@ impl StoppedInterrupts {
     ///     interrupts.state().unwrap()
     /// }
     /// ```
+    ///
+    /// A state without its origin, for example from [`Vcpu::state`](crate::vcpu::Vcpu::state), is
+    /// not enough:
+    ///
+    /// ```compile_fail,E0308
+    /// # use tivisor::clock::ClockMoment;
+    /// # use tivisor::interrupts::StoppedInterrupts;
+    /// # use tivisor::vcpu::Vcpu;
+    /// fn save(interrupts: &StoppedInterrupts, clocks: &ClockMoment, vcpu: &Vcpu) {
+    ///     interrupts.state(clocks, &[vcpu.state().unwrap()]);
+    /// }
+    /// ```
     pub fn state(
         &self,
         clocks: &ClockMoment,
-        vcpus: &[VcpuState],
+        vcpus: &[StateAtClocks],
     ) -> Result<(IoapicState, usize), VmError> {
         clocks.check_states(self.0.0.shared.vm.id(), vcpus)?;
         let mut state = self.state_beside();
@@ -537,7 +550,7 @@ mod tests {
             let states = vcpus.iter().map(|v| v.state_since(&moment).unwrap());
             (states.collect::<Vec<_>>(), moment)
         };
-        let ((vcpus, clocks), (_, other_clocks)) = (states(&one), states(&other));
+        let ((vcpus, clocks), (others, other_clocks)) = (states(&one), states(&other));
         let stopped = one.interrupts().stop();
         assert_eq!(stopped.state(&clocks, &vcpus).unwrap().1, 0);
         for wrong in [0, 1] {
@@ -547,7 +560,14 @@ mod tests {
             assert!(result.is_err_and(is_right));
         }
         let reversed = [vcpus[1].clone(), vcpus[0].clone()];
-        for (clocks, vcpus) in [(&clocks, &reversed[..]), (&other_clocks, &vcpus[..])] {
+        let mixed = [vcpus[0].clone(), others[1].clone()];
+        for (clocks, vcpus) in [
+            (&clocks, &reversed[..]),
+            (&clocks, &others[..]),
+            (&clocks, &mixed[..]),
+            (&other_clocks, &vcpus[..]),
+            (&other_clocks, &others[..]),
+        ] {
             let result = stopped.state(clocks, vcpus);
             assert!(matches!(result, Err(VmError::OtherVcpus)));
         }
@@ -562,7 +582,7 @@ mod tests {
         let ioapic = one.interrupts().stop().state(&moment, &saved).unwrap().0;
         let new = other.create_vcpus_to_restore().unwrap();
         let timed = new
-            .prepare(saved)
+            .prepare(saved.into_iter().map(StateAtClocks::into_state).collect())
             .unwrap()
             .set_clocks(&clocks, Duration::ZERO);
         let vcpus = timed.unwrap().finish().unwrap();

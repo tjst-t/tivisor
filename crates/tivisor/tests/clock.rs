@@ -16,7 +16,7 @@ use tivisor::range_map::AddressRange;
 use tivisor::stop::StopHandle;
 use tivisor::topology::Topology;
 use tivisor::vcpu::{Stop, Vcpu};
-use tivisor::vcpu_state::{LapicState, StateError, TimerMode, VcpuState};
+use tivisor::vcpu_state::{LapicState, StateAtClocks, StateError, TimerMode, VcpuState};
 use tivisor::vm::{Vm, VmBuilder, VmError};
 
 #[macro_use]
@@ -308,7 +308,7 @@ impl Guest {
         let (clocks, moment) = clocks(&self.vm, &self.vcpus);
         std::thread::sleep(wait);
         let states = self.vcpus.iter().map(|v| v.state_since(&moment).unwrap());
-        let vcpus = states.collect();
+        let vcpus = states.map(StateAtClocks::into_state).collect();
         let mut ram = vec![0; RAM_SIZE as usize];
         self.vm.read_ram(0, &mut ram).unwrap();
         Saved { clocks, vcpus, ram }
@@ -816,12 +816,30 @@ fn a_disabled_lapic_gets_no_request_from_its_timer() {
     let (guest, _) = Guest::restore_slowly(&saved, Duration::ZERO, Duration::from_millis(20));
     let state = guest.vcpus[0].state().unwrap();
     assert!(!state.lapic.is_requested(TIMER_VECTOR));
-    // The same when a period ends between the timer and the clocks of a save.
-    let values = vcpu_clocks(&guest.vcpus);
-    std::thread::sleep(Duration::from_millis(20));
-    let moment = guest.vm.clocks(values).unwrap().1;
-    let state = guest.vcpus[0].state_since(&moment).unwrap();
-    assert!(!state.lapic.is_requested(TIMER_VECTOR));
+
+    // The same when a period ends between the timer and the clocks of a save. A busy host may
+    // need longer than the period to read the timer, so the period grows.
+    for period in [100, 1000, 10_000].map(Duration::from_millis) {
+        // Steps of 16 ns.
+        let steps = (period.as_nanos() / 16) as u32;
+        for register in [0x380, 0x390] {
+            lapic[register..register + 4].copy_from_slice(&steps.to_le_bytes());
+        }
+        saved.vcpus[0].lapic = LapicState::from_bytes(lapic);
+        let (guest, _) = Guest::restore(&saved, Duration::ZERO);
+        let values = vcpu_clocks(&guest.vcpus);
+        // The timer has not ended before the values were read, because it does not go on after
+        // its end while the vCPU is stopped.
+        if guest.vcpus[0].state().unwrap().lapic.timer().remaining == 0 {
+            continue;
+        }
+        std::thread::sleep(period);
+        let moment = guest.vm.clocks(values).unwrap().1;
+        let state = guest.vcpus[0].state_since(&moment).unwrap();
+        assert!(!state.lapic.is_requested(TIMER_VECTOR));
+        return;
+    }
+    panic!("the timer has always ended before it was read");
 }
 
 /// The state would get a timer from the past.
@@ -846,6 +864,28 @@ fn clocks_from_before_a_run_are_refused() {
     assert_eq!([0, 1].map(|vcpu| error(&guest, vcpu, &new)), [None, None]);
 }
 
+/// The LAPICs of one run say nothing about the interrupts of another one.
+#[test]
+fn an_ioapic_is_not_saved_with_states_of_another_run() {
+    let mut guest = Guest::that_looks(2, None, |_, _| {});
+    let read = |guest: &Guest| {
+        let moment = clocks(&guest.vm, &guest.vcpus).1;
+        let states = guest.vcpus.iter().map(|v| v.state_since(&moment).unwrap());
+        (states.collect::<Vec<_>>(), moment)
+    };
+    let (old_states, old) = read(&guest);
+    guest.run(1);
+    let (new_states, new) = read(&guest);
+    let stopped = guest.vm.interrupts().stop();
+    for (moment, states) in [(&old, &old_states), (&new, &new_states)] {
+        assert_eq!(stopped.state(moment, states).unwrap().1, 0);
+    }
+    for (moment, states) in [(&new, &old_states), (&old, &new_states)] {
+        let result = stopped.state(moment, states);
+        assert!(matches!(result, Err(VmError::OtherRun)), "{result:?}");
+    }
+}
+
 /// KVM handles the INIT, which resets the LAPIC, when something reads the MP state. The timer
 /// must not be read before that.
 #[test]
@@ -867,6 +907,85 @@ fn an_init_that_waits_ends_the_timer_before_it_is_saved() {
     let (guest, _) = Guest::restore(&saved, Duration::ZERO);
     let state = guest.vcpus[1].state().unwrap();
     assert!(state == saved.vcpus[1], "the vCPU has another state");
+}
+
+/// A device can send an INIT while it is being stopped, which is after the clocks. The timer of
+/// the LAPIC is then gone, and must not come back.
+#[test]
+fn an_init_after_the_clocks_ends_the_timer() {
+    const IOAPIC: u64 = 0xfec0_0000;
+    const INPUT: u8 = 5;
+    for mode in [
+        TimerMode::OneShot,
+        TimerMode::Periodic,
+        TimerMode::TscDeadline,
+    ] {
+        // The vCPUs never run. Only the first registers matter.
+        let guest = Guest::start(2, None, &[], |id, state| {
+            state.special.apic_base |= 0xc00;
+            let mut lapic = *state.lapic.as_bytes();
+            let (entry, steps) = match mode {
+                TimerMode::OneShot => (0, u32::MAX),
+                TimerMode::Periodic => (1 << 17, u32::MAX),
+                TimerMode::TscDeadline => (2 << 17, 0),
+            };
+            for (register, value) in [
+                (0x20, id),
+                (0xd0, 1 << id), // calculated from the ID
+                (0xf0, 0x1ff),
+                (0x320, entry | u32::from(TIMER_VECTOR)),
+                (0x3e0, 0b1010), // 128 ns for each step
+                (0x380, steps),
+                (0x390, steps),
+            ] {
+                lapic[register..register + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            state.lapic = LapicState::from_bytes(lapic);
+            if mode == TimerMode::TscDeadline {
+                state.tsc_deadline = u64::MAX / 2;
+            }
+        });
+        let ioapic = Region {
+            range: AddressRange::new(IOAPIC, 0x1000).unwrap(),
+            kind: RegionKind::IoApic,
+        };
+        let (devices, mut editor) = DeviceBus::new(AddressMap::new([ioapic]).unwrap());
+        guest.vm.interrupts().attach(&mut editor).unwrap();
+        let write = |register: u8, value: u32| {
+            assert_eq!(devices.mmio_write(IOAPIC, &[register]), None);
+            assert_eq!(
+                devices.mmio_write(IOAPIC + 0x10, &value.to_le_bytes()),
+                None
+            );
+        };
+        let mut line = guest.vm.interrupts().line(INPUT).unwrap();
+        let registers = 0x10 + 2 * INPUT;
+        write(registers + 1, 1 << 24); // to vCPU 1
+
+        let before = guest.vcpus[1].state().unwrap();
+        let timer = before.lapic.timer();
+        assert_eq!(timer.mode, Some(mode));
+        assert!(timer.remaining != 0 || before.tsc_deadline != 0);
+        let (clocks, moment) = clocks(&guest.vm, &guest.vcpus);
+        write(registers, 0x500); // INIT, edge-triggered
+        line.set(true);
+        let states = guest.vcpus.iter().map(|v| v.state_since(&moment).unwrap());
+        let vcpus: Vec<_> = states.map(StateAtClocks::into_state).collect();
+        assert_eq!(vcpus[1].mp_state, KVM_MP_STATE_INIT_RECEIVED);
+        let timer = vcpus[1].lapic.timer();
+        assert_eq!((timer.initial, timer.remaining), (0, 0), "{mode:?}");
+        assert_eq!(vcpus[1].tsc_deadline, 0);
+        // The other vCPU keeps its timer.
+        let timer = vcpus[0].lapic.timer();
+        assert_eq!(timer.mode, Some(mode));
+        assert!(timer.remaining != 0 || vcpus[0].tsc_deadline != 0);
+
+        let ram = vec![0; RAM_SIZE as usize];
+        let saved = Saved { clocks, vcpus, ram };
+        let (guest, _) = Guest::restore(&saved, Duration::ZERO);
+        let state = guest.vcpus[1].state().unwrap();
+        assert!(state == saved.vcpus[1], "the vCPU has another state");
+    }
 }
 
 #[test]

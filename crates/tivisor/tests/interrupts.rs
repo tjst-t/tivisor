@@ -20,7 +20,7 @@ use tivisor::range_map::AddressRange;
 use tivisor::serial::{self, Serial};
 use tivisor::topology::Topology;
 use tivisor::vcpu::{Stop, Vcpu};
-use tivisor::vcpu_state::{LapicState, TimerMode, VcpuState};
+use tivisor::vcpu_state::{LapicState, StateAtClocks, TimerMode, VcpuState};
 use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::vm::{Vm, VmBuilder};
 
@@ -1035,7 +1035,7 @@ impl Endless {
 
 /// What a move to a new VM needs.
 struct Saved {
-    vcpus: Vec<VcpuState>,
+    vcpus: Vec<StateAtClocks>,
     clocks: ClockState,
     moment: ClockMoment,
     ioapic: IoapicState,
@@ -1352,7 +1352,8 @@ impl EndlessVm {
     /// Creates a new VM with the RAM of this one, which must be paused.
     fn moved(&self, saved: &Saved) -> Result<Self, IoapicStateError> {
         let setup = self.devices.setup;
-        let mut vcpus = saved.vcpus.clone();
+        let states = saved.vcpus.iter().cloned();
+        let mut vcpus: Vec<VcpuState> = states.map(StateAtClocks::into_state).collect();
         if setup.timer {
             let lapic = &mut vcpus[setup.timer_vcpu()].lapic;
             if !self.has_timer {

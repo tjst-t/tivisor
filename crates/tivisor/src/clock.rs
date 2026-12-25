@@ -25,7 +25,7 @@ use kvm_ioctls::{Cap, VmFd};
 #[cfg(doc)]
 use crate::pm_timer::PmTimer;
 use crate::vcpu::Vcpu;
-use crate::vcpu_state::{LapicState, VcpuState};
+use crate::vcpu_state::{LapicState, StateAtClocks};
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
 
 /// The largest difference between the frequency that a guest expects and the one that it gets
@@ -448,15 +448,22 @@ impl ClockMoment {
         Some((known, self.time[0].saturating_duration_since(known.read[1])))
     }
 
-    /// Fails if these are not the states of all vCPUs of this VM, in the order of their IDs.
-    pub(crate) fn check_states(&self, vm: u64, states: &[VcpuState]) -> Result<(), VmError> {
+    /// Fails if these are not the states of all vCPUs of this VM, in the order of their IDs, or
+    /// if one of them ran between this moment and its state.
+    pub(crate) fn check_states(&self, vm: u64, states: &[StateAtClocks]) -> Result<(), VmError> {
         if states.len() != self.vcpus.len() {
             let (vcpus, values) = (self.vcpus.len(), states.len());
             return Err(VmError::VcpuCount { vcpus, values });
         }
-        let mut pairs = self.vcpus.iter().zip(states);
-        if !pairs.all(|(known, state)| (known.vm, known.vcpu) == (vm, state.id)) {
+        let pairs = || self.vcpus.iter().zip(states);
+        let is_same = |(known, state): (&VcpuClock, &StateAtClocks)| {
+            (known.vm, known.vcpu) == (vm, state.id) && state.vm() == vm
+        };
+        if !pairs().all(is_same) {
             return Err(VmError::OtherVcpus);
+        }
+        if !pairs().all(|(known, state)| known.runs == state.runs()) {
+            return Err(VmError::OtherRun);
         }
         Ok(())
     }

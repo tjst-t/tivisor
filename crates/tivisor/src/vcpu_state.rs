@@ -42,6 +42,7 @@
 //! guest then stops when it runs, and nothing else is harmed.
 
 use std::fmt;
+use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
@@ -245,6 +246,42 @@ impl VcpuState {
     }
 }
 
+/// A state that belongs to the moment of the clocks of its VM ([`Vcpu::state_since`]).
+///
+/// It cannot be changed, so it always tells what the vCPU really had. Only such a state can
+/// correct the IOAPIC ([`StoppedInterrupts::state`](crate::interrupts::StoppedInterrupts::state)).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateAtClocks {
+    /// The VM, by [`VmKeepAlive::id`](crate::vm::VmKeepAlive::id).
+    vm: u64,
+    /// [`Vcpu::runs`] at that time.
+    runs: u64,
+    state: VcpuState,
+}
+
+impl StateAtClocks {
+    pub(crate) fn vm(&self) -> u64 {
+        self.vm
+    }
+
+    pub(crate) fn runs(&self) -> u64 {
+        self.runs
+    }
+
+    /// The state without its origin, for the saved data.
+    pub fn into_state(self) -> VcpuState {
+        self.state
+    }
+}
+
+impl Deref for StateAtClocks {
+    type Target = VcpuState;
+
+    fn deref(&self) -> &VcpuState {
+        &self.state
+    }
+}
+
 impl Vcpu {
     /// Reads the state (S-L1). This does not change what the guest will do, so the vCPU
     /// can also continue.
@@ -286,8 +323,10 @@ impl Vcpu {
     /// were read (S-L1). It goes on while the devices are stopped, which can take long, and the
     /// guest would get its interrupt too early after a restore.
     ///
+    /// An INIT that a device has sent in the meantime is in the state, and has ended the timer.
+    ///
     /// Fails if the vCPU has run since [`Self::clock`].
-    pub fn state_since(&self, clocks: &ClockMoment) -> Result<VcpuState, StateError> {
+    pub fn state_since(&self, clocks: &ClockMoment) -> Result<StateAtClocks, StateError> {
         let known = clocks.of(self.vm().id(), self.id());
         let (known, until_clocks) = known.ok_or(StateError::OtherClocks)?;
         if known.runs != self.runs() {
@@ -304,7 +343,11 @@ impl Vcpu {
         lapic.move_timer_to_clocks(tsc_deadline, known, since, until_clocks, lapic_is_enabled);
         // The state was changed, and a mistake should show while the VM still exists.
         check_items(&state)?;
-        Ok(state)
+        Ok(StateAtClocks {
+            vm: known.vm,
+            runs: known.runs,
+            state,
+        })
     }
 
     fn read_state(&self) -> Result<VcpuState, StateError> {
@@ -1149,26 +1192,24 @@ mod tests {
         assert_eq!(end.reason, ExitReason::TripleFault);
     }
 
-    /// Changes the LAPIC after the timer was read, as the handling of an INIT would do.
     #[test]
     fn a_state_that_cannot_be_restored_is_an_error_of_the_save() {
         let vm = vm();
         let vcpu = vm.create_vcpus().unwrap().remove(0);
-        // The initial count of the timer.
-        let write = |initial: u32| {
-            let mut lapic = vcpu.state().unwrap().lapic.to_kvm();
-            for (to, from) in lapic.regs[0x380..].iter_mut().zip(initial.to_le_bytes()) {
-                *to = from as _;
-            }
-            for (to, from) in lapic.regs[0x390..].iter_mut().zip(initial.to_le_bytes()) {
-                *to = from as _;
-            }
-            vcpu.fd().set_lapic(&lapic).unwrap();
-        };
-        write(1 << 30);
-        let moment = vm.clocks(vec![vcpu.clock().unwrap()]).unwrap().1;
+        let mut bytes = *vcpu.state().unwrap().lapic.as_bytes();
+        // One shot, with steps of 128 ns.
+        for (register, value) in [(0x3e0, 0b1010), (0x380, 1000u32), (0x390, 1000)] {
+            bytes[register..register + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let lapic = LapicState::from_bytes(bytes).to_kvm();
+        vcpu.fd().set_lapic(&lapic).unwrap();
+        let clock = vcpu.clock().unwrap();
+        let moment = vm.clocks(vec![clock.clone()]).unwrap().1;
         assert!(vcpu.state_since(&moment).is_ok());
-        write(0);
+        // Stands for a mistake in the calculation. This is much longer than the test.
+        let mut wrong = clock;
+        wrong.lapic.set_timer_remaining(u32::MAX);
+        let moment = vm.clocks(vec![wrong]).unwrap().1;
         let conflict = StateError::Conflict("count of the timer", "initial count");
         assert_eq!(vcpu.state_since(&moment).err(), Some(conflict));
     }

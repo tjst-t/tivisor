@@ -580,7 +580,8 @@ fn describe_unknown(hidden: &HiddenFeatures) -> Option<String> {
     (!unknown.is_empty()).then(|| {
         format!(
             "warning: the guest does not see some CPU features, because this version of \
-             TiVisor does not know them: {}",
+             TiVisor does not know them: {}. The VM works, but the guest cannot use them. \
+             `tivisor check` tells more",
             unknown.join(", ")
         )
     })
@@ -774,7 +775,7 @@ mod tests {
         let new = feature(1 << 16, None);
         let text = describe_unknown(&HiddenFeatures(vec![vmx, new])).unwrap();
         assert!(
-            text.ends_with("not know them: CPUID 0x1.0x0 ECX: 0x00010000"),
+            text.contains("not know them: CPUID 0x1.0x0 ECX: 0x00010000. The VM works"),
             "{text}"
         );
     }

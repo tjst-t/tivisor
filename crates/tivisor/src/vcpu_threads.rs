@@ -71,6 +71,9 @@ impl Failures {
     }
 
     /// The text of all failures, or `None` if there is none.
+    ///
+    /// Until the threads have ended, the cause can be missing. [`VcpuThreads::end`] always has
+    /// it.
     pub(crate) fn text(&self) -> Option<String> {
         let mut failures = self.lock().clone();
         keep_causes(&mut failures, |(reason, _)| reason.as_ref());
