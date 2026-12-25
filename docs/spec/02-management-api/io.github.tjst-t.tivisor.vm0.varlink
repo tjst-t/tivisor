@@ -1,0 +1,198 @@
+# Controls one VM of TiVisor.
+#
+# This is a draft until the first release, and anything can change until then. The rules that
+# this file cannot express are in 02-vmm-socket.md.
+#
+# A client has to ignore fields and values that it does not know. The server refuses them.
+# "One of" lists the values of a string. More can follow, unless it says "only".
+#
+# instance: the value from GetCapabilities. If it is given, only that process does the request.
+# Everything that changes something needs it if the VMM was started with --api-fd.
+interface io.github.tjst-t.tivisor.vm0
+
+# What the VM is doing, in short.
+# state: one of creating, prepared, running, paused, failed, ended
+# activity: one of resetting, pausing, resuming, saving, shutting_down, ending. Null for none.
+# pause_reasons: any of operator, disk_error. Empty unless the state is paused.
+# boot: the number of this VM, which is how often the VM was reset. During a reset, it is the
+# number of the next VM.
+# sequence: every event up to this number is included here
+type Summary (
+  state: string,
+  activity: ?string,
+  pause_reasons: []string,
+  boot: int,
+  sequence: int
+)
+
+# thread: the ID of the thread, in the PID namespace of the VMM
+type Vcpu (id: int, thread: int)
+
+# id: for example disks/disk0, nics/nic0 or rng/rng0
+# state: one of active, failed, waiting. More follow with hotplug.
+# error: why it failed or waits
+type Device (id: string, slot: int, state: string, error: ?string)
+
+# Why the VM cannot be saved or migrated. See 6.4 in design.md.
+# kind: only temporary, needs_action, configuration
+# operations: any of save, migrate
+type Blocker (
+  code: string,
+  kind: string,
+  operations: []string,
+  device: ?string,
+  job: ?string,
+  since_ms: ?int,
+  actions: []string
+)
+
+# count: resets of the guest and of the operator, the same as boot in Summary
+# last_reason: one of guest, triple_fault, operator
+type Resets (count: int, last_reason: ?string, last_triple_fault: ?string)
+
+type Status (
+  instance: string,
+  summary: Summary,
+  vcpus: []Vcpu,
+  ram_bytes: int,
+  devices: []Device,
+  resets: Resets,
+  blockers: []Blocker,
+  error: ?string
+)
+
+# code: the name of the error below that a method would have returned, without the interface
+type JobError (code: string, retry: string, message: string, blockers: []Blocker)
+
+# kind: one of save
+# state: only running, succeeded, failed, canceled
+# request_id: the one of the method that began the job
+type Job (
+  id: string,
+  kind: string,
+  request_id: string,
+  state: string,
+  cancelable: bool,
+  done_bytes: int,
+  total_bytes: int,
+  started_ms: int,
+  ended_ms: ?int,
+  error: ?JobError
+)
+
+# kind: see chapter 7 of 02-vmm-socket.md
+# time_ms: Unix time in milliseconds. The clock of the host can be changed, so only the sequence
+# tells the order.
+# pause_reasons: all reasons after the event. Null if the event has nothing to do with them.
+# code: the reason of a reset, the result of the end, the state of a job, or the kind of a warning
+type Event (
+  sequence: int,
+  time_ms: int,
+  boot: int,
+  kind: string,
+  code: ?string,
+  device: ?string,
+  job: ?string,
+  pause_reasons: ?[]string,
+  message: ?string
+)
+
+# version: the version of TiVisor
+# features: what this process can do. A method in this file that is not listed here returns
+# org.varlink.service.MethodNotImplemented.
+method GetCapabilities() -> (version: string, instance: string, features: []string)
+
+method GetStatus() -> (status: Status)
+
+# Needs "more". Sends the events after this number, and then every new one. Without a number, it
+# begins with the next event. The first reply comes at once, also without any event.
+# missed: events before the first one here are lost. Call GetStatus again.
+# next: pass this as after to continue on another connection
+method Subscribe(after: ?int, instance: ?string) -> (events: []Event, missed: bool, next: int)
+
+# Replies when no vCPU runs any more.
+method Pause(timeout_ms: ?int, request_id: ?string, instance: ?string) -> (summary: Summary)
+
+# Removes these reasons, by default operator, and lets the VM run if none is left. Also starts a
+# VM in the state prepared.
+method Resume(reasons: ?[]string, timeout_ms: ?int, request_id: ?string, instance: ?string) -> (summary: Summary)
+
+# Does not wait for the guest.
+method PressPowerButton(request_id: ?string, instance: ?string) -> (summary: Summary)
+
+# Does not wait for the next VM. The reset is complete with the event started of this boot, or of
+# a later one.
+method Reset(request_id: ?string, instance: ?string) -> (summary: Summary, boot: int)
+
+# Ends the VM and the process without asking the guest. Does not wait.
+method Terminate(instance: ?string) -> (summary: Summary)
+
+# Saves the VM to two new, empty files. They are indices of the descriptors that come with this
+# message. The VM stays paused after a success.
+method Save(
+  state_descriptor: int,
+  ram_descriptor: int,
+  timeout_ms: ?int,
+  request_id: string,
+  instance: ?string
+) -> (job: Job)
+
+method GetJob(id: string, instance: ?string) -> (job: Job)
+
+# The blockers in the errors are left out. GetJob returns them.
+method ListJobs() -> (jobs: []Job)
+
+# Asks the job to stop. It can still succeed.
+method CancelJob(id: string, instance: ?string) -> (job: Job)
+
+# In all errors:
+# retry: only now, after_change, never
+# message: for humans, and not for programs
+# summary: the state after the error
+
+# The state does not allow this. Nothing was changed.
+error NotAllowed (summary: Summary, retry: string, message: string)
+
+# Another operation is not finished. Nothing was changed. operation: one of pause, resume, save
+error Busy (summary: Summary, retry: string, message: string, operation: string, job: ?string)
+
+# The VM ends, and no other one follows. Nothing was changed.
+error Ending (summary: Summary, retry: string, message: string)
+
+# The VM cannot be saved or migrated now. Nothing was changed.
+error OperationBlocked (summary: Summary, retry: string, message: string, blockers: []Blocker)
+
+# The time was over, and the VM is as before.
+# waiting_for: one of vcpus, control_thread, next_vm, devices
+error TimedOut (summary: Summary, retry: string, message: string, waiting_for: string, vcpus: []int, devices: []string)
+
+# The VM continues, but these vCPUs did not run in time. They follow later.
+error ResumedLate (summary: Summary, retry: string, message: string, vcpus: []int)
+
+# A restored VM could not start. The process ends.
+error StartFailed (summary: Summary, retry: string, message: string)
+
+# The guest does not react to the power button yet. Nothing was changed.
+# reason: one of not_enabled, resetting
+error GuestNotReady (summary: Summary, retry: string, message: string, reason: string)
+
+# A descriptor is not usable. Nothing was changed.
+# reason: one of missing, extra, not_a_regular_file, wrong_access, append, direct, not_empty, same_file
+error DescriptorRejected (summary: Summary, retry: string, message: string, parameter: ?string, reason: string)
+
+# This is another process than the one that the client means. Nothing was changed.
+error OtherInstance (summary: Summary, retry: string, message: string, instance: string)
+
+# The first request with this ID has not finished.
+error RequestInProgress (summary: Summary, retry: string, message: string)
+
+# The ID was used for something else. Nothing was changed.
+error RequestIdReused (summary: Summary, retry: string, message: string)
+
+# Too many request IDs or jobs of the last minutes are kept. Nothing was changed.
+error TooManyRequests (summary: Summary, retry: string, message: string)
+
+error JobNotFound (summary: Summary, retry: string, message: string)
+
+# The host refused something, or TiVisor has a defect. The operation may have had an effect.
+error Internal (summary: Summary, retry: string, message: string)
