@@ -23,7 +23,7 @@
       <div class="dayhead-date">12/24<small>2026 年・木曜日</small></div>
       <div>
         <h1>最初の公開から、Linux を起動する tivisor run まで</h1>
-        <div class="counts">main へのコミット 49、追加された機能 14、修正されたバグ 4、設計と運用の決定 7</div>
+        <div class="counts">main へのコミット 53、追加された機能 14、修正されたバグ 5、設計と運用の決定 7</div>
       </div>
     </div>
     <p class="lede">最初の公開コミットに、仕様書、設計案、実装計画と、KVM を使う最初のコードが入った。その日のうちに、アドレスマップ、Linux の直接起動、割り込み、複数の vCPU、電源とリセット、PCI Express、virtio の最初の装置まで進んだ。<code>tivisor run</code> で、カーネルと initramfs から Linux を起動し、シリアルの出力を読める。ディスク、ネットワーク、UEFI はまだない。</p>
@@ -49,6 +49,7 @@
         <li><a href="#b-signal">シグナルを送れないと VM が終わらない</a></li>
         <li><a href="#b-reset">前の VM の I/O を待たずにリセットする</a></li>
         <li><a href="#b-bus">重なった書き込みで I/O を待たない</a></li>
+        <li><a href="#b-lock">制御スレッドがロックを取れない</a></li>
         <li><a href="#b-minor">そのほかの修正</a></li>
       </ul></div>
       <div><h4>設計と運用の決定</h4><ul>
@@ -546,11 +547,50 @@
     </figure>
   </article>
 
+  <article class="entry bug c-pci" id="b-lock">
+    <h3>制御スレッドが装置のロックを取れない</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">f99efcd</span></span><span>Backlog #53</span><span>S-Q5、D-28</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>ゲストが装置への要求を足し続けると、VM 全体の構成変更や終了の処理が止まる。</dd>
+      <dt>原因</dt><dd>装置用のスレッドは、要求がある限り、装置のロックを放した直後に取り直す。制御スレッドは同じロックを待つが、負け続けて順番が来なかった。</dd>
+      <dt>修正</dt><dd>待っている側がロックを取るまで、装置用のスレッドが取り直せないようにした。順番を待つためのロック（<code>next</code>）を、装置のロックの手前に置く。</dd>
+      <dt>合わせて直した点</dt><dd>装置の開始やリセットの中のパニックも、その装置だけの故障にする。1 分以内の 2 回目の故障を捨てずに残し、故障が続いていれば後で知らせる。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正前。装置用のスレッドがロックを取り続け、制御スレッドは待ち続ける">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <text x="10" y="54" text-anchor="start" class="t-s">装置用</text>
+        <g class="pci"><rect class="tint" x="74" y="36" width="52" height="30" rx="4"/><text x="100.0" y="55.5" text-anchor="middle" class="t-b">処理</text></g>
+        <g class="pci"><rect class="tint" x="130" y="36" width="52" height="30" rx="4"/><text x="156.0" y="55.5" text-anchor="middle" class="t-b">処理</text></g>
+        <g class="pci"><rect class="tint" x="186" y="36" width="52" height="30" rx="4"/><text x="212.0" y="55.5" text-anchor="middle" class="t-b">処理</text></g>
+        <g class="pci"><rect class="tint" x="242" y="36" width="52" height="30" rx="4"/><text x="268.0" y="55.5" text-anchor="middle" class="t-b">処理</text></g>
+        <g class="pci"><rect class="tint" x="298" y="36" width="52" height="30" rx="4"/><text x="324.0" y="55.5" text-anchor="middle" class="t-b">処理</text></g>
+        <text x="10" y="104" text-anchor="start" class="t-s">制御</text>
+        <g class="bugc"><rect class="tint" x="74" y="86" width="276" height="30" rx="4"/><text x="212.0" y="105.5" text-anchor="middle" class="t-b">待ち続ける</text></g>
+        <text x="180" y="140" text-anchor="middle" class="t-s">要求がある限り、順番が来ない</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正後。待つスレッドがあれば、次に制御スレッドがロックを取る">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <text x="10" y="54" text-anchor="start" class="t-s">装置用</text>
+        <g class="pci"><rect class="tint" x="74" y="36" width="80" height="30" rx="4"/><text x="114.0" y="55.5" text-anchor="middle" class="t-b">処理</text></g>
+        <g class="pci"><rect class="tint" x="250" y="36" width="100" height="30" rx="4"/><text x="300.0" y="55.5" text-anchor="middle" class="t-b">処理</text></g>
+        <text x="10" y="104" text-anchor="start" class="t-s">制御</text>
+        <rect class="box" x="74" y="86" width="80" height="30" rx="4"/><text x="114.0" y="105.5" text-anchor="middle" class="t-b">待つ</text>
+        <g class="io"><rect class="tint" x="160" y="86" width="84" height="30" rx="4"/><text x="202.0" y="105.5" text-anchor="middle" class="t-b">処理</text></g>
+        <text x="180" y="140" text-anchor="middle" class="t-s">待つのは、装置用のスレッドの 1 回分まで</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
   <article class="entry bug c-base" id="b-minor">
     <h3>そのほかの修正</h3>
-    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">ac86bb0</span>、<span class="hash">de17e9c</span>、<span class="hash">4b207c3</span>、<span class="hash">c5b94ec</span>、<span class="hash">39e0f5a</span>、<span class="hash">398d048</span></span><span>Backlog #38、#39、#42、#44、#47、#51</span></p>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">ac86bb0</span>、<span class="hash">de17e9c</span>、<span class="hash">4b207c3</span>、<span class="hash">c5b94ec</span>、<span class="hash">39e0f5a</span>、<span class="hash">398d048</span>、<span class="hash">81135aa</span>、<span class="hash">9756e97</span>、<span class="hash">9bc657b</span></span><span>Backlog #38、#39、#42、#44、#47、#48、#49、#51、#88</span></p>
     <dl class="why">
-      <dt>範囲</dt><dd>virtqueue、PCI、MSI-X、RAM と、統合テストの修正をまとめた。</dd>
+      <dt>範囲</dt><dd>virtqueue、PCI、MSI-X、RAM、終了処理、警告と、統合テストの修正をまとめた。</dd>
     </dl>
     <table>
       <thead><tr><th>対象</th><th>症状と原因</th><th>修正</th></tr></thead>
@@ -559,6 +599,9 @@
         <tr><td>PCI（#39）</td><td>BAR の登録に失敗すると、それまでに行った重い操作が頻度の上限に数えられなかった</td><td>操作を 1 つ行うたびに数える</td></tr>
         <tr><td>MSI-X（#44）</td><td>多くの割り込みをまとめて送る間、関係のないレジスターへのアクセスも待たされた</td><td>場所の確認をロックの外で行い、ベクターを 1 つの機能につき 128 個までにした（仮の値）</td></tr>
         <tr><td>RAM（#51）</td><td>ページの状態を読めないだけで、2 MiB ページがないと警告した</td><td>「不足」と「確認できない」を別の警告にした。カーネルなどの誤りは、RAM を用意する前に見つける</td></tr>
+        <tr><td>終了処理（#49）</td><td>終了処理中にシグナルを受けると、異常終了の理由が標準エラーに出ないことがあった。ゲストを一度も動かせなかったときも、終了コードが 3 だった</td><td>理由を先に書き、シグナルを受けたら出力を待たない。一度も動かせなければ 1 にする</td></tr>
+        <tr><td>警告（#48）</td><td>警告を標準エラーに直接書いていたので、誰も読まないと、原因になったゲストが止まった</td><td><code>SleepIgnored</code> と <code>SignalNotSent</code> のイベントで、1 回だけ知らせる</td></tr>
+        <tr><td>空きメモリ（#88）</td><td>空きメモリを調べられなくても、何も知らせなかった</td><td>状態と警告で知らせる。翌日の <a data-day="2026-12-25">#167</a> で、確保せずにエラーにする動作に変えた</td></tr>
         <tr><td>テスト（#42、#47）</td><td>ホストの負荷が高いと、カーネルのメッセージが出力の途中に入るなどして、起動テストなどが失敗することがあった</td><td>判定の前にカーネルのメッセージを除き、装置スレッドの処理が終わるのを待つ</td></tr>
       </tbody>
     </table>
@@ -657,7 +700,7 @@
 
   <h2>この日のコミット</h2>
   <details class="commits">
-    <summary>49 件の一覧（時刻は日本時間）</summary>
+    <summary>53 件の一覧（時刻は日本時間）</summary>
     <ol>
       <li><span class="hash">ebe2b10</span><span class="time">08:23</span><span>最初の公開。仕様書、設計案、実装計画、ホストの機能確認（#9）、vCPU 1 個の実行（#10）</span></li>
       <li><span class="hash">105ce1c</span><span class="time">08:24</span><span>管理 API の設計案に、管理デーモンなしの使い方と BMC の分離を追加（#8）</span></li>
@@ -708,6 +751,10 @@
       <li><span class="hash">f9003ca</span><span class="time">22:25</span><span>vCPU のレジスターなどの取得と設定（#58）</span></li>
       <li><span class="hash">82f704a</span><span class="time">22:39</span><span>VM の終了時に、I/O の完了を待つ処理へ伝える（#47）</span></li>
       <li><span class="hash">398d048</span><span class="time">22:56</span><span>停止のテストで、装置スレッドの処理を待つ（#47）</span></li>
+      <li><span class="hash">81135aa</span><span class="time">23:04</span><span>終了処理中のシグナル、終了コード、端末の表示を修正（#49）</span></li>
+      <li><span class="hash">9756e97</span><span class="time">23:25</span><span>警告を標準エラーではなくイベントで知らせる（#48）</span></li>
+      <li><span class="hash">9bc657b</span><span class="time">23:39</span><span>RAM の状態の通知のテストと、空きメモリを調べられないときの警告（#88）</span></li>
+      <li><span class="hash">f99efcd</span><span class="time">23:48</span><span>制御スレッドが装置のロックを待ち続けないようにする（#53）</span></li>
     </ol>
   </details>
 

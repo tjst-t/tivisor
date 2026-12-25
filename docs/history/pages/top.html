@@ -68,27 +68,32 @@
       <h1>いまの全体像</h1>
       <div class="asof">データの時点 <span data-stat="generatedAt">—</span><br>main の <span class="hash" data-stat="head">—</span></div>
     </div>
-    <p class="lede">TiVisor は、x86 の IaaS 向けに KVM の上で動く VMM で、Rust で実装している。いまは <code>tivisor run</code> で、カーネルと initramfs から Linux を起動し、シリアルの出力を読める。ディスク、ネットワーク、UEFI はまだない。仕様のマスターは <code>docs/spec/</code>、この先の予定は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
+    <p class="lede">TiVisor は、x86 の IaaS 向けに KVM の上で動く VMM で、Rust で実装している。いまは <code>tivisor run</code> で、カーネルと initramfs から Linux を起動し、シリアルの出力を読める。virtio のディスクとネットワークも使える。VM の保存と復元は部品を作っている途中で、UEFI と管理 API はまだない。仕様のマスターは <code>docs/spec/</code>、この先の予定は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
   </header>
 
   <figure class="hero">
-    <svg viewBox="0 0 960 716" role="img" aria-label="いまの構成図。上から、利用者、VM・ホスト、vCPU、装置・構成変更、割り込みなど、PCI・virtio、メモリ、Linux の KVM">
+    <svg viewBox="0 0 960 806" role="img" aria-label="いまの構成図。上から、利用者、VM・ホスト、vCPU、装置・構成変更、割り込みなど、PCI・virtio、ディスク・NIC、メモリ、Linux の KVM">
       <g class="base"><rect class="band" x="0" y="0" width="960" height="80"/><text class="band-l" x="20" y="26">利用者</text></g>
       <g class="vm"><rect class="band" x="0" y="80" width="960" height="90"/><text class="band-l" x="20" y="106">VM・ホスト</text></g>
       <g class="vcpu"><rect class="band" x="0" y="170" width="960" height="90"/><text class="band-l" x="20" y="196">vCPU</text></g>
       <g class="io"><rect class="band" x="0" y="260" width="960" height="100"/><text class="band-l" x="20" y="286">装置・構成変更</text></g>
       <g class="irq"><rect class="band" x="0" y="360" width="960" height="100"/><text class="band-l" x="20" y="386">割り込みなど</text></g>
       <g class="pci"><rect class="band" x="0" y="460" width="960" height="100"/><text class="band-l" x="20" y="486">PCI・virtio</text></g>
-      <g class="mem"><rect class="band" x="0" y="560" width="960" height="90"/><text class="band-l" x="20" y="586">メモリ</text></g>
-      <text class="t-serif" x="20" y="690">ホストの Linux</text>
+      <g class="disk"><rect class="band" x="0" y="560" width="960" height="90"/><text class="band-l" x="20" y="586">ディスク・NIC</text></g>
+      <g class="mem"><rect class="band" x="0" y="650" width="960" height="90"/><text class="band-l" x="20" y="676">メモリ</text></g>
+      <text class="t-serif" x="20" y="780">ホストの Linux</text>
       <g class="base"><rect class="tint" x="170" y="14" width="170" height="52" rx="4"/><text x="255" y="37" text-anchor="middle" class="t-b">tivisor check</text><text x="255" y="54" text-anchor="middle" class="t-s">ホストの確認だけ</text><rect class="tint" x="400" y="14" width="170" height="52" rx="4"/><text x="485" y="37" text-anchor="middle" class="t-b">tivisor run</text><text x="485" y="54" text-anchor="middle" class="t-s">VM を 1 台動かす</text><rect class="tint" x="720" y="14" width="190" height="52" rx="4"/><text x="815" y="37" text-anchor="middle" class="t-b">標準出力</text><text x="815" y="54" text-anchor="middle" class="t-s">ゲストのシリアルの出力</text></g>
       <g class="vm"><rect class="tint" x="170" y="100" width="170" height="52" rx="4"/><text x="255" y="123" text-anchor="middle" class="t-b">Host</text><text x="255" y="140" text-anchor="middle" class="t-s">必要な機能の確認</text><rect class="tint" x="400" y="100" width="170" height="52" rx="4"/><text x="485" y="123" text-anchor="middle" class="t-b">Machine</text><text x="485" y="140" text-anchor="middle" class="t-s">作成、起動、リセット</text><rect class="tint" x="720" y="100" width="190" height="52" rx="4"/><text x="815" y="123" text-anchor="middle" class="t-b">Output</text><text x="815" y="140" text-anchor="middle" class="t-s">専用のスレッドで書く</text></g>
       <g class="vcpu"><rect class="tint" x="400" y="190" width="170" height="52" rx="4"/><text x="485" y="213" text-anchor="middle" class="t-b">VcpuThreads</text><text x="485" y="230" text-anchor="middle" class="t-s">まとめて止める、再開する</text><rect class="tint" x="170" y="190" width="170" height="52" rx="4"/><text x="255" y="213" text-anchor="middle" class="t-b">Vcpu</text><text x="255" y="230" text-anchor="middle" class="t-s">vCPU ごとに 1 スレッド</text></g>
       <g class="io"><rect class="tint" x="170" y="284" width="170" height="52" rx="4"/><text x="255" y="307" text-anchor="middle" class="t-b">DeviceBus</text><text x="255" y="324" text-anchor="middle" class="t-s">アドレスから装置を探す</text><rect class="tint" x="400" y="284" width="170" height="52" rx="4"/><text x="485" y="307" text-anchor="middle" class="t-b">Control</text><text x="485" y="324" text-anchor="middle" class="t-s">制御スレッド</text><rect class="tint" x="720" y="284" width="190" height="52" rx="4"/><text x="815" y="307" text-anchor="middle" class="t-b">Serial（COM1）</text><text x="815" y="324" text-anchor="middle" class="t-s">送信だけ</text></g>
       <g class="irq"><rect class="tint" x="170" y="384" width="170" height="52" rx="4"/><text x="255" y="407" text-anchor="middle" class="t-b">電源、RTC、PM timer</text><text x="255" y="424" text-anchor="middle" class="t-s">ACPI の表で知らせる</text><rect class="tint" x="400" y="384" width="170" height="52" rx="4"/><text x="485" y="407" text-anchor="middle" class="t-b">IOAPIC</text><text x="485" y="424" text-anchor="middle" class="t-s">レベルとエッジ</text><rect class="tint" x="720" y="384" width="190" height="52" rx="4"/><text x="815" y="407" text-anchor="middle" class="t-b">MSI-X</text><text x="815" y="424" text-anchor="middle" class="t-s">ベクターごとの宛先</text></g>
-      <g class="pci"><rect class="tint" x="170" y="484" width="170" height="52" rx="4"/><text x="255" y="507" text-anchor="middle" class="t-b">設定空間、BAR</text><text x="255" y="524" text-anchor="middle" class="t-s">配置を毎回計算</text><rect class="tint" x="400" y="484" width="170" height="52" rx="4"/><text x="485" y="507" text-anchor="middle" class="t-b">virtio-rng</text><text x="485" y="524" text-anchor="middle" class="t-s">virtio-pci、virtqueue</text><rect class="tint" x="720" y="484" width="190" height="52" rx="4"/><text x="815" y="507" text-anchor="middle" class="t-b">DeviceThread</text><text x="815" y="524" text-anchor="middle" class="t-s">キューを処理</text></g>
-      <g class="mem"><rect class="tint" x="170" y="580" width="170" height="52" rx="4"/><text x="255" y="603" text-anchor="middle" class="t-b">AddressMap</text><text x="255" y="620" text-anchor="middle" class="t-s">重なりのない配置</text><rect class="tint" x="400" y="580" width="170" height="52" rx="4"/><text x="485" y="603" text-anchor="middle" class="t-b">GuestMemory</text><text x="485" y="620" text-anchor="middle" class="t-s">封印した共有メモリ</text></g>
-      <rect class="box" x="170" y="666" width="740" height="38" rx="4"/><text x="540" y="690" text-anchor="middle">KVM（/dev/kvm、Linux 6.12 以上）。LAPIC も KVM が処理する</text>
+      <g class="pci"><rect class="tint" x="170" y="484" width="170" height="52" rx="4"/><text x="255" y="507" text-anchor="middle" class="t-b">設定空間、BAR</text><text x="255" y="524" text-anchor="middle" class="t-s">配置を毎回計算</text><rect class="tint" x="400" y="484" width="170" height="52" rx="4"/><text x="485" y="507" text-anchor="middle" class="t-b">virtio の装置</text><text x="485" y="524" text-anchor="middle" class="t-s">乱数、ディスク、NIC</text><rect class="tint" x="720" y="484" width="190" height="52" rx="4"/><text x="815" y="507" text-anchor="middle" class="t-b">DeviceThread</text><text x="815" y="524" text-anchor="middle" class="t-s">キューを処理</text></g>
+      <g class="disk"><rect class="tint" x="585" y="580" width="150" height="52" rx="4"/><text x="660" y="603" text-anchor="middle" class="t-b">ディスクの I/O</text><text x="660" y="620" text-anchor="middle" class="t-s">ディスクごとに 8 スレッド</text><rect class="tint" x="765" y="580" width="145" height="52" rx="4"/><text x="837.5" y="603" text-anchor="middle" class="t-b">tap の読み書き</text><text x="837.5" y="620" text-anchor="middle" class="t-s">DeviceThread の中</text></g>
+      <g class="mem"><rect class="tint" x="170" y="670" width="170" height="52" rx="4"/><text x="255" y="693" text-anchor="middle" class="t-b">AddressMap</text><text x="255" y="710" text-anchor="middle" class="t-s">重なりのない配置</text><rect class="tint" x="400" y="670" width="170" height="52" rx="4"/><text x="485" y="693" text-anchor="middle" class="t-b">GuestMemory</text><text x="485" y="710" text-anchor="middle" class="t-s">封印した共有メモリ</text></g>
+      <path class="ln" d="M745,536 V560 H660 V576" marker-end="url(#ah)"/>
+      <path class="ln" d="M837,536 V576" marker-end="url(#ah)"/>
+      <path class="ln" d="M660,632 V696 H574" marker-end="url(#ah)"/><text x="668" y="668" class="t-s">データをゲストの RAM へ</text>
+      <rect class="box" x="170" y="756" width="740" height="38" rx="4"/><text x="540" y="780" text-anchor="middle">KVM（/dev/kvm、Linux 6.12 以上）。LAPIC も KVM が処理する</text>
       <path class="ln" d="M255,66 V96" marker-end="url(#ah)"/>
       <path class="ln" d="M485,66 V96" marker-end="url(#ah)"/>
       <path class="ln" d="M815,100 V70" marker-end="url(#ah)"/>
@@ -116,16 +121,16 @@
       <text x="645" y="503" text-anchor="middle" class="t-s">処理</text>
       <path class="ln" d="M560,484 V464 H790 V440" marker-end="url(#ah)"/>
       <text x="675" y="458" text-anchor="middle" class="t-s">割り込みの要求</text>
-      <path class="ln" d="M340,606 H396" marker-end="url(#ah)"/>
-      <path class="ln" d="M485,536 V576" marker-end="url(#ah)"/>
+      <path class="ln" d="M340,696 H396" marker-end="url(#ah)"/>
+      <path class="ln" d="M485,536 V666" marker-end="url(#ah)"/>
       <text x="493" y="554" text-anchor="start" class="t-s">ゲストの RAM</text>
-      <path class="ln" d="M485,632 V662" marker-end="url(#ah)"/>
-      <text x="493" y="652" text-anchor="start" class="t-s">memslot に登録</text>
-      <path class="ln" d="M910,410 H936 V685 H914" marker-end="url(#ah)"/>
-      <path class="ln" d="M170,206 H130 V685 H166" marker-end="url(#ah)"/>
-      <text x="136" y="652" text-anchor="start" class="t-s">KVM_RUN</text>
+      <path class="ln" d="M485,722 V752" marker-end="url(#ah)"/>
+      <text x="493" y="742" text-anchor="start" class="t-s">memslot に登録</text>
+      <path class="ln" d="M910,410 H936 V775 H914" marker-end="url(#ah)"/>
+      <path class="ln" d="M170,206 H130 V775 H166" marker-end="url(#ah)"/>
+      <text x="136" y="742" text-anchor="start" class="t-s">KVM_RUN</text>
     </svg>
-    <figcaption>色は領域を表す。<code>tivisor run</code> の 1 つのプロセスの中に、VM 1 台分の部品がすべて入る。IOAPIC も KVM に割り込みを送るが、線は省いた。</figcaption>
+    <figcaption>色は領域を表す。<code>tivisor run</code> の 1 つのプロセスの中に、VM 1 台分の部品がすべて入る。IOAPIC も KVM に割り込みを送るが、線は省いた。保存データと実行権の部品は、まだ <code>tivisor run</code> につないでいないので、図に入れていない。</figcaption>
   </figure>
 
   <h2>主な流れ</h2>
@@ -148,12 +153,20 @@
       <li>終わるべき I/O があれば、その完了を待ってから vCPU に返事をする。</li>
     </ol>
 
+    <h3>ディスクとネットワーク<small>S-J3〜S-J6、S-N3〜S-N5、D-36、D-39</small></h3>
+    <ol>
+      <li>ゲストがキューに要求を置くと、ioeventfd の通知で <code>DeviceThread</code> が動き、要求を検査する。</li>
+      <li>ディスクの要求は、ディスクごとの I/O 用のスレッドに渡す。NIC のフレームは、<code>DeviceThread</code> が tap と直接やり取りする。</li>
+      <li>結果をゲストの RAM に書き、MSI-X で割り込みを送る。</li>
+    </ol>
+
     <h3>リセットと終了<small>S-L3、S-V6、D-8</small></h3>
     <ol>
       <li>ゲストの電源断、リセット、トリプルフォールト、管理側の要求のどれかで、すべての vCPU を終わらせる。</li>
       <li>リセットなら、前の VM の I/O と参照がなくなるまで待ち、同じ手順で新しい VM を作る。電源断なら、<code>tivisor run</code> は終了コード 0 で終わる。</li>
+      <li>SIGINT か SIGTERM を受けたとき、書き込めるディスクがあれば、先にゲストに電源断を頼み、最大 30 秒待つ。</li>
     </ol>
-    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a> のページにある。</p>
+    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a> と <a data-day="2026-12-25">2026-12-25</a> のページにある。</p>
   </div>
 
   <h2>コンポーネント</h2>
@@ -162,29 +175,39 @@
     <tbody>
       <tr class="c-vm"><td><i></i>main.rs、run.rs</td><td>コマンドと、<code>tivisor run</code> の引数、終了コード、警告</td></tr>
       <tr class="c-vm"><td><i></i>output.rs、signals.rs</td><td>VM を待たせない出力と、SIGINT、SIGTERM の受け取り</td></tr>
-      <tr class="c-vm"><td><i></i>machine.rs</td><td>VM の組み立て、リセット、終了、ほかのスレッドからの操作</td></tr>
+      <tr class="c-vm"><td><i></i>machine.rs、ending.rs</td><td>VM の組み立て、一時停止、リセット、終了、ほかのスレッドからの操作</td></tr>
       <tr class="c-vm"><td><i></i>host.rs</td><td>必要な機能の一覧と、確認結果のレポート</td></tr>
       <tr class="c-vm"><td><i></i>vm.rs</td><td>VM の作成順序、RAM の登録、vCPU の作成</td></tr>
       <tr class="c-vm"><td><i></i>linux.rs</td><td>bzImage の検査と、直接起動の準備</td></tr>
+      <tr class="c-vm"><td><i></i>seccomp.rs</td><td>装置用のスレッドのシステムコールの制限</td></tr>
+      <tr class="c-vm"><td><i></i>json/</td><td>管理 API 用の JSON。まだ使っていない</td></tr>
       <tr class="c-vcpu"><td><i></i>vcpu.rs</td><td>実行ループ、異常終了の記録</td></tr>
       <tr class="c-vcpu"><td><i></i>vcpu_threads.rs、stop.rs</td><td>全 vCPU のスレッド、停止、再開</td></tr>
       <tr class="c-vcpu"><td><i></i>cpuid.rs、topology.rs</td><td>ゲストに見せる CPU の情報と、コアなどの構成</td></tr>
-      <tr class="c-vcpu"><td><i></i>vcpu_state.rs</td><td>vCPU の状態の取得と設定。使う処理はまだない</td></tr>
+      <tr class="c-vcpu"><td><i></i>vcpu_state.rs と vcpu_state/</td><td>vCPU の状態の取得と復元。使うコマンドはまだない</td></tr>
       <tr class="c-io"><td><i></i>bus.rs</td><td>vCPU と装置の間のトレイト、アドレスから装置を探す表</td></tr>
       <tr class="c-io"><td><i></i>control.rs</td><td>構成の変更、頻度の上限、イベント</td></tr>
       <tr class="c-io"><td><i></i>serial.rs</td><td>送信だけのシリアル</td></tr>
+      <tr class="c-io"><td><i></i>devices.rs</td><td>全装置の停止と再開</td></tr>
       <tr class="c-irq"><td><i></i>interrupts.rs、ioapic.rs</td><td>IOAPIC と、割り込みの送信</td></tr>
       <tr class="c-irq"><td><i></i>msix.rs</td><td>MSI-X の表と保留</td></tr>
       <tr class="c-irq"><td><i></i>acpi.rs、aml.rs</td><td>ACPI の表の作成</td></tr>
       <tr class="c-irq"><td><i></i>power.rs、pm_timer.rs、rtc.rs</td><td>電源の操作、PM timer、RTC と CMOS</td></tr>
+      <tr class="c-irq"><td><i></i>clock.rs</td><td>時計の取得と設定</td></tr>
+      <tr class="c-irq"><td><i></i>vmgenid.rs</td><td>VM Generation ID</td></tr>
       <tr class="c-pci"><td><i></i>pci.rs、config_space.rs</td><td>PCI のルートと設定空間</td></tr>
       <tr class="c-pci"><td><i></i>bars.rs、pci_layout.rs</td><td>BAR の配置の計算と、差分の適用</td></tr>
+      <tr class="c-pci"><td><i></i>pci_state.rs</td><td>PCI の装置の状態の取得と設定</td></tr>
       <tr class="c-pci"><td><i></i>host_work.rs</td><td>重い操作の数、I/O の完了、装置の故障の報告</td></tr>
       <tr class="c-pci"><td><i></i>virtqueue.rs と virtqueue/</td><td>リングの読み取りと検査、処理中の要求の上限</td></tr>
       <tr class="c-pci"><td><i></i>virtio.rs と virtio/</td><td>virtio-pci の共通部分、装置スレッド、virtio-rng</td></tr>
+      <tr class="c-disk"><td><i></i>virtio/blk.rs、disk_file.rs</td><td>virtio-blk と、ディスクのファイルを開く処理</td></tr>
+      <tr class="c-disk"><td><i></i>virtio/net.rs、nic.rs</td><td>virtio-net と、tap を開く処理</td></tr>
       <tr class="c-mem"><td><i></i>address_map.rs、range_map.rs</td><td>ゲスト物理アドレスの配置と、重なりを許さない範囲の表</td></tr>
       <tr class="c-mem"><td><i></i>memory.rs と memory/</td><td>ゲスト RAM の確保、範囲を検査する読み書き、2 MiB ページ</td></tr>
       <tr class="c-mem"><td><i></i>dirty.rs</td><td>VMM が書いたページの記録</td></tr>
+      <tr class="c-save"><td><i></i>saved/</td><td>状態のファイルと RAM のファイル。使うコマンドはまだない</td></tr>
+      <tr class="c-save"><td><i></i>ownership/</td><td>実行権と世代の記録。コマンドにはまだつないでいない</td></tr>
     </tbody>
   </table>
   <p class="small muted">いずれも <code>crates/tivisor/src/</code> にある。</p>

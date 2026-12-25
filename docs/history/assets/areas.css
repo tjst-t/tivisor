@@ -7,7 +7,9 @@
   --a-io: #806500;  /* 装置・構成変更 */
   --a-irq: #a33b78;  /* 割り込み・時計・電源 */
   --a-pci: #3f7a2b;  /* PCI・virtio */
+  --a-disk: #b04a12;  /* ディスク・NIC */
   --a-mem: #17756a;  /* メモリ */
+  --a-save: #1f7391;  /* 保存・実行権 */
   --a-spec: #6a4a9c;  /* 仕様・設計 */
   --a-base: #5f6b78;  /* 開発基盤・文書 */
   --area-1: var(--a-vm);
@@ -15,9 +17,11 @@
   --area-3: var(--a-io);
   --area-4: var(--a-irq);
   --area-5: var(--a-pci);
-  --area-6: var(--a-mem);
-  --area-7: var(--a-spec);
-  --area-8: var(--a-base);
+  --area-6: var(--a-disk);
+  --area-7: var(--a-mem);
+  --area-8: var(--a-save);
+  --area-9: var(--a-spec);
+  --area-10: var(--a-base);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -26,7 +30,9 @@
     --a-io: #d8bb4a;
     --a-irq: #e593bf;
     --a-pci: #8fcf74;
+    --a-disk: #f0955c;
     --a-mem: #63c7b8;
+    --a-save: #6cc4e2;
     --a-spec: #b79be6;
     --a-base: #9aa7b5;
   }
@@ -36,6 +42,8 @@ svg .vcpu { --c: var(--a-vcpu); }  .c-vcpu { --c: var(--a-vcpu); }
 svg .io { --c: var(--a-io); }  .c-io { --c: var(--a-io); }
 svg .irq { --c: var(--a-irq); }  .c-irq { --c: var(--a-irq); }
 svg .pci { --c: var(--a-pci); }  .c-pci { --c: var(--a-pci); }
+svg .disk { --c: var(--a-disk); }  .c-disk { --c: var(--a-disk); }
 svg .mem { --c: var(--a-mem); }  .c-mem { --c: var(--a-mem); }
+svg .save { --c: var(--a-save); }  .c-save { --c: var(--a-save); }
 svg .spec { --c: var(--a-spec); }  .c-spec { --c: var(--a-spec); }
 svg .base { --c: var(--a-base); }  .c-base { --c: var(--a-base); }

@@ -25,8 +25,16 @@ window.HISTORY_CONFIG = {
    "name": "PCI・virtio"
   },
   {
+   "key": "disk",
+   "name": "ディスク・NIC"
+  },
+  {
    "key": "mem",
    "name": "メモリ"
+  },
+  {
+   "key": "save",
+   "name": "保存・実行権"
   },
   {
    "key": "spec",

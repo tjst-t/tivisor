@@ -86,16 +86,18 @@ Skill `plain-it-japanese` に従う。日本の IT エンジニアがふだん�
 
 ### 領域と色
 
-図・インデックス・見出しでは、同じ色が同じ領域を指す。領域は `history.config.json` の `areas` で決め、`days.js` の `areas` もこの区分で数える（1 コミットを、重み付きの変更の行数が最も多い領域に数える）。ディスクやネットワークのように新しい種類のコードが増えたら、そのときに領域を足す。
+図・インデックス・見出しでは、同じ色が同じ領域を指す。領域は `history.config.json` の `areas` で決め、`days.js` の `areas` もこの区分で数える（1 コミットを、重み付きの変更の行数が最も多い領域に数える）。管理 API やファームウェアのように新しい種類のコードが増えたら、そのときに領域を足す。
 
 | キー | 領域 | 主な対象 |
 |---|---|---|
 | `vm` | VM・ホスト | ホストの機能確認、VM の作成とリセット、Linux の起動、コマンド、`crates/` のそのほか |
 | `vcpu` | vCPU | 実行ループ、停止と再開、CPUID、状態の取得と設定 |
-| `io` | 装置・構成変更 | 装置への振り分け、制御スレッド、シリアル |
-| `irq` | 割り込み・時計・電源 | IOAPIC、MSI-X、ACPI の表、電源操作、RTC、PM timer |
-| `pci` | PCI・virtio | 設定空間、BAR の配置、virtqueue、virtio の装置 |
+| `io` | 装置・構成変更 | 装置への振り分け、全装置の停止、制御スレッド、シリアル |
+| `irq` | 割り込み・時計・電源 | IOAPIC、MSI-X、ACPI の表、電源操作、RTC、PM timer、時計の取得と設定、VM Generation ID |
+| `pci` | PCI・virtio | 設定空間、BAR の配置、virtqueue、virtio の共通部分 |
+| `disk` | ディスク・NIC | virtio-blk、virtio-net、`--disk` と `--nic` |
 | `mem` | メモリ | ゲスト RAM、アドレスマップ、変更したページの記録 |
+| `save` | 保存・実行権 | 保存データの形式、RAM のファイル、装置の状態の型、実行権の記録 |
 | `spec` | 仕様・設計 | `docs/spec/`、`docs/plan/` |
 | `base` | 開発基盤・文書 | 上のどれにも入らないもの |
 

@@ -65,7 +65,7 @@
   <header>
     <div class="top-head">
       <h1>いま持っている機能</h1>
-      <div class="asof">基準 2026-12-24<br>main の <span class="hash">f9003ca</span></div>
+      <div class="asof">基準 2026-12-25<br>main の <span class="hash">1c72691</span></div>
     </div>
     <p class="lede">コードに入っている機能を領域ごとに並べた。実装の有無は、仕様書ではなくコードを読んで確認した。コマンドは <code>run</code>、<code>check</code>、<code>help</code> の 3 つで、ほかはライブラリの機能である。</p>
 
@@ -87,7 +87,7 @@
     <div class="feat-grid">
       <article class="feat">
         <h3>ホストの機能確認</h3>
-        <p>Linux 6.12 以上、KVM API のバージョン 12、KVM のケイパビリティ 21 個を確認し、結果を一覧で表示する。不足があれば、足りない項目を示して終了コード 1 で終わる。</p>
+        <p>Linux 6.12 以上、KVM API のバージョン 12、KVM のケイパビリティ 24 個を確認し、結果を一覧で表示する。不足があれば、足りない項目を示して終了コード 1 で終わる。</p>
         <ul class="keys"><li><code>tivisor check</code></li><li><code>Host::open</code></li></ul>
         <p class="fref">S-G1、D-12・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
@@ -105,9 +105,9 @@
       </article>
       <article class="feat">
         <h3>1 台を動かすコマンド</h3>
-        <p>管理デーモンなしで Linux の VM を 1 台動かす。終わり方ごとに終了コードを分ける。SIGINT と SIGTERM を受けると、ゲストに頼まずに VM をすぐ終える。引数は仮のもの。</p>
+        <p>管理デーモンなしで Linux の VM を 1 台動かす。終わり方ごとに終了コードを分ける。SIGINT か SIGTERM を受けると、書き込めるディスクがあれば電源ボタンを押し、最大 30 秒待つ。引数は仮のもの。</p>
         <ul class="keys"><li><code>tivisor run</code></li><li><code>--cpus</code></li><li><code>--memory-mib</code></li></ul>
-        <p class="fref">管理 API の設計案 3.2・<a data-day="2026-12-24">2026-12-24</a></p>
+        <p class="fref">管理 API の設計案 3.2・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a></p>
       </article>
       <article class="feat">
         <h3>待たない出力</h3>
@@ -121,13 +121,31 @@
         <ul class="keys"><li><code>Machine</code></li><li><code>MachineHandle</code></li><li><code>ResetStatistics</code></li></ul>
         <p class="fref">S-L3、D-8・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
+      <article class="feat">
+        <h3>VM の状態と一時停止</h3>
+        <p>VM を一時停止し、再開する。状態ごとに許す操作を決め、許さない操作はエラーにする。異常で止まった VM は、設定した時間だけ残せる。ライブラリの機能で、コマンドからは使えない。</p>
+        <ul class="keys"><li><code>VmState</code></li><li><code>MachineHandle::pause</code></li><li><code>failure_timeout</code></li></ul>
+        <p class="fref">S-L5、D-5、D-9・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>装置用のスレッドの制限<span class="badge">一部</span></h3>
+        <p>装置、ディスクの I/O、NIC のオフロードのスレッドが使えるシステムコールを、seccomp で制限する。許可していない呼び出しをすると、プロセスが終わる。</p>
+        <p class="rest">残り：vCPU、制御スレッドなどの制限と、プロセス全体の隔離。</p>
+        <p class="fref">D-35・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>JSON の読み書き<span class="badge">一部</span></h3>
+        <p>大きさ、深さ、要素の数の上限を確かめながら読む。知らない項目を見逃さない。</p>
+        <p class="rest">残り：JSON を使う管理 API のソケット。まだどこからも使っていない。</p>
+        <p class="fref">VMM のソケットの設計 2.2・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
     </div>
   </section>
 
   <section class="c-vcpu" id="vcpu" data-area="vcpu">
     <div class="area-head">
       <h2 data-area-name><small data-feat-count></small></h2>
-      <p>ゲストの命令の実行と、vCPU の停止、再開、状態の取得。</p>
+      <p>ゲストの命令の実行と、vCPU の停止、再開、状態の取得と復元。</p>
     </div>
     <div class="feat-grid">
       <article class="feat">
@@ -156,16 +174,15 @@
       </article>
       <article class="feat">
         <h3>CPUID と CPU の構成</h3>
-        <p>KVM が対応する CPUID から値を作り、パッケージ、コア、スレッドの構成と APIC ID を設定する。<code>tivisor run</code> では、1 パッケージに、vCPU と同じ数のコアを置く。</p>
-        <ul class="keys"><li><code>Topology</code></li></ul>
-        <p class="fref">S-V1、S-I6・<a data-day="2026-12-24">2026-12-24</a></p>
+        <p>状態を保存できると確かめた機能だけをゲストに見せる。隠した機能は <code>tivisor check</code> で分かる。パッケージ、コア、スレッドの構成と APIC ID も設定する。</p>
+        <ul class="keys"><li><code>Topology</code></li><li><code>HiddenFeatures</code></li></ul>
+        <p class="fref">S-V1、S-I6・<a data-day="2026-12-25">2026-12-25</a></p>
       </article>
-      <article class="feat partial">
-        <h3>vCPU の状態の取得と設定<span class="badge">一部</span></h3>
-        <p>止まっている vCPU から、レジスター、XSAVE、イベント、MP_STATE を読む。まだ実行していない vCPU にだけ設定できる。</p>
-        <p class="rest">残り：MSR、LAPIC、入れ子の仮想化の状態。VM の保存と復元はまだできない。</p>
-        <ul class="keys"><li><code>Vcpu::state</code></li><li><code>VcpuState</code></li><li><code>NewVcpu</code></li></ul>
-        <p class="fref">S-L1、S-L2、D-6・<a data-day="2026-12-24">2026-12-24</a></p>
+      <article class="feat">
+        <h3>vCPU の状態の取得と復元</h3>
+        <p>止まっている vCPU から、レジスター、XSAVE、イベント、MSR、LAPIC を読む。復元は段階ごとの型で順序を守り、設定した後に読み直して確かめる。使うコマンドはまだない。</p>
+        <ul class="keys"><li><code>Vcpu::state_since</code></li><li><code>PreparedVcpus</code></li><li><code>RestoredVcpus</code></li></ul>
+        <p class="fref">S-L1、S-L2、D-6・<a data-day="2026-12-25">2026-12-25</a></p>
       </article>
     </div>
   </section>
@@ -173,7 +190,7 @@
   <section class="c-io" id="io" data-area="io">
     <div class="area-head">
       <h2 data-area-name><small data-feat-count></small></h2>
-      <p>装置をつなぐ仕組みと、シリアル。</p>
+      <p>装置をつなぐ仕組み、全装置の停止、シリアル。</p>
     </div>
     <div class="feat-grid">
       <article class="feat">
@@ -196,16 +213,22 @@
       </article>
       <article class="feat">
         <h3>管理側へのイベント</h3>
-        <p>VM の開始、リセット、見えない BAR、終わらない I/O、装置の故障、2 MiB ページの不足を、呼び出し側の関数に知らせる。繰り返し起こせるものは、間隔を空ける。</p>
+        <p>VM の開始、停止、リセット、見えない BAR、終わらない I/O、装置とディスクの故障、2 MiB ページの不足などを、呼び出し側の関数に知らせる。繰り返し起こせるものは、間隔を空ける。</p>
         <ul class="keys"><li><code>Event</code></li></ul>
         <p class="fref">D-9、D-37・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
       <article class="feat partial">
         <h3>シリアル（COM1）<span class="badge">一部</span></h3>
-        <p>16550A の送信に対応する。送信が終わると割り込みで知らせる。</p>
+        <p>16550A の送信に対応する。状態の取得と設定もできる。送信が終わると割り込みで知らせる。</p>
         <p class="rest">残り：受信。ゲストへの入力はまだできない。</p>
         <ul class="keys"><li><code>Serial</code></li></ul>
         <p class="fref">S-I1・<a data-day="2026-12-24">2026-12-24</a></p>
+      </article>
+      <article class="feat">
+        <h3>全装置の停止と再開</h3>
+        <p>VM の全装置で I/O が終わるのを待ち、RAM への書き込みと割り込みを止める。期限を過ぎたら、終わらない装置を示して全装置を再開する。</p>
+        <ul class="keys"><li><code>Devices::stop</code></li><li><code>StoppedDevices</code></li></ul>
+        <p class="fref">S-Q9、D-37・<a data-day="2026-12-25">2026-12-25</a></p>
       </article>
     </div>
   </section>
@@ -213,7 +236,7 @@
   <section class="c-irq" id="irq" data-area="irq">
     <div class="area-head">
       <h2 data-area-name><small data-feat-count></small></h2>
-      <p>割り込みの配送と、ACPI による電源と時計の操作。</p>
+      <p>割り込みの配送、ACPI による電源の操作、時計。</p>
     </div>
     <div class="feat-grid">
       <article class="feat">
@@ -235,7 +258,7 @@
       </article>
       <article class="feat">
         <h3>電源の操作</h3>
-        <p>電源ボタンを割り込みでゲストに伝える。ゲストは VM の電源を切れる。電源ボタンは <code>tivisor run</code> からは押せない。</p>
+        <p>電源ボタンを割り込みでゲストに伝える。ゲストは VM の電源を切れる。<code>tivisor run</code> は、シグナルを受けたときに電源ボタンを押す。</p>
         <ul class="keys"><li><code>PowerManagement</code></li><li><code>press_power_button</code></li></ul>
         <p class="fref">S-A2、S-A4、D-17・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
@@ -252,13 +275,32 @@
         <p class="rest">残り：最上位ビットの変化による割り込み。</p>
         <p class="fref">S-A2、S-T6・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
+      <article class="feat">
+        <h3>時計の取得と設定</h3>
+        <p>kvmclock、vCPU ごとの TSC、PM timer を同じ時点の値として取り出し、別の VM に設定する。全 vCPU が共通の時計を使えなければ知らせる。</p>
+        <ul class="keys"><li><code>Vm::clocks</code></li><li><code>ClockState</code></li><li><code>VmBuilder::set_tsc_khz</code></li></ul>
+        <p class="fref">S-T1、S-T2、S-L1・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
+      <article class="feat">
+        <h3>IOAPIC の状態の移動</h3>
+        <p>IOAPIC の状態を取り出し、別の VM に設定する。ゲストが処理を終えた割り込みの通知が届いていなければ、LAPIC と照合して直す。</p>
+        <ul class="keys"><li><code>StoppedInterrupts</code></li><li><code>IoapicState</code></li></ul>
+        <p class="fref">S-L1、S-L2・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>VM Generation ID<span class="badge">一部</span></h3>
+        <p>VM を複製したか、以前の状態に戻したことを、ACPI の汎用イベントでゲストに知らせる。</p>
+        <p class="rest">残り：<code>Machine</code> と <code>tivisor run</code> への組み込み。</p>
+        <ul class="keys"><li><code>GenerationId</code></li><li><code>LinuxBoot::generation_id</code></li></ul>
+        <p class="fref">S-A7、S-L6・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
     </div>
   </section>
 
   <section class="c-pci" id="pci" data-area="pci">
     <div class="area-head">
       <h2 data-area-name><small data-feat-count></small></h2>
-      <p>PCI Express の構成と、virtio の装置。</p>
+      <p>PCI Express の構成と、virtio の共通部分。</p>
     </div>
     <div class="feat-grid">
       <article class="feat partial">
@@ -298,6 +340,35 @@
         <ul class="keys"><li><code>VirtioPci::rng</code></li></ul>
         <p class="fref">S-W5・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
+      <article class="feat partial">
+        <h3>PCI と virtio の状態の移動<span class="badge">一部</span></h3>
+        <p>設定空間、BAR の配置、MSI-X、キューの位置を取り出し、検査して別の VM に設定する。復元した装置は、明示的に再開するまで動かない。</p>
+        <p class="rest">残り：NIC の状態。全体をつないで VM を保存する処理。</p>
+        <ul class="keys"><li><code>PciState</code></li><li><code>RestoredPci</code></li><li><code>RestoredDevices</code></li></ul>
+        <p class="fref">S-E6、S-Q9・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
+    </div>
+  </section>
+
+  <section class="c-disk" id="disk" data-area="disk">
+    <div class="area-head">
+      <h2 data-area-name><small data-feat-count></small></h2>
+      <p>virtio のディスクとネットワーク。</p>
+    </div>
+    <div class="feat-grid">
+      <article class="feat">
+        <h3>virtio-blk</h3>
+        <p>raw のイメージかブロックデバイスをゲストのディスクにする。読み書き、FLUSH、DISCARD、WRITE_ZEROES に対応し、常に <code>O_DIRECT</code> を使う。一度 FLUSH に失敗したディスクは、以後も成功を返さない。</p>
+        <ul class="keys"><li><code>--disk</code></li><li><code>--read-only-disk</code></li><li><code>Disk</code></li></ul>
+        <p class="fref">S-J3〜S-J6、D-36・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>virtio-net<span class="badge">一部</span></h3>
+        <p>既存の tap をゲストの NIC にする。大きなフレームの分割とチェックサムのオフロードに対応する。送信元の偽装は止めない。</p>
+        <p class="rest">残り：NIC の状態の保存、複数キュー、帯域の制限。</p>
+        <ul class="keys"><li><code>--nic</code></li><li><code>Nic</code></li></ul>
+        <p class="fref">S-N3〜S-N5、D-39・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
     </div>
   </section>
 
@@ -321,7 +392,7 @@
       </article>
       <article class="feat">
         <h3>2 MiB ページ</h3>
-        <p>使うときに割り当てる方法と、全部を先に割り当てる方法から選ぶ。2 MiB ページにならなくても起動は続け、不足か、確認できないかを分けて警告する。</p>
+        <p>使うときに割り当てる方法と、全部を先に割り当てる方法から選ぶ。2 MiB ページにならなくても起動は続け、不足か、確認できないかを分けて警告する。先に割り当てる方法では、空きメモリが足りないか、調べられなければ、確保せずにエラーで終わる。</p>
         <ul class="keys"><li><code>--memory-allocation</code></li><li><code>RamAllocation</code></li><li><code>RamStatus</code></li></ul>
         <p class="fref">S-M3、D-11・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
@@ -334,8 +405,37 @@
     </div>
   </section>
 
+  <section class="c-save" id="save" data-area="save">
+    <div class="area-head">
+      <h2 data-area-name><small data-feat-count></small></h2>
+      <p>止めた VM の保存データと、同じ VM の二重の起動を防ぐ記録。</p>
+    </div>
+    <div class="feat-grid">
+      <article class="feat partial">
+        <h3>状態のファイル<span class="badge">一部</span></h3>
+        <p>版、長さ、検査値を持つ自作のバイナリ形式。信頼できない入力として、確保の前に長さと件数を検査する。</p>
+        <p class="rest">残り：vCPU、時計、割り込み、装置の区切り。いま入るのは VM の構成だけ。</p>
+        <ul class="keys"><li><code>SavedState</code></li><li><code>Configuration</code></li></ul>
+        <p class="fref">保存データの形式 2 章、3 章・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>RAM のファイル<span class="badge">一部</span></h3>
+        <p>使われているページだけを書き出し、使っていない RAM を確保せずに読み込む。途中で失敗したファイルは、復元で拒否される。</p>
+        <p class="rest">残り：VM の保存と復元の処理への組み込み。</p>
+        <p class="fref">保存データの形式 4 章・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
+      <article class="feat partial">
+        <h3>実行権と世代の記録<span class="badge">一部</span></h3>
+        <p>VM を動かしてよいホストと、使用中か停止かを記録する。ホスト 1 台用の実装では、動作中の VM と異常終了の跡を区別する。</p>
+        <p class="rest">残り：<code>tivisor</code> コマンドへの組み込みと、複数のホスト用の実装。</p>
+        <ul class="keys"><li><code>RecordStore</code></li><li><code>FileStore</code></li><li><code>Started</code></li></ul>
+        <p class="fref">S-R4、D-20・<a data-day="2026-12-25">2026-12-25</a></p>
+      </article>
+    </div>
+  </section>
+
   <h2 id="todo">これから</h2>
-  <p class="prose">ディスク、ネットワーク、UEFI、VM の保存と復元、管理 API は未実装である。この先の順序と完了条件は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
+  <p class="prose">UEFI、Secure Boot、TPM、VM を保存して復元するコマンド、管理 API のソケット、プロセス全体の隔離は未実装である。この先の順序と完了条件は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
 </main>
 <script src="../assets/config.js"></script>
 <script src="../assets/page.js"></script>
