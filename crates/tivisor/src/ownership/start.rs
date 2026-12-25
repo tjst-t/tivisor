@@ -563,7 +563,8 @@ pub fn begin(
 /// after such a refusal.
 ///
 /// If the record could not be written, or if that is not known, the caller gets the VM back in
-/// [`FinishError::started`] and can call this again.
+/// [`FinishError::started`] and can call this again. After [`StoreError::Record`], that does not
+/// help with the same arguments, because the contents are wrong.
 ///
 /// After an error, the record usually still says that the VM is in use, and the next start reports
 /// that.
@@ -624,7 +625,8 @@ pub struct FinishError {
     /// What went wrong.
     pub error: OwnershipError,
     /// The VM with its lock, if the record could not be written or if that is not known. Whoever
-    /// does not want to call [`finish`] again drops it.
+    /// does not want to call [`finish`] again drops it. After [`StoreError::Record`], another call
+    /// with the same arguments fails too.
     ///
     /// `None` after [`OwnershipError::Refused`] and [`OwnershipError::WrongLock`].
     pub started: Option<Box<Started>>,

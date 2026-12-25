@@ -865,12 +865,16 @@ fn devices_need_the_control_thread_of_their_own_vm() {
     let (_, (_handle, other, _)) = restore();
     let (_handle, without_devices) = Control::new(DeviceBus::new(map()).1);
     for control in [&other, &without_devices] {
-        let (functions, (handle, own, devices)) = restore();
-        drop((handle, own));
-        assert_eq!(devices.resume(control), Err(OtherControl));
-        for function in functions {
-            let calls = function.calls.lock().unwrap();
-            assert!(!calls.contains(&Call::Other("resume")), "{calls:?}");
+        for own_exists in [true, false] {
+            let (functions, (handle, own, devices)) = restore();
+            // Only while these exist can the devices work at all.
+            let own = own_exists.then_some((handle, own));
+            assert_eq!(devices.resume(control), Err(OtherControl));
+            for function in functions {
+                let calls = function.calls.lock().unwrap();
+                assert!(!calls.contains(&Call::Other("resume")), "{calls:?}");
+            }
+            drop(own);
         }
     }
 }

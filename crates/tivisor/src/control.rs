@@ -304,8 +304,9 @@ pub enum Event {
     /// guest until [`Disk::retry`](crate::virtio::Disk::retry) is called, and takes no others
     /// (S-J5). The same limit applies, unless the disk still waits after that time.
     ///
-    /// If the VM of these requests has ended, they are gone. The disk then waits for nothing, and
-    /// a retry does nothing.
+    /// If the VM of these requests has ended, they are gone, and there is nothing to try again.
+    /// Until its last I/O is finished, [`Disk::is_waiting`](crate::virtio::Disk::is_waiting) and
+    /// [`Disk::retry`](crate::virtio::Disk::retry) can still return true.
     DiskWaits {
         /// The slot.
         slot: u8,
