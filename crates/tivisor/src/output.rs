@@ -611,6 +611,31 @@ mod tests {
         assert_eq!(text.matches("warning:").count(), 1, "{text}");
     }
 
+    /// The guest writes single bytes, and each write that waits makes it slower. So many are
+    /// written that even 0.2 milliseconds for each exceed the timeout.
+    #[test]
+    fn a_write_does_not_wait_for_the_receiver() {
+        const WRITES: usize = 1_000_000;
+        // Nobody reads the warnings either.
+        let (_messages_reader, messages) = crate::test_process::full_pipe();
+        let messages = Output::new(messages, Format::Raw, Line::default(), None).unwrap();
+        let (_reader, receiver) = crate::test_process::full_pipe();
+        let line = Line::default();
+        let mut output = Output::new(receiver, Format::Raw, line, Some(messages)).unwrap();
+        let (sender, finished) = std::sync::mpsc::channel();
+        let guest = output.clone();
+        thread::spawn(move || {
+            for _ in 0..WRITES {
+                output.write_all(b"x").unwrap();
+            }
+            sender.send(())
+        });
+        assert_eq!(finished.recv_timeout(TIMEOUT), Ok(()), "a write waits");
+        // The receiver has taken nothing, so this was also about a full output.
+        assert_eq!(guest.finish(Duration::ZERO), WRITES as u64);
+        assert_eq!(guest.0.lock().lost, (WRITES - LIMIT) as u64);
+    }
+
     #[test]
     fn a_receiver_that_is_gone_costs_only_output() {
         let (reader, receiver) = io::pipe().unwrap();

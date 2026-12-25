@@ -20,6 +20,8 @@ mod common;
 mod long_request;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/stuck.rs"]
+mod stuck;
 #[path = "common/wait.rs"]
 mod wait;
 use boot::{bzimage, cpio, elf, kernel, program_output, restart_on_button};
@@ -424,8 +426,8 @@ machine_code!(
     "6: .ascii \"pressed\\n\"",
 );
 
-// As `react`, but prints `PRINTED` bytes before the power off: less than TiVisor keeps, and more
-// than a small pipe holds.
+// As `react`, but prints when the button is pressed, and then `PRINTED` bytes before the power off:
+// less than TiVisor keeps, and more than a small pipe holds.
 machine_code!(
     react_and_print,
     "mov edx, 0x602",
@@ -440,7 +442,10 @@ machine_code!(
     "in ax, dx",
     "test ax, 0x100",
     "jz 3b",
+    "lea rsi, [rip + 6f]",
+    "mov ecx, 8",
     "mov edx, 0x3f8",
+    "rep outsb",
     "mov esi, 0x200000",
     "mov ecx, 0x6000",
     "rep outsb",
@@ -450,6 +455,7 @@ machine_code!(
     "4: hlt",
     "jmp 4b",
     "5: .ascii \"ready\\n\"",
+    "6: .ascii \"pressed\\n\"",
 );
 
 // Enables the power button, prints, and prints again whenever the button is pressed.
@@ -1757,13 +1763,14 @@ fn a_repeated_signal_is_not_a_second_one() {
     assert!(one_of(143, Duration::from_secs(1), false));
 }
 
-/// The length of the output of `react_and_print` after the first line.
+/// The length of the output of `react_and_print` after the first two lines.
 const PRINTED: usize = 0x6000;
 
 /// Sends a signal to a guest with a disk, which then prints and turns its power off, and waits
-/// for that. On a busy host, the guest can need more time than it gets. Then it starts again.
+/// for that. On a busy host, the guest can need more time than it gets to print. Then another one
+/// starts. But each has to see the button, for which it only needs to run for a moment.
 fn power_off_after_printing(files: &Directory) -> (Process, ChildStdout) {
-    for _ in 0..20 {
+    for attempt in 1..=20 {
         let mut process = run_with_disk(files, react_and_print());
         let mut output = process.0.stdout.take().unwrap();
         // SAFETY: the call has no memory operand.
@@ -1773,10 +1780,26 @@ fn power_off_after_printing(files: &Directory) -> (Process, ChildStdout) {
         output.read_exact(&mut ready).unwrap();
         let start = Instant::now();
         process.signal(libc::SIGTERM);
+        // If the button is not pressed, the process ends this after its timeout.
+        let mut pressed = String::new();
+        output
+            .by_ref()
+            .take(8)
+            .read_to_string(&mut pressed)
+            .unwrap();
+        assert_eq!(
+            pressed, "pressed\n",
+            "attempt {attempt}: the guest saw no button"
+        );
         wait_for_vcpus(&process, 0);
-        if start.elapsed() < POWER_OFF_TIMEOUT {
+        let took = start.elapsed();
+        if took < POWER_OFF_TIMEOUT {
             return (process, output);
         }
+        stuck::print_always(&format!(
+            "attempt {attempt}: the guest saw the button, but the VM ended only after {took:?}; \
+             trying again"
+        ));
     }
     panic!("the guest never turns its power off in time");
 }

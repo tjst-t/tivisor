@@ -226,4 +226,19 @@ mod tests {
             assert_eq!(allowed().permits(libc::SYS_read, [7, 0, len]), expected);
         }
     }
+
+    /// With the same descriptor, the other operations of a VM would be possible.
+    #[test]
+    fn the_only_operation_of_the_vm_is_a_message() {
+        for (operation, expected) in [
+            (0x4020_aea5, true),  // KVM_SIGNAL_MSI
+            (0x4020_aea4, false), // the next lower number
+            (0x4020_ae46, false), // KVM_SET_USER_MEMORY_REGION
+            (0xae41, false),      // KVM_CREATE_VCPU
+            (0, false),
+        ] {
+            let is_allowed = allowed().permits(libc::SYS_ioctl, [7, operation, 0]);
+            assert_eq!(is_allowed, expected, "{operation:#x}");
+        }
+    }
 }
