@@ -2,10 +2,10 @@
 
 use std::sync::mpsc::Receiver;
 
-use super::disk::{DIRECT, FakeHost, options};
+use super::disk::{Call, DIRECT, FakeHost, options, unblock_at_the_end};
 use super::requests::LoneDisk;
 use super::*;
-use crate::control::ResetReason;
+use crate::control::{ResetReason, WaitCause};
 use crate::linux;
 use crate::machine::{AddDevices, Config, End, Machine, MachineError, MachineHandle};
 use crate::topology::Topology;
@@ -162,6 +162,83 @@ fn a_reset_waits_for_io_and_can_be_ended() {
     assert_no_wait(ended.unwrap());
     assert_eq!(result.unwrap(), End::Requested);
     assert_eq!(guest.handle.reset_statistics().count, 1);
+}
+
+/// The host has no space for a write whose VM has ended. The event comes before that of the reset,
+/// but the request is gone, so there is nothing to try again.
+#[test]
+fn a_disk_does_not_wait_for_a_write_of_an_ended_vm() {
+    // The header with the address, the length, the flags and the next descriptor, the data, and
+    // the status.
+    const PARTS: [(u64, u32, u16, u16); 3] = [
+        (0x10_8000, 16, 1, 1),
+        (0x10_9000, 512, 1, 2),
+        (0x10_a000, 1, 2, 0),
+    ];
+    const WRITE: u8 = 1;
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    host.block();
+    host.lock().full = true;
+    let disk = host.disk(DiskOptions::default());
+    let for_devices = disk.clone();
+    let mut is_first = true;
+    let (sender, trackers) = mpsc::channel();
+    let (events, mut machine) = machine(Box::new(move |vm, root, _| {
+        let thread = DeviceThread::new()?;
+        let device = for_devices.connect(|description, create| {
+            VirtioPci::new(pci::Host::of(vm), &thread, description, create)
+        })?;
+        if is_first {
+            is_first = false;
+            sender.send(device.io_for_test().clone())?;
+            let driver = LoneDisk::from((Arc::clone(&device), Arc::default()));
+            let memory = device.memory_for_test();
+            memory.guest_write(PARTS[0].0, &[WRITE]);
+            for (place, (address, len, flags, next)) in (0x10_0000..).step_by(16).zip(PARTS) {
+                memory.guest_write(place, &address.to_le_bytes());
+                memory.guest_write(place + 8, &len.to_le_bytes());
+                memory.guest_store_u16(place + 12, flags);
+                memory.guest_store_u16(place + 14, next);
+            }
+            memory.guest_store_u16(0x10_4002, 1);
+            driver.write(pci::NOTIFY, &[0, 0]);
+        }
+        root.add(SLOT, device)?;
+        Ok(())
+    }));
+    let handle = machine.handle();
+    let next = || events.recv_timeout(TIMEOUT).unwrap();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| machine.run());
+        let _end = OnDrop(|| {
+            handle.end();
+        });
+        wait_until("the write", || host.lock().blocked == 1);
+        while !matches!(next(), Event::Started { .. }) {}
+        // Until the VM runs, a reset has no effect.
+        wait_until("the VM runs", || handle.press_power_button().is_ok());
+        handle.reset().unwrap();
+        let tracker: IoTracker = trackers.recv_timeout(TIMEOUT).unwrap();
+        wait_until("the end of the VM", || tracker.keep_vm().is_none());
+        assert!(!disk.is_waiting());
+        host.unblock();
+        let event = next();
+        let cause = WaitCause::NoSpace;
+        assert!(
+            matches!(event, Event::DiskWaits { slot: SLOT, cause: c, .. } if c == cause),
+            "{event:?}"
+        );
+        assert_eq!(next(), Event::Reset(ResetReason::Operator));
+        assert!(!disk.is_waiting());
+        assert!(!disk.retry());
+        host.lock().full = false;
+        while !matches!(next(), Event::Started { .. }) {}
+        assert!(!disk.retry());
+        assert!(handle.end());
+        assert_eq!(running.join().unwrap().unwrap(), End::Requested);
+    });
+    assert_eq!(host.calls(), [Call::Write(0, 512)]);
 }
 
 /// The first attempt fails after 30 seconds. Nobody has waited for the I/O since.

@@ -925,14 +925,17 @@ impl MachineHandle {
     /// has turned its power off, [`Self::end`] was called, or [`Config::failure_timeout`] is
     /// over.
     ///
-    /// If the VM is being started and its guest has not executed anything yet, that start is
-    /// what was asked for. This then succeeds, but there is no [`Event::Reset`], and
-    /// [`ResetStatistics::count`] stays the same.
+    /// Until the start of a VM is complete, that start is what was asked for. This then
+    /// succeeds, but there is no [`Event::Reset`], and [`ResetStatistics::count`] stays the
+    /// same. The start is complete when the vCPUs run, or when the VM is ready but stays paused.
+    /// A reset of a paused VM is therefore a real one, also if its guest has not executed
+    /// anything yet.
     ///
-    /// In all other cases, there is a reset after a success, unless something that counts more happens before the
-    /// VM has ended: the guest turns its power off, somebody calls [`Self::end`], or a vCPU
-    /// fails and [`Config::failure_timeout`] is 0. A reset that begins but fails leads to
-    /// [`VmState::Failed`], or to the error of [`Machine::run`] without that time.
+    /// In all other cases, there is a reset after a success, unless something that counts more
+    /// happens before the VM has ended: the guest turns its power off, somebody calls
+    /// [`Self::end`], or a vCPU fails and [`Config::failure_timeout`] is 0. A reset that begins
+    /// but fails leads to [`VmState::Failed`], or to the error of [`Machine::run`] without that
+    /// time.
     pub fn reset(&self) -> Result<(), OperationError> {
         let mut state = self.0.lock();
         let now = state.vm_state();

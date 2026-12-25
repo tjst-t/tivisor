@@ -231,6 +231,12 @@ pub struct VcpuThread {
 }
 
 /// Something that the operator of the VM should know.
+///
+/// I/O of a VM that has ended can still fail. [`Self::DeviceFailed`], [`Self::DiskError`] and
+/// [`Self::DiskWaits`] then come before the [`Self::Started`] of the next VM: before
+/// [`Self::Reset`], while the VM waits after [`Self::Failed`], or when
+/// [`Machine::run`](crate::machine::Machine::run) is called again. So each of them that comes
+/// before a [`Self::Started`] is about the last VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
@@ -277,9 +283,6 @@ pub enum Event {
     /// device works again or another VM has started by then. It is sent earlier if no other VM
     /// follows the last one, and before [`Self::Failed`]. Both can be after [`Self::Reset`], if
     /// the next VM could not be created.
-    ///
-    /// I/O of a VM that has ended can still fail. This is then sent before [`Self::Reset`], or
-    /// while the VM waits after [`Self::Failed`].
     DeviceFailed {
         /// The slot.
         slot: u8,
@@ -300,6 +303,9 @@ pub enum Event {
     /// The host could not write to the disk in this slot. The disk keeps the requests of the
     /// guest until [`Disk::retry`](crate::virtio::Disk::retry) is called, and takes no others
     /// (S-J5). The same limit applies, unless the disk still waits after that time.
+    ///
+    /// If the VM of these requests has ended, they are gone. The disk then waits for nothing, and
+    /// a retry does nothing.
     DiskWaits {
         /// The slot.
         slot: u8,
