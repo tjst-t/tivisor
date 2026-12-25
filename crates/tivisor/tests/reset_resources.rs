@@ -2,7 +2,9 @@
 //!
 //! These tests look at the whole process, so each of them begins with [`alone`].
 
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -31,12 +33,51 @@ mod wait;
 use boot::{kernel, reboot_initramfs};
 use remote::{Output, Remote, TIMEOUT};
 
+/// Counts how much is allocated. The memory of the process shows only whole pages, and whether
+/// the allocator gives them back depends on where the allocations are.
+struct Counter;
+
+#[global_allocator]
+static COUNTER: Counter = Counter;
+static ALLOCATED: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: this passes everything on to the allocator of the system.
+unsafe impl GlobalAlloc for Counter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+        // SAFETY: the caller guarantees the same.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCATED.fetch_add(layout.size(), Ordering::Relaxed);
+        // SAFETY: the caller guarantees the same.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, old: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        ALLOCATED.fetch_add(size, Ordering::Relaxed);
+        ALLOCATED.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: the caller guarantees the same.
+        unsafe { System.realloc(old, layout, size) }
+    }
+    unsafe fn dealloc(&self, old: *mut u8, layout: Layout) {
+        ALLOCATED.fetch_sub(layout.size(), Ordering::Relaxed);
+        // SAFETY: the caller guarantees the same.
+        unsafe { System.dealloc(old, layout) }
+    }
+}
+
+/// How many more bytes may be allocated after all resets of a test. An event on its way to the
+/// test needs a few KiB. A leak of 1 KiB in each reset is much more.
+const MORE_ALLOCATED: usize = 8 << 10;
+
 /// What the process uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Usage {
     descriptors: usize,
     threads: usize,
     mappings: usize,
+    /// Bytes that Rust code has allocated.
+    allocated: usize,
     /// Private memory in KiB.
     private: usize,
     /// Shared memory in KiB, which is the RAM of guests.
@@ -58,6 +99,7 @@ impl Usage {
                 .unwrap()
                 .lines()
                 .count(),
+            allocated: ALLOCATED.load(Ordering::Relaxed),
             private: kib("RssAnon:"),
             shared: kib("RssShmem:"),
         }
@@ -70,6 +112,7 @@ impl Usage {
         let least = measured.reduce(|a, b| Self {
             descriptors: a.descriptors.min(b.descriptors),
             threads: a.threads.min(b.threads),
+            allocated: a.allocated.min(b.allocated),
             // These have no fixed value.
             ..b
         });
@@ -81,7 +124,8 @@ impl Usage {
         let start = Instant::now();
         loop {
             let now = Self::now();
-            let settled = (now.descriptors, now.threads) == (before.descriptors, before.threads);
+            let settled = (now.descriptors, now.threads) == (before.descriptors, before.threads)
+                && now.allocated <= before.allocated + MORE_ALLOCATED;
             if settled || start.elapsed() > TIMEOUT {
                 return now;
             }
@@ -89,13 +133,15 @@ impl Usage {
         }
     }
 
-    /// Fails if there is more than before. `memory` is how much may be added, in KiB.
+    /// Fails if there is more than before. `memory` is how much may be added, in KiB, to what
+    /// the process has of the host.
     fn check(self, before: Self, memory: usize) {
         println!("before: {before}\nafter:  {self}");
         assert_eq!(self.descriptors, before.descriptors);
         assert_eq!(self.threads, before.threads);
         // The allocator can add a few, one for each arena.
         assert!(self.mappings <= before.mappings + 20);
+        assert!(self.allocated <= before.allocated + MORE_ALLOCATED);
         assert!(self.private <= before.private + memory);
         assert!(self.shared <= before.shared + memory);
     }
@@ -105,8 +151,14 @@ impl fmt::Display for Usage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} descriptors, {} threads, {} mappings, {} KiB private, {} KiB shared",
-            self.descriptors, self.threads, self.mappings, self.private, self.shared
+            "{} descriptors, {} threads, {} mappings, {} bytes allocated, \
+             {} KiB private, {} KiB shared",
+            self.descriptors,
+            self.threads,
+            self.mappings,
+            self.allocated,
+            self.private,
+            self.shared
         )
     }
 }
@@ -143,6 +195,8 @@ fn resets_do_not_use_more_and_more_resources() {
             _ => guest.handle.reset().unwrap(),
         }
         guest.wait_for_start();
+        // Otherwise, the events that nobody has read would count.
+        while guest.events.try_recv().is_ok() {}
     };
     // The allocator and the stacks need some time to reach their size.
     (1..10).for_each(&mut reset);
@@ -162,6 +216,9 @@ fn resets_do_not_use_more_and_more_resources() {
 fn linux_restarts_for_a_long_time() {
     let _alone = alone();
     let resets = std::env::var("TIVISOR_RESETS").map_or(300, |n| n.parse().unwrap());
+    // Until then, the allocator reaches its size.
+    const FIRST: usize = 50;
+    assert!(resets >= 2 * FIRST, "too few to see whether it grows");
     let (sender, events) = mpsc::channel();
     let output = Output::default();
     let mut config = Config::new(
@@ -186,8 +243,7 @@ fn linux_restarts_for_a_long_time() {
     let mut before = None;
     for n in 1..=resets {
         let event = linux_events::next(&events, &output);
-        let mut text = output.0.lock().unwrap();
-        let last = String::from_utf8_lossy(&text).into_owned();
+        let last = String::from_utf8_lossy(&output.0.lock().unwrap()).into_owned();
         assert!(
             matches!(event, Ok(Event::Reset(_))),
             "{n}: {event:?}\n{last}"
@@ -197,10 +253,9 @@ fn linux_restarts_for_a_long_time() {
             "{n}:\n{last}"
         );
         // Only so that the output does not count as memory.
-        text.clear();
-        drop(text);
+        output.clear();
         // At this moment there is no VM, or the next one is being built.
-        if n % 50 == 10 || n == resets {
+        if n == 10 || n % FIRST == 0 || n == resets {
             // Wait for the same state each time: the kernel has begun to print.
             let wait = Instant::now();
             while output.0.lock().unwrap().is_empty() {
@@ -209,12 +264,18 @@ fn linux_restarts_for_a_long_time() {
             }
             let usage = Usage::now();
             println!("{n} resets in {:?}: {usage}", start.elapsed());
-            before.get_or_insert(usage);
+            if n >= FIRST {
+                before.get_or_insert(usage);
+            }
         }
     }
-    let after = Usage::now();
+    let before = before.unwrap();
+    let after = Usage::when_settled(before);
     // How much of its RAM the guest has used depends on the moment.
-    after.check(before.unwrap(), 256 << 10);
+    after.check(before, 256 << 10);
+    // Also finds what was not allocated by Rust code. Less than 1 KiB for each reset.
+    let growth = after.private.saturating_sub(before.private);
+    assert!(growth <= (resets - FIRST) / 2, "{growth} KiB");
     println!("load: {}", load());
     handle.end();
     assert_eq!(wait::join(thread, TIMEOUT).unwrap(), End::Requested);

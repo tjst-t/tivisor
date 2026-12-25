@@ -188,6 +188,13 @@ impl Output {
     pub fn writers(&self) -> BTreeSet<libc::pid_t> {
         self.1.lock().unwrap().clone()
     }
+
+    /// Forgets the text and the writers. Otherwise, a test with many resets would use more and
+    /// more memory, because each VM has new threads.
+    pub fn clear(&self) {
+        self.0.lock().unwrap().clear();
+        self.1.lock().unwrap().clear();
+    }
 }
 
 impl Write for Output {
