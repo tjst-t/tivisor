@@ -15,8 +15,8 @@
 //! ```
 //!
 //! They cannot check everything that the trait demands: that a record survives a loss of power,
-//! that all hosts see the same record, and that [`ReplaceError::Unknown`] is returned whenever a
-//! change could still happen. Whoever implements a store has to test these separately.
+//! that all hosts see the same record, that [`ReplaceError::Unknown`] is returned whenever a
+//! change could still happen, and that `accepts_lock` refuses the lock of another VM. Whoever implements a store has to test these separately.
 
 use std::sync::Barrier;
 use std::thread;

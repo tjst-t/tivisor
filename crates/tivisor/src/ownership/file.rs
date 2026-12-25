@@ -21,7 +21,7 @@ const NEW_RECORD: &CStr = c"record.new";
 const LOCK: &CStr = c"lock";
 
 /// How long a change waits for other changes. Each of them only takes as long as the disk needs.
-pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(10);
 /// How often it looks whether they are done.
 const INTERVAL: Duration = Duration::from_millis(1);
 
@@ -82,6 +82,10 @@ impl RecordStore for FileStore {
 ///
 /// What is locked is the directory itself. If the path leads to another directory later, that one
 /// has no record of this VM.
+///
+/// Take it in the process that runs the VM, after its last `fork`. A child has the same lock and
+/// not one of its own, so if the VM ran in the child, the parent would free the lock by dropping
+/// its copy.
 #[derive(Debug)]
 pub struct RunLock(pub(super) Lock);
 

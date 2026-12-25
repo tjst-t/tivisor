@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::super::file::{Directory, Files, Lock, TIMEOUT, read, replace};
+use super::super::file::{Directory, Files, Lock, read, replace};
 use super::*;
 
 /// Is removed with everything in it.
@@ -489,7 +489,8 @@ fn replaced_files_do_not_let_a_vm_start_twice() {
 fn a_change_does_not_wait_forever() {
     let test = TestDirectory::new();
     let directory = Directory::open(&test.0).unwrap();
-    assert_eq!(directory.timeout, TIMEOUT);
+    // The document has this number.
+    assert_eq!(directory.timeout, Duration::from_secs(10));
     let timeout = Duration::from_millis(50);
     let store = test.store().with_timeout(timeout);
     let start = Instant::now();

@@ -106,6 +106,10 @@ impl RecordStore for MemoryStore {
         }
         Ok(())
     }
+
+    fn accepts_lock(&self, _: &RunLock) -> Result<bool, StoreError> {
+        Ok(true)
+    }
 }
 
 #[test]
@@ -222,6 +226,10 @@ impl RecordStore for Script {
             _ => Ok(()),
         }
     }
+
+    fn accepts_lock(&self, _: &RunLock) -> Result<bool, StoreError> {
+        Ok(true)
+    }
 }
 
 const DISK: Rollback = match Rollback::new(true, false, false) {
@@ -289,9 +297,9 @@ fn a_vm_only_starts_if_the_record_says_so() {
                 usage: Usage::InUse,
                 ..stopped()
             };
-            assert_eq!(started.record.contents(), &expected);
+            assert_eq!(started.record().contents(), &expected);
             assert_eq!(store.contents(), Some(expected));
-            assert!(!started.generation_id_changed);
+            assert!(!*started.generation_id_changed());
         }
     }
 
@@ -309,8 +317,8 @@ fn a_vm_only_starts_if_the_record_says_so() {
         ..start_request()
     };
     let started = begin(&store, lock(), &create).unwrap();
-    assert!(started.generation_id_changed);
-    assert_eq!(store.contents().as_ref(), Some(started.record.contents()));
+    assert!(*started.generation_id_changed());
+    assert_eq!(store.contents().as_ref(), Some(started.record().contents()));
 }
 
 #[test]
@@ -327,7 +335,13 @@ fn a_stopped_vm_is_recorded_unless_it_has_another_owner() {
         let started = begin(&store, lock, &start_request()).unwrap();
         assert_eq!(store.contents().as_ref(), Some(&in_use));
         *store.events.borrow_mut() = events.iter().rev().copied().collect();
-        let result = finish(&store, started, last);
+        let result = finish(&store, started, last).map_err(|e| {
+            // Only a refusal is final.
+            let is_refused = matches!(e.error, OwnershipError::Refused(_));
+            assert_eq!(e.started.is_none(), is_refused, "{e:?}");
+            e.error
+        });
+        assert!(directory.store().lock().is_ok());
         (result, store.contents())
     };
     let last = Generations {
@@ -379,6 +393,79 @@ fn a_stopped_vm_is_recorded_unless_it_has_another_owner() {
     // Somebody always wins.
     let (result, _) = run(&[Registers; 1000], &last);
     assert!(matches!(result, Err(OwnershipError::Conflict)));
+}
+
+#[test]
+fn a_stop_that_was_not_recorded_can_be_repeated() {
+    let directory = TestDirectory::new();
+    let lock = || directory.store().lock();
+    let last = Generations {
+        variables: Some(generation(0x0102, 9, b"x")),
+        tpm: None,
+    };
+    for (events, error, rollback) in [
+        (&[Fails][..], "store", None),
+        (&[UnknownBefore; 3], "unknown", None),
+        (&[UnknownAfter; 3], "unknown", None),
+        (&[UnknownAfter, Fails, Fails], "unknown", None),
+        // One for each attempt.
+        (&[Registers; 100], "conflict", Some(DISK)),
+    ] {
+        for is_repeated in [true, false] {
+            let store = Script::new(Some(stopped()), &[]);
+            let started = begin(&store, lock().unwrap(), &start_request()).unwrap();
+            *store.events.borrow_mut() = events.to_vec();
+            store.events.borrow_mut().reverse();
+            let failure = finish(&store, started, &last).unwrap_err();
+            let found = match failure.error {
+                OwnershipError::Store(_) => "store",
+                OwnershipError::Conflict => "conflict",
+                OwnershipError::Unknown(_) => "unknown",
+                _ => "refused",
+            };
+            assert_eq!(found, error, "{events:?}");
+            let started = failure.started.expect("the VM comes back");
+            assert!(matches!(lock(), Err(LockError::Running)), "{events:?}");
+            if is_repeated {
+                finish(&store, *started, &last).unwrap();
+                let expected = Contents {
+                    generations: last.clone(),
+                    rollback,
+                    ..stopped()
+                };
+                assert_eq!(store.contents(), Some(expected), "{events:?}");
+            } else {
+                drop(started);
+            }
+            assert!(lock().is_ok(), "{events:?}");
+        }
+    }
+}
+
+/// Another change can take longer than the time to wait.
+#[test]
+fn a_stop_can_be_repeated_after_waiting_too_long() {
+    let directory = TestDirectory::new();
+    let store = directory.store();
+    store
+        .replace(None, &Record::new(stopped()).unwrap())
+        .unwrap();
+    let started = begin(&store, store.lock().unwrap(), &start_request()).unwrap();
+    let other = std::fs::File::open(directory.0.join("lock")).unwrap();
+    other.try_lock().unwrap();
+    let impatient = directory.store().with_timeout(Duration::ZERO);
+    let failure = finish(&impatient, started, &Generations::default()).unwrap_err();
+    match &failure.error {
+        OwnershipError::Store(StoreError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
+        e => panic!("{e:?}"),
+    }
+    assert!(matches!(store.lock(), Err(LockError::Running)));
+    other.unlock().unwrap();
+    let started = failure.started.expect("the VM comes back");
+    finish(&store, *started, &Generations::default()).unwrap();
+    let record = store.read().unwrap().unwrap();
+    assert_eq!(record.contents(), &stopped());
+    assert!(store.lock().is_ok());
 }
 
 /// Otherwise the next start would find that everything is correct.
@@ -436,10 +523,16 @@ fn a_vm_with_older_generations_is_not_recorded_as_stopped() {
             let lock = directory.store().lock().unwrap();
             let started = begin(&store, lock, &request).unwrap();
             let last = generations(last.clone());
-            let found = match finish(&store, started, &last) {
+            let result = finish(&store, started, &last);
+            // The result still exists, but the VM does not.
+            assert!(directory.store().lock().is_ok());
+            let found = match result {
                 Ok(_) => None,
-                Err(OwnershipError::Refused(refusal)) => Some(refusal),
-                Err(e) => panic!("{e}"),
+                Err(FinishError {
+                    error: OwnershipError::Refused(refusal),
+                    started: None,
+                }) => Some(refusal),
+                Err(e) => panic!("{e:?}"),
             };
             assert_eq!(found, refusal, "{last:?}");
             let expected = match found {
@@ -472,6 +565,10 @@ impl RecordStore for Locked<'_> {
         is_locked();
         result
     }
+
+    fn accepts_lock(&self, lock: &RunLock) -> Result<bool, StoreError> {
+        self.0.accepts_lock(lock)
+    }
 }
 
 #[test]
@@ -498,7 +595,7 @@ fn a_vm_is_locked_from_the_first_to_the_last_change() {
     // Without `finish`, the record still says that the VM is in use.
     drop(begin(&store, lock().unwrap(), &start_request()).unwrap());
     let started = begin(&store, lock().unwrap(), &start_request()).unwrap();
-    assert!(started.problems.unverified);
+    assert!(started.problems().unverified);
 }
 
 #[test]
@@ -517,9 +614,16 @@ fn the_lock_of_another_vm_is_refused() {
     let lock = RunLock::take(&link).unwrap();
     let started = begin(&store, lock, &start_request()).unwrap();
     let other = other.store();
-    other.replace(None, &started.record).unwrap();
+    other.replace(None, started.record()).unwrap();
     let result = finish(&other, started, &Generations::default());
-    assert!(matches!(result, Err(OwnershipError::WrongLock)));
+    assert!(matches!(
+        result,
+        Err(FinishError {
+            error: OwnershipError::WrongLock,
+            started: None
+        })
+    ));
+    assert!(directory.store().lock().is_ok());
     let record = other.read().unwrap().unwrap();
     assert_eq!(record.contents().usage, Usage::InUse);
 }
@@ -540,7 +644,7 @@ fn rollbacks_are_registered_until_the_next_start() {
     let directory = TestDirectory::new();
     let lock = || directory.store().lock().unwrap();
     let started = begin(&store, lock(), &start_request()).unwrap();
-    assert!(started.generation_id_changed);
+    assert!(*started.generation_id_changed());
     drop(started);
     let expected = Contents {
         usage: Usage::InUse,
@@ -550,8 +654,8 @@ fn rollbacks_are_registered_until_the_next_start() {
     assert_eq!(store.contents(), Some(expected));
     // If the guest never saw the new ID, the next start still has it.
     let started = begin(&store, lock(), &start_request()).unwrap();
-    assert!(!started.generation_id_changed);
-    assert_eq!(started.record.contents().generation_id, [2; 16]);
+    assert!(!*started.generation_id_changed());
+    assert_eq!(started.record().contents().generation_id, [2; 16]);
 
     let result = register_rollback(&Script::new(None, &[]), tpm);
     assert!(matches!(

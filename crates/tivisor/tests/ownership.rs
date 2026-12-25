@@ -304,13 +304,13 @@ fn a_running_vm_is_not_a_killed_one() {
         ..Problems::default()
     };
     let started = start(&store);
-    assert_eq!(started.problems, unverified);
-    assert!(!started.generation_id_changed);
+    assert_eq!(*started.problems(), unverified);
+    assert!(!*started.generation_id_changed());
 
-    let generations = started.record.contents().generations.clone();
+    let generations = started.record().contents().generations.clone();
     finish(&store, started, &generations).unwrap();
     let started = start(&store);
-    assert_eq!(started.problems, Problems::default());
+    assert_eq!(*started.problems(), Problems::default());
     drop(started);
 
     let lock = store.lock().unwrap();
@@ -323,6 +323,6 @@ fn a_running_vm_is_not_a_killed_one() {
         ..request(unknown)
     };
     let started = begin(&store, lock, &other).unwrap();
-    assert!(started.generation_id_changed);
-    assert_eq!(started.record.contents().generation_id, [8; 16]);
+    assert!(*started.generation_id_changed());
+    assert_eq!(started.record().contents().generation_id, [8; 16]);
 }

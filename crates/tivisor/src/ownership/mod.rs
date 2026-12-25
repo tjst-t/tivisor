@@ -34,7 +34,7 @@ pub use start::{
     decide, register_rollback,
 };
 #[cfg(not(miri))]
-pub use start::{Started, begin, finish};
+pub use start::{FinishError, Started, begin, finish};
 
 /// Where the record of one VM is.
 ///
@@ -58,13 +58,41 @@ pub trait RecordStore {
     /// Whether the lock belongs to the VM of this record. [`begin`] and [`finish`] refuse another
     /// one.
     ///
-    /// Without an implementation, every lock is accepted. Whoever keeps records somewhere else
-    /// than on this host then has to make sure that a VM always uses the same directory for its
-    /// lock, and that no other VM does.
+    /// Whoever keeps records somewhere else than on this host has to make sure that a VM always
+    /// uses the same directory for its lock, and that no other VM does. There is no default,
+    /// because it could only accept every lock:
+    ///
+    /// ```compile_fail,E0046
+    /// # use tivisor::ownership::*;
+    /// # struct Remote;
+    /// impl RecordStore for Remote {
+    ///     fn read(&self) -> Result<Option<Record>, StoreError> {
+    ///         todo!()
+    ///     }
+    ///     fn replace(&self, _: Option<Revision>, _: &Record) -> Result<(), ReplaceError> {
+    ///         todo!()
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// # use tivisor::ownership::*;
+    /// # struct Remote;
+    /// impl RecordStore for Remote {
+    ///     // As above.
+    /// #   fn read(&self) -> Result<Option<Record>, StoreError> {
+    /// #       todo!()
+    /// #   }
+    /// #   fn replace(&self, _: Option<Revision>, _: &Record) -> Result<(), ReplaceError> {
+    /// #       todo!()
+    /// #   }
+    ///     fn accepts_lock(&self, lock: &RunLock) -> Result<bool, StoreError> {
+    ///         todo!()
+    ///     }
+    /// }
+    /// ```
     #[cfg(not(miri))]
-    fn accepts_lock(&self, _lock: &RunLock) -> Result<bool, StoreError> {
-        Ok(true)
-    }
+    fn accepts_lock(&self, lock: &RunLock) -> Result<bool, StoreError>;
 }
 
 /// Why the record could not be read.

@@ -451,17 +451,83 @@ pub fn register_rollback(
 /// It has the lock of the VM. **Keep it until all threads of the VM have ended**, those of the
 /// vCPUs and those of the devices, also if the VM ends with an error or a panic. If it is dropped
 /// earlier, the VM looks like one that ended without being stopped, and can start a second time.
+///
+/// Everything in it is only lent, so that nobody takes one part, and drops the lock with the rest:
+///
+/// ```
+/// # use tivisor::ownership::*;
+/// # fn f(store: &dyn RecordStore, lock: RunLock, request: &StartRequest) -> Result<(), OwnershipError> {
+/// let started = begin(store, lock, request)?;
+/// let record = started.record();
+/// let problems = started.problems();
+/// let changed = started.generation_id_changed();
+/// println!("{record:?} {problems} {changed}");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use tivisor::ownership::*;
+/// # fn f(store: &dyn RecordStore, lock: RunLock, request: &StartRequest) -> Result<(), OwnershipError> {
+/// let record = begin(store, lock, request)?.record;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// A copy of a part does not keep the lock either, and the compiler cannot find that mistake.
 #[cfg(not(miri))]
 #[must_use = "the VM can start a second time as soon as this is dropped"]
 #[derive(Debug)]
 pub struct Started {
-    /// What the record says now.
-    pub record: Record,
-    /// The VM Generation ID is new, so the guest has to be told.
-    pub generation_id_changed: bool,
-    /// What the user has to know.
-    pub problems: Problems,
+    record: Record,
+    generation_id_changed: bool,
+    problems: Problems,
     lock: RunLock,
+}
+
+#[cfg(not(miri))]
+impl Started {
+    /// What the record says now.
+    ///
+    /// ```compile_fail,E0716
+    /// # use tivisor::ownership::*;
+    /// # fn f(store: &dyn RecordStore, lock: RunLock, request: &StartRequest) -> Result<(), OwnershipError> {
+    /// let record = begin(store, lock, request)?.record();
+    /// println!("{record:?}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+
+    /// The VM Generation ID is new, so the guest has to be told.
+    ///
+    /// ```compile_fail,E0716
+    /// # use tivisor::ownership::*;
+    /// # fn f(store: &dyn RecordStore, lock: RunLock, request: &StartRequest) -> Result<(), OwnershipError> {
+    /// let changed = begin(store, lock, request)?.generation_id_changed();
+    /// println!("{changed}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn generation_id_changed(&self) -> &bool {
+        &self.generation_id_changed
+    }
+
+    /// What the user has to know.
+    ///
+    /// ```compile_fail,E0716
+    /// # use tivisor::ownership::*;
+    /// # fn f(store: &dyn RecordStore, lock: RunLock, request: &StartRequest) -> Result<(), OwnershipError> {
+    /// let problems = begin(store, lock, request)?.problems();
+    /// println!("{problems}");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn problems(&self) -> &Problems {
+        &self.problems
+    }
 }
 
 /// Decides whether the VM may start, and writes that it is in use. No vCPU may run before this
@@ -493,17 +559,46 @@ pub fn begin(
 /// threads of the VM have ended, and the generations are on the disk.
 ///
 /// If the VM belongs to somebody else by now, the record does not change (S-R3). It does not
-/// change either if the generations are not at least those of the record. After an error, the
-/// record usually still says that the VM is in use, and the next start reports that.
+/// change either if the generations are not at least those of the record. The lock is free again
+/// after such a refusal.
+///
+/// If the record could not be written, or if that is not known, the caller gets the VM back in
+/// [`FinishError::started`] and can call this again.
+///
+/// After an error, the record usually still says that the VM is in use, and the next start reports
+/// that.
 #[cfg(not(miri))]
 pub fn finish(
     store: &dyn RecordStore,
     started: Started,
     generations: &Generations,
+) -> Result<Record, FinishError> {
+    let error = match record_stop(store, &started, generations) {
+        Ok(record) => {
+            // Not before the record is written: a second VM could start, and would then be
+            // recorded as stopped.
+            drop(started);
+            return Ok(record);
+        }
+        Err(e) => e,
+    };
+    let can_repeat = match error {
+        OwnershipError::Store(_) | OwnershipError::Conflict | OwnershipError::Unknown(_) => true,
+        OwnershipError::Refused(_) | OwnershipError::WrongLock => false,
+    };
+    let started = can_repeat.then(|| Box::new(started));
+    Err(FinishError { error, started })
+}
+
+#[cfg(not(miri))]
+fn record_stop(
+    store: &dyn RecordStore,
+    started: &Started,
+    generations: &Generations,
 ) -> Result<Record, OwnershipError> {
     check_lock(store, &started.lock)?;
     let owner = &started.record.contents().owner;
-    let result = update(store, |contents| {
+    update(store, |contents| {
         if contents.owner != *owner {
             return Err(Refusal::NotOwner(contents.owner.clone()));
         }
@@ -519,12 +614,31 @@ pub fn finish(
         contents.generations = generations.clone();
         contents.usage = Usage::Stopped;
         Ok(())
-    });
-    // Not before the record is written: a second VM could start, and would then be recorded as
-    // stopped.
-    drop(started);
-    result
+    })
 }
+
+/// Why [`finish`] did not record that the VM was stopped.
+#[cfg(not(miri))]
+#[derive(Debug)]
+pub struct FinishError {
+    /// What went wrong.
+    pub error: OwnershipError,
+    /// The VM with its lock, if the record could not be written or if that is not known. Whoever
+    /// does not want to call [`finish`] again drops it.
+    ///
+    /// `None` after [`OwnershipError::Refused`] and [`OwnershipError::WrongLock`].
+    pub started: Option<Box<Started>>,
+}
+
+#[cfg(not(miri))]
+impl fmt::Display for FinishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+#[cfg(not(miri))]
+impl std::error::Error for FinishError {}
 
 #[cfg(not(miri))]
 fn check_lock(store: &dyn RecordStore, lock: &RunLock) -> Result<(), OwnershipError> {
