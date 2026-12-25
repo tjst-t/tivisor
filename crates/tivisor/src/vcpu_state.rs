@@ -57,6 +57,8 @@ use kvm_bindings::{
 use kvm_ioctls::{Cap, KvmNestedStateBuffer, VcpuFd};
 
 use crate::clock::{self, ClockError, ClockMoment, ClockState, ClockStatus, VcpuClock};
+use crate::saved::ItemError;
+use crate::saved::format::record;
 use crate::vcpu::Vcpu;
 use crate::vm::VmError;
 
@@ -204,6 +206,33 @@ pub struct VcpuState {
     /// Whether an interrupt shadow was removed from `events`. This is only for the log too.
     pub discarded_shadow: bool,
 }
+
+/// No CPU has so much yet: with all features of today, it is less than 12 KiB.
+const MAX_XSAVE: usize = 64 << 10;
+/// More than KVM lists, and what `msrs.rs` adds.
+const MAX_MSRS: usize = 1024;
+
+record!(VcpuState {
+    id: u32,
+    mp_state: u32,
+    general: kvm_regs,
+    special: kvm_sregs2,
+    xsave: Vec<u8> [MAX_XSAVE],
+    xcr0: u64,
+    debug: kvm_debugregs,
+    lapic: LapicState,
+    msrs: Vec<Msr> [MAX_MSRS],
+    tsc_deadline: u64,
+    events: kvm_vcpu_events,
+    discarded_smi: bool,
+    discarded_shadow: bool,
+} check |state: &VcpuState| {
+    check_items(state).map_err(|e| match e {
+        StateError::Unknown(item) => ItemError::Value(item),
+        StateError::Conflict(one, other) => ItemError::Conflict(one, other),
+        _ => ItemError::Value("the state of a vCPU"),
+    })
+});
 
 impl VcpuState {
     /// Fails if this state, which KVM has now, is not the one that it was given.

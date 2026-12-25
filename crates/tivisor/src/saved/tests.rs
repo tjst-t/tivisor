@@ -4,11 +4,13 @@ use std::cell::{Cell, RefCell};
 
 use super::format::{
     FoundSections, Item, ItemError, Reader, SectionType, Sections, VERSION, codes, crc32, decode,
-    encode, record, sections,
+    encode, memory_for, read_all, record, sections,
 };
 use super::*;
-use crate::address_map::AddressMap;
 use crate::topology::Topology;
+
+#[path = "../../tests/common/saved_state.rs"]
+mod example;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Color {
@@ -136,7 +138,7 @@ fn file(sections: &[Vec<u8>]) -> Vec<u8> {
     let len = content.len() as u64 + 44;
     let mut file = [
         &b"TVSTATE\0"[..],
-        &[1, 0, 0, 0, 1, 0, 1, 0],
+        &[2, 0, 0, 0, 1, 0, 1, 0],
         &[9; 16],
         &len.to_le_bytes(),
         &content,
@@ -316,7 +318,7 @@ fn a_list_needs_enough_bytes_before_it_gets_memory() {
     let read = |count: u8| {
         let data = section(1, 1, &[count, 0, 0, 0, 1, 0, 2, 0]);
         let found = FoundSections::new(&data, &types).unwrap();
-        found.read::<Words>(types.first())
+        found.read(types.first(), Words::read)
     };
     let section = "words";
     let error = ItemError::Truncated;
@@ -405,26 +407,12 @@ fn the_memory_for_all_lists_is_limited() {
 /// and add a line here. Never change a line. The document says what else to do.
 #[test]
 fn another_list_of_sections_has_another_version() {
-    const HISTORY: &[(u32, &[u16])] = &[(1, &[1])];
+    const HISTORY: &[(u32, &[u16])] = &[(1, &[1]), (2, &[1, 2, 3, 4, 5, 6, 7, 8])];
     for (line, (version, _)) in (1..).zip(HISTORY) {
         assert_eq!(*version, line);
     }
     let kinds: Vec<_> = Contents::TYPES.iter().map(|t| t.kind).collect();
     assert_eq!(HISTORY.last(), Some(&(VERSION, &kinds[..])));
-}
-
-fn state(vcpus: Vec<VcpuConfiguration>, topology: Topology, addresses: AddressMap) -> SavedState {
-    let configuration = Configuration {
-        topology,
-        vcpus,
-        addresses,
-        devices: Vec::new(),
-    };
-    SavedState {
-        id: HEADER.id,
-        machine: HEADER.machine,
-        contents: Contents { configuration },
-    }
 }
 
 #[test]
@@ -448,18 +436,11 @@ fn the_file_is_emptied_then_written_and_then_on_the_disk() {
             Err(io::ErrorKind::StorageFull.into())
         }
     }
-    let entry = CpuidEntry {
-        function: 0,
-        index: 0,
-        flags: 0,
-        eax: 0,
-        ebx: 0,
-        ecx: 0,
-        edx: 0,
+    let mut state = SavedState {
+        id: HEADER.id,
+        machine: HEADER.machine,
+        contents: example::contents(1, 1, 2 << 20),
     };
-    let vcpu = VcpuConfiguration { cpuid: vec![entry] };
-    let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
-    let mut state = state(vec![vcpu], Topology::one_package(1), map);
     let steps = Steps::default();
     let error = state.store_in(&steps).unwrap_err();
     assert!(matches!(error, SavedStateError::Io(_)), "{error}");
@@ -470,37 +451,208 @@ fn the_file_is_emptied_then_written_and_then_on_the_disk() {
     assert_eq!(steps.0.take(), []);
 }
 
+/// Variants with data, and pairs.
+#[test]
+fn variants_can_have_data() {
+    #[derive(Debug, Clone, PartialEq)]
+    enum Shape {
+        Nothing,
+        Dot(Point),
+        Line((Point, u16)),
+    }
+    codes!(Shape: u16 as "a shape" {
+        Nothing = 1,
+        Dot(point: Point) = 0x203,
+        Line(ends: (Point, u16)) = 4,
+    });
+    let point = Point {
+        x: 5,
+        color: Color::Red,
+    };
+    let write = |shape: &Shape| {
+        let mut out = Vec::new();
+        shape.write(&mut out).map(|()| out)
+    };
+    let read = |data: &[u8]| read_all::<Shape>(data, 0);
+    for (shape, data) in [
+        (Shape::Nothing, &[1, 0][..]),
+        (Shape::Dot(point.clone()), &[3, 2, 5, 7, 0]),
+        (Shape::Line((point.clone(), 0x607)), &[4, 0, 5, 7, 0, 7, 6]),
+    ] {
+        assert_eq!(write(&shape).as_deref(), Ok(data));
+        assert_eq!(read(data), Ok(shape));
+        for len in 0..data.len() {
+            assert_eq!(read(&data[..len]), Err(ItemError::Truncated));
+        }
+    }
+    assert_eq!(read(&[2, 0]), Err(ItemError::Value("a shape")));
+    // The checks of the data are not lost.
+    let unlucky = ItemError::Value("an unlucky point");
+    assert_eq!(read(&[3, 2, 13, 7, 0]), Err(unlucky));
+    assert_eq!(write(&Shape::Dot(Point { x: 13, ..point })), Err(unlucky));
+    assert_eq!(Shape::MIN_LEN, 2);
+    assert_eq!(<(Point, u16)>::MIN_LEN, 5);
+}
+
+/// Shows the memory that the lists need. Returns how much of the memory beyond the length of the
+/// data that is, in percent.
+#[cfg(not(miri))]
+fn extra_memory(name: &str, data: &[u8]) -> usize {
+    let sections = &data[HEADER_LEN..data.len() - 4];
+    let found = FoundSections::new(sections, Contents::TYPES).unwrap();
+    let before = found.memory();
+    Contents::read(&found).unwrap();
+    let extra = (before - found.memory()).saturating_sub(sections.len());
+    let limit = memory_for(sections.len()) - sections.len();
+    let percent = extra * 100 / limit;
+    let len = data.len();
+    println!("{name}: {len} bytes, {extra} more in memory, {percent}% of the limit");
+    percent
+}
+
 /// Everything that a VM on this host can have must pass, or it cannot be saved.
 #[test]
-#[cfg_attr(miri, ignore = "needs KVM")]
-fn the_configurations_of_real_vms_are_accepted() {
+#[cfg(not(miri))]
+fn real_vms_can_be_saved() {
+    use crate::address_map::AddressMap;
+    use crate::bus::DeviceBus;
+    use crate::clock::ClockError;
+    use crate::control::Control;
     use crate::host::Host;
+    use crate::pci::PciRoot;
+    use crate::power::PowerManagement;
+    use crate::rtc::Rtc;
+    use crate::serial::Serial;
+    use crate::virtio::{DeviceThread, VirtioPci};
     use crate::vm::VmBuilder;
     use kvm_bindings::KVM_MAX_CPUID_ENTRIES;
 
     let host = Host::open().unwrap();
     let bits = host.guest_address_bits().unwrap();
-    let topologies = [
-        Topology::one_package(1),
-        Topology::one_package(6),
-        Topology::new(1, 1, 2),
-        Topology::new(2, 3, 2),
-        Topology::new(3, 5, 1),
-    ];
-    for (topology, ram) in
-        topologies
-            .into_iter()
-            .zip([2 << 20, 3 << 30, 8 << 30, 40 << 30, 4 << 20])
-    {
+    for (topology, ram, devices) in [
+        (Topology::one_package(1), 2 << 20, 0),
+        (Topology::one_package(6), 3 << 30, 1),
+        (Topology::new(1, 1, 2), 8 << 30, 2),
+        (Topology::new(2, 3, 2), 40 << 30, 3),
+        (Topology::new(3, 5, 1), 4 << 20, 4),
+        // The largest one.
+        (Topology::one_package(255), 1 << 30, 31),
+    ] {
         let map = AddressMap::direct_boot(ram, bits).unwrap();
         let vm = VmBuilder::new(&host, &map, topology).unwrap().build();
+        let (_bus, mut editor) = DeviceBus::new(map.clone());
+        let interrupts = vm.interrupts();
+        interrupts.attach(&mut editor).unwrap();
+        let power = PowerManagement::attach(interrupts, &mut editor).unwrap();
+        let rtc = Rtc::attach(&mut editor, 0).unwrap();
+        let serial = Serial::new(io::sink(), interrupts.line(crate::serial::COM1_IRQ));
+        let thread = DeviceThread::new().unwrap();
+        let mut root = PciRoot::new();
+        for slot in 1..=devices {
+            root.add(slot, VirtioPci::rng(&vm, &thread).unwrap())
+                .unwrap();
+        }
+        root.configure(&map).unwrap();
+        root.attach(&mut editor).unwrap();
+        let (_handle, control) = Control::new(editor);
+
         let vcpus = vm.create_vcpus().unwrap();
-        let vcpus = vcpus.iter().map(|vcpu| {
-            let cpuid = vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES).unwrap();
-            VcpuConfiguration::new(&cpuid)
+        let mut attempts = (0..100).map(|_| {
+            let clocks = vcpus.iter().map(|vcpu| vcpu.clock().unwrap());
+            vm.clocks(clocks.collect())
         });
-        let state = state(vcpus.collect(), topology, vm.address_map().clone());
+        // The host can be too busy, but not every time.
+        let clocks = attempts.find(|c| !matches!(c, Err(ClockError::Imprecise { .. })));
+        let (clocks, moment) = clocks.expect("the clocks can be read").unwrap();
+        let states: Vec<_> = vcpus
+            .iter()
+            .map(|vcpu| vcpu.state_since(&moment).unwrap())
+            .collect();
+        let (ioapic, _) = interrupts.stop().state(&moment, &states).unwrap();
+        let mut all_devices = control.devices();
+        let _stopped = all_devices
+            .stop(std::time::Duration::from_secs(60))
+            .unwrap();
+        let configuration = Configuration {
+            topology,
+            vcpus: vcpus
+                .iter()
+                .map(|vcpu| {
+                    let cpuid = vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES).unwrap();
+                    VcpuConfiguration::new(&cpuid)
+                })
+                .collect(),
+            addresses: vm.address_map().clone(),
+            devices: (1..=devices)
+                .map(|slot| DeviceSlot {
+                    slot,
+                    kind: DeviceKind::VirtioRng,
+                })
+                .collect(),
+        };
+        let state = SavedState {
+            id: HEADER.id,
+            machine: HEADER.machine,
+            contents: Contents {
+                configuration,
+                vcpus: states.into_iter().map(|s| s.into_state()).collect(),
+                clocks,
+                ioapic,
+                rtc: rtc.state(),
+                power: power.state(),
+                serial: serial.state(),
+                pci: control.pci_state().unwrap(),
+            },
+        };
         let data = state.to_bytes().unwrap();
         assert_eq!(SavedState::from_bytes(&data).unwrap(), state);
+        let name = format!(
+            "{} vCPUs, {devices} devices, {} MSRs, {} CPUID leaves",
+            vcpus.len(),
+            state.contents.vcpus[0].msrs.len(),
+            state.contents.configuration.vcpus[0].cpuid.len(),
+        );
+        assert!(extra_memory(&name, &data) < 50);
+    }
+}
+
+/// Devices with as many queues as possible, whose guest makes the lists as large as it can.
+#[test]
+#[cfg(not(miri))]
+fn the_largest_devices_can_be_saved() {
+    use crate::pci::{DeviceState, SLOTS};
+    use crate::virtio::{Position, QueueState};
+
+    let slots: Vec<_> = (1..SLOTS as u8).collect();
+    for (waiting, vcpus, msrs) in [(0, 1, 2), (0, 255, 400), (1, 1, 2), (16, 1, 2), (256, 1, 2)] {
+        let mut contents = example::contents(vcpus, 1, 2 << 20);
+        for vcpu in &mut contents.vcpus {
+            vcpu.msrs.resize(msrs, vcpu.msrs[0]);
+        }
+        contents.pci = example::pci(&slots);
+        let kind = DeviceKind::VirtioRng;
+        let devices = slots.iter().map(|&slot| DeviceSlot { slot, kind });
+        contents.configuration.devices = devices.collect();
+        for function in &mut contents.pci.functions[1..] {
+            let DeviceState::Virtio(device) = &mut function.device else {
+                unreachable!("the example has it");
+            };
+            let queue = device.registers.queues[0].clone();
+            device.registers.queues = vec![queue; 127];
+            device.vectors = vec![device.vectors[0]; 128];
+            let ring = QueueState {
+                position: Position {
+                    next_available: 0,
+                    next_used: 0,
+                },
+                put_back: vec![],
+                ended: vec![(0, 0); waiting],
+            };
+            device.rings = vec![(waiting != 0).then_some(ring); 127];
+        }
+        let data = encode(&HEADER, &contents).unwrap();
+        let name = format!("{waiting} requests in each queue, {vcpus} vCPUs");
+        // Most of a very long state are requests, which always need two thirds of it.
+        assert!(extra_memory(&name, &data) < if waiting < 256 { 50 } else { 67 });
     }
 }

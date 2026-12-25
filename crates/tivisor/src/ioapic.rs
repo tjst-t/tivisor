@@ -10,6 +10,7 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use crate::saved::format::record;
 use crate::vcpu_state::LapicState;
 
 /// Number of interrupt inputs.
@@ -60,6 +61,11 @@ pub struct Msi {
     /// The data, which contain the vector.
     pub data: u32,
 }
+
+record!(Msi {
+    address: u64,
+    data: u32,
+});
 
 impl Msi {
     /// Whether this is an interrupt that a device may send. The guest can program any
@@ -124,6 +130,12 @@ pub struct PinState {
     pub route: Option<Msi>,
 }
 
+record!(PinState {
+    entry: u64,
+    remote_irr: bool,
+    route: Option<Msi>,
+});
+
 impl PinState {
     /// Whether one of the LAPICs has the last message, as a level-triggered interrupt that is
     /// not finished.
@@ -156,6 +168,12 @@ pub struct IoapicState {
     /// The interrupt inputs.
     pub pins: [PinState; PINS],
 }
+
+record!(IoapicState {
+    selected: u8,
+    id: u8,
+    pins: [PinState; PINS],
+} check IoapicState::check);
 
 /// Why an [`IoapicState`] cannot be restored. The number is that of the interrupt input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,8 +252,12 @@ impl IoapicState {
 
     /// Fails if an input waits for an EOI that will not come. A saved state that was
     /// corrected never does.
-    pub(crate) fn check_eois(&self, lapics: &[LapicState]) -> Result<(), IoapicStateError> {
-        let waits_forever = |pin: &PinState| pin.remote_irr && !pin.is_in_a_lapic(lapics);
+    pub(crate) fn check_eois<'a>(
+        &self,
+        lapics: impl IntoIterator<Item = &'a LapicState, IntoIter: Clone>,
+    ) -> Result<(), IoapicStateError> {
+        let lapics = lapics.into_iter();
+        let waits_forever = |pin: &PinState| pin.remote_irr && !pin.is_in_a_lapic(lapics.clone());
         match self.pins.iter().position(waits_forever) {
             Some(pin) => Err(IoapicStateError::NoInterrupt(pin)),
             None => Ok(()),

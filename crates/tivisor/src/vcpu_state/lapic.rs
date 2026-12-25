@@ -9,6 +9,8 @@ use std::time::Duration;
 use kvm_bindings::kvm_lapic_state;
 
 use crate::clock::VcpuClock;
+use crate::saved::ItemError;
+use crate::saved::format::{Item, Reader};
 
 /// Offsets of the registers. Those with 256 bits have 32 bits at every 16 bytes.
 const TASK_PRIORITY: usize = 0x80;
@@ -52,6 +54,20 @@ pub struct Timer {
 /// The registers of a LAPIC.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LapicState([u8; 1024]);
+
+impl Item for LapicState {
+    const MIN_LEN: usize = 1024;
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
+        // Fails to compile if there is more than the registers.
+        let Self(registers) = self;
+        registers.write(out)
+    }
+
+    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
+        Item::read(input).map(Self)
+    }
+}
 
 impl LapicState {
     pub(crate) fn from_kvm(state: &kvm_lapic_state) -> Self {

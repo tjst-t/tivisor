@@ -25,6 +25,8 @@ use kvm_ioctls::{Cap, VmFd};
 
 #[cfg(doc)]
 use crate::pm_timer::PmTimer;
+use crate::saved::format::record;
+use crate::saved::{ItemError, MAX_VCPUS};
 use crate::vcpu::Vcpu;
 use crate::vcpu_state::{LapicState, StateAtClocks};
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
@@ -417,6 +419,48 @@ pub struct ClockState {
     pub error: u64,
 }
 
+record!(ClockState {
+    kvmclock: u64,
+    tsc: Vec<u64> [MAX_VCPUS],
+    tsc_khz: u32,
+    host_khz: u32,
+    tsc_was_scaled: bool,
+    pm_timer: u64,
+    real_time: u64,
+    tsc_offsets: Vec<u64> [MAX_VCPUS],
+    was_common: bool,
+    error: u64,
+} check |state: &ClockState| {
+    state.check(0).map(drop).map_err(|e| match e {
+        ClockError::TooLarge(clock) => ItemError::Value(clock),
+        _ => ItemError::Conflict("TSC frequency of the guest", "TSC frequency of the host"),
+    })
+});
+
+impl ClockState {
+    /// Returns kvmclock and the power management timer `advance` nanoseconds later. Fails if no
+    /// VM can reach them, or if the guest cannot have had its TSC frequency.
+    fn check(&self, advance: u64) -> Result<(u64, u64), ClockError> {
+        let &Self {
+            tsc_khz, host_khz, ..
+        } = self;
+        if !self.tsc_was_scaled && !is_within(host_khz, tsc_khz, TOLERANCE_PPM) {
+            return Err(ClockError::Impossible {
+                host: host_khz,
+                guest: tsc_khz,
+            });
+        }
+        let advanced = |value: u64, name| match value.checked_add(advance) {
+            Some(sum) if sum <= MAX_TIME => Ok(sum),
+            _ => Err(ClockError::TooLarge(name)),
+        };
+        Ok((
+            advanced(self.kvmclock, "kvmclock")?,
+            advanced(self.pm_timer, "power management timer")?,
+        ))
+    }
+}
+
 /// What has to be read from a stopped vCPU before the clocks of the VM ([`Vcpu::clock`]).
 #[derive(Debug, Clone)]
 pub struct VcpuClock {
@@ -653,12 +697,13 @@ pub(crate) fn set(
 ) -> Result<(ClockStatus, Instant), ClockError> {
     // Names all fields, so that none can be forgotten.
     let ClockState {
-        kvmclock,
+        // `check` returns both.
+        kvmclock: _,
+        pm_timer: _,
         tsc,
         tsc_khz,
         host_khz,
         tsc_was_scaled,
-        pm_timer,
         real_time: _,
         tsc_offsets: _,
         was_common: _,
@@ -675,19 +720,8 @@ pub(crate) fn set(
             saved: *tsc_khz,
         });
     }
-    if !tsc_was_scaled && !is_within(*host_khz, *tsc_khz, TOLERANCE_PPM) {
-        return Err(ClockError::Impossible {
-            host: *host_khz,
-            guest: *tsc_khz,
-        });
-    }
     let advance = u64::try_from(advance.as_nanos()).unwrap_or(u64::MAX);
-    let advanced = |value: u64, name| match value.checked_add(advance) {
-        Some(sum) if sum <= MAX_TIME => Ok(sum),
-        _ => Err(ClockError::TooLarge(name)),
-    };
-    let kvmclock = advanced(*kvmclock, "kvmclock")?;
-    let pm_timer = advanced(*pm_timer, "power management timer")?;
+    let (kvmclock, pm_timer) = state.check(advance)?;
 
     // KVM returns the TSC of the host only while all offsets are the same.
     write_first_offset(vcpus)?;

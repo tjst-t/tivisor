@@ -11,6 +11,7 @@ use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::device_state::InvalidState;
 use crate::interrupts::{Interrupts, IrqLine};
 use crate::pm_timer::{self, PmTimer};
+use crate::saved::format::record;
 
 /// Ports of the status register and, after it, the enable register.
 pub(crate) const PM1_EVENT: u16 = 0x600;
@@ -83,6 +84,11 @@ pub struct PowerState {
     pub general: GeneralEventState,
 }
 
+record!(PowerState {
+    pm1: Pm1State,
+    general: GeneralEventState,
+});
+
 /// The registers for general-purpose events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GeneralEventState {
@@ -91,6 +97,11 @@ pub struct GeneralEventState {
     /// The events that cause an interrupt.
     pub enable: u16,
 }
+
+record!(GeneralEventState {
+    status: u16,
+    enable: u16,
+} check |state: &GeneralEventState| GeneralRegisters::from_state(state).map(drop));
 
 /// The state of the PM1 registers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -102,6 +113,12 @@ pub struct Pm1State {
     /// The control register, without the bits that are always 0 or 1.
     pub control: u16,
 }
+
+record!(Pm1State {
+    status: u16,
+    enable: u16,
+    control: u16,
+} check |state: &Pm1State| Registers::from_state(state).map(drop));
 
 /// What the guest asked for with a write.
 #[derive(Debug, PartialEq, Eq)]

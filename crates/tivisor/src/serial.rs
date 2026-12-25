@@ -9,6 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::bus::{ConfigChange, Device};
 use crate::device_state::InvalidState;
 use crate::interrupts::IrqLine;
+use crate::saved::format::record;
 
 /// First I/O port of the first serial port of a PC.
 pub const COM1: u16 = 0x3f8;
@@ -51,6 +52,34 @@ pub struct SerialState {
     pub scratch: u8,
     /// The transmitter became empty and nobody has read that from the IIR yet.
     pub transmitter_event: bool,
+}
+
+record!(SerialState {
+    divisor: [u8; 2],
+    interrupt_enable: u8,
+    fifo_enabled: bool,
+    line_control: u8,
+    modem_control: u8,
+    scratch: u8,
+    transmitter_event: bool,
+} check SerialState::check);
+
+impl SerialState {
+    fn check(&self) -> Result<(), InvalidState> {
+        InvalidState::check(
+            "serial port",
+            &[
+                (
+                    self.interrupt_enable & !IER_BITS == 0,
+                    "interrupt enable register",
+                ),
+                (
+                    self.modem_control & !MCR_BITS == 0,
+                    "modem control register",
+                ),
+            ],
+        )
+    }
 }
 
 struct Registers<W> {
@@ -119,6 +148,7 @@ impl<W: Write + Send> Serial<W> {
     /// Continues with a state, before any vCPU has run. The output stays the same. This also
     /// sets the interrupt line.
     pub fn set_state(&self, state: &SerialState) -> Result<(), InvalidState> {
+        state.check()?;
         // Names all fields, so that none can be forgotten.
         let &SerialState {
             divisor,
@@ -129,16 +159,6 @@ impl<W: Write + Send> Serial<W> {
             scratch,
             transmitter_event,
         } = state;
-        InvalidState::check(
-            "serial port",
-            &[
-                (
-                    interrupt_enable & !IER_BITS == 0,
-                    "interrupt enable register",
-                ),
-                (modem_control & !MCR_BITS == 0, "modem control register"),
-            ],
-        )?;
         let mut registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         registers.divisor = divisor;
         registers.interrupt_enable = interrupt_enable;

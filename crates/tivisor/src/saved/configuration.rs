@@ -7,7 +7,7 @@ use crate::address_map::AddressMap;
 use crate::pci::SLOTS;
 use crate::topology::Topology;
 
-const MAX_VCPUS: usize = 255;
+pub(crate) const MAX_VCPUS: usize = 255;
 const MAX_CPUID_ENTRIES: usize = 256;
 /// KVM for the vCPU takes no more, and no other number may be in the format without a new
 /// version of the section.

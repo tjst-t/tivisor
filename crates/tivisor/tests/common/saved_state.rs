@@ -1,0 +1,298 @@
+//! A saved state with all items, without KVM.
+
+use kvm_bindings::{
+    KVM_VCPUEVENT_VALID_NMI_PENDING, KVM_VCPUEVENT_VALID_PAYLOAD, KVM_VCPUEVENT_VALID_SHADOW,
+    KVM_VCPUEVENT_VALID_SMM, KVM_VCPUEVENT_VALID_TRIPLE_FAULT, kvm_debugregs, kvm_regs, kvm_sregs2,
+    kvm_vcpu_events,
+};
+use tivisor::address_map::AddressMap;
+use tivisor::clock::ClockState;
+use tivisor::interrupts::{IoapicState, Msi, PinState};
+use tivisor::msix::MsixVector;
+use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciFunctionState, PciState};
+use tivisor::power::{GeneralEventState, Pm1State, PowerState};
+use tivisor::rtc::{RtcState, Time};
+use tivisor::saved::{
+    Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, VcpuConfiguration,
+};
+use tivisor::serial::SerialState;
+use tivisor::topology::Topology;
+use tivisor::vcpu_state::{LapicState, Msr, VcpuState};
+use tivisor::virtio::{
+    BackendState, Position, QueueRegistersState, QueueState, RegistersState, VirtioState,
+};
+
+/// The vector of the interrupt that waits for its EOI.
+pub const VECTOR: u8 = 0x31;
+
+/// Fills a struct of the KVM API, so that bytes next to each other are different.
+///
+/// # Safety
+///
+/// Any bytes have to be valid for `T`.
+unsafe fn pattern<T: Copy>() -> T {
+    let bytes: Vec<u8> = (1..=250).cycle().take(size_of::<T>()).collect();
+    // SAFETY: there are enough bytes, and the caller guarantees that they are valid.
+    unsafe { bytes.as_ptr().cast::<T>().read_unaligned() }
+}
+
+pub fn entry(function: u32) -> CpuidEntry {
+    CpuidEntry {
+        function,
+        index: 1,
+        flags: 1,
+        eax: 0x1111_1111,
+        ebx: 0x2222_2222,
+        ecx: 0x3333_3333,
+        edx: 0x4444_4444,
+    }
+}
+
+pub fn vcpu(id: u32) -> VcpuState {
+    // SAFETY: all of them consist of integers.
+    let (general, mut special, debug): (kvm_regs, kvm_sregs2, kvm_debugregs) =
+        unsafe { (pattern(), pattern(), pattern()) };
+    // SAFETY: as above.
+    let mut events: kvm_vcpu_events = unsafe { pattern() };
+    events.flags = KVM_VCPUEVENT_VALID_NMI_PENDING
+        | KVM_VCPUEVENT_VALID_SHADOW
+        | KVM_VCPUEVENT_VALID_SMM
+        | KVM_VCPUEVENT_VALID_PAYLOAD
+        | KVM_VCPUEVENT_VALID_TRIPLE_FAULT;
+    events.interrupt.shadow = 0;
+
+    let mut lapic: [u8; 1024] = std::array::from_fn(|i| (i % 249) as u8);
+    let mut set = |at: usize, value: u32| lapic[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    // The priority, which is also in CR8.
+    set(0x80, 0x50);
+    special.cr8 = 5;
+    // The interrupt is in service and level-triggered.
+    let bit = 1 << (VECTOR % 32);
+    set(0x110, bit);
+    set(0x190, bit);
+    // The timer uses the TSC. The register with the LAPIC enabled belongs to it.
+    special.apic_base = 0xfee0_0800;
+    set(0x320, 0b10 << 17 | 0xec);
+    set(0x380, 7);
+    set(0x390, 6);
+    VcpuState {
+        id,
+        mp_state: 3,
+        general,
+        special,
+        xsave: vec![0x51, 0x52, 0x53],
+        xcr0: 0x5455_5657_5859_5a5b,
+        debug,
+        lapic: LapicState::from_bytes(lapic),
+        msrs: vec![
+            Msr {
+                index: 0x6061_6263,
+                value: 0x6465_6667_6869_6a6b,
+            },
+            Msr {
+                index: 0x6c6d_6e6f,
+                value: 0x7071_7273_7475_7677,
+            },
+        ],
+        tsc_deadline: 0x7879_7a7b_7c7d_7e7f,
+        events,
+        discarded_smi: true,
+        discarded_shadow: false,
+    }
+}
+
+pub fn clocks(vcpus: u32) -> ClockState {
+    ClockState {
+        kvmclock: 0x0102_0304_0506_0708,
+        tsc: (0..vcpus)
+            .map(|i| 0x1112_1314_1516_1700 + u64::from(i))
+            .collect(),
+        tsc_khz: 0x2122_2324,
+        host_khz: 0x3132_3334,
+        tsc_was_scaled: true,
+        pm_timer: 0x0142_4344_4546_4748,
+        real_time: 0x5152_5354_5556_5758,
+        tsc_offsets: (0..vcpus)
+            .map(|i| 0x6162_6364_6566_6700 + u64::from(i))
+            .collect(),
+        was_common: false,
+        error: 0x7172_7374_7576_7778,
+    }
+}
+
+pub fn ioapic() -> IoapicState {
+    let level = PinState {
+        entry: 0x0200_0000_0001_8000 | u64::from(VECTOR),
+        remote_irr: true,
+        route: Some(Msi {
+            address: 0xfee0_2000,
+            data: 0xc000 | u32::from(VECTOR),
+        }),
+    };
+    let mut pins = [PinState {
+        entry: 0x1_0000,
+        remote_irr: false,
+        route: None,
+    }; 24];
+    pins[4] = level;
+    IoapicState {
+        selected: 0x18,
+        id: 0x0a,
+        pins,
+    }
+}
+
+pub fn rtc() -> RtcState {
+    let mut memory: [u8; 128] = std::array::from_fn(|i| i as u8 + 0x80);
+    // These are registers.
+    for at in [0, 2, 4, 6, 7, 8, 9, 0x0a, 0x0b, 0x0c, 0x0d, 0x32] {
+        memory[at] = 0;
+    }
+    RtcState {
+        index: 0x71,
+        a: 0x26,
+        b: 0x82,
+        time: Time::Stopped(-0x0102_0304),
+        offset: -0x0506_0708_090a,
+        memory,
+        host_time: 0x0b0c_0d0e_0f10_1112,
+    }
+}
+
+pub fn power() -> PowerState {
+    PowerState {
+        pm1: Pm1State {
+            status: 0x100,
+            enable: 0x520,
+            control: 0x1402,
+        },
+        general: GeneralEventState {
+            status: 1,
+            enable: 0,
+        },
+    }
+}
+
+pub fn serial() -> SerialState {
+    SerialState {
+        divisor: [0x0c, 0x0d],
+        interrupt_enable: 0x0e,
+        fifo_enabled: true,
+        line_control: 0x91,
+        modem_control: 0x1b,
+        scratch: 0x92,
+        transmitter_event: false,
+    }
+}
+
+/// A virtio device with one queue that runs, and one that does not.
+pub fn virtio() -> VirtioState {
+    let queue = |first: u8, enabled| QueueRegistersState {
+        max_size: u16::from_le_bytes([first, 1]),
+        size: u16::from_le_bytes([first, 2]),
+        vector: u16::from_le_bytes([first, 3]),
+        descriptors: u64::from_le_bytes([first, 4, 0, 0, 0, 0, 0, 0]),
+        available: u64::from_le_bytes([first, 5, 0, 0, 0, 0, 0, 0]),
+        used: u64::from_le_bytes([first, 6, 0, 0, 0, 0, 0, 0]),
+        enabled,
+    };
+    VirtioState {
+        registers: RegistersState {
+            offered_features: 0x0102_0304_0506_0708,
+            driver_features: 0x1112_1314_1516_1718,
+            device_feature_select: 0x2122_2324,
+            driver_feature_select: 0x3132_3334,
+            status: 0x41,
+            config_vector: 0x4243,
+            queue_select: 0x4445,
+            queues: vec![queue(0x46, true), queue(0x47, false)],
+            isr: 0x48,
+            config: vec![0x49, 0x4a, 0x4b, 0x4c],
+            generation: 0x4d,
+            generation_read: true,
+        },
+        running: true,
+        rings: vec![
+            Some(QueueState {
+                position: Position {
+                    next_available: 0x5152,
+                    next_used: 0x5354,
+                },
+                put_back: vec![0x5556, 0x5758],
+                ended: vec![(0x5960, 0x6162_6364)],
+            }),
+            None,
+        ],
+        vectors: vec![
+            MsixVector {
+                address: 0x7172_7374_7576_7778,
+                data: 0x797a_7b7c,
+                masked: true,
+                pending: false,
+            },
+            MsixVector {
+                address: 1,
+                data: 2,
+                masked: false,
+                pending: true,
+            },
+        ],
+        backend: BackendState::Empty,
+    }
+}
+
+/// The host bridge, and virtio devices in these slots.
+pub fn pci(slots: &[u8]) -> PciState {
+    let mut functions = vec![PciFunctionState {
+        slot: 0,
+        registers: vec![0x81, 0x82, 0x83],
+        bars: [None; 6],
+        device: DeviceState::Empty,
+    }];
+    functions.extend(slots.iter().map(|&slot| {
+        let mut bars = [None; 6];
+        bars[4] = Some(PciBarState {
+            size: 0x4000,
+            placement: BarPlacement::Visible,
+        });
+        PciFunctionState {
+            slot,
+            registers: vec![0x91, 0x92],
+            bars,
+            device: DeviceState::Virtio(virtio()),
+        }
+    }));
+    PciState {
+        config_address: 0x8000_f8a4,
+        reset_control: 0x06,
+        functions,
+    }
+}
+
+/// Everything about a VM with two devices.
+pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
+    let slots = [1, 31];
+    let topology = Topology::one_package(vcpus);
+    let cpuid: Vec<_> = (0..leaves).map(entry).collect();
+    let configuration = Configuration {
+        topology,
+        vcpus: vec![VcpuConfiguration { cpuid }; vcpus as usize],
+        addresses: AddressMap::direct_boot(ram, 46).unwrap(),
+        devices: slots
+            .map(|slot| DeviceSlot {
+                slot,
+                kind: DeviceKind::VirtioRng,
+            })
+            .to_vec(),
+    };
+    Contents {
+        configuration,
+        vcpus: (0..vcpus).map(vcpu).collect(),
+        clocks: clocks(vcpus),
+        ioapic: ioapic(),
+        rtc: rtc(),
+        power: power(),
+        serial: serial(),
+        pci: pci(&slots),
+    }
+}

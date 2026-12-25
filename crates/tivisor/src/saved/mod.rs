@@ -12,6 +12,7 @@ use std::io::{self, Read};
 mod configuration;
 mod file;
 pub(crate) mod format;
+mod kvm;
 // Miri has no shared memory files.
 #[cfg(not(miri))]
 mod ram;
@@ -23,6 +24,14 @@ pub use format::{FormatError, ItemError};
 #[cfg(not(miri))]
 pub use ram::RamFileError;
 
+use crate::clock::ClockState;
+use crate::interrupts::IoapicState;
+use crate::pci::PciState;
+use crate::power::PowerState;
+use crate::rtc::RtcState;
+use crate::serial::SerialState;
+use crate::vcpu_state::VcpuState;
+pub(crate) use configuration::MAX_VCPUS;
 use file::Target;
 use format::{HEADER_LEN, Header, decode, encode, sections};
 
@@ -131,12 +140,33 @@ pub struct SavedState {
 pub struct Contents {
     /// What never changes while the VM exists.
     pub configuration: Configuration,
+    /// Each vCPU, in the order of the APIC IDs.
+    pub vcpus: Vec<VcpuState>,
+    /// The clocks that all vCPUs share, and the power management timer.
+    pub clocks: ClockState,
+    /// The IOAPIC and its routes.
+    pub ioapic: IoapicState,
+    /// The real-time clock and its memory.
+    pub rtc: RtcState,
+    /// The registers of ACPI for the power management and for events.
+    pub power: PowerState,
+    /// The serial port.
+    pub serial: SerialState,
+    /// The PCI bus with its devices.
+    pub pci: PciState,
 }
 
 // The document has the same list, and says what to do when it changes. Numbers of types are never
 // used again for something else.
 sections!(Contents {
     configuration: Configuration = 1, version 1;
+    vcpus: Vec<VcpuState> [MAX_VCPUS] = 2, version 1;
+    clocks: ClockState = 3, version 1;
+    ioapic: IoapicState = 4, version 1;
+    rtc: RtcState = 5, version 1;
+    power: PowerState = 6, version 1;
+    serial: SerialState = 7, version 1;
+    pci: PciState = 8, version 1;
 });
 
 /// Why a [`SavedState`] could not be read or written.
@@ -203,11 +233,40 @@ impl SavedState {
 
     /// Checks what needs more than one section, or the header.
     fn check(&self) -> Result<(), FormatError> {
-        let checked = self.machine.check(&self.contents.configuration);
-        checked.map_err(|item| FormatError::Section {
-            section: "configuration",
-            error: ItemError::Value(item),
-        })
+        let wrong = |section| move |error| FormatError::Section { section, error };
+        let check = |section, possible: bool, item| {
+            let result = possible.then_some(()).ok_or(ItemError::Value(item));
+            result.map_err(wrong(section))
+        };
+        let Contents {
+            configuration,
+            vcpus,
+            clocks,
+            ioapic,
+            // These depend on nothing else.
+            rtc: _,
+            power: _,
+            serial: _,
+            pci,
+        } = &self.contents;
+        let checked = self.machine.check(configuration);
+        checked.map_err(|item| wrong("configuration")(item.into()))?;
+
+        let count = configuration.vcpus.len();
+        let ids = vcpus.iter().map(|vcpu| vcpu.id);
+        let expected =
+            (0..configuration.topology.vcpus()).map(|i| configuration.topology.apic_id(i));
+        check("vcpus", ids.eq(expected), "the IDs of the vCPUs")?;
+        let is_complete = clocks.tsc.len() == count && clocks.tsc_offsets.len() == count;
+        check("clocks", is_complete, "the number of TSCs")?;
+        let unfinished = ioapic.check_eois(vcpus.iter().map(|vcpu| &vcpu.lapic));
+        unfinished.map_err(|e| wrong("ioapic")(e.into()))?;
+        // The host bridge comes first.
+        let slots = [0]
+            .into_iter()
+            .chain(configuration.devices.iter().map(|d| d.slot));
+        let is_same = pci.functions.iter().map(|f| f.slot).eq(slots);
+        check("pci", is_same, "the slots of the devices")
     }
 
     /// Replaces the content of `file` by the data, and returns when they are on the disk.

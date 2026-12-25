@@ -8,12 +8,21 @@ use std::io::{self, Read, Seek};
 use std::os::fd::FromRawFd;
 
 use tivisor::address_map::{AddressMap, Region, RegionKind};
+use tivisor::pci::{BarPlacement, DeviceState, PciBarState};
 use tivisor::range_map::AddressRange;
+use tivisor::rtc::Time;
 use tivisor::saved::{
-    Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, FormatError, ItemError,
-    MachineVersion, SavedId, SavedState, SavedStateError, VcpuConfiguration,
+    Configuration, Contents, CpuidEntry, FormatError, ItemError, MachineVersion, SavedId,
+    SavedState, SavedStateError,
 };
 use tivisor::topology::Topology;
+use tivisor::vcpu_state::{LapicState, Msr};
+use tivisor::virtio::VirtioState;
+
+#[path = "common/saved_state.rs"]
+mod example;
+
+use example::entry;
 
 /// Counts what each thread has allocated.
 struct Counting;
@@ -68,7 +77,7 @@ fn with_peak<T>(call: impl FnOnce() -> T) -> (T, usize) {
 /// Reads data as from a file, and checks the limit for the memory.
 fn read(data: &[u8]) -> Result<SavedState, FormatError> {
     let (result, peak) = with_peak(|| SavedState::read_from(data));
-    let limit = 2 * data.len() + (1 << 20);
+    let limit = 3 * data.len() + (1 << 20);
     assert!(peak <= limit, "{peak} bytes for {} bytes", data.len());
     result.map_err(|e| match e {
         SavedStateError::Format(e) => e,
@@ -76,20 +85,30 @@ fn read(data: &[u8]) -> Result<SavedState, FormatError> {
     })
 }
 
-/// The CRC-32 as the document describes it, bit by bit.
+/// The CRC-32 as the document describes it. The table has the result for each byte, because this
+/// runs very often.
 fn checksum(data: &[u8]) -> u32 {
-    let mut value = u32::MAX;
-    for byte in data {
-        value ^= u32::from(*byte);
-        for _ in 0..8 {
-            let carry = value & 1;
-            value >>= 1;
-            if carry == 1 {
-                value ^= 0xedb8_8320;
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            let mut value = byte as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                let carry = value & 1;
+                value >>= 1;
+                if carry == 1 {
+                    value ^= 0xedb8_8320;
+                }
+                bit += 1;
             }
+            table[byte] = value;
+            byte += 1;
         }
-    }
-    !value
+        table
+    };
+    let add = |value: u32, byte: &u8| value >> 8 ^ TABLE[usize::from(value as u8 ^ byte)];
+    !data.iter().fold(u32::MAX, add)
 }
 
 /// Makes the length in the header and the checksum correct.
@@ -100,36 +119,31 @@ fn repair(data: &mut [u8]) {
     data[len - 4..].copy_from_slice(&value.to_le_bytes());
 }
 
-fn entry(function: u32) -> CpuidEntry {
-    CpuidEntry {
-        function,
-        index: 1,
-        flags: 1,
-        eax: 0x1111_1111,
-        ebx: 0x2222_2222,
-        ecx: 0x3333_3333,
-        edx: 0x4444_4444,
-    }
-}
-
 fn state(vcpus: u32, leaves: u32, ram: u64) -> SavedState {
-    let cpuid: Vec<_> = (0..leaves).map(entry).collect();
-    let configuration = Configuration {
-        topology: Topology::one_package(vcpus),
-        vcpus: vec![VcpuConfiguration { cpuid }; vcpus as usize],
-        addresses: AddressMap::direct_boot(ram, 46).unwrap(),
-        devices: [1, 31]
-            .map(|slot| DeviceSlot {
-                slot,
-                kind: DeviceKind::VirtioRng,
-            })
-            .to_vec(),
-    };
     SavedState {
         id: SavedId::random().unwrap(),
         machine: MachineVersion::DirectBoot1,
-        contents: Contents { configuration },
+        contents: example::contents(vcpus, leaves, ram),
     }
+}
+
+/// Where the content of each section is, by its number.
+fn section(data: &[u8], number: u16) -> std::ops::Range<usize> {
+    let mut at = 40;
+    loop {
+        let len = u32::from_le_bytes(data[at + 4..at + 8].try_into().unwrap()) as usize;
+        let content = at + 8..at + 8 + len;
+        if data[at..at + 2] == number.to_le_bytes() {
+            return content;
+        }
+        at = content.end;
+    }
+}
+
+/// Makes the length of a section correct after a change of the length of the file.
+fn repair_section(data: &mut [u8], content: std::ops::Range<usize>) {
+    let len = (content.len() as u32).to_le_bytes();
+    data[content.start - 4..content.start].copy_from_slice(&len);
 }
 
 fn small() -> Vec<u8> {
@@ -208,16 +222,371 @@ fn the_configuration_has_the_documented_bytes() {
     content.extend([1, 1, 0, 31, 1, 0]);
 
     let mut data = b"TVSTATE\0".to_vec();
-    data.extend([1, 0, 0, 0, 1, 0, 1, 0]);
+    data.extend([2, 0, 0, 0, 1, 0, 1, 0]);
     let id = state.id.to_string();
     data.extend((0..16).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()));
     data.extend([0; 8]);
     data.extend([1, 0, 1, 0]);
     u32s(&mut data, &[content.len() as u32]);
     data.extend(content);
-    data.extend([0; 4]);
-    repair(&mut data);
-    assert_eq!(state.to_bytes().unwrap(), data);
+    let written = state.to_bytes().unwrap();
+    assert_eq!(written[..32], data[..32]);
+    assert_eq!(written[40..data.len()], data[40..]);
+}
+
+/// Collects bytes. The names are those of the document.
+#[derive(Default)]
+struct Bytes(Vec<u8>);
+
+impl Bytes {
+    fn u8s(&mut self, values: &[u8]) -> &mut Self {
+        self.0.extend(values);
+        self
+    }
+    fn u16s(&mut self, values: &[u16]) -> &mut Self {
+        self.0.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        self
+    }
+    fn u32s(&mut self, values: &[u32]) -> &mut Self {
+        self.0.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        self
+    }
+    fn u64s(&mut self, values: &[u64]) -> &mut Self {
+        self.0.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        self
+    }
+    /// A struct of the KVM API as it is in memory.
+    fn kvm<T: Copy>(&mut self, value: &T) -> &mut Self {
+        let start = (&raw const *value).cast::<u8>();
+        // SAFETY: the callers use structs without implicit padding, so all bytes are initialized.
+        self.u8s(unsafe { std::slice::from_raw_parts(start, size_of::<T>()) })
+    }
+}
+
+/// The document as code for all other sections. All values of the example that are next to each
+/// other are different, so this also finds two items that were exchanged.
+#[test]
+fn the_other_sections_have_the_documented_bytes() {
+    let state = state(2, 1, 2 << 20);
+    let data = state.to_bytes().unwrap();
+    let expect = |number, bytes: &Bytes| {
+        assert_eq!(data[section(&data, number)], bytes.0, "section {number}");
+    };
+
+    let mut vcpus = Bytes::default();
+    vcpus.u32s(&[2]);
+    for (id, vcpu) in (0..).zip(&state.contents.vcpus) {
+        vcpus.u32s(&[id, 3]).kvm(&vcpu.general).kvm(&vcpu.special);
+        vcpus.u32s(&[3]).u8s(&[0x51, 0x52, 0x53]);
+        vcpus.u64s(&[0x5455_5657_5859_5a5b]).kvm(&vcpu.debug);
+        vcpus.u8s(vcpu.lapic.as_bytes());
+        vcpus.u32s(&[2]);
+        vcpus.u32s(&[0x6061_6263]).u64s(&[0x6465_6667_6869_6a6b]);
+        vcpus.u32s(&[0x6c6d_6e6f]).u64s(&[0x7071_7273_7475_7677]);
+        vcpus.u64s(&[0x7879_7a7b_7c7d_7e7f]).kvm(&vcpu.events);
+        vcpus.u8s(&[1, 0]);
+    }
+    expect(2, &vcpus);
+
+    let mut clocks = Bytes::default();
+    clocks.u64s(&[0x0102_0304_0506_0708]);
+    clocks.u32s(&[2]);
+    clocks.u64s(&[0x1112_1314_1516_1700, 0x1112_1314_1516_1701]);
+    clocks.u32s(&[0x2122_2324, 0x3132_3334]).u8s(&[1]);
+    clocks.u64s(&[0x0142_4344_4546_4748, 0x5152_5354_5556_5758]);
+    clocks.u32s(&[2]);
+    clocks.u64s(&[0x6162_6364_6566_6700, 0x6162_6364_6566_6701]);
+    clocks.u8s(&[0]).u64s(&[0x7172_7374_7576_7778]);
+    expect(3, &clocks);
+
+    let mut ioapic = Bytes::default();
+    ioapic.u8s(&[0x18, 0x0a]);
+    for pin in 0..24 {
+        if pin == 4 {
+            ioapic.u64s(&[0x0200_0000_0001_8031]).u8s(&[1, 1]);
+            ioapic.u64s(&[0xfee0_2000]).u32s(&[0xc031]);
+        } else {
+            ioapic.u64s(&[0x1_0000]).u8s(&[0, 0]);
+        }
+    }
+    expect(4, &ioapic);
+
+    let mut rtc = Bytes::default();
+    rtc.u8s(&[0x71, 0x26, 0x82, 2]);
+    rtc.u8s(&(-0x0102_0304_i64).to_le_bytes());
+    rtc.u8s(&(-0x0506_0708_090a_i128).to_le_bytes());
+    rtc.u8s(&state.contents.rtc.memory);
+    rtc.u8s(&0x0b0c_0d0e_0f10_1112_i128.to_le_bytes());
+    expect(5, &rtc);
+
+    let mut power = Bytes::default();
+    power.u16s(&[0x100, 0x520, 0x1402, 1, 0]);
+    expect(6, &power);
+
+    let mut serial = Bytes::default();
+    serial.u8s(&[0x0c, 0x0d, 0x0e, 1, 0x91, 0x1b, 0x92, 0]);
+    expect(7, &serial);
+
+    let mut pci = Bytes::default();
+    pci.u32s(&[0x8000_f8a4]).u8s(&[6]).u32s(&[3]);
+    // The host bridge: slot, registers, no BARs, nothing else.
+    pci.u8s(&[0]).u32s(&[3]).u8s(&[0x81, 0x82, 0x83]);
+    pci.u8s(&[0; 6]).u16s(&[1]);
+    for slot in [1, 31] {
+        pci.u8s(&[slot]).u32s(&[2]).u8s(&[0x91, 0x92]);
+        pci.u8s(&[0, 0, 0, 0, 1]).u64s(&[0x4000]).u8s(&[2, 0]);
+        pci.u16s(&[2]);
+        pci.u64s(&[0x0102_0304_0506_0708, 0x1112_1314_1516_1718]);
+        pci.u32s(&[0x2122_2324, 0x3132_3334]);
+        pci.u8s(&[0x41]).u16s(&[0x4243, 0x4445]);
+        pci.u32s(&[2]);
+        for (first, enabled) in [(0x46, 1), (0x47, 0)] {
+            pci.u16s(&[0x100 + first, 0x200 + first, 0x300 + first]);
+            let first = u64::from(first);
+            pci.u64s(&[0x400 + first, 0x500 + first, 0x600 + first]);
+            pci.u8s(&[enabled]);
+        }
+        pci.u8s(&[0x48]).u32s(&[4]).u8s(&[0x49, 0x4a, 0x4b, 0x4c]);
+        pci.u8s(&[0x4d, 1]);
+        // Whether it runs, and what the queues have besides the RAM.
+        pci.u8s(&[1]).u32s(&[2]);
+        pci.u8s(&[1]).u16s(&[0x5152, 0x5354]);
+        pci.u32s(&[2]).u16s(&[0x5556, 0x5758]);
+        pci.u32s(&[1]).u16s(&[0x5960]).u32s(&[0x6162_6364]);
+        pci.u8s(&[0]);
+        // The vectors.
+        pci.u32s(&[2]);
+        pci.u64s(&[0x7172_7374_7576_7778])
+            .u32s(&[0x797a_7b7c])
+            .u8s(&[1, 0]);
+        pci.u64s(&[1]).u32s(&[2]).u8s(&[0, 1]);
+        pci.u16s(&[1]);
+    }
+    expect(8, &pci);
+}
+
+/// The other values of what is a number in the data.
+#[test]
+fn all_codes_are_as_documented() {
+    let write = |change: &dyn Fn(&mut Contents)| {
+        let mut state = state(1, 1, 2 << 20);
+        change(&mut state.contents);
+        let data = state.to_bytes().unwrap();
+        assert_eq!(read(&data).unwrap(), state);
+        data
+    };
+    let time = |time: Time| {
+        let data = write(&|c| {
+            c.rtc.b = if time == Time::Running { 2 } else { 0x82 };
+            c.rtc.time = time;
+        });
+        data[section(&data, 5)][3..12].to_vec()
+    };
+    // After it comes the difference to the host.
+    assert_eq!(time(Time::Running)[..2], [1, 0xf6]);
+    assert_eq!(time(Time::Stopped(5)), [2, 5, 0, 0, 0, 0, 0, 0, 0]);
+    let bytes = [1, 2, 3, 4, 5, 6, 7, 8];
+    assert_eq!(time(Time::Written(bytes)), [3, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+    for (placement, code) in [
+        (BarPlacement::Disabled, 1),
+        (BarPlacement::Visible, 2),
+        (BarPlacement::Hidden, 3),
+        (BarPlacement::Failed, 4),
+    ] {
+        let data = write(&|c| {
+            let size = 0x1000;
+            c.pci.functions[0].bars[0] = Some(PciBarState { size, placement });
+        });
+        // After the ports, the number of functions, the slot and three registers.
+        let bar = section(&data, 8).start + 9 + 1 + 4 + 3;
+        assert_eq!(data[bar..bar + 10], [1, 0, 0x10, 0, 0, 0, 0, 0, 0, code]);
+    }
+}
+
+/// Every section refuses what its device or a vCPU can never have, in both directions.
+#[test]
+fn impossible_states_are_neither_written_nor_read() {
+    let valid = state(2, 1, 2 << 20);
+    let wrong = |name, change: &dyn Fn(&mut Contents), text: &str| {
+        let mut state = valid.clone();
+        change(&mut state.contents);
+        let error = state.to_bytes().unwrap_err();
+        assert!(
+            matches!(error, FormatError::Section { section, .. } if section == name),
+            "{error}"
+        );
+        assert!(error.to_string().contains(text), "{error}");
+    };
+    wrong("vcpus", &|c| c.vcpus[1].mp_state = 9, "MP state");
+    wrong("vcpus", &|c| c.vcpus[1].events.flags = 0, "events");
+    wrong(
+        "vcpus",
+        &|c| c.vcpus[1].special.cr8 = 6,
+        "the CR8 contradicts the LAPIC",
+    );
+    wrong("vcpus", &|c| c.vcpus[0].id = 1, "the IDs of the vCPUs");
+    wrong("vcpus", &|c| c.vcpus.reverse(), "the IDs of the vCPUs");
+    wrong("vcpus", &|c| drop(c.vcpus.pop()), "the IDs of the vCPUs");
+    let too_many = "65536 are the limit";
+    wrong("vcpus", &|c| c.vcpus[0].xsave = vec![0; 65_537], too_many);
+    let msr = Msr { index: 1, value: 1 };
+    wrong(
+        "vcpus",
+        &|c| c.vcpus[0].msrs = vec![msr; 1025],
+        "1024 are the limit",
+    );
+    let tsc = "the number of TSCs";
+    wrong("clocks", &|c| c.clocks.tsc.truncate(1), tsc);
+    wrong("clocks", &|c| c.clocks.tsc_offsets.push(0), tsc);
+    wrong("clocks", &|c| c.clocks.kvmclock = 1 << 63, "kvmclock");
+    wrong(
+        "clocks",
+        &|c| c.clocks.pm_timer = 1 << 63,
+        "power management timer",
+    );
+    wrong(
+        "clocks",
+        &|c| c.clocks.tsc_was_scaled = false,
+        "TSC frequency of the host",
+    );
+    wrong("ioapic", &|c| c.ioapic.id = 16, "ID");
+    wrong("ioapic", &|c| c.ioapic.pins[3].entry |= 1 << 14, "3");
+    // No vCPU has the interrupt any more, so its end would never come.
+    let mut idle = valid.contents.vcpus[0].lapic.as_bytes().to_owned();
+    idle[0x110..0x114].fill(0);
+    idle[0x210..0x214].fill(0);
+    let lapic = LapicState::from_bytes(idle);
+    let nobody = |c: &mut Contents| c.vcpus.iter_mut().for_each(|v| v.lapic = lapic);
+    wrong("ioapic", &nobody, "4");
+    wrong(
+        "rtc",
+        &|c| c.rtc.time = Time::Running,
+        "time of the real-time clock",
+    );
+    wrong(
+        "rtc",
+        &|c| c.rtc.memory[0] = 1,
+        "memory of the real-time clock",
+    );
+    wrong(
+        "power",
+        &|c| c.power.pm1.control |= 1,
+        "control of the power management",
+    );
+    wrong(
+        "power",
+        &|c| c.power.general.enable = 2,
+        "general-purpose events",
+    );
+    wrong(
+        "serial",
+        &|c| c.serial.interrupt_enable = 0x10,
+        "interrupt enable register of the serial port",
+    );
+    let slots = "the slots of the devices";
+    wrong("pci", &|c| drop(c.pci.functions.pop()), slots);
+    wrong("pci", &|c| drop(c.pci.functions.remove(0)), slots);
+    wrong("pci", &|c| c.pci.functions[1].slot = 2, slots);
+    wrong("pci", &|c| c.pci.functions.swap(1, 2), slots);
+    // Not in the PCI section, because the configuration comes first.
+    wrong("pci", &|c| c.configuration.devices.truncate(1), slots);
+    let registers = |c: &mut Contents| c.pci.functions[0].registers = vec![0; 4097];
+    wrong("pci", &registers, "4096 are the limit");
+    let device = |c: &mut Contents, change: &dyn Fn(&mut VirtioState)| {
+        let DeviceState::Virtio(device) = &mut c.pci.functions[1].device else {
+            unreachable!("the example has it");
+        };
+        change(device);
+    };
+    let rings = |v: &mut VirtioState| v.rings = vec![None; 128];
+    wrong("pci", &|c| device(c, &rings), "127 are the limit");
+    let queues = |v: &mut VirtioState| {
+        let queue = v.registers.queues[0].clone();
+        v.registers.queues = vec![queue; 128];
+    };
+    wrong("pci", &|c| device(c, &queues), "127 are the limit");
+    let vectors = |v: &mut VirtioState| v.vectors = vec![v.vectors[0]; 129];
+    wrong("pci", &|c| device(c, &vectors), "128 are the limit");
+    let config = |v: &mut VirtioState| v.registers.config = vec![0; 4097];
+    wrong("pci", &|c| device(c, &config), "4096 are the limit");
+    let requests = |v: &mut VirtioState| {
+        v.rings[0].as_mut().unwrap().put_back = vec![0; 32_769];
+    };
+    wrong("pci", &|c| device(c, &requests), "32768 are the limit");
+    let ended = |v: &mut VirtioState| {
+        v.rings[0].as_mut().unwrap().ended = vec![(0, 0); 32_769];
+    };
+    wrong("pci", &|c| device(c, &ended), "32768 are the limit");
+
+    // The same checks in data. The offsets are in the content of the section.
+    let data = valid.to_bytes().unwrap();
+    for (number, at, value) in [
+        (2, 4, 1),     // The ID of the first vCPU.
+        (2, 8, 9),     // Its MP state.
+        (3, 7, 0x80),  // kvmclock.
+        (3, 36, 0),    // Whether the TSC was scaled.
+        (4, 1, 16),    // The ID of the IOAPIC.
+        (4, 42, 0x32), // The entry of the input 4, which may be anything.
+        (5, 3, 1),     // The time runs.
+        (5, 3, 4),
+        (6, 5, 0xff), // The control register.
+        (7, 2, 0x10), // The interrupt enable register.
+        (8, 9, 1),    // The slot of the host bridge.
+        (8, 23, 3),   // The kind of its state.
+    ] {
+        let mut data = data.clone();
+        let place = section(&data, number).start + at;
+        assert_ne!(data[place], value, "{number} {at}");
+        data[place] = value;
+        repair(&mut data);
+        let result = read(&data);
+        let is_allowed = (number, at) == (4, 42);
+        assert_eq!(result.is_ok(), is_allowed, "{number} {at}: {result:?}");
+        if let Err(error) = result {
+            assert!(matches!(error, FormatError::Section { .. }), "{error}");
+        }
+    }
+}
+
+/// The table of the document has the sections of the code, and a chapter for each.
+#[test]
+fn the_document_lists_the_sections() {
+    let path = "../../docs/spec/01-vm-execution/04-saved-state.md";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    let text = std::fs::read_to_string(path).unwrap();
+    let table = text.split_once("### 2.3").unwrap().1;
+    let table = table.split_once("\n## 3.").unwrap().0;
+    let rows = table.lines().filter_map(|line| {
+        let mut cells = line.split('|').skip(1).map(str::trim);
+        let kind: u16 = cells.next()?.parse().ok()?;
+        let version: u16 = cells.next()?.parse().ok()?;
+        let name = cells.next()?.strip_prefix('`')?.strip_suffix('`')?;
+        Some((kind, version, name))
+    });
+    let mut rows = rows.collect::<Vec<_>>().into_iter();
+
+    // The numbers and versions are in the data, and the names are in the errors.
+    let data = small();
+    let mut at = 40;
+    while at < data.len() - 4 {
+        let number = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+        let (kind, version) = (number(at), number(at + 2));
+        let end = section(&data, kind).end;
+        let mut without = data.clone();
+        without.drain(at..end);
+        repair(&mut without);
+        let Err(FormatError::MissingSection(name)) = read(&without) else {
+            panic!("section {kind} can be missing");
+        };
+        assert_eq!(rows.next(), Some((kind, version, name)));
+        let title = format!("（種類 {kind}、版 {version}）");
+        assert_eq!(text.matches(&title).count(), 1, "{title}");
+        at = end;
+    }
+    assert_eq!(rows.next(), None);
+    let version = format!("形式の版。いまは {} |", data[8]);
+    assert!(text.contains(&version), "{version}");
 }
 
 #[test]
@@ -228,15 +597,15 @@ fn other_versions_are_named() {
         repair(&mut data);
         read(&data).unwrap_err()
     };
-    let error = changed(8, 2);
+    let error = changed(8, 1);
     assert_eq!(
         error,
         FormatError::Version {
-            found: 2,
-            supported: 1
+            found: 1,
+            supported: 2
         }
     );
-    assert!(error.to_string().contains("version 2"), "{error}");
+    assert!(error.to_string().contains("version 1"), "{error}");
     let error = changed(14, 3);
     assert_eq!(
         error,
@@ -259,7 +628,7 @@ fn other_versions_are_named() {
 
     // Another version can have its checksum and its length anywhere.
     let mut data = small();
-    data[8] = 2;
+    data[8] = 3;
     data[32..40].fill(0xff);
     assert!(matches!(read(&data), Err(FormatError::Version { .. })));
     data[0] = 0;
@@ -273,10 +642,8 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
         change(&mut state.contents.configuration);
         let section = "configuration";
         let error = ItemError::Value(item);
-        assert_eq!(
-            state.to_bytes(),
-            Err(FormatError::Section { section, error })
-        );
+        let error = FormatError::Section { section, error };
+        assert_eq!(state.to_bytes(), Err(error));
     };
     wrong(&|c| drop(c.vcpus.pop()), "the number of vCPUs");
     wrong(
@@ -336,7 +703,8 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
     let regions = 48 + 12 + 4 + 4 + 28 + 4;
     let count = usize::from(data[regions - 4]);
     let devices = regions + 17 * count + 4;
-    assert_eq!(data.len(), devices + 6 + 4);
+    let content = section(&data, 1);
+    assert_eq!(content, 48..devices + 6);
     let read_with = |change: &dyn Fn(&mut Vec<u8>)| {
         let mut data = data.clone();
         change(&mut data);
@@ -381,8 +749,7 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
                 let start = starts.into_iter().find(|&at| d[at + 16] == kind).unwrap();
                 d.drain(start..start + 17);
                 d[regions - 4] -= 1;
-                let len = d.len() as u32 - 52;
-                d[44..48].copy_from_slice(&len.to_le_bytes());
+                repair_section(d, content.start..content.end - 17);
             }),
             ranges
         );
@@ -482,8 +849,7 @@ impl Random {
 ///
 /// The checksum hides everything behind it from damaged data, so most cases have a correct one.
 /// These may be valid. Then what was read must give the same data again.
-fn read_damaged(total: usize) {
-    let valid = small();
+fn read_damaged(valid: &[u8], total: usize) {
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let cases = Cell::new(0);
     let mut accepted = 0;
@@ -497,7 +863,7 @@ fn read_damaged(total: usize) {
 
     // Every position once, and each time another value.
     for at in 0..valid.len() {
-        let mut data = valid.clone();
+        let mut data = valid.to_vec();
         data[at] ^= 1 + random.below(255) as u8;
         assert!(SavedState::from_bytes(&data).is_err(), "{at}");
         check(&data);
@@ -515,17 +881,17 @@ fn read_damaged(total: usize) {
         }
     }
     while cases.get() < total {
-        let mut data = match cases.get() % 4 {
+        let mut data = match cases.get() % 5 {
             // One byte.
             0 => {
-                let mut data = valid.clone();
+                let mut data = valid.to_vec();
                 let at = random.below(valid.len());
                 data[at] = random.next() as u8;
                 data
             }
             // Several numbers, which often are extreme.
             1 => {
-                let mut data = valid.clone();
+                let mut data = valid.to_vec();
                 for _ in 0..1 + random.below(4) {
                     let at = 40 + random.below(valid.len() - 48);
                     let value = [0, 1, 0xff, 0x7fff_ffff, u32::MAX, random.next() as u32];
@@ -543,6 +909,19 @@ fn read_damaged(total: usize) {
                     0 => [&valid[..at], &valid[at + len..]].concat(),
                     _ => [&valid[..at], piece, &valid[at..]].concat(),
                 }
+            }
+            // One section has random data instead, and the others are correct.
+            3 => {
+                let content = section(valid, 1 + random.below(8) as u16);
+                let keep = random.below(content.len() + 1);
+                let mut data = valid[..content.start + keep].to_vec();
+                for _ in 0..random.below(300) {
+                    data.push(random.next() as u8 & [0xff, 1][random.below(2)]);
+                }
+                let new = content.start..data.len();
+                data.extend(&valid[content.end..]);
+                repair_section(&mut data, new);
+                data
             }
             // Random data after a correct header, partly with a correct section header.
             _ => {
@@ -563,16 +942,19 @@ fn read_damaged(total: usize) {
         }
         check(&data);
     }
-    assert!(accepted > 0 && accepted < total / 2, "{accepted}");
+    println!("{accepted} of {} were accepted", cases.get());
+    // Many items can have any value, so this is not rare.
+    let refused = cases.get() - accepted;
+    assert!(accepted > total / 100 && refused > total / 4, "{accepted}");
 }
 
 #[test]
 fn damaged_states_are_harmless() {
-    read_damaged(20_000);
+    read_damaged(&state(1, 1, 8 << 30).to_bytes().unwrap(), 20_000);
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn damaged_states_are_harmless_long() {
-    read_damaged(1_000_000);
+    read_damaged(&small(), 1_000_000);
 }

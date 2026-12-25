@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::{Description, EVENT_INDEX, INDIRECT_DESCRIPTORS, VERSION_1};
 use crate::device_state::InvalidState;
 use crate::memory::GuestMemory;
+use crate::saved::format::record;
 use crate::virtqueue::{Ring, RingAddresses, Violation};
 
 /// Bits of the device status.
@@ -49,6 +50,11 @@ pub(super) mod common {
     pub(in super::super) const LEN: u64 = 0x38;
 }
 
+/// The most queues and the largest device configuration that a saved state can have. These are
+/// the limits of `VirtioPci::new`.
+pub(super) const MAX_QUEUES: usize = 127;
+const MAX_CONFIG: usize = 4096;
+
 /// The registers of a virtio device, for saving them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistersState {
@@ -79,6 +85,21 @@ pub struct RegistersState {
     pub generation_read: bool,
 }
 
+record!(RegistersState {
+    offered_features: u64,
+    driver_features: u64,
+    device_feature_select: u32,
+    driver_feature_select: u32,
+    status: u8,
+    config_vector: u16,
+    queue_select: u16,
+    queues: Vec<QueueRegistersState> [MAX_QUEUES],
+    isr: u8,
+    config: Vec<u8> [MAX_CONFIG],
+    generation: u8,
+    generation_read: bool,
+});
+
 /// The registers of a queue, for saving them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueRegistersState {
@@ -98,6 +119,16 @@ pub struct QueueRegistersState {
     /// Whether the driver has enabled it.
     pub enabled: bool,
 }
+
+record!(QueueRegistersState {
+    max_size: u16,
+    size: u16,
+    vector: u16,
+    descriptors: u64,
+    available: u64,
+    used: u64,
+    enabled: bool,
+});
 
 #[derive(Debug)]
 struct QueueRegisters {

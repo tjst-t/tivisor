@@ -32,9 +32,10 @@ use crate::bus::{BusEditor, BusError};
 use crate::config_space::{BAR_COUNT, ConfigSpace};
 use crate::device_state::InvalidState;
 use crate::msix::WrongVectorCount;
-use crate::pci::PciRoot;
+use crate::pci::{PciRoot, SLOTS};
 use crate::pci_layout::placement_after_restore;
 use crate::range_map::AddressRange;
+use crate::saved::format::{codes, record};
 use crate::virtio::VirtioState;
 
 /// A function whose whole state can be saved.
@@ -82,6 +83,11 @@ pub enum DeviceState {
     /// The state of a virtio device.
     Virtio(VirtioState),
 }
+
+codes!(DeviceState: u16 as "the kind of the state of a PCI device" {
+    Empty = 1,
+    Virtio(state: VirtioState) = 2,
+});
 
 /// Why a device has no state that can be saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +151,15 @@ pub struct PciState {
     pub functions: Vec<PciFunctionState>,
 }
 
+/// The largest configuration space, that of PCI Express.
+const MAX_CONFIG_SPACE: usize = 4096;
+
+record!(PciState {
+    config_address: u32,
+    reset_control: u8,
+    functions: Vec<PciFunctionState> [SLOTS],
+});
+
 /// The state of a function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PciFunctionState {
@@ -159,6 +174,13 @@ pub struct PciFunctionState {
     pub device: DeviceState,
 }
 
+record!(PciFunctionState {
+    slot: u8,
+    registers: Vec<u8> [MAX_CONFIG_SPACE],
+    bars: [Option<PciBarState>; BAR_COUNT],
+    device: DeviceState,
+});
+
 /// The state of a BAR. Its address is in the registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PciBarState {
@@ -167,6 +189,11 @@ pub struct PciBarState {
     /// Whether it responds.
     pub placement: BarPlacement,
 }
+
+record!(PciBarState {
+    size: u64,
+    placement: BarPlacement,
+});
 
 /// What became of a BAR (S-E4, S-E5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +207,13 @@ pub enum BarPlacement {
     /// The host refused to register it at this address. It is not tried again there.
     Failed,
 }
+
+codes!(BarPlacement: u8 as "what became of a BAR" {
+    Disabled = 1,
+    Visible = 2,
+    Hidden = 3,
+    Failed = 4,
+});
 
 /// Why the state of the bus could not be taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

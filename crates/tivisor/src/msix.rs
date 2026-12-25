@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use crate::config_space::{BarKind, ConfigSpace};
 use crate::interrupts::Interrupts;
 use crate::ioapic::Msi;
+use crate::saved::format::record;
 
 /// The largest number of vectors that a function can have here. PCI allows 2048, but all
 /// of them can be sent while the lock is held, and other vCPUs wait for it (D-32).
@@ -55,6 +56,13 @@ pub struct MsixVector {
     /// Whether an interrupt waits until it can be sent.
     pub pending: bool,
 }
+
+record!(MsixVector {
+    address: u64,
+    data: u32,
+    masked: bool,
+    pending: bool,
+});
 
 impl MsixVector {
     const RESET: Self = Self {

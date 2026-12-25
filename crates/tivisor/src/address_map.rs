@@ -415,7 +415,7 @@ impl Item for AddressMap {
         let regions = read_list(input, MAX_REGIONS)?.into_iter();
         let regions = regions.map(|SavedRegion { start, len, kind }| {
             let range = AddressRange::new(start, len).map_err(|_| WRONG)?;
-            Ok(Region { range, kind })
+            Ok::<_, ItemError>(Region { range, kind })
         });
         let regions = regions.collect::<Result<Vec<_>, _>>()?;
         let is_fixed = |region: &Region| FIXED_REGIONS.iter().any(|f| f.kind == region.kind);

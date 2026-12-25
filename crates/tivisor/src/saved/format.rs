@@ -10,12 +10,14 @@ use std::cell::Cell;
 use std::fmt;
 
 use super::{MachineVersion, SavedId};
+use crate::device_state::InvalidState;
+use crate::interrupts::IoapicStateError;
 
 const MAGIC: [u8; 8] = *b"TVSTATE\0";
 /// Changes whenever something changes that is not inside of a section.
 ///
 /// A test has the history of it.
-pub(super) const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 2;
 /// Magic number, version, machine, ID and length.
 pub(super) const HEADER_LEN: usize = 40;
 const CHECKSUM_LEN: usize = 4;
@@ -23,10 +25,19 @@ const CHECKSUM_LEN: usize = 4;
 const SECTION_HEADER_LEN: usize = 8;
 /// No VM needs so much. 255 vCPUs need about 4 MiB.
 const MAX_LEN: usize = 64 << 20;
-/// How much memory the lists of a state can need, in addition to the length of the sections.
-/// With the data themselves and everything else, that stays below the limit of the document:
-/// twice the length and 1 MiB.
+/// How much memory the lists of a state can need, in addition to what depends on the length of the
+/// data. Options without a value need it: with 31 devices of 127 queues, about 230 KiB.
 const EXTRA_MEMORY: usize = 512 << 10;
+
+/// How much memory all lists can need together.
+///
+/// The padding in memory makes some items a third larger than in the data, for example MSRs. The
+/// guest decides how many of them there are, so this must not be a fixed amount. With the data
+/// themselves and everything else, the sum stays below the limit of the document: three times
+/// the length and 1 MiB.
+pub(super) const fn memory_for(len: usize) -> usize {
+    len + len / 2 + EXTRA_MEMORY
+}
 
 /// Why data are not a saved state that this version can use.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +110,30 @@ pub enum ItemError {
     Memory,
     /// An item has a value that it can never have.
     Value(&'static str),
+    /// Two items can never have these values together.
+    Conflict(&'static str, &'static str),
+    /// A register of a device has a value that it can never have.
+    Device(InvalidState),
+    /// The IOAPIC can never have this state.
+    Ioapic(IoapicStateError),
+}
+
+impl From<&'static str> for ItemError {
+    fn from(item: &'static str) -> Self {
+        Self::Value(item)
+    }
+}
+
+impl From<InvalidState> for ItemError {
+    fn from(e: InvalidState) -> Self {
+        Self::Device(e)
+    }
+}
+
+impl From<IoapicStateError> for ItemError {
+    fn from(e: IoapicStateError) -> Self {
+        Self::Ioapic(e)
+    }
 }
 
 impl fmt::Display for FormatError {
@@ -157,6 +192,16 @@ impl fmt::Display for ItemError {
             }
             Self::Memory => write!(f, "needs too much memory for its length"),
             Self::Value(item) => write!(f, "has an impossible value: {item}"),
+            Self::Conflict(one, other) => {
+                write!(
+                    f,
+                    "has impossible values: the {one} contradicts the {other}"
+                )
+            }
+            Self::Device(InvalidState { device, item }) => {
+                write!(f, "has an impossible value: {item} of the {device}")
+            }
+            Self::Ioapic(e) => write!(f, "has an impossible value: {e}"),
         }
     }
 }
@@ -216,7 +261,7 @@ macro_rules! integers {
         }
     )+};
 }
-integers!(u8, u16, u32, u64);
+integers!(u8, u16, u32, u64, i64, i128);
 
 impl Item for bool {
     const MIN_LEN: usize = 1;
@@ -245,6 +290,20 @@ impl<T: Item> Item for Option<T> {
 
     fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
         bool::read(input)?.then(|| T::read(input)).transpose()
+    }
+}
+
+/// One value after the other.
+impl<A: Item, B: Item> Item for (A, B) {
+    const MIN_LEN: usize = A::MIN_LEN + B::MIN_LEN;
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
+        self.0.write(out)?;
+        self.1.write(out)
+    }
+
+    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
+        Ok((A::read(input)?, B::read(input)?))
     }
 }
 
@@ -318,8 +377,9 @@ pub(crate) fn read_list<T: Item>(input: &mut Reader<'_>, max: usize) -> Result<V
 /// } check Type::check);
 /// ```
 ///
-/// `check` is optional. It is a function from `&Type` to `Result<(), &'static str>`, where the
-/// text names what is wrong. It runs in both directions, after the checks of the fields.
+/// `check` is optional. It is a function from `&Type` to `Result<(), E>`. `E` can be a text that
+/// names what is wrong, or anything else that becomes an [`ItemError`]. It runs in both
+/// directions, after the checks of the fields.
 ///
 /// If the list has all fields of a struct of the KVM API, in their order and with the padding,
 /// the bytes are the same as in the memory of the kernel.
@@ -344,7 +404,7 @@ macro_rules! record {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::saved::ItemError> {
                 let Self { $($field),+ } = self;
                 $($crate::saved::format::record!(@write out, $field $(, $max)?);)+
-                $($check(self).map_err($crate::saved::ItemError::Value)?;)?
+                $($check(self).map_err($crate::saved::ItemError::from)?;)?
                 Ok(())
             }
 
@@ -354,7 +414,7 @@ macro_rules! record {
                 let record = Self {
                     $($field: $crate::saved::format::record!(@read input, $type $(, $max)?)),+
                 };
-                $($check(&record).map_err($crate::saved::ItemError::Value)?;)?
+                $($check(&record).map_err($crate::saved::ItemError::from)?;)?
                 Ok(record)
             }
         }
@@ -362,21 +422,31 @@ macro_rules! record {
 }
 pub(crate) use record;
 
-/// Makes an enum without data an [`Item`]. The text describes it in errors.
+/// Makes an enum an [`Item`]: a number, and then the data of the variant, if it has any. The text
+/// describes the number in errors.
 ///
 /// ```text
-/// codes!(Type: u8 as "kind of something" { First = 1, Second = 2 });
+/// codes!(Type: u8 as "kind of something" {
+///     First = 1,
+///     Second(name: DataType) = 2,
+/// });
 /// ```
 macro_rules! codes {
-    ($type:ty: $int:ty as $name:literal { $($variant:ident = $code:literal),+ $(,)? }) => {
+    ($type:ty: $int:ty as $name:literal {
+        $($variant:ident $(($value:ident: $item:ty))? = $code:literal),+ $(,)?
+    }) => {
         impl $crate::saved::format::Item for $type {
             const MIN_LEN: usize = size_of::<$int>();
 
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::saved::ItemError> {
-                let code: $int = match self {
-                    $(Self::$variant => $code),+
-                };
-                $crate::saved::format::Item::write(&code, out)
+                match self {
+                    $(Self::$variant $(($value))? => {
+                        let code: $int = $code;
+                        $crate::saved::format::Item::write(&code, out)?;
+                        $(<$item as $crate::saved::format::Item>::write($value, out)?;)?
+                    })+
+                }
+                Ok(())
             }
 
             #[deny(unreachable_patterns)]
@@ -384,7 +454,9 @@ macro_rules! codes {
                 input: &mut $crate::saved::format::Reader<'_>,
             ) -> Result<Self, $crate::saved::ItemError> {
                 match <$int as $crate::saved::format::Item>::read(input)? {
-                    $($code => Ok(Self::$variant),)+
+                    $($code => Ok(Self::$variant $((
+                        <$item as $crate::saved::format::Item>::read(input)?
+                    ))?),)+
                     _ => Err($crate::saved::ItemError::Value($name)),
                 }
             }
@@ -412,15 +484,17 @@ pub(crate) trait Sections: Sized {
     fn read(found: &FoundSections<'_>) -> Result<Self, FormatError>;
 }
 
-/// Makes each field of a struct a section. Each field needs an [`Item`].
+/// Makes each field of a struct a section. The types are as in [`record`].
 ///
 /// ```text
-/// sections!(Type { field: FieldType = 1, version 1 });
+/// sections!(Type { field: FieldType = 1, version 1; list: Vec<u64> [100] = 2, version 1 });
 /// ```
 ///
 /// The number is the type of the section, and its name is the name of the field.
 macro_rules! sections {
-    ($type:ty { $($field:ident: $item:ty = $kind:literal, version $version:literal);+ $(;)? }) => {
+    ($type:ty { $(
+        $field:ident: $item:ty $([$max:expr])? = $kind:literal, version $version:literal
+    );+ $(;)? }) => {
         impl $crate::saved::format::Sections for $type {
             const TYPES: &'static [$crate::saved::format::SectionType] = &[$(
                 $crate::saved::format::SectionType {
@@ -433,7 +507,10 @@ macro_rules! sections {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::saved::FormatError> {
                 let Self { $($field),+ } = self;
                 let mut types = Self::TYPES.iter();
-                $($crate::saved::format::write_section(types.next(), $field, out)?;)+
+                $($crate::saved::format::write_section(types.next(), out, |out| {
+                    $crate::saved::format::record!(@write out, $field $(, $max)?);
+                    Ok(())
+                })?;)+
                 Ok(())
             }
 
@@ -442,7 +519,9 @@ macro_rules! sections {
             ) -> Result<Self, $crate::saved::FormatError> {
                 let mut types = Self::TYPES.iter();
                 Ok(Self {
-                    $($field: found.read::<$item>(types.next())?),+
+                    $($field: found.read(types.next(), |input| {
+                        Ok($crate::saved::format::record!(@read input, $item $(, $max)?))
+                    })?),+
                 })
             }
         }
@@ -452,15 +531,15 @@ pub(crate) use sections;
 
 pub(crate) fn write_section(
     section: Option<&SectionType>,
-    item: &impl Item,
     out: &mut Vec<u8>,
+    write: impl FnOnce(&mut Vec<u8>) -> Result<(), ItemError>,
 ) -> Result<(), FormatError> {
     let section = section.expect("there is a type for each field");
     out.extend(section.kind.to_le_bytes());
     out.extend(section.version.to_le_bytes());
     let len_at = out.len();
     out.extend([0; 4]);
-    item.write(out).map_err(|error| FormatError::Section {
+    write(out).map_err(|error| FormatError::Section {
         section: section.name,
         error,
     })?;
@@ -480,7 +559,7 @@ pub(crate) struct FoundSections<'a> {
 impl<'a> FoundSections<'a> {
     /// Finds the sections in `data`, which must have nothing else.
     pub(super) fn new(mut data: &'a [u8], types: &[SectionType]) -> Result<Self, FormatError> {
-        let memory = Cell::new(data.len() + EXTRA_MEMORY);
+        let memory = Cell::new(memory_for(data.len()));
         let mut found: Vec<(SectionType, _)> = Vec::with_capacity(types.len());
         while !data.is_empty() {
             let (header, rest) = data
@@ -515,7 +594,17 @@ impl<'a> FoundSections<'a> {
         })
     }
 
-    pub(crate) fn read<T: Item>(&self, section: Option<&SectionType>) -> Result<T, FormatError> {
+    /// How many bytes can still be allocated.
+    #[cfg(test)]
+    pub(super) fn memory(&self) -> usize {
+        self.memory.get()
+    }
+
+    pub(crate) fn read<T>(
+        &self,
+        section: Option<&SectionType>,
+        read: impl FnOnce(&mut Reader<'_>) -> Result<T, ItemError>,
+    ) -> Result<T, FormatError> {
         let section = section.expect("there is a type for each field");
         let found = self.list.iter().find(|(known, _)| known == section);
         let (_, content) = found.ok_or(FormatError::MissingSection(section.name))?;
@@ -523,7 +612,7 @@ impl<'a> FoundSections<'a> {
             data: content,
             memory: self.memory.get(),
         };
-        let item = T::read(&mut input).and_then(|item| match input.data {
+        let item = read(&mut input).and_then(|item| match input.data {
             [] => Ok(item),
             _ => Err(ItemError::ExtraData),
         });

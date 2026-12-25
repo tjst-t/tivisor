@@ -3,8 +3,9 @@
 //! It is taken while the device is stopped, so no I/O is in flight, and all data and status
 //! bytes are in RAM. What the guest can still wait for is in [`VirtioState::rings`].
 
-use super::registers::RegistersState;
-use crate::msix::MsixVector;
+use super::registers::{MAX_QUEUES, RegistersState};
+use crate::msix::{MAX_VECTORS, MsixVector};
+use crate::saved::format::{codes, record};
 use crate::virtqueue::QueueState;
 
 /// Everything about a device that is neither in the configuration space nor in RAM.
@@ -26,6 +27,19 @@ pub struct VirtioState {
     pub backend: BackendState,
 }
 
+/// One for each queue, and one for changes of the configuration.
+const MAX_SAVED_VECTORS: usize = MAX_QUEUES + 1;
+/// Another number would need a new version of the section with the PCI devices.
+const _: () = assert!(MAX_SAVED_VECTORS == MAX_VECTORS as usize);
+
+record!(VirtioState {
+    registers: RegistersState,
+    running: bool,
+    rings: Vec<Option<QueueState>> [MAX_QUEUES],
+    vectors: Vec<MsixVector> [MAX_SAVED_VECTORS],
+    backend: BackendState,
+});
+
 /// The state that belongs to a kind of device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -33,3 +47,7 @@ pub enum BackendState {
     /// The device has nothing more to save.
     Empty,
 }
+
+codes!(BackendState: u16 as "the kind of the state of a virtio device" {
+    Empty = 1,
+});

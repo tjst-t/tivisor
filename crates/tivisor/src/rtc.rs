@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::device_state::InvalidState;
+use crate::saved::format::{codes, record};
 
 /// Port that selects a register. The next port accesses that register.
 pub(crate) const PORT: u16 = 0x70;
@@ -172,6 +173,12 @@ pub enum Time {
     Written([u8; 8]),
 }
 
+codes!(Time: u8 as "whether the clock runs" {
+    Running = 1,
+    Stopped(seconds: i64) = 2,
+    Written(bytes: [u8; 8]) = 3,
+});
+
 /// The part with a battery. It has to survive a reset of the VM (S-L3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Battery {
@@ -215,6 +222,16 @@ pub struct RtcState {
     /// does not need it. It tells how much time has passed since then.
     pub host_time: i128,
 }
+
+record!(RtcState {
+    index: u8,
+    a: u8,
+    b: u8,
+    time: Time,
+    offset: i128,
+    memory: [u8; 128],
+    host_time: i128,
+} check |state: &RtcState| Registers::from_state(state).map(drop));
 
 /// The registers. `now` is always the time of the host, in nanoseconds since
 /// 1970.

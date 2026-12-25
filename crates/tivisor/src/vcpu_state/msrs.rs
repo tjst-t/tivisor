@@ -36,6 +36,7 @@ use kvm_bindings::{CpuId, Msrs, kvm_msr_entry};
 use kvm_ioctls::VcpuFd;
 
 use super::StateError;
+use crate::saved::format::record;
 
 const TSC: u32 = 0x10;
 const TSC_ADJUST: u32 = 0x3b;
@@ -101,6 +102,11 @@ pub struct Msr {
     /// Its value.
     pub value: u64,
 }
+
+record!(Msr {
+    index: u32,
+    value: u64,
+});
 
 /// Which MSRs of a vCPU are saved, in the order in which they are written.
 #[derive(Debug)]

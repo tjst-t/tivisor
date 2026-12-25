@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering, fence};
 
 use crate::memory::{GuestMemory, Segments};
+use crate::saved::format::record;
 pub(crate) use budget::DataBudget;
 use budget::Place;
 pub(crate) use request::{Completion, KernelBuffers, Request, Unprocessed, Written};
@@ -334,6 +335,11 @@ pub struct Position {
     pub next_used: u16,
 }
 
+record!(Position {
+    next_available: u16,
+    next_used: u16,
+});
+
 /// Everything about a stopped queue that is not in RAM.
 ///
 /// The guest waits for the requests of both lists, and has added nothing with the same
@@ -350,6 +356,15 @@ pub struct QueueState {
     /// write for them is in RAM already.
     pub ended: Vec<(u16, u32)>,
 }
+
+/// The largest queue that the virtio specification allows.
+const MAX_SAVED_REQUESTS: usize = 1 << 15;
+
+record!(QueueState {
+    position: Position,
+    put_back: Vec<u16> [MAX_SAVED_REQUESTS],
+    ended: Vec<(u16, u32)> [MAX_SAVED_REQUESTS],
+});
 
 /// A request that the device returned to the queue, and that is taken again first.
 #[derive(Debug, Clone, Copy)]
