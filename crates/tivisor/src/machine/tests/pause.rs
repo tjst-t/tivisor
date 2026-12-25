@@ -1098,7 +1098,8 @@ fn a_resume_during_a_reset_waits_for_the_next_vm() {
     let resume = resume_elsewhere();
     assert!(handle.end());
     assert_eq!(resume.join().unwrap(), Err(Ended));
-    build.send(()).unwrap();
+    // If the end came before the reset, no other VM is built, and nobody receives this.
+    let _ = build.send(());
     assert_requested(&result);
 
     let events: Vec<_> = events
