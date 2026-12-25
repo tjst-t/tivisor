@@ -3,7 +3,7 @@
 use std::fmt;
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use super::in_flight::KeepVm;
@@ -19,8 +19,8 @@ use crate::memory::GuestMemory;
 use crate::msix::{Msix, MsixPlace};
 use crate::on_panic;
 use crate::pci::{
-    DeviceNotRestored, DeviceState, FailureReporter, IoCompletion, PciFunction, Saveable,
-    SlowOperations, StopCompletion,
+    DeviceNotRestored, DeviceNotSaved, DeviceState, FailureReporter, IoCompletion, PciFunction,
+    Saveable, SlowOperations, StopCompletion,
 };
 use crate::range_map::AddressRange;
 use crate::virtqueue::{Batch, Queue, QueueOptions, QueueState, Ring};
@@ -205,9 +205,58 @@ struct Core {
     registers: Mutex<Registers>,
     signal: Signal,
     io: IoTracker,
-    failures: OnceLock<FailureReporter>,
-    /// A failure from before `failures` was set, which only a restore can cause.
-    early_failure: Mutex<Option<String>>,
+    failures: Failures,
+}
+
+/// Where the device reports its failures. They can come before the control thread is known,
+/// because a restore can find one.
+///
+/// One lock protects both, so a failure is never recorded after the record was read.
+#[derive(Default)]
+pub(super) struct Failures(Mutex<Reporter>);
+
+enum Reporter {
+    /// The last failure until now.
+    Missing(Option<String>),
+    Known(FailureReporter),
+}
+
+impl Default for Reporter {
+    fn default() -> Self {
+        Self::Missing(None)
+    }
+}
+
+impl Failures {
+    /// Also reports what has happened before.
+    pub(super) fn connect(&self, reporter: FailureReporter) {
+        let mut failures = lock(&self.0);
+        if let Reporter::Missing(Some(error)) = &mut *failures {
+            reporter.report(std::mem::take(error));
+        }
+        *failures = Reporter::Known(reporter);
+    }
+
+    pub(super) fn report(&self, error: &dyn fmt::Display) {
+        match &mut *lock(&self.0) {
+            Reporter::Known(reporter) => reporter.report(error.to_string()),
+            Reporter::Missing(last) => *last = Some(error.to_string()),
+        }
+    }
+
+    /// The guest has reset the device.
+    fn recovered(&self) {
+        match &mut *lock(&self.0) {
+            Reporter::Known(reporter) => reporter.recovered(),
+            Reporter::Missing(last) => *last = None,
+        }
+    }
+
+    /// Whether another thread could change something now.
+    #[cfg(test)]
+    pub(super) fn is_unlocked(&self) -> bool {
+        self.0.try_lock().is_ok()
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -232,16 +281,14 @@ impl Core {
             self.msix.discard_pending();
             match result {
                 Ok(()) => {
-                    if let Some(failures) = self.failures.get() {
-                        failures.recovered();
-                    }
+                    self.failures.recovered();
                     // Only now may the guest see the end of the reset (S-Q4).
                     self.registers().reset();
                 }
                 Err(_) => {
                     engine.unusable = true;
                     self.registers().refuse_reset();
-                    self.report(&Fault::ResetFailed);
+                    self.failures.report(&Fault::ResetFailed);
                 }
             }
         }
@@ -274,30 +321,35 @@ impl Core {
         }
     }
 
-    /// The state, if the device is stopped and nothing is left to do.
-    fn state(&self) -> Option<VirtioState> {
+    /// The state, if the device is stopped and the control thread has nothing left to do.
+    fn state(&self) -> Result<VirtioState, DeviceNotSaved> {
         let engine = &mut *self.engine.lock();
-        if !matches!(engine.pause, Pause::Stopped) || engine.resetting {
-            return None;
+        if !matches!(engine.pause, Pause::Stopped) {
+            return Err(DeviceNotSaved::NotStopped);
         }
-        let registers = self.registers().state()?;
+        let registers = self.registers().state();
+        let registers = registers.filter(|_| !engine.resetting);
+        let registers = registers.ok_or(DeviceNotSaved::Changing)?;
         let running = matches!(engine.state, State::Running);
         let rings = if running {
             let states = engine.queues.list.iter().map(|queue| match queue {
                 Some(queue) => queue.state().map(Some),
                 None => Some(None),
             });
-            states.collect::<Option<_>>()?
+            let states = states.collect::<Option<_>>();
+            // A stopped device has no requests.
+            states.ok_or(DeviceNotSaved::Bug)?
         } else {
             vec![None; registers.queues.len()]
         };
-        Some(VirtioState {
+        let backend = contain(|| engine.backend.state()).ok().flatten();
+        Ok(VirtioState {
             registers,
             running,
             rings,
             vectors: self.msix.vectors(),
-            // A panic is like an answer that does not come.
-            backend: contain(|| engine.backend.state()).ok()??,
+            // `VirtioPci::new` has got an answer.
+            backend: backend.ok_or(DeviceNotSaved::Bug)?,
         })
     }
 
@@ -344,7 +396,8 @@ impl Core {
             Some(start) if *running => self.restore_queues(engine, start, rings)?,
             Some(start) => engine.state = State::Starting(start),
             None if registers.status & registers::NEEDS_RESET != 0 => {
-                self.report_text("the device had failed before the VM was saved".into());
+                self.failures
+                    .report(&"the device had failed before the VM was saved");
             }
             None => {}
         }
@@ -386,12 +439,7 @@ impl Core {
 
     fn connect(&self, failures: FailureReporter) {
         self.engine.lock().backend.connect(&failures);
-        // The control thread connects each function only once.
-        let _ = self.failures.set(failures);
-        let early = lock(&self.early_failure).take();
-        if let Some(error) = early {
-            self.report_text(error);
-        }
+        self.failures.connect(failures);
     }
 
     /// Stops the device until the guest resets it (S-Q5). The driver gets an interrupt if it
@@ -407,18 +455,7 @@ impl Core {
         if started {
             self.config_interrupt();
         }
-        self.report(fault);
-    }
-
-    fn report(&self, fault: &Fault) {
-        self.report_text(fault.to_string());
-    }
-
-    fn report_text(&self, error: String) {
-        match self.failures.get() {
-            Some(failures) => failures.report(error),
-            None => *lock(&self.early_failure) = Some(error),
-        }
+        self.failures.report(fault);
     }
 
     /// Tells the driver that the configuration or the status has changed. Called with the
@@ -771,8 +808,7 @@ impl VirtioPci {
                 registers: Mutex::new(Registers::new(description, vectors)),
                 signal,
                 io,
-                failures: OnceLock::new(),
-                early_failure: Mutex::default(),
+                failures: Failures::default(),
             })
         })?;
         let has_state = core.engine.lock().backend.state().is_some();
@@ -855,7 +891,7 @@ impl VirtioPci {
                         registers.set_needs_reset();
                         // With the lock, so that this does not come after a reset by another
                         // vCPU, which ends the failure.
-                        self.core.report(&violation.into());
+                        self.core.failures.report(&Fault::from(violation));
                     }
                 }
             }
@@ -1057,7 +1093,7 @@ impl Saveable for VirtioPci {
         &self.space
     }
 
-    fn state(&self) -> Option<DeviceState> {
+    fn state(&self) -> Result<DeviceState, DeviceNotSaved> {
         self.core.state().map(DeviceState::Virtio)
     }
 

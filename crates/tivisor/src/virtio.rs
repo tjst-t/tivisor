@@ -191,6 +191,11 @@ pub(crate) trait Backend: Send {
     /// Prepares for the features that the driver chose. This runs on the control thread, or on
     /// the thread that lets the devices continue if the driver started the device while they
     /// were stopped. It must not wait for I/O. An error stops the device.
+    ///
+    /// A restore calls this too, on another thread and before [`Self::set_state`]. The old VM
+    /// can still run then and use the same disk or network, and it continues if the restore
+    /// fails later. So this must not change anything on the host that outlives the device or
+    /// that somebody else can notice. An error ends the restore.
     fn start(&mut self, features: u64, operations: &mut SlowOperations) -> io::Result<()> {
         let _ = (features, operations);
         Ok(())

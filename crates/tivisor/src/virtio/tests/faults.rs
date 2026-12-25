@@ -265,13 +265,44 @@ fn a_device_whose_reset_fails_never_works_again() {
     assert_eq!(machine.end().0, ControlEnd::Unused);
 }
 
+struct Nobody;
+
+impl Wake for Nobody {
+    fn wake(&self) {}
+}
+
+/// The control thread can become known at any time while a device reports a failure.
+#[test]
+fn no_failure_is_lost_while_the_device_is_connected() {
+    /// Is formatted in the middle of the report. If somebody could connect then, this does.
+    struct Error<'a>(&'a pci::Failures, FailureReporter);
+    impl fmt::Display for Error<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            if self.0.is_unlocked() {
+                self.0.connect(self.1.clone());
+            }
+            write!(f, "an error")
+        }
+    }
+    let all = ReportedFailures::default();
+    let reporter = all.reporter(SLOT, Weak::<Nobody>::new());
+    let reported = || -> Vec<_> {
+        let list = all.take(|_| true).into_iter();
+        list.map(|(_, error, _)| error).collect()
+    };
+    let failures = pci::Failures::default();
+    let error = Error(&failures, reporter.clone());
+    failures.report(&error);
+    assert_eq!(reported(), [""; 0]);
+    failures.connect(reporter.clone());
+    assert_eq!(reported(), ["an error"]);
+    failures.report(&error);
+    assert_eq!(reported(), ["an error"]);
+}
+
 /// The operator does not have to know about a failure that is already over.
 #[test]
 fn a_reset_ends_a_failure() {
-    struct Nobody;
-    impl Wake for Nobody {
-        fn wake(&self) {}
-    }
     let failures = ReportedFailures::default();
     let mut disk = LoneDisk::started();
     let nobody = Weak::<Nobody>::new();

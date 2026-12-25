@@ -240,6 +240,10 @@ fn move_often(moves: usize) {
         assert_eq!(other.wait_for_used(), (0, 64));
     }
     println!("nothing left, put back, ended, not at the beginning of the ring: {kinds:?}");
+    // This depends on the speed of the threads, so it is no failure.
+    if kinds.contains(&0) {
+        println!("NOT TESTED: a kind of state did not occur");
+    }
     let mut guest = Guest::from_parts(machine.first(), parts);
     guest.device.notify(0);
     wait_until("all requests", || {
@@ -342,6 +346,60 @@ fn each_queue_gets_one_interrupt_after_a_move() {
         assert_eq!(all(device), (vec![], 0, 0));
         assert_eq!(machine.device(SLOT + 1).messages(), []);
     }
+}
+
+/// The driver has not read the ISR status yet, so it must find the same in the new VM.
+#[test]
+fn the_isr_status_moves_too() {
+    for isr in 1..=3 {
+        let (machine, state, devices) = two_devices();
+        let device = machine.first();
+        device.enable_pci();
+        device.negotiate(VERSION_1);
+        let mut queue = device.enable_queue(0, 8);
+        device.set_status(RUNNING);
+        if isr & 1 != 0 {
+            queue.offer_buffer(0, 64);
+            device.notify(0);
+            wait_until("the request", || state.in_flight() == 1);
+            state.finish_one();
+            queue.wait_for_used();
+        }
+        if isr & 2 != 0 {
+            machine.functions[0].change_config(|config| config[0] = 7);
+        }
+        // The stop waits until the device has set the status.
+        let mut saved = save(machine, devices);
+        assert_eq!(disk(&mut saved).registers.isr, isr);
+        let moved = restore(&saved);
+        let device = moved.machine.first();
+        assert_eq!(device.read8(pci::ISR), isr);
+        // Reading has cleared it.
+        assert_eq!(device.read8(pci::ISR), 0);
+        moved.restored.resume();
+        assert_eq!(device.read8(pci::ISR), 1);
+    }
+}
+
+/// The driver has masked a vector, and the device has to send its interrupt later.
+#[test]
+fn pending_interrupts_move_too() {
+    let (machine, _, devices) = two_devices();
+    let device = machine.first();
+    device.start();
+    device.write32(pci::VECTOR_TABLE + 12, 1);
+    machine.functions[0].change_config(|config| config[0] = 7);
+    assert_eq!(device.read32(pci::PENDING_BITS), 0b001);
+    assert_eq!(device.messages(), []);
+    let moved = restore(&save(machine, devices));
+    let device = moved.machine.first();
+    assert_eq!(device.read32(pci::PENDING_BITS), 0b001);
+    moved.restored.resume();
+    // Only the queue gets an interrupt because of the move.
+    assert_eq!(device.messages(), [0x41]);
+    device.write32(pci::VECTOR_TABLE + 12, 0);
+    assert_eq!(device.messages(), [0x40]);
+    assert_eq!(device.read32(pci::PENDING_BITS), 0);
 }
 
 /// An error after the restore of the devices ends the new VM. The old one can still use the
@@ -577,6 +635,8 @@ fn wrong_indexes_in_ram_stop_only_their_device() {
         machine.device(SLOT + 1).read_random(&mut other);
     }
     println!("failed, continued: {kinds:?}");
+    // The numbers are the same each time.
+    assert!(kinds.iter().all(|&count| count >= 50));
     drop(parts);
 }
 
@@ -764,12 +824,12 @@ fn only_stopped_devices_have_a_state() {
     // The control thread does not know about this reset yet.
     let change = machine.functions[0].bar_write(pci::BAR, common::STATUS, &[0]);
     let error = machine.handle.pci_state();
-    assert_eq!(error, Err(PciNotSaved::NotStopped { slot: SLOT }));
+    assert_eq!(error, Err(PciNotSaved::Changing));
     machine.finish(change);
     assert!(machine.handle.pci_state().is_ok());
     state.panic_in("state");
     let error = machine.handle.pci_state();
-    assert_eq!(error, Err(PciNotSaved::NotStopped { slot: SLOT }));
+    assert_eq!(error, Err(PciNotSaved::Bug { slot: SLOT }));
     drop(stopped);
 
     let (disk, state) = Disk::device();
@@ -805,6 +865,8 @@ fn random_states_do_no_harm() {
         moved.machine.first().reset();
     }
     println!("{restored} of 2000 were possible");
+    // The numbers are the same each time.
+    assert!((200..1800).contains(&restored));
 }
 
 fn change_randomly(state: &mut VirtioState, random: &mut Random) {

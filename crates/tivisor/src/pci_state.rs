@@ -4,8 +4,10 @@
 //! while all vCPUs are paused. In the new VM, four steps follow each other, and the types leave
 //! no other order:
 //!
-//! 1. [`PciRoot::restore`] checks the state and sets the registers of all functions. No
-//!    function is asked to do anything, and the guest could not reach any of them.
+//! 1. [`PciRoot::restore`] checks the state and sets the registers of all functions. A virtio
+//!    device that was running also prepares for its driver here (`Backend::start`), while the
+//!    old VM can still use the same disk or network. So this must not change anything on the
+//!    host. The guest could not reach any function.
 //! 2. [`RestoredPci::attach`] updates the layout once, without a vCPU that asks for it. Only
 //!    here do the BARs respond, and the functions learn that they are bus masters. They still
 //!    do nothing.
@@ -40,9 +42,9 @@ pub trait Saveable {
     /// function about it.
     fn config_space(&self) -> &Mutex<ConfigSpace>;
 
-    /// The state that is not in the configuration space. `None` if the function is not stopped
+    /// The state that is not in the configuration space. The function must be stopped
     /// ([`PciFunction::stop`](crate::pci::PciFunction::stop)).
-    fn state(&self) -> Option<DeviceState>;
+    fn state(&self) -> Result<DeviceState, DeviceNotSaved>;
 
     /// Continues with a state in a new VM. The configuration space is restored already, but the
     /// function may not act as a bus master before
@@ -58,8 +60,8 @@ impl Saveable for Mutex<ConfigSpace> {
         self
     }
 
-    fn state(&self) -> Option<DeviceState> {
-        Some(DeviceState::Empty)
+    fn state(&self) -> Result<DeviceState, DeviceNotSaved> {
+        Ok(DeviceState::Empty)
     }
 
     fn set_state(&self, state: &DeviceState) -> Result<(), DeviceNotRestored> {
@@ -78,6 +80,18 @@ pub enum DeviceState {
     Empty,
     /// The state of a virtio device.
     Virtio(VirtioState),
+}
+
+/// Why a device has no state that can be saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeviceNotSaved {
+    /// The device is not stopped.
+    NotStopped,
+    /// The guest has written a register, and the control thread has not handled it yet.
+    Changing,
+    /// The VMM has a bug: the device panicked, for example.
+    Bug,
 }
 
 /// Why the state of a device cannot be restored.
@@ -184,9 +198,14 @@ pub enum PciNotSaved {
         /// The slot.
         slot: u8,
     },
-    /// The layout does not agree with the registers yet, or a vCPU waits for a change or for the
-    /// end of I/O. So not all vCPUs are paused.
+    /// The layout or a device does not agree with the registers yet, or a vCPU waits for a
+    /// change or for the end of I/O. So not all vCPUs are paused.
     Changing,
+    /// The device in this slot gave no state because of a bug of the VMM, such as a panic.
+    Bug {
+        /// The slot.
+        slot: u8,
+    },
 }
 
 impl fmt::Display for PciNotSaved {
@@ -201,6 +220,10 @@ impl fmt::Display for PciNotSaved {
                 write!(f, "the device in PCI slot {slot} has not stopped")
             }
             Self::Changing => write!(f, "the guest is still changing the PCI devices"),
+            Self::Bug { slot } => write!(
+                f,
+                "the device in PCI slot {slot} gave no state, which is a bug of the VMM"
+            ),
         }
     }
 }
@@ -435,7 +458,11 @@ fn lock(function: &dyn Saveable) -> std::sync::MutexGuard<'_, ConfigSpace> {
 pub(crate) fn state(root: &PciRoot, placement: &Placement) -> Result<PciState, PciNotSaved> {
     let functions = saveable(root).map_err(|slot| PciNotSaved::NotSaveable { slot })?;
     let functions = functions.into_iter().map(|(slot, function)| {
-        let device = function.state().ok_or(PciNotSaved::NotStopped { slot })?;
+        let device = function.state().map_err(|e| match e {
+            DeviceNotSaved::NotStopped => PciNotSaved::NotStopped { slot },
+            DeviceNotSaved::Changing => PciNotSaved::Changing,
+            DeviceNotSaved::Bug => PciNotSaved::Bug { slot },
+        })?;
         let mut state = PciFunctionState::of(slot, &lock(function), device);
         for (index, bar) in (0..).zip(&mut state.bars) {
             if let Some(bar) = bar {
@@ -458,8 +485,8 @@ pub(crate) fn state(root: &PciRoot, placement: &Placement) -> Result<PciState, P
     })
 }
 
-/// The functions of a new VM, whose registers have the saved values. Nothing else has
-/// happened: no function knows about it, and the guest reaches none of them.
+/// The functions of a new VM, which have the saved state. They do nothing yet, and the guest
+/// reaches none of them.
 #[must_use = "the guest reaches the devices only after `attach`"]
 pub struct RestoredPci {
     root: PciRoot,
