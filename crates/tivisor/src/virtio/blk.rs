@@ -16,7 +16,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
-use super::in_flight::IoInFlight;
+use super::in_flight::{IoInFlight, Steps};
 use super::{Backend, Description, Fault, IoTracker, QueueLimits, Queues, Signal, Turn, VirtioPci};
 use crate::host_work::WaitCause;
 use crate::pci::{FailureReporter, SlowOperations};
@@ -603,7 +603,7 @@ struct Task<'a> {
     file: BorrowedFd<'a>,
     /// The guest does not know flushes.
     durable: bool,
-    tracker: &'a IoTracker,
+    steps: &'a Steps,
     buffer: &'a mut Buffer,
 }
 
@@ -653,12 +653,12 @@ impl DiskIo {
 
     /// Does everything for a request, except that the guest does not see it yet.
     fn execute(&self, io: &mut IoInFlight, durable: bool, buffer: &mut Buffer) -> End {
-        let tracker = io.tracker().clone();
+        let steps = io.steps();
         let (request, file) = io.parts();
         let task = Task {
             file: file.as_fd(),
             durable,
-            tracker: &tracker,
+            steps: &steps,
             buffer,
         };
         let (status, done) = match self.process(request, task) {
@@ -734,7 +734,7 @@ impl DiskIo {
                 let mut done = 0;
                 for (extent, _) in self.ranges(request, MAX_DISCARD_RANGES, 0)? {
                     // As in `transfer`.
-                    if done >= MAX_STEP && task.tracker.wants_end() {
+                    if done >= MAX_STEP && !task.steps.continues() {
                         return Err(Problem::Interrupted);
                     }
                     done += extent.len;
@@ -830,28 +830,23 @@ impl DiskIo {
     fn read(&self, request: &mut Request, extent: Extent, task: Task<'_>) -> Result<(), Problem> {
         let storage = &*self.disk.0.storage;
         let Task { file, buffer, .. } = task;
-        self.transfer(
-            Operation::Read,
-            extent,
-            task.tracker,
-            |at, position, left| {
-                let ranges = request.kernel_writes(at, left, MAX_KERNEL_RANGES);
-                let ranges = ranges.expect("the length was checked");
-                if self.is_aligned(ranges.ranges()) {
-                    // SAFETY: the ranges are RAM of the request, which exists until this returns.
-                    return unsafe { storage.read(file, ranges.ranges(), position) };
-                }
-                let buffer = buffer.get()?;
-                let len = left.min(Buffer::LEN as u64) as usize;
-                let range = range(&mut buffer[..len]);
-                // SAFETY: the range belongs to `buffer`.
-                let count = unsafe { storage.read(file, &[range], position) }?;
-                // Only what was read now. The rest can be from another request.
-                let written = request.write(at, &buffer[..count.min(len)]);
-                written.expect("the length was checked");
-                Ok(count)
-            },
-        )
+        self.transfer(Operation::Read, extent, task.steps, |at, position, left| {
+            let ranges = request.kernel_writes(at, left, MAX_KERNEL_RANGES);
+            let ranges = ranges.expect("the length was checked");
+            if self.is_aligned(ranges.ranges()) {
+                // SAFETY: the ranges are RAM of the request, which exists until this returns.
+                return unsafe { storage.read(file, ranges.ranges(), position) };
+            }
+            let buffer = buffer.get()?;
+            let len = left.min(Buffer::LEN as u64) as usize;
+            let range = range(&mut buffer[..len]);
+            // SAFETY: the range belongs to `buffer`.
+            let count = unsafe { storage.read(file, &[range], position) }?;
+            // Only what was read now. The rest can be from another request.
+            let written = request.write(at, &buffer[..count.min(len)]);
+            written.expect("the length was checked");
+            Ok(count)
+        })
     }
 
     fn write(&self, request: &Request, extent: Extent, task: Task<'_>) -> Result<(), Problem> {
@@ -860,7 +855,7 @@ impl DiskIo {
         self.transfer(
             Operation::Write,
             extent,
-            task.tracker,
+            task.steps,
             |at, position, left| {
                 let at = HEADER_LEN + at;
                 let ranges = request.kernel_reads(at, left, MAX_KERNEL_RANGES);
@@ -889,16 +884,11 @@ impl DiskIo {
         }
         let buffer = task.buffer.get().map_err(failed)?;
         buffer.fill(0);
-        self.transfer(
-            Operation::Write,
-            extent,
-            task.tracker,
-            |_, position, left| {
-                let zeros = &mut buffer[..left.min(Buffer::LEN as u64) as usize];
-                // SAFETY: the range belongs to `buffer`.
-                unsafe { storage.write(file, &[range(zeros)], position) }
-            },
-        )
+        self.transfer(Operation::Write, extent, task.steps, |_, position, left| {
+            let zeros = &mut buffer[..left.min(Buffer::LEN as u64) as usize];
+            // SAFETY: the range belongs to `buffer`.
+            unsafe { storage.write(file, &[range(zeros)], position) }
+        })
     }
 
     /// Calls `step` until everything is done. It gets the number of bytes that are done, the
@@ -910,13 +900,13 @@ impl DiskIo {
         &self,
         operation: Operation,
         extent: Extent,
-        tracker: &IoTracker,
+        steps: &Steps,
         mut step: impl FnMut(u64, u64, u64) -> io::Result<usize>,
     ) -> Result<(), Problem> {
         let unit = u64::from(self.disk.0.alignment.offset);
         let mut done = 0;
         while done < extent.len {
-            if done >= MAX_STEP && tracker.wants_end() {
+            if done >= MAX_STEP && !steps.continues() {
                 return Err(Problem::Interrupted);
             }
             let failed = |error| Problem::Host {

@@ -164,7 +164,8 @@ impl Shared {
                     None => io.put_back(Written::Unknown),
                 }
             }
-            continues = requests.first().is_some_and(|io| !io.tracker().wants_end());
+            // They have waited for the flush of others, and could not go back until now.
+            continues = requests.iter().all(|io| io.steps().continues());
         }
     }
 }

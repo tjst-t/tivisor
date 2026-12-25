@@ -54,6 +54,8 @@ pub(in crate::virtio) struct Medium {
     pub(in crate::virtio) blocked: usize,
     /// The calls that do not end yet.
     waits: fn(Call) -> bool,
+    /// How many of them end anyway.
+    passes: usize,
     /// The errors of the next calls, except for flushes. `None` for success.
     errors: VecDeque<Option<libc::c_int>>,
     flush_errors: VecDeque<libc::c_int>,
@@ -90,6 +92,7 @@ impl FakeHost {
                 calls: Vec::new(),
                 blocked: 0,
                 waits: |_| false,
+                passes: 0,
                 errors: VecDeque::new(),
                 flush_errors: VecDeque::new(),
                 full: false,
@@ -134,12 +137,18 @@ impl FakeHost {
         self.block_only(|_| true);
     }
 
-    fn block_flushes(&self) {
+    pub(in crate::virtio) fn block_flushes(&self) {
         self.block_only(|call| call == Call::Flush);
     }
 
     pub(in crate::virtio) fn unblock(&self) {
         self.block_only(|_| false);
+    }
+
+    /// Lets one blocked call end.
+    pub(in crate::virtio) fn end_one(&self) {
+        self.lock().passes += 1;
+        self.changed.notify_all();
     }
 
     /// Lets all other calls end.
@@ -157,6 +166,10 @@ impl FakeHost {
         let mut medium = self.lock();
         medium.blocked += 1;
         while (medium.waits)(call) {
+            if let Some(left) = medium.passes.checked_sub(1) {
+                medium.passes = left;
+                break;
+            }
             let result = self.changed.wait(medium);
             medium = result.unwrap_or_else(PoisonError::into_inner);
         }

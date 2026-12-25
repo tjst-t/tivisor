@@ -378,6 +378,40 @@ fn the_end_of_the_vm_completes_stops_whose_io_has_ended() {
     assert!(work.io.iter().all(UnfinishedIo::is_done));
 }
 
+/// I/O that does not end is not hidden by an older request that makes progress, and how long a
+/// stop waits is not hidden by anything.
+#[test]
+fn only_a_request_that_continues_counts_from_later() {
+    let tracker = IoTracker::new(Signal::new().unwrap(), Arc::new(()));
+    let file: Arc<OwnedFd> = Arc::new(File::open("/dev/null").unwrap().into());
+    let begin = || {
+        let disk = LoneDisk::started();
+        disk.state.limited.store(true, Ordering::SeqCst);
+        disk.add_request(0);
+        let waiting = &disk.state.waiting;
+        wait_until("the request", || !waiting.lock().unwrap().is_empty());
+        let request = waiting.lock().unwrap().pop().unwrap().1;
+        let before = Instant::now();
+        let io = tracker.begin(request, &file);
+        (io, before, Instant::now())
+    };
+    let (first, before, after) = begin();
+    let (second, second_before, second_after) = begin();
+    assert!((before..=after).contains(&tracker.oldest_io().unwrap()));
+    assert!(first.steps().continues());
+    let oldest = tracker.oldest_io().unwrap();
+    assert!((second_before..=second_after).contains(&oldest));
+
+    tracker.set_stopping(true);
+    assert!(!second.steps().continues());
+    assert_eq!(tracker.oldest_io(), Some(oldest));
+    tracker.set_stopping(false);
+    second.put_back(Written::Unknown);
+    assert!(tracker.oldest_io().unwrap() >= second_after);
+    first.put_back(Written::Unknown);
+    assert_eq!(tracker.oldest_io(), None);
+}
+
 /// Without a result, the kernel could still use the RAM and the file.
 #[test]
 fn io_without_an_end_keeps_everything() {

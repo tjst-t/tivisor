@@ -178,7 +178,8 @@ pub trait PciFunction: Send + Sync {
 
     /// When the oldest I/O began that is still in flight. This tells the operator which device
     /// does not stop, and which one would not ([`Code::IoNotFinished`]), so it can be called at
-    /// any time. Requests that wait for something else in the device do not count.
+    /// any time. Requests that wait for something else in the device do not count, unless a stop
+    /// has to wait for that too.
     ///
     /// [`Code::IoNotFinished`]: crate::blockers::Code::IoNotFinished
     fn oldest_io(&self) -> Option<Instant>;

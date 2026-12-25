@@ -26,7 +26,7 @@ pub(super) enum EndedIo {
 
 #[derive(Default)]
 struct State {
-    /// When each I/O began. The oldest one comes first.
+    /// When each I/O began, or continued ([`Steps::continues`]).
     in_flight: BTreeMap<u64, Instant>,
     /// When each [`HostWork`] began.
     host_work: BTreeMap<u64, Instant>,
@@ -40,6 +40,13 @@ struct State {
     /// `None` after the end of the VM. Then the device does nothing any more, and whoever
     /// ends the last I/O also ends the waits.
     vm: Option<KeepVm>,
+}
+
+impl State {
+    /// Whether somebody waits for the end of the I/O, or nobody needs its result.
+    fn wants_end(&self) -> bool {
+        self.stopping || !self.waiting.is_empty() || self.vm.is_none()
+    }
 }
 
 struct Shared {
@@ -126,11 +133,12 @@ impl IoTracker {
         !state.in_flight.is_empty() || !state.host_work.is_empty()
     }
 
-    /// When the oldest I/O or other work began that has not ended.
+    /// When the oldest I/O or other work began that has not ended. A request that takes several
+    /// steps counts from the last time when it could have gone back to its queue.
     pub(super) fn oldest_io(&self) -> Option<Instant> {
         let state = self.lock();
-        let oldest = [&state.in_flight, &state.host_work].map(|list| list.values().next());
-        oldest.into_iter().flatten().min().copied()
+        let times = state.in_flight.values().chain(state.host_work.values());
+        times.min().copied()
     }
 
     /// The requests whose I/O has ended since the last call.
@@ -153,13 +161,10 @@ impl IoTracker {
         self.lock().stopping = stopping;
     }
 
-    /// Whether somebody waits for the end of the I/O, or nobody needs its result. A request
-    /// that takes several steps should then go back to its queue instead of continuing
-    /// ([`IoInFlight::put_back`]). After a reset and after the end of the VM, that means that
-    /// it is dropped.
-    pub(crate) fn wants_end(&self) -> bool {
-        let state = self.lock();
-        state.stopping || !state.waiting.is_empty() || state.vm.is_none()
+    /// Whether the I/O should end soon ([`Steps::continues`]).
+    #[cfg(test)]
+    pub(super) fn wants_end(&self) -> bool {
+        self.lock().wants_end()
     }
 
     /// Keeps the VM. `None` after its end.
@@ -225,8 +230,12 @@ pub(crate) struct IoInFlight {
 }
 
 impl IoInFlight {
-    pub(crate) fn tracker(&self) -> &IoTracker {
-        &self.tracker
+    /// For whoever does the I/O in several steps.
+    pub(crate) fn steps(&self) -> Steps {
+        Steps {
+            tracker: self.tracker.clone(),
+            id: self.id,
+        }
     }
 
     pub(crate) fn request(&self) -> &Request {
@@ -259,9 +268,9 @@ impl IoInFlight {
     }
 
     /// Ends the I/O without a result for the guest, because it failed and the operator has to do
-    /// something first (S-J5), or because of [`IoTracker::wants_end`]. As with [`Self::finish`], the kernel no longer
-    /// uses the buffers or the file. If it is not known what the kernel has written, `written`
-    /// has to say so.
+    /// something first (S-J5), or because of [`Steps::continues`]. As with [`Self::finish`], the
+    /// kernel no longer uses the buffers or the file. If it is not known what the kernel has
+    /// written, `written` has to say so.
     ///
     /// The request goes back to its queue. There it is part of the state of the device, so the
     /// device can stop, continue and be reset. The queue returns it again before all newer ones
@@ -289,6 +298,34 @@ impl IoInFlight {
         let ended = end(request);
         // After the end of the VM nobody takes it, but it keeps nothing.
         self.tracker.lock().ended.push(ended);
+    }
+}
+
+/// The steps of one I/O, such as its system calls.
+pub(crate) struct Steps {
+    tracker: IoTracker,
+    id: u64,
+}
+
+impl Steps {
+    /// Whether the next step can begin. If not, somebody waits for the end of the I/O, or nobody
+    /// needs its result. The request then has to go back to its queue
+    /// ([`IoInFlight::put_back`]). After a reset and after the end of the VM, that means that it
+    /// is dropped.
+    ///
+    /// If it can, the time of the I/O starts again ([`IoTracker::oldest_io`]). Otherwise a long
+    /// request of the guest would look like I/O that does not end, and prevent that the VM is
+    /// saved. Where the request cannot go back, this must not be called, because it would hide
+    /// how long a stop has to wait.
+    pub(crate) fn continues(&self) -> bool {
+        let mut state = self.tracker.lock();
+        if state.wants_end() {
+            return false;
+        }
+        if let Some(time) = state.in_flight.get_mut(&self.id) {
+            *time = Instant::now();
+        }
+        true
     }
 }
 

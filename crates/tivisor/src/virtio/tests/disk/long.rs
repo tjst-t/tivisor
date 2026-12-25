@@ -2,6 +2,8 @@
 //! same RAM. Nobody waits for their end.
 
 use super::*;
+use crate::blockers::{Code, DeviceFacts, Facts};
+use crate::machine::VmState;
 
 /// A host that does everything at once, except for the first call.
 #[derive(Default)]
@@ -9,12 +11,23 @@ pub(super) struct Endless {
     /// The length of each call.
     pub(super) calls: Mutex<Vec<u64>>,
     pub(super) open: AtomicBool,
+    /// The number of a call that does not end until this changes.
+    held: AtomicUsize,
 }
 
 impl Endless {
     fn call(&self, len: u64) {
-        self.calls.lock().unwrap().push(len);
-        wait_until("the end of the call", || self.open.load(Ordering::SeqCst));
+        let number = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(len);
+            calls.len()
+        };
+        // Longer than one wait of a test, so that a slow test shows what it waited for.
+        let start = Instant::now();
+        while !self.open.load(Ordering::SeqCst) || self.held.load(Ordering::SeqCst) == number {
+            assert!(start.elapsed() < TIMEOUT * 10, "nobody ends the call");
+            std::thread::sleep(Duration::from_micros(100));
+        }
     }
 
     pub(super) fn calls(&self) -> usize {
@@ -184,6 +197,68 @@ fn a_stop_and_a_reset_do_not_wait_for_long_requests() {
             assert_eq!(driver.result(), (OK, len + 1));
             assert!(host.sum() > sum + (64 << 20) - (8 << 20));
         }
+    }
+}
+
+/// Whether the I/O of the machine prevents a save at this time.
+fn prevents_a_save(machine: &Machine, limit: Duration, now: Instant) -> bool {
+    let facts = Facts {
+        state: VmState::Running,
+        state_since: None,
+        busy_since: None,
+        devices: vec![DeviceFacts {
+            slot: SLOT,
+            is_saveable: true,
+            oldest_io: tracker(machine).oldest_io(),
+        }],
+    };
+    let blockers = facts.blockers(limit, now);
+    blockers.iter().any(|b| b.code == Code::IoNotFinished)
+}
+
+/// The guest could otherwise prevent a save with requests that are long but make progress, although
+/// the device can stop soon. A call that does not end still prevents it.
+#[test]
+fn a_long_request_counts_from_the_last_time_when_it_could_go_back() {
+    for (kind, aligned) in LONG {
+        println!("{kind} {aligned}");
+        let (host, disk) = endless();
+        let for_guard = Arc::clone(&host);
+        let _open = OnDrop(move || {
+            for_guard.held.store(0, Ordering::SeqCst);
+            for_guard.open.store(true, Ordering::SeqCst);
+        });
+        let (machine, _) = machine(&[&disk]);
+        let oldest = || tracker(&machine).oldest_io();
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        let len = offer(&mut driver, kind, aligned);
+        wait_until("the first call", || host.calls() == 1);
+        let mut since = oldest().unwrap();
+        for number in [2, 6, 9] {
+            let before = Instant::now();
+            host.held.store(number, Ordering::SeqCst);
+            host.open.store(true, Ordering::SeqCst);
+            wait_until("a later call", || host.calls() == number);
+            let calls = host.calls.lock().unwrap().clone();
+            // The request does not go back before that.
+            if calls[..number - 1].iter().sum::<u64>() < 4 << 20 {
+                assert_eq!(oldest(), Some(since), "{number}");
+                continue;
+            }
+            // All of the request has taken longer than this limit, but not the last call.
+            let now = Instant::now();
+            let limit = now - before;
+            assert!(!prevents_a_save(&machine, limit, now), "{number}");
+            since = oldest().unwrap();
+            assert!(since > before);
+            // It stays the same while the host works, and the call is late at some time.
+            std::thread::sleep(WATCH);
+            assert_eq!(oldest(), Some(since));
+            assert!(prevents_a_save(&machine, WATCH, Instant::now()));
+        }
+        host.held.store(0, Ordering::SeqCst);
+        assert_eq!(driver.result(), (OK, len + 1));
+        assert_eq!(oldest(), None);
     }
 }
 

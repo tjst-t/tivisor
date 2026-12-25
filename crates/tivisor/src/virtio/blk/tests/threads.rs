@@ -237,6 +237,58 @@ fn flushes_that_have_not_begun_go_back() {
     assert_eq!(host.calls(), [Call::Flush]);
 }
 
+/// The flushes of others do not count. The device can stop before the flush for the request, but
+/// not while it waits for them.
+#[test]
+fn a_request_counts_from_its_flush_if_it_has_waited_for_another_one() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    // This guest does not know flushes, so its writes need one.
+    let disk = host.disk(options());
+    let mut device = Direct::new(disk, Arc::new(()), THREADS, 0);
+    let tracker = device.tracker.clone();
+    let oldest = || tracker.oldest_io().unwrap();
+    let wait = |device: &Direct, blocked, waiting| {
+        wait_until("the calls", || {
+            // In this order, because a request leaves the list before its flush begins.
+            device.blk.pool.waiting_for_flush() == waiting && host.lock().blocked == blocked
+        });
+    };
+    host.block();
+    device.send(&[WRITE; 2]);
+    wait(&device, 2, 0);
+    let writes = oldest();
+    device.send(&[FLUSH]);
+    wait(&device, 3, 0);
+    assert_eq!(oldest(), writes);
+    // The writes end, and wait for another flush than the one that has begun.
+    host.block_flushes();
+    wait(&device, 1, 2);
+    assert_eq!(oldest(), writes);
+    let before = Instant::now();
+    host.end_one();
+    wait(&device, 1, 0);
+    assert!(oldest() > before);
+    host.unblock();
+    assert_eq!(device.ends(), (3, 0));
+    let write = Call::Write(0, 512);
+    assert_eq!(host.calls(), [write, write, Call::Flush, Call::Flush]);
+
+    // Without others, the device cannot stop between the write and the flush.
+    host.block();
+    device.send(&[WRITE]);
+    wait(&device, 1, 0);
+    let before = oldest();
+    host.block_flushes();
+    wait_until("the flush", || {
+        let host = host.lock();
+        host.calls == [Call::Write(0, 512)] && host.blocked == 1
+    });
+    assert_eq!(oldest(), before);
+    host.unblock();
+    assert_eq!(device.ends(), (1, 0));
+}
+
 #[test]
 fn a_request_that_is_too_long_is_an_error() {
     let host = FakeHost::new(DIRECT);
