@@ -179,6 +179,11 @@ done <"$work/programs"
 
 add "$root/target/$profile/tivisor"
 cp -r .tmp/test-kernel "$image$root/.tmp/"
+# From scripts/build-firmware.sh. Without it, the tests that need it fail and say so.
+[ ! -f .tmp/firmware/OVMF.fd ] || {
+    mkdir "$image$root/.tmp/firmware"
+    cp .tmp/firmware/OVMF.fd "$image$root/.tmp/firmware/"
+}
 for program in sh cp sleep true timeout mke2fs setpriv; do
     # Not `command -v`, because some of them are also part of the shell.
     path=$(busybox which "$program") || fail "there is no $program"

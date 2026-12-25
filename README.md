@@ -98,6 +98,16 @@ The guest only shows messages if the command line of the kernel contains `consol
 - **Output:** the serial port goes to the standard output, and messages of TiVisor go to the standard error. The VM never waits for whoever reads the output. If the reader is too slow, up to 256 KiB wait and the rest is lost. If the output is closed while the VM runs, or a write fails, for example because of a full disk or `ulimit -f`, the VM continues without it. A warning tells how much was lost, and the exit code stays the same. After the VM has ended, the process waits up to 10 seconds for the reader of the serial port. After a signal, this wait also ends when the reader has taken nothing for 1 second, which TiVisor sees in units of up to 4096 bytes. The process then waits up to 2 seconds for the reader of the messages. If the standard output is already closed when `tivisor` starts (`>&-`), the output disappears without a warning.
 - **Terminals:** the output of a guest is untrusted. On a terminal, control characters and everything outside ASCII are shown like `cat -v` does, for example `^[` for ESC. Tabs and line ends stay, but a carriage return that does not end a line becomes `^M`, so the guest cannot write over a line. Every line of a message of TiVisor begins with `tivisor: `, also each part of a line that is too long and therefore divided, but a guest can print the same text. If both outputs go to the same place, as with `2>&1`, a message begins a new line even if the guest has not ended its own. TiVisor cannot see this if the same terminal was opened under two names, or if another program combines the outputs. If the memory or the stack of the process itself is exhausted, the last message comes from the runtime of the language and has no such prefix. To tell them apart for sure, send the standard error to a file, for example with `2>messages`. Files and pipes get the output unchanged. `| cat` therefore shows it unfiltered on a terminal, so use that only for guests that you trust.
 
+## Firmware
+
+TiVisor will start VMs with UEFI, but cannot do that yet. The firmware for this is OVMF, a part of [EDK II](https://github.com/tianocore/edk2). This builds it from the official source, in a fixed version and with fixed options, and stores it as `.tmp/firmware/OVMF.fd`:
+
+```sh
+scripts/build-firmware.sh      # downloads about 120 MB, builds for some minutes in /var/tmp
+```
+
+The script lists missing tools, and warns if the result is not the image that was tested. Its comments explain the options. The image has `SECURE_BOOT_ENABLE`, but **this does not protect a VM with Secure Boot**: the image contains no keys, so it also starts programs without a signature. This project does not distribute the image or the source. EDK II has the license BSD-2-Clause-Patent, and the image also contains software with other licenses, such as OpenSSL (Apache-2.0). If you give the image to others, you must include the licenses of all these parts. They are in the source of EDK II and of its submodules.
+
 ## Tests
 
 The tests need a host that passes `cargo run -- check`, and a Linux kernel from an official Ubuntu package:
