@@ -78,6 +78,27 @@ fn only_the_calls_in_the_list_are_allowed() {
     let upper = 1 << 32;
     assert!(allowed.permits(libc::SYS_fdatasync, [upper | 7]));
     assert!(!allowed.permits(libc::SYS_mprotect, [0, 4096, upper | 1]));
+    // An eventfd or the standard error.
+    for (file, len, expected) in [
+        (7, 8, true),
+        (7, 0, false),
+        (7, 7, false),
+        (7, 512, false),
+        (7, upper | 8, false),
+        (1, 9, false),
+        (2, 9, true),
+        (upper | 2, 9, true),
+    ] {
+        assert_eq!(allowed.permits(libc::SYS_write, [file, 0, len]), expected);
+    }
+    assert!(!allowed.permits(libc::SYS_read, [7, 0, 8]));
+    let name = [libc::PR_SET_VMA as u64, 0];
+    assert!(allowed.permits(libc::SYS_prctl, name));
+    assert!(!allowed.permits(libc::SYS_prctl, [name[0], 1]));
+    assert!(!allowed.permits(libc::SYS_prctl, [name[0], upper]));
+    for option in (0..100).chain([libc::PR_SET_VMA as u64 + 1]) {
+        assert!(!allowed.permits(libc::SYS_prctl, [option, 0]), "{option}");
+    }
     let process = u64::from(std::process::id());
     assert!(allowed.permits(libc::SYS_tgkill, [process, 1, 6]));
     assert!(!allowed.permits(libc::SYS_tgkill, [process, 1, 9]));
@@ -165,6 +186,15 @@ fn act(scenario: &str, other_file: &File) {
         "ioctl" => {
             number(libc::SYS_ioctl, 2, libc::TCGETS, 0);
         }
+        "write" => {
+            let data = [0_u8; 512];
+            number(
+                libc::SYS_write,
+                other_file.as_raw_fd() as u64,
+                data.as_ptr() as u64,
+                data.len() as u64,
+            );
+        }
         // From here on, nothing is forbidden.
         "memory" => {
             let mut parts = Vec::new();
@@ -226,12 +256,16 @@ fn restricted_process() {
 }
 
 fn run(scenario: &str, backtrace: &str) -> (ExitStatus, String) {
+    run_with(scenario, &[("RUST_BACKTRACE", backtrace)])
+}
+
+fn run_with(scenario: &str, variables: &[(&str, &str)]) -> (ExitStatus, String) {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "seccomp::tests::restricted_process"])
         // Otherwise the tests keep what the standard library writes.
         .arg("--nocapture")
         .env(SCENARIO, scenario)
-        .env("RUST_BACKTRACE", backtrace)
+        .envs(variables.iter().copied())
         .env_remove("RUST_LIB_BACKTRACE")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -269,6 +303,7 @@ fn a_forbidden_call_ends_the_process() {
         "executable memory",
         "other file",
         "ioctl",
+        "write",
     ] {
         let (status, text) = run(scenario, "0");
         assert_eq!(status.signal(), Some(libc::SIGSYS), "{scenario}: {text}");
@@ -281,6 +316,14 @@ fn everything_a_thread_needs_is_allowed() {
         let (status, text) = run(scenario, "0");
         assert_eq!(status.code(), Some(FINISHED), "{scenario}: {text}");
     }
+}
+
+/// The user can change what the allocator does. This makes it name its memory.
+#[test]
+fn the_allocator_can_name_its_memory() {
+    let variable = ("GLIBC_TUNABLES", "glibc.mem.decorate_maps=1");
+    let (status, text) = run_with("memory", &[("RUST_BACKTRACE", "0"), variable]);
+    assert_eq!(status.code(), Some(FINISHED), "{text}");
 }
 
 /// These calls are easy to forget, because they are rare.

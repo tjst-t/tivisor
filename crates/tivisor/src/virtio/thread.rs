@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-use crate::seccomp::{self, Allowed, Argument};
+use crate::seccomp::{self, Allowed, Argument, SIGNAL_LEN};
 
 /// The system calls of the thread. The devices are created on other threads.
 fn allowed() -> Allowed {
@@ -18,7 +18,7 @@ fn allowed() -> Allowed {
     let mut allowed = Allowed::common();
     allowed.add(libc::SYS_epoll_wait, []);
     // Clears a signal.
-    allowed.add(libc::SYS_read, []);
+    allowed.add(libc::SYS_read, [Argument::LongIs(2, SIGNAL_LEN)]);
     allowed.add(libc::SYS_ioctl, [Argument::Is(1, SEND_MESSAGE as u32)]);
     allowed
 }
@@ -212,6 +212,18 @@ impl Drop for DeviceThread {
             // The turn of a device has a limit, so this does not take long.
             // A panic was already reported by the panic hook.
             let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_thread_reads_only_signals() {
+        for (len, expected) in [(0, false), (7, false), (8, true), (9, false), (512, false)] {
+            assert_eq!(allowed().permits(libc::SYS_read, [7, 0, len]), expected);
         }
     }
 }

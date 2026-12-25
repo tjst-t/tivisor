@@ -22,6 +22,9 @@ pub(crate) enum Argument {
     /// The argument with this index has none of these bits, and none of the upper 32 bits. For
     /// flags that are a `long` for the kernel.
     LongWithout(usize, u32),
+    /// The argument with this index has this value, with all of its 64 bits. For lengths and
+    /// other numbers that are a `long` for the kernel.
+    LongIs(usize, u32),
 }
 
 /// A test of 32 bits of an argument.
@@ -39,6 +42,10 @@ impl Argument {
             Self::Is(index, value) => vec![(8 * index as u32, Test::Equal(value))],
             Self::LongWithout(index, bits) => vec![
                 (8 * index as u32, Test::NoneOf(bits)),
+                (8 * index as u32 + 4, Test::Equal(0)),
+            ],
+            Self::LongIs(index, value) => vec![
+                (8 * index as u32, Test::Equal(value)),
                 (8 * index as u32 + 4, Test::Equal(0)),
             ],
         }
@@ -59,15 +66,13 @@ struct Rule {
 pub(crate) struct Allowed(Vec<Rule>);
 
 /// Calls that a thread needs whatever it does.
-const ALWAYS: [libc::c_long; 22] = [
+const ALWAYS: [libc::c_long; 21] = [
     // Locks, and waiting for other threads.
     libc::SYS_futex,
     libc::SYS_sched_yield,
     libc::SYS_clock_nanosleep,
     // Without a time source that can be read directly.
     libc::SYS_clock_gettime,
-    // Signals to other threads (eventfd), and the messages about panics.
-    libc::SYS_write,
     // The end of the last user of a file or of the RAM can be here.
     libc::SYS_close,
     libc::SYS_munmap,
@@ -93,6 +98,9 @@ const ALWAYS: [libc::c_long; 22] = [
     libc::SYS_gettid,
 ];
 
+/// The length of a read or write of an eventfd.
+pub(crate) const SIGNAL_LEN: u32 = 8;
+
 /// The standard library tries these to find the names of functions for a backtrace. They fail,
 /// which only makes the backtrace worse. Ending the process would turn the failure of one
 /// device into the end of the VM.
@@ -110,6 +118,19 @@ impl Allowed {
         for call in ALWAYS {
             allowed.add(call, []);
         }
+        // Signals to other threads (eventfd). A list of the descriptors would have to exist before
+        // the thread, but some of them come later. Data of the guest is longer.
+        allowed.add(libc::SYS_write, [Argument::LongIs(2, SIGNAL_LEN)]);
+        // The messages of the standard library about panics.
+        let stderr = Argument::Is(0, libc::STDERR_FILENO as u32);
+        allowed.add(libc::SYS_write, [stderr]);
+        // The allocator names its memory if the user asks for that
+        // (`glibc.mem.decorate_maps`).
+        let name = [
+            Argument::Is(0, libc::PR_SET_VMA as u32),
+            Argument::LongIs(1, libc::PR_SET_VMA_ANON_NAME as u32),
+        ];
+        allowed.add(libc::SYS_prctl, name);
         // Memory must not become executable.
         let not_executable = Argument::LongWithout(2, libc::PROT_EXEC as u32);
         allowed.add(libc::SYS_mmap, [not_executable]);
