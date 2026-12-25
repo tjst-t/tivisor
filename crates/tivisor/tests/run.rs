@@ -19,7 +19,7 @@ mod common;
 mod boot;
 #[path = "common/wait.rs"]
 mod wait;
-use boot::{bzimage, cpio, elf, kernel, program_output};
+use boot::{bzimage, cpio, elf, kernel, program_output, restart_on_button};
 
 /// Only for something that has gone wrong. On a busy host, a boot of Linux can take minutes.
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -384,6 +384,70 @@ machine_code!(
     "6: .ascii \"early\\n\"",
 );
 
+// As `react`, but prints when the button is pressed, and waits 2 seconds before the power off.
+machine_code!(
+    react_slowly,
+    "mov edx, 0x602",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "3: pause",
+    "mov edx, 0x600",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 3b",
+    "lea rsi, [rip + 6f]",
+    "mov ecx, 8",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "mov edx, 0x608",
+    "in eax, dx",
+    "mov ebx, eax",
+    "2: pause",
+    "in eax, dx",
+    "sub eax, ebx",
+    "and eax, 0xffffff",
+    "cmp eax, 7159090",
+    "jb 2b",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "4: hlt",
+    "jmp 4b",
+    "5: .ascii \"ready\\n\"",
+    "6: .ascii \"pressed\\n\"",
+);
+
+// As `react`, but prints before the power off: less than TiVisor keeps, and more than a pipe holds.
+machine_code!(
+    react_and_print,
+    "mov edx, 0x602",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "3: pause",
+    "mov edx, 0x600",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 3b",
+    "mov edx, 0x3f8",
+    "mov esi, 0x200000",
+    "mov ecx, 0x30000",
+    "rep outsb",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "4: hlt",
+    "jmp 4b",
+    "5: .ascii \"ready\\n\"",
+);
+
 // Enables the power button, prints, and prints again whenever the button is pressed.
 machine_code!(
     ignore,
@@ -408,79 +472,6 @@ machine_code!(
     "jmp 3b",
     "5: .ascii \"ready\\n\"",
     "6: .ascii \"pressed\\n\"",
-);
-
-// Enables the power button, prints, and restarts when the button is pressed.
-machine_code!(
-    restart,
-    "mov edx, 0x602",
-    "mov eax, 0x100",
-    "out dx, ax",
-    "lea rsi, [rip + 5f]",
-    "mov ecx, 6",
-    "mov edx, 0x3f8",
-    "rep outsb",
-    "3: pause",
-    "mov edx, 0x600",
-    "in ax, dx",
-    "test ax, 0x100",
-    "jz 3b",
-    "mov al, 0xfe",
-    "out 0x64, al",
-    "4: hlt",
-    "jmp 4b",
-    "5: .ascii \"ready\\n\"",
-);
-
-// A program for Linux that turns the power off when the power button is pressed.
-machine_code!(
-    button_init,
-    "mov eax, 165", // mount
-    "lea rdi, [rip + 13f]",
-    "lea rsi, [rip + 12f]",
-    "mov rdx, rdi",
-    "xor r10d, r10d",
-    "xor r8d, r8d",
-    "call 4f",
-    "mov eax, 2", // open
-    "lea rdi, [rip + 14f]",
-    "xor esi, esi",
-    "call 4f",
-    "mov ebx, eax",
-    "sub rsp, 4096",
-    "mov eax, 1", // write
-    "mov edi, 1",
-    "lea rsi, [rip + 5f]",
-    "mov edx, 16",
-    "call 4f",
-    "3: xor eax, eax", // read one event
-    "mov edi, ebx",
-    "mov rsi, rsp",
-    "mov edx, 24",
-    "call 4f",
-    "cmp dword ptr [rsp + 16], 0x740001", // EV_KEY, KEY_POWER
-    "jne 3b",
-    "cmp dword ptr [rsp + 20], 1", // pressed
-    "jne 3b",
-    "mov eax, 169", // reboot
-    "mov edi, 0xfee1dead",
-    "mov esi, 672274793",
-    "mov edx, 0x4321fedc", // LINUX_REBOOT_CMD_POWER_OFF
-    "call 4f",
-    "ud2",
-    // Makes a system call and ends the program if it fails.
-    "4: syscall",
-    "test rax, rax",
-    "js 9f",
-    "ret",
-    "9: neg eax",
-    "mov edi, eax",
-    "mov eax, 60", // exit
-    "syscall",
-    "5: .ascii \"TiVisor: ready.\\n\"",
-    "12: .asciz \"/dev\"",
-    "13: .asciz \"devtmpfs\"",
-    "14: .asciz \"/dev/input/event0\"",
 );
 
 // A program for Linux that prints and turns the power off.
@@ -1644,7 +1635,11 @@ const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A VM with a disk that the guest can write to.
 fn run_with_disk(files: &Directory, code: &[u8]) -> Process {
-    let kernel = files.file("kernel", &bzimage(code));
+    run_kernel_with_disk(files, &bzimage(code))
+}
+
+fn run_kernel_with_disk(files: &Directory, kernel: &[u8]) -> Process {
+    let kernel = files.file("kernel", kernel);
     let disk = files.file("disk", &[0; 4096]);
     Process::start(run(&kernel, 1).arg("--disk").arg(disk))
 }
@@ -1671,36 +1666,6 @@ fn a_guest_with_a_disk_can_turn_its_power_off_after_a_signal() {
             assert_eq!(join(output), b"", "the button was pressed too early");
         }
     }
-}
-
-#[test]
-fn linux_with_a_disk_can_turn_its_power_off_after_a_signal() {
-    let files = disk_directory();
-    let kernel = files.file("kernel", &kernel());
-    let initramfs = files.file("initramfs", &cpio("init", &elf(button_init())));
-    let disk = files.file("disk", &[0; 4096]);
-    let mut command = tivisor(&["run", "--cpus", "2", "--memory-mib", "256"]);
-    command.args(["--cmdline", "console=ttyS0 panic=-1"]);
-    command.arg("--kernel").arg(kernel).arg("--disk").arg(disk);
-    command.arg("--initramfs").arg(initramfs);
-    let mut process = Process::start(&mut command);
-    let (sender, ready) = mpsc::channel();
-    let mut output = BufReader::new(process.0.stdout.take().unwrap());
-    let reading = thread::spawn(move || {
-        let mut text = Vec::new();
-        while output.read_until(b'\n', &mut text).unwrap() > 0 {
-            if text.ends_with(b"TiVisor: ready.\r\n") {
-                let _ = sender.send(());
-            }
-        }
-        String::from_utf8_lossy(&text).into_owned()
-    });
-    let is_ready = ready.recv_timeout(TIMEOUT);
-    process.signal(libc::SIGTERM);
-    let (code, _, errors) = process.finish();
-    let output = join(reading);
-    assert!(is_ready.is_ok(), "{output}");
-    assert_eq!((code, errors), (Some(0), waits("SIGTERM")), "{output}");
 }
 
 /// The button is pressed once, however long the guest takes.
@@ -1745,31 +1710,196 @@ fn a_second_signal_does_not_wait_for_the_guest() {
     assert_eq!((code, errors), (Some(130), expected));
 }
 
-/// The new VM does not know about the button, so it is pressed again.
+/// `timeout`, for example, sends the same signal twice.
 #[test]
-fn a_guest_that_restarts_after_a_signal_is_asked_again() {
+fn a_repeated_signal_is_not_a_second_one() {
     let files = disk_directory();
-    let mut process = run_with_disk(&files, restart());
-    let mut output = BufReader::new(process.0.stdout.take().unwrap());
-    let (sender, lines) = mpsc::channel();
-    let reading = thread::spawn(move || {
-        let mut line = String::new();
-        while output.read_line(&mut line).unwrap() > 0 {
-            let _ = sender.send(std::mem::take(&mut line));
-        }
+    // The end after a second signal, or the power off of the guest.
+    let end_after = |delay: Duration, other: bool| {
+        let mut process = run_with_disk(&files, react_slowly());
+        let mut output = BufReader::new(process.0.stdout.take().unwrap());
+        let (sender, lines) = mpsc::channel();
+        let reading = thread::spawn(move || {
+            for line in output.by_ref().lines().map_while(Result::ok) {
+                let _ = sender.send(line);
+            }
+        });
+        let next = || lines.recv_timeout(TIMEOUT).expect("the guest prints");
+        assert_eq!(next(), "ready");
+        process.signal(libc::SIGTERM);
+        // The first signal has had its effect.
+        assert_eq!(next(), "pressed");
+        thread::sleep(delay);
+        process.signal(if other { libc::SIGINT } else { libc::SIGTERM });
+        let (code, _, errors) = process.finish();
+        join(reading);
+        assert!(errors.starts_with(&waits("SIGTERM")), "{errors}");
+        code
+    };
+    // On a busy host, the signal can come too late, or the guest can be faster than it.
+    let one_of = |code, delay, other| (0..20).any(|_| end_after(delay, other) == Some(code));
+    assert!(one_of(0, Duration::ZERO, false), "the guest had no time");
+    assert!(one_of(143, Duration::ZERO, true));
+    assert!(one_of(143, Duration::from_secs(1), false));
+}
+
+/// Without a signal, this takes 10 seconds.
+#[test]
+fn an_output_that_nobody_reads_does_not_delay_the_end_after_a_signal() {
+    let files = disk_directory();
+    // On a busy host, everything can take longer.
+    let is_fast = (0..10).any(|_| {
+        let mut process = run_with_disk(&files, react_and_print());
+        let mut output = process.0.stdout.take().unwrap();
+        let mut ready = [0; 6];
+        output.read_exact(&mut ready).unwrap();
+        let start = Instant::now();
+        process.signal(libc::SIGTERM);
+        let (code, _, errors) = process.finish();
+        assert_eq!(code, Some(0), "{errors}");
+        assert!(errors.contains("bytes of the output of the guest were lost"));
+        start.elapsed() < Duration::from_secs(8)
     });
-    let next = || lines.recv_timeout(TIMEOUT).expect("the VM restarts");
-    assert_eq!(next(), "ready\n");
-    process.signal(libc::SIGTERM);
-    // Each of them only restarts because of the button.
-    for _ in 0..3 {
-        assert_eq!(next(), "ready\n");
-    }
+    assert!(is_fast, "the process waits for the reader");
+}
+
+#[test]
+fn a_slow_reader_gets_the_output_after_a_signal() {
+    let files = disk_directory();
+    // On a busy host, the reader can seem to be stuck.
+    let gets_all = (0..10).any(|_| {
+        let mut process = run_with_disk(&files, react_and_print());
+        let mut output = process.0.stdout.take().unwrap();
+        let mut ready = [0; 6];
+        output.read_exact(&mut ready).unwrap();
+        process.signal(libc::SIGTERM);
+        let reader = thread::spawn(move || {
+            let mut len = 0;
+            let mut page = [0; 4096];
+            loop {
+                match output.read(&mut page).unwrap() {
+                    0 => return len,
+                    n => len += n,
+                }
+                // Slower than the guest prints, so several seconds are left when the VM ends.
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let (code, _, errors) = process.finish();
+        assert_eq!(code, Some(0), "{errors}");
+        let len = reader.join().unwrap();
+        assert_eq!(
+            len < 0x30000,
+            errors.contains("were lost"),
+            "{len} {errors}"
+        );
+        len == 0x30000
+    });
+    assert!(gets_all, "the process does not wait for a slow reader");
+}
+
+// Sends a request to the virtio-blk device in slot 2, which reads nearly 4 GiB to the same RAM
+// again and again. Then it prints and waits forever.
+machine_code!(
+    read_much,
+    "mov ebx, 0xe0010000", // configuration space of slot 2
+    "mov dword ptr [rbx + 0x10], 0xc0000000",
+    "mov dword ptr [rbx + 0x14], 0",
+    "mov word ptr [rbx + 4], 6", // memory and bus master
+    "mov ebx, 0xc0000000",
+    "mov byte ptr [rbx + 0x14], 3", // ACKNOWLEDGE and DRIVER
+    "mov dword ptr [rbx + 8], 1",
+    "mov dword ptr [rbx + 12], 1",   // VERSION_1
+    "mov byte ptr [rbx + 0x14], 11", // FEATURES_OK
+    "mov word ptr [rbx + 0x16], 0",
+    "mov word ptr [rbx + 0x18], 256",
+    "mov dword ptr [rbx + 0x20], 0x3000000",
+    "mov dword ptr [rbx + 0x24], 0",
+    "mov dword ptr [rbx + 0x28], 0x3010000",
+    "mov dword ptr [rbx + 0x2c], 0",
+    "mov dword ptr [rbx + 0x30], 0x3020000",
+    "mov dword ptr [rbx + 0x34], 0",
+    "mov word ptr [rbx + 0x1c], 1",
+    "mov byte ptr [rbx + 0x14], 15", // DRIVER_OK
+    // The header, which asks for a read of sector 0.
+    "mov edi, 0x3000000",
+    "mov dword ptr [rdi], 0x3030000",
+    "mov dword ptr [rdi + 8], 16",
+    "mov dword ptr [rdi + 12], 0x10001",
+    "mov ecx, 1",
+    "2: add edi, 16",
+    "mov dword ptr [rdi], 0x2000000",
+    "mov dword ptr [rdi + 8], 0x1000000",
+    "lea eax, [rcx + 1]",
+    "shl eax, 16",
+    "or eax, 3",
+    "mov [rdi + 12], eax",
+    "inc ecx",
+    "cmp ecx, 255",
+    "jne 2b",
+    // The status.
+    "add edi, 16",
+    "mov dword ptr [rdi], 0x3031000",
+    "mov dword ptr [rdi + 8], 1",
+    "mov dword ptr [rdi + 12], 2",
+    "mov word ptr [0x3010002], 1", // the index of the available ring
+    "mfence",
+    "mov word ptr [rbx + 0x3000], 0",
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "4: hlt",
+    "jmp 4b",
+    "5: .ascii \"ready\\n\"",
+);
+
+/// The guest cannot delay the end with a large request either.
+#[test]
+fn a_large_request_does_not_delay_the_end() {
+    /// How long the end takes at most without a guest that is asked, see the README.
+    const LIMIT: Duration = Duration::from_secs(35);
+    let files = disk_directory();
+    let kernel = files.file("kernel", &bzimage(read_much()));
+    let disk = files.file("disk", b"");
+    let file = fs::OpenOptions::new().write(true).open(&disk).unwrap();
+    // A hole, which the host reads as zeros.
+    file.set_len(8 << 30).unwrap();
+    // On a busy host, the request can be nearly complete before the signal.
+    let was_in_progress = (0..20).any(|_| {
+        let mut process = Process::start(run(&kernel, 1).arg("--read-only-disk").arg(&disk));
+        let output = wait_until_ready(&mut process, 1);
+        let read = || {
+            let text = fs::read_to_string(format!("/proc/{}/io", process.0.id())).unwrap();
+            let line = text.lines().find_map(|line| line.strip_prefix("rchar: "));
+            line.unwrap().parse::<u64>().unwrap()
+        };
+        wait_until("the request", || read() > 64 << 20);
+        let start = Instant::now();
+        process.signal(libc::SIGTERM);
+        let was_in_progress = read() < 2 << 30;
+        let (code, _, errors) = process.finish();
+        let took = start.elapsed();
+        assert_eq!((code, &*errors), (Some(143), "SIGTERM ended the VM\n"));
+        assert!(took < LIMIT, "{took:?}");
+        join(output);
+        was_in_progress
+    });
+    assert!(was_in_progress);
+}
+
+/// The guest cannot delay the end with restarts. This takes 30 seconds.
+#[test]
+fn a_guest_that_always_restarts_after_a_signal_is_ended() {
+    let files = disk_directory();
+    let mut process = run_kernel_with_disk(&files, &restart_on_button());
+    let output = wait_until_ready(&mut process, 1);
     process.signal(libc::SIGTERM);
     let (code, _, errors) = process.finish();
-    join(reading);
     assert_eq!(code, Some(143), "{errors}");
-    assert!(errors.starts_with(&waits("SIGTERM")), "{errors}");
+    let warning = "warning: the guest did not turn its power off within 30 seconds\n";
+    assert!(errors.contains(warning), "{errors}");
+    join(output);
 }
 
 /// A guest that cannot write to a disk has nothing to lose.

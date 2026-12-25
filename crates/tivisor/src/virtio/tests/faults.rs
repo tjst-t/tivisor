@@ -194,6 +194,23 @@ fn a_bug_in_a_backend_stops_only_this_device() {
     queue.wait_for_used();
 }
 
+/// A signal would otherwise end the process with the exit code of a failure, although the VM
+/// continues.
+#[test]
+fn a_bug_in_a_backend_is_not_recorded_for_the_thread() {
+    let is_recorded = Arc::new(AtomicBool::new(false));
+    let for_record = Arc::clone(&is_recorded);
+    let mut disk = LoneDisk::started();
+    crate::on_panic::set(move || for_record.store(true, Ordering::SeqCst));
+    disk.state.panic_in("reset");
+    assert!(disk.write(common::STATUS, &[0]));
+    disk.apply_registers();
+    assert!(!is_recorded.load(Ordering::SeqCst));
+    // The next panic is one of the thread.
+    crate::on_panic::record();
+    assert!(is_recorded.load(Ordering::SeqCst));
+}
+
 #[test]
 fn a_bug_during_the_start_stops_only_this_device() {
     for method in ["start", "queue_limits"] {

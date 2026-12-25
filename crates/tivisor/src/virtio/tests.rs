@@ -602,6 +602,10 @@ impl DiskState {
     /// Called at the beginning of each method.
     fn enter(&self, method: &'static str) {
         let panics = *self.panic_in.lock().unwrap() == Some(method);
+        if panics {
+            // What the hook of the program does.
+            crate::on_panic::record();
+        }
         assert!(!panics, "asked to panic");
     }
 

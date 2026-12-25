@@ -107,6 +107,32 @@ pub fn cpio_files(files: &[(&str, &[u8])]) -> Vec<u8> {
     archive
 }
 
+machine_code!(
+    restart,
+    "mov edx, 0x602",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "lea rsi, [rip + 5f]",
+    "mov ecx, 6",
+    "mov edx, 0x3f8",
+    "rep outsb",
+    "3: pause",
+    "mov edx, 0x600",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 3b",
+    "mov al, 0xfe",
+    "out 0x64, al",
+    "4: hlt",
+    "jmp 4b",
+    "5: .ascii \"ready\\n\"",
+);
+
+/// A kernel that enables the power button, prints, and restarts when the button is pressed.
+pub fn restart_on_button() -> Vec<u8> {
+    bzimage(restart())
+}
+
 // Checks that all CPUs work, by running on each of them, and restarts the machine.
 machine_code!(
     reboot_init,

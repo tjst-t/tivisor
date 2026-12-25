@@ -49,10 +49,11 @@ the standard error, and each line begins with the name of the program.
 
 SIGINT and SIGTERM end the VM. If the guest can write to a disk, the first of them presses
 its power button and waits up to 30 seconds. What the guest has not written to its disks
-after that is lost. The next signal ends the VM at once.
+after that is lost. The next signal ends the VM at once, except for the same one within a
+second.
 
 Exit codes of run:
-  0      The guest turned the power off
+  0      The guest turned the power off, also after a signal has asked it to do that
   1      The VM could not start
   2      The command line of tivisor is wrong
   3      The VM started, but could not continue, or a thread of a vCPU or the main
@@ -60,6 +61,8 @@ Exit codes of run:
   130    SIGINT ended the VM
   134    tivisor ended itself with SIGABRT, because it could not continue after a panic
   143    SIGTERM ended the VM
+  159    The host ended tivisor with SIGSYS, because a thread for the devices has made a
+         forbidden system call; this is a defect of tivisor or an attack by the guest
 ";
 
 /// Exit code for a wrong command line. A failed command exits with 1.

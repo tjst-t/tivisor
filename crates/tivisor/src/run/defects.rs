@@ -4,8 +4,8 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use std::{fs, process, thread};
 
@@ -20,6 +20,8 @@ use crate::test_process::{Process, TIMEOUT, VARIABLE, full_pipe, read};
 mod common;
 #[path = "../../tests/common/boot.rs"]
 mod boot;
+mod power_off;
+pub(super) use power_off::before_start;
 
 /// The guest reads these ports.
 const PORTS: u16 = 0x310;
@@ -33,10 +35,14 @@ const STOP_LATER: u64 = 4;
 const PANIC_AND_STOP_LATER: u64 = 5;
 /// Like [`PANIC`], but [`before_backtrace`] stops.
 const PANIC_WITH_SLOW_BACKTRACE: u64 = 6;
-const PORT_COUNT: u32 = 7;
+/// Like [`PANIC`], but the thread stops at [`in_panic_hook`].
+const PANIC_AND_STOP: u64 = 7;
+const PORT_COUNT: u32 = 8;
 
 /// The test that is the process. Its thread has the same name.
 const PROCESS: &str = "run::defects::process_with_defects";
+/// The same with longer limits, see [`is_patient`].
+const PATIENT_PROCESS: &str = "run::defects::patient_process_with_defects";
 /// What the process prints just before a panic of a vCPU, or before it stops.
 const MARK: &str = "now\n";
 
@@ -45,6 +51,8 @@ static PANIC_IN_NEXT_VM: AtomicBool = AtomicBool::new(false);
 static STOP_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_REPORT: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_BACKTRACE: AtomicBool = AtomicBool::new(false);
+static STOP_IN_HOOK: AtomicBool = AtomicBool::new(false);
+static IS_PATIENT: AtomicBool = AtomicBool::new(false);
 
 fn print_mark() {
     let _ = io::stdout().write_all(MARK.as_bytes());
@@ -70,6 +78,19 @@ pub(crate) fn before_backtrace() {
     if STOP_BEFORE_BACKTRACE.load(Ordering::SeqCst) {
         stop();
     }
+}
+
+/// Called when the panic of the VM or the main thread should be known.
+pub(crate) fn in_panic_hook() {
+    if STOP_IN_HOOK.load(Ordering::SeqCst) {
+        stop();
+    }
+}
+
+/// Whether the process waits longer than usual for everything. For tests of what happens before
+/// these limits, on a busy host.
+pub(super) fn is_patient() -> bool {
+    IS_PATIENT.load(Ordering::SeqCst)
 }
 
 struct StopIfPanicking;
@@ -109,6 +130,10 @@ impl Device for Defects {
                 STOP_BEFORE_BACKTRACE.store(true, Ordering::SeqCst);
                 panic!("a vCPU, as the test wants");
             }
+            PANIC_AND_STOP => {
+                STOP_IN_HOOK.store(true, Ordering::SeqCst);
+                panic!("a vCPU, as the test wants");
+            }
             _ => {}
         }
         None
@@ -136,6 +161,13 @@ fn process_with_defects() {
     if let Some(kernel) = std::env::var_os(VARIABLE) {
         process::exit(run_vm(&kernel).into());
     }
+}
+
+#[test]
+#[ignore = "another test runs this"]
+fn patient_process_with_defects() {
+    IS_PATIENT.store(true, Ordering::SeqCst);
+    process_with_defects();
 }
 
 fn run_vm(kernel: &OsString) -> u8 {
@@ -167,10 +199,14 @@ impl Kernel {
 
     /// Starts the process and waits until it has printed [`MARK`].
     fn start_and_wait_for_mark(&self, stderr: Stdio, backtrace: bool) -> Process {
+        self.start_other_and_wait_for_mark(PROCESS, stderr, backtrace)
+    }
+
+    fn start_other_and_wait_for_mark(&self, name: &str, stderr: Stdio, backtrace: bool) -> Process {
         let (output, stdout) = io::pipe().unwrap();
         let value = self.0.as_os_str();
-        let process = Process::start_with(PROCESS, value, stdout.into(), stderr, backtrace);
-        let (sender, marked) = std::sync::mpsc::channel();
+        let process = Process::start_with(name, value, stdout.into(), stderr, backtrace);
+        let (sender, marked) = mpsc::channel();
         thread::spawn(move || {
             let lines = BufReader::new(output).lines();
             for line in lines.map_while(Result::ok) {
@@ -277,6 +313,14 @@ machine_code!(
     "jmp 2b",
 );
 
+machine_code!(
+    panic_vcpu_and_stop,
+    "mov edx, 0x317",
+    "in al, dx",
+    "2: hlt",
+    "jmp 2b",
+);
+
 /// Also shows that `run` reports panics as messages.
 #[test]
 fn a_panic_has_the_exit_code_of_a_failure() {
@@ -346,6 +390,12 @@ fn two_signals_do_not_change_a_result_that_is_known() {
             "error: the VM cannot continue: the thread of vCPU 0 panicked\n",
         ),
         (
+            "stop-in-hook",
+            panic_vcpu_and_stop(),
+            3,
+            "error: the VM cannot continue: the thread of vCPU 0 panicked\n",
+        ),
+        (
             "stop-main",
             panic_main_and_stop(),
             3,
@@ -376,7 +426,8 @@ fn two_signals_do_not_change_a_result_that_is_known() {
 fn a_backtrace_is_a_message() {
     let kernel = Kernel::new("backtrace", panic_vcpu());
     let (reader, writer) = io::pipe().unwrap();
-    let mut process = kernel.start_and_wait_for_mark(writer.into(), true);
+    let writer = writer.into();
+    let mut process = kernel.start_other_and_wait_for_mark(PATIENT_PROCESS, writer, true);
     let errors = read(reader);
     assert_eq!(process.wait().code(), Some(3));
     let errors = errors.join().unwrap();

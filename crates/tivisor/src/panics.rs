@@ -84,6 +84,8 @@ pub fn report_to(messages: Output) -> io::Result<Backtraces> {
     panic::set_hook(Box::new(move |info| {
         // Before everything else, so that nothing that happens from now on can hide it.
         on_panic::record();
+        #[cfg(test)]
+        crate::run::defects::in_panic_hook();
         let place = info.location().map(ToString::to_string).unwrap_or_default();
         let ends_process = !can_unwind(info);
         let omitted = match reports.begin(&place, Instant::now()) {

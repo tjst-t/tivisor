@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 const LIMIT: usize = 256 << 10;
 /// Bytes that are written at once. No line of a message is longer, see [`crate::message`].
 pub const PIECE: usize = 4096;
+/// The same for a terminal, where each byte can become up to four. A terminal on a slow line
+/// takes only about 1000 bytes in a second, and [`Output::finish_unless_stuck`] sees whole pieces.
+const TERMINAL_PIECE: usize = 256;
 
 /// How the bytes are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +67,8 @@ struct State {
     waiting: Vec<u8>,
     /// Bytes that the thread has taken and not written yet.
     writing: usize,
+    /// Pieces that the thread has written, or could not write.
+    pieces: u64,
     lost: u64,
     overflowed: bool,
     failed: bool,
@@ -104,6 +109,10 @@ impl Output {
         warnings: Option<Output>,
     ) -> io::Result<Self> {
         let is_message = warnings.is_none();
+        let size = match format {
+            Format::Raw => PIECE,
+            Format::Escaped => TERMINAL_PIECE,
+        };
         let shared = Arc::new(Shared {
             is_message,
             state: Mutex::default(),
@@ -124,7 +133,7 @@ impl Output {
                     let taken = std::mem::take(&mut state.waiting);
                     state.writing = taken.len();
                     drop(state);
-                    for piece in pieces(&taken, is_message) {
+                    for piece in pieces(&taken, size, is_message) {
                         let mut write = |data: &_| line.write(&mut receiver, data, is_message);
                         let result = match format {
                             Format::Raw => write(piece),
@@ -200,13 +209,30 @@ impl Output {
     /// Waits until everything is written, but not longer than `timeout`. Returns how many
     /// bytes were lost, with those that are still not written.
     pub fn finish(&self, timeout: Duration) -> u64 {
-        let state = self.0.lock();
-        let unfinished = |s: &mut State| !s.waiting.is_empty() || s.writing > 0;
-        let result = self
-            .0
-            .changed
-            .wait_timeout_while(state, timeout, unfinished);
-        let state = result.unwrap_or_else(PoisonError::into_inner).0;
+        self.finish_unless_stuck(timeout, timeout)
+    }
+
+    /// As [`Self::finish`], but also ends when the receiver has taken nothing for `patience`.
+    /// This sees whole pieces, so a receiver that needs longer for one also counts as stuck.
+    pub fn finish_unless_stuck(&self, patience: Duration, timeout: Duration) -> u64 {
+        let deadline = Instant::now() + timeout;
+        let is_unfinished = |s: &State| !s.waiting.is_empty() || s.writing > 0;
+        let mut state = self.0.lock();
+        while is_unfinished(&state) {
+            let pieces = state.pieces;
+            let rest = deadline.saturating_duration_since(Instant::now());
+            let result = self
+                .0
+                .changed
+                .wait_timeout_while(state, patience.min(rest), |s| {
+                    is_unfinished(s) && s.pieces == pieces
+                });
+            let (guard, wait) = result.unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+            if wait.timed_out() {
+                break;
+            }
+        }
         state.lost + (state.waiting.len() + state.writing) as u64
     }
 }
@@ -227,6 +253,7 @@ impl Shared {
     fn written(&self, len: usize, result: Result<(), (usize, io::Error)>) {
         let mut state = self.lock();
         state.writing -= len;
+        state.pieces += 1;
         let mut warning = None;
         if let Err((lost, e)) = result {
             state.lost += lost as u64;
@@ -253,9 +280,9 @@ fn end_of_line(data: &[u8]) -> Option<usize> {
 
 /// The parts that are written at once. Something else can be written between them, so for
 /// messages they end with a line.
-fn pieces(mut data: &[u8], is_message: bool) -> impl Iterator<Item = &[u8]> {
+fn pieces(mut data: &[u8], size: usize, is_message: bool) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
-        let mut len = data.len().min(PIECE);
+        let mut len = data.len().min(size);
         if is_message && len < data.len() {
             len = end_of_line(&data[..len]).unwrap_or(len);
         }
@@ -609,5 +636,52 @@ mod tests {
         reader.read_exact(&mut received).unwrap();
         assert_eq!(received, data);
         assert_eq!(output.finish(TIMEOUT), 0);
+    }
+
+    /// Starts a thread that takes a page from a full output in each `interval`.
+    fn slow_receiver(interval: Duration) -> (Output, usize) {
+        let (mut reader, receiver) = io::pipe().unwrap();
+        // SAFETY: the call has no memory operand.
+        let room = unsafe { libc::fcntl(receiver.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        let mut output = Output::new(receiver, Format::Raw, Line::default(), None).unwrap();
+        output.write_all(&[7; LIMIT]).unwrap();
+        thread::spawn(move || {
+            while reader.read_exact(&mut [0; PIECE]).is_ok() {
+                thread::sleep(interval);
+            }
+        });
+        // After this many intervals, everything is written.
+        (output, (LIMIT - usize::try_from(room).unwrap()) / PIECE)
+    }
+
+    /// On a busy host, a receiver can seem to be stuck, so the times grow.
+    #[test]
+    fn a_slow_receiver_gets_everything() {
+        let gets_all = |patience: Duration| {
+            // Everything takes longer than `patience`, but not each piece.
+            let (output, pieces) = slow_receiver(patience / 16);
+            assert!(pieces >= 32, "{pieces}");
+            output.finish_unless_stuck(patience, TIMEOUT) == 0
+        };
+        let times = [1, 4, 16].map(Duration::from_secs);
+        assert!(times.into_iter().any(gets_all));
+    }
+
+    #[test]
+    fn the_wait_for_a_slow_receiver_has_a_limit() {
+        let (output, pieces) = slow_receiver(TIMEOUT / 100);
+        assert!(pieces >= 32, "{pieces}");
+        let lost = output.finish_unless_stuck(TIMEOUT, 3 * TIMEOUT / 100);
+        assert!(lost > 0, "the output waits as long as somebody reads");
+    }
+
+    #[test]
+    fn a_receiver_that_is_stuck_is_not_waited_for() {
+        let (_reader, receiver) = io::pipe().unwrap();
+        let mut output = Output::new(receiver, Format::Raw, Line::default(), None).unwrap();
+        output.write_all(&[7; LIMIT]).unwrap();
+        let start = Instant::now();
+        assert!(output.finish_unless_stuck(SOON, 2 * TIMEOUT) > 0);
+        assert!(start.elapsed() < TIMEOUT);
     }
 }
