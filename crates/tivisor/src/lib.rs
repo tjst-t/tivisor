@@ -33,6 +33,11 @@ pub mod device_state;
 pub mod devices;
 mod dirty;
 mod ending;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when a VM can start from firmware")
+)]
+mod fw_cfg;
 pub mod host;
 mod host_work;
 pub mod interrupts;
