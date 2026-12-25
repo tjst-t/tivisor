@@ -348,8 +348,38 @@ fn processor_time() -> Duration {
     Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
-/// Fails if the first message, which has 4 times as much in it as the second one, takes much more
-/// than 4 times as long. With quadratic time, it would be 16 times.
+/// With fewer, a few wrong ones could be the median.
+const ENOUGH_TIMES: usize = 31;
+
+/// The median of the times that show something. A VM can measure no time at all, although the thread
+/// has worked. One such time, or one that is too short, must not decide the result, so this is not
+/// the shortest time.
+#[track_caller]
+fn usual_time(mut times: Vec<Duration>) -> Duration {
+    let count = times.len();
+    times.retain(|time| !time.is_zero());
+    assert!(
+        times.len() >= ENOUGH_TIMES,
+        "CANNOT COMPARE: only {} of {count} times are not 0",
+        times.len()
+    );
+    times.sort_unstable();
+    times[times.len() / 2]
+}
+
+/// Whether the first times, for 4 times as much work as the second ones, are not much more than 4
+/// times as long. With quadratic time, they would be 16 times.
+#[track_caller]
+fn is_linear(times: [Vec<Duration>; 2]) -> bool {
+    let [all, quarter] = times;
+    // Not with `map`, which would hide the caller in the message.
+    let (all, quarter) = (usual_time(all), usual_time(quarter));
+    println!("{all:?}, and {quarter:?} for a quarter");
+    all < quarter * 9
+}
+
+/// Fails if the first message, which has 4 times as much in it as the second one, needs quadratic
+/// time.
 #[track_caller]
 fn assert_linear_time(messages: [String; 2]) {
     let time = |message: &String| {
@@ -357,15 +387,47 @@ fn assert_linear_time(messages: [String; 2]) {
         assert!(read_message(message.as_bytes(), Limits::RESPONSE).is_ok());
         processor_time() - start
     };
-    // The shortest times are the least disturbed. Both are measured in turns, because the speed
-    // of the processor changes.
-    let (mut all, mut quarter) = (Duration::MAX, Duration::MAX);
-    for _ in 0..30 {
-        all = all.min(time(&messages[0]));
-        quarter = quarter.min(time(&messages[1]));
+    // Both are measured in turns, because the speed of the processor changes.
+    let mut times = [Vec::new(), Vec::new()];
+    let enough =
+        |times: &Vec<Duration>| times.iter().filter(|time| !time.is_zero()).count() >= ENOUGH_TIMES;
+    for _ in 0..10 * ENOUGH_TIMES {
+        if times.iter().all(enough) {
+            break;
+        }
+        for (times, message) in times.iter_mut().zip(&messages) {
+            times.push(time(message));
+        }
     }
-    println!("{all:?}, and {quarter:?} for a quarter");
-    assert!(all < quarter * 9, "{all:?}, {quarter:?}");
+    assert!(is_linear(times.clone()), "{times:?}");
+}
+
+#[test]
+fn wrong_processor_times_do_not_decide() {
+    let times = |usual: u64, wrong: &[u64]| {
+        let mut times = vec![Duration::from_micros(usual); ENOUGH_TIMES];
+        times.extend(wrong.iter().copied().map(Duration::from_micros));
+        times
+    };
+    let wrong = [0, 0, 1, 1, 5000, 5000];
+    for (all, quarter) in [(&wrong[..], &[][..]), (&[], &wrong), (&wrong, &wrong)] {
+        assert!(is_linear([times(400, all), times(100, quarter)]));
+        assert!(!is_linear([times(1600, all), times(100, quarter)]));
+    }
+    // Times of 0 say nothing, however many they are.
+    let zeros = [0; 9 * ENOUGH_TIMES];
+    assert!(is_linear([times(400, &zeros), times(100, &zeros)]));
+    assert!(!is_linear([times(1600, &zeros), times(100, &zeros)]));
+    for missing in [[1, 0], [0, 1], [1, 1], [ENOUGH_TIMES; 2]] {
+        let times = missing.map(|missing| {
+            let mut times = times(100, &zeros);
+            times.drain(..missing);
+            times
+        });
+        let panic = std::panic::catch_unwind(|| is_linear(times)).unwrap_err();
+        let text = panic.downcast_ref::<String>().unwrap();
+        assert!(text.starts_with("CANNOT COMPARE: "), "{text}");
+    }
 }
 
 #[test]
