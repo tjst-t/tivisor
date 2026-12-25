@@ -43,6 +43,7 @@
 
 mod blk;
 mod in_flight;
+mod net;
 mod pci;
 mod registers;
 mod rng;
@@ -62,6 +63,7 @@ use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, 
 pub use blk::{Disk, DiskError, DiskOptions, WriteErrors};
 use in_flight::EndedIo;
 pub(crate) use in_flight::IoTracker;
+pub use net::{Nic, NicError, NicOptions, NicStatistics, OffloadLimit};
 pub use pci::VirtioPci;
 pub use registers::{QueueRegistersState, RegistersState};
 pub use state::{BackendState, VirtioState};
@@ -255,10 +257,6 @@ pub(crate) struct Queues {
 impl Queues {
     /// The indexes of all queues, in the order for this turn. Each turn begins with another
     /// queue, so that a busy one cannot use up every batch.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by the first device with several queues")
-    )]
     pub(crate) fn order(&self) -> impl Iterator<Item = usize> + use<> {
         let (first, count) = (self.first, self.list.len());
         (0..count).map(move |i| (first + i) % count)

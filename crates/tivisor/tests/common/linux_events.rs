@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use tivisor::control::Event;
 
-use crate::remote::Output;
-use crate::stuck::{Patience, Silence, Threads, print_always};
+use super::remote::Output;
+use super::stuck::{Patience, Silence, Threads, print_always};
 
 /// The next event.
 ///

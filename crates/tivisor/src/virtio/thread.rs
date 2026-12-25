@@ -3,15 +3,17 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+use super::Nic;
 use crate::seccomp::{self, Allowed, Argument, SIGNAL_LEN};
 
-/// The system calls of the thread. The devices are created on other threads.
-fn allowed() -> Allowed {
+/// The system calls of the thread. The devices are created on other threads. `taps` are the
+/// descriptors of the network interfaces.
+fn allowed(taps: impl IntoIterator<Item = RawFd>) -> Allowed {
     /// `KVM_SIGNAL_MSI` in `linux/kvm.h`.
     const SEND_MESSAGE: libc::Ioctl =
         libc::_IOW::<kvm_bindings::kvm_msi>(kvm_bindings::KVMIO, 0xa5);
@@ -20,6 +22,10 @@ fn allowed() -> Allowed {
     // Clears a signal.
     allowed.add(libc::SYS_read, [Argument::LongIs(2, SIGNAL_LEN)]);
     allowed.add(libc::SYS_ioctl, [Argument::Is(1, SEND_MESSAGE as u32)]);
+    for tap in taps {
+        allowed.add_for_file(libc::SYS_readv, tap);
+        allowed.add_for_file(libc::SYS_writev, tap);
+    }
     allowed
 }
 
@@ -73,6 +79,9 @@ struct Shared {
     /// The thread has to end.
     closing: AtomicBool,
     wake: Signal,
+    /// The files that the thread may read and write. They stay open as long as it exists, so
+    /// that their numbers cannot become those of other files.
+    taps: Vec<Arc<OwnedFd>>,
 }
 
 impl Shared {
@@ -83,9 +92,10 @@ impl Shared {
         self.devices.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn watch(&self, signal: &Signal, id: u64) -> io::Result<()> {
+    /// Runs the device with this index each time one of the events occurs.
+    fn watch(&self, file: BorrowedFd<'_>, events: libc::c_int, id: u64) -> io::Result<()> {
         let mut event = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
+            events: events as u32,
             u64: id,
         };
         // SAFETY: both descriptors are open, and the kernel only reads `event`.
@@ -93,7 +103,7 @@ impl Shared {
             libc::epoll_ctl(
                 self.epoll.as_raw_fd(),
                 libc::EPOLL_CTL_ADD,
-                signal.0.as_raw_fd(),
+                file.as_raw_fd(),
                 &mut event,
             )
         };
@@ -167,8 +177,14 @@ impl fmt::Debug for DeviceThread {
 }
 
 impl DeviceThread {
-    /// Starts a thread without devices.
+    /// Starts a thread without devices. They cannot be network interfaces.
     pub fn new() -> io::Result<Arc<Self>> {
+        Self::with_nics([])
+    }
+
+    /// Starts a thread without devices. Of all network interfaces, only these can be added
+    /// later, because the thread may not read or write any other file.
+    pub fn with_nics<'a>(nics: impl IntoIterator<Item = &'a Nic>) -> io::Result<Arc<Self>> {
         // SAFETY: the call has no memory operand.
         let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if fd < 0 {
@@ -180,10 +196,12 @@ impl DeviceThread {
             devices: Mutex::default(),
             closing: AtomicBool::new(false),
             wake: Signal::new()?,
+            taps: nics.into_iter().map(|nic| Arc::clone(nic.file())).collect(),
         });
-        shared.watch(&shared.wake, Shared::WAKE)?;
+        shared.watch(shared.wake.as_fd(), libc::EPOLLIN, Shared::WAKE)?;
+        let allowed = allowed(shared.taps.iter().map(|tap| tap.as_raw_fd()));
         let for_thread = Arc::clone(&shared);
-        let thread = seccomp::spawn("virtio", allowed(), move || for_thread.run())?;
+        let thread = seccomp::spawn("virtio", allowed, move || for_thread.run())?;
         Ok(Arc::new(Self {
             shared,
             thread: Some(thread),
@@ -198,9 +216,36 @@ impl DeviceThread {
         let signal = Signal::new()?;
         let device = Arc::new(create(signal.clone())?);
         let mut devices = self.shared.devices();
-        self.shared.watch(&signal, devices.len() as u64)?;
+        let index = devices.len() as u64;
+        self.shared.watch(signal.as_fd(), libc::EPOLLIN, index)?;
         devices.push((signal, Arc::<T>::clone(&device)));
         Ok(device)
+    }
+
+    /// Also runs a device when its tap gets frames or room for them. The device has to use the
+    /// tap each time until there is nothing or no room left, or until it knows that a signal
+    /// comes later.
+    ///
+    /// Fails if the thread was not created for this tap, or if another device has it.
+    pub(super) fn watch_tap<T: Work + 'static>(
+        &self,
+        device: &Arc<T>,
+        tap: &Arc<OwnedFd>,
+    ) -> io::Result<()> {
+        let devices = self.shared.devices();
+        let is_device =
+            |known: &Arc<dyn Work>| std::ptr::addr_eq(&raw const **known, &raw const **device);
+        let index = devices.iter().position(|(_, known)| is_device(known));
+        let is_known = self.shared.taps.iter().any(|known| Arc::ptr_eq(known, tap));
+        let (Some(index), true) = (index, is_known) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the thread for the devices was created without this network interface",
+            ));
+        };
+        // Without `EPOLLET`, a tap whose frames have to wait would keep the thread busy.
+        let events = libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLET;
+        self.shared.watch(tap.as_fd(), events, index as u64)
     }
 }
 
@@ -223,7 +268,20 @@ mod tests {
     #[test]
     fn the_thread_reads_only_signals() {
         for (len, expected) in [(0, false), (7, false), (8, true), (9, false), (512, false)] {
-            assert_eq!(allowed().permits(libc::SYS_read, [7, 0, len]), expected);
+            assert_eq!(allowed([]).permits(libc::SYS_read, [7, 0, len]), expected);
+        }
+    }
+
+    #[test]
+    fn frames_go_only_to_the_taps() {
+        for call in [libc::SYS_readv, libc::SYS_writev] {
+            for (file, expected) in [(6, false), (7, true), (8, false), (9, true)] {
+                assert_eq!(allowed([7, 9]).permits(call, [file, 0, 3]), expected);
+            }
+            assert!(!allowed([]).permits(call, [7, 0, 3]));
+        }
+        for call in [libc::SYS_pwritev, libc::SYS_preadv, libc::SYS_sendmsg] {
+            assert!(!allowed([7]).permits(call, [7, 0, 3]));
         }
     }
 
@@ -237,7 +295,7 @@ mod tests {
             (0xae41, false),      // KVM_CREATE_VCPU
             (0, false),
         ] {
-            let is_allowed = allowed().permits(libc::SYS_ioctl, [7, operation, 0]);
+            let is_allowed = allowed([]).permits(libc::SYS_ioctl, [7, operation, 0]);
             assert_eq!(is_allowed, expected, "{operation:#x}");
         }
     }

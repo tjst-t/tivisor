@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -10,7 +10,7 @@ use super::in_flight::KeepVm;
 use super::registers::{self, QueueRegistersState, Registers, Start, Work, common};
 use super::rng::Rng;
 use super::thread::{self, DeviceThread, Signal};
-use super::{BATCH, Backend, Description, Disk, Fault, IoTracker, Queues, Turn, VirtioState};
+use super::{BATCH, Backend, Description, Disk, Fault, IoTracker, Nic, Queues, Turn, VirtioState};
 use crate::bus::ConfigChange;
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use crate::device_state::InvalidState;
@@ -713,7 +713,7 @@ pub struct VirtioPci {
     /// Whether the backend can be saved.
     has_state: bool,
     /// Ends when the last device is gone.
-    _thread: Arc<DeviceThread>,
+    thread: Arc<DeviceThread>,
 }
 
 impl fmt::Debug for VirtioPci {
@@ -736,6 +736,17 @@ impl VirtioPci {
     /// [`Machine::wait_until_unused`](crate::machine::Machine::wait_until_unused).
     pub fn disk(vm: &Vm, thread: &Arc<DeviceThread>, disk: &Disk) -> io::Result<Arc<Self>> {
         disk.connect(|description, create| Self::new(Host::of(vm), thread, description, create))
+    }
+
+    /// A network interface. As with a disk, only one VM may use it at a time. The thread must
+    /// have been created for it ([`DeviceThread::with_nics`]).
+    pub fn nic(vm: &Vm, thread: &Arc<DeviceThread>, nic: &Nic) -> io::Result<Arc<Self>> {
+        nic.connect(|description, create| Self::new(Host::of(vm), thread, description, create))
+    }
+
+    /// Also runs the device for its tap ([`DeviceThread::watch_tap`]).
+    pub(super) fn watch_tap(&self, tap: &Arc<OwnedFd>) -> io::Result<()> {
+        self.thread.watch_tap(&self.core, tap)
     }
 
     /// Changes the device configuration and tells the driver ([`Core::change_config`]).
@@ -821,7 +832,7 @@ impl VirtioPci {
             queue_count,
             set_ioeventfd: host.set_ioeventfd,
             ioeventfds: Mutex::new(0),
-            _thread: Arc::clone(thread),
+            thread: Arc::clone(thread),
         }))
     }
 
@@ -842,6 +853,12 @@ impl VirtioPci {
         states
             .map(|queue| Some(queue.as_ref()?.state().expect("the queue is stopped")))
             .collect()
+    }
+
+    /// Does what the device thread does after a signal, until there is nothing more to do.
+    #[cfg(test)]
+    pub(super) fn run_for_test(&self) {
+        while thread::Work::run(&*self.core) {}
     }
 
     #[cfg(test)]

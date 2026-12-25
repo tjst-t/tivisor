@@ -176,7 +176,7 @@ impl Device for Ports {
 
 /// A bzImage that contains nothing but the guest.
 pub fn image() -> Vec<u8> {
-    crate::boot::bzimage(guest())
+    super::boot::bzimage(guest())
 }
 
 /// What the guest has written to its serial port.

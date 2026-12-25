@@ -15,7 +15,7 @@ use crate::topology::Topology;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A machine whose guest does nothing, and its events.
-fn machine(add_devices: AddDevices) -> (Receiver<Event>, Machine) {
+pub(super) fn machine(add_devices: AddDevices) -> (Receiver<Event>, Machine) {
     // The entry point is in the kernel, after the setup sectors.
     const SETUP: usize = 3 * 512;
     const JUMP_TO_ITSELF: [u8; 2] = [0xeb, 0xfe];

@@ -5,6 +5,7 @@ pub(super) mod disk;
 mod faults;
 mod machine;
 mod moves;
+mod net;
 mod random;
 mod registers;
 mod requests;
@@ -190,9 +191,16 @@ impl Machine {
         devices: impl IntoIterator<Item = Build>,
         saved: Option<&Saved>,
     ) -> Result<(Self, Devices, Option<RestoredDevices>), PciNotRestored> {
+        Self::build_on(&DeviceThread::new().unwrap(), devices, saved)
+    }
+
+    fn build_on(
+        thread: &Arc<DeviceThread>,
+        devices: impl IntoIterator<Item = Build>,
+        saved: Option<&Saved>,
+    ) -> Result<(Self, Devices, Option<RestoredDevices>), PciNotRestored> {
         let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
         let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
-        let thread = DeviceThread::new().unwrap();
         let mut root = PciRoot::new();
         let mut logs = Vec::new();
         let mut functions = Vec::new();
@@ -203,7 +211,7 @@ impl Machine {
                 ..Log::default()
             });
             log.ioeventfds_left.store(usize::MAX, Ordering::SeqCst);
-            let device = build(log.host(&memory), &thread).unwrap();
+            let device = build(log.host(&memory), thread).unwrap();
             root.add(slot, Arc::<VirtioPci>::clone(&device)).unwrap();
             functions.push(device);
             logs.push(log);

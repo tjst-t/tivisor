@@ -15,6 +15,10 @@ compile_error!("TiVisor supports only x86-64 Linux hosts");
 #[path = "../tests/common/mod.rs"]
 mod machine_code;
 
+// Some modules in `tests/common` are also in the tests of this crate.
+#[cfg(test)]
+extern crate self as tivisor;
+
 mod acpi;
 pub mod address_map;
 mod aml;

@@ -1,0 +1,351 @@
+//! A Linux guest that exchanges data with the other side of its network interface over TCP.
+//!
+//! The side that connects first sends [`LEN`] bytes and their checksum, and then gets as many.
+//! The guest does that twice after each boot, with a new start of the driver in between. Then
+//! it restarts the VM.
+
+use std::sync::mpsc::{Receiver, channel};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use tivisor::control::{Event, ResetReason};
+use tivisor::host::Host;
+use tivisor::machine::{AddDevices, Config, End, Machine, MachineError, MachineHandle};
+use tivisor::topology::Topology;
+
+use super::boot::{cpio, elf, has_no_problems, kernel, program_output};
+use super::remote::{Output, TIMEOUT};
+use super::{linux_events, wait};
+
+/// Bytes in each direction.
+pub const LEN: usize = 32 << 20;
+
+/// What the guest prints each time it has got the right data.
+const WORKS: &str = "TiVisor: TCP works.";
+
+/// The arguments for the program, at the end of the command line. The guest waits for a
+/// connection to 10.0.0.1, or connects to that address from 10.0.0.2.
+#[allow(dead_code, reason = "some tests only need a client")]
+pub const SERVER: &str = "-- s";
+pub const CLIENT: &str = "-- c";
+
+/// The machine with the guest.
+pub struct Guest {
+    pub output: Output,
+    handle: MachineHandle,
+    events: Receiver<Event>,
+    machine: JoinHandle<Result<End, MachineError>>,
+}
+
+impl Guest {
+    /// `role` is [`SERVER`] or [`CLIENT`], and `add_devices` adds the network interface.
+    pub fn start(role: &str, add_devices: AddDevices) -> Self {
+        let output = Output::default();
+        let (sender, events) = channel();
+        let topology = Topology::one_package(2);
+        let mut config = Config::new(topology, 256 << 20, kernel(), Duration::ZERO);
+        config.initramfs = cpio("init", &elf(net_init()));
+        config.command_line = format!("console=ttyS0 panic=-1 {role}").into_bytes();
+        config.serial = Box::new(output.clone());
+        config.add_devices = add_devices;
+        config.on_event = Box::new(move |event| {
+            // Whether 2 MiB pages are missing depends on the host.
+            if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
+                sender.send(event).unwrap();
+            }
+        });
+        let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        Self {
+            output,
+            handle: machine.handle(),
+            events,
+            machine: std::thread::spawn(move || machine.run()),
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.output.0.lock().unwrap()).into_owned()
+    }
+
+    /// Waits until the guest restarts the VM, which it does only after it has got everything.
+    #[track_caller]
+    pub fn wait_for_restart(&self) {
+        let event = linux_events::next(&self.events, &self.output);
+        assert_eq!(
+            event,
+            Ok(Event::Reset(ResetReason::Guest)),
+            "{}",
+            self.text()
+        );
+    }
+
+    /// Ends the VM after this many restarts.
+    #[track_caller]
+    pub fn end(self, restarts: usize) {
+        self.handle.end();
+        let text = self.text();
+        assert_eq!(wait::join(self.machine, TIMEOUT).unwrap(), End::Requested);
+        // The guest had no slow operations that exceed the limit.
+        let delays = self.handle.delay_statistics();
+        assert_eq!(delays.count, 0, "{delays:?}");
+        has_no_problems(&text);
+        let works = program_output(&text).matches(WORKS).count();
+        assert!(works >= 2 * restarts, "{text}");
+    }
+}
+
+// Constant registers: rbp is the role, r15 a buffer of 1 MiB, r14 the rounds that are left.
+// r13 is the connection. The stack begins with 64 bytes for structures.
+machine_code!(
+    net_init,
+    "mov rax, [rsp + 16]", // the first argument
+    "movzx ebp, byte ptr [rax]",
+    "sub rsp, 0x100000",
+    "mov r15, rsp",
+    "sub rsp, 64",
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 30f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 31f]",
+    "lea rsi, [rip + 30f]",
+    "mov rdx, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "mov r14d, 2",
+    // Sets the address of eth0 and starts it.
+    "10: mov eax, 41", // socket
+    "mov edi, 2",
+    "mov esi, 2",
+    "xor edx, edx",
+    "call 4f",
+    "mov r12d, eax",
+    "mov rax, 0x30687465", // eth0
+    "mov [rsp], rax",
+    "mov qword ptr [rsp + 8], 0",
+    "mov dword ptr [rsp + 16], 2", // AF_INET
+    "mov eax, 0x0100000a",
+    "cmp ebp, 0x73", // s
+    "je 11f",
+    "mov eax, 0x0200000a",
+    "11: mov [rsp + 20], eax",
+    "mov qword ptr [rsp + 24], 0",
+    "mov esi, 0x8916", // SIOCSIFADDR
+    "call 5f",
+    "mov dword ptr [rsp + 16], 1", // IFF_UP
+    "mov esi, 0x8914",             // SIOCSIFFLAGS
+    "call 5f",
+    "mov edi, r12d",
+    "call 6f",
+    // 10.0.0.1, port 5000.
+    "mov dword ptr [rsp], 0x88130002",
+    "mov dword ptr [rsp + 4], 0x0100000a",
+    "mov qword ptr [rsp + 8], 0",
+    "cmp ebp, 0x73",
+    "je 13f",
+    // Tries to connect until the other side is ready.
+    "12: call 7f",
+    "mov r13d, eax",
+    "mov edi, eax",
+    "mov eax, 42", // connect
+    "mov rsi, rsp",
+    "mov edx, 16",
+    "syscall",
+    "test rax, rax",
+    "jns 14f",
+    "mov edi, r13d",
+    "call 6f",
+    "mov eax, 35", // nanosleep
+    "lea rdi, [rip + 36f]",
+    "xor esi, esi",
+    "call 4f",
+    "jmp 12b",
+    "14: call 20f",
+    "call 22f",
+    "mov edi, r13d",
+    "call 6f",
+    "jmp 16f",
+    // Waits for a connection.
+    "13: call 7f",
+    "mov r12d, eax",
+    "mov dword ptr [rsp + 16], 1",
+    "mov edi, eax",
+    "mov eax, 54", // setsockopt
+    "mov esi, 1",
+    "mov edx, 2", // SO_REUSEADDR
+    "lea r10, [rsp + 16]",
+    "mov r8d, 4",
+    "call 4f",
+    "mov eax, 49", // bind
+    "mov edi, r12d",
+    "mov rsi, rsp",
+    "mov edx, 16",
+    "call 4f",
+    "mov eax, 50", // listen
+    "mov edi, r12d",
+    "mov esi, 1",
+    "call 4f",
+    "mov eax, 43", // accept
+    "mov edi, r12d",
+    "xor esi, esi",
+    "xor edx, edx",
+    "call 4f",
+    "mov r13d, eax",
+    "mov edi, r12d",
+    "call 6f",
+    "call 22f",
+    "call 20f",
+    // The other side ends the connection when it has got everything. If that is lost, because
+    // the other side starts again, 5 seconds have to be enough.
+    "mov qword ptr [rsp + 16], 5",
+    "mov qword ptr [rsp + 24], 0",
+    "mov eax, 54",
+    "mov edi, r13d",
+    "mov esi, 1",
+    "mov edx, 20", // SO_RCVTIMEO
+    "lea r10, [rsp + 16]",
+    "mov r8d, 16",
+    "call 4f",
+    "xor eax, eax", // read
+    "mov edi, r13d",
+    "mov rsi, r15",
+    "mov edx, 1",
+    "syscall",
+    "mov edi, r13d",
+    "call 6f",
+    // The driver starts again, or the VM.
+    "16: lea rsi, [rip + 34f]",
+    "mov edx, 20",
+    "call 2f",
+    "dec r14d",
+    "jz 17f",
+    "lea rdi, [rip + 32f]",
+    "call 8f",
+    "lea rdi, [rip + 33f]",
+    "call 8f",
+    "jmp 10b",
+    "17: mov eax, 16", // ioctl
+    "mov edi, 1",
+    "mov esi, 0x5409", // TCSBRK, with an argument that means tcdrain
+    "mov edx, 1",
+    "call 4f",
+    "mov eax, 169", // reboot
+    "mov edi, 0xfee1dead",
+    "mov esi, 672274793",
+    "mov edx, 0x1234567", // LINUX_REBOOT_CMD_RESTART
+    "call 4f",
+    "ud2",
+    // Writes `edx` bytes at `rsi` to the console.
+    "2: mov eax, 1",
+    "mov edi, 1",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "mov eax, 60", // exit
+    "syscall",
+    // The operation `esi` on eth0.
+    "5: mov eax, 16",
+    "mov edi, r12d",
+    "lea rdx, [rsp + 8]",
+    "jmp 4b",
+    // Closes `edi`.
+    "6: mov eax, 3",
+    "jmp 4b",
+    // Creates a socket for TCP.
+    "7: mov eax, 41",
+    "mov edi, 2",
+    "mov esi, 1",
+    "xor edx, edx",
+    "jmp 4b",
+    // Writes the name of the device to the file `rdi`.
+    "8: mov eax, 2", // open
+    "mov esi, 1",
+    "call 4b",
+    "mov r12d, eax",
+    "mov edi, eax",
+    "mov eax, 1",
+    "lea rsi, [rip + 35f]",
+    "mov edx, 7",
+    "call 4b",
+    "mov edi, r12d",
+    "jmp 6b",
+    // Sends the data. The byte at each position is the sum of two bytes of the position.
+    "20: xor ebx, ebx", // the checksum
+    "xor r9d, r9d",     // the position
+    "21: mov r8, r15",
+    "24: mov eax, r9d",
+    "shr eax, 12",
+    "add eax, r9d",
+    "mov [r8], al",
+    "movzx eax, al",
+    "rol rbx, 5",
+    "add rbx, rax",
+    "inc r8",
+    "inc r9d",
+    "test r9d, 0xfffff",
+    "jnz 24b",
+    "mov r10d, 0x100000",
+    "mov rsi, r15",
+    "call 25f",
+    "cmp r9d, 0x2000000",
+    "jne 21b",
+    "mov [r15], rbx",
+    "mov rsi, r15",
+    "mov r10d, 8",
+    // Writes `r10d` bytes at `rsi` to the connection.
+    "25: mov eax, 1",
+    "mov edi, r13d",
+    "mov edx, r10d",
+    "call 4b",
+    "add rsi, rax",
+    "sub r10d, eax",
+    "jnz 25b",
+    "ret",
+    // Receives the data and compares the checksum.
+    "22: xor ebx, ebx",
+    "mov r9d, 0x2000000",
+    "26: mov edx, 0x100000",
+    "cmp r9d, edx",
+    "cmovb edx, r9d",
+    "call 28f",
+    "sub r9d, eax",
+    "mov r8, r15",
+    "27: movzx ecx, byte ptr [r8]",
+    "rol rbx, 5",
+    "add rbx, rcx",
+    "inc r8",
+    "dec eax",
+    "jnz 27b",
+    "test r9d, r9d",
+    "jnz 26b",
+    "mov edx, 8",
+    "call 28f",
+    "cmp [r15], rbx",
+    "jne 29f",
+    "ret",
+    // Reads up to `edx` bytes from the connection. It must not end here.
+    "28: xor eax, eax",
+    "mov edi, r13d",
+    "mov rsi, r15",
+    "call 4b",
+    "test eax, eax",
+    "jz 29f",
+    "ret",
+    // Shows an exit code that is no error number.
+    "29: mov eax, -200",
+    "jmp 9b",
+    "30: .asciz \"/sys\"",
+    "31: .asciz \"sysfs\"",
+    "32: .asciz \"/sys/bus/virtio/drivers/virtio_net/unbind\"",
+    "33: .asciz \"/sys/bus/virtio/drivers/virtio_net/bind\"",
+    "34: .ascii \"TiVisor: TCP works.\\n\"",
+    "35: .ascii \"virtio0\"",
+    ".balign 8",
+    "36: .quad 0, 10000000",
+);

@@ -517,6 +517,11 @@ impl Queue {
         }
     }
 
+    /// The number of descriptors, and so the most requests that the device can have.
+    pub(crate) fn size(&self) -> u16 {
+        self.ring.size
+    }
+
     /// Sets whether the guest allows access to RAM (S-E7). It does at first. While it does not,
     /// the queue returns no requests, and [`Queue::complete`] only notes the results, for
     /// [`Queue::complete_ended`].

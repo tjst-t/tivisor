@@ -1,0 +1,529 @@
+//! Commands of the driver (S-N4).
+
+use std::fmt;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use super::header::Offloads;
+use super::{Nic, feature, guest_offloads, lock};
+use crate::seccomp::{self, Allowed, Argument};
+use crate::virtio::in_flight::{IoInFlight, KeepVm};
+use crate::virtio::{Batch, Fault, IoTracker, Queue, Signal, Turn};
+use crate::virtqueue::{Request, Taken, Written};
+
+/// Class and number of the commands. After them comes what the command needs.
+const ANNOUNCED: [u8; 2] = [3, 0];
+const SET_OFFLOADS: [u8; 2] = [5, 0];
+
+/// What the driver gets for a command.
+const OK: u8 = 0;
+const ERROR: u8 = 1;
+
+/// How often guests can change the offloads of a tap while the device runs (D-28). The host may
+/// have to lock all of its networks for that, so more interfaces must not allow more changes.
+///
+/// All interfaces of a VM get clones of one limit. It exists longer than the VM, so that a
+/// reset does not allow more either. What exceeds the limit is done later.
+#[derive(Debug, Clone, Default)]
+pub struct OffloadLimit(Arc<Mutex<Option<Instant>>>);
+
+impl OffloadLimit {
+    /// The numbers are provisional: 10 changes at once, and then 10 per second.
+    const COST: Duration = Duration::from_millis(100);
+    const BURST: u32 = 10;
+
+    /// A limit without any changes until now.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forgets all changes until now.
+    #[cfg(test)]
+    pub(crate) fn clear_for_test(&self) {
+        *lock(&self.0) = None;
+    }
+
+    /// Counts a change. If it would exceed the limit, returns when to ask again.
+    fn take(&self, now: Instant) -> Result<(), Instant> {
+        // When all changes until now are paid for.
+        let mut paid = lock(&self.0);
+        let next = paid.map_or(now, |paid| paid.max(now)) + Self::COST;
+        let burst = Self::COST * Self::BURST;
+        if next > now + burst {
+            // Never before `now`, because of the comparison.
+            return Err(next - burst);
+        }
+        *paid = Some(next);
+        Ok(())
+    }
+}
+
+/// A command that the device can execute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Command {
+    /// The guest has told the network its addresses.
+    Announced,
+    SetOffloads(Offloads),
+}
+
+/// Reads a command. `None` if it is unknown, or wrong for the features of the driver.
+fn parse(request: &Request, features: u64) -> Option<Command> {
+    let mut kind = [0; 2];
+    request.read(0, &mut kind)?;
+    let len = request.readable_len();
+    match kind {
+        ANNOUNCED if features & feature::GUEST_ANNOUNCE != 0 && len == 2 => {
+            Some(Command::Announced)
+        }
+        SET_OFFLOADS if features & feature::CONTROL_OFFLOADS != 0 && len == 10 => {
+            let mut offloads = [0; 8];
+            request.read(2, &mut offloads)?;
+            let offloads = u64::from_le_bytes(offloads);
+            let possible = feature::GUEST_CHECKSUM | feature::GUEST_TSO4 | feature::GUEST_TSO6;
+            if offloads & !(features & possible) != 0 {
+                return None;
+            }
+            let offloads = guest_offloads(offloads);
+            offloads
+                .is_possible()
+                .then_some(Command::SetOffloads(offloads))
+        }
+        _ => None,
+    }
+}
+
+/// The state of the control queue.
+pub(super) struct Control {
+    worker: Worker,
+    tracker: IoTracker,
+    /// What the frames for the guest may leave to it, as far as the guest knows.
+    offloads: Offloads,
+    /// What the last command changes them to, while the host works on it.
+    changing: Option<Offloads>,
+    /// A change has failed, so the tap can have other offloads than the guest thinks.
+    has_failed: bool,
+    /// A command that waits for the limit.
+    held: Option<(Request, Offloads)>,
+}
+
+impl Control {
+    pub(super) fn new(nic: &Nic, signal: Signal, tracker: IoTracker) -> io::Result<Self> {
+        Ok(Self {
+            worker: Worker::new(nic, signal, tracker.keep_vm())?,
+            tracker,
+            offloads: Offloads::default(),
+            changing: None,
+            has_failed: false,
+            held: None,
+        })
+    }
+
+    /// The driver starts the device with these offloads.
+    pub(super) fn start(&mut self, offloads: Offloads) {
+        self.reset();
+        self.offloads = offloads;
+    }
+
+    /// Forgets everything. No command is in progress now.
+    pub(super) fn reset(&mut self) {
+        self.offloads = Offloads::default();
+        self.changing = None;
+        self.has_failed = false;
+        self.held = None;
+        self.worker.take_result();
+    }
+
+    /// Puts the command that waits back into the queue. One in progress ends by itself.
+    pub(super) fn stop(&mut self, queue: &mut Queue) -> Result<(), Fault> {
+        if let Some((request, _)) = self.held.take() {
+            queue.put_back(request)?;
+        }
+        Ok(())
+    }
+
+    /// What the frames for the guest may leave to it now. During a change, that is only what is
+    /// allowed before and after it.
+    pub(super) fn offloads(&mut self) -> Offloads {
+        if let Some(new) = self.changing
+            && let Some(succeeded) = self.worker.take_result()
+        {
+            self.changing = None;
+            self.has_failed = !succeeded;
+            if succeeded {
+                self.offloads = new;
+            }
+        }
+        match self.changing {
+            Some(new) => self.offloads.common(new),
+            None => self.offloads,
+        }
+    }
+
+    /// Executes commands, until there are no more or one of them takes time.
+    pub(super) fn process(
+        &mut self,
+        queue: &mut Queue,
+        batch: &mut Batch,
+        nic: &Nic,
+        features: u64,
+    ) -> Result<Turn, Fault> {
+        // The commands are executed in their order, so the others wait for this one.
+        if self.changing.is_some() {
+            return Ok(Turn::Finished);
+        }
+        loop {
+            queue.pause_notifications();
+            loop {
+                let (request, offloads) = match self.held.take() {
+                    Some(held) => held,
+                    None => {
+                        let (request, command) = match queue.take(batch)? {
+                            Taken::Request(request) => {
+                                let command = parse(&request, features);
+                                (request, command)
+                            }
+                            Taken::TooLong(request) => (request, None),
+                            Taken::Empty => break,
+                            Taken::BatchLimit => return Ok(Turn::Again),
+                            Taken::DataLimit | Taken::Stopped => return Ok(Turn::Finished),
+                        };
+                        if request.writable_len() == 0 {
+                            return Err(Fault::Driver("a command has no place for the result"));
+                        }
+                        let is_set = |new| new == self.offloads && !self.has_failed;
+                        let result = match command {
+                            Some(Command::SetOffloads(new)) if !is_set(new) => Err(new),
+                            Some(_) => Ok(OK),
+                            None => Ok(ERROR),
+                        };
+                        match result {
+                            Err(offloads) => (request, offloads),
+                            Ok(result) => {
+                                request.write(0, &[result]).ok_or(Fault::Bug)?;
+                                let written = Written::Ranges(std::slice::from_ref(&(0..1)));
+                                queue.complete([request.finish(written, 1)])?;
+                                continue;
+                            }
+                        }
+                    }
+                };
+                if let Err(later) = nic.0.limit.take(Instant::now()) {
+                    self.held = Some((request, offloads));
+                    self.worker.wake_at(later);
+                    return Ok(Turn::Finished);
+                }
+                self.changing = Some(offloads);
+                let io = self.tracker.begin(request, &nic.0.file);
+                self.worker.start(Job { io, offloads });
+                return Ok(Turn::Finished);
+            }
+            if !queue.resume_notifications()? {
+                return Ok(Turn::Finished);
+            }
+        }
+    }
+}
+
+/// A change of the offloads for the thread.
+struct Job {
+    io: IoInFlight,
+    offloads: Offloads,
+}
+
+#[derive(Default)]
+struct State {
+    job: Option<Job>,
+    /// Whether the last change has succeeded.
+    result: Option<bool>,
+    /// When the device has to run again.
+    wake_at: Option<Instant>,
+    closing: bool,
+}
+
+/// What the thread has to do.
+enum Next {
+    Change(Job),
+    Wake,
+    End,
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn next(&self) -> Next {
+        let mut state = lock(&self.state);
+        loop {
+            if state.closing {
+                return Next::End;
+            }
+            if let Some(job) = state.job.take() {
+                return Next::Change(job);
+            }
+            state = match state.wake_at {
+                None => {
+                    let state = self.changed.wait(state);
+                    state.unwrap_or_else(PoisonError::into_inner)
+                }
+                Some(time) => {
+                    let left = time.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        state.wake_at = None;
+                        return Next::Wake;
+                    }
+                    let result = self.changed.wait_timeout(state, left);
+                    result.unwrap_or_else(PoisonError::into_inner).0
+                }
+            };
+        }
+    }
+
+    fn run(&self, nic: &Nic, signal: &Signal) {
+        loop {
+            match self.next() {
+                Next::End => return,
+                Next::Wake => signal.send(),
+                Next::Change(Job { mut io, offloads }) => {
+                    // A panic ends this thread and leaves the command in progress, as with the
+                    // threads of a disk (D-35).
+                    let is_changed = nic.0.set_offloads(offloads, None).is_ok();
+                    // The device has checked that there is a place for the result.
+                    let status = if is_changed { OK } else { ERROR };
+                    let _ = io.parts().0.write(0, &[status]);
+                    // First, because the signal for the end makes the device look for this.
+                    lock(&self.state).result = Some(is_changed);
+                    io.finish(Written::Ranges(std::slice::from_ref(&(0..1))), 1);
+                }
+            }
+        }
+    }
+}
+
+/// What the thread keeps, in the order of the drops.
+struct Kept {
+    nic: Nic,
+    /// Whoever waits for the end of the VM may then use the tap for another one.
+    _vm: Option<KeepVm>,
+}
+
+/// The system calls of the thread.
+fn allowed(tap: libc::c_int) -> Allowed {
+    let mut allowed = Allowed::common();
+    allowed.add(
+        libc::SYS_ioctl,
+        [
+            Argument::Is(0, tap as u32),
+            Argument::Is(1, libc::TUNSETOFFLOAD as u32),
+        ],
+    );
+    allowed
+}
+
+/// The thread that changes the offloads. The device thread must not do that, because it can take
+/// long (D-35).
+///
+/// The drop does not wait for a change (D-37).
+struct Worker(Arc<Shared>);
+
+impl fmt::Debug for Worker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Worker").finish_non_exhaustive()
+    }
+}
+
+impl Worker {
+    fn new(nic: &Nic, signal: Signal, vm: Option<KeepVm>) -> io::Result<Self> {
+        let worker = Self(Arc::default());
+        let shared = Arc::clone(&worker.0);
+        let allowed = allowed(nic.0.file.as_raw_fd());
+        let kept = Kept {
+            nic: nic.clone(),
+            _vm: vm,
+        };
+        seccomp::spawn("nic", allowed, move || {
+            // The whole value, not only the part that is used.
+            let kept = kept;
+            shared.run(&kept.nic, &signal);
+        })?;
+        Ok(worker)
+    }
+
+    /// Begins a change. The last one must have ended.
+    fn start(&self, job: Job) {
+        lock(&self.0.state).job = Some(job);
+        self.0.changed.notify_one();
+    }
+
+    /// Whether the change has succeeded, if it has ended since the last call.
+    fn take_result(&self) -> Option<bool> {
+        lock(&self.0.state).result.take()
+    }
+
+    fn wake_at(&self, time: Instant) {
+        lock(&self.0.state).wake_at = Some(time);
+        self.0.changed.notify_one();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let job = {
+            let mut state = lock(&self.0.state);
+            state.closing = true;
+            state.job.take()
+        };
+        self.0.changed.notify_one();
+        // The host has not begun with it. Whoever waits for its end must not wait forever.
+        if let Some(job) = job {
+            job.io.put_back(Written::Ranges(&[]));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+
+    use super::*;
+    use crate::address_map::AddressMap;
+    use crate::memory::GuestMemory;
+    use crate::pci::SlowOperations;
+    use crate::virtio::DataBudget;
+    use crate::virtio::net::{NicOptions, Tap};
+    use crate::virtio::tests::wait_until;
+    use crate::virtqueue::{QueueOptions, Ring, RingAddresses};
+
+    #[test]
+    fn the_limit_allows_ten_changes_and_then_ten_per_second() {
+        let limit = OffloadLimit::new();
+        let start = Instant::now();
+        let ms = |ms| start + Duration::from_millis(ms);
+        // The clones are the same limit.
+        for _ in 0..5 {
+            assert_eq!(limit.take(start), Ok(()));
+            assert_eq!(limit.clone().take(start), Ok(()));
+        }
+        // What was refused does not count.
+        for _ in 0..3 {
+            assert_eq!(limit.take(start), Err(ms(100)));
+        }
+        assert_eq!(limit.take(ms(99)), Err(ms(100)));
+        assert_eq!(limit.take(ms(100)), Ok(()));
+        assert_eq!(limit.take(ms(100)), Err(ms(200)));
+        assert_eq!(limit.take(ms(350)), Ok(()));
+        assert_eq!(limit.take(ms(350)), Ok(()));
+        assert_eq!(limit.take(ms(350)), Err(ms(400)));
+        // A long break allows no more than ten.
+        for _ in 0..10 {
+            assert_eq!(limit.take(ms(100_000)), Ok(()));
+        }
+        assert_eq!(limit.take(ms(100_000)), Err(ms(100_100)));
+    }
+
+    #[test]
+    fn the_thread_changes_only_the_offloads_of_its_tap() {
+        let is_allowed =
+            |file, operation| allowed(7).permits(libc::SYS_ioctl, [file, operation, 0]);
+        assert!(is_allowed(7, libc::TUNSETOFFLOAD));
+        assert!(!is_allowed(8, libc::TUNSETOFFLOAD));
+        assert!(!is_allowed(7, libc::TUNSETIFF));
+        for call in [libc::SYS_readv, libc::SYS_writev, libc::SYS_read] {
+            assert!(!allowed(7).permits(call, [7, 0, 1]));
+        }
+    }
+
+    struct NoTap;
+
+    impl Tap for NoTap {
+        unsafe fn receive(&self, _: &[libc::iovec]) -> io::Result<usize> {
+            unreachable!()
+        }
+        unsafe fn send(&self, _: &[libc::iovec]) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn set_offloads(&self, _: Offloads) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn nic() -> Nic {
+        let file = Arc::new(File::open("/dev/null").unwrap().into());
+        let options = NicOptions {
+            mac: [2, 0, 0, 0, 0, 1],
+            mtu: 1500,
+        };
+        Nic::with_tap(file, Arc::new(NoTap), options, OffloadLimit::new()).unwrap()
+    }
+
+    /// The guest can start the device as often as it wants (D-28).
+    #[test]
+    fn a_start_that_changes_the_offloads_is_a_slow_operation() {
+        let nic = nic();
+        let count = |offloads| {
+            let mut operations = SlowOperations::default();
+            nic.0.set_offloads(offloads, Some(&mut operations)).unwrap();
+            operations.count()
+        };
+        assert_eq!(count(Offloads::ALL), 1);
+        assert_eq!(count(Offloads::ALL), 0);
+        assert_eq!(count(Offloads::default()), 1);
+    }
+
+    /// Whoever waits for the end of the VM may use the tap for another one.
+    #[test]
+    fn the_thread_keeps_the_vm_until_it_no_longer_has_the_tap() {
+        for _ in 0..20 {
+            let nic = nic();
+            let vm: KeepVm = Arc::new(());
+            let kept = Some(Arc::clone(&vm));
+            let worker = Worker::new(&nic, Signal::new().unwrap(), kept).unwrap();
+            assert_eq!((Arc::strong_count(&vm), Arc::strong_count(&nic.0)), (2, 2));
+            drop(worker);
+            wait_until("the end of the thread", || Arc::strong_count(&vm) == 1);
+            assert_eq!(Arc::strong_count(&nic.0), 1);
+        }
+    }
+
+    /// The VM ends just after the command has come.
+    #[test]
+    fn a_change_that_has_not_begun_ends_with_the_device() {
+        let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
+        let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
+        let addresses = RingAddresses {
+            size: 8,
+            descriptors: 0x10_0000,
+            available: 0x10_1000,
+            used: 0x10_2000,
+        };
+        let options = QueueOptions {
+            event_index: false,
+            max_request: 4096,
+            budget: DataBudget::new(u64::MAX, || {}),
+        };
+        let ring = Ring::new(&memory, 8, &addresses).unwrap();
+        let mut queue = Queue::start(ring, options);
+        queue.allow_access(true);
+        // One buffer of 1 byte.
+        memory.guest_write(0x10_0000, &0x10_3000_u64.to_le_bytes());
+        memory.guest_write(0x10_0008, &[1, 0, 0, 0, 2, 0, 0, 0]);
+        memory.guest_store_u16(0x10_1002, 1);
+        let Taken::Request(request) = queue.take(&mut Batch::new(1)).unwrap() else {
+            panic!("there is a request");
+        };
+        let tracker = IoTracker::new(Signal::new().unwrap(), Arc::new(()));
+        // The thread has not looked for work yet, so none is needed.
+        let worker = Worker(Arc::default());
+        worker.start(Job {
+            io: tracker.begin(request, &nic().0.file),
+            offloads: Offloads::ALL,
+        });
+        assert!(tracker.has_io());
+        drop(worker);
+        assert!(!tracker.has_io());
+    }
+}
