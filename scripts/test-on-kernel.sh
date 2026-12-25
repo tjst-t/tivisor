@@ -179,12 +179,14 @@ done <"$work/programs"
 
 add "$root/target/$profile/tivisor"
 cp -r .tmp/test-kernel "$image$root/.tmp/"
+# A test compares the code with them.
+cp -r docs "$image$root/"
 # From scripts/build-firmware.sh. Without it, the tests that need it fail and say so.
 [ ! -f .tmp/firmware/OVMF.fd ] || {
     mkdir "$image$root/.tmp/firmware"
     cp .tmp/firmware/OVMF.fd "$image$root/.tmp/firmware/"
 }
-for program in sh cp sleep true timeout mke2fs setpriv; do
+for program in sh cp mktemp sleep true timeout mke2fs setpriv; do
     # Not `command -v`, because some of them are also part of the shell.
     path=$(busybox which "$program") || fail "there is no $program"
     add "$path"
@@ -286,6 +288,7 @@ done </modules/order
 # The usual settings of Ubuntu, where the tests run otherwise.
 $b echo madvise >/sys/kernel/mm/transparent_hugepage/enabled
 $b mount -t ext4 /dev/vda /root || stop "disk"
+$b ln -s /proc/self/fd /dev/fd
 $b mkdir -p /dev/pts
 $b mount -t devpts devpts /dev/pts
 [ -c /dev/kvm ] || stop "no /dev/kvm"
