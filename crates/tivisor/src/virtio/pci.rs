@@ -23,6 +23,7 @@ use crate::pci::{
     Saveable, SlowOperations, StopCompletion,
 };
 use crate::range_map::AddressRange;
+use crate::saved::DeviceKind;
 use crate::virtqueue::{Batch, Queue, QueueOptions, QueueState, Ring};
 use crate::vm::Vm;
 
@@ -715,6 +716,8 @@ pub struct VirtioPci {
     ioeventfds: Mutex<u64>,
     /// Whether the backend can be saved.
     has_state: bool,
+    /// The number of the kind of device in the virtio standard.
+    device_type: u16,
     /// Ends when the last device is gone.
     thread: Arc<DeviceThread>,
 }
@@ -828,6 +831,7 @@ impl VirtioPci {
         let has_state = core.engine.lock().backend.state().is_some();
         Ok(Arc::new(Self {
             has_state,
+            device_type: description.device_type,
             core,
             space: Mutex::new(space),
             window,
@@ -1115,6 +1119,10 @@ impl PciFunction for VirtioPci {
 impl Saveable for VirtioPci {
     fn config_space(&self) -> &Mutex<ConfigSpace> {
         &self.space
+    }
+
+    fn kind(&self) -> Option<DeviceKind> {
+        (self.device_type == Rng::DEVICE_TYPE).then_some(DeviceKind::VirtioRng)
     }
 
     fn state(&self) -> Result<DeviceState, DeviceNotSaved> {

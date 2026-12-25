@@ -1,5 +1,6 @@
 //! A VM that cannot continue waits for the operator (S-L5, D-9).
 
+use std::fs::File;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -14,6 +15,7 @@ use crate::bus::{ConfigChange, Device};
 use crate::config_space::{ConfigSpace, Decoding, Identity};
 use crate::device_state::random_numbers;
 use crate::pci::{FailureReporter, IoCompletion, PciFunction, SlowOperations, StopCompletion};
+use crate::save::{SaveError, SaveFiles};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// The guest fails when this port returns 1. The port can also turn the power off.
@@ -776,6 +778,17 @@ fn a_vm_that_ends_because_of_a_failure_cannot_be_saved() {
         wait_for_result(&vm, Result::is_err);
         assert_eq!(vm.handle.state(), VmState::Running);
         assert!(failed(&vm));
+        // A save tells this too, instead of only that the VM ends.
+        let nothing = File::open("/dev/null").unwrap();
+        let files = SaveFiles {
+            state: &nothing,
+            ram: &nothing,
+        };
+        let error = vm.handle.save(&files, TIMEOUT, &|| false).unwrap_err();
+        assert!(
+            matches!(&error, SaveError::Blocked(b) if b[0].code == Code::VmFailed),
+            "{error:?}"
+        );
         assert_eq!(vm.handle.state(), VmState::Running);
         vm.unblock.send(()).unwrap();
         if failure_timeout.is_zero() {

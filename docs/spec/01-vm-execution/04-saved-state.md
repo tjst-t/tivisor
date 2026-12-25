@@ -9,7 +9,7 @@
 | 状態 | 構成、vCPU と装置の状態。この文書の 2 章と 3 章 |
 | RAM | ゲストのメモリの内容 |
 
-実装は `crates/tivisor/src/saved/` にある。
+実装は `crates/tivisor/src/saved/` にある。動いている VM からデータを作る手順は、`crates/tivisor/src/save.rs` にある。
 
 ## 1. 約束
 

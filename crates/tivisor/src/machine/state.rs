@@ -60,7 +60,7 @@ pub enum Action {
     SendNmi,
     /// Add, remove or change devices.
     Reconfigure,
-    /// Save the VM. A running one is paused for that.
+    /// Save the VM. A running one is paused for that, and stays paused.
     Save,
 }
 
@@ -68,9 +68,9 @@ impl VmState {
     /// Whether this state allows the action. Something else can still prevent it, for example
     /// another operation that is not finished, or that the VM ends already.
     ///
-    /// This is the rule only. [`Action::SendNmi`], [`Action::Reconfigure`] and [`Action::Save`]
-    /// are not implemented yet: no function does them, although this returns true. No VM is in
-    /// [`Self::Prepared`] yet either.
+    /// This is the rule only. [`Action::SendNmi`] and [`Action::Reconfigure`] are not implemented
+    /// yet: no function does them, although this returns true. No VM is in [`Self::Prepared`] yet
+    /// either.
     pub fn allows(self, action: Action) -> bool {
         use Action::{End, Pause, Reset, Resume, Save, SendNmi, Start};
         match self {

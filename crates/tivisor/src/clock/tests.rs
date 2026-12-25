@@ -28,6 +28,11 @@ thread_local! {
     static BUSY: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
+/// The next `count` readings of this thread fail.
+pub(crate) fn fail_readings(count: usize) {
+    BUSY.set((0, count));
+}
+
 pub(super) fn be_too_busy() -> Result<(), ClockError> {
     let (next, error) = match BUSY.get() {
         (0, 0) => ((0, 0), 0),

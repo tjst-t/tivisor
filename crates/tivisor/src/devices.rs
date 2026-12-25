@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -9,7 +10,9 @@ use std::time::{Duration, Instant};
 use crate::blockers::DeviceFacts;
 use crate::control::Control;
 use crate::host_work::{SlowOperations, StopCompletion, StopResult};
+use crate::limit::Limit;
 use crate::pci::{PciFunction, PciRoot};
+use crate::saved::{DeviceKind, DeviceSlot};
 
 /// The devices of a VM that can work while its vCPUs are paused.
 ///
@@ -83,29 +86,35 @@ impl Devices {
     ///
     /// This holds no lock while it waits, so the VM can end and the guest can reset a device in
     /// the meantime. Do not call this on the control thread.
-    pub fn stop(&mut self, timeout: Duration) -> Result<StoppedDevices<'_>, NotStopped> {
-        // A time that is too far away for the clock means no limit.
-        let deadline = Instant::now().checked_add(timeout);
+    pub fn stop(&mut self, timeout: Duration) -> Result<StoppedDevices, NotStopped> {
+        self.stop_within(&Limit::new(timeout))
+    }
+
+    /// As [`Self::stop`]. If somebody cancels it, the error is the same as if the time was over.
+    pub(crate) fn stop_within(&self, limit: &Limit<'_>) -> Result<StoppedDevices, NotStopped> {
         if self.root()?.is_some_and(|root| !root.begin_stop()) {
             return Err(NotStopped::InUse);
         }
         // From here on, all devices continue unless this function returns this value.
-        let stopped = StoppedDevices(self);
+        let stopped = StoppedDevices::new(self.clone());
         let (sender, results) = mpsc::channel();
         let mut waiting = BTreeSet::new();
         // The references are gone before this waits. They could delay the end of the VM.
-        stopped.0.for_each(|slot, function| {
+        self.for_each(|slot, function| {
             waiting.insert(slot);
             function.stop(StopCompletion::new(slot, sender.clone()));
         })?;
         drop(sender);
         while !waiting.is_empty() {
-            let result = match deadline {
-                None => results.recv().map_err(RecvTimeoutError::from),
-                Some(deadline) => {
-                    results.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                }
-            };
+            let result = limit.wait(
+                |look| match look {
+                    None => results.recv().map_err(RecvTimeoutError::from),
+                    Some(look) => {
+                        results.recv_timeout(look.saturating_duration_since(Instant::now()))
+                    }
+                },
+                |e| *e == RecvTimeoutError::Timeout,
+            );
             match result {
                 Ok((slot, StopResult::Stopped)) => {
                     waiting.remove(&slot);
@@ -115,7 +124,7 @@ impl Devices {
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     let mut unfinished = Vec::new();
-                    stopped.0.for_each(|slot, function| {
+                    self.for_each(|slot, function| {
                         if waiting.contains(&slot) {
                             let since = function.oldest_io();
                             unfinished.push(Unfinished { slot, since });
@@ -136,12 +145,23 @@ impl Devices {
         self.for_each(|slot, function| {
             facts.push(DeviceFacts {
                 slot,
-                is_saveable: function.saveable().is_some(),
+                is_saveable: slot == 0 || kind_of(function).is_some(),
                 oldest_io: function.oldest_io(),
                 failed_io: function.failed_io(),
             });
         })?;
         Ok(facts)
+    }
+
+    /// The devices for the saved configuration. The host bridge in slot 0 is not one of them, and
+    /// [`Self::facts`] tells about others without a kind.
+    pub(crate) fn kinds(&self) -> Vec<DeviceSlot> {
+        let mut devices = Vec::new();
+        // Fails only if the VM has ended.
+        let _ = self.for_each(|slot, function| {
+            devices.extend(kind_of(function).map(|kind| DeviceSlot { slot, kind }));
+        });
+        devices
     }
 
     /// Whether both are the devices of the same VM.
@@ -153,7 +173,7 @@ impl Devices {
     }
 
     /// `None` if the VM has no devices. Fails if the VM has ended.
-    fn root(&self) -> Result<Option<Arc<PciRoot>>, NotStopped> {
+    pub(crate) fn root(&self) -> Result<Option<Arc<PciRoot>>, NotStopped> {
         let root = self.0.as_ref().map(Weak::upgrade);
         root.map(|root| root.ok_or(NotStopped::Ended)).transpose()
     }
@@ -166,6 +186,11 @@ impl Devices {
         }
         Ok(())
     }
+}
+
+/// What the saved configuration calls the device. `None` if it cannot be saved.
+fn kind_of(function: &dyn PciFunction) -> Option<DeviceKind> {
+    function.saveable()?.kind()
 }
 
 /// The devices of a restored VM, from [`Control::restored`]. They access no RAM and send no
@@ -205,7 +230,7 @@ impl RestoredDevices {
     }
 
     fn continue_all(self) {
-        drop(StoppedDevices(&self.0));
+        drop(StoppedDevices::new(self.0));
     }
 
     /// As [`Self::resume`], for a test whose control thread runs already.
@@ -230,18 +255,38 @@ impl std::error::Error for OtherControl {}
 /// All devices of a VM are stopped. They continue when this is dropped.
 #[derive(Debug)]
 #[must_use = "the devices continue when this is dropped"]
-pub struct StoppedDevices<'a>(&'a Devices);
+pub struct StoppedDevices {
+    devices: Devices,
+    is_abandoned: AtomicBool,
+}
 
-impl Drop for StoppedDevices<'_> {
+impl StoppedDevices {
+    fn new(devices: Devices) -> Self {
+        Self {
+            devices,
+            is_abandoned: AtomicBool::new(false),
+        }
+    }
+
+    /// The VM ends, so the devices stay as they are when this is dropped. If they continued, a
+    /// disk could still change after the VM was saved.
+    pub(crate) fn abandon(&self) {
+        self.is_abandoned.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for StoppedDevices {
     fn drop(&mut self) {
+        if self.is_abandoned.load(Ordering::Relaxed) {
+            return;
+        }
+        let devices = &self.devices;
         // The guest cannot cause this, so there is no limit for these operations.
         let mut operations = SlowOperations::default();
         // After the end of the VM there is nothing to do.
-        let _ = self
-            .0
-            .for_each(|_, function| function.resume(&mut operations));
+        let _ = devices.for_each(|_, function| function.resume(&mut operations));
         // Last, so that these devices do not continue after somebody else has stopped them.
-        if let Ok(Some(root)) = self.0.root() {
+        if let Ok(Some(root)) = devices.root() {
             root.end_stop();
         }
     }

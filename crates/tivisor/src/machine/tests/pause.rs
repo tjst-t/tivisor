@@ -28,7 +28,7 @@ const HANDLER: u64 = 0x9800;
 /// The entry for vector 0x40 in real mode.
 const VECTOR: u64 = 0x100;
 /// One number of 32 bits for each vCPU, which grows as long as the vCPU runs.
-const COUNTERS: u64 = 0xa000;
+pub(super) const COUNTERS: u64 = 0xa000;
 /// Reading this tells a vCPU what to do next.
 const CHOICE: u16 = 0x320;
 const COMPUTE: u8 = 0;
@@ -158,31 +158,47 @@ machine_code!(
 
 machine_code!(triple_fault, "lidt [0xb000]", "int3");
 
+/// A guest that resets itself at once.
+pub(super) fn resets() -> &'static [u8] {
+    triple_fault()
+}
+
 /// Tells the vCPUs what to do. All VMs of a machine share it.
-struct Choice {
-    random: Mutex<Box<dyn FnMut() -> u64 + Send>>,
+pub(super) struct Choice {
+    /// A vCPU that asks waits as long as a test has this.
+    pub(super) random: Mutex<Box<dyn FnMut() -> u64 + Send>>,
     reads: AtomicU64,
+    /// How many of the reads were not kept waiting by `random`, or not any more.
+    answers: AtomicU64,
     /// When the guest may reset the VM again. `None` if it must not.
-    next_reset: Mutex<Option<Instant>>,
+    pub(super) next_reset: Mutex<Option<Instant>>,
     /// While a test has this, no other VM can be created.
     creation: Mutex<()>,
 }
 
 impl Choice {
-    fn new(resets: bool) -> Arc<Self> {
+    pub(super) fn new(resets: bool) -> Arc<Self> {
         Arc::new(Self {
             random: Mutex::new(Box::new(random_numbers(7))),
             reads: AtomicU64::new(0),
+            answers: AtomicU64::new(0),
             next_reset: Mutex::new(resets.then(Instant::now)),
             creation: Mutex::default(),
         })
+    }
+
+    /// Whether a vCPU waits. The caller has the lock of `random`.
+    pub(super) fn is_waited_for(&self) -> bool {
+        self.reads.load(SeqCst) > self.answers.load(SeqCst)
     }
 }
 
 impl Device for Choice {
     fn read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
         self.reads.fetch_add(1, SeqCst);
-        let random = (self.random.lock().unwrap())();
+        let mut random = self.random.lock().unwrap();
+        self.answers.fetch_add(1, SeqCst);
+        let random = random();
         let mut next_reset = self.next_reset.lock().unwrap();
         // More resets would only be delayed (D-28).
         if random.is_multiple_of(500) && next_reset.is_some_and(|next| Instant::now() >= next) {
@@ -199,10 +215,10 @@ impl Device for Choice {
 }
 
 /// A function with one BAR.
-struct Function(Mutex<ConfigSpace>);
+pub(super) struct Function(pub(super) Mutex<ConfigSpace>);
 
 impl Function {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut space = ConfigSpace::new(&Identity::default());
         let kind = BarKind::Memory32;
         space.add_bar(0, Bar { kind, size: 0x1000 });
@@ -252,6 +268,14 @@ pub(super) fn image_with(code: &[u8]) -> Vec<u8> {
 
 /// A machine with a guest that runs on all vCPUs, and its events.
 fn busy_machine(choice: &Arc<Choice>) -> (Machine, Ram, Receiver<Event>) {
+    busy_machine_with(choice, |_| Arc::new(Function::new()))
+}
+
+/// The same with another device in slot 5, which has a BAR of 4 KiB.
+pub(super) fn busy_machine_with(
+    choice: &Arc<Choice>,
+    mut create: impl FnMut(&Vm) -> Arc<dyn PciFunction> + Send + 'static,
+) -> (Machine, Ram, Receiver<Event>) {
     let mut config = config(&image_with(first()), b"");
     config.ram_allocation = RamAllocation::OnDemand;
     config.topology = Topology::one_package(VCPUS as u32);
@@ -268,7 +292,7 @@ fn busy_machine(choice: &Arc<Choice>) -> (Machine, Ram, Receiver<Event>) {
         vm.write_ram(VECTOR, &(HANDLER as u32).to_le_bytes())?;
         *newest.lock().unwrap() = Arc::downgrade(&vm.ram());
         editor.add_ports(CHOICE, 1, Arc::clone(&choice) as _)?;
-        root.add(5, Arc::new(Function::new()))?;
+        root.add(5, create(vm))?;
         Ok(())
     });
     let machine = Machine::new(Host::open().unwrap(), config).unwrap();
@@ -289,12 +313,12 @@ pub(super) fn run(mut machine: Machine) -> Receiver<Result<End, MachineError>> {
     result
 }
 
-fn assert_requested(result: &Receiver<Result<End, MachineError>>) {
+pub(super) fn assert_requested(result: &Receiver<Result<End, MachineError>>) {
     let result = result.recv_timeout(TIMEOUT).expect("the machine ends");
     assert_eq!(result.unwrap(), End::Requested);
 }
 
-fn wait_for_progress(ram: &Ram) {
+pub(super) fn wait_for_progress(ram: &Ram) {
     let before = counters(ram);
     wait_until("all vCPUs make progress", || {
         let pairs = before
@@ -738,17 +762,17 @@ fn an_operation_has_no_effect_on_a_vm_that_was_started_later() {
         if action == Action::Resume {
             handle.pause(TIMEOUT).unwrap();
         }
-        let operation = Operation::begin(&handle.0, action).unwrap();
+        let mut operation = Operation::begin(&handle.0, action).unwrap();
         assert!(handle.end());
         assert_requested(&results);
         wait_until("the machine runs again", || {
             let state = handle.0.lock();
             state.runs == 2 && matches!(state.phase, Phase::Running { .. })
         });
-        let deadline = Some(Instant::now() + TIMEOUT);
+        let limit = Limit::new(TIMEOUT);
         let result = match action {
-            Action::Pause => operation.pause(deadline),
-            _ => operation.resume(deadline),
+            Action::Pause => operation.pause(&limit),
+            _ => operation.resume(&limit),
         };
         assert_eq!(result, Err(OperationError::Ended), "{action:?}");
         drop(operation);
@@ -910,7 +934,7 @@ fn a_pause_during_a_reset_stops_the_next_vm_before_its_first_instruction() {
             });
             thread::sleep(Duration::from_millis(20));
             assert_eq!(counters(&ram), Some([0; VCPUS]));
-            operation.pause(Some(Instant::now() + TIMEOUT)).unwrap();
+            operation.pause(&Limit::new(TIMEOUT)).unwrap();
         }
         assert_eq!(handle.reset_statistics().count, round + 1);
         assert_eq!(counters(&ram), Some([0; VCPUS]));

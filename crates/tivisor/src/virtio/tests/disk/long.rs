@@ -209,6 +209,7 @@ fn prevents_a_save(machine: &Machine, limit: Duration, now: Instant) -> bool {
         state: VmState::Running,
         state_since: None,
         busy_since: None,
+        tsc_is_unknown: false,
         devices: vec![DeviceFacts {
             slot: SLOT,
             is_saveable: true,

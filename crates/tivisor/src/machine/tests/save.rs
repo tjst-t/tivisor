@@ -1,0 +1,1165 @@
+//! Saving a whole machine, while its steps fail and while it is reset and ended (S-L1, S-L5).
+
+use std::cell::Cell;
+use std::fs::File;
+use std::io::Seek;
+use std::os::fd::FromRawFd;
+use std::rc::Rc;
+use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::mpsc::Receiver;
+
+use super::hook::{self, Point};
+use super::pause::{
+    Choice, Function, Ram, assert_requested, busy_machine_with, counters, image_with, run,
+    wait_for_progress, wait_until,
+};
+use super::*;
+use crate::blockers::{Code, IO_LIMIT};
+use crate::bus::ConfigChange;
+use crate::clock::{ClockError, fail_readings};
+use crate::config_space::{ConfigSpace, Decoding};
+use crate::devices::NotStopped;
+use crate::host_files::HostFiles;
+use crate::memory::GuestMemory;
+use crate::pci::{
+    DeviceNotRestored, DeviceNotSaved, DeviceState, IoCompletion, PciFunction, PciNotSaved,
+    Saveable, SlowOperations, StopCompletion,
+};
+use crate::power::PowerState;
+use crate::save::{SaveError, SaveFiles, Saved};
+use crate::saved::{DeviceKind, RamFileError, SavedState, SavedStateError, read_ram};
+use crate::vcpu_state::StateError;
+
+/// Limit for everything that must finish.
+const TIMEOUT: Duration = Duration::from_secs(120);
+/// Where the device writes a number that grows as long as it works.
+const WRITES: u64 = 0xc000;
+/// All steps, in their order.
+const STEPS: [Point; 6] = [
+    Point::VcpusPaused,
+    Point::ClocksRead,
+    Point::DevicesStopped,
+    Point::VcpusRead,
+    Point::DevicesRead,
+    Point::Written,
+];
+
+/// What a test wants from the devices of all VMs, and what they have done.
+#[derive(Default)]
+struct Wishes {
+    never_stops: AtomicBool,
+    has_bug: AtomicBool,
+    has_no_state: AtomicBool,
+    /// It keeps requests that have failed.
+    has_failed_io: AtomicBool,
+    /// How often a device was told to continue.
+    resumes: AtomicU64,
+}
+
+/// A device that writes to RAM all the time while it works.
+struct Scribe {
+    function: Function,
+    wishes: Arc<Wishes>,
+    /// Whether it is stopped. The thread has the lock while it writes.
+    stopped: Arc<Mutex<bool>>,
+    /// Of a stop that does not end.
+    waiting: Mutex<Option<StopCompletion>>,
+}
+
+impl Scribe {
+    fn new(vm: &Vm, wishes: &Arc<Wishes>) -> Arc<Self> {
+        let stopped = Arc::new(Mutex::new(false));
+        let (memory, for_thread) = (Arc::downgrade(&vm.ram()), Arc::downgrade(&stopped));
+        thread::spawn(move || write_until_gone(&memory, &for_thread));
+        Arc::new(Self {
+            function: Function::new(),
+            wishes: Arc::clone(wishes),
+            stopped,
+            waiting: Mutex::default(),
+        })
+    }
+}
+
+fn write_until_gone(memory: &Weak<GuestMemory>, stopped: &Weak<Mutex<bool>>) {
+    let mut count = 0u32;
+    while let (Some(memory), Some(stopped)) = (memory.upgrade(), stopped.upgrade()) {
+        let is_stopped = stopped.lock().unwrap();
+        if !*is_stopped {
+            count += 1;
+            memory.write(WRITES, &count.to_le_bytes()).unwrap();
+        }
+        drop(is_stopped);
+        drop((memory, stopped));
+        thread::sleep(Duration::from_micros(100));
+    }
+}
+
+impl PciFunction for Scribe {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.function.config_read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.function.config_write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        self.function.decoding()
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        if self.wishes.never_stops.load(SeqCst) {
+            *self.waiting.lock().unwrap() = Some(stopped);
+            return;
+        }
+        *self.stopped.lock().unwrap() = true;
+        stopped.complete();
+    }
+    fn resume(&self, _: &mut SlowOperations) {
+        *self.stopped.lock().unwrap() = false;
+        self.wishes.resumes.fetch_add(1, SeqCst);
+    }
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
+    fn failed_io(&self) -> Option<Instant> {
+        let has_failed_io = self.wishes.has_failed_io.load(SeqCst);
+        has_failed_io.then(Instant::now)
+    }
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        let has_state = !self.wishes.has_no_state.load(SeqCst);
+        has_state.then_some(self)
+    }
+}
+
+impl Saveable for Scribe {
+    fn config_space(&self) -> &Mutex<ConfigSpace> {
+        &self.function.0
+    }
+    // It has the state of no other device.
+    fn kind(&self) -> Option<DeviceKind> {
+        Some(DeviceKind::VirtioRng)
+    }
+    fn state(&self) -> Result<DeviceState, DeviceNotSaved> {
+        if self.wishes.has_bug.load(SeqCst) {
+            return Err(DeviceNotSaved::Bug);
+        }
+        if !*self.stopped.lock().unwrap() {
+            return Err(DeviceNotSaved::NotStopped);
+        }
+        Ok(DeviceState::Empty)
+    }
+    fn set_state(&self, _: &DeviceState) -> Result<(), DeviceNotRestored> {
+        Ok(())
+    }
+}
+
+/// The files of a save, which are only in memory.
+struct Files {
+    state: File,
+    ram: File,
+}
+
+impl Files {
+    fn new() -> Self {
+        let create = || {
+            // SAFETY: the name is a valid string, and the result is a new descriptor.
+            unsafe {
+                let fd = libc::memfd_create(c"saved".as_ptr(), libc::MFD_CLOEXEC);
+                assert!(fd >= 0, "{}", io::Error::last_os_error());
+                File::from_raw_fd(fd)
+            }
+        };
+        Self {
+            state: create(),
+            ram: create(),
+        }
+    }
+
+    fn borrow(&self) -> SaveFiles<'_> {
+        SaveFiles {
+            state: &self.state,
+            ram: &self.ram,
+        }
+    }
+
+    /// Checks that a new VM takes the state and the RAM. Returns both.
+    fn check(&self, saved: &Saved) -> (SavedState, GuestMemory) {
+        let mut file = &self.state;
+        file.rewind().unwrap();
+        let state = SavedState::read_from(file).unwrap();
+        assert_eq!(state.id, saved.id);
+        let contents = &state.contents;
+        let (topology, map) = (
+            contents.configuration.topology,
+            &contents.configuration.addresses,
+        );
+        let ranges: Vec<_> = map.ram_ranges().to_vec();
+        let ram = GuestMemory::new(&ranges).unwrap();
+        let host = HostFiles::open();
+        let allocation = RamAllocation::OnDemand;
+        let ram = read_ram(&host, ram, allocation, state.id, &self.ram, &|| false);
+
+        let host = Host::open().unwrap();
+        let vm = VmBuilder::new(&host, map, topology).unwrap().build();
+        let vcpus = vm.create_vcpus_to_restore().unwrap();
+        let vcpus = vcpus.prepare(contents.vcpus.clone()).unwrap();
+        let vcpus = vcpus.set_clocks(&contents.clocks, Duration::ZERO).unwrap();
+        let vcpus = vcpus.finish().unwrap();
+        let interrupts = vm.interrupts().stop();
+        interrupts.restore(&contents.ioapic, &vcpus).unwrap();
+        (state, ram.unwrap().0)
+    }
+}
+
+fn never() -> bool {
+    false
+}
+
+fn all_bytes(ram: &GuestMemory) -> Vec<u8> {
+    let mut all = Vec::new();
+    for (range, _) in ram.file().1 {
+        let begin = all.len();
+        all.resize(begin + range.len() as usize, 0);
+        ram.read(range.start(), &mut all[begin..]).unwrap();
+    }
+    all
+}
+
+/// A machine with a guest that runs on all vCPUs, and a device that writes to RAM.
+struct Guest {
+    handle: MachineHandle,
+    choice: Arc<Choice>,
+    wishes: Arc<Wishes>,
+    ram: Ram,
+    events: Receiver<Event>,
+    result: Receiver<Result<End, MachineError>>,
+}
+
+impl Guest {
+    fn new() -> Self {
+        Self::with(|_| {})
+    }
+
+    fn with(change: impl FnOnce(&mut Machine)) -> Self {
+        Self::with_run(change, run)
+    }
+
+    fn with_run(
+        change: impl FnOnce(&mut Machine),
+        run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
+    ) -> Self {
+        let wishes = Arc::<Wishes>::default();
+        let for_devices = Arc::clone(&wishes);
+        let create = move |vm: &Vm| Scribe::new(vm, &for_devices) as _;
+        let choice = Choice::new(false);
+        let (mut machine, ram, events) = busy_machine_with(&choice, create);
+        change(&mut machine);
+        let guest = Self {
+            handle: machine.handle(),
+            choice,
+            wishes,
+            ram,
+            events,
+            result: run(machine),
+        };
+        wait_until("the machine runs", || guest.handle.has_started());
+        guest.assert_works();
+        guest
+    }
+
+    fn memory(&self) -> Arc<GuestMemory> {
+        self.ram.lock().unwrap().upgrade().expect("there is a VM")
+    }
+
+    fn writes(&self) -> Option<u32> {
+        let memory = self.ram.lock().unwrap().upgrade()?;
+        let mut data = [0; 4];
+        memory.read(WRITES, &mut data).unwrap();
+        Some(u32::from_le_bytes(data))
+    }
+
+    /// The vCPUs run, and the device writes.
+    fn assert_works(&self) {
+        wait_until("there is a VM", || {
+            counters(&self.ram).is_some_and(|counts| counts.iter().all(|n| *n > 0))
+        });
+        wait_for_progress(&self.ram);
+        let before = self.writes();
+        wait_until("the device writes", || self.writes() != before);
+        assert_eq!(self.handle.state(), VmState::Running);
+    }
+
+    /// Nothing changes the RAM.
+    fn assert_stands_still(&self) {
+        assert_eq!(self.handle.state(), VmState::Paused);
+        let before = all_bytes(&self.memory());
+        thread::sleep(Duration::from_millis(5));
+        assert!(all_bytes(&self.memory()) == before);
+    }
+
+    fn save(&self, files: &Files) -> Result<Saved, SaveError> {
+        self.handle.save(&files.borrow(), TIMEOUT, &never)
+    }
+
+    /// The state has what the devices of the paused VM have now.
+    fn assert_same(&self, state: &SavedState) {
+        let contents = &state.contents;
+        let source = match &self.handle.0.lock().phase {
+            Phase::Running { source, .. } => Arc::clone(source),
+            _ => panic!("there is no VM"),
+        };
+        assert_eq!(contents.power, source.power.state());
+        assert_eq!(contents.serial, source.serial.state());
+        assert_eq!(contents.rtc.memory, source.clock.state().memory);
+        let pci = source.control.ask_for_pci_state().recv().unwrap();
+        assert_eq!(contents.pci, pci.unwrap());
+        let configuration = &contents.configuration;
+        assert_eq!(configuration.addresses, *source.vm.address_map());
+        let id = |vcpu: &VcpuConfiguration| {
+            let mut leaves = vcpu.cpuid.iter();
+            leaves.find(|e| e.function == 1).map(|e| e.ebx >> 24)
+        };
+        let ids: Vec<_> = configuration.vcpus.iter().filter_map(id).collect();
+        assert_eq!(ids, [0, 1, 2, 3]);
+    }
+
+    /// The events about pauses and resets until now.
+    fn events(&self) -> Vec<Event> {
+        let vcpus = match &self.handle.0.lock().phase {
+            Phase::Running { vcpus, .. } => Some(vcpus.clone()),
+            _ => None,
+        };
+        // An event can come later than the function returns that has caused it.
+        if let Some(vcpus) = vcpus {
+            vcpus.wait_for_control(None).unwrap();
+        }
+        let is_known = |event: &Event| {
+            use Event::{Paused, Reset, Resumed, SaveNotFinished, Started};
+            matches!(
+                event,
+                Paused | Resumed | Reset(_) | SaveNotFinished | Started { .. }
+            )
+        };
+        self.events.try_iter().filter(is_known).collect()
+    }
+
+    /// Somebody who only sees these events knows whether the VM is paused. It was `paused` before
+    /// them. Returns whether it is after them.
+    fn follow(mut paused: bool, events: &[Event]) -> bool {
+        for event in events {
+            let (is_possible, after) = match event {
+                Event::Paused => (!paused, true),
+                Event::Resumed => (paused, false),
+                Event::Started { paused: tells, .. } => (*tells || !paused, *tells),
+                _ => (true, paused),
+            };
+            assert!(is_possible, "{events:?}");
+            paused = after;
+        }
+        paused
+    }
+
+    fn end(self) {
+        assert!(self.handle.end());
+        assert_requested(&self.result);
+    }
+}
+
+fn is_busy(handle: &MachineHandle) -> bool {
+    let blockers = handle.blockers(IO_LIMIT);
+    blockers.iter().any(|b| b.code == Code::Busy)
+}
+
+/// Only the codes, or the whole error if it has another reason.
+fn codes(result: Result<Saved, SaveError>) -> Vec<(Code, Option<u8>)> {
+    match result {
+        Err(SaveError::Blocked(blockers)) => blockers.iter().map(|b| (b.code, b.slot)).collect(),
+        result => panic!("{result:?}"),
+    }
+}
+
+#[test]
+fn a_saved_vm_does_nothing_until_it_is_resumed() {
+    let guest = Guest::new();
+    let files = Files::new();
+    guest.events();
+    for round in 0..3 {
+        if round == 1 {
+            // It waits in the registers, because the guest does not know it.
+            guest.handle.press_power_button().unwrap();
+            // The host is not always too busy.
+            fail_readings(20);
+        }
+        let saved = guest.save(&files).unwrap();
+        // The files have everything until the end of the save, and nothing changes after it.
+        let live = all_bytes(&guest.memory());
+        guest.assert_stands_still();
+        let (state, ram) = files.check(&saved);
+        assert!(all_bytes(&ram) == live);
+        assert_eq!(state.contents.vcpus.len(), 4);
+        let devices = &state.contents.configuration.devices;
+        assert_eq!(devices.iter().map(|d| d.slot).collect::<Vec<_>>(), [5]);
+        guest.assert_same(&state);
+        assert_eq!(guest.handle.blockers(IO_LIMIT), []);
+        guest.handle.resume(TIMEOUT).unwrap();
+        guest.assert_works();
+        assert_eq!(guest.events(), [Event::Paused, Event::Resumed]);
+        let pressed = state.contents.power != PowerState::default();
+        assert_eq!(pressed, round > 0);
+    }
+    assert_eq!(guest.wishes.resumes.load(SeqCst), 3);
+    guest.end();
+}
+
+/// Somebody may already use the data of the first save, so the devices may not even work between
+/// two saves, also if the second one fails.
+#[test]
+fn the_devices_stay_stopped_when_a_paused_vm_is_saved_again() {
+    let guest = Guest::new();
+    guest.handle.pause(TIMEOUT).unwrap();
+    // The devices still work.
+    let before = guest.writes();
+    wait_until("the device writes", || guest.writes() != before);
+    let files = Files::new();
+    let first = guest.save(&files).unwrap();
+    let live = all_bytes(&guest.memory());
+    let (old, _) = files.check(&first);
+    let second = guest.save(&files).unwrap();
+    assert_ne!(first.id, second.id);
+    let (new, ram) = files.check(&second);
+    assert!(all_bytes(&ram) == live);
+    assert_eq!(old.contents.pci, new.contents.pci);
+    let general = |state: &SavedState| {
+        let vcpus = state.contents.vcpus.iter();
+        vcpus.map(|vcpu| vcpu.general).collect::<Vec<_>>()
+    };
+    assert_eq!(general(&old), general(&new));
+
+    let read_only = File::open("/dev/null").unwrap();
+    let wrong = SaveFiles {
+        state: &files.state,
+        ram: &read_only,
+    };
+    let error = guest.handle.save(&wrong, TIMEOUT, &never).unwrap_err();
+    assert!(matches!(error, SaveError::Ram(_)), "{error}");
+    guest.assert_stands_still();
+    assert_eq!(guest.wishes.resumes.load(SeqCst), 0);
+    guest.handle.resume(TIMEOUT).unwrap();
+    guest.assert_works();
+    guest.end();
+}
+
+/// Lets each step fail as it could really fail. The VM must then be as before.
+#[test]
+fn a_vm_whose_save_fails_is_as_before() {
+    type Prepare = fn(&Guest);
+    type IsExpected = fn(&SaveError) -> bool;
+    let too_busy: IsExpected = |e| matches!(e, SaveError::Clocks(ClockError::Imprecise { .. }));
+    let failures: [(&str, Prepare, IsExpected); 7] = [
+        ("clocks", |_| fail_readings(200), too_busy),
+        (
+            "devices",
+            |guest| guest.wishes.never_stops.store(true, SeqCst),
+            |e| match e {
+                SaveError::Devices(NotStopped::Unfinished(devices)) => devices[0].slot == 5,
+                _ => false,
+            },
+        ),
+        (
+            "vCPUs",
+            |guest| {
+                // The clocks do not fit any more if a vCPU has run.
+                let handle = guest.handle.clone();
+                hook::set(Point::DevicesStopped, move || {
+                    let Phase::Running { vcpus, .. } = &handle.0.lock().phase else {
+                        unreachable!();
+                    };
+                    vcpus.run();
+                    vcpus.wait_until_running(None).unwrap();
+                    vcpus.pause();
+                    vcpus.wait_until_paused(None).unwrap();
+                });
+            },
+            |e| matches!(e, SaveError::Vcpu(StateError::OldClocks)),
+        ),
+        (
+            "PCI",
+            |guest| guest.wishes.has_bug.store(true, SeqCst),
+            |e| matches!(e, SaveError::Pci(PciNotSaved::Bug { slot: 5 })),
+        ),
+        (
+            "state",
+            |_| {},
+            |e| matches!(e, SaveError::State(SavedStateError::Io(_))),
+        ),
+        (
+            "RAM",
+            |_| {},
+            |e| matches!(e, SaveError::Ram(RamFileError::Io(_))),
+        ),
+        (
+            "panic",
+            |_| hook::set(Point::DevicesRead, || panic!("a part of the test")),
+            |_| unreachable!(),
+        ),
+    ];
+    let guest = Guest::new();
+    let files = Files::new();
+    let read_only = File::open("/dev/null").unwrap();
+    for (name, prepare, is_expected) in failures {
+        for is_paused in [false, true] {
+            if is_paused {
+                guest.handle.pause(TIMEOUT).unwrap();
+            }
+            guest.events();
+            prepare(&guest);
+            let is_wrong = |file| name == file;
+            let borrowed = SaveFiles {
+                state: if is_wrong("state") {
+                    &read_only
+                } else {
+                    &files.state
+                },
+                ram: if is_wrong("RAM") {
+                    &read_only
+                } else {
+                    &files.ram
+                },
+            };
+            let timeout = if name == "devices" {
+                Duration::from_secs(3)
+            } else {
+                TIMEOUT
+            };
+            let save = || guest.handle.save(&borrowed, timeout, &never);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(save));
+            match result {
+                Ok(result) => {
+                    let error = result.expect_err(name);
+                    assert!(is_expected(&error), "{name}: {error:?}");
+                }
+                Err(_) => assert_eq!(name, "panic"),
+            }
+            guest.wishes.never_stops.store(false, SeqCst);
+            guest.wishes.has_bug.store(false, SeqCst);
+            fail_readings(0);
+
+            assert!(!is_busy(&guest.handle), "{name}");
+            // The devices work in both cases.
+            let before = guest.writes();
+            wait_until("the device writes", || guest.writes() != before);
+            if is_paused {
+                assert_eq!(guest.handle.state(), VmState::Paused, "{name}");
+                assert_eq!(guest.events(), [], "{name}");
+                let before = counters(&guest.ram);
+                thread::sleep(Duration::from_millis(5));
+                assert_eq!(counters(&guest.ram), before, "{name}");
+                guest.handle.resume(TIMEOUT).unwrap();
+            }
+            guest.assert_works();
+            if !is_paused {
+                let events = guest.events();
+                assert_eq!(events, [Event::Paused, Event::Resumed], "{name}");
+            }
+            // Nothing of the failure is left.
+            let saved = guest.save(&files).unwrap();
+            files.check(&saved);
+            guest.handle.resume(TIMEOUT).unwrap();
+        }
+    }
+    guest.end();
+}
+
+/// Whoever saves the VM can give up at any time, and the VM continues.
+#[test]
+fn a_canceled_save_leaves_the_vm_as_before() {
+    let guest = Guest::new();
+    let files = Files::new();
+    let points = [Point::PauseWanted, Point::Paused];
+    for point in points.into_iter().chain(STEPS) {
+        guest.events();
+        let is_canceled = Rc::new(Cell::new(false));
+        let for_hook = Rc::clone(&is_canceled);
+        hook::set(point, move || for_hook.set(true));
+        let canceled = || is_canceled.get();
+        let result = guest.handle.save(&files.borrow(), TIMEOUT, &canceled);
+        match result {
+            // It was too late.
+            Ok(saved) => {
+                assert_eq!(point, Point::Written);
+                files.check(&saved);
+                guest.handle.resume(TIMEOUT).unwrap();
+            }
+            Err(error) => {
+                assert!(matches!(error, SaveError::Canceled), "{point:?}: {error:?}");
+                assert_ne!(point, Point::Written);
+            }
+        }
+        guest.assert_works();
+        let events = guest.events();
+        let pairs = events
+            .chunks(2)
+            .all(|e| e == [Event::Paused, Event::Resumed]);
+        assert!(pairs, "{point:?}: {events:?}");
+    }
+    // While it waits for the devices, nothing else would end it for 2 minutes.
+    guest.wishes.never_stops.store(true, SeqCst);
+    let start = Instant::now();
+    let canceled = || start.elapsed() > Duration::from_millis(200);
+    let error = guest.handle.save(&files.borrow(), TIMEOUT, &canceled);
+    assert!(matches!(error, Err(SaveError::Canceled)), "{error:?}");
+    guest.assert_works();
+    guest.wishes.never_stops.store(false, SeqCst);
+    // The same for the vCPUs.
+    let random = guest.choice.random.lock().unwrap();
+    wait_until("a vCPU waits", || guest.choice.is_waited_for());
+    let start = Instant::now();
+    let canceled = || start.elapsed() > Duration::from_millis(200);
+    let error = guest.handle.save(&files.borrow(), TIMEOUT, &canceled);
+    drop(random);
+    assert!(matches!(error, Err(SaveError::Canceled)), "{error:?}");
+    guest.assert_works();
+    guest.end();
+}
+
+/// The operator does not wait for a save. Whether that succeeds is decided at one moment.
+#[test]
+fn a_reset_cancels_a_save_until_it_has_succeeded() {
+    let guest = Guest::new();
+    let files = Files::new();
+    let points = [Point::PauseWanted, Point::Paused];
+    for is_paused in [false, true] {
+        for point in points.into_iter().chain(STEPS).chain([Point::Saved]) {
+            let has_pause = points.contains(&point);
+            if is_paused && has_pause {
+                continue;
+            }
+            if is_paused {
+                guest.handle.pause(TIMEOUT).unwrap();
+            }
+            guest.events();
+            let resets = guest.handle.reset_statistics().count;
+            let handle = guest.handle.clone();
+            hook::set(point, move || handle.reset().unwrap());
+            let result = guest.save(&files);
+            let has_succeeded = point == Point::Saved;
+            match result {
+                Ok(saved) => {
+                    assert!(has_succeeded, "{point:?}");
+                    let (_, ram) = files.check(&saved);
+                    let mut writes = [0; 4];
+                    ram.read(WRITES, &mut writes).unwrap();
+                    assert_ne!(writes, [0; 4]);
+                }
+                Err(error) => {
+                    assert!(matches!(error, SaveError::Reset), "{point:?}: {error:?}");
+                    assert!(!has_succeeded);
+                }
+            }
+            wait_until("the VM is reset", || {
+                guest.handle.reset_statistics().count == resets + 1
+            });
+            wait_until("the next VM exists", || {
+                matches!(guest.handle.0.lock().phase, Phase::Running { .. })
+            });
+            // A save that has succeeded leaves the VM paused, and so is the next one.
+            let stays_paused = is_paused || has_succeeded;
+            let mut events = guest.events();
+            let told = Guest::follow(is_paused, &events);
+            assert_eq!(told, stays_paused, "{point:?}: {events:?}");
+            if stays_paused {
+                assert_eq!(guest.handle.state(), VmState::Paused, "{point:?}");
+                assert_eq!(counters(&guest.ram), Some([0; 4]), "{point:?}");
+                guest.handle.resume(TIMEOUT).unwrap();
+            }
+            guest.assert_works();
+            events.append(&mut guest.events());
+            assert!(!Guest::follow(is_paused, &events), "{point:?}: {events:?}");
+            let started = |e: &&Event| matches!(e, Event::Started { .. });
+            assert_eq!(events.iter().filter(started).count(), 1, "{events:?}");
+        }
+    }
+    // The next save works.
+    let saved = guest.save(&files).unwrap();
+    files.check(&saved);
+    guest.end();
+}
+
+/// The pause is complete, but the save does not have the VM yet. So the next VM starts during the
+/// save, and is paused like the last one until the save gives up.
+#[test]
+fn a_vm_that_starts_during_a_canceled_save_is_resumed() {
+    let guest = Guest::new();
+    guest.events();
+    let files = Files::new();
+    let is_reset = Cell::new(false);
+    let handle = &guest.handle;
+    let canceled = || {
+        if handle.state() == VmState::Paused && !is_reset.replace(true) {
+            handle.reset().unwrap();
+            wait_until("the next VM exists", || {
+                let state = handle.0.lock();
+                state.statistics.count == 1 && matches!(state.phase, Phase::Running { .. })
+            });
+        }
+        false
+    };
+    let error = handle.save(&files.borrow(), TIMEOUT, &canceled);
+    assert!(matches!(error, Err(SaveError::Reset)), "{error:?}");
+    guest.assert_works();
+    let events = guest.events();
+    assert!(!Guest::follow(false, &events), "{events:?}");
+    let is_paused = |e: &Event| matches!(e, Event::Started { paused: true, .. });
+    assert!(events.iter().any(is_paused), "{events:?}");
+    guest.end();
+}
+
+/// The time for the stop does not count for what follows it.
+#[test]
+fn the_limit_ends_with_the_stop() {
+    let guest = Guest::new();
+    let files = Files::new();
+    // A busy host can need more.
+    for timeout in [200, 1000, 5000, 120_000].map(Duration::from_millis) {
+        let is_stopped = Rc::new(Cell::new(false));
+        let for_hook = Rc::clone(&is_stopped);
+        let end = Instant::now() + timeout;
+        hook::set(Point::DevicesStopped, move || {
+            for_hook.set(true);
+            thread::sleep(end.saturating_duration_since(Instant::now()));
+            assert!(Instant::now() >= end);
+        });
+        let result = guest.handle.save(&files.borrow(), timeout, &never);
+        if is_stopped.get() {
+            files.check(&result.unwrap());
+            break;
+        }
+        assert!(result.is_err());
+    }
+    guest.handle.resume(TIMEOUT).unwrap();
+    guest.end();
+}
+
+/// The operation belongs to the first call of [`Machine::run`], and the second one waits until the
+/// save has let the VM go.
+#[test]
+fn a_save_has_no_effect_on_a_machine_that_was_started_again() {
+    for point in STEPS {
+        let guest = Guest::with_run(
+            |_| {},
+            |mut machine| {
+                let (sender, result) = mpsc::channel();
+                thread::spawn(move || {
+                    for _ in 0..2 {
+                        let _ = sender.send(machine.run());
+                    }
+                });
+                result
+            },
+        );
+        guest.events();
+        let files = Files::new();
+        let handle = guest.handle.clone();
+        hook::set(point, move || {
+            assert!(handle.end());
+            wait_until("it is started again", || {
+                let state = handle.0.lock();
+                state.runs == 2 && matches!(state.phase, Phase::Starting)
+            });
+        });
+        let error = guest.save(&files).unwrap_err();
+        let is_ended = matches!(error, SaveError::Operation(OperationError::Ended));
+        assert!(is_ended, "{point:?}: {error:?}");
+        assert_requested(&guest.result);
+        guest.assert_works();
+        let events = guest.events();
+        let started: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Started { paused, .. } => Some(*paused),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [false], "{point:?}");
+        let saved = guest.save(&files).unwrap();
+        files.check(&saved);
+        guest.end();
+    }
+}
+
+/// The vCPUs stop because one of them has failed, and not because of the save.
+#[test]
+fn a_failure_during_a_save_is_its_reason() {
+    let guest = Guest::with(|machine| machine.failure_timeout = Duration::MAX);
+    let files = Files::new();
+    let (choice, handle) = (Arc::clone(&guest.choice), guest.handle.clone());
+    hook::set(Point::PauseWanted, move || {
+        *choice.random.lock().unwrap() = Box::new(|| panic!("a part of the test"));
+        wait_until("the VM has failed", || {
+            handle.result().is_some_and(|result| result.is_err())
+        });
+    });
+    let blocked = codes(guest.save(&files));
+    assert_eq!(blocked[0], (Code::VmFailed, None));
+    wait_until("the VM waits", || guest.handle.state() == VmState::Failed);
+    assert!(guest.handle.end());
+    let result = guest.result.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(result, Err(MachineError::Failed(_))));
+}
+
+#[test]
+fn the_end_of_the_vm_cancels_a_save_until_it_has_succeeded() {
+    let files = Files::new();
+    for point in STEPS.into_iter().chain([Point::PauseWanted, Point::Saved]) {
+        let guest = Guest::new();
+        let handle = guest.handle.clone();
+        // The end is more important than a reset.
+        hook::set(point, move || {
+            handle.reset().unwrap();
+            assert!(handle.end());
+        });
+        match guest.save(&files) {
+            Ok(saved) => {
+                assert_eq!(point, Point::Saved);
+                files.check(&saved);
+            }
+            Err(error) => {
+                let is_ended = matches!(error, SaveError::Operation(OperationError::Ended));
+                assert!(is_ended, "{point:?}: {error:?}");
+                assert_ne!(point, Point::Saved);
+            }
+        }
+        assert_requested(&guest.result);
+        assert_eq!(guest.handle.state(), VmState::Ended);
+    }
+}
+
+/// The disk of a saved VM can already be used elsewhere.
+#[test]
+fn the_devices_of_a_saved_vm_do_not_continue_when_it_ends() {
+    for is_reset in [false, true] {
+        let guest = Guest::new();
+        let files = Files::new();
+        guest.save(&files).unwrap();
+        if is_reset {
+            guest.handle.reset().unwrap();
+            guest.handle.resume(TIMEOUT).unwrap();
+            guest.assert_works();
+            // The devices of the last VM did not continue, and the next one was not stopped.
+            assert_eq!(guest.wishes.resumes.load(SeqCst), 0);
+            guest.save(&files).unwrap();
+        }
+        // Usually nothing is left that could continue. But if a vCPU does not end in time, it still
+        // has the devices.
+        let root = match &guest.handle.0.lock().phase {
+            Phase::Running { source, .. } => source.devices.root().unwrap(),
+            _ => panic!("there is no VM"),
+        };
+        assert!(root.is_some());
+        let wishes = Arc::clone(&guest.wishes);
+        guest.end();
+        assert_eq!(wishes.resumes.load(SeqCst), 0);
+    }
+}
+
+/// The guest cannot run away from a save.
+#[test]
+fn a_reset_by_the_guest_does_not_cancel_a_save() {
+    let mut config = config(&image_with(super::pause::resets()), b"");
+    config.ram_allocation = RamAllocation::OnDemand;
+    let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    let handle = machine.handle();
+    let result = run(machine);
+    // From now on, each reset is delayed, and there is no VM nearly all the time.
+    wait_until("the limit is reached", || {
+        handle.delay_statistics().count > 0
+    });
+    let files = Files::new();
+    for _ in 0..3 {
+        let saved = handle.save(&files.borrow(), TIMEOUT, &never).unwrap();
+        files.check(&saved);
+        let resets = handle.reset_statistics().count;
+        handle.resume(TIMEOUT).unwrap();
+        wait_until("the guest resets the VM", || {
+            handle.reset_statistics().count > resets
+        });
+    }
+    assert!(handle.end());
+    assert_requested(&result);
+}
+
+/// The reset comes while the save waits for the vCPUs.
+#[test]
+fn a_save_takes_the_next_vm_if_the_guest_resets_itself() {
+    let guest = Guest::new();
+    let (choice, handle) = (Arc::clone(&guest.choice), guest.handle.clone());
+    hook::set(Point::PauseWanted, move || {
+        *choice.random.lock().unwrap() = Box::new(|| 0);
+        *choice.next_reset.lock().unwrap() = Some(Instant::now());
+        wait_until("the guest resets the VM", || {
+            handle.reset_statistics().count == 1
+        });
+    });
+    let files = Files::new();
+    let saved = guest.save(&files).unwrap();
+    let (_, ram) = files.check(&saved);
+    let mut counts = [1; 16];
+    ram.read(super::pause::COUNTERS, &mut counts).unwrap();
+    assert_eq!(counts, [0; 16]);
+    assert_eq!(guest.handle.reset_statistics().count, 1);
+    *guest.choice.next_reset.lock().unwrap() = None;
+    guest.handle.resume(TIMEOUT).unwrap();
+    guest.assert_works();
+    guest.end();
+}
+
+#[test]
+fn only_the_end_and_a_reset_are_possible_during_a_save() {
+    let guest = Guest::new();
+    let files = Files::new();
+    let seen = Rc::new(Cell::new(0));
+    for (count, point) in (1..).zip(STEPS) {
+        let (handle, for_hook) = (guest.handle.clone(), Rc::clone(&seen));
+        hook::set(point, move || {
+            assert_eq!(handle.state(), VmState::Paused);
+            let files = Files::new();
+            let blocked = codes(handle.save(&files.borrow(), TIMEOUT, &never));
+            assert_eq!(blocked, [(Code::Busy, None)]);
+            assert!(is_busy(&handle));
+            assert_eq!(handle.pause(TIMEOUT), Err(OperationError::Busy));
+            assert_eq!(handle.resume(TIMEOUT), Err(OperationError::Busy));
+            let refused = PowerButtonError::Saving;
+            assert_eq!(handle.press_power_button(), Err(refused));
+            assert_eq!(handle.ask_to_turn_off(), Err(refused));
+            for_hook.set(count);
+        });
+        let saved = guest.save(&files).unwrap();
+        assert_eq!(seen.get(), count);
+        files.check(&saved);
+        // All of that is over at once.
+        assert!(!is_busy(&guest.handle));
+        assert_eq!(guest.handle.press_power_button(), Ok(()));
+        guest.handle.resume(TIMEOUT).unwrap();
+        guest.assert_works();
+    }
+    guest.end();
+}
+
+#[test]
+fn a_vm_with_a_reason_against_a_save_does_not_stop() {
+    let guest = Guest::new();
+    let files = Files::new();
+    guest.events();
+    guest.wishes.has_no_state.store(true, SeqCst);
+    let device = (Code::DeviceStateNotSaveable, Some(5));
+    assert_eq!(codes(guest.save(&files)), [device]);
+    if let Phase::Running { source, .. } = &guest.handle.0.lock().phase {
+        source.vm.pretend_tsc_frequency(None);
+    }
+    let blocked = codes(guest.save(&files));
+    assert_eq!(blocked, [(Code::TscFrequencyUnknown, None), device]);
+    assert_eq!(guest.events(), []);
+    guest.assert_works();
+    // The next VM has both again.
+    guest.wishes.has_no_state.store(false, SeqCst);
+    guest.handle.reset().unwrap();
+    wait_until("the VM is reset", || {
+        let state = guest.handle.0.lock();
+        state.statistics.count == 1 && matches!(state.phase, Phase::Running { .. })
+    });
+    guest.save(&files).unwrap();
+    let handle = guest.handle.clone();
+    guest.end();
+    // There is nothing to save, so there are no reasons either.
+    let error = handle.save(&files.borrow(), TIMEOUT, &never).unwrap_err();
+    let expected = OperationError::NotAllowed(VmState::Ended);
+    assert!(
+        matches!(&error, SaveError::Operation(e) if *e == expected),
+        "{error:?}"
+    );
+}
+
+/// The look at the reasons before the pause does not see them.
+#[test]
+fn a_reason_that_begins_during_a_save_is_told() {
+    let guest = Guest::new();
+    let files = Files::new();
+    let device = |code| (code, Some(5));
+    // A reset during the pause brings another VM. Here, only its device changes.
+    let wishes = Arc::clone(&guest.wishes);
+    hook::set(Point::Paused, move || {
+        wishes.has_no_state.store(true, SeqCst)
+    });
+    let blocked = codes(guest.save(&files));
+    assert_eq!(blocked, [device(Code::DeviceStateNotSaveable)]);
+    guest.assert_works();
+    // Its devices were not even stopped.
+    assert_eq!(guest.wishes.resumes.load(SeqCst), 0);
+    guest.wishes.has_no_state.store(false, SeqCst);
+
+    // I/O can fail until the devices have stopped.
+    let wishes = Arc::clone(&guest.wishes);
+    hook::set(Point::ClocksRead, move || {
+        wishes.has_failed_io.store(true, SeqCst)
+    });
+    let blocked = codes(guest.save(&files));
+    assert_eq!(blocked, [device(Code::FailedIoHeld)]);
+    guest.assert_works();
+    assert_eq!(files.state.metadata().unwrap().len(), 0);
+    guest.wishes.has_failed_io.store(false, SeqCst);
+    guest.save(&files).unwrap();
+    guest.end();
+}
+
+/// The reason that the save finds meanwhile says less than what the operator has done.
+#[test]
+fn the_end_and_a_reset_come_before_a_reason_that_begins_with_them() {
+    let guest = Guest::new();
+    let files = Files::new();
+    for ends in [false, true] {
+        let (wishes, handle) = (Arc::clone(&guest.wishes), guest.handle.clone());
+        hook::set(Point::DevicesStopped, move || {
+            wishes.has_failed_io.store(true, SeqCst);
+            if ends {
+                handle.end();
+            } else {
+                handle.reset().unwrap();
+            }
+        });
+        let error = guest.save(&files).unwrap_err();
+        guest.wishes.has_failed_io.store(false, SeqCst);
+        if ends {
+            let has_ended = matches!(error, SaveError::Operation(OperationError::Ended));
+            assert!(has_ended, "{error:?}");
+        } else {
+            assert!(matches!(error, SaveError::Reset), "{error:?}");
+            wait_until("the next VM exists", || {
+                matches!(guest.handle.0.lock().phase, Phase::Running { .. })
+            });
+            guest.assert_works();
+        }
+    }
+    guest.end();
+}
+
+/// Writing the RAM takes most of the time. The end must not wait for the rest of it.
+#[test]
+fn the_end_and_a_reset_stop_the_writing_of_the_ram() {
+    for ends in [false, true] {
+        let guest = Guest::new();
+        // Otherwise most of the RAM would be a hole, for which nobody asks anything.
+        let ram = guest.memory();
+        for (range, _) in ram.file().1 {
+            let mut address = range.start().max(16 << 20);
+            while address + 4096 <= range.end() {
+                ram.write(address, &[0x5a]).unwrap();
+                address += 4096;
+            }
+        }
+        drop(ram);
+        let files = Files::new();
+        let begins = Rc::new(Cell::new(false));
+        let for_hook = Rc::clone(&begins);
+        hook::set(Point::DevicesRead, move || for_hook.set(true));
+        let asked = Cell::new(0);
+        let handle = guest.handle.clone();
+        let canceled = || {
+            if begins.get() {
+                asked.set(asked.get() + 1);
+                // The first question comes before the state is written.
+                if asked.get() == 10 {
+                    if ends {
+                        assert!(handle.end());
+                    } else {
+                        handle.reset().unwrap();
+                    }
+                }
+            }
+            false
+        };
+        let result = guest.handle.save(&files.borrow(), TIMEOUT, &canceled);
+        match result {
+            Err(SaveError::Operation(OperationError::Ended)) if ends => {}
+            Err(SaveError::Reset) if !ends => {}
+            result => panic!("{result:?}"),
+        }
+        // No other part was written.
+        assert_eq!(asked.get(), 10);
+        let len = files.ram.metadata().unwrap().len();
+        assert_eq!(len >> 20, 66);
+        if ends {
+            assert_requested(&guest.result);
+        } else {
+            guest.assert_works();
+            guest.end();
+        }
+    }
+}
+
+/// The disk can need any time for the last data. The next VM waits for that, and the operator
+/// learns why.
+#[test]
+fn the_next_vm_waits_until_a_canceled_save_has_let_the_last_one_go() {
+    // The thread of the device also has the RAM for a moment.
+    const LIMIT: Duration = Duration::from_millis(500);
+    for ends in [false, true] {
+        let guest = Guest::with(|machine| machine.leave_timeout = LIMIT);
+        guest.events();
+        let files = Files::new();
+        let reported = Rc::new(Cell::new(false));
+        let (for_hook, handle) = (Rc::clone(&reported), guest.handle.clone());
+        // As if the file system did not answer at this moment.
+        let (sender, events) = mpsc::channel();
+        let forward = {
+            let (stop, is_stopped) = mpsc::channel::<()>();
+            let events = guest.events;
+            let thread = thread::spawn(move || {
+                while is_stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                    if let Ok(event) = events.recv_timeout(Duration::from_millis(1)) {
+                        let _ = sender.send(event);
+                    }
+                }
+            });
+            (stop, thread)
+        };
+        hook::set(Point::DevicesRead, move || {
+            handle.reset().unwrap();
+            let start = Instant::now();
+            loop {
+                assert!(start.elapsed() < TIMEOUT);
+                match events.recv_timeout(TIMEOUT).unwrap() {
+                    Event::SaveNotFinished => break,
+                    Event::Reset(_) | Event::Started { .. } => panic!("the next VM is there"),
+                    _ => {}
+                }
+            }
+            // Another one of these times has no effect.
+            thread::sleep(LIMIT * 3 / 2);
+            assert!(matches!(handle.0.lock().phase, Phase::Starting));
+            assert!(!events.try_iter().any(|e| e == Event::SaveNotFinished));
+            if ends {
+                assert!(handle.end());
+                wait_until("the machine ends", || handle.state() == VmState::Ended);
+            }
+            for_hook.set(true);
+        });
+        let result = guest.handle.save(&files.borrow(), TIMEOUT, &never);
+        assert!(reported.get());
+        match result {
+            Err(SaveError::Operation(OperationError::Ended)) if ends => {}
+            Err(SaveError::Reset) if !ends => {
+                wait_until("the VM is reset", || {
+                    let state = guest.handle.0.lock();
+                    state.statistics.count == 1 && matches!(state.phase, Phase::Running { .. })
+                });
+                assert!(guest.handle.end());
+            }
+            result => panic!("{result:?}"),
+        }
+        assert_requested(&guest.result);
+        forward.0.send(()).unwrap();
+        forward.1.join().unwrap();
+    }
+}

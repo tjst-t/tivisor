@@ -13,6 +13,20 @@ pub(in crate::machine) enum Point {
     Over,
     /// Somebody has read the state of the VM, and next asks its devices why it cannot be saved.
     StateRead,
+    /// A save has a VM whose vCPUs are paused, and this is before its first step.
+    VcpusPaused,
+    /// The same after the step that has read the clocks.
+    ClocksRead,
+    /// After the step that has stopped the devices.
+    DevicesStopped,
+    /// After the step that has read the vCPUs.
+    VcpusRead,
+    /// After the step that has read the devices.
+    DevicesRead,
+    /// Both files are written, but it is not decided whether the save has succeeded.
+    Written,
+    /// The save has succeeded, but still keeps the VM.
+    Saved,
 }
 
 type Act = Box<dyn FnOnce()>;

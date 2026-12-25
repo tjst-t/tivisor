@@ -242,7 +242,6 @@ impl Layout {
 /// guest. [`read_ram`] refuses it, except when only the last wait for the disk has failed.
 ///
 /// Memory that the guest has never used is not allocated by this.
-#[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be saved"))]
 pub(crate) fn write_ram(
     ram: &GuestMemory,
     id: SavedId,
@@ -332,7 +331,7 @@ impl Waiting {
 ///
 /// `canceled` is as for [`GuestMemory::prepare`]. That is done here because it already uses
 /// pages, and then nobody could tell whether the RAM is new.
-#[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be saved"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "used when VMs can be restored"))]
 pub(crate) fn read_ram(
     files: &HostFiles,
     ram: GuestMemory,

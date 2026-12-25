@@ -13,16 +13,20 @@ mod configuration;
 mod file;
 pub(crate) mod format;
 mod kvm;
-// Miri has no shared memory files.
 #[cfg(not(miri))]
+mod ram;
+#[cfg(miri)]
+#[path = "no_ram.rs"]
 mod ram;
 #[cfg(test)]
 mod tests;
 
 pub use configuration::{Configuration, CpuidEntry, DeviceKind, DeviceSlot, VcpuConfiguration};
 pub use format::{FormatError, ItemError};
-#[cfg(not(miri))]
 pub use ram::RamFileError;
+#[cfg(all(test, not(miri)))]
+pub(crate) use ram::read_ram;
+pub(crate) use ram::write_ram;
 
 use crate::clock::ClockState;
 use crate::interrupts::IoapicState;

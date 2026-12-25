@@ -592,6 +592,12 @@ impl ThreadsHandle {
         state.goal == Goal::Pause && state.phases.iter().all(|p| *p == Phase::Paused)
     }
 
+    /// The proof that all vCPUs are paused, if they are. Unlike [`VcpuThreads::pause`], this does
+    /// not prevent that somebody else lets them run, so the caller has to.
+    pub(crate) fn paused(&self) -> Option<Paused<'_>> {
+        self.is_paused().then_some(Paused(&self.0))
+    }
+
     /// Waits until all vCPUs are paused.
     pub(crate) fn wait_until_paused(&self, deadline: Option<Instant>) -> Result<(), ThreadsError> {
         self.0.wait_for(Phase::Paused, deadline)

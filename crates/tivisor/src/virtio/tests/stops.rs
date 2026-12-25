@@ -985,7 +985,9 @@ fn the_oldest_io_is_known_without_a_stop() {
         let facts = devices.facts().unwrap();
         let slots: Vec<_> = facts.iter().map(|f| f.slot).collect();
         assert_eq!(slots, [0, SLOT, SLOT + 1]);
-        assert!(facts.iter().all(|f| f.is_saveable));
+        // The saved configuration has no name for the first device. The other one is an RNG.
+        let saveable: Vec<_> = facts.iter().map(|f| f.is_saveable).collect();
+        assert_eq!(saveable, [true, false, true]);
         assert_eq!([facts[0].oldest_io, facts[2].oldest_io], [None; 2]);
         facts[1].oldest_io
     };

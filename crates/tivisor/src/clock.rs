@@ -755,4 +755,7 @@ pub(crate) fn set(
 }
 
 #[cfg(test)]
+pub(crate) use tests::fail_readings;
+
+#[cfg(test)]
 mod tests;

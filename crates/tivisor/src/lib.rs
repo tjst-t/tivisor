@@ -51,6 +51,7 @@ mod ioapic;
     reason = "some parts are only for later methods of the API"
 )]
 mod json;
+mod limit;
 pub mod linux;
 #[cfg_attr(
     not(test),
@@ -69,6 +70,7 @@ pub mod pm_timer;
 pub mod power;
 pub mod range_map;
 pub mod rtc;
+pub mod save;
 pub mod saved;
 // Public only for the command `tivisor`, whose own threads need lists too.
 #[doc(hidden)]

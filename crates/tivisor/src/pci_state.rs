@@ -35,6 +35,7 @@ use crate::msix::WrongVectorCount;
 use crate::pci::{PciRoot, SLOTS};
 use crate::pci_layout::placement_after_restore;
 use crate::range_map::AddressRange;
+use crate::saved::DeviceKind;
 use crate::saved::format::{codes, record};
 use crate::virtio::VirtioState;
 
@@ -43,6 +44,12 @@ pub trait Saveable {
     /// The registers in the configuration space. Whoever restores them does not tell the
     /// function about it.
     fn config_space(&self) -> &Mutex<ConfigSpace>;
+
+    /// What the saved configuration calls this device. `None` for the host bridge, which every
+    /// VM has. A VM with any other function that returns `None` cannot be saved.
+    fn kind(&self) -> Option<DeviceKind> {
+        None
+    }
 
     /// The state that is not in the configuration space. The function must be stopped
     /// ([`PciFunction::stop`](crate::pci::PciFunction::stop)).

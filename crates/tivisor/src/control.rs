@@ -172,6 +172,11 @@ impl ControlHandle {
         }
     }
 
+    /// Asks for the same without keeping the control thread waiting for other requests.
+    pub(crate) fn downgrade(&self) -> WeakControlHandle {
+        WeakControlHandle(Arc::downgrade(&self.requests))
+    }
+
     /// From now on, a request that would have to wait ends with [`Outcome::Terminated`]
     /// at once, and so do those that wait already. Without this, I/O that never ends
     /// would keep the vCPUs from ending.
@@ -187,6 +192,21 @@ impl ControlHandle {
     /// The delays until now.
     pub fn delay_statistics(&self) -> DelayStatistics {
         *self.delays.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// A [`ControlHandle`] that does not count: the control thread ends although it exists.
+#[derive(Debug)]
+pub(crate) struct WeakControlHandle(Weak<mpsc::Sender<Request>>);
+
+impl WeakControlHandle {
+    /// Asks for [`ControlHandle::pci_state`]. The result is disconnected if the VM ends first.
+    pub(crate) fn ask_for_pci_state(&self) -> mpsc::Receiver<Result<PciState, PciNotSaved>> {
+        let (reply, answer) = mpsc::channel();
+        if let Some(requests) = self.0.upgrade() {
+            let _ = requests.send(Request::PciState(reply));
+        }
+        answer
     }
 }
 
@@ -254,7 +274,8 @@ pub enum Event {
         /// The vCPUs, in the order of their IDs.
         threads: Vec<VcpuThread>,
         /// Whether this VM is paused because the last one was. Its guest then starts only after
-        /// [`Self::Resumed`]. If this is false, [`Self::Paused`] can still come before the first
+        /// [`Self::Resumed`]. That can follow at once, if the reset has canceled a save that had
+        /// paused the last one. If this is false, [`Self::Paused`] can still come before the first
         /// instruction of the guest.
         paused: bool,
     },
@@ -287,6 +308,10 @@ pub enum Event {
         /// The slot.
         slot: u8,
     },
+    /// The next VM should have started 30 seconds ago, and cannot, because a save that the reset
+    /// has canceled still uses the RAM of the last one. The disk probably does not answer. The
+    /// next VM starts as soon as that is over. This is sent once for each such reset.
+    SaveNotFinished,
     /// The device in this slot stopped, because its driver broke a rule, the host returned an
     /// error, or the VMM has a bug. It works again after the guest has reset it (S-Q5). If the
     /// bug is in that reset, which the error then says, it works again only in the next VM.
@@ -363,15 +388,18 @@ pub enum Event {
     /// The vCPUs do not share one clock, so the time of the guest can go back (S-T1). This is
     /// sent once, before the VM starts, and not again after a reset.
     ClockNotShared(ClockStatus),
-    /// All vCPUs are paused ([`MachineHandle::pause`](crate::machine::MachineHandle::pause)).
-    /// This can come after that function has returned. It is missing if the pause failed.
+    /// All vCPUs are paused ([`MachineHandle::pause`](crate::machine::MachineHandle::pause) or
+    /// [`MachineHandle::save`](crate::machine::MachineHandle::save)). This can come after that
+    /// function has returned. It is missing if the pause failed, and if [`Self::Started`] has told
+    /// already that the VM is paused.
     ///
     /// The pause lasts until [`Self::Resumed`] or until
     /// [`Machine::run`](crate::machine::Machine::run) returns. A reset does not end it, and
     /// neither does [`Self::Failed`]. This event is not repeated then, but [`Self::Started`]
     /// tells that the next VM is paused too.
     Paused,
-    /// The vCPUs continue after a pause. This is sent before anything that the guest does then.
+    /// The vCPUs continue after a pause, or after a save that has failed. This is sent before
+    /// anything that the guest does then.
     Resumed,
     /// The VM cannot continue, or the next one could not be created. It waits for the operator
     /// ([`Config::failure_timeout`](crate::machine::Config::failure_timeout)). Without that time,
@@ -447,6 +475,8 @@ pub(crate) struct Limits {
     pause_event: bool,
     /// The failures of the devices of the last VM that ran.
     last_failures: Option<ReportedFailures>,
+    /// Whether the events say that the VM is paused.
+    is_paused: bool,
 }
 
 impl Limits {
@@ -469,6 +499,7 @@ impl Limits {
             signal_event: false,
             pause_event: false,
             last_failures: None,
+            is_paused: false,
         }
     }
 
@@ -545,6 +576,39 @@ impl Limits {
             self.io_event.insert(slot, now);
             (self.on_event)(Event::IoNotFinished { slot });
         }
+    }
+
+    /// Reports that a VM has started, or that it is paused or resumed. Whoever only sees the events
+    /// has to know at any time whether the VM is paused, also if one of them got lost because a VM
+    /// ended just then. So this leaves out what says nothing new.
+    fn report_state(&mut self, event: Event) {
+        let was_paused = self.is_paused;
+        let event = match event {
+            Event::Started { threads, paused } => {
+                self.is_paused |= paused;
+                let paused = self.is_paused;
+                Event::Started { threads, paused }
+            }
+            Event::Paused | Event::Resumed => {
+                self.is_paused = event == Event::Paused;
+                if self.is_paused == was_paused {
+                    return;
+                }
+                event
+            }
+            event => event,
+        };
+        (self.on_event)(event);
+    }
+
+    /// No VM runs any more until the operator starts one, so none is paused.
+    pub(crate) fn end_pause(&mut self) {
+        self.is_paused = false;
+    }
+
+    /// Reports a canceled save that keeps the next VM from starting.
+    pub(crate) fn report_unfinished_save(&mut self) {
+        (self.on_event)(Event::SaveNotFinished);
     }
 
     /// Reports the failures of these devices. If `limited`, that is done at most once a minute
@@ -769,9 +833,9 @@ impl Control {
         self.limits
     }
 
-    /// Sends an event that is not about a request.
+    /// Sends an event about the state of the VM.
     pub(crate) fn send_event(&mut self, event: Event) {
-        (self.limits.on_event)(event);
+        self.limits.report_state(event);
     }
 
     fn handle_requests(&mut self) -> ControlEnd {

@@ -21,6 +21,8 @@ pub(super) struct Rng {
 }
 
 impl Rng {
+    pub(super) const DEVICE_TYPE: u16 = 4;
+
     /// Fails if the host has no random numbers yet, which is possible only while it boots.
     pub(super) fn new(signal: Signal) -> io::Result<Self> {
         Self::with_source(host_random, signal)
@@ -37,7 +39,7 @@ impl Rng {
 
     pub(super) fn description() -> Description {
         Description {
-            device_type: 4,
+            device_type: Self::DEVICE_TYPE,
             class: [0xff, 0, 0],
             features: 0,
             accepts_features: |_| true,

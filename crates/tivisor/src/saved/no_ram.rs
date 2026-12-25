@@ -1,0 +1,39 @@
+//! Stands for the file of the RAM in Miri, which has no shared memory files. No test there saves
+//! a whole VM.
+
+use std::fmt;
+use std::fs::File;
+use std::io;
+
+use super::SavedId;
+use crate::memory::GuestMemory;
+
+/// Why the RAM was not written.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum RamFileError {
+    /// There is no such file.
+    Io(io::Error),
+    /// The operation was canceled.
+    Canceled,
+}
+
+impl fmt::Display for RamFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "cannot access the file with the RAM: {e}"),
+            Self::Canceled => write!(f, "copying the RAM was canceled"),
+        }
+    }
+}
+
+impl std::error::Error for RamFileError {}
+
+pub(crate) fn write_ram(
+    _: &GuestMemory,
+    _: SavedId,
+    _: &File,
+    _: &dyn Fn() -> bool,
+) -> Result<(), RamFileError> {
+    Err(RamFileError::Io(io::ErrorKind::Unsupported.into()))
+}

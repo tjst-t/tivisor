@@ -1,0 +1,546 @@
+//! The steps that save a stopped VM (S-L1).
+//!
+//! [`MachineHandle::save`](crate::machine::MachineHandle::save) does all of them. Each step is a
+//! function of the result of the step before it, and takes that result away. So no step can be
+//! forgotten, done twice or done too early:
+//!
+//! ```
+//! use tivisor::save::{PausedVm, SaveError, SaveFiles, WrittenVm};
+//!
+//! fn save<'a>(vm: PausedVm<'a>, files: &SaveFiles<'_>) -> Result<WrittenVm<'a>, SaveError> {
+//!     vm.read_clocks()?.stop_devices()?.read_vcpus()?.read_devices()?.write(files)
+//! }
+//! ```
+//!
+//! The devices can still change RAM and send interrupts while the clocks are read:
+//!
+//! ```compile_fail,E0599
+//! # use tivisor::save::{PausedVm, SaveError, VmWithVcpus};
+//! fn too_early(vm: PausedVm<'_>) -> Result<VmWithVcpus<'_>, SaveError> {
+//!     vm.read_clocks()?.read_vcpus()
+//! }
+//! ```
+//!
+//! The timers of the vCPUs would not fit to clocks that are read after the devices have stopped,
+//! or not at all:
+//!
+//! ```compile_fail,E0599
+//! # use tivisor::save::{PausedVm, SaveError, StoppedVm};
+//! fn without_clocks(vm: PausedVm<'_>) -> Result<StoppedVm<'_>, SaveError> {
+//!     vm.stop_devices()
+//! }
+//! ```
+//!
+//! An interrupt that a device sends late has to be in the LAPICs that are saved, and the IOAPIC is
+//! corrected with them. So the devices and the IOAPIC come after the vCPUs:
+//!
+//! ```compile_fail,E0599
+//! # use tivisor::save::{SaveError, StoppedVm, VmWithState};
+//! fn devices_first(vm: StoppedVm<'_>) -> Result<VmWithState<'_>, SaveError> {
+//!     vm.read_devices()
+//! }
+//! ```
+//!
+//! Taking the state of a device can change RAM, so the files come last:
+//!
+//! ```compile_fail,E0599
+//! # use tivisor::save::{SaveError, SaveFiles, VmWithVcpus, WrittenVm};
+//! fn ram_too_early<'a>(
+//!     vm: VmWithVcpus<'a>,
+//!     files: &SaveFiles<'_>,
+//! ) -> Result<WrittenVm<'a>, SaveError> {
+//!     vm.write(files)
+//! }
+//! ```
+//!
+//! Nothing can be done with a result twice:
+//!
+//! ```compile_fail,E0382
+//! # use tivisor::save::{PausedVm, SaveError};
+//! fn twice(vm: PausedVm<'_>) -> Result<(), SaveError> {
+//!     vm.read_clocks()?;
+//!     vm.read_clocks()?;
+//!     Ok(())
+//! }
+//! ```
+
+use std::error::Error;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::sync::mpsc::RecvTimeoutError;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::blockers::Blocker;
+use crate::clock::{ClockError, ClockMoment, ClockState};
+use crate::control::WeakControlHandle;
+use crate::devices::{Devices, NotStopped, StoppedDevices};
+use crate::interrupts::StoppedInterrupts;
+use crate::limit::Limit;
+use crate::machine::{LateAnswer, OperationError};
+use crate::pci::PciNotSaved;
+use crate::power::PowerManagement;
+use crate::rtc::Rtc;
+use crate::saved::{
+    Configuration, Contents, MachineVersion, RamFileError, SavedId, SavedState, SavedStateError,
+    VcpuConfiguration, write_ram,
+};
+use crate::serial::Serial;
+use crate::topology::Topology;
+use crate::vcpu::Vcpu;
+use crate::vcpu_state::{StateAtClocks, StateError};
+use crate::vcpu_threads::Paused;
+use crate::vm::{Vm, VmError};
+
+/// How often the clocks are read if the host is too busy for a precise result. There is a
+/// millisecond between two attempts.
+const CLOCK_ATTEMPTS: usize = 100;
+
+/// How long the control thread can need for the state of the stopped devices.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Where a VM is saved to. Both files are replaced.
+///
+/// They contain secrets of the guest, so only the owner should have access to them. After a
+/// failure, whoever has created them has to delete both. After a success, their names also have to
+/// be written to the disk.
+#[derive(Debug, Clone, Copy)]
+pub struct SaveFiles<'a> {
+    /// For everything except the RAM ([`SavedState`]).
+    pub state: &'a File,
+    /// For the RAM.
+    pub ram: &'a File,
+}
+
+/// Why a VM was not saved. It is as before then: it runs or is paused, unless it ends or is reset.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum SaveError {
+    /// The VM cannot be saved now. The list has all reasons. If they began after the save, the VM
+    /// was paused for a moment.
+    Blocked(Vec<Blocker>),
+    /// The VM ends, or did not stop in time.
+    Operation(OperationError),
+    /// [`MachineHandle::reset`](crate::machine::MachineHandle::reset) has canceled this. The
+    /// next VM can be saved.
+    Reset,
+    /// Whoever wanted the save has canceled it.
+    Canceled,
+    /// The devices did not stop in time.
+    Devices(NotStopped),
+    /// The clocks could not be read.
+    Clocks(ClockError),
+    /// The state of a vCPU could not be read.
+    Vcpu(StateError),
+    /// The state of the IOAPIC could not be read.
+    Interrupts(VmError),
+    /// The state of a PCI device could not be read.
+    Pci(PciNotSaved),
+    /// The host gave no random number for the ID.
+    Id(io::Error),
+    /// The file for the state could not be written, or the state has a mistake.
+    State(SavedStateError),
+    /// The file for the RAM could not be written.
+    Ram(RamFileError),
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Blocked(blockers) => {
+                write!(f, "the VM cannot be saved now:")?;
+                for (i, Blocker { code, slot, .. }) in blockers.iter().enumerate() {
+                    let comma = if i == 0 { "" } else { "," };
+                    write!(f, "{comma} {}", code.name())?;
+                    if let Some(slot) = slot {
+                        write!(f, " (PCI slot {slot})")?;
+                    }
+                }
+                Ok(())
+            }
+            Self::Operation(e) => e.fmt(f),
+            Self::Reset => write!(f, "the save was canceled because the VM was reset"),
+            Self::Canceled => write!(f, "the save was canceled"),
+            Self::Devices(e) => e.fmt(f),
+            Self::Clocks(e) => e.fmt(f),
+            Self::Vcpu(e) => e.fmt(f),
+            Self::Interrupts(e) => e.fmt(f),
+            Self::Pci(e) => e.fmt(f),
+            Self::Id(e) => write!(f, "cannot create an ID for the saved state: {e}"),
+            Self::State(e) => e.fmt(f),
+            Self::Ram(e) => e.fmt(f),
+        }
+    }
+}
+
+impl Error for SaveError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Blocked(_) | Self::Reset | Self::Canceled => None,
+            Self::Operation(e) => Some(e),
+            Self::Devices(e) => Some(e),
+            Self::Clocks(e) => Some(e),
+            Self::Vcpu(e) => Some(e),
+            Self::Interrupts(e) => Some(e),
+            Self::Pci(e) => Some(e),
+            Self::Id(e) => Some(e),
+            Self::State(e) => Some(e),
+            Self::Ram(e) => Some(e),
+        }
+    }
+}
+
+impl From<OperationError> for SaveError {
+    fn from(e: OperationError) -> Self {
+        Self::Operation(e)
+    }
+}
+
+/// What a successful save tells for the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Saved {
+    /// Connects both files.
+    pub id: SavedId,
+    /// The vCPUs whose SMI was discarded, because no VM can be restored with it.
+    pub discarded_smis: Vec<u32>,
+    /// The vCPUs whose interrupt shadow was discarded for the same reason.
+    pub discarded_shadows: Vec<u32>,
+    /// How many inputs of the IOAPIC had an EOI that KVM has not reported yet.
+    pub corrected_inputs: usize,
+    /// Whether the vCPUs shared one clock.
+    pub had_common_clock: bool,
+    /// How far from the same moment the clocks can be.
+    pub clock_error: Duration,
+    /// How long each part took.
+    pub times: SaveTimes,
+}
+
+/// How long the parts of a save took. The guest did not run after [`Self::pause`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SaveTimes {
+    /// Until all vCPUs were paused. It is short if they were already.
+    pub pause: Duration,
+    /// Then until the state was on the disk, without the RAM.
+    pub state: Duration,
+    /// Then until the RAM was on the disk.
+    pub ram: Duration,
+}
+
+/// The serial port of a VM.
+pub(crate) type SerialPort = Serial<Box<dyn Write + Send>>;
+
+/// What a save needs of a VM. This keeps the VM alive.
+pub(crate) struct Source {
+    pub(crate) vm: Arc<Vm>,
+    pub(crate) machine: MachineVersion,
+    pub(crate) topology: Topology,
+    pub(crate) vcpus: Vec<VcpuConfiguration>,
+    pub(crate) clock: Arc<Rtc>,
+    pub(crate) power: Arc<PowerManagement>,
+    pub(crate) serial: Arc<SerialPort>,
+    pub(crate) devices: Devices,
+    pub(crate) control: WeakControlHandle,
+}
+
+/// The devices and the timer of the IOAPIC do nothing until the last reference is dropped.
+#[derive(Debug)]
+pub(crate) struct Stopped {
+    // This continues first, as the last that was stopped.
+    interrupts: StoppedInterrupts,
+    devices: StoppedDevices,
+}
+
+impl Stopped {
+    /// The VM ends, so the devices must not continue.
+    pub(crate) fn abandon(&self) {
+        self.devices.abandon();
+    }
+}
+
+/// All vCPUs of a VM are paused. This is the start of a save.
+///
+/// Nobody else can create one, because the vCPUs have to stay paused during all steps.
+#[must_use]
+pub struct PausedVm<'a> {
+    source: &'a Source,
+    vcpus: Paused<'a>,
+    /// For everything before the files are written.
+    limit: Limit<'a>,
+    /// If an earlier save has already stopped the devices.
+    stopped: Option<Arc<Stopped>>,
+    since: Instant,
+}
+
+/// The clocks were read.
+#[must_use]
+pub struct VmWithClocks<'a> {
+    vm: PausedVm<'a>,
+    clocks: Clocks,
+}
+
+/// The state of the clocks, and the moment to which the timers of the vCPUs have to fit.
+struct Clocks {
+    state: ClockState,
+    moment: Arc<ClockMoment>,
+}
+
+/// Nothing changes RAM or sends interrupts any more.
+#[must_use]
+pub struct StoppedVm<'a> {
+    vm: PausedVm<'a>,
+    stopped: Arc<Stopped>,
+    clocks: Clocks,
+}
+
+/// The states of the vCPUs were read, with all interrupts of the devices.
+#[must_use]
+pub struct VmWithVcpus<'a> {
+    vm: StoppedVm<'a>,
+    states: Vec<StateAtClocks>,
+}
+
+/// Everything was read except for the RAM.
+#[must_use]
+pub struct VmWithState<'a> {
+    vm: PausedVm<'a>,
+    stopped: Arc<Stopped>,
+    state: SavedState,
+    corrected_inputs: usize,
+}
+
+/// Both files are complete. The save has succeeded when the machine accepts this.
+#[must_use]
+pub struct WrittenVm<'a> {
+    pub(crate) source: &'a Source,
+    pub(crate) stopped: Arc<Stopped>,
+    /// Without the time of the pause.
+    pub(crate) saved: Saved,
+}
+
+macro_rules! hide_content {
+    ($($name:ident),+) => {
+        $(impl fmt::Debug for $name<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                // The rest contains secrets of the guest.
+                f.debug_struct(stringify!($name)).finish_non_exhaustive()
+            }
+        })+
+    };
+}
+
+hide_content!(
+    PausedVm,
+    VmWithClocks,
+    StoppedVm,
+    VmWithVcpus,
+    VmWithState,
+    WrittenVm
+);
+
+impl<'a> PausedVm<'a> {
+    /// `stopped` is from an earlier save of the same pause.
+    pub(crate) fn new(
+        source: &'a Source,
+        vcpus: Paused<'a>,
+        limit: Limit<'a>,
+        stopped: Option<Arc<Stopped>>,
+    ) -> Self {
+        Self {
+            source,
+            vcpus,
+            limit,
+            stopped,
+            since: Instant::now(),
+        }
+    }
+
+    /// Calls `f` for every vCPU. Fails if one fails or if the VM ends.
+    fn on_each<T: Send + 'static>(
+        &self,
+        f: impl Fn(&Vcpu) -> Result<T, StateError> + Send + Sync + 'static,
+    ) -> Result<Vec<T>, SaveError> {
+        let results = self.vcpus.on_each(f).ok_or(SaveError::Canceled)?;
+        let results: Result<_, _> = results.into_iter().collect();
+        results.map_err(SaveError::Vcpu)
+    }
+
+    /// Reads the timers of all vCPUs and then the clocks of the VM (step 3 of S-L1).
+    pub fn read_clocks(self) -> Result<VmWithClocks<'a>, SaveError> {
+        let mut attempts = 1;
+        loop {
+            let vcpus = self.on_each(Vcpu::clock)?;
+            match self.source.vm.clocks(vcpus) {
+                Ok((state, moment)) => {
+                    let moment = Arc::new(moment);
+                    let clocks = Clocks { state, moment };
+                    return Ok(VmWithClocks { vm: self, clocks });
+                }
+                // The other work on this CPU needs some time.
+                Err(ClockError::Imprecise { .. }) if attempts < CLOCK_ATTEMPTS => {
+                    if self.limit.is_canceled() {
+                        return Err(SaveError::Canceled);
+                    }
+                    attempts += 1;
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(e) => return Err(SaveError::Clocks(e)),
+            }
+        }
+    }
+}
+
+impl<'a> VmWithClocks<'a> {
+    /// Stops all devices and waits for the end of their I/O, and then stops the timer of the
+    /// IOAPIC (steps 4 and 5 of S-L1). They continue when the result is dropped, unless an
+    /// earlier save has stopped them.
+    pub fn stop_devices(mut self) -> Result<StoppedVm<'a>, SaveError> {
+        let stopped = match self.vm.stopped.take() {
+            Some(stopped) => stopped,
+            None => {
+                let source = self.vm.source;
+                let devices = source.devices.stop_within(&self.vm.limit);
+                let devices = devices.map_err(|e| match e {
+                    NotStopped::Ended => SaveError::Canceled,
+                    e => SaveError::Devices(e),
+                })?;
+                let interrupts = source.vm.interrupts().stop();
+                Arc::new(Stopped {
+                    interrupts,
+                    devices,
+                })
+            }
+        };
+        Ok(StoppedVm {
+            vm: self.vm,
+            stopped,
+            clocks: self.clocks,
+        })
+    }
+}
+
+impl<'a> StoppedVm<'a> {
+    /// Reads the states of all vCPUs, with their timers as at the moment of the clocks (step 6 of
+    /// S-L1).
+    pub fn read_vcpus(self) -> Result<VmWithVcpus<'a>, SaveError> {
+        let moment = Arc::clone(&self.clocks.moment);
+        let states = self.vm.on_each(move |vcpu| vcpu.state_since(&moment))?;
+        Ok(VmWithVcpus { vm: self, states })
+    }
+}
+
+impl<'a> VmWithVcpus<'a> {
+    /// Reads the states of the IOAPIC, which is corrected with those of the vCPUs, and of all
+    /// devices (step 7 of S-L1).
+    pub fn read_devices(self) -> Result<VmWithState<'a>, SaveError> {
+        let Self {
+            vm:
+                StoppedVm {
+                    vm,
+                    stopped,
+                    clocks,
+                },
+            states,
+        } = self;
+        let source = vm.source;
+        let ioapic = stopped.interrupts.state(&clocks.moment, &states);
+        let (ioapic, corrected_inputs) = ioapic.map_err(SaveError::Interrupts)?;
+        let pci = source.control.ask_for_pci_state();
+        // The limit of the caller is only for the stop. But if the control thread is blocked, this
+        // may not wait forever.
+        let pci = vm.limit.restart(ANSWER_TIMEOUT).wait(
+            |look| match look {
+                None => pci.recv().map_err(RecvTimeoutError::from),
+                Some(look) => pci.recv_timeout(look.saturating_duration_since(Instant::now())),
+            },
+            |e| *e == RecvTimeoutError::Timeout,
+        );
+        let pci = match pci {
+            Ok(Err(PciNotSaved::Ended)) | Err(RecvTimeoutError::Disconnected) => {
+                return Err(SaveError::Canceled);
+            }
+            Ok(result) => result.map_err(SaveError::Pci)?,
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(OperationError::TimedOut(LateAnswer::ControlThread).into());
+            }
+        };
+        let contents = Contents {
+            configuration: Configuration {
+                topology: source.topology,
+                vcpus: source.vcpus.clone(),
+                addresses: source.vm.address_map().clone(),
+                devices: source.devices.kinds(),
+            },
+            vcpus: states.into_iter().map(StateAtClocks::into_state).collect(),
+            clocks: clocks.state,
+            ioapic,
+            rtc: source.clock.state(),
+            power: source.power.state(),
+            serial: source.serial.state(),
+            pci,
+        };
+        let state = SavedState {
+            id: SavedId::random().map_err(SaveError::Id)?,
+            machine: source.machine,
+            contents,
+        };
+        Ok(VmWithState {
+            vm,
+            stopped,
+            state,
+            corrected_inputs,
+        })
+    }
+}
+
+impl<'a> VmWithState<'a> {
+    /// Writes the state and then the RAM, and waits until both are on the disk (step 8 of S-L1).
+    ///
+    /// There is no limit for the time. While the RAM is written, canceling this has an effect
+    /// after 1 MiB, or as soon as the disk has answered.
+    pub fn write(self, files: &SaveFiles<'_>) -> Result<WrittenVm<'a>, SaveError> {
+        let Self {
+            vm,
+            stopped,
+            state,
+            corrected_inputs,
+        } = self;
+        let is_canceled = || vm.limit.is_canceled();
+        if is_canceled() {
+            return Err(SaveError::Canceled);
+        }
+        state.write_to(files.state).map_err(SaveError::State)?;
+        let begin = Instant::now();
+        let ram = write_ram(&vm.source.vm.ram(), state.id, files.ram, &is_canceled);
+        ram.map_err(|e| match e {
+            RamFileError::Canceled => SaveError::Canceled,
+            e => SaveError::Ram(e),
+        })?;
+        let Contents { vcpus, clocks, .. } = &state.contents;
+        let ids = |discarded: fn(&crate::vcpu_state::VcpuState) -> bool| {
+            let vcpus = vcpus.iter().filter(|vcpu| discarded(vcpu));
+            vcpus.map(|vcpu| vcpu.id).collect()
+        };
+        let saved = Saved {
+            id: state.id,
+            discarded_smis: ids(|vcpu| vcpu.discarded_smi),
+            discarded_shadows: ids(|vcpu| vcpu.discarded_shadow),
+            corrected_inputs,
+            had_common_clock: clocks.was_common,
+            clock_error: Duration::from_nanos(clocks.error),
+            times: SaveTimes {
+                pause: Duration::ZERO,
+                state: begin.duration_since(vm.since),
+                ram: begin.elapsed(),
+            },
+        };
+        Ok(WrittenVm {
+            source: vm.source,
+            stopped,
+            saved,
+        })
+    }
+}

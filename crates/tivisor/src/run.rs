@@ -637,6 +637,9 @@ fn report_events(messages: Output) -> impl FnMut(Event) + Send {
                                          the TSC?"
                     .into()
             }
+            Event::SaveNotFinished => "warning: the reset waits, because a canceled save has not \
+                                       finished writing its files"
+                .into(),
             Event::SleepIgnored { sleep_type } => {
                 format!("warning: ignored a request of the guest for sleep type {sleep_type}")
             }
