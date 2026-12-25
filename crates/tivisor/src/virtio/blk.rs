@@ -905,7 +905,7 @@ impl DiskIo {
     /// position on the disk and how much to do at most, and returns how much it did.
     ///
     /// The first [`MAX_STEP`] bytes never wait, so that requests up to this length end however
-    /// often the device stops.
+    /// often the device stops, except that one that needs a flush can go back before the flush.
     fn transfer(
         &self,
         operation: Operation,

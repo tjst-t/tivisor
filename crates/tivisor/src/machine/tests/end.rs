@@ -142,7 +142,10 @@ fn the_wait_for_an_old_vm_can_have_no_limit() {
         looks += 1;
         looks == 3
     };
-    assert_eq!(shared.wait_until_gone(is_gone, Duration::MAX), Wait::Gone);
+    assert_eq!(
+        shared.wait_until_gone(is_gone, Duration::MAX, true),
+        Wait::Gone
+    );
 }
 
 /// Reading the first port blocks a vCPU, and the second one does what the test says.

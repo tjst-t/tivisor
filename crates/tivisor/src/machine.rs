@@ -548,8 +548,13 @@ impl Shared {
 
     /// Waits until `is_gone` returns true. Nothing tells when a reference is dropped, so
     /// this looks from time to time. It does so without the lock, because dropping the last
-    /// reference can take long.
-    fn wait_until_gone(&self, mut is_gone: impl FnMut() -> bool, timeout: Duration) -> Wait {
+    /// reference can take long. If `can_be_ended`, a request of the operator to end stops this.
+    fn wait_until_gone(
+        &self,
+        mut is_gone: impl FnMut() -> bool,
+        timeout: Duration,
+        can_be_ended: bool,
+    ) -> Wait {
         const LONGEST: Duration = Duration::from_millis(20);
         // Without one if it is too far in the future.
         let deadline = Instant::now().checked_add(timeout);
@@ -563,7 +568,7 @@ impl Shared {
                 return Wait::Gone;
             }
             let state = self.lock();
-            if state.end {
+            if can_be_ended && state.end {
                 return Wait::Ended;
             }
             if left.is_zero() {
@@ -1435,7 +1440,7 @@ impl Machine {
     /// After [`Self::run`] has returned, waits until nothing of the VM is left: no I/O is in
     /// flight, and nobody uses its RAM or its disks. If that takes longer than `timeout`,
     /// this fails like [`Self::run`], but without an event, and can be called again.
-    /// [`Duration::MAX`] stands for no limit.
+    /// [`Duration::MAX`] stands for no limit. [`MachineHandle::end`] does not shorten this.
     ///
     /// A VM that was built already, but has not run, is freed first. [`Self::run`] can still be
     /// called afterwards and builds another one.
@@ -1444,11 +1449,15 @@ impl Machine {
         match &mut self.stage {
             Stage::Empty(_) => Ok(()),
             Stage::Built(_) | Stage::InUse => Err(MachineError::StillInUse),
-            Stage::Leaving(last) => match self.shared.wait_until_gone(|| last.is_gone(), timeout) {
-                Wait::Gone => Ok(()),
-                // The operator cannot end a machine that does not run.
-                Wait::Ended | Wait::TimedOut => Err(last.error()),
-            },
+            Stage::Leaving(last) => {
+                let wait = self
+                    .shared
+                    .wait_until_gone(|| last.is_gone(), timeout, false);
+                match wait {
+                    Wait::Gone => Ok(()),
+                    Wait::Ended | Wait::TimedOut => Err(last.error()),
+                }
+            }
         }
     }
 
@@ -1461,7 +1470,7 @@ impl Machine {
         };
         let wait = self
             .shared
-            .wait_until_gone(|| last.is_gone(), self.leave_timeout);
+            .wait_until_gone(|| last.is_gone(), self.leave_timeout, true);
         match wait {
             Wait::Gone => {}
             Wait::Ended => return Ok(false),

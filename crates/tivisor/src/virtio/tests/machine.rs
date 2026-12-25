@@ -219,6 +219,23 @@ fn a_vm_that_has_not_run_can_be_in_use_too() {
     }
 }
 
+/// The request to end is for `run`, which has not been called yet.
+#[test]
+fn the_wait_for_a_vm_that_has_not_run_lasts_although_the_end_was_requested() {
+    let (guest, mut machine) = Guest::create();
+    let first = guest.disks.try_recv().unwrap();
+    guest.end();
+    let start = Instant::now();
+    let error = machine.wait_until_unused(WATCH).unwrap_err();
+    assert!(matches!(error, MachineError::StillInUse), "{error}");
+    assert!(start.elapsed() >= WATCH, "{:?}", start.elapsed());
+    first.finish_one();
+    machine.wait_until_unused(TIMEOUT).unwrap();
+    // It is not forgotten.
+    assert_eq!(machine.run().unwrap(), End::Requested);
+    assert!(guest.disks.try_recv().is_err(), "there is a second VM");
+}
+
 #[test]
 fn a_machine_can_run_after_its_first_vm_was_freed() {
     let (guest, mut machine) = Guest::create();
