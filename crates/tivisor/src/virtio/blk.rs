@@ -381,6 +381,12 @@ impl Disk {
         self.device().io.upgrade().is_some_and(|io| io.retry())
     }
 
+    /// Tells whether anybody still has the file.
+    #[cfg(test)]
+    pub(super) fn file_for_test(&self) -> Weak<OwnedFd> {
+        Arc::downgrade(&self.0.file)
+    }
+
     /// Why a flush has failed. From then on, the disk does not promise the guest any more that
     /// something is durable. `None` if all flushes were successful.
     pub fn flush_error(&self) -> Option<&str> {
@@ -544,8 +550,19 @@ enum Success {
     Done(u64),
     /// Only after a flush.
     NeedsFlush,
-    /// It was made durable without a flush.
-    Durable,
+}
+
+impl Success {
+    /// With `durable`, the guest will never ask for a flush, so the change needs one at once.
+    /// All changes share the flushes. The host reports a lost write only once, so if it made
+    /// each write durable alone, one write could get the error of another one (S-J3).
+    fn of_change(durable: bool) -> Self {
+        if durable {
+            Self::NeedsFlush
+        } else {
+            Self::Done(0)
+        }
+    }
 }
 
 const INVALID: Problem = Problem::Refused(Status::IoError);
@@ -647,7 +664,6 @@ impl DiskIo {
         let (status, done) = match self.process(request, task) {
             Ok(Success::Done(done)) => (Status::Ok, done),
             Ok(Success::NeedsFlush) => return End::NeedsFlush,
-            Ok(Success::Durable) => return End::Durable,
             Err(Problem::Interrupted) => return End::PutBack,
             Err(Problem::Refused(status)) => (status, 0),
             Err(Problem::NotDurable) => {
@@ -701,12 +717,10 @@ impl DiskIo {
                 self.check_durable(task.durable)?;
                 let durable = task.durable;
                 self.write(request, extent, task)?;
-                Ok(if durable {
-                    Success::Durable
-                } else {
-                    Success::Done(0)
-                })
+                Ok(Success::of_change(durable))
             }
+            // Nothing was written, and an error could only be about somebody else.
+            kind::FLUSH if options.read_only => Ok(Success::Done(0)),
             kind::FLUSH => Ok(Success::NeedsFlush),
             kind::GET_ID => {
                 let mut id = [0; ID_LEN];
@@ -717,10 +731,13 @@ impl DiskIo {
             }
             kind::DISCARD if options.discard || options.read_only => {
                 self.check_writable()?;
-                for (i, (extent, _)) in self.ranges(request, MAX_DISCARD_RANGES, 0)?.enumerate() {
-                    if i != 0 && task.tracker.wants_end() {
+                let mut done = 0;
+                for (extent, _) in self.ranges(request, MAX_DISCARD_RANGES, 0)? {
+                    // As in `transfer`.
+                    if done >= MAX_STEP && task.tracker.wants_end() {
                         return Err(Problem::Interrupted);
                     }
+                    done += extent.len;
                     let storage = &*self.disk.0.storage;
                     let result = storage.discard(task.file, extent.position, extent.len);
                     if !result.map_err(|e| Operation::Discard.failed(e))? {
@@ -736,15 +753,15 @@ impl DiskIo {
                 for (extent, unmap) in ranges {
                     self.zero(extent, unmap && options.discard, &mut task)?;
                 }
-                // There is no other way to make only this change durable.
-                Ok(if task.durable {
-                    Success::NeedsFlush
-                } else {
-                    Success::Done(0)
-                })
+                Ok(Success::of_change(task.durable))
             }
             _ => Err(UNSUPPORTED),
         }
+    }
+
+    /// Whether a flush has failed.
+    fn has_lost_data(&self) -> bool {
+        self.disk.flush_error().is_some()
     }
 
     /// Nothing that has to be durable at once begins after a failed flush.
@@ -839,12 +856,7 @@ impl DiskIo {
 
     fn write(&self, request: &Request, extent: Extent, task: Task<'_>) -> Result<(), Problem> {
         let storage = &*self.disk.0.storage;
-        let Task {
-            file,
-            durable,
-            buffer,
-            ..
-        } = task;
+        let Task { file, buffer, .. } = task;
         self.transfer(
             Operation::Write,
             extent,
@@ -855,13 +867,13 @@ impl DiskIo {
                 let ranges = ranges.expect("the length was checked");
                 if self.is_aligned(ranges.ranges()) {
                     // SAFETY: the ranges are RAM of the request, which exists until this returns.
-                    return unsafe { storage.write(file, ranges.ranges(), position, durable) };
+                    return unsafe { storage.write(file, ranges.ranges(), position) };
                 }
                 let buffer = buffer.get()?;
                 let data = &mut buffer[..left.min(Buffer::LEN as u64) as usize];
                 request.read(at, data).expect("the length was checked");
                 // SAFETY: the range belongs to `buffer`.
-                unsafe { storage.write(file, &[range(data)], position, durable) }
+                unsafe { storage.write(file, &[range(data)], position) }
             },
         )
     }
@@ -884,7 +896,7 @@ impl DiskIo {
             |_, position, left| {
                 let zeros = &mut buffer[..left.min(Buffer::LEN as u64) as usize];
                 // SAFETY: the range belongs to `buffer`.
-                unsafe { storage.write(file, &[range(zeros)], position, false) }
+                unsafe { storage.write(file, &[range(zeros)], position) }
             },
         )
     }
@@ -892,8 +904,8 @@ impl DiskIo {
     /// Calls `step` until everything is done. It gets the number of bytes that are done, the
     /// position on the disk and how much to do at most, and returns how much it did.
     ///
-    /// The first step always happens, so that small requests end however often the device
-    /// stops.
+    /// The first [`MAX_STEP`] bytes never wait, so that requests up to this length end however
+    /// often the device stops.
     fn transfer(
         &self,
         operation: Operation,
@@ -904,7 +916,7 @@ impl DiskIo {
         let unit = u64::from(self.disk.0.alignment.offset);
         let mut done = 0;
         while done < extent.len {
-            if done != 0 && tracker.wants_end() {
+            if done >= MAX_STEP && tracker.wants_end() {
                 return Err(Problem::Interrupted);
             }
             let failed = |error| Problem::Host {
@@ -958,10 +970,6 @@ impl Work for DiskIo {
             let _ = disk.flush_error.set(error.to_string());
         }
         result.is_ok()
-    }
-
-    fn has_lost_data(&self) -> bool {
-        self.disk.flush_error().is_some()
     }
 
     fn reply(&self, io: &IoInFlight, is_durable: bool) -> u32 {

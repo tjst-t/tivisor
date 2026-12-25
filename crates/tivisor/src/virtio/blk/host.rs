@@ -114,10 +114,8 @@ impl Storage for HostFile {
         file: BorrowedFd<'_>,
         ranges: &[libc::iovec],
         position: u64,
-        durable: bool,
     ) -> io::Result<usize> {
         let position = offset(position)?;
-        let flags = if durable { libc::RWF_DSYNC } else { 0 };
         repeat(|| {
             // SAFETY: the caller guarantees that the ranges are valid for reads.
             let count = unsafe {
@@ -126,7 +124,7 @@ impl Storage for HostFile {
                     ranges.as_ptr(),
                     ranges.len() as libc::c_int,
                     position,
-                    flags,
+                    0,
                 )
             };
             usize::try_from(count).map_err(|_| io::Error::last_os_error())

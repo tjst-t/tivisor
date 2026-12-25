@@ -20,6 +20,10 @@ impl Endless {
     fn calls(&self) -> usize {
         self.calls.lock().unwrap().len()
     }
+
+    fn sum(&self) -> u64 {
+        self.calls.lock().unwrap().iter().sum()
+    }
 }
 
 impl Storage for Endless {
@@ -33,7 +37,6 @@ impl Storage for Endless {
         file: BorrowedFd,
         ranges: &[libc::iovec],
         position: u64,
-        _: bool,
     ) -> io::Result<usize> {
         // SAFETY: nothing uses the ranges.
         unsafe { self.read(file, ranges, position) }
@@ -86,11 +89,17 @@ fn offer(driver: &mut Driver, kind: u32, aligned: bool) -> u32 {
         driver.send(0, kind, 0, &ranges(&vec![(0, 64 << 11, 0); count]));
         return 0;
     }
+    offer_parts(driver, kind, aligned, &[PART; PARTS as usize])
+}
+
+/// Offers a request with parts of these lengths, which all begin at the same address.
+fn offer_parts(driver: &mut Driver, kind: u32, aligned: bool, lens: &[u64]) -> u32 {
     let is_read = kind == READ;
     let mut parts = vec![(Driver::header(0), 16, false)];
-    parts.extend((0..PARTS).map(|_| (START, PART, is_read)));
+    parts.extend(lens.iter().map(|&len| (START, len, is_read)));
     if !aligned {
-        parts[1] = (START + 1, PART - 1, is_read);
+        // The first sector is in two parts.
+        parts[1] = (START + 1, 511, is_read);
         parts[2] = (START, 1, is_read);
     }
     parts.push((Driver::status_at(0), 1, true));
@@ -106,7 +115,7 @@ fn tracker(machine: &Machine) -> IoTracker {
     machine.functions[0].io_for_test().clone()
 }
 
-/// Each time, only the call ends that the host works on.
+/// Each time, the device does not much more than what it needs for small requests.
 #[test]
 fn a_stop_and_a_reset_do_not_wait_for_long_requests() {
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,6 +137,8 @@ fn a_stop_and_a_reset_do_not_wait_for_long_requests() {
             let len = offer(&mut driver, kind, aligned);
             wait_until("the first call", || host.calls() == 1);
             assert!(!tracker.wants_end());
+            // The host needs no RAM for a DISCARD, so one call can be longer.
+            let limit = if kind == DISCARD { 64 << 20 } else { 8 << 20 };
             let open = || {
                 wait_until("the wait", || tracker.wants_end());
                 host.open.store(true, Ordering::SeqCst);
@@ -137,7 +148,7 @@ fn a_stop_and_a_reset_do_not_wait_for_long_requests() {
                 let (_, memory) = machine.end();
                 open();
                 wait_until("the RAM", || Arc::strong_count(&memory) == 1);
-                assert_eq!(host.calls(), 1);
+                assert!(host.sum() <= limit);
                 continue;
             }
             let stopped = std::thread::scope(|scope| {
@@ -155,21 +166,23 @@ fn a_stop_and_a_reset_do_not_wait_for_long_requests() {
                 open();
                 thread.join().unwrap()
             });
-            assert_eq!((host.calls(), driver.queue.used_index()), (1, 0));
+            let sum = host.sum();
+            assert!(sum <= limit, "{sum}");
+            assert_eq!(driver.queue.used_index(), 0);
             assert!(!tracker.wants_end() || stopped.is_some());
             if act == Act::Reset {
                 // The request is gone.
                 driver = Driver::new(machine.first(), FLUSH_FEATURE);
                 driver.send(0, FLUSH, 0, &[]);
                 assert_eq!(driver.result(), (OK, 1));
-                assert_eq!(host.calls(), 1);
+                assert_eq!(host.sum(), sum);
                 continue;
             }
             // All of it is done again.
             drop(stopped);
             machine.first().config_write(COMMAND, MEMORY | BUS_MASTER);
             assert_eq!(driver.result(), (OK, len + 1));
-            assert!(host.calls() > 10);
+            assert!(host.sum() > sum + (64 << 20) - (8 << 20));
         }
     }
 }
@@ -188,11 +201,79 @@ fn one_call_transfers_a_limited_length() {
             DISCARD => 16 * (64 << 20),
             WRITE_ZEROES => 64 << 20,
             _ if aligned => PARTS * PART,
-            _ => (PARTS - 1) * PART,
+            _ => (PARTS - 2) * PART + 512,
         };
         assert_eq!(calls.iter().sum::<u64>(), expected);
         // The host needs no RAM for a DISCARD.
         let limit = if kind == DISCARD { 64 << 20 } else { 4 << 20 };
         assert!(calls.iter().all(|&len| len <= limit));
     }
+}
+
+/// Otherwise the guest could wait forever, because each stop makes the request begin again.
+#[test]
+fn a_request_up_to_4_mib_ends_in_every_stop() {
+    const LEN: u64 = 4 << 20;
+    for (kind, aligned) in LONG {
+        println!("{kind} {aligned}");
+        let (host, disk) = endless();
+        let for_guard = Arc::clone(&host);
+        let _open = OnDrop(move || for_guard.open.store(true, Ordering::SeqCst));
+        let (machine, mut devices) = machine(&[&disk]);
+        let tracker = tracker(&machine);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        let len = match kind {
+            DISCARD => {
+                driver.send(0, kind, 0, &ranges(&[(0, 512, 0); 16]));
+                0
+            }
+            WRITE_ZEROES => {
+                driver.send(0, kind, 0, &ranges(&[(0, 8192, 0)]));
+                0
+            }
+            _ if aligned => offer_parts(&mut driver, kind, true, &[PART, PART, LEN - 2 * PART]),
+            _ => offer_parts(
+                &mut driver,
+                kind,
+                false,
+                &[0, 0, PART, PART, LEN - 2 * PART - 512],
+            ),
+        };
+        wait_until("the first call", || host.calls() == 1);
+        std::thread::scope(|scope| {
+            let devices = &mut devices;
+            let thread = scope.spawn(move || drop(devices.stop(TIMEOUT).unwrap()));
+            wait_until("the wait", || tracker.wants_end());
+            host.open.store(true, Ordering::SeqCst);
+            thread.join().unwrap();
+        });
+        assert_eq!(driver.result(), (OK, len + 1));
+        // Nothing was done twice.
+        assert_eq!(host.sum(), LEN);
+    }
+}
+
+/// Its queues are gone, but the stop still waits for its I/O.
+#[test]
+fn a_stop_does_not_wait_for_long_requests_of_a_failed_device() {
+    let (host, disk) = endless();
+    let for_guard = Arc::clone(&host);
+    let _open = OnDrop(move || for_guard.open.store(true, Ordering::SeqCst));
+    let (machine, mut devices) = machine(&[&disk]);
+    let tracker = tracker(&machine);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    offer(&mut driver, READ, true);
+    wait_until("the first call", || host.calls() == 1);
+    // A descriptor that the queue does not have.
+    driver.queue.offer(256);
+    driver.device.notify(0);
+    wait_until("the failure", || driver.device.status() & NEEDS_RESET != 0);
+    std::thread::scope(|scope| {
+        let devices = &mut devices;
+        let thread = scope.spawn(move || drop(devices.stop(TIMEOUT).unwrap()));
+        wait_until("the wait", || tracker.wants_end());
+        host.open.store(true, Ordering::SeqCst);
+        thread.join().unwrap();
+    });
+    assert!(host.sum() <= 8 << 20);
 }

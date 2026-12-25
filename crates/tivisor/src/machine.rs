@@ -305,6 +305,26 @@ impl Stage {
         }
     }
 
+    /// Frees a VM that has not run. This can take long.
+    fn drop_built(&mut self) {
+        match std::mem::replace(self, Self::InUse) {
+            Self::Built(built) => {
+                let Built { vm, parts, kept } = *built;
+                // Threads of the devices can end later.
+                *self = Self::Leaving(Box::new(Leaving {
+                    kept,
+                    clock: None,
+                    vm: vm.watch(),
+                    remains: None,
+                    vcpus: None,
+                    io: Vec::new(),
+                }));
+                drop((parts, vm));
+            }
+            other => *self = other,
+        }
+    }
+
     /// Frees the last VM. This can take long.
     fn drop_remains(&mut self) {
         if let Self::Leaving(last) = self {
@@ -1299,11 +1319,13 @@ impl Machine {
     /// this fails like [`Self::run`], but without an event, and can be called again.
     /// [`Duration::MAX`] stands for no limit.
     ///
-    /// If the machine has not run yet, there is nothing to wait for.
+    /// A VM that was built already, but has not run, is freed first. [`Self::run`] can still be
+    /// called afterwards and builds another one.
     pub fn wait_until_unused(&mut self, timeout: Duration) -> Result<(), MachineError> {
+        self.stage.drop_built();
         match &mut self.stage {
-            Stage::Empty(_) | Stage::Built(_) => Ok(()),
-            Stage::InUse => Err(MachineError::StillInUse),
+            Stage::Empty(_) => Ok(()),
+            Stage::Built(_) | Stage::InUse => Err(MachineError::StillInUse),
             Stage::Leaving(last) => match self.shared.wait_until_gone(|| last.is_gone(), timeout) {
                 Wait::Gone => Ok(()),
                 // The operator cannot end a machine that does not run.

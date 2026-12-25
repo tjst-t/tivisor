@@ -4,8 +4,10 @@ mod flushes;
 mod long;
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::os::fd::{AsRawFd, BorrowedFd};
-use std::sync::{Condvar, OnceLock};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::sync::{Condvar, OnceLock, PoisonError};
 
 use super::super::blk::{Alignment, Disk, Storage, THREADS};
 use super::super::{DiskError, DiskOptions, WriteErrors};
@@ -31,12 +33,11 @@ const UNSUPPORTED: u8 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::virtio) enum Call {
     Read(u64, u64),
-    Write(u64, u64, Durable),
+    Write(u64, u64),
     Flush,
     Zero(u64, u64, Unmap),
     Discard(u64, u64),
 }
-pub(in crate::virtio) type Durable = bool;
 pub(in crate::virtio) type Unmap = bool;
 
 pub(in crate::virtio) struct Medium {
@@ -59,6 +60,12 @@ pub(in crate::virtio) struct Medium {
     pub(in crate::virtio) full: bool,
     /// Most bytes for one call.
     longest: usize,
+    writes: usize,
+    /// The number of the write that never reaches the disk. The next flush that ends gets the
+    /// error, and nobody else.
+    loses: Option<usize>,
+    has_news: bool,
+    lost: Vec<Range<usize>>,
     can_zero: bool,
 }
 
@@ -86,6 +93,10 @@ impl FakeHost {
                 flush_errors: VecDeque::new(),
                 full: false,
                 longest: usize::MAX,
+                writes: 0,
+                loses: None,
+                has_news: false,
+                lost: Vec::new(),
                 can_zero: true,
             }),
             changed: Condvar::new(),
@@ -95,7 +106,17 @@ impl FakeHost {
     }
 
     pub(in crate::virtio) fn lock(&self) -> std::sync::MutexGuard<'_, Medium> {
-        self.medium.lock().unwrap()
+        // A test that fails with this lock must not cause more failures in the other threads.
+        self.medium.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A copy, so that a comparison that fails does not hold the lock.
+    fn content(&self) -> Vec<u8> {
+        self.lock().content.clone()
+    }
+
+    fn durable(&self) -> Vec<u8> {
+        self.lock().durable.clone()
     }
 
     pub(in crate::virtio) fn disk(self: &Arc<Self>, options: DiskOptions) -> Disk {
@@ -135,7 +156,8 @@ impl FakeHost {
         let mut medium = self.lock();
         medium.blocked += 1;
         while (medium.waits)(call) {
-            medium = self.changed.wait(medium).unwrap();
+            let result = self.changed.wait(medium);
+            medium = result.unwrap_or_else(PoisonError::into_inner);
         }
         medium.blocked -= 1;
         // SAFETY: the call has no memory operand.
@@ -193,10 +215,9 @@ impl Storage for FakeHost {
         _: BorrowedFd<'_>,
         ranges: &[libc::iovec],
         position: u64,
-        durable: bool,
     ) -> io::Result<usize> {
         let len = self.check_ranges(ranges, position);
-        let mut medium = self.enter(Call::Write(position, len, durable))?;
+        let mut medium = self.enter(Call::Write(position, len))?;
         let mut data = Vec::new();
         for range in ranges {
             let start = data.len();
@@ -213,16 +234,25 @@ impl Storage for FakeHost {
         data.truncate(medium.longest);
         let place = position as usize..position as usize + data.len();
         medium.content[place.clone()].copy_from_slice(&data);
-        if durable {
-            medium.durable[place].copy_from_slice(&data);
+        medium.writes += 1;
+        if medium.loses == Some(medium.writes) {
+            medium.lost.push(place);
+            medium.has_news = true;
         }
         Ok(data.len())
     }
 
     fn flush(&self, _: BorrowedFd<'_>) -> io::Result<()> {
         // Not what is written while this waits.
-        let content = self.lock().content.clone();
-        self.enter(Call::Flush)?.durable = content;
+        let mut content = self.lock().content.clone();
+        let mut medium = self.enter(Call::Flush)?;
+        for place in medium.lost.clone() {
+            content[place.clone()].copy_from_slice(&medium.durable[place]);
+        }
+        medium.durable = content;
+        if std::mem::take(&mut medium.has_news) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         Ok(())
     }
 
@@ -481,21 +511,21 @@ fn valid_requests_reach_the_host() {
 
     driver.send(0, WRITE, 4, &[7; 1024]);
     assert_eq!(driver.result(), (OK, 1));
-    assert_eq!(host.lock().content[2048..3072], [7; 1024]);
-    assert_eq!(host.lock().content[3072..], original[3072..]);
+    assert_eq!(host.content()[2048..3072], [7; 1024]);
+    assert_eq!(host.content()[3072..], original[3072..]);
     driver.send(0, FLUSH, 0, &[]);
     assert_eq!(driver.result(), (OK, 1));
     driver.send(0, WRITE_ZEROES, 0, &ranges(&[(4, 1, 0)]));
     assert_eq!(driver.result(), (OK, 1));
     driver.send(0, WRITE_ZEROES, 0, &ranges(&[(5, 1, 1)]));
     assert_eq!(driver.result(), (OK, 1));
-    assert_eq!(host.lock().content[2048..3072], [0; 1024]);
+    assert_eq!(host.content()[2048..3072], [0; 1024]);
     driver.send(0, DISCARD, 0, &ranges(&[(8, 8, 0), (0, 0, 0), (32, 1, 0)]));
     assert_eq!(driver.result(), (OK, 1));
     assert_eq!(
         host.calls(),
         [
-            Call::Write(2048, 1024, false),
+            Call::Write(2048, 1024),
             Call::Flush,
             Call::Zero(2048, 512, false),
             Call::Zero(2560, 512, true),
@@ -663,7 +693,7 @@ fn any_layout_of_a_request_works() {
             );
             driver.device.notify(0);
             assert_eq!(driver.result(), (OK, 1));
-            assert_eq!(host.lock().content[4096..5120], new);
+            assert_eq!(host.content()[4096..5120], new);
         }
     }
 }
@@ -708,7 +738,7 @@ fn long_requests_are_complete() {
             assert_eq!(driver.result(), (OK, LEN as u32 + 1));
             let mut read = vec![0; LEN as usize];
             driver.queue.memory.read(start, &mut read).unwrap();
-            assert!(read == host.lock().content[..LEN as usize]);
+            assert!(read == host.content()[..LEN as usize]);
             driver.write_header(0, WRITE, 2048);
             driver.offer(
                 0,
@@ -720,7 +750,7 @@ fn long_requests_are_complete() {
             );
             driver.device.notify(0);
             assert_eq!(driver.result(), (OK, 1));
-            assert!(read == host.lock().content[1 << 20..][..LEN as usize]);
+            assert!(read == host.content()[1 << 20..][..LEN as usize]);
             host.lock().content[1 << 20..].fill(0);
         }
     }
@@ -736,12 +766,12 @@ fn short_transfers_continue_until_there_is_no_progress() {
     host.lock().longest = 1000;
     driver.receive(0, READ, 0, 2048);
     assert_eq!(driver.result(), (OK, 2049));
-    assert_eq!(driver.content(0, 2048), host.lock().content[..2048]);
+    assert_eq!(driver.content(0, 2048), host.content()[..2048]);
     let calls = (0..4).map(|i| Call::Read(i * 512, 2048 - i * 512));
     assert_eq!(host.calls(), calls.collect::<Vec<_>>());
     driver.send(0, WRITE, 0, &[9; 2048]);
     assert_eq!(driver.result(), (OK, 1));
-    assert_eq!(host.lock().content[..2048], [9; 2048]);
+    assert_eq!(host.content()[..2048], [9; 2048]);
     host.lock().longest = 511;
     driver.receive(0, READ, 0, 512);
     assert_eq!(driver.result(), (IO_ERROR, 0));
@@ -834,14 +864,15 @@ fn changes_are_durable_at_once_without_flushes() {
         assert_eq!(medium.content[512..][..201 * 512], [0; 201 * 512]);
         assert_eq!(medium.durable == medium.content, durable);
         let mut expected = vec![
-            Call::Write(0, 512, durable),
+            Call::Write(0, 512),
             Call::Zero(512, 512, false),
             // The space must stay allocated, although the guest allows to free it.
             Call::Zero(1024, 200 * 512, false),
-            Call::Write(1024, 200 * 512, false),
+            Call::Write(1024, 200 * 512),
         ];
         if durable {
-            expected.insert(2, Call::Flush);
+            expected.insert(1, Call::Flush);
+            expected.insert(3, Call::Flush);
             expected.push(Call::Flush);
         }
         assert_eq!(std::mem::take(&mut medium.calls), expected);
@@ -867,7 +898,7 @@ fn unsupported_operations_are_no_success() {
     assert_eq!(driver.result(), (UNSUPPORTED, 1));
     driver.send(0, WRITE_ZEROES, 0, &ranges(&[(0, 8, 0)]));
     assert_eq!(driver.result(), (OK, 1));
-    assert_eq!(host.lock().content[..4096], [0; 4096]);
+    assert_eq!(host.content()[..4096], [0; 4096]);
 }
 
 impl Machine {
@@ -935,11 +966,7 @@ fn failed_writes_wait_for_the_operator() {
         host.lock().full = true;
         assert!(disk.retry());
         wait_until("the second failure", || {
-            disk.is_waiting()
-                && host
-                    .lock()
-                    .calls
-                    .contains(&Call::Write(0, 1024, features == 0))
+            disk.is_waiting() && host.lock().calls.contains(&Call::Write(0, 1024))
         });
         // The others may have ended.
         assert_eq!(driver.status(0), 0xaa);
@@ -949,8 +976,8 @@ fn failed_writes_wait_for_the_operator() {
         let mut ends: Vec<_> = (0..3).map(|_| driver.wait()).collect();
         ends.sort_unstable();
         assert_eq!(ends, [(0, OK, 1), (1, OK, 1), (2, OK, 513)]);
-        assert_eq!(host.lock().content[..1024], [3; 1024]);
-        let write = Call::Write(0, 1024, features == 0);
+        assert_eq!(host.content()[..1024], [3; 1024]);
+        let write = Call::Write(0, 1024);
         assert_eq!(host.calls().iter().filter(|&&c| c == write).count(), 2);
         assert!(!disk.is_waiting());
 
@@ -961,7 +988,7 @@ fn failed_writes_wait_for_the_operator() {
         assert_eq!(driver.queue.used_index(), 3);
         assert!(disk.retry());
         assert_eq!(driver.result(), (OK, 1));
-        assert_eq!(host.lock().content[..1024], [0; 1024]);
+        assert_eq!(host.content()[..1024], [0; 1024]);
         driver.device.reset();
     }
     let Event::DiskWaits {
@@ -1004,6 +1031,32 @@ fn the_cause_of_a_wait_is_reported() {
             assert_eq!(driver.result(), (OK, 1));
         }
     }
+}
+
+/// The limit for events delays the second one, and then there is nothing to do any more.
+#[test]
+fn a_wait_that_is_over_is_not_reported_late() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions::default());
+    let (machine, _) = machine(&[&disk]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    for turn in 0..2 {
+        host.lock().errors.push_back(Some(libc::ENOSPC));
+        driver.send(0, WRITE, 0, &[1; 512]);
+        wait_until("the failure", || disk.is_waiting());
+        if turn == 0 {
+            let event = machine.next_event();
+            assert!(matches!(event, Event::DiskWaits { .. }), "{event:?}");
+        }
+        assert!(disk.retry());
+        assert_eq!(driver.result(), (OK, 1));
+    }
+    drop(driver);
+    let no_events = mpsc::channel().1;
+    let events = std::mem::replace(&mut *machine.events.lock().unwrap(), no_events);
+    // This reports what the limit has delayed.
+    machine.end();
+    assert_eq!(events.try_recv().ok(), None);
 }
 
 /// Everything else is an error for the guest.
@@ -1073,7 +1126,7 @@ fn a_reset_waits_for_all_threads() {
     assert_eq!(driver.result(), (OK, 1));
     device.reset();
     let medium = host.lock();
-    assert_eq!(medium.calls, [Call::Write(0, 512, false)]);
+    assert_eq!(medium.calls, [Call::Write(0, 512)]);
     let begun = 512..THREADS * 512;
     assert_eq!(medium.content[begun.clone()], vec![1; begun.len()]);
     let later = &medium.content[begun.end..];
@@ -1170,7 +1223,9 @@ fn the_file_stays_locked_until_the_io_ends() {
     host.unblock();
     wait_until("the end of the I/O", || try_lock(&other));
     wait_until("the RAM", || Arc::strong_count(&memory) == 1);
-    assert_eq!(host.calls().len(), THREADS);
+    let calls = host.calls();
+    let writes = calls.iter().filter(|call| **call != Call::Flush);
+    assert_eq!(writes.count(), THREADS);
 }
 
 #[test]
@@ -1308,4 +1363,53 @@ fn the_threads_are_restricted() {
     driver.send(0, FLUSH, 0, &[]);
     assert_eq!(driver.result(), (OK, 1));
     assert_eq!(filters(host.lock().thread), own + 1);
+}
+
+/// How fast a guest writes 4 KiB each to a real file, which is next to the test program. For
+/// D-36.
+#[test]
+#[ignore = "only measures"]
+fn speed_of_writes() {
+    const SIZE: u64 = 64 << 20;
+    const TIME: Duration = Duration::from_secs(5);
+    let program = std::env::current_exe().unwrap();
+    let mut open = File::options();
+    open.read(true).write(true);
+    open.custom_flags(libc::O_TMPFILE);
+    let file = open.open(program.parent().unwrap()).unwrap();
+    // Later writes do not have to allocate anything.
+    file.write_all_at(&vec![1; SIZE as usize], 0).unwrap();
+    file.sync_all().unwrap();
+    open.custom_flags(libc::O_DIRECT);
+    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    for features in [0, FLUSH_FEATURE] {
+        for depth in [1, 8, 32] {
+            let file = open.open(&path).unwrap().into();
+            let disk = Disk::new(file, options()).unwrap();
+            let (machine, _) = machine(&[&disk]);
+            let mut driver = Driver::new(machine.first(), features);
+            let mut random = Random(1);
+            let mut sector = || random.within(0..SIZE / 4096) * 8;
+            for n in 0..depth {
+                driver.send(n, WRITE, sector(), &[7; 4096]);
+            }
+            let start = Instant::now();
+            let mut count = 0;
+            while start.elapsed() < TIME {
+                // `wait` sleeps between its looks.
+                while driver.queue.used_index() == driver.queue.next_used {
+                    std::hint::spin_loop();
+                }
+                let (n, status, _) = driver.wait();
+                assert_eq!(status, OK);
+                count += 1;
+                driver.send(n, WRITE, sector(), &[7; 4096]);
+            }
+            let speed = f64::from(count) / start.elapsed().as_secs_f64();
+            println!("features {features:#x}, depth {depth}: {speed:.0} writes per second");
+            for _ in 0..depth {
+                driver.wait();
+            }
+        }
+    }
 }

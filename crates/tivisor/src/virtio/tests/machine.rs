@@ -2,17 +2,45 @@
 
 use std::sync::mpsc::Receiver;
 
+use super::disk::{DIRECT, FakeHost, options};
 use super::requests::LoneDisk;
 use super::*;
 use crate::control::ResetReason;
 use crate::linux;
-use crate::machine::{Config, End, Machine, MachineError, MachineHandle};
+use crate::machine::{AddDevices, Config, End, Machine, MachineError, MachineHandle};
 use crate::topology::Topology;
 use crate::vm::RamAllocation;
 
 /// The machine waits this long for I/O, so everything that does not wait for it must be
 /// much faster.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A machine whose guest does nothing, and its events.
+fn machine(add_devices: AddDevices) -> (Receiver<Event>, Machine) {
+    // The entry point is in the kernel, after the setup sectors.
+    const SETUP: usize = 3 * 512;
+    const JUMP_TO_ITSELF: [u8; 2] = [0xeb, 0xfe];
+    let mut kernel = linux::tests::image();
+    kernel[SETUP..].as_chunks_mut().0.fill(JUMP_TO_ITSELF);
+    let (sender, events) = mpsc::channel();
+    let config = Config {
+        topology: Topology::one_package(1),
+        ram: 64 << 20,
+        ram_allocation: RamAllocation::OnDemand,
+        kernel,
+        initramfs: Vec::new(),
+        command_line: Vec::new(),
+        serial: Box::new(io::sink()),
+        clock_offset: 0,
+        failure_timeout: Duration::ZERO,
+        add_devices,
+        on_event: Box::new(move |event| {
+            let _ = sender.send(event);
+        }),
+    };
+    let host = crate::host::Host::open().unwrap();
+    (events, Machine::new(host, config).unwrap())
+}
 
 /// A machine whose guest does nothing. Each VM has a disk with one request in flight, whose
 /// bus master bit stays on.
@@ -25,40 +53,18 @@ struct Guest {
 
 impl Guest {
     fn create() -> (Self, Machine) {
-        // The entry point is in the kernel, after the setup sectors.
-        const SETUP: usize = 3 * 512;
-        const JUMP_TO_ITSELF: [u8; 2] = [0xeb, 0xfe];
-        let mut kernel = linux::tests::image();
-        kernel[SETUP..].as_chunks_mut().0.fill(JUMP_TO_ITSELF);
         let (sender, disks) = mpsc::channel();
-        let (for_events, events) = mpsc::channel();
-        let config = Config {
-            topology: Topology::one_package(1),
-            ram: 64 << 20,
-            ram_allocation: RamAllocation::OnDemand,
-            kernel,
-            initramfs: Vec::new(),
-            command_line: Vec::new(),
-            serial: Box::new(io::sink()),
-            clock_offset: 0,
-            failure_timeout: Duration::ZERO,
-            add_devices: Box::new(move |vm, root, _| {
-                let ((description, create), state) = Disk::device();
-                let thread = DeviceThread::new()?;
-                let device = VirtioPci::new(pci::Host::of(vm), &thread, &description, create)?;
-                // The test does what the driver would do.
-                let disk = LoneDisk::from((device, state));
-                disk.begin_request();
-                root.add(SLOT, disk.device)?;
-                sender.send(disk.state)?;
-                Ok(())
-            }),
-            on_event: Box::new(move |event| {
-                let _ = for_events.send(event);
-            }),
-        };
-        let host = crate::host::Host::open().unwrap();
-        let machine = Machine::new(host, config).unwrap();
+        let (events, machine) = machine(Box::new(move |vm, root, _| {
+            let ((description, create), state) = Disk::device();
+            let thread = DeviceThread::new()?;
+            let device = VirtioPci::new(pci::Host::of(vm), &thread, &description, create)?;
+            // The test does what the driver would do.
+            let disk = LoneDisk::from((device, state));
+            disk.begin_request();
+            root.add(SLOT, disk.device)?;
+            sender.send(disk.state)?;
+            Ok(())
+        }));
         let handle = machine.handle();
         let guest = Self {
             disks,
@@ -115,7 +121,6 @@ fn assert_no_wait(start: Instant) {
 #[test]
 fn a_vm_can_be_ended_while_io_is_in_flight() {
     let (guest, mut machine) = Guest::create();
-    machine.wait_until_unused(Duration::ZERO).unwrap();
     let mut first = None;
     let mut ended = None;
     let result = guest.run(&mut machine, || {
@@ -190,6 +195,51 @@ fn a_reset_can_be_tried_again_after_late_io() {
     );
     let first = first.unwrap();
     first.finish_one();
+    let result = guest.run(&mut machine, || {
+        guest.wait_for_start();
+        guest.end();
+    });
+    assert_eq!(result.unwrap(), End::Requested);
+}
+
+/// Another process or VM may get the disk as soon as nobody waits any more.
+#[test]
+fn a_vm_that_has_not_run_can_be_in_use_too() {
+    // The threads of the disk need a moment to end, so one attempt would not show much.
+    for round in 0..60 {
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(options());
+        let file = disk.file_for_test();
+        let (_events, mut machine) = machine(Box::new(move |vm, root, _| {
+            let thread = DeviceThread::new()?;
+            let host = pci::Host::of(vm);
+            let device = disk.connect(|description, create| {
+                VirtioPci::new(host, &thread, description, create)
+            })?;
+            root.add(SLOT, device)?;
+            Ok(())
+        }));
+        if round % 2 == 0 {
+            machine.handle().end();
+            assert_eq!(machine.run().unwrap(), End::Requested);
+        }
+        machine.wait_until_unused(TIMEOUT).unwrap();
+        // This has the last reference that is not one of a VM.
+        drop(machine);
+        assert!(file.upgrade().is_none(), "the file is still in use");
+    }
+}
+
+#[test]
+fn a_machine_can_run_after_its_first_vm_was_freed() {
+    let (guest, mut machine) = Guest::create();
+    let first = guest.disks.try_recv().unwrap();
+    // The device has begun a request, which no real one does before the guest runs.
+    let error = machine.wait_until_unused(WATCH).unwrap_err();
+    assert!(matches!(error, MachineError::StillInUse), "{error}");
+    first.finish_one();
+    machine.wait_until_unused(TIMEOUT).unwrap();
+    assert!(guest.disks.try_recv().is_err(), "there is a second VM");
     let result = guest.run(&mut machine, || {
         guest.wait_for_start();
         guest.end();

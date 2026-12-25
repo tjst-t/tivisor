@@ -122,7 +122,7 @@ fn a_flush_covers_all_writes_before_it() {
         driver.send(2, FLUSH, 0, &[]);
         host.unblock();
         let mut ends = [driver.wait(), driver.wait()];
-        assert_eq!(host.lock().durable[..512], [turn; 512]);
+        assert_eq!(host.durable()[..512], [turn; 512]);
         ends.sort_unstable();
         assert_eq!(ends, [(0, OK, 1), (2, OK, 1)]);
     }
@@ -147,7 +147,7 @@ fn a_failed_flush_for_zeros_is_a_failed_flush() {
     assert_eq!(host.calls(), []);
 }
 
-/// The host can tell the flush that a durable write is lost, and the write nothing.
+/// The flush that runs already can get the error for a write that ends now.
 #[test]
 fn a_durable_write_shares_the_failure_of_a_flush() {
     for (error, status) in [(None, OK), (Some(libc::EIO), IO_ERROR)] {
@@ -162,7 +162,7 @@ fn a_durable_write_shares_the_failure_of_a_flush() {
         wait_until("the flush", || host.lock().blocked == 1);
         host.lock().flush_errors.extend(error);
         driver.send(1, WRITE, 0, &[1; 512]);
-        let write = Call::Write(0, 512, true);
+        let write = Call::Write(0, 512);
         wait_until("the write", || host.lock().calls.contains(&write));
         std::thread::sleep(WATCH);
         assert_eq!(driver.queue.used_index(), 0);
@@ -217,5 +217,77 @@ fn threads_that_do_not_wait_for_a_flush_take_other_requests() {
     host.unblock();
     for _ in 0..count {
         assert_eq!(driver.wait().1, OK);
+    }
+}
+
+/// The error of a lost write can reach any flush, but only one. Then the guest must not hear of
+/// a success for a write that is lost, whichever request got the error.
+#[test]
+fn no_lost_write_is_a_success_without_flushes() {
+    const WRITES: usize = 24;
+    for write_errors in [WriteErrors::Report, WriteErrors::Wait] {
+        let mut failures = 0;
+        for round in 0..60 {
+            let host = FakeHost::new(DIRECT);
+            let disk = host.disk(DiskOptions {
+                write_errors,
+                ..DiskOptions::default()
+            });
+            let (machine, _) = machine(&[&disk]);
+            let mut driver = Driver::new(machine.first(), 0);
+            host.lock().loses = Some(round % WRITES + 1);
+            for n in 0..WRITES as u16 {
+                driver.send(n, WRITE, n.into(), &[0xc5; 512]);
+            }
+            for _ in 0..WRITES {
+                let (n, status, _) = driver.wait();
+                let is_durable = host.durable()[usize::from(n) * 512..][..512] == [0xc5; 512];
+                assert!(status == IO_ERROR || is_durable, "request {n} is lost");
+                failures += usize::from(status == IO_ERROR);
+            }
+            assert!(disk.flush_error().is_some());
+            assert!(!disk.is_waiting());
+        }
+        assert!(failures >= 60);
+    }
+}
+
+/// A flush has nothing to do, and an error would be about the writes of somebody else.
+#[test]
+fn a_disk_that_is_read_only_needs_no_flush() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions {
+        read_only: true,
+        ..DiskOptions::default()
+    });
+    let (machine, _) = machine(&[&disk]);
+    host.lock().flush_errors.push_back(libc::EIO);
+    for features in [0, FLUSH_FEATURE] {
+        let mut driver = Driver::new(machine.first(), features);
+        driver.send(0, FLUSH, 0, &[]);
+        assert_eq!(driver.result(), (OK, 1));
+        driver.device.reset();
+    }
+    assert_eq!(host.calls(), []);
+    assert_eq!(disk.flush_error(), None);
+}
+
+/// Such a guest never asks for a flush, so nothing else would tell the operator again.
+#[test]
+fn a_write_that_cannot_be_durable_is_reported() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions::default());
+    host.lock().flush_errors.push_back(libc::EIO);
+    for text in ["cannot flush the disk: ", LOST] {
+        // Another VM, so the limit for events starts again.
+        let (machine, _) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), 0);
+        driver.send(0, WRITE, 0, &[1; 512]);
+        assert_eq!(driver.result(), (IO_ERROR, 1));
+        let event = machine.next_event();
+        assert!(
+            matches!(&event, Event::DiskError { slot: SLOT, error } if error.starts_with(text)),
+            "{event:?}"
+        );
     }
 }

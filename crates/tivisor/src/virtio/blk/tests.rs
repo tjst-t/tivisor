@@ -9,7 +9,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 use super::host::{HostFile, allowed, check_alignment, examine, find_alignment};
 use super::*;
-use crate::seccomp::{self, Allowed, Argument};
+use crate::seccomp;
 
 const SIZE: u64 = 1 << 20;
 
@@ -155,13 +155,7 @@ impl Storage for Strict {
         }
         Ok(len)
     }
-    unsafe fn write(
-        &self,
-        _: BorrowedFd<'_>,
-        _: &[libc::iovec],
-        _: u64,
-        _: bool,
-    ) -> io::Result<usize> {
+    unsafe fn write(&self, _: BorrowedFd<'_>, _: &[libc::iovec], _: u64) -> io::Result<usize> {
         panic!()
     }
     fn flush(&self, _: BorrowedFd<'_>) -> io::Result<()> {
@@ -227,13 +221,13 @@ fn change_a_file(file: &File) {
     bytes.fill(0xab);
     let mut expected = bytes.to_vec();
     let fd = file.as_fd();
-    for durable in [false, true] {
+    for _ in 0..2 {
         let ranges = {
             let (first, second) = bytes.split_at_mut(4096);
             [range(first), range(second)]
         };
         // SAFETY: the ranges belong to `buffer`.
-        let count = unsafe { storage.write(fd, &ranges, 4096, durable) }.unwrap();
+        let count = unsafe { storage.write(fd, &ranges, 4096) }.unwrap();
         assert_eq!(count, 16384);
         storage.flush(fd).unwrap();
     }
@@ -274,24 +268,6 @@ fn data_is_made_durable() {
     let (pipe, _writer) = std::io::pipe().unwrap();
     let error = storage.flush(pipe.as_fd()).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
-
-    // Writes fail without the flag.
-    let mut allowed = Allowed::common();
-    let durable = Argument::Is(5, libc::RWF_DSYNC as u32);
-    allowed.add(libc::SYS_pwritev2, [durable]);
-    allowed.refuse(libc::SYS_pwritev2);
-    let file = open(READ_WRITE, SIZE);
-    let write = move || {
-        for (durable, expected) in [(true, Ok(4096)), (false, Err(Some(libc::EACCES)))] {
-            let mut buffer = Buffer::new();
-            let data = &mut buffer.get().unwrap()[..4096];
-            // SAFETY: the range belongs to `buffer`.
-            let result = unsafe { storage.write(file.as_fd(), &[range(data)], 0, durable) };
-            assert_eq!(result.map_err(|e| e.raw_os_error()), expected);
-        }
-    };
-    let thread = seccomp::spawn("disk", allowed, write).unwrap();
-    thread.join().unwrap();
 }
 
 /// A thread of a disk cannot use the other files of the process.

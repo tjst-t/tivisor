@@ -249,7 +249,7 @@ fn a_request_that_is_too_long_is_an_error() {
     assert_eq!([0, 1].map(|n| device.status(n)), [IO_ERROR, OK]);
     // The first one ended at once.
     assert_eq!(device.memory.guest_load_u16(Direct::USED + 2), 1);
-    assert_eq!(host.calls(), [Call::Write(0, 512, false)]);
+    assert_eq!(host.calls(), [Call::Write(0, 512)]);
 }
 
 /// The failure can come while the device takes requests.

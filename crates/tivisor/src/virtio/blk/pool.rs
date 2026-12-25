@@ -32,10 +32,6 @@ pub(super) enum End {
     PutBack,
     /// A success, if a flush succeeds that begins after this.
     NeedsFlush,
-    /// A success, and what was written is on the disk. But if a flush runs at this moment, its
-    /// error can be about this request too, because the host reports each lost write only once.
-    /// Then the next flush decides.
-    Durable,
 }
 
 /// What the threads do for a disk.
@@ -47,9 +43,6 @@ pub(super) trait Work: Send + Sync {
     /// Flushes for a request, or does nothing after a failure. Returns whether everything that
     /// was written before is durable. Never runs twice at the same time.
     fn flush(&self, io: &mut IoInFlight) -> bool;
-
-    /// Whether a flush has failed.
-    fn has_lost_data(&self) -> bool;
 
     /// Writes what the guest gets for a request that depends on a flush. Returns the length.
     fn reply(&self, io: &IoInFlight, is_durable: bool) -> u32;
@@ -112,16 +105,8 @@ impl Shared {
                     io.put_back(Written::Unknown);
                 }
                 End::NeedsFlush => {
-                    if let Some(io) = self.leave_to_flush(io, work, true) {
+                    if let Some(io) = self.leave_to_flush(io, work) {
                         self.flush(io, work);
-                    }
-                }
-                End::Durable => {
-                    if let Some(io) = self.leave_to_flush(io, work, false) {
-                        // Every flush that ran during the write has ended.
-                        let used_len = work.reply(&io, !work.has_lost_data());
-                        self.release();
-                        io.finish(Written::Unknown, used_len);
                     }
                 }
             }
@@ -134,12 +119,12 @@ impl Shared {
         self.busy.fetch_sub(1, Ordering::Release);
     }
 
-    /// If another thread flushes, leaves the request to it. Otherwise returns it, and with
-    /// `begin` this thread has to flush.
-    fn leave_to_flush(&self, io: IoInFlight, work: &dyn Work, begin: bool) -> Option<IoInFlight> {
+    /// If another thread flushes, leaves the request to it. Otherwise returns it, and this
+    /// thread has to flush.
+    fn leave_to_flush(&self, io: IoInFlight, work: &dyn Work) -> Option<IoInFlight> {
         let mut state = self.lock();
         if !state.flushing {
-            state.flushing = begin;
+            state.flushing = true;
             return Some(io);
         }
         state.need_flush.push(io);
@@ -349,8 +334,7 @@ pub(in super::super) trait Storage: Send + Sync {
         position: u64,
     ) -> io::Result<usize>;
 
-    /// Writes the ranges. With `durable`, what was written survives a power failure of the
-    /// host. Returns the number of bytes, which can be smaller.
+    /// Writes the ranges. Returns the number of bytes, which can be smaller.
     ///
     /// # Safety
     ///
@@ -360,7 +344,6 @@ pub(in super::super) trait Storage: Send + Sync {
         file: BorrowedFd<'_>,
         ranges: &[libc::iovec],
         position: u64,
-        durable: bool,
     ) -> io::Result<usize>;
 
     /// Makes everything survive a power failure that was written before.
