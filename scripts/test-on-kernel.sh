@@ -1,0 +1,367 @@
+#!/bin/sh
+# Runs the tests in a VM with another version of Linux, so TiVisor uses the KVM of that version.
+#
+#   scripts/test-on-kernel.sh 6.12                    what `cargo test` runs, without doc tests
+#   scripts/test-on-kernel.sh 6.18 interrupts clock   long tests, named as for long-tests.sh
+#
+# The host needs nested virtualization, scripts/fetch-test-kernel.sh, QEMU, busybox-static,
+# curl, dpkg-deb, xz, modinfo, mke2fs, and memory for the VM. Nothing on the host is changed,
+# and the VM has no network. The KVM of the host is still below that of the VM, so the results
+# are not those of a real host with that version, and time limits can fail more often.
+#
+# The exit code is 0 only if every test of the plan has reported its end and none failed. The
+# logs stay in .tmp/kernel-tests/. Settings in the environment:
+#   QEMU             the program, by default qemu-system-x86_64
+#   TEST_CPUS        CPUs of the VM, by default 32
+#   TEST_MEMORY_GIB  memory of the VM, by default 32
+#   TEST_LIMIT       seconds for each file of tests, by default 3600
+#   TEST_NAME        run only the test with this full name
+#   TIVISOR_MEASURE  also run the long tests that only measure, see tests/common/measure.rs
+set -eu
+
+fail() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+# Official packages. The checksums belong to packages whose signed lists were verified. Debian
+# keeps old packages, Alpine does not: if that one has gone, choose a newer one here.
+debian=https://snapshot.debian.org/archive
+case ${1-} in
+6.12) # built in December 2026
+    release=6.12.122+deb13-amd64
+    package=linux-image-${release}_6.12.122-1_amd64.deb
+    url=$debian/debian-security/20261216T150903Z/pool/updates/main/l/linux-signed-amd64
+    checksum=0a8bcdd2e6177a15a3226a1e0e51b9b2d1d7b8f7a4c803fbcf934534f94350f1
+    ;;
+6.18) # built in December 2026
+    release=6.18.71-0-lts
+    package=linux-lts-6.18.71-r0.apk
+    url=https://dl-cdn.alpinelinux.org/alpine/v3.24/main/x86_64
+    checksum=15f51f510da4f57268cdbe761470ec461530ce1cd8ee21fd77049bc1b1f9de06
+    ;;
+6.18.15) # built in February 2026
+    release=6.18.15+deb14-amd64
+    package=linux-image-${release}_6.18.15-1_amd64.deb
+    url=$debian/debian/20260228T145310Z/pool/main/l/linux-signed-amd64
+    checksum=4814933c4fa301195c755ab5a365fc30e352472fdd5ffb664aad223ffc1c14fe
+    ;;
+*)
+    echo "usage: $0 6.12|6.18|6.18.15 [long test...]" >&2
+    exit 2
+    ;;
+esac
+version=$1
+shift
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+export CARGO_TARGET_DIR="$root/target"
+qemu=${QEMU:-qemu-system-x86_64}
+limit=${TEST_LIMIT:-3600}
+PATH=$PATH:/usr/sbin:/sbin
+for tool in "$qemu" busybox curl dpkg-deb xz modinfo mke2fs setpriv; do
+    command -v "$tool" >/dev/null || fail "there is no $tool"
+done
+[ -f .tmp/test-kernel/vmlinuz ] || fail "run scripts/fetch-test-kernel.sh first"
+
+logs=$root/.tmp/kernel-tests/$version-$(date +%Y%m%d-%H%M%S)-$$
+mkdir -p "$logs"
+work=$(mktemp -d "$root/.tmp/test-on-kernel.XXXXXX")
+vm=
+clean() {
+    [ -z "$vm" ] || kill "$vm" 2>/dev/null || true
+    rm -rf "$work"
+}
+trap clean EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The kernel. The package is only unpacked, none of its scripts run.
+store=$root/.tmp/host-kernels
+mkdir -p "$store" "$work/package"
+matches() {
+    echo "$checksum  $1" | sha256sum --check --status 2>/dev/null
+}
+if ! matches "$store/$package"; then
+    url=$url/$(echo "$package" | sed 's/+/%2B/g')
+    curl --fail --silent --show-error --location --output "$work/package.deb" "$url"
+    matches "$work/package.deb" || fail "wrong checksum of $url"
+    mv "$work/package.deb" "$store/$package"
+fi
+case $package in
+*.deb)
+    dpkg-deb --extract "$store/$package" "$work/package"
+    modules=$work/package/usr/lib/modules/$release
+    kernel=$work/package/boot/vmlinuz-$release
+    ;;
+*.apk)
+    tar --warning=no-unknown-keyword -xzf "$store/$package" -C "$work/package"
+    modules=$work/package/lib/modules/$release
+    kernel=$work/package/boot/vmlinuz-lts
+    ;;
+esac
+
+# The programs of the tests, and how many tests each of them has.
+if [ $# -eq 0 ]; then
+    profile=debug
+    test_arguments=--show-output
+    list_arguments=
+    cargo test --no-run -p tivisor 2>"$logs/build.log" || {
+        cat "$logs/build.log" >&2
+        fail "the build failed"
+    }
+else
+    # The same as in long-tests.sh.
+    profile=release
+    test_arguments="--ignored --nocapture --test-threads=1"
+    list_arguments=--ignored
+    targets=
+    for step in "$@"; do
+        case $step in
+        lib) targets="$targets --lib --bins" ;;
+        *) targets="$targets --test $step" ;;
+        esac
+    done
+    # shellcheck disable=SC2086 # several arguments
+    cargo test --release --config profile.release.debug-assertions=true \
+        --config profile.release.overflow-checks=true -p tivisor --no-run $targets \
+        2>"$logs/build.log" || {
+        cat "$logs/build.log" >&2
+        fail "the build failed"
+    }
+fi
+if [ -n "${TEST_NAME-}" ]; then
+    test_arguments="$test_arguments --exact $TEST_NAME"
+    list_arguments="$list_arguments --exact $TEST_NAME"
+fi
+
+image=$work/root
+mkdir -p "$image"/bin "$image"/sbin "$image"/usr/bin "$image"/dev "$image"/proc "$image"/sys \
+    "$image"/etc "$image"/tmp "$image"/tests "$image$root/crates/tivisor" \
+    "$image$root/target/tmp" "$image$root/.tmp"
+chmod 1777 "$image/tmp"
+
+# Copies a program or library to the same path in the image, with the libraries it needs.
+add() {
+    mkdir -p "$image$(dirname "$1")"
+    cp -L "$1" "$image$1"
+    # A program without libraries makes ldd fail.
+    { ldd "$1" 2>/dev/null || true; } | grep -o '/[^ ]*' | while read -r library; do
+        [ -e "$image$library" ] || {
+            mkdir -p "$image$(dirname "$library")"
+            cp -L "$library" "$image$library"
+        }
+    done
+}
+
+sed -n 's/^ *Executable \(unittests \)\{0,1\}\([^ ]*\) (\(.*\))$/\2 \3/p' "$logs/build.log" \
+    >"$work/programs"
+: >"$logs/plan"
+planned=0
+while read -r source program; do
+    case $program in
+    /*) ;;
+    *) program=$root/$program ;;
+    esac
+    name=$(basename "$source" .rs)
+    # shellcheck disable=SC2086 # several arguments
+    (cd crates/tivisor && "$program" --list $list_arguments) >"$work/list" ||
+        fail "cannot list the tests of $source"
+    sed -n 's/: test$//p' "$work/list" >"$logs/$name.list"
+    count=$(wc -l <"$logs/$name.list")
+    planned=$((planned + count))
+    [ "$count" -gt 0 ] || continue
+    add "$program"
+    echo "$name $count $program $test_arguments" >>"$logs/plan"
+done <"$work/programs"
+[ "$planned" -gt 0 ] || fail "there are no tests to run"
+
+add "$root/target/$profile/tivisor"
+cp -r .tmp/test-kernel "$image$root/.tmp/"
+for program in sh cp sleep true timeout mke2fs setpriv; do
+    # Not `command -v`, because some of them are also part of the shell.
+    path=$(busybox which "$program") || fail "there is no $program"
+    add "$path"
+    # Tests use these in /bin.
+    [ -e "$image/bin/$program" ] || cp "$image$path" "$image/bin/$program"
+done
+cp "$(command -v busybox)" "$image/bin/busybox"
+[ ! -f /etc/mke2fs.conf ] || cp /etc/mke2fs.conf "$image/etc/"
+cp "$logs/plan" "$image/tests/plan"
+
+# Lines with this word come from the script in the VM, not from a test.
+mark=@@$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+cat >"$image/tests/run" <<EOF
+mark=$mark
+limit=$limit
+user="$(id -u)"
+group="$(id -g)"
+directory="$root/crates/tivisor"
+${TIVISOR_MEASURE:+export TIVISOR_MEASURE=1}
+tivisor="$root/target/$profile/tivisor"
+EOF
+cat >>"$image/tests/run" <<'EOF'
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+b=/bin/busybox
+as_user() {
+    setpriv --reuid "$user" --regid "$group" --clear-groups "$@"
+}
+$b stty -F /dev/ttyS1 raw 115200
+{
+    echo "$mark kernel $($b uname -r)"
+    echo "$mark settings clocksource=$($b cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+    # With another setting, KVM may use different code than on a real host.
+    for name in enable_apicv ept enable_shadow_vmcs preemption_timer unrestricted_guest; do
+        echo "$mark settings kvm_intel.$name=$($b cat /sys/module/kvm_intel/parameters/$name)"
+    done
+    cd "$directory"
+    if as_user "$tivisor" check; then
+        while read -r name count program arguments; do
+            echo "$mark begin $name"
+            start=$($b date +%s)
+            code=0
+            as_user timeout --kill-after=10 "$limit" "$program" $arguments </dev/null || code=$?
+            echo
+            echo "$mark end $name $code $(($($b date +%s) - start))"
+        done </tests/plan
+        echo "$mark done"
+    fi
+} 2>&1 | $b cat >/dev/ttyS1
+$b sync
+$b poweroff -f
+EOF
+
+# What starts in the VM: it loads the drivers and changes to the image with the tests.
+initramfs=$work/initramfs
+mkdir -p "$initramfs/modules" "$initramfs/root" "$initramfs/proc" "$initramfs/sys" "$initramfs/dev"
+cp "$(command -v busybox)" "$initramfs/busybox"
+: >"$work/loaded"
+module_file() {
+    dashes=$(echo "$1" | tr _ -)
+    find "$modules/kernel" -name "$1.ko.*" -o -name "$dashes.ko.*" | head -n 1
+}
+# Unpacks a module after those that it needs, unless the kernel contains it.
+load() {
+    file=$(module_file "$1")
+    [ -n "$file" ] || {
+        grep -q "/\($1\|$(echo "$1" | tr _ -)\)\.ko\$" "$modules/modules.builtin" ||
+            fail "the package has no module $1"
+        return 0
+    }
+    ! grep -qx "$1" "$work/loaded" || return 0
+    case $file in
+    *.gz) gzip -dc "$file" ;;
+    *) xz -dc "$file" ;;
+    esac >"$initramfs/modules/$1.ko"
+    for needed in $(modinfo -F depends "$initramfs/modules/$1.ko" | tr , ' '); do
+        load "$needed"
+    done
+    echo "$1" >>"$work/loaded"
+}
+# ext4 asks for this one by its name, if the kernel does not contain it.
+[ -z "$(module_file crc32c_generic)" ] || load crc32c_generic
+for module in virtio_pci virtio_blk ext4 kvm-intel; do
+    load "$module"
+done
+cp "$work/loaded" "$initramfs/modules/order"
+cat >"$initramfs/init" <<'EOF'
+#!/busybox sh
+b=/busybox
+stop() {
+    $b echo "the VM of the tests cannot start: $*"
+    $b poweroff -f
+}
+$b mount -t proc proc /proc
+$b mount -t sysfs sys /sys
+$b mount -t devtmpfs dev /dev
+while read -r module; do
+    $b insmod "/modules/$module.ko" || stop "module $module"
+done </modules/order
+# The usual settings of Ubuntu, where the tests run otherwise.
+$b echo madvise >/sys/kernel/mm/transparent_hugepage/enabled
+$b mount -t ext4 /dev/vda /root || stop "disk"
+$b mkdir -p /dev/pts
+$b mount -t devpts devpts /dev/pts
+[ -c /dev/kvm ] || stop "no /dev/kvm"
+$b chmod 666 /dev/kvm
+for directory in proc sys dev; do
+    $b mount -o move "/$directory" "/root/$directory"
+done
+# Not the shell of busybox, because that would use its own setpriv and timeout.
+exec $b switch_root /root /bin/sh /tests/run
+EOF
+chmod +x "$initramfs/init"
+(cd "$initramfs" && find . | busybox cpio -o -H newc 2>/dev/null) >"$work/initramfs.cpio"
+
+truncate -s 16G "$work/disk"
+mke2fs -q -F -t ext4 -E root_owner="$(id -u):$(id -g)" -d "$image" "$work/disk"
+rm -rf "$image"
+
+echo "=== $release, $planned tests, load average $(cut -d ' ' -f 1-3 /proc/loadavg)"
+echo "logs: $logs"
+steps=$(wc -l <"$logs/plan")
+code=0
+timeout --kill-after=10 $((limit * steps + 300)) "$qemu" \
+    -nodefaults -no-user-config -display none -net none -no-reboot \
+    -machine q35,accel=kvm -cpu host,migratable=off \
+    -smp "${TEST_CPUS:-32}" -m "${TEST_MEMORY_GIB:-32}G" \
+    -kernel "$kernel" -initrd "$work/initramfs.cpio" \
+    -append "console=ttyS0 panic=-1" \
+    -drive "file=$work/disk,format=raw,if=none,id=disk,cache=unsafe" \
+    -device virtio-blk-pci,drive=disk \
+    -serial "file:$logs/console.log" -serial "file:$logs/tests.log" \
+    </dev/null 2>"$logs/qemu.log" &
+vm=$!
+wait "$vm" || code=$?
+vm=
+[ $code -eq 0 ] || echo "FAILED: QEMU ended with exit code $code (124: time limit), see qemu.log"
+
+# The results count only if the tests reported them, so nothing is assumed about an early end.
+failed=$code
+grep -aqx "$mark kernel $release" "$logs/tests.log" || {
+    echo "FAILED: the tests did not start with $release, see console.log"
+    failed=1
+}
+grep -aqx "$mark done" "$logs/tests.log" || {
+    echo "FAILED: the VM ended before all tests, see console.log"
+    failed=1
+}
+sed -n "s/^$mark settings //p" "$logs/tests.log" | paste -sd ' '
+while read -r name count _; do
+    sed -n "/^$mark begin $name\$/,/^$mark end $name /p" "$logs/tests.log" >"$logs/$name.log"
+    awk -v name="$name" -v count="$count" -v mark="$mark" '
+        # A test can print the output of other tests, so the last result is that of the file.
+        /^running [0-9]+ tests?$/ && !running { running = $2 }
+        /^test result: / { passed = $4; bad = $6; ignored = $8 }
+        $1 == mark && $2 == "end" { ended = 1; code = $4; seconds = $5 }
+        /NOT TESTED/ { untested++ }
+        /NOT MEASURED/ { unmeasured++ }
+        END {
+            unknown = count - passed - bad - ignored
+            good = ended && code == 0 && running == count && !unknown && !bad && passed + ignored
+            printf "%-6s %-16s %4d passed, %d failed, %d ignored, %d without a result", \
+                good ? "ok" : "FAILED", name, passed, bad, ignored, unknown
+            if (untested) printf ", %d say NOT TESTED", untested
+            if (unmeasured) printf ", %d only measure and did nothing", unmeasured
+            if (!ended) printf ", did not end"
+            else if (code == 124 || code == 137) printf ", time limit after %d s", seconds
+            else printf ", exit code %d, %d s", code, seconds
+            print ""
+            exit !good
+        }' "$logs/$name.log" || {
+        failed=1
+        # The names of the tests that failed, and of those that never reported a result.
+        sed -n '/^failures:$/,$p' "$logs/$name.log" >"$work/failures"
+        while read -r test; do
+            if grep -aqx "    $test" "$work/failures"; then
+                echo "         failed: $test"
+            elif ! grep -aq "^test $test \.\.\. \(ok\|ignored\)" "$logs/$name.log"; then
+                echo "         see $name.log: $test"
+            fi
+        done <"$logs/$name.list" | head -n 40
+    }
+done <"$logs/plan"
+warnings=$(grep -acE 'WARNING:|BUG:|Oops|Kernel panic|rcu.*stall|soft lockup' "$logs/console.log") || true
+echo "kernel messages about problems: $warnings (console.log)"
+[ "$failed" -eq 0 ] || exit 1
