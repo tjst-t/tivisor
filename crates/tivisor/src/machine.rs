@@ -1100,6 +1100,8 @@ impl Plan {
             kernel: &self.kernel,
             initramfs: &self.initramfs,
             command_line: &self.command_line,
+            // Nothing restores or copies a VM yet, so it would never change.
+            generation_id: None,
         }
     }
 

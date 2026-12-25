@@ -91,7 +91,7 @@ The guest only shows messages if the command line of the kernel contains `consol
 The tests need a host that passes `cargo run -- check`, and a Linux kernel from an official Ubuntu package:
 
 ```sh
-scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel and a driver in .tmp/
+scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel and two drivers in .tmp/
 cargo test
 ```
 

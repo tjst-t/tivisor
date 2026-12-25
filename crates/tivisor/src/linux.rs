@@ -11,6 +11,7 @@ use crate::address_map::{AddressMap, PAGE_SIZE, RegionKind};
 use crate::range_map::AddressRange;
 use crate::vcpu::Vcpu;
 use crate::vm::{Vm, VmError};
+use crate::vmgenid::{self, GenerationId};
 
 // Structures for the start, all below 640 KiB. The kernel copies what it needs early
 // and then uses this memory as ordinary RAM.
@@ -83,6 +84,9 @@ pub struct LinuxBoot<'a> {
     pub initramfs: &'a [u8],
     /// The command line, without a terminating zero.
     pub command_line: &'a [u8],
+    /// The VM Generation ID at the start (S-A7). Without it, the guest is not told where it
+    /// would be, and changing it later has no effect.
+    pub generation_id: Option<GenerationId>,
 }
 
 /// Why a kernel cannot be booted.
@@ -190,7 +194,11 @@ pub fn boot(vm: &Vm, vcpus: &mut [Vcpu], source: &LinuxBoot) -> Result<(), BootE
     vm.write_ram(COMMAND_LINE, source.command_line)?;
     vm.write_ram(COMMAND_LINE + source.command_line.len() as u64, &[0])?;
     let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
-    vm.write_ram(acpi::START, &acpi::tables(&apic_ids, vm.address_map()))?;
+    let tables = acpi::tables(&apic_ids, vm.address_map(), source.generation_id.is_some());
+    vm.write_ram(acpi::START, &tables)?;
+    if let Some(id) = source.generation_id {
+        vmgenid::set(vm, id)?;
+    }
     vm.write_ram(ZERO_PAGE, &plan.zero_page)?;
     vm.write_ram(GDT, GDT_ENTRIES.map(u64::to_le_bytes).as_flattened())?;
     vm.write_ram(PAGE_TABLES, &identity_page_tables())?;
@@ -542,6 +550,7 @@ pub(crate) mod tests {
             kernel,
             initramfs,
             command_line,
+            generation_id: None,
         };
         Plan::new(&AddressMap::direct_boot(ram, 46).unwrap(), &source)
     }

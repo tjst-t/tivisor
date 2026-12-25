@@ -17,6 +17,12 @@ pub fn virtio_rng_module() -> Vec<u8> {
     fetched("TIVISOR_TEST_VIRTIO_RNG", "virtio-rng.ko.zst")
 }
 
+/// The driver for the VM Generation ID, which is a module of that kernel.
+/// `TIVISOR_TEST_VMGENID` can name another one.
+pub fn generation_id_module() -> Vec<u8> {
+    fetched("TIVISOR_TEST_VMGENID", "vmgenid.ko.zst")
+}
+
 fn fetched(variable: &str, name: &str) -> Vec<u8> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/test-kernel");
     let path = std::env::var_os(variable).map_or(directory.join(name), PathBuf::from);

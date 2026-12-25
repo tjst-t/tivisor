@@ -64,3 +64,4 @@ pub mod virtio;
 )]
 mod virtqueue;
 pub mod vm;
+pub mod vmgenid;

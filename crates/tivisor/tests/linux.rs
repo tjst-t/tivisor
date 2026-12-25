@@ -22,6 +22,7 @@ use tivisor::topology::Topology;
 use tivisor::vcpu::Stop;
 use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::vm::{Vm, VmBuilder};
+use tivisor::vmgenid::{self, GenerationId};
 
 #[macro_use]
 mod common;
@@ -33,7 +34,7 @@ mod stuck;
 mod test_device;
 #[path = "common/wait.rs"]
 mod wait;
-use boot::{cpio, elf, has_no_problems, kernel, program_output};
+use boot::{cpio, cpio_files, elf, generation_id_module, has_no_problems, kernel, program_output};
 use test_device::{MsixSerial, TestDevice};
 
 const MIB: u64 = 1 << 20;
@@ -210,6 +211,68 @@ machine_code!(
     "15: .asciz \"/proc\"",
     "16: .asciz \"proc\"",
     "17: .asciz \"/proc/interrupts\"",
+);
+
+// Loads the driver for the VM Generation ID, and reports each press of the power button.
+machine_code!(
+    generation_init,
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 13f]",
+    "lea rsi, [rip + 12f]",
+    "mov rdx, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 15f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov edi, eax",
+    "mov eax, 313", // finit_module
+    "lea rsi, [rip + 16f]",
+    "mov edx, 4", // MODULE_INIT_COMPRESSED_FILE
+    "call 4f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 14f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov ebx, eax",
+    "sub rsp, 32",
+    "lea rsi, [rip + 5f]",
+    "mov edx, 16",
+    "call 2f",
+    "3: xor eax, eax", // read one event
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 24",
+    "call 4f",
+    "cmp dword ptr [rsp + 16], 0x740001", // EV_KEY, KEY_POWER
+    "jne 3b",
+    "cmp dword ptr [rsp + 20], 1", // pressed
+    "jne 3b",
+    "lea rsi, [rip + 6f]",
+    "mov edx, 18",
+    "call 2f",
+    "jmp 3b",
+    // Writes `edx` bytes at `rsi` to the console.
+    "2: mov eax, 1",
+    "mov edi, 1",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "mov eax, 60", // exit
+    "syscall",
+    "5: .ascii \"TiVisor: ready.\\n\"",
+    "6: .ascii \"TiVisor: pressed.\\n\"",
+    "12: .asciz \"/dev\"",
+    "13: .asciz \"devtmpfs\"",
+    "14: .asciz \"/dev/input/event0\"",
+    "15: .asciz \"/vmgenid.ko.zst\"",
+    "16: .asciz \"\"",
 );
 
 // Enables the device in slot 5, checks the ID in each BAR, and writes to offset 8 of it.
@@ -886,6 +949,7 @@ fn run(
         kernel: &kernel,
         initramfs,
         command_line: command_line.as_bytes(),
+        generation_id: Some(FIRST_ID),
     };
     let load = Instant::now();
     linux::boot(&vm, &mut vcpus, &source).unwrap();
@@ -1231,6 +1295,77 @@ fn power_button(vcpus: u32, command_line: &str) -> String {
     assert_eq!(rest, ["IO-APIC", "9-fasteoi", "acpi"]);
     assert!(text.contains("ACPI: PM: (supports S0 S5)"), "{text}");
     text
+}
+
+const FIRST_ID: GenerationId = GenerationId::from_bytes([1; 16]);
+
+/// The next step is only done when Linux has shown everything that the last ones cause, so the
+/// speed of the host does not matter.
+#[test]
+fn linux_notices_every_new_generation_id() {
+    /// Linux prints this when it has a new seed for its random numbers for this reason.
+    const RESEEDED: &str = "random: crng reseeded due to virtual machine fork";
+    const CHANGES: usize = 100;
+    const TOGETHER: usize = 20;
+
+    let module = generation_id_module();
+    let init = elf(generation_init());
+    let initramfs = cpio_files(&[("init", &init), ("vmgenid.ko.zst", &module)]);
+    let pci = Arc::new(PciAccess::default());
+    let machine = Machine { vcpus: 2, ..SMALL };
+    let (mut changes, mut presses) = (0, 0);
+    let mut id = FIRST_ID.to_bytes();
+    // The kernel prints its messages at any time, so they are counted in the whole output.
+    let mut seen = (0, 0);
+    let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |_, controls| {
+        // This can be more than `run` has passed, and it does not call this again for that.
+        controls.receive_output();
+        let all = String::from_utf8_lossy(&controls.text);
+        let count = |line: &str| all.matches(&format!("{line}\r\n")).count();
+        let program = program_output(&all);
+        seen = (count(RESEEDED), program.matches("pressed.\r\n").count());
+        let is_ready = program.contains("TiVisor: ready.\r\n");
+        if !is_ready || seen.0 < changes || seen.1 < presses {
+            return false;
+        }
+        assert_eq!(seen, (changes, presses), "{all}");
+        if changes == CHANGES + TOGETHER {
+            return true;
+        }
+        // Linux can still look at the value because of a notification without a change. With
+        // only one other byte, it cannot see a mixture of both values, which would count as
+        // another change.
+        id[changes % id.len()] += 1;
+        let new = GenerationId::from_bytes(id);
+        if changes < CHANGES {
+            if changes % 10 == 0 {
+                // Nothing of this is a change. If Linux reacted, the count would be too high
+                // in one of the next steps.
+                vmgenid::notify(&controls.power);
+                controls.threads.pause(TIMEOUT).unwrap();
+                controls.threads.resume(TIMEOUT).unwrap();
+            }
+            vmgenid::change(&controls.vm, &controls.power, new).unwrap();
+        } else {
+            // Both have happened before the guest can see one of them.
+            controls.threads.pause(TIMEOUT).unwrap();
+            if changes % 2 == 0 {
+                controls.power.press_power_button();
+            }
+            vmgenid::change(&controls.vm, &controls.power, new).unwrap();
+            if changes % 2 == 1 {
+                controls.power.press_power_button();
+            }
+            controls.threads.resume(TIMEOUT).unwrap();
+            presses += 1;
+        }
+        changes += 1;
+        false
+    });
+    assert_eq!(end, ControlEnd::Unused, "{text}");
+    assert_eq!(seen, (CHANGES + TOGETHER, TOGETHER), "{text}");
+    assert_eq!(text.matches(RESEEDED).count(), CHANGES + TOGETHER);
+    has_no_problems(&text);
 }
 
 #[test]
@@ -1742,6 +1877,7 @@ fn kernel_starts_in_the_documented_state() {
         kernel: &kernel_with(report_state()),
         initramfs: b"initramfs",
         command_line: b"some options",
+        generation_id: Some(FIRST_ID),
     };
     linux::boot(&vm, &mut vcpus, &source).unwrap();
     // The control thread does not run, so the request of `EndBus` ends the guest.
@@ -1770,6 +1906,8 @@ fn kernel_starts_in_the_documented_state() {
     assert_eq!(pointer(0x21c), 9);
     assert_eq!(&read(&vm, pointer(0x228)), b"some options\0");
     assert_eq!(&read(&vm, pointer(0x070)), b"RSD PTR ");
+    // Linux only sees whether this changes, so this is the test for the first value.
+    assert_eq!(read(&vm, 0xd_f010), FIRST_ID.to_bytes());
 }
 
 fn read<const N: usize>(vm: &Vm, address: u64) -> [u8; N] {
@@ -1885,6 +2023,7 @@ fn random_configuration_accesses_do_not_stop_the_vm() {
             kernel: &kernel_with(random_accesses()),
             initramfs: &[],
             command_line: b"",
+            generation_id: None,
         };
         linux::boot(&vm, &mut vcpus, &source).unwrap();
         let (bus, mut editor) = DeviceBus::new(map.clone());
@@ -1985,6 +2124,7 @@ fn execute(script: impl Fn(u64) -> Vec<Do>, check: impl FnOnce(&Vm) + Send + 'st
             kernel: &kernel_with(run_script()),
             initramfs: &[],
             command_line: b"",
+            generation_id: None,
         };
         linux::boot(&vm, &mut vcpus, &source).unwrap();
 

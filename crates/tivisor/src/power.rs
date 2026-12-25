@@ -2,7 +2,7 @@
 //!
 //! The register layout comes from the ACPI specification, chapter 4.8.3. The machine is
 //! always in ACPI mode, so there is no SMI command port and SCI_EN always reads as 1.
-//! There are no general-purpose events.
+//! The register block for general-purpose events comes from chapter 4.8.4.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,6 +20,10 @@ pub(crate) const PM1_CONTROL: u16 = PM1_EVENT + PM1_EVENT_LEN as u16;
 pub(crate) const PM1_CONTROL_LEN: u8 = 2;
 /// Port of the timer. Firmware does not look for it elsewhere (S-F2).
 pub(crate) const PM_TIMER: u16 = 0x608;
+/// Ports of the status register for general-purpose events and, after it, the enable
+/// register. Firmware expects no other registers here.
+pub(crate) const EVENT_BLOCK: u16 = 0x620;
+pub(crate) const EVENT_BLOCK_LEN: u8 = 4;
 /// Command port of the keyboard controller. There is none, but its command to reset the
 /// machine works (S-F2).
 const KEYBOARD_COMMAND: u16 = 0x64;
@@ -50,8 +54,45 @@ const CONTROL_STORED: u16 = BUS_MASTER_RELOAD | SLEEP_TYPE;
 /// Always reads as 0.
 const SLEEP_ENABLE: u16 = 1 << 13;
 
-/// The state of the PM1 registers, for saving and restoring a VM. The timer belongs to the
+/// A reason to tell the guest something through the ACPI tables. The value is the number of
+/// the event, which guests see: it is the bit in the registers and in the name of the AML
+/// method. S-A2 has the list of all numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum GeneralEvent {
+    /// The VM Generation ID has changed.
+    GenerationId = 0,
+}
+
+impl GeneralEvent {
+    const fn bit(self) -> u16 {
+        1 << self as u8
+    }
+}
+
+/// The bits of all events that exist. The guest cannot enable others.
+const GENERAL_EVENTS: u16 = GeneralEvent::GenerationId.bit();
+
+/// The state of the power management, for saving and restoring a VM. The timer belongs to the
 /// clocks of the VM ([`Vm::clocks`](crate::vm::Vm::clocks)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PowerState {
+    /// The PM1 registers.
+    pub pm1: Pm1State,
+    /// The registers for general-purpose events.
+    pub general: GeneralEventState,
+}
+
+/// The registers for general-purpose events.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GeneralEventState {
+    /// The events that have happened.
+    pub status: u16,
+    /// The events that cause an interrupt.
+    pub enable: u16,
+}
+
+/// The state of the PM1 registers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pm1State {
     /// The events that have happened.
@@ -117,23 +158,17 @@ impl Registers {
     }
 
     fn read(&self, offset: usize, data: &mut [u8]) {
-        let bytes = bytes([self.status, self.enable, self.control | SCI_ENABLE]);
-        for (to, from) in data.iter_mut().zip(bytes.iter().skip(offset)) {
-            *to = *from;
-        }
+        let control = self.control | SCI_ENABLE;
+        read_words(&[self.status, self.enable, control], offset, data);
     }
 
     fn write(&mut self, offset: usize, data: &[u8]) -> Option<Request> {
         // Bytes that are not written keep their value. For the status, where writing 1
         // clears a bit, that is 0.
-        let mut bytes = bytes([0, self.enable, self.control]);
-        for (to, from) in bytes.iter_mut().skip(offset).zip(data) {
-            *to = *from;
-        }
-        let word = |i: usize| u16::from_le_bytes([bytes[i], bytes[i + 1]]);
-        let control = word(4);
-        self.status &= !word(0);
-        self.enable = word(2) & EVENTS;
+        let words = [0, self.enable, self.control];
+        let [cleared, enable, control] = write_words(words, offset, data);
+        self.status &= !cleared;
+        self.enable = enable & EVENTS;
         self.control = control & CONTROL_STORED;
         // No other bit matters, not even SCI_EN, which firmware can write as 0.
         let sleep_type = ((control & SLEEP_TYPE) >> SLEEP_TYPE_SHIFT) as u8;
@@ -148,16 +183,69 @@ impl Registers {
     }
 }
 
-fn bytes(words: [u16; 3]) -> [u8; LEN] {
-    let mut bytes = [0; LEN];
-    for (to, word) in bytes.as_chunks_mut().0.iter_mut().zip(words) {
-        *to = word.to_le_bytes();
+/// The registers for general-purpose events. They work like the first two PM1 registers.
+#[derive(Debug, Default)]
+struct GeneralRegisters {
+    status: u16,
+    enable: u16,
+}
+
+impl GeneralRegisters {
+    fn state(&self) -> GeneralEventState {
+        // Names all fields, so that none can be forgotten.
+        let &Self { status, enable } = self;
+        GeneralEventState { status, enable }
     }
-    bytes
+
+    fn from_state(state: &GeneralEventState) -> Result<Self, InvalidState> {
+        // Names all fields, so that none can be forgotten.
+        let &GeneralEventState { status, enable } = state;
+        InvalidState::check(
+            "general-purpose events",
+            &[
+                (status & !GENERAL_EVENTS == 0, "status"),
+                (enable & !GENERAL_EVENTS == 0, "enabled events"),
+            ],
+        )?;
+        Ok(Self { status, enable })
+    }
+
+    fn read(&self, offset: usize, data: &mut [u8]) {
+        read_words(&[self.status, self.enable], offset, data);
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) {
+        let [cleared, enable] = write_words([0, self.enable], offset, data);
+        self.status &= !cleared;
+        self.enable = enable & GENERAL_EVENTS;
+    }
+
+    fn sci(&self) -> bool {
+        self.status & self.enable != 0
+    }
+}
+
+/// Reads registers of 16 bits with an access of any width.
+fn read_words(words: &[u16], offset: usize, data: &mut [u8]) {
+    let bytes = words.iter().flat_map(|word| word.to_le_bytes());
+    for (to, from) in data.iter_mut().zip(bytes.skip(offset)) {
+        *to = from;
+    }
+}
+
+/// The registers after an access of any width. Bytes that are not written keep their value.
+fn write_words<const N: usize>(words: [u16; N], offset: usize, data: &[u8]) -> [u16; N] {
+    let mut bytes = words.map(u16::to_le_bytes);
+    let changed = bytes.as_flattened_mut().iter_mut().skip(offset);
+    for (to, from) in changed.zip(data) {
+        *to = *from;
+    }
+    bytes.map(u16::from_le_bytes)
 }
 
 struct State {
     registers: Registers,
+    general: GeneralRegisters,
     /// The guest has asked for a sleep type that is not offered. The operator knows it.
     sleep_reported: bool,
     sci: IrqLine,
@@ -187,6 +275,8 @@ impl PowerManagement {
             .expect("the IOAPIC has an input for the SCI");
         let device = Arc::new(Self::new(sci, interrupts.pm_timer()));
         editor.add_ports(PM1_EVENT, LEN as u32, Arc::<Self>::clone(&device))?;
+        let general = Arc::new(GeneralEventBlock(Arc::clone(&device)));
+        editor.add_ports(EVENT_BLOCK, EVENT_BLOCK_LEN.into(), general)?;
         // A device of its own, so that reading it never waits for the lock above (S-A2).
         editor.add_ports(PM_TIMER, pm_timer::LEN.into(), device.timer())?;
         editor.add_ports(KEYBOARD_COMMAND, 1, Arc::new(KeyboardReset))?;
@@ -197,6 +287,7 @@ impl PowerManagement {
         Self {
             state: Mutex::new(State {
                 registers: Registers::default(),
+                general: GeneralRegisters::default(),
                 sci,
                 sleep_reported: false,
             }),
@@ -209,17 +300,24 @@ impl PowerManagement {
         Arc::clone(&self.timer)
     }
 
-    /// Takes the state while all vCPUs are stopped. The power button can still be pressed
-    /// afterwards, which is then not part of the state.
-    pub fn state(&self) -> Pm1State {
-        self.lock().registers.state()
+    /// Takes the state while all vCPUs are stopped. Events can still happen afterwards, for
+    /// example the power button, which are then not part of the state.
+    pub fn state(&self) -> PowerState {
+        let state = self.lock();
+        PowerState {
+            pm1: state.registers.state(),
+            general: state.general.state(),
+        }
     }
 
     /// Continues with a state, before any vCPU has run. This also sets the interrupt line.
-    pub fn set_state(&self, state: &Pm1State) -> Result<(), InvalidState> {
-        let registers = Registers::from_state(state)?;
+    pub fn set_state(&self, state: &PowerState) -> Result<(), InvalidState> {
+        let PowerState { pm1, general } = state;
+        let registers = Registers::from_state(pm1)?;
+        let general = GeneralRegisters::from_state(general)?;
         let mut state = self.lock();
         state.registers = registers;
+        state.general = general;
         state.update_sci();
         Ok(())
     }
@@ -247,6 +345,15 @@ impl PowerManagement {
         is_enabled
     }
 
+    /// Tells the guest about an event. If the guest has not noticed the last one of the same
+    /// kind yet, it only sees one. It sees an event that is not enabled when it enables it,
+    /// unless it clears it first.
+    pub(crate) fn raise(&self, event: GeneralEvent) {
+        let mut state = self.lock();
+        state.general.status |= event.bit();
+        state.update_sci();
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -254,7 +361,7 @@ impl PowerManagement {
 
 impl State {
     fn update_sci(&mut self) {
-        self.sci.set(self.registers.sci());
+        self.sci.set(self.registers.sci() || self.general.sci());
     }
 }
 
@@ -275,6 +382,24 @@ impl Device for PowerManagement {
                 (!reported).then_some(ConfigChange::IgnoredSleep(sleep_type))
             }
         }
+    }
+}
+
+/// The registers for general-purpose events. They share the interrupt with the PM1 registers,
+/// and therefore the lock.
+struct GeneralEventBlock(Arc<PowerManagement>);
+
+impl Device for GeneralEventBlock {
+    fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        self.0.lock().general.read(offset as usize, data);
+        None
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        let mut state = self.0.lock();
+        state.general.write(offset as usize, data);
+        state.update_sci();
+        None
     }
 }
 
@@ -512,34 +637,123 @@ mod tests {
 
     /// Two devices of one VM. Each has an interrupt input of its own, so that they do not
     /// disturb each other.
-    fn two_devices() -> [PowerManagement; 2] {
+    fn two_devices() -> [Arc<PowerManagement>; 2] {
         let host = Host::open().unwrap();
         let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
         let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
         let vm = vm.unwrap().build();
         [SCI_INPUT, 10].map(|input| {
             let interrupts = vm.interrupts();
-            PowerManagement::new(interrupts.line(input).unwrap(), interrupts.pm_timer())
+            let sci = interrupts.line(input).unwrap();
+            Arc::new(PowerManagement::new(sci, interrupts.pm_timer()))
         })
+    }
+
+    fn general(power: &Arc<PowerManagement>) -> GeneralEventBlock {
+        GeneralEventBlock(Arc::clone(power))
     }
 
     fn sci_is_active(power: &PowerManagement) -> bool {
         power.lock().sci.is_active()
     }
 
-    fn read_all(power: &PowerManagement) -> [u8; LEN] {
-        let mut data = [0xff; LEN];
-        assert_eq!(power.read(0, &mut data), None);
-        data
+    fn read_all(power: &Arc<PowerManagement>) -> ([u8; LEN], [u8; 4]) {
+        let (mut pm1, mut events) = ([0xff; LEN], [0xff; 4]);
+        assert_eq!(power.read(0, &mut pm1), None);
+        assert_eq!(general(power).read(0, &mut events), None);
+        (pm1, events)
     }
 
-    fn random_access(power: &PowerManagement, bits: u64) -> Option<ConfigChange> {
-        if bits & 0x30 == 0 {
-            power.press_power_button();
-            return None;
+    fn random_access(power: &Arc<PowerManagement>, bits: u64) -> Option<ConfigChange> {
+        let len = 1 + (bits >> 3 & 1) as usize;
+        let data = &bits.to_le_bytes()[4..4 + len];
+        match bits >> 4 & 7 {
+            0 => power.press_power_button(),
+            1 => power.raise(GeneralEvent::GenerationId),
+            2 | 3 => return general(power).write(bits & 3, data),
+            _ => return power.write((bits & 7) % 6, data),
         }
-        let (offset, len) = ((bits & 7) % 6, 1 + (bits >> 3 & 1) as usize);
-        power.write(offset, &bits.to_le_bytes()[4..4 + len])
+        None
+    }
+
+    /// The registers of general-purpose events after a write.
+    fn write_general(power: &Arc<PowerManagement>, offset: u64, data: &[u8]) -> [u8; 4] {
+        assert_eq!(general(power).write(offset, data), None);
+        read_all(power).1
+    }
+
+    #[test]
+    fn a_general_event_is_there_until_the_guest_clears_it() {
+        let [power, _] = two_devices();
+        power.raise(GeneralEvent::GenerationId);
+        assert!(!sci_is_active(&power), "not enabled");
+        // Nothing but the event that exists can be enabled.
+        assert_eq!(write_general(&power, 2, &[0xff, 0xff]), [1, 0, 1, 0]);
+        assert!(sci_is_active(&power));
+        // Writing 0 or another bit clears nothing.
+        assert_eq!(write_general(&power, 0, &[0xfe, 0xff]), [1, 0, 1, 0]);
+        assert!(sci_is_active(&power));
+        assert_eq!(write_general(&power, 0, &[1]), [0, 0, 1, 0]);
+        assert!(!sci_is_active(&power));
+        // The guest cannot raise an event itself.
+        assert_eq!(write_general(&power, 0, &[0xff; 4]), [0, 0, 1, 0]);
+        // It can clear and disable at once.
+        power.raise(GeneralEvent::GenerationId);
+        assert!(sci_is_active(&power));
+        assert_eq!(write_general(&power, 0, &[1, 0, 0, 0]), [0; 4]);
+        power.raise(GeneralEvent::GenerationId);
+        assert!(!sci_is_active(&power));
+    }
+
+    #[test]
+    fn both_kinds_of_events_share_the_interrupt() {
+        let [power, _] = two_devices();
+        let write = |offset: usize| power.write(offset as u64, &POWER_BUTTON.to_le_bytes());
+        assert_eq!(write(ENABLE), None);
+        write_general(&power, 2, &[1]);
+        let clear_button = || write(STATUS);
+        let clear_general = || general(&power).write(0, &[1]);
+        for general_first in [false, true] {
+            power.press_power_button();
+            power.raise(GeneralEvent::GenerationId);
+            assert!(sci_is_active(&power));
+            // Clearing one of them must not hide the other one.
+            if general_first {
+                clear_general();
+            } else {
+                clear_button();
+            }
+            assert!(sci_is_active(&power));
+            clear_general();
+            clear_button();
+            assert!(!sci_is_active(&power));
+        }
+        // An event that has happened but is not enabled hides nothing.
+        assert_eq!(power.write(ENABLE as u64, &[0, 0]), None);
+        power.press_power_button();
+        assert!(!sci_is_active(&power));
+        power.raise(GeneralEvent::GenerationId);
+        assert!(sci_is_active(&power));
+        write_general(&power, 2, &[0]);
+        assert!(!sci_is_active(&power));
+        assert_eq!(write(ENABLE), None);
+        assert!(sci_is_active(&power));
+    }
+
+    #[test]
+    fn the_guest_finds_the_event_registers_at_their_ports() {
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
+        let vm = vm.unwrap().build();
+        let (bus, mut editor) = DeviceBus::new(map);
+        let power = PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
+        power.raise(GeneralEvent::GenerationId);
+        assert_eq!(bus.port_write(EVENT_BLOCK + 2, &[1]), None);
+        assert!(sci_is_active(&power));
+        let mut data = [0xff; 4];
+        assert_eq!(bus.port_read(EVENT_BLOCK, &mut data), None);
+        assert_eq!(data, [1, 0, 1, 0]);
     }
 
     #[test]
@@ -548,7 +762,7 @@ mod tests {
         let mut active = 0;
         for seed in 0..1000 {
             let mut random = crate::device_state::random_numbers(seed);
-            saved.set_state(&Pm1State::default()).unwrap();
+            saved.set_state(&PowerState::default()).unwrap();
             // What this one has now must not matter.
             for _ in 0..random() % 50 {
                 random_access(&saved, random());
@@ -586,7 +800,15 @@ mod tests {
             enable: EVENTS,
             control: CONTROL_STORED,
         };
-        power.set_state(&good).unwrap();
+        let good_events = GeneralEventState {
+            status: 1,
+            enable: 1,
+        };
+        let all_good = PowerState {
+            pm1: good,
+            general: good_events,
+        };
+        power.set_state(&all_good).unwrap();
         for bit in (0..16).map(|bit| 1 << bit) {
             let mut wrong = Vec::new();
             if bit != POWER_BUTTON {
@@ -618,8 +840,40 @@ mod tests {
             }
             for (item, state) in wrong {
                 let device = "power management";
+                let state = PowerState {
+                    pm1: state,
+                    ..all_good
+                };
                 assert_eq!(power.set_state(&state), Err(InvalidState { device, item }));
-                assert_eq!(power.state(), good, "unchanged");
+                assert_eq!(power.state(), all_good, "unchanged");
+            }
+            if bit == 1 {
+                continue;
+            }
+            for (item, general) in [
+                (
+                    "status",
+                    GeneralEventState {
+                        status: bit,
+                        ..good_events
+                    },
+                ),
+                (
+                    "enabled events",
+                    GeneralEventState {
+                        enable: bit,
+                        ..good_events
+                    },
+                ),
+            ] {
+                let device = "general-purpose events";
+                // The first part alone would be possible.
+                let state = PowerState {
+                    pm1: Pm1State::default(),
+                    general,
+                };
+                assert_eq!(power.set_state(&state), Err(InvalidState { device, item }));
+                assert_eq!(power.state(), all_good, "unchanged");
             }
         }
     }

@@ -1,9 +1,9 @@
 #!/bin/sh
-# Fetches the Linux kernel that the boot tests use, and its driver for virtio-rng, from the
-# official Ubuntu packages.
+# Fetches the Linux kernel that the boot tests use, and its drivers for virtio-rng and the VM
+# Generation ID, from the official Ubuntu packages.
 #
-# The packages are only unpacked. None of their scripts run. The results are
-# .tmp/test-kernel/vmlinuz and .tmp/test-kernel/virtio-rng.ko.zst, which are not part of the
+# The packages are only unpacked. None of their scripts run. The results are vmlinuz,
+# virtio-rng.ko.zst and vmgenid.ko.zst in .tmp/test-kernel, which are not part of the
 # repository.
 set -eu
 
@@ -54,3 +54,8 @@ fetch virtio-rng.ko.zst \
     "lib/modules/$version-generic/kernel/drivers/char/hw_random/virtio-rng.ko.zst" \
     "$pool/linux/linux-modules-${version}-generic_$version.31_amd64.deb" \
     3f17f2c279257eb50e40da44390bdf8272c440ca078831c348773d1314b5c2fe
+fetch vmgenid.ko.zst \
+    5414d94803ff9879ef1842c2c4fb9dd48dafaa8283bfdfa22aede5cdd69d706f \
+    "lib/modules/$version-generic/kernel/drivers/virt/vmgenid.ko.zst" \
+    "$pool/linux/linux-modules-extra-${version}-generic_$version.31_amd64.deb" \
+    8880451586278da0522a178ad54e940328447d80f47393a0e46185e1dd9dd879

@@ -57,6 +57,28 @@ pub(crate) fn integer(value: u64) -> Vec<u8> {
     [&[prefix], &value.to_le_bytes()[..len]].concat()
 }
 
+/// A string without special characters.
+pub(crate) fn string(text: &str) -> Vec<u8> {
+    debug_assert!(text.bytes().all(|b| (0x20..0x7f).contains(&b)));
+    [&[0x0d], text.as_bytes(), &[0]].concat()
+}
+
+/// `Method (name, 0, NotSerialized) {content}`.
+pub(crate) fn method(name: &[u8; 4], content: &[Vec<u8>]) -> Vec<u8> {
+    block(&[0x14], &[&name[..], &[0]].concat(), content)
+}
+
+/// `Notify (\scope.device, value)`.
+pub(crate) fn notify(scope: &[u8; 4], device: &[u8; 4], value: u8) -> Vec<u8> {
+    [
+        &[0x86, b'\\', 0x2e][..],
+        scope,
+        device,
+        &integer(value.into()),
+    ]
+    .concat()
+}
+
 /// `EisaId ("PNPxxxx")`. The number is the hexadecimal part.
 pub(crate) fn pnp_id(number: u16) -> Vec<u8> {
     // Each letter has 5 bits, and the bytes are in the opposite order.
@@ -185,6 +207,17 @@ mod tests {
             b"\x12\x05\x02\x00\x0a\x07"
         );
         assert_eq!(resources(&[]), [0x11, 5, 0x0a, 2, 0x79, 0]);
+    }
+
+    #[test]
+    fn methods_can_notify_a_device() {
+        assert_eq!(string("AB c"), *b"\x0dAB c\0");
+        let notify = notify(b"_SB_", b"DEV0", 0x80);
+        assert_eq!(notify, *b"\x86\\\x2e_SB_DEV0\x0a\x80");
+        assert_eq!(
+            method(b"_E1F", &[notify]),
+            *b"\x14\x13_E1F\0\x86\\\x2e_SB_DEV0\x0a\x80"
+        );
     }
 
     #[test]

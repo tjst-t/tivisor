@@ -141,6 +141,7 @@ fn every_msr_that_linux_writes_is_saved() {
         kernel: &boot::kernel(),
         initramfs: &boot::reboot_initramfs(),
         command_line: b"console=ttyS0 panic=-1 reboot=t",
+        generation_id: None,
     };
     linux::boot(&vm, &mut vcpus, &source).unwrap();
     let (sender, output) = mpsc::channel();
