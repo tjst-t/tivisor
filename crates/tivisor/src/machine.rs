@@ -475,6 +475,12 @@ impl State {
             || self.progress.as_ref().is_some_and(Progress::is_last)
     }
 
+    /// What [`Machine::run`] returns, if that is known.
+    fn known_result(&self) -> Option<Result<End, String>> {
+        let progress = || self.progress.as_ref()?.result();
+        self.result.clone().or_else(progress)
+    }
+
     /// Whether it is known already that a reset would not be done. This is false if a VM has
     /// failed or is about to, and the operator can still reset it.
     fn is_too_late_for_reset(&self) -> bool {
@@ -549,6 +555,48 @@ impl Shared {
         }
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// What the VM and its devices tell about a save. All of it belongs to the same VM.
+    fn facts(&self) -> Facts {
+        let mut gone: Option<Devices> = None;
+        loop {
+            let state = self.lock();
+            let mut facts = Facts {
+                state: state.vm_state(),
+                state_since: None,
+                busy_since: state.operating,
+                devices: Vec::new(),
+            };
+            let exists = matches!(facts.state, VmState::Running | VmState::Paused);
+            if exists && matches!(state.known_result(), Some(Err(_))) {
+                // It only has to end first, which can take long.
+                facts.state = VmState::Failed;
+            }
+            let mut devices = None;
+            match &state.phase {
+                Phase::Failed { since } => facts.state_since = Some(*since),
+                Phase::Running { devices: of_vm, .. } => devices = Some(of_vm.clone()),
+                _ => {}
+            }
+            // Dropping the last reference to a device can take long.
+            drop(state);
+            #[cfg(test)]
+            tests::hook::reach(tests::hook::Point::StateRead);
+            let Some(devices) = devices else {
+                return facts;
+            };
+            match devices.facts() {
+                Ok(devices) => {
+                    facts.devices = devices;
+                    return facts;
+                }
+                // This was the second look, so it already tells what is known about the end.
+                Err(_) if gone.is_some_and(|gone| gone.is_same(&devices)) => return facts,
+                // The VM has ended since the look at its state.
+                Err(_) => gone = Some(devices),
+            }
+        }
     }
 
     /// Waits until `is_gone` returns true. Nothing tells when a reference is dropped, so
@@ -923,33 +971,18 @@ impl MachineHandle {
         self.0.lock().vm_state()
     }
 
-    /// Why the VM cannot be saved or migrated now, or an empty list. This changes nothing and does
-    /// not wait, except that it can have to clean up the devices if the VM ends at the same time.
-    /// I/O counts if it takes longer than `io_limit`, which is
-    /// [`IO_LIMIT`](crate::blockers::IO_LIMIT) for a save.
+    /// Why the VM cannot be saved or migrated now, or an empty list. This changes nothing. It does
+    /// not wait either, except that it can have to free the devices if the VM ends at the same
+    /// time, and then waits for the end of their threads. I/O counts if it takes longer than
+    /// `io_limit`, which is [`IO_LIMIT`](crate::blockers::IO_LIMIT) for a save.
     ///
-    /// The list can be out of date when the caller gets it, so it promises nothing. During a reset
-    /// and after a failure, the VM has no devices, so the reasons that belong to them are missing.
-    /// An empty list during a reset therefore does not mean that the VM can be saved.
+    /// The list can be out of date when the caller gets it, so it promises nothing. While there is
+    /// no VM, or its devices are gone already, the reasons that belong to them are missing. **An
+    /// empty list therefore does not mean that the VM can be saved** during its first start and
+    /// during a reset, and when it ends without an error. If it ends because of an error, the list
+    /// has [`Code::VmFailed`](crate::blockers::Code::VmFailed) as soon as that is known.
     pub fn blockers(&self, io_limit: Duration) -> Vec<Blocker> {
-        let state = self.0.lock();
-        let (state_since, devices) = match &state.phase {
-            Phase::Failed { since } => (Some(*since), None),
-            Phase::Running { devices, .. } => (None, Some(devices.clone())),
-            _ => (None, None),
-        };
-        let mut facts = Facts {
-            state: state.vm_state(),
-            state_since,
-            busy_since: state.operating,
-            devices: Vec::new(),
-        };
-        // This can drop the last reference to a device, which can take long.
-        drop(state);
-        if let Some(devices) = devices {
-            facts.devices = devices.facts();
-        }
-        facts.blockers(io_limit, Instant::now())
+        self.0.facts().blockers(io_limit, Instant::now())
     }
 
     /// Resets the VM without asking the guest. This does not wait. During a reset, the next
@@ -1060,9 +1093,7 @@ impl MachineHandle {
     /// `None` means that the machine does not end, or that this is not known yet: after
     /// [`Self::end`], the guest can still turn its power off, for example.
     pub fn result(&self) -> Option<Result<End, String>> {
-        let state = self.0.lock();
-        let progress = || state.progress.as_ref()?.result();
-        state.result.clone().or_else(progress)
+        self.0.lock().known_result()
     }
 
     /// Whether the guest turned its power off in the last call of [`Machine::run`], and no vCPU

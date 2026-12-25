@@ -11,6 +11,8 @@ pub(in crate::machine) enum Point {
     Paused,
     /// It is decided that the machine ends, and the RAM still exists.
     Over,
+    /// Somebody has read the state of the VM, and next asks its devices why it cannot be saved.
+    StateRead,
 }
 
 type Act = Box<dyn FnOnce()>;

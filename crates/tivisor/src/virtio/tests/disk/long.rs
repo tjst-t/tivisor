@@ -149,11 +149,14 @@ fn a_stop_and_a_reset_do_not_wait_for_long_requests() {
             let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
             let len = offer(&mut driver, kind, aligned);
             wait_until("the first call", || host.calls() == 1);
+            let since = tracker.oldest_io();
             assert!(!tracker.wants_end());
             // The host needs no RAM for a DISCARD, so one call can be longer.
             let limit = if kind == DISCARD { 64 << 20 } else { 8 << 20 };
             let open = || {
                 wait_until("the wait", || tracker.wants_end());
+                // A wait changes nothing about how long the host has needed.
+                assert!(since.is_some() && tracker.oldest_io() == since);
                 host.open.store(true, Ordering::SeqCst);
             };
             if act == Act::End {
@@ -210,6 +213,7 @@ fn prevents_a_save(machine: &Machine, limit: Duration, now: Instant) -> bool {
             slot: SLOT,
             is_saveable: true,
             oldest_io: tracker(machine).oldest_io(),
+            failed_io: None,
         }],
     };
     let blockers = facts.blockers(limit, now);

@@ -1179,15 +1179,27 @@ fn a_reset_ends_the_wait_for_the_operator() {
     let disk = host.disk(DiskOptions::default());
     let (machine, mut devices) = machine(&[&disk]);
     let device = machine.first();
+    let for_facts = devices.clone();
+    // What the list of the reasons against a save gets.
+    let failed_io = || {
+        let facts = for_facts.facts().unwrap();
+        facts.iter().find(|f| f.slot == SLOT).unwrap().failed_io
+    };
     let mut driver = Driver::new(device, FLUSH_FEATURE);
+    assert_eq!(failed_io(), None);
+    let before = Instant::now();
     host.lock().full = true;
     driver.send(0, WRITE, 0, &[1; 512]);
     wait_until("the failure", || disk.is_waiting());
+    let since = failed_io();
+    assert!(since.is_some_and(|since| (before..=Instant::now()).contains(&since)));
     // A stop does not end it, and does not wait for it.
     drop(devices.stop(TIMEOUT).unwrap());
     assert!(disk.is_waiting());
+    assert_eq!(failed_io(), since);
     device.reset();
     assert!(!disk.is_waiting());
+    assert_eq!(failed_io(), None);
     host.lock().full = false;
     let writes = host.calls().len();
     assert_eq!(writes, 1);

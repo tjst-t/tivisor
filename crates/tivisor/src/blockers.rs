@@ -19,9 +19,9 @@ pub const IO_LIMIT: Duration = Duration::from_secs(30);
 
 /// A reason. More can follow. Whoever does not know one looks at its [`Kind`].
 ///
-/// Only [`Self::Busy`], [`Self::IoNotFinished`], [`Self::VmFailed`], [`Self::VmNotResumed`] and
-/// [`Self::DeviceStateNotSaveable`] are looked for yet. The parts that cause the others do not
-/// exist or do not report them.
+/// Only [`Self::Busy`], [`Self::IoNotFinished`], [`Self::FailedIoHeld`], [`Self::VmFailed`],
+/// [`Self::VmNotResumed`] and [`Self::DeviceStateNotSaveable`] are looked for yet. The parts that
+/// cause the others do not exist or do not report them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Code {
@@ -43,7 +43,7 @@ pub enum Code {
     TpmFault,
     /// The UEFI variables have failed (S-F7, D-21).
     UefiVarsFault,
-    /// The VM is in the state [`VmState::Failed`].
+    /// The VM is in the state [`VmState::Failed`], or will be when it has ended.
     VmFailed,
     /// The VM is in the state [`VmState::Prepared`].
     VmNotResumed,
@@ -169,7 +169,7 @@ impl Code {
     pub fn remedies(self) -> &'static [Remedy] {
         use Remedy::*;
         match self {
-            // Pausing and resuming are no jobs, so they cannot be canceled, but they have a limit.
+            // Pausing and resuming are no jobs, so they cannot be canceled. The API limits them.
             Self::Busy => &[Wait],
             Self::IoNotFinished | Self::DevicePendingDestroy => &[Wait, CheckStorage, Terminate],
             Self::TpmCommandNotFinished => &[Wait, Terminate],
@@ -236,8 +236,9 @@ pub struct Blocker {
     pub code: Code,
     /// The PCI slot of the device. `None` if this is about the whole VM.
     pub slot: Option<u8>,
-    /// When this began. For [`Code::IoNotFinished`], this is when the oldest I/O began. `None` if
-    /// it is not known, or if it was so from the start.
+    /// When this began. For [`Code::IoNotFinished`], this is when the oldest I/O began, or when it
+    /// could last have gone back to its queue. `None` if it is not known, or if it was so from the
+    /// start.
     pub since: Option<Instant>,
 }
 
@@ -259,8 +260,10 @@ pub(crate) struct Facts {
 pub(crate) struct DeviceFacts {
     pub(crate) slot: u8,
     pub(crate) is_saveable: bool,
-    /// When its oldest I/O began.
+    /// When its oldest I/O began, or could last have gone back to its queue.
     pub(crate) oldest_io: Option<Instant>,
+    /// Since when it keeps requests that have failed.
+    pub(crate) failed_io: Option<Instant>,
 }
 
 impl Facts {
@@ -287,6 +290,10 @@ impl Facts {
             let since = device.oldest_io;
             if since.is_some_and(|since| now.saturating_duration_since(since) > io_limit) {
                 let code = Code::IoNotFinished;
+                blockers.push(Blocker { code, slot, since });
+            }
+            if let since @ Some(_) = device.failed_io {
+                let code = Code::FailedIoHeld;
                 blockers.push(Blocker { code, slot, since });
             }
             if !device.is_saveable {
@@ -320,6 +327,7 @@ mod tests {
             slot,
             is_saveable: true,
             oldest_io,
+            failed_io: None,
         }
     }
 
@@ -445,6 +453,19 @@ mod tests {
         assert_eq!(facts.blockers(IO_LIMIT, now), []);
     }
 
+    #[test]
+    fn failed_io_that_a_device_keeps_is_a_reason() {
+        let since = Instant::now();
+        let mut facts = facts(VmState::Running);
+        facts.devices = vec![device(2, None), device(3, None)];
+        facts.devices[1].failed_io = Some(since);
+        // At once, because it does not end without the operator.
+        let reason = blocker(Code::FailedIoHeld, Some(3), Some(since));
+        assert_eq!(facts.blockers(IO_LIMIT, since), [reason]);
+        facts.devices[1].failed_io = None;
+        assert_eq!(facts.blockers(IO_LIMIT, since), []);
+    }
+
     /// One reason does not hide another one, so that the operator sees all of them at once.
     #[test]
     fn all_reasons_are_returned() {
@@ -453,12 +474,14 @@ mod tests {
         facts.busy_since = Some(since);
         facts.devices = vec![device(2, Some(since)), device(5, Some(since))];
         facts.devices[0].is_saveable = false;
+        facts.devices[0].failed_io = Some(since);
         assert_eq!(
             facts.blockers(Duration::ZERO, since + MOMENT),
             [
                 blocker(Code::VmFailed, None, None),
                 blocker(Code::Busy, None, Some(since)),
                 blocker(Code::IoNotFinished, Some(2), Some(since)),
+                blocker(Code::FailedIoHeld, Some(2), Some(since)),
                 blocker(Code::DeviceStateNotSaveable, Some(2), None),
                 blocker(Code::IoNotFinished, Some(5), Some(since)),
             ]

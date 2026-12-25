@@ -15,6 +15,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::time::Instant;
 
 use super::in_flight::{IoInFlight, Steps};
 use super::{Backend, Description, Fault, IoTracker, QueueLimits, Queues, Signal, Turn, VirtioPci};
@@ -511,9 +512,9 @@ pub(super) type Create<'a> =
 struct DiskIo {
     disk: Disk,
     signal: Signal,
-    /// Whether a write has failed and the operator has to act. Requests are not taken then.
-    /// Changes are reported with this lock, so that the reports have the same order.
-    waiting: Mutex<bool>,
+    /// Knows whether a write has failed and the operator has to act ([`IoTracker::failed_io`]).
+    /// Requests are not taken then.
+    tracker: IoTracker,
     failures: OnceLock<FailureReporter>,
 }
 
@@ -615,12 +616,8 @@ struct Extent {
 }
 
 impl DiskIo {
-    fn waiting(&self) -> MutexGuard<'_, bool> {
-        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     fn waits(&self) -> bool {
-        *self.waiting()
+        self.tracker.failed_io().is_some()
     }
 
     fn retry(&self) -> bool {
@@ -631,11 +628,13 @@ impl DiskIo {
 
     /// Requests can be taken again.
     fn continues(&self) -> bool {
-        let mut waiting = self.waiting();
-        if *waiting && let Some(failures) = self.failures.get() {
+        let mut failed = self.tracker.failed_io();
+        if failed.is_some()
+            && let Some(failures) = self.failures.get()
+        {
             failures.disk_continues();
         }
-        std::mem::take(&mut waiting)
+        failed.take().is_some()
     }
 
     fn report(&self, text: String) {
@@ -681,8 +680,8 @@ impl DiskIo {
                     && self.disk.0.options.write_errors == WriteErrors::Wait
                 {
                     // Before the request goes back, or it would be taken again at once.
-                    let mut waiting = self.waiting();
-                    *waiting = true;
+                    let mut failed = self.tracker.failed_io();
+                    failed.get_or_insert_with(Instant::now);
                     if let Some(failures) = self.failures.get() {
                         failures.report_waiting_disk(text, cause);
                     }
@@ -1013,7 +1012,7 @@ impl Blk {
         let io = Arc::new(DiskIo {
             disk,
             signal: signal.clone(),
-            waiting: Mutex::new(false),
+            tracker: tracker.clone(),
             failures: OnceLock::new(),
         });
         let allowed = host::allowed(io.disk.0.file.as_fd());

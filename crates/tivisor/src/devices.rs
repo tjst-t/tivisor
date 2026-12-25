@@ -128,23 +128,24 @@ impl Devices {
         Ok(stopped)
     }
 
-    /// What can prevent a save. This stops and changes nothing, and does not wait. Empty if the VM
-    /// has no devices or has ended.
-    pub(crate) fn facts(&self) -> Vec<DeviceFacts> {
+    /// What can prevent a save. This stops and changes nothing. If the VM ends at the same time,
+    /// this can have to free its devices, and then waits for their threads. Fails if the VM has
+    /// ended.
+    pub(crate) fn facts(&self) -> Result<Vec<DeviceFacts>, NotStopped> {
         let mut facts = Vec::new();
-        // Fails only if the VM has ended.
-        let _ = self.for_each(|slot, function| {
+        self.for_each(|slot, function| {
             facts.push(DeviceFacts {
                 slot,
                 is_saveable: function.saveable().is_some(),
                 oldest_io: function.oldest_io(),
+                failed_io: function.failed_io(),
             });
-        });
-        facts
+        })?;
+        Ok(facts)
     }
 
     /// Whether both are the devices of the same VM.
-    fn is_same(&self, other: &Self) -> bool {
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Some(root), Some(other)) => Weak::ptr_eq(root, other),
             _ => false,

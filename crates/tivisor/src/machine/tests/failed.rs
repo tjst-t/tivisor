@@ -1,5 +1,6 @@
 //! A VM that cannot continue waits for the operator (S-L5, D-9).
 
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -720,4 +721,71 @@ fn the_reasons_against_a_save_follow_the_state() {
     assert!(handle.end());
     guest.wait_for(VmState::Ended);
     assert_eq!(blockers(), (vec![], vec![]));
+}
+
+/// The devices are gone before the state tells that the VM has ended. The list then has to tell
+/// what has followed, or it would be empty although the VM was never without a reason.
+#[test]
+fn the_reasons_against_a_save_are_there_when_the_vm_ends_meanwhile() {
+    let guest = Rc::new(Guest::new(Duration::MAX));
+    let handle = &guest.handle;
+    let codes = |act: fn(&Guest)| {
+        let for_hook = Rc::clone(&guest);
+        hook::set(Point::StateRead, move || act(&for_hook));
+        let blockers = handle.blockers(IO_LIMIT);
+        blockers
+            .iter()
+            .map(|b| (b.code, b.slot))
+            .collect::<Vec<_>>()
+    };
+    guest.assert_runs();
+    assert_eq!(codes(Guest::fail), [(Code::VmFailed, None)]);
+    // The next VM has reasons of its own.
+    let device = (Code::DeviceStateNotSaveable, Some(SLOT));
+    let reset: fn(&Guest) = |guest| {
+        let count = guest.handle.reset_statistics().count;
+        guest.build.send(Ok(())).unwrap();
+        guest.handle.reset().unwrap();
+        wait_until("the next VM", || {
+            let state = guest.handle.0.lock();
+            state.statistics.count > count && matches!(state.phase, Phase::Running { .. })
+        });
+    };
+    reset(&guest);
+    assert_eq!(codes(reset), [device]);
+    // Without an error, nothing prevents a save after the end, but there is no VM either.
+    let end: fn(&Guest) = |guest| {
+        assert!(guest.handle.end());
+        guest.wait_for(VmState::Ended);
+    };
+    assert_eq!(codes(end), []);
+}
+
+/// One vCPU has failed, and another one can need 30 seconds until it ends. The state changes only
+/// after that.
+#[test]
+fn a_vm_that_ends_because_of_a_failure_cannot_be_saved() {
+    for failure_timeout in [Duration::ZERO, Duration::MAX] {
+        let mut vm = Blocked::with_failure_timeout(TIMEOUT * 10, failure_timeout);
+        let failed = |vm: &Blocked| {
+            let blockers = vm.handle.blockers(IO_LIMIT);
+            blockers.iter().any(|b| b.code == Code::VmFailed)
+        };
+        assert!(!failed(&vm));
+        vm.last(Next::Panic);
+        wait_for_result(&vm, Result::is_err);
+        assert_eq!(vm.handle.state(), VmState::Running);
+        assert!(failed(&vm));
+        assert_eq!(vm.handle.state(), VmState::Running);
+        vm.unblock.send(()).unwrap();
+        if failure_timeout.is_zero() {
+            assert_failed(&vm.result);
+            assert_eq!(vm.handle.blockers(IO_LIMIT), []);
+        } else {
+            wait_until("the VM waits", || vm.handle.state() == VmState::Failed);
+            assert!(failed(&vm));
+            vm.handle.reset().unwrap();
+            assert_reset(&vm);
+        }
+    }
 }

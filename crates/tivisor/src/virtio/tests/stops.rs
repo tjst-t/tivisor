@@ -982,7 +982,7 @@ fn requests_that_end_in_the_stop_wait_for_access_to_ram() {
 fn the_oldest_io_is_known_without_a_stop() {
     let (machine, state, devices) = two_devices();
     let oldest = || {
-        let facts = devices.facts();
+        let facts = devices.facts().unwrap();
         let slots: Vec<_> = facts.iter().map(|f| f.slot).collect();
         assert_eq!(slots, [0, SLOT, SLOT + 1]);
         assert!(facts.iter().all(|f| f.is_saveable));
@@ -1036,5 +1036,5 @@ fn the_oldest_io_is_known_without_a_stop() {
     assert_eq!(oldest(), None);
 
     machine.end();
-    assert_eq!(devices.facts(), []);
+    assert_eq!(devices.facts(), Err(NotStopped::Ended));
 }

@@ -1103,6 +1103,10 @@ impl PciFunction for VirtioPci {
         self.core.io.oldest_io()
     }
 
+    fn failed_io(&self) -> Option<Instant> {
+        *self.core.io.failed_io()
+    }
+
     fn saveable(&self) -> Option<&dyn Saveable> {
         self.has_state.then_some(self)
     }

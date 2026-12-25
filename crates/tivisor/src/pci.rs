@@ -176,13 +176,21 @@ pub trait PciFunction: Send + Sync {
     /// been lost, so a device with queues must look at all of them once.
     fn resume(&self, operations: &mut SlowOperations);
 
-    /// When the oldest I/O began that is still in flight. This tells the operator which device
-    /// does not stop, and which one would not ([`Code::IoNotFinished`]), so it can be called at
-    /// any time. Requests that wait for something else in the device do not count, unless a stop
-    /// has to wait for that too.
+    /// When the oldest I/O began that is still in flight, or when it could last have gone back to
+    /// its queue. This tells the operator which device does not stop, and which one would not
+    /// ([`Code::IoNotFinished`]), so it can be called at any time. Requests that wait for
+    /// something else in the device do not count, unless a stop has to wait for that too.
     ///
     /// [`Code::IoNotFinished`]: crate::blockers::Code::IoNotFinished
     fn oldest_io(&self) -> Option<Instant>;
+
+    /// Since when the device keeps requests that have failed, until the operator lets it continue.
+    /// Such a VM cannot be saved ([`Code::FailedIoHeld`]). This can be called at any time.
+    ///
+    /// [`Code::FailedIoHeld`]: crate::blockers::Code::FailedIoHeld
+    fn failed_io(&self) -> Option<Instant> {
+        None
+    }
 
     /// The function itself, if its state can be saved. Without this, a VM with the device can
     /// be neither saved nor restored. The answer never changes, and this can be called at any time.

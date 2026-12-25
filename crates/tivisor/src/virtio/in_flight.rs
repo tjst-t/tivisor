@@ -51,6 +51,8 @@ impl State {
 
 struct Shared {
     state: Mutex<State>,
+    /// See [`IoTracker::failed_io`].
+    failed: Mutex<Option<Instant>>,
     signal: Signal,
 }
 
@@ -78,6 +80,7 @@ impl IoTracker {
         };
         Self(Arc::new(Shared {
             state: Mutex::new(state),
+            failed: Mutex::default(),
             signal,
         }))
     }
@@ -139,6 +142,14 @@ impl IoTracker {
         let state = self.lock();
         let times = state.in_flight.values().chain(state.host_work.values());
         times.min().copied()
+    }
+
+    /// Since when the backend keeps requests that have failed, until the operator does something
+    /// (S-J5). The backend changes this and reports each change with the lock, so that the reports
+    /// have the same order.
+    pub(super) fn failed_io(&self) -> MutexGuard<'_, Option<Instant>> {
+        let failed = self.0.failed.lock();
+        failed.unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The requests whose I/O has ended since the last call.
