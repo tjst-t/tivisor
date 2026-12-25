@@ -82,6 +82,39 @@ fn all_continue(requests: Vec<mpsc::Receiver<Outcome>>) {
     }
 }
 
+/// The registers and the layout agree already, but the vCPU is still in its instruction.
+#[test]
+fn the_state_is_not_taken_while_a_vcpu_waits() {
+    let machine = Machine::new();
+    assert!(machine.handle.pci_state().is_ok());
+    let request = machine.send(1, [0]);
+    machine.wait_for_stops(1, 1);
+    assert_eq!(machine.handle.pci_state(), Err(PciNotSaved::Changing));
+    machine.finish(1, 0);
+    all_continue(vec![request]);
+    assert!(machine.handle.pci_state().is_ok());
+
+    // Another vCPU makes the control thread see the register before this one has asked for it.
+    let change = machine.write(2, [0]).unwrap();
+    let other = send(&machine.handle, ConfigChange::UpdatePci(Some(1)));
+    all_continue(vec![other]);
+    assert_eq!(machine.handle.pci_state(), Err(PciNotSaved::Changing));
+    let request = send(&machine.handle, change);
+    machine.finish(2, 0);
+    all_continue(vec![request]);
+    assert!(machine.handle.pci_state().is_ok());
+
+    // Here it waits only because of the limit for slow operations.
+    *machine.functions[0].operations.lock().unwrap() = Ok(100_000);
+    assert_eq!(machine.functions[0].set_address(A), None);
+    let request = machine.send(1, ENABLED);
+    wait_until(|| read(&machine.bus, A) == 1);
+    assert_eq!(machine.handle.pci_state(), Err(PciNotSaved::Changing));
+    machine.handle.allow_delays(false);
+    all_continue(vec![request]);
+    assert!(machine.handle.pci_state().is_ok());
+}
+
 /// Another vCPU sets the bit again before the control thread has seen that it was off.
 #[test]
 fn a_stop_counts_although_the_bit_is_set_again() {

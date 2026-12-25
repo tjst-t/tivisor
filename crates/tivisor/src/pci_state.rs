@@ -1,14 +1,21 @@
 //! The state of PCI bus 0, for saving and restoring a VM (S-E6, S-L1, S-L2).
 //!
 //! [`ControlHandle::pci_state`](crate::control::ControlHandle::pci_state) takes the state
-//! while all vCPUs are paused. In the new VM, three steps follow each other, and the types leave
+//! while all vCPUs are paused. In the new VM, four steps follow each other, and the types leave
 //! no other order:
 //!
 //! 1. [`PciRoot::restore`] checks the state and sets the registers of all functions. No
 //!    function is asked to do anything, and the guest could not reach any of them.
 //! 2. [`RestoredPci::attach`] updates the layout once, without a vCPU that asks for it. Only
-//!    here do the BARs respond, and the functions learn that they are bus masters.
-//! 3. [`RestoredDevices::resume`] lets the devices work, right before the vCPUs run.
+//!    here do the BARs respond, and the functions learn that they are bus masters. They still
+//!    do nothing.
+//! 3. [`Control::restored`](crate::control::Control::restored) lets the functions report
+//!    failures.
+//! 4. [`RestoredDevices::resume`](crate::devices::RestoredDevices::resume) lets the devices
+//!    work, right before the vCPUs run.
+//!
+//! An error in the first two steps ends the restore. The devices have not worked then, and
+//! nothing is left from which a [`Control`](crate::control::Control) with them could be made.
 //!
 //! A state that comes from a file is not trusted.
 
@@ -21,7 +28,6 @@ use crate::bars::{BarId, BarState, Placement};
 use crate::bus::{BusEditor, BusError};
 use crate::config_space::{BAR_COUNT, ConfigSpace};
 use crate::device_state::InvalidState;
-use crate::devices::RestoredDevices;
 use crate::msix::WrongVectorCount;
 use crate::pci::PciRoot;
 use crate::pci_layout::placement_after_restore;
@@ -178,8 +184,8 @@ pub enum PciNotSaved {
         /// The slot.
         slot: u8,
     },
-    /// The layout does not agree with the registers yet, so a vCPU still runs or waits for a
-    /// change.
+    /// The layout does not agree with the registers yet, or a vCPU waits for a change or for the
+    /// end of I/O. So not all vCPUs are paused.
     Changing,
 }
 
@@ -359,6 +365,10 @@ impl PciFunctionState {
     }
 
     /// Fails with the first item in which the device in `space` is another one.
+    ///
+    /// This does not find another rule for writes, for example a bit that the guest could write
+    /// only in the old VM. The version of the machine definition decides about these rules
+    /// (S-E2, S-G5), so whoever restores a VM has to use the same version.
     fn check_device(&self, space: &ConfigSpace) -> Result<(), PciNotRestored> {
         let Self {
             slot,
@@ -541,24 +551,36 @@ impl RestoredPci {
     /// Therefore everything that they need for that must be restored before.
     ///
     /// The BARs that the host had refused are reported again, because this process does not
-    /// know them. The devices work only after [`RestoredDevices::resume`].
-    pub fn attach(self, editor: &mut BusEditor) -> Result<RestoredDevices, PciNotRestored> {
+    /// know them. The devices do not work before
+    /// [`RestoredDevices::resume`](crate::devices::RestoredDevices::resume).
+    ///
+    /// All other devices must have been added to `editor`. After an error it is gone, because it
+    /// can have some of the functions already.
+    pub fn attach(self, mut editor: BusEditor) -> Result<RestoredBus, PciNotRestored> {
         let Self { root, placement } = self;
-        let layout = root.attach_at(editor, Some(&placement))?;
-        if let Some(bar) = placement.first_difference(layout.placement()) {
-            let mut failures = layout.take_failures().into_iter();
-            return Err(match failures.next() {
-                Some((bar, error)) => PciNotRestored::BarRefused {
-                    bar,
-                    error: error.to_string(),
-                },
-                None => PciNotRestored::Placement(bar),
-            });
-        }
+        let mut layout = root.attach_restored(&mut editor, &placement)?;
         for bar in placement.failed() {
             let error = io::Error::other("the host refused it before the VM was saved");
             layout.add_failure(bar, error);
         }
-        Ok(RestoredDevices::new(layout.root()))
+        editor.pci = Some(layout);
+        Ok(RestoredBus(editor))
+    }
+}
+
+/// The bus of a new VM with all of its devices, which wait.
+#[must_use = "the devices need a control thread and work only after `RestoredDevices::resume`"]
+pub struct RestoredBus(BusEditor);
+
+impl fmt::Debug for RestoredBus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RestoredBus").field(&self.0.pci).finish()
+    }
+}
+
+impl RestoredBus {
+    /// The caller has to pass on the [`RestoredDevices`](crate::devices::RestoredDevices).
+    pub(crate) fn into_editor(self) -> BusEditor {
+        self.0
     }
 }

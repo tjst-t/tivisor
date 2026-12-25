@@ -144,6 +144,9 @@ impl Devices {
 /// The devices of a restored VM. They access no RAM and send no interrupts until
 /// [`Self::resume`] is called, and nobody else can stop them.
 ///
+/// [`Control::restored`](crate::control::Control::restored) returns this, so whoever has it
+/// knows that failures of the devices will be reported.
+///
 /// If this is dropped, they never work. A restore that fails later must have no effect, because
 /// the old VM can still use the same disks.
 #[must_use = "the devices do not work until `resume` is called"]

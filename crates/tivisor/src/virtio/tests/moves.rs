@@ -562,7 +562,9 @@ fn wrong_indexes_in_ram_stop_only_their_device() {
         let device = machine.first();
         if far || new_available.wrapping_sub(12) > SIZE {
             kinds[0] += 1;
-            wait_until("the failure", || device.status() == RUNNING | NEEDS_RESET);
+            // Only the first work of the device finds this.
+            failure(machine);
+            assert_eq!(device.status(), RUNNING | NEEDS_RESET);
         } else if new_available == 12 {
             kinds[1] += 1;
             wait_until("the requests", || machine.memory.guest_load_u16(used) == 12);

@@ -22,11 +22,11 @@ use std::time::{Duration, Instant};
 use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
 use crate::clock::ClockStatus;
-use crate::devices::Devices;
+use crate::devices::{Devices, RestoredDevices};
 use crate::ending::Ending;
 pub use crate::host_work::WaitCause;
 use crate::host_work::{FailureKind, HostWork, ReportedFailures, UnfinishedIo, Wake};
-use crate::pci::{PciNotSaved, PciState};
+use crate::pci::{PciNotSaved, PciState, RestoredBus};
 use crate::pci_layout::UpdateError;
 use crate::stop::REPEAT;
 use crate::vm::RamStatus;
@@ -147,7 +147,11 @@ impl ControlHandle {
         answer
     }
 
-    /// The state of the PCI bus and its devices, for saving the VM. All vCPUs must be paused.
+    /// The state of the PCI bus and its devices, for saving the VM.
+    ///
+    /// The caller has to pause all vCPUs before and until it has saved everything. This finds
+    /// only vCPUs that wait for a change, and returns [`PciNotSaved::Changing`] then.
+    ///
     /// As with [`Self::request`], never call this from a device.
     pub fn pci_state(&self) -> Result<PciState, PciNotSaved> {
         let (reply, answer) = mpsc::channel();
@@ -620,6 +624,15 @@ impl Control {
         Self::with_limits(editor, Limits::new(Box::new(|_| {})))
     }
 
+    /// As `new`, for a VM that continues from a saved state. The devices can report failures
+    /// now, so they may work from now on, but only [`RestoredDevices::resume`] lets them.
+    pub fn restored(bus: RestoredBus) -> (ControlHandle, Self, RestoredDevices) {
+        let (handle, control) = Self::new(bus.into_editor());
+        let pci = control.editor.pci.as_ref();
+        let devices = RestoredDevices::new(pci.expect("a restored bus has it").root());
+        (handle, control, devices)
+    }
+
     /// As `new`, but continues with the limits of an earlier VM.
     pub(crate) fn with_limits(editor: BusEditor, limits: Limits) -> (ControlHandle, Self) {
         let (sender, requests) = mpsc::channel();
@@ -674,6 +687,10 @@ impl Control {
     /// [`ControlHandle::pci_state`] returns it.
     pub fn pci_state(&self) -> Result<PciState, PciNotSaved> {
         let pci = self.editor.pci.as_ref().ok_or(PciNotSaved::NoBus)?;
+        // A vCPU is in the middle of an instruction, whose end is not part of the state.
+        if !self.waiting.is_empty() || !self.io.is_empty() {
+            return Err(PciNotSaved::Changing);
+        }
         pci.state(self.editor.map())
     }
 
@@ -931,7 +948,8 @@ mod tests {
     use crate::bus::{Bus, Device, DeviceBus};
     use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
     use crate::pci::{
-        FailureReporter, IoCompletion, PciFunction, PciRoot, SlowOperations, StopCompletion,
+        FailureReporter, IoCompletion, PciFunction, PciRoot, Saveable, SlowOperations,
+        StopCompletion,
     };
     use crate::range_map::AddressRange;
 
@@ -1056,6 +1074,10 @@ mod tests {
 
         fn oldest_io(&self) -> Option<Instant> {
             None
+        }
+
+        fn saveable(&self) -> Option<&dyn Saveable> {
+            Some(&self.space)
         }
     }
 

@@ -21,7 +21,7 @@ use crate::range_map::AddressRange;
 pub use crate::host_work::{FailureReporter, IoCompletion, SlowOperations, StopCompletion};
 pub use crate::pci_state::{
     BarPlacement, DeviceItem, DeviceNotRestored, DeviceState, PciBarState, PciFunctionState,
-    PciNotRestored, PciNotSaved, PciState, RestoredPci, Saveable,
+    PciNotRestored, PciNotSaved, PciState, RestoredBus, RestoredPci, Saveable,
 };
 
 /// The address register, followed by the data register. The reset control register is
@@ -314,26 +314,32 @@ impl PciRoot {
     /// Makes the configuration space available to the guest, through the ports and
     /// through MMCONFIG. Every VM needs this once, because the ACPI tables describe it.
     pub fn attach(self, editor: &mut BusEditor) -> Result<(), BusError> {
-        self.attach_at(editor, None).map(|_| ())
+        let mut layout = PciLayout::new(self.attach_ports(editor)?);
+        let result = layout.update(editor, &mut HostWork::without_control());
+        result.expect("nothing was attached that could fail to detach");
+        editor.pci = Some(layout);
+        Ok(())
     }
 
-    /// As `attach`, but the BARs that were visible in `restored` have priority. All of them can
-    /// be visible again unless the host refuses one.
-    pub(crate) fn attach_at<'a>(
+    /// As `attach`, for functions with restored registers. Everything that was visible in
+    /// `saved` is visible again, or this fails.
+    pub(crate) fn attach_restored(
         self,
-        editor: &'a mut BusEditor,
-        restored: Option<&Placement>,
-    ) -> Result<&'a mut PciLayout, BusError> {
+        editor: &mut BusEditor,
+        saved: &Placement,
+    ) -> Result<PciLayout, PciNotRestored> {
+        let root = self.attach_ports(editor)?;
+        PciLayout::restore(root, editor, saved)
+    }
+
+    fn attach_ports(self, editor: &mut BusEditor) -> Result<Arc<Self>, BusError> {
         if !editor.map().has_pci_config() {
             return Err(BusError::NotForDevices(PCI_CONFIG));
         }
         let root = Arc::new(self);
         let ports = ConfigPorts(Arc::clone(&root));
         editor.add_ports(CONFIG_PORTS, CONFIG_PORTS_LEN.into(), Arc::new(ports))?;
-        let mut layout = PciLayout::new(root, restored.cloned());
-        let result = layout.update(editor, &mut HostWork::without_control());
-        result.expect("nothing was attached that could fail to detach");
-        Ok(editor.pci.insert(layout))
+        Ok(root)
     }
 
     /// What the ports 0xCF8 and 0xCF9 read as.

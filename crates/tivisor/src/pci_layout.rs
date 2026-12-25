@@ -10,7 +10,7 @@ use crate::bus::{BusEditor, BusError, ConfigChange, Device, Space, StillInUse};
 use crate::config_space::Decoding;
 use crate::host_work::{HostWork, ReportedFailures, SlowOperations, Wake};
 use crate::pci::{Mmconfig, PciFunction, PciRoot, SLOTS};
-use crate::pci_state::{self, PciNotSaved, PciState};
+use crate::pci_state::{self, PciNotRestored, PciNotSaved, PciState};
 use crate::range_map::AddressRange;
 
 /// Why an update was not completed. The VM cannot continue.
@@ -42,14 +42,19 @@ pub(crate) struct PciLayout {
     /// BARs that the host refused since the last call of `take_failures`.
     failures: Vec<(BarId, io::Error)>,
     device_failures: ReportedFailures,
-    /// Where the BARs were when the VM was saved, until the first update.
-    restored: Option<Placement>,
+}
+
+/// What [`PciLayout::replace`] has done.
+struct Replaced {
+    /// The functions with BARs that respond at new addresses. They do not know it yet.
+    moved: Vec<u8>,
+    /// Whether the host refused a BAR.
+    refused: bool,
 }
 
 impl PciLayout {
-    /// Nothing is visible until the first update. That one gives priority to the BARs that
-    /// were visible in `restored`.
-    pub(crate) fn new(root: Arc<PciRoot>, restored: Option<Placement>) -> Self {
+    /// Nothing is visible until the first update.
+    pub(crate) fn new(root: Arc<PciRoot>) -> Self {
         Self {
             root,
             placement: Placement::default(),
@@ -58,8 +63,35 @@ impl PciLayout {
             bus_master_stops: [0; SLOTS],
             failures: Vec::new(),
             device_failures: ReportedFailures::default(),
-            restored,
         }
+    }
+
+    /// Makes everything visible that was in `saved`, for functions with restored registers. If
+    /// that is not possible, no function learns that it may access RAM or look at its queues.
+    /// Some can have registered BARs then, so the VM cannot be used.
+    pub(crate) fn restore(
+        root: Arc<PciRoot>,
+        editor: &mut BusEditor,
+        saved: &Placement,
+    ) -> Result<Self, PciNotRestored> {
+        let mut layout = Self::new(Arc::clone(&root));
+        let functions = functions(&root);
+        let next = placement_now(&functions, editor.map(), saved);
+        if let Some(bar) = saved.first_difference(&next) {
+            return Err(PciNotRestored::Placement(bar));
+        }
+        let mut work = HostWork::without_control();
+        let replaced = layout.replace(&functions, next, editor, &mut work.operations);
+        let replaced = replaced.expect("nothing was attached that could fail to detach");
+        if let Some((bar, error)) = layout.take_failures().into_iter().next() {
+            return Err(PciNotRestored::BarRefused {
+                bar,
+                error: error.to_string(),
+            });
+        }
+        bars_attached(&functions, &replaced);
+        layout.start_functions(&functions, &mut work);
+        Ok(layout)
     }
 
     /// Makes the VM agree with the registers of all functions, and adds to `work` what
@@ -75,12 +107,17 @@ impl PciLayout {
         let functions = functions(&root);
         self.stop_bus_masters(&functions, work);
         self.move_bars(&functions, editor, &mut work.operations)?;
-        self.start_bus_masters(&functions, work);
-        for (slot, function, _) in &functions {
+        self.start_functions(&functions, work);
+        Ok(())
+    }
+
+    /// The last part of an update, after the BARs have moved.
+    fn start_functions(&mut self, functions: &[Function], work: &mut HostWork) {
+        self.start_bus_masters(functions, work);
+        for (slot, function, _) in functions {
             let (operations, mut wait_for_io) = work.for_function(*slot);
             function.apply_registers(operations, &mut wait_for_io);
         }
-        Ok(())
     }
 
     /// The state of the bus and its functions, for saving it. No vCPU may run.
@@ -99,10 +136,6 @@ impl PciLayout {
             return Err(PciNotSaved::Changing);
         }
         pci_state::state(&self.root, &self.placement)
-    }
-
-    pub(crate) fn placement(&self) -> &Placement {
-        &self.placement
     }
 
     /// Reports a refused BAR with the next call of `take_failures`.
@@ -185,77 +218,94 @@ impl PciLayout {
         editor: &mut BusEditor,
         operations: &mut SlowOperations,
     ) -> Result<(), UpdateError> {
-        let find = |id: BarId| {
-            let mut functions = functions.iter();
-            let found = functions.find(|(slot, ..)| *slot == id.slot);
-            found.expect("a function is never removed").1
-        };
         loop {
-            let restored = self.restored.take();
-            let previous = restored.as_ref().unwrap_or(&self.placement);
-            let mut next = placement_now(functions, editor.map(), previous);
-            let mmconfig = self.root.mmconfig_enabled();
-
-            let gone = self.placement.visible_only_here(&next);
-            for &(id, _, range) in &gone {
-                let result = find(id).detach_bar(id.bar, range, operations);
-                result.map_err(|error| UpdateError::NotDetached { bar: id, error })?;
-            }
-            let mut ranges: Vec<_> = gone.iter().map(|&(_, space, r)| (space, r)).collect();
-            if self.mmconfig && !mmconfig {
-                ranges.push((Space::Memory, PCI_CONFIG));
-            }
-            if !ranges.is_empty() {
-                // This waits for accesses that still use the old places. Only then can
-                // the addresses be used for something else.
-                editor.remove(ranges)?;
-            }
-
-            let mut refused = false;
-            let mut moved = Vec::new();
-            let mut devices = Vec::new();
-            for (id, space, range) in next.visible_only_here(&self.placement) {
-                let function = find(id);
-                match function.attach_bar(id.bar, range, operations) {
-                    Ok(()) => {
-                        let function = Arc::clone(function);
-                        devices.push((space, range, Arc::new(BarDevice { function, id }) as _));
-                        if moved.last() != Some(&id.slot) {
-                            moved.push(id.slot);
-                        }
-                    }
-                    Err(error) => {
-                        refused = true;
-                        next.set_failed(id);
-                        self.failures.push((id, error));
-                    }
-                }
-            }
-            if mmconfig && !self.mmconfig {
-                let device = Arc::new(Mmconfig(Arc::clone(&self.root)));
-                devices.push((Space::Memory, PCI_CONFIG, device as _));
-            }
-            if !devices.is_empty() {
-                match editor.insert(devices) {
-                    Err(BusError::StillInUse) => return Err(UpdateError::StillInUse),
-                    result => result
-                        .expect("visible BARs do not overlap, and nothing else is in the windows"),
-                }
-            }
-            self.placement = next;
-            self.mmconfig = mmconfig;
-            for slot in moved {
-                find(BarId { slot, bar: 0 }).bars_attached();
-            }
+            let next = placement_now(functions, editor.map(), &self.placement);
+            let replaced = self.replace(functions, next, editor, operations)?;
+            bars_attached(functions, &replaced);
             // Another BAR may be able to use the place of one that was refused.
-            if !refused {
+            if !replaced.refused {
                 return Ok(());
             }
         }
     }
+
+    /// Removes the BARs that are not visible in `next`, and adds the new ones.
+    fn replace(
+        &mut self,
+        functions: &[Function],
+        mut next: Placement,
+        editor: &mut BusEditor,
+        operations: &mut SlowOperations,
+    ) -> Result<Replaced, UpdateError> {
+        let find = |id: BarId| find(functions, id.slot);
+        let mmconfig = self.root.mmconfig_enabled();
+
+        let gone = self.placement.visible_only_here(&next);
+        for &(id, _, range) in &gone {
+            let result = find(id).detach_bar(id.bar, range, operations);
+            result.map_err(|error| UpdateError::NotDetached { bar: id, error })?;
+        }
+        let mut ranges: Vec<_> = gone.iter().map(|&(_, space, r)| (space, r)).collect();
+        if self.mmconfig && !mmconfig {
+            ranges.push((Space::Memory, PCI_CONFIG));
+        }
+        if !ranges.is_empty() {
+            // This waits for accesses that still use the old places. Only then can
+            // the addresses be used for something else.
+            editor.remove(ranges)?;
+        }
+
+        let mut refused = false;
+        let mut moved = Vec::new();
+        let mut devices = Vec::new();
+        for (id, space, range) in next.visible_only_here(&self.placement) {
+            let function = find(id);
+            match function.attach_bar(id.bar, range, operations) {
+                Ok(()) => {
+                    let function = Arc::clone(function);
+                    devices.push((space, range, Arc::new(BarDevice { function, id }) as _));
+                    if moved.last() != Some(&id.slot) {
+                        moved.push(id.slot);
+                    }
+                }
+                Err(error) => {
+                    refused = true;
+                    next.set_failed(id);
+                    self.failures.push((id, error));
+                }
+            }
+        }
+        if mmconfig && !self.mmconfig {
+            let device = Arc::new(Mmconfig(Arc::clone(&self.root)));
+            devices.push((Space::Memory, PCI_CONFIG, device as _));
+        }
+        if !devices.is_empty() {
+            match editor.insert(devices) {
+                Err(BusError::StillInUse) => return Err(UpdateError::StillInUse),
+                result => {
+                    result.expect("visible BARs do not overlap, and nothing else is in the windows")
+                }
+            }
+        }
+        self.placement = next;
+        self.mmconfig = mmconfig;
+        Ok(Replaced { moved, refused })
+    }
 }
 
 type Function<'a> = (u8, &'a Arc<dyn PciFunction>, Decoding);
+
+fn find<'a>(functions: &[Function<'a>], slot: u8) -> &'a Arc<dyn PciFunction> {
+    let found = functions.iter().find(|(s, ..)| *s == slot);
+    found.expect("a function is never removed").1
+}
+
+/// Tells the functions that their BARs respond at new addresses.
+fn bars_attached(functions: &[Function], replaced: &Replaced) {
+    for &slot in &replaced.moved {
+        find(functions, slot).bars_attached();
+    }
+}
 
 /// All functions with what their registers say now.
 fn functions(root: &PciRoot) -> Vec<Function<'_>> {
@@ -277,8 +327,8 @@ fn placement_now(functions: &[Function], map: &AddressMap, previous: &Placement)
     place(&wanted(functions, &memory, &ports), previous)
 }
 
-/// Where the first update will place the BARs of functions with restored registers. This is
-/// `saved` again if that is possible (S-E6).
+/// Where [`PciLayout::restore`] will place the BARs of functions with restored registers. This
+/// is `saved` again if that is possible (S-E6).
 pub(crate) fn placement_after_restore(
     root: &PciRoot,
     map: &AddressMap,

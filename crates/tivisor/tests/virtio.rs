@@ -452,12 +452,13 @@ impl Moving {
         }
         let mut root = PciRoot::new();
         root.add(self.slot, Arc::<VirtioPci>::clone(&new)).unwrap();
-        let mut editor = DeviceBus::new(map.clone()).1;
-        let restored = root.restore(map, &state).unwrap();
-        let restored = restored.attach(&mut editor).unwrap();
+        // Before the unused VM connects it.
         if let Some(failures) = self.failures.lock().unwrap().clone() {
             new.connect(failures);
         }
+        let restored = root.restore(map, &state).unwrap();
+        let bus = restored.attach(DeviceBus::new(map.clone()).1).unwrap();
+        let (_handle, _control, restored) = Control::restored(bus);
         // From here on, the VM uses the new device.
         *self.device.lock().unwrap() = new;
         restored.resume();

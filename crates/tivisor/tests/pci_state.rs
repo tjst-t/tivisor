@@ -12,8 +12,8 @@ use tivisor::bus::{Bus, BusEditor, ConfigChange, DeviceBus};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use tivisor::control::{Control, ControlHandle, Event, Outcome};
 use tivisor::pci::{
-    BarPlacement, DeviceItem, IoCompletion, PciFunction, PciNotRestored, PciNotSaved, PciRoot,
-    PciState, Saveable, SlowOperations, StopCompletion,
+    BarPlacement, DeviceItem, FailureReporter, IoCompletion, PciFunction, PciNotRestored,
+    PciNotSaved, PciRoot, PciState, Saveable, SlowOperations, StopCompletion,
 };
 use tivisor::range_map::AddressRange;
 
@@ -51,6 +51,11 @@ struct Function {
     calls: Mutex<Vec<Call>>,
     /// Whether the host refuses every BAR.
     refuses: Arc<AtomicBool>,
+    /// The host refuses this BAR in any case.
+    refuses_bar: Mutex<Option<u8>>,
+    failures: Mutex<Option<FailureReporter>>,
+    /// Whether the device fails as soon as it may work.
+    fails: AtomicBool,
 }
 
 impl Function {
@@ -76,7 +81,7 @@ impl PciFunction for Function {
     }
     fn attach_bar(&self, bar: u8, range: AddressRange, _: &mut SlowOperations) -> io::Result<()> {
         self.note(Call::Attach(bar, range.start()));
-        if self.refuses.load(Ordering::SeqCst) {
+        if self.refuses.load(Ordering::SeqCst) || *self.refuses_bar.lock().unwrap() == Some(bar) {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         Ok(())
@@ -98,12 +103,20 @@ impl PciFunction for Function {
     fn apply_registers(&self, _: &mut SlowOperations, _: &mut dyn FnMut() -> IoCompletion) {
         self.note(Call::ApplyRegisters);
     }
+    fn connect(&self, failures: FailureReporter) {
+        self.note(Call::Other("connect"));
+        *self.failures.lock().unwrap() = Some(failures);
+    }
     fn stop(&self, stopped: StopCompletion) {
         self.note(Call::Other("stop"));
         stopped.complete();
     }
     fn resume(&self, _: &mut SlowOperations) {
         self.note(Call::Other("resume"));
+        if self.fails.load(Ordering::SeqCst) {
+            let failures = self.failures.lock().unwrap();
+            failures.as_ref().unwrap().report("it fails".into());
+        }
     }
     fn oldest_io(&self) -> Option<Instant> {
         None
@@ -170,6 +183,9 @@ impl Parts {
                 space: Mutex::new(space),
                 calls: Mutex::default(),
                 refuses: Arc::clone(&refuses),
+                refuses_bar: Mutex::default(),
+                failures: Mutex::default(),
+                fails: AtomicBool::default(),
             });
             root.add(slot, Arc::<Function>::clone(&function)).unwrap();
             function
@@ -185,12 +201,10 @@ impl Parts {
         }
     }
 
-    fn restore(mut self, state: &PciState) -> Result<(Control, Machine), PciNotRestored> {
-        self.root
-            .restore(&map(), state)?
-            .attach(&mut self.editor)?
-            .resume();
-        let (handle, control) = Control::new(self.editor);
+    fn restore(self, state: &PciState) -> Result<(Control, Machine), PciNotRestored> {
+        let restored = self.root.restore(&map(), state)?;
+        let (handle, control, devices) = Control::restored(restored.attach(self.editor)?);
+        devices.resume();
         let machine = Machine {
             bus: self.bus,
             functions: self.functions,
@@ -523,7 +537,7 @@ fn functions_are_asked_for_nothing_before_their_registers_are_complete() {
     }
     let state = machine.state();
 
-    let mut parts = Parts::new();
+    let parts = Parts::new();
     let calls = |functions: &[Arc<Function>]| -> Vec<_> {
         let calls = functions.iter().map(|f| &f.calls);
         calls
@@ -537,7 +551,7 @@ fn functions_are_asked_for_nothing_before_their_registers_are_complete() {
     assert_eq!(parts.bus.port_read(ADDRESS_PORT, &mut data), None);
     assert_eq!(data, [0xff; 4]);
 
-    let restored = restored.attach(&mut parts.editor).unwrap();
+    let bus = restored.attach(parts.editor).unwrap();
     let first = vec![
         Call::Attach(0, LOW.into()),
         Call::Attach(1, 0x1000),
@@ -547,8 +561,12 @@ fn functions_are_asked_for_nothing_before_their_registers_are_complete() {
     ];
     let others = || vec![Call::ApplyRegisters];
     assert_eq!(calls(&parts.functions), [first, others(), others()]);
+    let (_handle, _control, devices) = Control::restored(bus);
+    let connect = || vec![Call::Other("connect")];
+    let expected = [connect(), connect(), connect()];
+    assert_eq!(calls(&parts.functions), expected);
     // Last, they may work.
-    restored.resume();
+    devices.resume();
     let resume = || vec![Call::Other("resume")];
     let expected = [resume(), resume(), resume()];
     assert_eq!(calls(&parts.functions), expected);
@@ -818,6 +836,78 @@ fn a_host_that_refuses_a_bar_ends_the_restore() {
     assert_eq!(bar, BarId { slot: 31, bar: 0 });
 }
 
+/// The first work after a restore can already show that a device is broken.
+#[test]
+fn a_failure_right_after_the_restore_is_reported() {
+    let state = mixed_state();
+    let parts = Parts::new();
+    parts.functions[1].fails.store(true, Ordering::SeqCst);
+    let (mut control, machine) = parts.restore(&state).unwrap();
+    let (sender, events) = mpsc::channel();
+    control.on_event(move |event| sender.send(event).unwrap());
+    let _machine = machine.run(control);
+    let is_failure = |event: &Event| matches!(event, Event::DeviceFailed { slot: 2, .. });
+    while !is_failure(&events.recv_timeout(TIMEOUT).unwrap()) {}
+}
+
+/// The old VM can continue after a restore that fails. If the new devices had begun to work, both
+/// would do the same requests.
+#[test]
+fn no_device_works_if_the_restore_fails() {
+    let state = {
+        let machine = Machine::new();
+        let high = [
+            Config(2, bar(0), LOW + 0x4000, 4),
+            Config(2, bar(1), HIGH, 4),
+        ];
+        let ports = [Config(1, bar(1), 0x1000, 4), Config(2, bar(5), 0x1010, 4)];
+        let low = [
+            Config(1, bar(0), LOW, 4),
+            Config(31, bar(0), LOW + 0x1000, 4),
+        ];
+        for step in [high, ports, low].concat() {
+            machine.step(step);
+        }
+        for slot in [1, 2, 31] {
+            machine.step(Config(slot, COMMAND, 0b111, 1));
+        }
+        machine.state()
+    };
+    // The host refuses one BAR, whichever that is.
+    for (index, refused) in [(0, 0), (0, 1), (1, 0), (1, 5), (2, 0)] {
+        let parts = Parts::new();
+        *parts.functions[index].refuses_bar.lock().unwrap() = Some(refused);
+        let restored = parts.root.restore(&map(), &state).unwrap();
+        let error = restored.attach(parts.editor).unwrap_err();
+        let expected = BarId {
+            slot: parts.functions[index].slot,
+            bar: refused,
+        };
+        assert!(
+            matches!(error, PciNotRestored::BarRefused { bar, .. } if bar == expected),
+            "{error:?}"
+        );
+        for function in &parts.functions {
+            let calls = function.calls.lock().unwrap();
+            let only_attached = calls.iter().all(|call| matches!(call, Call::Attach(..)));
+            assert!(
+                only_attached,
+                "{expected:?}, slot {}: {calls:?}",
+                function.slot
+            );
+        }
+    }
+    // The BARs do not fit into the layout of the new VM. Then nothing is registered either.
+    let parts = Parts::new();
+    let restored = parts.root.restore(&map(), &state).unwrap();
+    let smaller = AddressMap::direct_boot(2 << 20, 40).unwrap();
+    let error = restored.attach(DeviceBus::new(smaller).1).unwrap_err();
+    assert_eq!(error, PciNotRestored::Placement(BarId { slot: 2, bar: 0 }));
+    for function in &parts.functions {
+        assert_eq!(*function.calls.lock().unwrap(), []);
+    }
+}
+
 /// The layout decides about the windows, so it must be the same in both steps.
 #[test]
 fn the_bus_needs_the_layout_that_was_checked() {
@@ -833,7 +923,7 @@ fn the_bus_needs_the_layout_that_was_checked() {
     let restored = Parts::new().root.restore(&map(), &state).unwrap();
     let smaller = AddressMap::direct_boot(2 << 20, 40).unwrap();
     let error = restored
-        .attach(&mut DeviceBus::new(smaller.clone()).1)
+        .attach(DeviceBus::new(smaller.clone()).1)
         .unwrap_err();
     let bar = BarId { slot: 2, bar: 0 };
     assert_eq!(error, PciNotRestored::Placement(bar));
@@ -841,8 +931,8 @@ fn the_bus_needs_the_layout_that_was_checked() {
     assert_eq!(error, PciNotRestored::Placement(bar));
 
     let restored = Parts::new().root.restore(&map(), &state).unwrap();
-    let mut editor = DeviceBus::new(AddressMap::new([]).unwrap()).1;
-    let error = restored.attach(&mut editor).unwrap_err();
+    let editor = DeviceBus::new(AddressMap::new([]).unwrap()).1;
+    let error = restored.attach(editor).unwrap_err();
     assert!(matches!(error, PciNotRestored::Bus(_)), "{error:?}");
 }
 

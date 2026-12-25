@@ -209,15 +209,17 @@ impl Machine {
             logs.push(log);
         }
         let (bus, mut editor) = DeviceBus::new(map.clone());
-        let restored = if let Some(Saved { pci, ram }) = saved {
+        let (handle, mut control, restored) = if let Some(Saved { pci, ram }) = saved {
             memory.write(QUEUES, ram).unwrap();
-            Some(root.restore(&map, pci)?.attach(&mut editor)?)
+            let bus = root.restore(&map, pci)?.attach(editor)?;
+            let (handle, control, restored) = Control::restored(bus);
+            (handle, control, Some(restored))
         } else {
             root.configure(&map).unwrap();
             root.attach(&mut editor).unwrap();
-            None
+            let (handle, control) = Control::new(editor);
+            (handle, control, None)
         };
-        let (handle, mut control) = Control::new(editor);
         let (sender, events) = mpsc::channel();
         control.on_event(move |event| {
             let _ = sender.send(event);
