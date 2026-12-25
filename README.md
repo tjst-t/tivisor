@@ -25,6 +25,7 @@ The specification lives in [`docs/spec/`](docs/spec/):
 | Management API | `02-management-api/` |
 | Firmware and boot integrity | `03-firmware-boot/` |
 | PCI Express, MSI-X, virtio | `04-devices/` |
+| Process isolation | `05-isolation/` |
 
 ## Roadmap
 

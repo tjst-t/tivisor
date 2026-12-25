@@ -13,7 +13,7 @@ TiVisor（x86 の IaaS 向け VMM）の、製品全体で必要になる機能�
 | 2 | ファームウェアと起動の信頼性 | 仕様書と設計案が完成（[03-firmware-boot](03-firmware-boot/README.md)）。レビュー反映済み。一部は QEMU で確認 |
 | 3 | 装置の土台とストレージ、ネットワーク | PCI Express、MSI-X、virtio、ホットプラグの仕様書と設計案が完成（[04-devices](04-devices/README.md)）。一部を除き、実機では未確認。AHCI、NVMe、CD-ROM は第 4 回で調べる |
 | 4 | 画面と操作、ゲストとの連携 | 未着手 |
-| 5 | 管理、隔離、移行、更新 | 管理 API の設計案の初版（[design.md](02-management-api/design.md)）と、1 台の VMM の API の設計（[02-vmm-socket.md](02-management-api/02-vmm-socket.md)）あり。解析は未着手 |
+| 5 | 管理、隔離、移行、更新 | 管理 API の設計案の初版（[design.md](02-management-api/design.md)）と、1 台の VMM の API の設計（[02-vmm-socket.md](02-management-api/02-vmm-socket.md)）、[プロセスの隔離](05-isolation/README.md)の設計案あり。解析は未着手 |
 | 6 | デバイスの直接割り当てと機密 VM | 未着手 |
 
 ## 2. 機能の一覧
