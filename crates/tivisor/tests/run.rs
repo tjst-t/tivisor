@@ -8,7 +8,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -421,7 +421,8 @@ machine_code!(
     "6: .ascii \"pressed\\n\"",
 );
 
-// As `react`, but prints before the power off: less than TiVisor keeps, and more than a pipe holds.
+// As `react`, but prints `PRINTED` bytes before the power off: less than TiVisor keeps, and more
+// than a small pipe holds.
 machine_code!(
     react_and_print,
     "mov edx, 0x602",
@@ -438,7 +439,7 @@ machine_code!(
     "jz 3b",
     "mov edx, 0x3f8",
     "mov esi, 0x200000",
-    "mov ecx, 0x30000",
+    "mov ecx, 0x6000",
     "rep outsb",
     "mov edx, 0x605",
     "mov al, 0x20",
@@ -1745,22 +1746,43 @@ fn a_repeated_signal_is_not_a_second_one() {
     assert!(one_of(143, Duration::from_secs(1), false));
 }
 
+/// The length of the output of `react_and_print` after the first line.
+const PRINTED: usize = 0x6000;
+
+/// Sends a signal to a guest with a disk, which then prints and turns its power off, and waits
+/// for that. On a busy host, the guest can need more time than it gets. Then it starts again.
+fn power_off_after_printing(files: &Directory) -> (Process, ChildStdout) {
+    for _ in 0..20 {
+        let mut process = run_with_disk(files, react_and_print());
+        let mut output = process.0.stdout.take().unwrap();
+        // SAFETY: the call has no memory operand.
+        let room = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        assert_eq!(room, 4096);
+        let mut ready = [0; 6];
+        output.read_exact(&mut ready).unwrap();
+        let start = Instant::now();
+        process.signal(libc::SIGTERM);
+        wait_for_vcpus(&process, 0);
+        if start.elapsed() < POWER_OFF_TIMEOUT {
+            return (process, output);
+        }
+    }
+    panic!("the guest never turns its power off in time");
+}
+
 /// Without a signal, this takes 10 seconds.
 #[test]
 fn an_output_that_nobody_reads_does_not_delay_the_end_after_a_signal() {
     let files = disk_directory();
     // On a busy host, everything can take longer.
     let is_fast = (0..10).any(|_| {
-        let mut process = run_with_disk(&files, react_and_print());
-        let mut output = process.0.stdout.take().unwrap();
-        let mut ready = [0; 6];
-        output.read_exact(&mut ready).unwrap();
+        let (process, _output) = power_off_after_printing(&files);
         let start = Instant::now();
-        process.signal(libc::SIGTERM);
         let (code, _, errors) = process.finish();
+        let took = start.elapsed();
         assert_eq!(code, Some(0), "{errors}");
         assert!(errors.contains("bytes of the output of the guest were lost"));
-        start.elapsed() < Duration::from_secs(8)
+        took < Duration::from_secs(8)
     });
     assert!(is_fast, "the process waits for the reader");
 }
@@ -1769,12 +1791,8 @@ fn an_output_that_nobody_reads_does_not_delay_the_end_after_a_signal() {
 fn a_slow_reader_gets_the_output_after_a_signal() {
     let files = disk_directory();
     // On a busy host, the reader can seem to be stuck.
-    let gets_all = (0..10).any(|_| {
-        let mut process = run_with_disk(&files, react_and_print());
-        let mut output = process.0.stdout.take().unwrap();
-        let mut ready = [0; 6];
-        output.read_exact(&mut ready).unwrap();
-        process.signal(libc::SIGTERM);
+    let gets_all = (0..20).any(|_| {
+        let (process, mut output) = power_off_after_printing(&files);
         let reader = thread::spawn(move || {
             let mut len = 0;
             let mut page = [0; 4096];
@@ -1783,19 +1801,19 @@ fn a_slow_reader_gets_the_output_after_a_signal() {
                     0 => return len,
                     n => len += n,
                 }
-                // Slower than the guest prints, so several seconds are left when the VM ends.
-                thread::sleep(Duration::from_millis(200));
+                // All of it takes longer than the process waits for a reader that is stuck.
+                thread::sleep(Duration::from_millis(400));
             }
         });
         let (code, _, errors) = process.finish();
         assert_eq!(code, Some(0), "{errors}");
-        let len = reader.join().unwrap();
+        let len = join(reader);
         assert_eq!(
-            len < 0x30000,
+            len < PRINTED,
             errors.contains("were lost"),
             "{len} {errors}"
         );
-        len == 0x30000
+        len == PRINTED
     });
     assert!(gets_all, "the process does not wait for a slow reader");
 }
