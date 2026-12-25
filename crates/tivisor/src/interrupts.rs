@@ -264,6 +264,12 @@ impl Interrupts {
         StoppedInterrupts(self.clone())
     }
 
+    /// Whether a [`StoppedInterrupts`] exists.
+    #[cfg(test)]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.0.shared.lock().stops != 0
+    }
+
     /// Sends a message of a device. It is lost if it is not a valid interrupt or if no
     /// vCPU accepts it, as in a real machine. Returns whether a vCPU accepted it.
     ///

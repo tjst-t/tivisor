@@ -823,4 +823,28 @@ mod tests {
         let vm = restore().unwrap().commit().unwrap();
         assert_eq!(vm.restored.ram.allocation, RamAllocation::Prepared);
     }
+
+    /// Without this, a level-triggered interrupt that had no receiver would never come again.
+    #[test]
+    fn interrupts_are_tried_again_only_after_the_start() {
+        let (state, ram) = saved_vm();
+        let config = RestoreConfig {
+            ram: &ram,
+            ram_allocation: RamAllocation::OnDemand,
+            max_ram: RAM,
+            serial: Box::new(io::sink()),
+            add_devices: &mut |_, _, _| Ok(()),
+        };
+        let vm = PreparedVm::new(&Host::open().unwrap(), state, config, &|| false);
+        let vm = vm.unwrap().commit().unwrap();
+        assert!(vm.vm().interrupts().is_stopped());
+        let RunningVm {
+            vcpus, control, vm, ..
+        } = vm.start().unwrap();
+        assert!(!vm.interrupts().is_stopped());
+        thread::scope(|scope| {
+            scope.spawn(|| control.run());
+            vcpus.end(TIMEOUT).unwrap();
+        });
+    }
 }
