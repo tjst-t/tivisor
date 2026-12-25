@@ -956,7 +956,7 @@ fn a_failed_flush_reaches_the_guest() {
 fn failed_writes_wait_for_the_operator() {
     let host = FakeHost::new(DIRECT);
     let disk = host.disk(DiskOptions::default());
-    let (machine, _) = machine(&[&disk]);
+    let (machine, mut devices) = machine(&[&disk]);
     for features in [0, FLUSH_FEATURE] {
         host.calls();
         let mut driver = Driver::new(machine.first(), features);
@@ -969,8 +969,11 @@ fn failed_writes_wait_for_the_operator() {
         }
         driver.send(0, WRITE, 0, &[3; 1024]);
         wait_until("the failure", || disk.is_waiting());
-        // Nothing else begins, whatever the guest does.
         host.lock().longest = usize::MAX;
+        // Before the failure, the device thread may have decided to take one more request. The
+        // guest cannot tell that from a request that came earlier. The stop waits for the thread.
+        drop(devices.stop(TIMEOUT).unwrap());
+        // Nothing else begins, whatever the guest does.
         driver.send(1, FLUSH, 0, &[]);
         driver.receive(2, READ, 0, 512);
         std::thread::sleep(WATCH);
@@ -1012,6 +1015,113 @@ fn failed_writes_wait_for_the_operator() {
         panic!("no event");
     };
     assert!(error.starts_with("cannot write to the disk: "), "{error}");
+}
+
+/// A request that the guest sends before it knows the end of a write can overtake the write, also
+/// if the write fails. The success of a flush then says nothing about the write, which has no
+/// result yet.
+#[test]
+fn a_flush_does_not_hide_a_failed_write() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions::default());
+    let (machine, mut devices) = machine(&[&disk]);
+    let _unblock = unblock_at_the_end(&host);
+    for (value, features, flush_ends_first) in [
+        (3, 0, true),
+        (4, 0, false),
+        (5, FLUSH_FEATURE, true),
+        (6, FLUSH_FEATURE, false),
+    ] {
+        let mut driver = Driver::new(machine.first(), features);
+        host.block();
+        driver.send(0, WRITE, 0, &[value; 1024]);
+        driver.send(1, FLUSH, 0, &[]);
+        wait_until("both", || host.lock().blocked == 2);
+        host.lock().errors.push_back(Some(libc::EIO));
+        if flush_ends_first {
+            host.block_only(|call| call != Call::Flush);
+            assert_eq!(driver.wait(), (1, OK, 1));
+            host.unblock();
+            wait_until("the failure", || disk.is_waiting());
+        } else {
+            host.block_flushes();
+            wait_until("the failure", || disk.is_waiting());
+            host.unblock();
+            assert_eq!(driver.wait(), (1, OK, 1));
+        }
+        drop(devices.stop(TIMEOUT).unwrap());
+        let mut calls = [Call::Flush, Call::Write(0, 1024)];
+        if !flush_ends_first {
+            calls.reverse();
+        }
+        assert_eq!(host.calls(), calls);
+        // The next one waits, as the write does.
+        driver.send(1, FLUSH, 0, &[]);
+        std::thread::sleep(WATCH);
+        assert_eq!(host.calls(), []);
+        assert_eq!((driver.queue.used_index(), driver.status(0)), (1, 0xaa));
+        assert_ne!(host.content()[..1024], [value; 1024]);
+        assert!(disk.retry());
+        let mut ends = [driver.wait(), driver.wait()];
+        ends.sort_unstable();
+        assert_eq!(ends, [(0, OK, 1), (1, OK, 1)]);
+        if features == FLUSH_FEATURE {
+            driver.send(1, FLUSH, 0, &[]);
+            assert_eq!(driver.result(), (OK, 1));
+        }
+        // Without flushes, the end of the write is the promise.
+        assert_eq!(host.durable()[..1024], [value; 1024]);
+        host.calls();
+        driver.device.reset();
+    }
+}
+
+/// As soon as the guest knows the end of a write, it can write to the same place again. No later
+/// attempt brings the old data back.
+#[test]
+fn a_failed_write_is_not_repeated_after_its_end() {
+    const COUNT: u16 = THREADS as u16;
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions::default());
+    let (machine, mut devices) = machine(&[&disk]);
+    let _unblock = unblock_at_the_end(&host);
+    for (turn, features) in (0..10_u8).zip([0, FLUSH_FEATURE].into_iter().cycle()) {
+        let mut driver = Driver::new(machine.first(), features);
+        let (old, new) = (2 * turn + 1, 2 * turn + 2);
+        // All of them fail, and return to the queue in any order.
+        host.block();
+        for n in 0..COUNT {
+            driver.send(n, WRITE, n.into(), &[old; 512]);
+        }
+        wait_until("all threads", || host.lock().blocked == THREADS);
+        host.lock().full = true;
+        host.unblock();
+        wait_until("the failure", || disk.is_waiting());
+        drop(devices.stop(TIMEOUT).unwrap());
+        assert_eq!(driver.queue.used_index(), 0);
+        assert_eq!(host.calls().len(), THREADS);
+        host.lock().full = false;
+        assert!(disk.retry());
+        for _ in 0..2 * COUNT {
+            let (n, status, _) = driver.wait();
+            assert_eq!(status, OK, "{n}");
+            if n < COUNT {
+                driver.send(n + COUNT, WRITE, n.into(), &[new; 512]);
+            }
+        }
+        // Anything left in the queue would begin before this one. The stop waits for its end.
+        assert!(!disk.retry());
+        driver.receive(2 * COUNT, READ, 0, 512);
+        assert_eq!(driver.wait(), (2 * COUNT, OK, 513));
+        drop(devices.stop(TIMEOUT).unwrap());
+        assert_eq!(driver.queue.used_index(), 2 * COUNT + 1);
+        let len = usize::from(COUNT) * 512;
+        assert_eq!(host.content()[..len], vec![new; len]);
+        let calls = host.calls();
+        let writes = calls.iter().filter(|call| matches!(call, Call::Write(..)));
+        assert_eq!(writes.count(), 2 * usize::from(COUNT));
+        driver.device.reset();
+    }
 }
 
 /// The operator can remove each of these causes, and learns which one it is.
