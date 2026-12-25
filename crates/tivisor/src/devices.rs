@@ -6,6 +6,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::blockers::DeviceFacts;
 use crate::control::Control;
 use crate::host_work::{SlowOperations, StopCompletion, StopResult};
 use crate::pci::{PciFunction, PciRoot};
@@ -16,6 +17,7 @@ use crate::pci::{PciFunction, PciRoot};
 ///
 /// This does not keep the VM alive. Each VM has other devices, also after a reset
 /// ([`Control::devices`](crate::control::Control::devices)).
+#[derive(Clone)]
 pub struct Devices(Option<Weak<PciRoot>>);
 
 /// A device that did not stop in time.
@@ -124,6 +126,21 @@ impl Devices {
             }
         }
         Ok(stopped)
+    }
+
+    /// What can prevent a save. This stops and changes nothing, and does not wait. Empty if the VM
+    /// has no devices or has ended.
+    pub(crate) fn facts(&self) -> Vec<DeviceFacts> {
+        let mut facts = Vec::new();
+        // Fails only if the VM has ended.
+        let _ = self.for_each(|slot, function| {
+            facts.push(DeviceFacts {
+                slot,
+                is_saveable: function.saveable().is_some(),
+                oldest_io: function.oldest_io(),
+            });
+        });
+        facts
     }
 
     /// Whether both are the devices of the same VM.

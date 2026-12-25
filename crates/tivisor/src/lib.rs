@@ -24,6 +24,7 @@ pub mod address_map;
 mod aml;
 pub mod api;
 pub mod bars;
+pub mod blockers;
 pub mod bus;
 pub mod clock;
 pub mod config_space;

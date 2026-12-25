@@ -9,6 +9,7 @@ use std::sync::mpsc::Receiver;
 
 use super::long::{Endless, endless};
 use super::*;
+use crate::blockers::{Blocker, Code, IO_LIMIT};
 use crate::control::ResetReason;
 use crate::linux;
 use crate::machine::{Config, End, Machine, MachineError, MachineHandle, VmState};
@@ -125,6 +126,18 @@ impl Guest {
         self.port.reads.load(Ordering::SeqCst)
     }
 
+    /// Whether I/O of the disk prevents a save, and since when.
+    fn late_io(&self, limit: Duration) -> Option<Instant> {
+        let blockers = self.handle.blockers(limit);
+        let late: Vec<Blocker> = blockers
+            .into_iter()
+            .filter(|b| b.code == Code::IoNotFinished)
+            .collect();
+        let first = late.first()?;
+        assert_eq!((late.len(), first.slot), (1, Some(SLOT)));
+        Some(first.since.unwrap())
+    }
+
     fn assert_paused(&self) {
         let reads = self.reads();
         std::thread::sleep(WATCH);
@@ -191,6 +204,40 @@ fn a_long_request_continues_during_a_pause() {
     assert!(guest.handle.end());
     let end = guest.result.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(end.unwrap(), End::Requested);
+}
+
+/// The operator learns which I/O does not end, and since when, without a stop. The limit is
+/// shorter than for a save.
+#[test]
+fn io_that_does_not_end_prevents_a_save() {
+    let before = Instant::now();
+    let guest = Guest::start();
+    guest.wait_for_request();
+    let after = Instant::now();
+    for is_paused in [false, true] {
+        if is_paused {
+            guest.handle.pause(TIMEOUT).unwrap();
+        }
+        assert_eq!(guest.late_io(Duration::MAX), None);
+        wait_until("the limit", || guest.late_io(WATCH).is_some());
+        let since = guest.late_io(WATCH).unwrap();
+        assert!((before..=after).contains(&since) && since.elapsed() > WATCH);
+    }
+    // Nothing was changed, so the I/O can still end.
+    assert_eq!(guest.host.calls(), 1);
+    guest.host.open.store(true, Ordering::SeqCst);
+    wait_until("the end of the request", || {
+        guest.late_io(Duration::ZERO).is_none()
+    });
+    assert_eq!(guest.host.sum(), LEN);
+
+    // The device of the next VM is another one.
+    guest.handle.reset().unwrap();
+    guest.handle.resume(TIMEOUT).unwrap();
+    guest.wait_for_request();
+    wait_until("the I/O", || guest.late_io(Duration::ZERO).is_some());
+    assert!(guest.late_io(Duration::ZERO).unwrap() > after);
+    assert!(guest.late_io(IO_LIMIT).is_none() || after.elapsed() > IO_LIMIT);
 }
 
 /// Every way to the next VM, in different orders.

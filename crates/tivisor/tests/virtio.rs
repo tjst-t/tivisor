@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tivisor::address_map::AddressMap;
+use tivisor::blockers::IO_LIMIT;
 use tivisor::bus::{ConfigChange, DeviceBus};
 use tivisor::config_space::Decoding;
 use tivisor::control::{Control, Event, ResetReason};
@@ -811,6 +812,13 @@ impl Driver {
         }
     }
 
+    fn status(&self, guest: &mut Remote) -> u32 {
+        for (at, value) in [(8, 0x14), (12, 1)] {
+            self.config_write(guest, self.window + at, value);
+        }
+        self.config_read(guest, self.window + 16) & 0xff
+    }
+
     fn move_bar(&self, guest: &mut Remote, bar: u32) {
         self.config_write(guest, Self::BAR, bar);
         self.config_write(guest, Self::BAR + 4, 0);
@@ -859,6 +867,45 @@ impl Driver {
         });
         assert!(!reaches, "the device is still at {bar:#x}");
     }
+}
+
+/// The guest could otherwise prevent the maintenance of the host (S-Q5).
+#[test]
+fn a_device_that_needs_a_reset_does_not_prevent_a_save() {
+    const BAR: u32 = 0xc000_0000;
+    const NEEDS_RESET: u32 = 1 << 6;
+    let mut guest = Remote::start(Remote::create(
+        1,
+        0,
+        Box::new(|vm, root, _| {
+            let device = VirtioPci::rng(vm, &DeviceThread::new()?)?;
+            root.add(3, device)?;
+            Ok(())
+        }),
+    ));
+    guest.wait_for_start();
+    let mut driver = Driver::start(&mut guest, 3, BAR);
+    driver.use_at(&mut guest, BAR);
+    let blockers = |guest: &Remote| [Duration::ZERO, IO_LIMIT].map(|l| guest.handle.blockers(l));
+    assert_eq!(blockers(&guest), [[], []]);
+    assert_eq!(driver.status(&mut guest) & NEEDS_RESET, 0);
+
+    // The next request begins with a descriptor that does not exist.
+    guest.write(driver.queue + Driver::AVAILABLE + 4, 0xffff_ffff);
+    driver.offer(&mut guest);
+    Driver::notify(&mut guest, BAR);
+    let event = guest.event().0;
+    assert!(
+        matches!(event, Event::DeviceFailed { slot: 3, .. }),
+        "{event:?}"
+    );
+    assert_ne!(driver.status(&mut guest) & NEEDS_RESET, 0);
+    assert_eq!(blockers(&guest), [[], []]);
+    // The same for a paused VM, which is what a save looks at.
+    guest.handle.pause(TIMEOUT).unwrap();
+    assert_eq!(blockers(&guest), [[], []]);
+    guest.handle.end();
+    assert_eq!(guest.join().1.unwrap(), End::Requested);
 }
 
 /// KVM takes the notifications at the new place and no longer at the old one, also when

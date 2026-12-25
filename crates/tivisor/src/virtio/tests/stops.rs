@@ -976,3 +976,65 @@ fn requests_that_end_in_the_stop_wait_for_access_to_ram() {
     );
     wait_until("the interrupt", || !device.messages().is_empty());
 }
+
+/// Only what the kernel has counts, and not what waits in the device or for the guest.
+#[test]
+fn the_oldest_io_is_known_without_a_stop() {
+    let (machine, state, devices) = two_devices();
+    let oldest = || {
+        let facts = devices.facts();
+        let slots: Vec<_> = facts.iter().map(|f| f.slot).collect();
+        assert_eq!(slots, [0, SLOT, SLOT + 1]);
+        assert!(facts.iter().all(|f| f.is_saveable));
+        assert_eq!([facts[0].oldest_io, facts[2].oldest_io], [None; 2]);
+        facts[1].oldest_io
+    };
+    let device = machine.first();
+    let mut guest = Guest::new(device);
+    assert_eq!(oldest(), None);
+
+    // The limit of the disk is reached.
+    state.limited.store(true, Ordering::SeqCst);
+    guest.offer(1);
+    wait_until("the request", || state.waiting.lock().unwrap().len() == 1);
+    assert_eq!(oldest(), None);
+    state.limited.store(false, Ordering::SeqCst);
+
+    let before = Instant::now();
+    guest.offer(1);
+    wait_until("both requests", || state.in_flight() == 2);
+    let first = oldest().unwrap();
+    assert!(first > before && first < Instant::now());
+    state.finish_one();
+    // The other one can have begun at the same time.
+    assert!(oldest().unwrap() >= first);
+
+    // The device has failed, but the kernel still works. The queues do not exist any more.
+    state.panic_in("process");
+    device.notify(0);
+    wait_until("the failure", || device.status() & NEEDS_RESET != 0);
+    assert!(oldest().is_some());
+    state.finish_one();
+    assert_eq!(oldest(), None);
+    state.panic_in(None);
+
+    // The guest does not let the device write the result.
+    device.reset();
+    let mut guest = Guest::new(device);
+    guest.offer(1);
+    wait_until("the request", || state.in_flight() == 1);
+    std::thread::scope(|scope| {
+        let turn_off = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
+        wait_until("the bus master", || {
+            machine.functions[0].io_for_test().wants_end()
+        });
+        assert!(oldest().is_some());
+        state.finish_one();
+        turn_off.join().unwrap();
+    });
+    assert_eq!(guest.queue.used_index(), 0);
+    assert_eq!(oldest(), None);
+
+    machine.end();
+    assert_eq!(devices.facts(), []);
+}

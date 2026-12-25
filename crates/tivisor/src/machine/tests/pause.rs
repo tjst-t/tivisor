@@ -611,7 +611,7 @@ fn a_pause_that_takes_too_long_is_withdrawn() {
     assert_eq!(vm.handle.state(), VmState::Running);
     {
         let state = vm.handle.0.lock();
-        assert!(state.hold == Hold::No && !state.operating);
+        assert!(state.hold == Hold::No && state.operating.is_none());
     }
     // From now on, the device blocks nobody.
     vm.next = None;
@@ -1087,7 +1087,7 @@ fn requests_during_a_reset(ends_during_build: bool) {
     let resume_elsewhere = || {
         let for_thread = handle.clone();
         let thread = thread::spawn(move || for_thread.resume(TIMEOUT));
-        wait_until("the resume waits", || handle.0.lock().operating);
+        wait_until("the resume waits", || handle.0.lock().operating.is_some());
         thread
     };
 

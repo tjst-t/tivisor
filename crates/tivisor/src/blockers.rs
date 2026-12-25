@@ -1,0 +1,470 @@
+//! Why a VM cannot be saved or migrated now (chapter 6.4 of
+//! `docs/spec/02-management-api/design.md`).
+//!
+//! [`MachineHandle::blockers`](crate::machine::MachineHandle::blockers) returns the list. This
+//! module has the rules and only knows values. The start of a save applies the same rules to new
+//! values, and does not rely on an earlier list.
+//!
+//! What the guest can cause alone is not in the list, or it could prevent the maintenance of the
+//! host: a virtio device in the state NEEDS_RESET, I/O that takes less than the limit, and
+//! results that the guest does not let the device write to its rings (S-Q5).
+
+use std::time::{Duration, Instant};
+
+use crate::machine::VmState;
+
+/// How long the I/O of a device can take before it counts as [`Code::IoNotFinished`], unless the
+/// caller has a shorter limit. This is the time that a save waits for the devices (D-37).
+pub const IO_LIMIT: Duration = Duration::from_secs(30);
+
+/// A reason. More can follow. Whoever does not know one looks at its [`Kind`].
+///
+/// Only [`Self::Busy`], [`Self::IoNotFinished`], [`Self::VmFailed`], [`Self::VmNotResumed`] and
+/// [`Self::DeviceStateNotSaveable`] are looked for yet. The parts that cause the others do not
+/// exist or do not report them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Code {
+    /// Another operation is not finished.
+    Busy,
+    /// I/O of a device takes longer than the limit.
+    IoNotFinished,
+    /// The device was removed, but still exists because of its I/O (S-H3).
+    DevicePendingDestroy,
+    /// A command of the TPM takes longer than a migration can wait (S-P2).
+    TpmCommandNotFinished,
+    /// The record of who may run the VM cannot be read (D-20).
+    OwnershipRecordUnavailable,
+    /// It is not known which side of a migration may run the VM (S-L4, S-R3).
+    HandoverUnknown,
+    /// The disk keeps requests that have failed, until the operator lets it continue (S-J5).
+    FailedIoHeld,
+    /// The TPM has failed (S-P2, D-21).
+    TpmFault,
+    /// The UEFI variables have failed (S-F7, D-21).
+    UefiVarsFault,
+    /// The VM is in the state [`VmState::Failed`].
+    VmFailed,
+    /// The VM is in the state [`VmState::Prepared`].
+    VmNotResumed,
+    /// Nobody tells which RAM the device changes (S-U4, D-34).
+    DeviceNoDirtyLog,
+    /// The host could not tell the frequency of its TSC when the VM was created (S-T2).
+    TscFrequencyUnknown,
+    /// The device cannot return its state.
+    DeviceStateNotSaveable,
+}
+
+/// How a reason can go away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// It can go away without an operation on the VM.
+    Temporary,
+    /// The operator has to do something.
+    NeedsAction,
+    /// It stays as long as the VM has this configuration.
+    Configuration,
+}
+
+/// What a reason prevents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Operation {
+    /// Saving the VM.
+    Save,
+    /// Moving the VM to another host while it runs.
+    Migrate,
+}
+
+/// What the operator can do about a reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Remedy {
+    /// Wait.
+    Wait,
+    /// Cancel the job that is in the way.
+    CancelJob,
+    /// Check the storage, or whatever else the I/O needs.
+    CheckStorage,
+    /// Resume the VM.
+    Resume,
+    /// Reset the VM.
+    Reset,
+    /// Try the start or the restore again.
+    RetryStart,
+    /// Decide with the record which side of the migration continues (S-R3).
+    ResolveOwnership,
+    /// Use another backend for the device.
+    ReplaceBackend,
+    /// Remove the device.
+    Detach,
+    /// Give up the restored VM.
+    Discard,
+    /// End the VM. It can then start on another host.
+    Terminate,
+}
+
+impl Code {
+    /// The name in the API.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::IoNotFinished => "io_not_finished",
+            Self::DevicePendingDestroy => "device_pending_destroy",
+            Self::TpmCommandNotFinished => "tpm_command_not_finished",
+            Self::OwnershipRecordUnavailable => "ownership_record_unavailable",
+            Self::HandoverUnknown => "handover_unknown",
+            Self::FailedIoHeld => "failed_io_held",
+            Self::TpmFault => "tpm_fault",
+            Self::UefiVarsFault => "uefi_vars_fault",
+            Self::VmFailed => "vm_failed",
+            Self::VmNotResumed => "vm_not_resumed",
+            Self::DeviceNoDirtyLog => "device_no_dirty_log",
+            Self::TscFrequencyUnknown => "tsc_frequency_unknown",
+            Self::DeviceStateNotSaveable => "device_state_not_saveable",
+        }
+    }
+
+    /// How this can go away.
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::Busy
+            | Self::IoNotFinished
+            | Self::DevicePendingDestroy
+            | Self::TpmCommandNotFinished
+            | Self::OwnershipRecordUnavailable => Kind::Temporary,
+            Self::HandoverUnknown
+            | Self::FailedIoHeld
+            | Self::TpmFault
+            | Self::UefiVarsFault
+            | Self::VmFailed
+            | Self::VmNotResumed => Kind::NeedsAction,
+            Self::DeviceNoDirtyLog | Self::TscFrequencyUnknown | Self::DeviceStateNotSaveable => {
+                Kind::Configuration
+            }
+        }
+    }
+
+    /// What this prevents.
+    pub fn operations(self) -> &'static [Operation] {
+        match self {
+            Self::TpmCommandNotFinished
+            | Self::OwnershipRecordUnavailable
+            | Self::VmNotResumed
+            | Self::DeviceNoDirtyLog => &[Operation::Migrate],
+            Self::Busy
+            | Self::IoNotFinished
+            | Self::DevicePendingDestroy
+            | Self::HandoverUnknown
+            | Self::FailedIoHeld
+            | Self::TpmFault
+            | Self::UefiVarsFault
+            | Self::VmFailed
+            | Self::TscFrequencyUnknown
+            | Self::DeviceStateNotSaveable => &[Operation::Save, Operation::Migrate],
+        }
+    }
+
+    /// What can be done about this. The first one is what to try first.
+    pub fn remedies(self) -> &'static [Remedy] {
+        use Remedy::*;
+        match self {
+            // Pausing and resuming are no jobs, so they cannot be canceled, but they have a limit.
+            Self::Busy => &[Wait],
+            Self::IoNotFinished | Self::DevicePendingDestroy => &[Wait, CheckStorage, Terminate],
+            Self::TpmCommandNotFinished => &[Wait, Terminate],
+            // Not the end of the VM: without the record, it could not start anywhere.
+            Self::OwnershipRecordUnavailable => &[Wait],
+            Self::HandoverUnknown => &[ResolveOwnership],
+            Self::FailedIoHeld => &[CheckStorage, Resume, Reset],
+            Self::TpmFault | Self::UefiVarsFault => &[Reset, RetryStart],
+            Self::VmFailed => &[Reset, Terminate],
+            Self::VmNotResumed => &[Resume, Discard],
+            Self::DeviceNoDirtyLog => &[ReplaceBackend, Terminate],
+            Self::TscFrequencyUnknown => &[Terminate],
+            // No device can be removed yet.
+            Self::DeviceStateNotSaveable => &[Terminate],
+        }
+    }
+}
+
+impl Kind {
+    /// The name in the API.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Temporary => "temporary",
+            Self::NeedsAction => "needs_action",
+            Self::Configuration => "configuration",
+        }
+    }
+}
+
+impl Operation {
+    /// The name in the API.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Save => "save",
+            Self::Migrate => "migrate",
+        }
+    }
+}
+
+impl Remedy {
+    /// The name in the API.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::CancelJob => "cancel_job",
+            Self::CheckStorage => "check_storage",
+            Self::Resume => "resume",
+            Self::Reset => "reset",
+            Self::RetryStart => "retry_start",
+            Self::ResolveOwnership => "resolve_ownership",
+            Self::ReplaceBackend => "replace_backend",
+            Self::Detach => "detach",
+            Self::Discard => "discard",
+            Self::Terminate => "terminate",
+        }
+    }
+}
+
+/// One reason why the VM cannot be saved or migrated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Blocker {
+    /// The reason. It also tells the kind, the operations and the remedies.
+    pub code: Code,
+    /// The PCI slot of the device. `None` if this is about the whole VM.
+    pub slot: Option<u8>,
+    /// When this began. For [`Code::IoNotFinished`], this is when the oldest I/O began. `None` if
+    /// it is not known, or if it was so from the start.
+    pub since: Option<Instant>,
+}
+
+/// What the rules need to know about a VM.
+#[derive(Debug, Clone)]
+pub(crate) struct Facts {
+    pub(crate) state: VmState,
+    /// Since when it is in this state, if that is known.
+    pub(crate) state_since: Option<Instant>,
+    /// When the operation began that is not finished. An operation that asks for itself leaves
+    /// itself out.
+    pub(crate) busy_since: Option<Instant>,
+    /// Empty while there is no VM, for example during a reset.
+    pub(crate) devices: Vec<DeviceFacts>,
+}
+
+/// What the rules need to know about a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeviceFacts {
+    pub(crate) slot: u8,
+    pub(crate) is_saveable: bool,
+    /// When its oldest I/O began.
+    pub(crate) oldest_io: Option<Instant>,
+}
+
+impl Facts {
+    /// All reasons at the time `now`: first those of the whole VM, and then those of each device.
+    /// I/O counts if it takes longer than `io_limit`.
+    pub(crate) fn blockers(&self, io_limit: Duration, now: Instant) -> Vec<Blocker> {
+        let by_state = match self.state {
+            // There is nothing to save or to migrate.
+            VmState::NotStarted | VmState::Ended => return Vec::new(),
+            VmState::Prepared => Some(Code::VmNotResumed),
+            VmState::Failed => Some(Code::VmFailed),
+            VmState::Running | VmState::Paused => None,
+        };
+        let of_vm = |code, since| Blocker {
+            code,
+            slot: None,
+            since,
+        };
+        let mut blockers = Vec::new();
+        blockers.extend(by_state.map(|code| of_vm(code, self.state_since)));
+        blockers.extend(self.busy_since.map(|since| of_vm(Code::Busy, Some(since))));
+        for device in &self.devices {
+            let slot = Some(device.slot);
+            let since = device.oldest_io;
+            if since.is_some_and(|since| now.saturating_duration_since(since) > io_limit) {
+                let code = Code::IoNotFinished;
+                blockers.push(Blocker { code, slot, since });
+            }
+            if !device.is_saveable {
+                let code = Code::DeviceStateNotSaveable;
+                let since = None;
+                blockers.push(Blocker { code, slot, since });
+            }
+        }
+        blockers
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::Action;
+
+    const MOMENT: Duration = Duration::from_nanos(1);
+
+    fn facts(state: VmState) -> Facts {
+        Facts {
+            state,
+            state_since: None,
+            busy_since: None,
+            devices: Vec::new(),
+        }
+    }
+
+    fn device(slot: u8, oldest_io: Option<Instant>) -> DeviceFacts {
+        DeviceFacts {
+            slot,
+            is_saveable: true,
+            oldest_io,
+        }
+    }
+
+    fn blocker(code: Code, slot: Option<u8>, since: Option<Instant>) -> Blocker {
+        Blocker { code, slot, since }
+    }
+
+    /// The table in 6.4, with the remedies that exist.
+    #[test]
+    fn every_code_is_in_the_table() {
+        const TABLE: &str = "
+            busy | temporary | save migrate | wait
+            io_not_finished | temporary | save migrate | wait check_storage terminate
+            device_pending_destroy | temporary | save migrate | wait check_storage terminate
+            tpm_command_not_finished | temporary | migrate | wait terminate
+            ownership_record_unavailable | temporary | migrate | wait
+            handover_unknown | needs_action | save migrate | resolve_ownership
+            failed_io_held | needs_action | save migrate | check_storage resume reset
+            tpm_fault | needs_action | save migrate | reset retry_start
+            uefi_vars_fault | needs_action | save migrate | reset retry_start
+            vm_failed | needs_action | save migrate | reset terminate
+            vm_not_resumed | needs_action | migrate | resume discard
+            device_no_dirty_log | configuration | migrate | replace_backend terminate
+            tsc_frequency_unknown | configuration | save migrate | terminate
+            device_state_not_saveable | configuration | save migrate | terminate";
+        use Code::*;
+        let codes = [
+            Busy,
+            IoNotFinished,
+            DevicePendingDestroy,
+            TpmCommandNotFinished,
+            OwnershipRecordUnavailable,
+            HandoverUnknown,
+            FailedIoHeld,
+            TpmFault,
+            UefiVarsFault,
+            VmFailed,
+            VmNotResumed,
+            DeviceNoDirtyLog,
+            TscFrequencyUnknown,
+            DeviceStateNotSaveable,
+        ];
+        let rows = codes.map(|code| {
+            let operations: Vec<_> = code.operations().iter().map(|o| o.name()).collect();
+            let remedies: Vec<_> = code.remedies().iter().map(|r| r.name()).collect();
+            let (name, kind) = (code.name(), code.kind().name());
+            let (operations, remedies) = (operations.join(" "), remedies.join(" "));
+            format!("{name} | {kind} | {operations} | {remedies}")
+        });
+        let table: Vec<_> = TABLE.trim().lines().map(str::trim).collect();
+        assert_eq!(rows.as_slice(), table);
+        // No code uses these yet.
+        let others = [Remedy::CancelJob, Remedy::Detach].map(Remedy::name);
+        assert_eq!(others, ["cancel_job", "detach"]);
+    }
+
+    #[test]
+    fn a_state_that_refuses_a_save_is_a_reason() {
+        use VmState::*;
+        let since = Some(Instant::now());
+        for state in [NotStarted, Prepared, Running, Paused, Failed, Ended] {
+            let mut facts = facts(state);
+            facts.state_since = since;
+            let expected = match state {
+                Prepared => vec![blocker(Code::VmNotResumed, None, since)],
+                Failed => vec![blocker(Code::VmFailed, None, since)],
+                _ => vec![],
+            };
+            let blockers = facts.blockers(IO_LIMIT, Instant::now());
+            assert_eq!(blockers, expected, "{state:?}");
+            // The rules of S-L5 are the same, unless there is no VM.
+            let refuses = |b: &Blocker| b.code.operations().contains(&Operation::Save);
+            let exists = !matches!(state, NotStarted | Ended);
+            assert_eq!(
+                blockers.iter().any(refuses),
+                exists && !state.allows(Action::Save),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operation_is_a_reason_until_it_ends() {
+        let since = Instant::now();
+        let mut facts = facts(VmState::Paused);
+        facts.busy_since = Some(since);
+        let busy = blocker(Code::Busy, None, Some(since));
+        assert_eq!(facts.blockers(IO_LIMIT, since), [busy]);
+        facts.busy_since = None;
+        assert_eq!(facts.blockers(IO_LIMIT, since), []);
+    }
+
+    #[test]
+    fn io_is_a_reason_only_after_the_limit() {
+        let since = Instant::now();
+        let mut facts = facts(VmState::Running);
+        facts.devices = vec![device(2, None), device(3, Some(since))];
+        let late = [blocker(Code::IoNotFinished, Some(3), Some(since))];
+        for limit in [IO_LIMIT, Duration::ZERO] {
+            assert_eq!(facts.blockers(limit, since + limit), []);
+            assert_eq!(facts.blockers(limit, since + limit + MOMENT), late);
+        }
+        assert_eq!(IO_LIMIT, Duration::from_secs(30));
+        // It has begun after the caller has looked at the clock.
+        assert_eq!(facts.blockers(Duration::ZERO, since - MOMENT), []);
+        // The oldest one has ended, and another one is younger.
+        let now = since + IO_LIMIT + MOMENT;
+        facts.devices[1].oldest_io = Some(since + MOMENT);
+        assert_eq!(facts.blockers(IO_LIMIT, now), []);
+        facts.devices[1].oldest_io = None;
+        assert_eq!(facts.blockers(IO_LIMIT, now), []);
+    }
+
+    #[test]
+    fn a_device_without_a_state_is_a_reason() {
+        let now = Instant::now();
+        let mut facts = facts(VmState::Running);
+        facts.devices = vec![device(2, None), device(3, None)];
+        facts.devices[1].is_saveable = false;
+        let reason = blocker(Code::DeviceStateNotSaveable, Some(3), None);
+        assert_eq!(facts.blockers(IO_LIMIT, now), [reason]);
+        facts.devices.pop();
+        assert_eq!(facts.blockers(IO_LIMIT, now), []);
+    }
+
+    /// One reason does not hide another one, so that the operator sees all of them at once.
+    #[test]
+    fn all_reasons_are_returned() {
+        let since = Instant::now();
+        let mut facts = facts(VmState::Failed);
+        facts.busy_since = Some(since);
+        facts.devices = vec![device(2, Some(since)), device(5, Some(since))];
+        facts.devices[0].is_saveable = false;
+        assert_eq!(
+            facts.blockers(Duration::ZERO, since + MOMENT),
+            [
+                blocker(Code::VmFailed, None, None),
+                blocker(Code::Busy, None, Some(since)),
+                blocker(Code::IoNotFinished, Some(2), Some(since)),
+                blocker(Code::DeviceStateNotSaveable, Some(2), None),
+                blocker(Code::IoNotFinished, Some(5), Some(since)),
+            ]
+        );
+        // After the end, there is nothing left to save.
+        facts.state = VmState::Ended;
+        assert_eq!(facts.blockers(Duration::ZERO, since + MOMENT), []);
+    }
+}

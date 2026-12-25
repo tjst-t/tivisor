@@ -40,7 +40,7 @@ pub(crate) const SLOTS: usize = 32;
 ///
 /// Several vCPUs can access a function at the same time, and the rules of [`Device`]
 /// apply. The control thread calls the methods after `bar_write`, one at a time. They
-/// must return soon too, and must not wait for I/O. The last three are for
+/// must return soon too, and must not wait for I/O. `stop` and the methods after it are for
 /// [`Devices`](crate::devices::Devices), which calls them on any other thread, also while the
 /// control thread calls the others.
 pub trait PciFunction: Send + Sync {
@@ -177,11 +177,14 @@ pub trait PciFunction: Send + Sync {
     fn resume(&self, operations: &mut SlowOperations);
 
     /// When the oldest I/O began that is still in flight. This tells the operator which device
-    /// does not stop.
+    /// does not stop, and which one would not ([`Code::IoNotFinished`]), so it can be called at
+    /// any time. Requests that wait for something else in the device do not count.
+    ///
+    /// [`Code::IoNotFinished`]: crate::blockers::Code::IoNotFinished
     fn oldest_io(&self) -> Option<Instant>;
 
     /// The function itself, if its state can be saved. Without this, a VM with the device can
-    /// be neither saved nor restored.
+    /// be neither saved nor restored. The answer never changes, and this can be called at any time.
     fn saveable(&self) -> Option<&dyn Saveable> {
         None
     }

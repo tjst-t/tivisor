@@ -8,6 +8,7 @@ use super::end::{Blocked, Next};
 use super::hook::{self, Point};
 use super::pause::{Ram, counters, image_with, run, vm_is_paused, wait_until};
 use super::*;
+use crate::blockers::{Code, IO_LIMIT};
 use crate::bus::{ConfigChange, Device};
 use crate::config_space::{ConfigSpace, Decoding, Identity};
 use crate::device_state::random_numbers;
@@ -533,7 +534,7 @@ fn a_reset_that_fails_can_be_repeated() {
             let for_thread = handle.clone();
             let resume = thread::spawn(move || for_thread.resume(TIMEOUT));
             if is_paused {
-                wait_until("the resume waits", || handle.0.lock().operating);
+                wait_until("the resume waits", || handle.0.lock().operating.is_some());
             }
             guest.build.send(Err("a part of the test")).unwrap();
             guest.wait_for(VmState::Failed);
@@ -666,4 +667,57 @@ fn a_vm_that_fails_after_its_power_off_can_be_reset() {
     wait_until("the VM waits", || vm.handle.state() == VmState::Failed);
     assert_eq!(vm.handle.reset(), Ok(()));
     assert_reset(&vm);
+}
+
+/// The reasons that belong to the whole VM come and go with its state. Those of the devices are
+/// there whenever the VM is.
+#[test]
+fn the_reasons_against_a_save_follow_the_state() {
+    let guest = Guest::new(Duration::MAX);
+    let handle = &guest.handle;
+    let blockers = || {
+        let blockers = handle.blockers(IO_LIMIT);
+        let since: Vec<_> = blockers.iter().map(|b| b.since).collect();
+        let codes: Vec<_> = blockers.iter().map(|b| (b.code, b.slot)).collect();
+        (codes, since)
+    };
+    let device = (Code::DeviceStateNotSaveable, Some(SLOT));
+    let only_the_device = (vec![device], vec![None]);
+    guest.assert_runs();
+    assert_eq!(blockers(), only_the_device);
+    handle.pause(TIMEOUT).unwrap();
+    assert_eq!(blockers(), only_the_device);
+
+    // The resume waits for the next VM, which does not exist yet.
+    let before = Instant::now();
+    handle.reset().unwrap();
+    wait_until("the VM is gone", || blockers().0.is_empty());
+    let for_thread = handle.clone();
+    let resume = thread::spawn(move || for_thread.resume(TIMEOUT));
+    wait_until("the resume waits", || !blockers().0.is_empty());
+    let after = Instant::now();
+    let (codes, since) = blockers();
+    assert_eq!(codes, [(Code::Busy, None)]);
+    assert!(since[0].is_some_and(|since| (before..=after).contains(&since)));
+    guest.build.send(Ok(())).unwrap();
+    resume.join().unwrap().unwrap();
+    guest.assert_runs();
+    assert_eq!(blockers(), only_the_device);
+
+    let before = Instant::now();
+    guest.fail();
+    let after = Instant::now();
+    let (codes, since) = blockers();
+    assert_eq!(codes, [(Code::VmFailed, None)]);
+    assert!(since[0].is_some_and(|since| (before..=after).contains(&since)));
+    // To look does not change it.
+    assert_eq!(blockers(), (codes, since));
+    guest.build.send(Ok(())).unwrap();
+    handle.reset().unwrap();
+    wait_until("the next VM", || blockers() == only_the_device);
+    guest.assert_runs();
+
+    assert!(handle.end());
+    guest.wait_for(VmState::Ended);
+    assert_eq!(blockers(), (vec![], vec![]));
 }

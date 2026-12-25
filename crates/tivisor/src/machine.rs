@@ -15,11 +15,13 @@ use std::time::{Duration, Instant};
 
 use crate::address_map::{AddressMap, LayoutError};
 use crate::bars::BarsDoNotFit;
+use crate::blockers::{Blocker, Facts};
 use crate::bus::{BusEditor, BusError, DeviceBus};
 use crate::clock::ClockStatus;
 use crate::control::{
     Control, ControlEnd, DelayStatistics, Event, Limits, ResetReason, VcpuThread,
 };
+use crate::devices::Devices;
 use crate::ending::{END_TIMEOUT, Ending};
 use crate::host::Host;
 use crate::host_work::UnfinishedIo;
@@ -376,9 +378,12 @@ enum Phase {
     Running {
         power: Arc<PowerManagement>,
         vcpus: ThreadsHandle,
+        devices: Devices,
     },
     /// [`Machine::run`] waits for the operator after an error.
-    Failed,
+    Failed {
+        since: Instant,
+    },
     Finished,
 }
 
@@ -431,8 +436,8 @@ struct State {
     failures_are_final: bool,
     reset: bool,
     hold: Hold,
-    /// Whether there is an [`Operation`].
-    operating: bool,
+    /// When the [`Operation`] began, if there is one.
+    operating: Option<Instant>,
     /// How often [`Machine::run`] was called.
     runs: u64,
     /// The thread that calls [`Machine::run`] now.
@@ -455,7 +460,7 @@ impl State {
         match (&self.phase, self.hold) {
             (Phase::Created, _) => VmState::NotStarted,
             (Phase::Finished, _) => VmState::Ended,
-            (Phase::Failed, _) => VmState::Failed,
+            (Phase::Failed { .. }, _) => VmState::Failed,
             (_, Hold::Complete) => VmState::Paused,
             (_, Hold::No | Hold::Wanted) => VmState::Running,
         }
@@ -477,7 +482,7 @@ impl State {
             return true;
         }
         // A vCPU that is left of the failed VM decides nothing any more.
-        if let Phase::Failed = self.phase {
+        if let Phase::Failed { .. } = self.phase {
             return false;
         }
         self.progress.as_ref().is_some_and(|progress| {
@@ -511,7 +516,7 @@ impl Shared {
                 failures_are_final: false,
                 reset: false,
                 hold: Hold::No,
-                operating: false,
+                operating: None,
                 runs: 0,
                 runner: None,
                 started: false,
@@ -682,7 +687,7 @@ impl Drop for Operation<'_> {
                 vcpus.run();
             }
         }
-        state.operating = false;
+        state.operating = None;
     }
 }
 
@@ -698,13 +703,13 @@ impl<'a> Operation<'a> {
         if exists && state.is_last() {
             return Err(OperationError::Ended);
         }
-        if exists && state.operating {
+        if exists && state.operating.is_some() {
             return Err(OperationError::Busy);
         }
         if !now.allows(action) {
             return Err(OperationError::NotAllowed(now));
         }
-        state.operating = true;
+        state.operating = Some(Instant::now());
         let runs = state.runs;
         Ok(Self { shared, runs })
     }
@@ -918,6 +923,35 @@ impl MachineHandle {
         self.0.lock().vm_state()
     }
 
+    /// Why the VM cannot be saved or migrated now, or an empty list. This changes nothing and does
+    /// not wait, except that it can have to clean up the devices if the VM ends at the same time.
+    /// I/O counts if it takes longer than `io_limit`, which is
+    /// [`IO_LIMIT`](crate::blockers::IO_LIMIT) for a save.
+    ///
+    /// The list can be out of date when the caller gets it, so it promises nothing. During a reset
+    /// and after a failure, the VM has no devices, so the reasons that belong to them are missing.
+    /// An empty list during a reset therefore does not mean that the VM can be saved.
+    pub fn blockers(&self, io_limit: Duration) -> Vec<Blocker> {
+        let state = self.0.lock();
+        let (state_since, devices) = match &state.phase {
+            Phase::Failed { since } => (Some(*since), None),
+            Phase::Running { devices, .. } => (None, Some(devices.clone())),
+            _ => (None, None),
+        };
+        let mut facts = Facts {
+            state: state.vm_state(),
+            state_since,
+            busy_since: state.operating,
+            devices: Vec::new(),
+        };
+        // This can drop the last reference to a device, which can take long.
+        drop(state);
+        if let Some(devices) = devices {
+            facts.devices = devices.facts();
+        }
+        facts.blockers(io_limit, Instant::now())
+    }
+
     /// Resets the VM without asking the guest. This does not wait. During a reset, the next
     /// VM starts without a delay. A paused VM stays paused ([`Self::pause`]), and one that has
     /// failed is replaced. The errors are [`OperationError::NotAllowed`], and
@@ -992,7 +1026,9 @@ impl MachineHandle {
             .as_ref()
             .is_some_and(|p| p.ending.has_begun());
         match &state.phase {
-            Phase::Created | Phase::Failed | Phase::Finished => Err(PowerButtonError::NotRunning),
+            Phase::Created | Phase::Failed { .. } | Phase::Finished => {
+                Err(PowerButtonError::NotRunning)
+            }
             _ if state.end => Err(PowerButtonError::NotRunning),
             Phase::Running { power, .. } if !state.reset && !has_to_end => {
                 Ok(f(power, state.statistics.count))
@@ -1346,7 +1382,9 @@ impl Machine {
         if !matches!(error, MachineError::Failed(_) | MachineError::BarNotRemoved) {
             state.reset = false;
         }
-        state.phase = Phase::Failed;
+        state.phase = Phase::Failed {
+            since: Instant::now(),
+        };
         state.result = Some(Err(text.clone()));
         drop(state);
         shared.changed.notify_all();
@@ -1587,6 +1625,7 @@ impl Machine {
             state.phase = Phase::Running {
                 power: Arc::clone(power),
                 vcpus: threads.handle(),
+                devices: control.devices(),
             };
             state.progress = Some(Progress {
                 ending: Arc::clone(&ending),
