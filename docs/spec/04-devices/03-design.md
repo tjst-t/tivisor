@@ -305,7 +305,8 @@
 
 **推奨は a。** Windows の導入には CD-ROM が要り、管理 API も媒体の入れ替えを含む。ただし、**AHCI と NVMe は今回の解析の対象外である。** ここに書いた OS の対応は一般知識で、第 4 回の解析で確かめてから決める。
 
-- AHCI を Windows で動かすのに INTx が要るなら、S-X5 に例外を設け、IOAPIC のレベル割り込みで配送する（S-I3）。
+- QEMU の AHCI は INTx と MSI の両方を持ち、Windows 11 は MSI を使った（[第 2 回の設計案](../03-firmware-boot/03-design.md)の 5.1.2）。**MSI を持たせれば INTx は要らない見込みだが、INTx のない装置では確かめていない。** 要ると分かれば、S-X5 に例外を設け、IOAPIC のレベル割り込みで配送する（S-I3）。
+- UEFI の Windows 11 は NVMe にも導入できた。NVMe を先に作る場合も、CD-ROM は別に要る。
 - virtio-scsi は、ディスクを数十台つなぐ要望が出てから作る（決定済み）。それまでは virtio-blk と CD-ROM で足りる。
 
 ### D-39 NIC の経路
@@ -376,7 +377,7 @@
 
 ## 4. 段階 3 の範囲とタスク
 
-**最小の範囲：** ルートポートのない PCI Express、BAR、MSI-X、virtio-blk、virtio-net で、直接起動用の Linux と UEFI 用の Linux がディスクとネットワークを使えるところまで。Windows の導入には、さらに AHCI の CD-ROM、画面、入力が要る。
+**最小の範囲：** ルートポートのない PCI Express、BAR、MSI-X、virtio-blk、virtio-net で、直接起動用の Linux と UEFI 用の Linux がディスクとネットワークを使えるところまで。Windows の導入には、さらに CD-ROM が要る。人が導入する場合は、画面と入力も要る（[第 2 回の設計案](../03-firmware-boot/03-design.md)の 5.1.2）。
 
 | 番号 | タスク | できたと判断する条件 | 先に必要 |
 |---|---|---|---|
