@@ -823,13 +823,14 @@ fn unusual_results_of_the_file_system_do_no_harm() {
     let asked = Cell::new(0);
     let limited = || {
         asked.set(asked.get() + 1);
-        // There are 514 pages with data. It asks twice for each, and once for each range.
+        // There are 514 pages with data, or a few more if the file system has larger holes. It
+        // asks twice for each, and once for each range.
         assert!(asked.get() < 2000, "there is no progress");
         false
     };
     let copy = read_to_new(small(), &source, &limited).unwrap();
     assert_same(&ram, &copy);
-    assert_eq!(source.offsets.take().len(), 514);
+    assert!(source.offsets.take().len() >= 514);
 
     // The host has no memory for the page, or the disk is broken.
     for (code, kind) in [

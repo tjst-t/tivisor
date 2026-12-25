@@ -401,6 +401,56 @@ fn the_memory_for_all_lists_is_limited() {
     assert_eq!(decode(&data), Ok((HEADER, lists)));
 }
 
+/// The limit grows with the data. The numbers are those of the document.
+#[test]
+fn the_memory_for_long_data_is_limited() {
+    #[derive(Debug, Clone, PartialEq)]
+    struct Options {
+        list: Vec<Option<[u64; 64]>>,
+    }
+    record!(Options { list: Vec<Option<[u64; 64]>> [1 << 16] });
+    sections!(Options {
+        list: Vec<Option<[u64; 64]>> [1 << 16] = 1, version 1;
+    });
+
+    for (len, memory) in [
+        (0, 524_288),
+        (1_000, 525_788),
+        (4_000_000, 6_524_288),
+        (67_108_864, 101_187_584),
+    ] {
+        assert_eq!(memory_for(len), memory, "{len}");
+    }
+
+    const SIZE: usize = size_of::<Option<[u64; 64]>>();
+    // About 4 MiB of values that are really there, and then options that have none.
+    let used = 8192;
+    let content = |empty: usize| {
+        let mut content = ((used + empty) as u32).to_le_bytes().to_vec();
+        for _ in 0..used {
+            content.push(1);
+            content.extend([7; 512]);
+        }
+        content.resize(content.len() + empty, 0);
+        content
+    };
+    // The section begins with 8 bytes, and its content with the number of items. While an array is
+    // read, its 512 bytes exist twice.
+    let fits = |empty: usize| {
+        let len = 8 + 4 + 513 * used + empty;
+        (used + empty) * SIZE + 512 <= len + len / 2 + (512 << 10)
+    };
+    let most = (0..).take_while(|&empty| fits(empty)).last().unwrap();
+    assert!(most > 1000);
+    let read = |empty| {
+        let data = file(&[section(1, 1, &content(empty))]);
+        decode::<Options>(&data).map(|(_, options)| options.list.len())
+    };
+    assert_eq!(read(most), Ok(used + most));
+    let (section, error) = ("list", ItemError::Memory);
+    assert_eq!(read(most + 1), Err(FormatError::Section { section, error }));
+}
+
 /// Which sections each version of the format has.
 ///
 /// If this fails because you have added or removed a section: increase `VERSION` in `format.rs`,

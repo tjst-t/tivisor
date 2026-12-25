@@ -181,6 +181,30 @@ fn what_is_written_is_read() {
     }
 }
 
+/// The input of the IOAPIC waits for an EOI, which any of the vCPUs can execute.
+#[test]
+fn the_interrupt_can_be_in_the_lapic_of_any_vcpu() {
+    let vcpus = 3;
+    for owner in 0..vcpus {
+        let mut state = state(vcpus, 1, 2 << 20);
+        for vcpu in &mut state.contents.vcpus {
+            if vcpu.id != owner {
+                vcpu.lapic = without_interrupt(&vcpu.lapic);
+            }
+        }
+        let data = state.to_bytes().unwrap();
+        assert_eq!(read(&data).unwrap(), state, "vCPU {owner}");
+    }
+}
+
+/// The LAPIC without the interrupt for which the IOAPIC of the example waits.
+fn without_interrupt(lapic: &LapicState) -> LapicState {
+    let mut registers = lapic.as_bytes().to_owned();
+    registers[0x110..0x114].fill(0);
+    registers[0x210..0x214].fill(0);
+    LapicState::from_bytes(registers)
+}
+
 /// This is the document as code, so that the format cannot change by accident.
 #[test]
 fn the_configuration_has_the_documented_bytes() {
@@ -453,10 +477,7 @@ fn impossible_states_are_neither_written_nor_read() {
     wrong("ioapic", &|c| c.ioapic.id = 16, "ID");
     wrong("ioapic", &|c| c.ioapic.pins[3].entry |= 1 << 14, "3");
     // No vCPU has the interrupt any more, so its end would never come.
-    let mut idle = valid.contents.vcpus[0].lapic.as_bytes().to_owned();
-    idle[0x110..0x114].fill(0);
-    idle[0x210..0x214].fill(0);
-    let lapic = LapicState::from_bytes(idle);
+    let lapic = without_interrupt(&valid.contents.vcpus[0].lapic);
     let nobody = |c: &mut Contents| c.vcpus.iter_mut().for_each(|v| v.lapic = lapic);
     wrong("ioapic", &nobody, "4");
     wrong(
