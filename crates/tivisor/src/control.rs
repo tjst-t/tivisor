@@ -274,8 +274,12 @@ pub enum Event {
     /// bug is in that reset, which the error then says, it works again only in the next VM.
     ///
     /// If the device fails again within a minute, this is sent after that minute, unless the
-    /// device works again by then. It is sent earlier if no other VM follows the last one, and before
-    /// [`Self::Failed`]. Both can be after [`Self::Reset`], if the next VM could not be created.
+    /// device works again or another VM has started by then. It is sent earlier if no other VM
+    /// follows the last one, and before [`Self::Failed`]. Both can be after [`Self::Reset`], if
+    /// the next VM could not be created.
+    ///
+    /// I/O of a VM that has ended can still fail. This is then sent before [`Self::Reset`], or
+    /// while the VM waits after [`Self::Failed`].
     DeviceFailed {
         /// The slot.
         slot: u8,
@@ -497,8 +501,9 @@ impl Limits {
     /// Reports a reset. If the guest caused it, counts it and returns when the next VM may
     /// start, unless that is now.
     ///
-    /// Failures that the limit still delays are not reported here, or a guest could avoid the
-    /// limit. They stay until the next VM ends, because it may never be created.
+    /// Failures that the limit still delays are not reported before, or a guest could avoid the
+    /// limit. They stay until the next VM ends, because it may never be created. If it is, they
+    /// are never reported.
     pub(crate) fn reset(&mut self, reason: ResetReason) -> Option<Instant> {
         (self.on_event)(Event::Reset(reason));
         match reason {
@@ -546,9 +551,20 @@ impl Limits {
     /// Reports the failures that the limit has delayed, because the last VM has ended and no
     /// later time will come. Each failure is reported once, however often this is called.
     pub(crate) fn report_last_failures(&mut self) {
+        self.report_failures_of_last_vm(false);
+    }
+
+    /// Reports the failures that the devices of the last VM have had since its end, because the
+    /// next VM forgets them. I/O can still be in flight then. The limit applies, because the
+    /// guest can cause a reset too. Each failure is reported once, however often this is called.
+    pub(crate) fn report_late_failures(&mut self) {
+        self.report_failures_of_last_vm(true);
+    }
+
+    fn report_failures_of_last_vm(&mut self, limited: bool) {
         // I/O that is still in flight can fail later, so this is not removed here.
         if let Some(failures) = self.last_failures.clone() {
-            self.report_failures(&failures, false);
+            self.report_failures(&failures, limited);
         }
     }
 

@@ -132,20 +132,26 @@ impl<'a> Guest<'a> {
 /// a busy host, there are about 10 per second.
 #[test]
 fn stops_lose_and_repeat_no_request() {
-    println!("without and with requests: {:?}", stop_and_continue(500));
+    // More only until both kinds of stops have happened, which depends on the load.
+    let kinds = stop_and_continue(500, 1500);
+    println!("without and with requests: {kinds:?}");
+    if kinds.contains(&0) {
+        println!("NOT TESTED: one of these kinds did not happen");
+    }
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn stops_lose_and_repeat_no_request_long() {
-    let kinds = stop_and_continue(10_000);
+    let kinds = stop_and_continue(10_000, 10_000);
     println!("without and with requests: {kinds:?}");
     assert!(kinds.iter().all(|&count| count > 100));
 }
 
 /// Requests wait for a limit, are in flight or were not taken when the devices stop.
-/// Returns how many stops left no requests in the queue, and how many left some.
-fn stop_and_continue(stops: usize) -> [usize; 2] {
+/// Returns how many stops left no requests in the queue, and how many left some. There are at
+/// least `least` stops, and more until both have happened, but `most` at most.
+fn stop_and_continue(least: usize, most: usize) -> [usize; 2] {
     let (machine, state, mut devices) = two_devices();
     let ending = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -163,7 +169,10 @@ fn stop_and_continue(stops: usize) -> [usize; 2] {
         let mut guest = Guest::new(machine.first());
         let mut other = machine.device(SLOT + 1).start();
         let mut kinds = [0; 2];
-        for round in 0..stops {
+        for round in 0..most {
+            if round >= least && !kinds.contains(&0) {
+                break;
+            }
             state.limited.store(random.one_in(2), Ordering::SeqCst);
             guest.offer(random.within(0..5) as usize);
             other.offer_buffer(0, 64);

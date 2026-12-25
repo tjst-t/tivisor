@@ -925,7 +925,11 @@ impl MachineHandle {
     /// has turned its power off, [`Self::end`] was called, or [`Config::failure_timeout`] is
     /// over.
     ///
-    /// After a success, there is a reset, unless something that counts more happens before the
+    /// If the VM is being started and its guest has not executed anything yet, that start is
+    /// what was asked for. This then succeeds, but there is no [`Event::Reset`], and
+    /// [`ResetStatistics::count`] stays the same.
+    ///
+    /// In all other cases, there is a reset after a success, unless something that counts more happens before the
     /// VM has ended: the guest turns its power off, somebody calls [`Self::end`], or a vCPU
     /// fails and [`Config::failure_timeout`] is 0. A reset that begins but fails leads to
     /// [`VmState::Failed`], or to the error of [`Machine::run`] without that time.
@@ -1353,6 +1357,9 @@ impl Machine {
             if let Stage::Leaving(last) = &mut self.stage {
                 last.repeat_end();
             }
+            if let Some(kept) = self.stage.kept() {
+                kept.limits.report_late_failures();
+            }
             let mut state = shared.lock();
             if state.end {
                 state.over = true;
@@ -1485,7 +1492,10 @@ impl Machine {
             }
         }
         if let Stage::Leaving(last) = std::mem::replace(&mut self.stage, Stage::InUse) {
-            self.stage = Stage::Empty(last.into_kept());
+            let mut kept = last.into_kept();
+            // All I/O has ended, so there cannot be more of them.
+            kept.limits.report_late_failures();
+            self.stage = Stage::Empty(kept);
         }
         Ok(true)
     }

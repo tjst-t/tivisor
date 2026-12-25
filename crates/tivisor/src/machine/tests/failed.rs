@@ -28,14 +28,19 @@ machine_code!(
     "jmp rax",
 );
 
+/// Whether the guest fails, turns its power off, or resets itself.
 #[derive(Default)]
-struct Fail(AtomicBool, AtomicBool);
+struct Fail(AtomicBool, AtomicBool, AtomicBool);
 
 impl Device for Fail {
     fn read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
         // Only once, so that the next VM runs.
         data.fill(u8::from(self.0.swap(false, SeqCst)));
-        self.1.swap(false, SeqCst).then_some(ConfigChange::PowerOff)
+        let power_off = self.1.swap(false, SeqCst);
+        let reset = self.2.swap(false, SeqCst);
+        power_off
+            .then_some(ConfigChange::PowerOff)
+            .or(reset.then_some(ConfigChange::Reset))
     }
     fn write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
         None
@@ -48,9 +53,15 @@ const SLOT: u8 = 5;
 /// After the end of the VM, the test asks for a reset when it hears of this error.
 const LATE: &str = "late";
 
-/// A device that fails when the test wants it. This is how the newest one reports that.
-#[derive(Default)]
-struct Broken(Arc<Mutex<Option<FailureReporter>>>);
+/// A device that fails when the test wants it.
+#[derive(Clone, Default)]
+struct Broken {
+    /// How the newest one reports that.
+    failures: Arc<Mutex<Option<FailureReporter>>>,
+    /// Whether it has I/O in flight, from the start to the end of the VM.
+    is_busy: Arc<AtomicBool>,
+    io: Arc<Mutex<Vec<IoCompletion>>>,
+}
 
 impl PciFunction for Broken {
     fn config_read(&self, _: usize, _: &mut [u8]) {}
@@ -61,10 +72,14 @@ impl PciFunction for Broken {
         ConfigSpace::new(&Identity::default()).decoding()
     }
     fn connect(&self, failures: FailureReporter) {
-        *self.0.lock().unwrap() = Some(failures);
+        *self.failures.lock().unwrap() = Some(failures);
     }
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
-        io.complete();
+        if self.is_busy.load(SeqCst) {
+            self.io.lock().unwrap().push(io);
+        } else {
+            io.complete();
+        }
     }
     fn stop(&self, stopped: StopCompletion) {
         stopped.complete();
@@ -82,19 +97,21 @@ struct Guest {
     result: Receiver<Result<End, MachineError>>,
     fail: Arc<Fail>,
     broken: Broken,
-    /// Whether [`LATE`] allowed a reset.
-    late_resets: Receiver<Result<(), OperationError>>,
+    /// The results of the resets that `resets_at` has caused.
+    resets: Receiver<Result<(), OperationError>>,
     /// Each VM after the first one waits for this, and its creation fails after `Err`.
     build: Sender<Result<(), &'static str>>,
 }
 
 impl Guest {
     fn new(failure_timeout: Duration) -> Self {
-        Self::start(failure_timeout, run)
+        Self::start(failure_timeout, |_| false, run)
     }
 
+    /// Asks for a reset while the machine sends the events for which `resets_at` returns true.
     fn start(
         failure_timeout: Duration,
+        resets_at: fn(&Event) -> bool,
         run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
     ) -> Self {
         let mut config = config(&image_with(can_fail()), b"");
@@ -103,12 +120,10 @@ impl Guest {
         let (sender, events) = channel();
         let handle = Arc::new(OnceLock::<MachineHandle>::new());
         let for_events = Arc::clone(&handle);
-        let (for_late, late_resets) = channel();
+        let (for_resets, resets) = channel();
         config.on_event = Box::new(move |event| {
-            if let (Event::DeviceFailed { error, .. }, Some(handle)) = (&event, for_events.get())
-                && error == LATE
-            {
-                let _ = for_late.send(handle.reset());
+            if resets_at(&event) {
+                let _ = for_resets.send(for_events.get().unwrap().reset());
             }
             let _ = sender.send(event);
         });
@@ -118,12 +133,12 @@ impl Guest {
         build.send(Ok(())).unwrap();
         let (for_guest, newest) = (Arc::clone(&fail), Arc::clone(&ram));
         let broken = Broken::default();
-        let reporter = Arc::clone(&broken.0);
+        let for_guests = broken.clone();
         config.add_devices = Box::new(move |vm, root, editor| {
             builds.recv_timeout(TIMEOUT)??;
             *newest.lock().unwrap() = Arc::downgrade(&vm.ram());
             editor.add_ports(FAIL, 1, Arc::clone(&for_guest) as _)?;
-            root.add(SLOT, Arc::new(Broken(Arc::clone(&reporter))))?;
+            root.add(SLOT, Arc::new(for_guests.clone()))?;
             Ok(())
         });
         let machine = Machine::new(Host::open().unwrap(), config).unwrap();
@@ -135,7 +150,7 @@ impl Guest {
             result: run(machine),
             fail,
             broken,
-            late_resets,
+            resets,
             build,
         };
         guest.wait_for(VmState::Running);
@@ -170,7 +185,7 @@ impl Guest {
 
     /// The device fails.
     fn report(&self, error: &str) {
-        let reporter = self.broken.0.lock().unwrap();
+        let reporter = self.broken.failures.lock().unwrap();
         reporter.as_ref().unwrap().report(error.into());
     }
 
@@ -293,7 +308,8 @@ fn a_reset_is_refused_from_the_decision_to_end() {
     ];
     for (timeout, act) in act {
         let (sender, answers) = channel();
-        let guest = Guest::start(timeout, |mut machine| {
+        let never = |_: &_| false;
+        let guest = Guest::start(timeout, never, |mut machine| {
             let handle = machine.handle();
             let (for_result, result) = channel();
             thread::spawn(move || {
@@ -322,7 +338,8 @@ fn a_reset_is_refused_from_the_decision_to_end() {
 fn a_reset_is_done_or_refused_when_the_time_is_over() {
     const LIMIT: Duration = Duration::from_millis(20);
     let (go, next) = channel::<()>();
-    let guest = Guest::start(LIMIT, |mut machine| {
+    let never = |_: &_| false;
+    let guest = Guest::start(LIMIT, never, |mut machine| {
         let (sender, result) = channel();
         thread::spawn(move || {
             loop {
@@ -399,7 +416,8 @@ fn delayed_failures_of_devices_are_reported_before_the_failure_of_the_vm() {
 /// This event is the last one, and the VM does not exist any more.
 #[test]
 fn a_reset_is_refused_during_the_last_event() {
-    let guest = Guest::new(Duration::MAX);
+    let is_late = |event: &_| matches!(event, Event::DeviceFailed { error, .. } if error == LATE);
+    let guest = Guest::start(Duration::MAX, is_late, run);
     guest.assert_runs();
     guest.report("first");
     assert_eq!(guest.error(), Ok("first".into()));
@@ -407,8 +425,82 @@ fn a_reset_is_refused_during_the_last_event() {
     guest.fail.1.store(true, SeqCst);
     let end = guest.result.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(end.unwrap(), End::PoweredOff);
-    let resets: Vec<_> = guest.late_resets.try_iter().collect();
+    let resets: Vec<_> = guest.resets.try_iter().collect();
     assert_eq!(resets, [Err(OperationError::Ended)]);
+}
+
+/// I/O can end with an error after the VM has failed. The operator learns about it before the
+/// reset, which forgets it.
+#[test]
+fn a_device_that_fails_after_the_vm_is_reported_once() {
+    // While the VM waits for the operator.
+    let guest = Guest::new(Duration::MAX);
+    guest.assert_runs();
+    guest.fail();
+    assert!(matches!(guest.error(), Err(Event::Failed { .. })));
+    guest.report("first");
+    assert_eq!(guest.error(), Ok("first".into()));
+    assert_eq!(guest.handle.state(), VmState::Failed);
+    // The limit for events still applies.
+    guest.report("second");
+    guest.build.send(Ok(())).unwrap();
+    guest.handle.reset().unwrap();
+    assert!(matches!(guest.error(), Err(Event::Reset(_))));
+    guest.assert_runs();
+
+    // Or during the reset, which waits for the I/O. The guest can cause that one too.
+    for operator in [true, false] {
+        let guest = Guest::new(Duration::MAX);
+        guest.assert_runs();
+        guest.broken.is_busy.store(true, SeqCst);
+        if operator {
+            guest.fail();
+            assert!(matches!(guest.error(), Err(Event::Failed { .. })));
+            guest.handle.reset().unwrap();
+        } else {
+            guest.fail.2.store(true, SeqCst);
+        }
+        // Now nobody looks for failures until the I/O has ended.
+        wait_until("the VM is gone", || {
+            matches!(guest.handle.0.lock().phase, Phase::Starting)
+        });
+        guest.report("late");
+        guest.broken.is_busy.store(false, SeqCst);
+        let in_flight = std::mem::take(&mut *guest.broken.io.lock().unwrap());
+        assert_eq!(in_flight.len(), 1);
+        guest.build.send(Ok(())).unwrap();
+        in_flight.into_iter().for_each(IoCompletion::complete);
+        assert_eq!(guest.error(), Ok("late".into()));
+        assert!(matches!(guest.error(), Err(Event::Reset(_))));
+        guest.assert_runs();
+        assert!(guest.handle.end());
+        let end = guest.result.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(end.unwrap(), End::Requested);
+        let is_failure = |event: &Event| matches!(event, Event::DeviceFailed { .. });
+        assert!(!guest.events.try_iter().any(|event| is_failure(&event)));
+    }
+}
+
+/// The guest has not executed anything yet, so there is nothing to reset (D-8).
+#[test]
+fn a_reset_of_a_vm_that_starts_belongs_to_the_start() {
+    let is_start = |event: &_| matches!(event, Event::Started { .. });
+    let guest = Guest::start(Duration::MAX, is_start, run);
+    guest.assert_runs();
+    assert_eq!(guest.resets.recv_timeout(TIMEOUT), Ok(Ok(())));
+    assert_eq!(guest.handle.reset_statistics().count, 0);
+    // The next one counts, but its start is asked for a reset too.
+    guest.build.send(Ok(())).unwrap();
+    guest.handle.reset().unwrap();
+    assert_eq!(guest.event(), Event::Reset(ResetReason::Operator));
+    assert_eq!(guest.resets.recv_timeout(TIMEOUT), Ok(Ok(())));
+    guest.assert_runs();
+    assert!(guest.handle.end());
+    let end = guest.result.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(end.unwrap(), End::Requested);
+    assert_eq!(guest.handle.reset_statistics().count, 1);
+    let is_reset = |event| matches!(event, Event::Reset(_));
+    assert!(!guest.events.try_iter().any(is_reset));
 }
 
 /// Nobody can decide anything any more, so there is no event that asks for it.
@@ -517,4 +609,61 @@ fn a_failure_does_not_prevent_a_reset() {
     assert!(vm.handle.end());
     let end = vm.result.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(end.unwrap(), End::Requested);
+}
+
+/// Waits until the VM has this result, although one of its vCPUs still exists.
+fn wait_for_result(vm: &Blocked, is_expected: fn(&Result<End, String>) -> bool) {
+    wait_until("the result", || {
+        vm.handle.result().as_ref().is_some_and(is_expected)
+    });
+    assert!(vm.result.try_recv().is_err());
+}
+
+/// The reset of a VM is done, and the next one runs until the end.
+fn assert_reset(vm: &Blocked) {
+    let mut event = next_event(&vm.events);
+    if let Event::Failed { .. } = event {
+        event = next_event(&vm.events);
+    }
+    assert_eq!(event, Event::Reset(ResetReason::Operator));
+    vm.unblock.send(()).unwrap();
+    assert!(vm.handle.end());
+    let end = vm.result.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(end.unwrap(), End::Requested);
+}
+
+/// Whether the reset is possible is known before the other vCPUs have ended.
+#[test]
+fn a_failure_decides_about_a_reset_before_the_vm_has_ended() {
+    for failure_timeout in [Duration::ZERO, Duration::MAX] {
+        let mut vm = Blocked::with_failure_timeout(TIMEOUT * 10, failure_timeout);
+        vm.last(Next::Panic);
+        wait_for_result(&vm, Result::is_err);
+        let reset = vm.handle.reset();
+        vm.unblock.send(()).unwrap();
+        if failure_timeout.is_zero() {
+            assert_eq!(reset, Err(OperationError::Ended));
+            assert_failed(&vm.result);
+        } else {
+            assert_eq!(reset, Ok(()));
+            assert_reset(&vm);
+        }
+    }
+}
+
+/// The failure counts more than the power off, so the operator decides (S-V6).
+#[test]
+fn a_vm_that_fails_after_its_power_off_can_be_reset() {
+    let mut vm = Blocked::with_failure_timeout(TIMEOUT * 10, Duration::MAX);
+    let next = vm.next.as_ref().unwrap();
+    next.send(Next::Ask(ConfigChange::PowerOff)).unwrap();
+    wait_for_result(&vm, |result| *result == Ok(End::PoweredOff));
+    assert_eq!(vm.handle.reset(), Err(OperationError::Ended));
+    // The other vCPU is still at its device.
+    vm.last(Next::Panic);
+    wait_for_result(&vm, Result::is_err);
+    vm.unblock.send(()).unwrap();
+    wait_until("the VM waits", || vm.handle.state() == VmState::Failed);
+    assert_eq!(vm.handle.reset(), Ok(()));
+    assert_reset(&vm);
 }
