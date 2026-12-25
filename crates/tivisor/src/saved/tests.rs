@@ -510,7 +510,8 @@ fn extra_memory(name: &str, data: &[u8]) -> usize {
     percent
 }
 
-/// Everything that a VM on this host can have must pass, or it cannot be saved.
+/// What the host gives a new VM must pass, or no VM can be saved. `tests/linux.rs` does the same
+/// with a guest that runs.
 #[test]
 #[cfg(not(miri))]
 fn real_vms_can_be_saved() {
@@ -559,7 +560,11 @@ fn real_vms_can_be_saved() {
         let vcpus = vm.create_vcpus().unwrap();
         let mut attempts = (0..100).map(|_| {
             let clocks = vcpus.iter().map(|vcpu| vcpu.clock().unwrap());
-            vm.clocks(clocks.collect())
+            let clocks = vm.clocks(clocks.collect());
+            if clocks.is_err() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            clocks
         });
         // The host can be too busy, but not every time.
         let clocks = attempts.find(|c| !matches!(c, Err(ClockError::Imprecise { .. })));
@@ -624,7 +629,13 @@ fn the_largest_devices_can_be_saved() {
     use crate::virtio::{Position, QueueState};
 
     let slots: Vec<_> = (1..SLOTS as u8).collect();
-    for (waiting, vcpus, msrs) in [(0, 1, 2), (0, 255, 400), (1, 1, 2), (16, 1, 2), (256, 1, 2)] {
+    for (waiting, vcpus, msrs) in [
+        (0, 1, 2),
+        (0, 255, 400),
+        (1, 1, 2),
+        (16, 1, 2),
+        (1024, 1, 2),
+    ] {
         let mut contents = example::contents(vcpus, 1, 2 << 20);
         for vcpu in &mut contents.vcpus {
             vcpu.msrs.resize(msrs, vcpu.msrs[0]);
@@ -653,6 +664,6 @@ fn the_largest_devices_can_be_saved() {
         let data = encode(&HEADER, &contents).unwrap();
         let name = format!("{waiting} requests in each queue, {vcpus} vCPUs");
         // Most of a very long state are requests, which always need two thirds of it.
-        assert!(extra_memory(&name, &data) < if waiting < 256 { 50 } else { 67 });
+        assert!(extra_memory(&name, &data) < if waiting < 1024 { 50 } else { 67 });
     }
 }

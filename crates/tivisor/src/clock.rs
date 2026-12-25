@@ -433,7 +433,10 @@ record!(ClockState {
 } check |state: &ClockState| {
     state.check(0).map(drop).map_err(|e| match e {
         ClockError::TooLarge(clock) => ItemError::Value(clock),
-        _ => ItemError::Conflict("TSC frequency of the guest", "TSC frequency of the host"),
+        ClockError::Impossible { .. } => {
+            ItemError::Conflict("TSC frequency of the guest", "TSC frequency of the host")
+        }
+        _ => ItemError::Value("the clocks"),
     })
 });
 

@@ -33,6 +33,7 @@ use crate::devices::{Devices, RestoredDevices};
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
 use crate::pci::{PciNotRestored, PciRoot, PciState};
+use crate::saved::format::{Item as _, memory_for, read_all};
 use crate::virtqueue::Written;
 
 /// Limit for everything that must happen.
@@ -151,10 +152,13 @@ impl Saved {
     fn of(machine: &Machine) -> Self {
         let mut ram = vec![0; 8 * QUEUE_RAM as usize];
         machine.memory.read(QUEUES, &mut ram).unwrap();
-        Self {
-            pci: machine.handle.pci_state().unwrap(),
-            ram,
-        }
+        // Every state of these tests can be in a file, and the next machine gets it from there.
+        let pci = machine.handle.pci_state().unwrap();
+        let mut data = Vec::new();
+        pci.write(&mut data).unwrap();
+        let read = read_all(&data, memory_for(data.len()));
+        assert_eq!(read.as_ref(), Ok(&pci));
+        Self { pci, ram }
     }
 }
 

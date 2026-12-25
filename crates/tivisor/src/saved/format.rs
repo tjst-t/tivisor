@@ -23,19 +23,21 @@ pub(super) const HEADER_LEN: usize = 40;
 const CHECKSUM_LEN: usize = 4;
 /// Type, version and length.
 const SECTION_HEADER_LEN: usize = 8;
-/// No VM needs so much. 255 vCPUs need about 4 MiB.
-const MAX_LEN: usize = 64 << 20;
+/// No VM needs so much. 255 vCPUs need about 4 MiB, and the finished requests of all queues at
+/// most 24 MiB.
+pub(crate) const MAX_LEN: usize = 64 << 20;
 /// How much memory the lists of a state can need, in addition to what depends on the length of the
 /// data. Options without a value need it: with 31 devices of 127 queues, about 230 KiB.
 const EXTRA_MEMORY: usize = 512 << 10;
 
 /// How much memory all lists can need together.
 ///
-/// The padding in memory makes some items a third larger than in the data, for example MSRs. The
-/// guest decides how many of them there are, so this must not be a fixed amount. With the data
+/// The padding in memory makes some items a third larger than in the data, for example MSRs and
+/// finished requests. Their number depends on the host and on what the guest does, so this must
+/// not be a fixed amount. With the data
 /// themselves and everything else, the sum stays below the limit of the document: three times
 /// the length and 1 MiB.
-pub(super) const fn memory_for(len: usize) -> usize {
+pub(crate) const fn memory_for(len: usize) -> usize {
     len + len / 2 + EXTRA_MEMORY
 }
 

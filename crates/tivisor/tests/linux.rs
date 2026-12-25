@@ -17,6 +17,7 @@ use tivisor::linux::{self, LinuxBoot};
 use tivisor::pci::PciRoot;
 use tivisor::power::PowerManagement;
 use tivisor::rtc::Rtc;
+use tivisor::saved::{Contents, MachineVersion, SavedId, SavedState};
 use tivisor::serial::{self, Serial};
 use tivisor::topology::Topology;
 use tivisor::vcpu::Stop;
@@ -28,6 +29,8 @@ use tivisor::vmgenid::{self, GenerationId};
 mod common;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/saved_state.rs"]
+mod saved_state;
 #[path = "common/stuck.rs"]
 mod stuck;
 #[path = "common/pci.rs"]
@@ -910,6 +913,8 @@ fn messages_of_the_kernel_are_removed_anywhere() {
 struct Controls {
     vm: Vm,
     power: Arc<PowerManagement>,
+    rtc: Arc<Rtc>,
+    serial: Arc<Serial<Channel>>,
     threads: VcpuThreads,
     output: mpsc::Receiver<Vec<u8>>,
     /// Everything that was received from `output`.
@@ -959,7 +964,7 @@ fn run(
     let (bus, mut editor) = DeviceBus::new(map.clone());
     vm.interrupts().attach(&mut editor).unwrap();
     let power = PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
-    Rtc::attach(&mut editor, 0).unwrap();
+    let rtc = Rtc::attach(&mut editor, 0).unwrap();
     let mut root = PciRoot::new();
     if pci.with_serial {
         let serial = Arc::new(MsixSerial::new(vm.interrupts()));
@@ -975,9 +980,13 @@ fn run(
             .unwrap();
     }
     let irq = vm.interrupts().line(serial::COM1_IRQ);
-    let device = Arc::new(Serial::new(Channel(sender), irq));
+    let serial = Arc::new(Serial::new(Channel(sender), irq));
     editor
-        .add_ports(serial::COM1, serial::PORTS, device)
+        .add_ports(
+            serial::COM1,
+            serial::PORTS,
+            Arc::<Serial<Channel>>::clone(&serial),
+        )
         .unwrap();
     let bus = Arc::new(PciWatch(bus, Arc::clone(pci)));
     let (handle, control) = Control::new(editor);
@@ -988,6 +997,8 @@ fn run(
     let mut controls = Controls {
         vm,
         power,
+        rtc,
+        serial,
         threads,
         output,
         text: Vec::new(),
@@ -1769,12 +1780,40 @@ fn every_state_of_linux_can_be_restored() {
             });
             let clocks = attempts.find(|c| !matches!(c, Err(ClockError::Imprecise { .. })));
             let (clocks, moment) = clocks.expect("the clocks can be read").unwrap();
-            let states = paused.on_each(move |v| v.state_since(&moment)).unwrap();
+            let moment = Arc::new(moment);
+            let same = Arc::clone(&moment);
+            let states = paused.on_each(move |v| v.state_since(&same)).unwrap();
+            let states: Vec<_> = states.into_iter().map(Result::unwrap).collect();
+            let interrupts = controls.vm.interrupts().stop();
+            let (ioapic, _) = interrupts.state(&moment, &states).unwrap();
+            drop(interrupts);
+            let (rtc, power) = (controls.rtc.state(), controls.power.state());
+            let serial = controls.serial.state();
             controls.threads.resume(TIMEOUT).unwrap();
             let vm = VmBuilder::new(&host, &map, Topology::one_package(machine.vcpus));
             let new = vm.unwrap().build().create_vcpus_to_restore().unwrap();
-            let states = states.into_iter().map(|s| s.unwrap().into_state());
-            let states: Vec<_> = states.collect();
+            let states: Vec<_> = states.into_iter().map(|s| s.into_state()).collect();
+            // The state can also be in a file, and the new VM gets it from there.
+            let saved = SavedState {
+                id: SavedId::random().unwrap(),
+                machine: MachineVersion::DirectBoot1,
+                contents: Contents {
+                    vcpus: states,
+                    clocks,
+                    ioapic,
+                    rtc,
+                    power,
+                    serial,
+                    ..saved_state::contents(machine.vcpus, 1, machine.ram)
+                },
+            };
+            let read = SavedState::from_bytes(&saved.to_bytes().unwrap()).unwrap();
+            assert_eq!(read, saved);
+            let Contents {
+                vcpus: states,
+                clocks,
+                ..
+            } = read.contents;
             let result = new.prepare(states.clone()).and_then(|prepared| {
                 let timed = prepared.set_clocks(&clocks, Duration::ZERO);
                 timed.unwrap().finish()

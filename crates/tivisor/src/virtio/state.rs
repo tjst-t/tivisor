@@ -5,8 +5,9 @@
 
 use super::registers::{MAX_QUEUES, RegistersState};
 use crate::msix::{MAX_VECTORS, MsixVector};
-use crate::saved::format::{codes, record};
-use crate::virtqueue::QueueState;
+use crate::pci::SLOTS;
+use crate::saved::format::{MAX_LEN, codes, record};
+use crate::virtqueue::{MAX_QUEUE_SIZE, QueueState};
 
 /// Everything about a device that is neither in the configuration space nor in RAM.
 ///
@@ -31,6 +32,14 @@ pub struct VirtioState {
 const MAX_SAVED_VECTORS: usize = MAX_QUEUES + 1;
 /// Another number would need a new version of the section with the PCI devices.
 const _: () = assert!(MAX_SAVED_VECTORS == MAX_VECTORS as usize);
+
+/// The guest decides how many requests are finished but not in the used ring yet. With the largest
+/// queues in all slots, they must leave enough of the file for the vCPUs.
+const _: () = {
+    const REQUEST_LEN: usize = 6;
+    let requests = SLOTS * MAX_QUEUES * MAX_QUEUE_SIZE as usize;
+    assert!(requests * REQUEST_LEN <= MAX_LEN / 2);
+};
 
 record!(VirtioState {
     registers: RegistersState,
