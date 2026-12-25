@@ -593,10 +593,10 @@ fn a_device_that_has_failed_moves_too() {
         // The interrupt about the failure was sent before.
         assert_eq!(device.messages(), []);
         queue.offer_buffer(1, 64);
-        device.notify(0);
         other = other.moved(&moved.machine);
         // The other device works meanwhile.
         assert_quiet_during(&moved.machine, &[SLOT], || {
+            device.notify(0);
             moved.machine.device(SLOT + 1).messages();
             moved.machine.device(SLOT + 1).read_random(&mut other);
         });
