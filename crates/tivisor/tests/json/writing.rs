@@ -1,6 +1,9 @@
 //! What is written is valid and not too long, whatever it contains.
 
-use crate::json::{Limits, MESSAGE_SIZE, TooLong, ValueWriter, read_message, write_message};
+use crate::json::{
+    Limits, MESSAGE_SIZE, TooLong, UnwritableRequest, ValueWriter, read_message, write_message,
+    write_request,
+};
 use crate::measure_memory;
 
 /// Writes `{"a":…}` and returns the text of the value.
@@ -82,11 +85,69 @@ fn strings_are_escaped() {
     assert_eq!(string("a/é😀\u{ffff}"), "\"a/é😀\u{ffff}\"");
     assert_eq!(string("\"\\\n\r\t"), r#""\"\\\n\r\t""#);
     assert_eq!(
-        string("\u{1}\u{8}\u{1f}\u{7f}\u{9b}\u{a0}"),
-        "\"\\u0001\\u0008\\u001f\\u007f\\u009b\u{a0}\""
+        string("\u{1}\u{8}\u{1f} ~\u{7f}\u{80}\u{9b}\u{9f}\u{a0}"),
+        "\"\\u0001\\u0008\\u001f ~\\u007f\\u0080\\u009b\\u009f\u{a0}\""
     );
     // The reader refuses this one.
     assert_eq!(string("a\0b"), "\"a\u{fffd}b\"");
+}
+
+#[test]
+fn a_request_is_not_changed() {
+    let request = |write: &dyn Fn(ValueWriter<'_>)| {
+        write_request(|message| write(message.member("a")))
+            .map(|message| String::from_utf8(message).unwrap())
+    };
+    let max = (1_i64 << 53) - 1;
+    for number in [0, max, -max] {
+        let expected = format!("{{\"a\":{number}}}\0");
+        assert_eq!(request(&|writer| writer.integer(number)), Ok(expected));
+    }
+    for number in [max + 1, -max - 1, i64::MAX, i64::MIN] {
+        let result = request(&|writer| writer.integer(number));
+        assert_eq!(result, Err(UnwritableRequest::IntegerOutOfRange));
+    }
+    let expected = "{\"a\":\"\\u0001é\\n\"}\0".to_owned();
+    assert_eq!(request(&|writer| writer.string("\u{1}é\n")), Ok(expected));
+    let nul = Err(UnwritableRequest::Nul);
+    for text in ["\0", "a\0b"] {
+        assert_eq!(request(&|writer| writer.string(text)), nul);
+        let name = |writer: ValueWriter<'_>| writer.object(|o| o.member(text).null());
+        assert_eq!(request(&name), nul);
+    }
+    let long = "a".repeat(MESSAGE_SIZE);
+    let result = request(&|writer| writer.string(&long));
+    assert_eq!(result, Err(UnwritableRequest::TooLong));
+
+    // A wrong element is neither left out nor forgotten, and the first error stays.
+    let result = request(&|writer| {
+        writer.array(|array| {
+            assert!(array.element_if_it_fits(0, |element| element.integer(1)));
+            assert!(!array.element_if_it_fits(0, |element| element.string("\0")));
+            assert!(!array.element_if_it_fits(0, |element| element.integer(1)));
+            array.element().integer(u64::MAX);
+            array.element().string(&long);
+        });
+    });
+    assert_eq!(result, nul);
+}
+
+/// Other builds do not check this.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the member \"c\" is written twice")]
+fn a_name_cannot_be_written_twice() {
+    let _ = write_message(|message| {
+        // The same name in another object, or without a value, is not a mistake.
+        let _ = message.member("a");
+        message.member("a").object(|object| {
+            object.member("a").null();
+            object.member("b").null();
+        });
+        message.member("c").null();
+        message.member("d").null();
+        message.member("c").integer(1);
+    });
 }
 
 #[test]
@@ -192,6 +253,17 @@ fn as_many_elements_as_fit() {
     let (message, count) = list(length, reserve);
     assert_eq!((message.unwrap().len(), count), (MESSAGE_SIZE, 1));
     assert_eq!(list(length + 1, reserve).1, 0);
+
+    // What does not write anything does not count as an element.
+    let message = write_message(|message| {
+        message.member("a").array(|array| {
+            assert!(!array.element_if_it_fits(0, |_| ()));
+            assert!(array.element_if_it_fits(0, |element| element.integer(1)));
+            assert!(!array.element_if_it_fits(0, |_| ()));
+            assert!(array.element_if_it_fits(0, |element| element.integer(2)));
+        });
+    });
+    assert_eq!(message.as_deref(), Ok(b"{\"a\":[1,2]}\0".as_slice()));
 
     let long = "x".repeat(MESSAGE_SIZE);
     let message = write_message(|message| {

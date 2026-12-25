@@ -189,6 +189,7 @@ fn escapes() {
         "😀\u{10ffff}\u{10000}",
     );
     assert_string("\"\u{7f}\"", "\u{7f}");
+    assert_string(r#""\u0080\u009f""#, "\u{80}\u{9f}");
 
     assert_all_fail(
         Malformed::LoneSurrogate,
@@ -305,6 +306,7 @@ fn a_message_has_a_largest_number_of_elements() {
 #[test]
 fn a_message_has_a_largest_size() {
     for limits in [Limits::REQUEST, Limits::RESPONSE] {
+        assert_eq!(MESSAGE_SIZE, 65_536);
         // With the NUL byte, this is exactly the limit.
         let mut message = b"{}".to_vec();
         message.resize(MESSAGE_SIZE - 1, b' ');
@@ -346,21 +348,15 @@ fn processor_time() -> Duration {
     Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
-#[test]
-fn many_names_do_not_take_quadratic_time() {
-    let message = |count: usize| {
-        let names: Vec<_> = (0..count).map(|i| format!("\"aaa{i:04}\":1")).collect();
-        format!("{{{}}}", names.join(","))
-    };
+/// Fails if the first message, which has 4 times as much in it as the second one, takes much more
+/// than 4 times as long. With quadratic time, it would be 16 times.
+#[track_caller]
+fn assert_linear_time(messages: [String; 2]) {
     let time = |message: &String| {
         let start = processor_time();
         assert!(read_message(message.as_bytes(), Limits::RESPONSE).is_ok());
         processor_time() - start
     };
-    // As many as a message can have. To compare each pair would take 16 times as long as for a
-    // quarter of them.
-    let most = MESSAGE_SIZE / "\"aaa0000\":1,".len() - 1;
-    let messages = [message(most), message(most / 4)];
     // The shortest times are the least disturbed. Both are measured in turns, because the speed
     // of the processor changes.
     let (mut all, mut quarter) = (Duration::MAX, Duration::MAX);
@@ -368,8 +364,28 @@ fn many_names_do_not_take_quadratic_time() {
         all = all.min(time(&messages[0]));
         quarter = quarter.min(time(&messages[1]));
     }
-    println!("{all:?} for {most} names, {quarter:?} for a quarter");
+    println!("{all:?}, and {quarter:?} for a quarter");
     assert!(all < quarter * 9, "{all:?}, {quarter:?}");
+}
+
+#[test]
+fn many_names_do_not_take_quadratic_time() {
+    let message = |count: usize| {
+        let names: Vec<_> = (0..count).map(|i| format!("\"aaa{i:04}\":1")).collect();
+        format!("{{{}}}", names.join(","))
+    };
+    // As many as a message can have.
+    let most = MESSAGE_SIZE / "\"aaa0000\":1,".len() - 1;
+    assert_linear_time([message(most), message(most / 4)]);
+}
+
+#[test]
+fn many_escapes_do_not_take_quadratic_time() {
+    for escape in ["\\n", "\\u00e9", "\\ud83d\\ude00", "a\\n"] {
+        let message = |count: usize| format!("{{\"a\":\"{}\"}}", escape.repeat(count));
+        let most = (MESSAGE_SIZE - "{\"a\":\"\"}\0".len()) / escape.len();
+        assert_linear_time([message(most), message(most / 4)]);
+    }
 }
 
 /// Messages of the largest size that need as much memory as possible.
@@ -448,6 +464,19 @@ fn a_request_needs_less_than_256_kib() {
 }
 
 #[test]
+fn a_short_string_needs_little_memory_in_a_long_message() {
+    for text in ["{\"a\":\"b\"", "{\"a\":\"\\n\""] {
+        let message = format!("{text}{}}}", " ".repeat(MESSAGE_SIZE - 20));
+        for limits in [Limits::REQUEST, Limits::RESPONSE] {
+            let (object, memory) = measure_memory(|| read_message(message.as_bytes(), limits));
+            assert!(object.is_ok());
+            // The smallest vector of members has room for 4.
+            assert!(memory <= 512, "{memory} bytes");
+        }
+    }
+}
+
+#[test]
 fn a_tree_has_no_unused_memory() {
     let count = 300;
     let message = format!("{{\"a\":[{}]}}", vec!["{\"b\":[0]}"; count].join(","));
@@ -479,11 +508,9 @@ fn members_have_a_type() {
         let number = |members: &mut Members| members.required::<u64>("i");
         assert_eq!(members.optional_object("o", number)?, Some(1));
         assert_eq!(members.optional_objects("m", number)?, Some(vec![2, 3]));
-        assert_eq!(members.optional_object("missing", number)?, None);
-        assert_eq!(members.optional_objects("missing", number)?, None);
-        assert_eq!(members.optional::<u64>("missing")?, None);
-        // It was taken.
-        assert_eq!(members.optional::<u64>("i")?, None);
+        assert_eq!(members.optional_object("no object", number)?, None);
+        assert_eq!(members.optional_objects("no objects", number)?, None);
+        assert_eq!(members.optional::<u64>("no number")?, None);
         Ok(())
     });
     assert_eq!(result, Ok(()));
@@ -517,6 +544,61 @@ fn members_have_a_type() {
         ["[]"]
     );
     assert_eq!(accepted::<u64>(&["-1", "0", "-0"]), ["0", "-0"]);
+}
+
+#[test]
+fn a_member_can_be_taken_only_once() {
+    type Take = fn(&mut Members) -> Result<(), InvalidParameter>;
+    let takes: [Take; 5] = [
+        |members| members.optional::<u64>("a").map(|_| ()),
+        |members| members.required::<u64>("a").map(|_| ()),
+        |members| members.object("a", nothing),
+        |members| members.optional_object("a", nothing).map(|_| ()),
+        |members| members.optional_objects("a", nothing).map(|_| ()),
+    ];
+    // The mistake is found without the member too, so any request shows it.
+    for (message, first) in [
+        ("{\"a\":1}", takes[0]),
+        ("{\"a\":{}}", takes[2]),
+        ("{\"a\":null}", takes[0]),
+        ("{}", takes[0]),
+        ("{}", takes[2]),
+    ] {
+        for second in takes {
+            let both = |members: &mut Members| {
+                first(members)?;
+                second(members).map_err(|InvalidParameter(name)| {
+                    InvalidParameter(format!("{name} the second time"))
+                })
+            };
+            let result = read(message).unwrap().read(both);
+            assert_eq!(name(result), "a the second time", "{message}");
+            let result = read(message).unwrap().read_known(both);
+            assert_eq!(name(result), "a the second time", "{message}");
+        }
+    }
+    // The same name in another object is another member.
+    let result: Result<_, InvalidParameter> = read("{\"a\":{\"a\":[{\"a\":1},{\"a\":2}]}}")
+        .unwrap()
+        .read(|members| {
+            members.object("a", |members| {
+                members.optional_objects("a", |members| members.required::<u64>("a"))
+            })
+        });
+    assert_eq!(result, Ok(Some(vec![1, 2])));
+
+    // What is remembered does not depend on the size of the request.
+    let object = read(members(1024)).unwrap();
+    let (result, memory) = measure_memory(|| {
+        object.read_known(|members| {
+            for name in ["a0", "a1", "a2", "missing"] {
+                members.optional::<u64>(name)?;
+            }
+            Ok::<_, InvalidParameter>(())
+        })
+    });
+    assert_eq!(result, Ok(()));
+    assert!(memory <= 256, "{memory} bytes");
 }
 
 fn nothing(_: &mut Members) -> Result<(), InvalidParameter> {

@@ -8,6 +8,7 @@
 //! ```text
 //! let message = read_message(bytes, Limits::REQUEST)?;
 //! // Only takes the request apart. It is carried out after the outermost `read` has succeeded.
+//! // Each member is taken once, and each error is returned or ends the connection.
 //! let request = message.read(|members| {
 //!     oneway = members.optional("oneway").map_err(|_| Error::Close)?.unwrap_or(false);
 //!     let method: String = members.required("method")?;
@@ -38,7 +39,9 @@ pub(crate) use reader::Value;
 pub(crate) use reader::{
     FromValue, InvalidParameter, Limits, Malformed, Members, Object, read_message,
 };
-pub(crate) use writer::{ObjectWriter, TooLong, ValueWriter, write_message};
+pub(crate) use writer::{
+    ObjectWriter, TooLong, UnwritableRequest, ValueWriter, write_message, write_request,
+};
 
 /// The largest message in bytes, with the NUL byte at its end.
 pub(crate) const MESSAGE_SIZE: usize = 64 * 1024;

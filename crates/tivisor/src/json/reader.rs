@@ -78,7 +78,8 @@ impl std::error::Error for Malformed {}
 /// `org.varlink.service.InvalidParameter`.
 ///
 /// This is only the innermost name, also for a member of an object in another one. For an array, it
-/// is the name of the array. The name can come from the peer. It is not longer than any other string of the message.
+/// is the name of the array. The name can come from the peer. It is not longer than any other
+/// string of the message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InvalidParameter(pub(crate) String);
 
@@ -132,6 +133,7 @@ impl Object {
     ) -> Result<T, E> {
         let mut members = Members {
             left: self.members,
+            asked_for: Vec::new(),
             ignores_unknown,
         };
         let result = take(&mut members)?;
@@ -148,9 +150,19 @@ impl Object {
 }
 
 /// The members of an object that were not taken yet.
+///
+/// Each member can be taken only once. To ask for the same name again is an error, whether the
+/// message has that member or not. Otherwise, the second place that asks would get the same answer
+/// as for a missing member, and ignore what the client wants without any sign.
+///
+/// Whoever gets an error has to return it, or refuse the request in another way, for example by
+/// closing the connection. If the error is dropped, the member counts as neither missing nor
+/// unknown.
 #[derive(Debug)]
 pub(crate) struct Members {
     left: Vec<(String, Value)>,
+    /// These come from this program, so the peer cannot make this large.
+    asked_for: Vec<&'static str>,
     ignores_unknown: bool,
 }
 
@@ -158,8 +170,12 @@ impl Members {
     /// Takes a member that can be missing. `null` means the same as a missing member.
     pub(crate) fn optional<T: FromValue>(
         &mut self,
-        name: &str,
+        name: &'static str,
     ) -> Result<Option<T>, InvalidParameter> {
+        if self.asked_for.contains(&name) {
+            return Err(InvalidParameter(name.to_owned()));
+        }
+        self.asked_for.push(name);
         let Some(index) = self.left.iter().position(|(other, _)| other == name) else {
             return Ok(None);
         };
@@ -174,7 +190,10 @@ impl Members {
     }
 
     /// Takes a member that has to be there.
-    pub(crate) fn required<T: FromValue>(&mut self, name: &str) -> Result<T, InvalidParameter> {
+    pub(crate) fn required<T: FromValue>(
+        &mut self,
+        name: &'static str,
+    ) -> Result<T, InvalidParameter> {
         self.optional(name)?
             .ok_or_else(|| InvalidParameter(name.to_owned()))
     }
@@ -183,7 +202,7 @@ impl Members {
     /// [`Object::read`].
     pub(crate) fn optional_object<T, E: From<InvalidParameter>>(
         &mut self,
-        name: &str,
+        name: &'static str,
         take: impl FnOnce(&mut Members) -> Result<T, E>,
     ) -> Result<Option<T>, E> {
         let Some(NestedObject(object)) = self.optional(name)? else {
@@ -196,7 +215,7 @@ impl Members {
     /// are, so `take` is always called. It then finds which member is missing.
     pub(crate) fn object<T, E: From<InvalidParameter>>(
         &mut self,
-        name: &str,
+        name: &'static str,
         take: impl FnOnce(&mut Members) -> Result<T, E>,
     ) -> Result<T, E> {
         let object = self
@@ -208,7 +227,7 @@ impl Members {
     /// Takes an array of objects that can be missing. `take` is called for each object.
     pub(crate) fn optional_objects<T, E: From<InvalidParameter>>(
         &mut self,
-        name: &str,
+        name: &'static str,
         mut take: impl FnMut(&mut Members) -> Result<T, E>,
     ) -> Result<Option<Vec<T>>, E> {
         let Some(objects) = self.optional::<Vec<NestedObject>>(name)? else {
