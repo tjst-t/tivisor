@@ -2,7 +2,7 @@
 //! test is also the only vCPU.
 
 use super::super::registers::DEVICE;
-use super::stops::{Guest, RUNNING, assert_quiet, two_devices};
+use super::stops::{Guest, RUNNING, assert_quiet, assert_quiet_during, two_devices};
 use super::*;
 use crate::devices::NotStopped;
 use crate::pci::{DeviceNotRestored, DeviceState, PciFunction, PciNotSaved};
@@ -594,12 +594,14 @@ fn a_device_that_has_failed_moves_too() {
         assert_eq!(device.messages(), []);
         queue.offer_buffer(1, 64);
         device.notify(0);
-        assert_quiet(&moved.machine);
+        other = other.moved(&moved.machine);
+        // The other device works meanwhile.
+        assert_quiet_during(&moved.machine, &[SLOT], || {
+            moved.machine.device(SLOT + 1).messages();
+            moved.machine.device(SLOT + 1).read_random(&mut other);
+        });
         assert_eq!(device.status(), RUNNING | NEEDS_RESET);
         assert_eq!(moved.state.turns.load(Ordering::SeqCst), 0);
-        other = other.moved(&moved.machine);
-        moved.machine.device(SLOT + 1).messages();
-        moved.machine.device(SLOT + 1).read_random(&mut other);
         saved = save(moved.machine, moved.devices);
     }
     let moved = restore(&saved);

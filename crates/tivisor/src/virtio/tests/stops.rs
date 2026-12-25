@@ -32,15 +32,42 @@ fn snapshot(machine: &Machine) -> Vec<u8> {
 /// Watches that nothing works for a moment.
 #[track_caller]
 pub(super) fn assert_quiet(machine: &Machine) {
-    let ram = snapshot(machine);
-    let sent = || -> usize {
-        let logs = machine.logs.iter();
-        logs.map(|log| log.messages.lock().unwrap().len()).sum()
+    assert_quiet_during(machine, &[SLOT, SLOT + 1], || {});
+}
+
+/// Watches for a moment that the devices in these slots do not work, while `act` can use the
+/// others. A running device may write to its rings and send interrupts at any time, also without
+/// a request.
+#[track_caller]
+pub(super) fn assert_quiet_during(machine: &Machine, slots: &[u8], act: impl FnOnce()) {
+    const LEN: usize = 4 * QUEUE_RAM as usize;
+    let messages = |slot: u8| -> Vec<u32> {
+        let log = &machine.logs[usize::from(slot - SLOT)];
+        let messages = log.messages.lock().unwrap();
+        messages.iter().map(|m| m.data).collect()
     };
-    let before = sent();
+    let ram = snapshot(machine);
+    let before: Vec<_> = slots.iter().map(|&slot| messages(slot)).collect();
+    act();
     std::thread::sleep(WATCH);
-    assert!(snapshot(machine) == ram, "RAM changed");
-    assert_eq!(sent(), before, "an interrupt was sent");
+    let new_ram = snapshot(machine);
+    for (&slot, before) in slots.iter().zip(before) {
+        let start = usize::from(slot - SLOT) * LEN;
+        let changes: Vec<_> = (start..start + LEN)
+            .filter(|&at| ram[at] != new_ram[at])
+            .map(|at| {
+                let address = QUEUES + at as u64;
+                format!("{address:#x}: {:#x} -> {:#x}", ram[at], new_ram[at])
+            })
+            .collect();
+        let first = &changes[..changes.len().min(16)];
+        assert!(
+            changes.is_empty(),
+            "RAM of slot {slot} changed in {} bytes: {first:?}",
+            changes.len()
+        );
+        assert_eq!(messages(slot), before, "slot {slot} sent an interrupt");
+    }
 }
 
 fn unfinished(result: Result<StoppedDevices, NotStopped>) -> Vec<Unfinished> {
