@@ -19,7 +19,14 @@ impl MachineHandle {
     /// until [`Self::resume`]. So the data can continue elsewhere if this VM is ended.
     ///
     /// A running VM is paused first ([`Self::pause`]), with [`Event::Paused`]. A paused one can be
-    /// saved more than once. `timeout` is for the time until all vCPUs and devices have stopped.
+    /// saved more than once. The two files must not be the same one, which is found before the VM
+    /// is paused.
+    ///
+    /// `timeout` is for the time until all vCPUs and devices have stopped. **It should be much
+    /// longer than one second.** While a guest resets itself again and again, the limit for resets
+    /// (D-28) delays the next VM by up to about a second each time, and this has to wait until that
+    /// one is created. With a shorter time, such a guest could prevent most saves.
+    ///
     /// The rest has no limit, except that the control thread has to answer in 30 seconds. But
     /// `canceled` can end it: it is called again and again during the whole save, and once it has
     /// returned true, it always has to. No lock is held then.
@@ -51,6 +58,7 @@ impl MachineHandle {
         let limit = Limit::new(timeout);
         let operation = Operation::begin(&self.0, Action::Save).map_err(|e| self.0.explain(e))?;
         operation.check_reasons()?;
+        files.check()?;
         let is_canceled = || canceled() || operation.is_interrupted();
         let result = operation.save(files, &limit.unless(&is_canceled));
         result.map_err(|e| operation.cause(e, canceled))
@@ -100,6 +108,8 @@ impl Drop for Withdrawal<'_> {
     fn drop(&mut self) {
         if self.is_wanted {
             self.shared.lock().hold = Hold::No;
+            #[cfg(test)]
+            reach(Point::Withdrawn);
         }
     }
 }

@@ -68,6 +68,7 @@ use std::error::Error;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
@@ -101,7 +102,8 @@ const CLOCK_ATTEMPTS: usize = 100;
 /// How long the control thread can need for the state of the stopped devices.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Where a VM is saved to. Both files are replaced.
+/// Where a VM is saved to. Both files are replaced, so they have to be different ones. Two names or
+/// descriptors of the same file are an error ([`SaveError::SameFile`]).
 ///
 /// They contain secrets of the guest, so only the owner should have access to them. After a
 /// failure, whoever has created them has to delete both. After a success, their names also have to
@@ -114,6 +116,18 @@ pub struct SaveFiles<'a> {
     pub ram: &'a File,
 }
 
+impl SaveFiles<'_> {
+    /// Fails if writing the RAM would erase the state.
+    pub(crate) fn check(&self) -> Result<(), SaveError> {
+        let id = |file: &File| file.metadata().map(|m| (m.dev(), m.ino()));
+        let state = id(self.state).map_err(SaveError::File)?;
+        if id(self.ram).map_err(SaveError::File)? == state {
+            return Err(SaveError::SameFile);
+        }
+        Ok(())
+    }
+}
+
 /// Why a VM was not saved. It is as before then: it runs or is paused, unless it ends or is reset.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -121,6 +135,10 @@ pub enum SaveError {
     /// The VM cannot be saved now. The list has all reasons. If they began after the save, the VM
     /// was paused for a moment.
     Blocked(Vec<Blocker>),
+    /// Both of the [`SaveFiles`] are the same file. Nothing was changed.
+    SameFile,
+    /// The host does not tell which files the [`SaveFiles`] are. Nothing was changed.
+    File(io::Error),
     /// The VM ends, or did not stop in time.
     Operation(OperationError),
     /// [`MachineHandle::reset`](crate::machine::MachineHandle::reset) has canceled this. The
@@ -160,6 +178,8 @@ impl fmt::Display for SaveError {
                 }
                 Ok(())
             }
+            Self::SameFile => write!(f, "the state and the RAM need two different files"),
+            Self::File(e) => write!(f, "cannot examine a file for the saved VM: {e}"),
             Self::Operation(e) => e.fmt(f),
             Self::Reset => write!(f, "the save was canceled because the VM was reset"),
             Self::Canceled => write!(f, "the save was canceled"),
@@ -178,7 +198,8 @@ impl fmt::Display for SaveError {
 impl Error for SaveError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Blocked(_) | Self::Reset | Self::Canceled => None,
+            Self::Blocked(_) | Self::SameFile | Self::Reset | Self::Canceled => None,
+            Self::File(e) => Some(e),
             Self::Operation(e) => Some(e),
             Self::Devices(e) => Some(e),
             Self::Clocks(e) => Some(e),
@@ -407,6 +428,7 @@ impl<'a> VmWithClocks<'a> {
                     NotStopped::Ended => SaveError::Canceled,
                     e => SaveError::Devices(e),
                 })?;
+                // The last interrupt of a device can start this timer, so it has to stop after them.
                 let interrupts = source.vm.interrupts().stop();
                 Arc::new(Stopped {
                     interrupts,
@@ -512,6 +534,7 @@ impl<'a> VmWithState<'a> {
         if is_canceled() {
             return Err(SaveError::Canceled);
         }
+        // First, because this can still find a mistake in the state, and the RAM can take minutes.
         state.write_to(files.state).map_err(SaveError::State)?;
         let begin = Instant::now();
         let ram = write_ram(&vm.source.vm.ram(), state.id, files.ram, &is_canceled);

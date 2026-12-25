@@ -5,9 +5,9 @@ use std::fs::File;
 use std::io::Seek;
 use std::os::fd::FromRawFd;
 use std::rc::Rc;
-use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::Receiver;
+use std::sync::{OnceLock, Weak};
 
 use super::hook::{self, Point};
 use super::pause::{
@@ -55,6 +55,20 @@ struct Wishes {
     has_failed_io: AtomicBool,
     /// How often a device was told to continue.
     resumes: AtomicU64,
+    /// Whether that ever happened while the vCPUs could already run.
+    was_resumed_late: AtomicBool,
+    /// To look at the vCPUs.
+    machine: OnceLock<MachineHandle>,
+}
+
+impl Wishes {
+    /// Whether the vCPUs stay as they are. Those that end do not run either.
+    fn vcpus_stand_still(&self) -> bool {
+        match &self.machine.get().unwrap().0.lock().phase {
+            Phase::Running { vcpus, .. } => vcpus.is_paused() || vcpus.is_ending(),
+            _ => true,
+        }
+    }
 }
 
 /// A device that writes to RAM all the time while it works.
@@ -117,6 +131,9 @@ impl PciFunction for Scribe {
         stopped.complete();
     }
     fn resume(&self, _: &mut SlowOperations) {
+        if !self.wishes.vcpus_stand_still() {
+            self.wishes.was_resumed_late.store(true, SeqCst);
+        }
         *self.stopped.lock().unwrap() = false;
         self.wishes.resumes.fetch_add(1, SeqCst);
     }
@@ -256,6 +273,7 @@ impl Guest {
         let choice = Choice::new(false);
         let (mut machine, ram, events) = busy_machine_with(&choice, create);
         change(&mut machine);
+        let _ = wishes.machine.set(machine.handle());
         let guest = Self {
             handle: machine.handle(),
             choice,
@@ -293,6 +311,7 @@ impl Guest {
         let before = self.writes();
         wait_until("the device writes", || self.writes() != before);
         assert_eq!(self.handle.state(), VmState::Running);
+        assert!(!self.wishes.was_resumed_late.load(SeqCst));
     }
 
     /// Nothing changes the RAM.
@@ -452,6 +471,54 @@ fn the_devices_stay_stopped_when_a_paused_vm_is_saved_again() {
     assert_eq!(guest.wishes.resumes.load(SeqCst), 0);
     guest.handle.resume(TIMEOUT).unwrap();
     guest.assert_works();
+    guest.end();
+}
+
+/// The RAM would erase the state, and nobody would see that before the restore.
+#[test]
+fn one_file_for_both_parts_is_an_error_before_the_vm_stops() {
+    let guest = Guest::new();
+    guest.events();
+    let files = Files::new();
+    let names = [1, 2].map(|number| {
+        let name = format!("tivisor-save-{}-{number}", std::process::id());
+        std::env::temp_dir().join(name)
+    });
+    let first = File::create_new(&names[0]).unwrap();
+    let link = std::fs::hard_link(&names[0], &names[1]);
+    let second = File::options().write(true).open(&names[1]);
+    let _ = names.map(std::fs::remove_file);
+    link.unwrap();
+    let second = second.unwrap();
+    let copy = files.state.try_clone().unwrap();
+    let same = [
+        (&files.state, &files.state),
+        (&files.state, &copy),
+        (&first, &second),
+    ];
+    for is_paused in [false, true] {
+        if is_paused {
+            guest.handle.pause(TIMEOUT).unwrap();
+            guest.events();
+        }
+        for (state, ram) in same {
+            let result = guest
+                .handle
+                .save(&SaveFiles { state, ram }, TIMEOUT, &never);
+            assert!(matches!(result, Err(SaveError::SameFile)), "{result:?}");
+            assert_eq!(state.metadata().unwrap().len(), 0);
+        }
+        // The save has stopped neither the vCPUs nor the devices.
+        assert_eq!(guest.events(), []);
+        assert_eq!(guest.wishes.resumes.load(SeqCst), 0);
+        assert!(!is_busy(&guest.handle));
+    }
+    assert_eq!(guest.handle.state(), VmState::Paused);
+    guest.handle.resume(TIMEOUT).unwrap();
+    guest.assert_works();
+    // Two files are not the same only because they have the same content or directory.
+    let saved = guest.save(&files).unwrap();
+    files.check(&saved);
     guest.end();
 }
 
@@ -717,6 +784,39 @@ fn a_vm_that_starts_during_a_canceled_save_is_resumed() {
     assert!(!Guest::follow(false, &events), "{events:?}");
     let is_paused = |e: &Event| matches!(e, Event::Started { paused: true, .. });
     assert!(events.iter().any(is_paused), "{events:?}");
+    guest.end();
+}
+
+/// The next VM can start as soon as the canceled save has let the last one go. It must not start
+/// paused only because of that save.
+#[test]
+fn a_canceled_save_withdraws_its_pause_before_it_lets_the_vm_go() {
+    let guest = Guest::new();
+    guest.events();
+    let files = Files::new();
+    let was_withdrawn = Rc::new(Cell::new(false));
+    let (handle, for_hook) = (guest.handle.clone(), Rc::clone(&was_withdrawn));
+    hook::set(Point::DevicesRead, move || {
+        let source = match &handle.0.lock().phase {
+            Phase::Running { source, .. } => Arc::downgrade(source),
+            _ => panic!("there is no VM"),
+        };
+        handle.reset().unwrap();
+        wait_until("only the save has the VM", || source.strong_count() == 1);
+        hook::set(Point::Withdrawn, move || {
+            assert_eq!(source.strong_count(), 1);
+            let state = handle.0.lock();
+            assert_eq!(state.hold, Hold::No);
+            assert!(!matches!(state.phase, Phase::Running { .. }));
+            for_hook.set(true);
+        });
+    });
+    let error = guest.save(&files).unwrap_err();
+    assert!(matches!(error, SaveError::Reset), "{error:?}");
+    assert!(was_withdrawn.get());
+    guest.assert_works();
+    let events = guest.events();
+    assert!(!Guest::follow(false, &events), "{events:?}");
     guest.end();
 }
 

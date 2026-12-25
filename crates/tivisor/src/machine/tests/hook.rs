@@ -25,6 +25,8 @@ pub(in crate::machine) enum Point {
     DevicesRead,
     /// Both files are written, but it is not decided whether the save has succeeded.
     Written,
+    /// A save that has failed does not want the VM to be paused any more.
+    Withdrawn,
     /// The save has succeeded, but still keeps the VM.
     Saved,
 }

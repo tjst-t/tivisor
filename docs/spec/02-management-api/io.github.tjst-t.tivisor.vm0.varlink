@@ -110,7 +110,7 @@ method GetStatus() -> (status: Status)
 # next: pass this as after to continue on another connection
 method Subscribe(after: ?int, instance: ?string) -> (events: []Event, missed: bool, next: int)
 
-# Replies when no vCPU runs any more.
+# Replies when no vCPU runs any more. For timeout_ms, see Save.
 method Pause(timeout_ms: ?int, request_id: ?string, instance: ?string) -> (summary: Summary)
 
 # Removes these reasons, by default operator, and lets the VM run if none is left. Also starts a
@@ -128,7 +128,8 @@ method Reset(request_id: ?string, instance: ?string) -> (summary: Summary, boot:
 method Terminate(instance: ?string) -> (summary: Summary)
 
 # Saves the VM to two new, empty files. They are indices of the descriptors that come with this
-# message. The VM stays paused after a success.
+# message. The VM stays paused after a success. timeout_ms is for the stop of the VM, and should be
+# much longer than 1000, or a guest that resets itself all the time can prevent most saves.
 method Save(
   state_descriptor: int,
   ram_descriptor: int,
