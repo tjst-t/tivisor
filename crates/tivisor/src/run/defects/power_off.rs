@@ -86,14 +86,25 @@ impl Files {
         test: &str,
         backtrace: bool,
     ) -> (Process, mpsc::Receiver<String>, thread::JoinHandle<String>) {
+        self.start_test_with_arenas(test, backtrace, "1")
+    }
+
+    /// As `start_test`, with another value of `MALLOC_ARENA_MAX`.
+    pub(super) fn start_test_with_arenas(
+        &self,
+        test: &str,
+        backtrace: bool,
+        arenas: &str,
+    ) -> (Process, mpsc::Receiver<String>, thread::JoinHandle<String>) {
         let (output, stdout) = io::pipe().unwrap();
         let (errors, stderr) = io::pipe().unwrap();
-        let process = Process::start_with(
+        let process = Process::start_with_arenas(
             test,
             self.0.as_os_str(),
             stdout.into(),
             stderr.into(),
             backtrace,
+            arenas.as_ref(),
         );
         let (sender, lines) = mpsc::channel();
         thread::spawn(move || {

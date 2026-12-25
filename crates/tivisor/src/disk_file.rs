@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use tivisor::virtio::{Disk, DiskError, DiskOptions, WriteErrors};
 
-use crate::preparation::ArgumentFile;
+use crate::preparation::{ArgumentFile, FoundFile};
 
 /// A disk on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +69,10 @@ impl DiskArgument {
 }
 
 fn open(file: &ArgumentFile, read_only: bool) -> io::Result<File> {
+    open_found(&file.find_again()?, read_only)
+}
+
+fn open_found(file: &FoundFile, read_only: bool) -> io::Result<File> {
     let kind = file.metadata().file_type();
     let mut flags = libc::O_DIRECT;
     if kind.is_block_device() {
@@ -99,4 +103,29 @@ fn lock(file: &File, read_only: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::*;
+
+    /// A new file can have the number of a removed one. So a pipe can be in the place of the file
+    /// that the path meant at the start. Opening it can wait forever.
+    #[test]
+    fn a_pipe_that_is_found_again_is_not_opened() {
+        let name = format!("tivisor-replaced-{}", std::process::id());
+        let path = std::env::current_exe().unwrap().with_file_name(name);
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name is a valid string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let found = ArgumentFile::find(&path).and_then(|file| file.find_again());
+        fs::remove_file(&path).unwrap();
+        // For writing too, so that a wrong attempt would succeed and not wait.
+        let error = open_found(&found.unwrap(), false).unwrap_err();
+        assert_eq!(error.to_string(), DiskError::NotADisk.to_string());
+    }
 }

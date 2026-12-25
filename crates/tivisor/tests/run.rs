@@ -1161,6 +1161,73 @@ fn paths_that_mean_another_file_later_are_errors() {
     }
 }
 
+/// The path with the number of the process itself is not one of those that are known.
+#[test]
+fn a_descriptor_by_the_number_of_the_process_is_an_error() {
+    let files = disk_directory();
+    let image = bzimage(power_off());
+    let kernel = files.file("kernel", &image);
+    for option in ["--disk", "--kernel"] {
+        let file = files.file("file", &image);
+        // The process gets the number of the shell.
+        let mut command = program("sh".as_ref(), &["-c"]);
+        command.arg("exec \"$@\" /proc/$$/fd/3 3<>\"$0\"");
+        command.arg(&file).arg(env!("CARGO_BIN_EXE_tivisor"));
+        command.args(["run", "--memory-mib=64", "--cpus=1"]);
+        if option != "--kernel" {
+            command.arg("--kernel").arg(&kernel);
+        }
+        command.arg(option);
+        let (code, _, errors) = Process::start(&mut command).finish();
+        assert_eq!(code, Some(1), "{option}: {errors}");
+        let hint = "The path of an inherited descriptor has to be exactly /dev/fd/N";
+        assert!(errors.contains(hint), "{option}: {errors}");
+        assert_eq!(fs::read(&file).unwrap(), image);
+    }
+}
+
+/// The path has another file after TiVisor has looked for it, and before it opens it.
+#[test]
+fn a_disk_that_is_replaced_during_the_start_is_not_used() {
+    let files = disk_directory();
+    let pipe = files.0.join("pipe");
+    let path = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    // SAFETY: the path is a valid string.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let disk = files.file("disk", &[0; 4096]);
+    // It exists at the same time as the first one, so it has another inode.
+    let other = files.file("other", &[1; 4096]);
+    let mut process = Process::start(run(&pipe, 1).arg("--disk").arg(&disk));
+    // This waits until TiVisor opens the kernel, which it does before it opens the disks.
+    let writer = thread::spawn(move || File::options().write(true).open(pipe).unwrap());
+    let mut writer = join(writer);
+    fs::rename(&other, &disk).unwrap();
+    writer.write_all(&bzimage(power_off())).unwrap();
+    drop(writer);
+    let status = process.wait();
+    let (_, _, errors) = process.finish();
+    assert_eq!(status.code(), Some(1), "{errors}");
+    assert!(errors.contains("it became another file"), "{errors}");
+    assert!(errors.contains("start the VM again"), "{errors}");
+    assert_eq!(fs::read(&disk).unwrap(), [1; 4096]);
+}
+
+/// Nobody else can find them any more, but they are still usable.
+#[test]
+fn removed_files_can_be_used_with_their_descriptors() {
+    let files = disk_directory();
+    let image = files.file("kernel", &bzimage(power_off()));
+    let disk = files.file("disk", &[0; 4096]);
+    let mut command = run("/dev/fd/950".as_ref(), 1);
+    command.args(["--read-only-disk", "/dev/fd/951"]);
+    inherit(&mut command, File::open(&image).unwrap().into(), 950);
+    inherit(&mut command, File::open(&disk).unwrap().into(), 951);
+    fs::remove_file(image).unwrap();
+    fs::remove_file(disk).unwrap();
+    let (code, _, errors) = Process::start(&mut command).finish();
+    assert_eq!((code, &*errors), (Some(0), ""));
+}
+
 /// The process has fewer addresses than the RAM needs, but enough for the rest. If it did not
 /// check the memory, it could therefore not map the RAM, and would not use up the memory of the
 /// host.

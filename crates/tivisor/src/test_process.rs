@@ -33,6 +33,20 @@ impl Process {
         stderr: Stdio,
         backtrace: bool,
     ) -> Self {
+        // The program does this itself, but the tests have threads before they can do it.
+        let arenas = "1".as_ref();
+        Self::start_with_arenas(test, value, stdout, stderr, backtrace, arenas)
+    }
+
+    /// As `start_with`, but with another value of `MALLOC_ARENA_MAX`.
+    pub fn start_with_arenas(
+        test: &str,
+        value: &OsStr,
+        stdout: Stdio,
+        stderr: Stdio,
+        backtrace: bool,
+        arenas: &OsStr,
+    ) -> Self {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             // Otherwise the tests keep what the standard library writes.
@@ -40,8 +54,8 @@ impl Process {
             .arg(test)
             .env(VARIABLE, value)
             .env_remove("RUST_LIB_BACKTRACE")
-            // The program does this itself, but the tests have threads before they can do it.
-            .env("MALLOC_ARENA_MAX", "1")
+            .env("MALLOC_ARENA_MAX", arenas)
+            .env_remove("GLIBC_TUNABLES")
             .env("RUST_BACKTRACE", if backtrace { "1" } else { "0" })
             .stdin(Stdio::null())
             .stdout(stdout)

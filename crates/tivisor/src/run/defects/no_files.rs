@@ -63,6 +63,8 @@ fn process_without_files() {
     let Some(directory) = std::env::var_os(VARIABLE).map(PathBuf::from) else {
         return;
     };
+    // As in `main`.
+    crate::preparation::limit_arenas();
     FORBIDS_FILES.store(true, Ordering::SeqCst);
     let has = |name| directory.join(name).exists();
     let arguments = Arguments {
@@ -142,6 +144,29 @@ fn a_vm_opens_no_files_even_if_it_restarts() {
             assert!(!errors.contains(message), "{errors}");
         }
         assert!(!socket.exists());
+    }
+}
+
+/// The C library ignores the first of these and then calculates a number from a file. The others
+/// mean something else for it than for this program.
+#[test]
+fn a_strange_number_of_arenas_opens_no_files() {
+    for arenas in ["08", " 8", "0X8", "-1", "x"] {
+        let files = Files::new("no-files-arenas", &boot::kernel());
+        files.add("initramfs", &boot::reboot_initramfs());
+        let (process, lines, errors) = files.start_test_with_arenas(PROCESS, false, arenas);
+        // Once more after a restart.
+        for _ in 0..2 {
+            if let Err(e) = try_wait_for(&lines, "TiVisor: ready.") {
+                drop(process);
+                panic!("{arenas:?}: {e}: {}", errors.join().unwrap());
+            }
+        }
+        send(&process, libc::SIGTERM);
+        let mut process = process;
+        let status = process.wait();
+        let errors = errors.join().unwrap();
+        assert_eq!(status.code(), Some(143), "{arenas:?}: {status}: {errors}");
     }
 }
 

@@ -37,24 +37,46 @@ impl ArgumentFile {
         &self.path
     }
 
+    /// Finds the file again, to open it. If the path means another one now, that one is not even
+    /// opened for access, so this has no effect on it.
+    pub fn find_again(&self) -> io::Result<FoundFile> {
+        let mut only_find = OpenOptions::new();
+        only_find.read(true).custom_flags(libc::O_PATH);
+        let file = only_find.open(&self.path)?;
+        let metadata = file.metadata()?;
+        let id = |metadata: &Metadata| (metadata.dev(), metadata.ino());
+        if id(&metadata) != id(&self.metadata) {
+            return Err(io::Error::other(
+                "it became another file while TiVisor started\nhint: if somebody replaced the \
+                 file at that moment, start the VM again. The path of an inherited descriptor \
+                 has to be exactly /dev/fd/N or /proc/self/fd/N",
+            ));
+        }
+        Ok(FoundFile { file, metadata })
+    }
+
+    /// Opens the file, as [`Self::find_again`] and [`FoundFile::open`].
+    pub fn open(&self, options: &OpenOptions) -> io::Result<File> {
+        self.find_again()?.open(options)
+    }
+}
+
+/// A file that cannot be replaced any more, but is not open for access yet.
+#[derive(Debug)]
+pub struct FoundFile {
+    file: File,
+    metadata: Metadata,
+}
+
+impl FoundFile {
+    /// Of exactly the file that [`Self::open`] opens. A number of an inode can be used again for
+    /// a file of another type, so what was known before does not count.
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }
 
-    /// Opens the file. If the path means another one now, that one is not even opened for access,
-    /// so this has no effect on it.
     pub fn open(&self, options: &OpenOptions) -> io::Result<File> {
-        let mut only_find = OpenOptions::new();
-        only_find.read(true).custom_flags(libc::O_PATH);
-        let found = only_find.open(&self.path)?;
-        let id = |metadata: &Metadata| (metadata.dev(), metadata.ino());
-        if id(&found.metadata()?) != id(&self.metadata) {
-            return Err(io::Error::other(
-                "it became another file while TiVisor started\nhint: the path of an inherited \
-                 descriptor has to be exactly /dev/fd/N or /proc/self/fd/N",
-            ));
-        }
-        options.open(format!("/proc/self/fd/{}", found.as_raw_fd()))
+        options.open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
 }
 
@@ -120,9 +142,12 @@ pub fn limit_arenas() {
     unsafe { libc::mallopt(libc::M_ARENA_MAX, chosen.unwrap_or(ARENAS)) };
 }
 
-/// The number of arenas that the variables of the C library set, if this can read it. Zero stands
-/// for the calculated one. As in the C library, the second variable is more important, and the last
-/// number in it.
+/// The number of arenas that the variables of the C library set, if this can read it: decimal, or
+/// hexadecimal with `0x`. Zero stands for the calculated one, so it does not count. As in the C
+/// library, the second variable is more important, and the last number in it.
+///
+/// The C library reads some values in another way, for example with spaces or a zero at the start.
+/// That only changes the number, because `mallopt` always gets one.
 fn chosen_arenas(arena_max: &str, tunables: &str) -> Option<libc::c_int> {
     let number = |value: &str| {
         let number = match value.strip_prefix("0x") {
