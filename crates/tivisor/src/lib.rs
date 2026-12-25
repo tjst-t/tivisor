@@ -65,3 +65,20 @@ pub mod virtio;
 mod virtqueue;
 pub mod vm;
 pub mod vmgenid;
+
+#[cfg(test)]
+mod tests {
+    use std::hint::black_box;
+
+    /// `scripts/long-tests.sh` runs this first. An optimized build has these checks only if it
+    /// is asked for each of them.
+    #[test]
+    #[ignore = "only for the long tests"]
+    fn the_long_tests_check_overflows() {
+        let is_checked = |calculate: fn()| std::panic::catch_unwind(calculate).is_err();
+        assert!(is_checked(|| {
+            black_box(black_box(255_u8) + black_box(1));
+        }));
+        assert!(is_checked(|| debug_assert!(black_box(false))));
+    }
+}

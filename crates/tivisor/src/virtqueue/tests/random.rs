@@ -4,7 +4,8 @@
 //! test and a new seed every time:
 //!
 //! ```text
-//! cargo test --release --config profile.release.debug-assertions=true -p tivisor \
+//! cargo test --release --config profile.release.debug-assertions=true \
+//!     --config profile.release.overflow-checks=true -p tivisor \
 //!     --lib virtqueue::tests::random -- --ignored --nocapture --test-threads=1
 //! ```
 //!

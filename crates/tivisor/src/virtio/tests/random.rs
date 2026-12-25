@@ -4,7 +4,8 @@
 //! time:
 //!
 //! ```text
-//! cargo test --release --config profile.release.debug-assertions=true -p tivisor \
+//! cargo test --release --config profile.release.debug-assertions=true \
+//!     --config profile.release.overflow-checks=true -p tivisor \
 //!     --lib virtio::tests::random -- --ignored --nocapture
 //! ```
 

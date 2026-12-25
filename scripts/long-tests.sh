@@ -33,11 +33,24 @@ else
     done
 fi
 
-# Optimized, but with the checks of a debug build, also for overflows.
+# Optimized, but with the checks of a debug build. Those for overflows have a setting of their own.
 run() {
-    cargo test --release --config profile.release.debug-assertions=true -p tivisor "$@" -- \
+    cargo test --release --config profile.release.debug-assertions=true \
+        --config profile.release.overflow-checks=true -p tivisor "$@" -- \
         --ignored --nocapture --test-threads=1
 }
+
+# Without the checks, the tests would succeed and say less than they seem to.
+echo "=== are the checks in the build?"
+output=$(run --lib the_long_tests_check_overflows 2>&1)
+case $output in
+*"test result: ok. 1 passed"*) ;;
+*)
+    printf '%s\n' "$output" >&2
+    echo "error: the build does not work, or it does not check overflows" >&2
+    exit 1
+    ;;
+esac
 
 results=
 failed=0
