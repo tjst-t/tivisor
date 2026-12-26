@@ -20,7 +20,6 @@ const MOMENT: &str = "moment";
 const PATIENCE: &str = "patience";
 
 static SHARED: OnceLock<Arc<Mutex<Interruption>>> = OnceLock::new();
-static PAUSES: AtomicBool = AtomicBool::new(false);
 static HAS_MANY_EVENTS: AtomicBool = AtomicBool::new(false);
 static WAITS_IN_RESET: AtomicBool = AtomicBool::new(false);
 static MAIN_WAITS: AtomicBool = AtomicBool::new(false);
@@ -77,17 +76,6 @@ pub(super) fn before_start(interruption: &Arc<Mutex<Interruption>>) {
             }
         });
     }
-    if !PAUSES.load(Ordering::SeqCst) {
-        return;
-    }
-    let machine = lock(interruption).machine.clone().unwrap();
-    thread::spawn(move || {
-        while !machine.has_started() {
-            thread::sleep(Duration::from_millis(1));
-        }
-        machine.pause(TIMEOUT).unwrap();
-        print_mark();
-    });
 }
 
 /// The main thread adds the devices to a VM. The first one is there already if this is a reset.
@@ -119,8 +107,8 @@ fn process_that_ends() {
     MAIN_IS_FIRST.store(moment.ends_with("AndMainIsFirst"), Ordering::SeqCst);
     let flag = match &*moment {
         "EndingAndMainIsFirst" => Some(&MAIN_WAITS),
-        "Paused" => Some(&PAUSES),
-        "Resetting" => Some(&WAITS_IN_RESET),
+        "Pausing" => Some(&MARKS_BLOCK),
+        "Resetting" | "Resuming" => Some(&WAITS_IN_RESET),
         "Ending" => Some(&STOP_BEFORE_REPORT),
         "Decided" => Some(&STOP_BEFORE_FINISH),
         _ => None,
@@ -168,6 +156,8 @@ machine_code!(
     "jmp 2b",
 );
 
+machine_code!(block, "mov edx, 0x310", "in al, dx", "2: hlt", "jmp 2b",);
+
 machine_code!(
     reset_once,
     "mov al, 0xfe",
@@ -181,6 +171,8 @@ machine_code!(
 enum Guest {
     Waits,
     TurnsOff,
+    /// A device blocks its vCPU for ever.
+    Blocks,
     Resets,
     PanicsVcpu,
     /// During a reset.
@@ -188,13 +180,14 @@ enum Guest {
     /// The same, but the thread stops while it drops its variables.
     PanicsMainAndStops,
 }
-use Guest::{PanicsMain, PanicsMainAndStops, PanicsVcpu, Resets, TurnsOff, Waits};
+use Guest::{Blocks, PanicsMain, PanicsMainAndStops, PanicsVcpu, Resets, TurnsOff, Waits};
 
 impl Guest {
     fn code(self) -> &'static [u8] {
         match self {
             Waits => only_wait(),
             TurnsOff => turn_off(),
+            Blocks => block(),
             Resets => reset_once(),
             PanicsVcpu => panic_vcpu(),
             PanicsMain => panic_main(),
@@ -213,6 +206,12 @@ enum Moment {
     /// The same with a disk that the guest can write to.
     RunningWithDisk,
     Paused,
+    /// The same with a disk that the guest can write to.
+    PausedWithDisk,
+    /// A vCPU does not answer, so a pause waits for it. There is such a disk.
+    Pausing,
+    /// The paused VM is reset, and a resume waits for the next one. There is such a disk.
+    Resuming,
     Resetting,
     /// The VM has ended, or ends because of the steps. The main thread stops before it tells how, so
     /// only a further signal ends the process.
@@ -239,8 +238,8 @@ enum Step {
     RightKernel,
 }
 use Moment::{
-    Creating, CreatingAndMainIsFirst, Decided, Ending, EndingAndMainIsFirst, Paused, Resetting,
-    Running, RunningWithDisk,
+    Creating, CreatingAndMainIsFirst, Decided, Ending, EndingAndMainIsFirst, Paused,
+    PausedWithDisk, Pausing, Resetting, Resuming, Running, RunningWithDisk,
 };
 use Step::{RightKernel, Signal, Terminate, WrongKernel};
 
@@ -264,8 +263,10 @@ const PAUSED_AND_ENDING: &str = r#""state":"paused","activity":"ending""#;
 const SHUTTING_DOWN: &str = r#""state":"running","activity":"shutting_down""#;
 const BY_API: &str = "the VM was ended through the API";
 const BY_TERM: &str = "SIGTERM ended the VM";
+const WITHOUT_GUEST: &str = "SIGTERM ended the VM, without waiting for the guest";
 const RESTARTED: &str = "the VM was restarted 1 times";
 const RESTARTS: &str = "the guest restarts the VM";
+const RESTARTS_BY_API: &str = "tivisor: the VM restarts";
 
 const CASES: &[Case] = &[
     case(
@@ -335,10 +336,7 @@ const CASES: &[Case] = &[
         &[Signal(TERM, Some(SHUTTING_DOWN)), Signal(INT, None)],
         143,
         "signals",
-        &[
-            "SIGTERM: waiting up to ",
-            "SIGTERM ended the VM, without waiting for the guest",
-        ],
+        &["SIGTERM: waiting up to ", WITHOUT_GUEST],
     ),
     //
     case(
@@ -357,7 +355,59 @@ const CASES: &[Case] = &[
         "main",
         &[BY_API],
     ),
+    // The guest is not asked, because it cannot react.
+    case(
+        PausedWithDisk,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(
+        PausedWithDisk,
+        Waits,
+        &[Terminate(PAUSED_AND_ENDING)],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    // The guest still runs, so it is asked, and the pause ends without an effect.
+    case(
+        Pausing,
+        Blocks,
+        &[Signal(TERM, Some(SHUTTING_DOWN)), Signal(INT, None)],
+        143,
+        "signals",
+        &["SIGTERM: waiting up to ", WITHOUT_GUEST],
+    ),
     //
+    // The vCPU never ends, so nobody waits for it after the signal.
+    case(
+        Pausing,
+        Blocks,
+        &[Terminate(ENDING), Signal(INT, None)],
+        0,
+        "signals",
+        &[BY_API],
+    ),
+    // The VM stays paused, so its guest is not asked.
+    case(
+        Resuming,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[RESTARTS_BY_API, BY_TERM],
+    ),
+    case(
+        Resuming,
+        Waits,
+        &[Terminate(PAUSED_AND_ENDING)],
+        0,
+        "main",
+        &[RESTARTS_BY_API, BY_API],
+    ),
     case(
         Resetting,
         Resets,
@@ -543,9 +593,14 @@ fn connect(socket: &Path) -> io::Result<BufReader<UnixStream>> {
     Ok(BufReader::new(client))
 }
 
+/// With more time than usual.
+const PAUSE: &str = r#"Pause","parameters":{"timeout_ms":600000}}"#;
+const RESUME: &str = r#"Resume","parameters":{"timeout_ms":600000}}"#;
+
 /// An error if the process has ended before the reply.
 fn call(client: &mut BufReader<UnixStream>, method: &str) -> io::Result<String> {
-    let request = format!("{{\"method\":\"{VM}.{method}\"}}\0");
+    let end = if method.ends_with('}') { "" } else { "\"}" };
+    let request = format!("{{\"method\":\"{VM}.{method}{end}\0");
     client.get_mut().write_all(request.as_bytes())?;
     let mut reply = Vec::new();
     client.read_until(0, &mut reply)?;
@@ -588,7 +643,10 @@ fn check_case(i: usize, case: &Case) {
     let name = format!("{i}: {moment:?}, {:?}", case.steps);
     let files = Files::new(&format!("end-{i}"), &boot::bzimage(case.guest.code()));
     files.add(MOMENT, format!("{moment:?}").as_bytes());
-    if moment != RunningWithDisk {
+    if !matches!(
+        moment,
+        RunningWithDisk | PausedWithDisk | Pausing | Resuming
+    ) {
         fs::remove_file(files.0.join("disk")).unwrap();
     }
     let kernel = files.0.join("kernel");
@@ -603,11 +661,42 @@ fn check_case(i: usize, case: &Case) {
     }
     // The guest does nothing, so the main thread only stops because of the first step.
     let mut must_stop = false;
+    let mut waiting = None;
     match (moment, case.guest) {
         (Creating | CreatingAndMainIsFirst, _) => wait_for_status(&socket, r#""state":"creating""#),
         // They end by themselves.
         _ if case.steps.is_empty() => {}
-        (Paused | Resetting, _) | (_, PanicsMainAndStops) => wait_for_mark(),
+        (Resetting, _) | (_, PanicsMainAndStops) => wait_for_mark(),
+        (Paused | PausedWithDisk, _) => {
+            wait_for_status(&socket, r#""state":"running""#);
+            let reply = ask(&socket, PAUSE).unwrap();
+            assert!(reply.contains(r#""state":"paused""#), "{name}: {reply}");
+        }
+        (Resuming, _) => {
+            wait_for_status(&socket, r#""state":"running""#);
+            for method in [PAUSE, "Reset"] {
+                let reply = ask(&socket, method).unwrap();
+                assert!(reply.starts_with(r#"{"parameters""#), "{name}: {reply}");
+            }
+            wait_for_mark();
+            let path = socket.clone();
+            waiting = Some(thread::spawn(move || ask(&path, RESUME)));
+            // This is refused in any case, and tells whether the other thread has the resume.
+            let start = Instant::now();
+            while !ask(&socket, PAUSE)
+                .unwrap()
+                .contains(r#""operation":"resume""#)
+            {
+                assert!(start.elapsed() < TIMEOUT, "{name}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        (Pausing, _) => {
+            wait_for_mark();
+            let path = socket.clone();
+            waiting = Some(thread::spawn(move || ask(&path, PAUSE)));
+            wait_for_status(&socket, r#""activity":"pausing""#);
+        }
         (Ending | Decided | EndingAndMainIsFirst, Waits) => {
             wait_for_status(&socket, r#""state":"running""#);
             must_stop = true;
@@ -641,6 +730,11 @@ fn check_case(i: usize, case: &Case) {
         }
         if std::mem::take(&mut must_stop) {
             wait_for_mark();
+        }
+        // Long before its time is over.
+        if let Some(waiting) = waiting.take() {
+            let reply = waiting.join().unwrap().unwrap();
+            assert!(reply.contains(&format!("{VM}.Ending")), "{name}: {reply}");
         }
     }
     let code = process.wait().code();

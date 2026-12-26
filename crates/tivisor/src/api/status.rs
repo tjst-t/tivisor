@@ -2,12 +2,13 @@
 //! definition of the interface.
 
 use std::io;
+use std::time::Duration;
 
 use crate::control::ResetReason;
 use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
 use crate::json::{ObjectWriter, ValueWriter};
-use crate::machine::{Activity, MachineStatus, VmState};
+use crate::machine::{Activity, MachineStatus, OperationError, PowerButtonError, VmState};
 use crate::saved::random_id;
 
 use super::events::Events;
@@ -19,7 +20,12 @@ const ERROR: usize = 4096;
 const TRIPLE_FAULT: usize = 1024;
 
 /// What a client can ask about. The thread for the requests calls these functions, so they have to
-/// return soon, and must not make system calls that this thread may not make.
+/// return soon, and must not make system calls that this thread may not make. Only
+/// [`Self::pause`] and [`Self::resume`] can take long, because they have a thread of their own.
+///
+/// The operations fail with [`OperationError::Ended`] or [`PowerButtonError::NotRunning`] when the
+/// process waits for the guest to turn its power off, or ends. They tell the client nothing more
+/// about the reason than [`Self::status`] does after them.
 pub trait Operator {
     /// Identifies this process among all that have used the same socket.
     fn instance(&self) -> &str;
@@ -29,6 +35,20 @@ pub trait Operator {
 
     /// The events that [`Status::sequence`] counts.
     fn events(&self) -> &Events;
+
+    /// Pauses the VM ([`MachineHandle::pause`](crate::machine::MachineHandle::pause)).
+    fn pause(&self, timeout: Duration) -> Result<(), OperationError>;
+
+    /// Lets the VM continue ([`MachineHandle::resume`](crate::machine::MachineHandle::resume)).
+    fn resume(&self, timeout: Duration) -> Result<(), OperationError>;
+
+    /// Presses the power button if the guest reacts to it
+    /// ([`MachineHandle::ask_to_turn_off`](crate::machine::MachineHandle::ask_to_turn_off)).
+    fn press_power_button(&self) -> Result<(), PowerButtonError>;
+
+    /// Resets the VM, and returns the number of the VM to wait for
+    /// ([`MachineHandle::reset`](crate::machine::MachineHandle::reset)).
+    fn reset(&self) -> Result<u64, OperationError>;
 
     /// Ends the VM and the process without asking the guest. If they end already, this changes
     /// nothing. The process waits for a short time until the reply is sent ([`Replies`]).
@@ -84,14 +104,23 @@ pub enum Vm {
 /// The part of the status that is also in every error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Summary {
-    state: &'static str,
-    activity: Option<&'static str>,
+    pub(super) state: &'static str,
+    pub(super) activity: Option<&'static str>,
     pause_reasons: &'static [&'static str],
     boot: u64,
     sequence: u64,
 }
 
 impl Status {
+    /// Why the VM or the process has failed.
+    pub(super) fn error(&self) -> Option<&String> {
+        let of_vm = match &self.vm {
+            Vm::Created(vm) => vm.error.as_ref(),
+            Vm::Creating => None,
+        };
+        self.error.as_ref().or(of_vm)
+    }
+
     pub(super) fn summary(&self) -> Summary {
         let (state, activity, boot) = match &self.vm {
             Vm::Creating => ("creating", None, 0),
@@ -173,8 +202,7 @@ impl Status {
             // The reasons against a save follow together with that method (#71).
             status.member("blockers").array(|_| {});
             write_isolation(&self.isolation, status.member("isolation"));
-            let error = vm.and_then(|vm| vm.error.as_ref());
-            if let Some(error) = self.error.as_ref().or(error) {
+            if let Some(error) = self.error() {
                 status.member("error").shortened(one_line(error), ERROR);
             }
         });

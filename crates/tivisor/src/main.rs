@@ -27,6 +27,11 @@ Commands:
   run      Run a VM until its power is off
   status   Show what a running VM is doing
   events   Show what happens to a running VM, until it ends
+  pause    Stop the vCPUs of a running VM
+  resume   Let them continue
+  power-button
+           Press the power button of a running VM
+  reset    Restart a running VM at once, without asking its guest
   terminate
            End a running VM at once, like a power cut
   check    List the required host features and whether each one is available, and the CPU
@@ -71,8 +76,7 @@ Arguments of run:
   --api PATH          Create a socket for the management API (optional). Only the same user
                       and root can connect. There must be nothing at the path yet. The
                       socket is removed at the end, but not if the process is killed or
-                      the host does not support Landlock. The API can only tell the status
-                      and the events, and end the VM so far.
+                      the host does not support Landlock.
   --isolation on|off  Whether the process gives up access to the host before the VM starts
                       (optional). off is only for finding the reason of a problem, and
                       causes a warning. See the exit code 159.
@@ -86,7 +90,8 @@ the standard error, and each line begins with the name of the program.
 SIGINT and SIGTERM end the VM. If the guest can write to a disk, the first signal presses
 its power button and waits up to 30 seconds. What the guest has not written to its disks
 after that is lost. The next signal ends the VM at once, except for the same one within a
-second. The command terminate also ends the VM, but at once and without the power button.
+second. A VM that is paused ends at once, because its guest cannot react.
+The command terminate also ends the VM, but at once and without the power button.
 
 Arguments of status:
   --api PATH          The socket of the VM, which is the argument --api of run
@@ -95,6 +100,19 @@ Arguments of status:
 Arguments of events:
   --api PATH          The socket of the VM, which is the argument --api of run
 There is one line for each event from now on. The last one tells how the VM has ended.
+
+Arguments of pause, resume, power-button and reset:
+  --api PATH          The socket of the VM, which is the argument --api of run
+  --request-id TEXT   Repeat a command that had no reply (optional). If the VM has done it already,
+                      it only sends the same reply again. The error shows the value. Always
+                      use it with --instance.
+  --instance TEXT     Do nothing if another process has the socket now (optional). The error shows
+                      this value too.
+The VM remembers up to 64 of these commands for 10 minutes each, and refuses more.
+pause and resume wait up to 30 seconds for the vCPUs. If that is too short, the VM is as before.
+The devices of a paused VM go on, and so do its clocks. It stays paused after a reset. reset
+shows the number of the next VM as Boot. The reset is complete with the event started of this
+number or of a higher one.
 
 Arguments of terminate:
   --api PATH          The socket of the VM, which is the argument --api of run
@@ -116,12 +134,13 @@ Exit codes of run:
          call; this is a defect of tivisor or an attack. If it is a defect, --isolation off
          avoids it until there is a new version.
 
-Exit codes of status, events and terminate:
-  0  The status or the last event was printed, or the VM ends
+Exit codes of the commands for a running VM:
+  0  The status or the last event was printed, or the VM does what it was asked for
   1  The request was not sent, the VM refuses it, or the output cannot be printed
   2  The command line of tivisor is wrong
-  4  The request was sent, but there is no correct reply within 10 seconds, or the connection
-     has ended before the last event
+  4  The request was sent, but nobody knows its effect: there is no correct reply within 10
+     seconds, or 40 for pause and resume, or the connection has ended before the last event,
+     or the first command with the same --request-id has not finished, or tivisor has a defect
 ";
 
 /// Exit code for a wrong command line. A failed command exits with 1.
@@ -130,7 +149,7 @@ const EXIT_USAGE: u8 = 2;
 /// Prints the result of a command. Unlike the macros, this does not panic if the stream is
 /// closed. That the reader has seen enough is no failure.
 fn print(text: &str) -> ExitCode {
-    end_of_output(write(text))
+    end_of_output(write(text), "")
 }
 
 /// Prints a part of the result.
@@ -140,11 +159,12 @@ fn write(text: &str) -> io::Result<()> {
     output.flush()
 }
 
-/// The exit code after the last part of the result, or after an error.
-fn end_of_output(result: io::Result<()>) -> ExitCode {
+/// The exit code after the last part of the result, or after an error. `before` is what the user has
+/// to know then.
+fn end_of_output(result: io::Result<()>, before: &str) -> ExitCode {
     match result {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => {
-            print_error(&format!("error: cannot write the output: {e}"));
+            print_error(&format!("error: {before}cannot write the output: {e}"));
             ExitCode::FAILURE
         }
         _ => ExitCode::SUCCESS,

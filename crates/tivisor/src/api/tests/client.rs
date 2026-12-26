@@ -5,8 +5,10 @@ use std::path::Path;
 use super::vm::{running, status};
 use super::*;
 use crate::api::Vm;
-use crate::api::client::{self, ClientError, Format, call as call_with_timeout};
-use crate::api::request::{Question, answer_question};
+use crate::api::client::{
+    self, ClientError, Format, Identity, Operation, call as call_with_timeout,
+};
+use crate::api::request::{Question, VM, answer_question};
 use crate::devices::Health;
 use crate::machine::{Activity, MachineStatus, ResetStatistics, VmState};
 
@@ -147,8 +149,8 @@ fn programs_get_the_whole_reply() {
 fn an_error_of_the_server_is_shown() {
     for (reply, expected) in [
         (
-            r#"{"error":"a.Internal","parameters":{"message":"a\u001bb","summary":{}}}"#,
-            "a.Internal: a\u{fffd}b",
+            r#"{"error":"a.Busy","parameters":{"message":"a\u001bb","summary":{}}}"#,
+            "a.Busy: a\u{fffd}b",
         ),
         (
             r#"{"error":"a.InvalidParameter","parameters":{"parameter":"b"}}"#,
@@ -266,6 +268,91 @@ fn the_client_can_end_the_vm() {
         let refused = send(b"{\"error\":\"a.OtherInstance\"}\0");
         assert!(matches!(refused, Err(ClientError::Refused(_))));
     }
+}
+
+#[test]
+fn a_request_can_be_repeated_with_its_identity() {
+    let identity = Identity {
+        request_id: "x-1".into(),
+        instance: "0f".into(),
+    };
+    let summary = r#""summary":{"state":"running"}"#;
+    for (operation, method) in [
+        (Operation::Pause, "Pause"),
+        (Operation::Resume, "Resume"),
+        (Operation::PressPowerButton, "PressPowerButton"),
+        (Operation::Reset, "Reset"),
+    ] {
+        let request = format!(
+            r#"{{"method":"{VM}.{method}","parameters":{{"request_id":"x-1","instance":"0f"}}}}"#
+        );
+        let send = |reply: &str| {
+            receive_for(&request, terminated(reply), |path| {
+                client::operate(path, operation, &identity)
+            })
+        };
+        let reply = format!(r#"{{"parameters":{{{summary},"boot":3}}}}"#);
+        let boot = (operation == Operation::Reset).then_some(3);
+        assert_eq!(send(&reply).unwrap(), boot);
+        // Nobody knows which VM to wait for.
+        let without = send(&format!(r#"{{"parameters":{{{summary}}}}}"#));
+        match operation {
+            Operation::Reset => assert!(matches!(without, Err(ClientError::Unknown(_)))),
+            _ => assert_eq!(without.unwrap(), None),
+        }
+        let nothing = send(r#"{"parameters":{"boot":3}}"#);
+        assert!(matches!(nothing, Err(ClientError::Unknown(_))));
+        let refused = send(r#"{"error":"a.Busy","parameters":{"message":"b"}}"#);
+        match refused {
+            Err(ClientError::Refused(text)) => assert_eq!(text, "a.Busy: b"),
+            result => panic!("{result:?}"),
+        }
+        // The VM may have done it, or may do it later.
+        for unknown in ["Internal", "RequestInProgress"] {
+            let reply = format!(r#"{{"error":"{VM}.{unknown}","parameters":{{"message":"b"}}}}"#);
+            match send(&reply) {
+                Err(ClientError::Unknown(text)) => assert!(text.ends_with(": b"), "{text}"),
+                result => panic!("{result:?}"),
+            }
+        }
+    }
+}
+
+/// What the server says is part of a message with a command, and must not look like another one.
+#[test]
+fn the_name_of_the_process_comes_from_the_vmm() {
+    let request = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetCapabilities"}"#;
+    let ask = |reply: &str| {
+        receive_for(request, terminated(reply), |path| {
+            Identity::new(path, None, None)
+        })
+    };
+    let reply = |instance: &str| format!(r#"{{"parameters":{{"instance":"{instance}"}}}}"#);
+    let first = ask(&reply("0f")).unwrap();
+    let second = ask(&reply("0f")).unwrap();
+    assert_eq!(first.instance, "0f");
+    assert!(Identity::is_valid(&first.request_id));
+    assert_ne!(first.request_id, second.request_id);
+    // Nothing was changed yet.
+    for wrong in [
+        &*reply("a; b"),
+        &reply(""),
+        &reply(&"a".repeat(65)),
+        "{}",
+        r#"{"error":"a.B"}"#,
+    ] {
+        let result = ask(wrong);
+        assert!(
+            matches!(result, Err(ClientError::NotSent(_))),
+            "{wrong}: {result:?}"
+        );
+    }
+    // The VMM is not asked if both are given.
+    let given = |id: &str, instance: &str| {
+        Identity::new(Path::new("/none"), Some(id.into()), Some(instance.into()))
+    };
+    assert!(given("a", "b").is_ok());
+    assert!(given("a b", "b").is_err());
 }
 
 /// Gives the client of the events this. Returns what it shows.

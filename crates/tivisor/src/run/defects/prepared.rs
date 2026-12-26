@@ -6,7 +6,7 @@ use std::os::fd::FromRawFd;
 
 use tivisor::api::{Operator, Vm};
 use tivisor::linux::Kernel;
-use tivisor::machine::{Activity, End, SavedVm, VmState};
+use tivisor::machine::{Activity, End, OperationError, PowerButtonError, SavedVm, VmState};
 use tivisor::save::SaveFiles;
 use tivisor::saved::SavedState;
 
@@ -110,4 +110,37 @@ fn a_prepared_vm_ends_at_once_and_its_guest_is_not_asked() {
         let (code, messages) = end_prepared(state, &ram, by_signal);
         assert_eq!((code, &*messages), (Some(expected), message));
     }
+}
+
+/// The state allowed it, and then the signal came first. The VM has to end in time.
+#[test]
+fn nobody_changes_a_vm_after_a_signal() {
+    let mut machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+    let handle = machine.handle();
+    let (_reader, writer) = io::pipe().unwrap();
+    let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+    let interruption = Arc::<Mutex<Interruption>>::default();
+    {
+        let mut shared = lock(&interruption);
+        shared.machine = Some(handle.clone());
+        shared.asks_guest = true;
+    }
+    let source = Source::for_test(Arc::clone(&interruption), messages.clone());
+    let main = thread::spawn(move || machine.run().map_err(|e| e.to_string()));
+    let start = Instant::now();
+    while !handle.has_started() {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The guest has not enabled it.
+    let button = source.press_power_button();
+    assert_eq!(button, Err(PowerButtonError::NotEnabled));
+    assert!(!lock(&interruption).signal(libc::SIGTERM, &messages));
+    assert_eq!(handle.state(), VmState::Running);
+    let button = source.press_power_button();
+    assert_eq!(button, Err(PowerButtonError::NotRunning));
+    assert_eq!(source.reset(), Err(OperationError::Ended));
+    assert_eq!(source.pause(TIMEOUT), Err(OperationError::Canceled));
+    source.terminate();
+    assert_eq!(main.join().unwrap(), Ok(End::Requested));
 }

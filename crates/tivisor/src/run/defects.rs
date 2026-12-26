@@ -63,6 +63,7 @@ const FINISHES: &str = "test: the process is ended by ";
 const WAITS_FOR_OUTPUT: &str = "test: the patience for the output is ";
 
 static BLOCKED: AtomicBool = AtomicBool::new(false);
+static MARKS_BLOCK: AtomicBool = AtomicBool::new(false);
 static PANIC_IN_NEXT_VM: AtomicBool = AtomicBool::new(false);
 static STOP_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_REPORT: AtomicBool = AtomicBool::new(false);
@@ -210,6 +211,9 @@ impl Device for Defects {
         match offset {
             BLOCK => {
                 BLOCKED.store(true, Ordering::SeqCst);
+                if MARKS_BLOCK.load(Ordering::SeqCst) {
+                    print_mark();
+                }
                 loop {
                     thread::park();
                 }

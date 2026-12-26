@@ -3,7 +3,8 @@
 //!
 //! Each connection sends requests in the format of [Varlink](https://varlink.org). One thread,
 //! `api`, accepts the connections, reads the requests and sends the replies. It never waits for
-//! a client, and may only make a few system calls. Another one, `api-control`, asks the VM.
+//! a client, and may only make a few system calls. Two others, `api-control` and `api-operation`,
+//! ask the VM.
 //! Whoever may connect may do everything with this VM. The limits in this module keep a client with
 //! a defect from disturbing the VM and the other clients.
 //!
@@ -11,7 +12,9 @@
 //! - [`server`]: the thread, and which connection is next
 //! - [`connection`]: the bytes of one connection, and when it is closed
 //! - [`request`]: what a request means, and the reply to it
-//! - [`control`]: the thread that asks the VM
+//! - [`control`]: the threads that ask the VM
+//! - [`operation`]: which operations the state of the VM allows
+//! - [`records`]: the requests that a client can repeat
 //! - [`status`]: what the VM is doing, and how that is written
 //! - [`events`]: what has happened to the VM, for those that subscribe to it
 //! - [`descriptors`]: receives descriptors, and closes them on a thread of their own
@@ -23,7 +26,9 @@ mod connection;
 pub(crate) mod control;
 mod descriptors;
 mod events;
+mod operation;
 mod rate;
+mod records;
 mod request;
 mod server;
 mod socket;

@@ -10,8 +10,9 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::request::VM;
+use super::request::{self, VM};
 use super::socket::{address, new_socket};
+use super::status::new_instance;
 use crate::json::{
     InvalidParameter, Limits, MESSAGE_SIZE, Members, ObjectWriter, read_message, write_request,
 };
@@ -81,11 +82,126 @@ pub fn terminate(socket: &Path, instance: Option<&str>) -> Result<(), ClientErro
         }
     };
     let reply = call(socket, "Terminate", write, TIMEOUT)?;
-    // What the VM does now is not needed, but an answer without it is no correct one.
-    read_reply(&reply, |parameters| {
-        parameters.object("summary", |summary| {
-            summary.required::<String>("state").map(drop)
+    read_reply(&reply, read_summary)
+}
+
+/// What an operator can want from a VM that continues to exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    /// Stops all vCPUs, and waits until they do.
+    Pause,
+    /// Lets them run again, and waits until they can.
+    Resume,
+    /// Does not wait for the guest.
+    PressPowerButton,
+    /// Does not wait for the next VM.
+    Reset,
+}
+
+impl Operation {
+    fn method(self) -> &'static str {
+        match self {
+            Self::Pause => "Pause",
+            Self::Resume => "Resume",
+            Self::PressPowerButton => "PressPowerButton",
+            Self::Reset => "Reset",
+        }
+    }
+
+    /// How long the VMM can need until its reply.
+    fn timeout(self) -> Duration {
+        match self {
+            Self::Pause | Self::Resume => request::TIMEOUT,
+            Self::PressPowerButton | Self::Reset => Duration::ZERO,
+        }
+    }
+}
+
+/// Names a request, so that it can be sent again without doing it twice. Both only have characters
+/// that need no quotes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// No other request has it.
+    pub request_id: String,
+    /// The process that does the request.
+    pub instance: String,
+}
+
+impl Identity {
+    /// Whether both parts can only have such a value.
+    pub fn is_valid(text: &str) -> bool {
+        request::is_request_id(text)
+    }
+
+    /// Those of a new request, except for what is given. Asks the VMM for its name if necessary. An
+    /// error means that nothing was changed.
+    pub fn new(
+        socket: &Path,
+        request_id: Option<String>,
+        instance: Option<String>,
+    ) -> Result<Self, ClientError> {
+        let not_sent = |reason: String| ClientError::NotSent(io::Error::other(reason));
+        let instance = match instance {
+            Some(instance) => instance,
+            None => instance_of(socket).map_err(|error| match error {
+                ClientError::NotSent(e) => ClientError::NotSent(e),
+                error => not_sent(format!("the name of the process is unknown: {error}")),
+            })?,
+        };
+        let request_id = match request_id {
+            Some(id) => id,
+            None => new_instance().map_err(ClientError::NotSent)?,
+        };
+        for part in [&request_id, &instance] {
+            if !Self::is_valid(part) {
+                let reason = format!("{:?} is no name of a request or a process", printable(part));
+                return Err(not_sent(reason));
+            }
+        }
+        Ok(Self {
+            request_id,
+            instance,
         })
+    }
+}
+
+fn instance_of(socket: &Path) -> Result<String, ClientError> {
+    let reply = call(socket, "GetCapabilities", |_| {}, TIMEOUT)?;
+    read_reply(&reply, |parameters| parameters.required("instance"))
+}
+
+/// Asks the VMM with this socket for the operation. Returns the number of the VM to wait for after a
+/// reset.
+pub fn operate(
+    socket: &Path,
+    operation: Operation,
+    identity: &Identity,
+) -> Result<Option<u64>, ClientError> {
+    let write = |message: &mut ObjectWriter<'_>| {
+        message.member("parameters").object(|parameters| {
+            let Identity {
+                request_id,
+                instance,
+            } = identity;
+            parameters.member("request_id").string(request_id);
+            parameters.member("instance").string(instance);
+        });
+    };
+    let timeout = operation.timeout() + TIMEOUT;
+    let reply = call(socket, operation.method(), write, timeout)?;
+    read_reply(&reply, |parameters| {
+        read_summary(parameters)?;
+        match operation {
+            Operation::Reset => parameters.required("boot").map(Some),
+            _ => Ok(None),
+        }
+    })
+}
+
+/// What the VM does now is not needed, but a reply without it is no correct one.
+fn read_summary(parameters: &mut Members) -> Result<(), InvalidParameter> {
+    parameters.object("summary", |summary| {
+        summary.required::<String>("state").map(drop)
     })
 }
 
@@ -310,7 +426,13 @@ fn read_reply<T>(
                     text = format!("{text}: {}", printable(&more));
                 }
             }
-            Ok(Err(ClientError::Refused(text)))
+            // The operation can have an effect, or the first one with the same ID can still get one.
+            let name = error.rsplit('.').next();
+            let is_unknown = matches!(name, Some("Internal" | "RequestInProgress"));
+            Ok(Err(match is_unknown {
+                true => ClientError::Unknown(format!("nobody knows its effect: {text}")),
+                false => ClientError::Refused(text),
+            }))
         })
     });
     result.unwrap_or_else(|InvalidParameter(name)| {

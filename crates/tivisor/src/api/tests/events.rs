@@ -1,9 +1,10 @@
 //! `Subscribe`, with events that only the test has caused.
 
-use super::vm::{VM, asked, at, check, fields, read as read_reply, running, status, text};
+use super::vm::{VM, asked, at, check, decide, fields, read as read_reply, running, status, text};
 use super::*;
+use crate::api::control::Reply;
 use crate::api::events::{MAX_EVENTS, MAX_SIZE};
-use crate::api::request::{Asked, NotAsked, Question, write_refusal};
+use crate::api::request::{Asked, Question};
 use crate::api::{EndReason, Vm, warning_text};
 use crate::bars::BarId;
 use crate::clock::ClockStatus;
@@ -547,25 +548,32 @@ fn a_subscription_is_checked_before_it_begins() {
     let oneway = SUBSCRIBE.replacen('{', r#"{"oneway":true,"#, 1);
     assert_eq!(ask(&oneway, false), Answer::Nothing);
 
-    let events = Events::default();
     for (instance, after, has_descriptors, expected) in [
         (None, None, false, None),
         (Some("00ff"), Some(0), false, None),
         // The order of 6.4. The numbers of another process mean nothing here.
-        (Some("00fe"), Some(1), true, Some(NotAsked::OtherInstance)),
-        (Some("00ff"), Some(1), true, Some(NotAsked::UnknownEvent)),
-        (None, Some(0), true, Some(NotAsked::ExtraDescriptors)),
+        (Some("00fe"), Some(1), true, Some("OtherInstance")),
+        (Some("00ff"), Some(1), true, Some("InvalidParameter")),
+        (None, Some(0), true, Some("DescriptorRejected")),
     ] {
         let asked = Asked {
             instance: instance.map(str::to_owned),
             has_descriptors,
             ..question(after)
         };
-        assert_eq!(asked.refusal("00ff", &events), expected);
+        let reply = decide(Fake::new(|| status(Vm::Creating)), &asked);
+        match (reply, expected) {
+            (Reply::Subscribe(0), None) => {}
+            (Reply::Send(reply), Some("InvalidParameter")) => {
+                let expected = vec![("parameter".into(), text("after"))];
+                assert_eq!(parse(&reply), (error("InvalidParameter"), expected));
+            }
+            (Reply::Send(reply), Some(expected)) => {
+                assert_eq!(read_reply(&reply).0, Some(format!("{VM}.{expected}")));
+            }
+            _ => panic!("{asked:?}"),
+        }
     }
-    let reply = write_refusal(NotAsked::UnknownEvent, "00ff", &status(Vm::Creating)).unwrap();
-    let expected = vec![("parameter".into(), text("after"))];
-    assert_eq!(parse(&reply), (error("InvalidParameter"), expected));
 }
 
 /// A connection that has subscribed. Its first reply is taken.

@@ -2,6 +2,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
@@ -14,7 +15,7 @@ use super::events::Events;
 use super::rate::Rate;
 use super::request::{Answer, answer};
 use super::server::{MAX_CONNECTIONS, Server, allowed, is_allowed, milliseconds, peer};
-use super::socket;
+use super::{Operator, socket};
 use crate::directory::Directory;
 use crate::json::{self, MESSAGE_SIZE, Value, read_message};
 use crate::seccomp::Allowed;
@@ -23,6 +24,7 @@ mod client;
 #[path = "../../tests/common/descriptors.rs"]
 mod descriptors;
 mod events;
+mod operations;
 mod vm;
 use descriptors::send_descriptors;
 use vm::Fake;
@@ -31,8 +33,8 @@ use vm::Fake;
 const TIMEOUT: Duration = Duration::from_secs(600);
 
 const INFO: &str = r#"{"method":"org.varlink.service.GetInfo"}"#;
-/// Another interface, so descriptors do not end the connection.
-const PAUSE: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.Pause"}"#;
+/// Another interface, so descriptors do not end the connection. There is no such method yet.
+const SAVE: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.Save"}"#;
 const DESCRIBE: &str = r#"{"method":"org.varlink.service.GetInterfaceDescription","parameters":{"interface":"io.github.tjst-t.tivisor.vm0"}}"#;
 const DEFINITION: &str =
     include_str!("../../../../docs/spec/02-management-api/io.github.tjst-t.tivisor.vm0.varlink");
@@ -105,16 +107,16 @@ fn what_cannot_be_done_has_an_error() {
     for (request, error, parameter, value) in [
         // The methods in the definition, and others.
         (
-            PAUSE.into(),
-            "MethodNotImplemented",
-            "method",
-            format!("{vm}.Pause"),
-        ),
-        (
-            format!(r#"{{"method":"{vm}.Save"}}"#),
+            SAVE.into(),
             "MethodNotImplemented",
             "method",
             format!("{vm}.Save"),
+        ),
+        (
+            format!(r#"{{"method":"{vm}.OpenConsole"}}"#),
+            "MethodNotImplemented",
+            "method",
+            format!("{vm}.OpenConsole"),
         ),
         (
             format!(r#"{{"method":"{vm}.Pau"}}"#),
@@ -166,10 +168,10 @@ fn what_cannot_be_done_has_an_error() {
             format!("{own}.X"),
         ),
         (
-            format!(r#"{{"method":"{vm}.Pause","parameters":[]}}"#),
+            format!(r#"{{"method":"{vm}.Save","parameters":[]}}"#),
             "MethodNotImplemented",
             "method",
-            format!("{vm}.Pause"),
+            format!("{vm}.Save"),
         ),
         // The members of the request.
         (
@@ -298,7 +300,7 @@ fn the_connection_ends_if_nobody_knows_who_waits_for_what() {
     }
     assert_eq!(answer(&[b'{', 0xff, b'}'], false), Answer::Close);
     // The standard interface has nothing to do with descriptors.
-    for (request, expected) in [(INFO, Answer::Close), (PAUSE, Answer::Reply(reply(PAUSE)))] {
+    for (request, expected) in [(INFO, Answer::Close), (SAVE, Answer::Reply(reply(SAVE)))] {
         assert_eq!(answer(request.as_bytes(), true), expected, "{request}");
     }
 }
@@ -405,8 +407,8 @@ const MS: Duration = Duration::from_millis(1);
 
 #[test]
 fn it_does_not_matter_how_the_bytes_arrive() {
-    let requests = [terminated(INFO), terminated(PAUSE), terminated(DESCRIBE)].concat();
-    let expected = [reply(INFO), reply(PAUSE), reply(DESCRIBE)].concat();
+    let requests = [terminated(INFO), terminated(SAVE), terminated(DESCRIBE)].concat();
+    let expected = [reply(INFO), reply(SAVE), reply(DESCRIBE)].concat();
     let check = |pieces: &[&[u8]]| {
         let mut pair = Pair::new();
         let mut received = Vec::new();
@@ -575,16 +577,16 @@ fn a_reply_does_not_shorten_the_time_for_the_next_request() {
 #[test]
 fn too_many_requests_are_delayed_but_not_refused() {
     let mut pair = Pair::new();
-    pair.send(&terminated(PAUSE).repeat(120));
+    pair.send(&terminated(SAVE).repeat(120));
     // At once, and then 50 in each second.
     assert_eq!(pair.work(), Ok(Next::At(pair.now + 20 * MS)));
-    assert_eq!(pair.received(), reply(PAUSE).repeat(50));
+    assert_eq!(pair.received(), reply(SAVE).repeat(50));
     assert_eq!(pair.work(), Ok(Next::At(pair.now + 20 * MS)));
     assert!(pair.received().is_empty());
     let start = pair.now;
     assert!(matches!(pair.work_later(), Ok(Next::Readable(_))));
     assert_eq!(pair.now, start + 70 * 20 * MS);
-    assert_eq!(pair.received(), reply(PAUSE).repeat(70));
+    assert_eq!(pair.received(), reply(SAVE).repeat(70));
 
     // All connections together.
     let mut pair = Pair::new();
@@ -614,38 +616,38 @@ fn a_rate_allows_a_burst_and_then_has_an_order() {
 fn descriptors_are_closed_and_belong_to_one_request() {
     let file = fs::File::open("/dev/null").unwrap();
     let files = [file.as_raw_fd(); 5];
-    let (info, pause) = (terminated(INFO), terminated(PAUSE));
+    let (info, save) = (terminated(INFO), terminated(SAVE));
     /// What the client sends, and with how many descriptors.
     type Parts<'a> = &'a [(&'a [u8], usize)];
     let cases: [(&str, Parts, Option<Vec<u8>>, usize); 10] = [
-        ("one", &[(&pause, 1)], Some(reply(PAUSE)), 1),
-        ("as many as possible", &[(&pause, 4)], Some(reply(PAUSE)), 4),
-        ("too many", &[(&pause, 5)], None, 4),
+        ("one", &[(&save, 1)], Some(reply(SAVE)), 1),
+        ("as many as possible", &[(&save, 4)], Some(reply(SAVE)), 4),
+        ("too many", &[(&save, 5)], None, 4),
         (
             "in parts",
-            &[(&pause[..1], 2), (&pause[1..], 0)],
-            Some(reply(PAUSE)),
+            &[(&save[..1], 2), (&save[1..], 0)],
+            Some(reply(SAVE)),
             2,
         ),
         (
             "later than the request",
-            &[(&pause[..1], 0), (&pause[1..], 1)],
+            &[(&save[..1], 0), (&save[1..], 1)],
             None,
             1,
         ),
-        ("twice", &[(&pause[..1], 1), (&pause[1..], 1)], None, 2),
+        ("twice", &[(&save[..1], 1), (&save[1..], 1)], None, 2),
         ("standard interface", &[(&info, 1)], None, 1),
         ("wrong JSON", &[(b"{\0", 3)], None, 3),
         (
             "two requests at once",
-            &[(&[&pause[..], &pause].concat(), 1)],
+            &[(&[&save[..], &save].concat(), 1)],
             None,
             1,
         ),
         (
             "again after the reply",
-            &[(&pause, 1), (&pause, 2)],
-            Some(reply(PAUSE).repeat(2)),
+            &[(&save, 1), (&save, 2)],
+            Some(reply(SAVE).repeat(2)),
             3,
         ),
     ];
@@ -664,8 +666,8 @@ fn descriptors_are_closed_and_belong_to_one_request() {
 
     // The kernel can return both requests with the descriptors of the second one.
     let mut pair = Pair::new();
-    pair.send(&pause);
-    pair.send_with(&pause, &files[..1]);
+    pair.send(&save);
+    pair.send_with(&save, &files[..1]);
     assert_eq!(pair.work(), Err(Closed));
     assert_eq!(pair.closing.try_iter().count(), 1);
 
@@ -690,15 +692,15 @@ fn nobody_can_send_descriptors_while_too_many_have_to_be_closed() {
     let file = fs::File::open("/dev/null").unwrap();
     let mut pair = Pair::new();
     for _ in 0..16 {
-        pair.send_with(&terminated(PAUSE), &[file.as_raw_fd(); 4]);
+        pair.send_with(&terminated(SAVE), &[file.as_raw_fd(); 4]);
         pair.work().unwrap();
     }
-    assert_eq!(pair.received(), reply(PAUSE).repeat(16));
+    assert_eq!(pair.received(), reply(SAVE).repeat(16));
     // This one still works without any.
-    pair.send(&terminated(PAUSE));
+    pair.send(&terminated(SAVE));
     pair.work().unwrap();
-    assert_eq!(pair.received(), reply(PAUSE));
-    pair.send_with(&terminated(PAUSE), &[file.as_raw_fd()]);
+    assert_eq!(pair.received(), reply(SAVE));
+    pair.send_with(&terminated(SAVE), &[file.as_raw_fd()]);
     assert_eq!(pair.work(), Err(Closed));
     assert_eq!(pair.closing.try_iter().count(), 64);
 }
@@ -711,7 +713,7 @@ fn another_thread_closes_the_descriptors() {
         // Not a pipe, because reading that has no time limit.
         let (reader, writer) = UnixStream::pair().unwrap();
         reader.set_read_timeout(Some(TIMEOUT)).unwrap();
-        pair.send_with(&terminated(PAUSE), &[writer.as_raw_fd(); 4]);
+        pair.send_with(&terminated(SAVE), &[writer.as_raw_fd(); 4]);
         drop(writer);
         // Otherwise there is no room for them.
         let start = Instant::now();
@@ -758,7 +760,7 @@ impl Running {
         user_offset: u32,
         limits: Limits,
         answer: fn(&[u8], bool) -> Answer,
-        operator: Fake,
+        operator: impl Operator + Send + Sync + 'static,
     ) -> Self {
         let directory = Directory::for_sockets();
         let path = directory.0.join("api");
@@ -767,7 +769,7 @@ impl Running {
         let user = unsafe { libc::geteuid() } + user_offset;
         let (sender, failure) = mpsc::channel();
         let on_failure = move || sender.send(()).unwrap();
-        let operator = Box::new(operator);
+        let operator = Arc::new(operator);
         let server =
             Server::start_with(listener, user, limits, answer, operator, on_failure).unwrap();
         Self {

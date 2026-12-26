@@ -1,8 +1,10 @@
 //! What the management API tells about this process.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tivisor::api::{Events, Operator, Status, Vm};
+use tivisor::machine::{MachineHandle, OperationError, PowerButtonError, VmState};
 
 use super::end::{Interruption, lock};
 use super::{Arguments, RNG_SLOT};
@@ -51,6 +53,15 @@ impl Source {
             #[cfg(test)]
             between: None,
         }
+    }
+}
+
+impl Source {
+    /// The VM, for what can take long. A signal cancels that
+    /// ([`MachineHandle::cancel_operations`]).
+    fn machine(&self) -> Result<MachineHandle, OperationError> {
+        let machine = lock(&self.interruption).machine.clone();
+        machine.ok_or(OperationError::NotAllowed(VmState::NotStarted))
     }
 }
 
@@ -115,6 +126,29 @@ impl Operator for Source {
             }
             None => status,
         }
+    }
+
+    fn pause(&self, timeout: Duration) -> Result<(), OperationError> {
+        self.machine()?.pause(timeout)
+    }
+
+    fn resume(&self, timeout: Duration) -> Result<(), OperationError> {
+        self.machine()?.resume(timeout)
+    }
+
+    fn press_power_button(&self) -> Result<(), PowerButtonError> {
+        let shared = lock(&self.interruption);
+        let machine = shared.machine_in_use().ok_or(PowerButtonError::NotRunning);
+        machine?.ask_to_turn_off().map(drop)
+    }
+
+    fn reset(&self) -> Result<u64, OperationError> {
+        // With the lock, so that no reset begins after a signal.
+        let shared = lock(&self.interruption);
+        shared
+            .machine_in_use()
+            .ok_or(OperationError::Ended)?
+            .reset()
     }
 
     fn terminate(&self) {

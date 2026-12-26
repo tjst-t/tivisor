@@ -252,14 +252,21 @@ impl Interruption {
         self.request.is_some() || self.cause.is_some() && !machine.has_powered_off()
     }
 
+    /// The VM, if nobody has asked for its end. The time for the guest after a signal has to end, so
+    /// nobody may change the VM any more.
+    pub(super) fn machine_in_use(&self) -> Option<&MachineHandle> {
+        let is_ending = self.is_over() || self.cause.is_some() || self.request.is_some();
+        self.machine.as_ref().filter(|_| !is_ending)
+    }
+
     /// Whether the guest still has time to turn its power off.
     pub(super) fn is_waiting(&self) -> bool {
         self.request.as_ref().is_some_and(|r| !r.is_over)
     }
 
-    /// Ends the VM because of a signal, or asks the guest to do that. If there is no VM, it ends
-    /// already, or the guest was asked before, the user does not want to wait any longer: it is then
-    /// decided how the process ends, and this returns true if it has to end now.
+    /// Ends the VM because of a signal, or asks the guest to do that unless it is paused. If there is
+    /// no VM, it ends already, or the guest was asked before, the user does not want to wait any
+    /// longer: it is then decided how the process ends, and this returns true if it has to end now.
     pub(super) fn signal(&mut self, signal: libc::c_int, messages: &Output) -> bool {
         let now = Instant::now();
         let request = self.request.as_ref();
@@ -308,8 +315,11 @@ impl Interruption {
             }
             (None, None) => {}
         }
-        // A guest that has not run has nothing to lose.
-        if self.asks_guest && machine.has_started() {
+        // From now on, nobody can pause or resume the VM. A guest that has not run has nothing to
+        // lose, and one that is paused cannot react. To let it run could destroy what it was paused
+        // for, for example a copy of its disk.
+        let stays_paused = machine.cancel_operations();
+        if self.asks_guest && machine.has_started() && !stays_paused {
             messages.message(&format!(
                 "{}: waiting up to {} seconds for the guest to turn its power off; a second \
                  signal ends the VM at once, but if it is the same one, only after {} second",

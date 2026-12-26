@@ -142,12 +142,12 @@ impl Server {
     /// that the thread may not make.
     pub fn start(
         listener: UnixListener,
-        operator: impl Operator + Send + 'static,
+        operator: impl Operator + Send + Sync + 'static,
         on_failure: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         // SAFETY: the call has no memory operand and cannot fail.
         let user = unsafe { libc::geteuid() };
-        let operator = Box::new(operator);
+        let operator = Arc::new(operator);
         let answer = request::answer;
         Self::start_with(
             listener,
@@ -165,7 +165,7 @@ impl Server {
         user: libc::uid_t,
         limits: Limits,
         answer: fn(&[u8], bool) -> request::Answer,
-        operator: Box<dyn Operator + Send>,
+        operator: Arc<dyn Operator + Send + Sync>,
         on_failure: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         // The connection can be gone when `accept4` is called.

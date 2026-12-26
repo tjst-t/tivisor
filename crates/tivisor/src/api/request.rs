@@ -1,10 +1,13 @@
 //! What a request means, and the reply to it.
 
-use super::events::Events;
+use std::time::Duration;
+
+use super::operation::{Failure, NotReady};
 use super::status::{Status, Summary};
 use crate::json::{
     InvalidParameter, Limits, Members, ObjectWriter, TooLong, read_message, write_message,
 };
+use crate::machine::LateAnswer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -15,12 +18,25 @@ const SERVICE: &str = "org.varlink.service";
 pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
 
 /// Its methods that are implemented, which is also the list of the features.
-const METHODS: [(&str, Question); 4] = [
+const METHODS: [(&str, Question); 8] = [
     ("GetCapabilities", Question::Capabilities),
     ("GetStatus", Question::Status),
     ("Subscribe", Question::Subscribe { after: None }),
+    ("Pause", Question::Pause { timeout: TIMEOUT }),
+    ("Resume", Question::Resume { timeout: TIMEOUT }),
+    ("PressPowerButton", Question::PressPowerButton),
+    ("Reset", Question::Reset),
     ("Terminate", Question::Terminate),
 ];
+
+/// How long an operation can take if the client does not say it.
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
+/// What the client can say, in milliseconds.
+const TIMEOUTS: std::ops::RangeInclusive<u64> = 1..=600_000;
+/// The longest `request_id`.
+const ID_LENGTH: usize = 64;
+/// Why a VM can be paused, as far as a client can say it. The errors of disks follow (#116).
+const PAUSE_REASONS: [&str; 1] = ["operator"];
 
 /// The interfaces and their definitions.
 const INTERFACES: [(&str, &str); 2] = [
@@ -71,30 +87,105 @@ pub(super) enum Question {
         /// The events after the one with this number, or only new ones.
         after: Option<u64>,
     },
+    Pause {
+        timeout: Duration,
+    },
+    /// Without the reasons, because there is only one that can be meant.
+    Resume {
+        timeout: Duration,
+    },
+    PressPowerButton,
+    Reset,
     Terminate,
+}
+
+/// The parameters that more than one method has.
+#[derive(Debug, Default)]
+struct Common {
+    instance: Option<String>,
+    request_id: Option<String>,
 }
 
 impl Question {
     /// Whether it does more than to read.
-    fn changes_vm(self) -> bool {
+    pub(super) fn changes_vm(self) -> bool {
         match self {
             Self::Capabilities | Self::Status | Self::Subscribe { .. } => false,
-            Self::Terminate => true,
+            Self::Pause { .. }
+            | Self::Resume { .. }
+            | Self::PressPowerButton
+            | Self::Reset
+            | Self::Terminate => true,
         }
     }
 
-    /// Takes the parameters of the method. Returns the only process that may do it.
-    fn take_parameters(
-        &mut self,
-        parameters: &mut Members,
-    ) -> Result<Option<String>, InvalidParameter> {
-        match self {
-            Self::Capabilities | Self::Status => return Ok(None),
-            Self::Subscribe { after } => *after = parameters.optional("after")?,
-            Self::Terminate => {}
-        }
-        parameters.optional("instance")
+    /// Whether it is only possible in some states of the VM.
+    pub(super) fn depends_on_state(self) -> bool {
+        self.changes_vm() && self != Self::Terminate
     }
+
+    /// Takes the parameters of the method.
+    fn take_parameters(&mut self, parameters: &mut Members) -> Result<Common, InvalidParameter> {
+        match self {
+            Self::Capabilities | Self::Status => return Ok(Common::default()),
+            Self::Subscribe { after } => *after = parameters.optional("after")?,
+            Self::Resume { timeout } => {
+                take_reasons(parameters)?;
+                take_timeout(timeout, parameters)?;
+            }
+            Self::Pause { timeout } => take_timeout(timeout, parameters)?,
+            Self::PressPowerButton | Self::Reset | Self::Terminate => {}
+        }
+        Ok(Common {
+            // To end the VM twice is the same as once.
+            request_id: match self {
+                Self::Subscribe { .. } | Self::Terminate => None,
+                _ => take_request_id(parameters)?,
+            },
+            instance: parameters.optional("instance")?,
+        })
+    }
+}
+
+fn take_timeout(timeout: &mut Duration, parameters: &mut Members) -> Result<(), InvalidParameter> {
+    const NAME: &str = "timeout_ms";
+    if let Some(value) = parameters.optional(NAME)? {
+        if !TIMEOUTS.contains(&value) {
+            return Err(InvalidParameter(NAME.into()));
+        }
+        *timeout = Duration::from_millis(value);
+    }
+    Ok(())
+}
+
+/// Checks the reasons that end with a resume. Without any, it is the one of the operator, which is
+/// also the only one.
+fn take_reasons(parameters: &mut Members) -> Result<(), InvalidParameter> {
+    const NAME: &str = "reasons";
+    let Some(reasons) = parameters.optional::<Vec<String>>(NAME)? else {
+        return Ok(());
+    };
+    let is_known = |reason: &String| PAUSE_REASONS.contains(&&**reason);
+    let is_repeated = (1..reasons.len()).any(|i| reasons[..i].contains(&reasons[i]));
+    if reasons.is_empty() || is_repeated || !reasons.iter().all(is_known) {
+        return Err(InvalidParameter(NAME.into()));
+    }
+    Ok(())
+}
+
+fn take_request_id(parameters: &mut Members) -> Result<Option<String>, InvalidParameter> {
+    const NAME: &str = "request_id";
+    let id = parameters.optional::<String>(NAME)?;
+    match id.as_deref().is_none_or(is_request_id) {
+        true => Ok(id),
+        false => Err(InvalidParameter(NAME.into())),
+    }
+}
+
+/// Whether a client can use this as `request_id`.
+pub(super) fn is_request_id(id: &str) -> bool {
+    let is_possible = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+    (1..=ID_LENGTH).contains(&id.len()) && id.bytes().all(is_possible)
 }
 
 /// A request to the interface of the VM that is correct as far as it can be known without the VM.
@@ -103,6 +194,8 @@ pub(super) struct Asked {
     pub(super) question: Question,
     /// The only process that may do it ([`Operator::instance`](super::Operator::instance)).
     pub(super) instance: Option<String>,
+    /// The client can repeat the request with it, and that is not done twice.
+    pub(super) request_id: Option<String>,
     /// It came with descriptors.
     pub(super) has_descriptors: bool,
     /// Also without a reply, it has to be done.
@@ -121,18 +214,9 @@ pub(super) enum NotAsked {
 }
 
 impl Asked {
-    /// Whether it must not be done by the process with this name and these events. The order is that
-    /// of 6.4.
-    pub(super) fn refusal(&self, instance: &str, events: &Events) -> Option<NotAsked> {
-        if self.instance.as_ref().is_some_and(|i| i != instance) {
-            return Some(NotAsked::OtherInstance);
-        }
-        if let Question::Subscribe { after } = self.question
-            && events.begin(after).is_none()
-        {
-            return Some(NotAsked::UnknownEvent);
-        }
-        self.has_descriptors.then_some(NotAsked::ExtraDescriptors)
+    /// Whether the client means another process than the one with this name.
+    pub(super) fn is_for_other(&self, instance: &str) -> bool {
+        self.instance.as_ref().is_some_and(|i| i != instance)
     }
 }
 
@@ -211,12 +295,16 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
             if matches!(question, Question::Subscribe { .. }) && !wants_more {
                 return Err(Refusal::ExpectedMore);
             }
-            let instance = members.object("parameters", |parameters| {
+            let Common {
+                instance,
+                request_id,
+            } = members.object("parameters", |parameters| {
                 question.take_parameters(parameters)
             })?;
             return Ok(Request::OfVm(Asked {
                 question,
                 instance,
+                request_id,
                 has_descriptors,
                 wants_reply,
             }));
@@ -275,7 +363,7 @@ fn write_reply(write: impl FnOnce(&mut ObjectWriter<'_>)) -> Result<Vec<u8>, Too
 }
 
 /// The reply of the thread that knows the VM. Those of `Subscribe` are not here, because they come
-/// one after the other ([`Batch::write`](super::events::Batch::write)).
+/// one after the other ([`Batch::write`](super::events::Batch::write)). The one of `Reset` is [`answer_reset`].
 pub(super) fn answer_question(
     question: Question,
     instance: &str,
@@ -295,31 +383,46 @@ pub(super) fn answer_question(
             status.write(instance, parameters.member("status"));
         }),
         // The status is all that is known here.
-        Question::Subscribe { .. } => write_internal_error(&status.summary()),
-        Question::Terminate => write_reply(|parameters| {
+        Question::Subscribe { .. } | Question::Reset => {
+            write_failure(&Failure::Internal, &status.summary())
+        }
+        Question::Pause { .. }
+        | Question::Resume { .. }
+        | Question::PressPowerButton
+        | Question::Terminate => write_reply(|parameters| {
             status.summary().write(parameters.member("summary"));
         }),
     }
 }
 
-/// The reply if the VM was not asked because of [`Asked::refusal`].
+/// The reply after a reset. `boot` is the VM to wait for, which was decided together with the reset.
+/// The status is newer, so it can already have a higher number.
+pub(super) fn answer_reset(summary: &Summary, boot: u64) -> Result<Vec<u8>, TooLong> {
+    write_reply(|parameters| {
+        summary.write(parameters.member("summary"));
+        parameters.member("boot").integer(boot);
+    })
+}
+
+/// The reply if the VM was not asked.
 pub(super) fn write_refusal(
     refusal: NotAsked,
     instance: &str,
-    status: &Status,
+    summary: &Summary,
 ) -> Result<Vec<u8>, TooLong> {
-    let summary = status.summary();
     match refusal {
         NotAsked::OtherInstance => write_vm_error(
             "OtherInstance",
-            &summary,
+            summary,
+            Retry::Never,
             "the request is for another process than this one",
             |parameters| parameters.member("instance").string(instance),
         ),
         NotAsked::UnknownEvent => write_error(&Refusal::InvalidParameter("after".into())),
         NotAsked::ExtraDescriptors => write_vm_error(
             "DescriptorRejected",
-            &summary,
+            summary,
+            Retry::Never,
             "this method uses no file descriptors",
             // Without a parameter, because there is none for it.
             |parameters| parameters.member("reason").string("extra"),
@@ -327,16 +430,119 @@ pub(super) fn write_refusal(
     }
 }
 
-/// The reply if something has gone wrong in this process. The state can be an older one.
-pub(super) fn write_internal_error(summary: &Summary) -> Result<Vec<u8>, TooLong> {
-    let message = "TiVisor has a defect; its messages tell more";
-    write_vm_error("Internal", summary, message, |_| {})
+/// The reply if the VM has not done what it was asked for. The state can be an older one if the
+/// failure is [`Failure::Internal`].
+pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<u8>, TooLong> {
+    let write = |name, retry, text: &str| write_vm_error(name, summary, retry, text, |_| {});
+    let write_vcpus = |parameters: &mut ObjectWriter<'_>, vcpus: &[u32]| {
+        parameters.member("vcpus").array(|ids| {
+            for id in vcpus {
+                ids.element().integer(*id);
+            }
+        });
+    };
+    match failure {
+        Failure::NotAllowed => {
+            let text = format!("this is not possible while the VM is {}", summary.state);
+            write("NotAllowed", Retry::AfterChange, &text)
+        }
+        Failure::Busy(operation) => write_vm_error(
+            "Busy",
+            summary,
+            Retry::AfterChange,
+            "another operation is not finished yet",
+            |parameters| parameters.member("operation").string(operation.name()),
+        ),
+        Failure::Ending => write(
+            "Ending",
+            Retry::Never,
+            "the VM is ending, and no other one follows",
+        ),
+        Failure::TimedOut(answer) => {
+            let (waiting_for, vcpus, text) = match answer {
+                LateAnswer::Vcpus(ids) => (
+                    "vcpus",
+                    &**ids,
+                    "some vCPUs did not answer in time; the VM is as before",
+                ),
+                LateAnswer::ControlThread => (
+                    "control_thread",
+                    &[][..],
+                    "a device did not answer in time; the VM is as before",
+                ),
+                LateAnswer::NextVm => (
+                    "next_vm",
+                    &[][..],
+                    "the next VM did not start in time; the VM is as before",
+                ),
+            };
+            write_vm_error("TimedOut", summary, Retry::Now, text, |parameters| {
+                parameters.member("waiting_for").string(waiting_for);
+                write_vcpus(parameters, vcpus);
+                // Only a save waits for devices.
+                parameters.member("devices").array(|_| {});
+            })
+        }
+        Failure::ResumedLate(vcpus) => write_vm_error(
+            "ResumedLate",
+            summary,
+            Retry::Never,
+            "the VM continues, but some vCPUs did not run in time",
+            |parameters| write_vcpus(parameters, vcpus),
+        ),
+        Failure::StartFailed => write(
+            "StartFailed",
+            Retry::Never,
+            "the restored VM could not start; its status tells why",
+        ),
+        Failure::GuestNotReady(reason) => {
+            let (reason, text) = match reason {
+                NotReady::NotEnabled => (
+                    "not_enabled",
+                    "the guest does not react to the power button yet",
+                ),
+                NotReady::Resetting => ("resetting", "the VM is being reset"),
+            };
+            write_vm_error("GuestNotReady", summary, Retry::Now, text, |parameters| {
+                parameters.member("reason").string(reason);
+            })
+        }
+        Failure::RequestInProgress => write(
+            "RequestInProgress",
+            Retry::Now,
+            "the first request with this request_id is not finished yet",
+        ),
+        Failure::RequestIdReused => write(
+            "RequestIdReused",
+            Retry::Never,
+            "another request had this request_id",
+        ),
+        Failure::TooManyRequests => write(
+            "TooManyRequests",
+            Retry::AfterChange,
+            "there were too many requests with a request_id in the last 10 minutes",
+        ),
+        Failure::Internal => write(
+            "Internal",
+            Retry::Never,
+            "TiVisor has a defect; its messages tell more",
+        ),
+    }
 }
 
-/// Writes an error that no other attempt can avoid. `write` adds what only this error has.
+/// Whether another attempt can work.
+#[derive(Debug, Clone, Copy)]
+enum Retry {
+    Now,
+    AfterChange,
+    Never,
+}
+
+/// Writes an error of the interface of the VM. `write` adds what only this error has.
 fn write_vm_error(
     name: &str,
     summary: &Summary,
+    retry: Retry,
     text: &str,
     write: impl FnOnce(&mut ObjectWriter<'_>),
 ) -> Result<Vec<u8>, TooLong> {
@@ -344,7 +550,11 @@ fn write_vm_error(
         message.member("error").string(&format!("{VM}.{name}"));
         message.member("parameters").object(|parameters| {
             summary.write(parameters.member("summary"));
-            parameters.member("retry").string("never");
+            parameters.member("retry").string(match retry {
+                Retry::Now => "now",
+                Retry::AfterChange => "after_change",
+                Retry::Never => "never",
+            });
             parameters.member("message").string(text);
             write(parameters);
         });

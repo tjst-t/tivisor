@@ -695,7 +695,7 @@ fn without_the_argument_there_is_no_api() {
     let files = Directory::for_sockets();
     let mut vmm = Vmm::start_with(&[], &files.socket(), &files.kernel(tick()));
     vmm.wait_for_guest();
-    for name in ["api", "api-close", "api-control"] {
+    for name in ["api", "api-close", "api-control", "api-operation"] {
         assert_eq!(vmm.threads(name).len(), 0, "{name}");
     }
     assert_eq!(vmm.sockets(), 0);
@@ -766,8 +766,9 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
         let (without, with) = match name {
             "GetCapabilities" => (r#"{"parameters":{"version":"#.into(), true),
             "GetStatus" => (r#"{"parameters":{"status":"#.into(), true),
-            // It would do what it says. With descriptors, it does not.
-            "Terminate" => (String::new(), true),
+            // They would do what they say. With descriptors, they do not.
+            "Terminate" | "Pause" | "PressPowerButton" | "Reset" => (String::new(), true),
+            "Resume" => (error(format!("{VM}.NotAllowed")), false),
             // A connection with this has no other replies, so it needs one of its own.
             "Subscribe" => (error(format!("{SERVICE}.ExpectedMore")), false),
             _ => (error(format!("{SERVICE}.MethodNotImplemented")), false),
@@ -810,13 +811,13 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
 
     // No reply, and the connection ends. If the server closes it with data that it has not
     // read, that is an error for the client.
-    let pause = request(&format!("{VM}.Pause"));
+    let save = request(&format!("{VM}.Save"));
     let status = request(&format!("{VM}.GetStatus"));
-    let two = [&pause[..], &pause].concat();
+    let two = [&save[..], &save].concat();
     let long = vec![b' '; 70_000];
     let cases: [(&[u8], &[RawFd]); 6] = [
         (&info, &files[..1]),
-        (&pause, &files),
+        (&save, &files),
         (&two, &files[..2]),
         (b"{\"a\":1,\"a\":1}\0", &files[..2]),
         (b"no\0", &[]),
@@ -835,7 +836,7 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
 
     // The client ends in a request, before it was read, and before it takes the reply.
     send_descriptors(&connect(), b"{", &files[..4]).unwrap();
-    send_descriptors(&connect(), &pause, &files[..4]).unwrap();
+    send_descriptors(&connect(), &save, &files[..4]).unwrap();
     send_descriptors(&connect(), &status, &files[..4]).unwrap();
     send_descriptors(&connect(), &status, &[]).unwrap();
     drop(connect());
@@ -856,7 +857,7 @@ fn no_request_leaves_a_descriptor_or_ends_the_process() {
     let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
     vmm.first_connection();
     let before = vmm.descriptors_without_clients();
-    for name in ["api", "api-close", "api-control"] {
+    for name in ["api", "api-close", "api-control", "api-operation"] {
         let threads = vmm.threads(name);
         assert_eq!(threads.len(), 1, "{name}");
         // The system calls are filtered.
@@ -1064,7 +1065,10 @@ fn varlinkctl_can_use_the_api() {
     for (method, expected) in [
         (
             "GetCapabilities",
-            r#""features":["GetCapabilities","GetStatus","Subscribe","Terminate"]"#,
+            concat!(
+                r#""features":["GetCapabilities","GetStatus","Subscribe","Pause","Resume","#,
+                r#""PressPowerButton","Reset","Terminate"]"#
+            ),
         ),
         (
             "GetStatus",
@@ -1093,7 +1097,7 @@ fn varlinkctl_can_use_the_api() {
         vmm.wait_until("the subscription", |vmm| {
             events.is_finished() || vmm.sockets() == 2
         });
-        let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.Pause"), "{}"]);
+        let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.Save"), "{}"]);
         assert!(!succeeded);
         assert!(errors.contains("MethodNotImplemented"), "{errors}");
         let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.Terminate"), "{}"]);
@@ -1139,6 +1143,196 @@ fn terminate(socket: &Path, arguments: &[&str]) {
         }
         assert_eq!((code, &*output, &*errors), (Some(0), "", ""));
         return;
+    }
+}
+
+/// Runs a command that changes the VM, which has to succeed. As a user would, this repeats it with
+/// the same arguments if nobody knows whether it had an effect.
+#[track_caller]
+fn operate(command: &str, socket: &Path, request_id: &str, instance: &str) -> String {
+    let arguments = ["--request-id", request_id, "--instance", instance];
+    let (code, output, errors) = in_time(command, socket, &arguments);
+    assert_eq!((code, &*errors), (Some(0), ""), "{command}");
+    output
+}
+
+/// The value in `tivisor status` with this name.
+#[track_caller]
+fn value<'a>(status: &'a str, name: &str) -> &'a str {
+    let value = status.lines().find_map(|line| line.strip_prefix(name));
+    value
+        .unwrap_or_else(|| panic!("{name} is not in {status}"))
+        .trim()
+}
+
+/// Whether the VM runs. While it is reset, it has the number of the next one already, and another
+/// reset would be the same one.
+fn has_started(status: &str) -> bool {
+    value(status, "State:") == "running" && !status.contains("Activity:")
+}
+
+/// Runs a command again if the host was too busy for it. Whether it had an effect must not matter.
+fn in_time(command: &str, socket: &Path, arguments: &[&str]) -> (Option<i32>, String, String) {
+    let start = Instant::now();
+    loop {
+        let result = client(command, socket, arguments);
+        let is_late = result.0 == Some(4) || result.2.contains("timed out");
+        if !is_late || start.elapsed() > TIMEOUT {
+            return result;
+        }
+    }
+}
+
+/// Everything that the threads of the API need is still possible with the restrictions.
+#[test]
+fn the_commands_change_the_vm() {
+    for isolation in ["on", "off"] {
+        let files = Directory::for_sockets();
+        let (socket, kernel) = (files.socket(), files.kernel_pipe());
+        let option = PathBuf::from(format!("--isolation={isolation}"));
+        let arguments = ["--api".as_ref(), &*socket, &option];
+        let mut vmm = Vmm::start_with(&arguments, &socket, &kernel);
+        vmm.first_connection();
+        let status = vmm.status(&[]);
+        let instance = value(&status, "Instance:");
+        // There is nothing to pause yet.
+        let (code, output, errors) = in_time("pause", &socket, &["--request-id=early"]);
+        assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+        let identity = format!(" (--request-id early --instance {instance})");
+        assert_contains(&errors, &["the VM refuses the request: ", &identity]);
+
+        let mut events = subscribe(&socket);
+        let events = thread::spawn(move || all_events(&mut events));
+        vmm.send_kernel(&kernel, tick());
+        vmm.wait_for_guest();
+        assert_eq!(operate("pause", &socket, "p-1", instance), "");
+        assert_eq!(value(&vmm.status(&[]), "State:"), "paused");
+        let (mut last, mut unchanged) = (0, 0);
+        vmm.wait_until("the guest stops", |vmm| {
+            let now = vmm.printed.load(Ordering::Relaxed);
+            unchanged = if now == last { unchanged + 1 } else { 0 };
+            last = now;
+            unchanged == 20
+        });
+        // Another one is refused, because the VM is paused already. This one was successful.
+        let (code, _, errors) = in_time("pause", &socket, &[]);
+        assert_eq!(code, Some(1), "{errors}");
+        assert_contains(&errors, &["NotAllowed"]);
+        assert_eq!(operate("pause", &socket, "p-1", instance), "");
+        assert_eq!(operate("resume", &socket, "r-1", instance), "");
+        vmm.wait_for_guest();
+        // This was done before, so the VM is not paused again.
+        assert_eq!(operate("pause", &socket, "p-1", instance), "");
+        assert_eq!(value(&vmm.status(&[]), "State:"), "running");
+
+        for (boot, id) in [(1, "x-1"), (1, "x-1"), (2, "x-2"), (2, "x-2"), (1, "x-1")] {
+            let output = operate("reset", &socket, id, instance);
+            assert_eq!(output, format!("Boot:           {boot}\n"));
+            vmm.wait_until("the next VM", |vmm| {
+                let status = vmm.status(&[]);
+                value(&status, "Boot:").parse::<u32>().unwrap() >= boot && has_started(&status)
+            });
+            vmm.wait_for_guest();
+        }
+        let status = vmm.status(&[]);
+        assert_eq!(value(&status, "Resets:"), "2, the last one: operator");
+        assert_eq!(value(&status, "Instance:"), instance);
+        vmm.signal(libc::SIGTERM);
+        assert_eq!(vmm.wait().code(), Some(143), "{}", vmm.errors());
+        let mut events = events.join().unwrap();
+        events.retain(|(_, event)| !event.starts_with(r#""warning""#));
+        let expected = [
+            (0, r#""started","pause_reasons":[]"#),
+            (0, r#""paused","pause_reasons":["operator"]"#),
+            (0, r#""resumed","pause_reasons":[]"#),
+            (1, r#""reset","code":"operator""#),
+            (1, r#""started","pause_reasons":[]"#),
+            (2, r#""reset","code":"operator""#),
+            (2, r#""started","pause_reasons":[]"#),
+            (
+                2,
+                r#""ended","code":"signal","message":"SIGTERM ended the VM""#,
+            ),
+        ];
+        assert_eq!(events, expected.map(|(boot, event)| (boot, event.into())));
+    }
+}
+
+/// The guest restarts when it sees the button.
+#[test]
+fn the_command_presses_the_power_button() {
+    let files = Directory::for_sockets();
+    let kernel = files.0.join("kernel");
+    fs::write(&kernel, boot::restart_on_button()).unwrap();
+    let mut vmm = Vmm::start(&files.socket(), &kernel);
+    vmm.first_connection();
+    vmm.wait_until("the guest is ready", |vmm| {
+        vmm.printed.load(Ordering::Relaxed) >= 6
+    });
+    let status = vmm.status(&[]);
+    assert_eq!(value(&status, "Boot:"), "0");
+    let instance = value(&status, "Instance:");
+    for _ in 0..2 {
+        assert_eq!(operate("power-button", &vmm.socket, "b", instance), "");
+    }
+    vmm.wait_until("the next VM", |vmm| {
+        vmm.printed.load(Ordering::Relaxed) >= 12
+    });
+    // A paused VM sees it when it continues.
+    assert_eq!(operate("pause", &vmm.socket, "p", instance), "");
+    assert_eq!(operate("power-button", &vmm.socket, "c", instance), "");
+    let status = vmm.status(&[]);
+    assert_eq!(value(&status, "Boot:"), "1");
+    assert_eq!(value(&status, "Resets:"), "1, the last one: guest");
+    assert_eq!(operate("resume", &vmm.socket, "r", instance), "");
+    vmm.wait_until("the last VM", |vmm| {
+        vmm.printed.load(Ordering::Relaxed) >= 18
+    });
+}
+
+/// The reset happens once, whenever the connection ends and however often the request is repeated.
+#[test]
+fn a_client_that_leaves_does_not_change_how_often_the_vm_is_reset() {
+    let files = Directory::for_sockets();
+    let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
+    vmm.first_connection();
+    vmm.wait_for_guest();
+    for i in 1..=30 {
+        let request =
+            format!("{{\"method\":\"{VM}.Reset\",\"parameters\":{{\"request_id\":\"{i}\"}}}}\0");
+        // The first ones leave at once, or while the process works.
+        for wait in [0, i * 20] {
+            let mut client = connect(&vmm.socket).unwrap();
+            client.write_all(request.as_bytes()).unwrap();
+            thread::sleep(Duration::from_micros(wait));
+        }
+        let mut client = connect(&vmm.socket).unwrap();
+        let reply = call(&mut client, request.as_bytes()).unwrap();
+        assert_contains(&reply, &["{\"parameters\":", &format!("\"boot\":{i}}}}}")]);
+        vmm.wait_until("the next VM", |vmm| {
+            let status = vmm.status(&[]);
+            value(&status, "Boot:") == i.to_string() && has_started(&status)
+        });
+        vmm.wait_for_guest();
+    }
+    let status = vmm.status(&[]);
+    assert_eq!(value(&status, "Resets:"), "30, the last one: operator");
+
+    // Nobody can read the number, but must know that there was a reset.
+    let output = Command::new(env!("CARGO_BIN_EXE_tivisor"))
+        .args(["reset", "--request-id=30", "--api"])
+        .arg(&vmm.socket)
+        .stdout(File::options().write(true).open("/dev/full").unwrap())
+        .output()
+        .unwrap();
+    let errors = String::from_utf8(output.stderr).unwrap();
+    // A busy host can need longer than the command waits.
+    if !errors.contains("timed out") {
+        assert_eq!(output.status.code(), Some(1), "{errors}");
+        assert_contains(
+            &errors,
+            &["the next one has the number 30, but cannot write"],
+        );
     }
 }
 

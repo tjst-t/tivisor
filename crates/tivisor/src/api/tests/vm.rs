@@ -1,17 +1,20 @@
 //! The methods of the interface of the VM, with a VM that only the test knows.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::*;
+use crate::api::control::{self, Answering, Reply};
 use crate::api::request::{Asked, NotAsked, Question, answer_question, write_refusal};
 use crate::api::{Events, Operator, Status, Vm};
 use crate::control::{ResetReason, VcpuThread};
 use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
 use crate::json::Object;
-use crate::machine::{Activity, MachineStatus, ResetStatistics, VmState};
+use crate::machine::{
+    Activity, MachineStatus, OperationError, PowerButtonError, ResetStatistics, VmState,
+};
 
 pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
 const STATUS: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetStatus"}"#;
@@ -19,9 +22,9 @@ const CAPABILITIES: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetCapabil
 
 /// Calls the closure for each status.
 pub(super) struct Fake {
-    status: Box<dyn Fn() -> Status + Send>,
+    status: Mutex<Box<dyn Fn() -> Status + Send>>,
     /// Called for each attempt to end the VM.
-    terminate: Box<dyn Fn() + Send>,
+    terminate: Mutex<Box<dyn Fn() + Send>>,
     pub(super) events: Events,
 }
 
@@ -35,8 +38,8 @@ impl Fake {
         terminate: impl Fn() + Send + 'static,
     ) -> Self {
         Self {
-            status: Box::new(status),
-            terminate: Box::new(terminate),
+            status: Mutex::new(Box::new(status)),
+            terminate: Mutex::new(Box::new(terminate)),
             events: Events::default(),
         }
     }
@@ -48,15 +51,33 @@ impl Operator for Fake {
     }
 
     fn status(&self) -> Status {
-        (self.status)()
+        let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
+        status()
     }
 
     fn events(&self) -> &Events {
         &self.events
     }
 
+    fn pause(&self, _: Duration) -> Result<(), OperationError> {
+        unreachable!("the tests of the operations have another VM");
+    }
+
+    fn resume(&self, _: Duration) -> Result<(), OperationError> {
+        unreachable!("the tests of the operations have another VM");
+    }
+
+    fn press_power_button(&self) -> Result<(), PowerButtonError> {
+        unreachable!("the tests of the operations have another VM");
+    }
+
+    fn reset(&self) -> Result<u64, OperationError> {
+        unreachable!("the tests of the operations have another VM");
+    }
+
     fn terminate(&self) {
-        (self.terminate)();
+        let terminate = self.terminate.lock();
+        terminate.unwrap_or_else(PoisonError::into_inner)();
     }
 }
 
@@ -106,6 +127,7 @@ pub(super) fn asked(question: Question) -> Asked {
     Asked {
         question,
         instance: None,
+        request_id: None,
         has_descriptors: false,
         wants_reply: true,
     }
@@ -267,7 +289,8 @@ fn the_replies_are_as_defined() {
                 ("instance", "00ff"),
             ),
         ] {
-            let (error, parameters) = read(&write_refusal(refusal, "00ff", status).unwrap());
+            let (error, parameters) =
+                read(&write_refusal(refusal, "00ff", &status.summary()).unwrap());
             assert_eq!(error, Some(format!("{VM}.{name}")));
             check(fields("error", name), Some(&parameters));
             assert_eq!(at(&parameters, value.0), Some(&text(value.1)));
@@ -675,6 +698,7 @@ fn a_request_to_end_is_checked_before_it_is_done() {
                 let expected = Asked {
                     question: Question::Terminate,
                     instance: instance.clone(),
+                    request_id: None,
                     has_descriptors,
                     wants_reply,
                 };
@@ -704,20 +728,41 @@ fn a_request_to_end_is_checked_before_it_is_done() {
     for (instance, has_descriptors, expected) in [
         (None, false, None),
         (Some("00ff"), false, None),
-        (Some("00ff"), true, Some(NotAsked::ExtraDescriptors)),
-        (None, true, Some(NotAsked::ExtraDescriptors)),
-        (Some("00FF"), false, Some(NotAsked::OtherInstance)),
-        (Some(""), false, Some(NotAsked::OtherInstance)),
+        (Some("00ff"), true, Some("DescriptorRejected")),
+        (None, true, Some("DescriptorRejected")),
+        (Some("00FF"), false, Some("OtherInstance")),
+        (Some(""), false, Some("OtherInstance")),
         // The order of 6.4.
-        (Some("00fe"), true, Some(NotAsked::OtherInstance)),
+        (Some("00fe"), true, Some("OtherInstance")),
     ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let for_end = Arc::clone(&count);
+        let operator = Fake::with_terminate(
+            || status(Vm::Created(running())),
+            move || {
+                for_end.fetch_add(1, Ordering::SeqCst);
+            },
+        );
         let asked = Asked {
             instance: instance.map(str::to_owned),
             has_descriptors,
             ..plain.clone()
         };
-        let refusal = asked.refusal("00ff", &Events::default());
-        assert_eq!(refusal, expected, "{asked:?}");
+        let Reply::Send(reply) = decide(operator, &asked) else {
+            panic!("{asked:?}");
+        };
+        let expected = expected.map(|name| format!("{VM}.{name}"));
+        assert_eq!(read(&reply).0, expected, "{asked:?}");
+        let is_done = expected.is_none();
+        assert_eq!(count.load(Ordering::SeqCst), usize::from(is_done));
+    }
+}
+
+/// What the thread for the requests answers to the only one.
+pub(super) fn decide(operator: Fake, asked: &Asked) -> Reply {
+    match Answering::new(Arc::new(operator)).answer(asked) {
+        control::Next::Reply(reply) => reply,
+        control::Next::Operate(_) => panic!("{asked:?}"),
     }
 }
 

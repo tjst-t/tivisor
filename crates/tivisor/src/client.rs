@@ -1,11 +1,11 @@
-//! `tivisor status`, `tivisor events` and `tivisor terminate`: each sends one request to a running VM.
+//! The commands for a VM that runs already. Each does one thing, and ends then.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use tivisor::api::client::{self, ClientError, Format};
+use tivisor::api::client::{self, ClientError, Format, Identity, Operation};
 
 /// Exit code if nobody knows whether the request had an effect.
 const EXIT_UNKNOWN: u8 = 4;
@@ -20,19 +20,39 @@ pub struct Arguments {
 enum Request {
     Status(Format),
     Events,
-    Terminate { instance: Option<String> },
+    Terminate {
+        instance: Option<String>,
+    },
+    Operate {
+        operation: Operation,
+        request_id: Option<String>,
+        instance: Option<String>,
+    },
 }
+
+/// The commands that change the VM, but do not end it.
+const OPERATIONS: [(&str, Operation); 4] = [
+    ("pause", Operation::Pause),
+    ("resume", Operation::Resume),
+    ("power-button", Operation::PressPowerButton),
+    ("reset", Operation::Reset),
+];
 
 impl Arguments {
     /// Whether this is one of the commands.
     pub fn is_command(name: &OsStr) -> bool {
-        ["status", "events", "terminate"].iter().any(|n| name == *n)
+        let mut names = ["status", "events", "terminate"].into_iter();
+        names.any(|n| name == n) || OPERATIONS.iter().any(|(n, _)| name == *n)
     }
 
     /// Reads the arguments after this command. The error is a message for the user.
     pub fn parse(command: &OsStr, arguments: &[OsString]) -> Result<Self, String> {
         let (is_status, is_terminate) = (command == "status", command == "terminate");
-        let (mut socket, mut instance, mut is_json) = (None, None, false);
+        let mut operations = OPERATIONS.iter();
+        let operation = operations.find(|(name, _)| command == *name);
+        let operation = operation.map(|(_, operation)| *operation);
+        let (mut socket, mut instance, mut request_id) = (None, None, None);
+        let mut is_json = false;
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             if is_status && argument == "--json" {
@@ -48,7 +68,10 @@ impl Arguments {
             };
             let (name, place) = match name {
                 b"--api" => ("--api", &mut socket),
-                b"--instance" if is_terminate => ("--instance", &mut instance),
+                b"--instance" if is_terminate || operation.is_some() => {
+                    ("--instance", &mut instance)
+                }
+                b"--request-id" if operation.is_some() => ("--request-id", &mut request_id),
                 _ => return Err(format!("unknown argument {argument:?}")),
             };
             let value = value.or_else(|| arguments.next().map(OsString::as_os_str));
@@ -57,12 +80,24 @@ impl Arguments {
                 return Err(format!("{name} is given twice"));
             }
         }
-        let instance = instance.map(|instance| {
-            let text = instance.to_str().filter(|text| !text.is_empty());
-            text.map(str::to_owned).ok_or_else(|| {
-                format!("--instance {instance:?}: use the one that tivisor status shows")
-            })
-        });
+        let read = |name: &str, value: Option<&OsStr>, advice: &str| {
+            let read = |value: &OsStr| {
+                let text = value.to_str().filter(|text| Identity::is_valid(text));
+                let text = text.map(str::to_owned);
+                text.ok_or_else(|| format!("{name} {value:?}: {advice}"))
+            };
+            value.map(read).transpose()
+        };
+        let instance = read(
+            "--instance",
+            instance,
+            "use the one that tivisor status shows",
+        )?;
+        let request_id = read(
+            "--request-id",
+            request_id,
+            "use up to 64 letters, digits, \"-\", \"_\" and \".\"",
+        )?;
         Ok(Self {
             socket: socket.ok_or("--api is missing")?.into(),
             request: if is_status {
@@ -71,8 +106,12 @@ impl Arguments {
                     false => Format::Text,
                 })
             } else if is_terminate {
-                Request::Terminate {
-                    instance: instance.transpose()?,
+                Request::Terminate { instance }
+            } else if let Some(operation) = operation {
+                Request::Operate {
+                    operation,
+                    request_id,
+                    instance,
                 }
             } else {
                 Request::Events
@@ -82,8 +121,12 @@ impl Arguments {
 
     pub fn run(&self) -> ExitCode {
         let socket = &self.socket;
-        let (result, advice) = match &self.request {
-            Request::Status(format) => (client::status(socket, *format), ""),
+        // What follows the error, if it is unknown whether the request had an effect, or in any case.
+        let (mut advice, mut details) = ("", String::new());
+        // What precedes the error if the result cannot be printed.
+        let mut failure = String::new();
+        let result = match &self.request {
+            Request::Status(format) => client::status(socket, *format),
             Request::Events => {
                 let mut output = Ok(());
                 let result = client::events(socket, std::io::stdout(), |lines| {
@@ -91,26 +134,51 @@ impl Arguments {
                     output.is_ok()
                 });
                 if output.is_err() {
-                    return crate::end_of_output(output);
+                    return crate::end_of_output(output, "");
                 }
-                (result.map(|()| String::new()), "")
+                result.map(|()| String::new())
             }
-            Request::Terminate { instance } => (
-                client::terminate(socket, instance.as_deref()).map(|()| String::new()),
-                "\nhint: this is also possible if the VM ends at the same time. The command can be \
-                 repeated, but with --instance if another VM can have the same path by then",
-            ),
+            Request::Terminate { instance } => {
+                advice = "\nhint: this is also possible if the VM ends at the same time. The command \
+                          can be repeated, but with --instance if another VM can have the same path \
+                          by then";
+                client::terminate(socket, instance.as_deref()).map(|()| String::new())
+            }
+            Request::Operate {
+                operation,
+                request_id,
+                instance,
+            } => {
+                let identity = Identity::new(socket, request_id.clone(), instance.clone());
+                identity.and_then(|identity| {
+                    advice = "\nhint: to repeat the command, add these arguments. If the VM has \
+                              done it already, it is then not done again";
+                    let Identity {
+                        request_id,
+                        instance,
+                    } = &identity;
+                    details = format!(" (--request-id {request_id} --instance {instance})");
+                    client::operate(socket, *operation, &identity)
+                })
+                .map(|boot| {
+                    boot.map_or(String::new(), |boot| {
+                        // Otherwise it would look as if the VM was not reset.
+                        failure = format!("the VM is reset, and the next one has the number {boot}, but ");
+                        format!("{:<16}{boot}\n", "Boot:")
+                    })
+                })
+            }
         };
         let error = match result {
             Ok(text) if text.is_empty() => return ExitCode::SUCCESS,
-            Ok(text) => return crate::print(&text),
+            Ok(text) => return crate::end_of_output(crate::write(&text), &failure),
             Err(error) => error,
         };
         let (code, advice) = match error {
             ClientError::Unknown(_) => (ExitCode::from(EXIT_UNKNOWN), advice),
             ClientError::NotSent(_) | ClientError::Refused(_) => (ExitCode::FAILURE, ""),
         };
-        crate::print_error(&format!("error: {socket:?}: {error}{advice}"));
+        crate::print_error(&format!("error: {socket:?}: {error}{details}{advice}"));
         code
     }
 }
@@ -128,6 +196,14 @@ mod tests {
     fn the_arguments_are_read() {
         let terminate = |instance: Option<&str>| Request::Terminate {
             instance: instance.map(str::to_owned),
+        };
+        let operate = |operation, request_id: Option<&str>, instance: Option<&str>| {
+            let [request_id, instance] = [request_id, instance].map(|v| v.map(str::to_owned));
+            Request::Operate {
+                operation,
+                request_id,
+                instance,
+            }
         };
         for (command, arguments, request) in [
             (
@@ -158,6 +234,26 @@ mod tests {
                 "terminate",
                 &["--instance=0f", "--api=a=b"],
                 terminate(Some("0f")),
+            ),
+            (
+                "pause",
+                &["--api=a=b"],
+                operate(Operation::Pause, None, None),
+            ),
+            (
+                "resume",
+                &["--api=a=b", "--request-id", "x-1"],
+                operate(Operation::Resume, Some("x-1"), None),
+            ),
+            (
+                "power-button",
+                &["--api=a=b", "--instance=0f"],
+                operate(Operation::PressPowerButton, None, Some("0f")),
+            ),
+            (
+                "reset",
+                &["--request-id=x_.", "--api=a=b", "--instance=0f"],
+                operate(Operation::Reset, Some("x_."), Some("0f")),
             ),
         ] {
             assert!(Arguments::is_command(command.as_ref()));
@@ -193,6 +289,18 @@ mod tests {
             ),
             // A script with an empty variable does not mean every process.
             ("terminate", &["--api=a", "--instance="], "use the one"),
+            ("terminate", &["--api=a", "--instance=a b"], "use the one"),
+            (
+                "terminate",
+                &["--api=a", "--request-id=0"],
+                "unknown argument",
+            ),
+            ("status", &["--api=a", "--request-id=0"], "unknown argument"),
+            ("pause", &["--api=a", "--json"], "unknown argument"),
+            ("resume", &[], "--api is missing"),
+            ("power-button", &["--api=a", "--instance="], "use the one"),
+            ("reset", &["--api=a", "--request-id="], "use up to 64"),
+            ("reset", &["--api=a", "--request-id=a b"], "use up to 64"),
             (
                 "terminate",
                 &["--api=a", "--instance=0", "--instance=0"],
