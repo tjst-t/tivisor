@@ -17,8 +17,16 @@ pub(super) const KEPT: Duration = Duration::from_secs(600);
 struct Record {
     id: String,
     question: Question,
-    /// The reply and when it was ready, once the request has ended.
-    done: Option<(Vec<u8>, Instant)>,
+    done: Option<Done>,
+}
+
+/// What a request has led to.
+enum Done {
+    /// This reply, and when it was ready.
+    Reply(Vec<u8>, Instant),
+    /// The job with this number. It is newer than the reply, so whoever repeats the request gets its
+    /// state.
+    Job(u64),
 }
 
 /// Nothing is forgotten too early: if there is no room, there cannot be a new one.
@@ -32,6 +40,8 @@ pub(super) enum Found {
     New,
     /// A repeated one, and the reply of the first one.
     Done(Vec<u8>),
+    /// A repeated one, which has begun the job with this number.
+    Job(u64),
     /// A repeated one. The first one has not ended yet.
     InProgress,
     /// The ID belongs to a request with another meaning.
@@ -41,16 +51,25 @@ pub(super) enum Found {
 }
 
 impl Records {
-    /// Looks for a request, and remembers it if it is new.
-    pub(super) fn begin(&mut self, id: &str, question: Question, now: Instant) -> Found {
-        self.0.retain(|record| {
-            let done = record.done.as_ref();
-            done.is_none_or(|(_, end)| now.saturating_duration_since(*end) < KEPT)
+    /// Looks for a request, and remembers it if it is new. A request that has begun a job is kept as
+    /// long as that. `has_job` tells whether there is still one with this number.
+    pub(super) fn begin(
+        &mut self,
+        id: &str,
+        question: Question,
+        now: Instant,
+        has_job: impl Fn(u64) -> bool,
+    ) -> Found {
+        self.0.retain(|record| match &record.done {
+            None => true,
+            Some(Done::Reply(_, end)) => now.saturating_duration_since(*end) < KEPT,
+            Some(Done::Job(number)) => has_job(*number),
         });
         if let Some(record) = self.0.iter().find(|record| record.id == id) {
             return match &record.done {
                 _ if record.question != question => Found::Other,
-                Some((reply, _)) => Found::Done(reply.clone()),
+                Some(Done::Reply(reply, _)) => Found::Done(reply.clone()),
+                Some(Done::Job(number)) => Found::Job(*number),
                 None => Found::InProgress,
             };
         }
@@ -69,6 +88,13 @@ impl Records {
         Found::New
     }
 
+    /// The request has begun a job, and gets its reply now.
+    pub(super) fn begins_job(&mut self, id: &str, number: u64) {
+        if let Some(record) = self.0.iter_mut().find(|record| record.id == id) {
+            record.done = Some(Done::Job(number));
+        }
+    }
+
     /// Keeps the reply for whoever repeats the request. Without one, the request had no effect and
     /// is forgotten.
     pub(super) fn finish(&mut self, id: &str, reply: Option<Vec<u8>>, now: Instant) {
@@ -76,7 +102,7 @@ impl Records {
             return;
         };
         match reply {
-            Some(reply) => self.0[index].done = Some((reply, now)),
+            Some(reply) => self.0[index].done = Some(Done::Reply(reply, now)),
             None => drop(self.0.swap_remove(index)),
         }
     }
@@ -88,33 +114,42 @@ mod tests {
 
     const RESET: Question = Question::Reset;
 
+    fn begin(records: &mut Records, id: &str, question: Question, now: Instant) -> Found {
+        records.begin(id, question, now, |number| {
+            panic!("there is no job {number}")
+        })
+    }
+
     #[test]
     fn a_request_is_only_new_once() {
         let start = Instant::now();
         let mut records = Records::default();
-        assert_eq!(records.begin("a", RESET, start), Found::New);
+        assert_eq!(begin(&mut records, "a", RESET, start), Found::New);
         // However long it takes.
         let end = start + 2 * KEPT;
-        assert_eq!(records.begin("a", RESET, end), Found::InProgress);
+        assert_eq!(begin(&mut records, "a", RESET, end), Found::InProgress);
         assert_eq!(
-            records.begin("a", Question::PressPowerButton, end),
+            begin(&mut records, "a", Question::PressPowerButton, end),
             Found::Other
         );
         records.finish("a", Some(b"reply".into()), end);
         let last = end + KEPT - Duration::from_nanos(1);
         for now in [end, last] {
-            assert_eq!(records.begin("a", RESET, now), Found::Done(b"reply".into()));
             assert_eq!(
-                records.begin("a", Question::PressPowerButton, now),
+                begin(&mut records, "a", RESET, now),
+                Found::Done(b"reply".into())
+            );
+            assert_eq!(
+                begin(&mut records, "a", Question::PressPowerButton, now),
                 Found::Other
             );
         }
-        assert_eq!(records.begin("a", RESET, end + KEPT), Found::New);
+        assert_eq!(begin(&mut records, "a", RESET, end + KEPT), Found::New);
         // This one had no effect.
         records.finish("a", None, end);
-        assert_eq!(records.begin("a", RESET, end), Found::New);
+        assert_eq!(begin(&mut records, "a", RESET, end), Found::New);
         // One that was not refused with another ID is not mixed up.
-        assert_eq!(records.begin("A", RESET, end), Found::New);
+        assert_eq!(begin(&mut records, "A", RESET, end), Found::New);
     }
 
     #[test]
@@ -124,21 +159,38 @@ mod tests {
         let most = MOST - KEPT_FOR_RESUME;
         for i in 0..most {
             let id = i.to_string();
-            assert_eq!(records.begin(&id, RESET, start), Found::New);
+            assert_eq!(begin(&mut records, &id, RESET, start), Found::New);
             if i > 0 {
                 records.finish(&id, Some(id.clone().into()), start);
             }
         }
-        assert_eq!(records.begin("more", RESET, start), Found::Full);
+        assert_eq!(begin(&mut records, "more", RESET, start), Found::Full);
         for i in 1..most {
             let id = i.to_string();
             let expected = Found::Done(id.clone().into());
-            assert_eq!(records.begin(&id, RESET, start), expected);
+            assert_eq!(begin(&mut records, &id, RESET, start), expected);
         }
         // The one that is in progress stays.
         let later = start + KEPT;
-        assert_eq!(records.begin("more", RESET, later), Found::New);
-        assert_eq!(records.begin("0", RESET, later), Found::InProgress);
+        assert_eq!(begin(&mut records, "more", RESET, later), Found::New);
+        assert_eq!(begin(&mut records, "0", RESET, later), Found::InProgress);
         assert_eq!(records.0.len(), 2);
+    }
+
+    /// However long ago that was, and only together with it.
+    #[test]
+    fn a_request_is_kept_as_long_as_its_job() {
+        let start = Instant::now();
+        let mut records = Records::default();
+        assert_eq!(begin(&mut records, "a", RESET, start), Found::New);
+        records.begins_job("a", 7);
+        for now in [start, start + 2 * KEPT] {
+            let found = |question| records.begin("a", question, now, |number| number == 7);
+            let mut found = found;
+            assert_eq!(found(RESET), Found::Job(7));
+            assert_eq!(found(Question::PressPowerButton), Found::Other);
+        }
+        let found = records.begin("a", RESET, start, |number| number != 7);
+        assert_eq!(found, Found::New);
     }
 }

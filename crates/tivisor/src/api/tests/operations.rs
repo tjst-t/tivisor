@@ -9,10 +9,13 @@ use super::vm::{VM, asked, at, check, fields, read, running, status, text};
 use super::*;
 use crate::api::control::{Answering, Next, Reply};
 use crate::api::request::{Asked, Question, TIMEOUT as DEFAULT_TIMEOUT};
-use crate::api::{Console, Status, Vm};
+use crate::api::status::Summary;
+use crate::api::{Console, Jobs, Status, Vm};
 use crate::machine::{
     Activity, LateAnswer, MachineStatus, OperationError, PowerButtonError, VmState,
 };
+use crate::save::{Progress, SaveError, SaveFiles, SaveTimes, Saved};
+use crate::saved::SavedId;
 use crate::serial::SerialInput;
 
 const PAUSE: Question = Question::Pause {
@@ -31,20 +34,43 @@ fn name(question: Question) -> &'static str {
         Question::Resume { .. } => "Resume",
         BUTTON => "PressPowerButton",
         RESET => "Reset",
+        Question::Save { .. } => "Save",
+        Question::GetJob { .. } => "GetJob",
+        Question::CancelJob { .. } => "CancelJob",
+        Question::ListJobs => "ListJobs",
         question => panic!("{question:?}"),
     }
 }
 
 type Act<T, E> = Mutex<Box<dyn FnMut(&mut Status) -> Result<T, E> + Send>>;
 
+pub(super) type Save =
+    Box<dyn FnMut(&SaveFiles<'_>, &dyn Fn() -> bool, &Progress) -> Result<Saved, SaveError> + Send>;
+
+/// What a save without any problem tells.
+pub(super) fn saved() -> Saved {
+    Saved {
+        id: SavedId([7; 16]),
+        discarded_smis: Vec::new(),
+        discarded_shadows: Vec::new(),
+        corrected_inputs: 0,
+        had_common_clock: true,
+        clock_error: Duration::ZERO,
+        disks_not_flushed: Vec::new(),
+        times: SaveTimes::default(),
+    }
+}
+
 /// A VM that does what the test wants.
-struct Model {
-    status: Arc<Mutex<Status>>,
-    events: Events,
+pub(super) struct Model {
+    pub(super) status: Arc<Mutex<Status>>,
+    pub(super) events: Events,
     console: Console,
     operate: Act<(), OperationError>,
     button: Act<(), PowerButtonError>,
     reset: Act<u64, OperationError>,
+    pub(super) save: Mutex<Save>,
+    pub(super) jobs: Jobs,
     /// How often each function was called.
     calls: Mutex<BTreeMap<&'static str, u32>>,
     timeouts: Mutex<Vec<Duration>>,
@@ -52,14 +78,17 @@ struct Model {
 
 impl Model {
     /// Everything that is asked for succeeds, but changes nothing.
-    fn new(status: Status) -> Self {
+    pub(super) fn new(status: Status) -> Self {
+        let events = Events::default();
         Self {
             status: Arc::new(Mutex::new(status)),
-            events: Events::default(),
+            events: events.clone(),
             console: Console::new(SerialInput::new()),
             operate: Mutex::new(Box::new(|_| Ok(()))),
             button: Mutex::new(Box::new(|_| Ok(()))),
             reset: Mutex::new(Box::new(|_| Ok(7))),
+            save: Mutex::new(Box::new(|_, _, _| Ok(saved()))),
+            jobs: Jobs::new(events.clone()),
             calls: Mutex::default(),
             timeouts: Mutex::default(),
         }
@@ -76,6 +105,11 @@ impl Model {
             *self.status.lock().unwrap() = status;
         }
         result
+    }
+
+    /// Those of all calls that have one.
+    pub(super) fn timeouts(&self) -> std::sync::MutexGuard<'_, Vec<Duration>> {
+        self.timeouts.lock().unwrap()
     }
 
     fn calls(&self) -> u32 {
@@ -104,6 +138,21 @@ impl Operator for Model {
         self.timeouts.lock().unwrap().push(timeout);
         self.call("Resume", &self.operate)
     }
+    fn jobs(&self) -> &Jobs {
+        &self.jobs
+    }
+    fn save(
+        &self,
+        files: &SaveFiles<'_>,
+        timeout: Duration,
+        canceled: &dyn Fn() -> bool,
+        progress: &Progress,
+    ) -> Result<Saved, SaveError> {
+        self.timeouts.lock().unwrap().push(timeout);
+        *self.calls.lock().unwrap().entry("Save").or_default() += 1;
+        let mut save = self.save.lock().unwrap_or_else(|e| e.into_inner());
+        save(files, canceled, progress)
+    }
     fn press_power_button(&self) -> Result<(), PowerButtonError> {
         self.call("PressPowerButton", &self.button)
     }
@@ -115,7 +164,7 @@ impl Operator for Model {
     }
 }
 
-fn machine(state: VmState, activity: Option<Activity>) -> Status {
+pub(super) fn machine(state: VmState, activity: Option<Activity>) -> Status {
     status(Vm::Created(MachineStatus {
         state,
         activity,
@@ -123,11 +172,19 @@ fn machine(state: VmState, activity: Option<Activity>) -> Status {
     }))
 }
 
+/// What the thread for the operations does, without descriptors.
+fn operate(answering: &Answering, asked: &Asked, before: &Summary) -> Reply {
+    let mut replies = Vec::new();
+    answering.operate(asked, Vec::new(), before, &mut |reply| replies.push(reply));
+    assert_eq!(replies.len(), 1);
+    replies.remove(0)
+}
+
 /// Does everything of a request on this thread.
-fn ask(answering: &Answering, asked: &Asked) -> Vec<u8> {
+pub(super) fn ask(answering: &Answering, asked: &Asked) -> Vec<u8> {
     let reply = match answering.answer(asked) {
         Next::Reply(reply) => reply,
-        Next::Operate(before) => answering.operate(asked, &before),
+        Next::Operate(before) => operate(answering, asked, &before),
     };
     match reply {
         Reply::Send(reply) => reply,
@@ -137,7 +194,7 @@ fn ask(answering: &Answering, asked: &Asked) -> Vec<u8> {
 
 /// The error of the reply without the interface. Also checks it against the definition.
 #[track_caller]
-fn error_of(question: Question, reply: &[u8]) -> Option<String> {
+pub(super) fn error_of(question: Question, reply: &[u8]) -> Option<String> {
     let (error, parameters) = read(reply);
     let Some(error) = error else {
         check(fields("method", name(question)), Some(&parameters));
@@ -147,11 +204,23 @@ fn error_of(question: Question, reply: &[u8]) -> Option<String> {
     check(fields("error", error), Some(&parameters));
     let retry = match error {
         "NotAllowed" | "Busy" | "TooManyRequests" => "after_change",
+        // It depends on the reasons.
+        "OperationBlocked" => match at(&parameters, "blockers.0.kind") {
+            Some(Value::String(kind)) if kind == "configuration" => "never",
+            _ => "after_change",
+        },
         "TimedOut" | "GuestNotReady" | "RequestInProgress" => "now",
         _ => "never",
     };
     assert_eq!(at(&parameters, "retry"), Some(&text(retry)), "{error}");
-    let details = ["operation", "reason", "waiting_for"].map(|name| at(&parameters, name));
+    let details = [
+        "operation",
+        "parameter",
+        "reason",
+        "waiting_for",
+        "blockers.0.code",
+    ]
+    .map(|name| at(&parameters, name));
     let details = details.into_iter().flatten().map(|value| match value {
         Value::String(value) => format!(" {value}"),
         value => panic!("{value:?}"),
@@ -350,7 +419,7 @@ fn an_operation_is_in_progress_as_soon_as_it_is_accepted() {
             let button = activity.map_or(OK, |_| RESETTING);
             assert_eq!(error_of(BUTTON, &reply).as_deref(), button);
             assert!(matches!(
-                answering.operate(&asked(first), &before),
+                operate(&answering, &asked(first), &before),
                 Reply::Send(_)
             ));
             // The model has not changed.
@@ -581,7 +650,7 @@ fn request(question: Question, parameters: &str) -> String {
 
 #[test]
 fn the_parameters_are_checked() {
-    let ask = |request: &str| answer(request.as_bytes(), false);
+    let ask = |request: &str| answer(request.as_bytes(), 0);
     let all = r#"{"instance":"a","request_id":"-_.aZ09"}"#;
     for question in OPERATIONS {
         assert_eq!(ask(&request(question, "{}")), Answer::Ask(asked(question)));
@@ -644,7 +713,7 @@ fn the_parameters_are_checked() {
     assert!(matches!(ask(&terminate), Answer::Reply(_)));
 }
 
-fn with_id(question: Question, id: &str) -> Asked {
+pub(super) fn with_id(question: Question, id: &str) -> Asked {
     Asked {
         request_id: Some(id.into()),
         ..asked(question)
@@ -672,7 +741,7 @@ fn the_checks_have_an_order() {
     assert_eq!(error(&with_id(RESET, "a")), None);
     let mut wrong = Asked {
         instance: Some("00fe".into()),
-        has_descriptors: true,
+        descriptors: 1,
         ..with_id(RESUME, "a")
     };
     assert_eq!(error(&wrong).as_deref(), Some("OtherInstance"));
@@ -706,7 +775,7 @@ fn a_repeated_request_has_the_same_reply_and_is_not_done_again() {
         for instance in [None, Some("00ff".to_owned())] {
             let again = Asked {
                 instance,
-                has_descriptors: true,
+                descriptors: 1,
                 ..with_id(question, "a")
             };
             assert!(ask(&answering, &again) == first);
@@ -764,7 +833,7 @@ fn a_repeated_request_is_in_progress_until_the_first_one_has_ended() {
         error_of(PAUSE, &reply).as_deref(),
         Some("RequestInProgress")
     );
-    let Reply::Send(done) = answering.operate(&first, &before) else {
+    let Reply::Send(done) = operate(&answering, &first, &before) else {
         panic!("there is no reply");
     };
     assert!(ask(&answering, &first) == done);
@@ -850,15 +919,15 @@ fn a_defect_during_an_operation_is_an_error_and_the_next_one_works() {
 
 /// Something that threads wait for.
 #[derive(Default)]
-struct Gate(Mutex<bool>, Condvar);
+pub(super) struct Gate(Mutex<bool>, Condvar);
 
 impl Gate {
-    fn open(&self) {
+    pub(super) fn open(&self) {
         *self.0.lock().unwrap() = true;
         self.1.notify_all();
     }
 
-    fn wait(&self) {
+    pub(super) fn wait(&self) {
         let is_open = self.0.lock().unwrap();
         let wait = self.1.wait_timeout_while(is_open, TIMEOUT, |open| !*open);
         assert!(!wait.unwrap().1.timed_out());

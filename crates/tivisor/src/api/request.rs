@@ -3,9 +3,11 @@
 use std::time::Duration;
 
 use super::console::KEPT;
-use super::operation::{Failure, NotReady};
+use super::jobs::{self, Job};
+use super::operation::{Failure, NotReady, Operation};
+use super::save;
 use super::server::MAX_LASTING;
-use super::status::{Status, Summary};
+use super::status::{Status, Summary, write_blockers};
 use crate::json::{
     InvalidParameter, Limits, Members, ObjectWriter, TooLong, read_message, write_message,
 };
@@ -20,7 +22,7 @@ const SERVICE: &str = "org.varlink.service";
 pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
 
 /// Its methods that are implemented, which is also the list of the features.
-const METHODS: [(&str, Question); 9] = [
+const METHODS: [(&str, Question); 13] = [
     ("GetCapabilities", Question::Capabilities),
     ("GetStatus", Question::Status),
     ("Subscribe", Question::Subscribe { after: None }),
@@ -36,10 +38,23 @@ const METHODS: [(&str, Question); 9] = [
             take_over: false,
         },
     ),
+    (
+        "Save",
+        Question::Save {
+            state: 0,
+            ram: 0,
+            timeout: SAVE_TIMEOUT,
+        },
+    ),
+    ("GetJob", Question::GetJob { number: 0 }),
+    ("ListJobs", Question::ListJobs),
+    ("CancelJob", Question::CancelJob { number: 0 }),
 ];
 
 /// How long an operation can take if the client does not say it.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
+/// The same for the stop of the VM during a save. The disks are flushed in this time too.
+pub(super) const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// What the client can say, in milliseconds.
 const TIMEOUTS: std::ops::RangeInclusive<u64> = 1..=600_000;
 /// The longest `request_id`.
@@ -113,6 +128,21 @@ pub(super) enum Question {
         /// Another client loses the console.
         take_over: bool,
     },
+    /// The reply comes when the job has begun.
+    Save {
+        /// The indices of the descriptors.
+        state: u64,
+        ram: u64,
+        timeout: Duration,
+    },
+    GetJob {
+        /// 0 if there cannot be such a job.
+        number: u64,
+    },
+    ListJobs,
+    CancelJob {
+        number: u64,
+    },
 }
 
 /// The parameters that more than one method has.
@@ -129,12 +159,16 @@ impl Question {
             Self::Capabilities
             | Self::Status
             | Self::Subscribe { .. }
-            | Self::OpenConsole { .. } => false,
+            | Self::OpenConsole { .. }
+            | Self::GetJob { .. }
+            | Self::ListJobs => false,
             Self::Pause { .. }
             | Self::Resume { .. }
             | Self::PressPowerButton
             | Self::Reset
-            | Self::Terminate => true,
+            | Self::Terminate
+            | Self::Save { .. }
+            | Self::CancelJob { .. } => true,
         }
     }
 
@@ -146,13 +180,13 @@ impl Question {
 
     /// Whether it is only possible in some states of the VM.
     pub(super) fn depends_on_state(self) -> bool {
-        self.changes_vm() && self != Self::Terminate
+        self.changes_vm() && !matches!(self, Self::Terminate | Self::CancelJob { .. })
     }
 
     /// Takes the parameters of the method.
     fn take_parameters(&mut self, parameters: &mut Members) -> Result<Common, InvalidParameter> {
         match self {
-            Self::Capabilities | Self::Status => return Ok(Common::default()),
+            Self::Capabilities | Self::Status | Self::ListJobs => return Ok(Common::default()),
             Self::Subscribe { after } => *after = parameters.optional("after")?,
             Self::Resume { timeout } => {
                 take_reasons(parameters)?;
@@ -171,12 +205,34 @@ impl Question {
                 *take_over = parameters.optional("take_over")?.unwrap_or_default();
             }
             Self::PressPowerButton | Self::Reset | Self::Terminate => {}
+            Self::Save {
+                state,
+                ram,
+                timeout,
+            } => {
+                *state = parameters.required(save::STATE)?;
+                *ram = parameters.required(save::RAM)?;
+                take_timeout(timeout, parameters)?;
+            }
+            Self::GetJob { number } | Self::CancelJob { number } => {
+                *number = jobs::number(&parameters.required::<String>("id")?);
+            }
         }
+        const ID: &str = "request_id";
         Ok(Common {
-            // To end the VM twice is the same as once.
+            // To end the VM twice is the same as once, and so is to cancel a job.
             request_id: match self {
-                Self::Subscribe { .. } | Self::Terminate | Self::OpenConsole { .. } => None,
-                _ => take_request_id(parameters)?,
+                Self::Subscribe { .. }
+                | Self::Terminate
+                | Self::OpenConsole { .. }
+                | Self::GetJob { .. }
+                | Self::CancelJob { .. } => None,
+                // It is the only way to find the job if the reply is lost.
+                Self::Save { .. } => match take_request_id(ID, parameters)? {
+                    None => return Err(InvalidParameter(ID.into())),
+                    id => id,
+                },
+                _ => take_request_id(ID, parameters)?,
             },
             instance: parameters.optional("instance")?,
         })
@@ -209,12 +265,14 @@ fn take_reasons(parameters: &mut Members) -> Result<(), InvalidParameter> {
     Ok(())
 }
 
-fn take_request_id(parameters: &mut Members) -> Result<Option<String>, InvalidParameter> {
-    const NAME: &str = "request_id";
-    let id = parameters.optional::<String>(NAME)?;
+fn take_request_id(
+    name: &'static str,
+    parameters: &mut Members,
+) -> Result<Option<String>, InvalidParameter> {
+    let id = parameters.optional::<String>(name)?;
     match id.as_deref().is_none_or(is_request_id) {
         true => Ok(id),
-        false => Err(InvalidParameter(NAME.into())),
+        false => Err(InvalidParameter(name.into())),
     }
 }
 
@@ -232,8 +290,8 @@ pub(super) struct Asked {
     pub(super) instance: Option<String>,
     /// The client can repeat the request with it, and that is not done twice.
     pub(super) request_id: Option<String>,
-    /// It came with descriptors.
-    pub(super) has_descriptors: bool,
+    /// How many descriptors came with it.
+    pub(super) descriptors: usize,
     /// Also without a reply, it has to be done.
     pub(super) wants_reply: bool,
     /// Whether the connection may last, if [`Question::is_lasting`]. Only the server knows it.
@@ -304,8 +362,9 @@ impl Refusal {
 
 /// Does what a message asks for, or tells who can. It comes without the NUL byte at its end.
 ///
-/// The caller closes the descriptors that came with the message, because no method uses any.
-pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
+/// `descriptors` is how many came with the message. Unless this returns [`Answer::Ask`], the caller
+/// closes them.
+pub(super) fn answer(message: &[u8], descriptors: usize) -> Answer {
     let Ok(message) = read_message(message, Limits::REQUEST) else {
         // Nobody knows what this was about, or where the next message begins.
         return Answer::Close;
@@ -321,7 +380,7 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
         };
         // The rule for this interface is stricter than for the others (5.2). A client that uses
         // it needs nothing beyond Varlink, so the descriptors are a mistake.
-        if has_descriptors && interface == SERVICE {
+        if descriptors > 0 && interface == SERVICE {
             return Err(Refusal::Close);
         }
         let wants_more = members.optional("more")? == Some(true);
@@ -358,7 +417,7 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
                 question,
                 instance,
                 request_id,
-                has_descriptors,
+                descriptors,
                 wants_reply,
                 has_room: true,
             }));
@@ -418,7 +477,8 @@ fn write_reply(write: impl FnOnce(&mut ObjectWriter<'_>)) -> Result<Vec<u8>, Too
 
 /// The reply of the thread that knows the VM. Those of `Subscribe` are not here, because they come
 /// one after the other ([`Batch::write`](super::events::Batch::write)). Those of `Reset` and `OpenConsole` are
-/// [`answer_reset`] and [`answer_console`].
+/// [`answer_reset`] and [`answer_console`], and those about jobs are [`answer_job`] and
+/// [`answer_jobs`].
 pub(super) fn answer_question(
     question: Question,
     instance: &str,
@@ -438,9 +498,13 @@ pub(super) fn answer_question(
             status.write(instance, parameters.member("status"));
         }),
         // The status is all that is known here.
-        Question::Subscribe { .. } | Question::Reset | Question::OpenConsole { .. } => {
-            write_failure(&Failure::Internal, &status.summary())
-        }
+        Question::Subscribe { .. }
+        | Question::Reset
+        | Question::OpenConsole { .. }
+        | Question::Save { .. }
+        | Question::GetJob { .. }
+        | Question::ListJobs
+        | Question::CancelJob { .. } => write_failure(&Failure::Internal, &status.summary()),
         Question::Pause { .. }
         | Question::Resume { .. }
         | Question::PressPowerButton
@@ -456,6 +520,22 @@ pub(super) fn answer_reset(summary: &Summary, boot: u64) -> Result<Vec<u8>, TooL
     write_reply(|parameters| {
         summary.write(parameters.member("summary"));
         parameters.member("boot").integer(boot);
+    })
+}
+
+/// The reply to everything about one job. `names` are those of the devices.
+pub(super) fn answer_job(job: &Job, names: &[(u8, String)]) -> Result<Vec<u8>, TooLong> {
+    write_reply(|parameters| job.write(names, true, parameters.member("job")))
+}
+
+/// The reply with all jobs.
+pub(super) fn answer_jobs(jobs: &[Job], names: &[(u8, String)]) -> Result<Vec<u8>, TooLong> {
+    write_reply(|parameters| {
+        parameters.member("jobs").array(|to| {
+            for job in jobs {
+                job.write(names, false, to.element());
+            }
+        });
     })
 }
 
@@ -531,8 +611,36 @@ pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<
             summary,
             Retry::AfterChange,
             "another operation is not finished yet",
-            |parameters| parameters.member("operation").string(operation.name()),
+            |parameters| {
+                parameters.member("operation").string(operation.name());
+                if let Some(job) = summary.job.filter(|_| *operation == Operation::Save) {
+                    parameters.member("job").string(&jobs::name(job));
+                }
+            },
         ),
+        Failure::Blocked(blockers) => write_vm_error(
+            "OperationBlocked",
+            summary,
+            save::retry(blockers),
+            &save::describe(blockers),
+            |parameters| {
+                let to = parameters.member("blockers");
+                write_blockers(blockers, &summary.names, summary.job, to);
+            },
+        ),
+        Failure::Rejected(rejection) => write_vm_error(
+            "DescriptorRejected",
+            summary,
+            Retry::Never,
+            &rejection.text,
+            |parameters| {
+                if let Some(parameter) = rejection.parameter {
+                    parameters.member("parameter").string(parameter);
+                }
+                parameters.member("reason").string(rejection.reason);
+            },
+        ),
+        Failure::JobNotFound => write("JobNotFound", Retry::Never, "there is no job with this ID"),
         Failure::Ending => write(
             "Ending",
             Retry::Never,
@@ -605,8 +713,8 @@ pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<
         Failure::TooManyRequests => write(
             "TooManyRequests",
             Retry::AfterChange,
-            "there were too many requests with a request_id in the last 10 minutes; wait some \
-             minutes and try again",
+            "there were too many requests with a request_id, or too many jobs, in the last 10 \
+             minutes; wait some minutes and try again",
         ),
         Failure::Internal => write(
             "Internal",
@@ -617,11 +725,22 @@ pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<
 }
 
 /// Whether another attempt can work.
-#[derive(Debug, Clone, Copy)]
-enum Retry {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Retry {
     Now,
     AfterChange,
     Never,
+}
+
+impl Retry {
+    /// The name in the API.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Now => "now",
+            Self::AfterChange => "after_change",
+            Self::Never => "never",
+        }
+    }
 }
 
 /// Writes an error of the interface of the VM. `write` adds what only this error has.
@@ -636,11 +755,7 @@ fn write_vm_error(
         message.member("error").string(&format!("{VM}.{name}"));
         message.member("parameters").object(|parameters| {
             summary.write(parameters.member("summary"));
-            parameters.member("retry").string(match retry {
-                Retry::Now => "now",
-                Retry::AfterChange => "after_change",
-                Retry::Never => "never",
-            });
+            parameters.member("retry").string(retry.name());
             parameters.member("message").string(text);
             write(parameters);
         });

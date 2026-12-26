@@ -147,6 +147,10 @@ impl Progress {
     pub fn done(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
     }
+
+    pub(crate) fn set(&self, done: u64) {
+        self.0.store(done, Ordering::Relaxed);
+    }
 }
 
 /// Why a VM was not saved. It is as before then: it runs or is paused, unless it ends or is reset.
@@ -202,13 +206,14 @@ impl fmt::Display for SaveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Blocked(blockers) => {
-                write!(f, "the VM cannot be saved now:")?;
+                write!(f, "the VM cannot be saved:")?;
                 for (i, Blocker { code, slot, .. }) in blockers.iter().enumerate() {
-                    let comma = if i == 0 { "" } else { "," };
-                    write!(f, "{comma} {}", code.name())?;
+                    let separator = if i == 0 { "" } else { ";" };
+                    write!(f, "{separator} ")?;
                     if let Some(slot) = slot {
-                        write!(f, " (PCI slot {slot})")?;
+                        write!(f, "the device in PCI slot {slot}: ")?;
                     }
+                    write!(f, "{} ({})", code.text(), code.name())?;
                 }
                 Ok(())
             }
@@ -621,9 +626,7 @@ impl<'a> VmWithState<'a> {
             state.id,
             files.ram,
             &is_canceled,
-            &|done| {
-                progress.0.store(done, Ordering::Relaxed);
-            },
+            &|done| progress.set(done),
         );
         ram.map_err(|e| match e {
             RamFileError::Canceled => SaveError::Canceled,

@@ -21,11 +21,13 @@ use crate::test_process::{Process, TIMEOUT, VARIABLE, full_pipe, read};
 mod common;
 #[path = "../../tests/common/boot.rs"]
 mod boot;
+#[path = "../../tests/common/descriptors.rs"]
+mod descriptors;
 #[path = "../../tests/common/directory.rs"]
 mod directory;
 #[path = "../../tests/common/efi.rs"]
 mod efi;
-mod end;
+pub(super) mod end;
 mod lists;
 mod no_files;
 mod power_off;

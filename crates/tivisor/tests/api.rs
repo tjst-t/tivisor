@@ -24,6 +24,8 @@ mod boot;
 mod descriptors;
 #[path = "common/directory.rs"]
 mod directory;
+#[path = "api/save.rs"]
+mod save;
 use boot::bzimage;
 use descriptors::send_descriptors;
 use directory::Directory;
@@ -801,7 +803,12 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
             // A connection with this has no other replies, so it needs one of its own.
             "Subscribe" => (error(format!("{SERVICE}.ExpectedMore")), false),
             "OpenConsole" => (error(format!("{SERVICE}.ExpectedUpgrade")), false),
-            _ => (error(format!("{SERVICE}.MethodNotImplemented")), false),
+            "ListJobs" => (r#"{"parameters":{"jobs":[]}"#.into(), true),
+            // Not without their parameters.
+            "Save" | "GetJob" | "CancelJob" => {
+                (error(format!("{SERVICE}.InvalidParameter")), false)
+            }
+            name => panic!("{name} is new"),
         };
         let with = match with {
             true => error(format!("{VM}.DescriptorRejected")),
@@ -1116,7 +1123,7 @@ fn varlinkctl_can_use_the_api() {
             "GetCapabilities",
             concat!(
                 r#""features":["GetCapabilities","GetStatus","Subscribe","Pause","Resume","#,
-                r#""PressPowerButton","Reset","Terminate","OpenConsole"]"#
+                r#""PressPowerButton","Reset","Terminate","OpenConsole","Save","GetJob","ListJobs","CancelJob"]"#
             ),
         ),
         (
@@ -1165,7 +1172,15 @@ fn events_for_varlinkctl() -> Result<(), Duration> {
         });
         let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.Save"), "{}"]);
         assert!(!succeeded);
-        assert!(errors.contains("MethodNotImplemented"), "{errors}");
+        assert!(errors.contains("InvalidParameter"), "{errors}");
+        let list = varlinkctl(&[
+            "call",
+            "--json=short",
+            path,
+            &format!("{VM}.ListJobs"),
+            "{}",
+        ]);
+        assert!(list.0 && list.1.contains(r#""jobs":[]"#), "{list:?}");
         let start = Instant::now();
         let (is_answered, _, errors) =
             varlinkctl(&["call", path, &format!("{VM}.Terminate"), "{}"]);

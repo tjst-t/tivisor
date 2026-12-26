@@ -654,8 +654,10 @@ fn describe_events(parameters: &mut Members) -> Result<(String, bool), InvalidPa
         if let Some(code) = event.optional::<String>("code")? {
             let _ = write!(line, " ({code})");
         }
-        if let Some(device) = event.optional::<String>("device")? {
-            let _ = write!(line, " {device}");
+        for name in ["device", "job"] {
+            if let Some(name) = event.optional::<String>(name)? {
+                let _ = write!(line, " {name}");
+            }
         }
         let reasons = event.optional::<Vec<String>>("pause_reasons")?;
         if let Some(reasons) = reasons.filter(|reasons| !reasons.is_empty()) {

@@ -576,16 +576,16 @@ fn a_new_subscriber_can_choose_where_it_begins() {
 
 #[test]
 fn a_subscription_is_checked_before_it_begins() {
-    let ask = |request: &str, has_descriptors| answer(request.as_bytes(), has_descriptors);
+    let ask = |request: &str, descriptors| answer(request.as_bytes(), descriptors);
     let question = |after| asked(Question::Subscribe { after });
-    assert_eq!(ask(SUBSCRIBE, false), Answer::Ask(question(None)));
+    assert_eq!(ask(SUBSCRIBE, 0), Answer::Ask(question(None)));
     let request = subscribe(r#"{"after":7,"instance":"00ff"}"#);
     let expected = Asked {
         instance: Some("00ff".into()),
-        has_descriptors: true,
+        descriptors: 1,
         ..question(Some(7))
     };
-    assert_eq!(ask(&request, true), Answer::Ask(expected));
+    assert_eq!(ask(&request, 1), Answer::Ask(expected));
 
     let error = |name: &str| Some(format!("org.varlink.service.{name}"));
     for more in [
@@ -595,12 +595,12 @@ fn a_subscription_is_checked_before_it_begins() {
         r#","more":false,"parameters":1"#,
     ] {
         let request = SUBSCRIBE.replace(r#","more":true"#, more);
-        let Answer::Reply(reply) = ask(&request, false) else {
+        let Answer::Reply(reply) = ask(&request, 0) else {
             panic!("{request}");
         };
         assert_eq!(parse(&reply), (error("ExpectedMore"), vec![]));
         let oneway = request.replacen('{', r#"{"oneway":true,"#, 1);
-        assert_eq!(ask(&oneway, false), Answer::Nothing);
+        assert_eq!(ask(&oneway, 0), Answer::Nothing);
     }
     for (parameters, name) in [
         (r#"{"after":-1}"#, "after"),
@@ -608,7 +608,7 @@ fn a_subscription_is_checked_before_it_begins() {
         (r#"{"instance":1}"#, "instance"),
         (r#"{"before":1}"#, "before"),
     ] {
-        let Answer::Reply(reply) = ask(&subscribe(parameters), false) else {
+        let Answer::Reply(reply) = ask(&subscribe(parameters), 0) else {
             panic!("{parameters}");
         };
         let expected = vec![("parameter".into(), text(name))];
@@ -616,21 +616,21 @@ fn a_subscription_is_checked_before_it_begins() {
     }
     // Nobody would get the events.
     let oneway = SUBSCRIBE.replacen('{', r#"{"oneway":true,"#, 1);
-    assert_eq!(ask(&oneway, false), Answer::Nothing);
+    assert_eq!(ask(&oneway, 0), Answer::Nothing);
 
-    for (instance, after, has_room, has_descriptors, expected) in [
-        (None, None, true, false, None),
-        (Some("00ff"), Some(0), true, false, None),
+    for (instance, after, has_room, descriptors, expected) in [
+        (None, None, true, 0, None),
+        (Some("00ff"), Some(0), true, 0, None),
         // The order of 6.4. The numbers of another process mean nothing here.
-        (Some("00fe"), Some(1), false, true, Some("OtherInstance")),
-        (Some("00ff"), Some(1), false, true, Some("InvalidParameter")),
-        (None, Some(0), false, true, Some("TooManyConnections")),
-        (None, Some(0), true, true, Some("DescriptorRejected")),
+        (Some("00fe"), Some(1), false, 1, Some("OtherInstance")),
+        (Some("00ff"), Some(1), false, 1, Some("InvalidParameter")),
+        (None, Some(0), false, 1, Some("TooManyConnections")),
+        (None, Some(0), true, 1, Some("DescriptorRejected")),
     ] {
         let asked = Asked {
             instance: instance.map(str::to_owned),
             has_room,
-            has_descriptors,
+            descriptors,
             ..question(after)
         };
         let reply = decide(Fake::new(|| status(Vm::Creating)), &asked);
@@ -912,9 +912,9 @@ static IS_BUSY: AtomicBool = AtomicBool::new(false);
 /// The server does nothing else from this request until the test changes `IS_BUSY` back.
 const WAIT: &str = "wait";
 
-fn answer_or_wait(message: &[u8], has_descriptors: bool) -> Answer {
+fn answer_or_wait(message: &[u8], descriptors: usize) -> Answer {
     if message != WAIT.as_bytes() {
-        return answer(message, has_descriptors);
+        return answer(message, descriptors);
     }
     IS_BUSY.store(true, Ordering::SeqCst);
     while IS_BUSY.load(Ordering::SeqCst) {

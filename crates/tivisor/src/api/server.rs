@@ -15,6 +15,7 @@ use super::control::{Answered, Asking, Reply};
 use super::descriptors::{Closer, RECEIVE_FLAGS};
 use super::rate::Rate;
 use super::request::{self, Question};
+use super::save;
 use super::socket::BACKLOG;
 use super::status::Operator;
 use crate::seccomp::{self, Allowed, Argument, SIGNAL_LEN};
@@ -69,10 +70,11 @@ fn add_transfers(allowed: &mut Allowed) {
     allowed.add(libc::SYS_sendto, without_address);
 }
 
-/// Adds what the thread needs to the list of the process, which has the other calls already.
+/// Adds what the threads need to the list of the process, which has the other calls already.
 pub(crate) fn add_calls(allowed: &mut Allowed) {
     allowed.add(libc::SYS_accept4, [ACCEPTED]);
     add_transfers(allowed);
+    save::add_calls(allowed);
 }
 
 /// Serves the clients until it is dropped.
@@ -169,7 +171,7 @@ impl Server {
         listener: UnixListener,
         user: libc::uid_t,
         limits: Limits,
-        answer: fn(&[u8], bool) -> request::Answer,
+        answer: fn(&[u8], usize) -> request::Answer,
         operator: Arc<dyn Operator + Send + Sync>,
         on_failure: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
@@ -440,7 +442,11 @@ impl Serving {
     /// that thread is gone.
     fn ask(&mut self, id: usize) -> bool {
         let client = self.clients[id].as_mut();
-        let Some(mut asked) = client.and_then(|client| client.connection.take_question()) else {
+        let question = client.and_then(|client| {
+            let question = client.connection.take_question()?;
+            Some((question, client.connection.take_descriptors()))
+        });
+        let Some((mut asked, descriptors)) = question else {
             return true;
         };
         if asked.question.is_lasting() {
@@ -454,7 +460,7 @@ impl Serving {
                 client.is_console = asked.has_room && is_console;
             }
         }
-        self.asking.ask(id, asked).is_ok()
+        self.asking.ask(id, asked, descriptors).is_ok()
     }
 
     /// Whether one more connection can last. One that has gone before the request must not count,

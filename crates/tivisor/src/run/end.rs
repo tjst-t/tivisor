@@ -22,13 +22,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tivisor::api::{Console, EndReason, Events, Replies, SocketFile};
+use tivisor::api::{Console, EndReason, Events, Jobs, Replies, SocketFile};
 use tivisor::isolation::IsolationStatus;
 use tivisor::machine::{End, MachineHandle};
 use tivisor::seccomp::{self, Allowed};
 
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
-use super::{EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
+use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
 use crate::signals::{self, EndSignals};
 
@@ -40,6 +40,8 @@ const SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the process waits for the clients of the API. At the same time, it waits for the receiver
 /// of the messages, so this is not longer than those times.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the process waits for the end of a save that is canceled.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the guest may take to turn its power off after a signal.
 const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the power button is tried again, and how late the end of that time can be noticed.
@@ -74,8 +76,10 @@ impl Outcome {
         Self::new(signal_code(signal), EndReason::Signal, Some(message))
     }
 
-    fn terminated() -> Self {
-        Self::new(0, EndReason::Terminated, None)
+    /// `loss` is the reason why data can be missing.
+    fn terminated(loss: Option<String>) -> Self {
+        let code = if loss.is_some() { EXIT_DATA_LOST } else { 0 };
+        Self::new(code, EndReason::Terminated, loss)
     }
 
     pub(super) fn not_created(error: &str) -> Self {
@@ -127,7 +131,6 @@ fn signal_code(signal: libc::c_int) -> u8 {
 ///
 /// Nobody waits for anything while they have the lock of this, except for the locks of the VM. The
 /// API needs it for its replies.
-#[derive(Default)]
 pub(super) struct Interruption {
     pub(super) machine: Option<MachineHandle>,
     /// The VM comes from saved data.
@@ -138,6 +141,8 @@ pub(super) struct Interruption {
     pub(super) isolation: IsolationStatus,
     /// Those of the VM, and how the process ends. Their lock can be taken with the one of this.
     pub(super) events: Events,
+    /// Those of the API. Their lock can be taken with the one of this too.
+    pub(super) jobs: Jobs,
     /// The guest can write to a disk, so it gets time to do that before the end.
     pub(super) asks_guest: bool,
     /// What the first signal has asked the guest for.
@@ -159,6 +164,30 @@ pub(super) struct Interruption {
     pub(super) console: Option<Console>,
     /// The thread for signals, which never ends before the process.
     signals: Option<JoinHandle<()>>,
+}
+
+impl Default for Interruption {
+    fn default() -> Self {
+        let events = Events::default();
+        Self {
+            machine: None,
+            is_restored: false,
+            ram: 0,
+            isolation: IsolationStatus::default(),
+            jobs: Jobs::new(events.clone()),
+            events,
+            asks_guest: false,
+            request: None,
+            cause: None,
+            outcome: None,
+            is_finishing: false,
+            is_finish_wanted: false,
+            panicked: Arc::default(),
+            replies: None,
+            console: None,
+            signals: None,
+        }
+    }
 }
 
 /// The guest was asked to turn its power off.
@@ -225,7 +254,8 @@ impl Interruption {
         }
         let (reason, message) = (outcome.reason, outcome.message.clone());
         self.outcome = Some(outcome);
-        // After the status tells it. Only the first one counts.
+        // After the status tells it. Only the first one counts, and nothing follows it.
+        self.jobs.end(self.boot());
         self.events.add_end(self.boot(), reason, message);
         if let Some(console) = &self.console {
             console.end();
@@ -239,6 +269,20 @@ impl Interruption {
             messages.message(DO_NOT_REPEAT);
         }
         self.decide(Outcome::panicked());
+    }
+
+    /// How the process ends after [`Self::terminate`], and what to tell the user.
+    ///
+    /// The result of a save is part of that, so it has to be decided before. [`wait_for_save`] has
+    /// given it some time.
+    fn terminated(&self) -> (Outcome, String) {
+        self.jobs.end(self.boot());
+        let loss = self.jobs.loss(self.boot());
+        let text = match &loss {
+            Some(loss) => format!("{ENDED_BY_API}\nwarning: data can be lost: {loss}"),
+            None => ENDED_BY_API.into(),
+        };
+        (Outcome::terminated(loss), text)
     }
 
     /// The number of the VM, as the events have it.
@@ -343,8 +387,9 @@ impl Interruption {
         match (self.cause, &self.request) {
             (Some(Cause::Signal(first)), _) => return end_by(self, first),
             (Some(Cause::Terminate), _) => {
-                messages.message(ENDED_BY_API);
-                self.decide(Outcome::terminated());
+                let (outcome, text) = self.terminated();
+                messages.message(&text);
+                self.decide(outcome);
                 return true;
             }
             (None, Some(request)) => {
@@ -422,8 +467,9 @@ impl Interruption {
             return;
         }
         let Some(machine) = &self.machine else {
-            messages.message(ENDED_BY_API);
-            self.decide(Outcome::terminated());
+            let (outcome, text) = self.terminated();
+            messages.message(&text);
+            self.decide(outcome);
             self.is_finish_wanted = true;
             if let Some(signals) = &self.signals {
                 // SAFETY: the thread does not end before the process. This can only fail for
@@ -468,7 +514,10 @@ impl Interruption {
                 (outcome, Some(end))
             }
             Ok(End::Requested) => match self.cause {
-                Some(Cause::Terminate) => (Outcome::terminated(), Some(ENDED_BY_API.into())),
+                Some(Cause::Terminate) => {
+                    let (outcome, text) = self.terminated();
+                    (outcome, Some(text))
+                }
                 // Nothing else asks for this.
                 cause => {
                     let signal = match cause {
@@ -524,6 +573,15 @@ impl Interruption {
 
 pub(super) fn lock(interruption: &Mutex<Interruption>) -> MutexGuard<'_, Interruption> {
     interruption.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits until a save has ended together with its VM, but not for long: its files can be on storage
+/// that does not answer. How the process ends depends on the result. Nobody may have the lock.
+pub(super) fn wait_for_save(jobs: &Jobs) {
+    let timeout = limit(SAVE_TIMEOUT);
+    #[cfg(test)]
+    let timeout = super::defects::end::save_timeout().unwrap_or(timeout);
+    jobs.wait(timeout);
 }
 
 /// The last steps of the process, after it was decided how it ends: sends the replies that clients
@@ -636,7 +694,7 @@ mod tests {
     fn only_one_thread_ends_the_process_and_the_first_outcome_counts() {
         let interruption = Mutex::<Interruption>::default();
         lock(&interruption).decide(Outcome::by_signal(libc::SIGTERM));
-        lock(&interruption).decide(Outcome::terminated());
+        lock(&interruption).decide(Outcome::terminated(None));
         assert_eq!(finish_now(&interruption), Some(143));
         assert_eq!(finish_now(&interruption), None);
         assert_eq!(lock(&interruption).events.last(), 1);
@@ -646,7 +704,7 @@ mod tests {
     #[test]
     fn a_panic_of_the_main_thread_always_counts() {
         let interruption = Mutex::<Interruption>::default();
-        lock(&interruption).decide(Outcome::terminated());
+        lock(&interruption).decide(Outcome::terminated(None));
         lock(&interruption).panicked.store(true, Ordering::SeqCst);
         lock(&interruption).decide(Outcome::panicked());
         // The clients have got the last event already.

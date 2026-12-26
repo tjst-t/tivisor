@@ -56,6 +56,8 @@ pub(crate) mod defects;
 const EXIT_NOT_STARTED: u8 = 1;
 /// Exit code when the VM started and could not continue, and when this program has a defect.
 const EXIT_FAILED: u8 = 3;
+/// The VM was ended through the API, and data can be lost.
+const EXIT_DATA_LOST: u8 = 5;
 
 /// A guest can restart as often as it likes, so this is reported at most this often.
 const RESET_INTERVAL: Duration = Duration::from_secs(60);
@@ -1242,6 +1244,8 @@ fn run_vm(
     };
     #[cfg(test)]
     defects::before_report();
+    let jobs = lock(interruption).jobs.clone();
+    end::wait_for_save(&jobs);
     let patience = {
         let mut interruption = lock(interruption);
         // All of this is known before the wait for the output, during which the user can end

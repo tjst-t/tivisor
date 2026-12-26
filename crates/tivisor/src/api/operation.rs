@@ -2,7 +2,9 @@
 //! `docs/spec/02-management-api/02-vmm-socket.md`). This only knows values.
 
 use super::request::Question;
+use super::save::{self, Rejection};
 use super::status::Summary;
+use crate::blockers::Blocker;
 use crate::machine::{LateAnswer, OperationError, PowerButtonError};
 
 /// What can take long. Only one of these can be in progress.
@@ -36,6 +38,10 @@ pub(super) enum NotReady {
 pub(super) enum Failure {
     NotAllowed,
     Busy(Operation),
+    /// These prevent a save. Never empty.
+    Blocked(Vec<Blocker>),
+    Rejected(Rejection),
+    JobNotFound,
     Ending,
     TimedOut(LateAnswer),
     /// The VM is not paused any more.
@@ -62,13 +68,15 @@ impl Failure {
     }
 }
 
-/// Why the state does not allow this now. `running` is the operation that is in progress.
+/// Why the state does not allow this now. `running` is the operation that is in progress, and
+/// `blockers` is what the VM tells about a save.
 ///
 /// More than one column of the table can be true. The order here is the one that the table has.
 pub(super) fn refusal(
     question: Question,
     now: &Summary,
     running: Option<Operation>,
+    blockers: &[Blocker],
 ) -> Option<Failure> {
     use Failure::{Busy, Ending, GuestNotReady, NotAllowed};
     if !question.depends_on_state() {
@@ -81,6 +89,12 @@ pub(super) fn refusal(
         (_, Some("ending" | "shutting_down")) => Some(Ending),
         (_, Some("resetting")) if is_power_button => Some(GuestNotReady(NotReady::Resetting)),
         ("creating", _) => Some(NotAllowed),
+        (_, activity) if matches!(question, Question::Save { .. }) => {
+            let is_busy =
+                running.is_some() || matches!(activity, Some("pausing" | "resuming" | "saving"));
+            let reasons = save::reasons(blockers, is_busy);
+            (!reasons.is_empty()).then_some(Failure::Blocked(reasons))
+        }
         ("failed", _) => (question != Question::Reset).then_some(NotAllowed),
         (state, activity) => {
             let running = running.or(match activity {
@@ -105,6 +119,14 @@ pub(super) fn refusal(
     }
 }
 
+/// Whether something of the VM has continued, although not everything may have worked.
+pub(super) fn has_resumed(result: &Result<(), OperationError>) -> bool {
+    matches!(
+        result,
+        Ok(()) | Err(OperationError::ResumedLate(_) | OperationError::ResumeInterrupted)
+    )
+}
+
 /// What to tell if the state allowed the operation, but the VM did not do it. `now` is the state
 /// after that.
 pub(super) fn failure(
@@ -124,10 +146,10 @@ pub(super) fn failure(
         // It was not decided before, or the state would have been refused.
         OperationError::Ended | OperationError::Canceled if is_last(now) => Failure::Ending,
         OperationError::Busy => {
-            refusal(question, now, None).unwrap_or(Failure::Busy(Operation::Save))
+            refusal(question, now, None, &[]).unwrap_or(Failure::Busy(Operation::Save))
         }
         OperationError::Ended | OperationError::NotAllowed(_) => {
-            refusal(question, now, None).unwrap_or(Failure::NotAllowed)
+            refusal(question, now, None, &[]).unwrap_or(Failure::NotAllowed)
         }
         OperationError::Canceled => Failure::Ending,
     }
@@ -141,11 +163,11 @@ pub(super) fn button_failure(error: PowerButtonError, now: &Summary) -> Failure 
         _ if is_last(now) => Failure::Ending,
         // Another VM can follow. If not, the next attempt tells it.
         PowerButtonError::Starting | PowerButtonError::Ending => {
-            refusal(Question::PressPowerButton, now, None)
+            refusal(Question::PressPowerButton, now, None, &[])
                 .unwrap_or(Failure::GuestNotReady(NotReady::Resetting))
         }
         PowerButtonError::NotRunning => {
-            refusal(Question::PressPowerButton, now, None).unwrap_or(Failure::NotAllowed)
+            refusal(Question::PressPowerButton, now, None, &[]).unwrap_or(Failure::NotAllowed)
         }
     }
 }

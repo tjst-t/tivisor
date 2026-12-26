@@ -3,9 +3,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tivisor::api::{Console, Events, Operator, Status, Vm};
+use tivisor::api::{Console, Events, Jobs, Operator, Status, Vm};
 use tivisor::blockers::IO_LIMIT;
 use tivisor::machine::{MachineHandle, OperationError, PowerButtonError, VmState};
+use tivisor::save::{Progress, SaveError, SaveFiles, Saved};
 
 use super::end::{Interruption, lock};
 use super::{Arguments, RNG_SLOT};
@@ -23,11 +24,17 @@ pub(super) fn device_names(arguments: &Arguments) -> Vec<(u8, String)> {
     names
 }
 
+fn shared(interruption: &Mutex<Interruption>) -> (Events, Jobs) {
+    let interruption = lock(interruption);
+    (interruption.events.clone(), interruption.jobs.clone())
+}
+
 /// The parts of the status that do not change, and where the others are.
 pub(super) struct Source {
     instance: String,
     names: Vec<(u8, String)>,
     events: Events,
+    jobs: Jobs,
     console: Console,
     interruption: Arc<Mutex<Interruption>>,
     messages: Output,
@@ -44,11 +51,12 @@ impl Source {
         interruption: Arc<Mutex<Interruption>>,
         messages: Output,
     ) -> Self {
-        let events = lock(&interruption).events.clone();
+        let (events, jobs) = shared(&interruption);
         Self {
             instance,
             names: device_names(arguments),
             events,
+            jobs,
             console,
             interruption,
             messages,
@@ -70,11 +78,12 @@ impl Source {
 #[cfg(test)]
 impl Source {
     pub(super) fn for_test(interruption: Arc<Mutex<Interruption>>, messages: Output) -> Self {
-        let events = lock(&interruption).events.clone();
+        let (events, jobs) = shared(&interruption);
         Self {
             instance: String::new(),
             names: Vec::new(),
             events,
+            jobs,
             console: Console::new(tivisor::serial::SerialInput::new()),
             interruption,
             messages,
@@ -114,6 +123,7 @@ impl Operator for Source {
                 ram: shared.ram,
                 names: self.names.clone(),
                 blockers: Vec::new(),
+                job: self.jobs.running(),
                 isolation: shared.isolation.clone(),
             };
             (shared.machine.clone(), status)
@@ -142,6 +152,38 @@ impl Operator for Source {
 
     fn resume(&self, timeout: Duration) -> Result<(), OperationError> {
         self.machine()?.resume(timeout)
+    }
+
+    fn jobs(&self) -> &Jobs {
+        &self.jobs
+    }
+
+    fn save(
+        &self,
+        files: &SaveFiles<'_>,
+        timeout: Duration,
+        canceled: &dyn Fn() -> bool,
+        progress: &Progress,
+    ) -> Result<Saved, SaveError> {
+        #[cfg(test)]
+        let canceled = &|| super::defects::end::during_save(progress, canceled);
+        let saved = self
+            .machine()
+            .map_err(SaveError::from)
+            .and_then(|machine| machine.save_with_progress(files, timeout, canceled, progress));
+        match &saved {
+            Ok(_) => {}
+            // Somebody wanted that, or the message about the end tells it.
+            Err(
+                SaveError::Canceled
+                | SaveError::Reset
+                | SaveError::Operation(OperationError::Ended | OperationError::Canceled),
+            ) => {}
+            Err(e) => self
+                .messages
+                .message(&format!("warning: the VM was not saved: {e}")),
+        }
+        saved
     }
 
     fn press_power_button(&self) -> Result<(), PowerButtonError> {

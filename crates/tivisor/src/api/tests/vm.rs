@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::*;
 use crate::api::control::{self, Answering, Reply};
 use crate::api::request::{Asked, NotAsked, Question, answer_question, write_refusal};
-use crate::api::{Console, Events, Operator, Status, Vm};
+use crate::api::{Console, Events, Jobs, Operator, Status, Vm};
 use crate::blockers::{Blocker, Code};
 use crate::control::{ResetReason, VcpuThread};
 use crate::devices::Health;
@@ -16,6 +16,7 @@ use crate::json::Object;
 use crate::machine::{
     Activity, MachineStatus, OperationError, PowerButtonError, ResetStatistics, VmState,
 };
+use crate::save::{Progress, SaveError, SaveFiles, Saved};
 use crate::serial::SerialInput;
 
 pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
@@ -28,6 +29,7 @@ pub(super) struct Fake {
     /// Called for each attempt to end the VM.
     terminate: Mutex<Box<dyn Fn() + Send>>,
     pub(super) events: Events,
+    jobs: Jobs,
     pub(super) console: Console,
 }
 
@@ -44,6 +46,7 @@ impl Fake {
             status: Mutex::new(Box::new(status)),
             terminate: Mutex::new(Box::new(terminate)),
             events: Events::default(),
+            jobs: Jobs::default(),
             console: Console::new(SerialInput::new()),
         }
     }
@@ -72,6 +75,20 @@ impl Operator for Fake {
     }
 
     fn resume(&self, _: Duration) -> Result<(), OperationError> {
+        unreachable!("the tests of the operations have another VM");
+    }
+
+    fn jobs(&self) -> &Jobs {
+        &self.jobs
+    }
+
+    fn save(
+        &self,
+        _: &SaveFiles<'_>,
+        _: Duration,
+        _: &dyn Fn() -> bool,
+        _: &Progress,
+    ) -> Result<Saved, SaveError> {
         unreachable!("the tests of the operations have another VM");
     }
 
@@ -115,6 +132,7 @@ pub(super) fn status(vm: Vm) -> Status {
         ram: 64 << 20,
         names: vec![(1, "rng/rng0".into())],
         blockers: Vec::new(),
+        job: None,
         isolation: IsolationStatus {
             system_calls: SystemCalls::Restricted,
             files: Files::Restricted,
@@ -137,7 +155,7 @@ pub(super) fn asked(question: Question) -> Asked {
         question,
         instance: None,
         request_id: None,
-        has_descriptors: false,
+        descriptors: 0,
         wants_reply: true,
         has_room: true,
     }
@@ -181,6 +199,7 @@ fn largest() -> Status {
     let blockers = of_vm.map(|code| (code, None)).into_iter().chain(of_devices);
     Status {
         sequence: u64::MAX,
+        job: Some(u64::MAX),
         blockers: blockers
             .map(|(code, slot)| Blocker {
                 code,
@@ -285,8 +304,10 @@ fn check_fields(fields: &str, object: &Object) {
 /// The output of a method, or the parameters of an error, as the definition has them.
 pub(super) fn fields(keyword: &str, name: &str) -> &'static str {
     let start = DEFINITION.find(&format!("\n{keyword} {name}")).unwrap();
-    let line = DEFINITION[start + 1..].lines().next().unwrap();
-    &line[line.rfind('(').unwrap()..]
+    let rest = &DEFINITION[start + 1..];
+    // The parameters of a method can need more than one line.
+    let before = if keyword == "method" { "-> " } else { name };
+    rest[rest.find(before).unwrap() + before.len()..].trim_start()
 }
 
 #[test]
@@ -350,13 +371,14 @@ fn the_features_are_the_methods_that_work() {
             "more"
         };
         let request = format!(r#"{{"method":"{VM}.{name}","{flag}":true}}"#);
-        match answer(request.as_bytes(), false) {
+        match answer(request.as_bytes(), 0) {
             Answer::Ask(_) => Some(text(name)),
-            Answer::Reply(reply) => {
-                let error = Some("org.varlink.service.MethodNotImplemented".into());
-                assert_eq!(parse(&reply).0, error, "{name}");
-                None
-            }
+            // Some have parameters that are necessary.
+            Answer::Reply(reply) => match parse(&reply).0.as_deref() {
+                Some("org.varlink.service.InvalidParameter") => Some(text(name)),
+                Some("org.varlink.service.MethodNotImplemented") => None,
+                error => panic!("{name}: {error:?}"),
+            },
             answer => panic!("{name}: {answer:?}"),
         }
     });
@@ -366,22 +388,22 @@ fn the_features_are_the_methods_that_work() {
 
 #[test]
 fn a_request_is_checked_before_the_vm_is_asked() {
-    let ask = |request: &str, has_descriptors| answer(request.as_bytes(), has_descriptors);
-    assert_eq!(ask(STATUS, false), Answer::Ask(asked(Question::Status)));
+    let ask = |request: &str, descriptors| answer(request.as_bytes(), descriptors);
+    assert_eq!(ask(STATUS, 0), Answer::Ask(asked(Question::Status)));
     let expected = Answer::Ask(asked(Question::Capabilities));
-    assert_eq!(ask(CAPABILITIES, false), expected);
+    assert_eq!(ask(CAPABILITIES, 0), expected);
     let more = STATUS.replace('}', r#","more":true,"parameters":{}}"#);
-    assert_eq!(ask(&more, false), Answer::Ask(asked(Question::Status)));
+    assert_eq!(ask(&more, 0), Answer::Ask(asked(Question::Status)));
     let with_descriptors = Asked {
-        has_descriptors: true,
+        descriptors: 1,
         ..asked(Question::Status)
     };
-    assert_eq!(ask(STATUS, true), Answer::Ask(with_descriptors));
+    assert_eq!(ask(STATUS, 1), Answer::Ask(with_descriptors));
     let oneway = STATUS.replace('}', r#","oneway":true}"#);
-    for has_descriptors in [false, true] {
-        assert_eq!(ask(&oneway, has_descriptors), Answer::Nothing);
+    for descriptors in [0, 1] {
+        assert_eq!(ask(&oneway, descriptors), Answer::Nothing);
         for wrong in [r#","parameters":{"a":null}}"#, r#","a":1}"#] {
-            let Answer::Reply(reply) = ask(&STATUS.replace('}', wrong), has_descriptors) else {
+            let Answer::Reply(reply) = ask(&STATUS.replace('}', wrong), descriptors) else {
                 panic!("{wrong}");
             };
             let error = Some("org.varlink.service.InvalidParameter".into());
@@ -775,28 +797,28 @@ fn terminate(more: &str) -> String {
 
 #[test]
 fn a_request_to_end_is_checked_before_it_is_done() {
-    let ask = |request: &str, has_descriptors| answer(request.as_bytes(), has_descriptors);
+    let ask = |request: &str, descriptors| answer(request.as_bytes(), descriptors);
     let plain = asked(Question::Terminate);
-    assert_eq!(ask(TERMINATE, false), Answer::Ask(plain.clone()));
+    assert_eq!(ask(TERMINATE, 0), Answer::Ask(plain.clone()));
     for (parameters, instance) in [
         ("{}", None),
         (r#"{"instance":null}"#, None),
         (r#"{"instance":""}"#, Some(String::new())),
         (r#"{"instance":"00fe"}"#, Some("00fe".into())),
     ] {
-        for has_descriptors in [false, true] {
+        for descriptors in [0, 1] {
             for wants_reply in [false, true] {
                 let more = format!(r#""parameters":{parameters},"oneway":{}"#, !wants_reply);
                 let expected = Asked {
                     question: Question::Terminate,
                     instance: instance.clone(),
                     request_id: None,
-                    has_descriptors,
+                    descriptors,
                     wants_reply,
                     has_room: true,
                 };
                 let request = terminate(&more);
-                assert_eq!(ask(&request, has_descriptors), Answer::Ask(expected));
+                assert_eq!(ask(&request, descriptors), Answer::Ask(expected));
             }
         }
     }
@@ -805,7 +827,7 @@ fn a_request_to_end_is_checked_before_it_is_done() {
         (r#"{"force":true}"#, "force"),
     ] {
         let request = terminate(&format!(r#""parameters":{wrong}"#));
-        let Answer::Reply(reply) = ask(&request, false) else {
+        let Answer::Reply(reply) = ask(&request, 0) else {
             panic!("{wrong}");
         };
         let error = Some("org.varlink.service.InvalidParameter".into());
@@ -815,18 +837,18 @@ fn a_request_to_end_is_checked_before_it_is_done() {
         );
         // Nothing is done, although nobody learns that.
         let request = request.replacen('{', r#"{"oneway":true,"#, 1);
-        assert_eq!(ask(&request, false), Answer::Nothing);
+        assert_eq!(ask(&request, 0), Answer::Nothing);
     }
 
-    for (instance, has_descriptors, expected) in [
-        (None, false, None),
-        (Some("00ff"), false, None),
-        (Some("00ff"), true, Some("DescriptorRejected")),
-        (None, true, Some("DescriptorRejected")),
-        (Some("00FF"), false, Some("OtherInstance")),
-        (Some(""), false, Some("OtherInstance")),
+    for (instance, descriptors, expected) in [
+        (None, 0, None),
+        (Some("00ff"), 0, None),
+        (Some("00ff"), 1, Some("DescriptorRejected")),
+        (None, 1, Some("DescriptorRejected")),
+        (Some("00FF"), 0, Some("OtherInstance")),
+        (Some(""), 0, Some("OtherInstance")),
         // The order of 6.4.
-        (Some("00fe"), true, Some("OtherInstance")),
+        (Some("00fe"), 1, Some("OtherInstance")),
     ] {
         let count = Arc::new(AtomicUsize::new(0));
         let for_end = Arc::clone(&count);
@@ -838,7 +860,7 @@ fn a_request_to_end_is_checked_before_it_is_done() {
         );
         let asked = Asked {
             instance: instance.map(str::to_owned),
-            has_descriptors,
+            descriptors,
             ..plain.clone()
         };
         let Reply::Send(reply) = decide(operator, &asked) else {

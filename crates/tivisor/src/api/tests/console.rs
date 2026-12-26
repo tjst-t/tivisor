@@ -370,7 +370,7 @@ fn waits_for(signal: &Signal, time: Duration) -> bool {
 
 #[test]
 fn a_request_for_the_console_is_checked() {
-    let ask = |request: &str| answer(request.as_bytes(), false);
+    let ask = |request: &str| answer(request.as_bytes(), 0);
     let question = |recent_bytes, take_over| {
         asked(Question::OpenConsole {
             recent_bytes,
@@ -423,20 +423,13 @@ fn a_request_for_the_console_is_checked() {
 /// In the order of 6.4.
 #[test]
 fn a_client_is_refused_for_the_first_reason() {
-    for (instance, is_used, takes_over, has_room, has_descriptors, expected) in [
-        (None, false, false, true, false, None),
-        (Some("00ff"), true, true, true, false, None),
-        (
-            Some("00fe"),
-            true,
-            false,
-            false,
-            true,
-            Some("OtherInstance"),
-        ),
-        (None, true, false, false, true, Some("ConsoleInUse")),
-        (None, true, true, false, true, Some("TooManyConnections")),
-        (None, false, false, true, true, Some("DescriptorRejected")),
+    for (instance, is_used, takes_over, has_room, descriptors, expected) in [
+        (None, false, false, true, 0, None),
+        (Some("00ff"), true, true, true, 0, None),
+        (Some("00fe"), true, false, false, 1, Some("OtherInstance")),
+        (None, true, false, false, 1, Some("ConsoleInUse")),
+        (None, true, true, false, 1, Some("TooManyConnections")),
+        (None, false, false, true, 1, Some("DescriptorRejected")),
     ] {
         let fake = Fake::new(|| status(Vm::Created(running())));
         let console = fake.console.clone();
@@ -444,7 +437,7 @@ fn a_client_is_refused_for_the_first_reason() {
         let asked = Asked {
             instance: instance.map(str::to_owned),
             has_room,
-            has_descriptors,
+            descriptors,
             ..asked(Question::OpenConsole {
                 recent_bytes: 0,
                 take_over: takes_over,

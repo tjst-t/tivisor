@@ -3,6 +3,8 @@
 //!
 //! The process waits much longer than usual, so nothing changes only because the host is busy.
 
+use std::cell::Cell;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::sync::OnceLock;
@@ -19,10 +21,11 @@ use tivisor::pci::{
     StopCompletion,
 };
 use tivisor::range_map::AddressRange;
-use tivisor::save::SaveFiles;
+use tivisor::save::{Progress, SaveFiles};
 use tivisor::virtio::{Disk, DiskOptions};
 
-use super::power_off::{Files, send, wait_for};
+use super::descriptors::send_descriptors;
+use super::power_off::{Files, send, try_wait_for, wait_for};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED};
 use super::state::{add_socket, make_pipe, write_to_reader};
 use super::*;
@@ -39,6 +42,12 @@ const SAVED: &str = "saved";
 static SHARED: OnceLock<Arc<Mutex<Interruption>>> = OnceLock::new();
 static HAS_MANY_EVENTS: AtomicBool = AtomicBool::new(false);
 static WAITS_IN_RESET: AtomicBool = AtomicBool::new(false);
+/// A save stops when it has written some of the RAM, until somebody has asked for the end.
+static SAVE_WAITS: AtomicBool = AtomicBool::new(false);
+/// The save stops there for ever.
+static SAVE_HANGS: AtomicBool = AtomicBool::new(false);
+/// The main thread does not wait long for that.
+static GIVES_UP_SAVE: AtomicBool = AtomicBool::new(false);
 /// The control thread stops when the VM is resumed.
 static CONTROL_WAITS: AtomicBool = AtomicBool::new(false);
 static CONTROL_STOPS: AtomicBool = AtomicBool::new(false);
@@ -159,6 +168,27 @@ impl PciFunction for Watched {
     }
 }
 
+/// Whether a save was canceled, which it asks again and again.
+pub(in crate::run) fn during_save(progress: &Progress, canceled: &dyn Fn() -> bool) -> bool {
+    if SAVE_WAITS.load(Ordering::SeqCst) && progress.done() > 0 {
+        static IS_KNOWN: AtomicBool = AtomicBool::new(false);
+        if !IS_KNOWN.swap(true, Ordering::SeqCst) {
+            print_mark();
+        }
+        while SAVE_HANGS.load(Ordering::SeqCst) {
+            thread::park();
+        }
+        wait_until(|interruption| interruption.was_asked() || canceled());
+    }
+    canceled()
+}
+
+/// How long the main thread waits for the end of a save, if that is not as for everything else.
+pub(in crate::run) fn save_timeout() -> Option<Duration> {
+    let gives_up = GIVES_UP_SAVE.load(Ordering::SeqCst);
+    gives_up.then_some(Duration::from_millis(100))
+}
+
 pub(super) fn before_report() {
     if MAIN_WAITS.load(Ordering::SeqCst) {
         print_mark();
@@ -237,6 +267,12 @@ fn process_that_ends() {
         "Pausing" => Some(&MARKS_BLOCK),
         "Resetting" | "Resuming" => Some(&WAITS_IN_RESET),
         "TurnedOff" => Some(&CONTROL_WAITS),
+        "StoppingForSave" => Some(&MARKS_BLOCK),
+        name if name.starts_with("Sav") => {
+            SAVE_HANGS.store(name.starts_with("SaveHangs"), Ordering::SeqCst);
+            GIVES_UP_SAVE.store(name == "SaveHangs", Ordering::SeqCst);
+            Some(&SAVE_WAITS)
+        }
         "Ending" => Some(&STOP_BEFORE_REPORT),
         "Decided" => Some(&STOP_BEFORE_FINISH),
         "Prepared" | "PreparedWithDisk" => Some(&WAITS_PREPARED),
@@ -456,6 +492,18 @@ enum Moment {
     /// The paused VM is reset, and a resume waits for the next one. There is such a disk.
     Resuming,
     Resetting,
+    /// The VM is saved. The save has not written everything when the steps begin.
+    Saving,
+    /// The same with a disk that the guest can write to.
+    SavingWithDisk,
+    /// The same, but the VM was paused before.
+    SavingPaused,
+    /// Like [`Moment::Pausing`], but for a save.
+    StoppingForSave,
+    /// Like [`Moment::Saving`], but the save never ends.
+    SaveHangs,
+    /// The same, and the main thread waits for it as long as for everything else.
+    SaveHangsAndNobodyGivesUp,
     /// The guest has turned its power off, and the control thread does not know that yet. So the VM
     /// has no result.
     TurnedOff,
@@ -510,6 +558,9 @@ impl Moment {
                 | PreparedWithDisk
                 | BeforeDevicesWithDisk
                 | InDeviceWithDisk
+                | SavingWithDisk
+                | SavingPaused
+                | StoppingForSave
         )
     }
 }
@@ -525,13 +576,22 @@ enum Step {
     WrongKernel,
     /// The content of the kernel arrives.
     RightKernel,
+    /// A save ends like this. Its files cannot grow if it should fail.
+    Save(&'static str),
+    /// The save that runs is canceled, and ends.
+    CancelJob,
+    Resume,
+    /// Then the next VM runs.
+    Reset,
 }
 use Moment::{
     BeforeDevicesWithDisk, Creating, CreatingAndMainIsFirst, Decided, Ending, EndingAndMainIsFirst,
     InDevice, InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared, PreparedWithDisk,
-    ResetWithDisk, Resetting, Restored, Resuming, Running, RunningWithDisk, TooLate, TurnedOff,
+    ResetWithDisk, Resetting, Restored, Resuming, Running, RunningWithDisk, SaveHangs,
+    SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, StoppingForSave, TooLate,
+    TurnedOff,
 };
-use Step::{RightKernel, Signal, Terminate, WrongKernel};
+use Step::{CancelJob, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel};
 
 struct Case {
     moment: Moment,
@@ -992,7 +1052,166 @@ const CASES: &[Case] = &[
         "main",
         &[BY_API],
     ),
+    //
+    // The files of the save are not complete, or the guest is asked after the save was given up.
+    case(
+        Saving,
+        Waits,
+        &[Terminate("")],
+        5,
+        "main",
+        &[BY_API, IN_SAVE],
+    ),
+    case(
+        Saving,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(
+        Saving,
+        Waits,
+        &[CancelJob, Terminate(ENDING)],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    case(
+        SavingWithDisk,
+        Waits,
+        &[Signal(TERM, Some(SHUTTING_DOWN)), Signal(INT, None)],
+        143,
+        "signals",
+        &["SIGTERM: waiting up to ", WITHOUT_GUEST],
+    ),
+    case(
+        SavingWithDisk,
+        Waits,
+        &[Signal(TERM, Some(SHUTTING_DOWN)), Terminate(ENDING)],
+        143,
+        "main",
+        &["SIGTERM: waiting up to ", BY_TERM],
+    ),
+    case(
+        SavingPaused,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(
+        SavingPaused,
+        Waits,
+        &[Terminate(PAUSED_AND_ENDING)],
+        5,
+        "main",
+        &[BY_API, IN_SAVE],
+    ),
+    // The vCPU never stops.
+    case(
+        StoppingForSave,
+        Blocks,
+        &[Terminate(""), Signal(INT, None)],
+        5,
+        "signals",
+        &[BY_API, IN_SAVE],
+    ),
+    // The save does not notice that it was canceled, as if its storage did not answer.
+    case(
+        SaveHangs,
+        Waits,
+        &[Terminate("")],
+        5,
+        "main",
+        &[BY_API, IN_SAVE],
+    ),
+    case(
+        SaveHangsAndNobodyGivesUp,
+        Waits,
+        &[Terminate(""), Signal(INT, None)],
+        5,
+        "signals",
+        &[BY_API, IN_SAVE],
+    ),
+    case(
+        SaveHangsAndNobodyGivesUp,
+        Waits,
+        &[Signal(TERM, Some(PAUSED_AND_ENDING)), Signal(INT, None)],
+        143,
+        "signals",
+        &[BY_TERM],
+    ),
+    // The last result counts, unless somebody has gone on after it.
+    case(
+        Running,
+        Waits,
+        &[Save("succeeded"), Terminate(PAUSED_AND_ENDING)],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    case(
+        Running,
+        Waits,
+        &[Save("failed"), Terminate(ENDING)],
+        5,
+        "main",
+        &[NOT_SAVED, BY_API, AFTER_FAILURE],
+    ),
+    case(
+        Running,
+        Waits,
+        &[Save("failed"), Signal(TERM, None)],
+        143,
+        "main",
+        &[NOT_SAVED, BY_TERM],
+    ),
+    case(
+        Running,
+        Waits,
+        &[
+            Save("failed"),
+            Save("succeeded"),
+            Terminate(PAUSED_AND_ENDING),
+        ],
+        0,
+        "main",
+        &[NOT_SAVED, BY_API],
+    ),
+    case(
+        Running,
+        Waits,
+        &[Save("failed"), Reset, Terminate(ENDING)],
+        0,
+        "main",
+        &[NOT_SAVED, RESTARTS_BY_API, BY_API],
+    ),
+    case(
+        Paused,
+        Waits,
+        &[Save("failed"), Terminate(PAUSED_AND_ENDING)],
+        5,
+        "main",
+        &[NOT_SAVED, BY_API, AFTER_FAILURE],
+    ),
+    case(
+        Paused,
+        Waits,
+        &[Save("failed"), Resume, Terminate(ENDING)],
+        0,
+        "main",
+        &[NOT_SAVED, BY_API],
+    ),
 ];
+/// The start of the warnings for exit code 5.
+const LOSS: &str = "warning: data can be lost: ";
+const IN_SAVE: &str =
+    "warning: data can be lost: it ended during a save, so the files of that are not usable";
+const AFTER_FAILURE: &str = "warning: data can be lost: the last save has failed, ";
+const NOT_SAVED: &str = "warning: the VM was not saved: ";
 const SHORT_WAIT: &str = "test: the patience for the output is 1s";
 const LONG_WAIT: &str = "test: the patience for the output is 10s";
 const NOT_STARTED: &str = "error: cannot start the VM: ";
@@ -1039,6 +1258,51 @@ fn call(client: &mut BufReader<UnixStream>, method: &str) -> io::Result<String> 
     match reply.last() {
         Some(0) => Ok(String::from_utf8(reply).unwrap()),
         _ => Err(ErrorKind::UnexpectedEof.into()),
+    }
+}
+
+/// Asks for a save with two new files.
+fn save(socket: &Path, can_grow: bool) -> String {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let files = [(); 2].map(|()| {
+        // SAFETY: the name is a valid string, and the results are new descriptors.
+        unsafe {
+            let fd = libc::memfd_create(c"saved".as_ptr(), libc::MFD_ALLOW_SEALING);
+            assert!(fd >= 0);
+            if !can_grow {
+                assert_eq!(libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW), 0);
+            }
+            OwnedFd::from_raw_fd(fd)
+        }
+    });
+    let id = COUNT.fetch_add(1, Ordering::Relaxed);
+    let request = format!(
+        "{{\"method\":\"{VM}.Save\",\"parameters\":{{\"request_id\":\"{id}\",\"timeout_ms\":600000,\
+         \"state_descriptor\":0,\"ram_descriptor\":1}}}}\0"
+    );
+    let mut client = connect(socket).unwrap();
+    let files = files.each_ref().map(AsRawFd::as_raw_fd);
+    let sent = send_descriptors(client.get_ref(), request.as_bytes(), &files).unwrap();
+    assert_eq!(sent, request.len());
+    let mut reply = Vec::new();
+    client.read_until(0, &mut reply).unwrap();
+    let reply = String::from_utf8(reply).unwrap();
+    let (_, job) = reply.split_once(r#"{"job":{"id":""#).expect(&reply);
+    job.split_once('"').unwrap().0.into()
+}
+
+#[track_caller]
+fn wait_for_job(socket: &Path, id: &str, state: &str) {
+    let start = Instant::now();
+    let get = format!(r#"GetJob","parameters":{{"id":"{id}"}}}}"#);
+    loop {
+        let job = ask(socket, &get).unwrap();
+        if job.contains(&format!(r#""state":"{state}""#)) {
+            return;
+        }
+        let is_running = job.contains(r#""state":"running""#) && start.elapsed() < TIMEOUT;
+        assert!(is_running, "{state}: {job}");
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -1144,7 +1408,15 @@ fn check_case(i: usize, case: &Case) {
     files.replace("kernel", make_pipe);
     let (_directory, socket) = add_socket(&files);
     let (mut process, lines, errors) = files.start_test(PROCESS, false);
-    let wait_for_mark = || wait_for(&lines, MARK.trim_end());
+    let errors = Cell::new(Some(errors));
+    let wait_for_mark = || {
+        try_wait_for(&lines, MARK.trim_end()).unwrap_or_else(|e| {
+            // The process has ended, or the time is over and the test will end it.
+            let errors = errors.take().filter(|errors| errors.is_finished());
+            let errors = errors.map(|errors| errors.join().unwrap());
+            panic!("{name}: {e}, {}", errors.unwrap_or_default());
+        })
+    };
     // The VM does not start before this, so no event is too early.
     let events = subscribe(&socket);
     if !matches!(moment, Creating | CreatingAndMainIsFirst) {
@@ -1205,6 +1477,23 @@ fn check_case(i: usize, case: &Case) {
             waiting = Some(thread::spawn(move || ask(&path, PAUSE)));
             wait_for_status(&socket, r#""activity":"pausing""#);
         }
+        (StoppingForSave, _) => {
+            wait_for_mark();
+            save(&socket, true);
+            wait_for_status(&socket, r#""activity":"saving""#);
+        }
+        (Saving | SavingWithDisk | SavingPaused | SaveHangs | SaveHangsAndNobodyGivesUp, _) => {
+            wait_for_status(&socket, r#""state":"running""#);
+            if moment == SavingPaused {
+                ask(&socket, PAUSE).unwrap();
+            } else {
+                wait_for_guest(&socket);
+            }
+            save(&socket, true);
+            wait_for_mark();
+            let saving = r#""state":"paused","activity":"saving""#;
+            wait_for_status(&socket, saving);
+        }
         (Ending | Decided | EndingAndMainIsFirst, Waits) => {
             wait_for_status(&socket, r#""state":"running""#);
             must_stop = true;
@@ -1247,6 +1536,25 @@ fn check_case(i: usize, case: &Case) {
             RightKernel => {
                 write_to_reader(&kernel, &boot::bzimage(case.guest.code()));
             }
+            Save(state) => {
+                let id = save(&socket, state == "succeeded");
+                wait_for_job(&socket, &id, state);
+            }
+            CancelJob => {
+                let cancel = r#"CancelJob","parameters":{"id":"job-1"}}"#;
+                ask(&socket, cancel).unwrap();
+                wait_for_job(&socket, "job-1", "canceled");
+            }
+            Resume => {
+                let reply = ask(&socket, RESUME).unwrap();
+                assert!(reply.starts_with(r#"{"parameters""#), "{name}: {reply}");
+            }
+            Reset => {
+                let reply = ask(&socket, "Reset").unwrap();
+                assert!(reply.starts_with(r#"{"parameters""#), "{name}: {reply}");
+                let next = r#""state":"running","pause_reasons":[],"boot":1,"#;
+                wait_for_status(&socket, next);
+            }
         }
         if std::mem::take(&mut must_stop) {
             wait_for_mark();
@@ -1258,7 +1566,7 @@ fn check_case(i: usize, case: &Case) {
         }
     }
     let code = process.wait().code();
-    let errors = errors.join().unwrap();
+    let errors = errors.take().unwrap().join().unwrap();
     assert_eq!(code, Some(case.code), "{name}: {errors}");
     assert!(!socket.exists(), "{name}: {errors}");
     let mut left: Vec<_> = errors.lines().collect();
@@ -1332,7 +1640,7 @@ fn check_events(name: &str, case: &Case, replies: &[String], errors: &str) {
     let count = |text: &str| all.matches(text).count();
     let reason = match case.code {
         0 if matches!(case.guest, TurnsOff | TurnsOffLater | RestoredTurnsOff) => "powered_off",
-        0 => "terminated",
+        0 | 5 => "terminated",
         130 | 143 => "signal",
         _ => "error",
     };
@@ -1357,6 +1665,7 @@ fn check_events(name: &str, case: &Case, replies: &[String], errors: &str) {
         143 => Some(BY_TERM),
         1 if case.moment.is_restored() => Some(error(NOT_RESTORED)),
         1 => Some(error(NOT_STARTED)),
+        5 => Some(error(LOSS)),
         // The rest is a backtrace, or the thread stops before it.
         _ => {
             let message = message.unwrap();
@@ -1403,6 +1712,17 @@ fn check_events(name: &str, case: &Case, replies: &[String], errors: &str) {
     let asks_guest = case.messages.iter().any(|m| m.contains("waiting up to"));
     let count_of_requests = shutting_down.len() - 1;
     assert_eq!(count_of_requests, usize::from(asks_guest), "{name}: {all}");
+    // Whoever waits for a job learns its end, also if that is only decided now.
+    let jobs = |code| count(&format!(r#""kind":"job","code":"{code}""#));
+    let ends = ["succeeded", "failed", "canceled"].map(jobs);
+    assert_eq!(jobs("running"), ends.iter().sum(), "{name}: {all}");
+    let has_save = |step: &Step| matches!(step, Save(_));
+    if format!("{:?}", case.moment).contains("Sav") {
+        assert_eq!(ends, [0, 0, 1], "{name}: {all}");
+    } else {
+        let saves = case.steps.iter().filter(|step| has_save(step)).count();
+        assert_eq!(jobs("running"), saves, "{name}: {all}");
+    }
     let resets = usize::from(case.messages.contains(&RESTARTS));
     assert_eq!(
         count(r#""kind":"reset","code":"guest""#),

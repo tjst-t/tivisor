@@ -4,16 +4,18 @@
 use std::io;
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::blockers::Blocker;
+use crate::blockers::{Blocker, Code, Remedy};
 use crate::control::ResetReason;
 use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
 use crate::json::{ObjectWriter, ValueWriter};
 use crate::machine::{Activity, MachineStatus, OperationError, PowerButtonError, VmState};
+use crate::save::{Progress, SaveError, SaveFiles, Saved};
 use crate::saved::random_id;
 
 use super::console::Console;
 use super::events::Events;
+use super::jobs::{self, Jobs};
 
 /// The longest texts of a reply, in bytes. With these, the status of every VM fits into one
 /// message.
@@ -23,7 +25,8 @@ const TRIPLE_FAULT: usize = 1024;
 
 /// What a client can ask about. The thread for the requests calls these functions, so they have to
 /// return soon, and must not make system calls that this thread may not make. Only
-/// [`Self::pause`] and [`Self::resume`] can take long, because they have a thread of their own.
+/// [`Self::pause`], [`Self::resume`] and [`Self::save`] can take long, because they have a thread of
+/// their own.
 ///
 /// The operations fail with [`OperationError::Ended`] or [`PowerButtonError::NotRunning`] when the
 /// process waits for the guest to turn its power off, or ends. They tell the client nothing more
@@ -46,6 +49,21 @@ pub trait Operator {
 
     /// Lets the VM continue ([`MachineHandle::resume`](crate::machine::MachineHandle::resume)).
     fn resume(&self, timeout: Duration) -> Result<(), OperationError>;
+
+    /// The jobs of the process. It has to end them ([`Jobs::end`]) before its last event.
+    fn jobs(&self) -> &Jobs;
+
+    /// Saves the VM, and leaves it paused
+    /// ([`MachineHandle::save_with_progress`](crate::machine::MachineHandle::save_with_progress)).
+    /// If that fails, this tells the user of the process the reason, because the client only learns
+    /// what it can use.
+    fn save(
+        &self,
+        files: &SaveFiles<'_>,
+        timeout: Duration,
+        canceled: &dyn Fn() -> bool,
+        progress: &Progress,
+    ) -> Result<Saved, SaveError>;
 
     /// Presses the power button if the guest reacts to it
     /// ([`MachineHandle::ask_to_turn_off`](crate::machine::MachineHandle::ask_to_turn_off)).
@@ -96,6 +114,8 @@ pub struct Status {
     /// What prevents a save or a migration
     /// ([`MachineHandle::blockers`](crate::machine::MachineHandle::blockers)).
     pub blockers: Vec<Blocker>,
+    /// The number of the job that is in progress ([`Jobs::running`]).
+    pub job: Option<u64>,
     /// What the process has given up.
     pub isolation: IsolationStatus,
 }
@@ -115,8 +135,11 @@ pub(super) struct Summary {
     pub(super) state: &'static str,
     pub(super) activity: Option<&'static str>,
     pause_reasons: &'static [&'static str],
-    boot: u64,
+    pub(super) boot: u64,
     sequence: u64,
+    /// Not written, because only some replies need these. They are as in [`Status`].
+    pub(super) names: Vec<(u8, String)>,
+    pub(super) job: Option<u64>,
 }
 
 impl Status {
@@ -171,6 +194,8 @@ impl Status {
             },
             boot,
             sequence: self.sequence,
+            names: self.names.clone(),
+            job: self.job,
         }
     }
 
@@ -209,7 +234,7 @@ impl Status {
                 .object(|resets| write_resets(vm, resets));
             // After the end, there is nothing to save.
             let blockers = alive.map_or(&[][..], |_| &self.blockers);
-            write_blockers(blockers, &self.names, status.member("blockers"));
+            write_blockers(blockers, &self.names, self.job, status.member("blockers"));
             write_isolation(&self.isolation, status.member("isolation"));
             if let Some(error) = self.error() {
                 status.member("error").shortened(one_line(error), ERROR);
@@ -236,8 +261,13 @@ impl Summary {
     }
 }
 
-/// Writes the type `[]Blocker` of the definition.
-pub(super) fn write_blockers(blockers: &[Blocker], names: &[(u8, String)], to: ValueWriter<'_>) {
+/// Writes the type `[]Blocker` of the definition. `job` is the one that runs.
+pub(super) fn write_blockers(
+    blockers: &[Blocker],
+    names: &[(u8, String)],
+    job: Option<u64>,
+    to: ValueWriter<'_>,
+) {
     let (now, unix) = (Instant::now(), SystemTime::now());
     let unix_ms = |since: Instant| {
         let time = unix.checked_sub(now.saturating_duration_since(since))?;
@@ -257,11 +287,16 @@ pub(super) fn write_blockers(blockers: &[Blocker], names: &[(u8, String)], to: V
                 if let Some((_, name)) = names.iter().find(|(s, _)| Some(*s) == slot) {
                     blocker.member("device").string(name);
                 }
+                let job = job.filter(|_| code == Code::Busy);
+                if let Some(job) = job {
+                    blocker.member("job").string(&jobs::name(job));
+                }
                 if let Some(since) = since.and_then(unix_ms) {
                     blocker.member("since_ms").integer(since);
                 }
                 blocker.member("actions").array(|actions| {
-                    for remedy in code.remedies() {
+                    let cancel = job.map(|_| &Remedy::CancelJob);
+                    for remedy in code.remedies().iter().chain(cancel) {
                         actions.element().string(remedy.name());
                     }
                 });

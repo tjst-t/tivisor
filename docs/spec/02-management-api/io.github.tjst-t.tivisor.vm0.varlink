@@ -78,12 +78,30 @@ type Status (
   error: ?string
 )
 
-# code: the name of the error below that a method would have returned, without the interface
-type JobError (code: string, retry: string, message: string, blockers: []Blocker)
+# code: the name of the error below that a method would have returned, without the interface, or one of
+# FileNotWritten: the host refused to write the files, for example because the disk is full
+# DiskNotFlushed: a disk of the VM can lack data that the guest believes to be written, see
+# disks_not_flushed
+# Canceled, Reset, Ending: a client or the reset or the end of the VM has canceled the job
+# device: the device that is the reason
+type JobError (
+  code: string,
+  retry: string,
+  message: string,
+  device: ?string,
+  blockers: []Blocker
+)
 
 # kind: one of save
 # state: only running, succeeded, failed, canceled
 # request_id: the one of the method that began the job
+# done_bytes: how much of the RAM is copied, or needs no copy. After all of total_bytes, the job can
+# still wait for the disk.
+# boot: the number of the VM that was saved. Not null if the job has succeeded. It can be another one
+# than at the start of the job, because a reset can come before the VM is paused.
+# disks_not_flushed: the job has succeeded, but the host could not flush these disks of the VM before.
+# Data that the guest believes to be written can be missing there, in this VM and in the saved one.
+# error: not null if the job has failed or was canceled
 type Job (
   id: string,
   kind: string,
@@ -94,6 +112,8 @@ type Job (
   total_bytes: int,
   started_ms: int,
   ended_ms: ?int,
+  boot: ?int,
+  disks_not_flushed: []string,
   error: ?JobError
 )
 
@@ -166,8 +186,10 @@ method OpenConsole(
 ) -> (summary: Summary, instance: string)
 
 # Saves the VM to two new, empty files. They are indices of the descriptors that come with this
-# message. The VM stays paused after a success. timeout_ms is for the stop of the VM, and should be
-# much longer than 1000, or a guest that resets itself all the time can prevent most saves.
+# message. The VM stays paused after a success, with its devices. After a failure, it is as before, and
+# the client has to delete the files. The reply comes when the job has begun. It goes on without the
+# connection. timeout_ms is for the stop of the VM and the flush of its disks, by default 60000. It
+# should be much longer than 1000, or a guest that resets itself all the time can prevent most saves.
 method Save(
   state_descriptor: int,
   ram_descriptor: int,
@@ -178,10 +200,11 @@ method Save(
 
 method GetJob(id: string, instance: ?string) -> (job: Job)
 
-# The blockers in the errors are left out. GetJob returns them.
+# The jobs that have ended are kept for 10 minutes. The blockers in the errors are left out. GetJob returns them.
 method ListJobs() -> (jobs: []Job)
 
-# Asks the job to stop. It can still succeed.
+# Asks the job to stop. It can still succeed, so call GetJob after that. The method changes nothing if
+# the job has ended.
 method CancelJob(id: string, instance: ?string) -> (job: Job)
 
 # In all errors:

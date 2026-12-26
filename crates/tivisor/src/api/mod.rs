@@ -15,6 +15,8 @@
 //! - [`control`]: the threads that ask the VM
 //! - [`operation`]: which operations the state of the VM allows
 //! - [`records`]: the requests that a client can repeat
+//! - [`jobs`]: what goes on after the reply
+//! - [`save`]: the files and the result of a save
 //! - [`status`]: what the VM is doing, and how that is written
 //! - [`events`]: what has happened to the VM, for those that subscribe to it
 //! - [`console`]: the serial port, and the thread for its input
@@ -28,10 +30,12 @@ mod console;
 pub(crate) mod control;
 mod descriptors;
 mod events;
+mod jobs;
 mod operation;
 mod rate;
 mod records;
 mod request;
+mod save;
 mod server;
 mod socket;
 mod status;
@@ -42,6 +46,7 @@ mod tests;
 pub use console::Console;
 pub use control::END_SIGNAL;
 pub use events::{EndReason, Events, warning_text};
+pub use jobs::Jobs;
 pub(crate) use server::add_calls;
 pub use server::{Replies, Server};
 pub use socket::{MAX_PATH, SocketFile, create_socket};

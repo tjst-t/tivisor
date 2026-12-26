@@ -3,6 +3,7 @@
 //! A descriptor can be of any file. Closing it can take as long as its file system wants, so
 //! only the thread `api-close` does that. [`Descriptor`] ensures it whatever happens.
 
+use std::fs::File;
 use std::mem::{self, MaybeUninit};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
@@ -70,8 +71,15 @@ impl Closer {
 #[derive(Debug)]
 pub(super) struct Descriptor {
     /// Only `None` while this is dropped.
-    file: Option<OwnedFd>,
+    file: Option<File>,
     closer: Closer,
+}
+
+impl Descriptor {
+    /// It can be anything that has a descriptor, so whoever uses it checks it first.
+    pub(super) fn file(&self) -> &File {
+        self.file.as_ref().expect("only the drop takes it")
+    }
 }
 
 impl Drop for Descriptor {
@@ -79,7 +87,7 @@ impl Drop for Descriptor {
         if let Some(file) = self.file.take() {
             self.closer.waiting.fetch_add(1, Ordering::Relaxed);
             // The thread only ends early if it has a defect. Then this closes the descriptor.
-            let _ = self.closer.queue.send(file);
+            let _ = self.closer.queue.send(file.into());
         }
     }
 }
@@ -152,7 +160,7 @@ pub(super) fn receive(
                     OwnedFd::from_raw_fd(ptr::read_unaligned(number))
                 };
                 descriptors.push(Descriptor {
-                    file: Some(file),
+                    file: Some(file.into()),
                     closer: closer.clone(),
                 });
             }

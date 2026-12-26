@@ -53,8 +53,8 @@ pub(super) struct Shared {
     pub(super) limits: Limits,
     pub(super) rate: Rate,
     pub(super) closer: Closer,
-    /// Does what a message asks for. The flag tells whether descriptors came with it.
-    pub(super) answer: fn(&[u8], bool) -> Answer,
+    /// Does what a message asks for. The number is that of the descriptors that came with it.
+    pub(super) answer: fn(&[u8], usize) -> Answer,
     /// For the subscribers.
     pub(super) events: Events,
 }
@@ -162,7 +162,8 @@ pub(super) struct Connection {
     filled: usize,
     /// There is no NUL before this position.
     searched: usize,
-    /// They came with the first request in `input`.
+    /// They came with the first request in `input`, or with the one that another thread has to
+    /// answer.
     descriptors: Vec<Descriptor>,
     rate: Rate,
     state: State,
@@ -212,6 +213,11 @@ impl Connection {
             State::Asking(question) => question.take(),
             _ => None,
         }
+    }
+
+    /// What came with that question. Whoever does not use them only has to drop them.
+    pub(super) fn take_descriptors(&mut self) -> Vec<Descriptor> {
+        std::mem::take(&mut self.descriptors)
     }
 
     /// Begins to send the answer of the other thread with the next [`Self::step`].
@@ -351,9 +357,7 @@ impl Connection {
     fn answer(&mut self, shared: &mut Shared, now: Instant) -> Result<Next, Closed> {
         let length = self.request_length().ok_or(Closed)?;
         let descriptors = std::mem::take(&mut self.descriptors);
-        let answer = (shared.answer)(&self.input[..length], !descriptors.is_empty());
-        // No method uses any.
-        drop(descriptors);
+        let answer = (shared.answer)(&self.input[..length], descriptors.len());
         self.input.copy_within(length + 1..self.filled, 0);
         self.filled -= length + 1;
         self.searched = 0;
@@ -365,6 +369,7 @@ impl Connection {
             }
             Answer::Ask(question) => {
                 self.state = State::Asking(Some(question));
+                self.descriptors = descriptors;
                 Ok(Next::Answered)
             }
             Answer::Reply(reply) => {

@@ -1,0 +1,845 @@
+//! `Save` and the jobs, with a VM that only the test knows.
+
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::sync::Mutex;
+
+use super::operations::{Gate, Model, ask, error_of, machine, saved, with_id};
+use super::vm::{asked, at, read, text};
+use super::*;
+use crate::api::Status;
+use crate::api::Vm;
+use crate::api::control::{Answering, Next, Reply};
+use crate::api::descriptors::{Descriptor, receive};
+use crate::api::jobs::MAX_JOBS;
+use crate::api::records::KEPT;
+use crate::api::request::{Asked, Question, SAVE_TIMEOUT};
+use crate::blockers::{Blocker, Code};
+use crate::devices::{NotStopped, Unfinished};
+use crate::json::Value;
+use crate::machine::{Activity, LateAnswer, OperationError, VmState};
+use crate::save::SaveError;
+use crate::saved::{RamFileError, SavedStateError};
+
+const SAVE: Question = Question::Save {
+    state: 0,
+    ram: 1,
+    timeout: SAVE_TIMEOUT,
+};
+
+/// A new file, which is only in memory.
+fn memfd() -> File {
+    // SAFETY: the name is a valid string, and the result is a new descriptor.
+    unsafe {
+        let fd = libc::memfd_create(c"saved".as_ptr(), libc::MFD_CLOEXEC);
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        File::from_raw_fd(fd)
+    }
+}
+
+/// These files, as a client would send them.
+fn sent(files: &[&File]) -> Vec<Descriptor> {
+    let (client, server) = UnixStream::pair().unwrap();
+    let numbers: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
+    send_descriptors(&client, b"a", &numbers).unwrap();
+    // They are closed when the thread has got the last one.
+    let closer = Closer::new().unwrap();
+    let received = receive(&server.into(), &mut [0], &closer).unwrap();
+    received.descriptors
+}
+
+fn two_files() -> Vec<Descriptor> {
+    let [state, ram] = [0; 2].map(|_| memfd());
+    sent(&[&state, &ram])
+}
+
+fn with_two(question: Question, id: &str) -> Asked {
+    Asked {
+        descriptors: 2,
+        ..with_id(question, id)
+    }
+}
+
+/// The reply to a save, which also ends on this thread.
+fn save(answering: &Answering, asked: &Asked, files: Vec<Descriptor>) -> Vec<u8> {
+    let before = match answering.answer(asked) {
+        Next::Reply(Reply::Send(reply)) => return reply,
+        Next::Reply(_) => panic!("{asked:?}: there is no reply"),
+        Next::Operate(before) => before,
+    };
+    let mut replies = Vec::new();
+    answering.operate(asked, files, &before, &mut |reply| replies.push(reply));
+    let [Reply::Send(_)] = &replies[..] else {
+        panic!("{asked:?}: {} replies", replies.len());
+    };
+    let Some(Reply::Send(reply)) = replies.pop() else {
+        unreachable!();
+    };
+    reply
+}
+
+/// The members of a job, one after the other. Also checks the reply against the definition.
+#[track_caller]
+fn job(answering: &Answering, number: u64) -> String {
+    let question = Question::GetJob { number };
+    let reply = ask(answering, &asked(question));
+    match error_of(question, &reply) {
+        Some(error) => error,
+        None => describe(&read(&reply).1),
+    }
+}
+
+fn describe(reply: &Value) -> String {
+    let names = [
+        "id",
+        "request_id",
+        "state",
+        "done_bytes",
+        "total_bytes",
+        "boot",
+        "disks_not_flushed.0",
+        "error.code",
+        "error.retry",
+        "error.device",
+        "error.blockers.0.code",
+    ];
+    let values = names.iter().filter_map(|name| {
+        let value = at(reply, &format!("job.{name}"))?;
+        Some(match value {
+            Value::String(text) => text.clone(),
+            Value::Integer(number) => number.to_string(),
+            value => panic!("{value:?}"),
+        })
+    });
+    values.collect::<Vec<_>>().join(" ")
+}
+
+/// The kind, the code and the job of all events.
+fn events(model: &Model) -> Vec<String> {
+    let message = model.events.after(0).write().unwrap().message;
+    let (_, parameters) = read(&message);
+    let Some(Value::Array(events)) = at(&parameters, "events") else {
+        panic!("{parameters:?}");
+    };
+    let of_event = |event: &Value| {
+        let members = ["kind", "code", "job"].map(|name| match at(event, name) {
+            Some(Value::String(text)) => text.clone(),
+            _ => "-".into(),
+        });
+        members.join(" ")
+    };
+    events.iter().map(of_event).collect()
+}
+
+fn running_vm() -> (Arc<Model>, Answering) {
+    let mut now = machine(VmState::Running, None);
+    now.names.push((2, "disks/disk0".into()));
+    let model = Arc::new(Model::new(now));
+    let answering = Answering::new(Arc::clone(&model) as _);
+    (model, answering)
+}
+
+fn error(answering: &Answering, asked: &Asked, files: Vec<Descriptor>) -> Option<String> {
+    error_of(asked.question, &save(answering, asked, files))
+}
+
+#[test]
+fn a_save_writes_the_files_of_the_client_and_is_a_job() {
+    let (model, answering) = running_vm();
+    let [state, ram] = [0; 2].map(|_| memfd());
+    let shared = Arc::clone(&model);
+    *model.save.lock().unwrap() = Box::new(move |files, canceled, progress| {
+        files.state.write_all_at(b"state", 0).unwrap();
+        files.ram.write_all_at(b"ram", 0).unwrap();
+        assert!(!canceled());
+        progress.set(1 << 20);
+        assert!(shared.jobs.running().is_some());
+        Ok(saved())
+    });
+    let first = Asked {
+        // The numbers count, and not the order.
+        question: Question::Save {
+            state: 1,
+            ram: 0,
+            timeout: Duration::from_millis(1234),
+        },
+        ..with_two(SAVE, "a")
+    };
+    let reply = save(&answering, &first, sent(&[&ram, &state]));
+    assert_eq!(error_of(first.question, &reply), None);
+    // The reply comes before the save has begun.
+    assert_eq!(describe(&read(&reply).1), "job-1 a running 0 67108864");
+    assert_eq!(fs_text(&state), "state");
+    assert_eq!(fs_text(&ram), "ram");
+    assert_eq!(*model.timeouts(), [Duration::from_millis(1234)]);
+    let expected = "job-1 a succeeded 1048576 67108864 0";
+    assert_eq!(job(&answering, 1), expected);
+    assert_eq!(events(&model), ["job running job-1", "job succeeded job-1"]);
+
+    // Whoever has not received the reply gets the newest state, also with other descriptors or
+    // without any, and nothing is done.
+    for (count, files) in [(2, two_files()), (0, Vec::new())] {
+        let again = Asked {
+            descriptors: count,
+            ..first.clone()
+        };
+        let reply = save(&answering, &again, files);
+        assert_eq!(describe(&read(&reply).1), expected);
+    }
+    assert_eq!(events(&model).len(), 2);
+    let other = with_two(SAVE, "a");
+    let reused = error(&answering, &other, two_files());
+    assert_eq!(reused.as_deref(), Some("RequestIdReused"));
+    assert_eq!(error(&answering, &with_two(SAVE, "b"), two_files()), None);
+    assert_eq!(job(&answering, 2), "job-2 b succeeded 1048576 67108864 0");
+    let list = ask(&answering, &asked(Question::ListJobs));
+    assert_eq!(error_of(Question::ListJobs, &list), None);
+    let (_, list) = read(&list);
+    for (path, expected) in [("0", Some("job-1")), ("1", Some("job-2")), ("2", None)] {
+        let id = at(&list, &format!("jobs.{path}.id"));
+        assert_eq!(id, expected.map(text).as_ref());
+    }
+}
+
+fn fs_text(file: &File) -> String {
+    let mut data = vec![0; file.metadata().unwrap().len() as usize];
+    file.read_exact_at(&mut data, 0).unwrap();
+    String::from_utf8(data).unwrap()
+}
+
+/// The table of 6.2.
+#[test]
+fn each_state_allows_a_save_or_not() {
+    use VmState::{Ended, Failed, NotStarted, Paused, Prepared, Running};
+    let blocked = |status: Status, code| Status {
+        blockers: vec![Blocker {
+            code,
+            slot: None,
+            since: None,
+        }],
+        ..status
+    };
+    let shutting_down = Status {
+        is_shutting_down: true,
+        ..machine(Running, None)
+    };
+    let busy = Some("OperationBlocked busy");
+    for (now, expected) in [
+        (machine(NotStarted, None), Some("NotAllowed")),
+        (
+            blocked(machine(Prepared, None), Code::VmNotResumed),
+            Some("OperationBlocked vm_not_resumed"),
+        ),
+        (machine(Running, None), None),
+        (machine(Paused, None), None),
+        (machine(Running, Some(Activity::Resetting)), None),
+        (machine(Paused, Some(Activity::Resetting)), None),
+        // The VM does not always tell it in the list yet.
+        (machine(Running, Some(Activity::Pausing)), busy),
+        (machine(Paused, Some(Activity::Resuming)), busy),
+        (machine(Paused, Some(Activity::Saving)), busy),
+        (
+            blocked(machine(Paused, Some(Activity::Saving)), Code::Busy),
+            busy,
+        ),
+        (shutting_down, Some("Ending")),
+        (machine(Paused, Some(Activity::Ending)), Some("Ending")),
+        (
+            blocked(machine(Failed, None), Code::VmFailed),
+            Some("OperationBlocked vm_failed"),
+        ),
+        (machine(Ended, None), Some("NotAllowed")),
+        (
+            blocked(machine(Running, None), Code::MachineNotSaveable),
+            Some("OperationBlocked machine_not_saveable"),
+        ),
+        (
+            blocked(machine(Paused, None), Code::FailedIoHeld),
+            Some("OperationBlocked failed_io_held"),
+        ),
+        // This only prevents a migration.
+        (
+            blocked(machine(Running, None), Code::DeviceNoDirtyLog),
+            None,
+        ),
+    ] {
+        let model = Arc::new(Model::new(now.clone()));
+        let answering = Answering::new(Arc::clone(&model) as _);
+        let result = error(&answering, &with_two(SAVE, "a"), two_files());
+        assert_eq!(result.as_deref(), expected, "{now:?}");
+        assert_eq!(model.timeouts().len(), usize::from(expected.is_none()));
+        assert_eq!(events(&model).is_empty(), expected.is_some());
+        // The jobs can be read and canceled in every state.
+        for question in [
+            Question::GetJob { number: 7 },
+            Question::CancelJob { number: 7 },
+        ] {
+            let reply = ask(&answering, &asked(question));
+            assert_eq!(error_of(question, &reply).as_deref(), Some("JobNotFound"));
+        }
+        let list = ask(&answering, &asked(Question::ListJobs));
+        assert_eq!(error_of(Question::ListJobs, &list), None);
+    }
+}
+
+/// Nothing is written to a file that the client may not mean, and the VM does not even pause.
+#[test]
+fn a_file_that_is_not_new_is_rejected_before_the_vm_is_asked() {
+    let directory = Directory::for_sockets();
+    let path = directory.0.join("file");
+    let open = |flags: i32, options: &mut OpenOptions| {
+        let _ = std::fs::remove_file(&path);
+        File::create(&path).unwrap();
+        options.custom_flags(flags).open(&path).unwrap()
+    };
+    let new = || memfd();
+    let full = new();
+    full.write_all_at(b"data", 0).unwrap();
+    let (pipe, socket) = (std::io::pipe().unwrap(), UnixStream::pair().unwrap());
+    let ram = "RAM";
+    let mut cases: Vec<(&str, Vec<File>, String)> = Vec::new();
+    for (reason, make) in [
+        ("not_a_regular_file", File::from(OwnedFd::from(pipe.1))),
+        ("not_a_regular_file", File::from(OwnedFd::from(socket.0))),
+        ("not_a_regular_file", File::open("/dev/null").unwrap()),
+        ("not_a_regular_file", File::open("/").unwrap()),
+        ("wrong_access", open(0, File::options().read(true))),
+        (
+            "wrong_access",
+            open(libc::O_PATH, File::options().read(true)),
+        ),
+        ("append", open(0, File::options().append(true))),
+        (
+            "append",
+            open(libc::O_APPEND, File::options().read(true).write(true)),
+        ),
+        ("not_empty", full.try_clone().unwrap()),
+    ] {
+        let second = make.try_clone().unwrap();
+        cases.push((
+            reason,
+            vec![make, new()],
+            format!("state_descriptor {reason}"),
+        ));
+        cases.push((ram, vec![new(), second], format!("ram_descriptor {reason}")));
+    }
+    // Not every file system has direct I/O.
+    let direct = File::options()
+        .write(true)
+        .custom_flags(libc::O_DIRECT)
+        .open(&path);
+    if let Ok(direct) = direct {
+        let expected = "state_descriptor direct".to_owned();
+        cases.push(("direct", vec![direct, new()], expected));
+    } else {
+        println!("NOT TESTED: direct I/O");
+    }
+    let same = new();
+    let again = same.try_clone().unwrap();
+    let expected = "ram_descriptor same_file".to_owned();
+    cases.push(("same", vec![same, again], expected));
+    let one = open(0, File::options().write(true));
+    let other = File::options().read(true).write(true).open(&path).unwrap();
+    let expected = "ram_descriptor same_file".to_owned();
+    cases.push(("two names", vec![one, other], expected));
+
+    let (model, answering) = running_vm();
+    for (case, files, expected) in cases {
+        let files: Vec<_> = files.iter().collect();
+        // The same ID can be used again, because nothing has happened.
+        let result = error(&answering, &with_two(SAVE, "a"), sent(&files));
+        let expected = format!("DescriptorRejected {expected}");
+        assert_eq!(result.as_deref(), Some(&*expected), "{case}");
+    }
+    assert_eq!(model.timeouts().len(), 0);
+    assert!(events(&model).is_empty());
+    assert_eq!(fs_text(&full), "data");
+    // A file that is only for writing is enough.
+    let files = [0; 2].map(|_| open(0, File::options().write(true)));
+    let [state, ram] = &files;
+    assert_eq!(
+        error(&answering, &with_two(SAVE, "a"), sent(&[state, ram])),
+        None
+    );
+}
+
+#[test]
+fn the_indices_have_to_fit_to_the_descriptors() {
+    let (model, answering) = running_vm();
+    let file = memfd();
+    for (state, ram, count, expected) in [
+        (0, 1, 0, "state_descriptor missing"),
+        (0, 1, 1, "ram_descriptor missing"),
+        (2, 0, 2, "state_descriptor missing"),
+        (0, u64::MAX, 2, "ram_descriptor missing"),
+        (0, 1, 3, "extra"),
+        (2, 3, 4, "extra"),
+        (0, 0, 1, "ram_descriptor same_file"),
+        (1, 1, 2, "ram_descriptor same_file"),
+    ] {
+        let question = Question::Save {
+            state,
+            ram,
+            timeout: SAVE_TIMEOUT,
+        };
+        let asked = Asked {
+            descriptors: count,
+            ..with_id(question, "a")
+        };
+        let result = error(&answering, &asked, sent(&vec![&file; count]));
+        let expected = format!("DescriptorRejected {expected}");
+        assert_eq!(result.as_deref(), Some(&*expected), "{state} {ram} {count}");
+    }
+    // The state is checked first, and then nobody looks at the files.
+    *model.status.lock().unwrap() = machine(VmState::Ended, None);
+    let result = error(&answering, &with_two(SAVE, "a"), sent(&[&file]));
+    assert_eq!(result.as_deref(), Some("NotAllowed"));
+}
+
+/// Every error of a save has a name for programs.
+#[test]
+fn a_save_that_fails_or_is_canceled_tells_why() {
+    let io = || io::Error::from_raw_os_error(libc::ENOSPC);
+    let unfinished = Unfinished {
+        slot: 2,
+        since: None,
+    };
+    let blocker = Blocker {
+        code: Code::FailedIoHeld,
+        slot: Some(2),
+        since: None,
+    };
+    let not_flushed = SaveError::Flush {
+        slot: 2,
+        error: "bad".into(),
+    };
+    // Whether a later end of the VM loses data.
+    for (error, expected, is_loss) in [
+        (
+            SaveError::Ram(RamFileError::Io(io())),
+            "failed 0 67108864 FileNotWritten after_change",
+            true,
+        ),
+        (
+            SaveError::State(SavedStateError::Io(io())),
+            "failed 0 67108864 FileNotWritten after_change",
+            true,
+        ),
+        (
+            SaveError::File(io()),
+            "failed 0 67108864 FileNotWritten after_change",
+            true,
+        ),
+        (
+            SaveError::Operation(OperationError::TimedOut(LateAnswer::NextVm)),
+            "failed 0 67108864 TimedOut now",
+            true,
+        ),
+        (
+            SaveError::Devices(NotStopped::Unfinished(vec![unfinished])),
+            "failed 0 67108864 TimedOut now disks/disk0",
+            true,
+        ),
+        (
+            not_flushed,
+            "failed 0 67108864 DiskNotFlushed after_change disks/disk0",
+            true,
+        ),
+        (
+            SaveError::Blocked(vec![blocker]),
+            "failed 0 67108864 OperationBlocked after_change failed_io_held",
+            true,
+        ),
+        (
+            SaveError::Id(io()),
+            "failed 0 67108864 Internal never",
+            true,
+        ),
+        (SaveError::Reset, "canceled 0 67108864 Reset now", false),
+        (
+            SaveError::Canceled,
+            "canceled 0 67108864 Ending never",
+            true,
+        ),
+        (
+            SaveError::Operation(OperationError::Ended),
+            "canceled 0 67108864 Ending never",
+            true,
+        ),
+    ] {
+        let (model, answering) = running_vm();
+        let name = error.to_string();
+        let mut error = Some(error);
+        *model.save.lock().unwrap() = Box::new(move |_, _, _| Err(error.take().unwrap()));
+        assert_eq!(
+            self::error(&answering, &with_two(SAVE, "a"), two_files()),
+            None
+        );
+        assert_eq!(job(&answering, 1), format!("job-1 a {expected}"), "{name}");
+        let state = expected.split(' ').next().unwrap();
+        let expected = ["job running job-1".into(), format!("job {state} job-1")];
+        assert_eq!(events(&model), expected);
+        assert_eq!(model.jobs.loss(0).is_some(), is_loss, "{name}");
+        // The VM was reset since then, so its data are something else.
+        assert_eq!(model.jobs.loss(1), None);
+        // It is the same request, and the client can see what has happened.
+        assert_eq!(
+            self::error(&answering, &with_two(SAVE, "a"), two_files()),
+            None
+        );
+        assert_eq!(events(&model).len(), 2);
+    }
+}
+
+/// The end of the VM without good data has to be noticed, but not one that the operator wants.
+#[test]
+fn only_a_success_or_a_resume_makes_up_for_a_save_that_has_failed() {
+    let (model, answering) = running_vm();
+    let result = Arc::new(Mutex::new(None::<SaveError>));
+    let next = Arc::clone(&result);
+    *model.save.lock().unwrap() =
+        Box::new(move |_, _, _| next.lock().unwrap().take().map_or(Ok(saved()), Err));
+    let mut count = 0;
+    let mut try_to_save = |error| {
+        *result.lock().unwrap() = error;
+        count += 1;
+        let asked = with_two(SAVE, &count.to_string());
+        assert_eq!(self::error(&answering, &asked, two_files()), None);
+        model.jobs.loss(0).is_some()
+    };
+    let failure = || Some(SaveError::Ram(RamFileError::Canceled));
+    assert!(try_to_save(failure()));
+    assert!(!try_to_save(None));
+    assert!(try_to_save(failure()));
+    // This one was stopped by somebody, but there is still no good save.
+    assert!(try_to_save(Some(SaveError::Reset)));
+    *model.status.lock().unwrap() = machine(VmState::Paused, None);
+    let resume = with_id(
+        Question::Resume {
+            timeout: SAVE_TIMEOUT,
+        },
+        "resume",
+    );
+    assert_eq!(error_of(resume.question, &ask(&answering, &resume)), None);
+    assert_eq!(model.jobs.loss(0), None);
+}
+
+/// The client can end it, and only sees the result later.
+#[test]
+fn a_job_can_be_canceled_while_it_runs() {
+    let (model, answering) = running_vm();
+    let begun = Arc::<Gate>::default();
+    let for_save = Arc::clone(&begun);
+    *model.save.lock().unwrap() = Box::new(move |_, canceled, _| {
+        for_save.open();
+        let start = Instant::now();
+        while !canceled() {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::yield_now();
+        }
+        Err(SaveError::Canceled)
+    });
+    let first = with_two(SAVE, "a");
+    thread::scope(|scope| {
+        let saving = scope.spawn(|| save(&answering, &first, two_files()));
+        begun.wait();
+        // Nothing else that needs the VM can begin, and the errors tell which job it is.
+        let pause = with_id(
+            Question::Pause {
+                timeout: SAVE_TIMEOUT,
+            },
+            "b",
+        );
+        let status = model.status.lock().unwrap().clone();
+        *model.status.lock().unwrap() = Status {
+            job: model.jobs.running(),
+            ..status
+        };
+        for (asked, member) in [(&pause, "job"), (&with_two(SAVE, "b"), "blockers.0.job")] {
+            let reply = ask(&answering, asked);
+            assert!(error_of(asked.question, &reply).is_some());
+            assert_eq!(at(&read(&reply).1, member), Some(&text("job-1")));
+        }
+        let reply = ask(&answering, &asked(Question::ListJobs));
+        let cancelable = Some(&Value::Boolean(true));
+        assert_eq!(at(&read(&reply).1, "jobs.0.cancelable"), cancelable);
+        let cancel = Question::CancelJob { number: 1 };
+        // Nobody needs the reply.
+        let oneway = Asked {
+            wants_reply: false,
+            ..asked(cancel)
+        };
+        assert!(matches!(
+            answering.answer(&oneway),
+            Next::Reply(Reply::Nothing)
+        ));
+        saving.join().unwrap();
+        // It is too late now, and the reply tells it.
+        let reply = ask(&answering, &asked(cancel));
+        assert_eq!(error_of(cancel, &reply), None);
+        let expected = "job-1 a canceled 0 67108864 Canceled now";
+        assert_eq!(describe(&read(&reply).1), expected);
+        assert_eq!(
+            at(&read(&reply).1, "job.cancelable"),
+            Some(&Value::Boolean(false))
+        );
+    });
+    // This is what the client wanted.
+    assert_eq!(model.jobs.loss(0), None);
+}
+
+/// Whatever the thread of the save does after that, the first decision counts.
+#[test]
+fn the_end_of_the_process_decides_about_a_job_that_runs() {
+    for is_canceled in [false, true] {
+        let (model, answering) = running_vm();
+        let shared = Arc::clone(&model);
+        *model.save.lock().unwrap() = Box::new(move |_, canceled, _| {
+            if is_canceled {
+                shared.jobs.cancel(1).unwrap();
+            }
+            let start = Instant::now();
+            shared.jobs.wait(Duration::from_millis(1));
+            assert!(start.elapsed() >= Duration::from_millis(1));
+            shared.jobs.end(0);
+            shared
+                .events
+                .add_end(0, crate::api::EndReason::Terminated, None);
+            assert_eq!(canceled(), is_canceled);
+            Ok(saved())
+        });
+        assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
+        let expected = match is_canceled {
+            true => "job-1 a canceled 0 67108864 Canceled now",
+            false => "job-1 a canceled 0 67108864 Ending never",
+        };
+        assert_eq!(job(&answering, 1), expected);
+        assert_eq!(model.jobs.loss(0).is_some(), !is_canceled);
+        let expected = [
+            "job running job-1",
+            "job canceled job-1",
+            "ended terminated -",
+        ];
+        assert_eq!(events(&model), expected);
+        // The state can still be an old one for the thread.
+        let late = error(&answering, &with_two(SAVE, "b"), two_files());
+        assert_eq!(late.as_deref(), Some("Ending"));
+        model.jobs.wait(TIMEOUT);
+    }
+}
+
+#[test]
+fn a_defect_during_a_save_ends_the_job() {
+    let (model, answering) = running_vm();
+    let mut is_first = true;
+    *model.save.lock().unwrap() = Box::new(move |_, _, _| {
+        assert!(!std::mem::take(&mut is_first), "as the test wants");
+        Ok(saved())
+    });
+    assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
+    assert_eq!(
+        job(&answering, 1),
+        "job-1 a failed 0 67108864 Internal never"
+    );
+    assert_eq!(error(&answering, &with_two(SAVE, "b"), two_files()), None);
+    assert_eq!(job(&answering, 2), "job-2 b succeeded 0 67108864 0");
+}
+
+/// A success does not hide that the disks can lack data.
+#[test]
+fn a_success_tells_which_disks_were_not_flushed() {
+    let (model, answering) = running_vm();
+    *model.save.lock().unwrap() = Box::new(|_, _, _| {
+        Ok(crate::save::Saved {
+            disks_not_flushed: vec![2],
+            ..saved()
+        })
+    });
+    assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
+    let expected = "job-1 a succeeded 0 67108864 0 disks/disk0";
+    assert_eq!(job(&answering, 1), expected);
+}
+
+/// The guest can reset itself while the save waits for the VM to be paused.
+#[test]
+fn a_success_tells_which_vm_was_saved() {
+    let (model, answering) = running_vm();
+    let status = Arc::clone(&model.status);
+    *model.save.lock().unwrap() = Box::new(move |_, _, _| {
+        let Vm::Created(vm) = &mut status.lock().unwrap().vm else {
+            unreachable!();
+        };
+        vm.boot += 3;
+        Ok(saved())
+    });
+    assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
+    let expected = "job-1 a succeeded 0 67108864 3";
+    assert_eq!(job(&answering, 1), expected);
+}
+
+/// Otherwise somebody could not find out how the last save has ended.
+#[test]
+fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
+    let jobs = crate::api::Jobs::default();
+    let start = Instant::now();
+    let ended = || crate::api::jobs::Ended::Succeeded {
+        disks_not_flushed: Vec::new(),
+    };
+    for number in 1..=MAX_JOBS as u64 {
+        let job = jobs.begin("a", 1, 0, start).unwrap();
+        assert_eq!(job.number, number);
+        let end = if number == 2 { start + KEPT } else { start };
+        jobs.finish(number, ended(), 0, end);
+    }
+    let last = start + KEPT - Duration::from_nanos(1);
+    assert!(!jobs.has_room(last) && jobs.begin("a", 1, 0, last).is_err());
+    assert!(jobs.get(1).is_some());
+    assert!(jobs.has_room(start + KEPT));
+    assert!(jobs.get(1).is_none() && jobs.get(2).is_some());
+    let job = jobs.begin("a", 1, 0, start + KEPT).unwrap();
+    assert_eq!(job.number, MAX_JOBS as u64 + 1);
+    // However long it runs.
+    assert!(jobs.has_room(start + 100 * KEPT));
+    assert!(jobs.get(job.number).is_some());
+}
+
+#[test]
+fn too_many_jobs_are_refused() {
+    let (model, answering) = running_vm();
+    for i in 0..MAX_JOBS {
+        let asked = with_two(SAVE, &i.to_string());
+        assert_eq!(error(&answering, &asked, two_files()), None);
+    }
+    let more = error(&answering, &with_two(SAVE, "more"), two_files());
+    assert_eq!(more.as_deref(), Some("TooManyRequests"));
+    assert_eq!(model.timeouts().len(), MAX_JOBS);
+}
+
+/// With texts that need as much room as they can.
+#[test]
+fn the_list_of_the_largest_jobs_fits() {
+    let jobs = crate::api::Jobs::default();
+    let blocker = Blocker {
+        code: Code::DeviceStateNotSaveable,
+        slot: Some(31),
+        since: Some(Instant::now()),
+    };
+    let names = [(31, "disks/disk31".to_owned())];
+    for _ in 0..MAX_JOBS {
+        let job = jobs.begin(&"a".repeat(64), u64::MAX, 0, Instant::now());
+        let job = job.unwrap();
+        job.progress.set(u64::MAX);
+        let error = crate::api::jobs::JobError {
+            slot: Some(31),
+            blockers: vec![blocker; 97],
+            ..crate::api::jobs::JobError::new(
+                "OperationBlocked",
+                crate::api::request::Retry::AfterChange,
+                "\u{1}€\"".repeat(5000),
+            )
+        };
+        let ended = crate::api::jobs::Ended::Failed(error);
+        jobs.finish(job.number, ended, 0, Instant::now());
+    }
+    let list = crate::api::request::answer_jobs(&jobs.all(), &names).unwrap();
+    let one = crate::api::request::answer_job(&jobs.all()[0], &names).unwrap();
+    println!("{} and {} bytes", list.len(), one.len());
+    assert!(at(&read(&list).1, "jobs.15.error.message").is_some());
+    assert_eq!(at(&read(&list).1, "jobs.0.error.blockers.0"), None);
+    assert!(at(&read(&one).1, "job.error.blockers.96").is_some());
+}
+
+#[test]
+fn a_job_has_exactly_one_name() {
+    use crate::api::jobs::{name, number};
+    assert_eq!(name(12), "job-12");
+    for (name, expected) in [
+        ("job-1", 1),
+        ("job-12", 12),
+        ("job-18446744073709551615", u64::MAX),
+        ("job-0", 0),
+        ("job-01", 0),
+        ("job-+1", 0),
+        ("job-", 0),
+        ("job-18446744073709551616", 0),
+        ("1", 0),
+        ("Job-1", 0),
+        ("", 0),
+    ] {
+        assert_eq!(number(name), expected, "{name}");
+    }
+}
+
+#[test]
+fn the_requests_about_jobs_need_their_parameters() {
+    let ask = |name: &str, parameters: &str| {
+        let request = format!(
+            r#"{{"method":"io.github.tjst-t.tivisor.vm0.{name}","parameters":{parameters}}}"#
+        );
+        match answer(request.as_bytes(), 0) {
+            Answer::Ask(asked) => Ok(asked),
+            Answer::Reply(reply) => match &parse(&reply).1[..] {
+                [(_, Value::String(name))] => Err(name.clone()),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    };
+    let save = r#""state_descriptor":0,"ram_descriptor":1"#;
+    let found = ask("Save", &format!(r#"{{{save},"request_id":"a"}}"#));
+    assert_eq!(found, Ok(with_id(SAVE, "a")));
+    let timeout = Duration::from_secs(1);
+    let found = ask(
+        "Save",
+        &format!(r#"{{{save},"request_id":"a","timeout_ms":1000,"instance":"b"}}"#),
+    );
+    let expected = Asked {
+        instance: Some("b".into()),
+        ..with_id(
+            Question::Save {
+                state: 0,
+                ram: 1,
+                timeout,
+            },
+            "a",
+        )
+    };
+    assert_eq!(found, Ok(expected));
+    for (name, parameters, wrong) in [
+        ("Save", format!("{{{save}}}"), "request_id"),
+        (
+            "Save",
+            format!(r#"{{{save},"request_id":"a b"}}"#),
+            "request_id",
+        ),
+        (
+            "Save",
+            format!(r#"{{{save},"request_id":"a","timeout_ms":0}}"#),
+            "timeout_ms",
+        ),
+        (
+            "Save",
+            r#"{"state_descriptor":0,"request_id":"a"}"#.into(),
+            "ram_descriptor",
+        ),
+        (
+            "Save",
+            r#"{"state_descriptor":-1,"ram_descriptor":1,"request_id":"a"}"#.into(),
+            "state_descriptor",
+        ),
+        ("GetJob", "{}".into(), "id"),
+        ("CancelJob", r#"{"id":1}"#.into(), "id"),
+        ("ListJobs", r#"{"id":"job-1"}"#.into(), "id"),
+    ] {
+        assert_eq!(ask(name, &parameters), Err(wrong.into()), "{parameters}");
+    }
+    let job = Question::CancelJob { number: 12 };
+    let expected = Asked {
+        instance: Some("b".into()),
+        ..asked(job)
+    };
+    let found = ask("CancelJob", r#"{"id":"job-12","instance":"b"}"#);
+    assert_eq!(found, Ok(expected));
+    let none = Question::GetJob { number: 0 };
+    assert_eq!(ask("GetJob", r#"{"id":"12"}"#), Ok(asked(none)));
+}

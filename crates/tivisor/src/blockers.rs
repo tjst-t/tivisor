@@ -129,6 +129,29 @@ impl Code {
         }
     }
 
+    /// What a human should know, as the end of a sentence.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Busy => "another operation is not finished",
+            Self::IoNotFinished => "its I/O takes too long",
+            Self::DevicePendingDestroy => "it is being removed",
+            Self::TpmCommandNotFinished => "a command of the TPM takes too long",
+            Self::OwnershipRecordUnavailable => "the record of who may run the VM is not readable",
+            Self::HandoverUnknown => "it is not known which host may run the VM",
+            Self::FailedIoHeld => "it keeps requests that have failed, until the VM is resumed",
+            Self::TpmFault => "the TPM has failed",
+            Self::UefiVarsFault => "the UEFI variables have failed",
+            Self::VmFailed => "the VM has failed",
+            Self::VmNotResumed => "the VM is restored, but has not continued yet",
+            Self::DeviceNoDirtyLog => "nobody tells which RAM it changes",
+            Self::TscFrequencyUnknown => "the host does not tell the frequency of its TSC",
+            Self::MachineNotSaveable => {
+                "a VM that starts with a firmware (--firmware) cannot be saved yet"
+            }
+            Self::DeviceStateNotSaveable => "this kind of device cannot be saved yet",
+        }
+    }
+
     /// How this can go away.
     pub fn kind(self) -> Kind {
         match self {

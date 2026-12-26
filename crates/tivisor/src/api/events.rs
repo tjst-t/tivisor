@@ -52,6 +52,8 @@ struct Content {
     code: Option<&'static str>,
     /// The PCI slot of the device that it is about.
     slot: Option<u8>,
+    /// The ID of the job that it is about.
+    job: Option<String>,
     /// All of them after the event, if it changes them.
     pause_reasons: Option<&'static [&'static str]>,
     message: Option<String>,
@@ -244,6 +246,7 @@ pub(super) struct Entry {
     kind: &'static str,
     code: Option<&'static str>,
     device: Option<String>,
+    job: Option<String>,
     pause_reasons: Option<&'static [&'static str]>,
     message: Option<String>,
     /// The longest `message`.
@@ -253,7 +256,9 @@ pub(super) struct Entry {
 impl Entry {
     /// About as much memory as it needs.
     fn size(&self) -> usize {
-        let texts = [&self.device, &self.message].into_iter().flatten();
+        let texts = [&self.device, &self.job, &self.message]
+            .into_iter()
+            .flatten();
         size_of::<Self>() + texts.map(String::len).sum::<usize>()
     }
 
@@ -269,6 +274,9 @@ impl Entry {
             }
             if let Some(device) = &self.device {
                 event.member("device").string(device);
+            }
+            if let Some(job) = &self.job {
+                event.member("job").string(job);
             }
             if let Some(reasons) = self.pause_reasons {
                 event.member("pause_reasons").array(|to| {
@@ -330,6 +338,24 @@ impl Events {
         self.push(boot, content, &[], false);
     }
 
+    /// A job is in this state now. The text tells why it has not succeeded.
+    pub(super) fn add_job(
+        &self,
+        boot: u64,
+        job: String,
+        state: &'static str,
+        message: Option<String>,
+    ) {
+        let content = Content {
+            kind: "job",
+            code: Some(state),
+            job: Some(job),
+            message,
+            ..Content::default()
+        };
+        self.push(boot, content, &[], false);
+    }
+
     /// It is decided how the process ends. This is the last event, and the first call counts.
     pub fn add_end(&self, boot: u64, reason: EndReason, message: Option<String>) {
         let content = Content {
@@ -377,6 +403,7 @@ impl Events {
                 kind: content.kind,
                 code: content.code,
                 device,
+                job: content.job,
                 pause_reasons: content.pause_reasons,
                 message,
                 limit,

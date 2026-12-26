@@ -26,6 +26,7 @@ mod console;
 mod descriptors;
 mod events;
 mod operations;
+mod save;
 mod vm;
 use descriptors::send_descriptors;
 use vm::Fake;
@@ -35,7 +36,7 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 
 const INFO: &str = r#"{"method":"org.varlink.service.GetInfo"}"#;
 /// Another interface, so descriptors do not end the connection. There is no such method yet.
-const SAVE: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.Save"}"#;
+const UNKNOWN: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.Unknown"}"#;
 const DESCRIBE: &str = r#"{"method":"org.varlink.service.GetInterfaceDescription","parameters":{"interface":"io.github.tjst-t.tivisor.vm0"}}"#;
 const DEFINITION: &str =
     include_str!("../../../../docs/spec/02-management-api/io.github.tjst-t.tivisor.vm0.varlink");
@@ -46,7 +47,7 @@ fn terminated(message: &str) -> Vec<u8> {
 
 /// The reply that a request must have.
 fn reply(request: &str) -> Vec<u8> {
-    match answer(request.as_bytes(), false) {
+    match answer(request.as_bytes(), 0) {
         Answer::Reply(reply) => reply,
         answer => panic!("{request}: {answer:?}"),
     }
@@ -108,10 +109,10 @@ fn what_cannot_be_done_has_an_error() {
     for (request, error, parameter, value) in [
         // The methods in the definition, and others.
         (
-            SAVE.into(),
-            "MethodNotImplemented",
+            UNKNOWN.into(),
+            "MethodNotFound",
             "method",
-            format!("{vm}.Save"),
+            format!("{vm}.Unknown"),
         ),
         (
             format!(r#"{{"method":"{vm}.Pau"}}"#),
@@ -164,9 +165,9 @@ fn what_cannot_be_done_has_an_error() {
         ),
         (
             format!(r#"{{"method":"{vm}.Save","parameters":[]}}"#),
-            "MethodNotImplemented",
-            "method",
-            format!("{vm}.Save"),
+            "InvalidParameter",
+            "parameter",
+            "parameters".into(),
         ),
         // The members of the request.
         (
@@ -254,11 +255,7 @@ fn what_cannot_be_done_has_an_error() {
         let oneway = request
             .replacen('{', r#"{"oneway":true,"#, 1)
             .replace(",}", "}");
-        assert_eq!(
-            answer(oneway.as_bytes(), false),
-            Answer::Nothing,
-            "{oneway}"
-        );
+        assert_eq!(answer(oneway.as_bytes(), 0), Answer::Nothing, "{oneway}");
     }
 }
 
@@ -274,7 +271,7 @@ fn flags_do_not_change_the_reply_of_a_method_with_one_reply() {
         assert_eq!(reply(&request), reply(INFO), "{flags}");
     }
     let oneway = INFO.replace('}', r#","oneway":true}"#);
-    assert_eq!(answer(oneway.as_bytes(), false), Answer::Nothing);
+    assert_eq!(answer(oneway.as_bytes(), 0), Answer::Nothing);
 }
 
 #[test]
@@ -287,16 +284,15 @@ fn the_connection_ends_if_nobody_knows_who_waits_for_what() {
         r#"{"method":"a.B","oneway":1}"#,
         r#"{"method":"a.B","parameters":{"a":1.5}}"#,
     ] {
-        assert_eq!(
-            answer(request.as_bytes(), false),
-            Answer::Close,
-            "{request}"
-        );
+        assert_eq!(answer(request.as_bytes(), 0), Answer::Close, "{request}");
     }
-    assert_eq!(answer(&[b'{', 0xff, b'}'], false), Answer::Close);
+    assert_eq!(answer(&[b'{', 0xff, b'}'], 0), Answer::Close);
     // The standard interface has nothing to do with descriptors.
-    for (request, expected) in [(INFO, Answer::Close), (SAVE, Answer::Reply(reply(SAVE)))] {
-        assert_eq!(answer(request.as_bytes(), true), expected, "{request}");
+    for (request, expected) in [
+        (INFO, Answer::Close),
+        (UNKNOWN, Answer::Reply(reply(UNKNOWN))),
+    ] {
+        assert_eq!(answer(request.as_bytes(), 1), expected, "{request}");
     }
 }
 
@@ -402,8 +398,8 @@ const MS: Duration = Duration::from_millis(1);
 
 #[test]
 fn it_does_not_matter_how_the_bytes_arrive() {
-    let requests = [terminated(INFO), terminated(SAVE), terminated(DESCRIBE)].concat();
-    let expected = [reply(INFO), reply(SAVE), reply(DESCRIBE)].concat();
+    let requests = [terminated(INFO), terminated(UNKNOWN), terminated(DESCRIBE)].concat();
+    let expected = [reply(INFO), reply(UNKNOWN), reply(DESCRIBE)].concat();
     let check = |pieces: &[&[u8]]| {
         let mut pair = Pair::new();
         let mut received = Vec::new();
@@ -572,16 +568,16 @@ fn a_reply_does_not_shorten_the_time_for_the_next_request() {
 #[test]
 fn too_many_requests_are_delayed_but_not_refused() {
     let mut pair = Pair::new();
-    pair.send(&terminated(SAVE).repeat(120));
+    pair.send(&terminated(UNKNOWN).repeat(120));
     // At once, and then 50 in each second.
     assert_eq!(pair.work(), Ok(Next::At(pair.now + 20 * MS)));
-    assert_eq!(pair.received(), reply(SAVE).repeat(50));
+    assert_eq!(pair.received(), reply(UNKNOWN).repeat(50));
     assert_eq!(pair.work(), Ok(Next::At(pair.now + 20 * MS)));
     assert!(pair.received().is_empty());
     let start = pair.now;
     assert!(matches!(pair.work_later(), Ok(Next::Readable(_))));
     assert_eq!(pair.now, start + 70 * 20 * MS);
-    assert_eq!(pair.received(), reply(SAVE).repeat(70));
+    assert_eq!(pair.received(), reply(UNKNOWN).repeat(70));
 
     // All connections together.
     let mut pair = Pair::new();
@@ -611,17 +607,22 @@ fn a_rate_allows_a_burst_and_then_has_an_order() {
 fn descriptors_are_closed_and_belong_to_one_request() {
     let file = fs::File::open("/dev/null").unwrap();
     let files = [file.as_raw_fd(); 5];
-    let (info, save) = (terminated(INFO), terminated(SAVE));
+    let (info, save) = (terminated(INFO), terminated(UNKNOWN));
     /// What the client sends, and with how many descriptors.
     type Parts<'a> = &'a [(&'a [u8], usize)];
     let cases: [(&str, Parts, Option<Vec<u8>>, usize); 10] = [
-        ("one", &[(&save, 1)], Some(reply(SAVE)), 1),
-        ("as many as possible", &[(&save, 4)], Some(reply(SAVE)), 4),
+        ("one", &[(&save, 1)], Some(reply(UNKNOWN)), 1),
+        (
+            "as many as possible",
+            &[(&save, 4)],
+            Some(reply(UNKNOWN)),
+            4,
+        ),
         ("too many", &[(&save, 5)], None, 4),
         (
             "in parts",
             &[(&save[..1], 2), (&save[1..], 0)],
-            Some(reply(SAVE)),
+            Some(reply(UNKNOWN)),
             2,
         ),
         (
@@ -642,7 +643,7 @@ fn descriptors_are_closed_and_belong_to_one_request() {
         (
             "again after the reply",
             &[(&save, 1), (&save, 2)],
-            Some(reply(SAVE).repeat(2)),
+            Some(reply(UNKNOWN).repeat(2)),
             3,
         ),
     ];
@@ -687,15 +688,15 @@ fn nobody_can_send_descriptors_while_too_many_have_to_be_closed() {
     let file = fs::File::open("/dev/null").unwrap();
     let mut pair = Pair::new();
     for _ in 0..16 {
-        pair.send_with(&terminated(SAVE), &[file.as_raw_fd(); 4]);
+        pair.send_with(&terminated(UNKNOWN), &[file.as_raw_fd(); 4]);
         pair.work().unwrap();
     }
-    assert_eq!(pair.received(), reply(SAVE).repeat(16));
+    assert_eq!(pair.received(), reply(UNKNOWN).repeat(16));
     // This one still works without any.
-    pair.send(&terminated(SAVE));
+    pair.send(&terminated(UNKNOWN));
     pair.work().unwrap();
-    assert_eq!(pair.received(), reply(SAVE));
-    pair.send_with(&terminated(SAVE), &[file.as_raw_fd()]);
+    assert_eq!(pair.received(), reply(UNKNOWN));
+    pair.send_with(&terminated(UNKNOWN), &[file.as_raw_fd()]);
     assert_eq!(pair.work(), Err(Closed));
     assert_eq!(pair.closing.try_iter().count(), 64);
 }
@@ -708,7 +709,7 @@ fn another_thread_closes_the_descriptors() {
         // Not a pipe, because reading that has no time limit.
         let (reader, writer) = UnixStream::pair().unwrap();
         reader.set_read_timeout(Some(TIMEOUT)).unwrap();
-        pair.send_with(&terminated(SAVE), &[writer.as_raw_fd(); 4]);
+        pair.send_with(&terminated(UNKNOWN), &[writer.as_raw_fd(); 4]);
         drop(writer);
         // Otherwise there is no room for them.
         let start = Instant::now();
@@ -746,7 +747,7 @@ struct Running {
 }
 
 impl Running {
-    fn new(user_offset: u32, limits: Limits, answer: fn(&[u8], bool) -> Answer) -> Self {
+    fn new(user_offset: u32, limits: Limits, answer: fn(&[u8], usize) -> Answer) -> Self {
         let operator = Fake::new(|| panic!("nobody asks"));
         Self::with_operator(user_offset, limits, answer, operator)
     }
@@ -754,7 +755,7 @@ impl Running {
     fn with_operator(
         user_offset: u32,
         limits: Limits,
-        answer: fn(&[u8], bool) -> Answer,
+        answer: fn(&[u8], usize) -> Answer,
         operator: impl Operator + Send + Sync + 'static,
     ) -> Self {
         let directory = Directory::for_sockets();

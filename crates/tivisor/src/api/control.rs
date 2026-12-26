@@ -1,23 +1,28 @@
 //! The threads that ask the VM. `api-control` does what ends soon, and waits for nothing but the
-//! locks of the VM. `api-operation` pauses and resumes the VM, which can take long, one after the
-//! other. The thread `api` never does any of that, so it can serve the other clients.
+//! locks of the VM. `api-operation` pauses, resumes and saves the VM, which can take long, one after
+//! the other. The thread `api` never does any of that, so it can serve the other clients.
 //!
 //! `api-control` sees every request first, and decides alone whether it is done. An operation
 //! belongs to no connection: it goes on if its client is gone.
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, SendError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::console::{Grant, Unavailable};
+use super::descriptors::Descriptor;
+use super::jobs::{Ended as JobEnded, Job, JobError, NoJob, Running};
 use super::operation::{self, Failure, Operation};
 use super::records::{Found, Records};
-use super::request::{self, Asked, Question};
+use super::request::{self, Asked, Question, Retry};
+use super::save;
 use super::status::{Operator, Status, Summary};
 use crate::json::TooLong;
 use crate::machine::{OperationError, PowerButtonError};
+use crate::save::SaveFiles;
 use crate::seccomp::{self, Allowed};
 use crate::virtio::Signal;
 
@@ -30,7 +35,7 @@ pub const END_SIGNAL: libc::c_int = libc::SIGUSR2;
 
 /// The connection that waits for the answer, and what it has asked. It has no other question until
 /// then, so there are only a few at a time.
-type Waiting = (usize, Asked);
+type Waiting = (usize, Asked, Vec<Descriptor>);
 
 /// What follows for this connection.
 pub(super) struct Answered {
@@ -59,7 +64,9 @@ pub(super) struct Asking {
 
 /// The system calls of `api-control`.
 pub(crate) fn allowed() -> Allowed {
-    let mut allowed = allowed_for_operations();
+    let mut allowed = Allowed::common();
+    // The last use of a device can be here, which then gives back its interrupts.
+    allowed.add_machine_handle();
     allowed.add_signal(END_SIGNAL);
     allowed
 }
@@ -69,6 +76,7 @@ pub(crate) fn allowed_for_operations() -> Allowed {
     let mut allowed = Allowed::common();
     // The last use of a device can be here, which then gives back its interrupts.
     allowed.add_machine_handle();
+    save::add_calls(&mut allowed);
     allowed
 }
 
@@ -102,20 +110,23 @@ impl Asking {
         let answering = Answering::new(operator);
         let (operating, given) = (answering.clone(), answers.clone());
         seccomp::spawn("api-operation", allowed_for_operations(), move || {
-            for ((connection, asked), before) in wanted {
-                let reply = operating.operate(&asked, &before);
-                if given.send(connection, reply).is_err() {
+            for ((connection, asked, descriptors), before) in wanted {
+                let mut sent = Ok(());
+                operating.operate(&asked, descriptors, &before, &mut |reply| {
+                    sent = given.send(connection, reply);
+                });
+                if sent.is_err() {
                     break;
                 }
             }
         })?;
         seccomp::spawn("api-control", allowed(), move || {
-            for (connection, asked) in asked {
+            for (connection, asked, descriptors) in asked {
                 let sent = match answering.answer(&asked) {
                     Next::Reply(reply) => answers.send(connection, reply),
                     // There is never more than one, because the others are refused.
                     Next::Operate(before) => {
-                        let sent = operations.send(((connection, asked), before));
+                        let sent = operations.send(((connection, asked, descriptors), before));
                         sent.map_err(|_| Ended)
                     }
                 };
@@ -131,8 +142,13 @@ impl Asking {
     }
 
     /// Fails if the thread has ended.
-    pub(super) fn ask(&self, connection: usize, asked: Asked) -> Result<(), Ended> {
-        let sent = self.questions.send((connection, asked));
+    pub(super) fn ask(
+        &self,
+        connection: usize,
+        asked: Asked,
+        descriptors: Vec<Descriptor>,
+    ) -> Result<(), Ended> {
+        let sent = self.questions.send((connection, asked, descriptors));
         sent.map_err(|SendError(_)| Ended)
     }
 
@@ -251,13 +267,20 @@ impl Answering {
             return refusal(request::NotAsked::OtherInstance);
         }
         if let Some(id) = &asked.request_id {
-            let found = self.shared().records.begin(id, question, Instant::now());
+            let jobs = self.operator.jobs();
+            // This also forgets the old ones, together with their requests.
+            jobs.has_room(Instant::now());
+            let has_job = |number| jobs.get(number).is_some();
+            let now = Instant::now();
+            let found = self.shared().records.begin(id, question, now, has_job);
             let failure = match found {
                 Found::New => {
                     *is_recorded = true;
                     None
                 }
                 Found::Done(reply) => return Ok(Decision::Done(reply, false)),
+                // The descriptors are not compared. They are closed, because they are not used.
+                Found::Job(number) => return self.show(jobs.get(number)),
                 Found::InProgress => Some(Failure::RequestInProgress),
                 Found::Other => Some(Failure::RequestIdReused),
                 Found::Full => Some(Failure::TooManyRequests),
@@ -271,7 +294,7 @@ impl Answering {
             return match position {
                 None => refusal(request::NotAsked::UnknownEvent),
                 Some(_) if !asked.has_room => refusal(request::NotAsked::NoRoom),
-                Some(_) if asked.has_descriptors => refusal(request::NotAsked::ExtraDescriptors),
+                Some(_) if asked.descriptors > 0 => refusal(request::NotAsked::ExtraDescriptors),
                 Some(position) => Ok(Decision::Subscribe(position)),
             };
         }
@@ -291,7 +314,7 @@ impl Answering {
             if !asked.has_room {
                 return refusal(request::NotAsked::NoRoom);
             }
-            if asked.has_descriptors {
+            if asked.descriptors > 0 {
                 return refusal(request::NotAsked::ExtraDescriptors);
             }
             let reply = request::answer_console(instance, &self.status().1)?;
@@ -301,15 +324,37 @@ impl Answering {
             };
         }
         // The others are possible in every state, and a client can ask for them often.
-        let before = question.depends_on_state().then(|| self.status().1);
-        if let Some(before) = &before {
+        let (status, before) = question.depends_on_state().then(|| self.status()).unzip();
+        if let (Some(status), Some(before)) = (&status, &before) {
             let running = self.shared().running;
-            if let Some(failure) = operation::refusal(question, before, running) {
+            let blockers = &status.blockers;
+            if let Some(failure) = operation::refusal(question, before, running, blockers) {
                 return refused(failure, before);
             }
         }
-        if asked.has_descriptors {
+        if let (Question::Save { state, ram, .. }, Some(before)) = (question, before.clone()) {
+            // Nobody else begins a job, so there is still room when the other thread does it.
+            if !self.operator.jobs().has_room(Instant::now()) {
+                return refused(Failure::TooManyRequests, &before);
+            }
+            return match save::check_indices(state, ram, asked.descriptors) {
+                Ok(()) => Ok(Decision::Operate(Operation::Save, before)),
+                Err(rejection) => refused(Failure::Rejected(rejection), &before),
+            };
+        }
+        if asked.descriptors > 0 {
             return refusal(request::NotAsked::ExtraDescriptors);
+        }
+        let jobs = self.operator.jobs();
+        match question {
+            Question::GetJob { number } => return self.show(jobs.get(number)),
+            Question::CancelJob { number } => return self.show(jobs.cancel(number)),
+            Question::ListJobs => {
+                let (_, summary) = self.status();
+                let reply = request::answer_jobs(&jobs.all(), &summary.names)?;
+                return Ok(Decision::Done(reply, false));
+            }
+            _ => {}
         }
         *has_acted = question.changes_vm();
         let result = match (question, &before) {
@@ -348,14 +393,40 @@ impl Answering {
         refused(failure, &now)
     }
 
+    /// The state of a job.
+    fn show(&self, job: Option<Job>) -> Result<Decision, TooLong> {
+        let (_, summary) = self.status();
+        let reply = match job {
+            Some(job) => request::answer_job(&job, &summary.names)?,
+            None => request::write_failure(&Failure::JobNotFound, &summary)?,
+        };
+        Ok(Decision::Done(reply, false))
+    }
+
     /// What `api-operation` does: what was accepted because of the state `before`. This waits until it
-    /// is done.
-    pub(super) fn operate(&self, asked: &Asked, before: &Summary) -> Reply {
+    /// is done, and calls `send` once with the reply. For a save, the reply comes before that.
+    pub(super) fn operate(
+        &self,
+        asked: &Asked,
+        descriptors: Vec<Descriptor>,
+        before: &Summary,
+        send: &mut dyn FnMut(Reply),
+    ) {
+        if let Question::Save { .. } = asked.question {
+            self.save(asked, descriptors, before, send);
+            return;
+        }
         let result = catch_unwind(AssertUnwindSafe(|| {
             let result = match asked.question {
                 Question::Pause { timeout } => self.operator.pause(timeout),
-                Question::Resume { timeout } => self.operator.resume(timeout),
-                _ => unreachable!("this can only pause and resume"),
+                Question::Resume { timeout } => {
+                    let result = self.operator.resume(timeout);
+                    if operation::has_resumed(&result) {
+                        self.operator.jobs().resumed();
+                    }
+                    result
+                }
+                _ => unreachable!("only the others can take long"),
             };
             let (status, now) = self.status();
             Ok(match result {
@@ -377,12 +448,112 @@ impl Answering {
             Ok(Ok((reply, is_kept))) => (Some(reply), is_kept),
             Ok(Err(TooLong)) | Err(_) => (self.internal_error(), true),
         };
+        send(self.end_operation(asked, reply, is_kept));
+    }
+
+    /// Nothing is in progress any more. Returns the reply for the client.
+    fn end_operation(&self, asked: &Asked, reply: Option<Vec<u8>>, is_kept: bool) -> Reply {
         // First, so that whoever has the reply can ask for the next operation.
         self.shared().running = None;
         if asked.request_id.is_some() {
             self.record(asked, reply.as_ref().filter(|_| is_kept));
         }
         for_client(asked, reply.map_or(Reply::Close, Reply::Send))
+    }
+
+    /// Saves the VM to the files of the client, which are closed at the end in every case. The job
+    /// belongs to no connection.
+    fn save(
+        &self,
+        asked: &Asked,
+        descriptors: Vec<Descriptor>,
+        before: &Summary,
+        send: &mut dyn FnMut(Reply),
+    ) {
+        let begun = catch_unwind(AssertUnwindSafe(|| {
+            self.begin_save(asked, &descriptors, before)
+        }));
+        let begun = match begun {
+            Ok(Ok(Ok(begun))) => begun,
+            Ok(Ok(Err(refused))) => return send(self.end_operation(asked, Some(refused), false)),
+            Ok(Err(TooLong)) | Err(_) => {
+                return send(self.end_operation(asked, self.internal_error(), true));
+            }
+        };
+        let Begun {
+            files,
+            timeout,
+            job,
+            reply,
+        } = begun;
+        send(for_client(asked, reply.map_or(Reply::Close, Reply::Send)));
+        let is_canceled = || job.cancel.load(Ordering::Relaxed);
+        let saved = catch_unwind(AssertUnwindSafe(|| {
+            let progress = &job.progress;
+            self.operator.save(&files, timeout, &is_canceled, progress)
+        }));
+        let ended = match saved {
+            Ok(result) => save::ended(result, is_canceled()),
+            // The panic hook tells the reason.
+            Err(_) => JobEnded::Failed(JobError::new(
+                "Internal",
+                Retry::Never,
+                "TiVisor has a defect; its messages tell more",
+            )),
+        };
+        // Those who learn the end can use the files, and ask for the next operation.
+        drop(descriptors);
+        let now = catch_unwind(AssertUnwindSafe(|| self.status().1.boot));
+        self.shared().running = None;
+        let boot = now.unwrap_or(before.boot);
+        let jobs = self.operator.jobs();
+        jobs.finish(job.number, ended, boot, Instant::now());
+    }
+
+    /// Checks the files and begins the job. The inner error is the reply if that is not possible.
+    fn begin_save<'a>(
+        &self,
+        asked: &Asked,
+        descriptors: &'a [Descriptor],
+        before: &Summary,
+    ) -> Result<Result<Begun<'a>, Vec<u8>>, TooLong> {
+        let refused = |failure| Ok(Err(request::write_failure(&failure, &self.status().1)?));
+        let (
+            Question::Save {
+                state,
+                ram,
+                timeout,
+            },
+            Some(id),
+        ) = (asked.question, &asked.request_id)
+        else {
+            unreachable!("a request without these is refused before");
+        };
+        let files = SaveFiles {
+            state: descriptors[state as usize].file(),
+            ram: descriptors[ram as usize].file(),
+        };
+        if let Err(rejection) = save::check(&files) {
+            return refused(Failure::Rejected(rejection));
+        }
+        let jobs = self.operator.jobs();
+        let total = self.operator.status().ram;
+        let job = match jobs.begin(id, total, before.boot, Instant::now()) {
+            Ok(job) => job,
+            Err(NoJob::Full) => return refused(Failure::TooManyRequests),
+            Err(NoJob::Over) => return refused(Failure::Ending),
+        };
+        // Before the reply, so that whoever repeats the request finds the job. From here on, nothing
+        // may fail, or the job would never end.
+        self.shared().records.begins_job(id, job.number);
+        let reply = jobs.get(job.number);
+        let reply = reply.and_then(|job| request::answer_job(&job, &before.names).ok());
+        Ok(Ok(Begun {
+            files,
+            timeout,
+            job,
+            reply,
+        }))
     }
 
     fn record(&self, asked: &Asked, reply: Option<&Vec<u8>>) {
@@ -397,6 +568,15 @@ impl Answering {
         let last = self.shared().last.clone()?;
         request::write_failure(&Failure::Internal, &last).ok()
     }
+}
+
+/// A save whose job has begun.
+struct Begun<'a> {
+    files: SaveFiles<'a>,
+    timeout: Duration,
+    job: Running,
+    /// `None` because of a defect.
+    reply: Option<Vec<u8>>,
 }
 
 /// Why the VM has not done what it was asked for.

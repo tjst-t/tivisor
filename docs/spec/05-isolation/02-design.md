@@ -120,7 +120,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | ディスクの追加（#34） | 管理 API で記述子を受け取る。`fcntl`（`F_GETFL`）、`lseek`、`fstat` と、直接 I/O の単位を調べる `statx` を許可する。ロックは渡す側が付ける（5.3） |
 | NIC の追加（#34） | 記述子と MTU を、管理 API で受け取る。いまは MTU をソケットで調べているが、制限の後はソケットを作れないためである。`ioctl` の `TUNGETIFF` と `TUNSETVNETHDRSZ` を許可する。いまは、どちらも NIC のある VM の復元だけで許可している |
 | 足した装置を処理するスレッド | 装置用のスレッドの一覧も広げられないので、新しいスレッドを作る。作るのはメインとする。スレッドは、作った側の一覧を引き継ぐので、`api-operation` が作ると、必要な呼び出しを許可できない。どのスレッドで処理するかは、#139 と合わせて決める |
-| 保存（#76） | 記述子を受け取って書く。ファイルは開かない |
+| 保存（#76） | 記述子を受け取って書く。ファイルは開かない。どの VM も後から保存できるので、`--api` があれば、必要な呼び出し（4.1 の `api-operation`）を許可する |
 | 復元（#84、コマンドは #254） | 保存データのファイルは準備のときに開き、解析は制限の後に行う。状態のファイルは `SavedState::read_from_file` で読む（`pread64`）。標準ライブラリの `read` では、許可した長さを超える。コマンドでは、ディレクトリを `O_PATH` で開き、その中の 2 つのファイルを `O_NOFOLLOW` で開く。空きメモリの量も、制限の前に読む。復元する VM だけに、4.1 の呼び出しを許可する（`Uses::restore`） |
 | 直接割り当て（VFIO。#140） | 装置の記述子は、準備のときに開くか、受け取る。VFIO への `ioctl`、`KVM_IRQFD`、記述子を渡す `mmap` を、割り当てを使う VM だけで許可する。**割り当てなしで起動した VM には、後から足せない。** RAM の登録は、リセットのたびに要る。固定できるメモリの上限（`RLIMIT_MEMLOCK`）に当たるかは確かめていない |
 | 変数と TPM の処理との通信（#161、段階 3） | 接続の記述子は、起動用の部品が作って渡す。相手の故障の後は、リセットのときに新しい接続が要る（[D-21](../03-firmware-boot/03-design.md)）。VMM はプロセスもソケットも作れないので、起動用の部品が相手を起動し直し、あらかじめつないだソケットで新しい記述子を渡す。使う呼び出しと担当のスレッドは、#161 と起動用の部品の設計で決める |
@@ -174,7 +174,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | メイン（実行中の制御、終了） | `clone3` と `clone`、`tgkill`（vCPU への通知）、`exit_group`、`ioctl`（`KVM_IOEVENTFD`、`KVM_CHECK_EXTENSION`）、`write`（出力）。`--api` のときは `lstat` と `unlink`（2.2） | 保留した割り込みの送信（下の説明） |
 | `api`、`api-close` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり。`api-close` は共通だけ | |
 | `api-control` | 共通だけ。終了では、`getpid` と `tgkill`（SIGUSR1 で vCPU を止める。VM がなければ、SIGUSR2 で `signals` に頼む） | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。電源ボタンで使う。VM が同時に終わると、装置を片付けることがある。それも、この一覧でできる（テストで確認） |
-| `api-operation` | 共通だけ。停止では、`getpid` と `tgkill`（SIGUSR1 で vCPU を止める） | `api-control` と同じ `ioctl`。VM が同時に終わると、装置を片付けることがある |
+| `api-operation` | 共通だけ。停止では、`getpid` と `tgkill`（SIGUSR1 で vCPU を止める）。保存では、`fstat`、`fcntl`（`F_GETFL`）、`ftruncate`、`pwrite64`、`lseek`、`pread64`、`fsync`、`ioctl`（`KVM_GET_CLOCK`） | `api-control` と同じ `ioctl`。VM が同時に終わると、装置を片付けることがある |
 | `console` | 共通だけ | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。割り込みを使うゲストに文字を渡すとき |
 | `vcpu-N`（実行） | `ioctl`（`KVM_RUN`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`、異常のときの `KVM_GET_REGS` と `KVM_GET_SREGS`）、`getpid`、`tgkill`（SIGUSR1）、`rt_sigaction` | |
 | `vcpu-N`（一時停止、保存） | `ioctl`（`KVM_KVMCLOCK_CTRL`、`KVM_CHECK_EXTENSION`、`KVM_GET_DEVICE_ATTR` と、状態を取得する `KVM_GET_REGS`、`KVM_GET_SREGS2`、`KVM_GET_MSRS`、`KVM_GET_LAPIC`、`KVM_GET_MP_STATE`、`KVM_GET_VCPU_EVENTS`、`KVM_GET_DEBUGREGS`、`KVM_GET_XCRS`、`KVM_GET_XSAVE2`、`KVM_GET_NESTED_STATE`） | |
@@ -224,13 +224,15 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `tgkill` | 自分のプロセスだけ。シグナルは SIGABRT と SIGUSR1、`--api` のときは SIGUSR2 も。`kill` は許可しない |
 | `prctl` | スレッドの名前、メモリの名前、`PR_SET_NO_NEW_PRIVS` だけ |
 | `seccomp` | フラグなしでフィルターを足すことだけ |
-| `fstat`、`lseek`、`preadv` | 復元で始めた VM だけ。RAM のファイルを調べて読む。復元用の `ioctl`（4.1）も、同じ場合だけ許可する。tap の `TUNGETIFF` と `TUNSETVNETHDRSZ` は、復元で始めた、NIC のある VM だけである |
+| `preadv` | 復元で始めた VM だけ。RAM のファイルを読む。復元用の `ioctl`（4.1）も、同じ場合だけ許可する。tap の `TUNGETIFF` と `TUNSETVNETHDRSZ` は、復元で始めた、NIC のある VM だけである |
+| `fstat`、`lseek` | `--api` があるときと、復元で始めた VM だけ。保存データのファイルと、RAM の memfd を調べる |
+| `pwrite64`、`fsync`、`fcntl`（`F_GETFL`） | `--api` があるときだけ。受け取ったファイルに、保存データを書く。記述子では絞れないので、乗っ取られたプロセスは、開いているほかのファイルにも書ける。書き込めるディスクには `pwritev2` で前から書けるので、できることはほとんど増えない |
 | `read` | 長さが 8 のときだけ。通知（eventfd）を読む |
 | `write` | 条件なし。`output` が書き込む記述子の番号は、起動のたびに違い、乗っ取られたプロセスはどの番号も使えるためである |
 | `fcntl` | 使っている操作だけ |
 | `rseq`、`set_robust_list` | 許可する。一覧を引き継ぐスレッドは、開始のときに使う |
 | `pause` | 許可する。2 つのスレッドが同時にプロセスを終えるときに使う（4.1） |
-| `openat`、`getcwd`、`readlink`、`statx` | `EACCES` を返す。ライブラリが調べるだけの呼び出しで、VM を終わらせないためである。例外は 2.2 と 3.3。標準ライブラリの `metadata()` は、`statx` が `EACCES` なら C ライブラリの `fstat()` を使う（実測）。新しく起動した VM では `fstat` を許可していないので、制限の後に `metadata()` を呼ぶと SIGSYS で終わる。復元した VM では `fstat` を許可するが、C ライブラリが別の呼び出しを使うことがあるので、`metadata()` は使わない（4.1） |
+| `openat`、`getcwd`、`readlink`、`statx` | `EACCES` を返す。ライブラリが調べるだけの呼び出しで、VM を終わらせないためである。例外は 2.2 と 3.3。標準ライブラリの `metadata()` は、`statx` が `EACCES` なら C ライブラリの `fstat()` を使う（実測）。`--api` も復元も使わない VM では `fstat` を許可していないので、制限の後に `metadata()` を呼ぶと SIGSYS で終わる。ほかの VM では `fstat` を許可するが、C ライブラリが別の呼び出しを使うことがあるので、`metadata()` は使わない（4.1） |
 | 一覧にないもの | プロセスを SIGSYS で終える。D-35 と同じ |
 
 - 許可しないものの例：`execve`、`socket`、`connect`、`ptrace`、`process_vm_readv`、`bpf`、`io_uring_setup`、`unshare`、`mount`。
@@ -251,7 +253,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `api-close` | 共通の一覧だけ |
 | `console` | 共通の一覧に、`Allowed::add_serial_input`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）を足す。シリアルの入力をゲストに渡すだけで、ソケットには触れない |
 | `api-control` | 共通の一覧に、`getpid`、`tgkill`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING` を足す。`tgkill` のシグナルは、SIGUSR1 と、`signals` に終了を頼む SIGUSR2 である。`exit_group` と、ソケットを消す呼び出しは入れない（2.2） |
-| `api-operation` | `api-control` の一覧から SIGUSR2 を除いたもの（停止と再開。#149）。保存では、書き出しに使う `fstat`（C ライブラリの `fstat()` は、版によって `newfstatat` を呼ぶとされるので、`SYS_fstat` を直接呼ぶ）、`fcntl`（`F_GETFL`）、`lseek`、位置を指定した読み書き、`ftruncate`、`fsync`、`fdatasync` を足す予定で、#76 で実測して決める |
+| `api-operation` | `api-control` の一覧から SIGUSR2 を除いたもの（停止と再開。#149）に、保存（#76）で使う `fstat`、`fcntl`（`F_GETFL`）、`ftruncate`、`pwrite64`、`fsync`、`lseek`、`pread64`、`ioctl`（`KVM_GET_CLOCK`）を足す。`fstat` は、C ライブラリの `fstat()` が版によって `newfstatat` を呼ぶとされるので、`SYS_fstat` を直接呼ぶ（`open_file.rs`） |
 
 ### 4.4 フィルターの負担
 
@@ -373,7 +375,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | 一覧の不足がない | 全統合テストを、制限を付けて実行する |
 | 使えない環境での動作 | seccomp と Landlock を、それぞれ使えないカーネルの応答にして、2.3 のとおりになることを調べる |
 
-保存と装置の追加のテストは、それぞれの項目（#76、#34）で、制限を付けて行う。復元は `tests/restore_machine.rs` と、`tivisor restore` を実行する `tests/restore_command.rs`、`tests/restore_disk.rs` で、制限を付けて行う（#84、#254）。
+保存は、`tests/api/save.rs` と `run/defects/end.rs` で、制限を付けた `tivisor run` に対して行う（#76）。装置の追加のテストは、#34 で、制限を付けて行う。復元は `tests/restore_machine.rs` と、`tivisor restore` を実行する `tests/restore_command.rs`、`tests/restore_disk.rs` で、制限を付けて行う（#84、#254）。
 
 - **リセットの 1,000 回は、管理する側からのリセットで行う。** ゲストが起こすリセットは、続くと約 1 秒に 1 回に抑えられる（D-28）ためである。
 - `PR_SET_DUMPABLE` を 0 にすると、テストから `/proc/<番号>/io`、`maps`、`fd` を読めなくなる。このため、ディスクの要求が進んでいることは `disk` のスレッドの CPU 時間で、アリーナの数は `VmSize` の差で、記述子の数は `/proc/<番号>/fd` の `st_size` で調べる。
@@ -396,13 +398,13 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 
 ## 9. 確かめていないこと
 
-環境が要るものは #171、保存は #76、直接割り当ては #140 で確かめる。
+環境が要るものは #171、直接割り当ては #140 で確かめる。
 
 - Linux 6.12 と、その glibc での動作。Landlock の ABI は文書で確かめただけである。
 - AMD のホスト。
 - ブロックデバイスを使う VM を、制限の中で動かすこと。tap を使う VM は、Ubuntu の通信とオフロードの変更（`TUNSETOFFLOAD`）を含めて確かめた（`scripts/try-ubuntu.sh`）。
 - 5.1 の systemd の設定と、Docker などのコンテナの中での動作。
-- 保存の経路全体で使うシステムコール。復元は、`tivisor restore` に管理 API、コンソール、ディスクを付けて確かめた。
+- NIC のある VM を、管理 API から保存すること。保存は、ディスクのある VM と、ない VM で、成功、失敗、取り消し、保存中のリセットと終了を、制限の中で確かめた（`tests/api/save.rs`、`run/defects/end.rs`）。
 - ホストの本当の root での起動。特に、2.1 の手順 5 の順序によって、`/proc/self/pagemap` から物理アドレスが見えなくなること。非特権のコンテナの中の root では、2026-12-25 に、Linux 7.0 と `3804675` のソースで次のことを確かめた。
   - root の警告が出て、VM が起動した。SIGTERM で終わると終了コードは 143 で、API のソケットは残らなかった。
   - すべてのスレッドで、5 種類のケイパビリティ（`CapInh`、`CapPrm`、`CapEff`、`CapBnd`、`CapAmb`）がどれも 0、`NoNewPrivs` が 1 だった。seccomp のフィルターは、メインスレッドで 2 個、ほかのスレッドで 3 個だった。
