@@ -1466,13 +1466,17 @@ mod tests {
     /// The firmware would find disks without a list too, so its output does not show a missing one.
     #[test]
     fn the_firmware_gets_the_slots_of_all_disks() {
-        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let name = format!("tivisor-slots-{}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        std::fs::write(&file, b"any content").unwrap();
         let files = BootFiles::Firmware(ArgumentFile::find(file.as_ref()).unwrap());
-        let Ok(BootSource::Firmware(firmware)) = files.read(&[], 256 << 20, vec![2, 3, 4]) else {
+        let source = files.read(&[], 256 << 20, vec![2, 3, 4]);
+        std::fs::remove_file(&file).unwrap();
+        let Ok(BootSource::Firmware(firmware)) = source else {
             panic!("not a firmware");
         };
         assert_eq!(firmware.boot_order, [2, 3, 4]);
-        assert_eq!(firmware.image, std::fs::read(file).unwrap());
+        assert_eq!(firmware.image, b"any content");
     }
 
     #[test]
