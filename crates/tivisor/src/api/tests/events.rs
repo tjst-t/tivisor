@@ -1,10 +1,15 @@
 //! `Subscribe`, with events that only the test has caused.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
+
 use super::vm::{VM, asked, at, check, decide, fields, read as read_reply, running, status, text};
 use super::*;
 use crate::api::control::Reply;
 use crate::api::events::{MAX_EVENTS, MAX_SIZE};
 use crate::api::request::{Asked, Question};
+use crate::api::server::MAX_LASTING;
 use crate::api::{EndReason, Vm, warning_text};
 use crate::bars::BarId;
 use crate::clock::ClockStatus;
@@ -548,16 +553,18 @@ fn a_subscription_is_checked_before_it_begins() {
     let oneway = SUBSCRIBE.replacen('{', r#"{"oneway":true,"#, 1);
     assert_eq!(ask(&oneway, false), Answer::Nothing);
 
-    for (instance, after, has_descriptors, expected) in [
-        (None, None, false, None),
-        (Some("00ff"), Some(0), false, None),
+    for (instance, after, has_room, has_descriptors, expected) in [
+        (None, None, true, false, None),
+        (Some("00ff"), Some(0), true, false, None),
         // The order of 6.4. The numbers of another process mean nothing here.
-        (Some("00fe"), Some(1), true, Some("OtherInstance")),
-        (Some("00ff"), Some(1), true, Some("InvalidParameter")),
-        (None, Some(0), true, Some("DescriptorRejected")),
+        (Some("00fe"), Some(1), false, true, Some("OtherInstance")),
+        (Some("00ff"), Some(1), false, true, Some("InvalidParameter")),
+        (None, Some(0), false, true, Some("TooManyConnections")),
+        (None, Some(0), true, true, Some("DescriptorRejected")),
     ] {
         let asked = Asked {
             instance: instance.map(str::to_owned),
+            has_room,
             has_descriptors,
             ..question(after)
         };
@@ -683,7 +690,8 @@ fn only_what_a_subscriber_gets_soon_is_waited_for() {
     assert!(pair.connection.is_answering(&events));
 }
 
-/// A server whose VM has these events.
+/// A server whose VM has these events. The time for a subscriber that takes nothing is longer than
+/// usual, because the host can be busy.
 fn serve(events: &Events) -> Running {
     let events = events.clone();
     let sequence = events.clone();
@@ -692,7 +700,11 @@ fn serve(events: &Events) -> Running {
         ..status(Vm::Created(running()))
     });
     operator.events = events;
-    Running::with_operator(0, Limits::DEFAULT, answer, operator)
+    let limits = Limits {
+        events: TIMEOUT,
+        ..Limits::DEFAULT
+    };
+    Running::with_operator(0, limits, answer, operator)
 }
 
 /// The next reply of a subscriber.
@@ -771,35 +783,185 @@ fn a_refused_subscription_leaves_the_connection_usable() {
     assert_eq!(next(&mut client), received([], 0));
 }
 
-/// There is no event, so only the end of the connection can tell it. Otherwise 16 clients that come
-/// and go would use up all connections.
+/// Ends the connection. A close alone would not do that at once if another test has just started a
+/// process, because that one can still have the connection.
+fn leave(client: &UnixStream) {
+    client.shutdown(std::net::Shutdown::Both).unwrap();
+}
+
+/// There is no event, so only the end of the connection can tell it. Otherwise clients that come and
+/// go would use up all connections.
 #[test]
 fn a_subscriber_that_is_gone_makes_room_for_others() {
     let events = Events::default();
     let server = serve(&events);
     for _ in 0..3 {
-        let clients: Vec<_> = (0..MAX_CONNECTIONS)
-            .map(|_| {
-                // The server may not have noticed yet that the last ones are gone.
-                let start = Instant::now();
-                loop {
-                    let mut client = server.connect();
-                    let sent = client.write_all(&terminated(SUBSCRIBE));
-                    if let Ok(Some(first)) = sent.and_then(|()| receive_reply(&mut client)) {
-                        assert_eq!(take_apart(&first).0, received([], 0));
-                        break client;
-                    }
-                    assert!(start.elapsed() < TIMEOUT);
-                    thread::sleep(MS);
-                }
-            })
-            .collect();
-        assert!(is_closed(&mut server.connect()));
-        // Also with something that the server has not read.
+        let clients = [0; MAX_LASTING].map(|_| follow(&server));
         for mut client in clients {
+            // Also with something that the server has not read.
             client.write_all(b"more").unwrap();
+            leave(&client);
         }
     }
+}
+
+/// However many follow the events, an operator can still ask for something else.
+#[test]
+fn some_connections_are_left_for_short_requests() {
+    let events = Events::default();
+    let server = serve(&events);
+    let mut others = [0; 4].map(|_| server.connect());
+    for client in &mut others {
+        // There is no such event, so these are no subscribers either.
+        let refused = call(client, &subscribe(r#"{"after":1}"#)).unwrap().unwrap();
+        let error = "org.varlink.service.InvalidParameter";
+        assert_eq!(read_reply(&refused).0.as_deref(), Some(error));
+    }
+    let mut clients = [0; MAX_LASTING].map(|_| follow(&server));
+    for client in &mut others {
+        for _ in 0..2 {
+            let refused = call(client, SUBSCRIBE).unwrap().unwrap();
+            let (error, parameters) = read_reply(&refused);
+            assert_eq!(error, Some(format!("{VM}.TooManyConnections")));
+            check(fields("error", "TooManyConnections"), Some(&parameters));
+            // It is no subscriber, so it can go on.
+            assert_eq!(call(client, INFO).unwrap(), Some(reply(INFO)));
+        }
+    }
+    // One place is free now, because those that were refused do not count.
+    let (gone, clients) = clients.split_first_mut().unwrap();
+    leave(gone);
+    let first = call(&mut others[0], SUBSCRIBE).unwrap().unwrap();
+    assert_eq!(take_apart(&first).0, received([], 0));
+    let refused = call(&mut others[1], SUBSCRIBE).unwrap().unwrap();
+    let error = format!("{VM}.TooManyConnections");
+    assert_eq!(read_reply(&refused).0, Some(error));
+    events.add(0, &Event::Paused, &[]);
+    for client in clients.iter_mut().chain(&mut others[..1]) {
+        assert_eq!(next(client), received([1], 1));
+    }
+}
+
+static IS_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// The server does nothing else from this request until the test changes `IS_BUSY` back.
+const WAIT: &str = "wait";
+
+fn answer_or_wait(message: &[u8], has_descriptors: bool) -> Answer {
+    if message != WAIT.as_bytes() {
+        return answer(message, has_descriptors);
+    }
+    IS_BUSY.store(true, Ordering::SeqCst);
+    while IS_BUSY.load(Ordering::SeqCst) {
+        thread::park_timeout(MS);
+    }
+    Answer::Nothing
+}
+
+/// Until the server does nothing else because of [`WAIT`].
+fn wait_until_busy() {
+    let start = Instant::now();
+    while !IS_BUSY.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(MS);
+    }
+}
+
+/// The server can learn both at the same time.
+#[test]
+fn a_request_after_the_end_of_a_subscriber_has_room() {
+    let operator = Fake::new(|| status(Vm::Creating));
+    let events = operator.events.clone();
+    let server = Running::with_operator(0, Limits::DEFAULT, answer_or_wait, operator);
+    // The first one has the first place.
+    let mut client = server.connect();
+    assert_eq!(call(&mut client, INFO).unwrap(), Some(reply(INFO)));
+    let mut clients = [0; MAX_LASTING].map(|_| follow(&server));
+    let mut other = server.connect();
+    other.write_all(&terminated(WAIT)).unwrap();
+    wait_until_busy();
+    leave(clients.last().unwrap());
+    client.write_all(&terminated(SUBSCRIBE)).unwrap();
+    IS_BUSY.store(false, Ordering::SeqCst);
+    assert_eq!(next(&mut client), received([], 0));
+
+    // The server sends an event to the subscribers, and then does this request before it looks at
+    // the subscribers again.
+    let mut last = server.connect();
+    other.write_all(&terminated(WAIT)).unwrap();
+    wait_until_busy();
+    events.add(0, &Event::Paused, &[]);
+    last.write_all(&terminated(WAIT)).unwrap();
+    IS_BUSY.store(false, Ordering::SeqCst);
+    wait_until_busy();
+    assert_eq!(next(&mut clients[0]), received([1], 1));
+    leave(&clients[0]);
+    let mut client = other;
+    client.write_all(&terminated(SUBSCRIBE)).unwrap();
+    IS_BUSY.store(false, Ordering::SeqCst);
+    assert_eq!(next(&mut client), received([], 1));
+
+    // The same, but nobody has gone. One subscriber has only begun to read again.
+    let failed = Event::DeviceFailed {
+        slot: 1,
+        error: "x".repeat(1000),
+    };
+    // More than the sockets can hold.
+    (0..2_000).for_each(|_| events.add(0, &failed, &names()));
+    while next(&mut client).next < 2_001 {}
+    let mut other = server.connect();
+    assert_eq!(call(&mut other, INFO).unwrap(), Some(reply(INFO)));
+    last.write_all(&terminated(WAIT)).unwrap();
+    wait_until_busy();
+    other.write_all(&terminated(WAIT)).unwrap();
+    IS_BUSY.store(false, Ordering::SeqCst);
+    wait_until_busy();
+    let slow = &mut clients[1];
+    slow.set_nonblocking(true).unwrap();
+    let end = slow.read_to_end(&mut Vec::new()).unwrap_err();
+    assert_eq!(end.kind(), ErrorKind::WouldBlock);
+    last.write_all(&terminated(SUBSCRIBE)).unwrap();
+    IS_BUSY.store(false, Ordering::SeqCst);
+    let refused = receive_reply(&mut last).unwrap().unwrap();
+    let error = format!("{VM}.TooManyConnections");
+    assert_eq!(read_reply(&refused).0, Some(error));
+}
+
+/// Until it is known whether a request is refused, it counts. Otherwise too many could be accepted.
+#[test]
+fn requests_without_an_answer_need_room_too() {
+    let (sender, asked) = channel();
+    let gate = Arc::new(Mutex::new(()));
+    let for_status = Arc::clone(&gate);
+    let operator = Fake::new(move || {
+        let _ = sender.send(());
+        drop(for_status.lock());
+        status(Vm::Creating)
+    });
+    let server = Running::with_operator(0, Limits::DEFAULT, answer, operator);
+    let _clients = [0; MAX_LASTING - 1].map(|_| follow(&server));
+    let closed = gate.lock().unwrap();
+    // The thread that decides about the subscribers waits for the test.
+    let mut busy = server.connect();
+    busy.write_all(&terminated(&format!(r#"{{"method":"{VM}.GetStatus"}}"#)))
+        .unwrap();
+    asked.recv_timeout(TIMEOUT).unwrap();
+    let mut others = [0; 2].map(|_| server.connect());
+    for client in &mut others {
+        client.write_all(&terminated(SUBSCRIBE)).unwrap();
+    }
+    // The other thread replies to this. It has seen the requests before the second one.
+    let mut info = server.connect();
+    for _ in 0..2 {
+        assert_eq!(call(&mut info, INFO).unwrap(), Some(reply(INFO)));
+    }
+    drop(closed);
+    let replies = others.map(|mut client| {
+        let reply = receive_reply(&mut client).unwrap().unwrap();
+        read_reply(&reply).0
+    });
+    let accepted = replies.iter().filter(|error| error.is_none()).count();
+    assert_eq!(accepted, 1, "{replies:?}");
 }
 
 #[test]
@@ -815,12 +977,12 @@ fn a_subscriber_that_only_receives_still_gets_events() {
     }
 }
 
-/// 16 subscribers read nothing. Nobody who adds an event waits, also at the end.
+/// Most subscribers read nothing. Nobody who adds an event waits, also at the end.
 #[test]
 fn subscribers_that_read_nothing_stop_nobody() {
     let events = Events::default();
     let server = serve(&events);
-    let mut stuck: Vec<_> = (0..MAX_CONNECTIONS - 2).map(|_| follow(&server)).collect();
+    let mut stuck: Vec<_> = (1..MAX_LASTING).map(|_| follow(&server)).collect();
     let mut reader = follow(&server);
     let mut other = server.connect();
     let failed = Event::DeviceFailed {

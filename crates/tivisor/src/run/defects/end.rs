@@ -205,6 +205,8 @@ enum Moment {
     Running,
     /// The same with a disk that the guest can write to.
     RunningWithDisk,
+    /// The same after a reset, so this is the second VM.
+    ResetWithDisk,
     Paused,
     /// The same with a disk that the guest can write to.
     PausedWithDisk,
@@ -239,7 +241,7 @@ enum Step {
 }
 use Moment::{
     Creating, CreatingAndMainIsFirst, Decided, Ending, EndingAndMainIsFirst, Paused,
-    PausedWithDisk, Pausing, Resetting, Resuming, Running, RunningWithDisk,
+    PausedWithDisk, Pausing, ResetWithDisk, Resetting, Resuming, Running, RunningWithDisk,
 };
 use Step::{RightKernel, Signal, Terminate, WrongKernel};
 
@@ -262,6 +264,7 @@ const ENDING: &str = r#""state":"running","activity":"ending""#;
 const PAUSED_AND_ENDING: &str = r#""state":"paused","activity":"ending""#;
 const SHUTTING_DOWN: &str = r#""state":"running","activity":"shutting_down""#;
 const BY_API: &str = "the VM was ended through the API";
+const BY_INT: &str = "SIGINT ended the VM";
 const BY_TERM: &str = "SIGTERM ended the VM";
 const WITHOUT_GUEST: &str = "SIGTERM ended the VM, without waiting for the guest";
 const RESTARTED: &str = "the VM was restarted 1 times";
@@ -283,7 +286,7 @@ const CASES: &[Case] = &[
         &[Signal(INT, None)],
         130,
         "signals",
-        &["SIGINT ended the VM"],
+        &[BY_INT],
     ),
     case(
         Creating,
@@ -293,14 +296,7 @@ const CASES: &[Case] = &[
         "signals",
         &[BY_API],
     ),
-    case(
-        Creating,
-        Waits,
-        &[WrongKernel],
-        1,
-        "main",
-        &["error: cannot start the VM: "],
-    ),
+    case(Creating, Waits, &[WrongKernel], 1, "main", &[NOT_STARTED]),
     //
     case(Running, TurnsOff, &[], 0, "main", &[]),
     case(
@@ -337,6 +333,22 @@ const CASES: &[Case] = &[
         143,
         "signals",
         &["SIGTERM: waiting up to ", WITHOUT_GUEST],
+    ),
+    case(
+        RunningWithDisk,
+        Waits,
+        &[Signal(INT, Some(SHUTTING_DOWN)), Terminate(ENDING)],
+        130,
+        "main",
+        &["SIGINT: waiting up to ", BY_INT],
+    ),
+    case(
+        ResetWithDisk,
+        Waits,
+        &[Signal(TERM, Some(SHUTTING_DOWN)), Terminate(ENDING)],
+        143,
+        "main",
+        &[RESTARTS_BY_API, "SIGTERM: waiting up to ", BY_TERM],
     ),
     //
     case(
@@ -565,6 +577,7 @@ const CASES: &[Case] = &[
         &[FAILED],
     ),
 ];
+const NOT_STARTED: &str = "error: cannot start the VM: ";
 const FAILED: &str = "error: the VM cannot continue: the thread of vCPU 0 panicked";
 const MAIN_PANICKED: &str =
     "error in TiVisor: thread 'run::defects::end::process_that_ends' panicked";
@@ -659,7 +672,7 @@ fn check_case(i: usize, case: &Case) {
     files.add(MOMENT, format!("{moment:?}").as_bytes());
     if !matches!(
         moment,
-        RunningWithDisk | PausedWithDisk | Pausing | Resuming
+        RunningWithDisk | ResetWithDisk | PausedWithDisk | Pausing | Resuming
     ) {
         fs::remove_file(files.0.join("disk")).unwrap();
     }
@@ -723,6 +736,14 @@ fn check_case(i: usize, case: &Case) {
             wait_for_mark();
         }
         (RunningWithDisk, _) => wait_for_guest(&socket),
+        (ResetWithDisk, _) => {
+            wait_for_status(&socket, r#""state":"running""#);
+            let reply = ask(&socket, "Reset").unwrap();
+            assert!(reply.starts_with(r#"{"parameters""#), "{name}: {reply}");
+            let next = r#""state":"running","pause_reasons":[],"boot":1,"#;
+            wait_for_status(&socket, next);
+            wait_for_guest(&socket);
+        }
         _ => wait_for_status(&socket, r#""state":"running""#),
     }
     for step in case.steps {
@@ -775,7 +796,7 @@ fn check_case(i: usize, case: &Case) {
     ];
     left.retain(|line| !others.iter().any(|other| line.contains(other)));
     assert_eq!(left, [""; 0], "{name}: {errors}");
-    check_events(&name, case, &events.join().unwrap());
+    check_events(&name, case, &events.join().unwrap(), &errors);
 }
 
 /// Follows the events until the process closes the connection.
@@ -817,9 +838,10 @@ fn open_subscription(socket: &Path) -> BufReader<UnixStream> {
     client
 }
 
-/// The last event tells how the process ends, and there is only one of these.
+/// The last event tells how the process ends, and there is only one of these. `errors` are the
+/// messages of the process.
 #[track_caller]
-fn check_events(name: &str, case: &Case, replies: &[String]) {
+fn check_events(name: &str, case: &Case, replies: &[String], errors: &str) {
     let all = replies.concat();
     let count = |text: &str| all.matches(text).count();
     let reason = match case.code {
@@ -833,11 +855,30 @@ fn check_events(name: &str, case: &Case, replies: &[String]) {
     let (_, end) = last.rsplit_once(r#""kind":"#).unwrap();
     let expected = format!(r#""ended","code":"{reason}""#);
     assert!(end.starts_with(&expected), "{name}: {last}");
-    assert_eq!(
-        end.contains(r#""message":""#),
-        !matches!(case.code, 0),
-        "{name}: {last}"
-    );
+    // It tells the same as the first line of the message, without the advice for the user of the
+    // command, which is on the next one.
+    let message = end.split_once(r#""message":""#).map(|(_, message)| {
+        let (message, _) = message.rsplit_once(r#""}]"#).unwrap();
+        message
+    });
+    let error = |start| {
+        let lines = errors.lines().filter_map(|line| line.split_once(start));
+        lines.map(|(_, error)| error).next().unwrap()
+    };
+    let expected = match case.code {
+        0 => None,
+        130 => Some(BY_INT),
+        143 => Some(BY_TERM),
+        1 => Some(error(NOT_STARTED)),
+        // The rest is a backtrace, or the thread stops before it.
+        _ => {
+            let message = message.unwrap();
+            let is_known = errors.contains(message) || message == "the main thread panicked";
+            assert!(is_known, "{name}: {last}");
+            Some(message)
+        }
+    };
+    assert_eq!(message, expected, "{name}");
     // Only the last reply is not followed by another one.
     assert_eq!(
         count(r#""continues":true"#),
@@ -851,14 +892,30 @@ fn check_events(name: &str, case: &Case, replies: &[String]) {
         rest[..end].parse::<usize>().unwrap()
     });
     assert!(sequences.eq(1..=count(r#""sequence":"#)), "{name}: {all}");
-    let asks_guest = case.messages.iter().any(|m| m.contains("waiting up to"));
-    let kind = r#""kind":"shutting_down","code":"sigterm""#;
-    assert_eq!(count(kind), usize::from(asks_guest), "{name}: {all}");
-    assert_eq!(
-        count(r#""kind":"shutting_down""#),
-        count(kind),
-        "{name}: {all}"
+    // Both events are about the VM that ends. No case has more than one reset.
+    let is_reset = |message: &&str| [RESTARTS, RESTARTS_BY_API].contains(message);
+    let boot = case.messages.iter().filter(|m| is_reset(m)).count();
+    let has_boot = |start: &str| start.ends_with(&format!(r#""boot":{boot},"#));
+    assert!(
+        has_boot(last.rsplit_once(r#""kind":"#).unwrap().0),
+        "{name}: {last}"
     );
+    let shutting_down: Vec<_> = all.split(r#""kind":"shutting_down","#).collect();
+    for (before, after) in shutting_down.iter().zip(&shutting_down[1..]) {
+        assert!(has_boot(before), "{name}: {all}");
+        let first = case.steps.iter().find_map(|step| match step {
+            Signal(signal, _) => Some(*signal),
+            _ => None,
+        });
+        let code = match first {
+            Some(INT) => r#""code":"sigint"}"#,
+            _ => r#""code":"sigterm"}"#,
+        };
+        assert!(after.starts_with(code), "{name}: {all}");
+    }
+    let asks_guest = case.messages.iter().any(|m| m.contains("waiting up to"));
+    let count_of_requests = shutting_down.len() - 1;
+    assert_eq!(count_of_requests, usize::from(asks_guest), "{name}: {all}");
     let resets = usize::from(case.messages.contains(&RESTARTS));
     assert_eq!(
         count(r#""kind":"reset","code":"guest""#),
@@ -870,7 +927,8 @@ fn check_events(name: &str, case: &Case, replies: &[String]) {
 /// The VM and the others go on, and the process does not wait for long at its end.
 #[test]
 fn subscribers_that_read_nothing_stop_nobody() {
-    // On a busy host, everything can take longer.
+    // On a busy host, everything can take longer. After 60 seconds, the API gives up the clients, and
+    // there is nobody to wait for any more. Another attempt follows in both cases.
     let is_fast = (0..10).any(|i| {
         let files = Files::new(&format!("many-events-{i}"), &boot::bzimage(reset_once()));
         fs::remove_file(files.0.join("disk")).unwrap();
@@ -879,7 +937,7 @@ fn subscribers_that_read_nothing_stop_nobody() {
         let (_directory, socket) = add_socket(&files);
         let name = "run::defects::end::process_with_many_events";
         let (mut process, _lines, errors) = files.start_test(name, false);
-        let mut stuck: Vec<_> = (0..14).map(|_| open_subscription(&socket)).collect();
+        let mut stuck: Vec<_> = (0..12).map(|_| open_subscription(&socket)).collect();
         write_to_reader(&kernel, &boot::bzimage(reset_once()));
         // There is little room for more connections. While another test starts a process, that one
         // can have the last connections too, so the VMM does not see that they are closed.
@@ -926,7 +984,10 @@ fn subscribers_that_read_nothing_stop_nobody() {
         let mut late = stuck.pop().unwrap();
         let reply = loop {
             let mut reply = Vec::new();
-            late.read_until(0, &mut reply).unwrap();
+            if late.read_until(0, &mut reply).unwrap() == 0 {
+                println!("the API has given up the client");
+                return false;
+            }
             let reply = String::from_utf8(reply).unwrap();
             if reply.contains(r#""missed":true"#) {
                 break reply;
@@ -944,7 +1005,11 @@ fn subscribers_that_read_nothing_stop_nobody() {
         wait_for_more("boot", boot + 2);
 
         let start = Instant::now();
-        ask("Terminate");
+        // There can be no reply if the host is busy, because the process does not wait for long.
+        while self::ask(&socket, "Terminate").is_err() && socket.exists() {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::sleep(Duration::from_millis(1));
+        }
         let code = process.wait().code();
         let took = start.elapsed();
         let errors = errors.join().unwrap();
@@ -958,10 +1023,12 @@ fn subscribers_that_read_nothing_stop_nobody() {
             assert!(!all.contains(r#""kind":"ended""#), "{errors}");
         }
         println!("{took:?}");
-        assert!(took >= Duration::from_secs(1), "{took:?}");
-        took < Duration::from_secs(5)
+        (Duration::from_secs(1)..Duration::from_secs(5)).contains(&took)
     });
-    assert!(is_fast, "the process waits for the clients");
+    assert!(
+        is_fast,
+        "the process does not wait for the clients, or too long"
+    );
 }
 
 /// The process ends with 0, so the status must not look like a failure. This takes 30 seconds, until

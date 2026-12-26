@@ -21,6 +21,12 @@ use crate::virtio::Signal;
 
 /// How many connections there can be at the same time.
 pub(super) const MAX_CONNECTIONS: usize = 16;
+/// How many of these can last until the VM ends ([`Question::is_lasting`]). The others are always
+/// left for short requests. Otherwise forgotten subscribers could prevent that an operator ends the
+/// VM.
+///
+/// [`Question::is_lasting`]: request::Question::is_lasting
+pub(super) const MAX_LASTING: usize = 12;
 /// How long no connection is accepted after the host could not create one, for example because
 /// the process has too many descriptors. The next attempt would only fail again.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -255,8 +261,9 @@ impl Epoll {
         }
     }
 
-    /// Waits for events, but not longer than `timeout`. Returns whom they are for.
-    fn wait(&self, timeout: Option<Duration>) -> impl Iterator<Item = u64> + use<> {
+    /// Waits for events, but not longer than `timeout`. Returns whom they are for, and whether that
+    /// client has gone.
+    fn wait(&self, timeout: Option<Duration>) -> impl Iterator<Item = (u64, bool)> + use<> {
         // Also for the listener and the signal.
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; MAX_CONNECTIONS + 2];
         // SAFETY: the buffer is valid for the given number of events.
@@ -272,7 +279,7 @@ impl Epoll {
         events
             .into_iter()
             .take(count.max(0) as usize)
-            .map(|e| e.u64)
+            .map(|e| (e.u64, e.events & GONE != 0))
     }
 }
 
@@ -292,6 +299,8 @@ struct Client {
     events: u32,
     /// Somebody waits for the reply that it has begun.
     is_awaited: bool,
+    /// It is one of the [`MAX_LASTING`], or has asked for that and has no answer yet.
+    is_lasting: bool,
 }
 
 /// Whether the next connection can be accepted.
@@ -322,7 +331,7 @@ impl Serving {
         while !self.closing.load(Ordering::Acquire) {
             let mut has_event = [false; MAX_CONNECTIONS];
             let mut is_connected = false;
-            for id in self.epoll.wait(self.timeout()) {
+            for (id, _) in self.epoll.wait(self.timeout()) {
                 match id {
                     WAKE => self.wake.clear(),
                     LISTENER => is_connected = true,
@@ -394,24 +403,58 @@ impl Serving {
                 Next::Readable(_) => libc::EPOLLIN as u32,
                 Next::Writable(_) => libc::EPOLLOUT as u32,
                 Next::Event => GONE,
+                // Also between two events, or it would keep its place until it has looked for the
+                // next one, see `has_room`.
+                Next::Now if client.is_lasting => GONE,
                 Next::Now | Next::At(_) | Next::Answered => 0,
             };
             let old = mem::replace(&mut client.events, events);
             client.next = next;
             let file = client.connection.as_fd();
-            if self.epoll.change(file, id as u64, old, events).is_err() {
-                return false;
-            }
-            // At the end, because a connection that waits for an answer must not be closed.
-            match client.connection.take_question() {
-                Some(question) => self.asking.ask(id, question).is_ok(),
-                None => true,
-            }
+            self.epoll.change(file, id as u64, old, events).is_ok()
         });
-        if !is_open {
+        // At the end, because a connection that waits for an answer must not be closed.
+        if !(is_open && self.ask(id)) {
             // This also removes it from `epoll`, because nobody else has the descriptor.
             self.clients[id] = None;
         }
+    }
+
+    /// Passes on what the other thread has to answer, if there is something. Returns `false` if
+    /// that thread is gone.
+    fn ask(&mut self, id: usize) -> bool {
+        let client = self.clients[id].as_mut();
+        let Some(mut asked) = client.and_then(|client| client.connection.take_question()) else {
+            return true;
+        };
+        if asked.question.is_lasting() {
+            asked.has_room = self.has_room();
+            if let Some(client) = &mut self.clients[id] {
+                client.is_lasting = asked.has_room;
+            }
+        }
+        self.asking.ask(id, asked).is_ok()
+    }
+
+    /// Whether one more connection can last. One that has gone before the request must not count,
+    /// so this looks again if there seems to be no room.
+    fn has_room(&mut self) -> bool {
+        let count = |clients: &[Option<Client>]| {
+            let clients = clients.iter().flatten();
+            clients.filter(|client| client.is_lasting).count()
+        };
+        if count(&self.clients) < MAX_LASTING {
+            return true;
+        }
+        for (id, is_gone) in self.epoll.wait(Some(Duration::ZERO)) {
+            // Not the listener and the signal.
+            if let Some(client) = self.clients.get_mut(id as usize)
+                && is_gone
+            {
+                client.take_if(|client| client.is_lasting);
+            }
+        }
+        count(&self.clients) < MAX_LASTING
     }
 
     /// Gives the connection the answer that it waits for. Until then, it cannot be closed, so this
@@ -421,6 +464,8 @@ impl Serving {
             return;
         };
         let (limits, now) = (&self.shared.limits, Instant::now());
+        // If it was refused, it can still ask for something else.
+        client.is_lasting &= matches!(reply, Reply::Subscribe(_));
         match reply {
             Reply::Send(reply) => client.connection.reply(reply, limits, now),
             Reply::Subscribe(position) => client.connection.subscribe(position),
@@ -486,6 +531,7 @@ impl Serving {
                 next: Next::Now,
                 events: 0,
                 is_awaited: false,
+                is_lasting: false,
             });
         }
     }

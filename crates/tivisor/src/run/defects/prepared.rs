@@ -144,3 +144,23 @@ fn nobody_changes_a_vm_after_a_signal() {
     source.terminate();
     assert_eq!(main.join().unwrap(), Ok(End::Requested));
 }
+
+/// The advice is for the user of the command. The clients of the API have other ways to change it.
+#[test]
+fn the_reason_of_a_vm_that_did_not_start_has_no_advice() {
+    let machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+    let (reader, writer) = io::pipe().unwrap();
+    let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+    let interruption = Mutex::<Interruption>::default();
+    let result = Err("the reason\nhint: the advice".into());
+    lock(&interruption).report_end(&machine.handle(), result, &messages);
+    assert_eq!(lock(&interruption).end_message(), Some("the reason"));
+    assert_eq!(finish(&interruption, None, &messages, TIMEOUT), Some(1));
+    let mut text = [0; 4096];
+    let length = (&reader).read(&mut text).unwrap();
+    let text = String::from_utf8_lossy(&text[..length]);
+    assert!(
+        text.contains("the reason") && text.contains("hint: the advice"),
+        "{text}"
+    );
+}

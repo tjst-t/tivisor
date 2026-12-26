@@ -262,6 +262,7 @@ impl Answering {
             let position = self.operator.events().begin(after);
             return match position {
                 None => refusal(request::NotAsked::UnknownEvent),
+                Some(_) if !asked.has_room => refusal(request::NotAsked::NoRoom),
                 Some(_) if asked.has_descriptors => refusal(request::NotAsked::ExtraDescriptors),
                 Some(position) => Ok(Decision::Subscribe(position)),
             };

@@ -232,6 +232,12 @@ impl Interruption {
         outcome.message.clone()
     }
 
+    /// What the last event tells about the end.
+    #[cfg(test)]
+    pub(super) fn end_message(&self) -> Option<&str> {
+        self.outcome.as_ref()?.message.as_deref()
+    }
+
     #[cfg(test)]
     pub(super) fn is_finishing(&self) -> bool {
         self.is_finishing

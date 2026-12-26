@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::operation::{Failure, NotReady};
+use super::server::MAX_LASTING;
 use super::status::{Status, Summary};
 use crate::json::{
     InvalidParameter, Limits, Members, ObjectWriter, TooLong, read_message, write_message,
@@ -119,6 +120,12 @@ impl Question {
         }
     }
 
+    /// Whether the connection is used for this until its client or the VM ends. There can only be
+    /// some of these ([`MAX_LASTING`]).
+    pub(super) fn is_lasting(self) -> bool {
+        matches!(self, Self::Subscribe { .. })
+    }
+
     /// Whether it is only possible in some states of the VM.
     pub(super) fn depends_on_state(self) -> bool {
         self.changes_vm() && self != Self::Terminate
@@ -200,6 +207,8 @@ pub(super) struct Asked {
     pub(super) has_descriptors: bool,
     /// Also without a reply, it has to be done.
     pub(super) wants_reply: bool,
+    /// Whether the connection may last, if [`Question::is_lasting`]. Only the server knows it.
+    pub(super) has_room: bool,
 }
 
 /// Why the VM was not asked.
@@ -209,6 +218,8 @@ pub(super) enum NotAsked {
     OtherInstance,
     /// The client has seen an event that has not happened.
     UnknownEvent,
+    /// Too many other connections last.
+    NoRoom,
     /// The request has descriptors, but its method uses none.
     ExtraDescriptors,
 }
@@ -307,6 +318,7 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
                 request_id,
                 has_descriptors,
                 wants_reply,
+                has_room: true,
             }));
         }
         // Before the parameters are looked at, because only the method tells what they can be.
@@ -419,6 +431,16 @@ pub(super) fn write_refusal(
             |parameters| parameters.member("instance").string(instance),
         ),
         NotAsked::UnknownEvent => write_error(&Refusal::InvalidParameter("after".into())),
+        NotAsked::NoRoom => write_vm_error(
+            "TooManyConnections",
+            summary,
+            Retry::AfterChange,
+            &format!(
+                "{MAX_LASTING} other connections already wait for events, and the rest is left for \
+                 short requests"
+            ),
+            |_| {},
+        ),
         NotAsked::ExtraDescriptors => write_vm_error(
             "DescriptorRejected",
             summary,

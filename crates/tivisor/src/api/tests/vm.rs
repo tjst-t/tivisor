@@ -130,6 +130,7 @@ pub(super) fn asked(question: Question) -> Asked {
         request_id: None,
         has_descriptors: false,
         wants_reply: true,
+        has_room: true,
     }
 }
 
@@ -277,24 +278,29 @@ fn the_replies_are_as_defined() {
             fields("method", "Terminate"),
             Some(&parameters(Question::Terminate, status)),
         );
-        for (refusal, name, value) in [
+        for (refusal, name, value, retry) in [
             (
                 NotAsked::ExtraDescriptors,
                 "DescriptorRejected",
-                ("reason", "extra"),
+                Some(("reason", "extra")),
+                "never",
             ),
             (
                 NotAsked::OtherInstance,
                 "OtherInstance",
-                ("instance", "00ff"),
+                Some(("instance", "00ff")),
+                "never",
             ),
+            (NotAsked::NoRoom, "TooManyConnections", None, "after_change"),
         ] {
             let (error, parameters) =
                 read(&write_refusal(refusal, "00ff", &status.summary()).unwrap());
             assert_eq!(error, Some(format!("{VM}.{name}")));
             check(fields("error", name), Some(&parameters));
-            assert_eq!(at(&parameters, value.0), Some(&text(value.1)));
-            assert_eq!(at(&parameters, "retry"), Some(&text("never")));
+            if let Some((member, value)) = value {
+                assert_eq!(at(&parameters, member), Some(&text(value)));
+            }
+            assert_eq!(at(&parameters, "retry"), Some(&text(retry)));
         }
     }
     let capabilities = parameters(Question::Capabilities, &creating);
@@ -701,6 +707,7 @@ fn a_request_to_end_is_checked_before_it_is_done() {
                     request_id: None,
                     has_descriptors,
                     wants_reply,
+                    has_room: true,
                 };
                 let request = terminate(&more);
                 assert_eq!(ask(&request, has_descriptors), Answer::Ask(expected));

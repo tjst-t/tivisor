@@ -127,7 +127,8 @@ method GetStatus() -> (status: Status)
 # is closed after it. Without it, the result is unknown. The exit code of the process is the final
 # result: it is 3 if TiVisor panics after that event.
 # The connection takes no other requests. It is closed if the client reads nothing for 60 seconds
-# while events wait.
+# while events wait. At most 12 connections can last like this at the same time. The rest is left for
+# short requests, so another one gets the error TooManyConnections.
 # missed: events before the first one here are lost. Call GetStatus again.
 # next: pass this as after to continue on another connection
 method Subscribe(after: ?int, instance: ?string) -> (events: []Event, missed: bool, next: int)
@@ -230,6 +231,10 @@ error RequestIdReused (summary: Summary, retry: string, message: string)
 
 # Too many request IDs or jobs of the last minutes are kept. Nothing was changed.
 error TooManyRequests (summary: Summary, retry: string, message: string)
+
+# There are already 12 connections for Subscribe and the console. This one can still be used for
+# other methods. Nothing was changed.
+error TooManyConnections (summary: Summary, retry: string, message: string)
 
 error JobNotFound (summary: Summary, retry: string, message: string)
 
