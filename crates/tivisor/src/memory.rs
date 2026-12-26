@@ -270,6 +270,29 @@ fn allocate(len: usize) -> io::Result<Mapping> {
     })
 }
 
+/// The image of the firmware, for a memslot that the guest cannot write to (S-F1).
+///
+/// It is not a part of [`GuestMemory`], because devices can write to all of that for the guest.
+#[derive(Debug)]
+pub(crate) struct FirmwareMemory(Mapping);
+
+impl FirmwareMemory {
+    /// Copies the image, whose size must be a multiple of the page size.
+    pub(crate) fn new(image: &[u8]) -> io::Result<Self> {
+        let mapping = allocate(image.len())?;
+        let bytes = mapping.bytes(0, image.len()).unwrap_or_default();
+        for (to, from) in bytes.iter().zip(image) {
+            to.store(*from, Ordering::Relaxed);
+        }
+        Ok(Self(mapping))
+    }
+
+    /// The host address of the first byte, and the number of bytes.
+    pub(crate) fn host_range(&self) -> (u64, u64) {
+        (self.0.host.as_ptr() as u64, self.0.len as u64)
+    }
+}
+
 /// A range of guest RAM and where it is in the mapping.
 #[derive(Debug, Clone, Copy)]
 struct Placement {

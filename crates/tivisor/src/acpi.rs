@@ -63,10 +63,6 @@ pub(crate) fn tables(apic_ids: &[u32], map: &AddressMap, has_generation_id: bool
 ///
 /// There is no RSDP, because the firmware makes its own one, and a new XSDT. A VM Generation ID is
 /// not described, because it has no place in these VMs yet.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when a VM can start from firmware")
-)]
 pub(crate) fn firmware_files(apic_ids: &[u32], map: &AddressMap) -> [(&'static str, Vec<u8>); 2] {
     let tables = Tables::new(apic_ids, map, false);
     let mut commands = Commands::default();

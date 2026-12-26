@@ -14,7 +14,7 @@ use std::sync::Arc;
 use kvm_bindings::{
     CpuId, KVM_API_VERSION, KVM_CAP_ADJUST_CLOCK, KVM_CAP_DEBUGREGS, KVM_CAP_EXCEPTION_PAYLOAD,
     KVM_CAP_EXT_CPUID, KVM_CAP_GET_MSR_FEATURES, KVM_CAP_GET_TSC_KHZ, KVM_CAP_IMMEDIATE_EXIT,
-    KVM_CAP_IOEVENTFD, KVM_CAP_IRQ_ROUTING, KVM_CAP_IRQFD, KVM_CAP_MP_STATE,
+    KVM_CAP_IOEVENTFD, KVM_CAP_IRQ_ROUTING, KVM_CAP_IRQFD, KVM_CAP_MP_STATE, KVM_CAP_READONLY_MEM,
     KVM_CAP_SET_IDENTITY_MAP_ADDR, KVM_CAP_SET_TSS_ADDR, KVM_CAP_SIGNAL_MSI, KVM_CAP_SPLIT_IRQCHIP,
     KVM_CAP_SREGS2, KVM_CAP_USER_MEMORY, KVM_CAP_VCPU_ATTRIBUTES, KVM_CAP_VCPU_EVENTS,
     KVM_CAP_X2APIC_API, KVM_CAP_X86_TRIPLE_FAULT_EVENT, KVM_CAP_XCRS, KVM_CAP_XSAVE,
@@ -222,6 +222,14 @@ const REQUIREMENTS: &[Requirement] = &[
     },
 ];
 
+/// Without this, [`crate::firmware`] is not possible, but everything else is.
+const READ_ONLY_MEMORY: Requirement = present(
+    "KVM_CAP_READONLY_MEM",
+    KVM_CAP_READONLY_MEM,
+    "S-F1",
+    "only for starting from UEFI firmware",
+);
+
 /// One line of the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckItem {
@@ -272,20 +280,25 @@ impl HostReport {
                 required: true,
             },
         ];
-        items.extend(REQUIREMENTS.iter().map(|r| {
-            let value = check_extension(r.cap);
-            CheckItem {
-                name: r.name,
-                spec: r.spec,
-                purpose: r.purpose,
-                found: match r.expect {
-                    Expect::Present => value.to_string(),
-                    Expect::Flags(flags) => format!("{value:#x} (needs {flags:#x})"),
-                },
-                ok: r.expect.is_met_by(value),
-                required: true,
-            }
-        }));
+        let requirements = REQUIREMENTS.iter().map(|r| (r, true));
+        items.extend(
+            requirements
+                .chain([(&READ_ONLY_MEMORY, false)])
+                .map(|(r, required)| {
+                    let value = check_extension(r.cap);
+                    CheckItem {
+                        name: r.name,
+                        spec: r.spec,
+                        purpose: r.purpose,
+                        found: match r.expect {
+                            Expect::Present => value.to_string(),
+                            Expect::Flags(flags) => format!("{value:#x} (needs {flags:#x})"),
+                        },
+                        ok: r.expect.is_met_by(value),
+                        required,
+                    }
+                }),
+        );
         Self { items }
     }
 
@@ -364,6 +377,9 @@ pub struct Host {
     kvm: Kvm,
     report: HostReport,
     files: Arc<HostFiles>,
+    /// Changes what [`Self::supported_cpuid`] returns, as if this were another host.
+    #[cfg(test)]
+    change_cpuid: Option<fn(&mut CpuId)>,
 }
 
 impl Host {
@@ -385,6 +401,8 @@ impl Host {
                 kvm,
                 report,
                 files: Arc::new(HostFiles::open()),
+                #[cfg(test)]
+                change_cpuid: None,
             })
         } else {
             Err(HostError::Missing(report))
@@ -417,14 +435,48 @@ impl Host {
         Ok(cpuid::physical_address_bits(&self.supported_cpuid()?))
     }
 
+    /// As [`Self::guest_address_bits`], for a VM that starts from firmware. Fails if such a VM is
+    /// not possible on this host.
+    pub(crate) fn uefi_address_bits(&self) -> Result<u32, VmError> {
+        let is_ok = |item: &CheckItem| item.ok && item.name == READ_ONLY_MEMORY.name;
+        if !self.report.items.iter().any(is_ok) {
+            return Err(VmError::NoReadOnlyMemory);
+        }
+        cpuid::uefi_address_bits(&self.supported_cpuid()?).ok_or(VmError::AddressBitsUnknown)
+    }
+
+    /// Pretends that KVM supports something else.
+    #[cfg(test)]
+    pub(crate) fn change_cpuid(&mut self, change: fn(&mut CpuId)) {
+        self.change_cpuid = Some(change);
+    }
+
+    /// Pretends that the host cannot protect the image of the firmware.
+    #[cfg(test)]
+    pub(crate) fn lose_read_only_memory(&mut self) {
+        let mut items = self.report.items.iter_mut();
+        let item = items.find(|item| item.name == READ_ONLY_MEMORY.name);
+        item.unwrap().ok = false;
+    }
+
     /// What KVM supports and guests do not see, because its state may not be saved (S-V1).
     pub fn hidden_features(&self) -> Result<HiddenFeatures, VmError> {
         Ok(cpuid::hidden_features(&self.supported_cpuid()?))
     }
 
-    fn supported_cpuid(&self) -> Result<CpuId, VmError> {
+    /// What KVM can give to guests.
+    pub(crate) fn supported_cpuid(&self) -> Result<CpuId, VmError> {
         let supported = self.kvm.get_supported_cpuid(KVM_MAX_CPUID_ENTRIES);
-        supported.map_err(kvm_error("read the supported CPUID"))
+        let supported = supported.map_err(kvm_error("read the supported CPUID"))?;
+        #[cfg(test)]
+        let supported = {
+            let mut supported = supported;
+            if let Some(change) = self.change_cpuid {
+                change(&mut supported);
+            }
+            supported
+        };
+        Ok(supported)
     }
 
     /// The report of the check that this host passed.
@@ -453,7 +505,7 @@ mod tests {
     fn complete_host_passes() {
         let report = HostReport::evaluate(GOOD_KERNEL, GOOD_API, all_present);
         assert!(report.is_ok());
-        assert_eq!(report.items.len(), REQUIREMENTS.len() + 2);
+        assert_eq!(report.items.len(), REQUIREMENTS.len() + 3);
     }
 
     #[test]
@@ -467,6 +519,26 @@ mod tests {
 
             let message = HostError::Missing(report).to_string();
             assert!(message.contains(r.name) && message.contains(r.spec));
+        }
+    }
+
+    /// Only VMs with firmware need it, so the others can still start.
+    #[test]
+    fn read_only_memory_is_not_required_for_every_vm() {
+        for value in [0, -1] {
+            let report = HostReport::evaluate(GOOD_KERNEL, GOOD_API, |cap| {
+                if cap == KVM_CAP_READONLY_MEM {
+                    value
+                } else {
+                    i32::MAX
+                }
+            });
+            assert!(report.is_ok());
+            let text = report.to_string();
+            let mut lines = text.lines();
+            let line = lines.find(|l| l.contains("KVM_CAP_READONLY_MEM")).unwrap();
+            assert!(line.starts_with("absent"), "{line}");
+            assert!(line.contains("only for starting from UEFI"), "{line}");
         }
     }
 

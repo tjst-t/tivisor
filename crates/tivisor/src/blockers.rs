@@ -20,8 +20,9 @@ pub const IO_LIMIT: Duration = Duration::from_secs(30);
 /// A reason. More can follow. Whoever does not know one looks at its [`Kind`].
 ///
 /// Only [`Self::Busy`], [`Self::IoNotFinished`], [`Self::FailedIoHeld`], [`Self::VmFailed`],
-/// [`Self::VmNotResumed`], [`Self::TscFrequencyUnknown`] and [`Self::DeviceStateNotSaveable`] are
-/// looked for yet. The parts that cause the others do not exist or do not report them.
+/// [`Self::VmNotResumed`], [`Self::TscFrequencyUnknown`], [`Self::MachineNotSaveable`] and
+/// [`Self::DeviceStateNotSaveable`] are looked for yet. The parts that cause the others do not exist
+/// or do not report them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Code {
@@ -51,6 +52,8 @@ pub enum Code {
     DeviceNoDirtyLog,
     /// The host could not tell the frequency of its TSC when the VM was created (S-T2).
     TscFrequencyUnknown,
+    /// VMs that start in this way cannot be saved yet.
+    MachineNotSaveable,
     /// The device cannot return its state.
     DeviceStateNotSaveable,
 }
@@ -121,6 +124,7 @@ impl Code {
             Self::VmNotResumed => "vm_not_resumed",
             Self::DeviceNoDirtyLog => "device_no_dirty_log",
             Self::TscFrequencyUnknown => "tsc_frequency_unknown",
+            Self::MachineNotSaveable => "machine_not_saveable",
             Self::DeviceStateNotSaveable => "device_state_not_saveable",
         }
     }
@@ -139,9 +143,10 @@ impl Code {
             | Self::UefiVarsFault
             | Self::VmFailed
             | Self::VmNotResumed => Kind::NeedsAction,
-            Self::DeviceNoDirtyLog | Self::TscFrequencyUnknown | Self::DeviceStateNotSaveable => {
-                Kind::Configuration
-            }
+            Self::DeviceNoDirtyLog
+            | Self::TscFrequencyUnknown
+            | Self::MachineNotSaveable
+            | Self::DeviceStateNotSaveable => Kind::Configuration,
         }
     }
 
@@ -161,6 +166,7 @@ impl Code {
             | Self::UefiVarsFault
             | Self::VmFailed
             | Self::TscFrequencyUnknown
+            | Self::MachineNotSaveable
             | Self::DeviceStateNotSaveable => &[Operation::Save, Operation::Migrate],
         }
     }
@@ -181,7 +187,7 @@ impl Code {
             Self::VmFailed => &[Reset, Terminate],
             Self::VmNotResumed => &[Resume, Discard],
             Self::DeviceNoDirtyLog => &[ReplaceBackend, Terminate],
-            Self::TscFrequencyUnknown => &[Terminate],
+            Self::TscFrequencyUnknown | Self::MachineNotSaveable => &[Terminate],
             // No device can be removed yet.
             Self::DeviceStateNotSaveable => &[Terminate],
         }
@@ -253,6 +259,8 @@ pub(crate) struct Facts {
     pub(crate) busy_since: Option<Instant>,
     /// Whether the clocks cannot be saved. False while there is no VM.
     pub(crate) tsc_is_unknown: bool,
+    /// Whether there is no format for saving a VM of this kind. False while there is no VM.
+    pub(crate) machine_has_no_format: bool,
     /// Empty while there is no VM, for example during a reset.
     pub(crate) devices: Vec<DeviceFacts>,
 }
@@ -289,6 +297,8 @@ impl Facts {
         blockers.extend(self.busy_since.map(|since| of_vm(Code::Busy, Some(since))));
         let tsc = Code::TscFrequencyUnknown;
         blockers.extend(self.tsc_is_unknown.then(|| of_vm(tsc, None)));
+        let machine = Code::MachineNotSaveable;
+        blockers.extend(self.machine_has_no_format.then(|| of_vm(machine, None)));
         for device in &self.devices {
             let slot = Some(device.slot);
             let since = device.oldest_io;
@@ -323,6 +333,7 @@ mod tests {
             state_since: None,
             busy_since: None,
             tsc_is_unknown: false,
+            machine_has_no_format: false,
             devices: Vec::new(),
         }
     }
@@ -357,6 +368,7 @@ mod tests {
             vm_not_resumed | needs_action | migrate | resume discard
             device_no_dirty_log | configuration | migrate | replace_backend terminate
             tsc_frequency_unknown | configuration | save migrate | terminate
+            machine_not_saveable | configuration | save migrate | terminate
             device_state_not_saveable | configuration | save migrate | terminate";
         use Code::*;
         let codes = [
@@ -373,6 +385,7 @@ mod tests {
             VmNotResumed,
             DeviceNoDirtyLog,
             TscFrequencyUnknown,
+            MachineNotSaveable,
             DeviceStateNotSaveable,
         ];
         let rows = codes.map(|code| {
@@ -478,6 +491,7 @@ mod tests {
         let mut facts = facts(VmState::Failed);
         facts.busy_since = Some(since);
         facts.tsc_is_unknown = true;
+        facts.machine_has_no_format = true;
         facts.devices = vec![device(2, Some(since)), device(5, Some(since))];
         facts.devices[0].is_saveable = false;
         facts.devices[0].failed_io = Some(since);
@@ -487,6 +501,7 @@ mod tests {
                 blocker(Code::VmFailed, None, None),
                 blocker(Code::Busy, None, Some(since)),
                 blocker(Code::TscFrequencyUnknown, None, None),
+                blocker(Code::MachineNotSaveable, None, None),
                 blocker(Code::IoNotFinished, Some(2), Some(since)),
                 blocker(Code::FailedIoHeld, Some(2), Some(since)),
                 blocker(Code::DeviceStateNotSaveable, Some(2), None),

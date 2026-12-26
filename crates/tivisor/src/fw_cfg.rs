@@ -150,7 +150,10 @@ impl Items {
     }
 }
 
-/// The file `etc/e820`, which tells firmware where RAM is (S-F3, S-M2).
+/// The name of the file with the content of [`e820`].
+pub(crate) const E820: &str = "etc/e820";
+
+/// The file [`E820`], which tells firmware where RAM is (S-F3, S-M2).
 ///
 /// Each entry has the start, the length and the kind, in little-endian order. RAM begins at 0 and
 /// has no gap between 640 KiB and 1 MiB. Firmware knows the devices of the machine, so only what
@@ -189,6 +192,10 @@ pub(crate) fn e820(map: &AddressMap) -> Vec<u8> {
 
 /// The state of the device, for saving and restoring a VM. The items are not part of it. The
 /// restored VM needs the same ones.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used when VMs with firmware can be saved")
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FwCfgState {
     /// The key of the selected item, without the bit that asks for writing.
@@ -264,6 +271,10 @@ impl FwCfg {
     }
 
     /// Takes the state while all vCPUs are stopped.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used when VMs with firmware can be saved")
+    )]
     pub(crate) fn state(&self) -> FwCfgState {
         // Names all fields, so that none can be forgotten.
         let Registers {
@@ -279,6 +290,10 @@ impl FwCfg {
     }
 
     /// Continues with a state, before any vCPU has run.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used when VMs with firmware can be saved")
+    )]
     pub(crate) fn set_state(&self, state: &FwCfgState) -> Result<(), InvalidState> {
         // Names all fields, so that none can be forgotten.
         let &FwCfgState {

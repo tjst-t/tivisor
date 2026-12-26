@@ -2,6 +2,7 @@
 //! reads or writes one frame with its header, and the device thread waits for the file.
 
 use super::*;
+use crate::stuck;
 use crate::virtio::net::HostTap;
 use crate::virtio::thread::Work;
 
@@ -13,8 +14,6 @@ mod linux_events;
 mod net_guest;
 #[path = "../../../../tests/common/remote.rs"]
 mod remote;
-#[path = "../../../../tests/common/stuck.rs"]
-mod stuck;
 #[path = "../../../../tests/common/wait.rs"]
 mod wait;
 use net_guest::{CLIENT, Guest, SERVER};

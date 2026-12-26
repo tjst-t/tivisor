@@ -1,0 +1,142 @@
+//! Machines that start from firmware.
+
+#![allow(dead_code, reason = "no test file uses everything")]
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
+use tivisor::virtio::{Disk, DiskOptions};
+
+use super::stuck::{Patience, Threads};
+
+/// What the firmware prints if no disk has a boot loader. It then waits for a key.
+pub const NO_BOOT_OPTION: &str = "No bootable option or device was found";
+
+/// The firmware from `scripts/build-firmware.sh`.
+pub fn firmware() -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/firmware/OVMF.fd");
+    fs::read(&path).unwrap_or_else(|e| {
+        panic!(
+            "cannot read {}: {e}\nRun scripts/build-firmware.sh first.",
+            path.display()
+        )
+    })
+}
+
+/// A disk of 1 MiB that contains only zeros. Its file has no name any more.
+pub fn empty_disk() -> Disk {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("tivisor-uefi-{}-{number}", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let mut options = OpenOptions::new();
+    let options = options.read(true).write(true).create_new(true);
+    let file = options.custom_flags(libc::O_DIRECT).open(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    file.set_len(1 << 20).unwrap();
+    Disk::new(file.into(), DiskOptions::default()).unwrap()
+}
+
+/// What the guest has written to COM1.
+#[derive(Clone, Default)]
+pub struct Output(Arc<Mutex<Vec<u8>>>);
+
+impl Output {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A machine that runs on a thread of its own.
+pub struct Running {
+    pub handle: MachineHandle,
+    pub output: Output,
+    thread: JoinHandle<(Machine, Result<End, MachineError>)>,
+}
+
+impl Running {
+    /// `create` makes the machine on its thread, so that restrictions can begin before that.
+    pub fn new(
+        mut config: Config,
+        create: impl FnOnce(Config) -> Machine + Send + 'static,
+    ) -> Self {
+        let output = Output::default();
+        config.serial = Box::new(output.clone());
+        let (sender, handle) = std::sync::mpsc::channel();
+        let thread = thread::spawn(move || {
+            let mut machine = create(config);
+            sender.send(machine.handle()).unwrap();
+            let result = machine.run();
+            (machine, result)
+        });
+        let handle = handle.recv().expect("the machine was not created");
+        Self {
+            handle,
+            output,
+            thread,
+        }
+    }
+
+    /// Waits until the guest has printed `text` so many times. Only a guest that has CPUs and does
+    /// not get further fails the test.
+    #[track_caller]
+    pub fn wait_for(&self, text: &str, count: usize) {
+        let mut threads = vcpus();
+        let mut patience = Patience::new(&threads, Duration::from_secs(120));
+        while self.output.text().matches(text).count() < count {
+            let result = self.handle.result();
+            assert!(
+                result.is_none(),
+                "{result:?} {:?}:\n{}",
+                self.handle.reset_statistics(),
+                self.output.text()
+            );
+            let now = vcpus();
+            patience.change(&threads, &now);
+            threads = now;
+            assert!(
+                !patience.is_over(&threads),
+                "no {text:?} number {count}:\n{}",
+                self.output.text()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Ends the VM and returns the machine.
+    pub fn end(self) -> Machine {
+        self.handle.end();
+        let (machine, result) = self.thread.join().unwrap();
+        assert_eq!(result.unwrap(), End::Requested);
+        machine
+    }
+}
+
+/// The threads of all vCPUs in this process.
+fn vcpus() -> Threads {
+    let threads = fs::read_dir("/proc/self/task").unwrap();
+    let ids = threads.filter_map(|thread| {
+        let thread = thread.ok()?;
+        let name = fs::read_to_string(thread.path().join("comm")).ok()?;
+        let id = thread.file_name().to_str()?.parse().ok()?;
+        name.starts_with("vcpu-").then_some(id)
+    });
+    Threads::of(ids)
+}

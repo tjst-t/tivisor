@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use kvm_bindings::{
     CpuId, KVM_CAP_EXCEPTION_PAYLOAD, KVM_CAP_SPLIT_IRQCHIP, KVM_CAP_X2APIC_API,
-    KVM_CAP_X86_TRIPLE_FAULT_EVENT, KVM_MAX_CPUID_ENTRIES, KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK,
-    KVM_X2APIC_API_USE_32BIT_IDS, kvm_enable_cap, kvm_ioeventfd, kvm_ioeventfd_flag_nr_deassign,
-    kvm_userspace_memory_region,
+    KVM_CAP_X86_TRIPLE_FAULT_EVENT, KVM_MAX_CPUID_ENTRIES, KVM_MEM_READONLY,
+    KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK, KVM_X2APIC_API_USE_32BIT_IDS, kvm_enable_cap,
+    kvm_ioeventfd, kvm_ioeventfd_flag_nr_deassign, kvm_userspace_memory_region,
 };
 use kvm_ioctls::{Cap, VmFd};
 
@@ -24,7 +24,7 @@ use crate::host_files::HostFiles;
 use crate::interrupts::{Interrupts, RESERVED_GSIS};
 #[cfg(test)]
 use crate::memory::DropHook;
-use crate::memory::{CheckedAllocation, GuestMemory, Presence, Watch};
+use crate::memory::{CheckedAllocation, FirmwareMemory, GuestMemory, Presence, Watch};
 pub use crate::memory::{RamAllocation, RamStatus};
 use crate::pm_timer::PmTimer;
 use crate::range_map::AddressRange;
@@ -71,6 +71,18 @@ pub enum VmError {
         /// What differs.
         mismatch: CpuidMismatch,
     },
+    /// The host cannot protect the image of the firmware from the guest.
+    NoReadOnlyMemory,
+    /// The CPU does not tell how many bits its physical addresses have. The firmware would guess.
+    AddressBitsUnknown,
+    /// The image of the firmware does not have the size of its place. Without firmware, the size
+    /// is 0, and so is that of the place.
+    FirmwareSize {
+        /// Number of bytes of the image.
+        len: u64,
+        /// Number of bytes that it needs.
+        expected: u64,
+    },
     /// A part of the range is not guest RAM.
     NotRam {
         /// Guest physical address of the range.
@@ -111,6 +123,20 @@ impl fmt::Display for VmError {
                  guest can use on this host; give the VM less RAM"
             ),
             Self::SavedCpuid { vcpu, mismatch } => write!(f, "vCPU {vcpu}: {mismatch}"),
+            Self::NoReadOnlyMemory => write!(
+                f,
+                "this host cannot protect the firmware image from the guest \
+                 (KVM_CAP_READONLY_MEM)"
+            ),
+            Self::AddressBitsUnknown => write!(
+                f,
+                "the CPU of this host does not tell the number of its physical address bits \
+                 (CPUID leaf 0x80000008), which firmware needs"
+            ),
+            Self::FirmwareSize { len, expected } => write!(
+                f,
+                "the firmware image has {len} bytes, but it must have {expected}"
+            ),
             Self::NotRam { address, len } => {
                 write!(f, "{len} bytes at {address:#x} are not inside guest RAM")
             }
@@ -140,6 +166,9 @@ impl std::error::Error for VmError {
             Self::Topology(_)
             | Self::AddressTooHigh { .. }
             | Self::SavedCpuid { .. }
+            | Self::NoReadOnlyMemory
+            | Self::AddressBitsUnknown
+            | Self::FirmwareSize { .. }
             | Self::NotRam { .. }
             | Self::VcpuCount { .. }
             | Self::OtherVcpus
@@ -170,6 +199,9 @@ struct OpenVm {
 struct VmResources {
     open: OpenVm,
     ram: Arc<GuestMemory>,
+    /// Nothing uses it except KVM.
+    #[expect(dead_code, reason = "only keeps the memory")]
+    firmware: Option<FirmwareMemory>,
     /// After `open`, so that the VM is closed when this tells that it is gone.
     presence: Presence,
     /// Does not change after the setup. `None` if the host does not know it.
@@ -195,9 +227,7 @@ impl Offer {
         topology
             .check(kvm.get_max_vcpus() as u32, kvm.get_max_vcpu_id() as u32)
             .map_err(VmError::Topology)?;
-        let supported_cpuid = kvm
-            .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
-            .map_err(kvm_error("read the supported CPUID"))?;
+        let supported_cpuid = host.supported_cpuid()?;
         Ok(Self {
             supported_cpuid,
             msrs: HostMsrs::read(kvm).map_err(kvm_error("list the MSRs"))?,
@@ -205,11 +235,16 @@ impl Offer {
         })
     }
 
-    /// The CPUID of a new vCPU.
-    fn cpuid(&self, id: u32, topology: &Topology) -> Result<CpuId, VmError> {
-        cpuid::for_vcpu(&self.supported_cpuid, id, topology, self.tsc_deadline)
+    /// The CPUID of a new vCPU in a VM with this layout.
+    fn cpuid(&self, id: u32, topology: &Topology, map: &AddressMap) -> Result<CpuId, VmError> {
+        let cpuid = cpuid::for_vcpu(&self.supported_cpuid, id, topology, self.tsc_deadline);
+        let mut cpuid = cpuid
             .ok_or(kvm_ioctls::Error::new(libc::E2BIG))
-            .map_err(kvm_error("build the CPUID"))
+            .map_err(kvm_error("build the CPUID"))?;
+        if map.firmware().is_some() {
+            cpuid::tell_uefi_address_bits(&mut cpuid);
+        }
+        Ok(cpuid)
     }
 
     /// Checks everything in the configuration of a saved VM that depends on this host.
@@ -232,7 +267,7 @@ impl Offer {
         for (index, saved) in (0..).zip(vcpus) {
             let id = topology.apic_id(index);
             let saved = saved_cpuid(saved)?;
-            cpuid::check_saved(&saved, &self.cpuid(id, topology)?)
+            cpuid::check_saved(&saved, &self.cpuid(id, topology, addresses)?)
                 .map_err(|mismatch| VmError::SavedCpuid { vcpu: id, mismatch })?;
             check_addresses(addresses, &saved)?;
         }
@@ -251,6 +286,17 @@ fn check_addresses(map: &AddressMap, cpuid: &CpuId) -> Result<(), VmError> {
         Some(range) => Err(VmError::AddressTooHigh { range, bits }),
         None => Ok(()),
     }
+}
+
+/// Checks that the image of the firmware fits exactly into the place that the layout has for it,
+/// if there is one. This is the only thing that is known about an image, which is untrusted.
+pub(crate) fn check_firmware(map: &AddressMap, image: &[u8]) -> Result<(), VmError> {
+    let len = image.len() as u64;
+    let expected = map.firmware().map_or(0, |range| range.len());
+    if len != expected {
+        return Err(VmError::FirmwareSize { len, expected });
+    }
+    Ok(())
 }
 
 fn saved_cpuid(saved: &VcpuConfiguration) -> Result<CpuId, VmError> {
@@ -292,13 +338,27 @@ impl VmBuilder {
         allocation: RamAllocation,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, VmError> {
+        Self::with_firmware(host, map, topology, allocation, canceled, &[])
+    }
+
+    /// As `with_ram`, for a VM that starts from this image of UEFI firmware, for which `map` has a
+    /// place. The guest sees it there and cannot change it. It is empty for other layouts.
+    pub(crate) fn with_firmware(
+        host: &Host,
+        map: &AddressMap,
+        topology: Topology,
+        allocation: RamAllocation,
+        canceled: &dyn Fn() -> bool,
+        image: &[u8],
+    ) -> Result<Self, VmError> {
+        check_firmware(map, image)?;
         let offer = Offer::new(host, &topology)?;
         check_addresses(map, &offer.supported_cpuid)?;
         let ranges = map.ram_ranges();
         let allocation = CheckedAllocation::new(host.files(), allocation, &ranges)?;
         let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
         let ram_status = ram.prepare(&allocation, canceled)?;
-        Self::with_prepared(host, offer, map, topology, (ram, ram_status))
+        Self::with_prepared(host, offer, map, topology, (ram, ram_status), image)
     }
 
     /// Creates a VM with a saved configuration, after checking that this host can provide it
@@ -320,7 +380,14 @@ impl VmBuilder {
         let allocation = CheckedAllocation::new(host.files(), allocation, &ranges)?;
         let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
         let ram = read(ram, &allocation)?;
-        Ok(Self::with_prepared(host, offer, addresses, *topology, ram)?)
+        Ok(Self::with_prepared(
+            host,
+            offer,
+            addresses,
+            *topology,
+            ram,
+            &[],
+        )?)
     }
 
     /// The RAM must be prepared before the memslots exist, whose pages KVM can use at once
@@ -331,7 +398,16 @@ impl VmBuilder {
         map: &AddressMap,
         topology: Topology,
         (ram, ram_status): (GuestMemory, RamStatus),
+        image: &[u8],
     ) -> Result<Self, VmError> {
+        check_firmware(map, image)?;
+        let firmware = match map.firmware() {
+            Some(range) => {
+                let memory = FirmwareMemory::new(image).map_err(VmError::AllocateRam)?;
+                Some((range, memory))
+            }
+            None => None,
+        };
         let kvm = host.kvm();
         // Creation can be interrupted when the host is busy.
         let fd = loop {
@@ -355,18 +431,26 @@ impl VmBuilder {
             .map_err(kvm_error("enable the details of exceptions"))?;
         enable(&fd, KVM_CAP_X86_TRIPLE_FAULT_EVENT, 1)
             .map_err(kvm_error("enable the event for triple faults"))?;
-        for (slot, (range, host_address)) in ram.host_addresses().enumerate() {
+        let ram_slots = ram.host_addresses().map(|(range, host)| (range, host, 0));
+        let firmware_slot = firmware.iter().map(|(range, memory)| {
+            let (host, len) = memory.host_range();
+            debug_assert_eq!(range.len(), len);
+            (*range, host, KVM_MEM_READONLY)
+        });
+        for (slot, (range, host_address, flags)) in (0..).zip(ram_slots.chain(firmware_slot)) {
             let slot = kvm_userspace_memory_region {
-                slot: slot as u32,
-                flags: 0,
+                slot,
+                flags,
                 guest_phys_addr: range.start(),
                 memory_size: range.len(),
                 userspace_addr: host_address,
             };
-            // SAFETY: the address and size describe a part of the mapping owned by
-            // `ram`. If this function fails, `fd` is dropped before `ram`. Otherwise
-            // `VmResources` closes every descriptor of the VM first.
-            unsafe { fd.set_user_memory_region(slot) }.map_err(kvm_error("register guest RAM"))?;
+            // SAFETY: the address and size describe a part of the mapping owned by `ram`, or
+            // all of the one owned by `firmware`, whose size was checked. If this function
+            // fails, `fd` is dropped before both. Otherwise `VmResources` closes every
+            // descriptor of the VM first.
+            unsafe { fd.set_user_memory_region(slot) }
+                .map_err(kvm_error("register guest memory"))?;
         }
         let tsc_frequency = Mutex::new(TscFrequency::of_host(&fd)?);
         let ram = Arc::new(ram);
@@ -379,6 +463,7 @@ impl VmBuilder {
                 after_close: DropHook::default(),
             },
             ram,
+            firmware: firmware.map(|(_, memory)| memory),
             presence,
             tsc_frequency,
             pm_timer: Arc::new(PmTimer::new()),
@@ -568,7 +653,7 @@ impl Vm {
         let vcpus = (0..self.topology.vcpus())
             .map(|index| {
                 let id = self.topology.apic_id(index);
-                let cpuid = self.offer.cpuid(id, &self.topology)?;
+                let cpuid = self.offer.cpuid(id, &self.topology, &self.map)?;
                 self.create_vcpu(id, &cpuid, &cpuid)
             })
             .map(|vcpu| vcpu.inspect(&mut created))
@@ -606,7 +691,7 @@ impl Vm {
         let create = |(index, saved): (u32, &VcpuConfiguration)| {
             let id = self.topology.apic_id(index);
             let saved = saved_cpuid(saved)?;
-            let offered = self.offer.cpuid(id, &self.topology)?;
+            let offered = self.offer.cpuid(id, &self.topology, &self.map)?;
             let vcpu = self.create_vcpu(id, &saved, &offered)?;
             let now = vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES);
             cpuid::check_kept(&saved, &now.map_err(kvm_error("read the CPUID"))?)
@@ -730,8 +815,9 @@ mod tests {
         for vcpus in [1, 3, 64] {
             let topology = Topology::one_package(vcpus);
             let offer = Offer::new(&host, &topology).unwrap();
+            let map = AddressMap::direct_boot(1 << 30, host.guest_address_bits().unwrap()).unwrap();
             for id in (0..vcpus).map(|index| topology.apic_id(index)) {
-                let cpuid = offer.cpuid(id, &topology).unwrap();
+                let cpuid = offer.cpuid(id, &topology, &map).unwrap();
                 let result = cpuid::check_saved(&cpuid, &cpuid);
                 assert_eq!(result, Ok(()), "vCPU {id} of {vcpus}");
             }

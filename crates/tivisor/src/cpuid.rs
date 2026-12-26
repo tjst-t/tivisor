@@ -167,26 +167,35 @@ pub(crate) fn physical_address_bits(supported: &CpuId) -> u32 {
 /// Number of guest physical address bits for a VM that starts from UEFI firmware (S-F4).
 ///
 /// The address layout depends on it ([`AddressMap::uefi`]). The guest must find the same number
-/// in bits 16-23 of EAX of leaf 0x80000008, where the firmware looks for it. `cpuid` is what KVM
-/// supports or what the guest sees, which makes no difference.
+/// in its CPUID ([`tell_uefi_address_bits`]). `cpuid` is what KVM supports or what the guest sees,
+/// which makes no difference.
+///
+/// `None` if the CPU does not tell how many it has. There is then no field for the guest either.
 ///
 /// [`AddressMap::uefi`]: crate::address_map::AddressMap::uefi
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when a VM can start from firmware")
-)]
-pub(crate) fn uefi_address_bits(cpuid: &CpuId) -> u32 {
+pub(crate) fn uefi_address_bits(cpuid: &CpuId) -> Option<u32> {
     /// The firmware does not use more if it cannot have 1 GiB pages.
     const MAX_WITHOUT_1_GIB_PAGES: u32 = 40;
 
-    let mut leaves = cpuid.as_slice().iter();
-    let leaf = leaves.find(|e| e.function == 0x8000_0001);
+    let find = |function| cpuid.as_slice().iter().find(|e| e.function == function);
+    find(0x8000_0008)?;
+    let leaf = find(0x8000_0001);
     let max = if leaf.is_some_and(|e| e.edx & LEAF80000001_EDX_1_GIB_PAGES != 0) {
         MAX_ADDRESS_BITS
     } else {
         MAX_WITHOUT_1_GIB_PAGES
     };
-    physical_address_bits(cpuid).min(max)
+    Some(physical_address_bits(cpuid).min(max))
+}
+
+/// Writes the result of [`uefi_address_bits`] where the firmware looks for it: in bits 16-23 of
+/// EAX of leaf 0x80000008, the number of bits for the guest. The number of the CPU stays.
+pub(crate) fn tell_uefi_address_bits(cpuid: &mut CpuId) {
+    let bits = uefi_address_bits(cpuid);
+    let mut leaves = cpuid.as_mut_slice().iter_mut();
+    if let (Some(bits), Some(leaf)) = (bits, leaves.find(|e| e.function == 0x8000_0008)) {
+        leaf.eax = leaf.eax & !0xff_0000 | bits << 16;
+    }
 }
 
 fn is_amd(supported: &CpuId) -> bool {
@@ -441,14 +450,22 @@ mod tests {
                     leaf(0x8000_0008, eax, 0),
                 ])
                 .unwrap();
-                assert_eq!(uefi_address_bits(&supported), bits, "{huge_pages} {eax:#x}");
+                assert_eq!(
+                    uefi_address_bits(&supported),
+                    Some(bits),
+                    "{huge_pages} {eax:#x}"
+                );
                 let map = AddressMap::uefi(4 * GIB, bits).unwrap();
                 let range = map.pci_windows().memory_64.unwrap();
                 assert_eq!((range.start(), range.end()), window);
-                // The CPUID of the guest leads to the same result. This does not check that the
-                // field for the guest contains it.
-                let guest = for_vcpu(&supported, 0, &Topology::one_package(1), true).unwrap();
-                assert_eq!(uefi_address_bits(&guest), bits);
+                // The CPUID of the guest leads to the same result, before and after the field for
+                // the guest contains it.
+                let mut guest = for_vcpu(&supported, 0, &Topology::one_package(1), true).unwrap();
+                assert_eq!(uefi_address_bits(&guest), Some(bits));
+                tell_uefi_address_bits(&mut guest);
+                assert_eq!(uefi_address_bits(&guest), Some(bits));
+                // Nothing else changes.
+                assert_eq!(get(&guest, 0x8000_0008).eax, eax & 0xffff | bits << 16);
             }
         }
         // Without the leaf for 1 GiB pages, there are none.
@@ -459,10 +476,18 @@ mod tests {
         };
         assert_eq!(
             uefi_address_bits(&CpuId::from_entries(&[width]).unwrap()),
-            40
+            Some(40)
         );
-        // A CPU without both leaves.
-        assert_eq!(uefi_address_bits(&CpuId::from_entries(&[]).unwrap()), 36);
+        // Without the leaf with the number, nothing is guessed.
+        let features = kvm_cpuid_entry2 {
+            function: 0x8000_0001,
+            edx: u32::MAX,
+            ..Default::default()
+        };
+        let mut without = CpuId::from_entries(&[features]).unwrap();
+        assert_eq!(uefi_address_bits(&without), None);
+        tell_uefi_address_bits(&mut without);
+        assert_eq!(without.as_slice(), [features]);
     }
 
     #[test]

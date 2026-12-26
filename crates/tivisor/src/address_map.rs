@@ -324,10 +324,6 @@ impl AddressMap {
     /// must come from [`cpuid::uefi_address_bits`], and the guest must find it in its CPUID.
     ///
     /// [`cpuid::uefi_address_bits`]: crate::cpuid::uefi_address_bits
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used when a VM can start from firmware")
-    )]
     pub(crate) fn uefi(ram_size: u64, address_bits: u32) -> Result<Self, LayoutError> {
         if ram_size < MIN_UEFI_RAM || !ram_size.is_multiple_of(PAGE_SIZE) {
             return Err(LayoutError::UefiRamSize(ram_size));
@@ -436,6 +432,13 @@ impl AddressMap {
     pub(crate) fn has_pci_config(&self) -> bool {
         let mut regions = self.regions();
         regions.any(|r| r.kind == RegionKind::PciConfig && r.range == PCI_CONFIG)
+    }
+
+    /// Where the image of the firmware is, if the VM starts from firmware.
+    pub(crate) fn firmware(&self) -> Option<AddressRange> {
+        let mut regions = self.regions();
+        let region = regions.find(|r| r.kind == RegionKind::Firmware);
+        region.map(|r| r.range)
     }
 
     /// Where BARs can be.

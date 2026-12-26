@@ -15,6 +15,9 @@ compile_error!("TiVisor supports only x86-64 Linux hosts");
 #[macro_use]
 #[path = "../tests/common/mod.rs"]
 mod machine_code;
+#[cfg(test)]
+#[path = "../tests/common/stuck.rs"]
+mod stuck;
 
 // Some modules in `tests/common` are also in the tests of this crate.
 #[cfg(test)]
@@ -35,10 +38,7 @@ pub mod device_state;
 pub mod devices;
 mod dirty;
 mod ending;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when a VM can start from firmware")
-)]
+pub mod firmware;
 mod fw_cfg;
 pub mod host;
 mod host_files;
@@ -56,10 +56,6 @@ pub mod isolation;
 mod json;
 mod limit;
 pub mod linux;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when a VM can start from firmware")
-)]
 mod lpc;
 pub mod machine;
 mod memory;

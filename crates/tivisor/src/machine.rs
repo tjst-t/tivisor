@@ -25,6 +25,7 @@ use crate::control::{
 };
 use crate::devices::Devices;
 use crate::ending::{END_TIMEOUT, Ending};
+use crate::firmware::{self, Firmware};
 use crate::host::Host;
 use crate::host_work::UnfinishedIo;
 use crate::limit::Limit;
@@ -41,7 +42,7 @@ use crate::vcpu::{ExitReason, Vcpu};
 use crate::vcpu_threads::{
     Failure, Failures, NotEnded, RepeatedEnd, ThreadsError, ThreadsHandle, VcpuThreads,
 };
-use crate::vm::{RamAllocation, RamStatus, Vm, VmBuilder, VmError, VmWatch, kvm_error};
+use crate::vm::{self, RamAllocation, RamStatus, Vm, VmBuilder, VmError, VmWatch, kvm_error};
 
 mod save;
 mod state;
@@ -72,13 +73,65 @@ pub type AddDevices =
 pub enum BootSource {
     /// Boots Linux without firmware.
     Kernel(Kernel),
+    /// Starts UEFI firmware, which then boots from a disk. PCI slot 31 belongs to a device of the
+    /// firmware, so no other device can have it. Such a VM cannot be saved yet.
+    Firmware(Firmware),
 }
 
 impl BootSource {
     /// Finds the errors of [`Self::load`] that do not depend on the VM, before there is one.
-    fn check(&self, map: &AddressMap) -> Result<(), BootError> {
+    fn check(&self, map: &AddressMap) -> Result<(), MachineError> {
         match self {
-            Self::Kernel(kernel) => linux::check(map, &kernel.source()),
+            Self::Kernel(kernel) => linux::check(map, &kernel.source())?,
+            Self::Firmware(firmware) => vm::check_firmware(map, &firmware.image)?,
+        }
+        Ok(())
+    }
+
+    /// The layout of a VM with `ram` bytes of RAM.
+    fn address_map(&self, host: &Host, ram: u64) -> Result<AddressMap, MachineError> {
+        match self {
+            Self::Kernel(_) => Ok(AddressMap::direct_boot(ram, host.guest_address_bits()?)?),
+            Self::Firmware(_) => Firmware::address_map(host, ram),
+        }
+    }
+
+    /// How a VM with this start is saved. `None` if that is not possible yet.
+    fn saved_as(&self) -> Option<MachineVersion> {
+        match self {
+            Self::Kernel(_) => Some(MachineVersion::DirectBoot1),
+            Self::Firmware(_) => None,
+        }
+    }
+
+    /// The image that the guest finds below 4 GiB. Empty if there is none.
+    fn firmware_image(&self) -> &[u8] {
+        match self {
+            Self::Kernel(_) => &[],
+            Self::Firmware(firmware) => &firmware.image,
+        }
+    }
+
+    /// Adds the devices that only this kind of start needs, before all other PCI devices.
+    fn attach(
+        &self,
+        vm: &Vm,
+        vcpus: &[Vcpu],
+        root: &mut PciRoot,
+        editor: &mut BusEditor,
+    ) -> Result<(), BusError> {
+        match self {
+            Self::Kernel(_) => Ok(()),
+            Self::Firmware(_) => firmware::attach(vm, vcpus, root, editor),
+        }
+    }
+
+    /// Gives the BARs their addresses, unless the guest starts with that. All devices must be there.
+    fn configure(&self, root: &PciRoot, map: &AddressMap) -> Result<(), BarsDoNotFit> {
+        match self {
+            Self::Kernel(_) => root.configure(map),
+            // It chooses all addresses itself and expects the bus as after a reset (S-K3).
+            Self::Firmware(_) => Ok(()),
         }
     }
 
@@ -86,6 +139,9 @@ impl BootSource {
     fn load(&self, vm: &Vm, vcpus: &mut [Vcpu]) -> Result<(), BootError> {
         match self {
             Self::Kernel(kernel) => linux::boot(vm, vcpus, &kernel.source()),
+            // New vCPUs are at the reset vector already, and the RAM is empty, as after a reset
+            // of a real machine.
+            Self::Firmware(_) => Ok(()),
         }
     }
 }
@@ -622,6 +678,7 @@ impl Shared {
                 state_since: None,
                 busy_since: state.operating.as_ref().map(|o| o.since),
                 tsc_is_unknown: false,
+                machine_has_no_format: false,
                 devices: Vec::new(),
             };
             let exists = matches!(facts.state, VmState::Running | VmState::Paused);
@@ -634,6 +691,7 @@ impl Shared {
                 Phase::Failed { since } => facts.state_since = Some(*since),
                 Phase::Running { source, .. } => {
                     facts.tsc_is_unknown = source.vm.tsc_frequency().is_none();
+                    facts.machine_has_no_format = source.machine.is_none();
                     devices = Some(source.devices.clone());
                 }
                 _ => {}
@@ -1295,12 +1353,13 @@ impl Plan {
         kept: Box<Kept>,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Built, (MachineError, Stage)> {
-        let builder = VmBuilder::with_ram(
+        let builder = VmBuilder::with_firmware(
             &self.host,
             &self.map,
             self.topology,
             self.ram_allocation,
             canceled,
+            self.boot.firmware_image(),
         );
         let vm = match builder {
             Ok(builder) => Arc::new(builder.build()),
@@ -1335,8 +1394,9 @@ impl Plan {
         let com1 = Arc::new(Serial::new(output, interrupts.line(serial::COM1_IRQ)));
         editor.add_ports(serial::COM1, serial::PORTS, Arc::<SerialPort>::clone(&com1))?;
         let mut root = PciRoot::new();
+        self.boot.attach(vm, &vcpus, &mut root, &mut editor)?;
         (self.add_devices)(vm, &mut root, &mut editor)?;
-        root.configure(&self.map)?;
+        self.boot.configure(&root, &self.map)?;
         root.attach(&mut editor)?;
         self.boot.load(vm, &mut vcpus)?;
         // It never changes, so nobody has to ask for it while the VM runs.
@@ -1409,14 +1469,14 @@ impl Machine {
     /// asks it again and again while the RAM is prepared, because there is no
     /// [`MachineHandle`] yet.
     ///
-    /// Before that, it finds the errors of the kernel, the initramfs, the command line and
-    /// the vCPUs. Errors of devices are found after it.
+    /// Before that, it finds the errors of the kernel, the initramfs, the command line, the
+    /// firmware and the vCPUs. Errors of devices are found after it.
     pub fn new_cancelable(
         host: Host,
         config: Config,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, MachineError> {
-        let map = AddressMap::direct_boot(config.ram, host.guest_address_bits()?)?;
+        let map = config.boot.address_map(&host, config.ram)?;
         let mut plan = Plan {
             host,
             map,
@@ -1737,7 +1797,7 @@ impl Machine {
         let (handle, control) = Control::with_limits(editor, limits);
         let source = Arc::new(Source {
             vm: Arc::clone(&vm),
-            machine: MachineVersion::DirectBoot1,
+            machine: self.plan.boot.saved_as(),
             topology: self.plan.topology,
             vcpus: configuration,
             clock: Arc::clone(&clock),
@@ -1842,6 +1902,8 @@ impl Machine {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(miri))]
+    mod code;
     mod end;
     mod failed;
     pub(super) mod hook;

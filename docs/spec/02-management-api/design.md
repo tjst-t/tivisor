@@ -225,6 +225,7 @@ TiVisor で VM を作り、動かし、調べ、移すための API を、既存
 | `vm_not_resumed` | 復元した VM が、「準備済み」の状態で再開を待っている（S-L5） | 操作が要る | 移行 | なし | 再開するか、破棄する。保存を求められたら、元の保存データを返す。移行先の VM は、これではなく `busy` か `handover_unknown` を返す |
 | `device_no_dirty_log` | vhost か vhost-user の相手、または割り当てた装置と IOMMU が、変更ページの記録に対応しない（S-U4、D-34） | 構成 | 移行 | 装置 | 対応する相手に替える。または VM を終了し、別のホストで起動する |
 | `tsc_frequency_unknown` | VM の作成時に、ホストの TSC の周波数を読めなかった。TSC が不安定なホストで起きる（S-T2） | 構成 | 両方 | なし | VM を終了し、TSC が安定したホストで起動する |
+| `machine_not_saveable` | この起動方法の VM を保存する形式が、まだない。いまは、UEFI のファームウェアから起動した VM が当てはまる（#189 で解消する） | 構成 | 両方 | なし | VM を終了し、別のホストで起動する |
 | `device_state_not_saveable` | 装置の内部状態を取り出せない。割り当てた GPU は、初期はすべてこれに当たる（8 章） | 構成 | 両方 | 装置 | 取り外せる装置なら、取り外す。または VM を終了し、別のホストで起動する |
 
 - `busy` の原因が一時停止か再開のときは、取り消せるジョブがないので、`actions` は `wait` だけになる。待つ時間の上限は API の側で決める（最小版では最長 600 秒。[VMM のソケット](02-vmm-socket.md)の 6 章）。Rust の関数には期限なしも渡せるので、VMM の中では上限を約束しない。`detach` は、装置の取り外し（S-H1）ができてから返す。
@@ -255,7 +256,7 @@ TiVisor で VM を作り、動かし、調べ、移すための API を、既存
 
 **管理デーモンなしで使う場合：** VMM の API で、その VM の `blockers` を同じ形式で読める。実行権の記録を除き、判定は VMM が行い、管理デーモンは集めるだけなので、結果は変わらない。記録を読めるかは、記録を扱う外側のプロセスが確かめる。
 
-**実装：** `crates/tivisor/src/blockers.rs` にある。型は表の `code` をすべて持つ。いま判定するのは、`busy`、`io_not_finished`、`vm_failed`、`vm_not_resumed`、`failed_io_held`、`device_state_not_saveable`、`tsc_frequency_unknown` の 7 つである。ほかは、原因になる装置や機能を作るときに足す。
+**実装：** `crates/tivisor/src/blockers.rs` にある。型は表の `code` をすべて持つ。いま判定するのは、`busy`、`io_not_finished`、`vm_failed`、`vm_not_resumed`、`failed_io_held`、`device_state_not_saveable`、`tsc_frequency_unknown`、`machine_not_saveable` の 8 つである。ほかは、原因になる装置や機能を作るときに足す。
 
 ## 7. ストレージを助ける機能
 

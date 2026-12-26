@@ -32,9 +32,9 @@ const NOT_ROUTED: u8 = 1 << 7;
 /// Creates the bridge as it is after a reset.
 ///
 /// The power management registers never move and always respond, and machines that start from
-/// UEFI have no PIC. So the registers that say this are read-only. The one for the address of the chipset registers
-/// (RCBA, 0xF0) is too. Its value of 0 says that they do not respond. Firmware writes to all of
-/// them, which has no effect.
+/// UEFI have no PIC. So the registers that say this are read-only. The one for the address of the
+/// chipset registers (RCBA, 0xF0) is too. Its value of 0 says that they do not respond. Firmware
+/// writes to all of them, which has no effect.
 pub(crate) fn bridge() -> Mutex<ConfigSpace> {
     let mut space = ConfigSpace::new(&Identity {
         vendor: 0x8086,

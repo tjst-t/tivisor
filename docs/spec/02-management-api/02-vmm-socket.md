@@ -340,7 +340,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `NotAllowed` | `after_change` | なし | いまの状態では許さない |
 | `Busy` | `after_change` | なし | 停止、再開、保存を進めている。どの操作かと、ジョブの ID を返す |
 | `Ending` | `never` | なし | 次の VM を作らないと決まっている |
-| `OperationBlocked` | `after_change` か `never` | なし | `blockers` を返す。`retry` の決め方は設計案の 6.4 |
+| `OperationBlocked` | `after_change` か `never` | なし | `blockers` を返す。`retry` の決め方と、理由の一覧は、設計案の 6.4。例えば、UEFI のファームウェアから起動した VM の `Save` は、#189 まで `machine_not_saveable` で断る |
 | `TimedOut` | `now` | なし。元の状態に戻した | 期限を過ぎた。待っていたものを返す |
 | `ResumedLate` | `never` | **再開した** | 期限までに動かなかった vCPU がある。後から動く |
 | `StartFailed` | `never` | **終わる** | 準備済みの VM を始められなかった |

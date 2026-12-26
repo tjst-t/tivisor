@@ -4,6 +4,10 @@
 //! ([`crate::fw_cfg`]), and this list as another file. It runs the commands in their order: it
 //! loads the files, turns offsets in them into addresses and calculates checksums. Every table
 //! that a changed address points to is then offered to the guest.
+//!
+//! No document that defines the format was found. What shows that it is right is that the firmware
+//! of `scripts/build-firmware.sh` puts the tables into RAM with it. Firmware does not report a wrong
+//! list, so the tests search for the tables there.
 
 /// The name of the file with the commands.
 pub(crate) const FILE: &str = "etc/table-loader";
