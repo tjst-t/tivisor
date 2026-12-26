@@ -19,6 +19,9 @@ use crate::json::{
 
 /// How long everything together can take. Only the events of a VM come later too.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long reading what has already come can take after that. This only matters if the server
+/// continues to send.
+const LATE_READING: Duration = Duration::from_secs(1);
 
 /// Why a client has no result.
 #[derive(Debug)]
@@ -450,6 +453,8 @@ impl Replies {
         let mut buffer = [0; 4096];
         // There is no NUL before this position.
         let mut searched = 0;
+        // When to give up, once the deadline is over.
+        let mut late_end = None;
         loop {
             let new = &self.received[searched..];
             let end = new.iter().position(|&byte| byte == 0);
@@ -464,18 +469,30 @@ impl Replies {
                 return Ok(Some(reply));
             }
             searched = length;
-            let timeout = match until {
-                // What has come in time still counts, if this process was stopped in between.
-                Until::Deadline(deadline) => {
-                    Some(left(deadline).unwrap_or(Duration::from_micros(1)))
-                }
+            let result = match until {
+                Until::Deadline(deadline) => match left(deadline) {
+                    Ok(left) => {
+                        self.stream.set_read_timeout(Some(left))?;
+                        self.stream.read(&mut buffer)
+                    }
+                    // What has come in time still counts, if this process was stopped in between.
+                    // So this counts from now, and not from the deadline. A second long stop just
+                    // after this can still lose the reply.
+                    Err(e) => {
+                        let now = Instant::now();
+                        if now > *late_end.get_or_insert(now + LATE_READING) {
+                            return Err(e);
+                        }
+                        read_without_waiting(&self.stream, &mut buffer)
+                    }
+                },
                 Until::NoReader(output) => {
                     wait_for_input(self.stream.as_fd(), output)?;
-                    None
+                    self.stream.set_read_timeout(None)?;
+                    self.stream.read(&mut buffer)
                 }
             };
-            self.stream.set_read_timeout(timeout)?;
-            match self.stream.read(&mut buffer) {
+            match result {
                 Ok(0) => return Ok(None),
                 Ok(length) => self.received.extend_from_slice(&buffer[..length]),
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -499,6 +516,20 @@ impl Replies {
         });
         reply.map_err(|e| ClientError::Unknown(format!("there is no reply: {e}")))
     }
+}
+
+/// Reads what has already come. The kind of the error is `WouldBlock` if that is nothing.
+fn read_without_waiting(stream: &UnixStream, buffer: &mut [u8]) -> io::Result<usize> {
+    // SAFETY: the pointer is valid for this length.
+    let length = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    usize::try_from(length).map_err(|_| io::Error::last_os_error())
 }
 
 /// Waits until there is something to read, or until nobody reads from `output` any more, which is an

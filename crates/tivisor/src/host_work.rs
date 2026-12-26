@@ -508,6 +508,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_reported_change_of_this_device_is_known() {
+        let failures = ReportedFailures::default();
+        let nobody = HostWork::without_control().control;
+        let [first, _second] =
+            [1, 2].map(|slot| failures.reporter(slot, Weak::clone(&nobody)).begin_change());
+        let known = || [1, 2].map(|slot| failures.has_reported_change(slot));
+        assert_eq!(known(), [false, false]);
+        let change = failures.unreported_changes()[0];
+        assert_eq!(change.slot, 1);
+        assert!(failures.set_reported(change));
+        assert_eq!(known(), [true, false]);
+        drop(first);
+        assert_eq!(known(), [false, false]);
+    }
+
+    #[test]
     fn a_failure_is_kept_until_it_is_reported_or_over() {
         struct Counter(AtomicU32);
         impl Wake for Counter {

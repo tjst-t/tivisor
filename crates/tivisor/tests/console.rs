@@ -907,6 +907,75 @@ fn the_status_tells_whether_the_vm_has_ended() {
     }
 }
 
+/// Shortly before the command stops to wait for the reply, sends one byte after the other, until the
+/// command closes the connection. Returns how many it has sent.
+fn send_slowly(mut client: UnixStream) -> usize {
+    client.write_all(b"{\"a\":\"").unwrap();
+    thread::sleep(Duration::from_millis(9_500));
+    let send = || {
+        let mut sent = 0;
+        while (&client).write_all(b"x").is_ok() {
+            sent += 1;
+            thread::sleep(Duration::from_micros(200));
+        }
+        sent
+    };
+    // If there was only one, a pause by the scheduler would be long enough for a command that waits
+    // for each byte to give up.
+    thread::scope(|scope| {
+        let threads = [(); 4].map(|()| scope.spawn(send));
+        threads.map(|thread| thread.join().unwrap()).iter().sum()
+    })
+}
+
+/// Otherwise a VMM could keep a script waiting for much longer, until the reply is too large.
+#[test]
+fn a_reply_that_comes_slowly_does_not_extend_the_time_for_it() {
+    // Less than a reply can have. All of it takes about 4 seconds.
+    const TOO_LATE: usize = 60_000;
+    let ask = |command| {
+        let server = Server::new();
+        let process = Command::new(env!("CARGO_BIN_EXE_tivisor"))
+            .args([command, "--api"])
+            .arg(&server.socket)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let sent = send_slowly(server.accept(""));
+        let output = process.wait_with_output().unwrap();
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(4), "{errors}");
+        assert!(errors.contains("there is no reply: timed out"), "{errors}");
+        sent
+    };
+    // After the connection for the console was closed.
+    let end_console = || {
+        let server = Server::new();
+        let mut console = Window::open(&server.socket, &[]);
+        drop(server.open(b""));
+        let sent = send_slowly(server.accept(".GetStatus\""));
+        let (code, text) = console.end();
+        assert_eq!(code, 4, "{text}");
+        assert!(text.contains("nobody knows whether the VM still runs"));
+        // It does not ask again.
+        server.listener.set_nonblocking(true).unwrap();
+        let error = server.listener.accept().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        sent
+    };
+    let check = |run: &dyn Fn() -> usize| {
+        // On a busy host, the command can end before the server begins with this. That shows nothing.
+        let sent = (0..5).map(|_| run()).find(|&sent| sent > 0);
+        let sent = sent.expect("the server is always too late");
+        assert!(sent < TOO_LATE, "{sent}");
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| check(&|| ask("status")));
+        scope.spawn(|| check(&|| ask("terminate")));
+        scope.spawn(|| check(&end_console));
+    });
+}
+
 /// The rest of a pasted text would be commands for the shell on the host.
 #[test]
 fn a_connection_that_ends_while_the_user_pastes_leaves_nothing_for_the_shell() {
@@ -1091,6 +1160,21 @@ fn a_reply_counts_although_the_command_was_stopped_for_a_long_time() {
     assert_eq!(console.end().0, 0);
 }
 
+/// Whether the process waits and has seen all signals, or has ended.
+fn is_idle(process: libc::pid_t) -> bool {
+    let status = fs::read_to_string(format!("/proc/{process}/status")).unwrap_or_default();
+    let field = |name| {
+        let mut lines = status.lines();
+        lines.find_map(|line| Some(line.strip_prefix(name)?.trim()))
+    };
+    match field("State:") {
+        Some(state) if !state.starts_with('Z') => {
+            state.starts_with('S') && field("ShdPnd:") == Some("0000000000000000")
+        }
+        _ => true,
+    }
+}
+
 /// The shell of the window gets SIGHUP and passes it on, which can be later than the end of the
 /// terminal.
 #[test]
@@ -1110,13 +1194,22 @@ fn a_window_that_is_closed_ends_the_command_by_the_signal() {
         drop(console.window.take());
         if has_signal {
             thread::sleep(Duration::from_millis(200));
-            // SAFETY: the call has no memory operand. The command can only have ended just now.
-            unsafe { libc::kill(command, libc::SIGHUP) };
+            // The command waits for a signal that ends it, so these do not.
+            for signal in [libc::SIGTSTP, libc::SIGCONT, libc::SIGHUP] {
+                // SAFETY: the call has no memory operand. The command can only have ended just now.
+                unsafe { libc::kill(command, signal) };
+                // Before its end, the next one would have its usual effect.
+                wait_until("the command waits again, or has ended", || is_idle(command));
+            }
         }
         console.end_of_process().0
     };
     // A busy host can be later than the command waits.
-    assert!((0..10).any(|_| code_after(true) == 128 + libc::SIGHUP));
+    let is_ended_by_signal = |code| {
+        assert!([1, 128 + libc::SIGHUP].contains(&code), "{code}");
+        code != 1
+    };
+    assert!((0..10).any(|_| is_ended_by_signal(code_after(true))));
     assert_eq!(code_after(false), 1);
 }
 
