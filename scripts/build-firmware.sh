@@ -31,13 +31,18 @@ url=https://github.com/tianocore/edk2
 #   so it also starts programs without a signature, and the variables are lost at every restart.
 # - NETWORK_ISCSI_ENABLE: TiVisor does not offer to start from iSCSI. With it, the same build had
 #   two different results.
+# - PcdConOutColumn, PcdConOutRow: text screens of 80x25 characters. Otherwise the firmware chooses
+#   240x56, because the serial port cannot tell the size of the terminal. The menus of the firmware
+#   and of GRUB are then unreadable on most terminals.
 # QEMU_PV_VARS, for variables outside of the guest, and TPM2_ENABLE are off, which is the default,
 # because TiVisor does not have these devices yet. The firmware would stop without the first one.
-options="-D SECURE_BOOT_ENABLE=TRUE -D NETWORK_ISCSI_ENABLE=FALSE"
+options="-D SECURE_BOOT_ENABLE=TRUE -D NETWORK_ISCSI_ENABLE=FALSE \
+    --pcd gEfiMdeModulePkgTokenSpaceGuid.PcdConOutColumn=80 \
+    --pcd gEfiMdeModulePkgTokenSpaceGuid.PcdConOutRow=25"
 size=4194304
 
 # The result with these tools.
-expected=621a2d29d6cabd73aae3c8db8280255624b493e145e8c1ed9475aadcd5ef9a71
+expected=9845251ca7f2418f3162b6e4d5885e17214c364669ce13d663ef92476bb583a9
 expected_tools="\
 gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
 GNU ld (GNU Binutils for Ubuntu) 2.42
