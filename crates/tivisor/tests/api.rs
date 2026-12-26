@@ -424,6 +424,8 @@ fn a_new_file_at_the_path_is_kept() {
     let socket = files.socket();
     let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
     vmm.first_connection();
+    // The VMM opens the file just after it accepts connections, and before the guest starts.
+    vmm.wait_for_guest();
     // Created while the socket exists, so the inode is another one.
     let new = files.0.join("new");
     fs::write(&new, "data").unwrap();
@@ -488,6 +490,8 @@ fn a_new_socket_after_a_removed_one_is_kept() {
     let arguments = ["--isolation=off".as_ref(), "--api".as_ref(), &*socket];
     let mut vmm = Vmm::start_with(&arguments, &socket, &files.kernel(tick()));
     vmm.first_connection();
+    // The VMM opens the file just after it accepts connections, and before the guest starts.
+    vmm.wait_for_guest();
     // The VMM has the file open. Its other descriptors do not name the path.
     let entries = fs::read_dir(vmm.proc("fd")).unwrap();
     let is_open = entries
