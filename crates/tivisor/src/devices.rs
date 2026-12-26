@@ -3,13 +3,13 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::blockers::DeviceFacts;
 use crate::control::Control;
-use crate::host_work::{SlowOperations, StopCompletion, StopResult};
+use crate::host_work::{FlushCompletion, FlushResult, SlowOperations, StopCompletion, StopResult};
 use crate::limit::Limit;
 use crate::pci::{PciFunction, PciRoot};
 use crate::saved::{DeviceKind, DeviceSlot};
@@ -80,6 +80,21 @@ impl fmt::Display for NotStopped {
 
 impl std::error::Error for NotStopped {}
 
+/// Why what the stopped devices have written may not survive a power failure of the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotFlushed {
+    /// The host has failed for the device in this slot.
+    Failed { slot: u8, error: String },
+    /// It took too long, or the VM has ended.
+    NotStopped(NotStopped),
+}
+
+impl From<NotStopped> for NotFlushed {
+    fn from(error: NotStopped) -> Self {
+        Self::NotStopped(error)
+    }
+}
+
 impl fmt::Debug for Devices {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Devices").finish_non_exhaustive()
@@ -95,7 +110,7 @@ impl Devices {
     ///
     /// Afterwards no device accesses RAM or sends an interrupt, and all interrupts from before
     /// that have reached the vCPUs or wait in the devices. If this takes longer than `timeout`,
-    /// all devices continue.
+    /// all devices continue. What the disks have written can still be only in a cache of the host.
     ///
     /// This holds no lock while it waits, so the VM can end and the guest can reset a device in
     /// the meantime. Do not call this on the control thread.
@@ -118,6 +133,21 @@ impl Devices {
             function.stop(StopCompletion::new(slot, sender.clone()));
         })?;
         drop(sender);
+        self.wait_for_all(waiting, &results, limit, |_, result| match result {
+            StopResult::Stopped => Ok(()),
+            StopResult::Gone => Err(NotStopped::Ended),
+        })?;
+        Ok(stopped)
+    }
+
+    /// Waits until each of these devices has sent a result, and `check` has accepted it.
+    fn wait_for_all<T, E: From<NotStopped>>(
+        &self,
+        mut waiting: BTreeSet<u8>,
+        results: &Receiver<(u8, T)>,
+        limit: &Limit<'_>,
+        check: impl Fn(u8, T) -> Result<(), E>,
+    ) -> Result<(), E> {
         while !waiting.is_empty() {
             let result = limit.wait(
                 |look| match look {
@@ -129,12 +159,11 @@ impl Devices {
                 |e| *e == RecvTimeoutError::Timeout,
             );
             match result {
-                Ok((slot, StopResult::Stopped)) => {
+                Ok((slot, result)) => {
+                    check(slot, result)?;
                     waiting.remove(&slot);
                 }
-                Ok((_, StopResult::Gone)) | Err(RecvTimeoutError::Disconnected) => {
-                    return Err(NotStopped::Ended);
-                }
+                Err(RecvTimeoutError::Disconnected) => return Err(NotStopped::Ended.into()),
                 Err(RecvTimeoutError::Timeout) => {
                     let mut unfinished = Vec::new();
                     self.for_each(|slot, function| {
@@ -143,11 +172,11 @@ impl Devices {
                             unfinished.push(Unfinished { slot, since });
                         }
                     })?;
-                    return Err(NotStopped::Unfinished(unfinished));
+                    return Err(NotStopped::Unfinished(unfinished).into());
                 }
             }
         }
-        Ok(stopped)
+        Ok(())
     }
 
     /// What can prevent a save. This stops and changes nothing. If the VM ends at the same time,
@@ -295,6 +324,31 @@ impl StoppedDevices {
         }
     }
 
+    /// Makes everything survive a power failure of the host that the disks have told the guest to
+    /// be written (S-J3). All disks do that at the same time.
+    ///
+    /// The host cannot cancel it. If this returns an error, it can still work on some of them. The
+    /// devices can continue nevertheless, and the next stop waits for its end. If it fails
+    /// later, the disk remembers that like any failed flush.
+    ///
+    /// A disk whose flush has failed before is no error, because the saved state tells that.
+    pub(crate) fn flush(&self, limit: &Limit<'_>) -> Result<(), NotFlushed> {
+        let (sender, results) = mpsc::channel();
+        let mut waiting = BTreeSet::new();
+        self.devices.for_each(|slot, function| {
+            waiting.insert(slot);
+            function.flush(FlushCompletion::new(slot, sender.clone()));
+        })?;
+        drop(sender);
+        let check = |slot, result| match result {
+            FlushResult::Flushed => Ok(()),
+            // At once, so that the guest does not wait for the other disks.
+            FlushResult::Failed(error) => Err(NotFlushed::Failed { slot, error }),
+            FlushResult::Gone => Err(NotStopped::Ended.into()),
+        };
+        self.devices.wait_for_all(waiting, &results, limit, check)
+    }
+
     /// The VM ends, so the devices stay as they are when this is dropped. If they continued, a
     /// disk could still change after the VM was saved.
     pub(crate) fn abandon(&self) {
@@ -378,5 +432,55 @@ mod tests {
         assert_eq!(*device.results.lock().unwrap(), [Some(NotStopped::InUse)]);
         // Now it is possible.
         drop(devices.stop(Duration::MAX).unwrap());
+    }
+
+    /// A disk that has a bug and never tells the result of a flush, or that has none.
+    struct Flushing {
+        is_broken: bool,
+    }
+
+    impl PciFunction for Flushing {
+        fn config_read(&self, _: usize, _: &mut [u8]) {}
+        fn config_write(&self, _: usize, _: &[u8]) -> Option<ConfigChange> {
+            None
+        }
+        fn decoding(&self) -> Decoding {
+            ConfigSpace::new(&Identity::default()).decoding()
+        }
+        fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+            io.complete();
+        }
+        fn stop(&self, stopped: StopCompletion) {
+            stopped.complete();
+        }
+        fn flush(&self, done: FlushCompletion) {
+            if !self.is_broken {
+                done.complete(Ok(()));
+            }
+        }
+        fn resume(&self, _: &mut SlowOperations) {}
+        fn oldest_io(&self) -> Option<Instant> {
+            None
+        }
+    }
+
+    /// Nobody knows then whether the data is durable, so it must not look like a success.
+    #[test]
+    fn a_flush_without_a_result_is_an_error() {
+        for is_broken in [false, true] {
+            let mut root = PciRoot::new();
+            for (slot, is_broken) in [(1, false), (2, is_broken), (3, false)] {
+                root.add(slot, Arc::new(Flushing { is_broken })).unwrap();
+            }
+            let root = Arc::new(root);
+            let mut devices = Devices::new(Some(&root));
+            let stopped = devices.stop(Duration::MAX).unwrap();
+            let expected = if is_broken {
+                Err(NotFlushed::NotStopped(NotStopped::Ended))
+            } else {
+                Ok(())
+            };
+            assert_eq!(stopped.flush(&Limit::new(Duration::MAX)), expected);
+        }
     }
 }

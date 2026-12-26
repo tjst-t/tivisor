@@ -122,6 +122,54 @@ impl Drop for StopCompletion {
     }
 }
 
+/// Tells whoever has stopped all devices that what this one has written survives a power failure of
+/// the host, or that it does not.
+///
+/// Dropping this value means that the VM has ended. Whoever waits then gives up.
+#[derive(Debug)]
+#[must_use = "the flush fails unless `complete` is called"]
+pub struct FlushCompletion {
+    slot: u8,
+    results: mpsc::Sender<(u8, FlushResult)>,
+    result: FlushResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FlushResult {
+    Flushed,
+    /// The text tells why.
+    Failed(String),
+    Gone,
+}
+
+impl FlushCompletion {
+    /// The result is sent together with the slot of the device.
+    pub(crate) fn new(slot: u8, results: mpsc::Sender<(u8, FlushResult)>) -> Self {
+        Self {
+            slot,
+            results,
+            result: FlushResult::Gone,
+        }
+    }
+
+    /// Reports the result, or why the host has failed. This does not block, and any thread can
+    /// call it.
+    pub fn complete(mut self, result: Result<(), String>) {
+        self.result = match result {
+            Ok(()) => FlushResult::Flushed,
+            Err(error) => FlushResult::Failed(error),
+        };
+    }
+}
+
+impl Drop for FlushCompletion {
+    fn drop(&mut self) {
+        let result = std::mem::replace(&mut self.result, FlushResult::Gone);
+        // This fails if nobody waits any more.
+        let _ = self.results.send((self.slot, result));
+    }
+}
+
 /// A failure that the operator does not know about yet.
 #[derive(Debug)]
 struct Failure {

@@ -16,13 +16,15 @@ use super::tests::hook::{Point, reach};
 impl MachineHandle {
     /// Saves the VM to two files, and leaves it paused. When this returns without an error, the
     /// data are on the disk, and the VM has done nothing since then: its devices are stopped too,
-    /// until [`Self::resume`]. So the data can continue elsewhere if this VM is ended.
+    /// until [`Self::resume`]. So the data can continue elsewhere if this VM is ended. Everything
+    /// that the guest has written to its disks survives a power failure of the host too.
     ///
     /// A running VM is paused first ([`Self::pause`]), with [`Event::Paused`]. A paused one can be
     /// saved more than once. The two files must not be the same one, which is found before the VM
     /// is paused.
     ///
-    /// `timeout` is for the time until all vCPUs and devices have stopped. **It should be much
+    /// `timeout` is for the time until all vCPUs and devices have stopped and the disks are flushed
+    /// (`fdatasync`). **It should be much
     /// longer than one second.** While a guest resets itself again and again, the limit for resets
     /// (D-28) delays the next VM by up to about a second each time, and this has to wait until that
     /// one is created. With a shorter time, such a guest could prevent most saves.

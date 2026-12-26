@@ -24,10 +24,10 @@ use super::{
     Signal, Turn, VirtioPci,
 };
 use crate::host_work::WaitCause;
-use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
+use crate::pci::{DeviceNotRestored, FailureReporter, FlushCompletion, SlowOperations};
 use crate::virtqueue::{Batch, Completion, DataBudget, Request, Taken, Written};
 pub(super) use host::Alignment;
-use pool::{Buffer, End, Job, Pool, Work};
+use pool::{Buffer, End, Flush, Job, Pool, Work};
 pub(super) use pool::{Storage, THREADS};
 pub use state::DiskState;
 use state::FlushError;
@@ -962,19 +962,19 @@ impl Work for DiskIo {
         self.execute(io, durable, buffer)
     }
 
-    fn flush(&self, io: &mut IoInFlight) -> bool {
+    fn flush(&self) -> Result<(), String> {
         let disk = &*self.disk.0;
-        if self.has_lost_data() {
+        if let Some(error) = self.disk.flush_error() {
             self.report_lost_data();
-            return false;
+            return Err(error.to_owned());
         }
-        let result = disk.storage.flush(io.parts().1.as_fd());
-        if let Err(error) = &result {
+        // The thread keeps the file.
+        disk.storage.flush(disk.file.as_fd()).map_err(|error| {
             self.report(format!("cannot {} the disk: {error}", Operation::Flush));
             // Nobody else can have set it, because the flushes come one after another.
-            let _ = disk.flush_error.set(FlushError::new(error));
-        }
-        result.is_ok()
+            let _ = disk.flush_error.set(FlushError::new(&error));
+            error.to_string()
+        })
     }
 
     fn reply(&self, io: &IoInFlight, is_durable: bool) -> u32 {
@@ -1058,7 +1058,7 @@ impl Blk {
             return Ok(Some(request.finish(Written::Ranges(&[]), len)));
         }
         let io = self.tracker.begin(request, &self.io.disk.0.file);
-        self.pool.start(Job {
+        self.pool.start(Job::Request {
             io,
             durable: self.durable,
         });
@@ -1122,6 +1122,18 @@ impl Backend for Blk {
     fn stop(&mut self, _: &mut Queues, _: bool) -> Result<(), Fault> {
         // Each request that was taken is I/O already.
         Ok(())
+    }
+
+    /// Whether the guest knows flushes does not matter. The driver before a reset can have been
+    /// another one.
+    fn flush(&mut self, done: FlushCompletion) {
+        // After a failure, the host cannot say any more what is durable. The saved state tells
+        // that, and the new VM continues with it (S-J3).
+        if self.io.disk.0.options.read_only || self.io.has_lost_data() {
+            return done.complete(Ok(()));
+        }
+        let work = self.tracker.begin_host_work();
+        self.pool.start(Job::Flush(Flush { work, done }));
     }
 
     fn reset(&mut self) {

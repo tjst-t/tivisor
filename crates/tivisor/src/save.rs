@@ -77,7 +77,7 @@ use std::time::{Duration, Instant};
 use crate::blockers::{Blocker, Code};
 use crate::clock::{ClockError, ClockMoment, ClockState};
 use crate::control::WeakControlHandle;
-use crate::devices::{Devices, NotStopped, StoppedDevices};
+use crate::devices::{Devices, NotFlushed, NotStopped, StoppedDevices};
 use crate::interrupts::StoppedInterrupts;
 use crate::limit::Limit;
 use crate::machine::{LateAnswer, OperationError};
@@ -152,8 +152,18 @@ pub enum SaveError {
     Reset,
     /// Whoever wanted the save has canceled it.
     Canceled,
-    /// The devices did not stop in time.
+    /// The devices did not stop in time, or a disk was not flushed in time.
     Devices(NotStopped),
+    /// The host could not flush a disk, so writes that the guest believes to be done can be lost.
+    /// From now on, all flushes of the guest fail
+    /// ([`Disk::flush_error`](crate::virtio::Disk::flush_error)). The VM can be saved again, and
+    /// the saved state then has this failure too.
+    Flush {
+        /// The PCI slot of the disk.
+        slot: u8,
+        /// The error of the host.
+        error: String,
+    },
     /// The clocks could not be read.
     Clocks(ClockError),
     /// The state of a vCPU could not be read.
@@ -190,6 +200,11 @@ impl fmt::Display for SaveError {
             Self::Reset => write!(f, "the save was canceled because the VM was reset"),
             Self::Canceled => write!(f, "the save was canceled"),
             Self::Devices(e) => e.fmt(f),
+            Self::Flush { slot, error } => write!(
+                f,
+                "cannot flush the disk in PCI slot {slot}, so data of the guest can be lost: \
+                 {error}"
+            ),
             Self::Clocks(e) => e.fmt(f),
             Self::Vcpu(e) => e.fmt(f),
             Self::Interrupts(e) => e.fmt(f),
@@ -204,7 +219,11 @@ impl fmt::Display for SaveError {
 impl Error for SaveError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Blocked(_) | Self::SameFile | Self::Reset | Self::Canceled => None,
+            Self::Blocked(_)
+            | Self::SameFile
+            | Self::Reset
+            | Self::Canceled
+            | Self::Flush { .. } => None,
             Self::File(e) => Some(e),
             Self::Operation(e) => Some(e),
             Self::Devices(e) => Some(e),
@@ -215,6 +234,16 @@ impl Error for SaveError {
             Self::Id(e) => Some(e),
             Self::State(e) => Some(e),
             Self::Ram(e) => Some(e),
+        }
+    }
+}
+
+impl From<NotFlushed> for SaveError {
+    fn from(e: NotFlushed) -> Self {
+        match e {
+            NotFlushed::Failed { slot, error } => Self::Flush { slot, error },
+            NotFlushed::NotStopped(NotStopped::Ended) => Self::Canceled,
+            NotFlushed::NotStopped(e) => Self::Devices(e),
         }
     }
 }
@@ -427,19 +456,18 @@ impl<'a> PausedVm<'a> {
 }
 
 impl<'a> VmWithClocks<'a> {
-    /// Stops all devices and waits for the end of their I/O, stops the input of COM1, and then
-    /// stops the timer of the IOAPIC (steps 4 and 5 of S-L1). They continue when the result is
-    /// dropped, unless an earlier save has stopped them.
+    /// Stops all devices and waits for the end of their I/O, flushes the disks, stops the input of
+    /// COM1, and then stops the timer of the IOAPIC (steps 4 and 5 of S-L1). They continue when the
+    /// result is dropped, unless an earlier save has stopped them. That save has also flushed
+    /// the disks, and nothing was written since then.
     pub fn stop_devices(mut self) -> Result<StoppedVm<'a>, SaveError> {
         let stopped = match self.vm.stopped.take() {
             Some(stopped) => stopped,
             None => {
                 let source = self.vm.source;
                 let devices = source.devices.stop_within(&self.vm.limit);
-                let devices = devices.map_err(|e| match e {
-                    NotStopped::Ended => SaveError::Canceled,
-                    e => SaveError::Devices(e),
-                })?;
+                let devices = devices.map_err(NotFlushed::from)?;
+                devices.flush(&self.vm.limit)?;
                 let serial = source.serial.stop_input();
                 // The last interrupt of a device can start this timer, so it has to stop after them.
                 let interrupts = source.vm.interrupts().stop();

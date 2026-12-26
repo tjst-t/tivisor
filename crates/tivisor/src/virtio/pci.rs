@@ -20,8 +20,8 @@ use crate::memory::GuestMemory;
 use crate::msix::{Msix, MsixPlace};
 use crate::on_panic;
 use crate::pci::{
-    DeviceNotRestored, DeviceNotSaved, DeviceState, FailureReporter, IoCompletion, PciFunction,
-    Saveable, SlowOperations, StopCompletion,
+    DeviceNotRestored, DeviceNotSaved, DeviceState, FailureReporter, FlushCompletion, IoCompletion,
+    PciFunction, Saveable, SlowOperations, StopCompletion,
 };
 use crate::range_map::AddressRange;
 use crate::saved::DeviceKind;
@@ -668,6 +668,12 @@ impl Core {
         }
     }
 
+    fn flush(&self, done: FlushCompletion) {
+        let engine = &mut *self.engine.lock();
+        // After a panic, `done` is gone, so the save gives up.
+        let _ = contain(|| engine.backend.flush(done));
+    }
+
     fn resume(&self, operations: &mut SlowOperations) {
         let engine = &mut *self.engine.lock();
         engine.pause = Pause::Off;
@@ -1132,6 +1138,10 @@ impl PciFunction for VirtioPci {
 
     fn stop(&self, stopped: StopCompletion) {
         self.core.stop(stopped);
+    }
+
+    fn flush(&self, done: FlushCompletion) {
+        self.core.flush(done);
     }
 
     fn resume(&self, operations: &mut SlowOperations) {

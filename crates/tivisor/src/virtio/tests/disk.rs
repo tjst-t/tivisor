@@ -121,7 +121,7 @@ impl FakeHost {
         self.lock().content.clone()
     }
 
-    fn durable(&self) -> Vec<u8> {
+    pub(crate) fn durable(&self) -> Vec<u8> {
         self.lock().durable.clone()
     }
 

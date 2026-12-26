@@ -56,7 +56,7 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
+use crate::pci::{DeviceNotRestored, FailureReporter, FlushCompletion, SlowOperations};
 use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, Violation};
 
 pub use blk::{Disk, DiskError, DiskOptions, DiskState, WriteErrors};
@@ -224,6 +224,12 @@ pub(crate) trait Backend: Send {
     ///
     /// There is no default, because a request that is forgotten here would be lost.
     fn stop(&mut self, queues: &mut Queues, may_begin: bool) -> Result<(), Fault>;
+
+    /// As [`PciFunction::flush`](crate::pci::PciFunction::flush). Also called if the device has
+    /// failed. What takes time needs a thread of the backend and [`IoTracker::begin_host_work`].
+    fn flush(&mut self, done: FlushCompletion) {
+        done.complete(Ok(()));
+    }
 
     /// Forgets all requests, features and settings of the driver. No I/O is in flight now.
     /// The queues are gone already, so the requests are only dropped. After a panic in here,

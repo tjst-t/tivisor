@@ -1,6 +1,8 @@
 //! What a flush promises to the guest, also if it fails (S-J3).
 
 use super::*;
+use crate::devices::{NotFlushed, NotStopped, StoppedDevices};
+use crate::limit::Limit;
 
 const LOST: &str = "an earlier flush of the disk has failed: ";
 
@@ -290,4 +292,258 @@ fn a_write_that_cannot_be_durable_is_reported() {
             "{event:?}"
         );
     }
+}
+
+/// The flush of whoever saves the VM, up to a limit.
+fn flush(stopped: &StoppedDevices, limit: Duration) -> Result<(), NotFlushed> {
+    stopped.flush(&Limit::new(limit))
+}
+
+/// Begins a flush that the host does not end, and gives up. The devices continue.
+#[track_caller]
+fn give_up_a_flush(host: &FakeHost, devices: &mut Devices) -> Instant {
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    host.block_flushes();
+    let result = flush(&stopped, SHORT);
+    // The thread of the disk can be later than the limit.
+    wait_until("the flush", || host.lock().blocked == 1);
+    unfinished(result)
+}
+
+/// When the flush of the only disk began.
+#[track_caller]
+fn unfinished(result: Result<(), NotFlushed>) -> Instant {
+    match result {
+        Err(NotFlushed::NotStopped(NotStopped::Unfinished(list))) => {
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].slot, SLOT);
+            list[0].since.unwrap()
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A limit for what must fail. The result does not depend on it.
+const SHORT: Duration = Duration::from_millis(20);
+
+/// Before a save succeeds, what the guest believes to be written has to survive a power failure.
+/// Each disk is flushed while the others are.
+#[test]
+fn a_save_flushes_all_disks_together() {
+    let hosts = [(); 4].map(|()| FakeHost::new(DIRECT));
+    let _unblock = hosts.each_ref().map(unblock_at_the_end);
+    let read_only = DiskOptions {
+        read_only: true,
+        ..options()
+    };
+    let disks = [options(), options(), read_only, options()];
+    let disks: Vec<_> = hosts.iter().zip(disks).map(|(h, o)| h.disk(o)).collect();
+    let (machine, mut devices) = machine(&disks.iter().collect::<Vec<_>>());
+    // The guest never uses the second disk, but another VM can have.
+    let mut drivers = [SLOT, SLOT + 2, SLOT + 3].map(|slot| {
+        let mut driver = Driver::new(machine.device(slot), FLUSH_FEATURE);
+        driver.receive(0, READ, 0, 512);
+        assert_eq!(driver.wait(), (0, OK, 513));
+        driver
+    });
+    // This one has failed before. From now on, its host would say that all is well.
+    hosts[3].lock().flush_errors.push_back(libc::EIO);
+    drivers[2].send(0, FLUSH, 0, &[]);
+    assert_eq!(drivers[2].wait(), (0, IO_ERROR, 1));
+    assert_eq!(hosts[3].calls(), [Call::Read(0, 512), Call::Flush]);
+    let driver = &mut drivers[0];
+    driver.send(0, WRITE, 0, &[7; 512]);
+    assert_eq!(driver.wait(), (0, OK, 1));
+    assert!(hosts[0].durable() != hosts[0].content());
+    let [first, second, read_only, failed] = &hosts;
+    [first, second].iter().for_each(|host| host.block());
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    std::thread::scope(|scope| {
+        let result = scope.spawn(|| flush(&stopped, TIMEOUT));
+        wait_until("both flushes", || {
+            [first, second].iter().all(|host| host.lock().blocked == 1)
+        });
+        first.unblock();
+        wait_until("the first flush", || first.lock().blocked == 0);
+        std::thread::sleep(WATCH);
+        assert!(!result.is_finished(), "the second disk is not flushed yet");
+        second.unblock();
+        assert_eq!(result.join().unwrap(), Ok(()));
+    });
+    assert_eq!(first.durable()[..512], [7; 512]);
+    assert_eq!(first.calls().last(), Some(&Call::Flush));
+    assert_eq!(second.calls(), [Call::Flush]);
+    assert_eq!(read_only.calls(), [Call::Read(0, 512)]);
+    assert_eq!(failed.calls(), []);
+}
+
+/// The guest can break its driver at any time. What it has written before that still counts.
+#[test]
+fn a_save_flushes_a_failed_device() {
+    let host = FakeHost::new(DIRECT);
+    let (machine, mut devices) = machine(&[&host.disk(options())]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    driver.send(0, WRITE, 0, &[7; 512]);
+    assert_eq!(driver.wait(), (0, OK, 1));
+    // A descriptor that the queue does not have.
+    driver.queue.offer(256);
+    driver.device.notify(0);
+    wait_until("the failure", || driver.device.status() & NEEDS_RESET != 0);
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    assert_eq!(flush(&stopped, TIMEOUT), Ok(()));
+    assert_eq!(host.durable()[..512], [7; 512]);
+}
+
+/// The save ends at once, although the host still flushes the other disk. The disk remembers the
+/// failure, and the next save has it instead of failing again.
+#[test]
+fn a_failed_flush_for_a_save_is_a_failed_flush() {
+    let hosts = [(); 2].map(|()| FakeHost::new(DIRECT));
+    let _unblock = hosts.each_ref().map(unblock_at_the_end);
+    let disks = hosts.each_ref().map(|host| host.disk(options()));
+    let (machine, mut devices) = machine(&disks.each_ref());
+    let mut driver = Driver::new(machine.device(SLOT + 1), FLUSH_FEATURE);
+    hosts[0].block_flushes();
+    hosts[1].lock().flush_errors.push_back(libc::EIO);
+    let error = io::Error::from_raw_os_error(libc::EIO).to_string();
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    let failure = NotFlushed::Failed {
+        slot: SLOT + 1,
+        error: error.clone(),
+    };
+    assert_eq!(flush(&stopped, TIMEOUT), Err(failure));
+    assert_eq!(disks[1].flush_error(), Some(&*error));
+    drop(stopped);
+    let event = Event::DiskError {
+        slot: SLOT + 1,
+        error: format!("cannot flush the disk: {error}"),
+    };
+    assert_eq!(machine.next_event(), event);
+    driver.send(0, WRITE, 0, &[1; 512]);
+    assert_eq!(driver.result(), (OK, 1));
+    driver.send(0, FLUSH, 0, &[]);
+    assert_eq!(driver.result(), (IO_ERROR, 1));
+    assert_eq!(hosts[1].calls(), [Call::Flush, Call::Write(0, 512)]);
+    hosts[0].unblock();
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    assert_eq!(flush(&stopped, TIMEOUT), Ok(()));
+    assert_eq!(hosts[1].calls(), []);
+}
+
+/// The host cannot cancel a flush. The guest continues meanwhile, and only its own flushes wait.
+/// The result of the old flush says nothing about what was written since then.
+#[test]
+fn the_guest_works_during_a_flush_that_a_save_has_given_up() {
+    for (features, error) in [
+        (FLUSH_FEATURE, None),
+        (FLUSH_FEATURE, Some(libc::EIO)),
+        (0, None),
+        (0, Some(libc::EIO)),
+    ] {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let disk = host.disk(options());
+        let (machine, mut devices) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), features);
+        let since = give_up_a_flush(&host, &mut devices);
+        driver.receive(0, READ, 0, 512);
+        assert_eq!(driver.wait(), (0, OK, 513));
+        driver.send(1, WRITE, 1, &[9; 512]);
+        if features != 0 {
+            assert_eq!(driver.wait(), (1, OK, 1));
+        }
+        let count = driver.queue.used_index();
+        driver.send(2, FLUSH, 0, &[]);
+        driver.receive(3, READ, 0, 512);
+        assert_eq!(driver.wait(), (3, OK, 513));
+        std::thread::sleep(WATCH);
+        assert_eq!(driver.queue.used_index(), count + 1);
+
+        // Another save waits for the same flush, and does not begin a second one.
+        match devices.stop(SHORT) {
+            Err(NotStopped::Unfinished(list)) => {
+                assert!(list.len() == 1 && list[0].since == Some(since), "{list:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(host.lock().blocked, 1);
+        host.lock().flush_errors.extend(error);
+        host.unblock();
+        let status = if error.is_some() { IO_ERROR } else { OK };
+        if features == 0 {
+            let mut ends = [driver.wait(), driver.wait()];
+            ends.sort_unstable();
+            assert_eq!(ends, [(1, status, 1), (2, status, 1)]);
+        } else {
+            assert_eq!(driver.wait(), (2, status, 1));
+        }
+        assert_eq!(disk.flush_error().is_some(), error.is_some());
+        let is_durable = host.durable()[512..1024] == [9; 512];
+        assert_eq!(is_durable, error.is_none());
+        let flushes = host.calls().iter().filter(|&&c| c == Call::Flush).count();
+        assert!(if error.is_some() {
+            flushes == 1
+        } else {
+            (2..=3).contains(&flushes)
+        });
+
+        // The next save has nothing to wait for.
+        let stopped = devices.stop(TIMEOUT).unwrap();
+        assert_eq!(flush(&stopped, TIMEOUT), Ok(()));
+        let expected = if error.is_some() { 0 } else { 1 };
+        assert_eq!(host.calls().len(), expected);
+    }
+}
+
+/// The flush does not use the RAM of the guest. The next driver waits for it only with its flushes.
+#[test]
+fn a_reset_does_not_wait_for_a_flush_that_a_save_has_given_up() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let (machine, mut devices) = machine(&[&host.disk(options())]);
+    drop(Driver::new(machine.first(), 0));
+    give_up_a_flush(&host, &mut devices);
+    machine.first().reset();
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    // This waits for the end of all I/O.
+    machine.first().config_write(COMMAND, MEMORY);
+    machine.first().enable_pci();
+    driver.send(0, WRITE, 0, &[1; 512]);
+    assert_eq!(driver.wait(), (0, OK, 1));
+    driver.send(1, FLUSH, 0, &[]);
+    assert_eq!(host.calls(), [Call::Write(0, 512)]);
+    host.unblock();
+    assert_eq!(driver.wait(), (1, OK, 1));
+    assert_eq!(host.calls(), [Call::Flush; 2]);
+}
+
+/// Nothing waits for the host at the end of the VM. The file and its lock stay until the flush has
+/// ended, as with a request of the guest.
+#[test]
+fn the_vm_can_end_during_a_flush_for_a_save() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let disk = host.disk(options());
+    let file = disk.file_for_test();
+    let (machine, mut devices) = machine(&[&disk]);
+    let log = Arc::downgrade(&machine.logs[0]);
+    drop(disk);
+    host.block_flushes();
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    std::thread::scope(|scope| {
+        let result = scope.spawn(|| flush(&stopped, SHORT));
+        wait_until("the flush", || host.lock().blocked == 1);
+        machine.end();
+        assert!(result.join().unwrap().is_err());
+    });
+    assert_eq!(
+        flush(&stopped, TIMEOUT),
+        Err(NotFlushed::NotStopped(NotStopped::Ended))
+    );
+    drop(stopped);
+    assert!(file.upgrade().is_some());
+    assert!(log.upgrade().is_some(), "the next VM could use the file");
+    host.unblock();
+    wait_until("the end of the VM", || log.upgrade().is_none());
+    assert!(file.upgrade().is_none());
 }

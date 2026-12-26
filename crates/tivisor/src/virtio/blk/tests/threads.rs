@@ -1,10 +1,12 @@
 //! The requests between the device thread and the threads of the disk. The test takes the place
 //! of the device thread.
 
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use super::*;
 use crate::address_map::AddressMap;
+use crate::host_work::FlushResult;
 use crate::memory::GuestMemory;
 use crate::virtio::in_flight::{EndedIo, KeepVm};
 use crate::virtio::tests::disk::{
@@ -191,6 +193,103 @@ fn requests_that_have_not_begun_go_back_at_the_end() {
     assert_eq!(host.calls(), [Call::Flush]);
 }
 
+/// Asks for a flush as whoever saves the VM does.
+fn flush_for_save(device: &mut Direct) -> Receiver<(u8, FlushResult)> {
+    let (sender, results) = channel();
+    device.blk.flush(FlushCompletion::new(7, sender));
+    results
+}
+
+/// The device has a free thread and can stop again as soon as somebody learns the result.
+#[test]
+fn a_flush_for_a_save_leaves_nothing_behind() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let mut device = Direct::with_host(&host, THREADS);
+    host.block();
+    let results = flush_for_save(&mut device);
+    wait_until("the flush", || host.lock().blocked == 1);
+    // A reset does not wait for it, but a stop does.
+    assert!(!device.tracker.has_io() && device.tracker.has_work());
+    assert_eq!(device.blk.pool.busy(), 1);
+    let blocked = device.tracker.block_for_test();
+    host.unblock();
+    wait_until("a free thread", || device.blk.pool.busy() == 0);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(results.try_recv().is_err(), "the device still has work");
+    drop(blocked);
+    let result = results.recv_timeout(Duration::from_secs(60));
+    assert_eq!(result.unwrap(), (7, FlushResult::Flushed));
+    assert!(!device.tracker.has_work());
+
+    // The VM ends before a thread takes it.
+    let mut device = Direct::with_host(&host, 0);
+    let results = flush_for_save(&mut device);
+    let tracker = device.tracker.clone();
+    drop(device);
+    assert_eq!(results.recv().unwrap(), (7, FlushResult::Gone));
+    assert!(!tracker.has_work());
+    assert_eq!(host.calls(), [Call::Flush]);
+}
+
+/// A flush of the guest runs, and others wait for the next one. The device stops, so only the save
+/// needs that, but it has a result for everybody.
+#[test]
+fn a_flush_for_a_save_begins_after_that_of_the_guest() {
+    for error in [None, Some(libc::EIO)] {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let mut device = Direct::with_host(&host, THREADS);
+        host.block();
+        device.send(&[FLUSH]);
+        wait_until("the first flush", || host.lock().blocked == 1);
+        device.send(&[FLUSH; 2]);
+        let results = flush_for_save(&mut device);
+        wait_until("the flushes", || {
+            device.blk.pool.waiting_for_flush() == 3 && host.lock().blocked == 1
+        });
+        device.tracker.set_stopping(true);
+        host.end_one();
+        wait_until("the second flush", || {
+            host.lock().calls.len() == 1 && host.lock().blocked == 1
+        });
+        assert!(results.try_recv().is_err());
+        host.lock().flush_errors.extend(error);
+        host.unblock();
+        assert_eq!(device.ends(), (3, 0));
+        let text = |e| std::io::Error::from_raw_os_error(e).to_string();
+        let expected = match error {
+            None => FlushResult::Flushed,
+            Some(error) => FlushResult::Failed(text(error)),
+        };
+        let result = results.recv_timeout(Duration::from_secs(60));
+        assert_eq!(result.unwrap(), (7, expected));
+        assert_eq!(host.calls(), [Call::Flush; 2]);
+    }
+}
+
+/// A save that was given up can share its flush with the guest, which continues. Otherwise the next
+/// save would be refused too early, because of a request that seems to be older than it is.
+#[test]
+fn a_request_counts_from_its_flush_also_together_with_a_save() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let mut device = Direct::with_host(&host, THREADS);
+    host.block();
+    device.send(&[FLUSH]);
+    wait_until("the first flush", || host.lock().blocked == 1);
+    device.send(&[FLUSH]);
+    let before_save = Instant::now();
+    let _results = flush_for_save(&mut device);
+    wait_until("the others", || device.blk.pool.waiting_for_flush() == 2);
+    host.end_one();
+    wait_until("the second flush", || {
+        host.lock().calls.len() == 1 && host.lock().blocked == 1
+    });
+    // The save counts from its begin.
+    assert!(device.tracker.oldest_io().unwrap() >= before_save);
+}
+
 /// A stop and the end of the VM wait for one flush of the host, and not for a second one.
 #[test]
 fn flushes_that_have_not_begun_go_back() {
@@ -202,8 +301,8 @@ fn flushes_that_have_not_begun_go_back() {
     wait_until("the flushes", || {
         device.blk.pool.waiting_for_flush() == 4 && host.lock().blocked == 1
     });
-    // Those that wait need no thread.
-    assert_eq!(device.blk.pool.busy(), 1);
+    // Those that wait need no thread. It is free a moment after they have joined the others.
+    wait_until("free threads", || device.blk.pool.busy() == 1);
     device.tracker.set_stopping(true);
     host.unblock();
     assert_eq!(device.ends(), (1, 4));

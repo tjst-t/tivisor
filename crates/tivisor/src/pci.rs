@@ -19,7 +19,9 @@ use crate::host_work::HostWork;
 use crate::pci_layout::PciLayout;
 use crate::range_map::AddressRange;
 
-pub use crate::host_work::{FailureReporter, IoCompletion, SlowOperations, StopCompletion};
+pub use crate::host_work::{
+    FailureReporter, FlushCompletion, IoCompletion, SlowOperations, StopCompletion,
+};
 pub use crate::pci_state::{
     BarPlacement, DeviceItem, DeviceNotRestored, DeviceNotSaved, DeviceState, PciBarState,
     PciFunctionState, PciNotRestored, PciNotSaved, PciState, RestoredBus, RestoredPci, Saveable,
@@ -172,6 +174,18 @@ pub trait PciFunction: Send + Sync {
     /// If the device is dropped, it drops `stopped`. This method and the next two have no
     /// default, because a device that forgets them would change RAM while it is saved.
     fn stop(&self, stopped: StopCompletion);
+
+    /// Makes everything survive a power failure of the host that the device has told the guest to
+    /// be written (S-J3). The device is stopped, so there are no other writes. This does not wait
+    /// for the host, and [`FlushCompletion::complete`] is called later, or at once if there is
+    /// nothing to do, as in a device without a disk.
+    ///
+    /// Whoever asked can give up and call [`Self::resume`] before the end. Then the device works
+    /// as usual, and the next stop waits for the end. If the device is dropped, it drops `done`,
+    /// unless the host works on it.
+    fn flush(&self, done: FlushCompletion) {
+        done.complete(Ok(()));
+    }
 
     /// Continues after [`Self::stop`], which may not be complete yet. Notifications may have
     /// been lost, so a device with queues must look at all of them once.

@@ -8,7 +8,8 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use super::super::in_flight::{IoInFlight, KeepVm};
+use super::super::in_flight::{HostWork, IoInFlight, KeepVm};
+use crate::pci::FlushCompletion;
 use crate::seccomp::{self, Allowed};
 use crate::virtqueue::Written;
 
@@ -16,12 +17,44 @@ use crate::virtqueue::Written;
 /// queue, where they can be saved and need no memory.
 pub(in super::super) const THREADS: usize = 8;
 
-/// A request for a thread.
-pub(super) struct Job {
-    pub(super) io: IoInFlight,
-    /// What is written has to be on the disk before the guest gets the result, because the
-    /// guest will never ask for a flush (S-J3).
-    pub(super) durable: bool,
+/// Work for a thread.
+pub(super) enum Job {
+    /// A request of the guest.
+    Request {
+        io: IoInFlight,
+        /// What is written has to be on the disk before the guest gets the result, because the
+        /// guest will never ask for a flush (S-J3).
+        durable: bool,
+    },
+    Flush(Flush),
+}
+
+/// A flush for whoever saves the VM. The device is stopped at its beginning, but the guest can
+/// continue before its end.
+pub(super) struct Flush {
+    /// The next stop waits for the end, but a reset does not.
+    pub(super) work: HostWork,
+    pub(super) done: FlushCompletion,
+}
+
+/// Who needs a flush.
+enum FlushUser {
+    Request(IoInFlight),
+    Save(Flush),
+}
+
+impl FlushUser {
+    /// Whether the next flush should begin for all of these. Otherwise all go back to the queue.
+    fn continue_all(users: &[Self]) -> bool {
+        let mut requests = users.iter().filter_map(|user| match user {
+            Self::Request(io) => Some(io),
+            Self::Save(_) => None,
+        });
+        // Also if a save decides, because the time of each request counts from its own flush.
+        let continues = requests.all(|io| io.steps().continues());
+        // A save cannot go back.
+        continues || users.iter().any(|user| matches!(user, Self::Save(_)))
+    }
 }
 
 /// What a request becomes.
@@ -40,9 +73,9 @@ pub(super) trait Work: Send + Sync {
     /// depends on a flush.
     fn execute(&self, io: &mut IoInFlight, durable: bool, buffer: &mut Buffer) -> End;
 
-    /// Flushes for a request, or does nothing after a failure. Returns whether everything that
-    /// was written before is durable. Never runs twice at the same time.
-    fn flush(&self, io: &mut IoInFlight) -> bool;
+    /// Makes everything durable that was written before, or tells why that is not possible. After
+    /// a failure this does nothing. Never runs twice at the same time.
+    fn flush(&self) -> Result<(), String>;
 
     /// Writes what the guest gets for a request that depends on a flush. Returns the length.
     fn reply(&self, io: &IoInFlight, is_durable: bool) -> u32;
@@ -56,16 +89,16 @@ struct State {
     jobs: VecDeque<Job>,
     /// Whether a thread flushes. It also ends the requests in `need_flush` then.
     flushing: bool,
-    /// Requests that need the next flush. They need no thread, because the guest could
+    /// Those that need the next flush. They need no thread, because the guest could
     /// otherwise stop all other I/O with a few flushes.
-    need_flush: Vec<IoInFlight>,
+    need_flush: Vec<FlushUser>,
     closing: bool,
 }
 
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
-    /// Threads that have a request or will get one.
+    /// Threads that have a job or will get one.
     busy: AtomicUsize,
 }
 
@@ -92,7 +125,14 @@ impl Shared {
     fn run(&self, work: &dyn Work) {
         // Without the memory, only a request that needs it fails.
         let mut buffer = Buffer::new();
-        while let Some(Job { mut io, durable }) = self.next() {
+        while let Some(job) = self.next() {
+            let (mut io, durable) = match job {
+                Job::Request { io, durable } => (io, durable),
+                Job::Flush(flush) => {
+                    self.flush_for(FlushUser::Save(flush), work);
+                    continue;
+                }
+            };
             // A panic ends this thread and leaves the request in flight, because nobody knows
             // what the kernel does with its RAM (D-35). The thread stays among the busy ones.
             match work.execute(&mut io, durable, &mut buffer) {
@@ -104,11 +144,7 @@ impl Shared {
                     self.release();
                     io.put_back(Written::Unknown);
                 }
-                End::NeedsFlush => {
-                    if let Some(io) = self.leave_to_flush(io, work) {
-                        self.flush(io, work);
-                    }
-                }
+                End::NeedsFlush => self.flush_for(FlushUser::Request(io), work),
             }
         }
     }
@@ -119,53 +155,66 @@ impl Shared {
         self.busy.fetch_sub(1, Ordering::Release);
     }
 
-    /// If another thread flushes, leaves the request to it. Otherwise returns it, and this
-    /// thread has to flush.
-    fn leave_to_flush(&self, io: IoInFlight, work: &dyn Work) -> Option<IoInFlight> {
+    /// If another thread flushes, leaves the user to it. Otherwise, this thread flushes.
+    fn flush_for(&self, user: FlushUser, work: &dyn Work) {
         let mut state = self.lock();
         if !state.flushing {
             state.flushing = true;
-            return Some(io);
+            drop(state);
+            return self.flush(user, work);
         }
-        state.need_flush.push(io);
+        state.need_flush.push(user);
         drop(state);
         self.release();
         work.thread_is_free();
-        None
     }
 
-    /// Flushes for a request, and then for those that came in the meantime, until there are no
+    /// Flushes for a user, and then for those that came in the meantime, until there are no
     /// more. Each result is only for requests that were complete before the flush began.
-    fn flush(&self, first: IoInFlight, work: &dyn Work) {
-        let mut requests = vec![first];
+    fn flush(&self, first: FlushUser, work: &dyn Work) {
+        let mut users = vec![first];
         // The first request always ends, so that the guest makes progress however often the
         // device stops.
         let mut continues = true;
-        while let Some(io) = requests.first_mut() {
-            let is_durable = continues && work.flush(io);
-            let ends: Vec<_> = requests
+        while !users.is_empty() {
+            let result = continues.then(|| work.flush());
+            let ends: Vec<_> = users
                 .into_iter()
-                .map(|io| {
-                    let used_len = continues.then(|| work.reply(&io, is_durable));
-                    (io, used_len)
+                .map(|user| {
+                    let used_len = match (&user, &result) {
+                        (FlushUser::Request(io), Some(result)) => {
+                            Some(work.reply(io, result.is_ok()))
+                        }
+                        _ => None,
+                    };
+                    (user, used_len)
                 })
                 .collect();
             let mut state = self.lock();
-            requests = std::mem::take(&mut state.need_flush);
-            if requests.is_empty() {
+            users = std::mem::take(&mut state.need_flush);
+            if users.is_empty() {
                 // After the result was noted, for those that ask from now on.
                 state.flushing = false;
                 self.release();
             }
             drop(state);
-            for (io, used_len) in ends {
-                match used_len {
-                    Some(used_len) => io.finish(Written::Unknown, used_len),
-                    None => io.put_back(Written::Unknown),
+            for (user, used_len) in ends {
+                match (user, used_len) {
+                    (FlushUser::Request(io), Some(used_len)) => {
+                        io.finish(Written::Unknown, used_len);
+                    }
+                    (FlushUser::Request(io), None) => io.put_back(Written::Unknown),
+                    (FlushUser::Save(Flush { work, done }), _) => {
+                        // Whoever learns the result can stop the device again at once.
+                        drop(work);
+                        if let Some(result) = &result {
+                            done.complete(result.clone());
+                        }
+                    }
                 }
             }
             // They have waited for the flush of others, and could not go back until now.
-            continues = requests.iter().all(|io| io.steps().continues());
+            continues = FlushUser::continue_all(&users);
         }
     }
 }
@@ -232,7 +281,7 @@ impl Pool {
         self.0.lock().need_flush.len()
     }
 
-    /// Passes a request to a thread. One must be free.
+    /// Passes a job to a thread. One must be free.
     pub(super) fn start(&self, job: Job) {
         debug_assert!(self.has_free_thread());
         self.0.busy.fetch_add(1, Ordering::Relaxed);
@@ -263,9 +312,16 @@ impl Drop for Pool {
         self.0.changed.notify_all();
         // The kernel does not have these. Whoever waits for the end of the I/O must not wait
         // for them, and the guest got no result.
-        let not_begun = jobs.into_iter().map(|job| job.io);
-        for io in not_begun.chain(need_flush) {
-            io.put_back(Written::Unknown);
+        let not_begun = jobs.into_iter().map(|job| match job {
+            Job::Request { io, .. } => FlushUser::Request(io),
+            Job::Flush(flush) => FlushUser::Save(flush),
+        });
+        for user in not_begun.chain(need_flush) {
+            match user {
+                FlushUser::Request(io) => io.put_back(Written::Unknown),
+                // Whoever waits for it learns that the VM has ended.
+                FlushUser::Save(flush) => drop(flush),
+            }
         }
     }
 }
