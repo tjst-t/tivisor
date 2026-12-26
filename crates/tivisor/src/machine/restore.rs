@@ -1,0 +1,280 @@
+//! Creates a [`Machine`](super::Machine) from saved data. [`crate::restore`] has the steps. This
+//! decides when they are done, and what of the saved data is still used after a reset.
+
+use std::fmt;
+use std::fs::File;
+use std::sync::{Arc, PoisonError};
+
+use super::{Config, Kept, Leaving, Machine, MachineError, Phase, Plan, Ran, Shared, Stage, VmEnd};
+use crate::control::{Event, Limits};
+use crate::host::Host;
+use crate::restore::{PreparedVm, ReadyVm, RestoreConfig, VmNotRestored};
+use crate::rtc::Battery;
+use crate::saved::{Configuration, SavedState, VcpuConfiguration};
+use crate::vcpu_state::{Msr, features};
+use crate::vm::VmWatch;
+
+/// The data of [`MachineHandle::save`](super::MachineHandle::save), for [`Machine::restore`].
+///
+/// **Only one VM may continue from the same data**, as [`RestoreConfig`] explains.
+pub struct SavedVm<'a> {
+    /// Everything except for the RAM. It can come from anywhere.
+    pub state: SavedState,
+    /// The file with the RAM, under the conditions of [`RestoreConfig::ram`].
+    pub ram: &'a File,
+    /// Whether the VM waits in [`VmState::Prepared`](super::VmState::Prepared) until
+    /// [`MachineHandle::resume`](super::MachineHandle::resume). Otherwise it continues as soon as
+    /// [`Machine::run`] is called.
+    pub waits: bool,
+}
+
+impl fmt::Debug for SavedVm<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The state contains secrets of the guest.
+        f.debug_struct("SavedVm")
+            .field("id", &self.state.id)
+            .field("waits", &self.waits)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the VMs after a reset have from the saved data, besides the addresses and the topology
+/// (S-G5). The guest has seen all of it.
+pub(super) struct Origin {
+    pub(super) vcpus: Vec<VcpuConfiguration>,
+    /// For each vCPU, the MSRs that belong to its CPUID.
+    pub(super) features: Vec<Vec<Msr>>,
+    /// The CPUID can tell it.
+    pub(super) tsc_khz: u32,
+}
+
+/// A restored VM whose clocks do not go yet.
+pub(super) struct PreparedMachine {
+    vm: PreparedVm,
+    kept: Box<Kept>,
+    waits: bool,
+}
+
+impl PreparedMachine {
+    pub(super) fn kept(&self) -> &Kept {
+        &self.kept
+    }
+
+    pub(super) fn phase(&self) -> Phase {
+        let continues = !self.waits;
+        Phase::Prepared { continues }
+    }
+
+    /// Everything of it that can be left, and the VM itself.
+    pub(super) fn into_leaving(self) -> (Leaving, PreparedVm) {
+        let watch = self.vm.vm().watch();
+        (left(self.kept, watch), self.vm)
+    }
+}
+
+fn left(kept: Box<Kept>, vm: VmWatch) -> Leaving {
+    Leaving {
+        kept,
+        clock: None,
+        vm,
+        remains: None,
+        vcpus: None,
+        io: Vec::new(),
+    }
+}
+
+impl Shared {
+    /// Waits until the operator wants the VM to continue. Returns false if it must not.
+    fn wait_for_resume(&self) -> bool {
+        let mut state = self.lock();
+        loop {
+            if state.end {
+                return false;
+            }
+            if let Phase::Prepared { continues: true } = state.phase {
+                return true;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Machine {
+    /// Creates a VM that continues where [`MachineHandle::save`](super::MachineHandle::save) has
+    /// stopped another one, on this host or on another one. This does everything that can take
+    /// long, and finds what is wrong with the data. The guest executes nothing before
+    /// [`Self::run`].
+    ///
+    /// `config` is that of the saved VM, with these differences:
+    ///
+    /// - The topology and the size of the RAM have to be those of the saved VM. They are here so
+    ///   that nobody gets a larger VM than expected from data that can come from anywhere.
+    /// - [`Config::boot`] has to be of the same kind. The restored guest runs already, so its
+    ///   kernel, initramfs and command line are only used from the next reset on. Nobody checks
+    ///   whether they are those of the saved VM.
+    /// - [`Config::clock_offset`] and [`Config::identity`] are not used. The saved data have both.
+    /// - [`Config::add_devices`] must not write to the RAM when it is called for the first time,
+    ///   because the RAM has the saved content then. The devices get their saved state later.
+    ///
+    /// The VM keeps what the guest knows about the CPUs, the frequency of the TSC, the addresses and
+    /// the identity of the saved data, also after each reset.
+    ///
+    /// [`Self::run`] sends [`Event::Restored`] and [`Event::Started`] when the VM continues. If
+    /// that fails, [`Self::run`] returns [`MachineError::NotRestored`] at once, whatever
+    /// [`Config::failure_timeout`] is: a reset would lose what the guest did before the save. The
+    /// saved data can then be restored again.
+    ///
+    /// Gives up with [`VmNotRestored::Canceled`] when `canceled` returns true, which is asked again
+    /// and again until the RAM is complete.
+    pub fn restore(
+        host: Host,
+        config: Config,
+        saved: SavedVm<'_>,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<Self, MachineError> {
+        let SavedVm { state, ram, waits } = saved;
+        let Configuration {
+            topology,
+            identity,
+            vcpus,
+            addresses,
+            devices: _,
+        } = &state.contents.configuration;
+        if config.boot.saved_as() != Some(state.machine) {
+            return Err(MachineError::OtherStart);
+        }
+        if config.topology != *topology {
+            return Err(MachineError::OtherTopology {
+                saved: *topology,
+                expected: config.topology,
+            });
+        }
+        let size = state.contents.configuration.ram();
+        if config.ram != size {
+            return Err(MachineError::OtherRam {
+                saved: size,
+                expected: config.ram,
+            });
+        }
+        let origin = Origin {
+            vcpus: vcpus.clone(),
+            features: state.contents.vcpus.iter().map(features).collect(),
+            tsc_khz: state.contents.clocks.tsc_khz,
+        };
+        let limits = Limits::new(config.on_event);
+        let mut plan = Plan {
+            host,
+            map: addresses.clone(),
+            topology: config.topology,
+            ram_allocation: config.ram_allocation,
+            boot: config.boot,
+            identity: identity.clone(),
+            serial: super::Output::new(config.serial),
+            add_devices: config.add_devices,
+            origin: Some(origin),
+        };
+        // A mistake that would only be found by the next reset.
+        plan.boot.check(&plan.map, &plan.identity)?;
+        let restore = RestoreConfig {
+            ram,
+            ram_allocation: plan.ram_allocation,
+            max_ram: size,
+            serial: Box::new(plan.serial.clone()),
+            add_devices: &mut plan.add_devices,
+        };
+        let vm = PreparedVm::new(&plan.host, state, restore, canceled)?;
+        let ram = vm.vm().ram_status().clone();
+        // The clock of the restored VM has it, and no other VM can come first.
+        let battery = Battery::new(0);
+        let kept = Box::new(Kept { battery, limits });
+        let prepared = PreparedMachine { vm, kept, waits };
+        let stage = Stage::Prepared(Box::new(prepared));
+        Ok(Self::with_stage(plan, config.failure_timeout, stage, ram))
+    }
+
+    /// Lets the restored VM continue, as soon as the operator wants that, and runs it. `None` if
+    /// the operator has given it up. It then still waits, for another call of [`Self::run`].
+    ///
+    /// All of this is on the thread that calls [`Self::run`]: the restore needs system calls that
+    /// the other threads never need (D-41).
+    pub(super) fn run_prepared(&mut self) -> Result<Option<VmEnd>, MachineError> {
+        if !self.shared.wait_for_resume() {
+            return Ok(None);
+        }
+        let Stage::Prepared(prepared) = std::mem::replace(&mut self.stage, Stage::InUse) else {
+            unreachable!("nobody else has the machine");
+        };
+        let PreparedMachine { vm, kept, waits: _ } = *prepared;
+        let watch = vm.vm().watch();
+        // Until the guest runs, an error or the operator can end this VM for good.
+        self.saved_vm_is_gone = true;
+        let ready = match commit(vm, kept) {
+            Ok(ready) => ready,
+            Err((e, kept)) => {
+                self.stage = Stage::Leaving(Box::new(left(kept, watch)));
+                return Err(e.into());
+            }
+        };
+        self.run_restored(ready, watch).map(Some)
+    }
+
+    fn run_restored(&mut self, ready: ReadyVm, watch: VmWatch) -> Result<VmEnd, MachineError> {
+        let ReadyVm {
+            vcpus,
+            mut control,
+            waiting,
+            source,
+            restored,
+        } = ready;
+        let vm = Arc::clone(&source.vm);
+        let clock = Arc::clone(&source.clock);
+        let repeated_end = vcpus.handle().repeated();
+        control.report_ram(&restored.ram);
+        control.report_clock(restored.clock);
+        control.send_event(Event::Restored(Box::new(restored)));
+        let Ran {
+            result,
+            limits,
+            io,
+            was_given_up,
+        } = self.run_threads(vcpus, control, Arc::new(source), Some(waiting));
+        self.saved_vm_is_gone = was_given_up;
+        let battery = Battery::new(0);
+        self.stage = Stage::Leaving(Box::new(Leaving {
+            clock: Some(clock),
+            remains: Some(vm),
+            vcpus: Some(repeated_end),
+            io,
+            // The clock has the battery.
+            ..left(Box::new(Kept { battery, limits }), watch)
+        }));
+        result
+    }
+}
+
+/// Everything until the threads of the vCPUs exist (steps 5 to 11 of S-L2).
+fn commit(vm: PreparedVm, kept: Box<Kept>) -> Result<ReadyVm, (VmNotRestored, Box<Kept>)> {
+    let Kept { battery, limits } = *kept;
+    // Taken by the last step.
+    let mut limits = Some(limits);
+    let committed = vm
+        .set_clocks()
+        .and_then(|vm| vm.restore_vcpus())
+        .and_then(|vm| vm.restore_fixed_devices())
+        .and_then(|vm| vm.restore_interrupts())
+        .and_then(|vm| vm.attach_pci_with(|| limits.take().expect("this is called once")));
+    let result = match committed {
+        Ok(committed) => committed.create_threads(),
+        Err(e) => Err((
+            e,
+            Box::new(limits.expect("a step that fails takes no limits")),
+        )),
+    };
+    result.map_err(|(e, limits)| {
+        let limits = *limits;
+        (e, Box::new(Kept { battery, limits }))
+    })
+}

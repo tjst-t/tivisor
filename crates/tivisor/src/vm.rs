@@ -31,7 +31,7 @@ use crate::range_map::AddressRange;
 use crate::saved::{Configuration, VcpuConfiguration};
 use crate::topology::{Topology, TopologyError};
 use crate::vcpu::Vcpu;
-use crate::vcpu_state::{HostMsrs, MsrList, NewVcpus};
+use crate::vcpu_state::{HostMsrs, MsrList, NewVcpus, StateError};
 
 /// Why an operation on a VM failed.
 #[derive(Debug)]
@@ -70,6 +70,14 @@ pub enum VmError {
         vcpu: u32,
         /// What differs.
         mismatch: CpuidMismatch,
+    },
+    /// The vCPU with this ID cannot have the MSRs about its features that it had when the VM was
+    /// saved.
+    SavedFeatures {
+        /// The ID.
+        vcpu: u32,
+        /// What is wrong.
+        error: StateError,
     },
     /// The host cannot protect the image of the firmware from the guest.
     NoReadOnlyMemory,
@@ -123,6 +131,7 @@ impl fmt::Display for VmError {
                  guest can use on this host; give the VM less RAM"
             ),
             Self::SavedCpuid { vcpu, mismatch } => write!(f, "vCPU {vcpu}: {mismatch}"),
+            Self::SavedFeatures { vcpu, error } => write!(f, "vCPU {vcpu}: {error}"),
             Self::NoReadOnlyMemory => write!(
                 f,
                 "this host cannot protect the firmware image from the guest \
@@ -166,6 +175,7 @@ impl std::error::Error for VmError {
             Self::Topology(_)
             | Self::AddressTooHigh { .. }
             | Self::SavedCpuid { .. }
+            | Self::SavedFeatures { .. }
             | Self::NoReadOnlyMemory
             | Self::AddressBitsUnknown
             | Self::FirmwareSize { .. }
@@ -693,6 +703,15 @@ impl Vm {
         &self,
         saved: &[VcpuConfiguration],
     ) -> Result<NewVcpus, VmError> {
+        Ok(NewVcpus::new(self.create_vcpus_as_saved(saved)?))
+    }
+
+    /// As [`Self::create_vcpus`], but for the reset of a VM that was restored once: it keeps the
+    /// CPUID of the saved data (S-G5).
+    pub(crate) fn create_vcpus_as_saved(
+        &self,
+        saved: &[VcpuConfiguration],
+    ) -> Result<Vec<Vcpu>, VmError> {
         let create = |(index, saved): (u32, &VcpuConfiguration)| {
             let id = self.topology.apic_id(index);
             let saved = saved_cpuid(saved)?;
@@ -705,7 +724,7 @@ impl Vm {
         };
         let vcpus: Vec<_> = (0..).zip(saved).map(create).collect::<Result<_, _>>()?;
         clock::unify(&self.resources.open.fd, &vcpus)?;
-        Ok(NewVcpus::new(vcpus))
+        Ok(vcpus)
     }
 
     /// `offered` is the CPUID that this vCPU would get if it had no saved one.

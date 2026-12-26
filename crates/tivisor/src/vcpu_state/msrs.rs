@@ -497,6 +497,15 @@ fn step(index: u32) -> u32 {
     }
 }
 
+/// Those of `msrs` that tell a guest about its CPU, and that it cannot change. They belong to its
+/// CPUID, also after a reset (S-V1). `FEATURE_CONTROL` and `DE_CFG` are missing here, because a guest
+/// can write them.
+pub(super) fn features(msrs: &[Msr]) -> Vec<Msr> {
+    let is_fixed = |index| step(index) == 0 && ![FEATURE_CONTROL, DE_CFG].contains(&index);
+    let fixed = msrs.iter().filter(|msr| is_fixed(msr.index));
+    fixed.copied().collect()
+}
+
 pub(super) fn read(fd: &VcpuFd, indices: &[u32]) -> Result<Vec<Msr>, StateError> {
     let mut result = Vec::with_capacity(indices.len());
     for part in indices.chunks(AT_ONCE) {

@@ -1,7 +1,8 @@
 //! What saving and restoring do with files. Tests replace them to let operations fail.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read};
+use std::mem::MaybeUninit;
 #[cfg(not(miri))]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -17,7 +18,7 @@ pub(super) trait Target {
 
 impl Target for File {
     fn len(&self) -> io::Result<u64> {
-        Ok(self.metadata()?.len())
+        len(self)
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
@@ -65,7 +66,7 @@ pub(super) trait Source {
 #[cfg(not(miri))]
 impl Source for File {
     fn len(&self) -> io::Result<u64> {
-        Ok(self.metadata()?.len())
+        len(self)
     }
 
     fn load(&self, data: &mut [u8], offset: u64) -> io::Result<()> {
@@ -103,4 +104,31 @@ impl Source for File {
         };
         u64::try_from(count).map_err(|_| io::Error::last_os_error())
     }
+}
+
+/// Reads a file from its start, whatever its own position is.
+pub(super) struct FromStart<'a> {
+    pub(super) file: &'a File,
+    pub(super) position: u64,
+}
+
+impl Read for FromStart<'_> {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read_at(data, self.position)?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+/// The length of an open file. `File::metadata` would use a system call that can also look at files
+/// that are not open, which a restricted process must not do (D-41). So can the one of the C library.
+fn len(file: &File) -> io::Result<u64> {
+    let mut status = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the kernel only writes to `status`, which has the right size.
+    if unsafe { libc::syscall(libc::SYS_fstat, file.as_raw_fd(), status.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel has filled it.
+    let status = unsafe { status.assume_init() };
+    Ok(status.st_size.cast_unsigned())
 }

@@ -34,7 +34,7 @@ use crate::rtc::RtcState;
 use crate::serial::SerialState;
 use crate::vcpu_state::VcpuState;
 pub(crate) use configuration::MAX_VCPUS;
-use file::Target;
+use file::{FromStart, Target};
 use format::{HEADER_LEN, Header, decode, encode, sections};
 
 /// Connects a saved state with the file of its RAM. It is different each time a VM is saved.
@@ -288,6 +288,12 @@ impl SavedState {
         target.store(&data, 0)?;
         target.sync()?;
         Ok(())
+    }
+
+    /// Reads and checks a state that is a whole file. This does not use or change the position in
+    /// the file. A process with the restrictions of `tivisor run` can do it (D-41).
+    pub fn read_from_file(file: &File) -> Result<Self, SavedStateError> {
+        Self::read_from(FromStart { file, position: 0 })
     }
 
     /// Reads and checks a state that is everything until the end of `input`.

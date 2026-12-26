@@ -1,0 +1,325 @@
+//! What can happen at the same time as the start of a restored VM (S-L5).
+
+use std::fs::File;
+use std::os::fd::FromRawFd;
+use std::sync::mpsc::{Receiver, channel};
+
+use super::hook::{self, Point};
+use super::pause::{assert_requested, image_with, run, wait_until};
+use super::*;
+use crate::restore::Restored;
+use crate::save::SaveFiles;
+use crate::saved::SavedState;
+
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+// Sends the letter `A` once after each start, and then the letter `b` forever.
+machine_code!(
+    letters,
+    "mov edx, 0x3f8",
+    "mov al, 0x41",
+    "out dx, al",
+    "mov al, 0x62",
+    "1: out dx, al",
+    "mov ecx, 1000",
+    "2: pause",
+    "dec ecx",
+    "jnz 2b",
+    "jmp 1b",
+);
+
+#[derive(Clone, Default)]
+struct Text(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Text {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Text {
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    /// How often a guest began from the kernel.
+    fn starts(&self) -> usize {
+        let text = self.0.lock().unwrap();
+        text.iter().filter(|&&letter| letter == b'A').count()
+    }
+}
+
+fn letters_config(text: &Text) -> Config {
+    let mut config = config(&image_with(letters()), b"");
+    config.ram_allocation = RamAllocation::OnDemand;
+    config.serial = Box::new(text.clone());
+    config
+}
+
+fn memory_file() -> File {
+    // SAFETY: the name is a valid string, and the result is a new descriptor.
+    unsafe {
+        let fd = libc::memfd_create(c"saved".as_ptr(), libc::MFD_CLOEXEC);
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        File::from_raw_fd(fd)
+    }
+}
+
+fn saved_vm() -> (SavedState, File) {
+    let [state, ram] = [(); 2].map(|()| memory_file());
+    let text = Text::default();
+    let machine = Machine::new(Host::open().unwrap(), letters_config(&text)).unwrap();
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the guest runs", || text.len() > 10);
+    let files = SaveFiles {
+        state: &state,
+        ram: &ram,
+    };
+    handle.save(&files, TIMEOUT, &|| false).unwrap();
+    handle.end();
+    assert_requested(&result);
+    (SavedState::read_from_file(&state).unwrap(), ram)
+}
+
+struct Restoring {
+    machine: Machine,
+    text: Text,
+    events: Receiver<(u64, Event)>,
+}
+
+fn restoring(waits: bool) -> Restoring {
+    let (state, ram) = saved_vm();
+    let text = Text::default();
+    let mut config = letters_config(&text);
+    let (sender, events) = channel();
+    config.on_event = Box::new(move |boot, event| {
+        if !matches!(
+            event,
+            Event::HugePagesMissing(_) | Event::HugePagesUnknown(_)
+        ) {
+            let _ = sender.send((boot, event));
+        }
+    });
+    let saved = SavedVm {
+        state,
+        ram: &ram,
+        waits,
+    };
+    let machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
+    Restoring {
+        machine,
+        text,
+        events,
+    }
+}
+
+/// Runs the machine, and calls `act` when its thread reaches the point.
+fn run_with(
+    mut machine: Machine,
+    point: Point,
+    act: impl FnOnce(&MachineHandle) + Send + 'static,
+) -> Receiver<(Machine, Result<End, MachineError>)> {
+    let (sender, result) = channel();
+    thread::spawn(move || {
+        let handle = machine.handle();
+        hook::set(point, move || act(&handle));
+        let result = machine.run();
+        // The test can have failed already.
+        let _ = sender.send((machine, result));
+    });
+    result
+}
+
+/// The machine, after the operator has ended it.
+#[track_caller]
+fn ended(result: &Receiver<(Machine, Result<End, MachineError>)>) -> Machine {
+    let (machine, result) = result.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(result.unwrap(), End::Requested);
+    machine
+}
+
+/// The guest that continues is not the new one that somebody wants who asks for a reset.
+#[test]
+fn a_reset_during_the_start_is_not_lost() {
+    for point in [Point::Starting, Point::Announced] {
+        let Restoring {
+            machine,
+            text,
+            events,
+        } = restoring(false);
+        let handle = machine.handle();
+        let result = run_with(machine, point, |handle| {
+            assert_eq!(handle.state(), VmState::Running);
+            assert_eq!(handle.reset(), Ok(1));
+            assert_eq!(handle.reset(), Ok(1));
+        });
+        wait_until("the next VM runs", || text.len() > 10);
+        assert_eq!(handle.status().boot, 1);
+        handle.end();
+        ended(&result);
+        // The saved guest has done nothing, or the letter would not be the first.
+        assert_eq!(text.0.lock().unwrap()[0], b'A');
+        assert_eq!(text.starts(), 1);
+        let events: Vec<_> = events.try_iter().collect();
+        let is_expected = matches!(
+            &events[..],
+            [
+                (0, Event::Restored(_)),
+                (0, Event::Started { paused: false, .. }),
+                (1, Event::Reset(ResetReason::Operator)),
+                (1, Event::Started { paused: false, .. }),
+            ]
+        );
+        assert!(is_expected, "{point:?}: {events:?}");
+    }
+}
+
+#[test]
+fn an_end_during_the_start_lets_no_guest_run() {
+    for point in [Point::Starting, Point::Announced] {
+        let Restoring { machine, text, .. } = restoring(false);
+        let result = run_with(machine, point, |handle| {
+            handle.end();
+            // The end is more important.
+            assert_eq!(handle.reset(), Err(OperationError::Ended));
+        });
+        let machine = ended(&result);
+        // A new start would not be what the operator has given up.
+        let error = run(machine).recv_timeout(TIMEOUT).unwrap().unwrap_err();
+        assert!(matches!(error, MachineError::SavedVmIsGone), "{error}");
+        assert_eq!(text.len(), 0);
+    }
+}
+
+/// There is no moment when the VM could be reset, or when somebody who wants to pause it blocks
+/// those who resume it.
+#[test]
+fn a_vm_is_prepared_from_the_beginning() {
+    let Restoring {
+        machine,
+        text,
+        events,
+    } = restoring(true);
+    let handle = machine.handle();
+    let result = run_with(machine, Point::Begun, |handle| {
+        let refused = OperationError::NotAllowed(VmState::Prepared);
+        assert_eq!(handle.reset(), Err(refused.clone()));
+        // This thread must not pause a VM.
+        let pausing = handle.clone();
+        let paused = thread::spawn(move || pausing.pause(TIMEOUT)).join();
+        assert_eq!(paused.unwrap(), Err(refused));
+        // This is not lost.
+        let resuming = handle.clone();
+        thread::spawn(move || resuming.resume(TIMEOUT));
+        wait_until("the VM continues", || continues(handle));
+    });
+    wait_until("the guest runs", || text.len() > 10);
+    handle.end();
+    ended(&result);
+    assert_eq!(text.starts(), 0);
+    assert!(events.try_iter().all(|(boot, _)| boot == 0));
+}
+
+/// As for any other VM, the pause then comes before the first instruction.
+#[test]
+fn a_pause_during_the_start_stops_the_guest_before_it_continues() {
+    let Restoring {
+        machine,
+        text,
+        events,
+    } = restoring(false);
+    let handle = machine.handle();
+    let (sender, paused) = channel();
+    let result = run_with(machine, Point::Starting, move |handle| {
+        let pausing = handle.clone();
+        thread::spawn(move || sender.send(pausing.pause(TIMEOUT)));
+        wait_until("the pause begins", || handle.0.lock().hold == Hold::Wanted);
+    });
+    assert_eq!(paused.recv_timeout(TIMEOUT), Ok(Ok(())));
+    assert_eq!(handle.state(), VmState::Paused);
+    assert_eq!(text.len(), 0);
+    handle.resume(TIMEOUT).unwrap();
+    wait_until("the guest runs", || text.len() > 10);
+    handle.end();
+    ended(&result);
+    assert_eq!(text.starts(), 0);
+    let events: Vec<_> = events.try_iter().map(|(_, event)| event).collect();
+    let is_expected = matches!(
+        &events[..],
+        [
+            Event::Restored(_),
+            Event::Started { paused: false, .. },
+            Event::Paused,
+            Event::Resumed,
+        ]
+    );
+    assert!(is_expected, "{events:?}");
+}
+
+/// A machine whose restored VM waits, but that no thread runs.
+fn prepared() -> MachineHandle {
+    let phase = Phase::Prepared { continues: false };
+    let shared = Shared::new(phase, Arc::default(), RamStatus::default());
+    shared.lock().ids = vec![0, 1];
+    MachineHandle(shared)
+}
+
+fn continues(handle: &MachineHandle) -> bool {
+    matches!(handle.0.lock().phase, Phase::Prepared { continues: true })
+}
+
+/// Nobody can resume a VM twice, or do anything else, until it runs.
+#[test]
+fn only_one_thread_resumes_a_prepared_vm() {
+    let handle = prepared();
+    let resuming = handle.clone();
+    let first = thread::spawn(move || resuming.resume(Duration::MAX));
+    wait_until("the VM continues", || continues(&handle));
+    assert_eq!(handle.status().activity, Some(Activity::Resuming));
+    for result in [handle.resume(TIMEOUT), handle.pause(TIMEOUT)] {
+        assert_eq!(result, Err(OperationError::Busy));
+    }
+    handle.end();
+    assert_eq!(first.join().unwrap(), Err(OperationError::Ended));
+}
+
+/// The VM is not as before, because nobody can take the request back.
+#[test]
+fn a_prepared_vm_can_continue_after_the_time_is_over() {
+    let handle = prepared();
+    let late = Err(OperationError::ResumedLate(vec![0, 1]));
+    assert_eq!(handle.resume(Duration::from_millis(1)), late);
+    assert!(continues(&handle));
+    let refused = OperationError::NotAllowed(VmState::Prepared);
+    assert_eq!(handle.pause(TIMEOUT), Err(refused));
+}
+
+/// The event tells what a log needs.
+#[test]
+fn the_event_belongs_to_the_saved_data() {
+    let (state, ram) = saved_vm();
+    let id = state.id;
+    let (sender, events) = channel::<Restored>();
+    let mut config = letters_config(&Text::default());
+    config.on_event = Box::new(move |_, event| {
+        if let Event::Restored(restored) = event {
+            sender.send(*restored).unwrap();
+        }
+    });
+    let saved = SavedVm {
+        state,
+        ram: &ram,
+        waits: false,
+    };
+    let machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
+    let handle = machine.handle();
+    let result = run(machine);
+    assert_eq!(events.recv_timeout(TIMEOUT).unwrap().id, id);
+    handle.end();
+    assert_requested(&result);
+}

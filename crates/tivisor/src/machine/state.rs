@@ -9,8 +9,8 @@ use std::fmt;
 pub enum VmState {
     /// [`Machine::run`](super::Machine::run) was not called yet.
     NotStarted,
-    /// The VM was restored from saved data, and its clocks and timers are not set yet. No VM
-    /// gets into this state yet.
+    /// The VM was restored from saved data, and its clocks and timers are not set yet. The
+    /// guest continues with [`MachineHandle::resume`](super::MachineHandle::resume).
     Prepared,
     /// The vCPUs run. This includes a reset, and a VM that is about to end or to pause.
     Running,
@@ -65,18 +65,22 @@ pub enum Action {
 }
 
 impl VmState {
+    /// Whether there is a VM that can continue, now or after a resume.
+    pub(super) fn exists(self) -> bool {
+        matches!(self, Self::Prepared | Self::Running | Self::Paused)
+    }
+
     /// Whether this state allows the action. Something else can still prevent it, for example
     /// another operation that is not finished, or that the VM ends already.
     ///
     /// This is the rule only. [`Action::SendNmi`] and [`Action::Reconfigure`] are not implemented
-    /// yet: no function does them, although this returns true. No VM is in [`Self::Prepared`] yet
-    /// either.
+    /// yet: no function does them, although this returns true.
     pub fn allows(self, action: Action) -> bool {
-        use Action::{End, Pause, Reset, Resume, Save, SendNmi, Start};
+        use Action::{End, Pause, Reset, Resume, SendNmi, Start};
         match self {
             Self::NotStarted => matches!(action, Start | End),
-            // Saving it again gives the same data.
-            Self::Prepared => matches!(action, Resume | End | Save),
+            // Whoever has restored it still has the data that a save would write.
+            Self::Prepared => matches!(action, Resume | End),
             Self::Running => !matches!(action, Start | Resume),
             Self::Paused => !matches!(action, Start | Pause | SendNmi),
             Self::Failed => matches!(action, Reset | End),
@@ -104,7 +108,7 @@ mod tests {
             (PressPowerButton, [false, false, true, true, false, false]),
             (SendNmi, [false, false, true, false, false, false]),
             (Reconfigure, [false, false, true, true, false, false]),
-            (Save, [false, true, true, true, false, false]),
+            (Save, [false, false, true, true, false, false]),
         ] {
             assert_eq!(
                 STATES.map(|state| state.allows(action)),

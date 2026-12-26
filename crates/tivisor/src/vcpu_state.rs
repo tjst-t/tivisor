@@ -74,6 +74,20 @@ pub(crate) use msrs::{HostMsrs, MsrList};
 #[cfg(doc)]
 use crate::vm::Vm;
 
+/// The MSRs that tell the guest about this vCPU, and that it cannot change (S-V1).
+pub(crate) fn features(saved: &VcpuState) -> Vec<Msr> {
+    msrs::features(&saved.msrs)
+}
+
+/// Gives a vCPU that has not run yet the [`features`] of a saved one.
+pub(crate) fn write_features(vcpu: &Vcpu, features: &[Msr]) -> Result<(), VmError> {
+    let vcpu_id = vcpu.id();
+    msrs::write(vcpu.fd(), features).map_err(|error| VmError::SavedFeatures {
+        vcpu: vcpu_id,
+        error,
+    })
+}
+
 /// The parts of the events that KVM reports as valid. It ignores the others.
 const EVENTS: u32 = KVM_VCPUEVENT_VALID_NMI_PENDING
     | KVM_VCPUEVENT_VALID_SHADOW

@@ -39,6 +39,12 @@ record!(Configuration {
 } check Configuration::check);
 
 impl Configuration {
+    /// How many bytes of RAM the VM has.
+    pub fn ram(&self) -> u64 {
+        let ranges = self.addresses.ram_ranges();
+        ranges.iter().map(|range| range.len()).sum()
+    }
+
     fn check(&self) -> Result<(), &'static str> {
         if self.vcpus.len() as u64 != u64::from(self.topology.vcpus()) {
             return Err("the number of vCPUs");

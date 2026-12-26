@@ -62,7 +62,8 @@ fn the_most_important_activity_is_reported() {
         check(None);
     }
     shared.lock().operating = None;
-    for phase in [Phase::Created, Phase::Ending, failed()] {
+    let prepared = Phase::Prepared { continues: false };
+    for phase in [Phase::Created, prepared, Phase::Ending, failed()] {
         shared.set_phase(phase);
         check(None);
     }

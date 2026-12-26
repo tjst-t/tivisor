@@ -9,11 +9,12 @@ use std::io;
 use std::os::fd::FromRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use tivisor::bus::{ConfigChange, Device};
 use tivisor::control::Event;
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
@@ -34,7 +35,7 @@ pub const SLOT: u8 = 3;
 
 // Loads the driver, and starts a process on each of 4 CPUs. Each reads random numbers, sleeps for a
 // millisecond and prints its letter, forever. If a system call fails, the process prints an `X`
-// and stops.
+// and stops. The first process also reads [`ORDERS`], which can end the VM.
 machine_code!(
     busy_init,
     "sub rsp, 4096",
@@ -70,6 +71,9 @@ machine_code!(
     "jz 2f",
     "dec ebx",
     "jnz 1b",
+    "mov eax, 172", // iopl
+    "mov edi, 3",
+    "call 4f",
     // Each process goes to its CPU.
     "2: mov eax, 1",
     "mov ecx, ebx",
@@ -94,7 +98,21 @@ machine_code!(
     "call 4f",
     "mov [rsp], r13",
     "call 5f",
-    "jmp 3b",
+    "test ebx, ebx",
+    "jnz 3b",
+    "mov edx, 0x5f0",
+    "in al, dx",
+    "mov edx, 0x1234567", // LINUX_REBOOT_CMD_RESTART
+    "cmp al, 1",
+    "je 8f",
+    "mov edx, 0x4321fedc", // LINUX_REBOOT_CMD_POWER_OFF
+    "cmp al, 2",
+    "jne 3b",
+    "8: mov eax, 169", // reboot
+    "mov edi, 0xfee1dead",
+    "mov esi, 672274793",
+    "call 4f",
+    "ud2",
     // Prints the letter at the stack pointer of the caller.
     "5: mov eax, 1", // write
     "mov edi, 1",
@@ -120,11 +138,54 @@ machine_code!(
     "24: .asciz \"\"",
 );
 
+/// The port that tells the guest what to do. Without the device, it reads as 0xff.
+pub const ORDERS: u16 = 0x5f0;
+pub const RESTART: u8 = 1;
+pub const POWER_OFF: u8 = 2;
+
+/// The guest follows each order once.
+#[derive(Default)]
+pub struct Orders(AtomicU8);
+
+impl Orders {
+    pub fn give(&self, order: u8) {
+        self.0.store(order, Ordering::SeqCst);
+    }
+}
+
+impl Device for Orders {
+    fn read(&self, _: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        data.fill(self.0.swap(0, Ordering::SeqCst));
+        None
+    }
+    fn write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+}
+
 /// Adds the only device that the guest needs.
 pub fn add_rng(vm: &Vm, root: &mut PciRoot) -> Result<(), DeviceError> {
     let thread = DeviceThread::new()?;
     root.add(SLOT, VirtioPci::rng(vm, &thread)?)?;
     Ok(())
+}
+
+/// The VM of [`Guest`], without anybody who receives the events.
+pub fn config(ram: u64, output: &Output) -> Config {
+    let topology = Topology::one_package(VCPUS);
+    let files: [(&str, &[u8]); 2] = [
+        ("init", &elf(busy_init())),
+        ("virtio-rng", &virtio_rng_module()),
+    ];
+    let boot = BootSource::Kernel(Kernel {
+        image: kernel(),
+        initramfs: cpio_files(&files),
+        command_line: b"console=ttyS0 panic=-1".to_vec(),
+    });
+    let mut config = Config::new(topology, ram, boot, Duration::ZERO);
+    config.serial = Box::new(output.clone());
+    config.add_devices = Box::new(|vm, root, _| add_rng(vm, root));
+    config
 }
 
 pub struct Guest {
@@ -139,18 +200,7 @@ impl Guest {
     pub fn new(ram: u64, fills_ram: bool) -> Self {
         let output = Output::default();
         let (sender, events) = channel();
-        let topology = Topology::one_package(VCPUS);
-        let files: [(&str, &[u8]); 2] = [
-            ("init", &elf(busy_init())),
-            ("virtio-rng", &virtio_rng_module()),
-        ];
-        let boot = BootSource::Kernel(Kernel {
-            image: kernel(),
-            initramfs: cpio_files(&files),
-            command_line: b"console=ttyS0 panic=-1".to_vec(),
-        });
-        let mut config = Config::new(topology, ram, boot, Duration::ZERO);
-        config.serial = Box::new(output.clone());
+        let mut config = config(ram, &output);
         config.add_devices = Box::new(move |vm, root, _| {
             if fills_ram {
                 for page in (1 << 20..ram).step_by(4096) {

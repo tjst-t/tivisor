@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 
 use tivisor::address_map::RegionKind;
 use tivisor::bus::ConfigChange;
-use tivisor::clock::ClockState;
+use tivisor::clock::{ClockError, ClockState};
 use tivisor::config_space::Decoding;
 use tivisor::control::{ControlEnd, Event};
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
-use tivisor::machine::{BootSource, Config, DeviceError, End, Machine};
+use tivisor::machine::{BootSource, Config, DeviceError, End, Machine, MachineError, SavedVm};
 use tivisor::pci::{
     FailureReporter, IoCompletion, PciFunction, PciNotRestored, PciRoot, Saveable, SlowOperations,
     StopCompletion,
@@ -896,10 +896,79 @@ fn try_changed(
         serial: Box::new(output.clone()),
         add_devices: &mut add_devices,
     };
-    let result = restore_in_steps(PreparedVm::new(&host(), state, config, &canceled));
+    let result = restore_in_steps(PreparedVm::new(&host(), state.clone(), config, &canceled));
+    if let Err((step, _)) = &result {
+        check_machine(state, ram, around, *step);
+    }
     assert!(!*works.lock().unwrap());
     assert_eq!(output_of(&output), []);
     result
+}
+
+/// Fails unless a whole machine finds the same mistake, which a single step has found, and ends
+/// without any effect.
+fn check_machine(state: SavedState, ram: &File, around: Around, step: Step) {
+    let Around {
+        max_ram,
+        patience,
+        device,
+    } = around;
+    let output = Output::default();
+    let works = Arc::new(Mutex::new(false));
+    let configuration = &state.contents.configuration;
+    let boot = BootSource::Kernel(Kernel::new(boot::bzimage(counts())));
+    let size = configuration.ram().min(max_ram);
+    // The machine would wait for the operator after any other error.
+    let mut config = Config::new(configuration.topology, size, boot, Duration::MAX);
+    config.serial = Box::new(output.clone());
+    let for_devices = Arc::clone(&works);
+    config.add_devices = Box::new(move |vm, root, _| {
+        let slot = match device {
+            Device::Fails => return Err("there is no such device".into()),
+            Device::Missing => return Ok(()),
+            Device::InSlot(slot) => slot,
+            Device::Works | Device::Refused => SLOT,
+        };
+        let device = Refusing {
+            device: VirtioPci::rng(vm, &DeviceThread::new()?)?,
+            refuses: device == Device::Refused,
+            works: Arc::clone(&for_devices),
+        };
+        Ok(root.add(slot, Arc::new(device))?)
+    });
+    let started = Arc::new(Mutex::new(false));
+    let for_event = Arc::clone(&started);
+    config.on_event = Box::new(move |_, event| {
+        *for_event.lock().unwrap() |= matches!(event, Event::Started { .. });
+    });
+    let asked = Cell::new(0);
+    let canceled = || {
+        asked.set(asked.get() + 1);
+        patience.is_some_and(|patience| asked.get() > patience)
+    };
+    let saved = SavedVm {
+        state,
+        ram,
+        waits: false,
+    };
+    let error = match Machine::restore(host(), config, saved, &canceled) {
+        Err(error) => {
+            assert_eq!(step, Step::Prepare, "{error}");
+            error
+        }
+        Ok(mut machine) => {
+            assert_ne!(step, Step::Prepare);
+            machine.run().unwrap_err()
+        }
+    };
+    let is_expected = match error {
+        MachineError::NotRestored(_) => true,
+        MachineError::OtherRam { .. } => max_ram < MAX_RAM,
+        _ => false,
+    };
+    assert!(is_expected, "{error}");
+    assert!(!*started.lock().unwrap() && !*works.lock().unwrap());
+    assert_eq!(output_of(&output), []);
 }
 
 fn vcpu(state: &mut SavedState) -> &mut VcpuState {
@@ -1036,7 +1105,13 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
             |_, around| around.patience = Some(2),
         ),
         (
-            "an impossible TSC frequency",
+            "a TSC frequency that no host can give to a guest",
+            Prepare,
+            error!(VmNotRestored::Clocks(ClockError::NoScaling { .. })),
+            |state, _| state.contents.clocks.tsc_khz = 0,
+        ),
+        (
+            "a TSC frequency that contradicts the one of the old host",
             Clocks,
             error!(VmNotRestored::Clocks(_)),
             |state, _| state.contents.clocks.tsc_khz = 1,
@@ -1367,8 +1442,24 @@ fn restore_damaged(rounds: u32) {
             continue;
         };
         let output = Output::default();
-        let vm = match prepare(state, &files.ram, &output).and_then(PreparedVm::commit) {
-            Ok(vm) => vm,
+        let configuration = &state.contents.configuration;
+        // The byte can be the size.
+        if configuration.ram() > MAX_RAM {
+            refused += 1;
+            continue;
+        }
+        let boot = BootSource::Kernel(Kernel::new(boot::bzimage(counts())));
+        let (topology, ram) = (configuration.topology, configuration.ram());
+        let mut config = Config::new(topology, ram, boot, Duration::ZERO);
+        config.serial = Box::new(output.clone());
+        config.add_devices = Box::new(|vm, root, _| add_rng(vm, root));
+        let saved = SavedVm {
+            state,
+            ram: &files.ram,
+            waits: false,
+        };
+        let mut machine = match Machine::restore(host(), config, saved, &|| false) {
+            Ok(machine) => machine,
             Err(e) => {
                 assert!(!e.to_string().is_empty());
                 assert_eq!(output_of(&output), []);
@@ -1376,16 +1467,28 @@ fn restore_damaged(rounds: u32) {
                 continue;
             }
         };
-        let vm = vm.start().unwrap();
-        let mut control = vm.control;
-        control.on_event(|_| {});
-        let control = thread::spawn(move || control.run());
-        // The guest may fail in any way.
+        let handle = machine.handle();
+        let thread = thread::spawn(move || machine.run());
+        // The guest may fail in any way, or be reset.
+        let start = Instant::now();
+        while !handle.has_started() && !thread.is_finished() {
+            assert!(start.elapsed() < TIMEOUT, "{place:#x} {change:#x}");
+            thread::yield_now();
+        }
         thread::sleep(Duration::from_millis(1));
-        let ended = vm.vcpus.end(TIMEOUT);
-        assert!(ended.is_ok(), "{place:#x} {change:#x}: {ended:?}");
-        wait::join(control, TIMEOUT);
-        started += 1;
+        handle.end();
+        let result = wait::join(thread, TIMEOUT);
+        if handle.has_started() {
+            let is_late = matches!(result, Err(MachineError::NotEnded(_)));
+            assert!(!is_late, "{place:#x} {change:#x}: {result:?}");
+            started += 1;
+        } else {
+            let error = result.unwrap_err();
+            let is_expected = matches!(error, MachineError::NotRestored(_));
+            assert!(is_expected, "{place:#x} {change:#x}: {error}");
+            assert_eq!(output_of(&output), []);
+            refused += 1;
+        }
     }
     println!("{unreadable} unreadable, {refused} refused, {started} started");
     assert!(unreadable > 0 && refused > 0 && started > 0);

@@ -119,7 +119,7 @@ impl Kernel {
             kernel: &self.image,
             initramfs: &self.initramfs,
             command_line: &self.command_line,
-            // No `Machine` is restored or copied yet, so it would never change.
+            // A `Machine` that is restored does not change it yet, so there is nothing to tell.
             generation_id: None,
             identity,
         }

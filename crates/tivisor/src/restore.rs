@@ -106,7 +106,7 @@ use std::time::Duration;
 
 use crate::bus::{BusEditor, BusError, DeviceBus};
 use crate::clock::{ClockError, ClockState, ClockStatus, TscFrequency};
-use crate::control::{Control, ControlHandle, Event};
+use crate::control::{Control, ControlHandle, Event, Limits};
 use crate::device_state::InvalidState;
 use crate::devices::{RestoredDevices, kinds};
 use crate::host::Host;
@@ -115,7 +115,7 @@ use crate::machine::DeviceError;
 use crate::pci::{PciNotRestored, PciRoot, RestoredPci};
 use crate::power::{PowerManagement, PowerState};
 use crate::rtc::{Rtc, RtcState};
-use crate::save::SerialPort;
+use crate::save::{SerialPort, Source};
 use crate::saved::{
     Configuration, Contents, DeviceSlot, MachineVersion, RamFileError, SavedId, SavedState,
     read_ram,
@@ -330,7 +330,8 @@ struct Common {
     /// Until the vCPUs run, nothing may send interrupts again.
     interrupts: StoppedInterrupts,
     vm: Arc<Vm>,
-    /// For another save.
+    /// Both are for another save.
+    machine: MachineVersion,
     configuration: Configuration,
     bus: DeviceBus,
     rtc: Arc<Rtc>,
@@ -478,7 +479,7 @@ impl PreparedVm {
             MachineVersion::DirectBoot2 => {}
         }
         let map = &configuration.addresses;
-        let ram = map.ram_ranges().iter().map(|range| range.len()).sum();
+        let ram = configuration.ram();
         if ram > config.max_ram {
             return Err(VmNotRestored::TooMuchRam {
                 saved: ram,
@@ -522,6 +523,7 @@ impl PreparedVm {
             common: Common {
                 interrupts,
                 vm,
+                machine,
                 configuration,
                 bus,
                 rtc,
@@ -539,6 +541,11 @@ impl PreparedVm {
             pci,
             editor,
         })
+    }
+
+    /// The VM.
+    pub(crate) fn vm(&self) -> &Vm {
+        &self.common.vm
     }
 
     /// Restores everything else (steps 5 to 11 of S-L2). The clocks go on from here, so the VM
@@ -644,6 +651,15 @@ impl VmWithInterrupts {
     /// Connects the PCI devices to the guest and to the host (the last part of step 11 of S-L2).
     /// They have their state since [`PreparedVm::new`], and do nothing yet.
     pub fn attach_pci(self) -> Result<CommittedVm, VmNotRestored> {
+        self.attach_pci_with(|| Limits::new(Box::new(|_, _| {})))
+    }
+
+    /// As [`Self::attach_pci`], for a VM whose resets keep the limits. They are only taken if
+    /// nothing else can fail.
+    pub(crate) fn attach_pci_with(
+        self,
+        limits: impl FnOnce() -> Limits,
+    ) -> Result<CommittedVm, VmNotRestored> {
         let Self(VmWithVcpus {
             common,
             restored,
@@ -651,7 +667,8 @@ impl VmWithInterrupts {
             pci,
             editor,
         }) = self;
-        let (handle, control, devices) = Control::restored(pci.attach(editor)?);
+        let bus = pci.attach(editor)?;
+        let (handle, control, devices) = Control::restored_with_limits(bus, limits());
         Ok(CommittedVm {
             common,
             restored,
@@ -663,6 +680,34 @@ impl VmWithInterrupts {
     }
 }
 
+/// What still waits when the threads of the vCPUs exist.
+pub(crate) struct WaitingDevices {
+    devices: RestoredDevices,
+    interrupts: StoppedInterrupts,
+}
+
+impl WaitingDevices {
+    /// Lets the devices run (step 12 of S-L2). The vCPUs come next. `control` has to be the one of
+    /// the same VM.
+    pub(crate) fn resume(self, control: &Control) {
+        let resumed = self.devices.resume(control);
+        resumed.expect("both belong to this VM");
+        // Not earlier, so that nothing but the devices sends interrupts until now. Without a vCPU
+        // that runs, it would do no harm.
+        drop(self.interrupts);
+    }
+}
+
+/// A restored VM whose vCPUs have threads, but do not run yet. Nothing can fail any more.
+pub(crate) struct ReadyVm {
+    pub(crate) vcpus: VcpuThreads,
+    pub(crate) control: Control,
+    pub(crate) waiting: WaitingDevices,
+    /// For another save.
+    pub(crate) source: Source,
+    pub(crate) restored: Restored,
+}
+
 impl CommittedVm {
     /// Lets the devices and then the vCPUs run (steps 12 and 13 of S-L2). Each vCPU first learns
     /// that it was paused.
@@ -670,6 +715,21 @@ impl CommittedVm {
     /// The devices look at their queues and send interrupts, because some can have been lost with
     /// the old VM. If this fails, nothing of that has happened.
     pub fn start(self) -> Result<RunningVm, VmNotRestored> {
+        let ready = self.create_threads().map_err(|(e, _)| e)?;
+        ready.waiting.resume(&ready.control);
+        ready.vcpus.handle().run();
+        Ok(RunningVm {
+            vcpus: ready.vcpus,
+            control: ready.control,
+            vm: ready.source.vm,
+            power: ready.source.power,
+            restored: ready.restored,
+        })
+    }
+
+    /// Everything of [`Self::start`] that can fail, without an effect on the guest or on anything
+    /// outside the VM. An error comes with the limits, which belong to the machine.
+    pub(crate) fn create_threads(self) -> Result<ReadyVm, (VmNotRestored, Box<Limits>)> {
         let Self {
             common,
             restored,
@@ -678,11 +738,35 @@ impl CommittedVm {
             mut control,
             devices,
         } = self;
-        let vm = common.vm;
+        let Common {
+            interrupts,
+            vm,
+            machine,
+            configuration,
+            bus,
+            rtc,
+            power,
+            serial,
+            ..
+        } = common;
+        let source = Source {
+            vm: Arc::clone(&vm),
+            machine: Some(machine),
+            topology: configuration.topology,
+            identity: configuration.identity,
+            vcpus: configuration.vcpus,
+            clock: rtc,
+            power,
+            serial,
+            devices: control.devices(),
+            control: handle.downgrade(),
+        };
         // The next run reports an error. It does not end the VM (S-T4).
         vcpus.iter_mut().for_each(Vcpu::announce_pause);
-        let vcpus = VcpuThreads::new(vcpus, Arc::new(common.bus), handle.clone())?;
-        // Nothing can fail from now on.
+        let vcpus = match VcpuThreads::new(vcpus, Arc::new(bus), handle.clone()) {
+            Ok(vcpus) => vcpus,
+            Err(e) => return Err((e.into(), Box::new(control.into_limits()))),
+        };
         if !restored.missing_msrs.is_empty() {
             handle.send_event(Event::MsrsNotSaved {
                 msrs: restored.missing_msrs.clone(),
@@ -696,17 +780,14 @@ impl CommittedVm {
         let (keep_alive, clock) = (vm.keep_alive(), restored.clock);
         // If KVM does not answer, its last answer counts.
         control.check_clock_later(move || clock.again(&keep_alive).unwrap_or(clock));
-        let resumed = devices.resume(&control);
-        resumed.expect("both belong to this VM");
-        // Not earlier, so that nothing but the devices sends interrupts until now. Without a vCPU
-        // that runs, it would do no harm.
-        drop(common.interrupts);
-        vcpus.handle().run();
-        Ok(RunningVm {
+        Ok(ReadyVm {
             vcpus,
             control,
-            vm,
-            power: common.power,
+            waiting: WaitingDevices {
+                devices,
+                interrupts,
+            },
+            source,
             restored,
         })
     }

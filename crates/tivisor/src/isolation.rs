@@ -37,6 +37,8 @@ pub struct Uses<'a> {
     pub disks: bool,
     /// At least one network interface.
     pub nics: bool,
+    /// The VM comes from saved data.
+    pub restore: bool,
 }
 
 /// For which parts of a VM the process needs further system calls.
@@ -44,6 +46,7 @@ pub struct Uses<'a> {
 struct Parts {
     disks: bool,
     nics: bool,
+    restore: bool,
     api: bool,
     /// Whether the file of the socket is removed at the end.
     remove_socket: bool,
@@ -225,6 +228,7 @@ impl Isolation {
         let parts = Parts {
             disks: uses.disks,
             nics: uses.nics,
+            restore: uses.restore,
             api: uses.socket.is_some(),
             remove_socket: uses.socket.is_some(),
         };
@@ -385,6 +389,19 @@ const OPERATIONS: [u32; 38] = [
     0x4008_ae6a, // KVM_SET_GSI_ROUTING, by every thread that sends interrupts
 ];
 
+/// What only a restore needs, on the main thread. A guest that has taken over the process could
+/// change the state of its own vCPUs with these. Other processes do not have them, only because they
+/// never need them.
+const RESTORE_OPERATIONS: [u32; 7] = [
+    0x4004_ae99, // KVM_SET_MP_STATE
+    0x4040_aea0, // KVM_SET_VCPU_EVENTS
+    0xaea2,      // KVM_SET_TSC_KHZ, also after a reset
+    0x4080_aea2, // KVM_SET_DEBUGREGS
+    0x5000_aea5, // KVM_SET_XSAVE
+    0x4188_aea7, // KVM_SET_XCRS
+    0x4140_aecd, // KVM_SET_SREGS2
+];
+
 /// What all threads together may do after the start. No thread can do anything else, whatever its
 /// own list says.
 ///
@@ -469,6 +486,15 @@ fn calls_of_the_process(parts: Parts) -> Allowed {
         allowed.add(libc::SYS_readv, []);
         allowed.add(libc::SYS_writev, []);
         allowed.add_operation(libc::TUNSETOFFLOAD);
+    }
+    if parts.restore {
+        // The file with the RAM, and the file behind the RAM.
+        for call in [libc::SYS_fstat, libc::SYS_lseek, libc::SYS_preadv] {
+            allowed.add(call, []);
+        }
+        for operation in RESTORE_OPERATIONS {
+            allowed.add_operation(operation as libc::Ioctl);
+        }
     }
     if parts.api {
         crate::api::add_calls(&mut allowed);

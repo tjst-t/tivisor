@@ -28,6 +28,7 @@ pub use crate::host_work::WaitCause;
 use crate::host_work::{FailureKind, HostWork, ReportedFailures, UnfinishedIo, Wake};
 use crate::pci::{PciNotSaved, PciState, RestoredBus};
 use crate::pci_layout::UpdateError;
+use crate::restore::Restored;
 use crate::stop::REPEAT;
 use crate::vm::RamStatus;
 
@@ -276,12 +277,16 @@ pub enum Event {
     Started {
         /// The vCPUs, in the order of their IDs.
         threads: Vec<VcpuThread>,
-        /// Whether this VM is paused because the last one was. Its guest then starts only after
+        /// Whether this VM is paused because the last one was. It is false for a VM that was
+        /// restored, however long it has waited for that. Its guest then starts only after
         /// [`Self::Resumed`]. That can follow at once, if the reset has canceled a save that had
         /// paused the last one. If this is false, [`Self::Paused`] can still come before the first
         /// instruction of the guest.
         paused: bool,
     },
+    /// A saved VM is about to continue, and this is what is known about it. It comes once, right
+    /// before [`Self::Started`].
+    Restored(Box<Restored>),
     /// The guest enabled a BAR that has not responded for a second, because its address
     /// is not possible or another BAR is there.
     BarHidden(BarId),
@@ -766,7 +771,15 @@ impl Control {
     /// now, so they may work from now on, but only [`RestoredDevices::resume`] lets them, which
     /// needs this value. So call [`Self::run`] after that.
     pub fn restored(bus: RestoredBus) -> (ControlHandle, Self, RestoredDevices) {
-        let (handle, control) = Self::new(bus.into_editor());
+        Self::restored_with_limits(bus, Limits::new(Box::new(|_, _| {})))
+    }
+
+    /// As `restored`, for a VM whose resets keep the limits.
+    pub(crate) fn restored_with_limits(
+        bus: RestoredBus,
+        limits: Limits,
+    ) -> (ControlHandle, Self, RestoredDevices) {
+        let (handle, control) = Self::with_limits(bus.into_editor(), limits);
         let pci = control.editor.pci.as_ref();
         let devices = RestoredDevices::new(pci.expect("a restored bus has it").root());
         (handle, control, devices)
@@ -820,6 +833,16 @@ impl Control {
         check: impl FnOnce() -> ClockStatus + Send + 'static,
     ) {
         self.clock_check = Some((Instant::now() + CLOCK_CHECK_DELAY, Box::new(check)));
+    }
+
+    /// See [`Limits::report_ram`].
+    pub(crate) fn report_ram(&mut self, status: &RamStatus) {
+        self.limits.report_ram(status);
+    }
+
+    /// See [`Limits::report_clock`].
+    pub(crate) fn report_clock(&mut self, status: ClockStatus) {
+        self.limits.report_clock(status);
     }
 
     /// Knows whether the VM has to end, also if this thread has not noticed yet.

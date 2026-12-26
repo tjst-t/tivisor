@@ -15,12 +15,14 @@ use crate::directory::Directory;
 const NOTHING: Parts = Parts {
     disks: false,
     nics: false,
+    restore: false,
     api: false,
     remove_socket: false,
 };
 const EVERYTHING: Parts = Parts {
     disks: true,
     nics: true,
+    restore: true,
     api: true,
     remove_socket: true,
 };
@@ -235,7 +237,10 @@ fn only_the_known_operations_are_permitted() {
     for (number, part) in [
         (0x1277, "disks"), // BLKDISCARD
         (libc::TUNSETOFFLOAD as u32, "nics"),
-    ] {
+    ]
+    .into_iter()
+    .chain(RESTORE_OPERATIONS.map(|number| (number, "restore")))
+    {
         assert!(!permits(&nothing, number), "{part}");
         assert!(permits(&everything, number), "{part}");
     }
@@ -319,6 +324,14 @@ fn a_vm_without_a_part_has_less() {
                 ..NOTHING
             },
             libc::SYS_writev,
+            [0; 4],
+        ),
+        (
+            Parts {
+                restore: true,
+                ..NOTHING
+            },
+            libc::SYS_lseek,
             [0; 4],
         ),
         (

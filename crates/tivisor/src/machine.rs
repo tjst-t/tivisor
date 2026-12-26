@@ -19,7 +19,7 @@ use crate::address_map::{AddressMap, LayoutError};
 use crate::bars::BarsDoNotFit;
 use crate::blockers::{Blocker, Facts};
 use crate::bus::{BusEditor, BusError, DeviceBus};
-use crate::clock::ClockStatus;
+use crate::clock::{ClockError, ClockStatus};
 use crate::control::{
     Control, ControlEnd, DelayStatistics, Event, Limits, ResetReason, VcpuThread,
 };
@@ -32,6 +32,7 @@ use crate::limit::Limit;
 use crate::linux::{self, BootError, Kernel};
 use crate::pci::PciRoot;
 use crate::power::PowerManagement;
+use crate::restore::{VmNotRestored, WaitingDevices};
 use crate::rtc::{Battery, Rtc};
 use crate::save::{SerialPort, Source, Stopped};
 use crate::saved::{MachineVersion, VcpuConfiguration};
@@ -40,14 +41,17 @@ use crate::smbios::SystemIdentity;
 use crate::stop::REPEAT;
 use crate::topology::Topology;
 use crate::vcpu::{ExitReason, Vcpu};
+use crate::vcpu_state;
 use crate::vcpu_threads::{
     Failure, Failures, NotEnded, RepeatedEnd, ThreadsError, ThreadsHandle, VcpuThreads,
 };
 use crate::vm::{self, RamAllocation, RamStatus, Vm, VmBuilder, VmError, VmWatch, kvm_error};
 
+mod restore;
 mod save;
 mod state;
 
+pub use restore::SavedVm;
 pub use state::{Action, VmState};
 
 /// How long the rest of a VM may take to disappear before the next one starts: I/O that is
@@ -69,7 +73,8 @@ pub type DeviceError = Box<dyn Error + Send + Sync>;
 pub type AddDevices =
     Box<dyn FnMut(&Vm, &mut PciRoot, &mut BusEditor) -> Result<(), DeviceError> + Send>;
 
-/// How a VM starts, at first and after each reset (D-17).
+/// How a VM starts, at first and after each reset (D-17). One that was restored
+/// ([`Machine::restore`]) only starts like this after a reset.
 #[non_exhaustive]
 pub enum BootSource {
     /// Boots Linux without firmware.
@@ -246,6 +251,31 @@ pub enum MachineError {
     Bars(BarsDoNotFit),
     /// [`Config::add_devices`] failed.
     Device(DeviceError),
+    /// The clocks cannot be as in the saved data that the VM was restored from.
+    Clocks(ClockError),
+    /// The saved VM was not started in the way of [`Config::boot`].
+    OtherStart,
+    /// The saved VM has not the vCPUs of [`Config::topology`].
+    OtherTopology {
+        /// Those of the saved VM.
+        saved: Topology,
+        /// Those of the configuration.
+        expected: Topology,
+    },
+    /// The saved VM has not the RAM of [`Config::ram`].
+    OtherRam {
+        /// The bytes of the saved VM.
+        saved: u64,
+        /// The bytes in the configuration.
+        expected: u64,
+    },
+    /// The saved VM cannot continue. Its guest has not executed anything and its devices have done
+    /// nothing, so the saved data can be used again. After any other error of [`Machine::run`], the
+    /// guest may have run and changed its disks, so another start from the data would damage them.
+    NotRestored(VmNotRestored),
+    /// The saved VM did not continue and is gone, so there is nothing to run. It has to be restored
+    /// again ([`Machine::restore`]).
+    SavedVmIsGone,
     /// The vCPUs stopped because of errors.
     Failed(Vec<Failure>),
     /// The host kernel refused to remove a BAR. An event has told which one.
@@ -273,6 +303,25 @@ impl fmt::Display for MachineError {
             Self::Bus(e) => e.fmt(f),
             Self::Bars(e) => e.fmt(f),
             Self::Device(e) => write!(f, "cannot add a device: {e}"),
+            Self::Clocks(e) => e.fmt(f),
+            Self::OtherStart => write!(f, "the saved VM was started in another way"),
+            Self::OtherTopology { saved, expected } => {
+                let [saved, expected] = [saved.vcpus(), expected.vcpus()];
+                write!(
+                    f,
+                    "the saved VM has {saved} vCPUs, but {expected} are configured"
+                )?;
+                if saved == expected {
+                    write!(f, " with other packages, cores or threads")?;
+                }
+                Ok(())
+            }
+            Self::OtherRam { saved, expected } => write!(
+                f,
+                "the saved VM has {saved} bytes of RAM, but {expected} are configured"
+            ),
+            Self::NotRestored(e) => write!(f, "cannot restore the VM: {e}"),
+            Self::SavedVmIsGone => write!(f, "the saved VM has to be restored again"),
             Self::Failed(failures) => {
                 for (i, failure) in failures.iter().enumerate() {
                     let separator = if i == 0 { "" } else { "\n" };
@@ -302,7 +351,15 @@ impl Error for MachineError {
             Self::Device(e) => Some(&**e),
             Self::Failed(failures) => failures.first().map(|e| e as _),
             Self::NotEnded(e) => Some(e),
-            Self::BarNotRemoved | Self::IoNotFinished { .. } | Self::StillInUse => None,
+            Self::Clocks(e) => Some(e),
+            Self::NotRestored(e) => Some(e),
+            Self::OtherStart
+            | Self::OtherTopology { .. }
+            | Self::OtherRam { .. }
+            | Self::SavedVmIsGone
+            | Self::BarNotRemoved
+            | Self::IoNotFinished { .. }
+            | Self::StillInUse => None,
         }
     }
 }
@@ -324,6 +381,8 @@ convert_errors! {
     Bus(BusError),
     Bars(BarsDoNotFit),
     Device(DeviceError),
+    Clocks(ClockError),
+    NotRestored(VmNotRestored),
 }
 
 /// Why [`Machine::run`] returned without an error.
@@ -410,6 +469,16 @@ struct Parts {
     configuration: Vec<VcpuConfiguration>,
 }
 
+/// What [`Machine::run_threads`] leaves.
+struct Ran {
+    result: Result<VmEnd, MachineError>,
+    limits: Limits,
+    io: Vec<UnfinishedIo>,
+    /// Whether the operator has ended a restored VM before its guest could continue. Another VM
+    /// would not be the saved one.
+    was_given_up: bool,
+}
+
 /// A complete VM that has not run yet.
 struct Built {
     /// Whoever saves the VM keeps it too.
@@ -472,6 +541,8 @@ enum Stage {
     /// There is no VM.
     Empty(Box<Kept>),
     Built(Box<Built>),
+    /// A VM from saved data, before it continues.
+    Prepared(Box<restore::PreparedMachine>),
     Leaving(Box<Leaving>),
     /// A VM runs. This stays only if [`Machine::run`] panicked.
     InUse,
@@ -483,7 +554,7 @@ impl Stage {
         match self {
             Self::Empty(kept) => Some(kept),
             Self::Leaving(last) => Some(&mut last.kept),
-            Self::Built(_) | Self::InUse => None,
+            Self::Built(_) | Self::Prepared(_) | Self::InUse => None,
         }
     }
 
@@ -503,6 +574,11 @@ impl Stage {
                 }));
                 drop((parts, vm));
             }
+            Self::Prepared(prepared) => {
+                let (leaving, vm) = prepared.into_leaving();
+                *self = Self::Leaving(Box::new(leaving));
+                drop(vm);
+            }
             other => *self = other,
         }
     }
@@ -521,6 +597,11 @@ enum Phase {
     Created,
     /// The VM is being built, or waits until it may start.
     Starting,
+    /// The VM was restored, and its guest has not continued yet.
+    Prepared {
+        /// Whether it has to continue now. [`Machine::run`] can be busy with that already.
+        continues: bool,
+    },
     /// The guest has stopped for good. Whether another VM follows is not known yet.
     Ending,
     Running {
@@ -531,6 +612,8 @@ enum Phase {
         /// Whether [`Event::Started`] was sent. Until then, the vCPUs must not run, so nobody may
         /// use `vcpus` ([`State::announced_vcpus`]).
         is_announced: bool,
+        /// Whether the guest comes from saved data, so it is not as after a reset.
+        is_restored: bool,
     },
     /// [`Machine::run`] waits for the operator after an error.
     Failed {
@@ -629,6 +712,8 @@ struct State {
     statistics: ResetStatistics,
     /// Of the newest VM.
     ram: RamStatus,
+    /// Of all vCPUs.
+    ids: Vec<u32>,
     /// Whether there is no format for saving a VM that starts like this. It is the same for every
     /// VM of the machine.
     has_no_format: bool,
@@ -660,10 +745,21 @@ impl State {
     fn boot_after_reset(&self) -> u64 {
         let is_new = match self.phase {
             Phase::Created | Phase::Starting | Phase::Finished => true,
-            Phase::Running { is_announced, .. } => !is_announced,
-            Phase::Ending | Phase::Failed { .. } => false,
+            Phase::Running {
+                is_announced,
+                is_restored,
+                ..
+            } => !is_announced && !is_restored,
+            Phase::Prepared { .. } | Phase::Ending | Phase::Failed { .. } => false,
         };
         self.statistics.count + u64::from(!is_new)
+    }
+
+    /// Whether the VM that is complete now must not run its guest. A restored one is not what
+    /// somebody wants who asks for a reset. Any other is as new as possible, so the reset is done.
+    fn ends_before_its_start(&mut self, is_restored: bool) -> bool {
+        self.reset &= is_restored;
+        self.end || self.reset
     }
 
     fn activity(&self) -> Option<Activity> {
@@ -690,6 +786,7 @@ impl State {
             (Phase::Created, _) => VmState::NotStarted,
             (Phase::Finished, _) => VmState::Ended,
             (Phase::Failed { .. }, _) => VmState::Failed,
+            (Phase::Prepared { .. }, _) => VmState::Prepared,
             (_, Hold::Complete) => VmState::Paused,
             (_, Hold::No | Hold::Wanted) => VmState::Running,
         }
@@ -761,6 +858,7 @@ impl Shared {
                 powered_off: false,
                 statistics: ResetStatistics::default(),
                 ram,
+                ids: Vec::new(),
                 has_no_format: false,
             }),
             changed: Condvar::new(),
@@ -854,7 +952,7 @@ impl Shared {
                 machine_has_no_format: state.has_no_format,
                 devices: Vec::new(),
             };
-            let exists = matches!(facts.state, VmState::Running | VmState::Paused);
+            let exists = facts.state.exists();
             if exists && matches!(state.known_result(), Some(Err(_))) {
                 // It only has to end first, which can take long.
                 facts.state = VmState::Failed;
@@ -957,7 +1055,8 @@ pub enum LateAnswer {
     /// The vCPUs are paused, but the control thread did not finish its work, for example because
     /// a device blocks it.
     ControlThread,
-    /// The VM is being reset, and the next one did not start.
+    /// The VM is being reset, and the next one did not start. Or the VM was restored, and did not
+    /// begin to continue.
     NextVm,
 }
 
@@ -993,7 +1092,7 @@ impl fmt::Display for OperationError {
                 write!(f, "the control thread did not answer in time")
             }
             Self::TimedOut(LateAnswer::NextVm) => {
-                write!(f, "the reset did not finish in time")
+                write!(f, "the VM did not start in time")
             }
             Self::ResumedLate(ids) => {
                 write!(f, "the VM continues, but vCPUs {ids:?} did not run in time")
@@ -1045,7 +1144,7 @@ impl<'a> Operation<'a> {
             return Err(OperationError::WrongThread);
         }
         let now = state.vm_state();
-        let exists = matches!(now, VmState::Running | VmState::Paused);
+        let exists = now.exists();
         if exists && state.is_last() {
             return Err(OperationError::Ended);
         }
@@ -1167,8 +1266,22 @@ impl<'a> Operation<'a> {
     /// Needs the operation alone, so nobody can still have a proof that the vCPUs are paused
     /// ([`Self::paused`]).
     fn resume(&mut self, limit: &Limit<'_>) -> Result<(), OperationError> {
+        let mut state = self.shared.lock();
+        self.check(&state)?;
+        let is_prepared = matches!(state.phase, Phase::Prepared { .. });
+        if let Phase::Prepared { continues } = &mut state.phase {
+            *continues = true;
+            self.shared.changed.notify_all();
+        }
+        drop(state);
         let (mut state, vcpus) = loop {
-            let (mut state, vcpus) = self.wait_for_vm(limit)?;
+            let (mut state, vcpus) = match self.wait_for_vm(limit) {
+                // [`Machine::run`] has the VM now, and nobody can stop that.
+                Err(OperationError::TimedOut(_)) if is_prepared => {
+                    return Err(OperationError::ResumedLate(self.shared.lock().ids.clone()));
+                }
+                result => result?,
+            };
             let stopped = match &mut state.phase {
                 Phase::Running { stopped, .. } => stopped.0.take(),
                 _ => None,
@@ -1203,7 +1316,8 @@ impl<'a> Operation<'a> {
 /// Why the power button was not pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerButtonError {
-    /// The VM does not run, or was already asked to end.
+    /// The VM does not run, for example because it was restored and waits, or was already asked to
+    /// end.
     NotRunning,
     /// The VM is starting, for example during a reset. The caller can try again later.
     Starting,
@@ -1415,7 +1529,7 @@ impl MachineHandle {
             .as_ref()
             .is_some_and(|p| p.ending.has_begun());
         match &state.phase {
-            Phase::Created | Phase::Failed { .. } | Phase::Finished => {
+            Phase::Created | Phase::Prepared { .. } | Phase::Failed { .. } | Phase::Finished => {
                 Err(PowerButtonError::NotRunning)
             }
             _ if state.end => Err(PowerButtonError::NotRunning),
@@ -1509,6 +1623,12 @@ impl Drop for Finish {
 #[derive(Clone)]
 struct Output(Arc<Mutex<Box<dyn Write + Send>>>);
 
+impl Output {
+    fn new(output: Box<dyn Write + Send>) -> Self {
+        Self(Arc::new(Mutex::new(output)))
+    }
+}
+
 impl Write for Output {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let mut output = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1531,6 +1651,8 @@ struct Plan {
     identity: SystemIdentity,
     serial: Output,
     add_devices: AddDevices,
+    /// What the saved data of a restored VM add to this.
+    origin: Option<restore::Origin>,
 }
 
 impl Plan {
@@ -1550,9 +1672,15 @@ impl Plan {
             canceled,
             self.boot.firmware_image(),
         );
+        let builder = builder.map_err(MachineError::from).and_then(|mut builder| {
+            if let Some(origin) = &self.origin {
+                builder.set_tsc_khz(origin.tsc_khz)?;
+            }
+            Ok(builder)
+        });
         let vm = match builder {
             Ok(builder) => Arc::new(builder.build()),
-            Err(e) => return Err((e.into(), Stage::Empty(kept))),
+            Err(e) => return Err((e, Stage::Empty(kept))),
         };
         match self.equip(&vm, &kept) {
             Ok(parts) => Ok(Built { vm, parts, kept }),
@@ -1572,7 +1700,16 @@ impl Plan {
 
     /// Adds everything to a new VM, in the order of S-K3.
     fn equip(&mut self, vm: &Vm, kept: &Kept) -> Result<Parts, MachineError> {
-        let mut vcpus = vm.create_vcpus()?;
+        let mut vcpus = match &self.origin {
+            Some(origin) => {
+                let vcpus = vm.create_vcpus_as_saved(&origin.vcpus)?;
+                for (vcpu, features) in vcpus.iter().zip(&origin.features) {
+                    vcpu_state::write_features(vcpu, features)?;
+                }
+                vcpus
+            }
+            None => vm.create_vcpus()?,
+        };
         let (bus, mut editor) = DeviceBus::new(self.map.clone());
         let interrupts = vm.interrupts();
         interrupts.attach(&mut editor)?;
@@ -1636,6 +1773,8 @@ pub struct Machine {
     /// [`Config::failure_timeout`].
     failure_timeout: Duration,
     stage: Stage,
+    /// Whether a restored VM was given up before its guest continued. Nothing can replace it.
+    saved_vm_is_gone: bool,
     shared: Arc<Shared>,
 }
 
@@ -1674,26 +1813,45 @@ impl Machine {
             ram_allocation: config.ram_allocation,
             boot: config.boot,
             identity: config.identity,
-            serial: Output(Arc::new(Mutex::new(config.serial))),
+            serial: Output::new(config.serial),
             add_devices: config.add_devices,
+            origin: None,
         };
         plan.boot.check(&plan.map, &plan.identity)?;
         let kept = Kept {
             battery: Battery::new(config.clock_offset),
             limits: Limits::new(config.on_event),
         };
-        let delays = kept.limits.delays();
         let built = plan.build(Box::new(kept), canceled).map_err(|(e, _)| e)?;
         let ram = built.vm.ram_status().clone();
-        let shared = Shared::new(Phase::Created, delays, ram);
-        shared.lock().has_no_format = plan.boot.saved_as().is_none();
-        Ok(Self {
+        let stage = Stage::Built(Box::new(built));
+        Ok(Self::with_stage(plan, config.failure_timeout, stage, ram))
+    }
+
+    /// `ram` is about the VM in `stage`.
+    fn with_stage(plan: Plan, failure_timeout: Duration, stage: Stage, ram: RamStatus) -> Self {
+        let kept = match &stage {
+            Stage::Empty(kept) => kept,
+            Stage::Built(built) => &built.kept,
+            Stage::Prepared(prepared) => prepared.kept(),
+            Stage::Leaving(last) => &last.kept,
+            Stage::InUse => unreachable!("there is a VM"),
+        };
+        let shared = Shared::new(Phase::Created, kept.limits.delays(), ram);
+        {
+            let mut state = shared.lock();
+            state.has_no_format = plan.boot.saved_as().is_none();
+            let vcpus = 0..plan.topology.vcpus();
+            state.ids = vcpus.map(|index| plan.topology.apic_id(index)).collect();
+        }
+        Self {
             plan,
             leave_timeout: LEAVE_TIMEOUT,
-            failure_timeout: config.failure_timeout,
-            stage: Stage::Built(Box::new(built)),
+            failure_timeout,
+            stage,
+            saved_vm_is_gone: false,
             shared,
-        })
+        }
     }
 
     /// Lets other threads control the VM.
@@ -1753,7 +1911,16 @@ impl Machine {
 
     /// Runs one VM after the other. After an error, the operator can continue with a reset.
     fn run_vms(&mut self) -> Result<End, MachineError> {
-        self.shared.set_phase(Phase::Starting);
+        if self.saved_vm_is_gone {
+            return Err(MachineError::SavedVmIsGone);
+        }
+        // Not `Starting` first: then the state would allow what a prepared VM refuses.
+        self.shared.set_phase(match &self.stage {
+            Stage::Prepared(prepared) => prepared.phase(),
+            _ => Phase::Starting,
+        });
+        #[cfg(test)]
+        tests::hook::reach(tests::hook::Point::Begun);
         let mut reset = None;
         loop {
             let error = match self.run_until_error(reset) {
@@ -1774,6 +1941,12 @@ impl Machine {
         let text = error.to_string();
         let mut state = shared.lock();
         let known = state.progress.as_ref().and_then(Progress::result);
+        // A reset would start another guest than the one that has to continue.
+        if matches!(error, MachineError::NotRestored(_)) {
+            state.result = Some(Err(text));
+            state.over = true;
+            return false;
+        }
         // The guest wanted the end, although not all of the VM could end.
         let has_powered_off = known == Some(Ok(End::PoweredOff));
         if self.failure_timeout.is_zero() || state.end || has_powered_off {
@@ -1845,23 +2018,30 @@ impl Machine {
                 };
                 start = kept.limits.reset(reason, boot);
             }
-            let since = Instant::now();
-            let starts = shared.wait_for_start(start);
-            if let (Some(_), Stage::Empty(kept)) = (start, &self.stage) {
-                kept.limits.count_delay(since);
-            }
-            if !starts {
-                return Ok(End::Requested);
-            }
-            let mut built = match self.build(&|| shared.lock().end) {
-                Err(MachineError::Vm(VmError::Canceled)) => return Ok(End::Requested),
-                result => result?,
+            let end = if let Stage::Prepared(_) = self.stage {
+                match self.run_prepared()? {
+                    Some(end) => end,
+                    None => return Ok(End::Requested),
+                }
+            } else {
+                let since = Instant::now();
+                let starts = shared.wait_for_start(start);
+                if let (Some(_), Stage::Empty(kept)) = (start, &self.stage) {
+                    kept.limits.count_delay(since);
+                }
+                if !starts {
+                    return Ok(End::Requested);
+                }
+                let mut built = match self.build(&|| shared.lock().end) {
+                    Err(MachineError::Vm(VmError::Canceled)) => return Ok(End::Requested),
+                    result => result?,
+                };
+                let ram = built.vm.ram_status();
+                shared.lock().ram = ram.clone();
+                built.kept.limits.report_ram(ram);
+                built.kept.limits.report_clock(built.parts.clock_status);
+                self.run_vm(built)?
             };
-            let ram = built.vm.ram_status();
-            shared.lock().ram = ram.clone();
-            built.kept.limits.report_ram(ram);
-            built.kept.limits.report_clock(built.parts.clock_status);
-            let end = self.run_vm(built)?;
 
             let triple_fault = |f: &Failure| match f {
                 Failure::Abnormal(e) => e.reason == ExitReason::TripleFault,
@@ -1892,12 +2072,14 @@ impl Machine {
     /// [`Duration::MAX`] stands for no limit. [`MachineHandle::end`] does not shorten this.
     ///
     /// A VM that was built already, but has not run, is freed first. [`Self::run`] can still be
-    /// called afterwards and builds another one.
+    /// called afterwards and builds another one. After [`Self::restore`], that is impossible, and
+    /// [`Self::run`] then returns [`MachineError::SavedVmIsGone`].
     pub fn wait_until_unused(&mut self, timeout: Duration) -> Result<(), MachineError> {
+        self.saved_vm_is_gone |= matches!(self.stage, Stage::Prepared(_));
         self.stage.drop_built();
         match &mut self.stage {
             Stage::Empty(_) => Ok(()),
-            Stage::Built(_) | Stage::InUse => Err(MachineError::StillInUse),
+            Stage::Built(_) | Stage::Prepared(_) | Stage::InUse => Err(MachineError::StillInUse),
             Stage::Leaving(last) => {
                 let wait = self
                     .shared
@@ -1961,7 +2143,7 @@ impl Machine {
                 self.stage = stage;
                 e
             }),
-            stage @ (Stage::Leaving(_) | Stage::InUse) => {
+            stage @ (Stage::Prepared(_) | Stage::Leaving(_) | Stage::InUse) => {
                 self.stage = stage;
                 Err(MachineError::StillInUse)
             }
@@ -1998,34 +2180,45 @@ impl Machine {
             control: handle.downgrade(),
         });
         let mut repeated_end = None;
-        let (result, limits, io) = match VcpuThreads::new(vcpus, Arc::new(bus), handle) {
+        let ran = match VcpuThreads::new(vcpus, Arc::new(bus), handle) {
             Ok(threads) => {
                 repeated_end = Some(threads.handle().repeated());
-                self.run_threads(threads, control, source)
+                self.run_threads(threads, control, source, None)
             }
-            Err(e) => (Err(e.into()), control.into_limits(), Vec::new()),
+            Err(e) => Ran {
+                result: Err(e.into()),
+                limits: control.into_limits(),
+                io: Vec::new(),
+                was_given_up: false,
+            },
         };
         // The other variables that keep the VM alive are dropped at the end of this function.
         let remains = Some(vm);
         self.stage = Stage::Leaving(Box::new(Leaving {
-            kept: Box::new(Kept { battery, limits }),
+            kept: Box::new(Kept {
+                battery,
+                limits: ran.limits,
+            }),
             clock: Some(clock),
             vm: watch,
             remains,
             vcpus: repeated_end,
-            io,
+            io: ran.io,
         }));
-        result
+        ran.result
     }
 
-    /// Runs the vCPUs until the VM ends for any reason, and ends their threads.
+    /// Runs the vCPUs until the VM ends for any reason, and ends their threads. `waiting` is what
+    /// a restored VM still has to resume.
     fn run_threads(
         &self,
         mut threads: VcpuThreads,
         mut control: Control,
         source: Arc<Source>,
-    ) -> (Result<VmEnd, MachineError>, Limits, Vec<UnfinishedIo>) {
+        waiting: Option<WaitingDevices>,
+    ) -> Ran {
         let ending = control.ending();
+        let is_restored = waiting.is_some();
         let shared = Arc::downgrade(&self.shared);
         ending.on_power_off(move || {
             if let Some(shared) = shared.upgrade() {
@@ -2051,6 +2244,7 @@ impl Machine {
                 stopped: KeptStop::default(),
                 threads: ids.clone().unwrap_or_default(),
                 is_announced: false,
+                is_restored,
             };
             state.progress = Some(Progress {
                 ending: Arc::clone(&ending),
@@ -2070,15 +2264,20 @@ impl Machine {
         }
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Announced);
+        // The devices come before the vCPUs (S-L2). Without the lock, because this can take long. A
+        // VM that has to end or to be reset at once does not need them.
+        if let Some(waiting) = waiting
+            && !self.shared.lock().ends_before_its_start(is_restored)
         {
+            waiting.resume(&control);
+        }
+        let was_given_up = {
             let mut state = self.shared.lock();
             if let Phase::Running { is_announced, .. } = &mut state.phase {
                 *is_announced = true;
             }
             state.started = true;
-            // This VM is as new as the operator can ask for.
-            state.reset = false;
-            if state.end {
+            if state.ends_before_its_start(is_restored) {
                 threads.handle().end();
             } else if state.hold == Hold::No {
                 // Otherwise, the operator resumes them later. Nobody waits for the vCPUs here,
@@ -2088,7 +2287,8 @@ impl Machine {
                 vcpus.send_event(Event::Resumed);
                 vcpus.run();
             }
-        }
+            is_restored && state.end
+        };
         self.shared.changed.notify_all();
         let (control, mut limits, io) = control.run_and_keep_limits();
         self.shared.set_phase(Phase::Ending);
@@ -2104,7 +2304,12 @@ impl Machine {
         if let Some(error) = signals.signal_error() {
             limits.report_signal(&error);
         }
-        (result, limits, io)
+        Ran {
+            result,
+            limits,
+            io,
+            was_given_up,
+        }
     }
 }
 
@@ -2116,6 +2321,7 @@ mod tests {
     mod failed;
     pub(super) mod hook;
     mod pause;
+    mod restore;
     mod status;
     // Miri has no KVM and no shared memory files.
     #[cfg(not(miri))]
@@ -2180,9 +2386,11 @@ mod tests {
                 ram_allocation: RamAllocation::Prepared,
                 boot: BootSource::Kernel(Kernel::new(Vec::new())),
                 identity: SystemIdentity::default(),
-                serial: Output(Arc::new(Mutex::new(Box::new(io::sink())))),
+                serial: Output::new(Box::new(io::sink())),
                 add_devices: Box::new(|_, _, _| Ok(())),
+                origin: None,
             },
+            saved_vm_is_gone: false,
             shared: Shared::new(Phase::Created, kept.limits.delays(), RamStatus::default()),
             stage: Stage::Empty(Box::new(kept)),
         }

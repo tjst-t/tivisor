@@ -5,6 +5,8 @@ use std::cell::RefCell;
 /// A moment when the machine has no lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::machine) enum Point {
+    /// [`Machine::run`](crate::machine::Machine::run) has begun, and the state tells about the VM.
+    Begun,
     /// A VM that starts from now on must not run before the pause ends.
     PauseWanted,
     /// All vCPUs are paused, but the pause does not know yet whether that is still true.

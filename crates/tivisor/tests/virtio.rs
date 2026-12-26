@@ -1,7 +1,9 @@
 //! Linux uses the virtio devices with its standard drivers.
 
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::io::{self, Write};
+use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, Weak};
@@ -14,12 +16,14 @@ use tivisor::config_space::Decoding;
 use tivisor::control::{Control, Event, ResetReason};
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
-use tivisor::machine::{BootSource, Config, End, Machine};
+use tivisor::machine::{BootSource, Config, End, Machine, SavedVm, VmState};
 use tivisor::pci::{
     DeviceState, FailureReporter, IoCompletion, PciFunction, PciRoot, Saveable, SlowOperations,
     StopCompletion,
 };
 use tivisor::range_map::AddressRange;
+use tivisor::save::SaveFiles;
+use tivisor::saved::SavedState;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
 
@@ -919,6 +923,85 @@ fn a_device_that_needs_a_reset_does_not_prevent_a_save() {
     assert_eq!(blockers(&guest), [[], []]);
     guest.handle.end();
     assert_eq!(guest.join().1.unwrap(), End::Requested);
+}
+
+/// The saved data can come from anywhere, and the RAM is not a part of the check. The rest of the
+/// VM must not suffer (S-Q5).
+#[test]
+fn a_wrong_position_of_a_saved_queue_only_stops_its_device() {
+    const BARS: [(u32, u32); 2] = [(3, 0xc000_0000), (4, 0xc001_0000)];
+    const NEEDS_RESET: u32 = 1 << 6;
+    let extra = || -> remote::Extra {
+        Box::new(|vm, root, _| {
+            for (slot, _) in BARS {
+                root.add(slot as u8, VirtioPci::rng(vm, &DeviceThread::new()?)?)?;
+            }
+            Ok(())
+        })
+    };
+    let mut guest = Remote::start(Remote::create(1, 0, extra()));
+    guest.wait_for_start();
+    let mut drivers = BARS.map(|(slot, bar)| {
+        let mut driver = Driver::start(&mut guest, slot, bar);
+        driver.use_at(&mut guest, bar);
+        driver
+    });
+    let files = [(); 2].map(|()| memory_file());
+    let [state, ram] = &files;
+    let saved = SaveFiles { state, ram };
+    guest.handle.save(&saved, TIMEOUT, &|| false).unwrap();
+    guest.handle.end();
+    assert_eq!(guest.join().1.unwrap(), End::Requested);
+
+    // More requests than the queue has, so the available ring breaks a rule.
+    let mut state = SavedState::read_from_file(state).unwrap();
+    let mut functions = state.contents.pci.functions.iter_mut();
+    let function = functions.find(|f| f.slot == 3).unwrap();
+    let DeviceState::Virtio(device) = &mut function.device else {
+        panic!("{:?}", function.device);
+    };
+    let position = &mut device.rings[0].as_mut().unwrap().position;
+    position.next_available = position.next_available.wrapping_sub(1000);
+    position.next_used = position.next_used.wrapping_sub(1000);
+
+    let (config, parts) = Remote::config(1, extra());
+    let saved = SavedVm {
+        state,
+        ram,
+        waits: false,
+    };
+    let machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
+    let mut guest = Remote::start((machine, parts));
+    let (event, _) = guest.event();
+    assert!(matches!(event, Event::Restored(_)), "{event:?}");
+    let (event, _) = guest.event();
+    assert!(
+        matches!(event, Event::DeviceFailed { slot: 3, .. }),
+        "{event:?}"
+    );
+    assert_ne!(drivers[0].status(&mut guest) & NEEDS_RESET, 0);
+    assert_eq!(drivers[1].status(&mut guest) & NEEDS_RESET, 0);
+    for _ in 0..10 {
+        drivers[1].use_at(&mut guest, BARS[1].1);
+    }
+    assert_eq!(guest.handle.state(), VmState::Running);
+    // The guest can repair it.
+    for ring in [Driver::AVAILABLE, Driver::USED] {
+        guest.write(drivers[0].queue + ring, 0);
+    }
+    let mut driver = Driver::start(&mut guest, 3, BARS[0].1);
+    driver.use_at(&mut guest, BARS[0].1);
+    guest.handle.end();
+    assert_eq!(guest.join().1.unwrap(), End::Requested);
+}
+
+fn memory_file() -> File {
+    // SAFETY: the name is a valid string, and the result is a new descriptor.
+    unsafe {
+        let fd = libc::memfd_create(c"saved".as_ptr(), libc::MFD_CLOEXEC);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        File::from_raw_fd(fd)
+    }
 }
 
 /// KVM takes the notifications at the new place and no longer at the old one, also when

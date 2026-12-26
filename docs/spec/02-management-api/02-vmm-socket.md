@@ -296,14 +296,14 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `PressPowerButton` | NotAllowed | NotAllowed | ○ | ○ 再開した後に届く | ○ 同左 | GuestNotReady | ○ | Busy | Ending | NotAllowed | NotAllowed |
 | `Reset` | NotAllowed | NotAllowed | ○ | ○ 次の VM も止めておく | ○ 待つ要求を捨て、`disk_error` を外す | ○ いまのリセットにまとめる | ○ 停止は次の VM に続く | ○ 保存を取り消す | Ending | ○ | NotAllowed |
 | `Terminate` | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ 保存を取り消す | ○ 何も変えない | ○ | ○ 何も変えない |
-| `Save` | NotAllowed | NotAllowed | ○ | ○ | OperationBlocked | ○ 次の VM を止めて保存する | OperationBlocked | OperationBlocked | Ending | OperationBlocked | NotAllowed |
+| `Save` | NotAllowed | OperationBlocked | ○ | ○ | OperationBlocked | ○ 次の VM を止めて保存する | OperationBlocked | OperationBlocked | Ending | OperationBlocked | NotAllowed |
 | `CancelJob` | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 - **2 つ以上の列に当てはまるとき**は、終了後、終了処理中、作成中、異常、保存中、停止か再開の途中、リセット中、書き込みエラーで待機、一時停止、残りの順に、先の列を使う。ただし `PressPowerButton` では、リセット中を最も先に見る（終了後と終了処理中を除く）。
 - `operator` と `disk_error` の両方で止まっているときは、「一時停止」の列に従う。ただし `Save` は `OperationBlocked` にする。エラーで止めた要求が残っているためである（S-J5）。
 - 進んでいる操作との競合は、`Save` だけ `OperationBlocked` で返す（`blockers` の `code` は `busy`）。ほかの理由と一緒に返すためで、設計案の 5.2 と同じである。
 - 受け付けた後に状態が変わったときも、この表に合わせて返す。`Pause` が待つ間に VM が異常になれば `NotAllowed`、終わると決まれば `Ending` にする。いまのコードの `OperationError::Ended` は両方で返るので、`State::is_too_late_for_reset` が真なら `Ending`、偽なら `NotAllowed` とする。
-- **準備済みの VM の保存：** S-L5 は、元の保存データを返すとしている。API では断る。呼び出した側が同じデータを持っているので、写しを作る必要がないためである。
+- **準備済みの VM の保存**は断る。呼び出した側が同じデータを持っているので、写しを作る必要がない（S-L5）。`blockers` の `code` は `vm_not_resumed` である。
 - **停止の理由は、別々に付けて外す。** `disk_error` で止まった VM に `Pause` すると、`operator` が加わる。`Resume` は、指定した理由だけを外し、残りがなくなったときに VM を動かす。省略すると `operator` だけを外す。管理側の作業中に、別の担当者がディスクの問題を直して再開しても、VM は動かない。
 - `reasons` が空か、同じ値が 2 つあるか、知らない値があれば、`InvalidParameter` にする。
 - 指定した理由が VM に 1 つもなければ、`NotAllowed` にする。一部だけがあれば、あるものを外す。
@@ -694,7 +694,7 @@ tivisor restore /var/lib/vm1/saved --api /run/vm1/api --kernel vmlinuz --disk ro
 | 1 つのロックの中で、状態、進めている操作、終わると決まったか、`boot`、vCPU のスレッドの番号を読む関数。実装済み（#157、`MachineHandle::status`） | 別々の関数では、間に変わることがある |
 | 装置の一覧と、それぞれの状態を読む関数。実装済み（#157、同じ関数） | イベントだけでは、後から接続した側に分からない |
 | リセットの回数を、次の VM を作り始めると決めるのと同じロックで増やす。`reset` が、待つべき `boot` を返す。実装済み（#157） | 後から増やすと、間に来た `Reset` に、正しい番号を返せない |
-| 止めたまま始める設定 | `--paused` のため。いまは、`Machine::run` の前の一時停止を断る |
+| 止めたまま始める設定 | `--paused` のため。復元した VM では実装済み（#84、`SavedVm::waits`）。新しく起動する VM では、まだ `Machine::run` の前の一時停止を断る |
 | 進んでいる停止と再開を、外から取り消す手段 | シグナルのため（10.1） |
 | `control::Event` に `boot` を付ける。前の VM の装置のイベントには、前の番号を付ける。`Reset` のイベントは、次の VM の番号とする。実装済み（#157） | イベントを数えて求めると、`reset` のイベントが出ない失敗（前の VM の I/O が終わらない場合など）でずれる |
 | 止める理由の集まり | #116 |
@@ -703,7 +703,7 @@ tivisor restore /var/lib/vm1/saved --api /run/vm1/api --kernel vmlinuz --disk ro
 
 1. ロックの中で `phase` を `Running` にし、「開始を通知中」の印を付ける。
 2. ロックを外して、イベントを出す。`Config::on_event` からは `MachineHandle` を使えると約束しているので、ロックを持ったまま呼ぶと、互いに待って止まる。
-3. もう一度ロックを取り、印を消し、終了と一時停止の要求を見てから、vCPU を動かす。印がある間は、`resume` と、一時停止の取り消しも、vCPU を動かさない。`reset` は、この VM の番号を返す。電源ボタンは、VM がまだ始まっていないときと同じエラーになる。
+3. もう一度ロックを取り、印を消し、終了と一時停止の要求を見てから、vCPU を動かす。印がある間は、`resume` と、一時停止の取り消しも、vCPU を動かさない。`reset` は、この VM の番号を返す。ただし復元した VM では、保存したゲストを捨てて次の VM を始めるので、次の番号を返す（S-L5）。電源ボタンは、VM がまだ始まっていないときと同じエラーになる。
 
 `run.rs` の `Interruption` は、シグナルと終了の理由を 1 つのロックで扱っている。`Terminate` もここに足し、終了コードの判定を 1 か所に保つ。`shutting_down` もここから読む。`GetStatus` は、イベントの番号、`Interruption`、`Machine` の状態の順に読み、前のロックを外してから次を取る。最後の装置を片付けることになっても、シグナルの処理を待たせないためである。2 つ以上のロックを同時に取るほかの処理は、`Interruption`、`Machine` の状態、イベントのバッファーの順を守る。`report_end` は、終了を頼むのがシグナルだけだとしているので、直す。
 

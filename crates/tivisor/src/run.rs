@@ -861,6 +861,8 @@ fn report_events(messages: Output) -> impl FnMut(u64, Event) + Send {
             Event::Started { .. } | Event::Paused | Event::Resumed | Event::Failed { .. } => {
                 return;
             }
+            // This command restores no VM.
+            Event::Restored(_) => return,
             Event::Reset(reason) => {
                 if last_reset.is_some_and(|last| last.elapsed() < RESET_INTERVAL) {
                     return;
@@ -1077,6 +1079,7 @@ fn begin_isolation(arguments: &Arguments, socket: Option<&SocketFile>) -> io::Re
         socket,
         disks: !arguments.disks.is_empty(),
         nics: !arguments.nics.is_empty(),
+        restore: false,
     })
 }
 

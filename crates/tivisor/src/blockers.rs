@@ -155,7 +155,6 @@ impl Code {
         match self {
             Self::TpmCommandNotFinished
             | Self::OwnershipRecordUnavailable
-            | Self::VmNotResumed
             | Self::DeviceNoDirtyLog => &[Operation::Migrate],
             Self::Busy
             | Self::IoNotFinished
@@ -165,6 +164,7 @@ impl Code {
             | Self::TpmFault
             | Self::UefiVarsFault
             | Self::VmFailed
+            | Self::VmNotResumed
             | Self::TscFrequencyUnknown
             | Self::MachineNotSaveable
             | Self::DeviceStateNotSaveable => &[Operation::Save, Operation::Migrate],
@@ -365,7 +365,7 @@ mod tests {
             tpm_fault | needs_action | save migrate | reset retry_start
             uefi_vars_fault | needs_action | save migrate | reset retry_start
             vm_failed | needs_action | save migrate | reset terminate
-            vm_not_resumed | needs_action | migrate | resume discard
+            vm_not_resumed | needs_action | save migrate | resume discard
             device_no_dirty_log | configuration | migrate | replace_backend terminate
             tsc_frequency_unknown | configuration | save migrate | terminate
             machine_not_saveable | configuration | save migrate | terminate

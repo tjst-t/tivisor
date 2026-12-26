@@ -250,9 +250,17 @@ impl Remote {
     pub fn create_on(
         host: Host,
         vcpus: u32,
-        mut extra: Extra,
+        extra: Extra,
         change: impl FnOnce(&mut Config),
     ) -> (Machine, Parts) {
+        let (mut config, parts) = Self::config(vcpus, extra);
+        change(&mut config);
+        let machine = Machine::new(host, config).unwrap_or_else(|e| panic!("{e}"));
+        (machine, parts)
+    }
+
+    /// Everything that a machine needs. A restored one can have it too.
+    pub fn config(vcpus: u32, mut extra: Extra) -> (Config, Parts) {
         let (sender, answers) = mpsc::channel();
         let link = Arc::new(Link {
             longest_start: Mutex::default(),
@@ -276,9 +284,7 @@ impl Remote {
         config.on_event = Box::new(move |_, event| {
             let _ = sender.send((event, Instant::now()));
         });
-        change(&mut config);
-        let machine = Machine::new(host, config).unwrap_or_else(|e| panic!("{e}"));
-        (machine, (link, answers, events, output))
+        (config, (link, answers, events, output))
     }
 
     /// Runs the machine on a thread of its own.
