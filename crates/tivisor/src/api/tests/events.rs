@@ -12,7 +12,7 @@ use crate::api::request::{Asked, Question};
 use crate::api::server::MAX_LASTING;
 use crate::api::{EndReason, Vm, warning_text};
 use crate::bars::BarId;
-use crate::clock::ClockStatus;
+use crate::clock::{ClockStatus, LONG_STOP};
 use crate::config_space::{Bar, BarKind};
 use crate::control::{Event, ResetReason, WaitCause};
 use crate::vm::RamStatus;
@@ -315,7 +315,16 @@ fn every_event_of_the_vm_has_a_name() {
         ),
         (
             Event::LongStop {
-                stopped: Duration::from_millis(601_500),
+                stopped: LONG_STOP + Duration::from_nanos(1),
+            },
+            "long_stop",
+            None,
+            "the guest was stopped for 601 s, so programs in it can read wrong times for a moment \
+             now",
+        ),
+        (
+            Event::LongStop {
+                stopped: LONG_STOP + Duration::from_secs(1),
             },
             "long_stop",
             None,

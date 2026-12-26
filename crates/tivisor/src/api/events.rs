@@ -196,7 +196,10 @@ impl Content {
                 format!(
                     "the guest was stopped for {} s, so programs in it can read wrong times for a \
                      moment now",
-                    stopped.as_secs()
+                    // Rounded up, so that this is always more than the limit.
+                    stopped
+                        .as_secs()
+                        .saturating_add(u64::from(stopped.subsec_nanos() > 0))
                 ),
             ),
         })

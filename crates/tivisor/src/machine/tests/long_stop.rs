@@ -217,6 +217,92 @@ fn a_guest_that_continues_after_a_long_stop_is_a_warning() {
     }
 }
 
+/// Whoever gets the events knows then which guest continues. This is documented for the management
+/// API too.
+#[test]
+fn the_warning_is_the_last_event_of_a_guest_that_continues() {
+    let machine = |restored: Option<(SavedState, &File)>| {
+        let text = Text::default();
+        let mut config = letters_config(&text);
+        let (sender, events) = channel();
+        config.on_event = Box::new(move |_, event| {
+            if !matches!(
+                event,
+                Event::HugePagesMissing(_) | Event::HugePagesUnknown(_)
+            ) {
+                let _ = sender.send(event);
+            }
+        });
+        let host = Host::open().unwrap();
+        let machine = match restored {
+            None => Machine::new(host, config),
+            Some((state, ram)) => {
+                let saved = SavedVm {
+                    state,
+                    ram,
+                    generation_id: OnRestore::New,
+                    waits: false,
+                    time: GuestTime::Saved,
+                };
+                Machine::restore(host, config, saved, &|| false)
+            }
+        };
+        (machine.unwrap(), text, events)
+    };
+    let events_until_the_warning = |events: &Receiver<Event>| {
+        let mut all = Vec::new();
+        while !matches!(all.last(), Some(Event::LongStop { .. })) {
+            all.push(events.recv_timeout(TIMEOUT).unwrap());
+        }
+        all
+    };
+
+    let (first, text, events) = machine(None);
+    let handle = first.handle();
+    let result = run(first);
+    wait_until("the guest runs", || text.len() > 100);
+    let ram = memory_file();
+    let (mut state, _) = save(&handle, &ram);
+    lengthen_stop(&handle, LONG_STOP);
+    handle.resume(TIMEOUT).unwrap();
+    let all = events_until_the_warning(&events);
+    assert!(
+        matches!(
+            &all[..],
+            [
+                Event::NewGenerationId(_),
+                Event::Started { .. },
+                Event::Paused,
+                Event::Resumed,
+                Event::LongStop { .. }
+            ]
+        ),
+        "{all:?}"
+    );
+    handle.end();
+    assert_requested(&result);
+
+    state.contents.clocks.set_stopped(LONG_STOP);
+    let (second, _, events) = machine(Some((state, &ram)));
+    let handle = second.handle();
+    let result = run(second);
+    let all = events_until_the_warning(&events);
+    assert!(
+        matches!(
+            &all[..],
+            [
+                Event::Restored(_),
+                Event::NewGenerationId(_),
+                Event::Started { .. },
+                Event::LongStop { .. }
+            ]
+        ),
+        "{all:?}"
+    );
+    handle.end();
+    assert_requested(&result);
+}
+
 /// Counts what the guest writes before it can wait for the lock of the text.
 struct Counted(Text, Arc<AtomicUsize>);
 

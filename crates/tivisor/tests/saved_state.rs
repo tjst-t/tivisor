@@ -447,6 +447,14 @@ fn all_codes_are_as_documented() {
     }
 }
 
+/// Data with one more are refused, see below.
+#[test]
+fn the_longest_stop_is_as_documented() {
+    let mut state = state(1, 1, 2 << 20);
+    state.contents.clocks.stopped = (1 << 62) - 1;
+    assert_eq!(read(&state.to_bytes().unwrap()).unwrap(), state);
+}
+
 /// Every section refuses what its device or a vCPU can never have, in both directions.
 #[test]
 fn impossible_states_are_neither_written_nor_read() {
@@ -487,6 +495,11 @@ fn impossible_states_are_neither_written_nor_read() {
         "clocks",
         &|c| c.clocks.pm_timer = 1 << 63,
         "power management timer",
+    );
+    wrong(
+        "clocks",
+        &|c| c.clocks.stopped = 1 << 62,
+        "time that the guest was stopped",
     );
     wrong(
         "clocks",

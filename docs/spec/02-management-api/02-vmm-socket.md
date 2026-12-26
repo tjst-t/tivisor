@@ -510,6 +510,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `warning` | `save_not_finished`、`bars_not_assigned`、`bar_hidden`、`huge_pages_missing`、`real_time_went_back`、`long_stop` など、`control::Event` の名前 | ほかの警告 |
 
 - 停止に関わるイベント（`started`、`paused`、`resumed`、`pause_reasons_changed`）には、変わった後の `pause_reasons` の全体を入れる。空なら、止まっていない。
+- `long_stop` は、VM を動かすたびに、そのことを知らせるイベントの後に出す。再開では `resumed` → `long_stop`、復元では `started` → `long_stop` の順になる（`control::Event` では、再開が `Resumed` → `LongStop`、復元が `Restored` → `NewGenerationId`（新しい値があるとき）→ `Started` → `LongStop`）。`message` の秒数は、切り上げた整数である。
 - **`ended` は、必ず最後にする。** 進んでいるジョブの結果を決め、その `job` のイベントを出した後に出す。
 - `ended` は、終了処理（10.1）で結果が初めて決まったときに、1 回だけ出す。**その後にメインがパニックすると、終了コードは 3 に変わるが、`ended` は出し直さない。** `ended` の後には何も続かないと約束しており、もう受け取ったクライアントもいるためである。このときは `code` と終了コードが食い違う。終了コードを最終の結果とする。
 - `boot` は、そのイベントが起きた VM の番号である。`reset` だけは、次の VM の番号になる。

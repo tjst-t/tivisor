@@ -1021,7 +1021,7 @@ mod tests {
         (SavedState::from_bytes(&data).unwrap(), ram)
     }
 
-    fn commit(state: SavedState, ram: &File) -> CommittedVm {
+    fn prepare(state: SavedState, ram: &File) -> PreparedVm {
         let config = RestoreConfig {
             ram,
             ram_allocation: RamAllocation::OnDemand,
@@ -1031,8 +1031,45 @@ mod tests {
             serial: Box::new(io::sink()),
             add_devices: &mut |_, _, _| Ok(()),
         };
-        let vm = PreparedVm::new(&Host::open().unwrap(), state, config, &|| false);
-        vm.unwrap().commit().unwrap()
+        PreparedVm::new(&Host::open().unwrap(), state, config, &|| false).unwrap()
+    }
+
+    fn commit(state: SavedState, ram: &File) -> CommittedVm {
+        prepare(state, ram).commit().unwrap()
+    }
+
+    /// The clocks move from the moment on when they are set.
+    #[test]
+    fn the_time_after_the_clocks_are_set_belongs_to_the_stop() {
+        const BEFORE: Duration = Duration::from_secs(300);
+        const STEP: Duration = Duration::from_millis(50);
+        let (mut state, ram) = saved_vm(1);
+        state.contents.clocks.set_stopped(BEFORE);
+        let prepared = prepare(state, &ram);
+        // This does not, because the clocks do not move yet.
+        thread::sleep(STEP);
+        let begin = Instant::now();
+        let vm = prepared.set_clocks().unwrap();
+        assert!(vm.since >= begin && vm.since <= vm.vcpus.clocks_set_at());
+        thread::sleep(STEP);
+        let vm = vm.restore_vcpus().unwrap();
+        thread::sleep(STEP);
+        let vm = vm.restore_fixed_devices().unwrap();
+        thread::sleep(STEP);
+        let vm = vm.restore_interrupts().unwrap();
+        thread::sleep(STEP);
+        let vm = vm.attach_pci().unwrap();
+        let ready = vm.create_threads().unwrap_or_else(|(e, _)| panic!("{e}"));
+        let ReadyVm {
+            mut vcpus, control, ..
+        } = ready;
+        let stopped = vcpus.pause(TIMEOUT).unwrap().stopped();
+        let range = BEFORE + STEP * 4..=BEFORE + begin.elapsed();
+        assert!(range.contains(&stopped), "{stopped:?} {range:?}");
+        thread::scope(|scope| {
+            scope.spawn(|| control.run());
+            vcpus.end(TIMEOUT).unwrap();
+        });
     }
 
     /// The RAM is small, and only the host seems to have less. If the check were missing, this
