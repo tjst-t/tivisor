@@ -12,7 +12,8 @@ use super::connection::{
 use super::descriptors::{Closer, RECEIVE_FLAGS};
 use super::rate::Rate;
 use super::request::{Answer, answer};
-use super::server::{MAX_CONNECTIONS, Server, allowed, is_allowed, peer};
+use super::server::{MAX_CONNECTIONS, Server, allowed, is_allowed, milliseconds, peer};
+use super::socket;
 use crate::directory::Directory;
 use crate::json::{self, MESSAGE_SIZE, Value, read_message};
 use crate::seccomp::Allowed;
@@ -906,6 +907,47 @@ fn few_connections_can_wait() {
     assert!(clients.len() >= 16, "{}", clients.len());
 }
 
+/// Whoever can connect may put another file there at once, and that one is not removed.
+#[test]
+fn the_file_is_known_before_anybody_can_connect() {
+    let directory = Directory::for_sockets();
+    let path = directory.0.join("api");
+    let (_socket, file) = socket::bind(&path).unwrap();
+    let error = UnixStream::connect(&path).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused);
+    let new = directory.0.join("new");
+    fs::write(&new, "data").unwrap();
+    fs::rename(&new, &path).unwrap();
+    file.remove();
+    assert_eq!(fs::read(&path).unwrap(), b"data");
+}
+
+#[test]
+fn a_path_that_the_kernel_would_read_differently_is_refused() {
+    for path in ["", "\0api", "/tmp/a\0b", &"s".repeat(108)] {
+        let error = socket::bind(path.as_ref()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{path:?}");
+    }
+}
+
+/// Otherwise the thread would use the CPU until the time has come.
+#[test]
+fn a_wait_is_not_shorter_than_it_has_to_be() {
+    for (nanoseconds, expected) in [
+        (0, 0),
+        (1, 1),
+        (999_999, 1),
+        (1_000_000, 1),
+        (1_000_001, 2),
+        (2_147_483_646_000_001, libc::c_int::MAX),
+        (u64::MAX, libc::c_int::MAX),
+    ] {
+        let timeout = Some(Duration::from_nanos(nanoseconds));
+        assert_eq!(milliseconds(timeout), expected, "{nanoseconds}");
+    }
+    assert_eq!(milliseconds(None), -1);
+}
+
 /// The connection and the socket are closed, and the process learns it.
 #[test]
 fn a_panic_only_ends_the_api() {
@@ -936,10 +978,15 @@ fn the_thread_can_only_make_the_calls_of_a_server() {
     let allowed: Allowed = allowed(&listener, &epoll, &wake);
     let [socket, peer] = [libc::SOL_SOCKET as u64, libc::SO_PEERCRED as u64];
     let [receive, send] = [RECEIVE_FLAGS as u64, SEND_FLAGS as u64];
+    let [closed, waits_not] = [libc::SOCK_CLOEXEC as u64, libc::SOCK_NONBLOCK as u64];
+    let both = closed | waits_not;
     let upper = 1 << 32;
     for (call, arguments, expected) in [
-        (libc::SYS_accept4, [7, 0, 0, 0, 0], true),
-        (libc::SYS_accept4, [8, 0, 0, 0, 0], false),
+        (libc::SYS_accept4, [7, 0, 0, both, 0], true),
+        (libc::SYS_accept4, [8, 0, 0, both, 0], false),
+        // Another program could inherit the connection, or a client could stop the thread.
+        (libc::SYS_accept4, [7, 0, 0, waits_not, 0], false),
+        (libc::SYS_accept4, [7, 0, 0, closed, 0], false),
         (libc::SYS_epoll_wait, [9, 1, 1, 0, 0], true),
         (libc::SYS_epoll_wait, [7, 1, 1, 0, 0], false),
         (libc::SYS_epoll_ctl, [9, 1, 1, 0, 0], true),

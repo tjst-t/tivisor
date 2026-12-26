@@ -2,7 +2,8 @@
 
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::mem::MaybeUninit;
+use std::mem::{self, MaybeUninit};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixListener;
@@ -14,6 +15,11 @@ use crate::seccomp::Allowed;
 
 /// The longest path of a socket in bytes. The address has room for one more, the NUL byte.
 pub const MAX_PATH: usize = 107;
+
+/// How many connections can wait until they are accepted. The next client then waits in `connect`,
+/// or gets an error if it does not want to wait. Each one that is accepted counts for the rate, so
+/// with the usual number of 4096, a short burst would delay all other clients for a long time.
+pub(super) const BACKLOG: libc::c_int = 16;
 
 /// The device and the inode, which identify a file while it exists or is open.
 type Id = (u64, u64);
@@ -36,21 +42,68 @@ fn open(path: &Path) -> io::Result<File> {
 /// This must be called before the process starts any thread, because it changes the umask for a
 /// moment.
 pub fn create_socket(path: &Path) -> io::Result<(UnixListener, SocketFile)> {
-    // With permissions that are changed later, others could connect in between.
+    // The file has the right permissions from the beginning. Changing them later could change
+    // another file that somebody has put there.
     // SAFETY: the call has no memory operand.
     let umask = unsafe { libc::umask(0o177) };
-    let listener = UnixListener::bind(path);
+    let bound = bind(path);
     // SAFETY: as above.
     unsafe { libc::umask(umask) };
-    let listener = listener?;
-    // The listener would tell the inode of the socket, which is not the one of the file.
-    let file = open(path)?;
+    let (socket, file) = bound?;
+    // Only now, so that whoever can connect finds a file that is known already.
+    // SAFETY: the call has no memory operand.
+    if unsafe { libc::listen(socket.as_raw_fd(), BACKLOG) } != 0 {
+        let error = io::Error::last_os_error();
+        file.remove();
+        return Err(error);
+    }
+    Ok((socket.into(), file))
+}
+
+/// Creates a socket with a file at the path. Nobody can connect to it yet.
+pub(super) fn bind(path: &Path) -> io::Result<(OwnedFd, SocketFile)> {
+    // SAFETY: all fields can be zero.
+    let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    // The kernel would use an abstract name, which has no permissions, or another path. The last
+    // byte stays zero.
+    if bytes.is_empty() || bytes.len() > MAX_PATH || bytes.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    for (to, from) in address.sun_path.iter_mut().zip(bytes) {
+        *to = *from as libc::c_char;
+    }
+    // SAFETY: the call has no memory operand.
+    let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if socket < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `socket` was just created and has no other owner.
+    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+    // Keeps a number for the file below. If the process has no more, this fails before the file
+    // exists.
+    let reserved = socket.try_clone()?;
+    let size = mem::size_of_val(&address) as libc::socklen_t;
+    // SAFETY: the address is valid for its size.
+    if unsafe { libc::bind(socket.as_raw_fd(), (&raw const address).cast(), size) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    drop(reserved);
+    // The socket itself would tell another inode, not the one of the file. Only a process that
+    // could remove the files here anyway can put another one there before this looks.
+    let identified = open(path).and_then(|file| Ok((id(&file.metadata()?), file)));
+    let (id, file) = identified.map_err(|e| {
+        // Without the identity, this does not remove it. It could be another file by now.
+        let text = format!("cannot look at {path:?} after creating it, so it stays there: {e}");
+        io::Error::new(e.kind(), text)
+    })?;
     let created = Created {
         path: path.to_owned(),
-        id: id(&file.metadata()?),
+        id,
         _file: file,
     };
-    Ok((listener, SocketFile(Arc::new(Mutex::new(Some(created))))))
+    Ok((socket, SocketFile(Arc::new(Mutex::new(Some(created))))))
 }
 
 /// The identity of what is at the path. Does not follow a symbolic link.

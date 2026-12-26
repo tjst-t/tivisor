@@ -12,18 +12,19 @@ use super::connection::{Connection, Limits, Next, SEND_FLAGS, Shared, is_tempora
 use super::descriptors::{Closer, RECEIVE_FLAGS};
 use super::rate::Rate;
 use super::request;
+use super::socket::BACKLOG;
 use crate::seccomp::{self, Allowed, Argument, SIGNAL_LEN};
 use crate::virtio::Signal;
 
 /// How many connections there can be at the same time.
 pub(super) const MAX_CONNECTIONS: usize = 16;
-/// How many connections can wait until they are accepted. The next client then waits in `connect`,
-/// or gets an error if it does not want to wait. Each one that is accepted counts for the rate, so
-/// with the usual number of 4096, a short burst would delay all other clients for a long time.
-const BACKLOG: libc::c_int = 16;
 /// How long no connection is accepted after the host could not create one, for example because
 /// the process has too many descriptors. The next attempt would only fail again.
 const PAUSE: Duration = Duration::from_secs(1);
+
+/// Flags of `accept4`. No other program inherits a connection, and nothing waits for a client.
+const ACCEPT_FLAGS: libc::c_int = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+const ACCEPTED: Argument = Argument::Is(3, ACCEPT_FLAGS as u32);
 
 /// The system calls of the thread, besides those that all threads need.
 ///
@@ -38,7 +39,8 @@ pub(super) fn allowed(
     let mut allowed = Allowed::common().always();
     allowed.add_for_file(libc::SYS_epoll_wait, epoll.as_raw_fd());
     allowed.add_for_file(libc::SYS_epoll_ctl, epoll.as_raw_fd());
-    allowed.add_for_file(libc::SYS_accept4, listener.as_raw_fd());
+    let listener = Argument::Is(0, listener.as_raw_fd() as u32);
+    allowed.add(libc::SYS_accept4, [listener, ACCEPTED]);
     add_transfers(&mut allowed);
     // Clears a signal.
     let wake = Argument::Is(0, wake.as_raw_fd() as u32);
@@ -61,7 +63,7 @@ fn add_transfers(allowed: &mut Allowed) {
 
 /// Adds what the thread needs to the list of the process, which has the other calls already.
 pub(crate) fn add_calls(allowed: &mut Allowed) {
-    allowed.add(libc::SYS_accept4, []);
+    allowed.add(libc::SYS_accept4, [ACCEPTED]);
     add_transfers(allowed);
 }
 
@@ -111,7 +113,8 @@ impl Server {
     ) -> io::Result<Self> {
         // The connection can be gone when `accept4` is called.
         listener.set_nonblocking(true)?;
-        // It listens already, so this only changes the number.
+        // It listens already. This only sets the number of those that can wait, in case that
+        // whoever created the socket has chosen another one.
         // SAFETY: the call has no memory operand.
         if unsafe { libc::listen(listener.as_raw_fd(), BACKLOG) } != 0 {
             return Err(io::Error::last_os_error());
@@ -189,18 +192,13 @@ impl Epoll {
     fn wait(&self, timeout: Option<Duration>) -> impl Iterator<Item = u64> + use<> {
         // Also for the listener and the signal.
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; MAX_CONNECTIONS + 2];
-        // Rounded up. Otherwise this would return too early again and again.
-        let timeout = timeout.map_or(-1, |timeout| {
-            let ms = timeout.as_nanos().div_ceil(1_000_000);
-            ms.try_into().unwrap_or(libc::c_int::MAX)
-        });
         // SAFETY: the buffer is valid for the given number of events.
         let count = unsafe {
             libc::epoll_wait(
                 self.0.as_raw_fd(),
                 events.as_mut_ptr(),
                 events.len() as libc::c_int,
-                timeout,
+                milliseconds(timeout),
             )
         };
         // The only error is an interruption by a signal of the process.
@@ -209,6 +207,15 @@ impl Epoll {
             .take(count.max(0) as usize)
             .map(|e| e.u64)
     }
+}
+
+/// The time for `epoll_wait`, rounded up. Otherwise that would return too early again and again.
+/// -1 is without an end.
+pub(super) fn milliseconds(timeout: Option<Duration>) -> libc::c_int {
+    timeout.map_or(-1, |timeout| {
+        let ms = timeout.as_nanos().div_ceil(1_000_000);
+        ms.try_into().unwrap_or(libc::c_int::MAX)
+    })
 }
 
 struct Client {
@@ -361,14 +368,13 @@ impl Serving {
 }
 
 fn accept(listener: &UnixListener) -> io::Result<OwnedFd> {
-    let flags = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
     // SAFETY: the address is not wanted, so both pointers may be null.
     let fd = unsafe {
         libc::accept4(
             listener.as_raw_fd(),
             ptr::null_mut(),
             ptr::null_mut(),
-            flags,
+            ACCEPT_FLAGS,
         )
     };
     if fd < 0 {

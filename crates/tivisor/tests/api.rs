@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -105,10 +106,20 @@ impl Vmm {
     }
 
     fn start_with(arguments: &[&Path], socket: &Path, kernel: &Path) -> Self {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_tivisor"))
+        Self::start_command(Self::command(arguments, kernel), socket)
+    }
+
+    fn command(arguments: &[&Path], kernel: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        command
             .args(["run", "--cpus=1", "--memory-mib=64", "--kernel"])
             .arg(kernel)
-            .args(arguments)
+            .args(arguments);
+        command
+    }
+
+    fn start_command(mut command: Command, socket: &Path) -> Self {
+        let mut process = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -354,6 +365,46 @@ fn a_vm_that_cannot_start_leaves_no_socket() {
     assert!(!socket.exists());
 }
 
+/// The process can have one more descriptor each time, so it fails at one place after another.
+#[test]
+fn a_start_without_enough_descriptors_leaves_no_socket() {
+    let files = Directory::for_sockets();
+    let (socket, kernel) = (files.socket(), files.kernel(power_off()));
+    let mut messages = Vec::new();
+    // The loader of the program needs the first one.
+    for limit in 4..200 {
+        let mut command = Vmm::command(&["--api".as_ref(), &socket], &kernel);
+        let limit = libc::rlimit {
+            rlim_cur: limit,
+            rlim_max: limit,
+        };
+        // SAFETY: the closure only makes one call, which is allowed between `fork` and `exec`.
+        unsafe {
+            command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            });
+        }
+        let mut vmm = Vmm::start_command(command, &socket);
+        let code = vmm.wait().code();
+        let errors = vmm.errors();
+        assert!(!socket.exists(), "{}: {errors}", limit.rlim_cur);
+        if code == Some(0) {
+            // Before and after there was a file.
+            for message in ["cannot create the socket", "cannot start the VM: Too many"] {
+                assert!(
+                    messages.iter().any(|m: &String| m.contains(message)),
+                    "{messages:?}"
+                );
+            }
+            return;
+        }
+        assert_eq!(code, Some(1), "{}: {errors}", limit.rlim_cur);
+        messages.push(errors);
+    }
+    panic!("{messages:?}");
+}
+
 /// The thread sleeps while requests are delayed, even if more of them have already arrived.
 #[test]
 fn a_delay_needs_no_cpu_time() {
@@ -424,8 +475,6 @@ fn a_new_file_at_the_path_is_kept() {
     let socket = files.socket();
     let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
     vmm.first_connection();
-    // The VMM opens the file just after it accepts connections, and before the guest starts.
-    vmm.wait_for_guest();
     // Created while the socket exists, so the inode is another one.
     let new = files.0.join("new");
     fs::write(&new, "data").unwrap();
@@ -490,8 +539,6 @@ fn a_new_socket_after_a_removed_one_is_kept() {
     let arguments = ["--isolation=off".as_ref(), "--api".as_ref(), &*socket];
     let mut vmm = Vmm::start_with(&arguments, &socket, &files.kernel(tick()));
     vmm.first_connection();
-    // The VMM opens the file just after it accepts connections, and before the guest starts.
-    vmm.wait_for_guest();
     // The VMM has the file open. Its other descriptors do not name the path.
     let entries = fs::read_dir(vmm.proc("fd")).unwrap();
     let is_open = entries

@@ -212,6 +212,11 @@ fn arguments_that_give_more_access_are_not_permitted() {
         assert!(!permits(libc::SYS_seccomp, [operation, flags, 1, 0, 0]));
     }
 
+    // No other program inherits a connection.
+    let accept = |flags: libc::c_int| permits(libc::SYS_accept4, [7, 0, 0, flags as u64, 0]);
+    assert!(accept(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK));
+    assert!(!accept(libc::SOCK_NONBLOCK));
+
     // Reads only take signals. All data has other calls, or comes from a disk.
     for (len, expected) in [(8, true), (0, false), (9, false), (upper | 8, false)] {
         assert_eq!(permits(libc::SYS_read, [7, 0, len, 0, 0]), expected);
@@ -265,7 +270,8 @@ fn no_file_can_be_removed_without_landlock() {
 #[test]
 fn a_vm_without_a_part_has_less() {
     let nothing = calls_of_the_process(NOTHING);
-    let peer = [7, libc::SOL_SOCKET as u64, libc::SO_PEERCRED as u64];
+    let accepted = (libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) as u64;
+    let peer = [7, libc::SOL_SOCKET as u64, libc::SO_PEERCRED as u64, 0];
     for (parts, call, arguments) in [
         (
             Parts {
@@ -273,7 +279,7 @@ fn a_vm_without_a_part_has_less() {
                 ..NOTHING
             },
             libc::SYS_preadv2,
-            [0; 3],
+            [0; 4],
         ),
         (
             Parts {
@@ -281,7 +287,7 @@ fn a_vm_without_a_part_has_less() {
                 ..NOTHING
             },
             libc::SYS_pwritev2,
-            [0; 3],
+            [0; 4],
         ),
         (
             Parts {
@@ -289,7 +295,7 @@ fn a_vm_without_a_part_has_less() {
                 ..NOTHING
             },
             libc::SYS_fdatasync,
-            [0; 3],
+            [0; 4],
         ),
         (
             Parts {
@@ -297,7 +303,7 @@ fn a_vm_without_a_part_has_less() {
                 ..NOTHING
             },
             libc::SYS_fallocate,
-            [0; 3],
+            [0; 4],
         ),
         (
             Parts {
@@ -305,7 +311,7 @@ fn a_vm_without_a_part_has_less() {
                 ..NOTHING
             },
             libc::SYS_readv,
-            [0; 3],
+            [0; 4],
         ),
         (
             Parts {
@@ -313,7 +319,7 @@ fn a_vm_without_a_part_has_less() {
                 ..NOTHING
             },
             libc::SYS_writev,
-            [0; 3],
+            [0; 4],
         ),
         (
             Parts {
@@ -321,7 +327,7 @@ fn a_vm_without_a_part_has_less() {
                 ..NOTHING
             },
             libc::SYS_accept4,
-            [0; 3],
+            [0, 0, 0, accepted],
         ),
         (
             Parts {
@@ -337,7 +343,7 @@ fn a_vm_without_a_part_has_less() {
                 ..NOTHING
             },
             libc::SYS_unlink,
-            [0; 3],
+            [0; 4],
         ),
         (
             Parts {
@@ -345,7 +351,7 @@ fn a_vm_without_a_part_has_less() {
                 ..NOTHING
             },
             libc::SYS_lstat,
-            [0; 3],
+            [0; 4],
         ),
     ] {
         assert!(!nothing.permits(call, arguments), "{call}");
