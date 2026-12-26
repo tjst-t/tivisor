@@ -23,7 +23,7 @@ use crate::control::{ControlHandle, Event};
 use crate::on_panic;
 use crate::seccomp::{self, Allowed};
 use crate::stop::{REPEAT, StopHandle};
-use crate::stop_time::StopTime;
+use crate::stop_time::{Outside, StopTime};
 use crate::vcpu::{AbnormalExit, ExitReason, Stop, Vcpu, keep_causes};
 use crate::vm::VmError;
 
@@ -55,9 +55,9 @@ struct State {
     has_started: bool,
     /// Indexed like `Shared::stops`, which is not always the ID.
     phases: Vec<Phase>,
-    /// Which vCPUs have begun to run since all were last asked to pause. [`Phase::Running`] does not
-    /// tell that, because a device can block a vCPU over several pauses.
-    have_begun: Vec<bool>,
+    /// When the vCPUs have begun to run since all were last asked to pause, if they have.
+    /// [`Phase::Running`] does not tell that, because a device can block a vCPU over several pauses.
+    began: Vec<Option<Instant>>,
     work: Vec<Option<Work>>,
     stop_time: StopTime,
     /// Dropped at the end, so that it does not keep the control thread waiting.
@@ -95,14 +95,6 @@ impl Failures {
     }
 }
 
-impl State {
-    fn look_whether_all_run(&mut self, now: Instant) {
-        if self.goal == Goal::Run && self.have_begun.iter().all(|&b| b) {
-            self.stop_time.run(now);
-        }
-    }
-}
-
 struct Shared {
     failures: Arc<Failures>,
     state: Mutex<State>,
@@ -111,6 +103,8 @@ struct Shared {
     /// Signalled when a phase changes.
     phase_changed: Condvar,
     stops: Vec<StopHandle>,
+    /// When the vCPUs do not run, although they may.
+    outside: Vec<Arc<Outside>>,
     /// The IDs of the vCPUs.
     ids: Vec<u32>,
     /// Held while there is work, because each vCPU has a place for only one.
@@ -140,8 +134,8 @@ impl Shared {
             }
             // Before the vCPUs really stop, so that the time is not too short.
             Goal::Pause => {
-                state.stop_time.stop(now);
-                state.have_begun.fill(false);
+                state.stop_time = self.stop_time_of_pause(&state, now);
+                state.began.fill(None);
             }
             Goal::End => {}
         }
@@ -174,6 +168,15 @@ impl Shared {
             // goal to run.
             self.request_stops();
         }
+    }
+
+    /// How long the guest will have been stopped if a pause begins now.
+    fn stop_time_of_pause(&self, state: &State, now: Instant) -> StopTime {
+        let vcpus = state.began.iter().zip(&self.outside);
+        let runs = vcpus.map(|(began, outside)| Some(outside.run_since((*began)?)));
+        let mut stop_time = state.stop_time;
+        stop_time.stop(now, runs);
+        stop_time
     }
 
     /// Those that are not running keep the request until they run.
@@ -224,8 +227,8 @@ impl Shared {
                 Goal::Run => {
                     self.stops[index].withdraw();
                     state.phases[index] = Phase::Running;
-                    state.have_begun[index] = true;
-                    state.look_whether_all_run(Instant::now());
+                    state.began[index] = Some(Instant::now());
+                    self.outside[index].begin();
                     self.phase_changed.notify_all();
                     return true;
                 }
@@ -473,7 +476,7 @@ impl VcpuThreads {
                 goal: Goal::Pause,
                 has_started: false,
                 phases: vec![Phase::Paused; vcpus.len()],
-                have_begun: vec![false; vcpus.len()],
+                began: vec![None; vcpus.len()],
                 work: vec![None; vcpus.len()],
                 stop_time,
                 control: Some(control.clone()),
@@ -481,6 +484,7 @@ impl VcpuThreads {
             goal_changed: Condvar::new(),
             phase_changed: Condvar::new(),
             stops: vcpus.iter().map(Vcpu::stop_handle).collect(),
+            outside: vcpus.iter().map(Vcpu::outside).collect(),
             ids: vcpus.iter().map(Vcpu::id).collect(),
             working: Mutex::new(()),
         });
@@ -635,10 +639,11 @@ impl ThreadsHandle {
         self.0.set_goal(Goal::Run);
     }
 
-    /// The time that a pause at this moment would find, if it did not end the count.
+    /// The time that a pause at this moment would find.
     #[cfg(test)]
     pub(crate) fn stop_time(&self) -> Duration {
-        self.0.lock().stop_time.at(Instant::now())
+        let now = Instant::now();
+        self.0.stop_time_of_pause(&self.0.lock(), now).at(now)
     }
 
     /// As if the VM had been paused for longer.

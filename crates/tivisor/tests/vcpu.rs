@@ -26,6 +26,8 @@ use tivisor::vm::{Vm, VmBuilder, VmError};
 
 #[macro_use]
 mod common;
+#[path = "common/measure.rs"]
+mod measure;
 #[path = "common/stuck.rs"]
 mod stuck;
 #[path = "common/wait.rs"]
@@ -1102,4 +1104,73 @@ fn guest_continues_after_the_device_moved() {
 #[test]
 fn stop_waits_for_a_requested_change() {
     with_timeout(|| move_device_and_reset(true));
+}
+
+guest_code!(
+    read_a_port_often,
+    "2: in al, dx",
+    "dec ecx",
+    "jnz 2b",
+    "out 0xf4, al",
+);
+guest_code!(
+    write_a_port_often,
+    "2: out dx, al",
+    "dec ecx",
+    "jnz 2b",
+    "out 0xf4, al",
+);
+guest_code!(
+    read_mmio_often,
+    "2: mov al, es:[0]",
+    "dec ecx",
+    "jnz 2b",
+    "out 0xf4, al",
+);
+
+/// Answers at once, so what is left is the time of the run loop and of KVM.
+struct NoDevice;
+
+impl Bus for NoDevice {
+    fn port_read(&self, _: u16, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn port_write(&self, _: u16, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn mmio_read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn mmio_write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+}
+
+/// Each number is the shortest of many rounds, because other processes only make a round longer.
+#[test]
+#[ignore = "measures only"]
+fn time_of_an_access() {
+    const ACCESSES: u32 = 500;
+    if !measure::wanted() {
+        return;
+    }
+    for (name, code) in [
+        ("read of a port", read_a_port_often()),
+        ("write to a port", write_a_port_often()),
+        ("read of MMIO", read_mmio_often()),
+    ] {
+        let vm = vm();
+        let mut vcpu = vcpu(&vm, code, |_| {});
+        let mut times: Vec<_> = (0..500)
+            .map(|_| {
+                start_at(&vm, &mut vcpu, code, |r| r.general.rcx = ACCESSES.into());
+                let start = Instant::now();
+                run_to_end(&mut vcpu, &NoDevice);
+                start.elapsed().as_nanos() as f64 / f64::from(ACCESSES)
+            })
+            .collect();
+        times.sort_unstable_by(f64::total_cmp);
+        let [least, middle] = [0, times.len() / 2].map(|i| times[i]);
+        println!("{name}: at least {least:.0} ns, {middle:.0} ns in the middle");
+    }
 }

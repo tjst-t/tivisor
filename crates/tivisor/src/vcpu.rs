@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 
 use kvm_bindings::{
     KVM_MAX_CPUID_ENTRIES, KVM_RUN_X86_SMM, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, Msrs,
@@ -13,6 +14,7 @@ use crate::bus::{Bus, ConfigChange};
 use crate::control::{ControlHandle, Outcome};
 use crate::interrupts::Interrupts;
 use crate::stop::{Running, StopHandle};
+use crate::stop_time::Outside;
 use crate::vcpu_state::{LapicState, MsrList};
 use crate::vm::{VmError, VmKeepAlive, kvm_error};
 
@@ -296,6 +298,7 @@ pub struct Vcpu {
     interrupts: Interrupts,
     msrs: MsrList,
     stop: StopHandle,
+    outside: Arc<Outside>,
     /// No access is pending. False during and after a run that a stop request did not end.
     complete: bool,
     /// How often [`Self::run`] was called. What was read before a run is out of date after it.
@@ -320,6 +323,7 @@ impl Vcpu {
             interrupts,
             msrs,
             stop,
+            outside: Arc::default(),
             complete: true,
             runs: 0,
             pause_error: None,
@@ -329,6 +333,11 @@ impl Vcpu {
     /// Lets other threads stop this vCPU.
     pub fn stop_handle(&self) -> StopHandle {
         self.stop.clone()
+    }
+
+    /// Tells other threads when this vCPU is not in `KVM_RUN`.
+    pub(crate) fn outside(&self) -> Arc<Outside> {
+        Arc::clone(&self.outside)
     }
 
     /// The ID, which is also the APIC ID.
@@ -575,7 +584,10 @@ impl Vcpu {
         let ends = |change: Option<ConfigChange>| {
             change.is_some_and(|c| control.request(c) == Outcome::Terminated)
         };
-        let exit = match self.fd.run() {
+        self.outside.enter_guest();
+        let result = self.fd.run();
+        self.outside.leave_guest();
+        let exit = match result {
             Ok(exit) => exit,
             Err(e) => {
                 if e.errno() == libc::EIO && self.is_in_smm() {
