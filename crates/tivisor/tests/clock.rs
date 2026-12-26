@@ -1023,6 +1023,74 @@ fn a_timer_ends_in_time_when_the_clocks_are_advanced() {
     }
 }
 
+/// Compares the time that is left on the timer of each vCPU just after a restore with the right one.
+/// Unlike the time of an interrupt, this does not depend on when the host lets the vCPU run.
+///
+/// Fails if a timer is early. Returns by how much the last one is late at least.
+fn how_late_timers_are(mode: TimerMode, lengths: &[Duration], advance: Duration) -> Duration {
+    /// In nanoseconds.
+    const STEP: u64 = 16;
+    let is_periodic = u32::from(mode == TimerMode::Periodic);
+    let mut guest = Guest::start(lengths.len() as u32, None, use_timer(), |id, state| {
+        state.general.rdi = u64::from(is_periodic << 17 | u32::from(TIMER_VECTOR));
+        state.general.rsi = lengths[id as usize].as_nanos() as u64 / STEP;
+    });
+    for vcpu in 0..lengths.len() {
+        guest.run(vcpu);
+    }
+    let saved = guest.save(Duration::ZERO);
+    drop(guest);
+    let (guest, _) = Guest::restore(&saved, advance);
+    let mut latest = 0;
+    for (vcpu, before) in guest.vcpus.iter().zip(&saved.vcpus) {
+        let before = before.lapic.timer();
+        // How far the clocks are after the save, before and after the timer is read.
+        let passed = || clocks(&guest.vm, &guest.vcpus).0.kvmclock - saved.clocks.kvmclock;
+        let least = passed();
+        let lapic = vcpu.state().unwrap().lapic;
+        let most = passed();
+        let timer = lapic.timer();
+        assert_eq!((timer.mode, timer.initial), (Some(mode), before.initial));
+
+        let [left, period] = [before.remaining, before.initial].map(|n| u64::from(n) * STEP);
+        let has_ended = least >= left;
+        assert_eq!(has_ended, most >= left, "it ends while the test reads it");
+        assert_eq!(lapic.is_requested(TIMER_VECTOR), has_ended);
+        // The time until it ends, or until it ends again.
+        let until_end = |passed: u64| match has_ended {
+            true => period - (passed - left) % period,
+            false => left - passed,
+        };
+        let range = [until_end(most), until_end(least)];
+        let now = u64::from(timer.remaining) * STEP;
+        println!("vCPU {}: {now} ns left, right is {range:?}", vcpu.id());
+        // The count is rounded a few times. The clock of the timer may be 500 ppm slower than the
+        // TSC while NTP corrects it, but the time that has really passed is short.
+        let tolerance = 3 * STEP + (most - advance.as_nanos() as u64) / 2000;
+        assert!(now + tolerance >= range[0], "too early");
+        latest = latest.max(now.saturating_sub(range[1]));
+    }
+    Duration::from_nanos(latest)
+}
+
+/// Each vCPU has its own timer, and each of them misses the same time.
+#[test]
+fn every_vcpu_has_the_right_time_left_on_its_timer() {
+    /// The host can interrupt the restore while it writes a LAPIC, but not every time.
+    const LATE: Duration = Duration::from_millis(1);
+    // Seconds away from the ends of all timers.
+    let advance = Duration::from_secs(20);
+    for (mode, lengths) in [
+        (TimerMode::OneShot, [40_000, 50_000, 60_000]),
+        // One of them has ended once, and one several times.
+        (TimerMode::Periodic, [14_000, 60_000, 6400]),
+    ] {
+        let lengths = lengths.map(Duration::from_millis);
+        let is_in_time = |_| how_late_timers_are(mode, &lengths, advance) < LATE;
+        assert!((0..5).any(is_in_time), "{mode:?}: always too late");
+    }
+}
+
 /// It is not known when the last period ended, so the next one begins with the save. The restore
 /// does not move it.
 #[test]

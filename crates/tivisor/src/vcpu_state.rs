@@ -768,8 +768,8 @@ fn set_lapic(vcpu: &Vcpu, state: &VcpuState, clocks: &ClocksSet) -> Result<Lapic
     if timer.mode == Some(TimerMode::Periodic) && timer.remaining == 0 && timer.initial != 0 {
         lapic.set_timer_remaining(1);
     }
-    // In one step, so that a timer that has ended more than once sends one interrupt. With
-    // many vCPUs, this comes much later than the clocks.
+    // With many vCPUs, this comes much later than the clocks. However often the timer has ended,
+    // the guest gets one interrupt.
     lapic.count(clocks.time_since_save(), lapic_is_enabled(state));
     let result = vcpu.fd().set_lapic(&lapic.to_kvm());
     result.map_err(failed("write the LAPIC"))?;
