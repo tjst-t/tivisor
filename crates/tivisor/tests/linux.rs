@@ -543,10 +543,19 @@ machine_code!(
     "16: .quad 0, 10000000",
 );
 
-// Sends 400 lines through the serial port with MSI-X and waits each time until the driver
-// has sent everything. Before each line it moves the interrupt to the next of 4 CPUs.
+// Moves the interrupt of the serial port, which uses MSI-X, 400 times to the next of 4 CPUs.
+// Each time, it sends lines until that CPU has counted one more interrupt, and waits after
+// each line until the driver has sent everything.
+//
+// One line is usually not enough. When an interrupt arrives while Linux still handles the last
+// one, the CPU that received it does not count it. Linux also moves the interrupt later than it
+// was told to. With one line for each move, that can go on until the end for one CPU. After a
+// line that was not counted, the program lets Linux finish the last interrupt. Otherwise one
+// move can need any number of lines.
 machine_code!(
     msix_init,
+    "sub rsp, 4096",
+    "mov rbp, rsp",
     "lea rdi, [rip + 12f]",
     "lea rsi, [rip + 13f]",
     "call 3f",
@@ -556,6 +565,13 @@ machine_code!(
     "call 4f",
     "lea rdi, [rip + 14f]",
     "lea rsi, [rip + 15f]",
+    "call 3f",
+    "mov eax, 83",
+    "lea rdi, [rip + 22f]",
+    "xor esi, esi",
+    "call 4f",
+    "lea rdi, [rip + 22f]",
+    "lea rsi, [rip + 23f]",
     "call 3f",
     "mov eax, 2", // open
     "lea rdi, [rip + 16f]",
@@ -567,6 +583,11 @@ machine_code!(
     "mov esi, 1",
     "call 4f",
     "mov r13d, eax",
+    "mov eax, 2",
+    "lea rdi, [rip + 24f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov r14d, eax",
     "mov ebx, 400",
     "5: mov eax, 1", // write
     "mov edi, r13d",
@@ -576,7 +597,14 @@ machine_code!(
     "add rsi, rdx",
     "mov edx, 1",
     "call 4f",
-    "mov eax, 1",
+    "call 26f",
+    "mov r15d, eax",
+    "jmp 25f",
+    "30: mov eax, 35", // nanosleep
+    "lea rdi, [rip + 31f]",
+    "xor esi, esi",
+    "call 4f",
+    "25: mov eax, 1",
     "mov edi, r12d",
     "lea rsi, [rip + 19f]",
     "mov edx, 12",
@@ -586,6 +614,9 @@ machine_code!(
     "mov esi, 0x5409", // TCSBRK, with an argument that means tcdrain
     "mov edx, 1",
     "call 4f",
+    "call 26f",
+    "cmp eax, r15d",
+    "je 30b",
     "dec ebx",
     "jnz 5b",
     // Print /proc/interrupts.
@@ -594,14 +625,13 @@ machine_code!(
     "xor esi, esi",
     "call 4f",
     "mov ebx, eax",
-    "sub rsp, 4096",
     "6: xor eax, eax", // read
     "mov edi, ebx",
-    "mov rsi, rsp",
+    "mov rsi, rbp",
     "mov edx, 4096",
     "call 4f",
     "mov edx, eax",
-    "mov rsi, rsp",
+    "mov rsi, rbp",
     "test eax, eax",
     "jz 7f",
     "call 2f",
@@ -616,6 +646,28 @@ machine_code!(
     "8: mov eax, 34", // pause
     "syscall",
     "jmp 8b",
+    // Reads how many interrupts CPU `ebx & 3` has counted. The numbers are separated by commas.
+    "26: mov eax, 17", // pread64
+    "mov edi, r14d",
+    "mov rsi, rbp",
+    "mov edx, 4096",
+    "xor r10d, r10d",
+    "call 4f",
+    "mov rsi, rbp",
+    "mov ecx, ebx",
+    "and ecx, 3",
+    "27: xor eax, eax",
+    "28: movzx edx, byte ptr [rsi]",
+    "inc rsi",
+    "sub edx, 48",
+    "cmp edx, 9",
+    "ja 29f",
+    "imul eax, eax, 10",
+    "add eax, edx",
+    "jmp 28b",
+    "29: dec ecx",
+    "jns 27b",
+    "ret",
     // Writes `edx` bytes at `rsi` to the console.
     "2: mov eax, 1",
     "xor edi, edi",
@@ -645,6 +697,11 @@ machine_code!(
     "19: .ascii \"MSI-X works\\n\"",
     "20: .asciz \"/proc/interrupts\"",
     "21: .ascii \"TiVisor: MSI-X works.\\n\"",
+    "22: .asciz \"/sys\"",
+    "23: .asciz \"sysfs\"",
+    "24: .asciz \"/sys/kernel/irq/24/per_cpu_count\"",
+    ".balign 8",
+    "31: .quad 0, 1000000",
 );
 
 struct Channel(mpsc::Sender<Vec<u8>>);
@@ -887,7 +944,12 @@ fn boot_until(
     let (ended, text) = run(machine, initramfs, command_line, pci, watch);
     assert_eq!(ended, ControlEnd::Unused, "{text}");
     let found = program_output(&text).contains(end);
-    assert!(found, "{end:?} did not appear:\n{text}");
+    let serial = pci.serial.get();
+    let serial = serial.map(|s| (s.output().len(), s.msix.lost_messages()));
+    assert!(
+        found,
+        "{end:?} did not appear, with (sent bytes, lost messages) {serial:?}:\n{text}"
+    );
     text
 }
 
@@ -1209,6 +1271,14 @@ fn linux_uses_msix() {
     let has = |line: &str| assert!(text.contains(line), "no {line:?} in:\n{text}");
     has("0000:00:07.0: ttyS4 at I/O 0x1020 (irq = 24,");
     has_no_problems(&text);
+    // At least one line for each move, and nothing else.
+    let device = pci.serial.get().unwrap();
+    let output = String::from_utf8(device.output()).unwrap();
+    let lines = output.matches("MSI-X works\r\n").count();
+    assert!(lines >= 400, "{lines}");
+    assert!(output == "MSI-X works\r\n".repeat(lines), "{output:?}");
+    assert_eq!(device.msix.lost_messages(), 0);
+
     let program = program_output(&text);
     let counts = program
         .lines()
@@ -1225,21 +1295,16 @@ fn linux_uses_msix() {
     else {
         panic!("{counts:?}");
     };
-    // The program waited for the end of each of 400 lines, which needs the interrupts.
-    // Their number can be smaller: Linux does not count one that arrives while it still
-    // handles the last one.
+    // The program moved the interrupt to each CPU 100 times, and waited until it arrived there.
     let counts: Vec<u32> = counts.iter().map(|c| c.parse().unwrap()).collect();
     assert_eq!(counts.len(), 4);
-    assert!(counts.iter().all(|&count| count > 0), "{counts:?}");
+    assert!(counts.iter().all(|&count| count >= 100), "{counts:?}");
 
-    let device = pci.serial.get().unwrap();
-    assert!(device.output().ends_with(&b"MSI-X works\r\n".repeat(400)));
-    assert_eq!(device.msix.lost_messages(), 0);
     // Linux has enabled MSI-X with four vectors, and masked its vector at the end.
     assert_eq!(device.message_control(), 0x8003);
     let vectors = device.msix.vectors();
     assert!(vectors.iter().all(|v| v.masked && !v.pending));
-    println!("{counts:?}");
+    println!("{lines} lines, {counts:?}");
 }
 
 #[test]

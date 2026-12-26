@@ -247,6 +247,7 @@ pub fn has_no_problems(text: &str) {
         "APIC timer disabled",
         "MADT or MP tables are not detected",
         "nobody cared",
+        "No irq handler",
         "ACPI Error",
         "ACPI Warning",
         "ACPI BIOS",
