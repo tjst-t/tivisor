@@ -2652,6 +2652,7 @@ mod tests {
     mod failed;
     mod generation_id;
     pub(super) mod hook;
+    mod long_stop;
     mod pause;
     mod restore;
     mod restore_disk;

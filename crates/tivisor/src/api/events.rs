@@ -188,6 +188,15 @@ impl Content {
                     by.as_secs_f64()
                 ),
             ),
+            Event::LongStop { stopped } => warning(
+                "long_stop",
+                None,
+                format!(
+                    "the guest was stopped for {} s, so programs in it can read wrong times for a \
+                     moment now",
+                    stopped.as_secs()
+                ),
+            ),
         })
     }
 }

@@ -84,6 +84,7 @@ pub mod seccomp;
 pub mod serial;
 pub mod smbios;
 pub mod stop;
+mod stop_time;
 mod table_loader;
 // Public only for the command `tivisor`.
 #[doc(hidden)]

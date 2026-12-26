@@ -458,6 +458,16 @@ pub enum Event {
         /// How far it is behind.
         by: Duration,
     },
+    /// The guest continues after it was stopped for longer than
+    /// [`LONG_STOP`](crate::clock::LONG_STOP). Its clocks have moved by all of that at once, and
+    /// Linux can then read wrong times for a moment (S-T3). This comes with each such pause, save or
+    /// restore. It is sent before the vCPUs run, but they may already do so when it arrives.
+    LongStop {
+        /// How long the guest was stopped. This has the time before a save, and the time by which a
+        /// restore has advanced the clocks ([`GuestTime::Real`](crate::clock::GuestTime::Real)). If
+        /// the guest has run for less than a second since another stop, it has that one too.
+        stopped: Duration,
+    },
     /// All vCPUs are paused ([`MachineHandle::pause`](crate::machine::MachineHandle::pause) or
     /// [`MachineHandle::save`](crate::machine::MachineHandle::save)). This can come after that
     /// function has returned. It is missing if the pause failed, and if [`Self::Started`] has told

@@ -189,6 +189,7 @@ fn finish(new: NewVcpus, states: Vec<VcpuState>) -> Result<RestoredVcpus, Restor
         tsc_offsets: Vec::new(),
         pm_timer: 0,
         real_time: 0,
+        stopped: 0,
         was_common: true,
         error: 0,
     };

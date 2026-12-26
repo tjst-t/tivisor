@@ -439,7 +439,9 @@ impl<'a> PausedVm<'a> {
         loop {
             let vcpus = self.on_each(Vcpu::clock)?;
             match self.source.vm.clocks(vcpus) {
-                Ok((state, moment)) => {
+                Ok((mut state, moment)) => {
+                    // After the clocks were read, so that it is not too short.
+                    state.set_stopped(self.vcpus.stopped());
                     let moment = Arc::new(moment);
                     let clocks = Clocks { state, moment };
                     return Ok(VmWithClocks { vm: self, clocks });

@@ -114,6 +114,7 @@ pub fn clocks(vcpus: u32) -> ClockState {
         tsc_was_scaled: true,
         pm_timer: 0x0142_4344_4546_4748,
         real_time: 0x5152_5354_5556_5758,
+        stopped: 0x0182_8384_8586_8788,
         tsc_offsets: (0..vcpus)
             .map(|i| 0x6162_6364_6566_6700 + u64::from(i))
             .collect(),

@@ -392,13 +392,16 @@ fn a_real_time_before_the_save_is_a_warning() {
 fn assert_too_long(error: &MachineError, max: Duration, longest: Duration) {
     let MachineError::NotRestored(VmNotRestored::Clocks(ClockError::TooLong {
         passed,
+        stopped,
         max: limit,
     })) = error
     else {
         panic!("{error}");
     };
     assert_eq!(*limit, max);
-    assert!(*passed > max && *passed <= longest, "{passed:?}");
+    // It can be too long because of the few moments before the save.
+    let missed = *passed + *stopped;
+    assert!(missed > max && *passed <= longest, "{passed:?} {stopped:?}");
 }
 
 #[test]
@@ -422,6 +425,54 @@ fn a_guest_does_not_miss_more_time_than_allowed() {
         running.handle.resume(TIMEOUT).unwrap();
         assert!(running.restored().0.advanced > LIMIT);
         running.end();
+    });
+}
+
+/// Linux has the same problem whether it has missed the time before or after the save. A stop that
+/// was long already is no reason to refuse the time of the save, because it is not possible to undo
+/// it.
+#[test]
+fn the_stop_before_the_save_counts_for_the_limit() {
+    unless_the_clock_steps(|| {
+        /// More than the restore needs until it decides, unless the host is very busy.
+        const SPARE: Duration = Duration::from_secs(100);
+        const MOMENT: Duration = Duration::from_millis(1);
+        let files = Files::in_memory();
+        let saved = save_small(1, &files);
+        let restore = |stopped: Duration, passed, time| {
+            let mut state = stopped_for(&saved, passed);
+            state.contents.clocks.stopped = stopped.as_nanos() as u64;
+            let output = Output::default();
+            let config = small_config(1, &output);
+            Running::restore(config, state, &files.ram, false, time)
+        };
+        for (stopped, passed) in [
+            (LIMIT / 2, LIMIT / 2 + MOMENT),
+            (LIMIT, MOMENT),
+            (LIMIT * 100, Duration::ZERO),
+        ] {
+            let error = restore(stopped, passed, GuestTime::REAL).err().unwrap();
+            let MachineError::NotRestored(VmNotRestored::Clocks(ClockError::TooLong {
+                passed: told_passed,
+                stopped: told_stopped,
+                max,
+            })) = error
+            else {
+                panic!("{error}");
+            };
+            assert_eq!((told_stopped, max), (stopped, LIMIT));
+            assert!(told_passed >= passed, "{told_passed:?} {passed:?}");
+        }
+        for (stopped, passed, time) in [
+            (LIMIT / 2, LIMIT / 2 - SPARE, GuestTime::REAL),
+            (LIMIT - SPARE, Duration::ZERO, GuestTime::REAL),
+            (LIMIT * 100, LIMIT, GuestTime::Saved),
+            (LIMIT, LIMIT, ANY),
+        ] {
+            let running = restore(stopped, passed, time).unwrap();
+            assert_eq!(running.restored().0.stopped, stopped);
+            running.end();
+        }
     });
 }
 

@@ -72,6 +72,8 @@ pub enum ClockError {
     TooLong {
         /// The time since the save.
         passed: Duration,
+        /// How long the guest had been stopped before the save.
+        stopped: Duration,
         /// The limit.
         max: Duration,
     },
@@ -129,11 +131,16 @@ impl fmt::Display for ClockError {
                 "the clocks could only be read with an error of {nanoseconds} ns; try again"
             ),
             Self::TooLarge(clock) => write!(f, "the value of the {clock} is too large"),
-            Self::TooLong { passed, max } => write!(
+            Self::TooLong {
+                passed,
+                stopped,
+                max,
+            } => write!(
                 f,
-                "{} s have passed since the VM was saved, but its clocks may only be advanced \
-                 by {} s",
+                "{} s have passed since the VM was saved, and it had already been stopped for {} s \
+                 then, but its guest may only miss {} s in total",
                 passed.as_secs_f64(),
+                stopped.as_secs_f64(),
                 max.as_secs_f64()
             ),
             Self::WrongFrequency { vm, saved } => write!(
@@ -433,6 +440,12 @@ pub struct ClockState {
     /// The time of the host, in nanoseconds since 1970. It tells later how much time has
     /// passed since the clocks were read.
     pub real_time: u64,
+    /// For how long the guest had already been stopped, in nanoseconds. Its clocks have moved by
+    /// that and it has not noticed yet (S-T3). Rather too long than too short. [`Vm::clocks`] does
+    /// not know it, so it is 0 there.
+    ///
+    /// [`Vm::clocks`]: crate::vm::Vm::clocks
+    pub stopped: u64,
     /// The TSC offset of each vCPU. This is only for the log.
     pub tsc_offsets: Vec<u64>,
     /// Whether the vCPUs shared one clock. This is only for the log.
@@ -451,6 +464,7 @@ record!(ClockState {
     tsc_was_scaled: bool,
     pm_timer: u64,
     real_time: u64,
+    stopped: u64,
     tsc_offsets: Vec<u64> [MAX_VCPUS],
     was_common: bool,
     error: u64,
@@ -477,6 +491,10 @@ impl ClockState {
                 guest: tsc_khz,
             });
         }
+        // No guest can have been stopped for longer than it exists.
+        if self.stopped > MAX_TIME {
+            return Err(ClockError::TooLarge("time that the guest was stopped"));
+        }
         let advanced = |value: u64, name| match value.checked_add(advance) {
             Some(sum) if sum <= MAX_TIME => Ok(sum),
             _ => Err(ClockError::TooLarge(name)),
@@ -486,7 +504,21 @@ impl ClockState {
             advanced(self.pm_timer, "power management timer")?,
         ))
     }
+
+    /// How long the guest had been stopped when the clocks were read.
+    pub(crate) fn stopped(&self) -> Duration {
+        Duration::from_nanos(self.stopped)
+    }
+
+    /// Sets [`Self::stopped`].
+    pub(crate) fn set_stopped(&mut self, stopped: Duration) {
+        self.stopped = nanoseconds(stopped).min(MAX_TIME);
+    }
 }
+
+/// If a guest was stopped for longer than this, it can read wrong times just after it continues
+/// ([`GuestTime::Real`]). [`Event::LongStop`] tells that.
+pub const LONG_STOP: Duration = Duration::from_secs(600);
 
 /// What the clocks of a restored guest show when it continues (D-7).
 ///
@@ -504,22 +536,21 @@ pub enum GuestTime {
     /// If the clock of this host is behind the one of the save, the guest continues with the time
     /// of the save, and [`Event::RealTimeWentBack`] tells it.
     Real {
-        /// The restore fails if more time has passed. This finds a host whose clock is wrong.
+        /// The restore fails if more time has passed, together with the time that the guest had
+        /// been stopped before the save ([`ClockState::stopped`]). This finds a host whose clock is
+        /// wrong.
         ///
         /// **With more than [`GuestTime::REAL`] allows, the guest can read wrong times.** When Linux
         /// 6.8 missed about 18 minutes or more, `CLOCK_MONOTONIC` was sometimes much too small just
-        /// after the restore, and right again soon (S-T3). The time that the VM was paused before the
-        /// save counts too, but TiVisor does not know it: a guest that was paused for 10 minutes can
-        /// have the problem although it misses less than the limit.
+        /// after the restore, and right again soon (S-T3). It does not matter which part of that
+        /// was before the save.
         max: Duration,
     },
 }
 
 impl GuestTime {
     /// [`Self::Real`] with a limit of 10 minutes.
-    pub const REAL: Self = Self::Real {
-        max: Duration::from_secs(600),
-    };
+    pub const REAL: Self = Self::Real { max: LONG_STOP };
 }
 
 /// By how much the clocks of a restored guest are advanced.
@@ -549,9 +580,13 @@ impl ClockState {
             match now.checked_sub(self.real_time) {
                 Some(passed) => {
                     advance.time = Duration::from_nanos(passed);
-                    if advance.time > max {
-                        let passed = advance.time;
-                        return Err(ClockError::TooLong { passed, max });
+                    let stopped = self.stopped();
+                    if stopped.saturating_add(advance.time) > max {
+                        return Err(ClockError::TooLong {
+                            passed: advance.time,
+                            stopped,
+                            max,
+                        });
                     }
                 }
                 None => advance.behind = Some(Duration::from_nanos(self.real_time - now)),
@@ -784,6 +819,7 @@ pub(crate) fn read(
         tsc_was_scaled: frequency.ratio.is_some(),
         pm_timer: vm.pm_timer().elapsed_at(reading.raw_time),
         real_time: reading.real_time,
+        stopped: 0,
         was_common: reading.kvm_has_one_clock && all_equal(&offsets),
         tsc_offsets: offsets,
         error: reading.error,
@@ -812,6 +848,7 @@ pub(crate) fn set(
         host_khz,
         tsc_was_scaled,
         real_time: _,
+        stopped: _,
         tsc_offsets: _,
         was_common: _,
         error: _,

@@ -313,6 +313,15 @@ fn every_event_of_the_vm_has_a_name() {
             "the clock of this host is 1.5 s behind the time at which the VM was saved, so the VM \
              continues with the time of the save",
         ),
+        (
+            Event::LongStop {
+                stopped: Duration::from_millis(601_500),
+            },
+            "long_stop",
+            None,
+            "the guest was stopped for 601 s, so programs in it can read wrong times for a moment \
+             now",
+        ),
     ];
     let events = Events::default();
     for (i, (event, expected)) in (1..).zip(&cases) {

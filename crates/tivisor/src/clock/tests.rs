@@ -276,11 +276,12 @@ fn each_error_says_what_is_wrong() {
         (ClockError::TooLarge("kvmclock"), "kvmclock is too large"),
         (
             ClockError::TooLong {
-                passed: Duration::from_millis(600_001),
+                passed: Duration::from_millis(400_001),
+                stopped: Duration::from_secs(200),
                 max: Duration::from_secs(600),
             },
-            "600.001 s have passed since the VM was saved, but its clocks may only be advanced \
-             by 600 s",
+            "400.001 s have passed since the VM was saved, and it had already been stopped for \
+             200 s then, but its guest may only miss 600 s in total",
         ),
         (
             ClockError::WrongFrequency { vm: 10, saved: 20 },
@@ -611,6 +612,7 @@ fn the_time_since_the_save_is_only_added_if_someone_wants_it() {
         tsc_was_scaled: false,
         pm_timer: 2000,
         real_time,
+        stopped: 0,
         tsc_offsets: vec![0],
         was_common: true,
         error: 0,
@@ -645,12 +647,64 @@ fn the_time_since_the_save_is_only_added_if_someone_wants_it() {
     }
     for (real_time, max) in [(NOW - LIMIT - 1, LIMIT), (NOW - 1, 0), (0, LIMIT)] {
         let result = state(real_time).advance_at(up_to(max), NOW);
-        let Err(ClockError::TooLong { passed, max: limit }) = result else {
+        let Err(ClockError::TooLong {
+            passed,
+            stopped,
+            max: limit,
+        }) = result
+        else {
             panic!("{result:?}");
         };
         assert_eq!(passed, Duration::from_nanos(NOW - real_time));
+        assert_eq!(stopped, Duration::ZERO);
         assert_eq!(limit, Duration::from_nanos(max));
     }
+    // What the guest has missed before the save counts too.
+    for (stopped, missed, max) in [
+        (LIMIT - 5, 5, LIMIT),
+        (LIMIT, 0, LIMIT),
+        (0, LIMIT, LIMIT),
+        (MAX_TIME, NOW - 1, MAX_TIME + NOW - 1),
+    ] {
+        let state = ClockState {
+            stopped,
+            ..state(NOW - missed)
+        };
+        let result = state.advance_at(up_to(max), NOW).unwrap();
+        assert_eq!(result, advance(missed, None));
+        let result = state.advance_at(up_to(max - 1), NOW);
+        let Err(ClockError::TooLong {
+            passed, stopped, ..
+        }) = result
+        else {
+            panic!("{result:?}");
+        };
+        assert_eq!(passed, Duration::from_nanos(missed));
+        assert_eq!(stopped, state.stopped());
+        // Nobody asks for more, or it is not possible.
+        for (time, now, behind) in [
+            (GuestTime::Saved, NOW, None),
+            (up_to(0), NOW - missed - 1, Some(1)),
+        ] {
+            let result = state.advance_at(time, now).unwrap();
+            assert_eq!(result, advance(0, behind));
+        }
+    }
+    // Damaged data.
+    for stopped in [MAX_TIME + 1, u64::MAX] {
+        let state = ClockState {
+            stopped,
+            ..state(NOW)
+        };
+        for time in [GuestTime::Saved, up_to(u64::MAX)] {
+            let result = state.advance_at(time, NOW);
+            assert!(matches!(result, Err(ClockError::TooLarge(_))), "{result:?}");
+        }
+    }
+    let mut longest = state(NOW);
+    longest.set_stopped(Duration::MAX);
+    assert_eq!(longest.stopped, MAX_TIME);
+    longest.advance_at(GuestTime::Saved, NOW).unwrap();
     // No guest can have run that long. This is found before anything is set.
     let old = ClockState {
         kvmclock: MAX_TIME - HOUR,

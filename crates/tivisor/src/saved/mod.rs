@@ -164,7 +164,7 @@ pub struct Contents {
 sections!(Contents {
     configuration: Configuration = 1, version 4;
     vcpus: Vec<VcpuState> [MAX_VCPUS] = 2, version 1;
-    clocks: ClockState = 3, version 1;
+    clocks: ClockState = 3, version 2;
     ioapic: IoapicState = 4, version 1;
     rtc: RtcState = 5, version 1;
     power: PowerState = 6, version 1;

@@ -121,6 +121,7 @@ use crate::saved::{
     read_ram,
 };
 use crate::serial::{self, Serial, SerialState};
+use crate::stop_time::StopTime;
 use crate::vcpu::Vcpu;
 use crate::vcpu_state::{
     PreparedVcpus, RestoreError as VcpusNotRestored, RestoredVcpus, StateAtClocks, TimedVcpus,
@@ -339,6 +340,8 @@ pub struct Restored {
     /// Whether the vCPUs share one clock. KVM can change its mind when they run
     /// ([`Event::ClockNotShared`]).
     pub clock: ClockStatus,
+    /// How long the guest had been stopped before the save.
+    pub stopped: Duration,
     /// By how much all clocks were advanced. It is 0 without [`GuestTime::Real`].
     pub advanced: Duration,
     /// How long it took from the decision about [`Self::advanced`] until kvmclock was set, or a
@@ -400,6 +403,10 @@ pub struct TimedVm {
     advance: Advance,
     /// [`Restored::advance_delay`].
     advance_delay: Duration,
+    /// [`Restored::stopped`].
+    stopped: Duration,
+    /// Since when the clocks go again, or a little earlier.
+    since: Instant,
     vcpus: TimedVcpus,
     pci: RestoredPci,
     editor: BusEditor,
@@ -412,6 +419,7 @@ pub struct VmWithVcpus {
     restored: Restored,
     /// [`Advance::behind`].
     behind: Option<Duration>,
+    stop_time: StopTime,
     vcpus: RestoredVcpus,
     pci: RestoredPci,
     editor: BusEditor,
@@ -432,6 +440,7 @@ pub struct CommittedVm {
     restored: Restored,
     /// [`Advance::behind`].
     behind: Option<Duration>,
+    stop_time: StopTime,
     vcpus: Vec<Vcpu>,
     handle: ControlHandle,
     control: Control,
@@ -654,6 +663,8 @@ impl PreparedVm {
             tsc_frequency,
             advance,
             advance_delay,
+            stopped: clocks.stopped(),
+            since: decided,
             vcpus,
             pci,
             editor,
@@ -670,6 +681,8 @@ impl TimedVm {
             tsc_frequency,
             advance: Advance { time, behind },
             advance_delay,
+            stopped,
+            since,
             vcpus,
             pci,
             editor,
@@ -683,6 +696,7 @@ impl TimedVm {
                 ram: common.vm.ram_status().clone(),
                 tsc_frequency,
                 clock,
+                stopped,
                 advanced: time,
                 advance_delay,
                 timer_interrupts_added: vcpus.timer_interrupts_added.clone(),
@@ -690,6 +704,7 @@ impl TimedVm {
                 msrs_left_out: vcpus.msrs_left_out.clone(),
             },
             behind,
+            stop_time: StopTime::restored(stopped.saturating_add(time), since),
             common,
             vcpus,
             pci,
@@ -750,6 +765,7 @@ impl VmWithInterrupts {
             common,
             restored,
             behind,
+            stop_time,
             vcpus,
             pci,
             editor,
@@ -760,6 +776,7 @@ impl VmWithInterrupts {
             common,
             restored,
             behind,
+            stop_time,
             vcpus: vcpus.vcpus,
             handle,
             control,
@@ -833,6 +850,7 @@ impl CommittedVm {
             common,
             restored,
             behind,
+            stop_time,
             mut vcpus,
             handle,
             mut control,
@@ -865,7 +883,7 @@ impl CommittedVm {
         };
         // The next run reports an error. It does not end the VM (S-T4).
         vcpus.iter_mut().for_each(Vcpu::announce_pause);
-        let vcpus = match VcpuThreads::new(vcpus, Arc::new(bus), handle.clone()) {
+        let vcpus = match VcpuThreads::continued(vcpus, Arc::new(bus), handle.clone(), stop_time) {
             Ok(vcpus) => vcpus,
             Err(e) => return Err((e.into(), Box::new(control.into_limits()))),
         };
@@ -909,12 +927,13 @@ impl CommittedVm {
     pub fn contents(&self) -> Result<Contents, Box<dyn Error>> {
         let Self {
             common,
+            stop_time,
             vcpus,
             control,
             ..
         } = self;
         let mut attempts = 0;
-        let (clocks, moment) = loop {
+        let (mut clocks, moment) = loop {
             let timers = vcpus.iter().map(Vcpu::clock).collect::<Result<_, _>>()?;
             match common.vm.clocks(timers) {
                 // The host is busy.
@@ -925,6 +944,7 @@ impl CommittedVm {
                 result => break result?,
             }
         };
+        clocks.set_stopped(stop_time.at(Instant::now()));
         let states = vcpus.iter().map(|vcpu| vcpu.state_since(&moment));
         let states = states.collect::<Result<Vec<_>, _>>()?;
         let (ioapic, _) = common.interrupts.state(&moment, &states)?;

@@ -23,6 +23,7 @@ use crate::control::{ControlHandle, Event};
 use crate::on_panic;
 use crate::seccomp::{self, Allowed};
 use crate::stop::{REPEAT, StopHandle};
+use crate::stop_time::StopTime;
 use crate::vcpu::{AbnormalExit, ExitReason, Stop, Vcpu, keep_causes};
 use crate::vm::VmError;
 
@@ -54,7 +55,11 @@ struct State {
     has_started: bool,
     /// Indexed like `Shared::stops`, which is not always the ID.
     phases: Vec<Phase>,
+    /// Which vCPUs have begun to run since all were last asked to pause. [`Phase::Running`] does not
+    /// tell that, because a device can block a vCPU over several pauses.
+    have_begun: Vec<bool>,
     work: Vec<Option<Work>>,
+    stop_time: StopTime,
     /// Dropped at the end, so that it does not keep the control thread waiting.
     control: Option<ControlHandle>,
 }
@@ -90,6 +95,14 @@ impl Failures {
     }
 }
 
+impl State {
+    fn look_whether_all_run(&mut self, now: Instant) {
+        if self.goal == Goal::Run && self.have_begun.iter().all(|&b| b) {
+            self.stop_time.run(now);
+        }
+    }
+}
+
 struct Shared {
     failures: Arc<Failures>,
     state: Mutex<State>,
@@ -113,6 +126,24 @@ impl Shared {
         let mut state = self.lock();
         if state.goal == Goal::End {
             return;
+        }
+        let now = Instant::now();
+        match goal {
+            Goal::Run => {
+                if state.goal == Goal::Pause
+                    && let Some(stopped) = state.stop_time.if_long(now)
+                    && let Some(control) = &state.control
+                {
+                    control.send_event(Event::LongStop { stopped });
+                }
+                state.stop_time.allow(now);
+            }
+            // Before the vCPUs really stop, so that the time is not too short.
+            Goal::Pause => {
+                state.stop_time.stop(now);
+                state.have_begun.fill(false);
+            }
+            Goal::End => {}
         }
         state.goal = goal;
         state.has_started |= goal == Goal::Run;
@@ -193,6 +224,8 @@ impl Shared {
                 Goal::Run => {
                     self.stops[index].withdraw();
                     state.phases[index] = Phase::Running;
+                    state.have_begun[index] = true;
+                    state.look_whether_all_run(Instant::now());
                     self.phase_changed.notify_all();
                     return true;
                 }
@@ -424,13 +457,25 @@ impl VcpuThreads {
         bus: Arc<dyn Bus + Send + Sync>,
         control: ControlHandle,
     ) -> Result<Self, VmError> {
+        Self::continued(vcpus, bus, control, StopTime::default())
+    }
+
+    /// As [`Self::new`], for vCPUs that may have run before in another VM.
+    pub(crate) fn continued(
+        vcpus: Vec<Vcpu>,
+        bus: Arc<dyn Bus + Send + Sync>,
+        control: ControlHandle,
+        stop_time: StopTime,
+    ) -> Result<Self, VmError> {
         let shared = Arc::new(Shared {
             failures: Arc::default(),
             state: Mutex::new(State {
                 goal: Goal::Pause,
                 has_started: false,
                 phases: vec![Phase::Paused; vcpus.len()],
+                have_begun: vec![false; vcpus.len()],
                 work: vec![None; vcpus.len()],
+                stop_time,
                 control: Some(control.clone()),
             }),
             goal_changed: Condvar::new(),
@@ -590,6 +635,18 @@ impl ThreadsHandle {
         self.0.set_goal(Goal::Run);
     }
 
+    /// The time that a pause at this moment would find, if it did not end the count.
+    #[cfg(test)]
+    pub(crate) fn stop_time(&self) -> Duration {
+        self.0.lock().stop_time.at(Instant::now())
+    }
+
+    /// As if the VM had been paused for longer.
+    #[cfg(test)]
+    pub(crate) fn lengthen_stop(&self, by: Duration) {
+        self.0.lock().stop_time.lengthen(by);
+    }
+
     /// Whether the vCPUs were ever allowed to run. If not, the guest has executed nothing. After
     /// the end of the vCPUs, this does not change any more.
     pub(crate) fn has_started(&self) -> bool {
@@ -702,6 +759,11 @@ impl fmt::Debug for Shared {
 }
 
 impl Paused<'_> {
+    /// How long the guest has been stopped, with what a restored one had missed before.
+    pub(crate) fn stopped(&self) -> Duration {
+        self.0.lock().stop_time.at(Instant::now())
+    }
+
     /// Calls `f` for every vCPU on its own thread, all at the same time. Returns the
     /// results in the order of the IDs, or `None` if a call panicked, which ends the VM.
     ///
