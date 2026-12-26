@@ -33,6 +33,14 @@ const TIMEOUT: Duration = Duration::from_secs(600);
 
 const SERVICE: &str = "org.varlink.service";
 const VM: &str = "io.github.tjst-t.tivisor.vm0";
+/// The threads for the socket.
+const THREADS: [&str; 5] = [
+    "api",
+    "api-close",
+    "api-control",
+    "api-operation",
+    "console",
+];
 const DEFINITION: &str =
     include_str!("../../../docs/spec/02-management-api/io.github.tjst-t.tivisor.vm0.varlink");
 
@@ -695,7 +703,7 @@ fn without_the_argument_there_is_no_api() {
     let files = Directory::for_sockets();
     let mut vmm = Vmm::start_with(&[], &files.socket(), &files.kernel(tick()));
     vmm.wait_for_guest();
-    for name in ["api", "api-close", "api-control", "api-operation"] {
+    for name in THREADS {
         assert_eq!(vmm.threads(name).len(), 0, "{name}");
     }
     assert_eq!(vmm.sockets(), 0);
@@ -771,6 +779,7 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
             "Resume" => (error(format!("{VM}.NotAllowed")), false),
             // A connection with this has no other replies, so it needs one of its own.
             "Subscribe" => (error(format!("{SERVICE}.ExpectedMore")), false),
+            "OpenConsole" => (error(format!("{SERVICE}.ExpectedUpgrade")), false),
             _ => (error(format!("{SERVICE}.MethodNotImplemented")), false),
         };
         let with = match with {
@@ -808,6 +817,23 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
         .write_all(b"{\"method\":\"a.B\",\"oneway\":true}\0")
         .unwrap();
     check_info(&mut client);
+
+    // The console. A descriptor with its request is an error, and one with its input ends it.
+    let open = format!("{{\"method\":\"{VM}.OpenConsole\",\"upgrade\":true}}\0");
+    let mut console = connect();
+    send_descriptors(&console, open.as_bytes(), &files[..1]).unwrap();
+    let reply = receive(&mut console).unwrap();
+    assert!(reply.contains("DescriptorRejected"), "{reply}");
+    let reply = call(&mut console, open.as_bytes()).unwrap();
+    assert!(reply.starts_with(r#"{"parameters":{"#), "{reply}");
+    // The guest writes all the time.
+    console.read_exact(&mut [0; 100]).unwrap();
+    console.write_all(b"input").unwrap();
+    send_descriptors(&console, b"more", &files[..1]).unwrap();
+    while let Ok(1..) = console.read(&mut [0; 4096]) {}
+    vmm.wait_until("the descriptors are closed", |vmm| {
+        vmm.descriptors() == connected
+    });
 
     // No reply, and the connection ends. If the server closes it with data that it has not
     // read, that is an error for the client.
@@ -857,7 +883,7 @@ fn no_request_leaves_a_descriptor_or_ends_the_process() {
     let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
     vmm.first_connection();
     let before = vmm.descriptors_without_clients();
-    for name in ["api", "api-close", "api-control", "api-operation"] {
+    for name in THREADS {
         let threads = vmm.threads(name);
         assert_eq!(threads.len(), 1, "{name}");
         // The system calls are filtered.
@@ -1069,7 +1095,7 @@ fn varlinkctl_can_use_the_api() {
             "GetCapabilities",
             concat!(
                 r#""features":["GetCapabilities","GetStatus","Subscribe","Pause","Resume","#,
-                r#""PressPowerButton","Reset","Terminate"]"#
+                r#""PressPowerButton","Reset","Terminate","OpenConsole"]"#
             ),
         ),
         (

@@ -2,7 +2,7 @@
 
 1 台の VM を動かすプロセス（VMM）を、管理デーモンなしで操作する API の設計。[設計案](design.md)の 3〜6 章と 9 章を、実装できる細かさにしたものである。
 
-- 実装したのは、12.2 の表の 1〜6（JSON、ソケットのサーバー、状態の取得、終了、イベント、停止と電源の操作）である。使えるメソッドは、`org.varlink.service` の 2 つと、`GetCapabilities`、`GetStatus`、`Subscribe`、`Pause`、`Resume`、`PressPowerButton`、`Reset`、`Terminate` で、ほかは `MethodNotImplemented` を返す。実装の順番は 12 章に書く。
+- 実装したのは、12.2 の表の 1〜6（JSON、ソケットのサーバー、状態の取得、終了、イベント、停止と電源の操作）とコンソールである。使えるメソッドは、`org.varlink.service` の 2 つと、`GetCapabilities`、`GetStatus`、`Subscribe`、`Pause`、`Resume`、`PressPowerButton`、`Reset`、`OpenConsole`、`Terminate` で、ほかは `MethodNotImplemented` を返す。実装の順番は 12 章に書く。
 - 型とメソッドの定義は [io.github.tjst-t.tivisor.vm0.varlink](io.github.tjst-t.tivisor.vm0.varlink) にある。この文書と食い違ったら、名前と型は定義、動作はこの文書を正とする。
 - 数値の上限は 11 章にまとめる。どれも仮の値である。
 
@@ -143,7 +143,7 @@ VMM の入力を別のプロセスで読む案は採らない。接続できる�
 | `api-control` | すぐ終わる操作：状態の取得、電源ボタン、リセット、終了、ジョブの取得と取り消し、受け付けの判定 | `Interruption` と Machine のロックだけ。VM が同時に終わると、装置を片付けるために、装置のスレッドの終わりを待つことがある |
 | `api-operation` | 時間のかかる操作：一時停止、再開、保存。同時に 1 つ。保存で使う記述子の検査 | vCPU、装置、ファイル |
 | `api-close` | 受け取った記述子を閉じることだけ | ファイル |
-| `console`（#220） | コンソールの入力を、`SerialInput` でゲストに渡すことだけ | UART のロックと、ゲストが読むこと |
+| `console` | コンソールの入力を、`SerialInput` でゲストに渡すことだけ | UART のロックと、ゲストが読むこと |
 
 - `api` は、すべての記述子を待たない設定（`MSG_DONTWAIT`）で使う。Machine には触れない。型を確かめた要求だけを、ほかのスレッドに渡す。応答は、キューと eventfd で受け取る。`api-control` の応答を待つ間、その接続には期限を設けず、読み取りもしない。クライアントが先に切っても、応答が届くまで気付かず、接続の数に含まれたままになる。
 - **一時停止や保存の途中でも、終了とリセットを受け付けられる。** 別のスレッドで処理するためである。
@@ -450,7 +450,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 **使用中の管理：** 許可した接続ごとに、1 ずつ増える番号を付ける。使用中かどうかは、「いまの番号」で表す。
 
 1. `api-control` が、1 つのロックの中で、使用中かを調べ、許可するなら新しい番号をいまの番号にし、入力のバッファーを空にする。
-2. `api` は、応答を接続に渡すときに、番号がいまの番号かを確かめる。違えば、その間に別の接続が引き継いだので、応答を送らずに閉じる。
+2. `api` は、応答を送る前に、番号がいまの番号かを確かめる。違えば、その間に別の接続が引き継いだので、応答を送らずに閉じる。
 3. `api` は、いまの番号ではない古い接続に、上と同じ形で `[tivisor: another client has taken over the console]` を 1 度だけ送り、送れなくても閉じる。
 4. 使用中を解除するのは、いまの番号を持つものが破棄されたときだけとする。番号は、破棄されると解除する型で持ち回る。応答を作る途中のパニックや、応答の前に切れた接続でも、使用中のまま残らない。古い接続が閉じても、新しい接続の使用中は解除しない。
 
@@ -689,7 +689,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `tivisor status --api PATH` | 状態を表示する。`--json` で、応答を 1 行の JSON のまま出す。知らない項目も残す。端末に影響する文字だけは、エスケープに替える |
 | `tivisor events --api PATH` | 次のイベントから `ended` まで、1 行ずつ表示する。時刻は UTC で、番号、`boot`、種類が続く。取りこぼしたときは、そのことを 1 行で示す。出力を読む相手がいなくなると、次のイベントを待たずに終了コード 0 で終わる（接続を使い続けないため）。途中から続けることと JSON の出力はできないので、プログラムからは `varlinkctl` などを使う |
 | `tivisor terminate --api PATH` | `Terminate`。`--instance ID` を付けると、その `instance` のプロセスだけを終える。成功したら、何も表示しない。プロセスの終わりは待たない |
-| `tivisor console --api PATH` | シリアルポートを端末から操作する。引数と終了コードは[シリアルコンソール](../04-devices/05-serial-console.md)の 2 章（#220） |
+| `tivisor console --api PATH` | シリアルポートを端末から操作する。引数と終了コードは[シリアルコンソール](../04-devices/05-serial-console.md)の 2 章 |
 | `tivisor pause`、`resume`、`power-button`、`reset`（どれも `--api PATH`） | `Pause`、`Resume`、`PressPowerButton`、`Reset`。`--request-id ID` と `--instance ID` を付けられる。`resume` は、理由 `operator` を外す。期限は既定の 30 秒とする。成功したら何も表示しない。`reset` だけは、待つべき VM の番号を `Boot:` の行に表示し、次の VM の始まりは待たない |
 | `tivisor save --api PATH DIR` | ファイルを作って渡し、ジョブの終わりを待ち、名前を確定する（#76） |
 
@@ -846,7 +846,7 @@ tivisor restore /var/lib/vm1/saved --api /run/vm1/api --kernel vmlinuz --disk ro
 | 4 | 終了 | `Terminate`、1 つの終了処理、終了コード 0 と 3、`tivisor terminate` | 3 |
 | 5 | イベント | `Subscribe`、`tivisor events`、終了時の送信 | 4 |
 | 6 | 停止と電源の操作 | `api-operation`、`Pause`、`Resume`、`PressPowerButton`、`Reset`、`request_id`、途中と一時停止中のシグナル | 5 |
-| 6 の次 | コンソール（#220） | 6.6。端末の部品（#232）を先に作る | 6 |
+| 6 の次 | コンソール（#220、済み） | 6.6。端末の部品（#232）を先に作る | 6 |
 | 7 | 起動の引数 | `--paused`、`--failure-timeout`（異常の間のシグナルを含む）、`--api-fd`、`--api-user` | 6 |
 | 8 | 保存と復元（#76） | 記述子の検査、`GetJob`、`ListJobs`、`CancelJob`、`Save`、終了コード 5、`tivisor save`、`tivisor restore`。`blockers` は #71 | 6、保存と復元の本体 |
 | 9 | #116、#34、#18 | 9 章 | 表の項目ごと |
@@ -873,4 +873,5 @@ tivisor restore /var/lib/vm1/saved --api /run/vm1/api --kernel vmlinuz --disk ro
 
 - 設計のときに、仮のプログラムで確かめたこと：5.1 の実測、`varlinkctl`（systemd 255）で送られる要求の形、定義のファイルの検査、2.2 の依存クレートの数（2026-12-25）。
 - TiVisor で確かめたこと：`varlinkctl`（systemd 255）からの `GetInfo`、`GetInterfaceDescription`、`GetCapabilities`、`GetStatus`、`Terminate`、`--more` を付けた `Subscribe`、最大の構成の `GetStatus` の応答の大きさ（JSON の長さを最大にした文字列で約 31 KiB）、4.2 と 5.3 の表のうち、いまあるメソッドで起きる場合（Linux 7.0）。違うユーザーの拒否は、許可するユーザー ID を変えたサーバーに、同じユーザーで接続して確かめた。別のユーザーのプロセスからは接続していない。
-- 確かめていないこと：`varlinkctl --timeout=infinity` での購読（systemd 257 以降が要る）、`varlinkctl --push-fd` での保存（systemd 258 以降が要る）、qemu-bmc からの利用、上限の値が実際の使い方に合うか、記述子のまとまり方が Linux 6.12 でも同じか。最後のものは、違っても誤って対応づけないように、5.1 の規則で受け取った側が確かめる。
+- コンソール（2026-12-26、Linux 7.0）：小さなゲストと Linux で、入力、リセット、一時停止、引き継ぎ、電源断、VMM の SIGKILL を試した。出力し続けるゲストの速さは、コンソールがないとき 146〜167 KB/s、すべて読むコンソールがあるとき 157〜171 KB/s、何も読まないコンソールがあるとき 158〜172 KB/s で、差は測定のばらつきより小さい（release ビルド、load average 約 40、`crates/tivisor/tests/console.rs` の `speed_of_the_output`）。
+- 確かめていないこと：`varlinkctl call --upgrade`（systemd 261 以降が要る）でのコンソール、`varlinkctl --timeout=infinity` での購読（systemd 257 以降が要る）、`varlinkctl --push-fd` での保存（systemd 258 以降が要る）、qemu-bmc からの利用、上限の値が実際の使い方に合うか、記述子のまとまり方が Linux 6.12 でも同じか。最後のものは、違っても誤って対応づけないように、5.1 の規則で受け取った側が確かめる。

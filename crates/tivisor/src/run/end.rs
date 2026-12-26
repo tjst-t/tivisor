@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tivisor::api::{EndReason, Events, Replies, SocketFile};
+use tivisor::api::{Console, EndReason, Events, Replies, SocketFile};
 use tivisor::isolation::IsolationStatus;
 use tivisor::machine::{End, MachineHandle};
 use tivisor::seccomp::{self, Allowed};
@@ -139,6 +139,9 @@ pub(super) struct Interruption {
     pub(super) panicked: Arc<AtomicBool>,
     /// Those of the API, if there is one.
     pub(super) replies: Option<Replies>,
+    /// The clients of the API that use the serial port, if there is an API. Its locks can be taken
+    /// with the one of this.
+    pub(super) console: Option<Console>,
     /// The thread for signals, which never ends before the process.
     signals: Option<JoinHandle<()>>,
 }
@@ -209,6 +212,9 @@ impl Interruption {
         self.outcome = Some(outcome);
         // After the status tells it. Only the first one counts.
         self.events.add_end(self.boot(), reason, message);
+        if let Some(console) = &self.console {
+            console.end();
+        }
     }
 
     /// The number of the VM, as the events have it.

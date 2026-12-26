@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver, SendError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use super::console::{Grant, Unavailable};
 use super::operation::{self, Failure, Operation};
 use super::records::{Found, Records};
 use super::request::{self, Asked, Question};
@@ -42,6 +43,8 @@ pub(super) enum Reply {
     Send(Vec<u8>),
     /// The events after this one, until the client or the VM ends.
     Subscribe(u64),
+    /// This reply, and then the serial port.
+    Console(Vec<u8>, Grant),
     /// The client does not want one.
     Nothing,
     /// There is none because of a defect, so the connection has to be closed.
@@ -171,6 +174,8 @@ pub(super) enum Next {
 enum Decision {
     /// It gets the events after this one.
     Subscribe(u64),
+    /// It gets the serial port after this reply.
+    Console(Vec<u8>, Grant),
     /// This is the reply, and whether it has to be the same if the client repeats the request.
     Done(Vec<u8>, bool),
     Operate(Operation, Summary),
@@ -210,6 +215,9 @@ impl Answering {
             }
             Ok(Ok(Decision::Subscribe(position))) => {
                 return Next::Reply(for_client(asked, Reply::Subscribe(position)));
+            }
+            Ok(Ok(Decision::Console(reply, grant))) => {
+                return Next::Reply(for_client(asked, Reply::Console(reply, grant)));
             }
             Ok(Ok(Decision::Done(reply, is_kept))) => (Some(reply), is_kept),
             Ok(Err(TooLong)) | Err(_) => (self.internal_error(), has_acted),
@@ -265,6 +273,31 @@ impl Answering {
                 Some(_) if !asked.has_room => refusal(request::NotAsked::NoRoom),
                 Some(_) if asked.has_descriptors => refusal(request::NotAsked::ExtraDescriptors),
                 Some(position) => Ok(Decision::Subscribe(position)),
+            };
+        }
+        if let Question::OpenConsole {
+            recent_bytes,
+            take_over,
+        } = question
+        {
+            let console = self.operator.console();
+            let unavailable = |reason| match reason {
+                Unavailable::InUse => refusal(request::NotAsked::ConsoleInUse),
+                Unavailable::Failed => refused(Failure::Internal, &self.status().1),
+            };
+            if let Err(reason) = console.check(take_over) {
+                return unavailable(reason);
+            }
+            if !asked.has_room {
+                return refusal(request::NotAsked::NoRoom);
+            }
+            if asked.has_descriptors {
+                return refusal(request::NotAsked::ExtraDescriptors);
+            }
+            let reply = request::answer_console(instance, &self.status().1)?;
+            return match console.grant(take_over, recent_bytes) {
+                Ok(grant) => Ok(Decision::Console(reply, grant)),
+                Err(reason) => unavailable(reason),
             };
         }
         // The others are possible in every state, and a client can ask for them often.

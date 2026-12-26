@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use super::console::KEPT;
 use super::operation::{Failure, NotReady};
 use super::server::MAX_LASTING;
 use super::status::{Status, Summary};
@@ -19,7 +20,7 @@ const SERVICE: &str = "org.varlink.service";
 pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
 
 /// Its methods that are implemented, which is also the list of the features.
-const METHODS: [(&str, Question); 8] = [
+const METHODS: [(&str, Question); 9] = [
     ("GetCapabilities", Question::Capabilities),
     ("GetStatus", Question::Status),
     ("Subscribe", Question::Subscribe { after: None }),
@@ -28,6 +29,13 @@ const METHODS: [(&str, Question); 8] = [
     ("PressPowerButton", Question::PressPowerButton),
     ("Reset", Question::Reset),
     ("Terminate", Question::Terminate),
+    (
+        "OpenConsole",
+        Question::OpenConsole {
+            recent_bytes: 0,
+            take_over: false,
+        },
+    ),
 ];
 
 /// How long an operation can take if the client does not say it.
@@ -98,6 +106,13 @@ pub(super) enum Question {
     PressPowerButton,
     Reset,
     Terminate,
+    /// The connection then belongs to the serial port, and has no further requests.
+    OpenConsole {
+        /// How much of the last output comes first.
+        recent_bytes: u64,
+        /// Another client loses the console.
+        take_over: bool,
+    },
 }
 
 /// The parameters that more than one method has.
@@ -111,7 +126,10 @@ impl Question {
     /// Whether it does more than to read.
     pub(super) fn changes_vm(self) -> bool {
         match self {
-            Self::Capabilities | Self::Status | Self::Subscribe { .. } => false,
+            Self::Capabilities
+            | Self::Status
+            | Self::Subscribe { .. }
+            | Self::OpenConsole { .. } => false,
             Self::Pause { .. }
             | Self::Resume { .. }
             | Self::PressPowerButton
@@ -123,7 +141,7 @@ impl Question {
     /// Whether the connection is used for this until its client or the VM ends. There can only be
     /// some of these ([`MAX_LASTING`]).
     pub(super) fn is_lasting(self) -> bool {
-        matches!(self, Self::Subscribe { .. })
+        matches!(self, Self::Subscribe { .. } | Self::OpenConsole { .. })
     }
 
     /// Whether it is only possible in some states of the VM.
@@ -141,12 +159,23 @@ impl Question {
                 take_timeout(timeout, parameters)?;
             }
             Self::Pause { timeout } => take_timeout(timeout, parameters)?,
+            Self::OpenConsole {
+                recent_bytes,
+                take_over,
+            } => {
+                const NAME: &str = "recent_bytes";
+                *recent_bytes = parameters.optional(NAME)?.unwrap_or_default();
+                if *recent_bytes > KEPT as u64 {
+                    return Err(InvalidParameter(NAME.into()));
+                }
+                *take_over = parameters.optional("take_over")?.unwrap_or_default();
+            }
             Self::PressPowerButton | Self::Reset | Self::Terminate => {}
         }
         Ok(Common {
             // To end the VM twice is the same as once.
             request_id: match self {
-                Self::Subscribe { .. } | Self::Terminate => None,
+                Self::Subscribe { .. } | Self::Terminate | Self::OpenConsole { .. } => None,
                 _ => take_request_id(parameters)?,
             },
             instance: parameters.optional("instance")?,
@@ -222,6 +251,8 @@ pub(super) enum NotAsked {
     NoRoom,
     /// The request has descriptors, but its method uses none.
     ExtraDescriptors,
+    /// Another client has the console.
+    ConsoleInUse,
 }
 
 impl Asked {
@@ -246,6 +277,7 @@ enum Refusal {
     MethodNotImplemented(String),
     InvalidParameter(String),
     ExpectedMore,
+    ExpectedUpgrade,
     Close,
 }
 
@@ -264,6 +296,7 @@ impl Refusal {
             Self::MethodNotImplemented(name) => ("MethodNotImplemented", Some(("method", name))),
             Self::InvalidParameter(name) => ("InvalidParameter", Some(("parameter", name))),
             Self::ExpectedMore => ("ExpectedMore", None),
+            Self::ExpectedUpgrade => ("ExpectedUpgrade", None),
             Self::Close => return None,
         })
     }
@@ -292,8 +325,17 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
             return Err(Refusal::Close);
         }
         let wants_more = members.optional("more")? == Some(true);
-        if members.optional("upgrade")? == Some(true) {
+        let wants_upgrade = members.optional("upgrade")? == Some(true);
+        let is_console = interface == VM && name == "OpenConsole";
+        if wants_upgrade && !is_console {
             return Err(Refusal::InvalidParameter("upgrade".into()));
+        }
+        // It is not clear what follows on the connection.
+        if wants_upgrade && (wants_more || !wants_reply) {
+            return Err(Refusal::Close);
+        }
+        if is_console && !wants_upgrade {
+            return Err(Refusal::ExpectedUpgrade);
         }
         let Some(definition) = definition(interface) else {
             return Err(Refusal::InterfaceNotFound(interface.into()));
@@ -375,7 +417,8 @@ fn write_reply(write: impl FnOnce(&mut ObjectWriter<'_>)) -> Result<Vec<u8>, Too
 }
 
 /// The reply of the thread that knows the VM. Those of `Subscribe` are not here, because they come
-/// one after the other ([`Batch::write`](super::events::Batch::write)). The one of `Reset` is [`answer_reset`].
+/// one after the other ([`Batch::write`](super::events::Batch::write)). Those of `Reset` and `OpenConsole` are
+/// [`answer_reset`] and [`answer_console`].
 pub(super) fn answer_question(
     question: Question,
     instance: &str,
@@ -395,7 +438,7 @@ pub(super) fn answer_question(
             status.write(instance, parameters.member("status"));
         }),
         // The status is all that is known here.
-        Question::Subscribe { .. } | Question::Reset => {
+        Question::Subscribe { .. } | Question::Reset | Question::OpenConsole { .. } => {
             write_failure(&Failure::Internal, &status.summary())
         }
         Question::Pause { .. }
@@ -413,6 +456,14 @@ pub(super) fn answer_reset(summary: &Summary, boot: u64) -> Result<Vec<u8>, TooL
     write_reply(|parameters| {
         summary.write(parameters.member("summary"));
         parameters.member("boot").integer(boot);
+    })
+}
+
+/// The reply before the connection belongs to the serial port.
+pub(super) fn answer_console(instance: &str, summary: &Summary) -> Result<Vec<u8>, TooLong> {
+    write_reply(|parameters| {
+        summary.write(parameters.member("summary"));
+        parameters.member("instance").string(instance);
     })
 }
 
@@ -436,9 +487,16 @@ pub(super) fn write_refusal(
             summary,
             Retry::AfterChange,
             &format!(
-                "{MAX_LASTING} other connections already wait for events, and the rest is left for \
-                 short requests"
+                "{MAX_LASTING} other connections already wait for events or use the console, and \
+                 the rest is left for short requests"
             ),
+            |_| {},
+        ),
+        NotAsked::ConsoleInUse => write_vm_error(
+            "ConsoleInUse",
+            summary,
+            Retry::AfterChange,
+            "another client uses the console; with take_over, that one is closed",
             |_| {},
         ),
         NotAsked::ExtraDescriptors => write_vm_error(

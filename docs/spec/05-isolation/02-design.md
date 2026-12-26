@@ -48,7 +48,7 @@
 
 1. 引き継いだ記述子を閉じる。3 章の対策のうち、ライブラリに関するものを行う。
 2. `--api PATH` があれば、ソケットを作り、そのディレクトリを開く。Landlock の例外に使う。
-3. `signals`、`output`、`backtraces` と、`--api` があれば `api-control`、`api-operation`、`api`、`api-close`、`console`（#220）のスレッドを作る。それぞれ、最初に自分の制限をかける。
+3. `signals`、`output`、`backtraces` と、`--api` があれば `api-control`、`api-operation`、`api`、`api-close`、`console` のスレッドを作る。それぞれ、最初に自分の制限をかける。
 4. `/proc/self/pagemap` 以外のファイルを開く。実行権の記録を使うなら、ディレクトリを開いてロックを取るだけにし、記録は読まない。
 5. メインスレッドに制限をかける。ケイパビリティを捨てる、`/proc/self/pagemap` を開く、`PR_SET_DUMPABLE` を 0 にする、残りの制限をかける、の順に行う。ここから先は、2.2 の例外を除き、どのスレッドもファイルを開けない。
 6. 実行権の記録を読んで判定し、書き換える。カーネルなどを解析し、VM と残りのスレッドを作る。
@@ -80,7 +80,7 @@
 
 ### 2.4 制限を外す方法
 
-調査のために、制限を外す引数（`--isolation off`）を用意する。使うと、毎回警告を出す。外すのは 2 章の制限（引き継いだ記述子を閉じることを除く）と、`vcpu-N`、`interrupt-timer`、`signals`、`output`、`backtraces`、`api-control`、`api-operation` の一覧である。`virtio`、`disk`、`nic`、`api`、`api-close` の一覧は、外さない。ゲストか接続した相手のデータを直接扱い、この設計より前から一覧があったためである（D-35）。このため、seccomp を使えないホストでは、`--isolation off` でも起動しない。用意しないと、一覧の不足で VM が終わったときに、更新を待つほかに方法がなくなる。
+調査のために、制限を外す引数（`--isolation off`）を用意する。使うと、毎回警告を出す。外すのは 2 章の制限（引き継いだ記述子を閉じることを除く）と、`vcpu-N`、`interrupt-timer`、`signals`、`output`、`backtraces`、`api-control`、`api-operation`、`console` の一覧である。`virtio`、`disk`、`nic`、`api`、`api-close` の一覧は、外さない。ゲストか接続した相手のデータを直接扱い、この設計より前から一覧があったためである（D-35）。このため、seccomp を使えないホストでは、`--isolation off` でも起動しない。用意しないと、一覧の不足で VM が終わったときに、更新を待つほかに方法がなくなる。
 
 ## 3. D-42 実行中に開くファイル
 
@@ -175,7 +175,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `api`、`api-close` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり。`api-close` は共通だけ | |
 | `api-control` | 共通だけ。終了では、`getpid` と `tgkill`（SIGUSR1 で vCPU を止める。VM がなければ、SIGUSR2 で `signals` に頼む） | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。電源ボタンで使う。VM が同時に終わると、装置を片付けることがある。それも、この一覧でできる（テストで確認） |
 | `api-operation` | 共通だけ。停止では、`getpid` と `tgkill`（SIGUSR1 で vCPU を止める） | `api-control` と同じ `ioctl`。VM が同時に終わると、装置を片付けることがある |
-| `console`（#220。まだない） | | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`） |
+| `console` | 共通だけ | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。割り込みを使うゲストに文字を渡すとき |
 | `vcpu-N`（実行） | `ioctl`（`KVM_RUN`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`、異常のときの `KVM_GET_REGS` と `KVM_GET_SREGS`）、`getpid`、`tgkill`（SIGUSR1）、`rt_sigaction` | |
 | `vcpu-N`（一時停止、保存） | `ioctl`（`KVM_KVMCLOCK_CTRL`、`KVM_CHECK_EXTENSION`、`KVM_GET_DEVICE_ATTR` と、状態を取得する `KVM_GET_REGS`、`KVM_GET_SREGS2`、`KVM_GET_MSRS`、`KVM_GET_LAPIC`、`KVM_GET_MP_STATE`、`KVM_GET_VCPU_EVENTS`、`KVM_GET_DEBUGREGS`、`KVM_GET_XCRS`、`KVM_GET_XSAVE2`、`KVM_GET_NESTED_STATE`） | |
 | メイン（復元する VM だけ） | `fstat`、`lseek`、`preadv`（RAM のファイル）、`ioctl`（`KVM_SET_SREGS2`、`KVM_SET_MP_STATE`、`KVM_SET_XSAVE`、`KVM_SET_XCRS`、`KVM_SET_DEBUGREGS`、`KVM_SET_VCPU_EVENTS`、`KVM_SET_TSC_KHZ`） | NIC があれば、tap を調べる `ioctl`（`TUNGETIFF`） |
@@ -204,7 +204,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 - `signals`：SIGTERM などを受けて、電源ボタンのイベントを送るとき。
 - `interrupt-timer`：待たせた割り込みを送るとき。
 - `api-control`：電源ボタンの操作。
-- シリアルポートの入力を送るスレッド：`SerialInput::send` を呼ぶとき（`Allowed::add_serial_input`）。`--api` があるときの `console` である（#220）。
+- シリアルポートの入力を送るスレッド：`SerialInput::send` を呼ぶとき（`Allowed::add_serial_input`）。`--api` があるときの `console` である。
 
 ### 4.2 プロセス全体の一覧
 
@@ -248,7 +248,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | メイン | プロセス全体の一覧だけ。VM を作るので、狭くできない |
 | `api` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり |
 | `api-close` | 共通の一覧だけ |
-| `console`（#220） | 共通の一覧に、`Allowed::add_serial_input`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）を足す。シリアルの入力をゲストに渡すだけで、ソケットには触れない |
+| `console` | 共通の一覧に、`Allowed::add_serial_input`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）を足す。シリアルの入力をゲストに渡すだけで、ソケットには触れない |
 | `api-control` | 共通の一覧に、`getpid`、`tgkill`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING` を足す。`tgkill` のシグナルは、SIGUSR1 と、`signals` に終了を頼む SIGUSR2 である。`exit_group` と、ソケットを消す呼び出しは入れない（2.2） |
 | `api-operation` | `api-control` の一覧から SIGUSR2 を除いたもの（停止と再開。#149）。保存では、書き出しに使う `fstat`（C ライブラリの `fstat()` は、版によって `newfstatat` を呼ぶとされるので、`SYS_fstat` を直接呼ぶ）、`fcntl`（`F_GETFL`）、`lseek`、位置を指定した読み書き、`ftruncate`、`fsync`、`fdatasync` を足す予定で、#76 で実測して決める |
 

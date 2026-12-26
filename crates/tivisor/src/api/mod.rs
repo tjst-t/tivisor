@@ -4,7 +4,7 @@
 //! Each connection sends requests in the format of [Varlink](https://varlink.org). One thread,
 //! `api`, accepts the connections, reads the requests and sends the replies. It never waits for
 //! a client, and may only make a few system calls. Two others, `api-control` and `api-operation`,
-//! ask the VM.
+//! ask the VM, and `console` passes on the input for its serial port.
 //! Whoever may connect may do everything with this VM. The limits in this module keep a client with
 //! a defect from disturbing the VM and the other clients.
 //!
@@ -17,12 +17,14 @@
 //! - [`records`]: the requests that a client can repeat
 //! - [`status`]: what the VM is doing, and how that is written
 //! - [`events`]: what has happened to the VM, for those that subscribe to it
+//! - [`console`]: the serial port, and the thread for its input
 //! - [`descriptors`]: receives descriptors, and closes them on a thread of their own
 //! - [`client`]: the other side, for the commands of `tivisor`
 //! - [`rate`]: how many requests are allowed in a time
 
 pub mod client;
 mod connection;
+mod console;
 pub(crate) mod control;
 mod descriptors;
 mod events;
@@ -37,6 +39,7 @@ mod status;
 #[cfg(test)]
 mod tests;
 
+pub use console::Console;
 pub use control::END_SIGNAL;
 pub use events::{EndReason, Events, warning_text};
 pub(crate) use server::add_calls;

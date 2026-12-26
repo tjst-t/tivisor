@@ -1,10 +1,11 @@
 //! One connection: receives a request, gets the answer and sends it, and then the next one. After
-//! `Subscribe`, it only sends events.
+//! `Subscribe`, it only sends events. After `OpenConsole`, it carries the bytes of the serial port.
 
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::time::{Duration, Instant};
 
+use super::console::{Grant, Holds, INPUT, PART, Read, TAKEN_OVER};
 use super::descriptors::{Closer, Descriptor, receive};
 use super::events::{Events, Reply};
 use super::rate::Rate;
@@ -43,6 +44,10 @@ impl Limits {
 /// bytes would keep the thread busy, because only whole requests count for the rate.
 pub(super) const PAUSE: Duration = Duration::from_millis(10);
 
+/// How long further output of the guest is collected after some was sent. A UART gives out single
+/// bytes, and each would need system calls. The first one after a pause does not wait.
+pub(super) const COLLECT: Duration = Duration::from_millis(5);
+
 /// What all connections share.
 pub(super) struct Shared {
     pub(super) limits: Limits,
@@ -71,6 +76,15 @@ pub(super) enum Next {
     Answered,
     /// When there is an event of the VM. If the client is gone, the connection has to be closed.
     Event,
+    /// When there is something new of the guest, when the client has gone, or as this says.
+    Console {
+        /// When the client has sent something.
+        reads: bool,
+        /// When there is room for more of the output.
+        writes: bool,
+        /// Not later than this.
+        until: Option<Instant>,
+    },
 }
 
 impl Next {
@@ -80,6 +94,7 @@ impl Next {
             Self::Now => Some(now),
             Self::Readable(time) | Self::Writable(time) | Self::At(time) => Some(time),
             Self::Answered | Self::Event => None,
+            Self::Console { until, .. } => until,
         }
     }
 }
@@ -105,6 +120,22 @@ enum State {
         deadline: Instant,
     },
     Subscribed(Subscription),
+    Console(Console),
+}
+
+/// The serial port. There is no limit for the time, because a client that does not read costs
+/// nothing.
+#[derive(Debug)]
+struct Console {
+    grant: Grant,
+    /// First the reply, and then parts of the output.
+    message: Vec<u8>,
+    sent: usize,
+    has_reply: bool,
+    /// Until then, output is collected.
+    collects_until: Option<Instant>,
+    /// The client has not closed its side.
+    is_read: bool,
 }
 
 /// What a subscriber gets. However slow it is, there is only one message for it at a time.
@@ -171,6 +202,7 @@ impl Connection {
             State::Asking(_) => Ok(Next::Answered),
             State::Sending { .. } => self.send(shared, now),
             State::Subscribed(_) => self.publish(shared, now),
+            State::Console(_) => self.exchange(shared, now),
         }
     }
 
@@ -212,6 +244,19 @@ impl Connection {
         self.filled = 0;
     }
 
+    /// Sends the reply, and then connects the client to the serial port. There is no way back. What it
+    /// has sent after the request is input already.
+    pub(super) fn open_console(&mut self, reply: Vec<u8>, grant: Grant) {
+        self.state = State::Console(Console {
+            grant,
+            message: reply,
+            sent: 0,
+            has_reply: false,
+            collects_until: None,
+            is_read: true,
+        });
+    }
+
     /// Whether something that the client has asked for is not finished, and can be soon.
     pub(super) fn is_answering(&self, events: &Events) -> bool {
         match &self.state {
@@ -220,6 +265,7 @@ impl Connection {
             State::Subscribed(subscription) => {
                 !subscription.has_begun || !subscription.message.is_empty() || events.is_over()
             }
+            State::Console(console) => !console.has_reply || console.grant.is_over(),
         }
     }
 
@@ -397,6 +443,97 @@ impl Connection {
         }
         subscription.message = Vec::new();
         Ok(Next::Now)
+    }
+}
+
+impl Connection {
+    /// Moves bytes between the client and the serial port, once in each direction.
+    fn exchange(&mut self, shared: &mut Shared, now: Instant) -> Result<Next, Closed> {
+        let State::Console(console) = &mut self.state else {
+            return Err(Closed);
+        };
+        match console.grant.holds() {
+            Holds::Yes => {}
+            Holds::TakenOver if console.has_reply => {
+                // Only once, whether there is room or not.
+                let _ = send(&self.socket, TAKEN_OVER);
+                return Err(Closed);
+            }
+            Holds::TakenOver | Holds::Failed => return Err(Closed),
+        }
+
+        if console.collects_until.is_some_and(|until| now >= until) {
+            console.collects_until = None;
+        }
+        if console.message.is_empty() && console.collects_until.is_none() {
+            match console.grant.read(&mut console.message) {
+                Read::Data | Read::Nothing => {}
+                Read::End => return Err(Closed),
+            }
+        }
+        let mut has_more = false;
+        if !console.message.is_empty() {
+            match send(&self.socket, &console.message[console.sent..]) {
+                Ok(length) => console.sent += length,
+                Err(e) if is_temporary(&e) => {}
+                Err(_) => return Err(Closed),
+            }
+            if console.sent == console.message.len() {
+                has_more = !console.has_reply || console.sent >= PART;
+                console.has_reply = true;
+                console.message.clear();
+                console.sent = 0;
+                if !has_more {
+                    console.collects_until = Some(now + COLLECT);
+                }
+            }
+        }
+
+        // First what came with the request.
+        // As long as there is room, because only then a signal follows.
+        while self.filled > 0 && console.grant.room() > 0 {
+            let taken = console.grant.send(&self.input[..self.filled]);
+            if taken == 0 {
+                // Another client has taken over just now.
+                return Ok(Next::Now);
+            }
+            self.input.copy_within(taken..self.filled, 0);
+            self.filled -= taken;
+        }
+        let mut reads = false;
+        if self.filled == 0 {
+            // It is not needed any more.
+            self.input = Box::default();
+            if console.is_read {
+                let mut buffer = [0; INPUT];
+                let room = console.grant.room();
+                if room > 0 {
+                    match receive(&self.socket, &mut buffer[..room], &shared.closer) {
+                        Ok(received) => {
+                            // Nobody wants a descriptor here.
+                            if received.is_truncated || !received.descriptors.is_empty() {
+                                return Err(Closed);
+                            }
+                            // The output continues without the other direction.
+                            console.is_read = received.length > 0;
+                            // Only this thread adds input, so there is still room.
+                            console.grant.send(&buffer[..received.length]);
+                        }
+                        Err(e) if is_temporary(&e) => {}
+                        Err(_) => return Err(Closed),
+                    }
+                }
+                reads = console.is_read && console.grant.room() > 0;
+            }
+        }
+        Ok(Next::Console {
+            reads,
+            writes: !console.message.is_empty(),
+            until: match has_more {
+                true => Some(now),
+                false => console.collects_until,
+            },
+        })
     }
 }
 

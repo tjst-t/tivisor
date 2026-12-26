@@ -11,6 +11,7 @@ use crate::json::{ObjectWriter, ValueWriter};
 use crate::machine::{Activity, MachineStatus, OperationError, PowerButtonError, VmState};
 use crate::saved::random_id;
 
+use super::console::Console;
 use super::events::Events;
 
 /// The longest texts of a reply, in bytes. With these, the status of every VM fits into one
@@ -35,6 +36,9 @@ pub trait Operator {
 
     /// The events that [`Status::sequence`] counts.
     fn events(&self) -> &Events;
+
+    /// The serial port of the VM, and of those that follow after a reset.
+    fn console(&self) -> &Console;
 
     /// Pauses the VM ([`MachineHandle::pause`](crate::machine::MachineHandle::pause)).
     fn pause(&self, timeout: Duration) -> Result<(), OperationError>;

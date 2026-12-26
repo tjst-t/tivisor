@@ -161,3 +161,62 @@ impl SerialInput {
         self.0.changed.notify_all();
     }
 }
+
+/// The other end of a line without a UART.
+#[cfg(test)]
+pub(crate) struct TestEnd {
+    /// What it has taken, and how much more it takes.
+    state: Mutex<(Vec<u8>, usize)>,
+    changed: Condvar,
+}
+
+#[cfg(test)]
+impl TestEnd {
+    /// The line has no speed. The end takes `room` bytes until [`Self::take_more`].
+    pub(crate) fn connected(room: usize) -> (SerialInput, Arc<Self>) {
+        let input = SerialInput::with_byte_time(Duration::ZERO);
+        let end = Arc::new(Self {
+            state: Mutex::new((Vec::new(), room)),
+            changed: Condvar::new(),
+        });
+        input.connect(Arc::<Self>::clone(&end));
+        (input, end)
+    }
+
+    pub(crate) fn take_more(&self, input: &SerialInput, room: usize) {
+        self.state.lock().unwrap().1 += room;
+        input.wake();
+    }
+
+    /// Waits until it has taken this much, and returns all of it.
+    #[track_caller]
+    pub(crate) fn wait_for(&self, count: usize) -> Vec<u8> {
+        let state = self.state.lock().unwrap();
+        let timeout = Duration::from_secs(600);
+        let has_less = |state: &mut (Vec<u8>, usize)| state.0.len() < count;
+        let (state, result) = self
+            .changed
+            .wait_timeout_while(state, timeout, has_less)
+            .unwrap();
+        assert!(!result.timed_out(), "{} of {count}", state.0.len());
+        state.0.clone()
+    }
+}
+
+#[cfg(test)]
+impl Receiver for TestEnd {
+    fn receive(&self, data: &[u8]) -> usize {
+        let mut state = self.state.lock().unwrap();
+        let count = data.len().min(state.1);
+        state.0.extend(&data[..count]);
+        state.1 -= count;
+        self.changed.notify_all();
+        count
+    }
+
+    fn accepts_or_wakes(&self) -> bool {
+        self.state.lock().unwrap().1 > 0
+    }
+
+    fn continue_input(&self) {}
+}

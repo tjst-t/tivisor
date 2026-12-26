@@ -21,6 +21,7 @@ use crate::json::{self, MESSAGE_SIZE, Value, read_message};
 use crate::seccomp::Allowed;
 
 mod client;
+mod console;
 #[path = "../../tests/common/descriptors.rs"]
 mod descriptors;
 mod events;
@@ -111,12 +112,6 @@ fn what_cannot_be_done_has_an_error() {
             "MethodNotImplemented",
             "method",
             format!("{vm}.Save"),
-        ),
-        (
-            format!(r#"{{"method":"{vm}.OpenConsole"}}"#),
-            "MethodNotImplemented",
-            "method",
-            format!("{vm}.OpenConsole"),
         ),
         (
             format!(r#"{{"method":"{vm}.Pau"}}"#),

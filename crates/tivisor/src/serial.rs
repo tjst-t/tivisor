@@ -20,6 +20,8 @@ mod input;
 
 use input::Receiver;
 pub use input::SerialInput;
+#[cfg(test)]
+pub(crate) use input::TestEnd;
 
 /// First I/O port of the first serial port of a PC.
 pub const COM1: u16 = 0x3f8;

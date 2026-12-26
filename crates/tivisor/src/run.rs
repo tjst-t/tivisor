@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::File;
-use std::io::{self, ErrorKind, IsTerminal, Read};
+use std::io::{self, ErrorKind, IsTerminal, Read, Write};
 use std::iter;
 use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor::address_map::{AddressMap, LayoutError};
-use tivisor::api::{self, Server, SocketFile, new_instance};
+use tivisor::api::{self, Console, Server, SocketFile, new_instance};
 use tivisor::control::{Event, ResetReason};
 use tivisor::firmware::Firmware;
 use tivisor::host::{Host, HostError};
@@ -27,6 +27,7 @@ use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::{BootError, Kernel};
 use tivisor::machine::{BootSource, Config, Machine, MachineError};
 use tivisor::on_panic;
+use tivisor::serial::SerialInput;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci};
@@ -665,6 +666,27 @@ fn limit(timeout: Duration) -> Duration {
     timeout
 }
 
+/// What the guest writes to its serial port. No receiver can delay it or the other one.
+struct GuestOutput {
+    stdout: Output,
+    /// Those that use the API.
+    console: Option<Console>,
+}
+
+impl Write for GuestOutput {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let length = self.stdout.write(data)?;
+        if let Some(console) = &self.console {
+            console.add_output(&data[..length]);
+        }
+        Ok(length)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stdout.flush()
+    }
+}
+
 /// Creates the VM. The error is a message for the user.
 fn create(
     arguments: &Arguments,
@@ -715,7 +737,14 @@ fn create(
     let mut config = Config::new(topology, arguments.memory, boot, failure_timeout);
     config.ram_allocation = arguments.allocation;
     config.identity = arguments.identity.clone();
-    config.serial = Box::new(serial);
+    let console = lock(interruption).console.clone();
+    if let Some(console) = &console {
+        config.serial_input = console.input().clone();
+    }
+    config.serial = Box::new(GuestOutput {
+        stdout: serial,
+        console,
+    });
     config.add_devices = Box::new(move |vm, root, _editor| {
         #[cfg(test)]
         defects::add_device(_editor)?;
@@ -921,11 +950,19 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
         let server = match listener {
             Some(listener) => {
                 let shared = Arc::clone(&interruption);
-                let source = Source::new(arguments, new_instance()?, shared, messages.clone());
+                let console = Console::new(SerialInput::new());
+                let source = Source::new(
+                    arguments,
+                    new_instance()?,
+                    console.clone(),
+                    shared,
+                    messages.clone(),
+                );
                 // Together, so that the first request can already end the process.
                 let mut shared = lock(&interruption);
                 let server = serve(listener, source, messages.clone())?;
                 shared.replies = Some(server.replies());
+                shared.console = Some(console);
                 Some(server)
             }
             None => None,

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::*;
 use crate::api::control::{self, Answering, Reply};
 use crate::api::request::{Asked, NotAsked, Question, answer_question, write_refusal};
-use crate::api::{Events, Operator, Status, Vm};
+use crate::api::{Console, Events, Operator, Status, Vm};
 use crate::control::{ResetReason, VcpuThread};
 use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
@@ -15,6 +15,7 @@ use crate::json::Object;
 use crate::machine::{
     Activity, MachineStatus, OperationError, PowerButtonError, ResetStatistics, VmState,
 };
+use crate::serial::SerialInput;
 
 pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
 const STATUS: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetStatus"}"#;
@@ -26,6 +27,7 @@ pub(super) struct Fake {
     /// Called for each attempt to end the VM.
     terminate: Mutex<Box<dyn Fn() + Send>>,
     pub(super) events: Events,
+    pub(super) console: Console,
 }
 
 impl Fake {
@@ -41,6 +43,7 @@ impl Fake {
             status: Mutex::new(Box::new(status)),
             terminate: Mutex::new(Box::new(terminate)),
             events: Events::default(),
+            console: Console::new(SerialInput::new()),
         }
     }
 }
@@ -57,6 +60,10 @@ impl Operator for Fake {
 
     fn events(&self) -> &Events {
         &self.events
+    }
+
+    fn console(&self) -> &Console {
+        &self.console
     }
 
     fn pause(&self, _: Duration) -> Result<(), OperationError> {
@@ -292,6 +299,7 @@ fn the_replies_are_as_defined() {
                 "never",
             ),
             (NotAsked::NoRoom, "TooManyConnections", None, "after_change"),
+            (NotAsked::ConsoleInUse, "ConsoleInUse", None, "after_change"),
         ] {
             let (error, parameters) =
                 read(&write_refusal(refusal, "00ff", &status.summary()).unwrap());
@@ -314,7 +322,12 @@ fn the_features_are_the_methods_that_work() {
     let capabilities = parameters(Question::Capabilities, &status(Vm::Creating));
     let methods = DEFINITION.lines().filter_map(|line| {
         let (name, _) = line.strip_prefix("method ")?.split_once('(')?;
-        let request = format!(r#"{{"method":"{VM}.{name}","more":true}}"#);
+        let flag = if name == "OpenConsole" {
+            "upgrade"
+        } else {
+            "more"
+        };
+        let request = format!(r#"{{"method":"{VM}.{name}","{flag}":true}}"#);
         match answer(request.as_bytes(), false) {
             Answer::Ask(_) => Some(text(name)),
             Answer::Reply(reply) => {

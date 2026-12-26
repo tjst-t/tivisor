@@ -9,10 +9,11 @@ use super::vm::{VM, asked, at, check, fields, read, running, status, text};
 use super::*;
 use crate::api::control::{Answering, Next, Reply};
 use crate::api::request::{Asked, Question, TIMEOUT as DEFAULT_TIMEOUT};
-use crate::api::{Status, Vm};
+use crate::api::{Console, Status, Vm};
 use crate::machine::{
     Activity, LateAnswer, MachineStatus, OperationError, PowerButtonError, VmState,
 };
+use crate::serial::SerialInput;
 
 const PAUSE: Question = Question::Pause {
     timeout: DEFAULT_TIMEOUT,
@@ -40,6 +41,7 @@ type Act<T, E> = Mutex<Box<dyn FnMut(&mut Status) -> Result<T, E> + Send>>;
 struct Model {
     status: Arc<Mutex<Status>>,
     events: Events,
+    console: Console,
     operate: Act<(), OperationError>,
     button: Act<(), PowerButtonError>,
     reset: Act<u64, OperationError>,
@@ -54,6 +56,7 @@ impl Model {
         Self {
             status: Arc::new(Mutex::new(status)),
             events: Events::default(),
+            console: Console::new(SerialInput::new()),
             operate: Mutex::new(Box::new(|_| Ok(()))),
             button: Mutex::new(Box::new(|_| Ok(()))),
             reset: Mutex::new(Box::new(|_| Ok(7))),
@@ -89,6 +92,9 @@ impl Operator for Model {
     }
     fn events(&self) -> &Events {
         &self.events
+    }
+    fn console(&self) -> &Console {
+        &self.console
     }
     fn pause(&self, timeout: Duration) -> Result<(), OperationError> {
         self.timeouts.lock().unwrap().push(timeout);

@@ -30,3 +30,6 @@ error PermissionDenied ()
 
 # The method only works with the flag "more".
 error ExpectedMore ()
+
+# The method only works with the flag "upgrade".
+error ExpectedUpgrade ()

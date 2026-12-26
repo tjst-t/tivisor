@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tivisor::api::{Events, Operator, Status, Vm};
+use tivisor::api::{Console, Events, Operator, Status, Vm};
 use tivisor::machine::{MachineHandle, OperationError, PowerButtonError, VmState};
 
 use super::end::{Interruption, lock};
@@ -28,6 +28,7 @@ pub(super) struct Source {
     ram: u64,
     names: Vec<(u8, String)>,
     events: Events,
+    console: Console,
     interruption: Arc<Mutex<Interruption>>,
     messages: Output,
     /// Called between the number of the last event and the state.
@@ -39,6 +40,7 @@ impl Source {
     pub(super) fn new(
         arguments: &Arguments,
         instance: String,
+        console: Console,
         interruption: Arc<Mutex<Interruption>>,
         messages: Output,
     ) -> Self {
@@ -48,6 +50,7 @@ impl Source {
             ram: arguments.memory,
             names: device_names(arguments),
             events,
+            console,
             interruption,
             messages,
             #[cfg(test)]
@@ -74,6 +77,7 @@ impl Source {
             ram: 0,
             names: Vec::new(),
             events,
+            console: Console::new(tivisor::serial::SerialInput::new()),
             interruption,
             messages,
             between: None,
@@ -88,6 +92,10 @@ impl Operator for Source {
 
     fn events(&self) -> &Events {
         &self.events
+    }
+
+    fn console(&self) -> &Console {
+        &self.console
     }
 
     fn status(&self) -> Status {

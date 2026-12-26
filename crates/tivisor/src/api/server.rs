@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use std::{fmt, io, mem, ptr};
 
 use super::connection::{Connection, Limits, Next, SEND_FLAGS, Shared, is_temporary};
+use super::console;
 use super::control::{Answered, Asking, Reply};
 use super::descriptors::{Closer, RECEIVE_FLAGS};
 use super::rate::Rate;
-use super::request;
+use super::request::{self, Question};
 use super::socket::BACKLOG;
 use super::status::Operator;
 use crate::seccomp::{self, Allowed, Argument, SIGNAL_LEN};
@@ -24,8 +25,6 @@ pub(super) const MAX_CONNECTIONS: usize = 16;
 /// How many of these can last until the VM ends ([`Question::is_lasting`]). The others are always
 /// left for short requests. Otherwise forgotten subscribers could prevent that an operator ends the
 /// VM.
-///
-/// [`Question::is_lasting`]: request::Question::is_lasting
 pub(super) const MAX_LASTING: usize = 12;
 /// How long no connection is accepted after the host could not create one, for example because
 /// the process has too many descriptors. The next attempt would only fail again.
@@ -193,6 +192,7 @@ impl Server {
         let serving = Serving {
             closing: Arc::clone(&closing),
             awaited,
+            _console: operator.console().start(wake.clone())?,
             asking: Asking::start(operator, wake.clone())?,
             wake: wake.clone(),
             allowed_user: user,
@@ -301,6 +301,8 @@ struct Client {
     is_awaited: bool,
     /// It is one of the [`MAX_LASTING`], or has asked for that and has no answer yet.
     is_lasting: bool,
+    /// The same, and it is for the console.
+    is_console: bool,
 }
 
 /// Whether the next connection can be accepted.
@@ -314,6 +316,8 @@ struct Serving {
     closing: Arc<AtomicBool>,
     awaited: Receiver<Awaiting>,
     asking: Asking,
+    /// The thread for the input of the console ends together with this.
+    _console: console::Running,
     /// For `closing`, for the answers of the other thread, and for events of the VM.
     wake: Signal,
     /// Besides root.
@@ -329,13 +333,13 @@ impl Serving {
     fn run(mut self) {
         let mut awaiting = None;
         while !self.closing.load(Ordering::Acquire) {
-            let mut has_event = [false; MAX_CONNECTIONS];
+            let mut events = [const { None }; MAX_CONNECTIONS];
             let mut is_connected = false;
-            for (id, _) in self.epoll.wait(self.timeout()) {
+            for (id, is_gone) in self.epoll.wait(self.timeout()) {
                 match id {
                     WAKE => self.wake.clear(),
                     LISTENER => is_connected = true,
-                    id => has_event[id as usize] = true,
+                    id => events[id as usize] = Some(is_gone),
                 }
             }
             // After the signal was cleared, so that nothing is overlooked.
@@ -348,8 +352,8 @@ impl Serving {
             while let Some(answered) = self.asking.take_answer() {
                 self.pass_answer(answered);
             }
-            for (id, has_event) in has_event.into_iter().enumerate() {
-                self.serve(id, has_event);
+            for (id, event) in events.into_iter().enumerate() {
+                self.serve(id, event);
             }
             self.accept(is_connected);
             // At the end of a reply, there is a moment without the next one.
@@ -376,20 +380,27 @@ impl Serving {
         Some(first.saturating_duration_since(now))
     }
 
-    /// Lets one connection do something, if it is its turn.
-    fn serve(&mut self, id: usize, has_event: bool) {
+    /// Lets one connection do something, if it is its turn. `event` tells whether the client has gone.
+    fn serve(&mut self, id: usize, event: Option<bool>) {
         let Some(client) = &mut self.clients[id] else {
             return;
         };
         let now = Instant::now();
-        if has_event && client.next == Next::Event {
-            // The client is gone. Nothing else is reported then.
+        let has_event = event.is_some();
+        let is_gone = match client.next {
+            // Nothing else is reported then.
+            Next::Event => has_event,
+            // Nobody wants its last input any more.
+            Next::Console { .. } => event == Some(true),
+            _ => false,
+        };
+        if is_gone {
             self.clients[id] = None;
             return;
         }
         let is_next = match client.next {
             // Without an event of the VM, this only finds out that there is none.
-            Next::Now | Next::Event => true,
+            Next::Now | Next::Event | Next::Console { .. } => true,
             Next::Readable(time) | Next::Writable(time) => has_event || now >= time,
             Next::At(time) => now >= time,
             Next::Answered => false,
@@ -403,6 +414,11 @@ impl Serving {
                 Next::Readable(_) => libc::EPOLLIN as u32,
                 Next::Writable(_) => libc::EPOLLOUT as u32,
                 Next::Event => GONE,
+                Next::Console { reads, writes, .. } => {
+                    let reads = if reads { libc::EPOLLIN as u32 } else { 0 };
+                    let writes = if writes { libc::EPOLLOUT as u32 } else { 0 };
+                    GONE | reads | writes
+                }
                 // Also between two events, or it would keep its place until it has looked for the
                 // next one, see `has_room`.
                 Next::Now if client.is_lasting => GONE,
@@ -428,20 +444,27 @@ impl Serving {
             return true;
         };
         if asked.question.is_lasting() {
-            asked.has_room = self.has_room();
+            let (is_console, takes_over) = match asked.question {
+                Question::OpenConsole { take_over, .. } => (true, take_over),
+                _ => (false, false),
+            };
+            asked.has_room = self.has_room(takes_over);
             if let Some(client) = &mut self.clients[id] {
                 client.is_lasting = asked.has_room;
+                client.is_console = asked.has_room && is_console;
             }
         }
         self.asking.ask(id, asked).is_ok()
     }
 
     /// Whether one more connection can last. One that has gone before the request must not count,
-    /// so this looks again if there seems to be no room.
-    fn has_room(&mut self) -> bool {
+    /// so this looks again if there seems to be no room. If it `takes_over` the console, the others
+    /// that have that, or want it, do not count: only the last one stays.
+    fn has_room(&mut self, takes_over: bool) -> bool {
         let count = |clients: &[Option<Client>]| {
             let clients = clients.iter().flatten();
-            clients.filter(|client| client.is_lasting).count()
+            let counts = |c: &&Client| c.is_lasting && !(takes_over && c.is_console);
+            clients.filter(counts).count()
         };
         if count(&self.clients) < MAX_LASTING {
             return true;
@@ -465,10 +488,12 @@ impl Serving {
         };
         let (limits, now) = (&self.shared.limits, Instant::now());
         // If it was refused, it can still ask for something else.
-        client.is_lasting &= matches!(reply, Reply::Subscribe(_));
+        client.is_lasting &= matches!(reply, Reply::Subscribe(_) | Reply::Console(..));
+        client.is_console &= client.is_lasting;
         match reply {
             Reply::Send(reply) => client.connection.reply(reply, limits, now),
             Reply::Subscribe(position) => client.connection.subscribe(position),
+            Reply::Console(reply, grant) => client.connection.open_console(reply, grant),
             Reply::Nothing => {
                 // The next request can begin at once, and nobody waits for that one.
                 client.is_awaited = false;
@@ -532,6 +557,7 @@ impl Serving {
                 events: 0,
                 is_awaited: false,
                 is_lasting: false,
+                is_console: false,
             });
         }
     }
