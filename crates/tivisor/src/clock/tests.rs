@@ -276,11 +276,11 @@ fn each_error_says_what_is_wrong() {
         (ClockError::TooLarge("kvmclock"), "kvmclock is too large"),
         (
             ClockError::TooLong {
-                passed: Duration::from_millis(3_600_001),
-                max: Duration::from_secs(3600),
+                passed: Duration::from_millis(600_001),
+                max: Duration::from_secs(600),
             },
-            "3600.001 s have passed since the VM was saved, but its clocks may only be advanced \
-             by 3600 s",
+            "600.001 s have passed since the VM was saved, but its clocks may only be advanced \
+             by 600 s",
         ),
         (
             ClockError::WrongFrequency { vm: 10, saved: 20 },
@@ -602,6 +602,7 @@ fn the_time_since_the_save_is_only_added_if_someone_wants_it() {
     const NOW: u64 = 1_700_000_000_000_000_000;
     const HOUR: u64 = 3_600_000_000_000;
     const MONTH: u64 = 720 * HOUR;
+    const LIMIT: u64 = HOUR / 6;
     let state = |real_time| ClockState {
         kvmclock: 1000,
         tsc: vec![5],
@@ -622,7 +623,7 @@ fn the_time_since_the_save_is_only_added_if_someone_wants_it() {
         behind: behind.map(Duration::from_nanos),
     };
     assert_eq!(GuestTime::default(), GuestTime::Saved);
-    assert_eq!(GuestTime::REAL, up_to(HOUR));
+    assert_eq!(GuestTime::REAL, up_to(LIMIT));
     for (real_time, time, expected) in [
         // Whatever the clocks of the hosts show.
         (NOW - MONTH, GuestTime::Saved, advance(0, None)),
@@ -630,8 +631,8 @@ fn the_time_since_the_save_is_only_added_if_someone_wants_it() {
         (0, GuestTime::Saved, advance(0, None)),
         (NOW, GuestTime::REAL, advance(0, None)),
         (NOW - 1, GuestTime::REAL, advance(1, None)),
-        (NOW - HOUR, GuestTime::REAL, advance(HOUR, None)),
-        (NOW - HOUR - 1, up_to(HOUR + 1), advance(HOUR + 1, None)),
+        (NOW - LIMIT, GuestTime::REAL, advance(LIMIT, None)),
+        (NOW - LIMIT - 1, up_to(LIMIT + 1), advance(LIMIT + 1, None)),
         (NOW - MONTH, up_to(MONTH), advance(MONTH, None)),
         (NOW - MONTH, up_to(u64::MAX), advance(MONTH, None)),
         // The clock of this host is wrong, or the one of the save was.
@@ -642,7 +643,7 @@ fn the_time_since_the_save_is_only_added_if_someone_wants_it() {
         let result = state(real_time).advance_at(time, NOW).unwrap();
         assert_eq!(result, expected, "{real_time} {time:?}");
     }
-    for (real_time, max) in [(NOW - HOUR - 1, HOUR), (NOW - 1, 0), (0, HOUR)] {
+    for (real_time, max) in [(NOW - LIMIT - 1, LIMIT), (NOW - 1, 0), (0, LIMIT)] {
         let result = state(real_time).advance_at(up_to(max), NOW);
         let Err(ClockError::TooLong { passed, max: limit }) = result else {
             panic!("{result:?}");

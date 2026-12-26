@@ -33,18 +33,28 @@ mod boot;
 mod busy_linux;
 #[path = "common/linux_events.rs"]
 mod linux_events;
+#[path = "common/measure.rs"]
+mod measure;
 #[path = "common/remote.rs"]
 mod remote;
 #[path = "common/stuck.rs"]
 mod stuck;
+#[path = "common/time_reader.rs"]
+mod time_reader;
 #[path = "common/wait.rs"]
 mod wait;
 use busy_linux::{Files, assert_no_problems, text, wait_for_all_cpus};
 use remote::{Output, TIMEOUT};
+use time_reader::{Step, Times, sort_steps};
 
 const RAM: u64 = 32 << 20;
 const LINUX_RAM: u64 = 256 << 20;
 const HOUR: Duration = Duration::from_secs(3600);
+/// The longest time that a guest can miss without an exception.
+const LIMIT: Duration = match GuestTime::REAL {
+    GuestTime::Real { max } => max,
+    GuestTime::Saved => panic!("not the real time"),
+};
 /// Longer than any test.
 const ANY: GuestTime = GuestTime::Real { max: Duration::MAX };
 
@@ -259,7 +269,7 @@ fn a_guest_continues_with_the_time_of_the_save_or_with_the_real_time() {
             (GuestTime::default(), false, HOUR * 24 * 365),
             (GuestTime::default(), true, HOUR),
             (GuestTime::REAL, false, Duration::ZERO),
-            (GuestTime::REAL, true, HOUR / 2),
+            (GuestTime::REAL, true, LIMIT / 2),
             (ANY, true, HOUR * 24 * 30),
         ] {
             let state = stopped_for(&saved, stopped);
@@ -318,7 +328,7 @@ fn the_clocks_of_the_guest_follow_the_real_time() {
 
 /// Checks the clocks after a restore, and returns [`Restored::advance_delay`].
 fn how_far_clocks_are_behind(saved: &SavedState, files: &Files) -> Duration {
-    let state = stopped_for(saved, HOUR);
+    let state = stopped_for(saved, LIMIT);
     let config = RestoreConfig {
         ram: &files.ram,
         ram_allocation: RamAllocation::OnDemand,
@@ -346,7 +356,7 @@ fn how_far_clocks_are_behind(saved: &SavedState, files: &Files) -> Duration {
     assert!(guest <= real + tolerance, "{guest:?} {real:?}");
     assert!(behind <= delay + tolerance, "{behind:?}, delay {delay:?}");
     assert!(delay <= longest);
-    assert!(guest >= HOUR);
+    assert!(guest >= LIMIT);
     delay
 }
 
@@ -395,7 +405,7 @@ fn a_guest_does_not_miss_more_time_than_allowed() {
         let files = Files::in_memory();
         let saved = save_small(1, &files);
         let output = Output::default();
-        let state = stopped_for(&saved, HOUR + Duration::from_millis(1));
+        let state = stopped_for(&saved, LIMIT + Duration::from_millis(1));
         let since = saved_at(&state);
         let restore = |time| {
             let config = small_config(1, &output);
@@ -403,12 +413,12 @@ fn a_guest_does_not_miss_more_time_than_allowed() {
         };
         // There is not even a VM that waits.
         let error = restore(GuestTime::REAL).err().expect("too late");
-        assert_too_long(&error, HOUR, now() - since);
+        assert_too_long(&error, LIMIT, now() - since);
         // Someone allows it.
-        let running = restore(GuestTime::Real { max: HOUR * 2 }).unwrap();
+        let running = restore(GuestTime::Real { max: LIMIT * 2 }).unwrap();
         running.wait_until_prepared();
         running.handle.resume(TIMEOUT).unwrap();
-        assert!(running.restored().0.advanced > HOUR);
+        assert!(running.restored().0.advanced > LIMIT);
         running.end();
     });
 }
@@ -459,17 +469,16 @@ fn the_time_can_run_out_while_a_vm_waits() {
 /// Turns off the reports about RCU Tasks, and nothing else.
 ///
 /// They count the time that the guest has missed (S-T3): if Linux is waiting for something when it
-/// is saved, as it often does just after its start, it has then waited for an hour. The notice of
+/// is saved, as it often does just after its start, it has then waited for all of it. The notice of
 /// the pause (S-T4) does not prevent that. Linux only tells it and goes on. The checks for a CPU or
 /// a process that hangs stay on, and must not find anything.
-const COMMAND_LINE: &str = "console=ttyS0 panic=-1 rcupdate.rcu_task_stall_timeout=0 \
-                            rcupdate.rcu_task_stall_info=0";
+const RCU_TASKS: &str = "rcupdate.rcu_task_stall_timeout=0 rcupdate.rcu_task_stall_info=0";
 
 fn set_command_line(config: &mut Config) {
     let BootSource::Kernel(kernel) = &mut config.boot else {
         panic!("another way to boot");
     };
-    kernel.command_line = COMMAND_LINE.into();
+    kernel.command_line = format!("console=ttyS0 panic=-1 {RCU_TASKS}").into_bytes();
 }
 
 /// The kernel repeats its parameters, whose names look like a problem.
@@ -480,7 +489,7 @@ fn assert_no_problems_but_parameters(text: &str) {
     assert_no_problems(&lines.collect::<String>());
 }
 
-// Prints the values of the parameters in [`COMMAND_LINE`].
+// Prints the values of the parameters in [`RCU_TASKS`].
 machine_code!(
     parameters_init,
     "sub rsp, 4096",
@@ -550,10 +559,10 @@ fn linux_accepts_the_parameters() {
     running.end();
 }
 
-/// Each process has slept or used the clock when an hour passes at once. Nothing of Linux may take
+/// Each process has slept or used the clock when 10 minutes pass at once. Nothing of Linux may take
 /// that for a CPU that hangs.
 #[test]
-fn linux_does_not_complain_about_an_hour_that_it_has_missed() {
+fn linux_does_not_complain_about_the_longest_usual_advance() {
     unless_the_clock_steps(|| {
         let files = Files::on_disk();
         let output = Output::default();
@@ -566,7 +575,7 @@ fn linux_does_not_complain_about_an_hour_that_it_has_missed() {
 
         let output = Output::default();
         let config = busy_linux::config(LINUX_RAM, &output);
-        let state = stopped_for(&saved, HOUR);
+        let state = stopped_for(&saved, LIMIT);
         let running = Running::restore(config, state, &files.ram, false, ANY).unwrap();
         // Longer than a CPU may hang before Linux complains.
         let start = Instant::now();
@@ -575,17 +584,17 @@ fn linux_does_not_complain_about_an_hour_that_it_has_missed() {
             wait_for_all_cpus(&output, from, || format!("{:?}", running.handle.result()));
             from = len(&output);
         }
-        assert!(running.restored().0.advanced >= HOUR);
+        assert!(running.restored().0.advanced >= LIMIT);
         running.end();
         assert_no_problems_but_parameters(&text(&output, 0));
     });
 }
 
 /// A process that sleeps for so many seconds, and one for more.
-const SLEEPS: [Duration; 2] = [Duration::from_secs(1800), Duration::from_secs(3620)];
+const SLEEPS: [Duration; 2] = [Duration::from_secs(300), Duration::from_secs(620)];
 const REPORTS: u16 = 0x5e0;
 
-// One process sleeps for 1800 s, and another one for 3620 s. Each tells when it begins, and then for
+// One process sleeps for 300 s, and another one for 620 s. Each tells when it begins, and then for
 // how many nanoseconds it has slept. The first process writes to another port every 10 ms.
 machine_code!(
     sleeping_init,
@@ -594,13 +603,13 @@ machine_code!(
     "mov edi, 3",
     "syscall",
     "mov r14d, 0x5e0",
-    "mov r15d, 1800",
+    "mov r15d, 300",
     "mov eax, 57", // fork
     "syscall",
     "test eax, eax",
     "jz 2f",
     "mov r14d, 0x5e8",
-    "mov r15d, 3620",
+    "mov r15d, 620",
     "mov eax, 57",
     "syscall",
     "test eax, eax",
@@ -698,9 +707,9 @@ impl Device for Reports {
 /// One process should have woken up while the guest was stopped, and the other one only a little
 /// later.
 #[test]
-fn processes_wake_up_in_time_when_an_hour_was_missed() {
+fn processes_wake_up_in_time_after_the_longest_usual_advance() {
     unless_the_clock_steps(|| {
-        // Much less than an error of the hour, but more than a busy host needs.
+        // Much less than an error of the whole time, but more than a busy host needs.
         const LATE: Duration = Duration::from_secs(100);
         let config = |output: &Output, reports: &Arc<Reports>| {
             let mut config = busy_linux::config(LINUX_RAM, output);
@@ -726,11 +735,11 @@ fn processes_wake_up_in_time_when_an_hour_was_missed() {
         assert_no_problems_but_parameters(&text(&output, 0));
 
         let (output, reports) = (Output::default(), Arc::<Reports>::default());
-        let state = stopped_for(&saved, HOUR);
+        let state = stopped_for(&saved, LIMIT);
         let config = config(&output, &reports);
         let running = Running::restore(config, state, &files.ram, false, ANY).unwrap();
         let advanced = running.restored().0.advanced;
-        assert!(advanced >= HOUR);
+        assert!(advanced >= LIMIT);
         for (i, length) in SLEEPS.into_iter().enumerate() {
             wait_until("a process wakes up", || reports.seen().values[i].len() == 2);
             let values = &reports.seen().values[i];
@@ -747,4 +756,116 @@ fn processes_wake_up_in_time_when_an_hour_was_missed() {
         running.end();
         assert_no_problems_but_parameters(&text(&output, 0));
     });
+}
+
+/// Saves a guest that reads its clock all the time, and restores it when it has missed so much time.
+/// Each save is restored once. Returns the steps that the processes have seen each time, and what
+/// Linux has printed.
+fn steps_after_restores(
+    clocksource: &str,
+    missed: Duration,
+    times: usize,
+) -> Vec<(Vec<Step>, String)> {
+    let config = |output: &Output, seen: &Arc<Times>| {
+        let parameters = format!("{RCU_TASKS} clocksource={clocksource}");
+        time_reader::config(LINUX_RAM, &parameters, output, seen)
+    };
+    let (output, seen) = (Output::default(), Arc::<Times>::default());
+    let running = Running::new(config(&output, &seen), |c| Machine::new(host(), c)).unwrap();
+    wait_until("the clock source", || {
+        // Another one can come first. This is also the beginning of the name of another one.
+        let line = format!("Switched to clocksource {clocksource}\r\n");
+        text(&output, 0).contains(&line) && seen.have_gone_on(1)
+    });
+    let mut all = Vec::new();
+    for _ in 0..times {
+        let files = Files::in_memory();
+        let state = stopped_for(&running.save(&files), missed);
+        running.handle.resume(TIMEOUT).unwrap();
+
+        let (output, seen) = (Output::default(), Arc::<Times>::default());
+        let config = config(&output, &seen);
+        let restored = Running::restore(config, state, &files.ram, false, ANY).unwrap();
+        assert!(restored.restored().0.advanced >= missed);
+        wait_until("all processes read the clock", || seen.have_gone_on(6));
+        restored.end();
+        all.push((seen.seen().steps, text(&output, 0)));
+    }
+    running.end();
+    let switches = text(&output, 0).matches("Switched to clocksource").count();
+    println!("{clocksource}: {switches} switches of the clock source");
+    all
+}
+
+fn check_steps(missed: Duration, times: usize) {
+    for clocksource in ["tsc", "kvm-clock"] {
+        for (steps, printed) in steps_after_restores(clocksource, missed, times) {
+            assert_no_problems_but_parameters(&printed);
+            let (over_all, mut wrong) = sort_steps(&steps, missed);
+            if clocksource == "kvm-clock" {
+                // It is known that this one can go back very little (S-T3).
+                let little = missed.as_secs().cast_signed() / 2;
+                wrong.retain(|step| step.length() < -little || step.length() > 0);
+            }
+            assert!(wrong.is_empty(), "{clocksource}: {wrong:?} of {steps:?}");
+            let mut cpus: Vec<_> = over_all.iter().map(|step| step.cpu).collect();
+            cpus.sort_unstable();
+            assert_eq!(cpus, [0, 1, 2, 3], "{clocksource}: {steps:?}");
+        }
+    }
+}
+
+#[test]
+fn the_clock_of_linux_never_goes_back_after_the_longest_usual_advance() {
+    unless_the_clock_steps(|| check_steps(LIMIT, 3));
+}
+
+/// An error that depends on the moment of the save is rare.
+#[test]
+#[ignore = "takes minutes"]
+fn the_clock_of_linux_never_goes_back_after_the_longest_usual_advance_long() {
+    unless_the_clock_steps(|| check_steps(LIMIT, 250));
+}
+
+/// Shows why the usual limit is so short, and that the tests above can find such an error. It is not
+/// sure how often it comes. Settings: `TIVISOR_MISSED` has the seconds, separated by commas, and
+/// `TIVISOR_TIMES` the number of restores. It comes more often if the vCPUs share fewer CPUs of the
+/// host, for example with `taskset -c 0-1`.
+#[test]
+#[ignore = "measures only"]
+fn measure_wrong_times_after_long_advances() {
+    if !measure::wanted() {
+        return;
+    }
+    let setting = |name, default: &str| std::env::var(name).unwrap_or(default.to_owned());
+    let times = setting("TIVISOR_TIMES", "50").parse().unwrap();
+    for missed in setting("TIVISOR_MISSED", "600,1200,3600,86400").split(',') {
+        let missed = Duration::from_secs(missed.parse().unwrap());
+        for clocksource in ["tsc", "kvm-clock"] {
+            let all = steps_after_restores(clocksource, missed, times);
+            let messages = all.iter().filter(|(_, printed)| !printed.is_empty());
+            for (_, printed) in messages.clone() {
+                println!("  Linux: {}", printed.lines().next().unwrap());
+            }
+            let wrong = all.iter().map(|(steps, _)| sort_steps(steps, missed).1);
+            let wrong: Vec<_> = wrong.filter(|steps| !steps.is_empty()).collect();
+            for steps in &wrong {
+                for step in steps.iter().take(8) {
+                    println!("  {step:?}: {} s", step.length() as f64 / 1e9);
+                }
+                println!("  --");
+            }
+            let steps = || wrong.iter().flatten();
+            let back = steps().filter(|step| step.length() < 0).count();
+            let from_kernel = steps().filter(|step| step.is_from_kernel).count();
+            println!(
+                "{missed:?}, {clocksource}: wrong in {} of {times} restores, messages in {}; {} \
+                 steps, {back} go back, {from_kernel} from a system call; load average {}",
+                wrong.len(),
+                messages.count(),
+                steps().count(),
+                std::fs::read_to_string("/proc/loadavg").unwrap().trim(),
+            );
+        }
+    }
 }

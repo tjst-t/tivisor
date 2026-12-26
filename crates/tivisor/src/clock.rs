@@ -504,16 +504,19 @@ pub enum GuestTime {
     /// If the clock of this host is behind the one of the save, the guest continues with the time
     /// of the save, and [`Event::RealTimeWentBack`] tells it.
     Real {
-        /// The restore fails if more time has passed. This finds a host whose clock is wrong, and
-        /// guests can have problems with long jumps. [`GuestTime::REAL`] has the usual limit.
+        /// The restore fails if more time has passed. This finds a host whose clock is wrong.
+        ///
+        /// **With more than [`GuestTime::REAL`] allows, the guest can read wrong times.** When Linux
+        /// 6.8 missed about 18 minutes or more, `CLOCK_MONOTONIC` was sometimes much too small just
+        /// after the restore, and right again soon (S-T3).
         max: Duration,
     },
 }
 
 impl GuestTime {
-    /// [`Self::Real`] with a limit of one hour.
+    /// [`Self::Real`] with a limit of 10 minutes.
     pub const REAL: Self = Self::Real {
-        max: Duration::from_secs(3600),
+        max: Duration::from_secs(600),
     };
 }
 
