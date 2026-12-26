@@ -78,7 +78,7 @@ impl Patience {
     /// The limit for the time on the clock.
     pub const LONGEST: Duration = Duration::from_secs(900);
     /// Reading the usage of 255 threads takes a few milliseconds.
-    const INTERVAL: Duration = Duration::from_secs(1);
+    pub const INTERVAL: Duration = Duration::from_secs(1);
 
     pub fn new(threads: &Threads, limit: Duration) -> Self {
         Self {

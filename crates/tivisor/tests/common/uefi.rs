@@ -113,14 +113,18 @@ impl Running {
                 self.handle.reset_statistics(),
                 self.output.text()
             );
-            let now = vcpus();
-            patience.change(&threads, &now);
-            threads = now;
-            assert!(
-                !patience.is_over(&threads),
-                "no {text:?} number {count}:\n{}",
-                self.output.text()
-            );
+            // Each call reads a new share of the time without a CPU. Over a few milliseconds, that
+            // is often zero although the vCPUs wait, because it only grows when they get a CPU.
+            if patience.last.0.elapsed() >= Patience::INTERVAL {
+                let now = vcpus();
+                patience.change(&threads, &now);
+                threads = now;
+                assert!(
+                    !patience.is_over(&threads),
+                    "no {text:?} number {count}:\n{}",
+                    self.output.text()
+                );
+            }
             thread::sleep(Duration::from_millis(20));
         }
     }
