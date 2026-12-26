@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tivisor::address_map::AddressMap;
 use tivisor::blockers::IO_LIMIT;
 use tivisor::bus::{ConfigChange, DeviceBus};
+use tivisor::clock::GuestTime;
 use tivisor::config_space::Decoding;
 use tivisor::control::{Control, Event, ResetReason};
 use tivisor::host::Host;
@@ -969,6 +970,7 @@ fn a_wrong_position_of_a_saved_queue_only_stops_its_device() {
         state,
         ram,
         waits: false,
+        time: GuestTime::Saved,
     };
     let machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
     let mut guest = Remote::start((machine, parts));

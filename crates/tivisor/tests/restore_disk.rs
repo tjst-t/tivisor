@@ -14,6 +14,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tivisor::clock::GuestTime;
 use tivisor::control::Event;
 use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
@@ -219,6 +220,7 @@ fn restore_on(host: Host, config: Config, files: &Files) -> Result<Machine, Mach
         state: SavedState::read_from_file(&files.state).unwrap(),
         ram: &files.ram,
         waits: false,
+        time: GuestTime::Saved,
     };
     Machine::restore(host, config, saved, &|| false)
 }

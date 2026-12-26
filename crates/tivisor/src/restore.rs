@@ -105,7 +105,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::bus::{BusEditor, BusError, DeviceBus};
-use crate::clock::{ClockError, ClockState, ClockStatus, TscFrequency};
+use crate::clock::{Advance, ClockError, ClockState, ClockStatus, GuestTime, TscFrequency};
 use crate::control::{Control, ControlHandle, Event, Limits};
 use crate::device_state::InvalidState;
 use crate::devices::{RestoredDevices, kinds};
@@ -150,6 +150,8 @@ pub struct RestoreConfig<'a> {
     /// The largest RAM that this VM may have, in bytes. The size is in the saved data, which nobody
     /// has to trust, and the host needs memory for its management even if the guest never uses it.
     pub max_ram: u64,
+    /// Whether the guest continues with the time of the save or with the real time.
+    pub time: GuestTime,
     /// Receives what the guest sends to COM1, under the conditions of [`Serial`].
     pub serial: Box<dyn Write + Send>,
     /// Adds the same devices to the same places as before. They get their state later, and must
@@ -162,6 +164,7 @@ impl fmt::Debug for RestoreConfig<'_> {
         f.debug_struct("RestoreConfig")
             .field("ram_allocation", &self.ram_allocation)
             .field("max_ram", &self.max_ram)
+            .field("time", &self.time)
             .finish_non_exhaustive()
     }
 }
@@ -315,6 +318,8 @@ pub struct Restored {
     /// Whether the vCPUs share one clock. KVM can change its mind when they run
     /// ([`Event::ClockNotShared`]).
     pub clock: ClockStatus,
+    /// By how much all clocks were advanced. It is 0 without [`GuestTime::Real`].
+    pub advanced: Duration,
     /// The vCPUs that get an interrupt of their timer at once, although it may not have been due.
     pub timer_interrupts_added: Vec<u32>,
     /// The MSRs that KVM has here and the saved data lack, each with the ID of its vCPU. They have
@@ -352,16 +357,18 @@ pub struct PreparedVm {
     tsc_frequency: TscFrequency,
     vcpus: PreparedVcpus,
     clocks: ClockState,
+    time: GuestTime,
     pci: RestoredPci,
     editor: BusEditor,
 }
 
-/// The clocks go on from the moment of the save.
+/// The clocks go on from the moment of the save, or from now ([`GuestTime`]).
 #[must_use]
 pub struct TimedVm {
     common: Common,
     id: SavedId,
     tsc_frequency: TscFrequency,
+    advance: Advance,
     vcpus: TimedVcpus,
     pci: RestoredPci,
     editor: BusEditor,
@@ -372,6 +379,8 @@ pub struct TimedVm {
 pub struct VmWithVcpus {
     common: Common,
     restored: Restored,
+    /// [`Advance::behind`].
+    behind: Option<Duration>,
     vcpus: RestoredVcpus,
     pci: RestoredPci,
     editor: BusEditor,
@@ -390,6 +399,8 @@ pub struct VmWithInterrupts(VmWithVcpus);
 pub struct CommittedVm {
     common: Common,
     restored: Restored,
+    /// [`Advance::behind`].
+    behind: Option<Duration>,
     vcpus: Vec<Vcpu>,
     handle: ControlHandle,
     control: Control,
@@ -487,6 +498,9 @@ impl PreparedVm {
             });
         }
 
+        // `set_clocks` decides again, because the VM can wait. This finds out before the RAM is read.
+        clocks.advance(config.time)?;
+
         let mut builder = VmBuilder::to_restore(
             host,
             &configuration,
@@ -538,6 +552,7 @@ impl PreparedVm {
             tsc_frequency,
             vcpus,
             clocks,
+            time: config.time,
             pci,
             editor,
         })
@@ -558,8 +573,10 @@ impl PreparedVm {
             .attach_pci()
     }
 
-    /// Sets the clocks to the saved values, so the guest does not notice how long it was stopped
-    /// (step 5 of S-L2, D-7).
+    /// Sets the clocks as [`RestoreConfig::time`] says (step 5 of S-L2, D-7).
+    ///
+    /// With [`GuestTime::Real`], the time since the save ends here. If it is too long now, this
+    /// fails before anything has changed.
     pub fn set_clocks(self) -> Result<TimedVm, VmNotRestored> {
         let Self {
             common,
@@ -567,14 +584,18 @@ impl PreparedVm {
             tsc_frequency,
             vcpus,
             clocks,
+            time,
             pci,
             editor,
         } = self;
+        // Only once, and as late as possible.
+        let advance = clocks.advance(time)?;
         Ok(TimedVm {
             common,
             id,
             tsc_frequency,
-            vcpus: vcpus.set_clocks(&clocks, Duration::ZERO)?,
+            advance,
+            vcpus: vcpus.set_clocks(&clocks, advance.time)?,
             pci,
             editor,
         })
@@ -588,6 +609,7 @@ impl TimedVm {
             common,
             id,
             tsc_frequency,
+            advance: Advance { time, behind },
             vcpus,
             pci,
             editor,
@@ -600,10 +622,12 @@ impl TimedVm {
                 ram: common.vm.ram_status().clone(),
                 tsc_frequency,
                 clock,
+                advanced: time,
                 timer_interrupts_added: vcpus.timer_interrupts_added.clone(),
                 missing_msrs: vcpus.missing_msrs.clone(),
                 msrs_left_out: vcpus.msrs_left_out.clone(),
             },
+            behind,
             common,
             vcpus,
             pci,
@@ -663,6 +687,7 @@ impl VmWithInterrupts {
         let Self(VmWithVcpus {
             common,
             restored,
+            behind,
             vcpus,
             pci,
             editor,
@@ -672,6 +697,7 @@ impl VmWithInterrupts {
         Ok(CommittedVm {
             common,
             restored,
+            behind,
             vcpus: vcpus.vcpus,
             handle,
             control,
@@ -733,6 +759,7 @@ impl CommittedVm {
         let Self {
             common,
             restored,
+            behind,
             mut vcpus,
             handle,
             mut control,
@@ -767,6 +794,9 @@ impl CommittedVm {
             Ok(vcpus) => vcpus,
             Err(e) => return Err((e.into(), Box::new(control.into_limits()))),
         };
+        if let Some(by) = behind {
+            handle.send_event(Event::RealTimeWentBack { by });
+        }
         if !restored.missing_msrs.is_empty() {
             handle.send_event(Event::MsrsNotSaved {
                 msrs: restored.missing_msrs.clone(),
@@ -900,6 +930,7 @@ mod tests {
             ram,
             ram_allocation: RamAllocation::OnDemand,
             max_ram: RAM,
+            time: GuestTime::Saved,
             serial: Box::new(io::sink()),
             add_devices: &mut |_, _, _| Ok(()),
         };
@@ -917,6 +948,7 @@ mod tests {
                 ram: &ram,
                 ram_allocation: RamAllocation::Prepared,
                 max_ram: RAM,
+                time: GuestTime::Saved,
                 serial: Box::new(io::sink()),
                 add_devices: &mut |_, _, _| Ok(()),
             };

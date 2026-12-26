@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use tivisor::address_map::{AddressMap, RegionKind};
 use tivisor::blockers::Code;
+use tivisor::clock::GuestTime;
 use tivisor::control::{Event, ResetReason};
 use tivisor::firmware::Firmware;
 use tivisor::host::Host;
@@ -153,6 +154,7 @@ fn saved(state: SavedState, files: &Files, waits: bool) -> SavedVm<'_> {
         state,
         ram: &files.ram,
         waits,
+        time: GuestTime::Saved,
     }
 }
 
@@ -263,6 +265,8 @@ fn linux_in_another_process() {
             state: SavedState::read_from_file(&state).unwrap(),
             ram: &ram,
             waits: true,
+            // This does the most.
+            time: GuestTime::REAL,
         };
         Running::new(Machine::restore(host, config, saved, &|| false).unwrap())
     });
@@ -604,6 +608,7 @@ fn a_reset_keeps_what_the_guest_knows_about_its_cpus_and_the_addresses() {
                 state,
                 ram: &ram,
                 waits: false,
+                time: GuestTime::Saved,
             };
             Machine::restore(restricted_host(), config, saved, &|| false).map(Running::new)
         });
@@ -850,6 +855,7 @@ fn without_new_threads() {
         state: read_state(&open("state")),
         ram: &open("ram"),
         waits: false,
+        time: GuestTime::Saved,
     };
     let output = Output::default();
     let mut machine = restore(small_config(2, &output), saved).unwrap();

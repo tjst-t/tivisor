@@ -7,6 +7,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use super::*;
+use crate::clock::GuestTime;
 use crate::host::Host;
 use crate::isolation::{Isolation, Uses};
 use crate::machine::{AddDevices, Machine, SavedVm};
@@ -375,6 +376,7 @@ impl SavedGuest {
             state: SavedState::read_from_file(&self.state).unwrap(),
             ram: &self.ram,
             waits: false,
+            time: GuestTime::Saved,
         };
         prepared.run(|config| {
             let result = Machine::restore(host, config, saved, &|| false);

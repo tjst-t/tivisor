@@ -231,6 +231,13 @@ fn a_frequency_converts_between_cycles_and_time() {
     };
     assert_eq!(half.scale(u64::MAX), u64::MAX / 2);
     assert_eq!(cycles(u64::MAX, 1_000_000), u64::MAX);
+    // 30 days with 5 GHz, whose product has more than 64 bits.
+    assert_eq!(
+        cycles(2_592_000_000_000_000, 5_000_000),
+        12_960_000_000_000_000
+    );
+    // The TSC itself wraps around.
+    assert_eq!(cycles(1 << 62, 5_000_000), 5 << 62);
     assert_eq!(half.nanoseconds(5, 3_005), 1_000);
     assert!(half.is_exact());
     assert_eq!(half.error_ppm(), 0.0);
@@ -267,6 +274,14 @@ fn each_error_says_what_is_wrong() {
         (ClockError::Vm(error()), "read kvmclock"),
         (ClockError::Imprecise { nanoseconds: 12345 }, "12345 ns"),
         (ClockError::TooLarge("kvmclock"), "kvmclock is too large"),
+        (
+            ClockError::TooLong {
+                passed: Duration::from_millis(3_600_001),
+                max: Duration::from_secs(3600),
+            },
+            "3600.001 s have passed since the VM was saved, but its clocks may only be advanced \
+             by 3600 s",
+        ),
         (
             ClockError::WrongFrequency { vm: 10, saved: 20 },
             "VM has 10 kHz, but the saved one had 20 kHz",
@@ -580,4 +595,68 @@ fn the_status_can_be_read_again_without_the_vcpus() {
         };
         assert_eq!(old.again(&vm.keep_alive()).unwrap(), expected);
     }
+}
+
+#[test]
+fn the_time_since_the_save_is_only_added_if_someone_wants_it() {
+    const NOW: u64 = 1_700_000_000_000_000_000;
+    const HOUR: u64 = 3_600_000_000_000;
+    const MONTH: u64 = 720 * HOUR;
+    let state = |real_time| ClockState {
+        kvmclock: 1000,
+        tsc: vec![5],
+        tsc_khz: 3_000_000,
+        host_khz: 3_000_000,
+        tsc_was_scaled: false,
+        pm_timer: 2000,
+        real_time,
+        tsc_offsets: vec![0],
+        was_common: true,
+        error: 0,
+    };
+    let up_to = |max| GuestTime::Real {
+        max: Duration::from_nanos(max),
+    };
+    let advance = |time, behind: Option<u64>| Advance {
+        time: Duration::from_nanos(time),
+        behind: behind.map(Duration::from_nanos),
+    };
+    assert_eq!(GuestTime::default(), GuestTime::Saved);
+    assert_eq!(GuestTime::REAL, up_to(HOUR));
+    for (real_time, time, expected) in [
+        // Whatever the clocks of the hosts show.
+        (NOW - MONTH, GuestTime::Saved, advance(0, None)),
+        (NOW + MONTH, GuestTime::Saved, advance(0, None)),
+        (0, GuestTime::Saved, advance(0, None)),
+        (NOW, GuestTime::REAL, advance(0, None)),
+        (NOW - 1, GuestTime::REAL, advance(1, None)),
+        (NOW - HOUR, GuestTime::REAL, advance(HOUR, None)),
+        (NOW - HOUR - 1, up_to(HOUR + 1), advance(HOUR + 1, None)),
+        (NOW - MONTH, up_to(MONTH), advance(MONTH, None)),
+        (NOW - MONTH, up_to(u64::MAX), advance(MONTH, None)),
+        // The clock of this host is wrong, or the one of the save was.
+        (NOW + 1, GuestTime::REAL, advance(0, Some(1))),
+        (NOW + MONTH, up_to(0), advance(0, Some(MONTH))),
+        (u64::MAX, GuestTime::REAL, advance(0, Some(u64::MAX - NOW))),
+    ] {
+        let result = state(real_time).advance_at(time, NOW).unwrap();
+        assert_eq!(result, expected, "{real_time} {time:?}");
+    }
+    for (real_time, max) in [(NOW - HOUR - 1, HOUR), (NOW - 1, 0), (0, HOUR)] {
+        let result = state(real_time).advance_at(up_to(max), NOW);
+        let Err(ClockError::TooLong { passed, max: limit }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(passed, Duration::from_nanos(NOW - real_time));
+        assert_eq!(limit, Duration::from_nanos(max));
+    }
+    // No guest can have run that long. This is found before anything is set.
+    let old = ClockState {
+        kvmclock: MAX_TIME - HOUR,
+        ..state(NOW - HOUR - 1)
+    };
+    let any = GuestTime::Real { max: Duration::MAX };
+    let result = old.advance_at(any, NOW);
+    assert!(matches!(result, Err(ClockError::TooLarge("kvmclock"))));
+    old.advance_at(any, NOW - 1).unwrap();
 }

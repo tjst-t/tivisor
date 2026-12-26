@@ -630,31 +630,101 @@ fn the_time_between_the_clocks_and_the_vcpus_does_not_matter() {
     move_often(2, Duration::from_secs(5));
 }
 
-#[test]
-fn all_clocks_can_be_advanced_by_the_same_time() {
-    const HOUR: Duration = Duration::from_secs(3600);
-    let mut guest = Guest::that_looks(2, None, |_, _| {});
+const HOUR: Duration = Duration::from_secs(3600);
+const MONTH: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// How much further each of the other clocks went than kvmclock, in nanoseconds: the TSC of each
+/// vCPU, and the power management timer.
+fn differences(saved: &ClockState, now: &ClockState) -> Vec<i64> {
+    let passed = i128::from(now.kvmclock - saved.kvmclock);
+    let tsc = now.tsc.iter().zip(&saved.tsc).map(|(now, then)| {
+        // The guest can make the TSC wrap around.
+        let cycles = i128::from(now.wrapping_sub(*then));
+        cycles * 1_000_000 / i128::from(saved.tsc_khz)
+    });
+    let timer = i128::from(now.pm_timer - saved.pm_timer);
+    let all = tsc.chain([timer]);
+    all.map(|time| (time - passed) as i64).collect()
+}
+
+/// Restores a guest with this advance, and compares all clocks with each other. The guest does it
+/// too, for the clocks that it can read.
+fn advance_clocks(advance: Duration, change: impl Fn(u32, &mut VcpuState)) {
+    /// The clocks can be this far apart, besides the errors of the two readings. Each clock is
+    /// rounded down to a nanosecond or a cycle a few times.
+    const ROUNDING: u64 = 20;
+    let mut guest = Guest::that_looks(3, None, change);
     guest.look(None);
+    let before = guest.look(None);
     let saved = guest.save(Duration::ZERO);
     drop(guest);
-    let before = Instant::now();
-    let (guest, status) = Guest::restore(&saved, HOUR);
+    let start = Instant::now();
+    let (mut guest, _) = Guest::restore(&saved, advance);
     let now = clocks(&guest.vm, &guest.vcpus).0;
-    let limit = HOUR + before.elapsed();
-    assert_common(status);
-    let cycles = |time: Duration| time.as_nanos() as u64 * u64::from(now.tsc_khz) / 1_000_000;
-    let nanoseconds = |time: Duration| time.as_nanos() as u64;
-    let passed = now.kvmclock - saved.clocks.kvmclock;
-    assert!((nanoseconds(HOUR)..=nanoseconds(limit) + 1000).contains(&passed));
-    for (now, then) in now.tsc.iter().zip(&saved.clocks.tsc) {
-        let difference = (now - then).abs_diff(cycles(Duration::from_nanos(passed)));
+    let longest = start.elapsed();
+
+    let passed = Duration::from_nanos(now.kvmclock - saved.clocks.kvmclock);
+    // The clock of the host that limits this can be a little slower.
+    let more = passed.checked_sub(advance).expect("not less");
+    assert!(more <= longest + longest / 1000 + Duration::from_micros(10));
+    let limit = saved.clocks.error + now.error + ROUNDING + drift(more.as_nanos() as f64) as u64;
+    let host = differences(&saved.clocks, &now);
+    println!("{advance:?}: {host:?} ns, limit {limit} ns");
+    assert!(host.iter().all(|d| d.unsigned_abs() < limit), "{host:?}");
+
+    // As the guest sees it. The timer wraps around every 20 minutes.
+    let after = guest.look(Some(&before));
+    let khz = i128::from(saved.clocks.tsc_khz);
+    for (vcpu, (before, after)) in before.iter().zip(&after).enumerate() {
+        let time = |from: u64, to: u64| i128::from(to - from) * 1_000_000 / khz;
+        let kvmclock = i128::from(after.kvmclock - before.kvmclock);
+        assert!(kvmclock > advance.as_nanos() as i128);
+        let delay = match saved.clocks.was_common {
+            true => 0,
+            false => (before.kvmclock_delay + after.kvmclock_delay) as u64,
+        };
+        let difference = kvmclock - time(before.tsc[0], after.tsc[0]);
+        let real = kvmclock - advance.as_nanos() as i128;
+        let limit = i128::from(delay + ROUNDING) + drift(real as f64) as i128;
+        println!("vCPU {vcpu}: kvmclock {difference} ns, limit {limit} ns");
+        assert!(difference.abs() < limit, "{difference} ns");
+
+        // Each reading of the timer is between the two of the TSC.
+        let ticks = |time: i128| time * 3_579_545 / 1_000_000_000;
+        let least = ticks(time(before.tsc[1], after.tsc[0]));
+        let most = ticks(time(before.tsc[0], after.tsc[1]));
+        let ticks = (after.pm_ticks as u32).wrapping_sub(before.pm_ticks as u32);
+        // How far it is after the least possible value.
+        let slack = ticks.wrapping_sub(least as u32).cast_signed();
+        let tolerance = ticks_of(limit);
         assert!(
-            difference < cycles(Duration::from_micros(10)),
-            "{difference}"
+            (-tolerance..=(most - least) + tolerance).contains(&i128::from(slack)),
+            "{slack} ticks more than {least}, at most {most}"
         );
     }
-    let timer = now.pm_timer - saved.clocks.pm_timer;
-    assert!(timer.abs_diff(passed) < 10_000, "{timer} {passed}");
+}
+
+/// Of the power management timer. One tick is lost by rounding.
+fn ticks_of(nanoseconds: i128) -> i128 {
+    nanoseconds * 3_579_545 / 1_000_000_000 + 2
+}
+
+#[test]
+fn all_clocks_are_advanced_by_the_same_time() {
+    for advance in [Duration::ZERO, Duration::from_secs(1), HOUR, MONTH] {
+        advance_clocks(advance, |_, _| {});
+    }
+}
+
+/// The guest has given its vCPUs different TSCs. The differences stay.
+#[test]
+fn different_clocks_are_advanced_by_the_same_time() {
+    for advance in [HOUR, MONTH] {
+        advance_clocks(advance, |id, state| {
+            state.general.rbx = 1;
+            state.general.rbp = 1_000_000 * u64::from(id);
+        });
+    }
 }
 
 /// The guest can cause both. Neither may prevent a save.
@@ -732,10 +802,13 @@ struct TimerMove {
     wait: Duration,
     /// Between the setting of the clocks and of the timer.
     pause: Duration,
+    /// The time that the guest misses.
+    advance: Duration,
 }
 
-/// Returns when the interrupts came, after the timer was set in the first VM.
-fn move_timer(case: TimerMove) -> Vec<Duration> {
+/// Returns when the clocks of the first VM were read and when the interrupts came, after the timer
+/// was set.
+fn move_timer(case: TimerMove) -> (Duration, Vec<Duration>) {
     const STEP: u64 = 16;
     let (mode, steps) = match case.mode {
         TimerMode::OneShot => (0, case.length.as_nanos() as u64 / STEP),
@@ -767,7 +840,12 @@ fn move_timer(case: TimerMove) -> Vec<Duration> {
     assert_eq!(timer.mode, before.mode);
     assert!(timer.remaining <= before.remaining);
 
-    let (mut guest, _) = Guest::restore_slowly(&saved, Duration::ZERO, case.pause);
+    let time = |from: u64, to: u64| {
+        let nanoseconds = u128::from(to - from) * 1_000_000 / u128::from(saved.clocks.tsc_khz);
+        Duration::from_nanos(nanoseconds as u64)
+    };
+    let saved_at = time(u64_at(&saved.ram, TIMES), saved.clocks.tsc[0]);
+    let (mut guest, _) = Guest::restore_slowly(&saved, case.advance, case.pause);
     let periodic = case.mode == TimerMode::Periodic;
     let count = if periodic { 3 } else { 1 };
     let mut interrupts = Vec::new();
@@ -775,15 +853,12 @@ fn move_timer(case: TimerMove) -> Vec<Duration> {
         guest.run(0);
         let mut times = [0; 16];
         guest.vm.read_ram(TIMES, &mut times).unwrap();
-        let cycles = u64_at(&times, 8) - u64_at(&times, 0);
-        interrupts.push(Duration::from_nanos(
-            (u128::from(cycles) * 1_000_000 / u128::from(saved.clocks.tsc_khz)) as u64,
-        ));
+        interrupts.push(time(u64_at(&times, 0), u64_at(&times, 8)));
     }
     if !periodic {
         assert!(!guest.run_for(0, case.length / 2), "another interrupt");
     }
-    interrupts
+    (saved_at, interrupts)
 }
 
 /// Each interrupt must come once and not too early. A busy host can delay it, but not always.
@@ -795,9 +870,10 @@ fn check_timer(mode: TimerMode, [length, wait, pause]: [u64; 3]) {
         length,
         wait,
         pause,
+        advance: Duration::ZERO,
     };
     for _ in 0..5 {
-        let interrupts = move_timer(case);
+        let (_, interrupts) = move_timer(case);
         println!("{case:?}: {interrupts:?}");
         let mut in_time = true;
         for (time, round) in interrupts.iter().zip(1..) {
@@ -838,6 +914,70 @@ fn a_tsc_deadline_ends_in_time() {
     // It passes while the devices are stopped, or while the vCPUs are restored.
     check([1000, 2500, 0]);
     check([1000, 0, 1600]);
+}
+
+/// As [`check_timer`], but the time of the guest is advanced. All times are those of the guest, which
+/// include this.
+fn check_advanced_timer(mode: TimerMode, length: Duration, advance: Duration) {
+    const LATE: Duration = Duration::from_millis(250);
+    let case = TimerMove {
+        mode,
+        length,
+        wait: Duration::ZERO,
+        pause: Duration::ZERO,
+        advance,
+    };
+    for _ in 0..5 {
+        let (saved_at, interrupts) = move_timer(case);
+        println!("{case:?}: {interrupts:?}");
+        // The guest continues at this time, or a little later.
+        let start = saved_at + advance;
+        let mut due = vec![length];
+        if mode == TimerMode::Periodic {
+            // The one that was missed comes at once, however many there were. The others come when
+            // they would have come without the move.
+            let ended = (start.as_nanos() / length.as_nanos()) as u32;
+            let next = ended.max(1);
+            due = vec![length * next, length * (next + 1), length * (next + 2)];
+        }
+        assert_eq!(interrupts.len(), due.len());
+        let mut in_time = true;
+        for (time, due) in interrupts.iter().zip(due) {
+            let due = due.max(start);
+            // The clock of the timer may be 500 ppm slower than the TSC while NTP corrects it. That
+            // only counts for the time that has really passed.
+            let tolerance = (due - start + saved_at) / 2000;
+            assert!(
+                *time + tolerance >= due,
+                "{case:?}: {interrupts:?}, {due:?}"
+            );
+            in_time &= *time < due + LATE;
+        }
+        if in_time {
+            return;
+        }
+    }
+    panic!("{case:?}: always too late");
+}
+
+/// Whether the timer ends after the time that the guest misses or in it, there is one interrupt.
+#[test]
+fn a_timer_ends_in_time_when_the_clocks_are_advanced() {
+    const SECOND: Duration = Duration::from_secs(1);
+    let tail = Duration::from_millis(700);
+    for mode in [
+        TimerMode::OneShot,
+        TimerMode::Periodic,
+        TimerMode::TscDeadline,
+    ] {
+        check_advanced_timer(mode, tail, Duration::ZERO);
+        check_advanced_timer(mode, SECOND + tail / 2, SECOND);
+        // Several periods have ended, so another interrupt for each of them would be seen.
+        check_advanced_timer(mode, tail, SECOND * 10);
+        for advance in [HOUR, MONTH] {
+            check_advanced_timer(mode, tail, advance);
+        }
+    }
 }
 
 /// With many vCPUs, their timers are set long after the clocks.

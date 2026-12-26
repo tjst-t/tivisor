@@ -6,6 +6,7 @@ use std::fs::File;
 use std::sync::{Arc, PoisonError};
 
 use super::{Config, Kept, Leaving, Machine, MachineError, Phase, Plan, Ran, Shared, Stage, VmEnd};
+use crate::clock::GuestTime;
 use crate::control::{Event, Limits};
 use crate::host::Host;
 use crate::restore::{PreparedVm, ReadyVm, RestoreConfig, VmNotRestored};
@@ -26,6 +27,13 @@ pub struct SavedVm<'a> {
     /// [`MachineHandle::resume`](super::MachineHandle::resume). Otherwise it continues as soon as
     /// [`Machine::run`] is called.
     pub waits: bool,
+    /// Whether the guest continues with the time of the save, which is the default, or with the real
+    /// time. The time that the VM waits also counts then.
+    ///
+    /// If too much time has passed ([`GuestTime::Real`]), [`Machine::restore`] fails. The time can
+    /// also run out while the VM waits. [`Machine::run`] then fails with
+    /// [`MachineError::NotRestored`].
+    pub time: GuestTime,
 }
 
 impl fmt::Debug for SavedVm<'_> {
@@ -34,6 +42,7 @@ impl fmt::Debug for SavedVm<'_> {
         f.debug_struct("SavedVm")
             .field("id", &self.state.id)
             .field("waits", &self.waits)
+            .field("time", &self.time)
             .finish_non_exhaustive()
     }
 }
@@ -135,7 +144,12 @@ impl Machine {
         saved: SavedVm<'_>,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, MachineError> {
-        let SavedVm { state, ram, waits } = saved;
+        let SavedVm {
+            state,
+            ram,
+            waits,
+            time,
+        } = saved;
         let Configuration {
             topology,
             identity,
@@ -183,6 +197,7 @@ impl Machine {
             ram,
             ram_allocation: plan.ram_allocation,
             max_ram: size,
+            time,
             serial: Box::new(plan.serial.clone()),
             add_devices: &mut plan.add_devices,
         };

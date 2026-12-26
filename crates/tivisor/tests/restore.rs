@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use tivisor::address_map::RegionKind;
 use tivisor::bus::ConfigChange;
-use tivisor::clock::{ClockError, ClockState};
+use tivisor::clock::{ClockError, ClockState, GuestTime};
 use tivisor::config_space::Decoding;
 use tivisor::control::{ControlEnd, Event};
 use tivisor::host::Host;
@@ -148,6 +148,7 @@ fn prepare(state: SavedState, ram: &File, output: &Output) -> Result<PreparedVm,
         ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: MAX_RAM,
+        time: GuestTime::Saved,
         serial: Box::new(output.clone()),
         add_devices: &mut |vm, root, _| add_rng(vm, root),
     };
@@ -389,6 +390,7 @@ fn check_committed(state: &SavedState, ram: &File, pause: Duration) {
         ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: MAX_RAM,
+        time: GuestTime::Saved,
         serial: Box::new(output.clone()),
         add_devices: &mut |vm, root, _| {
             // The content of the file, before anything else could change it.
@@ -893,6 +895,7 @@ fn try_changed(
         ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: around.max_ram,
+        time: GuestTime::Saved,
         serial: Box::new(output.clone()),
         add_devices: &mut add_devices,
     };
@@ -950,6 +953,7 @@ fn check_machine(state: SavedState, ram: &File, around: Around, step: Step) {
         state,
         ram,
         waits: false,
+        time: GuestTime::Saved,
     };
     let error = match Machine::restore(host(), config, saved, &canceled) {
         Err(error) => {
@@ -1457,6 +1461,7 @@ fn restore_damaged(rounds: u32) {
             state,
             ram: &files.ram,
             waits: false,
+            time: GuestTime::Saved,
         };
         let mut machine = match Machine::restore(host(), config, saved, &|| false) {
             Ok(machine) => machine,
@@ -1587,6 +1592,7 @@ fn without_new_threads() -> Result<(), Box<dyn Error>> {
         ram: &ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: MAX_RAM,
+        time: GuestTime::Saved,
         serial: Box::new(output.clone()),
         add_devices: &mut |vm, root, _| {
             let device = Refusing {

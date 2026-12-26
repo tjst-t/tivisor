@@ -10,6 +10,7 @@ use super::pause::{image_with, wait_until};
 use super::restore::{Text, ended, memory_file, run_with};
 use super::*;
 use crate::blockers::{Blocker, Code};
+use crate::clock::GuestTime;
 use crate::devices::NotStopped;
 use crate::save::{SaveError, SaveFiles, Saved};
 use crate::saved::SavedState;
@@ -225,6 +226,7 @@ impl Files {
             state: SavedState::read_from_file(&self.state).unwrap(),
             ram: &self.ram,
             waits: false,
+            time: GuestTime::Saved,
         };
         Machine::restore(Host::open().unwrap(), config, saved, &|| false)
     }

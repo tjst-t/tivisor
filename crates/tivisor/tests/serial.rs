@@ -17,6 +17,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tivisor::clock::GuestTime;
 use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::Kernel;
@@ -361,6 +362,7 @@ fn restore(host: Host, state: SavedState, files: &Files, boot: BootSource, old: 
         state,
         ram: &files.ram,
         waits: true,
+        time: GuestTime::Saved,
     };
     let machine = Machine::restore(host, config, saved, &|| false).unwrap();
     let guest = Guest::start(machine, old.clone());

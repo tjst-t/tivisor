@@ -6,6 +6,7 @@ use super::hook::Point;
 use super::pause::wait_until;
 use super::restore::{Text, ended, letters_config, memory_file, run_with};
 use super::*;
+use crate::clock::GuestTime;
 use crate::pci::PciFunction;
 use crate::save::SaveFiles;
 use crate::saved::{DeviceKind, SavedState};
@@ -75,6 +76,7 @@ fn the_link_can_be_set_between_the_restore_and_the_run() {
                 state: SavedState::read_from_file(&state).unwrap(),
                 ram: &ram,
                 waits: false,
+                time: GuestTime::Saved,
             };
             let machine =
                 Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();

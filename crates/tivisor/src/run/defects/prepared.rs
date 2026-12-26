@@ -5,6 +5,7 @@ use std::fs::File;
 use std::os::fd::FromRawFd;
 
 use tivisor::api::{Operator, Vm};
+use tivisor::clock::GuestTime;
 use tivisor::linux::Kernel;
 use tivisor::machine::{Activity, End, OperationError, PowerButtonError, SavedVm, VmState};
 use tivisor::save::SaveFiles;
@@ -47,6 +48,7 @@ fn end_prepared(state: SavedState, ram: &File, by_signal: bool) -> (Option<u8>, 
         state,
         ram,
         waits: true,
+        time: GuestTime::Saved,
     };
     let host = Host::open().unwrap();
     let mut machine = Machine::restore(host, config(), saved, &|| false).unwrap();

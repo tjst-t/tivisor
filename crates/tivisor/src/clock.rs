@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use kvm_bindings::{KVM_CLOCK_HOST_TSC, KVM_CLOCK_REALTIME, KVM_CLOCK_TSC_STABLE, kvm_clock_data};
 use kvm_ioctls::{Cap, VmFd};
 
+#[cfg(doc)]
+use crate::control::Event;
 use crate::host_files::{HostFile, KVM_TOLERANCE_PATH};
 #[cfg(doc)]
 use crate::pm_timer::PmTimer;
@@ -65,6 +67,14 @@ pub enum ClockError {
     },
     /// This clock has a value that no VM can reach.
     TooLarge(&'static str),
+    /// More time has passed since the save than the guest may miss
+    /// ([`GuestTime::Real`]). A larger limit allows it.
+    TooLong {
+        /// The time since the save.
+        passed: Duration,
+        /// The limit.
+        max: Duration,
+    },
     /// The VM was created with another TSC frequency than the saved one.
     WrongFrequency {
         /// The frequency of the VM in kHz.
@@ -119,6 +129,13 @@ impl fmt::Display for ClockError {
                 "the clocks could only be read with an error of {nanoseconds} ns; try again"
             ),
             Self::TooLarge(clock) => write!(f, "the value of the {clock} is too large"),
+            Self::TooLong { passed, max } => write!(
+                f,
+                "{} s have passed since the VM was saved, but its clocks may only be advanced \
+                 by {} s",
+                passed.as_secs_f64(),
+                max.as_secs_f64()
+            ),
             Self::WrongFrequency { vm, saved } => write!(
                 f,
                 "the TSC of the VM has {vm} kHz, but the saved one had {saved} kHz"
@@ -471,6 +488,81 @@ impl ClockState {
     }
 }
 
+/// What the clocks of a restored guest show when it continues (D-7).
+///
+/// The real-time clock does not depend on this. It always shows the time of the host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GuestTime {
+    /// The time of the save. The guest does not notice how long it was stopped, so its time of day
+    /// is wrong until something corrects it.
+    #[default]
+    Saved,
+    /// The time since the save has passed for the guest too. All clocks and timers go on by the
+    /// same time, and a timer that has ended in between sends one interrupt at once.
+    ///
+    /// The time is the difference between the clocks of the two hosts, which must be synchronized.
+    /// If the clock of this host is behind the one of the save, the guest continues with the time
+    /// of the save, and [`Event::RealTimeWentBack`] tells it.
+    Real {
+        /// The restore fails if more time has passed. This finds a host whose clock is wrong, and
+        /// guests can have problems with long jumps. [`GuestTime::REAL`] has the usual limit.
+        max: Duration,
+    },
+}
+
+impl GuestTime {
+    /// [`Self::Real`] with a limit of one hour.
+    pub const REAL: Self = Self::Real {
+        max: Duration::from_secs(3600),
+    };
+}
+
+/// By how much the clocks of a restored guest are advanced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Advance {
+    /// The same for all clocks and timers.
+    pub(crate) time: Duration,
+    /// How far the clock of this host is behind the one of the save. `None` if it is not, or if
+    /// nobody has asked for the real time.
+    pub(crate) behind: Option<Duration>,
+}
+
+impl ClockState {
+    /// Decides by how much the clocks are advanced if they are set now. The result is only right for
+    /// this moment, and one restore must use the same one for everything (S-T3).
+    pub(crate) fn advance(&self, time: GuestTime) -> Result<Advance, ClockError> {
+        self.advance_at(time, host_clock(libc::CLOCK_REALTIME))
+    }
+
+    /// `now` is the time of the host, in nanoseconds since 1970.
+    fn advance_at(&self, time: GuestTime, now: u64) -> Result<Advance, ClockError> {
+        let mut advance = Advance {
+            time: Duration::ZERO,
+            behind: None,
+        };
+        if let GuestTime::Real { max } = time {
+            match now.checked_sub(self.real_time) {
+                Some(passed) => {
+                    advance.time = Duration::from_nanos(passed);
+                    if advance.time > max {
+                        let passed = advance.time;
+                        return Err(ClockError::TooLong { passed, max });
+                    }
+                }
+                None => advance.behind = Some(Duration::from_nanos(self.real_time - now)),
+            }
+        }
+        // `max` can be anything.
+        self.check(nanoseconds(advance.time))?;
+        Ok(advance)
+    }
+}
+
+/// More than any clock can have if there are too many.
+fn nanoseconds(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// What has to be read from a stopped vCPU before the clocks of the VM ([`Vcpu::clock`]).
 #[derive(Debug, Clone)]
 pub struct VcpuClock {
@@ -730,7 +822,7 @@ pub(crate) fn set(
             saved: *tsc_khz,
         });
     }
-    let advance = u64::try_from(advance.as_nanos()).unwrap_or(u64::MAX);
+    let advance = nanoseconds(advance);
     let (kvmclock, pm_timer) = state.check(advance)?;
 
     // KVM returns the TSC of the host only while all offsets are the same.

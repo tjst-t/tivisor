@@ -410,6 +410,13 @@ pub enum Event {
         /// Each with the ID of its vCPU.
         msrs: Vec<(u32, u32)>,
     },
+    /// A VM was to continue with the real time ([`GuestTime::Real`](crate::clock::GuestTime::Real)),
+    /// but the clock of this host is behind the one of the save. The VM continues with the time of
+    /// the save (D-7). One of the two clocks is wrong. This is sent once.
+    RealTimeWentBack {
+        /// How far it is behind.
+        by: Duration,
+    },
     /// All vCPUs are paused ([`MachineHandle::pause`](crate::machine::MachineHandle::pause) or
     /// [`MachineHandle::save`](crate::machine::MachineHandle::save)). This can come after that
     /// function has returned. It is missing if the pause failed, and if [`Self::Started`] has told

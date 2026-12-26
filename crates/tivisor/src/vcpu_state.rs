@@ -537,8 +537,17 @@ impl NewVcpus {
 /// to count when they are written, so this must come first.
 #[derive(Debug)]
 struct ClocksSet {
-    /// They had the saved values at this time, or earlier.
+    /// They had the saved values and `advance` at this time, or earlier.
     since: Instant,
+    /// The time that the guest misses. It is also missing in what is left of the timers.
+    advance: Duration,
+}
+
+impl ClocksSet {
+    /// How far the clocks are now after the save, or a little less.
+    fn time_since_save(&self) -> Duration {
+        self.advance.saturating_add(self.since.elapsed())
+    }
 }
 
 /// All vCPUs of a VM, with a part of their states. They need the clocks of the VM next.
@@ -592,7 +601,7 @@ impl PreparedVcpus {
     ///
     /// The clocks go on from here, so the guest should run soon.
     ///
-    /// With `advance`, the caller also has to shorten what is left of the LAPIC timers (S-T3).
+    /// [`TimedVcpus::finish`] shortens what is left of the LAPIC timers by the same time (S-T3).
     ///
     /// After an error, the VM is of no use.
     pub fn set_clocks(
@@ -612,7 +621,7 @@ impl PreparedVcpus {
         Ok(TimedVcpus {
             vm,
             vcpus: prepared,
-            clocks: ClocksSet { since },
+            clocks: ClocksSet { since, advance },
             clock_status,
         })
     }
@@ -759,8 +768,9 @@ fn set_lapic(vcpu: &Vcpu, state: &VcpuState, clocks: &ClocksSet) -> Result<Lapic
     if timer.mode == Some(TimerMode::Periodic) && timer.remaining == 0 && timer.initial != 0 {
         lapic.set_timer_remaining(1);
     } else {
-        // With many vCPUs, this comes much later than the clocks.
-        lapic.count(clocks.since.elapsed(), lapic_is_enabled(state));
+        // In one step, so that a timer that has ended more than once sends one interrupt. With
+        // many vCPUs, this comes much later than the clocks.
+        lapic.count(clocks.time_since_save(), lapic_is_enabled(state));
     }
     let result = vcpu.fd().set_lapic(&lapic.to_kvm());
     result.map_err(failed("write the LAPIC"))?;

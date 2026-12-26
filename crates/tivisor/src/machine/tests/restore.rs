@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, channel};
 use super::hook::{self, Point};
 use super::pause::{assert_requested, image_with, run, wait_until};
 use super::*;
+use crate::clock::GuestTime;
 use crate::restore::Restored;
 use crate::save::SaveFiles;
 use crate::saved::SavedState;
@@ -111,6 +112,7 @@ fn restoring(waits: bool) -> Restoring {
         state,
         ram: &ram,
         waits,
+        time: GuestTime::Saved,
     };
     let machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
     Restoring {
@@ -410,6 +412,7 @@ fn the_event_belongs_to_the_saved_data() {
         state,
         ram: &ram,
         waits: false,
+        time: GuestTime::Saved,
     };
     let machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
     let handle = machine.handle();

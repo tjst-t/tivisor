@@ -271,6 +271,15 @@ fn every_event_of_the_vm_has_a_name() {
             "the saved state has values for some MSRs that this host does not have, and the guest \
              does not notice that: 0x11 of vCPU 3",
         ),
+        (
+            Event::RealTimeWentBack {
+                by: Duration::from_millis(1500),
+            },
+            "real_time_went_back",
+            None,
+            "the clock of this host is 1.5 s behind the time at which the VM was saved, so the VM \
+             continues with the time of the save",
+        ),
     ];
     let events = Events::default();
     for (i, (event, expected)) in (1..).zip(&cases) {
