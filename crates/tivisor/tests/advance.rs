@@ -437,21 +437,113 @@ fn the_time_can_run_out_while_a_vm_waits() {
     });
 }
 
+/// Turns off the reports about RCU Tasks, and nothing else.
+///
+/// They count the time that the guest has missed (S-T3): if Linux is waiting for something when it
+/// is saved, as it often does just after its start, it has then waited for an hour. The notice of
+/// the pause (S-T4) does not prevent that. Linux only tells it and goes on. The checks for a CPU or
+/// a process that hangs stay on, and must not find anything.
+const COMMAND_LINE: &str = "console=ttyS0 panic=-1 rcupdate.rcu_task_stall_timeout=0 \
+                            rcupdate.rcu_task_stall_info=0";
+
+fn set_command_line(config: &mut Config) {
+    let BootSource::Kernel(kernel) = &mut config.boot else {
+        panic!("another way to boot");
+    };
+    kernel.command_line = COMMAND_LINE.into();
+}
+
+/// The kernel repeats its parameters, whose names look like a problem.
+fn assert_no_problems_but_parameters(text: &str) {
+    let lines = text
+        .split_inclusive('\n')
+        .filter(|line| !line.contains("rcu_task_stall_"));
+    assert_no_problems(&lines.collect::<String>());
+}
+
+// Prints the values of the parameters in [`COMMAND_LINE`].
+machine_code!(
+    parameters_init,
+    "sub rsp, 4096",
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 20f]",
+    "mov esi, 0x1ed",
+    "syscall",      // may exist
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 21f]",
+    "lea rsi, [rip + 20f]",
+    "lea rdx, [rip + 21f]",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "syscall",
+    "lea rdi, [rip + 22f]",
+    "call 1f",
+    "lea rdi, [rip + 23f]",
+    "call 1f",
+    "2: mov eax, 34", // pause
+    "syscall",
+    "jmp 2b",
+    // Prints a `=` and the file.
+    "1: mov byte ptr [rsp + 64], 0x3d",
+    "mov eax, 2", // open
+    "xor esi, esi",
+    "syscall",
+    "mov edi, eax",
+    "xor eax, eax", // read
+    "lea rsi, [rsp + 65]",
+    "mov edx, 64",
+    "syscall",
+    "test rax, rax",
+    "js 3f",
+    "lea rdx, [rax + 1]",
+    "mov eax, 1", // write
+    "mov edi, 1",
+    "lea rsi, [rsp + 64]",
+    "syscall",
+    "3: ret",
+    "20: .asciz \"/sys\"",
+    "21: .asciz \"sysfs\"",
+    "22: .asciz \"/sys/module/rcupdate/parameters/rcu_task_stall_timeout\"",
+    "23: .asciz \"/sys/module/rcupdate/parameters/rcu_task_stall_info\"",
+);
+
+/// Linux ignores a parameter that it does not know, and then the tests below would fail sometimes.
+#[test]
+fn linux_accepts_the_parameters() {
+    let output = Output::default();
+    let mut config = busy_linux::config(LINUX_RAM, &output);
+    config.boot = BootSource::Kernel(Kernel {
+        image: boot::kernel(),
+        initramfs: boot::cpio("init", &boot::elf(parameters_init())),
+        command_line: Vec::new(),
+    });
+    set_command_line(&mut config);
+    let running = Running::new(config, |config| Machine::new(host(), config)).unwrap();
+    let values = || {
+        let text = boot::program_output(&text(&output, 0));
+        let lines = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix('='));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    wait_until("both values", || values().len() == 2);
+    assert_eq!(values(), ["0", "0"]);
+    running.end();
+}
+
 /// Each process has slept or used the clock when an hour passes at once. Nothing of Linux may take
 /// that for a CPU that hangs.
 #[test]
 fn linux_does_not_complain_about_an_hour_that_it_has_missed() {
     unless_the_clock_steps(|| {
         let files = Files::on_disk();
-        let guest = busy_linux::Guest::new(LINUX_RAM, false);
-        let to = SaveFiles {
-            state: &files.state,
-            ram: &files.ram,
-        };
-        guest.handle.save(&to, TIMEOUT, &|| false).unwrap();
-        assert!(guest.handle.end());
-        assert_eq!(wait::join(guest.thread, TIMEOUT).unwrap(), End::Requested);
-        let saved = SavedState::read_from_file(&files.state).unwrap();
+        let output = Output::default();
+        let mut config = busy_linux::config(LINUX_RAM, &output);
+        set_command_line(&mut config);
+        let running = Running::new(config, |config| Machine::new(host(), config)).unwrap();
+        wait_for_all_cpus(&output, 0, || format!("{:?}", running.handle.result()));
+        let saved = running.save(&files);
+        running.end();
 
         let output = Output::default();
         let config = busy_linux::config(LINUX_RAM, &output);
@@ -466,7 +558,7 @@ fn linux_does_not_complain_about_an_hour_that_it_has_missed() {
         }
         assert!(running.restored().0.advanced >= HOUR);
         running.end();
-        assert_no_problems(&text(&output, 0));
+        assert_no_problems_but_parameters(&text(&output, 0));
     });
 }
 
@@ -596,8 +688,9 @@ fn processes_wake_up_in_time_when_an_hour_was_missed() {
             config.boot = BootSource::Kernel(Kernel {
                 image: boot::kernel(),
                 initramfs: boot::cpio("init", &boot::elf(sleeping_init())),
-                command_line: b"console=ttyS0 panic=-1".to_vec(),
+                command_line: Vec::new(),
             });
+            set_command_line(&mut config);
             reports.add_to(&mut config);
             config
         };
@@ -611,7 +704,7 @@ fn processes_wake_up_in_time_when_an_hour_was_missed() {
         let files = Files::on_disk();
         let saved = running.save(&files);
         running.end();
-        assert_no_problems(&text(&output, 0));
+        assert_no_problems_but_parameters(&text(&output, 0));
 
         let (output, reports) = (Output::default(), Arc::<Reports>::default());
         let state = stopped_for(&saved, HOUR);
@@ -633,6 +726,6 @@ fn processes_wake_up_in_time_when_an_hour_was_missed() {
         let beats = reports.seen().beats;
         wait_until("the guest runs", || reports.seen().beats > beats + 100);
         running.end();
-        assert_no_problems(&text(&output, 0));
+        assert_no_problems_but_parameters(&text(&output, 0));
     });
 }
