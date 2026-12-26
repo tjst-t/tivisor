@@ -509,12 +509,17 @@ impl Guest {
     }
 
     fn start(&mut self, roles: &[Role]) {
+        self.start_without_roles(roles);
+        self.vm.write_ram(GO, &[1]).unwrap();
+    }
+
+    /// The vCPUs run, but wait before they begin with their roles.
+    fn start_without_roles(&mut self, roles: &[Role]) {
         self.threads.resume(TIMEOUT).unwrap();
         let ready = roles.iter().filter(|&&r| (r as u8) < 10).count();
         wait_until("all vCPUs are ready", || {
             self.words::<1>(READY) == [ready as u32]
         });
-        self.vm.write_ram(GO, &[1]).unwrap();
     }
 
     /// Waits until a vCPU waits for the I/O of the function.
@@ -888,7 +893,25 @@ fn all_threads_end_whatever_the_reason_is() {
         ends[2] += u32::from(end == ControlEnd::Unused && failures.is_empty());
     }
     println!("{ROUNDS} rounds: power off, triple fault, neither: {ends:?}");
-    assert!(ends.iter().all(|&n| n > 0), "{ends:?}");
+    // The rounds that wait for the guest are the same in every run. Whether the owner is ever
+    // faster than the guest depends on the load of the host, so the next test ensures that.
+    assert!(ends[..2].iter().all(|&n| n > 0), "{ends:?}");
+}
+
+/// The guest would have two reasons, but the owner is faster.
+#[test]
+fn threads_end_before_the_guest_has_a_reason() {
+    let roles = [Role::Halt, Role::Event, Role::TripleFault, Role::Event];
+    for runs in [false, true] {
+        let power_off = Box::new(|| Some(ConfigChange::PowerOff));
+        let mut guest = Guest::new(&roles, 0, power_off);
+        if runs {
+            guest.start_without_roles(&roles);
+        }
+        let (failures, end) = guest.end();
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(end, ControlEnd::Unused);
+    }
 }
 
 // Starts all other vCPUs, waits for them, and sends an SMI to the second one.
