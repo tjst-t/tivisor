@@ -1822,10 +1822,11 @@ fn the_interrupt_of_a_period_that_has_ended_comes_at_once() {
     let (_vm, mut restored) = with_ended_timer(PERIODIC, |s| set_lapic(s, 0x3e0, 0xa));
     assert_eq!(restored.timer_interrupts_added, []);
     let before = Instant::now();
-    // The timer has already ended here, or ends in a moment.
+    // The timer has already ended here, or ends in a moment. If that was before it was written, the
+    // interrupt is requested, and the next period has begun.
     let lapic = loop {
         let lapic = restored.vcpus[0].state().unwrap().lapic;
-        if lapic.timer().remaining == 0 {
+        if lapic.timer().remaining == 0 || lapic.is_requested(0x41) {
             break lapic;
         }
         assert!(before.elapsed() < TIMEOUT, "{lapic:?}");

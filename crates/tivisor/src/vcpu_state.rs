@@ -764,14 +764,13 @@ fn set_lapic(vcpu: &Vcpu, state: &VcpuState, clocks: &ClocksSet) -> Result<Lapic
     let timer = lapic.timer();
     // The period has ended while the vCPU was stopped, and the interrupt is not in the LAPIC
     // yet. KVM would start a whole period. This way, the interrupt comes at once, and the
-    // next one after a period (S-T3).
+    // next period begins at the time of the save (S-T3).
     if timer.mode == Some(TimerMode::Periodic) && timer.remaining == 0 && timer.initial != 0 {
         lapic.set_timer_remaining(1);
-    } else {
-        // In one step, so that a timer that has ended more than once sends one interrupt. With
-        // many vCPUs, this comes much later than the clocks.
-        lapic.count(clocks.time_since_save(), lapic_is_enabled(state));
     }
+    // In one step, so that a timer that has ended more than once sends one interrupt. With
+    // many vCPUs, this comes much later than the clocks.
+    lapic.count(clocks.time_since_save(), lapic_is_enabled(state));
     let result = vcpu.fd().set_lapic(&lapic.to_kvm());
     result.map_err(failed("write the LAPIC"))?;
     Ok(LapicSet(()))

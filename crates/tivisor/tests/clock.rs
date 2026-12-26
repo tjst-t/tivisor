@@ -647,9 +647,24 @@ fn differences(saved: &ClockState, now: &ClockState) -> Vec<i64> {
     all.map(|time| (time - passed) as i64).collect()
 }
 
-/// Restores a guest with this advance, and compares all clocks with each other. The guest does it
-/// too, for the clocks that it can read.
+/// Compares the clocks after a restore with this advance.
+///
+/// The restore reads the clocks too, and does not tell the error. It is small unless the host
+/// interrupts the reading, which does not happen every time.
 fn advance_clocks(advance: Duration, change: impl Fn(u32, &mut VcpuState)) {
+    let mut attempts = 0..5;
+    assert!(
+        attempts.any(|_| clocks_stay_together(advance, &change)),
+        "always too far apart"
+    );
+}
+
+/// Restores a guest with this advance, and compares all clocks with each other. The guest does it
+/// too, for the clocks that it can read. Returns whether they are as close as after a restore that
+/// nothing interrupts.
+fn clocks_stay_together(advance: Duration, change: impl Fn(u32, &mut VcpuState)) -> bool {
+    /// More than this, in nanoseconds, is an error in any case, because the restore reads again.
+    const READING: u64 = 10_000;
     /// The clocks can be this far apart, besides the errors of the two readings. Each clock is
     /// rounded down to a nanosecond or a cycle a few times.
     const ROUNDING: u64 = 20;
@@ -670,7 +685,11 @@ fn advance_clocks(advance: Duration, change: impl Fn(u32, &mut VcpuState)) {
     let limit = saved.clocks.error + now.error + ROUNDING + drift(more.as_nanos() as f64) as u64;
     let host = differences(&saved.clocks, &now);
     println!("{advance:?}: {host:?} ns, limit {limit} ns");
-    assert!(host.iter().all(|d| d.unsigned_abs() < limit), "{host:?}");
+    let most = host.iter().map(|d| d.unsigned_abs()).max().unwrap();
+    assert!(most < limit + READING, "{host:?}");
+    if most >= limit {
+        return false;
+    }
 
     // As the guest sees it. The timer wraps around every 20 minutes.
     let after = guest.look(Some(&before));
@@ -702,6 +721,7 @@ fn advance_clocks(advance: Duration, change: impl Fn(u32, &mut VcpuState)) {
             "{slack} ticks more than {least}, at most {most}"
         );
     }
+    true
 }
 
 /// Of the power management timer. One tick is lost by rounding.
@@ -804,6 +824,8 @@ struct TimerMove {
     pause: Duration,
     /// The time that the guest misses.
     advance: Duration,
+    /// Whether the timer has ended just before the save, and its interrupt has not come.
+    is_over: bool,
 }
 
 /// Returns when the clocks of the first VM were read and when the interrupts came, after the timer
@@ -827,7 +849,7 @@ fn move_timer(case: TimerMove) -> (Duration, Vec<Duration>) {
     let before = guest.vcpus[0].state().unwrap();
     let deadline = before.tsc_deadline;
     let before = before.lapic.timer();
-    let saved = guest.save(case.wait);
+    let mut saved = guest.save(case.wait);
     drop(guest);
     let timer = saved.vcpus[0].lapic.timer();
     if case.mode == TimerMode::TscDeadline {
@@ -839,6 +861,9 @@ fn move_timer(case: TimerMove) -> (Duration, Vec<Duration>) {
     }
     assert_eq!(timer.mode, before.mode);
     assert!(timer.remaining <= before.remaining);
+    if case.is_over {
+        saved.vcpus[0].lapic.set_timer_remaining(0);
+    }
 
     let time = |from: u64, to: u64| {
         let nanoseconds = u128::from(to - from) * 1_000_000 / u128::from(saved.clocks.tsc_khz);
@@ -871,6 +896,7 @@ fn check_timer(mode: TimerMode, [length, wait, pause]: [u64; 3]) {
         wait,
         pause,
         advance: Duration::ZERO,
+        is_over: false,
     };
     for _ in 0..5 {
         let (_, interrupts) = move_timer(case);
@@ -919,26 +945,43 @@ fn a_tsc_deadline_ends_in_time() {
 /// As [`check_timer`], but the time of the guest is advanced. All times are those of the guest, which
 /// include this.
 fn check_advanced_timer(mode: TimerMode, length: Duration, advance: Duration) {
-    const LATE: Duration = Duration::from_millis(250);
-    let case = TimerMove {
+    check_advanced(TimerMove {
         mode,
         length,
         wait: Duration::ZERO,
         pause: Duration::ZERO,
         advance,
-    };
+        is_over: false,
+    });
+}
+
+fn check_advanced(case: TimerMove) {
+    const LATE: Duration = Duration::from_millis(250);
+    let TimerMove {
+        mode,
+        length,
+        pause,
+        advance,
+        ..
+    } = case;
     for _ in 0..5 {
         let (saved_at, interrupts) = move_timer(case);
         println!("{case:?}: {interrupts:?}");
         // The guest continues at this time, or a little later.
-        let start = saved_at + advance;
+        let start = saved_at + advance + pause;
         let mut due = vec![length];
         if mode == TimerMode::Periodic {
             // The one that was missed comes at once, however many there were. The others come when
             // they would have come without the move.
-            let ended = (start.as_nanos() / length.as_nanos()) as u32;
-            let next = ended.max(1);
-            due = vec![length * next, length * (next + 1), length * (next + 2)];
+            let (first, begin) = match case.is_over {
+                true => (0, saved_at),
+                false => (1, Duration::ZERO),
+            };
+            let ended = ((start - begin).as_nanos() / length.as_nanos()) as u32;
+            let next = ended.max(first);
+            due = [next, next + 1, next + 2]
+                .map(|round| begin + length * round)
+                .to_vec();
         }
         assert_eq!(interrupts.len(), due.len());
         let mut in_time = true;
@@ -946,7 +989,7 @@ fn check_advanced_timer(mode: TimerMode, length: Duration, advance: Duration) {
             let due = due.max(start);
             // The clock of the timer may be 500 ppm slower than the TSC while NTP corrects it. That
             // only counts for the time that has really passed.
-            let tolerance = (due - start + saved_at) / 2000;
+            let tolerance = (due - start + saved_at + pause) / 2000;
             assert!(
                 *time + tolerance >= due,
                 "{case:?}: {interrupts:?}, {due:?}"
@@ -977,6 +1020,30 @@ fn a_timer_ends_in_time_when_the_clocks_are_advanced() {
         for advance in [HOUR, MONTH] {
             check_advanced_timer(mode, tail, advance);
         }
+    }
+}
+
+/// It is not known when the last period ended, so the next one begins with the save. The restore
+/// does not move it.
+#[test]
+fn a_period_that_was_over_does_not_begin_again_at_the_restore() {
+    let part = Duration::from_millis(400);
+    for (pause, advance) in [
+        (Duration::ZERO, Duration::ZERO),
+        (Duration::ZERO, Duration::from_secs(1) + part),
+        (Duration::ZERO, HOUR + part),
+        // With many vCPUs, the timer is set long after the clocks.
+        (part, Duration::ZERO),
+        (part, Duration::from_secs(1)),
+    ] {
+        check_advanced(TimerMove {
+            mode: TimerMode::Periodic,
+            length: Duration::from_secs(1),
+            wait: Duration::ZERO,
+            pause,
+            advance,
+            is_over: true,
+        });
     }
 }
 

@@ -4,8 +4,9 @@
 //! the save seems to be older than it is.
 
 use std::fs::File;
+use std::panic;
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -193,6 +194,43 @@ fn now() -> Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
 }
 
+/// How far the clock of the host is ahead of the one that nobody sets. NTP corrects the speed of
+/// both, so only a step changes this.
+fn real_time_offset() -> Duration {
+    let read = || {
+        let before = Instant::now();
+        let real = now();
+        (before.elapsed(), real - before.duration_since(origin()))
+    };
+    // An interruption of the reading would look like a step.
+    (0..20).map(|_| read()).min().unwrap().1
+}
+
+/// Any time before the first use.
+fn origin() -> Instant {
+    static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+    *ORIGIN
+}
+
+/// Runs a test that needs a steady clock. If someone has set the clock of the host in the
+/// meantime, a failure means nothing.
+fn unless_the_clock_steps(test: fn()) {
+    const STEP: Duration = Duration::from_micros(20);
+    origin();
+    for _ in 0..3 {
+        let before = real_time_offset();
+        let Err(failure) = panic::catch_unwind(test) else {
+            return;
+        };
+        let step = real_time_offset().abs_diff(before);
+        if step < STEP {
+            panic::resume_unwind(failure);
+        }
+        println!("the clock of the host has changed by {step:?}");
+    }
+    panic!("the clock of the host changes all the time");
+}
+
 fn save_was_at(state: &mut SavedState, time: Duration) {
     state.contents.clocks.real_time = time.as_nanos() as u64;
 }
@@ -212,41 +250,43 @@ fn saved_at(state: &SavedState) -> Duration {
 /// until the VM continues, also the time in which it waits.
 #[test]
 fn a_guest_continues_with_the_time_of_the_save_or_with_the_real_time() {
-    let files = Files::in_memory();
-    let saved = save_small(2, &files);
-    for (time, waits, stopped) in [
-        (GuestTime::default(), false, HOUR * 24 * 365),
-        (GuestTime::default(), true, HOUR),
-        (GuestTime::REAL, false, Duration::ZERO),
-        (GuestTime::REAL, true, HOUR / 2),
-        (ANY, true, HOUR * 24 * 30),
-    ] {
-        let state = stopped_for(&saved, stopped);
-        let since = saved_at(&state);
-        let output = Output::default();
-        let config = small_config(2, &output);
-        let running = Running::restore(config, state, &files.ram, waits, time).unwrap();
-        let mut earliest = Duration::ZERO;
-        if waits {
-            running.wait_until_prepared();
-            thread::sleep(Duration::from_millis(300));
-            earliest = now() - since;
-            assert!(earliest >= stopped + Duration::from_millis(300));
-            running.handle.resume(TIMEOUT).unwrap();
+    unless_the_clock_steps(|| {
+        let files = Files::in_memory();
+        let saved = save_small(2, &files);
+        for (time, waits, stopped) in [
+            (GuestTime::default(), false, HOUR * 24 * 365),
+            (GuestTime::default(), true, HOUR),
+            (GuestTime::REAL, false, Duration::ZERO),
+            (GuestTime::REAL, true, HOUR / 2),
+            (ANY, true, HOUR * 24 * 30),
+        ] {
+            let state = stopped_for(&saved, stopped);
+            let since = saved_at(&state);
+            let output = Output::default();
+            let config = small_config(2, &output);
+            let running = Running::restore(config, state, &files.ram, waits, time).unwrap();
+            let mut earliest = Duration::ZERO;
+            if waits {
+                running.wait_until_prepared();
+                thread::sleep(Duration::from_millis(300));
+                earliest = now() - since;
+                assert!(earliest >= stopped + Duration::from_millis(300));
+                running.handle.resume(TIMEOUT).unwrap();
+            }
+            let (restored, behind) = running.restored();
+            let latest = now() - since;
+            println!("{time:?}, {stopped:?}: {:?}", restored.advanced);
+            assert_eq!(behind, None);
+            if time == GuestTime::Saved {
+                assert_eq!(restored.advanced, Duration::ZERO);
+            } else {
+                let range = earliest.max(stopped)..=latest;
+                assert!(range.contains(&restored.advanced), "{restored:?} {range:?}");
+            }
+            wait_until("the guest runs", || len(&output) >= 100);
+            running.end();
         }
-        let (restored, behind) = running.restored();
-        let latest = now() - since;
-        println!("{time:?}, {stopped:?}: {:?}", restored.advanced);
-        assert_eq!(behind, None);
-        if time == GuestTime::Saved {
-            assert_eq!(restored.advanced, Duration::ZERO);
-        } else {
-            let range = earliest.max(stopped)..=latest;
-            assert!(range.contains(&restored.advanced), "{restored:?} {range:?}");
-        }
-        wait_until("the guest runs", || len(&output) >= 100);
-        running.end();
-    }
+    });
 }
 
 /// How far kvmclock has moved, and how much time has passed on the clocks of the hosts.
@@ -259,60 +299,63 @@ fn moved(saved: &ClockState, now: &ClockState) -> [Duration; 2] {
 /// read.
 #[test]
 fn the_clocks_of_the_guest_follow_the_real_time() {
-    let files = Files::in_memory();
-    for vcpus in [1, 4, 255] {
-        let state = stopped_for(&save_small(vcpus, &files), HOUR);
-        let config = RestoreConfig {
-            ram: &files.ram,
-            ram_allocation: RamAllocation::OnDemand,
-            max_ram: RAM,
-            time: ANY,
-            serial: Box::new(std::io::sink()),
-            add_devices: &mut |_, _, _| Ok(()),
-        };
-        let vm = PreparedVm::new(&host(), state.clone(), config, &|| false).unwrap();
-        let start = Instant::now();
-        let vm = vm.commit().unwrap();
-        let contents = vm.contents().unwrap();
-        let longest = start.elapsed();
-        let [guest, real] = moved(&state.contents.clocks, &contents.clocks);
-        let behind = real.saturating_sub(guest);
-        println!(
-            "{vcpus} vCPUs: {behind:?} behind, {:?}",
-            guest.saturating_sub(real)
-        );
-        // NTP can correct the clock of the host while this runs, by up to 500 ppm.
-        let tolerance = longest / 1000 + Duration::from_micros(10);
-        assert!(guest <= real + tolerance, "{guest:?} {real:?}");
-        assert!(behind <= longest + tolerance, "{behind:?} in {longest:?}");
-        assert!(guest >= HOUR);
-    }
+    unless_the_clock_steps(|| {
+        let files = Files::in_memory();
+        for vcpus in [1, 4, 255] {
+            let state = stopped_for(&save_small(vcpus, &files), HOUR);
+            let config = RestoreConfig {
+                ram: &files.ram,
+                ram_allocation: RamAllocation::OnDemand,
+                max_ram: RAM,
+                time: ANY,
+                serial: Box::new(std::io::sink()),
+                add_devices: &mut |_, _, _| Ok(()),
+            };
+            let vm = PreparedVm::new(&host(), state.clone(), config, &|| false).unwrap();
+            let start = Instant::now();
+            let vm = vm.commit().unwrap();
+            let contents = vm.contents().unwrap();
+            let longest = start.elapsed();
+            let [guest, real] = moved(&state.contents.clocks, &contents.clocks);
+            let behind = real.saturating_sub(guest);
+            println!(
+                "{vcpus} vCPUs: {behind:?} behind, {:?}",
+                guest.saturating_sub(real)
+            );
+            // NTP can correct the clock of the host while this runs, by up to 500 ppm.
+            let tolerance = longest / 1000 + Duration::from_micros(10);
+            assert!(guest <= real + tolerance, "{guest:?} {real:?}");
+            assert!(behind <= longest + tolerance, "{behind:?} in {longest:?}");
+            assert!(guest >= HOUR);
+        }
+    });
 }
 
 /// The clock of this host is wrong, or the one of the host that saved the VM was.
 #[test]
 fn a_real_time_before_the_save_is_a_warning() {
-    let files = Files::in_memory();
-    let mut state = save_small(1, &files);
-    // Any step of the clock while this runs is much shorter.
-    let start = now();
-    save_was_at(&mut state, start + HOUR * 5);
-    for time in [GuestTime::REAL, GuestTime::Saved] {
-        let output = Output::default();
-        let config = small_config(1, &output);
-        let running = Running::restore(config, state.clone(), &files.ram, false, time).unwrap();
-        wait_until("the guest runs", || len(&output) >= 100);
-        let (restored, behind) = running.restored();
-        assert_eq!(restored.advanced, Duration::ZERO);
-        if time == GuestTime::Saved {
-            assert_eq!(behind, None);
-        } else {
-            let behind = behind.expect("a warning");
-            let least = HOUR * 5 - (now() - start);
-            assert!((least..=HOUR * 5).contains(&behind), "{behind:?}");
+    unless_the_clock_steps(|| {
+        let files = Files::in_memory();
+        let mut state = save_small(1, &files);
+        let start = now();
+        save_was_at(&mut state, start + HOUR * 5);
+        for time in [GuestTime::REAL, GuestTime::Saved] {
+            let output = Output::default();
+            let config = small_config(1, &output);
+            let running = Running::restore(config, state.clone(), &files.ram, false, time).unwrap();
+            wait_until("the guest runs", || len(&output) >= 100);
+            let (restored, behind) = running.restored();
+            assert_eq!(restored.advanced, Duration::ZERO);
+            if time == GuestTime::Saved {
+                assert_eq!(behind, None);
+            } else {
+                let behind = behind.expect("a warning");
+                let least = HOUR * 5 - (now() - start);
+                assert!((least..=HOUR * 5).contains(&behind), "{behind:?}");
+            }
+            running.end();
         }
-        running.end();
-    }
+    });
 }
 
 fn assert_too_long(error: &MachineError, max: Duration, longest: Duration) {
@@ -329,96 +372,102 @@ fn assert_too_long(error: &MachineError, max: Duration, longest: Duration) {
 
 #[test]
 fn a_guest_does_not_miss_more_time_than_allowed() {
-    let files = Files::in_memory();
-    let saved = save_small(1, &files);
-    let output = Output::default();
-    let state = stopped_for(&saved, HOUR + Duration::from_millis(1));
-    let since = saved_at(&state);
-    let restore = |time| {
-        let config = small_config(1, &output);
-        Running::restore(config, state.clone(), &files.ram, true, time)
-    };
-    // There is not even a VM that waits.
-    let error = restore(GuestTime::REAL).err().expect("too late");
-    assert_too_long(&error, HOUR, now() - since);
-    // Someone allows it.
-    let running = restore(GuestTime::Real { max: HOUR * 2 }).unwrap();
-    running.wait_until_prepared();
-    running.handle.resume(TIMEOUT).unwrap();
-    assert!(running.restored().0.advanced > HOUR);
-    running.end();
+    unless_the_clock_steps(|| {
+        let files = Files::in_memory();
+        let saved = save_small(1, &files);
+        let output = Output::default();
+        let state = stopped_for(&saved, HOUR + Duration::from_millis(1));
+        let since = saved_at(&state);
+        let restore = |time| {
+            let config = small_config(1, &output);
+            Running::restore(config, state.clone(), &files.ram, true, time)
+        };
+        // There is not even a VM that waits.
+        let error = restore(GuestTime::REAL).err().expect("too late");
+        assert_too_long(&error, HOUR, now() - since);
+        // Someone allows it.
+        let running = restore(GuestTime::Real { max: HOUR * 2 }).unwrap();
+        running.wait_until_prepared();
+        running.handle.resume(TIMEOUT).unwrap();
+        assert!(running.restored().0.advanced > HOUR);
+        running.end();
+    });
 }
 
 /// The time was not over when the VM was prepared. Nothing of the saved data has been used, so
 /// another restore can follow.
 #[test]
 fn the_time_can_run_out_while_a_vm_waits() {
-    let files = Files::in_memory();
-    let saved = save_small(1, &files);
-    let since = saved_at(&saved);
-    let output = Output::default();
-    let restore = |time| {
-        let config = small_config(1, &output);
-        Running::restore(config, saved.clone(), &files.ram, true, time)
-    };
-    // A busy host can need any time for the preparation.
-    let mut left = Duration::from_secs(1);
-    let (running, max) = loop {
-        let max = now() - since + left;
-        match restore(GuestTime::Real { max }) {
-            Ok(running) => break (running, max),
-            Err(e) => assert_too_long(&e, max, now() - since),
-        }
-        left *= 2;
-        assert!(left < TIMEOUT);
-    };
-    running.wait_until_prepared();
-    wait_until("the end of the time", || now() - since > max);
-    let result = running.handle.resume(TIMEOUT);
-    assert_eq!(result, Err(OperationError::Ended));
-    let error = wait::join(running.thread, TIMEOUT).unwrap_err();
-    assert_too_long(&error, max, now() - since);
-    assert!(!running.handle.has_started());
-    assert_eq!(running.events.try_iter().collect::<Vec<_>>(), []);
-    assert_eq!(len(&output), 0);
+    unless_the_clock_steps(|| {
+        let files = Files::in_memory();
+        let saved = save_small(1, &files);
+        let since = saved_at(&saved);
+        let output = Output::default();
+        let restore = |time| {
+            let config = small_config(1, &output);
+            Running::restore(config, saved.clone(), &files.ram, true, time)
+        };
+        // A busy host can need any time for the preparation.
+        let mut left = Duration::from_secs(1);
+        let (running, max) = loop {
+            let max = now() - since + left;
+            match restore(GuestTime::Real { max }) {
+                Ok(running) => break (running, max),
+                Err(e) => assert_too_long(&e, max, now() - since),
+            }
+            left *= 2;
+            assert!(left < TIMEOUT);
+        };
+        running.wait_until_prepared();
+        wait_until("the end of the time", || now() - since > max);
+        let result = running.handle.resume(TIMEOUT);
+        assert_eq!(result, Err(OperationError::Ended));
+        let error = wait::join(running.thread, TIMEOUT).unwrap_err();
+        assert_too_long(&error, max, now() - since);
+        assert!(!running.handle.has_started());
+        assert_eq!(running.events.try_iter().collect::<Vec<_>>(), []);
+        assert_eq!(len(&output), 0);
 
-    let running = restore(ANY).unwrap();
-    running.wait_until_prepared();
-    running.handle.resume(TIMEOUT).unwrap();
-    wait_until("the guest runs", || len(&output) >= 100);
-    running.restored();
-    running.end();
+        let running = restore(ANY).unwrap();
+        running.wait_until_prepared();
+        running.handle.resume(TIMEOUT).unwrap();
+        wait_until("the guest runs", || len(&output) >= 100);
+        running.restored();
+        running.end();
+    });
 }
 
 /// Each process has slept or used the clock when an hour passes at once. Nothing of Linux may take
 /// that for a CPU that hangs.
 #[test]
 fn linux_does_not_complain_about_an_hour_that_it_has_missed() {
-    let files = Files::on_disk();
-    let guest = busy_linux::Guest::new(LINUX_RAM, false);
-    let to = SaveFiles {
-        state: &files.state,
-        ram: &files.ram,
-    };
-    guest.handle.save(&to, TIMEOUT, &|| false).unwrap();
-    assert!(guest.handle.end());
-    assert_eq!(wait::join(guest.thread, TIMEOUT).unwrap(), End::Requested);
-    let saved = SavedState::read_from_file(&files.state).unwrap();
+    unless_the_clock_steps(|| {
+        let files = Files::on_disk();
+        let guest = busy_linux::Guest::new(LINUX_RAM, false);
+        let to = SaveFiles {
+            state: &files.state,
+            ram: &files.ram,
+        };
+        guest.handle.save(&to, TIMEOUT, &|| false).unwrap();
+        assert!(guest.handle.end());
+        assert_eq!(wait::join(guest.thread, TIMEOUT).unwrap(), End::Requested);
+        let saved = SavedState::read_from_file(&files.state).unwrap();
 
-    let output = Output::default();
-    let config = busy_linux::config(LINUX_RAM, &output);
-    let state = stopped_for(&saved, HOUR);
-    let running = Running::restore(config, state, &files.ram, false, ANY).unwrap();
-    // Longer than a CPU may hang before Linux complains.
-    let start = Instant::now();
-    let mut from = 0;
-    while start.elapsed() < Duration::from_secs(25) {
-        wait_for_all_cpus(&output, from, || format!("{:?}", running.handle.result()));
-        from = len(&output);
-    }
-    assert!(running.restored().0.advanced >= HOUR);
-    running.end();
-    assert_no_problems(&text(&output, 0));
+        let output = Output::default();
+        let config = busy_linux::config(LINUX_RAM, &output);
+        let state = stopped_for(&saved, HOUR);
+        let running = Running::restore(config, state, &files.ram, false, ANY).unwrap();
+        // Longer than a CPU may hang before Linux complains.
+        let start = Instant::now();
+        let mut from = 0;
+        while start.elapsed() < Duration::from_secs(25) {
+            wait_for_all_cpus(&output, from, || format!("{:?}", running.handle.result()));
+            from = len(&output);
+        }
+        assert!(running.restored().0.advanced >= HOUR);
+        running.end();
+        assert_no_problems(&text(&output, 0));
+    });
 }
 
 /// A process that sleeps for so many seconds, and one for more.
@@ -539,49 +588,51 @@ impl Device for Reports {
 /// later.
 #[test]
 fn processes_wake_up_in_time_when_an_hour_was_missed() {
-    // Much less than an error of the hour, but more than a busy host needs.
-    const LATE: Duration = Duration::from_secs(100);
-    let config = |output: &Output, reports: &Arc<Reports>| {
-        let mut config = busy_linux::config(LINUX_RAM, output);
-        config.boot = BootSource::Kernel(Kernel {
-            image: boot::kernel(),
-            initramfs: boot::cpio("init", &boot::elf(sleeping_init())),
-            command_line: b"console=ttyS0 panic=-1".to_vec(),
-        });
-        reports.add_to(&mut config);
-        config
-    };
-    let (output, reports) = (Output::default(), Arc::<Reports>::default());
-    let running = Running::new(config(&output, &reports), |c| Machine::new(host(), c)).unwrap();
-    let begun = || reports.seen().values.map(|v| v.len()) == [1, 1];
-    wait_until("both processes begin", begun);
-    // Now both sleep.
-    let beats = reports.seen().beats;
-    wait_until("the guest runs", || reports.seen().beats > beats + 20);
-    let files = Files::on_disk();
-    let saved = running.save(&files);
-    running.end();
-    assert_no_problems(&text(&output, 0));
+    unless_the_clock_steps(|| {
+        // Much less than an error of the hour, but more than a busy host needs.
+        const LATE: Duration = Duration::from_secs(100);
+        let config = |output: &Output, reports: &Arc<Reports>| {
+            let mut config = busy_linux::config(LINUX_RAM, output);
+            config.boot = BootSource::Kernel(Kernel {
+                image: boot::kernel(),
+                initramfs: boot::cpio("init", &boot::elf(sleeping_init())),
+                command_line: b"console=ttyS0 panic=-1".to_vec(),
+            });
+            reports.add_to(&mut config);
+            config
+        };
+        let (output, reports) = (Output::default(), Arc::<Reports>::default());
+        let running = Running::new(config(&output, &reports), |c| Machine::new(host(), c)).unwrap();
+        let begun = || reports.seen().values.map(|v| v.len()) == [1, 1];
+        wait_until("both processes begin", begun);
+        // Now both sleep.
+        let beats = reports.seen().beats;
+        wait_until("the guest runs", || reports.seen().beats > beats + 20);
+        let files = Files::on_disk();
+        let saved = running.save(&files);
+        running.end();
+        assert_no_problems(&text(&output, 0));
 
-    let (output, reports) = (Output::default(), Arc::<Reports>::default());
-    let state = stopped_for(&saved, HOUR);
-    let config = config(&output, &reports);
-    let running = Running::restore(config, state, &files.ram, false, ANY).unwrap();
-    let advanced = running.restored().0.advanced;
-    assert!(advanced >= HOUR);
-    for (i, length) in SLEEPS.into_iter().enumerate() {
-        wait_until("a process wakes up", || reports.seen().values[i].len() == 2);
-        let values = &reports.seen().values[i];
-        let slept = u64::from(values[1]) << 32 | u64::from(values[0]);
-        let slept = Duration::from_nanos(slept);
-        println!("{length:?}: slept for {slept:?}, advanced by {advanced:?}");
-        // Nobody can wake up while the guest is stopped.
-        let due = length.max(advanced);
-        assert!(slept >= due, "{slept:?} {due:?}");
-        assert!(slept < due + LATE, "{slept:?} {due:?}");
-    }
-    let beats = reports.seen().beats;
-    wait_until("the guest runs", || reports.seen().beats > beats + 100);
-    running.end();
-    assert_no_problems(&text(&output, 0));
+        let (output, reports) = (Output::default(), Arc::<Reports>::default());
+        let state = stopped_for(&saved, HOUR);
+        let config = config(&output, &reports);
+        let running = Running::restore(config, state, &files.ram, false, ANY).unwrap();
+        let advanced = running.restored().0.advanced;
+        assert!(advanced >= HOUR);
+        for (i, length) in SLEEPS.into_iter().enumerate() {
+            wait_until("a process wakes up", || reports.seen().values[i].len() == 2);
+            let values = &reports.seen().values[i];
+            let slept = u64::from(values[1]) << 32 | u64::from(values[0]);
+            let slept = Duration::from_nanos(slept);
+            println!("{length:?}: slept for {slept:?}, advanced by {advanced:?}");
+            // Nobody can wake up while the guest is stopped.
+            let due = length.max(advanced);
+            assert!(slept >= due, "{slept:?} {due:?}");
+            assert!(slept < due + LATE, "{slept:?} {due:?}");
+        }
+        let beats = reports.seen().beats;
+        wait_until("the guest runs", || reports.seen().beats > beats + 100);
+        running.end();
+        assert_no_problems(&text(&output, 0));
+    });
 }
