@@ -1,0 +1,457 @@
+//! A VM with a disk that is saved and restored, with a host whose I/O the test controls (S-J3,
+//! S-J5, S-L5, S-Q9).
+
+use std::fs::File;
+use std::sync::Weak;
+use std::sync::mpsc::Receiver;
+
+use super::hook::Point;
+use super::pause::{image_with, wait_until};
+use super::restore::{Text, ended, memory_file, run_with};
+use super::*;
+use crate::blockers::{Blocker, Code};
+use crate::devices::NotStopped;
+use crate::save::{SaveError, SaveFiles, Saved};
+use crate::saved::SavedState;
+use crate::virtio::tests::disk::{Call, DIRECT, FakeHost, options, unblock_at_the_end};
+use crate::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci, WriteErrors};
+
+const TIMEOUT: Duration = Duration::from_secs(120);
+const SLOT: u8 = 2;
+/// How many sectors the guest writes, each with a request.
+const WRITES: u32 = 64;
+/// How many of them the host gets at once.
+const THREADS: usize = 8;
+
+// Writes the number n + 1 to the sector n for 64 sectors at once, and waits. Then it sends a
+// flush, and waits again. At the end it prints `D`, or `W` if a write has failed, or `F` if the
+// flush has failed.
+machine_code!(
+    write_and_flush,
+    "mov ebx, 0xe0010000", // configuration space of slot 2
+    "mov dword ptr [rbx + 0x10], 0xc0000000",
+    "mov dword ptr [rbx + 0x14], 0",
+    "mov word ptr [rbx + 4], 6", // memory and bus master
+    "mov ebx, 0xc0000000",
+    "mov byte ptr [rbx + 0x14], 3", // ACKNOWLEDGE and DRIVER
+    "mov dword ptr [rbx + 8], 0",
+    "mov dword ptr [rbx + 12], 0x200", // FLUSH
+    "mov dword ptr [rbx + 8], 1",
+    "mov dword ptr [rbx + 12], 1",   // VERSION_1
+    "mov byte ptr [rbx + 0x14], 11", // FEATURES_OK
+    "mov word ptr [rbx + 0x16], 0",
+    "mov word ptr [rbx + 0x18], 256",
+    "mov dword ptr [rbx + 0x20], 0x3000000",
+    "mov dword ptr [rbx + 0x24], 0",
+    "mov dword ptr [rbx + 0x28], 0x3010000",
+    "mov dword ptr [rbx + 0x2c], 0",
+    "mov dword ptr [rbx + 0x30], 0x3020000",
+    "mov dword ptr [rbx + 0x34], 0",
+    "mov word ptr [rbx + 0x1c], 1",
+    "mov byte ptr [rbx + 0x14], 15", // DRIVER_OK
+    "xor ecx, ecx",
+    // The place in the available ring, and the descriptors of the header, the data and the status.
+    "2: lea esi, [rcx + rcx * 2]",
+    "mov [rcx * 2 + 0x3010004], si",
+    "mov edi, esi",
+    "shl edi, 4",
+    "add edi, 0x3000000",
+    "mov eax, ecx",
+    "shl eax, 4",
+    "add eax, 0x3030000",
+    "mov dword ptr [rax], 1", // a write
+    "mov [rax + 8], ecx",
+    "mov [rdi], eax",
+    "mov dword ptr [rdi + 8], 16",
+    "mov word ptr [rdi + 12], 1",
+    "inc esi",
+    "mov [rdi + 14], si",
+    "mov eax, ecx",
+    "shl eax, 9",
+    "add eax, 0x2000000",
+    "lea edx, [rcx + 1]",
+    "mov [rax], edx",
+    "mov [rdi + 16], eax",
+    "mov dword ptr [rdi + 24], 512",
+    "mov word ptr [rdi + 28], 1",
+    "inc esi",
+    "mov [rdi + 30], si",
+    "lea eax, [rcx + 0x3031000]",
+    "mov byte ptr [rax], 0xaa",
+    "mov [rdi + 32], eax",
+    "mov dword ptr [rdi + 40], 1",
+    "mov word ptr [rdi + 44], 2",
+    "inc ecx",
+    "cmp ecx, 64",
+    "jne 2b",
+    "mov word ptr [0x3010002], 64", // the index of the available ring
+    "mfence",
+    "mov word ptr [rbx + 0x3000], 0",
+    "3: pause",
+    "cmp word ptr [0x3020002], 64", // the index of the used ring
+    "jne 3b",
+    "mov dword ptr [0x3030400], 4", // a flush
+    "mov dword ptr [0x3000c00], 0x3030400",
+    "mov dword ptr [0x3000c08], 16",
+    "mov word ptr [0x3000c0c], 1",
+    "mov word ptr [0x3000c0e], 193",
+    "mov byte ptr [0x3031040], 0xaa",
+    "mov dword ptr [0x3000c10], 0x3031040",
+    "mov dword ptr [0x3000c18], 1",
+    "mov word ptr [0x3000c1c], 2",
+    "mov word ptr [0x3010084], 192",
+    "mov word ptr [0x3010002], 65",
+    "mfence",
+    "mov word ptr [rbx + 0x3000], 0",
+    "4: pause",
+    "cmp word ptr [0x3020002], 65",
+    "jne 4b",
+    "mov al, 0x44",
+    "xor ecx, ecx",
+    "5: cmp byte ptr [rcx + 0x3031000], 0",
+    "je 6f",
+    "mov al, 0x57",
+    "6: inc ecx",
+    "cmp ecx, 64",
+    "jne 5b",
+    "cmp byte ptr [0x3031040], 0",
+    "je 7f",
+    "mov al, 0x46",
+    "7: mov edx, 0x3f8",
+    "out dx, al",
+    "8: pause",
+    "jmp 8b",
+);
+
+/// What the test sees of the VMs of a machine.
+#[derive(Clone, Default)]
+struct View {
+    text: Text,
+    /// How many calls the host has had when each VM was created.
+    creations: Arc<Mutex<Vec<usize>>>,
+    /// The device of the newest VM.
+    device: Arc<Mutex<Weak<VirtioPci>>>,
+}
+
+fn with_disk(host: &Arc<FakeHost>, disk: &Disk) -> (Config, View) {
+    let view = View::default();
+    let mut config = config(&image_with(write_and_flush()), b"");
+    config.ram_allocation = RamAllocation::OnDemand;
+    config.serial = Box::new(view.text.clone());
+    config.add_devices = {
+        let (host, disk) = (Arc::clone(host), disk.clone());
+        let view = view.clone();
+        Box::new(move |vm, root, _| {
+            view.creations.lock().unwrap().push(host.lock().calls.len());
+            let thread = DeviceThread::new()?;
+            let device = VirtioPci::disk(vm, &thread, &disk)?;
+            *view.device.lock().unwrap() = Arc::downgrade(&device);
+            root.add(SLOT, device)?;
+            Ok(())
+        })
+    };
+    (config, view)
+}
+
+type RunResult = Receiver<(Machine, Result<End, MachineError>)>;
+
+/// A machine that runs, and what its guest has printed.
+struct Running {
+    handle: MachineHandle,
+    result: RunResult,
+    view: View,
+}
+
+impl Running {
+    fn new(host: &Arc<FakeHost>, disk: &Disk) -> Self {
+        let (config, view) = with_disk(host, disk);
+        let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        Self::with(machine, view, Point::Begun, |_| {})
+    }
+
+    fn with(
+        machine: Machine,
+        view: View,
+        point: Point,
+        act: impl FnOnce(&MachineHandle) + Send + 'static,
+    ) -> Self {
+        Self {
+            handle: machine.handle(),
+            result: run_with(machine, point, act),
+            view,
+        }
+    }
+
+    /// Waits until the guest has printed this.
+    #[track_caller]
+    fn wait_for(&self, expected: &str) {
+        wait_until("the guest has all results", || {
+            self.view.text.len() >= expected.len()
+        });
+        assert_eq!(&*self.view.text.0.lock().unwrap(), expected.as_bytes());
+    }
+
+    fn end(self) {
+        assert!(self.handle.end());
+        ended(&self.result);
+    }
+}
+
+struct Files {
+    state: File,
+    ram: File,
+}
+
+impl Files {
+    fn new() -> Self {
+        Self {
+            state: memory_file(),
+            ram: memory_file(),
+        }
+    }
+
+    fn save(&self, handle: &MachineHandle, limit: Duration) -> Result<Saved, SaveError> {
+        let files = SaveFiles {
+            state: &self.state,
+            ram: &self.ram,
+        };
+        handle.save(&files, limit, &|| false)
+    }
+
+    fn restore(&self, config: Config) -> Result<Machine, MachineError> {
+        let saved = SavedVm {
+            state: SavedState::read_from_file(&self.state).unwrap(),
+            ram: &self.ram,
+            waits: false,
+        };
+        Machine::restore(Host::open().unwrap(), config, saved, &|| false)
+    }
+}
+
+fn wait_for_writes(host: &FakeHost) {
+    wait_until("the host has writes", || host.lock().blocked == THREADS);
+}
+
+/// All writes reached the disk once, and nothing is left but the flushes.
+#[track_caller]
+fn assert_written_once(host: &FakeHost) {
+    let mut calls = host.calls();
+    calls.retain(|&call| call != Call::Flush);
+    calls.sort_unstable_by_key(|call| match call {
+        Call::Write(position, _) => *position,
+        other => panic!("{other:?}"),
+    });
+    let expected: Vec<_> = (0..WRITES)
+        .map(|n| Call::Write(u64::from(n) * 512, 512))
+        .collect();
+    assert_eq!(calls, expected);
+    let content = host.content();
+    for n in 0..WRITES {
+        let place = n as usize * 512;
+        assert_eq!(content[place..][..4], (n + 1).to_le_bytes());
+    }
+}
+
+/// Saves a VM whose guest has sent all writes, after the host has done only the first ones. The VM
+/// is paused then.
+fn save_during_writes(host: &Arc<FakeHost>) -> (Running, Files) {
+    let _unblock = unblock_at_the_end(host);
+    host.block();
+    let running = Running::new(host, &host.disk(options()));
+    wait_for_writes(host);
+    let files = Files::new();
+    thread::scope(|scope| {
+        let save = scope.spawn(|| files.save(&running.handle, TIMEOUT).unwrap());
+        // From then on, the device takes no other request.
+        let device = running.view.device.lock().unwrap().upgrade().unwrap();
+        wait_until("the devices stop", || device.io_for_test().wants_end());
+        drop(device);
+        host.unblock();
+        save.join().unwrap();
+    });
+    assert_eq!(host.lock().calls.len(), THREADS);
+    (running, files)
+}
+
+/// The same, and the VM has ended.
+fn files_during_writes(host: &Arc<FakeHost>) -> Files {
+    let (running, files) = save_during_writes(host);
+    running.end();
+    assert_eq!(host.lock().calls.len(), THREADS);
+    files
+}
+
+#[test]
+fn a_restored_vm_does_the_writes_that_are_left() {
+    let host = FakeHost::new(DIRECT);
+    let files = files_during_writes(&host);
+    let (config, view) = with_disk(&host, &host.disk(options()));
+    let machine = files.restore(config).unwrap();
+    let calls = host.lock().calls.len();
+    assert_eq!(calls, THREADS, "the disk was used before the start");
+    let running = Running::with(machine, view, Point::Announced, |_| {});
+    running.wait_for("D");
+    assert_written_once(&host);
+    running.end();
+}
+
+/// Who gives a VM up during its start can continue with the old one, so the disk must not change.
+/// This is also true for a reset, after which the guest begins again.
+#[test]
+fn a_vm_that_ends_or_is_reset_during_its_start_writes_nothing() {
+    for (point, resets) in [
+        (Point::Starting, false),
+        (Point::Announced, false),
+        (Point::Starting, true),
+        (Point::Announced, true),
+    ] {
+        println!("{point:?} {resets}");
+        let host = FakeHost::new(DIRECT);
+        let files = files_during_writes(&host);
+        let (config, view) = with_disk(&host, &host.disk(options()));
+        let machine = files.restore(config).unwrap();
+        let running = Running::with(machine, view.clone(), point, move |handle| {
+            if resets {
+                assert_eq!(handle.reset(), Ok(1));
+            } else {
+                assert!(handle.end());
+            }
+        });
+        if resets {
+            // The writes of the new guest come after the creation of its VM.
+            running.wait_for("D");
+            assert_eq!(*view.creations.lock().unwrap(), [THREADS; 2]);
+            running.end();
+        } else {
+            ended(&running.result);
+            assert_eq!(view.text.len(), 0);
+            assert_eq!(host.lock().calls.len(), THREADS);
+            // The data is still complete, so another VM can do the rest.
+            let (config, view) = with_disk(&host, &host.disk(options()));
+            let machine = files.restore(config).unwrap();
+            let running = Running::with(machine, view, Point::Begun, |_| {});
+            running.wait_for("D");
+            assert_written_once(&host);
+            running.end();
+        }
+    }
+}
+
+/// The VM and its I/O continue if the disk is too slow for the save.
+#[test]
+fn a_slow_disk_ends_a_save_and_not_the_vm() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    host.block();
+    let running = Running::new(&host, &host.disk(options()));
+    wait_for_writes(&host);
+    let files = Files::new();
+    for _ in 0..2 {
+        // Longer than a pause of the vCPUs on a busy host. If it is still too short, the save has
+        // failed before it reached the disk.
+        let mut limit = Duration::from_millis(100);
+        let devices = loop {
+            match files.save(&running.handle, limit).unwrap_err() {
+                SaveError::Devices(NotStopped::Unfinished(devices)) => break devices,
+                error => assert!(limit < TIMEOUT, "{error}"),
+            }
+            limit *= 2;
+        };
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].slot, SLOT);
+        assert!(devices[0].since.is_some());
+        assert_eq!(running.handle.state(), VmState::Running);
+        let state = SavedState::read_from_file(&files.state);
+        assert!(state.is_err(), "there is a state");
+    }
+    assert_eq!(host.lock().blocked, THREADS);
+    host.unblock();
+    running.wait_for("D");
+    assert_written_once(&host);
+    // Then a save is possible.
+    files.save(&running.handle, TIMEOUT).unwrap();
+    running.end();
+}
+
+/// Requests that wait for the operator would be lost, or the guest would wait forever.
+#[test]
+fn a_disk_that_waits_for_the_operator_prevents_a_save() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions {
+        write_errors: WriteErrors::Wait,
+        ..options()
+    });
+    host.lock().full = true;
+    let running = Running::new(&host, &disk);
+    wait_until("the disk waits", || disk.is_waiting());
+    let files = Files::new();
+    let error = files.save(&running.handle, TIMEOUT).unwrap_err();
+    let SaveError::Blocked(blockers) = error else {
+        panic!("{error}");
+    };
+    let is_expected = |b: &Blocker| b.code == Code::FailedIoHeld && b.slot == Some(SLOT);
+    assert!(
+        blockers.len() == 1 && is_expected(&blockers[0]),
+        "{blockers:?}"
+    );
+    assert_eq!(running.handle.state(), VmState::Running);
+    host.lock().full = false;
+    // Some writes can still fail with the old error, and wait again.
+    wait_until("nothing waits", || {
+        disk.retry();
+        running.view.text.len() > 0
+    });
+    running.wait_for("D");
+    files.save(&running.handle, TIMEOUT).unwrap();
+    running.end();
+}
+
+/// The disk of the new host is healthy, but what was lost before the save stays lost. The guest
+/// learns that again after each reset.
+#[test]
+fn a_failed_flush_survives_the_restore_and_the_resets() {
+    let host = FakeHost::new(DIRECT);
+    host.lock().flush_errors.push_back(libc::EIO);
+    let running = Running::new(&host, &host.disk(options()));
+    running.wait_for("F");
+    let files = Files::new();
+    files.save(&running.handle, TIMEOUT).unwrap();
+    running.end();
+    host.calls();
+
+    let disk = host.disk(options());
+    let (config, view) = with_disk(&host, &disk);
+    let machine = files.restore(config).unwrap();
+    assert_eq!(disk.flush_error(), None, "the restore can still fail");
+    let running = Running::with(machine, view, Point::Begun, |_| {});
+    wait_until("the VM runs", || running.handle.state() == VmState::Running);
+    for (resets, text) in (1..).zip(["F", "FF", "FFF"]) {
+        assert_eq!(running.handle.reset(), Ok(resets));
+        running.wait_for(text);
+        // The disk is never asked again, and the writes themselves succeed.
+        assert!(!host.lock().calls.contains(&Call::Flush));
+        assert_written_once(&host);
+    }
+    assert!(disk.flush_error().is_some());
+    running.end();
+}
+
+/// The guest has done nothing, and the old VM continues with the same disk.
+#[test]
+fn a_restore_with_another_disk_changes_nothing() {
+    let host = FakeHost::new(DIRECT);
+    let (running, files) = save_during_writes(&host);
+    let grown = host.disk(options());
+    grown.set_size_for_test(256 * 512 + 512);
+    let (config, view) = with_disk(&host, &grown);
+    let error = files.restore(config).unwrap_err();
+    let expected = "the size of the disk differs: it was 131072 bytes when the VM was saved, and \
+                    is 131584 bytes now";
+    assert!(error.to_string().contains(expected), "{error}");
+    assert_eq!(view.text.len(), 0);
+    assert_eq!(host.lock().calls.len(), THREADS);
+    running.handle.resume(TIMEOUT).unwrap();
+    running.wait_for("D");
+    assert_written_once(&host);
+    running.end();
+}

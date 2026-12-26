@@ -6,6 +6,7 @@
 
 mod host;
 mod pool;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -18,13 +19,18 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
 use super::in_flight::{FailedIo, IoInFlight, Steps};
-use super::{Backend, Description, Fault, IoTracker, QueueLimits, Queues, Signal, Turn, VirtioPci};
+use super::{
+    Backend, BackendState, Description, Fault, IoTracker, QueueLimits, Queues, RegistersState,
+    Signal, Turn, VirtioPci,
+};
 use crate::host_work::WaitCause;
-use crate::pci::{FailureReporter, SlowOperations};
+use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
 use crate::virtqueue::{Batch, Completion, DataBudget, Request, Taken, Written};
 pub(super) use host::Alignment;
 use pool::{Buffer, End, Job, Pool, Work};
 pub(super) use pool::{Storage, THREADS};
+pub use state::DiskState;
+use state::FlushError;
 
 /// Unit of all positions and lengths in requests and in the configuration.
 const SECTOR: u64 = 512;
@@ -264,7 +270,8 @@ fn sectors(size: u64, logical_block: u32) -> Result<u64, DiskError> {
 ///
 /// After a failed flush the guest gets an error, and what it wrote before can be lost. From then
 /// on, every flush fails, also after a reset of the VM, and so does every write of a guest that
-/// does not know flushes (S-J3). Only a new value for the file ends that.
+/// does not know flushes (S-J3). Only a new value for the file ends that, unless it is for a VM
+/// that is restored: the saved state has the failure too.
 #[derive(Clone)]
 pub struct Disk(Arc<Inner>);
 
@@ -279,7 +286,7 @@ struct Inner {
     capacity: AtomicU64,
     /// The error of the first flush that failed. The host reports it only once, so a later
     /// flush could succeed although data is lost.
-    flush_error: OnceLock<String>,
+    flush_error: OnceLock<FlushError>,
     /// The device of the newest VM.
     device: Mutex<Device>,
 }
@@ -302,6 +309,8 @@ impl fmt::Debug for Disk {
 }
 
 impl Disk {
+    pub(super) const DEVICE_TYPE: u16 = 2;
+
     /// Checks a file. It must be open with `O_DIRECT`, only for reading if the disk is
     /// read-only, and otherwise for reading and writing.
     ///
@@ -391,7 +400,7 @@ impl Disk {
     /// Why a flush has failed. From then on, the disk does not promise the guest any more that
     /// something is durable. `None` if all flushes were successful.
     pub fn flush_error(&self) -> Option<&str> {
-        self.0.flush_error.get().map(String::as_str)
+        self.0.flush_error.get().map(FlushError::text)
     }
 
     /// Tells the guest the new size of the file, after the operator has enlarged it. Returns the
@@ -400,6 +409,11 @@ impl Disk {
     /// After an error, the guest keeps the old size.
     pub fn update_size(&self) -> Result<u64, DiskError> {
         self.set_size(host::size(self.0.file.as_fd())?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_size_for_test(&self, size: u64) {
+        self.set_size(size).unwrap();
     }
 
     pub(super) fn set_size(&self, size: u64) -> Result<u64, DiskError> {
@@ -460,7 +474,7 @@ impl Disk {
             features |= feature::READ_ONLY;
         }
         Description {
-            device_type: 2,
+            device_type: Self::DEVICE_TYPE,
             // A controller for mass storage, for SCSI. There is no code for virtio.
             class: [1, 0, 0],
             features,
@@ -958,7 +972,7 @@ impl Work for DiskIo {
         if let Err(error) = &result {
             self.report(format!("cannot {} the disk: {error}", Operation::Flush));
             // Nobody else can have set it, because the flushes come one after another.
-            let _ = disk.flush_error.set(error.to_string());
+            let _ = disk.flush_error.set(FlushError::new(error));
         }
         result.is_ok()
     }
@@ -1007,6 +1021,9 @@ struct Blk {
     budget: Arc<DataBudget>,
     /// The guest does not know flushes.
     durable: bool,
+    /// The error of a flush that has failed before the VM was restored. The disk gets it only when
+    /// the state of all devices was good, so that wrong data leave nothing behind.
+    restored_failure: Option<u32>,
 }
 
 impl Blk {
@@ -1027,6 +1044,7 @@ impl Blk {
             // guest. So nothing ever waits.
             budget: DataBudget::new(u64::MAX, move || signal.send()),
             durable: true,
+            restored_failure: None,
         })
     }
 
@@ -1061,6 +1079,10 @@ impl Backend for Blk {
 
     fn connect(&mut self, failures: &FailureReporter) {
         let _ = self.io.failures.set(failures.clone());
+        if let Some(error) = self.restored_failure.take() {
+            self.io.disk.set_flush_error(error);
+            self.io.report_lost_data();
+        }
     }
 
     fn start(&mut self, features: u64, _: &mut SlowOperations) -> io::Result<()> {
@@ -1106,5 +1128,27 @@ impl Backend for Blk {
         self.durable = true;
         // The failed requests are gone.
         self.io.continues();
+    }
+
+    fn state(&self) -> Option<BackendState> {
+        Some(BackendState::Disk(self.io.disk.state()))
+    }
+
+    fn check_state(
+        &self,
+        registers: &RegistersState,
+        state: &BackendState,
+    ) -> Result<(), DeviceNotRestored> {
+        match state {
+            BackendState::Disk(state) => self.io.disk.check_state(registers, state),
+            BackendState::Empty => Err(DeviceNotRestored::OtherKind),
+        }
+    }
+
+    fn set_state(&mut self, state: &BackendState) -> Result<(), DeviceNotRestored> {
+        if let BackendState::Disk(state) = state {
+            self.restored_failure = state.flush_error;
+        }
+        Ok(())
     }
 }

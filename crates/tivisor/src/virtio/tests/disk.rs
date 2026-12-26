@@ -3,6 +3,7 @@
 mod flushes;
 mod long;
 mod long_in_vm;
+mod saved;
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -21,28 +22,28 @@ const SECTORS: u64 = 256;
 const FLUSH_FEATURE: u64 = 1 << 9;
 
 const READ: u32 = 0;
-pub(in crate::virtio) const WRITE: u32 = 1;
-pub(in crate::virtio) const FLUSH: u32 = 4;
+pub(crate) const WRITE: u32 = 1;
+pub(crate) const FLUSH: u32 = 4;
 const GET_ID: u32 = 8;
 const DISCARD: u32 = 11;
 const WRITE_ZEROES: u32 = 13;
 
-pub(in crate::virtio) const OK: u8 = 0;
-pub(in crate::virtio) const IO_ERROR: u8 = 1;
+pub(crate) const OK: u8 = 0;
+pub(crate) const IO_ERROR: u8 = 1;
 const UNSUPPORTED: u8 = 2;
 
 /// What the host was asked to do, with the position and the length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::virtio) enum Call {
+pub(crate) enum Call {
     Read(u64, u64),
     Write(u64, u64),
     Flush,
     Zero(u64, u64, Unmap),
     Discard(u64, u64),
 }
-pub(in crate::virtio) type Unmap = bool;
+pub(crate) type Unmap = bool;
 
-pub(in crate::virtio) struct Medium {
+pub(crate) struct Medium {
     /// The kernel's number of the last thread that made a call.
     thread: libc::pid_t,
     /// What a read returns.
@@ -50,18 +51,18 @@ pub(in crate::virtio) struct Medium {
     /// What is left after a power failure.
     durable: Vec<u8>,
     /// All calls that began to have an effect.
-    pub(in crate::virtio) calls: Vec<Call>,
+    pub(crate) calls: Vec<Call>,
     /// Calls that wait for `open`.
-    pub(in crate::virtio) blocked: usize,
+    pub(crate) blocked: usize,
     /// The calls that do not end yet.
     waits: fn(Call) -> bool,
     /// How many of them end anyway.
     passes: usize,
     /// The errors of the next calls, except for flushes. `None` for success.
     errors: VecDeque<Option<libc::c_int>>,
-    flush_errors: VecDeque<libc::c_int>,
+    pub(crate) flush_errors: VecDeque<libc::c_int>,
     /// Error of every write until the operator removes the reason.
-    pub(in crate::virtio) full: bool,
+    pub(crate) full: bool,
     /// Most bytes for one call.
     longest: usize,
     writes: usize,
@@ -74,16 +75,16 @@ pub(in crate::virtio) struct Medium {
 }
 
 /// The host. Its cache loses everything at a power failure that was not flushed.
-pub(in crate::virtio) struct FakeHost {
+pub(crate) struct FakeHost {
     medium: Mutex<Medium>,
     changed: Condvar,
     alignment: Alignment,
     /// What the device thread does after it has passed on a request.
-    pub(in crate::virtio) request_begun: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    pub(crate) request_begun: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl FakeHost {
-    pub(in crate::virtio) fn new(alignment: Alignment) -> Arc<Self> {
+    pub(crate) fn new(alignment: Alignment) -> Arc<Self> {
         let content: Vec<_> = (0..SECTORS * 512).map(|i| (i / 512 + i) as u8).collect();
         Arc::new(Self {
             medium: Mutex::new(Medium {
@@ -110,13 +111,13 @@ impl FakeHost {
         })
     }
 
-    pub(in crate::virtio) fn lock(&self) -> std::sync::MutexGuard<'_, Medium> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Medium> {
         // A test that fails with this lock must not cause more failures in the other threads.
         self.medium.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A copy, so that a comparison that fails does not hold the lock.
-    fn content(&self) -> Vec<u8> {
+    pub(crate) fn content(&self) -> Vec<u8> {
         self.lock().content.clone()
     }
 
@@ -124,7 +125,7 @@ impl FakeHost {
         self.lock().durable.clone()
     }
 
-    pub(in crate::virtio) fn disk(self: &Arc<Self>, options: DiskOptions) -> Disk {
+    pub(crate) fn disk(self: &Arc<Self>, options: DiskOptions) -> Disk {
         let file = File::open("/dev/null").unwrap().into();
         self.disk_with_file(file, options)
     }
@@ -134,20 +135,20 @@ impl FakeHost {
         Disk::with_storage(file, storage, SECTORS * 512, self.alignment, options).unwrap()
     }
 
-    pub(in crate::virtio) fn block(&self) {
+    pub(crate) fn block(&self) {
         self.block_only(|_| true);
     }
 
-    pub(in crate::virtio) fn block_flushes(&self) {
+    pub(crate) fn block_flushes(&self) {
         self.block_only(|call| call == Call::Flush);
     }
 
-    pub(in crate::virtio) fn unblock(&self) {
+    pub(crate) fn unblock(&self) {
         self.block_only(|_| false);
     }
 
     /// Lets one blocked call end.
-    pub(in crate::virtio) fn end_one(&self) {
+    pub(crate) fn end_one(&self) {
         self.lock().passes += 1;
         self.changed.notify_all();
     }
@@ -158,7 +159,7 @@ impl FakeHost {
         self.changed.notify_all();
     }
 
-    pub(in crate::virtio) fn calls(&self) -> Vec<Call> {
+    pub(crate) fn calls(&self) -> Vec<Call> {
         std::mem::take(&mut self.lock().calls)
     }
 
@@ -291,7 +292,7 @@ impl Storage for FakeHost {
     }
 }
 
-pub(in crate::virtio) const DIRECT: Alignment = Alignment {
+pub(crate) const DIRECT: Alignment = Alignment {
     memory: 512,
     offset: 512,
 };
@@ -306,7 +307,7 @@ fn machine(disks: &[&Disk]) -> (Machine, Devices) {
 }
 
 /// Lets blocked I/O end, also if the test fails. Otherwise the end of the test would wait.
-pub(in crate::virtio) fn unblock_at_the_end(host: &Arc<FakeHost>) -> impl Drop + use<> {
+pub(crate) fn unblock_at_the_end(host: &Arc<FakeHost>) -> impl Drop + use<> {
     let host = Arc::clone(host);
     OnDrop(move || host.unblock())
 }
@@ -431,7 +432,7 @@ fn ranges(ranges: &[(u64, u32, u32)]) -> Vec<u8> {
     bytes.collect()
 }
 
-pub(in crate::virtio) fn options() -> DiskOptions {
+pub(crate) fn options() -> DiskOptions {
     DiskOptions {
         write_errors: WriteErrors::Report,
         ..DiskOptions::default()

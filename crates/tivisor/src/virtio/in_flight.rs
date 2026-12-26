@@ -183,7 +183,7 @@ impl IoTracker {
 
     /// Whether the I/O should end soon ([`Steps::continues`]).
     #[cfg(test)]
-    pub(super) fn wants_end(&self) -> bool {
+    pub(crate) fn wants_end(&self) -> bool {
         self.lock().wants_end()
     }
 

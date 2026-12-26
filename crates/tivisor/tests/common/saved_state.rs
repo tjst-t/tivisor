@@ -20,7 +20,7 @@ use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr, VcpuState};
 use tivisor::virtio::{
-    BackendState, Position, QueueRegistersState, QueueState, RegistersState, VirtioState,
+    BackendState, DiskState, Position, QueueRegistersState, QueueState, RegistersState, VirtioState,
 };
 
 /// The vector of the interrupt that waits for its EOI.
@@ -215,6 +215,7 @@ pub fn virtio() -> VirtioState {
             generation: 0x4d,
             generation_read: true,
         },
+        config_changed: false,
         running: true,
         rings: vec![
             Some(QueueState {
@@ -273,12 +274,25 @@ pub fn pci(slots: &[u8]) -> PciState {
     }
 }
 
-/// Everything about a VM with two devices.
+/// Makes the last device a disk with a failed flush.
+fn add_disk(configuration: &mut Configuration, pci: &mut PciState) {
+    configuration.devices.last_mut().unwrap().kind = DeviceKind::VirtioDisk;
+    let DeviceState::Virtio(state) = &mut pci.functions.last_mut().unwrap().device else {
+        unreachable!("all others are virtio devices");
+    };
+    state.config_changed = true;
+    state.backend = BackendState::Disk(DiskState {
+        id: vec![0x64, 0x65, 0x66],
+        flush_error: Some(0x0102_0304),
+    });
+}
+
+/// Everything about a VM with two devices, the last of which is a disk.
 pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
     let slots = [1, 31];
     let topology = Topology::one_package(vcpus);
     let cpuid: Vec<_> = (0..leaves).map(entry).collect();
-    let configuration = Configuration {
+    let mut configuration = Configuration {
         topology,
         vcpus: vec![VcpuConfiguration { cpuid }; vcpus as usize],
         addresses: AddressMap::direct_boot(ram, 46).unwrap(),
@@ -293,6 +307,8 @@ pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
             serial_number: SerialNumber::new("S/N 1"),
         },
     };
+    let mut pci = pci(&slots);
+    add_disk(&mut configuration, &mut pci);
     Contents {
         configuration,
         vcpus: (0..vcpus).map(vcpu).collect(),
@@ -301,6 +317,6 @@ pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
         rtc: rtc(),
         power: power(),
         serial: serial(),
-        pci: pci(&slots),
+        pci,
     }
 }

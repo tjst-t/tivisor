@@ -4,6 +4,7 @@
 use super::super::registers::DEVICE;
 use super::stops::{Guest, RUNNING, assert_quiet, assert_quiet_during, two_devices};
 use super::*;
+use crate::device_state::InvalidState;
 use crate::devices::NotStopped;
 use crate::pci::{DeviceNotRestored, DeviceState, PciFunction, PciNotSaved};
 use crate::virtqueue::Random;

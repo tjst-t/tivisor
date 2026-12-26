@@ -1,7 +1,7 @@
 //! Tests with the PCI bus, the control thread and the device thread, but without a VM. The
 //! test takes the place of the vCPUs and the driver.
 
-pub(super) mod disk;
+pub(crate) mod disk;
 mod faults;
 mod machine;
 mod moves;
@@ -843,7 +843,7 @@ impl Backend for Disk {
         supported.then_some(BackendState::Empty)
     }
 
-    fn set_state(&mut self, state: &BackendState) -> Result<(), InvalidState> {
+    fn set_state(&mut self, state: &BackendState) -> Result<(), DeviceNotRestored> {
         self.state.enter("set_state");
         assert_eq!(*state, BackendState::Empty);
         Ok(())

@@ -49,18 +49,17 @@ mod registers;
 mod rng;
 mod state;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod thread;
 
 use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use crate::device_state::InvalidState;
-use crate::pci::{FailureReporter, SlowOperations};
+use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
 use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, Violation};
 
-pub use blk::{Disk, DiskError, DiskOptions, WriteErrors};
+pub use blk::{Disk, DiskError, DiskOptions, DiskState, WriteErrors};
 use in_flight::EndedIo;
 pub(crate) use in_flight::IoTracker;
 pub use net::{Nic, NicError, NicOptions, NicStatistics, OffloadLimit};
@@ -239,13 +238,31 @@ pub(crate) trait Backend: Send {
         None
     }
 
+    /// Whether the device can continue with a state. This is called before everything else, so
+    /// that the error tells what is different, such as the size of a disk. The other checks would
+    /// only find that the registers are not possible for this device.
+    ///
+    /// Nothing in `registers` was checked yet. They already have the changes of the device
+    /// configuration that the driver does not know yet.
+    fn check_state(
+        &self,
+        registers: &RegistersState,
+        state: &BackendState,
+    ) -> Result<(), DeviceNotRestored> {
+        let _ = registers;
+        match state {
+            BackendState::Empty => Ok(()),
+            BackendState::Disk(_) => Err(DeviceNotRestored::OtherKind),
+        }
+    }
+
     /// Continues with a state in a new VM, after [`Self::start`] if the device was running.
     /// Nothing may begin before the next call of [`Self::process`]. An error ends the restore.
     ///
     /// As in [`Self::start`], the old VM can still run and use the same disk or network. So this
     /// must not change anything on the host either.
-    fn set_state(&mut self, state: &BackendState) -> Result<(), InvalidState> {
-        let BackendState::Empty = state;
+    fn set_state(&mut self, state: &BackendState) -> Result<(), DeviceNotRestored> {
+        let _ = state;
         Ok(())
     }
 }

@@ -29,7 +29,7 @@ machine_code!(
 );
 
 #[derive(Clone, Default)]
-struct Text(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Text(pub(super) Arc<Mutex<Vec<u8>>>);
 
 impl Write for Text {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -42,7 +42,7 @@ impl Write for Text {
 }
 
 impl Text {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.0.lock().unwrap().len()
     }
 
@@ -60,7 +60,7 @@ fn letters_config(text: &Text) -> Config {
     config
 }
 
-fn memory_file() -> File {
+pub(super) fn memory_file() -> File {
     // SAFETY: the name is a valid string, and the result is a new descriptor.
     unsafe {
         let fd = libc::memfd_create(c"saved".as_ptr(), libc::MFD_CLOEXEC);
@@ -119,7 +119,7 @@ fn restoring(waits: bool) -> Restoring {
 }
 
 /// Runs the machine, and calls `act` when its thread reaches the point.
-fn run_with(
+pub(super) fn run_with(
     mut machine: Machine,
     point: Point,
     act: impl FnOnce(&MachineHandle) + Send + 'static,
@@ -137,7 +137,7 @@ fn run_with(
 
 /// The machine, after the operator has ended it.
 #[track_caller]
-fn ended(result: &Receiver<(Machine, Result<End, MachineError>)>) -> Machine {
+pub(super) fn ended(result: &Receiver<(Machine, Result<End, MachineError>)>) -> Machine {
     let (machine, result) = result.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(result.unwrap(), End::Requested);
     machine

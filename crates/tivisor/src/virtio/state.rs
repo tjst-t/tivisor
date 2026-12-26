@@ -3,6 +3,7 @@
 //! It is taken while the device is stopped, so no I/O is in flight, and all data and status
 //! bytes are in RAM. What the guest can still wait for is in [`VirtioState::rings`].
 
+use super::blk::DiskState;
 use super::registers::{MAX_QUEUES, RegistersState};
 use crate::msix::{MAX_VECTORS, MsixVector};
 use crate::pci::SLOTS;
@@ -16,6 +17,9 @@ use crate::virtqueue::{MAX_QUEUE_SIZE, QueueState};
 pub struct VirtioState {
     /// The registers.
     pub registers: RegistersState,
+    /// Whether the device configuration has changed while the device was stopped. The driver
+    /// does not know it yet, and learns it when the device continues.
+    pub config_changed: bool,
     /// Whether the device has begun to use its queues. If the driver has set DRIVER_OK and this
     /// is false, the start still waits, for example for the bus master bit.
     pub running: bool,
@@ -43,6 +47,7 @@ const _: () = {
 
 record!(VirtioState {
     registers: RegistersState,
+    config_changed: bool,
     running: bool,
     rings: Vec<Option<QueueState>> [MAX_QUEUES],
     vectors: Vec<MsixVector> [MAX_SAVED_VECTORS],
@@ -55,8 +60,11 @@ record!(VirtioState {
 pub enum BackendState {
     /// The device has nothing more to save.
     Empty,
+    /// Of a disk.
+    Disk(DiskState),
 }
 
 codes!(BackendState: u16 as "the kind of the state of a virtio device" {
     Empty = 1,
+    Disk(state: DiskState) = 2,
 });

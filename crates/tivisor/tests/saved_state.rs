@@ -17,7 +17,7 @@ use tivisor::saved::{
 };
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr};
-use tivisor::virtio::VirtioState;
+use tivisor::virtio::{BackendState, DiskState, VirtioState};
 
 #[path = "common/saved_state.rs"]
 mod example;
@@ -243,7 +243,7 @@ fn the_configuration_has_the_documented_bytes() {
         content.push(kind);
     }
     u32s(&mut content, &[2]);
-    content.extend([1, 1, 0, 31, 1, 0]);
+    content.extend([1, 1, 0, 31, 2, 0]);
     // The first three fields of the UUID are not little-endian here.
     content.push(1);
     content.extend([0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8]);
@@ -257,7 +257,7 @@ fn the_configuration_has_the_documented_bytes() {
     let id = state.id.to_string();
     data.extend((0..16).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()));
     data.extend([0; 8]);
-    data.extend([1, 0, 2, 0]);
+    data.extend([1, 0, 3, 0]);
     u32s(&mut data, &[content.len() as u32]);
     data.extend(content);
     let written = state.to_bytes().unwrap();
@@ -380,6 +380,8 @@ fn the_other_sections_have_the_documented_bytes() {
         }
         pci.u8s(&[0x48]).u32s(&[4]).u8s(&[0x49, 0x4a, 0x4b, 0x4c]);
         pci.u8s(&[0x4d, 1]);
+        // Whether the driver does not know the configuration yet.
+        pci.u8s(&[u8::from(slot == 31)]);
         // Whether it runs, and what the queues have besides the RAM.
         pci.u8s(&[1]).u32s(&[2]);
         pci.u8s(&[1]).u16s(&[0x5152, 0x5354]);
@@ -392,7 +394,13 @@ fn the_other_sections_have_the_documented_bytes() {
             .u32s(&[0x797a_7b7c])
             .u8s(&[1, 0]);
         pci.u64s(&[1]).u32s(&[2]).u8s(&[0, 1]);
-        pci.u16s(&[1]);
+        // The state of the kind of device: nothing, or that of a disk.
+        if slot == 1 {
+            pci.u16s(&[1]);
+        } else {
+            pci.u16s(&[2]).u32s(&[3]).u8s(b"def");
+            pci.u8s(&[1]).u32s(&[0x0102_0304]);
+        }
     }
     expect(8, &pci);
 }
@@ -558,6 +566,12 @@ fn impossible_states_are_neither_written_nor_read() {
     };
     wrong("pci", &|c| device(c, &ended), "32768 are the limit");
 
+    let id = |v: &mut VirtioState| {
+        let (id, flush_error) = (vec![1; 21], None);
+        v.backend = BackendState::Disk(DiskState { id, flush_error });
+    };
+    wrong("pci", &|c| device(c, &id), "20 are the limit");
+
     // The same checks in data. The offsets are in the content of the section.
     let data = valid.to_bytes().unwrap();
     for (number, at, value) in [
@@ -660,7 +674,7 @@ fn other_versions_are_named() {
         FormatError::SectionVersion {
             section: "configuration",
             found: 4,
-            supported: 2
+            supported: 3
         }
     );
     assert!(error.to_string().contains("version 4"), "{error}");
@@ -809,7 +823,7 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
     );
     assert_eq!(read_with(&|d| d[devices + 3] = 1), value(device));
     assert_eq!(
-        read_with(&|d| d[devices + 1] = 2),
+        read_with(&|d| d[devices + 1] = 3),
         value("the kind of a device")
     );
     // Values that mean that there is no UUID.

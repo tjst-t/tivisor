@@ -1,0 +1,331 @@
+//! Linux writes to a disk all the time, while it is saved and restored again and again (S-Q9).
+//!
+//! `cargo test` runs a short version. To run the long one:
+//!
+//! ```text
+//! cargo test --test restore_disk -- --ignored --nocapture
+//! ```
+
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+use tivisor::control::Event;
+use tivisor::host::Host;
+use tivisor::linux::Kernel;
+use tivisor::machine::{BootSource, Config, End, Machine, MachineError, SavedVm};
+use tivisor::pci::PciNotRestored;
+use tivisor::restore::VmNotRestored;
+use tivisor::save::SaveFiles;
+use tivisor::saved::{DeviceKind, SavedState};
+use tivisor::topology::Topology;
+use tivisor::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci, WriteErrors};
+
+#[macro_use]
+mod common;
+#[path = "common/boot.rs"]
+mod boot;
+#[path = "common/busy_linux.rs"]
+mod busy_linux;
+#[path = "common/directory.rs"]
+mod directory;
+#[path = "common/linux_events.rs"]
+mod linux_events;
+#[path = "common/remote.rs"]
+mod remote;
+#[path = "common/stuck.rs"]
+mod stuck;
+#[path = "common/wait.rs"]
+mod wait;
+use busy_linux::{Files, SLOT, VCPUS, assert_no_problems, text, wait_for_all_cpus};
+use directory::Directory;
+use remote::{Output, TIMEOUT};
+
+const RAM: u64 = 128 << 20;
+/// Each process has as many blocks of 4 KiB for itself.
+const BLOCKS: usize = 64;
+const BLOCK: usize = 4096;
+const SIZE: usize = VCPUS as usize * BLOCKS * BLOCK;
+/// After so many writes, a process prints its letter.
+const LETTER: u64 = 16;
+
+// Four processes, each with its own blocks. Each writes the numbers from 1, one after another, to
+// its next block, and reads the last block again. Every eighth write is flushed. If a system call
+// fails or a number is wrong, the process prints an `X` and stops.
+machine_code!(
+    writing_init,
+    "sub rsp, 32768",
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 20f]",
+    "xor esi, esi",
+    "syscall",      // may exist
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 21f]",
+    "lea rsi, [rip + 20f]",
+    "lea rdx, [rip + 21f]",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "mov eax, 2", // open
+    "lea rdi, [rip + 22f]",
+    "mov esi, 0x4002", // O_RDWR | O_DIRECT
+    "call 4f",
+    "mov r12d, eax",
+    "mov ebx, 3",
+    "2: mov eax, 57", // fork
+    "call 4f",
+    "test eax, eax",
+    "jz 3f",
+    "dec ebx",
+    "jnz 2b",
+    "3: lea r15, [rsp + 8192]",
+    "and r15, -4096",
+    "mov r14d, 1",
+    "8: mov rdi, r15",
+    "mov rax, r14",
+    "mov ecx, 512",
+    "rep stosq",
+    "mov rcx, r14",
+    "call 9f",
+    "mov eax, 18", // pwrite64
+    "mov rsi, r15",
+    "call 5f",
+    "test r14d, 7",
+    "jnz 3f",
+    "mov eax, 74", // fsync
+    "mov edi, r12d",
+    "call 4f",
+    "3: lea rcx, [r14 - 1]",
+    "call 9f",
+    "mov eax, 17", // pread64
+    "lea rsi, [r15 + 4096]",
+    "call 5f",
+    "lea rdi, [r15 + 4096]",
+    "lea rax, [r14 - 1]",
+    "mov ecx, 512",
+    "repe scasq",
+    "jne 6f",
+    "test r14d, 15",
+    "jnz 3f",
+    "lea eax, [rbx + 0x61]",
+    "call 7f",
+    "3: inc r14",
+    "jmp 8b",
+    // The position of the block for the number in `rcx`.
+    "9: and ecx, 63",
+    "mov r10d, ebx",
+    "shl r10d, 6",
+    "add r10d, ecx",
+    "shl r10d, 12",
+    "ret",
+    // Reads or writes a block.
+    "5: mov edi, r12d",
+    "mov edx, 4096",
+    "syscall",
+    "cmp rax, 4096",
+    "jne 6f",
+    "ret",
+    // Makes a system call.
+    "4: syscall",
+    "test rax, rax",
+    "js 6f",
+    "ret",
+    "6: mov eax, 0x58",
+    "call 7f",
+    "3: mov eax, 34", // pause
+    "syscall",
+    "jmp 3b",
+    // Prints the letter in `al`.
+    "7: mov [r15 + 8192], al",
+    "mov eax, 1", // write
+    "mov edi, 1",
+    "lea rsi, [r15 + 8192]",
+    "mov edx, 1",
+    "syscall",
+    "ret",
+    "20: .asciz \"/dev\"",
+    "21: .asciz \"devtmpfs\"",
+    "22: .asciz \"/dev/vda\"",
+);
+
+/// Opens the file again, as the process of the next VM does.
+fn open(path: &Path) -> Disk {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).custom_flags(libc::O_DIRECT);
+    let options_of_disk = DiskOptions {
+        id: "restored".to_owned(),
+        write_errors: WriteErrors::Report,
+        ..DiskOptions::default()
+    };
+    Disk::new(options.open(path).unwrap().into(), options_of_disk).unwrap()
+}
+
+fn config(disk: Disk, output: &Output) -> Config {
+    let boot = BootSource::Kernel(Kernel {
+        image: boot::kernel(),
+        initramfs: boot::cpio("init", &boot::elf(writing_init())),
+        command_line: b"console=ttyS0 panic=-1".to_vec(),
+    });
+    let mut config = Config::new(Topology::one_package(VCPUS), RAM, boot, Duration::ZERO);
+    config.serial = Box::new(output.clone());
+    config.add_devices = Box::new(move |vm, root, _| {
+        let thread = DeviceThread::new()?;
+        root.add(SLOT, VirtioPci::disk(vm, &thread, &disk)?)?;
+        Ok(())
+    });
+    config.on_event = Box::new(|_, event| {
+        let is_wrong = matches!(event, Event::DiskError { .. } | Event::DeviceFailed { .. });
+        assert!(!is_wrong, "{event:?}");
+    });
+    config
+}
+
+/// Runs the machine until every process has written, and saves it. Returns what it printed.
+fn run_and_save(mut machine: Machine, output: &Output, files: Option<&Files>) -> String {
+    let handle = machine.handle();
+    let thread = thread::spawn(move || {
+        let result = machine.run();
+        // Before that, writes can still be on their way.
+        machine.wait_until_unused(TIMEOUT).unwrap();
+        result
+    });
+    wait_for_all_cpus(output, 0, || format!("{:?}", handle.result()));
+    if let Some(files) = files {
+        let files = SaveFiles {
+            state: &files.state,
+            ram: &files.ram,
+        };
+        let result = handle.save(&files, TIMEOUT, &|| false);
+        result.unwrap_or_else(|e| panic!("{e}:\n{}", text(output, 0)));
+    }
+    assert!(handle.end());
+    assert_eq!(wait::join(thread, TIMEOUT).unwrap(), End::Requested);
+    let text = text(output, 0);
+    assert_no_problems(&text);
+    text
+}
+
+fn restore(config: Config, files: &Files) -> Result<Machine, MachineError> {
+    let saved = SavedVm {
+        state: SavedState::read_from_file(&files.state).unwrap(),
+        ram: &files.ram,
+        waits: false,
+    };
+    Machine::restore(Host::open().unwrap(), config, saved, &|| false)
+}
+
+/// Every write before the last one of its process is on the disk. Returns the last number of each.
+fn check_disk(path: &Path) -> Vec<u64> {
+    let content = fs::read(path).unwrap();
+    assert_eq!(content.len(), SIZE);
+    let processes = content.chunks(BLOCKS * BLOCK).map(|blocks| {
+        let numbers = blocks.chunks(BLOCK).map(|block| {
+            let mut numbers = block.as_chunks().0.iter().map(|n| u64::from_le_bytes(*n));
+            let first = numbers.next().unwrap();
+            assert!(numbers.all(|n| n == first), "a part of a block is old");
+            first
+        });
+        let numbers: Vec<_> = numbers.collect();
+        let last = *numbers.iter().max().unwrap();
+        for back in 0..BLOCKS as u64 {
+            let expected = last.saturating_sub(back);
+            assert_eq!(numbers[(expected % BLOCKS as u64) as usize], expected);
+        }
+        last
+    });
+    processes.collect()
+}
+
+fn move_often(moves: usize) {
+    let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let path = directory.0.join("disk");
+    fs::write(&path, vec![0; SIZE]).unwrap();
+    let files = Files::in_memory();
+    let output = Output::default();
+    let machine = Machine::new(Host::open().unwrap(), config(open(&path), &output)).unwrap();
+    let mut letters = [0; VCPUS as usize];
+    let mut count = |text: &str| {
+        let output = boot::program_output(text);
+        for (letter, count) in (b'a'..).zip(&mut letters) {
+            *count += output.bytes().filter(|&b| b == letter).count() as u64;
+        }
+    };
+    count(&run_and_save(machine, &output, Some(&files)));
+    let first = check_disk(&path);
+    let mut last = first.clone();
+    for round in 1..=moves {
+        let output = Output::default();
+        let machine = restore(config(open(&path), &output), &files);
+        let machine = machine.unwrap_or_else(|e| panic!("{round}: {e}"));
+        assert_eq!(
+            check_disk(&path),
+            last,
+            "the disk has changed before the start"
+        );
+        let next = (round != moves).then_some(&files);
+        count(&run_and_save(machine, &output, next));
+        let now = check_disk(&path);
+        // The letters can be from before the save, so a slow host has perhaps written nothing yet.
+        assert!(now.iter().zip(&last).all(|(now, last)| now >= last));
+        last = now;
+    }
+    for (last, letters) in last.iter().zip(letters) {
+        assert!(letters > 0 && *last >= letters * LETTER, "{last} {letters}");
+    }
+    assert!(last.iter().zip(&first).all(|(last, first)| last > first));
+    println!("{moves} moves, writes of each process: {last:?}");
+}
+
+#[test]
+fn linux_writes_across_moves() {
+    move_often(5);
+}
+
+#[test]
+#[ignore = "takes half a minute"]
+fn linux_writes_across_100_moves() {
+    move_often(100);
+}
+
+/// The error of a whole restore names the slot and both sizes.
+#[test]
+fn a_disk_with_another_size_is_refused() {
+    let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let path = directory.0.join("disk");
+    fs::write(&path, vec![0; SIZE]).unwrap();
+    let files = Files::in_memory();
+    let output = Output::default();
+    let machine = Machine::new(Host::open().unwrap(), config(open(&path), &output)).unwrap();
+    run_and_save(machine, &output, Some(&files));
+    let state = SavedState::read_from_file(&files.state).unwrap();
+    let devices = &state.contents.configuration.devices;
+    assert!(devices.len() == 1 && devices[0].kind == DeviceKind::VirtioDisk);
+
+    let content = fs::read(&path).unwrap();
+    for size in [SIZE + 512, SIZE - 512] {
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(size as u64).unwrap();
+        let output = Output::default();
+        let error = restore(config(open(&path), &output), &files).unwrap_err();
+        let text = error.to_string();
+        let expected = format!(
+            "the size of the disk differs: it was {SIZE} bytes when the VM was saved, and is \
+             {size} bytes now"
+        );
+        assert!(
+            text.contains(&expected) && text.contains("slot 3"),
+            "{text}"
+        );
+        let MachineError::NotRestored(VmNotRestored::Pci(PciNotRestored::Device {
+            slot: SLOT,
+            ..
+        })) = error
+        else {
+            panic!("{error:?}");
+        };
+        let common = SIZE.min(size);
+        assert_eq!(fs::read(&path).unwrap()[..common], content[..common]);
+    }
+}

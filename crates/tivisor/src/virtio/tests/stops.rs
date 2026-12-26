@@ -980,12 +980,14 @@ fn requests_that_end_in_the_stop_wait_for_access_to_ram() {
 /// Only what the kernel has counts, and not what waits in the device or for the guest.
 #[test]
 fn the_oldest_io_is_known_without_a_stop() {
-    let (machine, state, devices) = two_devices();
+    let (mut disk, state) = Disk::device();
+    // Nothing has this type, so the saved configuration has no name for it.
+    disk.0.device_type = 0x3f;
+    let (machine, devices) = Machine::with_devices([disk, rng()]);
     let oldest = || {
         let facts = devices.facts().unwrap();
         let slots: Vec<_> = facts.iter().map(|f| f.slot).collect();
         assert_eq!(slots, [0, SLOT, SLOT + 1]);
-        // The saved configuration has no name for the first device. The other one is an RNG.
         let saveable: Vec<_> = facts.iter().map(|f| f.is_saveable).collect();
         assert_eq!(saveable, [true, false, true]);
         assert_eq!([facts[0].oldest_io, facts[2].oldest_io], [None; 2]);

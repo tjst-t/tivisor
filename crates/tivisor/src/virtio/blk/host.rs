@@ -160,11 +160,11 @@ impl Storage for HostFile {
 
 /// What direct I/O on a file needs (S-J4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in super::super) struct Alignment {
+pub(crate) struct Alignment {
     /// Of the addresses in memory.
-    pub(in super::super) memory: u32,
+    pub(crate) memory: u32,
     /// Of the position in the file, and of the length of each buffer.
-    pub(in super::super) offset: u32,
+    pub(crate) offset: u32,
 }
 
 /// What was found out about a file.

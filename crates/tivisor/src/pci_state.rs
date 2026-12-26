@@ -116,6 +116,15 @@ pub enum DeviceNotRestored {
     OtherKind,
     /// The device can never have this state.
     Invalid(InvalidState),
+    /// The disk is not the one that the guest knows.
+    OtherDisk {
+        /// What differs.
+        property: &'static str,
+        /// What it was when the VM was saved.
+        saved: String,
+        /// What the disk of the new VM has.
+        disk: String,
+    },
     /// The number of MSI-X vectors differs.
     Vectors(WrongVectorCount),
     /// The host cannot provide what the device needs.
@@ -127,6 +136,15 @@ impl fmt::Display for DeviceNotRestored {
         match self {
             Self::OtherKind => write!(f, "the state belongs to another kind of device"),
             Self::Invalid(e) => write!(f, "{e}"),
+            Self::OtherDisk {
+                property,
+                saved,
+                disk,
+            } => write!(
+                f,
+                "{property} of the disk differs: it was {saved} when the VM was saved, and is \
+                 {disk} now"
+            ),
             Self::Vectors(e) => write!(f, "{e}"),
             Self::Host(e) => write!(f, "{e}"),
         }

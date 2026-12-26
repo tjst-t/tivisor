@@ -191,8 +191,11 @@ record!(DeviceSlot {
 pub enum DeviceKind {
     /// Random numbers over virtio.
     VirtioRng,
+    /// A disk over virtio.
+    VirtioDisk,
 }
 
 codes!(DeviceKind: u16 as "the kind of a device" {
     VirtioRng = 1,
+    VirtioDisk = 2,
 });

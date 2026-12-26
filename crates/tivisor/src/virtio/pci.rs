@@ -352,7 +352,11 @@ impl Core {
         }
         let registers = self.registers().state();
         let registers = registers.filter(|_| !engine.resetting);
-        let registers = registers.ok_or(DeviceNotSaved::Changing)?;
+        let mut registers = registers.ok_or(DeviceNotSaved::Changing)?;
+        let config_changed = engine.new_config.is_some();
+        if let Some(config) = &engine.new_config {
+            registers.config = config.to_vec();
+        }
         let running = matches!(engine.state, State::Running);
         let rings = if running {
             let states = engine.queues.list.iter().map(|queue| match queue {
@@ -368,6 +372,7 @@ impl Core {
         let backend = contain(|| engine.backend.state()).ok().flatten();
         Ok(VirtioState {
             registers,
+            config_changed,
             running,
             rings,
             vectors: self.msix.vectors(),
@@ -390,6 +395,7 @@ impl Core {
         // Names all fields, so that none can be forgotten.
         let VirtioState {
             registers,
+            config_changed,
             running,
             rings,
             vectors,
@@ -397,6 +403,8 @@ impl Core {
         } = state;
         let engine = &mut *self.engine.lock();
         engine.pause = Pause::Stopped;
+        let check = contain(|| engine.backend.check_state(registers, backend));
+        check.map_err(|fault| DeviceNotRestored::Host(fault.to_string()))??;
         engine.restored = true;
         self.msix.config_restored(space);
         self.msix.restore_vectors(vectors)?;
@@ -415,6 +423,10 @@ impl Core {
                 ),
             ],
         )?;
+        if *config_changed {
+            // The registers have it already, which nobody can see until the device continues.
+            engine.new_config = Some(registers.config.as_slice().into());
+        }
         match start {
             Some(start) if *running => self.restore_queues(engine, start, rings)?,
             Some(start) => engine.state = State::Starting(start),
@@ -888,7 +900,7 @@ impl VirtioPci {
     }
 
     #[cfg(test)]
-    pub(super) fn io_for_test(&self) -> &IoTracker {
+    pub(crate) fn io_for_test(&self) -> &IoTracker {
         &self.core.io
     }
 
@@ -1151,7 +1163,11 @@ impl Saveable for VirtioPci {
     }
 
     fn kind(&self) -> Option<DeviceKind> {
-        (self.device_type == Rng::DEVICE_TYPE).then_some(DeviceKind::VirtioRng)
+        match self.device_type {
+            Rng::DEVICE_TYPE => Some(DeviceKind::VirtioRng),
+            Disk::DEVICE_TYPE => Some(DeviceKind::VirtioDisk),
+            _ => None,
+        }
     }
 
     fn state(&self) -> Result<DeviceState, DeviceNotSaved> {
