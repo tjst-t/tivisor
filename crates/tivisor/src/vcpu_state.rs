@@ -633,6 +633,11 @@ impl TimedVcpus {
         self.clock_status
     }
 
+    /// When kvmclock had been set, or a little later.
+    pub(crate) fn clocks_set_at(&self) -> Instant {
+        self.clocks.since
+    }
+
     /// Writes the rest of the states (steps 6 to 9 of S-L2), and checks that KVM has kept
     /// all of them. No vCPU can run before all of them are complete.
     ///

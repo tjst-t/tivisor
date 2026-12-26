@@ -281,7 +281,9 @@ fn a_guest_continues_with_the_time_of_the_save_or_with_the_real_time() {
             assert_eq!(behind, None);
             if time == GuestTime::Saved {
                 assert_eq!(restored.advanced, Duration::ZERO);
+                assert_eq!(restored.advance_delay, Duration::ZERO);
             } else {
+                assert!(restored.advance_delay > Duration::ZERO);
                 let range = earliest.max(stopped)..=latest;
                 assert!(range.contains(&restored.advanced), "{restored:?} {range:?}");
             }
@@ -298,40 +300,54 @@ fn moved(saved: &ClockState, now: &ClockState) -> [Duration; 2] {
 }
 
 /// The guest is behind the real time by as long as it takes to set the clocks after the time was
-/// read.
+/// read. The restore tells how long that was.
 #[test]
 fn the_clocks_of_the_guest_follow_the_real_time() {
     unless_the_clock_steps(|| {
+        /// Usually much less than a millisecond, but the host can interrupt the restore.
+        const LONG: Duration = Duration::from_millis(10);
         let files = Files::in_memory();
         for vcpus in [1, 4, 255] {
-            let state = stopped_for(&save_small(vcpus, &files), HOUR);
-            let config = RestoreConfig {
-                ram: &files.ram,
-                ram_allocation: RamAllocation::OnDemand,
-                max_ram: RAM,
-                generation_id: OnRestore::Keep,
-                time: ANY,
-                serial: Box::new(std::io::sink()),
-                add_devices: &mut |_, _, _| Ok(()),
-            };
-            let vm = PreparedVm::new(&host(), state.clone(), config, &|| false).unwrap();
-            let start = Instant::now();
-            let vm = vm.commit().unwrap();
-            let contents = vm.contents().unwrap();
-            let longest = start.elapsed();
-            let [guest, real] = moved(&state.contents.clocks, &contents.clocks);
-            let behind = real.saturating_sub(guest);
-            println!(
-                "{vcpus} vCPUs: {behind:?} behind, {:?}",
-                guest.saturating_sub(real)
-            );
-            // NTP can correct the clock of the host while this runs, by up to 500 ppm.
-            let tolerance = longest / 1000 + Duration::from_micros(10);
-            assert!(guest <= real + tolerance, "{guest:?} {real:?}");
-            assert!(behind <= longest + tolerance, "{behind:?} in {longest:?}");
-            assert!(guest >= HOUR);
+            let saved = save_small(vcpus, &files);
+            let was_quick = |_| how_far_clocks_are_behind(&saved, &files) < LONG;
+            // With many vCPUs, it takes about as long as the limit.
+            assert!((0..20).any(was_quick) || vcpus == 255, "always slow");
         }
     });
+}
+
+/// Checks the clocks after a restore, and returns [`Restored::advance_delay`].
+fn how_far_clocks_are_behind(saved: &SavedState, files: &Files) -> Duration {
+    let state = stopped_for(saved, HOUR);
+    let config = RestoreConfig {
+        ram: &files.ram,
+        ram_allocation: RamAllocation::OnDemand,
+        max_ram: RAM,
+        generation_id: OnRestore::Keep,
+        time: ANY,
+        serial: Box::new(std::io::sink()),
+        add_devices: &mut |_, _, _| Ok(()),
+    };
+    let vm = PreparedVm::new(&host(), state.clone(), config, &|| false).unwrap();
+    let start = Instant::now();
+    let vm = vm.commit().unwrap();
+    let contents = vm.contents().unwrap();
+    let longest = start.elapsed();
+    let delay = vm.restored().advance_delay;
+    let [guest, real] = moved(&state.contents.clocks, &contents.clocks);
+    let behind = real.saturating_sub(guest);
+    println!(
+        "{} vCPUs: {behind:?} behind, {:?}, delay {delay:?}",
+        contents.vcpus.len(),
+        guest.saturating_sub(real)
+    );
+    // NTP can correct the clock of the host while this runs, by up to 500 ppm.
+    let tolerance = longest / 1000 + Duration::from_micros(10);
+    assert!(guest <= real + tolerance, "{guest:?} {real:?}");
+    assert!(behind <= delay + tolerance, "{behind:?}, delay {delay:?}");
+    assert!(delay <= longest);
+    assert!(guest >= HOUR);
+    delay
 }
 
 /// The clock of this host is wrong, or the one of the host that saved the VM was.

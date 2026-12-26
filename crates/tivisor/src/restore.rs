@@ -102,7 +102,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bus::{BusEditor, BusError, DeviceBus};
 use crate::clock::{Advance, ClockError, ClockState, ClockStatus, GuestTime, TscFrequency};
@@ -341,6 +341,10 @@ pub struct Restored {
     pub clock: ClockStatus,
     /// By how much all clocks were advanced. It is 0 without [`GuestTime::Real`].
     pub advanced: Duration,
+    /// How long it took from the decision about [`Self::advanced`] until kvmclock was set, or a
+    /// little more. All clocks and timers of the guest are behind the real time by this. It is 0
+    /// without [`GuestTime::Real`].
+    pub advance_delay: Duration,
     /// The vCPUs that get an interrupt of their timer at once, although it may not have been due.
     pub timer_interrupts_added: Vec<u32>,
     /// The MSRs that KVM has here and the saved data lack, each with the ID of its vCPU. They have
@@ -393,6 +397,8 @@ pub struct TimedVm {
     id: SavedId,
     tsc_frequency: TscFrequency,
     advance: Advance,
+    /// [`Restored::advance_delay`].
+    advance_delay: Duration,
     vcpus: TimedVcpus,
     pci: RestoredPci,
     editor: BusEditor,
@@ -634,13 +640,20 @@ impl PreparedVm {
             editor,
         } = self;
         // Only once, and as late as possible.
+        let decided = Instant::now();
         let advance = clocks.advance(time)?;
+        let vcpus = vcpus.set_clocks(&clocks, advance.time)?;
+        let advance_delay = match time {
+            GuestTime::Saved => Duration::ZERO,
+            GuestTime::Real { .. } => vcpus.clocks_set_at().duration_since(decided),
+        };
         Ok(TimedVm {
             common,
             id,
             tsc_frequency,
             advance,
-            vcpus: vcpus.set_clocks(&clocks, advance.time)?,
+            advance_delay,
+            vcpus,
             pci,
             editor,
         })
@@ -655,6 +668,7 @@ impl TimedVm {
             id,
             tsc_frequency,
             advance: Advance { time, behind },
+            advance_delay,
             vcpus,
             pci,
             editor,
@@ -669,6 +683,7 @@ impl TimedVm {
                 tsc_frequency,
                 clock,
                 advanced: time,
+                advance_delay,
                 timer_interrupts_added: vcpus.timer_interrupts_added.clone(),
                 missing_msrs: vcpus.missing_msrs.clone(),
                 msrs_left_out: vcpus.msrs_left_out.clone(),
@@ -787,6 +802,11 @@ pub(crate) struct ReadyVm {
 }
 
 impl CommittedVm {
+    /// For the log.
+    pub fn restored(&self) -> &Restored {
+        &self.restored
+    }
+
     /// Lets the devices and then the vCPUs run (steps 12 and 13 of S-L2). Each vCPU first learns
     /// that it was paused.
     ///
