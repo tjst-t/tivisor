@@ -50,6 +50,8 @@ type Work = Arc<dyn Fn(&Vcpu) + Send + Sync>;
 
 struct State {
     goal: Goal,
+    /// Whether the vCPUs were ever allowed to run.
+    has_started: bool,
     /// Indexed like `Shared::stops`, which is not always the ID.
     phases: Vec<Phase>,
     work: Vec<Option<Work>>,
@@ -113,6 +115,7 @@ impl Shared {
             return;
         }
         state.goal = goal;
+        state.has_started |= goal == Goal::Run;
         if let Some(control) = &state.control {
             // Under the lock, so that the last goal is also the last message.
             control.allow_delays(goal == Goal::Run);
@@ -425,6 +428,7 @@ impl VcpuThreads {
             failures: Arc::default(),
             state: Mutex::new(State {
                 goal: Goal::Pause,
+                has_started: false,
                 phases: vec![Phase::Paused; vcpus.len()],
                 work: vec![None; vcpus.len()],
                 control: Some(control.clone()),
@@ -584,6 +588,12 @@ impl ThreadsHandle {
     /// Lets all vCPUs run.
     pub(crate) fn run(&self) {
         self.0.set_goal(Goal::Run);
+    }
+
+    /// Whether the vCPUs were ever allowed to run. If not, the guest has executed nothing. After
+    /// the end of the vCPUs, this does not change any more.
+    pub(crate) fn has_started(&self) -> bool {
+        self.0.lock().has_started
     }
 
     /// Whether all vCPUs are paused, and stay so until somebody changes that.

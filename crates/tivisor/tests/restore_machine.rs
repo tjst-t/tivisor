@@ -647,6 +647,34 @@ fn a_reset_keeps_what_the_guest_knows_about_its_cpus_and_the_addresses() {
     check_numbers(&output_of(&output)[..old.unwrap()], next);
 }
 
+/// Counts the days from 2000 to 2099. The registers are the day, the month and the last two
+/// digits of the year, in BCD.
+fn day_number(registers: [u8; 3]) -> u32 {
+    const DAYS: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let [day, month, year] = registers.map(|bcd| u32::from(bcd >> 4) * 10 + u32::from(bcd & 0xf));
+    let months: u32 = DAYS[..month as usize - 1].iter().sum();
+    let leap_days = year.div_ceil(4) + u32::from(year % 4 == 0 && month > 2);
+    year * 365 + leap_days + months + day
+}
+
+#[test]
+fn a_date_has_the_number_after_that_of_the_day_before() {
+    for (before, after) in [
+        ([0x09, 0x05, 0x27], [0x10, 0x05, 0x27]),
+        ([0x19, 0x05, 0x27], [0x20, 0x05, 0x27]),
+        ([0x31, 0x01, 0x27], [0x01, 0x02, 0x27]),
+        ([0x28, 0x02, 0x27], [0x01, 0x03, 0x27]),
+        ([0x28, 0x02, 0x28], [0x29, 0x02, 0x28]),
+        ([0x29, 0x02, 0x28], [0x01, 0x03, 0x28]),
+        ([0x30, 0x09, 0x29], [0x01, 0x10, 0x29]),
+        ([0x31, 0x12, 0x27], [0x01, 0x01, 0x28]),
+        ([0x31, 0x12, 0x28], [0x01, 0x01, 0x29]),
+        ([0x31, 0x12, 0x29], [0x01, 0x01, 0x30]),
+    ] {
+        assert_eq!(day_number(before) + 1, day_number(after), "{before:x?}");
+    }
+}
+
 /// What a reset keeps of a real machine, it also keeps of a restored one (S-L3).
 #[test]
 fn the_memory_with_a_battery_survives_the_save_and_the_reset() {
@@ -664,7 +692,18 @@ fn the_memory_with_a_battery_survives_the_save_and_the_reset() {
         guest.in8(0x71)
     };
     write(&mut first, 0x50, 0xa5);
-    let day = |guest: &mut Remote| [7, 8, 9].map(|index| read(guest, index));
+    let day = |guest: &mut Remote| {
+        let mut date = || [7, 8, 9].map(|index| read(guest, index));
+        // The date can change between two registers, but not twice.
+        let mut last = date();
+        loop {
+            let now = date();
+            if now == last {
+                return day_number(now);
+            }
+            last = now;
+        }
+    };
     let before = day(&mut first);
     save(&first.handle, &files).unwrap();
     first.handle.end();
@@ -685,7 +724,7 @@ fn the_memory_with_a_battery_survives_the_save_and_the_reset() {
         assert_eq!(read(&mut guest, 0x50), 0xa5 + boot, "{boot}");
         // It can be midnight, but not twice.
         let now = day(&mut guest);
-        assert!(now == before || now[1..] == before[1..] && now[0] == before[0] + 1);
+        assert!((before..=before + 1).contains(&now), "{before} {now}");
         write(&mut guest, 0x50, 0xa6 + boot);
     }
     guest.handle.end();

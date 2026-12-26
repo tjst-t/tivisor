@@ -243,9 +243,9 @@ impl Machine {
             result,
             limits,
             io,
-            was_given_up,
+            has_run,
         } = self.run_threads(vcpus, control, Arc::new(source), Some(waiting));
-        self.saved_vm_is_gone = was_given_up;
+        self.saved_vm_is_gone = !has_run;
         let battery = Battery::new(0);
         self.stage = Stage::Leaving(Box::new(Leaving {
             clock: Some(clock),

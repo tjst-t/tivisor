@@ -276,8 +276,9 @@ pub enum MachineError {
     /// nothing, so the saved data can be used again. After any other error of [`Machine::run`], the
     /// guest may have run and changed its disks, so another start from the data would damage them.
     NotRestored(VmNotRestored),
-    /// The saved VM did not continue and is gone, so there is nothing to run. It has to be restored
-    /// again ([`Machine::restore`]).
+    /// The saved VM has ended before its guest could continue, so there is nothing to run. This
+    /// does not say that the saved data can be used again: the devices can have continued already.
+    /// Only [`Self::NotRestored`] says that.
     SavedVmIsGone,
     /// The vCPUs stopped because of errors.
     Failed(Vec<Failure>),
@@ -324,7 +325,7 @@ impl fmt::Display for MachineError {
                 "the saved VM has {saved} bytes of RAM, but {expected} are configured"
             ),
             Self::NotRestored(e) => write!(f, "cannot restore the VM: {e}"),
-            Self::SavedVmIsGone => write!(f, "the saved VM has to be restored again"),
+            Self::SavedVmIsGone => write!(f, "the saved VM has ended before it could continue"),
             Self::Failed(failures) => {
                 for (i, failure) in failures.iter().enumerate() {
                     let separator = if i == 0 { "" } else { "\n" };
@@ -477,9 +478,8 @@ struct Ran {
     result: Result<VmEnd, MachineError>,
     limits: Limits,
     io: Vec<UnfinishedIo>,
-    /// Whether the operator has ended a restored VM before its guest could continue. Another VM
-    /// would not be the saved one.
-    was_given_up: bool,
+    /// Whether the vCPUs were ever allowed to run.
+    has_run: bool,
 }
 
 /// A complete VM that has not run yet.
@@ -1778,7 +1778,8 @@ pub struct Machine {
     /// [`Config::failure_timeout`].
     failure_timeout: Duration,
     stage: Stage,
-    /// Whether a restored VM was given up before its guest continued. Nothing can replace it.
+    /// Whether a restored VM has ended before its vCPUs were allowed to run. Only a reset can
+    /// replace it.
     saved_vm_is_gone: bool,
     shared: Arc<Shared>,
 }
@@ -2011,6 +2012,8 @@ impl Machine {
     fn run_until_error(&mut self, mut reset: Option<ResetReason>) -> Result<End, MachineError> {
         let shared = Arc::clone(&self.shared);
         loop {
+            // Whoever asks for a reset wants a new guest, and not the saved one.
+            self.saved_vm_is_gone &= reset.is_none();
             if !self.wait_for_last_vm()? {
                 return Ok(End::Requested);
             }
@@ -2195,7 +2198,7 @@ impl Machine {
                 result: Err(e.into()),
                 limits: control.into_limits(),
                 io: Vec::new(),
-                was_given_up: false,
+                has_run: false,
             },
         };
         // The other variables that keep the VM alive are dropped at the end of this function.
@@ -2277,7 +2280,7 @@ impl Machine {
         {
             waiting.resume(&control);
         }
-        let was_given_up = {
+        {
             let mut state = self.shared.lock();
             if let Phase::Running { is_announced, .. } = &mut state.phase {
                 *is_announced = true;
@@ -2293,8 +2296,7 @@ impl Machine {
                 vcpus.send_event(Event::Resumed);
                 vcpus.run();
             }
-            is_restored && state.end
-        };
+        }
         self.shared.changed.notify_all();
         let (control, mut limits, io) = control.run_and_keep_limits();
         self.shared.set_phase(Phase::Ending);
@@ -2314,7 +2316,8 @@ impl Machine {
             result,
             limits,
             io,
-            was_given_up,
+            // The operator can have resumed them at any time.
+            has_run: signals.has_started(),
         }
     }
 }

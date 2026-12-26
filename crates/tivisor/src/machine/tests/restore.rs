@@ -234,14 +234,7 @@ fn a_pause_during_the_start_stops_the_guest_before_it_continues() {
         events,
     } = restoring(false);
     let handle = machine.handle();
-    let (sender, paused) = channel();
-    let result = run_with(machine, Point::Starting, move |handle| {
-        let pausing = handle.clone();
-        thread::spawn(move || sender.send(pausing.pause(TIMEOUT)));
-        wait_until("the pause begins", || handle.0.lock().hold == Hold::Wanted);
-    });
-    assert_eq!(paused.recv_timeout(TIMEOUT), Ok(Ok(())));
-    assert_eq!(handle.state(), VmState::Paused);
+    let result = paused_during_the_start(machine);
     assert_eq!(text.len(), 0);
     handle.resume(TIMEOUT).unwrap();
     wait_until("the guest runs", || text.len() > 10);
@@ -259,6 +252,85 @@ fn a_pause_during_the_start_stops_the_guest_before_it_continues() {
         ]
     );
     assert!(is_expected, "{events:?}");
+}
+
+/// Pauses the VM before its guest can continue, and returns when it is paused.
+fn paused_during_the_start(machine: Machine) -> Receiver<(Machine, Result<End, MachineError>)> {
+    let handle = machine.handle();
+    let (sender, paused) = channel();
+    let result = run_with(machine, Point::Starting, move |handle| {
+        let pausing = handle.clone();
+        thread::spawn(move || sender.send(pausing.pause(TIMEOUT)));
+        wait_until("the pause begins", || handle.0.lock().hold == Hold::Wanted);
+    });
+    assert_eq!(paused.recv_timeout(TIMEOUT), Ok(Ok(())));
+    assert_eq!(handle.state(), VmState::Paused);
+    result
+}
+
+/// The operator gives the saved guest up here too, but only after the start.
+#[test]
+fn an_end_during_the_first_pause_lets_no_guest_run() {
+    let Restoring { machine, text, .. } = restoring(false);
+    let handle = machine.handle();
+    let result = paused_during_the_start(machine);
+    handle.end();
+    let mut machine = ended(&result);
+    for _ in 0..2 {
+        let result = run_with(machine, Point::Begun, |_| {});
+        let result = result.recv_timeout(TIMEOUT);
+        let error;
+        (machine, error) = result.expect("no guest runs");
+        let error = error.unwrap_err();
+        assert!(matches!(error, MachineError::SavedVmIsGone), "{error}");
+    }
+    assert_eq!(text.len(), 0);
+}
+
+/// Whoever asks for a reset wants a new guest, so it is not lost with the saved one. Before that,
+/// the guest has either run or not.
+#[test]
+fn a_machine_can_be_used_again_after_a_reset() {
+    for has_run in [false, true] {
+        let Restoring { machine, text, .. } = restoring(false);
+        let handle = machine.handle();
+        let result = paused_during_the_start(machine);
+        if has_run {
+            handle.resume(TIMEOUT).unwrap();
+            wait_until("the saved guest runs", || text.len() > 10);
+            handle.pause(TIMEOUT).unwrap();
+        }
+        assert_eq!(handle.reset(), Ok(1));
+        wait_until("the next VM is paused", || {
+            let state = handle.0.lock();
+            state.statistics.count == 1 && state.announced_vcpus().is_some()
+        });
+        handle.end();
+        let machine = ended(&result);
+        assert_eq!(text.starts(), 0);
+        let result = run(machine);
+        wait_until("a new guest runs", || text.starts() == 1);
+        handle.end();
+        assert_requested(&result);
+    }
+}
+
+/// The saved guest has done something, so another start is like one after a power off.
+#[test]
+fn a_machine_can_be_used_again_after_the_guest_has_run() {
+    let Restoring { machine, text, .. } = restoring(false);
+    let handle = machine.handle();
+    let result = paused_during_the_start(machine);
+    handle.resume(TIMEOUT).unwrap();
+    wait_until("the saved guest runs", || text.len() > 10);
+    handle.pause(TIMEOUT).unwrap();
+    handle.end();
+    let machine = ended(&result);
+    assert_eq!(text.starts(), 0);
+    let result = run(machine);
+    wait_until("a new guest runs", || text.starts() == 1);
+    handle.end();
+    assert_requested(&result);
 }
 
 /// A machine whose restored VM waits, but that no thread runs.

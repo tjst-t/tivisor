@@ -841,8 +841,10 @@ mod tests {
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::FileExt;
     use std::sync::mpsc::channel;
+    use std::time::Instant;
 
     use super::*;
+    use crate::control::CLOCK_CHECK_DELAY;
     use crate::linux::{self, Kernel};
     use crate::machine::{BootSource, Config, Machine, OperationError, VmState};
     use crate::memory::MEMINFO;
@@ -963,6 +965,47 @@ mod tests {
                 ..shared
             };
             assert_eq!(event, Ok(Event::ClockNotShared(expected)));
+        });
+    }
+
+    /// The start of a VM can take long, and the operator can pause it then. KVM changes its mind
+    /// only when the vCPUs run.
+    #[test]
+    fn the_clock_is_checked_only_when_the_vcpus_have_run() {
+        let (state, ram) = saved_vm(2);
+        let vm = commit(state, &ram);
+        let created = Instant::now();
+        let ReadyVm {
+            mut vcpus,
+            mut control,
+            waiting,
+            source,
+            restored: _,
+        } = vm.create_threads().unwrap_or_else(|(e, _)| panic!("{e}"));
+        drop(source);
+        // Like the machine, which reads the IDs of the threads.
+        vcpus.pause(TIMEOUT).unwrap();
+        waiting.resume(&control);
+        // KVM can need longer than a second on a slow host, so this has the answer already.
+        let answer = ClockStatus {
+            same_tsc_offset: true,
+            kvm_has_one_clock: false,
+        };
+        control.check_clock_later(move || answer);
+        let (sender, events) = channel();
+        control.on_event(move |event| drop(sender.send((event, Instant::now()))));
+        thread::scope(|scope| {
+            scope.spawn(|| control.run());
+            // Nothing is expected here, so a slow host cannot make this fail.
+            let long = CLOCK_CHECK_DELAY + Duration::from_millis(200);
+            thread::sleep((created + long).saturating_duration_since(Instant::now()));
+            let started = Instant::now();
+            vcpus.handle().run();
+            let result = events.recv_timeout(TIMEOUT);
+            vcpus.end(TIMEOUT).unwrap();
+            let (event, time) = result.unwrap();
+            assert_eq!(event, Event::ClockNotShared(answer));
+            assert!(time >= started + CLOCK_CHECK_DELAY);
         });
     }
 

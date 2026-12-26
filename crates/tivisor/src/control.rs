@@ -41,7 +41,7 @@ const HIDDEN_BAR_DELAY: Duration = Duration::from_secs(1);
 const EVENT_INTERVAL: Duration = Duration::from_secs(60);
 
 /// When a restored VM has run for this long, KVM has decided whether its vCPUs share one clock.
-const CLOCK_CHECK_DELAY: Duration = Duration::from_secs(1);
+pub(crate) const CLOCK_CHECK_DELAY: Duration = Duration::from_secs(1);
 
 /// How long the I/O of a device may take until that is reported (D-37).
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -277,11 +277,11 @@ pub enum Event {
     Started {
         /// The vCPUs, in the order of their IDs.
         threads: Vec<VcpuThread>,
-        /// Whether this VM is paused because the last one was. It is false for a VM that was
-        /// restored, however long it has waited for that. Its guest then starts only after
+        /// Whether this VM is paused because the last one was. Its guest then starts only after
         /// [`Self::Resumed`]. That can follow at once, if the reset has canceled a save that had
         /// paused the last one. If this is false, [`Self::Paused`] can still come before the first
-        /// instruction of the guest.
+        /// instruction of the guest. It is always false for a VM that was restored, however long
+        /// that has waited to continue.
         paused: bool,
     },
     /// A saved VM is about to continue, and this is what is known about it. It comes once, right
@@ -746,8 +746,9 @@ pub struct Control {
     io_timeout: Duration,
     /// Since when each hidden BAR is hidden. `None` after it was reported.
     hidden: BTreeMap<BarId, Option<Instant>>,
-    /// Asks whether the vCPUs share one clock, once at this time.
-    clock_check: Option<(Instant, ClockCheck)>,
+    /// Asks whether the vCPUs share one clock, once at this time. There is no time while the
+    /// vCPUs must not run.
+    clock_check: Option<(Option<Instant>, ClockCheck)>,
 }
 
 type ClockCheck = Box<dyn FnOnce() -> ClockStatus + Send>;
@@ -826,13 +827,22 @@ impl Control {
         self.limits.on_event = Box::new(move |_, event| f(event));
     }
 
-    /// Reports whether the vCPUs share one clock when they have run for a second. They must be
-    /// about to start.
+    /// Reports whether the vCPUs share one clock, when they were allowed to run for a second
+    /// without a pause. They must not run yet.
     pub(crate) fn check_clock_later(
         &mut self,
         check: impl FnOnce() -> ClockStatus + Send + 'static,
     ) {
-        self.clock_check = Some((Instant::now() + CLOCK_CHECK_DELAY, Box::new(check)));
+        self.clock_check = Some((None, Box::new(check)));
+    }
+
+    /// Delays are allowed exactly while the vCPUs may run.
+    fn allow_delays(&mut self, allowed: bool) {
+        self.delays_allowed = allowed;
+        if let Some((time, _)) = &mut self.clock_check {
+            // A pause can come before a vCPU has executed anything, so the time begins again.
+            *time = allowed.then(|| time.unwrap_or_else(|| Instant::now() + CLOCK_CHECK_DELAY));
+        }
     }
 
     /// See [`Limits::report_ram`].
@@ -945,7 +955,7 @@ impl Control {
                 }
                 Ok(Request::Change(ConfigChange::Reset, _)) => return ControlEnd::ResetRequested,
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,
-                Ok(Request::AllowDelays(allowed)) => self.delays_allowed = allowed,
+                Ok(Request::AllowDelays(allowed)) => self.allow_delays(allowed),
                 Ok(Request::Event(event)) => self.send_event(event),
                 Ok(Request::PauseError(error)) => self.limits.report_pause_error(error),
                 Ok(Request::PciState(reply)) => {
@@ -965,7 +975,10 @@ impl Control {
             self.report_hidden(now);
             self.report_io(now);
             self.report_devices();
-            if let Some((_, check)) = self.clock_check.take_if(|(time, _)| *time <= now) {
+            if let Some((_, check)) = self
+                .clock_check
+                .take_if(|(time, _)| time.is_some_and(|time| time <= now))
+            {
                 self.limits.report_clock(check());
             }
             if self.ending.repeat(now) {
@@ -1037,7 +1050,7 @@ impl Control {
             .chain(changes.map(|change| self.io_event_time(change.slot, change.since)))
             .chain(failures.filter_map(|key| self.limits.device_event_time(key)))
             .chain(self.ending.next_time())
-            .chain(self.clock_check.as_ref().map(|(time, _)| *time))
+            .chain(self.clock_check.as_ref().and_then(|(time, _)| *time))
             .min()
     }
 
@@ -1945,6 +1958,33 @@ mod tests {
         spawn(move || control.run());
         let hidden = Event::BarHidden(BarId { slot: 1, bar: 0 });
         assert_eq!(events.recv_timeout(TIMEOUT), Ok(hidden));
+    }
+
+    /// KVM changes its mind only when the vCPUs run. A pause can come before that.
+    #[test]
+    fn the_time_until_the_clock_is_checked_begins_again_after_a_pause() {
+        let (_bus, _handle, mut control) = control([]);
+        let status = ClockStatus {
+            same_tsc_offset: true,
+            kvm_has_one_clock: true,
+        };
+        control.check_clock_later(move || status);
+        assert_eq!(control.next_deadline(), None);
+        control.allow_delays(false);
+        assert_eq!(control.next_deadline(), None);
+        let mut last = Instant::now();
+        for _ in 0..2 {
+            control.allow_delays(true);
+            let time = control.next_deadline().unwrap();
+            assert!(time >= last + CLOCK_CHECK_DELAY);
+            assert!(time <= Instant::now() + CLOCK_CHECK_DELAY);
+            // Whoever resumes a VM that runs does not delay it.
+            control.allow_delays(true);
+            assert_eq!(control.next_deadline(), Some(time));
+            control.allow_delays(false);
+            assert_eq!(control.next_deadline(), None);
+            last = Instant::now();
+        }
     }
 
     /// Otherwise a guest could avoid the limit whenever the VM is paused often.
