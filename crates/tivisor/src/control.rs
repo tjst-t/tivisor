@@ -1138,12 +1138,15 @@ impl Control {
     }
 
     /// Reports the BARs that the firmware has left without a possible address, except for those
-    /// that are known to be hidden.
+    /// that are known to be hidden. If this BAR was reported for an earlier VM and has one now, a
+    /// new problem is another one.
     fn check_bars(&mut self) {
         let Some(pci) = &self.editor.pci else {
             return;
         };
         let mut bars = pci.unusable(self.editor.map());
+        let not_assigned = &mut self.limits.not_assigned;
+        not_assigned.retain(|id| bars.iter().any(|(bar, _)| bar == id));
         bars.retain(|(id, _)| self.hidden.get(id) != Some(&None));
         self.limits.report_unusable_bars(bars);
         for id in &self.limits.not_assigned {
@@ -2416,6 +2419,12 @@ mod tests {
                 let mut space = ConfigSpace::new(&Identity::default());
                 space.add_bar(3, Bar { kind, size });
                 let register = BAR + 3 * 4;
+                if !matches!(kind, BarKind::Memory64 { .. }) {
+                    // Its register is not the upper half of the other address.
+                    let (kind, size) = (BarKind::Ports, 0x20);
+                    space.add_bar(4, Bar { kind, size });
+                    let _ = space.write(register + 4, &0x2000_u32.to_le_bytes());
+                }
                 let _ = space.write(register, &(address as u32).to_le_bytes());
                 if matches!(kind, BarKind::Memory64 { .. }) {
                     let _ = space.write(register + 4, &((address >> 32) as u32).to_le_bytes());
@@ -2523,6 +2532,19 @@ mod tests {
         assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(1))));
     }
 
+    /// Two devices in a VM of a process with these limits.
+    fn next_vm(limits: Limits) -> ([Arc<Function<Constant>>; 2], Control) {
+        let functions = [1, 2].map(|n| Function::new(Constant(n)));
+        let mut root = PciRoot::new();
+        for (slot, function) in (1..).zip(&functions) {
+            root.add(slot, Arc::clone(function) as _).unwrap();
+        }
+        let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+        let (_bus, mut editor) = DeviceBus::new(map);
+        root.attach(&mut editor).unwrap();
+        (functions, Control::with_limits(editor, limits).1)
+    }
+
     /// The event is sent once for the process, so a later VM can only report the others as hidden.
     #[test]
     fn after_a_reset_only_reported_bars_are_not_reported_as_hidden() {
@@ -2530,31 +2552,32 @@ mod tests {
         let (sender, events) = mpsc::channel();
         let mut limits = Limits::new(Box::new(move |_, event| sender.send(event).unwrap()));
         let id = |slot| BarId { slot, bar: 0 };
-        for boot in 0..2 {
-            let functions = [1, 2].map(|n| Function::new(Constant(n)));
-            let mut root = PciRoot::new();
-            for (slot, function) in (1..).zip(&functions) {
-                root.add(slot, Arc::clone(function) as _).unwrap();
+        for boot in 0..3 {
+            if boot > 0 {
+                limits.reset(ResetReason::Operator, boot);
+                assert_eq!(events.try_recv(), Ok(Event::Reset(ResetReason::Operator)));
             }
-            let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
-            let (_bus, mut editor) = DeviceBus::new(map);
-            root.attach(&mut editor).unwrap();
-            let (_handle, mut control) = Control::with_limits(editor, limits);
-            let [reported, other] = &functions;
+            let ([reported, other], mut control) = next_vm(limits);
             reported.set_address(BAD);
-            other.set_address(if boot == 0 { A } else { BAD });
+            other.set_address(if boot == 1 { BAD } else { A });
             if boot == 1 {
                 // This one is hidden before the check, and the other one after it.
                 other.write(COMMAND, &ENABLED);
-                control.update_pci().unwrap();
             }
+            if boot == 2 {
+                // It is hidden as it is known to be, and still has no address.
+                reported.write(COMMAND, &ENABLED);
+            }
+            control.update_pci().unwrap();
             control.check_bars();
             if boot == 0 {
                 let bars = bars_of(events.try_recv().unwrap());
                 assert_eq!(bars, [(id(1), SIZE.into())]);
             }
-            reported.write(COMMAND, &ENABLED);
-            control.update_pci().unwrap();
+            for command in [[0], ENABLED] {
+                reported.write(COMMAND, &command);
+                control.update_pci().unwrap();
+            }
             control.report_hidden(Instant::now() + EVENT_INTERVAL * 2);
             if boot == 1 {
                 assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(2))));
@@ -2562,6 +2585,34 @@ mod tests {
             assert!(events.try_recv().is_err());
             limits = control.into_limits();
         }
+    }
+
+    /// The firmware of a later VM can find a place for it. If the guest then moves the BAR away
+    /// before it has ever responded, that is a new problem.
+    #[test]
+    fn a_reported_bar_that_later_has_an_address_can_be_reported_as_hidden() {
+        const BAD: u32 = 0x1000;
+        let (sender, events) = mpsc::channel();
+        let limits = Limits::new(Box::new(move |_, event| sender.send(event).unwrap()));
+        let ([first, second], mut control) = next_vm(limits);
+        first.set_address(BAD);
+        second.set_address(BAD);
+        control.check_bars();
+        assert_eq!(bars_of(events.try_recv().unwrap()).len(), 2);
+
+        let ([first, second], mut control) = next_vm(control.into_limits());
+        first.set_address(A);
+        second.set_address(BAD);
+        control.check_bars();
+        first.set_address(BAD);
+        for function in [first, second] {
+            function.write(COMMAND, &ENABLED);
+        }
+        control.update_pci().unwrap();
+        control.report_hidden(Instant::now() + EVENT_INTERVAL * 2);
+        let hidden = Event::BarHidden(BarId { slot: 1, bar: 0 });
+        assert_eq!(events.try_recv(), Ok(hidden));
+        assert!(events.try_recv().is_err());
     }
 
     /// Whoever wants to save, reset or end the VM during a check waits only for the check.

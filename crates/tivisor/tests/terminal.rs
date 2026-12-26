@@ -57,6 +57,7 @@ scenarios! {
     signals_restore_the_terminal,
     a_panic_restores_the_terminal_before_its_message,
     a_stopped_job_leaves_the_terminal_to_the_shell,
+    after_a_stop_the_firmware_restarts_the_screen_again,
     a_job_that_was_stopped_at_once_takes_the_terminal_again,
     a_stopped_job_can_be_ended_in_the_background,
     a_job_that_starts_in_the_background_waits_for_the_foreground,
@@ -515,6 +516,26 @@ mod scenario {
         shell.assert_restored();
         shell.wait_for_reset(3);
         assert_eq!(shell.count(b"\x1b[?1049l"), 3);
+    }
+
+    /// The shell can have changed the screen, so it does not matter that the guest has not.
+    pub fn after_a_stop_the_firmware_restarts_the_screen_again(shell: Shell) {
+        shell.show();
+        let mut job = shell.start_until_open();
+        job.expect("size 50 200");
+        shell.type_keys(b"r");
+        job.expect("written");
+        shell.type_keys(b"r");
+        job.expect("nothing to write");
+        job.signal(libc::SIGTSTP);
+        assert_eq!(job.wait(), Change::Stopped(libc::SIGTSTP));
+        shell.give_terminal_to(job.group);
+        job.signal(libc::SIGCONT);
+        wait_until("raw again", || is_raw(&settings(&shell.tty)));
+        shell.type_keys(b"r");
+        job.expect("written");
+        shell.type_keys(b"\x1dq");
+        assert_eq!(job.wait(), Change::Exited(0));
     }
 
     pub fn a_job_that_was_stopped_at_once_takes_the_terminal_again(shell: Shell) {
@@ -1068,6 +1089,14 @@ fn use_terminal(mut terminal: Terminal) -> libc::c_int {
             // To the other screen, and back.
             [b'a'] => show(&mut terminal, b"\x1b[?1049h"),
             [b'b'] => show(&mut terminal, b"\x1b[?1049l"),
+            // The start of the firmware.
+            [b'r'] => {
+                terminal.show(b"\x1b[=3h");
+                match terminal.has_output() {
+                    true => show(&mut terminal, b""),
+                    false => eprintln!("nothing to write"),
+                }
+            }
             [b'k'] => show(&mut terminal, b"\x1b[?1h\x1b=\x1b[?2004h"),
             [b'w'] => {
                 eprintln!("waiting for the background");

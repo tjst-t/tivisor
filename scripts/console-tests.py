@@ -471,6 +471,11 @@ def main():
     missing += [] if shutil.which("tmux") else ["tmux"]
     if missing:
         sys.exit(f"error: missing: {' '.join(missing)}")
+    # The kernel limits the path of a socket to 107 bytes. This is the longest one here.
+    longest = tempfile.gettempdir() + "/tivisor-console.12345678/api/socket"
+    if len(os.fsencode(longest)) > 107:
+        sys.exit("error: the path of the directory for temporary files is too long for sockets\n"
+                 f"hint: TMPDIR=/tmp {sys.argv[0]}")
     # The first part is always necessary.
     parts = [part for part in PARTS if not names or part is first_login or part.__name__ in names]
 

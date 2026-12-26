@@ -246,6 +246,8 @@ pub struct Filter {
     is_first: bool,
     /// The terminal after the output until now.
     screen: Screen,
+    /// The terminal has got nothing since [`Screen::restart`].
+    is_restarted: bool,
 }
 
 impl Filter {
@@ -258,7 +260,13 @@ impl Filter {
             sequence: Sequence::default(),
             is_first: true,
             screen: Screen::default(),
+            is_restarted: false,
         }
+    }
+
+    /// Something else may have written to the terminal.
+    pub(super) fn has_lost_terminal(&mut self) {
+        self.is_restarted = false;
     }
 
     /// Adds to `output` what the terminal may get of `input`.
@@ -273,6 +281,7 @@ impl Filter {
 
     /// Adds a message of this program to `output`. Its lines come after what the guest has shown.
     pub fn notice(&mut self, text: &str, output: &mut Vec<u8>) {
+        self.is_restarted = false;
         let before = self.screen.start_notice(output);
         for line in text.lines() {
             for character in line.chars() {
@@ -319,13 +328,17 @@ impl Filter {
             State::Sequence => match byte {
                 b'@'..=b'~' => {
                     self.state = State::Text;
-                    let mut sequence = Vec::new();
-                    if self.sequence.is_start_of_firmware(byte) {
-                        sequence = self.screen.restart();
-                    } else {
+                    if !self.sequence.is_start_of_firmware(byte) {
+                        let mut sequence = Vec::new();
                         self.sequence.write(byte, &mut sequence);
+                        self.write_sequence(&sequence, output);
+                    } else if !self.is_restarted {
+                        // It is much longer than what the guest has sent. If there was nothing in
+                        // between, it would only change the colors and the set of characters that
+                        // the terminal has saved with the cursor.
+                        self.write_sequence(&self.screen.restart(), output);
+                        self.is_restarted = true;
                     }
-                    self.write_sequence(&sequence, output);
                 }
                 _ => {
                     let is_first = std::mem::replace(&mut self.is_first, false);
@@ -414,14 +427,16 @@ impl Filter {
     fn write_character(&mut self, character: char, output: &mut Vec<u8>) {
         match character {
             // More control characters, and those that change the order of the text.
-            '\u{80}'..='\u{9F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {}
+            '\u{80}'..='\u{9F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => return,
             _ if self.charset == Charset::Ascii => output.push(b'?'),
             _ => self.screen.write_character(character, output),
         }
+        self.is_restarted = false;
     }
 
-    /// Writes something in ASCII.
+    /// Writes something in ASCII, or nothing if it is empty.
     fn write_sequence(&mut self, sequence: &[u8], output: &mut Vec<u8>) {
+        self.is_restarted &= sequence.is_empty();
         self.screen.follow(sequence, sequence.len());
         output.extend(sequence);
     }

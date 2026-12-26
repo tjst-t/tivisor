@@ -26,7 +26,9 @@ use screen::{CAN, Screen};
 
 pub use keys::{HELP_DELAY, Keys, PREFIX, Wishes};
 
-/// From this on, the caller should not read more output of the guest.
+/// From this on, the caller should not read more output of the guest. What it has read before can
+/// become up to 8.5 times as long: one byte that is shown, and then the 5 bytes for which the filter
+/// writes [`Screen::restart`].
 const OUTPUT_LIMIT: usize = 64 << 10;
 /// How long a terminal that takes nothing can delay the end of the process.
 const RESET_TIMEOUT: Duration = Duration::from_secs(1);
@@ -203,6 +205,7 @@ impl Terminal {
             if signal.is_some() {
                 return Ok(signal);
             }
+            self.filter.has_lost_terminal();
             let was_restored = !self.settings.is_changed.load(Ordering::Relaxed);
             self.settings.change()?;
             // What was only written in part starts again after this. The shell may have written

@@ -330,9 +330,9 @@ fn the_start_of_the_firmware_ends_the_modes_of_the_guest_before() {
     let output = checked(format!("{before}a\x1b[=3hb").as_bytes());
     let expected = format!("{before}a\x1b[?1049l{modes}b");
     assert_eq!(shown(&output), shown(expected.as_bytes()));
-    // A second time, only the other screen makes a difference.
-    let output = checked(b"\x1b[=3h\x1b[=3h");
-    assert_eq!(shown(&output), shown(modes.repeat(2).as_bytes()));
+    // Without the other screen, that is not left.
+    let output = checked(b"\x1b[=3h");
+    assert_eq!(shown(&output), shown(modes.as_bytes()));
 
     // The sequence can arrive in parts.
     check_parts(b"\x1b[?1049h\x1b[?1ha\x1b[=3hb");
@@ -350,6 +350,78 @@ fn the_start_of_the_firmware_ends_the_modes_of_the_guest_before() {
     filter.filter(output.as_bytes(), &mut Vec::new());
     let expected = "\\x18\\x0f\\x1b(B\\x1b)B\\x1b[?1h";
     assert_eq!(shown(&filter.screen.repeat()), expected);
+}
+
+/// Otherwise the terminal would get about ten times as much as the guest sends.
+#[test]
+fn a_start_after_another_one_is_only_dropped_if_there_was_nothing_in_between() {
+    const START: &str = "\x1b[=3h";
+    let once = filter(START.as_bytes());
+    let check = |charset, between: &str, expected: &str| {
+        let input = format!("{START}{between}{START}");
+        let expected = match expected {
+            "" => once.clone(),
+            text => [&once, text.as_bytes(), &once].concat(),
+        };
+        let output = filter_with(charset, input.as_bytes());
+        assert_eq!(shown(&output), shown(&expected), "{between:?}");
+    };
+    // What the terminal does not get changes nothing there.
+    for between in [
+        "",
+        START,
+        "\0",
+        "\x18",
+        "\x1b[6n",
+        "\x1b]0;title\x07",
+        "\u{9b}",
+        "\x1b[?12h",
+    ] {
+        check(Charset::Utf8, between, "");
+    }
+    // Everything else can, also text: a line can be longer than the screen.
+    for between in ALLOWED
+        .iter()
+        .chain(&["a", " ", "\n", "\r", "\x07", "\u{fc}"])
+    {
+        // The restart after this also ends the other screen.
+        if !["47h", "1047h", "1049h"]
+            .iter()
+            .any(|mode| between.contains(mode))
+        {
+            check(Charset::Utf8, between, between);
+        }
+    }
+    check(Charset::Ascii, "\u{fc}", "?");
+    let output = filter(format!("{START}\x1b[?1049h{START}").as_bytes());
+    let expected = [&once, &b"\x1b[?1049h\x1b[?1049l"[..], &once].concat();
+    assert_eq!(shown(&output), shown(&expected));
+
+    // A message of this program.
+    let mut filter = Filter::new(Charset::Utf8);
+    let mut output = Vec::new();
+    filter.filter(START.as_bytes(), &mut output);
+    filter.notice("a", &mut output);
+    let length = output.len();
+    filter.filter(START.as_bytes(), &mut output);
+    assert_eq!(shown(&output[length..]), shown(&once));
+}
+
+/// Together with `OUTPUT_LIMIT`, this is what the specification says about the memory.
+#[test]
+fn the_output_is_at_most_a_few_times_as_long_as_the_input() {
+    for (input, factor) in [
+        (&b"\x1b[=3h"[..], 0.1),
+        (b"\xff\x1b[=3h", 8.5),
+        (b"a\x1b[=3h", 8.5),
+        (b"\x1b[?47h\x1b[=3h", 8.5),
+        (b"\x0e\xff\x1b[=3h", 8.5),
+        (b"\x0e\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", 5.0),
+    ] {
+        let input = input.repeat(1000);
+        let ratio = checked(&input).len() as f64 / input.len() as f64;
+        assert!(ratio <= factor, "{}: {ratio}", shown(&input[..12]));
+    }
 }
 
 /// Every last byte, with each kind of values. So nothing is allowed by mistake.
