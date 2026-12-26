@@ -54,5 +54,5 @@ The user is `ubuntu`, who can use `sudo` without a password. No password works, 
 - The boot loader has no input either, so you cannot choose an older kernel in its menu.
 - The guest cannot reach the internet, and other machines cannot reach the guest. To connect a VM to a network, use `tivisor run` with a tap of your own.
 - Snaps do not work. The script disables `snapd`, which without a network needs 30 seconds to stop. Automatic updates are off. VMs from earlier versions of this script, before it used UEFI, still run `snapd`. In such a VM, run `sudo systemctl mask --now snapd.service snapd.socket snapd.seeded.service` once, or create a new VM.
-- There is no command to pause, save or change a running VM.
+- The script does not turn on the management API, so you cannot pause or restart the VM from outside. `tivisor run --api PATH` can do that, see the [README](../README.md). There is no command yet to save a VM.
 - Only one VM at a time can use the script in a working tree.

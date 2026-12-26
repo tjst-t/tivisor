@@ -2,7 +2,7 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM.
 
-> **Status: early development.** The specification and design are written, and the implementation is in progress. The command `tivisor run` starts a Linux kernel directly, or UEFI firmware that boots from a disk, on up to 255 vCPUs, with raw disks and network interfaces, and shows the serial output. The guest can restart and turn the power off. There is no serial input yet, the management API can only show the status and the events, and end the VM, and UEFI variables and Secure Boot do not work as on a real machine ([details](#starting-from-a-disk-with-uefi)). The process isolates itself from the host, but this is new and was only tested on one host, so do not use it for guests that you do not trust.
+> **Status: early development.** The specification and design are written, and the implementation is in progress. The command `tivisor run` starts a Linux kernel directly, or UEFI firmware that boots from a disk, on up to 255 vCPUs, with raw disks and network interfaces, and shows the serial output. The guest can restart and turn the power off. There is no serial input yet, and no command to save a VM. The management API can show the status and the events, pause and restart the VM, press its power button, and end it. UEFI variables and Secure Boot do not work as on a real machine ([details](#starting-from-a-disk-with-uefi)). The process isolates itself from the host, but this is new and was only tested on one host, so do not use it for guests that you do not trust.
 >
 > **To try it with Ubuntu and SSH, see [`docs/try-ubuntu.md`](docs/try-ubuntu.md).**
 
