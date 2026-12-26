@@ -694,3 +694,85 @@ fn the_memory_map_does_not_list_the_image() {
         [(0, 3 * GIB, 1), kvm, (4 * GIB, GIB, 1), iommu]
     );
 }
+
+/// The device of a VM with firmware, and the key of the file with the commands.
+fn device_with_loader() -> (FwCfg, u16) {
+    let mut items = Items::new();
+    for name in [
+        "etc/table-loader2",
+        "table-loader",
+        "etc/table-loader",
+        "last",
+    ] {
+        items.add_file(name, name.as_bytes());
+    }
+    (FwCfg::new(memory(), items), FILE + 2)
+}
+
+/// The first selection counts, whichever way the guest uses and whatever it does then.
+#[test]
+fn the_first_selection_of_the_commands_asks_for_a_check() {
+    const CHECK: Option<ConfigChange> = Some(ConfigChange::CheckBars);
+    let by_register = |device: &FwCfg, key: u16| device.write(0, &key.to_le_bytes());
+    let by_dma = |action: u32, length: u32| {
+        move |device: &FwCfg, key: u16| {
+            put_request(device, REQUEST_AT, selecting(key) | action, length, TARGET);
+            device.write(8, &(REQUEST_AT as u32).to_be_bytes())
+        }
+    };
+    type Select<'a> = &'a dyn Fn(&FwCfg, u16) -> Option<ConfigChange>;
+    let ways: [Select; 5] = [
+        &by_register,
+        &by_dma(0, 0),
+        &by_dma(CONTROL_READ, 16),
+        &by_dma(CONTROL_SKIP, 1),
+        // Refused, but selected.
+        &by_dma(CONTROL_READ, u32::MAX),
+    ];
+    for way in ways {
+        for write in [0, KEY_WRITE] {
+            let (device, loader) = device_with_loader();
+            for key in [KEY_DIRECTORY, FILE, FILE + 1, FILE + 3, 0x3000] {
+                for other in ways {
+                    assert_eq!(other(&device, key), None, "{key:#x}");
+                }
+            }
+            assert_eq!(way(&device, loader | write), CHECK);
+            assert_eq!(device.state().key, loader);
+            for again in ways {
+                assert_eq!(again(&device, loader), None);
+            }
+        }
+    }
+    // The answer is there before the check begins.
+    let (device, loader) = device_with_loader();
+    assert_eq!(by_dma(CONTROL_READ, 16)(&device, loader), CHECK);
+    assert_eq!(ram(&device, TARGET, 16), b"etc/table-loader");
+    assert_eq!(ram(&device, REQUEST_AT, 4), [0; 4]);
+}
+
+/// The guest does not select an item if it only names it.
+#[test]
+fn a_request_that_does_not_select_asks_for_nothing() {
+    let (device, loader) = device_with_loader();
+    let control = selecting(loader) & !CONTROL_SELECT;
+    assert_eq!(request(&device, control | CONTROL_READ, 4, TARGET), 0);
+    // This one is not in RAM.
+    assert_eq!(device.write(4, &u32::MAX.to_be_bytes()), None);
+    assert_eq!(device.write(8, &[0; 4]), None);
+}
+
+/// Nothing about this is saved, so a restored VM asks once more, but only for a new selection.
+#[test]
+fn a_restored_device_asks_only_for_a_new_selection() {
+    let (old, loader) = device_with_loader();
+    assert!(old.write(0, &loader.to_le_bytes()).is_some());
+    let (new, _) = device_with_loader();
+    new.set_state(&old.state()).unwrap();
+    assert_eq!(read_bytes(&new, 3), b"etc");
+    assert_eq!(request(&new, CONTROL_READ, 4, TARGET), 0);
+    assert_eq!(
+        new.write(0, &loader.to_le_bytes()),
+        Some(ConfigChange::CheckBars)
+    );
+}

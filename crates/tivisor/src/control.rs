@@ -12,7 +12,8 @@
 //! for something else, and for the locks of the devices. Devices must therefore return
 //! soon. The first of these waits ends when the vCPUs did not end in time (`ending`).
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::sync::mpsc::RecvTimeoutError;
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use crate::bars::BarId;
 use crate::bus::{BusEditor, ConfigChange};
 use crate::clock::ClockStatus;
+use crate::config_space::Bar;
 use crate::devices::{Devices, RestoredDevices};
 use crate::ending::Ending;
 pub use crate::host_work::WaitCause;
@@ -110,7 +112,9 @@ impl ControlHandle {
         match change {
             ConfigChange::Reset => self.ending.begin_for_guest(ControlEnd::ResetRequested),
             ConfigChange::PowerOff => self.ending.begin_for_guest(ControlEnd::PoweredOff),
-            ConfigChange::UpdatePci(_) | ConfigChange::IgnoredSleep(_) => {}
+            ConfigChange::UpdatePci(_)
+            | ConfigChange::IgnoredSleep(_)
+            | ConfigChange::CheckBars => {}
         }
         let (reply, answer) = mpsc::channel();
         if self.requests.send(Request::Change(change, reply)).is_err() {
@@ -310,8 +314,21 @@ pub enum Event {
     /// [`MachineHandle::resume`]: crate::machine::MachineHandle::resume
     /// [`MachineHandle::change_generation_id`]: crate::machine::MachineHandle::change_generation_id
     NewGenerationId(GenerationId),
+    /// The firmware has given no possible address to these BARs, so they cannot respond, and the
+    /// guest cannot use their devices (S-F4). The VM continues, but if one BAR does not fit, the
+    /// firmware can give up all of them. Then it finds no disk and prints nothing.
+    ///
+    /// This is about all BARs of the VM, the largest first, because it is probably the reason. It
+    /// comes when the firmware is done with them, whether they are enabled or not, and before the
+    /// guest starts an operating system, which could still find addresses for them. It is sent
+    /// once, and not again after a reset. Without firmware it does not exist.
+    BarsNotAssigned {
+        /// The BARs with their kinds and sizes. There is at least one.
+        bars: Vec<(BarId, Bar)>,
+    },
     /// The guest enabled a BAR that has not responded for a second, because its address
-    /// is not possible or another BAR is there.
+    /// is not possible or another BAR is there. This is not sent for a BAR of
+    /// [`Self::BarsNotAssigned`] until it has responded once, also after a reset.
     BarHidden(BarId),
     /// The host refused to register a BAR. It does not respond, and the device is broken.
     BarFailed {
@@ -521,6 +538,10 @@ pub(crate) struct Limits {
     /// When [`Event::DeviceFailed`], [`Event::DiskError`] and [`Event::DiskWaits`] were last
     /// sent for each slot.
     device_event: BTreeMap<(u8, FailureKind), Instant>,
+    /// Whether [`Event::BarsNotAssigned`] was sent.
+    bars_event: bool,
+    /// The BARs of that event that have not responded since then.
+    not_assigned: BTreeSet<BarId>,
     /// Whether [`Event::HugePagesMissing`] was sent.
     missing_event: bool,
     /// Whether [`Event::HugePagesUnknown`] was sent.
@@ -556,6 +577,8 @@ impl Limits {
             failed_event: BTreeMap::new(),
             io_event: BTreeMap::new(),
             device_event: BTreeMap::new(),
+            bars_event: false,
+            not_assigned: BTreeSet::new(),
             missing_event: false,
             unknown_event: false,
             clock_event: false,
@@ -591,6 +614,15 @@ impl Limits {
     pub(crate) fn report_clock(&mut self, status: ClockStatus) {
         if !status.is_common() && !std::mem::replace(&mut self.clock_event, true) {
             self.send(Event::ClockNotShared(status));
+        }
+    }
+
+    /// Reports BARs without a possible address, but only the first time.
+    fn report_unusable_bars(&mut self, mut bars: Vec<(BarId, Bar)>) {
+        if !bars.is_empty() && !std::mem::replace(&mut self.bars_event, true) {
+            bars.sort_by_key(|&(id, bar)| (Reverse(bar.size), id));
+            self.not_assigned = bars.iter().map(|&(id, _)| id).collect();
+            self.send(Event::BarsNotAssigned { bars });
         }
     }
 
@@ -1000,6 +1032,11 @@ impl Control {
                     // Nobody waits for the answer if the VM is ending.
                     let _ = reply.send(());
                 }
+                Ok(Request::Change(ConfigChange::CheckBars, reply)) => {
+                    self.check_bars();
+                    // Nobody waits for the answer if the VM is ending.
+                    let _ = reply.send(());
+                }
                 Ok(Request::Change(ConfigChange::Reset, _)) => return ControlEnd::ResetRequested,
                 Ok(Request::Change(ConfigChange::PowerOff, _)) => return ControlEnd::PoweredOff,
                 Ok(Request::AllowDelays(allowed)) => self.allow_delays(allowed),
@@ -1078,8 +1115,29 @@ impl Control {
             }
         }
         let known = std::mem::take(&mut self.hidden);
-        let since = |bar| known.get(&bar).copied().unwrap_or(Some(now));
+        let not_assigned = &mut self.limits.not_assigned;
+        not_assigned.retain(|&bar| !pci.is_visible(bar));
+        let since = |bar| {
+            let is_new = !not_assigned.contains(&bar);
+            known.get(&bar).copied().unwrap_or(is_new.then_some(now))
+        };
         self.hidden = pci.hidden().map(|bar| (bar, since(bar))).collect();
+    }
+
+    /// Reports the BARs that the firmware has left without a possible address, except for those
+    /// that are known to be hidden.
+    fn check_bars(&mut self) {
+        let Some(pci) = &self.editor.pci else {
+            return;
+        };
+        let mut bars = pci.unusable(self.editor.map());
+        bars.retain(|(id, _)| self.hidden.get(id) != Some(&None));
+        self.limits.report_unusable_bars(bars);
+        for id in &self.limits.not_assigned {
+            if let Some(since) = self.hidden.get_mut(id) {
+                *since = None;
+            }
+        }
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -2219,6 +2277,234 @@ mod tests {
         }
         assert!(matches!(events.try_recv(), Ok(Event::BarFailed { .. })));
         assert!(events.try_recv().is_err());
+    }
+
+    fn bars_of(event: Event) -> Vec<(BarId, u64)> {
+        let Event::BarsNotAssigned { bars } = event else {
+            panic!("{event:?}");
+        };
+        bars.into_iter().map(|(id, bar)| (id, bar.size)).collect()
+    }
+
+    /// One BAR of each kind, all at possible addresses except for one, and all disabled.
+    #[test]
+    fn bars_without_a_possible_address_are_found_while_they_are_disabled() {
+        const MIB: u64 = 1 << 20;
+        let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+        let high = map.pci_windows().memory_64.unwrap();
+        let (last_of_64, end_of_64) = (high.end() - MIB, high.end());
+        for (kind, size, good, bad) in [
+            (
+                BarKind::Memory32,
+                MIB,
+                vec![0xc000_0000, 0xdff0_0000],
+                vec![0, 0xbff0_0000, 0xe000_0000, 0xfff0_0000],
+            ),
+            // All ones are the answer to a question about the size. Firmware can leave them there.
+            (BarKind::Memory32, 1 << 31, vec![], vec![0, 0x8000_0000]),
+            (
+                BarKind::Memory64 { prefetchable: true },
+                MIB,
+                vec![high.start(), last_of_64 & !(MIB - 1), 0xc000_0000],
+                vec![
+                    0,
+                    // The upper half alone is right, or the lower one.
+                    high.start() + (1 << 45),
+                    high.start() - MIB,
+                    end_of_64.next_multiple_of(MIB) - MIB,
+                    end_of_64.next_multiple_of(MIB),
+                    !(MIB - 1),
+                ],
+            ),
+            (BarKind::Ports, 0x20, vec![0x1000, 0xffe0], vec![0, 0xfe0]),
+        ] {
+            for (address, is_good) in good
+                .into_iter()
+                .map(|a| (a, true))
+                .chain(bad.into_iter().map(|a| (a, false)))
+            {
+                let mut space = ConfigSpace::new(&Identity::default());
+                space.add_bar(3, Bar { kind, size });
+                let register = BAR + 3 * 4;
+                let _ = space.write(register, &(address as u32).to_le_bytes());
+                if matches!(kind, BarKind::Memory64 { .. }) {
+                    let _ = space.write(register + 4, &((address >> 32) as u32).to_le_bytes());
+                }
+                let (_bus, _handle, mut control) = control([Arc::new(Mutex::new(space)) as _]);
+                let (sender, events) = mpsc::channel();
+                control.on_event(move |event| sender.send(event).unwrap());
+                control.check_bars();
+                let found = events.try_iter().map(bars_of).collect::<Vec<_>>();
+                let expected = vec![(BarId { slot: 1, bar: 3 }, size)];
+                let expected = if is_good { vec![] } else { vec![expected] };
+                assert_eq!(found, expected, "{kind:?} at {address:#x}");
+            }
+        }
+    }
+
+    /// The largest BAR comes first. Nothing changes, and the next check says nothing.
+    #[test]
+    fn a_check_reports_all_bars_together_and_changes_nothing() {
+        let small = Function::new(Constant(1));
+        let mut space = ConfigSpace::new(&Identity::default());
+        let kind = BarKind::Memory64 {
+            prefetchable: false,
+        };
+        let size = 1 << 45;
+        space.add_bar(2, Bar { kind, size });
+        let large = Arc::new(Mutex::new(space));
+        // The BAR of slot 4 responds, so that of slot 3 cannot. The host has refused that of slot 5,
+        // which has an event of its own.
+        let [same_place, visible, refused] = [3, 4, 5].map(|n| Function::new(Constant(n)));
+        same_place.set_address(A);
+        visible.set_address(A);
+        refused.set_address(B);
+        *refused.operations.lock().unwrap() = Err(0);
+        let (bus, _handle, mut control) = control([
+            small as _,
+            large as _,
+            same_place as _,
+            Arc::clone(&visible) as _,
+            Arc::clone(&refused) as _,
+        ]);
+        visible.write(COMMAND, &ENABLED);
+        refused.write(COMMAND, &ENABLED);
+        control.update_pci().unwrap();
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| sender.send(event).unwrap());
+        let before = control.pci_state().unwrap();
+        control.check_bars();
+        let expected = [(2, 2, size), (1, 0, SIZE.into()), (3, 0, SIZE.into())];
+        let expected = expected.map(|(slot, bar, size)| (BarId { slot, bar }, size));
+        assert_eq!(bars_of(events.try_recv().unwrap()), expected);
+        assert_eq!(control.pci_state().unwrap(), before);
+        assert_eq!(read(&bus, A), 4);
+        control.check_bars();
+        assert!(events.try_recv().is_err());
+        // The next VM of the process says nothing either.
+        control.limits.reset(ResetReason::Operator, 1);
+        assert_eq!(events.try_recv(), Ok(Event::Reset(ResetReason::Operator)));
+        control.check_bars();
+        assert!(events.try_recv().is_err());
+    }
+
+    /// The same BAR is not reported twice, whichever event comes first.
+    #[test]
+    fn a_bar_without_an_address_is_not_reported_as_hidden_too() {
+        const BAD: u32 = 0x1000;
+        let functions = [1, 2, 3].map(|n| Function::new(Constant(n)));
+        let [disabled, pending, known] = &functions;
+        let (_bus, _handle, mut control) =
+            control(functions.each_ref().map(|f| Arc::clone(f) as _));
+        let (sender, events) = mpsc::channel();
+        control.on_event(move |event| sender.send(event).unwrap());
+        let id = |slot| BarId { slot, bar: 0 };
+        let late = |control: &mut Control| {
+            control.update_pci().unwrap();
+            control.report_hidden(Instant::now() + EVENT_INTERVAL * 2);
+        };
+        for function in &functions {
+            function.set_address(BAD);
+        }
+        known.write(COMMAND, &ENABLED);
+        late(&mut control);
+        assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(3))));
+
+        pending.write(COMMAND, &ENABLED);
+        control.update_pci().unwrap();
+        assert!(control.next_deadline().is_some());
+        control.check_bars();
+        let bars = bars_of(events.try_recv().unwrap());
+        assert_eq!(bars, [1, 2].map(|slot| (id(slot), SIZE.into())));
+        assert_eq!(control.next_deadline(), None);
+        // The guest enables it, or turns it off and on.
+        disabled.write(COMMAND, &ENABLED);
+        pending.write(COMMAND, &[0]);
+        late(&mut control);
+        pending.write(COMMAND, &ENABLED);
+        late(&mut control);
+        assert!(events.try_recv().is_err());
+        // After the guest has found a place for it, a new problem is another one.
+        disabled.set_address(A);
+        late(&mut control);
+        assert!(events.try_recv().is_err());
+        disabled.set_address(BAD);
+        late(&mut control);
+        assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(1))));
+    }
+
+    /// The event is sent once for the process, so a later VM can only report the others as hidden.
+    #[test]
+    fn after_a_reset_only_reported_bars_are_not_reported_as_hidden() {
+        const BAD: u32 = 0x1000;
+        let (sender, events) = mpsc::channel();
+        let mut limits = Limits::new(Box::new(move |_, event| sender.send(event).unwrap()));
+        let id = |slot| BarId { slot, bar: 0 };
+        for boot in 0..2 {
+            let functions = [1, 2].map(|n| Function::new(Constant(n)));
+            let mut root = PciRoot::new();
+            for (slot, function) in (1..).zip(&functions) {
+                root.add(slot, Arc::clone(function) as _).unwrap();
+            }
+            let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
+            let (_bus, mut editor) = DeviceBus::new(map);
+            root.attach(&mut editor).unwrap();
+            let (_handle, mut control) = Control::with_limits(editor, limits);
+            let [reported, other] = &functions;
+            reported.set_address(BAD);
+            other.set_address(if boot == 0 { A } else { BAD });
+            if boot == 1 {
+                // This one is hidden before the check, and the other one after it.
+                other.write(COMMAND, &ENABLED);
+                control.update_pci().unwrap();
+            }
+            control.check_bars();
+            if boot == 0 {
+                let bars = bars_of(events.try_recv().unwrap());
+                assert_eq!(bars, [(id(1), SIZE.into())]);
+            }
+            reported.write(COMMAND, &ENABLED);
+            control.update_pci().unwrap();
+            control.report_hidden(Instant::now() + EVENT_INTERVAL * 2);
+            if boot == 1 {
+                assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(2))));
+            }
+            assert!(events.try_recv().is_err());
+            limits = control.into_limits();
+        }
+    }
+
+    /// Whoever wants to save, reset or end the VM during a check waits only for the check.
+    #[test]
+    fn nothing_blocks_during_a_check() {
+        for end in [ConfigChange::Reset, ConfigChange::PowerOff] {
+            let (_bus, handle, mut control) = control([Function::new(Constant(1)) as _]);
+            let before = control.pci_state().unwrap();
+            let (sender, events) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            control.on_event(move |event| {
+                sender.send(event).unwrap();
+                released.recv().unwrap();
+            });
+            let ended = spawn(move || control.run());
+            let check = send(&handle, ConfigChange::CheckBars);
+            assert!(matches!(
+                events.recv_timeout(TIMEOUT),
+                Ok(Event::BarsNotAssigned { .. })
+            ));
+            let state = {
+                let handle = handle.clone();
+                spawn(move || handle.pci_state())
+            };
+            assert!(state.recv_timeout(WATCH).is_err());
+            assert!(is_waiting(&check));
+            release.send(()).unwrap();
+            assert_eq!(check.recv_timeout(TIMEOUT), Ok(Outcome::Done));
+            assert_eq!(state.recv_timeout(TIMEOUT), Ok(Ok(before)));
+            let end = spawn(move || handle.request(end));
+            assert_eq!(end.recv_timeout(TIMEOUT), Ok(Outcome::Terminated));
+            assert!(ended.recv_timeout(TIMEOUT).is_ok());
+        }
     }
 
     #[test]

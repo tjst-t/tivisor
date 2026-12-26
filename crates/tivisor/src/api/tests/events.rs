@@ -13,6 +13,7 @@ use crate::api::server::MAX_LASTING;
 use crate::api::{EndReason, Vm, warning_text};
 use crate::bars::BarId;
 use crate::clock::ClockStatus;
+use crate::config_space::{Bar, BarKind};
 use crate::control::{Event, ResetReason, WaitCause};
 use crate::vm::RamStatus;
 use crate::vmgenid::GenerationId;
@@ -183,6 +184,14 @@ fn every_event_of_the_vm_has_a_name() {
             ("io_not_finished", None, Some("disks/disk0"), None, None),
         ),
     ];
+    let memory = |size| Bar {
+        kind: BarKind::Memory32,
+        size,
+    };
+    let ports = Bar {
+        kind: BarKind::Ports,
+        size: 0x20,
+    };
     let warnings = [
         (
             Event::SaveNotFinished,
@@ -195,6 +204,29 @@ fn every_event_of_the_vm_has_a_name() {
             "bar_hidden",
             Some("disks/disk0"),
             "BAR 4 of PCI slot 2 does not respond",
+        ),
+        (
+            Event::BarsNotAssigned {
+                bars: vec![
+                    (bar(2), memory(1 << 31)),
+                    (BarId { slot: 2, bar: 0 }, ports),
+                ],
+            },
+            "bars_not_assigned",
+            Some("disks/disk0"),
+            "the firmware found no usable addresses for some BARs, so the guest cannot use their \
+             devices unless its operating system finds some, and may not start; one BAR that is \
+             too large can be the reason for all of them: BAR 4 of PCI slot 2 (0x80000000 bytes of 32-bit memory), BAR 0 of PCI slot 2 \
+             (0x20 I/O ports)",
+        ),
+        (
+            // About several devices.
+            Event::BarsNotAssigned {
+                bars: vec![(bar(1), memory(1 << 20)), (bar(2), memory(1 << 12))],
+            },
+            "bars_not_assigned",
+            None,
+            "the firmware found no usable addresses",
         ),
         (
             Event::BarFailed {

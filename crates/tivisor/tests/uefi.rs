@@ -1,13 +1,17 @@
 //! Starts VMs from UEFI firmware, and from images that act as if they were firmware.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor::address_map::RegionKind;
+use tivisor::bars::BarId;
+use tivisor::config_space::{Bar, BarKind};
+use tivisor::control::Event;
 use tivisor::firmware::Firmware;
 use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
-use tivisor::machine::{BootSource, Config, Machine};
+use tivisor::machine::{BootSource, Config, Machine, VmState};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, Disk, VirtioPci};
 
@@ -284,8 +288,8 @@ machine_code!(
     "ret",
 );
 
-/// An image of 4 MiB with [`checks`].
-fn image_with_checks() -> Vec<u8> {
+/// An image of 4 MiB that starts with this code, which is in the last 4 KiB and in real mode.
+fn image_with(code: &[u8]) -> Vec<u8> {
     const LAST_64_KIB: usize = 0x3f_0000;
     let mut image = vec![0xf4; 0x40_0000];
     let mut put = |offset: usize, data: &[u8]| {
@@ -299,7 +303,7 @@ fn image_with_checks() -> Vec<u8> {
         LAST_64_KIB + 0xe018,
         &0x00cf_9300_0000_ffffu64.to_le_bytes(),
     );
-    put(LAST_64_KIB + 0xf000, checks());
+    put(LAST_64_KIB + 0xf000, code);
     // The reset vector: a jump to 0xf000.
     put(LAST_64_KIB + 0xfff0, &[0xe9, 0x0d, 0xf0]);
     image
@@ -310,7 +314,10 @@ fn image_with_checks() -> Vec<u8> {
 #[test]
 fn images_cannot_be_changed_and_absent_devices_read_as_ones() {
     let _alone = alone();
-    let guest = Running::new(config(image_with_checks(), 1, 256 * MIB), create_restricted);
+    let guest = Running::new(
+        config(image_with(checks()), 1, 256 * MIB),
+        create_restricted,
+    );
     guest.wait_until("result", |output| {
         output.contains('!') || output.matches("ok\n").count() >= 3
     });
@@ -550,4 +557,167 @@ fn bars_work_with_a_page_more_than_3_gib() {
 #[test]
 fn bars_work_with_5_gib() {
     linux_uses_the_bars(5 << 30);
+}
+
+/// A device with one BAR in slot 5, in a machine with a disk.
+fn config_with_bar(image: Vec<u8>, bar: Bar) -> Config {
+    let mut config = config(image, 2, 256 * MIB);
+    let mut add_disk = config.add_devices;
+    config.add_devices = Box::new(move |vm, root, interrupts| {
+        root.add(5, Arc::new(TestDevice::with_bars(&[(0, bar)])))?;
+        add_disk(vm, root, interrupts)
+    });
+    config
+}
+
+/// The BARs of the only event about BARs.
+#[track_caller]
+fn bars_not_assigned(guest: &Running) -> Vec<(BarId, Bar)> {
+    let events = guest.bar_events();
+    let [Event::BarsNotAssigned { bars }] = &events[..] else {
+        panic!("{events:?}");
+    };
+    bars.clone()
+}
+
+/// The firmware then gives up all BARs, finds no disk and prints nothing, so only the event tells
+/// what is wrong.
+#[test]
+fn bars_that_do_not_fit_are_reported_once() {
+    let _alone = alone();
+    let map = Firmware::address_map(&Host::open().unwrap(), 256 * MIB).unwrap();
+    let mut windows = map.regions().filter(|r| r.kind == RegionKind::PciWindow);
+    let high = windows.nth(1).unwrap().range;
+    for (kind, size) in [
+        (BarKind::Memory32, 1 << 31),
+        (
+            BarKind::Memory64 { prefetchable: true },
+            high.len().next_power_of_two(),
+        ),
+    ] {
+        let bar = Bar { kind, size };
+        let guest = Running::new(config_with_bar(firmware(), bar), create_restricted);
+        guest.wait_until("event about BARs", |_| !guest.bar_events().is_empty());
+        // Longer than a hidden BAR needs for its own event.
+        thread::sleep(Duration::from_secs(2));
+        let bars = bars_not_assigned(&guest);
+        assert_eq!(bars[0], (BarId { slot: 5, bar: 0 }, bar));
+        // The disk has only one BAR, and it could have an address.
+        assert_eq!(bars.len(), 2, "{bars:?}");
+        assert_eq!(bars[1].0.slot, DISK);
+        assert_eq!(guest.handle.state(), VmState::Running);
+        guest.end_with_bar_events();
+    }
+}
+
+// Selects the file with the commands for the tables, prints a line, and waits. No BAR has an address
+// then.
+machine_code!(
+    select_commands,
+    ".code16",
+    "cli",
+    "mov dx, 0x510",
+    "mov ax, 0x22",
+    "out dx, ax",
+    "mov dx, 0x3f8",
+    "mov al, 'k'",
+    "out dx, al",
+    "mov al, 10",
+    "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
+/// The guest continues after the event, and the next VMs of the process do not repeat it. The vCPU
+/// waits while the event is sent, and a pause, a reset and the end do not have to wait for more.
+#[test]
+fn the_check_of_the_bars_delays_nothing_else() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum During {
+        Nothing,
+        Pause,
+        Reset,
+        End,
+    }
+    let _alone = alone();
+    let kind = BarKind::Memory32;
+    let bar = Bar { kind, size: 0x1000 };
+    for during in [During::Nothing, During::Pause, During::Reset, During::End] {
+        let mut config = config_with_bar(image_with(select_commands()), bar);
+        let (entered, is_checking) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        config.on_event = Box::new(move |boot, event| {
+            let is_second_start =
+                during == During::Reset && boot == 1 && matches!(event, Event::Started { .. });
+            if is_second_start || matches!(event, Event::BarsNotAssigned { .. }) {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+            }
+        });
+        let guest = Running::new(config, create_restricted);
+        is_checking.recv_timeout(Duration::from_secs(120)).unwrap();
+        assert_eq!(guest.output.text(), "", "the vCPU does not wait");
+        let handle = guest.handle.clone();
+        let other = thread::spawn(move || match during {
+            During::Nothing => {}
+            During::Pause => handle.pause(Duration::MAX).unwrap(),
+            During::Reset => assert_eq!(handle.reset().unwrap(), 1),
+            During::End => assert!(handle.end()),
+        });
+        // Time for the other thread. The result is the same without it.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(guest.output.text(), "", "the vCPU does not wait");
+        release.send(()).unwrap();
+        if during == During::Reset {
+            // The first VM has ended, whether it could still print or not, and the second one
+            // waits for the event.
+            is_checking.recv_timeout(Duration::from_secs(120)).unwrap();
+            let count = guest.output.text().matches("k\n").count();
+            release.send(()).unwrap();
+            guest.wait_for("k\n", count + 1);
+        }
+        other.join().unwrap();
+        match during {
+            During::Nothing => guest.wait_for("k\n", 1),
+            During::Pause => {
+                assert_eq!(guest.handle.state(), VmState::Paused);
+                guest.handle.resume(Duration::MAX).unwrap();
+                guest.wait_for("k\n", 1);
+            }
+            During::Reset | During::End => {}
+        }
+        if during == During::Nothing {
+            for count in 2..=3 {
+                guest.handle.reset().unwrap();
+                guest.wait_for("k\n", count);
+            }
+        }
+        assert_eq!(bars_not_assigned(&guest).len(), 2, "{during:?}");
+        guest.end_with_bar_events();
+    }
+}
+
+/// The firmware moves the BARs several times, and nothing that is only for a moment may be reported.
+/// Each start is a new process for the limits of the events.
+#[test]
+#[ignore = "takes minutes"]
+fn fifty_starts_report_no_bar() {
+    let _alone = alone();
+    for (i, (vcpus, ram)) in [(1, 256 * MIB), (2, 1 << 30), (4, 5 << 30), (16, 3 << 30)]
+        .into_iter()
+        .cycle()
+        .take(50)
+        .enumerate()
+    {
+        let linux = disk(|path| {
+            let line = "console=ttyS0 panic=-1";
+            efi::create_linux_disk(path, &kernel(), &reboot_initramfs(), line);
+        });
+        let disks = vec![(DISK, linux), (3, empty_disk())];
+        let config = config_with(firmware_with_order(&[DISK, 3]), vcpus, ram, disks);
+        let guest = Running::new(config, create_restricted);
+        guest.wait_for(READY, 1);
+        println!("start {i}: {vcpus} vCPUs, {} MiB", ram / MIB);
+        guest.end();
+    }
 }

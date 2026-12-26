@@ -5,9 +5,9 @@ use std::io;
 use std::sync::{Arc, Weak};
 
 use crate::address_map::{AddressMap, PCI_CONFIG};
-use crate::bars::{BarId, Placement, Wanted, place};
+use crate::bars::{BarId, BarState, Placement, Wanted, place};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device, Space, StillInUse};
-use crate::config_space::Decoding;
+use crate::config_space::{BARS, Bar, BarKind, Decoding};
 use crate::host_work::{HostWork, ReportedFailures, SlowOperations, Wake};
 use crate::pci::{Mmconfig, PciFunction, PciRoot, SLOTS};
 use crate::pci_state::{self, PciNotRestored, PciNotSaved, PciState};
@@ -170,6 +170,31 @@ impl PciLayout {
         self.placement.hidden()
     }
 
+    /// Whether this BAR responds.
+    pub(crate) fn is_visible(&self, bar: BarId) -> bool {
+        matches!(self.placement.state(bar), Some(BarState::Visible(_)))
+    }
+
+    /// The BARs that could not respond if the guest enabled all of them now, because they have no
+    /// possible address or another BAR has the same one. A BAR that the host has refused is not
+    /// among them. This only reads registers, and changes nothing.
+    pub(crate) fn unusable(&self, map: &AddressMap) -> Vec<(BarId, Bar)> {
+        let mut functions = functions(&self.root);
+        for (_, function, decoding) in &mut functions {
+            for (index, bar) in decoding.bars.iter_mut().enumerate() {
+                if let Some((bar, address @ None)) = bar {
+                    *address = Some(address_in_registers(&***function, index, *bar));
+                }
+            }
+        }
+        let placement = placement_now(&functions, map, &self.placement);
+        let bar = |id: BarId| {
+            let (.., decoding) = functions.iter().find(|(slot, ..)| *slot == id.slot)?;
+            Some((id, decoding.bars[usize::from(id.bar)]?.0))
+        };
+        placement.hidden().filter_map(bar).collect()
+    }
+
     /// Stops all functions, because the VM ends. Whatever the guest does from now on, none of
     /// them begins I/O. The next VM waits for what is in flight.
     pub(crate) fn stop_functions(&self, work: &mut HostWork) {
@@ -313,6 +338,20 @@ fn functions(root: &PciRoot) -> Vec<Function<'_>> {
     functions
         .map(|(slot, function)| (slot, function, function.decoding()))
         .collect()
+}
+
+/// The address of a BAR, also while it is disabled.
+fn address_in_registers(function: &dyn PciFunction, index: usize, bar: Bar) -> u64 {
+    let register = |index: usize| {
+        let mut data = [0; 4];
+        function.config_read(BARS + index * 4, &mut data);
+        u64::from(u32::from_le_bytes(data))
+    };
+    let high = match bar.kind {
+        BarKind::Memory64 { .. } => register(index + 1),
+        BarKind::Memory32 | BarKind::Ports => 0,
+    };
+    (high << 32 | register(index)) & !(bar.size - 1)
 }
 
 /// Where the BARs belong after `previous`.

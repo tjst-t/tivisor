@@ -11,12 +11,14 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::address_map::{AddressMap, RegionKind};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::device_state::InvalidState;
 use crate::memory::GuestMemory;
+use crate::table_loader;
 
 /// The first port. The data register is the next one.
 const PORT: u16 = 0x510;
@@ -140,6 +142,16 @@ impl Items {
         };
     }
 
+    /// The key of a file.
+    fn key(&self, name: &str) -> Option<u16> {
+        let is_name = |entry: &[u8; FILE_ENTRY]| {
+            let end = 8 + name.len();
+            entry[8..end] == *name.as_bytes() && entry[end] == 0
+        };
+        let entry = self.files.iter().find(|entry| is_name(entry))?;
+        Some(u16::from_be_bytes([entry[4], entry[5]]))
+    }
+
     /// All items, with the directory.
     fn finish(mut self) -> BTreeMap<u16, Box<[u8]>> {
         let count = (self.files.len() as u32).to_be_bytes();
@@ -235,6 +247,11 @@ pub(crate) struct FwCfg {
     items: BTreeMap<u16, Box<[u8]>>,
     memory: Arc<GuestMemory>,
     registers: Mutex<Registers>,
+    /// The key of [`table_loader::FILE`].
+    loader: Option<u16>,
+    /// Whether the guest has selected it. This is not part of the state for a save: without it,
+    /// the restored VM can only ask once more.
+    loader_selected: AtomicBool,
 }
 
 impl fmt::Debug for FwCfg {
@@ -263,6 +280,8 @@ impl FwCfg {
 
     fn new(memory: Arc<GuestMemory>, items: Items) -> Self {
         Self {
+            loader: items.key(table_loader::FILE),
+            loader_selected: AtomicBool::new(false),
             items: items.finish(),
             memory,
             registers: Mutex::default(),
@@ -326,6 +345,17 @@ impl FwCfg {
         self.items.get(&key).map_or(&[], |item| item)
     }
 
+    /// What to do after the guest has selected this key.
+    ///
+    /// The firmware selects the file with the commands for the ACPI tables for the first time right
+    /// after it has given addresses to the BARs, or has failed to. Nothing else tells that this is
+    /// over (S-F4).
+    fn after_selection(&self, key: u16) -> Option<ConfigChange> {
+        let is_first = self.loader == Some(key & !KEY_WRITE)
+            && !self.loader_selected.swap(true, Ordering::Relaxed);
+        is_first.then_some(ConfigChange::CheckBars)
+    }
+
     /// Reads the next byte of the selected item.
     fn next_byte(&self) -> u8 {
         let mut registers = self.registers();
@@ -336,15 +366,11 @@ impl FwCfg {
 
     /// Handles the DMA request at `address`. If that is not in RAM, there is no place for an
     /// answer, and nothing happens.
-    fn handle_request(&self, address: u64) {
-        let Some(place) = self.memory.segments(address, REQUEST as u64) else {
-            return;
-        };
+    fn handle_request(&self, address: u64) -> Option<ConfigChange> {
+        let place = self.memory.segments(address, REQUEST as u64)?;
         // Read only once, because the guest can change it at any time (S-G4).
         let mut request = [0; REQUEST];
-        if self.memory.read_at(&place, 0, &mut request).is_none() {
-            return;
-        }
+        self.memory.read_at(&place, 0, &mut request)?;
         let [c0, c1, c2, c3, l0, l1, l2, l3, target @ ..] = request;
         let control = u32::from_be_bytes([c0, c1, c2, c3]);
         let length = u32::from_be_bytes([l0, l1, l2, l3]);
@@ -354,6 +380,9 @@ impl FwCfg {
         };
         // It cannot fail, because the place was checked.
         let _ = self.memory.write_at(&place, 0, &result.to_be_bytes());
+        // Also if the transfer was refused, because the item is selected then too.
+        let selects = control & CONTROL_SELECT != 0;
+        selects.then(|| self.after_selection((control >> 16) as u16))?
     }
 
     /// Does what the request asks for. A refused transfer changes neither RAM nor the position.
@@ -414,7 +443,11 @@ impl Device for FwCfg {
 
     fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
         match ((offset, data.len()), data) {
-            (SELECTOR, &[low, high]) => self.registers().select(u16::from_le_bytes([low, high])),
+            (SELECTOR, &[low, high]) => {
+                let key = u16::from_le_bytes([low, high]);
+                self.registers().select(key);
+                return self.after_selection(key);
+            }
             (DMA_HIGH, &[a, b, c, d]) => {
                 self.registers().dma_high = u32::from_be_bytes([a, b, c, d]);
             }
@@ -422,7 +455,7 @@ impl Device for FwCfg {
                 // Used only once, so a guest can leave it out for addresses below 4 GiB.
                 let high = std::mem::take(&mut self.registers().dma_high);
                 let low = u32::from_be_bytes([a, b, c, d]);
-                self.handle_request(u64::from(high) << 32 | u64::from(low));
+                return self.handle_request(u64::from(high) << 32 | u64::from(low));
             }
             // This includes the data register, which is read-only.
             _ => {}

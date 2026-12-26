@@ -41,6 +41,10 @@ pub enum ConfigChange {
     /// when nobody reads them. A device asks for this only once, because the answer takes time
     /// and the operator is told only once.
     IgnoredSleep(u8),
+    /// Change nothing, but look for BARs that could not respond if the guest enabled them, and
+    /// tell the operator about them (S-F4). The firmware has just finished giving addresses to all
+    /// BARs. The vCPU waits, so that the registers are still those of the firmware.
+    CheckBars,
 }
 
 impl ConfigChange {
@@ -48,7 +52,7 @@ impl ConfigChange {
     pub(crate) fn asked_by(self, slot: u8) -> Self {
         match self {
             Self::UpdatePci(_) => Self::UpdatePci(Some(slot)),
-            Self::Reset | Self::PowerOff | Self::IgnoredSleep(_) => self,
+            Self::Reset | Self::PowerOff | Self::IgnoredSleep(_) | Self::CheckBars => self,
         }
     }
 }

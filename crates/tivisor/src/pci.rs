@@ -13,7 +13,7 @@ use std::time::Instant;
 use crate::address_map::{AddressMap, PCI_CONFIG};
 use crate::bars::{self, BarId, BarsDoNotFit, Placement};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
-use crate::config_space::{ConfigSpace, Decoding, Identity, clears_bus_master};
+use crate::config_space::{BARS, ConfigSpace, Decoding, Identity, clears_bus_master};
 use crate::devices::Health;
 use crate::host_work::HostWork;
 use crate::pci_layout::PciLayout;
@@ -327,7 +327,6 @@ impl PciRoot {
     ///
     /// Call this after all devices were added.
     pub fn configure(&self, map: &AddressMap) -> Result<(), BarsDoNotFit> {
-        const BARS: usize = 0x10;
         let mut bars = Vec::new();
         for (slot, function) in self.functions() {
             for (index, bar) in (0..).zip(function.decoding().bars) {

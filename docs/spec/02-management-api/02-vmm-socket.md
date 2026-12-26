@@ -489,7 +489,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `ended` | `powered_off`、`terminated`、`signal`、`error` | VM が終わった。最後のイベントである |
 | `job` | ジョブの状態 | ジョブが始まった、終わった |
 | `device_failed`、`disk_error`、`disk_waits`、`io_not_finished` | | 装置の故障など（`control::Event` の同じ名前のもの） |
-| `warning` | `save_not_finished`、`bar_hidden`、`huge_pages_missing`、`real_time_went_back` など、`control::Event` の名前 | ほかの警告 |
+| `warning` | `save_not_finished`、`bars_not_assigned`、`bar_hidden`、`huge_pages_missing`、`real_time_went_back` など、`control::Event` の名前 | ほかの警告 |
 
 - 停止に関わるイベント（`started`、`paused`、`resumed`、`pause_reasons_changed`）には、変わった後の `pause_reasons` の全体を入れる。空なら、止まっていない。
 - **`ended` は、必ず最後にする。** 進んでいるジョブの結果を決め、その `job` のイベントを出した後に出す。
@@ -497,6 +497,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 - `boot` は、そのイベントが起きた VM の番号である。`reset` だけは、次の VM の番号になる。
 - `message` は 1,024 バイトまでとする。`failed` と、`error` の `ended` だけは 4,096 バイトまでとする。改行と続く空白は、1 つの空白に替える。
 - いま出すのは、`pause_reasons_changed`（#116）と `job`（#76）のほかのすべてである。復元したことは、まだイベントにしない。`tivisor restore` と一緒に決める（#76）。VM Generation ID の新しい値（`control::Event::NewGenerationId`）も出さない。値を渡す引数がまだなく、受け取っても次の起動で使えないためである。`GetStatus` の項目と一緒に、#76 か、値を保存する #80 で足す。`control::Event` に種類を足すときは、`api/events.rs` で、API での名前か、出さないことを必ず決める。決めなければコンパイルできない。
+- `bars_not_assigned` は、ファームウェアから使える番地を割り当てられなかった BAR をまとめて 1 つのイベントで知らせる（[S-F4](../03-firmware-boot/01-behavior.md)）。すべてが同じ装置の BAR なら `device` を入れる。複数の装置なら入れず、`message` にスロットの番号を書く。BAR が多いと、`message` の長さの上限で、小さい BAR が省かれる。
 - 装置のイベントは、`control::Event` と同じく、1 分に 1 回などに制限されている。**イベントがないことを、問題がないことの証明にしない。** いまの状態は `GetStatus` で分かる。
 - vCPU のスレッドの番号は、`started` に入れない。最大 255 個あり、バッファーが大きくなるためである。`GetStatus` で読む。[S-L3](../01-vm-execution/01-behavior.md) の「イベントで対応を知らせる」は、VMM の中の `control::Event` のことである。
 - **ゲストは、イベントが届くのを待たない。** vCPU を CPU に固定する管理側は、`--paused` で起動し、固定してから `Resume` する。ゲストのリセットの後は、固定する前に少し動く。

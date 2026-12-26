@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::status::{one_line, reset_reason};
+use crate::bars::BarId;
+use crate::config_space::{Bar, BarKind};
 use crate::control::Event;
 use crate::json::{TooLong, ValueWriter, write_message};
 use crate::virtio::Signal;
@@ -105,6 +107,11 @@ impl Content {
                 "the reset waits, because a canceled save has not finished writing its files"
                     .into(),
             ),
+            Event::BarsNotAssigned { bars } => {
+                let first = bars.first().map(|(id, _)| id.slot);
+                let slot = first.filter(|&slot| bars.iter().all(|(id, _)| id.slot == slot));
+                warning("bars_not_assigned", slot, bars_not_assigned(bars))
+            }
             Event::BarHidden(bar) => warning(
                 "bar_hidden",
                 Some(bar.slot),
@@ -183,6 +190,24 @@ impl Content {
             ),
         })
     }
+}
+
+/// The largest BAR comes first, so that only smaller ones are cut off if the text is too long.
+fn bars_not_assigned(bars: &[(BarId, Bar)]) -> String {
+    let mut text = "the firmware found no usable addresses for some BARs, so the guest cannot use \
+                    their devices unless its operating system finds some, and may not start; one BAR that is too large can be the reason \
+                    for all of them: "
+        .to_owned();
+    for (i, (id, bar)) in bars.iter().enumerate() {
+        let separator = if i == 0 { "" } else { ", " };
+        let kind = match bar.kind {
+            BarKind::Memory32 => "bytes of 32-bit memory",
+            BarKind::Memory64 { .. } => "bytes of 64-bit memory",
+            BarKind::Ports => "I/O ports",
+        };
+        let _ = write!(text, "{separator}{id} ({:#x} {kind})", bar.size);
+    }
+    text
 }
 
 /// Pairs of a vCPU and an MSR.

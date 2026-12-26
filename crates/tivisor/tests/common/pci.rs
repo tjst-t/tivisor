@@ -43,6 +43,16 @@ impl TestDevice {
     ];
 
     pub fn new(id: u32) -> Self {
+        let device = Self::with_bars(&Self::BARS);
+        for (index, _) in Self::BARS {
+            let mut content = device.content[usize::from(index)].lock().unwrap();
+            content[..4].copy_from_slice(&id.to_le_bytes());
+        }
+        device
+    }
+
+    /// A device with these BARs. The guest must not use those that are larger than 16 MiB.
+    pub fn with_bars(bars: &[(u8, Bar)]) -> Self {
         let mut space = ConfigSpace::new(&Identity {
             vendor: 0x1234,
             device: 0x5678,
@@ -50,11 +60,10 @@ impl TestDevice {
             ..Identity::default()
         });
         let mut content = [const { Mutex::new(Vec::new()) }; 6];
-        for (index, bar) in Self::BARS {
+        for &(index, bar) in bars {
             space.add_bar(index, bar);
             let content = content[usize::from(index)].get_mut().unwrap();
-            content.extend(id.to_le_bytes());
-            content.resize(bar.size as usize, 0);
+            content.resize(bar.size.min(16 << 20) as usize, 0);
         }
         Self {
             space: Mutex::new(space),

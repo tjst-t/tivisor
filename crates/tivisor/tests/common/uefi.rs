@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use tivisor::control::Event;
 use tivisor::machine::{Config, End, Machine, MachineError, MachineHandle};
 use tivisor::virtio::{Disk, DiskOptions};
 
@@ -73,6 +74,7 @@ impl Write for Output {
 pub struct Running {
     pub handle: MachineHandle,
     pub output: Output,
+    events: Arc<Mutex<Vec<Event>>>,
     thread: JoinHandle<(Machine, Result<End, MachineError>)>,
 }
 
@@ -84,6 +86,13 @@ impl Running {
     ) -> Self {
         let output = Output::default();
         config.serial = Box::new(output.clone());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let all = Arc::clone(&events);
+        let mut on_event = config.on_event;
+        config.on_event = Box::new(move |boot, event| {
+            all.lock().unwrap().push(event.clone());
+            on_event(boot, event);
+        });
         let (sender, handle) = std::sync::mpsc::channel();
         let thread = thread::spawn(move || {
             let mut machine = create(config);
@@ -95,6 +104,7 @@ impl Running {
         Self {
             handle,
             output,
+            events,
             thread,
         }
     }
@@ -137,8 +147,24 @@ impl Running {
         }
     }
 
-    /// Ends the VM and returns the machine.
+    /// The events until now that are about BARs without a usable address.
+    pub fn bar_events(&self) -> Vec<Event> {
+        let events = self.events.lock().unwrap();
+        let is_about_bars =
+            |e: &&Event| matches!(e, Event::BarsNotAssigned { .. } | Event::BarHidden(_));
+        events.iter().filter(is_about_bars).cloned().collect()
+    }
+
+    /// Ends the VM and returns the machine. All BARs must have had usable addresses.
+    #[track_caller]
     pub fn end(self) -> Machine {
+        let events = self.bar_events();
+        assert!(events.is_empty(), "{events:?}");
+        self.end_with_bar_events()
+    }
+
+    /// The same if the test has looked at [`Self::bar_events`].
+    pub fn end_with_bar_events(self) -> Machine {
         self.handle.end();
         let (machine, result) = self.thread.join().unwrap();
         assert_eq!(result.unwrap(), End::Requested);
