@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
-use super::in_flight::{IoInFlight, Steps};
+use super::in_flight::{FailedIo, IoInFlight, Steps};
 use super::{Backend, Description, Fault, IoTracker, QueueLimits, Queues, Signal, Turn, VirtioPci};
 use crate::host_work::WaitCause;
 use crate::pci::{FailureReporter, SlowOperations};
@@ -681,7 +681,9 @@ impl DiskIo {
                 {
                     // Before the request goes back, or it would be taken again at once.
                     let mut failed = self.tracker.failed_io();
-                    failed.get_or_insert_with(Instant::now);
+                    let since = failed.as_ref().map_or_else(Instant::now, |f| f.since);
+                    let error = text.clone();
+                    *failed = Some(FailedIo { since, error });
                     if let Some(failures) = self.failures.get() {
                         failures.report_waiting_disk(text, cause);
                     }

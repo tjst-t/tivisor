@@ -165,6 +165,46 @@ impl NewThread {
     }
 }
 
+/// What the process has given up, for the operator. The default is the one before the VM exists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IsolationStatus {
+    pub system_calls: SystemCalls,
+    pub files: Files,
+}
+
+/// Which threads can only make the system calls in a list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SystemCalls {
+    /// The main thread still opens files. All others are restricted.
+    #[default]
+    Pending,
+    /// All.
+    Restricted,
+    /// Only those that handle data of the guest or of a client, because the user wants that.
+    SomeThreads,
+}
+
+/// Whether Landlock restricts the files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Files {
+    /// The main thread still opens files.
+    #[default]
+    Pending,
+    /// It does.
+    Restricted,
+    /// The host does not support it, for this reason.
+    Unsupported(String),
+    /// The user does not want it.
+    Off,
+}
+
+impl IsolationStatus {
+    /// Whether the user wants the isolation.
+    pub fn is_enabled(&self) -> bool {
+        self.system_calls != SystemCalls::SomeThreads
+    }
+}
+
 /// The restrictions of the whole process.
 #[derive(Debug)]
 pub struct Isolation {
@@ -209,6 +249,25 @@ impl Isolation {
     /// Why the files are not restricted (Landlock), if the host does not support that.
     pub fn landlock_error(&self) -> Option<&io::Error> {
         self.restrictions.as_ref()?.files.as_ref().err()
+    }
+
+    /// What applies now.
+    pub fn status(&self) -> IsolationStatus {
+        if self.restrictions.is_none() {
+            return IsolationStatus {
+                system_calls: SystemCalls::SomeThreads,
+                files: Files::Off,
+            };
+        }
+        let (system_calls, files) = match self.is_complete.get() {
+            true => (SystemCalls::Restricted, Files::Restricted),
+            false => (SystemCalls::Pending, Files::Pending),
+        };
+        let error = self.landlock_error();
+        IsolationStatus {
+            system_calls,
+            files: error.map_or(files, |e| Files::Unsupported(e.to_string())),
+        }
     }
 
     /// Whether threads with [`SocketFile::allow_remove`] can remove the socket at the end.

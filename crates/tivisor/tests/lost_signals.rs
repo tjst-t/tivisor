@@ -316,7 +316,12 @@ fn a_machine_resets_and_ends_although_signals_failed() {
     let mut guest = Remote::new(3);
     let mut vcpus = wait_for_event_of_start(&guest);
     let actions: [(fn(&Remote), _); 3] = [
-        (|guest| guest.handle.reset().unwrap(), Operator),
+        (
+            |guest| {
+                guest.handle.reset().unwrap();
+            },
+            Operator,
+        ),
         (|guest| guest.last_out8(0xcf9, 0x06), Guest),
         (Remote::triple_fault, TripleFault),
     ];

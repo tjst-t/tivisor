@@ -1,13 +1,19 @@
 //! The end and the reset of a real VM, while the kernel works on a request of its disk.
 
+use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
 
 use super::disk::{Call, DIRECT, FakeHost, options, unblock_at_the_end};
 use super::requests::LoneDisk;
 use super::*;
+use crate::bus::ConfigChange;
+use crate::config_space::{ConfigSpace, Decoding, Identity};
 use crate::control::{ResetReason, WaitCause};
+use crate::devices::Health;
+use crate::host_work::{IoCompletion, StopCompletion};
 use crate::linux::{self, Kernel};
 use crate::machine::{AddDevices, BootSource, Config, End, Machine, MachineError, MachineHandle};
+use crate::pci::{PciFunction, SlowOperations};
 use crate::topology::Topology;
 
 /// The machine waits this long for I/O, so everything that does not wait for it must be
@@ -25,7 +31,7 @@ pub(super) fn machine(add_devices: AddDevices) -> (Receiver<Event>, Machine) {
     let (sender, events) = mpsc::channel();
     let mut config = Config::new(Topology::one_package(1), 64 << 20, boot, Duration::ZERO);
     config.add_devices = add_devices;
-    config.on_event = Box::new(move |event| {
+    config.on_event = Box::new(move |_, event| {
         let _ = sender.send(event);
     });
     let host = crate::host::Host::open().unwrap();
@@ -162,7 +168,8 @@ fn a_reset_waits_for_io_and_can_be_ended() {
     });
     assert_no_wait(ended.unwrap());
     assert_eq!(result.unwrap(), End::Requested);
-    assert_eq!(guest.handle.reset_statistics().count, 1);
+    // The second one had begun.
+    assert_eq!(guest.handle.reset_statistics().count, 2);
 }
 
 /// The host has no space for a write whose VM has ended. The event comes before that of the reset,
@@ -329,4 +336,82 @@ fn a_machine_can_run_after_its_first_vm_was_freed() {
         guest.end();
     });
     assert_eq!(result.unwrap(), End::Requested);
+}
+
+/// Ends the VM while somebody looks at its devices, who then has the last reference to them.
+struct EndsTheVm {
+    handle: Arc<OnceLock<MachineHandle>>,
+    has_ended: Arc<Mutex<Receiver<()>>>,
+}
+
+impl PciFunction for EndsTheVm {
+    fn config_read(&self, _: usize, _: &mut [u8]) {}
+    fn config_write(&self, _: usize, _: &[u8]) -> Option<ConfigChange> {
+        None
+    }
+    fn decoding(&self) -> Decoding {
+        ConfigSpace::new(&Identity::default()).decoding()
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+    fn resume(&self, _: &mut SlowOperations) {}
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
+    fn health(&self) -> Health {
+        assert!(self.handle.get().unwrap().end());
+        let has_ended = self.has_ended.lock().unwrap();
+        has_ended.recv_timeout(TIMEOUT).unwrap();
+        Health::Works
+    }
+}
+
+/// Another system call would end the process.
+#[test]
+fn the_thread_of_the_api_can_free_the_devices() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(options());
+    let for_handle = Arc::<OnceLock<_>>::default();
+    let (sender, has_ended) = mpsc::channel();
+    let has_ended = Arc::new(Mutex::new(has_ended));
+    let for_vm = Arc::clone(&for_handle);
+    let (vms, all) = mpsc::channel();
+    let (events, mut machine) = machine(Box::new(move |vm, root, _| {
+        let thread = DeviceThread::new()?;
+        root.add(SLOT, VirtioPci::rng(vm, &thread)?)?;
+        let device = disk.connect(|description, create| {
+            VirtioPci::new(pci::Host::of(vm), &thread, description, create)
+        })?;
+        vms.send(Arc::downgrade(&device))?;
+        root.add(SLOT + 1, device)?;
+        root.add(
+            SLOT + 2,
+            Arc::new(EndsTheVm {
+                handle: Arc::clone(&for_vm),
+                has_ended: Arc::clone(&has_ended),
+            }),
+        )?;
+        Ok(())
+    }));
+    let handle = machine.handle();
+    assert!(for_handle.set(handle.clone()).is_ok());
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            assert_eq!(machine.run().unwrap(), End::Requested);
+            sender.send(()).unwrap();
+        });
+        // The host can cause others before it.
+        while !matches!(events.recv_timeout(TIMEOUT), Ok(Event::Started { .. })) {}
+        let device = all.recv_timeout(TIMEOUT).unwrap();
+        let for_thread = Weak::clone(&device);
+        let asking = crate::seccomp::spawn("test", crate::api::control::allowed(), move || {
+            let status = handle.status();
+            (status.devices.len(), for_thread.strong_count())
+        });
+        assert_eq!(asking.unwrap().join().unwrap(), (4, 0));
+    });
 }

@@ -280,7 +280,7 @@ pub(super) fn busy_machine_with(
     config.ram_allocation = RamAllocation::OnDemand;
     config.topology = Topology::one_package(VCPUS as u32);
     let (sender, events) = channel();
-    config.on_event = Box::new(move |event| {
+    config.on_event = Box::new(move |_, event| {
         let _ = sender.send(event);
     });
     let ram = Ram::default();
@@ -337,7 +337,9 @@ fn spin(time: Duration) {
 }
 
 pub(super) fn vm_is_paused(state: &State) -> bool {
-    matches!(&state.phase, Phase::Running { vcpus, .. } if vcpus.is_paused())
+    state
+        .announced_vcpus()
+        .is_some_and(ThreadsHandle::is_paused)
 }
 
 /// Everything that the two threads with the requests share.
@@ -461,7 +463,7 @@ fn request_at_random(count: u64) {
     let Stage::Built(built) = &mut machine.stage else {
         unreachable!();
     };
-    built.kept.limits = Limits::new(Box::new(move |event| sender.send(event).unwrap()));
+    built.kept.limits = Limits::new(Box::new(move |_, event| sender.send(event).unwrap()));
     let requests = Arc::new(Requests {
         handle: machine.handle(),
         ram,
@@ -729,7 +731,9 @@ fn a_request_at_the_last_moment_of_a_pause_is_not_overlooked() {
     wait_until("the machine runs", || handle.has_started());
     wait_for_progress(&ram);
     let for_hook = handle.clone();
-    hook::set(Point::Paused, move || for_hook.reset().unwrap());
+    hook::set(Point::Paused, move || {
+        for_hook.reset().unwrap();
+    });
     handle.pause(TIMEOUT).unwrap();
     // This is the next VM.
     assert_eq!(handle.reset_statistics().count, 1);
@@ -767,7 +771,7 @@ fn an_operation_has_no_effect_on_a_vm_that_was_started_later() {
         assert_requested(&results);
         wait_until("the machine runs again", || {
             let state = handle.0.lock();
-            state.runs == 2 && matches!(state.phase, Phase::Running { .. })
+            state.runs == 2 && state.announced_vcpus().is_some()
         });
         let limit = Limit::new(TIMEOUT);
         let result = match action {
@@ -796,7 +800,7 @@ fn the_thread_that_runs_the_vm_cannot_pause_or_resume_it() {
     let handle = Arc::new(OnceLock::<MachineHandle>::new());
     let (sender, results) = channel();
     let for_event = Arc::clone(&handle);
-    config.on_event = Box::new(move |event| {
+    config.on_event = Box::new(move |_, event| {
         let handle = for_event.get().unwrap();
         let timeout = Duration::from_secs(1);
         match event {
@@ -868,7 +872,7 @@ fn a_pause_waits_for_the_control_thread() {
     let Stage::Built(built) = &mut machine.stage else {
         unreachable!();
     };
-    built.kept.limits = Limits::new(Box::new(move |event| {
+    built.kept.limits = Limits::new(Box::new(move |_, event| {
         if event == Event::Paused {
             count.fetch_add(1, SeqCst);
             let _ = continues.recv();
@@ -930,7 +934,7 @@ fn a_pause_during_a_reset_stops_the_next_vm_before_its_first_instruction() {
             drop(creation);
             wait_until("the next VM exists", || {
                 let state = handle.0.lock();
-                state.statistics.count == round + 1 && matches!(state.phase, Phase::Running { .. })
+                state.statistics.count == round + 1 && state.announced_vcpus().is_some()
             });
             thread::sleep(Duration::from_millis(20));
             assert_eq!(counters(&ram), Some([0; VCPUS]));
@@ -1093,7 +1097,7 @@ fn requests_during_a_reset(ends_during_build: bool) {
     let mut config = config(&image_with(first()), b"");
     config.ram_allocation = RamAllocation::OnDemand;
     let (sender, events) = channel();
-    config.on_event = Box::new(move |event| {
+    config.on_event = Box::new(move |_, event| {
         let _ = sender.send(event);
     });
     let (build, builds) = channel();
@@ -1267,7 +1271,7 @@ fn a_panic_during_a_pause_lets_the_vm_continue() {
 #[test]
 fn a_clock_that_is_not_shared_is_reported_once() {
     let (sender, events) = channel();
-    let mut limits = Limits::new(Box::new(move |event| sender.send(event).unwrap()));
+    let mut limits = Limits::new(Box::new(move |_, event| sender.send(event).unwrap()));
     let status = |same_tsc_offset, kvm_has_one_clock| ClockStatus {
         same_tsc_offset,
         kvm_has_one_clock,

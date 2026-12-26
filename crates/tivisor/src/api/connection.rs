@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::descriptors::{Closer, Descriptor, receive};
 use super::rate::Rate;
-use super::request::Answer;
+use super::request::{Answer, Question};
 use crate::json::MESSAGE_SIZE;
 
 /// How long a client may take, and how much it may ask for.
@@ -58,6 +58,21 @@ pub(super) enum Next {
     Writable(Instant),
     /// Not before this time.
     At(Instant),
+    /// When [`Connection::reply`] has got the answer to [`Connection::take_question`]. There is no
+    /// limit, because that thread waits for nothing. If the client is gone, this is only noticed
+    /// then.
+    Answered,
+}
+
+impl Next {
+    /// When it has to be called even if there is no event.
+    pub(super) fn deadline(&self, now: Instant) -> Option<Instant> {
+        match *self {
+            Self::Now => Some(now),
+            Self::Readable(time) | Self::Writable(time) | Self::At(time) => Some(time),
+            Self::Answered => None,
+        }
+    }
 }
 
 /// The connection has to be closed, which happens when it is dropped.
@@ -73,6 +88,8 @@ enum State {
     Delayed {
         until: Instant,
     },
+    /// Another thread has to answer this. `None` if it was asked.
+    Asking(Option<Question>),
     Sending {
         reply: Vec<u8>,
         sent: usize,
@@ -125,8 +142,26 @@ impl Connection {
             State::Receiving { .. } => self.receive(shared, now),
             State::Delayed { until } if now < *until => Ok(Next::At(*until)),
             State::Delayed { .. } => self.answer(shared, now),
+            State::Asking(_) => Ok(Next::Answered),
             State::Sending { .. } => self.send(shared, now),
         }
+    }
+
+    /// What another thread has to answer. Returns it only once.
+    pub(super) fn take_question(&mut self) -> Option<Question> {
+        match &mut self.state {
+            State::Asking(question) => question.take(),
+            _ => None,
+        }
+    }
+
+    /// Begins to send the answer of the other thread with the next [`Self::step`].
+    pub(super) fn reply(&mut self, reply: Vec<u8>, limits: &Limits, now: Instant) {
+        self.state = State::Sending {
+            reply,
+            sent: 0,
+            deadline: now + limits.reply,
+        };
     }
 
     /// The length of the first request without its NUL byte, if all of it is there.
@@ -223,12 +258,12 @@ impl Connection {
                 self.begin_receiving(&shared.limits, now);
                 Ok(Next::Now)
             }
+            Answer::Ask(question) => {
+                self.state = State::Asking(Some(question));
+                Ok(Next::Answered)
+            }
             Answer::Reply(reply) => {
-                self.state = State::Sending {
-                    reply,
-                    sent: 0,
-                    deadline: now + shared.limits.reply,
-                };
+                self.reply(reply, &shared.limits, now);
                 self.send(shared, now)
             }
         }

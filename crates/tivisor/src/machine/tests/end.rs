@@ -107,7 +107,7 @@ fn every_attempt_that_fails_because_of_io_is_reported() {
     let mut machine = after_a_vm(4 << 20);
     machine.leave_timeout = Duration::from_millis(1);
     let (sender, events) = channel();
-    let limits = Limits::new(Box::new(move |event| sender.send(event).unwrap()));
+    let limits = Limits::new(Box::new(move |_, event| sender.send(event).unwrap()));
     let battery = Battery::new(0);
     let vm = {
         let (host, map) = (&machine.plan.host, &machine.plan.map);
@@ -283,7 +283,7 @@ impl Blocked {
         config.ram_allocation = RamAllocation::OnDemand;
         config.topology = Topology::one_package(3);
         let (sender, events) = channel();
-        config.on_event = Box::new(move |event| {
+        config.on_event = Box::new(move |_, event| {
             let _ = sender.send(event);
         });
         let (block, blocked, unblock) = steps(|(), _: &mut _| None);

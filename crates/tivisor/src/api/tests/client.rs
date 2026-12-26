@@ -1,0 +1,202 @@
+//! The client of `tivisor`, with servers that send anything.
+
+use std::path::Path;
+
+use super::vm::{running, status};
+use super::*;
+use crate::api::Vm;
+use crate::api::client::{self, ClientError, Format, call as call_with_timeout};
+use crate::api::request::{Question, answer_question};
+use crate::devices::Health;
+use crate::machine::{Activity, MachineStatus, ResetStatistics, VmState};
+
+/// Gives one client this reply, and then closes the connection. Returns what the client does.
+fn receive<T>(reply: Vec<u8>, client: impl FnOnce(&Path) -> T) -> T {
+    let directory = Directory::for_sockets();
+    let path = directory.0.join("api");
+    let listener = UnixListener::bind(&path).unwrap();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let length = read(&socket, &mut request).unwrap();
+            let expected = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetStatus"}"#;
+            assert_eq!(request[..length], terminated(expected));
+            // The client may have seen enough.
+            let _ = socket.write_all(&reply);
+        });
+        client(&path)
+    })
+}
+
+fn receive_status(reply: &[u8], format: Format) -> Result<String, ClientError> {
+    receive(reply.into(), |path| client::status(path, format))
+}
+
+#[test]
+fn a_human_can_read_the_status() {
+    let mut status = status(Vm::Created(MachineStatus {
+        state: VmState::Paused,
+        activity: Some(Activity::Saving),
+        boot: 2,
+        devices: vec![(
+            1,
+            Health::Failed("a\u{1b}[2J\nState: b\u{9b}\u{202e}".into()),
+        )],
+        resets: ResetStatistics {
+            count: 2,
+            last: Some(crate::control::ResetReason::TripleFault),
+            last_triple_fault: Some("vCPU 0".into()),
+        },
+        error: Some("no more".into()),
+        ..running()
+    }));
+    let reply = answer_question(Question::Status, "00ff", &status).unwrap();
+    let text = receive_status(&reply, Format::Text).unwrap();
+    // The control characters of the guest are gone.
+    let expected = "\
+State:          paused
+Activity:       saving
+Paused by:      operator
+Error:          no more
+Resets:         2, the last one: triple_fault
+Triple fault:   vCPU 0
+RAM:            64 MiB
+vCPUs:          1
+vCPU threads:   0=77
+Device:         rng/rng0 (slot 1): failed, a\u{fffd}[2J\u{fffd}State: b\u{fffd}\u{fffd}
+Isolation:      on, seccomp: all, Landlock: active
+Instance:       00ff
+Boot:           2
+Last event:     5
+";
+    assert_eq!(text, expected);
+
+    // All that is there without a VM.
+    status.vm = Vm::Creating;
+    status.isolation.files = crate::isolation::Files::Unsupported("old".into());
+    let reply = answer_question(Question::Status, "00ff", &status).unwrap();
+    let text = receive_status(&reply, Format::Text).unwrap();
+    let expected = "\
+State:          creating
+Resets:         0
+RAM:            64 MiB
+vCPUs:          0
+Isolation:      on, seccomp: all, Landlock: unsupported (old)
+Instance:       00ff
+Boot:           0
+Last event:     5
+";
+    assert_eq!(text, expected);
+}
+
+/// It can have more than this version knows, and is not changed.
+#[test]
+fn programs_get_the_whole_reply() {
+    let reply = answer_question(Question::Status, "00ff", &status(Vm::Creating)).unwrap();
+    let reply = String::from_utf8(reply).unwrap();
+    let newer = reply.replacen('{', "{\"new\":[1],\n", 1).replacen(
+        "\"state\"",
+        "\"later\":\"\u{7f}\u{9b}\u{61c}\u{200b}\u{2028}\u{202e}\u{2066}\u{feff}é\",\"state\"",
+        1,
+    );
+    assert!(receive_status(newer.as_bytes(), Format::Text).is_ok());
+    let text = receive_status(newer.as_bytes(), Format::Json).unwrap();
+    let expected = newer
+        .replace(",\n", ", ")
+        .replace(
+            "\u{7f}\u{9b}\u{61c}\u{200b}\u{2028}\u{202e}\u{2066}\u{feff}",
+            r"\u007f\u009b\u061c\u200b\u2028\u202e\u2066\ufeff",
+        )
+        .replace('\0', "\n");
+    assert_eq!(text, expected);
+}
+
+#[test]
+fn an_error_of_the_server_is_shown() {
+    for (reply, expected) in [
+        (
+            r#"{"error":"a.Internal","parameters":{"message":"a\u001bb","summary":{}}}"#,
+            "a.Internal: a\u{fffd}b",
+        ),
+        (
+            r#"{"error":"a.InvalidParameter","parameters":{"parameter":"b"}}"#,
+            "a.InvalidParameter: b",
+        ),
+        (r#"{"error":"a.B"}"#, "a.B"),
+    ] {
+        for format in [Format::Text, Format::Json] {
+            match receive_status(&terminated(reply), format) {
+                Err(ClientError::Refused(text)) => assert_eq!(text, expected),
+                result => panic!("{result:?}"),
+            }
+        }
+    }
+}
+
+/// The request was sent, so it could have had an effect.
+#[test]
+fn a_reply_that_is_wrong_or_missing_leaves_the_result_unknown() {
+    let reply = answer_question(Question::Status, "00ff", &status(Vm::Creating)).unwrap();
+    let text = String::from_utf8(reply.clone()).unwrap();
+    for (name, reply) in [
+        ("none", vec![]),
+        ("a part", reply[..reply.len() - 1].to_vec()),
+        ("no JSON", b"{\0".to_vec()),
+        ("without a status", b"{}\0".to_vec()),
+        ("too large", vec![b' '; MESSAGE_SIZE + 1]),
+        (
+            "too large, with an end",
+            [vec![b' '; MESSAGE_SIZE], vec![0]].concat(),
+        ),
+        ("another type", text.replace("\"creating\"", "1").into()),
+        ("missing", text.replace("\"ram_bytes\"", "\"ram\"").into()),
+        ("error of another type", b"{\"error\":1}\0".to_vec()),
+    ] {
+        match receive_status(&reply, Format::Json) {
+            Err(ClientError::Unknown(_)) => {}
+            result => panic!("{name}: {result:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_client_does_not_wait_forever() {
+    let directory = Directory::for_sockets();
+    let path = directory.0.join("api");
+    let listener = UnixListener::bind(&path).unwrap();
+    let mut timeout = Duration::from_millis(50);
+    // The kernel accepts it, and nobody answers.
+    loop {
+        match call_with_timeout(&path, "GetStatus", timeout) {
+            Err(ClientError::Unknown(_)) => break,
+            // On a busy host, the time can be over before that.
+            Err(ClientError::NotSent(e)) if e.kind() == ErrorKind::TimedOut => timeout *= 2,
+            result => panic!("{result:?}"),
+        }
+    }
+    // Nobody accepts any more.
+    // SAFETY: the call has no memory operand.
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    match call_with_timeout(&path, "GetStatus", timeout) {
+        Err(ClientError::NotSent(e)) => assert_eq!(e.kind(), ErrorKind::TimedOut),
+        result => panic!("{result:?}"),
+    }
+}
+
+#[test]
+fn without_a_server_nothing_is_sent() {
+    let directory = Directory::for_sockets();
+    let path = directory.0.join("api");
+    let kind = |path: &Path| match client::status(path, Format::Text) {
+        Err(ClientError::NotSent(e)) => e.kind(),
+        result => panic!("{result:?}"),
+    };
+    assert_eq!(kind(&path), ErrorKind::NotFound);
+    drop(UnixListener::bind(&path).unwrap());
+    assert_eq!(kind(&path), ErrorKind::ConnectionRefused);
+    assert_eq!(
+        kind(&directory.0.join("a".repeat(200))),
+        ErrorKind::InvalidInput
+    );
+}

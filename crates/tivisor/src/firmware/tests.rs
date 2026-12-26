@@ -379,7 +379,7 @@ fn firmware_starts_again_after_a_reset_by_the_guest() {
 fn the_vm_cannot_be_saved() {
     let (sender, events) = std::sync::mpsc::channel();
     let mut config = config(vec![0xf4; IMAGE], 1);
-    config.on_event = Box::new(move |event| {
+    config.on_event = Box::new(move |_, event| {
         let _ = sender.send(event);
     });
     let guest = Running::new(config, |config| Machine::new(host(), config).unwrap());
@@ -449,7 +449,7 @@ fn the_vm_cannot_be_saved_during_its_start() {
     });
     let own = Arc::clone(&handle);
     let mut is_first = true;
-    config.on_event = Box::new(move |event| {
+    config.on_event = Box::new(move |_, event| {
         if matches!(event, Event::Started { .. }) && std::mem::take(&mut is_first) {
             let _ = sender.send(("first start", save(own.get().unwrap())));
         }

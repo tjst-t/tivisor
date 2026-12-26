@@ -3,23 +3,29 @@
 //!
 //! Each connection sends requests in the format of [Varlink](https://varlink.org). One thread,
 //! `api`, accepts the connections, reads the requests and sends the replies. It never waits for
-//! a client, and may only make a few system calls. Whoever may connect may do everything with
-//! this VM. The limits in this module keep a client with a defect from disturbing the VM and the
-//! other clients.
+//! a client, and may only make a few system calls. Another one, `api-control`, asks the VM.
+//! Whoever may connect may do everything with this VM. The limits in this module keep a client with
+//! a defect from disturbing the VM and the other clients.
 //!
 //! - [`socket`]: the file of the socket
 //! - [`server`]: the thread, and which connection is next
 //! - [`connection`]: the bytes of one connection, and when it is closed
 //! - [`request`]: what a request means, and the reply to it
+//! - [`control`]: the thread that asks the VM
+//! - [`status`]: what the VM is doing, and how that is written
 //! - [`descriptors`]: receives descriptors, and closes them on a thread of their own
+//! - [`client`]: the other side, for the commands of `tivisor`
 //! - [`rate`]: how many requests are allowed in a time
 
+pub mod client;
 mod connection;
+pub(crate) mod control;
 mod descriptors;
 mod rate;
 mod request;
 mod server;
 mod socket;
+mod status;
 
 #[cfg(test)]
 mod tests;
@@ -27,3 +33,4 @@ mod tests;
 pub use server::Server;
 pub(crate) use server::add_calls;
 pub use socket::{MAX_PATH, SocketFile, create_socket};
+pub use status::{Operator, Status, Vm, new_instance};

@@ -2,9 +2,10 @@
 
 use super::boot::{cpio, elf, kernel, restart_on_button};
 use super::*;
+use std::os::unix::ffi::OsStringExt;
 
 /// The process of these tests.
-const PROCESS: &str = "run::defects::power_off::process_with_a_disk";
+pub(super) const PROCESS: &str = "run::defects::power_off::process_with_a_disk";
 /// The process waits before the first start of the VM until a signal had its effect.
 const WAIT_BEFORE_START: &str = "wait-before-start";
 
@@ -38,7 +39,9 @@ fn process_with_a_disk() {
     WAITS_BEFORE_START.store(directory.join(WAIT_BEFORE_START).exists(), Ordering::SeqCst);
     let initramfs = directory.join("initramfs");
     let code = exit_code_of(Arguments {
-        api: None,
+        api: fs::read(directory.join("api"))
+            .ok()
+            .map(|path| OsString::from_vec(path).into()),
         disks: vec![DiskArgument {
             path: directory.join("disk"),
             read_only: false,
@@ -58,7 +61,7 @@ fn process_with_a_disk() {
 }
 
 /// The files for one process.
-pub(super) struct Files(PathBuf);
+pub(super) struct Files(pub(super) PathBuf);
 
 impl Files {
     pub(super) fn new(name: &str, kernel: &[u8]) -> Self {
@@ -85,7 +88,7 @@ impl Files {
     }
 
     /// Returns the process, the lines of the guest, and the messages.
-    fn start(&self) -> (Process, mpsc::Receiver<String>, thread::JoinHandle<String>) {
+    pub(super) fn start(&self) -> (Process, mpsc::Receiver<String>, thread::JoinHandle<String>) {
         self.start_test(PROCESS, false)
     }
 

@@ -273,7 +273,7 @@ impl Remote {
             editor.add_ports(PORTS, 12, Arc::new(ports))?;
             extra(vm, root, editor)
         });
-        config.on_event = Box::new(move |event| {
+        config.on_event = Box::new(move |_, event| {
             let _ = sender.send((event, Instant::now()));
         });
         change(&mut config);

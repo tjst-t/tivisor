@@ -159,7 +159,7 @@ impl Guest {
             }
             add_rng(vm, root)
         });
-        config.on_event = Box::new(move |event| {
+        config.on_event = Box::new(move |_, event| {
             // Two of them depend on the host.
             use Event::{ClockNotShared, HugePagesMissing, Started};
             if !matches!(

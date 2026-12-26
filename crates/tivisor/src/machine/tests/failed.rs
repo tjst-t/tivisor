@@ -52,7 +52,7 @@ impl Device for Fail {
 }
 
 /// The slot of [`Broken`].
-const SLOT: u8 = 5;
+pub(super) const SLOT: u8 = 5;
 
 /// After the end of the VM, the test asks for a reset when it hears of this error.
 const LATE: &str = "late";
@@ -94,21 +94,61 @@ impl PciFunction for Broken {
     }
 }
 
-struct Guest {
-    handle: MachineHandle,
-    ram: Ram,
+pub(super) struct Guest {
+    pub(super) handle: MachineHandle,
+    pub(super) ram: Ram,
     events: Receiver<Event>,
+    /// Every event with its number, and what the machine says about itself at that moment.
+    log: Arc<Mutex<Vec<(u64, Event, MachineStatus)>>>,
     result: Receiver<Result<End, MachineError>>,
     fail: Arc<Fail>,
     broken: Broken,
     /// The results of the resets that `resets_at` has caused.
-    resets: Receiver<Result<(), OperationError>>,
+    resets: Receiver<Result<u64, OperationError>>,
     /// Each VM after the first one waits for this, and its creation fails after `Err`.
-    build: Sender<Result<(), &'static str>>,
+    pub(super) build: Sender<Result<(), &'static str>>,
+}
+
+/// Every test of this file also checks that each event has the right number, and that the state
+/// is not older.
+impl Drop for Guest {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            return;
+        }
+        // The last VM that ran, and the one that the last other event was about.
+        let (mut last, mut newest) = (0, 0);
+        for (boot, event, status) in &*self.log.lock().unwrap() {
+            let context = format!("{boot} {event:?} {status:?}");
+            assert!(status.boot >= *boot, "{context}");
+            match event {
+                Event::DeviceFailed { .. } | Event::IoNotFinished { .. } => {
+                    assert_eq!(*boot, last, "{context}");
+                    continue;
+                }
+                Event::Started { threads, .. } => {
+                    last = *boot;
+                    assert_eq!(&status.vcpus, threads, "{context}");
+                }
+                Event::Reset(reason) => {
+                    assert!(*boot > newest, "{context}");
+                    assert_eq!(status.resets.last, Some(*reason), "{context}");
+                    assert_ne!(status.activity, None, "{context}");
+                }
+                Event::Failed { error } => {
+                    assert_eq!(status.state, VmState::Failed, "{context}");
+                    assert_eq!(status.error.as_ref(), Some(error), "{context}");
+                }
+                _ => {}
+            }
+            assert!(*boot >= newest, "{context}");
+            newest = *boot;
+        }
+    }
 }
 
 impl Guest {
-    fn new(failure_timeout: Duration) -> Self {
+    pub(super) fn new(failure_timeout: Duration) -> Self {
         Self::start(failure_timeout, |_| false, run)
     }
 
@@ -125,9 +165,14 @@ impl Guest {
         let handle = Arc::new(OnceLock::<MachineHandle>::new());
         let for_events = Arc::clone(&handle);
         let (for_resets, resets) = channel();
-        config.on_event = Box::new(move |event| {
+        let log = Arc::<Mutex<Vec<_>>>::default();
+        let for_log = Arc::clone(&log);
+        config.on_event = Box::new(move |boot, event| {
+            let handle = for_events.get().unwrap();
+            let status = handle.status();
+            for_log.lock().unwrap().push((boot, event.clone(), status));
             if resets_at(&event) {
-                let _ = for_resets.send(for_events.get().unwrap().reset());
+                let _ = for_resets.send(handle.reset());
             }
             let _ = sender.send(event);
         });
@@ -152,6 +197,7 @@ impl Guest {
             ram,
             events,
             result: run(machine),
+            log,
             fail,
             broken,
             resets,
@@ -165,7 +211,7 @@ impl Guest {
         wait_until("the state changes", || self.handle.state() == state);
     }
 
-    fn assert_runs(&self) {
+    pub(super) fn assert_runs(&self) {
         self.wait_for(VmState::Running);
         let count = || Some(counters(&self.ram)?[0]);
         wait_until("the VM exists", || count().is_some_and(|n| n > 0));
@@ -369,7 +415,7 @@ fn a_reset_is_done_or_refused_when_the_time_is_over() {
             thread::yield_now();
         }
         match guest.handle.reset() {
-            Ok(()) => {
+            Ok(_) => {
                 assert_eq!(guest.event(), Event::Reset(ResetReason::Operator));
                 guest.assert_not_returned();
                 counts[0] += 1;
@@ -491,13 +537,13 @@ fn a_reset_of_a_vm_that_starts_belongs_to_the_start() {
     let is_start = |event: &_| matches!(event, Event::Started { .. });
     let guest = Guest::start(Duration::MAX, is_start, run);
     guest.assert_runs();
-    assert_eq!(guest.resets.recv_timeout(TIMEOUT), Ok(Ok(())));
+    assert_eq!(guest.resets.recv_timeout(TIMEOUT), Ok(Ok(0)));
     assert_eq!(guest.handle.reset_statistics().count, 0);
     // The next one counts, but its start is asked for a reset too.
     guest.build.send(Ok(())).unwrap();
     guest.handle.reset().unwrap();
     assert_eq!(guest.event(), Event::Reset(ResetReason::Operator));
-    assert_eq!(guest.resets.recv_timeout(TIMEOUT), Ok(Ok(())));
+    assert_eq!(guest.resets.recv_timeout(TIMEOUT), Ok(Ok(1)));
     guest.assert_runs();
     assert!(guest.handle.end());
     let end = guest.result.recv_timeout(TIMEOUT).unwrap();
@@ -649,7 +695,7 @@ fn a_failure_decides_about_a_reset_before_the_vm_has_ended() {
             assert_eq!(reset, Err(OperationError::Ended));
             assert_failed(&vm.result);
         } else {
-            assert_eq!(reset, Ok(()));
+            assert_eq!(reset, Ok(1));
             assert_reset(&vm);
         }
     }
@@ -668,7 +714,7 @@ fn a_vm_that_fails_after_its_power_off_can_be_reset() {
     wait_for_result(&vm, Result::is_err);
     vm.unblock.send(()).unwrap();
     wait_until("the VM waits", || vm.handle.state() == VmState::Failed);
-    assert_eq!(vm.handle.reset(), Ok(()));
+    assert_eq!(vm.handle.reset(), Ok(1));
     assert_reset(&vm);
 }
 
@@ -750,7 +796,7 @@ fn the_reasons_against_a_save_are_there_when_the_vm_ends_meanwhile() {
         guest.handle.reset().unwrap();
         wait_until("the next VM", || {
             let state = guest.handle.0.lock();
-            state.statistics.count > count && matches!(state.phase, Phase::Running { .. })
+            state.statistics.count > count && state.announced_vcpus().is_some()
         });
     };
     reset(&guest);

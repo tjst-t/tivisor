@@ -1,17 +1,29 @@
 //! What a request means, and the reply to it.
 
+use super::status::{Status, Summary};
 use crate::json::{
     InvalidParameter, Limits, Members, ObjectWriter, TooLong, read_message, write_message,
 };
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// The interface that every Varlink service has.
 const SERVICE: &str = "org.varlink.service";
+
+/// The interface of the VM.
+pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
+
+/// Its methods that are implemented, which is also the list of the features.
+const METHODS: [(&str, Question); 2] = [
+    ("GetCapabilities", Question::Capabilities),
+    ("GetStatus", Question::Status),
+];
 
 /// The interfaces and their definitions.
 const INTERFACES: [(&str, &str); 2] = [
     (SERVICE, include_str!("org.varlink.service.varlink")),
     (
-        "io.github.tjst-t.tivisor.vm0",
+        VM,
         include_str!(
             "../../../../docs/spec/02-management-api/io.github.tjst-t.tivisor.vm0.varlink"
         ),
@@ -38,16 +50,28 @@ fn has_method(definition: &str, method: &str) -> bool {
 pub(super) enum Answer {
     /// This is sent, with the NUL byte at its end.
     Reply(Vec<u8>),
+    /// Only the thread that knows the VM has the reply.
+    Ask(Question),
     /// The client does not want a reply.
     Nothing,
     /// The connection is closed without a reply.
     Close,
 }
 
+/// What the reply to a request of the interface of the VM depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Question {
+    Capabilities,
+    Status,
+    /// The request has descriptors, but its method uses none.
+    ExtraDescriptors,
+}
+
 #[derive(Debug)]
 enum Request {
     GetInfo,
     GetInterfaceDescription(&'static str),
+    OfVm(Question),
 }
 
 /// Why nothing was done. All but the last are errors of `org.varlink.service`.
@@ -79,7 +103,7 @@ impl Refusal {
     }
 }
 
-/// Does what a message asks for. It comes without the NUL byte at its end.
+/// Does what a message asks for, or tells who can. It comes without the NUL byte at its end.
 ///
 /// The caller closes the descriptors that came with the message, because no method uses any.
 pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
@@ -109,6 +133,17 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
         let Some(definition) = definition(interface) else {
             return Err(Refusal::InterfaceNotFound(interface.into()));
         };
+        if interface == VM
+            && let Some((_, question)) = METHODS.iter().find(|(method, _)| *method == name)
+        {
+            // None of them has parameters.
+            members.object("parameters", |_| Ok::<_, Refusal>(()))?;
+            let question = match has_descriptors {
+                true => Question::ExtraDescriptors,
+                false => *question,
+            };
+            return Ok(Request::OfVm(question));
+        }
         // Before the parameters are looked at, because only the method tells what they can be.
         let take: fn(&mut Members) -> _ = match (interface, name) {
             (SERVICE, "GetInfo") => |_| Ok(Request::GetInfo),
@@ -122,7 +157,11 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
         Err(Refusal::Close) => return Answer::Close,
         _ if !wants_reply => return Answer::Nothing,
         Err(refusal) => write_error(refusal),
-        Ok(request) => write_reply(request),
+        Ok(Request::OfVm(question)) => return Answer::Ask(*question),
+        Ok(Request::GetInfo) => write_reply(write_info),
+        Ok(Request::GetInterfaceDescription(definition)) => {
+            write_reply(|parameters| parameters.member("description").string(definition))
+        }
     };
     // Each reply has a limit, and the tests check them.
     reply.map_or(Answer::Close, Answer::Reply)
@@ -148,14 +187,59 @@ fn write_error(refusal: &Refusal) -> Result<Vec<u8>, TooLong> {
     })
 }
 
-fn write_reply(request: &Request) -> Result<Vec<u8>, TooLong> {
+fn write_reply(write: impl FnOnce(&mut ObjectWriter<'_>)) -> Result<Vec<u8>, TooLong> {
+    write_message(|message| message.member("parameters").object(write))
+}
+
+/// The reply of the thread that knows the VM.
+pub(super) fn answer_question(
+    question: Question,
+    instance: &str,
+    status: &Status,
+) -> Result<Vec<u8>, TooLong> {
+    match question {
+        Question::Capabilities => write_reply(|parameters| {
+            parameters.member("version").string(VERSION);
+            parameters.member("instance").string(instance);
+            parameters.member("features").array(|features| {
+                for (name, _) in METHODS {
+                    features.element().string(name);
+                }
+            });
+        }),
+        Question::Status => write_reply(|parameters| {
+            status.write(instance, parameters.member("status"));
+        }),
+        Question::ExtraDescriptors => write_vm_error(
+            "DescriptorRejected",
+            &status.summary(),
+            "this method uses no file descriptors",
+            // Without a parameter, because there is none for it.
+            |parameters| parameters.member("reason").string("extra"),
+        ),
+    }
+}
+
+/// The reply if something has gone wrong in this process. The state can be an older one.
+pub(super) fn write_internal_error(summary: &Summary) -> Result<Vec<u8>, TooLong> {
+    let message = "TiVisor has a defect; its messages tell more";
+    write_vm_error("Internal", summary, message, |_| {})
+}
+
+/// Writes an error that no other attempt can avoid. `write` adds what only this error has.
+fn write_vm_error(
+    name: &str,
+    summary: &Summary,
+    text: &str,
+    write: impl FnOnce(&mut ObjectWriter<'_>),
+) -> Result<Vec<u8>, TooLong> {
     write_message(|message| {
-        let parameters = message.member("parameters");
-        parameters.object(|parameters| match request {
-            Request::GetInfo => write_info(parameters),
-            Request::GetInterfaceDescription(definition) => {
-                parameters.member("description").string(definition);
-            }
+        message.member("error").string(&format!("{VM}.{name}"));
+        message.member("parameters").object(|parameters| {
+            summary.write(parameters.member("summary"));
+            parameters.member("retry").string("never");
+            parameters.member("message").string(text);
+            write(parameters);
         });
     })
 }
@@ -164,7 +248,7 @@ fn write_info(parameters: &mut ObjectWriter<'_>) {
     for (name, value) in [
         ("vendor", "TiVisor"),
         ("product", "TiVisor"),
-        ("version", env!("CARGO_PKG_VERSION")),
+        ("version", VERSION),
         ("url", "https://github.com/tjst-t/tivisor"),
     ] {
         parameters.member(name).string(value);

@@ -14,6 +14,7 @@ use crate::address_map::{AddressMap, PCI_CONFIG};
 use crate::bars::{self, BarId, BarsDoNotFit, Placement};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::config_space::{ConfigSpace, Decoding, Identity, clears_bus_master};
+use crate::devices::Health;
 use crate::host_work::HostWork;
 use crate::pci_layout::PciLayout;
 use crate::range_map::AddressRange;
@@ -190,6 +191,11 @@ pub trait PciFunction: Send + Sync {
     /// [`Code::FailedIoHeld`]: crate::blockers::Code::FailedIoHeld
     fn failed_io(&self) -> Option<Instant> {
         None
+    }
+
+    /// Whether the function works now. This can be called at any time.
+    fn health(&self) -> Health {
+        Health::Works
     }
 
     /// The function itself, if its state can be saved. Without this, a VM with the device can

@@ -23,6 +23,19 @@ use crate::saved::{DeviceKind, DeviceSlot};
 #[derive(Clone)]
 pub struct Devices(Option<Weak<PciRoot>>);
 
+/// Whether a device works. The texts tell why not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Health {
+    /// It works, or the guest does not use it.
+    Works,
+    /// It does nothing until the guest resets it
+    /// ([`Event::DeviceFailed`](crate::control::Event::DeviceFailed)).
+    Failed(String),
+    /// It keeps requests of the guest until the operator lets it try them again
+    /// ([`Event::DiskWaits`](crate::control::Event::DiskWaits)).
+    Waits(String),
+}
+
 /// A device that did not stop in time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unfinished {
@@ -151,6 +164,14 @@ impl Devices {
             });
         })?;
         Ok(facts)
+    }
+
+    /// Whether each device works, with its slot. Like [`Self::facts`], this can have to free the
+    /// devices if the VM ends at the same time.
+    pub(crate) fn health(&self) -> Result<Vec<(u8, Health)>, NotStopped> {
+        let mut all = Vec::new();
+        self.for_each(|slot, function| all.push((slot, function.health())))?;
+        Ok(all)
     }
 
     /// The devices for the saved configuration. The host bridge in slot 0 is not one of them, and

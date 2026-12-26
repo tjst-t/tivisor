@@ -302,7 +302,7 @@ impl Guest {
     fn assert_works(&self) {
         // Between two VMs, the RAM changes too, although no guest runs.
         wait_until("the VM is complete", || {
-            matches!(self.handle.0.lock().phase, Phase::Running { .. })
+            self.handle.0.lock().announced_vcpus().is_some()
         });
         wait_until("there is a VM", || {
             counters(&self.ram).is_some_and(|counts| counts.iter().all(|n| *n > 0))
@@ -713,7 +713,9 @@ fn a_reset_cancels_a_save_until_it_has_succeeded() {
             guest.events();
             let resets = guest.handle.reset_statistics().count;
             let handle = guest.handle.clone();
-            hook::set(point, move || handle.reset().unwrap());
+            hook::set(point, move || {
+                handle.reset().unwrap();
+            });
             let result = guest.save(&files);
             let has_succeeded = point == Point::Saved;
             match result {
@@ -733,7 +735,7 @@ fn a_reset_cancels_a_save_until_it_has_succeeded() {
                 guest.handle.reset_statistics().count == resets + 1
             });
             wait_until("the next VM exists", || {
-                matches!(guest.handle.0.lock().phase, Phase::Running { .. })
+                guest.handle.0.lock().announced_vcpus().is_some()
             });
             // A save that has succeeded leaves the VM paused, and so is the next one.
             let stays_paused = is_paused || has_succeeded;
@@ -772,7 +774,7 @@ fn a_vm_that_starts_during_a_canceled_save_is_resumed() {
             handle.reset().unwrap();
             wait_until("the next VM exists", || {
                 let state = handle.0.lock();
-                state.statistics.count == 1 && matches!(state.phase, Phase::Running { .. })
+                state.statistics.count == 1 && state.announced_vcpus().is_some()
             });
         }
         false
@@ -1071,7 +1073,7 @@ fn a_vm_with_a_reason_against_a_save_does_not_stop() {
     guest.handle.reset().unwrap();
     wait_until("the VM is reset", || {
         let state = guest.handle.0.lock();
-        state.statistics.count == 1 && matches!(state.phase, Phase::Running { .. })
+        state.statistics.count == 1 && state.announced_vcpus().is_some()
     });
     guest.save(&files).unwrap();
     let handle = guest.handle.clone();
@@ -1140,7 +1142,7 @@ fn the_end_and_a_reset_come_before_a_reason_that_begins_with_them() {
         } else {
             assert!(matches!(error, SaveError::Reset), "{error:?}");
             wait_until("the next VM exists", || {
-                matches!(guest.handle.0.lock().phase, Phase::Running { .. })
+                guest.handle.0.lock().announced_vcpus().is_some()
             });
             guest.assert_works();
         }
@@ -1256,7 +1258,7 @@ fn the_next_vm_waits_until_a_canceled_save_has_let_the_last_one_go() {
             Err(SaveError::Reset) if !ends => {
                 wait_until("the VM is reset", || {
                     let state = guest.handle.0.lock();
-                    state.statistics.count == 1 && matches!(state.phase, Phase::Running { .. })
+                    state.statistics.count == 1 && state.announced_vcpus().is_some()
                 });
                 assert!(guest.handle.end());
             }

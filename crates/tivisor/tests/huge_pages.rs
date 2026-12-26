@@ -102,7 +102,9 @@ fn every_reset_prepares_the_ram_again() {
     let resets: [fn(&mut Remote); 4] = [
         |_| (),
         |guest| guest.last_out8(0xcf9, 0x06),
-        |guest| guest.handle.reset().unwrap(),
+        |guest| {
+            guest.handle.reset().unwrap();
+        },
         |guest| guest.triple_fault(),
     ];
     let mut all_attempts = Vec::new();

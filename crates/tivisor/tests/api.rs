@@ -170,6 +170,35 @@ impl Vmm {
         });
     }
 
+    /// Writes the kernel to [`Directory::kernel_pipe`].
+    #[track_caller]
+    fn send_kernel(&mut self, pipe: &Path, code: &[u8]) {
+        let mut writer = None;
+        self.wait_until("the kernel is read", |_| {
+            // Fails while nobody reads, instead of waiting for that.
+            let mut options = File::options();
+            options.write(true).custom_flags(libc::O_NONBLOCK);
+            writer = options.open(pipe).ok();
+            writer.is_some()
+        });
+        fs::write(pipe, bzimage(code)).unwrap();
+        drop(writer);
+    }
+
+    /// The output of `tivisor status`.
+    #[track_caller]
+    fn status(&self, arguments: &[&str]) -> String {
+        let start = Instant::now();
+        loop {
+            let (code, output, errors) = tivisor_status(&self.socket, arguments);
+            // A busy host can need longer than the command waits.
+            if !errors.ends_with("timed out\n") || start.elapsed() > TIMEOUT {
+                assert_eq!((code, &*errors), (Some(0), ""));
+                return output;
+            }
+        }
+    }
+
     fn signal(&self, signal: libc::c_int) {
         // SAFETY: the process was not waited for yet, so the ID is still its own.
         assert_eq!(unsafe { libc::kill(self.process.id() as i32, signal) }, 0);
@@ -246,6 +275,23 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
     Ok(client)
 }
 
+/// Runs `tivisor status`. Returns the exit code and the outputs.
+fn tivisor_status(socket: &Path, arguments: &[&str]) -> (Option<i32>, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_tivisor"))
+        .args(["status", "--api"])
+        .arg(socket)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    (
+        output.status.code(),
+        text(output.stdout),
+        text(output.stderr),
+    )
+}
+
 fn request(method: &str) -> Vec<u8> {
     format!("{{\"method\":\"{method}\"}}\0").into()
 }
@@ -296,20 +342,136 @@ fn the_api_works_before_the_vm_exists_and_until_the_power_is_off() {
     assert!(metadata.file_type().is_socket());
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     // Only now, the VM can start.
-    let mut pipe = None;
-    vmm.wait_until("the kernel is read", |_| {
-        // Fails while nobody reads, instead of waiting for that.
-        let mut options = File::options();
-        options.write(true).custom_flags(libc::O_NONBLOCK);
-        pipe = options.open(&kernel).ok();
-        pipe.is_some()
-    });
-    fs::write(&kernel, bzimage(power_off())).unwrap();
-    drop(pipe);
+    vmm.send_kernel(&kernel, power_off());
     let status = vmm.wait();
     assert_eq!(status.code(), Some(0), "{}", vmm.errors());
     assert!(!socket.exists());
     assert!(receive(&mut client).is_err());
+}
+
+/// The number of the first member with this name.
+#[track_caller]
+fn number(reply: &str, name: &str) -> u64 {
+    let (_, rest) = reply.split_once(&format!("\"{name}\":")).unwrap();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+    rest[..end].parse().unwrap()
+}
+
+#[track_caller]
+fn assert_contains(text: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(text.contains(part), "{part} is not in {text}");
+    }
+}
+
+#[test]
+fn the_status_follows_the_vm() {
+    let files = Directory::for_sockets();
+    // Not every file system for temporary files has direct I/O.
+    let disks = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let disk = disks.0.join("disk");
+    fs::write(&disk, [0; 4096]).unwrap();
+    let (socket, kernel) = (files.socket(), files.kernel_pipe());
+    let arguments = ["--api".as_ref(), &*socket, "--disk".as_ref(), &disk];
+    let mut vmm = Vmm::start_with(&arguments, &socket, &kernel);
+    vmm.first_connection();
+    let creating = vmm.status(&["--json"]);
+    let expected = [
+        r#""summary":{"state":"creating","pause_reasons":[],"boot":0,"sequence":0}"#,
+        r#""vcpus":[],"ram_bytes":67108864,"devices":[],"resets":{"count":0}"#,
+        r#""isolation":{"enabled":true,"seccomp":"pending","landlock":""#,
+    ];
+    assert_contains(&creating, &expected);
+    vmm.send_kernel(&kernel, tick());
+    vmm.wait_for_guest();
+
+    let running = vmm.status(&["--json"]);
+    let expected = [
+        r#""summary":{"state":"running","pause_reasons":[],"boot":0,"#,
+        concat!(
+            r#""devices":[{"id":"rng/rng0","slot":1,"state":"active"},"#,
+            r#"{"id":"disks/disk0","slot":2,"state":"active"}]"#
+        ),
+        r#""blockers":[],"isolation":{"enabled":true,"seccomp":"all","landlock":""#,
+    ];
+    assert_contains(&running, &expected);
+    assert!(number(&running, "sequence") >= 1, "{running}");
+    let thread = number(&running, "thread");
+    let name = fs::read_to_string(vmm.proc(&format!("task/{thread}/comm"))).unwrap();
+    assert_eq!(name, "vcpu-0\n");
+    let is_supported = !running.contains("unsupported");
+    let landlock = match is_supported {
+        true => ["\"pending\"", "\"active\""],
+        false => ["\"unsupported\",\"error\""; 2],
+    };
+    for (status, landlock) in [creating, running].iter().zip(landlock) {
+        assert_contains(status, &[&format!("\"landlock\":{landlock}")]);
+    }
+    let text = vmm.status(&[]);
+    let expected = [
+        "State:          running\n",
+        "vCPUs:          1\n",
+        "Device:         disks/disk0 (slot 2): active\n",
+    ];
+    assert_contains(&text, &expected);
+}
+
+/// The guest resets itself again and again.
+#[test]
+fn the_status_counts_the_resets() {
+    let files = Directory::for_sockets();
+    let mut vmm = Vmm::start(&files.socket(), &files.kernel(reset()));
+    let mut client = vmm.first_connection();
+    let get_status = request(&format!("{VM}.GetStatus"));
+    let mut status = move || call(&mut client, &get_status).unwrap();
+    let (mut boot, mut sequence) = (0, 0);
+    vmm.wait_until("resets", |_| {
+        let status = status();
+        let new = number(&status, "sequence");
+        // Each VM until the last one had an event for its start and one for its end. Only the last
+        // of them may have been missing.
+        assert!(new >= sequence && new + 1 >= 2 * boot, "{boot} {status}");
+        assert!(number(&status, "boot") >= boot, "{boot} {status}");
+        assert!(!status.contains("\"error\""), "{status}");
+        (boot, sequence) = (number(&status, "boot"), new);
+        assert_eq!(number(&status, "count"), boot, "{status}");
+        let has_reason = status.contains(r#""last_reason":"guest""#);
+        assert_eq!(has_reason, boot > 0, "{status}");
+        boot >= 20
+    });
+}
+
+#[test]
+fn the_status_tells_that_the_isolation_is_off() {
+    let files = Directory::for_sockets();
+    let (socket, kernel) = (files.socket(), files.kernel(tick()));
+    let arguments = ["--api".as_ref(), &*socket, "--isolation=off".as_ref()];
+    let mut vmm = Vmm::start_with(&arguments, &socket, &kernel);
+    vmm.first_connection();
+    for _ in 0..2 {
+        let expected = r#""isolation":{"enabled":false,"seccomp":"some","landlock":"off"}"#;
+        assert_contains(&vmm.status(&["--json"]), &[expected]);
+        vmm.wait_for_guest();
+    }
+}
+
+#[test]
+fn the_exit_code_tells_whether_the_request_was_sent() {
+    let files = Directory::for_sockets();
+    let socket = files.socket();
+    let code = |arguments: &[&str]| tivisor_status(&socket, arguments).0;
+    let (missing, output, errors) = tivisor_status(&socket, &[]);
+    assert_eq!((missing, &*output), (Some(1), ""));
+    assert_contains(&errors, &["tivisor: error: ", "cannot send the request"]);
+    assert_eq!(code(&["--jso"]), Some(2));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        receive(&mut client).unwrap()
+    });
+    // It takes the request and ends the connection.
+    assert_eq!(code(&[]), Some(4));
+    assert_contains(&server.join().unwrap(), &["GetStatus"]);
 }
 
 #[test]
@@ -519,7 +681,7 @@ fn without_the_argument_there_is_no_api() {
     let files = Directory::for_sockets();
     let mut vmm = Vmm::start_with(&[], &files.socket(), &files.kernel(tick()));
     vmm.wait_for_guest();
-    for name in ["api", "api-close"] {
+    for name in ["api", "api-close", "api-control"] {
         assert_eq!(vmm.threads(name).len(), 0, "{name}");
     }
     assert_eq!(vmm.sockets(), 0);
@@ -578,23 +740,39 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
     }
 
     // One reply each, and the connection continues.
-    let mut errors = Vec::new();
+    let mut replies: Vec<(_, String, String)> = Vec::new();
     let methods = DEFINITION.lines().filter_map(|l| l.strip_prefix("method "));
     for method in methods {
         let (name, _) = method.split_once('(').unwrap();
-        errors.push((request(&format!("{VM}.{name}")), "MethodNotImplemented"));
+        let request = request(&format!("{VM}.{name}"));
+        let error = |name| format!(r#"{{"error":"{name}""#);
+        let (without, with) = match name {
+            "GetCapabilities" => (r#"{"parameters":{"version":"#.into(), true),
+            "GetStatus" => (r#"{"parameters":{"status":"#.into(), true),
+            _ => (error(format!("{SERVICE}.MethodNotImplemented")), false),
+        };
+        let with = match with {
+            true => error(format!("{VM}.DescriptorRejected")),
+            false => without.clone(),
+        };
+        replies.push((request, without, with));
     }
-    assert!(errors.len() > 10);
-    errors.push((request(&format!("{VM}.No")), "MethodNotFound"));
-    errors.push((request("org.example.No"), "InterfaceNotFound"));
-    errors.push((b"{}\0".into(), "InvalidParameter"));
-    for (request, error) in &errors {
+    assert!(replies.len() > 10);
+    for (request, error) in [
+        (request(&format!("{VM}.No")), "MethodNotFound"),
+        (request("org.example.No"), "InterfaceNotFound"),
+        (b"{}\0".into(), "InvalidParameter"),
+    ] {
+        let error = format!(r#"{{"error":"{SERVICE}.{error}""#);
+        replies.push((request, error.clone(), error));
+    }
+    for (request, without, with) in &replies {
         for count in [0, 1, 4] {
             let sent = send_descriptors(&client, request, &files[..count]).unwrap();
             assert_eq!(sent, request.len());
             let reply = receive(&mut client).unwrap();
-            let expected = format!(r#"{{"error":"{SERVICE}.{error}""#);
-            assert!(reply.starts_with(&expected), "{reply}");
+            let expected = if count == 0 { without } else { with };
+            assert!(reply.starts_with(expected), "{reply}");
             // On a busy host, too many could wait for that, and the next ones are refused.
             vmm.wait_until("the descriptors are closed", |vmm| {
                 vmm.descriptors() == connected
@@ -609,6 +787,7 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
     // No reply, and the connection ends. If the server closes it with data that it has not
     // read, that is an error for the client.
     let pause = request(&format!("{VM}.Pause"));
+    let status = request(&format!("{VM}.GetStatus"));
     let two = [&pause[..], &pause].concat();
     let long = vec![b' '; 70_000];
     let cases: [(&[u8], &[RawFd]); 6] = [
@@ -633,6 +812,8 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
     // The client ends in a request, before it was read, and before it takes the reply.
     send_descriptors(&connect(), b"{", &files[..4]).unwrap();
     send_descriptors(&connect(), &pause, &files[..4]).unwrap();
+    send_descriptors(&connect(), &status, &files[..4]).unwrap();
+    send_descriptors(&connect(), &status, &[]).unwrap();
     drop(connect());
     check_info(&mut connect());
 }
@@ -651,7 +832,7 @@ fn no_request_leaves_a_descriptor_or_ends_the_process() {
     let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
     vmm.first_connection();
     let before = vmm.descriptors_without_clients();
-    for name in ["api", "api-close"] {
+    for name in ["api", "api-close", "api-control"] {
         let threads = vmm.threads(name);
         assert_eq!(threads.len(), 1, "{name}");
         // The system calls are filtered.
@@ -812,6 +993,7 @@ fn varlinkctl_can_use_the_api() {
     let socket = files.socket();
     let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
     vmm.first_connection();
+    vmm.wait_for_guest();
     let varlinkctl = |arguments: &[&str]| {
         let output = Command::new("varlinkctl")
             .args(arguments)
@@ -855,7 +1037,23 @@ fn varlinkctl_can_use_the_api() {
         assert!(succeeded, "{errors}");
         assert!(output.contains("TiVisor"), "{output}");
     }
-    let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.GetStatus"), "{}"]);
+    for (method, expected) in [
+        (
+            "GetCapabilities",
+            r#""features":["GetCapabilities","GetStatus"]"#,
+        ),
+        (
+            "GetStatus",
+            r#""devices":[{"id":"rng/rng0","slot":1,"state":"active"}]"#,
+        ),
+    ] {
+        let method = format!("{VM}.{method}");
+        let (succeeded, output, errors) =
+            varlinkctl(&["call", "--json=short", path, &method, "{}"]);
+        assert!(succeeded, "{errors}");
+        assert_contains(&output, &[expected]);
+    }
+    let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.Pause"), "{}"]);
     assert!(!succeeded);
     assert!(errors.contains("MethodNotImplemented"), "{errors}");
     let source = Path::new(env!("CARGO_MANIFEST_DIR"));

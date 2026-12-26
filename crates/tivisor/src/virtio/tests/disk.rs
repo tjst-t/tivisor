@@ -13,6 +13,7 @@ use std::sync::{Condvar, OnceLock, PoisonError};
 use super::super::blk::{Alignment, Disk, Storage, THREADS};
 use super::super::{DiskError, DiskOptions, WriteErrors};
 use super::*;
+use crate::devices::Health;
 use crate::host_work::WaitCause;
 use crate::virtqueue::Random;
 
@@ -1295,14 +1296,23 @@ fn a_reset_ends_the_wait_for_the_operator() {
         let facts = for_facts.facts().unwrap();
         facts.iter().find(|f| f.slot == SLOT).unwrap().failed_io
     };
+    let health = || {
+        let all = for_facts.health().unwrap();
+        all.into_iter().find(|(slot, _)| *slot == SLOT).unwrap().1
+    };
     let mut driver = Driver::new(device, FLUSH_FEATURE);
     assert_eq!(failed_io(), None);
+    assert_eq!(health(), Health::Works);
     let before = Instant::now();
     host.lock().full = true;
     driver.send(0, WRITE, 0, &[1; 512]);
     wait_until("the failure", || disk.is_waiting());
     let since = failed_io();
     assert!(since.is_some_and(|since| (before..=Instant::now()).contains(&since)));
+    let Health::Waits(error) = health() else {
+        panic!("{:?}", health());
+    };
+    assert!(error.starts_with("cannot write to the disk: "), "{error}");
     // A stop does not end it, and does not wait for it.
     drop(devices.stop(TIMEOUT).unwrap());
     assert!(disk.is_waiting());
@@ -1310,6 +1320,7 @@ fn a_reset_ends_the_wait_for_the_operator() {
     device.reset();
     assert!(!disk.is_waiting());
     assert_eq!(failed_io(), None);
+    assert_eq!(health(), Health::Works);
     host.lock().full = false;
     let writes = host.calls().len();
     assert_eq!(writes, 1);

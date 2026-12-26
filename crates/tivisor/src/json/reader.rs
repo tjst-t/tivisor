@@ -269,6 +269,13 @@ from_value!(u64, Value::Integer(value) => value.try_into().ok());
 from_value!(String, Value::String(value) => Some(value));
 from_value!(NestedObject, Value::Object(value) => Some(NestedObject(value)));
 
+#[cfg(test)]
+impl FromValue for Value {
+    fn from_value(value: Value) -> Option<Self> {
+        Some(value)
+    }
+}
+
 impl<T: FromValue> FromValue for Vec<T> {
     fn from_value(value: Value) -> Option<Self> {
         match value {

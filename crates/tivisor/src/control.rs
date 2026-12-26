@@ -463,10 +463,17 @@ impl Limit {
     }
 }
 
+/// Gets every event, with the number of resets before the VM that it is about.
+pub(crate) type OnEvent = Box<dyn FnMut(u64, Event) + Send>;
+
 /// The limits for what a guest can cause. They belong to the process and not to the VM,
 /// so that a guest cannot avoid them with a reset.
 pub(crate) struct Limits {
-    on_event: Box<dyn FnMut(Event) + Send>,
+    on_event: OnEvent,
+    /// The VM that the events are about, unless it is [`Self::last_boot`].
+    boot: u64,
+    /// The last VM that ran.
+    last_boot: u64,
     slow_operations: Limit,
     delays: Arc<Mutex<DelayStatistics>>,
     /// When [`Event::BarHidden`] was last sent.
@@ -498,9 +505,11 @@ pub(crate) struct Limits {
 
 impl Limits {
     /// Nothing was counted yet.
-    pub(crate) fn new(on_event: Box<dyn FnMut(Event) + Send>) -> Self {
+    pub(crate) fn new(on_event: OnEvent) -> Self {
         Self {
             on_event,
+            boot: 0,
+            last_boot: 0,
             slow_operations: Limit {
                 paid: Instant::now(),
             },
@@ -520,6 +529,11 @@ impl Limits {
         }
     }
 
+    /// Sends an event about the current VM.
+    fn send(&mut self, event: Event) {
+        (self.on_event)(self.boot, event);
+    }
+
     /// Reports 2 MiB pages that are missing or unknown, but each only the first time.
     pub(crate) fn report_ram(&mut self, status: &RamStatus) {
         let (sent, event): (_, fn(_) -> _) = if status.pages_missing() {
@@ -530,21 +544,21 @@ impl Limits {
             return;
         };
         if !std::mem::replace(sent, true) {
-            (self.on_event)(event(status.clone()));
+            self.send(event(status.clone()));
         }
     }
 
     /// Reports that the vCPUs do not share one clock, but only the first time.
     pub(crate) fn report_clock(&mut self, status: ClockStatus) {
         if !status.is_common() && !std::mem::replace(&mut self.clock_event, true) {
-            (self.on_event)(Event::ClockNotShared(status));
+            self.send(Event::ClockNotShared(status));
         }
     }
 
     /// Reports that a request of the guest was ignored, but only the first time.
     fn report_sleep(&mut self, sleep_type: u8) {
         if !std::mem::replace(&mut self.sleep_event, true) {
-            (self.on_event)(Event::SleepIgnored { sleep_type });
+            self.send(Event::SleepIgnored { sleep_type });
         }
     }
 
@@ -552,14 +566,14 @@ impl Limits {
     pub(crate) fn report_signal(&mut self, error: &io::Error) {
         if !std::mem::replace(&mut self.signal_event, true) {
             let error = error.to_string();
-            (self.on_event)(Event::SignalNotSent { error });
+            self.send(Event::SignalNotSent { error });
         }
     }
 
     /// Reports that the guest was not told about a pause, but only the first time.
     fn report_pause_error(&mut self, error: String) {
         if !std::mem::replace(&mut self.pause_event, true) {
-            (self.on_event)(Event::PauseNotAnnounced { error });
+            self.send(Event::PauseNotAnnounced { error });
         }
     }
 
@@ -569,8 +583,11 @@ impl Limits {
     /// Failures that the limit still delays are not reported before, or a guest could avoid the
     /// limit. They stay until the next VM ends, because it may never be created. If it is, they
     /// are never reported.
-    pub(crate) fn reset(&mut self, reason: ResetReason) -> Option<Instant> {
-        (self.on_event)(Event::Reset(reason));
+    ///
+    /// `boot` is the number of the next VM, and what follows is about that one.
+    pub(crate) fn reset(&mut self, reason: ResetReason, boot: u64) -> Option<Instant> {
+        self.boot = boot;
+        self.send(Event::Reset(reason));
         match reason {
             ResetReason::Operator => None,
             ResetReason::Guest | ResetReason::TripleFault => {
@@ -580,10 +597,12 @@ impl Limits {
     }
 
     /// Reports why the VM cannot continue. The failures that the limit has delayed come first,
-    /// because they can be the reason, and a reset would forget them.
-    pub(crate) fn report_error(&mut self, error: String) {
+    /// because they can be the reason, and a reset would forget them. `boot` is the number of the
+    /// VM that cannot continue. It can be the next one, without any other event about it.
+    pub(crate) fn report_error(&mut self, error: String, boot: u64) {
         self.report_last_failures();
-        (self.on_event)(Event::Failed { error });
+        self.boot = boot;
+        self.send(Event::Failed { error });
     }
 
     /// Reports I/O that keeps the next VM from starting, however often that happens.
@@ -591,7 +610,7 @@ impl Limits {
         let now = Instant::now();
         for &slot in slots {
             self.io_event.insert(slot, now);
-            (self.on_event)(Event::IoNotFinished { slot });
+            (self.on_event)(self.last_boot, Event::IoNotFinished { slot });
         }
     }
 
@@ -615,7 +634,7 @@ impl Limits {
             }
             event => event,
         };
-        (self.on_event)(event);
+        self.send(event);
     }
 
     /// No VM runs any more until the operator starts one, so none is paused.
@@ -625,24 +644,25 @@ impl Limits {
 
     /// Reports a canceled save that keeps the next VM from starting.
     pub(crate) fn report_unfinished_save(&mut self) {
-        (self.on_event)(Event::SaveNotFinished);
+        (self.on_event)(self.last_boot, Event::SaveNotFinished);
     }
 
     /// Reports the failures of these devices. If `limited`, that is done at most once a minute
-    /// for each device, and the others stay for a later call.
-    fn report_failures(&mut self, failures: &ReportedFailures, limited: bool) {
+    /// for each device, and the others stay for a later call. `boot` is the number of their VM.
+    fn report_failures(&mut self, failures: &ReportedFailures, limited: bool, boot: u64) {
         let now = Instant::now();
         let may_report = |key| !limited || self.device_event_time(key).is_none_or(|t| now >= t);
         for (key, error, cause) in failures.take(may_report) {
             self.device_event.insert(key, now);
             let (slot, kind) = key;
-            (self.on_event)(match (kind, cause) {
+            let event = match (kind, cause) {
                 (FailureKind::DiskWaits, Some(cause)) => Event::DiskWaits { slot, cause, error },
                 (FailureKind::Device, _) => Event::DeviceFailed { slot, error },
                 (FailureKind::DiskError | FailureKind::DiskWaits, _) => {
                     Event::DiskError { slot, error }
                 }
-            });
+            };
+            (self.on_event)(boot, event);
         }
     }
 
@@ -662,7 +682,7 @@ impl Limits {
     fn report_failures_of_last_vm(&mut self, limited: bool) {
         // I/O that is still in flight can fail later, so this is not removed here.
         if let Some(failures) = self.last_failures.clone() {
-            self.report_failures(&failures, limited);
+            self.report_failures(&failures, limited, self.last_boot);
         }
     }
 
@@ -739,7 +759,7 @@ impl fmt::Debug for Control {
 impl Control {
     /// Takes over the bus after the initial devices were added.
     pub fn new(editor: BusEditor) -> (ControlHandle, Self) {
-        Self::with_limits(editor, Limits::new(Box::new(|_| {})))
+        Self::with_limits(editor, Limits::new(Box::new(|_, _| {})))
     }
 
     /// As `new`, for a VM that continues from a saved state. The devices can report failures
@@ -789,8 +809,8 @@ impl Control {
     /// [`Event::DeviceFailed`], [`Event::DiskError`] and [`Event::DiskWaits`], each at most once
     /// a minute for each slot. When no other VM follows, and before [`Event::Failed`], one more
     /// of the last three can come earlier for each slot.
-    pub fn on_event(&mut self, f: impl FnMut(Event) + Send + 'static) {
-        self.limits.on_event = Box::new(f);
+    pub fn on_event(&mut self, mut f: impl FnMut(Event) + Send + 'static) {
+        self.limits.on_event = Box::new(move |_, event| f(event));
     }
 
     /// Reports whether the vCPUs share one clock when they have run for a second. They must be
@@ -851,6 +871,7 @@ impl Control {
         io.retain(|io| !io.is_done());
         // A device can have failed after the last request was handled.
         self.report_devices();
+        self.limits.last_boot = self.limits.boot;
         self.limits.last_failures = self
             .editor
             .pci
@@ -950,7 +971,7 @@ impl Control {
             .slow_operations
             .charge(work.operations.count(), now);
         if let Err(UpdateError::NotDetached { bar, error }) = &result {
-            (self.limits.on_event)(Event::BarNotRemoved {
+            self.limits.send(Event::BarNotRemoved {
                 bar: *bar,
                 error: error.to_string(),
             });
@@ -970,7 +991,7 @@ impl Control {
             if last.is_none_or(|&last| now >= last + EVENT_INTERVAL) {
                 self.limits.failed_event.insert(bar, now);
                 let error = error.to_string();
-                (self.limits.on_event)(Event::BarFailed { bar, error });
+                self.limits.send(Event::BarFailed { bar, error });
             }
         }
         let known = std::mem::take(&mut self.hidden);
@@ -1046,7 +1067,7 @@ impl Control {
             if !io.reported && now >= self.io_event_time(slot, io.since) {
                 self.io[i].reported = true;
                 self.limits.io_event.insert(slot, now);
-                (self.limits.on_event)(Event::IoNotFinished { slot });
+                self.limits.send(Event::IoNotFinished { slot });
             }
         }
         let Some(pci) = &self.editor.pci else {
@@ -1057,14 +1078,16 @@ impl Control {
             let slot = change.slot;
             if now >= self.io_event_time(slot, change.since) && failures.set_reported(change) {
                 self.limits.io_event.insert(slot, now);
-                (self.limits.on_event)(Event::IoNotFinished { slot });
+                self.limits.send(Event::IoNotFinished { slot });
             }
         }
     }
 
     fn report_devices(&mut self) {
         if let Some(pci) = &self.editor.pci {
-            self.limits.report_failures(pci.device_failures(), true);
+            let boot = self.limits.boot;
+            self.limits
+                .report_failures(pci.device_failures(), true, boot);
         }
     }
 
@@ -1078,7 +1101,7 @@ impl Control {
         for bar in due {
             self.hidden.insert(bar, None);
             self.limits.hidden_event.insert(bar, now);
-            (self.limits.on_event)(Event::BarHidden(bar));
+            self.limits.send(Event::BarHidden(bar));
         }
     }
 }
@@ -1575,7 +1598,7 @@ mod tests {
         function.failures.get().unwrap().report("broken".into());
         let (end, mut limits, _) = control.run_and_keep_limits();
         assert_eq!(end, ControlEnd::ResetRequested);
-        limits.reset(ResetReason::Guest);
+        limits.reset(ResetReason::Guest, 1);
         let failed = Event::DeviceFailed {
             slot: 1,
             error: "broken".into(),
@@ -2091,7 +2114,7 @@ mod tests {
     #[test]
     fn each_problem_of_the_ram_is_reported_once() {
         let (sender, events) = mpsc::channel();
-        let mut limits = Limits::new(Box::new(move |event| sender.send(event).unwrap()));
+        let mut limits = Limits::new(Box::new(move |_, event| sender.send(event).unwrap()));
         let passed = RamStatus {
             checked: 4 << 20,
             checked_huge: 4 << 20,
@@ -2124,7 +2147,7 @@ mod tests {
     fn a_reset_does_not_avoid_the_limits() {
         const SECOND: Duration = Duration::from_secs(1);
         let (sender, events) = mpsc::channel();
-        let mut limits = Limits::new(Box::new(move |event| sender.send(event).unwrap()));
+        let mut limits = Limits::new(Box::new(move |_, event| sender.send(event).unwrap()));
         let start = Instant::now();
         let delays = Arc::clone(&limits.delays);
         for _ in 0..3 {
@@ -2157,12 +2180,12 @@ mod tests {
             (ResetReason::TripleFault, 2),
             (ResetReason::Operator, 2),
         ] {
-            limits.reset(reason);
+            limits.reset(reason, 1);
             assert_eq!(events.try_recv(), Ok(Event::Reset(reason)));
             assert!(limits.slow_operations.paid >= paid + SECOND * cost);
         }
         let paid = limits.slow_operations.paid;
-        assert_eq!(limits.reset(ResetReason::Operator), None);
+        assert_eq!(limits.reset(ResetReason::Operator, 1), None);
         assert_eq!(limits.slow_operations.paid, paid);
     }
 
@@ -2193,6 +2216,24 @@ mod tests {
         ] {
             ends_every_request(change, end);
         }
+    }
+
+    /// What the last VM leaves behind is reported after the reset, but it is not about the next
+    /// VM.
+    #[test]
+    fn what_keeps_the_next_vm_from_starting_is_about_the_last_vm() {
+        let (sender, events) = std::sync::mpsc::channel();
+        let on_event = move |boot, event| sender.send((boot, event)).unwrap();
+        let mut limits = Limits::new(Box::new(on_event));
+        limits.reset(ResetReason::Operator, 1);
+        limits.report_unfinished_io(&[5]);
+        limits.report_unfinished_save();
+        let expected = [
+            (1, Event::Reset(ResetReason::Operator)),
+            (0, Event::IoNotFinished { slot: 5 }),
+            (0, Event::SaveNotFinished),
+        ];
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), expected);
     }
 
     fn ends_every_request(change: ConfigChange, end: ControlEnd) {

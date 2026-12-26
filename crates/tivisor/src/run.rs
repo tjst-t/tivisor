@@ -18,11 +18,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tivisor::address_map::{AddressMap, LayoutError};
-use tivisor::api::{self, Server, SocketFile};
+use tivisor::api::{self, Server, SocketFile, new_instance};
 use tivisor::control::{Event, ResetReason};
 use tivisor::firmware::Firmware;
 use tivisor::host::{Host, HostError};
-use tivisor::isolation::{Isolation, Uses};
+use tivisor::isolation::{Isolation, IsolationStatus, Uses};
 use tivisor::linux::{BootError, Kernel};
 use tivisor::machine::{BootSource, Config, End, Machine, MachineError, MachineHandle};
 use tivisor::on_panic;
@@ -37,6 +37,9 @@ use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
 use crate::preparation::{self, ArgumentFile};
 use crate::signals::{self, EndSignals};
+
+mod status;
+use status::{Sequence, Source};
 
 #[cfg(test)]
 pub(crate) mod defects;
@@ -560,6 +563,12 @@ fn describe_host(error: &HostError) -> String {
 #[derive(Default)]
 struct Interruption {
     machine: Option<MachineHandle>,
+    /// Why there is no VM, and will not be one.
+    failure: Option<String>,
+    /// What applies to the process now.
+    isolation: IsolationStatus,
+    /// Counts the events of the VM.
+    sequence: Sequence,
     /// The guest can write to a disk, so it gets time to do that before the end.
     asks_guest: bool,
     /// What the first signal has asked the guest for.
@@ -807,9 +816,9 @@ fn handle_signals(
 }
 
 /// Tells the user about events of the VM.
-fn report_events(messages: Output) -> impl FnMut(Event) + Send {
+fn report_events(messages: Output) -> impl FnMut(u64, Event) + Send {
     let mut last_reset: Option<Instant> = None;
-    move |event| {
+    move |_, event| {
         let text = match event {
             // This command does not pause the VM, and does not wait after a failure.
             Event::Started { .. } | Event::Paused | Event::Resumed | Event::Failed { .. } => {
@@ -901,6 +910,7 @@ fn create(
     serial: Output,
     messages: Output,
     backtraces: &Backtraces,
+    interruption: &Mutex<Interruption>,
     isolation: &Isolation,
 ) -> Result<Machine, String> {
     let mut host = Host::open().map_err(|e| describe_host(&e))?;
@@ -934,6 +944,7 @@ fn create(
     // From here on, no thread can open a file, also not for the VMs after a reset (D-41, D-42).
     // Everything that comes from the guest, or could, is only used after this.
     isolation.restrict(&mut host).map_err(|e| e.to_string())?;
+    lock(interruption).isolation = isolation.status();
     #[cfg(test)]
     defects::before_vm();
     // Whoever has started this command learns at once that the VM has failed.
@@ -956,7 +967,8 @@ fn create(
         }
         Ok(())
     });
-    config.on_event = Box::new(report_events(messages.clone()));
+    let sequence = lock(interruption).sequence.clone();
+    config.on_event = Box::new(sequence.count(report_events(messages.clone())));
     let machine = Machine::new(host, config).map_err(describe)?;
     if let Some(unknown) = unknown {
         messages.message(&unknown);
@@ -1063,8 +1075,8 @@ fn isolation_warnings(isolation: &Isolation, arguments: &Arguments) -> Vec<Strin
 }
 
 /// Starts the management API.
-fn serve(listener: UnixListener, messages: Output) -> io::Result<Server> {
-    Server::start(listener, move || {
+fn serve(listener: UnixListener, source: Source, messages: Output) -> io::Result<Server> {
+    Server::start(listener, source, move || {
         messages.message(
             "error: the management API has ended after a panic; the VM continues, and signals \
              can still end it",
@@ -1122,7 +1134,11 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
         let removable = socket.clone().filter(|_| isolation.can_remove_socket());
         let interruption = handle_signals(signals, messages.clone(), removable)?;
         // It serves until the process ends.
-        let server = listener.map(|listener| serve(listener, messages.clone()));
+        lock(&interruption).isolation = isolation.status();
+        let server = listener.map(|listener| {
+            let source = Source::new(arguments, new_instance()?, Arc::clone(&interruption));
+            serve(listener, source, messages.clone())
+        });
         let server = server.transpose()?;
         io::Result::Ok((messages, backtraces, serial, interruption, server))
     };
@@ -1173,6 +1189,7 @@ fn run_vm(
         serial.clone(),
         messages.clone(),
         backtraces,
+        interruption,
         isolation,
     ) {
         Ok(machine) => machine,
@@ -1181,6 +1198,7 @@ fn run_vm(
             let mut interruption = lock(interruption);
             messages.message(&format!("error: cannot start the VM: {e}"));
             interruption.code = Some(EXIT_NOT_STARTED);
+            interruption.failure = Some(e);
             return EXIT_NOT_STARTED;
         }
     };

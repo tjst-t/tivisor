@@ -11,6 +11,16 @@ pub(in crate::machine) enum Point {
     Paused,
     /// It is decided that the machine ends, and the RAM still exists.
     Over,
+    /// The state says that the VM runs, but [`Event::Started`](crate::control::Event::Started) was
+    /// not sent yet.
+    Starting,
+    /// It was sent, and the vCPUs do not run yet.
+    Announced,
+    /// Somebody has read the state of the VM for [`MachineHandle::status`], and next asks its
+    /// devices.
+    ///
+    /// [`MachineHandle::status`]: crate::machine::MachineHandle::status
+    StatusRead,
     /// Somebody has read the state of the VM, and next asks its devices why it cannot be saved.
     StateRead,
     /// A save has a VM whose vCPUs are paused, and this is before its first step.

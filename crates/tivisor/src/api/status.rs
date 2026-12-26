@@ -1,0 +1,231 @@
+//! What the API tells about the VM, and how it is written. The meaning of each member is in the
+//! definition of the interface.
+
+use std::io;
+
+use crate::control::ResetReason;
+use crate::devices::Health;
+use crate::isolation::{Files, IsolationStatus, SystemCalls};
+use crate::json::{ObjectWriter, ValueWriter};
+use crate::machine::{Activity, MachineStatus, VmState};
+use crate::saved::random_id;
+
+/// The longest texts of a reply, in bytes. With these, the status of every VM fits into one
+/// message.
+const DEVICE_ERROR: usize = 512;
+const ERROR: usize = 4096;
+const TRIPLE_FAULT: usize = 1024;
+
+/// What a client can ask about. The thread for the requests calls these functions, so they have to
+/// return soon, and must not make system calls that this thread may not make.
+pub trait Operator {
+    /// Identifies this process among all that have used the same socket.
+    fn instance(&self) -> &str;
+
+    /// What the VM is doing now.
+    fn status(&self) -> Status;
+}
+
+/// A name for [`Operator::instance`] that no other process has.
+pub fn new_instance() -> io::Result<String> {
+    Ok(random_id()?
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Everything that a client can read about the VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// How many events there were. Read before everything else.
+    pub sequence: u64,
+    /// The VM.
+    pub vm: Vm,
+    /// Whether a signal has asked the guest to turn its power off, and the process still waits for
+    /// that.
+    pub is_shutting_down: bool,
+    /// Bytes.
+    pub ram: u64,
+    /// The names of the devices by their PCI slot, for example `disks/disk0`. Others are not
+    /// reported.
+    pub names: Vec<(u8, String)>,
+    /// What the process has given up.
+    pub isolation: IsolationStatus,
+}
+
+/// The VM of a [`Status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Vm {
+    /// The process still reads the files and creates the VM.
+    Creating,
+    /// This failed, and the process ends. The text tells why.
+    NotCreated(String),
+    /// It exists.
+    Created(MachineStatus),
+}
+
+/// The part of the status that is also in every error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Summary {
+    state: &'static str,
+    activity: Option<&'static str>,
+    pause_reasons: &'static [&'static str],
+    boot: u64,
+    sequence: u64,
+}
+
+impl Status {
+    pub(super) fn summary(&self) -> Summary {
+        let (state, activity, boot) = match &self.vm {
+            Vm::Creating => ("creating", None, 0),
+            Vm::NotCreated(_) => ("ended", None, 0),
+            Vm::Created(vm) => {
+                let state = match vm.state {
+                    VmState::NotStarted => "creating",
+                    VmState::Running | VmState::Paused if !vm.has_started => "creating",
+                    VmState::Prepared => "prepared",
+                    VmState::Running => "running",
+                    VmState::Paused => "paused",
+                    VmState::Failed => "failed",
+                    VmState::Ended => "ended",
+                };
+                let activity = match vm.activity {
+                    Some(Activity::Ending) => Some("ending"),
+                    _ if self.is_shutting_down && vm.state != VmState::Ended => {
+                        Some("shutting_down")
+                    }
+                    None => None,
+                    Some(Activity::Resetting) => Some("resetting"),
+                    Some(Activity::Pausing) => Some("pausing"),
+                    Some(Activity::Resuming) => Some("resuming"),
+                    Some(Activity::Saving) => Some("saving"),
+                };
+                (state, activity, vm.boot)
+            }
+        };
+        Summary {
+            state,
+            activity,
+            // There is no other reason yet.
+            pause_reasons: match state {
+                "paused" => &["operator"],
+                _ => &[],
+            },
+            boot,
+            sequence: self.sequence,
+        }
+    }
+
+    /// Writes the type `Status` of the definition.
+    pub(super) fn write(&self, instance: &str, to: ValueWriter<'_>) {
+        let vm = match &self.vm {
+            Vm::Created(vm) => Some(vm),
+            Vm::Creating | Vm::NotCreated(_) => None,
+        };
+        to.object(|status| {
+            status.member("instance").string(instance);
+            self.summary().write(status.member("summary"));
+            status.member("vcpus").array(|vcpus| {
+                for vcpu in vm.iter().flat_map(|vm| &vm.vcpus) {
+                    vcpus.element().object(|object| {
+                        object.member("id").integer(vcpu.vcpu);
+                        object.member("thread").integer(vcpu.thread);
+                    });
+                }
+            });
+            status.member("ram_bytes").integer(self.ram);
+            status.member("devices").array(|devices| {
+                for (slot, health) in vm.iter().flat_map(|vm| &vm.devices) {
+                    let Some((_, name)) = self.names.iter().find(|(s, _)| s == slot) else {
+                        continue;
+                    };
+                    devices
+                        .element()
+                        .object(|device| write_device(name, *slot, health, device));
+                }
+            });
+            status
+                .member("resets")
+                .object(|resets| write_resets(vm, resets));
+            // The reasons against a save follow together with that method (#71).
+            status.member("blockers").array(|_| {});
+            write_isolation(&self.isolation, status.member("isolation"));
+            match &self.vm {
+                Vm::NotCreated(error) => status.member("error").shortened(error, ERROR),
+                Vm::Created(MachineStatus {
+                    error: Some(error), ..
+                }) => status.member("error").shortened(error, ERROR),
+                Vm::Creating | Vm::Created(_) => {}
+            }
+        });
+    }
+}
+
+impl Summary {
+    pub(super) fn write(&self, to: ValueWriter<'_>) {
+        to.object(|summary| {
+            summary.member("state").string(self.state);
+            if let Some(activity) = self.activity {
+                summary.member("activity").string(activity);
+            }
+            summary.member("pause_reasons").array(|reasons| {
+                for reason in self.pause_reasons {
+                    reasons.element().string(reason);
+                }
+            });
+            summary.member("boot").integer(self.boot);
+            summary.member("sequence").integer(self.sequence);
+        });
+    }
+}
+
+fn write_device(name: &str, slot: u8, health: &Health, to: &mut ObjectWriter<'_>) {
+    let (state, error) = match health {
+        Health::Works => ("active", None),
+        Health::Failed(error) => ("failed", Some(error)),
+        Health::Waits(error) => ("waiting", Some(error)),
+    };
+    to.member("id").string(name);
+    to.member("slot").integer(slot);
+    to.member("state").string(state);
+    if let Some(error) = error {
+        to.member("error").shortened(error, DEVICE_ERROR);
+    }
+}
+
+fn write_resets(vm: Option<&MachineStatus>, to: &mut ObjectWriter<'_>) {
+    let resets = vm.map(|vm| &vm.resets);
+    to.member("count").integer(resets.map_or(0, |r| r.count));
+    if let Some(reason) = resets.and_then(|r| r.last) {
+        to.member("last_reason").string(match reason {
+            ResetReason::Guest => "guest",
+            ResetReason::TripleFault => "triple_fault",
+            ResetReason::Operator => "operator",
+        });
+    }
+    if let Some(fault) = resets.and_then(|r| r.last_triple_fault.as_ref()) {
+        to.member("last_triple_fault")
+            .shortened(fault, TRIPLE_FAULT);
+    }
+}
+
+fn write_isolation(isolation: &IsolationStatus, to: ValueWriter<'_>) {
+    to.object(|to| {
+        to.member("enabled").boolean(isolation.is_enabled());
+        to.member("seccomp").string(match isolation.system_calls {
+            SystemCalls::Pending => "pending",
+            SystemCalls::Restricted => "all",
+            SystemCalls::SomeThreads => "some",
+        });
+        let (state, error) = match &isolation.files {
+            Files::Pending => ("pending", None),
+            Files::Restricted => ("active", None),
+            Files::Unsupported(error) => ("unsupported", Some(error)),
+            Files::Off => ("off", None),
+        };
+        to.member("landlock").string(state);
+        if let Some(error) = error {
+            to.member("error").shortened(error, DEVICE_ERROR);
+        }
+    });
+}

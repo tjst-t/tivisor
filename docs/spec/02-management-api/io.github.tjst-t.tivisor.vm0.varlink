@@ -30,7 +30,7 @@ type Vcpu (id: int, thread: int)
 
 # id: for example disks/disk0, nics/nic0 or rng/rng0
 # state: one of active, failed, waiting. More follow with hotplug.
-# error: why it failed or waits
+# error: why it failed or waits. An error after which the device continues is only an event.
 type Device (id: string, slot: int, state: string, error: ?string)
 
 # Why the VM cannot be saved or migrated. See 6.4 in design.md.
@@ -50,6 +50,18 @@ type Blocker (
 # last_reason: one of guest, triple_fault, operator
 type Resets (count: int, last_reason: ?string, last_triple_fault: ?string)
 
+# What the VMM has given up, so that a guest that takes it over can do less. See --isolation.
+# enabled: false after --isolation off
+# seccomp: one of pending, all, some. Which threads can only make a few system calls. Before the
+# VM is created, it is pending: the main thread still reads files. With --isolation off, only the
+# threads for devices and for the connections of this API have limits.
+# landlock: one of pending, active, unsupported, off. The limits for files.
+# error: why landlock is unsupported
+type Isolation (enabled: bool, seccomp: string, landlock: string, error: ?string)
+
+# vcpus and devices: empty while there is no VM, and while its vCPUs end
+# blockers: always empty so far
+# error: why the VM is failed, or has ended after a failure. It can already be there with ending.
 type Status (
   instance: string,
   summary: Summary,
@@ -58,6 +70,7 @@ type Status (
   devices: []Device,
   resets: Resets,
   blockers: []Blocker,
+  isolation: Isolation,
   error: ?string
 )
 

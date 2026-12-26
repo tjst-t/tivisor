@@ -201,7 +201,9 @@ fn resets_do_not_use_more_and_more_resources() {
             // Not more, because the guest would have to wait.
             0 => guest.last_out8(0xcf9, 0x06),
             20 => guest.triple_fault(),
-            _ => guest.handle.reset().unwrap(),
+            _ => {
+                guest.handle.reset().unwrap();
+            }
         }
         guest.wait_for_start();
         // Otherwise, the events that nobody has read would count.
@@ -240,7 +242,7 @@ fn linux_restarts_for_a_long_time() {
     });
     let mut config = Config::new(Topology::one_package(4), 256 << 20, boot, Duration::ZERO);
     config.serial = Box::new(output.clone());
-    config.on_event = Box::new(move |event| {
+    config.on_event = Box::new(move |_, event| {
         // The second one depends on the host.
         if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
             sender.send(event).unwrap();

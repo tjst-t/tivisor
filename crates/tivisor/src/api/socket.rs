@@ -60,8 +60,8 @@ pub fn create_socket(path: &Path) -> io::Result<(UnixListener, SocketFile)> {
     Ok((socket.into(), file))
 }
 
-/// Creates a socket with a file at the path. Nobody can connect to it yet.
-pub(super) fn bind(path: &Path) -> io::Result<(OwnedFd, SocketFile)> {
+/// The address of a socket with this path.
+pub(super) fn address(path: &Path) -> io::Result<libc::sockaddr_un> {
     // SAFETY: all fields can be zero.
     let mut address: libc::sockaddr_un = unsafe { mem::zeroed() };
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -74,13 +74,24 @@ pub(super) fn bind(path: &Path) -> io::Result<(OwnedFd, SocketFile)> {
     for (to, from) in address.sun_path.iter_mut().zip(bytes) {
         *to = *from as libc::c_char;
     }
+    Ok(address)
+}
+
+/// A socket without an address.
+pub(super) fn new_socket() -> io::Result<OwnedFd> {
     // SAFETY: the call has no memory operand.
     let socket = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if socket < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: `socket` was just created and has no other owner.
-    let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+    Ok(unsafe { OwnedFd::from_raw_fd(socket) })
+}
+
+/// Creates a socket with a file at the path. Nobody can connect to it yet.
+pub(super) fn bind(path: &Path) -> io::Result<(OwnedFd, SocketFile)> {
+    let address = address(path)?;
+    let socket = new_socket()?;
     // Keeps a number for the file below. If the process has no more, this fails before the file
     // exists.
     let reserved = socket.try_clone()?;

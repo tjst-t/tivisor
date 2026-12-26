@@ -685,8 +685,8 @@ fn there_is_no_second_vm_while_the_first_is_in_use() {
     let mut guest = Remote::start((machine, parts));
     guest.wait_for_start();
     assert_eq!(cmos(&mut guest, 0x40), 0x42);
-    // The reset that failed is not one.
-    assert_eq!(guest.handle.reset_statistics().count, 1);
+    // The reset whose VM could not be created counts too.
+    assert_eq!(guest.handle.reset_statistics().count, 2);
     power_off(guest);
 }
 
@@ -694,7 +694,9 @@ fn there_is_no_second_vm_while_the_first_is_in_use() {
 #[test]
 fn a_blocked_vcpu_does_not_block_the_machine() {
     let end = |guest: &Remote| assert!(guest.handle.end());
-    let reset = |guest: &Remote| guest.handle.reset().unwrap();
+    let reset = |guest: &Remote| {
+        guest.handle.reset().unwrap();
+    };
     std::thread::scope(|scope| {
         for act in [end as fn(&Remote), reset] {
             scope.spawn(move || {
@@ -737,7 +739,9 @@ const WRITE_VALUE: &[u8] = &[
 fn a_blocked_vcpu_does_not_block_the_machine_while_a_bar_is_moved() {
     const BLOCKING: u16 = 0x310;
     let end = |guest: &Remote| assert!(guest.handle.end());
-    let reset = |guest: &Remote| guest.handle.reset().unwrap();
+    let reset = |guest: &Remote| {
+        guest.handle.reset().unwrap();
+    };
     std::thread::scope(|scope| {
         for act in [end as fn(&Remote), reset] {
             scope.spawn(move || {
@@ -1083,7 +1087,8 @@ fn the_next_vm_waits_for_the_io_of_the_last_one() {
     io.complete();
     in_flight.recv_timeout(TIMEOUT).unwrap().complete();
     guest.wait_for_start();
-    assert_eq!(guest.handle.reset_statistics().count, 2);
+    // The last reset counts too, although its VM was not created.
+    assert_eq!(guest.handle.reset_statistics().count, 3);
     power_off(guest);
 }
 
@@ -1240,7 +1245,9 @@ fn the_operator_can_end_the_wait_for_the_limit() {
 #[test]
 fn an_error_is_not_a_reset() {
     let nothing = |_: &Remote| {};
-    let reset = |guest: &Remote| guest.handle.reset().unwrap();
+    let reset = |guest: &Remote| {
+        guest.handle.reset().unwrap();
+    };
     let end = |guest: &Remote| assert!(guest.handle.end());
     for act in [nothing as fn(&Remote), reset, end] {
         let (gate, entered, leave) = Gate::new();
@@ -1292,7 +1299,7 @@ fn the_guest_starts_after_the_event_was_handled() {
     let (sender, is_started) = channel();
     let (finish, wait) = channel::<()>();
     let (machine, parts) = Remote::create_with(2, nothing(), |config| {
-        config.on_event = Box::new(move |event| {
+        config.on_event = Box::new(move |_, event| {
             if let Event::Started { .. } = event {
                 sender.send(()).unwrap();
                 // Without a sender, the test has ended.
@@ -1493,7 +1500,7 @@ fn linux_reboots(option: &str, reason: ResetReason) {
     });
     let mut config = Config::new(Topology::one_package(4), 256 << 20, boot, Duration::ZERO);
     config.serial = Box::new(output.clone());
-    config.on_event = Box::new(move |event| {
+    config.on_event = Box::new(move |_, event| {
         // The second one depends on the host.
         if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
             sender.send(event).unwrap();

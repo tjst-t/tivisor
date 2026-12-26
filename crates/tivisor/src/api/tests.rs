@@ -18,9 +18,12 @@ use crate::directory::Directory;
 use crate::json::{self, MESSAGE_SIZE, Value, read_message};
 use crate::seccomp::Allowed;
 
+mod client;
 #[path = "../../tests/common/descriptors.rs"]
 mod descriptors;
+mod vm;
 use descriptors::send_descriptors;
+use vm::Fake;
 
 /// Longer than everything on a busy host.
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -744,6 +747,16 @@ struct Running {
 
 impl Running {
     fn new(user_offset: u32, limits: Limits, answer: fn(&[u8], bool) -> Answer) -> Self {
+        let operator = Fake::new(|| panic!("nobody asks"));
+        Self::with_operator(user_offset, limits, answer, operator)
+    }
+
+    fn with_operator(
+        user_offset: u32,
+        limits: Limits,
+        answer: fn(&[u8], bool) -> Answer,
+        operator: Fake,
+    ) -> Self {
         let directory = Directory::for_sockets();
         let path = directory.0.join("api");
         let listener = UnixListener::bind(&path).unwrap();
@@ -751,7 +764,9 @@ impl Running {
         let user = unsafe { libc::geteuid() } + user_offset;
         let (sender, failure) = mpsc::channel();
         let on_failure = move || sender.send(()).unwrap();
-        let server = Server::start_with(listener, user, limits, answer, on_failure).unwrap();
+        let operator = Box::new(operator);
+        let server =
+            Server::start_with(listener, user, limits, answer, operator, on_failure).unwrap();
         Self {
             path,
             server: Some(server),
@@ -927,6 +942,22 @@ fn a_path_that_the_kernel_would_read_differently_is_refused() {
     for path in ["", "\0api", "/tmp/a\0b", &"s".repeat(108)] {
         let error = socket::bind(path.as_ref()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput, "{path:?}");
+    }
+}
+
+/// Otherwise the thread would use the CPU until another one has answered.
+#[test]
+fn a_connection_that_waits_for_the_vm_does_not_wake_the_thread() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(1);
+    assert_eq!(Next::Answered.deadline(now), None);
+    assert_eq!(Next::Now.deadline(now), Some(now));
+    for next in [
+        Next::Readable(later),
+        Next::Writable(later),
+        Next::At(later),
+    ] {
+        assert_eq!(next.deadline(now), Some(later));
     }
 }
 

@@ -90,7 +90,7 @@ impl Guest {
         let mut config = Config::new(topology, 256 << 20, boot, Duration::ZERO);
         config.serial = Box::new(output.clone());
         config.add_devices = add_devices;
-        config.on_event = Box::new(move |event| {
+        config.on_event = Box::new(move |_, event| {
             // Whether 2 MiB pages are missing depends on the host.
             if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
                 sender.send(event).unwrap();

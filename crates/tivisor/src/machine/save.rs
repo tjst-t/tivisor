@@ -259,6 +259,7 @@ impl<'a> Operation<'a> {
                 vcpus,
                 source,
                 stopped,
+                ..
             } if std::ptr::eq(&raw const **source, vm.source) && vcpus.is_paused() => {
                 stopped.0 = Some(vm.stopped);
                 Ok(vm.saved)

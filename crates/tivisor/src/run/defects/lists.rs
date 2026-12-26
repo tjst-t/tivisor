@@ -40,7 +40,7 @@ const NAMES: [&str; 9] = [
     "virtio",
 ];
 /// Those with a socket for the management API.
-const API_NAMES: [&str; 2] = ["api", "api-close"];
+const API_NAMES: [&str; 3] = ["api", "api-close", "api-control"];
 
 /// A task of KVM, which appears among the threads of a process with a VM. It runs no code of the
 /// process. The kernel cuts its name.
@@ -405,7 +405,7 @@ fn a_forbidden_call_of_any_thread_ends_the_process() {
         }
     }
     // These have more calls, and so has the process.
-    for thread in [MAIN, API_NAMES[0], API_NAMES[1]] {
+    for thread in iter::once(MAIN).chain(API_NAMES) {
         let others = ONLY_MAIN.into_iter().filter(|_| thread != MAIN);
         for call in FORBIDDEN.into_iter().chain(others) {
             Run {

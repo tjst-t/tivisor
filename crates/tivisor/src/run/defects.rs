@@ -27,6 +27,7 @@ mod efi;
 mod lists;
 mod no_files;
 mod power_off;
+mod state;
 pub(super) use power_off::before_start;
 
 /// The guest reads these ports.

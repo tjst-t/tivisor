@@ -14,6 +14,7 @@ use super::{BATCH, Backend, Description, Disk, Fault, IoTracker, Nic, Queues, Tu
 use crate::bus::ConfigChange;
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use crate::device_state::InvalidState;
+use crate::devices::Health;
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
 use crate::msix::{Msix, MsixPlace};
@@ -214,7 +215,14 @@ struct Core {
 ///
 /// One lock protects both, so a failure is never recorded after the record was read.
 #[derive(Default)]
-pub(super) struct Failures(Mutex<Reporter>);
+pub(super) struct Failures(Mutex<Record>);
+
+#[derive(Default)]
+struct Record {
+    /// Why the device does not work now. The reporter forgets this once the operator knows it.
+    current: Option<String>,
+    reporter: Reporter,
+}
 
 enum Reporter {
     /// The last failure until now.
@@ -231,29 +239,40 @@ impl Default for Reporter {
 impl Failures {
     /// Also reports what has happened before. If there is a reporter already, it stays.
     pub(super) fn connect(&self, reporter: FailureReporter) {
-        let mut failures = lock(&self.0);
-        let Reporter::Missing(last) = &mut *failures else {
+        let mut record = lock(&self.0);
+        let Reporter::Missing(last) = &mut record.reporter else {
             return;
         };
         if let Some(error) = last.take() {
             reporter.report(error);
         }
-        *failures = Reporter::Known(reporter);
+        record.reporter = Reporter::Known(reporter);
     }
 
     pub(super) fn report(&self, error: &dyn fmt::Display) {
-        match &mut *lock(&self.0) {
-            Reporter::Known(reporter) => reporter.report(error.to_string()),
-            Reporter::Missing(last) => *last = Some(error.to_string()),
+        let mut record = lock(&self.0);
+        let error = error.to_string();
+        // First, so that whoever learns about it finds it here too.
+        record.current = Some(error.clone());
+        match &mut record.reporter {
+            Reporter::Known(reporter) => reporter.report(error),
+            Reporter::Missing(last) => *last = Some(error),
         }
     }
 
     /// The guest has reset the device.
     fn recovered(&self) {
-        match &mut *lock(&self.0) {
+        let mut record = lock(&self.0);
+        record.current = None;
+        match &mut record.reporter {
             Reporter::Known(reporter) => reporter.recovered(),
             Reporter::Missing(last) => *last = None,
         }
+    }
+
+    /// Why the device does not work now.
+    fn current(&self) -> Option<String> {
+        lock(&self.0).current.clone()
     }
 
     /// Whether another thread could change something now.
@@ -1108,7 +1127,17 @@ impl PciFunction for VirtioPci {
     }
 
     fn failed_io(&self) -> Option<Instant> {
-        *self.core.io.failed_io()
+        self.core.io.failed_io().as_ref().map(|failed| failed.since)
+    }
+
+    fn health(&self) -> Health {
+        if let Some(error) = self.core.failures.current() {
+            return Health::Failed(error);
+        }
+        match &*self.core.io.failed_io() {
+            Some(failed) => Health::Waits(failed.error.clone()),
+            None => Health::Works,
+        }
     }
 
     fn saveable(&self) -> Option<&dyn Saveable> {

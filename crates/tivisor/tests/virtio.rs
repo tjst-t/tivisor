@@ -345,7 +345,7 @@ fn linux_reads_random_numbers() {
         }
         Ok(())
     });
-    config.on_event = Box::new(move |event| {
+    config.on_event = Box::new(move |_, event| {
         // Whether 2 MiB pages are missing depends on the host.
         if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
             sender.send(event).unwrap();
@@ -697,7 +697,7 @@ fn linux_reads_random_numbers_after_moves() {
         Ok(())
     });
     let failed = Arc::clone(&failures);
-    config.on_event = Box::new(move |event| {
+    config.on_event = Box::new(move |_, event| {
         if let Event::DeviceFailed { .. } = event {
             failed.fetch_add(1, Ordering::SeqCst);
         }

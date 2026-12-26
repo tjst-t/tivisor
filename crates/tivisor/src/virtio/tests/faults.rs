@@ -2,6 +2,7 @@
 
 use super::requests::LoneDisk;
 use super::*;
+use crate::devices::Health;
 use crate::host_work::{ReportedFailures, Wake};
 use crate::pci::{PciFunction, SlowOperations};
 use crate::range_map::AddressRange;
@@ -345,10 +346,15 @@ fn a_reset_ends_a_failure() {
             assert_eq!(failures.take(|_| false), []);
             !failures.delayed().is_empty()
         });
+        let Health::Failed(text) = disk.device.health() else {
+            panic!("the device still works");
+        };
+        assert!(text.contains(error), "{text}");
         disk.state.panic_in(None);
         assert!(disk.write(common::STATUS, &[0]));
         disk.apply_registers();
         assert!(failures.delayed().is_empty());
+        assert_eq!(disk.device.health(), Health::Works);
     }
 }
 

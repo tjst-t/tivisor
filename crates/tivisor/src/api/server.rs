@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 use std::{fmt, io, mem, ptr};
 
 use super::connection::{Connection, Limits, Next, SEND_FLAGS, Shared, is_temporary};
+use super::control::{Answered, Asking};
 use super::descriptors::{Closer, RECEIVE_FLAGS};
 use super::rate::Rate;
 use super::request;
 use super::socket::BACKLOG;
+use super::status::Operator;
 use crate::seccomp::{self, Allowed, Argument, SIGNAL_LEN};
 use crate::virtio::Signal;
 
@@ -96,11 +98,21 @@ impl Server {
     /// that the thread may not make.
     pub fn start(
         listener: UnixListener,
+        operator: impl Operator + Send + 'static,
         on_failure: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         // SAFETY: the call has no memory operand and cannot fail.
         let user = unsafe { libc::geteuid() };
-        Self::start_with(listener, user, Limits::DEFAULT, request::answer, on_failure)
+        let operator = Box::new(operator);
+        let answer = request::answer;
+        Self::start_with(
+            listener,
+            user,
+            Limits::DEFAULT,
+            answer,
+            operator,
+            on_failure,
+        )
     }
 
     /// As `start`, but for another user, and with other limits and answers.
@@ -109,6 +121,7 @@ impl Server {
         user: libc::uid_t,
         limits: Limits,
         answer: fn(&[u8], bool) -> request::Answer,
+        operator: Box<dyn Operator + Send>,
         on_failure: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         // The connection can be gone when `accept4` is called.
@@ -126,6 +139,7 @@ impl Server {
         epoll.change(wake.as_fd(), WAKE, 0, libc::EPOLLIN as u32)?;
         let serving = Serving {
             closing: Arc::clone(&closing),
+            asking: Asking::start(operator, wake.clone())?,
             wake: wake.clone(),
             allowed_user: user,
             clients: [const { None }; MAX_CONNECTIONS],
@@ -234,6 +248,8 @@ enum Accepts {
 
 struct Serving {
     closing: Arc<AtomicBool>,
+    asking: Asking,
+    /// For `closing`, and for the answers of the other thread.
     wake: Signal,
     /// Besides root.
     allowed_user: libc::uid_t,
@@ -256,6 +272,10 @@ impl Serving {
                     id => has_event[id as usize] = true,
                 }
             }
+            // After the signal was cleared, so that no answer is overlooked.
+            while let Some(answered) = self.asking.take_answer() {
+                self.pass_answer(answered);
+            }
             for (id, has_event) in has_event.into_iter().enumerate() {
                 self.serve(id, has_event);
             }
@@ -266,14 +286,8 @@ impl Serving {
     /// How long nothing has to be done if there is no event.
     fn timeout(&self) -> Option<Duration> {
         let now = Instant::now();
-        let clients = self
-            .clients
-            .iter()
-            .flatten()
-            .map(|client| match client.next {
-                Next::Now => now,
-                Next::Readable(time) | Next::Writable(time) | Next::At(time) => time,
-            });
+        let clients = self.clients.iter().flatten();
+        let clients = clients.filter_map(|client| client.next.deadline(now));
         let accept = match self.accepts {
             Accepts::WhenConnected => None,
             Accepts::At(time) => Some(time),
@@ -292,6 +306,7 @@ impl Serving {
             Next::Now => true,
             Next::Readable(time) | Next::Writable(time) => has_event || now >= time,
             Next::At(time) => now >= time,
+            Next::Answered => false,
         };
         if !is_next {
             return;
@@ -301,16 +316,39 @@ impl Serving {
             let events = match next {
                 Next::Readable(_) => libc::EPOLLIN as u32,
                 Next::Writable(_) => libc::EPOLLOUT as u32,
-                Next::Now | Next::At(_) => 0,
+                Next::Now | Next::At(_) | Next::Answered => 0,
             };
             let old = mem::replace(&mut client.events, events);
             client.next = next;
             let file = client.connection.as_fd();
-            self.epoll.change(file, id as u64, old, events).is_ok()
+            if self.epoll.change(file, id as u64, old, events).is_err() {
+                return false;
+            }
+            // At the end, because a connection that waits for an answer must not be closed.
+            match client.connection.take_question() {
+                Some(question) => self.asking.ask(id, question).is_ok(),
+                None => true,
+            }
         });
         if !is_open {
             // This also removes it from `epoll`, because nobody else has the descriptor.
             self.clients[id] = None;
+        }
+    }
+
+    /// Gives the connection the answer that it waits for. Until then, it cannot be closed, so this
+    /// is still the one that has asked.
+    fn pass_answer(&mut self, Answered { connection, reply }: Answered) {
+        let Some(client) = &mut self.clients[connection] else {
+            return;
+        };
+        match reply {
+            Some(reply) => {
+                let limits = &self.shared.limits;
+                client.connection.reply(reply, limits, Instant::now());
+                client.next = Next::Now;
+            }
+            None => self.clients[connection] = None,
         }
     }
 

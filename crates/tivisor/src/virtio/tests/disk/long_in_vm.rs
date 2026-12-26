@@ -73,7 +73,7 @@ impl Guest {
         let boot = BootSource::Kernel(Kernel::new(kernel));
         let mut config = Config::new(topology, 64 << 20, boot, Duration::MAX);
         let (sender, events) = mpsc::channel();
-        config.on_event = Box::new(move |event| {
+        config.on_event = Box::new(move |_, event| {
             let _ = sender.send(event);
         });
         let (host, disk) = endless();
