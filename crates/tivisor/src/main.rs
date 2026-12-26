@@ -17,6 +17,11 @@ mod output;
 mod panics;
 mod preparation;
 mod run;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the commands for saved VMs follow")
+)]
+mod saved_files;
 mod signals;
 #[cfg(test)]
 mod test_process;

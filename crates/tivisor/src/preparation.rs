@@ -107,6 +107,19 @@ impl FoundFile {
     pub fn open(&self, options: &OpenOptions) -> io::Result<File> {
         options.open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
     }
+
+    /// Finds the entry `name` of this directory. A symbolic link is found itself, and not what it
+    /// means.
+    pub fn find_entry(&self, name: &str) -> io::Result<Self> {
+        let mut only_find = OpenOptions::new();
+        only_find
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW);
+        let path = format!("/proc/self/fd/{}/{name}", self.file.as_raw_fd());
+        let file = only_find.open(path)?;
+        let metadata = file.metadata()?;
+        Ok(Self { file, metadata })
+    }
 }
 
 /// The descriptor that this path means, if it is one of this process. Shells give such paths for
