@@ -52,8 +52,9 @@ Arguments of run:
                       messages if this contains console=ttyS0.
   --api PATH          Create a socket for the management API (optional). Only the same user
                       and root can connect. There must be nothing at the path yet. The
-                      socket is removed at the end, but not if the process is killed. The
-                      API can only describe itself so far.
+                      socket is removed at the end, but not if the process is killed or
+                      the host does not support Landlock. The API can only describe itself
+                      so far.
   --isolation on|off  Whether the process gives up access to the host before the VM starts
                       (optional). off is only for finding the reason of a problem, and
                       causes a warning. See the exit code 159.

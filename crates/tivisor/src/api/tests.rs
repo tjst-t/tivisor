@@ -4,7 +4,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use std::{fs, io, process, thread};
+use std::{fs, io, thread};
 
 use super::connection::{
     Closed, Connection, Limits, Next, PAUSE as PART_PAUSE, SEND_FLAGS, Shared,
@@ -13,6 +13,7 @@ use super::descriptors::{Closer, RECEIVE_FLAGS};
 use super::rate::Rate;
 use super::request::{Answer, answer};
 use super::server::{MAX_CONNECTIONS, Server, allowed, is_allowed, peer};
+use crate::directory::Directory;
 use crate::json::{self, MESSAGE_SIZE, Value, read_message};
 use crate::seccomp::Allowed;
 
@@ -734,20 +735,16 @@ fn only_the_user_and_root_may_connect() {
 /// product, because that changes the umask of all tests.
 struct Running {
     path: PathBuf,
-    /// Dropped before the file is removed.
+    /// Dropped before the directory is removed.
     server: Option<Server>,
     failure: Receiver<()>,
+    _directory: Directory,
 }
 
 impl Running {
-    fn new(
-        name: &str,
-        user_offset: u32,
-        limits: Limits,
-        answer: fn(&[u8], bool) -> Answer,
-    ) -> Self {
-        let path = std::env::temp_dir().join(format!("tivisor-api-{name}-{}", process::id()));
-        let _ = fs::remove_file(&path);
+    fn new(user_offset: u32, limits: Limits, answer: fn(&[u8], bool) -> Answer) -> Self {
+        let directory = Directory::for_sockets();
+        let path = directory.0.join("api");
         let listener = UnixListener::bind(&path).unwrap();
         // SAFETY: the call has no memory operand.
         let user = unsafe { libc::geteuid() } + user_offset;
@@ -758,6 +755,7 @@ impl Running {
             path,
             server: Some(server),
             failure,
+            _directory: directory,
         }
     }
 
@@ -772,7 +770,6 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.server = None;
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -815,10 +812,10 @@ fn another_user_gets_no_reply() {
     if unsafe { libc::geteuid() } == 0 {
         println!("NOT TESTED, because root is always allowed");
     } else {
-        let server = Running::new("user", 1, Limits::DEFAULT, answer);
+        let server = Running::new(1, Limits::DEFAULT, answer);
         assert!(is_closed(&mut server.connect()));
     }
-    let server = Running::new("same-user", 0, Limits::DEFAULT, answer);
+    let server = Running::new(0, Limits::DEFAULT, answer);
     assert_eq!(
         call(&mut server.connect(), INFO).unwrap(),
         Some(reply(INFO))
@@ -827,7 +824,7 @@ fn another_user_gets_no_reply() {
 
 #[test]
 fn a_connection_that_is_too_many_is_closed() {
-    let server = Running::new("many", 0, Limits::DEFAULT, answer);
+    let server = Running::new(0, Limits::DEFAULT, answer);
     let mut clients: Vec<_> = (0..MAX_CONNECTIONS).map(|_| server.connect()).collect();
     for client in &mut clients {
         assert_eq!(call(client, INFO).unwrap(), Some(reply(INFO)));
@@ -858,7 +855,7 @@ fn new_connections_are_delayed_like_requests() {
     };
     let start = Instant::now();
     // Each connection is accepted and closed at once.
-    let server = Running::new("connections", 1, limits, answer);
+    let server = Running::new(1, limits, answer);
     let mut clients: Vec<_> = (0..4).map(|_| server.connect()).collect();
     for client in &mut clients {
         assert!(is_closed(client));
@@ -875,7 +872,7 @@ fn few_connections_can_wait() {
         all_requests: 1,
         ..Limits::DEFAULT
     };
-    let server = Running::new("backlog", 0, limits, answer);
+    let server = Running::new(0, limits, answer);
     // SAFETY: all fields can be zero.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -912,9 +909,7 @@ fn few_connections_can_wait() {
 /// The connection and the socket are closed, and the process learns it.
 #[test]
 fn a_panic_only_ends_the_api() {
-    let server = Running::new("panic", 0, Limits::DEFAULT, |_, _| {
-        panic!("as the test wants")
-    });
+    let server = Running::new(0, Limits::DEFAULT, |_, _| panic!("as the test wants"));
     let mut client = server.connect();
     let mut other = server.connect();
     assert!(!matches!(call(&mut client, INFO), Ok(Some(_))));
@@ -926,7 +921,7 @@ fn a_panic_only_ends_the_api() {
 
 #[test]
 fn the_end_of_the_server_closes_all() {
-    let mut server = Running::new("end", 0, Limits::DEFAULT, answer);
+    let mut server = Running::new(0, Limits::DEFAULT, answer);
     let mut client = server.connect();
     assert_eq!(call(&mut client, INFO).unwrap(), Some(reply(INFO)));
     server.server = None;

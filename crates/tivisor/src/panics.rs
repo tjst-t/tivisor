@@ -100,6 +100,8 @@ fn finish(work: &mpsc::Sender<Work>, timeout: Duration) {
 /// backtraces. It keeps the content for later ones, when the process must not open files any more
 /// (D-42).
 fn find_names_early() {
+    #[cfg(test)]
+    crate::run::defects::before_names();
     let backtrace = Backtrace::capture();
     if backtrace.status() == BacktraceStatus::Captured {
         // The names are only looked up for this.

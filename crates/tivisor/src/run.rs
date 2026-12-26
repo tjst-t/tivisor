@@ -2,9 +2,9 @@
 
 use std::ffi::OsString;
 use std::fmt::Display;
-use std::fs::{File, OpenOptions};
-use std::io::{self, IsTerminal, Read};
-use std::os::fd::{AsFd, OwnedFd};
+use std::fs::File;
+use std::io::{self, ErrorKind, IsTerminal, Read};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
@@ -274,11 +274,33 @@ fn number(value: &OsString, name: &str) -> Result<u64, String> {
     ))
 }
 
+/// Waits until a read returns data, the end or an error.
+fn wait_for_data(file: &File) -> io::Result<()> {
+    let mut poll = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the pointer is valid for one element.
+    match unsafe { libc::poll(&raw mut poll, 1, -1) } {
+        0.. => Ok(()),
+        _ => match io::Error::last_os_error() {
+            e if e.kind() == ErrorKind::Interrupted => Ok(()),
+            e => Err(e),
+        },
+    }
+}
+
 /// Reads a file that has to fit into the RAM.
 ///
 /// That this process opens files itself is only for the time until there is a management
 /// API. The VMM will then receive open descriptors instead.
-fn read(name: &str, file: &ArgumentFile, memory: u64) -> Result<Vec<u8>, String> {
+fn read(
+    name: &str,
+    file: &ArgumentFile,
+    inherited: &[OwnedFd],
+    memory: u64,
+) -> Result<Vec<u8>, String> {
     let limit = memory.min(LOW_RAM);
     let path = file.path();
     let failed = |e: io::Error| cannot_read(name, path, &e);
@@ -294,15 +316,23 @@ fn read(name: &str, file: &ArgumentFile, memory: u64) -> Result<Vec<u8>, String>
             limit >> 20
         )
     };
-    let file = file.open(OpenOptions::new().read(true)).map_err(failed)?;
+    let file = file.open_input(inherited).map_err(failed)?;
     if file.metadata().map_err(failed)?.len() > limit {
         return Err(too_large());
     }
     // The size says nothing about a pipe or a device, and a file can grow.
     let mut data = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut data)
-        .map_err(failed)?;
+    loop {
+        // Nobody may have opened an inherited named pipe for writing yet. A read takes that for the
+        // end, but this waits.
+        wait_for_data(&file).map_err(failed)?;
+        let rest = limit + 1 - data.len() as u64;
+        match (&file).take(rest).read_to_end(&mut data) {
+            // Whoever has created an inherited pipe can have chosen that it does not wait.
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            result => break result.map(drop).map_err(failed)?,
+        }
+    }
     if data.len() as u64 > limit {
         return Err(too_large());
     }
@@ -724,9 +754,14 @@ fn create(
     let describe = |e: MachineError| describe(&e, arguments.allocation);
     AddressMap::direct_boot(arguments.memory, bits).map_err(|e| describe(e.into()))?;
     let files = files?;
-    let image = read("--kernel", &files.kernel, arguments.memory)?;
+    let image = read(
+        "--kernel",
+        &files.kernel,
+        &files.inherited,
+        arguments.memory,
+    )?;
     let initramfs = match &files.initramfs {
-        Some(file) => read("--initramfs", file, arguments.memory)?,
+        Some(file) => read("--initramfs", file, &files.inherited, arguments.memory)?,
         None => Vec::new(),
     };
     let disks = arguments.disks.iter().zip(&files.disks);

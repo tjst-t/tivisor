@@ -5,11 +5,12 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 
 use super::*;
+use crate::directory::Directory;
 
 const NOTHING: Parts = Parts {
     disks: false,
@@ -371,23 +372,6 @@ fn a_thread_that_needs_more_than_the_process_is_a_defect() {
     assert!(message.contains("of the thread second: "), "{message}");
 }
 
-/// A new directory that is deleted at the end.
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new() -> Self {
-        let output = Command::new("mktemp").arg("-d").output().unwrap();
-        assert!(output.status.success());
-        Self(String::from_utf8(output.stdout).unwrap().trim_end().into())
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 /// Most threads have a list that also refuses to open files. So nothing would tell if Landlock was
 /// missing. This list does not refuse it.
 #[test]
@@ -414,7 +398,7 @@ fn a_thread_that_restricts_itself_also_uses_landlock() {
 /// Without the list of system calls, which would refuse most of these before.
 #[test]
 fn landlock_only_leaves_the_removal_of_files_in_one_directory() {
-    let directory = Directory::new();
+    let directory = Directory::for_sockets();
     let (inside, outside) = (directory.0.join("inside"), directory.0.join("outside"));
     for directory in [&inside, &outside] {
         fs::create_dir_all(directory.join("empty")).unwrap();

@@ -21,8 +21,11 @@ mod common;
 mod boot;
 #[path = "common/descriptors.rs"]
 mod descriptors;
+#[path = "common/directory.rs"]
+mod directory;
 use boot::bzimage;
 use descriptors::send_descriptors;
+use directory::Directory;
 
 /// Only for something that has gone wrong, also on a busy host.
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -67,16 +70,7 @@ machine_code!(
     "jmp 2b",
 );
 
-/// A new directory that is deleted at the end.
-struct Directory(PathBuf);
-
 impl Directory {
-    fn new() -> Self {
-        let output = Command::new("mktemp").arg("-d").output().unwrap();
-        assert!(output.status.success());
-        Self(String::from_utf8(output.stdout).unwrap().trim_end().into())
-    }
-
     fn socket(&self) -> PathBuf {
         self.0.join("api")
     }
@@ -94,12 +88,6 @@ impl Directory {
         // SAFETY: the name is a valid string.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         path
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -288,7 +276,7 @@ fn works(socket: &Path) -> bool {
 
 #[test]
 fn the_api_works_before_the_vm_exists_and_until_the_power_is_off() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let (socket, kernel) = (files.socket(), files.kernel_pipe());
     let mut vmm = Vmm::start(&socket, &kernel);
     let mut client = vmm.first_connection();
@@ -315,7 +303,7 @@ fn the_api_works_before_the_vm_exists_and_until_the_power_is_off() {
 
 #[test]
 fn a_reset_does_not_end_a_connection() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let mut vmm = Vmm::start(&files.socket(), &files.kernel(reset()));
     let mut client = vmm.first_connection();
     for _ in 0..3 {
@@ -327,7 +315,7 @@ fn a_reset_does_not_end_a_connection() {
 #[test]
 fn a_signal_removes_the_socket() {
     for has_vm in [false, true] {
-        let files = Directory::new();
+        let files = Directory::for_sockets();
         let socket = files.socket();
         let kernel = if has_vm {
             files.kernel(tick())
@@ -357,7 +345,7 @@ fn a_signal_removes_the_socket() {
 
 #[test]
 fn a_vm_that_cannot_start_leaves_no_socket() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let socket = files.socket();
     // This can be found, so the socket is created, but not read.
     let mut vmm = Vmm::start(&socket, &files.0);
@@ -369,7 +357,7 @@ fn a_vm_that_cannot_start_leaves_no_socket() {
 /// The thread sleeps while requests are delayed, even if more of them have already arrived.
 #[test]
 fn a_delay_needs_no_cpu_time() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
     let mut client = vmm.first_connection();
     let info = request("org.varlink.service.GetInfo");
@@ -397,7 +385,7 @@ fn a_delay_needs_no_cpu_time() {
 /// It can belong to another VM.
 #[test]
 fn what_is_already_at_the_path_is_not_changed() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let (socket, kernel) = (files.socket(), files.kernel(tick()));
     let run = |expected: &str| {
         let mut vmm = Vmm::start(&socket, &kernel);
@@ -432,7 +420,7 @@ fn what_is_already_at_the_path_is_not_changed() {
 
 #[test]
 fn a_new_file_at_the_path_is_kept() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let socket = files.socket();
     let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
     vmm.first_connection();
@@ -450,7 +438,7 @@ fn a_new_file_at_the_path_is_kept() {
 fn a_socket_that_cannot_be_removed_does_not_change_the_end() {
     // Without a permission to search the directory, to change it, and without the directory.
     for mode in [Some(0o600), Some(0o500), None] {
-        let files = Directory::new();
+        let files = Directory::for_sockets();
         let directory = files.0.join("private");
         fs::create_dir(&directory).unwrap();
         let socket = directory.join("api");
@@ -477,7 +465,7 @@ fn a_socket_that_cannot_be_removed_does_not_change_the_end() {
 
 #[test]
 fn without_the_argument_there_is_no_api() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let mut vmm = Vmm::start_with(&[], &files.socket(), &files.kernel(tick()));
     vmm.wait_for_guest();
     for name in ["api", "api-close"] {
@@ -494,7 +482,7 @@ fn without_the_argument_there_is_no_api() {
 /// somebody has removed the file.
 #[test]
 fn a_new_socket_after_a_removed_one_is_kept() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let socket = files.socket();
     // Without the isolation, the test can see the descriptors.
     let arguments = ["--isolation=off".as_ref(), "--api".as_ref(), &*socket];
@@ -608,7 +596,7 @@ fn wait_for_descriptors(vmm: &mut Vmm, expected: u64) {
 
 #[test]
 fn no_request_leaves_a_descriptor_or_ends_the_process() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
     vmm.first_connection();
     let before = vmm.descriptors_without_clients();
@@ -702,7 +690,7 @@ impl Drop for SetAtEnd<'_> {
 
 #[test]
 fn bad_clients_do_not_stop_the_guest_or_the_api() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
     vmm.first_connection();
     disturb(&mut vmm, 1);
@@ -711,7 +699,7 @@ fn bad_clients_do_not_stop_the_guest_or_the_api() {
 #[test]
 #[ignore = "only for the long tests"]
 fn bad_clients_for_a_long_time() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
     vmm.first_connection();
     let before = vmm.descriptors_without_clients();
@@ -726,7 +714,7 @@ fn bad_clients_for_a_long_time() {
 /// for that, and works later.
 #[test]
 fn a_connection_waits_while_there_is_no_descriptor() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let mut vmm = Vmm::start(&files.socket(), &files.kernel(tick()));
     vmm.first_connection();
     vmm.wait_for_guest();
@@ -769,7 +757,7 @@ fn a_connection_waits_while_there_is_no_descriptor() {
 #[test]
 #[ignore = "needs varlinkctl"]
 fn varlinkctl_can_use_the_api() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let socket = files.socket();
     let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
     vmm.first_connection();

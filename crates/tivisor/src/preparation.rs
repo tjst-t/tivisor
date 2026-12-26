@@ -3,9 +3,9 @@
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// How many arenas the C library uses. More of them let threads allocate at the same time, but
@@ -44,7 +44,6 @@ impl ArgumentFile {
         only_find.read(true).custom_flags(libc::O_PATH);
         let file = only_find.open(&self.path)?;
         let metadata = file.metadata()?;
-        let id = |metadata: &Metadata| (metadata.dev(), metadata.ino());
         if id(&metadata) != id(&self.metadata) {
             return Err(io::Error::other(
                 "it became another file while TiVisor started\nhint: if somebody replaced the \
@@ -55,10 +54,29 @@ impl ArgumentFile {
         Ok(FoundFile { file, metadata })
     }
 
-    /// Opens the file, as [`Self::find_again`] and [`FoundFile::open`].
-    pub fn open(&self, options: &OpenOptions) -> io::Result<File> {
-        self.find_again()?.open(options)
+    /// Opens the file to read all of it once. `inherited` are the descriptors that
+    /// [`close_inherited`] has returned.
+    ///
+    /// A named pipe cannot be opened again if everybody who writes to it has ended: that waits for
+    /// the next one. So the descriptor itself is used for it, with the flags that it has.
+    pub fn open_input(&self, inherited: &[OwnedFd]) -> io::Result<File> {
+        let found = self.find_again()?;
+        if found.metadata.file_type().is_fifo()
+            && let Some(descriptor) = duplicate_inherited(&self.path, inherited)
+        {
+            let file = File::from(descriptor?);
+            // The path can mean another pipe if `/dev` is an unusual one.
+            if id(&file.metadata()?) == id(&found.metadata) {
+                return Ok(file);
+            }
+        }
+        found.open(OpenOptions::new().read(true))
     }
+}
+
+/// What tells files apart that exist at the same time.
+fn id(metadata: &Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
 }
 
 /// A file that cannot be replaced any more, but is not open for access yet.
@@ -87,6 +105,20 @@ fn descriptor_of(path: &Path) -> Option<RawFd> {
     let directories: [&[u8]; 2] = [b"/dev/fd/", b"/proc/self/fd/"];
     let number = directories.iter().find_map(|d| path.strip_prefix(*d))?;
     str::from_utf8(number).ok()?.parse().ok()
+}
+
+/// A duplicate of the descriptor that this path means, if it is one of these or the standard input.
+fn duplicate_inherited(path: &Path, inherited: &[OwnedFd]) -> Option<io::Result<OwnedFd>> {
+    let number = match descriptor_of(path) {
+        None if path == "/dev/stdin" => libc::STDIN_FILENO,
+        number => number?,
+    };
+    if number == libc::STDIN_FILENO {
+        return Some(io::stdin().as_fd().try_clone_to_owned());
+    }
+    let mut inherited = inherited.iter();
+    let descriptor = inherited.find(|descriptor| descriptor.as_raw_fd() == number)?;
+    Some(descriptor.try_clone())
 }
 
 /// Closes everything that whoever has started this process has left open, except for the standard

@@ -20,6 +20,8 @@ use crate::test_process::{Process, TIMEOUT, VARIABLE, full_pipe, read};
 mod common;
 #[path = "../../tests/common/boot.rs"]
 mod boot;
+#[path = "../../tests/common/directory.rs"]
+mod directory;
 mod lists;
 mod no_files;
 mod power_off;
@@ -58,6 +60,8 @@ static STOP_BEFORE_BACKTRACE: AtomicBool = AtomicBool::new(false);
 static STOP_IN_HOOK: AtomicBool = AtomicBool::new(false);
 static IS_PATIENT: AtomicBool = AtomicBool::new(false);
 static FORBIDS_FILES: AtomicBool = AtomicBool::new(false);
+static SLOW_NAMES: AtomicBool = AtomicBool::new(false);
+static STOP_BEFORE_VM: AtomicBool = AtomicBool::new(false);
 
 fn print_mark() {
     let _ = io::stdout().write_all(MARK.as_bytes());
@@ -85,6 +89,13 @@ pub(crate) fn before_backtrace() {
     }
 }
 
+/// Called before the thread for backtraces looks up the first names, and is restricted.
+pub(crate) fn before_names() {
+    if SLOW_NAMES.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
 /// Called when the panic of the VM or the main thread should be known.
 pub(crate) fn in_panic_hook() {
     if STOP_IN_HOOK.load(Ordering::SeqCst) {
@@ -98,8 +109,12 @@ pub(super) fn is_patient() -> bool {
     IS_PATIENT.load(Ordering::SeqCst)
 }
 
-/// Ends the process with SIGSYS as soon as it opens a file, if its test wants that.
+/// Everything in the process is restricted now. Ends the process with SIGSYS as soon as it opens a
+/// file, or stops, if its test wants that.
 pub(super) fn before_vm() {
+    if STOP_BEFORE_VM.load(Ordering::SeqCst) {
+        stop();
+    }
     if FORBIDS_FILES.load(Ordering::SeqCst) {
         no_files::forbid();
     }
@@ -179,6 +194,14 @@ fn process_with_defects() {
 #[ignore = "another test runs this"]
 fn patient_process_with_defects() {
     IS_PATIENT.store(true, Ordering::SeqCst);
+    process_with_defects();
+}
+
+#[test]
+#[ignore = "another test runs this"]
+fn process_with_slow_names() {
+    SLOW_NAMES.store(true, Ordering::SeqCst);
+    STOP_BEFORE_VM.store(true, Ordering::SeqCst);
     process_with_defects();
 }
 
@@ -358,6 +381,20 @@ fn a_panic_has_the_exit_code_of_a_failure() {
             "{errors}"
         );
     }
+}
+
+/// The thread for backtraces is not restricted while it looks up names. The main thread has to wait
+/// for that, because nothing else would tell that it was too early.
+#[test]
+fn all_threads_are_restricted_before_the_vm() {
+    let kernel = Kernel::new("slow-names", panic_vcpu());
+    let name = "run::defects::process_with_slow_names";
+    let process = kernel.start_other_and_wait_for_mark(name, Stdio::inherit(), false);
+    let own = lists::number_of_lists(process::id(), None);
+    let of = |name| lists::number_of_lists(process.0.id(), Some(name));
+    // One for all threads of the process, and one for this thread.
+    assert_eq!(of("signals"), own + 2);
+    assert_eq!(of("backtraces"), own + 2);
 }
 
 /// The VM has a result, although one of its threads never ends. This takes 30 seconds.

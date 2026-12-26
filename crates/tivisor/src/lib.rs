@@ -16,6 +16,9 @@ compile_error!("TiVisor supports only x86-64 Linux hosts");
 #[path = "../tests/common/mod.rs"]
 mod machine_code;
 #[cfg(test)]
+#[path = "../tests/common/directory.rs"]
+mod directory;
+#[cfg(test)]
 #[path = "../tests/common/stuck.rs"]
 mod stuck;
 

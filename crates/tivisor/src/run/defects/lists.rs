@@ -9,6 +9,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicI64;
 
+use super::directory::Directory;
 use super::power_off::Files;
 use super::*;
 
@@ -110,9 +111,25 @@ struct Task {
     has_no_privileges: bool,
 }
 
+/// How many lists of system calls the thread has, or the main thread of the process. Other tests can
+/// have threads with more lists in this process.
+pub(super) fn number_of_lists(process: u32, name: Option<&str>) -> usize {
+    let tasks = tasks_of(process);
+    let task = tasks.iter().find(|task| match name {
+        Some(name) => task.name == name,
+        None => u32::try_from(task.id) == Ok(process),
+    });
+    task.unwrap().lists
+}
+
 /// All threads of this process, in the order of their names.
 fn tasks() -> Vec<Task> {
-    let entries = fs::read_dir("/proc/self/task").unwrap().flatten();
+    tasks_of(process::id())
+}
+
+fn tasks_of(process: u32) -> Vec<Task> {
+    let entries = fs::read_dir(format!("/proc/{process}/task"));
+    let entries = entries.unwrap().flatten();
     let mut tasks: Vec<_> = entries
         .filter_map(|entry| {
             // The thread can end in the meantime.
@@ -337,33 +354,17 @@ impl Run<'_> {
     }
 }
 
-/// A directory for a socket, whose path is short. It is deleted at the end.
-struct SocketDirectory(PathBuf);
-
-impl SocketDirectory {
-    fn new(name: &str) -> Self {
-        let path = PathBuf::from(format!("/tmp/tivisor-{name}-{}", process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn path(&self, name: &str) -> String {
-        self.0.join(name).to_str().unwrap().into()
-    }
-}
-
-impl Drop for SocketDirectory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+/// The path of a file in the directory, as text for a [`Run`].
+fn path(directory: &Directory, name: &str) -> String {
+    directory.0.join(name).to_str().unwrap().into()
 }
 
 /// An error, and not the end of the process, because libraries try to open files that they can do
 /// without. This also shows that each thread is restricted.
 #[test]
 fn no_thread_can_open_a_file() {
-    let directory = SocketDirectory::new("lists-open");
-    let socket = directory.path("api");
+    let directory = Directory::for_sockets();
+    let socket = path(&directory, "api");
     for socket in [None, Some(&*socket)] {
         let results = Run {
             call: OPEN,
@@ -386,8 +387,8 @@ fn no_thread_can_open_a_file() {
 
 #[test]
 fn a_forbidden_call_of_any_thread_ends_the_process() {
-    let directory = SocketDirectory::new("lists-forbidden");
-    let socket = directory.path("api");
+    let directory = Directory::for_sockets();
+    let socket = path(&directory, "api");
     let mut names = NAMES.to_vec();
     names.dedup();
     for thread in names {
@@ -421,15 +422,15 @@ fn a_forbidden_call_of_any_thread_ends_the_process() {
 /// The list of system calls cannot tell the paths apart, but Landlock can.
 #[test]
 fn only_files_next_to_the_socket_can_be_removed() {
-    let directory = SocketDirectory::new("lists-remove");
-    let other = SocketDirectory::new("lists-remove-other");
-    let socket = directory.path("api");
+    let directory = Directory::for_sockets();
+    let other = Directory::for_sockets();
+    let socket = path(&directory, "api");
     // The only threads that may remove a file.
     for (thread, path, expected) in [
-        (MAIN, directory.path("file"), 0),
-        (MAIN, other.path("file"), -libc::EACCES),
-        ("signals", directory.path("file"), 0),
-        ("signals", other.path("file"), -libc::EACCES),
+        (MAIN, path(&directory, "file"), 0),
+        (MAIN, path(&other, "file"), -libc::EACCES),
+        ("signals", path(&directory, "file"), 0),
+        ("signals", path(&other, "file"), -libc::EACCES),
     ] {
         fs::write(&path, "").unwrap();
         let run = Run {
@@ -449,10 +450,10 @@ fn only_files_next_to_the_socket_can_be_removed() {
 /// The threads that handle data of the guest or of a client keep their lists.
 #[test]
 fn without_the_isolation_only_some_threads_have_a_list() {
-    let directory = SocketDirectory::new("lists-off");
+    let directory = Directory::for_sockets();
     let results = Run {
         call: OPEN,
-        socket: Some(&directory.path("api")),
+        socket: Some(&path(&directory, "api")),
         is_off: true,
         ..Run::default()
     }

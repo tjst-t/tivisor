@@ -2,6 +2,7 @@
 
 use std::ffi::OsStr;
 
+use super::directory::Directory;
 use super::power_off::{Files, send, try_wait_for};
 use super::*;
 
@@ -122,9 +123,8 @@ fn a_vm_opens_no_files_even_if_it_restarts() {
     for api in [false, true] {
         let files = Files::new("no-files", &boot::kernel());
         files.add("initramfs", &boot::reboot_initramfs());
-        // The path of a socket must be short, which those of the other directory and of the one
-        // for temporary files need not be.
-        let socket = PathBuf::from(format!("/tmp/tivisor-no-files-{}", process::id()));
+        let directory = Directory::for_sockets();
+        let socket = directory.0.join("api");
         if api {
             files.add(API, socket.as_os_str().as_bytes());
         }

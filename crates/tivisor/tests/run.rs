@@ -20,46 +20,27 @@ mod common;
 mod long_request;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/directory.rs"]
+mod directory;
 #[path = "common/stuck.rs"]
 mod stuck;
 #[path = "common/wait.rs"]
 mod wait;
 use boot::{bzimage, cpio, elf, kernel, program_output, restart_on_button};
+use directory::Directory;
 
 /// Only for something that has gone wrong. On a busy host, a boot of Linux can take minutes.
 const TIMEOUT: Duration = Duration::from_secs(600);
-
-/// A new directory that is deleted at the end.
-struct Directory(PathBuf);
 
 impl Directory {
     fn new() -> Self {
         Self::new_in(&std::env::temp_dir())
     }
 
-    fn new_in(parent: &Path) -> Self {
-        let template = parent.join("tivisor-test.XXXXXX");
-        let template = CString::new(template.into_os_string().into_vec()).unwrap();
-        let template = template.into_raw();
-        // SAFETY: the string is writable and belongs to this function.
-        let (failed, path) = unsafe {
-            let failed = libc::mkdtemp(template).is_null();
-            (failed, CString::from_raw(template))
-        };
-        assert!(!failed, "{}", io::Error::last_os_error());
-        Self(OsString::from_vec(path.into_bytes()).into())
-    }
-
     fn file(&self, name: &str, content: &[u8]) -> PathBuf {
         let path = self.0.join(name);
         fs::write(&path, content).unwrap();
         path
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -81,13 +62,25 @@ fn program(path: &Path, arguments: &[&str]) -> Command {
 /// depend on.
 const RAM_WARNING: &str = "warning: the host gave no 2 MiB page";
 
-/// Removes the name of the program, which begins every line.
+/// Begins the warning that appears if root runs the tests, as is usual in a container.
+const ROOT_WARNING: &str = "warning: TiVisor runs as root and does not need that; ";
+
+/// Removes the name of the program, which begins every line, and the warning about root.
 fn messages(errors: &[u8]) -> String {
     let errors = String::from_utf8_lossy(errors);
     let lines = errors.split_inclusive('\n');
     lines
         .map(|l| l.strip_prefix("tivisor: ").unwrap_or_else(|| panic!("{l}")))
+        .filter(|l| !l.starts_with(ROOT_WARNING))
         .collect()
+}
+
+/// Nothing else is removed, so that no test misses another message.
+#[test]
+fn only_the_warning_about_root_is_no_message() {
+    let root = "tivisor: warning: TiVisor runs as root and does not need that; if a guest\n";
+    let errors = format!("tivisor: warning: one\n{root}tivisor: hint: two\n");
+    assert_eq!(messages(errors.as_bytes()), "warning: one\nhint: two\n");
 }
 
 fn without_ram_warning(errors: &str) -> String {
@@ -1115,6 +1108,115 @@ fn paths_can_mean_inherited_descriptors() {
     let (code, _, errors) = process.finish();
     assert_eq!(code, Some(143), "{errors}");
     join(output);
+}
+
+/// Whoever writes to a named pipe can be done before the process begins. Then nobody can open the
+/// pipe any more without waiting for another writer.
+#[test]
+fn a_named_pipe_can_be_read_after_its_writer_has_ended() {
+    let files = Directory::new();
+    let image = bzimage(power_off());
+    let file = files.file("kernel", &image);
+    for option in ["--kernel", "--initramfs"] {
+        for path in [
+            "/dev/fd/950",
+            "/proc/self/fd/950",
+            "/dev/fd/0",
+            "/dev/stdin",
+        ] {
+            let mut command = tivisor(&["run", "--cpus=1", "--memory-mib=64", option, path]);
+            if option != "--kernel" {
+                command.arg("--kernel").arg(&file);
+            }
+            let name = files.0.join("pipe");
+            let reader = new_named_pipe(&name);
+            let mut writer = File::options().write(true).open(&name).unwrap();
+            fs::remove_file(name).unwrap();
+            // This does not wait, because it fits into the pipe.
+            assert!(image.len() < 65536);
+            writer.write_all(&image).unwrap();
+            drop(writer);
+            if path.ends_with("950") {
+                inherit(&mut command, reader.into(), 950);
+            } else {
+                command.stdin(reader);
+            }
+            let (code, output, errors) = Process::start(&mut command).finish();
+            assert_eq!((code, &*errors), (Some(0), ""), "{option} {path}");
+            assert!(output.starts_with("red: "), "{output:?}");
+        }
+    }
+}
+
+/// Whoever writes to the pipe can also come later than the process.
+#[test]
+fn a_named_pipe_is_not_empty_before_it_has_a_writer() {
+    let files = Directory::new();
+    let path = files.0.join("pipe");
+    let mut command = run("/dev/stdin".as_ref(), 1);
+    command.stdin(new_named_pipe(&path));
+    let process = Process::start(&mut command);
+    // Until the process waits, or has ended because of the mistake.
+    let main = Task(format!("/proc/{}", process.0.id()).into());
+    wait_until("the pipe", || "SZ".contains(main.state_and_time().0));
+    thread::sleep(Duration::from_millis(100));
+    let mut writer = File::options().write(true).open(path).unwrap();
+    writer.write_all(&bzimage(power_off())).unwrap();
+    drop(writer);
+    let (code, _, errors) = process.finish();
+    assert_eq!((code, &*errors), (Some(0), ""));
+}
+
+/// A new named pipe, open for reading. Reads wait.
+fn new_named_pipe(path: &Path) -> File {
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the name is a valid string.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    // With this flag, the first one does not wait for the second one.
+    let reader = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .unwrap();
+    // SAFETY: the call has no memory operand.
+    let result = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, 0) };
+    assert_eq!(result, 0);
+    reader
+}
+
+/// An inherited pipe has the flags that somebody else has chosen, and no end.
+#[test]
+fn an_inherited_pipe_is_read_with_a_limit_even_if_it_does_not_wait() {
+    let image = bzimage(power_off());
+    for (is_endless, expected) in [(false, 0), (true, 1)] {
+        let (reader, mut writer) = io::pipe().unwrap();
+        // SAFETY: the call has no memory operand.
+        let result = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        assert_eq!(result, 0);
+        let mut command = run("/dev/fd/950".as_ref(), 1);
+        inherit(&mut command, reader.into(), 950);
+        let process = Process::start(&mut command);
+        drop(command);
+        // Until the process waits for data.
+        let main = Task(format!("/proc/{}", process.0.id()).into());
+        wait_until("the pipe", || main.state_and_time().0 == 'S');
+        for part in image.chunks(1000) {
+            writer.write_all(part).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        if is_endless {
+            // Until the process does not read any more.
+            while writer.write_all(&[0; 65536]).is_ok() {}
+        }
+        drop(writer);
+        let (code, _, errors) = process.finish();
+        assert_eq!(code, Some(expected), "{errors}");
+        assert_eq!(
+            errors.contains("does not fit into the 64 MiB"),
+            is_endless,
+            "{errors}"
+        );
+    }
 }
 
 /// The number of a closed descriptor is used again, first for the standard output. If that is a file,
@@ -2321,7 +2423,7 @@ fn refuse(command: &mut Command, call: libc::c_long, flags: Option<u32>) {
 /// file is removed.
 #[test]
 fn a_host_without_landlock_only_causes_a_warning() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let kernel = files.file("kernel", &bzimage(power_off()));
     let socket = files.0.join("api");
     let call = libc::SYS_landlock_create_ruleset;
@@ -2362,7 +2464,7 @@ fn a_host_without_landlock_only_causes_a_warning() {
 /// Only a host that does not support Landlock at all is a reason to go on without it.
 #[test]
 fn a_failure_of_landlock_is_an_error() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let kernel = files.file("kernel", &bzimage(power_off()));
     let socket = files.0.join("api");
     for (call, message) in [
@@ -2384,7 +2486,7 @@ fn a_failure_of_landlock_is_an_error() {
 
 #[test]
 fn a_host_without_seccomp_is_an_error() {
-    let files = Directory::new();
+    let files = Directory::for_sockets();
     let kernel = files.file("kernel", &bzimage(power_off()));
     let socket = files.0.join("api");
     let call = libc::SYS_seccomp;
