@@ -29,6 +29,9 @@ use tivisor::vm::{Vm, VmBuilder};
 
 #[macro_use]
 mod common;
+#[path = "common/clocks.rs"]
+mod clocks;
+use clocks::read_clocks;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -342,13 +345,20 @@ fn every_mode_can_be_restored() {
             r.special.cs.l = l;
             vcpu.set_registers(&r).unwrap();
             // Saving checks the state too.
-            let clock = vcpu.clock().unwrap();
-            let (_, moment) = vm.clocks(vec![clock]).unwrap();
+            let (_, moment) = read_clocks(&vm, || vec![vcpu.clock().unwrap()]);
             let state = vcpu.state_since(&moment).unwrap().into_state();
             assert_eq!(state.special.efer, efer | features, "{mode}");
             assert_eq!(state.special.cr0 & (PE | PG), cr0, "{mode}");
             assert_eq!(state.special.cs.l, l, "{mode}");
-            restore(&vm, &[state]);
+            restore(&vm, std::slice::from_ref(&state));
+            // Outside of long mode, no segment has 64-bit code. KVM refuses that.
+            if efer & LMA == 0 {
+                let mut wrong = state;
+                wrong.special.cs.l = 1;
+                let new = crate::vm(1).create_vcpus_to_restore().unwrap();
+                let error = finish(new, vec![wrong]).expect_err(mode).to_string();
+                assert!(error.contains("special registers"), "{mode}: {error}");
+            }
         }
     }
 }

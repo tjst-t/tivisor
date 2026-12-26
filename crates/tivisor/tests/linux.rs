@@ -10,7 +10,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tivisor::address_map::{AddressMap, RegionKind};
 use tivisor::bus::{Bus, BusEditor, ConfigChange, Device, DeviceBus};
-use tivisor::clock::ClockError;
 use tivisor::control::{Control, ControlEnd};
 use tivisor::host::Host;
 use tivisor::linux::{self, LinuxBoot};
@@ -29,6 +28,8 @@ use tivisor::vmgenid::{self, GenerationId};
 mod common;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/clocks.rs"]
+mod clocks;
 #[path = "common/saved_state.rs"]
 mod saved_state;
 #[path = "common/stuck.rs"]
@@ -38,6 +39,7 @@ mod test_device;
 #[path = "common/wait.rs"]
 mod wait;
 use boot::{cpio, cpio_files, elf, generation_id_module, has_no_problems, kernel, program_output};
+use clocks::read_clocks;
 use test_device::{MsixSerial, TestDevice};
 
 const MIB: u64 = 1 << 20;
@@ -1838,17 +1840,8 @@ fn every_state_of_linux_can_be_restored() {
     let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |text, controls| {
         for _ in 0..5 {
             let paused = controls.threads.pause(TIMEOUT).unwrap();
-            // The host can be too busy, but not every time.
-            let mut attempts = (0..100).map(|_| {
-                let vcpus = paused.on_each(|v| v.clock().unwrap()).unwrap();
-                let clocks = controls.vm.clocks(vcpus);
-                if let Err(ClockError::Imprecise { .. }) = clocks {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                clocks
-            });
-            let clocks = attempts.find(|c| !matches!(c, Err(ClockError::Imprecise { .. })));
-            let (clocks, moment) = clocks.expect("the clocks can be read").unwrap();
+            let read = || paused.on_each(|v| v.clock().unwrap()).unwrap();
+            let (clocks, moment) = read_clocks(&controls.vm, read);
             let moment = Arc::new(moment);
             let same = Arc::clone(&moment);
             let states = paused.on_each(move |v| v.state_since(&same)).unwrap();

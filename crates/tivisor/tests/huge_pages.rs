@@ -105,6 +105,7 @@ fn every_reset_prepares_the_ram_again() {
         |guest| guest.handle.reset().unwrap(),
         |guest| guest.triple_fault(),
     ];
+    let mut all_attempts = Vec::new();
     for (at, reset) in resets.into_iter().enumerate() {
         reset(&mut guest);
         let mut attempts = 1;
@@ -118,7 +119,9 @@ fn every_reset_prepares_the_ram_again() {
             let again = if at == 0 { resets[2] } else { reset };
             again(&mut guest);
         }
+        all_attempts.push(attempts);
     }
+    println!("attempts until the status was right, for each reset: {all_attempts:?}");
     assert!(guest.handle.end());
     assert_eq!(ram_events(&guest), usize::from(missing));
     assert_eq!(guest.join().1.unwrap(), End::Requested);

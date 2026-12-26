@@ -85,9 +85,12 @@ fn both_settings_of_the_host_matter() {
 #[track_caller]
 pub(crate) fn create_huge<T>(mut create: impl FnMut() -> (T, RamStatus)) -> (T, RamStatus) {
     let start = Instant::now();
+    let mut attempts = 0;
     loop {
+        attempts += 1;
         let (ram, status) = create();
         if status.check_passed() {
+            println!("the RAM is in 2 MiB pages after {attempts} attempts");
             return (ram, status);
         }
         drop(ram);

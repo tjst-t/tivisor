@@ -23,8 +23,11 @@ use tivisor::vm::{Vm, VmBuilder, VmError};
 mod common;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/clocks.rs"]
+mod clocks;
 #[path = "common/remote.rs"]
 mod remote;
+use clocks::read_clocks;
 use remote::Remote;
 
 const RAM_SIZE: u64 = 0x1_0000;
@@ -414,19 +417,8 @@ fn vcpu_clocks(vcpus: &[Vcpu]) -> Vec<VcpuClock> {
     vcpus.iter().map(|v| v.clock().unwrap()).collect()
 }
 
-/// The host can be too busy to read the clocks at one moment, but not every time.
 fn clocks(vm: &Vm, vcpus: &[Vcpu]) -> (ClockState, ClockMoment) {
-    clocks_from(vm, || vcpu_clocks(vcpus))
-}
-
-fn clocks_from(vm: &Vm, values: impl Fn() -> Vec<VcpuClock>) -> (ClockState, ClockMoment) {
-    for _ in 0..100 {
-        match vm.clocks(values()) {
-            Err(ClockError::Imprecise { .. }) => std::thread::sleep(Duration::from_millis(1)),
-            result => return result.unwrap(),
-        }
-    }
-    panic!("the clocks cannot be read");
+    read_clocks(vm, || vcpu_clocks(vcpus))
 }
 
 /// Calculates kvmclock like a guest, as the documentation of KVM says.
@@ -896,7 +888,7 @@ fn a_disabled_lapic_gets_no_request_from_its_timer() {
             continue;
         }
         std::thread::sleep(period);
-        let moment = clocks_from(&guest.vm, || values.clone()).1;
+        let moment = read_clocks(&guest.vm, || values.clone()).1;
         let state = guest.vcpus[0].state_since(&moment).unwrap();
         assert!(!state.lapic.is_requested(TIMER_VECTOR));
         return;
@@ -919,7 +911,7 @@ fn clocks_from_before_a_run_are_refused() {
     // One of the values is from before the next run.
     let values = vcpu_clocks(&guest.vcpus);
     guest.run(1);
-    let mixed = clocks_from(&guest.vm, || values.clone()).1;
+    let mixed = read_clocks(&guest.vm, || values.clone()).1;
     assert_eq!(error(&guest, 0, &mixed), None);
     assert_eq!(error(&guest, 1, &mixed), Some(StateError::OldClocks));
     let new = clocks(&guest.vm, &guest.vcpus).1;

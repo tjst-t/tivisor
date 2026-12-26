@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use kvm_bindings::KVM_MP_STATE_HALTED;
 use tivisor::address_map::{AddressMap, Region, RegionKind};
 use tivisor::bus::{Bus, ConfigChange, Device, DeviceBus};
-use tivisor::clock::{ClockError, ClockMoment, ClockState};
+use tivisor::clock::{ClockMoment, ClockState};
 use tivisor::config_space::{Bar, BarKind, ConfigSpace, Identity};
 use tivisor::control::Control;
 use tivisor::host::Host;
@@ -26,8 +26,11 @@ use tivisor::vm::{Vm, VmBuilder};
 
 #[macro_use]
 mod common;
+#[path = "common/clocks.rs"]
+mod clocks;
 #[path = "common/measure.rs"]
 mod measure;
+use clocks::read_clocks;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long to watch for something that must not happen.
@@ -1362,17 +1365,8 @@ impl EndlessVm {
 
     fn pause(&mut self) -> Saved {
         let paused = self.threads.pause(TIMEOUT).unwrap();
-        // The host can be too busy, but not every time.
-        let mut attempts = (0..1000).map(|_| {
-            let vcpus = paused.on_each(|vcpu| vcpu.clock().unwrap()).unwrap();
-            let clocks = self.vm.clocks(vcpus);
-            if clocks.is_err() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            clocks
-        });
-        let clocks = attempts.find(|c| !matches!(c, Err(ClockError::Imprecise { .. })));
-        let (clocks, moment) = clocks.expect("the clocks can be read").unwrap();
+        let read = || paused.on_each(|vcpu| vcpu.clock().unwrap()).unwrap();
+        let (clocks, moment) = read_clocks(&self.vm, read);
         // The lines of the devices never change, so only the timer is left. The LAPICs come
         // after that, and the IOAPIC comes last.
         let stopped = self.stopped.insert(self.vm.interrupts().stop());

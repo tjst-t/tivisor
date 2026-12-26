@@ -1308,7 +1308,7 @@ mod tests {
             let mut special = special_registers(vcpu.fd()).unwrap();
             special.efer |= NXE;
             set_special_registers(vcpu.fd(), &special).unwrap();
-            let clocks = vm.clocks(vec![vcpu.clock().unwrap()]).unwrap().1;
+            let clocks = read_clocks(&vm, &[vcpu.clock().unwrap()]).1;
             assert_eq!(vcpu.state_since(&clocks).err(), expected);
         }
     }
