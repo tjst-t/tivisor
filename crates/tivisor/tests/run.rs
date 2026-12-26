@@ -1179,15 +1179,25 @@ fn the_wrong_end_of_a_pipe_is_an_error() {
     let files = disk_directory();
     let disk = files.file("disk", &[0; 4096]);
     for option in ["--kernel", "--firmware"] {
-        for path in ["/dev/fd/950", "/dev/stdin"] {
+        for path in [
+            "/dev/fd/950",
+            "/dev/stdin",
+            // The test reads from these, as `| cat` does.
+            "/dev/stdout",
+            "/dev/fd/1",
+            "/dev/stderr",
+            "/proc/self/fd/2",
+        ] {
             let mut command = tivisor(&["run", "--cpus=1", "--memory-mib=256", option, path]);
             command.arg("--read-only-disk").arg(&disk);
             // Somebody can still read from it.
             let (_reader, writer) = io::pipe().unwrap();
-            if path == "/dev/stdin" {
-                command.stdin(writer);
-            } else {
-                inherit(&mut command, writer.into(), 950);
+            match path {
+                "/dev/stdin" => {
+                    command.stdin(writer);
+                }
+                "/dev/fd/950" => inherit(&mut command, writer.into(), 950),
+                _ => {}
             }
             let (code, _, errors) = Process::start(&mut command).finish();
             assert_eq!(code, Some(1), "{errors}");

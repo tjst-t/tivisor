@@ -118,14 +118,22 @@ fn descriptor_of(path: &Path) -> Option<RawFd> {
     str::from_utf8(number).ok()?.parse().ok()
 }
 
-/// A duplicate of the descriptor that this path means, if it is one of these or the standard input.
+/// A duplicate of the descriptor that this path means, if it is one of these or a standard stream.
 fn duplicate_inherited(path: &Path, inherited: &[OwnedFd]) -> Option<io::Result<OwnedFd>> {
-    let number = match descriptor_of(path) {
-        None if path == "/dev/stdin" => libc::STDIN_FILENO,
-        number => number?,
+    let standard = [
+        ("/dev/stdin", libc::STDIN_FILENO),
+        ("/dev/stdout", libc::STDOUT_FILENO),
+        ("/dev/stderr", libc::STDERR_FILENO),
+    ];
+    let number = match standard.iter().find(|(name, _)| path == *name) {
+        Some(&(_, number)) => number,
+        None => descriptor_of(path)?,
     };
-    if number == libc::STDIN_FILENO {
-        return Some(io::stdin().as_fd().try_clone_to_owned());
+    match number {
+        libc::STDIN_FILENO => return Some(io::stdin().as_fd().try_clone_to_owned()),
+        libc::STDOUT_FILENO => return Some(io::stdout().as_fd().try_clone_to_owned()),
+        libc::STDERR_FILENO => return Some(io::stderr().as_fd().try_clone_to_owned()),
+        _ => {}
     }
     let mut inherited = inherited.iter();
     let descriptor = inherited.find(|descriptor| descriptor.as_raw_fd() == number)?;

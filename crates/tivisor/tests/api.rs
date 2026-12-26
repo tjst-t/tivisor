@@ -540,13 +540,22 @@ fn a_start_without_enough_descriptors_leaves_no_socket() {
             rlim_cur: limit,
             rlim_max: limit,
         };
-        // SAFETY: the closure only makes one call, which is allowed between `fork` and `exec`.
-        unsafe {
-            command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
-                0 => Ok(()),
-                _ => Err(io::Error::last_os_error()),
-            });
-        }
+        let prepare = move || {
+            // Whoever has started this test can have left more descriptors open. They are not
+            // closed yet, because the standard library still uses one to report a failed `exec`.
+            let flag = libc::CLOSE_RANGE_CLOEXEC;
+            // SAFETY: the calls have no memory operand but the limit, which is valid.
+            let failed = unsafe {
+                libc::syscall(libc::SYS_close_range, 3, u32::MAX, flag) != 0
+                    || libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0
+            };
+            match failed {
+                true => Err(io::Error::last_os_error()),
+                false => Ok(()),
+            }
+        };
+        // SAFETY: the closure only makes system calls, which are allowed between `fork` and `exec`.
+        unsafe { command.pre_exec(prepare) };
         let mut vmm = Vmm::start_command(command, &socket);
         let code = vmm.wait().code();
         let errors = vmm.errors();

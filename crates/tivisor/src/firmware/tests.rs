@@ -8,7 +8,7 @@ use kvm_bindings::CpuId;
 
 use super::*;
 use crate::blockers::{Blocker, Code, IO_LIMIT};
-use crate::bus::{Device, DeviceBus};
+use crate::bus::{ConfigChange, Device, DeviceBus};
 use crate::control::Event;
 use crate::cpuid;
 use crate::machine::{BootSource, Config, Machine, MachineHandle, VmState};
@@ -481,6 +481,46 @@ fn the_vm_cannot_be_saved_during_its_start() {
     guest.end();
     let events: Vec<_> = events.try_iter().collect();
     assert!(!events.contains(&Event::Paused), "{events:?}");
+}
+
+/// Both reasons apply after a failure, because no later VM can be saved either.
+#[test]
+fn the_reasons_stay_after_a_failure() {
+    struct Panics;
+    impl Device for Panics {
+        fn read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
+            panic!("as the test wants");
+        }
+        fn write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
+            None
+        }
+    }
+
+    // mov dx, 0x310; in al, dx
+    const CODE: &[u8] = &[0xba, 0x10, 0x03, 0xec];
+    let mut image = vec![0xf4; IMAGE];
+    image[IMAGE - 16..][..CODE.len()].copy_from_slice(CODE);
+    let mut config = config(image, 1);
+    config.failure_timeout = Duration::MAX;
+    config.add_devices = Box::new(|_, _, editor| {
+        editor.add_ports(0x310, 1, Arc::new(Panics))?;
+        Ok(())
+    });
+    let guest = Running::new(config, |config| Machine::new(host(), config).unwrap());
+    while guest.handle.state() != VmState::Failed {
+        std::thread::yield_now();
+    }
+    let codes = |blockers: &[Blocker]| -> Vec<_> { blockers.iter().map(|b| b.code).collect() };
+    let expected = [Code::VmFailed, Code::MachineNotSaveable];
+    assert_eq!(codes(&guest.handle.blockers(IO_LIMIT)), expected);
+    let files = [empty_file(), empty_file()];
+    let [state, ram] = &files;
+    let files = SaveFiles { state, ram };
+    match guest.handle.save(&files, Duration::MAX, &|| false) {
+        Err(SaveError::Blocked(blockers)) => assert_eq!(codes(&blockers), expected),
+        other => panic!("{other:?}"),
+    }
+    assert!(guest.handle.end());
 }
 
 fn empty_file() -> File {

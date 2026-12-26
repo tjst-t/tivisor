@@ -144,11 +144,6 @@ fn a_reply_that_is_wrong_or_missing_leaves_the_result_unknown() {
         ("a part", reply[..reply.len() - 1].to_vec()),
         ("no JSON", b"{\0".to_vec()),
         ("without a status", b"{}\0".to_vec()),
-        ("too large", vec![b' '; MESSAGE_SIZE + 1]),
-        (
-            "too large, with an end",
-            [vec![b' '; MESSAGE_SIZE], vec![0]].concat(),
-        ),
         ("another type", text.replace("\"creating\"", "1").into()),
         ("missing", text.replace("\"ram_bytes\"", "\"ram\"").into()),
         ("error of another type", b"{\"error\":1}\0".to_vec()),
@@ -156,6 +151,22 @@ fn a_reply_that_is_wrong_or_missing_leaves_the_result_unknown() {
         match receive_status(&reply, Format::Json) {
             Err(ClientError::Unknown(_)) => {}
             result => panic!("{name}: {result:?}"),
+        }
+    }
+}
+
+/// Otherwise a server could make the client use more and more memory.
+#[test]
+fn a_reply_that_is_too_large_is_not_read_to_its_end() {
+    for reply in [
+        vec![b' '; MESSAGE_SIZE + 1],
+        [vec![b' '; MESSAGE_SIZE], vec![0]].concat(),
+    ] {
+        // Long enough for a busy host: the reason must not be the time.
+        let timeout = Duration::from_secs(600);
+        match receive(reply, |path| call_with_timeout(path, "GetStatus", timeout)) {
+            Err(ClientError::Unknown(text)) => assert!(text.contains("it is too large"), "{text}"),
+            result => panic!("{result:?}"),
         }
     }
 }
