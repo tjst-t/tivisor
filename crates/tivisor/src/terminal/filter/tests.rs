@@ -551,7 +551,7 @@ fn a_message_is_shown_as_it_is_and_the_guest_continues() {
         (
             Charset::Utf8,
             "",
-            "\x1b7\x0f\x1b(B\x1b[0m\x1b[4l\x1b[?7h\r\none é\r\ntwo[31m\r\n\x1b(B\x1b8",
+            "\x1b7\x1b[r\x1b8\x0f\x1b(B\x1b[0m\x1b[4l\x1b[?7h\r\none é\r\ntwo[31m\r\n\x1b(B\x1b8",
         ),
         (
             Charset::Ascii,

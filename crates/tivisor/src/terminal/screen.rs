@@ -7,7 +7,7 @@ use std::io::Write;
 
 const SO: u8 = 0x0E;
 const SI: u8 = 0x0F;
-const CAN: u8 = 0x18;
+pub(super) const CAN: u8 = 0x18;
 const ESC: u8 = 0x1B;
 
 /// These show the other screen.
@@ -177,12 +177,9 @@ impl Screen {
     pub(super) fn start_notice(&mut self, output: &mut Vec<u8>) -> Self {
         let before = self.clone();
         let start = output.len();
-        output.extend(b"\x1b7");
-        if self.region.is_some() {
-            // Outside of it, nothing scrolls, so all lines could be at the same place. This moves
-            // the cursor.
-            output.extend(b"\x1b[r\x1b8");
-        }
+        // Outside of the region that scrolls, all lines could be at the same place. This moves the
+        // cursor. Always, because terminals differ in which regions they ignore as invalid.
+        output.extend(b"\x1b7\x1b[r\x1b8");
         output.extend(b"\x0f\x1b(B\x1b[0m\x1b[4l\x1b[?7h\r\n");
         self.follow(&output[start..], output.len() - start);
         before
@@ -225,12 +222,14 @@ impl Screen {
 
     /// What makes these changes again after [`Self::reset`]. The guest does not know about that.
     pub(super) fn repeat(&self) -> Vec<u8> {
-        let mut output = Vec::new();
+        // If the terminal has not taken all of the reset, a sequence can be incomplete, and the set
+        // of characters can be any.
+        let mut output = vec![CAN, SI];
         if let Some(mode) = self.alternate {
             let _ = write!(output, "\x1b[?{mode}h");
         }
         if let Some((first, last)) = self.region {
-            let _ = write!(output, "\x1b7\x1b[{first};{last}r\x1b8");
+            let _ = write!(output, "\x1b7\x1b[{first};{last}r\x1b8\x0f");
         }
         output.extend([ESC, b'(', self.sets[0], ESC, b')', self.sets[1]]);
         for (is_changed, sequence) in [

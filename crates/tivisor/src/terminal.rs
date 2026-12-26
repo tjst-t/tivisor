@@ -22,7 +22,7 @@ mod keys;
 mod screen;
 
 pub use filter::{Charset, Filter};
-use screen::Screen;
+use screen::{CAN, Screen};
 
 pub use keys::{HELP_DELAY, Keys, PREFIX, Wishes};
 
@@ -205,12 +205,15 @@ impl Terminal {
             }
             let was_restored = !self.settings.is_changed.load(Ordering::Relaxed);
             self.settings.change()?;
-            if was_restored {
-                // What was only written in part starts again after this.
-                self.written = 0;
-                let repeat = self.settings.screen().repeat();
-                self.output.splice(..0, repeat);
-            }
+            // What was only written in part starts again after this. The shell may have written
+            // something in between.
+            let start = match was_restored {
+                true => self.settings.screen().repeat(),
+                false if self.written > 0 => vec![CAN],
+                false => Vec::new(),
+            };
+            self.written = 0;
+            self.output.splice(..0, start);
         }
         Ok(None)
     }

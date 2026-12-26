@@ -63,6 +63,8 @@ scenarios! {
     a_job_that_ends_in_the_background_changes_nothing,
     a_job_stops_although_the_shell_ignores_that_signal,
     a_stop_in_the_middle_of_a_sequence_does_not_leave_its_rest,
+    a_pause_in_the_middle_of_a_sequence_does_not_leave_its_rest,
+    a_job_in_the_background_does_not_use_the_terminal,
     a_pasted_text_does_not_reach_the_shell,
     a_job_that_no_shell_controls_is_not_stopped,
     closing_the_window_ends_the_job,
@@ -650,7 +652,7 @@ mod scenario {
         shell.give_terminal_to(job.group);
         job.signal(libc::SIGCONT);
         // The states of the terminal, and then what it had not taken.
-        let mut expected = b"\x1b(B\x1b)B\x1b[?1h".to_vec();
+        let mut expected = b"\x18\x0f\x1b(B\x1b)B\x1b[?1h".to_vec();
         expected.extend(FILLING.repeat(10));
         wait_until("the output continues", || shell.count(&expected) == 1);
         shell.type_keys(b"\x1dq");
@@ -658,11 +660,65 @@ mod scenario {
         shell.assert_restored();
     }
 
+    pub fn a_pause_in_the_middle_of_a_sequence_does_not_leave_its_rest(shell: Shell) {
+        // As above, but the job cannot do anything before it stops.
+        let mut job = shell.start_until_open();
+        job.expect("size 50 200");
+        shell.type_keys(b"f");
+        job.expect("full");
+        job.signal(libc::SIGSTOP);
+        assert_eq!(job.wait(), Change::Stopped(libc::SIGSTOP));
+        shell.show();
+        job.signal(libc::SIGCONT);
+        // The job had at least this much left.
+        wait_until("the output continues", || {
+            shell.shown.lock().unwrap().len() > 65536
+        });
+        let shown = shell.shown.lock().unwrap().clone();
+        // The test program writes a line before.
+        let mut start = shown.windows(FILLING_START.len());
+        let start = start.position(|w| w == FILLING_START).unwrap();
+        let mut parts = shown[start..].split(|b| *b == 0x18);
+        let mut output = parts.next().unwrap().to_vec();
+        if let Some(rest) = parts.next() {
+            let part = (output.len() - FILLING_START.len()) % FILLING.len();
+            // The sequence is written completely in front of the character.
+            let part = part.checked_sub(FILLING.len() - 2).unwrap_or(part);
+            assert_ne!(part, 0);
+            output.truncate(output.len() - part);
+            output.extend(rest);
+        }
+        assert!(parts.next().is_none());
+        let mut expected = FILLING_START.to_vec();
+        expected.extend(FILLING.repeat(output.len() / FILLING.len()));
+        expected.extend(FILLING);
+        assert!(expected.starts_with(&output));
+        shell.type_keys(b"\x1dq");
+        assert_eq!(job.wait(), Change::Exited(0));
+        shell.assert_restored();
+    }
+
+    pub fn a_job_in_the_background_does_not_use_the_terminal(shell: Shell) {
+        shell.show();
+        let mut job = shell.start_until_open();
+        job.expect("size 50 200");
+        shell.type_keys(b"w");
+        job.expect("waiting for the background");
+        let prompt = shell.show_prompt();
+        // Without looking at the signals, which would stop it before.
+        job.expect("nothing read or written");
+        assert_eq!(job.wait(), Change::Stopped(libc::SIGTTOU));
+        job.signal(libc::SIGTERM);
+        job.signal(libc::SIGCONT);
+        assert_eq!(job.wait(), Change::Exited(128 + libc::SIGTERM));
+        assert!(is_equal(&settings(&shell.tty), &prompt));
+    }
+
     pub fn a_pasted_text_does_not_reach_the_shell(shell: Shell) {
         shell.show();
         let mut paste = b"\x1dq".to_vec();
-        // More than the terminal can keep.
-        paste.extend(b"echo command\r".repeat(2000));
+        // Much more than the terminal can keep, so dropping only what it has is not enough.
+        paste.extend(b"echo command\r".repeat(16_000));
         // On a busy host, there can be gaps. Then the rest does reach the shell.
         for round in 1.. {
             let mut job = shell.start_until_open();
@@ -671,7 +727,9 @@ mod scenario {
             let paste = paste.clone();
             let (has_ended, end) = mpsc::channel();
             let writer = thread::spawn(move || {
-                window.write_all(&paste).unwrap();
+                for part in paste.chunks(1000) {
+                    window.write_all(part).unwrap();
+                }
                 end.recv().unwrap();
                 window.write_all(b"\rend\r").unwrap();
             });
@@ -836,8 +894,9 @@ mod scenario {
     }
 }
 
-/// What fills the terminal. It takes a part of this at the end, unless the size of its buffers can be
-/// divided by 9.
+/// What comes before [`FILLING`].
+const FILLING_START: &[u8] = b"\x1b[?1h";
+/// What fills the terminal. Mostly, it takes only a part of one of these units at the end.
 const FILLING: &[u8] = b"\x1b[1;31m\xc3\xa9";
 
 /// Whether SIGTERM would end the process now, if it came to this thread.
@@ -931,12 +990,25 @@ fn use_terminal(mut terminal: Terminal) -> libc::c_int {
             [b'a'] => show(&mut terminal, b"\x1b[?1049h"),
             [b'b'] => show(&mut terminal, b"\x1b[?1049l"),
             [b'k'] => show(&mut terminal, b"\x1b[?1h\x1b=\x1b[?2004h"),
+            [b'w'] => {
+                eprintln!("waiting for the background");
+                // SAFETY: the calls have no memory operand.
+                wait_until("in the background", || unsafe {
+                    libc::tcgetpgrp(0) != libc::getpgrp()
+                });
+                let error = terminal.read(&mut key).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::WouldBlock);
+                terminal.show(b"text");
+                terminal.write().unwrap();
+                assert!(terminal.has_output());
+                eprintln!("nothing read or written");
+            }
             [b'x'] => {
                 terminal.show(b"\x1b[?1049l");
                 return 0;
             }
             [b'f'] => {
-                terminal.show(b"\x1b[?1h");
+                terminal.show(FILLING_START);
                 while !terminal.is_full() {
                     terminal.show(&FILLING.repeat(100));
                     terminal.write().unwrap();

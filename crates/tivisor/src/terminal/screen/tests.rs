@@ -14,8 +14,8 @@ fn every_change_is_followed_repeated_and_reset() {
         ("", "\x1b(B\x1b)B"),
         ("\x1b[?1049h", "\x1b[?1049h\x1b(B\x1b)B"),
         ("\x1b[?25;47h", "\x1b[?47h\x1b(B\x1b)B"),
-        ("\x1b[2;23r", "\x1b7\x1b[2;23r\x1b8\x1b(B\x1b)B"),
-        ("\x1b[5r", "\x1b7\x1b[5;0r\x1b8\x1b(B\x1b)B"),
+        ("\x1b[2;23r", "\x1b7\x1b[2;23r\x1b8\x0f\x1b(B\x1b)B"),
+        ("\x1b[5r", "\x1b7\x1b[5;0r\x1b8\x0f\x1b(B\x1b)B"),
         ("\x1b(0\x1b)A\x0e", "\x1b(0\x1b)A\x0e"),
         ("\x1b[4h", "\x1b(B\x1b)B\x1b[4h"),
         ("\x1b[?7l", "\x1b(B\x1b)B\x1b[?7l"),
@@ -32,7 +32,12 @@ fn every_change_is_followed_repeated_and_reset() {
     ] {
         let screen = after(output);
         let text = |data: Vec<u8>| data.escape_ascii().to_string();
-        assert_eq!(text(screen.repeat()), text(repeat.into()), "{output:?}");
+        let start = "\x18\x0f";
+        assert_eq!(
+            text(screen.repeat()),
+            text(format!("{start}{repeat}").into()),
+            "{output:?}"
+        );
         // The start of the reset is for the terminal only.
         let reset = String::from_utf8(screen.reset()).unwrap();
         let reset = reset.strip_prefix('\x18').unwrap();
