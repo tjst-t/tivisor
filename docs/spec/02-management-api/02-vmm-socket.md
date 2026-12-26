@@ -488,7 +488,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `ended` | `powered_off`、`terminated`、`signal`、`error` | VM が終わった。最後のイベントである |
 | `job` | ジョブの状態 | ジョブが始まった、終わった |
 | `device_failed`、`disk_error`、`disk_waits`、`io_not_finished` | | 装置の故障など（`control::Event` の同じ名前のもの） |
-| `warning` | `save_not_finished`、`bar_hidden`、`huge_pages_missing` など、`control::Event` の名前 | ほかの警告 |
+| `warning` | `save_not_finished`、`bar_hidden`、`huge_pages_missing`、`real_time_went_back` など、`control::Event` の名前 | ほかの警告 |
 
 - 停止に関わるイベント（`started`、`paused`、`resumed`、`pause_reasons_changed`）には、変わった後の `pause_reasons` の全体を入れる。空なら、止まっていない。
 - **`ended` は、必ず最後にする。** 進んでいるジョブの結果を決め、その `job` のイベントを出した後に出す。
