@@ -746,13 +746,43 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `tivisor terminate --api PATH` | `Terminate`。`--instance ID` を付けると、その `instance` のプロセスだけを終える。成功したら、何も表示しない。プロセスの終わりは待たない |
 | `tivisor console --api PATH` | シリアルポートを端末から操作する。引数と終了コードは[シリアルコンソール](../04-devices/05-serial-console.md)の 2 章 |
 | `tivisor pause`、`resume`、`power-button`、`reset`（どれも `--api PATH`） | `Pause`、`Resume`、`PressPowerButton`、`Reset`。`--request-id ID` と `--instance ID` を付けられる。`resume` は、理由 `operator` を外す。期限は既定の 30 秒とする。成功したら何も表示しない。`reset` だけは、待つべき VM の番号を `Boot:` の行に表示し、次の VM の始まりは待たない |
-| `tivisor save --api PATH DIR` | ファイルを作って渡し、ジョブの終わりを待ち、名前を確定する（#76） |
+| `tivisor save --api PATH DIR` | ファイルを作って渡し、ジョブの終わりを待ち、名前を確定する。`--terminate`、`--timeout-seconds N`、`--instance ID` を付けられる。動作と終了コードは下の「保存」 |
 
 - 終了コードは、成功が 0、操作のエラーと、結果を出力できないときが 1、引数の誤りが 2、**結果が分からない**ときが 4 とする。4 は、要求を送った後に、応答を受け取れなかったか、読めなかった場合と、エラーが `Internal` か `RequestInProgress` の場合である。後者は、同じ `request_id` の最初の要求が、後で成功し得るためである。`reset` の結果を出力できないときは 1 だが、リセットを受け付けたことと次の番号を、標準エラーに出す。例外として、出力先のパイプの読む側が閉じているときは 0 にする。`| head -1` のように、読む側が必要な分だけを読んで終わることがあるためである。接続できなかったときは、何も起きていないので 1 とする。`events` は、`ended` を表示したら、VM の終わり方によらず 0、`ended` の前に接続が切れたら 4 とする。
 - `request_id` のある要求には、クライアントが乱数で値を付け、エラーのメッセージに `--request-id` の形で出す。同じ値を指定して、やり直せる。
 - 状態を変える要求の前に、`GetCapabilities` で `instance` を読んで付ける。`--api-fd` の VM でも使え、途中でプロセスが替わっても、別の VM を操作しない。やり直しでは、`--instance` で前と同じ値を指定する。値は `request_id` と一緒にメッセージに出す。`terminate` は例外で、`--instance` がなければ付けない。終わったプロセスのソケットは消えており、接続と要求の間に別の VM に替わることがないためである。`--api-fd` を作るときに見直す（#160）。
 - 応答は、操作の期限に 10 秒を足した時間まで待つ。`status` では、接続と送信も合わせて 10 秒とする。`events` も、最初の応答までは同じにする。その後は、イベントがいつ起きるか分からないので、期限を付けない。期限を過ぎたら、もう届いている分だけを、待たずに読む。クライアントが止められている間に届いた応答を使うためである。少しずつ送り続ける相手がいても、この読み取りは、期限が過ぎたと分かってから 1 秒でやめる。
 - `tictl` の名前は、管理デーモン用のクライアントのために残す。
+
+**保存：** `tivisor save` は、`DIR` に `state` と `ram` を作る（`save_command.rs`、`saved_files/new.rs`）。
+
+1. `GetStatus` で `instance` と `boot` を読む。`DIR` がなければ、所有者だけが使える権限（0700）で作る。その上のディレクトリは作らない。
+2. `state`、`ram`、`state.partial`、`ram.partial` のどれかがあれば、何も変えずに失敗する。`*.partial` は、前の保存が途中で終わった跡で、ゲストの秘密が入っていることがある。その VM が終わっていれば、完成した唯一のデータのこともある。場所とこの 2 つを知らせ、消すかは利用者が決める。
+3. `*.partial` の 2 つを、権限 0600 で新しく作る（`O_CREAT` と `O_EXCL`）。リンクには書かない。
+4. 記述子を渡して `Save` し、`GetJob` を 0.2 秒ごとに読む。標準エラーが端末なら、進み具合を表示する。
+5. 成功したら、`ram` の名前を確定し、`DIR` を `fsync` し、`state` の名前を確定し、もう一度 `DIR` を `fsync` する。`DIR` を作ったなら、その上のディレクトリも `fsync` する。名前の変更には `renameat2` の `RENAME_NOREPLACE` を使い、使えないファイルシステムでは、名前がないことを確かめてから変える。
+6. `--terminate` があれば、`Terminate` する。
+
+- **どこで止まっても、`state` があれば、同じ保存の完全な `ram` もある。** `state` の名前を最後に付けるためである。
+- 失敗と取り消しでは、今回作ったファイルだけを消す。inode 番号で同じファイルかを確かめる。`DIR` は、今回作り、空のときだけ消す。
+- **保存に成功した後、名前の確定に失敗したときは、同じ `instance`、同じ `boot`（ジョブの `boot`）の VM が一時停止したまま残っていることを `GetStatus` で確かめてから消す。** 確かめられなければ、ファイルがゲストの唯一のデータかもしれないので、消さずに 4 で終わる。確定の最後に、`DIR` がまだ同じフォルダを指すことも確かめ、違えば失敗とする。
+- `boot` は、保存を頼む前の値ではなく、ジョブが返す値を使う。VM を止める前に、ゲストがリセットすることがあるためである。確かめてから消すか `Terminate` を送るまでの間に、別のクライアントが再開したことは分からない。
+- **ファイルを残すときは、消してよい条件に `instance` を含めて知らせる。** `tivisor status` が示す VM が、同じ `instance` で、動いているか一時停止中のときだけ消してよい。ソケットを別のプロセスが使っていれば、元の VM は終わっていて、残ったファイルが唯一のデータかもしれない。
+- 応答を受け取れなければ、同じ `request_id` と `instance` で送り直す。VMM は、接続が切れても保存を続けている。30 秒応答がない（失敗が 3 回以上続いた）か、別のプロセスに替わったか、ジョブがなければ、結果は分からないとして、`*.partial` を残して 4 で終わる。
+- 1 回目の SIGHUP、SIGINT、SIGTERM では `CancelJob` を送り、ジョブの終わりを待つ。保存のほうが早ければ、名前を確定する。2 回目では、待たずに `*.partial` を残して 4 で終わる。1 秒以内の同じシグナルは数えない。結果が決まった後のシグナルは終了コードを変えない。最後のメッセージを書けずに止まっているときだけ、決まったコードですぐに終わる。
+- **`--terminate` があっても、次のときは `Terminate` を送らない。** `Terminate` を送る前にシグナルを受けたとき（取り消そうとした人の VM を終わらせない）。`disks_not_flushed` が空でないとき（終わらせてよいかは、警告を読んだ人が決める）。VM がもう一時停止していないか、リセットされたとき（保存データが最新の状態ではない）。
+- 標準出力には何も書かない。結果は標準エラーに書く。
+
+| 終了コード | 意味 |
+|---|---|
+| 0 | 保存データは完成している。VM は一時停止のまま。`--terminate` なら終わる |
+| 1 | **保存データはない。** この意味だけに使う |
+| 2 | 引数の誤り |
+| 3 | 保存データは完成しているが、頼まれた `--terminate` をしなかったか、できなかった |
+| 4 | 保存データが完成しているか、または VM が終わるかが分からない。どちらかはメッセージで示す。消せなかった `state` か `ram` が残ったときも 4 とする |
+| 129、130、143 | シグナルで取り消した。保存データはない |
+
+3 を 1 と分けるのは、スクリプトが 1 を見て、完成した保存データを捨てることがないようにするためである。
 
 `varlinkctl` も使える。
 
@@ -771,7 +801,6 @@ varlinkctl call --more --timeout=infinity /run/vm1/api io.github.tjst-t.tivisor.
 ```sh
 tivisor run --api /run/vm1/api --kernel vmlinuz --cpus 2 --memory-mib 1024 --disk root.img &
 
-tivisor pause --api /run/vm1/api
 tivisor save --api /run/vm1/api /var/lib/vm1/saved
 # ここで、ストレージ側のスナップショットを取れる。VM も装置も止まっている
 tivisor terminate --api /run/vm1/api
@@ -782,15 +811,15 @@ tivisor restore /var/lib/vm1/saved --api /run/vm1/api --kernel vmlinuz --disk ro
 
 | 順 | 要求 | 応答とイベント | VM の状態 |
 |---|---|---|---|
-| 1 | `Pause` | イベント `paused`、応答 | `paused`（`operator`） |
-| 2 | `Save`（記述子 2 つ） | 応答（ジョブ `job-1`、`running`）、イベント `job` | `paused`、`saving` |
+| 1 | `Save`（記述子 2 つ） | 応答（ジョブ `job-1`、`running`）、イベント `job` | `running`、`saving` |
+| 2 | | イベント `paused` | `paused`（`operator`）、`saving` |
 | 3 | 待つ | イベント `job`（`succeeded`） | `paused` |
 | 4 | クライアントがファイル名を確定し、ディレクトリを `fsync` する | | `paused` |
 | 5 | `Terminate` | 応答、イベント `ended`（`terminated`） | `ended` |
 | 6 | プロセスの終わりを待つ | 終了コード 0 | |
 | 7 | `tivisor restore` | イベント `started` | `creating`、`running` |
 
-`Pause` は省ける。`Save` は、実行中の VM を自分で止める。3 の前に接続が切れたら、同じ `request_id` で `Save` を送り直すか、`ListJobs` で探す。
+`Save` は、実行中の VM を自分で止める。先に `Pause` した VM も保存できる。ディスクのスナップショットを取らないなら、`tivisor save --terminate` で 1〜5 をまとめて行える。3 の前に接続が切れたら、同じ `request_id` で `Save` を送り直すか、`ListJobs` で探す。
 
 ### 10.4 例：qemu-bmc の電源操作
 
@@ -929,4 +958,5 @@ tivisor restore /var/lib/vm1/saved --api /run/vm1/api --kernel vmlinuz --disk ro
 - 設計のときに、仮のプログラムで確かめたこと：5.1 の実測、`varlinkctl`（systemd 255）で送られる要求の形、定義のファイルの検査、2.2 の依存クレートの数（2026-12-25）。
 - TiVisor で確かめたこと：`varlinkctl`（systemd 255）からの `GetInfo`、`GetInterfaceDescription`、`GetCapabilities`、`GetStatus`、`Terminate`、`--more` を付けた `Subscribe`、最大の構成の `GetStatus` の応答の大きさ（JSON の長さを最大にした文字列で約 31 KiB）、4.2 と 5.3 の表のうち、いまあるメソッドで起きる場合（Linux 7.0）。違うユーザーの拒否は、許可するユーザー ID を変えたサーバーに、同じユーザーで接続して確かめた。別のユーザーのプロセスからは接続していない。
 - コンソール（2026-12-26、Linux 7.0）：小さなゲストと Linux で、入力、リセット、一時停止、引き継ぎ、電源断、VMM の SIGKILL を試した。出力し続けるゲストの速さは、コンソールがないとき 146〜167 KB/s、すべて読むコンソールがあるとき 157〜171 KB/s、何も読まないコンソールがあるとき 158〜172 KB/s で、差は測定のばらつきより小さい（release ビルド、load average 約 40、`crates/tivisor/tests/console.rs` の `speed_of_the_output`）。
-- 確かめていないこと：`varlinkctl call --upgrade`（systemd 261 以降が要る）でのコンソール、`varlinkctl --timeout=infinity` での購読（systemd 257 以降が要る）、`varlinkctl --push-fd` での保存（systemd 258 以降が要る）、qemu-bmc からの利用、上限の値が実際の使い方に合うか、記述子のまとまり方が Linux 6.12 でも同じか。最後のものは、違っても誤って対応づけないように、5.1 の規則で受け取った側が確かめる。
+- 保存（2026-12-26、Linux 7.0）：ディスクに書き続ける Linux を、`tivisor run`、`tivisor save --terminate`、`tivisor restore` で 3 回移し、書いた番号に欠けも戻りもなかった（`tests/restore_disk.rs`）。`tivisor save` の失敗、取り消し、応答の欠落、名前の確定の失敗は、決めたとおりに答える仮のサーバーで調べた（`tests/api/save_command.rs`）。
+- 確かめていないこと：ホストの本当の電源断の後に、保存データが完全に残ること。`varlinkctl call --upgrade`（systemd 261 以降が要る）でのコンソール、`varlinkctl --timeout=infinity` での購読（systemd 257 以降が要る）、`varlinkctl --push-fd` での保存（systemd 258 以降が要る）、qemu-bmc からの利用、上限の値が実際の使い方に合うか、記述子のまとまり方が Linux 6.12 でも同じか。最後のものは、違っても誤って対応づけないように、5.1 の規則で受け取った側が確かめる。

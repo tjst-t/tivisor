@@ -1,0 +1,543 @@
+//! The command `save`: creates the files of a saved VM, lets the VMM write them, and gives them their
+//! names when they are complete (10.2 in docs/spec/02-management-api/02-vmm-socket.md).
+//!
+//! The exit code tells a script what to do with the data. 1 means that there are none, so everything
+//! after the data are complete has another one. Files are only deleted if it is certain that the VM
+//! does not need them: that it was not saved, or still stands still.
+
+use std::io::{self, IsTerminal, Write};
+use std::mem::MaybeUninit;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+use std::{fmt, ptr};
+
+use tivisor::api::client::{self, ClientError, Identity, Job, JobState};
+
+use crate::client::EXIT_UNKNOWN;
+use crate::saved_files::{NewFiles, RAM, STATE};
+
+/// The data are complete, but the VM was not ended as the user wanted.
+const EXIT_NOT_TERMINATED: u8 = 3;
+
+/// How often to ask the VMM for the job.
+const INTERVAL: Duration = Duration::from_millis(200);
+/// How long the VMM can be silent before nobody knows what has become of the job.
+const LONGEST_SILENCE: Duration = Duration::from_secs(30);
+/// How many errors this takes at least.
+const FEWEST_ERRORS: u32 = 3;
+/// How long after a signal the same one does not count. It can come twice, for example from a
+/// terminal and from a program that passes it on.
+const SAME_SIGNAL: Duration = Duration::from_secs(1);
+
+/// The arguments, except for the socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub directory: PathBuf,
+    /// End the VM when its data are complete.
+    pub terminate: bool,
+    /// For the stop of the VM and the flush of its disks.
+    pub timeout: Option<Duration>,
+    pub instance: Option<String>,
+}
+
+pub fn run(socket: &Path, options: &Options) -> ExitCode {
+    signals::catch();
+    let end = save(socket, options);
+    signals::set_end(end.code);
+    crate::print_error(&end.text);
+    ExitCode::from(end.code)
+}
+
+/// The end of the command.
+struct End {
+    code: u8,
+    text: String,
+}
+
+impl End {
+    fn new(code: u8, text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self { code, text }
+    }
+
+    /// There are no data, and the user can correct something.
+    fn failed(text: impl fmt::Display) -> Self {
+        Self::new(1, format!("error: {text}"))
+    }
+}
+
+/// What has become of the job.
+enum Outcome {
+    /// It has not even begun. The VM is as before.
+    Refused(ClientError),
+    Ended(Job),
+    /// Nobody knows it.
+    Unknown(String),
+}
+
+fn save(socket: &Path, options: &Options) -> End {
+    let directory = &options.directory;
+    let nothing_done = |error: ClientError| End::failed(format!("{socket:?}: {error}"));
+    let before = match client::current(socket) {
+        Ok(current) => current,
+        // This request has no effect, whatever has become of it.
+        Err(error) => return nothing_done(error),
+    };
+    let instance = options.instance.as_ref().unwrap_or(&before.instance);
+    if *instance != before.instance {
+        return End::failed(format!(
+            "{socket:?}: another process has the socket now ({}). Nothing was changed",
+            before.instance
+        ));
+    }
+    let identity = match Identity::new(socket, None, Some(instance.clone())) {
+        Ok(identity) => identity,
+        Err(error) => return nothing_done(error),
+    };
+    signals::set_message(crate::message(&format!(
+        "error: stopped without waiting for the result. The save can still go on, and the VM can be \
+         paused after it: tivisor status shows this\n{}",
+        keep(directory, instance)
+    )));
+    let files = match NewFiles::create(directory) {
+        Ok(files) => files,
+        Err(error) => return End::failed(format!("{error}\nThe VM was not saved")),
+    };
+    let outcome = match signals::caught() {
+        Some(signal) => return remove(files, canceled(signal)),
+        None => wait_for_job(socket, &identity, &files, options.timeout),
+    };
+    let job = match outcome {
+        Outcome::Refused(error) => return remove(files, nothing_done(error)),
+        Outcome::Unknown(reason) => {
+            return End::new(
+                EXIT_UNKNOWN,
+                format!(
+                    "error: nobody knows whether the VM was saved: {reason}\n{}",
+                    keep(directory, instance)
+                ),
+            );
+        }
+        Outcome::Ended(job) => job,
+    };
+    let reason = job.error.as_deref().unwrap_or("no reason is known");
+    match (job.state, signals::caught()) {
+        (JobState::Succeeded, _) => {}
+        (JobState::Canceled, Some(signal)) if reason.starts_with("Canceled:") => {
+            return remove(files, canceled(signal));
+        }
+        (state, signal) => {
+            let status = "tivisor status shows what the VM does now";
+            let mut end = End::failed(format!("the VM was not saved: {reason}\n{status}"));
+            // A reset or the end of the VM was faster than the signal.
+            if let (JobState::Canceled, Some(signal)) = (state, signal) {
+                end.code = 128 + signal as u8;
+            }
+            return remove(files, end);
+        }
+    }
+    // Not the number from the start: the guest can have reset itself before it was paused.
+    let saved = Saved {
+        instance,
+        boot: job.boot,
+    };
+    if let Err(error) = files.commit() {
+        let error = format!("the VM was saved, but the files cannot get their names: {error}");
+        // Without the VM, these are the only data of the guest.
+        let text = match is_still_there(socket, &saved) {
+            Ok(()) => {
+                let text = format!(
+                    "{error}\nThe VM is still paused, so nothing is lost. The saved data are deleted. \
+                     tivisor resume continues the VM"
+                );
+                return remove(files, End::failed(text));
+            }
+            Err(reason) => format!("error: {error}\n{reason}\n{}", keep(directory, instance)),
+        };
+        return End::new(EXIT_UNKNOWN, text);
+    }
+    finish(socket, options, &saved, &job)
+}
+
+/// The VM that was saved.
+struct Saved<'a> {
+    instance: &'a str,
+    boot: Option<u64>,
+}
+
+/// What to do after the data are complete. Nothing here changes them any more.
+fn finish(socket: &Path, options: &Options, saved: &Saved<'_>, job: &Job) -> End {
+    let mut text = format!("the VM was saved in {:?}", options.directory);
+    let disks = &job.disks_not_flushed;
+    if !disks.is_empty() {
+        text = format!(
+            "{text}\nwarning: the host could not flush {} before. Data that the guest believes to be \
+             written can be missing there, for this VM and for the saved one. A new save does not \
+             correct this",
+            disks.join(", ")
+        );
+    }
+    let paused = "The VM is still paused. Do not copy its disks or continue the saved VM with them \
+                  after this one has run again. tivisor resume continues this VM, and tivisor \
+                  terminate ends it";
+    if !options.terminate {
+        return End::new(0, format!("{text}\n{paused}"));
+    }
+    let not_ended = |reason: &str| {
+        End::new(
+            EXIT_NOT_TERMINATED,
+            format!(
+                "{text}\nerror: the saved data are complete, but the VM was not ended: {reason}"
+            ),
+        )
+    };
+    if !disks.is_empty() {
+        return not_ended(&format!(
+            "decide first what to do about the warning. {paused}"
+        ));
+    }
+    // Somebody else could have continued it, and then its newest state is not the saved one.
+    if let Err(reason) = is_still_there(socket, saved) {
+        return not_ended(&reason);
+    }
+    // As late as possible.
+    if let Some(signal) = signals::caught() {
+        let name = signals::name(signal);
+        return not_ended(&format!("{name} has come before that. {paused}"));
+    }
+    match client::terminate(socket, Some(saved.instance)) {
+        Ok(()) => End::new(0, format!("{text}\nThe VM ends")),
+        Err(error @ ClientError::Unknown(_)) => End::new(
+            EXIT_UNKNOWN,
+            format!(
+                "{text}\nerror: the saved data are complete, but nobody knows whether the VM ends: \
+                 {error}"
+            ),
+        ),
+        Err(error) => not_ended(&error.to_string()),
+    }
+}
+
+/// Whether the VM that was saved still stands still. If not, the text tells why.
+fn is_still_there(socket: &Path, saved: &Saved<'_>) -> Result<(), String> {
+    match client::current(socket) {
+        Ok(now) if now.instance != saved.instance => {
+            Err("Another process has the socket now".into())
+        }
+        Ok(now) if Some(now.boot) != saved.boot => Err("The VM was reset after that".into()),
+        Ok(now) if !now.is_paused() => Err("The VM is not paused any more".into()),
+        Ok(_) => Ok(()),
+        Err(error) => Err(format!("The state of the VM is unknown: {error}")),
+    }
+}
+
+/// The end after a signal in time.
+fn canceled(signal: libc::c_int) -> End {
+    let text = format!(
+        "{} has canceled the save. The VM was not saved, and is as before",
+        signals::name(signal)
+    );
+    End::new(128 + signal as u8, text)
+}
+
+/// Deletes the files, and tells what is left.
+fn remove(files: NewFiles, mut end: End) -> End {
+    let left = files.remove();
+    if !left.is_empty() {
+        end.text = format!(
+            "{}\nwarning: cannot delete {}. They can contain keys and passwords of the guest, so \
+             delete them yourself",
+            end.text,
+            left.join(", ")
+        );
+        if left.iter().any(|name| [STATE, RAM].contains(name)) {
+            end.code = EXIT_UNKNOWN;
+        }
+    }
+    end
+}
+
+/// What the user has to know if the files stay. Another process can have the socket later, so what
+/// `tivisor status` shows only counts together with the name of the process.
+fn keep(directory: &Path, instance: &str) -> String {
+    format!(
+        "The files in {directory:?} are not deleted, because they could be the only data of the guest. \
+         They can contain its keys and passwords\n\
+         hint: delete them only if tivisor status shows that the instance {instance} runs or is \
+         paused, without the activity saving. If it shows another instance or finds none, keep them: \
+         they can be complete. Without .partial at the end of their names, tivisor restore checks \
+         them"
+    )
+}
+
+/// Begins the job, and waits for its end, also with other connections.
+fn wait_for_job(
+    socket: &Path,
+    identity: &Identity,
+    files: &NewFiles,
+    timeout: Option<Duration>,
+) -> Outcome {
+    let timeout = timeout.unwrap_or(client::SAVE_TIMEOUT);
+    let begin = || client::save(socket, identity, files.state(), files.ram(), timeout);
+    let mut silence = Silence::new();
+    let mut job = loop {
+        let is_first = silence.error.is_none();
+        match begin() {
+            Ok(job) => break job,
+            Err(error) if is_first && !matches!(error, ClientError::Unknown(_)) => {
+                return Outcome::Refused(error);
+            }
+            // The first request can have begun a job. With the same name, this does not begin
+            // another one.
+            Err(error) => {
+                if let Some(reason) = silence.add(error) {
+                    return Outcome::Unknown(reason);
+                }
+            }
+        }
+        thread::sleep(INTERVAL);
+    };
+    let mut silence = Silence::new();
+    let mut progress = Progress::new();
+    let (mut is_canceling, mut has_told) = (false, false);
+    while job.state == JobState::Running {
+        progress.show(&job);
+        let result = match signals::caught() {
+            Some(signal) if !is_canceling => {
+                if !has_told {
+                    progress.clear();
+                    crate::print_error(&format!(
+                        "{}: canceling the save. Another signal ends this command without waiting",
+                        signals::name(signal)
+                    ));
+                    has_told = true;
+                }
+                let result = client::cancel(socket, &identity.instance, &job);
+                is_canceling = result.is_ok();
+                result
+            }
+            _ => {
+                thread::sleep(INTERVAL);
+                client::job(socket, &identity.instance, &job)
+            }
+        };
+        match result {
+            Ok(new) => {
+                job = new;
+                silence = Silence::new();
+            }
+            Err(error) => {
+                if let Some(reason) = silence.add(error) {
+                    progress.clear();
+                    return Outcome::Unknown(reason);
+                }
+                if signals::caught().is_some() && !is_canceling {
+                    thread::sleep(INTERVAL);
+                }
+            }
+        }
+    }
+    progress.clear();
+    Outcome::Ended(job)
+}
+
+/// The time without a useful reply.
+struct Silence {
+    since: Instant,
+    /// If this process was stopped for a while, one error does not tell that the VMM is silent.
+    errors: u32,
+    error: Option<ClientError>,
+}
+
+impl Silence {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            errors: 0,
+            error: None,
+        }
+    }
+
+    /// Adds another error. If it is no use to ask again, this returns the reason.
+    fn add(&mut self, error: ClientError) -> Option<String> {
+        self.errors += 1;
+        let reason = if error.is_other_process() {
+            Some(format!("the process of the VM has ended: {error}"))
+        } else {
+            (self.since.elapsed() > LONGEST_SILENCE && self.errors >= FEWEST_ERRORS)
+                .then(|| format!("the process of the VM does not answer: {error}"))
+        };
+        self.error = Some(error);
+        reason
+    }
+}
+
+/// How much is done, for somebody who watches. A file gets nothing.
+struct Progress {
+    is_shown: bool,
+    length: usize,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            is_shown: io::stderr().is_terminal(),
+            length: 0,
+        }
+    }
+
+    fn show(&mut self, job: &Job) {
+        // Both numbers come from the VMM.
+        let percent = u128::from(job.done_bytes) * 100 / u128::from(job.total_bytes.max(1));
+        self.write(&format!("tivisor: saving the RAM: {} %", percent.min(100)));
+    }
+
+    /// Makes room for a message.
+    fn clear(&mut self) {
+        if self.length > 0 {
+            self.write("");
+            self.write("");
+        }
+    }
+
+    /// Writes over the last text. The cursor stays behind this one.
+    fn write(&mut self, text: &str) {
+        if self.is_shown {
+            let _ = write!(io::stderr(), "\r{text:<width$}", width = self.length);
+            if text.is_empty() {
+                let _ = write!(io::stderr(), "\r");
+            }
+            self.length = text.len();
+        }
+    }
+}
+
+/// The signals that ask the command to end. The first one cancels the save. The second one ends the
+/// process in the handler, so that this always works.
+mod signals {
+    use super::*;
+
+    const SIGNALS: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+
+    static CAUGHT: AtomicI32 = AtomicI32::new(0);
+    /// When the first one has come, in milliseconds.
+    static TIME: AtomicI64 = AtomicI64::new(0);
+    /// The exit code when the result is certain, or -1.
+    static END: AtomicI32 = AtomicI32::new(-1);
+    /// What to print at the second one. Without it, nothing was done yet.
+    static MESSAGE: OnceLock<String> = OnceLock::new();
+
+    /// Handles the signals from now on, except for those that the parent process told this one to
+    /// ignore.
+    pub fn catch() {
+        for signal in SIGNALS {
+            // SAFETY: an all-zero action is valid. The handler only does what a handler may do. The
+            // signals are valid, so there is no error.
+            unsafe {
+                let mut action = MaybeUninit::<libc::sigaction>::zeroed().assume_init();
+                libc::sigaction(signal, ptr::null(), &mut action);
+                if action.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                action.sa_sigaction = handle as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigfillset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, ptr::null_mut());
+            }
+        }
+    }
+
+    /// The first signal, if there was one.
+    pub fn caught() -> Option<libc::c_int> {
+        let signal = CAUGHT.load(Ordering::SeqCst);
+        (signal != 0).then_some(signal)
+    }
+
+    /// From now on, files can be left.
+    pub fn set_message(message: String) {
+        let _ = MESSAGE.set(message);
+    }
+
+    /// The result is certain now, so no signal changes the exit code any more.
+    pub fn set_end(code: u8) {
+        END.store(code.into(), Ordering::SeqCst);
+    }
+
+    pub fn name(signal: libc::c_int) -> &'static str {
+        match signal {
+            libc::SIGHUP => "SIGHUP",
+            libc::SIGINT => "SIGINT",
+            _ => "SIGTERM",
+        }
+    }
+
+    /// Only uses atomic numbers and calls that are allowed here.
+    extern "C" fn handle(signal: libc::c_int) {
+        // SAFETY: the calls get valid pointers, and are allowed in a handler. The error number is
+        // the one of the code that was interrupted.
+        unsafe {
+            let error = *libc::__errno_location();
+            let mut now: libc::timespec = MaybeUninit::zeroed().assume_init();
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+            let now = now.tv_sec * 1000 + now.tv_nsec / 1_000_000;
+            let first = CAUGHT.load(Ordering::SeqCst);
+            let mut output = libc::pollfd {
+                fd: libc::STDERR_FILENO,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // A terminal that was stopped, or a pipe that nobody reads, would keep the process here.
+            let has_room = libc::poll(&mut output, 1, 0) > 0;
+            let end = END.load(Ordering::SeqCst);
+            if end >= 0 {
+                // The last message is on its way, unless it cannot be written.
+                if !has_room {
+                    libc::_exit(end);
+                }
+            } else if first == 0 {
+                TIME.store(now, Ordering::SeqCst);
+                CAUGHT.store(signal, Ordering::SeqCst);
+            } else {
+                let elapsed = now - TIME.load(Ordering::SeqCst);
+                let is_same = signal == first && elapsed < SAME_SIGNAL.as_millis() as i64;
+                if !is_same {
+                    let Some(message) = MESSAGE.get() else {
+                        libc::_exit(128 + first);
+                    };
+                    if has_room {
+                        libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
+                    }
+                    libc::_exit(EXIT_UNKNOWN.into());
+                }
+            }
+            *libc::__errno_location() = error;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_long_silence_with_several_errors_has_no_result() {
+        let error = || ClientError::NotSent(io::Error::other("text"));
+        let mut silence = Silence::new();
+        assert!((0..10).all(|_| silence.add(error()).is_none()));
+
+        let mut silence = Silence::new();
+        // The host can have started just now.
+        silence.since = match silence.since.checked_sub(LONGEST_SILENCE * 2) {
+            Some(since) => since,
+            None => return,
+        };
+        assert_eq!(silence.add(error()), None);
+        assert_eq!(silence.add(error()), None);
+        let reason = silence.add(error()).unwrap();
+        assert!(reason.contains("does not answer"), "{reason}");
+    }
+}

@@ -78,5 +78,5 @@ This connects your terminal to the serial port, as with a cable. Press Enter if 
 - Secure Boot does not protect the VM. See [the README](../README.md#starting-from-a-disk-with-uefi).
 - The guest cannot reach the internet, and other machines cannot reach the guest. To connect a VM to a network, use `tivisor run` with a tap of your own.
 - Snaps do not work. The script disables `snapd`, which without a network needs 30 seconds to stop. Automatic updates are off. VMs from earlier versions of this script, before it used UEFI, still run `snapd`. In such a VM, run `sudo systemctl mask --now snapd.service snapd.socket snapd.seeded.service` once, or create a new VM.
-- There is no command yet to save a VM. You can pause, restart and end it with the commands of the [README](../README.md#running-a-vm). `PATH` is `.tmp/try-ubuntu/api/socket` there.
+- A VM that was started with the firmware cannot be saved yet. With `--direct`, `tivisor save` works as in the [README](../README.md#saving-a-vm), but the script cannot restore the VM. You can pause, restart and end it with the commands of the [README](../README.md#running-a-vm). `PATH` is `.tmp/try-ubuntu/api/socket` there.
 - Only one VM at a time can use the script in a working tree.

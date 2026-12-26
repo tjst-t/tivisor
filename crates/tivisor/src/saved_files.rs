@@ -8,6 +8,9 @@ use std::io;
 
 use crate::preparation::{ArgumentFile, FoundFile};
 
+mod new;
+pub use new::NewFiles;
+
 /// Everything except for the RAM ([`tivisor::saved::SavedState`]).
 pub const STATE: &str = "state";
 /// The RAM.

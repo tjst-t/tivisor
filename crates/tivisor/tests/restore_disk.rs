@@ -9,7 +9,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -384,6 +384,79 @@ fn linux_writes_after_the_command() {
     assert_eq!(process.wait().unwrap().code(), Some(0), "{}", messages());
     reader.join().unwrap().unwrap();
     assert_no_problems(&text(&output, 0));
+}
+
+/// Ends with the test, also if that fails.
+struct Vmm(Child);
+
+impl Drop for Vmm {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Linux writes all the time, while one command after another runs, saves and restores it. Everything
+/// is as a user does it, with all restrictions.
+#[test]
+fn linux_writes_across_run_save_and_restore() {
+    const MOVES: usize = 3;
+    let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let sockets = Directory::for_sockets();
+    let socket = sockets.0.join("api");
+    let place = |name: &str| directory.0.join(name);
+    let path = place("disk");
+    fs::write(&path, vec![0; SIZE]).unwrap();
+    fs::write(place("kernel"), boot::kernel()).unwrap();
+    let initramfs = boot::cpio("init", &boot::elf(writing_init()));
+    fs::write(place("initramfs"), initramfs).unwrap();
+    let mut last = Vec::new();
+    for round in 0..=MOVES {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        if round == 0 {
+            command.arg("run").arg(format!("--cpus={VCPUS}"));
+            command.arg(format!("--memory-mib={}", RAM >> 20));
+        } else {
+            command.arg("restore").arg(place(&format!("saved-{round}")));
+        }
+        command.arg("--kernel").arg(place("kernel"));
+        command.arg("--initramfs").arg(place("initramfs"));
+        command.arg("--cmdline").arg(COMMAND_LINE);
+        command.arg("--disk").arg(&path).arg("--api").arg(&socket);
+        let errors = place("errors");
+        command.stderr(File::create(&errors).unwrap());
+        let mut process = Vmm(command.stdout(Stdio::piped()).spawn().unwrap());
+        let output = Output::default();
+        let mut serial = process.0.stdout.take().unwrap();
+        let mut to = output.clone();
+        let reader = thread::spawn(move || std::io::copy(&mut serial, &mut to));
+        let messages = || fs::read_to_string(&errors).unwrap();
+        wait_for_all_cpus(&output, 0, messages);
+        // Later than the letters that were only in the serial port.
+        let from = output.0.lock().unwrap().len();
+        wait_for_all_cpus(&output, from, messages);
+
+        let saved = place(&format!("saved-{}", round + 1));
+        let mut save = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        save.arg("save").arg("--api").arg(&socket).arg(&saved);
+        // A slow host is no reason to fail.
+        save.args(["--terminate", "--timeout-seconds=600"]);
+        let result = save.output().unwrap();
+        let text_of_save = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(0), "{text_of_save}");
+        assert_eq!(process.0.wait().unwrap().code(), Some(0), "{}", messages());
+        reader.join().unwrap().unwrap();
+        let text = text(&output, 0);
+        assert_no_problems(&text);
+        // It is the same guest from the start to the end.
+        assert_eq!(text.contains("Linux version"), round == 0, "{text}");
+        let now = check_disk(&path);
+        if round > 0 {
+            assert!(now.iter().zip(&last).all(|(now, last)| now > last));
+            fs::remove_dir_all(place(&format!("saved-{round}"))).unwrap();
+        }
+        last = now;
+    }
 }
 
 /// The place of the files for [`linux_writes_with_restrictions`].

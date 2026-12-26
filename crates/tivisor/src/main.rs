@@ -18,6 +18,7 @@ mod output;
 mod panics;
 mod preparation;
 mod run;
+mod save_command;
 mod saved_files;
 mod signals;
 #[cfg(test)]
@@ -37,6 +38,7 @@ Commands:
   power-button
            Press the power button of a running VM
   reset    Restart a running VM at once, without asking its guest
+  save     Save a running VM to files, for restore
   terminate
            End a running VM at once, like a power cut
   check    List the required host features and whether each one is available, and the CPU
@@ -170,6 +172,28 @@ The devices of a paused VM go on, and so do its clocks. It stays paused after a 
 shows the number of the next VM as Boot. The reset is complete with the event started of this
 number or of a higher one.
 
+Arguments of save, besides a directory for the files:
+  DIR                 Where to create the files state and ram. If it does not exist, save creates it,
+                      but not the directory that contains it. A saved VM that is there already is
+                      never overwritten.
+  --api PATH          The socket of the VM, which is the argument --api of run or restore
+  --terminate         End the VM when the files are complete (optional). This does not happen if a
+                      signal has come before, or if the host could not write data of the guest to
+                      its disks.
+  --timeout-seconds N How long the VMM may take to stop the vCPUs and devices and to flush the
+                      disks, from 1 to 600 (optional, 60 without it). Writing the RAM is not included.
+  --instance TEXT     Do nothing if another process has the socket now (optional). status shows
+                      the name of the process as Instance.
+Without --terminate, the VM stays paused after a success, with its devices, so that its disks can be
+copied. Do not use the saved VM with these disks after the VM has run again. If the save fails, the VM
+is as before. A VM with --firmware cannot be saved yet.
+The files contain all of the memory of the guest, also its keys and passwords. Until they are
+complete, their names end with .partial. If save is killed, such files stay, and the VM can be
+paused. Delete them only if that VM still runs or is paused. If it has ended, they can be its only
+data, and restore can check them without .partial at the end of their names.
+The first SIGHUP, SIGINT or SIGTERM cancels the save. If the save is faster, the files stay. The next
+signal ends the command without waiting, except for the same one within a second.
+
 Arguments of terminate:
   --api PATH          The socket of the VM, which is the argument --api of run or restore
   --instance TEXT     Do nothing if another process has the socket now (optional). status shows
@@ -185,6 +209,8 @@ Exit codes of run and restore:
   2      The command line of tivisor is wrong
   3      The VM started, but could not continue, or a thread of a vCPU or the main
          thread had a panic, which is a defect of tivisor
+  5      The command terminate ended the VM during a save, or after a save that has failed and
+         without a later one that has succeeded, so the newest state of the guest can be lost
   130    SIGINT ended the VM
   134    tivisor ended itself with SIGABRT, because it could not continue after a panic
   143    SIGTERM ended the VM
@@ -201,6 +227,16 @@ Exit codes of the commands for a running VM:
   4  The request was sent, but nobody knows its effect: there is no correct reply within 10
      seconds, or 40 for pause and resume, or the connection has ended before the last event,
      or the first command with the same --request-id has not finished, or tivisor has a defect
+
+Exit codes of save:
+  0          The files are complete. The VM is paused, or ends with --terminate
+  1          There is no saved VM. The message tells the reason and what the VM does
+  2          The command line of tivisor is wrong
+  3          The files are complete, but the VM was not ended although there is --terminate
+  4          Nobody knows whether the files are complete or needed, so they are not deleted, or
+             whether the VM has ended. The message tells which
+  129, 130, 143
+             SIGHUP, SIGINT or SIGTERM has canceled the save, and there is no saved VM
 
 Exit codes of console:
   0          You left it, or the VM has ended

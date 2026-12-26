@@ -17,6 +17,10 @@ use crate::json::{
     InvalidParameter, Limits, MESSAGE_SIZE, Members, ObjectWriter, read_message, write_request,
 };
 
+mod saving;
+pub use super::request::SAVE_TIMEOUT;
+pub use saving::{Current, Job, JobState, cancel, current, is_save_timeout, job, save};
+
 /// How long everything together can take. Only the events of a VM come later too.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long reading what has already come can take after that. This only matters if the server
@@ -327,21 +331,13 @@ pub fn fate(socket: &Path, instance: &str) -> Fate {
     let deadline = Instant::now() + TIMEOUT;
     let ask = || {
         let left = deadline.saturating_duration_since(Instant::now());
-        let reply = call(socket, "GetStatus", |_| {}, left)?;
-        read_reply(&reply, |parameters| {
-            parameters.object("status", |status| {
-                let current: String = status.required("instance")?;
-                let (state, activity) = status.object("summary", |summary| {
-                    let state: String = summary.required("state")?;
-                    Ok::<_, InvalidParameter>((state, summary.optional::<String>("activity")?))
-                })?;
-                // While it is shutting down, it still runs, and the VMM does not close the console.
-                let has_ended = current != instance
-                    || state == "ended"
-                    || activity.as_deref() == Some("ending");
-                Ok(has_ended)
-            })
-        })
+        let current = saving::current_within(socket, left)?;
+        // While it is shutting down, it still runs, and the VMM does not close the console.
+        Ok::<_, ClientError>(
+            current.instance != instance
+                || current.state == "ended"
+                || current.activity.as_deref() == Some("ending"),
+        )
     };
     loop {
         match ask() {
@@ -379,6 +375,19 @@ fn send(
     write: impl FnOnce(&mut ObjectWriter<'_>),
     deadline: Instant,
 ) -> Result<Replies, ClientError> {
+    send_with(socket, method, write, deadline, |stream, request| {
+        stream.write_all(request)
+    })
+}
+
+/// As [`send`], but `transfer` gives the message to the socket.
+fn send_with(
+    socket: &Path,
+    method: &str,
+    write: impl FnOnce(&mut ObjectWriter<'_>),
+    deadline: Instant,
+    transfer: impl FnOnce(&mut UnixStream, &[u8]) -> io::Result<()>,
+) -> Result<Replies, ClientError> {
     let not_sent = |e: io::Error| match e.kind() {
         ErrorKind::WouldBlock => ClientError::NotSent(ErrorKind::TimedOut.into()),
         _ => ClientError::NotSent(e),
@@ -389,7 +398,7 @@ fn send(
     })
     .map_err(|e| ClientError::NotSent(io::Error::other(e)))?;
     let mut stream = connect(socket, deadline).map_err(not_sent)?;
-    stream.write_all(&request).map_err(not_sent)?;
+    transfer(&mut stream, &request).map_err(not_sent)?;
     Ok(Replies {
         stream,
         received: Vec::new(),

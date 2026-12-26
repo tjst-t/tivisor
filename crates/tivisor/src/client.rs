@@ -4,8 +4,11 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use tivisor::api::client::{self, ClientError, Format, Identity, Operation};
+
+use crate::save_command;
 
 /// Exit code if nobody knows whether the request had an effect.
 pub const EXIT_UNKNOWN: u8 = 4;
@@ -32,6 +35,7 @@ enum Request {
         take_over: bool,
         instance: Option<String>,
     },
+    Save(save_command::Options),
 }
 
 /// The commands that change the VM, but do not end it.
@@ -45,25 +49,28 @@ const OPERATIONS: [(&str, Operation); 4] = [
 impl Arguments {
     /// Whether this is one of the commands.
     pub fn is_command(name: &OsStr) -> bool {
-        let mut names = ["status", "events", "terminate", "console"].into_iter();
+        let mut names = ["status", "events", "terminate", "console", "save"].into_iter();
         names.any(|n| name == n) || OPERATIONS.iter().any(|(n, _)| name == *n)
     }
 
     /// Reads the arguments after this command. The error is a message for the user.
     pub fn parse(command: &OsStr, arguments: &[OsString]) -> Result<Self, String> {
         let (is_status, is_terminate) = (command == "status", command == "terminate");
-        let is_console = command == "console";
+        let (is_console, is_save) = (command == "console", command == "save");
         let mut operations = OPERATIONS.iter();
         let operation = operations.find(|(name, _)| command == *name);
         let operation = operation.map(|(_, operation)| *operation);
         let (mut socket, mut instance, mut request_id) = (None, None, None);
-        let (mut is_json, mut take_over) = (false, false);
+        let (mut directory, mut timeout) = (None, None);
+        let (mut is_json, mut take_over, mut terminate) = (false, false, false);
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             let flag = if is_status && argument == "--json" {
                 Some(&mut is_json)
             } else if is_console && argument == "--take-over" {
                 Some(&mut take_over)
+            } else if is_save && argument == "--terminate" {
+                Some(&mut terminate)
             } else {
                 None
             };
@@ -74,15 +81,25 @@ impl Arguments {
                 continue;
             }
             let bytes = argument.as_bytes();
+            if is_save && !bytes.starts_with(b"-") {
+                if bytes.is_empty() {
+                    return Err("the directory for the saved VM has an empty name".into());
+                }
+                if directory.replace(argument).is_some() {
+                    return Err(format!("{argument:?} is a second directory"));
+                }
+                continue;
+            }
             let (name, value) = match bytes.iter().position(|&b| b == b'=') {
                 Some(i) => (&bytes[..i], Some(OsStr::from_bytes(&bytes[i + 1..]))),
                 None => (bytes, None),
             };
             let (name, place) = match name {
                 b"--api" => ("--api", &mut socket),
-                b"--instance" if is_terminate || is_console || operation.is_some() => {
+                b"--instance" if is_terminate || is_console || is_save || operation.is_some() => {
                     ("--instance", &mut instance)
                 }
+                b"--timeout-seconds" if is_save => ("--timeout-seconds", &mut timeout),
                 b"--request-id" if operation.is_some() => ("--request-id", &mut request_id),
                 _ => return Err(format!("unknown argument {argument:?}")),
             };
@@ -110,6 +127,14 @@ impl Arguments {
             request_id,
             "use up to 64 letters, digits, \"-\", \"_\" and \".\"",
         )?;
+        let read_timeout = |value: &OsStr| {
+            let seconds = value.to_str().and_then(|text| text.parse().ok());
+            let timeout = seconds.map(Duration::from_secs);
+            timeout
+                .filter(|&t| client::is_save_timeout(t))
+                .ok_or_else(|| format!("--timeout-seconds {value:?}: use a number from 1 to 600"))
+        };
+        let timeout = timeout.map(read_timeout).transpose()?;
         Ok(Self {
             socket: socket.ok_or("--api is missing")?.into(),
             request: if is_status {
@@ -124,6 +149,14 @@ impl Arguments {
                     take_over,
                     instance,
                 }
+            } else if is_save {
+                let directory = directory.ok_or("the directory for the saved VM is missing")?;
+                Request::Save(save_command::Options {
+                    directory: directory.into(),
+                    terminate,
+                    timeout,
+                    instance,
+                })
             } else if let Some(operation) = operation {
                 Request::Operate {
                     operation,
@@ -159,6 +192,7 @@ impl Arguments {
                 take_over,
                 instance,
             } => return crate::console::run(socket, instance.as_deref(), *take_over),
+            Request::Save(options) => return save_command::run(socket, options),
             Request::Terminate { instance } => {
                 advice = "\nhint: this is also possible if the VM ends at the same time. The command \
                           can be repeated, but with --instance if another VM can have the same path \
@@ -228,6 +262,14 @@ mod tests {
                 instance,
             }
         };
+        let save = |directory: &str, terminate, timeout: Option<u64>, instance: Option<&str>| {
+            Request::Save(save_command::Options {
+                directory: directory.into(),
+                terminate,
+                timeout: timeout.map(Duration::from_secs),
+                instance: instance.map(str::to_owned),
+            })
+        };
         for (command, arguments, request) in [
             (
                 "status",
@@ -294,6 +336,24 @@ mod tests {
                 &["--request-id=x_.", "--api=a=b", "--instance=0f"],
                 operate(Operation::Reset, Some("x_."), Some("0f")),
             ),
+            (
+                "save",
+                &["--api=a=b", "dir"],
+                save("dir", false, None, None),
+            ),
+            (
+                "save",
+                &[
+                    "a=b",
+                    "--timeout-seconds=600",
+                    "--terminate",
+                    "--api",
+                    "a=b",
+                    "--instance",
+                    "0f",
+                ],
+                save("a=b", true, Some(600), Some("0f")),
+            ),
         ] {
             assert!(Arguments::is_command(command.as_ref()));
             let expected = Arguments {
@@ -351,6 +411,47 @@ mod tests {
             ("power-button", &["--api=a", "--instance="], "use the one"),
             ("reset", &["--api=a", "--request-id="], "use up to 64"),
             ("reset", &["--api=a", "--request-id=a b"], "use up to 64"),
+            ("save", &["dir"], "--api is missing"),
+            (
+                "save",
+                &["--api=a"],
+                "the directory for the saved VM is missing",
+            ),
+            ("save", &["--api=a", ""], "an empty name"),
+            (
+                "save",
+                &["--api=a", "b", "c"],
+                "\"c\" is a second directory",
+            ),
+            ("save", &["--api=a", "b", "--resume"], "unknown argument"),
+            // The command repeats its request itself.
+            (
+                "save",
+                &["--api=a", "b", "--request-id=1"],
+                "unknown argument",
+            ),
+            (
+                "save",
+                &["--api=a", "b", "--timeout-seconds=0"],
+                "from 1 to 600",
+            ),
+            (
+                "save",
+                &["--api=a", "b", "--timeout-seconds=601"],
+                "from 1 to 600",
+            ),
+            (
+                "save",
+                &["--api=a", "b", "--timeout-seconds=x"],
+                "from 1 to 600",
+            ),
+            (
+                "save",
+                &["--api=a", "b", "--terminate=0"],
+                "unknown argument",
+            ),
+            ("reset", &["--api=a", "--terminate"], "unknown argument"),
+            ("reset", &["--api=a", "b"], "unknown argument"),
             (
                 "terminate",
                 &["--api=a", "--instance=0", "--instance=0"],

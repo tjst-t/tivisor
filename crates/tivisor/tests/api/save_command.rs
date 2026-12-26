@@ -1,0 +1,703 @@
+//! `tivisor save`: with a server that answers as the test wants, also in ways that a VMM only does if
+//! something is wrong, and with the real one.
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::os::unix::process::CommandExt;
+use std::sync::Mutex;
+
+use super::*;
+
+const SUMMARY: &str = r#""summary":{"state":"paused","activity":null,"pause_reasons":["operator"],"boot":3,"sequence":9}"#;
+
+/// The reply. `None` closes the connection without one.
+type Answer = Option<String>;
+/// Gets how often the method was called before.
+type Rule = Box<dyn FnMut(usize) -> Answer + Send>;
+
+fn reply(parameters: &str) -> Answer {
+    Some(format!("{{\"parameters\":{{{parameters}}}}}\0"))
+}
+
+fn error(name: &str) -> Answer {
+    Some(format!(
+        "{{\"error\":\"{VM}.{name}\",\"parameters\":{{{SUMMARY},\"retry\":\"never\",\"message\":\"text\"}}}}\0"
+    ))
+}
+
+fn status(instance: &str, summary: &str) -> Answer {
+    reply(&format!(
+        r#""status":{{"instance":"{instance}",{summary}}}"#
+    ))
+}
+
+fn job(state: &str, disks: &str, error: &str) -> Answer {
+    let boot = match state {
+        "succeeded" => "3",
+        _ => "null",
+    };
+    reply(&format!(
+        r#""job":{{"id":"job-1","state":"{state}","done_bytes":5,"total_bytes":10,"boot":{boot},"disks_not_flushed":[{disks}],"error":{error}}}"#
+    ))
+}
+
+fn ended(state: &str, code: &str) -> Answer {
+    let error = format!(r#"{{"code":"{code}","message":"text","device":null}}"#);
+    job(state, "", &error)
+}
+
+fn succeeded() -> Answer {
+    job("succeeded", "", "null")
+}
+
+/// Answers for a VM that is saved without a problem, as long as there are no other rules.
+struct Server {
+    directory: Directory,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    fn new(rules: Vec<(&'static str, Rule)>) -> Self {
+        let directory = directory();
+        let listener = UnixListener::bind(directory.socket()).unwrap();
+        let calls = Arc::<Mutex<Vec<String>>>::default();
+        let log = Arc::clone(&calls);
+        let mut rules: HashMap<_, _> = rules.into_iter().collect();
+        thread::spawn(move || {
+            let mut counts = HashMap::<String, usize>::new();
+            for client in listener.incoming() {
+                let mut client = client.unwrap();
+                // The kernel closes the descriptors that come with it.
+                let Ok(text) = receive(&mut client) else {
+                    continue;
+                };
+                let method = member(&text, "method").rsplit('.').next().unwrap();
+                log.lock().unwrap().push(text.clone());
+                let count = counts.entry(method.into()).or_default();
+                let answer = match (rules.get_mut(method), method) {
+                    (Some(rule), _) => rule(*count),
+                    (None, "GetStatus") => status("i-1", SUMMARY),
+                    (None, "Save") => job("running", "", "null"),
+                    (None, "GetJob") => succeeded(),
+                    (None, "CancelJob") => ended("canceled", "Canceled"),
+                    (None, "Terminate") => reply(SUMMARY),
+                    _ => panic!("{text}"),
+                };
+                *count += 1;
+                if let Some(answer) = answer {
+                    let _ = client.write_all(answer.as_bytes());
+                }
+            }
+        });
+        Self { directory, calls }
+    }
+
+    fn saved(&self) -> PathBuf {
+        self.directory.0.join("saved")
+    }
+
+    /// Begins the command.
+    fn save(&self, arguments: &[&str]) -> Child {
+        begin(&self.directory.socket(), &self.saved(), arguments)
+    }
+
+    /// The methods that were called, without repetitions one after the other.
+    fn methods(&self) -> Vec<String> {
+        let calls = self.calls.lock().unwrap();
+        let methods = calls.iter().map(|call| {
+            member(call, "method")
+                .rsplit('.')
+                .next()
+                .unwrap()
+                .to_owned()
+        });
+        let mut methods: Vec<_> = methods.collect();
+        methods.dedup();
+        methods
+    }
+
+    fn was_called(&self, method: &str) -> bool {
+        self.methods().iter().any(|m| m == method)
+    }
+
+    #[track_caller]
+    fn wait_for_call(&self, method: &str) {
+        let start = Instant::now();
+        while !self.was_called(method) {
+            assert!(start.elapsed() < TIMEOUT, "{method} is not called");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[track_caller]
+    fn check_files(&self, expected: &[&str]) {
+        assert_eq!(names(&self.saved()), expected);
+    }
+
+    #[track_caller]
+    fn has_no_files(&self) {
+        assert!(!self.saved().exists());
+    }
+}
+
+const COMPLETE: &[&str] = &["ram", "state"];
+const PARTIAL: &[&str] = &["ram.partial", "state.partial"];
+
+fn begin(socket: &Path, directory: &Path, arguments: &[&str]) -> Child {
+    command(socket, directory, arguments).spawn().unwrap()
+}
+
+fn command(socket: &Path, directory: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    command
+        .args(["save", "--api"])
+        .arg(socket)
+        .arg(directory)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// Waits for the end of the command. It prints nothing on the standard output.
+#[track_caller]
+fn end(command: Child) -> (Option<i32>, String) {
+    let output = command.wait_with_output().unwrap();
+    assert_eq!(output.stdout, b"");
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert!(!errors.contains('\r'), "only a terminal gets the progress");
+    (output.status.code(), errors)
+}
+
+#[track_caller]
+fn check_end(command: Child, code: i32, texts: &[&str]) {
+    let (actual, errors) = end(command);
+    assert_eq!(actual, Some(code), "{errors}");
+    assert_contains(&errors, texts);
+}
+
+fn signal(command: &Child, signal: libc::c_int) {
+    // SAFETY: the process was not waited for yet, so the ID is still its own.
+    assert_eq!(unsafe { libc::kill(command.id() as i32, signal) }, 0);
+}
+
+fn names(path: &Path) -> Vec<String> {
+    let names = fs::read_dir(path).unwrap();
+    let mut names: Vec<_> = names
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn the_vm_is_only_ended_if_the_user_wants_it() {
+    let server = Server::new(vec![]);
+    check_end(
+        server.save(&[]),
+        0,
+        &["the VM was saved in", "still paused"],
+    );
+    server.check_files(COMPLETE);
+    assert_eq!(server.methods(), ["GetStatus", "Save", "GetJob"]);
+
+    let server = Server::new(vec![]);
+    check_end(server.save(&["--terminate"]), 0, &["The VM ends"]);
+    server.check_files(COMPLETE);
+    let expected = ["GetStatus", "Save", "GetJob", "GetStatus", "Terminate"];
+    assert_eq!(server.methods(), expected);
+    for call in &server.calls.lock().unwrap()[1..] {
+        if !call.contains("GetStatus") {
+            assert_eq!(member(call, "instance"), "i-1", "{call}");
+        }
+    }
+}
+
+/// With 1, a script could throw the complete data away.
+#[test]
+fn a_vm_that_was_saved_but_not_ended_has_its_own_exit_code() {
+    let disk = || job("succeeded", r#""disks/disk0""#, "null");
+    let server = Server::new(vec![("GetJob", Box::new(move |_| disk()))]);
+    let warning = "warning: the host could not flush disks/disk0 before";
+    check_end(server.save(&[]), 0, &[warning]);
+    server.check_files(COMPLETE);
+    let server = Server::new(vec![("GetJob", Box::new(move |_| disk()))]);
+    check_end(server.save(&["--terminate"]), 3, &[warning, "are complete"]);
+    server.check_files(COMPLETE);
+    assert!(!server.was_called("Terminate"));
+
+    let server = Server::new(vec![("Terminate", Box::new(|_| error("NotAllowed")))]);
+    check_end(server.save(&["--terminate"]), 3, &["are complete"]);
+    server.check_files(COMPLETE);
+
+    let server = Server::new(vec![("Terminate", Box::new(|_| None))]);
+    let texts = ["are complete, but nobody knows whether the VM ends"];
+    check_end(server.save(&["--terminate"]), 4, &texts);
+    server.check_files(COMPLETE);
+}
+
+/// How a VM looks that is not the one any more whose state was saved.
+fn other_vms() -> [Answer; 5] {
+    [
+        status("i-2", SUMMARY),
+        status("i-1", &SUMMARY.replace("\"boot\":3", "\"boot\":4")),
+        status("i-1", &SUMMARY.replace("paused\"", "running\"")),
+        status("i-1", &SUMMARY.replace("null", "\"resuming\"")),
+        None,
+    ]
+}
+
+/// Answers the first request with the usual status, and all others with this one.
+fn later_status(later: Answer) -> (&'static str, Rule) {
+    let rule = move |count: usize| match count {
+        0 => status("i-1", SUMMARY),
+        _ => later.clone(),
+    };
+    ("GetStatus", Box::new(rule))
+}
+
+#[test]
+fn a_vm_that_has_continued_after_its_save_is_not_ended() {
+    for later in other_vms() {
+        let server = Server::new(vec![later_status(later)]);
+        check_end(server.save(&["--terminate"]), 3, &["are complete"]);
+        server.check_files(COMPLETE);
+        assert!(!server.was_called("Terminate"));
+    }
+}
+
+/// The guest can reset itself before it is paused. Then the next VM is the one that was saved.
+#[test]
+fn a_reset_before_the_vm_is_paused_does_not_matter() {
+    let next = SUMMARY.replace("\"boot\":3", "\"boot\":4");
+    let saved = succeeded().map(|text| text.replace("\"boot\":3", "\"boot\":4"));
+    let server = Server::new(vec![
+        later_status(status("i-1", &next)),
+        ("GetJob", Box::new(move |_| saved.clone())),
+    ]);
+    check_end(server.save(&["--terminate"]), 0, &["The VM ends"]);
+    server.check_files(COMPLETE);
+}
+
+/// Without the VM, the files are the only data of the guest.
+#[test]
+fn files_without_their_names_are_only_deleted_if_the_vm_is_still_there() {
+    let run = |later: Answer| {
+        let place = Arc::new(Mutex::new(PathBuf::new()));
+        let path = Arc::clone(&place);
+        let block = move |_: usize| {
+            // So the RAM gets its name, and then the state does not.
+            fs::write(path.lock().unwrap().join("state"), "other").unwrap();
+            succeeded()
+        };
+        let server = Server::new(vec![later_status(later), ("GetJob", Box::new(block))]);
+        *place.lock().unwrap() = server.saved();
+        let command = server.save(&["--terminate"]);
+        (server, command)
+    };
+    let (server, command) = run(status("i-1", SUMMARY));
+    check_end(command, 1, &["cannot get their names", "still paused"]);
+    server.check_files(&["state"]);
+    assert!(!server.was_called("Terminate"));
+    assert_eq!(fs::read(server.saved().join("state")).unwrap(), b"other");
+
+    for later in other_vms() {
+        let (server, command) = run(later);
+        let texts = ["cannot get their names", "are not deleted", "instance i-1 "];
+        check_end(command, 4, &texts);
+        server.check_files(&["ram", "state", "state.partial"]);
+        assert!(!server.was_called("Terminate"));
+    }
+}
+
+#[test]
+fn a_signal_cancels_the_save() {
+    for (number, code) in [
+        (libc::SIGHUP, 129),
+        (libc::SIGINT, 130),
+        (libc::SIGTERM, 143),
+    ] {
+        let running = Box::new(|_: usize| job("running", "", "null"));
+        let server = Server::new(vec![("GetJob", running)]);
+        let command = server.save(&["--terminate"]);
+        server.wait_for_call("GetJob");
+        signal(&command, number);
+        check_end(command, code, &["was not saved, and is as before"]);
+        server.has_no_files();
+        assert!(!server.was_called("Terminate"));
+    }
+}
+
+/// The reset or the end of the VM was faster.
+#[test]
+fn a_save_that_ends_for_another_reason_after_a_signal_says_so() {
+    for (state, code, expected) in [
+        ("canceled", "Ending", 143),
+        ("canceled", "Reset", 143),
+        ("failed", "FileNotWritten", 1),
+    ] {
+        let running = Box::new(|_: usize| job("running", "", "null"));
+        let cancel = Box::new(move |_: usize| ended(state, code));
+        let server = Server::new(vec![("GetJob", running), ("CancelJob", cancel)]);
+        let command = server.save(&[]);
+        server.wait_for_call("GetJob");
+        signal(&command, libc::SIGTERM);
+        let text = format!("the VM was not saved: {code}: text");
+        check_end(command, expected, &[&text]);
+        server.has_no_files();
+    }
+}
+
+/// Whoever wanted to cancel this does not want the VM to end.
+#[test]
+fn a_signal_that_comes_too_late_keeps_the_data_and_the_vm() {
+    for (arguments, code) in [(&[][..], 0), (&["--terminate"], 3)] {
+        let running = Box::new(|_: usize| job("running", "", "null"));
+        let cancel = Box::new(|_: usize| succeeded());
+        let server = Server::new(vec![("GetJob", running), ("CancelJob", cancel)]);
+        let command = server.save(arguments);
+        server.wait_for_call("GetJob");
+        signal(&command, libc::SIGTERM);
+        check_end(command, code, &["the VM was saved in"]);
+        server.check_files(COMPLETE);
+        assert!(!server.was_called("Terminate"));
+    }
+}
+
+/// A terminal and the parent process can both pass the same signal on.
+#[test]
+fn the_same_signal_twice_only_cancels() {
+    let canceling = Box::new(|_: usize| job("running", "", "null"));
+    let get = Box::new(|count: usize| match count {
+        0..5 => job("running", "", "null"),
+        _ => ended("canceled", "Canceled"),
+    });
+    let server = Server::new(vec![("GetJob", get), ("CancelJob", canceling)]);
+    let command = server.save(&[]);
+    server.wait_for_call("GetJob");
+    signal(&command, libc::SIGTERM);
+    thread::sleep(Duration::from_millis(20));
+    signal(&command, libc::SIGTERM);
+    check_end(command, 143, &["was not saved, and is as before"]);
+    server.has_no_files();
+}
+
+/// As with `nohup`.
+#[test]
+fn a_signal_that_the_parent_ignores_does_nothing() {
+    let get = Box::new(|count: usize| match count {
+        0..3 => job("running", "", "null"),
+        _ => succeeded(),
+    });
+    let server = Server::new(vec![("GetJob", get)]);
+    let mut command = command(
+        &server.directory.socket(),
+        &server.saved(),
+        &["--terminate"],
+    );
+    // SAFETY: the call is allowed between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let command = command.spawn().unwrap();
+    server.wait_for_call("GetJob");
+    signal(&command, libc::SIGHUP);
+    check_end(command, 0, &["The VM ends"]);
+    assert!(!server.was_called("CancelJob"));
+}
+
+/// Until the last moment.
+#[test]
+fn a_signal_just_before_the_end_of_the_vm_keeps_it() {
+    let process = Arc::new(Mutex::new(0));
+    let id = Arc::clone(&process);
+    let answer = move |count: usize| {
+        if count > 0 {
+            // SAFETY: the command waits for this reply, so the ID is still its own.
+            assert_eq!(unsafe { libc::kill(*id.lock().unwrap(), libc::SIGTERM) }, 0);
+            thread::sleep(Duration::from_millis(100));
+        }
+        status("i-1", SUMMARY)
+    };
+    let server = Server::new(vec![("GetStatus", Box::new(answer))]);
+    let mut id = process.lock().unwrap();
+    let command = server.save(&["--terminate"]);
+    *id = command.id() as i32;
+    drop(id);
+    check_end(command, 3, &["are complete", "SIGTERM has come"]);
+    server.check_files(COMPLETE);
+    assert!(!server.was_called("Terminate"));
+}
+
+/// The command waits to write its last message, and its exit code is certain already.
+#[test]
+fn a_signal_ends_a_command_that_cannot_print() {
+    let server = Server::new(vec![]);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let set_flags = |flags: libc::c_int| {
+        // SAFETY: the call only changes the flags of this pipe.
+        assert_eq!(
+            unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) },
+            0
+        );
+    };
+    set_flags(libc::O_NONBLOCK);
+    while (&writer).write(&[b'x'; 4096]).is_ok() {}
+    set_flags(0);
+    let mut command = command(&server.directory.socket(), &server.saved(), &[]);
+    let mut command = command.stderr(writer).spawn().unwrap();
+    let start = Instant::now();
+    while !server.saved().join("state").exists() {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert!(command.try_wait().unwrap().is_none());
+    // The first ones can come before the code is certain. All of them are the same signal.
+    let code = loop {
+        assert!(start.elapsed() < TIMEOUT);
+        signal(&command, libc::SIGTERM);
+        thread::sleep(Duration::from_millis(10));
+        if let Some(status) = command.try_wait().unwrap() {
+            break status.code();
+        }
+    };
+    assert_eq!(code, Some(0));
+    server.check_files(COMPLETE);
+    drop(reader);
+}
+
+/// The user would not find the files, so this is no success.
+#[test]
+fn a_directory_that_was_moved_has_no_saved_vm() {
+    let place = Arc::new(Mutex::new(PathBuf::new()));
+    let path = Arc::clone(&place);
+    let get = move |_: usize| {
+        let path = path.lock().unwrap();
+        fs::rename(&*path, path.with_extension("moved")).unwrap();
+        succeeded()
+    };
+    let server = Server::new(vec![("GetJob", Box::new(get))]);
+    *place.lock().unwrap() = server.saved();
+    let command = server.save(&["--terminate"]);
+    check_end(command, 1, &["not the same directory", "still paused"]);
+    assert!(names(&server.saved().with_extension("moved")).is_empty());
+    assert!(!server.was_called("Terminate"));
+}
+
+/// Its name gets into messages, so it must not control the terminal.
+#[test]
+fn a_process_with_a_strange_name_is_refused() {
+    let strange = Box::new(|_: usize| status("\\u001b[2J", SUMMARY));
+    let server = Server::new(vec![("GetStatus", strange)]);
+    let (code, errors) = end(server.save(&["--instance=i-1"]));
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(!errors.contains('\x1b'), "{errors:?}");
+    server.has_no_files();
+}
+
+#[test]
+fn a_second_signal_ends_the_command_at_once() {
+    let running = || Box::new(|_: usize| job("running", "", "null"));
+    let server = Server::new(vec![("GetJob", running()), ("CancelJob", running())]);
+    let command = server.save(&[]);
+    server.wait_for_call("GetJob");
+    signal(&command, libc::SIGTERM);
+    server.wait_for_call("CancelJob");
+    signal(&command, libc::SIGINT);
+    check_end(
+        command,
+        4,
+        &[
+            "stopped without waiting",
+            "keys and passwords",
+            "instance i-1 ",
+        ],
+    );
+    server.check_files(PARTIAL);
+}
+
+/// The files stay, because they can be complete.
+#[test]
+fn a_job_that_nobody_knows_any_more_has_no_result() {
+    for name in ["OtherInstance", "JobNotFound"] {
+        let server = Server::new(vec![("GetJob", Box::new(move |_| error(name)))]);
+        let texts = [
+            "nobody knows whether the VM was saved",
+            "are not deleted",
+            "instance i-1 ",
+        ];
+        check_end(server.save(&["--terminate"]), 4, &texts);
+        server.check_files(PARTIAL);
+        assert!(!server.was_called("Terminate"));
+    }
+
+    // The process removes its socket when it ends.
+    let place = Arc::new(Mutex::new(PathBuf::new()));
+    let path = Arc::clone(&place);
+    let remove = Box::new(move |_: usize| {
+        fs::remove_file(&*path.lock().unwrap()).unwrap();
+        None
+    });
+    let server = Server::new(vec![("GetJob", remove)]);
+    *place.lock().unwrap() = server.directory.socket();
+    check_end(server.save(&[]), 4, &["the process of the VM has ended"]);
+    server.check_files(PARTIAL);
+}
+
+#[test]
+fn a_lost_reply_does_not_end_or_repeat_the_save() {
+    let first_is_lost = |count: usize, answer: Answer| match count {
+        0 => None,
+        _ => answer,
+    };
+    let server = Server::new(vec![
+        (
+            "Save",
+            Box::new(move |count| first_is_lost(count, job("running", "", "null"))),
+        ),
+        (
+            "GetJob",
+            Box::new(move |count| first_is_lost(count, succeeded())),
+        ),
+    ]);
+    check_end(server.save(&["--timeout-seconds", "7"]), 0, &["was saved"]);
+    server.check_files(COMPLETE);
+    let calls = server.calls.lock().unwrap();
+    let saves: Vec<_> = calls.iter().filter(|c| c.contains(".Save\"")).collect();
+    assert_eq!(saves.len(), 2);
+    // Both have the same name.
+    assert_eq!(saves[0], saves[1]);
+    assert_contains(saves[0], &["\"timeout_ms\":7000,"]);
+}
+
+#[test]
+fn a_save_that_fails_leaves_nothing() {
+    let refuse = || -> (_, Rule) { ("Save", Box::new(|_| error("OperationBlocked"))) };
+    let fail = || -> (_, Rule) { ("GetJob", Box::new(|_| ended("failed", "TimedOut"))) };
+    for (rule, text) in [
+        (refuse as fn() -> _, "OperationBlocked: text"),
+        (fail, "the VM was not saved: TimedOut: text"),
+    ] {
+        let server = Server::new(vec![rule()]);
+        check_end(server.save(&["--terminate"]), 1, &[text]);
+        server.has_no_files();
+        assert!(!server.was_called("Terminate"));
+
+        // What was there before stays.
+        let server = Server::new(vec![rule()]);
+        fs::create_dir(server.saved()).unwrap();
+        fs::write(server.saved().join("note"), "").unwrap();
+        check_end(server.save(&[]), 1, &[text]);
+        server.check_files(&["note"]);
+    }
+}
+
+#[test]
+fn nothing_begins_with_a_wrong_vm_or_a_directory_that_is_used() {
+    let server = Server::new(vec![]);
+    check_end(server.save(&["--instance=i-2"]), 1, &["another process"]);
+    server.has_no_files();
+    for name in ["state", "ram", "state.partial", "ram.partial"] {
+        let _ = fs::remove_dir_all(server.saved());
+        fs::create_dir(server.saved()).unwrap();
+        fs::write(server.saved().join(name), "old").unwrap();
+        check_end(server.save(&["--instance=i-1"]), 1, &["exists"]);
+        server.check_files(&[name]);
+        assert_eq!(fs::read(server.saved().join(name)).unwrap(), b"old");
+    }
+    // SAFETY: the call has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        let _ = fs::remove_dir_all(server.saved());
+        fs::create_dir(server.saved()).unwrap();
+        fs::set_permissions(server.saved(), fs::Permissions::from_mode(0o500)).unwrap();
+        check_end(server.save(&[]), 1, &["Permission denied"]);
+        server.check_files(&[]);
+    }
+    assert_eq!(server.methods(), ["GetStatus"]);
+
+    let directory = directory();
+    let saved = directory.0.join("saved");
+    check_end(
+        begin(&directory.socket(), &saved, &[]),
+        1,
+        &["No such file"],
+    );
+    assert!(!saved.exists());
+}
+
+/// The files of a real VM are complete.
+#[track_caller]
+fn check_saved(path: &Path) {
+    assert_eq!(names(path), COMPLETE);
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o077;
+    assert_eq!(mode(path), 0);
+    for name in COMPLETE {
+        assert_eq!(mode(&path.join(name)), 0, "{name}");
+    }
+    let state = SavedState::read_from_file(&File::open(path.join("state")).unwrap()).unwrap();
+    let ram = path.join("ram").metadata().unwrap().len();
+    assert!(ram > state.contents.configuration.ram(), "{ram}");
+}
+
+#[test]
+fn the_command_saves_a_real_vm() {
+    let directory = directory();
+    let (mut vmm, before) = start(&directory, write_memory());
+    let path = |name: &str| directory.0.join(name);
+    check_end(begin(&vmm.socket, &path("one"), &[]), 0, &["still paused"]);
+    check_saved(&path("one"));
+    assert_eq!(state_of(&vmm), "paused");
+    // Into the same place again. The VM stays as it is.
+    check_end(begin(&vmm.socket, &path("one"), &[]), 1, &["exists"]);
+    check_saved(&path("one"));
+    assert_eq!(state_of(&vmm), "paused");
+    resume(&mut vmm);
+    vmm.wait_for_guest();
+    wait_for_descriptors(&mut vmm, before);
+
+    // At any moment.
+    for i in 0..10_u64 {
+        let place = path(&format!("signal-{i}"));
+        let command = begin(&vmm.socket, &place, &[]);
+        thread::sleep(Duration::from_millis(i * 10));
+        signal(&command, libc::SIGTERM);
+        let (code, errors) = end(command);
+        match code {
+            Some(0) => {
+                check_saved(&place);
+                resume(&mut vmm);
+            }
+            // Without a code, the signal has come before the command could handle it.
+            Some(143) | None => assert!(!place.exists(), "{errors}"),
+            _ => panic!("{code:?}: {errors}"),
+        }
+        assert_eq!(state_of(&vmm), "running");
+        vmm.wait_for_guest();
+        wait_for_descriptors(&mut vmm, before);
+    }
+
+    let command = begin(&vmm.socket, &path("last"), &["--terminate"]);
+    check_end(command, 0, &["The VM ends"]);
+    check_saved(&path("last"));
+    assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
+}
+
+/// As if the file system was full.
+#[test]
+fn a_real_vm_goes_on_if_its_files_cannot_be_written() {
+    let directory = directory();
+    let (mut vmm, before) = start(&directory, tick());
+    let place = directory.0.join("saved");
+    limit_file_size(&vmm, 4096);
+    let command = begin(&vmm.socket, &place, &["--terminate"]);
+    check_end(command, 1, &["the VM was not saved: FileNotWritten: "]);
+    assert!(!place.exists());
+    assert_eq!(state_of(&vmm), "running");
+    wait_for_descriptors(&mut vmm, before);
+}

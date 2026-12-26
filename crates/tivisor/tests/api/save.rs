@@ -7,6 +7,9 @@ use tivisor::saved::SavedState;
 
 use super::*;
 
+#[path = "save_command.rs"]
+mod command;
+
 const MIB: u64 = 1 << 20;
 
 // Sends back each character of the serial port, plus one.
@@ -256,6 +259,9 @@ fn the_guest_and_the_console_go_on_after_a_save_that_fails() {
         assert_eq!(echo, [character + 1]);
     };
     use_console(b'a');
+    // Another test can start a process at any time. It has a copy of our connections for a moment,
+    // so the VMM can see the end of an earlier one late.
+    vmm.wait_until("only the console is connected", |vmm| vmm.sockets() == 2);
     let open = vmm.descriptors();
     for limit in [0, 4096, 64 * MIB] {
         limit_file_size(&vmm, limit);
@@ -330,8 +336,9 @@ fn a_save_can_be_ended_at_any_moment() {
             break;
         }
         let id = member(&reply, "id").to_owned();
-        // From the start until long after the usual end.
-        thread::sleep(duration * (i / 2) / 4);
+        // Some at once, because a save can be faster than the first one. Then until after the usual
+        // end.
+        thread::sleep(duration * (i / 2_u32).saturating_sub(3) / 3);
         let request = match i % 2 {
             0 => format!("{{\"method\":\"{VM}.CancelJob\",\"parameters\":{{\"id\":\"{id}\"}}}}\0"),
             _ => format!("{{\"method\":\"{VM}.Reset\"}}\0"),

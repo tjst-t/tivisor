@@ -894,7 +894,7 @@ fn the_status_tells_whether_the_vm_has_ended() {
         let server = Server::new();
         let mut console = Window::open(&server.socket, &[]);
         drop(server.open(b""));
-        let status = format!(r#"{{"instance":"{instance}","summary":{{{summary}}}}}"#);
+        let status = format!(r#"{{"instance":"{instance}","summary":{{"boot":0,{summary}}}}}"#);
         let reply = format!("{{\"parameters\":{{\"status\":{status}}}}}\0");
         let mut client = server.accept(".GetStatus\"");
         client.write_all(reply.as_bytes()).unwrap();

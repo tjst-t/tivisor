@@ -1313,16 +1313,21 @@ fn ask(socket: &Path, method: &str) -> io::Result<String> {
 
 #[track_caller]
 pub(super) fn wait_for_status(socket: &Path, expected: &str) {
+    wait_for_any_status(socket, &[expected]);
+}
+
+#[track_caller]
+fn wait_for_any_status(socket: &Path, expected: &[&str]) {
     let start = Instant::now();
     loop {
         let status = ask(socket, "GetStatus");
         if status
             .as_ref()
-            .is_ok_and(|status| status.contains(expected))
+            .is_ok_and(|status| expected.iter().any(|text| status.contains(text)))
         {
             return;
         }
-        assert!(start.elapsed() < TIMEOUT, "{expected}: {status:?}");
+        assert!(start.elapsed() < TIMEOUT, "{expected:?}: {status:?}");
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -1524,7 +1529,8 @@ fn check_case(i: usize, case: &Case) {
             Signal(signal, expected) => {
                 send(&process, signal);
                 if let Some(expected) = expected {
-                    wait_for_status(&socket, expected);
+                    // The VM can end before anybody sees the state before that.
+                    wait_for_any_status(&socket, &[expected, ENDED]);
                 }
             }
             Terminate(expected) => {

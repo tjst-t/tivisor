@@ -54,9 +54,9 @@ const METHODS: [(&str, Question); 13] = [
 /// How long an operation can take if the client does not say it.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 /// The same for the stop of the VM during a save. The disks are flushed in this time too.
-pub(super) const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 /// What the client can say, in milliseconds.
-const TIMEOUTS: std::ops::RangeInclusive<u64> = 1..=600_000;
+pub(super) const TIMEOUTS: std::ops::RangeInclusive<u64> = 1..=600_000;
 /// The longest `request_id`.
 const ID_LENGTH: usize = 64;
 /// Why a VM can be paused, as far as a client can say it. The errors of disks follow (#116).
