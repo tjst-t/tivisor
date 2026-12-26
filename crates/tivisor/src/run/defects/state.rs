@@ -3,6 +3,7 @@
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 
 use tivisor::api::client::{self, Format};
@@ -13,11 +14,32 @@ use super::power_off::{Files, PROCESS, send, wait_for};
 use super::*;
 
 /// Adds a socket for the API to the files.
-fn add_socket(files: &Files) -> (Directory, PathBuf) {
+pub(super) fn add_socket(files: &Files) -> (Directory, PathBuf) {
     let directory = Directory::for_sockets();
     let socket = directory.0.join("api");
     files.add("api", socket.as_os_str().as_bytes());
     (directory, socket)
+}
+
+/// Makes a named pipe.
+pub(super) fn make_pipe(path: &Path) {
+    let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the name is a valid string.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+}
+
+/// Fails if nobody reads the pipe in time, instead of waiting for that without an end. It has to be
+/// less than a pipe can hold.
+#[track_caller]
+pub(super) fn write_to_reader(pipe: &Path, data: &[u8]) {
+    let mut writer = None;
+    wait_until("the reader", || {
+        let mut options = fs::File::options();
+        options.write(true).custom_flags(libc::O_NONBLOCK);
+        writer = options.open(pipe).ok();
+        writer.is_some()
+    });
+    writer.unwrap().write_all(data).unwrap();
 }
 
 /// Asks again if the host is too busy to answer the client in its time, until `timeout` is over.
@@ -73,11 +95,8 @@ fn the_status_tells_why_there_is_no_vm() {
     let files = Files::new("no-vm", b"");
     let (_directory, socket) = add_socket(&files);
     // The process reads the kernel when the test has its connection.
+    files.replace("kernel", make_pipe);
     let kernel = files.0.join("kernel");
-    fs::remove_file(&kernel).unwrap();
-    let name = CString::new(kernel.as_os_str().as_bytes()).unwrap();
-    // SAFETY: the name is a valid string.
-    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
     let (_errors, full) = full_pipe();
     let _process = Process::start(PROCESS, files.0.as_os_str(), Stdio::null(), full.into());
 
@@ -99,7 +118,7 @@ fn the_status_tells_why_there_is_no_vm() {
     let first = status();
     assert!(first.contains(r#""state":"creating""#), "{first}");
     // The message has an advice, which is on a line of its own.
-    fs::write(&kernel, "x".repeat(4096)).unwrap();
+    write_to_reader(&kernel, &[b'x'; 4096]);
     let mut last = String::new();
     wait_until("the VM has ended", || {
         last = status();

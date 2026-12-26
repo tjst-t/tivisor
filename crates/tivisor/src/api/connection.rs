@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::descriptors::{Closer, Descriptor, receive};
 use super::rate::Rate;
-use super::request::{Answer, Question};
+use super::request::{Answer, Asked};
 use crate::json::MESSAGE_SIZE;
 
 /// How long a client may take, and how much it may ask for.
@@ -89,7 +89,7 @@ enum State {
         until: Instant,
     },
     /// Another thread has to answer this. `None` if it was asked.
-    Asking(Option<Question>),
+    Asking(Option<Asked>),
     Sending {
         reply: Vec<u8>,
         sent: usize,
@@ -148,7 +148,7 @@ impl Connection {
     }
 
     /// What another thread has to answer. Returns it only once.
-    pub(super) fn take_question(&mut self) -> Option<Question> {
+    pub(super) fn take_question(&mut self) -> Option<Asked> {
         match &mut self.state {
             State::Asking(question) => question.take(),
             _ => None,
@@ -162,6 +162,16 @@ impl Connection {
             sent: 0,
             deadline: now + limits.reply,
         };
+    }
+
+    /// Continues without an answer of the other thread, because the client does not want one.
+    pub(super) fn continue_without_reply(&mut self, limits: &Limits, now: Instant) {
+        self.begin_receiving(limits, now);
+    }
+
+    /// Whether something that the client has asked for is not finished.
+    pub(super) fn is_answering(&self) -> bool {
+        matches!(self.state, State::Asking(_) | State::Sending { .. })
     }
 
     /// The length of the first request without its NUL byte, if all of it is there.

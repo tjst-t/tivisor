@@ -498,6 +498,7 @@ fn calls_of_the_process(parts: Parts) -> Allowed {
     }
     if parts.api {
         crate::api::add_calls(&mut allowed);
+        allowed.add_signal(crate::api::END_SIGNAL);
     }
     if parts.remove_socket {
         SocketFile::allow_remove(&mut allowed);

@@ -11,15 +11,14 @@ const WAIT_BEFORE_START: &str = "wait-before-start";
 
 static WAITS_BEFORE_START: AtomicBool = AtomicBool::new(false);
 
-/// The signals can be handled, and the guest has not run yet.
-pub(in crate::run) fn before_start(interruption: &Mutex<Interruption>) {
+pub(super) fn before_start(interruption: &Mutex<Interruption>) {
     if !WAITS_BEFORE_START.load(Ordering::SeqCst) {
         return;
     }
     print_mark();
     let has_effect = || {
         let interruption = lock(interruption);
-        interruption.signal.is_some() || interruption.request.is_some()
+        interruption.was_asked()
     };
     // The test ends the process if this takes too long.
     while !has_effect() {

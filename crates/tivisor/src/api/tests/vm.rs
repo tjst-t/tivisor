@@ -1,7 +1,10 @@
 //! The methods of the interface of the VM, with a VM that only the test knows.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
-use crate::api::request::{Question, answer_question};
+use crate::api::request::{Asked, NotAsked, Question, answer_question, write_refusal};
 use crate::api::{Operator, Status, Vm};
 use crate::control::{ResetReason, VcpuThread};
 use crate::devices::Health;
@@ -14,11 +17,25 @@ const STATUS: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetStatus"}"#;
 const CAPABILITIES: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetCapabilities"}"#;
 
 /// Calls the closure for each status.
-pub(super) struct Fake(Box<dyn Fn() -> Status + Send>);
+pub(super) struct Fake {
+    status: Box<dyn Fn() -> Status + Send>,
+    /// Called for each attempt to end the VM.
+    terminate: Box<dyn Fn() + Send>,
+}
 
 impl Fake {
     pub(super) fn new(status: impl Fn() -> Status + Send + 'static) -> Self {
-        Self(Box::new(status))
+        Self::with_terminate(status, || panic!("nobody has asked for this"))
+    }
+
+    fn with_terminate(
+        status: impl Fn() -> Status + Send + 'static,
+        terminate: impl Fn() + Send + 'static,
+    ) -> Self {
+        Self {
+            status: Box::new(status),
+            terminate: Box::new(terminate),
+        }
     }
 }
 
@@ -28,7 +45,11 @@ impl Operator for Fake {
     }
 
     fn status(&self) -> Status {
-        (self.0)()
+        (self.status)()
+    }
+
+    fn terminate(&self) {
+        (self.terminate)();
     }
 }
 
@@ -53,12 +74,33 @@ pub(super) fn status(vm: Vm) -> Status {
         sequence: 5,
         vm,
         is_shutting_down: false,
+        is_over: false,
+        error: None,
         ram: 64 << 20,
         names: vec![(1, "rng/rng0".into())],
         isolation: IsolationStatus {
             system_calls: SystemCalls::Restricted,
             files: Files::Restricted,
         },
+    }
+}
+
+/// There is no VM, and will not be one.
+fn not_created() -> Status {
+    Status {
+        is_over: true,
+        error: Some("why".into()),
+        ..status(Vm::Creating)
+    }
+}
+
+/// Only what the client can choose is not the usual.
+fn asked(question: Question) -> Asked {
+    Asked {
+        question,
+        instance: None,
+        has_descriptors: false,
+        wants_reply: true,
     }
 }
 
@@ -193,7 +235,7 @@ fn the_replies_are_as_defined() {
     let creating = status(Vm::Creating);
     let all = [
         creating.clone(),
-        status(Vm::NotCreated("why".into())),
+        not_created(),
         status(Vm::Created(running())),
         largest(),
     ];
@@ -202,12 +244,28 @@ fn the_replies_are_as_defined() {
             fields("method", "GetStatus"),
             Some(&parameters(Question::Status, status)),
         );
-        let reply = answer_question(Question::ExtraDescriptors, "00ff", status).unwrap();
-        let (error, parameters) = read(&reply);
-        assert_eq!(error, Some(format!("{VM}.DescriptorRejected")));
-        check(fields("error", "DescriptorRejected"), Some(&parameters));
-        assert_eq!(at(&parameters, "reason"), Some(&text("extra")));
-        assert_eq!(at(&parameters, "retry"), Some(&text("never")));
+        check(
+            fields("method", "Terminate"),
+            Some(&parameters(Question::Terminate, status)),
+        );
+        for (refusal, name, value) in [
+            (
+                NotAsked::ExtraDescriptors,
+                "DescriptorRejected",
+                ("reason", "extra"),
+            ),
+            (
+                NotAsked::OtherInstance,
+                "OtherInstance",
+                ("instance", "00ff"),
+            ),
+        ] {
+            let (error, parameters) = read(&write_refusal(refusal, "00ff", status).unwrap());
+            assert_eq!(error, Some(format!("{VM}.{name}")));
+            check(fields("error", name), Some(&parameters));
+            assert_eq!(at(&parameters, value.0), Some(&text(value.1)));
+            assert_eq!(at(&parameters, "retry"), Some(&text("never")));
+        }
     }
     let capabilities = parameters(Question::Capabilities, &creating);
     check(fields("method", "GetCapabilities"), Some(&capabilities));
@@ -238,12 +296,16 @@ fn the_features_are_the_methods_that_work() {
 #[test]
 fn a_request_is_checked_before_the_vm_is_asked() {
     let ask = |request: &str, has_descriptors| answer(request.as_bytes(), has_descriptors);
-    assert_eq!(ask(STATUS, false), Answer::Ask(Question::Status));
-    let expected = Answer::Ask(Question::Capabilities);
+    assert_eq!(ask(STATUS, false), Answer::Ask(asked(Question::Status)));
+    let expected = Answer::Ask(asked(Question::Capabilities));
     assert_eq!(ask(CAPABILITIES, false), expected);
     let more = STATUS.replace('}', r#","more":true,"parameters":{}}"#);
-    assert_eq!(ask(&more, false), Answer::Ask(Question::Status));
-    assert_eq!(ask(STATUS, true), Answer::Ask(Question::ExtraDescriptors));
+    assert_eq!(ask(&more, false), Answer::Ask(asked(Question::Status)));
+    let with_descriptors = Asked {
+        has_descriptors: true,
+        ..asked(Question::Status)
+    };
+    assert_eq!(ask(STATUS, true), Answer::Ask(with_descriptors));
     let oneway = STATUS.replace('}', r#","oneway":true}"#);
     for has_descriptors in [false, true] {
         assert_eq!(ask(&oneway, has_descriptors), Answer::Nothing);
@@ -260,6 +322,27 @@ fn a_request_is_checked_before_the_vm_is_asked() {
     }
 }
 
+/// Also checks that nothing is told about the threads and the devices of a VM that is over.
+fn state_and_activity(status: &Status) -> (String, Option<&'static str>) {
+    let parameters = parameters(Question::Status, status);
+    let member = |path| match at(&parameters, path) {
+        Some(Value::String(text)) => Some(text.clone()),
+        _ => None,
+    };
+    if status.is_over {
+        for path in ["status.vcpus.0", "status.devices.0"] {
+            assert_eq!(at(&parameters, path), None);
+        }
+    }
+    assert_eq!(member("status.error"), status.error);
+    let activity = member("status.summary.activity");
+    let activity = activity.map(|activity| match &*activity {
+        "ending" => "ending",
+        other => panic!("{other}"),
+    });
+    (member("status.summary.state").unwrap(), activity)
+}
+
 /// The names of the definition for everything that a VM can be doing (6.1).
 #[test]
 fn every_state_has_its_name() {
@@ -274,7 +357,6 @@ fn every_state_has_its_name() {
     };
     for (vm, state, activity) in [
         (Vm::Creating, "creating", None),
-        (Vm::NotCreated("why".into()), "ended", None),
         (Vm::Created(starting(VmState::NotStarted)), "creating", None),
         // The first VM is not complete yet.
         (Vm::Created(starting(VmState::Running)), "creating", None),
@@ -318,6 +400,7 @@ fn every_state_has_its_name() {
         for is_shutting_down in [false, true] {
             // This counts more than all others, except for the end.
             let is_visible = matches!(vm, Vm::Created(_)) && state != "ended";
+            let before = activity;
             let activity = match activity {
                 Some("ending") => activity,
                 _ if is_shutting_down && is_visible => Some("shutting_down"),
@@ -341,6 +424,22 @@ fn every_state_has_its_name() {
             };
             assert_eq!(at(summary, "pause_reasons"), Some(&Value::Array(reasons)));
             assert_eq!(at(summary, "sequence"), Some(&Value::Integer(5)));
+
+            // The process ends because of a defect, but the VM does not know that.
+            let error = Some("a defect".into());
+            let failing = Status { error, ..status };
+            let ending = (state != "ended").then_some("ending");
+            assert_eq!(
+                state_and_activity(&failing),
+                (state.into(), ending),
+                "{before:?}"
+            );
+            // Then it is decided how, whatever the VM still does.
+            let over = Status {
+                is_over: true,
+                ..failing
+            };
+            assert_eq!(state_and_activity(&over), ("ended".into(), None));
         }
     }
 }
@@ -463,7 +562,10 @@ fn the_next_request_waits_for_the_answer_of_the_vm() {
     );
     assert_eq!(pair.connection.take_question(), None);
     assert_eq!(pair.work(), Ok(Next::Answered));
-    assert_eq!(pair.connection.take_question(), Some(Question::Status));
+    assert_eq!(
+        pair.connection.take_question(),
+        Some(asked(Question::Status))
+    );
     assert_eq!(pair.connection.take_question(), None);
     assert_eq!(pair.at(3_600_000 * MS).work(), Ok(Next::Answered));
     assert_eq!(pair.received(), b"");
@@ -473,7 +575,7 @@ fn the_next_request_waits_for_the_answer_of_the_vm() {
     assert_eq!(pair.work(), Ok(Next::Answered));
     assert_eq!(pair.received(), [b"it runs\0", &reply(INFO)[..]].concat());
     let question = pair.connection.take_question();
-    assert_eq!(question, Some(Question::Capabilities));
+    assert_eq!(question, Some(asked(Question::Capabilities)));
     // The time for the client begins with the answer.
     pair.at(3_600_000 * MS);
     pair.shrink_buffer();
@@ -540,4 +642,194 @@ fn a_panic_while_the_vm_is_asked_is_an_error() {
     let reply = call(&mut client, STATUS).unwrap().unwrap();
     assert_eq!(read(&reply).0, None);
     assert!(server.failure.try_recv().is_err());
+}
+
+const TERMINATE: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.Terminate"}"#;
+
+/// `TERMINATE` with these further members.
+fn terminate(more: &str) -> String {
+    TERMINATE.replace('}', &format!(",{more}}}"))
+}
+
+#[test]
+fn a_request_to_end_is_checked_before_it_is_done() {
+    let ask = |request: &str, has_descriptors| answer(request.as_bytes(), has_descriptors);
+    let plain = asked(Question::Terminate);
+    assert_eq!(ask(TERMINATE, false), Answer::Ask(plain.clone()));
+    for (parameters, instance) in [
+        ("{}", None),
+        (r#"{"instance":null}"#, None),
+        (r#"{"instance":""}"#, Some(String::new())),
+        (r#"{"instance":"00fe"}"#, Some("00fe".into())),
+    ] {
+        for has_descriptors in [false, true] {
+            for wants_reply in [false, true] {
+                let more = format!(r#""parameters":{parameters},"oneway":{}"#, !wants_reply);
+                let expected = Asked {
+                    question: Question::Terminate,
+                    instance: instance.clone(),
+                    has_descriptors,
+                    wants_reply,
+                };
+                let request = terminate(&more);
+                assert_eq!(ask(&request, has_descriptors), Answer::Ask(expected));
+            }
+        }
+    }
+    for (wrong, name) in [
+        (r#"{"instance":1}"#, "instance"),
+        (r#"{"force":true}"#, "force"),
+    ] {
+        let request = terminate(&format!(r#""parameters":{wrong}"#));
+        let Answer::Reply(reply) = ask(&request, false) else {
+            panic!("{wrong}");
+        };
+        let error = Some("org.varlink.service.InvalidParameter".into());
+        assert_eq!(
+            parse(&reply),
+            (error, vec![("parameter".into(), text(name))])
+        );
+        // Nothing is done, although nobody learns that.
+        let request = request.replacen('{', r#"{"oneway":true,"#, 1);
+        assert_eq!(ask(&request, false), Answer::Nothing);
+    }
+
+    for (instance, has_descriptors, expected) in [
+        (None, false, None),
+        (Some("00ff"), false, None),
+        (Some("00ff"), true, Some(NotAsked::ExtraDescriptors)),
+        (None, true, Some(NotAsked::ExtraDescriptors)),
+        (Some("00FF"), false, Some(NotAsked::OtherInstance)),
+        (Some(""), false, Some(NotAsked::OtherInstance)),
+        // The order of 6.4.
+        (Some("00fe"), true, Some(NotAsked::OtherInstance)),
+    ] {
+        let asked = Asked {
+            instance: instance.map(str::to_owned),
+            has_descriptors,
+            ..plain.clone()
+        };
+        assert_eq!(asked.refusal("00ff"), expected, "{asked:?}");
+    }
+}
+
+/// A server whose VM counts how often it was ended.
+fn terminating() -> (Running, Arc<AtomicUsize>) {
+    let count = Arc::new(AtomicUsize::new(0));
+    let [for_status, for_end] = [0; 2].map(|_| Arc::clone(&count));
+    let status = move || {
+        let is_ending = for_status.load(Ordering::SeqCst) > 0;
+        status(Vm::Created(MachineStatus {
+            activity: is_ending.then_some(Activity::Ending),
+            ..running()
+        }))
+    };
+    let operator = Fake::with_terminate(status, move || {
+        for_end.fetch_add(1, Ordering::SeqCst);
+    });
+    let server = Running::with_operator(0, Limits::DEFAULT, answer, operator);
+    (server, count)
+}
+
+#[test]
+fn only_the_right_process_is_ended_and_the_reply_tells_it() {
+    let (server, count) = terminating();
+    let mut client = server.connect();
+    let other = terminate(r#""parameters":{"instance":"00fe"}"#);
+    let reply = call(&mut client, &other).unwrap().unwrap();
+    let (error, parameters) = read(&reply);
+    assert_eq!(error, Some(format!("{VM}.OtherInstance")));
+    assert_eq!(at(&parameters, "instance"), Some(&text("00ff")));
+    assert_eq!(at(&parameters, "summary.activity"), None);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    for (request, expected) in [
+        (TERMINATE.into(), 1),
+        (terminate(r#""parameters":{"instance":"00ff"}"#), 2),
+    ] {
+        let reply = call(&mut client, &request).unwrap().unwrap();
+        let (error, parameters) = read(&reply);
+        assert_eq!(error, None);
+        let activity = at(&parameters, "summary.activity");
+        assert_eq!(activity, Some(&text("ending")));
+        assert_eq!(count.load(Ordering::SeqCst), expected);
+    }
+}
+
+/// It is done once, and the next reply belongs to the next request.
+#[test]
+fn the_vm_can_be_ended_without_a_reply() {
+    let (server, count) = terminating();
+    let mut client = server.connect();
+    let requests = [
+        terminated(&terminate(r#""oneway":true"#)),
+        terminated(&terminate(
+            r#""oneway":true,"parameters":{"instance":"00fe"}"#,
+        )),
+        terminated(CAPABILITIES),
+    ];
+    client.write_all(&requests.concat()).unwrap();
+    let expected = answer_question(
+        Question::Capabilities,
+        "00ff",
+        &status(Vm::Created(running())),
+    )
+    .unwrap();
+    let mut reply = vec![0; expected.len()];
+    client.read_exact(&mut reply).unwrap();
+    assert!(reply == expected);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+/// The process ends after that, so the reply would be lost.
+#[test]
+fn the_end_can_wait_for_the_last_replies() {
+    let (go, wait) = mpsc::channel::<()>();
+    let (asked, is_asked) = mpsc::channel();
+    let operator = Fake::new(move || {
+        asked.send(()).unwrap();
+        wait.recv().unwrap();
+        status(Vm::Created(running()))
+    });
+    let mut server = Running::with_operator(0, Limits::DEFAULT, answer, operator);
+    let replies = server.server.as_ref().unwrap().replies();
+    // Nobody waits for a reply.
+    let start = Instant::now();
+    let mut idle = server.connect();
+    assert_eq!(call(&mut idle, INFO).unwrap(), Some(reply(INFO)));
+    replies.finish(TIMEOUT);
+
+    let mut waiting = server.connect();
+    waiting.write_all(&terminated(STATUS).repeat(2)).unwrap();
+    is_asked.recv_timeout(TIMEOUT).unwrap();
+    // The VM does not answer in time.
+    let before = Instant::now();
+    replies.finish(20 * MS);
+    assert!(before.elapsed() >= 20 * MS);
+    // The others can still ask.
+    assert_eq!(call(&mut idle, INFO).unwrap(), Some(reply(INFO)));
+
+    let expected = answer_question(Question::Status, "00ff", &status(Vm::Created(running())));
+    let expected = expected.unwrap();
+    let finishing = replies.clone();
+    let finishing = thread::spawn(move || finishing.finish(TIMEOUT));
+    thread::sleep(20 * MS);
+    assert!(!finishing.is_finished());
+    go.send(()).unwrap();
+    // The second request of this client has begun after that, and nobody waits for it.
+    finishing.join().unwrap();
+    waiting.set_nonblocking(true).unwrap();
+    let mut received = vec![0; expected.len()];
+    waiting.read_exact(&mut received).unwrap();
+    assert!(received == expected);
+    assert_eq!(
+        waiting.read(&mut [0]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+
+    // The server ends, so there will be no reply. This does not wait for one.
+    server.server = None;
+    replies.finish(TIMEOUT);
+    replies.finish(TIMEOUT);
+    assert!(start.elapsed() < TIMEOUT);
+    go.send(()).unwrap();
 }

@@ -14,9 +14,10 @@ const SERVICE: &str = "org.varlink.service";
 pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
 
 /// Its methods that are implemented, which is also the list of the features.
-const METHODS: [(&str, Question); 2] = [
+const METHODS: [(&str, Question); 3] = [
     ("GetCapabilities", Question::Capabilities),
     ("GetStatus", Question::Status),
+    ("Terminate", Question::Terminate),
 ];
 
 /// The interfaces and their definitions.
@@ -50,28 +51,68 @@ fn has_method(definition: &str, method: &str) -> bool {
 pub(super) enum Answer {
     /// This is sent, with the NUL byte at its end.
     Reply(Vec<u8>),
-    /// Only the thread that knows the VM has the reply.
-    Ask(Question),
+    /// Only the thread that knows the VM can do this, and has the reply.
+    Ask(Asked),
     /// The client does not want a reply.
     Nothing,
     /// The connection is closed without a reply.
     Close,
 }
 
-/// What the reply to a request of the interface of the VM depends on.
+/// A method of the interface of the VM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Question {
     Capabilities,
     Status,
+    Terminate,
+}
+
+impl Question {
+    /// Whether it does more than to read. Such a method can be meant for one process only.
+    pub(super) fn changes_vm(self) -> bool {
+        match self {
+            Self::Capabilities | Self::Status => false,
+            Self::Terminate => true,
+        }
+    }
+}
+
+/// A request to the interface of the VM that is correct as far as it can be known without the VM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Asked {
+    pub(super) question: Question,
+    /// The only process that may do it ([`Operator::instance`](super::Operator::instance)).
+    pub(super) instance: Option<String>,
+    /// It came with descriptors.
+    pub(super) has_descriptors: bool,
+    /// Also without a reply, it has to be done.
+    pub(super) wants_reply: bool,
+}
+
+/// Why the VM was not asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NotAsked {
+    /// The client means another process.
+    OtherInstance,
     /// The request has descriptors, but its method uses none.
     ExtraDescriptors,
+}
+
+impl Asked {
+    /// Whether it must not be done by the process with this name. The order is that of 6.4.
+    pub(super) fn refusal(&self, instance: &str) -> Option<NotAsked> {
+        if self.instance.as_ref().is_some_and(|i| i != instance) {
+            return Some(NotAsked::OtherInstance);
+        }
+        self.has_descriptors.then_some(NotAsked::ExtraDescriptors)
+    }
 }
 
 #[derive(Debug)]
 enum Request {
     GetInfo,
     GetInterfaceDescription(&'static str),
-    OfVm(Question),
+    OfVm(Asked),
 }
 
 /// Why nothing was done. All but the last are errors of `org.varlink.service`.
@@ -136,13 +177,17 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
         if interface == VM
             && let Some((_, question)) = METHODS.iter().find(|(method, _)| *method == name)
         {
-            // None of them has parameters.
-            members.object("parameters", |_| Ok::<_, Refusal>(()))?;
-            let question = match has_descriptors {
-                true => Question::ExtraDescriptors,
-                false => *question,
-            };
-            return Ok(Request::OfVm(question));
+            let instance =
+                members.object("parameters", |parameters| match question.changes_vm() {
+                    true => parameters.optional("instance").map_err(Refusal::from),
+                    false => Ok(None),
+                })?;
+            return Ok(Request::OfVm(Asked {
+                question: *question,
+                instance,
+                has_descriptors,
+                wants_reply,
+            }));
         }
         // Before the parameters are looked at, because only the method tells what they can be.
         let take: fn(&mut Members) -> _ = match (interface, name) {
@@ -153,11 +198,14 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
         };
         members.object("parameters", take)
     });
-    let reply = match &request {
+    let reply = match request {
         Err(Refusal::Close) => return Answer::Close,
+        Ok(Request::OfVm(asked)) if wants_reply || asked.question.changes_vm() => {
+            return Answer::Ask(asked);
+        }
+        Ok(Request::OfVm(_)) => return Answer::Nothing,
         _ if !wants_reply => return Answer::Nothing,
-        Err(refusal) => write_error(refusal),
-        Ok(Request::OfVm(question)) => return Answer::Ask(*question),
+        Err(refusal) => write_error(&refusal),
         Ok(Request::GetInfo) => write_reply(write_info),
         Ok(Request::GetInterfaceDescription(definition)) => {
             write_reply(|parameters| parameters.member("description").string(definition))
@@ -210,9 +258,29 @@ pub(super) fn answer_question(
         Question::Status => write_reply(|parameters| {
             status.write(instance, parameters.member("status"));
         }),
-        Question::ExtraDescriptors => write_vm_error(
+        Question::Terminate => write_reply(|parameters| {
+            status.summary().write(parameters.member("summary"));
+        }),
+    }
+}
+
+/// The reply if the VM was not asked because of [`Asked::refusal`].
+pub(super) fn write_refusal(
+    refusal: NotAsked,
+    instance: &str,
+    status: &Status,
+) -> Result<Vec<u8>, TooLong> {
+    let summary = status.summary();
+    match refusal {
+        NotAsked::OtherInstance => write_vm_error(
+            "OtherInstance",
+            &summary,
+            "the request is for another process than this one",
+            |parameters| parameters.member("instance").string(instance),
+        ),
+        NotAsked::ExtraDescriptors => write_vm_error(
             "DescriptorRejected",
-            &status.summary(),
+            &summary,
             "this method uses no file descriptors",
             // Without a parameter, because there is none for it.
             |parameters| parameters.member("reason").string("extra"),

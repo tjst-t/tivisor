@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use super::request::VM;
 use super::socket::{address, new_socket};
-use crate::json::{InvalidParameter, Limits, MESSAGE_SIZE, Members, read_message, write_request};
+use crate::json::{
+    InvalidParameter, Limits, MESSAGE_SIZE, Members, ObjectWriter, read_message, write_request,
+};
 
 /// How long everything together can take.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -59,7 +61,7 @@ pub enum Format {
 
 /// Asks the VMM with this socket for the status of its VM. Returns what to print.
 pub fn status(socket: &Path, format: Format) -> Result<String, ClientError> {
-    let reply = call(socket, "GetStatus", TIMEOUT)?;
+    let reply = call(socket, "GetStatus", |_| {}, TIMEOUT)?;
     let status = read_reply(&reply, |parameters| {
         parameters.object("status", describe_status)
     })?;
@@ -69,16 +71,42 @@ pub fn status(socket: &Path, format: Format) -> Result<String, ClientError> {
     })
 }
 
-/// Calls a method without parameters. Returns the message without the NUL byte at its end.
-pub(super) fn call(socket: &Path, method: &str, timeout: Duration) -> Result<Vec<u8>, ClientError> {
+/// Asks the VMM with this socket to end its VM and itself. If there is an `instance`, only that
+/// process does it. This does not wait for the end.
+pub fn terminate(socket: &Path, instance: Option<&str>) -> Result<(), ClientError> {
+    let write = |message: &mut ObjectWriter<'_>| {
+        if let Some(instance) = instance {
+            let parameters = message.member("parameters");
+            parameters.object(|parameters| parameters.member("instance").string(instance));
+        }
+    };
+    let reply = call(socket, "Terminate", write, TIMEOUT)?;
+    // What the VM does now is not needed, but an answer without it is no correct one.
+    read_reply(&reply, |parameters| {
+        parameters.object("summary", |summary| {
+            summary.required::<String>("state").map(drop)
+        })
+    })
+}
+
+/// Calls a method. `write` adds the parameters to the message, if there are any. Returns the reply
+/// without the NUL byte at its end.
+pub(super) fn call(
+    socket: &Path,
+    method: &str,
+    write: impl FnOnce(&mut ObjectWriter<'_>),
+    timeout: Duration,
+) -> Result<Vec<u8>, ClientError> {
     let deadline = Instant::now() + timeout;
     let not_sent = |e: io::Error| match e.kind() {
         ErrorKind::WouldBlock => ClientError::NotSent(ErrorKind::TimedOut.into()),
         _ => ClientError::NotSent(e),
     };
-    let request =
-        write_request(|message| message.member("method").string(&format!("{VM}.{method}")))
-            .map_err(|e| ClientError::NotSent(io::Error::other(e)))?;
+    let request = write_request(|message| {
+        message.member("method").string(&format!("{VM}.{method}"));
+        write(message);
+    })
+    .map_err(|e| ClientError::NotSent(io::Error::other(e)))?;
     let mut stream = connect(socket, deadline).map_err(not_sent)?;
     stream.write_all(&request).map_err(not_sent)?;
     receive(&mut stream, deadline)

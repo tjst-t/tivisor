@@ -269,9 +269,14 @@ impl Allowed {
 
     /// Also allows what stops a vCPU ([`crate::stop`]).
     pub(crate) fn add_stops(&mut self) {
+        self.add_signal(libc::SIGUSR1);
+    }
+
+    /// Also allows this signal to a thread of this process.
+    pub(crate) fn add_signal(&mut self, signal: libc::c_int) {
         let this_process = Argument::Is(0, std::process::id());
-        let stop = Argument::Is(2, libc::SIGUSR1 as u32);
-        self.add(libc::SYS_tgkill, [this_process, stop]);
+        let signal = Argument::Is(2, signal as u32);
+        self.add(libc::SYS_tgkill, [this_process, signal]);
     }
 
     /// Also allows what a [`MachineHandle`](crate::machine::MachineHandle) needs.

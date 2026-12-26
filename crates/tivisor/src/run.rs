@@ -12,9 +12,10 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{self, ExitCode};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::process::ExitCode;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor::address_map::{AddressMap, LayoutError};
@@ -22,11 +23,10 @@ use tivisor::api::{self, Server, SocketFile, new_instance};
 use tivisor::control::{Event, ResetReason};
 use tivisor::firmware::Firmware;
 use tivisor::host::{Host, HostError};
-use tivisor::isolation::{Isolation, IsolationStatus, Uses};
+use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::{BootError, Kernel};
-use tivisor::machine::{BootSource, Config, End, Machine, MachineError, MachineHandle};
+use tivisor::machine::{BootSource, Config, Machine, MachineError};
 use tivisor::on_panic;
-use tivisor::seccomp::{self, Allowed};
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci};
@@ -37,10 +37,12 @@ use crate::nic::NicArgument;
 use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
 use crate::preparation::{self, ArgumentFile};
-use crate::signals::{self, EndSignals};
+use crate::signals::EndSignals;
 
+mod end;
 mod status;
-use status::{Sequence, Source};
+use end::{Interruption, Outcome, handle_signals, lock};
+use status::Source;
 
 #[cfg(test)]
 pub(crate) mod defects;
@@ -49,24 +51,7 @@ pub(crate) mod defects;
 const EXIT_NOT_STARTED: u8 = 1;
 /// Exit code when the VM started and could not continue, and when this program has a defect.
 const EXIT_FAILED: u8 = 3;
-/// Added to the number of the signal that ended the VM, as shells do.
-const EXIT_SIGNAL: i32 = 128;
 
-/// How long the process waits for the receiver of the output after the VM has ended.
-const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
-/// The same for its own messages.
-const MESSAGE_TIMEOUT: Duration = Duration::from_secs(2);
-/// The same for the messages if the user does not want to wait.
-const SIGNAL_TIMEOUT: Duration = Duration::from_secs(1);
-/// After a signal, a receiver that takes nothing for this time is not waited for any longer.
-const OUTPUT_PATIENCE: Duration = Duration::from_secs(1);
-/// How long the guest may take to turn its power off after a signal.
-const POWER_OFF_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often the power button is tried again, and how late the end of that time can be noticed.
-const POWER_OFF_INTERVAL: Duration = Duration::from_millis(100);
-/// The same signal within this time is not a second one. `timeout`, for example, sends each
-/// signal to its child and then to the whole process group.
-const REPEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// A guest can restart as often as it likes, so this is reported at most this often.
 const RESET_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -596,262 +581,6 @@ fn describe_host(error: &HostError) -> String {
     format!("{error}\nhint: {advice}")
 }
 
-/// What the thread for signals and the main thread share.
-#[derive(Default)]
-struct Interruption {
-    machine: Option<MachineHandle>,
-    /// Why there is no VM, and will not be one.
-    failure: Option<String>,
-    /// What applies to the process now.
-    isolation: IsolationStatus,
-    /// Counts the events of the VM.
-    sequence: Sequence,
-    /// The guest can write to a disk, so it gets time to do that before the end.
-    asks_guest: bool,
-    /// What the first signal has asked the guest for.
-    request: Option<PowerOffRequest>,
-    /// The signal that ended the VM without asking the guest, or after the guest has not
-    /// reacted.
-    signal: Option<libc::c_int>,
-    /// The exit code, once it is known. The reason is then already among the messages.
-    code: Option<u8>,
-    /// The main thread has panicked, which is more important than everything else. It can hold
-    /// the lock at that moment, so this does not need it.
-    panicked: Arc<AtomicBool>,
-}
-
-/// The guest was asked to turn its power off.
-struct PowerOffRequest {
-    /// The reason, and when it came.
-    signal: libc::c_int,
-    since: Instant,
-    /// Which VM knows about it, as its number of resets. After a reset, the guest has to be
-    /// asked again.
-    asked: Option<u64>,
-    /// Nobody waits for the guest any more.
-    is_over: bool,
-}
-
-impl PowerOffRequest {
-    fn new(signal: libc::c_int, now: Instant) -> Self {
-        Self {
-            signal,
-            since: now,
-            asked: None,
-            is_over: false,
-        }
-    }
-
-    /// Whether this signal is only another one for the same request.
-    fn is_repeated(&self, signal: libc::c_int, now: Instant) -> bool {
-        signal == self.signal && now.saturating_duration_since(self.since) < REPEAT_INTERVAL
-    }
-
-    /// Asks the guest if necessary. `ask` returns which VM knows about it, if there is one.
-    /// Returns true instead if the guest had enough time. A reset does not give it more.
-    fn is_late(&mut self, now: Instant, resets: u64, ask: impl FnOnce() -> Option<u64>) -> bool {
-        if now.saturating_duration_since(self.since) >= limit(POWER_OFF_TIMEOUT) {
-            return true;
-        }
-        if self.asked != Some(resets) {
-            self.asked = ask();
-        }
-        false
-    }
-}
-
-/// One of the times above. Some tests need more, because the host can be busy.
-fn limit(timeout: Duration) -> Duration {
-    #[cfg(test)]
-    if defects::is_patient() {
-        return crate::test_process::TIMEOUT;
-    }
-    timeout
-}
-
-impl Interruption {
-    /// Ends the VM, or asks the guest to do that. If there is no VM, it ends already, or the
-    /// guest was asked before, the user does not want to wait any longer: returns the exit code
-    /// with which the process has to end now.
-    fn signal(&mut self, signal: libc::c_int, messages: &Output) -> Option<i32> {
-        let now = Instant::now();
-        let request = self.request.as_ref();
-        if request.is_some_and(|request| request.is_repeated(signal, now)) {
-            return None;
-        }
-        if self.panicked.load(Ordering::SeqCst) {
-            // The message about the panic itself may come too late.
-            messages.message("error: the main thread panicked");
-            return Some(EXIT_FAILED.into());
-        }
-        if self.code.is_none()
-            && let Some(machine) = &self.machine
-            && let Some(result) = machine.result()
-            && result != Ok(End::Requested)
-        {
-            // The threads of the VM may still end, which can take long.
-            self.code = Some(report_end(machine, result, None, messages));
-        }
-        if let Some(code) = self.code {
-            return Some(code.into());
-        }
-        if let Some(first) = self.signal {
-            return Some(EXIT_SIGNAL + first);
-        }
-        if let Some(request) = &self.request {
-            let name = signals::name(request.signal);
-            messages.message(&format!(
-                "{name} ended the VM, without waiting for the guest"
-            ));
-            return Some(EXIT_SIGNAL + request.signal);
-        }
-        let Some(machine) = &self.machine else {
-            return Some(EXIT_SIGNAL + signal);
-        };
-        // A guest that has not run has nothing to lose.
-        if self.asks_guest && machine.has_started() {
-            messages.message(&format!(
-                "{}: waiting up to {} seconds for the guest to turn its power off; a second \
-                 signal ends the VM at once, but if it is the same one, only after {} second",
-                signals::name(signal),
-                limit(POWER_OFF_TIMEOUT).as_secs(),
-                REPEAT_INTERVAL.as_secs()
-            ));
-            self.request = Some(PowerOffRequest::new(signal, now));
-            self.ask_guest(messages);
-            return None;
-        }
-        machine.end();
-        self.signal = Some(signal);
-        None
-    }
-
-    /// Whether the guest still has time to turn its power off.
-    fn is_waiting(&self) -> bool {
-        self.request.as_ref().is_some_and(|r| !r.is_over)
-    }
-
-    /// Continues with the request to the guest.
-    fn ask_guest(&mut self, messages: &Output) {
-        let (Some(machine), Some(request)) = (&self.machine, &mut self.request) else {
-            return;
-        };
-        if request.is_over {
-            return;
-        }
-        let has_panicked = self.panicked.load(Ordering::SeqCst);
-        if has_panicked || self.code.is_some() || machine.result().is_some() {
-            // The VM or the process ends already.
-            request.is_over = true;
-            return;
-        }
-        let resets = machine.reset_statistics().count;
-        // An error means that this VM does not react yet, or that another one follows.
-        let ask = || machine.ask_to_turn_off().ok();
-        if request.is_late(Instant::now(), resets, ask) {
-            messages.message(&format!(
-                "warning: the guest did not turn its power off within {} seconds",
-                limit(POWER_OFF_TIMEOUT).as_secs()
-            ));
-            machine.end();
-            self.signal = Some(request.signal);
-            request.is_over = true;
-        }
-    }
-}
-
-fn lock(interruption: &Mutex<Interruption>) -> MutexGuard<'_, Interruption> {
-    interruption.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Tells the user how the VM has ended. Returns the exit code. `signal` is the one that asked
-/// for the end, if there was one.
-fn report_end(
-    machine: &MachineHandle,
-    result: Result<End, String>,
-    signal: Option<libc::c_int>,
-    messages: &Output,
-) -> u8 {
-    let (code, end) = match result {
-        Ok(End::PoweredOff) => (0, None),
-        // The process ends now, and with it what is left of the VM.
-        Err(e) if machine.has_powered_off() => {
-            let end =
-                format!("warning: the power of the VM is off, but its end is not complete: {e}");
-            (0, Some(end))
-        }
-        Ok(End::Requested) => {
-            // Nothing else asks for this.
-            let signal = signal.unwrap_or(libc::SIGTERM);
-            let end = format!("{} ended the VM", signals::name(signal));
-            // Both are smaller than 128.
-            ((EXIT_SIGNAL + signal) as u8, Some(end))
-        }
-        Err(e) if !machine.has_started() => {
-            let end = format!("error: cannot start the VM: {e}");
-            (EXIT_NOT_STARTED, Some(end))
-        }
-        Err(e) => {
-            let end = format!("error: the VM cannot continue: {e}");
-            (EXIT_FAILED, Some(end))
-        }
-    };
-    let resets = machine.reset_statistics();
-    if resets.count > 0 {
-        messages.message(&format!("the VM was restarted {} times", resets.count));
-    }
-    if let Some(fault) = resets.last_triple_fault {
-        messages.message(&format!("the last triple fault: {fault}"));
-    }
-    if let Some(end) = end {
-        messages.message(&end);
-    }
-    code
-}
-
-/// Passes the signals to [`Interruption::signal`]. Removes `socket` if that ends the process.
-fn handle_signals(
-    signals: EndSignals,
-    messages: Output,
-    socket: Option<SocketFile>,
-) -> io::Result<Arc<Mutex<Interruption>>> {
-    let interruption = Arc::<Mutex<Interruption>>::default();
-    let shared = Arc::clone(&interruption);
-    let mut allowed = Allowed::common();
-    EndSignals::allow_wait(&mut allowed);
-    allowed.add_machine_handle();
-    allowed.add(libc::SYS_exit_group, []);
-    if socket.is_some() {
-        SocketFile::allow_remove(&mut allowed);
-    }
-    seccomp::spawn("signals", allowed, move || {
-        let mut is_waiting = false;
-        loop {
-            let signal = if is_waiting {
-                signals.wait_for(POWER_OFF_INTERVAL)
-            } else {
-                Some(signals.wait())
-            };
-            let mut shared = lock(&shared);
-            let Some(signal) = signal else {
-                shared.ask_guest(&messages);
-                is_waiting = shared.is_waiting();
-                continue;
-            };
-            if let Some(code) = shared.signal(signal, &messages) {
-                // The lock is held, so the VM cannot start any more.
-                if let Some(socket) = &socket {
-                    socket.remove();
-                }
-                messages.finish(limit(SIGNAL_TIMEOUT));
-                process::exit(code);
-            }
-            is_waiting = shared.is_waiting();
-        }
-    })?;
-    Ok(interruption)
-}
-
 /// Tells the user about events of the VM.
 fn report_events(messages: Output) -> impl FnMut(u64, Event) + Send {
     let mut last_reset: Option<Instant> = None;
@@ -940,6 +669,23 @@ fn describe_unknown(hidden: &HiddenFeatures) -> Option<String> {
             unknown.join(", ")
         )
     })
+}
+
+/// How long the process waits for the receiver of the output after the VM has ended.
+const OUTPUT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same for its own messages.
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(2);
+/// If somebody has asked for the end, a receiver that takes nothing for this time is not waited for
+/// any longer.
+const OUTPUT_PATIENCE: Duration = Duration::from_secs(1);
+
+/// One of the times for the end. Some tests need more, because the host can be busy.
+fn limit(timeout: Duration) -> Duration {
+    #[cfg(test)]
+    if defects::is_patient() {
+        return crate::test_process::TIMEOUT;
+    }
+    timeout
 }
 
 /// Creates the VM. The error is a message for the user.
@@ -1139,7 +885,7 @@ fn serve(listener: UnixListener, source: Source, messages: Output) -> io::Result
 /// `files` are those of the arguments. If one was not found, this reports it like other errors of
 /// the start, so that a signal does not hide it.
 fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
-    let signals = EndSignals::block();
+    let signals = EndSignals::block(arguments.api.is_some());
     let failed = |error: &dyn Display| {
         // The message can wait for a reader, and nothing has to be ended by a signal.
         signals.unblock();
@@ -1188,11 +934,18 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
         let interruption = handle_signals(signals, messages.clone(), removable)?;
         // It serves until the process ends.
         lock(&interruption).isolation = isolation.status();
-        let server = listener.map(|listener| {
-            let source = Source::new(arguments, new_instance()?, Arc::clone(&interruption));
-            serve(listener, source, messages.clone())
-        });
-        let server = server.transpose()?;
+        let server = match listener {
+            Some(listener) => {
+                let shared = Arc::clone(&interruption);
+                let source = Source::new(arguments, new_instance()?, shared, messages.clone());
+                // Together, so that the first request can already end the process.
+                let mut shared = lock(&interruption);
+                let server = serve(listener, source, messages.clone())?;
+                shared.replies = Some(server.replies());
+                Some(server)
+            }
+            None => None,
+        };
         io::Result::Ok((messages, backtraces, serial, interruption, server))
     };
     let (messages, backtraces, serial, interruption, _server) = match start() {
@@ -1202,6 +955,8 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
             return failed(&e);
         }
     };
+    #[cfg(test)]
+    defects::after_start(&interruption);
     let panicked = Arc::clone(&lock(&interruption).panicked);
     on_panic::set(move || panicked.store(true, Ordering::SeqCst));
     let run = || {
@@ -1215,27 +970,35 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
             &isolation,
         )
     };
-    // A panic has already caused a message, and a signal uses the same exit code.
-    let code = catch_unwind(AssertUnwindSafe(run)).unwrap_or(EXIT_FAILED);
-    if isolation.main_can_remove_socket() {
-        remove_socket();
+    let has_panicked = catch_unwind(AssertUnwindSafe(run)).is_err();
+    if has_panicked {
+        // There is already a message.
+        lock(&interruption).decide(Outcome::panicked());
     }
     backtraces.finish(limit(panics::BACKTRACE_TIMEOUT));
-    messages.finish(limit(MESSAGE_TIMEOUT));
-    code
+    let socket = socket.filter(|_| isolation.main_can_remove_socket());
+    #[cfg(test)]
+    defects::before_finish();
+    match end::finish(&interruption, socket.as_ref(), &messages, MESSAGE_TIMEOUT) {
+        Some(code) => code,
+        // The thread for signals already does that, and then ends the process.
+        None => loop {
+            thread::park();
+        },
+    }
 }
 
-/// Creates the VM and runs it until it ends. Returns the exit code. The reason and the warnings
-/// are then among the messages.
+/// Creates the VM and runs it until it ends. It is then decided how the process ends, and the reason
+/// and the warnings are among the messages.
 fn run_vm(
     arguments: &Arguments,
     files: Result<Files, String>,
     messages: &Output,
     backtraces: &Backtraces,
     serial: Output,
-    interruption: &Mutex<Interruption>,
+    interruption: &Arc<Mutex<Interruption>>,
     isolation: &Isolation,
-) -> u8 {
+) {
     let mut machine = match create(
         arguments,
         files,
@@ -1249,15 +1012,20 @@ fn run_vm(
         Err(e) => {
             // Together, so that a signal from now on does not change the result.
             let mut interruption = lock(interruption);
-            messages.message(&format!("error: cannot start the VM: {e}"));
-            interruption.code = Some(EXIT_NOT_STARTED);
-            interruption.failure = Some(without_advice(&e).into());
-            return EXIT_NOT_STARTED;
+            if !interruption.is_over() {
+                messages.message(&format!("error: cannot start the VM: {e}"));
+                interruption.decide(Outcome::not_created(without_advice(&e)));
+            }
+            return;
         }
     };
     let handle = machine.handle();
     {
         let mut interruption = lock(interruption);
+        if interruption.is_over() {
+            // Somebody did not want to wait for the VM.
+            return;
+        }
         interruption.machine = Some(handle.clone());
         interruption.asks_guest = arguments.disks.iter().any(|disk| !disk.read_only);
     }
@@ -1270,21 +1038,17 @@ fn run_vm(
     };
     #[cfg(test)]
     defects::before_report();
-    let (code, patience) = {
+    let patience = {
         let mut interruption = lock(interruption);
-        let signal = interruption.signal;
-        // After a signal, whoever stops the process does not wait for long. But the last output
-        // of a guest that turns its power off must not get lost if somebody reads it.
-        let patience = if signal.is_some() || interruption.request.is_some() {
-            OUTPUT_PATIENCE
-        } else {
-            OUTPUT_TIMEOUT
-        };
         // All of this is known before the wait for the output, during which the user can end
         // the process.
-        let code = report_end(&handle, result, signal, messages);
-        interruption.code = Some(code);
-        (code, patience)
+        interruption.report_end(&handle, result, messages);
+        // If somebody has asked for the end, whoever does that does not wait for long. But the last
+        // output of a guest that turns its power off must not get lost if somebody reads it.
+        match interruption.was_asked() {
+            true => OUTPUT_PATIENCE,
+            false => OUTPUT_TIMEOUT,
+        }
     };
 
     let lost = serial.finish_unless_stuck(limit(patience), limit(OUTPUT_TIMEOUT));
@@ -1293,7 +1057,6 @@ fn run_vm(
             "warning: {lost} bytes of the output of the guest were lost"
         ));
     }
-    code
 }
 
 #[cfg(test)]
@@ -1323,41 +1086,6 @@ mod tests {
             text.contains("not know them: CPUID 0x1.0x0 ECX: 0x00010000. The VM works"),
             "{text}"
         );
-    }
-
-    /// The product waits as long as the documentation says.
-    #[test]
-    fn a_restart_does_not_give_the_guest_more_time() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let mut request = PowerOffRequest::new(libc::SIGTERM, start);
-        // Not enabled yet.
-        assert!(!request.is_late(at(0), 0, || None));
-        assert!(!request.is_late(at(100), 0, || Some(0)));
-        let asked = || panic!("this VM knows it already");
-        assert!(!request.is_late(at(20_000), 0, asked));
-        // The restart is not complete, and then it is.
-        assert!(!request.is_late(at(20_100), 1, || None));
-        assert!(!request.is_late(at(20_200), 1, || Some(1)));
-        assert!(!request.is_late(at(29_999), 1, asked));
-        assert!(request.is_late(at(30_000), 1, asked));
-        assert!(request.is_late(at(30_000), 2, asked));
-    }
-
-    #[test]
-    fn the_same_signal_counts_again_after_a_second() {
-        let start = Instant::now();
-        let request = PowerOffRequest::new(libc::SIGTERM, start);
-        for (signal, ms, expected) in [
-            (libc::SIGTERM, 0, true),
-            (libc::SIGTERM, 999, true),
-            (libc::SIGTERM, 1000, false),
-            (libc::SIGINT, 0, false),
-            (libc::SIGINT, 999, false),
-        ] {
-            let now = start + Duration::from_millis(ms);
-            assert_eq!(request.is_repeated(signal, now), expected, "{signal} {ms}");
-        }
     }
 
     /// Less RAM would not help.

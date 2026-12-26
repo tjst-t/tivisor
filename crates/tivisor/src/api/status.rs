@@ -24,6 +24,15 @@ pub trait Operator {
 
     /// What the VM is doing now.
     fn status(&self) -> Status;
+
+    /// Ends the VM and the process without asking the guest. If they end already, this changes
+    /// nothing. The process waits for a short time until the reply is sent ([`Replies`]).
+    ///
+    /// To ask another thread for the end of the process, this may send it [`END_SIGNAL`].
+    ///
+    /// [`Replies`]: super::Replies
+    /// [`END_SIGNAL`]: super::END_SIGNAL
+    fn terminate(&self);
 }
 
 /// A name for [`Operator::instance`] that no other process has.
@@ -44,6 +53,11 @@ pub struct Status {
     /// Whether a signal has asked the guest to turn its power off, and the process still waits for
     /// that.
     pub is_shutting_down: bool,
+    /// Whether it is decided how the process ends. Whatever the VM still does has no effect on that.
+    pub is_over: bool,
+    /// Why the process ends, if the VM does not know it: it could not be created, or the process has
+    /// a defect.
+    pub error: Option<String>,
     /// Bytes.
     pub ram: u64,
     /// The names of the devices by their PCI slot, for example `disks/disk0`. Others are not
@@ -56,10 +70,8 @@ pub struct Status {
 /// The VM of a [`Status`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Vm {
-    /// The process still reads the files and creates the VM.
+    /// There is none yet. If the process is over, there will not be one.
     Creating,
-    /// This failed, and the process ends. The text tells why.
-    NotCreated(String),
     /// It exists.
     Created(MachineStatus),
 }
@@ -78,7 +90,6 @@ impl Status {
     pub(super) fn summary(&self) -> Summary {
         let (state, activity, boot) = match &self.vm {
             Vm::Creating => ("creating", None, 0),
-            Vm::NotCreated(_) => ("ended", None, 0),
             Vm::Created(vm) => {
                 let state = match vm.state {
                     VmState::NotStarted => "creating",
@@ -103,6 +114,11 @@ impl Status {
                 (state, activity, vm.boot)
             }
         };
+        let (state, activity) = match &self.error {
+            _ if self.is_over || state == "ended" => ("ended", None),
+            Some(_) => (state, Some("ending")),
+            None => (state, activity),
+        };
         Summary {
             state,
             activity,
@@ -120,13 +136,15 @@ impl Status {
     pub(super) fn write(&self, instance: &str, to: ValueWriter<'_>) {
         let vm = match &self.vm {
             Vm::Created(vm) => Some(vm),
-            Vm::Creating | Vm::NotCreated(_) => None,
+            Vm::Creating => None,
         };
+        // Until the process has ended, there can still be something of it.
+        let alive = vm.filter(|_| !self.is_over);
         to.object(|status| {
             status.member("instance").string(instance);
             self.summary().write(status.member("summary"));
             status.member("vcpus").array(|vcpus| {
-                for vcpu in vm.iter().flat_map(|vm| &vm.vcpus) {
+                for vcpu in alive.iter().flat_map(|vm| &vm.vcpus) {
                     vcpus.element().object(|object| {
                         object.member("id").integer(vcpu.vcpu);
                         object.member("thread").integer(vcpu.thread);
@@ -135,7 +153,7 @@ impl Status {
             });
             status.member("ram_bytes").integer(self.ram);
             status.member("devices").array(|devices| {
-                for (slot, health) in vm.iter().flat_map(|vm| &vm.devices) {
+                for (slot, health) in alive.iter().flat_map(|vm| &vm.devices) {
                     let Some((_, name)) = self.names.iter().find(|(s, _)| s == slot) else {
                         continue;
                     };
@@ -150,12 +168,9 @@ impl Status {
             // The reasons against a save follow together with that method (#71).
             status.member("blockers").array(|_| {});
             write_isolation(&self.isolation, status.member("isolation"));
-            match &self.vm {
-                Vm::NotCreated(error)
-                | Vm::Created(MachineStatus {
-                    error: Some(error), ..
-                }) => status.member("error").shortened(one_line(error), ERROR),
-                Vm::Creating | Vm::Created(_) => {}
+            let error = vm.and_then(|vm| vm.error.as_ref());
+            if let Some(error) = self.error.as_ref().or(error) {
+                status.member("error").shortened(one_line(error), ERROR);
             }
         });
     }

@@ -13,6 +13,9 @@ use super::directory::Directory;
 use super::power_off::Files;
 use super::*;
 
+/// Lets a thread make the call. The product does not use it.
+const SIGNAL: libc::c_int = libc::SIGHUP;
+
 /// The test below that is the process.
 const PROCESS: &str = "run::defects::lists::process_with_lists";
 /// The files with the name of the thread and the call.
@@ -231,7 +234,7 @@ impl Before {
 fn call_on(task: &Task) -> i64 {
     RESULT.store(NO_RESULT, Ordering::SeqCst);
     // SAFETY: the call has no memory operand.
-    let sent = unsafe { libc::syscall(libc::SYS_tgkill, process::id(), task.id, libc::SIGUSR2) };
+    let sent = unsafe { libc::syscall(libc::SYS_tgkill, process::id(), task.id, SIGNAL) };
     assert_eq!(sent, 0);
     let start = Instant::now();
     loop {
@@ -258,10 +261,7 @@ fn process_with_lists() {
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = make_call as extern "C" fn(libc::c_int) as usize;
         action.sa_flags = libc::SA_RESTART;
-        assert_eq!(
-            libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut()),
-            0
-        );
+        assert_eq!(libc::sigaction(SIGNAL, &action, std::ptr::null_mut()), 0);
     }
     // SAFETY: the call has no preconditions.
     let main = unsafe { libc::gettid() };
@@ -307,8 +307,6 @@ fn process_with_lists() {
     });
     process::exit(exit_code_of(arguments).into());
 }
-
-machine_code!(only_wait, "2: hlt", "jmp 2b");
 
 /// What one process does.
 #[derive(Debug, Default)]

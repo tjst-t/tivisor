@@ -173,7 +173,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | メイン（VM の作成、リセット） | `memfd_create`、`ftruncate`、`fcntl`（`F_ADD_SEALS`）、`mmap`（RAM の memfd と vCPU の記述子）、`madvise`（2 MiB ページ、先に確保、コアダンプから除く）、`eventfd2`、`epoll_create1`、`epoll_ctl`、`clone3` と `clone`、`getpid`、`seccomp`（新しいスレッドの側）、`ioctl`（VM と vCPU の作成と設定、`PAGEMAP_SCAN`）、`pread64`、`read`（長さ 8） | |
 | メイン（実行中の制御、終了） | `clone3` と `clone`、`tgkill`（vCPU への通知）、`exit_group`、`ioctl`（`KVM_IOEVENTFD`、`KVM_CHECK_EXTENSION`）、`write`（出力）。`--api` のときは `lstat` と `unlink`（2.2） | 保留した割り込みの送信（下の説明） |
 | `api`、`api-close` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり。`api-close` は共通だけ | |
-| `api-control` | 共通だけ | `getpid`、`tgkill`（SIGUSR1）、`ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。状態を読むだけでは使わない。VM が同時に終わると、装置を片付けることがある。それも、この一覧でできる（テストで確認） |
+| `api-control` | 共通だけ。終了では、`getpid` と `tgkill`（SIGUSR1 で vCPU を止める。VM がなければ、SIGUSR2 で `signals` に頼む） | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。状態を読むだけでは使わない。VM が同時に終わると、装置を片付けることがある。それも、この一覧でできる（テストで確認） |
 | `vcpu-N`（実行） | `ioctl`（`KVM_RUN`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`、異常のときの `KVM_GET_REGS` と `KVM_GET_SREGS`）、`getpid`、`tgkill`（SIGUSR1）、`rt_sigaction` | |
 | `vcpu-N`（一時停止、保存） | `ioctl`（`KVM_KVMCLOCK_CTRL`、`KVM_CHECK_EXTENSION`、`KVM_GET_DEVICE_ATTR` と、状態を取得する `KVM_GET_REGS`、`KVM_GET_SREGS2`、`KVM_GET_MSRS`、`KVM_GET_LAPIC`、`KVM_GET_MP_STATE`、`KVM_GET_VCPU_EVENTS`、`KVM_GET_DEBUGREGS`、`KVM_GET_XCRS`、`KVM_GET_XSAVE2`、`KVM_GET_NESTED_STATE`） | |
 | メイン（復元する VM だけ） | `fstat`、`lseek`、`preadv`（RAM のファイル）、`ioctl`（`KVM_SET_SREGS2`、`KVM_SET_MP_STATE`、`KVM_SET_XSAVE`、`KVM_SET_XCRS`、`KVM_SET_DEBUGREGS`、`KVM_SET_VCPU_EVENTS`、`KVM_SET_TSC_KHZ`） | |
@@ -217,7 +217,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `mmap`、`mprotect` | 実行可能にする指定（`PROT_EXEC`）を拒否する。制限の後に使っている箇所は、実測になかった |
 | `clone` | `CLONE_THREAD` があり、C ライブラリがスレッドを作るときに使うもののほかに、フラグがないときだけ。プロセスは作れない。ほかの必須のフラグは、カーネルが調べる |
 | `clone3` | `ENOSYS` を返す。引数がメモリにあり、フィルターでは調べられない。glibc は `clone` に切り替える（試作で確認） |
-| `tgkill` | 自分のプロセスだけ。`kill` は許可しない |
+| `tgkill` | 自分のプロセスだけ。シグナルは SIGABRT と SIGUSR1、`--api` のときは SIGUSR2 も。`kill` は許可しない |
 | `prctl` | スレッドの名前、メモリの名前、`PR_SET_NO_NEW_PRIVS` だけ |
 | `seccomp` | フラグなしでフィルターを足すことだけ |
 | `read` | 長さが 8 のときだけ。通知（eventfd）を読む |
@@ -244,7 +244,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | メイン | プロセス全体の一覧だけ。VM を作るので、狭くできない |
 | `api` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり |
 | `api-close` | 共通の一覧だけ |
-| `api-control` | 共通の一覧に、`getpid`、`tgkill`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING` を足す。電源ボタンとリセットを作る #149 で、残りを決める。`exit_group` と、ソケットを消す呼び出しは入れない（2.2） |
+| `api-control` | 共通の一覧に、`getpid`、`tgkill`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING` を足す。`tgkill` のシグナルは、SIGUSR1 と、`signals` に終了を頼む SIGUSR2 である。電源ボタンとリセットを作る #149 で、残りを決める。`exit_group` と、ソケットを消す呼び出しは入れない（2.2） |
 | `api-operation` | `api-control` の一覧に、保存の書き出しに使う `fstat`（C ライブラリの `fstat()` は、版によって `newfstatat` を呼ぶとされるので、`SYS_fstat` を直接呼ぶ）、`fcntl`（`F_GETFL`）、`lseek`、位置を指定した読み書き、`ftruncate`、`fsync`、`fdatasync` を足す。まだ実装がないので、#76 で実測して決める |
 
 ### 4.4 フィルターの負担

@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use tivisor::api::{Operator, Status, Vm};
 use tivisor::control::Event;
 
-use super::{Arguments, Interruption, RNG_SLOT, lock};
+use super::end::{Interruption, lock};
+use super::{Arguments, RNG_SLOT};
+use crate::output::Output;
 
 /// The number of the last event.
 #[derive(Clone, Default)]
@@ -35,6 +37,7 @@ pub(super) struct Source {
     names: Vec<(u8, String)>,
     sequence: Sequence,
     interruption: Arc<Mutex<Interruption>>,
+    messages: Output,
     /// Called between the number of the last event and the state.
     #[cfg(test)]
     between: Option<Box<dyn Fn() + Send + Sync>>,
@@ -45,6 +48,7 @@ impl Source {
         arguments: &Arguments,
         instance: String,
         interruption: Arc<Mutex<Interruption>>,
+        messages: Output,
     ) -> Self {
         let (disks, nics) = (arguments.disks.len(), arguments.nics.len());
         let (disks, nics) = arguments.boot.assign_slots(disks, nics);
@@ -60,7 +64,24 @@ impl Source {
             names,
             sequence,
             interruption,
+            messages,
             #[cfg(test)]
+            between: None,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Source {
+    pub(super) fn for_test(interruption: Arc<Mutex<Interruption>>, messages: Output) -> Self {
+        let sequence = lock(&interruption).sequence.clone();
+        Self {
+            instance: String::new(),
+            ram: 0,
+            names: Vec::new(),
+            sequence,
+            interruption,
+            messages,
             between: None,
         }
     }
@@ -77,35 +98,51 @@ impl Operator for Source {
         if let Some(between) = &self.between {
             between();
         }
-        let (machine, failure, is_shutting_down, isolation) = {
+        let (machine, status) = {
             let shared = lock(&self.interruption);
-            (
-                shared.machine.clone(),
-                shared.failure.clone(),
-                shared.is_waiting(),
-                shared.isolation.clone(),
-            )
+            let status = Status {
+                sequence,
+                vm: Vm::Creating,
+                is_shutting_down: shared.is_waiting(),
+                is_over: shared.is_over(),
+                error: shared.error(),
+                ram: self.ram,
+                names: self.names.clone(),
+                isolation: shared.isolation.clone(),
+            };
+            (shared.machine.clone(), status)
         };
         // Without the lock, because a signal must not have to wait if this frees the devices.
-        let vm = match (machine, failure) {
-            (Some(machine), _) => Vm::Created(machine.status()),
-            (None, Some(error)) => Vm::NotCreated(error),
-            (None, None) => Vm::Creating,
-        };
-        Status {
-            sequence,
-            vm,
-            is_shutting_down,
-            ram: self.ram,
-            names: self.names.clone(),
-            isolation,
+        match machine {
+            Some(machine) => {
+                let mut vm = machine.status();
+                if machine.has_powered_off() {
+                    // Something of the VM is left, which is only a warning.
+                    vm.error = None;
+                }
+                Status {
+                    vm: Vm::Created(vm),
+                    ..status
+                }
+            }
+            None => status,
         }
+    }
+
+    fn terminate(&self) {
+        lock(&self.interruption).terminate(&self.messages);
+        #[cfg(test)]
+        super::defects::before_reply();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
+    use super::super::end::Outcome;
     use super::*;
+    use crate::output::{Format, Line};
 
     /// Whoever wants the events after the number of this status gets that one too. If the number
     /// was the new one, but the state the old one, nobody would tell about the change.
@@ -113,23 +150,19 @@ mod tests {
     fn an_event_during_the_answer_is_not_counted_yet() {
         let interruption = Arc::<Mutex<Interruption>>::default();
         let sequence = lock(&interruption).sequence.clone();
-        let count = Mutex::new(sequence.clone().count(|_, _| {}));
+        let count = Mutex::new(sequence.count(|_, _| {}));
         let shared = Arc::clone(&interruption);
-        let source = Source {
-            instance: String::new(),
-            ram: 0,
-            names: Vec::new(),
-            sequence,
-            interruption,
-            between: Some(Box::new(move || {
-                lock(&shared).failure = Some("new".into());
-                (count.lock().unwrap())(0, Event::Paused);
-            })),
-        };
+        let null = File::create("/dev/null").unwrap();
+        let messages = Output::new(null, Format::Raw, Line::default(), None).unwrap();
+        let mut source = Source::for_test(interruption, messages);
+        source.between = Some(Box::new(move || {
+            lock(&shared).decide(Outcome::not_created("new"));
+            (count.lock().unwrap())(0, Event::Paused);
+        }));
         for expected in 0..3 {
             let status = source.status();
             assert_eq!(status.sequence, expected);
-            assert!(matches!(status.vm, Vm::NotCreated(error) if error == "new"));
+            assert_eq!((status.is_over, status.error), (true, Some("new".into())));
         }
     }
 }

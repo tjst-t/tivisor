@@ -4,10 +4,12 @@ use std::mem::MaybeUninit;
 use std::ptr;
 use std::time::Duration;
 
+use tivisor::api::END_SIGNAL;
 use tivisor::seccomp::Allowed;
 
 /// SIGINT and SIGTERM, without those that the parent process told this one to ignore. A
-/// shell does that with SIGINT for commands in the background.
+/// shell does that with SIGINT for commands in the background. With the management API also
+/// [`END_SIGNAL`], with which that wakes the thread that waits for them.
 #[derive(Clone, Copy)]
 pub struct EndSignals(libc::sigset_t);
 
@@ -15,7 +17,7 @@ impl EndSignals {
     /// Blocks the signals, so that only [`Self::wait`] receives them.
     ///
     /// Threads inherit this. It must be called before the process starts any.
-    pub fn block() -> Self {
+    pub fn block(has_api: bool) -> Self {
         // `sigemptyset` may leave a part of the set as it is, so all of it is initialized
         // here.
         let mut set = MaybeUninit::zeroed();
@@ -30,6 +32,9 @@ impl EndSignals {
                 if action.sa_sigaction != libc::SIG_IGN {
                     libc::sigaddset(set.as_mut_ptr(), signal);
                 }
+            }
+            if has_api {
+                libc::sigaddset(set.as_mut_ptr(), END_SIGNAL);
             }
             libc::pthread_sigmask(libc::SIG_BLOCK, set.as_ptr(), ptr::null_mut());
             set.assume_init()
@@ -76,7 +81,7 @@ pub fn ignore_file_size_signal() {
     unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
 }
 
-/// The name of a signal that [`EndSignals::wait`] returns.
+/// The name of a signal that ends the VM.
 pub fn name(signal: libc::c_int) -> &'static str {
     match signal {
         libc::SIGINT => "SIGINT",

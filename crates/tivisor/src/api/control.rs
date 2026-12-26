@@ -5,28 +5,40 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, SendError, Sender};
 
-use super::request::{self, Question};
+use super::request::{self, Asked, Question};
 use super::status::{Operator, Summary};
 use crate::seccomp::{self, Allowed};
 use crate::virtio::Signal;
 
-/// A question, and the connection that waits for the answer. That one has no other question until
-/// then, so there are only a few at a time.
-struct Asked {
-    connection: usize,
-    question: Question,
-}
+/// The signal with which this thread may ask another one of the process to do something, see
+/// [`Operator::terminate`]. The process must not use it for anything else.
+///
+/// It is not a real-time signal, because the host refuses to send those when all processes of the
+/// user together have too many pending signals (`RLIMIT_SIGPENDING`).
+pub const END_SIGNAL: libc::c_int = libc::SIGUSR2;
 
-/// The reply for this connection, with the NUL byte at its end. `None` if there is none because of
-/// a defect. The connection has to be closed then.
+/// The connection that waits for the answer, and what it has asked. It has no other question until
+/// then, so there are only a few at a time.
+type Waiting = (usize, Asked);
+
+/// What follows for this connection.
 pub(super) struct Answered {
     pub(super) connection: usize,
-    pub(super) reply: Option<Vec<u8>>,
+    pub(super) reply: Reply,
+}
+
+pub(super) enum Reply {
+    /// With the NUL byte at its end.
+    Send(Vec<u8>),
+    /// The client does not want one.
+    Nothing,
+    /// There is none because of a defect, so the connection has to be closed.
+    Close,
 }
 
 /// Asks the thread. It ends when this is dropped.
 pub(super) struct Asking {
-    questions: Sender<Asked>,
+    questions: Sender<Waiting>,
     answers: Receiver<Answered>,
 }
 
@@ -35,25 +47,22 @@ pub(crate) fn allowed() -> Allowed {
     let mut allowed = Allowed::common();
     // The last use of a device can be here, which then gives back its interrupts.
     allowed.add_machine_handle();
+    allowed.add_signal(END_SIGNAL);
     allowed
 }
 
 impl Asking {
     /// Starts the thread. It sends the signal after each answer.
     pub(super) fn start(operator: Box<dyn Operator + Send>, signal: Signal) -> io::Result<Self> {
-        let (questions, asked) = mpsc::channel::<Asked>();
+        let (questions, asked) = mpsc::channel::<Waiting>();
         let (sender, answers) = mpsc::channel();
         seccomp::spawn("api-control", allowed(), move || {
             let mut answering = Answering {
                 operator,
                 last: None,
             };
-            for Asked {
-                connection,
-                question,
-            } in asked
-            {
-                let reply = answering.answer(question);
+            for (connection, asked) in asked {
+                let reply = answering.answer(&asked);
                 let answered = Answered { connection, reply };
                 if sender.send(answered).is_err() {
                     break;
@@ -65,12 +74,9 @@ impl Asking {
     }
 
     /// Fails if the thread has ended.
-    pub(super) fn ask(&self, connection: usize, question: Question) -> Result<(), Ended> {
-        let asked = Asked {
-            connection,
-            question,
-        };
-        self.questions.send(asked).map_err(|SendError(_)| Ended)
+    pub(super) fn ask(&self, connection: usize, asked: Asked) -> Result<(), Ended> {
+        let sent = self.questions.send((connection, asked));
+        sent.map_err(|SendError(_)| Ended)
     }
 
     /// The next answer that is ready.
@@ -90,16 +96,30 @@ struct Answering {
 }
 
 impl Answering {
-    fn answer(&mut self, question: Question) -> Option<Vec<u8>> {
+    fn answer(&mut self, asked: &Asked) -> Reply {
         // The panic hook tells the reason. The next request can still work.
         let result = catch_unwind(AssertUnwindSafe(|| {
+            let instance = self.operator.instance();
+            let refusal = asked.refusal(instance);
+            if refusal.is_none() && asked.question == Question::Terminate {
+                self.operator.terminate();
+            }
             let status = self.operator.status();
             self.last = Some(status.summary());
-            request::answer_question(question, self.operator.instance(), &status)
+            match refusal {
+                Some(refusal) => request::write_refusal(refusal, instance, &status),
+                None => request::answer_question(asked.question, instance, &status),
+            }
         }));
-        match result {
-            Ok(Ok(reply)) => Some(reply),
-            _ => request::write_internal_error(self.last.as_ref()?).ok(),
+        let reply = match (result, &self.last) {
+            (Ok(Ok(reply)), _) => Some(reply),
+            (_, Some(last)) => request::write_internal_error(last).ok(),
+            (_, None) => None,
+        };
+        match reply {
+            _ if !asked.wants_reply => Reply::Nothing,
+            Some(reply) => Reply::Send(reply),
+            None => Reply::Close,
         }
     }
 }

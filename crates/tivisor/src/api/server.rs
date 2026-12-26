@@ -5,11 +5,12 @@ use std::os::unix::net::UnixListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use std::{fmt, io, mem, ptr};
 
 use super::connection::{Connection, Limits, Next, SEND_FLAGS, Shared, is_temporary};
-use super::control::{Answered, Asking};
+use super::control::{Answered, Asking, Reply};
 use super::descriptors::{Closer, RECEIVE_FLAGS};
 use super::rate::Rate;
 use super::request;
@@ -74,8 +75,37 @@ pub(crate) fn add_calls(allowed: &mut Allowed) {
 /// The drop only asks the thread to end. It does not wait, because a client could delay that.
 pub struct Server {
     closing: Arc<AtomicBool>,
+    replies: Replies,
+}
+
+/// Lets the process end without losing replies.
+#[derive(Clone)]
+pub struct Replies {
+    awaiting: Sender<Awaiting>,
     wake: Signal,
 }
+
+impl fmt::Debug for Replies {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Replies").finish_non_exhaustive()
+    }
+}
+
+impl Replies {
+    /// Waits until the replies to all requests that the server has begun are sent, but not longer
+    /// than `timeout`. It continues to serve its clients, but nobody waits for later requests.
+    pub fn finish(&self, timeout: Duration) {
+        let (awaiting, is_done) = mpsc::channel();
+        // If the thread has ended already, or ends now, it drops this.
+        if self.awaiting.send(Awaiting(awaiting)).is_ok() {
+            self.wake.send();
+            let _ = is_done.recv_timeout(timeout);
+        }
+    }
+}
+
+/// Somebody waits until this is dropped.
+struct Awaiting(#[expect(dead_code, reason = "only its end matters")] Sender<()>);
 
 impl fmt::Debug for Server {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -86,11 +116,16 @@ impl fmt::Debug for Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
-        self.wake.send();
+        self.replies.wake.send();
     }
 }
 
 impl Server {
+    /// For the end of the process.
+    pub fn replies(&self) -> Replies {
+        self.replies.clone()
+    }
+
     /// Accepts connections of this user and of root on a socket that already listens.
     ///
     /// `on_failure` is called on the thread of the server if that cannot continue because of a
@@ -137,8 +172,10 @@ impl Server {
         let wake = Signal::new()?;
         let epoll = Epoll::new()?;
         epoll.change(wake.as_fd(), WAKE, 0, libc::EPOLLIN as u32)?;
+        let (awaiting, awaited) = mpsc::channel();
         let serving = Serving {
             closing: Arc::clone(&closing),
+            awaited,
             asking: Asking::start(operator, wake.clone())?,
             wake: wake.clone(),
             allowed_user: user,
@@ -160,7 +197,8 @@ impl Server {
                 on_failure();
             }
         })?;
-        Ok(Self { closing, wake })
+        let replies = Replies { awaiting, wake };
+        Ok(Self { closing, replies })
     }
 }
 
@@ -237,6 +275,8 @@ struct Client {
     next: Next,
     /// What `epoll` reports for it.
     events: u32,
+    /// Somebody waits for the reply that it has begun.
+    is_awaited: bool,
 }
 
 /// Whether the next connection can be accepted.
@@ -248,6 +288,7 @@ enum Accepts {
 
 struct Serving {
     closing: Arc<AtomicBool>,
+    awaited: Receiver<Awaiting>,
     asking: Asking,
     /// For `closing`, and for the answers of the other thread.
     wake: Signal,
@@ -262,6 +303,7 @@ struct Serving {
 
 impl Serving {
     fn run(mut self) {
+        let mut awaiting = None;
         while !self.closing.load(Ordering::Acquire) {
             let mut has_event = [false; MAX_CONNECTIONS];
             let mut is_connected = false;
@@ -272,7 +314,13 @@ impl Serving {
                     id => has_event[id as usize] = true,
                 }
             }
-            // After the signal was cleared, so that no answer is overlooked.
+            // After the signal was cleared, so that nothing is overlooked.
+            if let Ok(new) = self.awaited.try_recv() {
+                awaiting = Some(new);
+                for client in self.clients.iter_mut().flatten() {
+                    client.is_awaited = client.connection.is_answering();
+                }
+            }
             while let Some(answered) = self.asking.take_answer() {
                 self.pass_answer(answered);
             }
@@ -280,7 +328,15 @@ impl Serving {
                 self.serve(id, has_event);
             }
             self.accept(is_connected);
+            // At the end of a reply, there is a moment without the next one.
+            for client in self.clients.iter_mut().flatten() {
+                client.is_awaited &= client.connection.is_answering();
+            }
+            if !self.clients.iter().flatten().any(|c| c.is_awaited) {
+                awaiting = None;
+            }
         }
+        drop(awaiting);
     }
 
     /// How long nothing has to be done if there is no event.
@@ -342,14 +398,16 @@ impl Serving {
         let Some(client) = &mut self.clients[connection] else {
             return;
         };
+        let (limits, now) = (&self.shared.limits, Instant::now());
         match reply {
-            Some(reply) => {
-                let limits = &self.shared.limits;
-                client.connection.reply(reply, limits, Instant::now());
-                client.next = Next::Now;
+            Reply::Send(reply) => client.connection.reply(reply, limits, now),
+            Reply::Nothing => client.connection.continue_without_reply(limits, now),
+            Reply::Close => {
+                self.clients[connection] = None;
+                return;
             }
-            None => self.clients[connection] = None,
         }
+        client.next = Next::Now;
     }
 
     /// Accepts one connection, if there is one and it is time for it.
@@ -400,6 +458,7 @@ impl Serving {
                 connection: Connection::new(socket, &self.shared.limits, now),
                 next: Next::Now,
                 events: 0,
+                is_awaited: false,
             });
         }
     }

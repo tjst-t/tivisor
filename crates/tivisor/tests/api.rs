@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -277,8 +277,13 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 
 /// Runs `tivisor status`. Returns the exit code and the outputs.
 fn tivisor_status(socket: &Path, arguments: &[&str]) -> (Option<i32>, String, String) {
+    client("status", socket, arguments)
+}
+
+/// Runs a command that sends one request.
+fn client(command: &str, socket: &Path, arguments: &[&str]) -> (Option<i32>, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_tivisor"))
-        .args(["status", "--api"])
+        .args([command, "--api"])
         .arg(socket)
         .args(arguments)
         .stdin(Stdio::null())
@@ -698,6 +703,9 @@ fn without_the_argument_there_is_no_api() {
     let mut other = Vmm::start(&files.socket(), &files.kernel(tick()));
     other.wait_for_guest();
     assert!(other.descriptors() > descriptors);
+    // Nobody waits for this signal, so it does what it does to other programs.
+    vmm.signal(libc::SIGUSR2);
+    assert_eq!(vmm.wait().signal(), Some(libc::SIGUSR2));
 }
 
 /// The inode of a file that was removed can be used again. The one of the socket is not, also after
@@ -758,6 +766,8 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
         let (without, with) = match name {
             "GetCapabilities" => (r#"{"parameters":{"version":"#.into(), true),
             "GetStatus" => (r#"{"parameters":{"status":"#.into(), true),
+            // It would do what it says. With descriptors, it does not.
+            "Terminate" => (String::new(), true),
             _ => (error(format!("{SERVICE}.MethodNotImplemented")), false),
         };
         let with = match with {
@@ -777,6 +787,9 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
     }
     for (request, without, with) in &replies {
         for count in [0, 1, 4] {
+            if count == 0 && without.is_empty() {
+                continue;
+            }
             let sent = send_descriptors(&client, request, &files[..count]).unwrap();
             assert_eq!(sent, request.len());
             let reply = receive(&mut client).unwrap();
@@ -1074,4 +1087,281 @@ fn varlinkctl_can_use_the_api() {
         let (succeeded, _, errors) = varlinkctl(&["validate-idl", file.to_str().unwrap()]);
         assert!(succeeded, "{errors}");
     }
+}
+
+/// Runs `tivisor terminate`, which has to succeed. It can be repeated.
+#[track_caller]
+fn terminate(socket: &Path, arguments: &[&str]) {
+    let start = Instant::now();
+    let mut may_have_worked = false;
+    loop {
+        let (code, output, errors) = client("terminate", socket, arguments);
+        // A busy host can need longer than the command waits. The request can have an effect then,
+        // and the callers check how the process ends.
+        may_have_worked |= errors.contains("timed out");
+        if may_have_worked && !socket.exists() {
+            return;
+        }
+        if errors.contains("timed out") && start.elapsed() < TIMEOUT {
+            continue;
+        }
+        assert_eq!((code, &*output, &*errors), (Some(0), "", ""));
+        return;
+    }
+}
+
+const BY_API: &str = "tivisor: the VM was ended through the API\n";
+
+#[test]
+fn a_vm_can_be_ended_before_it_exists_while_it_runs_and_during_resets() {
+    for guest in [None, Some(tick()), Some(reset())] {
+        for isolation in ["on", "off"] {
+            let files = Directory::for_sockets();
+            let socket = files.socket();
+            let kernel = match guest {
+                Some(code) => files.kernel(code),
+                None => files.kernel_pipe(),
+            };
+            let isolation = PathBuf::from(format!("--isolation={isolation}"));
+            let arguments = ["--api".as_ref(), &*socket, &isolation];
+            let mut vmm = Vmm::start_with(&arguments, &socket, &kernel);
+            vmm.first_connection();
+            if guest.is_some() {
+                vmm.wait_for_guest();
+            }
+            terminate(&socket, &[]);
+            let code = vmm.wait().code();
+            let errors = vmm.errors();
+            assert_eq!(code, Some(0), "{errors}");
+            assert_eq!(errors.matches(BY_API).count(), 1, "{errors}");
+            assert!(!socket.exists());
+            // There is nobody any more.
+            let (code, _, errors) = client("terminate", &socket, &[]);
+            assert_eq!(code, Some(1), "{errors}");
+            assert!(!errors.contains("hint"), "{errors}");
+        }
+    }
+}
+
+#[test]
+fn only_the_process_with_this_instance_is_ended() {
+    let files = Directory::for_sockets();
+    let socket = files.socket();
+    let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
+    vmm.first_connection();
+    let status = vmm.status(&[]);
+    let mut lines = status.lines();
+    let instance = lines
+        .find_map(|line| line.strip_prefix("Instance:"))
+        .unwrap();
+    let instance = instance.trim();
+    let other: String = instance.chars().rev().collect();
+    assert_ne!(other, instance);
+    let start = Instant::now();
+    let (code, output, errors) = loop {
+        let result = client("terminate", &socket, &["--instance", &other]);
+        // As in `terminate`.
+        if !result.2.contains("timed out") || start.elapsed() > TIMEOUT {
+            break result;
+        }
+    };
+    assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+    assert_contains(&errors, &["the VM refuses the request: ", "OtherInstance"]);
+    vmm.wait_for_guest();
+    terminate(&socket, &["--instance", instance]);
+    assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
+}
+
+/// The request had no effect, or nobody knows.
+#[test]
+fn the_exit_code_tells_whether_the_vm_could_have_been_ended() {
+    let files = Directory::for_sockets();
+    let socket = files.socket();
+    let code = |arguments: &[&str]| client("terminate", &socket, arguments).0;
+    assert_eq!(code(&["--json"]), Some(2));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        receive(&mut client).unwrap()
+    });
+    let (code, _, errors) = client("terminate", &socket, &[]);
+    assert_eq!(code, Some(4));
+    assert_contains(
+        &errors,
+        &["the request was sent, but ", "\ntivisor: hint: "],
+    );
+    assert_contains(&server.join().unwrap(), &["Terminate"]);
+}
+
+/// Every process of the user can send the signal with which the API asks another thread.
+#[test]
+fn the_signal_of_the_api_alone_does_nothing() {
+    for has_vm in [false, true] {
+        let files = Directory::for_sockets();
+        let socket = files.socket();
+        let kernel = match has_vm {
+            true => files.kernel(tick()),
+            false => files.kernel_pipe(),
+        };
+        let mut vmm = Vmm::start(&socket, &kernel);
+        let mut client = vmm.first_connection();
+        for _ in 0..3 {
+            vmm.signal(libc::SIGUSR2);
+            // Until a thread has taken it.
+            vmm.wait_until("the signal is received", |vmm| {
+                let status = fs::read_to_string(vmm.proc("status")).unwrap();
+                let pending = status.lines().find_map(|line| line.strip_prefix("ShdPnd:"));
+                pending.unwrap().trim().bytes().all(|b| b == b'0')
+            });
+            check_info(&mut client);
+            if has_vm {
+                vmm.wait_for_guest();
+            }
+        }
+        vmm.signal(libc::SIGTERM);
+        assert_eq!(vmm.wait().code(), Some(143), "{}", vmm.errors());
+        assert!(!socket.exists());
+    }
+}
+
+/// With this limit, the host refuses to send real-time signals.
+#[test]
+fn a_process_can_be_ended_although_no_signal_may_be_pending() {
+    for has_vm in [false, true] {
+        let files = Directory::for_sockets();
+        let socket = files.socket();
+        let kernel = match has_vm {
+            true => files.kernel(tick()),
+            false => files.kernel_pipe(),
+        };
+        let mut command = Vmm::command(&["--api".as_ref(), &socket], &kernel);
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let prepare = move || {
+            // SAFETY: the limit is valid.
+            match unsafe { libc::setrlimit(libc::RLIMIT_SIGPENDING, &limit) } {
+                0 => Ok(()),
+                _ => Err(io::Error::last_os_error()),
+            }
+        };
+        // SAFETY: the closure only makes a system call, which is allowed between `fork` and `exec`.
+        unsafe { command.pre_exec(prepare) };
+        let mut vmm = Vmm::start_command(command, &socket);
+        vmm.first_connection();
+        if has_vm {
+            vmm.wait_for_guest();
+        }
+        terminate(&socket, &[]);
+        assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
+    }
+}
+
+/// The process does not wait for long for a client that does not read its replies.
+#[test]
+fn a_client_that_reads_nothing_does_not_delay_the_end() {
+    // On a busy host, everything can take longer.
+    let is_fast = (0..10).any(|_| {
+        let files = Directory::for_sockets();
+        let socket = files.socket();
+        let mut vmm = Vmm::start(&socket, &files.kernel_pipe());
+        let mut stuck = vmm.first_connection();
+        let describe = format!(
+            "{{\"method\":\"{SERVICE}.GetInterfaceDescription\",\
+             \"parameters\":{{\"interface\":\"{VM}\"}}}}\0"
+        );
+        // More than the socket can hold, but not more than is possible without a delay.
+        stuck.write_all(describe.repeat(45).as_bytes()).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        terminate(&socket, &[]);
+        assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
+        assert!(!socket.exists());
+        let took = start.elapsed();
+        println!("{took:?}");
+        // The limit is 1 second.
+        took < Duration::from_secs(5)
+    });
+    assert!(is_fast, "the process waits for the client");
+}
+
+/// After the guest has turned its power off, this takes 10 seconds.
+#[test]
+fn an_output_that_nobody_reads_does_not_delay_the_end_through_the_api() {
+    // On a busy host, everything can take longer.
+    let is_fast = (0..10).any(|_| {
+        let files = Directory::for_sockets();
+        let socket = files.socket();
+        let (_output, mut stdout) = io::pipe().unwrap();
+        // SAFETY: this only changes the size of the pipe, to one page.
+        let size = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
+        assert!(size > 0);
+        stdout.write_all(&vec![0; size as usize]).unwrap();
+        let process = Vmm::command(&["--api".as_ref(), &socket], &files.kernel(tick()))
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut vmm = Vmm {
+            process,
+            socket: socket.clone(),
+            printed: Arc::default(),
+        };
+        vmm.first_connection();
+        while !vmm.status(&[]).contains("running") {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The guest prints something.
+        thread::sleep(Duration::from_millis(200));
+        let start = Instant::now();
+        terminate(&socket, &[]);
+        assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
+        let took = start.elapsed();
+        let errors = vmm.errors();
+        println!("{took:?}: {errors}");
+        errors.contains("bytes of the output of the guest were lost")
+            && took < Duration::from_secs(8)
+    });
+    assert!(is_fast, "the process waits for the reader");
+}
+
+/// Signals and requests come at the same time, before and after the VM starts.
+#[test]
+fn everything_together_ends_the_process_once() {
+    let mut codes = [0; 3];
+    for i in 0..60 {
+        let files = Directory::for_sockets();
+        let socket = files.socket();
+        let mut vmm = Vmm::start(&socket, &files.kernel(reset()));
+        let mut clients = [0; 2].map(|_| vmm.first_connection());
+        // Between the first milliseconds, in which the VM is created, and many resets.
+        thread::sleep(Duration::from_micros(i * 500));
+        let process = vmm.process.id() as i32;
+        thread::scope(|scope| {
+            for client in &mut clients {
+                scope.spawn(|| {
+                    let request = request(&format!("{VM}.Terminate"));
+                    // The process can have ended before this.
+                    if let Ok(reply) = call(client, &request) {
+                        assert_contains(&reply, &["{\"parameters\":{\"summary\":"]);
+                    }
+                });
+            }
+            for signal in [libc::SIGTERM, libc::SIGINT] {
+                // SAFETY: nobody waits for the process before the end of this scope, so the ID is
+                // still its own.
+                scope.spawn(move || assert_eq!(unsafe { libc::kill(process, signal) }, 0));
+            }
+        });
+        let code = vmm.wait().code();
+        let errors = vmm.errors();
+        let place = [0, 130, 143].iter().position(|&c| Some(c) == code);
+        codes[place.unwrap_or_else(|| panic!("{code:?}: {errors}"))] += 1;
+        let by_api = errors.matches(BY_API).count();
+        assert_eq!(by_api, usize::from(code == Some(0)), "{errors}");
+        assert!(!socket.exists(), "{errors}");
+    }
+    println!("{codes:?}");
 }

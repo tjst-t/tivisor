@@ -36,6 +36,12 @@ fn a_test_does_not_wait_forever_for_its_client() {
 
 /// Gives one client this reply, and then closes the connection. Returns what the client does.
 fn receive<T>(reply: Vec<u8>, client: impl FnOnce(&Path) -> T) -> T {
+    let expected = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetStatus"}"#;
+    receive_for(expected, reply, client)
+}
+
+/// As `receive`, for a client that sends this request.
+fn receive_for<T>(expected: &str, reply: Vec<u8>, client: impl FnOnce(&Path) -> T) -> T {
     let directory = Directory::for_sockets();
     let path = directory.0.join("api");
     let listener = UnixListener::bind(&path).unwrap();
@@ -46,7 +52,6 @@ fn receive<T>(reply: Vec<u8>, client: impl FnOnce(&Path) -> T) -> T {
             socket.set_read_timeout(Some(TIMEOUT)).unwrap();
             let mut request = [0; 1024];
             let length = read(&socket, &mut request).unwrap();
-            let expected = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetStatus"}"#;
             assert_eq!(request[..length], terminated(expected));
             // The client may have seen enough.
             let _ = socket.write_all(&reply);
@@ -190,7 +195,9 @@ fn a_reply_that_is_too_large_is_not_read_to_its_end() {
     ] {
         // Long enough for a busy host: the reason must not be the time.
         let timeout = Duration::from_secs(600);
-        match receive(reply, |path| call_with_timeout(path, "GetStatus", timeout)) {
+        match receive(reply, |path| {
+            call_with_timeout(path, "GetStatus", |_| {}, timeout)
+        }) {
             Err(ClientError::Unknown(text)) => assert!(text.contains("it is too large"), "{text}"),
             result => panic!("{result:?}"),
         }
@@ -205,7 +212,7 @@ fn a_client_does_not_wait_forever() {
     let mut timeout = Duration::from_millis(50);
     // The kernel accepts it, and nobody answers.
     loop {
-        match call_with_timeout(&path, "GetStatus", timeout) {
+        match call_with_timeout(&path, "GetStatus", |_| {}, timeout) {
             Err(ClientError::Unknown(_)) => break,
             // On a busy host, the time can be over before that.
             Err(ClientError::NotSent(e)) if e.kind() == ErrorKind::TimedOut => timeout *= 2,
@@ -215,7 +222,7 @@ fn a_client_does_not_wait_forever() {
     // Nobody accepts any more.
     // SAFETY: the call has no memory operand.
     assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
-    match call_with_timeout(&path, "GetStatus", timeout) {
+    match call_with_timeout(&path, "GetStatus", |_| {}, timeout) {
         Err(ClientError::NotSent(e)) => assert_eq!(e.kind(), ErrorKind::TimedOut),
         result => panic!("{result:?}"),
     }
@@ -236,4 +243,27 @@ fn without_a_server_nothing_is_sent() {
         kind(&directory.0.join("a".repeat(200))),
         ErrorKind::InvalidInput
     );
+}
+
+#[test]
+fn the_client_can_end_the_vm() {
+    let good = answer_question(Question::Terminate, "00ff", &status(Vm::Creating)).unwrap();
+    for (instance, parameters) in [
+        (None, ""),
+        (Some("a\"b"), r#","parameters":{"instance":"a\"b"}"#),
+    ] {
+        let request =
+            format!(r#"{{"method":"io.github.tjst-t.tivisor.vm0.Terminate"{parameters}}}"#);
+        let send = |reply: &[u8]| {
+            receive_for(&request, reply.into(), |path| {
+                client::terminate(path, instance)
+            })
+        };
+        assert!(send(&good).is_ok());
+        for unknown in [&b""[..], b"{}\0", b"{\"parameters\":{\"summary\":{}}}\0"] {
+            assert!(matches!(send(unknown), Err(ClientError::Unknown(_))));
+        }
+        let refused = send(b"{\"error\":\"a.OtherInstance\"}\0");
+        assert!(matches!(refused, Err(ClientError::Refused(_))));
+    }
 }

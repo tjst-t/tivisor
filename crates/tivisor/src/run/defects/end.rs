@@ -1,0 +1,671 @@
+//! How the process ends, for each reason and each moment (10.1 in
+//! `docs/spec/02-management-api/02-vmm-socket.md`). The table there is the same as [`CASES`].
+//!
+//! The process waits much longer than usual, so nothing changes only because the host is busy.
+
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::net::UnixStream;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU32;
+
+use super::power_off::{Files, send, wait_for};
+use super::state::{add_socket, make_pipe, write_to_reader};
+use super::*;
+
+/// The test below that is the process.
+const PROCESS: &str = "run::defects::end::process_that_ends";
+/// The file with the name of the [`Moment`].
+const MOMENT: &str = "moment";
+
+static SHARED: OnceLock<Arc<Mutex<Interruption>>> = OnceLock::new();
+static PAUSES: AtomicBool = AtomicBool::new(false);
+static WAITS_IN_RESET: AtomicBool = AtomicBool::new(false);
+static MAIN_WAITS: AtomicBool = AtomicBool::new(false);
+static MAIN_IS_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// Waits until somebody has asked for the end. The test ends the process if this takes too long.
+fn wait_for_request() {
+    print_mark();
+    wait_until(Interruption::was_asked);
+}
+
+/// The test ends the process if this takes too long. The thread for signals may call this.
+fn wait_until(condition: impl Fn(&Interruption) -> bool) {
+    let shared = SHARED.get().unwrap();
+    while !condition(&lock(shared)) {
+        thread::park_timeout(Duration::from_millis(1));
+    }
+}
+
+pub(super) fn before_report() {
+    if MAIN_WAITS.load(Ordering::SeqCst) {
+        print_mark();
+        wait_until(Interruption::is_over);
+    }
+}
+
+pub(super) fn before_end_by_signal() {
+    if MAIN_IS_FIRST.load(Ordering::SeqCst) {
+        // The main thread also needs this if there is no VM yet.
+        while SHARED.get().is_none() {
+            thread::park_timeout(Duration::from_millis(1));
+        }
+        wait_until(Interruption::is_finishing);
+    }
+}
+
+/// The process has just begun to receive signals.
+pub(super) fn after_start(interruption: &Arc<Mutex<Interruption>>) {
+    let _ = SHARED.set(Arc::clone(interruption));
+}
+
+pub(super) fn before_start(interruption: &Arc<Mutex<Interruption>>) {
+    if !PAUSES.load(Ordering::SeqCst) {
+        return;
+    }
+    let machine = lock(interruption).machine.clone().unwrap();
+    thread::spawn(move || {
+        while !machine.has_started() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        machine.pause(TIMEOUT).unwrap();
+        print_mark();
+    });
+}
+
+/// The main thread adds the devices to a VM. The first one is there already if this is a reset.
+pub(super) fn in_vm() {
+    static VMS: AtomicU32 = AtomicU32::new(0);
+    if VMS.fetch_add(1, Ordering::SeqCst) == 1 && WAITS_IN_RESET.load(Ordering::SeqCst) {
+        wait_for_request();
+    }
+}
+
+#[test]
+#[ignore = "another test runs this"]
+fn process_that_ends() {
+    let Some(directory) = std::env::var_os(VARIABLE).map(PathBuf::from) else {
+        return;
+    };
+    IS_PATIENT.store(true, Ordering::SeqCst);
+    REPORTS_END.store(true, Ordering::SeqCst);
+    let moment = fs::read_to_string(directory.join(MOMENT)).unwrap();
+    MAIN_IS_FIRST.store(moment.ends_with("AndMainIsFirst"), Ordering::SeqCst);
+    let flag = match &*moment {
+        "EndingAndMainIsFirst" => Some(&MAIN_WAITS),
+        "Paused" => Some(&PAUSES),
+        "Resetting" => Some(&WAITS_IN_RESET),
+        "Ending" => Some(&STOP_BEFORE_REPORT),
+        "Decided" => Some(&STOP_BEFORE_FINISH),
+        _ => None,
+    };
+    if let Some(flag) = flag {
+        flag.store(true, Ordering::SeqCst);
+    }
+    // Without a VM, nothing else takes time before the end.
+    SLOW_REPLY.store(moment.starts_with("Creating"), Ordering::SeqCst);
+    let disk = directory.join("disk");
+    let disks = disk.exists().then_some(DiskArgument {
+        path: disk,
+        read_only: false,
+    });
+    let api = fs::read(directory.join("api")).unwrap();
+    let code = exit_code_of(Arguments {
+        api: Some(OsString::from_vec(api).into()),
+        disks: disks.into_iter().collect(),
+        nics: Vec::new(),
+        boot: Boot::Kernel {
+            kernel: directory.join("kernel"),
+            initramfs: None,
+            command_line: OsString::new(),
+        },
+        cpus: 2,
+        memory: 64 << 20,
+        allocation: RamAllocation::OnDemand,
+        identity: SystemIdentity::default(),
+        isolation: true,
+    });
+    process::exit(code.into());
+}
+
+machine_code!(
+    turn_off,
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
+machine_code!(
+    reset_once,
+    "mov al, 0xfe",
+    "out 0x64, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
+/// What the guest does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guest {
+    Waits,
+    TurnsOff,
+    Resets,
+    PanicsVcpu,
+    /// During a reset.
+    PanicsMain,
+    /// The same, but the thread stops while it drops its variables.
+    PanicsMainAndStops,
+}
+use Guest::{PanicsMain, PanicsMainAndStops, PanicsVcpu, Resets, TurnsOff, Waits};
+
+impl Guest {
+    fn code(self) -> &'static [u8] {
+        match self {
+            Waits => only_wait(),
+            TurnsOff => turn_off(),
+            Resets => reset_once(),
+            PanicsVcpu => panic_vcpu(),
+            PanicsMain => panic_main(),
+            PanicsMainAndStops => panic_main_and_stop(),
+        }
+    }
+}
+
+/// When the steps begin. The process stops there until they have an effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    /// The process waits for the content of the kernel.
+    Creating,
+    /// The VM runs, or ends by itself.
+    Running,
+    /// The same with a disk that the guest can write to.
+    RunningWithDisk,
+    Paused,
+    Resetting,
+    /// The VM has ended, or ends because of the steps. The main thread stops before it tells how, so
+    /// only a further signal ends the process.
+    Ending,
+    /// The same, but the main thread stops after that.
+    Decided,
+    /// Like [`Moment::Creating`], but the thread for signals waits before it ends the process, until
+    /// the main thread does that.
+    CreatingAndMainIsFirst,
+    /// The same for [`Moment::Ending`]. The main thread goes on when the end is decided.
+    EndingAndMainIsFirst,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// Then the API tells this state and activity. After the last step, the process can have ended
+    /// before that, so there is nothing to wait for.
+    Signal(libc::c_int, Option<&'static str>),
+    /// Then the reply has this state and activity, or the VM has already ended.
+    Terminate(&'static str),
+    /// The content of the kernel arrives, and is none.
+    WrongKernel,
+    /// The content of the kernel arrives.
+    RightKernel,
+}
+use Moment::{
+    Creating, CreatingAndMainIsFirst, Decided, Ending, EndingAndMainIsFirst, Paused, Resetting,
+    Running, RunningWithDisk,
+};
+use Step::{RightKernel, Signal, Terminate, WrongKernel};
+
+struct Case {
+    moment: Moment,
+    guest: Guest,
+    steps: &'static [Step],
+    code: i32,
+    /// The thread that ends the process.
+    by: &'static str,
+    /// The messages of the process.
+    messages: &'static [&'static str],
+}
+
+const INT: libc::c_int = libc::SIGINT;
+const TERM: libc::c_int = libc::SIGTERM;
+const ENDED: &str = r#""state":"ended","pause"#;
+const ENDING: &str = r#""state":"running","activity":"ending""#;
+const PAUSED_AND_ENDING: &str = r#""state":"paused","activity":"ending""#;
+const SHUTTING_DOWN: &str = r#""state":"running","activity":"shutting_down""#;
+const BY_API: &str = "the VM was ended through the API";
+const BY_TERM: &str = "SIGTERM ended the VM";
+const RESTARTED: &str = "the VM was restarted 1 times";
+const RESTARTS: &str = "the guest restarts the VM";
+
+const CASES: &[Case] = &[
+    case(Creating, Waits, &[Signal(TERM, None)], 143, "signals", &[]),
+    case(Creating, Waits, &[Signal(INT, None)], 130, "signals", &[]),
+    case(
+        Creating,
+        Waits,
+        &[Terminate(ENDED)],
+        0,
+        "signals",
+        &[BY_API],
+    ),
+    case(
+        Creating,
+        Waits,
+        &[WrongKernel],
+        1,
+        "main",
+        &["error: cannot start the VM: "],
+    ),
+    //
+    case(Running, TurnsOff, &[], 0, "main", &[]),
+    case(
+        Running,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(Running, Waits, &[Terminate(ENDING)], 0, "main", &[BY_API]),
+    case(Running, PanicsVcpu, &[], 3, "main", &[FAILED]),
+    // The guest does not react to the power button.
+    case(
+        RunningWithDisk,
+        Waits,
+        &[Terminate(ENDING)],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    case(
+        RunningWithDisk,
+        Waits,
+        &[Signal(TERM, Some(SHUTTING_DOWN)), Terminate(ENDING)],
+        143,
+        "main",
+        &["SIGTERM: waiting up to ", BY_TERM],
+    ),
+    case(
+        RunningWithDisk,
+        Waits,
+        &[Signal(TERM, Some(SHUTTING_DOWN)), Signal(INT, None)],
+        143,
+        "signals",
+        &[
+            "SIGTERM: waiting up to ",
+            "SIGTERM ended the VM, without waiting for the guest",
+        ],
+    ),
+    //
+    case(
+        Paused,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(
+        Paused,
+        Waits,
+        &[Terminate(PAUSED_AND_ENDING)],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    //
+    case(
+        Resetting,
+        Resets,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[RESTARTS, BY_TERM],
+    ),
+    case(
+        Resetting,
+        Resets,
+        &[Terminate(ENDING)],
+        0,
+        "main",
+        &[RESTARTS, BY_API],
+    ),
+    case(
+        Running,
+        PanicsMain,
+        &[],
+        3,
+        "main",
+        &[RESTARTS, MAIN_PANICKED],
+    ),
+    //
+    case(
+        Ending,
+        Waits,
+        &[Signal(TERM, Some(ENDED)), Signal(INT, None)],
+        143,
+        "signals",
+        &[],
+    ),
+    case(
+        Ending,
+        Waits,
+        &[Terminate(""), Signal(TERM, None)],
+        0,
+        "signals",
+        &[BY_API],
+    ),
+    case(
+        Ending,
+        Waits,
+        &[Terminate(""), Terminate(""), Signal(INT, None)],
+        0,
+        "signals",
+        &[BY_API],
+    ),
+    case(
+        Ending,
+        Waits,
+        &[
+            Signal(TERM, Some(ENDED)),
+            Terminate(ENDED),
+            Signal(INT, None),
+        ],
+        143,
+        "signals",
+        &[],
+    ),
+    case(
+        Ending,
+        TurnsOff,
+        &[Terminate(ENDED), Signal(TERM, None)],
+        0,
+        "signals",
+        &[],
+    ),
+    case(
+        Ending,
+        PanicsVcpu,
+        &[Terminate(ENDED), Signal(TERM, None)],
+        3,
+        "signals",
+        &[FAILED],
+    ),
+    // The main thread stops while it drops its variables.
+    case(
+        Running,
+        PanicsMainAndStops,
+        &[Terminate(ENDING), Signal(TERM, None)],
+        3,
+        "signals",
+        &[RESTARTS, MAIN_PANICKED, "error: the main thread panicked"],
+    ),
+    //
+    case(
+        Decided,
+        TurnsOff,
+        &[Terminate(ENDED), Signal(TERM, None)],
+        0,
+        "signals",
+        &[],
+    ),
+    case(
+        Decided,
+        Waits,
+        &[Terminate(""), Signal(TERM, None)],
+        0,
+        "signals",
+        &[BY_API],
+    ),
+    case(
+        Decided,
+        Waits,
+        &[
+            Signal(TERM, Some(ENDED)),
+            Terminate(ENDED),
+            Signal(INT, None),
+        ],
+        143,
+        "signals",
+        &[BY_TERM],
+    ),
+    case(
+        Decided,
+        PanicsVcpu,
+        &[Terminate(ENDED), Signal(TERM, None)],
+        3,
+        "signals",
+        &[FAILED],
+    ),
+    // Both threads want to end the process, and nothing is said or done twice.
+    case(
+        CreatingAndMainIsFirst,
+        Waits,
+        &[Terminate(ENDED), RightKernel],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    case(
+        CreatingAndMainIsFirst,
+        Waits,
+        &[Signal(TERM, Some(ENDED)), WrongKernel],
+        143,
+        "main",
+        &[],
+    ),
+    case(
+        EndingAndMainIsFirst,
+        Waits,
+        &[Terminate(""), Signal(TERM, None)],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    case(
+        EndingAndMainIsFirst,
+        PanicsVcpu,
+        &[Terminate(ENDED), Signal(TERM, None)],
+        3,
+        "main",
+        &[FAILED],
+    ),
+];
+const FAILED: &str = "error: the VM cannot continue: the thread of vCPU 0 panicked";
+const MAIN_PANICKED: &str =
+    "error in TiVisor: thread 'run::defects::end::process_that_ends' panicked";
+
+const fn case(
+    moment: Moment,
+    guest: Guest,
+    steps: &'static [Step],
+    code: i32,
+    by: &'static str,
+    messages: &'static [&'static str],
+) -> Case {
+    Case {
+        moment,
+        guest,
+        steps,
+        code,
+        by,
+        messages,
+    }
+}
+
+fn connect(socket: &Path) -> io::Result<BufReader<UnixStream>> {
+    let client = UnixStream::connect(socket)?;
+    client.set_read_timeout(Some(TIMEOUT))?;
+    Ok(BufReader::new(client))
+}
+
+/// An error if the process has ended before the reply.
+fn call(client: &mut BufReader<UnixStream>, method: &str) -> io::Result<String> {
+    let request = format!("{{\"method\":\"io.github.tjst-t.tivisor.vm0.{method}\"}}\0");
+    client.get_mut().write_all(request.as_bytes())?;
+    let mut reply = Vec::new();
+    client.read_until(0, &mut reply)?;
+    match reply.last() {
+        Some(0) => Ok(String::from_utf8(reply).unwrap()),
+        _ => Err(ErrorKind::UnexpectedEof.into()),
+    }
+}
+
+/// The same on a connection of its own.
+fn ask(socket: &Path, method: &str) -> io::Result<String> {
+    call(&mut connect(socket)?, method)
+}
+
+#[track_caller]
+fn wait_for_status(socket: &Path, expected: &str) {
+    let start = Instant::now();
+    loop {
+        let status = ask(socket, "GetStatus");
+        if status
+            .as_ref()
+            .is_ok_and(|status| status.contains(expected))
+        {
+            return;
+        }
+        assert!(start.elapsed() < TIMEOUT, "{expected}: {status:?}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn every_end_is_as_in_the_table() {
+    for (i, case) in CASES.iter().enumerate() {
+        check_case(i, case);
+    }
+}
+
+fn check_case(i: usize, case: &Case) {
+    let moment = case.moment;
+    let name = format!("{i}: {moment:?}, {:?}", case.steps);
+    let files = Files::new(&format!("end-{i}"), &boot::bzimage(case.guest.code()));
+    files.add(MOMENT, format!("{moment:?}").as_bytes());
+    if moment != RunningWithDisk {
+        fs::remove_file(files.0.join("disk")).unwrap();
+    }
+    let kernel = files.0.join("kernel");
+    if matches!(moment, Creating | CreatingAndMainIsFirst) {
+        files.replace("kernel", make_pipe);
+    }
+    let (_directory, socket) = add_socket(&files);
+    let (mut process, lines, errors) = files.start_test(PROCESS, false);
+    let wait_for_mark = || wait_for(&lines, MARK.trim_end());
+    // The guest does nothing, so the main thread only stops because of the first step.
+    let mut must_stop = false;
+    match (moment, case.guest) {
+        (Creating | CreatingAndMainIsFirst, _) => wait_for_status(&socket, r#""state":"creating""#),
+        // They end by themselves.
+        _ if case.steps.is_empty() => {}
+        (Paused | Resetting, _) | (_, PanicsMainAndStops) => wait_for_mark(),
+        (Ending | Decided | EndingAndMainIsFirst, Waits) => {
+            wait_for_status(&socket, r#""state":"running""#);
+            must_stop = true;
+        }
+        (Ending | Decided | EndingAndMainIsFirst, guest) => {
+            if guest == PanicsVcpu {
+                // The panic has its own.
+                wait_for_mark();
+            }
+            wait_for_mark();
+        }
+        _ => wait_for_status(&socket, r#""state":"running""#),
+    }
+    for step in case.steps {
+        match *step {
+            Signal(signal, expected) => {
+                send(&process, signal);
+                if let Some(expected) = expected {
+                    wait_for_status(&socket, expected);
+                }
+            }
+            Terminate(expected) => {
+                let reply = ask(&socket, "Terminate").unwrap_or_else(|e| panic!("{name}: {e}"));
+                let is_expected = reply.contains(expected) || reply.contains(ENDED);
+                assert!(is_expected, "{name}: {reply}");
+            }
+            WrongKernel => write_to_reader(&kernel, &[b'x'; 4096]),
+            RightKernel => {
+                write_to_reader(&kernel, &boot::bzimage(case.guest.code()));
+            }
+        }
+        if std::mem::take(&mut must_stop) {
+            wait_for_mark();
+        }
+    }
+    let code = process.wait().code();
+    let errors = errors.join().unwrap();
+    assert_eq!(code, Some(case.code), "{name}: {errors}");
+    assert!(!socket.exists(), "{name}: {errors}");
+    let mut left: Vec<_> = errors.lines().collect();
+    // Only one thread ends the process.
+    let by = format!("tivisor: {FINISHES}{}", case.by);
+    for expected in iter::once(&*by).chain(case.messages.iter().copied()) {
+        let index = left.iter().position(|line| line.contains(expected));
+        let index = index.unwrap_or_else(|| panic!("{name}: {expected:?} is missing: {errors}"));
+        left.remove(index);
+    }
+    // They depend on the host, or are not about the end.
+    let others = [
+        RESTARTED,
+        "as the test wants",
+        "thread 'vcpu-0' panicked at",
+        "hint: ",
+        "TiVisor runs as root",
+        "2 MiB page",
+    ];
+    left.retain(|line| !others.iter().any(|other| line.contains(other)));
+    assert_eq!(left, [""; 0], "{name}: {errors}");
+}
+
+/// The process ends with 0, so the status must not look like a failure. This takes 30 seconds, until
+/// the VM gives up the other vCPU.
+#[test]
+fn what_is_left_of_a_vm_without_power_is_no_error() {
+    let files = Files::new("left", &boot::bzimage(stop_after_power_off()));
+    files.add(MOMENT, b"Running");
+    let (_directory, socket) = add_socket(&files);
+    let (mut process, lines, errors) = files.start_test(PROCESS, false);
+    wait_for(&lines, MARK.trim_end());
+    let status = ask(&socket, "GetStatus").unwrap();
+    assert!(status.contains(ENDED), "{status}");
+    assert!(!status.contains("cannot end the VM"), "{status}");
+    send(&process, TERM);
+    let code = process.wait().code();
+    let errors = errors.join().unwrap();
+    assert_eq!(code, Some(0), "{errors}");
+    assert!(errors.contains("its end is not complete"), "{errors}");
+}
+
+/// Nobody reads the messages, so the process waits at its end, and the API can still tell why.
+#[test]
+fn the_status_tells_that_the_main_thread_has_panicked() {
+    let files = Files::new("main-panics", &boot::bzimage(panic_main()));
+    files.add(MOMENT, b"Running");
+    let (_directory, socket) = add_socket(&files);
+    let (_errors, full) = full_pipe();
+    let _process = Process::start(PROCESS, files.0.as_os_str(), Stdio::null(), full.into());
+    let start = Instant::now();
+    let mut client = loop {
+        match connect(&socket) {
+            Ok(client) => break client,
+            Err(e) => assert!(start.elapsed() < TIMEOUT, "{e}"),
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    // The socket is removed before that wait, so this needs a connection from before.
+    let mut status = String::new();
+    while !status.contains(ENDED) {
+        assert!(start.elapsed() < TIMEOUT, "{status}");
+        status = call(&mut client, "GetStatus").unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        status.contains(r#""error":"the main thread panicked""#),
+        "{status}"
+    );
+    // The VM knows how often it was reset, but it has no vCPU any more.
+    assert!(status.contains(r#""vcpus":[]"#), "{status}");
+    assert!(status.contains(r#""boot":1"#), "{status}");
+}

@@ -30,7 +30,8 @@ mod status;
 #[cfg(test)]
 mod tests;
 
-pub use server::Server;
+pub use control::END_SIGNAL;
 pub(crate) use server::add_calls;
+pub use server::{Replies, Server};
 pub use socket::{MAX_PATH, SocketFile, create_socket};
 pub use status::{Operator, Status, Vm, new_instance};

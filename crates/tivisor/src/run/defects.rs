@@ -24,11 +24,12 @@ mod boot;
 mod directory;
 #[path = "../../tests/common/efi.rs"]
 mod efi;
+mod end;
 mod lists;
 mod no_files;
 mod power_off;
+mod prepared;
 mod state;
-pub(super) use power_off::before_start;
 
 /// The guest reads these ports.
 const PORTS: u16 = 0x310;
@@ -55,6 +56,9 @@ const PATIENT_PROCESS: &str = "run::defects::patient_process_with_defects";
 const MARK: &str = "reached\n";
 const _: () = assert!(MARK.len() == 8);
 
+/// The message of [`finishes`], before the name of the thread.
+const FINISHES: &str = "test: the process is ended by ";
+
 static BLOCKED: AtomicBool = AtomicBool::new(false);
 static PANIC_IN_NEXT_VM: AtomicBool = AtomicBool::new(false);
 static STOP_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
@@ -64,6 +68,9 @@ static STOP_IN_HOOK: AtomicBool = AtomicBool::new(false);
 static IS_PATIENT: AtomicBool = AtomicBool::new(false);
 static FORBIDS_FILES: AtomicBool = AtomicBool::new(false);
 static SLOW_NAMES: AtomicBool = AtomicBool::new(false);
+static REPORTS_END: AtomicBool = AtomicBool::new(false);
+static STOP_BEFORE_FINISH: AtomicBool = AtomicBool::new(false);
+static SLOW_REPLY: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_VM: AtomicBool = AtomicBool::new(false);
 
 fn print_mark() {
@@ -78,9 +85,52 @@ fn stop() -> ! {
     }
 }
 
+/// The signals can be handled, and there is no VM yet.
+pub(super) fn after_start(interruption: &Arc<Mutex<Interruption>>) {
+    end::after_start(interruption);
+}
+
+/// The signals can be handled, and the guest has not run yet.
+pub(super) fn before_start(interruption: &Arc<Mutex<Interruption>>) {
+    power_off::before_start(interruption);
+    end::before_start(interruption);
+}
+
 /// The main thread knows how the VM has ended, and nobody else does yet.
 pub(super) fn before_report() {
     if STOP_BEFORE_REPORT.load(Ordering::SeqCst) {
+        stop();
+    }
+    end::before_report();
+}
+
+/// The end is requested, and the client of the API has no reply yet.
+pub(super) fn before_reply() {
+    if SLOW_REPLY.load(Ordering::SeqCst) {
+        thread::park_timeout(Duration::from_millis(300));
+    }
+}
+
+/// The thread for signals has decided how the process ends, and is about to end it.
+pub(super) fn before_end_by_signal() {
+    end::before_end_by_signal();
+}
+
+/// This thread does what ends the process.
+pub(super) fn finishes(messages: &Output) {
+    if REPORTS_END.load(Ordering::SeqCst) {
+        let thread = thread::current();
+        let name = match thread.name() {
+            Some("signals") => "signals",
+            _ => "main",
+        };
+        messages.message(&format!("{FINISHES}{name}"));
+    }
+}
+
+/// It is decided how the process ends, and nobody has begun to end it.
+pub(super) fn before_finish() {
+    if STOP_BEFORE_FINISH.load(Ordering::SeqCst) {
         stop();
     }
 }
@@ -177,6 +227,7 @@ impl Device for Defects {
 /// Adds the device above to every VM. The main thread calls this.
 pub(super) fn add_device(editor: &mut BusEditor) -> Result<(), BusError> {
     let _stop = StopIfPanicking;
+    end::in_vm();
     assert!(
         !PANIC_IN_NEXT_VM.load(Ordering::SeqCst),
         "the main thread, as the test wants"
@@ -282,6 +333,8 @@ impl Drop for Kernel {
         let _ = fs::remove_file(&self.0);
     }
 }
+
+machine_code!(only_wait, "2: hlt", "jmp 2b");
 
 machine_code!(
     panic_vcpu,

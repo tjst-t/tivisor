@@ -9,6 +9,7 @@ use std::process::ExitCode;
 
 use tivisor::host::{Host, HostError};
 
+mod client;
 mod disk_file;
 mod nic;
 mod output;
@@ -16,7 +17,6 @@ mod panics;
 mod preparation;
 mod run;
 mod signals;
-mod status;
 #[cfg(test)]
 mod test_process;
 
@@ -26,6 +26,8 @@ Usage: tivisor <command>
 Commands:
   run      Run a VM until its power is off
   status   Show what a running VM is doing
+  terminate
+           End a running VM at once, like a power cut
   check    List the required host features and whether each one is available, and the CPU
            features that guests do not see
   help     Show this message
@@ -69,7 +71,7 @@ Arguments of run:
                       and root can connect. There must be nothing at the path yet. The
                       socket is removed at the end, but not if the process is killed or
                       the host does not support Landlock. The API can only tell the status
-                      so far.
+                      and end the VM so far.
   --isolation on|off  Whether the process gives up access to the host before the VM starts
                       (optional). off is only for finding the reason of a problem, and
                       causes a warning. See the exit code 159.
@@ -80,17 +82,24 @@ Only the standard streams stay open of what the process inherits, and what a FIL
 The serial port of the guest goes to the standard output. Messages of TiVisor go to
 the standard error, and each line begins with the name of the program.
 
-SIGINT and SIGTERM end the VM. If the guest can write to a disk, the first of them presses
+SIGINT and SIGTERM end the VM. If the guest can write to a disk, the first signal presses
 its power button and waits up to 30 seconds. What the guest has not written to its disks
 after that is lost. The next signal ends the VM at once, except for the same one within a
-second.
+second. The command terminate also ends the VM, but at once and without the power button.
 
 Arguments of status:
   --api PATH          The socket of the VM, which is the argument --api of run
   --json              Print the whole reply as JSON, for other programs (optional)
 
+Arguments of terminate:
+  --api PATH          The socket of the VM, which is the argument --api of run
+  --instance TEXT     Do nothing if another process has the socket now (optional). status shows
+                      the name of the process as Instance.
+The command does not wait until the process of the VM has ended.
+
 Exit codes of run:
-  0      The guest turned the power off, also after a signal has asked it to do that
+  0      The guest turned the power off, also after a signal has asked it to do that, or the
+         command terminate ended the VM
   1      The VM could not start
   2      The command line of tivisor is wrong
   3      The VM started, but could not continue, or a thread of a vCPU or the main
@@ -102,8 +111,8 @@ Exit codes of run:
          call; this is a defect of tivisor or an attack. If it is a defect, --isolation off
          avoids it until there is a new version.
 
-Exit codes of status:
-  0  The status was printed
+Exit codes of status and terminate:
+  0  The status was printed, or the VM ends
   1  The request was not sent, the VM refuses it, or the status cannot be printed
   2  The command line of tivisor is wrong
   4  The request was sent, but there is no correct reply within 10 seconds
@@ -159,15 +168,19 @@ fn main() -> ExitCode {
     let error = match args.as_slice() {
         [cmd] if cmd == "check" => return check(),
         [cmd] if cmd == "help" || is_help(cmd) => return print(USAGE),
-        [cmd, arg] if (cmd == "run" || cmd == "status") && is_help(arg) => return print(USAGE),
+        [cmd, arg] if (cmd == "run" || client::Arguments::is_command(cmd)) && is_help(arg) => {
+            return print(USAGE);
+        }
         [cmd, rest @ ..] if cmd == "run" => match run::Arguments::parse(rest) {
             Ok(arguments) => return run::run(&arguments),
             Err(e) => e,
         },
-        [cmd, rest @ ..] if cmd == "status" => match status::Arguments::parse(rest) {
-            Ok(arguments) => return arguments.run(),
-            Err(e) => e,
-        },
+        [cmd, rest @ ..] if client::Arguments::is_command(cmd) => {
+            match client::Arguments::parse(cmd, rest) {
+                Ok(arguments) => return arguments.run(),
+                Err(e) => e,
+            }
+        }
         [] => "a command is missing".into(),
         [cmd, ..] if cmd == "check" || cmd == "help" => format!("{cmd:?} has no arguments"),
         [cmd, ..] => format!("unknown command {cmd:?}"),

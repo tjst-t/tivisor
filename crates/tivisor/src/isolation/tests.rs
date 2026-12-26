@@ -171,8 +171,13 @@ fn arguments_that_give_more_access_are_not_permitted() {
 
     // Only the threads of this process, and only the signals that they expect.
     let process = u64::from(std::process::id());
+    let without_api = calls_of_the_process(NOTHING);
     for signal in 0..65 {
         let expected = [libc::SIGABRT, libc::SIGUSR1].contains(&(signal as i32));
+        let to_thread = [process, 1, signal, 0, 0];
+        assert_eq!(without_api.permits(libc::SYS_tgkill, to_thread), expected);
+        // The management API asks for the end of the process.
+        let expected = expected || signal as i32 == libc::SIGUSR2;
         assert_eq!(
             permits(libc::SYS_tgkill, [process, 1, signal, 0, 0]),
             expected

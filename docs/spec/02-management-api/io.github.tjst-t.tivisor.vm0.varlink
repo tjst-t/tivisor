@@ -139,7 +139,8 @@ method PressPowerButton(request_id: ?string, instance: ?string) -> (summary: Sum
 # a later one.
 method Reset(request_id: ?string, instance: ?string) -> (summary: Summary, boot: int)
 
-# Ends the VM and the process without asking the guest. Does not wait.
+# Ends the VM and the process without asking the guest. Does not wait. If they end already, this
+# changes nothing. The process sends the reply before it ends, if the client reads it within a second.
 method Terminate(instance: ?string) -> (summary: Summary)
 
 # Saves the VM to two new, empty files. They are indices of the descriptors that come with this
