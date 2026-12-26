@@ -23,7 +23,7 @@
       <div class="dayhead-date">12/25<small>2026 年・金曜日</small></div>
       <div>
         <h1>ディスクとネットワークが使えるようになり、保存と復元の部品が進む</h1>
-        <div class="counts">main へのコミット 117、追加された機能 16、修正されたバグ 6、設計の決定 7</div>
+        <div class="counts">main へのコミット 121、追加された機能 17、修正されたバグ 6、設計の決定 7</div>
       </div>
     </div>
     <p class="lede"><code>tivisor run</code> に <code>--disk</code> と <code>--nic</code> が入り、Ubuntu のクラウドイメージを起動して SSH で入れるようになった。VM の保存と復元に向けて、vCPU、時計、割り込み、装置の状態を取り出して設定する部品と、保存データの形式も作った。ただし、全体をつなぐ処理とコマンドはまだなく、VM は保存できない。設計では、最初の公開版の範囲、1 台の VM の管理 API、プロセスの隔離を決めた。</p>
@@ -44,6 +44,7 @@
         <li><a href="#f-cpuid">見せる CPU の機能の選別</a></li>
         <li><a href="#f-signal">シグナルによる終了</a></li>
         <li><a href="#f-json">管理 API の JSON</a></li>
+        <li><a href="#f-api">管理 API のソケット</a></li>
         <li><a href="#f-try">Ubuntu を試すスクリプト</a></li>
         <li><a href="#f-tests">長いテストと別のカーネル</a></li>
       </ul></div>
@@ -144,6 +145,7 @@
         <tr><td>装置用</td><td>通知の受け取り、割り込みの送信、つないだ tap の読み書き</td></tr>
         <tr><td>ディスクの I/O 用</td><td>そのディスクの読み書き、<code>fdatasync</code>、<code>fallocate</code></td></tr>
         <tr><td>NIC のオフロード用</td><td>その tap の設定の変更（<code>TUNSETOFFLOAD</code>）</td></tr>
+        <tr><td>管理 API（<a href="#f-api">同じ日に追加</a>）</td><td>ソケットの受け付けと読み書き</td></tr>
         <tr><td>vCPU、制御</td><td>制限なし</td></tr>
       </tbody>
     </table>
@@ -292,21 +294,20 @@
 
   <article class="entry c-save" id="f-saved">
     <h3>保存データの形式</h3>
-    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">c15cf88</span>、<span class="hash">6a55ed0</span>、<span class="hash">8139020</span>、<span class="hash">ba78dd7</span></span><span>Backlog #65、#66、#124、#132</span><span>docs/spec/01-vm-execution/04-saved-state.md</span></p>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">c15cf88</span>、<span class="hash">6a55ed0</span>、<span class="hash">8139020</span>、<span class="hash">ba78dd7</span>、<span class="hash">bd72500</span>、<span class="hash">21d8846</span></span><span>Backlog #65、#66、#87、#124、#132</span><span>docs/spec/01-vm-execution/04-saved-state.md</span></p>
     <dl class="why">
       <dt>課題</dt><dd>止めた VM をファイルに保存する。保存データは信頼できない入力でもある。</dd>
       <dt>状態のファイル</dt><dd>識別子、版、長さ、検査値と、種類ごとの区切りからなる自作のバイナリ形式。長さと件数は、メモリを確保する前に上限と比べる。項目を足して読み書きのどちらかに書き忘れると、コンパイルできない。</dd>
       <dt>RAM のファイル</dt><dd>ページの位置はアドレスだけで決まる。内容が 0 のページは、ファイルの穴にする。32 KiB までの隙間は 0 として続けて書き、細かい書き込みが増えるのを防ぐ。先頭の 4 KiB を最後に書くので、途中で失敗したファイルは復元で拒否される。</dd>
       <dt>測定</dt><dd>無作為な内容の 4 GiB の RAM で、書き出しは 7.5〜12.8 秒、読み込みは 2.8〜5.6 秒だった（ほかのテストと同時に動かした目安）。</dd>
-      <dt>状態</dt><dd>状態のファイルに入るのは、まだ VM の構成だけ。vCPU と装置の区切りはこれから足す。VM を保存するコマンドもまだない。</dd>
+      <dt>状態</dt><dd>最初に入っていたのは VM の構成だけで、この日の終わりに、vCPU、時計、割り込み、装置の状態を足した。動作中の Linux の状態を変換し、元に戻して一致することも確かめた。VM 全体を保存する処理とコマンドはまだない。</dd>
     </dl>
     <figure>
       <svg viewBox="0 0 760 182" role="img" aria-label="2 つのファイルの構成。状態のファイルは先頭、構成の区切り、検査値。RAM のファイルは先頭の 4 KiB と、使っているページ、穴">
         <text x="10" y="20" text-anchor="start" class="t-b">状態のファイル</text>
         <g class="save"><rect class="tint" x="10" y="30" width="150" height="44" rx="4"/><text x="85.0" y="56.5" text-anchor="middle" class="t-b">識別子、版、長さ</text></g>
         <g class="save"><rect class="tint" x="160" y="30" width="170" height="44" rx="4"/><text x="245.0" y="56.5" text-anchor="middle" class="t-b">構成</text></g>
-        <rect class="box-soft" x="330" y="30" width="270" height="44"/>
-        <text x="465" y="57" text-anchor="middle" class="t-s">vCPU、時計、装置（これから）</text>
+        <g class="save"><rect class="tint" x="330" y="30" width="270" height="44" rx="4"/><text x="465.0" y="56.5" text-anchor="middle" class="t-b">vCPU、時計、割り込み、装置</text></g>
         <g class="save"><rect class="tint" x="600" y="30" width="150" height="44" rx="4"/><text x="675.0" y="56.5" text-anchor="middle" class="t-b">検査値（CRC-32）</text></g>
         <text x="10" y="106" text-anchor="start" class="t-b">RAM のファイル</text>
         <g class="save"><rect class="tint" x="10" y="116" width="150" height="44" rx="4"/><text x="85.0" y="142.5" text-anchor="middle" class="t-b">先頭 4 KiB</text></g>
@@ -408,16 +409,28 @@
     </figure>
   </article>
 
-  <article class="entry c-vm" id="f-json">
+  <article class="entry c-api" id="f-json">
     <h3>管理 API 用の JSON の読み書き</h3>
-    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">24cd620</span></span><span>Backlog #155</span><span>docs/spec/02-management-api/02-vmm-socket.md の 2.2</span></p>
+    <p class="refs"><span class="area-tag" data-area="api"></span><span>commit <span class="hash">24cd620</span>、<span class="hash">c65be98</span></span><span>Backlog #155、#165</span><span>docs/spec/02-management-api/02-vmm-socket.md の 2.2</span></p>
     <dl class="why">
       <dt>課題</dt><dd>管理 API は JSON を使う。入力は信頼できないので、大きさや深さで VMM のメモリを使い切られないようにする。</dd>
       <dt>仕組み</dt><dd>深さ、要素の数、文字列の長さを、メモリを確保する前に確かめる。読む側が取り出さなかった項目が残れば、知らない項目としてエラーにする。確認を書き忘れても、黙って無視されない。</dd>
       <dt>理由</dt><dd>必要な範囲だけなら小さく、上限も最初から組み込める。外部のクレートを足さないので、依存は 3 つのままである。</dd>
-      <dt>状態</dt><dd>まだどこからも使っていない。API の設計は<a href="#d-api">管理 API の最小版</a>にある。</dd>
+      <dt>誤りの防止</dt><dd>同じ項目を 2 回取り出すと、2 回目が「項目なし」になっていた。クライアントの指定が無視されるおそれがあるので、エラーに変えた。要求を書くときに、範囲を超える値もエラーにする。</dd>
     </dl>
     
+  </article>
+
+  <article class="entry c-api" id="f-api">
+    <h3>管理 API のソケットのサーバー</h3>
+    <p class="refs"><span class="area-tag" data-area="api"></span><span>commit <span class="hash">d402e0a</span></span><span>Backlog #156</span><span>docs/spec/02-management-api/02-vmm-socket.md の 3 章、4 章</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>動いている VM を外から調べたり操作したりする入口がない。接続した相手が遅くても、誤ったデータを送っても、VM に影響させない。</dd>
+      <dt>仕組み</dt><dd><code>tivisor run --api PATH</code> で UNIX ソケットを作り、Varlink で応答する。接続できるのは、同じユーザーと root だけ。専用のスレッド <code>api</code> がすべての接続を <code>epoll</code> で処理する。</dd>
+      <dt>上限</dt><dd>接続は 16 本まで。要求の頻度と、送受信にかけられる時間にも上限がある。使えるシステムコールも制限し、<code>sendmsg</code> は許可しない。ディスクなどの記述子を、接続した相手に渡せないようにするためである。</dd>
+      <dt>状態</dt><dd>応じるのは、標準のインターフェースの <code>GetInfo</code> と <code>GetInterfaceDescription</code> だけ。VM の状態の取得と操作はまだない。</dd>
+    </dl>
+
   </article>
 
   <article class="entry c-base" id="f-try">
@@ -668,7 +681,7 @@
       <dt>決定</dt><dd><code>tivisor run --api PATH</code> で、VM ごとに 1 つの UNIX ソケットを開く。接続できるのは、同じユーザーと root だけ。通信形式は Varlink とし、JSON の読み書きは自作する。</dd>
       <dt>理由</dt><dd>Varlink は仕様が公開されていて、<code>varlinkctl</code> がそのままクライアントになる。1 つの要求に続けて応答を返せるので、イベントにも使える。HTTP や gRPC より、読み取る範囲と依存が小さい。</dd>
       <dt>安全</dt><dd>ソケットの入力は専用のスレッドだけで読む。遅い接続元がいても、VM もほかの接続も待たない。要求に識別子を付けると、2 回送っても 1 回しか実行しない。</dd>
-      <dt>状態</dt><dd>設計だけで、実装したのは JSON の読み書きまで。</dd>
+      <dt>状態</dt><dd>この日に実装したのは、<a href="#f-json">JSON の読み書き</a>と<a href="#f-api">ソケットのサーバー</a>まで。</dd>
     </dl>
     
   </article>
@@ -737,7 +750,7 @@
 
   <h2>この日のコミット</h2>
   <details class="commits">
-    <summary>117 件の一覧（時刻は日本時間）</summary>
+    <summary>121 件の一覧（時刻は日本時間）</summary>
     <ol>
       <li><span class="hash">7805a88</span><span class="time">00:02</span><span>開発の履歴の資料を 12/24 の変更に合わせて更新（#20）</span></li>
       <li><span class="hash">5d27896</span><span class="time">00:03</span><span>実装計画に、装置の解析の完了と vCPU の状態の取得を反映（#19、#58）</span></li>
@@ -852,8 +865,12 @@
       <li><span class="hash">c2f601e</span><span class="time">22:54</span><span>外側の隔離、root の扱い、守らない範囲を決定（#138）</span></li>
       <li><span class="hash">0bccb79</span><span class="time">22:57</span><span>故障した装置への通知の直後も、テストで見張る（#163）</span></li>
       <li><span class="hash">5fbd229</span><span class="time">22:57</span><span>終了処理で実行権を記録するスレッドを決定（#138）</span></li>
+      <li><span class="hash">c65be98</span><span class="time">23:01</span><span>JSON の同じ項目の 2 回の取り出しをエラーにする（#165）</span></li>
       <li><span class="hash">cb7d043</span><span class="time">23:06</span><span>Ubuntu を起動して SSH で入るスクリプト（#175）</span></li>
+      <li><span class="hash">d402e0a</span><span class="time">23:19</span><span>管理 API のソケットのサーバー（#156）</span></li>
       <li><span class="hash">859634f</span><span class="time">23:30</span><span>README の、空きメモリを調べられないときの説明を修正（#167）</span></li>
+      <li><span class="hash">bd72500</span><span class="time">23:38</span><span>vCPU と装置の状態を、保存データの形式で読み書きする（#87）</span></li>
+      <li><span class="hash">21d8846</span><span class="time">23:44</span><span>動作中の Linux の状態も、変換して一致することをテスト（#87）</span></li>
       <li><span class="hash">9884fed</span><span class="time">23:55</span><span>最初の公開版の UEFI の範囲と、実装の順番（#178）</span></li>
       <li><span class="hash">1c72691</span><span class="time">23:57</span><span>UEFI 変数を保存しないことを決定（#178）</span></li>
     </ol>

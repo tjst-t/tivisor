@@ -37,6 +37,14 @@ window.HISTORY_CONFIG = {
    "name": "保存・実行権"
   },
   {
+   "key": "fw",
+   "name": "ファームウェア"
+  },
+  {
+   "key": "api",
+   "name": "管理 API・端末"
+  },
+  {
    "key": "spec",
    "name": "仕様・設計"
   },

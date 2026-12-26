@@ -68,11 +68,11 @@
       <h1>いまの全体像</h1>
       <div class="asof">データの時点 <span data-stat="generatedAt">—</span><br>main の <span class="hash" data-stat="head">—</span></div>
     </div>
-    <p class="lede">TiVisor は、x86 の IaaS 向けに KVM の上で動く VMM で、Rust で実装している。いまは <code>tivisor run</code> で、カーネルと initramfs から Linux を起動し、シリアルの出力を読める。virtio のディスクとネットワークも使える。VM の保存と復元は部品を作っている途中で、UEFI と管理 API はまだない。仕様のマスターは <code>docs/spec/</code>、この先の予定は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
+    <p class="lede">TiVisor は、x86 の IaaS 向けに KVM の上で動く VMM で、Rust で実装している。いまは <code>tivisor run</code> で、カーネルからの直接起動か、UEFI のファームウェアからディスクの Linux を起動できる。virtio のディスクとネットワークを使え、動いている VM は管理 API で調べて操作できる。VM の保存と復元はライブラリにあり、コマンドはまだない。仕様のマスターは <code>docs/spec/</code>、この先の予定は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
   </header>
 
   <figure class="hero">
-    <svg viewBox="0 0 960 806" role="img" aria-label="いまの構成図。上から、利用者、VM・ホスト、vCPU、装置・構成変更、割り込みなど、PCI・virtio、ディスク・NIC、メモリ、Linux の KVM">
+    <svg viewBox="0 0 960 806" role="img" aria-label="いまの構成図。上から、利用者、VM・ホストと管理 API、vCPU とファームウェアに渡す構成、装置・構成変更、割り込みなど、PCI・virtio、ディスク・NIC、メモリ、Linux の KVM">
       <g class="base"><rect class="band" x="0" y="0" width="960" height="80"/><text class="band-l" x="20" y="26">利用者</text></g>
       <g class="vm"><rect class="band" x="0" y="80" width="960" height="90"/><text class="band-l" x="20" y="106">VM・ホスト</text></g>
       <g class="vcpu"><rect class="band" x="0" y="170" width="960" height="90"/><text class="band-l" x="20" y="196">vCPU</text></g>
@@ -82,10 +82,15 @@
       <g class="disk"><rect class="band" x="0" y="560" width="960" height="90"/><text class="band-l" x="20" y="586">ディスク・NIC</text></g>
       <g class="mem"><rect class="band" x="0" y="650" width="960" height="90"/><text class="band-l" x="20" y="676">メモリ</text></g>
       <text class="t-serif" x="20" y="780">ホストの Linux</text>
-      <g class="base"><rect class="tint" x="170" y="14" width="170" height="52" rx="4"/><text x="255" y="37" text-anchor="middle" class="t-b">tivisor check</text><text x="255" y="54" text-anchor="middle" class="t-s">ホストの確認だけ</text><rect class="tint" x="400" y="14" width="170" height="52" rx="4"/><text x="485" y="37" text-anchor="middle" class="t-b">tivisor run</text><text x="485" y="54" text-anchor="middle" class="t-s">VM を 1 台動かす</text><rect class="tint" x="720" y="14" width="190" height="52" rx="4"/><text x="815" y="37" text-anchor="middle" class="t-b">標準出力</text><text x="815" y="54" text-anchor="middle" class="t-s">ゲストのシリアルの出力</text></g>
-      <g class="vm"><rect class="tint" x="170" y="100" width="170" height="52" rx="4"/><text x="255" y="123" text-anchor="middle" class="t-b">Host</text><text x="255" y="140" text-anchor="middle" class="t-s">必要な機能の確認</text><rect class="tint" x="400" y="100" width="170" height="52" rx="4"/><text x="485" y="123" text-anchor="middle" class="t-b">Machine</text><text x="485" y="140" text-anchor="middle" class="t-s">作成、起動、リセット</text><rect class="tint" x="720" y="100" width="190" height="52" rx="4"/><text x="815" y="123" text-anchor="middle" class="t-b">Output</text><text x="815" y="140" text-anchor="middle" class="t-s">専用のスレッドで書く</text></g>
+      <g class="base"><rect class="tint" x="170" y="14" width="170" height="52" rx="4"/><text x="255" y="37" text-anchor="middle" class="t-b">tivisor check</text><text x="255" y="54" text-anchor="middle" class="t-s">ホストの確認だけ</text><rect class="tint" x="400" y="14" width="170" height="52" rx="4"/><text x="485" y="37" text-anchor="middle" class="t-b">tivisor run</text><text x="485" y="54" text-anchor="middle" class="t-s">VM を 1 台動かす</text><rect class="tint" x="590" y="14" width="120" height="52" rx="4"/><text x="650" y="37" text-anchor="middle" class="t-b">tivisor status</text><text x="650" y="54" text-anchor="middle" class="t-s">pause、reset など</text><rect class="tint" x="730" y="14" width="180" height="52" rx="4"/><text x="820" y="37" text-anchor="middle" class="t-b">標準出力</text><text x="820" y="54" text-anchor="middle" class="t-s">ゲストのシリアルの出力</text></g>
+      <g class="vm"><rect class="tint" x="170" y="100" width="170" height="52" rx="4"/><text x="255" y="123" text-anchor="middle" class="t-b">Host</text><text x="255" y="140" text-anchor="middle" class="t-s">必要な機能の確認</text><rect class="tint" x="400" y="100" width="170" height="52" rx="4"/><text x="485" y="123" text-anchor="middle" class="t-b">Machine</text><text x="485" y="140" text-anchor="middle" class="t-s">作成、起動、リセット</text><rect class="tint" x="730" y="100" width="180" height="52" rx="4"/><text x="820" y="123" text-anchor="middle" class="t-b">Output</text><text x="820" y="140" text-anchor="middle" class="t-s">専用のスレッドで書く</text></g>
+      <g class="api"><rect class="tint" x="604" y="100" width="92" height="52" rx="4"/><text x="650" y="123" text-anchor="middle" class="t-b">管理 API</text><text x="650" y="140" text-anchor="middle" class="t-s">--api</text></g>
+      <path class="ln" d="M650,66 V96" marker-end="url(#ah)"/>
+      <path class="ln" d="M604,126 H574" marker-end="url(#ah)"/>
+      <g class="fw"><rect class="tint" x="604" y="190" width="150" height="52" rx="4"/><text x="679" y="213" text-anchor="middle" class="t-b">fw_cfg、SMBIOS</text><text x="679" y="230" text-anchor="middle" class="t-s">UEFI に構成を渡す</text></g>
+      <path class="ln" d="M548,152 V174 H679 V186" marker-end="url(#ah)"/>
       <g class="vcpu"><rect class="tint" x="400" y="190" width="170" height="52" rx="4"/><text x="485" y="213" text-anchor="middle" class="t-b">VcpuThreads</text><text x="485" y="230" text-anchor="middle" class="t-s">まとめて止める、再開する</text><rect class="tint" x="170" y="190" width="170" height="52" rx="4"/><text x="255" y="213" text-anchor="middle" class="t-b">Vcpu</text><text x="255" y="230" text-anchor="middle" class="t-s">vCPU ごとに 1 スレッド</text></g>
-      <g class="io"><rect class="tint" x="170" y="284" width="170" height="52" rx="4"/><text x="255" y="307" text-anchor="middle" class="t-b">DeviceBus</text><text x="255" y="324" text-anchor="middle" class="t-s">アドレスから装置を探す</text><rect class="tint" x="400" y="284" width="170" height="52" rx="4"/><text x="485" y="307" text-anchor="middle" class="t-b">Control</text><text x="485" y="324" text-anchor="middle" class="t-s">制御スレッド</text><rect class="tint" x="720" y="284" width="190" height="52" rx="4"/><text x="815" y="307" text-anchor="middle" class="t-b">Serial（COM1）</text><text x="815" y="324" text-anchor="middle" class="t-s">送信だけ</text></g>
+      <g class="io"><rect class="tint" x="170" y="284" width="170" height="52" rx="4"/><text x="255" y="307" text-anchor="middle" class="t-b">DeviceBus</text><text x="255" y="324" text-anchor="middle" class="t-s">アドレスから装置を探す</text><rect class="tint" x="400" y="284" width="170" height="52" rx="4"/><text x="485" y="307" text-anchor="middle" class="t-b">Control</text><text x="485" y="324" text-anchor="middle" class="t-s">制御スレッド</text><rect class="tint" x="720" y="284" width="190" height="52" rx="4"/><text x="815" y="307" text-anchor="middle" class="t-b">Serial（COM1）</text><text x="815" y="324" text-anchor="middle" class="t-s">送信と受信</text></g>
       <g class="irq"><rect class="tint" x="170" y="384" width="170" height="52" rx="4"/><text x="255" y="407" text-anchor="middle" class="t-b">電源、RTC、PM timer</text><text x="255" y="424" text-anchor="middle" class="t-s">ACPI の表で知らせる</text><rect class="tint" x="400" y="384" width="170" height="52" rx="4"/><text x="485" y="407" text-anchor="middle" class="t-b">IOAPIC</text><text x="485" y="424" text-anchor="middle" class="t-s">レベルとエッジ</text><rect class="tint" x="720" y="384" width="190" height="52" rx="4"/><text x="815" y="407" text-anchor="middle" class="t-b">MSI-X</text><text x="815" y="424" text-anchor="middle" class="t-s">ベクターごとの宛先</text></g>
       <g class="pci"><rect class="tint" x="170" y="484" width="170" height="52" rx="4"/><text x="255" y="507" text-anchor="middle" class="t-b">設定空間、BAR</text><text x="255" y="524" text-anchor="middle" class="t-s">配置を毎回計算</text><rect class="tint" x="400" y="484" width="170" height="52" rx="4"/><text x="485" y="507" text-anchor="middle" class="t-b">virtio の装置</text><text x="485" y="524" text-anchor="middle" class="t-s">乱数、ディスク、NIC</text><rect class="tint" x="720" y="484" width="190" height="52" rx="4"/><text x="815" y="507" text-anchor="middle" class="t-b">DeviceThread</text><text x="815" y="524" text-anchor="middle" class="t-s">キューを処理</text></g>
       <g class="disk"><rect class="tint" x="585" y="580" width="150" height="52" rx="4"/><text x="660" y="603" text-anchor="middle" class="t-b">ディスクの I/O</text><text x="660" y="620" text-anchor="middle" class="t-s">ディスクごとに 8 スレッド</text><rect class="tint" x="765" y="580" width="145" height="52" rx="4"/><text x="837.5" y="603" text-anchor="middle" class="t-b">tap の読み書き</text><text x="837.5" y="620" text-anchor="middle" class="t-s">DeviceThread の中</text></g>
@@ -130,7 +135,7 @@
       <path class="ln" d="M170,206 H130 V775 H166" marker-end="url(#ah)"/>
       <text x="136" y="742" text-anchor="start" class="t-s">KVM_RUN</text>
     </svg>
-    <figcaption>色は領域を表す。<code>tivisor run</code> の 1 つのプロセスの中に、VM 1 台分の部品がすべて入る。IOAPIC も KVM に割り込みを送るが、線は省いた。保存データと実行権の部品は、まだ <code>tivisor run</code> につないでいないので、図に入れていない。</figcaption>
+    <figcaption>色は領域を表す。<code>tivisor run</code> の 1 つのプロセスの中に、VM 1 台分の部品がすべて入る。IOAPIC も KVM に割り込みを送るが、線は省いた。<code>tivisor status</code> などのコマンドは別のプロセスで、ソケットでつながる。保存と復元、実行権、端末の部品は、まだコマンドにつないでいないので、図に入れていない。</figcaption>
   </figure>
 
   <h2>主な流れ</h2>
@@ -138,12 +143,26 @@
     <h3>ホストの確認<small>S-G1、D-12</small></h3>
     <p class="prose"><code>Host::open()</code> が <code>/dev/kvm</code> を開き、カーネルのバージョン、KVM API のバージョン、必要なケイパビリティを確認する。1 つでも足りなければ <code>Host</code> を返さない。VM の作成には <code>&amp;Host</code> が要るので、機能が足りないホストでは VM を作れない。</p>
 
-    <h3>Linux の起動<small>S-V2、S-K2、D-4、D-24</small></h3>
+    <h3>Linux の直接起動<small>S-V2、S-K2、D-4、D-24</small></h3>
     <ol>
-      <li><code>tivisor run</code> がカーネルと initramfs を読み、<code>Machine::new()</code> に渡す。カーネルのヘッダーと配置を先に検査する。</li>
+      <li><code>tivisor run</code> がカーネルと initramfs を読み、プロセス全体に制限をかけてから <code>Machine::new()</code> に渡す。カーネルのヘッダーと配置を先に検査する。</li>
       <li><code>AddressMap</code> で配置を決め、<code>VmBuilder</code> で RAM を登録し、割り込みコントローラーの方式を決める。<code>build()</code> で <code>Vm</code> にする。</li>
       <li>シリアル、電源、RTC、PCI の装置を付け、BAR の最初の番地を決める。カーネルと ACPI の表を RAM に置く。</li>
       <li><code>VcpuThreads</code> が vCPU ごとにスレッドを作り、Linux を実行する。シリアルの出力は <code>Output</code> が標準出力に書く。</li>
+    </ol>
+
+    <h3>UEFI からの起動<small>S-F1〜S-F4、S-B1</small></h3>
+    <ol>
+      <li><code>tivisor run --firmware</code> がファームウェアのイメージを読み、読み取り専用のメモリとして登録する。vCPU はリセットベクターから始める。</li>
+      <li>ファームウェアが <code>fw_cfg</code> から構成を読み、ACPI の表を RAM に置き、BAR を割り当てる。</li>
+      <li>指定した順にディスクのブートローダーを探して起動する。ブートローダーがディスクのカーネルを選ぶ。</li>
+    </ol>
+
+    <h3>管理 API による操作<small>VMM のソケットの設計 4 章</small></h3>
+    <ol>
+      <li><code>api</code> スレッドがソケットから要求を読み、形式を検査する。VM には触れない。</li>
+      <li>状態の取得、リセット、終了は <code>api-control</code>、停止と再開は <code>api-operation</code> が行う。</li>
+      <li>結果は <code>api</code> スレッドが返す。VM に起きたことは、イベントとして別に読める。</li>
     </ol>
 
     <h3>装置の構成の変更<small>S-E4、D-5、D-27、D-28</small></h3>
@@ -164,9 +183,9 @@
     <ol>
       <li>ゲストの電源断、リセット、トリプルフォールト、管理側の要求のどれかで、すべての vCPU を終わらせる。</li>
       <li>リセットなら、前の VM の I/O と参照がなくなるまで待ち、同じ手順で新しい VM を作る。電源断なら、<code>tivisor run</code> は終了コード 0 で終わる。</li>
-      <li>SIGINT か SIGTERM を受けたとき、書き込めるディスクがあれば、先にゲストに電源断を頼み、最大 30 秒待つ。</li>
+      <li>SIGINT か SIGTERM を受けたとき、書き込めるディスクがあれば、先にゲストに電源断を頼み、最大 30 秒待つ。一時停止中なら、頼まずに終わる。</li>
     </ol>
-    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a> と <a data-day="2026-12-25">2026-12-25</a> のページにある。</p>
+    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a> のページにある。</p>
   </div>
 
   <h2>コンポーネント</h2>
@@ -179,15 +198,15 @@
       <tr class="c-vm"><td><i></i>host.rs</td><td>必要な機能の一覧と、確認結果のレポート</td></tr>
       <tr class="c-vm"><td><i></i>vm.rs</td><td>VM の作成順序、RAM の登録、vCPU の作成</td></tr>
       <tr class="c-vm"><td><i></i>linux.rs</td><td>bzImage の検査と、直接起動の準備</td></tr>
-      <tr class="c-vm"><td><i></i>seccomp.rs</td><td>装置用のスレッドのシステムコールの制限</td></tr>
-      <tr class="c-vm"><td><i></i>json/</td><td>管理 API 用の JSON。まだ使っていない</td></tr>
+      <tr class="c-vm"><td><i></i>isolation.rs、seccomp.rs</td><td>プロセス全体とスレッドごとの制限</td></tr>
+      <tr class="c-vm"><td><i></i>host_files.rs、preparation.rs</td><td>制限の前に開くファイルと、引き継いだ記述子の扱い</td></tr>
       <tr class="c-vcpu"><td><i></i>vcpu.rs</td><td>実行ループ、異常終了の記録</td></tr>
       <tr class="c-vcpu"><td><i></i>vcpu_threads.rs、stop.rs</td><td>全 vCPU のスレッド、停止、再開</td></tr>
       <tr class="c-vcpu"><td><i></i>cpuid.rs、topology.rs</td><td>ゲストに見せる CPU の情報と、コアなどの構成</td></tr>
-      <tr class="c-vcpu"><td><i></i>vcpu_state.rs と vcpu_state/</td><td>vCPU の状態の取得と復元。使うコマンドはまだない</td></tr>
+      <tr class="c-vcpu"><td><i></i>vcpu_state.rs と vcpu_state/</td><td>vCPU の状態の取得と復元</td></tr>
       <tr class="c-io"><td><i></i>bus.rs</td><td>vCPU と装置の間のトレイト、アドレスから装置を探す表</td></tr>
       <tr class="c-io"><td><i></i>control.rs</td><td>構成の変更、頻度の上限、イベント</td></tr>
-      <tr class="c-io"><td><i></i>serial.rs</td><td>送信だけのシリアル</td></tr>
+      <tr class="c-io"><td><i></i>serial.rs</td><td>シリアルの送受信</td></tr>
       <tr class="c-io"><td><i></i>devices.rs</td><td>全装置の停止と再開</td></tr>
       <tr class="c-irq"><td><i></i>interrupts.rs、ioapic.rs</td><td>IOAPIC と、割り込みの送信</td></tr>
       <tr class="c-irq"><td><i></i>msix.rs</td><td>MSI-X の表と保留</td></tr>
@@ -206,8 +225,18 @@
       <tr class="c-mem"><td><i></i>address_map.rs、range_map.rs</td><td>ゲスト物理アドレスの配置と、重なりを許さない範囲の表</td></tr>
       <tr class="c-mem"><td><i></i>memory.rs と memory/</td><td>ゲスト RAM の確保、範囲を検査する読み書き、2 MiB ページ</td></tr>
       <tr class="c-mem"><td><i></i>dirty.rs</td><td>VMM が書いたページの記録</td></tr>
-      <tr class="c-save"><td><i></i>saved/</td><td>状態のファイルと RAM のファイル。使うコマンドはまだない</td></tr>
+      <tr class="c-save"><td><i></i>save.rs、restore.rs、machine/</td><td>VM の保存と復元の手順。使うコマンドはまだない</td></tr>
+      <tr class="c-save"><td><i></i>blockers.rs</td><td>保存できない理由</td></tr>
+      <tr class="c-save"><td><i></i>saved/</td><td>状態のファイルと RAM のファイル</td></tr>
       <tr class="c-save"><td><i></i>ownership/</td><td>実行権と世代の記録。コマンドにはまだつないでいない</td></tr>
+      <tr class="c-fw"><td><i></i>firmware.rs</td><td>UEFI のファームウェアからの起動の準備</td></tr>
+      <tr class="c-fw"><td><i></i>fw_cfg.rs、table_loader.rs</td><td>ファームウェアに渡す構成と、表を置く命令</td></tr>
+      <tr class="c-fw"><td><i></i>lpc.rs、smbios.rs</td><td>LPC ブリッジの設定空間、VM の識別情報</td></tr>
+      <tr class="c-api"><td><i></i>api/</td><td>ソケットのサーバー、要求の処理、イベント</td></tr>
+      <tr class="c-api"><td><i></i>client.rs</td><td><code>tivisor status</code> などのコマンド</td></tr>
+      <tr class="c-api"><td><i></i>json/</td><td>JSON の読み書き</td></tr>
+      <tr class="c-api"><td><i></i>run/end.rs</td><td>終了処理</td></tr>
+      <tr class="c-api"><td><i></i>terminal.rs と terminal/</td><td>端末の部品。使うコマンドはまだない</td></tr>
     </tbody>
   </table>
   <p class="small muted">いずれも <code>crates/tivisor/src/</code> にある。</p>
