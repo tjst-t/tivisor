@@ -67,6 +67,17 @@ impl ArgumentFile {
             let file = File::from(descriptor?);
             // The path can mean another pipe if `/dev` is an unusual one.
             if id(&file.metadata()?) == id(&found.metadata) {
+                // Nobody would ever tell a read of this descriptor that there is no data.
+                // SAFETY: the call has no memory operand.
+                let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if flags & libc::O_ACCMODE == libc::O_WRONLY {
+                    return Err(io::Error::other(
+                        "this is the end of a pipe that can only be written to",
+                    ));
+                }
                 return Ok(file);
             }
         }

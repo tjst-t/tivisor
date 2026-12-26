@@ -22,6 +22,8 @@ mod common;
 mod boot;
 #[path = "../../tests/common/directory.rs"]
 mod directory;
+#[path = "../../tests/common/efi.rs"]
+mod efi;
 mod lists;
 mod no_files;
 mod power_off;

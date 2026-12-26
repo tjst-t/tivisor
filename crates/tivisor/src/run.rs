@@ -338,6 +338,35 @@ impl Arguments {
     }
 }
 
+impl BootFiles {
+    /// Reads the files. The firmware tries the disks in these slots, in this order.
+    fn read(
+        &self,
+        inherited: &[OwnedFd],
+        memory: u64,
+        disk_slots: Vec<u8>,
+    ) -> Result<BootSource, String> {
+        Ok(match self {
+            Self::Kernel {
+                kernel,
+                initramfs,
+                command_line,
+            } => BootSource::Kernel(Kernel {
+                image: read_into_ram("--kernel", kernel, inherited, memory)?,
+                initramfs: match initramfs {
+                    Some(file) => read_into_ram("--initramfs", file, inherited, memory)?,
+                    None => Vec::new(),
+                },
+                command_line: command_line.clone(),
+            }),
+            Self::Firmware(file) => BootSource::Firmware(Firmware {
+                image: read_firmware(file, inherited)?,
+                boot_order: disk_slots,
+            }),
+        })
+    }
+}
+
 /// The files of the arguments, before they are opened.
 struct Files {
     boot: BootFiles,
@@ -888,28 +917,12 @@ fn create(
     }
     .map_err(describe)?;
     let files = files?;
-    let inherited = &files.inherited;
     let (disk_slots, nic_slots) = arguments
         .boot
         .assign_slots(files.disks.len(), arguments.nics.len());
-    let boot = match &files.boot {
-        BootFiles::Kernel {
-            kernel,
-            initramfs,
-            command_line,
-        } => BootSource::Kernel(Kernel {
-            image: read_into_ram("--kernel", kernel, inherited, memory)?,
-            initramfs: match initramfs {
-                Some(file) => read_into_ram("--initramfs", file, inherited, memory)?,
-                None => Vec::new(),
-            },
-            command_line: command_line.clone(),
-        }),
-        BootFiles::Firmware(file) => BootSource::Firmware(Firmware {
-            image: read_firmware(file, inherited)?,
-            boot_order: disk_slots.clone(),
-        }),
-    };
+    let boot = files
+        .boot
+        .read(&files.inherited, memory, disk_slots.clone())?;
     let disks = arguments.disks.iter().zip(&files.disks);
     let disks = disks.map(|(disk, file)| disk.open(file));
     let disks = disks.collect::<Result<Vec<_>, _>>()?;
@@ -1366,6 +1379,18 @@ mod tests {
             let expected = (vec![2, 3, 4], vec![last, last - 1]);
             assert_eq!(boot.assign_slots(3, 2), expected);
         }
+    }
+
+    /// The firmware would find disks without a list too, so its output does not show a missing one.
+    #[test]
+    fn the_firmware_gets_the_slots_of_all_disks() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let files = BootFiles::Firmware(ArgumentFile::find(file.as_ref()).unwrap());
+        let Ok(BootSource::Firmware(firmware)) = files.read(&[], 256 << 20, vec![2, 3, 4]) else {
+            panic!("not a firmware");
+        };
+        assert_eq!(firmware.boot_order, [2, 3, 4]);
+        assert_eq!(firmware.image, std::fs::read(file).unwrap());
     }
 
     #[test]

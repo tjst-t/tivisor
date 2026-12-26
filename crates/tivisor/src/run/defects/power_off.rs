@@ -77,6 +77,13 @@ impl Files {
         fs::write(self.0.join(name), content).unwrap();
     }
 
+    /// Lets `create` make another file with this name.
+    pub(super) fn replace(&self, name: &str, create: impl FnOnce(&Path)) {
+        let path = self.0.join(name);
+        fs::remove_file(&path).unwrap();
+        create(&path);
+    }
+
     /// Returns the process, the lines of the guest, and the messages.
     fn start(&self) -> (Process, mpsc::Receiver<String>, thread::JoinHandle<String>) {
         self.start_test(PROCESS, false)

@@ -1173,6 +1173,31 @@ fn a_named_pipe_is_not_empty_before_it_has_a_writer() {
     assert_eq!((code, &*errors), (Some(0), ""));
 }
 
+/// Data never comes out of the end for writing, so a wait for it would not end.
+#[test]
+fn the_wrong_end_of_a_pipe_is_an_error() {
+    let files = disk_directory();
+    let disk = files.file("disk", &[0; 4096]);
+    for option in ["--kernel", "--firmware"] {
+        for path in ["/dev/fd/950", "/dev/stdin"] {
+            let mut command = tivisor(&["run", "--cpus=1", "--memory-mib=256", option, path]);
+            command.arg("--read-only-disk").arg(&disk);
+            // Somebody can still read from it.
+            let (_reader, writer) = io::pipe().unwrap();
+            if path == "/dev/stdin" {
+                command.stdin(writer);
+            } else {
+                inherit(&mut command, writer.into(), 950);
+            }
+            let (code, _, errors) = Process::start(&mut command).finish();
+            assert_eq!(code, Some(1), "{errors}");
+            for part in [option, "can only be written to"] {
+                assert!(errors.contains(part), "{option} {path}: {errors}");
+            }
+        }
+    }
+}
+
 /// A new named pipe, open for reading. Reads wait.
 fn new_named_pipe(path: &Path) -> File {
     let name = CString::new(path.as_os_str().as_bytes()).unwrap();

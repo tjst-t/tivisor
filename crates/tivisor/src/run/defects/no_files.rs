@@ -78,10 +78,14 @@ fn process_without_files() {
             read_only: true,
         }],
         nics: Vec::new(),
-        boot: Boot::Kernel {
-            kernel: directory.join("kernel"),
-            initramfs: has("initramfs").then(|| directory.join("initramfs")),
-            command_line: "console=ttyS0 panic=-1".into(),
+        boot: if has("firmware") {
+            Boot::Firmware(directory.join("firmware"))
+        } else {
+            Boot::Kernel {
+                kernel: directory.join("kernel"),
+                initramfs: has("initramfs").then(|| directory.join("initramfs")),
+                command_line: "console=ttyS0 panic=-1".into(),
+            }
         },
         cpus: 4,
         memory: 256 << 20,
@@ -147,6 +151,31 @@ fn a_vm_opens_no_files_even_if_it_restarts() {
         }
         assert!(!socket.exists());
     }
+}
+
+/// The same with firmware, which starts a program from the disk. That one writes a variable, and
+/// restarts.
+#[test]
+fn a_vm_with_firmware_opens_no_files_even_if_it_restarts() {
+    let files = Files::new("no-files-firmware", b"");
+    let image = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.tmp/firmware/OVMF.fd");
+    let image = fs::read(image).expect("run scripts/build-firmware.sh first");
+    files.add("firmware", &image);
+    files.replace("disk", |path| {
+        efi::create_disk(path, &efi::variable_writer(), &[]);
+    });
+    let (mut process, lines, errors) = files.start_test(PROCESS, false);
+    for _ in 0..3 {
+        if let Err(e) = try_wait_for(&lines, efi::WRITTEN.trim()) {
+            drop(process);
+            panic!("{e}: {}", errors.join().unwrap());
+        }
+    }
+    send(&process, libc::SIGTERM);
+    let status = process.wait();
+    let errors = errors.join().unwrap();
+    assert_eq!(status.code(), Some(143), "{status}: {errors}");
+    assert!(!errors.contains("error:"), "{errors}");
 }
 
 /// The C library ignores the first of these and then calculates a number from a file. The others
