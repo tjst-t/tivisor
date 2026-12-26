@@ -290,6 +290,8 @@ $b echo madvise >/sys/kernel/mm/transparent_hugepage/enabled
 $b mount -t ext4 /dev/vda /root || stop "disk"
 $b ln -s /proc/self/fd /dev/fd
 $b ln -s /proc/self/fd/0 /dev/stdin
+$b ln -s /proc/self/fd/1 /dev/stdout
+$b ln -s /proc/self/fd/2 /dev/stderr
 $b mkdir -p /dev/pts
 $b mount -t devpts devpts /dev/pts
 [ -c /dev/kvm ] || stop "no /dev/kvm"
