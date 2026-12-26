@@ -162,13 +162,16 @@ fn a_reset_waits_for_io_and_can_be_ended() {
         guest.wait_for_start();
 
         guest.handle.reset().unwrap();
+        // An end that comes before the reset has begun would be the only thing that happens.
+        wait_until("the second reset begins", || {
+            guest.handle.reset_statistics().count == 2
+        });
         std::thread::sleep(4 * WATCH);
         assert!(guest.disks.try_recv().is_err(), "there is a third VM");
         ended = Some(guest.end());
     });
     assert_no_wait(ended.unwrap());
     assert_eq!(result.unwrap(), End::Requested);
-    // The second one had begun.
     assert_eq!(guest.handle.reset_statistics().count, 2);
 }
 
