@@ -701,6 +701,8 @@ struct State {
     hold: Hold,
     /// The [`Operation`], if there is one.
     operating: Option<Operating>,
+    /// See [`MachineHandle::cancel_operations`].
+    cancels_operations: bool,
     /// How often [`Machine::run`] was called.
     runs: u64,
     /// The thread that calls [`Machine::run`] now.
@@ -854,6 +856,7 @@ impl Shared {
                 resets: 0,
                 hold: Hold::No,
                 operating: None,
+                cancels_operations: false,
                 runs: 0,
                 runner: None,
                 started: false,
@@ -1074,6 +1077,8 @@ pub enum OperationError {
     Busy,
     /// The VM ends or has failed, and no other one follows without the operator.
     Ended,
+    /// Somebody has called [`MachineHandle::cancel_operations`]. The VM is as before.
+    Canceled,
     /// The time was over, and the VM is as before: a pause is withdrawn, so the VM runs. After a
     /// resume, it is still paused.
     TimedOut(LateAnswer),
@@ -1091,6 +1096,7 @@ impl fmt::Display for OperationError {
             Self::NotAllowed(state) => write!(f, "the VM {state}"),
             Self::Busy => write!(f, "another operation is not finished yet"),
             Self::Ended => write!(f, "the VM is ending"),
+            Self::Canceled => write!(f, "the operation was canceled"),
             Self::TimedOut(LateAnswer::Vcpus(ids)) => ThreadsError::NoAnswer(ids.clone()).fmt(f),
             Self::TimedOut(LateAnswer::ControlThread) => {
                 write!(f, "the control thread did not answer in time")
@@ -1122,6 +1128,9 @@ struct Operation<'a> {
     runs: u64,
     /// [`State::resets`] when it began, if a later reset cancels it.
     resets: Option<u64>,
+    /// Whether [`State::cancels_operations`] still counts. It does not when the guest may already
+    /// run because of this.
+    can_be_canceled: bool,
 }
 
 impl Drop for Operation<'_> {
@@ -1167,16 +1176,33 @@ impl<'a> Operation<'a> {
             shared,
             runs: state.runs,
             resets: (action == Action::Save).then_some(state.resets),
+            can_be_canceled: true,
         })
     }
 
     /// Fails if the VM of this operation has ended, or no other one follows it. The machine can
-    /// even have been started again. A reset also ends a save.
+    /// even have been started again. A reset also ends a save. Also fails if this was canceled.
     fn check(&self, state: &State) -> Result<(), OperationError> {
         if self.is_last(state) || self.is_reset(state) {
             return Err(OperationError::Ended);
         }
+        if state.cancels_operations && self.can_be_canceled {
+            return Err(OperationError::Canceled);
+        }
         Ok(())
+    }
+
+    /// Why a wait has ended without its result.
+    fn late(&self, answer: LateAnswer) -> OperationError {
+        match self.check(&self.shared.lock()) {
+            Err(OperationError::Canceled) => OperationError::Canceled,
+            _ => OperationError::TimedOut(answer),
+        }
+    }
+
+    /// See [`MachineHandle::cancel_operations`].
+    fn is_canceled(&self) -> bool {
+        self.shared.lock().cancels_operations
     }
 
     fn is_last(&self, state: &State) -> bool {
@@ -1218,6 +1244,8 @@ impl<'a> Operation<'a> {
 
     /// Pauses the VM. If it is reset meanwhile, this pauses the next one before its first
     /// instruction. Otherwise a guest that resets itself all the time could never be paused.
+    ///
+    /// `limit` has to end soon after this was canceled ([`Self::is_canceled`]).
     fn pause(&self, limit: &Limit<'_>) -> Result<(), OperationError> {
         let mut state = self.shared.lock();
         self.check(&state)?;
@@ -1235,7 +1263,7 @@ impl<'a> Operation<'a> {
             );
             let is_ending = match paused {
                 Err(ThreadsError::NoAnswer(ids)) => {
-                    return Err(OperationError::TimedOut(LateAnswer::Vcpus(ids)));
+                    return Err(self.late(LateAnswer::Vcpus(ids)));
                 }
                 Err(ThreadsError::Ended) => true,
                 Ok(()) => match limit.wait(
@@ -1243,7 +1271,7 @@ impl<'a> Operation<'a> {
                     |e| *e == RecvTimeoutError::Timeout,
                 ) {
                     Err(RecvTimeoutError::Timeout) => {
-                        return Err(OperationError::TimedOut(LateAnswer::ControlThread));
+                        return Err(self.late(LateAnswer::ControlThread));
                     }
                     Err(RecvTimeoutError::Disconnected) => true,
                     Ok(()) => false,
@@ -1255,6 +1283,9 @@ impl<'a> Operation<'a> {
                 let mut state = self.shared.lock();
                 // Somebody can have asked for the end or a reset just now, but not after this.
                 if vcpus.is_paused() {
+                    if state.cancels_operations {
+                        return Err(OperationError::Canceled);
+                    }
                     state.hold = Hold::Complete;
                     vcpus.send_event(Event::Paused);
                     return Ok(());
@@ -1275,6 +1306,7 @@ impl<'a> Operation<'a> {
         let is_prepared = matches!(state.phase, Phase::Prepared { .. });
         if let Phase::Prepared { continues } = &mut state.phase {
             *continues = true;
+            self.can_be_canceled = false;
             self.shared.changed.notify_all();
         }
         drop(state);
@@ -1413,7 +1445,8 @@ impl MachineHandle {
     /// any time.
     pub fn pause(&self, timeout: Duration) -> Result<(), OperationError> {
         let limit = Limit::new(timeout);
-        Operation::begin(&self.0, Action::Pause)?.pause(&limit)
+        let operation = Operation::begin(&self.0, Action::Pause)?;
+        operation.pause(&limit.unless(&|| operation.is_canceled()))
     }
 
     /// Lets a paused VM continue. Returns when all vCPUs can run. During a reset, this waits for
@@ -1425,6 +1458,25 @@ impl MachineHandle {
     pub fn resume(&self, timeout: Duration) -> Result<(), OperationError> {
         let limit = Limit::new(timeout);
         Operation::begin(&self.0, Action::Resume)?.resume(&limit)
+    }
+
+    /// Cancels a pause, a resume or a save that is not finished, and refuses new ones, until
+    /// [`Machine::run`] returns. They fail with [`OperationError::Canceled`]. This does not wait.
+    /// It is for somebody who is about to end the VM, and must know whether its guest can still do
+    /// something for that.
+    ///
+    /// Returns true if the guest does not run, and never will again. Otherwise it runs, or will
+    /// soon: a pause is withdrawn, and a resume that has let the first vCPU run is not canceled any
+    /// more. Such a resume of a restored VM can still take some time.
+    pub fn cancel_operations(&self) -> bool {
+        let mut state = self.0.lock();
+        state.cancels_operations = true;
+        self.0.changed.notify_all();
+        // The operations look at this under the same lock before they change it.
+        match state.vm_state() {
+            VmState::Prepared => !matches!(state.phase, Phase::Prepared { continues: true }),
+            state => state == VmState::Paused,
+        }
     }
 
     /// What the VM is doing now.
@@ -1613,6 +1665,7 @@ impl Drop for Finish {
     fn drop(&mut self) {
         let mut state = self.0.lock();
         (state.end, state.over, state.reset) = (false, false, false);
+        state.cancels_operations = false;
         state.runner = None;
         state.hold = Hold::No;
         let last = std::mem::replace(&mut state.phase, Phase::Finished);

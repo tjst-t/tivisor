@@ -652,6 +652,114 @@ fn a_pause_that_takes_too_long_is_withdrawn() {
     assert_eq!(events, [Event::Paused, Event::Resumed]);
 }
 
+/// The device still blocks the vCPU, so only the cancellation can have ended the pause.
+#[test]
+fn a_pause_that_is_canceled_is_withdrawn() {
+    let mut vm = Blocked::new(TIMEOUT * 10);
+    let pause = pause_elsewhere(&vm.handle);
+    // The guest runs again as soon as the device lets it.
+    assert!(!vm.handle.cancel_operations());
+    let result = pause.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(result, Err(OperationError::Canceled));
+    assert_eq!(vm.handle.state(), VmState::Running);
+    assert!(vm.handle.0.lock().hold == Hold::No);
+    vm.next = None;
+    vm.unblock.send(()).unwrap();
+    // A later one has no effect either.
+    assert_eq!(vm.handle.pause(TIMEOUT), Err(OperationError::Canceled));
+    assert!(!vm.handle.cancel_operations());
+    assert!(vm.handle.end());
+    assert_requested(&vm.result);
+    let is_pause = |event: &Event| matches!(event, Event::Paused | Event::Resumed);
+    assert_eq!(vm.events.try_iter().filter(is_pause).count(), 0);
+}
+
+/// Whoever cancels learns whether the guest runs, and that does not change afterwards.
+#[test]
+fn a_cancellation_at_any_moment_of_a_pause_decides_whether_the_guest_runs() {
+    let choice = Choice::new(false);
+    for point in [Point::PauseWanted, Point::Paused] {
+        let (machine, ram, _events) = busy_machine(&choice);
+        let handle = machine.handle();
+        let result = run(machine);
+        wait_until("the machine runs", || handle.has_started());
+        let for_hook = handle.clone();
+        hook::set(point, move || assert!(!for_hook.cancel_operations()));
+        assert_eq!(handle.pause(TIMEOUT), Err(OperationError::Canceled));
+        wait_for_progress(&ram);
+        assert!(handle.end());
+        assert_requested(&result);
+    }
+    // After the pause, or without one.
+    for is_paused in [true, false] {
+        let (machine, ram, _events) = busy_machine(&choice);
+        let handle = machine.handle();
+        let result = run(machine);
+        wait_until("the machine runs", || handle.has_started());
+        if is_paused {
+            handle.pause(TIMEOUT).unwrap();
+        }
+        assert_eq!(handle.cancel_operations(), is_paused);
+        if is_paused {
+            assert_eq!(handle.resume(TIMEOUT), Err(OperationError::Canceled));
+            assert_eq!(handle.state(), VmState::Paused);
+            assert!(vm_is_paused(&handle.0.lock()));
+        } else {
+            wait_for_progress(&ram);
+        }
+        assert!(handle.end());
+        assert_requested(&result);
+    }
+}
+
+/// The resume waits for the next VM, and must not let that one run.
+#[test]
+fn a_resume_during_a_reset_can_be_canceled() {
+    let choice = Choice::new(false);
+    let (machine, ram, events) = busy_machine(&choice);
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the machine runs", || handle.has_started());
+    handle.pause(TIMEOUT).unwrap();
+    let creation = choice.creation.lock().unwrap();
+    handle.reset().unwrap();
+    let resuming = handle.clone();
+    let resume = thread::spawn(move || resuming.resume(TIMEOUT * 10));
+    wait_until("the resume begins", || handle.0.lock().operating.is_some());
+    assert!(handle.cancel_operations());
+    wait_until("the resume ends", || resume.is_finished());
+    assert_eq!(resume.join().unwrap(), Err(OperationError::Canceled));
+    drop(creation);
+    wait_until("the next VM exists", || vm_is_paused(&handle.0.lock()));
+    assert_eq!(counters(&ram), Some([0; VCPUS]));
+    assert!(handle.end());
+    assert_requested(&result);
+    assert!(!events.try_iter().any(|event| event == Event::Resumed));
+}
+
+/// The machine can be used again.
+#[test]
+fn a_cancellation_does_not_last_longer_than_the_run() {
+    let choice = Choice::new(false);
+    let (mut machine, ram, _events) = busy_machine(&choice);
+    let handle = machine.handle();
+    let (sender, results) = channel();
+    thread::spawn(move || {
+        for _ in 0..2 {
+            let _ = sender.send(machine.run());
+        }
+    });
+    wait_until("the machine runs", || handle.has_started());
+    wait_for_progress(&ram);
+    handle.cancel_operations();
+    assert!(handle.end());
+    assert_requested(&results);
+    wait_until("it runs again", || handle.state() == VmState::Running);
+    handle.pause(TIMEOUT).unwrap();
+    assert!(handle.end());
+    assert_requested(&results);
+}
+
 /// A device never answers. The end works anyway, and whoever waits for the pause learns it
 /// before the time for the vCPUs is over.
 #[test]

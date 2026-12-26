@@ -377,6 +377,23 @@ fn a_prepared_vm_can_continue_after_the_time_is_over() {
     assert_eq!(handle.pause(TIMEOUT), Err(refused));
 }
 
+/// Before somebody wants the VM to continue, the guest never runs. After that, nobody can stop it.
+#[test]
+fn a_cancellation_does_not_stop_a_restored_vm_that_continues() {
+    let handle = prepared();
+    assert!(handle.cancel_operations());
+    assert_eq!(handle.resume(TIMEOUT), Err(OperationError::Canceled));
+    assert!(!continues(&handle));
+
+    let handle = prepared();
+    let resuming = handle.clone();
+    let resume = thread::spawn(move || resuming.resume(Duration::from_millis(300)));
+    wait_until("the VM continues", || continues(&handle));
+    assert!(!handle.cancel_operations());
+    let late = Err(OperationError::ResumedLate(vec![0, 1]));
+    assert_eq!(resume.join().unwrap(), late);
+}
+
 /// The event tells what a log needs.
 #[test]
 fn the_event_belongs_to_the_saved_data() {

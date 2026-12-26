@@ -36,11 +36,11 @@ impl MachineHandle {
     /// [`Event::Resumed`] can come after its [`Event::Started`]. The files can contain a part of
     /// the data.
     ///
-    /// Meanwhile, [`Self::end`] and [`Self::reset`] work as usual and cancel the save. The error
-    /// tells it ([`SaveError::Reset`]). They can come too late for that, and then this succeeds:
-    /// they do not change the data any more. A reset by the guest while this waits for the vCPUs
-    /// cancels nothing, or a guest could prevent every save. The next VM is then saved before its
-    /// first instruction. The power button cannot be pressed.
+    /// Meanwhile, [`Self::end`] and [`Self::reset`] work as usual and cancel the save, and so does
+    /// [`Self::cancel_operations`]. The error tells it ([`SaveError::Reset`]). They can come too
+    /// late for that, and then this succeeds: they do not change the data any more. A reset by the
+    /// guest while this waits for the vCPUs cancels nothing, or a guest could prevent every save.
+    /// The next VM is then saved before its first instruction. The power button cannot be pressed.
     ///
     /// The next VM after a reset starts only when this has let the last one go. That can take
     /// longer if the disk does not answer ([`Event::SaveNotFinished`]).
@@ -123,7 +123,7 @@ struct Attempt<'a> {
 }
 
 impl<'a> Operation<'a> {
-    /// Whether the VM ends, or was reset by the operator.
+    /// Whether the VM ends, or was reset by the operator, or this was canceled.
     fn is_interrupted(&self) -> bool {
         self.check(&self.shared.lock()).is_err()
     }
@@ -163,11 +163,12 @@ impl<'a> Operation<'a> {
         }
         let state = self.shared.lock();
         let (is_last, is_reset) = (self.is_last(&state), self.is_reset(&state));
+        let is_canceled = state.cancels_operations;
         drop(state);
         match error {
             _ if is_last => self.shared.explain(OperationError::Ended),
             _ if is_reset => SaveError::Reset,
-            _ if canceled() => SaveError::Canceled,
+            _ if is_canceled || canceled() => SaveError::Canceled,
             // The VM has gone for another reason.
             SaveError::Canceled => self.shared.explain(OperationError::Ended),
             error => error,

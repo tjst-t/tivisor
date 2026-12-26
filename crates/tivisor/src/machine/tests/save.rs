@@ -952,6 +952,23 @@ fn the_end_of_the_vm_cancels_a_save_until_it_has_succeeded() {
     }
 }
 
+/// The same as with the function that the caller of the save has.
+#[test]
+fn a_cancellation_of_all_operations_ends_a_save() {
+    let files = Files::new();
+    for point in STEPS.into_iter().chain([Point::PauseWanted]) {
+        let guest = Guest::new();
+        let handle = guest.handle.clone();
+        hook::set(point, move || {
+            handle.cancel_operations();
+        });
+        let error = guest.save(&files).unwrap_err();
+        assert!(matches!(error, SaveError::Canceled), "{point:?}: {error:?}");
+        assert_eq!(guest.handle.state(), VmState::Running);
+        guest.end();
+    }
+}
+
 /// The disk of a saved VM can already be used elsewhere.
 #[test]
 fn the_devices_of_a_saved_vm_do_not_continue_when_it_ends() {
