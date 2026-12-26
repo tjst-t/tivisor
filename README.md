@@ -4,7 +4,7 @@ TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM.
 
 > **Status: early development.** The specification and design are written, and the implementation is in progress. The command `tivisor run` starts a Linux kernel directly, or UEFI firmware that boots from a disk, on up to 255 vCPUs, with raw disks and network interfaces, and shows the serial output. `tivisor console` connects a terminal to the serial port. The guest can restart and turn the power off. There is no command to save a VM yet. The management API can show the status and the events, pause and restart the VM, press its power button, and end it. UEFI variables and Secure Boot do not work as on a real machine ([details](#starting-from-a-disk-with-uefi)). The process isolates itself from the host, but this is new and was only tested on one host, so do not use it for guests that you do not trust.
 >
-> **To try it with Ubuntu and SSH, see [`docs/try-ubuntu.md`](docs/try-ubuntu.md).**
+> **To try it with Ubuntu, with SSH or at the serial console, see [`docs/try-ubuntu.md`](docs/try-ubuntu.md).**
 
 The name combines Ti (titanium — strong and light) with *hypervisor*. It is unrelated to the ARM research hypervisor "T-Visor".
 
@@ -39,7 +39,7 @@ See [`docs/plan/index.html`](docs/plan/index.html) for the implementation plan (
 
 ## Running a VM
 
-[`docs/try-ubuntu.md`](docs/try-ubuntu.md) explains how to run Ubuntu with one script and log in with SSH. This section describes `tivisor run` itself.
+[`docs/try-ubuntu.md`](docs/try-ubuntu.md) explains how to run Ubuntu with one script, and log in with SSH or at the serial console. This section describes `tivisor run` itself.
 
 You need a host that passes `cargo run -- check`, with access to `/dev/kvm`. This example uses the kernel of the tests and a small initramfs with a static [BusyBox](https://busybox.net/) (`busybox-static` on Ubuntu):
 
@@ -118,7 +118,8 @@ The guest only shows messages if the command line of the kernel contains `consol
   - `Ctrl+]` and then `q` leaves the console. The VM continues. **A login in the guest stays open, and the next person at the console gets it, so log out before you leave.** `Ctrl+]` twice sends `Ctrl+]` to the guest, and `Ctrl+]` and then `?` shows a help. Many keyboards send the same with Ctrl+5.
   - Only one client can use the console. `--take-over` closes the connection of another one. With `--instance ID`, it only connects to the process that `tivisor status` has shown with this ID.
   - The connection stays while the VM is paused and when it restarts. When the VM ends, the command ends with 0. It ends with 1 if somebody else takes over the console, and with 4 if nobody can tell what has happened to the VM, for example because its process was killed.
-  - The guest does not know the size of your terminal. The help shows a command for the guest that sets it, such as `stty rows 50 cols 200`.
+  - The guest does not know the size of your terminal, and mostly assumes 80x24 characters. The help shows a command for the guest that sets it, such as `stty rows 50 cols 200`. **Run it after every login.** Without it, lines can appear over others in a larger terminal, for example after an editor. The guest mostly also assumes a simple terminal (`TERM=vt220`). `export TERM=xterm-256color` adds colors, and the keys Home and End.
+  - To repair a guest that does not start or that you cannot log in to, see [below](#repairing-a-guest-at-the-serial-console).
   - The guest cannot send everything to your terminal: only what editors, menus and shells need for their display. The rest is dropped, for example access to the clipboard, titles, and questions to the terminal. The mouse does not work. **But the guest can print any text anywhere, also a message that looks like one of `tivisor`, or the prompt of your host.** You have only left the console if you have pressed the keys for it. So never type a password for something else because the guest seems to ask for it.
   - What you type mostly appears in the output of the guest, so it is also in the standard output of `tivisor run`, and in logs of it.
   - If the guest does not read, up to 1 MiB of input waits. What comes after that is dropped, and a warning says so. If the terminal is slow, old output of the guest is dropped, and a line says how much. The VM never waits.
@@ -150,9 +151,42 @@ With a network interface (`--nic`), this was tested with the cloud images of Ubu
 - **UEFI variables are lost at every restart.** The guest can write them, and that seems to succeed: it can also read them again. But they are only in its RAM. This affects a boot order or a next boot that `efibootmgr` sets, and keys that are enrolled with `mokutil`. TiVisor cannot see that the guest writes them, so there is no warning.
 - **Secure Boot does not protect the VM.** The guest sees it as disabled and in the setup mode. Keys that the guest enrolls are lost at the next restart too.
 - **Boot order:** the firmware tries the disks in the order of the command line. On each one, it looks only for `\EFI\BOOT\BOOTX64.EFI`, as on removable media, because there are no variables that name another file. Cloud images usually have this file. The firmware does not boot from the network.
-- **If no disk has a boot loader,** the firmware prints `No bootable option or device was found` and waits for a key, which it cannot get. The VM does not end by itself. The firmware does not react to the power button either, so after SIGINT or SIGTERM the VM ends after 30 seconds if there is a disk that the guest can write to, and at once otherwise.
+- **If no disk has a boot loader,** the firmware prints `No bootable option or device was found` and waits for a key. With `tivisor console`, you can press one, and use the menus of the firmware with the arrow keys, Enter and Esc. The VM does not end by itself. The firmware does not react to the power button either, so after SIGINT or SIGTERM the VM ends after 30 seconds if there is a disk that the guest can write to, and at once otherwise.
 - `--initramfs` and `--cmdline` cannot be used, because the boot loader decides about both. The guest shows messages on the serial port only if its own settings say so, as in cloud images.
 - The VM needs at least 256 MiB of RAM and one disk, and can have 29 disks and network interfaces together.
+
+## Repairing a guest at the serial console
+
+The console works without a network and before the operating system has started. So you can choose another kernel, change the arguments of the kernel, and get a shell. This needs a VM with `--firmware` and `--api`, and a boot loader that uses the console of the firmware or the serial port. All of this was tested with the cloud image of Ubuntu 24.04, but not with other systems. `scripts/console-tests.py` repeats most of it.
+
+**Prepare the guest before you need this:**
+
+- The boot menu must wait for a key. In the cloud images of Ubuntu it does not, and there is no reliable way to open it then: holding Esc during the start mostly did not work. To change that, run this in the guest:
+
+  ```sh
+  printf 'GRUB_TIMEOUT_STYLE=menu\nGRUB_TIMEOUT=5\nGRUB_RECORDFAIL_TIMEOUT=5\n' |
+      sudo tee /etc/default/grub.d/90-console.cfg
+  sudo update-grub
+  ```
+
+- Cloud images have no password, so nobody can log in at the console. Set one with `sudo passwd USER`. This does not turn on passwords for SSH.
+
+**Open the boot menu:**
+
+1. Run `tivisor console --api PATH`, in a terminal with at least 80x24 characters.
+2. Restart the guest, with `sudo reboot` at the console. If it does not react any more, run `tivisor reset --api PATH` in another terminal, but everything is then lost that it has not flushed to its disks. The console stays connected.
+3. When the menu appears, press an arrow key within 5 seconds. This stops the countdown. **Do not press Esc:** before the menu, it can open the one of the firmware, and in the menu, it leaves for the prompt `grub>`. To come back from there, type `normal` and press Enter.
+
+**In the menu:**
+
+- **To start an older kernel,** choose `Advanced options for Ubuntu`, press Enter, and choose the kernel.
+- **To change the arguments of the kernel** for this start only, press `e`. Go down to the line that begins with `linux`, press Ctrl+E for its end, type a space and the argument, and press Ctrl+X to start.
+  - `systemd.unit=rescue.target` starts only the most important services. Press Enter for a shell of root. `exit` continues with the normal start.
+  - `init=/bin/bash` starts a shell of root and nothing else, for example if you have forgotten the password. Run `mount -o remount,rw /`, then `passwd USER`, and then `sync` and `mount -o remount,ro /`. At the end, restart the guest with `tivisor reset --api PATH`.
+- The firmware and the boot loader only know the arrow keys, Backspace, Enter, Esc and keys with Ctrl: Ctrl+A and Ctrl+E for the start and the end of the line, and Ctrl+D to delete. **Home, End, Delete and the function keys act like Esc, so the editor of the boot loader closes and your changes are lost.**
+- The command `exit` of the boot loader and the entry `UEFI Firmware Settings` do not lead to the firmware. After `exit`, the VM hangs until you reset it.
+
+**At the end,** log out before you leave the console with Ctrl+] and then `q`. Everybody who can use the console can get a shell of root in these ways, without a password. So it is as important to protect the socket as the disk.
 
 ## Tests
 
@@ -187,6 +221,12 @@ One test uses the management API with `varlinkctl` (systemd 255 or newer), which
 
 ```sh
 scripts/varlink-tests.sh
+```
+
+Another script uses Ubuntu only through the serial console: the boot menu, the login, editors, and the repairs [above](#repairing-a-guest-at-the-serial-console). It uses tmux to see the screen, takes about 5 minutes, and downloads 600 MB the first time:
+
+```sh
+scripts/console-tests.py       # needs tmux, python3, and what scripts/try-ubuntu.sh needs, but no sudo
 ```
 
 To run the tests with the KVM of another version of Linux, in a VM on this host:

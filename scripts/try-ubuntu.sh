@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs an official Ubuntu cloud image with TiVisor, and connects to it with SSH.
+# Runs an official Ubuntu cloud image with TiVisor, and connects to it with SSH or at its serial
+# console.
 # docs/try-ubuntu.md explains how to use this, and what does not work yet.
 #
 # The VM starts UEFI firmware, which starts the boot loader and the kernel of the disk. With
@@ -33,7 +34,11 @@ Commands:
                              --direct from a downloaded kernel, not the one on the disk.
   ssh [COMMAND]              Log in to the running VM, or run a command in it. Waits until
                              the VM is ready.
-  remove                     Delete the disk and the keys of the VM, but not the download
+  console [--take-over]      Connect this terminal to the serial port of the running VM, also
+                             if SSH does not work. Ctrl+] and then q leaves it. --take-over
+                             closes the connection of another terminal.
+  remove                     Delete the disk, the keys and the password of the VM, but not
+                             the download
 END
 }
 
@@ -79,6 +84,10 @@ root=$(cd "$(dirname "$script")/.." && pwd)
 tivisor=$root/target/release/tivisor
 firmware=$root/.tmp/firmware/OVMF.fd
 directory=$root/.tmp/try-ubuntu
+downloads=$directory/download
+# The socket of the management API. It has its own directory, because TiVisor keeps the permission
+# to remove files there while the VM runs. Relative, because the path of a socket must be short.
+api=api/socket
 
 # The part in the namespace that needs privileges there. Arguments: how to drop them ("user" or
 # "root"), the IDs of the user and the group, the network namespace of the host, how to boot ("uefi"
@@ -138,7 +147,10 @@ if [ "${1-}" = --run ]; then
     echo $$ >pid
     # A socket in the file system connects the SSH client outside of the namespace with the guest.
     # It retries until the guest is ready.
-    rm -f ssh.sock
+    # TiVisor does not start if there is a file at the path of its socket, and leaves the socket
+    # there if it is killed. The lock says that no other VM uses it.
+    rm -f ssh.sock "$api"
+    mkdir -p -m 700 api
     setsid setpriv --pdeathsig TERM socat UNIX-LISTEN:ssh.sock,fork,mode=600 \
         TCP:10.0.0.2:22,connect-timeout=2,retry=240,interval=0.5 \
         </dev/null >socat.log 2>&1 8>&- 9>&- &
@@ -146,8 +158,8 @@ if [ "${1-}" = --run ]; then
     cpus=$3
     memory=$4
     if [ "$2" = direct ]; then
-        set -- --kernel "download/$name-vmlinuz-generic" \
-            --initramfs "download/$name-initrd-generic" \
+        set -- --kernel "$downloads/$name-vmlinuz-generic" \
+            --initramfs "$downloads/$name-initrd-generic" \
             --cmdline "root=LABEL=cloudimg-rootfs ro console=ttyS0 panic=-1"
     else
         set -- --firmware "$firmware"
@@ -156,7 +168,8 @@ if [ "${1-}" = --run ]; then
     # terminal. The shell ignores SIGINT for commands in the background, which `env` undoes.
     env --default-signal=INT,QUIT setsid setpriv --pdeathsig TERM \
         "$tivisor" run "$@" --cpus "$cpus" --memory-mib "$memory" \
-        --disk disk.raw --read-only-disk seed.iso --nic "tap0,$mac" </dev/null 8>&- 9>&- &
+        --disk disk.raw --read-only-disk seed.iso --nic "tap0,$mac" --api "$api" \
+        </dev/null 8>&- 9>&- &
     vm=$!
     [ -z "$signal" ] || pass_on
     wait_for "$vm"
@@ -164,27 +177,36 @@ if [ "${1-}" = --run ]; then
     # save. The group does not exist yet if TiVisor has failed very early.
     kill -s KILL -- "-$socat" 2>/dev/null || kill -s KILL "$socat" 2>/dev/null || :
     wait "$socat" 2>/dev/null || :
-    rm -f ssh.sock pid
+    rm -f ssh.sock pid "$api"
     exit "$code"
 fi
 
 # Arguments: name of the file, its checksum, its URL.
 fetch() {
-    if [ -f "download/$1" ]; then
-        echo "$2  download/$1" | sha256sum --check --status && return
-        echo "The file download/$1 is damaged, so this downloads it again."
+    # scripts/console-tests.py can download at the same time as a start.
+    exec 7<"$downloads"
+    flock 7
+    fetch_alone "$@"
+    exec 7<&-
+}
+fetch_alone() {
+    if [ -f "$downloads/$1" ]; then
+        echo "$2  $downloads/$1" | sha256sum --check --status && return
+        echo "The file $downloads/$1 is damaged, so this downloads it again."
     fi
     echo "Downloading $3"
     progress=--silent
     [ ! -t 2 ] || progress=--progress-bar
-    curl --fail --show-error --location "$progress" --output download/partial "$3"
-    echo "$2  download/partial" | sha256sum --check --status || fail "wrong checksum of $3"
-    mv download/partial "download/$1"
+    curl --fail --show-error --location "$progress" --output "$downloads/partial" "$3"
+    echo "$2  $downloads/partial" | sha256sum --check --status || fail "wrong checksum of $3"
+    mv "$downloads/partial" "$downloads/$1"
 }
 
-# Creates the keys, the configuration for cloud-init and the disk, in the current directory.
+# Creates the keys, the password, the configuration for cloud-init and the disk, in the current
+# directory.
 create() {
-    echo "Creating the VM in $directory"
+    fetch "$name.img" "$image_sum" "$url/$name.img"
+    echo "Creating the VM in $(pwd)"
     rm -rf seed
     mkdir seed
     rm -f id_ed25519 id_ed25519.pub host_key host_key.pub
@@ -192,6 +214,12 @@ create() {
     # The key of the guest is created here too, so the first connection already verifies it.
     ssh-keygen -q -t ed25519 -N '' -C try-ubuntu -f host_key
     echo "try-ubuntu $(cat host_key.pub)" >known_hosts
+    # The password is only for the serial console: SSH accepts none. The image has none either, so
+    # without this nobody could log in at the console. The letters are easy to tell apart. The guest
+    # only gets a hash.
+    LC_ALL=C tr -dc a-km-np-z2-9 </dev/urandom | head -c 12 >console-password
+    echo >>console-password
+    password_hash=$(openssl passwd -6 -stdin <console-password)
     # With RemoteForward, apt in the guest uses this SSH client as a proxy. The guest can open
     # connections to the servers of PermitRemoteOpen, and to nothing else.
     cat >ssh_config <<'END'
@@ -226,7 +254,9 @@ ethernets:
 END
     # snapd cannot reach its server, and then needs 30 seconds to stop. TiVisor waits only that
     # long for the guest after Ctrl-C. Automatic updates are off, because they would block apt
-    # during the first connection.
+    # during the first connection. The image has a boot menu without any time to press a key, so
+    # this changes that. It has an effect from the second start on. The text for the login prompt is
+    # there because the output of the guest hides what `console` prints before it.
     cat >seed/user-data <<END
 #cloud-config
 ssh_authorized_keys:
@@ -235,6 +265,11 @@ ssh_keys:
   ed25519_public: $(cat host_key.pub)
   ed25519_private: |
 $(sed 's/^/    /' host_key)
+ssh_pwauth: false
+chpasswd:
+  expire: false
+  users:
+    - {name: ubuntu, type: hash, password: "$password_hash"}
 bootcmd:
   - [systemctl, mask, --now, snapd.service, snapd.socket, snapd.seeded.service]
 write_files:
@@ -242,35 +277,45 @@ write_files:
     content: |
       Acquire::http::Proxy "socks5h://127.0.0.1:1080";
       APT::Periodic::Enable "0";
+  - path: /etc/default/grub.d/90-try-ubuntu.cfg
+    content: |
+      GRUB_TIMEOUT_STYLE=menu
+      GRUB_TIMEOUT=5
+      GRUB_RECORDFAIL_TIMEOUT=5
+  - path: /etc/issue.d/try-ubuntu.issue
+    content: |
+      The user is ubuntu. The password is on the host, in .tmp/try-ubuntu/console-password
+runcmd:
+  - [update-grub]
+  - [sync]
 END
     genisoimage -quiet -output seed.iso -volid cidata -joliet -rock seed
     rm -rf seed host_key
-    qemu-img convert -f qcow2 -O raw "download/$name.img" disk.partial
+    qemu-img convert -f qcow2 -O raw "$downloads/$name.img" disk.partial
     # Only what the guest writes uses space on the host. Ubuntu extends its file system itself.
     truncate --size 10G disk.partial
     mv disk.partial disk.raw
 }
 
 start() {
-    need curl flock genisoimage ip qemu-img setpriv setsid sha256sum socat ssh ssh-keygen unshare
+    need curl flock genisoimage ip openssl qemu-img setpriv setsid sha256sum socat ssh ssh-keygen \
+        unshare
     [ "$1" = direct ] || [ -f "$firmware" ] ||
         fail "there is no UEFI firmware. Run scripts/build-firmware.sh, or start with --direct"
     [ -x "$tivisor" ] || fail "there is no $tivisor. Run: cargo build --release"
     "$tivisor" check >/dev/null || fail "this host cannot run TiVisor. Run: $tivisor check"
     umask 077
-    mkdir -p "$directory/download"
+    mkdir -p "$downloads"
     cd "$directory"
     lock_files
-    rm -f ssh.sock pid
+    rm -f ssh.sock pid "$api"
     if [ "$1" = direct ]; then
         fetch "$name-vmlinuz-generic" "$kernel_sum" "$url/unpacked/$name-vmlinuz-generic"
         fetch "$name-initrd-generic" "$initramfs_sum" "$url/unpacked/$name-initrd-generic"
     fi
-    if [ ! -f disk.raw ]; then
-        fetch "$name.img" "$image_sum" "$url/$name.img"
-        create
-    fi
+    [ -f disk.raw ] || create
     echo "Starting the VM. To log in, run this in another terminal: scripts/try-ubuntu.sh ssh"
+    echo "To use its serial port, also for the boot menu, run: scripts/try-ubuntu.sh console"
     set -- "$(id -u)" "$(id -g)" "$(readlink /proc/self/ns/net)" "$@"
     # The part in the namespace takes this lock again, because `sudo` would close it.
     exec 9>&-
@@ -332,13 +377,36 @@ ssh)
     [ -S ssh.sock ] || fail "the VM has not started yet. Try again when the other terminal shows it"
     exec ssh -F ssh_config try-ubuntu "$@"
     ;;
+console)
+    shift
+    need flock
+    [ $# -eq 0 ] || [ "$*" = --take-over ] || fail "the only argument can be --take-over"
+    cd "$directory" 2>/dev/null || fail "there is no VM. Run: scripts/try-ubuntu.sh start"
+    ! flock --nonblock lock true || fail "the VM is not running. Run: scripts/try-ubuntu.sh start"
+    [ -S "$api" ] || fail "the VM has not started yet, or an earlier version of this script did it"
+    if [ -f console-password ]; then
+        echo "The user is ubuntu. The password is in $directory/console-password"
+    else
+        echo "An earlier version of this script has created this VM, without a password. To log in"
+        echo "here, first set one with SSH: scripts/try-ubuntu.sh ssh, and then: sudo passwd ubuntu"
+    fi
+    exec "$tivisor" console --api "$api" "$@"
+    ;;
+# For scripts/console-tests.py: creates a VM in another directory, and does not start it.
+--create)
+    need curl flock genisoimage openssl qemu-img sha256sum ssh-keygen
+    umask 077
+    mkdir -p "$downloads"
+    cd "$2"
+    create
+    ;;
 remove)
     cd "$directory" 2>/dev/null || fail "there is no VM"
     lock_files
-    rm -rf seed
-    rm -f disk.raw disk.partial seed.iso id_ed25519 id_ed25519.pub host_key host_key.pub \
-        known_hosts ssh_config ssh.sock pid socat.log
-    echo "The download is still in $directory/download"
+    rm -rf seed api
+    rm -f disk.raw disk.partial seed.iso console-password id_ed25519 id_ed25519.pub host_key \
+        host_key.pub known_hosts ssh_config ssh.sock pid socat.log
+    echo "The download is still in $downloads"
     ;;
 help | --help)
     usage
