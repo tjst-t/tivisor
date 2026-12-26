@@ -90,12 +90,14 @@ struct Restoring {
     machine: Machine,
     text: Text,
     events: Receiver<(u64, Event)>,
+    input: SerialInput,
 }
 
 fn restoring(waits: bool) -> Restoring {
     let (state, ram) = saved_vm();
     let text = Text::default();
     let mut config = letters_config(&text);
+    let input = config.serial_input.clone();
     let (sender, events) = channel();
     config.on_event = Box::new(move |boot, event| {
         if !matches!(
@@ -115,6 +117,7 @@ fn restoring(waits: bool) -> Restoring {
         machine,
         text,
         events,
+        input,
     }
 }
 
@@ -151,6 +154,7 @@ fn a_reset_during_the_start_is_not_lost() {
             machine,
             text,
             events,
+            ..
         } = restoring(false);
         let handle = machine.handle();
         let result = run_with(machine, point, |handle| {
@@ -204,6 +208,7 @@ fn a_vm_is_prepared_from_the_beginning() {
         machine,
         text,
         events,
+        ..
     } = restoring(true);
     let handle = machine.handle();
     let result = run_with(machine, Point::Begun, |handle| {
@@ -232,6 +237,7 @@ fn a_pause_during_the_start_stops_the_guest_before_it_continues() {
         machine,
         text,
         events,
+        ..
     } = restoring(false);
     let handle = machine.handle();
     let result = paused_during_the_start(machine);
@@ -394,4 +400,144 @@ fn the_event_belongs_to_the_saved_data() {
     assert_eq!(events.recv_timeout(TIMEOUT).unwrap().id, id);
     handle.end();
     assert_requested(&result);
+}
+
+fn assert_takes_nothing(input: &SerialInput) {
+    assert!(!input.wait(Duration::ZERO));
+    assert_eq!(input.send(b"x"), 0);
+}
+
+fn assert_takes_a_byte(input: &SerialInput) {
+    assert!(input.wait(TIMEOUT));
+    assert_eq!(input.send(b"x"), 1);
+}
+
+/// Keeps the UART of the VM. Without it, the input would take nothing for that reason alone.
+fn source(handle: &MachineHandle) -> Option<Arc<Source>> {
+    match &handle.0.lock().phase {
+        Phase::Running { source, .. } => Some(Arc::clone(source)),
+        _ => None,
+    }
+}
+
+/// What a VM takes that never runs its guest would be lost.
+#[test]
+fn a_vm_takes_no_input_until_nothing_can_prevent_its_start() {
+    for is_restored in [false, true] {
+        for point in [Point::Begun, Point::Starting, Point::Announced] {
+            let (machine, input) = if is_restored {
+                let Restoring { machine, input, .. } = restoring(false);
+                (machine, input)
+            } else {
+                let config = letters_config(&Text::default());
+                let input = config.serial_input.clone();
+                let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+                (machine, input)
+            };
+            let sender = input.clone();
+            let (ends, had) = channel();
+            let result = run_with(machine, point, move |handle| {
+                assert_takes_nothing(&sender);
+                ends.send(source(handle)).unwrap();
+                handle.end();
+            });
+            let machine = ended(&result);
+            let source = had.recv().unwrap();
+            assert_eq!(source.is_some(), point != Point::Begun);
+            assert_takes_nothing(&input);
+            drop(source);
+            if !is_restored {
+                // The next VM gets it.
+                let handle = machine.handle();
+                let result = run(machine);
+                assert_takes_a_byte(&input);
+                handle.end();
+                assert_requested(&result);
+            }
+        }
+    }
+}
+
+/// The devices can fail, at first and after each reset.
+#[test]
+fn a_vm_takes_no_input_while_it_is_built() {
+    let text = Text::default();
+    let mut config = letters_config(&text);
+    let input = config.serial_input.clone();
+    let (sender, builds) = channel();
+    let while_built = input.clone();
+    config.add_devices = Box::new(move |_, _, _| {
+        assert_takes_nothing(&while_built);
+        sender.send(()).unwrap();
+        Ok(())
+    });
+    let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    let handle = machine.handle();
+    assert_takes_nothing(&input);
+    let result = run(machine);
+    for boot in 1..=4 {
+        wait_until("the guest runs", || text.starts() == boot);
+        assert_takes_a_byte(&input);
+        if boot < 4 {
+            assert_eq!(handle.reset(), Ok(boot as u64));
+        }
+    }
+    handle.end();
+    assert_requested(&result);
+    assert_eq!(builds.try_iter().count(), 4);
+}
+
+/// The guest reads it when it continues. A save has it too.
+#[test]
+fn a_vm_that_is_paused_from_the_beginning_takes_input() {
+    for is_reset in [false, true] {
+        let Restoring { machine, input, .. } = restoring(false);
+        let handle = machine.handle();
+        let result = paused_during_the_start(machine);
+        if is_reset {
+            assert_eq!(handle.reset(), Ok(1));
+            wait_until("the next VM is paused", || {
+                let state = handle.0.lock();
+                state.statistics.count == 1 && state.announced_vcpus().is_some()
+            });
+        }
+        assert_takes_a_byte(&input);
+        let [state, ram] = [(); 2].map(|()| memory_file());
+        let files = SaveFiles {
+            state: &state,
+            ram: &ram,
+        };
+        handle.save(&files, TIMEOUT, &|| false).unwrap();
+        handle.end();
+        ended(&result);
+        let saved = SavedState::read_from_file(&state).unwrap();
+        assert_eq!(saved.contents.serial.received, b"x");
+    }
+}
+
+/// What it took would be neither in the saved state nor reach the guest.
+#[test]
+fn a_saved_vm_takes_nothing_while_it_ends() {
+    let text = Text::default();
+    let config = letters_config(&text);
+    let input = config.serial_input.clone();
+    let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the guest runs", || text.len() > 10);
+    // Until the save, it has a place.
+    assert!(input.wait(TIMEOUT));
+    let [state, ram] = [(); 2].map(|()| memory_file());
+    let files = SaveFiles {
+        state: &state,
+        ram: &ram,
+    };
+    handle.save(&files, TIMEOUT, &|| false).unwrap();
+    let source = source(&handle);
+    assert!(source.is_some());
+    handle.end();
+    assert_requested(&result);
+    // If the end had let the input continue, it would take something until its UART is gone.
+    assert_takes_nothing(&input);
+    drop(source);
 }

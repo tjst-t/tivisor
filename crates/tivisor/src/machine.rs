@@ -180,7 +180,8 @@ pub struct Config {
     /// Receives what the guest sends to COM1, under the conditions of [`Serial`]. The
     /// output of all VMs follows each other here.
     pub serial: Box<dyn Write + Send>,
-    /// Sends to COM1. After a reset, it sends to the next VM. [`Self::serial`] must not use it.
+    /// Sends to COM1, from the moment when the vCPUs may start. A VM that never gets there takes
+    /// nothing. After a reset, it sends to the next VM. [`Self::serial`] must not use it.
     pub serial_input: SerialInput,
     /// How many seconds the real-time clock is ahead of the host at first.
     pub clock_offset: i32,
@@ -1722,7 +1723,6 @@ impl Plan {
         let clock_status = vm.initial_clock_status(&vcpus)?;
         let output: Box<dyn Write + Send> = Box::new(self.serial.clone());
         let com1 = Arc::new(Serial::new(output, interrupts.line(serial::COM1_IRQ)));
-        com1.connect(&self.serial_input);
         editor.add_ports(serial::COM1, serial::PORTS, Arc::<SerialPort>::clone(&com1))?;
         let mut root = PciRoot::new();
         self.boot
@@ -2282,11 +2282,22 @@ impl Machine {
         }
         {
             let mut state = self.shared.lock();
-            if let Phase::Running { is_announced, .. } = &mut state.phase {
+            let ends = state.ends_before_its_start(is_restored);
+            if let Phase::Running {
+                is_announced,
+                source,
+                ..
+            } = &mut state.phase
+            {
                 *is_announced = true;
+                // Every VM gets its input here, also one that is paused. Earlier, it could still
+                // fail or end without its guest, and the bytes that it took would be lost.
+                if !ends {
+                    source.serial.connect(&self.plan.serial_input);
+                }
             }
             state.started = true;
-            if state.ends_before_its_start(is_restored) {
+            if ends {
                 threads.handle().end();
             } else if state.hold == Hold::No {
                 // Otherwise, the operator resumes them later. Nobody waits for the vCPUs here,

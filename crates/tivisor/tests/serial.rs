@@ -13,7 +13,6 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -134,6 +133,81 @@ machine_code!(
     "dec ecx",
     "jnz 2b",
     "jmp 1b",
+);
+
+// Takes all bytes in the handler for COM1 and sends them back. The handler looks at the IIR only once,
+// and then reads as many bytes as the trigger level, or one after a timeout. The command line is the
+// value of the trigger level in the FCR.
+machine_code!(
+    one_look_echo,
+    "mov esi, [rsi + 0x228]", // the address of the command line
+    "movzx ebx, byte ptr [rsi]",
+    "and ebx, 3",
+    "lea rax, [rip + 7f]",
+    "movzx ebp, byte ptr [rax + rbx]",
+    "mov esp, 0x1fff000",
+    // The IDT has only vector 0x40.
+    "mov edi, 0x1ffc400",
+    "lea rax, [rip + 4f]",
+    "mov [rdi], ax",
+    "mov word ptr [rdi + 2], cs",
+    "mov word ptr [rdi + 4], 0x8e00",
+    "shr rax, 16",
+    "mov [rdi + 6], ax",
+    "mov qword ptr [rdi + 8], 0",
+    "push 0x1ffc000",
+    "push 0",
+    "mov word ptr [rsp + 6], 0xfff",
+    "lidt [rsp + 6]",
+    "mov ecx, 0x1b",
+    "rdmsr",
+    "or eax, 0x400", // x2APIC mode
+    "wrmsr",
+    "mov ecx, 0x80f",
+    "xor edx, edx",
+    "mov eax, 0x1ff",
+    "wrmsr",
+    "mov edi, 0xfec00000", // edges of input 4 of the IOAPIC are vector 0x40 of APIC ID 0
+    "mov dword ptr [rdi], 0x19",
+    "mov dword ptr [rdi + 0x10], 0",
+    "mov dword ptr [rdi], 0x18",
+    "mov dword ptr [rdi + 0x10], 0x40",
+    "mov edx, 0x3fa",
+    "mov eax, ebx",
+    "shl eax, 6",
+    "or eax, 1",
+    "out dx, al",
+    "mov edx, 0x3fc",
+    "mov al, 8",
+    "out dx, al",
+    "mov edx, 0x3f9",
+    "mov al, 1",
+    "out dx, al",
+    "mov edx, 0x3f8",
+    "out dx, al",
+    "sti",
+    "1: hlt",
+    "jmp 1b",
+    "4: mov edx, 0x3fa",
+    "in al, dx",
+    "and eax, 0xf",
+    "mov edx, 0x3f8",
+    "mov ecx, ebp",
+    "cmp eax, 0x4",
+    "je 5f",
+    "mov ecx, 1",
+    "cmp eax, 0xc",
+    "jne 6f",
+    "5: in al, dx",
+    "out dx, al",
+    "dec ecx",
+    "jnz 5b",
+    "6: mov ecx, 0x80b", // EOI
+    "xor eax, eax",
+    "xor edx, edx",
+    "wrmsr",
+    "iretq",
+    "7: .byte 1, 4, 8, 14",
 );
 
 fn linux() -> BootSource {
@@ -316,7 +390,7 @@ fn restricted_host() -> Host {
 
 fn linux_receives(vcpus: u32, len: usize) {
     // Linux loses bytes if the program is too far behind, which a busy host can cause.
-    const MAX_UNREAD: usize = 64 << 10;
+    const MAX_UNREAD: usize = 32 << 10;
     let (guest, start) = Guest::linux(vcpus);
     let data = test_data(len);
     let mut sent = 0;
@@ -340,6 +414,23 @@ fn linux_receives_everything_in_order() {
 #[test]
 fn linux_receives_everything_in_order_with_4_vcpus() {
     linux_receives(4, 40_000);
+}
+
+/// Without another edge for the rest of the bytes, the FIFO would stay full.
+#[test]
+fn a_driver_that_looks_at_the_cause_only_once_receives_everything() {
+    for trigger in 0..4 {
+        let boot = BootSource::Kernel(Kernel {
+            command_line: vec![b'0' + trigger],
+            ..Kernel::new(boot::bzimage(one_look_echo()))
+        });
+        let guest = Guest::new(1, 32 << 20, boot);
+        wait_for_len(&guest.ends.output, 1);
+        let data = test_data(2000);
+        send(&guest.ends.input, &data);
+        assert_received(&guest.ends.output, 1, &data);
+        guest.end();
+    }
 }
 
 /// Saves while the host sends, after about `before` bytes came back.
@@ -488,6 +579,8 @@ fn the_input_continues_after_a_save_that_fails() {
             state: &files.state,
             ram: &files.ram,
         };
+        // Otherwise, a busy line would look like a stopped one.
+        assert!(input.wait(TIMEOUT));
         let was_stopped = Cell::new(false);
         thread::scope(|scope| {
             let result = handle.save(&files, TIMEOUT, &|| {
@@ -503,6 +596,16 @@ fn the_input_continues_after_a_save_that_fails() {
             if result.is_ok() {
                 assert!(!input.wait(Duration::from_millis(20)), "it is saved");
                 assert_eq!(input.send(b"x"), 0);
+                // It stays so, because somebody can have continued with the saved data.
+                let mut full = Files::in_memory();
+                full.ram = full_file();
+                let borrowed = SaveFiles {
+                    state: &full.state,
+                    ram: &full.ram,
+                };
+                let again = handle.save(&borrowed, TIMEOUT, &|| false);
+                assert!(matches!(again, Err(SaveError::Ram(_))), "{again:?}");
+                assert!(!input.wait(Duration::from_millis(20)), "it is still saved");
                 handle.resume(TIMEOUT).unwrap();
             }
             result
@@ -522,36 +625,10 @@ fn the_input_continues_after_a_save_that_fails() {
     assert_eq!(len(&guest.ends.output), 1, "the VM is paused");
 
     // After a success, it continues with the VM.
-    assert!(input.wait(TIMEOUT));
     save(&Files::in_memory(), &|| false).unwrap();
     send(input, b"c");
     assert_received(&guest.ends.output, 1, b"abc");
     guest.end();
-}
-
-/// What it took would be neither in the saved state nor reach the guest.
-#[test]
-fn a_saved_vm_takes_nothing_while_it_ends() {
-    let guest = Guest::new(1, 32 << 20, small_guest());
-    let input = guest.ends.input.clone();
-    wait_for_len(&guest.ends.output, 1);
-    let files = Files::in_memory();
-    let borrowed = SaveFiles {
-        state: &files.state,
-        ram: &files.ram,
-    };
-    guest.handle.save(&borrowed, TIMEOUT, &|| false).unwrap();
-    let is_done = AtomicBool::new(false);
-    thread::scope(|scope| {
-        let sender = scope.spawn(|| {
-            while !is_done.load(Ordering::Relaxed) {
-                assert_eq!(input.send(b"a"), 0);
-            }
-        });
-        guest.end();
-        is_done.store(true, Ordering::Relaxed);
-        sender.join().unwrap();
-    });
 }
 
 /// A file that cannot grow.
