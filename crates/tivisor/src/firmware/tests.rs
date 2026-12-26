@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::fd::FromRawFd;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use kvm_bindings::CpuId;
@@ -11,7 +11,7 @@ use crate::blockers::{Blocker, Code, IO_LIMIT};
 use crate::bus::{Device, DeviceBus};
 use crate::control::Event;
 use crate::cpuid;
-use crate::machine::{BootSource, Config, Machine, VmState};
+use crate::machine::{BootSource, Config, Machine, MachineHandle, VmState};
 use crate::pci::PciFunction;
 use crate::range_map::AddressRange;
 use crate::save::{SaveError, SaveFiles};
@@ -133,6 +133,20 @@ fn each_vcpu_knows_the_address_bits_of_the_layout() {
             let mut leaves = cpuid.as_slice().iter();
             let leaf = leaves.find(|leaf| leaf.function == 0x8000_0008).unwrap();
             assert_eq!(leaf.eax >> 16 & 0xff, bits, "vCPU {}", vcpu.id());
+        }
+
+        // Without firmware, this field stays as it is.
+        let eax = |cpuid: &CpuId| {
+            let mut leaves = cpuid.as_slice().iter();
+            leaves.find(|l| l.function == 0x8000_0008).unwrap().eax
+        };
+        let expected = eax(&host.supported_cpuid().unwrap());
+        let map = AddressMap::direct_boot(GIB, host.guest_address_bits().unwrap()).unwrap();
+        let topology = Topology::one_package(5);
+        let builder = crate::vm::VmBuilder::new(&host, &map, topology).unwrap();
+        for vcpu in builder.build().create_vcpus().unwrap() {
+            let cpuid = vcpu.fd().get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES);
+            assert_eq!(eax(&cpuid.unwrap()), expected, "vCPU {}", vcpu.id());
         }
     }
 }
@@ -369,8 +383,8 @@ fn the_vm_cannot_be_saved() {
         let _ = sender.send(event);
     });
     let guest = Running::new(config, |config| Machine::new(host(), config).unwrap());
-    // Before that, the reasons do not say anything about the VM.
-    while guest.handle.blockers(IO_LIMIT).is_empty() {
+    // Before that, the reasons do not say anything about the devices.
+    while guest.handle.blockers(IO_LIMIT).len() < 2 {
         std::thread::yield_now();
     }
     let expected = [
@@ -394,6 +408,75 @@ fn the_vm_cannot_be_saved() {
     for file in &files {
         assert_eq!(file.metadata().unwrap().len(), 0);
     }
+    guest.end();
+    let events: Vec<_> = events.try_iter().collect();
+    assert!(!events.contains(&Event::Paused), "{events:?}");
+}
+
+/// The same while there is no VM. A save would otherwise wait for one and pause it.
+#[test]
+fn the_vm_cannot_be_saved_during_its_start() {
+    type Codes = Vec<Code>;
+    /// Asks for a save, and keeps the thread of the machine from going on meanwhile. If the save
+    /// waits for the VM, it times out.
+    fn save(handle: &MachineHandle) -> Result<Codes, String> {
+        let files = [empty_file(), empty_file()];
+        let [state, ram] = &files;
+        let timeout = Duration::from_secs(1);
+        let files = SaveFiles { state, ram };
+        // The thread of the machine must not do it.
+        let result = std::thread::scope(|scope| {
+            let save = scope.spawn(|| handle.save(&files, timeout, &|| false));
+            save.join().unwrap()
+        });
+        match result {
+            Err(SaveError::Blocked(blockers)) => Ok(blockers.iter().map(|b| b.code).collect()),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    let (sender, results) = std::sync::mpsc::channel();
+    let (event_sender, events) = std::sync::mpsc::channel();
+    let handle = Arc::new(OnceLock::<MachineHandle>::new());
+    let mut config = config(vec![0xf4; IMAGE], 1);
+    let (result, own) = (sender.clone(), Arc::clone(&handle));
+    config.add_devices = Box::new(move |_, _, _| {
+        // The first VM is built before the machine exists.
+        if let Some(handle) = own.get() {
+            result.send(("reset", save(handle)))?;
+        }
+        Ok(())
+    });
+    let own = Arc::clone(&handle);
+    let mut is_first = true;
+    config.on_event = Box::new(move |event| {
+        if matches!(event, Event::Started { .. }) && std::mem::take(&mut is_first) {
+            let _ = sender.send(("first start", save(own.get().unwrap())));
+        }
+        let _ = event_sender.send(event);
+    });
+    let guest = Running::new(config, move |config| {
+        let machine = Machine::new(host(), config).unwrap();
+        assert!(handle.set(machine.handle()).is_ok());
+        machine
+    });
+    let check = |expected: &str, (step, result): (&str, Result<Codes, String>)| {
+        assert_eq!(step, expected);
+        let codes = result.unwrap_or_else(|e| panic!("{step}: {e}"));
+        assert!(
+            codes.contains(&Code::MachineNotSaveable),
+            "{step}: {codes:?}"
+        );
+    };
+    check("first start", results.recv().unwrap());
+    // While a VM starts, a request changes nothing, because that VM is new enough.
+    let result = loop {
+        guest.handle.reset().unwrap();
+        if let Ok(result) = results.recv_timeout(Duration::from_millis(20)) {
+            break result;
+        }
+    };
+    check("reset", result);
     guest.end();
     let events: Vec<_> = events.try_iter().collect();
     assert!(!events.contains(&Event::Paused), "{events:?}");

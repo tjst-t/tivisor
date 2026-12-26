@@ -259,7 +259,7 @@ pub(crate) struct Facts {
     pub(crate) busy_since: Option<Instant>,
     /// Whether the clocks cannot be saved. False while there is no VM.
     pub(crate) tsc_is_unknown: bool,
-    /// Whether there is no format for saving a VM of this kind. False while there is no VM.
+    /// Whether there is no format for saving a VM of this kind. Also known while there is no VM.
     pub(crate) machine_has_no_format: bool,
     /// Empty while there is no VM, for example during a reset.
     pub(crate) devices: Vec<DeviceFacts>,

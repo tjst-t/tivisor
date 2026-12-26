@@ -103,9 +103,17 @@ impl Running {
     /// not get further fails the test.
     #[track_caller]
     pub fn wait_for(&self, text: &str, count: usize) {
+        self.wait_until(&format!("{text:?} number {count}"), |output| {
+            output.matches(text).count() >= count
+        });
+    }
+
+    /// The same until `is_there` is true for all of the output.
+    #[track_caller]
+    pub fn wait_until(&self, what: &str, is_there: impl Fn(&str) -> bool) {
         let mut threads = vcpus();
         let mut patience = Patience::new(&threads, Duration::from_secs(120));
-        while self.output.text().matches(text).count() < count {
+        while !is_there(&self.output.text()) {
             let result = self.handle.result();
             assert!(
                 result.is_none(),
@@ -121,7 +129,7 @@ impl Running {
                 threads = now;
                 assert!(
                     !patience.is_over(&threads),
-                    "no {text:?} number {count}:\n{}",
+                    "no {what}:\n{}",
                     self.output.text()
                 );
             }

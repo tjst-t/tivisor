@@ -66,8 +66,7 @@ const MAX_TRANSFER: u32 = 1 << 20;
 
 /// The largest possible item. The guest can always read a whole item with one request.
 ///
-/// Whoever adds an item whose size depends on the configuration of the VM should compare its
-/// highest size with this at compile time.
+/// The directory is compared with this at compile time, and every item when it is added.
 pub(crate) const MAX_ITEM: usize = MAX_TRANSFER as usize;
 const _: () = {
     let files = (KEY_LAST_FILE - KEY_FIRST_FILE) as usize + 1;

@@ -474,7 +474,7 @@ impl<'a> VmWithVcpus<'a> {
             states,
         } = self;
         let source = vm.source;
-        // The caller has looked for this reason before the VM was paused.
+        // The caller has looked for this reason before the VM was paused, also during a reset.
         let machine = source.machine.ok_or_else(|| {
             SaveError::Blocked(vec![Blocker {
                 code: Code::MachineNotSaveable,

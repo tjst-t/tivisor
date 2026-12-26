@@ -303,7 +303,11 @@ fn image_with_checks() -> Vec<u8> {
 fn images_cannot_be_changed_and_absent_devices_read_as_ones() {
     let _alone = alone();
     let guest = Running::new(config(image_with_checks(), 1, 256 * MIB), create_restricted);
-    guest.wait_for("ok\n", 3);
+    guest.wait_until("result", |output| {
+        output.contains('!') || output.matches("ok\n").count() >= 3
+    });
+    let output = guest.output.text();
+    assert!(!output.contains('!'), "a check has failed: {output}");
     let statistics = guest.handle.reset_statistics();
     assert!(statistics.count >= 2, "{statistics:?}");
     // The last line can still be incomplete.

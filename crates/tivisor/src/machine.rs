@@ -561,6 +561,9 @@ struct State {
     statistics: ResetStatistics,
     /// Of the newest VM.
     ram: RamStatus,
+    /// Whether there is no format for saving a VM that starts like this. It is the same for every
+    /// VM of the machine.
+    has_no_format: bool,
 }
 
 impl State {
@@ -640,6 +643,7 @@ impl Shared {
                 powered_off: false,
                 statistics: ResetStatistics::default(),
                 ram,
+                has_no_format: false,
             }),
             changed: Condvar::new(),
             delays,
@@ -678,7 +682,7 @@ impl Shared {
                 state_since: None,
                 busy_since: state.operating.as_ref().map(|o| o.since),
                 tsc_is_unknown: false,
-                machine_has_no_format: false,
+                machine_has_no_format: state.has_no_format,
                 devices: Vec::new(),
             };
             let exists = matches!(facts.state, VmState::Running | VmState::Paused);
@@ -691,7 +695,6 @@ impl Shared {
                 Phase::Failed { since } => facts.state_since = Some(*since),
                 Phase::Running { source, .. } => {
                     facts.tsc_is_unknown = source.vm.tsc_frequency().is_none();
-                    facts.machine_has_no_format = source.machine.is_none();
                     devices = Some(source.devices.clone());
                 }
                 _ => {}
@@ -1148,7 +1151,8 @@ impl MachineHandle {
     /// `io_limit`, which is [`IO_LIMIT`](crate::blockers::IO_LIMIT) for a save.
     ///
     /// The list can be out of date when the caller gets it, so it promises nothing. While there is
-    /// no VM, or its devices are gone already, the reasons that belong to them are missing. **An
+    /// no VM, or its devices are gone already, the reasons that belong to them are missing, except
+    /// for [`Code::MachineNotSaveable`](crate::blockers::Code::MachineNotSaveable). **An
     /// empty list therefore does not mean that the VM can be saved** during its first start and
     /// during a reset, and when it ends without an error. If it ends because of an error, the list
     /// has [`Code::VmFailed`](crate::blockers::Code::VmFailed) as soon as that is known.
@@ -1494,12 +1498,14 @@ impl Machine {
         let delays = kept.limits.delays();
         let built = plan.build(Box::new(kept), canceled).map_err(|(e, _)| e)?;
         let ram = built.vm.ram_status().clone();
+        let shared = Shared::new(Phase::Created, delays, ram);
+        shared.lock().has_no_format = plan.boot.saved_as().is_none();
         Ok(Self {
             plan,
             leave_timeout: LEAVE_TIMEOUT,
             failure_timeout: config.failure_timeout,
             stage: Stage::Built(Box::new(built)),
-            shared: Shared::new(Phase::Created, delays, ram),
+            shared,
         })
     }
 
