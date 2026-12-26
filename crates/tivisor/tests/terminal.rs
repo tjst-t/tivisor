@@ -61,6 +61,9 @@ scenarios! {
     a_stopped_job_can_be_ended_in_the_background,
     a_job_that_starts_in_the_background_waits_for_the_foreground,
     a_job_that_ends_in_the_background_changes_nothing,
+    a_job_stops_although_the_shell_ignores_that_signal,
+    a_stop_in_the_middle_of_a_sequence_does_not_leave_its_rest,
+    a_pasted_text_does_not_reach_the_shell,
     a_job_that_no_shell_controls_is_not_stopped,
     closing_the_window_ends_the_job,
     a_killed_job_can_be_repaired_with_the_documented_command,
@@ -256,6 +259,7 @@ impl Shell {
             ignores_hangup,
             is_orphan,
             has_own_session,
+            ignores_background,
             ..
         } = *options;
         let prepare = move || {
@@ -280,10 +284,7 @@ impl Shell {
                     libc::usleep(1000);
                 }
                 // A shell without jobs lets its commands in the background ignore some of them.
-                for signal in [libc::SIGTTOU, libc::SIGTTIN, libc::SIGTSTP]
-                    .into_iter()
-                    .chain([libc::SIGINT, libc::SIGQUIT, libc::SIGTERM])
-                {
+                for signal in [libc::SIGTSTP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
                     libc::signal(signal, libc::SIG_DFL);
                 }
                 if !ignores_hangup {
@@ -294,6 +295,13 @@ impl Shell {
                 libc::sigemptyset(&mut set);
                 for signal in SIGNALS {
                     libc::sigaddset(&mut set, signal);
+                }
+                for signal in [libc::SIGTTOU, libc::SIGTTIN] {
+                    if ignores_background {
+                        libc::sigaddset(&mut set, signal);
+                    } else {
+                        libc::signal(signal, libc::SIG_DFL);
+                    }
                 }
                 libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut());
             }
@@ -344,6 +352,8 @@ struct Options {
     /// Its parent has ended, so no shell controls it.
     is_orphan: bool,
     has_own_session: bool,
+    /// As with a shell that has not reset them.
+    ignores_background: bool,
 }
 
 /// How a job has changed.
@@ -459,6 +469,9 @@ mod scenario {
         job.expect("size 50 200");
         shell.type_keys(b"a");
         job.expect("written");
+        // Other keys and settings of the guest.
+        shell.type_keys(b"k");
+        job.expect("written");
         for round in 1..=2 {
             job.signal(libc::SIGTSTP);
             assert_eq!(job.wait(), Change::Stopped(libc::SIGTSTP));
@@ -479,6 +492,9 @@ mod scenario {
             wait_until("raw again", || is_raw(&settings(&shell.tty)));
             wait_until("the other screen is shown again", || {
                 shell.count(b"\x1b[?1049h") == 1 + round
+            });
+            wait_until("the keys are as before", || {
+                shell.count(b"\x1b[?1h\x1b=\x1b[?2004h") == 1 + round
             });
         }
         shell.type_keys(b"\x1dq");
@@ -607,6 +623,75 @@ mod scenario {
                     controls it";
         job.expect(line);
         shell.assert_restored();
+    }
+
+    pub fn a_job_stops_although_the_shell_ignores_that_signal(shell: Shell) {
+        shell.show();
+        let prompt = shell.show_prompt();
+        let mut job = shell.start_with(&Options {
+            is_background: true,
+            ignores_background: true,
+            ..Options::default()
+        });
+        assert_eq!(job.wait(), Change::Stopped(libc::SIGTTOU));
+        assert!(is_equal(&settings(&shell.tty), &prompt));
+    }
+
+    pub fn a_stop_in_the_middle_of_a_sequence_does_not_leave_its_rest(shell: Shell) {
+        // Nobody shows it, so the terminal takes a part of the output only.
+        let mut job = shell.start_until_open();
+        job.expect("size 50 200");
+        shell.type_keys(b"f");
+        job.expect("full");
+        job.signal(libc::SIGTSTP);
+        assert_eq!(job.wait(), Change::Stopped(libc::SIGTSTP));
+        shell.assert_restored();
+        shell.show();
+        shell.give_terminal_to(job.group);
+        job.signal(libc::SIGCONT);
+        // The states of the terminal, and then what it had not taken.
+        let mut expected = b"\x1b(B\x1b)B\x1b[?1h".to_vec();
+        expected.extend(FILLING.repeat(10));
+        wait_until("the output continues", || shell.count(&expected) == 1);
+        shell.type_keys(b"\x1dq");
+        assert_eq!(job.wait(), Change::Exited(0));
+        shell.assert_restored();
+    }
+
+    pub fn a_pasted_text_does_not_reach_the_shell(shell: Shell) {
+        shell.show();
+        let mut paste = b"\x1dq".to_vec();
+        // More than the terminal can keep.
+        paste.extend(b"echo command\r".repeat(2000));
+        // On a busy host, there can be gaps. Then the rest does reach the shell.
+        for round in 1.. {
+            let mut job = shell.start_until_open();
+            job.expect("size 50 200");
+            let mut window = shell.window.as_ref().unwrap().try_clone().unwrap();
+            let paste = paste.clone();
+            let (has_ended, end) = mpsc::channel();
+            let writer = thread::spawn(move || {
+                window.write_all(&paste).unwrap();
+                end.recv().unwrap();
+                window.write_all(b"\rend\r").unwrap();
+            });
+            assert_eq!(job.wait(), Change::Exited(0));
+            shell.assert_restored();
+            shell.take_terminal();
+            has_ended.send(()).unwrap();
+            let mut lines = BufReader::new(shell.tty.try_clone().unwrap()).lines();
+            let mut commands = 0;
+            while let line = lines.next().unwrap().unwrap()
+                && line != "end"
+            {
+                commands += usize::from(line.contains("command"));
+            }
+            writer.join().unwrap();
+            if commands == 0 {
+                return;
+            }
+            assert!(round < 50, "{commands} commands");
+        }
     }
 
     pub fn closing_the_window_ends_the_job(mut shell: Shell) {
@@ -751,6 +836,10 @@ mod scenario {
     }
 }
 
+/// What fills the terminal. It takes a part of this at the end, unless the size of its buffers can be
+/// divided by 9.
+const FILLING: &[u8] = b"\x1b[1;31m\xc3\xa9";
+
 /// Whether SIGTERM would end the process now, if it came to this thread.
 fn is_termination_blocked() -> bool {
     // SAFETY: the pointers are valid or may be null, and an all-zero set is valid.
@@ -799,23 +888,29 @@ fn job_process() {
 fn use_terminal(mut terminal: Terminal) -> libc::c_int {
     let mut keys = Keys::new();
     loop {
-        let file = |fd| libc::pollfd {
+        let file = |fd, events| libc::pollfd {
             fd,
-            events: libc::POLLIN,
+            events,
             revents: 0,
         };
+        let output = if terminal.has_output() {
+            libc::POLLOUT
+        } else {
+            0
+        };
         let mut files = [
-            file(terminal.signals().as_raw_fd()),
-            file(terminal.as_fd().as_raw_fd()),
+            file(terminal.signals().as_raw_fd(), libc::POLLIN),
+            file(terminal.as_fd().as_raw_fd(), libc::POLLIN | output),
         ];
         // SAFETY: the pointer is valid for this number of entries.
         unsafe { libc::poll(files.as_mut_ptr(), files.len() as libc::nfds_t, -1) };
-        if let Some(signal) = terminal.handle_signals().unwrap() {
-            return 128 + signal;
-        }
-        terminal.write().unwrap();
         let mut key = [0];
-        match terminal.read(&mut key) {
+        let result = match terminal.handle_signals() {
+            Ok(Some(signal)) => return 128 + signal,
+            Ok(None) => terminal.write().and_then(|()| terminal.read(&mut key)),
+            Err(error) => Err(error),
+        };
+        match result {
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return 1,
             Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
@@ -835,13 +930,15 @@ fn use_terminal(mut terminal: Terminal) -> libc::c_int {
             // To the other screen, and back.
             [b'a'] => show(&mut terminal, b"\x1b[?1049h"),
             [b'b'] => show(&mut terminal, b"\x1b[?1049l"),
+            [b'k'] => show(&mut terminal, b"\x1b[?1h\x1b=\x1b[?2004h"),
             [b'x'] => {
                 terminal.show(b"\x1b[?1049l");
                 return 0;
             }
             [b'f'] => {
+                terminal.show(b"\x1b[?1h");
                 while !terminal.is_full() {
-                    terminal.show(&[b'x'; 1000]);
+                    terminal.show(&FILLING.repeat(100));
                     terminal.write().unwrap();
                 }
                 assert!(terminal.has_output());

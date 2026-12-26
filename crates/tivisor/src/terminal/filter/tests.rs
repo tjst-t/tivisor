@@ -19,13 +19,25 @@ fn shown(data: &[u8]) -> String {
 
 /// Panics if there is something in the output that the table of the specification does not have.
 /// This does not use anything of the filter.
-fn check(output: &[u8]) {
+///
+/// Also looks at the characters as the console of Linux does: there, each byte can be a control
+/// character after SO, after some values of `CSI m`, and perhaps after restoring the cursor.
+pub(in super::super) fn check(output: &[u8]) {
+    let mut reads_bytes = false;
     let mut rest = std::str::from_utf8(output).expect("not UTF-8");
     while let Some(first) = rest.chars().next() {
         rest = &rest[first.len_utf8()..];
         if first != '\x1b' {
             let is_control = matches!(first, '\x07'..='\x0a' | '\r' | '\x0e' | '\x0f');
             let is_hidden = matches!(first, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            match first {
+                '\x0e' => reads_bytes = true,
+                '\x0f' => reads_bytes = false,
+                _ => assert!(
+                    !reads_bytes || first.is_ascii(),
+                    "{first:?} is read as bytes"
+                ),
+            }
             assert!(
                 is_control || !(first.is_control() || is_hidden),
                 "{first:?}"
@@ -41,6 +53,13 @@ fn check(output: &[u8]) {
             b'[' => 1 + check_sequence(&rest[1..]),
             other => panic!("ESC {other:#x}"),
         };
+        let sequence = &rest[..end];
+        let font = |values: &str| values.split([';', ':']).any(|v| v == "11" || v == "12");
+        let restores = ["8", "[u"].contains(&sequence)
+            || (sequence.starts_with("[?") && sequence.ends_with('l') && sequence.contains("104"));
+        if restores || sequence[1..].strip_suffix('m').is_some_and(font) {
+            reads_bytes = true;
+        }
         rest = &rest[end..];
     }
 }
@@ -196,6 +215,15 @@ const CHANGED: &[(&[u8], &str)] = &[
     ),
     // Only the modes in the table stay.
     (b"\x1b[?1000;25;1006;1h", "\x1b[?25;1h"),
+    // A character with the byte 0x9B, after which the console of Linux would read a sequence.
+    (b"\x0e\xc3\x9b6n", "\x0e\x0f\u{db}\x0e6n"),
+    (b"\x0e\x0f\xc3\x9b6n", "\x0e\x0f\u{db}6n"),
+    (b"\x1b[11m\xc3\x9b6n\xc3\x9b", "\x1b[11m\x0f\u{db}6n\u{db}"),
+    (b"\x1b[0;12;1m\xff", "\x1b[0;12;1m\x0f\u{fffd}"),
+    (
+        b"\x0e\x1b7\x0f\x1b8\xc3\x9b",
+        "\x0e\x1b7\x0f\x1b8\x0f\u{db}\x0e",
+    ),
     (b"\x1b[?1049;1000l", "\x1b[?1049l"),
     (b"\x1b[?;25h", "\x1b[?25h"),
     (b"a\x1b[?25:1hb", "ab"),
@@ -518,40 +546,27 @@ fn the_environment_chooses_the_characters() {
 }
 
 #[test]
-fn the_filter_knows_which_screen_is_shown() {
-    let mut filter = Filter::new(Charset::Utf8);
-    for (input, alternate, entered) in [
-        ("\x1b[?25h\x1b[4h", None, None),
-        ("\x1b[?1049h", Some(1049), Some(1049)),
-        ("\x1b[?1048l\x1b[?25l\x1b[4l", Some(1049), None),
-        ("\x1b[?1049l", None, None),
-        ("\x1b[?47h\x1b[?47l", None, Some(47)),
-        ("\x1b[?25;1047h", Some(1047), Some(1047)),
+fn a_message_is_shown_as_it_is_and_the_guest_continues() {
+    for (charset, guest, expected) in [
+        (
+            Charset::Utf8,
+            "",
+            "\x1b7\x0f\x1b(B\x1b[0m\x1b[4l\x1b[?7h\r\none é\r\ntwo[31m\r\n\x1b(B\x1b8",
+        ),
+        (
+            Charset::Ascii,
+            "\x1b[2;5r\x1b[4h\x1b[?7l\x1b(0\x0e",
+            "\x1b7\x1b[r\x1b8\x0f\x1b(B\x1b[0m\x1b[4l\x1b[?7h\r\none ?\r\ntwo[31m\r\n\x1b[2;5r\
+             \x1b(0\x1b8\x0e\x1b[4h\x1b[?7l",
+        ),
     ] {
-        filter.filter(input.as_bytes(), &mut Vec::new());
-        let state = (filter.alternate(), filter.take_entered());
-        assert_eq!(state, (alternate, entered), "{input:?}");
+        let mut filter = Filter::new(charset);
+        let mut output = Vec::new();
+        filter.filter(guest.as_bytes(), &mut output);
+        let length = output.len();
+        filter.notice("one é\ntwo\x1b[31m\u{9b}\u{202e}\x7f\r\n", &mut output);
+        assert_eq!(shown(&output[length..]), shown(expected.as_bytes()));
+        filter.filter("\u{db}".as_bytes(), &mut output);
+        check(&output);
     }
-}
-
-#[test]
-fn messages_and_the_reset_only_have_what_is_in_the_table() {
-    let text = notice("one\ntwo\x1b[31m\u{9b}");
-    check(&text);
-    let expected = b"\x1b7\x0f\x1b(B\x1b[0m\r\none\r\ntwo[31m\r\n\x1b8";
-    assert_eq!(shown(&text), shown(expected));
-    for mode in [None, Some(1049)] {
-        let text = reset_screen(mode);
-        assert_eq!(text[0], CAN);
-        check(&text[1..]);
-        let text = shown(&text);
-        assert_eq!(text.contains("1049l"), mode.is_some());
-        for part in [
-            "[r", "\\x0f", "(B", ")B", "[0m", "[4l", "?7h", "?25h", "?1l", "?2004l", "\\x1b>",
-        ] {
-            assert!(text.contains(part), "{part}");
-        }
-        assert!(text.ends_with("\\r\\n"));
-    }
-    check(&enter_screen(1049));
 }

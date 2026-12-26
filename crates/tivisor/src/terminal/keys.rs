@@ -38,6 +38,8 @@ enum Rest {
     Escape,
     /// After `ESC [`.
     Sequence { is_first: bool },
+    /// After `ESC O`.
+    Short,
     /// One more byte.
     Last,
     /// This many bytes of a character in UTF-8.
@@ -142,8 +144,10 @@ impl Rest {
             // With Alt, some terminals send another ESC before the key.
             (Self::Escape, ESC) => (true, Some(Self::Escape)),
             (Self::Escape, b'[') => (true, Some(Self::Sequence { is_first: true })),
-            (Self::Escape, b'O') => (true, Some(Self::Last)),
-            (Self::Escape, _) => (true, Self::after(byte)),
+            (Self::Escape, b'O') => (true, Some(Self::Short)),
+            // Some terminals tell here that Shift or Ctrl is pressed.
+            (Self::Short, b'0'..=b'9' | b';') => (true, Some(Self::Short)),
+            (Self::Escape | Self::Short, _) => (true, Self::after(byte)),
             (Self::Sequence { .. }, b' '..=b'?') => {
                 (true, Some(Self::Sequence { is_first: false }))
             }

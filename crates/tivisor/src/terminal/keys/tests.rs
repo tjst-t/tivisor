@@ -37,6 +37,9 @@ fn only_the_key_after_the_prefix_is_for_this_program() {
         // Arrows, the function keys of several terminals, and keys with Alt or Ctrl.
         (b"\x1d\x1b[Aq", b"q", help),
         (b"\x1d\x1bOAq", b"q", help),
+        (b"\x1d\x1bO5Aq", b"q", help),
+        (b"\x1d\x1bO1;5Aq", b"q", help),
+        (b"\x1d\x1bO\xe6\xbc\xa2q", b"q", help),
         (b"\x1d\x1b[1;5Cq", b"q", help),
         (b"\x1d\x1b[15~q", b"q", help),
         (b"\x1d\x1b[[Aq", b"q", help),

@@ -9,6 +9,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
+use super::screen::Screen;
+
 const BEL: u8 = 0x07;
 const LF: u8 = 0x0A;
 const SO: u8 = 0x0E;
@@ -27,8 +29,6 @@ const MAX_REPETITIONS: u16 = 999;
 const MAX_STRING: usize = 4096;
 /// The hexadecimal digits after `ESC ] P` on the console of Linux.
 const PALETTE_DIGITS: usize = 7;
-/// These use the other screen.
-const ALTERNATE_SCREENS: [u16; 3] = [47, 1047, 1049];
 
 /// The characters that the terminal can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,10 +231,8 @@ pub struct Filter {
     sequence: Sequence,
     /// Nothing of the sequence was read yet.
     is_first: bool,
-    /// The number with which the guest switched to the other screen, if it did not switch back.
-    alternate: Option<u16>,
-    /// As `alternate`, but also if it switched back since [`Self::take_entered`].
-    entered: Option<u16>,
+    /// The terminal after the output until now.
+    screen: Screen,
 }
 
 impl Filter {
@@ -246,8 +244,7 @@ impl Filter {
             character: Vec::with_capacity(4),
             sequence: Sequence::default(),
             is_first: true,
-            alternate: None,
-            entered: None,
+            screen: Screen::default(),
         }
     }
 
@@ -261,14 +258,20 @@ impl Filter {
         }
     }
 
-    /// The number of the mode that shows the other screen, if the guest uses that now.
-    pub(super) fn alternate(&self) -> Option<u16> {
-        self.alternate
-    }
-
-    /// As [`Self::alternate`], but also if the guest has only used it since the last call.
-    pub(super) fn take_entered(&mut self) -> Option<u16> {
-        self.entered.take()
+    /// Adds a message of this program to `output`. Its lines come after what the guest has shown.
+    pub fn notice(&mut self, text: &str, output: &mut Vec<u8>) {
+        let before = self.screen.start_notice(output);
+        for line in text.lines() {
+            for character in line.chars() {
+                match character {
+                    ' '..='~' => output.push(character as u8),
+                    '\0'..='\x7F' => {}
+                    _ => self.write_character(character, output),
+                }
+            }
+            output.extend(b"\r\n");
+        }
+        self.screen.end_notice(&before, output);
     }
 
     /// Returns `false` if the byte is not a part of what comes before it. This does not happen
@@ -293,7 +296,7 @@ impl Filter {
                         Some(set @ (b'(' | b')'))
                             if !more && matches!(byte, b'0' | b'A' | b'B') =>
                         {
-                            output.extend([ESC, set, byte]);
+                            self.write_sequence(&[ESC, set, byte], output);
                         }
                         Some(_) => {}
                     }
@@ -303,11 +306,9 @@ impl Filter {
             State::Sequence => match byte {
                 b'@'..=b'~' => {
                     self.state = State::Text;
-                    let length = output.len();
-                    self.sequence.write(byte, output);
-                    if output.len() > length {
-                        self.follow_screen(byte);
-                    }
+                    let mut sequence = Vec::new();
+                    self.sequence.write(byte, &mut sequence);
+                    self.write_sequence(&sequence, output);
                 }
                 _ => {
                     let is_first = std::mem::replace(&mut self.is_first, false);
@@ -361,7 +362,9 @@ impl Filter {
                     length: 0,
                 };
             }
-            b'7' | b'8' | b'D' | b'E' | b'M' | b'=' | b'>' => output.extend([ESC, byte]),
+            b'7' | b'8' | b'D' | b'E' | b'M' | b'=' | b'>' => {
+                self.write_sequence(&[ESC, byte], output);
+            }
             _ => {}
         }
     }
@@ -370,7 +373,7 @@ impl Filter {
         if self.character.is_empty() && byte.is_ascii() {
             match byte {
                 ESC => self.state = ESCAPE,
-                b' '..=b'~' | BEL..=LF | b'\r' | SO | SI => output.push(byte),
+                b' '..=b'~' | BEL..=LF | b'\r' | SO | SI => self.write_sequence(&[byte], output),
                 _ => {}
             }
             return true;
@@ -390,59 +393,20 @@ impl Filter {
     }
 
     /// Writes a character that is not in ASCII.
-    fn write_character(&self, character: char, output: &mut Vec<u8>) {
+    fn write_character(&mut self, character: char, output: &mut Vec<u8>) {
         match character {
             // More control characters, and those that change the order of the text.
             '\u{80}'..='\u{9F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {}
             _ if self.charset == Charset::Ascii => output.push(b'?'),
-            _ => output.extend(character.encode_utf8(&mut [0; 4]).as_bytes()),
+            _ => self.screen.write_character(character, output),
         }
     }
 
-    /// Remembers which screen is shown after the sequence that was just written.
-    fn follow_screen(&mut self, last: u8) {
-        if self.sequence.prefix.is_none() {
-            return;
-        }
-        let mut modes = self.sequence.values.iter().filter_map(|v| v.number);
-        if let Some(mode) = modes.rfind(|mode| ALTERNATE_SCREENS.contains(mode)) {
-            self.alternate = (last == b'h').then_some(mode);
-            self.entered = self.alternate.or(self.entered);
-        }
+    /// Writes something in ASCII.
+    fn write_sequence(&mut self, sequence: &[u8], output: &mut Vec<u8>) {
+        self.screen.follow(sequence, sequence.len());
+        output.extend(sequence);
     }
-}
-
-/// Shows the other screen, with the mode of [`Filter::alternate`].
-pub(super) fn enter_screen(mode: u16) -> Vec<u8> {
-    format!("\x1b[?{mode}h").into_bytes()
-}
-
-/// What ends the changes of a guest to the screen, at the start of a new line. `alternate` is the
-/// number of the mode if the other screen is shown.
-pub(super) fn reset_screen(alternate: Option<u16>) -> Vec<u8> {
-    // A sequence that was only written in part must not swallow the next one.
-    let mut output = vec![CAN];
-    if let Some(mode) = alternate {
-        let _ = write!(output, "\x1b[?{mode}l");
-    }
-    // Scrolling in all lines moves the cursor, so that is saved. Then the characters, the colors,
-    // inserting, wrapping, the cursor, and the keys.
-    output.extend(b"\x1b7\x1b[r\x1b8\x0f\x1b(B\x1b)B\x1b[0m\x1b[4l\x1b[?7h\x1b[?25h\x1b[?1l");
-    output.extend(b"\x1b[?2004l\x1b>\r\n");
-    output
-}
-
-/// A message of this program between the output of a guest. That cannot hide it with colors, and
-/// continues where it was.
-pub(super) fn notice(text: &str) -> Vec<u8> {
-    let mut output = b"\x1b7\x0f\x1b(B\x1b[0m\r\n".to_vec();
-    for line in text.lines() {
-        let line = line.chars().filter(|c| !c.is_control());
-        output.extend(line.collect::<String>().as_bytes());
-        output.extend(b"\r\n");
-    }
-    output.extend(b"\x1b8");
-    output
 }
 
 #[cfg(test)]

@@ -7,19 +7,23 @@
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::panic;
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 mod filter;
 mod keys;
+mod screen;
 
 pub use filter::{Charset, Filter};
+use screen::Screen;
+
 pub use keys::{HELP_DELAY, Keys, PREFIX, Wishes};
 
 /// From this on, the caller should not read more output of the guest.
@@ -28,7 +32,10 @@ const OUTPUT_LIMIT: usize = 64 << 10;
 const RESET_TIMEOUT: Duration = Duration::from_secs(1);
 /// The input has ended if nothing comes for this time.
 const INPUT_GAP: Duration = Duration::from_millis(200);
-/// How long to wait for that.
+/// The same before every end. Shorter, because then the user has mostly asked for it. A pasted text
+/// comes without a gap, except over a slow network.
+const LAST_INPUT_GAP: Duration = Duration::from_millis(50);
+/// How long to wait for a gap.
 const DISCARD_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The signals that end the process after the terminal is as before.
@@ -94,15 +101,24 @@ pub struct Size {
 /// When this is dropped, also after a panic, the terminal is as before. If the process is in the
 /// background then, nothing is changed: the shell uses the terminal, with settings of its own.
 ///
-/// Nothing here waits for the terminal, except at the end and in [`Self::discard_input`], and there
-/// for at most a second each.
+/// `process::exit` does not drop it, so the caller has to do that before.
+///
+/// Nothing here waits for the terminal, except at the end, when the user stops the process, and in
+/// [`Self::discard_input`]. This takes at most a second for the input, and one for the output.
+///
+/// The caller waits with `poll` for [`Self::signals`] and for the terminal itself. After every
+/// wait, [`Self::handle_signals`] comes first. An error of the kind `UnexpectedEof` from any of
+/// the functions says that the terminal is gone.
 pub struct Terminal {
     settings: Arc<Settings>,
     signals: Signals,
     filter: Filter,
-    /// What the terminal has not taken yet, without the first [`Self::written`] bytes.
+    /// What the terminal has not taken yet. The first [`Self::written`] bytes are the start of a
+    /// character or sequence that it has only taken in part.
     output: Vec<u8>,
     written: usize,
+    /// The signals are only blocked in the thread that has created this.
+    in_this_thread: PhantomData<*const ()>,
 }
 
 impl Terminal {
@@ -134,7 +150,7 @@ impl Terminal {
             before: read_settings(&tty)?,
             tty,
             is_changed: AtomicBool::new(false),
-            alternate: AtomicU16::new(0),
+            screen: Mutex::default(),
         });
         let for_hook = Arc::clone(&settings);
         let report = panic::take_hook();
@@ -148,6 +164,7 @@ impl Terminal {
             filter: Filter::new(charset),
             output: Vec::new(),
             written: 0,
+            in_this_thread: PhantomData,
         };
         terminal.settings.change()?;
         Ok(terminal)
@@ -161,11 +178,8 @@ impl Terminal {
     /// Handles the signals that have arrived. Returns the first that asks the process to end.
     ///
     /// If the user stops the process with a signal, it stops in here, with the terminal as before.
-    /// When it continues in the foreground, the terminal is as it was here, except for what the
-    /// guest has to draw again. In the background, the process stops again.
-    ///
-    /// To be called before [`Self::read`] and [`Self::write`] if there is a signal, because the
-    /// process may be in the background now.
+    /// When it continues in the foreground, the terminal is as it was here, except for the text and
+    /// its colors, which the guest has to draw again. In the background, the process stops again.
     pub fn handle_signals(&mut self) -> io::Result<Option<libc::c_int>> {
         let mut has_continued = false;
         while let Some(signal) = self.signals.next()? {
@@ -181,7 +195,8 @@ impl Terminal {
                 _ => return Ok(Some(signal)),
             }
         }
-        if has_continued {
+        // Without a signal if the shell has only taken the terminal away.
+        if has_continued || !is_foreground(&self.settings.tty)? {
             // This also looks at the signals. Otherwise the user could not end a process that is
             // stopped in the background.
             let signal = self.signals.wait_for_foreground(&self.settings.tty)?;
@@ -190,32 +205,35 @@ impl Terminal {
             }
             let was_restored = !self.settings.is_changed.load(Ordering::Relaxed);
             self.settings.change()?;
-            if was_restored && let Some(mode) = self.filter.alternate() {
-                let place = self.written..self.written;
-                self.output.splice(place, filter::enter_screen(mode));
-                self.settings.alternate.store(mode, Ordering::Relaxed);
+            if was_restored {
+                // What was only written in part starts again after this.
+                self.written = 0;
+                let repeat = self.settings.screen().repeat();
+                self.output.splice(..0, repeat);
             }
         }
         Ok(None)
     }
 
-    /// Reads what the user has typed. The kind of the error is `WouldBlock` if that is nothing,
-    /// and `UnexpectedEof` if the terminal is gone.
+    /// Reads what the user has typed. The kind of the error is `WouldBlock` if that is nothing, or
+    /// if the shell uses the terminal now.
     pub fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // The kernel would stop the process, and signals could not end it.
+        if !is_foreground(&self.settings.tty)? {
+            return Err(ErrorKind::WouldBlock.into());
+        }
         read(&self.settings.tty, buffer)
     }
 
     /// Shows output of the guest, as far as the terminal may get it. [`Self::write`] writes it.
     pub fn show(&mut self, guest: &[u8]) {
         self.filter.filter(guest, &mut self.output);
-        if let Some(mode) = self.filter.take_entered() {
-            self.settings.alternate.store(mode, Ordering::Relaxed);
-        }
     }
 
-    /// Shows a message of this program, on lines of its own. [`Self::write`] writes it.
+    /// Shows a message of this program, on lines of its own. [`Self::write`] writes it. The guest
+    /// cannot hide it, but can write over it later.
     pub fn show_notice(&mut self, text: &str) {
-        self.output.extend(filter::notice(text));
+        self.filter.notice(text, &mut self.output);
     }
 
     /// Whether [`Self::write`] has something to write, as soon as the terminal takes it.
@@ -229,8 +247,12 @@ impl Terminal {
         self.output.len() - self.written >= OUTPUT_LIMIT
     }
 
-    /// Writes as much as the terminal takes without waiting.
+    /// Writes as much as the terminal takes without waiting. Nothing if the shell uses it now.
     pub fn write(&mut self) -> io::Result<()> {
+        // As in `read`, if the user has set `stty tostop`.
+        if !is_foreground(&self.settings.tty)? {
+            return Ok(());
+        }
         while self.has_output() {
             match (&self.settings.tty).write(&self.output[self.written..]) {
                 Ok(length) => self.written += length,
@@ -240,13 +262,10 @@ impl Terminal {
                 Err(error) => return Err(error),
             }
         }
-        self.output.drain(..self.written);
-        self.written = 0;
-        if self.output.is_empty() {
-            // Until now, the terminal could still show the other screen.
-            let mode = self.filter.alternate().unwrap_or(0);
-            self.settings.alternate.store(mode, Ordering::Relaxed);
-        }
+        let mut screen = self.settings.screen();
+        let done = screen.follow(&self.output, self.written);
+        self.output.drain(..done);
+        self.written -= done;
         Ok(())
     }
 
@@ -300,8 +319,8 @@ struct Settings {
     before: libc::termios,
     /// Whether [`Self::restore`] has something to do.
     is_changed: AtomicBool,
-    /// As [`reset_screen`](filter::reset_screen), or 0.
-    alternate: AtomicU16,
+    /// What it shows after the output that it has got.
+    screen: Mutex<Screen>,
 }
 
 impl Settings {
@@ -315,6 +334,11 @@ impl Settings {
         write_settings(&self.tty, &settings)
     }
 
+    /// If there is a panic while this is locked, the hook cannot wait for it.
+    fn screen(&self) -> MutexGuard<'_, Screen> {
+        self.screen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Restores the settings and then the screen, if that was not done yet. Errors have no effect,
     /// because then the terminal is gone.
     fn restore(&self) {
@@ -322,11 +346,15 @@ impl Settings {
         if !was_changed || !is_foreground(&self.tty).unwrap_or(false) {
             return;
         }
-        // The settings first, because this does not wait for the terminal.
+        // The rest of a pasted text would be commands for the shell.
+        discard(&self.tty, LAST_INPUT_GAP, DISCARD_TIMEOUT);
+        // Before the screen, because this does not wait until the terminal has shown everything.
         let _ = write_settings(&self.tty, &self.before);
         self.discard_unread();
-        let mode = self.alternate.swap(0, Ordering::Relaxed);
-        let reset = filter::reset_screen((mode != 0).then_some(mode));
+        let reset = match self.screen.try_lock() {
+            Ok(screen) => screen.reset(),
+            Err(_) => Screen::default().reset(),
+        };
         write_until(&self.tty, &reset, Instant::now() + RESET_TIMEOUT);
         self.discard_unread();
     }
