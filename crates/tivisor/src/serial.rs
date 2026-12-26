@@ -1,15 +1,25 @@
-//! A 16550A UART that only sends.
+//! A 16550A UART.
 //!
-//! The register behaviour follows the data sheet of the 16550A. There is no receive
-//! path, so the empty transmitter is the only cause of interrupts.
+//! The register behaviour follows the data sheet of the 16550A. Bytes take no time on the line:
+//! the transmitter is always empty, and what is below the trigger level of the receiver counts as
+//! waiting for long enough, so it is reported at once. The line never has errors. Only the guest
+//! can cause an overrun, in the loopback mode.
 
+use std::collections::VecDeque;
+use std::fmt;
 use std::io::Write;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::bus::{ConfigChange, Device};
 use crate::device_state::InvalidState;
 use crate::interrupts::IrqLine;
 use crate::saved::format::record;
+
+mod input;
+
+use input::Receiver;
+pub use input::SerialInput;
 
 /// First I/O port of the first serial port of a PC.
 pub const COM1: u16 = 0x3f8;
@@ -18,12 +28,25 @@ pub const COM1_IRQ: u8 = 4;
 /// Number of I/O ports of a UART.
 pub const PORTS: u32 = 8;
 
+/// Bytes that the receiver keeps while its FIFO is enabled.
+const FIFO_SIZE: usize = 16;
+
 const IER_BITS: u8 = 0x0f;
+const IER_RECEIVED: u8 = 1 << 0;
+const IER_LINE_STATUS: u8 = 1 << 2;
 const IER_TRANSMITTER_EMPTY: u8 = 1 << 1;
 const IIR_NONE: u8 = 0x01;
 const IIR_TRANSMITTER_EMPTY: u8 = 0x02;
+const IIR_RECEIVED: u8 = 0x04;
+const IIR_LINE_STATUS: u8 = 0x06;
+/// Bytes below the trigger level wait.
+const IIR_TIMEOUT: u8 = 0x0c;
 const IIR_FIFO_ENABLED: u8 = 0xc0;
 const FCR_ENABLE: u8 = 1 << 0;
+const FCR_CLEAR_RECEIVER: u8 = 1 << 1;
+const FCR_TRIGGER_SHIFT: u32 = 6;
+/// How many bytes each value of the trigger field stands for.
+const TRIGGER_LEVELS: [usize; 4] = [1, 4, 8, 14];
 const LCR_DIVISOR_ACCESS: u8 = 1 << 7;
 const MCR_BITS: u8 = 0x1f;
 /// PCs connect the interrupt only while this output is active.
@@ -31,19 +54,23 @@ const MCR_OUT2: u8 = 1 << 3;
 const MCR_LOOPBACK: u8 = 1 << 4;
 /// The transmitter is always empty, because bytes are passed on immediately.
 const LSR_TRANSMITTER_EMPTY: u8 = 0x60;
+const LSR_DATA_READY: u8 = 1 << 0;
+const LSR_OVERRUN: u8 = 1 << 1;
 /// Carrier detect, data set ready and clear to send: a terminal is connected.
 const MSR_CONNECTED: u8 = 0xb0;
 
 /// The state of a UART, for saving and restoring a VM. Bytes that were sent are already in the
 /// output, so nothing of them is left here.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SerialState {
     /// The divisor of the baud rate, which has no effect.
     pub divisor: [u8; 2],
     /// The interrupt enable register (IER).
     pub interrupt_enable: u8,
-    /// Whether the FIFOs are enabled, which is the only bit of the FCR that is stored.
+    /// Whether the FIFOs are enabled (bit 0 of the FCR).
     pub fifo_enabled: bool,
+    /// The trigger level of the receiver, as in the bits 6 and 7 of the FCR. 0 without FIFOs.
+    pub trigger: u8,
     /// The line control register (LCR).
     pub line_control: u8,
     /// The modem control register (MCR).
@@ -52,16 +79,24 @@ pub struct SerialState {
     pub scratch: u8,
     /// The transmitter became empty and nobody has read that from the IIR yet.
     pub transmitter_event: bool,
+    /// Received bytes that the guest has not read yet, the oldest first. At most 16, or 1
+    /// without FIFOs.
+    pub received: Vec<u8>,
+    /// Bytes were lost in the loopback mode, and nobody has read that from the LSR yet.
+    pub overrun: bool,
 }
 
 record!(SerialState {
     divisor: [u8; 2],
     interrupt_enable: u8,
     fifo_enabled: bool,
+    trigger: u8,
     line_control: u8,
     modem_control: u8,
     scratch: u8,
     transmitter_event: bool,
+    received: Vec<u8> [FIFO_SIZE],
+    overrun: bool,
 } check SerialState::check);
 
 impl SerialState {
@@ -77,9 +112,23 @@ impl SerialState {
                     self.modem_control & !MCR_BITS == 0,
                     "modem control register",
                 ),
+                (
+                    usize::from(self.trigger) < TRIGGER_LEVELS.len()
+                        && (self.fifo_enabled || self.trigger == 0),
+                    "trigger level",
+                ),
+                (
+                    self.received.len() <= capacity(self.fifo_enabled),
+                    "number of received bytes",
+                ),
             ],
         )
     }
+}
+
+/// How many bytes the receiver keeps.
+fn capacity(fifo_enabled: bool) -> usize {
+    if fifo_enabled { FIFO_SIZE } else { 1 }
 }
 
 struct Registers<W> {
@@ -88,11 +137,20 @@ struct Registers<W> {
     divisor: [u8; 2],
     interrupt_enable: u8,
     fifo_enabled: bool,
+    trigger: u8,
     line_control: u8,
     modem_control: u8,
     scratch: u8,
     /// The transmitter became empty and nobody has read that from the IIR yet.
     transmitter_event: bool,
+    received: VecDeque<u8>,
+    overrun: bool,
+    /// How many [`StoppedInput`] exist.
+    stops: usize,
+    /// Where the received bytes come from.
+    input: Option<SerialInput>,
+    /// The input waits until [`Self::accepts`] is true.
+    input_waits: bool,
 }
 
 /// The UART. Bytes that the guest sends go to `W`.
@@ -101,29 +159,76 @@ struct Registers<W> {
 /// decides how much is written, so `W` must limit what it keeps (S-G3). Bytes that
 /// it fails to write are lost, as on a cable that is not connected.
 ///
+/// The UART is locked while it calls `W`, and [`SerialInput::send`] and [`SerialInput::wait`] lock it
+/// too. To answer the guest, `W` must therefore pass the bytes on to another thread. If `W` called
+/// one of these functions for the same VM, or waited for a lock whose owner calls one, the vCPU
+/// would never continue.
+///
 /// The thread of a vCPU of [`VcpuThreads`](crate::vcpu_threads::VcpuThreads) can only make a few
 /// system calls. `W` can use locks and channels, but for example not write to a file.
-pub struct Serial<W>(Mutex<Registers<W>>);
+pub struct Serial<W>(Arc<Mutex<Registers<W>>>);
 
 impl<W: Write + Send> Serial<W> {
     /// Creates a UART in its reset state. Without `irq`, drivers have to poll.
     pub fn new(output: W, irq: Option<IrqLine>) -> Self {
-        Self(Mutex::new(Registers {
+        Self(Arc::new(Mutex::new(Registers {
             output,
             irq,
             divisor: [0; 2],
             interrupt_enable: 0,
             fifo_enabled: false,
+            trigger: 0,
             line_control: 0,
             modem_control: 0,
             scratch: 0,
             transmitter_event: false,
-        }))
+            received: VecDeque::with_capacity(FIFO_SIZE),
+            overrun: false,
+            stops: 0,
+            input: None,
+            input_waits: false,
+        })))
+    }
+
+    /// Lets the guest receive what `input` sends, until this UART is dropped or the input is
+    /// connected to another one. A UART has one input at a time, and only one thread can connect
+    /// one.
+    ///
+    /// A UART whose state is still to be set must not be connected yet.
+    pub fn connect(&self, input: &SerialInput)
+    where
+        W: 'static,
+    {
+        let before = self.lock().input.replace(input.clone());
+        if let Some(before) = before.filter(|before| !before.is_same(input)) {
+            before.disconnect(&self.receiver());
+        }
+        input.connect(self.receiver());
+    }
+
+    fn receiver(&self) -> Arc<dyn Receiver>
+    where
+        W: 'static,
+    {
+        Arc::<Mutex<Registers<W>>>::clone(&self.0)
+    }
+
+    /// Accepts no input until the result is dropped, so that no byte is missing in a saved state
+    /// and no interrupt comes during a save. The input waits.
+    pub(crate) fn stop_input(self: &Arc<Self>) -> StoppedInput
+    where
+        W: 'static,
+    {
+        self.lock().stops += 1;
+        StoppedInput {
+            receiver: self.receiver(),
+            is_abandoned: AtomicBool::new(false),
+        }
     }
 
     /// Takes the state while all vCPUs are stopped.
     pub fn state(&self) -> SerialState {
-        let registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let registers = self.lock();
         // Names all fields, so that none can be forgotten.
         let &Registers {
             output: _,
@@ -132,19 +237,29 @@ impl<W: Write + Send> Serial<W> {
             divisor,
             interrupt_enable,
             fifo_enabled,
+            trigger,
             line_control,
             modem_control,
             scratch,
             transmitter_event,
+            ref received,
+            overrun,
+            // Not of the guest.
+            stops: _,
+            input: _,
+            input_waits: _,
         } = &*registers;
         SerialState {
             divisor,
             interrupt_enable,
             fifo_enabled,
+            trigger,
             line_control,
             modem_control,
             scratch,
             transmitter_event,
+            received: received.iter().copied().collect(),
+            overrun,
         }
     }
 
@@ -157,12 +272,15 @@ impl<W: Write + Send> Serial<W> {
             divisor,
             interrupt_enable,
             fifo_enabled,
+            trigger,
             line_control,
             modem_control,
             scratch,
             transmitter_event,
+            ref received,
+            overrun,
         } = state;
-        let mut registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut registers = self.lock();
         registers.divisor = divisor;
         registers.interrupt_enable = interrupt_enable;
         registers.fifo_enabled = fifo_enabled;
@@ -170,8 +288,27 @@ impl<W: Write + Send> Serial<W> {
         registers.modem_control = modem_control;
         registers.scratch = scratch;
         registers.transmitter_event = transmitter_event;
+        registers.trigger = trigger;
+        registers.received.clear();
+        registers.received.extend(received);
+        registers.overrun = overrun;
         registers.update_irq();
         Ok(())
+    }
+}
+
+impl<W> Serial<W> {
+    fn lock(&self) -> MutexGuard<'_, Registers<W>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<W> Drop for Serial<W> {
+    fn drop(&mut self) {
+        let input = self.lock().input.take();
+        if let Some(input) = input {
+            input.disconnect(&self.0);
+        }
     }
 }
 
@@ -183,12 +320,12 @@ impl<W: Write> Registers<W> {
     fn read(&mut self, register: u64) -> u8 {
         match register {
             0 | 1 if self.divisor_access() => self.divisor[register as usize],
-            0 => 0,
+            0 => self.received.pop_front().unwrap_or(0),
             1 => self.interrupt_enable,
             2 => self.identify_interrupt(),
             3 => self.line_control,
             4 => self.modem_control,
-            5 => LSR_TRANSMITTER_EMPTY,
+            5 => self.line_status(),
             6 => self.modem_status(),
             7 => self.scratch,
             _ => 0xff,
@@ -199,7 +336,9 @@ impl<W: Write> Registers<W> {
         match register {
             0 | 1 if self.divisor_access() => self.divisor[register as usize] = value,
             0 => {
-                if self.modem_control & MCR_LOOPBACK == 0 {
+                if self.is_loopback() {
+                    self.receive_loopback(value);
+                } else {
                     let _ = self.output.write_all(&[value]);
                 }
                 // The byte ends the current interrupt, and is sent at once. A driver
@@ -215,7 +354,7 @@ impl<W: Write> Registers<W> {
                 }
                 self.interrupt_enable = value & IER_BITS;
             }
-            2 => self.fifo_enabled = value & FCR_ENABLE != 0,
+            2 => self.control_fifos(value),
             3 => self.line_control = value,
             4 => self.modem_control = value & MCR_BITS,
             7 => self.scratch = value,
@@ -224,26 +363,82 @@ impl<W: Write> Registers<W> {
         }
     }
 
-    fn interrupt_pending(&self) -> bool {
-        self.transmitter_event && self.interrupt_enable & IER_TRANSMITTER_EMPTY != 0
+    fn is_loopback(&self) -> bool {
+        self.modem_control & MCR_LOOPBACK != 0
+    }
+
+    /// The other bits have no effect without the first one.
+    fn control_fifos(&mut self, value: u8) {
+        let enable = value & FCR_ENABLE != 0;
+        // A change of the mode clears the FIFOs too.
+        if enable != self.fifo_enabled || enable && value & FCR_CLEAR_RECEIVER != 0 {
+            self.received.clear();
+        }
+        self.fifo_enabled = enable;
+        self.trigger = if enable {
+            value >> FCR_TRIGGER_SHIFT
+        } else {
+            0
+        };
+    }
+
+    /// The transmitter sends to the receiver, which can be full.
+    fn receive_loopback(&mut self, value: u8) {
+        if self.received.len() < capacity(self.fifo_enabled) {
+            self.received.push_back(value);
+            return;
+        }
+        self.overrun = true;
+        // With FIFOs, the new byte is lost. Without, the old one.
+        if !self.fifo_enabled {
+            self.received[0] = value;
+        }
+    }
+
+    /// Reading this register acknowledges the overrun.
+    fn line_status(&mut self) -> u8 {
+        let mut status = LSR_TRANSMITTER_EMPTY;
+        if !self.received.is_empty() {
+            status |= LSR_DATA_READY;
+        }
+        if std::mem::take(&mut self.overrun) {
+            status |= LSR_OVERRUN;
+        }
+        status
+    }
+
+    /// The enabled cause with the highest priority, as in the IIR.
+    fn cause(&self) -> u8 {
+        let enabled = |bit| self.interrupt_enable & bit != 0;
+        if self.overrun && enabled(IER_LINE_STATUS) {
+            IIR_LINE_STATUS
+        } else if !self.received.is_empty() && enabled(IER_RECEIVED) {
+            if self.received.len() >= TRIGGER_LEVELS[usize::from(self.trigger)] {
+                IIR_RECEIVED
+            } else {
+                IIR_TIMEOUT
+            }
+        } else if self.transmitter_event && enabled(IER_TRANSMITTER_EMPTY) {
+            IIR_TRANSMITTER_EMPTY
+        } else {
+            IIR_NONE
+        }
     }
 
     fn update_irq(&mut self) {
         let connected = self.modem_control & (MCR_OUT2 | MCR_LOOPBACK) == MCR_OUT2;
-        let active = connected && self.interrupt_pending();
+        let active = connected && self.cause() != IIR_NONE;
         if let Some(irq) = &mut self.irq {
             irq.set(active);
         }
     }
 
-    /// Reading this register acknowledges the event that it reports.
+    /// Reading this register acknowledges that the transmitter is empty, if it reports that.
     fn identify_interrupt(&mut self) -> u8 {
-        let cause = if self.interrupt_pending() {
+        let cause = self.cause();
+        if cause == IIR_TRANSMITTER_EMPTY {
             self.transmitter_event = false;
-            IIR_TRANSMITTER_EMPTY
-        } else {
-            IIR_NONE
-        };
+        }
         cause
             | if self.fifo_enabled {
                 IIR_FIFO_ENABLED
@@ -262,254 +457,115 @@ impl<W: Write> Registers<W> {
     }
 }
 
+impl<W> Registers<W> {
+    /// Whether at least one byte of the input has a place. In the loopback mode, the receiver is
+    /// not connected to the line. The bytes wait instead of being lost.
+    fn accepts(&self) -> bool {
+        self.stops == 0
+            && self.modem_control & MCR_LOOPBACK == 0
+            && self.received.len() < capacity(self.fifo_enabled)
+    }
+
+    /// The input that has to be told that it can go on. The caller releases the lock first,
+    /// because the input takes both locks in the other order.
+    fn waiting_input(&mut self) -> Option<SerialInput> {
+        if self.input_waits && self.accepts() {
+            self.input_waits = false;
+            return self.input.clone();
+        }
+        None
+    }
+}
+
+fn wake(input: Option<SerialInput>) {
+    if let Some(input) = input {
+        input.wake();
+    }
+}
+
+impl<W: Write + Send> Receiver for Mutex<Registers<W>> {
+    fn receive(&self, data: &[u8]) -> usize {
+        let mut registers = self.lock().unwrap_or_else(PoisonError::into_inner);
+        if !registers.accepts() {
+            return 0;
+        }
+        let free = capacity(registers.fifo_enabled) - registers.received.len();
+        let len = data.len().min(free);
+        registers.received.extend(&data[..len]);
+        registers.update_irq();
+        len
+    }
+
+    fn accepts_or_wakes(&self) -> bool {
+        let mut registers = self.lock().unwrap_or_else(PoisonError::into_inner);
+        let accepts = registers.accepts();
+        registers.input_waits = !accepts;
+        accepts
+    }
+
+    fn continue_input(&self) {
+        let mut registers = self.lock().unwrap_or_else(PoisonError::into_inner);
+        registers.stops -= 1;
+        let input = registers.waiting_input();
+        drop(registers);
+        wake(input);
+    }
+}
+
+/// A UART accepts no input until this is dropped.
+#[must_use = "the input continues when this is dropped"]
+pub(crate) struct StoppedInput {
+    receiver: Arc<dyn Receiver>,
+    is_abandoned: AtomicBool,
+}
+
+impl StoppedInput {
+    /// The VM ends, so its UART never accepts input again. The bytes would be lost.
+    pub(crate) fn abandon(&self) {
+        self.is_abandoned.store(true, Ordering::Relaxed);
+    }
+}
+
+impl fmt::Debug for StoppedInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoppedInput").finish_non_exhaustive()
+    }
+}
+
+impl Drop for StoppedInput {
+    fn drop(&mut self) {
+        if !self.is_abandoned.load(Ordering::Relaxed) {
+            self.receiver.continue_input();
+        }
+    }
+}
+
 impl<W: Write + Send> Device for Serial<W> {
     // The registers are 8 bits wide, so wider accesses reach several of them.
     fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
-        let mut registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut registers = self.lock();
         for (register, byte) in (offset..).zip(data) {
             *byte = registers.read(register);
         }
         registers.update_irq();
+        let input = registers.waiting_input();
+        drop(registers);
+        wake(input);
         None
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
-        let mut registers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut registers = self.lock();
         for (register, &byte) in (offset..).zip(data) {
             registers.write(register, byte);
             registers.update_irq();
         }
+        let input = registers.waiting_input();
+        drop(registers);
+        wake(input);
         None
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io;
-    use std::sync::mpsc;
-
-    use super::*;
-    use crate::address_map::AddressMap;
-    use crate::device_state::random_numbers;
-    use crate::host::Host;
-    use crate::topology::Topology;
-    use crate::vm::VmBuilder;
-
-    struct Sink(mpsc::Sender<u8>);
-
-    impl Write for Sink {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            for &byte in data {
-                self.0.send(byte).map_err(io::Error::other)?;
-            }
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn serial() -> (Serial<Sink>, mpsc::Receiver<u8>) {
-        let (sender, output) = mpsc::channel();
-        (Serial::new(Sink(sender), None), output)
-    }
-
-    fn read(serial: &Serial<Sink>, register: u64) -> u8 {
-        let mut data = [0xff];
-        assert_eq!(serial.read(register, &mut data), None);
-        data[0]
-    }
-
-    fn write(serial: &Serial<Sink>, register: u64, value: u8) {
-        assert_eq!(serial.write(register, &[value]), None);
-    }
-
-    #[test]
-    fn sends_bytes_and_is_always_ready() {
-        let (serial, output) = serial();
-        for byte in *b"ok" {
-            assert_eq!(read(&serial, 5) & 0x20, 0x20);
-            write(&serial, 0, byte);
-        }
-        assert_eq!(output.try_iter().collect::<Vec<_>>(), b"ok");
-        assert_eq!(read(&serial, 5) & 1, 0, "nothing is received");
-    }
-
-    #[test]
-    fn divisor_is_not_sent() {
-        let (serial, output) = serial();
-        write(&serial, 1, 0x05);
-        write(&serial, 3, 0x83);
-        write(&serial, 0, 0x01);
-        write(&serial, 1, 0x02);
-        assert_eq!((read(&serial, 0), read(&serial, 1)), (0x01, 0x02));
-        write(&serial, 3, 0x03);
-        assert_eq!(read(&serial, 1), 0x05, "the other register is unchanged");
-        assert_eq!(output.try_iter().count(), 0);
-    }
-
-    #[test]
-    fn transmitter_event_is_reported_once_until_the_next_byte() {
-        let (serial, _output) = serial();
-        write(&serial, 0, b'a');
-        assert_eq!(read(&serial, 2), 0x01, "not enabled");
-        write(&serial, 1, 0x02);
-        assert_eq!(read(&serial, 2), 0x02);
-        assert_eq!(read(&serial, 2), 0x01, "acknowledged by the first read");
-        write(&serial, 0, b'b');
-        assert_eq!(read(&serial, 2), 0x02);
-        // Enabling it again while the transmitter is empty reports it again.
-        write(&serial, 1, 0);
-        write(&serial, 1, 0x02);
-        assert_eq!(read(&serial, 2), 0x02);
-    }
-
-    #[test]
-    fn drivers_can_identify_a_16550a() {
-        let (serial, output) = serial();
-        write(&serial, 1, 0xff);
-        assert_eq!(read(&serial, 1), 0x0f, "the upper bits do not exist");
-        write(&serial, 1, 0);
-        write(&serial, 2, 0x01);
-        assert_eq!(read(&serial, 2), 0xc1, "FIFOs work");
-        write(&serial, 2, 0);
-        assert_eq!(read(&serial, 2), 0x01);
-        write(&serial, 7, 0x5a);
-        assert_eq!(read(&serial, 7), 0x5a);
-
-        assert_eq!(read(&serial, 6), 0xb0);
-        for (control, status) in [(0x11, 0x20), (0x12, 0x10), (0x14, 0x40), (0x18, 0x80)] {
-            write(&serial, 4, control);
-            assert_eq!(read(&serial, 6), status);
-        }
-        write(&serial, 0, b'x');
-        assert_eq!(output.try_iter().count(), 0, "loopback sends nothing");
-    }
-
-    #[test]
-    fn wide_accesses_and_a_failing_output_are_harmless() {
-        let (serial, output) = serial();
-        assert_eq!(serial.write(6, &[1, 2, 3, 4]), None);
-        let mut data = [0; 4];
-        assert_eq!(serial.read(6, &mut data), None);
-        assert_eq!(data, [0xb0, 2, 0xff, 0xff]);
-        drop(output);
-        write(&serial, 0, b'a');
-        assert_eq!(read(&serial, 5), 0x60);
-    }
-
-    /// Two UARTs of one VM, each with an interrupt input of its own.
-    fn connected() -> [(Serial<Sink>, mpsc::Receiver<u8>); 2] {
-        let host = Host::open().unwrap();
-        let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
-        let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
-        let vm = vm.unwrap().build();
-        [COM1_IRQ, 3].map(|input| {
-            let (sender, output) = mpsc::channel();
-            let line = vm.interrupts().line(input);
-            assert!(line.is_some());
-            (Serial::new(Sink(sender), line), output)
-        })
-    }
-
-    fn irq_is_active(serial: &Serial<Sink>) -> bool {
-        serial.0.lock().unwrap().irq.as_ref().unwrap().is_active()
-    }
-
-    /// Accesses a register, and returns what was read.
-    fn random_access(serial: &Serial<Sink>, bits: u64) -> Option<u8> {
-        let register = bits & 7;
-        if bits & 0x18 == 0 {
-            return Some(read(serial, register));
-        }
-        // Often what a driver uses.
-        let value = match bits >> 8 & 3 {
-            0 => (bits >> 16) as u8,
-            1 => 0x0b,
-            _ => 0x02,
-        };
-        write(serial, register, value);
-        None
-    }
-
-    #[test]
-    fn a_restored_uart_behaves_like_the_saved_one() {
-        let [(saved, saved_output), (restored, restored_output)] = connected();
-        let mut active = 0;
-        for seed in 0..1000 {
-            let mut random = random_numbers(seed);
-            saved.set_state(&SerialState::default()).unwrap();
-            for _ in 0..random() % 50 {
-                random_access(&saved, random());
-            }
-            let state = saved.state();
-            assert_eq!(saved.state(), state, "taking it changes nothing");
-            restored.set_state(&state).unwrap();
-            assert_eq!(restored.state(), state);
-            assert_eq!(
-                restored_output.try_iter().count(),
-                0,
-                "nothing is sent again"
-            );
-            saved_output.try_iter().for_each(drop);
-            active += u32::from(irq_is_active(&saved));
-            for _ in 0..20 {
-                assert_eq!(
-                    irq_is_active(&restored),
-                    irq_is_active(&saved),
-                    "{state:x?}"
-                );
-                let access = random();
-                assert_eq!(
-                    random_access(&restored, access),
-                    random_access(&saved, access)
-                );
-            }
-            for register in 0..8 {
-                assert_eq!(read(&restored, register), read(&saved, register));
-            }
-            let sent: Vec<_> = saved_output.try_iter().collect();
-            assert_eq!(restored_output.try_iter().collect::<Vec<_>>(), sent);
-        }
-        assert!((50..950).contains(&active), "{active}");
-    }
-
-    #[test]
-    fn a_state_with_bits_that_do_not_exist_is_refused() {
-        let (serial, _output) = serial();
-        let good = SerialState {
-            divisor: [0xff; 2],
-            interrupt_enable: 0x0f,
-            fifo_enabled: true,
-            line_control: 0xff,
-            modem_control: 0x1f,
-            scratch: 0xff,
-            transmitter_event: true,
-        };
-        serial.set_state(&good).unwrap();
-        for bit in (0..8).map(|bit| 1 << bit) {
-            let mut wrong = Vec::new();
-            if bit > 0x0f {
-                let interrupt_enable = bit;
-                let state = SerialState {
-                    interrupt_enable,
-                    ..good
-                };
-                wrong.push(("interrupt enable register", state));
-            }
-            if bit > 0x1f {
-                let modem_control = bit;
-                let state = SerialState {
-                    modem_control,
-                    ..good
-                };
-                wrong.push(("modem control register", state));
-            }
-            for (item, state) in wrong {
-                let device = "serial port";
-                assert_eq!(serial.set_state(&state), Err(InvalidState { device, item }));
-                assert_eq!(serial.state(), good, "unchanged");
-            }
-        }
-    }
-}
+mod tests;

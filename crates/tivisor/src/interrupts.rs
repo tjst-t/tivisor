@@ -254,6 +254,8 @@ impl Interrupts {
             interrupts: self.clone(),
             pin,
             active: false,
+            #[cfg(test)]
+            edges: 0,
         })
     }
 
@@ -447,6 +449,9 @@ pub struct IrqLine {
     interrupts: Interrupts,
     pin: usize,
     active: bool,
+    /// How often it became active.
+    #[cfg(test)]
+    edges: u64,
 }
 
 impl IrqLine {
@@ -454,6 +459,10 @@ impl IrqLine {
     pub fn set(&mut self, active: bool) {
         if self.active != active {
             self.active = active;
+            #[cfg(test)]
+            {
+                self.edges += u64::from(active);
+            }
             self.interrupts
                 .0
                 .shared
@@ -466,6 +475,14 @@ impl IrqLine {
 impl IrqLine {
     pub(crate) fn is_active(&self) -> bool {
         self.active
+    }
+
+    pub(crate) fn edges(&self) -> u64 {
+        self.edges
+    }
+
+    pub(crate) fn interrupts(&self) -> &Interrupts {
+        &self.interrupts
     }
 }
 

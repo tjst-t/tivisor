@@ -3,7 +3,7 @@
 対象は、PCI Express の構成、BAR、MSI-X、ホットプラグ、virtio-pci、virtio-blk、virtio-net、装置を別プロセスに分ける方法、装置から起動するための条件。新しい VMM が満たすべき動作をまとめた。
 
 - 何を採用するかは [02-classification.md](02-classification.md)、どう作るかは [03-design.md](03-design.md) に書く。
-- `S-G`、`S-V`、`S-M`、`S-I`、`S-T`、`S-L` で始まる ID は[第 1 回](../01-vm-execution/01-behavior.md)、`S-B`、`S-F`、`S-S`、`S-A`、`S-C`、`S-K`、`S-P`、`S-R` で始まる ID は[第 2 回](../03-firmware-boot/01-behavior.md)のもの。
+- `S-G`、`S-V`、`S-M`、`S-I`、`S-T`、`S-L` で始まる ID は[第 1 回](../01-vm-execution/01-behavior.md)、`S-B`、`S-F`、`S-S`、`S-A`、`S-C`、`S-K`、`S-P`、`S-R` で始まる ID は[第 2 回](../03-firmware-boot/01-behavior.md)のもの。シリアルポート（`S-Y`）は [04-serial.md](04-serial.md) に書く。
 - **既存 VMM の動作は、ソースと変更履歴の読解だけに基づく。実機では何も確かめていない。** 「公開仕様で確認」と書いた項目は、virtio 1.3、Linux の KVM の文書、vhost-user の仕様の原文と照合した。不確かな点は「推測」「一般知識」「未確認」と書く。
 - PCI Express の規格の原文は公開されていないので、照合していない。PCI の規則は、既存 VMM の動作と変更履歴から書いた。
 - 対象のバージョンは、QEMU v11.2.0、Cloud Hypervisor v55.0（CH）、Firecracker v1.19.0（FC）、EDK II edk2-stable202611、SeaBIOS 1.17.0。

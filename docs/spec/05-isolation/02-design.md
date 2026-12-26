@@ -202,6 +202,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 - `signals`：SIGTERM などを受けて、電源ボタンのイベントを送るとき。
 - `interrupt-timer`：待たせた割り込みを送るとき。
 - `api-control`：電源ボタンの操作（#149）。
+- シリアルポートの入力を送るスレッド：`SerialInput::send` を呼ぶとき（`Allowed::add_serial_input`）。いまの `tivisor run` にはない（#220）。
 
 ### 4.2 プロセス全体の一覧
 

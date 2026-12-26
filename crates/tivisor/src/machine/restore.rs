@@ -173,6 +173,7 @@ impl Machine {
             boot: config.boot,
             identity: identity.clone(),
             serial: super::Output::new(config.serial),
+            serial_input: config.serial_input,
             add_devices: config.add_devices,
             origin: Some(origin),
         };
@@ -229,6 +230,9 @@ impl Machine {
             source,
             restored,
         } = ready;
+        // Nothing can fail any more, so no byte is taken by a VM that never runs. Earlier, the state
+        // of the UART would replace the bytes.
+        source.serial.connect(&self.plan.serial_input);
         let vm = Arc::clone(&source.vm);
         let clock = Arc::clone(&source.clock);
         let repeated_end = vcpus.handle().repeated();

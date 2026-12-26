@@ -88,7 +88,7 @@ use crate::saved::{
     Configuration, Contents, MachineVersion, RamFileError, SavedId, SavedState, SavedStateError,
     VcpuConfiguration, write_ram,
 };
-use crate::serial::Serial;
+use crate::serial::{Serial, StoppedInput};
 use crate::smbios::SystemIdentity;
 use crate::topology::Topology;
 use crate::vcpu::Vcpu;
@@ -275,18 +275,22 @@ pub(crate) struct Source {
     pub(crate) control: WeakControlHandle,
 }
 
-/// The devices and the timer of the IOAPIC do nothing until the last reference is dropped.
+/// The devices, the input of COM1 and the timer of the IOAPIC do nothing until the last reference is
+/// dropped.
 #[derive(Debug)]
 pub(crate) struct Stopped {
     // This continues first, as the last that was stopped.
     interrupts: StoppedInterrupts,
+    /// Bytes that arrive later would be missing in the saved state.
+    serial: StoppedInput,
     devices: StoppedDevices,
 }
 
 impl Stopped {
-    /// The VM ends, so the devices must not continue.
+    /// The VM ends, so the devices must not continue, and nothing may be sent to COM1.
     pub(crate) fn abandon(&self) {
         self.devices.abandon();
+        self.serial.abandon();
     }
 }
 
@@ -423,9 +427,9 @@ impl<'a> PausedVm<'a> {
 }
 
 impl<'a> VmWithClocks<'a> {
-    /// Stops all devices and waits for the end of their I/O, and then stops the timer of the
-    /// IOAPIC (steps 4 and 5 of S-L1). They continue when the result is dropped, unless an
-    /// earlier save has stopped them.
+    /// Stops all devices and waits for the end of their I/O, stops the input of COM1, and then
+    /// stops the timer of the IOAPIC (steps 4 and 5 of S-L1). They continue when the result is
+    /// dropped, unless an earlier save has stopped them.
     pub fn stop_devices(mut self) -> Result<StoppedVm<'a>, SaveError> {
         let stopped = match self.vm.stopped.take() {
             Some(stopped) => stopped,
@@ -436,10 +440,12 @@ impl<'a> VmWithClocks<'a> {
                     NotStopped::Ended => SaveError::Canceled,
                     e => SaveError::Devices(e),
                 })?;
+                let serial = source.serial.stop_input();
                 // The last interrupt of a device can start this timer, so it has to stop after them.
                 let interrupts = source.vm.interrupts().stop();
                 Arc::new(Stopped {
                     interrupts,
+                    serial,
                     devices,
                 })
             }

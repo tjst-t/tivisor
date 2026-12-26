@@ -179,10 +179,13 @@ pub fn serial() -> SerialState {
         divisor: [0x0c, 0x0d],
         interrupt_enable: 0x0e,
         fifo_enabled: true,
+        trigger: 2,
         line_control: 0x91,
         modem_control: 0x1b,
         scratch: 0x92,
         transmitter_event: false,
+        received: vec![0xa1, 0xa2, 0xa3],
+        overrun: true,
     }
 }
 

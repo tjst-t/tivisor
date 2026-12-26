@@ -168,7 +168,7 @@ sections!(Contents {
     ioapic: IoapicState = 4, version 1;
     rtc: RtcState = 5, version 1;
     power: PowerState = 6, version 1;
-    serial: SerialState = 7, version 1;
+    serial: SerialState = 7, version 2;
     pci: PciState = 8, version 1;
 });
 

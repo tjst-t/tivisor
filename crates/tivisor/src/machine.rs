@@ -36,7 +36,7 @@ use crate::restore::{VmNotRestored, WaitingDevices};
 use crate::rtc::{Battery, Rtc};
 use crate::save::{SerialPort, Source, Stopped};
 use crate::saved::{MachineVersion, VcpuConfiguration};
-use crate::serial::{self, Serial};
+use crate::serial::{self, Serial, SerialInput};
 use crate::smbios::SystemIdentity;
 use crate::stop::REPEAT;
 use crate::topology::Topology;
@@ -180,6 +180,8 @@ pub struct Config {
     /// Receives what the guest sends to COM1, under the conditions of [`Serial`]. The
     /// output of all VMs follows each other here.
     pub serial: Box<dyn Write + Send>,
+    /// Sends to COM1. After a reset, it sends to the next VM. [`Self::serial`] must not use it.
+    pub serial_input: SerialInput,
     /// How many seconds the real-time clock is ahead of the host at first.
     pub clock_offset: i32,
     /// How long the VM stays in [`VmState::Failed`] after an error, before [`Machine::run`]
@@ -217,6 +219,7 @@ impl Config {
             boot,
             identity: SystemIdentity::default(),
             serial: Box::new(io::sink()),
+            serial_input: SerialInput::new(),
             clock_offset: 0,
             failure_timeout,
             add_devices: Box::new(|_, _, _| Ok(())),
@@ -1650,6 +1653,7 @@ struct Plan {
     boot: BootSource,
     identity: SystemIdentity,
     serial: Output,
+    serial_input: SerialInput,
     add_devices: AddDevices,
     /// What the saved data of a restored VM add to this.
     origin: Option<restore::Origin>,
@@ -1718,6 +1722,7 @@ impl Plan {
         let clock_status = vm.initial_clock_status(&vcpus)?;
         let output: Box<dyn Write + Send> = Box::new(self.serial.clone());
         let com1 = Arc::new(Serial::new(output, interrupts.line(serial::COM1_IRQ)));
+        com1.connect(&self.serial_input);
         editor.add_ports(serial::COM1, serial::PORTS, Arc::<SerialPort>::clone(&com1))?;
         let mut root = PciRoot::new();
         self.boot
@@ -1814,6 +1819,7 @@ impl Machine {
             boot: config.boot,
             identity: config.identity,
             serial: Output::new(config.serial),
+            serial_input: config.serial_input,
             add_devices: config.add_devices,
             origin: None,
         };
@@ -2387,6 +2393,7 @@ mod tests {
                 boot: BootSource::Kernel(Kernel::new(Vec::new())),
                 identity: SystemIdentity::default(),
                 serial: Output::new(Box::new(io::sink())),
+                serial_input: SerialInput::new(),
                 add_devices: Box::new(|_, _, _| Ok(())),
                 origin: None,
             },

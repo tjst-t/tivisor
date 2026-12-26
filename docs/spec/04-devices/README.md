@@ -7,6 +7,7 @@ PCI Express の構成、BAR、MSI-X、ホットプラグ、virtio-blk、virtio-n
 | [01-behavior.md](01-behavior.md) | 満たすべき動作 | 読解による。実機では未確認 |
 | [02-classification.md](02-classification.md) | 機能ごとの分類と採否 | 採否は提案 |
 | [03-design.md](03-design.md) | 設計の選択肢、推奨案、段階 3 のタスク、試作の項目 | 提案 |
+| [04-serial.md](04-serial.md) | シリアルポート（COM1）の動作と、ホスト側の API | 実装済み。確かめたことは文書の最後にある |
 
 ソースを読む担当と、仕様書と設計案を書く担当を分けた。どの文書にもソースコードは引用していない。
 

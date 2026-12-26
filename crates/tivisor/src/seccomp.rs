@@ -286,6 +286,11 @@ impl Allowed {
         self.add_interrupts();
     }
 
+    /// Also allows what [`SerialInput::send`](crate::serial::SerialInput::send) needs.
+    pub fn add_serial_input(&mut self) {
+        self.add_interrupts();
+    }
+
     /// The same as a program for the kernel.
     fn program(&self) -> Vec<libc::sock_filter> {
         const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;

@@ -355,7 +355,8 @@ fn the_other_sections_have_the_documented_bytes() {
     expect(6, &power);
 
     let mut serial = Bytes::default();
-    serial.u8s(&[0x0c, 0x0d, 0x0e, 1, 0x91, 0x1b, 0x92, 0]);
+    serial.u8s(&[0x0c, 0x0d, 0x0e, 1, 2, 0x91, 0x1b, 0x92, 0]);
+    serial.u8s(&[3, 0, 0, 0, 0xa1, 0xa2, 0xa3, 1]);
     expect(7, &serial);
 
     let mut pci = Bytes::default();
@@ -511,6 +512,16 @@ fn impossible_states_are_neither_written_nor_read() {
         "serial",
         &|c| c.serial.interrupt_enable = 0x10,
         "interrupt enable register of the serial port",
+    );
+    wrong(
+        "serial",
+        &|c| c.serial.trigger = 4,
+        "trigger level of the serial port",
+    );
+    wrong(
+        "serial",
+        &|c| (c.serial.fifo_enabled, c.serial.trigger) = (false, 0),
+        "number of received bytes of the serial port",
     );
     let slots = "the slots of the devices";
     wrong("pci", &|c| drop(c.pci.functions.pop()), slots);
