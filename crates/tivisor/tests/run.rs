@@ -22,6 +22,8 @@ mod long_request;
 mod boot;
 #[path = "common/directory.rs"]
 mod directory;
+#[path = "common/efi.rs"]
+mod efi;
 #[path = "common/stuck.rs"]
 mod stuck;
 #[path = "common/wait.rs"]
@@ -514,6 +516,9 @@ fn linux_boots_and_turns_the_power_off() {
     // Every VM has a virtio-rng.
     assert!(output.contains("pci 0000:00:01.0: [1af4:1044]"), "{output}");
     assert!(program_output(&output).contains("init: hello."), "{output}");
+    // Linux gets the addresses of a start without firmware.
+    let window = "root bus resource [mem 0xc0000000-0xdfffffff window]";
+    assert!(output.contains(window), "{output}");
 }
 
 #[test]
@@ -653,6 +658,7 @@ fn a_wrong_command_line_has_its_own_exit_code() {
         &["check", "all"],
         &["run"],
         &["run", "--kernel=k", "--cpus=two", "--memory-mib=64"],
+        &["run", "--firmware=f", "--cpus=1", "--memory-mib=256"],
         &[
             "run",
             "--kernel=k",
@@ -2518,5 +2524,152 @@ fn the_user_is_warned_without_the_isolation() {
         let is_warning = errors.starts_with("warning: --isolation off: ");
         assert_eq!(is_warning, is_warned, "{errors}");
         assert_eq!(errors.lines().count(), is_warned.into(), "{errors}");
+    }
+}
+
+const FIRMWARE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.tmp/firmware/OVMF.fd");
+
+fn run_firmware(image: impl AsRef<OsStr>) -> Command {
+    let is_built = Path::new(FIRMWARE).exists();
+    assert!(is_built, "Run scripts/build-firmware.sh first.");
+    let mut command = tivisor(&["run", "--cpus=2", "--memory-mib=512"]);
+    command.arg("--firmware").arg(image);
+    command
+}
+
+/// Reads the output until it contains `text` so many times, and returns the rest at the end.
+fn wait_for_text(process: &mut Process, text: &str, count: usize) -> JoinHandle<String> {
+    let mut output = process.0.stdout.take().unwrap();
+    let (sender, found) = mpsc::channel();
+    let text = text.to_owned();
+    let reading = thread::spawn(move || {
+        let (mut all, mut piece) = (Vec::new(), [0; 4096]);
+        let mut sender = Some(sender);
+        loop {
+            let len = output.read(&mut piece).unwrap();
+            all.extend(&piece[..len]);
+            let now = String::from_utf8_lossy(&all);
+            if now.matches(&text).count() >= count
+                && let Some(sender) = sender.take()
+            {
+                // The test can have failed already.
+                let _ = sender.send(());
+            }
+            if len == 0 {
+                return now.into_owned();
+            }
+        }
+    });
+    if found.recv_timeout(TIMEOUT).is_err() {
+        let _ = process.0.kill();
+        panic!("{}", join(reading));
+    }
+    reading
+}
+
+/// The first disk is empty, so the firmware continues with the second one. After a restart by the
+/// guest, the same happens again.
+#[test]
+fn linux_boots_with_firmware_from_the_second_disk() {
+    let files = disk_directory();
+    let empty = files.file("empty", &[0; 1 << 20]);
+    let linux = files.0.join("linux");
+    let initramfs = boot::reboot_initramfs();
+    efi::create_linux_disk(&linux, &kernel(), &initramfs, "console=ttyS0 panic=-1");
+    // The image can also come from a descriptor.
+    let mut command = run_firmware("/dev/fd/950");
+    inherit(&mut command, File::open(FIRMWARE).unwrap().into(), 950);
+    command.arg("--read-only-disk").arg(&empty);
+    command.arg("--read-only-disk").arg(&linux);
+    let mut process = Process::start(&mut command);
+    let output = wait_for_text(&mut process, boot::READY, 2);
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish();
+    let output = join(output);
+    assert_eq!(code, Some(143), "{errors}");
+    for part in [
+        "PciRoot(0x0)/Pci(0x3,0x0)",
+        "Brought up 1 node, 2 CPUs",
+        "pci 0000:00:01.0: [1af4:1044]",
+        // Linux gets the addresses that the firmware uses.
+        "root bus resource [mem 0x80000000-0xdfffffff window]",
+    ] {
+        assert!(output.contains(part), "no {part:?} in {output}");
+    }
+}
+
+/// The firmware tries all disks in the order of the command line. Without a list, it would do the
+/// same, so this only shows that the list is not wrong.
+#[test]
+fn firmware_tries_all_disks_in_order() {
+    let files = disk_directory();
+    let mut command = run_firmware(FIRMWARE);
+    for i in 0..10 {
+        let disk = files.0.join(format!("disk-{i}"));
+        let program = efi::boot_loader_that_fails(&format!("\ndisk {i}\n"));
+        efi::create_disk(&disk, &program, &[]);
+        command.arg("--read-only-disk").arg(disk);
+    }
+    let mut process = Process::start(&mut command);
+    let output = wait_for_text(&mut process, "Press any key", 1);
+    process.signal(libc::SIGTERM);
+    assert_eq!(process.finish().0, Some(143));
+    let output = join(output);
+    let numbers: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("disk "))
+        .take(10)
+        .collect();
+    let expected: Vec<_> = (0..10).map(|i| i.to_string()).collect();
+    assert_eq!(numbers, expected, "{output}");
+}
+
+#[test]
+fn firmware_that_cannot_start_is_explained() {
+    let files = disk_directory();
+    let disk = files.file("disk", &[0; 4096]);
+    let small = files.file("small", &[0xf4; 5000]);
+    let empty = files.file("empty", b"");
+    let large = files.file("large", b"");
+    let large_size = (4 << 20) + 1;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&large)
+        .unwrap()
+        .set_len(large_size)
+        .unwrap();
+    let missing = files.0.join("missing");
+    let hint = "scripts/build-firmware.sh";
+    for (image, memory, parts) in [
+        (&*missing, 256, &["--firmware", "No such file"][..]),
+        (&files.0, 256, &["--firmware", "Is a directory"]),
+        (&empty, 256, &["--firmware", "is empty"]),
+        (&small, 256, &["5000 bytes", "hint: ", hint]),
+        (&large, 256, &["--firmware", "larger than 4 MiB", hint]),
+        (
+            "/dev/zero".as_ref(),
+            256,
+            &["--firmware", "larger than 4 MiB"],
+        ),
+        (
+            FIRMWARE.as_ref(),
+            255,
+            &["RAM size", "256 MiB", "hint: increase --memory-mib"],
+        ),
+    ] {
+        let mut command = tivisor(&["run", "--cpus=1"]);
+        command.arg(format!("--memory-mib={memory}"));
+        command
+            .arg("--firmware")
+            .arg(image)
+            .arg("--disk")
+            .arg(&disk);
+        let (code, output, errors) = Process::start(&mut command).finish();
+        assert_eq!((code, &*output), (Some(1), ""), "{image:?}: {errors}");
+        let start = "error: cannot start the VM: ";
+        assert!(errors.starts_with(start), "{errors}");
+        for part in parts {
+            assert!(errors.contains(part), "{image:?}: {errors}");
+        }
     }
 }

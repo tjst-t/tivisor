@@ -15,14 +15,11 @@ use crate::machine::{BootSource, Config, Machine, VmState};
 use crate::pci::PciFunction;
 use crate::range_map::AddressRange;
 use crate::save::{SaveError, SaveFiles};
-use crate::stuck;
 use crate::topology::Topology;
 use crate::virtio::{DeviceThread, VirtioPci};
 use crate::vm::VmError;
 
-#[path = "../../tests/common/uefi.rs"]
-mod uefi;
-use uefi::{NO_BOOT_OPTION, Running, empty_disk, firmware};
+use crate::uefi::{NO_BOOT_OPTION, Running, empty_disk, firmware};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -418,7 +415,12 @@ fn the_firmware_can_read_the_configuration() {
     let ram = crate::memory::GuestMemory::new(&map.ram_ranges()).unwrap();
     let apic_ids: Vec<_> = (0..3).collect();
     let (_bus, mut editor) = DeviceBus::new(map.clone());
-    let device = FwCfg::attach(&mut editor, Arc::new(ram), items(&apic_ids, &map)).unwrap();
+    let device = FwCfg::attach(
+        &mut editor,
+        Arc::new(ram),
+        items(&apic_ids, &map, &[2, 10, 30]),
+    )
+    .unwrap();
     let read = |key: u16, len: usize| -> Vec<u8> {
         let _ = device.write(0, &key.to_le_bytes());
         let mut data = vec![0; len];
@@ -435,6 +437,12 @@ fn the_firmware_can_read_the_configuration() {
         (tables_name, tables),
         (loader_name, loader),
         ("opt/org.tianocore/IPv4PXESupport", b"no".to_vec()),
+        (
+            "bootorder",
+            b"/pci@i0cf8/scsi@2/disk@0,0\n/pci@i0cf8/scsi@a/disk@0,0\n\
+              /pci@i0cf8/scsi@1e/disk@0,0\nHALT\0"
+                .to_vec(),
+        ),
     ];
     let directory = read(0x19, 4 + 64 * files.len());
     assert_eq!(directory[..4], [0, 0, 0, files.len() as u8]);

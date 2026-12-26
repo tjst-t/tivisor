@@ -15,8 +15,8 @@
 # different path changed the image, so the build always happens in /var/tmp/tivisor-firmware, one
 # at a time. With other versions of the tools, the image is different, and the script says so.
 #
-# Before you give the image to others, see "Firmware" in the README: it contains software with
-# several licenses.
+# Before you give the image to others, see "Starting from a disk with UEFI" in the README: it
+# contains software with several licenses.
 set -eu
 unset CDPATH
 

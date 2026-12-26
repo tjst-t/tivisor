@@ -82,7 +82,7 @@ const LOW_PCI_WINDOW_START: u64 = 2 * GIB;
 /// The smallest VM that UEFI firmware was tested with.
 const MIN_UEFI_RAM: u64 = 256 * MIB;
 /// The image of UEFI firmware, right below 4 GiB, where vCPUs begin (S-F1).
-const FIRMWARE: AddressRange = AddressRange::constant(0xffc0_0000, 4 * MIB);
+pub(crate) const FIRMWARE: AddressRange = AddressRange::constant(0xffc0_0000, 4 * MIB);
 
 /// PCI configuration space (MMCONFIG) for UEFI and direct boot. It has room for all 256
 /// buses.

@@ -8,15 +8,20 @@ use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
 use tivisor::machine::{BootSource, Config, Machine};
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::virtio::{DeviceThread, Disk, VirtioPci};
 
 #[macro_use]
 mod common;
+#[path = "common/boot.rs"]
+mod boot;
+#[path = "common/efi.rs"]
+mod efi;
 #[path = "common/stuck.rs"]
 mod stuck;
 #[path = "common/uefi.rs"]
 mod uefi;
-use uefi::{NO_BOOT_OPTION, Running, empty_disk, firmware};
+use boot::{READY, has_no_problems, kernel, program_output, reboot_initramfs};
+use uefi::{NO_BOOT_OPTION, Running, disk, empty_disk, firmware};
 
 const MIB: u64 = 1 << 20;
 const DISK: u8 = 2;
@@ -30,11 +35,18 @@ fn alone() -> MutexGuard<'static, ()> {
 
 /// A machine with an empty disk.
 fn config(image: Vec<u8>, vcpus: u32, ram: u64) -> Config {
-    let boot = BootSource::Firmware(Firmware::new(image));
+    config_with(Firmware::new(image), vcpus, ram, vec![(DISK, empty_disk())])
+}
+
+/// A machine with these disks and their slots.
+fn config_with(firmware: Firmware, vcpus: u32, ram: u64, disks: Vec<(u8, Disk)>) -> Config {
+    let boot = BootSource::Firmware(firmware);
     let mut config = Config::new(Topology::one_package(vcpus), ram, boot, Duration::ZERO);
-    let disk = empty_disk();
     config.add_devices = Box::new(move |vm, root, _| {
-        root.add(DISK, VirtioPci::disk(vm, &DeviceThread::new()?, &disk)?)?;
+        let thread = DeviceThread::new()?;
+        for (slot, disk) in &disks {
+            root.add(*slot, VirtioPci::disk(vm, &thread, disk)?)?;
+        }
         Ok(())
     });
     config
@@ -299,4 +311,148 @@ fn images_cannot_be_changed_and_absent_devices_read_as_ones() {
     let (lines, _) = output.rsplit_once('\n').unwrap();
     assert!(lines.lines().all(|line| line == "ok"), "{output}");
     guest.end();
+}
+
+/// The real firmware, which tries the disks in these slots.
+fn firmware_with_order(slots: &[u8]) -> Firmware {
+    let mut firmware = Firmware::new(self::firmware());
+    firmware.boot_order = slots.to_vec();
+    firmware
+}
+
+/// The order is the one of the list and not that of the slots, whose numbers are hexadecimal for the
+/// firmware. A disk without a boot loader does not stop it, and a disk that is not in the list does
+/// not come before them.
+#[test]
+fn firmware_tries_the_disks_in_the_given_order() {
+    let _alone = alone();
+    let mut disks: Vec<_> = [2, 9, 10, 16, 26, 30]
+        .map(|slot| {
+            let program = efi::boot_loader_that_fails(&format!("\nslot {slot}\n"));
+            (slot, disk(|path| efi::create_disk(path, &program, &[])))
+        })
+        .into();
+    disks.push((3, empty_disk()));
+    let firmware = firmware_with_order(&[3, 26, 2, 30, 16, 10]);
+    let config = config_with(firmware, 2, 256 * MIB, disks);
+    let guest = Running::new(config, create_restricted);
+    for count in 1..=2 {
+        guest.wait_for(NO_BOOT_OPTION, count);
+        let output = guest.output.text();
+        let start = output.split(NO_BOOT_OPTION).nth(count - 1).unwrap();
+        let used: Vec<_> = start
+            .lines()
+            .filter_map(|line| line.strip_prefix("slot "))
+            .collect();
+        // When all of them have failed, the firmware tries everything that it can find.
+        assert_eq!(used[..5], ["26", "2", "30", "16", "10"], "{output}");
+        guest.handle.reset().unwrap();
+    }
+    guest.end();
+}
+
+/// The firmware says that it has stored a variable, but nothing outside of the RAM keeps it.
+#[test]
+fn a_reset_removes_the_variables() {
+    let _alone = alone();
+    let writer = disk(|path| efi::create_disk(path, &efi::variable_writer(), &[]));
+    let config = config_with(firmware_with_order(&[2]), 1, 256 * MIB, vec![(2, writer)]);
+    let guest = Running::new(config, create_restricted);
+    guest.wait_for(efi::WRITTEN, 3);
+    assert!(guest.handle.reset_statistics().count >= 2);
+    guest.end();
+}
+
+/// What the firmware says is not enough: it does not mention tables that it cannot use. Linux tells
+/// what it has found.
+fn linux_boots(vcpus: u32, ram: u64) {
+    let _alone = alone();
+    let linux = disk(|path| {
+        let line = "console=ttyS0 panic=-1";
+        efi::create_linux_disk(path, &kernel(), &reboot_initramfs(), line);
+    });
+    let config = config_with(
+        firmware_with_order(&[2, 3]),
+        vcpus,
+        ram,
+        vec![(2, empty_disk()), (3, linux)],
+    );
+    let guest = Running::new(config, create_restricted);
+    // It restarts itself.
+    guest.wait_for(READY, 2);
+    let output = guest.output.text();
+    guest.end();
+    for boot in output.split(READY).take(2) {
+        linux_sees_the_machine(boot, vcpus, ram);
+    }
+}
+
+fn linux_sees_the_machine(boot: &str, vcpus: u32, ram: u64) {
+    // Linux does not know the I/O ports of the bridge, because the root has none below 0x1000. This
+    // has no effect.
+    let bridge = "pci 0000:00:1f.0: ";
+    let lines = boot.lines().filter(|line| !line.contains(bridge));
+    has_no_problems(&lines.collect::<Vec<_>>().join("\n"));
+
+    let has = |text: &str| assert!(boot.contains(text), "no {text:?} in:\n{boot}");
+    has("] efi: EFI v2.");
+    for table in ["RSDP", "XSDT", "FACP", "DSDT", "APIC", "MCFG"] {
+        has(&format!("] ACPI: {table} 0x"));
+    }
+    // One dot for each CPU on which a program has run.
+    let program = program_output(boot);
+    let dots = program.lines().next_back().unwrap();
+    assert_eq!(dots, ".".repeat(vcpus as usize), "{boot}");
+    has(&format!("smpboot: Allowing {vcpus} CPUs, 0 hotplug CPUs"));
+
+    // The firmware reserves MMCONFIG in the memory map, so Linux uses it.
+    has("BIOS-e820: [mem 0x00000000e0000000-0x00000000efffffff] reserved");
+    has("PCI: ECAM [mem 0xe0000000-0xefffffff] (base 0xe0000000) for domain 0000 [bus 00-ff]");
+    has("PCI: ECAM [mem 0xe0000000-0xefffffff] reserved");
+    let above = ram.saturating_sub(3 << 30);
+    if above > 0 {
+        let last = (4 << 30) + above - 1;
+        has(&format!(
+            "BIOS-e820: [mem 0x0000000100000000-{last:#018x}] usable"
+        ));
+    }
+
+    // The windows are those of this kind of start. The BARs are in the high one.
+    has("PCI host bridge to bus 0000:00");
+    has("root bus resource [io  0x1000-0xffff window]");
+    let low = if ram > 2 << 30 {
+        "0xc0000000"
+    } else {
+        "0x80000000"
+    };
+    has(&format!("root bus resource [mem {low}-0xdfffffff window]"));
+    let ranges = |before: &str, after: &str| -> Vec<(u64, u64)> {
+        let texts = boot.split(before).skip(1);
+        let texts = texts.filter_map(|text| text.lines().next()?.split_once(after));
+        let number = |text: &str| u64::from_str_radix(text.strip_prefix("0x")?, 16).ok();
+        let range = |text: &str| {
+            let (first, last) = text.split_once('-')?;
+            Some((number(first)?, number(last)?))
+        };
+        texts.filter_map(|(text, _)| range(text)).collect()
+    };
+    let windows = ranges("root bus resource [mem ", " window]");
+    assert_eq!(windows.len(), 2, "{boot}");
+    let bars = ranges("BAR 0 [mem ", " 64bit pref]");
+    assert_eq!(bars.len(), 2, "{boot}");
+    for (first, last) in bars {
+        assert!(windows[1].0 <= first && last <= windows[1].1, "{boot}");
+    }
+    // Linux has left them where the firmware had put them.
+    assert!(!boot.contains("]: assigned"), "{boot}");
+}
+
+#[test]
+fn linux_boots_with_2_vcpus() {
+    linux_boots(2, 1 << 30);
+}
+
+#[test]
+fn linux_boots_with_4_vcpus_and_ram_above_4_gib() {
+    linux_boots(4, 5 << 30);
 }

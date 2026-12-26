@@ -277,9 +277,11 @@ fn process_with_lists() {
     let others = tasks.iter().map(|task| task.id).filter(|id| *id != main);
     before.others.extend(others);
     let arguments = Arguments {
-        kernel: directory.join("kernel"),
-        initramfs: None,
-        command_line: OsString::new(),
+        boot: Boot::Kernel {
+            kernel: directory.join("kernel"),
+            initramfs: None,
+            command_line: OsString::new(),
+        },
         cpus: 2,
         memory: 64 << 20,
         allocation: RamAllocation::OnDemand,

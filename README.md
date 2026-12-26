@@ -2,7 +2,7 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM.
 
-> **Status: early development.** The specification and design are written, and the implementation is in progress. The command `tivisor run` starts a Linux kernel directly on up to 255 vCPUs, with raw disks and network interfaces, and shows its serial output. The guest can restart and turn the power off. There is no serial input, no UEFI and no management API yet. The process isolates itself from the host, but this is new and was only tested on one host, so do not use it for guests that you do not trust.
+> **Status: early development.** The specification and design are written, and the implementation is in progress. The command `tivisor run` starts a Linux kernel directly, or UEFI firmware that boots from a disk, on up to 255 vCPUs, with raw disks and network interfaces, and shows the serial output. The guest can restart and turn the power off. There is no serial input and no management API yet, and UEFI variables and Secure Boot do not work as on a real machine ([details](#starting-from-a-disk-with-uefi)). The process isolates itself from the host, but this is new and was only tested on one host, so do not use it for guests that you do not trust.
 >
 > **To try it with Ubuntu and SSH, see [`docs/try-ubuntu.md`](docs/try-ubuntu.md).**
 
@@ -91,7 +91,7 @@ The guest only shows messages if the command line of the kernel contains `consol
   - Data is safe after the guest has flushed it, as far as the storage of the host keeps its promises. This was tested by killing the process while a guest writes, and with a simulated disk that loses its cache. A real power failure of the host was not tested.
   - If the host cannot read, write or flush, the guest gets an I/O error, and a warning appears at most once a minute for each disk. After a failed flush, data can be lost that the guest wrote before it. The host reports that only once, so TiVisor lets every later flush of this disk fail too, also after a restart of the guest. If a guest does not use flushes, every write includes one, so its writes fail instead. Most guests then use the file system only for reading. Find out what is wrong with the storage, end the process, and check the file system before you use the disk again.
   - The files are locked, so two VMs cannot write to the same disk. Several VMs can use the same image with `--read-only-disk`, but not the same block device: TiVisor opens block devices exclusively, because this is how it notices that the host has mounted one. Other programs do not notice this lock, and it may not work between hosts that share a file. Do not mount an image or change it while a VM uses it.
-- **Network:** `--nic NAME,MAC` adds a virtio-net interface that is connected to the tap interface `NAME` of the host. This can be repeated. There can be 30 disks and network interfaces together.
+- **Network:** `--nic NAME,MAC` adds a virtio-net interface that is connected to the tap interface `NAME` of the host. This can be repeated. There can be 30 disks and network interfaces together, or 29 with `--firmware`.
   - The tap must exist and belong to the user. TiVisor does not create it and does not change the network of the host. As root, for example: `ip tuntap add tap0 mode tap user USER vnet_hdr`, and then `ip link set tap0 up`. Connect it to a bridge or give it an address, depending on what the guest should reach.
   - `MAC` is the address that the guest gets, for example `52:54:00:12:34:56`. Choose a different one for each interface in the same network. The MTU is the one that the tap has when TiVisor starts.
   - **TiVisor does not keep a guest from sending with the MAC or IP addresses of others.** Filter that on the host, for example with nftables, if you do not trust the guest.
@@ -105,9 +105,9 @@ The guest only shows messages if the command line of the kernel contains `consol
 - **Output:** the serial port goes to the standard output, and messages of TiVisor go to the standard error. The VM never waits for whoever reads the output. If the reader is too slow, up to 256 KiB wait and the rest is lost. If the output is closed while the VM runs, or a write fails, for example because of a full disk or `ulimit -f`, the VM continues without it. A warning tells how much was lost, and the exit code stays the same. After the VM has ended, the process waits up to 10 seconds for the reader of the serial port. After a signal, this wait also ends when the reader has taken nothing for 1 second, which TiVisor sees in units of up to 4096 bytes. The process then waits up to 2 seconds for the reader of the messages. If the standard output is already closed when `tivisor` starts (`>&-`), the output disappears without a warning.
 - **Terminals:** the output of a guest is untrusted. On a terminal, control characters and everything outside ASCII are shown like `cat -v` does, for example `^[` for ESC. Tabs and line ends stay, but a carriage return that does not end a line becomes `^M`, so the guest cannot write over a line. Every line of a message of TiVisor begins with `tivisor: `, also each part of a line that is too long and therefore divided, but a guest can print the same text. If both outputs go to the same place, as with `2>&1`, a message begins a new line even if the guest has not ended its own. TiVisor cannot see this if the same terminal was opened under two names, or if another program combines the outputs. If the memory or the stack of the process itself is exhausted, the last message comes from the runtime of the language and has no such prefix. To tell them apart for sure, send the standard error to a file, for example with `2>messages`. Files and pipes get the output unchanged. `| cat` therefore shows it unfiltered on a terminal, so use that only for guests that you trust.
 
-## Firmware
+## Starting from a disk with UEFI
 
-TiVisor will start VMs with UEFI, but cannot do that yet. The firmware for this is OVMF, a part of [EDK II](https://github.com/tianocore/edk2). This builds it from the official source, in a fixed version and with fixed options, and stores it as `.tmp/firmware/OVMF.fd`:
+With `--firmware` instead of `--kernel`, the VM starts UEFI firmware, which starts the boot loader of a disk. The boot loader chooses the kernel, so it can be one that the guest has installed. The firmware is OVMF, a part of [EDK II](https://github.com/tianocore/edk2). This builds it from the official source, in a fixed version and with fixed options, and stores it as `.tmp/firmware/OVMF.fd`:
 
 ```sh
 scripts/build-firmware.sh      # downloads about 120 MB, builds for some minutes in /var/tmp
@@ -115,18 +115,37 @@ scripts/build-firmware.sh      # downloads about 120 MB, builds for some minutes
 
 The script lists missing tools, and warns if the result is not the image that was tested. Its comments explain the options. The image has `SECURE_BOOT_ENABLE`, but **this does not protect a VM with Secure Boot**: the image contains no keys, so it also starts programs without a signature. This project does not distribute the image or the source. EDK II has the license BSD-2-Clause-Patent, and the image also contains software with other licenses, such as OpenSSL (Apache-2.0). If you give the image to others, you must include the licenses of all these parts. They are in the source of EDK II and of its submodules.
 
+This example starts a cloud image that was converted to a raw disk (`qemu-img convert -O raw`):
+
+```sh
+target/release/tivisor run \
+    --firmware .tmp/firmware/OVMF.fd \
+    --disk disk.raw --read-only-disk seed.iso \
+    --cpus 2 --memory-mib 2048
+```
+
+This was tested with the Ubuntu 24.04 cloud image, whose settings came from a NoCloud ISO (`seed.iso`), without a network interface. Other distributions were not tested.
+
+- **UEFI variables are lost at every restart.** The guest can write them, and that seems to succeed: it can also read them again. But they are only in its RAM. This affects a boot order or a next boot that `efibootmgr` sets, and keys that are enrolled with `mokutil`. TiVisor cannot see that the guest writes them, so there is no warning.
+- **Secure Boot does not protect the VM.** The guest sees it as disabled and in the setup mode. Keys that the guest enrolls are lost at the next restart too.
+- **Boot order:** the firmware tries the disks in the order of the command line. On each one, it looks only for `\EFI\BOOT\BOOTX64.EFI`, as on removable media, because there are no variables that name another file. Cloud images usually have this file. The firmware does not boot from the network.
+- **If no disk has a boot loader,** the firmware prints `No bootable option or device was found` and waits for a key, which it cannot get. The VM does not end by itself. The firmware does not react to the power button either, so after SIGINT or SIGTERM the VM ends after 30 seconds if there is a disk that the guest can write to, and at once otherwise.
+- `--initramfs` and `--cmdline` cannot be used, because the boot loader decides about both. The guest shows messages on the serial port only if its own settings say so, as in cloud images.
+- The VM needs at least 256 MiB of RAM and one disk, and can have 29 disks and network interfaces together.
+
 ## Tests
 
-The tests need a host that passes `cargo run -- check`, and a Linux kernel from an official Ubuntu package:
+The tests need a host that passes `cargo run -- check`, a Linux kernel from an official Ubuntu package, and the UEFI firmware:
 
 ```sh
 scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel and two drivers in .tmp/
+scripts/build-firmware.sh      # see above
 cargo test
 ```
 
 The tests of the disks also need `mke2fs` (package `e2fsprogs`), and a `target` directory on a file system with direct I/O in units of 512 bytes, such as ext4 on most disks.
 
-Without KVM, the kernel or one of these, the affected tests fail; they are never skipped.
+Without KVM, the kernel, the firmware or one of these, the affected tests fail; they are never skipped.
 
 Some tests take minutes, so `cargo test` shows them as ignored. This runs all of them, which takes about 40 minutes (hours on a very busy host), and shows the exit code and the time of each part at the end:
 

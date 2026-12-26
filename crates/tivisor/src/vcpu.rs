@@ -459,8 +459,7 @@ impl Vcpu {
             })
             .map_err(kvm_error("write the FPU state"))?;
 
-        let misc = self.msr(MSR_IA32_MISC_ENABLE)?;
-        self.set_msr(MSR_IA32_MISC_ENABLE, misc | FAST_STRINGS)?;
+        self.enable_fast_strings()?;
         self.set_msr(MSR_MTRR_DEF_TYPE, MTRR_ENABLE | MTRR_WRITE_BACK)?;
 
         let mut lapic = self
@@ -475,6 +474,13 @@ impl Vcpu {
         self.fd
             .set_lapic(&lapic)
             .map_err(kvm_error("write the LAPIC state"))
+    }
+
+    /// Lets the string instructions be fast, as they are on a real CPU after a reset. KVM turns that
+    /// off for a new vCPU. Firmware does not change it, and Linux then does not use them.
+    pub(crate) fn enable_fast_strings(&self) -> Result<(), VmError> {
+        let misc = self.msr(MSR_IA32_MISC_ENABLE)?;
+        self.set_msr(MSR_IA32_MISC_ENABLE, misc | FAST_STRINGS)
     }
 
     /// Tells the guest that it was paused, so that Linux does not report a stuck CPU

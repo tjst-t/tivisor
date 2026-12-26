@@ -2,7 +2,7 @@
 
 #![allow(dead_code, reason = "no test file uses everything")]
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -32,16 +32,21 @@ pub fn firmware() -> Vec<u8> {
 
 /// A disk of 1 MiB that contains only zeros. Its file has no name any more.
 pub fn empty_disk() -> Disk {
+    disk(|path| File::create_new(path).unwrap().set_len(1 << 20).unwrap())
+}
+
+/// The disk whose file `create` makes. The file has no name any more.
+pub fn disk(create: impl FnOnce(&Path)) -> Disk {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!("tivisor-uefi-{}-{number}", std::process::id());
     let path = std::env::temp_dir().join(name);
+    create(&path);
     let mut options = OpenOptions::new();
-    let options = options.read(true).write(true).create_new(true);
-    let file = options.custom_flags(libc::O_DIRECT).open(&path).unwrap();
+    let options = options.read(true).write(true);
+    let file = options.custom_flags(libc::O_DIRECT).open(&path);
     fs::remove_file(&path).unwrap();
-    file.set_len(1 << 20).unwrap();
-    Disk::new(file.into(), DiskOptions::default()).unwrap()
+    Disk::new(file.unwrap().into(), DiskOptions::default()).unwrap()
 }
 
 /// What the guest has written to COM1.

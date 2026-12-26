@@ -29,7 +29,13 @@ Commands:
   help     Show this message
 
 Arguments of run:
-  --kernel FILE       Linux kernel for x86-64 (bzImage)
+  --kernel FILE       Linux kernel for x86-64 (bzImage), to start it without firmware
+  --firmware FILE     Image of UEFI firmware, which starts the boot loader of the first disk
+                      that has one, at \\EFI\\BOOT\\BOOTX64.EFI. This or --kernel is necessary.
+                      The image comes from scripts/build-firmware.sh. It needs 256 MiB of
+                      RAM and a disk. UEFI variables that the guest writes, such as another
+                      boot order, are lost when it restarts, and Secure Boot does not
+                      protect the VM.
   --cpus N            Number of vCPUs, from 1 to 255
   --memory-mib N      RAM in MiB
   --memory-allocation on-demand|prepared
@@ -39,7 +45,7 @@ Arguments of run:
                       them. prepared allocates all RAM at once and combines it to 2 MiB
                       pages, which works unless the settings forbid it. Every start and
                       restart takes longer then.
-  --initramfs FILE    Initramfs (optional)
+  --initramfs FILE    Initramfs (optional, only with --kernel)
   --disk FILE         Raw disk: a file or a block device. The first one is /dev/vda. This
                       can be repeated.
   --read-only-disk FILE
@@ -47,9 +53,9 @@ Arguments of run:
   --nic NAME,MAC      Network interface: the name of a tap that exists and belongs to the
                       user, and the MAC address for the guest. The MTU is the one of the
                       tap. This can be repeated. There can be 30 disks and network
-                      interfaces together.
-  --cmdline TEXT      Command line of the kernel (optional). The guest only shows
-                      messages if this contains console=ttyS0.
+                      interfaces together, or 29 with --firmware.
+  --cmdline TEXT      Command line of the kernel (optional, only with --kernel). The guest
+                      only shows messages if this contains console=ttyS0.
   --api PATH          Create a socket for the management API (optional). Only the same user
                       and root can connect. There must be nothing at the path yet. The
                       socket is removed at the end, but not if the process is killed or

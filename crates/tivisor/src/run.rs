@@ -4,6 +4,8 @@ use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, ErrorKind, IsTerminal, Read};
+use std::iter;
+use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
@@ -18,6 +20,7 @@ use std::time::{Duration, Instant};
 use tivisor::address_map::{AddressMap, LayoutError};
 use tivisor::api::{self, Server, SocketFile};
 use tivisor::control::{Event, ResetReason};
+use tivisor::firmware::Firmware;
 use tivisor::host::{Host, HostError};
 use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::{BootError, Kernel};
@@ -65,9 +68,10 @@ const RESET_INTERVAL: Duration = Duration::from_secs(60);
 
 /// PCI slot of the device for random numbers.
 const RNG_SLOT: u8 = 1;
-/// PCI slots of the disks, in the order of the command line. The network interfaces have the
-/// last ones, from the end, so that another disk does not change the slot of an interface.
-const SLOTS: std::ops::RangeInclusive<u8> = 2..=31;
+/// PCI slot of the first disk. The others follow in the order of the command line. The network
+/// interfaces have the last slots, from the end ([`Boot::assign_slots`]), so that another disk does not
+/// change the slot of an interface.
+const FIRST_DISK_SLOT: u8 = 2;
 
 /// The kernel and the initramfs have to be in the RAM below this address.
 const LOW_RAM: u64 = 3 << 30;
@@ -75,9 +79,7 @@ const LOW_RAM: u64 = 3 << 30;
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arguments {
-    kernel: PathBuf,
-    initramfs: Option<PathBuf>,
-    command_line: OsString,
+    boot: Boot,
     cpus: u32,
     /// Bytes.
     memory: u64,
@@ -90,17 +92,96 @@ pub struct Arguments {
     isolation: bool,
 }
 
+/// How the VM starts.
+#[derive(Debug, PartialEq, Eq)]
+enum Boot {
+    /// Linux without firmware.
+    Kernel {
+        kernel: PathBuf,
+        initramfs: Option<PathBuf>,
+        command_line: OsString,
+    },
+    /// The image of UEFI firmware, which boots from the disks.
+    Firmware(PathBuf),
+}
+
+impl Boot {
+    /// Combines the values of the arguments. The error is a message for the user.
+    fn new(
+        kernel: Option<OsString>,
+        initramfs: Option<OsString>,
+        command_line: Option<OsString>,
+        firmware: Option<OsString>,
+        has_disks: bool,
+    ) -> Result<Self, String> {
+        let firmware = match (kernel, firmware) {
+            (Some(kernel), None) => {
+                return Ok(Self::Kernel {
+                    kernel: kernel.into(),
+                    initramfs: initramfs.map(PathBuf::from),
+                    command_line: command_line.unwrap_or_default(),
+                });
+            }
+            (None, Some(firmware)) => firmware,
+            (Some(_), Some(_)) => {
+                return Err(
+                    "--kernel and --firmware cannot be used together: the VM starts \
+                            either a kernel or firmware"
+                        .into(),
+                );
+            }
+            (None, None) => {
+                return Err("--kernel or --firmware is missing".into());
+            }
+        };
+        for (name, value) in [("--initramfs", initramfs), ("--cmdline", command_line)] {
+            if value.is_some() {
+                return Err(format!(
+                    "{name} needs --kernel; with --firmware, it comes from the boot loader on the \
+                     disk"
+                ));
+            }
+        }
+        if !has_disks {
+            return Err(
+                "--firmware needs a disk to boot from; add --disk or --read-only-disk".into(),
+            );
+        }
+        Ok(Self::Firmware(firmware.into()))
+    }
+
+    /// PCI slots that disks and network interfaces can have.
+    fn slots(&self) -> RangeInclusive<u8> {
+        let last = match self {
+            Self::Kernel { .. } => 31,
+            // The firmware needs its own device in slot 31.
+            Self::Firmware(_) => 30,
+        };
+        FIRST_DISK_SLOT..=last
+    }
+
+    /// The slots of so many disks and network interfaces, in the order of the command line.
+    fn assign_slots(&self, disks: usize, nics: usize) -> (Vec<u8>, Vec<u8>) {
+        let slots = self.slots();
+        (
+            slots.clone().take(disks).collect(),
+            slots.rev().take(nics).collect(),
+        )
+    }
+}
+
 impl Arguments {
     /// Reads the arguments after `run`. The error is a message for the user.
     pub fn parse(arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 8;
-        const READ_ONLY_DISK: usize = 9;
-        const NIC: usize = 10;
-        const NAMES: [&str; 11] = [
+        const DISK: usize = 9;
+        const READ_ONLY_DISK: usize = 10;
+        const NIC: usize = 11;
+        const NAMES: [&str; 12] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
+            "--firmware",
             "--cpus",
             "--memory-mib",
             "--memory-allocation",
@@ -148,12 +229,6 @@ impl Arguments {
                         read_only: i == READ_ONLY_DISK,
                     });
                 }
-                if disks.len() + nics.len() > SLOTS.len() {
-                    return Err(format!(
-                        "more than {} disks and network interfaces",
-                        SLOTS.len()
-                    ));
-                }
                 continue;
             }
             if values[i].replace(value).is_some() {
@@ -164,6 +239,7 @@ impl Arguments {
             kernel,
             initramfs,
             command_line,
+            firmware,
             cpus,
             memory,
             allocation,
@@ -171,7 +247,11 @@ impl Arguments {
             isolation,
         ] = values;
         let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
-        let kernel = required(kernel, "--kernel")?.into();
+        let boot = Boot::new(kernel, initramfs, command_line, firmware, !disks.is_empty())?;
+        let slots = boot.slots().len();
+        if disks.len() + nics.len() > slots {
+            return Err(format!("more than {slots} disks and network interfaces"));
+        }
         let cpus = number(&required(cpus, "--cpus")?, "--cpus")?;
         let memory = number(&required(memory, "--memory-mib")?, "--memory-mib")?;
         let allocation = match allocation {
@@ -203,9 +283,7 @@ impl Arguments {
             }
         }
         Ok(Self {
-            kernel,
-            initramfs: initramfs.map(PathBuf::from),
-            command_line: command_line.unwrap_or_default(),
+            boot,
             cpus: cpus
                 .try_into()
                 .map_err(|_| format!("--cpus {cpus} is too large"))?,
@@ -223,10 +301,13 @@ impl Arguments {
     /// The files that are opened with their paths.
     fn files(&self) -> impl Iterator<Item = &Path> {
         let disks = self.disks.iter().map(|disk| disk.path.as_path());
-        [&*self.kernel]
-            .into_iter()
-            .chain(self.initramfs.as_deref())
-            .chain(disks)
+        let (first, initramfs) = match &self.boot {
+            Boot::Kernel {
+                kernel, initramfs, ..
+            } => (kernel, initramfs.as_deref()),
+            Boot::Firmware(firmware) => (firmware, None),
+        };
+        iter::once(&**first).chain(initramfs).chain(disks)
     }
 
     /// Finds these files. The error is a message for the user.
@@ -236,12 +317,21 @@ impl Arguments {
         };
         let disks = self.disks.iter().map(DiskArgument::find);
         Ok(Files {
-            kernel: find("--kernel", &self.kernel)?,
-            initramfs: self
-                .initramfs
-                .as_ref()
-                .map(|path| find("--initramfs", path))
-                .transpose()?,
+            boot: match &self.boot {
+                Boot::Kernel {
+                    kernel,
+                    initramfs,
+                    command_line,
+                } => BootFiles::Kernel {
+                    command_line: command_line.as_bytes().to_vec(),
+                    kernel: find("--kernel", kernel)?,
+                    initramfs: initramfs
+                        .as_ref()
+                        .map(|path| find("--initramfs", path))
+                        .transpose()?,
+                },
+                Boot::Firmware(firmware) => BootFiles::Firmware(find("--firmware", firmware)?),
+            },
             disks: disks.collect::<Result<_, _>>()?,
             inherited: Vec::new(),
         })
@@ -250,12 +340,22 @@ impl Arguments {
 
 /// The files of the arguments, before they are opened.
 struct Files {
-    kernel: ArgumentFile,
-    initramfs: Option<ArgumentFile>,
+    boot: BootFiles,
     /// In the order of the arguments.
     disks: Vec<ArgumentFile>,
     /// Descriptors that the paths need.
     inherited: Vec<OwnedFd>,
+}
+
+/// [`Boot`] with the files of its paths.
+#[expect(clippy::large_enum_variant, reason = "there is only one value")]
+enum BootFiles {
+    Kernel {
+        kernel: ArgumentFile,
+        initramfs: Option<ArgumentFile>,
+        command_line: Vec<u8>,
+    },
+    Firmware(ArgumentFile),
 }
 
 fn cannot_read(name: &str, path: &Path, error: &io::Error) -> String {
@@ -295,30 +395,53 @@ fn wait_for_data(file: &File) -> io::Result<()> {
 ///
 /// That this process opens files itself is only for the time until there is a management
 /// API. The VMM will then receive open descriptors instead.
-fn read(
+fn read_into_ram(
     name: &str,
     file: &ArgumentFile,
     inherited: &[OwnedFd],
     memory: u64,
 ) -> Result<Vec<u8>, String> {
     let limit = memory.min(LOW_RAM);
-    let path = file.path();
-    let failed = |e: io::Error| cannot_read(name, path, &e);
-    let too_large = || {
-        let advice = if memory < LOW_RAM {
-            "check the file or increase --memory-mib"
-        } else {
-            "check the file"
-        };
+    let advice = if memory < LOW_RAM {
+        "check the file or increase --memory-mib"
+    } else {
+        "check the file"
+    };
+    read(name, file, inherited, limit, |path| {
         format!(
             "{name} {path:?} does not fit into the {} MiB of RAM that are possible for it; \
              {advice}",
             limit >> 20
         )
-    };
+    })
+}
+
+/// Reads the image of the firmware. Whether it has the right size is not known after this, only
+/// that it is not too large.
+fn read_firmware(file: &ArgumentFile, inherited: &[OwnedFd]) -> Result<Vec<u8>, String> {
+    let limit = Firmware::IMAGE_SIZE;
+    read("--firmware", file, inherited, limit, |path| {
+        format!(
+            "--firmware {path:?} is larger than {} MiB, so it is no image that TiVisor can use; \
+             {FIRMWARE_ADVICE}",
+            limit >> 20
+        )
+    })
+}
+
+/// Reads a file of at most `limit` bytes. `too_large` is the message for a larger one.
+fn read(
+    name: &str,
+    file: &ArgumentFile,
+    inherited: &[OwnedFd],
+    limit: u64,
+    too_large: impl Fn(&Path) -> String,
+) -> Result<Vec<u8>, String> {
+    let path = file.path();
+    let failed = |e: io::Error| cannot_read(name, path, &e);
     let file = file.open_input(inherited).map_err(failed)?;
     if file.metadata().map_err(failed)?.len() > limit {
-        return Err(too_large());
+        return Err(too_large(path));
     }
     // The size says nothing about a pipe or a device, and a file can grow.
     let mut data = Vec::new();
@@ -334,13 +457,16 @@ fn read(
         }
     }
     if data.len() as u64 > limit {
-        return Err(too_large());
+        return Err(too_large(path));
     }
     if data.is_empty() {
         return Err(format!("{name} {path:?} is empty"));
     }
     Ok(data)
 }
+
+/// Where the image of the firmware comes from.
+const FIRMWARE_ADVICE: &str = "use the image that scripts/build-firmware.sh makes";
 
 /// What the user can change, if the error does not say it.
 fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static str> {
@@ -349,10 +475,11 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
         UnsupportedKernel,
     };
     Some(match error {
-        MachineError::Layout(LayoutError::RamSize(_))
+        MachineError::Layout(LayoutError::RamSize(_) | LayoutError::UefiRamSize(_))
         | MachineError::Boot(KernelDoesNotFit { .. } | InitramfsTooLarge { .. }) => {
             "increase --memory-mib"
         }
+        MachineError::Vm(VmError::FirmwareSize { .. }) => FIRMWARE_ADVICE,
         MachineError::Vm(VmError::Topology(_)) => "change --cpus",
         MachineError::Vm(VmError::AllocateRam(e)) if e.raw_os_error() == Some(libc::EFBIG) => {
             "the limit for the size of files (ulimit -f) has to be at least as large as the RAM"
@@ -748,21 +875,40 @@ fn create(
     isolation: &Isolation,
 ) -> Result<Machine, String> {
     let mut host = Host::open().map_err(|e| describe_host(&e))?;
-    let bits = host.guest_address_bits().map_err(|e| e.to_string())?;
     let unknown = describe_unknown(&host.hidden_features().map_err(|e| e.to_string())?);
     // Before the files are read, because their limit depends on it.
     let describe = |e: MachineError| describe(&e, arguments.allocation);
-    AddressMap::direct_boot(arguments.memory, bits).map_err(|e| describe(e.into()))?;
+    let memory = arguments.memory;
+    match &arguments.boot {
+        Boot::Kernel { .. } => {
+            let bits = host.guest_address_bits().map_err(|e| e.to_string())?;
+            AddressMap::direct_boot(memory, bits).map_err(MachineError::from)
+        }
+        Boot::Firmware(_) => Firmware::address_map(&host, memory),
+    }
+    .map_err(describe)?;
     let files = files?;
-    let image = read(
-        "--kernel",
-        &files.kernel,
-        &files.inherited,
-        arguments.memory,
-    )?;
-    let initramfs = match &files.initramfs {
-        Some(file) => read("--initramfs", file, &files.inherited, arguments.memory)?,
-        None => Vec::new(),
+    let inherited = &files.inherited;
+    let (disk_slots, nic_slots) = arguments
+        .boot
+        .assign_slots(files.disks.len(), arguments.nics.len());
+    let boot = match &files.boot {
+        BootFiles::Kernel {
+            kernel,
+            initramfs,
+            command_line,
+        } => BootSource::Kernel(Kernel {
+            image: read_into_ram("--kernel", kernel, inherited, memory)?,
+            initramfs: match initramfs {
+                Some(file) => read_into_ram("--initramfs", file, inherited, memory)?,
+                None => Vec::new(),
+            },
+            command_line: command_line.clone(),
+        }),
+        BootFiles::Firmware(file) => BootSource::Firmware(Firmware {
+            image: read_firmware(file, inherited)?,
+            boot_order: disk_slots.clone(),
+        }),
     };
     let disks = arguments.disks.iter().zip(&files.disks);
     let disks = disks.map(|(disk, file)| disk.open(file));
@@ -780,11 +926,6 @@ fn create(
     // Whoever has started this command learns at once that the VM has failed.
     let failure_timeout = Duration::ZERO;
     let topology = Topology::one_package(arguments.cpus);
-    let boot = BootSource::Kernel(Kernel {
-        image,
-        initramfs,
-        command_line: arguments.command_line.as_bytes().to_vec(),
-    });
     let mut config = Config::new(topology, arguments.memory, boot, failure_timeout);
     config.ram_allocation = arguments.allocation;
     config.serial = Box::new(serial);
@@ -794,10 +935,10 @@ fn create(
         // Every VM has this device (S-W5).
         let thread = DeviceThread::with_nics(&nics)?;
         root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
-        for (slot, disk) in SLOTS.zip(&disks) {
+        for (&slot, disk) in disk_slots.iter().zip(&disks) {
             root.add(slot, VirtioPci::disk(vm, &thread, disk)?)?;
         }
-        for (slot, nic) in SLOTS.rev().zip(&nics) {
+        for (&slot, nic) in nic_slots.iter().zip(&nics) {
             root.add(slot, VirtioPci::nic(vm, &thread, nic)?)?;
         }
         Ok(())
@@ -1150,9 +1291,11 @@ mod tests {
     #[test]
     fn both_forms_of_arguments_work_in_any_order() {
         let expected = Arguments {
-            kernel: "a=b".into(),
-            initramfs: Some("i".into()),
-            command_line: "--x console=ttyS0".into(),
+            boot: Boot::Kernel {
+                kernel: "a=b".into(),
+                initramfs: Some("i".into()),
+                command_line: "--x console=ttyS0".into(),
+            },
             cpus: 2,
             memory: 512 << 20,
             allocation: RamAllocation::Prepared,
@@ -1191,10 +1334,67 @@ mod tests {
         ]);
         assert_eq!(result, Ok(expected));
         let result = parse(&["--kernel", "k", "--cpus", "1", "--memory-mib", "64"]).unwrap();
-        assert_eq!((result.initramfs, result.command_line), (None, "".into()));
+        let kernel = Boot::Kernel {
+            kernel: "k".into(),
+            initramfs: None,
+            command_line: "".into(),
+        };
+        assert_eq!(result.boot, kernel);
         assert_eq!(result.allocation, RamAllocation::OnDemand);
         assert_eq!(result.api, None);
         assert!(result.isolation);
+        let result = parse(&[
+            "--firmware=f",
+            "--cpus=1",
+            "--memory-mib=256",
+            "--read-only-disk=d",
+        ]);
+        let result = result.unwrap();
+        assert_eq!(result.boot, Boot::Firmware("f".into()));
+        let files: Vec<_> = result.files().collect();
+        assert_eq!(files, [Path::new("f"), Path::new("d")]);
+    }
+
+    /// The guest names its devices after their slots, so these must stay (S-E1). Firmware has a
+    /// device of its own in the last one.
+    #[test]
+    fn slots_depend_only_on_the_kind_of_start() {
+        let kernel = Boot::new(Some("k".into()), None, None, None, false).unwrap();
+        let firmware = Boot::new(None, None, None, Some("f".into()), true).unwrap();
+        for (boot, last) in [(kernel, 31), (firmware, 30)] {
+            assert_eq!(boot.slots(), 2..=last);
+            let expected = (vec![2, 3, 4], vec![last, last - 1]);
+            assert_eq!(boot.assign_slots(3, 2), expected);
+        }
+    }
+
+    #[test]
+    fn only_complete_ways_to_start_are_possible() {
+        let common = ["--cpus=1", "--memory-mib=256"];
+        for (arguments, message) in [
+            (&["--disk=d"][..], "--kernel or --firmware is missing"),
+            (&["--initramfs=i"], "--kernel or --firmware is missing"),
+            (
+                &["--kernel=k", "--firmware=f", "--disk=d"],
+                "--kernel and --firmware cannot be used together",
+            ),
+            (
+                &["--firmware=f", "--disk=d", "--cmdline=c"],
+                "--cmdline needs --kernel",
+            ),
+            (
+                &["--firmware=f", "--disk=d", "--initramfs=i"],
+                "--initramfs needs --kernel",
+            ),
+            (&["--firmware=f"], "--firmware needs a disk"),
+            (
+                &["--firmware=f", "--nic=t,02:00:00:00:00:01"],
+                "--firmware needs a disk",
+            ),
+        ] {
+            let error = parse(&[&common, arguments].concat()).unwrap_err();
+            assert!(error.starts_with(message), "{arguments:?}: {error}");
+        }
     }
 
     #[test]
@@ -1224,16 +1424,26 @@ mod tests {
             assert_eq!(result.is_ok(), is_possible, "{length}");
         }
         let nic = "--nic=t,02:00:00:00:00:01";
-        for (disks, nics) in [(31, 0), (0, 31), (30, 1), (11, 20)] {
-            let mut arguments = [&complete[..], &vec!["--disk=d"; disks]].concat();
+        for (boot, disks, nics, most) in [
+            ("--kernel=k", 31, 0, 30),
+            ("--kernel=k", 0, 31, 30),
+            ("--kernel=k", 30, 1, 30),
+            ("--kernel=k", 11, 20, 30),
+            ("--firmware=f", 30, 0, 29),
+            ("--firmware=f", 1, 29, 29),
+        ] {
+            let mut arguments = [&complete[1..], &vec!["--disk=d"; disks]].concat();
             arguments.extend(vec![nic; nics]);
+            // The number does not depend on the order.
+            arguments.insert(arguments.len() - 1, boot);
             let error = parse(&arguments).unwrap_err();
-            assert_eq!(error, "more than 30 disks and network interfaces");
+            let expected = format!("more than {most} disks and network interfaces");
+            assert_eq!(error, expected);
             arguments.pop();
             let result = parse(&arguments).unwrap();
-            assert_eq!(result.disks.len() + result.nics.len(), 30);
+            assert_eq!(result.disks.len() + result.nics.len(), most);
         }
-        for missing in 0..3 {
+        for missing in 1..3 {
             let mut arguments = complete.to_vec();
             let name = arguments.remove(missing).split('=').next().unwrap();
             assert_eq!(parse(&arguments), Err(format!("{name} is missing")));

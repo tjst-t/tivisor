@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::stuck;
+use crate::uefi;
 use crate::virtio::net::HostTap;
 use crate::virtio::thread::Work;
 
@@ -303,5 +304,55 @@ fn linux_guests_exchange_data() {
         // and the guests may have continued after the last restart that this waits for.
         let segments = (2 * RESTARTS * net_guest::LEN / 1448) as u64;
         assert!(statistics.sent < segments / 2, "{statistics:?}");
+    }
+}
+
+/// The firmware boots only from disks. It leaves the network alone, also when no disk works.
+#[test]
+fn firmware_does_not_use_the_network() {
+    use crate::firmware::Firmware;
+    use crate::host::Host;
+    use crate::machine::{BootSource, Config, Machine};
+    use crate::pci::PciFunction;
+    use crate::topology::Topology;
+
+    const NIC_SLOT: u8 = 30;
+    // With an order, the firmware leaves out the interface anyway.
+    for boot_order in [vec![], vec![2]] {
+        let [ours, theirs] = pair();
+        let nic = nic_of(ours, 1);
+        let network = Network(HostTap(theirs));
+        let disk = uefi::empty_disk();
+        let boot = BootSource::Firmware(Firmware {
+            image: uefi::firmware(),
+            boot_order,
+        });
+        let topology = Topology::one_package(2);
+        let mut config = Config::new(topology, 256 << 20, boot, Duration::ZERO);
+        let (sender, devices) = std::sync::mpsc::channel();
+        let own = nic.clone();
+        config.add_devices = Box::new(move |vm, root, _| {
+            let thread = DeviceThread::with_nics([&own])?;
+            root.add(2, VirtioPci::disk(vm, &thread, &disk)?)?;
+            let device = VirtioPci::nic(vm, &thread, &own)?;
+            sender.send(Arc::clone(&device))?;
+            root.add(NIC_SLOT, device)?;
+            Ok(())
+        });
+        let guest = uefi::Running::new(config, |config| {
+            Machine::new(Host::open().unwrap(), config).unwrap()
+        });
+        guest.wait_for(uefi::NO_BOOT_OPTION, 1);
+        let output = guest.output.text();
+        assert!(!output.contains("Pci(0x1E,0x0)"), "{output}");
+        assert!(!output.contains("PXE"), "{output}");
+        // The guest can use it later.
+        let device = devices.recv().unwrap();
+        let mut bars = device.decoding().bars.into_iter().flatten();
+        assert!(bars.next().unwrap().1.is_some());
+        drop((bars, device));
+        assert_eq!(nic.statistics().sent, 0);
+        assert!(network.receive().is_none());
+        guest.end();
     }
 }

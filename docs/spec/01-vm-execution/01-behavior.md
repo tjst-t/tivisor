@@ -93,6 +93,7 @@
 
 - 共通の値は RFLAGS=0x2、x87 制御語=0x37F、MXCSR=0x1F80。
 - 直接起動では、通常はファームウェアが行う設定を VMM が代わりに行う。MTRR を有効かつ write-back、LINT0 を ExtINT、LINT1 を NMI にする。
+- **IA32_MISC_ENABLE のビット 0（高速な文字列命令）は、どの起動方法でも、VMM が 1 にする。** 実機ではリセットの後に 1 だが、KVM の新しい vCPU では 0 である。ファームウェアも 1 にしない。0 のままだと、Linux は `Disabled fast string operations` と表示し、文字列命令を使った速いコピーを使わない。
 - vCPU 0 が BSP になる。ほかの vCPU は INIT と SIPI を受けるまで動かない。LAPIC が KVM にあれば、この処理は KVM が行う。
 
 ### S-V3 実行ループと I/O の完了

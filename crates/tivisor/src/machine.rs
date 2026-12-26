@@ -122,7 +122,7 @@ impl BootSource {
     ) -> Result<(), BusError> {
         match self {
             Self::Kernel(_) => Ok(()),
-            Self::Firmware(_) => firmware::attach(vm, vcpus, root, editor),
+            Self::Firmware(firmware) => firmware::attach(firmware, vm, vcpus, root, editor),
         }
     }
 
@@ -140,8 +140,8 @@ impl BootSource {
         match self {
             Self::Kernel(kernel) => linux::boot(vm, vcpus, &kernel.source()),
             // New vCPUs are at the reset vector already, and the RAM is empty, as after a reset
-            // of a real machine.
-            Self::Firmware(_) => Ok(()),
+            // of a real machine. Everything else is up to the firmware.
+            Self::Firmware(_) => Ok(vcpus.iter().try_for_each(Vcpu::enable_fast_strings)?),
         }
     }
 }

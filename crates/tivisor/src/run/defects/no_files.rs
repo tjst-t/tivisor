@@ -78,9 +78,11 @@ fn process_without_files() {
             read_only: true,
         }],
         nics: Vec::new(),
-        kernel: directory.join("kernel"),
-        initramfs: has("initramfs").then(|| directory.join("initramfs")),
-        command_line: "console=ttyS0 panic=-1".into(),
+        boot: Boot::Kernel {
+            kernel: directory.join("kernel"),
+            initramfs: has("initramfs").then(|| directory.join("initramfs")),
+            command_line: "console=ttyS0 panic=-1".into(),
+        },
         cpus: 4,
         memory: 256 << 20,
         // This also looks for the available memory.

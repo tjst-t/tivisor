@@ -21,6 +21,9 @@ mod directory;
 #[cfg(test)]
 #[path = "../tests/common/stuck.rs"]
 mod stuck;
+#[cfg(all(test, not(miri)))]
+#[path = "../tests/common/uefi.rs"]
+mod uefi;
 
 // Some modules in `tests/common` are also in the tests of this crate.
 #[cfg(test)]
