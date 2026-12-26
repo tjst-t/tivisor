@@ -3,6 +3,8 @@
 use std::sync::atomic::fence;
 
 use super::*;
+use crate::host_work::HostWork;
+use crate::pci::PciFunction as _;
 
 const OFFLOADS_FEATURE: u64 = 1 << 2;
 const ANNOUNCE_FEATURE: u64 = 1 << 21;
@@ -556,6 +558,57 @@ fn random_commands() {
         driver.reset();
     }
     assert!(succeeded > 100 && failed > 100, "{succeeded} {failed}");
+}
+
+/// The operator learns that the host does not answer, also if the thread for the change has ended
+/// because of a bug. A command that ends in time is no event.
+#[test]
+fn a_command_that_does_not_end_is_reported_once() {
+    std::thread::scope(|scope| {
+        for panics in [false, true] {
+            scope.spawn(move || check_unfinished_command(panics));
+        }
+    });
+}
+
+fn check_unfinished_command(panics: bool) {
+    let (nic, tap) = nic();
+    let (machine, _) = machine(&nic);
+    let events = machine.events.lock().unwrap();
+    let mut driver = Driver::new(&machine, &tap, COMMANDS);
+    assert_eq!(driver.execute(&set_offloads(GUEST_CHECKSUM)), OK);
+    tap.network().refuses_offloads = Some(libc::EIO);
+    assert_eq!(driver.execute(&set_offloads(0)), ERROR);
+    // If one of these was left, its event would come too early.
+    std::thread::sleep(Duration::from_secs(1));
+
+    let before = tap.network().offloads.len();
+    tap.network().panics = panics;
+    let busy = (!panics).then(|| tap.busy.lock().unwrap());
+    let start = Instant::now();
+    driver.command(0, &set_offloads(GUEST_CHECKSUM));
+    wait_until("the change", || tap.network().offloads.len() > before);
+    let event = events.recv_timeout(TIMEOUT);
+    let time = start.elapsed();
+    assert_eq!(event, Ok(Event::IoNotFinished { slot: SLOT }));
+    assert!(time >= Duration::from_secs(30), "{time:?}");
+    // It is no failure, and the device goes on with everything else.
+    assert_eq!(driver.device.status() & NEEDS_RESET, 0);
+    assert!(!driver.has_result());
+    driver.offer([0], 2000);
+    driver.arrive([frame(60, 1)]);
+    assert_eq!(driver.received_frame(), Some(frame(60, 1)));
+
+    let mut work = HostWork::without_control();
+    let io = work.wait_for_io(SLOT);
+    machine.functions[0].vm_ended(&mut work.operations, io);
+    // Whoever creates the next VM learns which device it is.
+    assert!(!work.io[0].is_done());
+    if let Some(busy) = busy {
+        drop(busy);
+        wait_until("the end of the change", || work.io[0].is_done());
+    }
+    assert!(events.try_recv().is_err());
 }
 
 /// The host still works on the change when the VM is gone.

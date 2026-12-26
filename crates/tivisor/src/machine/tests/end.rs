@@ -129,7 +129,9 @@ fn every_attempt_that_fails_because_of_io_is_reported() {
         let result = machine.wait_until_unused(Duration::ZERO);
         assert!(is_io(result.unwrap_err()));
         assert!(events.try_recv().is_err());
-        assert!(is_io(machine.run().unwrap_err()));
+        let error = machine.run().unwrap_err();
+        assert!(error.to_string().contains("PCI slots [5]"), "{error}");
+        assert!(is_io(error));
         assert_eq!(events.try_recv(), Ok(Event::IoNotFinished { slot: SLOT }));
     }
 }

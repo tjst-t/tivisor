@@ -243,7 +243,8 @@ pub struct FailureReporter {
     control: Weak<dyn Wake>,
 }
 
-/// Changes on the host that no vCPU waits for, but that keep a device from its work.
+/// Changes on the host that keep a device from its work. A vCPU waits for one only if the guest
+/// stops the device in the meantime.
 #[derive(Debug, Default)]
 struct HostChanges {
     next_id: u64,
@@ -277,8 +278,9 @@ impl Drop for UnfinishedChange {
 }
 
 impl FailureReporter {
-    /// Begins a change on the host that no vCPU waits for. If it takes too long, the operator
-    /// learns that, as with I/O (D-37). This does not block.
+    /// Begins a change on the host that no vCPU waits for, unless the guest stops the device in
+    /// the meantime. If it takes too long, the operator learns that, as with I/O (D-37). This does
+    /// not block.
     pub(crate) fn begin_change(&self) -> UnfinishedChange {
         let mut changes = lock(&self.changes);
         let id = changes.next_id;
@@ -388,6 +390,13 @@ impl ReportedFailures {
         let changes = lock(&self.changes);
         let unfinished = changes.unfinished.values();
         unfinished.filter(|c| !c.reported).copied().collect()
+    }
+
+    /// Whether the operator knows about a change of this device that has not ended.
+    pub(crate) fn has_reported_change(&self, slot: u8) -> bool {
+        let changes = lock(&self.changes);
+        let mut unfinished = changes.unfinished.values();
+        unfinished.any(|c| c.slot == slot && c.reported)
     }
 
     /// Returns false if the change has ended in the meantime.

@@ -488,7 +488,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | `shutting_down` | `sigint`、`sigterm` | シグナルを受け、ゲストの電源断を待ち始めた |
 | `ended` | `powered_off`、`terminated`、`signal`、`error` | VM が終わった。最後のイベントである |
 | `job` | ジョブの状態 | ジョブが始まった、終わった |
-| `device_failed`、`disk_error`、`disk_waits`、`io_not_finished` | | 装置の故障など（`control::Event` の同じ名前のもの） |
+| `device_failed`、`disk_error`、`disk_waits`、`io_not_finished` | | 装置の故障など（`control::Event` の同じ名前のもの）。`io_not_finished` は、NIC の tap の設定や、保存に伴うディスクの書き出しが終わらないときにも出る（D-37） |
 | `warning` | `save_not_finished`、`bars_not_assigned`、`bar_hidden`、`huge_pages_missing`、`real_time_went_back`、`long_stop` など、`control::Event` の名前 | ほかの警告 |
 
 - 停止に関わるイベント（`started`、`paused`、`resumed`、`pause_reasons_changed`）には、変わった後の `pause_reasons` の全体を入れる。空なら、止まっていない。

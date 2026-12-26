@@ -607,7 +607,10 @@ fn report_events(messages: Output) -> impl FnMut(u64, Event) + Send {
                 }
             }
             Event::IoNotFinished { slot } => {
-                format!("warning: I/O of the device in PCI slot {slot} is still not finished")
+                format!(
+                    "warning: the host has still not finished an operation for the device in PCI \
+                     slot {slot}"
+                )
             }
             Event::DeviceFailed { slot, error } => {
                 format!(

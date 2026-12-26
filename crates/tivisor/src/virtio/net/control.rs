@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::mem::ManuallyDrop;
 use std::os::fd::AsRawFd;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -245,7 +246,7 @@ impl Control {
                 self.change = Some(Change::Start);
                 self.worker.start(Job {
                     reason: Reason::Start {
-                        _reported: self.failures.as_ref().map(FailureReporter::begin_change),
+                        _reported: self.begin_change(),
                         _work: self.tracker.begin_host_work(),
                     },
                     device: self.device,
@@ -259,6 +260,11 @@ impl Control {
             Some(Change::Command(new)) => self.offloads.common(new),
             _ => self.offloads,
         }))
+    }
+
+    /// From now on, the operator learns if the change takes too long.
+    fn begin_change(&self) -> Option<UnfinishedChange> {
+        self.failures.as_ref().map(FailureReporter::begin_change)
     }
 
     /// Executes commands, until there are no more or one of them takes time.
@@ -315,9 +321,12 @@ impl Control {
                     return Ok(Turn::Finished);
                 }
                 self.change = Some(Change::Command(offloads));
-                let io = self.tracker.begin(request, &nic.0.file);
+                let command = CommandInProgress {
+                    io: self.tracker.begin(request, &nic.0.file),
+                    reported: ManuallyDrop::new(self.begin_change()),
+                };
                 self.worker.start(Job {
-                    reason: Reason::Command(io),
+                    reason: Reason::Command(command),
                     device: self.device,
                     offloads,
                 });
@@ -340,13 +349,29 @@ struct Job {
 
 /// Why the offloads change, and what to do in the end.
 enum Reason {
-    Command(IoInFlight),
+    Command(CommandInProgress),
     /// A stop waits for it, but a reset does not. Both end with the drop.
     Start {
         /// First, because the end of the work makes the device continue.
         _reported: Option<UnfinishedChange>,
         _work: HostWork,
     },
+}
+
+/// A command that the guest waits for. If this is dropped because of a panic, the command stays in
+/// progress, and so does the change, so that the operator learns about it (D-35).
+struct CommandInProgress {
+    io: IoInFlight,
+    reported: ManuallyDrop<Option<UnfinishedChange>>,
+}
+
+impl CommandInProgress {
+    /// Ends the change, and returns the request for its result.
+    fn end(self) -> IoInFlight {
+        // First, because the end of the request makes the device continue.
+        drop(ManuallyDrop::into_inner(self.reported));
+        self.io
+    }
 }
 
 #[derive(Default)]
@@ -416,10 +441,10 @@ impl Shared {
                         Reason::Start { .. } => on_panic::contain(change).ok_or(Fault::Bug),
                     };
                     let result = result.and_then(|result| result.map_err(Fault::Host));
-                    if let Reason::Command(io) = &mut job.reason {
+                    if let Reason::Command(command) = &mut job.reason {
                         // The device has checked that there is a place for the result.
                         let status = if result.is_ok() { OK } else { ERROR };
-                        let _ = io.parts().0.write(0, &[status]);
+                        let _ = command.io.parts().0.write(0, &[status]);
                     }
                     // First, because the signal for the end makes the device look for this.
                     //
@@ -429,8 +454,10 @@ impl Shared {
                     // `VIRTIO_F_IN_ORDER`.
                     lock(&self.state).result = Some(result);
                     match job.reason {
-                        Reason::Command(io) => {
-                            io.finish(Written::Ranges(std::slice::from_ref(&(0..1))), 1);
+                        Reason::Command(command) => {
+                            command
+                                .end()
+                                .finish(Written::Ranges(std::slice::from_ref(&(0..1))), 1);
                         }
                         start @ Reason::Start { .. } => drop(start),
                     }
@@ -530,11 +557,11 @@ impl Drop for Worker {
         self.0.changed.notify_one();
         // The host has not begun with it. Whoever waits for its end must not wait forever.
         if let Some(Job {
-            reason: Reason::Command(io),
+            reason: Reason::Command(command),
             ..
         }) = job
         {
-            io.put_back(Written::Ranges(&[]));
+            command.end().put_back(Written::Ranges(&[]));
         }
     }
 }
@@ -542,9 +569,11 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use std::fs::File;
+    use std::sync::Weak;
 
     use super::*;
     use crate::address_map::AddressMap;
+    use crate::host_work::{ReportedFailures, Wake};
     use crate::memory::GuestMemory;
     use crate::virtio::DataBudget;
     use crate::virtio::net::{NicError, NicOptions, Tap};
@@ -607,6 +636,12 @@ mod tests {
                 assert!(!allowed.permits(call, [tap, 0, 1]));
             }
         }
+    }
+
+    struct NoControl;
+
+    impl Wake for NoControl {
+        fn wake(&self) {}
     }
 
     struct NoTap {
@@ -703,15 +738,22 @@ mod tests {
             panic!("there is a request");
         };
         let tracker = IoTracker::new(Signal::new().unwrap(), Arc::new(()));
+        let failures = ReportedFailures::default();
+        let control = Weak::<NoControl>::new();
         // The thread has not looked for work yet, so none is needed.
         let worker = Worker(Arc::default());
         worker.start(Job {
-            reason: Reason::Command(tracker.begin(request, &nic().0.file)),
+            reason: Reason::Command(CommandInProgress {
+                io: tracker.begin(request, &nic().0.file),
+                reported: ManuallyDrop::new(Some(failures.reporter(1, control).begin_change())),
+            }),
             device: 1,
             offloads: Offloads::ALL,
         });
         assert!(tracker.has_io());
+        assert_eq!(failures.unreported_changes().len(), 1);
         drop(worker);
         assert!(!tracker.has_io());
+        assert_eq!(failures.unreported_changes().len(), 0);
     }
 }

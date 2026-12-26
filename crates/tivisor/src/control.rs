@@ -349,10 +349,13 @@ pub enum Event {
     /// [`Machine::wait_until_unused`](crate::machine::Machine::wait_until_unused) fails, this
     /// is not sent.
     ///
-    /// Or the driver of a network interface has started the device, and the host has not finished
-    /// the change of its tap for that after 30 seconds. The interface does not work until the
-    /// host has finished, but no vCPU waits. This is also sent if the driver has reset the
-    /// device since then. The limit of once a minute applies.
+    /// Or the driver of a network interface has started the device or changed its offloads, and the
+    /// host has not finished the change of its tap for that after 30 seconds. After a start, the
+    /// interface does not work until the host has finished. During another change, it works, but
+    /// executes no commands. No vCPU waits for the change, except if the driver resets the device
+    /// or turns its bus master off during a command. That causes no second event for the same
+    /// change. This is also sent if the driver has reset the device since a start. The limit of
+    /// once a minute applies.
     IoNotFinished {
         /// The slot.
         slot: u8,
@@ -1212,22 +1215,27 @@ impl Control {
     }
 
     fn report_io(&mut self, now: Instant) {
+        let failures = self.editor.pci.as_ref().map(|pci| pci.device_failures());
+        // First, because a vCPU can wait for the end of one of them.
+        for change in failures.iter().flat_map(|f| f.unreported_changes()) {
+            let slot = change.slot;
+            let is_late = now >= self.io_event_time(slot, change.since);
+            if is_late && failures.is_some_and(|f| f.set_reported(change)) {
+                self.limits.io_event.insert(slot, now);
+                self.limits.send(Event::IoNotFinished { slot });
+            }
+        }
         for i in 0..self.io.len() {
             let io = &self.io[i];
             let slot = io.unfinished.slot;
             if !io.reported && now >= self.io_event_time(slot, io.since) {
                 self.io[i].reported = true;
-                self.limits.io_event.insert(slot, now);
-                self.limits.send(Event::IoNotFinished { slot });
-            }
-        }
-        let Some(pci) = &self.editor.pci else {
-            return;
-        };
-        let failures = pci.device_failures();
-        for change in failures.unreported_changes() {
-            let slot = change.slot;
-            if now >= self.io_event_time(slot, change.since) && failures.set_reported(change) {
+                // The operator knows it already. If the change ends just before the wait for it,
+                // there can be a second event. That is better than none if the wait goes on for
+                // another reason.
+                if failures.is_some_and(|f| f.has_reported_change(slot)) {
+                    continue;
+                }
                 self.limits.io_event.insert(slot, now);
                 self.limits.send(Event::IoNotFinished { slot });
             }
@@ -2058,6 +2066,78 @@ mod tests {
         control.report_io(next);
         assert_eq!(events.try_recv(), Ok(event));
         drop(handle);
+    }
+
+    /// A vCPU waits for the change of a tap, because the guest resets the device during a command.
+    /// Both take too long for the same reason.
+    #[test]
+    fn a_change_that_a_reset_waits_for_is_reported_once() {
+        let ms = Duration::from_millis(1);
+        for late in [false, true] {
+            let function = Function::new(Constant(1));
+            let (_bus, handle, mut control) = control([Arc::clone(&function) as _]);
+            let (sender, events) = mpsc::channel();
+            control.on_event(move |event| sender.send(event).unwrap());
+            let event = Event::IoNotFinished { slot: 1 };
+            let change = function.failures.get().unwrap().begin_change();
+            let since = control.next_deadline().unwrap() - IO_TIMEOUT;
+            if !late {
+                control.report_io(since + IO_TIMEOUT);
+                assert_eq!(events.try_recv().as_ref(), Ok(&event));
+            }
+            let reset = Instant::now();
+            let wait = |control: &mut Control, slot| {
+                let mut work = HostWork::without_control();
+                let io = work.wait_for_io(slot);
+                control.io.push(Io {
+                    unfinished: work.io.remove(0),
+                    since: reset,
+                    reported: false,
+                });
+                io
+            };
+            let io = wait(&mut control, 1);
+            // If `late`, the control thread sees both at the same time.
+            let end = reset + IO_TIMEOUT + EVENT_INTERVAL;
+            control.report_io(end);
+            assert_eq!(events.try_iter().count(), usize::from(late));
+            control.report_io(end + EVENT_INTERVAL);
+            assert!(events.try_recv().is_err());
+            assert_eq!(control.next_deadline(), None);
+            // The other devices have nothing to do with it.
+            let other = wait(&mut control, 2);
+            control.report_io(end + EVENT_INTERVAL);
+            assert_eq!(events.try_recv(), Ok(Event::IoNotFinished { slot: 2 }));
+            other.complete();
+
+            // After the reset, the next change is another one.
+            drop(change);
+            io.complete();
+            control.answer_requests(end);
+            assert!(control.io.is_empty());
+            let change = function.failures.get().unwrap().begin_change();
+            let io = wait(&mut control, 1);
+            let next = control.next_deadline().unwrap();
+            control.report_io(next - ms);
+            assert!(events.try_recv().is_err());
+            control.report_io(next);
+            assert_eq!(events.try_recv().as_ref(), Ok(&event));
+            control.report_io(next + IO_TIMEOUT + EVENT_INTERVAL);
+            assert!(events.try_recv().is_err());
+
+            // The same is true for a wait for something else.
+            drop(change);
+            io.complete();
+            control.answer_requests(end);
+            assert!(control.io.is_empty());
+            let _io = wait(&mut control, 1);
+            let next = control.next_deadline().unwrap();
+            control.report_io(next - ms);
+            assert!(events.try_recv().is_err());
+            control.report_io(next);
+            assert_eq!(events.try_recv(), Ok(event));
+            drop(handle);
+        }
     }
 
     /// The guest may have written the registers before the control thread exists, for
