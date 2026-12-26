@@ -125,7 +125,7 @@ target/release/tivisor run \
     --cpus 2 --memory-mib 2048
 ```
 
-This was tested with the Ubuntu 24.04 cloud image, whose settings came from a NoCloud ISO (`seed.iso`), without a network interface. Other distributions were not tested.
+With a network interface (`--nic`), this was tested with the cloud images of Ubuntu 24.04, Debian 13 and Rocky Linux 10, whose settings came from a NoCloud ISO (`seed.iso`): login with SSH, repeated restarts, and a restart with a new kernel that was installed in the guest.
 
 - **UEFI variables are lost at every restart.** The guest can write them, and that seems to succeed: it can also read them again. But they are only in its RAM. This affects a boot order or a next boot that `efibootmgr` sets, and keys that are enrolled with `mokutil`. TiVisor cannot see that the guest writes them, so there is no warning.
 - **Secure Boot does not protect the VM.** The guest sees it as disabled and in the setup mode. Keys that the guest enrolls are lost at the next restart too.
