@@ -82,6 +82,7 @@ pub mod saved;
 #[doc(hidden)]
 pub mod seccomp;
 pub mod serial;
+pub mod smbios;
 pub mod stop;
 mod table_loader;
 pub mod topology;

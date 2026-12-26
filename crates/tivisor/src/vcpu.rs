@@ -4,8 +4,8 @@ use std::fmt;
 use std::os::fd::AsRawFd;
 
 use kvm_bindings::{
-    KVM_RUN_X86_SMM, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, Msrs, kvm_device_attr, kvm_fpu,
-    kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs,
+    KVM_MAX_CPUID_ENTRIES, KVM_RUN_X86_SMM, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, Msrs,
+    kvm_device_attr, kvm_fpu, kvm_msr_entry, kvm_regs, kvm_segment, kvm_sregs,
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 
@@ -342,6 +342,15 @@ impl Vcpu {
 
     pub(crate) fn vm(&self) -> &VmKeepAlive {
         &self.vm
+    }
+
+    /// EAX and EDX of the CPUID leaf 1: the model, and features that do not depend on the vCPU.
+    /// Both are 0 if there is no such leaf.
+    pub(crate) fn processor_signature(&self) -> Result<[u32; 2], VmError> {
+        let cpuid = self.fd.get_cpuid2(KVM_MAX_CPUID_ENTRIES);
+        let cpuid = cpuid.map_err(kvm_error("read the CPUID"))?;
+        let leaf = cpuid.as_slice().iter().find(|entry| entry.function == 1);
+        Ok(leaf.map_or([0; 2], |leaf| [leaf.eax, leaf.edx]))
     }
 
     /// The MSRs that belong to its state.

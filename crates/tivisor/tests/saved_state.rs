@@ -122,7 +122,7 @@ fn repair(data: &mut [u8]) {
 fn state(vcpus: u32, leaves: u32, ram: u64) -> SavedState {
     SavedState {
         id: SavedId::random().unwrap(),
-        machine: MachineVersion::DirectBoot1,
+        machine: MachineVersion::DirectBoot2,
         contents: example::contents(vcpus, leaves, ram),
     }
 }
@@ -244,13 +244,20 @@ fn the_configuration_has_the_documented_bytes() {
     }
     u32s(&mut content, &[2]);
     content.extend([1, 1, 0, 31, 1, 0]);
+    // The first three fields of the UUID are not little-endian here.
+    content.push(1);
+    content.extend([0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8]);
+    content.extend([0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0]);
+    content.push(1);
+    u32s(&mut content, &[5]);
+    content.extend(b"S/N 1");
 
     let mut data = b"TVSTATE\0".to_vec();
-    data.extend([2, 0, 0, 0, 1, 0, 1, 0]);
+    data.extend([2, 0, 0, 0, 1, 0, 2, 0]);
     let id = state.id.to_string();
     data.extend((0..16).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()));
     data.extend([0; 8]);
-    data.extend([1, 0, 1, 0]);
+    data.extend([1, 0, 2, 0]);
     u32s(&mut data, &[content.len() as u32]);
     data.extend(content);
     let written = state.to_bytes().unwrap();
@@ -642,7 +649,7 @@ fn other_versions_are_named() {
         FormatError::SectionVersion {
             section: "configuration",
             found: 4,
-            supported: 1
+            supported: 2
         }
     );
     assert!(error.to_string().contains("version 4"), "{error}");
@@ -725,7 +732,8 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
     let count = usize::from(data[regions - 4]);
     let devices = regions + 17 * count + 4;
     let content = section(&data, 1);
-    assert_eq!(content, 48..devices + 6);
+    let identity = devices + 6;
+    assert_eq!(content, 48..identity + 1 + 16 + 1 + 4 + 5);
     let read_with = |change: &dyn Fn(&mut Vec<u8>)| {
         let mut data = data.clone();
         change(&mut data);
@@ -792,6 +800,41 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
     assert_eq!(
         read_with(&|d| d[devices + 1] = 2),
         value("the kind of a device")
+    );
+    // Values that mean that there is no UUID.
+    let uuid = identity + 1..identity + 17;
+    for byte in [0, 255] {
+        let error = read_with(&|d| d[uuid.clone()].fill(byte));
+        assert_eq!(error, value("the UUID"));
+    }
+    // A control character, not ASCII, spaces at the ends, and an empty serial number.
+    let serial = identity + 18 + 4;
+    let wrong = value("the serial number");
+    for (at, byte) in [
+        (2, b'\n'),
+        (2, 0),
+        (2, 0x7f),
+        (2, 0xe9),
+        (0, b' '),
+        (4, b' '),
+    ] {
+        let error = read_with(&|d| d[serial + at] = byte);
+        assert_eq!(error, wrong, "{at}, {byte}");
+    }
+    let read_with_len = |len: usize| {
+        read_with(&|d| {
+            d[serial - 4..serial].copy_from_slice(&(len as u32).to_le_bytes());
+            d.splice(serial..serial + 5, vec![b'x'; len]);
+            repair_section(d, content.start..serial + len);
+        })
+    };
+    assert_eq!(read_with_len(0), wrong);
+    assert_eq!(
+        read_with_len(256),
+        ItemError::TooMany {
+            count: 256,
+            max: 255
+        }
     );
 }
 

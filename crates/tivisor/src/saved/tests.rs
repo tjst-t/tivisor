@@ -7,6 +7,7 @@ use super::format::{
     encode, memory_for, read_all, record, sections,
 };
 use super::*;
+use crate::smbios::SystemIdentity;
 use crate::topology::Topology;
 
 #[path = "../../tests/common/saved_state.rs"]
@@ -75,7 +76,7 @@ sections!(Parts {
 });
 
 const HEADER: Header = Header {
-    machine: MachineVersion::DirectBoot1,
+    machine: MachineVersion::DirectBoot2,
     id: SavedId([9; 16]),
 };
 
@@ -138,7 +139,7 @@ fn file(sections: &[Vec<u8>]) -> Vec<u8> {
     let len = content.len() as u64 + 44;
     let mut file = [
         &b"TVSTATE\0"[..],
-        &[2, 0, 0, 0, 1, 0, 1, 0],
+        &[2, 0, 0, 0, 1, 0, 2, 0],
         &[9; 16],
         &len.to_le_bytes(),
         &content,
@@ -644,6 +645,7 @@ fn real_vms_can_be_saved() {
                     kind: DeviceKind::VirtioRng,
                 })
                 .collect(),
+            identity: SystemIdentity::default(),
         };
         let state = SavedState {
             id: HEADER.id,

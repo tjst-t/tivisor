@@ -89,6 +89,7 @@ use crate::saved::{
     VcpuConfiguration, write_ram,
 };
 use crate::serial::Serial;
+use crate::smbios::SystemIdentity;
 use crate::topology::Topology;
 use crate::vcpu::Vcpu;
 use crate::vcpu_state::{StateAtClocks, StateError};
@@ -265,6 +266,7 @@ pub(crate) struct Source {
     /// `None` if there is no format for this kind of VM yet.
     pub(crate) machine: Option<MachineVersion>,
     pub(crate) topology: Topology,
+    pub(crate) identity: SystemIdentity,
     pub(crate) vcpus: Vec<VcpuConfiguration>,
     pub(crate) clock: Arc<Rtc>,
     pub(crate) power: Arc<PowerManagement>,
@@ -509,6 +511,7 @@ impl<'a> VmWithVcpus<'a> {
                 vcpus: source.vcpus.clone(),
                 addresses: source.vm.address_map().clone(),
                 devices: source.devices.kinds(),
+                identity: source.identity.clone(),
             },
             vcpus: states.into_iter().map(StateAtClocks::into_state).collect(),
             clocks: clocks.state,

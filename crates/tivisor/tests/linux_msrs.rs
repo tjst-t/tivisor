@@ -22,6 +22,7 @@ use tivisor::pci::PciRoot;
 use tivisor::power::PowerManagement;
 use tivisor::rtc::Rtc;
 use tivisor::serial::{self, Serial};
+use tivisor::smbios::SystemIdentity;
 use tivisor::topology::Topology;
 use tivisor::vcpu::ExitReason;
 use tivisor::vcpu_threads::{Failure, VcpuThreads};
@@ -142,6 +143,7 @@ fn every_msr_that_linux_writes_is_saved() {
         initramfs: &boot::reboot_initramfs(),
         command_line: b"console=ttyS0 panic=-1 reboot=t",
         generation_id: None,
+        identity: &SystemIdentity::default(),
     };
     linux::boot(&vm, &mut vcpus, &source).unwrap();
     let (sender, output) = mpsc::channel();

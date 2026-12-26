@@ -305,10 +305,10 @@ impl AddressMap {
     /// guest can use ([`Host::guest_address_bits`]). The position of the window for
     /// 64-bit BARs depends on it.
     ///
-    /// Saved VMs have [`MachineVersion::DirectBoot1`] with exactly these layouts. Other layouts
+    /// Saved VMs have [`MachineVersion::DirectBoot2`] with exactly these layouts. Other layouts
     /// need a new version, and the old one must keep these.
     ///
-    /// [`MachineVersion::DirectBoot1`]: crate::saved::MachineVersion::DirectBoot1
+    /// [`MachineVersion::DirectBoot2`]: crate::saved::MachineVersion::DirectBoot2
     /// [`Host::guest_address_bits`]: crate::host::Host::guest_address_bits
     pub fn direct_boot(ram_size: u64, address_bits: u32) -> Result<Self, LayoutError> {
         if ram_size <= MIB || !ram_size.is_multiple_of(PAGE_SIZE) {

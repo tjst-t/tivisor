@@ -29,6 +29,7 @@ use crate::pci::{
 use crate::power::PowerState;
 use crate::save::{SaveError, SaveFiles, Saved};
 use crate::saved::{DeviceKind, RamFileError, SavedState, SavedStateError, read_ram};
+use crate::smbios::{SerialNumber, Uuid};
 use crate::vcpu_state::StateError;
 
 /// Limit for everything that must finish.
@@ -254,6 +255,13 @@ struct Guest {
     result: Receiver<Result<End, MachineError>>,
 }
 
+fn identity() -> SystemIdentity {
+    SystemIdentity {
+        uuid: Uuid::parse("00112233-4455-6677-8899-aabbccddeeff"),
+        serial_number: SerialNumber::new("SN 1"),
+    }
+}
+
 impl Guest {
     fn new() -> Self {
         Self::with(|_| {})
@@ -272,6 +280,7 @@ impl Guest {
         let create = move |vm: &Vm| Scribe::new(vm, &for_devices) as _;
         let choice = Choice::new(false);
         let (mut machine, ram, events) = busy_machine_with(&choice, create);
+        machine.plan.identity = identity();
         change(&mut machine);
         let _ = wishes.machine.set(machine.handle());
         let guest = Self {
@@ -346,6 +355,7 @@ impl Guest {
         };
         let ids: Vec<_> = configuration.vcpus.iter().filter_map(id).collect();
         assert_eq!(ids, [0, 1, 2, 3]);
+        assert_eq!(configuration.identity, identity());
     }
 
     /// The events about pauses and resets until now.

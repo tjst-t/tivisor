@@ -5,6 +5,7 @@ use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES, kvm_cpuid_entry2};
 use super::format::{codes, record};
 use crate::address_map::AddressMap;
 use crate::pci::SLOTS;
+use crate::smbios::SystemIdentity;
 use crate::topology::Topology;
 
 pub(crate) const MAX_VCPUS: usize = 255;
@@ -25,6 +26,8 @@ pub struct Configuration {
     pub addresses: AddressMap,
     /// The PCI devices, in the order of the slots. The host bridge is not here.
     pub devices: Vec<DeviceSlot>,
+    /// What the guest reads about the system. It is needed for the resets after the restore.
+    pub identity: SystemIdentity,
 }
 
 record!(Configuration {
@@ -32,6 +35,7 @@ record!(Configuration {
     vcpus: Vec<VcpuConfiguration> [MAX_VCPUS],
     addresses: AddressMap,
     devices: Vec<DeviceSlot> [SLOTS],
+    identity: SystemIdentity,
 } check Configuration::check);
 
 impl Configuration {

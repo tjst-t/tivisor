@@ -5,10 +5,12 @@
 //! is used, and nothing is written to the guest before all checks have passed.
 
 use std::fmt;
+use std::ops::Range;
 
 use crate::acpi;
 use crate::address_map::{AddressMap, PAGE_SIZE, RegionKind};
 use crate::range_map::AddressRange;
+use crate::smbios::{self, Hardware, SystemIdentity};
 use crate::vcpu::Vcpu;
 use crate::vm::{Vm, VmError};
 use crate::vmgenid::{self, GenerationId};
@@ -87,6 +89,8 @@ pub struct LinuxBoot<'a> {
     /// The VM Generation ID at the start (S-A7). Without it, the guest is not told where it
     /// would be, and changing it later has no effect.
     pub generation_id: Option<GenerationId>,
+    /// What the guest reads about the system (S-A6).
+    pub identity: &'a SystemIdentity,
 }
 
 /// A kernel to boot without firmware, with what belongs to it. It is kept to boot it again
@@ -110,13 +114,14 @@ impl Kernel {
         }
     }
 
-    pub(crate) fn source(&self) -> LinuxBoot<'_> {
+    pub(crate) fn source<'a>(&'a self, identity: &'a SystemIdentity) -> LinuxBoot<'a> {
         LinuxBoot {
             kernel: &self.image,
             initramfs: &self.initramfs,
             command_line: &self.command_line,
             // No `Machine` is restored or copied yet, so it would never change.
             generation_id: None,
+            identity,
         }
     }
 }
@@ -154,6 +159,13 @@ pub enum BootError {
     CommandLineHasZero,
     /// The memory map has more entries than the zero page can hold.
     TooManyMemoryRanges(usize),
+    /// The tables for ACPI or SMBIOS are larger than the place for them.
+    TablesTooLarge {
+        /// Size of the tables.
+        len: usize,
+        /// Largest size that fits.
+        max: usize,
+    },
     /// The VM refused an operation.
     Vm(VmError),
 }
@@ -185,6 +197,10 @@ impl fmt::Display for BootError {
             Self::TooManyMemoryRanges(count) => write!(
                 f,
                 "the memory map needs {count} entries, but at most {E820_MAX_ENTRIES} are possible"
+            ),
+            Self::TablesTooLarge { len, max } => write!(
+                f,
+                "the tables about the machine have {len} bytes, but only {max} fit"
             ),
             Self::Vm(e) => e.fmt(f),
         }
@@ -219,15 +235,19 @@ pub(crate) fn check(map: &AddressMap, source: &LinuxBoot) -> Result<(), BootErro
 /// [`PciRoot::attach`](crate::pci::PciRoot::attach).
 pub fn boot(vm: &Vm, vcpus: &mut [Vcpu], source: &LinuxBoot) -> Result<(), BootError> {
     let plan = Plan::new(vm.address_map(), source)?;
+    let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
+    let acpi = acpi::tables(&apic_ids, vm.address_map(), source.generation_id.is_some());
+    check_table_size(&acpi, acpi::START..smbios::START)?;
+    let smbios = smbios::tables(&Hardware::of(vm, vcpus, source.identity)?);
+    check_table_size(&smbios, smbios::START..smbios::END)?;
 
     vm.write_ram(plan.kernel_address, plan.kernel)?;
     vm.write_ram(plan.initramfs_address, source.initramfs)?;
     // The RAM of a new VM is zero, but the terminator should not depend on that.
     vm.write_ram(COMMAND_LINE, source.command_line)?;
     vm.write_ram(COMMAND_LINE + source.command_line.len() as u64, &[0])?;
-    let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
-    let tables = acpi::tables(&apic_ids, vm.address_map(), source.generation_id.is_some());
-    vm.write_ram(acpi::START, &tables)?;
+    vm.write_ram(acpi::START, &acpi)?;
+    vm.write_ram(smbios::START, &smbios)?;
     if let Some(id) = source.generation_id {
         vmgenid::set(vm, id)?;
     }
@@ -240,6 +260,16 @@ pub fn boot(vm: &Vm, vcpus: &mut [Vcpu], source: &LinuxBoot) -> Result<(), BootE
         vcpu.set_firmware_defaults()?;
     }
     set_entry_state(&mut vcpus[0], plan.kernel_address + ENTRY_64_OFFSET)?;
+    Ok(())
+}
+
+/// Checks that a table fits into this range of addresses.
+fn check_table_size(table: &[u8], place: Range<u64>) -> Result<(), BootError> {
+    let max = (place.end - place.start) as usize;
+    let len = table.len();
+    if len > max {
+        return Err(BootError::TablesTooLarge { len, max });
+    }
     Ok(())
 }
 
@@ -542,6 +572,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::address_map::Region;
 
+    const NO_IDENTITY: SystemIdentity = SystemIdentity {
+        uuid: None,
+        serial_number: None,
+    };
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     const INIT_SIZE_VALUE: u32 = 32 << 20;
@@ -584,6 +618,7 @@ pub(crate) mod tests {
             initramfs,
             command_line,
             generation_id: None,
+            identity: &NO_IDENTITY,
         };
         Plan::new(&AddressMap::direct_boot(ram, 46).unwrap(), &source)
     }
@@ -823,6 +858,19 @@ pub(crate) mod tests {
         assert!(matches!(
             e820(&map(127)),
             Err(BootError::TooManyMemoryRanges(129))
+        ));
+    }
+
+    #[test]
+    fn a_table_can_fill_its_place() {
+        let check = |len| check_table_size(&vec![0; len], 0xf_0000..0x10_0000);
+        assert!(check(0x1_0000).is_ok());
+        assert!(matches!(
+            check(0x1_0001),
+            Err(BootError::TablesTooLarge {
+                len: 0x1_0001,
+                max: 0x1_0000
+            })
         ));
     }
 

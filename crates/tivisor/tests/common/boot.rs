@@ -256,7 +256,8 @@ pub fn has_no_problems(text: &str) {
         "AcpiEnable",
         "PCI: Fatal",
         "PCI: not using",
-        "PCI: Ignoring",
+        // It says this about the E820 map too, which is normal on machines since 2023.
+        "PCI: Ignoring host bridge windows",
         "conflict",
         "can't claim",
     ] {

@@ -27,6 +27,7 @@ use tivisor::linux::{BootError, Kernel};
 use tivisor::machine::{BootSource, Config, End, Machine, MachineError, MachineHandle};
 use tivisor::on_panic;
 use tivisor::seccomp::{self, Allowed};
+use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
@@ -87,6 +88,7 @@ pub struct Arguments {
     /// Bytes.
     memory: u64,
     allocation: RamAllocation,
+    identity: SystemIdentity,
     disks: Vec<DiskArgument>,
     nics: Vec<NicArgument>,
     /// The path of the socket for the management API.
@@ -177,10 +179,10 @@ impl Arguments {
     /// Reads the arguments after `run`. The error is a message for the user.
     pub fn parse(arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 9;
-        const READ_ONLY_DISK: usize = 10;
-        const NIC: usize = 11;
-        const NAMES: [&str; 12] = [
+        const DISK: usize = 11;
+        const READ_ONLY_DISK: usize = 12;
+        const NIC: usize = 13;
+        const NAMES: [&str; 14] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -188,6 +190,8 @@ impl Arguments {
             "--cpus",
             "--memory-mib",
             "--memory-allocation",
+            "--uuid",
+            "--system-serial-number",
             "--api",
             "--isolation",
             "--disk",
@@ -246,6 +250,8 @@ impl Arguments {
             cpus,
             memory,
             allocation,
+            uuid,
+            serial_number,
             api,
             isolation,
         ] = values;
@@ -266,6 +272,10 @@ impl Arguments {
                     "--memory-allocation is on-demand or prepared, not {value:?}"
                 ));
             }
+        };
+        let identity = SystemIdentity {
+            uuid: uuid.map(parse_uuid).transpose()?,
+            serial_number: serial_number.map(parse_serial_number).transpose()?,
         };
         let isolation = match isolation {
             None => true,
@@ -294,6 +304,7 @@ impl Arguments {
                 .checked_mul(1 << 20)
                 .ok_or(format!("--memory-mib {memory} is too large"))?,
             allocation,
+            identity,
             disks,
             nics,
             api: api.map(PathBuf::from),
@@ -368,6 +379,25 @@ impl BootFiles {
             }),
         })
     }
+}
+
+fn parse_uuid(value: OsString) -> Result<Uuid, String> {
+    value.to_str().and_then(Uuid::parse).ok_or_else(|| {
+        format!(
+            "--uuid {value:?}: write it like 01234567-89ab-cdef-0123-456789abcdef; all digits 0 \
+             and all digits f are not possible"
+        )
+    })
+}
+
+fn parse_serial_number(value: OsString) -> Result<SerialNumber, String> {
+    value.to_str().and_then(SerialNumber::new).ok_or_else(|| {
+        format!(
+            "--system-serial-number {value:?}: it must have 1 to {} printable ASCII characters, \
+             and no space at the beginning or the end",
+            SerialNumber::MAX_LEN
+        )
+    })
 }
 
 /// The files of the arguments, before they are opened.
@@ -952,6 +982,7 @@ fn create(
     let topology = Topology::one_package(arguments.cpus);
     let mut config = Config::new(topology, arguments.memory, boot, failure_timeout);
     config.ram_allocation = arguments.allocation;
+    config.identity = arguments.identity.clone();
     config.serial = Box::new(serial);
     config.add_devices = Box::new(move |vm, root, _editor| {
         #[cfg(test)]
@@ -1074,6 +1105,17 @@ fn isolation_warnings(isolation: &Isolation, arguments: &Arguments) -> Vec<Strin
     warnings
 }
 
+/// cloud-init looks at the beginning of the UUID to find out whether it runs on Amazon EC2.
+fn uuid_warning(arguments: &Arguments) -> Option<String> {
+    let uuid = arguments.identity.uuid?.to_string();
+    uuid.starts_with("ec2").then(|| {
+        format!(
+            "warning: --uuid {uuid} begins with \"ec2\", so cloud-init in the guest can take the VM \
+             for one of Amazon EC2"
+        )
+    })
+}
+
 /// Starts the management API.
 fn serve(listener: UnixListener, source: Source, messages: Output) -> io::Result<Server> {
     Server::start(listener, source, move || {
@@ -1121,7 +1163,8 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
             Line::default()
         };
         let messages = Output::new(stderr, Format::Raw, line, None)?;
-        for warning in isolation_warnings(&isolation, arguments) {
+        let warnings = isolation_warnings(&isolation, arguments);
+        for warning in warnings.into_iter().chain(uuid_warning(arguments)) {
             messages.message(&warning);
         }
         let backtraces = panics::report_to(messages.clone())?;
@@ -1330,6 +1373,10 @@ mod tests {
             cpus: 2,
             memory: 512 << 20,
             allocation: RamAllocation::Prepared,
+            identity: SystemIdentity {
+                uuid: Uuid::parse("01234567-89ab-cdef-0123-456789abcdef"),
+                serial_number: SerialNumber::new("a=b c"),
+            },
             disks: [("d", false), ("r", true), ("e", false)]
                 .map(|(path, read_only)| DiskArgument {
                     path: path.into(),
@@ -1362,6 +1409,9 @@ mod tests {
             "a,02:00:00:00:00:02",
             "--api=s",
             "--isolation=off",
+            "--system-serial-number=a=b c",
+            "--uuid",
+            "01234567-89AB-CDEF-0123-456789ABCDEF",
         ]);
         assert_eq!(result, Ok(expected));
         let result = parse(&["--kernel", "k", "--cpus", "1", "--memory-mib", "64"]).unwrap();
@@ -1372,6 +1422,7 @@ mod tests {
         };
         assert_eq!(result.boot, kernel);
         assert_eq!(result.allocation, RamAllocation::OnDemand);
+        assert_eq!(result.identity, SystemIdentity::default());
         assert_eq!(result.api, None);
         assert!(result.isolation);
         let result = parse(&[
@@ -1384,6 +1435,19 @@ mod tests {
         assert_eq!(result.boot, Boot::Firmware("f".into()));
         let files: Vec<_> = result.files().collect();
         assert_eq!(files, [Path::new("f"), Path::new("d")]);
+    }
+
+    #[test]
+    fn only_uuids_like_those_of_ec2_cause_a_warning() {
+        let warning = |uuid: &str| {
+            let common = ["--kernel=k", "--cpus=1", "--memory-mib=64"];
+            uuid_warning(&parse(&[&common[..], &[uuid]].concat()).unwrap())
+        };
+        let text = warning("--uuid=EC2e1916-9099-7caf-fd21-012345abcdef").unwrap();
+        assert!(text.starts_with("warning: --uuid ec2e1916-"), "{text}");
+        // The first bytes in the tables are EC 2E, but the number is another one.
+        assert_eq!(warning("--uuid=16192eec-9099-7caf-fd21-012345abcdef"), None);
+        assert_eq!(warning("--isolation=on"), None);
     }
 
     /// The guest names its devices after their slots, so these must stay (S-E1). Firmware has a
@@ -1456,6 +1520,15 @@ mod tests {
                 "--memory-allocation is on-demand or prepared",
             ),
             (&["--cmdline", "--cpus"], "--cmdline needs a value, but"),
+            (
+                &["--uuid=00000000-0000-0000-0000-000000000000"],
+                "--uuid \"00000000-0000-0000-0000-000000000000\": write it like",
+            ),
+            (&["--uuid=1"], "--uuid \"1\": write it like"),
+            (
+                &["--system-serial-number="],
+                "--system-serial-number \"\": it must have 1 to 255 printable",
+            ),
             (&["--isolation=no"], "--isolation is on or off, not \"no\""),
         ] {
             let error = parse(&[&complete, extra].concat()).unwrap_err();

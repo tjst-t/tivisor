@@ -475,7 +475,7 @@ impl PreparedVm {
         } = state;
         // Another machine may need other devices below.
         match machine {
-            MachineVersion::DirectBoot1 => {}
+            MachineVersion::DirectBoot2 => {}
         }
         let map = &configuration.addresses;
         let ram = map.ram_ranges().iter().map(|range| range.len()).sum();

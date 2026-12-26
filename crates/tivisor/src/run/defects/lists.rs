@@ -285,6 +285,7 @@ fn process_with_lists() {
         cpus: 2,
         memory: 64 << 20,
         allocation: RamAllocation::OnDemand,
+        identity: SystemIdentity::default(),
         isolation: before.is_isolated,
         disks: Vec::new(),
         nics: Vec::new(),

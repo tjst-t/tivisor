@@ -16,6 +16,7 @@ use tivisor::saved::{
     Configuration, Contents, CpuidEntry, DeviceKind, DeviceSlot, VcpuConfiguration,
 };
 use tivisor::serial::SerialState;
+use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr, VcpuState};
 use tivisor::virtio::{
@@ -284,6 +285,10 @@ pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
                 kind: DeviceKind::VirtioRng,
             })
             .to_vec(),
+        identity: SystemIdentity {
+            uuid: Uuid::parse("d1d2d3d4-d5d6-d7d8-d9da-dbdcdddedfe0"),
+            serial_number: SerialNumber::new("S/N 1"),
+        },
     };
     Contents {
         configuration,

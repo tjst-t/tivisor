@@ -256,6 +256,7 @@ impl Offer {
             addresses,
             // The VM does not know them.
             devices: _,
+            identity: _,
         } = configuration;
         if vcpus.len() != topology.vcpus() as usize {
             return Err(VmError::VcpuCount {
@@ -613,6 +614,10 @@ impl Vm {
     /// The layout that the VM was created with.
     pub fn address_map(&self) -> &AddressMap {
         &self.map
+    }
+
+    pub(crate) fn topology(&self) -> &Topology {
+        &self.topology
     }
 
     /// Which 2 MiB pages the RAM had when it was allocated, and how much of it was checked.

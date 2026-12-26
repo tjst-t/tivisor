@@ -15,6 +15,7 @@ use crate::machine::{BootSource, Config, Machine, MachineHandle, VmState};
 use crate::pci::PciFunction;
 use crate::range_map::AddressRange;
 use crate::save::{SaveError, SaveFiles};
+use crate::smbios::Uuid;
 use crate::topology::Topology;
 use crate::virtio::{DeviceThread, VirtioPci};
 use crate::vm::VmError;
@@ -498,10 +499,19 @@ fn the_firmware_can_read_the_configuration() {
     let ram = crate::memory::GuestMemory::new(&map.ram_ranges()).unwrap();
     let apic_ids: Vec<_> = (0..3).collect();
     let (_bus, mut editor) = DeviceBus::new(map.clone());
+    let hardware = Hardware {
+        identity: &SystemIdentity {
+            uuid: Uuid::parse("00112233-4455-6677-8899-aabbccddeeff"),
+            serial_number: None,
+        },
+        topology: &Topology::one_package(3),
+        processor: [1, 2],
+        map: &map,
+    };
     let device = FwCfg::attach(
         &mut editor,
         Arc::new(ram),
-        items(&apic_ids, &map, &[2, 10, 30]),
+        items(&apic_ids, &hardware, &[2, 10, 30]),
     )
     .unwrap();
     let read = |key: u16, len: usize| -> Vec<u8> {
@@ -515,6 +525,10 @@ fn the_firmware_can_read_the_configuration() {
     assert_eq!(read(0x05, 3), [3, 0, 0]);
     assert_eq!(read(0x0f, 3), [3, 0, 0]);
     let [(tables_name, tables), (loader_name, loader)] = acpi::firmware_files(&apic_ids, &map);
+    let [
+        (entry_point_name, entry_point),
+        (structures_name, structures),
+    ] = smbios::firmware_files(&hardware);
     let files = [
         ("etc/e820", fw_cfg::e820(&map)),
         (tables_name, tables),
@@ -526,6 +540,8 @@ fn the_firmware_can_read_the_configuration() {
               /pci@i0cf8/scsi@1e/disk@0,0\nHALT\0"
                 .to_vec(),
         ),
+        (entry_point_name, entry_point),
+        (structures_name, structures),
     ];
     let directory = read(0x19, 4 + 64 * files.len());
     assert_eq!(directory[..4], [0, 0, 0, files.len() as u8]);

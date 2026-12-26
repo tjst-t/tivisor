@@ -225,6 +225,7 @@ fn run_vm(kernel: &OsString) -> u8 {
         cpus: 2,
         memory: 64 << 20,
         allocation: RamAllocation::OnDemand,
+        identity: SystemIdentity::default(),
         isolation: true,
     })
 }

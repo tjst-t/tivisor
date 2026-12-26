@@ -82,8 +82,9 @@ impl fmt::Debug for SavedId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MachineVersion {
-    /// The first version of the machine for direct boot of Linux.
-    DirectBoot1,
+    /// The second version of the machine for direct boot of Linux. The first one had no tables for
+    /// SMBIOS, and VMs with it cannot be restored.
+    DirectBoot2,
 }
 
 /// Gives each machine its type and its version. It does not compile if one is missing.
@@ -110,7 +111,7 @@ macro_rules! machines {
 
 // The document has the same list.
 machines! {
-    DirectBoot1 = 1, version 1;
+    DirectBoot2 = 1, version 2;
 }
 
 impl MachineVersion {
@@ -118,7 +119,7 @@ impl MachineVersion {
     fn check(self, configuration: &Configuration) -> Result<(), &'static str> {
         let addresses = &configuration.addresses;
         let possible = match self {
-            Self::DirectBoot1 => addresses.is_direct_boot(),
+            Self::DirectBoot2 => addresses.is_direct_boot(),
         };
         possible
             .then_some(())
@@ -161,7 +162,7 @@ pub struct Contents {
 // The document has the same list, and says what to do when it changes. Numbers of types are never
 // used again for something else.
 sections!(Contents {
-    configuration: Configuration = 1, version 1;
+    configuration: Configuration = 1, version 2;
     vcpus: Vec<VcpuState> [MAX_VCPUS] = 2, version 1;
     clocks: ClockState = 3, version 1;
     ioapic: IoapicState = 4, version 1;

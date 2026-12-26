@@ -47,6 +47,13 @@ Arguments of run:
                       them. prepared allocates all RAM at once and combines it to 2 MiB
                       pages, which works unless the settings forbid it. Every start and
                       restart takes longer then.
+  --uuid UUID         UUID of the system, which programs in the guest can read (optional).
+                      Without it, the guest is told that there is none. It should never
+                      change for a VM, and TiVisor does not store it.
+  --system-serial-number TEXT
+                      Serial number of the system, which programs in the guest can read
+                      (optional). Up to 255 printable ASCII characters, without spaces at
+                      the ends. Do not use secrets.
   --initramfs FILE    Initramfs (optional, only with --kernel)
   --disk FILE         Raw disk: a file or a block device. The first one is /dev/vda. This
                       can be repeated.

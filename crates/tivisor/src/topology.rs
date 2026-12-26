@@ -75,6 +75,10 @@ impl Topology {
         self.packages * self.threads_per_package()
     }
 
+    pub(crate) fn packages(&self) -> u32 {
+        self.packages
+    }
+
     pub(crate) fn threads_per_core(&self) -> u32 {
         self.threads_per_core
     }

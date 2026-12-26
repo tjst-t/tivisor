@@ -18,6 +18,7 @@ use tivisor::power::PowerManagement;
 use tivisor::rtc::Rtc;
 use tivisor::saved::{Contents, MachineVersion, SavedId, SavedState};
 use tivisor::serial::{self, Serial};
+use tivisor::smbios::SystemIdentity;
 use tivisor::topology::Topology;
 use tivisor::vcpu::Stop;
 use tivisor::vcpu_threads::VcpuThreads;
@@ -1019,6 +1020,7 @@ fn run(
         initramfs,
         command_line: command_line.as_bytes(),
         generation_id: Some(FIRST_ID),
+        identity: &SystemIdentity::default(),
     };
     let load = Instant::now();
     linux::boot(&vm, &mut vcpus, &source).unwrap();
@@ -1858,7 +1860,7 @@ fn every_state_of_linux_can_be_restored() {
             // The state can also be in a file, and the new VM gets it from there.
             let saved = SavedState {
                 id: SavedId::random().unwrap(),
-                machine: MachineVersion::DirectBoot1,
+                machine: MachineVersion::DirectBoot2,
                 contents: Contents {
                     vcpus: states,
                     clocks,
@@ -1979,6 +1981,7 @@ fn kernel_starts_in_the_documented_state() {
         initramfs: b"initramfs",
         command_line: b"some options",
         generation_id: Some(FIRST_ID),
+        identity: &SystemIdentity::default(),
     };
     linux::boot(&vm, &mut vcpus, &source).unwrap();
     // The control thread does not run, so the request of `EndBus` ends the guest.
@@ -2125,6 +2128,7 @@ fn random_configuration_accesses_do_not_stop_the_vm() {
             initramfs: &[],
             command_line: b"",
             generation_id: None,
+            identity: &SystemIdentity::default(),
         };
         linux::boot(&vm, &mut vcpus, &source).unwrap();
         let (bus, mut editor) = DeviceBus::new(map.clone());
@@ -2226,6 +2230,7 @@ fn execute(script: impl Fn(u64) -> Vec<Do>, check: impl FnOnce(&Vm) + Send + 'st
             initramfs: &[],
             command_line: b"",
             generation_id: None,
+            identity: &SystemIdentity::default(),
         };
         linux::boot(&vm, &mut vcpus, &source).unwrap();
 

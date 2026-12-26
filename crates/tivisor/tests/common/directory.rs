@@ -1,5 +1,7 @@
 //! New directories for tests.
 
+#![allow(dead_code, reason = "no test file uses everything")]
+
 use std::ffi::{CString, OsString};
 use std::io;
 use std::os::unix::ffi::OsStringExt;

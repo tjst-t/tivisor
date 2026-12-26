@@ -36,6 +36,7 @@ use crate::rtc::{Battery, Rtc};
 use crate::save::{SerialPort, Source, Stopped};
 use crate::saved::{MachineVersion, VcpuConfiguration};
 use crate::serial::{self, Serial};
+use crate::smbios::SystemIdentity;
 use crate::stop::REPEAT;
 use crate::topology::Topology;
 use crate::vcpu::{ExitReason, Vcpu};
@@ -80,9 +81,9 @@ pub enum BootSource {
 
 impl BootSource {
     /// Finds the errors of [`Self::load`] that do not depend on the VM, before there is one.
-    fn check(&self, map: &AddressMap) -> Result<(), MachineError> {
+    fn check(&self, map: &AddressMap, identity: &SystemIdentity) -> Result<(), MachineError> {
         match self {
-            Self::Kernel(kernel) => linux::check(map, &kernel.source())?,
+            Self::Kernel(kernel) => linux::check(map, &kernel.source(identity))?,
             Self::Firmware(firmware) => vm::check_firmware(map, &firmware.image)?,
         }
         Ok(())
@@ -99,7 +100,7 @@ impl BootSource {
     /// How a VM with this start is saved. `None` if that is not possible yet.
     fn saved_as(&self) -> Option<MachineVersion> {
         match self {
-            Self::Kernel(_) => Some(MachineVersion::DirectBoot1),
+            Self::Kernel(_) => Some(MachineVersion::DirectBoot2),
             Self::Firmware(_) => None,
         }
     }
@@ -115,14 +116,17 @@ impl BootSource {
     /// Adds the devices that only this kind of start needs, before all other PCI devices.
     fn attach(
         &self,
+        identity: &SystemIdentity,
         vm: &Vm,
         vcpus: &[Vcpu],
         root: &mut PciRoot,
         editor: &mut BusEditor,
-    ) -> Result<(), BusError> {
+    ) -> Result<(), MachineError> {
         match self {
             Self::Kernel(_) => Ok(()),
-            Self::Firmware(firmware) => firmware::attach(firmware, vm, vcpus, root, editor),
+            Self::Firmware(firmware) => {
+                firmware::attach(firmware, identity, vm, vcpus, root, editor)
+            }
         }
     }
 
@@ -136,9 +140,14 @@ impl BootSource {
     }
 
     /// Prepares the RAM and all vCPUs of a new VM for the start. The devices must be complete.
-    fn load(&self, vm: &Vm, vcpus: &mut [Vcpu]) -> Result<(), BootError> {
+    fn load(
+        &self,
+        identity: &SystemIdentity,
+        vm: &Vm,
+        vcpus: &mut [Vcpu],
+    ) -> Result<(), BootError> {
         match self {
-            Self::Kernel(kernel) => linux::boot(vm, vcpus, &kernel.source()),
+            Self::Kernel(kernel) => linux::boot(vm, vcpus, &kernel.source(identity)),
             // New vCPUs are at the reset vector already, and the RAM is empty, as after a reset
             // of a real machine. Everything else is up to the firmware.
             Self::Firmware(_) => Ok(vcpus.iter().try_for_each(Vcpu::enable_fast_strings)?),
@@ -160,6 +169,9 @@ pub struct Config {
     pub ram_allocation: RamAllocation,
     /// How the VM starts.
     pub boot: BootSource,
+    /// What the guest reads about the system, also after each reset. To keep it for the whole life
+    /// of the VM is up to the caller.
+    pub identity: SystemIdentity,
     /// Receives what the guest sends to COM1, under the conditions of [`Serial`]. The
     /// output of all VMs follows each other here.
     pub serial: Box<dyn Write + Send>,
@@ -198,6 +210,7 @@ impl Config {
             ram,
             ram_allocation: RamAllocation::OnDemand,
             boot,
+            identity: SystemIdentity::default(),
             serial: Box::new(io::sink()),
             clock_offset: 0,
             failure_timeout,
@@ -1492,6 +1505,7 @@ struct Plan {
     topology: Topology,
     ram_allocation: RamAllocation,
     boot: BootSource,
+    identity: SystemIdentity,
     serial: Output,
     add_devices: AddDevices,
 }
@@ -1546,11 +1560,12 @@ impl Plan {
         let com1 = Arc::new(Serial::new(output, interrupts.line(serial::COM1_IRQ)));
         editor.add_ports(serial::COM1, serial::PORTS, Arc::<SerialPort>::clone(&com1))?;
         let mut root = PciRoot::new();
-        self.boot.attach(vm, &vcpus, &mut root, &mut editor)?;
+        self.boot
+            .attach(&self.identity, vm, &vcpus, &mut root, &mut editor)?;
         (self.add_devices)(vm, &mut root, &mut editor)?;
         self.boot.configure(&root, &self.map)?;
         root.attach(&mut editor)?;
-        self.boot.load(vm, &mut vcpus)?;
+        self.boot.load(&self.identity, vm, &mut vcpus)?;
         // It never changes, so nobody has to ask for it while the VM runs.
         let configuration = vcpus.iter().map(|vcpu| {
             let cpuid = vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES);
@@ -1635,10 +1650,11 @@ impl Machine {
             topology: config.topology,
             ram_allocation: config.ram_allocation,
             boot: config.boot,
+            identity: config.identity,
             serial: Output(Arc::new(Mutex::new(config.serial))),
             add_devices: config.add_devices,
         };
-        plan.boot.check(&plan.map)?;
+        plan.boot.check(&plan.map, &plan.identity)?;
         let kept = Kept {
             battery: Battery::new(config.clock_offset),
             limits: Limits::new(config.on_event),
@@ -1950,6 +1966,7 @@ impl Machine {
             vm: Arc::clone(&vm),
             machine: self.plan.boot.saved_as(),
             topology: self.plan.topology,
+            identity: self.plan.identity.clone(),
             vcpus: configuration,
             clock: Arc::clone(&clock),
             power,
@@ -2139,6 +2156,7 @@ mod tests {
                 topology: Topology::one_package(1),
                 ram_allocation: RamAllocation::Prepared,
                 boot: BootSource::Kernel(Kernel::new(Vec::new())),
+                identity: SystemIdentity::default(),
                 serial: Output(Arc::new(Mutex::new(Box::new(io::sink())))),
                 add_devices: Box::new(|_, _, _| Ok(())),
             },

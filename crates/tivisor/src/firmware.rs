@@ -11,13 +11,14 @@ use std::sync::Arc;
 
 use crate::acpi;
 use crate::address_map::{self, AddressMap};
-use crate::bus::{BusEditor, BusError};
+use crate::bus::BusEditor;
 use crate::fw_cfg::{self, FwCfg, Items};
 use crate::host::Host;
 use crate::lpc;
 use crate::machine::MachineError;
 use crate::pci::PciRoot;
 use crate::saved::MAX_VCPUS;
+use crate::smbios::{self, Hardware, SystemIdentity};
 use crate::vcpu::Vcpu;
 use crate::vm::Vm;
 
@@ -68,21 +69,27 @@ impl Firmware {
 /// PCI devices, so that none of them can take the slot of the bridge.
 pub(crate) fn attach(
     firmware: &Firmware,
+    identity: &SystemIdentity,
     vm: &Vm,
     vcpus: &[Vcpu],
     root: &mut PciRoot,
     editor: &mut BusEditor,
-) -> Result<(), BusError> {
+) -> Result<(), MachineError> {
     root.add(lpc::SLOT, Arc::new(lpc::bridge()))
         .expect("the bus is still empty");
     let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
-    let items = items(&apic_ids, vm.address_map(), &firmware.boot_order);
+    let items = items(
+        &apic_ids,
+        &Hardware::of(vm, vcpus, identity)?,
+        &firmware.boot_order,
+    );
     FwCfg::attach(editor, vm.ram(), items)?;
     Ok(())
 }
 
 /// What the firmware can read. The order of the files decides their keys, so it must stay.
-fn items(apic_ids: &[u32], map: &AddressMap, boot_order: &[u8]) -> Items {
+fn items(apic_ids: &[u32], hardware: &Hardware, boot_order: &[u8]) -> Items {
+    let map = hardware.map;
     // `MAX_VCPUS` is smaller.
     let vcpus = (apic_ids.len() as u16).to_le_bytes();
     let mut items = Items::new();
@@ -96,6 +103,9 @@ fn items(apic_ids: &[u32], map: &AddressMap, boot_order: &[u8]) -> Items {
     items.add_file(name, content);
     if !boot_order.is_empty() {
         items.add_file(BOOT_ORDER, self::boot_order(boot_order).as_bytes());
+    }
+    for (name, content) in smbios::firmware_files(hardware) {
+        items.add_file(name, &content);
     }
     items
 }
