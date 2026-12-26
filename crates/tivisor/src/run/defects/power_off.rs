@@ -304,7 +304,7 @@ fn signals_that_mean_nothing_do_not_stop_the_wait_for_the_guest() {
     files.add(SHORT, b"");
     let (_directory, socket) = state::add_socket(&files);
     let (mut process, lines, errors) = files.start();
-    end::wait_for_status(&socket, r#""state":"running""#);
+    end::wait_for_guest(&socket);
     let disturbance = Disturbance::new(&process);
     send(&process, libc::SIGTERM);
     // The guest ignores the button. The output ends with the process.

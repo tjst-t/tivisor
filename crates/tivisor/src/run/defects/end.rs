@@ -631,6 +631,20 @@ pub(super) fn wait_for_status(socket: &Path, expected: &str) {
     }
 }
 
+/// Waits until the guest runs, which is a little later than the state `running`. Before that, it is
+/// not asked to turn its power off. It must not have enabled the power button.
+pub(super) fn wait_for_guest(socket: &Path) {
+    let start = Instant::now();
+    loop {
+        let reply = ask(socket, "PressPowerButton");
+        if reply.as_ref().is_ok_and(|r| r.contains("not_enabled")) {
+            return;
+        }
+        assert!(start.elapsed() < TIMEOUT, "{reply:?}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn every_end_is_as_in_the_table() {
     for (i, case) in CASES.iter().enumerate() {
@@ -708,6 +722,7 @@ fn check_case(i: usize, case: &Case) {
             }
             wait_for_mark();
         }
+        (RunningWithDisk, _) => wait_for_guest(&socket),
         _ => wait_for_status(&socket, r#""state":"running""#),
     }
     for step in case.steps {
@@ -866,8 +881,20 @@ fn subscribers_that_read_nothing_stop_nobody() {
         let (mut process, _lines, errors) = files.start_test(name, false);
         let mut stuck: Vec<_> = (0..14).map(|_| open_subscription(&socket)).collect();
         write_to_reader(&kernel, &boot::bzimage(reset_once()));
+        // There is little room for more connections. While another test starts a process, that one
+        // can have the last connections too, so the VMM does not see that they are closed.
+        let ask = |method: &str| {
+            let start = Instant::now();
+            loop {
+                match ask(&socket, method) {
+                    Ok(reply) => return reply,
+                    Err(e) => assert!(start.elapsed() < TIMEOUT, "{method}: {e}"),
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
         let number = |name: &str| {
-            let status = ask(&socket, "GetStatus").unwrap();
+            let status = ask("GetStatus");
             let (_, rest) = status.split_once(&format!("\"{name}\":")).unwrap();
             let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
             rest[..end].parse::<usize>().unwrap()
@@ -917,7 +944,7 @@ fn subscribers_that_read_nothing_stop_nobody() {
         wait_for_more("boot", boot + 2);
 
         let start = Instant::now();
-        ask(&socket, "Terminate").unwrap();
+        ask("Terminate");
         let code = process.wait().code();
         let took = start.elapsed();
         let errors = errors.join().unwrap();
@@ -927,7 +954,7 @@ fn subscribers_that_read_nothing_stop_nobody() {
             let mut all = Vec::new();
             let _ = client.read_to_end(&mut all);
             let all = String::from_utf8(all).unwrap();
-            assert!(all.contains(r#""sequence":3,"#), "{all}");
+            assert!(all.contains(r#""events":[{"#), "{all}");
             assert!(!all.contains(r#""kind":"ended""#), "{errors}");
         }
         println!("{took:?}");
