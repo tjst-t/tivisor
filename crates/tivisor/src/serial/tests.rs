@@ -546,6 +546,14 @@ fn each_reason_has_an_edge() {
     write(&serial, 1, 0x02);
     assert_eq!(edges(&|| _ = read(&serial, 0)), 0);
     assert!(irq_is_active(&serial));
+    // Nor is anything that leaves the cause as it is. Drivers do this in every interrupt.
+    assert_eq!(edges(&|| write(&serial, 1, 0x03)), 1, "the byte is first");
+    for (register, value) in [(1, 0x01), (1, 0x07), (2, 0xc1), (4, 0x0b), (0, b'a')] {
+        assert_eq!(edges(&|| write(&serial, register, value)), 0, "{register}");
+    }
+    for register in 1..8 {
+        assert_eq!(edges(&|| _ = read(&serial, register)), 0, "{register}");
+    }
 }
 
 /// A driver that looks at the IIR only once in each interrupt, and takes what that promises. The
@@ -767,4 +775,215 @@ fn the_allowed_system_calls_are_enough_for_the_input() {
     assert!(irq_is_active(&serial));
     read(&serial, 0);
     assert_eq!(thread.unwrap().join().unwrap(), (1, true, 1));
+}
+
+/// What a driver, or the host, can do before, while and after a driver handles an interrupt.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Read(u64),
+    Write(u64, u8),
+    Send(usize),
+}
+
+impl Step {
+    fn all() -> Vec<Self> {
+        let reads = [0, 2, 5].map(Self::Read);
+        let interrupts = (0..=0x0f).map(|value| Self::Write(1, value));
+        let fifos = [0x00, 0x01, 0x03, 0x41, 0x43].map(|value| Self::Write(2, value));
+        // Without the interrupts, and to the loopback mode and back.
+        let modem = [0x00, 0x08, 0x18].map(|value| Self::Write(4, value));
+        // The divisor instead of the first two registers, and back.
+        let divisor = [0x80, 0x00].map(|value| Self::Write(3, value));
+        let bytes = [Self::Write(0, b'x'), Self::Send(1), Self::Send(16)];
+        let others = fifos.into_iter().chain(modem).chain(divisor).chain(bytes);
+        reads.into_iter().chain(interrupts).chain(others).collect()
+    }
+
+    fn take(self, serial: &Serial<Sink>, input: &SerialInput) {
+        match self {
+            Self::Read(register) => _ = read(serial, register),
+            Self::Write(register, value) => write(serial, register, value),
+            Self::Send(len) => _ = input.send(&[b'h'; 16][..len]),
+        }
+    }
+}
+
+/// All ways in which a driver can handle what the IIR has shown.
+fn ways_to_handle(serial: &Serial<Sink>, iir: u8) -> Vec<Vec<Step>> {
+    let state = serial.state();
+    let disable = |bit: u8| vec![Step::Write(1, state.interrupt_enable & !bit)];
+    match iir & 0x0f {
+        0x06 => vec![vec![Step::Read(5)], disable(0x04)],
+        cause @ (0x04 | 0x0c) => {
+            let level = [1, 4, 8, 14][usize::from(state.trigger)];
+            let count = if cause == 0x04 { level } else { 1 };
+            let clear = Step::Write(2, state.trigger << 6 | u8::from(state.fifo_enabled) | 0x02);
+            // Without FIFOs, there is nothing that clears them, but this changes the mode.
+            let clear = match state.fifo_enabled {
+                true => clear,
+                false => Step::Write(2, 0x01),
+            };
+            vec![vec![Step::Read(0); count], vec![clear], disable(0x01)]
+        }
+        // Reading the IIR was enough.
+        0x02 => vec![vec![], vec![Step::Write(0, b'x')], disable(0x02)],
+        cause => {
+            assert_eq!(cause, 0x01);
+            vec![vec![]]
+        }
+    }
+}
+
+/// All combinations of causes and enabled interrupts.
+fn states_with_causes() -> Vec<SerialState> {
+    let mut states = Vec::new();
+    for (fifo_enabled, trigger, lengths) in [
+        (false, 0, &[0, 1][..]),
+        (true, 0, &[0, 1, 2, 16]),
+        (true, 1, &[0, 1, 4, 5, 16]),
+    ] {
+        for (&len, flags) in lengths
+            .iter()
+            .flat_map(|len| (0..64).map(move |f| (len, f)))
+        {
+            states.push(SerialState {
+                interrupt_enable: flags & 0x0f,
+                fifo_enabled,
+                trigger,
+                modem_control: 0x08,
+                transmitter_event: flags & 0x10 != 0,
+                overrun: flags & 0x20 != 0,
+                received: vec![b'r'; len],
+                ..SerialState::default()
+            });
+        }
+    }
+    states
+}
+
+/// Handles one interrupt with a driver that looks at the IIR once, in the `way` that is one of
+/// [`ways_to_handle`]. There can be other steps before the driver looks, before or after its first
+/// access, and at the end. Returns `None` if there is no such way, and otherwise whether a cause is
+/// left.
+///
+/// If the line is still active after that, there must have been an edge since the driver has read
+/// the IIR. Otherwise, no interrupt ever comes again.
+fn handle_one_cause(
+    serial: &Serial<Sink>,
+    input: &SerialInput,
+    state: &SerialState,
+    way: usize,
+    others: [&[Step]; 4],
+) -> Option<bool> {
+    let take = |steps: &[Step]| steps.iter().for_each(|step| step.take(serial, input));
+    let edges = || serial.lock().irq.as_ref().unwrap().edges();
+    serial.set_state(state).unwrap();
+    take(others[0]);
+    let handled = edges();
+    let iir = read(serial, 2);
+    let ways = ways_to_handle(serial, iir);
+    let actions = ways.get(way)?;
+    take(others[1]);
+    // Otherwise, the driver would not reach the registers that it wants.
+    write(serial, 3, 0);
+    take(&actions[..actions.len().min(1)]);
+    take(others[2]);
+    take(actions.get(1..).unwrap_or_default());
+    take(others[3]);
+    let is_active = irq_is_active(serial);
+    assert!(
+        !is_active || edges() > handled,
+        "{state:x?}, IIR {iir:#x}, then {actions:x?}, with {others:x?}"
+    );
+    Some(is_active)
+}
+
+#[test]
+fn an_interrupt_follows_for_every_cause_that_is_left() {
+    let [(serial, output), _] = connected();
+    let input = fast_input();
+    serial.connect(&input);
+    let steps = Step::all();
+    let mut left = 0;
+    for state in states_with_causes() {
+        let one = steps.iter().map(std::slice::from_ref);
+        let places = one.flat_map(|step| (0..4).map(move |place| (place, step)));
+        for (place, step) in places.chain([(0, &[][..])]) {
+            let mut others = [&[][..]; 4];
+            others[place] = step;
+            let ways =
+                (0..).map_while(|way| handle_one_cause(&serial, &input, &state, way, others));
+            left += ways.filter(|is_left| *is_left).count();
+        }
+        output.try_iter().for_each(drop);
+    }
+    assert!(left > 50_000, "{left}");
+}
+
+/// The same with many other steps.
+#[test]
+fn an_interrupt_follows_after_any_order_of_accesses() {
+    let [(serial, output), _] = connected();
+    let input = fast_input();
+    serial.connect(&input);
+    let (all, states) = (Step::all(), states_with_causes());
+    let mut left = 0;
+    for seed in 0..100_000 {
+        let mut random = random_numbers(seed);
+        let mut below = |limit: usize| (random() >> 16) as usize % limit;
+        let mut steps = || -> Vec<_> { (0..below(4)).map(|_| all[below(all.len())]).collect() };
+        let others = [steps(), steps(), steps(), steps()];
+        let others = others.each_ref().map(|steps| &steps[..]);
+        let state = &states[below(states.len())];
+        let is_left = handle_one_cause(&serial, &input, state, below(3), others);
+        left += usize::from(is_left == Some(true));
+        output.try_iter().for_each(drop);
+    }
+    assert!(left > 10_000, "{left}");
+}
+
+/// The orders that were found first. The driver has seen the received bytes in the IIR, and the
+/// transmitter is empty too.
+#[test]
+fn bytes_make_an_interrupt_after_the_driver_has_turned_to_another_cause() {
+    let (read_all, disable, enable) = ([Step::Read(0); 2], Step::Write(1, 2), Step::Write(1, 3));
+    for steps in [
+        &[disable, read_all[0], read_all[1], enable][..],
+        &[disable, enable],
+        &[Step::Write(2, 0x03)],
+    ] {
+        let [(serial, _output), _] = connected();
+        let input = fast_input();
+        serial.connect(&input);
+        let edges = || serial.lock().irq.as_ref().unwrap().edges();
+        write(&serial, 2, 0x01);
+        write(&serial, 4, 0x08);
+        write(&serial, 1, 0x03);
+        input.send(b"ab");
+        let handled = edges();
+        assert_eq!(read(&serial, 2), 0xc4);
+        steps.iter().for_each(|step| step.take(&serial, &input));
+        input.send(&[b'c'; 16]);
+        assert!(edges() > handled, "{steps:x?}");
+    }
+}
+
+/// The LSR only ends the overrun, which only the loopback mode causes.
+#[test]
+fn bytes_make_an_interrupt_after_an_overrun() {
+    let [(serial, _output), _] = connected();
+    let input = fast_input();
+    serial.connect(&input);
+    let edges = || serial.lock().irq.as_ref().unwrap().edges();
+    write(&serial, 1, 0x05);
+    write(&serial, 4, 0x18);
+    for byte in *b"ab" {
+        write(&serial, 0, byte);
+    }
+    write(&serial, 4, 0x08);
+    let handled = edges();
+    assert_eq!(read(&serial, 2), 0x06);
+    assert_eq!(read(&serial, 5), 0x63);
+    assert_eq!(edges(), handled + 1);
+    assert_eq!(read(&serial, 2), 0x04);
 }

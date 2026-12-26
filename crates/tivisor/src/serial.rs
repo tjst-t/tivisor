@@ -41,6 +41,8 @@ const IIR_RECEIVED: u8 = 0x04;
 const IIR_LINE_STATUS: u8 = 0x06;
 /// Bytes below the trigger level wait.
 const IIR_TIMEOUT: u8 = 0x0c;
+/// Without the bit that tells a timeout from enough bytes. Both are about received bytes.
+const IIR_KIND: u8 = 0x07;
 const IIR_FIFO_ENABLED: u8 = 0xc0;
 const FCR_ENABLE: u8 = 1 << 0;
 const FCR_CLEAR_RECEIVER: u8 = 1 << 1;
@@ -447,6 +449,19 @@ impl<W: Write> Registers<W> {
         }
     }
 
+    /// Ends the interrupt if an access has changed what it was about, for example by reading the
+    /// LSR after an overrun, or by disabling one of the interrupts. `before` is the cause before
+    /// the access. As with [`Self::read_received`], any cause that is left then makes the next
+    /// interrupt, because the driver may only handle the one that it has seen in the IIR.
+    fn end_other_cause(&mut self, before: u8) {
+        if (self.cause() ^ before) & IIR_KIND != 0
+            && let Some(irq) = &mut self.irq
+        {
+            // The end of this access makes it active again.
+            irq.set(false);
+        }
+    }
+
     /// Reading this register acknowledges that the transmitter is empty, if it reports that.
     fn identify_interrupt(&mut self) -> u8 {
         let cause = self.cause();
@@ -559,7 +574,9 @@ impl<W: Write + Send> Device for Serial<W> {
     fn read(&self, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
         let mut registers = self.lock();
         for (register, byte) in (offset..).zip(data) {
+            let before = registers.cause();
             *byte = registers.read(register);
+            registers.end_other_cause(before);
         }
         registers.update_irq();
         let input = registers.waiting_input();
@@ -571,7 +588,9 @@ impl<W: Write + Send> Device for Serial<W> {
     fn write(&self, offset: u64, data: &[u8]) -> Option<ConfigChange> {
         let mut registers = self.lock();
         for (register, &byte) in (offset..).zip(data) {
+            let before = registers.cause();
             registers.write(register, byte);
+            registers.end_other_cause(before);
             registers.update_irq();
         }
         let input = registers.waiting_input();
