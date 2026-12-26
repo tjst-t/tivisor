@@ -465,7 +465,10 @@ impl Replies {
             }
             searched = length;
             let timeout = match until {
-                Until::Deadline(deadline) => Some(left(deadline)?),
+                // What has come in time still counts, if this process was stopped in between.
+                Until::Deadline(deadline) => {
+                    Some(left(deadline).unwrap_or(Duration::from_micros(1)))
+                }
                 Until::NoReader(output) => {
                     wait_for_input(self.stream.as_fd(), output)?;
                     None

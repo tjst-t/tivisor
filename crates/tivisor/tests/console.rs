@@ -269,6 +269,12 @@ impl Window {
 
     /// Reads nothing of what it should show.
     fn open_hidden(socket: &Path, arguments: &[&str]) -> Self {
+        let command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        Self::open_command(command, socket, arguments)
+    }
+
+    /// `command` gets the arguments of `tivisor`.
+    fn open_command(mut command: Command, socket: &Path, arguments: &[&str]) -> Self {
         let (mut window, mut tty) = (0, 0);
         let size = libc::winsize {
             ws_row: 50,
@@ -288,7 +294,6 @@ impl Window {
             (File::from_raw_fd(window), File::from_raw_fd(tty))
         };
         let before = settings(&tty);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
         command.args(["console", "--api"]).arg(socket);
         command.args(arguments).env("LC_ALL", "C.UTF-8");
         command.stdin(tty.try_clone().unwrap());
@@ -579,9 +584,9 @@ fn only_one_user_has_the_console_until_another_takes_it_over() {
         assert!(start.elapsed() < TIMEOUT, "{:?}", third.end());
     };
     drop(third.window.take());
-    // Usually by SIGHUP, but the end of the terminal can be noticed first.
+    // Even if the end of the terminal is noticed before SIGHUP.
     let (code, text) = third.end_of_process();
-    assert!([1, 128 + libc::SIGHUP].contains(&code), "{code}: {text}");
+    assert_eq!(code, 128 + libc::SIGHUP, "{text}");
     vmm.console(&["--take-over"]).wait_for("two");
 }
 
@@ -904,13 +909,17 @@ fn the_status_tells_whether_the_vm_has_ended() {
 
 /// The rest of a pasted text would be commands for the shell on the host.
 #[test]
-fn a_vm_that_ends_while_the_user_pastes_leaves_nothing_for_the_shell() {
+fn a_connection_that_ends_while_the_user_pastes_leaves_nothing_for_the_shell() {
     // On a busy host, the text can have a gap that ends the wait too early.
-    let is_empty = (0..20).any(|_| {
+    let is_empty = |is_refused: bool| {
         let server = Server::new();
         let mut console = Window::open(&server.socket, &[]);
-        let mut client = server.open(b"");
-        console.wait_for(WELCOME);
+        let mut client = server.accept(".OpenConsole\"");
+        if !is_refused {
+            client.write_all(OPENED.as_bytes()).unwrap();
+            client.write_all(b"\0").unwrap();
+            console.wait_for(WELCOME);
+        }
         let mut window = console.window.as_ref().unwrap().try_clone().unwrap();
         // Over a slow network. Returns the longest gap.
         let paste = thread::spawn(move || {
@@ -924,14 +933,23 @@ fn a_vm_that_ends_while_the_user_pastes_leaves_nothing_for_the_shell() {
             }
             longest
         });
-        client.read_exact(&mut [0; 5]).unwrap();
-        fs::remove_file(&server.socket).unwrap();
-        // It has not read everything, so the command gets an error instead of the end.
-        drop(client);
-        assert_eq!(console.end(), (0, ENDED.into()));
+        if is_refused {
+            thread::sleep(Duration::from_millis(200));
+            let reply = "{\"error\":\"io.github.tjst-t.tivisor.vm0.ConsoleInUse\"}\0";
+            client.write_all(reply.as_bytes()).unwrap();
+            assert_eq!(console.end().0, 1);
+        } else {
+            client.read_exact(&mut [0; 5]).unwrap();
+            fs::remove_file(&server.socket).unwrap();
+            // It has not read everything, so the command gets an error instead of the end.
+            drop(client);
+            assert_eq!(console.end(), (0, ENDED.into()));
+        }
         paste.join().unwrap() < Duration::from_millis(150) && console.unread() == 0
-    });
-    assert!(is_empty);
+    };
+    for is_refused in [false, true] {
+        assert!((0..20).any(|_| is_empty(is_refused)), "{is_refused}");
+    }
 }
 
 #[test]
@@ -959,6 +977,147 @@ fn a_signal_or_an_idle_connection_changes_nothing_for_the_terminal() {
         console.signal(signal);
         assert_eq!(console.end(), (128 + signal, String::new()));
     }
+}
+
+const LEFT_EARLY: &str =
+    "tivisor: left the console without waiting for the VM. This does not end the VM\n";
+
+impl Window {
+    /// Waits for the help. Returns `false` if the command has stopped waiting for the VMM before
+    /// that, as it can on a busy host.
+    fn shows_help(&mut self) -> bool {
+        wait_until("the help", || {
+            self.shown.count("stty rows 50 cols 200\r\n") > 0
+                || self.process.try_wait().unwrap().is_some()
+        });
+        self.process.try_wait().unwrap().is_none()
+    }
+}
+
+/// The command waits up to 10 s for the reply.
+#[test]
+fn the_user_need_not_wait_for_the_reply() {
+    // On a busy host, those 10 s can be over before the test does something.
+    let ends = |end: Option<libc::c_int>| {
+        let server = Server::new();
+        let start = Instant::now();
+        let mut console = Window::open(&server.socket, &[]);
+        let _client = server.accept(".OpenConsole\"");
+        assert!(console.cpu_time(Duration::from_millis(300)) < Duration::from_millis(100));
+        console.type_keys("lost\x1d?");
+        if !console.shows_help() {
+            return false;
+        }
+        let expected = match end {
+            None => {
+                console.type_keys(LEAVE);
+                (0, LEFT_EARLY.into())
+            }
+            Some(signal) => {
+                console.signal(signal);
+                (128 + signal, String::new())
+            }
+        };
+        let end = console.end();
+        let is_early = start.elapsed() < Duration::from_secs(8);
+        assert!(end == expected || !is_early, "{end:?}");
+        is_early
+    };
+    for end in [None, Some(libc::SIGTERM), Some(libc::SIGHUP)] {
+        assert!((0..10).any(|_| ends(end)), "{end:?}");
+    }
+}
+
+/// Nobody takes the connection, so not even the request can be sent.
+#[test]
+fn the_user_need_not_wait_for_the_connection() {
+    let is_early = || {
+        let server = Server::new();
+        // SAFETY: the call has no memory operand.
+        assert_eq!(unsafe { libc::listen(server.listener.as_raw_fd(), 0) }, 0);
+        let _first = UnixStream::connect(&server.socket).unwrap();
+        let start = Instant::now();
+        let mut console = Window::open(&server.socket, &[]);
+        let is_changed = || settings(&console.tty).c_lflag & libc::ICANON == 0;
+        wait_until("the command has the terminal", is_changed);
+        console.type_keys(b"\x1d?");
+        if !console.shows_help() {
+            return false;
+        }
+        console.type_keys(LEAVE);
+        let end = console.end();
+        let is_early = start.elapsed() < Duration::from_secs(8);
+        assert!(end == (0, LEFT_EARLY.into()) || !is_early, "{end:?}");
+        is_early
+    };
+    assert!((0..10).any(|_| is_early()));
+}
+
+#[test]
+fn the_guest_gets_what_was_typed_before_the_reply() {
+    let server = Server::new();
+    let mut console = Window::open(&server.socket, &[]);
+    let mut client = server.accept(".OpenConsole\"");
+    console.type_keys("ls\r\x1d");
+    // It is shown when the command has read all of that.
+    console.wait_for("stty rows");
+    client.write_all(OPENED.as_bytes()).unwrap();
+    client.write_all(b"\0").unwrap();
+    // The first key was before the reply.
+    console.wait_for(WELCOME);
+    console.type_keys("\x1dx");
+    let mut received = [0; 5];
+    client.read_exact(&mut received).unwrap();
+    assert_eq!(received, *b"ls\r\x1dx");
+    console.type_keys(LEAVE);
+    assert_eq!(console.end(), (0, LEFT.into()));
+}
+
+#[test]
+fn a_reply_counts_although_the_command_was_stopped_for_a_long_time() {
+    let server = Server::new();
+    let mut console = Window::open(&server.socket, &[]);
+    let mut client = server.accept(".OpenConsole\"");
+    console.signal(libc::SIGSTOP);
+    // The reply must not come before the command has really stopped.
+    thread::sleep(Duration::from_millis(200));
+    client.write_all(OPENED.as_bytes()).unwrap();
+    client.write_all(b"\0").unwrap();
+    // Longer than the command waits.
+    thread::sleep(Duration::from_millis(10_500));
+    console.signal(libc::SIGCONT);
+    console.wait_for(WELCOME);
+    console.type_keys(LEAVE);
+    assert_eq!(console.end().0, 0);
+}
+
+/// The shell of the window gets SIGHUP and passes it on, which can be later than the end of the
+/// terminal.
+#[test]
+fn a_window_that_is_closed_ends_the_command_by_the_signal() {
+    let code_after = |has_signal: bool| {
+        let server = Server::new();
+        let mut shell = Command::new("sh");
+        // The command is in the group of the shell, so that nobody else sends it the signal.
+        shell.args(["-c", r#"trap : HUP; "$0" "$@"; exit $?"#]);
+        shell.arg(env!("CARGO_BIN_EXE_tivisor"));
+        let mut console = Window::open_command(shell, &server.socket, &[]);
+        let _client = server.open(b"");
+        assert!(console.is_welcome());
+        let shell = console.process.id();
+        let children = fs::read_to_string(format!("/proc/{shell}/task/{shell}/children")).unwrap();
+        let command: libc::pid_t = children.trim().parse().unwrap();
+        drop(console.window.take());
+        if has_signal {
+            thread::sleep(Duration::from_millis(200));
+            // SAFETY: the call has no memory operand. The command can only have ended just now.
+            unsafe { libc::kill(command, libc::SIGHUP) };
+        }
+        console.end_of_process().0
+    };
+    // A busy host can be later than the command waits.
+    assert!((0..10).any(|_| code_after(true) == 128 + libc::SIGHUP));
+    assert_eq!(code_after(false), 1);
 }
 
 #[test]

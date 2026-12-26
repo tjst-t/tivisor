@@ -9,6 +9,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::ExitCode;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor::api::client::{self, ConsoleConnection, ConsoleError, Fate};
@@ -25,6 +26,8 @@ const INPUT_LIMIT: usize = 1 << 20;
 const INPUT_GAP: Duration = Duration::from_millis(200);
 /// How long a terminal can take for the last output after the connection was closed.
 const LAST_OUTPUT: Duration = Duration::from_secs(1);
+/// How long after the end of the terminal its signal can come. A shell passes it on.
+const LAST_SIGNAL: Duration = Duration::from_secs(1);
 
 const WELCOME: &str = "connected to the serial port. To leave, press Ctrl+] and then q. For help, \
                        press Ctrl+] and then ?";
@@ -34,6 +37,7 @@ const TOO_MUCH: &str = "warning: the guest does not read its input. What you typ
 const ACCEPTED_AGAIN: &str = "the guest gets what you type again. It can have the start of a line \
                               that was cut, so press Ctrl+C first";
 const LEFT: &str = "left the console. The VM continues, and a login on it stays open.";
+const LEFT_EARLY: &str = "left the console without waiting for the VM. This does not end the VM";
 const ENDED: &str = "the VM has ended";
 const CLOSED: &str = "error: the connection was closed, but the VM still exists. Another client has \
                       taken over the console, or the console of the VM has failed";
@@ -90,12 +94,75 @@ impl Waiting {
     }
 }
 
+/// What the user types.
+struct Input {
+    keys: Keys,
+    waiting: Waiting,
+    typed: [u8; 4096],
+    guest: Vec<u8>,
+}
+
+impl Input {
+    fn new() -> Self {
+        Self {
+            keys: Keys::new(),
+            waiting: Waiting::new(),
+            typed: [0; 4096],
+            guest: Vec::new(),
+        }
+    }
+
+    /// How long until [`Self::read`] has something to do, if nothing else happens.
+    fn timeout(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let timeouts = [self.keys.timeout(now), self.waiting.timeout(now)];
+        timeouts.into_iter().flatten().min()
+    }
+
+    /// Reads what the user has typed. It only waits for the guest if `is_wanted`. Returns whether the
+    /// user leaves.
+    fn read(&mut self, terminal: &mut Terminal, is_wanted: bool) -> io::Result<bool> {
+        let empty_at = Instant::now();
+        match terminal.read(&mut self.typed) {
+            Ok(length) => {
+                let now = Instant::now();
+                self.guest.clear();
+                let typed = &self.typed[..length];
+                let wishes = self.keys.read(typed, now, &mut self.guest);
+                if wishes.leave {
+                    return Ok(true);
+                }
+                if wishes.help {
+                    notice(terminal, &help(terminal.size()));
+                }
+                if is_wanted && self.waiting.add(&self.guest, now) {
+                    notice(terminal, TOO_MUCH);
+                }
+            }
+            Err(e) if is_temporary(&e) => {
+                if self.keys.handle_timeout(empty_at) {
+                    notice(terminal, &help(terminal.size()));
+                }
+                if self.waiting.handle_timeout(empty_at) {
+                    notice(terminal, ACCEPTED_AGAIN);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(false)
+    }
+}
+
 /// How the console has ended.
 enum End {
     Left,
+    /// The user did not wait for the reply.
+    LeftEarly,
     Signal(libc::c_int),
-    /// The VMM has closed the connection.
-    Closed,
+    /// There was no connection.
+    Refused(ConsoleError),
+    /// The VMM has closed the connection. This is its instance.
+    Closed(String),
 }
 
 /// Connects the terminal to the VM until the user leaves, or until one of the sides ends.
@@ -107,45 +174,43 @@ pub fn run(socket: &Path, instance: Option<&str>, take_over: bool) -> ExitCode {
         Err(TerminalError::Signal(signal)) => return ended_by(signal),
         Err(error) => return failed(&error.to_string()),
     };
-    let connection = client::open_console(socket, instance, RECENT, take_over);
-    let mut connection = match connection {
-        Ok(connection) => connection,
-        Err(error) => {
-            // Its messages would not begin at the left side otherwise.
-            drop(terminal);
-            return failed(&match error {
-                ConsoleError::InUse => format!(
-                    "{socket:?}: another client uses the console\n\
-                     hint: --take-over closes its connection"
-                ),
-                ConsoleError::Other(error) => format!("{socket:?}: {error}"),
-            });
-        }
-    };
-    let mut end = work(&mut terminal, &mut connection);
-    if let Ok(End::Closed) = end {
-        end = show_the_rest(&mut terminal).map(|signal| signal.map_or(End::Closed, End::Signal));
-    }
-    if end.is_err() {
+    let (path, instance) = (socket.to_owned(), instance.map(str::to_owned));
+    let open = move || client::open_console(&path, instance.as_deref(), RECENT, take_over);
+    let mut end = connect_and_work(&mut terminal, open);
+    if let Err(error) = &end {
         // A window that was closed also sends a signal, which tells more.
-        if let Ok(Some(signal)) = terminal.handle_signals() {
+        let timeout = match error.kind() {
+            ErrorKind::UnexpectedEof => LAST_SIGNAL,
+            _ => Duration::ZERO,
+        };
+        if let Ok(Some(signal)) = terminal.wait_for_end_signal(timeout) {
             end = Ok(End::Signal(signal));
         }
     }
-    if let Ok(End::Closed) = end {
+    if let Ok(End::Closed(_) | End::Refused(_)) = end {
         terminal.discard_input();
     }
-    // Before all that can take longer, and before the messages.
+    // Before all that can take longer, and before the messages. They would not begin at the left side
+    // otherwise.
     drop(terminal);
     match end {
         Ok(End::Left) => {
             crate::print_error(LEFT);
             ExitCode::SUCCESS
         }
+        Ok(End::LeftEarly) => {
+            crate::print_error(LEFT_EARLY);
+            ExitCode::SUCCESS
+        }
         Ok(End::Signal(signal)) => ended_by(signal),
-        Ok(End::Closed) => {
+        Ok(End::Refused(ConsoleError::InUse)) => failed(&format!(
+            "{socket:?}: another client uses the console\n\
+             hint: --take-over closes its connection"
+        )),
+        Ok(End::Refused(ConsoleError::Other(error))) => failed(&format!("{socket:?}: {error}")),
+        Ok(End::Closed(instance)) => {
             // The guest could write this too, so its output does not count.
-            let (text, code) = match client::fate(socket, &connection.instance) {
+            let (text, code) = match client::fate(socket, &instance) {
                 Fate::Ended => (ENDED, ExitCode::SUCCESS),
                 Fate::Continues => (CLOSED, ExitCode::FAILURE),
                 Fate::Unknown => (UNKNOWN, ExitCode::from(EXIT_UNKNOWN)),
@@ -168,8 +233,71 @@ fn ended_by(signal: libc::c_int) -> ExitCode {
     ExitCode::from(128 + signal as u8)
 }
 
+fn connect_and_work(
+    terminal: &mut Terminal,
+    open: impl FnOnce() -> Result<ConsoleConnection, ConsoleError> + Send + 'static,
+) -> io::Result<End> {
+    let mut input = Input::new();
+    let mut connection = match connect(terminal, &mut input, open)? {
+        Ok(connection) => connection,
+        Err(end) => return Ok(end),
+    };
+    let end = work(terminal, &mut input, &mut connection)?;
+    if let End::Closed(_) = end
+        && let Some(signal) = show_the_rest(terminal)?
+    {
+        return Ok(End::Signal(signal));
+    }
+    Ok(end)
+}
+
+/// Waits for the reply of the VMM. The user can leave during that time. What else the user types is
+/// for the guest, and waits in `input`.
+///
+/// If the user leaves, the thread that `open` runs in goes on until the process ends.
+fn connect(
+    terminal: &mut Terminal,
+    input: &mut Input,
+    open: impl FnOnce() -> Result<ConsoleConnection, ConsoleError> + Send + 'static,
+) -> io::Result<Result<ConsoleConnection, End>> {
+    let (done, sender) = io::pipe()?;
+    // The signals are blocked there too, so they arrive here.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "this process is a client, whose main thread has no list of system calls either"
+    )]
+    let thread = thread::Builder::new()
+        .name("connect".into())
+        .spawn(move || {
+            // Closed at the end, also by a panic.
+            let _sender = sender;
+            open()
+        })?;
+    loop {
+        let stream = Some((done.as_raw_fd(), libc::POLLIN));
+        let is_done = wait(terminal, stream, input.timeout())?;
+        if let Some(signal) = terminal.handle_signals()? {
+            return Ok(Err(End::Signal(signal)));
+        }
+        if input.read(terminal, true)? {
+            return Ok(Err(End::LeftEarly));
+        }
+        terminal.write()?;
+        if is_done {
+            return match thread.join() {
+                Ok(result) => Ok(result.map_err(End::Refused)),
+                Err(panic) => std::panic::resume_unwind(panic),
+            };
+        }
+    }
+}
+
 /// Passes everything on in both directions.
-fn work(terminal: &mut Terminal, connection: &mut ConsoleConnection) -> io::Result<End> {
+fn work(
+    terminal: &mut Terminal,
+    input: &mut Input,
+    connection: &mut ConsoleConnection,
+) -> io::Result<End> {
     let stream = &mut connection.stream;
     stream.set_nonblocking(true)?;
     notice(terminal, WELCOME);
@@ -179,78 +307,51 @@ fn work(terminal: &mut Terminal, connection: &mut ConsoleConnection) -> io::Resu
         notice(terminal, &format!("the VM is {state}"));
     }
     terminal.show(&std::mem::take(&mut connection.received));
-    let mut keys = Keys::new();
-    let mut waiting = Waiting::new();
     // The VMM can close the connection while there is output to read.
     let mut can_send = true;
-    let (mut typed, mut output) = ([0; 4096], [0; 16 << 10]);
-    let mut guest = Vec::new();
+    let mut output = [0; 16 << 10];
     loop {
         let wants_output = !terminal.is_full();
         let mut stream_events = 0;
         if wants_output {
             stream_events |= libc::POLLIN;
         }
-        if !waiting.bytes.is_empty() {
+        if !input.waiting.bytes.is_empty() {
             stream_events |= libc::POLLOUT;
         }
-        let now = Instant::now();
-        let timeouts = [keys.timeout(now), waiting.timeout(now)];
         wait(
             terminal,
             Some((stream.as_raw_fd(), stream_events)),
-            timeouts.into_iter().flatten().min(),
+            input.timeout(),
         )?;
         if let Some(signal) = terminal.handle_signals()? {
             return Ok(End::Signal(signal));
         }
 
         // Even if the guest reads nothing, because Ctrl+] can follow.
-        let empty_at = Instant::now();
-        match terminal.read(&mut typed) {
-            Ok(length) => {
-                let now = Instant::now();
-                guest.clear();
-                let wishes = keys.read(&typed[..length], now, &mut guest);
-                if wishes.leave {
-                    return Ok(End::Left);
-                }
-                if wishes.help {
-                    notice(terminal, &help(terminal.size()));
-                }
-                if can_send && waiting.add(&guest, now) {
-                    notice(terminal, TOO_MUCH);
-                }
-            }
-            Err(e) if is_temporary(&e) => {
-                if keys.handle_timeout(empty_at) {
-                    notice(terminal, &help(terminal.size()));
-                }
-                if waiting.handle_timeout(empty_at) {
-                    notice(terminal, ACCEPTED_AGAIN);
-                }
-            }
-            Err(e) => return Err(e),
+        if input.read(terminal, can_send)? {
+            return Ok(End::Left);
         }
 
-        if !waiting.bytes.is_empty() {
-            match stream.write(&waiting.bytes) {
-                Ok(length) => drop(waiting.bytes.drain(..length)),
+        if !input.waiting.bytes.is_empty() {
+            match stream.write(&input.waiting.bytes) {
+                Ok(length) => drop(input.waiting.bytes.drain(..length)),
                 Err(e) if is_temporary(&e) => {}
                 // What the VMM has sent before is still there to read.
                 Err(_) => {
                     can_send = false;
-                    waiting = Waiting::new();
+                    input.waiting = Waiting::new();
                 }
             }
         }
         if wants_output {
+            let closed = || Ok(End::Closed(connection.instance.clone()));
             match stream.read(&mut output) {
-                Ok(0) => return Ok(End::Closed),
+                Ok(0) => return closed(),
                 Ok(length) => terminal.show(&output[..length]),
                 Err(e) if is_temporary(&e) => {}
                 // The VMM has not read all input.
-                Err(e) if e.kind() == ErrorKind::ConnectionReset => return Ok(End::Closed),
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => return closed(),
                 Err(e) => return Err(e),
             }
         }
@@ -275,12 +376,12 @@ fn show_the_rest(terminal: &mut Terminal) -> io::Result<Option<libc::c_int>> {
 }
 
 /// Waits for a signal, for the terminal and for the connection. Without a connection, the input is
-/// not waited for.
+/// not waited for. Returns whether something has happened to the connection.
 fn wait(
     terminal: &Terminal,
     stream: Option<(libc::c_int, libc::c_short)>,
     timeout: Option<Duration>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     use std::os::fd::AsFd;
     let mut terminal_events = 0;
     if stream.is_some() {
@@ -310,10 +411,10 @@ fn wait(
     let result = unsafe { libc::poll(files.as_mut_ptr(), 3, timeout) };
     match result {
         -1 => Err(io::Error::last_os_error()).or_else(|e| match e.kind() {
-            ErrorKind::Interrupted => Ok(()),
+            ErrorKind::Interrupted => Ok(false),
             _ => Err(e),
         }),
-        _ => Ok(()),
+        _ => Ok(files[2].revents != 0),
     }
 }
 

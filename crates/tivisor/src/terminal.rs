@@ -218,6 +218,24 @@ impl Terminal {
         Ok(None)
     }
 
+    /// Waits for a signal that asks the process to end, also if the terminal is gone. `None` if there
+    /// was none during this time. Others have no effect.
+    pub fn wait_for_end_signal(&self, timeout: Duration) -> io::Result<Option<libc::c_int>> {
+        let end = Instant::now() + timeout;
+        loop {
+            while let Some(signal) = self.signals.next()? {
+                if ![libc::SIGTSTP, libc::SIGCONT].contains(&signal) {
+                    return Ok(Some(signal));
+                }
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            wait(&self.signals.file, libc::POLLIN, left);
+        }
+    }
+
     /// Reads what the user has typed. The kind of the error is `WouldBlock` if that is nothing, or
     /// if the shell uses the terminal now.
     pub fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {

@@ -12,6 +12,7 @@ use crate::api::server::MAX_LASTING;
 use crate::api::{Console, Vm};
 use crate::serial::{SerialInput, TestEnd};
 use crate::virtio::Signal;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const OPEN: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.OpenConsole","upgrade":true}"#;
 
@@ -285,6 +286,88 @@ fn the_input_of_a_client_that_is_gone_is_dropped() {
     }
 }
 
+/// Also if nobody comes after it.
+#[test]
+fn the_input_of_the_last_client_is_dropped() {
+    let (input, guest) = TestEnd::connected(0);
+    let console = Console::new(input.clone());
+    let _running = console.start(Signal::new().unwrap()).unwrap();
+    let client = console.grant(false, 0).unwrap();
+    assert_eq!(client.send(&[b'a'; 1000]), 1000);
+    // The thread may already have a copy of a piece.
+    thread::sleep(20 * MS);
+    drop(client);
+    guest.take_more(&input, 10_000);
+    // Long enough for all of it.
+    thread::sleep(200 * MS);
+    let received = guest.wait_for(0).len();
+    assert!(received <= 16, "{received}");
+}
+
+/// The guest writes just when the server has found nothing. Without a signal, the output would stop
+/// until the guest writes more.
+#[test]
+fn no_signal_is_lost_when_output_comes_while_the_server_looks() {
+    const ROUNDS: usize = 100_000;
+    let console = unconnected();
+    let signal = Signal::new().unwrap();
+    let _running = console.start(signal.clone()).unwrap();
+    let mut grant = console.grant(false, 0).unwrap();
+    let (added, taken) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
+    let pause = |count: usize| (0..count % 64).for_each(|_| std::hint::spin_loop());
+    let has_failed = &AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for round in 0..ROUNDS {
+                let mut tries = 0;
+                while taken.load(Ordering::Acquire) < round {
+                    if has_failed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    tries += 1;
+                    match tries < 1000 {
+                        true => std::hint::spin_loop(),
+                        false => thread::yield_now(),
+                    }
+                }
+                pause(round);
+                console.add_output(b"a");
+                added.store(round + 1, Ordering::Release);
+            }
+        });
+        let mut part = Vec::new();
+        for round in 0..ROUNDS {
+            pause(round / 64);
+            while grant.read(&mut part) == Output::Nothing {
+                loop {
+                    // Whoever has added it has also sent the signal before this is true.
+                    let was_added = added.load(Ordering::Acquire) > round;
+                    if waits_for(&signal, 100 * MS) {
+                        break;
+                    }
+                    has_failed.store(was_added, Ordering::Relaxed);
+                    assert!(!was_added, "in round {round}");
+                }
+            }
+            assert_eq!(part, b"a");
+            part.clear();
+            taken.store(round + 1, Ordering::Release);
+        }
+    });
+}
+
+/// Whether there is a signal during this time. Takes it.
+fn waits_for(signal: &Signal, time: Duration) -> bool {
+    let mut file = libc::pollfd {
+        fd: signal.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the pointer is valid for one entry.
+    unsafe { libc::poll(&mut file, 1, time.as_millis() as libc::c_int) };
+    has_signal(signal)
+}
+
 #[test]
 fn a_request_for_the_console_is_checked() {
     let ask = |request: &str| answer(request.as_bytes(), false);
@@ -526,6 +609,25 @@ fn what_follows_the_request_is_input() {
     }
     let expected = [&data[..], b"later"].concat();
     assert!(guest.wait_for(expected.len()) == expected);
+}
+
+/// The thread would otherwise use the CPU, because there is always something to read.
+#[test]
+fn a_client_whose_input_is_full_is_not_read() {
+    let console = unconnected();
+    let mut pair = connected(&console);
+    pair.send(&pattern(0..2 * INPUT));
+    let full = Next::Console {
+        reads: false,
+        writes: false,
+        until: None,
+    };
+    for taken in [INPUT, INPUT] {
+        assert_eq!(pair.work_on_console(), Ok(full));
+        let (client, ..) = console.next_piece().unwrap();
+        console.remove(client, taken);
+    }
+    assert_eq!(pair.work_on_console(), Ok(WAITS));
 }
 
 /// The thread would otherwise use the CPU, because the end is always readable.
