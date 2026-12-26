@@ -29,6 +29,12 @@ pub(crate) fn read_clocks(vm: &Vm, vcpus: &[VcpuClock]) -> (ClockState, ClockMom
     retry(|| vm.clocks(vcpus.to_vec())).unwrap()
 }
 
+/// The same for the only vCPU of a VM.
+pub(crate) fn read_clocks_of(vcpu: &Vcpu) -> ClockState {
+    let clocks = retry(|| read(vcpu.vm(), vec![vcpu.clock().unwrap()]));
+    clocks.unwrap().0
+}
+
 fn clocks<'a>(vm: &Vm, vcpus: impl IntoIterator<Item = &'a Vcpu>) -> ClockState {
     read_clocks(vm, &vcpu_clocks(vcpus)).0
 }
@@ -485,11 +491,12 @@ fn a_wrong_offset_is_found() {
     let frequency = vm.tsc_frequency().unwrap();
     let millisecond = u64::from(frequency.host_khz());
     let right = vcpus[1].tsc_offset().unwrap();
-    check_tsc(&vcpus[1], &frequency, right).unwrap();
+    let check = || retry(|| check_tsc(&vcpus[1], &frequency, right));
+    check().unwrap();
     for wrong in [millisecond, millisecond.wrapping_neg()] {
         vcpus[1].set_tsc_offset(right.wrapping_add(wrong)).unwrap();
         // KVM accepted the offset, but it is not the expected one.
-        let result = check_tsc(&vcpus[1], &frequency, right);
+        let result = check();
         let Err(ClockError::WrongTsc { vcpu: 1, cycles }) = result else {
             panic!("{result:?}");
         };

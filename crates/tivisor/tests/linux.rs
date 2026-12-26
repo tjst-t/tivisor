@@ -1841,7 +1841,11 @@ fn every_state_of_linux_can_be_restored() {
             // The host can be too busy, but not every time.
             let mut attempts = (0..100).map(|_| {
                 let vcpus = paused.on_each(|v| v.clock().unwrap()).unwrap();
-                controls.vm.clocks(vcpus)
+                let clocks = controls.vm.clocks(vcpus);
+                if let Err(ClockError::Imprecise { .. }) = clocks {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                clocks
             });
             let clocks = attempts.find(|c| !matches!(c, Err(ClockError::Imprecise { .. })));
             let (clocks, moment) = clocks.expect("the clocks can be read").unwrap();

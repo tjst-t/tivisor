@@ -763,7 +763,7 @@ pub(crate) fn set(
 }
 
 #[cfg(test)]
-pub(crate) use tests::{fail_readings, read_clocks};
+pub(crate) use tests::{fail_readings, read_clocks, read_clocks_of};
 
 #[cfg(test)]
 mod tests;

@@ -1042,7 +1042,7 @@ mod tests {
     use super::*;
     use crate::address_map::AddressMap;
     use crate::bus::{Bus, ConfigChange, DeviceBus};
-    use crate::clock::read_clocks;
+    use crate::clock::{read_clocks, read_clocks_of};
     use crate::control::Control;
     use crate::host::Host;
     use crate::saved::VcpuConfiguration;
@@ -1089,8 +1089,7 @@ mod tests {
 
     /// For tests in which the clocks do not matter.
     fn with_new_clocks(prepared: PreparedVcpus) -> TimedVcpus {
-        let vcpu = &prepared.0[0].vcpu;
-        let (state, _) = clock::read(vcpu.vm(), vec![vcpu.clock().unwrap()]).unwrap();
+        let state = read_clocks_of(&prepared.0[0].vcpu);
         prepared.set_clocks(&state, Duration::ZERO).unwrap()
     }
 
