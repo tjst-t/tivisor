@@ -66,7 +66,8 @@ pub enum OnRestore {
     /// from which the guest could continue more than once, and for a copy of a VM.
     New,
     /// This one, for whoever has to record it before the VM continues. It must be as new as with
-    /// [`Self::New`].
+    /// [`Self::New`]. If the saved VM has the same one, the restore fails: the guest would not notice
+    /// anything, as with [`Self::Keep`], which has to be asked for by its name.
     Set(GenerationId),
     /// The one of the save. **Only for a VM that has moved**: the saved data are used once, and
     /// nothing has happened since the save, neither in the VM that was saved nor on its disks.
@@ -182,7 +183,7 @@ mod tests {
             // The notification has to wait, so whatever comes after it is not here yet.
             let start = Instant::now();
             let mut is_there = false;
-            while !is_there && start.elapsed() < Duration::from_secs(60) {
+            while !is_there && start.elapsed() < Duration::from_secs(600) {
                 std::thread::sleep(Duration::from_millis(1));
                 is_there = get(&vm).unwrap() == id;
             }

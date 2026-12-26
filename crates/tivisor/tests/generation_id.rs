@@ -10,9 +10,7 @@ use tivisor::clock::GuestTime;
 use tivisor::control::Event;
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
-use tivisor::machine::{
-    BootSource, Config, End, Machine, MachineError, MachineHandle, SavedVm, VmState,
-};
+use tivisor::machine::{BootSource, Config, End, Machine, MachineError, MachineHandle, SavedVm};
 use tivisor::save::SaveFiles;
 use tivisor::saved::SavedState;
 use tivisor::topology::Topology;
@@ -132,8 +130,9 @@ impl Guest {
             };
             Machine::restore(host(), config, saved, &|| false).unwrap()
         });
+        // It is running before that, but the power button does not work yet.
         let start = Instant::now();
-        while guest.handle.state() != VmState::Running {
+        while !guest.handle.has_started() {
             assert!(start.elapsed() < TIMEOUT, "the VM does not start");
             thread::sleep(Duration::from_millis(1));
         }

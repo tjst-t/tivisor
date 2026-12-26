@@ -191,6 +191,9 @@ pub enum VmNotRestored {
     Canceled,
     /// The host has no random numbers for a new VM Generation ID.
     Random(io::Error),
+    /// [`OnRestore::Set`] has the value that the saved RAM has already, so the guest would not
+    /// notice that it was restored.
+    SameGenerationId(GenerationId),
     /// The RAM could not be read.
     Ram(RamFileError),
     /// The clocks could not be set, or the guest cannot have the frequency of its TSC here.
@@ -226,6 +229,11 @@ impl fmt::Display for VmNotRestored {
             Self::Vm(e) => e.fmt(f),
             Self::Canceled => write!(f, "the restore was canceled"),
             Self::Random(e) => write!(f, "cannot create a VM Generation ID: {e}"),
+            Self::SameGenerationId(id) => write!(
+                f,
+                "the saved VM already has the VM Generation ID {id}, so the guest would not notice \
+                 that it was restored"
+            ),
             Self::Ram(e) => e.fmt(f),
             Self::Clocks(e) => e.fmt(f),
             Self::Vcpus(e) => e.fmt(f),
@@ -247,7 +255,10 @@ impl fmt::Display for VmNotRestored {
 impl Error for VmNotRestored {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::TooMuchRam { .. } | Self::Canceled | Self::OtherDevice { .. } => None,
+            Self::TooMuchRam { .. }
+            | Self::Canceled
+            | Self::SameGenerationId(_)
+            | Self::OtherDevice { .. } => None,
             Self::Vm(e) => Some(e),
             Self::Random(e) => Some(e),
             Self::Ram(e) => Some(e),
@@ -528,6 +539,9 @@ impl PreparedVm {
         // another attempt comes here too.
         let new_id = match config.generation_id {
             OnRestore::New => Some(GenerationId::random().map_err(VmNotRestored::Random)?),
+            OnRestore::Set(id) if vmgenid::get(&vm)? == id => {
+                return Err(VmNotRestored::SameGenerationId(id));
+            }
             OnRestore::Set(id) => Some(id),
             OnRestore::Keep => None,
         };

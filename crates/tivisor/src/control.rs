@@ -291,12 +291,14 @@ pub enum Event {
     /// The VM has another VM Generation ID (S-A7) than before: it is a new VM and
     /// [`Config::generation_id`](crate::machine::Config::generation_id) had none, it was restored
     /// ([`SavedVm::generation_id`](crate::machine::SavedVm::generation_id)), or somebody has called
-    /// [`MachineHandle::change_generation_id`](crate::machine::MachineHandle::change_generation_id).
+    /// [`MachineHandle::change_generation_id`].
     ///
     /// Whoever starts the VM again later has to keep this, and to give it to the VM then. For a new
     /// or restored VM, this is right before the first [`Self::Started`]. The guest executes nothing
     /// before the function that receives this event has returned, so the value can be stored
-    /// first.
+    /// first. After [`MachineHandle::change_generation_id`], the guest does not wait for this.
+    ///
+    /// [`MachineHandle::change_generation_id`]: crate::machine::MachineHandle::change_generation_id
     NewGenerationId(GenerationId),
     /// The guest enabled a BAR that has not responded for a second, because its address
     /// is not possible or another BAR is there.
@@ -524,6 +526,8 @@ pub(crate) struct Limits {
     last_failures: Option<ReportedFailures>,
     /// Whether the events say that the VM is paused.
     is_paused: bool,
+    /// The value of the last [`Event::NewGenerationId`].
+    generation_id: Option<GenerationId>,
 }
 
 impl Limits {
@@ -549,6 +553,7 @@ impl Limits {
             pause_event: false,
             last_failures: None,
             is_paused: false,
+            generation_id: None,
         }
     }
 
@@ -655,9 +660,22 @@ impl Limits {
                 }
                 event
             }
+            Event::NewGenerationId(id) => {
+                self.generation_id = Some(id);
+                event
+            }
             event => event,
         };
         self.send(event);
+    }
+
+    /// Reports the VM Generation ID after the VM has ended, unless [`Event::NewGenerationId`] had
+    /// it already. The control thread ignores what waits for it when it ends, but the next VM has
+    /// this value, and whoever stores it would keep an old one.
+    pub(crate) fn report_generation_id(&mut self, id: GenerationId) {
+        if self.generation_id != Some(id) {
+            self.report_state(Event::NewGenerationId(id));
+        }
     }
 
     /// No VM runs any more until the operator starts one, so none is paused.

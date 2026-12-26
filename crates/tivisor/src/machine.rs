@@ -1700,15 +1700,22 @@ impl MachineHandle {
         state.has_generation_id.then_some(state.id.value)
     }
 
-    /// Gives the VM another VM Generation ID and tells the guest, for example because its disks
-    /// were set back. Later resets keep it. This does not wait. A paused guest notices it after
-    /// [`Self::resume`].
+    /// Gives the VM another VM Generation ID and tells the guest. Later resets keep it.
+    ///
+    /// This is for a VM that exists already when something of it goes back to an earlier time, for
+    /// example when the storage sets its disks back while it is paused. Restored VMs get their value
+    /// from [`SavedVm::generation_id`]. The value must be new: a guest that knows it does nothing.
+    /// The one that the VM has already is no error, so that whoever is not sure can call this again.
+    ///
+    /// This does not wait. A paused guest notices it after [`Self::resume`].
     ///
     /// The errors are [`OperationError::NotAllowed`] if there is no VM, or if its guest cannot find
     /// the value ([`Self::generation_id`]), [`OperationError::Ended`], and [`OperationError::Busy`]
     /// while the VM is saved, starts, or is reset. Nothing has changed then.
     ///
-    /// After a success, there is an [`Event::NewGenerationId`], unless the VM ends at the same time.
+    /// After a success, there is an [`Event::NewGenerationId`], also if the VM is reset or ends at the
+    /// same time. After several changes, it can then be only one for the last of them. The guest does
+    /// not wait for it, so whoever has to store the value first does that before this call.
     pub fn change_generation_id(&self, id: GenerationId) -> Result<(), OperationError> {
         let mut state = self.0.lock();
         let now = state.vm_state();
@@ -1727,7 +1734,8 @@ impl MachineHandle {
         changed.expect("a VM that has the value has RAM there");
         state.id = MachineId {
             value: id,
-            is_unannounced: false,
+            // The event can get lost if the guest asks for a reset now. `run_threads` looks at that.
+            is_unannounced: true,
         };
         if let Some(vcpus) = state.announced_vcpus() {
             vcpus.send_event(Event::NewGenerationId(id));
@@ -2010,7 +2018,11 @@ impl Machine {
         let id = MachineId {
             value: match config.generation_id {
                 Some(id) => id,
-                None => GenerationId::random().map_err(MachineError::Random)?,
+                None if plan.boot.has_generation_id() => {
+                    GenerationId::random().map_err(MachineError::Random)?
+                }
+                // Nobody sees it.
+                None => GenerationId::from_bytes([0; 16]),
             },
             is_unannounced: config.generation_id.is_none() && plan.boot.has_generation_id(),
         };
@@ -2526,6 +2538,14 @@ impl Machine {
         self.shared.changed.notify_all();
         let (control, mut limits, io) = control.run_and_keep_limits();
         self.shared.set_phase(Phase::Ending);
+        // Nobody can change it any more until the next VM is there.
+        let id = {
+            let mut state = self.shared.lock();
+            std::mem::take(&mut state.id.is_unannounced).then_some(state.id.value)
+        };
+        if let Some(id) = id {
+            limits.report_generation_id(id);
+        }
         let signals = threads.handle();
         let result = match threads.end(ending.time_left(Instant::now())) {
             Ok(ended) => Ok(VmEnd {

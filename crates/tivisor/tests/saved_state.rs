@@ -661,15 +661,13 @@ fn other_versions_are_named() {
         }
     );
     assert!(error.to_string().contains("version 1"), "{error}");
-    let error = changed(14, 4);
-    assert_eq!(
-        error,
-        FormatError::Machine {
-            kind: 1,
-            version: 4
-        }
-    );
-    assert!(error.to_string().contains("version 4"), "{error}");
+    // Older ones have other ACPI tables, and newer ones are unknown.
+    for version in [1, 2, 4] {
+        let error = changed(14, version);
+        assert_eq!(error, FormatError::Machine { kind: 1, version });
+        let version = format!("version {version} of machine type 1");
+        assert!(error.to_string().contains(&version), "{error}");
+    }
     let error = changed(42, 5);
     assert_eq!(
         error,

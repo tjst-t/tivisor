@@ -4,8 +4,8 @@ use std::fs::File;
 use std::sync::mpsc::{Receiver, channel};
 
 use super::hook::{self, Point};
-use super::pause::{assert_requested, run, wait_until};
-use super::restore::{Text, letters_config, memory_file, run_with};
+use super::pause::{assert_requested, image_with, run, wait_until};
+use super::restore::{Text, ended, letters_config, memory_file, paused_during_the_start, run_with};
 use super::*;
 use crate::clock::GuestTime;
 use crate::save::{SaveError, SaveFiles};
@@ -101,6 +101,109 @@ fn a_save_and_a_change_exclude_each_other() {
     assert_requested(&result);
     let ids: Vec<_> = ids.try_iter().collect();
     assert_eq!(ids, [(0, id(2)), (0, id(3))]);
+
+    // Also if the restore itself changes nothing.
+    for (choice, new) in [(OnRestore::Keep, id(2)), (OnRestore::Set(id(4)), id(4))] {
+        assert_eq!(seen_at_restore(&files, choice), (new, true), "{choice:?}");
+    }
+}
+
+/// What a guest finds that is restored and has not executed anything yet.
+fn seen_at_restore([state, ram]: &[File; 2], generation_id: OnRestore) -> (GenerationId, bool) {
+    let text = Text::default();
+    let saved = SavedVm {
+        state: SavedState::read_from_file(state).unwrap(),
+        ram,
+        generation_id,
+        waits: false,
+        time: GuestTime::Saved,
+    };
+    let host = Host::open().unwrap();
+    let machine = Machine::restore(host, letters_config(&text), saved, &|| false).unwrap();
+    let handle = machine.handle();
+    let result = paused_during_the_start(machine);
+    let seen = seen_by_guest(&handle);
+    assert_eq!(text.len(), 0);
+    handle.end();
+    ended(&result);
+    seen
+}
+
+/// A guest that runs before the notification could use the same random numbers as another one.
+#[test]
+fn a_restored_guest_is_told_before_it_runs() {
+    let (machine, text, _ids) = running(Some(id(1)));
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the guest runs", || text.len() > 10);
+    let files = [memory_file(), memory_file()];
+    save(&handle, &files).unwrap();
+    handle.end();
+    assert_requested(&result);
+    let (new, is_told) = seen_at_restore(&files, OnRestore::New);
+    assert!(is_told);
+    assert_ne!(new, id(1));
+    // There is nothing to tell.
+    assert_eq!(seen_at_restore(&files, OnRestore::Keep), (id(1), false));
+}
+
+// Resets the VM when the first byte of the VM Generation ID changes from 1 to 2, and waits
+// otherwise. Prints a letter when it has seen the 1. The next VM has 2 from the beginning.
+machine_code!(
+    resets_at_a_change,
+    "1: cmp byte ptr [0xdf010], 1",
+    "jne 1b",
+    "mov dx, 0x3f8",
+    "mov al, 0x41",
+    "out dx, al",
+    "2: cmp byte ptr [0xdf010], 2",
+    "jne 2b",
+    "mov dx, 0xcf9",
+    "mov al, 6",
+    "out dx, al",
+    "3: hlt",
+    "jmp 3b",
+);
+
+/// The next VM has the new value, so whoever stores it must learn of it.
+#[test]
+fn the_event_is_not_lost_when_the_guest_resets_the_vm() {
+    let mut config = config(&image_with(resets_at_a_change()), b"");
+    let text = Text::default();
+    config.serial = Box::new(text.clone());
+    config.generation_id = Some(id(1));
+    let ids = new_ids(&mut config);
+    let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the guest has seen the first value", || text.len() == 1);
+    let (source, ending) = {
+        let state = handle.0.lock();
+        let Phase::Running { source, .. } = &state.phase else {
+            panic!("there is no VM");
+        };
+        let progress = state.progress.as_ref().unwrap();
+        (Arc::clone(source), Arc::clone(&progress.ending))
+    };
+    thread::scope(|scope| {
+        // The change is accepted, but not complete. The guest sees the value and asks for the
+        // reset, so nobody handles the event.
+        let hold = source.power.hold();
+        let change = scope.spawn(|| handle.change_generation_id(id(2)));
+        wait_until("the control thread ends", || ending.control().is_some());
+        drop(hold);
+        assert_eq!(change.join().unwrap(), Ok(()));
+    });
+    drop(source);
+    wait_until("the next VM runs", || {
+        let status = handle.status();
+        status.boot == 1 && !status.vcpus.is_empty()
+    });
+    assert_eq!(seen_by_guest(&handle), (id(2), false));
+    assert_eq!(ids.try_iter().collect::<Vec<_>>(), [(0, id(2))]);
+    handle.end();
+    assert_requested(&result);
+    assert_eq!(ids.try_iter().count(), 0);
 }
 
 /// Two at the same time could leave a mixture of both values.
@@ -123,7 +226,13 @@ fn a_change_waits_for_another_one() {
         let first = scope.spawn(|| handle.change_generation_id(id(2)));
         let value = || vmgenid::get(&source.vm).unwrap();
         wait_until("the first change has begun", || value() == id(2));
-        let second = scope.spawn(|| handle.change_generation_id(id(3)));
+        let (sender, begins) = channel();
+        let change = &handle;
+        let second = scope.spawn(move || {
+            sender.send(()).unwrap();
+            change.change_generation_id(id(3))
+        });
+        begins.recv().unwrap();
         // Nothing is expected here, so a slow host cannot make this fail.
         thread::sleep(Duration::from_millis(200));
         let seen = value();
@@ -238,6 +347,21 @@ fn each_attempt_to_restore_has_another_value() {
     }
     assert_eq!(attempt(OnRestore::Keep, false).0, id(1));
     assert_eq!(attempt(OnRestore::Set(id(5)), false).0, id(5));
+
+    // The guest would not notice this one, and the caller does not know that.
+    let mut config = letters_config(&Text::default());
+    config.add_devices = Box::new(|_, _, _| panic!("the value is wrong"));
+    let saved = SavedVm {
+        state: state.clone(),
+        ram: &files[1],
+        generation_id: OnRestore::Set(id(1)),
+        waits: true,
+        time: GuestTime::Saved,
+    };
+    let error = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains(&id(1).to_string()), "{text}");
+    assert!(text.contains("would not notice"), "{text}");
 
     // Until it continues, nobody else can decide something else.
     let machine = machine.unwrap();

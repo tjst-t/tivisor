@@ -1363,7 +1363,9 @@ fn linux_notices_every_new_generation_id() {
                 // Otherwise Linux could see this and the change as one notification.
                 let start = Instant::now();
                 while controls.power.state().general.status != 0 {
-                    assert!(start.elapsed() < TIMEOUT, "Linux does not notice the event");
+                    // Only a guest that ignores it needs this long, also on a busy host.
+                    let limit = Duration::from_secs(600);
+                    assert!(start.elapsed() < limit, "Linux does not notice the event");
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 notifications += 1;

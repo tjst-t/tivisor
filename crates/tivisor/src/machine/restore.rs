@@ -143,10 +143,9 @@ impl Machine {
     /// the identity of the saved data, also after each reset.
     ///
     /// [`Self::run`] sends [`Event::Restored`], [`Event::NewGenerationId`] if there is a new one, and
-    /// [`Event::Started`] when the VM continues. If
-    /// that fails, [`Self::run`] returns [`MachineError::NotRestored`] at once, whatever
-    /// [`Config::failure_timeout`] is: a reset would lose what the guest did before the save. The
-    /// saved data can then be restored again.
+    /// [`Event::Started`] when the VM continues. If that fails, [`Self::run`] returns
+    /// [`MachineError::NotRestored`] at once, whatever [`Config::failure_timeout`] is: a reset would
+    /// lose what the guest did before the save. The saved data can then be restored again.
     ///
     /// Gives up with [`VmNotRestored::Canceled`] when `canceled` returns true, which is asked again
     /// and again until the RAM is complete.
