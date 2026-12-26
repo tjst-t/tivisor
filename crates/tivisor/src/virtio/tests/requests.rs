@@ -760,7 +760,7 @@ fn lone_disk() -> (Arc<VirtioPci>, Arc<DiskState>) {
     lone_disk_with(&DeviceThread::new().unwrap())
 }
 
-fn lone_disk_with(thread: &Arc<DeviceThread>) -> (Arc<VirtioPci>, Arc<DiskState>) {
+pub(super) fn lone_disk_with(thread: &Arc<DeviceThread>) -> (Arc<VirtioPci>, Arc<DiskState>) {
     let ((description, create), state) = Disk::device();
     let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
     let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());

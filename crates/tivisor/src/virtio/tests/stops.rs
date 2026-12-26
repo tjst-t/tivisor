@@ -4,10 +4,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{Receiver, channel};
 
-use super::requests::LoneDisk;
+use super::requests::{LoneDisk, lone_disk_with};
 use super::*;
 use crate::devices::{NotStopped, StoppedDevices, Unfinished};
-use crate::host_work::{StopCompletion, StopResult};
+use crate::host_work::{HostWork, StopCompletion, StopResult, Wake};
 use crate::pci::PciFunction;
 use crate::virtqueue::{Position, QueueState, Random};
 
@@ -921,6 +921,73 @@ fn a_stop_does_not_extend_a_wait_for_io() {
         ..QueueState::default()
     };
     assert_eq!(states, [Some(expected), None]);
+}
+
+/// The last I/O ends just when a stop looks for it. Whoever learns that the device has stopped
+/// can rely on it that the end of the I/O was reported for the vCPUs that wait for it.
+#[test]
+fn a_stop_is_complete_only_after_the_waits_for_io() {
+    /// Notes whether the stop was complete when a vCPU was told to continue.
+    struct Vcpu {
+        stopped: Mutex<Receiver<(u8, StopResult)>>,
+        came_first: AtomicBool,
+    }
+    impl Wake for Vcpu {
+        fn wake(&self) {
+            let is_empty = self.stopped.lock().unwrap().try_recv().is_err();
+            self.came_first.store(is_empty, Ordering::SeqCst);
+        }
+    }
+
+    for (is_reset, ends_later) in [(false, false), (false, true), (true, false), (true, true)] {
+        // The thread is busy with another device, so it does not do what is missing.
+        let thread = DeviceThread::new().unwrap();
+        let other = LoneDisk::from(lone_disk_with(&thread));
+        let mut disk = LoneDisk::from(lone_disk_with(&thread));
+        disk.begin_request();
+        let blocked = other.state.waiting.lock().unwrap();
+        let turns = other.state.turns.load(Ordering::SeqCst);
+        other.add_request(0);
+        wait_until("the other device", || {
+            other.state.turns.load(Ordering::SeqCst) > turns
+        });
+
+        let (sender, stopped) = channel();
+        let vcpu = Arc::new(Vcpu {
+            stopped: Mutex::new(stopped),
+            came_first: AtomicBool::new(false),
+        });
+        disk.work = HostWork::new(Arc::<Vcpu>::downgrade(&vcpu) as _);
+        if is_reset {
+            assert!(disk.write(common::STATUS, &[0]));
+            disk.apply_registers();
+        } else {
+            disk.stop();
+        }
+        let io = disk.device.io_for_test();
+        let end_io = || {
+            let state = Arc::clone(&disk.state);
+            io.before_next_look_for_test(move || state.finish_one());
+        };
+        if !ends_later {
+            end_io();
+        }
+        disk.device.stop(StopCompletion::new(SLOT, sender));
+        if ends_later {
+            assert!(!disk.work.io[0].is_done());
+            end_io();
+            disk.device.run_for_test();
+        }
+        assert!(disk.work.io[0].is_done(), "the vCPU still waits");
+        assert!(vcpu.came_first.load(Ordering::SeqCst), "the order is wrong");
+        let stopped = vcpu.stopped.lock().unwrap().try_recv();
+        assert_eq!(stopped.unwrap().1, StopResult::Stopped);
+        // The reset waited for the I/O too.
+        let mut status = [0];
+        disk.device.bar_read(pci::BAR, common::STATUS, &mut status);
+        assert_eq!(status == [0], is_reset, "{status:?}");
+        drop(blocked);
+    }
 }
 
 /// The operator changes the device while it is saved. The driver sees that afterwards.

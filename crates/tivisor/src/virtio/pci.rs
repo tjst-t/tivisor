@@ -640,11 +640,15 @@ impl Core {
         self.finish_stop(engine);
     }
 
-    /// Completes a stop if no I/O is in flight and nothing else changes on the host.
+    /// Completes a stop if no I/O is in flight and nothing else changes on the host. Before
+    /// that, this completes everything that waits for the end of I/O (S-Q9).
     fn finish_stop(&self, engine: &mut Engine) {
         if !matches!(engine.pause, Pause::Stopping(_)) || self.io.has_work() {
             return;
         }
+        // The last I/O can have ended after the caller has done this. Without the lock of the
+        // engine, no other can begin and nobody can begin to wait, so nobody waits after this.
+        self.finish_io(engine);
         if matches!(engine.state, State::Running) {
             let queues = &mut engine.queues;
             let mut result = self.return_ended(queues);

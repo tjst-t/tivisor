@@ -63,6 +63,9 @@ struct Shared {
     /// See [`IoTracker::failed_io`].
     failed: Mutex<Option<FailedIo>>,
     signal: Signal,
+    /// See [`IoTracker::before_next_look_for_test`].
+    #[cfg(test)]
+    before_look: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Knows the I/O of a device, and who waits for its end.
@@ -91,6 +94,8 @@ impl IoTracker {
             state: Mutex::new(state),
             failed: Mutex::default(),
             signal,
+            #[cfg(test)]
+            before_look: Mutex::default(),
         }))
     }
 
@@ -141,6 +146,11 @@ impl IoTracker {
 
     /// Whether the device still changes something on the host, for a request or for itself.
     pub(super) fn has_work(&self) -> bool {
+        #[cfg(test)]
+        {
+            let act = self.0.before_look.lock().unwrap().take();
+            act.into_iter().for_each(|act| act());
+        }
         let state = self.lock();
         !state.in_flight.is_empty() || !state.host_work.is_empty()
     }
@@ -179,6 +189,12 @@ impl IoTracker {
     /// Notes whether somebody waits until the device has stopped.
     pub(super) fn set_stopping(&self, stopping: bool) {
         self.lock().stopping = stopping;
+    }
+
+    /// Calls `act` once, right before a stop of the device looks whether it has work.
+    #[cfg(test)]
+    pub(super) fn before_next_look_for_test(&self, act: impl FnOnce() + Send + 'static) {
+        *self.0.before_look.lock().unwrap() = Some(Box::new(act));
     }
 
     /// Whether the I/O should end soon ([`Steps::continues`]).
