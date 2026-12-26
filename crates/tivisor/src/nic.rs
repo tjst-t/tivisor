@@ -49,8 +49,9 @@ impl NicArgument {
         })
     }
 
-    /// Opens the tap, which must exist. The error is a message for the user.
-    pub fn open(&self, limit: OffloadLimit) -> Result<Nic, String> {
+    /// Opens the tap, which must exist. For a VM that is restored, this does not change the tap. The
+    /// error is a message for the user.
+    pub fn open(&self, limit: OffloadLimit, is_restored: bool) -> Result<Nic, String> {
         let name = &self.name;
         let failed =
             |e: &dyn fmt::Display| format!("cannot use the network interface {name:?}: {e}");
@@ -65,7 +66,11 @@ impl NicArgument {
             _ => failed(&e),
         })?;
         let options = NicOptions { mac: self.mac, mtu };
-        Nic::new(tap, options, limit).map_err(|e| failed(&e))
+        let new = match is_restored {
+            true => Nic::for_restore,
+            false => Nic::new,
+        };
+        new(tap, options, limit).map_err(|e| failed(&e))
     }
 }
 
@@ -255,7 +260,7 @@ mod tests {
         let error = |name| {
             let value = format!("{name},52:54:00:12:34:56");
             let argument = NicArgument::parse(&value).unwrap();
-            argument.open(OffloadLimit::new()).unwrap_err()
+            argument.open(OffloadLimit::new(), false).unwrap_err()
         };
         let missing = error("tivisor-missing");
         assert!(missing.contains("hint: create it"), "{missing}");

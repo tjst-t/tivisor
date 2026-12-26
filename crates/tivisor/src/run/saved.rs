@@ -1,0 +1,325 @@
+//! What `tivisor restore` does differently from `tivisor run`: the VM comes from saved data.
+
+use std::ffi::OsString;
+use std::fmt::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tivisor::clock::{ClockError, GuestTime, LONG_STOP};
+use tivisor::host::Host;
+use tivisor::linux::BootError;
+use tivisor::machine::MachineError;
+use tivisor::restore::{Restored, VmNotRestored};
+use tivisor::saved::{Configuration, DeviceKind, RamFileError, SavedState};
+use tivisor::vm::{RamAllocation, VmError};
+use tivisor::vmgenid::OnRestore;
+
+use super::{RNG_SLOT, number};
+use crate::saved_files::{STATE, SavedFiles};
+
+/// How [`MachineError::NotRestored`] begins. The messages here have the same beginning, so it is
+/// removed.
+const NOT_RESTORED: &str = "cannot restore the VM: ";
+
+/// Follows an error that has left the saved data as useful as before. That does not mean that another
+/// attempt succeeds. It is only about this process, because an earlier one can have used the data.
+pub(super) const NOTHING_CHANGED: &str = "this attempt has not run the guest, and has changed \
+                                          nothing in the saved data and on the disks";
+/// Follows every other error.
+pub(super) const DO_NOT_REPEAT: &str = "do not restore the same saved data again: the guest or its \
+                                        devices may have changed the disks since then";
+
+/// The arguments that only `restore` has.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SavedArguments {
+    pub(super) directory: PathBuf,
+    /// Bytes. Without it, the limit is the memory that the host has available.
+    pub(super) max_ram: Option<u64>,
+    pub(super) time: GuestTime,
+    pub(super) keeps_generation_id: bool,
+}
+
+/// The values of these arguments, as they are on the command line.
+pub(super) struct Values {
+    pub(super) directory: Option<OsString>,
+    pub(super) max_memory: Option<OsString>,
+    pub(super) time: Option<OsString>,
+    pub(super) max_stopped: Option<OsString>,
+    pub(super) generation_id: Option<OsString>,
+}
+
+impl SavedArguments {
+    /// The error is a message for the user.
+    pub(super) fn new(values: Values) -> Result<Self, String> {
+        let Values {
+            directory,
+            max_memory,
+            time,
+            max_stopped,
+            generation_id,
+        } = values;
+        let max_ram = max_memory
+            .map(|value| {
+                let name = "--max-memory-mib";
+                let mib = number(&value, name)?;
+                mib.checked_mul(1 << 20)
+                    .ok_or(format!("{name} {mib} is too large"))
+            })
+            .transpose()?;
+        let is_real = match time {
+            None => false,
+            Some(value) if value == "saved" => false,
+            Some(value) if value == "real" => true,
+            Some(value) => return Err(format!("--time is saved or real, not {value:?}")),
+        };
+        let max_stopped = max_stopped
+            .map(|value| number(&value, "--max-stopped-seconds"))
+            .transpose()?;
+        let time = match (is_real, max_stopped) {
+            (false, None) => GuestTime::Saved,
+            (false, Some(_)) => {
+                return Err(
+                    "--max-stopped-seconds needs --time real; otherwise the time of the \
+                            guest does not go on"
+                        .into(),
+                );
+            }
+            (true, None) => GuestTime::REAL,
+            (true, Some(seconds)) => GuestTime::Real {
+                max: Duration::from_secs(seconds),
+            },
+        };
+        let keeps_generation_id = match generation_id {
+            None => false,
+            Some(value) if value == "new" => false,
+            Some(value) if value == "keep" => true,
+            Some(value) => return Err(format!("--generation-id is new or keep, not {value:?}")),
+        };
+        Ok(Self {
+            directory: directory
+                .filter(|directory| !directory.is_empty())
+                .ok_or("the directory with the saved VM is missing")?
+                .into(),
+            max_ram,
+            time,
+            keeps_generation_id,
+        })
+    }
+
+    pub(super) fn generation_id(&self) -> OnRestore {
+        match self.keeps_generation_id {
+            true => OnRestore::Keep,
+            false => OnRestore::New,
+        }
+    }
+
+    /// The limit for the RAM of the VM. The error is a message for the user.
+    ///
+    /// This only finds damaged data and mistakes early. It does not promise that the memory is
+    /// enough.
+    pub(super) fn ram_limit(&self, host: &Host) -> Result<RamLimit, String> {
+        Ok(match self.max_ram {
+            Some(bytes) => RamLimit {
+                bytes,
+                is_chosen: true,
+            },
+            None => RamLimit {
+                bytes: host.available_memory().map_err(|e| {
+                    format!(
+                        "cannot find out from /proc/meminfo how much memory the host has \
+                         available: {e}\nhint: set the largest RAM for the VM with \
+                         --max-memory-mib"
+                    )
+                })?,
+                is_chosen: false,
+            },
+        })
+    }
+}
+
+/// The largest RAM that the saved VM may have.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RamLimit {
+    pub(super) bytes: u64,
+    /// The user has set it.
+    is_chosen: bool,
+}
+
+impl RamLimit {
+    fn check(self, ram: u64) -> Result<(), String> {
+        if ram <= self.bytes {
+            return Ok(());
+        }
+        let (limit, hint) = if self.is_chosen {
+            ("--max-memory-mib allows", "increase --max-memory-mib")
+        } else {
+            (
+                "the host has available",
+                "if the saved data are from a VM of this size, stop something else, or allow it \
+                 with --max-memory-mib",
+            )
+        };
+        Err(format!(
+            "the saved VM has {} of RAM, but {limit} only {}\nhint: {hint}",
+            size(ram),
+            size(self.bytes)
+        ))
+    }
+}
+
+/// The RAM always consists of whole pages, and the kernel also counts in KiB.
+fn size(bytes: u64) -> String {
+    match bytes % (1 << 20) {
+        0 => format!("{} MiB", bytes >> 20),
+        _ => format!("{} KiB", bytes >> 10),
+    }
+}
+
+/// Reads the state, and compares it with what this process has for the VM. The error is a message
+/// for the user. A restricted process can do this.
+pub(super) fn read_state(
+    files: &SavedFiles,
+    limit: RamLimit,
+    disk_slots: &[u8],
+    nic_slots: &[u8],
+) -> Result<SavedState, String> {
+    let state = SavedState::read_from_file(&files.state)
+        .map_err(|e| format!("the file {STATE:?} of the saved VM is not usable: {e}"))?;
+    let configuration = &state.contents.configuration;
+    limit.check(configuration.ram())?;
+    check_devices(configuration, disk_slots, nic_slots)?;
+    Ok(state)
+}
+
+/// The library would find the same, but only one device after the other.
+fn check_devices(
+    configuration: &Configuration,
+    disk_slots: &[u8],
+    nic_slots: &[u8],
+) -> Result<(), String> {
+    let saved = configuration.devices.iter();
+    let mut saved: Vec<_> = saved.map(|device| (device.slot, device.kind)).collect();
+    let of_kind = |slots: &[u8], kind| slots.iter().map(move |&slot| (slot, kind)).collect();
+    let [disks, nics]: [Vec<_>; 2] = [
+        of_kind(disk_slots, DeviceKind::VirtioDisk),
+        of_kind(nic_slots, DeviceKind::VirtioNic),
+    ];
+    let mut given = vec![(RNG_SLOT, DeviceKind::VirtioRng)];
+    given.extend(disks.into_iter().chain(nics));
+    for devices in [&mut saved, &mut given] {
+        devices.sort_by_key(|&(slot, _)| slot);
+    }
+    if saved == given {
+        return Ok(());
+    }
+    let count = |devices: &[(u8, DeviceKind)]| {
+        let of = |kind| devices.iter().filter(|&&(_, k)| k == kind).count();
+        (of(DeviceKind::VirtioDisk), of(DeviceKind::VirtioNic))
+    };
+    let text = |(disks, nics)| format!("{disks} disks and {nics} network interfaces");
+    let [saved, given] = [&saved, &given].map(|devices| count(devices));
+    if saved == given {
+        return Err(
+            "the saved VM has its devices in other PCI slots than the VMs of this command".into(),
+        );
+    }
+    Err(format!(
+        "the saved VM has {}, but the arguments have {}\nhint: {DEVICES_ADVICE}",
+        text(saved),
+        text(given)
+    ))
+}
+
+const DEVICES_ADVICE: &str = "give the same --disk, --read-only-disk and --nic, in the same order, \
+                              as for the saved VM";
+
+/// The error, with what the user can change if it does not say that.
+pub(super) fn describe(error: &MachineError, allocation: RamAllocation) -> String {
+    let text = error.to_string();
+    let text = without_beginning(&text);
+    match advice(error, allocation) {
+        Some(advice) => format!("{text}\nhint: {advice}"),
+        None => text.into(),
+    }
+}
+
+pub(super) fn without_beginning(error: &str) -> &str {
+    error.strip_prefix(NOT_RESTORED).unwrap_or(error)
+}
+
+fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static str> {
+    let error = match error {
+        MachineError::Boot(
+            BootError::KernelDoesNotFit { .. } | BootError::InitramfsTooLarge { .. },
+        ) => return Some("use the kernel and the initramfs of the saved VM"),
+        MachineError::NotRestored(error) => error,
+        // The rest is about the kernel, and does not depend on where the VM comes from.
+        _ => return super::advice(error, allocation),
+    };
+    Some(match error {
+        VmNotRestored::Clocks(ClockError::TooLong { .. }) => {
+            "check that the clocks of both hosts are right. --time saved continues with the time \
+             of the save. --max-stopped-seconds allows more, but then programs in the guest can \
+             read wrong times for a moment"
+        }
+        VmNotRestored::Ram(RamFileError::OtherState { .. }) => {
+            "both files in the directory have to be from the same save"
+        }
+        VmNotRestored::OtherDevice { .. } | VmNotRestored::Pci(_) => DEVICES_ADVICE,
+        VmNotRestored::Vm(VmError::AllocateRam(e)) if e.raw_os_error() == Some(libc::EFBIG) => {
+            "the limit for the size of files (ulimit -f) has to be at least as large as the RAM"
+        }
+        VmNotRestored::Vm(VmError::AllocateRam(_) | VmError::AvailableMemoryUnknown(_))
+            if allocation == RamAllocation::Prepared =>
+        {
+            "use --memory-allocation on-demand, which only needs the memory that the guest uses"
+        }
+        _ => return None,
+    })
+}
+
+/// What the log says about a successful restore. Events tell the rest, for example MSRs that are
+/// missing.
+pub(super) fn describe_restored(restored: &Restored) -> String {
+    let Restored {
+        id,
+        generation_id,
+        tsc_frequency,
+        stopped,
+        advanced,
+        advance_delay,
+        timer_interrupts_added,
+        ..
+    } = restored;
+    let mut text = format!(
+        "restored the saved VM {id}; its VM Generation ID is {generation_id}\n\
+         the guest had been stopped for {:.3} s before the save, and its clocks were advanced by \
+         {:.3} s",
+        stopped.as_secs_f64(),
+        advanced.as_secs_f64()
+    );
+    // Writing to a string cannot fail.
+    if !advance_delay.is_zero() {
+        let ms = advance_delay.as_secs_f64() * 1e3;
+        let _ = write!(text, ", which leaves them {ms:.3} ms behind");
+    }
+    let (guest, host) = (tsc_frequency.guest_khz(), tsc_frequency.host_khz());
+    let _ = write!(text, "; its TSC has {guest} kHz");
+    if guest != host {
+        let _ = write!(text, ", and the one of the host {host} kHz");
+        if !tsc_frequency.is_exact() {
+            let ppm = tsc_frequency.error_ppm();
+            let _ = write!(text, ", which is not corrected ({ppm:+.1} ppm)");
+        }
+    }
+    if !timer_interrupts_added.is_empty() {
+        let _ = write!(
+            text,
+            "; the timers of the vCPUs {timer_interrupts_added:?} have sent an interrupt at once"
+        );
+    }
+    text
+}
+
+/// The longest stop without `--max-stopped-seconds`, as the help says it.
+const _: () = assert!(LONG_STOP.as_secs() == 600);

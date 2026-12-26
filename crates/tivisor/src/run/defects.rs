@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use std::{fs, process, thread};
 
 use tivisor::bus::{BusEditor, BusError, ConfigChange, Device};
+use tivisor::pci::PciFunction;
 use tivisor::vm::RamAllocation;
 
 use super::*;
@@ -47,7 +48,8 @@ const PANIC_WITH_SLOW_BACKTRACE: u64 = 6;
 const PANIC_AND_STOP: u64 = 7;
 /// Whether the control thread stops, see [`end::on_event`].
 const CONTROL_STOPS: u64 = 8;
-const PORT_COUNT: u32 = 9;
+/// One more than the ones above. The guest reads 0 there.
+const PORT_COUNT: u32 = 10;
 
 /// The test that is the process. Its thread has the same name.
 const PROCESS: &str = "run::defects::process_with_defects";
@@ -107,6 +109,11 @@ pub(super) fn before_start(interruption: &Arc<Mutex<Interruption>>) {
 /// The control thread of the VM tells what has happened.
 pub(super) fn on_event(event: &Event) {
     end::on_event(event);
+}
+
+/// Lets a test stop when this device of a restored VM continues.
+pub(super) fn watch(function: Arc<dyn PciFunction>) -> Arc<dyn PciFunction> {
+    end::watch(function)
 }
 
 /// The main thread knows how the VM has ended, and nobody else does yet.
@@ -290,6 +297,14 @@ fn process_with_slow_names() {
     process_with_defects();
 }
 
+fn new_vm(cpus: u32, memory: u64) -> VmSource {
+    VmSource::New(NewVm {
+        cpus,
+        memory,
+        identity: SystemIdentity::default(),
+    })
+}
+
 fn exit_code_of(arguments: Arguments) -> u8 {
     exit_code(&arguments, arguments.find_files())
 }
@@ -304,10 +319,8 @@ fn run_vm(kernel: &OsString) -> u8 {
             initramfs: None,
             command_line: OsString::new(),
         },
-        cpus: 2,
-        memory: 64 << 20,
+        source: new_vm(2, 64 << 20),
         allocation: RamAllocation::OnDemand,
-        identity: SystemIdentity::default(),
         isolation: true,
     })
 }

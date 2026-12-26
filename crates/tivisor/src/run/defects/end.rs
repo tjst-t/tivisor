@@ -7,8 +7,23 @@ use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
+use std::time::SystemTime;
+
+use tivisor::clock::GuestTime;
+use tivisor::config_space::Decoding;
+use tivisor::devices::Health;
+use tivisor::linux::Kernel;
+use tivisor::machine::End;
+use tivisor::pci::{
+    FailureReporter, FlushCompletion, IoCompletion, PciFunction, Saveable, SlowOperations,
+    StopCompletion,
+};
+use tivisor::range_map::AddressRange;
+use tivisor::save::SaveFiles;
+use tivisor::virtio::{Disk, DiskOptions};
 
 use super::power_off::{Files, send, wait_for};
+use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED};
 use super::state::{add_socket, make_pipe, write_to_reader};
 use super::*;
 
@@ -18,6 +33,8 @@ const PROCESS: &str = "run::defects::end::process_that_ends";
 const MOMENT: &str = "moment";
 /// If this is there, the process tells how long it waits for the reader of the output.
 const PATIENCE: &str = "patience";
+/// If this is there, the VM comes from it.
+const SAVED: &str = "saved";
 
 static SHARED: OnceLock<Arc<Mutex<Interruption>>> = OnceLock::new();
 static HAS_MANY_EVENTS: AtomicBool = AtomicBool::new(false);
@@ -25,6 +42,13 @@ static WAITS_IN_RESET: AtomicBool = AtomicBool::new(false);
 /// The control thread stops when the VM is resumed.
 static CONTROL_WAITS: AtomicBool = AtomicBool::new(false);
 static CONTROL_STOPS: AtomicBool = AtomicBool::new(false);
+/// The main thread stops before it runs a VM, or before it lets a restored one continue.
+static WAITS_PREPARED: AtomicBool = AtomicBool::new(false);
+static WAITS_BEFORE_DEVICES: AtomicBool = AtomicBool::new(false);
+/// The same, but the first device continues already.
+static WAITS_IN_DEVICE: AtomicBool = AtomicBool::new(false);
+/// Until a restored VM may not get the real time any more.
+static WAITS_TOO_LONG: AtomicBool = AtomicBool::new(false);
 static MAIN_WAITS: AtomicBool = AtomicBool::new(false);
 static MAIN_IS_FIRST: AtomicBool = AtomicBool::new(false);
 
@@ -53,6 +77,86 @@ pub(super) fn on_event(event: &Event) {
         CONTROL_STOPS.store(true, Ordering::SeqCst);
         wait_until(Interruption::was_asked);
     }
+    if matches!(event, Event::Started { .. }) && WAITS_BEFORE_DEVICES.load(Ordering::SeqCst) {
+        wait_for_request();
+    }
+}
+
+/// Stops when it continues, if the test wants that. Otherwise, it is the other function.
+struct Watched(Arc<dyn PciFunction>);
+
+pub(super) fn watch(function: Arc<dyn PciFunction>) -> Arc<dyn PciFunction> {
+    Arc::new(Watched(function))
+}
+
+impl PciFunction for Watched {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.0.config_read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.0.config_write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        self.0.decoding()
+    }
+    fn bar_read(&self, bar: u8, offset: u64, data: &mut [u8]) -> Option<ConfigChange> {
+        self.0.bar_read(bar, offset, data)
+    }
+    fn bar_write(&self, bar: u8, offset: u64, data: &[u8]) -> Option<ConfigChange> {
+        self.0.bar_write(bar, offset, data)
+    }
+    fn attach_bar(&self, bar: u8, range: AddressRange, o: &mut SlowOperations) -> io::Result<()> {
+        self.0.attach_bar(bar, range, o)
+    }
+    fn detach_bar(&self, bar: u8, range: AddressRange, o: &mut SlowOperations) -> io::Result<()> {
+        self.0.detach_bar(bar, range, o)
+    }
+    fn bars_attached(&self) {
+        self.0.bars_attached();
+    }
+    fn bus_master_enabled(&self, operations: &mut SlowOperations) {
+        self.0.bus_master_enabled(operations);
+    }
+    fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion) {
+        self.0.bus_master_disabled(operations, io);
+    }
+    fn vm_ended(&self, operations: &mut SlowOperations, work: IoCompletion) {
+        self.0.vm_ended(operations, work);
+    }
+    fn apply_registers(
+        &self,
+        operations: &mut SlowOperations,
+        wait_for_io: &mut dyn FnMut() -> IoCompletion,
+    ) {
+        self.0.apply_registers(operations, wait_for_io);
+    }
+    fn connect(&self, failures: FailureReporter) {
+        self.0.connect(failures);
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        self.0.stop(stopped);
+    }
+    fn flush(&self, done: FlushCompletion) {
+        self.0.flush(done);
+    }
+    fn resume(&self, operations: &mut SlowOperations) {
+        self.0.resume(operations);
+        if WAITS_IN_DEVICE.load(Ordering::SeqCst) {
+            wait_for_request();
+        }
+    }
+    fn oldest_io(&self) -> Option<Instant> {
+        self.0.oldest_io()
+    }
+    fn failed_io(&self) -> Option<Instant> {
+        self.0.failed_io()
+    }
+    fn health(&self) -> Health {
+        self.0.health()
+    }
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        self.0.saveable()
+    }
 }
 
 pub(super) fn before_report() {
@@ -78,6 +182,13 @@ pub(super) fn after_start(interruption: &Arc<Mutex<Interruption>>) {
 }
 
 pub(super) fn before_start(interruption: &Arc<Mutex<Interruption>>) {
+    if WAITS_PREPARED.load(Ordering::SeqCst) {
+        wait_for_request();
+    }
+    if WAITS_TOO_LONG.load(Ordering::SeqCst) {
+        print_mark();
+        thread::sleep(MAX_STOPPED + Duration::from_millis(100));
+    }
     if HAS_MANY_EVENTS.load(Ordering::SeqCst) {
         // No guest can cause so many in a short time. The clients come first.
         let events = lock(interruption).events.clone();
@@ -128,6 +239,10 @@ fn process_that_ends() {
         "TurnedOff" => Some(&CONTROL_WAITS),
         "Ending" => Some(&STOP_BEFORE_REPORT),
         "Decided" => Some(&STOP_BEFORE_FINISH),
+        "Prepared" | "PreparedWithDisk" => Some(&WAITS_PREPARED),
+        "BeforeDevicesWithDisk" => Some(&WAITS_BEFORE_DEVICES),
+        "InDevice" | "InDeviceWithDisk" => Some(&WAITS_IN_DEVICE),
+        "TooLate" => Some(&WAITS_TOO_LONG),
         _ => None,
     };
     if let Some(flag) = flag {
@@ -137,6 +252,34 @@ fn process_that_ends() {
     // Without a VM, nothing else takes time before the end.
     SLOW_REPLY.store(moment.starts_with("Creating"), Ordering::SeqCst);
     run_process(&directory);
+}
+
+/// How long the guest of [`Moment::TooLate`] may be stopped after the start of the process. The host
+/// has to prepare the VM in this time.
+const MAX_STOPPED: Duration = Duration::from_secs(10);
+
+/// The VM is a saved one if there is one.
+fn source(directory: &Path) -> VmSource {
+    let saved = directory.join(SAVED);
+    let Ok(state) = saved.join(crate::saved_files::STATE).metadata() else {
+        return new_vm(2, 64 << 20);
+    };
+    let time = match WAITS_TOO_LONG.load(Ordering::SeqCst) {
+        false => GuestTime::Saved,
+        true => {
+            // The state is written after the VM has stopped, so not all of the time is in this.
+            let passed = SystemTime::now().duration_since(state.modified().unwrap());
+            GuestTime::Real {
+                max: passed.unwrap() + MAX_STOPPED,
+            }
+        }
+    };
+    VmSource::Saved(SavedArguments {
+        directory: saved,
+        max_ram: None,
+        time,
+        keeps_generation_id: false,
+    })
 }
 
 fn run_process(directory: &Path) -> ! {
@@ -155,10 +298,8 @@ fn run_process(directory: &Path) -> ! {
             initramfs: None,
             command_line: OsString::new(),
         },
-        cpus: 2,
-        memory: 64 << 20,
+        source: source(directory),
         allocation: RamAllocation::OnDemand,
-        identity: SystemIdentity::default(),
         isolation: true,
     });
     process::exit(code.into());
@@ -182,6 +323,60 @@ machine_code!(
     "mov edx, 0x605",
     "mov al, 0x20",
     "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
+// Only the guest that is saved waits here, because its VM has nothing at this port.
+machine_code!(
+    turn_off_restored,
+    "mov edx, 0x319",
+    "3: in al, dx",
+    "cmp al, 0xff",
+    "je 3b",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
+machine_code!(
+    panic_vcpu_restored,
+    "mov edx, 0x319",
+    "3: in al, dx",
+    "cmp al, 0xff",
+    "je 3b",
+    "mov edx, 0x312",
+    "in al, dx",
+    "2: hlt",
+    "jmp 2b",
+);
+
+machine_code!(
+    panic_main_restored,
+    "mov edx, 0x319",
+    "3: in al, dx",
+    "cmp al, 0xff",
+    "je 3b",
+    "mov edx, 0x313",
+    "in al, dx",
+    "mov al, 0xfe",
+    "out 0x64, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
+machine_code!(
+    panic_main_and_stop_restored,
+    "mov edx, 0x319",
+    "3: in al, dx",
+    "cmp al, 0xff",
+    "je 3b",
+    "mov edx, 0x315",
+    "in al, dx",
+    "mov al, 0xfe",
+    "out 0x64, al",
     "2: hlt",
     "jmp 2b",
 );
@@ -211,9 +406,16 @@ enum Guest {
     PanicsMain,
     /// The same, but the thread stops while it drops its variables.
     PanicsMainAndStops,
+    /// When it continues.
+    RestoredTurnsOff,
+    RestoredPanicsVcpu,
+    RestoredPanicsMain,
+    RestoredPanicsMainAndStops,
 }
 use Guest::{
-    Blocks, PanicsMain, PanicsMainAndStops, PanicsVcpu, Resets, TurnsOff, TurnsOffLater, Waits,
+    Blocks, PanicsMain, PanicsMainAndStops, PanicsVcpu, Resets, RestoredPanicsMain,
+    RestoredPanicsMainAndStops, RestoredPanicsVcpu, RestoredTurnsOff, TurnsOff, TurnsOffLater,
+    Waits,
 };
 
 impl Guest {
@@ -227,6 +429,10 @@ impl Guest {
             PanicsVcpu => panic_vcpu(),
             PanicsMain => panic_main(),
             PanicsMainAndStops => panic_main_and_stop(),
+            RestoredTurnsOff => turn_off_restored(),
+            RestoredPanicsVcpu => panic_vcpu_restored(),
+            RestoredPanicsMain => panic_main_restored(),
+            RestoredPanicsMainAndStops => panic_main_and_stop_restored(),
         }
     }
 }
@@ -263,6 +469,49 @@ enum Moment {
     CreatingAndMainIsFirst,
     /// The same for [`Moment::Ending`]. The main thread goes on when the end is decided.
     EndingAndMainIsFirst,
+    /// The VM is restored and runs, or ends by itself. So are those below.
+    Restored,
+    /// The main thread stops when everything is ready, and the VM still has not continued.
+    Prepared,
+    /// The same with a disk that the guest can write to.
+    PreparedWithDisk,
+    /// The main thread stops just before the first device continues. There is such a disk.
+    BeforeDevicesWithDisk,
+    /// The first device continues, and the main thread stops before the vCPUs do.
+    InDevice,
+    /// The same with a disk that the guest can write to.
+    InDeviceWithDisk,
+    /// When the VM should continue, more time has passed than the guest may miss.
+    TooLate,
+}
+
+impl Moment {
+    fn is_restored(self) -> bool {
+        matches!(
+            self,
+            Restored
+                | Prepared
+                | PreparedWithDisk
+                | BeforeDevicesWithDisk
+                | InDevice
+                | InDeviceWithDisk
+                | TooLate
+        )
+    }
+
+    fn has_disk(self) -> bool {
+        matches!(
+            self,
+            RunningWithDisk
+                | ResetWithDisk
+                | PausedWithDisk
+                | Pausing
+                | Resuming
+                | PreparedWithDisk
+                | BeforeDevicesWithDisk
+                | InDeviceWithDisk
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -278,9 +527,9 @@ enum Step {
     RightKernel,
 }
 use Moment::{
-    Creating, CreatingAndMainIsFirst, Decided, Ending, EndingAndMainIsFirst, Paused,
-    PausedWithDisk, Pausing, ResetWithDisk, Resetting, Resuming, Running, RunningWithDisk,
-    TurnedOff,
+    BeforeDevicesWithDisk, Creating, CreatingAndMainIsFirst, Decided, Ending, EndingAndMainIsFirst,
+    InDevice, InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared, PreparedWithDisk,
+    ResetWithDisk, Resetting, Restored, Resuming, Running, RunningWithDisk, TooLate, TurnedOff,
 };
 use Step::{RightKernel, Signal, Terminate, WrongKernel};
 
@@ -632,10 +881,122 @@ const CASES: &[Case] = &[
         "main",
         &[FAILED],
     ),
+    //
+    // A restored VM.
+    case(Restored, RestoredTurnsOff, &[], 0, "main", &[]),
+    case(Restored, Waits, &[Terminate(ENDING)], 0, "main", &[BY_API]),
+    // The guest and the devices may have changed the disks.
+    case(
+        Restored,
+        RestoredPanicsVcpu,
+        &[],
+        3,
+        "main",
+        &[FAILED, DO_NOT_REPEAT],
+    ),
+    case(
+        Restored,
+        RestoredPanicsMain,
+        &[],
+        3,
+        "main",
+        &[RESTARTS, MAIN_PANICKED, DO_NOT_REPEAT],
+    ),
+    case(
+        Restored,
+        RestoredPanicsMainAndStops,
+        &[Signal(TERM, None)],
+        3,
+        "signals",
+        &[
+            RESTARTS,
+            MAIN_PANICKED,
+            "error: the main thread panicked",
+            DO_NOT_REPEAT,
+        ],
+    ),
+    // They have done nothing.
+    case(
+        TooLate,
+        Waits,
+        &[],
+        1,
+        "main",
+        &[NOT_RESTORED, NOTHING_CHANGED],
+    ),
+    // The guest has not continued, so it is not asked.
+    case(
+        Prepared,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(Prepared, Waits, &[Terminate("")], 0, "main", &[BY_API]),
+    case(
+        PreparedWithDisk,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(
+        PreparedWithDisk,
+        Waits,
+        &[Terminate("")],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    case(
+        BeforeDevicesWithDisk,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(
+        BeforeDevicesWithDisk,
+        Waits,
+        &[Terminate("")],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    case(
+        InDevice,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    case(InDevice, Waits, &[Terminate("")], 0, "main", &[BY_API]),
+    // The devices may have written something, so the guest is asked, although it has not run yet.
+    case(
+        InDeviceWithDisk,
+        Waits,
+        &[Signal(TERM, Some(SHUTTING_DOWN)), Terminate(ENDING)],
+        143,
+        "main",
+        &["SIGTERM: waiting up to ", BY_TERM],
+    ),
+    case(
+        InDeviceWithDisk,
+        Waits,
+        &[Terminate(ENDING)],
+        0,
+        "main",
+        &[BY_API],
+    ),
 ];
 const SHORT_WAIT: &str = "test: the patience for the output is 1s";
 const LONG_WAIT: &str = "test: the patience for the output is 10s";
 const NOT_STARTED: &str = "error: cannot start the VM: ";
+const NOT_RESTORED: &str = "error: cannot restore the VM: ";
 const FAILED: &str = "error: the VM cannot continue: the thread of vCPU 0 panicked";
 const MAIN_PANICKED: &str =
     "error in TiVisor: thread 'run::defects::end::process_that_ends' panicked";
@@ -723,16 +1084,57 @@ fn every_end_is_as_in_the_table() {
     }
 }
 
+/// Saves a VM with the same devices as those of the process.
+fn save_vm(directory: &Path, guest: Guest) {
+    let saved = directory.join(SAVED);
+    fs::create_dir(&saved).unwrap();
+    let boot = BootSource::Kernel(Kernel::new(boot::bzimage(guest.code())));
+    let topology = Topology::one_package(2);
+    let mut config = Config::new(topology, 64 << 20, boot, Duration::ZERO);
+    let mut options = fs::File::options();
+    options.read(true).write(true).custom_flags(libc::O_DIRECT);
+    let disk = options.open(directory.join("disk")).ok();
+    let disk = disk.map(|file| Disk::new(file.into(), DiskOptions::default()).unwrap());
+    config.add_devices = Box::new(move |vm, root, _| {
+        let thread = DeviceThread::new()?;
+        root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
+        if let Some(disk) = &disk {
+            root.add(RNG_SLOT + 1, VirtioPci::disk(vm, &thread, disk)?)?;
+        }
+        Ok(())
+    });
+    let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    let handle = machine.handle();
+    let running = thread::spawn(move || {
+        assert_eq!(machine.run().unwrap(), End::Requested);
+        // The process needs the lock of the disk.
+        machine.wait_until_unused(TIMEOUT).unwrap();
+    });
+    let start = Instant::now();
+    while !handle.has_started() {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let create = |name| fs::File::create(saved.join(name)).unwrap();
+    let files = SaveFiles {
+        state: &create(crate::saved_files::STATE),
+        ram: &create(crate::saved_files::RAM),
+    };
+    handle.save(&files, TIMEOUT, &|| false).unwrap();
+    assert!(handle.end());
+    running.join().unwrap();
+}
+
 fn check_case(i: usize, case: &Case) {
     let moment = case.moment;
     let name = format!("{i}: {moment:?}, {:?}", case.steps);
     let files = Files::new(&format!("end-{i}"), &boot::bzimage(case.guest.code()));
     files.add(MOMENT, format!("{moment:?}").as_bytes());
-    if !matches!(
-        moment,
-        RunningWithDisk | ResetWithDisk | PausedWithDisk | Pausing | Resuming
-    ) {
+    if !moment.has_disk() {
         fs::remove_file(files.0.join("disk")).unwrap();
+    }
+    if moment.is_restored() {
+        save_vm(&files.0, case.guest);
     }
     let has_wait = |message: &&str| [SHORT_WAIT, LONG_WAIT].contains(message);
     if case.messages.iter().any(has_wait) {
@@ -753,9 +1155,11 @@ fn check_case(i: usize, case: &Case) {
     let mut waiting = None;
     match (moment, case.guest) {
         (Creating | CreatingAndMainIsFirst, _) => wait_for_status(&socket, r#""state":"creating""#),
+        // If the process has already refused the data before this, that is not what this case is for.
+        (TooLate, _) => wait_for_mark(),
         // They end by themselves.
         _ if case.steps.is_empty() => {}
-        (Resetting, _) | (_, PanicsMainAndStops) => wait_for_mark(),
+        (Resetting, _) | (_, PanicsMainAndStops | RestoredPanicsMainAndStops) => wait_for_mark(),
         (Paused | PausedWithDisk, _) => {
             wait_for_status(&socket, r#""state":"running""#);
             let reply = ask(&socket, PAUSE).unwrap();
@@ -811,6 +1215,9 @@ fn check_case(i: usize, case: &Case) {
                 wait_for_mark();
             }
             wait_for_mark();
+        }
+        (Prepared | PreparedWithDisk | BeforeDevicesWithDisk | InDevice | InDeviceWithDisk, _) => {
+            wait_for_mark()
         }
         (RunningWithDisk, _) => wait_for_guest(&socket),
         (ResetWithDisk, _) => {
@@ -870,6 +1277,8 @@ fn check_case(i: usize, case: &Case) {
         "hint: ",
         "TiVisor runs as root",
         "2 MiB page",
+        "restored the saved VM",
+        "the guest had been stopped for",
     ];
     left.retain(|line| !others.iter().any(|other| line.contains(other)));
     assert_eq!(left, [""; 0], "{name}: {errors}");
@@ -922,7 +1331,7 @@ fn check_events(name: &str, case: &Case, replies: &[String], errors: &str) {
     let all = replies.concat();
     let count = |text: &str| all.matches(text).count();
     let reason = match case.code {
-        0 if matches!(case.guest, TurnsOff | TurnsOffLater) => "powered_off",
+        0 if matches!(case.guest, TurnsOff | TurnsOffLater | RestoredTurnsOff) => "powered_off",
         0 => "terminated",
         130 | 143 => "signal",
         _ => "error",
@@ -946,6 +1355,7 @@ fn check_events(name: &str, case: &Case, replies: &[String], errors: &str) {
         0 => None,
         130 => Some(BY_INT),
         143 => Some(BY_TERM),
+        1 if case.moment.is_restored() => Some(error(NOT_RESTORED)),
         1 => Some(error(NOT_STARTED)),
         // The rest is a backtrace, or the thread stops before it.
         _ => {

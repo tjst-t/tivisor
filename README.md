@@ -2,7 +2,7 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM.
 
-> **Status: early development.** The specification and design are written, and the implementation is in progress. The command `tivisor run` starts a Linux kernel directly, or UEFI firmware that boots from a disk, on up to 255 vCPUs, with raw disks and network interfaces, and shows the serial output. `tivisor console` connects a terminal to the serial port. The guest can restart and turn the power off. There is no command to save a VM yet. The management API can show the status and the events, pause and restart the VM, press its power button, and end it. UEFI variables and Secure Boot do not work as on a real machine ([details](#starting-from-a-disk-with-uefi)). The process isolates itself from the host, but this is new and was only tested on one host, so do not use it for guests that you do not trust.
+> **Status: early development.** The specification and design are written, and the implementation is in progress. The command `tivisor run` starts a Linux kernel directly, or UEFI firmware that boots from a disk, on up to 255 vCPUs, with raw disks and network interfaces, and shows the serial output. `tivisor console` connects a terminal to the serial port. The guest can restart and turn the power off. `tivisor restore` continues a VM that was saved, but there is no command to save one yet: only programs that use the library can do that. The management API can show the status and the events, pause and restart the VM, press its power button, and end it. UEFI variables and Secure Boot do not work as on a real machine ([details](#starting-from-a-disk-with-uefi)). The process isolates itself from the host, but this is new and was only tested on one host, so do not use it for guests that you do not trust.
 >
 > **To try it with Ubuntu, with SSH or at the serial console, see [`docs/try-ubuntu.md`](docs/try-ubuntu.md).**
 
@@ -69,7 +69,7 @@ The guest only shows messages if the command line of the kernel contains `consol
 | Exit code | Meaning |
 |---|---|
 | 0 | The guest turned the power off, also after a signal has asked it to do that (see below), or `tivisor terminate` ended the VM |
-| 1 | The VM could not start, for example because a file is not a kernel |
+| 1 | The VM could not start, for example because a file is not a kernel. For `tivisor restore`, see [below](#restoring-a-saved-vm) |
 | 2 | The command line of `tivisor` is wrong |
 | 3 | The VM started, but could not continue. Also if a thread of a vCPU or the main thread panicked, which is a defect of `tivisor` itself |
 | 134 | `tivisor` ended itself with the signal SIGABRT, because it could not continue after a panic |
@@ -96,7 +96,7 @@ The guest only shows messages if the command line of the kernel contains `consol
   - **Give each VM its own UUID, and the same one at every start.** TiVisor does not store it. On its first start, systemd can take the UUID as its machine ID, so two VMs with the same UUID and the same image would have the same machine ID.
   - cloud-init can take a UUID that begins with `ec2` for a VM of Amazon EC2, so a warning appears.
   - Do not use secrets here. Programs in the guest can read the values, and so can users of the host, in the list of processes.
-  - With `--kernel`, the VM also has a VM Generation ID. Linux creates new random seeds when it changes while the guest runs. Each start of `tivisor run` creates a new one, and a restart by the guest keeps it. There is no option for it yet.
+  - With `--kernel`, the VM also has a VM Generation ID. Linux creates new random seeds when it changes while the guest runs. Each start of `tivisor run` creates a new one, and a restart by the guest keeps it. `tivisor restore` creates a new one too, unless you choose `--generation-id keep`.
 - **Network:** `--nic NAME,MAC` adds a virtio-net interface that is connected to the tap interface `NAME` of the host. This can be repeated. There can be 30 disks and network interfaces together, or 29 with `--firmware`.
   - The tap must exist and belong to the user. TiVisor does not create it and does not change the network of the host. As root, for example: `ip tuntap add tap0 mode tap user USER vnet_hdr`, and then `ip link set tap0 up`. Connect it to a bridge or give it an address, depending on what the guest should reach.
   - `MAC` is the address that the guest gets, for example `52:54:00:12:34:56`. Choose a different one for each interface in the same network. The MTU is the one that the tap has when TiVisor starts.
@@ -107,7 +107,7 @@ The guest only shows messages if the command line of the kernel contains `consol
   - `varlinkctl call --more --timeout=infinity PATH io.github.tjst-t.tivisor.vm0.Subscribe '{}'` prints the same events as JSON. This needs systemd 257 or newer. Older versions of `varlinkctl` do not have `--timeout`, and give up when no event comes for 45 seconds, so they cannot follow a VM for long. **Without the event `ended`, the result of the VM is unknown, whatever the exit code of `varlinkctl` is.**
   - Up to 12 connections can follow the events of a VM or use its console at the same time. Another one gets the error `TooManyConnections`, and `tivisor events` then fails with 1. 4 of the 16 connections are always left for short requests, so `tivisor status` and `tivisor terminate` still work. A connection without a request is closed after 5 minutes. If other programs use up those 4 too, SIGINT and SIGTERM still end the VM.
   - `tivisor pause`, `resume`, `power-button` and `reset`, each with `--api PATH`, change the VM. While it is paused, the guest does nothing, but its clock goes on. `pause` returns when the guest has stopped, or gives up after 30 seconds, and the VM continues then. `power-button` only asks the guest to turn the power off, and does not wait; a paused guest sees it when it continues. `reset` restarts the VM at once, like the reset button of a computer, so everything is lost that the guest has not flushed to its disks. It prints the number of the next VM (`Boot:`) and does not wait for it: `tivisor events` shows its start. A paused VM is still paused after a reset.
-  - **Do not pause a guest for more than 10 minutes if its programs depend on correct times.** When it continues after a long pause, Linux can return wrong times for a moment, even some that are smaller than before the pause. It then returns to the correct time. There is no way around this yet except a shorter pause. When there is a command to save a VM, saving it at once instead of a long pause, and restoring it with the time of the save, should avoid this. A save at the end of a long pause does not.
+  - **Do not pause a guest for more than 10 minutes if its programs depend on correct times.** When it continues after a long pause, Linux can return wrong times for a moment, even some that are smaller than before the pause. It then returns to the correct time. There is no way around this yet except a shorter pause. Saving the VM at once instead of a long pause, and [restoring](#restoring-a-saved-vm) it with the time of the save, avoids this, but there is no command to save a VM yet. A save at the end of a long pause does not help.
     - `tivisor resume` works after any pause. After more than 10 minutes, `tivisor run` prints a warning on standard error, and `tivisor events` shows it too (`long_stop`). A reset starts a new guest, which has missed nothing.
     - The 10 minutes have a margin, and the shortest pause that causes this is not known. In a test, it happened in 3 of 30 guests after a pause of 1300 seconds, with Linux 6.8.0-31 on 4 vCPUs (clock source `tsc`) and an Intel host with Linux 7.0. Other versions were not tested, and the reason is still being examined.
   - **If one of these commands fails with the exit code 4, nobody knows whether the VM has done it.** The message contains `--request-id` and `--instance`. Repeat the command with both, and the VM does it at most once. It remembers up to 56 commands for 10 minutes each, and refuses more until then, so try again some minutes later. `tivisor terminate` always works, and so does `tivisor resume` after a pause by `tivisor`. The message for any other exit code tells whether something has changed: only `the VM has begun with the request, but` means that. `tivisor resume` ends like this, for example, if the VM ends or fails just after it has begun to continue.
@@ -129,6 +129,47 @@ The guest only shows messages if the command line of the kernel contains `consol
   - If `tivisor console` is killed with SIGKILL, your terminal can stay in a state in which it does not show what you type. Then type `stty sane` and press Ctrl+J instead of Enter. If the text still looks wrong, run `reset`.
 - **Output:** the serial port goes to the standard output, and messages of TiVisor go to the standard error. The VM never waits for whoever reads the output. If the reader is too slow, up to 256 KiB wait and the rest is lost. If the output is closed while the VM runs, or a write fails, for example because of a full disk or `ulimit -f`, the VM continues without it. A warning tells how much was lost, and the exit code stays the same. After the VM has ended, the process waits up to 10 seconds for the reader of the serial port. After a signal or `tivisor terminate`, this wait also ends when the reader has taken nothing for 1 second, which TiVisor sees in units of up to 4096 bytes. The process then waits up to 2 seconds for the reader of the messages. If the standard output is already closed when `tivisor` starts (`>&-`), the output disappears without a warning.
 - **Terminals:** the output of a guest is untrusted. On a terminal, control characters and everything outside ASCII are shown like `cat -v` does, for example `^[` for ESC. Tabs and line ends stay, but a carriage return that does not end a line becomes `^M`, so the guest cannot write over a line. Every line of a message of TiVisor begins with `tivisor: `, also each part of a line that is too long and therefore divided, but a guest can print the same text. If both outputs go to the same place, as with `2>&1`, a message begins a new line even if the guest has not ended its own. TiVisor cannot see this if the same terminal was opened under two names, or if another program combines the outputs. If the memory or the stack of the process itself is exhausted, the last message comes from the runtime of the language and has no such prefix. To tell them apart for sure, send the standard error to a file, for example with `2>messages`. Files and pipes get the output unchanged. `| cat` therefore shows it unfiltered on a terminal, so use that only for guests that you trust.
+
+## Restoring a saved VM
+
+`tivisor restore` continues a VM where it was saved: its guest does not start again, and its programs and open files are still there. **There is no command to save a VM yet.** Until then, only a program that uses the library can do that (`MachineHandle::save`). It has to write the two files `state` and `ram` into one directory. Only VMs that start with `--kernel` can be saved.
+
+```sh
+target/release/tivisor restore saved-vm \
+    --kernel .tmp/test-kernel/vmlinuz \
+    --initramfs .tmp/example.cpio.gz \
+    --cmdline "console=ttyS0 panic=-1" \
+    --disk disk.raw
+```
+
+The number of vCPUs, the size of the RAM, the UUID and the serial number come from the saved VM. Everything that is outside the VM has to be given again:
+
+- **Disks and network interfaces:** the same `--disk`, `--read-only-disk` and `--nic`, in the same order. `tivisor restore` refuses another number, size, MAC address or MTU. **It cannot see whether the content of a disk is the one of the moment of the save.** With any other content, the guest destroys its file system, because it still knows the old one.
+- **Kernel, initramfs and command line:** the same as for the saved VM. The guest does not need them until its next restart, and `tivisor restore` does not compare them.
+- `--memory-allocation`, `--api` and `--isolation` work as for `tivisor run`. So do signals, the console and everything else above.
+
+**Before you use this, you have to know:**
+
+- **Only one VM may continue from the same saved data.** Two of them would write to the same disks, and use the same address in the network and the same keys. If you want copies, each needs its own copy of the disks and another place in the network, and programs in the guest can still have the same secrets.
+- **The saved data contain everything that the guest had in its memory, also its keys and passwords.** Keep the directory so that no other user can read it, and delete it when you do not need it any more.
+- **Do not change the files before the VM runs.** `tivisor` finds many kinds of damage, but not all, because the content of the RAM has no checksum. When the message `restored the saved VM` has appeared, the files are not used any more.
+- The RAM has a limit, so that damaged files or a mistake do not fill the memory of the host: what the host has available, or `--max-memory-mib`. This does not promise that the memory is enough. For example, the limit of a container is not seen.
+- By default, the VM gets a new VM Generation ID, so that Linux creates new random seeds. `--generation-id keep` keeps the old one. This is only right if nothing else ever continues from the same data.
+
+**Time:** by default (`--time saved`), the clock of the guest continues with the time of the save, so it is late until something corrects it, for example NTP. With `--time real`, all clocks advance by the time since the save.
+
+- `--time real` needs the right time on both hosts. If the clock of this host is before the time of the save, a warning appears and the VM continues with the time of the save.
+- With `--time real`, the guest may miss 10 minutes, including the time that it was already stopped before the save. `--max-stopped-seconds N` allows another limit. **With more than 10 minutes, Linux can return wrong times for a moment, even some that are smaller than before the save.** Programs that measure time can fail then. A warning (`the guest was stopped for`) says so, also if the guest had been stopped for that long before the save.
+- Linux can print a warning about `rcu_tasks` once after a large advance. This was seen when a guest was saved just after its start and then advanced by an hour. It continued to work.
+
+**If it fails,** the exit code tells whether this attempt has left the saved data as useful as before:
+
+| Exit code | Meaning |
+|---|---|
+| 1 | The VM was not restored. This attempt has not run the guest, and has changed nothing in the saved data and on the disks. Correct what the message says. If the files are damaged, another attempt fails in the same way |
+| 3 | The VM may have run, and could not continue. **Do not restore the same data again:** the disks may have changed since then |
+
+All others are the same as for `tivisor run`. **If it ends with anything but 1 or 2, do not use the data again.** This includes an end without a message, for example when the host has too little memory and kills the process (a shell shows 137). It stays so if a later attempt with the same data ends with 1, because that is only about the later attempt.
 
 ## Starting from a disk with UEFI
 

@@ -762,6 +762,8 @@ struct State {
     result: Option<Result<End, String>>,
     /// See [`MachineHandle::has_powered_off`].
     powered_off: bool,
+    /// See [`MachineHandle::was_not_restored`].
+    not_restored: bool,
     statistics: ResetStatistics,
     /// Of the newest VM.
     ram: RamStatus,
@@ -942,6 +944,7 @@ impl Shared {
                 progress: None,
                 result: None,
                 powered_off: false,
+                not_restored: false,
                 statistics: ResetStatistics::default(),
                 ram,
                 ids: Vec::new(),
@@ -1833,6 +1836,12 @@ impl MachineHandle {
         self.0.lock().powered_off
     }
 
+    /// Whether the error in [`Self::result`] is [`MachineError::NotRestored`]. Only then, the
+    /// saved data can be used again. Otherwise the guest or its devices may have continued.
+    pub fn was_not_restored(&self) -> bool {
+        self.0.lock().not_restored
+    }
+
     /// The resets until now.
     pub fn reset_statistics(&self) -> ResetStatistics {
         self.0.lock().statistics.clone()
@@ -2166,6 +2175,7 @@ impl Machine {
             state.failures_are_final = self.failure_timeout.is_zero();
             state.result = None;
             state.powered_off = false;
+            state.not_restored = false;
         }
         let result = self.run_vms();
         #[cfg(test)]
@@ -2225,6 +2235,7 @@ impl Machine {
         // A reset would start another guest than the one that has to continue.
         if matches!(error, MachineError::NotRestored(_)) {
             state.result = Some(Err(text));
+            state.not_restored = true;
             state.over = true;
             return false;
         }

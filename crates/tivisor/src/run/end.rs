@@ -27,6 +27,7 @@ use tivisor::isolation::IsolationStatus;
 use tivisor::machine::{End, MachineHandle};
 use tivisor::seccomp::{self, Allowed};
 
+use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::{EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
 use crate::signals::{self, EndSignals};
@@ -85,7 +86,7 @@ impl Outcome {
     }
 
     /// The main thread has panicked.
-    pub(super) fn panicked() -> Self {
+    fn panicked() -> Self {
         Self {
             is_unknown_to_vm: true,
             ..Self::new(EXIT_FAILED, EndReason::Error, Some(PANICKED.into()))
@@ -101,6 +102,16 @@ const ENDED_BY_API: &str = "the VM was ended through the API";
 pub(super) enum Cause {
     Signal(libc::c_int),
     Terminate,
+}
+
+/// The message for a VM that has not started. A restored one has not continued then, which the user
+/// has to know.
+pub(super) fn not_started(is_restored: bool, error: &str) -> String {
+    if is_restored {
+        format!("error: cannot restore the VM: {error}\n{NOTHING_CHANGED}")
+    } else {
+        format!("error: cannot start the VM: {error}")
+    }
 }
 
 fn ended_by(signal: libc::c_int) -> String {
@@ -119,6 +130,10 @@ fn signal_code(signal: libc::c_int) -> u8 {
 #[derive(Default)]
 pub(super) struct Interruption {
     pub(super) machine: Option<MachineHandle>,
+    /// The VM comes from saved data.
+    pub(super) is_restored: bool,
+    /// The size of its RAM in bytes. It is 0 as long as only the saved data know it.
+    pub(super) ram: u64,
     /// What applies to the process now.
     pub(super) isolation: IsolationStatus,
     /// Those of the VM, and how the process ends. Their lock can be taken with the one of this.
@@ -217,6 +232,15 @@ impl Interruption {
         }
     }
 
+    /// The same after the main thread has panicked. The user knows about the panic already, but not
+    /// what it means for the saved data.
+    pub(super) fn decide_panicked(&mut self, messages: &Output) {
+        if self.is_restored {
+            messages.message(DO_NOT_REPEAT);
+        }
+        self.decide(Outcome::panicked());
+    }
+
     /// The number of the VM, as the events have it.
     fn boot(&self) -> u64 {
         let machine = self.machine.as_ref();
@@ -295,7 +319,7 @@ impl Interruption {
         if self.has_panicked() {
             // The message about the panic itself may come too late.
             messages.message(&format!("error: {PANICKED}"));
-            self.decide(Outcome::panicked());
+            self.decide_panicked(messages);
             return true;
         }
         if self.is_over() {
@@ -456,14 +480,28 @@ impl Interruption {
                     (outcome, end)
                 }
             },
-            Err(e) if !machine.has_started() => {
-                let end = format!("error: cannot start the VM: {e}");
-                let error = Some(without_advice(&e).into());
+            // If it is not certain that the guest and the devices of a restored VM have done nothing,
+            // the user must not repeat it.
+            Err(e)
+                if match self.is_restored {
+                    true => machine.was_not_restored(),
+                    false => !machine.has_started(),
+                } =>
+            {
+                let e = match self.is_restored {
+                    true => without_beginning(&e),
+                    false => &e,
+                };
+                let end = not_started(self.is_restored, e);
+                let error = Some(without_advice(e).into());
                 let outcome = Outcome::new(EXIT_NOT_STARTED, EndReason::Error, error);
                 (outcome, Some(end))
             }
             Err(e) => {
-                let end = format!("error: the VM cannot continue: {e}");
+                let mut end = format!("error: the VM cannot continue: {e}");
+                if self.is_restored {
+                    end = format!("{end}\n{DO_NOT_REPEAT}");
+                }
                 (
                     Outcome::new(EXIT_FAILED, EndReason::Error, Some(e)),
                     Some(end),

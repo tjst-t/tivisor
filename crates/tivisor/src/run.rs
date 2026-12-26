@@ -1,4 +1,4 @@
-//! `tivisor run`: one VM without a daemon.
+//! `tivisor run` and `tivisor restore`: one VM without a daemon.
 
 use std::ffi::OsString;
 use std::fmt::Display;
@@ -25,7 +25,7 @@ use tivisor::firmware::Firmware;
 use tivisor::host::{Host, HostError};
 use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::{BootError, Kernel};
-use tivisor::machine::{BootSource, Config, Machine, MachineError};
+use tivisor::machine::{BootSource, Config, Machine, MachineError, SavedVm};
 use tivisor::on_panic;
 use tivisor::serial::SerialInput;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
@@ -38,17 +38,21 @@ use crate::nic::NicArgument;
 use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
 use crate::preparation::{self, ArgumentFile};
+use crate::saved_files::SavedFiles;
 use crate::signals::EndSignals;
 
 mod end;
+mod saved;
 mod status;
-use end::{Interruption, Outcome, handle_signals, lock};
+use end::{Interruption, Outcome, handle_signals, lock, not_started};
+use saved::SavedArguments;
 use status::{Source, device_names};
 
 #[cfg(test)]
 pub(crate) mod defects;
 
-/// Exit code when the VM could not start.
+/// Exit code when the VM could not start. A restored VM has not continued then, so its saved data can
+/// be used again.
 const EXIT_NOT_STARTED: u8 = 1;
 /// Exit code when the VM started and could not continue, and when this program has a defect.
 const EXIT_FAILED: u8 = 3;
@@ -69,18 +73,41 @@ const LOW_RAM: u64 = 3 << 30;
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arguments {
+    source: VmSource,
+    /// For a restored VM, this is only used from its next reset on.
     boot: Boot,
-    cpus: u32,
-    /// Bytes.
-    memory: u64,
     allocation: RamAllocation,
-    identity: SystemIdentity,
     disks: Vec<DiskArgument>,
     nics: Vec<NicArgument>,
     /// The path of the socket for the management API.
     api: Option<PathBuf>,
     /// Whether the process restricts itself before it handles anything of the guest.
     isolation: bool,
+}
+
+/// Where the VM comes from.
+#[derive(Debug, PartialEq, Eq)]
+enum VmSource {
+    /// It is new.
+    New(NewVm),
+    /// It continues. The saved data have everything that [`NewVm`] has.
+    Saved(SavedArguments),
+}
+
+/// What only a new VM needs.
+#[derive(Debug, PartialEq, Eq)]
+struct NewVm {
+    cpus: u32,
+    /// Bytes.
+    memory: u64,
+    identity: SystemIdentity,
+}
+
+/// The two commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Run,
+    Restore,
 }
 
 /// How the VM starts.
@@ -162,13 +189,13 @@ impl Boot {
 }
 
 impl Arguments {
-    /// Reads the arguments after `run`. The error is a message for the user.
-    pub fn parse(arguments: &[OsString]) -> Result<Self, String> {
+    /// Reads the arguments after the command. The error is a message for the user.
+    pub fn parse(command: Command, arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 11;
-        const READ_ONLY_DISK: usize = 12;
-        const NIC: usize = 13;
-        const NAMES: [&str; 14] = [
+        const DISK: usize = 15;
+        const READ_ONLY_DISK: usize = 16;
+        const NIC: usize = 17;
+        const NAMES: [&str; 18] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -180,15 +207,27 @@ impl Arguments {
             "--system-serial-number",
             "--api",
             "--isolation",
+            "--max-memory-mib",
+            "--time",
+            "--max-stopped-seconds",
+            "--generation-id",
             "--disk",
             "--read-only-disk",
             "--nic",
         ];
         let mut values = [const { None::<OsString> }; DISK];
         let (mut disks, mut nics) = (Vec::new(), Vec::new());
+        let mut directory = None;
+        let is_restore = command == Command::Restore;
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             let bytes = argument.as_bytes();
+            if is_restore && !bytes.starts_with(b"--") {
+                if directory.replace(argument.clone()).is_some() {
+                    return Err(format!("{argument:?} is a second directory"));
+                }
+                continue;
+            }
             let (name, value) = match bytes.iter().position(|&b| b == b'=') {
                 Some(i) => (&bytes[..i], Some(&bytes[i + 1..])),
                 None => (bytes, None),
@@ -197,6 +236,27 @@ impl Arguments {
                 return Err(format!("unknown argument {argument:?}"));
             };
             let name = NAMES[i];
+            match (is_restore, name) {
+                (true, "--cpus" | "--memory-mib" | "--uuid" | "--system-serial-number") => {
+                    let mut text = format!("restore has no {name}, because the VM keeps its own");
+                    if name == "--memory-mib" {
+                        text.push_str("; --max-memory-mib sets a limit for it");
+                    }
+                    return Err(text);
+                }
+                (true, "--firmware") => {
+                    return Err(
+                        "restore has no --firmware, because VMs that start with firmware \
+                                cannot be saved yet"
+                            .into(),
+                    );
+                }
+                (
+                    false,
+                    "--max-memory-mib" | "--time" | "--max-stopped-seconds" | "--generation-id",
+                ) => return Err(format!("{name} is only for the command restore")),
+                _ => {}
+            }
             let value = match value {
                 Some(value) => OsString::from_vec(value.to_vec()),
                 None => match arguments.next() {
@@ -240,15 +300,45 @@ impl Arguments {
             serial_number,
             api,
             isolation,
+            max_memory,
+            time,
+            max_stopped,
+            generation_id,
         ] = values;
         let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
+        if is_restore && kernel.is_none() {
+            return Err("--kernel is missing; the VM needs it for its next restart".into());
+        }
         let boot = Boot::new(kernel, initramfs, command_line, firmware, !disks.is_empty())?;
         let slots = boot.slots().len();
         if disks.len() + nics.len() > slots {
             return Err(format!("more than {slots} disks and network interfaces"));
         }
-        let cpus = number(&required(cpus, "--cpus")?, "--cpus")?;
-        let memory = number(&required(memory, "--memory-mib")?, "--memory-mib")?;
+        let source = match command {
+            Command::Restore => VmSource::Saved(SavedArguments::new(saved::Values {
+                directory,
+                max_memory,
+                time,
+                max_stopped,
+                generation_id,
+            })?),
+            Command::Run => {
+                let cpus = number(&required(cpus, "--cpus")?, "--cpus")?;
+                let memory = number(&required(memory, "--memory-mib")?, "--memory-mib")?;
+                VmSource::New(NewVm {
+                    cpus: cpus
+                        .try_into()
+                        .map_err(|_| format!("--cpus {cpus} is too large"))?,
+                    memory: memory
+                        .checked_mul(1 << 20)
+                        .ok_or(format!("--memory-mib {memory} is too large"))?,
+                    identity: SystemIdentity {
+                        uuid: uuid.map(parse_uuid).transpose()?,
+                        serial_number: serial_number.map(parse_serial_number).transpose()?,
+                    },
+                })
+            }
+        };
         let allocation = match allocation {
             None => RamAllocation::default(),
             Some(value) if value == "on-demand" => RamAllocation::OnDemand,
@@ -258,10 +348,6 @@ impl Arguments {
                     "--memory-allocation is on-demand or prepared, not {value:?}"
                 ));
             }
-        };
-        let identity = SystemIdentity {
-            uuid: uuid.map(parse_uuid).transpose()?,
-            serial_number: serial_number.map(parse_serial_number).transpose()?,
         };
         let isolation = match isolation {
             None => true,
@@ -282,20 +368,22 @@ impl Arguments {
             }
         }
         Ok(Self {
+            source,
             boot,
-            cpus: cpus
-                .try_into()
-                .map_err(|_| format!("--cpus {cpus} is too large"))?,
-            memory: memory
-                .checked_mul(1 << 20)
-                .ok_or(format!("--memory-mib {memory} is too large"))?,
             allocation,
-            identity,
             disks,
             nics,
             api: api.map(PathBuf::from),
             isolation,
         })
+    }
+
+    /// The saved data that the VM comes from, if it is not new.
+    fn saved(&self) -> Option<&SavedArguments> {
+        match &self.source {
+            VmSource::New(_) => None,
+            VmSource::Saved(saved) => Some(saved),
+        }
     }
 
     /// The files that are opened with their paths.
@@ -307,7 +395,11 @@ impl Arguments {
             } => (kernel, initramfs.as_deref()),
             Boot::Firmware(firmware) => (firmware, None),
         };
-        iter::once(&**first).chain(initramfs).chain(disks)
+        let saved = self.saved().map(|saved| saved.directory.as_path());
+        iter::once(&**first)
+            .chain(initramfs)
+            .chain(disks)
+            .chain(saved)
     }
 
     /// Finds these files. The error is a message for the user.
@@ -315,8 +407,16 @@ impl Arguments {
         let find = |name, path: &PathBuf| {
             ArgumentFile::find(path).map_err(|e| cannot_read(name, path, &e))
         };
+        // First, so that nobody looks for another mistake while this is the wrong directory.
+        let saved = self.saved().map(|saved| {
+            let path = &saved.directory;
+            ArgumentFile::find(path)
+                .map_err(|e| format!("cannot use the saved VM in {path:?}: {e}"))
+        });
+        let saved = saved.transpose()?;
         let disks = self.disks.iter().map(DiskArgument::find);
         Ok(Files {
+            saved,
             boot: match &self.boot {
                 Boot::Kernel {
                     kernel,
@@ -343,7 +443,7 @@ impl BootFiles {
     fn read(
         &self,
         inherited: &[OwnedFd],
-        memory: u64,
+        memory: Memory,
         disk_slots: Vec<u8>,
     ) -> Result<BootSource, String> {
         Ok(match self {
@@ -386,8 +486,18 @@ fn parse_serial_number(value: OsString) -> Result<SerialNumber, String> {
     })
 }
 
+/// The most RAM that a file for the start can fill.
+#[derive(Debug, Clone, Copy)]
+struct Memory {
+    bytes: u64,
+    /// The argument that can change it.
+    argument: &'static str,
+}
+
 /// The files of the arguments, before they are opened.
 struct Files {
+    /// The directory with the saved VM.
+    saved: Option<ArgumentFile>,
     boot: BootFiles,
     /// In the order of the arguments.
     disks: Vec<ArgumentFile>,
@@ -447,13 +557,13 @@ fn read_into_ram(
     name: &str,
     file: &ArgumentFile,
     inherited: &[OwnedFd],
-    memory: u64,
+    memory: Memory,
 ) -> Result<Vec<u8>, String> {
-    let limit = memory.min(LOW_RAM);
-    let advice = if memory < LOW_RAM {
-        "check the file or increase --memory-mib"
+    let limit = memory.bytes.min(LOW_RAM);
+    let advice = if memory.bytes < LOW_RAM {
+        format!("check the file or increase {}", memory.argument)
     } else {
-        "check the file"
+        "check the file".into()
     };
     read(name, file, inherited, limit, |path| {
         format!(
@@ -551,7 +661,15 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
     })
 }
 
-fn describe(error: &MachineError, allocation: RamAllocation) -> String {
+fn describe(error: &MachineError, arguments: &Arguments) -> String {
+    match arguments.saved() {
+        Some(_) => saved::describe(error, arguments.allocation),
+        None => describe_new(error, arguments.allocation),
+    }
+}
+
+/// As [`describe`], for a new VM.
+fn describe_new(error: &MachineError, allocation: RamAllocation) -> String {
     match advice(error, allocation) {
         Some(advice) => format!("{error}\nhint: {advice}"),
         None => error.to_string(),
@@ -591,9 +709,9 @@ fn report_events(messages: Output) -> impl FnMut(u64, Event) + Send {
             Event::Started { .. } | Event::Paused | Event::Resumed | Event::Failed { .. } => {
                 return;
             }
-            // This command restores no VM.
-            Event::Restored(_) => return,
-            // And it cannot take a value yet, so the user has no use for it.
+            Event::Restored(restored) => saved::describe_restored(&restored),
+            // The one of a restored VM is in the message above. No argument takes the others yet, so
+            // the user has no use for them.
             Event::NewGenerationId(_) => return,
             Event::Reset(reason) => {
                 if last_reset.is_some_and(|last| last.elapsed() < RESET_INTERVAL) {
@@ -701,19 +819,38 @@ fn create(
     isolation: &Isolation,
 ) -> Result<Machine, String> {
     let mut host = Host::open().map_err(|e| describe_host(&e))?;
-    let unknown = describe_unknown(&host.hidden_features().map_err(|e| e.to_string())?);
+    let describe = |e: MachineError| describe(&e, arguments);
+    // What this version does not know, for a new VM. A restored one has the features that it had.
+    let mut unknown = None;
+    let mut ram_limit = None;
     // Before the files are read, because their limit depends on it.
-    let describe = |e: MachineError| describe(&e, arguments.allocation);
-    let memory = arguments.memory;
-    match &arguments.boot {
-        Boot::Kernel { .. } => {
-            let bits = host.guest_address_bits().map_err(|e| e.to_string())?;
-            AddressMap::direct_boot(memory, bits).map_err(MachineError::from)
+    let memory = match &arguments.source {
+        VmSource::New(NewVm { memory, .. }) => {
+            unknown = describe_unknown(&host.hidden_features().map_err(|e| e.to_string())?);
+            match &arguments.boot {
+                Boot::Kernel { .. } => {
+                    let bits = host.guest_address_bits().map_err(|e| e.to_string())?;
+                    AddressMap::direct_boot(*memory, bits).map_err(MachineError::from)
+                }
+                Boot::Firmware(_) => Firmware::address_map(&host, *memory),
+            }
+            .map_err(describe)?;
+            Memory {
+                bytes: *memory,
+                argument: "--memory-mib",
+            }
         }
-        Boot::Firmware(_) => Firmware::address_map(&host, memory),
-    }
-    .map_err(describe)?;
+        VmSource::Saved(saved) => {
+            let limit = saved.ram_limit(&host)?;
+            ram_limit = Some(limit);
+            Memory {
+                bytes: limit.bytes,
+                argument: "--max-memory-mib",
+            }
+        }
+    };
     let files = files?;
+    let saved_files = files.saved.as_ref().map(SavedFiles::open).transpose()?;
     let (disk_slots, nic_slots) = arguments
         .boot
         .assign_slots(files.disks.len(), arguments.nics.len());
@@ -724,7 +861,8 @@ fn create(
     let disks = disks.map(|(disk, file)| disk.open(file));
     let disks = disks.collect::<Result<Vec<_>, _>>()?;
     let limit = OffloadLimit::new();
-    let nics = arguments.nics.iter().map(|nic| nic.open(limit.clone()));
+    let nics = arguments.nics.iter();
+    let nics = nics.map(|nic| nic.open(limit.clone(), arguments.saved().is_some()));
     let nics = nics.collect::<Result<Vec<_>, _>>()?;
     drop(files);
     backtraces.wait_until_ready().map_err(|e| e.to_string())?;
@@ -736,10 +874,26 @@ fn create(
     defects::before_vm();
     // Whoever has started this command learns at once that the VM has failed.
     let failure_timeout = Duration::ZERO;
-    let topology = Topology::one_package(arguments.cpus);
-    let mut config = Config::new(topology, arguments.memory, boot, failure_timeout);
+    let (mut config, saved) = match &arguments.source {
+        VmSource::New(vm) => {
+            let topology = Topology::one_package(vm.cpus);
+            let mut config = Config::new(topology, vm.memory, boot, failure_timeout);
+            config.identity = vm.identity.clone();
+            (config, None)
+        }
+        VmSource::Saved(saved) => {
+            let (Some(files), Some(limit)) = (&saved_files, ram_limit) else {
+                unreachable!("a saved VM has files and a limit");
+            };
+            let state = saved::read_state(files, limit, &disk_slots, &nic_slots)?;
+            let configuration = &state.contents.configuration;
+            let (topology, ram) = (configuration.topology, configuration.ram());
+            lock(interruption).ram = ram;
+            let config = Config::new(topology, ram, boot, failure_timeout);
+            (config, Some((saved, state, &files.ram)))
+        }
+    };
     config.ram_allocation = arguments.allocation;
-    config.identity = arguments.identity.clone();
     let console = lock(interruption).console.clone();
     if let Some(console) = &console {
         config.serial_input = console.input().clone();
@@ -753,7 +907,10 @@ fn create(
         defects::add_device(_editor)?;
         // Every VM has this device (S-W5).
         let thread = DeviceThread::with_nics(&nics)?;
-        root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
+        let rng = VirtioPci::rng(vm, &thread)?;
+        #[cfg(test)]
+        let rng = defects::watch(rng);
+        root.add(RNG_SLOT, rng)?;
         for (&slot, disk) in disk_slots.iter().zip(&disks) {
             root.add(slot, VirtioPci::disk(vm, &thread, disk)?)?;
         }
@@ -771,7 +928,20 @@ fn create(
         events.add(boot, &event, &names);
         report(boot, event);
     });
-    let machine = Machine::new(host, config).map_err(describe)?;
+    let machine = match saved {
+        None => Machine::new(host, config),
+        Some((saved, state, ram)) => {
+            let saved = SavedVm {
+                state,
+                ram,
+                generation_id: saved.generation_id(),
+                waits: false,
+                time: saved.time,
+            };
+            Machine::restore(host, config, saved, &|| lock(interruption).is_over())
+        }
+    }
+    .map_err(describe)?;
     if let Some(unknown) = unknown {
         messages.message(&unknown);
     }
@@ -798,10 +968,8 @@ pub fn run(arguments: &Arguments) -> ExitCode {
     let inherited = match preparation::close_inherited(arguments.files()) {
         Ok(inherited) => inherited,
         Err(e) => {
-            crate::print_error(&format!(
-                "error: cannot start the VM: cannot close the files that this process has \
-                 inherited: {e}"
-            ));
+            let error = format!("cannot close the files that this process has inherited: {e}");
+            crate::print_error(&not_started(arguments.saved().is_some(), &error));
             return ExitCode::from(EXIT_NOT_STARTED);
         }
     };
@@ -841,7 +1009,7 @@ fn begin_isolation(arguments: &Arguments, socket: Option<&SocketFile>) -> io::Re
         socket,
         disks: !arguments.disks.is_empty(),
         nics: !arguments.nics.is_empty(),
-        restore: false,
+        restore: arguments.saved().is_some(),
     })
 }
 
@@ -879,7 +1047,11 @@ fn isolation_warnings(isolation: &Isolation, arguments: &Arguments) -> Vec<Strin
 
 /// cloud-init looks at the beginning of the UUID to find out whether it runs on Amazon EC2.
 fn uuid_warning(arguments: &Arguments) -> Option<String> {
-    let uuid = arguments.identity.uuid?.to_string();
+    // A restored VM keeps the one that it was started with.
+    let VmSource::New(vm) = &arguments.source else {
+        return None;
+    };
+    let uuid = vm.identity.uuid?.to_string();
     uuid.starts_with("ec2").then(|| {
         format!(
             "warning: --uuid {uuid} begins with \"ec2\", so cloud-init in the guest can take the VM \
@@ -901,11 +1073,12 @@ fn serve(listener: UnixListener, source: Source, messages: Output) -> io::Result
 /// `files` are those of the arguments. If one was not found, this reports it like other errors of
 /// the start, so that a signal does not hide it.
 fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
+    let is_restored = arguments.saved().is_some();
     let signals = EndSignals::block(arguments.api.is_some());
     let failed = |error: &dyn Display| {
         // The message can wait for a reader, and nothing has to be ended by a signal.
         signals.unblock();
-        crate::print_error(&format!("error: cannot start the VM: {error}"));
+        crate::print_error(&not_started(is_restored, &error.to_string()));
         EXIT_NOT_STARTED
     };
     // Before there are threads. A signal waits until the file can be removed again.
@@ -949,7 +1122,14 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
         let removable = socket.clone().filter(|_| isolation.can_remove_socket());
         let interruption = handle_signals(signals, messages.clone(), removable)?;
         // It serves until the process ends.
-        lock(&interruption).isolation = isolation.status();
+        {
+            let mut shared = lock(&interruption);
+            shared.isolation = isolation.status();
+            shared.is_restored = is_restored;
+            if let VmSource::New(vm) = &arguments.source {
+                shared.ram = vm.memory;
+            }
+        }
         let server = match listener {
             Some(listener) => {
                 let shared = Arc::clone(&interruption);
@@ -997,7 +1177,7 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
     let has_panicked = catch_unwind(AssertUnwindSafe(run)).is_err();
     if has_panicked {
         // There is already a message.
-        lock(&interruption).decide(Outcome::panicked());
+        lock(&interruption).decide_panicked(&messages);
     }
     backtraces.finish(limit(panics::BACKTRACE_TIMEOUT));
     let socket = socket.filter(|_| isolation.main_can_remove_socket());
@@ -1037,7 +1217,7 @@ fn run_vm(
             // Together, so that a signal from now on does not change the result.
             let mut interruption = lock(interruption);
             if !interruption.is_over() {
-                messages.message(&format!("error: cannot start the VM: {e}"));
+                messages.message(&not_started(interruption.is_restored, &e));
                 interruption.decide(Outcome::not_created(without_advice(&e)));
             }
             return;
@@ -1057,7 +1237,7 @@ fn run_vm(
     defects::before_start(interruption);
     let result = match machine.run() {
         Err(e) if handle.has_started() => Err(e.to_string()),
-        Err(e) => Err(describe(&e, arguments.allocation)),
+        Err(e) => Err(describe(&e, arguments)),
         Ok(end) => Ok(end),
     };
     #[cfg(test)]
@@ -1089,13 +1269,14 @@ fn run_vm(
 mod tests {
     use std::io::Read;
 
+    use tivisor::clock::GuestTime;
     use tivisor::vm::HiddenFeature;
 
     use super::*;
 
     fn parse(arguments: &[&str]) -> Result<Arguments, String> {
         let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
-        Arguments::parse(&arguments)
+        Arguments::parse(Command::Run, &arguments)
     }
 
     /// The library decides when a stop is long. Whoever resumes the VM may be somebody else, so this
@@ -1148,7 +1329,7 @@ mod tests {
     fn on_demand_is_the_advice_if_the_available_memory_is_unknown() {
         let error = io::Error::from_raw_os_error(libc::EACCES);
         let error = MachineError::Vm(VmError::AvailableMemoryUnknown(error));
-        let text = describe(&error, RamAllocation::Prepared);
+        let text = describe_new(&error, RamAllocation::Prepared);
         assert!(text.contains("/proc/meminfo"), "{text}");
         assert!(text.contains("Permission denied"), "{text}");
         let hint = "\nhint: use --memory-allocation on-demand";
@@ -1159,7 +1340,7 @@ mod tests {
     #[test]
     fn the_api_gets_the_error_without_the_advice() {
         let error = MachineError::Vm(VmError::AllocateRam(io::ErrorKind::OutOfMemory.into()));
-        let text = describe(&error, RamAllocation::OnDemand);
+        let text = describe_new(&error, RamAllocation::OnDemand);
         assert!(text.contains("hint: "), "{text}");
         assert_eq!(without_advice(&text), error.to_string());
         assert_eq!(without_advice("a\nb"), "a\nb");
@@ -1173,13 +1354,15 @@ mod tests {
                 initramfs: Some("i".into()),
                 command_line: "--x console=ttyS0".into(),
             },
-            cpus: 2,
-            memory: 512 << 20,
+            source: VmSource::New(NewVm {
+                cpus: 2,
+                memory: 512 << 20,
+                identity: SystemIdentity {
+                    uuid: Uuid::parse("01234567-89ab-cdef-0123-456789abcdef"),
+                    serial_number: SerialNumber::new("a=b c"),
+                },
+            }),
             allocation: RamAllocation::Prepared,
-            identity: SystemIdentity {
-                uuid: Uuid::parse("01234567-89ab-cdef-0123-456789abcdef"),
-                serial_number: SerialNumber::new("a=b c"),
-            },
             disks: [("d", false), ("r", true), ("e", false)]
                 .map(|(path, read_only)| DiskArgument {
                     path: path.into(),
@@ -1225,7 +1408,10 @@ mod tests {
         };
         assert_eq!(result.boot, kernel);
         assert_eq!(result.allocation, RamAllocation::OnDemand);
-        assert_eq!(result.identity, SystemIdentity::default());
+        let VmSource::New(vm) = &result.source else {
+            panic!("this VM is new");
+        };
+        assert_eq!(vm.identity, SystemIdentity::default());
         assert_eq!(result.api, None);
         assert!(result.isolation);
         let result = parse(&[
@@ -1238,6 +1424,110 @@ mod tests {
         assert_eq!(result.boot, Boot::Firmware("f".into()));
         let files: Vec<_> = result.files().collect();
         assert_eq!(files, [Path::new("f"), Path::new("d")]);
+    }
+
+    #[test]
+    fn a_saved_vm_needs_only_its_directory_and_its_kernel() {
+        let parse = |arguments: &[&str]| {
+            let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+            Arguments::parse(Command::Restore, &arguments)
+        };
+        let saved = |result: Arguments| match result.source {
+            VmSource::Saved(saved) => saved,
+            VmSource::New(_) => panic!("this VM is not new"),
+        };
+        let result = parse(&["d", "--kernel=k"]).unwrap();
+        let files: Vec<_> = result.files().collect();
+        assert_eq!(files, [Path::new("k"), Path::new("d")]);
+        let expected = SavedArguments {
+            directory: "d".into(),
+            max_ram: None,
+            time: GuestTime::Saved,
+            keeps_generation_id: false,
+        };
+        assert_eq!(saved(result), expected);
+        let all = [
+            "--kernel=k",
+            "--initramfs=i",
+            "--cmdline=c",
+            "--disk=e",
+            "--read-only-disk=r",
+            "--nic=t,02:00:00:00:00:01",
+            "--memory-allocation=prepared",
+            "--api=s",
+            "--isolation=off",
+            "--max-memory-mib=64",
+            "d",
+            "--time=real",
+            "--max-stopped-seconds=700",
+            "--generation-id=keep",
+        ];
+        let result = parse(&all).unwrap();
+        assert_eq!(result.allocation, RamAllocation::Prepared);
+        assert_eq!((result.disks.len(), result.nics.len()), (2, 1));
+        assert!(!result.isolation && result.api.is_some());
+        let expected = SavedArguments {
+            directory: "d".into(),
+            max_ram: Some(64 << 20),
+            time: GuestTime::Real {
+                max: Duration::from_secs(700),
+            },
+            keeps_generation_id: true,
+        };
+        assert_eq!(saved(result), expected);
+        let result = parse(&["--kernel=k", "d", "--time=real"]).unwrap();
+        assert_eq!(saved(result).time, GuestTime::REAL);
+
+        for (arguments, message) in [
+            (&[][..], "--kernel is missing"),
+            (
+                &["--kernel=k"],
+                "the directory with the saved VM is missing",
+            ),
+            (
+                &["", "--kernel=k"],
+                "the directory with the saved VM is missing",
+            ),
+            (&["d", "--kernel=k", "e"], "\"e\" is a second directory"),
+            (&["d", "--cpus=1"], "restore has no --cpus"),
+            (&["d", "--memory-mib=1"], "restore has no --memory-mib"),
+            (&["d", "--uuid=1"], "restore has no --uuid"),
+            (
+                &["d", "--system-serial-number=1"],
+                "restore has no --system-serial-number",
+            ),
+            (&["d", "--firmware=f"], "restore has no --firmware"),
+            (
+                &["d", "--kernel=k", "--time=now"],
+                "--time is saved or real, not \"now\"",
+            ),
+            (
+                &["d", "--kernel=k", "--generation-id=1"],
+                "--generation-id is new or keep",
+            ),
+            (
+                &["d", "--kernel=k", "--max-stopped-seconds=1"],
+                "--max-stopped-seconds needs --time real",
+            ),
+            (
+                &["d", "--kernel=k", "--time=saved", "--max-stopped-seconds=1"],
+                "--max-stopped-seconds needs --time real",
+            ),
+            (
+                &["d", "--kernel=k", "--max-memory-mib=17592186044416"],
+                "--max-memory-mib 17592186044416 is too large",
+            ),
+        ] {
+            let error = parse(arguments).unwrap_err();
+            assert!(error.starts_with(message), "{arguments:?}: {error}");
+        }
+        for argument in ["--max-memory-mib=1", "--time=real", "--generation-id=new"] {
+            let error = super::Arguments::parse(Command::Run, &[argument.into()]).unwrap_err();
+            assert!(
+                error.ends_with("is only for the command restore"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -1273,7 +1563,11 @@ mod tests {
         let file = std::env::temp_dir().join(name);
         std::fs::write(&file, b"any content").unwrap();
         let files = BootFiles::Firmware(ArgumentFile::find(file.as_ref()).unwrap());
-        let source = files.read(&[], 256 << 20, vec![2, 3, 4]);
+        let memory = Memory {
+            bytes: 256 << 20,
+            argument: "--memory-mib",
+        };
+        let source = files.read(&[], memory, vec![2, 3, 4]);
         std::fs::remove_file(&file).unwrap();
         let Ok(BootSource::Firmware(firmware)) = source else {
             panic!("not a firmware");

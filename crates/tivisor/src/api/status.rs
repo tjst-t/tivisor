@@ -87,7 +87,7 @@ pub struct Status {
     /// Why the process ends, if the VM does not know it: it could not be created, or the process has
     /// a defect.
     pub error: Option<String>,
-    /// Bytes.
+    /// Bytes. 0 if it is not known yet, because the VM comes from saved data that nobody has read.
     pub ram: u64,
     /// The names of the devices by their PCI slot, for example `disks/disk0`. Others are not
     /// reported.

@@ -697,7 +697,12 @@ fn describe_status(status: &mut Members) -> Result<String, InvalidParameter> {
         add("Triple fault:", &fault);
     }
     let ram: u64 = status.required("ram_bytes")?;
-    add("RAM:", &format!("{} MiB", ram >> 20));
+    // While a VM is restored, only its saved data know the size.
+    let ram = match ram {
+        0 => "not known yet".into(),
+        ram => format!("{} MiB", ram >> 20),
+    };
+    add("RAM:", &ram);
     let vcpus = status.optional_objects("vcpus", |vcpu| {
         let [id, thread] = ["id", "thread"].map(|name| vcpu.required::<u64>(name));
         Ok::<_, InvalidParameter>(format!("{}={}", id?, thread?))

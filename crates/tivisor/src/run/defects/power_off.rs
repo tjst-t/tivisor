@@ -58,10 +58,8 @@ fn process_with_a_disk() {
             initramfs: initramfs.exists().then_some(initramfs),
             command_line: "console=ttyS0 panic=-1".into(),
         },
-        cpus: 2,
-        memory: 256 << 20,
+        source: new_vm(2, 256 << 20),
         allocation: RamAllocation::OnDemand,
-        identity: SystemIdentity::default(),
         isolation: true,
         nics: Vec::new(),
     });

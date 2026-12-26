@@ -430,6 +430,12 @@ impl Host {
         self.files = Arc::new(files);
     }
 
+    /// Bytes of memory that this host could give to processes now. It is only an estimate, and a
+    /// cgroup can have a lower limit.
+    pub fn available_memory(&self) -> std::io::Result<u64> {
+        crate::memory::available_memory(&self.files)
+    }
+
     /// Number of physical address bits that guests can use on this host.
     pub fn guest_address_bits(&self) -> Result<u32, VmError> {
         Ok(cpuid::physical_address_bits(&self.supported_cpuid()?))

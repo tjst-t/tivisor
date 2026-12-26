@@ -85,9 +85,9 @@ impl Content {
             Event::Started { paused: false, .. } => pausing("started", &[]),
             Event::Paused => pausing("paused", OPERATOR),
             Event::Resumed => pausing("resumed", &[]),
-            // No command restores a VM yet. `Started` follows at once.
+            // `Started` follows, and whoever has started the process knows that it restores a VM.
             Event::Restored(_) => return None,
-            // Nobody could use it: no command takes it yet, and the status does not have it.
+            // Nobody could use it: no command takes a value, and the status does not have it.
             Event::NewGenerationId(_) => return None,
             Event::Reset(reason) => Self {
                 code: Some(reset_reason(*reason)),

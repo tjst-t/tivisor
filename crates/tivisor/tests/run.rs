@@ -674,7 +674,7 @@ fn a_wrong_command_line_has_its_own_exit_code() {
     }
     let (code, output, errors) = Process::start(&mut tivisor(&["run", "--help"])).finish();
     assert_eq!((code, &*errors), (Some(0), ""));
-    assert!(output.contains("Exit codes of run:"));
+    assert!(output.contains("Exit codes of run and restore:"));
 }
 
 #[test]

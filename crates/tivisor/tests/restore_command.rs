@@ -1,0 +1,929 @@
+//! The command `tivisor restore`, as a process. The library saves the VMs.
+
+use std::fs::{self, File, FileType, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use tivisor::address_map::AddressMap;
+use tivisor::api::client::{self, ConsoleConnection, Format, Identity, Operation};
+use tivisor::clock::ClockState;
+use tivisor::host::Host;
+use tivisor::linux::Kernel;
+use tivisor::machine::{BootSource, Config, End, Machine};
+use tivisor::save::SaveFiles;
+use tivisor::saved::SavedState;
+use tivisor::serial::SerialInput;
+use tivisor::topology::Topology;
+use tivisor::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci};
+
+#[macro_use]
+mod common;
+#[path = "common/boot.rs"]
+mod boot;
+#[path = "common/directory.rs"]
+mod directory;
+use directory::Directory;
+
+/// Only for something that has gone wrong, also on a busy host.
+const TIMEOUT: Duration = Duration::from_secs(600);
+
+const RAM: u64 = 64 << 20;
+const DISK: usize = 8192;
+const NOTHING_CHANGED: &str = "tivisor: this attempt has not run the guest, and has changed \
+                               nothing in the saved data and on the disks\n";
+const DO_NOT_REPEAT: &str = "do not restore the same saved data again";
+
+// Prints "ready." and sends back every byte, with a letter that counts them: `A` after the first one.
+// So the output tells whether the guest continues or begins again. Ctrl+D turns the power off, Ctrl+R
+// restarts the VM, and Ctrl+X ends the guest with an error.
+machine_code!(
+    echo,
+    "mov esp, 0x1fff000",
+    "mov ebx, 0x41",
+    "mov edx, 0x3fa",
+    "mov al, 1",
+    "out dx, al",
+    "lea rsi, [rip + 6f]",
+    "mov edx, 0x3f8",
+    "mov ecx, 7",
+    "rep outsb",
+    "1: mov edx, 0x3fd",
+    "in al, dx",
+    "test al, 1",
+    "jnz 2f",
+    "pause",
+    "jmp 1b",
+    "2: mov edx, 0x3f8",
+    "in al, dx",
+    "cmp al, 4",
+    "je 3f",
+    "cmp al, 18",
+    "je 4f",
+    "cmp al, 24",
+    "je 5f",
+    "out dx, al",
+    "mov al, bl",
+    "out dx, al",
+    "inc ebx",
+    "jmp 1b",
+    "3: mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "7: hlt",
+    "jmp 7b",
+    "4: mov al, 0xfe",
+    "out 0x64, al",
+    "jmp 7b",
+    "5: mov eax, 0xd0000000", // there is no RAM
+    "jmp rax",
+    "6: .ascii \"ready.\\n\"",
+);
+const POWER_OFF: &[u8] = b"\x04";
+const RESTART: &[u8] = b"\x12";
+const FAIL: &[u8] = b"\x18";
+
+#[track_caller]
+fn wait_until(what: &str, mut is_true: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !is_true() {
+        assert!(start.elapsed() < TIMEOUT, "not true in time: {what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[derive(Clone, Default)]
+struct Bytes(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Bytes {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Bytes {
+    fn collect(&self, mut from: impl Read + Send + 'static) -> thread::JoinHandle<()> {
+        let mut bytes = self.clone();
+        thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut bytes);
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+
+    #[track_caller]
+    fn wait_for(&self, text: &str) {
+        let start = Instant::now();
+        while !self.text().contains(text) {
+            assert!(start.elapsed() < TIMEOUT, "{text:?}: {:?}", self.text());
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn open_disk(path: &Path, read_only: bool) -> Disk {
+    let mut options = OpenOptions::new();
+    options.read(true).write(!read_only);
+    let file = options.custom_flags(libc::O_DIRECT).open(path).unwrap();
+    let options = DiskOptions {
+        read_only,
+        ..DiskOptions::default()
+    };
+    Disk::new(file.into(), options).unwrap()
+}
+
+type Content = (FileType, u64, SystemTime, Vec<u8>);
+
+/// The files of a saved guest, which has sent one byte back.
+struct Saved {
+    directory: Directory,
+    /// Each with whether it is read-only.
+    disks: Vec<(PathBuf, bool)>,
+}
+
+impl Saved {
+    /// `disks` tells for each disk whether it is read-only.
+    fn new(disks: &[bool]) -> Self {
+        // The directory for temporary files can be on a file system without direct I/O.
+        let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+        let disks = disks.iter().enumerate().map(|(i, read_only)| {
+            let path = directory.0.join(format!("disk{i}"));
+            fs::write(&path, vec![i as u8; DISK]).unwrap();
+            (path, *read_only)
+        });
+        let saved = Self {
+            disks: disks.collect(),
+            directory,
+        };
+        fs::write(saved.kernel(), boot::bzimage(echo())).unwrap();
+        fs::create_dir(saved.path()).unwrap();
+        saved.save();
+        saved
+    }
+
+    fn save(&self) {
+        let boot = BootSource::Kernel(Kernel::new(boot::bzimage(echo())));
+        let mut config = Config::new(Topology::one_package(2), RAM, boot, Duration::ZERO);
+        let (output, input) = (Bytes::default(), SerialInput::new());
+        config.serial = Box::new(output.clone());
+        config.serial_input = input.clone();
+        let disks = self.disks.iter();
+        let disks: Vec<_> = disks.map(|(path, ro)| open_disk(path, *ro)).collect();
+        config.add_devices = Box::new(move |vm, root, _| {
+            // The places are those of `tivisor run`.
+            let thread = DeviceThread::new()?;
+            root.add(1, VirtioPci::rng(vm, &thread)?)?;
+            for (slot, disk) in (2..).zip(&disks) {
+                root.add(slot, VirtioPci::disk(vm, &thread, disk)?)?;
+            }
+            Ok(())
+        });
+        let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        let handle = machine.handle();
+        let running = thread::spawn(move || {
+            let end = machine.run().unwrap();
+            // The files can be used again only after that.
+            machine.wait_until_unused(TIMEOUT).unwrap();
+            end
+        });
+        output.wait_for("ready.\n");
+        wait_until("the guest takes the byte", || input.send(b"a") == 1);
+        output.wait_for("aA");
+        let create = |name| File::create(self.path().join(name)).unwrap();
+        let (state, ram) = (create("state"), create("ram"));
+        let files = SaveFiles {
+            state: &state,
+            ram: &ram,
+        };
+        handle.save(&files, TIMEOUT, &|| false).unwrap();
+        assert!(handle.end());
+        assert_eq!(running.join().unwrap(), End::Requested);
+    }
+
+    fn path(&self) -> PathBuf {
+        self.directory.0.join("saved")
+    }
+
+    fn kernel(&self) -> PathBuf {
+        self.directory.0.join("kernel")
+    }
+
+    /// Changes the state in its file.
+    fn change(&self, change: impl FnOnce(&mut SavedState)) {
+        let path = self.path().join("state");
+        let mut state = SavedState::read_from_file(&File::open(&path).unwrap()).unwrap();
+        change(&mut state);
+        fs::write(path, state.to_bytes().unwrap()).unwrap();
+    }
+
+    fn change_clocks(&self, change: impl FnOnce(&mut ClockState)) {
+        self.change(|state| change(&mut state.contents.clocks));
+    }
+
+    /// `tivisor restore` with the right arguments.
+    fn command(&self) -> Command {
+        let mut command = self.command_without_disks();
+        for (path, read_only) in &self.disks {
+            command.arg(match read_only {
+                true => "--read-only-disk",
+                false => "--disk",
+            });
+            command.arg(path);
+        }
+        command
+    }
+
+    fn command_without_disks(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        command.arg("restore").arg(self.path());
+        command.arg("--kernel").arg(self.kernel());
+        command
+    }
+
+    fn restore(&self, arguments: &[&str]) -> Restored {
+        Restored::start(self, self.command().args(arguments))
+    }
+
+    /// Fails if this does not end with an error that leaves everything as it was. Returns the
+    /// messages.
+    #[track_caller]
+    fn is_refused(&self, command: &mut Command, message: &str) -> String {
+        let before = self.content();
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut process = Guard(command.spawn().unwrap());
+        let (output, errors) = (Bytes::default(), Bytes::default());
+        let readers = [
+            output.collect(process.0.stdout.take().unwrap()),
+            errors.collect(process.0.stderr.take().unwrap()),
+        ];
+        wait_until("the end", || {
+            // The guest would never end.
+            let errors = errors.text();
+            let is_restored = errors.contains("restored the saved VM ");
+            assert!(!is_restored, "{message}: {errors}");
+            process.0.try_wait().unwrap().is_some()
+        });
+        let _ = readers.map(|reader| reader.join().unwrap());
+        let errors = errors.text();
+        let code = process.0.wait().unwrap().code();
+        assert_eq!(code, Some(1), "{message}: {errors}");
+        assert_eq!(output.text(), "", "{message}");
+        assert!(errors.contains("tivisor: error: cannot restore the VM: "));
+        assert!(errors.contains(message), "{message}: {errors}");
+        assert!(errors.ends_with(NOTHING_CHANGED), "{message}: {errors}");
+        // The beginning of the error is not there twice.
+        assert_eq!(
+            errors.matches("cannot restore the VM").count(),
+            1,
+            "{errors}"
+        );
+        assert!(self.content() == before, "{message}");
+        errors
+    }
+
+    /// The disks and the saved data: what kind of file each is, its size, when it was changed, and
+    /// what is in it. Some of the files are missing, no files, or too large to read.
+    fn content(&self) -> Vec<Option<Content>> {
+        let saved = ["state", "ram"].map(|name| self.path().join(name));
+        let disks = self.disks.iter().map(|(path, _)| path);
+        let content = |path: &PathBuf| {
+            let file = path.symlink_metadata().ok()?;
+            let is_readable = file.is_file() && file.len() <= 2 * RAM;
+            let data = is_readable.then(|| fs::read(path).unwrap());
+            let changed = file.modified().unwrap();
+            Some((
+                file.file_type(),
+                file.len(),
+                changed,
+                data.unwrap_or_default(),
+            ))
+        };
+        disks.chain(&saved).map(content).collect()
+    }
+}
+
+/// A process with a VM, which is killed if the test fails.
+struct Restored {
+    process: Child,
+    output: Bytes,
+    errors: Bytes,
+    readers: Vec<thread::JoinHandle<()>>,
+    socket: PathBuf,
+    _directory: Directory,
+}
+
+impl Restored {
+    /// Adds a socket to the arguments, and waits until the guest runs.
+    fn start(saved: &Saved, command: &mut Command) -> Self {
+        let directory = Directory::for_sockets();
+        let socket = directory.0.join("api");
+        let command = command.arg("--api").arg(&socket);
+        command.stdin(Stdio::null());
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut process = command.spawn().unwrap();
+        let (output, errors) = (Bytes::default(), Bytes::default());
+        let readers = vec![
+            output.collect(process.stdout.take().unwrap()),
+            errors.collect(process.stderr.take().unwrap()),
+        ];
+        let mut restored = Self {
+            process,
+            output,
+            errors,
+            readers,
+            socket,
+            _directory: directory,
+        };
+        wait_until("the VM runs", || {
+            let ended = restored.process.try_wait().unwrap();
+            assert!(ended.is_none(), "{ended:?}: {}", restored.errors.text());
+            restored.errors.text().contains("restored the saved VM ")
+        });
+        assert!(saved.path().is_dir());
+        restored
+    }
+
+    fn status(&self) -> String {
+        let start = Instant::now();
+        loop {
+            match client::status(&self.socket, Format::Text) {
+                Ok(status) => return status,
+                Err(e) => assert!(start.elapsed() < TIMEOUT, "{e}"),
+            }
+        }
+    }
+
+    fn console(&self) -> Console {
+        let start = Instant::now();
+        loop {
+            match client::open_console(&self.socket, None, 0, true) {
+                Ok(connection) => return Console::new(connection),
+                Err(e) => assert!(start.elapsed() < TIMEOUT, "{e:?}"),
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Returns the exit code, the output of the guest, and the messages.
+    fn wait(mut self) -> (Option<i32>, String, String) {
+        wait_until("the end", || self.process.try_wait().unwrap().is_some());
+        for reader in self.readers.drain(..) {
+            reader.join().unwrap();
+        }
+        let code = self.process.wait().unwrap().code();
+        assert!(!self.socket.exists());
+        (code, self.output.text(), self.errors.text())
+    }
+
+    /// Lets the guest turn its power off, and returns the messages.
+    fn turn_off(self) -> String {
+        self.console().send(POWER_OFF);
+        let (code, _, errors) = self.wait();
+        assert_eq!(code, Some(0), "{errors}");
+        errors
+    }
+}
+
+impl Drop for Restored {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+struct Console {
+    stream: UnixStream,
+    output: Bytes,
+}
+
+impl Console {
+    fn new(connection: ConsoleConnection) -> Self {
+        let mut output = Bytes::default();
+        output.write_all(&connection.received).unwrap();
+        connection.stream.set_nonblocking(false).unwrap();
+        connection.stream.set_read_timeout(None).unwrap();
+        connection.stream.set_write_timeout(None).unwrap();
+        output.collect(connection.stream.try_clone().unwrap());
+        Self {
+            stream: connection.stream,
+            output,
+        }
+    }
+
+    fn send(&self, bytes: &[u8]) {
+        (&self.stream).write_all(bytes).unwrap();
+    }
+}
+
+fn operate(socket: &Path, operation: Operation) {
+    let identity = Identity::new(socket, None, None).unwrap();
+    client::operate(socket, operation, &identity).unwrap();
+}
+
+/// The guest continues in another process, with disks, the API and its console, and with the usual
+/// isolation. One system call too few would end the process.
+#[test]
+fn a_saved_guest_continues_with_everything() {
+    let saved = Saved::new(&[false, true]);
+    let restored = saved.restore(&[]);
+    let status = restored.status();
+    for expected in [
+        "State:          running\n",
+        "RAM:            64 MiB\n",
+        "vCPUs:          2\n",
+        "rng/rng0 (slot 1)",
+        "disks/disk0 (slot 2)",
+        "disks/disk1 (slot 3)",
+        "Isolation:      on, seccomp: all",
+    ] {
+        assert!(status.contains(expected), "{expected}: {status}");
+    }
+    // This attempt has changed nothing, but that does not make the data useful again.
+    saved.is_refused(&mut saved.command(), "somebody else uses it");
+    let console = restored.console();
+    console.send(b"b");
+    console.output.wait_for("bB");
+    operate(&restored.socket, Operation::Pause);
+    console.send(b"c");
+    operate(&restored.socket, Operation::Resume);
+    console.output.wait_for("cC");
+    // From here on, the guest is a new one.
+    console.send(RESTART);
+    console.output.wait_for("ready.\n");
+    console.send(b"d");
+    console.output.wait_for("dA");
+    operate(&restored.socket, Operation::Reset);
+    wait_until("another start", || {
+        console.output.text().matches("ready.\n").count() == 2
+    });
+    console.send(b"e");
+    console.output.wait_for("eA");
+    console.send(POWER_OFF);
+    let (code, output, errors) = restored.wait();
+    assert_eq!(code, Some(0), "{errors}");
+    assert_eq!(output, "bBcCready.\ndAready.\neA");
+    for expected in [
+        "its VM Generation ID is ",
+        "advanced by 0.000 s; its TSC has ",
+        "tivisor: the guest restarts the VM\n",
+    ] {
+        assert!(errors.contains(expected), "{expected}: {errors}");
+    }
+    let stopped = number_before(&errors, " s before the save");
+    assert!((0.0..600.0).contains(&stopped), "{errors}");
+    assert!(!errors.contains(DO_NOT_REPEAT), "{errors}");
+}
+
+/// The VM has everything that is necessary after a reset, although the process cannot open files then.
+#[test]
+fn the_directory_is_not_used_after_the_start() {
+    let saved = Saved::new(&[]);
+    let restored = saved.restore(&["--memory-allocation=prepared"]);
+    fs::remove_dir_all(saved.path()).unwrap();
+    fs::remove_file(saved.kernel()).unwrap();
+    let console = restored.console();
+    console.send(b"b");
+    console.output.wait_for("bB");
+    console.send(RESTART);
+    console.output.wait_for("ready.\n");
+    restored.turn_off();
+}
+
+/// After that, the disks can have changed.
+#[test]
+fn a_restored_vm_that_fails_must_not_be_restored_again() {
+    let saved = Saved::new(&[]);
+    let restored = saved.restore(&["--isolation=off"]);
+    restored.console().send(FAIL);
+    let (code, _, errors) = restored.wait();
+    assert_eq!(code, Some(3), "{errors}");
+    assert!(
+        errors.contains("error: the VM cannot continue: "),
+        "{errors}"
+    );
+    assert!(errors.contains(DO_NOT_REPEAT), "{errors}");
+    assert!(!errors.contains("has changed nothing"), "{errors}");
+    assert!(errors.contains("warning: --isolation off"), "{errors}");
+}
+
+/// Whatever is wrong with the files, the process ends soon, with a reason and without damage.
+#[test]
+fn unusable_saved_data_are_refused() {
+    type Change = fn(&Path);
+    fn cut(path: &Path, by: u64) {
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - by).unwrap();
+    }
+    fn flip(path: &Path, at: usize) {
+        let mut data = fs::read(path).unwrap();
+        data[at] ^= 1;
+        fs::write(path, data).unwrap();
+    }
+    fn make_pipe(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the name is a valid string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+    fn replace(path: &Path, make: impl FnOnce(&Path)) {
+        fs::remove_file(path).unwrap();
+        make(path);
+    }
+    let changes: [(&str, Change, &str); 17] = [
+        ("", |p| fs::remove_dir_all(p).unwrap(), "No such file"),
+        (
+            "",
+            |p| {
+                fs::remove_dir_all(p).unwrap();
+                fs::write(p, b"").unwrap();
+            },
+            "this is not a directory",
+        ),
+        (
+            "state",
+            |p| replace(p, |_| {}),
+            "state\" of the saved VM: No such file",
+        ),
+        (
+            "ram",
+            |p| replace(p, |_| {}),
+            "ram\" of the saved VM: No such file",
+        ),
+        (
+            "state",
+            |p| replace(p, |p| symlink("/dev/zero", p).unwrap()),
+            "a symbolic link",
+        ),
+        (
+            "ram",
+            |p| replace(p, |p| symlink("/dev/zero", p).unwrap()),
+            "a symbolic link",
+        ),
+        (
+            "state",
+            |p| replace(p, |p| fs::create_dir(p).unwrap()),
+            "not a regular file",
+        ),
+        ("state", |p| replace(p, make_pipe), "not a regular file"),
+        ("ram", |p| replace(p, make_pipe), "not a regular file"),
+        ("state", |p| fs::write(p, b"").unwrap(), "is not complete"),
+        ("state", |p| cut(p, 1), "is not complete"),
+        ("state", |p| flip(p, 200), "is damaged"),
+        (
+            "state",
+            |p| fs::write(p, vec![0; 1 << 20]).unwrap(),
+            "not a saved state",
+        ),
+        // Most of it is a hole. All of it would not fit into the memory.
+        (
+            "state",
+            |p| {
+                File::options()
+                    .write(true)
+                    .open(p)
+                    .unwrap()
+                    .set_len(1 << 42)
+                    .unwrap()
+            },
+            "more data after the saved state",
+        ),
+        (
+            "ram",
+            |p| fs::write(p, b"").unwrap(),
+            "has 0 bytes instead of",
+        ),
+        ("ram", |p| cut(p, 4096), "bytes instead of"),
+        (
+            "ram",
+            |p| flip(p, 20),
+            "the header of the file with the RAM is damaged",
+        ),
+    ];
+    let saved = Saved::new(&[false]);
+    let good = ["state", "ram"].map(|name| fs::read(saved.path().join(name)).unwrap());
+    let put_back = || {
+        let _ = fs::remove_dir_all(saved.path());
+        let _ = fs::remove_file(saved.path());
+        fs::create_dir(saved.path()).unwrap();
+        for (name, data) in ["state", "ram"].iter().zip(&good) {
+            fs::write(saved.path().join(name), data).unwrap();
+        }
+    };
+    for (name, change, message) in changes {
+        put_back();
+        let path = match name {
+            "" => saved.path(),
+            name => saved.path().join(name),
+        };
+        change(&path);
+        saved.is_refused(&mut saved.command(), message);
+    }
+    // The two files are good, but not from the same save.
+    put_back();
+    let other = Saved::new(&[false]);
+    fs::copy(other.path().join("ram"), saved.path().join("ram")).unwrap();
+    saved.is_refused(&mut saved.command(), "belongs to the saved state");
+    saved.is_refused(&mut saved.command(), "hint: both files in the directory");
+    // None of this has changed anything, so the data still work.
+    put_back();
+    let restored = saved.restore(&[]);
+    let console = restored.console();
+    console.send(b"b");
+    console.output.wait_for("bB");
+    restored.turn_off();
+}
+
+/// The data can come from anywhere, so they do not decide alone how much memory is used.
+#[test]
+fn the_ram_has_a_limit() {
+    let saved = Saved::new(&[]);
+    saved.is_refused(
+        saved.command().arg("--max-memory-mib=63"),
+        "the saved VM has 64 MiB of RAM, but --max-memory-mib allows only 63 MiB\n\
+         tivisor: hint: increase --max-memory-mib\n",
+    );
+    saved.restore(&["--max-memory-mib=64"]).turn_off();
+    // More than any host has.
+    saved.change(|state| {
+        let map = AddressMap::direct_boot(16 << 40, 48).unwrap();
+        state.contents.configuration.addresses = map;
+    });
+    let message = "the saved VM has 16777216 MiB of RAM, but the host has available only ";
+    saved.is_refused(&mut saved.command(), message);
+}
+
+/// What the user gives again has to be what the guest had.
+#[test]
+fn other_devices_are_refused() {
+    let saved = Saved::new(&[false, true]);
+    let [first, second] = [0, 1].map(|i| saved.disks[i].0.as_os_str());
+    let disks = |arguments: &[(&str, _)]| {
+        let mut command = saved.command_without_disks();
+        for (name, path) in arguments {
+            command.arg(name).arg(path);
+        }
+        command
+    };
+    for (arguments, message) in [
+        (
+            &[("--disk", first)][..],
+            "the saved VM has 2 disks and 0 network interfaces, but the arguments have 1 disks and 0 \
+             network interfaces\ntivisor: hint: give the same --disk",
+        ),
+        (
+            &[],
+            "the saved VM has 2 disks and 0 network interfaces, but the arguments have 0 disks",
+        ),
+        (
+            &[
+                ("--disk", first),
+                ("--read-only-disk", second),
+                ("--disk", saved.kernel().as_os_str()),
+            ],
+            "but the arguments have 3 disks",
+        ),
+        (
+            &[("--read-only-disk", second), ("--disk", first)],
+            "PCI slot 2",
+        ),
+        (&[("--disk", first), ("--disk", second)], "PCI slot 3"),
+    ] {
+        // The kernel has no size that a disk can have.
+        let file = File::options().write(true).open(saved.kernel()).unwrap();
+        file.set_len(DISK as u64).unwrap();
+        saved.is_refused(&mut disks(arguments), message);
+    }
+    let file = File::options().write(true).open(first).unwrap();
+    file.set_len(2 * DISK as u64).unwrap();
+    saved.is_refused(
+        &mut saved.command(),
+        "it was 8192 bytes when the VM was saved, and is 16384 bytes now",
+    );
+    file.set_len(DISK as u64).unwrap();
+    // The next reset needs it, so this is found now.
+    fs::write(saved.kernel(), b"no kernel").unwrap();
+    saved.is_refused(&mut saved.command(), "hint: --kernel needs a bzImage");
+    fs::remove_file(saved.kernel()).unwrap();
+    saved.is_refused(&mut saved.command(), "cannot read --kernel");
+}
+
+fn now() -> u64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.unwrap().as_nanos() as u64
+}
+
+const SECOND: u64 = 1_000_000_000;
+
+/// The number before `after` in the text.
+#[track_caller]
+fn number_before(text: &str, after: &str) -> f64 {
+    let (before, _) = text
+        .split_once(after)
+        .unwrap_or_else(|| panic!("{after}: {text}"));
+    let number = before.rsplit(' ').next().unwrap();
+    number.parse().unwrap()
+}
+
+#[test]
+fn the_user_decides_about_the_time() {
+    let saved = Saved::new(&[]);
+    let set = |passed: u64, stopped: u64| {
+        saved.change_clocks(|clocks| {
+            clocks.real_time = now() - passed * SECOND;
+            clocks.stopped = stopped * SECOND;
+        });
+    };
+    set(300, 100);
+    for arguments in [&[][..], &["--time=saved"]] {
+        let errors = saved.restore(arguments).turn_off();
+        assert!(
+            errors.contains("stopped for 100.000 s before the save"),
+            "{errors}"
+        );
+        assert!(errors.contains("were advanced by 0.000 s; "), "{errors}");
+    }
+    // Not at the limit, because a busy host needs some time.
+    set(300, 100);
+    let errors = saved.restore(&["--time=real"]).turn_off();
+    let advanced = number_before(&errors, " s, which leaves them");
+    assert!((300.0..500.0).contains(&advanced), "{errors}");
+    assert!(
+        !errors.contains("warning: the guest was stopped"),
+        "{errors}"
+    );
+
+    set(300, 301);
+    let mut command = saved.command();
+    let message = " s have passed since the VM was saved, and it had already been stopped for 301 s \
+                   then, but its guest may only miss 600 s in total\ntivisor: hint: check that";
+    let errors = saved.is_refused(command.arg("--time=real"), message);
+    let passed = number_before(&errors, " s have passed since");
+    assert!((300.0..900.0).contains(&passed), "{errors}");
+    let more = ["--time=real", "--max-stopped-seconds=3000"];
+    let errors = saved.restore(&more).turn_off();
+    // Once in the whole process, also after the restart.
+    let warning = "warning: the guest was stopped for ";
+    assert_eq!(errors.matches(warning).count(), 1, "{errors}");
+
+    // This is long without an advance too.
+    set(0, 700);
+    let restored = saved.restore(&[]);
+    let console = restored.console();
+    console.send(RESTART);
+    console.output.wait_for("ready.\n");
+    let errors = restored.turn_off();
+    assert_eq!(errors.matches(warning).count(), 1, "{errors}");
+    let (_, after) = errors.split_once(warning).unwrap();
+    let stopped: u64 = after.split(' ').next().unwrap().parse().unwrap();
+    assert!((700..1300).contains(&stopped), "{errors}");
+
+    saved.change_clocks(|clocks| {
+        clocks.real_time = now() + 1000 * SECOND;
+        clocks.stopped = 0;
+    });
+    let errors = saved.restore(&["--time", "real"]).turn_off();
+    assert!(
+        errors.contains("warning: the clock of this host is 9"),
+        "{errors}"
+    );
+    assert!(errors.contains("were advanced by 0.000 s"), "{errors}");
+}
+
+#[test]
+fn the_generation_id_is_new_unless_the_user_keeps_it() {
+    let saved = Saved::new(&[]);
+    let id = |arguments: &[&str]| {
+        let errors = saved.restore(arguments).turn_off();
+        let (_, id) = errors.split_once("its VM Generation ID is ").unwrap();
+        id.lines().next().unwrap().to_owned()
+    };
+    let kept = id(&["--generation-id=keep"]);
+    assert_eq!(id(&["--generation-id", "keep"]), kept);
+    let new = [id(&[]), id(&["--generation-id=new"])];
+    assert!(new[0] != kept && new[1] != kept && new[0] != new[1]);
+}
+
+/// Most MSRs have to be there, so this looks for one that does not.
+#[test]
+fn missing_msrs_are_a_warning() {
+    let saved = Saved::new(&[]);
+    let path = saved.path().join("state");
+    let state = fs::read(&path).unwrap();
+    let mut index = 0;
+    loop {
+        fs::write(&path, &state).unwrap();
+        let mut removed = None;
+        saved.change(|state| {
+            let msrs = &mut state.contents.vcpus[1].msrs;
+            removed = (index < msrs.len()).then(|| msrs.remove(index).index);
+        });
+        let Some(msr) = removed else {
+            println!("NOT TESTED, all MSRs of this host have to be there");
+            return;
+        };
+        index += 1;
+        let mut command = saved.command();
+        command.stdin(Stdio::null()).stderr(Stdio::piped());
+        let mut child = Guard(command.spawn().unwrap());
+        let errors = Bytes::default();
+        let reader = errors.collect(child.0.stderr.take().unwrap());
+        wait_until("a result", || {
+            errors.text().contains("restored the saved VM") || child.0.try_wait().unwrap().is_some()
+        });
+        if child.0.try_wait().unwrap().is_none() {
+            // With this, the process still writes all of its messages.
+            // SAFETY: nobody has waited for the end of the process, so the ID is still its own.
+            unsafe { libc::kill(child.0.id() as libc::pid_t, libc::SIGTERM) };
+        }
+        wait_until("the end", || child.0.try_wait().unwrap().is_some());
+        reader.join().unwrap();
+        let errors = errors.text();
+        if errors.contains("lacks MSR") {
+            continue;
+        }
+        let warning = format!(
+            "warning: the saved state has no values for some MSRs, which have their initial ones \
+             now: {msr:#x} of vCPU 1\n"
+        );
+        assert!(errors.contains(&warning), "{errors}");
+        return;
+    }
+}
+
+/// The socket is there while the saved data are read, but nobody knows the size of the RAM yet.
+#[test]
+fn a_restore_can_be_ended_while_it_waits() {
+    use std::os::unix::ffi::OsStrExt;
+    let saved = Saved::new(&[]);
+    fs::remove_file(saved.kernel()).unwrap();
+    let kernel = saved.kernel();
+    let name = std::ffi::CString::new(kernel.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the name is a valid string.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let directory = Directory::for_sockets();
+    let socket = directory.0.join("api");
+    let mut command = saved.command();
+    let child = command.arg("--api").arg(&socket).spawn().unwrap();
+    let mut child = Guard(child);
+    let start = Instant::now();
+    let status = loop {
+        match client::status(&socket, Format::Text) {
+            Ok(status) => break status,
+            Err(e) => assert!(start.elapsed() < TIMEOUT, "{e}"),
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert!(status.contains("State:          creating\n"), "{status}");
+    assert!(
+        status.contains("RAM:            not known yet\n"),
+        "{status}"
+    );
+    client::terminate(&socket, None).unwrap();
+    wait_until("the end", || child.0.try_wait().unwrap().is_some());
+    assert_eq!(child.0.wait().unwrap().code(), Some(0));
+}
+
+struct Guard(Child);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn wrong_arguments_are_explained() {
+    for (arguments, message) in [
+        (
+            &["--kernel=k"][..],
+            "the directory with the saved VM is missing",
+        ),
+        (&["d"], "--kernel is missing"),
+        (&["d", "e", "--kernel=k"], "\"e\" is a second directory"),
+        (&["d", "--kernel=k", "--cpus=1"], "restore has no --cpus"),
+        (
+            &["d", "--kernel=k", "--memory-mib=1"],
+            "--max-memory-mib sets a limit",
+        ),
+        (&["d", "--firmware=f"], "restore has no --firmware"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        let output = command.arg("restore").args(arguments).output().unwrap();
+        let errors = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{errors}");
+        assert!(errors.contains(message), "{errors}");
+    }
+}

@@ -160,8 +160,7 @@ impl<'a> CheckedAllocation<'a> {
     ) -> Result<Self, VmError> {
         let len = ranges.iter().map(|r| r.len()).sum();
         if allocation == RamAllocation::Prepared {
-            let available = read_meminfo(files).and_then(|text| available(&text));
-            let available = available.map_err(VmError::AvailableMemoryUnknown)?;
+            let available = available_memory(files).map_err(VmError::AvailableMemoryUnknown)?;
             check_available(len, available).map_err(VmError::AllocateRam)?;
         }
         Ok(Self {
@@ -216,6 +215,11 @@ impl GuestMemory {
 fn whole_blocks(range: &Range<usize>) -> Range<usize> {
     let end = range.end - range.end % HUGE_PAGE;
     range.start.next_multiple_of(HUGE_PAGE).min(end)..end
+}
+
+/// Bytes that the kernel can give to processes now, as it estimates.
+pub(crate) fn available_memory(files: &HostFiles) -> io::Result<u64> {
+    available(&read_meminfo(files)?)
 }
 
 fn read_meminfo(files: &HostFiles) -> io::Result<String> {

@@ -87,11 +87,9 @@ fn process_without_files() {
                 command_line: "console=ttyS0 panic=-1".into(),
             }
         },
-        cpus: 4,
-        memory: 256 << 20,
+        source: new_vm(4, 256 << 20),
         // This also looks for the available memory.
         allocation: RamAllocation::Prepared,
-        identity: SystemIdentity::default(),
         isolation: true,
     };
     process::exit(exit_code_of(arguments).into());

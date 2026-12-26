@@ -25,7 +25,6 @@ pub(super) fn device_names(arguments: &Arguments) -> Vec<(u8, String)> {
 /// The parts of the status that do not change, and where the others are.
 pub(super) struct Source {
     instance: String,
-    ram: u64,
     names: Vec<(u8, String)>,
     events: Events,
     console: Console,
@@ -47,7 +46,6 @@ impl Source {
         let events = lock(&interruption).events.clone();
         Self {
             instance,
-            ram: arguments.memory,
             names: device_names(arguments),
             events,
             console,
@@ -74,7 +72,6 @@ impl Source {
         let events = lock(&interruption).events.clone();
         Self {
             instance: String::new(),
-            ram: 0,
             names: Vec::new(),
             events,
             console: Console::new(tivisor::serial::SerialInput::new()),
@@ -113,7 +110,7 @@ impl Operator for Source {
                 is_shutting_down: shared.is_waiting(),
                 is_over: shared.is_over(),
                 error: shared.error(),
-                ram: self.ram,
+                ram: shared.ram,
                 names: self.names.clone(),
                 isolation: shared.isolation.clone(),
             };

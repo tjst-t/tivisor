@@ -1,5 +1,6 @@
-//! How a restored VM ends that waits before it continues, or begins with that. No command restores a VM yet, so the test
-//! does what the main thread and the thread for signals do.
+//! How a restored VM ends that waits before it continues, or begins with that. No command lets a
+//! restored VM wait yet, so the test does what the main thread and the thread for signals do. The
+//! table in `end.rs` has the cases of `tivisor restore`.
 
 use std::fs::File;
 use std::os::fd::FromRawFd;
@@ -278,6 +279,26 @@ fn nobody_changes_a_vm_after_a_signal() {
     assert_eq!(source.pause(TIMEOUT), Err(OperationError::Canceled));
     source.terminate();
     assert_eq!(main.join().unwrap(), Ok(End::Requested));
+}
+
+/// Only the machine can say that nothing has happened, and it does not here.
+#[test]
+fn a_restore_with_an_unknown_effect_must_not_be_repeated() {
+    let machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+    assert!(!machine.handle().has_started());
+    let (reader, writer) = io::pipe().unwrap();
+    let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+    let interruption = Mutex::<Interruption>::default();
+    lock(&interruption).is_restored = true;
+    let result = Err("the saved VM is gone".into());
+    lock(&interruption).report_end(&machine.handle(), result, &messages);
+    assert_eq!(finish(&interruption, None, &messages, TIMEOUT), Some(3));
+    let mut text = [0; 4096];
+    let length = (&reader).read(&mut text).unwrap();
+    let text = String::from_utf8_lossy(&text[..length]);
+    assert!(text.contains("the saved VM is gone\n"), "{text}");
+    assert!(text.contains(crate::run::saved::DO_NOT_REPEAT), "{text}");
+    assert!(!text.contains("has changed nothing"), "{text}");
 }
 
 /// The advice is for the user of the command. The clients of the API have other ways to change it.

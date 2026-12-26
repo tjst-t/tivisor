@@ -4,6 +4,7 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 #![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 
+use std::ffi::OsStr;
 use std::io::{self, ErrorKind, Write};
 use std::process::ExitCode;
 
@@ -17,10 +18,6 @@ mod output;
 mod panics;
 mod preparation;
 mod run;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the commands for saved VMs follow")
-)]
 mod saved_files;
 mod signals;
 #[cfg(test)]
@@ -31,6 +28,7 @@ Usage: tivisor <command>
 
 Commands:
   run      Run a VM until its power is off
+  restore  Continue a VM that was saved, until its power is off
   status   Show what a running VM is doing
   events   Show what happens to a running VM, until it ends
   console  Use the serial port of a running VM from this terminal
@@ -100,16 +98,50 @@ after that is lost. The next signal ends the VM at once, except for the same one
 second. A VM that is paused ends at once, because its guest cannot react.
 The command terminate also ends the VM, but at once and without the power button.
 
+Arguments of restore, which begin with a directory:
+  DIR                 The saved VM: a directory with the files state and ram. Do not change them
+                      before the VM runs. After that, the VM does not need them any more.
+  --kernel FILE, --initramfs FILE, --cmdline TEXT
+                      As for run. The guest already has its kernel, so these are for its next
+                      restart. Give the same as for the saved VM; restore does not compare them.
+  --disk FILE, --read-only-disk FILE, --nic NAME,MAC
+                      As for run. There must be as many as in the saved VM, in the same order,
+                      and with the same sizes and addresses. The content of the disks has to be
+                      the one of the moment of the save, which restore cannot check.
+  --memory-allocation, --api, --isolation
+                      As for run
+  --max-memory-mib N  Refuse a VM with more RAM (optional). Without it, the limit is what the host
+                      has available (MemAvailable). This finds damaged files and mistakes early. It
+                      does not promise that the memory is enough: a container, for example, can have
+                      a lower limit, which this does not see.
+  --time saved|real   saved, the default, continues the clocks of the guest where they were. The
+                      guest has to correct its time then, for example with NTP. real advances them
+                      by the time since the save, so the clocks of both hosts have to be right.
+  --max-stopped-seconds N
+                      Only with --time real: the longest time that the guest may miss (optional,
+                      600 without it). The time that it was already stopped before the save counts
+                      too. With more than 600, programs in the guest can read wrong times for a
+                      moment, even smaller ones than before.
+  --generation-id new|keep
+                      new, the default, gives the VM a new VM Generation ID, so that Linux creates
+                      new random seeds. keep is only right if no other VM continues from the same
+                      saved data, now or later.
+The number of vCPUs, the RAM, the UUID and the serial number come from the saved VM. Everything else
+is as for run.
+Only one VM may continue from the same saved data, unless each has its own copy of the disks and
+another address in the network. The files contain all of the memory of the guest, also its keys and
+passwords, so nobody else should be able to read them.
+
 Arguments of status:
-  --api PATH          The socket of the VM, which is the argument --api of run
+  --api PATH          The socket of the VM, which is the argument --api of run or restore
   --json              Print the whole reply as JSON, for other programs (optional)
 
 Arguments of events:
-  --api PATH          The socket of the VM, which is the argument --api of run
+  --api PATH          The socket of the VM, which is the argument --api of run or restore
 There is one line for each event from now on. The last one tells how the VM has ended.
 
 Arguments of console:
-  --api PATH          The socket of the VM, which is the argument --api of run
+  --api PATH          The socket of the VM, which is the argument --api of run or restore
   --take-over         Close the connection of another client, which is otherwise an error
                       (optional)
   --instance TEXT     Do nothing if another process has the socket now (optional). status shows
@@ -126,7 +158,7 @@ If console is killed, the terminal can stay unusable. Then type stty sane and pr
 Enter. If the text looks wrong too, run reset.
 
 Arguments of pause, resume, power-button and reset:
-  --api PATH          The socket of the VM, which is the argument --api of run
+  --api PATH          The socket of the VM, which is the argument --api of run or restore
   --request-id TEXT   Repeat a command that had no reply (optional). If the VM has done it already,
                       it only sends the same reply again. The error shows the value. Always
                       use it with --instance.
@@ -139,15 +171,17 @@ shows the number of the next VM as Boot. The reset is complete with the event st
 number or of a higher one.
 
 Arguments of terminate:
-  --api PATH          The socket of the VM, which is the argument --api of run
+  --api PATH          The socket of the VM, which is the argument --api of run or restore
   --instance TEXT     Do nothing if another process has the socket now (optional). status shows
                       the name of the process as Instance.
 The command does not wait until the process of the VM has ended.
 
-Exit codes of run:
+Exit codes of run and restore:
   0      The guest turned the power off, also after a signal has asked it to do that, or the
          command terminate ended the VM
-  1      The VM could not start
+  1      The VM could not start. For restore: this attempt has not run the guest, and has changed
+         nothing in the saved data and on the disks. The message tells what to correct, if that
+         is possible.
   2      The command line of tivisor is wrong
   3      The VM started, but could not continue, or a thread of a vCPU or the main
          thread had a panic, which is a defect of tivisor
@@ -157,6 +191,8 @@ Exit codes of run:
   159    The host ended tivisor with SIGSYS, because it has made a forbidden system
          call; this is a defect of tivisor or an attack. If it is a defect, --isolation off
          avoids it until there is a new version.
+If restore ends with anything but 1 or 2, also because of SIGKILL, do not restore the same saved data
+again: the disks may have changed. This stays so if a later attempt ends with 1.
 
 Exit codes of the commands for a running VM:
   0  The status or the last event was printed, or the VM does what it was asked for
@@ -228,6 +264,15 @@ fn print_error(text: &str) {
     let _ = io::stderr().write_all(message(text).as_bytes());
 }
 
+/// The commands that have a VM themselves.
+fn vm_command(name: &OsStr) -> Option<run::Command> {
+    match name.to_str() {
+        Some("run") => Some(run::Command::Run),
+        Some("restore") => Some(run::Command::Restore),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     signals::ignore_file_size_signal();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -235,13 +280,18 @@ fn main() -> ExitCode {
     let error = match args.as_slice() {
         [cmd] if cmd == "check" => return check(),
         [cmd] if cmd == "help" || is_help(cmd) => return print(USAGE),
-        [cmd, arg] if (cmd == "run" || client::Arguments::is_command(cmd)) && is_help(arg) => {
+        [cmd, arg]
+            if (vm_command(cmd).is_some() || client::Arguments::is_command(cmd))
+                && is_help(arg) =>
+        {
             return print(USAGE);
         }
-        [cmd, rest @ ..] if cmd == "run" => match run::Arguments::parse(rest) {
-            Ok(arguments) => return run::run(&arguments),
-            Err(e) => e,
-        },
+        [cmd, rest @ ..] if let Some(command) = vm_command(cmd) => {
+            match run::Arguments::parse(command, rest) {
+                Ok(arguments) => return run::run(&arguments),
+                Err(e) => e,
+            }
+        }
         [cmd, rest @ ..] if client::Arguments::is_command(cmd) => {
             match client::Arguments::parse(cmd, rest) {
                 Ok(arguments) => return arguments.run(),
