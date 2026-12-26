@@ -1084,6 +1084,8 @@ fn run_vm(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use tivisor::vm::HiddenFeature;
 
     use super::*;
@@ -1091,6 +1093,33 @@ mod tests {
     fn parse(arguments: &[&str]) -> Result<Arguments, String> {
         let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
         Arguments::parse(&arguments)
+    }
+
+    /// The library decides when a stop is long. Whoever resumes the VM may be somebody else, so this
+    /// command has to tell its own user.
+    #[test]
+    fn a_guest_that_continues_after_a_long_stop_is_a_warning() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+        let mut report = report_events(messages.clone());
+        report(0, Event::Paused);
+        report(0, Event::Resumed);
+        report(
+            0,
+            Event::LongStop {
+                stopped: Duration::from_secs(1300),
+            },
+        );
+        messages.message("end");
+        assert_eq!(messages.finish(crate::test_process::TIMEOUT), 0);
+        // Everything is in the pipe already. A thread keeps it open, so it has no end.
+        let mut text = [0; 1000];
+        let len = reader.read(&mut text).unwrap();
+        assert_eq!(
+            str::from_utf8(&text[..len]).unwrap(),
+            "tivisor: warning: the guest was stopped for 1300 s, so programs in it can read wrong \
+             times for a moment now\ntivisor: end\n"
+        );
     }
 
     #[test]
