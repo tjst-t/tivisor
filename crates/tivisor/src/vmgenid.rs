@@ -8,8 +8,10 @@
 //! Whoever creates or restores a VM decides whether the value changes.
 
 use std::fmt;
+use std::io;
 
 use crate::power::{GeneralEvent, PowerManagement};
+use crate::saved::random_id;
 use crate::vm::{Vm, VmError};
 
 /// Where the value is in guest RAM.
@@ -28,6 +30,11 @@ pub(crate) const CHANGED: u8 = 0x80;
 pub struct GenerationId([u8; 16]);
 
 impl GenerationId {
+    /// Creates a value that no VM has had before.
+    pub fn random() -> io::Result<Self> {
+        random_id().map(Self)
+    }
+
     /// Uses these bytes, in the order in which the guest sees them.
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
@@ -51,16 +58,38 @@ impl fmt::Debug for GenerationId {
     }
 }
 
+/// Which value a VM has that continues from saved data (S-A7). There is no default, because only the
+/// caller knows what the data are used for, and the guest is harmed if nobody thinks about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnRestore {
+    /// A new random one, also if the same data are restored again. This is right for a snapshot,
+    /// from which the guest could continue more than once, and for a copy of a VM.
+    New,
+    /// This one, for whoever has to record it before the VM continues. It must be as new as with
+    /// [`Self::New`].
+    Set(GenerationId),
+    /// The one of the save. **Only for a VM that has moved**: the saved data are used once, and
+    /// nothing has happened since the save, neither in the VM that was saved nor on its disks.
+    /// Otherwise, the guest does not notice that it repeats itself, and can use the same random
+    /// numbers again.
+    Keep,
+}
+
 /// Writes the value without telling the guest.
 ///
 /// This is for the time before the vCPUs run: when a VM starts or is reset, and when it is
 /// restored. A restored VM then needs [`notify`] after its devices have their state (S-L6).
 ///
-/// The guest only looks for the value if [`LinuxBoot::generation_id`] was given.
-///
-/// [`LinuxBoot::generation_id`]: crate::linux::LinuxBoot::generation_id
+/// Only VMs that [`linux::boot`](crate::linux::boot) has started tell the guest where the value is.
 pub fn set(vm: &Vm, id: GenerationId) -> Result<(), VmError> {
     vm.write_ram(ADDRESS, &id.to_bytes())
+}
+
+/// The value that the guest finds now. The guest can have written there.
+pub(crate) fn get(vm: &Vm) -> Result<GenerationId, VmError> {
+    let mut bytes = [0; 16];
+    vm.read_ram(ADDRESS, &mut bytes)?;
+    Ok(GenerationId(bytes))
 }
 
 /// Tells the guest to look at the value again. If it is the same as before, the guest does
@@ -75,6 +104,12 @@ pub fn notify(power: &PowerManagement) {
 /// values, but it looks again after the notification.
 ///
 /// If this happens again before the guest has noticed, the guest may see only the last value.
+///
+/// **Nobody else may change or save the VM at the same time.** Two changes could leave a mixture of
+/// their values. A save could have the new value without the notification, so the guest would never
+/// notice it. [`MachineHandle::change_generation_id`] makes sure of both.
+///
+/// [`MachineHandle::change_generation_id`]: crate::machine::MachineHandle::change_generation_id
 pub fn change(vm: &Vm, power: &PowerManagement, id: GenerationId) -> Result<(), VmError> {
     set(vm, id)?;
     notify(power);
@@ -83,6 +118,8 @@ pub fn change(vm: &Vm, power: &PowerManagement, id: GenerationId) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::acpi;
     use crate::address_map::{AddressMap, PAGE_SIZE, RegionKind};
@@ -126,5 +163,41 @@ mod tests {
         change(&vm, &power, second).unwrap();
         assert_eq!(value(), second.to_bytes());
         assert_eq!(power.state().general.status, 1);
+    }
+
+    /// The guest looks at the value only once for each notification, so a new value that comes
+    /// later stays unknown.
+    #[test]
+    fn the_value_is_there_before_the_notification() {
+        let host = Host::open().unwrap();
+        let map = AddressMap::direct_boot(2 << 20, host.guest_address_bits().unwrap()).unwrap();
+        let vm = VmBuilder::new(&host, &map, Topology::one_package(1));
+        let vm = vm.unwrap().build();
+        let (_bus, mut editor) = DeviceBus::new(map);
+        let power = PowerManagement::attach(vm.interrupts(), &mut editor).unwrap();
+        let id = GenerationId::random().unwrap();
+        std::thread::scope(|scope| {
+            let hold = power.hold();
+            let change = scope.spawn(|| change(&vm, &power, id));
+            // The notification has to wait, so whatever comes after it is not here yet.
+            let start = Instant::now();
+            let mut is_there = false;
+            while !is_there && start.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(1));
+                is_there = get(&vm).unwrap() == id;
+            }
+            assert!(!change.is_finished());
+            // Before a failure, or the thread would wait forever.
+            drop(hold);
+            change.join().unwrap().unwrap();
+            assert!(is_there, "the notification came first");
+        });
+        assert_eq!(power.state().general.status, 1);
+    }
+
+    #[test]
+    fn random_values_differ() {
+        let [a, b] = [(); 2].map(|()| GenerationId::random().unwrap());
+        assert_ne!(a, b);
     }
 }

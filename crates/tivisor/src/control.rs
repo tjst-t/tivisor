@@ -31,6 +31,7 @@ use crate::pci_layout::UpdateError;
 use crate::restore::Restored;
 use crate::stop::REPEAT;
 use crate::vm::RamStatus;
+use crate::vmgenid::GenerationId;
 
 /// How long a BAR has to be hidden before that is reported. It is normal for a moment
 /// while the guest moves several BARs (D-27).
@@ -285,8 +286,18 @@ pub enum Event {
         paused: bool,
     },
     /// A saved VM is about to continue, and this is what is known about it. It comes once, right
-    /// before [`Self::Started`].
+    /// before [`Self::Started`], or before [`Self::NewGenerationId`] if that is sent.
     Restored(Box<Restored>),
+    /// The VM has another VM Generation ID (S-A7) than before: it is a new VM and
+    /// [`Config::generation_id`](crate::machine::Config::generation_id) had none, it was restored
+    /// ([`SavedVm::generation_id`](crate::machine::SavedVm::generation_id)), or somebody has called
+    /// [`MachineHandle::change_generation_id`](crate::machine::MachineHandle::change_generation_id).
+    ///
+    /// Whoever starts the VM again later has to keep this, and to give it to the VM then. For a new
+    /// or restored VM, this is right before the first [`Self::Started`]. The guest executes nothing
+    /// before the function that receives this event has returned, so the value can be stored
+    /// first.
+    NewGenerationId(GenerationId),
     /// The guest enabled a BAR that has not responded for a second, because its address
     /// is not possible or another BAR is there.
     BarHidden(BarId),

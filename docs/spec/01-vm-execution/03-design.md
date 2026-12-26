@@ -182,6 +182,7 @@
   - 「確定」は、`run` を呼んだスレッドで行う。vCPU のスレッドに、状態を書き換える `ioctl` を許可せずに済む（[隔離の設計](../05-isolation/02-design.md)の 4.1）。
   - vCPU のスレッドを作った後は、ほかの VM と同じ手順で始める（[VMM のソケット](../02-management-api/02-vmm-socket.md)の 12.1）。装置の再開は、開始のイベントを渡した後、vCPU を動かす直前に行う。
   - 復元の結果は、開始のイベントの直前に `Event::Restored` で知らせる。VM の番号は 0 から始める。
+  - VM Generation ID を変えるかどうかは、`SavedVm::generation_id` で必ず指定する。値は「準備」で RAM に書き、`Event::Restored` と開始のイベントの間に `Event::NewGenerationId` で知らせる。ゲストへの通知は、装置の再開と同時に行う（第 2 回の S-A7）。
   - 「準備済み」のまま `run` を終えた VM は、もう一度 `run` を呼べば続けられる。次の場合の後は、`run` はエラー（`MachineError::SavedVmIsGone`）を返す。カーネルから起動すると、別のゲストになるためである。
     - 「準備済み」の VM を破棄した。
     - 「確定」か、vCPU のスレッドの作成に失敗した。

@@ -39,6 +39,7 @@ use tivisor::vcpu_state::{LapicState, Msr, RestoreError, StateError, VcpuState};
 use tivisor::vcpu_threads::VcpuThreads;
 use tivisor::virtio::{DeviceThread, VirtioPci};
 use tivisor::vm::{CpuidMismatch, RamAllocation, Vm, VmError};
+use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
 mod common;
@@ -148,6 +149,7 @@ fn prepare(state: SavedState, ram: &File, output: &Output) -> Result<PreparedVm,
         ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: MAX_RAM,
+        generation_id: OnRestore::New,
         time: GuestTime::Saved,
         serial: Box::new(output.clone()),
         add_devices: &mut |vm, root, _| add_rng(vm, root),
@@ -390,6 +392,7 @@ fn check_committed(state: &SavedState, ram: &File, pause: Duration) {
         ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: MAX_RAM,
+        generation_id: OnRestore::New,
         time: GuestTime::Saved,
         serial: Box::new(output.clone()),
         add_devices: &mut |vm, root, _| {
@@ -895,6 +898,7 @@ fn try_changed(
         ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: around.max_ram,
+        generation_id: OnRestore::New,
         time: GuestTime::Saved,
         serial: Box::new(output.clone()),
         add_devices: &mut add_devices,
@@ -952,6 +956,7 @@ fn check_machine(state: SavedState, ram: &File, around: Around, step: Step) {
     let saved = SavedVm {
         state,
         ram,
+        generation_id: OnRestore::New,
         waits: false,
         time: GuestTime::Saved,
     };
@@ -1463,6 +1468,7 @@ fn restore_damaged(rounds: u32) {
         let saved = SavedVm {
             state,
             ram: &files.ram,
+            generation_id: OnRestore::New,
             waits: false,
             time: GuestTime::Saved,
         };
@@ -1595,6 +1601,7 @@ fn without_new_threads() -> Result<(), Box<dyn Error>> {
         ram: &ram,
         ram_allocation: RamAllocation::OnDemand,
         max_ram: MAX_RAM,
+        generation_id: OnRestore::New,
         time: GuestTime::Saved,
         serial: Box::new(output.clone()),
         add_devices: &mut |vm, root, _| {

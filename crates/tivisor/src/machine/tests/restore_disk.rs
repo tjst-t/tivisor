@@ -16,6 +16,7 @@ use crate::save::{SaveError, SaveFiles, Saved};
 use crate::saved::SavedState;
 use crate::virtio::tests::disk::{Call, DIRECT, FakeHost, options, unblock_at_the_end};
 use crate::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci, WriteErrors};
+use crate::vmgenid::OnRestore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const SLOT: u8 = 2;
@@ -225,6 +226,7 @@ impl Files {
         let saved = SavedVm {
             state: SavedState::read_from_file(&self.state).unwrap(),
             ram: &self.ram,
+            generation_id: OnRestore::New,
             waits: false,
             time: GuestTime::Saved,
         };

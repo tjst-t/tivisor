@@ -1058,7 +1058,13 @@ fn a_pause_during_a_reset_stops_the_next_vm_before_its_first_instruction() {
     assert_requested(&result);
     let events: Vec<_> = events
         .try_iter()
-        .filter(|e| !matches!(e, Event::HugePagesMissing(_) | Event::ClockNotShared(_)))
+        .filter(|e| {
+            use Event::{ClockNotShared, HugePagesMissing, NewGenerationId};
+            !matches!(
+                e,
+                HugePagesMissing(_) | ClockNotShared(_) | NewGenerationId(_)
+            )
+        })
         .map(|e| match e {
             Event::Started { paused, .. } => started(paused),
             e => e,

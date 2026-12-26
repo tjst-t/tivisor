@@ -15,6 +15,7 @@ use crate::bars::BarId;
 use crate::clock::ClockStatus;
 use crate::control::{Event, ResetReason, WaitCause};
 use crate::vm::RamStatus;
+use crate::vmgenid::GenerationId;
 
 pub(super) const SUBSCRIBE: &str =
     r#"{"method":"io.github.tjst-t.tivisor.vm0.Subscribe","more":true}"#;
@@ -314,6 +315,20 @@ fn every_event_of_the_vm_has_a_name() {
         };
         assert!(text.starts_with(message), "{text}");
     }
+}
+
+/// Clients cannot learn of these yet, so they must not find a gap in the numbers either.
+#[test]
+fn an_event_without_a_name_is_not_counted() {
+    let events = Events::default();
+    events.add(0, &Event::Paused, &[]);
+    let id = GenerationId::from_bytes([1; 16]);
+    events.add(0, &Event::NewGenerationId(id), &[]);
+    assert_eq!(events.last(), 1);
+    events.add(0, &Event::Resumed, &[]);
+    let (received_now, reply) = take_apart(&events.after(1).write().unwrap().message);
+    assert_eq!(received_now, received([2], 2));
+    assert_eq!(at(&reply, "events.0.kind"), Some(&text("resumed")));
 }
 
 /// The time is that of the event, and not that of the reply.

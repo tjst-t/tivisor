@@ -12,6 +12,7 @@ use crate::save::SaveFiles;
 use crate::saved::{DeviceKind, SavedState};
 use crate::virtio::tests::net::unused_nic;
 use crate::virtio::{DeviceThread, Nic, VirtioPci};
+use crate::vmgenid::OnRestore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// The status in the configuration of the device, from the start of its BAR.
@@ -75,6 +76,7 @@ fn the_link_can_be_set_between_the_restore_and_the_run() {
             let saved = SavedVm {
                 state: SavedState::read_from_file(&state).unwrap(),
                 ram: &ram,
+                generation_id: OnRestore::New,
                 waits: false,
                 time: GuestTime::Saved,
             };

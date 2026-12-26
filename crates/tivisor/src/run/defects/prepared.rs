@@ -10,6 +10,7 @@ use tivisor::linux::Kernel;
 use tivisor::machine::{Activity, End, OperationError, PowerButtonError, SavedVm, VmState};
 use tivisor::save::SaveFiles;
 use tivisor::saved::SavedState;
+use tivisor::vmgenid::OnRestore;
 
 use super::*;
 use crate::run::end::finish;
@@ -47,6 +48,7 @@ fn end_prepared(state: SavedState, ram: &File, by_signal: bool) -> (Option<u8>, 
     let saved = SavedVm {
         state,
         ram,
+        generation_id: OnRestore::New,
         waits: true,
         time: GuestTime::Saved,
     };

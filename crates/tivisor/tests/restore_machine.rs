@@ -3,7 +3,6 @@
 //! `restore.rs` has the tests of the single steps.
 
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -32,6 +31,7 @@ use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{Msr, VcpuState};
 use tivisor::vm::VmError;
+use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
 mod common;
@@ -41,6 +41,8 @@ mod boot;
 mod busy_linux;
 #[path = "common/linux_events.rs"]
 mod linux_events;
+#[path = "common/ram_file.rs"]
+mod ram_file;
 #[path = "common/remote.rs"]
 mod remote;
 #[path = "common/stuck.rs"]
@@ -153,6 +155,7 @@ fn saved(state: SavedState, files: &Files, waits: bool) -> SavedVm<'_> {
     SavedVm {
         state,
         ram: &files.ram,
+        generation_id: OnRestore::New,
         waits,
         time: GuestTime::Saved,
     }
@@ -264,6 +267,7 @@ fn linux_in_another_process() {
         let saved = SavedVm {
             state: SavedState::read_from_file(&state).unwrap(),
             ram: &ram,
+            generation_id: OnRestore::New,
             waits: true,
             // This does the most.
             time: GuestTime::REAL,
@@ -293,6 +297,8 @@ fn linux_in_another_process() {
     };
     let event = next();
     assert!(matches!(event, (0, Event::Restored(_))), "{event:?}");
+    let event = next();
+    assert!(matches!(event, (0, Event::NewGenerationId(_))), "{event:?}");
     assert_started(0);
     all_cpus_run(0);
     assert_no_problems(&text(&output, 0));
@@ -388,6 +394,7 @@ fn a_prepared_vm_only_continues_or_ends() {
     let events: Vec<_> = events.try_iter().collect();
     let [
         (0, Event::Restored(restored)),
+        (0, Event::NewGenerationId(id)),
         (0, Event::Started { paused: false, .. }),
         (0, Event::Paused),
         (0, Event::Resumed),
@@ -396,6 +403,7 @@ fn a_prepared_vm_only_continues_or_ends() {
         panic!("{events:?}");
     };
     assert_eq!(restored.missing_msrs, []);
+    assert_eq!(restored.generation_id, *id);
 }
 
 /// Without a reason to wait, nobody has to resume the VM. Ending it before the start works too.
@@ -446,21 +454,8 @@ fn a_reset_begins_with_the_kernel_of_the_restore() {
 
 /// The tables for the guest about the system: SMBIOS and ACPI. The guest does not write there.
 fn tables(files: &Files) -> Vec<u8> {
-    const TABLES: std::ops::Range<u64> = 0xe_0000..0x10_0000;
-    let mut header = [0; 4096];
-    files.ram.read_exact_at(&mut header, 0).unwrap();
-    // The ranges: address, length, place in the file.
-    let mut ranges = header[40..].as_chunks::<8>().0.as_chunks::<3>().0.iter();
-    let place = ranges.find_map(|range| {
-        let [start, len, place] = range.map(u64::from_le_bytes);
-        let is_inside = start <= TABLES.start && TABLES.end <= start + len;
-        is_inside.then(|| place + TABLES.start - start)
-    });
     let mut tables = vec![0; 0x2_0000];
-    files
-        .ram
-        .read_exact_at(&mut tables, place.unwrap())
-        .unwrap();
+    ram_file::read(&files.ram, 0xe_0000, &mut tables);
     tables
 }
 
@@ -607,6 +602,7 @@ fn a_reset_keeps_what_the_guest_knows_about_its_cpus_and_the_addresses() {
             let saved = SavedVm {
                 state,
                 ram: &ram,
+                generation_id: OnRestore::New,
                 waits: false,
                 time: GuestTime::Saved,
             };
@@ -854,6 +850,7 @@ fn without_new_threads() {
     let saved = SavedVm {
         state: read_state(&open("state")),
         ram: &open("ram"),
+        generation_id: OnRestore::New,
         waits: false,
         time: GuestTime::Saved,
     };

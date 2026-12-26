@@ -401,7 +401,10 @@ impl Remote {
     pub fn event(&mut self) -> (Event, Instant) {
         loop {
             match self.events.recv_timeout(TIMEOUT).expect("an event") {
-                (Event::Started { .. } | Event::HugePagesMissing(_), _) => {}
+                (
+                    Event::Started { .. } | Event::NewGenerationId(_) | Event::HugePagesMissing(_),
+                    _,
+                ) => {}
                 other => return other,
             }
         }

@@ -26,6 +26,7 @@ use tivisor::save::{SaveError, SaveFiles};
 use tivisor::saved::SavedState;
 use tivisor::serial::SerialInput;
 use tivisor::topology::Topology;
+use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
 mod common;
@@ -361,6 +362,7 @@ fn restore(host: Host, state: SavedState, files: &Files, boot: BootSource, old: 
     let saved = SavedVm {
         state,
         ram: &files.ram,
+        generation_id: OnRestore::New,
         waits: true,
         time: GuestTime::Saved,
     };

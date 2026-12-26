@@ -1276,7 +1276,7 @@ fn an_event_tells_the_threads_of_each_vm() {
         let (threads, time) = loop {
             match guest.events.recv_timeout(TIMEOUT).unwrap() {
                 (Event::Started { threads, .. }, time) => break (threads, time),
-                (Event::Reset(_) | Event::HugePagesMissing(_), _) => {}
+                (Event::Reset(_) | Event::NewGenerationId(_) | Event::HugePagesMissing(_), _) => {}
                 other => panic!("{other:?}"),
             }
         };
@@ -1502,7 +1502,10 @@ fn linux_reboots(option: &str, reason: ResetReason) {
     config.serial = Box::new(output.clone());
     config.on_event = Box::new(move |_, event| {
         // The second one depends on the host.
-        if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
+        if !matches!(
+            event,
+            Event::Started { .. } | Event::NewGenerationId(_) | Event::HugePagesMissing(_)
+        ) {
             sender.send(event).unwrap();
         }
     });

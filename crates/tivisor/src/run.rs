@@ -592,6 +592,8 @@ fn report_events(messages: Output) -> impl FnMut(u64, Event) + Send {
             }
             // This command restores no VM.
             Event::Restored(_) => return,
+            // And it cannot take a value yet, so the user has no use for it.
+            Event::NewGenerationId(_) => return,
             Event::Reset(reason) => {
                 if last_reset.is_some_and(|last| last.elapsed() < RESET_INTERVAL) {
                     return;

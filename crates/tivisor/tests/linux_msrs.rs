@@ -27,6 +27,7 @@ use tivisor::topology::Topology;
 use tivisor::vcpu::ExitReason;
 use tivisor::vcpu_threads::{Failure, VcpuThreads};
 use tivisor::vm::VmBuilder;
+use tivisor::vmgenid::GenerationId;
 
 #[macro_use]
 mod common;
@@ -142,7 +143,7 @@ fn every_msr_that_linux_writes_is_saved() {
         kernel: &boot::kernel(),
         initramfs: &boot::reboot_initramfs(),
         command_line: b"console=ttyS0 panic=-1 reboot=t",
-        generation_id: None,
+        generation_id: GenerationId::from_bytes([1; 16]),
         identity: &SystemIdentity::default(),
     };
     linux::boot(&vm, &mut vcpus, &source).unwrap();

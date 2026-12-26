@@ -211,10 +211,10 @@ impl Guest {
         });
         config.on_event = Box::new(move |_, event| {
             // Two of them depend on the host.
-            use Event::{ClockNotShared, HugePagesMissing, Started};
+            use Event::{ClockNotShared, HugePagesMissing, NewGenerationId, Started};
             if !matches!(
                 event,
-                Started { .. } | HugePagesMissing(_) | ClockNotShared(_)
+                Started { .. } | NewGenerationId(_) | HugePagesMissing(_) | ClockNotShared(_)
             ) {
                 let _ = sender.send(event);
             }

@@ -23,6 +23,7 @@ use tivisor::save::SaveFiles;
 use tivisor::saved::SavedState;
 use tivisor::topology::Topology;
 use tivisor::vm::RamAllocation;
+use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
 mod common;
@@ -125,6 +126,7 @@ impl Running {
             let saved = SavedVm {
                 state,
                 ram,
+                generation_id: OnRestore::Keep,
                 waits,
                 time,
             };
@@ -307,6 +309,7 @@ fn the_clocks_of_the_guest_follow_the_real_time() {
                 ram: &files.ram,
                 ram_allocation: RamAllocation::OnDemand,
                 max_ram: RAM,
+                generation_id: OnRestore::Keep,
                 time: ANY,
                 serial: Box::new(std::io::sink()),
                 add_devices: &mut |_, _, _| Ok(()),

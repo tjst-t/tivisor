@@ -76,7 +76,7 @@ sections!(Parts {
 });
 
 const HEADER: Header = Header {
-    machine: MachineVersion::DirectBoot2,
+    machine: MachineVersion::DirectBoot3,
     id: SavedId([9; 16]),
 };
 
@@ -139,7 +139,7 @@ fn file(sections: &[Vec<u8>]) -> Vec<u8> {
     let len = content.len() as u64 + 44;
     let mut file = [
         &b"TVSTATE\0"[..],
-        &[2, 0, 0, 0, 1, 0, 2, 0],
+        &[2, 0, 0, 0, 1, 0, 3, 0],
         &[9; 16],
         &len.to_le_bytes(),
         &content,

@@ -11,6 +11,7 @@ use crate::clock::GuestTime;
 use crate::restore::Restored;
 use crate::save::SaveFiles;
 use crate::saved::SavedState;
+use crate::vmgenid::OnRestore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -111,6 +112,7 @@ fn restoring(waits: bool) -> Restoring {
     let saved = SavedVm {
         state,
         ram: &ram,
+        generation_id: OnRestore::New,
         waits,
         time: GuestTime::Saved,
     };
@@ -176,6 +178,7 @@ fn a_reset_during_the_start_is_not_lost() {
             &events[..],
             [
                 (0, Event::Restored(_)),
+                (0, Event::NewGenerationId(_)),
                 (0, Event::Started { paused: false, .. }),
                 (1, Event::Reset(ResetReason::Operator)),
                 (1, Event::Started { paused: false, .. }),
@@ -254,6 +257,7 @@ fn a_pause_during_the_start_stops_the_guest_before_it_continues() {
         &events[..],
         [
             Event::Restored(_),
+            Event::NewGenerationId(_),
             Event::Started { paused: false, .. },
             Event::Paused,
             Event::Resumed,
@@ -411,6 +415,7 @@ fn the_event_belongs_to_the_saved_data() {
     let saved = SavedVm {
         state,
         ram: &ram,
+        generation_id: OnRestore::New,
         waits: false,
         time: GuestTime::Saved,
     };

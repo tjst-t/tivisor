@@ -17,6 +17,7 @@ use crate::stuck;
 use crate::uefi;
 use crate::virtio::net::HostTap;
 use crate::virtio::thread::Work;
+use crate::vmgenid::OnRestore;
 
 #[path = "../../../../tests/common/boot.rs"]
 mod boot;
@@ -375,6 +376,7 @@ impl SavedGuest {
         let saved = SavedVm {
             state: SavedState::read_from_file(&self.state).unwrap(),
             ram: &self.ram,
+            generation_id: OnRestore::New,
             waits: false,
             time: GuestTime::Saved,
         };

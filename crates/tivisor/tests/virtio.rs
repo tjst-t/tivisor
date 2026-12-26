@@ -27,6 +27,7 @@ use tivisor::save::SaveFiles;
 use tivisor::saved::SavedState;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, VirtioPci};
+use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
 mod common;
@@ -352,7 +353,10 @@ fn linux_reads_random_numbers() {
     });
     config.on_event = Box::new(move |_, event| {
         // Whether 2 MiB pages are missing depends on the host.
-        if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
+        if !matches!(
+            event,
+            Event::Started { .. } | Event::NewGenerationId(_) | Event::HugePagesMissing(_)
+        ) {
             sender.send(event).unwrap();
         }
     });
@@ -707,7 +711,10 @@ fn linux_reads_random_numbers_after_moves() {
             failed.fetch_add(1, Ordering::SeqCst);
         }
         // Whether 2 MiB pages are missing depends on the host.
-        if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
+        if !matches!(
+            event,
+            Event::Started { .. } | Event::NewGenerationId(_) | Event::HugePagesMissing(_)
+        ) {
             sender.send(event).unwrap();
         }
     });
@@ -969,6 +976,7 @@ fn a_wrong_position_of_a_saved_queue_only_stops_its_device() {
     let saved = SavedVm {
         state,
         ram,
+        generation_id: OnRestore::New,
         waits: false,
         time: GuestTime::Saved,
     };

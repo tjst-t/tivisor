@@ -122,7 +122,7 @@ fn repair(data: &mut [u8]) {
 fn state(vcpus: u32, leaves: u32, ram: u64) -> SavedState {
     SavedState {
         id: SavedId::random().unwrap(),
-        machine: MachineVersion::DirectBoot2,
+        machine: MachineVersion::DirectBoot3,
         contents: example::contents(vcpus, leaves, ram),
     }
 }
@@ -253,7 +253,7 @@ fn the_configuration_has_the_documented_bytes() {
     content.extend(b"S/N 1");
 
     let mut data = b"TVSTATE\0".to_vec();
-    data.extend([2, 0, 0, 0, 1, 0, 2, 0]);
+    data.extend([2, 0, 0, 0, 1, 0, 3, 0]);
     let id = state.id.to_string();
     data.extend((0..16).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()));
     data.extend([0; 8]);
@@ -661,15 +661,15 @@ fn other_versions_are_named() {
         }
     );
     assert!(error.to_string().contains("version 1"), "{error}");
-    let error = changed(14, 3);
+    let error = changed(14, 4);
     assert_eq!(
         error,
         FormatError::Machine {
             kind: 1,
-            version: 3
+            version: 4
         }
     );
-    assert!(error.to_string().contains("version 3"), "{error}");
+    assert!(error.to_string().contains("version 4"), "{error}");
     let error = changed(42, 5);
     assert_eq!(
         error,

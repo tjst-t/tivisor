@@ -99,7 +99,7 @@
 use std::error::Error;
 use std::fmt;
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -127,6 +127,7 @@ use crate::vcpu_state::{
 };
 use crate::vcpu_threads::VcpuThreads;
 use crate::vm::{RamAllocation, RamStatus, Vm, VmBuilder, VmError};
+use crate::vmgenid::{self, GenerationId, OnRestore};
 
 /// Adds the devices that not every VM has, as [`AddDevices`](crate::machine::AddDevices).
 pub type AddSavedDevices<'a> =
@@ -136,9 +137,9 @@ pub type AddSavedDevices<'a> =
 ///
 /// **Only one VM may continue from the same saved data.** The data can be restored again after a
 /// failure, or if the last VM has ended and nobody has seen what it did. But two VMs that have run
-/// would use the same random numbers, keys, IDs and addresses of the network, and both would write
-/// to the same disks. TiVisor cannot find that out, and the guest cannot either, because TiVisor has
-/// no VM Generation ID yet.
+/// would use the same keys, IDs and addresses of the network, and both would write to the same
+/// disks. TiVisor cannot find that out. The guest learns from [`Self::generation_id`] that there can
+/// be copies of it, but Linux only replaces the seed of its random numbers then.
 pub struct RestoreConfig<'a> {
     /// The file with the RAM, which was saved with the state.
     ///
@@ -150,6 +151,8 @@ pub struct RestoreConfig<'a> {
     /// The largest RAM that this VM may have, in bytes. The size is in the saved data, which nobody
     /// has to trust, and the host needs memory for its management even if the guest never uses it.
     pub max_ram: u64,
+    /// Whether the guest learns that it continues from an earlier state (S-L6).
+    pub generation_id: OnRestore,
     /// Whether the guest continues with the time of the save or with the real time.
     pub time: GuestTime,
     /// Receives what the guest sends to COM1, under the conditions of [`Serial`].
@@ -164,6 +167,7 @@ impl fmt::Debug for RestoreConfig<'_> {
         f.debug_struct("RestoreConfig")
             .field("ram_allocation", &self.ram_allocation)
             .field("max_ram", &self.max_ram)
+            .field("generation_id", &self.generation_id)
             .field("time", &self.time)
             .finish_non_exhaustive()
     }
@@ -185,6 +189,8 @@ pub enum VmNotRestored {
     Vm(VmError),
     /// Whoever wanted the VM has canceled it.
     Canceled,
+    /// The host has no random numbers for a new VM Generation ID.
+    Random(io::Error),
     /// The RAM could not be read.
     Ram(RamFileError),
     /// The clocks could not be set, or the guest cannot have the frequency of its TSC here.
@@ -219,6 +225,7 @@ impl fmt::Display for VmNotRestored {
             }
             Self::Vm(e) => e.fmt(f),
             Self::Canceled => write!(f, "the restore was canceled"),
+            Self::Random(e) => write!(f, "cannot create a VM Generation ID: {e}"),
             Self::Ram(e) => e.fmt(f),
             Self::Clocks(e) => e.fmt(f),
             Self::Vcpus(e) => e.fmt(f),
@@ -242,6 +249,7 @@ impl Error for VmNotRestored {
         match self {
             Self::TooMuchRam { .. } | Self::Canceled | Self::OtherDevice { .. } => None,
             Self::Vm(e) => Some(e),
+            Self::Random(e) => Some(e),
             Self::Ram(e) => Some(e),
             Self::Clocks(e) => Some(e),
             Self::Vcpus(e) => Some(e),
@@ -311,6 +319,8 @@ impl From<PciNotRestored> for VmNotRestored {
 pub struct Restored {
     /// The ID of the saved data.
     pub id: SavedId,
+    /// The VM Generation ID, also if it is the one of the save.
+    pub generation_id: GenerationId,
     /// Which 2 MiB pages the RAM had when it was allocated.
     pub ram: RamStatus,
     /// The frequency of the TSC here, and the one that the guest expects.
@@ -342,6 +352,9 @@ struct Common {
     rtc: Arc<Rtc>,
     power: Arc<PowerManagement>,
     serial: Arc<SerialPort>,
+    generation_id: GenerationId,
+    /// The guest has to look at it again.
+    has_new_id: bool,
     ioapic_state: IoapicState,
     rtc_state: RtcState,
     power_state: PowerState,
@@ -487,7 +500,7 @@ impl PreparedVm {
         } = state;
         // Another machine may need other devices below.
         match machine {
-            MachineVersion::DirectBoot2 => {}
+            MachineVersion::DirectBoot3 => {}
         }
         let map = &configuration.addresses;
         let ram = configuration.ram();
@@ -511,6 +524,17 @@ impl PreparedVm {
         )?;
         let tsc_frequency = builder.set_tsc_khz(clocks.tsc_khz)?;
         let vm = Arc::new(builder.build());
+        // The RAM has the old one. Nobody can use the new one again after a failure, because
+        // another attempt comes here too.
+        let new_id = match config.generation_id {
+            OnRestore::New => Some(GenerationId::random().map_err(VmNotRestored::Random)?),
+            OnRestore::Set(id) => Some(id),
+            OnRestore::Keep => None,
+        };
+        if let Some(id) = new_id {
+            vmgenid::set(&vm, id)?;
+        }
+        let generation_id = vmgenid::get(&vm)?;
         let new = vm.create_saved_vcpus(&configuration.vcpus)?;
         let vcpus = new.prepare(vcpus)?;
 
@@ -543,6 +567,8 @@ impl PreparedVm {
                 rtc,
                 power,
                 serial,
+                generation_id,
+                has_new_id: new_id.is_some(),
                 ioapic_state,
                 rtc_state,
                 power_state,
@@ -561,6 +587,11 @@ impl PreparedVm {
     /// The VM.
     pub(crate) fn vm(&self) -> &Vm {
         &self.common.vm
+    }
+
+    /// The VM Generation ID, and whether it is another one than at the save.
+    pub(crate) fn generation_id(&self) -> (GenerationId, bool) {
+        (self.common.generation_id, self.common.has_new_id)
     }
 
     /// Restores everything else (steps 5 to 11 of S-L2). The clocks go on from here, so the VM
@@ -619,6 +650,7 @@ impl TimedVm {
         Ok(VmWithVcpus {
             restored: Restored {
                 id,
+                generation_id: common.generation_id,
                 ram: common.vm.ram_status().clone(),
                 tsc_frequency,
                 clock,
@@ -708,14 +740,20 @@ impl VmWithInterrupts {
 
 /// What still waits when the threads of the vCPUs exist.
 pub(crate) struct WaitingDevices {
+    /// If the VM has a new VM Generation ID.
+    power: Option<Arc<PowerManagement>>,
     devices: RestoredDevices,
     interrupts: StoppedInterrupts,
 }
 
 impl WaitingDevices {
-    /// Lets the devices run (step 12 of S-L2). The vCPUs come next. `control` has to be the one of
-    /// the same VM.
+    /// Tells the guest about its new VM Generation ID, and lets the devices run (step 12 of S-L2).
+    /// The vCPUs come next. `control` has to be the one of the same VM.
     pub(crate) fn resume(self, control: &Control) {
+        // Not earlier: the state of the power management and the IOAPIC would replace it.
+        if let Some(power) = &self.power {
+            vmgenid::notify(power);
+        }
         let resumed = self.devices.resume(control);
         resumed.expect("both belong to this VM");
         // Not earlier, so that nothing but the devices sends interrupts until now. Without a vCPU
@@ -774,8 +812,10 @@ impl CommittedVm {
             rtc,
             power,
             serial,
+            has_new_id,
             ..
         } = common;
+        let waiting_power = has_new_id.then(|| Arc::clone(&power));
         let source = Source {
             vm: Arc::clone(&vm),
             machine: Some(machine),
@@ -814,6 +854,7 @@ impl CommittedVm {
             vcpus,
             control,
             waiting: WaitingDevices {
+                power: waiting_power,
                 devices,
                 interrupts,
             },
@@ -930,6 +971,7 @@ mod tests {
             ram,
             ram_allocation: RamAllocation::OnDemand,
             max_ram: RAM,
+            generation_id: OnRestore::New,
             time: GuestTime::Saved,
             serial: Box::new(io::sink()),
             add_devices: &mut |_, _, _| Ok(()),
@@ -948,6 +990,7 @@ mod tests {
                 ram: &ram,
                 ram_allocation: RamAllocation::Prepared,
                 max_ram: RAM,
+                generation_id: OnRestore::New,
                 time: GuestTime::Saved,
                 serial: Box::new(io::sink()),
                 add_devices: &mut |_, _, _| Ok(()),

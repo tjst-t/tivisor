@@ -86,9 +86,8 @@ pub struct LinuxBoot<'a> {
     pub initramfs: &'a [u8],
     /// The command line, without a terminating zero.
     pub command_line: &'a [u8],
-    /// The VM Generation ID at the start (S-A7). Without it, the guest is not told where it
-    /// would be, and changing it later has no effect.
-    pub generation_id: Option<GenerationId>,
+    /// The VM Generation ID at the start (S-A7).
+    pub generation_id: GenerationId,
     /// What the guest reads about the system (S-A6).
     pub identity: &'a SystemIdentity,
 }
@@ -114,13 +113,16 @@ impl Kernel {
         }
     }
 
-    pub(crate) fn source<'a>(&'a self, identity: &'a SystemIdentity) -> LinuxBoot<'a> {
+    pub(crate) fn source<'a>(
+        &'a self,
+        identity: &'a SystemIdentity,
+        generation_id: GenerationId,
+    ) -> LinuxBoot<'a> {
         LinuxBoot {
             kernel: &self.image,
             initramfs: &self.initramfs,
             command_line: &self.command_line,
-            // A `Machine` that is restored does not change it yet, so there is nothing to tell.
-            generation_id: None,
+            generation_id,
             identity,
         }
     }
@@ -236,7 +238,7 @@ pub(crate) fn check(map: &AddressMap, source: &LinuxBoot) -> Result<(), BootErro
 pub fn boot(vm: &Vm, vcpus: &mut [Vcpu], source: &LinuxBoot) -> Result<(), BootError> {
     let plan = Plan::new(vm.address_map(), source)?;
     let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
-    let acpi = acpi::tables(&apic_ids, vm.address_map(), source.generation_id.is_some());
+    let acpi = acpi::tables(&apic_ids, vm.address_map(), true);
     check_table_size(&acpi, acpi::START..smbios::START)?;
     let smbios = smbios::tables(&Hardware::of(vm, vcpus, source.identity)?);
     check_table_size(&smbios, smbios::START..smbios::END)?;
@@ -248,9 +250,7 @@ pub fn boot(vm: &Vm, vcpus: &mut [Vcpu], source: &LinuxBoot) -> Result<(), BootE
     vm.write_ram(COMMAND_LINE + source.command_line.len() as u64, &[0])?;
     vm.write_ram(acpi::START, &acpi)?;
     vm.write_ram(smbios::START, &smbios)?;
-    if let Some(id) = source.generation_id {
-        vmgenid::set(vm, id)?;
-    }
+    vmgenid::set(vm, source.generation_id)?;
     vm.write_ram(ZERO_PAGE, &plan.zero_page)?;
     vm.write_ram(GDT, GDT_ENTRIES.map(u64::to_le_bytes).as_flattened())?;
     vm.write_ram(PAGE_TABLES, &identity_page_tables())?;
@@ -617,7 +617,7 @@ pub(crate) mod tests {
             kernel,
             initramfs,
             command_line,
-            generation_id: None,
+            generation_id: GenerationId::from_bytes([1; 16]),
             identity: &NO_IDENTITY,
         };
         Plan::new(&AddressMap::direct_boot(ram, 46).unwrap(), &source)

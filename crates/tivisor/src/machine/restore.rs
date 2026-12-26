@@ -5,7 +5,9 @@ use std::fmt;
 use std::fs::File;
 use std::sync::{Arc, PoisonError};
 
-use super::{Config, Kept, Leaving, Machine, MachineError, Phase, Plan, Ran, Shared, Stage, VmEnd};
+use super::{
+    Config, Kept, Leaving, Machine, MachineError, MachineId, Phase, Plan, Ran, Shared, Stage, VmEnd,
+};
 use crate::clock::GuestTime;
 use crate::control::{Event, Limits};
 use crate::host::Host;
@@ -14,6 +16,7 @@ use crate::rtc::Battery;
 use crate::saved::{Configuration, SavedState, VcpuConfiguration};
 use crate::vcpu_state::{Msr, features};
 use crate::vm::VmWatch;
+use crate::vmgenid::{GenerationId, OnRestore};
 
 /// The data of [`MachineHandle::save`](super::MachineHandle::save), for [`Machine::restore`].
 ///
@@ -23,6 +26,12 @@ pub struct SavedVm<'a> {
     pub state: SavedState,
     /// The file with the RAM, under the conditions of [`RestoreConfig::ram`].
     pub ram: &'a File,
+    /// Whether the guest learns that it continues from an earlier state (S-L6). Its later resets keep
+    /// the value.
+    ///
+    /// The value of [`OnRestore::New`] is created by [`Machine::restore`], so each attempt has
+    /// another one. [`Event::NewGenerationId`] tells it.
+    pub generation_id: OnRestore,
     /// Whether the VM waits in [`VmState::Prepared`](super::VmState::Prepared) until
     /// [`MachineHandle::resume`](super::MachineHandle::resume). Otherwise it continues as soon as
     /// [`Machine::run`] is called.
@@ -41,6 +50,7 @@ impl fmt::Debug for SavedVm<'_> {
         // The state contains secrets of the guest.
         f.debug_struct("SavedVm")
             .field("id", &self.state.id)
+            .field("generation_id", &self.generation_id)
             .field("waits", &self.waits)
             .field("time", &self.time)
             .finish_non_exhaustive()
@@ -125,13 +135,15 @@ impl Machine {
     ///   kernel, initramfs and command line are only used from the next reset on. Nobody checks
     ///   whether they are those of the saved VM.
     /// - [`Config::clock_offset`] and [`Config::identity`] are not used. The saved data have both.
+    /// - [`Config::generation_id`] is not used either. [`SavedVm::generation_id`] decides.
     /// - [`Config::add_devices`] must not write to the RAM when it is called for the first time,
     ///   because the RAM has the saved content then. The devices get their saved state later.
     ///
     /// The VM keeps what the guest knows about the CPUs, the frequency of the TSC, the addresses and
     /// the identity of the saved data, also after each reset.
     ///
-    /// [`Self::run`] sends [`Event::Restored`] and [`Event::Started`] when the VM continues. If
+    /// [`Self::run`] sends [`Event::Restored`], [`Event::NewGenerationId`] if there is a new one, and
+    /// [`Event::Started`] when the VM continues. If
     /// that fails, [`Self::run`] returns [`MachineError::NotRestored`] at once, whatever
     /// [`Config::failure_timeout`] is: a reset would lose what the guest did before the save. The
     /// saved data can then be restored again.
@@ -147,6 +159,7 @@ impl Machine {
         let SavedVm {
             state,
             ram,
+            generation_id,
             waits,
             time,
         } = saved;
@@ -192,23 +205,37 @@ impl Machine {
             origin: Some(origin),
         };
         // A mistake that would only be found by the next reset.
-        plan.boot.check(&plan.map, &plan.identity)?;
+        // The new value is not known yet, and does not matter here.
+        let id = GenerationId::from_bytes([0; 16]);
+        plan.boot.check(&plan.map, &plan.identity, id)?;
         let restore = RestoreConfig {
             ram,
             ram_allocation: plan.ram_allocation,
             max_ram: size,
+            generation_id,
             time,
             serial: Box::new(plan.serial.clone()),
             add_devices: &mut plan.add_devices,
         };
         let vm = PreparedVm::new(&plan.host, state, restore, canceled)?;
         let ram = vm.vm().ram_status().clone();
+        let (generation_id, is_new) = vm.generation_id();
+        let id = MachineId {
+            value: generation_id,
+            is_unannounced: is_new,
+        };
         // The clock of the restored VM has it, and no other VM can come first.
         let battery = Battery::new(0);
         let kept = Box::new(Kept { battery, limits });
         let prepared = PreparedMachine { vm, kept, waits };
         let stage = Stage::Prepared(Box::new(prepared));
-        Ok(Self::with_stage(plan, config.failure_timeout, stage, ram))
+        Ok(Self::with_stage(
+            plan,
+            config.failure_timeout,
+            stage,
+            ram,
+            id,
+        ))
     }
 
     /// Lets the restored VM continue, as soon as the operator wants that, and runs it. `None` if

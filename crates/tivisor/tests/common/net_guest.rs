@@ -99,12 +99,16 @@ impl Prepared {
         config.serial = Box::new(output.clone());
         config.add_devices = add_devices;
         config.on_event = Box::new(move |_, event| {
-            use Event::{HugePagesMissing, HugePagesUnknown, Restored, Started};
+            use Event::{HugePagesMissing, HugePagesUnknown, NewGenerationId, Restored, Started};
             // Whether 2 MiB pages are missing depends on the host. It is unknown if another VM
             // of the same process has already protected the memory of the process.
             if !matches!(
                 event,
-                Started { .. } | Restored(_) | HugePagesMissing(_) | HugePagesUnknown(_)
+                Started { .. }
+                    | Restored(_)
+                    | NewGenerationId(_)
+                    | HugePagesMissing(_)
+                    | HugePagesUnknown(_)
             ) {
                 sender.send(event).unwrap();
             }

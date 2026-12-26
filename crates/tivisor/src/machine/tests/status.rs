@@ -112,8 +112,11 @@ fn resetting_machine(
         if matches!(event, Event::Started { .. }) {
             act(handle);
         }
-        // This depends on the host.
-        if !matches!(event, Event::HugePagesMissing(_)) {
+        // The first one depends on the host, and other tests have the second one.
+        if !matches!(
+            event,
+            Event::HugePagesMissing(_) | Event::NewGenerationId(_)
+        ) {
             let _ = sender.send((boot, event, handle.status()));
         }
     });

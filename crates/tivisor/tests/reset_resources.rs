@@ -244,7 +244,10 @@ fn linux_restarts_for_a_long_time() {
     config.serial = Box::new(output.clone());
     config.on_event = Box::new(move |_, event| {
         // The second one depends on the host.
-        if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
+        if !matches!(
+            event,
+            Event::Started { .. } | Event::NewGenerationId(_) | Event::HugePagesMissing(_)
+        ) {
             sender.send(event).unwrap();
         }
     });

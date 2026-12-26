@@ -31,6 +31,8 @@ mod common;
 mod boot;
 #[path = "common/clocks.rs"]
 mod clocks;
+#[path = "common/generation.rs"]
+mod generation;
 #[path = "common/saved_state.rs"]
 mod saved_state;
 #[path = "common/stuck.rs"]
@@ -39,8 +41,9 @@ mod stuck;
 mod test_device;
 #[path = "common/wait.rs"]
 mod wait;
-use boot::{cpio, cpio_files, elf, generation_id_module, has_no_problems, kernel, program_output};
+use boot::{cpio, elf, has_no_problems, kernel, program_output};
 use clocks::read_clocks;
+use generation::{RESEEDED, generation_initramfs};
 use test_device::{MsixSerial, TestDevice};
 
 const MIB: u64 = 1 << 20;
@@ -217,68 +220,6 @@ machine_code!(
     "15: .asciz \"/proc\"",
     "16: .asciz \"proc\"",
     "17: .asciz \"/proc/interrupts\"",
-);
-
-// Loads the driver for the VM Generation ID, and reports each press of the power button.
-machine_code!(
-    generation_init,
-    "mov eax, 165", // mount
-    "lea rdi, [rip + 13f]",
-    "lea rsi, [rip + 12f]",
-    "mov rdx, rdi",
-    "xor r10d, r10d",
-    "xor r8d, r8d",
-    "call 4f",
-    "mov eax, 2", // open
-    "lea rdi, [rip + 15f]",
-    "xor esi, esi",
-    "call 4f",
-    "mov edi, eax",
-    "mov eax, 313", // finit_module
-    "lea rsi, [rip + 16f]",
-    "mov edx, 4", // MODULE_INIT_COMPRESSED_FILE
-    "call 4f",
-    "mov eax, 2", // open
-    "lea rdi, [rip + 14f]",
-    "xor esi, esi",
-    "call 4f",
-    "mov ebx, eax",
-    "sub rsp, 32",
-    "lea rsi, [rip + 5f]",
-    "mov edx, 16",
-    "call 2f",
-    "3: xor eax, eax", // read one event
-    "mov edi, ebx",
-    "mov rsi, rsp",
-    "mov edx, 24",
-    "call 4f",
-    "cmp dword ptr [rsp + 16], 0x740001", // EV_KEY, KEY_POWER
-    "jne 3b",
-    "cmp dword ptr [rsp + 20], 1", // pressed
-    "jne 3b",
-    "lea rsi, [rip + 6f]",
-    "mov edx, 18",
-    "call 2f",
-    "jmp 3b",
-    // Writes `edx` bytes at `rsi` to the console.
-    "2: mov eax, 1",
-    "mov edi, 1",
-    // Makes a system call and ends the program if it fails.
-    "4: syscall",
-    "test rax, rax",
-    "js 9f",
-    "ret",
-    "9: neg eax",
-    "mov edi, eax",
-    "mov eax, 60", // exit
-    "syscall",
-    "5: .ascii \"TiVisor: ready.\\n\"",
-    "6: .ascii \"TiVisor: pressed.\\n\"",
-    "12: .asciz \"/dev\"",
-    "13: .asciz \"devtmpfs\"",
-    "14: .asciz \"/dev/input/event0\"",
-    "15: .asciz \"/vmgenid.ko.zst\"",
-    "16: .asciz \"\"",
 );
 
 // Enables the device in slot 5, checks the ID in each BAR, and writes to offset 8 of it.
@@ -1019,7 +960,7 @@ fn run(
         kernel: &kernel,
         initramfs,
         command_line: command_line.as_bytes(),
-        generation_id: Some(FIRST_ID),
+        generation_id: FIRST_ID,
         identity: &SystemIdentity::default(),
     };
     let load = Instant::now();
@@ -1383,20 +1324,17 @@ const FIRST_ID: GenerationId = GenerationId::from_bytes([1; 16]);
 /// speed of the host does not matter.
 #[test]
 fn linux_notices_every_new_generation_id() {
-    /// Linux prints this when it has a new seed for its random numbers for this reason.
-    const RESEEDED: &str = "random: crng reseeded due to virtual machine fork";
     const CHANGES: usize = 100;
     const TOGETHER: usize = 20;
 
-    let module = generation_id_module();
-    let init = elf(generation_init());
-    let initramfs = cpio_files(&[("init", &init), ("vmgenid.ko.zst", &module)]);
+    let initramfs = generation_initramfs();
     let pci = Arc::new(PciAccess::default());
     let machine = Machine { vcpus: 2, ..SMALL };
     let (mut changes, mut presses) = (0, 0);
     let mut id = FIRST_ID.to_bytes();
     // The kernel prints its messages at any time, so they are counted in the whole output.
     let mut seen = (0, 0);
+    let mut notifications = 0;
     let (end, text) = run(machine, &initramfs, COMMAND_LINE, &pci, |_, controls| {
         // This can be more than `run` has passed, and it does not call this again for that.
         controls.receive_output();
@@ -1422,6 +1360,13 @@ fn linux_notices_every_new_generation_id() {
                 // Nothing of this is a change. If Linux reacted, the count would be too high
                 // in one of the next steps.
                 vmgenid::notify(&controls.power);
+                // Otherwise Linux could see this and the change as one notification.
+                let start = Instant::now();
+                while controls.power.state().general.status != 0 {
+                    assert!(start.elapsed() < TIMEOUT, "Linux does not notice the event");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                notifications += 1;
                 controls.threads.pause(TIMEOUT).unwrap();
                 controls.threads.resume(TIMEOUT).unwrap();
             }
@@ -1445,6 +1390,7 @@ fn linux_notices_every_new_generation_id() {
     assert_eq!(end, ControlEnd::Unused, "{text}");
     assert_eq!(seen, (CHANGES + TOGETHER, TOGETHER), "{text}");
     assert_eq!(text.matches(RESEEDED).count(), CHANGES + TOGETHER);
+    assert_eq!(notifications, CHANGES / 10);
     has_no_problems(&text);
 }
 
@@ -1860,7 +1806,7 @@ fn every_state_of_linux_can_be_restored() {
             // The state can also be in a file, and the new VM gets it from there.
             let saved = SavedState {
                 id: SavedId::random().unwrap(),
-                machine: MachineVersion::DirectBoot2,
+                machine: MachineVersion::DirectBoot3,
                 contents: Contents {
                     vcpus: states,
                     clocks,
@@ -1980,7 +1926,7 @@ fn kernel_starts_in_the_documented_state() {
         kernel: &kernel_with(report_state()),
         initramfs: b"initramfs",
         command_line: b"some options",
-        generation_id: Some(FIRST_ID),
+        generation_id: FIRST_ID,
         identity: &SystemIdentity::default(),
     };
     linux::boot(&vm, &mut vcpus, &source).unwrap();
@@ -2127,7 +2073,7 @@ fn random_configuration_accesses_do_not_stop_the_vm() {
             kernel: &kernel_with(random_accesses()),
             initramfs: &[],
             command_line: b"",
-            generation_id: None,
+            generation_id: GenerationId::from_bytes([1; 16]),
             identity: &SystemIdentity::default(),
         };
         linux::boot(&vm, &mut vcpus, &source).unwrap();
@@ -2229,7 +2175,7 @@ fn execute(script: impl Fn(u64) -> Vec<Do>, check: impl FnOnce(&Vm) + Send + 'st
             kernel: &kernel_with(run_script()),
             initramfs: &[],
             command_line: b"",
-            generation_id: None,
+            generation_id: GenerationId::from_bytes([1; 16]),
             identity: &SystemIdentity::default(),
         };
         linux::boot(&vm, &mut vcpus, &source).unwrap();

@@ -26,6 +26,7 @@ use tivisor::save::SaveFiles;
 use tivisor::saved::{DeviceKind, SavedState};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci, WriteErrors};
+use tivisor::vmgenid::OnRestore;
 
 #[macro_use]
 mod common;
@@ -219,6 +220,7 @@ fn restore_on(host: Host, config: Config, files: &Files) -> Result<Machine, Mach
     let saved = SavedVm {
         state: SavedState::read_from_file(&files.state).unwrap(),
         ram: &files.ram,
+        generation_id: OnRestore::New,
         waits: false,
         time: GuestTime::Saved,
     };

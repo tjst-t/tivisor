@@ -46,6 +46,7 @@ use crate::vcpu_threads::{
     Failure, Failures, NotEnded, RepeatedEnd, ThreadsError, ThreadsHandle, VcpuThreads,
 };
 use crate::vm::{self, RamAllocation, RamStatus, Vm, VmBuilder, VmError, VmWatch, kvm_error};
+use crate::vmgenid::{self, GenerationId};
 
 mod restore;
 mod save;
@@ -86,9 +87,14 @@ pub enum BootSource {
 
 impl BootSource {
     /// Finds the errors of [`Self::load`] that do not depend on the VM, before there is one.
-    fn check(&self, map: &AddressMap, identity: &SystemIdentity) -> Result<(), MachineError> {
+    fn check(
+        &self,
+        map: &AddressMap,
+        identity: &SystemIdentity,
+        id: GenerationId,
+    ) -> Result<(), MachineError> {
         match self {
-            Self::Kernel(kernel) => linux::check(map, &kernel.source(identity))?,
+            Self::Kernel(kernel) => linux::check(map, &kernel.source(identity, id))?,
             Self::Firmware(firmware) => vm::check_firmware(map, &firmware.image)?,
         }
         Ok(())
@@ -105,8 +111,17 @@ impl BootSource {
     /// How a VM with this start is saved. `None` if that is not possible yet.
     fn saved_as(&self) -> Option<MachineVersion> {
         match self {
-            Self::Kernel(_) => Some(MachineVersion::DirectBoot2),
+            Self::Kernel(_) => Some(MachineVersion::DirectBoot3),
             Self::Firmware(_) => None,
+        }
+    }
+
+    /// Whether the guest can find its VM Generation ID. Nobody has decided yet where UEFI firmware
+    /// would have to put it.
+    fn has_generation_id(&self) -> bool {
+        match self {
+            Self::Kernel(_) => true,
+            Self::Firmware(_) => false,
         }
     }
 
@@ -148,11 +163,12 @@ impl BootSource {
     fn load(
         &self,
         identity: &SystemIdentity,
+        id: GenerationId,
         vm: &Vm,
         vcpus: &mut [Vcpu],
     ) -> Result<(), BootError> {
         match self {
-            Self::Kernel(kernel) => linux::boot(vm, vcpus, &kernel.source(identity)),
+            Self::Kernel(kernel) => linux::boot(vm, vcpus, &kernel.source(identity, id)),
             // New vCPUs are at the reset vector already, and the RAM is empty, as after a reset
             // of a real machine. Everything else is up to the firmware.
             Self::Firmware(_) => Ok(vcpus.iter().try_for_each(Vcpu::enable_fast_strings)?),
@@ -177,6 +193,13 @@ pub struct Config {
     /// What the guest reads about the system, also after each reset. To keep it for the whole life
     /// of the VM is up to the caller.
     pub identity: SystemIdentity,
+    /// The VM Generation ID (S-A7), also after each reset. To keep it for the whole life of the VM
+    /// is up to the caller: a VM that continues where it was turned off needs the same value again,
+    /// and one whose disks were set back needs a new one. Without a value, which is right for a new
+    /// VM, there is a random one, and [`Event::NewGenerationId`] tells it.
+    ///
+    /// A guest that starts from [`BootSource::Firmware`] cannot find it yet, so it is not used.
+    pub generation_id: Option<GenerationId>,
     /// Receives what the guest sends to COM1, under the conditions of [`Serial`]. The
     /// output of all VMs follows each other here.
     pub serial: Box<dyn Write + Send>,
@@ -219,6 +242,7 @@ impl Config {
             ram_allocation: RamAllocation::OnDemand,
             boot,
             identity: SystemIdentity::default(),
+            generation_id: None,
             serial: Box::new(io::sink()),
             serial_input: SerialInput::new(),
             clock_offset: 0,
@@ -247,6 +271,8 @@ pub enum MachineError {
     Layout(LayoutError),
     /// The VM could not be created.
     Vm(VmError),
+    /// The host has no random numbers for a VM Generation ID.
+    Random(io::Error),
     /// The kernel cannot be booted.
     Boot(BootError),
     /// A device could not be placed.
@@ -304,6 +330,7 @@ impl fmt::Display for MachineError {
         match self {
             Self::Layout(e) => e.fmt(f),
             Self::Vm(e) => e.fmt(f),
+            Self::Random(e) => write!(f, "cannot create a VM Generation ID: {e}"),
             Self::Boot(e) => e.fmt(f),
             Self::Bus(e) => e.fmt(f),
             Self::Bars(e) => e.fmt(f),
@@ -350,6 +377,7 @@ impl Error for MachineError {
         match self {
             Self::Layout(e) => Some(e),
             Self::Vm(e) => Some(e),
+            Self::Random(e) => Some(e),
             Self::Boot(e) => Some(e),
             Self::Bus(e) => Some(e),
             Self::Bars(e) => Some(e),
@@ -455,7 +483,17 @@ pub struct MachineStatus {
     pub error: Option<String>,
 }
 
-/// Everything that a reset keeps (S-L3), besides the configuration and the statistics.
+/// The VM Generation ID of all VMs of a machine. It is with the state and not in [`Kept`], because
+/// the operator can change it while the VM runs.
+#[derive(Debug, Clone, Copy)]
+struct MachineId {
+    value: GenerationId,
+    /// [`Event::NewGenerationId`] still has to tell it.
+    is_unannounced: bool,
+}
+
+/// Everything that a reset keeps (S-L3), besides the configuration, the statistics and the
+/// [`MachineId`].
 struct Kept {
     battery: Battery,
     limits: Limits,
@@ -727,9 +765,40 @@ struct State {
     /// Whether there is no format for saving a VM that starts like this. It is the same for every
     /// VM of the machine.
     has_no_format: bool,
+    /// The value is in the RAM of the VM too, and each reset writes it again (S-L3).
+    id: MachineId,
+    /// [`BootSource::has_generation_id`].
+    has_generation_id: bool,
 }
 
 impl State {
+    /// The VM, if the operator can change something that belongs to it and that a save would have
+    /// to notice.
+    fn changeable_vm(&self) -> Result<&Source, PowerButtonError> {
+        // Also if only the guest has asked for that.
+        let has_to_end = self.progress.as_ref().is_some_and(|p| p.ending.has_begun());
+        match &self.phase {
+            Phase::Created | Phase::Prepared { .. } | Phase::Failed { .. } | Phase::Finished => {
+                Err(PowerButtonError::NotRunning)
+            }
+            _ if self.end => Err(PowerButtonError::NotRunning),
+            Phase::Running {
+                is_announced: false,
+                ..
+            } => Err(PowerButtonError::Starting),
+            Phase::Running { source, .. } if !self.reset && !has_to_end => {
+                let operating = self.operating.as_ref();
+                if operating.is_some_and(|o| o.action == Action::Save) {
+                    return Err(PowerButtonError::Saving);
+                }
+                Ok(source)
+            }
+            // It ends, but another one can follow.
+            Phase::Running { .. } | Phase::Ending => Err(PowerButtonError::Ending),
+            Phase::Starting => Err(PowerButtonError::Starting),
+        }
+    }
+
     /// The vCPUs, if there is a VM that everybody knows about.
     fn announced_vcpus(&self) -> Option<&ThreadsHandle> {
         match &self.phase {
@@ -871,6 +940,12 @@ impl Shared {
                 ram,
                 ids: Vec::new(),
                 has_no_format: false,
+                // `Machine::with_stage` sets both.
+                id: MachineId {
+                    value: GenerationId::from_bytes([0; 16]),
+                    is_unannounced: false,
+                },
+                has_generation_id: false,
             }),
             changed: Condvar::new(),
             delays,
@@ -1078,6 +1153,7 @@ pub enum OperationError {
     /// This is not possible in this state. Nothing was changed.
     NotAllowed(VmState),
     /// Another thread pauses, resumes or saves the VM at the moment. Nothing was changed.
+    /// [`MachineHandle::change_generation_id`] also returns this while the VM starts or is reset.
     Busy,
     /// The VM ends or has failed, and no other one follows without the operator.
     Ended,
@@ -1613,31 +1689,50 @@ impl MachineHandle {
         f: impl FnOnce(&PowerManagement, u64) -> T,
     ) -> Result<T, PowerButtonError> {
         let state = self.0.lock();
-        // Also if only the guest has asked for that.
-        let has_to_end = state
-            .progress
-            .as_ref()
-            .is_some_and(|p| p.ending.has_begun());
-        match &state.phase {
-            Phase::Created | Phase::Prepared { .. } | Phase::Failed { .. } | Phase::Finished => {
-                Err(PowerButtonError::NotRunning)
-            }
-            _ if state.end => Err(PowerButtonError::NotRunning),
-            Phase::Running {
-                is_announced: false,
-                ..
-            } => Err(PowerButtonError::Starting),
-            Phase::Running { source, .. } if !state.reset && !has_to_end => {
-                let operating = state.operating.as_ref();
-                if operating.is_some_and(|o| o.action == Action::Save) {
-                    return Err(PowerButtonError::Saving);
-                }
-                Ok(f(&source.power, state.statistics.count))
-            }
-            // It ends, but another one can follow.
-            Phase::Running { .. } | Phase::Ending => Err(PowerButtonError::Ending),
-            Phase::Starting => Err(PowerButtonError::Starting),
+        let source = state.changeable_vm()?;
+        Ok(f(&source.power, state.statistics.count))
+    }
+
+    /// The VM Generation ID (S-A7), which only [`Self::change_generation_id`] changes. `None` if
+    /// the guest cannot find it, because the VM starts from [`BootSource::Firmware`].
+    pub fn generation_id(&self) -> Option<GenerationId> {
+        let state = self.0.lock();
+        state.has_generation_id.then_some(state.id.value)
+    }
+
+    /// Gives the VM another VM Generation ID and tells the guest, for example because its disks
+    /// were set back. Later resets keep it. This does not wait. A paused guest notices it after
+    /// [`Self::resume`].
+    ///
+    /// The errors are [`OperationError::NotAllowed`] if there is no VM, or if its guest cannot find
+    /// the value ([`Self::generation_id`]), [`OperationError::Ended`], and [`OperationError::Busy`]
+    /// while the VM is saved, starts, or is reset. Nothing has changed then.
+    ///
+    /// After a success, there is an [`Event::NewGenerationId`], unless the VM ends at the same time.
+    pub fn change_generation_id(&self, id: GenerationId) -> Result<(), OperationError> {
+        let mut state = self.0.lock();
+        let now = state.vm_state();
+        if now.exists() && state.is_last() {
+            return Err(OperationError::Ended);
         }
+        if !state.has_generation_id {
+            return Err(OperationError::NotAllowed(now));
+        }
+        let source = state.changeable_vm().map_err(|e| match e {
+            PowerButtonError::NotRunning => OperationError::NotAllowed(now),
+            _ => OperationError::Busy,
+        })?;
+        // With the lock, so that no save and no other change can begin before this is complete.
+        let changed = vmgenid::change(&source.vm, &source.power, id);
+        changed.expect("a VM that has the value has RAM there");
+        state.id = MachineId {
+            value: id,
+            is_unannounced: false,
+        };
+        if let Some(vcpus) = state.announced_vcpus() {
+            vcpus.send_event(Event::NewGenerationId(id));
+        }
+        Ok(())
     }
 
     /// Whether a guest was ever started. If not, an error of [`Machine::run`] means that the
@@ -1754,6 +1849,7 @@ impl Plan {
     fn build(
         &mut self,
         kept: Box<Kept>,
+        id: GenerationId,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Built, (MachineError, Stage)> {
         let builder = VmBuilder::with_firmware(
@@ -1774,7 +1870,7 @@ impl Plan {
             Ok(builder) => Arc::new(builder.build()),
             Err(e) => return Err((e, Stage::Empty(kept))),
         };
-        match self.equip(&vm, &kept) {
+        match self.equip(&vm, &kept, id) {
             Ok(parts) => Ok(Built { vm, parts, kept }),
             Err(e) => {
                 let left = Leaving {
@@ -1791,7 +1887,7 @@ impl Plan {
     }
 
     /// Adds everything to a new VM, in the order of S-K3.
-    fn equip(&mut self, vm: &Vm, kept: &Kept) -> Result<Parts, MachineError> {
+    fn equip(&mut self, vm: &Vm, kept: &Kept, id: GenerationId) -> Result<Parts, MachineError> {
         let mut vcpus = match &self.origin {
             Some(origin) => {
                 let vcpus = vm.create_vcpus_as_saved(&origin.vcpus)?;
@@ -1817,7 +1913,7 @@ impl Plan {
         (self.add_devices)(vm, &mut root, &mut editor)?;
         self.boot.configure(&root, &self.map)?;
         root.attach(&mut editor)?;
-        self.boot.load(&self.identity, vm, &mut vcpus)?;
+        self.boot.load(&self.identity, id, vm, &mut vcpus)?;
         // It never changes, so nobody has to ask for it while the VM runs.
         let configuration = vcpus.iter().map(|vcpu| {
             let cpuid = vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES);
@@ -1911,19 +2007,39 @@ impl Machine {
             add_devices: config.add_devices,
             origin: None,
         };
-        plan.boot.check(&plan.map, &plan.identity)?;
+        let id = MachineId {
+            value: match config.generation_id {
+                Some(id) => id,
+                None => GenerationId::random().map_err(MachineError::Random)?,
+            },
+            is_unannounced: config.generation_id.is_none() && plan.boot.has_generation_id(),
+        };
+        plan.boot.check(&plan.map, &plan.identity, id.value)?;
         let kept = Kept {
             battery: Battery::new(config.clock_offset),
             limits: Limits::new(config.on_event),
         };
-        let built = plan.build(Box::new(kept), canceled).map_err(|(e, _)| e)?;
+        let built = plan.build(Box::new(kept), id.value, canceled);
+        let built = built.map_err(|(e, _)| e)?;
         let ram = built.vm.ram_status().clone();
         let stage = Stage::Built(Box::new(built));
-        Ok(Self::with_stage(plan, config.failure_timeout, stage, ram))
+        Ok(Self::with_stage(
+            plan,
+            config.failure_timeout,
+            stage,
+            ram,
+            id,
+        ))
     }
 
     /// `ram` is about the VM in `stage`.
-    fn with_stage(plan: Plan, failure_timeout: Duration, stage: Stage, ram: RamStatus) -> Self {
+    fn with_stage(
+        plan: Plan,
+        failure_timeout: Duration,
+        stage: Stage,
+        ram: RamStatus,
+        id: MachineId,
+    ) -> Self {
         let kept = match &stage {
             Stage::Empty(kept) => kept,
             Stage::Built(built) => &built.kept,
@@ -1935,6 +2051,8 @@ impl Machine {
         {
             let mut state = shared.lock();
             state.has_no_format = plan.boot.saved_as().is_none();
+            state.id = id;
+            state.has_generation_id = plan.boot.has_generation_id();
             let vcpus = 0..plan.topology.vcpus();
             state.ids = vcpus.map(|index| plan.topology.apic_id(index)).collect();
         }
@@ -2233,9 +2351,11 @@ impl Machine {
 
     /// The VM that was built already, or a new one.
     fn build(&mut self, canceled: &dyn Fn() -> bool) -> Result<Built, MachineError> {
+        // Nobody can change it now, because there is no VM.
+        let id = self.shared.lock().id.value;
         match std::mem::replace(&mut self.stage, Stage::InUse) {
             Stage::Built(built) => Ok(*built),
-            Stage::Empty(kept) => self.plan.build(kept, canceled).map_err(|(e, stage)| {
+            Stage::Empty(kept) => self.plan.build(kept, id, canceled).map_err(|(e, stage)| {
                 self.stage = stage;
                 e
             }),
@@ -2332,7 +2452,7 @@ impl Machine {
         });
         // First the state, because whoever has got the event expects it there. But nobody can use
         // the vCPUs until the event was sent.
-        let is_paused = {
+        let (is_paused, new_id) = {
             let mut state = self.shared.lock();
             state.phase = Phase::Running {
                 vcpus: threads.handle(),
@@ -2346,11 +2466,19 @@ impl Machine {
                 ending: Arc::clone(&ending),
                 failures: threads.failures(),
             });
+            let is_new = std::mem::take(&mut state.id.is_unannounced);
             // Only a save that fails can still change this. The VM then runs below.
-            state.hold == Hold::Complete
+            (
+                state.hold == Hold::Complete,
+                is_new.then_some(state.id.value),
+            )
         };
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Starting);
+        if let Some(id) = new_id {
+            // Before the guest can use it, so that the receiver can store it first (S-A7).
+            control.send_event(Event::NewGenerationId(id));
+        }
         if let Some(threads) = ids {
             // Without the lock, because the receiver can use a [`MachineHandle`].
             control.send_event(Event::Started {
@@ -2426,6 +2554,7 @@ mod tests {
     mod code;
     mod end;
     mod failed;
+    mod generation_id;
     pub(super) mod hook;
     mod pause;
     mod restore;
