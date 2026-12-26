@@ -1112,12 +1112,15 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
             "a TSC frequency that no host can give to a guest",
             Prepare,
             error!(VmNotRestored::Clocks(ClockError::NoScaling { .. })),
-            |state, _| state.contents.clocks.tsc_khz = 0,
+            |state, _| {
+                state.contents.clocks.tsc_khz = 0;
+                state.contents.clocks.tsc_was_scaled = true;
+            },
         ),
         (
             "a TSC frequency that contradicts the one of the old host",
-            Clocks,
-            error!(VmNotRestored::Clocks(_)),
+            Prepare,
+            error!(VmNotRestored::Clocks(ClockError::Impossible { .. })),
             |state, _| state.contents.clocks.tsc_khz = 1,
         ),
         (
@@ -1288,8 +1291,8 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
         ),
         (
             "an impossible kvmclock",
-            Clocks,
-            error!(VmNotRestored::Clocks(_)),
+            Prepare,
+            error!(VmNotRestored::Clocks(ClockError::TooLarge(_))),
             |state, _| state.contents.clocks.kvmclock = u64::MAX,
         ),
         (
