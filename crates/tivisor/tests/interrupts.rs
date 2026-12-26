@@ -1049,6 +1049,55 @@ const EDGE_VCPU: u8 = 0;
 
 machine_code!(spin, ".code16", "2: pause", "jmp 2b");
 
+/// While this is not 0, `start_one_shots` starts no timer.
+const NO_ONE_SHOTS: u64 = 0x2004;
+
+// Starts a timer for one shot with the vector 0x40 again and again. It needs up to 16 µs, and most
+// of the time it is over.
+machine_code!(
+    start_one_shots,
+    ".code16",
+    "xor edx, edx",
+    "xor ebx, ebx",
+    "cmp byte ptr [0x2000], 0",
+    "jne 4f",
+    "mov ecx, 0x832", // the LVT entry
+    "mov eax, 0x40",
+    "wrmsr",
+    "mov ecx, 0x83e", // steps of 1 ns
+    "mov eax, 0xb",
+    "wrmsr",
+    "mov ecx, 0x838", // the initial count
+    "2: pause",
+    "cmp byte ptr [0x2004], 0",
+    "jne 2b",
+    "add ebx, 1237",
+    "mov eax, ebx",
+    "and eax, 0x3fff",
+    "inc eax",
+    "wrmsr",
+    "mov si, 500",
+    "3: pause",
+    "dec si",
+    "jnz 3b",
+    "jmp 2b",
+    "4: mov dword ptr fs:[ebp + 0x320], 0x40",
+    "mov dword ptr fs:[ebp + 0x3e0], 0xb",
+    "5: pause",
+    "cmp byte ptr [0x2004], 0",
+    "jne 5b",
+    "add ebx, 1237",
+    "mov eax, ebx",
+    "and eax, 0x3fff",
+    "inc eax",
+    "mov fs:[ebp + 0x380], eax",
+    "mov si, 500",
+    "6: pause",
+    "dec si",
+    "jnz 6b",
+    "jmp 5b",
+);
+
 /// A guest with level-triggered interrupts that never end.
 #[derive(Debug, Clone, Copy)]
 struct Endless {
@@ -1073,6 +1122,9 @@ struct Endless {
     /// KVM reports the EOI of the timer like that of the input, so an input that waits for a
     /// lost EOI would go on. Such a mistake only shows without the timer.
     timer: bool,
+    /// Whether vCPU 0, which gets `PIN`, starts a timer for one shot with `VECTOR` again and
+    /// again. In the saved state, the timer is often over while the input waits for its delivery.
+    one_shots: bool,
 }
 
 impl Endless {
@@ -1102,6 +1154,7 @@ const ENDLESS: [Endless; 5] = {
         moves: false,
         halts: false,
         timer: false,
+        one_shots: false,
     };
     const FOUR_VCPUS: Endless = Endless {
         vcpus: 4,
@@ -1113,6 +1166,7 @@ const ENDLESS: [Endless; 5] = {
         moves: false,
         halts: false,
         timer: false,
+        one_shots: false,
     };
     [
         ONE_VCPU,
@@ -1251,7 +1305,14 @@ struct EndlessVm {
 impl EndlessVm {
     fn new(setup: Endless) -> Self {
         let vm = vm_with(setup.vcpus);
-        let vcpus = smp_vcpus(&vm, setup.xapic, if setup.halts { wait() } else { spin() });
+        let code = match setup {
+            Endless { halts: true, .. } => wait(),
+            Endless {
+                one_shots: true, ..
+            } => start_one_shots(),
+            _ => spin(),
+        };
+        let vcpus = smp_vcpus(&vm, setup.xapic, code);
         if !setup.halts {
             // The other vCPUs, too.
             let hlt = smp_start().len() as u64 - 3;
@@ -1320,6 +1381,16 @@ impl EndlessVm {
                 std::thread::yield_now();
             }
         }
+    }
+
+    /// Waits for interrupts of `PIN` while no timer can stand for them, and lets the guest start its
+    /// timers again.
+    fn wait_without_one_shots(&mut self) {
+        // The first three can be those of the restored timer, and of one that the guest was about
+        // to start.
+        self.wait_for_interrupts();
+        self.wait_for_interrupts();
+        self.vm.write_ram(NO_ONE_SHOTS, &[0]).unwrap();
     }
 
     /// Waits for interrupts of the timer, after `PIN` is masked.
@@ -1408,6 +1479,9 @@ impl EndlessVm {
         let mut ram = vec![0; RAM_SIZE as usize];
         self.vm.read_ram(0, &mut ram).unwrap();
         vm.write_ram(0, &ram).unwrap();
+        if setup.one_shots {
+            vm.write_ram(NO_ONE_SHOTS, &[1]).unwrap();
+        }
         let prepared = vm.create_vcpus_to_restore().unwrap().prepare(vcpus);
         let prepared = prepared.unwrap();
         let timed = prepared.set_clocks(&saved.clocks, Duration::ZERO);
@@ -1449,7 +1523,9 @@ fn move_endless_interrupts(setup: Endless, moves: u32) {
     let mut state = 1;
     let [mut corrected, mut unfinished, mut pauses] = [0; 3];
     for moved in 0..moves {
+        let start = Instant::now();
         loop {
+            assert!(start.elapsed() < TIMEOUT, "after {moved} moves, {setup:?}");
             guest.wait_for_interrupts();
             guest.spin(random(&mut state));
             let saved = guest.pause();
@@ -1474,12 +1550,20 @@ fn move_endless_interrupts(setup: Endless, moves: u32) {
             // The EOIs without a report are rare, and a new VM takes long.
             let is_right_moment = if setup.halts {
                 halted
+            } else if setup.one_shots {
+                let lapic = &saved.vcpus[0].lapic;
+                let timer = lapic.timer();
+                let is_level = lapic.is_requested(VECTOR) && lapic.is_level_triggered(VECTOR);
+                is_level && timer.initial != 0 && timer.remaining <= 1
             } else {
                 accepted > 0 || random(&mut state).is_multiple_of(16)
             };
             if is_right_moment {
                 let new = guest.moved(&saved).unwrap();
                 std::mem::replace(&mut guest, new).end();
+                if setup.one_shots {
+                    guest.wait_without_one_shots();
+                }
                 break;
             }
             guest.resume();
@@ -1511,6 +1595,20 @@ fn a_timer_with_the_vector_of_a_level_interrupt_continues_in_a_new_vm() {
             ..setup
         };
         move_endless_interrupts(setup, 30);
+    }
+}
+
+/// Each move happens while the level-triggered interrupt waits for its delivery, and the timer is
+/// over. The restored timer ends at once, and its request and the older one can become one.
+#[test]
+fn a_level_interrupt_stays_when_a_timer_with_its_vector_ends_during_the_move() {
+    for xapic in [false, true] {
+        let setup = Endless {
+            xapic,
+            one_shots: true,
+            ..ENDLESS[0]
+        };
+        move_endless_interrupts(setup, 200);
     }
 }
 

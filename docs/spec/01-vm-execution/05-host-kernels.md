@@ -60,6 +60,8 @@
 scripts/fetch-test-kernel.sh
 QEMU=/path/to/qemu-system-x86_64 scripts/test-on-kernel.sh 6.12
 QEMU=/path/to/qemu-system-x86_64 scripts/test-on-kernel.sh 6.18 interrupts clock eoi_probe clock_probe vcpu_threads
+KVM_OPTIONS=preemption_timer=0 TEST_NAME=a_level_interrupt_stays_when_a_timer_with_its_vector_ends_during_the_move \
+    QEMU=/path/to/qemu-system-x86_64 scripts/test-on-kernel.sh 6.12
 ```
 
 - スクリプトは、テストをホストでビルドし、ネットワークのない VM の中で、一般ユーザーとして実行する。カーネルのパッケージは展開するだけで、中のスクリプトは実行しない。URL と SHA-256 はスクリプトに書いてある。

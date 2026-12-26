@@ -16,6 +16,7 @@
 #   TEST_MEMORY_GIB  memory of the VM, by default 32
 #   TEST_LIMIT       seconds for each file of tests, by default 3600
 #   TEST_NAME        run only the test with this full name
+#   KVM_OPTIONS      parameters for the module kvm_intel in the VM, such as preemption_timer=0
 #   TIVISOR_MEASURE  also run the long tests that only measure, see tests/common/measure.rs
 set -eu
 
@@ -271,7 +272,13 @@ load() {
 for module in virtio_pci virtio_blk ext4 kvm-intel; do
     load "$module"
 done
-cp "$work/loaded" "$initramfs/modules/order"
+case ${KVM_OPTIONS-} in
+*[!A-Za-z0-9_=\ -]*)
+    echo "error: KVM_OPTIONS has a character that no parameter needs" >&2
+    exit 2
+    ;;
+esac
+sed "s/^kvm-intel\$/& ${KVM_OPTIONS-}/" "$work/loaded" >"$initramfs/modules/order"
 cat >"$initramfs/init" <<'EOF'
 #!/busybox sh
 b=/busybox
@@ -282,8 +289,14 @@ stop() {
 $b mount -t proc proc /proc
 $b mount -t sysfs sys /sys
 $b mount -t devtmpfs dev /dev
-while read -r module; do
-    $b insmod "/modules/$module.ko" || stop "module $module"
+while read -r module options; do
+    # shellcheck disable=SC2086 # several options
+    $b insmod "/modules/$module.ko" $options || stop "module $module"
+    # The kernel only warns about a parameter that it does not know.
+    for option in $options; do
+        [ -e "/sys/module/$($b echo "$module" | $b tr - _)/parameters/${option%%=*}" ] ||
+            stop "$module has no parameter ${option%%=*}"
+    done
 done </modules/order
 # The usual settings of Ubuntu, where the tests run otherwise.
 $b echo madvise >/sys/kernel/mm/transparent_hugepage/enabled

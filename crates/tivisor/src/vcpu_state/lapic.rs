@@ -298,9 +298,12 @@ impl LapicState {
         // The timer can end at any moment, and request its interrupt. With a deadline, it
         // does not run yet.
         let can_end = !timer.masked && !given.uses_tsc_deadline();
-        if can_end && !given.is_requested(timer.vector) && self.is_requested(timer.vector) {
-            self.set_requested(timer.vector, false);
-            // The new request is edge-triggered, which clears the bit of an older one.
+        if can_end && self.is_requested(timer.vector) {
+            self.set_requested(timer.vector, given.is_requested(timer.vector));
+            // The new request is edge-triggered, which clears the bit of an older one. That one
+            // can also still wait: a level-triggered input can have the same vector, and the two
+            // become one. A CPU may do this, but no test has seen KVM do it before the vCPU runs
+            // (Intel, Linux 6.12 and 7.0). AMD was not tested.
             if !self.is_level_triggered(timer.vector) {
                 let was_level = given.is_level_triggered(timer.vector);
                 self.set_bit(TRIGGER_MODE, timer.vector, was_level);
@@ -407,7 +410,20 @@ mod tests {
         assert!(state(TIMER, &[REQUEST]).has_kept(&level));
         assert!(!state(TIMER, &[]).has_kept(&level));
         assert!(!state(TIMER, &[REQUEST, LEVEL]).has_kept(&given));
-        assert!(!state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST, LEVEL])));
+        // The older one can still wait.
+        let waits = [REQUEST, LEVEL];
+        for timer in [TIMER, TIMER | 0b01 << 17] {
+            assert!(state(timer, &[REQUEST]).has_kept(&state(timer, &waits)));
+        }
+        assert!(state(TIMER, &waits).has_kept(&state(TIMER, &waits)));
+        assert!(!state(TIMER, &[LEVEL]).has_kept(&state(TIMER, &waits)));
+        assert!(!state(TIMER, &[]).has_kept(&state(TIMER, &waits)));
+        assert!(!state(TIMER, &waits).has_kept(&state(TIMER, &[REQUEST])));
+        // This is only so for the vector of the timer, and only if it runs.
+        for timer in [TIMER + 1, TIMER | LVT_MASKED, TIMER | 0b10 << 17] {
+            assert!(!state(timer, &[REQUEST]).has_kept(&state(timer, &waits)));
+            assert!(state(timer, &waits).has_kept(&state(timer, &waits)));
+        }
         // A request must not get lost, and a timer that does not run cannot add one.
         assert!(!given.has_kept(&state(TIMER, &[REQUEST])));
         assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST])));
