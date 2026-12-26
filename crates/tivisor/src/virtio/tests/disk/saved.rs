@@ -153,6 +153,46 @@ fn a_save_during_writes_loses_and_repeats_none() {
     }
 }
 
+/// The guest cannot flush, so it relies on it that every write that has ended is durable. The new
+/// VM knows that from the saved features.
+#[test]
+fn writes_of_a_guest_without_flushes_are_durable_after_a_restore() {
+    const COUNT: u16 = 20;
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let (machine, mut devices) = machine(&[&host.disk(options())]);
+    let mut driver = Driver::new(machine.first(), 0);
+    host.block();
+    for n in 0..COUNT {
+        driver.send(n, WRITE, u64::from(n), &[n as u8 + 1; 512]);
+    }
+    wait_until("the writes", || host.lock().blocked == THREADS);
+    let queue = driver.queue;
+    let stopped = stop_during_io(&machine, &mut devices, || host.unblock());
+    let snapshot = Snapshot::of(&machine);
+    machine.end();
+    drop(stopped);
+
+    let Restored {
+        machine, waiting, ..
+    } = snapshot.restore(&host.disk(options())).unwrap();
+    waiting.resume_for_test();
+    let mut driver = moved(queue, &machine);
+    let check = |driver: &mut Driver| {
+        let (n, status, _) = driver.wait();
+        assert_eq!(status, OK);
+        let place = usize::from(n) * 512;
+        assert_eq!(host.durable()[place..][..512], [n as u8 + 1; 512], "{n}");
+    };
+    // Those that are left.
+    (0..COUNT).for_each(|_| check(&mut driver));
+    // New ones.
+    for n in COUNT..COUNT + 3 {
+        driver.send(n, WRITE, u64::from(n), &[n as u8 + 1; 512]);
+        check(&mut driver);
+    }
+}
+
 /// The guest forbids access to RAM while the host has requests, so it cannot get the results
 /// before the save. A success, an error, data that went through a buffer, and flushes.
 #[test]
@@ -204,13 +244,21 @@ fn results_without_the_bus_master_bit_come_after_a_restore() {
     assert!((5..=ring.ended.len()).contains(&calls), "{calls} {ring:?}");
 
     let Restored {
-        machine, waiting, ..
+        machine,
+        mut devices,
+        waiting,
     } = snapshot.restore(&host.disk(options())).unwrap();
     waiting.resume_for_test();
     let mut driver = moved(queue, &machine);
     std::thread::sleep(WATCH);
     assert_eq!(driver.queue.used_index(), 0);
     assert_eq!(driver.device.messages(), []);
+    // Another stop writes no results either, and keeps them for the next save.
+    let stopped = devices.stop(TIMEOUT).unwrap();
+    assert_eq!(driver.queue.used_index(), 0);
+    let again = Snapshot::of(&machine).device().rings[0].clone();
+    assert_eq!(again, Some(ring.clone()));
+    drop(stopped);
     driver.device.enable_pci();
     let mut ends: Vec<_> = (0..6).map(|_| driver.wait()).collect();
     ends.sort_unstable();

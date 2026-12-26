@@ -9,11 +9,14 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::process::Command;
+use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tivisor::control::Event;
 use tivisor::host::Host;
+use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::Kernel;
 use tivisor::machine::{BootSource, Config, End, Machine, MachineError, SavedVm};
 use tivisor::pci::PciNotRestored;
@@ -208,12 +211,16 @@ fn run_and_save(mut machine: Machine, output: &Output, files: Option<&Files>) ->
 }
 
 fn restore(config: Config, files: &Files) -> Result<Machine, MachineError> {
+    restore_on(Host::open().unwrap(), config, files)
+}
+
+fn restore_on(host: Host, config: Config, files: &Files) -> Result<Machine, MachineError> {
     let saved = SavedVm {
         state: SavedState::read_from_file(&files.state).unwrap(),
         ram: &files.ram,
         waits: false,
     };
-    Machine::restore(Host::open().unwrap(), config, saved, &|| false)
+    Machine::restore(host, config, saved, &|| false)
 }
 
 /// Every write before the last one of its process is on the disk. Returns the last number of each.
@@ -287,6 +294,113 @@ fn linux_writes_across_moves() {
 #[ignore = "takes half a minute"]
 fn linux_writes_across_100_moves() {
     move_often(100);
+}
+
+/// The place of the files for [`linux_writes_with_restrictions`].
+const DIRECTORY: &str = "TIVISOR_TEST_RESTORE_DISK_DIRECTORY";
+
+/// The restrictions of a VM with a disk that is restored allow everything that such a VM does.
+/// One system call too few would end the process.
+#[test]
+fn linux_writes_with_restrictions_in_another_process() {
+    let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let path = directory.0.join("disk");
+    fs::write(&path, vec![0; SIZE]).unwrap();
+    let create = |name| File::create_new(directory.0.join(name)).unwrap();
+    let files = Files {
+        state: create("state"),
+        ram: create("ram"),
+        directory: None,
+    };
+    let output = Output::default();
+    let machine = Machine::new(Host::open().unwrap(), config(open(&path), &output)).unwrap();
+    run_and_save(machine, &output, Some(&files));
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "linux_writes_with_restrictions",
+        "--ignored",
+        "--nocapture",
+    ]);
+    command.env(DIRECTORY, &directory.0);
+    let output = command.output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{}\n{out}\n{err}", output.status);
+    assert!(out.contains("the VM has ended"), "{out}\n{err}");
+}
+
+/// Linux continues, is saved again, continues, is reset, and ends. The threads of the VM have the
+/// restrictions. The one that writes the saved data does not.
+#[test]
+#[ignore = "only for another test"]
+fn linux_writes_with_restrictions() {
+    let Some(directory) = std::env::var_os(DIRECTORY) else {
+        return;
+    };
+    let directory = Path::new(&directory);
+    let path = directory.join("disk");
+    let open_file = |name| File::open(directory.join(name)).unwrap();
+    let files = Files {
+        state: open_file("state"),
+        ram: open_file("ram"),
+        directory: None,
+    };
+    let output = Output::default();
+    let config = config(open(&path), &output);
+    let (sender, handle) = mpsc::channel();
+    // The machine creates all its threads from here.
+    let running = thread::spawn(move || {
+        let uses = Uses {
+            disks: true,
+            restore: true,
+            ..Uses::default()
+        };
+        let isolation = Isolation::begin(&uses).unwrap();
+        let mut host = Host::open().unwrap();
+        isolation.restrict(&mut host).unwrap();
+        let error = File::open("/dev/null").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+        let mut machine = restore_on(host, config, &files).unwrap();
+        sender.send(machine.handle()).unwrap();
+        let result = machine.run();
+        machine.wait_until_unused(TIMEOUT).unwrap();
+        result
+    });
+    let handle = handle.recv_timeout(TIMEOUT).unwrap();
+    let len = || output.0.lock().unwrap().len();
+    let all_cpus_run = |from| {
+        wait_for_all_cpus(&output, from, || format!("{:?}", handle.result()));
+    };
+    all_cpus_run(0);
+    let files = Files::in_memory();
+    let files = SaveFiles {
+        state: &files.state,
+        ram: &files.ram,
+    };
+    handle.save(&files, TIMEOUT, &|| false).unwrap();
+    check_disk(&path);
+    let from = len();
+    handle.resume(TIMEOUT).unwrap();
+    all_cpus_run(from);
+    let is_new = |from| text(&output, from).contains("Linux version");
+    assert!(!is_new(0));
+
+    let from = len();
+    assert_eq!(handle.reset(), Ok(1));
+    // Something of the last VM can come first.
+    let start = Instant::now();
+    while !is_new(from) {
+        assert!(start.elapsed() < TIMEOUT, "Linux does not start again");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let from = len();
+    all_cpus_run(from);
+    assert!(handle.end());
+    assert_eq!(wait::join(running, TIMEOUT).unwrap(), End::Requested);
+    assert_no_problems(&text(&output, 0));
+    println!("the VM has ended");
 }
 
 /// The error of a whole restore names the slot and both sizes.
