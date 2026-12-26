@@ -165,6 +165,10 @@ impl Tap for FakeTap {
         assert!(!panics, "expected in a test");
         error.map_or(Ok(()), |error| Err(io::Error::from_raw_os_error(error)))
     }
+
+    fn needs_header_len(&self) -> bool {
+        false
+    }
 }
 
 /// A file that the device thread can wait for.

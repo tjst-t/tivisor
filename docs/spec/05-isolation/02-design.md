@@ -118,7 +118,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | 機能 | 方針 |
 |---|---|
 | ディスクの追加（#34） | 管理 API で記述子を受け取る。`fcntl`（`F_GETFL`）、`lseek`、`fstat` と、直接 I/O の単位を調べる `statx` を許可する。ロックは渡す側が付ける（5.3） |
-| NIC の追加（#34） | 記述子と MTU を、管理 API で受け取る。いまは MTU をソケットで調べているが、制限の後はソケットを作れないためである。`ioctl` の `TUNGETIFF` と `TUNSETVNETHDRSZ` を許可する。いま許可しているのは、`TUNGETIFF` が NIC のある VM の復元、`TUNSETVNETHDRSZ` が NIC のある VM だけである |
+| NIC の追加（#34） | 記述子と MTU を、管理 API で受け取る。いまは MTU をソケットで調べているが、制限の後はソケットを作れないためである。`ioctl` の `TUNGETIFF` と `TUNSETVNETHDRSZ` を許可する。いまは、どちらも NIC のある VM の復元だけで許可している |
 | 足した装置を処理するスレッド | 装置用のスレッドの一覧も広げられないので、新しいスレッドを作る。作るのはメインとする。スレッドは、作った側の一覧を引き継ぐので、`api-operation` が作ると、必要な呼び出しを許可できない。どのスレッドで処理するかは、#139 と合わせて決める |
 | 保存（#76） | 記述子を受け取って書く。ファイルは開かない |
 | 復元（#84、コマンドは #76） | 保存データのファイルは準備のときに開き、解析は制限の後に行う。状態のファイルは `SavedState::read_from_file` で読む（`pread64`）。標準ライブラリの `read` では、許可した長さを超える。復元する VM だけに、4.1 の呼び出しを許可する（`Uses::restore`） |
@@ -181,7 +181,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | メイン（復元する VM だけ） | `fstat`、`lseek`、`preadv`（RAM のファイル）、`ioctl`（`KVM_SET_SREGS2`、`KVM_SET_MP_STATE`、`KVM_SET_XSAVE`、`KVM_SET_XCRS`、`KVM_SET_DEBUGREGS`、`KVM_SET_VCPU_EVENTS`、`KVM_SET_TSC_KHZ`） | NIC があれば、tap を調べる `ioctl`（`TUNGETIFF`） |
 | `virtio` | `epoll_wait`、`read`（長さ 8）、`ioctl`（`KVM_SIGNAL_MSI`） | NIC があれば、tap への `readv` と `writev` |
 | `disk` | `preadv2`、`pwritev2`、`fdatasync`（保存のためのものも。第 3 回の S-J8）、`fallocate` | ブロックデバイスでは `ioctl`（`BLKDISCARD`） |
-| `nic` | | `ioctl`（`TUNSETVNETHDRSZ`、`TUNSETOFFLOAD`） |
+| `nic` | | `ioctl`（`TUNSETOFFLOAD`）。復元した VM では、ヘッダーの大きさを設定する `TUNSETVNETHDRSZ` も使う |
 | `interrupt-timer` | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`） | |
 | `signals` | `rt_sigtimedwait`、`getpid`、`tgkill`（SIGUSR1）、`exit_group`、`ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。`--api` のときは `lstat` と `unlink`（2.2） | |
 | `output`（2 つ） | `write` と `poll`（標準出力か標準エラー） | |
@@ -194,6 +194,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
   - `rseq`、`set_robust_list`：記録では、一覧を付ける前のスレッドの開始だけに出た。ほかの版の glibc は確かめていないので、#171 で外せるかを判断する。一覧を引き継ぐスレッドの開始には要る。
   - `statx`（`EACCES` を返す）：標準ライブラリが関数名を調べるときに使う（記録に出ている）。いまの版では、先に `openat` が失敗するので届かない。
 - **復元の `ioctl` は、復元で始めた VM だけに許可する。** 新しく起動した VM のプロセスは、これらを一度も使わない。`KVM_SET_TSC_KHZ` は、復元した VM のリセットでも使う（S-L3）。どの操作もメインスレッドだけが行い、`vcpu-N` の一覧には入れない。
+- **`TUNSETVNETHDRSZ` も、復元で始めた VM だけに許可する。** 新しく起動した VM では、制限の前に `Nic::new` が設定を終えている。`nic` の一覧に入れるのは、スレッドを作るときに、まだ設定していない tap だけである。復元した VM をリセットした後の `nic` には、設定が済んでいれば入らない。
 - ファイルの大きさは、`SYS_fstat` を直接呼んで調べる。標準ライブラリの `metadata()` と、C ライブラリの `fstat` は、パスも渡せる別の呼び出しを使うことがある。
 - `signals` が `process::exit` を呼んだときに、メインスレッドも終了処理をしていると、標準ライブラリは `pause` で待つ。許可していないと、正常な終了が SIGSYS に変わる。
 - `vcpu-N` は `KVM_IOEVENTFD` を使わない。装置のアドレスが変わったときの登録し直しは、制御スレッドだけが行う。テストのコードが vCPU のスレッドで行っていた 1 か所は、別のスレッドに移した。
@@ -223,7 +224,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `tgkill` | 自分のプロセスだけ。シグナルは SIGABRT と SIGUSR1、`--api` のときは SIGUSR2 も。`kill` は許可しない |
 | `prctl` | スレッドの名前、メモリの名前、`PR_SET_NO_NEW_PRIVS` だけ |
 | `seccomp` | フラグなしでフィルターを足すことだけ |
-| `fstat`、`lseek`、`preadv` | 復元で始めた VM だけ。RAM のファイルを調べて読む。復元用の `ioctl`（4.1）も、同じ場合だけ許可する |
+| `fstat`、`lseek`、`preadv` | 復元で始めた VM だけ。RAM のファイルを調べて読む。復元用の `ioctl`（4.1）も、同じ場合だけ許可する。tap の `TUNGETIFF` と `TUNSETVNETHDRSZ` は、復元で始めた、NIC のある VM だけである |
 | `read` | 長さが 8 のときだけ。通知（eventfd）を読む |
 | `write` | 条件なし。`output` が書き込む記述子の番号は、起動のたびに違い、乗っ取られたプロセスはどの番号も使えるためである |
 | `fcntl` | 使っている操作だけ |
@@ -244,7 +245,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 |---|---|
 | `vcpu-N` | VM の作成、スレッドの作成、`memfd_create`、記述子を渡す `mmap` は使えない。`KVM_RUN` を最初に調べる |
 | `interrupt-timer`、`signals`、`output`、`backtraces` | どれも短い。`output` の `write` と `poll` は、受け取り側の記述子と、1 つの記述子を期限なしで待つ形に限る |
-| `virtio`、`disk`、`nic` | 前からの一覧を使う。`nic` には、復元のために `TUNSETVNETHDRSZ` を足した（#85） |
+| `virtio`、`disk`、`nic` | 前からの一覧を使う。`nic` には、復元した VM に限り `TUNSETVNETHDRSZ` を足す（#85、#243） |
 | メイン | プロセス全体の一覧だけ。VM を作るので、狭くできない |
 | `api` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり |
 | `api-close` | 共通の一覧だけ |

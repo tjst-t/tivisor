@@ -32,6 +32,10 @@ pub(in super::super) trait Tap: Send + Sync {
     /// Prepares the tap for frames, and sets what those from [`Self::receive`] may leave to the
     /// guest. This can take long, because the host may have a lock for all of its networks.
     fn set_offloads(&self, offloads: Offloads) -> io::Result<()>;
+
+    /// Whether [`Self::set_offloads`] still has to set the length of the header before that. Once
+    /// this is false, it stays so.
+    fn needs_header_len(&self) -> bool;
 }
 
 /// Memory of the VMM for a system call.
@@ -57,6 +61,72 @@ fn repeat(mut call: impl FnMut() -> isize) -> io::Result<usize> {
     }
 }
 
+/// What the VMM changes in a tap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Setting {
+    HeaderLen(libc::c_int),
+    /// The flags `TUN_F_*`.
+    Offloads(libc::c_ulong),
+}
+
+impl Setting {
+    fn offloads(offloads: Offloads) -> Self {
+        let mut flags = 0;
+        for (is_set, flag) in [
+            (offloads.checksum, libc::TUN_F_CSUM),
+            (offloads.tcp4, libc::TUN_F_TSO4),
+            (offloads.tcp6, libc::TUN_F_TSO6),
+        ] {
+            if is_set {
+                flags |= libc::c_ulong::from(flag);
+            }
+        }
+        Self::Offloads(flags)
+    }
+
+    fn apply(self, tap: BorrowedFd<'_>) -> io::Result<()> {
+        let tap = tap.as_raw_fd();
+        check(match self {
+            // SAFETY: the kernel only reads the number.
+            Self::HeaderLen(len) => unsafe {
+                libc::ioctl(tap, libc::TUNSETVNETHDRSZ, &raw const len)
+            },
+            // SAFETY: the argument is a number.
+            Self::Offloads(flags) => unsafe { libc::ioctl(tap, libc::TUNSETOFFLOAD, flags) },
+        })
+    }
+}
+
+/// Which change of a tap has failed.
+#[derive(Debug)]
+enum NotSet {
+    HeaderLen(io::Error),
+    Offloads(io::Error),
+}
+
+impl From<NotSet> for io::Error {
+    fn from(error: NotSet) -> Self {
+        let (what, error) = match error {
+            NotSet::HeaderLen(e) => ("the length of the frame header", e),
+            NotSet::Offloads(e) => ("the offloads", e),
+        };
+        Self::new(
+            error.kind(),
+            format!("cannot set {what} of the tap: {error}"),
+        )
+    }
+}
+
+impl From<NotSet> for NicError {
+    fn from(error: NotSet) -> Self {
+        match error {
+            // This is how the kernel answers if it does not know one of them.
+            NotSet::Offloads(e) if e.raw_os_error() == Some(libc::EINVAL) => Self::NoOffloads,
+            error => Self::Host(error.into()),
+        }
+    }
+}
+
 /// The real operations.
 pub(in super::super) struct HostTap {
     pub(in super::super) file: Arc<OwnedFd>,
@@ -71,13 +141,7 @@ impl HostTap {
         let tap = Self::without_changes(file)?;
         // The guest of every host sees the same features (S-N1). The device sets what the
         // driver has chosen when it starts.
-        tap.set_offloads(Offloads::ALL).map_err(|e| {
-            if e.raw_os_error() == Some(libc::EINVAL) {
-                NicError::NoOffloads
-            } else {
-                NicError::Host(e)
-            }
-        })?;
+        tap.set_with(Offloads::ALL, |setting| setting.apply(tap.file.as_fd()))?;
         Ok(tap)
     }
 
@@ -109,10 +173,19 @@ impl HostTap {
         }
     }
 
-    fn set_header_len(&self) -> io::Result<()> {
-        let len = HEADER_LEN as libc::c_int;
-        // SAFETY: the kernel only reads the number.
-        check(unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TUNSETVNETHDRSZ, &raw const len) })
+    /// [`Tap::set_offloads`] with `apply` for each system call.
+    fn set_with(
+        &self,
+        offloads: Offloads,
+        mut apply: impl FnMut(Setting) -> io::Result<()>,
+    ) -> Result<(), NotSet> {
+        // A restore does not change the tap, so this can be the first change.
+        if self.needs_header_len() {
+            let len = Setting::HeaderLen(HEADER_LEN as libc::c_int);
+            apply(len).map_err(NotSet::HeaderLen)?;
+            self.has_header_len.store(true, Ordering::Relaxed);
+        }
+        apply(Setting::offloads(offloads)).map_err(NotSet::Offloads)
     }
 }
 
@@ -171,23 +244,12 @@ impl Tap for HostTap {
     }
 
     fn set_offloads(&self, offloads: Offloads) -> io::Result<()> {
-        // A restore does not change the tap, so this can be the first change.
-        if !self.has_header_len.load(Ordering::Relaxed) {
-            self.set_header_len()?;
-            self.has_header_len.store(true, Ordering::Relaxed);
-        }
-        let mut flags = 0;
-        for (is_set, flag) in [
-            (offloads.checksum, libc::TUN_F_CSUM),
-            (offloads.tcp4, libc::TUN_F_TSO4),
-            (offloads.tcp6, libc::TUN_F_TSO6),
-        ] {
-            if is_set {
-                flags |= libc::c_ulong::from(flag);
-            }
-        }
-        // SAFETY: the argument is a number.
-        check(unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TUNSETOFFLOAD, flags) })
+        self.set_with(offloads, |setting| setting.apply(self.file.as_fd()))?;
+        Ok(())
+    }
+
+    fn needs_header_len(&self) -> bool {
+        !self.has_header_len.load(Ordering::Relaxed)
     }
 }
 
@@ -212,6 +274,72 @@ mod tests {
             let error = check_mode(mode).unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
         }
+    }
+
+    /// The guest would read wrong headers if the device began although one of the two has failed.
+    #[test]
+    fn the_offloads_change_only_after_the_header_has_its_length() {
+        let header = Setting::HeaderLen(12);
+        let all = libc::TUN_F_CSUM | libc::TUN_F_TSO4 | libc::TUN_F_TSO6;
+        let all = Setting::Offloads(all.into());
+        let none = Setting::Offloads(0);
+        // The `ioctl` of the tap never runs, so any file will do.
+        let file = OpenOptions::new().read(true).open("/dev/null").unwrap();
+        let tap = HostTap::unchecked(Arc::new(file.into()));
+        let change = |offloads, refused: Option<Setting>| {
+            let mut calls = Vec::new();
+            let result = tap.set_with(offloads, |setting| {
+                calls.push(setting);
+                match refused {
+                    Some(refused) if refused == setting => {
+                        Err(io::Error::from_raw_os_error(libc::EINVAL))
+                    }
+                    _ => Ok(()),
+                }
+            });
+            (calls, result)
+        };
+
+        // However often it fails, the next call begins with it again.
+        for _ in 0..2 {
+            let (calls, result) = change(Offloads::ALL, Some(header));
+            assert_eq!(calls, [header]);
+            let error = NicError::from(result.unwrap_err()).to_string();
+            assert!(error.contains("the length of the frame header"), "{error}");
+            assert!(error.contains("Invalid argument"), "{error}");
+            assert!(tap.needs_header_len());
+        }
+        // Only this one means that the host does not support them.
+        let (calls, result) = change(Offloads::ALL, Some(all));
+        assert_eq!(calls, [header, all]);
+        let error = result.unwrap_err();
+        assert!(matches!(error, NotSet::Offloads(_)), "{error:?}");
+        assert!(matches!(NicError::from(error), NicError::NoOffloads));
+        assert!(!tap.needs_header_len());
+        // The length is never set again.
+        for (offloads, expected) in [(Offloads::ALL, all), (Offloads::default(), none)] {
+            let (calls, result) = change(offloads, None);
+            assert_eq!(calls, [expected]);
+            assert!(result.is_ok());
+        }
+
+        let error = NotSet::Offloads(io::Error::from_raw_os_error(libc::EPERM));
+        let error = NicError::from(error);
+        assert!(matches!(error, NicError::Host(_)), "{error}");
+        assert!(
+            error.to_string().contains("the offloads of the tap"),
+            "{error}"
+        );
+    }
+
+    /// The device learns about a failure of the real calls.
+    #[test]
+    fn a_file_that_refuses_the_header_is_an_error() {
+        let file = OpenOptions::new().read(true).open("/dev/null").unwrap();
+        let tap = HostTap::unchecked(Arc::new(file.into()));
+        let error = tap.set_offloads(Offloads::ALL).unwrap_err().to_string();
+        assert!(error.contains("the length of the frame header"), "{error}");
+        assert!(tap.needs_header_len());
     }
 
     #[test]

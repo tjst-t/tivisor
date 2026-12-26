@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn the_process_has_all_calls_of_the_thread() {
-        crate::isolation::tests::check_list_of_nics(&allowed([7, 9]));
+        crate::isolation::tests::check_list_of_nics(&allowed([7, 9]), false);
     }
 
     /// With the same descriptor, the other operations of a VM would be possible.

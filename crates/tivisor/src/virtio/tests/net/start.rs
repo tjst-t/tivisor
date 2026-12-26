@@ -233,7 +233,7 @@ fn a_start_that_waits_for_the_limit_continues_by_itself() {
     wait_until("the first start", || tap.network().reads > 0);
     driver.device.reset();
     let start = Instant::now();
-    limit.exhaust_for_test();
+    limit.exhaust_for_test(Duration::from_secs(1));
     driver = Driver::start(machine.first(), &tap, EVERYTHING, 256);
     driver.prepare(0, &frame(60, 1), &[]);
     driver.transmit.offer(0);

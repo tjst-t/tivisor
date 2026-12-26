@@ -55,10 +55,11 @@ impl OffloadLimit {
         *lock(&self.0) = None;
     }
 
-    /// Allows the next change only after more than a second.
+    /// Allows the next change only after this time.
     #[cfg(test)]
-    pub(crate) fn exhaust_for_test(&self) {
-        *lock(&self.0) = Some(Instant::now() + 2 * Self::COST * Self::BURST);
+    pub(crate) fn exhaust_for_test(&self, time: Duration) {
+        let others = Self::COST * (Self::BURST - 1);
+        *lock(&self.0) = Some(Instant::now() + time + others);
     }
 
     /// Counts a change. If it would exceed the limit, returns when to ask again.
@@ -447,9 +448,10 @@ struct Kept {
 }
 
 /// The system calls of the thread.
-fn allowed(tap: libc::c_int) -> Allowed {
+fn allowed(nic: &Nic) -> Allowed {
     let mut allowed = Allowed::common().always();
-    for operation in [libc::TUNSETVNETHDRSZ, libc::TUNSETOFFLOAD] {
+    let mut add = |operation: libc::Ioctl| {
+        let tap = nic.0.file.as_raw_fd();
         allowed.add(
             libc::SYS_ioctl,
             [
@@ -457,6 +459,12 @@ fn allowed(tap: libc::c_int) -> Allowed {
                 Argument::Is(1, operation as u32),
             ],
         );
+    };
+    add(libc::TUNSETOFFLOAD);
+    // Only after a restore. Otherwise the process has done that before its restrictions, and the
+    // list of the process does not have this call.
+    if nic.0.tap.needs_header_len() {
+        add(libc::TUNSETVNETHDRSZ);
     }
     allowed
 }
@@ -477,7 +485,7 @@ impl Worker {
     fn new(nic: &Nic, signal: Signal, vm: Option<KeepVm>) -> io::Result<Self> {
         let worker = Self(Arc::default());
         let shared = Arc::clone(&worker.0);
-        let allowed = allowed(nic.0.file.as_raw_fd());
+        let allowed = allowed(nic);
         let kept = Kept {
             nic: nic.clone(),
             _vm: vm,
@@ -572,24 +580,38 @@ mod tests {
 
     #[test]
     fn the_process_has_all_calls_of_the_thread() {
-        crate::isolation::tests::check_list_of_nics(&allowed(7));
+        for needs_header_len in [false, true] {
+            let nic = nic_with(NoTap { needs_header_len });
+            crate::isolation::tests::check_list_of_nics(&allowed(&nic), needs_header_len);
+        }
     }
 
+    /// Only a restore leaves the length of the header to the thread.
     #[test]
     fn the_thread_changes_only_the_offloads_of_its_tap() {
-        let is_allowed =
-            |file, operation| allowed(7).permits(libc::SYS_ioctl, [file, operation, 0]);
-        for operation in [libc::TUNSETVNETHDRSZ, libc::TUNSETOFFLOAD] {
-            assert!(is_allowed(7, operation));
-            assert!(!is_allowed(8, operation));
-        }
-        assert!(!is_allowed(7, libc::TUNSETIFF));
-        for call in [libc::SYS_readv, libc::SYS_writev, libc::SYS_read] {
-            assert!(!allowed(7).permits(call, [7, 0, 1]));
+        for needs_header_len in [false, true] {
+            let nic = nic_with(NoTap { needs_header_len });
+            let tap = nic.0.file.as_raw_fd() as u64;
+            let allowed = allowed(&nic);
+            let is_allowed =
+                |file, operation| allowed.permits(libc::SYS_ioctl, [file, operation, 0]);
+            for (operation, expected) in [
+                (libc::TUNSETOFFLOAD, true),
+                (libc::TUNSETVNETHDRSZ, needs_header_len),
+                (libc::TUNSETIFF, false),
+            ] {
+                assert_eq!(is_allowed(tap, operation), expected, "{operation:#x}");
+                assert!(!is_allowed(tap + 1, operation));
+            }
+            for call in [libc::SYS_readv, libc::SYS_writev, libc::SYS_read] {
+                assert!(!allowed.permits(call, [tap, 0, 1]));
+            }
         }
     }
 
-    struct NoTap;
+    struct NoTap {
+        needs_header_len: bool,
+    }
 
     impl Tap for NoTap {
         unsafe fn receive(&self, _: &[libc::iovec]) -> io::Result<usize> {
@@ -604,15 +626,24 @@ mod tests {
         fn set_offloads(&self, _: Offloads) -> io::Result<()> {
             Ok(())
         }
+        fn needs_header_len(&self) -> bool {
+            self.needs_header_len
+        }
     }
 
     fn nic() -> Nic {
+        nic_with(NoTap {
+            needs_header_len: false,
+        })
+    }
+
+    fn nic_with(tap: NoTap) -> Nic {
         let file = Arc::new(File::open("/dev/null").unwrap().into());
         let options = NicOptions {
             mac: [2, 0, 0, 0, 0, 1],
             mtu: 1500,
         };
-        Nic::with_tap(file, Arc::new(NoTap), options, OffloadLimit::new()).unwrap()
+        Nic::with_tap(file, Arc::new(tap), options, OffloadLimit::new()).unwrap()
     }
 
     /// The thread of the old VM has taken the change, but gets a CPU only after the next VM has

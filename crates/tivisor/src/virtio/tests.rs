@@ -655,6 +655,8 @@ struct DiskState {
     turns: AtomicUsize,
     /// How often [`Backend::stop`] was called.
     stops: AtomicUsize,
+    /// What the next [`Backend::set_state`] does.
+    on_set_state: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl DiskState {
@@ -850,6 +852,8 @@ impl Backend for Disk {
     ) -> Result<(), DeviceNotRestored> {
         self.state.enter("set_state");
         assert_eq!(*state, BackendState::Empty);
+        let act = self.state.on_set_state.lock().unwrap().take();
+        act.into_iter().for_each(|act| act());
         Ok(())
     }
 

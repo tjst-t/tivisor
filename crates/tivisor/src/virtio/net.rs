@@ -1,8 +1,11 @@
-//! Network interfaces (virtio-net, S-N1 to S-N5, D-39).
+//! Network interfaces (virtio-net, S-N1 to S-N5 and S-N7, D-39).
 //!
 //! The device thread copies the frames between the guest and a tap device of the host. It never
 //! waits for the tap: a frame that the tap has no room for stays with the device, and frames
 //! that the guest has no buffers for stay in the tap.
+//!
+//! A saved VM brings its offloads and its link with it. Until the restored device continues, the
+//! tap does not change, because the old VM can still use it (S-N7).
 
 mod control;
 mod header;
@@ -245,6 +248,9 @@ struct Inner {
     devices: AtomicU64,
     /// The device of the newest VM.
     device: Mutex<Device>,
+    /// See [`Nic::before_next_change_of_link_for_test`].
+    #[cfg(test)]
+    before_change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// The offloads of the tap. Its lock is held only for a moment, also during a change.
@@ -339,6 +345,8 @@ impl Nic {
             changing: Mutex::default(),
             devices: AtomicU64::new(0),
             device: Mutex::default(),
+            #[cfg(test)]
+            before_change: Mutex::default(),
         })))
     }
 
@@ -370,6 +378,11 @@ impl Nic {
         let device = lock(&self.0.device);
         if self.has_link() == is_up {
             return;
+        }
+        #[cfg(test)]
+        {
+            let act = lock(&self.0.before_change).take();
+            act.into_iter().for_each(|act| act());
         }
         let change = || self.0.link_changes.fetch_add(1, Ordering::SeqCst);
         if let Some(function) = device.function.upgrade() {
@@ -419,6 +432,13 @@ impl Nic {
     /// Whether both have clones of the same limit.
     pub(super) fn shares_limit(&self, other: &Self) -> bool {
         self.0.limit.is_same(&other.0.limit)
+    }
+
+    /// Calls `act` once in [`Self::set_link`], after it has found that the link has to change and
+    /// before it waits for the device.
+    #[cfg(test)]
+    pub(super) fn before_next_change_of_link_for_test(&self, act: impl FnOnce() + Send + 'static) {
+        *lock(&self.0.before_change) = Some(Box::new(act));
     }
 
     #[cfg(test)]

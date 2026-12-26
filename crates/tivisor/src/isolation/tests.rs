@@ -32,14 +32,18 @@ const EVERYTHING: Parts = Parts {
 ///
 /// Every start of a VM checks this too. This is for the threads that only a VM with network
 /// interfaces has, because they need a privilege.
-pub(crate) fn check_list_of_nics(allowed: &Allowed) {
-    let without = calls_of_the_process(NOTHING);
-    let with = calls_of_the_process(Parts {
-        nics: true,
-        ..NOTHING
-    });
-    assert_eq!(with.missing(allowed), [""; 0]);
-    assert_ne!(without.missing(allowed), [""; 0]);
+pub(crate) fn check_list_of_nics(allowed: &Allowed, only_for_restore: bool) {
+    let has_all = |nics, restore| {
+        let list = calls_of_the_process(Parts {
+            nics,
+            restore,
+            ..NOTHING
+        });
+        list.missing(allowed).is_empty()
+    };
+    assert!(has_all(true, true));
+    assert_eq!(has_all(true, false), !only_for_restore);
+    assert!(!has_all(false, true));
 }
 
 /// No thread can get to another file, process or program, or to the network.
@@ -241,9 +245,9 @@ fn only_the_known_operations_are_permitted() {
     }
     for (number, part) in [
         (0x1277, "disks"), // BLKDISCARD
-        (libc::TUNSETVNETHDRSZ as u32, "nics"),
         (libc::TUNSETOFFLOAD as u32, "nics"),
         (libc::TUNGETIFF as u32, "nics and restore"),
+        (libc::TUNSETVNETHDRSZ as u32, "nics and restore"),
     ]
     .into_iter()
     .chain(RESTORE_OPERATIONS.map(|number| (number, "restore")))
@@ -251,14 +255,16 @@ fn only_the_known_operations_are_permitted() {
         assert!(!permits(&nothing, number), "{part}");
         assert!(permits(&everything, number), "{part}");
     }
-    // Only a restore asks for it with the restrictions.
+    // Only a restore uses them with the restrictions.
     for (nics, restore) in [(true, false), (false, true)] {
         let one = calls_of_the_process(Parts {
             nics,
             restore,
             ..NOTHING
         });
-        assert!(!permits(&one, libc::TUNGETIFF as u32), "{nics} {restore}");
+        for operation in [libc::TUNGETIFF, libc::TUNSETVNETHDRSZ] {
+            assert!(!permits(&one, operation as u32), "{nics} {restore}");
+        }
     }
     for number in [
         0x5412,                 // TIOCSTI, input for a terminal

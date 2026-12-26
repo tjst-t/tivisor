@@ -485,11 +485,12 @@ fn calls_of_the_process(parts: Parts) -> Allowed {
     if parts.nics {
         allowed.add(libc::SYS_readv, []);
         allowed.add(libc::SYS_writev, []);
-        allowed.add_operation(libc::TUNSETVNETHDRSZ);
         allowed.add_operation(libc::TUNSETOFFLOAD);
         if parts.restore {
-            // The main thread checks the tap, which must not change then.
+            // The main thread only checks the tap, which must not change then. A start sets the
+            // length of the header before the restrictions, but here the device does it later.
             allowed.add_operation(libc::TUNGETIFF);
+            allowed.add_operation(libc::TUNSETVNETHDRSZ);
         }
     }
     if parts.restore {

@@ -59,6 +59,10 @@ impl Tap for SocketTap {
         assert_eq!(result, -1);
         Ok(())
     }
+
+    fn needs_header_len(&self) -> bool {
+        self.0.needs_header_len()
+    }
 }
 
 fn pair() -> [Arc<OwnedFd>; 2] {

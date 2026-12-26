@@ -297,7 +297,8 @@ fn a_start_that_has_not_reached_the_tap_continues_in_the_new_vm() {
     let limit = OffloadLimit::new();
     let (nic, tap) = nic_with(limit.clone());
     let (machine, devices) = machine(&nic);
-    limit.exhaust_for_test();
+    // However slow this test is, it ends before that.
+    limit.exhaust_for_test(Duration::from_secs(24 * 60 * 60));
     Driver::start(machine.first(), &tap, COMMANDS & !TSO6, 256);
     let mut snapshot = save(machine, devices);
     assert_unused(&tap);
@@ -512,6 +513,120 @@ fn a_change_after_the_state_is_set_is_kept() {
     nic.set_link(true);
     nic.restore_link(link);
     assert!(nic.has_link());
+}
+
+/// The operator changes the link while the restore is between the state of the interface and that of
+/// the whole VM. That is newer than the saved link, also if the link looks the same afterwards.
+#[test]
+fn a_change_in_the_middle_of_a_restore_is_kept() {
+    for [saved_up, was_up, wanted] in COMBINATIONS {
+        let snapshot = with_next_device(saved_up);
+        let (nic, _tap) = nic();
+        nic.set_link(was_up);
+        let operator = nic.clone();
+        let restored = snapshot.restore_with_next(&nic, move || {
+            operator.set_link(!wanted);
+            operator.set_link(wanted);
+        });
+        assert_link(restored, &nic, wanted);
+    }
+}
+
+/// The operator changes the link just before the interface gets the saved one. By the time that the
+/// device lets the change happen, the link can already be as the operator wants it.
+#[test]
+fn a_change_that_meets_the_end_of_a_restore_is_kept() {
+    for [saved_up, was_up, wanted] in COMBINATIONS {
+        if wanted == was_up {
+            // There is nothing to change, and the restore comes afterwards.
+            continue;
+        }
+        let snapshot = with_next_device(saved_up);
+        let (nic, _tap) = nic();
+        nic.set_link(was_up);
+        let (compared, has_compared) = mpsc::channel();
+        let (restored, is_restored) = mpsc::channel();
+        nic.before_next_change_of_link_for_test(move || {
+            compared.send(()).unwrap();
+            is_restored.recv_timeout(TIMEOUT).unwrap();
+        });
+        let operator = nic.clone();
+        let (thread, operator_thread) = mpsc::channel();
+        let new = snapshot.restore_with_next(&nic, move || {
+            let change = std::thread::spawn(move || operator.set_link(wanted));
+            has_compared.recv_timeout(TIMEOUT).unwrap();
+            thread.send(change).unwrap();
+        });
+        assert_eq!(nic.has_link(), saved_up);
+        restored.send(()).unwrap();
+        operator_thread.recv().unwrap().join().unwrap();
+        assert_link(new, &nic, wanted);
+    }
+}
+
+/// The saved link, the one of the interface before the restore, and what the operator wants.
+const COMBINATIONS: [[bool; 3]; 8] = [
+    [false, false, false],
+    [false, false, true],
+    [false, true, false],
+    [false, true, true],
+    [true, false, false],
+    [true, false, true],
+    [true, true, false],
+    [true, true, true],
+];
+
+/// A VM with an interface, and with another device in the next slot.
+fn with_next_device(is_up: bool) -> Snapshot {
+    let (nic, _tap) = nic();
+    nic.set_link(is_up);
+    let thread = DeviceThread::with_nics([&nic]).unwrap();
+    let devices = [build(&nic), next_device(|| {})];
+    let (machine, devices, _) = Machine::build_on(&thread, devices, None).unwrap();
+    machine.first().enable_pci();
+    save(machine, devices)
+}
+
+/// Calls `act` when it gets its saved state.
+fn next_device(act: impl FnOnce() + Send + 'static) -> Build {
+    let ((description, create), state) = Disk::device();
+    *state.on_set_state.lock().unwrap() = Some(Box::new(act));
+    Box::new(move |host, thread| VirtioPci::new(host, thread, &description, create))
+}
+
+impl Snapshot {
+    /// Restores a VM of [`with_next_device`]. `act` runs when the interface has its state and the
+    /// other device has not.
+    fn restore_with_next(&self, nic: &Nic, act: impl FnOnce() + Send + 'static) -> Restored {
+        let (sender, has_run) = mpsc::channel();
+        let act = move || {
+            act();
+            sender.send(()).unwrap();
+        };
+        let thread = DeviceThread::with_nics([nic]).unwrap();
+        let devices = [build(nic), next_device(act)];
+        let result = Machine::build_on(&thread, devices, Some(&self.saved));
+        let (machine, devices, waiting) = result.unwrap();
+        has_run.try_recv().unwrap();
+        Restored {
+            machine,
+            devices,
+            waiting: waiting.unwrap(),
+        }
+    }
+}
+
+/// The interface and the guest have the same link.
+#[track_caller]
+fn assert_link(restored: Restored, nic: &Nic, is_up: bool) {
+    assert_eq!(nic.has_link(), is_up);
+    restored.waiting.resume_for_test();
+    let device = restored.machine.first();
+    assert_eq!(device.read16(pci::CONFIG + 6), u16::from(is_up));
+    // The next change works too.
+    nic.set_link(!is_up);
+    assert_eq!(nic.has_link(), !is_up);
+    assert_eq!(device.read16(pci::CONFIG + 6), u16::from(!is_up));
 }
 
 /// A frame that the device has read is lost, like one that the network loses. Everything of the
