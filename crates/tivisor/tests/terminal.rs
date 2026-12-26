@@ -1,0 +1,861 @@
+//! The terminal is as before, however a command that uses it ends (chapter 5 of the serial
+//! console).
+//!
+//! Each test has a process that is the shell of a new terminal, and that starts a job which uses
+//! the [`Terminal`].
+
+use std::fs::File;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::mem::zeroed;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio, exit};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+use std::{env, io, panic, ptr, thread};
+
+use tivisor::terminal::{Charset, Keys, Terminal, TerminalError};
+
+/// Longer than everything on a busy host.
+const TIMEOUT: Duration = Duration::from_secs(300);
+/// The name of the function that the shell runs.
+const SCENARIO: &str = "TIVISOR_TEST_SCENARIO";
+/// All signals that the terminal handles.
+const SIGNALS: [libc::c_int; 6] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    libc::SIGTSTP,
+    libc::SIGCONT,
+];
+/// What the terminal gets at the end.
+const RESET_END: &[u8] = b"\x1b[?2004l\x1b>\r";
+
+macro_rules! scenarios {
+    ($($name:ident,)*) => {
+        $(#[test]
+        fn $name() {
+            run(stringify!($name));
+        })*
+
+        /// The process of the shell.
+        #[test]
+        #[ignore = "only for the other tests"]
+        fn shell_process() {
+            let name = env::var(SCENARIO).unwrap();
+            $(if name == stringify!($name) {
+                return scenario::$name(Shell::new());
+            })*
+            panic!("unknown scenario {name}");
+        }
+    };
+}
+
+scenarios! {
+    leaving_restores_the_terminal,
+    signals_restore_the_terminal,
+    a_panic_restores_the_terminal_before_its_message,
+    a_stopped_job_leaves_the_terminal_to_the_shell,
+    a_job_that_was_stopped_at_once_takes_the_terminal_again,
+    a_stopped_job_can_be_ended_in_the_background,
+    a_job_that_starts_in_the_background_waits_for_the_foreground,
+    a_job_that_ends_in_the_background_changes_nothing,
+    a_job_that_no_shell_controls_is_not_stopped,
+    closing_the_window_ends_the_job,
+    a_killed_job_can_be_repaired_with_the_documented_command,
+    a_terminal_that_takes_nothing_is_restored,
+    unread_input_does_not_reach_the_shell,
+    the_other_screen_is_left_only_if_it_is_shown,
+    only_a_terminal_can_be_used,
+}
+
+/// Runs one of the scenarios in a new session.
+fn run(name: &str) {
+    let mut command = this_test("shell_process");
+    command.env(SCENARIO, name).stdin(Stdio::null());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let new_session = || {
+        // SAFETY: the calls have no memory operand.
+        unsafe {
+            libc::setsid();
+            for signal in [libc::SIGHUP, libc::SIGTTOU, libc::SIGTTIN] {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: all of these functions may be called between `fork` and `exec`.
+    unsafe { command.pre_exec(new_session) };
+    let output = command.output().unwrap();
+    let text = |data| String::from_utf8_lossy(data).into_owned();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        text(&output.stdout),
+        text(&output.stderr)
+    );
+}
+
+/// This program with only one of the ignored tests.
+fn this_test(name: &str) -> Command {
+    let mut command = Command::new(env::current_exe().unwrap());
+    command
+        .args(["--ignored", "--exact", "--nocapture", "--test-threads=1"])
+        .arg(name)
+        .env("RUST_BACKTRACE", "0");
+    command
+}
+
+fn wait_until(what: &str, mut is_true: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !is_true() {
+        assert!(start.elapsed() < TIMEOUT, "not true in time: {what}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn settings(tty: &File) -> libc::termios {
+    // SAFETY: the pointer is valid, and all-zero settings too.
+    unsafe {
+        let mut settings = zeroed();
+        assert_eq!(libc::tcgetattr(tty.as_raw_fd(), &mut settings), 0);
+        settings
+    }
+}
+
+fn change(tty: &File, settings: &libc::termios) {
+    // SAFETY: the pointer is valid.
+    let result = unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, settings) };
+    assert_eq!(result, 0);
+}
+
+fn is_equal(a: &libc::termios, b: &libc::termios) -> bool {
+    let flags = |s: &libc::termios| (s.c_iflag, s.c_oflag, s.c_cflag, s.c_lflag, s.c_cc);
+    flags(a) == flags(b)
+}
+
+fn is_raw(settings: &libc::termios) -> bool {
+    let line = libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN;
+    let input = libc::ICRNL | libc::IXON | libc::ISTRIP;
+    settings.c_lflag & line == 0
+        && settings.c_iflag & input == 0
+        && settings.c_oflag & libc::OPOST == 0
+}
+
+/// The shell of a terminal, and also the window that shows it.
+struct Shell {
+    window: Option<File>,
+    tty: File,
+    /// The settings that jobs get.
+    before: libc::termios,
+    shown: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Shell {
+    fn new() -> Self {
+        let (mut window, mut tty) = (0, 0);
+        // SAFETY: the first two pointers are valid, and the others may be null. Both descriptors
+        // are new and have no other owner.
+        let (window, tty) = unsafe {
+            let null = ptr::null_mut();
+            let result = libc::openpty(
+                &mut window,
+                &mut tty,
+                null,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            assert_eq!(result, 0);
+            assert_eq!(libc::ioctl(tty, libc::TIOCSCTTY, 0), 0);
+            let size = libc::winsize {
+                ws_row: 50,
+                ws_col: 200,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            assert_eq!(libc::ioctl(tty, libc::TIOCSWINSZ, &size), 0);
+            (File::from_raw_fd(window), File::from_raw_fd(tty))
+        };
+        // Different from what a program would choose without looking.
+        let mut before = settings(&tty);
+        before.c_cc[libc::VERASE] = 0x15;
+        before.c_lflag &= !libc::ECHOK;
+        before.c_iflag |= libc::IUTF8;
+        change(&tty, &before);
+        // The jobs must not keep the terminal open after the test closed it.
+        for file in [&window, &tty] {
+            // SAFETY: the call has no memory operand.
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        Self {
+            window: Some(window),
+            tty,
+            before,
+            shown: Arc::default(),
+        }
+    }
+
+    /// Lets the window show everything from now on.
+    fn show(&self) {
+        let mut window = self.window.as_ref().unwrap().try_clone().unwrap();
+        let shown = Arc::clone(&self.shown);
+        thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(length @ 1..) = window.read(&mut buffer) {
+                shown.lock().unwrap().extend(&buffer[..length]);
+            }
+        });
+    }
+
+    fn type_keys(&self, keys: &[u8]) {
+        self.window.as_ref().unwrap().write_all(keys).unwrap();
+    }
+
+    /// How often the window has got this.
+    fn count(&self, text: &[u8]) -> usize {
+        let shown = self.shown.lock().unwrap();
+        shown.windows(text.len()).filter(|w| *w == text).count()
+    }
+
+    fn give_terminal_to(&self, group: libc::pid_t) {
+        // SAFETY: the call has no memory operand.
+        let result = unsafe { libc::tcsetpgrp(self.tty.as_raw_fd(), group) };
+        assert_eq!(result, 0);
+    }
+
+    fn take_terminal(&self) {
+        // SAFETY: the call has no memory operand.
+        self.give_terminal_to(unsafe { libc::getpgrp() });
+    }
+
+    /// What a shell has for its own prompt.
+    fn show_prompt(&self) -> libc::termios {
+        let mut prompt = self.before;
+        prompt.c_lflag &= !(libc::ICANON | libc::ECHO);
+        self.take_terminal();
+        change(&self.tty, &prompt);
+        prompt
+    }
+
+    fn start(&self) -> Job {
+        self.start_with(&Options::default())
+    }
+
+    #[expect(clippy::zombie_processes, reason = "`Job::wait` waits for it")]
+    fn start_with(&self, options: &Options) -> Job {
+        let mut command = this_test("job_process");
+        let terminal = || Stdio::from(self.tty.try_clone().unwrap());
+        command.stdin(match options.has_no_input {
+            true => Stdio::null(),
+            false => terminal(),
+        });
+        command.stdout(terminal()).stderr(Stdio::piped());
+        let Options {
+            is_background,
+            ignores_hangup,
+            is_orphan,
+            has_own_session,
+            ..
+        } = *options;
+        let prepare = move || {
+            // SAFETY: the pointers are valid or may be null, and the set is initialized before it
+            // is used.
+            unsafe {
+                if has_own_session {
+                    libc::setsid();
+                } else {
+                    libc::setpgid(0, 0);
+                }
+                if !is_background && !has_own_session {
+                    // SIGTTOU is still ignored.
+                    libc::tcsetpgrp(1, libc::getpgrp());
+                }
+                let parent = libc::getpid();
+                if is_orphan && libc::fork() != 0 {
+                    libc::_exit(0);
+                }
+                // If it was already stopped when its parent ends, the kernel would continue it.
+                while is_orphan && libc::getppid() == parent {
+                    libc::usleep(1000);
+                }
+                // A shell without jobs lets its commands in the background ignore some of them.
+                for signal in [libc::SIGTTOU, libc::SIGTTIN, libc::SIGTSTP]
+                    .into_iter()
+                    .chain([libc::SIGINT, libc::SIGQUIT, libc::SIGTERM])
+                {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                if !ignores_hangup {
+                    libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                }
+                // The first thread of the job is not the one with the terminal.
+                let mut set = zeroed();
+                libc::sigemptyset(&mut set);
+                for signal in SIGNALS {
+                    libc::sigaddset(&mut set, signal);
+                }
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut());
+            }
+            Ok(())
+        };
+        // SAFETY: all of these functions may be called between `fork` and `exec`.
+        unsafe { command.pre_exec(prepare) };
+        let mut child = command.spawn().unwrap();
+        let (sender, lines) = mpsc::channel();
+        let errors = BufReader::new(child.stderr.take().unwrap());
+        thread::spawn(move || {
+            for line in errors.lines().map_while(Result::ok) {
+                let _ = sender.send(line);
+            }
+        });
+        Job {
+            group: child.id() as libc::pid_t,
+            lines,
+            has_ended: false,
+        }
+    }
+
+    /// Waits until the job has the terminal, and checks the settings.
+    fn start_until_open(&self) -> Job {
+        let job = self.start();
+        job.expect("open");
+        assert!(is_raw(&settings(&self.tty)));
+        job
+    }
+
+    fn assert_restored(&self) {
+        assert!(is_equal(&settings(&self.tty), &self.before));
+        // SAFETY: the call has no memory operand.
+        let flags = unsafe { libc::fcntl(self.tty.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+    }
+
+    fn wait_for_reset(&self, count: usize) {
+        wait_until("the screen is reset", || self.count(RESET_END) == count);
+    }
+}
+
+#[derive(Default)]
+struct Options {
+    is_background: bool,
+    has_no_input: bool,
+    ignores_hangup: bool,
+    /// Its parent has ended, so no shell controls it.
+    is_orphan: bool,
+    has_own_session: bool,
+}
+
+/// How a job has changed.
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    Stopped(libc::c_int),
+    Exited(libc::c_int),
+    Killed(libc::c_int),
+}
+
+struct Job {
+    group: libc::pid_t,
+    /// What it reports.
+    lines: mpsc::Receiver<String>,
+    has_ended: bool,
+}
+
+impl Job {
+    fn expect(&self, line: &str) {
+        assert_eq!(self.lines.recv_timeout(TIMEOUT).as_deref(), Ok(line));
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: the call has no memory operand.
+        assert_eq!(unsafe { libc::kill(-self.group, signal) }, 0);
+    }
+
+    fn wait(&mut self) -> Change {
+        let mut status = 0;
+        wait_until("the job changes", || {
+            let flags = libc::WUNTRACED | libc::WNOHANG;
+            // SAFETY: the pointer is valid.
+            let process = unsafe { libc::waitpid(self.group, &mut status, flags) };
+            assert_ne!(process, -1);
+            process != 0
+        });
+        let change = if libc::WIFSTOPPED(status) {
+            return Change::Stopped(libc::WSTOPSIG(status));
+        } else if libc::WIFEXITED(status) {
+            Change::Exited(libc::WEXITSTATUS(status))
+        } else {
+            Change::Killed(libc::WTERMSIG(status))
+        };
+        self.has_ended = true;
+        change
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if !self.has_ended {
+            // SAFETY: the call has no memory operand.
+            unsafe { libc::kill(-self.group, libc::SIGKILL) };
+        }
+    }
+}
+
+mod scenario {
+    use super::*;
+
+    pub fn leaving_restores_the_terminal(shell: Shell) {
+        shell.show();
+        let mut job = shell.start_until_open();
+        job.expect("size 50 200");
+        shell.type_keys(b"\x03\x1a\r");
+        for key in [3, 0x1A, b'\r'] {
+            job.expect(&format!("key {key}"));
+        }
+        assert_eq!(shell.count(RESET_END), 0);
+        shell.type_keys(b"\x1dq");
+        assert_eq!(job.wait(), Change::Exited(0));
+        shell.assert_restored();
+        shell.wait_for_reset(1);
+    }
+
+    pub fn signals_restore_the_terminal(shell: Shell) {
+        shell.show();
+        let signals = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
+        for (i, signal) in signals.into_iter().enumerate() {
+            let mut job = shell.start_until_open();
+            job.signal(signal);
+            assert_eq!(job.wait(), Change::Exited(128 + signal));
+            shell.assert_restored();
+            shell.wait_for_reset(i + 1);
+        }
+        // As with `nohup`. It would see the first one first.
+        let mut job = shell.start_with(&Options {
+            ignores_hangup: true,
+            ..Options::default()
+        });
+        job.expect("open");
+        job.signal(libc::SIGHUP);
+        job.signal(libc::SIGTERM);
+        assert_eq!(job.wait(), Change::Exited(128 + libc::SIGTERM));
+        shell.assert_restored();
+    }
+
+    pub fn a_panic_restores_the_terminal_before_its_message(shell: Shell) {
+        shell.show();
+        let mut job = shell.start_until_open();
+        job.expect("size 50 200");
+        shell.type_keys(b"p");
+        job.expect("report of a panic, raw: false");
+        // The code of the test program.
+        assert_eq!(job.wait(), Change::Exited(101));
+        shell.assert_restored();
+        shell.wait_for_reset(1);
+    }
+
+    pub fn a_stopped_job_leaves_the_terminal_to_the_shell(shell: Shell) {
+        shell.show();
+        let mut job = shell.start_until_open();
+        job.expect("size 50 200");
+        shell.type_keys(b"a");
+        job.expect("written");
+        for round in 1..=2 {
+            job.signal(libc::SIGTSTP);
+            assert_eq!(job.wait(), Change::Stopped(libc::SIGTSTP));
+            shell.assert_restored();
+            shell.wait_for_reset(round);
+            assert_eq!(shell.count(b"\x1b[?1049l"), round);
+
+            // `bg` stops it again, and it does not change what the shell uses.
+            let prompt = shell.show_prompt();
+            job.signal(libc::SIGCONT);
+            assert_eq!(job.wait(), Change::Stopped(libc::SIGTTOU));
+            assert!(is_equal(&settings(&shell.tty), &prompt));
+
+            // `fg`.
+            change(&shell.tty, &shell.before);
+            shell.give_terminal_to(job.group);
+            job.signal(libc::SIGCONT);
+            wait_until("raw again", || is_raw(&settings(&shell.tty)));
+            wait_until("the other screen is shown again", || {
+                shell.count(b"\x1b[?1049h") == 1 + round
+            });
+        }
+        shell.type_keys(b"\x1dq");
+        assert_eq!(job.wait(), Change::Exited(0));
+        shell.assert_restored();
+        shell.wait_for_reset(3);
+        assert_eq!(shell.count(b"\x1b[?1049l"), 3);
+    }
+
+    pub fn a_job_that_was_stopped_at_once_takes_the_terminal_again(shell: Shell) {
+        shell.show();
+        // Some shells repair the terminal, and others do not.
+        for repairs in [true, false] {
+            let mut job = shell.start_until_open();
+            job.signal(libc::SIGSTOP);
+            assert_eq!(job.wait(), Change::Stopped(libc::SIGSTOP));
+            shell.take_terminal();
+            if repairs {
+                change(&shell.tty, &shell.before);
+            }
+            shell.give_terminal_to(job.group);
+            job.signal(libc::SIGCONT);
+            wait_until("raw again", || is_raw(&settings(&shell.tty)));
+            shell.type_keys(b"\x1dq");
+            assert_eq!(job.wait(), Change::Exited(0));
+            shell.assert_restored();
+        }
+    }
+
+    pub fn a_stopped_job_can_be_ended_in_the_background(shell: Shell) {
+        shell.show();
+        for continues_first in [false, true] {
+            let mut job = shell.start_until_open();
+            job.signal(libc::SIGTSTP);
+            assert_eq!(job.wait(), Change::Stopped(libc::SIGTSTP));
+            let prompt = shell.show_prompt();
+            if continues_first {
+                job.signal(libc::SIGCONT);
+                assert_eq!(job.wait(), Change::Stopped(libc::SIGTTOU));
+            }
+            // `kill %1` of a shell sends both.
+            job.signal(libc::SIGTERM);
+            job.signal(libc::SIGCONT);
+            assert_eq!(job.wait(), Change::Exited(128 + libc::SIGTERM));
+            assert!(is_equal(&settings(&shell.tty), &prompt));
+            change(&shell.tty, &shell.before);
+        }
+        // Also before it had the terminal.
+        let mut job = shell.start_with(&Options {
+            is_background: true,
+            ..Options::default()
+        });
+        assert_eq!(job.wait(), Change::Stopped(libc::SIGTTOU));
+        job.signal(libc::SIGTERM);
+        job.signal(libc::SIGCONT);
+        job.expect("ended by signal 15");
+        assert_eq!(job.wait(), Change::Exited(128 + libc::SIGTERM));
+        shell.assert_restored();
+    }
+
+    pub fn a_job_that_starts_in_the_background_waits_for_the_foreground(shell: Shell) {
+        shell.show();
+        let prompt = shell.show_prompt();
+        let mut job = shell.start_with(&Options {
+            is_background: true,
+            ..Options::default()
+        });
+        for _ in 0..2 {
+            assert_eq!(job.wait(), Change::Stopped(libc::SIGTTOU));
+            assert!(job.lines.try_recv().is_err());
+            assert!(is_equal(&settings(&shell.tty), &prompt));
+            job.signal(libc::SIGCONT);
+        }
+        assert_eq!(job.wait(), Change::Stopped(libc::SIGTTOU));
+        change(&shell.tty, &shell.before);
+        shell.give_terminal_to(job.group);
+        job.signal(libc::SIGCONT);
+        job.expect("open");
+        assert!(is_raw(&settings(&shell.tty)));
+        shell.type_keys(b"\x1dq");
+        assert_eq!(job.wait(), Change::Exited(0));
+        // Not what the shell had while the job started.
+        shell.assert_restored();
+    }
+
+    pub fn a_job_that_ends_in_the_background_changes_nothing(shell: Shell) {
+        shell.show();
+        let mut job = shell.start_until_open();
+        job.signal(libc::SIGSTOP);
+        assert_eq!(job.wait(), Change::Stopped(libc::SIGSTOP));
+        let prompt = shell.show_prompt();
+        job.signal(libc::SIGTERM);
+        job.signal(libc::SIGCONT);
+        assert_eq!(job.wait(), Change::Exited(128 + libc::SIGTERM));
+        assert!(is_equal(&settings(&shell.tty), &prompt));
+        // This comes after everything that the job has written.
+        (&shell.tty).write_all(b"prompt").unwrap();
+        wait_until("the prompt", || shell.count(b"prompt") == 1);
+        assert_eq!(shell.count(RESET_END), 0);
+    }
+
+    pub fn a_job_that_no_shell_controls_is_not_stopped(shell: Shell) {
+        shell.show();
+        let orphan = |is_background| Options {
+            is_background,
+            is_orphan: true,
+            ..Options::default()
+        };
+        let mut job = shell.start_with(&orphan(false));
+        assert_eq!(job.wait(), Change::Exited(0), "only its parent");
+        job.has_ended = false;
+        job.expect("open");
+        job.expect("size 50 200");
+        job.signal(libc::SIGTSTP);
+        shell.wait_for_reset(1);
+        wait_until("raw again", || is_raw(&settings(&shell.tty)));
+        shell.type_keys(b"\x1dq");
+        job.expect("done");
+        shell.assert_restored();
+
+        shell.take_terminal();
+        let mut job = shell.start_with(&orphan(true));
+        assert_eq!(job.wait(), Change::Exited(0), "only its parent");
+        job.has_ended = false;
+        let line = "cannot use the terminal: the process is in the background, and no shell \
+                    controls it";
+        job.expect(line);
+        shell.assert_restored();
+    }
+
+    pub fn closing_the_window_ends_the_job(mut shell: Shell) {
+        // Without somebody who shows it, because that would keep the window open.
+        for ignores_hangup in [false, true] {
+            let mut job = shell.start_with(&Options {
+                ignores_hangup,
+                ..Options::default()
+            });
+            job.expect("open");
+            job.expect("size 50 200");
+            shell.window = None;
+            let change = job.wait();
+            // It can notice either of them first.
+            let is_signal = change == Change::Exited(128 + libc::SIGHUP) && !ignores_hangup;
+            assert!(is_signal || change == Change::Exited(1), "{change:?}");
+            // The process of the shell has no terminal now.
+            shell = Shell::new();
+        }
+    }
+
+    pub fn a_killed_job_can_be_repaired_with_the_documented_command(shell: Shell) {
+        shell.show();
+        let mut job = shell.start_until_open();
+        job.signal(libc::SIGKILL);
+        assert_eq!(job.wait(), Change::Killed(libc::SIGKILL));
+        assert!(is_raw(&settings(&shell.tty)));
+        shell.take_terminal();
+        let terminal = || Stdio::from(shell.tty.try_clone().unwrap());
+        let mut sh = Command::new("/bin/sh");
+        sh.stdin(terminal()).stdout(terminal()).stderr(terminal());
+        let mut sh = sh.spawn().unwrap();
+        // Ctrl+J, because Enter does not end the line.
+        shell.type_keys(b"stty sane\nexit 7\n");
+        let mut status = None;
+        wait_until("the shell ends", || {
+            status = sh.try_wait().unwrap();
+            status.is_some()
+        });
+        assert_eq!(status.unwrap().code(), Some(7));
+        let after = settings(&shell.tty);
+        let line = libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN;
+        assert_eq!(after.c_lflag & line, line);
+        assert_ne!(after.c_iflag & libc::ICRNL, 0);
+        assert_ne!(after.c_oflag & libc::OPOST, 0);
+    }
+
+    pub fn a_terminal_that_takes_nothing_is_restored(shell: Shell) {
+        // Nobody reads what the window should show.
+        for ending in [&b"\x1dq"[..], b""] {
+            let mut job = shell.start_until_open();
+            job.expect("size 50 200");
+            shell.type_keys(b"f");
+            job.expect("full");
+            let code = match ending {
+                b"" => {
+                    job.signal(libc::SIGTERM);
+                    128 + libc::SIGTERM
+                }
+                _ => {
+                    shell.type_keys(ending);
+                    0
+                }
+            };
+            assert_eq!(job.wait(), Change::Exited(code));
+            shell.assert_restored();
+            // For the next one.
+            // SAFETY: the call has no memory operand.
+            unsafe { libc::tcflush(shell.tty.as_raw_fd(), libc::TCOFLUSH) };
+        }
+    }
+
+    pub fn unread_input_does_not_reach_the_shell(shell: Shell) {
+        shell.show();
+        for keys in [&b"\x1dq"[..], b"d"] {
+            let mut job = shell.start_until_open();
+            job.expect("size 50 200");
+            // The job reads single bytes.
+            let mut input = keys.to_vec();
+            input.extend(b"echo command\recho command\r\n".repeat(20));
+            shell.type_keys(&input);
+            assert_eq!(job.wait(), Change::Exited(0));
+            shell.assert_restored();
+            let mut length = -1;
+            // SAFETY: the pointer is valid.
+            let result = unsafe { libc::ioctl(shell.tty.as_raw_fd(), libc::FIONREAD, &mut length) };
+            assert_eq!((result, length), (0, 0));
+        }
+    }
+
+    pub fn the_other_screen_is_left_only_if_it_is_shown(shell: Shell) {
+        shell.show();
+        let leaves = b"\x1b[?1049l";
+        let mut resets = 0;
+        let mut run = |keys: &[u8], reports: usize| {
+            let before = shell.count(leaves);
+            let mut job = shell.start_until_open();
+            job.expect("size 50 200");
+            for key in &keys[..reports] {
+                shell.type_keys(&[*key]);
+                job.expect("written");
+            }
+            shell.type_keys(&keys[reports..]);
+            assert_eq!(job.wait(), Change::Exited(0));
+            resets += 1;
+            shell.wait_for_reset(resets);
+            shell.count(leaves) - before
+        };
+        assert_eq!(run(b"\x1dq", 0), 0);
+        assert_eq!(run(b"a\x1dq", 1), 1);
+        // The guest itself has left it.
+        assert_eq!(run(b"ab\x1dq", 2), 1);
+        // It has too, but the terminal never got that.
+        assert_eq!(run(b"ax", 1), 1);
+    }
+
+    pub fn only_a_terminal_can_be_used(shell: Shell) {
+        shell.show();
+        for (options, message) in [
+            (
+                Options {
+                    has_no_input: true,
+                    ..Options::default()
+                },
+                "the standard input and output must be a terminal",
+            ),
+            (
+                Options {
+                    has_own_session: true,
+                    ..Options::default()
+                },
+                "cannot open the terminal of this process: No such device or address (os error 6)",
+            ),
+        ] {
+            let mut job = shell.start_with(&options);
+            job.expect(message);
+            job.expect("hint: ssh only creates one for a command with -t");
+            assert_eq!(job.wait(), Change::Exited(1));
+            shell.assert_restored();
+        }
+        assert_eq!(shell.count(RESET_END), 0);
+    }
+}
+
+/// Whether SIGTERM would end the process now, if it came to this thread.
+fn is_termination_blocked() -> bool {
+    // SAFETY: the pointers are valid or may be null, and an all-zero set is valid.
+    unsafe {
+        let mut set = zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, ptr::null(), &mut set);
+        libc::sigismember(&set, libc::SIGTERM) == 1
+    }
+}
+
+/// The process of a job. It reports what it does as lines of the standard error.
+#[test]
+#[ignore = "only for the other tests"]
+fn job_process() {
+    // SAFETY: the pointers are valid or may be null, and the set is initialized before it is used.
+    unsafe {
+        let mut set = zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, ptr::null_mut());
+    }
+    panic::set_hook(Box::new(|_| {
+        let tty = File::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+        eprintln!("report of a panic, raw: {}", is_raw(&settings(&tty)));
+    }));
+    let terminal = match Terminal::open(Charset::Utf8) {
+        Ok(terminal) => terminal,
+        Err(error) => {
+            eprintln!("{error}");
+            exit(match error {
+                TerminalError::Signal(signal) => 128 + signal,
+                _ => 1,
+            });
+        }
+    };
+    assert!(is_termination_blocked());
+    eprintln!("open");
+    let size = terminal.size().unwrap();
+    eprintln!("size {} {}", size.rows, size.columns);
+    let code = use_terminal(terminal);
+    assert!(!is_termination_blocked());
+    eprintln!("done");
+    exit(code);
+}
+
+fn use_terminal(mut terminal: Terminal) -> libc::c_int {
+    let mut keys = Keys::new();
+    loop {
+        let file = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut files = [
+            file(terminal.signals().as_raw_fd()),
+            file(terminal.as_fd().as_raw_fd()),
+        ];
+        // SAFETY: the pointer is valid for this number of entries.
+        unsafe { libc::poll(files.as_mut_ptr(), files.len() as libc::nfds_t, -1) };
+        if let Some(signal) = terminal.handle_signals().unwrap() {
+            return 128 + signal;
+        }
+        terminal.write().unwrap();
+        let mut key = [0];
+        match terminal.read(&mut key) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => return 1,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
+            Err(error) => panic!("{error}"),
+        }
+        let mut guest = Vec::new();
+        if keys.read(&key, Instant::now(), &mut guest).leave {
+            return 0;
+        }
+        match guest[..] {
+            [] => {}
+            [b'p'] => panic!("expected"),
+            [b'd'] => {
+                terminal.discard_input();
+                return 0;
+            }
+            // To the other screen, and back.
+            [b'a'] => show(&mut terminal, b"\x1b[?1049h"),
+            [b'b'] => show(&mut terminal, b"\x1b[?1049l"),
+            [b'x'] => {
+                terminal.show(b"\x1b[?1049l");
+                return 0;
+            }
+            [b'f'] => {
+                while !terminal.is_full() {
+                    terminal.show(&[b'x'; 1000]);
+                    terminal.write().unwrap();
+                }
+                assert!(terminal.has_output());
+                eprintln!("full");
+            }
+            [other, ..] => eprintln!("key {other}"),
+        }
+    }
+}
+
+fn show(terminal: &mut Terminal, data: &[u8]) {
+    terminal.show(data);
+    assert!(terminal.has_output());
+    terminal.write().unwrap();
+    assert!(!terminal.has_output());
+    eprintln!("written");
+}

@@ -85,6 +85,9 @@ pub mod serial;
 pub mod smbios;
 pub mod stop;
 mod table_loader;
+// Public only for the command `tivisor`.
+#[doc(hidden)]
+pub mod terminal;
 pub mod topology;
 pub mod vcpu;
 pub mod vcpu_state;
