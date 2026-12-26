@@ -48,7 +48,7 @@
 
 1. 引き継いだ記述子を閉じる。3 章の対策のうち、ライブラリに関するものを行う。
 2. `--api PATH` があれば、ソケットを作り、そのディレクトリを開く。Landlock の例外に使う。
-3. `signals`、`output`、`backtraces` と、`--api` があれば `api-control`、`api`、`api-close` のスレッドを作る。それぞれ、最初に自分の制限をかける。
+3. `signals`、`output`、`backtraces` と、`--api` があれば `api-control`、`api`、`api-close`、`console`（#220）のスレッドを作る。それぞれ、最初に自分の制限をかける。
 4. `/proc/self/pagemap` 以外のファイルを開く。実行権の記録を使うなら、ディレクトリを開いてロックを取るだけにし、記録は読まない。
 5. メインスレッドに制限をかける。ケイパビリティを捨てる、`/proc/self/pagemap` を開く、`PR_SET_DUMPABLE` を 0 にする、残りの制限をかける、の順に行う。ここから先は、2.2 の例外を除き、どのスレッドもファイルを開けない。
 6. 実行権の記録を読んで判定し、書き換える。カーネルなどを解析し、VM と残りのスレッドを作る。
@@ -202,7 +202,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 - `signals`：SIGTERM などを受けて、電源ボタンのイベントを送るとき。
 - `interrupt-timer`：待たせた割り込みを送るとき。
 - `api-control`：電源ボタンの操作（#149）。
-- シリアルポートの入力を送るスレッド：`SerialInput::send` を呼ぶとき（`Allowed::add_serial_input`）。いまの `tivisor run` にはない（#220）。
+- シリアルポートの入力を送るスレッド：`SerialInput::send` を呼ぶとき（`Allowed::add_serial_input`）。`--api` があるときの `console` である（#220）。
 
 ### 4.2 プロセス全体の一覧
 
@@ -230,7 +230,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | 一覧にないもの | プロセスを SIGSYS で終える。D-35 と同じ |
 
 - 許可しないものの例：`execve`、`socket`、`connect`、`ptrace`、`process_vm_readv`、`bpf`、`io_uring_setup`、`unshare`、`mount`。
-- 管理 API（`--api`）を使うときは、[VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 の呼び出しを足す。`sendmsg` は、API の設計と同じく許可しない。コンソールの記述子を返す操作（同じ文書の 9 章）を作るときに、改めて決める。
+- 管理 API（`--api`）を使うときは、[VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 の呼び出しを足す。`sendmsg` は、API の設計と同じく許可しない。シリアルコンソール（同じ文書の 6.6）も、API と同じ接続を使うので、`sendmsg` は要らない。プロセス全体の一覧に足すものもない。
 - **Landlock のシグナルの制限は使わない。** `tgkill` の条件で、同じことを防げる。
 
 ### 4.3 スレッドごとの一覧
@@ -245,6 +245,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | メイン | プロセス全体の一覧だけ。VM を作るので、狭くできない |
 | `api` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり |
 | `api-close` | 共通の一覧だけ |
+| `console`（#220） | 共通の一覧に、`Allowed::add_serial_input`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）を足す。シリアルの入力をゲストに渡すだけで、ソケットには触れない |
 | `api-control` | 共通の一覧に、`getpid`、`tgkill`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING` を足す。`tgkill` のシグナルは、SIGUSR1 と、`signals` に終了を頼む SIGUSR2 である。電源ボタンとリセットを作る #149 で、残りを決める。`exit_group` と、ソケットを消す呼び出しは入れない（2.2） |
 | `api-operation` | `api-control` の一覧に、保存の書き出しに使う `fstat`（C ライブラリの `fstat()` は、版によって `newfstatat` を呼ぶとされるので、`SYS_fstat` を直接呼ぶ）、`fcntl`（`F_GETFL`）、`lseek`、位置を指定した読み書き、`ftruncate`、`fsync`、`fdatasync` を足す。まだ実装がないので、#76 で実測して決める |
 

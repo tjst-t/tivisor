@@ -143,6 +143,14 @@ method Reset(request_id: ?string, instance: ?string) -> (summary: Summary, boot:
 # changes nothing. The process sends the reply before it ends, if the client reads it within a second.
 method Terminate(instance: ?string) -> (summary: Summary)
 
+# Connects the client to the serial port COM1. The request needs the flag "upgrade" of Varlink. After
+# the reply, the connection carries only bytes, in both directions: what the guest sends, and what
+# it receives. The output of a guest can contain anything, also control sequences for terminals. If
+# the client is too slow, the oldest output is left out, and a text in the output says how much.
+# recent_bytes: how much of the last output comes first, from 0 (the default) to 65536
+# take_over: closes the console of another client. Otherwise there is an error if there is one.
+method OpenConsole(instance: ?string, recent_bytes: ?int, take_over: ?bool) -> (summary: Summary)
+
 # Saves the VM to two new, empty files. They are indices of the descriptors that come with this
 # message. The VM stays paused after a success. timeout_ms is for the stop of the VM, and should be
 # much longer than 1000, or a guest that resets itself all the time can prevent most saves.
@@ -188,6 +196,9 @@ error ResumedLate (summary: Summary, retry: string, message: string, vcpus: []in
 
 # A restored VM could not start. The process ends.
 error StartFailed (summary: Summary, retry: string, message: string)
+
+# Another client uses the console. Nothing was changed.
+error ConsoleInUse (summary: Summary, retry: string, message: string)
 
 # The guest does not react to the power button yet. Nothing was changed.
 # reason: one of not_enabled, resetting
