@@ -98,8 +98,10 @@ type Job (
 # kind: see chapter 7 of 02-vmm-socket.md
 # time_ms: Unix time in milliseconds. The clock of the host can be changed, so only the sequence
 # tells the order.
+# boot: the number of the VM that the event is about, but for a reset that of the next one
 # pause_reasons: all reasons after the event. Null if the event has nothing to do with them.
-# code: the reason of a reset, the result of the end, the state of a job, or the kind of a warning
+# code: the signal of shutting_down, the reason of a reset, the result of the end, the state of a
+# job, or the kind of a warning
 type Event (
   sequence: int,
   time_ms: int,
@@ -120,7 +122,12 @@ method GetCapabilities() -> (version: string, instance: string, features: []stri
 method GetStatus() -> (status: Status)
 
 # Needs "more". Sends the events after this number, and then every new one. Without a number, it
-# begins with the next event. The first reply comes at once, also without any event.
+# begins with the next event, or with ended if that has already happened. The first reply comes at
+# once, also without any event. The reply with the event ended is the last one, and the connection
+# is closed after it. Without it, the result is unknown. The exit code of the process is the final
+# result: it is 3 if TiVisor panics after that event.
+# The connection takes no other requests. It is closed if the client reads nothing for 60 seconds
+# while events wait.
 # missed: events before the first one here are lost. Call GetStatus again.
 # next: pass this as after to continue on another connection
 method Subscribe(after: ?int, instance: ?string) -> (events: []Event, missed: bool, next: int)

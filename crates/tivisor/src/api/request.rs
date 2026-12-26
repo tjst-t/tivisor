@@ -1,5 +1,6 @@
 //! What a request means, and the reply to it.
 
+use super::events::Events;
 use super::status::{Status, Summary};
 use crate::json::{
     InvalidParameter, Limits, Members, ObjectWriter, TooLong, read_message, write_message,
@@ -14,9 +15,10 @@ const SERVICE: &str = "org.varlink.service";
 pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
 
 /// Its methods that are implemented, which is also the list of the features.
-const METHODS: [(&str, Question); 3] = [
+const METHODS: [(&str, Question); 4] = [
     ("GetCapabilities", Question::Capabilities),
     ("GetStatus", Question::Status),
+    ("Subscribe", Question::Subscribe { after: None }),
     ("Terminate", Question::Terminate),
 ];
 
@@ -64,16 +66,34 @@ pub(super) enum Answer {
 pub(super) enum Question {
     Capabilities,
     Status,
+    /// This is the only one with more than one reply.
+    Subscribe {
+        /// The events after the one with this number, or only new ones.
+        after: Option<u64>,
+    },
     Terminate,
 }
 
 impl Question {
-    /// Whether it does more than to read. Such a method can be meant for one process only.
-    pub(super) fn changes_vm(self) -> bool {
+    /// Whether it does more than to read.
+    fn changes_vm(self) -> bool {
         match self {
-            Self::Capabilities | Self::Status => false,
+            Self::Capabilities | Self::Status | Self::Subscribe { .. } => false,
             Self::Terminate => true,
         }
+    }
+
+    /// Takes the parameters of the method. Returns the only process that may do it.
+    fn take_parameters(
+        &mut self,
+        parameters: &mut Members,
+    ) -> Result<Option<String>, InvalidParameter> {
+        match self {
+            Self::Capabilities | Self::Status => return Ok(None),
+            Self::Subscribe { after } => *after = parameters.optional("after")?,
+            Self::Terminate => {}
+        }
+        parameters.optional("instance")
     }
 }
 
@@ -94,15 +114,23 @@ pub(super) struct Asked {
 pub(super) enum NotAsked {
     /// The client means another process.
     OtherInstance,
+    /// The client has seen an event that has not happened.
+    UnknownEvent,
     /// The request has descriptors, but its method uses none.
     ExtraDescriptors,
 }
 
 impl Asked {
-    /// Whether it must not be done by the process with this name. The order is that of 6.4.
-    pub(super) fn refusal(&self, instance: &str) -> Option<NotAsked> {
+    /// Whether it must not be done by the process with this name and these events. The order is that
+    /// of 6.4.
+    pub(super) fn refusal(&self, instance: &str, events: &Events) -> Option<NotAsked> {
         if self.instance.as_ref().is_some_and(|i| i != instance) {
             return Some(NotAsked::OtherInstance);
+        }
+        if let Question::Subscribe { after } = self.question
+            && events.begin(after).is_none()
+        {
+            return Some(NotAsked::UnknownEvent);
         }
         self.has_descriptors.then_some(NotAsked::ExtraDescriptors)
     }
@@ -122,6 +150,7 @@ enum Refusal {
     MethodNotFound(String),
     MethodNotImplemented(String),
     InvalidParameter(String),
+    ExpectedMore,
     Close,
 }
 
@@ -132,13 +161,14 @@ impl From<InvalidParameter> for Refusal {
 }
 
 impl Refusal {
-    /// The name of the error, and its only parameter.
-    fn error(&self) -> Option<(&str, &str, &str)> {
+    /// The name of the error, and its only parameter, if it has one.
+    fn error(&self) -> Option<(&str, Option<(&str, &str)>)> {
         Some(match self {
-            Self::InterfaceNotFound(name) => ("InterfaceNotFound", "interface", name),
-            Self::MethodNotFound(name) => ("MethodNotFound", "method", name),
-            Self::MethodNotImplemented(name) => ("MethodNotImplemented", "method", name),
-            Self::InvalidParameter(name) => ("InvalidParameter", "parameter", name),
+            Self::InterfaceNotFound(name) => ("InterfaceNotFound", Some(("interface", name))),
+            Self::MethodNotFound(name) => ("MethodNotFound", Some(("method", name))),
+            Self::MethodNotImplemented(name) => ("MethodNotImplemented", Some(("method", name))),
+            Self::InvalidParameter(name) => ("InvalidParameter", Some(("parameter", name))),
+            Self::ExpectedMore => ("ExpectedMore", None),
             Self::Close => return None,
         })
     }
@@ -166,8 +196,7 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
         if has_descriptors && interface == SERVICE {
             return Err(Refusal::Close);
         }
-        // No method gives more than one reply.
-        let _: Option<bool> = members.optional("more")?;
+        let wants_more = members.optional("more")? == Some(true);
         if members.optional("upgrade")? == Some(true) {
             return Err(Refusal::InvalidParameter("upgrade".into()));
         }
@@ -177,13 +206,16 @@ pub(super) fn answer(message: &[u8], has_descriptors: bool) -> Answer {
         if interface == VM
             && let Some((_, question)) = METHODS.iter().find(|(method, _)| *method == name)
         {
-            let instance =
-                members.object("parameters", |parameters| match question.changes_vm() {
-                    true => parameters.optional("instance").map_err(Refusal::from),
-                    false => Ok(None),
-                })?;
+            let mut question = *question;
+            // The others give one reply, whatever the client wants.
+            if matches!(question, Question::Subscribe { .. }) && !wants_more {
+                return Err(Refusal::ExpectedMore);
+            }
+            let instance = members.object("parameters", |parameters| {
+                question.take_parameters(parameters)
+            })?;
             return Ok(Request::OfVm(Asked {
-                question: *question,
+                question,
                 instance,
                 has_descriptors,
                 wants_reply,
@@ -225,12 +257,15 @@ fn describe_interface(parameters: &mut Members) -> Result<Request, Refusal> {
 
 fn write_error(refusal: &Refusal) -> Result<Vec<u8>, TooLong> {
     write_message(|message| {
-        if let Some((error, parameter, value)) = refusal.error() {
+        if let Some((error, parameter)) = refusal.error() {
             let error = format!("{SERVICE}.{error}");
             message.member("error").string(&error);
-            // This is a string of the request, so it is not longer than one can be there.
-            let parameters = message.member("parameters");
-            parameters.object(|parameters| parameters.member(parameter).string(value));
+            message.member("parameters").object(|parameters| {
+                // This is a string of the request, so it is not longer than one can be there.
+                if let Some((name, value)) = parameter {
+                    parameters.member(name).string(value);
+                }
+            });
         }
     })
 }
@@ -239,7 +274,8 @@ fn write_reply(write: impl FnOnce(&mut ObjectWriter<'_>)) -> Result<Vec<u8>, Too
     write_message(|message| message.member("parameters").object(write))
 }
 
-/// The reply of the thread that knows the VM.
+/// The reply of the thread that knows the VM. Those of `Subscribe` are not here, because they come
+/// one after the other ([`Batch::write`](super::events::Batch::write)).
 pub(super) fn answer_question(
     question: Question,
     instance: &str,
@@ -258,6 +294,8 @@ pub(super) fn answer_question(
         Question::Status => write_reply(|parameters| {
             status.write(instance, parameters.member("status"));
         }),
+        // The status is all that is known here.
+        Question::Subscribe { .. } => write_internal_error(&status.summary()),
         Question::Terminate => write_reply(|parameters| {
             status.summary().write(parameters.member("summary"));
         }),
@@ -278,6 +316,7 @@ pub(super) fn write_refusal(
             "the request is for another process than this one",
             |parameters| parameters.member("instance").string(instance),
         ),
+        NotAsked::UnknownEvent => write_error(&Refusal::InvalidParameter("after".into())),
         NotAsked::ExtraDescriptors => write_vm_error(
             "DescriptorRejected",
             &summary,

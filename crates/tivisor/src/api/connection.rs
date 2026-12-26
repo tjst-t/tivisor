@@ -1,10 +1,12 @@
-//! One connection: receives a request, gets the answer and sends it, and then the next one.
+//! One connection: receives a request, gets the answer and sends it, and then the next one. After
+//! `Subscribe`, it only sends events.
 
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use super::descriptors::{Closer, Descriptor, receive};
+use super::events::{Events, Reply};
 use super::rate::Rate;
 use super::request::{Answer, Asked};
 use crate::json::MESSAGE_SIZE;
@@ -16,6 +18,8 @@ pub(super) struct Limits {
     pub(super) request: Duration,
     /// Until all of a reply is taken.
     pub(super) reply: Duration,
+    /// Until a subscriber takes a further part of the events.
+    pub(super) events: Duration,
     /// Without a request.
     pub(super) idle: Duration,
     /// Requests of one connection in a second. The same number is possible at once.
@@ -28,6 +32,7 @@ impl Limits {
     pub(super) const DEFAULT: Self = Self {
         request: Duration::from_secs(10),
         reply: Duration::from_secs(10),
+        events: Duration::from_secs(60),
         idle: Duration::from_secs(5 * 60),
         requests: 50,
         all_requests: 200,
@@ -45,6 +50,8 @@ pub(super) struct Shared {
     pub(super) closer: Closer,
     /// Does what a message asks for. The flag tells whether descriptors came with it.
     pub(super) answer: fn(&[u8], bool) -> Answer,
+    /// For the subscribers.
+    pub(super) events: Events,
 }
 
 /// When [`Connection::step`] has to be called again.
@@ -62,6 +69,8 @@ pub(super) enum Next {
     /// limit, because that thread waits for nothing. If the client is gone, this is only noticed
     /// then.
     Answered,
+    /// When there is an event of the VM. If the client is gone, the connection has to be closed.
+    Event,
 }
 
 impl Next {
@@ -70,7 +79,7 @@ impl Next {
         match *self {
             Self::Now => Some(now),
             Self::Readable(time) | Self::Writable(time) | Self::At(time) => Some(time),
-            Self::Answered => None,
+            Self::Answered | Self::Event => None,
         }
     }
 }
@@ -95,6 +104,23 @@ enum State {
         sent: usize,
         deadline: Instant,
     },
+    Subscribed(Subscription),
+}
+
+/// What a subscriber gets. However slow it is, there is only one message for it at a time.
+#[derive(Debug)]
+struct Subscription {
+    /// The last event of all messages until now.
+    position: u64,
+    /// The first message comes at once, also without any event.
+    has_begun: bool,
+    /// Empty if there is none now.
+    message: Vec<u8>,
+    sent: usize,
+    /// After this message, the connection is closed.
+    is_last: bool,
+    /// When the client has to have taken more of the message.
+    deadline: Instant,
 }
 
 #[derive(Debug)]
@@ -144,6 +170,7 @@ impl Connection {
             State::Delayed { .. } => self.answer(shared, now),
             State::Asking(_) => Ok(Next::Answered),
             State::Sending { .. } => self.send(shared, now),
+            State::Subscribed(_) => self.publish(shared, now),
         }
     }
 
@@ -169,9 +196,31 @@ impl Connection {
         self.begin_receiving(limits, now);
     }
 
-    /// Whether something that the client has asked for is not finished.
-    pub(super) fn is_answering(&self) -> bool {
-        matches!(self.state, State::Asking(_) | State::Sending { .. })
+    /// Sends the events after this one from the next [`Self::step`] on. There is no way back.
+    pub(super) fn subscribe(&mut self, position: u64) {
+        self.state = State::Subscribed(Subscription {
+            position,
+            has_begun: false,
+            message: Vec::new(),
+            sent: 0,
+            is_last: false,
+            // It is set for each message.
+            deadline: Instant::now(),
+        });
+        // Nothing more is received.
+        self.input = Box::default();
+        self.filled = 0;
+    }
+
+    /// Whether something that the client has asked for is not finished, and can be soon.
+    pub(super) fn is_answering(&self, events: &Events) -> bool {
+        match &self.state {
+            State::Receiving { .. } | State::Delayed { .. } => false,
+            State::Asking(_) | State::Sending { .. } => true,
+            State::Subscribed(subscription) => {
+                !subscription.has_begun || !subscription.message.is_empty() || events.is_over()
+            }
+        }
     }
 
     /// The length of the first request without its NUL byte, if all of it is there.
@@ -301,6 +350,52 @@ impl Connection {
             };
         }
         self.begin_receiving(&shared.limits, now);
+        Ok(Next::Now)
+    }
+
+    /// Sends events, one message in each step.
+    fn publish(&mut self, shared: &mut Shared, now: Instant) -> Result<Next, Closed> {
+        let State::Subscribed(subscription) = &mut self.state else {
+            return Err(Closed);
+        };
+        if subscription.message.is_empty() {
+            let batch = shared.events.after(subscription.position);
+            if subscription.has_begun && batch.is_empty() {
+                return Ok(Next::Event);
+            }
+            let Reply {
+                message,
+                position,
+                is_last,
+            } = batch.write().map_err(|_| Closed)?;
+            *subscription = Subscription {
+                position,
+                has_begun: true,
+                message,
+                sent: 0,
+                is_last,
+                deadline: now + shared.limits.events,
+            };
+        }
+        match send(&self.socket, &subscription.message[subscription.sent..]) {
+            Ok(0) => {}
+            Ok(length) => {
+                subscription.sent += length;
+                subscription.deadline = now + shared.limits.events;
+            }
+            Err(e) if is_temporary(&e) => {}
+            Err(_) => return Err(Closed),
+        }
+        if subscription.sent < subscription.message.len() {
+            return match now < subscription.deadline {
+                true => Ok(Next::Writable(subscription.deadline)),
+                false => Err(Closed),
+            };
+        }
+        if subscription.is_last {
+            return Err(Closed);
+        }
+        subscription.message = Vec::new();
         Ok(Next::Now)
     }
 }

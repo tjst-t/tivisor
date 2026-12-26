@@ -1,4 +1,4 @@
-//! `tivisor status` and `tivisor terminate`: each sends one request to a running VM.
+//! `tivisor status`, `tivisor events` and `tivisor terminate`: each sends one request to a running VM.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -19,18 +19,19 @@ pub struct Arguments {
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
     Status(Format),
+    Events,
     Terminate { instance: Option<String> },
 }
 
 impl Arguments {
     /// Whether this is one of the commands.
     pub fn is_command(name: &OsStr) -> bool {
-        name == "status" || name == "terminate"
+        ["status", "events", "terminate"].iter().any(|n| name == *n)
     }
 
     /// Reads the arguments after this command. The error is a message for the user.
     pub fn parse(command: &OsStr, arguments: &[OsString]) -> Result<Self, String> {
-        let is_status = command == "status";
+        let (is_status, is_terminate) = (command == "status", command == "terminate");
         let (mut socket, mut instance, mut is_json) = (None, None, false);
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
@@ -47,7 +48,7 @@ impl Arguments {
             };
             let (name, place) = match name {
                 b"--api" => ("--api", &mut socket),
-                b"--instance" if !is_status => ("--instance", &mut instance),
+                b"--instance" if is_terminate => ("--instance", &mut instance),
                 _ => return Err(format!("unknown argument {argument:?}")),
             };
             let value = value.or_else(|| arguments.next().map(OsString::as_os_str));
@@ -64,14 +65,17 @@ impl Arguments {
         });
         Ok(Self {
             socket: socket.ok_or("--api is missing")?.into(),
-            request: match is_status {
-                true => Request::Status(match is_json {
+            request: if is_status {
+                Request::Status(match is_json {
                     true => Format::Json,
                     false => Format::Text,
-                }),
-                false => Request::Terminate {
+                })
+            } else if is_terminate {
+                Request::Terminate {
                     instance: instance.transpose()?,
-                },
+                }
+            } else {
+                Request::Events
             },
         })
     }
@@ -80,6 +84,17 @@ impl Arguments {
         let socket = &self.socket;
         let (result, advice) = match &self.request {
             Request::Status(format) => (client::status(socket, *format), ""),
+            Request::Events => {
+                let mut output = Ok(());
+                let result = client::events(socket, std::io::stdout(), |lines| {
+                    output = crate::write(lines);
+                    output.is_ok()
+                });
+                if output.is_err() {
+                    return crate::end_of_output(output);
+                }
+                (result.map(|()| String::new()), "")
+            }
             Request::Terminate { instance } => (
                 client::terminate(socket, instance.as_deref()).map(|()| String::new()),
                 "\nhint: this is also possible if the VM ends at the same time. The command can be \
@@ -131,6 +146,8 @@ mod tests {
                 &["--api", "a=b", "--json"],
                 Request::Status(Format::Json),
             ),
+            ("events", &["--api", "a=b"], Request::Events),
+            ("events", &["--api=a=b"], Request::Events),
             ("terminate", &["--api", "a=b"], terminate(None)),
             (
                 "terminate",
@@ -164,6 +181,9 @@ mod tests {
             ("status", &["--api=a", "--json=1"], "unknown argument"),
             // Otherwise the user could think that it was compared.
             ("status", &["--api=a", "--instance=0"], "unknown argument"),
+            ("events", &[], "--api is missing"),
+            ("events", &["--api=a", "--json"], "unknown argument"),
+            ("events", &["--api=a", "--instance=0"], "unknown argument"),
             ("terminate", &[], "--api is missing"),
             ("terminate", &["--api=a", "--json"], "unknown argument"),
             (

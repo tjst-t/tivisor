@@ -13,6 +13,7 @@
 //! - [`request`]: what a request means, and the reply to it
 //! - [`control`]: the thread that asks the VM
 //! - [`status`]: what the VM is doing, and how that is written
+//! - [`events`]: what has happened to the VM, for those that subscribe to it
 //! - [`descriptors`]: receives descriptors, and closes them on a thread of their own
 //! - [`client`]: the other side, for the commands of `tivisor`
 //! - [`rate`]: how many requests are allowed in a time
@@ -21,6 +22,7 @@ pub mod client;
 mod connection;
 pub(crate) mod control;
 mod descriptors;
+mod events;
 mod rate;
 mod request;
 mod server;
@@ -31,6 +33,7 @@ mod status;
 mod tests;
 
 pub use control::END_SIGNAL;
+pub use events::{EndReason, Events, warning_text};
 pub(crate) use server::add_calls;
 pub use server::{Replies, Server};
 pub use socket::{MAX_PATH, SocketFile, create_socket};

@@ -21,6 +21,7 @@ const PATIENCE: &str = "patience";
 
 static SHARED: OnceLock<Arc<Mutex<Interruption>>> = OnceLock::new();
 static PAUSES: AtomicBool = AtomicBool::new(false);
+static HAS_MANY_EVENTS: AtomicBool = AtomicBool::new(false);
 static WAITS_IN_RESET: AtomicBool = AtomicBool::new(false);
 static MAIN_WAITS: AtomicBool = AtomicBool::new(false);
 static MAIN_IS_FIRST: AtomicBool = AtomicBool::new(false);
@@ -62,6 +63,20 @@ pub(super) fn after_start(interruption: &Arc<Mutex<Interruption>>) {
 }
 
 pub(super) fn before_start(interruption: &Arc<Mutex<Interruption>>) {
+    if HAS_MANY_EVENTS.load(Ordering::SeqCst) {
+        // No guest can cause so many in a short time. The clients come first.
+        let events = lock(interruption).events.clone();
+        thread::spawn(move || {
+            while events.last() < 4 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            // With a pause, or the API would skip most of them.
+            loop {
+                (0..10).for_each(|_| events.add(0, &Event::Paused, &[]));
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
     if !PAUSES.load(Ordering::SeqCst) {
         return;
     }
@@ -80,6 +95,15 @@ pub(super) fn in_vm() {
     static VMS: AtomicU32 = AtomicU32::new(0);
     if VMS.fetch_add(1, Ordering::SeqCst) == 1 && WAITS_IN_RESET.load(Ordering::SeqCst) {
         wait_for_request();
+    }
+}
+
+#[test]
+#[ignore = "another test runs this"]
+fn process_with_many_events() {
+    HAS_MANY_EVENTS.store(true, Ordering::SeqCst);
+    if let Some(directory) = std::env::var_os(VARIABLE) {
+        run_process(Path::new(&directory));
     }
 }
 
@@ -107,6 +131,10 @@ fn process_that_ends() {
     REPORTS_PATIENCE.store(directory.join(PATIENCE).exists(), Ordering::SeqCst);
     // Without a VM, nothing else takes time before the end.
     SLOW_REPLY.store(moment.starts_with("Creating"), Ordering::SeqCst);
+    run_process(&directory);
+}
+
+fn run_process(directory: &Path) -> ! {
     let disk = directory.join("disk");
     let disks = disk.exists().then_some(DiskArgument {
         path: disk,
@@ -227,6 +255,7 @@ struct Case {
     messages: &'static [&'static str],
 }
 
+const VM: &str = "io.github.tjst-t.tivisor.vm0";
 const INT: libc::c_int = libc::SIGINT;
 const TERM: libc::c_int = libc::SIGTERM;
 const ENDED: &str = r#""state":"ended","pause"#;
@@ -516,7 +545,7 @@ fn connect(socket: &Path) -> io::Result<BufReader<UnixStream>> {
 
 /// An error if the process has ended before the reply.
 fn call(client: &mut BufReader<UnixStream>, method: &str) -> io::Result<String> {
-    let request = format!("{{\"method\":\"io.github.tjst-t.tivisor.vm0.{method}\"}}\0");
+    let request = format!("{{\"method\":\"{VM}.{method}\"}}\0");
     client.get_mut().write_all(request.as_bytes())?;
     let mut reply = Vec::new();
     client.read_until(0, &mut reply)?;
@@ -563,12 +592,15 @@ fn check_case(i: usize, case: &Case) {
         fs::remove_file(files.0.join("disk")).unwrap();
     }
     let kernel = files.0.join("kernel");
-    if matches!(moment, Creating | CreatingAndMainIsFirst) {
-        files.replace("kernel", make_pipe);
-    }
+    files.replace("kernel", make_pipe);
     let (_directory, socket) = add_socket(&files);
     let (mut process, lines, errors) = files.start_test(PROCESS, false);
     let wait_for_mark = || wait_for(&lines, MARK.trim_end());
+    // The VM does not start before this, so no event is too early.
+    let events = subscribe(&socket);
+    if !matches!(moment, Creating | CreatingAndMainIsFirst) {
+        write_to_reader(&kernel, &boot::bzimage(case.guest.code()));
+    }
     // The guest does nothing, so the main thread only stops because of the first step.
     let mut must_stop = false;
     match (moment, case.guest) {
@@ -634,6 +666,181 @@ fn check_case(i: usize, case: &Case) {
     ];
     left.retain(|line| !others.iter().any(|other| line.contains(other)));
     assert_eq!(left, [""; 0], "{name}: {errors}");
+    check_events(&name, case, &events.join().unwrap());
+}
+
+/// Follows the events until the process closes the connection.
+fn subscribe(socket: &Path) -> thread::JoinHandle<Vec<String>> {
+    let client = open_subscription(socket);
+    thread::spawn(move || {
+        let replies = client.split(0).map(|reply| reply.unwrap());
+        replies
+            .map(|reply| String::from_utf8(reply).unwrap())
+            .collect()
+    })
+}
+
+/// How many bytes wait in the socket.
+fn received(client: &BufReader<UnixStream>) -> usize {
+    let mut size: libc::c_int = 0;
+    // SAFETY: the call writes one integer.
+    let result = unsafe { libc::ioctl(client.get_ref().as_raw_fd(), libc::FIONREAD, &mut size) };
+    assert_eq!(result, 0);
+    size as usize
+}
+
+/// Subscribes before there is an event. The first reply is taken.
+fn open_subscription(socket: &Path) -> BufReader<UnixStream> {
+    let start = Instant::now();
+    let mut client = loop {
+        match connect(socket) {
+            Ok(client) => break client,
+            Err(e) => assert!(start.elapsed() < TIMEOUT, "{e}"),
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    let request = format!("{{\"method\":\"{VM}.Subscribe\",\"more\":true}}\0");
+    client.get_mut().write_all(request.as_bytes()).unwrap();
+    let mut first = Vec::new();
+    client.read_until(0, &mut first).unwrap();
+    let first = String::from_utf8(first).unwrap();
+    assert!(first.contains(r#""events":[]"#), "{first}");
+    client
+}
+
+/// The last event tells how the process ends, and there is only one of these.
+#[track_caller]
+fn check_events(name: &str, case: &Case, replies: &[String]) {
+    let all = replies.concat();
+    let count = |text: &str| all.matches(text).count();
+    let reason = match case.code {
+        0 if case.guest == TurnsOff => "powered_off",
+        0 => "terminated",
+        130 | 143 => "signal",
+        _ => "error",
+    };
+    assert_eq!(count(r#""kind":"ended""#), 1, "{name}: {all}");
+    let last = replies.last().unwrap();
+    let (_, end) = last.rsplit_once(r#""kind":"#).unwrap();
+    let expected = format!(r#""ended","code":"{reason}""#);
+    assert!(end.starts_with(&expected), "{name}: {last}");
+    assert_eq!(
+        end.contains(r#""message":""#),
+        !matches!(case.code, 0),
+        "{name}: {last}"
+    );
+    // Only the last reply is not followed by another one.
+    assert_eq!(
+        count(r#""continues":true"#),
+        replies.len() - 1,
+        "{name}: {all}"
+    );
+    assert!(!last.contains("continues"), "{name}: {last}");
+    // None is missing, and none comes twice.
+    let sequences = all.split(r#""sequence":"#).skip(1).map(|rest| {
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+        rest[..end].parse::<usize>().unwrap()
+    });
+    assert!(sequences.eq(1..=count(r#""sequence":"#)), "{name}: {all}");
+    let asks_guest = case.messages.iter().any(|m| m.contains("waiting up to"));
+    let kind = r#""kind":"shutting_down","code":"sigterm""#;
+    assert_eq!(count(kind), usize::from(asks_guest), "{name}: {all}");
+    assert_eq!(
+        count(r#""kind":"shutting_down""#),
+        count(kind),
+        "{name}: {all}"
+    );
+    let resets = usize::from(case.messages.contains(&RESTARTS));
+    assert_eq!(
+        count(r#""kind":"reset","code":"guest""#),
+        resets,
+        "{name}: {all}"
+    );
+}
+
+/// The VM and the others go on, and the process does not wait for long at its end.
+#[test]
+fn subscribers_that_read_nothing_stop_nobody() {
+    // On a busy host, everything can take longer.
+    let is_fast = (0..10).any(|i| {
+        let files = Files::new(&format!("many-events-{i}"), &boot::bzimage(reset_once()));
+        fs::remove_file(files.0.join("disk")).unwrap();
+        let kernel = files.0.join("kernel");
+        files.replace("kernel", make_pipe);
+        let (_directory, socket) = add_socket(&files);
+        let name = "run::defects::end::process_with_many_events";
+        let (mut process, _lines, errors) = files.start_test(name, false);
+        let mut stuck: Vec<_> = (0..14).map(|_| open_subscription(&socket)).collect();
+        write_to_reader(&kernel, &boot::bzimage(reset_once()));
+        let number = |name: &str| {
+            let status = ask(&socket, "GetStatus").unwrap();
+            let (_, rest) = status.split_once(&format!("\"{name}\":")).unwrap();
+            let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+            rest[..end].parse::<usize>().unwrap()
+        };
+        let wait_for_more = |name: &str, more: usize| {
+            let start = Instant::now();
+            while number(name) < more {
+                assert!(start.elapsed() < TIMEOUT, "{name}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // Each reply comes after the API has looked at all clients. If one of them has not got more
+        // although there are new events, its socket is full.
+        for client in &stuck {
+            let start = Instant::now();
+            let mut unchanged = 0;
+            let mut last = 0;
+            while unchanged < 5 {
+                assert!(start.elapsed() < TIMEOUT);
+                wait_for_more("sequence", number("sequence") + 1);
+                number("sequence");
+                let now = received(client);
+                unchanged = if now == last { unchanged + 1 } else { 0 };
+                last = now;
+            }
+            assert!(last > 10_000, "{last}");
+        }
+        // Whoever has lost events can learn from the status what they have changed.
+        let mut late = stuck.pop().unwrap();
+        let reply = loop {
+            let mut reply = Vec::new();
+            late.read_until(0, &mut reply).unwrap();
+            let reply = String::from_utf8(reply).unwrap();
+            if reply.contains(r#""missed":true"#) {
+                break reply;
+            }
+        };
+        for name in ["sequence", "boot"] {
+            let (_, last) = reply.rsplit_once(&format!("\"{name}\":")).unwrap();
+            let end = last.find(|c: char| !c.is_ascii_digit()).unwrap();
+            let last: usize = last[..end].parse().unwrap();
+            assert!(number(name) >= last, "{name}: {reply}");
+        }
+        drop(late);
+        // The main thread adds the events of the VM, and does not wait for a client.
+        let boot = number("boot");
+        wait_for_more("boot", boot + 2);
+
+        let start = Instant::now();
+        ask(&socket, "Terminate").unwrap();
+        let code = process.wait().code();
+        let took = start.elapsed();
+        let errors = errors.join().unwrap();
+        assert_eq!(code, Some(0), "{errors}");
+        // The sockets were full, so these do not have the end, and the process did wait.
+        for client in &mut stuck {
+            let mut all = Vec::new();
+            let _ = client.read_to_end(&mut all);
+            let all = String::from_utf8(all).unwrap();
+            assert!(all.contains(r#""sequence":3,"#), "{all}");
+            assert!(!all.contains(r#""kind":"ended""#), "{errors}");
+        }
+        println!("{took:?}");
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+        took < Duration::from_secs(5)
+    });
+    assert!(is_fast, "the process waits for the clients");
 }
 
 /// The process ends with 0, so the status must not look like a failure. This takes 30 seconds, until

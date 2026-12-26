@@ -30,6 +30,8 @@ pub(super) struct Answered {
 pub(super) enum Reply {
     /// With the NUL byte at its end.
     Send(Vec<u8>),
+    /// The events after this one, until the client or the VM ends.
+    Subscribe(u64),
     /// The client does not want one.
     Nothing,
     /// There is none because of a defect, so the connection has to be closed.
@@ -99,26 +101,33 @@ impl Answering {
     fn answer(&mut self, asked: &Asked) -> Reply {
         // The panic hook tells the reason. The next request can still work.
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let instance = self.operator.instance();
-            let refusal = asked.refusal(instance);
+            let (instance, events) = (self.operator.instance(), self.operator.events());
+            let refusal = asked.refusal(instance, events);
+            if refusal.is_none()
+                && let Question::Subscribe { after } = asked.question
+                && let Some(position) = events.begin(after)
+            {
+                return Ok(Reply::Subscribe(position));
+            }
             if refusal.is_none() && asked.question == Question::Terminate {
                 self.operator.terminate();
             }
             let status = self.operator.status();
             self.last = Some(status.summary());
-            match refusal {
+            let reply = match refusal {
                 Some(refusal) => request::write_refusal(refusal, instance, &status),
                 None => request::answer_question(asked.question, instance, &status),
-            }
+            };
+            reply.map(Reply::Send)
         }));
         let reply = match (result, &self.last) {
             (Ok(Ok(reply)), _) => Some(reply),
-            (_, Some(last)) => request::write_internal_error(last).ok(),
+            (_, Some(last)) => request::write_internal_error(last).ok().map(Reply::Send),
             (_, None) => None,
         };
         match reply {
             _ if !asked.wants_reply => Reply::Nothing,
-            Some(reply) => Reply::Send(reply),
+            Some(reply) => reply,
             None => Reply::Close,
         }
     }

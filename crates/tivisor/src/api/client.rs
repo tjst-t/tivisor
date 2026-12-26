@@ -5,7 +5,7 @@
 use std::fmt;
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use crate::json::{
     InvalidParameter, Limits, MESSAGE_SIZE, Members, ObjectWriter, read_message, write_request,
 };
 
-/// How long everything together can take.
+/// How long everything together can take. Only the events of a VM come later too.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Why a client has no result.
@@ -89,6 +89,40 @@ pub fn terminate(socket: &Path, instance: Option<&str>) -> Result<(), ClientErro
     })
 }
 
+/// Gives each event from now on to `show`, as lines for a human. This ends without an error after
+/// the last event, or when `show` returns false. It also ends when nobody can read from `output`
+/// any more. Otherwise it would keep a connection until the next event, which can take days.
+pub fn events(
+    socket: &Path,
+    output: impl AsFd,
+    mut show: impl FnMut(&str) -> bool,
+) -> Result<(), ClientError> {
+    let deadline = Instant::now() + TIMEOUT;
+    let write = |message: &mut ObjectWriter<'_>| message.member("more").boolean(true);
+    let mut replies = send(socket, "Subscribe", write, deadline)?;
+    let mut reply = replies.first(deadline)?;
+    loop {
+        let (lines, has_ended) = read_reply(&reply, describe_events)?;
+        if !lines.is_empty() && !show(&lines) {
+            return Ok(());
+        }
+        if has_ended {
+            return Ok(());
+        }
+        let closed = || io::Error::other("the connection was closed");
+        let next = replies.next(Until::NoReader(output.as_fd()));
+        reply = match next.and_then(|next| next.ok_or_else(closed)) {
+            Ok(next) => next,
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(()),
+            Err(e) => {
+                return Err(ClientError::Unknown(format!(
+                    "nobody knows how the VM continues or has ended: {e}"
+                )));
+            }
+        };
+    }
+}
+
 /// Calls a method. `write` adds the parameters to the message, if there are any. Returns the reply
 /// without the NUL byte at its end.
 pub(super) fn call(
@@ -98,6 +132,16 @@ pub(super) fn call(
     timeout: Duration,
 ) -> Result<Vec<u8>, ClientError> {
     let deadline = Instant::now() + timeout;
+    send(socket, method, write, deadline)?.first(deadline)
+}
+
+/// Sends the request, for which `write` adds what follows the name of the method.
+fn send(
+    socket: &Path,
+    method: &str,
+    write: impl FnOnce(&mut ObjectWriter<'_>),
+    deadline: Instant,
+) -> Result<Replies, ClientError> {
     let not_sent = |e: io::Error| match e.kind() {
         ErrorKind::WouldBlock => ClientError::NotSent(ErrorKind::TimedOut.into()),
         _ => ClientError::NotSent(e),
@@ -109,8 +153,10 @@ pub(super) fn call(
     .map_err(|e| ClientError::NotSent(io::Error::other(e)))?;
     let mut stream = connect(socket, deadline).map_err(not_sent)?;
     stream.write_all(&request).map_err(not_sent)?;
-    receive(&mut stream, deadline)
-        .map_err(|e| ClientError::Unknown(format!("there is no reply: {e}")))
+    Ok(Replies {
+        stream,
+        received: Vec::new(),
+    })
 }
 
 /// The time that is left, for a socket. Zero would mean that there is no limit.
@@ -147,33 +193,98 @@ fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     }
 }
 
-/// Receives one message. The kernel closes descriptors that come with it, because nobody asks for
-/// them.
-fn receive(stream: &mut UnixStream, deadline: Instant) -> io::Result<Vec<u8>> {
-    let mut message = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        stream.set_read_timeout(Some(left(deadline)?))?;
-        let new = match stream.read(&mut buffer) {
-            Ok(0) => {
-                return Err(io::Error::other(
+/// How long to wait for a reply.
+#[derive(Clone, Copy)]
+enum Until<'a> {
+    Deadline(Instant),
+    /// Until nobody can read any more what is written here. The error is then
+    /// [`ErrorKind::BrokenPipe`].
+    NoReader(BorrowedFd<'a>),
+}
+
+/// Receives the replies of one connection. The kernel closes descriptors that come with them, because
+/// nobody asks for them.
+struct Replies {
+    stream: UnixStream,
+    /// What follows the last reply. It can contain further ones.
+    received: Vec<u8>,
+}
+
+impl Replies {
+    /// The next one without the NUL byte at its end. `None` if the connection was closed.
+    fn next(&mut self, until: Until<'_>) -> io::Result<Option<Vec<u8>>> {
+        let mut buffer = [0; 4096];
+        // There is no NUL before this position.
+        let mut searched = 0;
+        loop {
+            let new = &self.received[searched..];
+            let end = new.iter().position(|&byte| byte == 0);
+            let length = searched + end.unwrap_or(new.len());
+            if length >= MESSAGE_SIZE {
+                return Err(io::Error::other("it is too large"));
+            }
+            if end.is_some() {
+                let rest = self.received.split_off(length + 1);
+                let mut reply = std::mem::replace(&mut self.received, rest);
+                reply.pop();
+                return Ok(Some(reply));
+            }
+            searched = length;
+            let timeout = match until {
+                Until::Deadline(deadline) => Some(left(deadline)?),
+                Until::NoReader(output) => {
+                    wait_for_input(self.stream.as_fd(), output)?;
+                    None
+                }
+            };
+            self.stream.set_read_timeout(timeout)?;
+            match self.stream.read(&mut buffer) {
+                Ok(0) => return Ok(None),
+                Ok(length) => self.received.extend_from_slice(&buffer[..length]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// The one that has to come before the `deadline`.
+    fn first(&mut self, deadline: Instant) -> Result<Vec<u8>, ClientError> {
+        let reply = self.next(Until::Deadline(deadline)).and_then(|reply| {
+            reply.ok_or_else(|| {
+                io::Error::other(
                     "the connection was closed; this also happens if there are too many \
                      connections, or if the socket belongs to another user",
-                ));
-            }
-            Ok(length) => &buffer[..length],
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => return Err(ErrorKind::TimedOut.into()),
-            Err(e) => return Err(e),
-        };
-        // Nothing follows, because there was only one request.
-        let end = new.iter().position(|&byte| byte == 0);
-        message.extend_from_slice(&new[..end.unwrap_or(new.len())]);
-        if message.len() >= MESSAGE_SIZE {
-            return Err(io::Error::other("it is too large"));
+                )
+            })
+        });
+        reply.map_err(|e| ClientError::Unknown(format!("there is no reply: {e}")))
+    }
+}
+
+/// Waits until there is something to read, or until nobody reads from `output` any more, which is an
+/// error.
+fn wait_for_input(input: BorrowedFd<'_>, output: BorrowedFd<'_>) -> io::Result<()> {
+    // Without an event for the output, only its errors and its end are reported.
+    let mut both = [(input, libc::POLLIN), (output, 0)].map(|(fd, events)| libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events,
+        revents: 0,
+    });
+    loop {
+        // SAFETY: the call writes only to the two entries.
+        let result = unsafe { libc::poll(both.as_mut_ptr(), 2, -1) };
+        if result >= 0 {
+            return match both[1].revents {
+                0 => Ok(()),
+                _ => Err(ErrorKind::BrokenPipe.into()),
+            };
         }
-        if end.is_some() {
-            return Ok(message);
+        let error = io::Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error);
         }
     }
 }
@@ -246,6 +357,64 @@ fn for_terminal(message: &[u8]) -> String {
     }
     text.push('\n');
     text
+}
+
+/// Describes a reply of `Subscribe` for a human, with one line for each event. Also returns whether
+/// the VM has ended.
+fn describe_events(parameters: &mut Members) -> Result<(String, bool), InvalidParameter> {
+    let mut lines = String::new();
+    if parameters.required("missed")? {
+        lines.push_str("(older events are lost; tivisor status shows the state)\n");
+    }
+    let mut has_ended = false;
+    let events = parameters.optional_objects("events", |event| {
+        let [sequence, time, boot] =
+            ["sequence", "time_ms", "boot"].map(|name| event.required::<u64>(name));
+        let kind: String = event.required("kind")?;
+        has_ended |= kind == "ended";
+        let mut line = format!("{} #{} boot {}: {kind}", utc(time?), sequence?, boot?);
+        if let Some(code) = event.optional::<String>("code")? {
+            let _ = write!(line, " ({code})");
+        }
+        if let Some(device) = event.optional::<String>("device")? {
+            let _ = write!(line, " {device}");
+        }
+        let reasons = event.optional::<Vec<String>>("pause_reasons")?;
+        if let Some(reasons) = reasons.filter(|reasons| !reasons.is_empty()) {
+            let _ = write!(line, ", paused by {}", reasons.join(", "));
+        }
+        if let Some(message) = event.optional::<String>("message")? {
+            let _ = write!(line, ": {message}");
+        }
+        Ok::<_, InvalidParameter>(printable(&line))
+    })?;
+    for line in events.unwrap_or_default() {
+        lines.push_str(&line);
+        lines.push('\n');
+    }
+    Ok((lines, has_ended))
+}
+
+/// A Unix time in milliseconds as date and time.
+fn utc(ms: u64) -> String {
+    let (days, ms) = (ms / 86_400_000, ms % 86_400_000);
+    // Years that begin in March, so that a leap day is the last one. 400 of them always have the
+    // same number of days.
+    let days = days + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1_460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let (month, next) = if month < 10 {
+        (month + 3, 0)
+    } else {
+        (month - 9, 1)
+    };
+    let year = era * 400 + year + next;
+    let (hour, minute) = (ms / 3_600_000, ms / 60_000 % 60);
+    let (second, ms) = (ms / 1000 % 60, ms % 1000);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z")
 }
 
 /// Describes the type `Status` of the definition for a human.

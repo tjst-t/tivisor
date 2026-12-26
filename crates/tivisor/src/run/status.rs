@@ -1,33 +1,23 @@
 //! What the management API tells about this process.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tivisor::api::{Operator, Status, Vm};
-use tivisor::control::Event;
+use tivisor::api::{Events, Operator, Status, Vm};
 
 use super::end::{Interruption, lock};
 use super::{Arguments, RNG_SLOT};
 use crate::output::Output;
 
-/// The number of the last event.
-#[derive(Clone, Default)]
-pub(super) struct Sequence(Arc<AtomicU64>);
-
-impl Sequence {
-    /// Counts each event before `handle` gets it.
-    ///
-    /// The VM is changed before its event comes, so whoever reads the number first and then the
-    /// state sees everything that has happened up to that number.
-    pub(super) fn count(
-        self,
-        mut handle: impl FnMut(u64, Event) + Send,
-    ) -> impl FnMut(u64, Event) + Send {
-        move |boot, event| {
-            self.0.fetch_add(1, Ordering::Release);
-            handle(boot, event);
-        }
+/// The names of the devices by their PCI slot.
+pub(super) fn device_names(arguments: &Arguments) -> Vec<(u8, String)> {
+    let (disks, nics) = (arguments.disks.len(), arguments.nics.len());
+    let (disks, nics) = arguments.boot.assign_slots(disks, nics);
+    let mut names = vec![(RNG_SLOT, "rng/rng0".into())];
+    for (kind, slots) in [("disks/disk", disks), ("nics/nic", nics)] {
+        let slots = slots.into_iter().enumerate();
+        names.extend(slots.map(|(i, slot)| (slot, format!("{kind}{i}"))));
     }
+    names
 }
 
 /// The parts of the status that do not change, and where the others are.
@@ -35,7 +25,7 @@ pub(super) struct Source {
     instance: String,
     ram: u64,
     names: Vec<(u8, String)>,
-    sequence: Sequence,
+    events: Events,
     interruption: Arc<Mutex<Interruption>>,
     messages: Output,
     /// Called between the number of the last event and the state.
@@ -50,19 +40,12 @@ impl Source {
         interruption: Arc<Mutex<Interruption>>,
         messages: Output,
     ) -> Self {
-        let (disks, nics) = (arguments.disks.len(), arguments.nics.len());
-        let (disks, nics) = arguments.boot.assign_slots(disks, nics);
-        let mut names = vec![(RNG_SLOT, "rng/rng0".into())];
-        for (kind, slots) in [("disks/disk", disks), ("nics/nic", nics)] {
-            let slots = slots.into_iter().enumerate();
-            names.extend(slots.map(|(i, slot)| (slot, format!("{kind}{i}"))));
-        }
-        let sequence = lock(&interruption).sequence.clone();
+        let events = lock(&interruption).events.clone();
         Self {
             instance,
             ram: arguments.memory,
-            names,
-            sequence,
+            names: device_names(arguments),
+            events,
             interruption,
             messages,
             #[cfg(test)]
@@ -74,12 +57,12 @@ impl Source {
 #[cfg(test)]
 impl Source {
     pub(super) fn for_test(interruption: Arc<Mutex<Interruption>>, messages: Output) -> Self {
-        let sequence = lock(&interruption).sequence.clone();
+        let events = lock(&interruption).events.clone();
         Self {
             instance: String::new(),
             ram: 0,
             names: Vec::new(),
-            sequence,
+            events,
             interruption,
             messages,
             between: None,
@@ -92,8 +75,13 @@ impl Operator for Source {
         &self.instance
     }
 
+    fn events(&self) -> &Events {
+        &self.events
+    }
+
     fn status(&self) -> Status {
-        let sequence = self.sequence.0.load(Ordering::Acquire);
+        // First, so that every event up to this number is part of the rest.
+        let sequence = self.events.last();
         #[cfg(test)]
         if let Some(between) = &self.between {
             between();
@@ -140,7 +128,9 @@ impl Operator for Source {
 mod tests {
     use std::fs::File;
 
-    use super::super::end::Outcome;
+    use tivisor::control::Event;
+    use tivisor::isolation::Files;
+
     use super::*;
     use crate::output::{Format, Line};
 
@@ -149,20 +139,19 @@ mod tests {
     #[test]
     fn an_event_during_the_answer_is_not_counted_yet() {
         let interruption = Arc::<Mutex<Interruption>>::default();
-        let sequence = lock(&interruption).sequence.clone();
-        let count = Mutex::new(sequence.count(|_, _| {}));
+        let events = lock(&interruption).events.clone();
         let shared = Arc::clone(&interruption);
         let null = File::create("/dev/null").unwrap();
         let messages = Output::new(null, Format::Raw, Line::default(), None).unwrap();
         let mut source = Source::for_test(interruption, messages);
         source.between = Some(Box::new(move || {
-            lock(&shared).decide(Outcome::not_created("new"));
-            (count.lock().unwrap())(0, Event::Paused);
+            lock(&shared).isolation.files = Files::Off;
+            events.add(0, &Event::Paused, &[]);
         }));
         for expected in 0..3 {
             let status = source.status();
             assert_eq!(status.sequence, expected);
-            assert_eq!((status.is_over, status.error), (true, Some("new".into())));
+            assert_eq!(status.isolation.files, Files::Off);
         }
     }
 }

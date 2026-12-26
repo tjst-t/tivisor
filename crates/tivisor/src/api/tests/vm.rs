@@ -6,14 +6,14 @@ use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 
 use super::*;
 use crate::api::request::{Asked, NotAsked, Question, answer_question, write_refusal};
-use crate::api::{Operator, Status, Vm};
+use crate::api::{Events, Operator, Status, Vm};
 use crate::control::{ResetReason, VcpuThread};
 use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
 use crate::json::Object;
 use crate::machine::{Activity, MachineStatus, ResetStatistics, VmState};
 
-const VM: &str = "io.github.tjst-t.tivisor.vm0";
+pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
 const STATUS: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetStatus"}"#;
 const CAPABILITIES: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetCapabilities"}"#;
 
@@ -22,6 +22,7 @@ pub(super) struct Fake {
     status: Box<dyn Fn() -> Status + Send>,
     /// Called for each attempt to end the VM.
     terminate: Box<dyn Fn() + Send>,
+    pub(super) events: Events,
 }
 
 impl Fake {
@@ -36,6 +37,7 @@ impl Fake {
         Self {
             status: Box::new(status),
             terminate: Box::new(terminate),
+            events: Events::default(),
         }
     }
 }
@@ -47,6 +49,10 @@ impl Operator for Fake {
 
     fn status(&self) -> Status {
         (self.status)()
+    }
+
+    fn events(&self) -> &Events {
+        &self.events
     }
 
     fn terminate(&self) {
@@ -96,7 +102,7 @@ fn not_created() -> Status {
 }
 
 /// Only what the client can choose is not the usual.
-fn asked(question: Question) -> Asked {
+pub(super) fn asked(question: Question) -> Asked {
     Asked {
         question,
         instance: None,
@@ -150,7 +156,7 @@ fn parameters(question: Question, status: &Status) -> Value {
 }
 
 /// The error of a reply, and its parameters.
-fn read(reply: &[u8]) -> (Option<String>, Value) {
+pub(super) fn read(reply: &[u8]) -> (Option<String>, Value) {
     let (&nul, message) = reply.split_last().unwrap();
     assert_eq!(nul, 0);
     let object = read_message(message, json::Limits::RESPONSE).unwrap();
@@ -166,7 +172,7 @@ fn read(reply: &[u8]) -> (Option<String>, Value) {
 }
 
 /// A member of an object in an object, and so on. A number is the place in an array.
-fn at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+pub(super) fn at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').try_fold(value, |value, name| match value {
         Value::Object(object) => {
             let mut members = object.members().iter();
@@ -177,12 +183,12 @@ fn at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     })
 }
 
-fn text(text: &str) -> Value {
+pub(super) fn text(text: &str) -> Value {
     Value::String(text.into())
 }
 
 /// Checks a value against a type of the definition.
-fn check(kind: &str, value: Option<&Value>) {
+pub(super) fn check(kind: &str, value: Option<&Value>) {
     if let Some(kind) = kind.strip_prefix('?') {
         return value.map_or((), |value| check(kind, Some(value)));
     }
@@ -225,7 +231,7 @@ fn check_fields(fields: &str, object: &Object) {
 }
 
 /// The output of a method, or the parameters of an error, as the definition has them.
-fn fields(keyword: &str, name: &str) -> &'static str {
+pub(super) fn fields(keyword: &str, name: &str) -> &'static str {
     let start = DEFINITION.find(&format!("\n{keyword} {name}")).unwrap();
     let line = DEFINITION[start + 1..].lines().next().unwrap();
     &line[line.rfind('(').unwrap()..]
@@ -279,7 +285,7 @@ fn the_features_are_the_methods_that_work() {
     let capabilities = parameters(Question::Capabilities, &status(Vm::Creating));
     let methods = DEFINITION.lines().filter_map(|line| {
         let (name, _) = line.strip_prefix("method ")?.split_once('(')?;
-        let request = format!(r#"{{"method":"{VM}.{name}"}}"#);
+        let request = format!(r#"{{"method":"{VM}.{name}","more":true}}"#);
         match answer(request.as_bytes(), false) {
             Answer::Ask(_) => Some(text(name)),
             Answer::Reply(reply) => {
@@ -710,7 +716,8 @@ fn a_request_to_end_is_checked_before_it_is_done() {
             has_descriptors,
             ..plain.clone()
         };
-        assert_eq!(asked.refusal("00ff"), expected, "{asked:?}");
+        let refusal = asked.refusal("00ff", &Events::default());
+        assert_eq!(refusal, expected, "{asked:?}");
     }
 }
 

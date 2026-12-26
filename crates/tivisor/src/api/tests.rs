@@ -10,6 +10,7 @@ use super::connection::{
     Closed, Connection, Limits, Next, PAUSE as PART_PAUSE, SEND_FLAGS, Shared,
 };
 use super::descriptors::{Closer, RECEIVE_FLAGS};
+use super::events::Events;
 use super::rate::Rate;
 use super::request::{Answer, answer};
 use super::server::{MAX_CONNECTIONS, Server, allowed, is_allowed, milliseconds, peer};
@@ -21,6 +22,7 @@ use crate::seccomp::Allowed;
 mod client;
 #[path = "../../tests/common/descriptors.rs"]
 mod descriptors;
+mod events;
 mod vm;
 use descriptors::send_descriptors;
 use vm::Fake;
@@ -326,6 +328,7 @@ impl Pair {
                 rate: Rate::new(limits.all_requests, limits.all_requests, now),
                 closer,
                 answer,
+                events: Events::default(),
             },
             closing,
             now,
@@ -804,6 +807,11 @@ fn read(mut socket: &UnixStream, buffer: &mut [u8]) -> io::Result<usize> {
 /// closed.
 fn call(client: &mut UnixStream, request: &str) -> io::Result<Option<Vec<u8>>> {
     client.write_all(&terminated(request))?;
+    receive_reply(client)
+}
+
+/// The next reply. `None` if the connection was closed.
+fn receive_reply(client: &mut UnixStream) -> io::Result<Option<Vec<u8>>> {
     let mut reply = Vec::new();
     let mut byte = [0];
     while reply.last() != Some(&0) {
@@ -951,6 +959,7 @@ fn a_connection_that_waits_for_the_vm_does_not_wake_the_thread() {
     let now = Instant::now();
     let later = now + Duration::from_secs(1);
     assert_eq!(Next::Answered.deadline(now), None);
+    assert_eq!(Next::Event.deadline(now), None);
     assert_eq!(Next::Now.deadline(now), Some(now));
     for next in [
         Next::Readable(later),

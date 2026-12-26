@@ -26,6 +26,7 @@ Usage: tivisor <command>
 Commands:
   run      Run a VM until its power is off
   status   Show what a running VM is doing
+  events   Show what happens to a running VM, until it ends
   terminate
            End a running VM at once, like a power cut
   check    List the required host features and whether each one is available, and the CPU
@@ -71,7 +72,7 @@ Arguments of run:
                       and root can connect. There must be nothing at the path yet. The
                       socket is removed at the end, but not if the process is killed or
                       the host does not support Landlock. The API can only tell the status
-                      and end the VM so far.
+                      and the events, and end the VM so far.
   --isolation on|off  Whether the process gives up access to the host before the VM starts
                       (optional). off is only for finding the reason of a problem, and
                       causes a warning. See the exit code 159.
@@ -90,6 +91,10 @@ second. The command terminate also ends the VM, but at once and without the powe
 Arguments of status:
   --api PATH          The socket of the VM, which is the argument --api of run
   --json              Print the whole reply as JSON, for other programs (optional)
+
+Arguments of events:
+  --api PATH          The socket of the VM, which is the argument --api of run
+There is one line for each event from now on. The last one tells how the VM has ended.
 
 Arguments of terminate:
   --api PATH          The socket of the VM, which is the argument --api of run
@@ -111,11 +116,12 @@ Exit codes of run:
          call; this is a defect of tivisor or an attack. If it is a defect, --isolation off
          avoids it until there is a new version.
 
-Exit codes of status and terminate:
-  0  The status was printed, or the VM ends
-  1  The request was not sent, the VM refuses it, or the status cannot be printed
+Exit codes of status, events and terminate:
+  0  The status or the last event was printed, or the VM ends
+  1  The request was not sent, the VM refuses it, or the output cannot be printed
   2  The command line of tivisor is wrong
-  4  The request was sent, but there is no correct reply within 10 seconds
+  4  The request was sent, but there is no correct reply within 10 seconds, or the connection
+     has ended before the last event
 ";
 
 /// Exit code for a wrong command line. A failed command exits with 1.
@@ -124,11 +130,19 @@ const EXIT_USAGE: u8 = 2;
 /// Prints the result of a command. Unlike the macros, this does not panic if the stream is
 /// closed. That the reader has seen enough is no failure.
 fn print(text: &str) -> ExitCode {
+    end_of_output(write(text))
+}
+
+/// Prints a part of the result.
+fn write(text: &str) -> io::Result<()> {
     let mut output = io::stdout();
-    match output
-        .write_all(text.as_bytes())
-        .and_then(|()| output.flush())
-    {
+    output.write_all(text.as_bytes())?;
+    output.flush()
+}
+
+/// The exit code after the last part of the result, or after an error.
+fn end_of_output(result: io::Result<()>) -> ExitCode {
+    match result {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => {
             print_error(&format!("error: cannot write the output: {e}"));
             ExitCode::FAILURE

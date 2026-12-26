@@ -22,13 +22,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tivisor::api::{Replies, SocketFile};
+use tivisor::api::{EndReason, Events, Replies, SocketFile};
 use tivisor::isolation::IsolationStatus;
 use tivisor::machine::{End, MachineHandle};
 use tivisor::seccomp::{self, Allowed};
 
-use super::status::Sequence;
-use super::{EXIT_FAILED, EXIT_NOT_STARTED, limit};
+use super::{EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
 use crate::signals::{self, EndSignals};
 
@@ -52,27 +51,44 @@ const REPEAT_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Outcome {
     code: u8,
-    /// Why, if the VM does not know it.
-    error: Option<String>,
+    reason: EndReason,
+    /// More about the reason, for the event.
+    message: Option<String>,
+    /// Whether the message is an error that the VM does not know.
+    is_unknown_to_vm: bool,
 }
 
 impl Outcome {
-    fn new(code: u8) -> Self {
-        Self { code, error: None }
+    fn new(code: u8, reason: EndReason, message: Option<String>) -> Self {
+        Self {
+            code,
+            reason,
+            message,
+            is_unknown_to_vm: false,
+        }
+    }
+
+    fn by_signal(signal: libc::c_int) -> Self {
+        let message = ended_by(signal);
+        Self::new(signal_code(signal), EndReason::Signal, Some(message))
+    }
+
+    fn terminated() -> Self {
+        Self::new(0, EndReason::Terminated, None)
     }
 
     pub(super) fn not_created(error: &str) -> Self {
         Self {
-            code: EXIT_NOT_STARTED,
-            error: Some(error.into()),
+            is_unknown_to_vm: true,
+            ..Self::new(EXIT_NOT_STARTED, EndReason::Error, Some(error.into()))
         }
     }
 
     /// The main thread has panicked.
     pub(super) fn panicked() -> Self {
         Self {
-            code: EXIT_FAILED,
-            error: Some(PANICKED.into()),
+            is_unknown_to_vm: true,
+            ..Self::new(EXIT_FAILED, EndReason::Error, Some(PANICKED.into()))
         }
     }
 }
@@ -105,8 +121,8 @@ pub(super) struct Interruption {
     pub(super) machine: Option<MachineHandle>,
     /// What applies to the process now.
     pub(super) isolation: IsolationStatus,
-    /// Counts the events of the VM.
-    pub(super) sequence: Sequence,
+    /// Those of the VM, and how the process ends. Their lock can be taken with the one of this.
+    pub(super) events: Events,
     /// The guest can write to a disk, so it gets time to do that before the end.
     pub(super) asks_guest: bool,
     /// What the first signal has asked the guest for.
@@ -182,10 +198,23 @@ impl Interruption {
 
     /// Decides how the process ends, unless that is already decided. Whoever calls this has told the
     /// user the reason if [`Self::is_over`] was false.
+    ///
+    /// This also adds the last event. If the main thread panics after that, the event is not
+    /// corrected, because nothing may follow the last one, and some clients have it already.
     pub(super) fn decide(&mut self, outcome: Outcome) {
-        if self.outcome.is_none() || self.has_panicked() {
-            self.outcome = Some(outcome);
+        if self.is_over() && !self.has_panicked() {
+            return;
         }
+        let (reason, message) = (outcome.reason, outcome.message.clone());
+        self.outcome = Some(outcome);
+        // After the status tells it. Only the first one counts.
+        self.events.add_end(self.boot(), reason, message);
+    }
+
+    /// The number of the VM, as the events have it.
+    fn boot(&self) -> u64 {
+        let machine = self.machine.as_ref();
+        machine.map_or(0, |machine| machine.reset_statistics().count)
     }
 
     /// Whether it is decided how the process ends. No VM may start then.
@@ -199,7 +228,8 @@ impl Interruption {
             // Before it is decided, the thread can still need long to end the VM.
             return Some(PANICKED.into());
         }
-        self.outcome.as_ref()?.error.clone()
+        let outcome = self.outcome.as_ref().filter(|o| o.is_unknown_to_vm)?;
+        outcome.message.clone()
     }
 
     #[cfg(test)]
@@ -247,7 +277,7 @@ impl Interruption {
         }
         let end_by = |shared: &mut Self, signal| {
             messages.message(&ended_by(signal));
-            shared.decide(Outcome::new(signal_code(signal)));
+            shared.decide(Outcome::by_signal(signal));
             true
         };
         let Some(machine) = self.machine.clone() else {
@@ -264,7 +294,7 @@ impl Interruption {
             (Some(Cause::Signal(first)), _) => return end_by(self, first),
             (Some(Cause::Terminate), _) => {
                 messages.message(ENDED_BY_API);
-                self.decide(Outcome::new(0));
+                self.decide(Outcome::terminated());
                 return true;
             }
             (None, Some(request)) => {
@@ -273,7 +303,7 @@ impl Interruption {
                     "{} ended the VM, without waiting for the guest",
                     signals::name(first)
                 ));
-                self.decide(Outcome::new(signal_code(first)));
+                self.decide(Outcome::by_signal(first));
                 return true;
             }
             (None, None) => {}
@@ -288,6 +318,11 @@ impl Interruption {
                 REPEAT_INTERVAL.as_secs()
             ));
             self.request = Some(PowerOffRequest::new(signal, now));
+            let code = match signal {
+                libc::SIGINT => "sigint",
+                _ => "sigterm",
+            };
+            self.events.add_shutting_down(self.boot(), code);
             self.ask_guest(messages);
             return false;
         }
@@ -334,7 +369,7 @@ impl Interruption {
         }
         let Some(machine) = &self.machine else {
             messages.message(ENDED_BY_API);
-            self.decide(Outcome::new(0));
+            self.decide(Outcome::terminated());
             self.is_finish_wanted = true;
             if let Some(signals) = &self.signals {
                 // SAFETY: the thread does not end before the process. This can only fail for
@@ -368,33 +403,41 @@ impl Interruption {
         if self.is_over() {
             return;
         }
-        let (code, end) = match result {
-            Ok(End::PoweredOff) => (0, None),
+        let (outcome, end) = match result {
+            Ok(End::PoweredOff) => (Outcome::new(0, EndReason::PoweredOff, None), None),
             // The process ends now, and with it what is left of the VM.
             Err(e) if machine.has_powered_off() => {
-                let end = format!(
-                    "warning: the power of the VM is off, but its end is not complete: {e}"
-                );
-                (0, Some(end))
+                let message =
+                    format!("the power of the VM is off, but its end is not complete: {e}");
+                let end = format!("warning: {message}");
+                let outcome = Outcome::new(0, EndReason::PoweredOff, Some(message));
+                (outcome, Some(end))
             }
             Ok(End::Requested) => match self.cause {
-                Some(Cause::Terminate) => (0, Some(ENDED_BY_API.into())),
+                Some(Cause::Terminate) => (Outcome::terminated(), Some(ENDED_BY_API.into())),
                 // Nothing else asks for this.
                 cause => {
                     let signal = match cause {
                         Some(Cause::Signal(signal)) => signal,
                         _ => libc::SIGTERM,
                     };
-                    (signal_code(signal), Some(ended_by(signal)))
+                    let outcome = Outcome::by_signal(signal);
+                    let end = outcome.message.clone();
+                    (outcome, end)
                 }
             },
             Err(e) if !machine.has_started() => {
                 let end = format!("error: cannot start the VM: {e}");
-                (EXIT_NOT_STARTED, Some(end))
+                let error = Some(without_advice(&e).into());
+                let outcome = Outcome::new(EXIT_NOT_STARTED, EndReason::Error, error);
+                (outcome, Some(end))
             }
             Err(e) => {
                 let end = format!("error: the VM cannot continue: {e}");
-                (EXIT_FAILED, Some(end))
+                (
+                    Outcome::new(EXIT_FAILED, EndReason::Error, Some(e)),
+                    Some(end),
+                )
             }
         };
         let resets = machine.reset_statistics();
@@ -407,7 +450,7 @@ impl Interruption {
         if let Some(end) = end {
             messages.message(&end);
         }
-        self.decide(Outcome::new(code));
+        self.decide(outcome);
     }
 }
 
@@ -416,7 +459,7 @@ pub(super) fn lock(interruption: &Mutex<Interruption>) -> MutexGuard<'_, Interru
 }
 
 /// The last steps of the process, after it was decided how it ends: sends the replies that clients
-/// wait for, removes the socket, and waits until the messages are written. The limit for the messages
+/// wait for and the last event, removes the socket, and waits until the messages are written. The limit for the messages
 /// is `timeout`, and begins now.
 ///
 /// Returns the exit code, with which the caller ends the process. `None` if another thread does
@@ -524,18 +567,22 @@ mod tests {
     #[test]
     fn only_one_thread_ends_the_process_and_the_first_outcome_counts() {
         let interruption = Mutex::<Interruption>::default();
-        lock(&interruption).decide(Outcome::new(143));
-        lock(&interruption).decide(Outcome::new(0));
+        lock(&interruption).decide(Outcome::by_signal(libc::SIGTERM));
+        lock(&interruption).decide(Outcome::terminated());
         assert_eq!(finish_now(&interruption), Some(143));
         assert_eq!(finish_now(&interruption), None);
+        assert_eq!(lock(&interruption).events.last(), 1);
     }
 
     /// The main thread can panic when the end is already decided, and before it can say so.
     #[test]
     fn a_panic_of_the_main_thread_always_counts() {
         let interruption = Mutex::<Interruption>::default();
-        lock(&interruption).decide(Outcome::new(0));
+        lock(&interruption).decide(Outcome::terminated());
         lock(&interruption).panicked.store(true, Ordering::SeqCst);
+        lock(&interruption).decide(Outcome::panicked());
+        // The clients have got the last event already.
+        assert_eq!(lock(&interruption).events.last(), 1);
         assert_eq!(finish_now(&interruption), Some(EXIT_FAILED));
     }
 

@@ -3,7 +3,7 @@
 
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -768,6 +768,8 @@ fn send_every_request(vmm: &mut Vmm, directory: &Directory) {
             "GetStatus" => (r#"{"parameters":{"status":"#.into(), true),
             // It would do what it says. With descriptors, it does not.
             "Terminate" => (String::new(), true),
+            // A connection with this has no other replies, so it needs one of its own.
+            "Subscribe" => (error(format!("{SERVICE}.ExpectedMore")), false),
             _ => (error(format!("{SERVICE}.MethodNotImplemented")), false),
         };
         let with = match with {
@@ -1062,7 +1064,7 @@ fn varlinkctl_can_use_the_api() {
     for (method, expected) in [
         (
             "GetCapabilities",
-            r#""features":["GetCapabilities","GetStatus","Terminate"]"#,
+            r#""features":["GetCapabilities","GetStatus","Subscribe","Terminate"]"#,
         ),
         (
             "GetStatus",
@@ -1075,9 +1077,36 @@ fn varlinkctl_can_use_the_api() {
         assert!(succeeded, "{errors}");
         assert_contains(&output, &[expected]);
     }
-    let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.Pause"), "{}"]);
-    assert!(!succeeded);
-    assert!(errors.contains("MethodNotImplemented"), "{errors}");
+    // From the first event on, until the last one.
+    vmm.wait_until("the connections are closed", |vmm| vmm.sockets() == 1);
+    let subscribe = format!("{VM}.Subscribe");
+    let output = thread::scope(|scope| {
+        let arguments = [
+            "call",
+            "--more",
+            "--json=short",
+            path,
+            &subscribe,
+            r#"{"after":0}"#,
+        ];
+        let events = scope.spawn(move || varlinkctl(&arguments));
+        vmm.wait_until("the subscription", |vmm| {
+            events.is_finished() || vmm.sockets() == 2
+        });
+        let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.Pause"), "{}"]);
+        assert!(!succeeded);
+        assert!(errors.contains("MethodNotImplemented"), "{errors}");
+        let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.Terminate"), "{}"]);
+        assert!(succeeded, "{errors}");
+        let (succeeded, output, errors) = events.join().unwrap();
+        assert!(succeeded, "{errors}");
+        output
+    });
+    let expected = [
+        r#""kind":"started""#,
+        r#""kind":"ended","code":"terminated""#,
+    ];
+    assert_contains(&output, &expected);
     let source = Path::new(env!("CARGO_MANIFEST_DIR"));
     for file in [
         "src/api/org.varlink.service.varlink",
@@ -1393,4 +1422,214 @@ fn everything_together_ends_the_process_once() {
     }
     println!("{codes:?}");
     assert!(has_both(codes), "{codes:?}");
+}
+
+/// Follows the events. The first reply, which has none, is taken.
+#[track_caller]
+fn subscribe(socket: &Path) -> UnixStream {
+    let mut client = connect(socket).unwrap();
+    let request = format!("{{\"method\":\"{VM}.Subscribe\",\"more\":true}}\0");
+    let reply = call(&mut client, request.as_bytes()).unwrap();
+    let expected = [
+        r#"{"parameters":{"events":[],"missed":false,"next":"#,
+        CONTINUES,
+    ];
+    assert_contains(&reply, &expected);
+    client
+}
+
+const CONTINUES: &str = r#","continues":true"#;
+
+/// All events until the last one, each as text from its kind on, with the number of the VM.
+fn all_events(client: &mut UnixStream) -> Vec<(u64, String)> {
+    let mut all = Vec::new();
+    loop {
+        let reply = receive(client).unwrap();
+        assert_contains(&reply, &[r#""missed":false"#]);
+        for event in reply.split(r#"{"sequence":"#).skip(1) {
+            let boot = number(event, "boot");
+            let (_, rest) = event.split_once(r#""kind":"#).unwrap();
+            all.push((boot, rest.split('}').next().unwrap().into()));
+        }
+        if !reply.contains(CONTINUES) {
+            return all;
+        }
+    }
+}
+
+#[test]
+fn the_events_tell_how_the_vm_goes_on() {
+    let files = Directory::for_sockets();
+    let (socket, kernel) = (files.socket(), files.kernel_pipe());
+    let mut vmm = Vmm::start(&socket, &kernel);
+    vmm.first_connection();
+    let mut client = subscribe(&socket);
+    vmm.send_kernel(&kernel, power_off());
+    // Warnings depend on the host.
+    let mut events = all_events(&mut client);
+    events.retain(|(_, event)| !event.starts_with(r#""warning""#));
+    let expected = [
+        (0, r#""started","pause_reasons":[]"#.into()),
+        (0, r#""ended","code":"powered_off""#.into()),
+    ];
+    assert_eq!(events, expected);
+    assert!(receive(&mut client).is_err());
+    assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
+
+    // Each reset has the number of the next VM already.
+    let files = Directory::for_sockets();
+    let (socket, kernel) = (files.socket(), files.kernel_pipe());
+    let mut vmm = Vmm::start(&socket, &kernel);
+    let mut control = vmm.first_connection();
+    let mut client = subscribe(&socket);
+    let reader = thread::spawn(move || all_events(&mut client));
+    vmm.send_kernel(&kernel, reset());
+    let get_status = request(&format!("{VM}.GetStatus"));
+    vmm.wait_until("resets", |_| {
+        number(&call(&mut control, &get_status).unwrap(), "boot") >= 3
+    });
+    vmm.signal(libc::SIGTERM);
+    let mut events = reader.join().unwrap();
+    assert_eq!(vmm.wait().code(), Some(143), "{}", vmm.errors());
+    events.retain(|(_, event)| !event.starts_with(r#""warning""#));
+    let (_, end) = events.pop().unwrap();
+    assert_eq!(
+        end,
+        r#""ended","code":"signal","message":"SIGTERM ended the VM""#
+    );
+    assert!(events.len() >= 6, "{events:?}");
+    for (i, (boot, event)) in events.iter().enumerate() {
+        let expected = [
+            r#""started","pause_reasons":[]"#,
+            r#""reset","code":"guest""#,
+        ];
+        assert_eq!((*boot, &**event), (i.div_ceil(2) as u64, expected[i % 2]));
+    }
+}
+
+/// `tivisor events`, and the lines that it prints.
+fn show_events(socket: &Path) -> (Child, io::Lines<io::BufReader<std::process::ChildStdout>>) {
+    let mut process = Command::new(env!("CARGO_BIN_EXE_tivisor"))
+        .args(["events", "--api"])
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = io::BufReader::new(process.stdout.take().unwrap());
+    (process, output.lines())
+}
+
+#[test]
+fn the_command_shows_the_events_until_the_vm_ends() {
+    let files = Directory::for_sockets();
+    let socket = files.socket();
+    let (code, output, errors) = client("events", &socket, &[]);
+    assert_eq!((code, &*output), (Some(1), ""));
+    assert_contains(&errors, &["cannot send the request"]);
+    assert_eq!(client("events", &socket, &["--json"]).0, Some(2));
+
+    // The guest resets itself again and again, so there is always another event.
+    for is_killed in [false, true] {
+        let mut vmm = Vmm::start(&socket, &files.kernel(reset()));
+        vmm.first_connection();
+        let (mut enough, mut lines) = show_events(&socket);
+        assert!(lines.next().unwrap().unwrap().contains(" boot "));
+        // Nobody reads the rest, which is no failure.
+        drop(lines);
+        assert_eq!(enough.wait().unwrap().code(), Some(0));
+
+        let (process, mut lines) = show_events(&socket);
+        let mut shown: Vec<_> = lines.by_ref().take(5).map(Result::unwrap).collect();
+        match is_killed {
+            true => vmm.process.kill().unwrap(),
+            false => terminate(&socket, &[]),
+        }
+        shown.extend(lines.map(Result::unwrap));
+        let output = process.wait_with_output().unwrap();
+        let errors = String::from_utf8(output.stderr).unwrap();
+        vmm.wait();
+        let ends = |line: &String| line.contains(": ended");
+        if is_killed {
+            assert_eq!(output.status.code(), Some(4), "{errors}");
+            assert_contains(&errors, &["nobody knows how the VM continues or has ended"]);
+            assert!(!shown.iter().any(ends));
+        } else {
+            assert_eq!((output.status.code(), &*errors), (Some(0), ""));
+            assert!(shown.last().unwrap().ends_with(": ended (terminated)"));
+            assert_eq!(shown.iter().filter(|line| ends(line)).count(), 1);
+        }
+        let (_, first) = shown[0].split_once(" #").unwrap();
+        let first: u64 = first.split(' ').next().unwrap().parse().unwrap();
+        for (line, sequence) in shown.iter().zip(first..) {
+            assert!(line.contains(&format!("Z #{sequence} boot ")), "{shown:?}");
+        }
+    }
+}
+
+/// Otherwise forgotten commands could use all connections of a VM without events.
+#[test]
+fn the_command_ends_when_nobody_reads_its_output() {
+    let files = Directory::for_sockets();
+    let socket = files.socket();
+    let mut vmm = Vmm::start(&socket, &files.kernel(tick()));
+    vmm.descriptors_without_clients();
+    let (mut process, lines) = show_events(&socket);
+    vmm.wait_until("the subscription", |vmm| vmm.sockets() == 2);
+    drop(lines);
+    vmm.wait_until("the end of the command", |_| {
+        process.try_wait().unwrap().is_some()
+    });
+    assert_eq!(process.wait().unwrap().code(), Some(0));
+    vmm.wait_until("the end of the connection", |vmm| vmm.sockets() == 1);
+}
+
+/// The state is changed before the event, so nobody waits for something that is over.
+#[test]
+fn the_status_includes_every_event_that_a_client_has() {
+    let files = Directory::for_sockets();
+    let (socket, kernel) = (files.socket(), files.kernel_pipe());
+    let mut vmm = Vmm::start(&socket, &kernel);
+    let mut control = vmm.first_connection();
+    let mut client = subscribe(&socket);
+    vmm.send_kernel(&kernel, reset());
+    let get_status = request(&format!("{VM}.GetStatus"));
+    let mut boot = 0;
+    let mut has_started = false;
+    while boot < 5 {
+        let reply = receive(&mut client).unwrap();
+        let status = call(&mut control, &get_status).unwrap();
+        for event in reply.split(r#"{"sequence":"#).skip(1) {
+            boot = number(event, "boot");
+        }
+        assert!(
+            number(&status, "sequence") >= number(&reply, "next"),
+            "{reply} {status}"
+        );
+        assert!(number(&status, "boot") >= boot, "{reply} {status}");
+        // Warnings can come before that.
+        has_started |= reply.contains(r#""kind":"started""#);
+        assert!(
+            !has_started || !status.contains(r#""state":"creating""#),
+            "{reply} {status}"
+        );
+    }
+    // The same events again, as somebody who continues after a pause.
+    let status = call(&mut control, &get_status).unwrap();
+    let instance = status.split(r#""instance":""#).nth(1).unwrap();
+    let instance = &instance[..32];
+    let again = format!(
+        "{{\"method\":\"{VM}.Subscribe\",\"more\":true,\
+         \"parameters\":{{\"after\":0,\"instance\":\"{instance}\"}}}}\0"
+    );
+    let reply = call(&mut control, again.as_bytes()).unwrap();
+    assert_contains(
+        &reply,
+        &[r#""events":[{"sequence":1,"#, r#""missed":false"#],
+    );
+    assert!(
+        number(&reply, "next") >= number(&status, "sequence"),
+        "{reply}"
+    );
 }

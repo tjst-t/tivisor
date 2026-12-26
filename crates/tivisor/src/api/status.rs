@@ -10,6 +10,8 @@ use crate::json::{ObjectWriter, ValueWriter};
 use crate::machine::{Activity, MachineStatus, VmState};
 use crate::saved::random_id;
 
+use super::events::Events;
+
 /// The longest texts of a reply, in bytes. With these, the status of every VM fits into one
 /// message.
 const DEVICE_ERROR: usize = 512;
@@ -24,6 +26,9 @@ pub trait Operator {
 
     /// What the VM is doing now.
     fn status(&self) -> Status;
+
+    /// The events that [`Status::sequence`] counts.
+    fn events(&self) -> &Events;
 
     /// Ends the VM and the process without asking the guest. If they end already, this changes
     /// nothing. The process waits for a short time until the reply is sent ([`Replies`]).
@@ -46,7 +51,7 @@ pub fn new_instance() -> io::Result<String> {
 /// Everything that a client can read about the VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
-    /// How many events there were. Read before everything else.
+    /// How many events there were ([`Events::last`]). Read before everything else.
     pub sequence: u64,
     /// The VM.
     pub vm: Vm,
@@ -195,7 +200,7 @@ impl Summary {
 }
 
 /// The registers of a vCPU, for example, are a table in the messages.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -213,15 +218,19 @@ fn write_device(name: &str, slot: u8, health: &Health, to: &mut ObjectWriter<'_>
     }
 }
 
+pub(super) fn reset_reason(reason: ResetReason) -> &'static str {
+    match reason {
+        ResetReason::Guest => "guest",
+        ResetReason::TripleFault => "triple_fault",
+        ResetReason::Operator => "operator",
+    }
+}
+
 fn write_resets(vm: Option<&MachineStatus>, to: &mut ObjectWriter<'_>) {
     let resets = vm.map(|vm| &vm.resets);
     to.member("count").integer(resets.map_or(0, |r| r.count));
     if let Some(reason) = resets.and_then(|r| r.last) {
-        to.member("last_reason").string(match reason {
-            ResetReason::Guest => "guest",
-            ResetReason::TripleFault => "triple_fault",
-            ResetReason::Operator => "operator",
-        });
+        to.member("last_reason").string(reset_reason(reason));
     }
     if let Some(fault) = resets.and_then(|r| r.last_triple_fault.as_ref()) {
         to.member("last_triple_fault")

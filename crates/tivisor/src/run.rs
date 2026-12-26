@@ -42,7 +42,7 @@ use crate::signals::EndSignals;
 mod end;
 mod status;
 use end::{Interruption, Outcome, handle_signals, lock};
-use status::Source;
+use status::{Source, device_names};
 
 #[cfg(test)]
 pub(crate) mod defects;
@@ -603,38 +603,6 @@ fn report_events(messages: Output) -> impl FnMut(u64, Event) + Send {
                     ResetReason::Operator => "the VM restarts".into(),
                 }
             }
-            Event::HugePagesMissing(status) | Event::HugePagesUnknown(status) => {
-                format!("warning: {status}")
-            }
-            Event::ClockNotShared(_) => {
-                "warning: the vCPUs do not share one clock, so the time of \
-                                         the guest can go back; is the clocksource of the host \
-                                         the TSC?"
-                    .into()
-            }
-            Event::SaveNotFinished => "warning: the reset waits, because a canceled save has not \
-                                       finished writing its files"
-                .into(),
-            Event::SleepIgnored { sleep_type } => {
-                format!("warning: ignored a request of the guest for sleep type {sleep_type}")
-            }
-            Event::SignalNotSent { error } => format!(
-                "warning: the host refused to send the signal that stops a vCPU: {error}; this \
-                 is repeated while the vCPU does not stop, and can delay a restart or the end"
-            ),
-            Event::PauseNotAnnounced { error } => format!(
-                "warning: the host refused to tell the guest about a pause: {error}; the VM \
-                 continues, but its guest can report that a CPU was stuck"
-            ),
-            Event::BarHidden(bar) => {
-                format!("warning: {bar} does not respond, because its address is not usable")
-            }
-            Event::BarFailed { bar, error } => {
-                format!("warning: the host refused to register {bar}: {error}")
-            }
-            Event::BarNotRemoved { bar, error } => {
-                format!("error: the host refused to remove {bar}: {error}")
-            }
             Event::IoNotFinished { slot } => {
                 format!("warning: I/O of the device in PCI slot {slot} is still not finished")
             }
@@ -650,8 +618,15 @@ fn report_events(messages: Output) -> impl FnMut(u64, Event) + Send {
             Event::DiskWaits { slot, error, .. } => {
                 format!("warning: the disk in PCI slot {slot} has stopped: {error}")
             }
-            // Every event needs a text above. If somebody forgets that, the user still learns it.
-            event => format!("warning: {event:?}"),
+            // This one ends the VM.
+            Event::BarNotRemoved { .. } => {
+                format!("error: {}", api::warning_text(&event).unwrap_or_default())
+            }
+            // Every other event needs a text. If somebody forgets that, the user still learns it.
+            event => {
+                let text = api::warning_text(&event).unwrap_or_else(|| format!("{event:?}"));
+                format!("warning: {text}")
+            }
         };
         messages.message(&text);
     }
@@ -753,8 +728,13 @@ fn create(
         }
         Ok(())
     });
-    let sequence = lock(interruption).sequence.clone();
-    config.on_event = Box::new(sequence.count(report_events(messages.clone())));
+    let events = lock(interruption).events.clone();
+    let names = device_names(arguments);
+    let mut report = report_events(messages.clone());
+    config.on_event = Box::new(move |boot, event| {
+        events.add(boot, &event, &names);
+        report(boot, event);
+    });
     let machine = Machine::new(host, config).map_err(describe)?;
     if let Some(unknown) = unknown {
         messages.message(&unknown);

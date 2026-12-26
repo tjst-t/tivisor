@@ -267,3 +267,95 @@ fn the_client_can_end_the_vm() {
         assert!(matches!(refused, Err(ClientError::Refused(_))));
     }
 }
+
+/// Gives the client of the events this. Returns what it shows.
+fn receive_events(reply: &str) -> (Vec<String>, Result<(), ClientError>) {
+    let mut shown = Vec::new();
+    let result = receive_for(super::events::SUBSCRIBE, terminated(reply), |path| {
+        client::events(path, std::fs::File::open("/dev/null").unwrap(), |lines| {
+            shown.push(lines.to_owned());
+            shown.len() < 3
+        })
+    });
+    (shown, result)
+}
+
+fn event(sequence: u64, time_ms: u64, rest: &str) -> String {
+    format!(r#"{{"sequence":{sequence},"time_ms":{time_ms},"boot":1,{rest}}}"#)
+}
+
+fn events_reply(events: &[String], missed: bool, end: &str) -> String {
+    let events = events.join(",");
+    format!(r#"{{"parameters":{{"events":[{events}],"missed":{missed},"next":9}}{end}}}"#)
+}
+
+const CONTINUES: &str = r#","continues":true"#;
+
+#[test]
+fn a_human_can_read_the_events() {
+    let first = [
+        event(1, 0, r#""kind":"started","pause_reasons":[]"#),
+        // A leap day, and the first day after one.
+        event(2, 951_782_400_123, r#""kind":"reset","code":"guest""#),
+        event(
+            3,
+            4_107_542_400_000,
+            r#""kind":"paused","pause_reasons":["operator","disk"]"#,
+        ),
+    ];
+    let failed =
+        r#""kind":"device_failed","code":"new","device":"rng/rng0","message":"a\u001b\nb""#;
+    let replies = [
+        // Nothing has happened yet.
+        events_reply(&[], false, CONTINUES),
+        events_reply(&first, false, CONTINUES),
+        events_reply(&[event(7, 4_107_542_399_999, failed)], true, CONTINUES),
+        events_reply(
+            &[event(
+                8,
+                1_798_268_546_007,
+                r#""kind":"ended","code":"signal""#,
+            )],
+            false,
+            "",
+        ),
+    ];
+    // All at once.
+    let (shown, result) = receive_events(&replies.join("\0"));
+    result.unwrap();
+    let expected = [
+        "\
+1970-01-01T00:00:00.000Z #1 boot 1: started
+2000-02-29T00:00:00.123Z #2 boot 1: reset (guest)
+2100-03-01T00:00:00.000Z #3 boot 1: paused, paused by operator, disk
+",
+        "\
+(older events are lost; tivisor status shows the state)
+2100-02-28T23:59:59.999Z #7 boot 1: device_failed (new) rng/rng0: a\u{fffd}\u{fffd}b
+",
+        "2026-12-26T07:02:26.007Z #8 boot 1: ended (signal)\n",
+    ];
+    assert_eq!(shown, expected);
+}
+
+#[test]
+fn without_the_last_event_the_end_is_unknown() {
+    let reply = events_reply(&[event(1, 0, r#""kind":"paused""#)], false, CONTINUES);
+    let (shown, result) = receive_events(&reply);
+    assert_eq!(shown.len(), 1);
+    match result {
+        Err(ClientError::Unknown(text)) => {
+            assert!(text.contains("nobody knows how the VM continues or has ended"));
+        }
+        result => panic!("{result:?}"),
+    }
+    // Whoever shows them has seen enough.
+    let (shown, result) = receive_events(&[&*reply; 5].join("\0"));
+    assert_eq!(shown.len(), 3);
+    assert!(result.is_ok());
+    // Not even the first reply is one.
+    let (shown, result) = receive_events(r#"{"parameters":{}}"#);
+    assert!(shown.is_empty() && matches!(result, Err(ClientError::Unknown(_))));
+    let (_, result) = receive_events(r#"{"error":"a.B"}"#);
+    assert!(matches!(result, Err(ClientError::Refused(_))));
+}

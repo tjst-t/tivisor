@@ -78,7 +78,7 @@ pub struct Server {
     replies: Replies,
 }
 
-/// Lets the process end without losing replies.
+/// Lets the process end without losing replies and events.
 #[derive(Clone)]
 pub struct Replies {
     awaiting: Sender<Awaiting>,
@@ -93,7 +93,11 @@ impl fmt::Debug for Replies {
 
 impl Replies {
     /// Waits until the replies to all requests that the server has begun are sent, but not longer
-    /// than `timeout`. It continues to serve its clients, but nobody waits for later requests.
+    /// than `timeout`. If the last event has come ([`Events::add_end`]), this includes that all
+    /// subscribers get it. The server continues to serve its clients, but nobody waits for later
+    /// requests.
+    ///
+    /// [`Events::add_end`]: super::Events::add_end
     pub fn finish(&self, timeout: Duration) {
         let _ = self.when_sent().recv_timeout(timeout);
     }
@@ -175,6 +179,8 @@ impl Server {
         let now = Instant::now();
         let closing = Arc::new(AtomicBool::new(false));
         let wake = Signal::new()?;
+        let events = operator.events().clone();
+        events.wake(wake.clone());
         let epoll = Epoll::new()?;
         epoll.change(wake.as_fd(), WAKE, 0, libc::EPOLLIN as u32)?;
         let (awaiting, awaited) = mpsc::channel();
@@ -191,6 +197,7 @@ impl Server {
                 closer: Closer::new()?,
                 limits,
                 answer,
+                events,
             },
             listener,
             epoll,
@@ -208,6 +215,9 @@ impl Server {
 }
 
 struct Epoll(OwnedFd);
+
+/// Only that the client has gone. This is always reported for a file that is there at all.
+const GONE: u32 = libc::EPOLLHUP as u32;
 
 /// Identify what is not a connection.
 const WAKE: u64 = u64::MAX;
@@ -295,7 +305,7 @@ struct Serving {
     closing: Arc<AtomicBool>,
     awaited: Receiver<Awaiting>,
     asking: Asking,
-    /// For `closing`, and for the answers of the other thread.
+    /// For `closing`, for the answers of the other thread, and for events of the VM.
     wake: Signal,
     /// Besides root.
     allowed_user: libc::uid_t,
@@ -323,7 +333,7 @@ impl Serving {
             if let Ok(new) = self.awaited.try_recv() {
                 awaiting = Some(new);
                 for client in self.clients.iter_mut().flatten() {
-                    client.is_awaited = client.connection.is_answering();
+                    client.is_awaited = client.connection.is_answering(&self.shared.events);
                 }
             }
             while let Some(answered) = self.asking.take_answer() {
@@ -335,7 +345,7 @@ impl Serving {
             self.accept(is_connected);
             // At the end of a reply, there is a moment without the next one.
             for client in self.clients.iter_mut().flatten() {
-                client.is_awaited &= client.connection.is_answering();
+                client.is_awaited &= client.connection.is_answering(&self.shared.events);
             }
             if !self.clients.iter().flatten().any(|c| c.is_awaited) {
                 awaiting = None;
@@ -363,8 +373,14 @@ impl Serving {
             return;
         };
         let now = Instant::now();
+        if has_event && client.next == Next::Event {
+            // The client is gone. Nothing else is reported then.
+            self.clients[id] = None;
+            return;
+        }
         let is_next = match client.next {
-            Next::Now => true,
+            // Without an event of the VM, this only finds out that there is none.
+            Next::Now | Next::Event => true,
             Next::Readable(time) | Next::Writable(time) => has_event || now >= time,
             Next::At(time) => now >= time,
             Next::Answered => false,
@@ -377,6 +393,7 @@ impl Serving {
             let events = match next {
                 Next::Readable(_) => libc::EPOLLIN as u32,
                 Next::Writable(_) => libc::EPOLLOUT as u32,
+                Next::Event => GONE,
                 Next::Now | Next::At(_) | Next::Answered => 0,
             };
             let old = mem::replace(&mut client.events, events);
@@ -406,6 +423,7 @@ impl Serving {
         let (limits, now) = (&self.shared.limits, Instant::now());
         match reply {
             Reply::Send(reply) => client.connection.reply(reply, limits, now),
+            Reply::Subscribe(position) => client.connection.subscribe(position),
             Reply::Nothing => {
                 // The next request can begin at once, and nobody waits for that one.
                 client.is_awaited = false;
