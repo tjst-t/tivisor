@@ -4,13 +4,15 @@
 use std::fs::File;
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tivisor::clock::GuestTime;
 use tivisor::control::Event;
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
-use tivisor::machine::{BootSource, Config, End, Machine, MachineError, MachineHandle, SavedVm};
+use tivisor::machine::{
+    BootSource, Config, End, Machine, MachineError, MachineHandle, SavedVm, VmState,
+};
 use tivisor::save::SaveFiles;
 use tivisor::saved::SavedState;
 use tivisor::topology::Topology;
@@ -80,6 +82,8 @@ struct Guest {
     output: Output,
     /// [`Event::Started`] is `None`.
     events: Receiver<(u64, Option<GenerationId>)>,
+    /// By how much the clocks were advanced at the restore.
+    advanced: Receiver<Duration>,
     thread: JoinHandle<Result<End, MachineError>>,
 }
 
@@ -94,7 +98,11 @@ impl Guest {
         let output = Output::default();
         config.serial = Box::new(output.clone());
         let (sender, events) = channel();
+        let (tell_advanced, advanced) = channel();
         config.on_event = Box::new(move |boot, event| {
+            if let Event::Restored(restored) = &event {
+                let _ = tell_advanced.send(restored.advanced);
+            }
             let _ = match event {
                 Event::NewGenerationId(id) => sender.send((boot, Some(id))),
                 Event::Started { .. } => sender.send((boot, None)),
@@ -108,6 +116,7 @@ impl Guest {
             handle,
             output,
             events,
+            advanced,
             thread,
         }
     }
@@ -120,16 +129,30 @@ impl Guest {
 
     /// A restored VM that runs.
     fn restored(state: SavedState, ram: &File, generation_id: OnRestore) -> Self {
-        let guest = Self::new(|config| {
-            let saved = SavedVm {
-                state,
-                ram,
-                generation_id,
-                waits: false,
-                time: GuestTime::Saved,
-            };
-            Machine::restore(host(), config, saved, &|| false).unwrap()
-        });
+        Self::restored_from(SavedVm {
+            state,
+            ram,
+            generation_id,
+            waits: false,
+            time: GuestTime::Saved,
+        })
+    }
+
+    fn restored_from(saved: SavedVm<'_>) -> Self {
+        let waits = saved.waits;
+        let guest = Self::new(|config| Machine::restore(host(), config, saved, &|| false).unwrap());
+        if waits {
+            let start = Instant::now();
+            while guest.handle.state() != VmState::Prepared {
+                assert!(start.elapsed() < TIMEOUT, "the VM is not ready");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Whoever stores the value slowly does it now, because the clocks do not go yet (S-A7).
+            let id = guest.id();
+            assert_eq!(guest.events(), []);
+            guest.handle.resume(TIMEOUT).unwrap();
+            assert_eq!(guest.id(), id);
+        }
         // It is running before that, but the power button does not work yet.
         let start = Instant::now();
         while !guest.handle.has_started() {
@@ -190,6 +213,8 @@ impl Guest {
 /// With the same seed, all of them would create the same keys.
 #[test]
 fn each_vm_from_the_same_data_gets_new_random_numbers() {
+    /// After a longer time, Linux can warn (S-T3).
+    const MISSED: Duration = Duration::from_secs(5);
     let files = Files::in_memory();
     let guest = Guest::started();
     let first = guest.id();
@@ -200,7 +225,34 @@ fn each_vm_from_the_same_data_gets_new_random_numbers() {
     let state = SavedState::read_from_file(&files.state).unwrap();
     guest.end();
 
-    let guests = [(); 3].map(|()| Guest::restored(state.clone(), &files.ram, OnRestore::New));
+    // The time that the guest gets, and whether it waits, change nothing about the value.
+    let ways = [
+        (GuestTime::Saved, false),
+        (GuestTime::REAL, false),
+        (GuestTime::Saved, true),
+    ];
+    let guests = ways.map(|(time, waits)| {
+        let mut state = state.clone();
+        if time != GuestTime::Saved {
+            // As if the save was older.
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let saved = now - MISSED;
+            state.contents.clocks.real_time = saved.as_nanos() as u64;
+        }
+        let guest = Guest::restored_from(SavedVm {
+            state,
+            ram: &files.ram,
+            generation_id: OnRestore::New,
+            waits,
+            time,
+        });
+        let advanced = guest.advanced.try_recv().unwrap();
+        match time {
+            GuestTime::Saved => assert_eq!(advanced, Duration::ZERO),
+            GuestTime::Real { .. } => assert!(advanced >= MISSED, "{advanced:?}"),
+        }
+        guest
+    });
     let mut ids = vec![first];
     for guest in guests {
         guest.wait_for(RESEEDED, 1);

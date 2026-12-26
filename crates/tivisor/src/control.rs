@@ -298,6 +298,16 @@ pub enum Event {
     /// before the function that receives this event has returned, so the value can be stored
     /// first. After [`MachineHandle::change_generation_id`], the guest does not wait for this.
     ///
+    /// The clocks of a restored guest already go then, so the guest misses the time that the
+    /// function takes. To store the value slowly, set [`SavedVm::waits`], store
+    /// [`MachineHandle::generation_id`] as soon as the state is
+    /// [`VmState::Prepared`](crate::machine::VmState::Prepared), and then call
+    /// [`MachineHandle::resume`]. This event still comes after that, with the same value. The
+    /// function should then return at once.
+    ///
+    /// [`SavedVm::waits`]: crate::machine::SavedVm::waits
+    /// [`MachineHandle::generation_id`]: crate::machine::MachineHandle::generation_id
+    /// [`MachineHandle::resume`]: crate::machine::MachineHandle::resume
     /// [`MachineHandle::change_generation_id`]: crate::machine::MachineHandle::change_generation_id
     NewGenerationId(GenerationId),
     /// The guest enabled a BAR that has not responded for a second, because its address
