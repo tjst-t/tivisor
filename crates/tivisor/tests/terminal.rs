@@ -71,6 +71,8 @@ scenarios! {
     a_killed_job_can_be_repaired_with_the_documented_command,
     a_terminal_that_takes_nothing_is_restored,
     unread_input_does_not_reach_the_shell,
+    the_end_waits_for_a_gap_in_the_input,
+    input_during_the_end_does_not_reach_the_shell,
     the_other_screen_is_left_only_if_it_is_shown,
     only_a_terminal_can_be_used,
 }
@@ -339,6 +341,15 @@ impl Shell {
         // SAFETY: the call has no memory operand.
         let flags = unsafe { libc::fcntl(self.tty.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(flags & libc::O_NONBLOCK, 0);
+    }
+
+    /// How much input the next program would get.
+    fn unread(&self) -> libc::c_int {
+        let mut length = -1;
+        // SAFETY: the pointer is valid.
+        let result = unsafe { libc::ioctl(self.tty.as_raw_fd(), libc::FIONREAD, &mut length) };
+        assert_eq!(result, 0);
+        length
     }
 
     fn wait_for_reset(&self, count: usize) {
@@ -833,11 +844,71 @@ mod scenario {
             shell.type_keys(&input);
             assert_eq!(job.wait(), Change::Exited(0));
             shell.assert_restored();
-            let mut length = -1;
-            // SAFETY: the pointer is valid.
-            let result = unsafe { libc::ioctl(shell.tty.as_raw_fd(), libc::FIONREAD, &mut length) };
-            assert_eq!((result, length), (0, 0));
+            assert_eq!(shell.unread(), 0);
         }
+    }
+
+    /// Only the lower limits. The job may take longer, but never less.
+    pub fn the_end_waits_for_a_gap_in_the_input(shell: Shell) {
+        shell.show();
+        let end = Duration::from_millis(50);
+        for (keys, gap) in [
+            (&b"\x1dq"[..], end),
+            // This is `discard_input` before the same end.
+            (b"d", Duration::from_millis(200) + end),
+        ] {
+            let mut job = shell.start_until_open();
+            job.expect("size 50 200");
+            let start = Instant::now();
+            shell.type_keys(keys);
+            assert_eq!(job.wait(), Change::Exited(0));
+            let time = start.elapsed();
+            assert!(time >= gap, "{time:?}, not {gap:?}");
+        }
+    }
+
+    /// While the job waits for a terminal that takes nothing, its settings are already as before.
+    ///
+    /// What comes between the last read and the change of the settings is dropped just after that,
+    /// and again here. So no test can tell whether the first of the two is missing.
+    pub fn input_during_the_end_does_not_reach_the_shell(shell: Shell) {
+        // Nobody reads what the window should show.
+        for _ in 0..50 {
+            let mut job = shell.start_until_open();
+            job.expect("size 50 200");
+            shell.type_keys(b"f");
+            job.expect("full");
+            let start = Instant::now();
+            shell.type_keys(b"\x1dq");
+            wait_until("the settings are as before", || {
+                is_equal(&settings(&shell.tty), &shell.before)
+            });
+            // So that it does not end before the input is there.
+            job.signal(libc::SIGSTOP);
+            let change = job.wait();
+            let is_stopped = change == Change::Stopped(libc::SIGSTOP);
+            // The job waits for the terminal for a second, and drops the input only after that. On
+            // a busy host, it can be stopped later, or end first.
+            if is_stopped && start.elapsed() < Duration::from_secs(1) {
+                assert_eq!(shell.unread(), 0);
+                shell.type_keys(b"echo command\r");
+                wait_until("the input is there", || shell.unread() > 0);
+                job.signal(libc::SIGCONT);
+                assert_eq!(job.wait(), Change::Exited(0));
+                shell.assert_restored();
+                assert_eq!(shell.unread(), 0);
+                return;
+            }
+            if is_stopped {
+                job.signal(libc::SIGCONT);
+                assert_eq!(job.wait(), Change::Exited(0));
+            } else {
+                assert_eq!(change, Change::Exited(0));
+            }
+            // SAFETY: the call has no memory operand.
+            unsafe { libc::tcflush(shell.tty.as_raw_fd(), libc::TCOFLUSH) };
+        }
+        panic!("the job was never stopped in time");
     }
 
     pub fn the_other_screen_is_left_only_if_it_is_shown(shell: Shell) {
@@ -961,9 +1032,14 @@ fn use_terminal(mut terminal: Terminal) -> libc::c_int {
             file(terminal.signals().as_raw_fd(), libc::POLLIN),
             file(terminal.as_fd().as_raw_fd(), libc::POLLIN | output),
         ];
+        let timeout = keys.timeout(Instant::now()).map_or(-1, |timeout| {
+            libc::c_int::try_from(timeout.as_micros().div_ceil(1000)).unwrap()
+        });
         // SAFETY: the pointer is valid for this number of entries.
-        unsafe { libc::poll(files.as_mut_ptr(), files.len() as libc::nfds_t, -1) };
+        unsafe { libc::poll(files.as_mut_ptr(), files.len() as libc::nfds_t, timeout) };
         let mut key = [0];
+        // Before the read, as `Keys` wants it.
+        let empty_at = Instant::now();
         let result = match terminal.handle_signals() {
             Ok(Some(signal)) => return 128 + signal,
             Ok(None) => terminal.write().and_then(|()| terminal.read(&mut key)),
@@ -972,7 +1048,10 @@ fn use_terminal(mut terminal: Terminal) -> libc::c_int {
         match result {
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::UnexpectedEof => return 1,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                keys.handle_timeout(empty_at);
+                continue;
+            }
             Err(error) => panic!("{error}"),
         }
         let mut guest = Vec::new();

@@ -213,8 +213,9 @@ impl Sequence {
 /// Whether `CSI ?` may switch this on and off.
 fn is_allowed_mode(mode: u16) -> bool {
     // The kind of the arrow keys, wrapping, the cursor, the other screen, and marks around
-    // pasted text.
-    matches!(mode, 1 | 7 | 12 | 25 | 47 | 1047 | 1048 | 1049 | 2004)
+    // pasted text. Not whether the cursor blinks (12), because nobody knows what the user had
+    // before.
+    matches!(mode, 1 | 7 | 25 | 47 | 1047 | 1048 | 1049 | 2004)
 }
 
 /// Turns the output of a guest into what a terminal may get.
@@ -356,7 +357,8 @@ impl Filter {
                 self.sequence = Sequence::default();
                 self.is_first = true;
             }
-            b']' | b'P' | b'X' | b'^' | b'_' => {
+            // `k` is for the title of a window in tmux and screen.
+            b']' | b'P' | b'X' | b'^' | b'_' | b'k' => {
                 self.state = State::String {
                     is_command: byte == b']',
                     length: 0,

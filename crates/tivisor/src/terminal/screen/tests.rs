@@ -55,6 +55,27 @@ fn every_change_is_followed_repeated_and_reset() {
     }
 }
 
+/// Every part of it, because some of them are not a part of the state.
+#[test]
+fn the_reset_ends_everything_that_a_guest_can_change() {
+    let end = "\x1b7\x1b[r\x1b8\x0f\x1b(B\x1b)B\x1b[0m\x1b[4l\x1b[?7h\x1b[?25h\x1b[?1l\x1b[?2004l\x1b>\r\n";
+    for (output, leaves) in [
+        ("", ""),
+        ("\x1b[?1049h", "\x1b[?1049l"),
+        ("\x1b[?47h", "\x1b[?47l"),
+        ("\x1b[?1047h", "\x1b[?1047l"),
+        ("\x1b[?1049h\x1b[?1049l", ""),
+        (
+            "\x1b[1;31m\x1b[2;5r\x0e\x1b[4h\x1b[?7l\x1b[?25l\x1b[?1h\x1b=",
+            "",
+        ),
+    ] {
+        let reset = after(output).reset().escape_ascii().to_string();
+        let expected = format!("\x18{leaves}{end}");
+        assert_eq!(reset, expected.as_bytes().escape_ascii().to_string());
+    }
+}
+
 #[test]
 fn only_whole_characters_and_sequences_count() {
     let units = [

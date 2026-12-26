@@ -87,7 +87,7 @@ fn check_sequence(text: &str) -> usize {
     assert!(last == b'm' || !values.contains(':'), "{text}");
     let is_good = match (is_private, last) {
         (true, b'h' | b'l') => {
-            let modes = [1, 7, 12, 25, 47, 1047, 1048, 1049, 2004];
+            let modes = [1, 7, 25, 47, 1047, 1048, 1049, 2004];
             !numbers.is_empty()
                 && numbers
                     .iter()
@@ -144,8 +144,8 @@ const ALLOWED: &[&str] = &[
     "\x1b[5@\x1b[5L\x1b[5M\x1b[5P\x1b[S\x1b[5S\x1b[T\x1b[5T\x1b[b\x1b[999b",
     "\x1b[r\x1b[2;23r\x1b[4h\x1b[4l\x1b[s\x1b[u",
     "\x1b[m\x1b[0;1;38;5;208m\x1b[38:2::1:2:3m\x1b[4:3m\x1b[48;2;1;2;3m",
-    "\x1b[?1h\x1b[?7l\x1b[?12h\x1b[?25l\x1b[?47h\x1b[?47l\x1b[?1047h\x1b[?1048h\x1b[?1049h",
-    "\x1b[?1049l\x1b[?2004h\x1b[?12;25h",
+    "\x1b[?1h\x1b[?7l\x1b[?25l\x1b[?47h\x1b[?47l\x1b[?1047h\x1b[?1048h\x1b[?1049h",
+    "\x1b[?1049l\x1b[?2004h\x1b[?7;25h",
     "\x1b[1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16m\x1b[9999C",
 ];
 
@@ -213,6 +213,14 @@ const CHANGED: &[(&[u8], &str)] = &[
         b"a\x1b[0 m\x1b[0%m\x1b[2 q\x1b[1$r\x1b[1 @\x1b[ A\x1b[!!Ab",
         "ab",
     ),
+    // The title of a window in tmux and screen.
+    (
+        b"a\x1bktitle\x1b\\b\x1bkR\x07c\x1bkPx\x1b[1mtitle\nd",
+        "abc\x1b[1mtitle\nd",
+    ),
+    // Whether the cursor blinks would stay so after the end.
+    (b"a\x1b[?12h\x1b[?12l\x1b[?12;12hb", "ab"),
+    (b"\x1b[?12;25h\x1b[?25;12l", "\x1b[?25h\x1b[?25l"),
     // Only the modes in the table stay.
     (b"\x1b[?1000;25;1006;1h", "\x1b[?25;1h"),
     // A character with the byte 0x9B, after which the console of Linux would read a sequence.
@@ -375,7 +383,7 @@ fn count_allowed() -> usize {
 
 #[test]
 fn a_string_without_an_end_hides_only_a_part() {
-    for start in ["\x1b]", "\x1bP", "\x1b_", "\x1b^", "\x1bX"] {
+    for start in ["\x1b]", "\x1bP", "\x1b_", "\x1b^", "\x1bX", "\x1bk"] {
         let mut input = start.as_bytes().to_vec();
         input.extend([b'x'; MAX_STRING]);
         assert_eq!(filter(&input), b"");
@@ -426,6 +434,7 @@ fn random_output_only_becomes_what_is_in_the_table() {
         b"\x1b]",
         b"\x1b]P",
         b"\x1bP",
+        b"\x1bk",
         b"\x1b\\",
         b"\x1b(",
         b"?",
@@ -436,6 +445,7 @@ fn random_output_only_becomes_what_is_in_the_table() {
         b"1",
         b"3",
         b"4",
+        b"12",
         b"25",
         b"1049",
         b"9999",
