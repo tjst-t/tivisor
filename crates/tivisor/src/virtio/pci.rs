@@ -577,6 +577,7 @@ impl Core {
                 engine.queues = Queues::default();
                 engine.resetting = true;
                 self.io.wait(wait_for_io());
+                self.give_up_waiting(engine);
                 self.finish_io(engine);
             }
         }
@@ -596,7 +597,24 @@ impl Core {
         engine.set_bus_master(false);
         self.allow_interrupts(engine);
         self.io.wait(io);
+        self.give_up_waiting(engine);
         self.finish_io(engine);
+    }
+
+    fn vm_ended(&self, work: IoCompletion) {
+        let engine = &mut *self.engine.lock();
+        engine.set_bus_master(false);
+        self.allow_interrupts(engine);
+        self.io.end(work);
+        self.give_up_waiting(engine);
+        self.finish_io(engine);
+    }
+
+    /// Call this after somebody has begun to wait for the end of the I/O.
+    fn give_up_waiting(&self, engine: &mut Engine) {
+        if let Err(fault) = contain(|| engine.backend.give_up_waiting()) {
+            self.fail(engine, &fault);
+        }
     }
 
     /// Sends the pending interrupts, if that is allowed now.
@@ -670,7 +688,11 @@ impl Core {
 
     fn flush(&self, done: FlushCompletion) {
         let engine = &mut *self.engine.lock();
-        // After a panic, `done` is gone, so the save gives up.
+        // Whoever ends the VM knows already what is left to wait for.
+        if self.io.has_ended() {
+            return done.vm_ended();
+        }
+        // After a panic, `done` is gone, so the save fails.
         let _ = contain(|| engine.backend.flush(done));
     }
 
@@ -1122,6 +1144,10 @@ impl PciFunction for VirtioPci {
 
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
         self.core.disable_bus_master(io);
+    }
+
+    fn vm_ended(&self, _: &mut SlowOperations, work: IoCompletion) {
+        self.core.vm_ended(work);
     }
 
     fn apply_registers(

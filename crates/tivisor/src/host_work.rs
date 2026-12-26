@@ -125,7 +125,8 @@ impl Drop for StopCompletion {
 /// Tells whoever has stopped all devices that what this one has written survives a power failure of
 /// the host, or that it does not.
 ///
-/// Dropping this value means that the VM has ended. Whoever waits then gives up.
+/// Dropping this value means that the VM has ended, or that the device has a bug. Whoever waits
+/// then gives up.
 #[derive(Debug)]
 #[must_use = "the flush fails unless `complete` is called"]
 pub struct FlushCompletion {
@@ -139,7 +140,10 @@ pub(crate) enum FlushResult {
     Flushed,
     /// The text tells why.
     Failed(String),
-    Gone,
+    /// There is no result.
+    Lost,
+    /// The VM has ended, although its devices may still exist.
+    Ended,
 }
 
 impl FlushCompletion {
@@ -148,7 +152,7 @@ impl FlushCompletion {
         Self {
             slot,
             results,
-            result: FlushResult::Gone,
+            result: FlushResult::Lost,
         }
     }
 
@@ -160,11 +164,16 @@ impl FlushCompletion {
             Err(error) => FlushResult::Failed(error),
         };
     }
+
+    /// Nobody needs the flush, because the VM has ended.
+    pub(crate) fn vm_ended(mut self) {
+        self.result = FlushResult::Ended;
+    }
 }
 
 impl Drop for FlushCompletion {
     fn drop(&mut self) {
-        let result = std::mem::replace(&mut self.result, FlushResult::Gone);
+        let result = std::mem::replace(&mut self.result, FlushResult::Lost);
         // This fails if nobody waits any more.
         let _ = self.results.send((self.slot, result));
     }

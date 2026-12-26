@@ -326,7 +326,8 @@ pub enum Event {
     /// each device.
     ///
     /// Or the next VM should have started 30 seconds ago, and cannot because of this I/O of the
-    /// last one. This is sent each time that [`Machine::run`](crate::machine::Machine::run)
+    /// last one, or because the host has not finished a flush for a save or the change of a tap.
+    /// This is sent each time that [`Machine::run`](crate::machine::Machine::run)
     /// fails for this reason. If
     /// [`Machine::wait_until_unused`](crate::machine::Machine::wait_until_unused) fails, this
     /// is not sent.

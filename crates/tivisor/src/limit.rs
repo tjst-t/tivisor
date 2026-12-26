@@ -34,6 +34,11 @@ impl<'a> Limit<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
     /// Whoever can cancel this limit can also cancel the new one, which begins now.
     pub(crate) fn restart(&self, timeout: Duration) -> Self {
         Self {

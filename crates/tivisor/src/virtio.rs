@@ -233,6 +233,12 @@ pub(crate) trait Backend: Send {
         done.complete(Ok(()));
     }
 
+    /// Somebody waits for the end of the I/O, such as a vCPU that resets the device, and
+    /// [`IoTracker::is_waited_for`] returns true. The backend puts back the requests that the
+    /// kernel does not have, if they would end only after something else, such as
+    /// [`Self::flush`].
+    fn give_up_waiting(&mut self) {}
+
     /// Forgets all requests, features and settings of the driver. No I/O is in flight now.
     /// The queues are gone already, so the requests are only dropped. After a panic in here,
     /// the device does not work any more.

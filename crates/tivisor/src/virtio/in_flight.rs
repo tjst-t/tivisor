@@ -35,6 +35,10 @@ struct State {
     ended: Vec<EndedIo>,
     /// To complete when nothing is in flight.
     waiting: Vec<IoCompletion>,
+    /// To complete when there is no [`HostWork`] either, after the end of the VM.
+    end_waits: Vec<IoCompletion>,
+    /// The device begins nothing any more ([`IoTracker::end`]).
+    has_ended: bool,
     /// Somebody waits until the device has stopped.
     stopping: bool,
     /// `None` after the end of the VM. Then the device does nothing any more, and whoever
@@ -45,7 +49,24 @@ struct State {
 impl State {
     /// Whether somebody waits for the end of the I/O, or nobody needs its result.
     fn wants_end(&self) -> bool {
-        self.stopping || !self.waiting.is_empty() || self.vm.is_none()
+        self.stopping || self.is_waited_for() || self.vm.is_none()
+    }
+
+    /// Whether somebody waits for the end of the I/O who does not need the requests.
+    fn is_waited_for(&self) -> bool {
+        self.has_ended || !self.waiting.is_empty()
+    }
+
+    fn has_work(&self) -> bool {
+        !self.in_flight.is_empty() || !self.host_work.is_empty()
+    }
+
+    /// What nobody has to wait for any more. Complete it without the lock.
+    fn take_end_waits(&mut self) -> Vec<IoCompletion> {
+        if self.has_work() {
+            return Vec::new();
+        }
+        mem::take(&mut self.end_waits)
     }
 }
 
@@ -66,6 +87,9 @@ struct Shared {
     /// See [`IoTracker::before_next_look_for_test`].
     #[cfg(test)]
     before_look: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// See [`IoTracker::before_work_ends_for_test`].
+    #[cfg(test)]
+    before_work_ends: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Knows the I/O of a device, and who waits for its end.
@@ -96,6 +120,8 @@ impl IoTracker {
             signal,
             #[cfg(test)]
             before_look: Mutex::default(),
+            #[cfg(test)]
+            before_work_ends: Mutex::default(),
         }))
     }
 
@@ -151,8 +177,7 @@ impl IoTracker {
             let act = self.0.before_look.lock().unwrap().take();
             act.into_iter().for_each(|act| act());
         }
-        let state = self.lock();
-        !state.in_flight.is_empty() || !state.host_work.is_empty()
+        self.lock().has_work()
     }
 
     /// When the oldest I/O or other work began that has not ended. A request that takes several
@@ -183,7 +208,23 @@ impl IoTracker {
     }
 
     pub(super) fn is_waited_for(&self) -> bool {
-        !self.lock().waiting.is_empty()
+        self.lock().is_waited_for()
+    }
+
+    /// The VM ends, and the device must begin nothing any more. Completes `work` as soon as
+    /// there is no I/O and no other work, without the help of the device.
+    pub(super) fn end(&self, work: IoCompletion) {
+        let mut state = self.lock();
+        state.has_ended = true;
+        state.end_waits.push(work);
+        let done = state.take_end_waits();
+        drop(state);
+        done.into_iter().for_each(IoCompletion::complete);
+    }
+
+    /// Whether [`Self::end`] was called.
+    pub(super) fn has_ended(&self) -> bool {
+        self.lock().has_ended
     }
 
     /// Notes whether somebody waits until the device has stopped.
@@ -195,6 +236,12 @@ impl IoTracker {
     #[cfg(test)]
     pub(super) fn before_next_look_for_test(&self, act: impl FnOnce() + Send + 'static) {
         *self.0.before_look.lock().unwrap() = Some(Box::new(act));
+    }
+
+    /// Calls `act` once, right before a [`HostWork`] ends, on the thread that ends it.
+    #[cfg(test)]
+    pub(super) fn before_work_ends_for_test(&self, act: impl FnOnce() + Send + 'static) {
+        *self.0.before_work_ends.lock().unwrap() = Some(Box::new(act));
     }
 
     /// Whether the I/O should end soon ([`Steps::continues`]).
@@ -242,7 +289,16 @@ pub(super) struct HostWork {
 
 impl Drop for HostWork {
     fn drop(&mut self) {
-        self.tracker.lock().host_work.remove(&self.id);
+        #[cfg(test)]
+        {
+            let act = self.tracker.0.before_work_ends.lock().unwrap().take();
+            act.into_iter().for_each(|act| act());
+        }
+        let mut state = self.tracker.lock();
+        state.host_work.remove(&self.id);
+        let done = state.take_end_waits();
+        drop(state);
+        done.into_iter().for_each(IoCompletion::complete);
         self.tracker.0.signal.send();
     }
 }
@@ -272,6 +328,12 @@ impl IoInFlight {
             tracker: self.tracker.clone(),
             id: self.id,
         }
+    }
+
+    /// Whether a reset or something similar waits for the end of this. The request then goes back
+    /// to its queue if the kernel does not have it.
+    pub(crate) fn is_waited_for(&self) -> bool {
+        self.tracker.is_waited_for()
     }
 
     pub(crate) fn request(&self) -> &Request {
@@ -373,7 +435,9 @@ impl Drop for Ended<'_> {
         let mut state = self.0.lock();
         state.in_flight.remove(&self.1);
         let ends_waits = state.in_flight.is_empty() && state.vm.is_none();
+        let done = state.take_end_waits();
         drop(state);
+        done.into_iter().for_each(IoCompletion::complete);
         if ends_waits {
             self.0.complete_waits();
         }

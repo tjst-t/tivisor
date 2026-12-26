@@ -129,13 +129,19 @@ pub trait PciFunction: Send + Sync {
     /// no other I/O, even if the guest allows it again. Otherwise there could always be some,
     /// and the vCPU would wait forever.
     ///
-    /// At the end of the VM, this is called for every function, even if it may not access RAM
-    /// now. The next VM starts only when all of the I/O is finished, although the function
-    /// itself is dropped before that.
-    ///
     /// There is no default, because a device with I/O that forgets this would let the guest
     /// reuse RAM too early.
     fn bus_master_disabled(&self, operations: &mut SlowOperations, io: IoCompletion);
+
+    /// Called once at the end of the VM, even if the function may not access RAM now. As with
+    /// [`Self::bus_master_disabled`], the function begins nothing more. The next VM starts only
+    /// when `work` is complete, although the function itself is dropped before that.
+    ///
+    /// `work` is also for what a reset does not wait for, because it does not use the RAM, such
+    /// as [`Self::flush`]. A function without such work needs only the default.
+    fn vm_ended(&self, operations: &mut SlowOperations, work: IoCompletion) {
+        self.bus_master_disabled(operations, work);
+    }
 
     /// Does what else the guest asked for through registers and only the control thread may
     /// do, such as starting or resetting the device (D-28). This is called for every

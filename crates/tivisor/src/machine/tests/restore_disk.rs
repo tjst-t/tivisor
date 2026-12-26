@@ -3,15 +3,16 @@
 
 use std::fs::File;
 use std::sync::Weak;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, channel};
 
-use super::hook::Point;
+use super::hook::{self, Point};
 use super::pause::{image_with, wait_until};
 use super::restore::{Text, ended, memory_file, run_with};
 use super::*;
-use crate::blockers::{Blocker, Code};
+use crate::blockers::{Blocker, Code, IO_LIMIT};
 use crate::clock::GuestTime;
 use crate::devices::NotStopped;
+use crate::devices::tests::LAST_FLUSH;
 use crate::save::{SaveError, SaveFiles, Saved};
 use crate::saved::SavedState;
 use crate::virtio::tests::disk::{Call, DIRECT, FakeHost, options, unblock_at_the_end};
@@ -168,9 +169,18 @@ struct Running {
 
 impl Running {
     fn new(host: &Arc<FakeHost>, disk: &Disk) -> Self {
+        Self::with_hook(host, disk, Point::Begun, |_| {})
+    }
+
+    fn with_hook(
+        host: &Arc<FakeHost>,
+        disk: &Disk,
+        point: Point,
+        act: impl FnOnce(&MachineHandle) + Send + 'static,
+    ) -> Self {
         let (config, view) = with_disk(host, disk);
         let machine = Machine::new(Host::open().unwrap(), config).unwrap();
-        Self::with(machine, view, Point::Begun, |_| {})
+        Self::with(machine, view, point, act)
     }
 
     fn with(
@@ -258,15 +268,26 @@ fn assert_written_once(host: &FakeHost) {
     }
 }
 
-/// Saves until the devices cannot stop within the limit.
+/// Saves until the devices cannot stop within the limit. `begin` is before the I/O that does not
+/// end. If it is too old, which can only happen on a busy host, a save is refused at once.
 #[track_caller]
-fn save_too_late(files: &Files, handle: &MachineHandle) {
+fn save_too_late(files: &Files, handle: &MachineHandle, begin: Instant) {
     // Longer than a pause of the vCPUs on a busy host. If it is still too short, the save has
     // failed before it reached the disk.
     let mut limit = Duration::from_millis(100);
     let devices = loop {
         match files.save(handle, limit).unwrap_err() {
             SaveError::Devices(NotStopped::Unfinished(devices)) => break devices,
+            SaveError::Blocked(blockers) if begin.elapsed() >= IO_LIMIT => {
+                let [blocker] = &blockers[..] else {
+                    panic!("{blockers:?}");
+                };
+                assert_eq!(
+                    (blocker.code, blocker.slot),
+                    (Code::IoNotFinished, Some(SLOT))
+                );
+                return assert_continues(files, handle);
+            }
             error => assert!(limit < TIMEOUT, "{error}"),
         }
         limit *= 2;
@@ -383,11 +404,12 @@ fn a_slow_disk_ends_a_save_and_not_the_vm() {
     let host = FakeHost::new(DIRECT);
     let _unblock = unblock_at_the_end(&host);
     host.block();
+    let begin = Instant::now();
     let running = Running::new(&host, &host.disk(options()));
     wait_for_writes(&host);
     let files = Files::new();
     for _ in 0..2 {
-        save_too_late(&files, &running.handle);
+        save_too_late(&files, &running.handle, begin);
     }
     assert_eq!(host.lock().blocked, THREADS);
     host.unblock();
@@ -440,7 +462,10 @@ fn a_slow_flush_ends_a_save_and_not_the_vm() {
     let host = FakeHost::new(DIRECT);
     let _unblock = unblock_at_the_end(&host);
     let disk = host.disk(options());
-    let running = Running::new(&host, &disk);
+    let (sender, waits) = channel();
+    let running = Running::with_hook(&host, &disk, Point::LastVmExists, move |_| {
+        let _ = sender.send(());
+    });
     running.wait_for("D");
     let files = Files::new();
     files.save(&running.handle, TIMEOUT).unwrap();
@@ -451,15 +476,16 @@ fn a_slow_flush_ends_a_save_and_not_the_vm() {
 
     let files = Files::new();
     host.block_flushes();
+    let begin = Instant::now();
     for _ in 0..2 {
-        save_too_late(&files, &running.handle);
+        save_too_late(&files, &running.handle, begin);
         // The thread of the disk can be later than the limit.
         wait_until("the flush", || host.lock().blocked == 1);
     }
     assert_eq!(running.handle.reset(), Ok(1));
     // As with I/O of the guest, the old VM exists until the end of the flush, and there is no new
     // one before that. The flush is too late to be an error of a save, but not of the disk.
-    thread::sleep(Duration::from_millis(100));
+    waits.recv_timeout(TIMEOUT).expect("the machine waits");
     assert_eq!(running.view.creations.lock().unwrap().len(), 1);
     assert_eq!(host.lock().calls, []);
     host.lock().flush_errors.push_back(libc::EIO);
@@ -467,6 +493,79 @@ fn a_slow_flush_ends_a_save_and_not_the_vm() {
     running.wait_for("DF");
     assert!(disk.flush_error().is_some());
     assert_written_once(&host);
+    running.end();
+}
+
+/// The operator learns which device does not end, as with I/O of the guest, and can try again.
+#[test]
+fn a_reset_that_waits_too_long_for_a_flush_names_the_disk() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let (mut config, view) = with_disk(&host, &host.disk(options()));
+    let (sender, events) = channel();
+    config.on_event = Box::new(move |_, event| {
+        let _ = sender.send(event);
+    });
+    let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    machine.leave_timeout = Duration::from_millis(1);
+    let running = Running::with(machine, view, Point::Begun, |_| {});
+    running.wait_for("D");
+    host.block_flushes();
+    save_too_late(&Files::new(), &running.handle, Instant::now());
+    wait_until("the flush", || host.lock().blocked == 1);
+    assert_eq!(running.handle.reset(), Ok(1));
+    let (mut machine, result) = running.result.recv_timeout(TIMEOUT).unwrap();
+    let is_disk =
+        |error: &_| matches!(error, MachineError::IoNotFinished { slots } if *slots == [SLOT]);
+    let error = result.unwrap_err();
+    assert!(is_disk(&error), "{error}");
+    assert!(
+        events
+            .try_iter()
+            .any(|event| event == Event::IoNotFinished { slot: SLOT })
+    );
+    let error = machine.wait_until_unused(Duration::ZERO).unwrap_err();
+    assert!(is_disk(&error), "{error}");
+    host.unblock();
+    machine.wait_until_unused(TIMEOUT).unwrap();
+}
+
+/// The flush has no result, but the VM has not ended.
+#[test]
+fn a_panic_during_a_flush_ends_a_save_and_not_the_vm() {
+    let host = FakeHost::new(DIRECT);
+    let running = Running::new(&host, &host.disk(options()));
+    running.wait_for("D");
+    host.lock().flush_panics = true;
+    let files = Files::new();
+    let error = files.save(&running.handle, TIMEOUT).unwrap_err();
+    assert!(
+        matches!(error, SaveError::Flush { slot: SLOT, .. }),
+        "{error}"
+    );
+    assert_continues(&files, &running.handle);
+    // Nobody can flush the disk any more (D-36), so no later save may succeed.
+    let again = Files::new().save(&running.handle, Duration::from_millis(200));
+    assert!(again.is_err());
+    running.end();
+}
+
+/// The limit of a save is for everything together.
+#[test]
+fn a_flush_has_the_deadline_of_its_save() {
+    let host = FakeHost::new(DIRECT);
+    let running = Running::new(&host, &host.disk(options()));
+    running.wait_for("D");
+    let before = Instant::now();
+    let paused = Arc::new(Mutex::new(None));
+    let for_hook = Arc::clone(&paused);
+    hook::set(Point::VcpusPaused, move || {
+        *for_hook.lock().unwrap() = Some(Instant::now());
+    });
+    Files::new().save(&running.handle, TIMEOUT).unwrap();
+    let paused = paused.lock().unwrap().expect("the save has paused the VM");
+    let deadline = LAST_FLUSH.get().expect("there was a flush with a limit");
+    assert!((before + TIMEOUT..=paused + TIMEOUT).contains(&deadline));
     running.end();
 }
 

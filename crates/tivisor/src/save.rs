@@ -158,6 +158,9 @@ pub enum SaveError {
     /// From now on, all flushes of the guest fail
     /// ([`Disk::flush_error`](crate::virtio::Disk::flush_error)). The VM can be saved again, and
     /// the saved state then has this failure too.
+    ///
+    /// This is also the error if the thread that flushed has panicked, which is a defect of the
+    /// VMM. Then all later flushes of the disk wait until the VM ends, and no later save succeeds.
     Flush {
         /// The PCI slot of the disk.
         slot: u8,

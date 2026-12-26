@@ -1136,6 +1136,10 @@ impl Backend for Blk {
         self.pool.start(Job::Flush(Flush { work, done }));
     }
 
+    fn give_up_waiting(&mut self) {
+        self.pool.put_back_waiting();
+    }
+
     fn reset(&mut self) {
         self.durable = true;
         // The failed requests are gone.

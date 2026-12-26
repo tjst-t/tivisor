@@ -61,6 +61,8 @@ pub(crate) struct Medium {
     /// The errors of the next calls, except for flushes. `None` for success.
     errors: VecDeque<Option<libc::c_int>>,
     pub(crate) flush_errors: VecDeque<libc::c_int>,
+    /// The next flush does not return, because of a bug.
+    pub(crate) flush_panics: bool,
     /// Error of every write until the operator removes the reason.
     pub(crate) full: bool,
     /// Most bytes for one call.
@@ -97,6 +99,7 @@ impl FakeHost {
                 passes: 0,
                 errors: VecDeque::new(),
                 flush_errors: VecDeque::new(),
+                flush_panics: false,
                 full: false,
                 longest: usize::MAX,
                 writes: 0,
@@ -262,6 +265,10 @@ impl Storage for FakeHost {
         // Not what is written while this waits.
         let mut content = self.lock().content.clone();
         let mut medium = self.enter(Call::Flush)?;
+        assert!(
+            !std::mem::take(&mut medium.flush_panics),
+            "expected in a test"
+        );
         for place in medium.lost.clone() {
             content[place.clone()].copy_from_slice(&medium.durable[place]);
         }

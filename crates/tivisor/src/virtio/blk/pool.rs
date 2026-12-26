@@ -57,6 +57,15 @@ impl FlushUser {
     }
 }
 
+/// Puts back those that are requests.
+fn put_back_requests(users: Vec<FlushUser>) {
+    for user in users {
+        if let FlushUser::Request(io) = user {
+            io.put_back(Written::Unknown);
+        }
+    }
+}
+
 /// What a request becomes.
 pub(super) enum End {
     /// The guest gets the result, with this length.
@@ -95,11 +104,11 @@ struct State {
     closing: bool,
 }
 
-struct Shared {
+pub(super) struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     /// Threads that have a job or will get one.
-    busy: AtomicUsize,
+    pub(super) busy: AtomicUsize,
 }
 
 impl Shared {
@@ -163,10 +172,31 @@ impl Shared {
             drop(state);
             return self.flush(user, work);
         }
-        state.need_flush.push(user);
+        // With the lock, so that [`Self::put_back_waiting`] finds it if somebody waits later.
+        let put_back = match user {
+            FlushUser::Request(io) if io.is_waited_for() => Some(io),
+            user => {
+                state.need_flush.push(user);
+                None
+            }
+        };
         drop(state);
         self.release();
-        work.thread_is_free();
+        match put_back {
+            Some(io) => io.put_back(Written::Unknown),
+            None => work.thread_is_free(),
+        }
+    }
+
+    /// Puts back the requests that need the next flush, because somebody waits for the end of
+    /// the I/O. The kernel does not have them, but the flush before theirs can take any time.
+    fn put_back_waiting(&self) {
+        let is_request = |user: &mut FlushUser| matches!(user, FlushUser::Request(_));
+        let requests: Vec<_> = {
+            let mut state = self.lock();
+            state.need_flush.extract_if(.., is_request).collect()
+        };
+        put_back_requests(requests);
     }
 
     /// Flushes for a user, and then for those that came in the meantime, until there are no
@@ -213,8 +243,16 @@ impl Shared {
                     }
                 }
             }
-            // They have waited for the flush of others, and could not go back until now.
+            // They have waited for the flush of others, and only a reset or something similar
+            // could put them back until now.
             continues = FlushUser::continue_all(&users);
+            // Somebody can have begun to wait since they were taken. The flush of a save goes on
+            // without them.
+            if users.iter().any(|user| matches!(user, FlushUser::Save(_))) {
+                let is_waited_for = |user: &mut FlushUser| matches!(user, FlushUser::Request(io) if io.is_waited_for());
+                let requests: Vec<_> = users.extract_if(.., is_waited_for).collect();
+                put_back_requests(requests);
+            }
         }
     }
 }
@@ -231,7 +269,7 @@ struct Kept {
 ///
 /// The drop does not wait for I/O (D-37). Threads that still wait for the kernel end after
 /// that. Until then they keep the VM.
-pub(super) struct Pool(Arc<Shared>);
+pub(super) struct Pool(pub(super) Arc<Shared>);
 
 impl Pool {
     /// The threads can only make the system calls in `allowed`. There are [`THREADS`], except in
@@ -281,6 +319,11 @@ impl Pool {
         self.0.lock().need_flush.len()
     }
 
+    /// As [`Shared::put_back_waiting`].
+    pub(super) fn put_back_waiting(&self) {
+        self.0.put_back_waiting();
+    }
+
     /// Passes a job to a thread. One must be free.
     pub(super) fn start(&self, job: Job) {
         debug_assert!(self.has_free_thread());
@@ -319,8 +362,10 @@ impl Drop for Pool {
         for user in not_begun.chain(need_flush) {
             match user {
                 FlushUser::Request(io) => io.put_back(Written::Unknown),
-                // Whoever waits for it learns that the VM has ended.
-                FlushUser::Save(flush) => drop(flush),
+                FlushUser::Save(Flush { work, done }) => {
+                    drop(work);
+                    done.vm_ended();
+                }
             }
         }
     }

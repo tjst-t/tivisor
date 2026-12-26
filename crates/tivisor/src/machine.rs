@@ -316,7 +316,8 @@ pub enum MachineError {
     /// turned its power off.
     NotEnded(NotEnded),
     /// I/O of the last VM did not finish in time. It could still write to the RAM or to a
-    /// disk, so there must not be another VM, and nobody else may use the disks (S-R1, D-37).
+    /// disk, so there must not be another VM, and nobody else may use the disks (S-R1, D-37). This
+    /// can also be a flush for a save or the change of a tap.
     IoNotFinished {
         /// The PCI slots of the devices.
         slots: Vec<u8>,
@@ -2383,9 +2384,17 @@ impl Machine {
         };
         let mut is_reported = false;
         loop {
+            let is_gone = || {
+                let is_gone = last.is_gone();
+                #[cfg(test)]
+                if !is_gone {
+                    tests::hook::reach(tests::hook::Point::LastVmExists);
+                }
+                is_gone
+            };
             let wait = self
                 .shared
-                .wait_until_gone(|| last.is_gone(), self.leave_timeout, true);
+                .wait_until_gone(is_gone, self.leave_timeout, true);
             match wait {
                 Wait::Gone => break,
                 Wait::Ended => return Ok(false),

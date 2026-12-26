@@ -175,7 +175,7 @@ impl PciLayout {
     pub(crate) fn stop_functions(&self, work: &mut HostWork) {
         for (slot, function) in self.root.functions() {
             let io = work.wait_for_io(slot);
-            function.bus_master_disabled(&mut work.operations, io);
+            function.vm_ended(&mut work.operations, io);
         }
     }
 

@@ -106,6 +106,11 @@ impl Devices {
         Self(root.map(Arc::downgrade))
     }
 
+    /// Whether the VM has ended. This takes no reference, which could delay the end.
+    fn are_gone(&self) -> bool {
+        self.0.as_ref().is_some_and(|root| root.strong_count() == 0)
+    }
+
     /// Stops all devices, and waits until their I/O has ended. The vCPUs must be paused.
     ///
     /// Afterwards no device accesses RAM or sends an interrupt, and all interrupts from before
@@ -333,6 +338,8 @@ impl StoppedDevices {
     ///
     /// A disk whose flush has failed before is no error, because the saved state tells that.
     pub(crate) fn flush(&self, limit: &Limit<'_>) -> Result<(), NotFlushed> {
+        #[cfg(test)]
+        tests::LAST_FLUSH.set(limit.deadline());
         let (sender, results) = mpsc::channel();
         let mut waiting = BTreeSet::new();
         self.devices.for_each(|slot, function| {
@@ -344,7 +351,11 @@ impl StoppedDevices {
             FlushResult::Flushed => Ok(()),
             // At once, so that the guest does not wait for the other disks.
             FlushResult::Failed(error) => Err(NotFlushed::Failed { slot, error }),
-            FlushResult::Gone => Err(NotStopped::Ended.into()),
+            FlushResult::Lost if !self.devices.are_gone() => Err(NotFlushed::Failed {
+                slot,
+                error: "the device has lost the result of the flush".to_owned(),
+            }),
+            FlushResult::Lost | FlushResult::Ended => Err(NotStopped::Ended.into()),
         };
         self.devices.wait_for_all(waiting, &results, limit, check)
     }
@@ -374,13 +385,20 @@ impl Drop for StoppedDevices {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Mutex, OnceLock};
+
+    use std::cell::Cell;
 
     use super::*;
     use crate::bus::ConfigChange;
     use crate::config_space::{ConfigSpace, Decoding, Identity};
     use crate::host_work::IoCompletion;
+
+    thread_local! {
+        /// The deadline of the last flush for a save on this thread.
+        pub(crate) static LAST_FLUSH: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
 
     /// A device that asks somebody else to stop all devices while it continues.
     #[derive(Default)]
@@ -476,7 +494,8 @@ mod tests {
             let mut devices = Devices::new(Some(&root));
             let stopped = devices.stop(Duration::MAX).unwrap();
             let expected = if is_broken {
-                Err(NotFlushed::NotStopped(NotStopped::Ended))
+                let error = "the device has lost the result of the flush".to_owned();
+                Err(NotFlushed::Failed { slot: 2, error })
             } else {
                 Ok(())
             };

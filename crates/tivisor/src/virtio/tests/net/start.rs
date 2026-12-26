@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::devices::NotStopped;
+use crate::host_work::HostWork;
+use crate::pci::PciFunction as _;
 
 const ALL: Offloads = Offloads::ALL;
 const NONE: Offloads = Offloads {
@@ -365,6 +367,23 @@ fn the_change_of_an_ended_vm_does_not_affect_the_next_one() {
     assert_works(&mut driver);
     // Once more, because the thread of the old VM has ended now.
     assert_eq!(settings(&tap), [ALL, NONE]);
+}
+
+/// Whoever creates the next VM has to wait, and tells the operator for which device.
+#[test]
+fn the_end_of_the_vm_counts_the_change_as_unfinished() {
+    let (nic, tap) = nic();
+    let (machine, _) = machine(&nic);
+    let busy = tap.busy.lock().unwrap();
+    let _driver = begin(&machine, &tap, EVERYTHING);
+    let mut work = HostWork::without_control();
+    let io = work.wait_for_io(SLOT);
+    machine.functions[0].vm_ended(&mut work.operations, io);
+    // Also without the device.
+    machine.end();
+    assert!(!work.io[0].is_done());
+    drop(busy);
+    wait_until("the end of the change", || work.io[0].is_done());
 }
 
 /// The network never makes a pause, so the tap is never empty.

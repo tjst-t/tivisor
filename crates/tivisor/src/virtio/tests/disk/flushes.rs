@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::devices::{NotFlushed, NotStopped, StoppedDevices};
+use crate::host_work::HostWork;
 use crate::limit::Limit;
+use crate::pci::PciFunction as _;
 
 const LOST: &str = "an earlier flush of the disk has failed: ";
 
@@ -546,4 +548,134 @@ fn the_vm_can_end_during_a_flush_for_a_save() {
     host.unblock();
     wait_until("the end of the VM", || log.upgrade().is_none());
     assert!(file.upgrade().is_none());
+}
+
+/// A flush of the guest that waits for one that a save has given up does not use the RAM either. It
+/// goes back to its queue, and the guest gets no result for it. A failure of the old flush is not
+/// forgotten: it is also the result of whatever the guest asks for later.
+#[test]
+fn nobody_waits_for_requests_that_wait_for_a_flush() {
+    for error in [None, Some(libc::EIO)] {
+        for resets in [false, true] {
+            for features in [FLUSH_FEATURE, 0] {
+                println!("{error:?} {resets} {features}");
+                let host = FakeHost::new(DIRECT);
+                let _unblock = unblock_at_the_end(&host);
+                let disk = host.disk(options());
+                let (machine, mut devices) = machine(&[&disk]);
+                let mut driver = Driver::new(machine.first(), features);
+                give_up_a_flush(&host, &mut devices);
+                driver.send(0, FLUSH, 0, &[]);
+                driver.send(1, WRITE, 0, &[1; 512]);
+                // The write of this guest is durable, so it waits too.
+                let waiting = if features == 0 { 2 } else { 1 };
+                if features != 0 {
+                    assert_eq!(driver.wait(), (1, OK, 1));
+                }
+                let used = driver.queue.used_index();
+                wait_until("the write", || {
+                    host.lock().calls.contains(&Call::Write(0, 512))
+                });
+                let io = machine.functions[0].io_for_test();
+                assert!(io.has_io());
+
+                // These return after the end of all I/O.
+                if resets {
+                    machine.first().reset();
+                } else {
+                    machine.first().config_write(COMMAND, MEMORY);
+                }
+                assert!(!io.has_io());
+                assert_eq!(host.lock().blocked, 1);
+                assert_eq!(driver.queue.used_index(), used);
+                assert_eq!(driver.status(0), 0xaa);
+                if features == 0 {
+                    assert_eq!(driver.status(1), 0xaa);
+                }
+
+                // The requests that went back begin again, but not those from before a reset.
+                if resets {
+                    driver = Driver::new(machine.first(), features);
+                    driver.send(0, FLUSH, 0, &[]);
+                    driver.send(1, WRITE, 0, &[1; 512]);
+                    if features != 0 {
+                        assert_eq!(driver.wait(), (1, OK, 1));
+                    }
+                } else {
+                    machine.first().enable_pci();
+                }
+                host.lock().flush_errors.extend(error);
+                host.unblock();
+                let status = if error.is_some() { IO_ERROR } else { OK };
+                for _ in 0..waiting {
+                    assert_eq!(driver.wait().1, status);
+                }
+                assert_eq!(disk.flush_error().is_some(), error.is_some());
+                let flushes = host.calls().iter().filter(|&&c| c == Call::Flush).count();
+                assert!(if error.is_some() {
+                    flushes == 1
+                } else {
+                    flushes > 1
+                });
+                let is_durable = host.durable()[..512] == [1; 512];
+                assert_eq!(is_durable, error.is_none());
+            }
+        }
+    }
+}
+
+/// Requests can begin to wait for the flush after somebody has begun to wait for them.
+#[test]
+fn a_request_goes_back_if_somebody_waits_already() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let (machine, mut devices) = machine(&[&host.disk(options())]);
+    let mut driver = Driver::new(machine.first(), 0);
+    give_up_a_flush(&host, &mut devices);
+    host.block();
+    driver.send(0, WRITE, 0, &[1; 512]);
+    wait_until("the write", || host.lock().blocked == 2);
+    std::thread::scope(|scope| {
+        let turn_off = scope.spawn(|| machine.first().config_write(COMMAND, MEMORY));
+        wait_until("the bus master", || {
+            machine.functions[0].io_for_test().is_waited_for()
+        });
+        host.block_flushes();
+        turn_off.join().unwrap();
+    });
+    assert_eq!(host.lock().blocked, 1);
+    assert_eq!(driver.queue.used_index(), 0);
+    machine.first().enable_pci();
+    host.unblock();
+    assert_eq!(driver.wait(), (0, OK, 1));
+}
+
+/// Whoever creates the next VM has to wait, and tells the operator for which device.
+#[test]
+fn the_end_of_the_vm_counts_a_flush_for_a_save_as_unfinished() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let (machine, mut devices) = machine(&[&host.disk(options())]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    give_up_a_flush(&host, &mut devices);
+    driver.send(0, FLUSH, 0, &[]);
+    let mut work = HostWork::without_control();
+    let device = &machine.functions[0];
+    let io = work.wait_for_io(SLOT);
+    device.vm_ended(&mut work.operations, io);
+    // Only the flush is left, and no request of the guest.
+    // A thread can still have taken it only now.
+    wait_until("the request", || !device.io_for_test().has_io());
+    assert!(!work.io[0].is_done());
+
+    // No other work begins, because nobody would know about it.
+    let for_stop = Arc::clone(&host);
+    let unblock = move || for_stop.unblock();
+    // The stop comes first, so that it has to wait for the flush.
+    device.io_for_test().before_next_look_for_test(unblock);
+    let stopping = devices.stop(TIMEOUT);
+    wait_until("the end of the flush", || work.io[0].is_done());
+    let ended = Err(NotFlushed::NotStopped(NotStopped::Ended));
+    assert_eq!(flush(&stopping.unwrap(), TIMEOUT), ended);
+    assert_eq!(host.calls(), [Call::Flush]);
 }

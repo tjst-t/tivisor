@@ -19,6 +19,9 @@ pub(in crate::machine) enum Point {
     Resumed,
     /// It is decided that the machine ends, and the RAM still exists.
     Over,
+    /// There must be no VM yet, because something of the last one is left. The machine has looked
+    /// at least once and will look again.
+    LastVmExists,
     /// The state says that the VM runs, but [`Event::Started`](crate::control::Event::Started) was
     /// not sent yet.
     Starting,
