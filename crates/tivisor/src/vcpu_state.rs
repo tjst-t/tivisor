@@ -33,7 +33,8 @@
 //! - The CPUID belongs to the configuration of the VM, and the TSC to its clocks
 //!   ([`crate::clock`]).
 //!
-//! A state that comes from a file is not trusted. KVM refuses some wrong values, but it
+//! A state that comes from a file is not trusted. `efer.rs` checks EFER with the CPUID of the
+//! guest, so that this does not depend on the host. KVM refuses other wrong values, but it
 //! ignores or changes others without an error. [`TimedVcpus::finish`] therefore reads
 //! everything again, and fails if anything differs. Only these values are not compared,
 //! because they change with the time or KVM calculates them: what is left of the timer of
@@ -62,6 +63,7 @@ use crate::saved::format::record;
 use crate::vcpu::Vcpu;
 use crate::vm::VmError;
 
+mod efer;
 mod lapic;
 mod msrs;
 
@@ -110,6 +112,8 @@ pub enum StateError {
     },
     /// This item has a form that is not known.
     Unknown(&'static str),
+    /// The CPUID of the guest does not allow these bits of EFER.
+    UnusableEfer(u64),
     /// No vCPU can have these two items together.
     Conflict(&'static str, &'static str),
     /// KVM did not keep the value of this item.
@@ -153,6 +157,12 @@ impl fmt::Display for StateError {
                 )
             }
             Self::Unknown(item) => write!(f, "the form of this item is unknown: {item}"),
+            Self::UnusableEfer(bits) => {
+                write!(
+                    f,
+                    "the CPUID of the guest does not allow these bits of EFER: {bits:#x}"
+                )
+            }
             Self::Conflict(one, other) => write!(f, "the {one} contradicts the {other}"),
             Self::Changed(item) => write!(f, "KVM does not keep the value of this item: {item}"),
             Self::ChangedMsr(index) => write!(f, "KVM does not keep the value of MSR {index:#x}"),
@@ -386,6 +396,7 @@ impl Vcpu {
         lapic.move_timer_to_clocks(tsc_deadline, known, since, until_clocks, lapic_is_enabled);
         // The state was changed, and a mistake should show while the VM still exists.
         check_items(&state)?;
+        self.msrs().check_efer(&state.special)?;
         Ok(StateAtClocks {
             vm: known.vm,
             moment: clocks.id(),
@@ -649,6 +660,8 @@ struct PreparedVcpu {
 }
 
 /// Fails if the items contradict each other. A state that was read from a VM never does.
+///
+/// EFER needs the CPUID of the guest, so [`MsrList::check_efer`] checks it.
 fn check_items(state: &VcpuState) -> Result<(), StateError> {
     check_mp_state(state.mp_state)?;
     check_events(&state.events)?;
@@ -683,6 +696,7 @@ fn prepare(vcpu: Vcpu, mut state: VcpuState) -> Result<PreparedVcpu, StateError>
         });
     }
     check_items(&state)?;
+    vcpu.msrs().check_efer(&state.special)?;
     let sorted = vcpu.msrs().sort(&state.msrs)?;
     state.msrs = sorted.msrs;
     vcpu.msrs().check_capabilities(&state.msrs)?;
@@ -1031,6 +1045,7 @@ mod tests {
     use crate::clock::read_clocks;
     use crate::control::Control;
     use crate::host::Host;
+    use crate::saved::VcpuConfiguration;
     use crate::topology::Topology;
     use crate::vcpu::{ExitReason, Stop};
     use crate::vm::{Vm, VmBuilder};
@@ -1267,6 +1282,36 @@ mod tests {
         let moment = read_clocks(&vm, &[wrong]).1;
         let conflict = StateError::Conflict("count of the timer", "initial count");
         assert_eq!(vcpu.state_since(&moment).err(), Some(conflict));
+    }
+
+    /// The save has the same check as the restore, while the VM still exists.
+    #[test]
+    fn a_bit_of_efer_that_the_guest_cannot_have_is_an_error_of_the_save() {
+        const NXE: u64 = 1 << 11;
+        const NX: u32 = 1 << 20;
+        let cpuid = {
+            let vcpu = vm().create_vcpus().unwrap().remove(0);
+            vcpu.fd().get_cpuid2(KVM_MAX_CPUID_ENTRIES).unwrap()
+        };
+        let mut without_nx = cpuid.clone();
+        let mut leaves = without_nx.as_mut_slice().iter_mut();
+        leaves.find(|l| l.function == 0x8000_0001).unwrap().edx &= !NX;
+        for (shown, expected) in [
+            (&cpuid, None),
+            (&without_nx, Some(StateError::UnusableEfer(NXE))),
+        ] {
+            let vm = vm();
+            let shown = VcpuConfiguration::new(shown);
+            let NewVcpus(vcpus) = vm.create_saved_vcpus(&[shown]).unwrap();
+            let vcpu = &vcpus[0];
+            // Stands for a KVM that lets the guest set too much.
+            vcpu.fd().set_cpuid2(&cpuid).unwrap();
+            let mut special = special_registers(vcpu.fd()).unwrap();
+            special.efer |= NXE;
+            set_special_registers(vcpu.fd(), &special).unwrap();
+            let clocks = vm.clocks(vec![vcpu.clock().unwrap()]).unwrap().1;
+            assert_eq!(vcpu.state_since(&clocks).err(), expected);
+        }
     }
 
     /// The timer can have ended at any time since the LAPIC was read for the first time, or

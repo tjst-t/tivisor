@@ -311,6 +311,48 @@ fn enter_long_mode(vm: &Vm, r: &mut Registers) {
     r.special.cs.l = 1;
 }
 
+/// EFER is compared with CR0, CR4 and the CPUID, which must not refuse what a guest can do.
+#[test]
+fn every_mode_can_be_restored() {
+    const PE: u64 = 1;
+    const PG: u64 = 1 << 31;
+    const PAE: u64 = 1 << 5;
+    const LME: u64 = 1 << 8;
+    const LMA: u64 = 1 << 10;
+    for (mode, cr0, cr4, efer, l) in [
+        ("real mode", 0, 0, 0, 0),
+        ("real mode, long mode enabled", 0, 0, LME, 0),
+        ("protected mode", PE, 0, 0, 0),
+        ("protected mode, long mode enabled", PE, 0, LME, 0),
+        ("protected mode, everything but paging", PE, PAE, LME, 0),
+        ("32-bit paging", PE | PG, 0, 0, 0),
+        ("PAE paging", PE | PG, PAE, 0, 0),
+        ("compatibility mode", PE | PG, PAE, LME | LMA, 0),
+        ("64-bit mode", PE | PG, PAE, LME | LMA, 1),
+    ] {
+        // SCE and NXE.
+        for features in [0, 1, 1 << 11, 1 << 11 | 1] {
+            let vm = vm(1);
+            let vcpu = &mut vm.create_vcpus().unwrap()[0];
+            let mut r = vcpu.registers().unwrap();
+            r.special.cr0 = r.special.cr0 & !(PE | PG) | cr0;
+            r.special.cr3 = 0x4000;
+            r.special.cr4 = cr4;
+            r.special.efer = efer | features;
+            r.special.cs.l = l;
+            vcpu.set_registers(&r).unwrap();
+            // Saving checks the state too.
+            let clock = vcpu.clock().unwrap();
+            let (_, moment) = vm.clocks(vec![clock]).unwrap();
+            let state = vcpu.state_since(&moment).unwrap().into_state();
+            assert_eq!(state.special.efer, efer | features, "{mode}");
+            assert_eq!(state.special.cr0 & (PE | PG), cr0, "{mode}");
+            assert_eq!(state.special.cs.l, l, "{mode}");
+            restore(&vm, &[state]);
+        }
+    }
+}
+
 /// Tells the test when the guest writes to `STOP_PORT`, but does not stop it.
 struct Notify(Mutex<mpsc::Sender<()>>);
 

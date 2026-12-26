@@ -1010,8 +1010,29 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
         (
             "an unknown bit in EFER",
             Prepare,
-            vcpu_error!(StateError::Kvm { .. }),
+            vcpu_error!(StateError::UnusableEfer(0x8000_0000_0000_0000)),
             |state, _| vcpu(state).special.efer |= 1 << 63,
+        ),
+        (
+            "a bit of EFER that the CPUID does not show",
+            Prepare,
+            vcpu_error!(StateError::UnusableEfer(0x800)),
+            |state, _| {
+                leaf(state, 0x8000_0001).edx &= !(1 << 20);
+                vcpu(state).special.efer |= 1 << 11;
+            },
+        ),
+        (
+            "paging in EFER only",
+            Prepare,
+            vcpu_error!(StateError::Conflict("LMA bit of EFER", _)),
+            |state, _| vcpu(state).special.cr0 &= !(1 << 31),
+        ),
+        (
+            "long mode without PAE",
+            Prepare,
+            vcpu_error!(StateError::Conflict("LMA bit of EFER", "CR4")),
+            |state, _| vcpu(state).special.cr4 &= !(1 << 5),
         ),
         (
             "XCR0 without x87",
@@ -1211,6 +1232,51 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every host refuses the same bits, before the guest can run.
+#[test]
+fn bits_of_efer_are_refused_without_their_feature() {
+    let files = Files::in_memory();
+    let (state, _) = save_small(1, &files);
+    // LME and LMA are on.
+    let efer = state.contents.vcpus[0].special.efer;
+    assert_eq!(efer, 1 << 10 | 1 << 8);
+    let mut original = state.clone();
+    let is_amd = leaf(&mut original, 0).ebx == u32::from_le_bytes(*b"Auth");
+    for bit in 0..64 {
+        for with_features in [true, false] {
+            let mut state = state.clone();
+            vcpu(&mut state).special.efer ^= 1 << bit;
+            if !with_features {
+                let leaf_1 = leaf(&mut state, 0x8000_0001);
+                leaf_1.edx &= !(1 << 25 | 1 << 20); // FFXSR, NX
+                leaf_1.ecx &= !(1 << 17); // TCE
+                let cpuid = &mut state.contents.configuration.vcpus[0].cpuid;
+                let mut leaves = cpuid.iter_mut();
+                if let Some(leaf_21) = leaves.find(|leaf| leaf.function == 0x8000_0021) {
+                    leaf_21.eax &= !(1 << 8); // Automatic IBRS
+                }
+            }
+            let result = prepare(state, &files.ram, &Output::default());
+            let error = match result {
+                Ok(_) => None,
+                Err(VmNotRestored::Vcpus(RestoreError::Vcpu { error, .. })) => Some(error),
+                Err(e) => panic!("{bit}: {e}"),
+            };
+            let expected = match bit {
+                0 => None,
+                8 | 10 => Some(StateError::Conflict("LMA bit of EFER", "LME bit or CR0")),
+                11 if with_features => None,
+                // Whether a CPU of AMD has these depends on the CPU, and KVM may refuse them too. No
+                // bit of the CPUID offers LMSLE. `efer.rs` tests what they need.
+                13 if is_amd => continue,
+                14 | 15 | 21 if is_amd && with_features => continue,
+                _ => Some(StateError::UnusableEfer(1 << bit)),
+            };
+            assert_eq!(error, expected, "{bit}, {with_features}");
+        }
+    }
 }
 
 /// The checksum at the end of a saved state.

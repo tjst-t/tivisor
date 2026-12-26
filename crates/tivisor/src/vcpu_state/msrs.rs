@@ -32,10 +32,10 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
-use kvm_bindings::{CpuId, Msrs, kvm_msr_entry};
+use kvm_bindings::{CpuId, Msrs, kvm_msr_entry, kvm_sregs2};
 use kvm_ioctls::{Kvm, VcpuFd};
 
-use super::StateError;
+use super::{StateError, efer};
 use crate::saved::format::record;
 
 const TSC: u32 = 0x10;
@@ -196,6 +196,9 @@ pub(crate) struct MsrList {
     not_needed: Vec<RangeInclusive<u32>>,
     /// `ARCH_CAPABILITIES` that a new guest would have here, if it would have the MSR.
     capabilities: Option<u64>,
+    /// The bits of EFER that the guest can have. EFER itself is in the special registers, not in
+    /// this list.
+    usable_efer: u64,
 }
 
 /// The MSRs of a saved state, compared with an [`MsrList`].
@@ -220,7 +223,7 @@ struct Item {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Register {
+pub(super) enum Register {
     Eax,
     Ebx,
     Ecx,
@@ -228,7 +231,7 @@ enum Register {
 }
 
 /// The register of a CPUID leaf, or 0 if the guest does not have the leaf.
-fn cpuid_register(cpuid: &CpuId, function: u32, index: u32, register: Register) -> u32 {
+pub(super) fn cpuid_register(cpuid: &CpuId, function: u32, index: u32, register: Register) -> u32 {
     let mut leaves = cpuid.as_slice().iter();
     let leaf = leaves.find(|l| l.function == function && l.index == index);
     leaf.map_or(0, |l| match register {
@@ -372,12 +375,13 @@ impl MsrList {
         let offers_capabilities = cpuid_register(offered, 7, 0, Register::Edx) >> 29 & 1 == 1;
         let not_needed = NOT_NEEDED.iter().filter(|m| {
             let has_feature = |(leaf, register, number)| bit(leaf, 0, register, number);
-            is_intel(cpuid) && !m.without.is_some_and(has_feature)
+            has_vendor(cpuid, b"GenuineIntel") && !m.without.is_some_and(has_feature)
         });
         Self {
             items,
             not_needed: not_needed.map(|m| m.msrs.clone()).collect(),
             capabilities: offers_capabilities.then_some(*capabilities),
+            usable_efer: efer::usable_bits(cpuid),
         }
     }
 
@@ -434,6 +438,11 @@ impl MsrList {
         msrs.iter().filter(uncertain).copied().collect()
     }
 
+    /// Fails if the guest cannot have this EFER.
+    pub(super) fn check_efer(&self, registers: &kvm_sregs2) -> Result<(), StateError> {
+        efer::check(registers, self.usable_efer)
+    }
+
     /// Fails if the guest expects features in `ARCH_CAPABILITIES` that this host does not have, or
     /// does not know about its weaknesses. KVM accepts every value, and a vCPU whose CPUID lacks
     /// the MSR does not tell what the host has.
@@ -448,15 +457,11 @@ impl MsrList {
     }
 }
 
-fn is_intel(cpuid: &CpuId) -> bool {
-    // The registers have the text in this order.
-    [
-        (Register::Ebx, *b"Genu"),
-        (Register::Edx, *b"ineI"),
-        (Register::Ecx, *b"ntel"),
-    ]
-    .into_iter()
-    .all(|(register, text)| cpuid_register(cpuid, 0, 0, register) == u32::from_le_bytes(text))
+/// `vendor` is as a program finds it, so the registers have its parts in another order.
+pub(super) fn has_vendor(cpuid: &CpuId, vendor: &[u8; 12]) -> bool {
+    let registers = [Register::Ebx, Register::Edx, Register::Ecx];
+    let found = registers.map(|register| cpuid_register(cpuid, 0, 0, register).to_le_bytes());
+    found.as_flattened() == vendor
 }
 
 fn compare_capabilities(saved: u64, host: u64) -> Result<(), StateError> {
@@ -570,6 +575,7 @@ mod tests {
             items,
             not_needed: vec![],
             capabilities: None,
+            usable_efer: 0,
         }
     }
 
