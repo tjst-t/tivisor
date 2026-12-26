@@ -508,7 +508,9 @@ pub enum GuestTime {
         ///
         /// **With more than [`GuestTime::REAL`] allows, the guest can read wrong times.** When Linux
         /// 6.8 missed about 18 minutes or more, `CLOCK_MONOTONIC` was sometimes much too small just
-        /// after the restore, and right again soon (S-T3).
+        /// after the restore, and right again soon (S-T3). The time that the VM was paused before the
+        /// save counts too, but TiVisor does not know it: a guest that was paused for 10 minutes can
+        /// have the problem although it misses less than the limit.
         max: Duration,
     },
 }

@@ -168,7 +168,7 @@ The tests of the disks also need `mke2fs` (package `e2fsprogs`), and a `target` 
 
 Without KVM, the kernel, the firmware or one of these, the affected tests fail; they are never skipped.
 
-Some tests take minutes, so `cargo test` shows them as ignored. This runs all of them, which takes about 40 minutes (hours on a very busy host), and shows the exit code and the time of each part at the end:
+Some tests take minutes, so `cargo test` shows them as ignored. This runs all of them, which takes about 50 minutes (hours on a very busy host), and shows the exit code and the time of each part at the end:
 
 ```sh
 scripts/long-tests.sh          # needs 16 GiB of available memory, and 4 GiB in /tmp

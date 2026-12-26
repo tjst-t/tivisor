@@ -317,11 +317,11 @@ fn the_clocks_of_the_guest_follow_the_real_time() {
         /// Usually much less than a millisecond, but the host can interrupt the restore.
         const LONG: Duration = Duration::from_millis(10);
         let files = Files::in_memory();
-        for vcpus in [1, 4, 255] {
+        // With many vCPUs, it takes about as long as that, so this only finds a mistake that costs much.
+        for (vcpus, long) in [(1, LONG), (4, LONG), (255, 100 * LONG)] {
             let saved = save_small(vcpus, &files);
-            let was_quick = |_| how_far_clocks_are_behind(&saved, &files) < LONG;
-            // With many vCPUs, it takes about as long as the limit.
-            assert!((0..20).any(was_quick) || vcpus == 255, "always slow");
+            let was_quick = |_| how_far_clocks_are_behind(&saved, &files) < long;
+            assert!((0..20).any(was_quick), "{vcpus} vCPUs: always slow");
         }
     });
 }
@@ -351,8 +351,10 @@ fn how_far_clocks_are_behind(saved: &SavedState, files: &Files) -> Duration {
         contents.vcpus.len(),
         guest.saturating_sub(real)
     );
-    // NTP can correct the clock of the host while this runs, by up to 500 ppm.
-    let tolerance = longest / 1000 + Duration::from_micros(10);
+    // NTP can correct the clock of the host while this runs, by up to 500 ppm. The restore reads the
+    // clocks with an error of up to 10 us too.
+    let errors = state.contents.clocks.error + contents.clocks.error;
+    let tolerance = longest / 1000 + Duration::from_micros(10) + Duration::from_nanos(errors);
     assert!(guest <= real + tolerance, "{guest:?} {real:?}");
     assert!(behind <= delay + tolerance, "{behind:?}, delay {delay:?}");
     assert!(delay <= longest);
@@ -758,14 +760,19 @@ fn processes_wake_up_in_time_after_the_longest_usual_advance() {
     });
 }
 
+/// What the processes have seen after a restore.
+struct AfterRestore {
+    /// The steps over the time that the guest has missed.
+    over_all: Vec<Step>,
+    /// The steps that no working clock makes.
+    wrong: Vec<Step>,
+    /// By Linux.
+    printed: String,
+}
+
 /// Saves a guest that reads its clock all the time, and restores it when it has missed so much time.
-/// Each save is restored once. Returns the steps that the processes have seen each time, and what
-/// Linux has printed.
-fn steps_after_restores(
-    clocksource: &str,
-    missed: Duration,
-    times: usize,
-) -> Vec<(Vec<Step>, String)> {
+/// Each save is restored once.
+fn steps_after_restores(clocksource: &str, missed: Duration, times: usize) -> Vec<AfterRestore> {
     let config = |output: &Output, seen: &Arc<Times>| {
         let parameters = format!("{RCU_TASKS} clocksource={clocksource}");
         time_reader::config(LINUX_RAM, &parameters, output, seen)
@@ -786,10 +793,16 @@ fn steps_after_restores(
         let (output, seen) = (Output::default(), Arc::<Times>::default());
         let config = config(&output, &seen);
         let restored = Running::restore(config, state, &files.ram, false, ANY).unwrap();
-        assert!(restored.restored().0.advanced >= missed);
+        let advanced = restored.restored().0.advanced;
+        assert!(advanced >= missed);
         wait_until("all processes read the clock", || seen.have_gone_on(6));
         restored.end();
-        all.push((seen.seen().steps, text(&output, 0)));
+        let (over_all, wrong) = sort_steps(&seen.seen().steps, advanced);
+        all.push(AfterRestore {
+            over_all,
+            wrong,
+            printed: text(&output, 0),
+        });
     }
     running.end();
     let switches = text(&output, 0).matches("Switched to clocksource").count();
@@ -799,22 +812,36 @@ fn steps_after_restores(
 
 fn check_steps(missed: Duration, times: usize) {
     for clocksource in ["tsc", "kvm-clock"] {
-        for (steps, printed) in steps_after_restores(clocksource, missed, times) {
-            assert_no_problems_but_parameters(&printed);
-            let (over_all, mut wrong) = sort_steps(&steps, missed);
+        for after in steps_after_restores(clocksource, missed, times) {
+            assert_no_problems_but_parameters(&after.printed);
+            let AfterRestore {
+                over_all,
+                mut wrong,
+                ..
+            } = after;
             if clocksource == "kvm-clock" {
-                // It is known that this one can go back very little (S-T3).
+                // It is known that this one can go back very little on some hosts (S-T3). It must
+                // not become more without a notice. With another TSC frequency than here, it can be
+                // more, and the test then fails.
                 let little = missed.as_secs().cast_signed() / 2;
-                wrong.retain(|step| step.length() < -little || step.length() > 0);
+                wrong.retain(|step| {
+                    let is_little = (-little..0).contains(&step.length());
+                    if is_little {
+                        println!("known: {step:?} goes back by {} ns", -step.length());
+                    }
+                    !is_little
+                });
             }
-            assert!(wrong.is_empty(), "{clocksource}: {wrong:?} of {steps:?}");
+            assert!(wrong.is_empty(), "{clocksource}: {wrong:?}");
             let mut cpus: Vec<_> = over_all.iter().map(|step| step.cpu).collect();
             cpus.sort_unstable();
-            assert_eq!(cpus, [0, 1, 2, 3], "{clocksource}: {steps:?}");
+            assert_eq!(cpus, [0, 1, 2, 3], "{clocksource}: {over_all:?}");
         }
     }
 }
 
+/// A few restores find an error of Linux only if it comes often. The long test finds more, and
+/// `clock/tests.rs` checks the limit itself. Very small steps of `kvm-clock` are only printed.
 #[test]
 fn the_clock_of_linux_never_goes_back_after_the_longest_usual_advance() {
     unless_the_clock_steps(|| check_steps(LIMIT, 3));
@@ -843,11 +870,11 @@ fn measure_wrong_times_after_long_advances() {
         let missed = Duration::from_secs(missed.parse().unwrap());
         for clocksource in ["tsc", "kvm-clock"] {
             let all = steps_after_restores(clocksource, missed, times);
-            let messages = all.iter().filter(|(_, printed)| !printed.is_empty());
-            for (_, printed) in messages.clone() {
-                println!("  Linux: {}", printed.lines().next().unwrap());
+            let messages = all.iter().filter(|after| !after.printed.is_empty());
+            for after in messages.clone() {
+                println!("  Linux: {}", after.printed.lines().next().unwrap());
             }
-            let wrong = all.iter().map(|(steps, _)| sort_steps(steps, missed).1);
+            let wrong = all.iter().map(|after| &after.wrong);
             let wrong: Vec<_> = wrong.filter(|steps| !steps.is_empty()).collect();
             for steps in &wrong {
                 for step in steps.iter().take(8) {
@@ -855,7 +882,7 @@ fn measure_wrong_times_after_long_advances() {
                 }
                 println!("  --");
             }
-            let steps = || wrong.iter().flatten();
+            let steps = || wrong.iter().copied().flatten();
             let back = steps().filter(|step| step.length() < 0).count();
             let from_kernel = steps().filter(|step| step.is_from_kernel).count();
             println!(

@@ -250,13 +250,18 @@ pub fn config(ram: u64, parameters: &str, output: &Output, times: &Arc<Times>) -
     config
 }
 
-/// Sorts the steps of a guest that has missed this time: those over all of it, of which each process
-/// makes one, and those that no working clock makes. A busy host causes short ones too, which are
-/// left out.
-pub fn sort_steps(steps: &[Step], missed: Duration) -> (Vec<Step>, Vec<Step>) {
+/// Sorts the steps of a guest whose clocks were advanced by this: those over all of it, of which
+/// each process makes one, and those that no working clock makes. A busy host causes short ones too,
+/// which are left out.
+///
+/// Each process only compares the times on its own CPU, and does not read them at the moment of the
+/// restore. So this does not find an error of some milliseconds. `clock.rs` does, for each CPU.
+pub fn sort_steps(steps: &[Step], advanced: Duration) -> (Vec<Step>, Vec<Step>) {
     /// More than a busy host needs, but far less than the error of Linux (S-T3).
     const LATE: i64 = 100_000_000_000;
-    let missed = missed.as_nanos() as i64;
+    // Linux calculates with rounded frequencies, so its clock is a little fast or slow.
+    let tolerance = Duration::from_millis(1) + advanced / 1_000_000;
+    let least = (advanced - tolerance).as_nanos() as i64;
     let steps = steps.iter().filter(|s| !(0..LATE).contains(&s.length()));
-    steps.partition(|s| (missed..missed + LATE).contains(&s.length()))
+    steps.partition(|s| (least..least + LATE).contains(&s.length()))
 }

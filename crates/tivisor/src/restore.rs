@@ -342,8 +342,9 @@ pub struct Restored {
     /// By how much all clocks were advanced. It is 0 without [`GuestTime::Real`].
     pub advanced: Duration,
     /// How long it took from the decision about [`Self::advanced`] until kvmclock was set, or a
-    /// little more. All clocks and timers of the guest are behind the real time by this. It is 0
-    /// without [`GuestTime::Real`].
+    /// little more. All clocks and timers of the guest are behind the real time by this, unless the
+    /// real time was before the save ([`Event::RealTimeWentBack`]). It is 0 without
+    /// [`GuestTime::Real`].
     pub advance_delay: Duration,
     /// The vCPUs that get an interrupt of their timer at once, although it may not have been due.
     pub timer_interrupts_added: Vec<u32>,
