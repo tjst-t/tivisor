@@ -861,10 +861,10 @@ fn states_with_causes() -> Vec<SerialState> {
     states
 }
 
-/// Handles one interrupt with a driver that looks at the IIR once, in the `way` that is one of
-/// [`ways_to_handle`]. There can be other steps before the driver looks, before or after its first
-/// access, and at the end. Returns `None` if there is no such way, and otherwise whether a cause is
-/// left.
+/// Handles one interrupt with a driver that looks at the IIR once. `choose` gets the number of the
+/// [`ways_to_handle`] it, and returns the index of one. There can be other steps before the driver
+/// looks, before or after its first access, and at the end. Returns `None` if there is no such way,
+/// and otherwise whether a cause is left.
 ///
 /// If the line is still active after that, there must have been an edge since the driver has read
 /// the IIR. Otherwise, no interrupt ever comes again.
@@ -872,7 +872,7 @@ fn handle_one_cause(
     serial: &Serial<Sink>,
     input: &SerialInput,
     state: &SerialState,
-    way: usize,
+    choose: impl FnOnce(usize) -> usize,
     others: [&[Step]; 4],
 ) -> Option<bool> {
     let take = |steps: &[Step]| steps.iter().for_each(|step| step.take(serial, input));
@@ -882,7 +882,7 @@ fn handle_one_cause(
     let handled = edges();
     let iir = read(serial, 2);
     let ways = ways_to_handle(serial, iir);
-    let actions = ways.get(way)?;
+    let actions = ways.get(choose(ways.len()))?;
     take(others[1]);
     // Otherwise, the driver would not reach the registers that it wants.
     write(serial, 3, 0);
@@ -912,7 +912,7 @@ fn an_interrupt_follows_for_every_cause_that_is_left() {
             let mut others = [&[][..]; 4];
             others[place] = step;
             let ways =
-                (0..).map_while(|way| handle_one_cause(&serial, &input, &state, way, others));
+                (0..).map_while(|way| handle_one_cause(&serial, &input, &state, |_| way, others));
             left += ways.filter(|is_left| *is_left).count();
         }
         output.try_iter().for_each(drop);
@@ -927,7 +927,7 @@ fn an_interrupt_follows_after_any_order_of_accesses() {
     let input = fast_input();
     serial.connect(&input);
     let (all, states) = (Step::all(), states_with_causes());
-    let mut left = 0;
+    let (mut checked, mut left) = (0, 0);
     for seed in 0..100_000 {
         let mut random = random_numbers(seed);
         let mut below = |limit: usize| (random() >> 16) as usize % limit;
@@ -935,10 +935,12 @@ fn an_interrupt_follows_after_any_order_of_accesses() {
         let others = [steps(), steps(), steps(), steps()];
         let others = others.each_ref().map(|steps| &steps[..]);
         let state = &states[below(states.len())];
-        let is_left = handle_one_cause(&serial, &input, state, below(3), others);
+        let is_left = handle_one_cause(&serial, &input, state, below, others);
+        checked += usize::from(is_left.is_some());
         left += usize::from(is_left == Some(true));
         output.try_iter().for_each(drop);
     }
+    assert_eq!(checked, 100_000);
     assert!(left > 10_000, "{left}");
 }
 
