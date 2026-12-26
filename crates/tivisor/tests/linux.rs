@@ -41,7 +41,9 @@ mod stuck;
 mod test_device;
 #[path = "common/wait.rs"]
 mod wait;
-use boot::{cpio, elf, has_no_problems, kernel, program_output};
+use boot::{
+    BAR_VALUES, BARS_WORK, bar_initramfs, cpio, elf, has_no_problems, kernel, program_output,
+};
 use clocks::read_clocks;
 use generation::{RESEEDED, generation_initramfs};
 use test_device::{MsixSerial, TestDevice};
@@ -220,107 +222,6 @@ machine_code!(
     "15: .asciz \"/proc\"",
     "16: .asciz \"proc\"",
     "17: .asciz \"/proc/interrupts\"",
-);
-
-// Enables the device in slot 5, checks the ID in each BAR, and writes to offset 8 of it.
-machine_code!(
-    bar_init,
-    "mov eax, 83", // mkdir
-    "lea rdi, [rip + 12f]",
-    "xor esi, esi",
-    "call 4f",
-    "mov eax, 165", // mount
-    "lea rdi, [rip + 13f]",
-    "lea rsi, [rip + 12f]",
-    "mov rdx, rdi",
-    "xor r10d, r10d",
-    "xor r8d, r8d",
-    "call 4f",
-    "mov eax, 80", // chdir
-    "lea rdi, [rip + 14f]",
-    "call 4f",
-    "lea rdi, [rip + 15f]",
-    "call 3f",
-    "mov edi, eax",
-    "mov eax, 1", // write
-    "lea rsi, [rip + 16f]",
-    "mov edx, 1",
-    "call 4f",
-    "lea rdi, [rip + 17f]",
-    "mov ebx, 0x32323232",
-    "call 7f",
-    "lea rdi, [rip + 19f]",
-    "mov ebx, 0x64646464",
-    "call 7f",
-    // The ports are read and written through the file.
-    "lea rdi, [rip + 18f]",
-    "call 3f",
-    "mov ebx, eax",
-    "push 0",
-    "mov eax, 17", // pread64
-    "mov edi, ebx",
-    "mov rsi, rsp",
-    "mov edx, 4",
-    "xor r10d, r10d",
-    "call 4f",
-    "mov edi, 200",
-    "cmp dword ptr [rsp], 5",
-    "jne 10f",
-    "mov dword ptr [rsp], 0x10101010",
-    "mov eax, 18", // pwrite64
-    "mov edi, ebx",
-    "mov rsi, rsp",
-    "mov edx, 4",
-    "mov r10d, 8",
-    "call 4f",
-    "mov eax, 1",
-    "xor edi, edi",
-    "lea rsi, [rip + 5f]",
-    "mov edx, 20",
-    "call 4f",
-    "8: mov eax, 34", // pause
-    "syscall",
-    "jmp 8b",
-    // Opens the file at `rdi` for reading and writing.
-    "3: mov eax, 2",
-    "mov esi, 2",
-    "jmp 4f",
-    // Maps the file at `rdi`, checks the ID and writes `ebx`.
-    "7: call 3b",
-    "mov r8d, eax",
-    "mov eax, 9", // mmap
-    "xor edi, edi",
-    "mov esi, 4096",
-    "mov edx, 3",
-    "mov r10d, 1",
-    "xor r9d, r9d",
-    "call 4f",
-    "mov edi, 201",
-    "cmp dword ptr [rax], 5",
-    "jne 10f",
-    "mov [rax + 8], ebx",
-    "mov edi, 202",
-    "cmp [rax + 8], ebx",
-    "jne 10f",
-    "ret",
-    // Makes a system call and ends the program if it fails.
-    "4: syscall",
-    "test rax, rax",
-    "js 9f",
-    "ret",
-    "9: neg eax",
-    "mov edi, eax",
-    "10: mov eax, 60", // exit
-    "syscall",
-    "5: .ascii \"TiVisor: BARs work.\\n\"",
-    "12: .asciz \"/sys\"",
-    "13: .asciz \"sysfs\"",
-    "14: .asciz \"/sys/bus/pci/devices/0000:00:05.0\"",
-    "15: .asciz \"enable\"",
-    "16: .ascii \"1\"",
-    "17: .asciz \"resource0\"",
-    "18: .asciz \"resource1\"",
-    "19: .asciz \"resource2\"",
 );
 
 // Prints the time of the clock, sets it to the last second of a February without a leap
@@ -1154,10 +1055,8 @@ fn finds_the_pci_devices(text: &str) {
 
 #[test]
 fn linux_uses_every_kind_of_bar() {
-    let initramfs = cpio("init", &elf(bar_init()));
     let pci = Arc::new(PciAccess::default());
-    let end = "TiVisor: BARs work.\r\n";
-    let text = boot_until(SMALL, &initramfs, COMMAND_LINE, &pci, end);
+    let text = boot_until(SMALL, &bar_initramfs(), COMMAND_LINE, &pci, BARS_WORK);
     let host = Host::open().unwrap();
     let window = AddressMap::direct_boot(256 * MIB, host.guest_address_bits().unwrap());
     let window = window.unwrap().regions().last().unwrap().range;
@@ -1195,9 +1094,7 @@ fn linux_uses_every_kind_of_bar() {
         assert!(!text.contains(problem), "{problem:?} in:\n{text}");
     }
     let device = pci.device.get().unwrap();
-    assert_eq!(device.content(0, 8), 0x3232_3232);
-    assert_eq!(device.content(1, 8), 0x1010_1010);
-    assert_eq!(device.content(2, 8), 0x6464_6464);
+    assert_eq!([0, 1, 2].map(|bar| device.content(bar, 8)), BAR_VALUES);
     // Linux looks for the sizes while the BARs are off, so only enabling the device is a
     // change.
     assert_eq!(pci.updates.load(Ordering::Relaxed), 1);

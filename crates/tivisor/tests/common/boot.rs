@@ -191,6 +191,116 @@ pub fn reboot_initramfs() -> Vec<u8> {
 
 pub const READY: &str = "\r\nTiVisor: ready.\r\n";
 
+// Enables the `TestDevice` in slot 5, checks the ID in each BAR, and writes to offset 8 of it.
+machine_code!(
+    bar_init,
+    "mov eax, 83", // mkdir
+    "lea rdi, [rip + 12f]",
+    "xor esi, esi",
+    "call 4f",
+    "mov eax, 165", // mount
+    "lea rdi, [rip + 13f]",
+    "lea rsi, [rip + 12f]",
+    "mov rdx, rdi",
+    "xor r10d, r10d",
+    "xor r8d, r8d",
+    "call 4f",
+    "mov eax, 80", // chdir
+    "lea rdi, [rip + 14f]",
+    "call 4f",
+    "lea rdi, [rip + 15f]",
+    "call 3f",
+    "mov edi, eax",
+    "mov eax, 1", // write
+    "lea rsi, [rip + 16f]",
+    "mov edx, 1",
+    "call 4f",
+    "lea rdi, [rip + 17f]",
+    "mov ebx, 0x32323232",
+    "call 7f",
+    "lea rdi, [rip + 19f]",
+    "mov ebx, 0x64646464",
+    "call 7f",
+    // The ports are read and written through the file.
+    "lea rdi, [rip + 18f]",
+    "call 3f",
+    "mov ebx, eax",
+    "push 0",
+    "mov eax, 17", // pread64
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 4",
+    "xor r10d, r10d",
+    "call 4f",
+    "mov edi, 200",
+    "cmp dword ptr [rsp], 5",
+    "jne 10f",
+    "mov dword ptr [rsp], 0x10101010",
+    "mov eax, 18", // pwrite64
+    "mov edi, ebx",
+    "mov rsi, rsp",
+    "mov edx, 4",
+    "mov r10d, 8",
+    "call 4f",
+    "mov eax, 1",
+    "xor edi, edi",
+    "lea rsi, [rip + 5f]",
+    "mov edx, 20",
+    "call 4f",
+    "8: mov eax, 34", // pause
+    "syscall",
+    "jmp 8b",
+    // Opens the file at `rdi` for reading and writing.
+    "3: mov eax, 2",
+    "mov esi, 2",
+    "jmp 4f",
+    // Maps the file at `rdi`, checks the ID and writes `ebx`.
+    "7: call 3b",
+    "mov r8d, eax",
+    "mov eax, 9", // mmap
+    "xor edi, edi",
+    "mov esi, 4096",
+    "mov edx, 3",
+    "mov r10d, 1",
+    "xor r9d, r9d",
+    "call 4f",
+    "mov edi, 201",
+    "cmp dword ptr [rax], 5",
+    "jne 10f",
+    "mov [rax + 8], ebx",
+    "mov edi, 202",
+    "cmp [rax + 8], ebx",
+    "jne 10f",
+    "ret",
+    // Makes a system call and ends the program if it fails.
+    "4: syscall",
+    "test rax, rax",
+    "js 9f",
+    "ret",
+    "9: neg eax",
+    "mov edi, eax",
+    "10: mov eax, 60", // exit
+    "syscall",
+    "5: .ascii \"TiVisor: BARs work.\\n\"",
+    "12: .asciz \"/sys\"",
+    "13: .asciz \"sysfs\"",
+    "14: .asciz \"/sys/bus/pci/devices/0000:00:05.0\"",
+    "15: .asciz \"enable\"",
+    "16: .ascii \"1\"",
+    "17: .asciz \"resource0\"",
+    "18: .asciz \"resource1\"",
+    "19: .asciz \"resource2\"",
+);
+
+/// An initramfs whose program uses all BARs of the `TestDevice` in slot 5, prints [`BARS_WORK`] and
+/// waits. It has written [`BAR_VALUES`] to offset 8 of each BAR.
+pub fn bar_initramfs() -> Vec<u8> {
+    cpio("init", &elf(bar_init()))
+}
+
+pub const BARS_WORK: &str = "TiVisor: BARs work.\r\n";
+pub const BAR_VALUES: [u32; 3] = [0x3232_3232, 0x1010_1010, 0x6464_6464];
+
 /// What programs printed, without the messages of the kernel.
 ///
 /// The kernel can print a message at any time, also in the middle of what a program

@@ -1,8 +1,9 @@
 //! Starts VMs from UEFI firmware, and from images that act as if they were firmware.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use tivisor::address_map::RegionKind;
 use tivisor::firmware::Firmware;
 use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
@@ -18,9 +19,16 @@ mod boot;
 mod efi;
 #[path = "common/stuck.rs"]
 mod stuck;
+#[path = "common/pci.rs"]
+#[expect(dead_code, reason = "another test uses the rest")]
+mod test_device;
 #[path = "common/uefi.rs"]
 mod uefi;
-use boot::{READY, has_no_problems, kernel, program_output, reboot_initramfs};
+use boot::{
+    BAR_VALUES, BARS_WORK, READY, bar_initramfs, has_no_problems, kernel, program_output,
+    reboot_initramfs,
+};
+use test_device::TestDevice;
 use uefi::{NO_BOOT_OPTION, Running, disk, empty_disk, firmware};
 
 const MIB: u64 = 1 << 20;
@@ -391,6 +399,18 @@ fn linux_boots(vcpus: u32, ram: u64) {
     }
 }
 
+/// The first and the last address of each range that Linux has printed between these texts.
+fn ranges(boot: &str, before: &str, after: &str) -> Vec<(u64, u64)> {
+    let texts = boot.split(before).skip(1);
+    let texts = texts.filter_map(|text| text.lines().next()?.split_once(after));
+    let number = |text: &str| u64::from_str_radix(text.trim_start().strip_prefix("0x")?, 16).ok();
+    let range = |text: &str| {
+        let (first, last) = text.split_once('-')?;
+        Some((number(first)?, number(last)?))
+    };
+    texts.filter_map(|(text, _)| range(text)).collect()
+}
+
 fn linux_sees_the_machine(boot: &str, vcpus: u32, ram: u64) {
     // Linux does not know the I/O ports of the bridge, because the root has none below 0x1000. This
     // has no effect.
@@ -430,19 +450,9 @@ fn linux_sees_the_machine(boot: &str, vcpus: u32, ram: u64) {
         "0x80000000"
     };
     has(&format!("root bus resource [mem {low}-0xdfffffff window]"));
-    let ranges = |before: &str, after: &str| -> Vec<(u64, u64)> {
-        let texts = boot.split(before).skip(1);
-        let texts = texts.filter_map(|text| text.lines().next()?.split_once(after));
-        let number = |text: &str| u64::from_str_radix(text.strip_prefix("0x")?, 16).ok();
-        let range = |text: &str| {
-            let (first, last) = text.split_once('-')?;
-            Some((number(first)?, number(last)?))
-        };
-        texts.filter_map(|(text, _)| range(text)).collect()
-    };
-    let windows = ranges("root bus resource [mem ", " window]");
+    let windows = ranges(boot, "root bus resource [mem ", " window]");
     assert_eq!(windows.len(), 2, "{boot}");
-    let bars = ranges("BAR 0 [mem ", " 64bit pref]");
+    let bars = ranges(boot, "BAR 0 [mem ", " 64bit pref]");
     assert_eq!(bars.len(), 2, "{boot}");
     for (first, last) in bars {
         assert!(windows[1].0 <= first && last <= windows[1].1, "{boot}");
@@ -459,4 +469,85 @@ fn linux_boots_with_2_vcpus() {
 #[test]
 fn linux_boots_with_4_vcpus_and_ram_above_4_gib() {
     linux_boots(4, 5 << 30);
+}
+
+/// The firmware, the tables for the operating system and the VMM each decide where BARs can be. If
+/// they do not agree, a device does not work, and nobody says why.
+fn linux_uses_the_bars(ram: u64) {
+    let _alone = alone();
+    let linux = disk(|path| {
+        let line = "console=ttyS0 panic=-1";
+        efi::create_linux_disk(path, &kernel(), &bar_initramfs(), line);
+    });
+    let mut config = config_with(firmware_with_order(&[DISK]), 2, ram, vec![(DISK, linux)]);
+    let device = Arc::new(TestDevice::new(5));
+    let function = Arc::clone(&device);
+    let mut add_disk = config.add_devices;
+    config.add_devices = Box::new(move |vm, root, interrupts| {
+        root.add(5, Arc::<TestDevice>::clone(&function))?;
+        add_disk(vm, root, interrupts)
+    });
+    let guest = Running::new(config, create_restricted);
+    guest.wait_for(BARS_WORK, 1);
+    let boot = guest.output.text();
+    guest.end();
+    assert_eq!([0, 1, 2].map(|bar| device.content(bar, 8)), BAR_VALUES);
+
+    let map = Firmware::address_map(&Host::open().unwrap(), ram).unwrap();
+    let windows: Vec<_> = map
+        .regions()
+        .filter(|region| region.kind == RegionKind::PciWindow)
+        .map(|region| (region.range.start(), region.range.end() - 1))
+        .collect();
+    let [low, high] = windows[..] else {
+        panic!("{windows:x?}");
+    };
+    let in_tables = ranges(&boot, "root bus resource [mem ", " window]");
+    assert_eq!(in_tables, windows, "{boot}");
+
+    let text = |bar: &str, after: &str| {
+        let bars = ranges(&boot, &format!("pci 0000:00:05.0: BAR {bar} "), after);
+        let [range] = bars[..] else {
+            panic!("BAR {bar}: {bars:x?} in:\n{boot}");
+        };
+        range
+    };
+    let (bar_32, bar_64) = (text("0 [mem", "]"), text("2 [mem", " 64bit pref]"));
+    println!("RAM {ram:#x}: {bar_32:x?} in {low:x?}, {bar_64:x?} in {high:x?}");
+    // The largest BAR is at the start of what the firmware uses.
+    assert_eq!(bar_32, (low.0, low.0 + 0xfff));
+    assert!(high.0 <= bar_64.0 && bar_64.1 <= high.1, "{boot}");
+    let ports = text("1 [io", "]");
+    assert!(0x1000 <= ports.0 && ports.1 <= 0xffff, "{boot}");
+    // Linux has left them where the firmware had put them.
+    assert!(!boot.contains("]: assigned"), "{boot}");
+    let bridge = "pci 0000:00:1f.0: ";
+    let lines = boot.lines().filter(|line| !line.contains(bridge));
+    has_no_problems(&lines.collect::<Vec<_>>().join("\n"));
+}
+
+#[test]
+fn bars_work_with_2_gib() {
+    linux_uses_the_bars(2 << 30);
+}
+
+#[test]
+fn bars_work_with_a_page_more_than_2_gib() {
+    linux_uses_the_bars((2 << 30) + 0x1000);
+}
+
+/// The RAM ends exactly where the window begins.
+#[test]
+fn bars_work_with_3_gib() {
+    linux_uses_the_bars(3 << 30);
+}
+
+#[test]
+fn bars_work_with_a_page_more_than_3_gib() {
+    linux_uses_the_bars((3 << 30) + 0x1000);
+}
+
+#[test]
+fn bars_work_with_5_gib() {
+    linux_uses_the_bars(5 << 30);
 }
