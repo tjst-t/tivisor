@@ -461,6 +461,28 @@ fn a_change_after_the_decision_has_the_error_of_the_new_state() {
             machine(Running, None),
             "ResumedLate",
         ),
+        // The devices of a saved VM have continued, and then there was no VM after a reset.
+        (
+            RESUME,
+            Paused,
+            Late::ResumeInterrupted,
+            failed(machine(Failed, None)),
+            "ResumeInterrupted",
+        ),
+        (
+            RESUME,
+            Paused,
+            Late::ResumeInterrupted,
+            machine(Running, is_ending),
+            "ResumeInterrupted",
+        ),
+        (
+            RESUME,
+            Prepared,
+            Late::ResumeInterrupted,
+            failed(machine(Ended, None)),
+            "ResumeInterrupted",
+        ),
         (
             RESUME,
             Prepared,
@@ -712,6 +734,8 @@ fn a_request_without_an_effect_can_be_done_later_with_its_id() {
     for (error, is_kept) in [
         (OperationError::TimedOut(LateAnswer::NextVm), false),
         (OperationError::ResumedLate(vec![0]), true),
+        (OperationError::ResumeInterrupted, true),
+        (OperationError::Ended, false),
         (OperationError::WrongThread, true),
     ] {
         let model = Arc::new(Model::new(machine(VmState::Paused, None)));

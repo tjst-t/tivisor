@@ -79,6 +79,27 @@ machine_code!(
     "jmp 2b",
 );
 
+// Prints a character, and turns the power off when the button is pressed.
+machine_code!(
+    power_off_on_button,
+    "mov edx, 0x602",
+    "mov eax, 0x100",
+    "out dx, ax",
+    "mov edx, 0x3f8",
+    "mov al, 0x2e",
+    "out dx, al",
+    "mov edx, 0x600",
+    "1: pause",
+    "in ax, dx",
+    "test ax, 0x100",
+    "jz 1b",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
 impl Directory {
     fn socket(&self) -> PathBuf {
         self.0.join("api")
@@ -1129,8 +1150,7 @@ fn events_for_varlinkctl() -> Result<(), Duration> {
     vmm.descriptors_without_clients();
     let path = socket.to_str().unwrap();
     let subscribe = format!("{VM}.Subscribe");
-    let start = Instant::now();
-    let (has_ended, output) = thread::scope(|scope| {
+    let (has_ended, output, start) = thread::scope(|scope| {
         let arguments = [
             "call",
             "--more",
@@ -1146,6 +1166,7 @@ fn events_for_varlinkctl() -> Result<(), Duration> {
         let (succeeded, _, errors) = varlinkctl(&["call", path, &format!("{VM}.Save"), "{}"]);
         assert!(!succeeded);
         assert!(errors.contains("MethodNotImplemented"), "{errors}");
+        let start = Instant::now();
         let (is_answered, _, errors) =
             varlinkctl(&["call", path, &format!("{VM}.Terminate"), "{}"]);
         // The reply has the same time as the last event, so it can be missing too.
@@ -1154,7 +1175,7 @@ fn events_for_varlinkctl() -> Result<(), Duration> {
         let (succeeded, output, errors) = events.join().unwrap();
         let has_ended = output.contains(r#""kind":"ended""#);
         assert!(succeeded || !has_ended, "{errors}");
-        (has_ended, output)
+        (has_ended, output, start)
     });
     vmm.wait();
     if !has_ended {
@@ -1671,7 +1692,8 @@ fn everything_together_ends_the_process_once() {
 
 /// Repeats a test in which a client has to get the last event. At its end, the process waits only 1
 /// second for the client, and a busy host can need longer. If the event has not come, `attempt`
-/// returns the time from the request for the end, or from before that, until the process has ended.
+/// returns the time from the request for the end until the process has ended. Nothing else may count,
+/// or the check of that time would succeed because of a slow start.
 /// Everything else that is wrong has to fail the test at once.
 #[track_caller]
 fn until_the_end_comes(mut attempt: impl FnMut() -> Result<(), Duration>) {
@@ -1733,13 +1755,24 @@ fn events_until_the_power_is_off() -> Result<(), Duration> {
     let files = Directory::for_sockets();
     let (socket, kernel) = (files.socket(), files.kernel_pipe());
     let mut vmm = Vmm::start(&socket, &kernel);
-    vmm.first_connection();
+    let mut control = vmm.first_connection();
     let mut client = subscribe(&socket);
+    let reader = thread::spawn(move || {
+        let events = all_events(&mut client);
+        (events, client)
+    });
+    vmm.send_kernel(&kernel, power_off_on_button());
+    // The start can take any time, so it does not count.
+    vmm.wait_until("the guest is ready", |vmm| {
+        vmm.printed.load(Ordering::Relaxed) > 0
+    });
     let start = Instant::now();
-    vmm.send_kernel(&kernel, power_off());
-    let events = all_events(&mut client);
+    // The reply has the same time as the last event, so it can be missing too.
+    let _ = call(&mut control, &request(&format!("{VM}.PressPowerButton")));
     assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
-    let mut events = events.ok_or(start.elapsed())?;
+    let took = start.elapsed();
+    let (events, mut client) = reader.join().unwrap();
+    let mut events = events.ok_or(took)?;
     // Warnings depend on the host.
     events.retain(|(_, event)| !event.starts_with(r#""warning""#));
     let expected = [

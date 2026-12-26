@@ -40,6 +40,8 @@ pub(super) enum Failure {
     TimedOut(LateAnswer),
     /// The VM is not paused any more.
     ResumedLate(Vec<u32>),
+    /// The VM had begun to continue, and then it ended or failed.
+    ResumeInterrupted,
     /// The VM was restored, and is gone.
     StartFailed,
     GuestNotReady(NotReady),
@@ -55,7 +57,7 @@ impl Failure {
     pub(super) fn has_no_effect(&self) -> bool {
         !matches!(
             self,
-            Self::ResumedLate(_) | Self::StartFailed | Self::Internal
+            Self::ResumedLate(_) | Self::ResumeInterrupted | Self::StartFailed | Self::Internal
         )
     }
 }
@@ -115,6 +117,7 @@ pub(super) fn failure(
     match error {
         OperationError::TimedOut(answer) => Failure::TimedOut(answer),
         OperationError::ResumedLate(vcpus) => Failure::ResumedLate(vcpus),
+        OperationError::ResumeInterrupted => Failure::ResumeInterrupted,
         // This is never the thread of the VM.
         OperationError::WrongThread => Failure::Internal,
         OperationError::Ended if before.state == "prepared" && has_error => Failure::StartFailed,

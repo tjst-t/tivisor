@@ -1081,12 +1081,68 @@ fn a_reset_after_a_failure_does_not_pause_a_vm_whose_devices_have_continued() {
         handle.reset().unwrap();
     };
     *guest.wishes.on_resume.lock().unwrap() = Some(Box::new(act));
-    assert_eq!(guest.handle.resume(TIMEOUT), Err(OperationError::Ended));
+    // "Ended" would mean that nothing was changed.
+    let interrupted = Err(OperationError::ResumeInterrupted);
+    assert_eq!(guest.handle.resume(TIMEOUT), interrupted);
     assert_eq!(guest.handle.state(), VmState::Failed);
     guest.handle.reset().unwrap();
     guest.assert_works();
     let events = guest.events();
     assert!(!Guest::follow(true, &events), "{events:?}");
+    guest.end();
+}
+
+/// The VM does not go on, but its disk can have changed.
+#[test]
+fn whoever_resumes_a_saved_vm_learns_that_its_devices_have_continued_before_the_end() {
+    let guest = Guest::new();
+    guest.save(&Files::new()).unwrap();
+    let act = |handle: &MachineHandle| assert!(handle.end());
+    *guest.wishes.on_resume.lock().unwrap() = Some(Box::new(act));
+    let interrupted = Err(OperationError::ResumeInterrupted);
+    assert_eq!(guest.handle.resume(TIMEOUT), interrupted);
+    assert_eq!(guest.wishes.resumes.load(SeqCst), 1);
+    assert_requested(&guest.result);
+}
+
+/// The operation belongs to the first call of [`Machine::run`]. As long as it is not over, nobody
+/// can pause the VM of the second one, so the resume cannot end such a pause.
+#[test]
+fn a_resume_has_no_effect_on_a_machine_that_was_started_again() {
+    let guest = Guest::with_run(
+        // The devices of the last VM can take as long as they want.
+        |machine| machine.leave_timeout = Duration::MAX,
+        |mut machine| {
+            let (sender, result) = mpsc::channel();
+            thread::spawn(move || {
+                for _ in 0..2 {
+                    let _ = sender.send(machine.run());
+                }
+            });
+            result
+        },
+    );
+    guest.save(&Files::new()).unwrap();
+    guest.events();
+    let act = |handle: &MachineHandle| {
+        assert!(handle.end());
+        wait_until("it is started again", || {
+            let state = handle.0.lock();
+            state.runs == 2 && matches!(state.phase, Phase::Starting)
+        });
+        assert_eq!(handle.pause(TIMEOUT), Err(OperationError::Busy));
+        assert_eq!(handle.0.lock().hold, Hold::No);
+    };
+    *guest.wishes.on_resume.lock().unwrap() = Some(Box::new(act));
+    let interrupted = Err(OperationError::ResumeInterrupted);
+    assert_eq!(guest.handle.resume(TIMEOUT), interrupted);
+    assert_requested(&guest.result);
+    guest.assert_works();
+    let events = guest.events();
+    let started = |e: &&Event| matches!(e, Event::Started { paused: false, .. });
+    assert_eq!(events.iter().filter(started).count(), 1, "{events:?}");
+    guest.handle.pause(TIMEOUT).unwrap();
+    assert_eq!(guest.handle.state(), VmState::Paused);
     guest.end();
 }
 

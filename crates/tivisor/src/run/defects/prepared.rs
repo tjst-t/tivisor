@@ -1,4 +1,4 @@
-//! How a restored VM ends that waits before it continues. No command restores a VM yet, so the test
+//! How a restored VM ends that waits before it continues, or begins with that. No command restores a VM yet, so the test
 //! does what the main thread and the thread for signals do.
 
 use std::fs::File;
@@ -6,10 +6,15 @@ use std::os::fd::FromRawFd;
 
 use tivisor::api::{Operator, Vm};
 use tivisor::clock::GuestTime;
+use tivisor::config_space::{ConfigSpace, Decoding, Identity};
 use tivisor::linux::Kernel;
 use tivisor::machine::{Activity, End, OperationError, PowerButtonError, SavedVm, VmState};
+use tivisor::pci::{
+    DeviceNotRestored, DeviceNotSaved, DeviceState, IoCompletion, PciFunction, Saveable,
+    SlowOperations, StopCompletion,
+};
 use tivisor::save::SaveFiles;
-use tivisor::saved::SavedState;
+use tivisor::saved::{DeviceKind, SavedState};
 use tivisor::vmgenid::OnRestore;
 
 use super::*;
@@ -29,8 +34,74 @@ fn config() -> Config {
     Config::new(Topology::one_package(1), 32 << 20, boot, Duration::ZERO)
 }
 
-fn save(files: &SaveFiles) {
-    let mut machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+type Act = Box<dyn FnOnce() + Send>;
+
+/// A device that calls a function when it continues.
+struct ActsOnResume {
+    space: Mutex<ConfigSpace>,
+    act: Mutex<Option<Act>>,
+}
+
+impl ActsOnResume {
+    fn add_to(config: &mut Config, act: Act) {
+        let mut act = Some(act);
+        config.add_devices = Box::new(move |_, root, _| {
+            let device = Self {
+                space: Mutex::new(ConfigSpace::new(&Identity::default())),
+                act: Mutex::new(act.take()),
+            };
+            Ok(root.add(5, Arc::new(device))?)
+        });
+    }
+}
+
+impl PciFunction for ActsOnResume {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.space.config_read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.space.config_write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        PciFunction::decoding(&self.space)
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+    fn resume(&self, _: &mut SlowOperations) {
+        if let Some(act) = self.act.lock().unwrap().take() {
+            act();
+        }
+    }
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
+    fn saveable(&self) -> Option<&dyn Saveable> {
+        Some(self)
+    }
+}
+
+impl Saveable for ActsOnResume {
+    fn config_space(&self) -> &Mutex<ConfigSpace> {
+        &self.space
+    }
+    // It has the state of no other device.
+    fn kind(&self) -> Option<DeviceKind> {
+        Some(DeviceKind::VirtioRng)
+    }
+    fn state(&self) -> Result<DeviceState, DeviceNotSaved> {
+        Ok(DeviceState::Empty)
+    }
+    fn set_state(&self, _: &DeviceState) -> Result<(), DeviceNotRestored> {
+        Ok(())
+    }
+}
+
+fn save(files: &SaveFiles, config: Config) {
+    let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
     let handle = machine.handle();
     let thread = thread::spawn(move || machine.run().unwrap());
     let start = Instant::now();
@@ -102,10 +173,11 @@ fn end_prepared(state: SavedState, ram: &File, by_signal: bool) -> (Option<u8>, 
 #[test]
 fn a_prepared_vm_ends_at_once_and_its_guest_is_not_asked() {
     let [state, ram] = [(); 2].map(|()| memory_file());
-    save(&SaveFiles {
+    let files = SaveFiles {
         state: &state,
         ram: &ram,
-    });
+    };
+    save(&files, config());
     for (by_signal, expected, message) in [
         (true, 143, "tivisor: SIGTERM ended the VM\n"),
         (false, 0, "tivisor: the VM was ended through the API\n"),
@@ -114,6 +186,65 @@ fn a_prepared_vm_ends_at_once_and_its_guest_is_not_asked() {
         let (code, messages) = end_prepared(state, &ram, by_signal);
         assert_eq!((code, &*messages), (Some(expected), message));
     }
+}
+
+/// The devices can have changed the disks already, so the guest gets time to write the rest, although
+/// it has not executed anything yet.
+#[test]
+fn the_guest_of_a_restored_vm_is_asked_from_the_moment_when_its_devices_continue() {
+    let [state, ram] = [(); 2].map(|()| memory_file());
+    let mut with_device = config();
+    ActsOnResume::add_to(&mut with_device, Box::new(|| {}));
+    let files = SaveFiles {
+        state: &state,
+        ram: &ram,
+    };
+    save(&files, with_device);
+
+    let (reader, writer) = io::pipe().unwrap();
+    let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+    let interruption = Arc::<Mutex<Interruption>>::default();
+    let mut config = config();
+    let (for_device, to) = (Arc::clone(&interruption), messages.clone());
+    let signal = move || {
+        // Only the guest can say that the VM has ended well.
+        assert!(!lock(&for_device).signal(libc::SIGTERM, &to));
+        assert!(lock(&for_device).is_waiting());
+    };
+    ActsOnResume::add_to(&mut config, Box::new(signal));
+    let saved = SavedVm {
+        state: SavedState::read_from_file(&state).unwrap(),
+        ram: &ram,
+        generation_id: OnRestore::New,
+        waits: false,
+        time: GuestTime::Saved,
+    };
+    let mut machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
+    let handle = machine.handle();
+    {
+        let mut shared = lock(&interruption);
+        shared.machine = Some(handle.clone());
+        shared.asks_guest = true;
+    }
+    let source = Source::for_test(Arc::clone(&interruption), messages.clone());
+    let main = thread::spawn(move || machine.run().map_err(|e| e.to_string()));
+    let start = Instant::now();
+    // The guest gets this far, and does not react to the button.
+    while handle.ask_to_turn_off() != Err(PowerButtonError::NotEnabled) {
+        assert!(start.elapsed() < TIMEOUT && !main.is_finished());
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(lock(&interruption).is_waiting());
+    source.terminate();
+    let result = main.join().unwrap();
+    lock(&interruption).report_end(&handle, result, &messages);
+    let code = finish(&interruption, None, &messages, TIMEOUT);
+    let mut text = [0; 4096];
+    let length = (&reader).read(&mut text).unwrap();
+    let text = String::from_utf8_lossy(&text[..length]);
+    assert_eq!(code, Some(143), "{text}");
+    let expected = ["SIGTERM: waiting up to ", "SIGTERM ended the VM"];
+    assert!(expected.iter().all(|part| text.contains(part)), "{text}");
 }
 
 /// The state allowed it, and then the signal came first. The VM has to end in time.

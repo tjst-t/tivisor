@@ -205,6 +205,71 @@ fn an_end_during_the_start_lets_no_guest_run() {
     }
 }
 
+/// Runs a VM that waits, and resumes it. At the point, `act` is called.
+fn resume_and(
+    point: Point,
+    act: impl FnOnce(&MachineHandle) + Send + 'static,
+) -> (Result<(), OperationError>, Text) {
+    let Restoring { machine, text, .. } = restoring(true);
+    let handle = machine.handle();
+    let result = run_with(machine, point, act);
+    wait_until("the VM waits", || handle.state() == VmState::Prepared);
+    let resumed = handle.resume(TIMEOUT);
+    ended(&result);
+    (resumed, text)
+}
+
+/// The VM is reset before it continues, so its devices do nothing. But the next one runs, and also
+/// ends, before the thread that resumes the VM looks for it.
+#[test]
+fn whoever_resumes_a_vm_learns_that_the_next_one_has_run() {
+    let Restoring { machine, text, .. } = restoring(true);
+    let handle = machine.handle();
+    let result = run_with(machine, Point::Announced, |handle| {
+        assert_eq!(handle.reset(), Ok(1));
+    });
+    wait_until("the VM waits", || handle.state() == VmState::Prepared);
+    let for_hook = handle.clone();
+    let for_look = text.clone();
+    hook::set(Point::ResumeWanted, move || {
+        wait_until("the next VM runs", || for_look.len() > 10);
+        assert!(for_hook.end());
+        wait_until("the machine ends", || {
+            matches!(for_hook.0.lock().phase, Phase::Finished)
+        });
+    });
+    let interrupted = Err(OperationError::ResumeInterrupted);
+    assert_eq!(handle.resume(TIMEOUT), interrupted);
+    ended(&result);
+    assert_eq!(text.starts(), 1);
+}
+
+/// Until the devices continue, nothing is lost with the VM. After that, only the guest can end it
+/// without a loss, although it has not executed anything yet.
+#[test]
+fn only_the_guest_ends_a_restored_vm_whose_devices_have_continued() {
+    for point in [Point::Starting, Point::Announced] {
+        let (resumed, text) = resume_and(point, |handle| {
+            assert!(!handle.cancel_operations());
+            assert!(!handle.end_unless_started());
+        });
+        assert_eq!(resumed, Err(OperationError::Ended), "{point:?}");
+        assert_eq!(text.len(), 0);
+    }
+    let (resumed, text) = resume_and(Point::Restored, |handle| {
+        assert!(!handle.cancel_operations());
+        assert!(handle.end_unless_started());
+        // Whoever asks the guest tries it again until there is one that can react. Others can rely
+        // on that as soon as the VM has started.
+        assert!(!handle.has_started());
+        assert_eq!(handle.ask_to_turn_off(), Err(PowerButtonError::Starting));
+        assert!(!handle.0.lock().end);
+        assert!(handle.end());
+    });
+    assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
+    assert_eq!(text.len(), 0);
+}
+
 /// There is no moment when the VM could be reset, or when somebody who wants to pause it blocks
 /// those who resume it.
 #[test]

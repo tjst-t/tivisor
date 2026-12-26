@@ -170,7 +170,7 @@ fn an_error_of_the_server_is_shown() {
 /// "Refused" would mean that the VM is as before.
 #[test]
 fn an_error_after_the_vm_has_changed_is_shown_as_such() {
-    for name in ["ResumedLate", "StartFailed"] {
+    for name in ["ResumedLate", "ResumeInterrupted", "StartFailed"] {
         let reply = format!(r#"{{"error":"a.{name}","parameters":{{"message":"b"}}}}"#);
         let error = receive_status(&terminated(&reply), Format::Text).unwrap_err();
         assert!(matches!(error, ClientError::Incomplete(_)), "{error:?}");

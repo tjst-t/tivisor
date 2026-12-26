@@ -570,6 +570,11 @@ pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<
             "the VM continues, but some vCPUs, or the next VM after a reset, did not run in time",
             |parameters| write_vcpus(parameters, vcpus),
         ),
+        Failure::ResumeInterrupted => write(
+            "ResumeInterrupted",
+            Retry::Never,
+            "the VM had begun to continue, and then it ended or failed; its status tells more",
+        ),
         Failure::StartFailed => write(
             "StartFailed",
             Retry::Never,

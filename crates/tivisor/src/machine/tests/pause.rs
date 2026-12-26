@@ -172,6 +172,8 @@ pub(super) struct Choice {
     answers: AtomicU64,
     /// When the guest may reset the VM again. `None` if it must not.
     pub(super) next_reset: Mutex<Option<Instant>>,
+    /// The guest turns the power off.
+    power_off: AtomicBool,
     /// While a test has this, no other VM can be created.
     pub(super) creation: Mutex<()>,
 }
@@ -183,6 +185,7 @@ impl Choice {
             reads: AtomicU64::new(0),
             answers: AtomicU64::new(0),
             next_reset: Mutex::new(resets.then(Instant::now)),
+            power_off: AtomicBool::new(false),
             creation: Mutex::default(),
         })
     }
@@ -198,6 +201,9 @@ impl Device for Choice {
         self.reads.fetch_add(1, SeqCst);
         let mut random = self.random.lock().unwrap();
         self.answers.fetch_add(1, SeqCst);
+        if self.power_off.load(SeqCst) {
+            return Some(ConfigChange::PowerOff);
+        }
         let random = random();
         let mut next_reset = self.next_reset.lock().unwrap();
         // More resets would only be delayed (D-28).
@@ -370,8 +376,11 @@ impl Requests {
     }
 
     fn refused(&self, error: &OperationError) {
-        use OperationError::{Busy, Ended, NotAllowed};
-        assert!(matches!(error, Busy | Ended | NotAllowed(_)), "{error}");
+        use OperationError::{Busy, Ended, NotAllowed, ResumeInterrupted};
+        assert!(
+            matches!(error, Busy | Ended | NotAllowed(_) | ResumeInterrupted),
+            "{error}"
+        );
         self.refused.fetch_add(1, SeqCst);
     }
 
@@ -855,6 +864,97 @@ fn a_request_at_the_last_moment_of_a_pause_is_not_overlooked() {
     let is_pause = |event: &Event| matches!(event, Event::Paused | Event::Resumed);
     let events: Vec<_> = events.iter().filter(is_pause).collect();
     assert_eq!(events, [Event::Paused, Event::Resumed]);
+}
+
+/// The pause has succeeded, but the caller does not know it yet. Whoever cancels it has to know that
+/// the guest will not run any more, or would wait for it.
+#[test]
+fn a_cancellation_at_the_end_of_a_pause_knows_that_the_guest_stays_paused() {
+    let choice = Choice::new(false);
+    let (machine, _, _) = busy_machine(&choice);
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the machine runs", || handle.has_started());
+    let for_hook = handle.clone();
+    hook::set(Point::PauseDone, move || {
+        assert!(for_hook.0.lock().operating.is_some());
+        assert!(for_hook.cancel_operations());
+    });
+    handle.pause(TIMEOUT).unwrap();
+    assert_eq!(handle.state(), VmState::Paused);
+    assert!(handle.end());
+    assert_requested(&result);
+}
+
+/// The guest can have done something, so the caller must not think that the VM was only paused.
+#[test]
+fn an_end_after_the_vcpus_may_run_interrupts_the_resume() {
+    let choice = Choice::new(false);
+    let (machine, _, _) = busy_machine(&choice);
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the machine runs", || handle.has_started());
+    handle.pause(TIMEOUT).unwrap();
+    let for_hook = handle.clone();
+    hook::set(Point::Resumed, move || {
+        assert!(for_hook.end());
+        // Also if the request has been forgotten already.
+        wait_until("the machine ends", || {
+            matches!(for_hook.0.lock().phase, Phase::Finished)
+        });
+    });
+    let resumed = handle.resume(TIMEOUT);
+    assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
+    assert_requested(&result);
+}
+
+/// It does not matter who ends the VM. After a reset, there is another one that runs.
+#[test]
+fn a_resume_succeeds_only_if_a_vm_runs_afterwards() {
+    enum What {
+        PowerOff,
+        Failure,
+        Reset,
+    }
+    for what in [What::PowerOff, What::Failure, What::Reset] {
+        let choice = Choice::new(false);
+        let (machine, _, _) = busy_machine(&choice);
+        let handle = machine.handle();
+        let result = run(machine);
+        wait_until("the machine runs", || handle.has_started());
+        handle.pause(TIMEOUT).unwrap();
+        let expected = match what {
+            What::PowerOff => {
+                choice.power_off.store(true, SeqCst);
+                Err(OperationError::ResumeInterrupted)
+            }
+            What::Failure => {
+                *choice.random.lock().unwrap() = Box::new(|| panic!("a part of the test"));
+                Err(OperationError::ResumeInterrupted)
+            }
+            What::Reset => {
+                *choice.next_reset.lock().unwrap() = Some(Instant::now());
+                let mut has_reset = false;
+                *choice.random.lock().unwrap() =
+                    Box::new(move || u64::from(std::mem::replace(&mut has_reset, true)));
+                Ok(())
+            }
+        };
+        let for_hook = handle.clone();
+        let is_reset = matches!(what, What::Reset);
+        hook::set(Point::Resumed, move || {
+            wait_until("the VM ends", || {
+                if is_reset {
+                    for_hook.reset_statistics().count == 1
+                } else {
+                    for_hook.result().is_some()
+                }
+            });
+        });
+        assert_eq!(handle.resume(TIMEOUT), expected);
+        handle.end();
+        let _ = result.recv_timeout(TIMEOUT).expect("the machine ends");
+    }
 }
 
 /// The machine ends and starts again after the operation has begun.

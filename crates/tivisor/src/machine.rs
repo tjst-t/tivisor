@@ -752,6 +752,9 @@ struct State {
     runner: Option<ThreadId>,
     /// Whether a guest was ever started.
     started: bool,
+    /// Whether the devices of a restored VM may have continued, or the vCPUs of any VM. Then the
+    /// disks can have changed. The devices come before `started`.
+    has_continued: bool,
     /// Of the VM that runs or ends.
     progress: Option<Progress>,
     /// What [`Machine::run`] returns, or has returned last.
@@ -934,6 +937,7 @@ impl Shared {
                 runs: 0,
                 runner: None,
                 started: false,
+                has_continued: false,
                 progress: None,
                 result: None,
                 powered_off: false,
@@ -962,6 +966,19 @@ impl Shared {
         self.changed.notify_all();
         // Without the lock, because this can free the RAM.
         drop(last);
+    }
+
+    /// See [`MachineHandle::end`].
+    fn end(&self, state: &mut State) -> bool {
+        if let Phase::Finished = state.phase {
+            return false;
+        }
+        state.end = true;
+        if let Some(vcpus) = state.announced_vcpus() {
+            vcpus.end();
+        }
+        self.changed.notify_all();
+        true
     }
 
     /// The guest has turned its power off, so nobody has to wait for a VM any more. The vCPUs
@@ -1167,6 +1184,10 @@ pub enum OperationError {
     /// They follow as soon as the host lets them. If the VM was reset meanwhile, the next one may
     /// not have started yet. Only [`MachineHandle::resume`] returns this.
     ResumedLate(Vec<u32>),
+    /// The VM had begun to continue, and then it ended or failed. Its devices, or its guest, may
+    /// have done something, so data that were saved before are not its newest state any more. Only
+    /// [`MachineHandle::resume`] returns this.
+    ResumeInterrupted,
     /// The thread that calls [`Machine::run`] cannot pause, resume or save the VM, for example in
     /// [`Config::on_event`], because this waits for that thread. Nothing was changed.
     WrongThread,
@@ -1188,6 +1209,12 @@ impl fmt::Display for OperationError {
             }
             Self::ResumedLate(ids) => {
                 write!(f, "the VM continues, but vCPUs {ids:?} did not run in time")
+            }
+            Self::ResumeInterrupted => {
+                write!(
+                    f,
+                    "the VM had begun to continue, and then it ended or failed"
+                )
             }
             Self::WrongThread => {
                 write!(f, "the thread that runs the VM cannot wait for it")
@@ -1374,6 +1401,9 @@ impl<'a> Operation<'a> {
                         operating.lets_guest_run = operating.action == Action::Save;
                     }
                     vcpus.send_event(Event::Paused);
+                    drop(state);
+                    #[cfg(test)]
+                    tests::hook::reach(tests::hook::Point::PauseDone);
                     return Ok(());
                 }
             }
@@ -1398,24 +1428,29 @@ impl<'a> Operation<'a> {
             self.shared.changed.notify_all();
         }
         drop(state);
+        #[cfg(test)]
+        tests::hook::reach(tests::hook::Point::ResumeWanted);
         let (mut state, vcpus) = loop {
             let (mut state, vcpus) = match self.wait_for_vm(limit) {
                 // [`Machine::run`] has the VM now, and nobody can stop that.
                 Err(OperationError::TimedOut(_)) if is_prepared => {
                     return Err(OperationError::ResumedLate(self.shared.lock().ids.clone()));
                 }
+                Err(OperationError::Ended) if is_prepared && self.shared.lock().has_continued => {
+                    return Err(OperationError::ResumeInterrupted);
+                }
                 // The devices have continued, and then the VM was reset. Even if the next one could
                 // not be created, the one after it does not stay paused.
                 Err(error) if !is_prepared && !self.can_be_canceled => {
                     let mut state = self.shared.lock();
-                    if state.runs == self.runs {
-                        state.hold = Hold::No;
-                    }
+                    // Also right if the machine was started again: nobody else can have paused
+                    // that VM, because this operation is not over.
+                    state.hold = Hold::No;
                     return Err(match error {
                         OperationError::TimedOut(_) => {
                             OperationError::ResumedLate(state.ids.clone())
                         }
-                        error => error,
+                        _ => OperationError::ResumeInterrupted,
                     });
                 }
                 result => result?,
@@ -1441,6 +1476,8 @@ impl<'a> Operation<'a> {
         vcpus.send_event(Event::Resumed);
         vcpus.run();
         drop(state);
+        #[cfg(test)]
+        tests::hook::reach(tests::hook::Point::Resumed);
         let running = limit.wait(
             |look| vcpus.wait_until_running(look),
             |e| matches!(e, ThreadsError::NoAnswer(_)),
@@ -1448,9 +1485,19 @@ impl<'a> Operation<'a> {
         match running {
             Ok(()) => Ok(()),
             Err(ThreadsError::NoAnswer(ids)) => Err(OperationError::ResumedLate(ids)),
-            Err(ThreadsError::Ended) if self.shared.lock().end => Err(OperationError::Ended),
-            // A vCPU did run, and has ended the VM.
-            Err(ThreadsError::Ended) => Ok(()),
+            Err(ThreadsError::Ended) => {
+                let state = self.shared.lock();
+                // `end` is false again after the end, and another run has no result yet.
+                let has_ended = state.end
+                    || state.runs != self.runs
+                    || state.known_result().is_some()
+                    || state.progress.as_ref().is_some_and(Progress::is_last);
+                if has_ended {
+                    return Err(OperationError::ResumeInterrupted);
+                }
+                // A reset. The next VM is not paused.
+                Ok(())
+            }
         }
     }
 }
@@ -1519,16 +1566,22 @@ impl MachineHandle {
     /// otherwise end a VM that is started much later. Whoever starts the VM again at the
     /// same time has to repeat it.
     pub fn end(&self) -> bool {
+        self.0.end(&mut self.0.lock())
+    }
+
+    /// Ends the VM like [`Self::end`], unless it has started ([`Self::has_started`]). Returns
+    /// whether it had. This is decided at one moment, so a guest that starts at the same time is
+    /// either not lost, or never starts.
+    ///
+    /// Here, a restored VM has started as soon as its devices may continue, because they can change
+    /// its disks from then on. Its power button can need a moment longer.
+    pub fn end_unless_started(&self) -> bool {
         let mut state = self.0.lock();
-        if let Phase::Finished = state.phase {
-            return false;
+        if state.started || state.has_continued {
+            return true;
         }
-        state.end = true;
-        if let Some(vcpus) = state.announced_vcpus() {
-            vcpus.end();
-        }
-        self.0.changed.notify_all();
-        true
+        self.0.end(&mut state);
+        false
     }
 
     /// Pauses the VM: when this returns, no vCPU executes an instruction until
@@ -1561,7 +1614,8 @@ impl MachineHandle {
     /// If that takes too long ([`OperationError::TimedOut`]), the VM is still paused. If the
     /// vCPUs do ([`OperationError::ResumedLate`]), it is not, because some of them can run
     /// already. That is also the error if the VM is reset after its devices have continued, and the
-    /// next one does not start in time.
+    /// next one does not start in time. If there is no next one, or the VM ends or fails, the error
+    /// is [`OperationError::ResumeInterrupted`].
     pub fn resume(&self, timeout: Duration) -> Result<(), OperationError> {
         let limit = Limit::new(timeout);
         Operation::begin(&self.0, Action::Resume)?.resume(&limit)
@@ -2504,10 +2558,18 @@ impl Machine {
         tests::hook::reach(tests::hook::Point::Announced);
         // The devices come before the vCPUs (S-L2). Without the lock, because this can take long. A
         // VM that has to end or to be reset at once does not need them.
-        if let Some(waiting) = waiting
-            && !self.shared.lock().ends_before_its_start(is_restored)
-        {
-            waiting.resume(&control);
+        if let Some(waiting) = waiting {
+            let mut state = self.shared.lock();
+            let continues = !state.ends_before_its_start(is_restored);
+            // Whoever wants the end from now on has to ask the guest, or what the devices have not
+            // written yet would be lost. They have used up the saved data.
+            if continues {
+                state.has_continued = true;
+            }
+            drop(state);
+            if continues {
+                waiting.resume(&control);
+            }
         }
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Restored);
@@ -2537,6 +2599,7 @@ impl Machine {
                 // The last one can have been paused only for a save, which the reset has canceled.
                 vcpus.send_event(Event::Resumed);
                 vcpus.run();
+                state.has_continued = true;
             }
         }
         self.shared.changed.notify_all();

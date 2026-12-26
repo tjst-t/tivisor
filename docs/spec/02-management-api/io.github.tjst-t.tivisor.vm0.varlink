@@ -207,6 +207,11 @@ error TimedOut (summary: Summary, retry: string, message: string, waiting_for: s
 # may not have started yet.
 error ResumedLate (summary: Summary, retry: string, message: string, vcpus: []int)
 
+# The VM had begun to continue, and then it ended or failed, or there was no next VM after a reset. Its
+# disks can have changed, so data that were saved before are not its newest state any more. A VM that
+# follows a later reset is not paused.
+error ResumeInterrupted (summary: Summary, retry: string, message: string)
+
 # A restored VM could not start. The process ends.
 error StartFailed (summary: Summary, retry: string, message: string)
 

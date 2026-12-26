@@ -782,10 +782,17 @@ fn check_case(i: usize, case: &Case) {
         }
         (TurnedOff, _) => {
             wait_for_status(&socket, r#""state":"running""#);
-            for method in [PAUSE, RESUME] {
-                let reply = ask(&socket, method).unwrap();
-                assert!(reply.starts_with(r#"{"parameters""#), "{name}: {reply}");
-            }
+            let reply = ask(&socket, PAUSE).unwrap();
+            assert!(reply.starts_with(r#"{"parameters""#), "{name}: {reply}");
+            // The guest can be so fast that this only learns that the VM ends.
+            let reply = ask(&socket, RESUME).unwrap();
+            let is_known = [
+                r#"{"parameters""#,
+                r#"{"error":"io.github.tjst-t.tivisor.vm0.ResumeInterrupted""#,
+            ]
+            .iter()
+            .any(|start| reply.starts_with(start));
+            assert!(is_known, "{name}: {reply}");
             wait_for_status(&socket, ENDING);
         }
         (Pausing, _) => {

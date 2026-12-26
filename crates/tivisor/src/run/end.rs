@@ -336,9 +336,10 @@ impl Interruption {
         }
         // From now on, nobody can pause or resume the VM. A guest that has not run has nothing to
         // lose, and one that is paused cannot react. To let it run could destroy what it was paused
-        // for, for example a copy of its disk.
+        // for, for example a copy of its disk. Whether it has run is decided together with the end,
+        // or a restored VM could still begin to continue between the two.
         let stays_paused = machine.cancel_operations();
-        if self.asks_guest && machine.has_started() && !stays_paused {
+        if self.asks_guest && !stays_paused && machine.end_unless_started() {
             messages.message(&format!(
                 "{}: waiting up to {} seconds for the guest to turn its power off; a second \
                  signal ends the VM at once, but if it is the same one, only after {} second",

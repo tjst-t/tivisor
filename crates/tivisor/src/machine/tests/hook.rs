@@ -11,6 +11,12 @@ pub(in crate::machine) enum Point {
     PauseWanted,
     /// All vCPUs are paused, but the pause does not know yet whether that is still true.
     Paused,
+    /// The pause has succeeded, but its operation is not over.
+    PauseDone,
+    /// A resume may begin. A prepared VM continues from now on.
+    ResumeWanted,
+    /// A resume has let the vCPUs run, and does not know yet whether they do.
+    Resumed,
     /// It is decided that the machine ends, and the RAM still exists.
     Over,
     /// The state says that the VM runs, but [`Event::Started`](crate::control::Event::Started) was

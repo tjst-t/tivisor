@@ -550,7 +550,9 @@ fn read_reply<T>(
                 Some("Internal" | "RequestInProgress") => {
                     ClientError::Unknown(format!("nobody knows its effect: {text}"))
                 }
-                Some("ResumedLate" | "StartFailed") => ClientError::Incomplete(text),
+                Some("ResumedLate" | "ResumeInterrupted" | "StartFailed") => {
+                    ClientError::Incomplete(text)
+                }
                 _ => ClientError::Refused(text),
             }))
         })
