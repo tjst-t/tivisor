@@ -536,11 +536,141 @@ fn each_reason_has_an_edge() {
     write(&serial, 1, 0x01);
     assert_eq!(edges(&|| _ = input.send(b"ab")), 1);
     assert_eq!(edges(&|| _ = input.send(b"c")), 0);
-    assert_eq!(edges(&|| _ = read(&serial, 0)), 0);
+    // Each interrupt stands for one of them.
+    assert_eq!(edges(&|| _ = read(&serial, 0)), 1);
     assert_eq!(edges(&|| write(&serial, 4, 0x18)), 0);
     assert_eq!(edges(&|| write(&serial, 4, 0x08)), 1);
-    assert_eq!(edges(&|| _ = read_all(&serial)), 0);
-    assert_eq!(edges(&|| _ = input.send(b"d")), 1);
+    assert_eq!(edges(&|| _ = read_all(&serial)), 1, "none for the last one");
+    assert_eq!(edges(&|| _ = input.send(b"de")), 1);
+    // Reading is no reason if the interrupt is about something else.
+    write(&serial, 1, 0x02);
+    assert_eq!(edges(&|| _ = read(&serial, 0)), 0);
+    assert!(irq_is_active(&serial));
+}
+
+/// A driver that looks at the IIR only once in each interrupt, and takes what that promises. The
+/// LAPIC remembers one edge that comes meanwhile.
+#[test]
+fn an_interrupt_follows_for_the_bytes_that_the_last_one_does_not_stand_for() {
+    let [(serial, _output), _] = connected();
+    let input = fast_input();
+    serial.connect(&input);
+    let edges = || serial.lock().irq.as_ref().unwrap().edges();
+    let levels = [(0x00, 1), (0x40, 4), (0x80, 8), (0xc0, 14)];
+    // Without and with the interrupts of the transmitter.
+    let drivers = [0x01, 0x03].map(|enabled| levels.map(|(bits, level)| (enabled, bits, level)));
+    for (enabled, bits, level) in drivers.into_iter().flatten() {
+        for seed in 0..200 {
+            let mut random = random_numbers(seed);
+            let data: Vec<_> = (0..100).collect();
+            let (mut sent, mut received) = (0, Vec::new());
+            let mut send = |random: &mut dyn FnMut() -> u64| {
+                let len = random() as usize % 17;
+                sent += input.send(&data[sent..data.len().min(sent + len)]);
+                sent
+            };
+            write(&serial, 1, 0);
+            write(&serial, 2, 0x03 | bits);
+            write(&serial, 4, 0x08);
+            let mut handled = edges();
+            write(&serial, 1, enabled);
+            while received.len() < data.len() {
+                if random().is_multiple_of(4) {
+                    write(&serial, 0, b'x');
+                }
+                let sent = send(&mut random);
+                let now = edges();
+                if now == handled {
+                    let context = format!("enabled {enabled}, level {level}, seed {seed}");
+                    assert_eq!(received.len(), sent, "{context}");
+                    assert!(!irq_is_active(&serial), "{context}");
+                    continue;
+                }
+                handled = now;
+                if random().is_multiple_of(4) {
+                    send(&mut random);
+                }
+                let count = match read(&serial, 2) {
+                    0xc4 => level,
+                    0xcc => 1,
+                    0xc2 if enabled == 0x03 => 0,
+                    // The edge came while the handler has read the last byte.
+                    iir => {
+                        assert_eq!(iir, 0xc1);
+                        0
+                    }
+                };
+                for _ in 0..count {
+                    received.push(read(&serial, 0));
+                    if random().is_multiple_of(8) {
+                        send(&mut random);
+                    }
+                }
+            }
+            assert_eq!(received, data);
+        }
+    }
+}
+
+/// The byte hides the event of the transmitter, whose edge the driver has already used.
+#[test]
+fn an_interrupt_follows_for_the_transmitter_after_the_last_byte() {
+    let [(serial, _output), _] = connected();
+    let input = fast_input();
+    serial.connect(&input);
+    let edges = || serial.lock().irq.as_ref().unwrap().edges();
+    write(&serial, 2, 0x01);
+    write(&serial, 4, 0x08);
+    write(&serial, 1, 0x03);
+    assert_eq!(read(&serial, 2), 0xc2);
+    write(&serial, 0, b'x');
+    assert_eq!(input.send(b"a"), 1);
+    let handled = edges();
+    assert_eq!((read(&serial, 2), read(&serial, 0)), (0xc4, b'a'));
+    assert_eq!(edges(), handled + 1);
+    assert_eq!(read(&serial, 2), 0xc2);
+    assert_eq!(input.send(b"b"), 1);
+    assert_eq!(edges(), handled + 2);
+}
+
+/// The bytes that fill the FIFO again come after any number of reads, so the number of bytes that are
+/// left may never fall below the trigger level, nor be a certain one.
+#[test]
+fn bytes_that_come_during_an_interrupt_do_not_hide_the_next_one() {
+    let [(serial, _output), _] = connected();
+    let input = fast_input();
+    serial.connect(&input);
+    let edges = || serial.lock().irq.as_ref().unwrap().edges();
+    for (bits, level) in [(0x00, 1), (0x40, 4), (0x80, 8), (0xc0, 14)] {
+        for first in 1..=16 {
+            let count = if first < level { 1 } else { level };
+            // Before the first read, or after any of them.
+            for place in 0..=count {
+                for more in 1..=16 {
+                    write(&serial, 2, 0x03 | bits);
+                    write(&serial, 1, 0x01);
+                    write(&serial, 4, 0x08);
+                    assert_eq!(input.send(&[0; 16][..first]), first);
+                    let handled = edges();
+                    let cause = if first < level { 0xcc } else { 0xc4 };
+                    assert_eq!(read(&serial, 2), cause);
+                    for reads in 0..=count {
+                        if reads == place {
+                            input.send(&[0; 16][..more]);
+                        }
+                        if reads < count {
+                            read(&serial, 0);
+                        }
+                    }
+                    let left = serial.state().received.len();
+                    assert!(
+                        left == 0 || edges() > handled,
+                        "level {level}, {first} bytes, {more} more after {place}: {left} are left"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The host sends while the guest does anything with the registers, and nothing hangs.

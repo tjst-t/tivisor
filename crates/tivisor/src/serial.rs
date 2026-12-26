@@ -320,7 +320,7 @@ impl<W: Write> Registers<W> {
     fn read(&mut self, register: u64) -> u8 {
         match register {
             0 | 1 if self.divisor_access() => self.divisor[register as usize],
-            0 => self.received.pop_front().unwrap_or(0),
+            0 => self.read_received(),
             1 => self.interrupt_enable,
             2 => self.identify_interrupt(),
             3 => self.line_control,
@@ -330,6 +330,20 @@ impl<W: Write> Registers<W> {
             7 => self.scratch,
             _ => 0xff,
         }
+    }
+
+    /// Each read ends the interrupt, and any cause that is left, also the transmitter, makes the
+    /// next one. Some drivers take only what one interrupt promises, and do not look at the IIR
+    /// again. Without a new edge they would never handle the rest. The host can fill the FIFO at any
+    /// time, so the number of bytes does not tell what the driver knows about.
+    fn read_received(&mut self) -> u8 {
+        let was_cause = matches!(self.cause(), IIR_RECEIVED | IIR_TIMEOUT);
+        let byte = self.received.pop_front().unwrap_or(0);
+        if was_cause && let Some(irq) = &mut self.irq {
+            // The end of this access makes it active again if a cause is left.
+            irq.set(false);
+        }
+        byte
     }
 
     fn write(&mut self, register: u64, value: u8) {
