@@ -45,7 +45,9 @@ const PANIC_AND_STOP_LATER: u64 = 5;
 const PANIC_WITH_SLOW_BACKTRACE: u64 = 6;
 /// Like [`PANIC`], but the thread stops at [`in_panic_hook`].
 const PANIC_AND_STOP: u64 = 7;
-const PORT_COUNT: u32 = 8;
+/// Whether the control thread stops, see [`end::on_event`].
+const CONTROL_STOPS: u64 = 8;
+const PORT_COUNT: u32 = 9;
 
 /// The test that is the process. Its thread has the same name.
 const PROCESS: &str = "run::defects::process_with_defects";
@@ -100,6 +102,11 @@ pub(super) fn after_start(interruption: &Arc<Mutex<Interruption>>) {
 pub(super) fn before_start(interruption: &Arc<Mutex<Interruption>>) {
     power_off::before_start(interruption);
     end::before_start(interruption);
+}
+
+/// The control thread of the VM tells what has happened.
+pub(super) fn on_event(event: &Event) {
+    end::on_event(event);
 }
 
 /// The main thread knows how the VM has ended, and nobody else does yet.
@@ -219,6 +226,7 @@ impl Device for Defects {
                 }
             }
             IS_BLOCKED => data.fill(BLOCKED.load(Ordering::SeqCst).into()),
+            CONTROL_STOPS => data.fill(end::control_stops().into()),
             PANIC => {
                 print_mark();
                 panic!("a vCPU, as the test wants");

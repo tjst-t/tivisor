@@ -732,6 +732,8 @@ fn create(
     let names = device_names(arguments);
     let mut report = report_events(messages.clone());
     config.on_event = Box::new(move |boot, event| {
+        #[cfg(test)]
+        defects::on_event(&event);
         events.add(boot, &event, &names);
         report(boot, event);
     });
@@ -1024,7 +1026,7 @@ fn run_vm(
         // the process.
         interruption.report_end(&handle, result, messages);
         // The last output of a guest that turns its power off must not get lost if somebody reads it.
-        let patience = match interruption.has_caused_end(&handle) {
+        let patience = match interruption.is_hurried(&handle) {
             true => OUTPUT_PATIENCE,
             false => OUTPUT_TIMEOUT,
         };

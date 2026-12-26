@@ -22,6 +22,9 @@ const PATIENCE: &str = "patience";
 static SHARED: OnceLock<Arc<Mutex<Interruption>>> = OnceLock::new();
 static HAS_MANY_EVENTS: AtomicBool = AtomicBool::new(false);
 static WAITS_IN_RESET: AtomicBool = AtomicBool::new(false);
+/// The control thread stops when the VM is resumed.
+static CONTROL_WAITS: AtomicBool = AtomicBool::new(false);
+static CONTROL_STOPS: AtomicBool = AtomicBool::new(false);
 static MAIN_WAITS: AtomicBool = AtomicBool::new(false);
 static MAIN_IS_FIRST: AtomicBool = AtomicBool::new(false);
 
@@ -36,6 +39,19 @@ fn wait_until(condition: impl Fn(&Interruption) -> bool) {
     let shared = SHARED.get().unwrap();
     while !condition(&lock(shared)) {
         thread::park_timeout(Duration::from_millis(1));
+    }
+}
+
+/// Whether the control thread has stopped in [`on_event`].
+pub(super) fn control_stops() -> bool {
+    CONTROL_STOPS.load(Ordering::SeqCst)
+}
+
+/// Until somebody has asked for the end, the control thread does not learn what the guest does.
+pub(super) fn on_event(event: &Event) {
+    if *event == Event::Resumed && CONTROL_WAITS.load(Ordering::SeqCst) {
+        CONTROL_STOPS.store(true, Ordering::SeqCst);
+        wait_until(Interruption::was_asked);
     }
 }
 
@@ -109,6 +125,7 @@ fn process_that_ends() {
         "EndingAndMainIsFirst" => Some(&MAIN_WAITS),
         "Pausing" => Some(&MARKS_BLOCK),
         "Resetting" | "Resuming" => Some(&WAITS_IN_RESET),
+        "TurnedOff" => Some(&CONTROL_WAITS),
         "Ending" => Some(&STOP_BEFORE_REPORT),
         "Decided" => Some(&STOP_BEFORE_FINISH),
         _ => None,
@@ -156,6 +173,19 @@ machine_code!(
     "jmp 2b",
 );
 
+machine_code!(
+    turn_off_later,
+    "mov edx, 0x318",
+    "3: in al, dx",
+    "test al, al",
+    "je 3b",
+    "mov edx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "2: hlt",
+    "jmp 2b",
+);
+
 machine_code!(block, "mov edx, 0x310", "in al, dx", "2: hlt", "jmp 2b",);
 
 machine_code!(
@@ -171,6 +201,8 @@ machine_code!(
 enum Guest {
     Waits,
     TurnsOff,
+    /// After the control thread has stopped.
+    TurnsOffLater,
     /// A device blocks its vCPU for ever.
     Blocks,
     Resets,
@@ -180,13 +212,16 @@ enum Guest {
     /// The same, but the thread stops while it drops its variables.
     PanicsMainAndStops,
 }
-use Guest::{Blocks, PanicsMain, PanicsMainAndStops, PanicsVcpu, Resets, TurnsOff, Waits};
+use Guest::{
+    Blocks, PanicsMain, PanicsMainAndStops, PanicsVcpu, Resets, TurnsOff, TurnsOffLater, Waits,
+};
 
 impl Guest {
     fn code(self) -> &'static [u8] {
         match self {
             Waits => only_wait(),
             TurnsOff => turn_off(),
+            TurnsOffLater => turn_off_later(),
             Blocks => block(),
             Resets => reset_once(),
             PanicsVcpu => panic_vcpu(),
@@ -215,6 +250,9 @@ enum Moment {
     /// The paused VM is reset, and a resume waits for the next one. There is such a disk.
     Resuming,
     Resetting,
+    /// The guest has turned its power off, and the control thread does not know that yet. So the VM
+    /// has no result.
+    TurnedOff,
     /// The VM has ended, or ends because of the steps. The main thread stops before it tells how, so
     /// only a further signal ends the process.
     Ending,
@@ -242,6 +280,7 @@ enum Step {
 use Moment::{
     Creating, CreatingAndMainIsFirst, Decided, Ending, EndingAndMainIsFirst, Paused,
     PausedWithDisk, Pausing, ResetWithDisk, Resetting, Resuming, Running, RunningWithDisk,
+    TurnedOff,
 };
 use Step::{RightKernel, Signal, Terminate, WrongKernel};
 
@@ -298,7 +337,7 @@ const CASES: &[Case] = &[
     ),
     case(Creating, Waits, &[WrongKernel], 1, "main", &[NOT_STARTED]),
     //
-    case(Running, TurnsOff, &[], 0, "main", &[]),
+    case(Running, TurnsOff, &[], 0, "main", &[LONG_WAIT]),
     case(
         Running,
         Waits,
@@ -445,6 +484,23 @@ const CASES: &[Case] = &[
         &[RESTARTS, MAIN_PANICKED],
     ),
     //
+    // The main thread still waits for the output, but not for long after a signal.
+    case(
+        TurnedOff,
+        TurnsOffLater,
+        &[Signal(TERM, None)],
+        0,
+        "main",
+        &[SHORT_WAIT],
+    ),
+    case(
+        TurnedOff,
+        TurnsOffLater,
+        &[Terminate(ENDING)],
+        0,
+        "main",
+        &[LONG_WAIT],
+    ),
     case(
         Ending,
         Waits,
@@ -577,6 +633,8 @@ const CASES: &[Case] = &[
         &[FAILED],
     ),
 ];
+const SHORT_WAIT: &str = "test: the patience for the output is 1s";
+const LONG_WAIT: &str = "test: the patience for the output is 10s";
 const NOT_STARTED: &str = "error: cannot start the VM: ";
 const FAILED: &str = "error: the VM cannot continue: the thread of vCPU 0 panicked";
 const MAIN_PANICKED: &str =
@@ -676,6 +734,10 @@ fn check_case(i: usize, case: &Case) {
     ) {
         fs::remove_file(files.0.join("disk")).unwrap();
     }
+    let has_wait = |message: &&str| [SHORT_WAIT, LONG_WAIT].contains(message);
+    if case.messages.iter().any(has_wait) {
+        files.add(PATIENCE, b"");
+    }
     let kernel = files.0.join("kernel");
     files.replace("kernel", make_pipe);
     let (_directory, socket) = add_socket(&files);
@@ -717,6 +779,14 @@ fn check_case(i: usize, case: &Case) {
                 assert!(start.elapsed() < TIMEOUT, "{name}");
                 thread::sleep(Duration::from_millis(1));
             }
+        }
+        (TurnedOff, _) => {
+            wait_for_status(&socket, r#""state":"running""#);
+            for method in [PAUSE, RESUME] {
+                let reply = ask(&socket, method).unwrap();
+                assert!(reply.starts_with(r#"{"parameters""#), "{name}: {reply}");
+            }
+            wait_for_status(&socket, ENDING);
         }
         (Pausing, _) => {
             wait_for_mark();
@@ -845,7 +915,7 @@ fn check_events(name: &str, case: &Case, replies: &[String], errors: &str) {
     let all = replies.concat();
     let count = |text: &str| all.matches(text).count();
     let reason = match case.code {
-        0 if case.guest == TurnsOff => "powered_off",
+        0 if matches!(case.guest, TurnsOff | TurnsOffLater) => "powered_off",
         0 => "terminated",
         130 | 143 => "signal",
         _ => "error",

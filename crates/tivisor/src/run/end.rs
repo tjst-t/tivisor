@@ -249,13 +249,20 @@ impl Interruption {
         self.cause.is_some() || self.request.is_some()
     }
 
-    /// Whether somebody who wants the end has caused it, and does not wait for long. This is about
-    /// a VM that has ended.
+    /// Whether somebody does not want to wait for the output for long. This is about a VM that has
+    /// ended.
     ///
     /// The guest can turn its power off by itself at the same moment. Nobody knows that when the
-    /// request comes, so only the result counts.
-    pub(super) fn has_caused_end(&self, machine: &MachineHandle) -> bool {
-        self.request.is_some() || self.cause.is_some() && !machine.has_powered_off()
+    /// request comes. After [`Self::terminate`], only the result counts. But a signal always means
+    /// that the user does not want to wait: one that comes a little later, when the result is known,
+    /// even ends the process at once ([`Self::signal`]).
+    pub(super) fn is_hurried(&self, machine: &MachineHandle) -> bool {
+        self.request.is_some()
+            || match self.cause {
+                Some(Cause::Signal(_)) => true,
+                Some(Cause::Terminate) => !machine.has_powered_off(),
+                None => false,
+            }
     }
 
     /// The VM, if nobody has asked for its end. The time for the guest after a signal has to end, so
