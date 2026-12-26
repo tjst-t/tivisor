@@ -383,7 +383,7 @@ pub struct MachineStatus {
     /// The threads of the vCPUs, in the order of their IDs. Empty if there is no VM, for example
     /// during a reset.
     pub vcpus: Vec<VcpuThread>,
-    /// Whether each device works, with its PCI slot. Empty if there is no VM.
+    /// Whether each device works, with its PCI slot. Empty if [`Self::vcpus`] is.
     pub devices: Vec<(u8, Health)>,
     /// The resets until now.
     pub resets: ResetStatistics,
@@ -792,6 +792,35 @@ impl Shared {
 
     /// See [`MachineHandle::status`].
     fn status(&self) -> MachineStatus {
+        /// A guest that resets itself all the time must not keep the caller here.
+        const LOOKS: u32 = 3;
+        let mut looks = 0;
+        loop {
+            looks += 1;
+            let (mut status, devices) = self.status_without_devices();
+            #[cfg(test)]
+            tests::hook::reach(tests::hook::Point::StatusRead);
+            let Some(devices) = devices else {
+                return status;
+            };
+            match devices.health() {
+                Ok(health) => {
+                    status.devices = health;
+                    return status;
+                }
+                // The VM has ended since the look at its state.
+                Err(_) if looks < LOOKS => {}
+                Err(_) => {
+                    status.vcpus.clear();
+                    return status;
+                }
+            }
+        }
+    }
+
+    /// The devices are those to look at next. Dropping the last reference to one can take long, so
+    /// nobody may have the lock then.
+    fn status_without_devices(&self) -> (MachineStatus, Option<Devices>) {
         let state = self.lock();
         let (threads, devices) = match &state.phase {
             Phase::Running {
@@ -799,7 +828,7 @@ impl Shared {
             } => (threads.clone(), Some(source.devices.clone())),
             _ => (Vec::new(), None),
         };
-        let mut status = MachineStatus {
+        let status = MachineStatus {
             state: state.vm_state(),
             has_started: state.started || matches!(state.phase, Phase::Running { .. }),
             activity: state.activity(),
@@ -809,13 +838,7 @@ impl Shared {
             resets: state.statistics.clone(),
             error: state.known_result().and_then(Result::err),
         };
-        // Dropping the last reference to a device can take long.
-        drop(state);
-        #[cfg(test)]
-        tests::hook::reach(tests::hook::Point::StatusRead);
-        // Fails if the VM has ended since then.
-        status.devices = devices.map_or_else(Vec::new, |d| d.health().unwrap_or_default());
-        status
+        (status, devices)
     }
 
     /// What the VM and its devices tell about a save. All of it belongs to the same VM.

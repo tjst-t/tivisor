@@ -10,6 +10,30 @@ use crate::api::request::{Question, answer_question};
 use crate::devices::Health;
 use crate::machine::{Activity, MachineStatus, ResetStatistics, VmState};
 
+/// The next connection, if there is one in time.
+fn accept(listener: &UnixListener, timeout: Duration) -> io::Result<UnixStream> {
+    listener.set_nonblocking(true)?;
+    let start = Instant::now();
+    loop {
+        match listener.accept() {
+            // The connection waits again, also if the listener does not.
+            Ok((socket, _)) => return Ok(socket),
+            Err(e) if e.kind() == ErrorKind::WouldBlock && start.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[test]
+fn a_test_does_not_wait_forever_for_its_client() {
+    let directory = Directory::for_sockets();
+    let listener = UnixListener::bind(directory.0.join("api")).unwrap();
+    let error = accept(&listener, Duration::from_millis(20)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::WouldBlock);
+}
+
 /// Gives one client this reply, and then closes the connection. Returns what the client does.
 fn receive<T>(reply: Vec<u8>, client: impl FnOnce(&Path) -> T) -> T {
     let directory = Directory::for_sockets();
@@ -17,7 +41,9 @@ fn receive<T>(reply: Vec<u8>, client: impl FnOnce(&Path) -> T) -> T {
     let listener = UnixListener::bind(&path).unwrap();
     thread::scope(|scope| {
         scope.spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
+            // If the client never comes, the test fails and does not wait forever.
+            let mut socket = accept(&listener, TIMEOUT).unwrap();
+            socket.set_read_timeout(Some(TIMEOUT)).unwrap();
             let mut request = [0; 1024];
             let length = read(&socket, &mut request).unwrap();
             let expected = r#"{"method":"io.github.tjst-t.tivisor.vm0.GetStatus"}"#;

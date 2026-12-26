@@ -358,9 +358,9 @@ fn the_status_has_the_details() {
         resets: ResetStatistics {
             count: 3,
             last: Some(ResetReason::TripleFault),
-            last_triple_fault: Some("vCPU 0".into()),
+            last_triple_fault: Some("vCPU 0:\n  rip  1".into()),
         },
-        error: Some("no more".into()),
+        error: Some("no\n  more".into()),
         ..running()
     };
     let mut status = status(Vm::Created(vm));
@@ -389,7 +389,7 @@ fn the_status_has_the_details() {
         ("devices.3", None),
         ("resets.count", Some(Value::Integer(3))),
         ("resets.last_reason", Some(text("triple_fault"))),
-        ("resets.last_triple_fault", Some(text("vCPU 0"))),
+        ("resets.last_triple_fault", Some(text("vCPU 0: rip 1"))),
         ("error", Some(text("no more"))),
     ] {
         let path = format!("status.{path}");

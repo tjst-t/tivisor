@@ -572,6 +572,13 @@ fn describe(error: &MachineError, allocation: RamAllocation) -> String {
     }
 }
 
+/// The message without what the user of the command line can change. A name in it cannot contain the
+/// end of a line, because names are printed with quotes.
+fn without_advice(message: &str) -> &str {
+    let (error, _) = message.split_once("\nhint: ").unwrap_or((message, ""));
+    error
+}
+
 fn describe_host(error: &HostError) -> String {
     let advice = match error {
         HostError::OpenKvm(e) => match e.errno() {
@@ -1241,7 +1248,7 @@ fn run_vm(
             let mut interruption = lock(interruption);
             messages.message(&format!("error: cannot start the VM: {e}"));
             interruption.code = Some(EXIT_NOT_STARTED);
-            interruption.failure = Some(e);
+            interruption.failure = Some(without_advice(&e).into());
             return EXIT_NOT_STARTED;
         }
     };
@@ -1360,6 +1367,16 @@ mod tests {
         assert!(text.contains("Permission denied"), "{text}");
         let hint = "\nhint: use --memory-allocation on-demand";
         assert!(text.contains(hint), "{text}");
+    }
+
+    /// The advice is about the command line, which is not what the management API has.
+    #[test]
+    fn the_api_gets_the_error_without_the_advice() {
+        let error = MachineError::Vm(VmError::AllocateRam(io::ErrorKind::OutOfMemory.into()));
+        let text = describe(&error, RamAllocation::OnDemand);
+        assert!(text.contains("hint: "), "{text}");
+        assert_eq!(without_advice(&text), error.to_string());
+        assert_eq!(without_advice("a\nb"), "a\nb");
     }
 
     #[test]

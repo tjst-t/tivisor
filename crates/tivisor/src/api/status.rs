@@ -151,10 +151,10 @@ impl Status {
             status.member("blockers").array(|_| {});
             write_isolation(&self.isolation, status.member("isolation"));
             match &self.vm {
-                Vm::NotCreated(error) => status.member("error").shortened(error, ERROR),
-                Vm::Created(MachineStatus {
+                Vm::NotCreated(error)
+                | Vm::Created(MachineStatus {
                     error: Some(error), ..
-                }) => status.member("error").shortened(error, ERROR),
+                }) => status.member("error").shortened(one_line(error), ERROR),
                 Vm::Creating | Vm::Created(_) => {}
             }
         });
@@ -177,6 +177,11 @@ impl Summary {
             summary.member("sequence").integer(self.sequence);
         });
     }
+}
+
+/// The registers of a vCPU, for example, are a table in the messages.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn write_device(name: &str, slot: u8, health: &Health, to: &mut ObjectWriter<'_>) {
@@ -205,7 +210,7 @@ fn write_resets(vm: Option<&MachineStatus>, to: &mut ObjectWriter<'_>) {
     }
     if let Some(fault) = resets.and_then(|r| r.last_triple_fault.as_ref()) {
         to.member("last_triple_fault")
-            .shortened(fault, TRIPLE_FAULT);
+            .shortened(one_line(fault), TRIPLE_FAULT);
     }
 }
 

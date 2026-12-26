@@ -1,5 +1,7 @@
 //! What an operator can read about the VM, and that it fits to the events.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Receiver, channel};
 
@@ -226,9 +228,10 @@ fn a_vm_can_be_ended_before_its_start_was_announced() {
     assert!(events.recv().is_err());
 }
 
-/// The VM ends between the look at its state and the one at its devices.
+/// The VM ends between the look at its state and the one at its devices. The answer is then the one
+/// of the time after that.
 #[test]
-fn a_vm_that_ends_meanwhile_has_no_devices() {
+fn a_vm_that_ends_meanwhile_has_neither_vcpus_nor_devices() {
     let guest = Guest::new(Duration::MAX);
     guest.assert_runs();
     let slots = |status: &MachineStatus| {
@@ -244,18 +247,52 @@ fn a_vm_that_ends_meanwhile_has_no_devices() {
         super::pause::wait_until("the VM is gone", || ram.lock().unwrap().strong_count() == 0);
     });
     let status = guest.handle.status();
-    assert_eq!((status.boot, status.vcpus.len()), (0, 1));
+    assert_eq!(status.vcpus, []);
     assert_eq!(status.devices, []);
+    // Between the two VMs, it may not be decided yet that another one follows.
+    assert!(
+        (status.boot, status.activity) == (0, None)
+            || (status.boot, status.activity) == (1, Some(Activity::Resetting)),
+        "{status:?}"
+    );
 
     // The next one waits for the test, and until then there is no VM.
-    let status = guest.handle.status();
-    assert_eq!(
-        (status.boot, status.activity),
-        (1, Some(Activity::Resetting))
-    );
-    assert_eq!(status.vcpus, []);
     assert_eq!(guest.handle.reset(), Ok(1));
     guest.build.send(Ok(())).unwrap();
     guest.assert_runs();
-    assert_eq!(guest.handle.status().boot, 1);
+    let status = guest.handle.status();
+    assert_eq!((status.boot, status.vcpus.len()), (1, 1));
+    assert_eq!(slots(&status), slots(&before));
+}
+
+/// A new VM ends each time before its devices are looked at.
+#[test]
+fn a_guest_that_always_resets_itself_does_not_delay_the_status() {
+    /// Resets the VM at every look, and waits for the next one.
+    fn reset_at_every_look(guest: Rc<Guest>, looks: Rc<Cell<u32>>) {
+        hook::set(Point::StatusRead, move || {
+            looks.set(looks.get() + 1);
+            assert!(looks.get() < 10, "it never answers");
+            let boot = guest.handle.reset().unwrap();
+            guest.build.send(Ok(())).unwrap();
+            super::pause::wait_until("the reset", || {
+                let status = guest.handle.status();
+                status.boot == boot && !status.vcpus.is_empty()
+            });
+            guest.assert_runs();
+            reset_at_every_look(Rc::clone(&guest), Rc::clone(&looks));
+        });
+    }
+    let guest = Rc::new(Guest::new(Duration::MAX));
+    guest.assert_runs();
+    let looks = Rc::default();
+    reset_at_every_look(Rc::clone(&guest), Rc::clone(&looks));
+    let status = guest.handle.status();
+    assert_eq!(looks.get(), 3);
+    assert_eq!(
+        (status.boot, &*status.vcpus, &*status.devices),
+        (2, &[][..], &[][..])
+    );
+    // Otherwise the hook keeps the guest.
+    hook::set(Point::StatusRead, || {});
 }
