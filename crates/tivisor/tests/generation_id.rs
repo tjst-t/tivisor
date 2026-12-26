@@ -255,10 +255,11 @@ fn each_vm_from_the_same_data_gets_new_random_numbers() {
     });
     let mut ids = vec![first];
     for guest in guests {
-        guest.wait_for(RESEEDED, 1);
+        // First what fails at once.
         let id = guest.id();
-        assert_eq!(guest.events(), [(0, Some(id)), (0, None)]);
         assert!(!ids.contains(&id), "{ids:?}, {id:?}");
+        assert_eq!(guest.events(), [(0, Some(id)), (0, None)]);
+        guest.wait_for(RESEEDED, 1);
         ids.push(id);
 
         // None of this is a copy.

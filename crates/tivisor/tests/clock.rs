@@ -1026,7 +1026,8 @@ fn a_timer_ends_in_time_when_the_clocks_are_advanced() {
 /// Compares the time that is left on the timer of each vCPU just after a restore with the right one.
 /// Unlike the time of an interrupt, this does not depend on when the host lets the vCPU run.
 ///
-/// Fails if a timer is early. Returns by how much the last one is late at least, or
+/// Fails if a timer is early by more than about 0.1 ms. The test cannot see less, because it does not
+/// know at which moment the timer is read. Returns by how much the last one is late at least, or
 /// [`Duration::MAX`] if that is unknown because a period ends while the test reads the timer.
 fn how_late_timers_are(mode: TimerMode, lengths: &[Duration], advance: Duration) -> Duration {
     /// In nanoseconds.

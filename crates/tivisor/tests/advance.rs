@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tivisor::bus::{ConfigChange, Device};
-use tivisor::clock::{ClockError, ClockState, GuestTime};
+use tivisor::clock::{ClockError, ClockState, GuestTime, TscFrequency};
 use tivisor::control::Event;
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
@@ -817,6 +817,7 @@ struct AfterRestore {
     over_all: Vec<Step>,
     /// The steps that no working clock makes.
     wrong: Vec<Step>,
+    tsc: TscFrequency,
     /// By Linux.
     printed: String,
 }
@@ -844,7 +845,8 @@ fn steps_after_restores(clocksource: &str, missed: Duration, times: usize) -> Ve
         let (output, seen) = (Output::default(), Arc::<Times>::default());
         let config = config(&output, &seen);
         let restored = Running::restore(config, state, &files.ram, false, ANY).unwrap();
-        let advanced = restored.restored().0.advanced;
+        let told = restored.restored().0;
+        let advanced = told.advanced;
         assert!(advanced >= missed);
         wait_until("all processes read the clock", || seen.have_gone_on(6));
         restored.end();
@@ -852,6 +854,7 @@ fn steps_after_restores(clocksource: &str, missed: Duration, times: usize) -> Ve
         all.push(AfterRestore {
             over_all,
             wrong,
+            tsc: told.tsc_frequency,
             printed: text(&output, 0),
         });
     }
@@ -868,22 +871,23 @@ fn check_steps(missed: Duration, times: usize) {
             let AfterRestore {
                 over_all,
                 mut wrong,
+                tsc,
                 ..
             } = after;
             if clocksource == "kvm-clock" {
-                // It is known that this one can go back very little on some hosts (S-T3). It must
-                // not become more without a notice. With another TSC frequency than here, it can be
-                // more, and the test then fails.
-                let little = missed.as_secs().cast_signed() / 2;
+                // It is known that this one can go back very little on some hosts (S-T3). That
+                // depends on the frequency of the TSC, and must not become more without a notice.
+                const LITTLE: i64 = 1_000;
                 wrong.retain(|step| {
-                    let is_little = (-little..0).contains(&step.length());
+                    let is_little = (-LITTLE..0).contains(&step.length());
                     if is_little {
-                        println!("known: {step:?} goes back by {} ns", -step.length());
+                        let back = -step.length();
+                        println!("known: {step:?} goes back by {back} ns, {tsc:?}");
                     }
                     !is_little
                 });
             }
-            assert!(wrong.is_empty(), "{clocksource}: {wrong:?}");
+            assert!(wrong.is_empty(), "{clocksource}, {tsc:?}: {wrong:?}");
             let mut cpus: Vec<_> = over_all.iter().map(|step| step.cpu).collect();
             cpus.sort_unstable();
             assert_eq!(cpus, [0, 1, 2, 3], "{clocksource}: {over_all:?}");
