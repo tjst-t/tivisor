@@ -314,15 +314,24 @@ fn a_save_goes_on_without_its_client() {
 fn a_save_can_be_ended_at_any_moment() {
     let directory = directory();
     let (mut vmm, before) = start(&directory, write_memory());
+    // One that nobody disturbs, to know how long it takes here and now.
+    let files = Files::new();
+    let begin = Instant::now();
+    let job = save(&mut vmm, "first", &files);
+    let duration = begin.elapsed();
+    assert_eq!(member(&job, "state"), "succeeded", "{job}");
+    resume(&mut vmm);
+    vmm.wait_for_guest();
     let mut states = Vec::new();
-    for i in 0..60_u64 {
+    for i in 0..60 {
         let files = Files::new();
         let reply = try_save(&vmm.socket, &format!("s-{i}"), &files.state, &files.ram);
         if reply.contains("TooManyRequests") {
             break;
         }
         let id = member(&reply, "id").to_owned();
-        thread::sleep(Duration::from_millis(i * 4));
+        // From the start until long after the usual end.
+        thread::sleep(duration * (i / 2) / 4);
         let request = match i % 2 {
             0 => format!("{{\"method\":\"{VM}.CancelJob\",\"parameters\":{{\"id\":\"{id}\"}}}}\0"),
             _ => format!("{{\"method\":\"{VM}.Reset\"}}\0"),
@@ -345,15 +354,11 @@ fn a_save_can_be_ended_at_any_moment() {
         vmm.wait_for_guest();
         wait_for_descriptors(&mut vmm, before);
     }
-    // 16 jobs are kept for a while.
-    assert_eq!(states.len(), 16);
+    // 16 jobs are kept for a while, also the first one.
+    assert_eq!(states.len(), 15);
     for i in 0..2 {
         assert!(states.contains(&(i, "canceled".into())), "{states:?}");
     }
-    assert!(
-        states.iter().any(|(_, state)| state == "succeeded"),
-        "{states:?}"
-    );
 }
 
 /// The firmware has variables that cannot be saved yet.

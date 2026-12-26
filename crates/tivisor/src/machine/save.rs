@@ -8,6 +8,7 @@ use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Share
 use crate::blockers::{Blocker, Code, Facts, IO_LIMIT, Operation as Blocked};
 use crate::limit::Limit;
 use crate::save::{PausedVm, Progress, SaveError, SaveFiles, Saved, Source, Stopped, WrittenVm};
+use crate::saved::{RamFileError, SavedStateError};
 use crate::vcpu_threads::{Paused, ThreadsHandle};
 
 #[cfg(test)]
@@ -163,7 +164,8 @@ impl<'a> Operation<'a> {
     }
 
     /// Why the save has ended. If somebody else was the reason, the error of the step does not
-    /// tell it.
+    /// tell it. An error of the host does not count either then: a write that does not end can fail
+    /// long after nobody needs the files any more.
     fn cause(&self, error: SaveError, canceled: &dyn Fn() -> bool) -> SaveError {
         if !matches!(
             error,
@@ -171,6 +173,10 @@ impl<'a> Operation<'a> {
                 | SaveError::Operation(_)
                 | SaveError::Devices(_)
                 | SaveError::Blocked(_)
+                | SaveError::Flush { .. }
+                | SaveError::File(_)
+                | SaveError::State(SavedStateError::Io(_))
+                | SaveError::Ram(RamFileError::Io(_) | RamFileError::Length { .. })
         ) {
             return error;
         }

@@ -716,6 +716,48 @@ fn a_canceled_save_leaves_the_vm_as_before() {
     guest.end();
 }
 
+/// A storage that does not answer can fail long after somebody has given up.
+#[test]
+fn an_error_of_the_host_does_not_hide_that_nobody_wants_the_files_any_more() {
+    type Act = fn(&MachineHandle, &Cell<bool>);
+    type IsExpected = fn(&SaveError) -> bool;
+    let acts: [(Act, IsExpected); 3] = [
+        (
+            |_, is_canceled| is_canceled.set(true),
+            |e| matches!(e, SaveError::Canceled),
+        ),
+        (
+            |handle, _| _ = handle.reset().unwrap(),
+            |e| matches!(e, SaveError::Reset),
+        ),
+        (
+            |handle, _| assert!(handle.end()),
+            |e| matches!(e, SaveError::Operation(OperationError::Ended)),
+        ),
+    ];
+    let read_only = File::open("/dev/null").unwrap();
+    for (act, is_expected) in acts {
+        for name in ["state", "RAM"] {
+            let guest = Guest::new();
+            let files = Files::new();
+            let mut borrowed = files.borrow();
+            match name {
+                "state" => borrowed.state = &read_only,
+                _ => borrowed.ram = &read_only,
+            }
+            let is_canceled = Rc::new(Cell::new(false));
+            let (handle, for_hook) = (guest.handle.clone(), Rc::clone(&is_canceled));
+            // The write has failed already.
+            hook::set(Point::Withdrawn, move || act(&handle, &for_hook));
+            let canceled = || is_canceled.get();
+            let error = guest.handle.save(&borrowed, TIMEOUT, &canceled);
+            let error = error.unwrap_err();
+            assert!(is_expected(&error), "{name}: {error:?}");
+            guest.end();
+        }
+    }
+}
+
 /// The operator does not wait for a save. Whether that succeeds is decided at one moment.
 #[test]
 fn a_reset_cancels_a_save_until_it_has_succeeded() {

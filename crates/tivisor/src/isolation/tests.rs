@@ -207,8 +207,12 @@ fn arguments_that_give_more_access_are_not_permitted() {
     // `F_SETFL` and `F_SETOWN`, for example, can send signals.
     for command in 0..1100 {
         let expected = [libc::F_GETFD, libc::F_ADD_SEALS].contains(&(command as i32));
-        let is_permitted = permits(libc::SYS_fcntl, [7, command, 0, 0, 0]);
+        let arguments = [7, command, 0, 0, 0];
+        let is_permitted = without_api.permits(libc::SYS_fcntl, arguments);
         assert_eq!(is_permitted, expected, "{command}");
+        // A save looks at the flags of the files that a client sends.
+        let expected = expected || command as i32 == libc::F_GETFL;
+        assert_eq!(permits(libc::SYS_fcntl, arguments), expected, "{command}");
     }
 
     // Only stricter rules, and not what lets another process decide.
