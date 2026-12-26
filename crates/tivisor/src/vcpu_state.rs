@@ -1028,6 +1028,7 @@ mod tests {
     use super::*;
     use crate::address_map::AddressMap;
     use crate::bus::{Bus, ConfigChange, DeviceBus};
+    use crate::clock::read_clocks;
     use crate::control::Control;
     use crate::host::Host;
     use crate::topology::Topology;
@@ -1258,12 +1259,12 @@ mod tests {
         let lapic = LapicState::from_bytes(bytes).to_kvm();
         vcpu.fd().set_lapic(&lapic).unwrap();
         let clock = vcpu.clock().unwrap();
-        let moment = vm.clocks(vec![clock.clone()]).unwrap().1;
+        let moment = read_clocks(&vm, std::slice::from_ref(&clock)).1;
         assert!(vcpu.state_since(&moment).is_ok());
         // Stands for a mistake in the calculation. This is much longer than the test.
         let mut wrong = clock;
         wrong.lapic.set_timer_remaining(u32::MAX);
-        let moment = vm.clocks(vec![wrong]).unwrap().1;
+        let moment = read_clocks(&vm, &[wrong]).1;
         let conflict = StateError::Conflict("count of the timer", "initial count");
         assert_eq!(vcpu.state_since(&moment).err(), Some(conflict));
     }
@@ -1298,7 +1299,7 @@ mod tests {
             let mut clock = vcpu.clock().unwrap();
             assert!(!clock.lapic.is_requested(VECTOR));
             clock.read[0] -= Duration::from_secs(age);
-            let moment = vm.clocks(vec![clock]).unwrap().1;
+            let moment = read_clocks(&vm, &[clock]).1;
             write(true);
             let state = vcpu.state_since(&moment).unwrap();
             if !ended && start.elapsed() > Duration::from_secs(1) {

@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::thread;
+use std::thread::{self, LocalKey};
 use std::time::Duration;
 
 use super::*;
@@ -23,24 +23,34 @@ fn vcpu_clocks<'a>(vcpus: impl IntoIterator<Item = &'a Vcpu>) -> Vec<VcpuClock> 
     vcpus.into_iter().map(|v| v.clock().unwrap()).collect()
 }
 
+/// The host can be too busy to read the clocks at one moment, but not every time. This is for
+/// the tests that are about something else.
+pub(crate) fn read_clocks(vm: &Vm, vcpus: &[VcpuClock]) -> (ClockState, ClockMoment) {
+    retry(|| vm.clocks(vcpus.to_vec())).unwrap()
+}
+
+fn clocks<'a>(vm: &Vm, vcpus: impl IntoIterator<Item = &'a Vcpu>) -> ClockState {
+    read_clocks(vm, &vcpu_clocks(vcpus)).0
+}
+
+type Busy = LocalKey<Cell<usize>>;
+
 thread_local! {
-    /// How many of the next readings of this thread work, and how many fail after them.
-    static BUSY: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    /// How many of the next readings of the clocks of the host fail in this thread.
+    pub(super) static BUSY_READINGS: Cell<usize> = const { Cell::new(0) };
+    /// The same for the checks of a TSC.
+    pub(super) static BUSY_CHECKS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The next `count` readings of this thread fail.
 pub(crate) fn fail_readings(count: usize) {
-    BUSY.set((0, count));
+    BUSY_READINGS.set(count);
 }
 
-pub(super) fn be_too_busy() -> Result<(), ClockError> {
-    let (next, error) = match BUSY.get() {
-        (0, 0) => ((0, 0), 0),
-        (0, fail) => ((0, fail - 1), MAX_ERROR + 1),
-        (work, fail) => ((work - 1, fail), 0),
-    };
-    BUSY.set(next);
-    check_error(error)
+pub(super) fn be_too_busy(busy: &'static Busy) -> Result<(), ClockError> {
+    let left = busy.get();
+    busy.set(left.saturating_sub(1));
+    check_error(if left > 0 { MAX_ERROR + 1 } else { 0 })
 }
 
 const COMMON: ClockStatus = ClockStatus {
@@ -312,7 +322,7 @@ fn a_pair_that_is_not_exact_enough_is_an_error() {
 fn a_vm_on_a_host_without_a_stable_tsc_works_but_has_no_clocks() {
     let vm = vm(2);
     let vcpus = vm.create_vcpus().unwrap();
-    let first = vm.clocks(vcpu_clocks(&vcpus)).unwrap().0;
+    let first = clocks(&vm, &vcpus);
     vm.pretend_tsc_frequency(None);
     assert_common(status(&vm, &vcpus));
     assert_eq!(vm.tsc_frequency(), None);
@@ -331,7 +341,7 @@ fn the_tsc_is_advanced_as_fast_as_it_was() {
     let vm = vm(1);
     let vcpus = vm.create_vcpus().unwrap();
     let offsets = [vcpus[0].tsc_offset().unwrap()];
-    let saved = vm.clocks(vcpu_clocks(&vcpus)).unwrap().0;
+    let saved = clocks(&vm, &vcpus);
     assert_eq!(saved.host_khz, saved.tsc_khz);
     assert!(!saved.tsc_was_scaled);
     assert_eq!(saved.tsc_offsets, offsets);
@@ -348,7 +358,7 @@ fn the_tsc_is_advanced_as_fast_as_it_was() {
             ..saved.clone()
         };
         set(&vm.keep_alive(), &[&vcpus[0]], &state, HOUR).unwrap();
-        let now = vm.clocks(vcpu_clocks(&vcpus)).unwrap().0;
+        let now = clocks(&vm, &vcpus);
         // The clock went on after it was set, which does not count.
         let after = now.kvmclock - saved.kvmclock - HOUR.as_nanos() as u64;
         let advanced = now.tsc[0] - saved.tsc[0] - cycles(after, saved.tsc_khz);
@@ -372,7 +382,7 @@ fn a_moment_belongs_to_one_vm() {
     let clocks = vcpu_clocks(&vcpus);
     thread::sleep(Duration::from_millis(20));
     let before = Instant::now();
-    let moment = one.clocks(clocks.clone()).unwrap().1;
+    let moment = read_clocks(&one, &clocks).1;
     for (vcpu, clock) in vcpus.iter().zip(&clocks) {
         let (known, until) = moment.of(vcpu.vm().id(), vcpu.id()).unwrap();
         assert_eq!(known.vcpu, vcpu.id());
@@ -430,25 +440,29 @@ fn only_an_imprecise_reading_is_repeated_and_not_forever() {
 fn a_restore_waits_until_the_host_is_less_busy() {
     let vm = vm(2);
     let vcpus = vm.create_vcpus().unwrap();
-    let saved = vm.clocks(vcpu_clocks(&vcpus)).unwrap().0;
+    let saved = clocks(&vm, &vcpus);
     let vcpus: Vec<&Vcpu> = vcpus.iter().collect();
     let set = || set(&vm.keep_alive(), &vcpus, &saved, Duration::ZERO);
-    // While it reads the clocks of the host, or while it checks the TSC of the first vCPU.
-    for before in [0, 1] {
-        BUSY.set((before, RETRIES - 1));
+    // The other half is for the real host, which can be too busy as well.
+    const SOME: usize = RETRIES / 2;
+    for busy in [&BUSY_READINGS, &BUSY_CHECKS] {
+        busy.set(SOME);
         let (status, since) = set().unwrap();
         assert_common(status);
+        assert_eq!(busy.get(), 0);
         // The clocks went on during all attempts, so the timers have to go on too.
-        assert!(since.elapsed() >= Duration::from_millis(RETRIES as u64 - 1));
-        BUSY.set((before, RETRIES));
+        assert!(since.elapsed() >= Duration::from_millis(SOME as u64));
+        // Exactly as many as there are attempts.
+        busy.set(RETRIES);
         assert!(matches!(set(), Err(ClockError::Imprecise { .. })));
-        assert_eq!(BUSY.get(), (0, 0));
+        assert_eq!(busy.get(), 0);
     }
     // The caller of a save can decide itself.
-    BUSY.set((0, 1));
-    let clocks = || vm.clocks(vcpu_clocks(vcpus.iter().copied()));
-    assert!(matches!(clocks(), Err(ClockError::Imprecise { .. })));
-    clocks().unwrap();
+    BUSY_READINGS.set(1);
+    let result = vm.clocks(vcpu_clocks(vcpus.iter().copied()));
+    assert!(matches!(result, Err(ClockError::Imprecise { .. })));
+    assert_eq!(BUSY_READINGS.get(), 0);
+    clocks(&vm, vcpus.iter().copied());
 }
 
 #[test]
@@ -508,7 +522,7 @@ fn clocks_are_not_set_if_kvm_scales_the_tsc_differently() {
         let vm = builder.build();
         let vcpus = vm.create_vcpus().unwrap();
         let vcpus: Vec<&Vcpu> = vcpus.iter().collect();
-        let mut saved = vm.clocks(vcpu_clocks(vcpus.iter().copied())).unwrap().0;
+        let mut saved = clocks(&vm, vcpus.iter().copied());
         let set = |saved: &ClockState| set(&vm.keep_alive(), &vcpus, saved, Duration::ZERO);
         assert_common(set(&saved).unwrap().0);
         let right = vm.tsc_frequency().unwrap();
@@ -535,8 +549,7 @@ fn many_vcpus_without_a_common_clock_do_not_prevent_a_save() {
     // KVM notices it now.
     set_kvmclock(vm.keep_alive().fd(), 0).unwrap();
     let errors = (0..100).map(|_| {
-        // Other work on the host can prevent it, but not every time.
-        let clocks = retry(|| vm.clocks(vcpu_clocks(&vcpus))).unwrap().0;
+        let clocks = clocks(&vm, &vcpus);
         assert!(!clocks.was_common);
         clocks.error
     });

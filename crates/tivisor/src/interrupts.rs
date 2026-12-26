@@ -499,6 +499,7 @@ mod tests {
 
     use super::*;
     use crate::address_map::{AddressMap, Region, RegionKind};
+    use crate::clock::read_clocks;
     use crate::host::Host;
     use crate::range_map::AddressRange;
     use crate::topology::Topology;
@@ -552,8 +553,8 @@ mod tests {
         let [one, other] = [vm(2), vm(2)];
         let states = |vm: &Vm| {
             let vcpus = vm.create_vcpus().unwrap();
-            let clocks = vcpus.iter().map(|v| v.clock().unwrap()).collect();
-            let moment = vm.clocks(clocks).unwrap().1;
+            let clocks: Vec<_> = vcpus.iter().map(|v| v.clock().unwrap()).collect();
+            let moment = read_clocks(vm, &clocks).1;
             let states = vcpus.iter().map(|v| v.state_since(&moment).unwrap());
             (states.collect::<Vec<_>>(), moment)
         };
@@ -584,7 +585,7 @@ mod tests {
     fn a_restore_needs_the_vcpus_of_the_same_vm() {
         let [one, other] = [vm(1), vm(1)];
         let old = one.create_vcpus().unwrap().remove(0);
-        let (clocks, moment) = one.clocks(vec![old.clock().unwrap()]).unwrap();
+        let (clocks, moment) = read_clocks(&one, &[old.clock().unwrap()]);
         let saved = vec![old.state_since(&moment).unwrap()];
         let ioapic = one.interrupts().stop().state(&moment, &saved).unwrap().0;
         let new = other.create_vcpus_to_restore().unwrap();

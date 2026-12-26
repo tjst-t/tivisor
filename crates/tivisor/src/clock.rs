@@ -546,7 +546,7 @@ fn retry<T>(mut read: impl FnMut() -> Result<T, ClockError>) -> Result<T, ClockE
 /// scales the TSC, and how it rounds, is only known from outside (S-T2).
 fn check_tsc(vcpu: &Vcpu, frequency: &TscFrequency, offset: u64) -> Result<(), ClockError> {
     #[cfg(test)]
-    tests::be_too_busy()?;
+    tests::be_too_busy(&tests::BUSY_CHECKS)?;
     let mut nanoseconds = 0;
     for _ in 0..ATTEMPTS {
         let before = host_tsc();
@@ -584,7 +584,7 @@ struct Reading {
 impl Reading {
     fn take(vm: &VmFd, frequency: &TscFrequency) -> Result<Self, ClockError> {
         #[cfg(test)]
-        tests::be_too_busy()?;
+        tests::be_too_busy(&tests::BUSY_READINGS)?;
         let read = || vm.get_clock().map_err(kvm_error("read kvmclock"));
         let clock = read()?;
         let has_pair = clock.flags & PAIR == PAIR;
@@ -763,7 +763,7 @@ pub(crate) fn set(
 }
 
 #[cfg(test)]
-pub(crate) use tests::fail_readings;
+pub(crate) use tests::{fail_readings, read_clocks};
 
 #[cfg(test)]
 mod tests;
