@@ -87,6 +87,10 @@ pub(super) enum Cause {
     Terminate,
 }
 
+fn ended_by(signal: libc::c_int) -> String {
+    format!("{} ended the VM", signals::name(signal))
+}
+
 /// Smaller than 128, so there is an exit code for each.
 fn signal_code(signal: libc::c_int) -> u8 {
     EXIT_SIGNAL + signal as u8
@@ -135,6 +139,14 @@ pub(super) struct PowerOffRequest {
     is_over: bool,
 }
 
+fn power_off_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(timeout) = super::defects::power_off_timeout() {
+        return timeout;
+    }
+    limit(POWER_OFF_TIMEOUT)
+}
+
 impl PowerOffRequest {
     fn new(signal: libc::c_int, now: Instant) -> Self {
         Self {
@@ -153,7 +165,7 @@ impl PowerOffRequest {
     /// Asks the guest if necessary. `ask` returns which VM knows about it, if there is one.
     /// Returns true instead if the guest had enough time. A reset does not give it more.
     fn is_late(&mut self, now: Instant, resets: u64, ask: impl FnOnce() -> Option<u64>) -> bool {
-        if now.saturating_duration_since(self.since) >= limit(POWER_OFF_TIMEOUT) {
+        if now.saturating_duration_since(self.since) >= power_off_timeout() {
             return true;
         }
         if self.asked != Some(resets) {
@@ -196,8 +208,18 @@ impl Interruption {
     }
 
     /// Whether anybody but the guest has asked for the end.
+    #[cfg(test)]
     pub(super) fn was_asked(&self) -> bool {
         self.cause.is_some() || self.request.is_some()
+    }
+
+    /// Whether somebody who wants the end has caused it, and does not wait for long. This is about
+    /// a VM that has ended.
+    ///
+    /// The guest can turn its power off by itself at the same moment. Nobody knows that when the
+    /// request comes, so only the result counts.
+    pub(super) fn has_caused_end(&self, machine: &MachineHandle) -> bool {
+        self.request.is_some() || self.cause.is_some() && !machine.has_powered_off()
     }
 
     /// Whether the guest still has time to turn its power off.
@@ -223,9 +245,13 @@ impl Interruption {
         if self.is_over() {
             return true;
         }
+        let end_by = |shared: &mut Self, signal| {
+            messages.message(&ended_by(signal));
+            shared.decide(Outcome::new(signal_code(signal)));
+            true
+        };
         let Some(machine) = self.machine.clone() else {
-            self.decide(Outcome::new(signal_code(signal)));
-            return true;
+            return end_by(self, signal);
         };
         if let Some(result) = machine.result()
             && result != Ok(End::Requested)
@@ -235,10 +261,7 @@ impl Interruption {
             return true;
         }
         match (self.cause, &self.request) {
-            (Some(Cause::Signal(first)), _) => {
-                self.decide(Outcome::new(signal_code(first)));
-                return true;
-            }
+            (Some(Cause::Signal(first)), _) => return end_by(self, first),
             (Some(Cause::Terminate), _) => {
                 messages.message(ENDED_BY_API);
                 self.decide(Outcome::new(0));
@@ -261,7 +284,7 @@ impl Interruption {
                 "{}: waiting up to {} seconds for the guest to turn its power off; a second \
                  signal ends the VM at once, but if it is the same one, only after {} second",
                 signals::name(signal),
-                limit(POWER_OFF_TIMEOUT).as_secs(),
+                power_off_timeout().as_secs(),
                 REPEAT_INTERVAL.as_secs()
             ));
             self.request = Some(PowerOffRequest::new(signal, now));
@@ -293,7 +316,7 @@ impl Interruption {
         if request.is_late(Instant::now(), resets, ask) {
             messages.message(&format!(
                 "warning: the guest did not turn its power off within {} seconds",
-                limit(POWER_OFF_TIMEOUT).as_secs()
+                power_off_timeout().as_secs()
             ));
             machine.end();
             self.cause = Some(Cause::Signal(request.signal));
@@ -362,8 +385,7 @@ impl Interruption {
                         Some(Cause::Signal(signal)) => signal,
                         _ => libc::SIGTERM,
                     };
-                    let end = format!("{} ended the VM", signals::name(signal));
-                    (signal_code(signal), Some(end))
+                    (signal_code(signal), Some(ended_by(signal)))
                 }
             },
             Err(e) if !machine.has_started() => {
@@ -464,11 +486,12 @@ pub(super) fn handle_signals(
                     // Every process of the user can send it, so it says nothing.
                     Some(tivisor::api::END_SIGNAL) => shared.is_finish_wanted,
                     Some(signal) => shared.signal(signal, &messages),
-                    None => {
-                        shared.ask_guest(&messages);
-                        false
-                    }
+                    None => false,
                 };
+                if !ends_now {
+                    // Also after a signal, or somebody could prevent this by sending them.
+                    shared.ask_guest(&messages);
+                }
                 is_waiting = shared.is_waiting();
                 ends_now
             };

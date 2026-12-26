@@ -16,6 +16,8 @@ use super::*;
 const PROCESS: &str = "run::defects::end::process_that_ends";
 /// The file with the name of the [`Moment`].
 const MOMENT: &str = "moment";
+/// If this is there, the process tells how long it waits for the reader of the output.
+const PATIENCE: &str = "patience";
 
 static SHARED: OnceLock<Arc<Mutex<Interruption>>> = OnceLock::new();
 static PAUSES: AtomicBool = AtomicBool::new(false);
@@ -102,6 +104,7 @@ fn process_that_ends() {
     if let Some(flag) = flag {
         flag.store(true, Ordering::SeqCst);
     }
+    REPORTS_PATIENCE.store(directory.join(PATIENCE).exists(), Ordering::SeqCst);
     // Without a VM, nothing else takes time before the end.
     SLOW_REPLY.store(moment.starts_with("Creating"), Ordering::SeqCst);
     let disk = directory.join("disk");
@@ -236,8 +239,22 @@ const RESTARTED: &str = "the VM was restarted 1 times";
 const RESTARTS: &str = "the guest restarts the VM";
 
 const CASES: &[Case] = &[
-    case(Creating, Waits, &[Signal(TERM, None)], 143, "signals", &[]),
-    case(Creating, Waits, &[Signal(INT, None)], 130, "signals", &[]),
+    case(
+        Creating,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "signals",
+        &[BY_TERM],
+    ),
+    case(
+        Creating,
+        Waits,
+        &[Signal(INT, None)],
+        130,
+        "signals",
+        &["SIGINT ended the VM"],
+    ),
     case(
         Creating,
         Waits,
@@ -343,7 +360,7 @@ const CASES: &[Case] = &[
         &[Signal(TERM, Some(ENDED)), Signal(INT, None)],
         143,
         "signals",
-        &[],
+        &[BY_TERM],
     ),
     case(
         Ending,
@@ -371,7 +388,7 @@ const CASES: &[Case] = &[
         ],
         143,
         "signals",
-        &[],
+        &[BY_TERM],
     ),
     case(
         Ending,
@@ -450,7 +467,7 @@ const CASES: &[Case] = &[
         &[Signal(TERM, Some(ENDED)), WrongKernel],
         143,
         "main",
-        &[],
+        &[BY_TERM],
     ),
     case(
         EndingAndMainIsFirst,
@@ -515,7 +532,7 @@ fn ask(socket: &Path, method: &str) -> io::Result<String> {
 }
 
 #[track_caller]
-fn wait_for_status(socket: &Path, expected: &str) {
+pub(super) fn wait_for_status(socket: &Path, expected: &str) {
     let start = Instant::now();
     loop {
         let status = ask(socket, "GetStatus");
@@ -636,6 +653,36 @@ fn what_is_left_of_a_vm_without_power_is_no_error() {
     let errors = errors.join().unwrap();
     assert_eq!(code, Some(0), "{errors}");
     assert!(errors.contains("its end is not complete"), "{errors}");
+}
+
+/// The guest has already turned its power off, so its last output is as important as without the
+/// request. This takes 30 seconds, until the VM gives up the other vCPU.
+#[test]
+fn a_request_after_the_power_is_off_does_not_shorten_the_wait_for_the_output() {
+    for (name, kernel, patience) in [
+        ("late-request", block_and_power_off(), "10s"),
+        ("request", only_wait(), "1s"),
+    ] {
+        let files = Files::new(name, &boot::bzimage(kernel));
+        fs::remove_file(files.0.join("disk")).unwrap();
+        files.add(MOMENT, b"Running");
+        files.add(PATIENCE, b"");
+        let (_directory, socket) = add_socket(&files);
+        let (mut process, _lines, errors) = files.start_test(PROCESS, false);
+        let has_power = kernel == only_wait();
+        let state = match has_power {
+            true => r#""state":"running","pause"#,
+            false => ENDING,
+        };
+        wait_for_status(&socket, state);
+        ask(&socket, "Terminate").unwrap();
+        let code = process.wait().code();
+        let errors = errors.join().unwrap();
+        assert_eq!(code, Some(0), "{errors}");
+        assert_eq!(errors.contains(BY_API), has_power, "{errors}");
+        let expected = format!("{WAITS_FOR_OUTPUT}{patience}\n");
+        assert!(errors.contains(&expected), "{errors}");
+    }
 }
 
 /// Nobody reads the messages, so the process waits at its end, and the API can still tell why.

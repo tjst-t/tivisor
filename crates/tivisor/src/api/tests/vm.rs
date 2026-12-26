@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 
 use super::*;
 use crate::api::request::{Asked, NotAsked, Question, answer_question, write_refusal};
@@ -785,11 +786,12 @@ fn the_vm_can_be_ended_without_a_reply() {
 fn the_end_can_wait_for_the_last_replies() {
     let (go, wait) = mpsc::channel::<()>();
     let (asked, is_asked) = mpsc::channel();
-    let operator = Fake::new(move || {
+    let ask = move || {
         asked.send(()).unwrap();
         wait.recv().unwrap();
         status(Vm::Created(running()))
-    });
+    };
+    let operator = Fake::with_terminate(ask, || {});
     let mut server = Running::with_operator(0, Limits::DEFAULT, answer, operator);
     let replies = server.server.as_ref().unwrap().replies();
     // Nobody waits for a reply.
@@ -810,13 +812,16 @@ fn the_end_can_wait_for_the_last_replies() {
 
     let expected = answer_question(Question::Status, "00ff", &status(Vm::Created(running())));
     let expected = expected.unwrap();
-    let finishing = replies.clone();
-    let finishing = thread::spawn(move || finishing.finish(TIMEOUT));
-    thread::sleep(20 * MS);
-    assert!(!finishing.is_finished());
+    let is_sent = replies.when_sent();
+    // After the reply to another request, the server knows for which ones somebody waits.
+    assert_eq!(call(&mut idle, INFO).unwrap(), Some(reply(INFO)));
+    assert_eq!(is_sent.try_recv(), Err(TryRecvError::Empty));
     go.send(()).unwrap();
     // The second request of this client has begun after that, and nobody waits for it.
-    finishing.join().unwrap();
+    assert_eq!(
+        is_sent.recv_timeout(TIMEOUT),
+        Err(RecvTimeoutError::Disconnected)
+    );
     waiting.set_nonblocking(true).unwrap();
     let mut received = vec![0; expected.len()];
     waiting.read_exact(&mut received).unwrap();
@@ -825,6 +830,24 @@ fn the_end_can_wait_for_the_last_replies() {
         waiting.read(&mut [0]).unwrap_err().kind(),
         ErrorKind::WouldBlock
     );
+
+    is_asked.recv_timeout(TIMEOUT).unwrap();
+    go.send(()).unwrap();
+    // Nobody waits for the second one either if the client wants no replies.
+    let mut quiet = server.connect();
+    let oneway = format!(r#"{{"method":"{VM}.Terminate","oneway":true}}"#);
+    quiet.write_all(&terminated(&oneway).repeat(2)).unwrap();
+    is_asked.recv_timeout(TIMEOUT).unwrap();
+    let is_sent = replies.when_sent();
+    assert_eq!(call(&mut idle, INFO).unwrap(), Some(reply(INFO)));
+    assert_eq!(is_sent.try_recv(), Err(TryRecvError::Empty));
+    go.send(()).unwrap();
+    is_asked.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(
+        is_sent.recv_timeout(TIMEOUT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    assert!(start.elapsed() < TIMEOUT);
 
     // The server ends, so there will be no reply. This does not wait for one.
     server.server = None;

@@ -19,8 +19,8 @@ pub struct Process(pub Child);
 impl Process {
     /// Starts this program with only one of its ignored tests.
     ///
-    /// SIGINT and SIGTERM are blocked, because the test is not on the first thread, and that one
-    /// must not receive them.
+    /// SIGINT, SIGTERM and the signal of the API are blocked, because the test is not on the first
+    /// thread, and that one must not receive them.
     pub fn start(test: &str, value: &OsStr, stdout: Stdio, stderr: Stdio) -> Self {
         Self::start_with(test, value, stdout, stderr, false)
     }
@@ -67,6 +67,7 @@ impl Process {
                 libc::sigemptyset(&raw mut signals);
                 libc::sigaddset(&raw mut signals, libc::SIGINT);
                 libc::sigaddset(&raw mut signals, libc::SIGTERM);
+                libc::sigaddset(&raw mut signals, tivisor::api::END_SIGNAL);
                 libc::pthread_sigmask(libc::SIG_BLOCK, &raw const signals, std::ptr::null_mut());
             }
             Ok(())

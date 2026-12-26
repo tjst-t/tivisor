@@ -1043,12 +1043,14 @@ fn run_vm(
         // All of this is known before the wait for the output, during which the user can end
         // the process.
         interruption.report_end(&handle, result, messages);
-        // If somebody has asked for the end, whoever does that does not wait for long. But the last
-        // output of a guest that turns its power off must not get lost if somebody reads it.
-        match interruption.was_asked() {
+        // The last output of a guest that turns its power off must not get lost if somebody reads it.
+        let patience = match interruption.has_caused_end(&handle) {
             true => OUTPUT_PATIENCE,
             false => OUTPUT_TIMEOUT,
-        }
+        };
+        #[cfg(test)]
+        defects::waits_for_output(patience, messages);
+        patience
     };
 
     let lost = serial.finish_unless_stuck(limit(patience), limit(OUTPUT_TIMEOUT));

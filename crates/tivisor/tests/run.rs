@@ -3,6 +3,7 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -866,6 +867,31 @@ fn kib(path: &str, name: &str) -> Option<u64> {
     value.trim().strip_suffix(" kB")?.parse().ok()
 }
 
+/// Waits for the end of the process, and returns the most memory that it has used, in KiB. The
+/// process still has to be waited for as usual.
+fn most_memory(process: &Process) -> u64 {
+    // SAFETY: zeros are valid for these types.
+    let (mut info, mut usage) = unsafe { mem::zeroed::<(libc::siginfo_t, libc::rusage)>() };
+    wait_until("the process ends", || {
+        // The function of the C library does not return the usage.
+        // SAFETY: the call writes only to these two variables.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_waitid,
+                libc::P_PID,
+                process.0.id(),
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                &raw mut usage,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        // SAFETY: the call has set this member, also if the process still runs.
+        unsafe { info.si_pid() != 0 }
+    });
+    usage.ru_maxrss as u64
+}
+
 #[test]
 fn prepared_ram_is_in_use_from_the_beginning() {
     let files = Directory::new();
@@ -894,7 +920,7 @@ fn a_signal_ends_the_process_while_the_ram_is_prepared() {
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(wait()));
     let mut late = Vec::new();
-    for (signal, code, _) in SIGNALS {
+    for (signal, code, message) in SIGNALS {
         let mut checks = 0;
         let mut attempts = 0;
         while checks < CHECKS {
@@ -918,20 +944,22 @@ fn a_signal_ends_the_process_while_the_ram_is_prepared() {
             assert_eq!(result, 0);
             process.signal(signal);
             process.signal(libc::SIGCONT);
+            let used = most_memory(&process);
             let (result, output, errors) = process.finish();
-            assert_eq!(result, Some(code), "{errors}");
-            // Otherwise, the VM may have started, which causes messages.
+            assert_eq!((result, &*errors), (Some(code), message));
+            assert_eq!(output, "");
             if is_preparing {
                 checks += 1;
-                if !output.is_empty() || !errors.is_empty() {
-                    late.push(errors);
+                // This number is not exact either.
+                if used > (RAM_MIB << 10) / 16 * 15 {
+                    late.push(used);
                 }
             }
         }
     }
     assert!(
         late.len() <= MAX_LATE,
-        "the process did not end while it prepared the RAM: {late:?}"
+        "the process did not end while it prepared the RAM: {late:?} KiB"
     );
 }
 
@@ -1517,7 +1545,7 @@ fn queued(pipe: &impl AsRawFd) -> usize {
 
 /// Looks until the condition is true.
 #[track_caller]
-fn wait_until(what: &str, condition: impl Fn() -> bool) {
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     let start = Instant::now();
     while !condition() {
         assert!(start.elapsed() < TIMEOUT, "{what}");

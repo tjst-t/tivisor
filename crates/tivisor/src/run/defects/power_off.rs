@@ -8,6 +8,8 @@ use std::os::unix::ffi::OsStringExt;
 pub(super) const PROCESS: &str = "run::defects::power_off::process_with_a_disk";
 /// The process waits before the first start of the VM until a signal had its effect.
 const WAIT_BEFORE_START: &str = "wait-before-start";
+/// The guest has only a second to turn its power off.
+const SHORT: &str = "short";
 
 static WAITS_BEFORE_START: AtomicBool = AtomicBool::new(false);
 
@@ -36,6 +38,7 @@ fn process_with_a_disk() {
     let directory = PathBuf::from(directory);
     IS_PATIENT.store(true, Ordering::SeqCst);
     WAITS_BEFORE_START.store(directory.join(WAIT_BEFORE_START).exists(), Ordering::SeqCst);
+    SHORT_POWER_OFF.store(directory.join(SHORT).exists(), Ordering::SeqCst);
     let initramfs = directory.join("initramfs");
     let code = exit_code_of(Arguments {
         api: fs::read(directory.join("api"))
@@ -246,6 +249,77 @@ fn a_guest_that_restarts_after_a_signal_is_asked_again() {
     let errors = errors.join().unwrap();
     assert_eq!(code, Some(143), "{errors}");
     assert!(errors.contains(&waits()), "{errors}");
+}
+
+/// Sends the signal of the API to the process again and again, until this is dropped. Every program
+/// of the user can do that.
+struct Disturbance(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+
+impl Disturbance {
+    /// The process must not be waited for before the drop.
+    fn new(process: &Process) -> Self {
+        let is_over = Arc::<AtomicBool>::default();
+        let (process, stop) = (process.0.id() as i32, Arc::clone(&is_over));
+        let thread = thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                // SAFETY: nobody has waited for the process yet, so the ID is still its own.
+                unsafe { libc::kill(process, tivisor::api::END_SIGNAL) };
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        Self(is_over, Some(thread))
+    }
+}
+
+impl Drop for Disturbance {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        let _ = self.1.take().unwrap().join();
+    }
+}
+
+/// The time for the guest and the next attempts do not depend on a moment without a signal.
+#[test]
+fn signals_that_mean_nothing_do_not_stop_the_wait_for_the_guest() {
+    let files = Files::new("disturbed", &restart_on_button());
+    let (_directory, _socket) = state::add_socket(&files);
+    let (mut process, lines, errors) = files.start();
+    wait_for(&lines, "ready");
+    let disturbance = Disturbance::new(&process);
+    send(&process, libc::SIGTERM);
+    // Each VM is asked, because it has not reacted to a request before its start.
+    for _ in 0..3 {
+        wait_for(&lines, "ready");
+    }
+    drop(disturbance);
+    send(&process, libc::SIGINT);
+    assert_eq!(
+        process.wait().code(),
+        Some(143),
+        "{}",
+        errors.join().unwrap()
+    );
+
+    let files = Files::new("disturbed-late", &boot::bzimage(only_wait()));
+    files.add(SHORT, b"");
+    let (_directory, socket) = state::add_socket(&files);
+    let (mut process, lines, errors) = files.start();
+    end::wait_for_status(&socket, r#""state":"running""#);
+    let disturbance = Disturbance::new(&process);
+    send(&process, libc::SIGTERM);
+    // The guest ignores the button. The output ends with the process.
+    let end = loop {
+        if let Err(e) = lines.recv_timeout(TIMEOUT) {
+            break e;
+        }
+    };
+    drop(disturbance);
+    assert_eq!(end, mpsc::RecvTimeoutError::Disconnected);
+    let code = process.wait().code();
+    let errors = errors.join().unwrap();
+    assert_eq!(code, Some(143), "{errors}");
+    let late = "warning: the guest did not turn its power off within 1 seconds\n";
+    assert!(errors.contains(late), "{errors}");
 }
 
 /// It has nothing to lose.

@@ -59,6 +59,9 @@ const _: () = assert!(MARK.len() == 8);
 /// The message of [`finishes`], before the name of the thread.
 const FINISHES: &str = "test: the process is ended by ";
 
+/// The message of [`waits_for_output`], before the time.
+const WAITS_FOR_OUTPUT: &str = "test: the patience for the output is ";
+
 static BLOCKED: AtomicBool = AtomicBool::new(false);
 static PANIC_IN_NEXT_VM: AtomicBool = AtomicBool::new(false);
 static STOP_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
@@ -71,6 +74,8 @@ static SLOW_NAMES: AtomicBool = AtomicBool::new(false);
 static REPORTS_END: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_FINISH: AtomicBool = AtomicBool::new(false);
 static SLOW_REPLY: AtomicBool = AtomicBool::new(false);
+static REPORTS_PATIENCE: AtomicBool = AtomicBool::new(false);
+static SHORT_POWER_OFF: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_VM: AtomicBool = AtomicBool::new(false);
 
 fn print_mark() {
@@ -126,6 +131,20 @@ pub(super) fn finishes(messages: &Output) {
         };
         messages.message(&format!("{FINISHES}{name}"));
     }
+}
+
+/// The main thread waits for the output as long as somebody takes something in each `patience`.
+pub(super) fn waits_for_output(patience: Duration, messages: &Output) {
+    if REPORTS_PATIENCE.load(Ordering::SeqCst) {
+        messages.message(&format!("{WAITS_FOR_OUTPUT}{patience:?}"));
+    }
+}
+
+/// How long the guest can take to turn its power off, if a test wants another time than usual.
+pub(super) fn power_off_timeout() -> Option<Duration> {
+    SHORT_POWER_OFF
+        .load(Ordering::SeqCst)
+        .then_some(Duration::from_secs(1))
 }
 
 /// It is decided how the process ends, and nobody has begun to end it.

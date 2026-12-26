@@ -95,12 +95,17 @@ impl Replies {
     /// Waits until the replies to all requests that the server has begun are sent, but not longer
     /// than `timeout`. It continues to serve its clients, but nobody waits for later requests.
     pub fn finish(&self, timeout: Duration) {
+        let _ = self.when_sent().recv_timeout(timeout);
+    }
+
+    /// Asks for the end of that wait: it is when nobody can send to the receiver any more.
+    pub(super) fn when_sent(&self) -> Receiver<()> {
         let (awaiting, is_done) = mpsc::channel();
         // If the thread has ended already, or ends now, it drops this.
         if self.awaiting.send(Awaiting(awaiting)).is_ok() {
             self.wake.send();
-            let _ = is_done.recv_timeout(timeout);
         }
+        is_done
     }
 }
 
@@ -401,7 +406,11 @@ impl Serving {
         let (limits, now) = (&self.shared.limits, Instant::now());
         match reply {
             Reply::Send(reply) => client.connection.reply(reply, limits, now),
-            Reply::Nothing => client.connection.continue_without_reply(limits, now),
+            Reply::Nothing => {
+                // The next request can begin at once, and nobody waits for that one.
+                client.is_awaited = false;
+                client.connection.continue_without_reply(limits, now);
+            }
             Reply::Close => {
                 self.clients[connection] = None;
                 return;

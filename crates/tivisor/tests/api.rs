@@ -1062,7 +1062,7 @@ fn varlinkctl_can_use_the_api() {
     for (method, expected) in [
         (
             "GetCapabilities",
-            r#""features":["GetCapabilities","GetStatus"]"#,
+            r#""features":["GetCapabilities","GetStatus","Terminate"]"#,
         ),
         (
             "GetStatus",
@@ -1096,13 +1096,16 @@ fn terminate(socket: &Path, arguments: &[&str]) {
     let mut may_have_worked = false;
     loop {
         let (code, output, errors) = client("terminate", socket, arguments);
-        // A busy host can need longer than the command waits. The request can have an effect then,
-        // and the callers check how the process ends.
-        may_have_worked |= errors.contains("timed out");
-        if may_have_worked && !socket.exists() {
+        // A busy host can need longer than the command waits, or than the process waits for its
+        // reply at the end. The request can have an effect then, and the callers check how the
+        // process ends.
+        may_have_worked |= code == Some(4);
+        let is_gone = !socket.exists() || code == Some(1) && !errors.contains("timed out");
+        if may_have_worked && is_gone {
             return;
         }
-        if errors.contains("timed out") && start.elapsed() < TIMEOUT {
+        let is_late = code == Some(4) || errors.contains("timed out");
+        if is_late && start.elapsed() < TIMEOUT {
             continue;
         }
         assert_eq!((code, &*output, &*errors), (Some(0), "", ""));
@@ -1258,6 +1261,15 @@ fn a_process_can_be_ended_although_no_signal_may_be_pending() {
     }
 }
 
+/// How many bytes wait in the socket.
+fn received(client: &UnixStream) -> usize {
+    let mut size: libc::c_int = 0;
+    // SAFETY: the call writes one integer.
+    let result = unsafe { libc::ioctl(client.as_raw_fd(), libc::FIONREAD, &mut size) };
+    assert_eq!(result, 0);
+    size as usize
+}
+
 /// The process does not wait for long for a client that does not read its replies.
 #[test]
 fn a_client_that_reads_nothing_does_not_delay_the_end() {
@@ -1273,15 +1285,26 @@ fn a_client_that_reads_nothing_does_not_delay_the_end() {
         );
         // More than the socket can hold, but not more than is possible without a delay.
         stuck.write_all(describe.repeat(45).as_bytes()).unwrap();
-        thread::sleep(Duration::from_millis(200));
+        // Each reply comes after the API has looked at both connections. If the first one has not
+        // got more for some of these, its socket is full.
+        let mut other = vmm.first_connection();
+        let (mut last, mut unchanged) = (0, 0);
+        while unchanged < 5 {
+            check_info(&mut other);
+            let now = received(&stuck);
+            unchanged = if now == last { unchanged + 1 } else { 0 };
+            last = now;
+        }
+        assert!(last > 10_000, "{last}");
         let start = Instant::now();
         terminate(&socket, &[]);
         assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
         assert!(!socket.exists());
         let took = start.elapsed();
         println!("{took:?}");
-        // The limit is 1 second.
-        took < Duration::from_secs(5)
+        // The limit is 1 second. Without that wait, the API has already given up the client, which
+        // it does after 10 seconds.
+        (Duration::from_secs(1)..Duration::from_secs(5)).contains(&took)
     });
     assert!(is_fast, "the process waits for the client");
 }
@@ -1331,13 +1354,18 @@ fn an_output_that_nobody_reads_does_not_delay_the_end_through_the_api() {
 #[test]
 fn everything_together_ends_the_process_once() {
     let mut codes = [0; 3];
-    for i in 0..60 {
+    let has_both = |codes: [i32; 3]| codes[0] > 0 && codes[1] + codes[2] > 0;
+    // Who is first depends on the host.
+    for i in 0..1000 {
+        if i >= 60 && has_both(codes) {
+            break;
+        }
         let files = Directory::for_sockets();
         let socket = files.socket();
         let mut vmm = Vmm::start(&socket, &files.kernel(reset()));
         let mut clients = [0; 2].map(|_| vmm.first_connection());
         // Between the first milliseconds, in which the VM is created, and many resets.
-        thread::sleep(Duration::from_micros(i * 500));
+        thread::sleep(Duration::from_micros(i % 60 * 500));
         let process = vmm.process.id() as i32;
         thread::scope(|scope| {
             for client in &mut clients {
@@ -1364,4 +1392,5 @@ fn everything_together_ends_the_process_once() {
         assert!(!socket.exists(), "{errors}");
     }
     println!("{codes:?}");
+    assert!(has_both(codes), "{codes:?}");
 }
