@@ -149,7 +149,11 @@ method Terminate(instance: ?string) -> (summary: Summary)
 # the client is too slow, the oldest output is left out, and a text in the output says how much.
 # recent_bytes: how much of the last output comes first, from 0 (the default) to 65536
 # take_over: closes the console of another client. Otherwise there is an error if there is one.
-method OpenConsole(instance: ?string, recent_bytes: ?int, take_over: ?bool) -> (summary: Summary)
+method OpenConsole(
+  instance: ?string,
+  recent_bytes: ?int,
+  take_over: ?bool
+) -> (summary: Summary, instance: string)
 
 # Saves the VM to two new, empty files. They are indices of the descriptors that come with this
 # message. The VM stays paused after a success. timeout_ms is for the stop of the VM, and should be

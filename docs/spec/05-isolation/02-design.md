@@ -174,6 +174,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | メイン（実行中の制御、終了） | `clone3` と `clone`、`tgkill`（vCPU への通知）、`exit_group`、`ioctl`（`KVM_IOEVENTFD`、`KVM_CHECK_EXTENSION`）、`write`（出力）。`--api` のときは `lstat` と `unlink`（2.2） | 保留した割り込みの送信（下の説明） |
 | `api`、`api-close` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり。`api-close` は共通だけ | |
 | `api-control` | 共通だけ。終了では、`getpid` と `tgkill`（SIGUSR1 で vCPU を止める。VM がなければ、SIGUSR2 で `signals` に頼む） | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）。状態を読むだけでは使わない。VM が同時に終わると、装置を片付けることがある。それも、この一覧でできる（テストで確認） |
+| `console`（#220。まだない） | | `ioctl`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`） |
 | `vcpu-N`（実行） | `ioctl`（`KVM_RUN`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`、異常のときの `KVM_GET_REGS` と `KVM_GET_SREGS`）、`getpid`、`tgkill`（SIGUSR1）、`rt_sigaction` | |
 | `vcpu-N`（一時停止、保存） | `ioctl`（`KVM_KVMCLOCK_CTRL`、`KVM_CHECK_EXTENSION`、`KVM_GET_DEVICE_ATTR` と、状態を取得する `KVM_GET_REGS`、`KVM_GET_SREGS2`、`KVM_GET_MSRS`、`KVM_GET_LAPIC`、`KVM_GET_MP_STATE`、`KVM_GET_VCPU_EVENTS`、`KVM_GET_DEBUGREGS`、`KVM_GET_XCRS`、`KVM_GET_XSAVE2`、`KVM_GET_NESTED_STATE`） | |
 | メイン（復元する VM だけ） | `fstat`、`lseek`、`preadv`（RAM のファイル）、`ioctl`（`KVM_SET_SREGS2`、`KVM_SET_MP_STATE`、`KVM_SET_XSAVE`、`KVM_SET_XCRS`、`KVM_SET_DEBUGREGS`、`KVM_SET_VCPU_EVENTS`、`KVM_SET_TSC_KHZ`） | |
