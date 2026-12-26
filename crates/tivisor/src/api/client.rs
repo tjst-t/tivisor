@@ -244,6 +244,119 @@ pub fn events(
     }
 }
 
+/// A connection that belongs to the serial port of a VM.
+#[derive(Debug)]
+pub struct ConsoleConnection {
+    /// Carries what the guest sends, and what it receives.
+    pub stream: UnixStream,
+    /// The first part of what the guest has sent.
+    pub received: Vec<u8>,
+    /// What the VM was doing, for a human.
+    pub state: String,
+    /// The process of the VM.
+    pub instance: String,
+}
+
+/// Why there is no console.
+#[derive(Debug)]
+pub enum ConsoleError {
+    /// Another client uses it.
+    InUse,
+    /// Every other reason. The VM is as before.
+    Other(ClientError),
+}
+
+/// Connects to the serial port of the VM. `recent_bytes` is how much of its last output comes first.
+/// If there is an `instance`, only that process accepts this.
+pub fn open_console(
+    socket: &Path,
+    instance: Option<&str>,
+    recent_bytes: u32,
+    take_over: bool,
+) -> Result<ConsoleConnection, ConsoleError> {
+    let write = |message: &mut ObjectWriter<'_>| {
+        message.member("upgrade").boolean(true);
+        message.member("parameters").object(|parameters| {
+            parameters.member("recent_bytes").integer(recent_bytes);
+            parameters.member("take_over").boolean(take_over);
+            if let Some(instance) = instance {
+                parameters.member("instance").string(instance);
+            }
+        });
+    };
+    let deadline = Instant::now() + TIMEOUT;
+    let open = || {
+        let mut replies = send(socket, "OpenConsole", write, deadline)?;
+        let reply = replies.first(deadline)?;
+        let (state, instance) = read_reply(&reply, |parameters| {
+            let state = parameters.object("summary", |summary| summary.required("state"))?;
+            Ok((state, parameters.required("instance")?))
+        })?;
+        Ok((replies, state, instance))
+    };
+    let (replies, state, instance): (_, String, String) = open().map_err(|error| match error {
+        ClientError::Refused(text) if text.starts_with(&format!("{VM}.ConsoleInUse:")) => {
+            ConsoleError::InUse
+        }
+        error => ConsoleError::Other(error),
+    })?;
+    Ok(ConsoleConnection {
+        stream: replies.stream,
+        received: replies.received,
+        state: printable(&state),
+        instance,
+    })
+}
+
+/// What has become of a VM whose console was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// It has ended, or ends now.
+    Ended,
+    /// It still exists.
+    Continues,
+    /// It cannot be asked. The process was killed, or hangs.
+    Unknown,
+}
+
+/// Finds out what has become of the VM in the process `instance`.
+pub fn fate(socket: &Path, instance: &str) -> Fate {
+    let deadline = Instant::now() + TIMEOUT;
+    let ask = || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let reply = call(socket, "GetStatus", |_| {}, left)?;
+        read_reply(&reply, |parameters| {
+            parameters.object("status", |status| {
+                let current: String = status.required("instance")?;
+                let (state, activity) = status.object("summary", |summary| {
+                    let state: String = summary.required("state")?;
+                    Ok::<_, InvalidParameter>((state, summary.optional::<String>("activity")?))
+                })?;
+                // While it is shutting down, it still runs, and the VMM does not close the console.
+                let has_ended = current != instance
+                    || state == "ended"
+                    || activity.as_deref() == Some("ending");
+                Ok(has_ended)
+            })
+        })
+    };
+    loop {
+        match ask() {
+            Ok(true) => return Fate::Ended,
+            Ok(false) => return Fate::Continues,
+            // The process removes it when it ends.
+            Err(ClientError::NotSent(e)) if e.kind() == ErrorKind::NotFound => return Fate::Ended,
+            // The file is there, but not the process.
+            Err(ClientError::NotSent(e)) if e.kind() == ErrorKind::ConnectionRefused => {
+                return Fate::Unknown;
+            }
+            // The process can have ended before its reply. Then one of the others follows.
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => return Fate::Unknown,
+        }
+    }
+}
+
 /// Calls a method. `write` adds the parameters to the message, if there are any. Returns the reply
 /// without the NUL byte at its end.
 pub(super) fn call(

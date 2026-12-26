@@ -1,4 +1,4 @@
-//! The commands for a VM that runs already. Each does one thing, and ends then.
+//! The commands for a VM that runs already.
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use tivisor::api::client::{self, ClientError, Format, Identity, Operation};
 
 /// Exit code if nobody knows whether the request had an effect.
-const EXIT_UNKNOWN: u8 = 4;
+pub const EXIT_UNKNOWN: u8 = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arguments {
@@ -28,6 +28,10 @@ enum Request {
         request_id: Option<String>,
         instance: Option<String>,
     },
+    Console {
+        take_over: bool,
+        instance: Option<String>,
+    },
 }
 
 /// The commands that change the VM, but do not end it.
@@ -41,23 +45,31 @@ const OPERATIONS: [(&str, Operation); 4] = [
 impl Arguments {
     /// Whether this is one of the commands.
     pub fn is_command(name: &OsStr) -> bool {
-        let mut names = ["status", "events", "terminate"].into_iter();
+        let mut names = ["status", "events", "terminate", "console"].into_iter();
         names.any(|n| name == n) || OPERATIONS.iter().any(|(n, _)| name == *n)
     }
 
     /// Reads the arguments after this command. The error is a message for the user.
     pub fn parse(command: &OsStr, arguments: &[OsString]) -> Result<Self, String> {
         let (is_status, is_terminate) = (command == "status", command == "terminate");
+        let is_console = command == "console";
         let mut operations = OPERATIONS.iter();
         let operation = operations.find(|(name, _)| command == *name);
         let operation = operation.map(|(_, operation)| *operation);
         let (mut socket, mut instance, mut request_id) = (None, None, None);
-        let mut is_json = false;
+        let (mut is_json, mut take_over) = (false, false);
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
-            if is_status && argument == "--json" {
-                if std::mem::replace(&mut is_json, true) {
-                    return Err("--json is given twice".into());
+            let flag = if is_status && argument == "--json" {
+                Some(&mut is_json)
+            } else if is_console && argument == "--take-over" {
+                Some(&mut take_over)
+            } else {
+                None
+            };
+            if let Some(flag) = flag {
+                if std::mem::replace(flag, true) {
+                    return Err(format!("{} is given twice", argument.display()));
                 }
                 continue;
             }
@@ -68,7 +80,7 @@ impl Arguments {
             };
             let (name, place) = match name {
                 b"--api" => ("--api", &mut socket),
-                b"--instance" if is_terminate || operation.is_some() => {
+                b"--instance" if is_terminate || is_console || operation.is_some() => {
                     ("--instance", &mut instance)
                 }
                 b"--request-id" if operation.is_some() => ("--request-id", &mut request_id),
@@ -107,6 +119,11 @@ impl Arguments {
                 })
             } else if is_terminate {
                 Request::Terminate { instance }
+            } else if is_console {
+                Request::Console {
+                    take_over,
+                    instance,
+                }
             } else if let Some(operation) = operation {
                 Request::Operate {
                     operation,
@@ -138,6 +155,10 @@ impl Arguments {
                 }
                 result.map(|()| String::new())
             }
+            Request::Console {
+                take_over,
+                instance,
+            } => return crate::console::run(socket, instance.as_deref(), *take_over),
             Request::Terminate { instance } => {
                 advice = "\nhint: this is also possible if the VM ends at the same time. The command \
                           can be repeated, but with --instance if another VM can have the same path \
@@ -238,6 +259,22 @@ mod tests {
                 terminate(Some("0f")),
             ),
             (
+                "console",
+                &["--api=a=b"],
+                Request::Console {
+                    take_over: false,
+                    instance: None,
+                },
+            ),
+            (
+                "console",
+                &["--take-over", "--api=a=b", "--instance", "0f"],
+                Request::Console {
+                    take_over: true,
+                    instance: Some("0f".into()),
+                },
+            ),
+            (
                 "pause",
                 &["--api=a=b"],
                 operate(Operation::Pause, None, None),
@@ -298,6 +335,17 @@ mod tests {
                 "unknown argument",
             ),
             ("status", &["--api=a", "--request-id=0"], "unknown argument"),
+            ("console", &["--take-over"], "--api is missing"),
+            ("console", &["--api=a", "--json"], "unknown argument"),
+            ("console", &["--api=a", "--instance="], "use the one"),
+            (
+                "console",
+                &["--take-over", "--api=a", "--take-over"],
+                "--take-over is given twice",
+            ),
+            // Nobody else is disturbed without a clear wish.
+            ("console", &["--api=a", "--take-over=0"], "unknown argument"),
+            ("reset", &["--api=a", "--take-over"], "unknown argument"),
             ("pause", &["--api=a", "--json"], "unknown argument"),
             ("resume", &[], "--api is missing"),
             ("power-button", &["--api=a", "--instance="], "use the one"),

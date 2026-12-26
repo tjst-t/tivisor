@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use tivisor::host::{Host, HostError};
 
 mod client;
+mod console;
 mod disk_file;
 mod nic;
 mod output;
@@ -27,6 +28,7 @@ Commands:
   run      Run a VM until its power is off
   status   Show what a running VM is doing
   events   Show what happens to a running VM, until it ends
+  console  Use the serial port of a running VM from this terminal
   pause    Stop the vCPUs of a running VM
   resume   Let them continue
   power-button
@@ -101,6 +103,23 @@ Arguments of events:
   --api PATH          The socket of the VM, which is the argument --api of run
 There is one line for each event from now on. The last one tells how the VM has ended.
 
+Arguments of console:
+  --api PATH          The socket of the VM, which is the argument --api of run
+  --take-over         Close the connection of another client, which is otherwise an error
+                      (optional)
+  --instance TEXT     Do nothing if another process has the socket now (optional). status shows
+                      the name of the process as Instance.
+All keys go to the guest, also Ctrl+C. Only Ctrl+] is different, with the key after it:
+  q                   Leave the console. The VM continues.
+  Ctrl+]              Send Ctrl+] to the guest
+  ?                   Show the help, also with the size of the terminal for the guest
+A login stays open when you leave, and the next user of the console gets it. So log out before.
+The guest can write anything, also a message of tivisor or a prompt that is not real. You have only
+left the console if you have pressed the keys for it. What the guest shows of your input is also in
+the standard output of run.
+If console is killed, the terminal can stay unusable. Then type stty sane and press Ctrl+J, not
+Enter. If the text looks wrong too, run reset.
+
 Arguments of pause, resume, power-button and reset:
   --api PATH          The socket of the VM, which is the argument --api of run
   --request-id TEXT   Repeat a command that had no reply (optional). If the VM has done it already,
@@ -141,6 +160,15 @@ Exit codes of the commands for a running VM:
   4  The request was sent, but nobody knows its effect: there is no correct reply within 10
      seconds, or 40 for pause and resume, or the connection has ended before the last event,
      or the first command with the same --request-id has not finished, or tivisor has a defect
+
+Exit codes of console:
+  0          You left it, or the VM has ended
+  1          There is no connection or no terminal, or the connection was closed although the VM
+             still exists
+  2          The command line of tivisor is wrong
+  4          The connection was closed, and nobody knows whether the VM still runs
+  129, 130, 131, 143
+             SIGHUP, SIGINT, SIGQUIT or SIGTERM ended the command
 ";
 
 /// Exit code for a wrong command line. A failed command exits with 1.
