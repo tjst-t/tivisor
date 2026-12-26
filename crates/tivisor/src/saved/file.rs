@@ -2,10 +2,11 @@
 
 use std::fs::File;
 use std::io::{self, Read};
-use std::mem::MaybeUninit;
 #[cfg(not(miri))]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
+
+use crate::open_file;
 
 /// A file that is written.
 pub(super) trait Target {
@@ -120,15 +121,7 @@ impl Read for FromStart<'_> {
     }
 }
 
-/// The length of an open file. `File::metadata` would use a system call that can also look at files
-/// that are not open, which a restricted process must not do (D-41). So can the one of the C library.
+/// The length of an open file.
 fn len(file: &File) -> io::Result<u64> {
-    let mut status = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: the kernel only writes to `status`, which has the right size.
-    if unsafe { libc::syscall(libc::SYS_fstat, file.as_raw_fd(), status.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the kernel has filled it.
-    let status = unsafe { status.assume_init() };
-    Ok(status.st_size.cast_unsigned())
+    Ok(open_file::status(file)?.st_size.cast_unsigned())
 }

@@ -2,8 +2,9 @@
 //! definition of the interface.
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::blockers::Blocker;
 use crate::control::ResetReason;
 use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
@@ -92,6 +93,9 @@ pub struct Status {
     /// The names of the devices by their PCI slot, for example `disks/disk0`. Others are not
     /// reported.
     pub names: Vec<(u8, String)>,
+    /// What prevents a save or a migration
+    /// ([`MachineHandle::blockers`](crate::machine::MachineHandle::blockers)).
+    pub blockers: Vec<Blocker>,
     /// What the process has given up.
     pub isolation: IsolationStatus,
 }
@@ -203,8 +207,9 @@ impl Status {
             status
                 .member("resets")
                 .object(|resets| write_resets(vm, resets));
-            // The reasons against a save follow together with that method (#71).
-            status.member("blockers").array(|_| {});
+            // After the end, there is nothing to save.
+            let blockers = alive.map_or(&[][..], |_| &self.blockers);
+            write_blockers(blockers, &self.names, status.member("blockers"));
             write_isolation(&self.isolation, status.member("isolation"));
             if let Some(error) = self.error() {
                 status.member("error").shortened(one_line(error), ERROR);
@@ -229,6 +234,40 @@ impl Summary {
             summary.member("sequence").integer(self.sequence);
         });
     }
+}
+
+/// Writes the type `[]Blocker` of the definition.
+pub(super) fn write_blockers(blockers: &[Blocker], names: &[(u8, String)], to: ValueWriter<'_>) {
+    let (now, unix) = (Instant::now(), SystemTime::now());
+    let unix_ms = |since: Instant| {
+        let time = unix.checked_sub(now.saturating_duration_since(since))?;
+        let since_epoch = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        u64::try_from(since_epoch.as_millis()).ok()
+    };
+    to.array(|array| {
+        for &Blocker { code, slot, since } in blockers {
+            array.element().object(|blocker| {
+                blocker.member("code").string(code.name());
+                blocker.member("kind").string(code.kind().name());
+                blocker.member("operations").array(|operations| {
+                    for operation in code.operations() {
+                        operations.element().string(operation.name());
+                    }
+                });
+                if let Some((_, name)) = names.iter().find(|(s, _)| Some(*s) == slot) {
+                    blocker.member("device").string(name);
+                }
+                if let Some(since) = since.and_then(unix_ms) {
+                    blocker.member("since_ms").integer(since);
+                }
+                blocker.member("actions").array(|actions| {
+                    for remedy in code.remedies() {
+                        actions.element().string(remedy.name());
+                    }
+                });
+            });
+        }
+    });
 }
 
 /// The registers of a vCPU, for example, are a table in the messages.

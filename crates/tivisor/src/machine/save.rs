@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Shared};
 use crate::blockers::{Blocker, Code, Facts, IO_LIMIT, Operation as Blocked};
 use crate::limit::Limit;
-use crate::save::{PausedVm, SaveError, SaveFiles, Saved, Source, Stopped, WrittenVm};
+use crate::save::{PausedVm, Progress, SaveError, SaveFiles, Saved, Source, Stopped, WrittenVm};
 use crate::vcpu_threads::{Paused, ThreadsHandle};
 
 #[cfg(test)]
@@ -57,12 +57,23 @@ impl MachineHandle {
         timeout: Duration,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Saved, SaveError> {
+        self.save_with_progress(files, timeout, canceled, &Progress::default())
+    }
+
+    /// Does the same, and another thread can see how far it is.
+    pub fn save_with_progress(
+        &self,
+        files: &SaveFiles<'_>,
+        timeout: Duration,
+        canceled: &dyn Fn() -> bool,
+        progress: &Progress,
+    ) -> Result<Saved, SaveError> {
         let limit = Limit::new(timeout);
         let operation = Operation::begin(&self.0, Action::Save).map_err(|e| self.0.explain(e))?;
         operation.check_reasons()?;
         files.check()?;
         let is_canceled = || canceled() || operation.is_interrupted();
-        let result = operation.save(files, &limit.unless(&is_canceled));
+        let result = operation.save(files, &limit.unless(&is_canceled), progress);
         result.map_err(|e| operation.cause(e, canceled))
     }
 }
@@ -177,7 +188,12 @@ impl<'a> Operation<'a> {
         }
     }
 
-    fn save(&self, files: &SaveFiles<'_>, limit: &Limit<'_>) -> Result<Saved, SaveError> {
+    fn save(
+        &self,
+        files: &SaveFiles<'_>,
+        limit: &Limit<'_>,
+        progress: &Progress,
+    ) -> Result<Saved, SaveError> {
         let begin = Instant::now();
         let mut withdrawal = Withdrawal {
             shared: self.shared,
@@ -217,7 +233,7 @@ impl<'a> Operation<'a> {
         let vm = vm.read_devices()?;
         #[cfg(test)]
         reach(Point::DevicesRead);
-        let vm = vm.write(files)?;
+        let vm = vm.write(files, progress)?;
         #[cfg(test)]
         reach(Point::Written);
         let mut saved = self.accept(vm)?;

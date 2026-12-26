@@ -326,7 +326,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 | 操作 | 応答を返す時点 | 期限の既定 | 内容 |
 |---|---|---|---|
 | `GetCapabilities` | すぐ | | 版、`instance`、使える機能の名前。機能の名前は、使えるメソッドの名前と、後から足した項目の名前（例：`Resume.reasons.disk_error`）とする |
-| `GetStatus` | すぐ | | 6.1 の項目、vCPU とスレッドの番号、装置、リセットの回数と理由、`blockers`（設計案の 6.4。#76 までは、いつも空）、かけた制限、異常の理由 |
+| `GetStatus` | すぐ | | 6.1 の項目、vCPU とスレッドの番号、装置、リセットの回数と理由、`blockers`（設計案の 6.4）、かけた制限、異常の理由 |
 | `Subscribe` | すぐに 1 回、その後はイベントごと | | 7 章 |
 | `Pause` | 全 vCPU が止まった後 | 30 秒 | `MachineHandle::pause`。装置は動き続ける。期限を過ぎたら止めるのを取り消し、`TimedOut` を返す。短い期限の問題は、`Save` と同じ（6.5） |
 | `Resume` | 全 vCPU が動ける状態になった後。理由が残れば、外した後すぐ | 30 秒 | `MachineHandle::resume`。`disk_error` を外すときは、待っている要求をすべて再試行する。また失敗すれば、もう一度止まり、イベントで分かる。準備済みの VM では、`reasons` を無視して実行を始める |
@@ -837,7 +837,7 @@ tivisor restore /var/lib/vm1/saved --api /run/vm1/api --kernel vmlinuz --disk ro
 | 覚える `request_id` | 64 個（うち 8 個は `Resume` だけが使う）、操作が終わってから 10 分 |
 | 残すジョブ | 16 個、終わってから 10 分 |
 
-- `GetStatus` の応答は、最大の構成（255 vCPU、装置 31 台、すべての装置が故障）でも 64 KiB に収まるように、装置ごとのエラーを 512 バイトで切り詰める。テストで確かめる。
+- `GetStatus` の応答は、最大の構成（255 vCPU、装置 31 台、すべての装置が故障、`blockers` が最大の 97 個）でも 64 KiB に収まるように、装置ごとのエラーを 512 バイトで切り詰める。テストで確かめる。
 - クライアントの上限が 2.2 より大きいのは、正しい応答が、要求の上限を超えるためである。256 個のイベントは約 2,600 要素、`failed` の `message` は 4,096 バイト、`GetInterfaceDescription` は 1 つの文字列が約 7 KiB になる。
 - `Subscribe` の 1 つの応答には、64 KiB に入るだけのイベントを入れ、残りは次の応答に入れる。
 
@@ -872,7 +872,7 @@ tivisor restore /var/lib/vm1/saved --api /run/vm1/api --kernel vmlinuz --disk ro
 |---|---|---|---|
 | 1 | JSON | 2.2 の読み書きと、12.3 の JSON のテスト。ほかのコードからは使わない | なし |
 | 2 | ソケットのサーバー | `api` と `api-close` のスレッド、seccomp、接続元の確認、4.2 の制限、5 章の受け取る規則（使う操作はまだないので、すべて断る）、`--api`、`GetInfo`、`GetInterfaceDescription` | 1 |
-| 3 | 状態の取得 | `api-control`、12.1 の読む関数と `started` の順序、`GetCapabilities`、`GetStatus`（`blockers` は空の一覧）、`tivisor status` | 2 |
+| 3 | 状態の取得 | `api-control`、12.1 の読む関数と `started` の順序、`GetCapabilities`、`GetStatus`、`tivisor status` | 2 |
 | 4 | 終了 | `Terminate`、1 つの終了処理、終了コード 0 と 3、`tivisor terminate` | 3 |
 | 5 | イベント | `Subscribe`、`tivisor events`、終了時の送信 | 4 |
 | 6 | 停止と電源の操作 | `api-operation`、`Pause`、`Resume`、`PressPowerButton`、`Reset`、`request_id`、途中と一時停止中のシグナル | 5 |

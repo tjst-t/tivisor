@@ -235,7 +235,8 @@ impl Layout {
 /// Replaces the content of `file` by the RAM, and returns when it is on the disk.
 ///
 /// All vCPUs and devices must be stopped, and the states of the devices must have been taken. It
-/// ends early if `canceled` returns true.
+/// ends early if `canceled` returns true. `done` is told how many bytes of the RAM are copied, or
+/// need no copy.
 ///
 /// After a failure, the caller has to delete the content, because it contains secrets of the
 /// guest. [`read_ram`] refuses it, except when only the last wait for the disk has failed.
@@ -246,8 +247,9 @@ pub(crate) fn write_ram(
     id: SavedId,
     file: &File,
     canceled: &dyn Fn() -> bool,
+    done: &dyn Fn(u64),
 ) -> Result<(), RamFileError> {
-    write_to(ram, id, file, canceled)
+    write_to(ram, id, file, canceled, done)
 }
 
 fn write_to(
@@ -255,6 +257,7 @@ fn write_to(
     id: SavedId,
     target: &impl Target,
     canceled: &dyn Fn() -> bool,
+    done: &dyn Fn(u64),
 ) -> Result<(), RamFileError> {
     let (memory, ranges) = ram.file();
     let layout = Layout::new(ranges.iter().map(|&(guest, _)| guest))?;
@@ -264,6 +267,7 @@ fn write_to(
 
     let mut buffer = vec![0; CHUNK];
     let mut waiting = Waiting::default();
+    let mut before = 0;
     for (part, &(guest, offset)) in layout.parts.iter().zip(&ranges) {
         let end = offset + guest.len();
         let mut next = offset;
@@ -286,11 +290,14 @@ fn write_to(
                 target.store(&data[run.clone()], place)?;
                 waiting.add(run.len());
             }
+            done(before + (next - offset));
             if waiting.is_enough() {
                 target.sync()?;
                 waiting = Waiting::default();
             }
         }
+        before += guest.len();
+        done(before);
     }
     if canceled() {
         return Err(RamFileError::Canceled);

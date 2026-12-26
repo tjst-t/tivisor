@@ -8,6 +8,7 @@ use super::*;
 use crate::api::control::{self, Answering, Reply};
 use crate::api::request::{Asked, NotAsked, Question, answer_question, write_refusal};
 use crate::api::{Console, Events, Operator, Status, Vm};
+use crate::blockers::{Blocker, Code};
 use crate::control::{ResetReason, VcpuThread};
 use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
@@ -113,6 +114,7 @@ pub(super) fn status(vm: Vm) -> Status {
         error: None,
         ram: 64 << 20,
         names: vec![(1, "rng/rng0".into())],
+        blockers: Vec::new(),
         isolation: IsolationStatus {
             system_calls: SystemCalls::Restricted,
             files: Files::Restricted,
@@ -141,7 +143,7 @@ pub(super) fn asked(question: Question) -> Asked {
     }
 }
 
-/// The largest one that is possible, with texts that need as much room as they can.
+/// The largest one that is possible: no list of the rules in `Facts::blockers` is longer. With texts that need as much room as they can.
 fn largest() -> Status {
     let text = "\u{1}€\"".repeat(5000);
     let vm = MachineStatus {
@@ -164,8 +166,28 @@ fn largest() -> Status {
         error: Some(text.clone()),
         ..running()
     };
+    let of_vm = [
+        Code::VmNotResumed,
+        Code::Busy,
+        Code::TscFrequencyUnknown,
+        Code::MachineNotSaveable,
+    ];
+    let of_devices = [
+        Code::IoNotFinished,
+        Code::FailedIoHeld,
+        Code::DeviceStateNotSaveable,
+    ];
+    let of_devices = (1..32).flat_map(|slot| of_devices.map(|code| (code, Some(slot))));
+    let blockers = of_vm.map(|code| (code, None)).into_iter().chain(of_devices);
     Status {
         sequence: u64::MAX,
+        blockers: blockers
+            .map(|(code, slot)| Blocker {
+                code,
+                slot,
+                since: Some(Instant::now()),
+            })
+            .collect(),
         ram: u64::MAX,
         names: (1..32)
             .map(|slot| (slot, format!("disks/disk{slot}")))
@@ -546,6 +568,56 @@ fn the_status_has_the_details() {
 }
 
 #[test]
+fn the_status_has_the_reasons_against_a_save() {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.unwrap().as_millis() as i64;
+    let blocker = |code, slot, since| Blocker { code, slot, since };
+    let ago = Instant::now().checked_sub(Duration::from_secs(60));
+    let mut status = status(Vm::Created(running()));
+    status.names.push((2, "disks/disk0".into()));
+    status.blockers = vec![
+        blocker(Code::MachineNotSaveable, None, None),
+        blocker(Code::IoNotFinished, Some(2), ago),
+        // Nobody has given it a name.
+        blocker(Code::DeviceNoDirtyLog, Some(9), None),
+    ];
+    let parameters_now = parameters(Question::Status, &status);
+    for (path, expected) in [
+        ("0.code", Some(text("machine_not_saveable"))),
+        ("0.kind", Some(text("configuration"))),
+        ("0.operations.0", Some(text("save"))),
+        ("0.operations.1", Some(text("migrate"))),
+        ("0.operations.2", None),
+        ("0.device", None),
+        ("0.since_ms", None),
+        ("0.actions.0", Some(text("terminate"))),
+        ("1.code", Some(text("io_not_finished"))),
+        ("1.device", Some(text("disks/disk0"))),
+        ("1.actions.0", Some(text("wait"))),
+        ("1.actions.2", Some(text("terminate"))),
+        ("2.operations.0", Some(text("migrate"))),
+        ("2.operations.1", None),
+        ("2.device", None),
+        ("3", None),
+    ] {
+        let path = format!("status.blockers.{path}");
+        assert_eq!(at(&parameters_now, &path), expected.as_ref(), "{path}");
+    }
+    let since = at(&parameters_now, "status.blockers.1.since_ms");
+    let Some(Value::Integer(since)) = since else {
+        panic!("{since:?}");
+    };
+    let since = *since;
+    // The clock of the host can be corrected meanwhile.
+    assert!((now - 60_000 - since).abs() < 30_000, "{since} {now}");
+
+    // When the process ends, nothing is left that could be saved.
+    status.is_over = true;
+    let after = parameters(Question::Status, &status);
+    assert_eq!(at(&after, "status.blockers.0"), None);
+}
+
+#[test]
 fn the_isolation_is_part_of_the_status() {
     for (system_calls, files, expected) in [
         (
@@ -593,6 +665,7 @@ fn the_status_of_the_largest_vm_fits() {
     let (_, parameters) = read(&reply);
     let last = |path| at(&parameters, path).is_some();
     assert!(last("status.vcpus.254") && last("status.devices.30.error"));
+    assert!(last("status.blockers.96.device"));
     println!("{} bytes", reply.len());
 }
 

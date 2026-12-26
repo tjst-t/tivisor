@@ -5,10 +5,11 @@
 //! forgotten, done twice or done too early:
 //!
 //! ```
-//! use tivisor::save::{PausedVm, SaveError, SaveFiles, WrittenVm};
+//! use tivisor::save::{PausedVm, Progress, SaveError, SaveFiles, WrittenVm};
 //!
 //! fn save<'a>(vm: PausedVm<'a>, files: &SaveFiles<'_>) -> Result<WrittenVm<'a>, SaveError> {
-//!     vm.read_clocks()?.stop_devices()?.read_vcpus()?.read_devices()?.write(files)
+//!     let vm = vm.read_clocks()?.stop_devices()?.read_vcpus()?.read_devices()?;
+//!     vm.write(files, &Progress::default())
 //! }
 //! ```
 //!
@@ -44,12 +45,12 @@
 //! Taking the state of a device can change RAM, so the files come last:
 //!
 //! ```compile_fail,E0599
-//! # use tivisor::save::{SaveError, SaveFiles, VmWithVcpus, WrittenVm};
+//! # use tivisor::save::{Progress, SaveError, SaveFiles, VmWithVcpus, WrittenVm};
 //! fn ram_too_early<'a>(
 //!     vm: VmWithVcpus<'a>,
 //!     files: &SaveFiles<'_>,
 //! ) -> Result<WrittenVm<'a>, SaveError> {
-//!     vm.write(files)
+//!     vm.write(files, &Progress::default())
 //! }
 //! ```
 //!
@@ -68,8 +69,8 @@ use std::error::Error;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -81,7 +82,9 @@ use crate::devices::{Devices, NotFlushed, NotStopped, StoppedDevices};
 use crate::interrupts::StoppedInterrupts;
 use crate::limit::Limit;
 use crate::machine::{LateAnswer, OperationError};
+use crate::open_file;
 use crate::pci::PciNotSaved;
+use crate::pci_state::{DeviceState, PciFunctionState, PciState};
 use crate::power::PowerManagement;
 use crate::rtc::Rtc;
 use crate::saved::{
@@ -94,6 +97,7 @@ use crate::topology::Topology;
 use crate::vcpu::Vcpu;
 use crate::vcpu_state::{StateAtClocks, StateError};
 use crate::vcpu_threads::Paused;
+use crate::virtio::{BackendState, DiskState, VirtioState};
 use crate::vm::{Vm, VmError};
 
 /// How often the clocks are read if the host is too busy for a precise result. There is a
@@ -120,18 +124,29 @@ pub struct SaveFiles<'a> {
 impl SaveFiles<'_> {
     /// Fails if writing the RAM would erase the state.
     pub(crate) fn check(&self) -> Result<(), SaveError> {
-        let id = |file: &File| file.metadata().map(|m| (m.dev(), m.ino()));
-        let state = id(self.state).map_err(SaveError::File)?;
-        if is_same_file(id(self.ram).map_err(SaveError::File)?, state) {
+        let id = |file: &File| {
+            let status = open_file::status(file).map_err(SaveError::File)?;
+            Ok::<_, SaveError>(open_file::identity(&status))
+        };
+        if id(self.state)? == id(self.ram)? {
             return Err(SaveError::SameFile);
         }
         Ok(())
     }
 }
 
-/// Compares the numbers of the device and the inode. Files on two devices can have one inode number.
-fn is_same_file(a: (u64, u64), b: (u64, u64)) -> bool {
-    a == b
+/// How much of the RAM a save has already copied. Another thread can read it meanwhile.
+///
+/// The end is not the end of the save: it still has to wait for the disk.
+#[derive(Debug, Default)]
+pub struct Progress(AtomicU64);
+
+impl Progress {
+    /// Bytes of the RAM, also those that need no copy because the guest has never used them. This
+    /// only grows, and is all of the RAM after a success.
+    pub fn done(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// Why a VM was not saved. It is as before then: it runs or is paused, unless it ends or is reset.
@@ -273,6 +288,10 @@ pub struct Saved {
     pub had_common_clock: bool,
     /// How far from the same moment the clocks can be.
     pub clock_error: Duration,
+    /// The PCI slots of the disks whose last flush has failed, at any time before this save. Writes
+    /// that the guest believes to be done can be missing on them, and nothing is flushed there any
+    /// more ([`SaveError::Flush`]). The saved VM continues with this failure.
+    pub disks_not_flushed: Vec<u8>,
     /// How long each part took.
     pub times: SaveTimes,
 }
@@ -579,7 +598,11 @@ impl<'a> VmWithState<'a> {
     ///
     /// There is no limit for the time. While the RAM is written, canceling this has an effect
     /// after 1 MiB, or as soon as the disk has answered.
-    pub fn write(self, files: &SaveFiles<'_>) -> Result<WrittenVm<'a>, SaveError> {
+    pub fn write(
+        self,
+        files: &SaveFiles<'_>,
+        progress: &Progress,
+    ) -> Result<WrittenVm<'a>, SaveError> {
         let Self {
             vm,
             stopped,
@@ -593,12 +616,22 @@ impl<'a> VmWithState<'a> {
         // First, because this can still find a mistake in the state, and the RAM can take minutes.
         state.write_to(files.state).map_err(SaveError::State)?;
         let begin = Instant::now();
-        let ram = write_ram(&vm.source.vm.ram(), state.id, files.ram, &is_canceled);
+        let ram = write_ram(
+            &vm.source.vm.ram(),
+            state.id,
+            files.ram,
+            &is_canceled,
+            &|done| {
+                progress.0.store(done, Ordering::Relaxed);
+            },
+        );
         ram.map_err(|e| match e {
             RamFileError::Canceled => SaveError::Canceled,
             e => SaveError::Ram(e),
         })?;
-        let Contents { vcpus, clocks, .. } = &state.contents;
+        let Contents {
+            vcpus, clocks, pci, ..
+        } = &state.contents;
         let ids = |discarded: fn(&crate::vcpu_state::VcpuState) -> bool| {
             let vcpus = vcpus.iter().filter(|vcpu| discarded(vcpu));
             vcpus.map(|vcpu| vcpu.id).collect()
@@ -610,6 +643,7 @@ impl<'a> VmWithState<'a> {
             corrected_inputs,
             had_common_clock: clocks.was_common,
             clock_error: Duration::from_nanos(clocks.error),
+            disks_not_flushed: disks_not_flushed(pci),
             times: SaveTimes {
                 pause: Duration::ZERO,
                 state: begin.duration_since(vm.since),
@@ -624,17 +658,29 @@ impl<'a> VmWithState<'a> {
     }
 }
 
+/// The slots of the disks that had an error during a flush.
+fn disks_not_flushed(pci: &PciState) -> Vec<u8> {
+    let has_error = |function: &&PciFunctionState| {
+        matches!(
+            &function.device,
+            DeviceState::Virtio(VirtioState {
+                backend: BackendState::Disk(DiskState {
+                    flush_error: Some(_),
+                    ..
+                }),
+                ..
+            })
+        )
+    };
+    let functions = pci.functions.iter().filter(has_error);
+    functions.map(|function| function.slot).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::os::unix::fs::MetadataExt;
 
-    #[test]
-    fn a_file_is_known_by_its_device_and_its_inode() {
-        assert!(is_same_file((1, 2), (1, 2)));
-        assert!(!is_same_file((1, 2), (3, 2)));
-        assert!(!is_same_file((1, 2), (1, 3)));
-        assert!(!is_same_file((1, 2), (2, 1)));
-    }
+    use super::*;
 
     /// The numbers come from the files. The roots of these file systems have the same inode number.
     #[test]

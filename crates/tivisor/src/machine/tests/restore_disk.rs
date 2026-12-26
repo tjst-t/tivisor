@@ -447,10 +447,12 @@ fn a_failed_flush_ends_a_save_and_not_the_vm() {
     assert_continues(&files, &running.handle);
     running.wait_for("F");
     assert_written_once(&host);
-    // The next one has the failure in its state.
-    files.save(&running.handle, TIMEOUT).unwrap();
-    // The VM is still paused, and has written nothing since then.
-    files.save(&running.handle, TIMEOUT).unwrap();
+    // The next one has the failure in its state. For the second one, the VM is still paused, and
+    // has written nothing since then.
+    for _ in 0..2 {
+        let saved = files.save(&running.handle, TIMEOUT).unwrap();
+        assert_eq!(saved.disks_not_flushed, [SLOT]);
+    }
     assert_eq!(host.calls(), []);
     running.end();
 }

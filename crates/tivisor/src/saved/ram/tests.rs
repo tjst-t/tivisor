@@ -16,6 +16,9 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const ID: SavedId = SavedId([5; 16]);
 
+/// Nobody wants to know how far it is.
+fn ignore(_: u64) {}
+
 fn never() -> bool {
     false
 }
@@ -120,7 +123,7 @@ fn assert_same(a: &GuestMemory, b: &GuestMemory) {
 
 fn written(ram: &GuestMemory) -> File {
     let file = disk_file();
-    write_ram(ram, ID, &file, &never).unwrap();
+    write_ram(ram, ID, &file, &never, &ignore).unwrap();
     file
 }
 
@@ -374,7 +377,7 @@ fn nothing_is_left_of_an_old_file() {
     let file = written(&ram);
     file.write_all_at(&[1; 5000], 20 * MIB).unwrap();
     let empty = small();
-    write_ram(&empty, ID, &file, &never).unwrap();
+    write_ram(&empty, ID, &file, &never, &ignore).unwrap();
     let copy = read_to_new(small(), &file, &never).unwrap();
     assert_same(&empty, &copy);
 }
@@ -388,24 +391,24 @@ fn unusable_descriptors_are_errors() {
     let append = options.append(true).create_new(true).open(&path).unwrap();
     let reader = File::open(&path).unwrap();
     fs::remove_file(path).unwrap();
-    let error = write_ram(&ram, ID, &append, &never).unwrap_err();
+    let error = write_ram(&ram, ID, &append, &never, &ignore).unwrap_err();
     assert!(matches!(error, RamFileError::Length { .. }), "{error}");
     let error = read_to_new(small(), &reader, &never).unwrap_err();
     assert!(!matches!(error, RamFileError::Io(_)), "{error}");
     // Without data, the header is at the wrong place.
-    let error = write_ram(&small(), ID, &append, &never).unwrap_err();
+    let error = write_ram(&small(), ID, &append, &never, &ignore).unwrap_err();
     assert!(matches!(error, RamFileError::Length { .. }), "{error}");
     let error = read_to_new(small(), &reader, &never).unwrap_err();
     assert!(matches!(error, RamFileError::Unfinished), "{error}");
     // Files that are only for reading or cannot grow, and pipes.
-    let error = write_ram(&ram, ID, &reader, &never).unwrap_err();
+    let error = write_ram(&ram, ID, &reader, &never, &ignore).unwrap_err();
     assert!(matches!(error, RamFileError::Io(_)), "{error}");
     let fixed_size = crate::memory::sealed_memfd(0).unwrap();
-    let error = write_ram(&ram, ID, &fixed_size, &never).unwrap_err();
+    let error = write_ram(&ram, ID, &fixed_size, &never, &ignore).unwrap_err();
     assert!(matches!(error, RamFileError::Io(_)), "{error}");
     let (_reader, writer) = io::pipe().unwrap();
     let pipe = File::from(std::os::fd::OwnedFd::from(writer));
-    let error = write_ram(&ram, ID, &pipe, &never).unwrap_err();
+    let error = write_ram(&ram, ID, &pipe, &never, &ignore).unwrap_err();
     assert!(matches!(error, RamFileError::Io(_)), "{error}");
 }
 
@@ -475,7 +478,7 @@ fn every_failure_is_an_error_and_leaves_no_valid_file() {
     let ram = small();
     fill(&ram, 0..3 * MIB, 1);
     let complete = Failing::new(u32::MAX, 0);
-    write_to(&ram, ID, &complete, &never).unwrap();
+    write_to(&ram, ID, &complete, &never, &ignore).unwrap();
     let order = complete.order.take();
     let expected = [
         "length", "length", "data", "data", "data", "sync", "header", "sync",
@@ -484,7 +487,7 @@ fn every_failure_is_an_error_and_leaves_no_valid_file() {
     for error in [libc::ENOSPC, libc::EIO, libc::EDQUOT] {
         for left in 0..expected.len() {
             let target = Failing::new(left as u32, error);
-            let result = write_to(&ram, ID, &target, &never).unwrap_err();
+            let result = write_to(&ram, ID, &target, &never, &ignore).unwrap_err();
             assert!(
                 matches!(&result, RamFileError::Io(e) if e.raw_os_error() == Some(error)),
                 "{result}"
@@ -502,13 +505,39 @@ fn the_disk_gets_the_data_in_parts() {
     let ram = memory(&[(0, 80 * MIB)]);
     fill_all(&ram);
     let target = Failing::new(u32::MAX, 0);
-    write_to(&ram, ID, &target, &never).unwrap();
+    write_to(&ram, ID, &target, &never, &ignore).unwrap();
     let order = target.order.take();
     let parts: Vec<_> = order
         .split(|what| *what == "sync")
         .map(<[_]>::len)
         .collect();
     assert_eq!(parts, [2 + 64, 16, 1, 0]);
+}
+
+/// Also with RAM that the guest has never used, at the end or between the rest.
+#[test]
+fn the_progress_grows_until_all_of_the_ram() {
+    let is_right = |ram: &GuestMemory, steps: usize| {
+        let all: u64 = ram.file().1.iter().map(|(guest, _)| guest.len()).sum();
+        let told = RefCell::new(Vec::new());
+        let target = Failing::new(u32::MAX, 0);
+        let tell = |done| {
+            // The data are already in the file, so this does not promise too much.
+            told.borrow_mut().push((done, target.order.borrow().len()));
+        };
+        write_to(ram, ID, &target, &never, &tell).unwrap();
+        let told = told.into_inner();
+        assert!(told.is_sorted() && told.len() >= steps, "{told:?}");
+        assert_eq!(told.last().unwrap().0, all);
+        told
+    };
+    let ram = memory(&[(0, 3 * MIB), (16 * MIB, 2 * MIB)]);
+    is_right(&ram, 2);
+    fill_all(&ram);
+    let told = is_right(&ram, 5);
+    for part in 1..=5 {
+        assert!(told.contains(&(part * MIB, 2 + part as usize)), "{told:?}");
+    }
 }
 
 #[test]
@@ -525,7 +554,7 @@ fn copying_can_be_canceled_at_any_time() {
             asked.get() > count
         }
     };
-    write_ram(&ram, ID, &disk_file(), &canceled_after(u32::MAX)).unwrap();
+    write_ram(&ram, ID, &disk_file(), &canceled_after(u32::MAX), &ignore).unwrap();
     let for_writing = asked.get();
     read_to_new(small(), &file, &canceled_after(u32::MAX)).unwrap();
     let for_reading = asked.get();
@@ -536,7 +565,7 @@ fn copying_can_be_canceled_at_any_time() {
     );
     for count in 0..for_writing {
         let target = disk_file();
-        let error = write_ram(&ram, ID, &target, &canceled_after(count)).unwrap_err();
+        let error = write_ram(&ram, ID, &target, &canceled_after(count), &ignore).unwrap_err();
         assert!(matches!(error, RamFileError::Canceled), "{error}");
         assert_eq!(asked.get(), count + 1);
         let error = read_to_new(small(), &target, &never).unwrap_err();
@@ -553,7 +582,7 @@ fn copying_can_be_canceled_at_any_time() {
             .count()
             == 11
     };
-    let error = write_to(&ram, ID, &target, &all_data).unwrap_err();
+    let error = write_to(&ram, ID, &target, &all_data, &ignore).unwrap_err();
     assert!(matches!(error, RamFileError::Canceled), "{error}");
     for count in 0..for_reading {
         let error = read_to_new(small(), &file, &canceled_after(count)).unwrap_err();
@@ -610,7 +639,7 @@ fn ram_can_change_while_it_is_written() {
             }
         });
         for _ in 0..20 {
-            write_ram(&ram, ID, &file, &never).unwrap();
+            write_ram(&ram, ID, &file, &never, &ignore).unwrap();
             read_to_new(small(), &file, &never).unwrap();
         }
         stop.store(true, Ordering::Relaxed);
@@ -656,7 +685,7 @@ fn scattered_pages_need_few_writes() {
     let ram = one_page_of(2, 8 * MIB);
     let before = used(ram.file().0);
     let target = Failing::new(u32::MAX, 0);
-    write_to(&ram, ID, &target, &never).unwrap();
+    write_to(&ram, ID, &target, &never, &ignore).unwrap();
     assert_eq!(writes_at_once(&target), [8, 0, 0]);
     // The gaps were read, but that allocates nothing.
     assert_eq!(used(ram.file().0), before);
@@ -666,7 +695,7 @@ fn scattered_pages_need_few_writes() {
     // Gaps of 9 pages are too long. All numbers are written out, because they must not follow
     // a change of the constants: the document has the same.
     let ram = one_page_of(10, 96 * MIB);
-    write_to(&ram, ID, &target, &never).unwrap();
+    write_to(&ram, ID, &target, &never, &ignore).unwrap();
     let writes = writes_at_once(&target);
     // One page in every 40 KiB.
     assert_eq!(writes.iter().sum::<usize>(), 2458, "{writes:?}");
@@ -893,7 +922,7 @@ fn time_for_ram_that_is_used_in_different_ways_long() {
                 writes: Cell::new(0),
             };
             let start = Instant::now();
-            write_to(&ram, ID, &target, &never).unwrap();
+            write_to(&ram, ID, &target, &never, &ignore).unwrap();
             let time = start.elapsed();
             let syncs = target.syncs.take();
             println!(

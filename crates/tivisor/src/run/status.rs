@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tivisor::api::{Console, Events, Operator, Status, Vm};
+use tivisor::blockers::IO_LIMIT;
 use tivisor::machine::{MachineHandle, OperationError, PowerButtonError, VmState};
 
 use super::end::{Interruption, lock};
@@ -112,6 +113,7 @@ impl Operator for Source {
                 error: shared.error(),
                 ram: shared.ram,
                 names: self.names.clone(),
+                blockers: Vec::new(),
                 isolation: shared.isolation.clone(),
             };
             (shared.machine.clone(), status)
@@ -126,6 +128,7 @@ impl Operator for Source {
                 }
                 Status {
                     vm: Vm::Created(vm),
+                    blockers: machine.blockers(IO_LIMIT),
                     ..status
                 }
             }
