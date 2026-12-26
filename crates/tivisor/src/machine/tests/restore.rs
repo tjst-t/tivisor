@@ -53,7 +53,7 @@ impl Text {
     }
 }
 
-fn letters_config(text: &Text) -> Config {
+pub(super) fn letters_config(text: &Text) -> Config {
     let mut config = config(&image_with(letters()), b"");
     config.ram_allocation = RamAllocation::OnDemand;
     config.serial = Box::new(text.clone());

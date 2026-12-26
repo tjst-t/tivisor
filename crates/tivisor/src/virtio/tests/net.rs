@@ -3,6 +3,7 @@
 
 mod control;
 mod host_tap;
+mod saved;
 mod socket;
 mod start;
 
@@ -11,7 +12,6 @@ use std::os::fd::FromRawFd;
 
 use super::*;
 use crate::dirty::ChangedPages;
-use crate::pci_state::PciNotSaved;
 use crate::virtio::net::{Offloads, Tap, check_received, is_large};
 use crate::virtqueue::Random;
 
@@ -75,6 +75,9 @@ struct FakeNetwork {
     unfinished_from: Option<usize>,
     /// The error for the next settings, when they are finished.
     refuses_offloads: Option<libc::c_int>,
+    /// How often somebody has asked whether the tap can be used, and whether it cannot.
+    checks: usize,
+    is_gone: bool,
     /// The next settings do not return, because of a bug.
     panics: bool,
 }
@@ -139,6 +142,14 @@ impl Tap for FakeTap {
         Ok(len)
     }
 
+    fn check(&self) -> Result<(), NicError> {
+        self.network().checks += 1;
+        if self.network().is_gone {
+            return Err(NicError::NoInterface);
+        }
+        Ok(())
+    }
+
     fn set_offloads(&self, offloads: Offloads) -> io::Result<()> {
         let mut network = self.network();
         let index = network.offloads.len();
@@ -163,6 +174,11 @@ fn event() -> Arc<OwnedFd> {
     assert!(file >= 0);
     // SAFETY: `file` was just created and has no other owner.
     Arc::new(unsafe { OwnedFd::from_raw_fd(file) })
+}
+
+/// An interface for a machine, whose guest does not use it.
+pub(crate) fn unused_nic() -> Nic {
+    nic().0
 }
 
 fn nic() -> (Nic, Arc<FakeTap>) {
@@ -359,6 +375,10 @@ impl<'a> Driver<'a> {
             heads.push(head);
         }
         heads
+    }
+
+    fn outgoing_len(&self) -> usize {
+        self.tap.network().outgoing.len()
     }
 
     fn outgoing(&self) -> Vec<Vec<u8>> {
@@ -1115,39 +1135,6 @@ fn a_new_device_has_the_old_link() {
         assert_eq!(driver.received_frame(), Some(frame(60, 1)));
         nic.set_link(false);
     }
-}
-
-/// The state of the device is not in what is saved, so a restored VM would lose frames and
-/// settings without notice.
-#[test]
-fn a_vm_with_an_interface_cannot_be_saved() {
-    let (nic, _tap) = nic();
-    let (machine, mut devices) = machine(&nic);
-    let _stopped = devices.stop(TIMEOUT).unwrap();
-    let error = machine.handle.pci_state();
-    assert_eq!(error, Err(PciNotSaved::NotSaveable { slot: SLOT }));
-}
-
-/// The old VM may still use the same tap, so nothing may change there.
-#[test]
-fn a_restore_with_an_interface_is_refused_before_it_changes_the_tap() {
-    let (other, mut devices) = Machine::with_devices([rng()]);
-    let device = other.first();
-    device.enable_pci();
-    device.negotiate(VERSION_1);
-    device.enable_queue(0, 8);
-    device.set_status(ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
-    let _stopped = devices.stop(TIMEOUT).unwrap();
-    let saved = Saved::of(&other);
-
-    let (nic, tap) = nic();
-    let thread = DeviceThread::with_nics([&nic]).unwrap();
-    let Err(error) = Machine::build_on(&thread, [build(&nic)], Some(&saved)) else {
-        panic!("the state is not the one of an interface");
-    };
-    assert_eq!(error, PciNotRestored::NotSaveable { slot: SLOT });
-    assert!(tap.network().offloads.is_empty());
-    assert_eq!(tap.network().reads, 0);
 }
 
 /// While nobody can stop the frames of the network, the guest can still send.

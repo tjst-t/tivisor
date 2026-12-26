@@ -15,6 +15,7 @@ use tivisor::control::{Event, ResetReason};
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
 use tivisor::machine::{AddDevices, BootSource, Config, End, Machine, MachineError, MachineHandle};
+use tivisor::save::SaveFiles;
 use tivisor::topology::Topology;
 
 use super::boot::{cpio, elf, has_no_problems, kernel, program_output};
@@ -76,9 +77,16 @@ pub struct Guest {
     machine: JoinHandle<Result<End, MachineError>>,
 }
 
-impl Guest {
+/// The machine before it exists. Everything after this needs no more files.
+pub struct Prepared {
+    config: Config,
+    output: Output,
+    events: Receiver<Event>,
+}
+
+impl Prepared {
     /// `role` is [`SERVER`] or [`CLIENT`], and `add_devices` adds the network interface.
-    pub fn start(role: &str, add_devices: AddDevices) -> Self {
+    pub fn new(role: &str, add_devices: AddDevices) -> Self {
         let output = Output::default();
         let (sender, events) = channel();
         let topology = Topology::one_package(2);
@@ -91,21 +99,66 @@ impl Guest {
         config.serial = Box::new(output.clone());
         config.add_devices = add_devices;
         config.on_event = Box::new(move |_, event| {
-            // Whether 2 MiB pages are missing depends on the host.
-            if !matches!(event, Event::Started { .. } | Event::HugePagesMissing(_)) {
+            use Event::{HugePagesMissing, HugePagesUnknown, Restored, Started};
+            // Whether 2 MiB pages are missing depends on the host. It is unknown if another VM
+            // of the same process has already protected the memory of the process.
+            if !matches!(
+                event,
+                Started { .. } | Restored(_) | HugePagesMissing(_) | HugePagesUnknown(_)
+            ) {
                 sender.send(event).unwrap();
             }
         });
-        let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
         Self {
+            config,
             output,
-            handle: machine.handle(),
             events,
-            machine: std::thread::spawn(move || machine.run()),
         }
     }
 
-    fn text(&self) -> String {
+    /// Runs what `create` makes of it, which can also be a machine that was saved.
+    pub fn run(self, create: impl FnOnce(Config) -> Machine) -> Guest {
+        let mut machine = create(self.config);
+        let handle = machine.handle();
+        let run = move || {
+            let result = machine.run();
+            // Then nobody uses the network interface either.
+            machine.wait_until_unused(TIMEOUT).unwrap();
+            result
+        };
+        Guest {
+            output: self.output,
+            handle,
+            events: self.events,
+            machine: std::thread::spawn(run),
+        }
+    }
+}
+
+impl Guest {
+    /// A new machine. The arguments are those of [`Prepared::new`].
+    pub fn start(role: &str, add_devices: AddDevices) -> Self {
+        let create = |config| Machine::new(Host::open().unwrap(), config).unwrap();
+        Prepared::new(role, add_devices).run(create)
+    }
+
+    /// Whether the machine has not ended by itself.
+    pub fn is_running(&self) -> bool {
+        !self.machine.is_finished()
+    }
+
+    /// Saves the machine, which ends with that.
+    #[track_caller]
+    pub fn save(self, files: &SaveFiles<'_>) {
+        let result = self.handle.save(files, TIMEOUT, &|| false);
+        result.unwrap_or_else(|e| panic!("{e}:\n{}", self.text()));
+        let text = self.text();
+        assert!(self.handle.end());
+        assert_eq!(wait::join(self.machine, TIMEOUT).unwrap(), End::Requested);
+        has_no_problems(&text);
+    }
+
+    pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.output.0.lock().unwrap()).into_owned()
     }
 

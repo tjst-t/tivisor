@@ -62,6 +62,11 @@ pub trait Saveable {
     /// Afterwards the function is stopped until
     /// [`resume`](crate::pci::PciFunction::resume). An error ends the restore.
     fn set_state(&self, state: &DeviceState) -> Result<(), DeviceNotRestored>;
+
+    /// Called once after [`Self::set_state`] when the state of all functions was good. Only now may
+    /// the function keep something of the state in an object that exists longer than the VM.
+    /// Nothing on the host may change before [`resume`](crate::pci::PciFunction::resume).
+    fn all_restored(&self) {}
 }
 
 impl Saveable for Mutex<ConfigSpace> {
@@ -116,14 +121,16 @@ pub enum DeviceNotRestored {
     OtherKind,
     /// The device can never have this state.
     Invalid(InvalidState),
-    /// The disk is not the one that the guest knows.
-    OtherDisk {
+    /// The disk or network interface is not the one that the guest knows.
+    Differs {
+        /// What the new VM has at this place, for example a disk.
+        device: &'static str,
         /// What differs.
         property: &'static str,
         /// What it was when the VM was saved.
         saved: String,
-        /// What the disk of the new VM has.
-        disk: String,
+        /// What the device of the new VM has.
+        new: String,
     },
     /// The number of MSI-X vectors differs.
     Vectors(WrongVectorCount),
@@ -136,14 +143,15 @@ impl fmt::Display for DeviceNotRestored {
         match self {
             Self::OtherKind => write!(f, "the state belongs to another kind of device"),
             Self::Invalid(e) => write!(f, "{e}"),
-            Self::OtherDisk {
+            Self::Differs {
+                device,
                 property,
                 saved,
-                disk,
+                new,
             } => write!(
                 f,
-                "{property} of the disk differs: it was {saved} when the VM was saved, and is \
-                 {disk} now"
+                "{property} of the {device} differs: it was {saved} when the VM was saved, and is \
+                 {new} now"
             ),
             Self::Vectors(e) => write!(f, "{e}"),
             Self::Host(e) => write!(f, "{e}"),
@@ -152,6 +160,27 @@ impl fmt::Display for DeviceNotRestored {
 }
 
 impl std::error::Error for DeviceNotRestored {}
+
+impl DeviceNotRestored {
+    /// Fails if a property that the guest knows is different now.
+    pub(crate) fn check_same(
+        device: &'static str,
+        property: &'static str,
+        saved: impl ToString,
+        new: impl ToString,
+    ) -> Result<(), Self> {
+        let (saved, new) = (saved.to_string(), new.to_string());
+        if saved == new {
+            return Ok(());
+        }
+        Err(Self::Differs {
+            device,
+            property,
+            saved,
+            new,
+        })
+    }
+}
 
 impl From<InvalidState> for DeviceNotRestored {
     fn from(e: InvalidState) -> Self {
@@ -624,6 +653,9 @@ impl PciRoot {
         let same = placement_after_restore(&self, map, &placement);
         if let Some(bar) = placement.first_difference(&same) {
             return Err(PciNotRestored::Placement(bar));
+        }
+        for (_, function) in &functions {
+            function.all_restored();
         }
         Ok(RestoredPci {
             root: self,

@@ -168,6 +168,21 @@ impl Control {
         self.offloads = offloads;
     }
 
+    /// Continues with the offloads of a saved VM, after [`Self::start`] if the device was running.
+    /// They are set like those of a start.
+    pub(super) fn restore(&mut self, offloads: Offloads) {
+        self.offloads = offloads;
+    }
+
+    /// What the frames for the guest may leave to it, as far as the guest knows. The device is
+    /// stopped, so no command is in progress. But the last one can have ended after the last turn.
+    pub(super) fn known_offloads(&self) -> Offloads {
+        match self.change {
+            Some(Change::Command(new)) if self.worker.has_succeeded() => new,
+            _ => self.offloads,
+        }
+    }
+
     /// Forgets everything. No command is in progress now, but the change for a start can be.
     pub(super) fn reset(&mut self) {
         self.offloads = Offloads::default();
@@ -434,13 +449,15 @@ struct Kept {
 /// The system calls of the thread.
 fn allowed(tap: libc::c_int) -> Allowed {
     let mut allowed = Allowed::common().always();
-    allowed.add(
-        libc::SYS_ioctl,
-        [
-            Argument::Is(0, tap as u32),
-            Argument::Is(1, libc::TUNSETOFFLOAD as u32),
-        ],
-    );
+    for operation in [libc::TUNSETVNETHDRSZ, libc::TUNSETOFFLOAD] {
+        allowed.add(
+            libc::SYS_ioctl,
+            [
+                Argument::Is(0, tap as u32),
+                Argument::Is(1, operation as u32),
+            ],
+        );
+    }
     allowed
 }
 
@@ -484,6 +501,11 @@ impl Worker {
         lock(&self.0.state).result.take()
     }
 
+    /// Whether there is such a result that nobody has taken yet.
+    fn has_succeeded(&self) -> bool {
+        matches!(lock(&self.0.state).result, Some(Ok(())))
+    }
+
     fn wake_at(&self, time: Instant) {
         lock(&self.0.state).wake_at = Some(time);
         self.0.changed.notify_one();
@@ -517,7 +539,7 @@ mod tests {
     use crate::address_map::AddressMap;
     use crate::memory::GuestMemory;
     use crate::virtio::DataBudget;
-    use crate::virtio::net::{NicOptions, Tap};
+    use crate::virtio::net::{NicError, NicOptions, Tap};
     use crate::virtio::tests::wait_until;
     use crate::virtqueue::{QueueOptions, Ring, RingAddresses};
 
@@ -557,8 +579,10 @@ mod tests {
     fn the_thread_changes_only_the_offloads_of_its_tap() {
         let is_allowed =
             |file, operation| allowed(7).permits(libc::SYS_ioctl, [file, operation, 0]);
-        assert!(is_allowed(7, libc::TUNSETOFFLOAD));
-        assert!(!is_allowed(8, libc::TUNSETOFFLOAD));
+        for operation in [libc::TUNSETVNETHDRSZ, libc::TUNSETOFFLOAD] {
+            assert!(is_allowed(7, operation));
+            assert!(!is_allowed(8, operation));
+        }
         assert!(!is_allowed(7, libc::TUNSETIFF));
         for call in [libc::SYS_readv, libc::SYS_writev, libc::SYS_read] {
             assert!(!allowed(7).permits(call, [7, 0, 1]));
@@ -572,6 +596,9 @@ mod tests {
             unreachable!()
         }
         unsafe fn send(&self, _: &[libc::iovec]) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn check(&self) -> Result<(), NicError> {
             unreachable!()
         }
         fn set_offloads(&self, _: Offloads) -> io::Result<()> {

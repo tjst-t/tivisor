@@ -20,7 +20,8 @@ use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr, VcpuState};
 use tivisor::virtio::{
-    BackendState, DiskState, Position, QueueRegistersState, QueueState, RegistersState, VirtioState,
+    BackendState, DiskState, NicState, Position, QueueRegistersState, QueueState, RegistersState,
+    VirtioState,
 };
 
 /// The vector of the interrupt that waits for its EOI.
@@ -287,9 +288,24 @@ fn add_disk(configuration: &mut Configuration, pci: &mut PciState) {
     });
 }
 
-/// Everything about a VM with two devices, the last of which is a disk.
+/// Makes the device before the last one a network interface.
+fn add_nic(configuration: &mut Configuration, pci: &mut PciState) {
+    configuration.devices.iter_mut().nth_back(1).unwrap().kind = DeviceKind::VirtioNic;
+    let function = pci.functions.iter_mut().nth_back(1).unwrap();
+    let DeviceState::Virtio(state) = &mut function.device else {
+        unreachable!("it is a virtio device");
+    };
+    state.backend = BackendState::Nic(NicState {
+        checksum: true,
+        tcp4: false,
+        tcp6: true,
+        queue_pairs: 0x0708,
+    });
+}
+
+/// Everything about a VM with three devices, the last of which are a network interface and a disk.
 pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
-    let slots = [1, 31];
+    let slots = [1, 30, 31];
     let topology = Topology::one_package(vcpus);
     let cpuid: Vec<_> = (0..leaves).map(entry).collect();
     let mut configuration = Configuration {
@@ -308,6 +324,7 @@ pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
         },
     };
     let mut pci = pci(&slots);
+    add_nic(&mut configuration, &mut pci);
     add_disk(&mut configuration, &mut pci);
     Contents {
         configuration,

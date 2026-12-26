@@ -62,7 +62,7 @@ use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, 
 pub use blk::{Disk, DiskError, DiskOptions, DiskState, WriteErrors};
 use in_flight::EndedIo;
 pub(crate) use in_flight::IoTracker;
-pub use net::{Nic, NicError, NicOptions, NicStatistics, OffloadLimit};
+pub use net::{Nic, NicError, NicOptions, NicState, NicStatistics, OffloadLimit};
 pub use pci::VirtioPci;
 pub use registers::{QueueRegistersState, RegistersState};
 pub use state::{BackendState, VirtioState};
@@ -75,6 +75,8 @@ pub use crate::virtqueue::{Position, QueueState};
 const INDIRECT_DESCRIPTORS: u64 = 1 << 28;
 const EVENT_INDEX: u64 = 1 << 29;
 const VERSION_1: u64 = 1 << 32;
+/// What every device offers besides its own features.
+const COMMON_FEATURES: u64 = VERSION_1 | EVENT_INDEX | INDIRECT_DESCRIPTORS;
 
 /// Most requests that a device processes before others have their turn (S-Q6).
 const BATCH: u32 = 64;
@@ -258,19 +260,28 @@ pub(crate) trait Backend: Send {
         let _ = registers;
         match state {
             BackendState::Empty => Ok(()),
-            BackendState::Disk(_) => Err(DeviceNotRestored::OtherKind),
+            BackendState::Disk(_) | BackendState::Nic(_) => Err(DeviceNotRestored::OtherKind),
         }
     }
 
     /// Continues with a state in a new VM, after [`Self::start`] if the device was running.
     /// Nothing may begin before the next call of [`Self::process`]. An error ends the restore.
+    /// Both arguments are those of [`Self::check_state`].
     ///
     /// As in [`Self::start`], the old VM can still run and use the same disk or network. So this
     /// must not change anything on the host either.
-    fn set_state(&mut self, state: &BackendState) -> Result<(), DeviceNotRestored> {
-        let _ = state;
+    fn set_state(
+        &mut self,
+        registers: &RegistersState,
+        state: &BackendState,
+    ) -> Result<(), DeviceNotRestored> {
+        let _ = (registers, state);
         Ok(())
     }
+
+    /// Called after [`Self::set_state`] when the state of all devices of the VM was good
+    /// ([`Saveable::all_restored`](crate::pci_state::Saveable::all_restored)).
+    fn all_restored(&mut self) {}
 }
 
 /// The queues of a running device. A queue that the driver did not enable is missing.

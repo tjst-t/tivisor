@@ -2396,6 +2396,7 @@ mod tests {
     mod pause;
     mod restore;
     mod restore_disk;
+    mod restore_nic;
     mod status;
     // Miri has no KVM and no shared memory files.
     #[cfg(not(miri))]

@@ -5,7 +5,7 @@ pub(crate) mod disk;
 mod faults;
 mod machine;
 mod moves;
-mod net;
+pub(crate) mod net;
 mod random;
 mod registers;
 mod requests;
@@ -843,7 +843,11 @@ impl Backend for Disk {
         supported.then_some(BackendState::Empty)
     }
 
-    fn set_state(&mut self, state: &BackendState) -> Result<(), DeviceNotRestored> {
+    fn set_state(
+        &mut self,
+        _: &RegistersState,
+        state: &BackendState,
+    ) -> Result<(), DeviceNotRestored> {
         self.state.enter("set_state");
         assert_eq!(*state, BackendState::Empty);
         Ok(())

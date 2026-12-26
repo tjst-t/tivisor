@@ -7,6 +7,7 @@
 mod control;
 mod header;
 mod receive;
+mod state;
 mod tap;
 mod transmit;
 
@@ -18,10 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use super::{
-    BATCH, Backend, Description, Fault, IoTracker, QueueLimits, Queues, Signal, Turn, VirtioPci,
-    blk,
+    BATCH, Backend, BackendState, Description, Fault, IoTracker, QueueLimits, Queues,
+    RegistersState, Signal, Turn, VirtioPci, blk,
 };
-use crate::pci::{FailureReporter, SlowOperations};
+use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
 use crate::virtqueue::{Batch, DataBudget};
 use control::Control;
 pub use control::OffloadLimit;
@@ -30,6 +31,8 @@ use header::{HEADER_LEN, MAX_FRAME};
 #[cfg(test)]
 pub(super) use header::{check_received, is_large};
 use receive::{Limits, Receiver};
+pub use state::NicState;
+use state::RestoredLink;
 pub(super) use tap::HostTap;
 pub(super) use tap::Tap;
 use transmit::Sender;
@@ -128,8 +131,10 @@ pub struct NicOptions {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum NicError {
-    /// It is not a tap device, or no interface was chosen for it.
+    /// It is not a tap device.
     NotATap,
+    /// No interface was chosen for the descriptor, or the interface was deleted.
+    NoInterface,
     /// The interface was opened with the wrong flags.
     Mode(&'static str),
     /// The descriptor does not allow reading and writing.
@@ -148,6 +153,7 @@ impl fmt::Display for NicError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotATap => write!(f, "it is not a tap interface"),
+            Self::NoInterface => write!(f, "the tap has no interface, or it was deleted"),
             Self::Mode(problem) => write!(f, "the tap was opened with the wrong flags: {problem}"),
             Self::Access => write!(f, "the tap must be open for reading and writing"),
             Self::Blocks => write!(f, "the tap is open without O_NONBLOCK"),
@@ -272,6 +278,8 @@ impl fmt::Debug for Nic {
 }
 
 impl Nic {
+    pub(super) const DEVICE_TYPE: u16 = 1;
+
     /// Checks and prepares a tap. It must be open for reading and writing with `O_NONBLOCK`,
     /// and an interface must have been chosen for it with the flags `IFF_TAP`, `IFF_NO_PI` and
     /// `IFF_VNET_HDR`. Without `IFF_NO_PI`, which is not checked here, the interface does not
@@ -287,6 +295,23 @@ impl Nic {
         let nic = Self::with_tap(file, Arc::new(tap), options, limit)?;
         lock(&nic.0.setting).current = Some(Offloads::ALL);
         Ok(nic)
+    }
+
+    /// As [`Self::new`], for a VM that is restored. Another VM can still use the same tap, for
+    /// example with a copy of the descriptor, and it continues if the restore fails. So this only
+    /// checks the tap. The length of the header and the offloads change when the device begins to
+    /// work.
+    ///
+    /// The host cannot tell which offloads it supports. If it refuses those of the guest, the
+    /// device fails after the restore.
+    pub fn for_restore(
+        tap: OwnedFd,
+        options: NicOptions,
+        limit: OffloadLimit,
+    ) -> Result<Self, NicError> {
+        let file = Arc::new(tap);
+        let tap = HostTap::without_changes(Arc::clone(&file))?;
+        Self::with_tap(file, Arc::new(tap), options, limit)
     }
 
     pub(super) fn with_tap(
@@ -335,7 +360,8 @@ impl Nic {
 
     /// Connects or disconnects the interface, like the cable of a real one. It is connected at
     /// first. The guest learns about a change, but if the VM is stopped only when it continues.
-    /// This also applies to later VMs.
+    /// This also applies to later VMs. A VM that is restored brings the link of the saved one with
+    /// it, so call this after [`Machine::restore`](crate::machine::Machine::restore).
     ///
     /// When this returns, the device no longer uses the old state. While the link is down,
     /// frames of the guest are dropped. So are those that arrive in the tap.
@@ -345,13 +371,19 @@ impl Nic {
         if self.has_link() == is_up {
             return;
         }
-        self.0.link_changes.fetch_add(1, Ordering::SeqCst);
+        let change = || self.0.link_changes.fetch_add(1, Ordering::SeqCst);
         if let Some(function) = device.function.upgrade() {
             // This waits for the device thread.
             function.change_config(|config| {
+                // A restore could have changed it since the comparison, but not while this runs.
+                if self.has_link() != is_up {
+                    change();
+                }
                 let status = &mut config[CONFIG_STATUS..CONFIG_STATUS + 2];
                 status.copy_from_slice(&link_status(is_up).to_le_bytes());
             });
+        } else {
+            change();
         }
         // The device may hold a frame of the guest, or has to read the tap again.
         if let Some(signal) = &device.signal {
@@ -411,7 +443,7 @@ impl Nic {
             config[at..at + 2].copy_from_slice(&value.to_le_bytes());
         }
         Description {
-            device_type: 1,
+            device_type: Self::DEVICE_TYPE,
             // An Ethernet controller.
             class: [2, 0, 0],
             features: feature::ALL,
@@ -468,6 +500,9 @@ struct Net {
     control: Control,
     /// [`Inner::link_changes`], as the last turn has seen it.
     link_changes: u64,
+    /// The link of the saved VM. The interface gets it only when the state of all devices was
+    /// good, so that wrong data leave nothing behind.
+    restored_link: Option<RestoredLink>,
 }
 
 impl Net {
@@ -486,11 +521,11 @@ impl Net {
             sender: Sender::default(),
             // Any number will do, because each start drops the old frames too.
             link_changes: 0,
+            restored_link: None,
         })
     }
 }
 
-// `Backend::state` is missing, so a VM with an interface cannot be saved yet.
 impl Backend for Net {
     fn queue_limits(&self, index: usize) -> QueueLimits {
         QueueLimits {
@@ -580,5 +615,42 @@ impl Backend for Net {
         self.receiver.reset();
         self.sender.reset();
         self.control.reset();
+    }
+
+    fn state(&self) -> Option<BackendState> {
+        Some(BackendState::Nic(NicState::new(
+            self.control.known_offloads(),
+        )))
+    }
+
+    fn check_state(
+        &self,
+        registers: &RegistersState,
+        state: &BackendState,
+    ) -> Result<(), DeviceNotRestored> {
+        match state {
+            BackendState::Nic(state) => self.nic.check_state(registers, state),
+            _ => Err(DeviceNotRestored::OtherKind),
+        }
+    }
+
+    fn set_state(
+        &mut self,
+        registers: &RegistersState,
+        state: &BackendState,
+    ) -> Result<(), DeviceNotRestored> {
+        if let BackendState::Nic(state) = state {
+            self.control.restore(state.offloads());
+            self.restored_link = Some(self.nic.restored_link(registers));
+        }
+        Ok(())
+    }
+
+    fn all_restored(&mut self) {
+        if let Some(link) = self.restored_link.take() {
+            self.nic.restore_link(link);
+            // Another VM may have used the tap until now.
+            lock(&self.nic.0.setting).current = None;
+        }
     }
 }

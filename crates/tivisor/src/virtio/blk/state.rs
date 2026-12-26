@@ -96,15 +96,7 @@ fn differs(
     saved: impl ToString,
     disk: impl ToString,
 ) -> Result<(), DeviceNotRestored> {
-    let (saved, disk) = (saved.to_string(), disk.to_string());
-    if saved == disk {
-        return Ok(());
-    }
-    Err(DeviceNotRestored::OtherDisk {
-        property,
-        saved,
-        disk,
-    })
+    DeviceNotRestored::check_same(DEVICE, property, saved, disk)
 }
 
 impl Disk {

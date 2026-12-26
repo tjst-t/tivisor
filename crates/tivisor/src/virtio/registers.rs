@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::{Description, EVENT_INDEX, INDIRECT_DESCRIPTORS, VERSION_1};
+use super::{COMMON_FEATURES, Description, VERSION_1};
 use crate::device_state::InvalidState;
 use crate::memory::GuestMemory;
 use crate::saved::format::record;
@@ -271,7 +271,7 @@ impl Registers {
     pub(super) fn new(description: &Description, vectors: u16) -> Self {
         let sizes = description.queue_sizes.iter();
         Self {
-            offered: description.features | VERSION_1 | EVENT_INDEX | INDIRECT_DESCRIPTORS,
+            offered: description.features | COMMON_FEATURES,
             accepts_features: description.accepts_features,
             vectors,
             status: 0,

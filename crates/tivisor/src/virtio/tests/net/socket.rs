@@ -1,7 +1,17 @@
 //! Network interfaces whose tap is one end of a pair of sockets. As with a tap, each call
 //! reads or writes one frame with its header, and the device thread waits for the file.
 
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::process::Command;
+use std::time::Instant;
+
 use super::*;
+use crate::host::Host;
+use crate::isolation::{Isolation, Uses};
+use crate::machine::{AddDevices, Machine, SavedVm};
+use crate::save::SaveFiles;
+use crate::saved::SavedState;
 use crate::stuck;
 use crate::uefi;
 use crate::virtio::net::HostTap;
@@ -12,14 +22,15 @@ mod boot;
 #[path = "../../../../tests/common/linux_events.rs"]
 mod linux_events;
 #[path = "../../../../tests/common/net_guest.rs"]
-mod net_guest;
+pub(super) mod net_guest;
 #[path = "../../../../tests/common/remote.rs"]
 mod remote;
 #[path = "../../../../tests/common/wait.rs"]
 mod wait;
-use net_guest::{CLIENT, Guest, SERVER};
+use net_guest::{CLIENT, Guest, Prepared, SERVER};
 
-/// Only the operations of a tap that a socket does not have are missing.
+/// Only the operations of a tap that a socket does not have are missing. They are called
+/// nevertheless, so that a thread that may not call them ends the process.
 struct SocketTap(HostTap);
 
 impl Tap for SocketTap {
@@ -33,7 +44,17 @@ impl Tap for SocketTap {
         unsafe { self.0.send(ranges) }
     }
 
-    fn set_offloads(&self, _: Offloads) -> io::Result<()> {
+    fn check(&self) -> Result<(), NicError> {
+        assert!(matches!(self.0.check(), Err(NicError::NotATap)));
+        Ok(())
+    }
+
+    fn set_offloads(&self, offloads: Offloads) -> io::Result<()> {
+        assert!(self.0.set_offloads(offloads).is_err());
+        // The one before it has failed already.
+        // SAFETY: the call has no memory operand.
+        let result = unsafe { libc::ioctl(self.0.file.as_raw_fd(), libc::TUNSETOFFLOAD, 0) };
+        assert_eq!(result, -1);
         Ok(())
     }
 }
@@ -52,7 +73,7 @@ fn pair() -> [Arc<OwnedFd>; 2] {
 fn nic_of(file: Arc<OwnedFd>, last: u8) -> Nic {
     let mac = [0x52, 0x54, 0, 1, 2, last];
     let options = NicOptions { mac, mtu: MTU };
-    let tap = Arc::new(SocketTap(HostTap(Arc::clone(&file))));
+    let tap = Arc::new(SocketTap(HostTap::unchecked(Arc::clone(&file))));
     Nic::with_tap(file, tap, options, OffloadLimit::new()).unwrap()
 }
 
@@ -99,7 +120,7 @@ impl Network {
 fn the_thread_waits_for_frames_and_for_room() {
     let [ours, theirs] = pair();
     let nic = nic_of(ours, 1);
-    let network = Network(HostTap(theirs));
+    let network = Network(HostTap::unchecked(theirs));
     let (machine, _) = machine(&nic);
     let device = machine.first();
     device.enable_pci();
@@ -210,7 +231,7 @@ fn frames_that_stay_in_the_tap_do_not_keep_the_thread_busy() {
     const FRAMES: usize = 5;
     let [ours, theirs] = pair();
     let nic = nic_of(ours, 1);
-    let network = Network(HostTap(theirs));
+    let network = Network(HostTap::unchecked(theirs));
     let thread = DeviceThread::with_nics([&nic]).unwrap();
     let device = thread.add(|_| Ok(Counting(AtomicUsize::new(0)))).unwrap();
     thread.watch_tap(&device, nic.file()).unwrap();
@@ -307,6 +328,133 @@ fn linux_guests_exchange_data() {
     }
 }
 
+pub(super) fn add_nic(nic: &Nic) -> AddDevices {
+    let nic = nic.clone();
+    Box::new(move |vm, root, _| {
+        let thread = DeviceThread::with_nics([&nic])?;
+        root.add(SLOT, VirtioPci::nic(vm, &thread, &nic)?)?;
+        Ok(())
+    })
+}
+
+/// Saves a guest that exchanges data.
+pub(super) struct SavedGuest {
+    state: File,
+    ram: File,
+}
+
+impl SavedGuest {
+    /// Waits until the interface has sent many frames, and saves the guest in the middle of that.
+    pub(super) fn new(guest: Guest, nic: &Nic) -> Self {
+        /// Less than the half of one connection.
+        const SENT: u64 = 300;
+        let start = Instant::now();
+        while nic.statistics().sent < SENT {
+            let is_late = start.elapsed() > Duration::from_secs(600);
+            assert!(guest.is_running() && !is_late, "{}", guest.text());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let create = || {
+            // SAFETY: the name is a valid string.
+            let fd = unsafe { libc::memfd_create(c"saved".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            // SAFETY: it was just created and has no other owner.
+            unsafe { File::from_raw_fd(fd) }
+        };
+        let (state, ram) = (create(), create());
+        guest.save(&SaveFiles {
+            state: &state,
+            ram: &ram,
+        });
+        Self { state, ram }
+    }
+
+    /// Continues it with another interface.
+    pub(super) fn restore(&self, host: Host, prepared: Prepared) -> Guest {
+        let saved = SavedVm {
+            state: SavedState::read_from_file(&self.state).unwrap(),
+            ram: &self.ram,
+            waits: false,
+        };
+        prepared.run(|config| {
+            let result = Machine::restore(host, config, saved, &|| false);
+            result.unwrap_or_else(|e| panic!("{e}"))
+        })
+    }
+}
+
+/// One of two guests moves again and again while they exchange data, and keeps its connection.
+/// Everything that the restored VMs do is also allowed with the restrictions of the process. One
+/// system call too few would end it.
+#[test]
+fn linux_keeps_its_connections_with_restrictions_in_another_process() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "virtio::tests::net::socket::linux_keeps_its_connections_with_restrictions",
+        "--ignored",
+        "--nocapture",
+    ]);
+    command.env(OTHER_PROCESS, "1");
+    let output = command.output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let (out, err) = (text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{}\n{out}\n{err}", output.status);
+    assert!(out.contains("the VMs have ended"), "{out}\n{err}");
+}
+
+/// Set only for the next test.
+const OTHER_PROCESS: &str = "TIVISOR_TEST_RESTORE_NIC";
+
+#[test]
+#[ignore = "only for another test"]
+fn linux_keeps_its_connections_with_restrictions() {
+    const MOVES: usize = 4;
+    if std::env::var_os(OTHER_PROCESS).is_none() {
+        return;
+    }
+    let [server_file, client_file] = pair();
+    let server_nic = nic_of(server_file, 1);
+    let server = Guest::start(SERVER, add_nic(&server_nic));
+    let mut nic = nic_of(Arc::clone(&client_file), 2);
+    let mut client = Guest::start(CLIENT, add_nic(&nic));
+    let mut sent = 0;
+    for _ in 0..MOVES {
+        let saved = SavedGuest::new(client, &nic);
+        sent += nic.statistics().sent;
+        nic = nic_of(Arc::clone(&client_file), 2);
+        let prepared = Prepared::new(CLIENT, add_nic(&nic));
+        // The machine creates all its threads from here.
+        let restore = std::thread::spawn(move || {
+            let uses = Uses {
+                nics: true,
+                restore: true,
+                ..Uses::default()
+            };
+            let isolation = Isolation::begin(&uses).unwrap();
+            let mut host = Host::open().unwrap();
+            isolation.restrict(&mut host).unwrap();
+            let error = File::open("/dev/null").unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EACCES));
+            saved.restore(host, prepared)
+        });
+        client = restore.join().unwrap();
+    }
+    // The connection from the last move, and all of a new boot. The other guest has got the right
+    // data too, or it would not have started again.
+    for _ in 0..2 {
+        client.wait_for_restart();
+        server.wait_for_restart();
+    }
+    client.end(1);
+    server.end(2);
+    sent += nic.statistics().sent;
+    // As in the test above. The large segments are still in use after the moves.
+    let segments = (4 * net_guest::LEN / 1448) as u64;
+    assert!(sent < segments / 2, "{sent} of {segments}");
+    println!("the VMs have ended, {sent} frames");
+}
+
 /// The firmware boots only from disks. It leaves the network alone, also when no disk works.
 #[test]
 fn firmware_does_not_use_the_network() {
@@ -321,7 +469,7 @@ fn firmware_does_not_use_the_network() {
     for boot_order in [vec![], vec![2]] {
         let [ours, theirs] = pair();
         let nic = nic_of(ours, 1);
-        let network = Network(HostTap(theirs));
+        let network = Network(HostTap::unchecked(theirs));
         let disk = uefi::empty_disk();
         let boot = BootSource::Firmware(Firmware {
             image: uefi::firmware(),

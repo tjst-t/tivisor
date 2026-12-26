@@ -436,7 +436,7 @@ impl Core {
             }
             None => {}
         }
-        let set = contain(|| engine.backend.set_state(backend));
+        let set = contain(|| engine.backend.set_state(registers, backend));
         set.map_err(|fault| DeviceNotRestored::Host(fault.to_string()))??;
         Ok(())
     }
@@ -1180,6 +1180,7 @@ impl Saveable for VirtioPci {
         match self.device_type {
             Rng::DEVICE_TYPE => Some(DeviceKind::VirtioRng),
             Disk::DEVICE_TYPE => Some(DeviceKind::VirtioDisk),
+            Nic::DEVICE_TYPE => Some(DeviceKind::VirtioNic),
             _ => None,
         }
     }
@@ -1193,5 +1194,9 @@ impl Saveable for VirtioPci {
             DeviceState::Virtio(state) => self.core.set_state(&self.space, state),
             _ => Err(DeviceNotRestored::OtherKind),
         }
+    }
+
+    fn all_restored(&self) {
+        self.core.engine.lock().backend.all_restored();
     }
 }

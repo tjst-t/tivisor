@@ -241,13 +241,24 @@ fn only_the_known_operations_are_permitted() {
     }
     for (number, part) in [
         (0x1277, "disks"), // BLKDISCARD
+        (libc::TUNSETVNETHDRSZ as u32, "nics"),
         (libc::TUNSETOFFLOAD as u32, "nics"),
+        (libc::TUNGETIFF as u32, "nics and restore"),
     ]
     .into_iter()
     .chain(RESTORE_OPERATIONS.map(|number| (number, "restore")))
     {
         assert!(!permits(&nothing, number), "{part}");
         assert!(permits(&everything, number), "{part}");
+    }
+    // Only a restore asks for it with the restrictions.
+    for (nics, restore) in [(true, false), (false, true)] {
+        let one = calls_of_the_process(Parts {
+            nics,
+            restore,
+            ..NOTHING
+        });
+        assert!(!permits(&one, libc::TUNGETIFF as u32), "{nics} {restore}");
     }
     for number in [
         0x5412,                 // TIOCSTI, input for a terminal

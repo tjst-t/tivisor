@@ -1153,11 +1153,15 @@ impl Backend for Blk {
     ) -> Result<(), DeviceNotRestored> {
         match state {
             BackendState::Disk(state) => self.io.disk.check_state(registers, state),
-            BackendState::Empty => Err(DeviceNotRestored::OtherKind),
+            _ => Err(DeviceNotRestored::OtherKind),
         }
     }
 
-    fn set_state(&mut self, state: &BackendState) -> Result<(), DeviceNotRestored> {
+    fn set_state(
+        &mut self,
+        _: &RegistersState,
+        state: &BackendState,
+    ) -> Result<(), DeviceNotRestored> {
         if let BackendState::Disk(state) = state {
             self.restored_failure = state.flush_error;
         }

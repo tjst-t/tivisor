@@ -5,11 +5,15 @@
 //! is slow.
 
 use std::fs::OpenOptions;
+use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 
-use super::socket::Network;
+use super::saved::{DriverQueues, Restored, save};
+use super::socket::net_guest::{self, CLIENT, Guest, Prepared};
+use super::socket::{Network, SavedGuest, add_nic};
 use super::*;
+use crate::host::Host;
 use crate::virtio::net::HostTap;
 
 const LARGE_MTU: u16 = 9000;
@@ -379,6 +383,165 @@ fn a_full_tap_has_room_again_later() {
     assert_ne!(waited, 0, "the test shows nothing");
 }
 
+/// Another VM can still use the tap while the new one is prepared. So neither its header nor its
+/// offloads change before the device continues.
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn a_restore_changes_the_tap_only_when_the_device_continues() {
+    const LEN: usize = 40_000;
+    /// The length of the header without the number of buffers.
+    static SHORT: libc::c_int = 10;
+    let (old, network) = connected();
+    let (machine, devices) = machine(&old);
+    let mut driver = RealDriver::new(&machine, LARGE);
+    connect(&mut driver, &network);
+    let RealDriver {
+        receive,
+        transmit,
+        free,
+        ..
+    } = driver;
+    let queues = DriverQueues {
+        receive,
+        transmit,
+        control: None,
+    };
+    let snapshot = save(machine, devices);
+
+    // Values that no device uses, so that every change shows.
+    let file = old.file().as_raw_fd();
+    // SAFETY: the kernel only reads the number, and the other call has no memory operand.
+    let results = unsafe {
+        [
+            libc::ioctl(file, libc::TUNSETVNETHDRSZ, &raw const SHORT),
+            libc::ioctl(file, libc::TUNSETOFFLOAD, 0),
+        ]
+    };
+    assert_eq!(results, [0; 2], "{}", io::Error::last_os_error());
+    let copy = || old.file().try_clone().unwrap();
+    let nic = Nic::for_restore(copy(), options(), OffloadLimit::new()).unwrap();
+    // The first one ends before it continues.
+    snapshot.restore(&nic).unwrap().machine.end();
+    let Restored {
+        machine, waiting, ..
+    } = snapshot.restore(&nic).unwrap();
+
+    let mut len: libc::c_int = 0;
+    // SAFETY: the kernel only writes the number.
+    let result = unsafe { libc::ioctl(file, libc::TUNGETVNETHDRSZ, &raw mut len) };
+    assert_eq!((result, len), (0, SHORT));
+    // The host still divides the segment, because no offload is set.
+    let mut large = tcp_frame(LEN, 1000, 1);
+    assert!(network.send(&mut large));
+    let reader = Network(HostTap::without_changes(Arc::new(copy())).unwrap());
+    let mut left = LEN;
+    while left != 0 {
+        let mut frame = None;
+        wait_until("a segment", || {
+            frame = reader.receive().filter(|frame| frame[22..24] == IP);
+            frame.is_some()
+        });
+        let data = frame.unwrap().len() - SHORT as usize - 54;
+        assert!(data <= 1000, "{data}");
+        left -= data;
+    }
+
+    waiting.resume_for_test();
+    let (device, queues) = (machine.first(), queues.moved_queues(&machine));
+    let mut driver = RealDriver {
+        device,
+        receive: queues.receive,
+        transmit: queues.transmit,
+        free,
+    };
+    connect(&mut driver, &network);
+    assert!(network.send(&mut large));
+    let frame = driver.wait_for_frame();
+    assert!(frame[HEADER + 54..] == large[HEADER + 54..]);
+    driver.send(&large);
+    assert!(network.wait_for_frame() == large);
+}
+
+/// A tap that was deleted, or never had an interface, is found before anything changes.
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn a_restore_checks_the_tap() {
+    let new = |file| Nic::for_restore(file, options(), OffloadLimit::new()).err();
+    let mut options = OpenOptions::new();
+    let options = options
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK);
+    let file = options.open("/dev/net/tun").unwrap();
+    assert!(matches!(new(file.into()), Some(NicError::NoInterface)));
+    let error = new(open("tap1", FLAGS & !libc::IFF_VNET_HDR)).unwrap();
+    assert!(
+        error.to_string().contains("IFF_VNET_HDR is missing"),
+        "{error}"
+    );
+    assert!(new(open("tap1", FLAGS)).is_none());
+}
+
+/// Linux moves again and again while it exchanges data with the host, and keeps its connections.
+/// Neither side divides its data before or after the moves.
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn linux_keeps_its_connections_with_the_host() {
+    const CONNECTIONS: usize = 6;
+    const MOVES: usize = 4;
+    let listener = TcpListener::bind("10.0.0.1:5000").expect("use scripts/tap-tests.sh");
+    let options = || NicOptions { mac: MAC, mtu: MTU };
+    let first = Nic::new(open("tap0", FLAGS), options(), OffloadLimit::new()).unwrap();
+    let guest = Guest::start(CLIENT, add_nic(&first));
+    let mover = std::thread::spawn(move || {
+        let (mut nic, mut guest) = (first, guest);
+        let mut statistics = vec![];
+        for _ in 0..MOVES {
+            // It exists while the old VM still sends and receives.
+            let file = nic.file().try_clone().unwrap();
+            let new = Nic::for_restore(file, options(), OffloadLimit::new()).unwrap();
+            let saved = SavedGuest::new(guest, &nic);
+            statistics.push(nic.statistics());
+            nic = new;
+            let prepared = Prepared::new(CLIENT, add_nic(&nic));
+            guest = saved.restore(Host::open().unwrap(), prepared);
+        }
+        (nic, guest, statistics)
+    });
+    let timeout = Duration::from_secs(600);
+    for connection in 0..CONNECTIONS {
+        listener.set_nonblocking(true).unwrap();
+        let start = std::time::Instant::now();
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}"),
+            }
+            assert!(start.elapsed() < timeout, "connection {connection}");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
+        let result = net_guest::exchange(&stream);
+        assert!(result.is_ok(), "connection {connection}: {result:?}");
+    }
+    let (nic, guest, mut statistics) = mover.join().unwrap();
+    // It has started again since the last move.
+    guest.wait_for_restart();
+    guest.end(0);
+    statistics.push(nic.statistics());
+    println!("{statistics:?}");
+    let sent: u64 = statistics.iter().map(|s| s.sent).sum();
+    let received: u64 = statistics.iter().map(|s| s.received).sum();
+    // As many frames as the data needs without large segments. The answers are included.
+    let segments = (CONNECTIONS * net_guest::LEN / 1448) as u64;
+    assert!(
+        sent < segments / 2 && received < segments / 2,
+        "{sent} {received} of {segments}"
+    );
+}
+
 #[test]
 #[ignore = "run by scripts/tap-tests.sh"]
 fn a_tap_with_the_wrong_flags_is_refused() {
@@ -393,6 +556,6 @@ fn a_tap_with_the_wrong_flags_is_refused() {
         .write(true)
         .custom_flags(libc::O_NONBLOCK);
     let file = options.open("/dev/net/tun").unwrap();
-    assert!(matches!(new(file.into()), Some(NicError::NotATap)));
+    assert!(matches!(new(file.into()), Some(NicError::NoInterface)));
     assert!(new(open("tap1", FLAGS)).is_none());
 }

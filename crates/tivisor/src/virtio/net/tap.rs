@@ -3,6 +3,7 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::NicError;
 use super::header::{HEADER_LEN, Offloads};
@@ -25,8 +26,11 @@ pub(in super::super) trait Tap: Send + Sync {
     /// The ranges must be valid for reads until this returns.
     unsafe fn send(&self, ranges: &[libc::iovec]) -> io::Result<usize>;
 
-    /// Sets what the frames from [`Self::receive`] may leave to the guest. This can take long,
-    /// because the host may have a lock for all of its networks.
+    /// Whether the tap can still be used. This changes nothing, so another VM may use it.
+    fn check(&self) -> Result<(), NicError>;
+
+    /// Prepares the tap for frames, and sets what those from [`Self::receive`] may leave to the
+    /// guest. This can take long, because the host may have a lock for all of its networks.
     fn set_offloads(&self, offloads: Offloads) -> io::Result<()>;
 }
 
@@ -54,11 +58,33 @@ fn repeat(mut call: impl FnMut() -> isize) -> io::Result<usize> {
 }
 
 /// The real operations.
-pub(in super::super) struct HostTap(pub(in super::super) Arc<OwnedFd>);
+pub(in super::super) struct HostTap {
+    pub(in super::super) file: Arc<OwnedFd>,
+    /// The tap has the length of the header. It never changes again, and the guest decides how
+    /// often the offloads do, so this saves calls.
+    has_header_len: AtomicBool,
+}
 
 impl HostTap {
     /// Checks a descriptor, and prepares the tap.
     pub(in super::super) fn new(file: Arc<OwnedFd>) -> Result<Self, NicError> {
+        let tap = Self::without_changes(file)?;
+        // The guest of every host sees the same features (S-N1). The device sets what the
+        // driver has chosen when it starts.
+        tap.set_offloads(Offloads::ALL).map_err(|e| {
+            if e.raw_os_error() == Some(libc::EINVAL) {
+                NicError::NoOffloads
+            } else {
+                NicError::Host(e)
+            }
+        })?;
+        Ok(tap)
+    }
+
+    /// Only checks a descriptor. [`Tap::set_offloads`] prepares the tap later.
+    ///
+    /// The host has no way to ask for the offloads that it supports, except to set them.
+    pub(in super::super) fn without_changes(file: Arc<OwnedFd>) -> Result<Self, NicError> {
         // SAFETY: the call has no memory operand.
         let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
         if flags < 0 {
@@ -70,21 +96,23 @@ impl HostTap {
         if flags & libc::O_NONBLOCK == 0 {
             return Err(NicError::Blocks);
         }
-        check_mode(mode(file.as_fd())?)?;
+        let tap = Self::unchecked(file);
+        tap.check()?;
+        Ok(tap)
+    }
+
+    /// The tests also use this for sockets.
+    pub(in super::super) fn unchecked(file: Arc<OwnedFd>) -> Self {
+        Self {
+            file,
+            has_header_len: AtomicBool::new(false),
+        }
+    }
+
+    fn set_header_len(&self) -> io::Result<()> {
         let len = HEADER_LEN as libc::c_int;
         // SAFETY: the kernel only reads the number.
-        check(unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETVNETHDRSZ, &raw const len) })?;
-        let tap = Self(file);
-        // The guest of every host sees the same features (S-N1). The device sets what the
-        // driver has chosen when it starts.
-        tap.set_offloads(Offloads::ALL).map_err(|e| {
-            if e.raw_os_error() == Some(libc::EINVAL) {
-                NicError::NoOffloads
-            } else {
-                NicError::Host(e)
-            }
-        })?;
-        Ok(tap)
+        check(unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TUNSETVNETHDRSZ, &raw const len) })
     }
 }
 
@@ -102,8 +130,9 @@ fn mode(file: BorrowedFd<'_>) -> Result<libc::c_int, NicError> {
     // SAFETY: the kernel writes only the structure.
     let result = unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNGETIFF, &raw mut request) };
     check(result).map_err(|e| match e.raw_os_error() {
-        // Another kind of file, or no interface was chosen.
-        Some(libc::ENOTTY | libc::EINVAL | libc::EBADFD) => NicError::NotATap,
+        // Another kind of file.
+        Some(libc::ENOTTY | libc::EINVAL) => NicError::NotATap,
+        Some(libc::EBADFD) => NicError::NoInterface,
         _ => NicError::Host(e),
     })?;
     // SAFETY: the kernel has set the flags, and before that they were zero.
@@ -128,16 +157,25 @@ impl Tap for HostTap {
     unsafe fn receive(&self, ranges: &[libc::iovec]) -> io::Result<usize> {
         let count = ranges.len() as libc::c_int;
         // SAFETY: the caller guarantees that the ranges are valid for writes.
-        repeat(|| unsafe { libc::readv(self.0.as_raw_fd(), ranges.as_ptr(), count) })
+        repeat(|| unsafe { libc::readv(self.file.as_raw_fd(), ranges.as_ptr(), count) })
     }
 
     unsafe fn send(&self, ranges: &[libc::iovec]) -> io::Result<usize> {
         let count = ranges.len() as libc::c_int;
         // SAFETY: the caller guarantees that the ranges are valid for reads.
-        repeat(|| unsafe { libc::writev(self.0.as_raw_fd(), ranges.as_ptr(), count) })
+        repeat(|| unsafe { libc::writev(self.file.as_raw_fd(), ranges.as_ptr(), count) })
+    }
+
+    fn check(&self) -> Result<(), NicError> {
+        check_mode(mode(self.file.as_fd())?)
     }
 
     fn set_offloads(&self, offloads: Offloads) -> io::Result<()> {
+        // A restore does not change the tap, so this can be the first change.
+        if !self.has_header_len.load(Ordering::Relaxed) {
+            self.set_header_len()?;
+            self.has_header_len.store(true, Ordering::Relaxed);
+        }
         let mut flags = 0;
         for (is_set, flag) in [
             (offloads.checksum, libc::TUN_F_CSUM),
@@ -149,7 +187,7 @@ impl Tap for HostTap {
             }
         }
         // SAFETY: the argument is a number.
-        check(unsafe { libc::ioctl(self.0.as_raw_fd(), libc::TUNSETOFFLOAD, flags) })
+        check(unsafe { libc::ioctl(self.file.as_raw_fd(), libc::TUNSETOFFLOAD, flags) })
     }
 }
 

@@ -8,7 +8,7 @@ const OFFLOADS_FEATURE: u64 = 1 << 2;
 const ANNOUNCE_FEATURE: u64 = 1 << 21;
 const GUEST_TSO6: u64 = 1 << 8;
 /// Everything that the commands need.
-const COMMANDS: u64 = CONTROL_QUEUE
+pub(super) const COMMANDS: u64 = CONTROL_QUEUE
     | OFFLOADS_FEATURE
     | ANNOUNCE_FEATURE
     | GUEST_CHECKSUM
@@ -16,7 +16,7 @@ const COMMANDS: u64 = CONTROL_QUEUE
     | GUEST_TSO6
     | MERGEABLE;
 
-const OK: u8 = 0;
+pub(super) const OK: u8 = 0;
 const ERROR: u8 = 1;
 /// Where the result was not written yet.
 const NOTHING: u8 = 0xee;
@@ -24,7 +24,7 @@ const NOTHING: u8 = 0xee;
 /// Enough to add requests at almost every moment of a turn.
 const ROUNDS: u32 = 3000;
 
-fn offloads(bits: u64) -> Offloads {
+pub(super) fn offloads(bits: u64) -> Offloads {
     Offloads {
         checksum: bits & GUEST_CHECKSUM != 0,
         tcp4: bits & GUEST_TSO4 != 0,
@@ -32,7 +32,7 @@ fn offloads(bits: u64) -> Offloads {
     }
 }
 
-fn set_offloads(bits: u64) -> Vec<u8> {
+pub(super) fn set_offloads(bits: u64) -> Vec<u8> {
     [&[5, 0][..], &bits.to_le_bytes()].concat()
 }
 
@@ -42,7 +42,7 @@ impl Driver<'_> {
     }
 
     /// Offers a command. `head` is from 0 to 31.
-    fn command(&mut self, head: u16, command: &[u8]) {
+    pub(super) fn command(&mut self, head: u16, command: &[u8]) {
         let queue = self.commands();
         let (address, result) = (queue.buffer(2 * head), queue.buffer(2 * head + 1));
         queue.memory.guest_write(address, command);
@@ -64,7 +64,7 @@ impl Driver<'_> {
 
     /// Waits for the result of the next command. Returns its head too.
     #[track_caller]
-    fn result(&mut self) -> (u16, u8) {
+    pub(super) fn result(&mut self) -> (u16, u8) {
         let queue = self.commands();
         let (head, len) = queue.wait_for_used();
         assert_eq!(len, 1);
@@ -84,14 +84,14 @@ impl Driver<'_> {
     }
 
     #[track_caller]
-    fn execute(&mut self, command: &[u8]) -> u8 {
+    pub(super) fn execute(&mut self, command: &[u8]) -> u8 {
         self.command(0, command);
         let (head, result) = self.result();
         assert_eq!(head, 0);
         result
     }
 
-    fn has_result(&mut self) -> bool {
+    pub(super) fn has_result(&mut self) -> bool {
         let queue = self.commands();
         queue.used_index() != queue.next_used
     }

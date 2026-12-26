@@ -485,7 +485,12 @@ fn calls_of_the_process(parts: Parts) -> Allowed {
     if parts.nics {
         allowed.add(libc::SYS_readv, []);
         allowed.add(libc::SYS_writev, []);
+        allowed.add_operation(libc::TUNSETVNETHDRSZ);
         allowed.add_operation(libc::TUNSETOFFLOAD);
+        if parts.restore {
+            // The main thread checks the tap, which must not change then.
+            allowed.add_operation(libc::TUNGETIFF);
+        }
     }
     if parts.restore {
         // The file with the RAM, and the file behind the RAM.

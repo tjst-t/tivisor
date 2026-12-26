@@ -372,13 +372,14 @@ fn another_disk_is_refused() {
     let bytes = |bytes: u64| format!("{bytes} bytes");
     let check = |disk: &Disk, name: &str, saved: &str, new: &str| {
         let error = snapshot.error(disk);
-        let expected = DeviceNotRestored::OtherDisk {
+        let expected = DeviceNotRestored::Differs {
+            device: "disk",
             property: match &error {
-                DeviceNotRestored::OtherDisk { property, .. } => property,
+                DeviceNotRestored::Differs { property, .. } => property,
                 other => panic!("{name}: {other}"),
             },
             saved: saved.to_owned(),
-            disk: new.to_owned(),
+            new: new.to_owned(),
         };
         assert_eq!(error, expected);
         let text = error.to_string();
@@ -415,10 +416,11 @@ fn another_disk_is_refused() {
     for (name, saved, new, change) in cases {
         let mut options = original.clone();
         change(&mut options);
-        let DeviceNotRestored::OtherDisk {
+        let DeviceNotRestored::Differs {
             property,
             saved: found,
-            disk,
+            new: disk,
+            ..
         } = snapshot.error(&host.disk(options))
         else {
             panic!("{name}");

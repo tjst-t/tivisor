@@ -4,6 +4,7 @@
 //! bytes are in RAM. What the guest can still wait for is in [`VirtioState::rings`].
 
 use super::blk::DiskState;
+use super::net::NicState;
 use super::registers::{MAX_QUEUES, RegistersState};
 use crate::msix::{MAX_VECTORS, MsixVector};
 use crate::pci::SLOTS;
@@ -62,9 +63,12 @@ pub enum BackendState {
     Empty,
     /// Of a disk.
     Disk(DiskState),
+    /// Of a network interface.
+    Nic(NicState),
 }
 
 codes!(BackendState: u16 as "the kind of the state of a virtio device" {
     Empty = 1,
     Disk(state: DiskState) = 2,
+    Nic(state: NicState) = 3,
 });

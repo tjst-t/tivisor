@@ -162,14 +162,14 @@ pub struct Contents {
 // The document has the same list, and says what to do when it changes. Numbers of types are never
 // used again for something else.
 sections!(Contents {
-    configuration: Configuration = 1, version 3;
+    configuration: Configuration = 1, version 4;
     vcpus: Vec<VcpuState> [MAX_VCPUS] = 2, version 1;
     clocks: ClockState = 3, version 1;
     ioapic: IoapicState = 4, version 1;
     rtc: RtcState = 5, version 1;
     power: PowerState = 6, version 1;
     serial: SerialState = 7, version 2;
-    pci: PciState = 8, version 2;
+    pci: PciState = 8, version 3;
 });
 
 /// Why a [`SavedState`] could not be read or written.

@@ -242,8 +242,8 @@ fn the_configuration_has_the_documented_bytes() {
         content.extend(u64::to_le_bytes(len));
         content.push(kind);
     }
-    u32s(&mut content, &[2]);
-    content.extend([1, 1, 0, 31, 2, 0]);
+    u32s(&mut content, &[3]);
+    content.extend([1, 1, 0, 30, 3, 0, 31, 2, 0]);
     // The first three fields of the UUID are not little-endian here.
     content.push(1);
     content.extend([0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8]);
@@ -257,7 +257,7 @@ fn the_configuration_has_the_documented_bytes() {
     let id = state.id.to_string();
     data.extend((0..16).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()));
     data.extend([0; 8]);
-    data.extend([1, 0, 3, 0]);
+    data.extend([1, 0, 4, 0]);
     u32s(&mut data, &[content.len() as u32]);
     data.extend(content);
     let written = state.to_bytes().unwrap();
@@ -360,11 +360,11 @@ fn the_other_sections_have_the_documented_bytes() {
     expect(7, &serial);
 
     let mut pci = Bytes::default();
-    pci.u32s(&[0x8000_f8a4]).u8s(&[6]).u32s(&[3]);
+    pci.u32s(&[0x8000_f8a4]).u8s(&[6]).u32s(&[4]);
     // The host bridge: slot, registers, no BARs, nothing else.
     pci.u8s(&[0]).u32s(&[3]).u8s(&[0x81, 0x82, 0x83]);
     pci.u8s(&[0; 6]).u16s(&[1]);
-    for slot in [1, 31] {
+    for slot in [1, 30, 31] {
         pci.u8s(&[slot]).u32s(&[2]).u8s(&[0x91, 0x92]);
         pci.u8s(&[0, 0, 0, 0, 1]).u64s(&[0x4000]).u8s(&[2, 0]);
         pci.u16s(&[2]);
@@ -394,13 +394,15 @@ fn the_other_sections_have_the_documented_bytes() {
             .u32s(&[0x797a_7b7c])
             .u8s(&[1, 0]);
         pci.u64s(&[1]).u32s(&[2]).u8s(&[0, 1]);
-        // The state of the kind of device: nothing, or that of a disk.
-        if slot == 1 {
-            pci.u16s(&[1]);
-        } else {
-            pci.u16s(&[2]).u32s(&[3]).u8s(b"def");
-            pci.u8s(&[1]).u32s(&[0x0102_0304]);
-        }
+        // The state of the kind of device: nothing, that of a network interface or of a disk.
+        match slot {
+            1 => pci.u16s(&[1]),
+            30 => pci.u16s(&[3]).u8s(&[1, 0, 1]).u16s(&[0x0708]),
+            _ => {
+                pci.u16s(&[2]).u32s(&[3]).u8s(b"def");
+                pci.u8s(&[1]).u32s(&[0x0102_0304])
+            }
+        };
     }
     expect(8, &pci);
 }
@@ -668,16 +670,16 @@ fn other_versions_are_named() {
         }
     );
     assert!(error.to_string().contains("version 3"), "{error}");
-    let error = changed(42, 4);
+    let error = changed(42, 5);
     assert_eq!(
         error,
         FormatError::SectionVersion {
             section: "configuration",
-            found: 4,
-            supported: 3
+            found: 5,
+            supported: 4
         }
     );
-    assert!(error.to_string().contains("version 4"), "{error}");
+    assert!(error.to_string().contains("version 5"), "{error}");
 
     // Another version can have its checksum and its length anywhere.
     let mut data = small();
@@ -757,7 +759,7 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
     let count = usize::from(data[regions - 4]);
     let devices = regions + 17 * count + 4;
     let content = section(&data, 1);
-    let identity = devices + 6;
+    let identity = devices + 9;
     assert_eq!(content, 48..identity + 1 + 16 + 1 + 4 + 5);
     let read_with = |change: &dyn Fn(&mut Vec<u8>)| {
         let mut data = data.clone();
@@ -823,7 +825,7 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
     );
     assert_eq!(read_with(&|d| d[devices + 3] = 1), value(device));
     assert_eq!(
-        read_with(&|d| d[devices + 1] = 3),
+        read_with(&|d| d[devices + 1] = 4),
         value("the kind of a device")
     );
     // Values that mean that there is no UUID.

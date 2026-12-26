@@ -193,9 +193,12 @@ pub enum DeviceKind {
     VirtioRng,
     /// A disk over virtio.
     VirtioDisk,
+    /// A network interface over virtio.
+    VirtioNic,
 }
 
 codes!(DeviceKind: u16 as "the kind of a device" {
     VirtioRng = 1,
     VirtioDisk = 2,
+    VirtioNic = 3,
 });
