@@ -209,16 +209,28 @@ impl Screen {
     pub(super) fn reset(&self) -> Vec<u8> {
         // A sequence that was only written in part must not swallow the next one.
         let mut output = vec![CAN];
+        output.extend(self.restart());
+        output.extend(b"\r\n");
+        output
+    }
+
+    /// What ends all changes when the firmware of the next VM starts. It assumes a new terminal.
+    /// For example, an editor before a reset could leave other sequences for the arrow keys, which
+    /// the firmware reads as Esc.
+    pub(super) fn restart(&self) -> Vec<u8> {
+        let mut output = Vec::new();
         if let Some(mode) = self.alternate {
             let _ = write!(output, "\x1b[?{mode}l");
         }
-        // Scrolling in all lines moves the cursor, so that is saved. Then the characters, the
-        // colors, inserting, wrapping, the cursor, and the keys. Always all of them, because only
-        // the other screen makes a difference if it was not shown.
-        output.extend(b"\x1b7\x1b[r\x1b8\x0f\x1b(B\x1b)B\x1b[0m\x1b[4l\x1b[?7h\x1b[?25h");
-        output.extend(b"\x1b[?1l\x1b[?2004l\x1b>\r\n");
+        output.extend(Self::RESET_MODES);
         output
     }
+
+    /// Scrolling in all lines moves the cursor, so that is saved. Then the characters, the
+    /// colors, inserting, wrapping, the cursor, and the keys. Always all of them, because only the
+    /// other screen makes a difference if it was not shown.
+    const RESET_MODES: &[u8] = b"\x1b7\x1b[r\x1b8\x0f\x1b(B\x1b)B\x1b[0m\x1b[4l\x1b[?7h\x1b[?25h\
+        \x1b[?1l\x1b[?2004l\x1b>";
 
     /// What makes these changes again after [`Self::reset`]. The guest does not know about that.
     pub(super) fn repeat(&self) -> Vec<u8> {

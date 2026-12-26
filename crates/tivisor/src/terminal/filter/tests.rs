@@ -199,7 +199,7 @@ const CHANGED: &[(&[u8], &str)] = &[
         "ab",
     ),
     (
-        b"a\x1b[=3h\x1b[20h\x1b[2h\x1b[4;20h\x1b[h\x1b[?h\x1b[?;h\x1b[?0h\x1b[?6hb",
+        b"a\x1b[=2h\x1b[=3l\x1b[=3;1h\x1b[=h\x1b[=3 h\x1b[3h\x1b[20h\x1b[2h\x1b[4;20h\x1b[h\x1b[?h\x1b[?;h\x1b[?0h\x1b[?6hb",
         "ab",
     ),
     // Other sets of characters.
@@ -320,6 +320,38 @@ fn everything_else_is_dropped() {
     }
 }
 
+/// The firmware starts with a new terminal, whatever ran before a reset. It would read the other
+/// sequences for the arrow keys as Esc.
+#[test]
+fn the_start_of_the_firmware_ends_the_modes_of_the_guest_before() {
+    let modes =
+        "\x1b7\x1b[r\x1b8\x0f\x1b(B\x1b)B\x1b[0m\x1b[4l\x1b[?7h\x1b[?25h\x1b[?1l\x1b[?2004l\x1b>";
+    let before = "\x1b[?1049h\x1b[2;5r\x1b[?1h\x1b=\x1b[?2004h\x1b[?25l\x1b[4h\x1b)0\x0e";
+    let output = checked(format!("{before}a\x1b[=3hb").as_bytes());
+    let expected = format!("{before}a\x1b[?1049l{modes}b");
+    assert_eq!(shown(&output), shown(expected.as_bytes()));
+    // A second time, only the other screen makes a difference.
+    let output = checked(b"\x1b[=3h\x1b[=3h");
+    assert_eq!(shown(&output), shown(modes.repeat(2).as_bytes()));
+
+    // The sequence can arrive in parts.
+    check_parts(b"\x1b[?1049h\x1b[?1ha\x1b[=3hb");
+
+    // What the filter knows of the terminal is as at the start, except for the saved cursor.
+    let mut filter = Filter::new(Charset::Utf8);
+    filter.filter(before.as_bytes(), &mut Vec::new());
+    filter.filter(b"\x1b[=3h", &mut Vec::new());
+    assert_eq!(shown(&filter.screen.repeat()), "\\x18\\x0f\\x1b(B\\x1b)B");
+
+    // Who connects gets the last output of the guest at once, which can contain resets. Only what
+    // the guest has changed after the last one counts.
+    let mut filter = Filter::new(Charset::Utf8);
+    let output = format!("{before}\x1b[=3h\x1b[?2004h{before}\x1b[=3h\x1b[?1h");
+    filter.filter(output.as_bytes(), &mut Vec::new());
+    let expected = "\\x18\\x0f\\x1b(B\\x1b)B\\x1b[?1h";
+    assert_eq!(shown(&filter.screen.repeat()), expected);
+}
+
 /// Every last byte, with each kind of values. So nothing is allowed by mistake.
 #[test]
 fn only_the_sequences_in_the_table_pass() {
@@ -340,7 +372,9 @@ fn only_the_sequences_in_the_table_pass() {
             ] {
                 let mut input = format!("\x1b[{prefix}{values}").into_bytes();
                 input.push(last);
-                if !checked(&input).is_empty() && last >= 0x40 {
+                // This is not passed on, but has an effect of its own.
+                let is_firmware = (prefix, values, last) == ("=", "3", b'h');
+                if !checked(&input).is_empty() && last >= 0x40 && !is_firmware {
                     allowed += 1;
                 }
             }

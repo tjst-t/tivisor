@@ -182,6 +182,18 @@ impl Sequence {
         output.push(last);
     }
 
+    /// `CSI = 3 h`, which chooses a kind of screen. UEFI firmware sends it at its start.
+    fn is_start_of_firmware(&self, last: u8) -> bool {
+        let is_three = matches!(
+            self.values[..],
+            [Value {
+                number: Some(3),
+                ..
+            }]
+        );
+        !self.is_refused && self.prefix == Some(b'=') && last == b'h' && is_three
+    }
+
     /// Whether the table has this sequence without a prefix.
     fn is_allowed(&self, last: u8) -> bool {
         let are_at_most =
@@ -308,7 +320,11 @@ impl Filter {
                 b'@'..=b'~' => {
                     self.state = State::Text;
                     let mut sequence = Vec::new();
-                    self.sequence.write(byte, &mut sequence);
+                    if self.sequence.is_start_of_firmware(byte) {
+                        sequence = self.screen.restart();
+                    } else {
+                        self.sequence.write(byte, &mut sequence);
+                    }
                     self.write_sequence(&sequence, output);
                 }
                 _ => {
