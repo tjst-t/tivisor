@@ -9,11 +9,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tivisor::api::client::{self, Identity, Operation};
 use tivisor::clock::GuestTime;
 use tivisor::control::Event;
 use tivisor::host::Host;
@@ -44,11 +45,15 @@ mod remote;
 mod stuck;
 #[path = "common/wait.rs"]
 mod wait;
-use busy_linux::{Files, SLOT, VCPUS, assert_no_problems, text, wait_for_all_cpus};
+use busy_linux::{Files, VCPUS, assert_no_problems, text, wait_for_all_cpus};
 use directory::Directory;
 use remote::{Output, TIMEOUT};
 
 const RAM: u64 = 128 << 20;
+/// The device for random numbers and the disk have the places that they have in `tivisor run`.
+const RNG_SLOT: u8 = 1;
+const SLOT: u8 = 2;
+const COMMAND_LINE: &str = "console=ttyS0 panic=-1";
 /// Each process has as many blocks of 4 KiB for itself.
 const BLOCKS: usize = 64;
 const BLOCK: usize = 4096;
@@ -160,7 +165,6 @@ fn open(path: &Path) -> Disk {
     let mut options = OpenOptions::new();
     options.read(true).write(true).custom_flags(libc::O_DIRECT);
     let options_of_disk = DiskOptions {
-        id: "restored".to_owned(),
         write_errors: WriteErrors::Report,
         ..DiskOptions::default()
     };
@@ -171,12 +175,13 @@ fn config(disk: Disk, output: &Output) -> Config {
     let boot = BootSource::Kernel(Kernel {
         image: boot::kernel(),
         initramfs: boot::cpio("init", &boot::elf(writing_init())),
-        command_line: b"console=ttyS0 panic=-1".to_vec(),
+        command_line: COMMAND_LINE.into(),
     });
     let mut config = Config::new(Topology::one_package(VCPUS), RAM, boot, Duration::ZERO);
     config.serial = Box::new(output.clone());
     config.add_devices = Box::new(move |vm, root, _| {
         let thread = DeviceThread::new()?;
+        root.add(RNG_SLOT, VirtioPci::rng(vm, &thread)?)?;
         root.add(SLOT, VirtioPci::disk(vm, &thread, &disk)?)?;
         Ok(())
     });
@@ -300,6 +305,87 @@ fn linux_writes_across_100_moves() {
     move_often(100);
 }
 
+/// Linux continues in `tivisor restore`, writes to its disk, and starts again from the arguments.
+#[test]
+fn linux_writes_after_the_command() {
+    let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let path = directory.0.join("disk");
+    fs::write(&path, vec![0; SIZE]).unwrap();
+    let saved = directory.0.join("saved");
+    fs::create_dir(&saved).unwrap();
+    let create = |name| File::create_new(saved.join(name)).unwrap();
+    let files = Files {
+        state: create("state"),
+        ram: create("ram"),
+        directory: None,
+    };
+    let output = Output::default();
+    let machine = Machine::new(Host::open().unwrap(), config(open(&path), &output)).unwrap();
+    run_and_save(machine, &output, Some(&files));
+    let first = check_disk(&path);
+
+    let (kernel, initramfs) = (directory.0.join("kernel"), directory.0.join("initramfs"));
+    fs::write(&kernel, boot::kernel()).unwrap();
+    fs::write(&initramfs, boot::cpio("init", &boot::elf(writing_init()))).unwrap();
+    let sockets = Directory::for_sockets();
+    let socket = sockets.0.join("api");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    command.arg("restore").arg(&saved);
+    command.arg("--kernel").arg(&kernel);
+    command.arg("--initramfs").arg(&initramfs);
+    command.arg("--cmdline").arg(COMMAND_LINE);
+    command.arg("--disk").arg(&path).arg("--api").arg(&socket);
+    let errors = directory.0.join("errors");
+    command.stderr(File::create(&errors).unwrap());
+    let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
+    let output = Output::default();
+    let mut serial = process.stdout.take().unwrap();
+    let mut to = output.clone();
+    let reader = thread::spawn(move || std::io::copy(&mut serial, &mut to));
+    let messages = || fs::read_to_string(&errors).unwrap();
+    while !messages().contains("restored the saved VM") {
+        assert!(process.try_wait().unwrap().is_none(), "{}", messages());
+        thread::sleep(Duration::from_millis(1));
+    }
+    wait_for_all_cpus(&output, 0, messages);
+    let is_new = |from| text(&output, from).contains("Linux version");
+    assert!(!is_new(0));
+    // Later than the letters that were only in the serial port.
+    let from = output.0.lock().unwrap().len();
+    wait_for_all_cpus(&output, from, messages);
+
+    let identity = Identity::new(&socket, None, None).unwrap();
+    client::operate(&socket, Operation::Pause, &identity).unwrap();
+    // The devices of a paused VM go on, so a write can still come. It does not matter which.
+    let start = Instant::now();
+    let last = loop {
+        let last = check_disk(&path);
+        if last == check_disk(&path) && last.iter().zip(&first).all(|(last, first)| last > first) {
+            break last;
+        }
+        assert!(start.elapsed() < TIMEOUT, "{last:?} {first:?}");
+        thread::sleep(Duration::from_millis(1));
+    };
+    println!("the last writes before the save {first:?} and after it {last:?}");
+
+    let from = output.0.lock().unwrap().len();
+    for operation in [Operation::Reset, Operation::Resume] {
+        let identity = Identity::new(&socket, None, None).unwrap();
+        client::operate(&socket, operation, &identity).unwrap();
+    }
+    let start = Instant::now();
+    while !is_new(from) {
+        assert!(start.elapsed() < TIMEOUT, "{}", messages());
+        thread::sleep(Duration::from_millis(1));
+    }
+    let from = output.0.lock().unwrap().len();
+    wait_for_all_cpus(&output, from, messages);
+    client::terminate(&socket, None).unwrap();
+    assert_eq!(process.wait().unwrap().code(), Some(0), "{}", messages());
+    reader.join().unwrap().unwrap();
+    assert_no_problems(&text(&output, 0));
+}
+
 /// The place of the files for [`linux_writes_with_restrictions`].
 const DIRECTORY: &str = "TIVISOR_TEST_RESTORE_DISK_DIRECTORY";
 
@@ -418,8 +504,9 @@ fn a_disk_with_another_size_is_refused() {
     let machine = Machine::new(Host::open().unwrap(), config(open(&path), &output)).unwrap();
     run_and_save(machine, &output, Some(&files));
     let state = SavedState::read_from_file(&files.state).unwrap();
-    let devices = &state.contents.configuration.devices;
-    assert!(devices.len() == 1 && devices[0].kind == DeviceKind::VirtioDisk);
+    let devices = state.contents.configuration.devices.iter();
+    let kinds: Vec<_> = devices.map(|device| device.kind).collect();
+    assert_eq!(kinds, [DeviceKind::VirtioRng, DeviceKind::VirtioDisk]);
 
     let content = fs::read(&path).unwrap();
     for size in [SIZE + 512, SIZE - 512] {
@@ -433,7 +520,7 @@ fn a_disk_with_another_size_is_refused() {
              {size} bytes now"
         );
         assert!(
-            text.contains(&expected) && text.contains("slot 3"),
+            text.contains(&expected) && text.contains("slot 2"),
             "{text}"
         );
         let MachineError::NotRestored(VmNotRestored::Pci(PciNotRestored::Device {
