@@ -172,19 +172,27 @@ pub(crate) struct HostMsrs {
 impl HostMsrs {
     pub(crate) fn read(kvm: &Kvm) -> Result<Self, kvm_ioctls::Error> {
         let features = kvm.get_msr_feature_index_list()?.as_slice().to_vec();
-        let mut capabilities = WEAKNESSES;
-        if features.contains(&ARCH_CAPABILITIES) {
+        let capabilities = host_capabilities(&features, || {
             let mut msrs = entries([(ARCH_CAPABILITIES, 0)].into_iter());
             if kvm.get_msrs(&mut msrs)? != 1 {
                 return Err(kvm_ioctls::Error::new(libc::EIO));
             }
-            capabilities = msrs.as_slice()[0].data;
-        }
+            Ok(msrs.as_slice()[0].data)
+        })?;
         Ok(Self {
             listed: kvm.get_msr_index_list()?.as_slice().to_vec(),
             features,
             capabilities,
         })
+    }
+}
+
+/// [`HostMsrs::capabilities`] for a host with these feature MSRs. `read` reads the MSR.
+fn host_capabilities<E>(features: &[u32], read: impl FnOnce() -> Result<u64, E>) -> Result<u64, E> {
+    if features.contains(&ARCH_CAPABILITIES) {
+        read()
+    } else {
+        Ok(WEAKNESSES)
     }
 }
 
@@ -988,6 +996,21 @@ mod tests {
             let result = list.check_capabilities(saved.as_slice());
             assert_eq!(result, expected, "{:x?}", (capabilities, saved));
         }
+    }
+
+    #[test]
+    fn a_host_that_does_not_tell_its_capabilities_has_all_weaknesses() {
+        let unlisted = host_capabilities(&[PAT], || -> Result<u64, ()> { panic!("a read") });
+        assert_eq!(unlisted, Ok(WEAKNESSES));
+        let listed = [PAT, ARCH_CAPABILITIES];
+        assert_eq!(
+            host_capabilities(&listed, || Ok::<_, ()>(1 << 5)),
+            Ok(1 << 5)
+        );
+        assert_eq!(
+            host_capabilities(&listed, || Err("no value")),
+            Err("no value")
+        );
     }
 
     /// What KVM tells without a vCPU is what a new vCPU has. A vCPU does not tell it if its CPUID

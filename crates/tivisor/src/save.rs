@@ -121,11 +121,16 @@ impl SaveFiles<'_> {
     pub(crate) fn check(&self) -> Result<(), SaveError> {
         let id = |file: &File| file.metadata().map(|m| (m.dev(), m.ino()));
         let state = id(self.state).map_err(SaveError::File)?;
-        if id(self.ram).map_err(SaveError::File)? == state {
+        if is_same_file(id(self.ram).map_err(SaveError::File)?, state) {
             return Err(SaveError::SameFile);
         }
         Ok(())
     }
+}
+
+/// Compares the numbers of the device and the inode. Files on two devices can have one inode number.
+fn is_same_file(a: (u64, u64), b: (u64, u64)) -> bool {
+    a == b
 }
 
 /// Why a VM was not saved. It is as before then: it runs or is paused, unless it ends or is reset.
@@ -574,5 +579,37 @@ impl<'a> VmWithState<'a> {
             stopped,
             saved,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_known_by_its_device_and_its_inode() {
+        assert!(is_same_file((1, 2), (1, 2)));
+        assert!(!is_same_file((1, 2), (3, 2)));
+        assert!(!is_same_file((1, 2), (1, 3)));
+        assert!(!is_same_file((1, 2), (2, 1)));
+    }
+
+    /// The numbers come from the files. The roots of these file systems have the same inode number.
+    #[test]
+    fn files_of_two_devices_can_have_one_inode_number() {
+        let [Ok(state), Ok(ram)] = ["/proc", "/sys"].map(File::open) else {
+            println!("NOT TESTED, this environment lacks one of them");
+            return;
+        };
+        let inode = |file: &File| file.metadata().unwrap().ino();
+        if inode(&state) != inode(&ram) {
+            println!("NOT TESTED, the inode numbers differ");
+            return;
+        }
+        let files = SaveFiles {
+            state: &state,
+            ram: &ram,
+        };
+        files.check().unwrap();
     }
 }

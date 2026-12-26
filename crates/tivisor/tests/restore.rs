@@ -592,17 +592,20 @@ fn msrs_that_were_not_saved_are_reported() {
 
 /// Whether KVM lists an MSR depends on the version of the kernel. These have only 0 on a CPU of
 /// Intel, and no guest of TiVisor can use them.
+fn unusable_msrs() -> impl Iterator<Item = u32> {
+    let msrs = (0x1db..=0x1de).chain([0x3f1, 0x600]);
+    msrs.chain(0xc001_0000..=0xc001_0007).chain([0xc001_0117])
+}
+
 #[test]
 fn msrs_that_no_guest_can_use_need_not_exist_here() {
     let files = Files::in_memory();
     let (mut state, next) = save_small(2, &files);
     let is_intel = leaf(&mut state, 0).ebx == u32::from_le_bytes(*b"Genu");
-    let not_needed = (0x1db..=0x1de).chain([0x3f1, 0x600]);
-    let not_needed = not_needed.chain(0xc001_0000..=0xc001_0007);
     // In the order of the event. All are in the state then, and this host lacks some.
     let mut left_out = Vec::new();
     for vcpu in &mut state.contents.vcpus {
-        for index in not_needed.clone().chain([0xc001_0117]) {
+        for index in unusable_msrs() {
             if !vcpu.msrs.iter().any(|msr| msr.index == index) {
                 vcpu.msrs.push(Msr { index, value: 0 });
                 left_out.push((vcpu.id, index));
@@ -610,7 +613,7 @@ fn msrs_that_no_guest_can_use_need_not_exist_here() {
         }
     }
     println!("this host lacks {left_out:x?}");
-    let Some(&(_, first)) = left_out.first() else {
+    let Some(&first) = left_out.first() else {
         println!("NOT TESTED, this host has all of them");
         return;
     };
@@ -630,20 +633,75 @@ fn msrs_that_no_guest_can_use_need_not_exist_here() {
         // Guests can use some of them on CPUs of AMD.
         assert_unknown_msr(prepared, first);
     }
-    *msr(&mut state, first) = 1;
+    *msr(&mut state, first.1) = 1;
     let output = Output::default();
     assert_unknown_msr(prepare(state, &files.ram, &output), first);
     assert_eq!(output_of(&output), []);
 }
 
-fn assert_unknown_msr(result: Result<PreparedVm, VmNotRestored>, index: u32) {
+/// `msr` is the ID of the vCPU and the number of the MSR.
+fn assert_unknown_msr(result: Result<PreparedVm, VmNotRestored>, msr: (u32, u32)) {
     match result {
         Err(VmNotRestored::Vcpus(RestoreError::Vcpu {
+            id,
             error: StateError::UnknownMsr(unknown),
-            ..
-        })) => assert_eq!(unknown, index),
+        })) => assert_eq!((id, unknown), msr),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("no error"),
+    }
+}
+
+/// Only one vCPU has the MSR in the state. The other one must not hide a mistake, and must not be
+/// in the event.
+#[test]
+fn one_vcpu_can_have_an_msr_that_no_guest_can_use() {
+    let files = Files::in_memory();
+    let (mut state, next) = save_small(2, &files);
+    if leaf(&mut state, 0).ebx != u32::from_le_bytes(*b"Genu") {
+        println!("NOT TESTED, guests can use these MSRs on this CPU");
+        return;
+    }
+    let known = &state.contents.vcpus[0].msrs;
+    let lacks = |index: &u32| known.iter().all(|msr| msr.index != *index);
+    let Some(index) = unusable_msrs().find(lacks) else {
+        println!("NOT TESTED, this host has all of them");
+        return;
+    };
+    for holder in 0..2 {
+        let mut state = state.clone();
+        let vcpu = &mut state.contents.vcpus[holder];
+        vcpu.msrs.push(Msr { index, value: 0 });
+        let id = vcpu.id;
+
+        let mut changed = state.clone();
+        let msrs = &mut changed.contents.vcpus[holder].msrs;
+        msrs.last_mut().unwrap().value = 1;
+        let output = Output::default();
+        assert_unknown_msr(prepare(changed, &files.ram, &output), (id, index));
+
+        let mut repeated = state.clone();
+        let msrs = &mut repeated.contents.vcpus[holder].msrs;
+        msrs.push(Msr { index, value: 0 });
+        match prepare(repeated, &files.ram, &output) {
+            Err(VmNotRestored::Vcpus(RestoreError::Vcpu {
+                id: found,
+                error: StateError::RepeatedMsr(twice),
+            })) => assert_eq!((found, twice), (id, index)),
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("no error"),
+        }
+
+        let vm = prepare(state, &files.ram, &output).unwrap();
+        let vm = vm.commit().unwrap().start().unwrap();
+        let left_out = vec![(id, index)];
+        assert_eq!(vm.restored.msrs_left_out, left_out);
+        assert_eq!(vm.restored.missing_msrs, []);
+        let vm = Running::new(vm);
+        wait_for_output(&output, 10);
+        let mut events = vm.end();
+        events.retain(|event| matches!(event, Event::MsrsLeftOut { .. }));
+        assert_eq!(events, [Event::MsrsLeftOut { msrs: left_out }]);
+        check_numbers(&output_of(&output), next);
     }
 }
 
