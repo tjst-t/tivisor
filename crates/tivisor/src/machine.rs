@@ -488,7 +488,8 @@ pub struct MachineStatus {
 #[derive(Debug, Clone, Copy)]
 struct MachineId {
     value: GenerationId,
-    /// [`Event::NewGenerationId`] still has to tell it.
+    /// [`Event::NewGenerationId`] may not have told it yet. After a change, this stays until the VM
+    /// ends, and [`Limits::report_generation_id`] then knows whether the event is missing.
     is_unannounced: bool,
 }
 
@@ -1714,8 +1715,9 @@ impl MachineHandle {
     /// while the VM is saved, starts, or is reset. Nothing has changed then.
     ///
     /// After a success, there is an [`Event::NewGenerationId`], also if the VM is reset or ends at the
-    /// same time. After several changes, it can then be only one for the last of them. The guest does
-    /// not wait for it, so whoever has to store the value first does that before this call.
+    /// same time. In that case, it can be missing if the value is the one of the last event, and after
+    /// several changes, there can be only one for the last of them. The guest does not wait for the
+    /// event, so whoever has to store the value first does that before this call.
     pub fn change_generation_id(&self, id: GenerationId) -> Result<(), OperationError> {
         let mut state = self.0.lock();
         let now = state.vm_state();
@@ -2507,6 +2509,8 @@ impl Machine {
         {
             waiting.resume(&control);
         }
+        #[cfg(test)]
+        tests::hook::reach(tests::hook::Point::Restored);
         {
             let mut state = self.shared.lock();
             let ends = state.ends_before_its_start(is_restored);

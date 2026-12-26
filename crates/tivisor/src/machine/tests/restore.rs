@@ -267,9 +267,7 @@ fn a_pause_during_the_start_stops_the_guest_before_it_continues() {
 }
 
 /// Pauses the VM before its guest can continue, and returns when it is paused.
-pub(super) fn paused_during_the_start(
-    machine: Machine,
-) -> Receiver<(Machine, Result<End, MachineError>)> {
+fn paused_during_the_start(machine: Machine) -> Receiver<(Machine, Result<End, MachineError>)> {
     let handle = machine.handle();
     let (sender, paused) = channel();
     let result = run_with(machine, Point::Starting, move |handle| {

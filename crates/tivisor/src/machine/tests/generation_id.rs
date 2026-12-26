@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use super::hook::{self, Point};
 use super::pause::{assert_requested, image_with, run, wait_until};
-use super::restore::{Text, ended, letters_config, memory_file, paused_during_the_start, run_with};
+use super::restore::{Text, ended, letters_config, memory_file, run_with};
 use super::*;
 use crate::clock::GuestTime;
 use crate::save::{SaveError, SaveFiles};
@@ -120,11 +120,13 @@ fn seen_at_restore([state, ram]: &[File; 2], generation_id: OnRestore) -> (Gener
     };
     let host = Host::open().unwrap();
     let machine = Machine::restore(host, letters_config(&text), saved, &|| false).unwrap();
-    let handle = machine.handle();
-    let result = paused_during_the_start(machine);
-    let seen = seen_by_guest(&handle);
-    assert_eq!(text.len(), 0);
-    handle.end();
+    let (sender, seen) = channel();
+    let result = run_with(machine, Point::Restored, move |handle| {
+        sender.send((seen_by_guest(handle), text.len())).unwrap();
+        handle.end();
+    });
+    let (seen, len) = seen.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(len, 0);
     ended(&result);
     seen
 }

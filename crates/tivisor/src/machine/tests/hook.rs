@@ -18,6 +18,8 @@ pub(in crate::machine) enum Point {
     Starting,
     /// It was sent, and the vCPUs do not run yet.
     Announced,
+    /// The devices of a restored VM run, and its vCPUs do not run yet. Other VMs come here too.
+    Restored,
     /// Somebody has read the state of the VM for [`MachineHandle::status`], and next asks its
     /// devices.
     ///

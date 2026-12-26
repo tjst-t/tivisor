@@ -183,7 +183,7 @@ mod tests {
             // The notification has to wait, so whatever comes after it is not here yet.
             let start = Instant::now();
             let mut is_there = false;
-            while !is_there && start.elapsed() < Duration::from_secs(600) {
+            while !is_there && start.elapsed() < Duration::from_secs(120) {
                 std::thread::sleep(Duration::from_millis(1));
                 is_there = get(&vm).unwrap() == id;
             }
