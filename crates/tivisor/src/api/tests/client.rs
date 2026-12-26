@@ -167,6 +167,18 @@ fn an_error_of_the_server_is_shown() {
     }
 }
 
+/// "Refused" would mean that the VM is as before.
+#[test]
+fn an_error_after_the_vm_has_changed_is_shown_as_such() {
+    for name in ["ResumedLate", "StartFailed"] {
+        let reply = format!(r#"{{"error":"a.{name}","parameters":{{"message":"b"}}}}"#);
+        let error = receive_status(&terminated(&reply), Format::Text).unwrap_err();
+        assert!(matches!(error, ClientError::Incomplete(_)), "{error:?}");
+        let expected = format!("the VM has begun with the request, but: a.{name}: b");
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
 /// The request was sent, so it could have had an effect.
 #[test]
 fn a_reply_that_is_wrong_or_missing_leaves_the_result_unknown() {

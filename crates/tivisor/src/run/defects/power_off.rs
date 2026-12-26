@@ -1,8 +1,13 @@
 //! What `tivisor run` does if a signal comes while the guest can write to a disk.
 
+use std::cell::Cell;
+use std::os::unix::ffi::OsStringExt;
+
+use tivisor::machine::{End, MachineHandle, OperationError, VmState};
+use tivisor::save::{SaveError, SaveFiles};
+
 use super::boot::{cpio, elf, kernel, restart_on_button};
 use super::*;
-use std::os::unix::ffi::OsStringExt;
 
 /// The process of these tests.
 pub(super) const PROCESS: &str = "run::defects::power_off::process_with_a_disk";
@@ -249,6 +254,80 @@ fn a_guest_that_restarts_after_a_signal_is_asked_again() {
     let errors = errors.join().unwrap();
     assert_eq!(code, Some(143), "{errors}");
     assert!(errors.contains(&waits()), "{errors}");
+}
+
+/// Ends the VM also if the test fails, because its thread would otherwise use the CPUs.
+struct EndAtLast(MachineHandle);
+
+impl Drop for EndAtLast {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
+/// The VM is only paused for the save. If it ended without its guest, that could lose what it has
+/// not written to its disk yet.
+#[test]
+fn a_guest_that_is_being_saved_is_asked_too() {
+    let (lines, serial) = io::pipe().unwrap();
+    let files = Files::new("saved", &restart_on_button());
+    let boot = BootSource::Kernel(tivisor::linux::Kernel::new(restart_on_button()));
+    let topology = Topology::one_package(2);
+    let mut config = Config::new(topology, 256 << 20, boot, Duration::ZERO);
+    // The threads of the VM may not write to a pipe themselves.
+    let serial = Output::new(serial, Format::Raw, Line::default(), None).unwrap();
+    config.serial = Box::new(serial);
+    let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    let handle = machine.handle();
+    let _end = EndAtLast(handle.clone());
+    let vm = thread::spawn(move || machine.run());
+    let mut lines = BufReader::new(lines);
+    let mut line = String::new();
+    while !line.contains("ready") {
+        assert!(lines.read_line(&mut line).unwrap() > 0, "{line}");
+    }
+
+    let (_reader, writer) = io::pipe().unwrap();
+    let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+    let interruption = Mutex::<Interruption>::default();
+    {
+        let mut interruption = lock(&interruption);
+        interruption.machine = Some(handle.clone());
+        interruption.asks_guest = true;
+    }
+    let create = |name| {
+        let mut options = File::options();
+        let options = options.read(true).write(true).create_new(true);
+        options.open(files.0.join(name)).unwrap()
+    };
+    let (state, ram) = (create("state"), create("ram"));
+    let files = SaveFiles {
+        state: &state,
+        ram: &ram,
+    };
+    // The save asks this again and again, also while the VM is paused.
+    let is_sent = Cell::new(false);
+    let send = || {
+        if handle.state() == VmState::Paused && !is_sent.replace(true) {
+            assert!(!lock(&interruption).signal(libc::SIGTERM, &messages));
+        }
+        false
+    };
+    let error = handle.save(&files, TIMEOUT, &send).unwrap_err();
+    assert!(is_sent.get());
+    assert!(matches!(error, SaveError::Canceled), "{error}");
+    assert_eq!(handle.state(), VmState::Running);
+    assert_eq!(handle.pause(TIMEOUT), Err(OperationError::Canceled));
+    assert!(lock(&interruption).is_waiting());
+    assert!(lock(&interruption).cause.is_none());
+    // The guest can still react, and restarts then.
+    handle.ask_to_turn_off().unwrap();
+    line.clear();
+    while !line.contains("ready") {
+        assert!(lines.read_line(&mut line).unwrap() > 0, "{line}");
+    }
+    assert!(handle.end());
+    assert_eq!(vm.join().unwrap().unwrap(), End::Requested);
 }
 
 /// Sends the signal of the API to the process again and again, until this is dropped. Every program

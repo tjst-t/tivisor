@@ -176,7 +176,9 @@ impl Arguments {
         };
         let (code, advice) = match error {
             ClientError::Unknown(_) => (ExitCode::from(EXIT_UNKNOWN), advice),
-            ClientError::NotSent(_) | ClientError::Refused(_) => (ExitCode::FAILURE, ""),
+            ClientError::NotSent(_) | ClientError::Refused(_) | ClientError::Incomplete(_) => {
+                (ExitCode::FAILURE, "")
+            }
         };
         crate::print_error(&format!("error: {socket:?}: {error}{details}{advice}"));
         code

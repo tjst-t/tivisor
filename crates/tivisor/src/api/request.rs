@@ -509,7 +509,7 @@ pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<
             "ResumedLate",
             summary,
             Retry::Never,
-            "the VM continues, but some vCPUs did not run in time",
+            "the VM continues, but some vCPUs, or the next VM after a reset, did not run in time",
             |parameters| write_vcpus(parameters, vcpus),
         ),
         Failure::StartFailed => write(
@@ -542,7 +542,8 @@ pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<
         Failure::TooManyRequests => write(
             "TooManyRequests",
             Retry::AfterChange,
-            "there were too many requests with a request_id in the last 10 minutes",
+            "there were too many requests with a request_id in the last 10 minutes; wait some \
+             minutes and try again",
         ),
         Failure::Internal => write(
             "Internal",

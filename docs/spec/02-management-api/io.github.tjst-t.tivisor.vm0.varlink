@@ -203,7 +203,8 @@ error OperationBlocked (summary: Summary, retry: string, message: string, blocke
 # waiting_for: one of vcpus, control_thread, next_vm, devices
 error TimedOut (summary: Summary, retry: string, message: string, waiting_for: string, vcpus: []int, devices: []string)
 
-# The VM continues, but these vCPUs did not run in time. They follow later.
+# The VM continues, but these vCPUs did not run in time. They follow later. After a reset, the next VM
+# may not have started yet.
 error ResumedLate (summary: Summary, retry: string, message: string, vcpus: []int)
 
 # A restored VM could not start. The process ends.

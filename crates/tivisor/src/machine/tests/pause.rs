@@ -173,7 +173,7 @@ pub(super) struct Choice {
     /// When the guest may reset the VM again. `None` if it must not.
     pub(super) next_reset: Mutex<Option<Instant>>,
     /// While a test has this, no other VM can be created.
-    creation: Mutex<()>,
+    pub(super) creation: Mutex<()>,
 }
 
 impl Choice {

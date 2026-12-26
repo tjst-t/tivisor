@@ -751,15 +751,43 @@ fn too_many_ids_are_refused_but_not_the_other_requests() {
         let refused = with_id(RESUME, &format!("no-{i}"));
         assert_eq!(error(&refused).as_deref(), Some("NotAllowed"));
     }
-    for i in 0..64 {
+    for i in 0..56 {
         assert_eq!(error(&with_id(RESET, &i.to_string())), None);
     }
     let more = with_id(RESET, "more");
     assert_eq!(error(&more).as_deref(), Some("TooManyRequests"));
     assert_eq!(error(&with_id(RESET, "0")), None);
-    assert_eq!(model.calls(), 64);
+    assert_eq!(model.calls(), 56);
     assert_eq!(error(&asked(RESET)), None);
-    assert_eq!(model.calls(), 65);
+    assert_eq!(model.calls(), 57);
+}
+
+/// Otherwise the VM would stay paused until the oldest requests are forgotten.
+#[test]
+fn there_is_always_room_to_resume_a_vm_after_a_pause() {
+    // The other requests before that decide whether a pause or a resume would get the last room.
+    for others in 0..2 {
+        let model = Arc::new(Model::new(machine(VmState::Running, None)));
+        let answering = Answering::new(Arc::clone(&model) as _);
+        let error = |asked: &Asked| error_of(asked.question, &ask(&answering, asked));
+        for i in 0..others {
+            assert_eq!(error(&with_id(RESET, &format!("o-{i}"))), None);
+        }
+        let mut pauses = 0;
+        for i in 0..100 {
+            *model.status.lock().unwrap() = machine(VmState::Running, None);
+            match error(&with_id(PAUSE, &format!("p-{i}"))) {
+                None => pauses += 1,
+                Some(name) => {
+                    assert_eq!(name, "TooManyRequests");
+                    continue;
+                }
+            }
+            *model.status.lock().unwrap() = machine(VmState::Paused, None);
+            assert_eq!(error(&with_id(RESUME, &format!("r-{i}"))), None, "{i}");
+        }
+        assert_eq!(pauses, 28);
+    }
 }
 
 /// Nobody knows what has happened, so it must not happen twice.

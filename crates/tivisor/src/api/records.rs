@@ -6,7 +6,11 @@ use std::time::{Duration, Instant};
 use super::request::Question;
 
 /// How many are kept.
-pub(super) const MOST: usize = 64;
+const MOST: usize = 64;
+/// How many of them only [`Question::Resume`] can use. Otherwise a pause could take the last room, and
+/// nobody could resume the VM until a request is forgotten. One would be enough for that: a resume
+/// is only kept if the VM was paused, and no pause is possible any more.
+const KEPT_FOR_RESUME: usize = 8;
 /// How long each is kept after its end.
 pub(super) const KEPT: Duration = Duration::from_secs(600);
 
@@ -50,7 +54,11 @@ impl Records {
                 None => Found::InProgress,
             };
         }
-        if self.0.len() >= MOST {
+        let most = match question {
+            Question::Resume { .. } => MOST,
+            _ => MOST - KEPT_FOR_RESUME,
+        };
+        if self.0.len() >= most {
             return Found::Full;
         }
         self.0.push(Record {
@@ -113,7 +121,8 @@ mod tests {
     fn nothing_is_forgotten_if_there_are_too_many() {
         let start = Instant::now();
         let mut records = Records::default();
-        for i in 0..MOST {
+        let most = MOST - KEPT_FOR_RESUME;
+        for i in 0..most {
             let id = i.to_string();
             assert_eq!(records.begin(&id, RESET, start), Found::New);
             if i > 0 {
@@ -121,7 +130,7 @@ mod tests {
             }
         }
         assert_eq!(records.begin("more", RESET, start), Found::Full);
-        for i in 1..MOST {
+        for i in 1..most {
             let id = i.to_string();
             let expected = Found::Done(id.clone().into());
             assert_eq!(records.begin(&id, RESET, start), expected);

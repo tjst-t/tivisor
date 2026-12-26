@@ -28,8 +28,10 @@ pub enum ClientError {
     /// The request was sent, but there is no reply that can be read. Nobody knows whether it had
     /// an effect.
     Unknown(String),
-    /// The reply is an error.
+    /// The reply is an error, and the request has changed nothing.
     Refused(String),
+    /// The reply is an error, and the request has changed the VM.
+    Incomplete(String),
 }
 
 impl fmt::Display for ClientError {
@@ -38,6 +40,9 @@ impl fmt::Display for ClientError {
             Self::NotSent(e) => write!(f, "cannot send the request: {e}"),
             Self::Unknown(reason) => write!(f, "the request was sent, but {reason}"),
             Self::Refused(reason) => write!(f, "the VM refuses the request: {reason}"),
+            Self::Incomplete(reason) => {
+                write!(f, "the VM has begun with the request, but: {reason}")
+            }
         }
     }
 }
@@ -46,7 +51,7 @@ impl std::error::Error for ClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotSent(e) => Some(e),
-            Self::Unknown(_) | Self::Refused(_) => None,
+            Self::Unknown(_) | Self::Refused(_) | Self::Incomplete(_) => None,
         }
     }
 }
@@ -426,12 +431,14 @@ fn read_reply<T>(
                     text = format!("{text}: {}", printable(&more));
                 }
             }
-            // The operation can have an effect, or the first one with the same ID can still get one.
-            let name = error.rsplit('.').next();
-            let is_unknown = matches!(name, Some("Internal" | "RequestInProgress"));
-            Ok(Err(match is_unknown {
-                true => ClientError::Unknown(format!("nobody knows its effect: {text}")),
-                false => ClientError::Refused(text),
+            Ok(Err(match error.rsplit('.').next() {
+                // The operation can have an effect, or the first one with the same ID can still get
+                // one.
+                Some("Internal" | "RequestInProgress") => {
+                    ClientError::Unknown(format!("nobody knows its effect: {text}"))
+                }
+                Some("ResumedLate" | "StartFailed") => ClientError::Incomplete(text),
+                _ => ClientError::Refused(text),
             }))
         })
     });

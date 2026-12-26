@@ -24,6 +24,7 @@ fn operating(action: Action) -> Option<Operating> {
         action,
         since: Instant::now(),
         has_vm: false,
+        lets_guest_run: false,
     })
 }
 

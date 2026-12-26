@@ -257,6 +257,7 @@ impl<'a> Operation<'a> {
     fn accept(&self, vm: WrittenVm<'_>) -> Result<Saved, SaveError> {
         let mut state = self.shared.lock();
         self.check(&state)?;
+        let state = &mut *state;
         match &mut state.phase {
             Phase::Running {
                 vcpus,
@@ -265,6 +266,10 @@ impl<'a> Operation<'a> {
                 ..
             } if std::ptr::eq(&raw const **source, vm.source) && vcpus.is_paused() => {
                 stopped.0 = Some(vm.stopped);
+                // It stays paused from now on.
+                if let Some(operating) = &mut state.operating {
+                    operating.lets_guest_run = false;
+                }
                 Ok(vm.saved)
             }
             _ => Err(SaveError::Canceled),
