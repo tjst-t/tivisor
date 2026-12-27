@@ -372,10 +372,12 @@ impl Answering {
                     Some(Some(job)) => match job.moment() {
                         None => Err(ChangedSinceSave),
                         // Only this thread begins a save, so none can begin before the end. Its data
-                        // would get lost, and its client expects them.
+                        // would get lost, and its client expects them. If the VM ends anyway, they
+                        // are lost already.
                         Some(moment)
                             if self.shared().running == Some(Operation::Save)
-                                && self.operator.is_unchanged_since(moment) =>
+                                && self.operator.is_unchanged_since(moment)
+                                && !operation::is_last(&self.status().1) =>
                         {
                             return refused(Failure::Busy(Operation::Save), &self.status().1);
                         }
@@ -524,7 +526,8 @@ impl Answering {
             )),
         };
         // Before `finish`, which tells everybody that the job is over: they can use the files then,
-        // whose descriptors this process must not have any more, and ask for the next operation.
+        // for which this process must not need its descriptors any more, and ask for the next
+        // operation.
         drop(descriptors);
         // Only for a job without a success, which knows its VM.
         let now = catch_unwind(AssertUnwindSafe(|| self.status().1.boot));

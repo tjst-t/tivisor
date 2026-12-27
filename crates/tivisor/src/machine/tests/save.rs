@@ -753,7 +753,9 @@ fn an_error_of_the_host_does_not_hide_that_nobody_wants_the_files_any_more() {
             let error = guest.handle.save(&borrowed, TIMEOUT, &canceled);
             let error = error.unwrap_err();
             assert!(is_expected(&error), "{name}: {error:?}");
-            guest.end();
+            // The third one has done this before, and the VM can be gone already.
+            guest.handle.end();
+            assert_requested(&guest.result);
         }
     }
 }
@@ -776,11 +778,17 @@ fn a_reset_cancels_a_save_until_it_has_succeeded() {
             guest.events();
             let resets = guest.handle.reset_statistics().count;
             let handle = guest.handle.clone();
+            let has_succeeded = point == Point::Saved;
             hook::set(point, move || {
                 handle.reset().unwrap();
+                if has_succeeded {
+                    // Whoever looks for the number of the VM only now finds the next one.
+                    wait_until("the number is the next one", || {
+                        handle.reset_statistics().count > resets
+                    });
+                }
             });
             let result = guest.save(&files);
-            let has_succeeded = point == Point::Saved;
             match result {
                 Ok(saved) => {
                     assert!(has_succeeded, "{point:?}");
@@ -1234,6 +1242,52 @@ fn a_vm_knows_whether_it_has_continued_since_a_save() {
     assert_eq!(guest.wishes.resumes.load(SeqCst), 1);
 }
 
+/// The next guest can also end without anybody who asks for that. This must not look like the end of
+/// the saved VM.
+#[test]
+fn a_machine_that_was_started_again_is_not_the_saved_vm() {
+    let guest = Guest::with_run(
+        |_| {},
+        |mut machine| {
+            let (sender, result) = mpsc::channel();
+            thread::spawn(move || {
+                for _ in 0..2 {
+                    let _ = sender.send(machine.run());
+                }
+            });
+            result
+        },
+    );
+    let moment = guest.save(&Files::new()).unwrap().moment;
+    assert_eq!(guest.handle.end_if_unchanged_since(moment), Ok(true));
+    assert_requested(&guest.result);
+    guest.assert_works();
+    assert!(!guest.handle.is_unchanged_since(moment));
+    *guest.choice.random.lock().unwrap() = Box::new(|| panic!("a part of the test"));
+    let result = guest.result.recv_timeout(TIMEOUT).unwrap();
+    assert!(matches!(result, Err(MachineError::Failed(_))));
+    assert_eq!(guest.handle.state(), VmState::Ended);
+    assert!(!guest.handle.is_unchanged_since(moment));
+}
+
+/// A new VM Generation ID changes the RAM of a paused VM. The next save has it.
+#[test]
+fn a_new_generation_id_is_a_change_since_the_save() {
+    let guest = Guest::new();
+    let files = Files::new();
+    let first = guest.save(&files).unwrap().moment;
+    let id = GenerationId::from_bytes([7; 16]);
+    guest.handle.change_generation_id(id).unwrap();
+    assert!(!guest.handle.is_unchanged_since(first));
+    assert_eq!(
+        guest.handle.end_if_unchanged_since(first),
+        Err(ChangedSinceSave)
+    );
+    let second = guest.save(&files).unwrap().moment;
+    assert!(guest.handle.is_unchanged_since(second) && !guest.handle.is_unchanged_since(first));
+    guest.end();
+}
+
 /// A signal can cancel a resume. The guest and the devices have then done nothing.
 #[test]
 fn a_resume_that_is_canceled_before_it_begins_changes_nothing() {
@@ -1481,7 +1535,7 @@ fn the_end_and_a_reset_come_before_a_reason_that_begins_with_them() {
             guest.assert_works();
         }
     }
-    guest.end();
+    assert_requested(&guest.result);
 }
 
 /// Writing the RAM takes most of the time. The end must not wait for the rest of it.

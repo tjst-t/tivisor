@@ -130,7 +130,8 @@ impl NewFiles {
         match self.has_name() {
             true => Ok(()),
             false => Err(io::Error::other(format!(
-                "{:?} is not the same directory any more",
+                "{:?} is not the same directory any more. The files are still in the one that \
+                 had this name before",
                 self.path
             ))),
         }

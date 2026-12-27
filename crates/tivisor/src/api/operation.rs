@@ -175,6 +175,6 @@ pub(super) fn button_failure(error: PowerButtonError, now: &Summary) -> Failure 
 }
 
 /// Whether no other VM follows, whatever the operator does.
-fn is_last(now: &Summary) -> bool {
+pub(super) fn is_last(now: &Summary) -> bool {
     now.state == "ended" || matches!(now.activity, Some("ending" | "shutting_down"))
 }

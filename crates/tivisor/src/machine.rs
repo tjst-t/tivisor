@@ -721,7 +721,7 @@ enum Phase {
 ///
 /// The number is [`State::stops`] when it was stopped. Whatever lets the VM continue has to take this
 /// away first, so as long as it is here, the VM has done nothing since the save
-/// ([`State::unchanged_since`]).
+/// ([`State::unchanged_since`]). Whatever changes the VM without that gives it another number.
 #[derive(Default)]
 struct KeptStop(Option<(Arc<Stopped>, u64)>);
 
@@ -801,7 +801,7 @@ struct State {
     operating: Option<Operating>,
     /// See [`MachineHandle::cancel_operations`].
     cancels_operations: bool,
-    /// How often a save has stopped the devices.
+    /// How often a save has stopped the devices, or something else has changed the VM.
     stops: u64,
     /// [`Self::unchanged_since`] when it was decided that the VM ends. It never continues after that.
     unchanged_at_end: Option<u64>,
@@ -1887,6 +1887,16 @@ impl MachineHandle {
         // With the lock, so that no save and no other change can begin before this is complete.
         let changed = vmgenid::change(&source.vm, &source.power, id);
         changed.expect("every VM has RAM there");
+        // The data of the last save do not have this. The devices stay as they are.
+        state.stops += 1;
+        let number = state.stops;
+        if let Phase::Running {
+            stopped: KeptStop(Some((_, stop))),
+            ..
+        } = &mut state.phase
+        {
+            *stop = number;
+        }
         state.id = MachineId {
             value: id,
             // The event can get lost if the guest asks for a reset now. `run_threads` looks at that.

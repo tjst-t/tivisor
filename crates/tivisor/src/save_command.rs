@@ -2,8 +2,9 @@
 //! names when they are complete (10.2 in docs/spec/02-management-api/02-vmm-socket.md).
 //!
 //! The exit code tells a script what to do with the data. 1 means that there are none, so everything
-//! after the data are complete has another one. Files are only deleted if it is certain that the VM
-//! does not need them: that it was not saved, or still stands still.
+//! after the data are complete has another one. Files are only deleted if the VM was not saved. Complete
+//! data stay in every case: somebody else can end the VM at any time, also after the last look at it,
+//! and then nothing else has the memory of the guest.
 
 use std::io::{self, IsTerminal, Write};
 use std::mem::MaybeUninit;
@@ -141,20 +142,17 @@ fn save(socket: &Path, options: &Options) -> End {
         }
     }
     if let Err(error) = files.commit() {
-        let error = format!("the VM was saved, but the files cannot get their names: {error}");
-        // Without the VM, these are the only data of the guest.
-        let reason = match look(socket, instance, &job) {
-            Now::Paused => {
-                let text = format!(
-                    "{error}\nThe VM is still paused, so nothing is lost. The saved data are deleted. \
-                     tivisor resume continues the VM"
-                );
-                return remove(files, End::failed(text));
-            }
+        signals::set_end(EXIT_UNKNOWN);
+        // Nothing here decides about the files. The VM can end after any look at it.
+        let now = match look(socket, instance, &job) {
+            Now::Paused => "The VM is still paused. tivisor resume continues it".into(),
             Now::Changed => "The VM has continued, was reset or has failed after that".into(),
             Now::Unknown(reason) => reason,
         };
-        let text = format!("error: {error}\n{reason}\n{}", keep(directory, instance));
+        let text = format!(
+            "error: the VM was saved, but the files cannot get their names: {error}\n{now}\n{}",
+            keep(directory, instance)
+        );
         return End::new(EXIT_UNKNOWN, text);
     }
     finish(socket, options, instance, &job)
@@ -173,24 +171,23 @@ enum Now {
 /// Finds out what the VM does. Somebody else can change that at any time.
 fn look(socket: &Path, instance: &str, job: &Job) -> Now {
     let unknown = |error| Now::Unknown(format!("The state of the VM is unknown: {error}"));
-    // The state first. A VM that is resumed and paused again before the second reply is then not
-    // taken for one that has stood still.
-    let now = match client::current(socket) {
-        Ok(now) if now.instance != instance => {
-            return Now::Unknown("Another process has the socket now".into());
-        }
-        Ok(now) => now,
-        Err(error) => return unknown(error),
-    };
+    // The job first. It tells whether the VM has done anything, but looks the same if the VM has ended
+    // without that. Only a VM that is still there after it has stood still until then.
     match client::job(socket, instance, job).map(|job| job.vm_unchanged) {
-        Ok(Some(true)) if now.is_paused() => Now::Paused,
-        Ok(Some(true)) => {
-            Now::Unknown("The VM ends, or another operation is not finished yet".into())
-        }
-        Ok(Some(false)) => Now::Changed,
+        Ok(Some(true)) => {}
+        Ok(Some(false)) => return Now::Changed,
         Ok(None) => {
-            Now::Unknown("The VM does not tell whether it has continued after the save".into())
+            let text = "The VM does not tell whether it has continued after the save";
+            return Now::Unknown(text.into());
         }
+        Err(error) => return unknown(error),
+    }
+    match client::current(socket) {
+        Ok(now) if now.instance != instance => {
+            Now::Unknown("Another process has the socket now".into())
+        }
+        Ok(now) if now.is_paused() => Now::Paused,
+        Ok(_) => Now::Unknown("The VM ends, or another operation is not finished yet".into()),
         Err(error) => unknown(error),
     }
 }

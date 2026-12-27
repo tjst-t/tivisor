@@ -39,12 +39,15 @@ fn memfd() -> File {
 
 /// These files, as a client would send them.
 fn sent(files: &[&File]) -> Vec<Descriptor> {
+    // They are closed when the thread has got the last one.
+    sent_to(files, &Closer::new().unwrap())
+}
+
+fn sent_to(files: &[&File], closer: &Closer) -> Vec<Descriptor> {
     let (client, server) = UnixStream::pair().unwrap();
     let numbers: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
     send_descriptors(&client, b"a", &numbers).unwrap();
-    // They are closed when the thread has got the last one.
-    let closer = Closer::new().unwrap();
-    let received = receive(&server.into(), &mut [0], &closer).unwrap();
+    let received = receive(&server.into(), &mut [0], closer).unwrap();
     received.descriptors
 }
 
@@ -755,6 +758,29 @@ fn the_end_can_depend_on_whether_the_vm_has_continued_since_a_save() {
         assert_eq!(is_unchanged, None);
         assert_eq!(of_another.as_deref(), Some("Busy save"));
     });
+    // If the VM ends anyway, the data of the fourth one are lost already.
+    for (state, activity) in [
+        (VmState::Paused, Some(Activity::Ending)),
+        (VmState::Ended, None),
+    ] {
+        let status = Arc::clone(&model.status);
+        let (answering_2, of_another) = (answering.clone(), Arc::<Mutex<_>>::default());
+        let for_save = Arc::clone(&of_another);
+        *model.save.lock().unwrap() = Box::new(move |_, _, _| {
+            let before = std::mem::replace(&mut *status.lock().unwrap(), machine(state, activity));
+            let question = Question::Terminate {
+                unchanged_since: Some(2),
+            };
+            let reply = ask(&answering_2, &asked(question));
+            *for_save.lock().unwrap() = Some(error_of(question, &reply));
+            *status.lock().unwrap() = before;
+            Err(SaveError::Operation(OperationError::Ended))
+        });
+        let id = format!("{state:?}");
+        assert_eq!(error(&answering, &with_two(SAVE, &id), two_files()), None);
+        assert_eq!(*of_another.lock().unwrap(), Some(None), "{state:?}");
+        assert_eq!(model.ends.lock().unwrap().pop(), Some(Some(moment)));
+    }
     assert_eq!(end(3).as_deref(), changed);
     assert_eq!(unchanged(3), None);
     assert_eq!(model.ends.lock().unwrap().len(), 1);
@@ -768,26 +794,36 @@ fn the_end_can_depend_on_whether_the_vm_has_continued_since_a_save() {
     assert_eq!(model.ends.lock().unwrap().last(), Some(&None));
 }
 
-/// Whoever learns the end of a job can ask for the next operation at once.
+/// Whoever learns the end of a job can ask for the next operation at once, and use the files.
 #[test]
 fn nothing_is_in_progress_when_the_end_of_a_job_is_told() {
     let (model, answering) = running_vm();
+    let [state, ram] = [0; 2].map(|_| memfd());
+    let (closer, closing) = Closer::stuck();
+    let files = sent_to(&[&state, &ram], &closer);
+    let mut closing = Some(closing);
     let (shared, other) = (Arc::clone(&model), answering.clone());
     let was_asked = Arc::new(Mutex::new(false));
     let for_save = Arc::clone(&was_asked);
     *model.save.lock().unwrap() = Box::new(move |_, _, _| {
         let (other, was_asked) = (other.clone(), Arc::clone(&for_save));
+        let closing = closing.take().expect("there is one save");
         // The next one to look at the jobs is the end of this job.
         *shared.before_jobs.lock().unwrap() = Some(Box::new(move || {
             let pause = Question::Pause {
                 timeout: SAVE_TIMEOUT,
             };
             assert!(matches!(other.answer(&asked(pause)), Next::Operate(_)));
+            assert_eq!(
+                closing.try_iter().count(),
+                2,
+                "the descriptors are given up"
+            );
             *was_asked.lock().unwrap() = true;
         }));
         Ok(saved())
     });
-    assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
+    assert_eq!(error(&answering, &with_two(SAVE, "a"), files), None);
     assert!(*was_asked.lock().unwrap());
     assert_eq!(events(&model), ["job running job-1", "job succeeded job-1"]);
 }

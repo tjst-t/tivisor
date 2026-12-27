@@ -2,10 +2,12 @@
 //! something is wrong, and with the real one.
 
 use std::collections::HashMap;
+use std::iter;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use super::*;
 
@@ -201,7 +203,7 @@ fn the_vm_is_only_ended_if_the_user_wants_it() {
         &["the VM was saved in", "still paused"],
     );
     server.check_files(COMPLETE);
-    let expected = ["GetStatus", "Save", "GetJob", "GetStatus", "GetJob"];
+    let expected = ["GetStatus", "Save", "GetJob", "GetStatus"];
     assert_eq!(server.methods(), expected);
 
     let server = Server::new(vec![]);
@@ -282,6 +284,39 @@ fn later(first: Answer, later: Answer) -> Rule {
         0 => first.clone(),
         _ => later.clone(),
     })
+}
+
+/// Somebody else ends the VM while the command looks at it. Its job still tells that the VM has done
+/// nothing.
+#[test]
+fn a_vm_that_ends_during_the_look_at_it_is_not_called_paused() {
+    let ending = SUMMARY.replace("null", r#""ending""#);
+    for (last, text) in [
+        (status("i-1", &ending), "The VM ends"),
+        (status("i-2", SUMMARY), "Another process"),
+        (None, "is unknown"),
+    ] {
+        // The first one was for the result of the save.
+        let looks = Arc::new(AtomicUsize::new(0));
+        let for_job = Arc::clone(&looks);
+        let job = Box::new(move |count: usize| {
+            for_job.store(count, SeqCst);
+            succeeded()
+        });
+        let state = Box::new(move |_: usize| match looks.load(SeqCst) {
+            0 => status("i-1", SUMMARY),
+            _ => last.clone(),
+        });
+        let server = Server::new(vec![("GetStatus", state), ("GetJob", job)]);
+        let (code, errors) = end(server.save(&[]));
+        assert_eq!(code, Some(0), "{errors}");
+        assert_contains(
+            &errors,
+            &["the VM was saved in", "\ntivisor: warning: ", text],
+        );
+        assert!(!errors.contains(PAUSED), "{errors}");
+        server.check_files(COMPLETE);
+    }
 }
 
 /// The user could otherwise copy disks that are written to.
@@ -369,9 +404,10 @@ fn a_reset_before_the_vm_is_paused_does_not_matter() {
     }
 }
 
-/// Without the VM, the files are the only data of the guest.
+/// Without the VM, the files are the only data of the guest. Somebody can end it at any time, so it
+/// does not matter that it is still there at the last look.
 #[test]
-fn files_without_their_names_are_only_deleted_if_the_vm_is_still_there() {
+fn complete_files_without_their_names_are_never_deleted() {
     let run = |status_later: Answer, job_later: Answer| {
         let place = Arc::new(Mutex::new(PathBuf::new()));
         let path = Arc::clone(&place);
@@ -391,17 +427,16 @@ fn files_without_their_names_are_only_deleted_if_the_vm_is_still_there() {
         let command = server.save(&["--terminate"]);
         (server, command)
     };
-    let (server, command) = run(status("i-1", SUMMARY), succeeded());
-    check_end(command, 1, &["cannot get their names", "still paused"]);
-    server.check_files(&["state"]);
-    assert!(!server.was_called("Terminate"));
-    assert_eq!(fs::read(server.saved().join("state")).unwrap(), b"other");
-
-    for (status_later, job_later, _) in other_vms() {
+    let paused = (status("i-1", SUMMARY), succeeded(), PAUSED);
+    for (status_later, job_later, text) in iter::once(paused).chain(other_vms()) {
         let (server, command) = run(status_later, job_later);
         let texts = ["cannot get their names", "are not deleted", "instance i-1 "];
-        check_end(command, 4, &texts);
+        let (code, errors) = end(command);
+        assert_eq!(code, Some(4), "{errors}");
+        assert_contains(&errors, &texts);
+        assert_contains(&errors, &[text]);
         server.check_files(&["ram", "state", "state.partial"]);
+        assert_eq!(fs::read(server.saved().join("state")).unwrap(), b"other");
         assert!(!server.was_called("Terminate"));
     }
 }
@@ -606,8 +641,8 @@ fn a_directory_that_was_moved_has_no_saved_vm() {
     let server = Server::new(vec![("GetJob", Box::new(get))]);
     *place.lock().unwrap() = server.saved();
     let command = server.save(&["--terminate"]);
-    check_end(command, 1, &["not the same directory", "still paused"]);
-    assert!(names(&server.saved().with_extension("moved")).is_empty());
+    check_end(command, 4, &["not the same directory", PAUSED]);
+    assert_eq!(names(&server.saved().with_extension("moved")), COMPLETE);
     assert!(!server.was_called("Terminate"));
 }
 
