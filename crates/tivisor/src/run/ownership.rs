@@ -49,6 +49,10 @@ const COPY_DISKS: &str = "The disks still fit to the last saved data. If you nee
                           disks before anything changes them. With the copies, --ownership-claim \
                           rolled-back is right";
 
+/// Follows an error after the warning about saved data, so that nobody deletes them for nothing.
+const STILL_USABLE: &str = "this attempt has not run the guest, and the ownership record is as it was \
+                            before, so saved data of the VM are as useful as before";
+
 /// The arguments about the record.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Arguments {
@@ -191,17 +195,20 @@ impl Opened {
         let prepared = ownership::prepare(&store, lock, &request)
             .map_err(|e| format!("--ownership {path:?}: {}", describe(&e)))?;
         let start = prepared.start();
+        // Nobody knows whether there are any (5.1).
+        let loses_saved_data = start.problems.unverified && restored.is_none();
         if start.problems.unverified {
             messages.message(
                 "warning: the VM was not stopped properly after its last start, so its state cannot \
                  be verified; the guest may have to repair its file systems",
             );
-            if restored.is_none() {
-                messages.message(
-                    "warning: saved data of the VM from after its last start cannot be used with these \
-                     disks any more, because the VM starts without them now",
-                );
-            }
+        }
+        if loses_saved_data {
+            // It is not certain yet that the guest will run.
+            messages.message(
+                "warning: as soon as the guest runs, saved data of the VM from after its last start \
+                 cannot be used with these disks any more, because the VM starts without them",
+            );
         }
         if start.generation_id_changed && restored.is_none() {
             messages.message("the VM gets a new VM Generation ID");
@@ -210,6 +217,7 @@ impl Opened {
             path,
             store,
             is_restore: restored.is_some(),
+            loses_saved_data,
             prepared,
         })
     }
@@ -258,6 +266,8 @@ pub(super) struct Ready {
     path: PathBuf,
     store: FileStore,
     is_restore: bool,
+    /// The user was warned about that.
+    loses_saved_data: bool,
     prepared: Prepared,
 }
 
@@ -275,12 +285,19 @@ impl Ready {
         }
     }
 
+    /// Something has failed before the record has changed. The message for the user is `error` and
+    /// what they have to know in addition.
+    pub(super) fn not_begun(&self, error: String) -> String {
+        still_usable(self.loses_saved_data, error)
+    }
+
     /// Writes that the VM is in use. The error is a message for the user.
     pub(super) fn begin(self) -> Result<InUse, String> {
         let Self {
             path,
             store,
             is_restore,
+            loses_saved_data,
             prepared,
         } = self;
         match prepared.begin(&store) {
@@ -288,13 +305,25 @@ impl Ready {
                 path,
                 store,
                 is_restore,
+                loses_saved_data,
                 started,
             }),
             Err(e @ OwnershipError::Unknown(_)) => {
                 Err(format!("--ownership {path:?}: {e}\nhint: {IN_USE}"))
             }
-            Err(e) => Err(format!("--ownership {path:?}: {e}")),
+            Err(e) => {
+                let error = format!("--ownership {path:?}: {e}");
+                Err(still_usable(loses_saved_data, error))
+            }
         }
+    }
+}
+
+/// This is no part of the error, as every other advice.
+fn still_usable(loses_saved_data: bool, error: String) -> String {
+    match loses_saved_data {
+        true => format!("{error}\nhint: {STILL_USABLE}"),
+        false => error,
     }
 }
 
@@ -316,6 +345,8 @@ pub(super) struct InUse {
     path: PathBuf,
     store: FileStore,
     is_restore: bool,
+    /// See [`Ready::loses_saved_data`].
+    loses_saved_data: bool,
     started: Started,
 }
 
@@ -327,6 +358,7 @@ impl InUse {
             path,
             store,
             is_restore,
+            loses_saved_data,
             started,
         } = self;
         let store = store.with_deadline(deadline);
@@ -339,7 +371,12 @@ impl InUse {
             }
             End::Incomplete | End::Failed => return Some(started),
         };
-        let e = result.err()?;
+        let Err(e) = result else {
+            if end == End::NotRun && loses_saved_data {
+                messages.message(STILL_USABLE);
+            }
+            return None;
+        };
         warn(&path, &e, messages);
         if saved_fit {
             messages.message(COPY_DISKS);

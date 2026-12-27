@@ -12,9 +12,10 @@
 //! ```
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -154,9 +155,14 @@ impl Vm {
     }
 
     fn run(&self, claim: &str) -> Command {
+        self.run_with(claim, 1, 64)
+    }
+
+    fn run_with(&self, claim: &str, cpus: u32, memory_mib: u32) -> Command {
         let mut command = tivisor("run");
-        command.args(["--cpus", "1", "--memory-mib", "64", "--kernel"]);
-        command.arg(self.path("kernel"));
+        command.arg(format!("--cpus={cpus}"));
+        command.arg(format!("--memory-mib={memory_mib}"));
+        command.arg("--kernel").arg(self.path("kernel"));
         self.with_record(command, claim)
     }
 
@@ -325,7 +331,9 @@ impl Drop for Process {
 }
 
 const NOT_VERIFIED: &str = "warning: the VM was not stopped properly after its last start";
-const SAVED_LATER: &str = "warning: saved data of the VM from after its last start cannot be used";
+const SAVED_LATER: &str =
+    "warning: as soon as the guest runs, saved data of the VM from after its last";
+const STILL_USABLE: &str = "saved data of the VM are as useful as before";
 const SET_BACK: &str = "First set the disks back to the moment of the save";
 
 #[test]
@@ -424,6 +432,7 @@ fn a_killed_vm_starts_again_with_a_warning() {
     assert!(errors.contains(NOT_VERIFIED), "{errors}");
     // Nobody has recorded whether it was saved in between.
     assert!(errors.contains(SAVED_LATER), "{errors}");
+    assert!(!errors.contains(STILL_USABLE), "{errors}");
     assert_eq!(vm.record().usage, Usage::Stopped);
     assert_eq!(vm.record().generation_id, id);
 }
@@ -472,6 +481,58 @@ fn a_vm_that_cannot_start_leaves_the_record_as_it_was() {
     vm.is_refused(vm.run("continues"), &["cannot start the VM"]);
     fs::write(vm.path("kernel"), kernel).unwrap();
     Process::start(vm.run("continues")).turn_off();
+}
+
+/// The user must not delete saved data only because of an attempt that has not run the guest.
+#[test]
+fn a_vm_that_cannot_start_does_not_make_its_saved_data_useless() {
+    const GIB: u64 = 1 << 30;
+    let vm = Vm::new();
+    let mut first = Process::start(vm.run("continues"));
+    first.wait_for("+");
+    first.send(b"x");
+    first.wait_for("+A");
+    vm.save(&first, "saved", false);
+    first.kill();
+    assert_eq!(vm.record().usage, Usage::InUse);
+
+    // Before the record has changed: there are not enough addresses for the RAM.
+    let mut command = vm.run_with("continues", 1, 8192);
+    limit_addresses(&mut command, 4 * GIB);
+    let expected = ["Cannot allocate memory", SAVED_LATER, STILL_USABLE];
+    vm.is_refused(command, &expected);
+    // After that: not all vCPUs get their threads. The arguments are as in `tests/run.rs`.
+    let mut command = vm.run_with("continues", 255, 64);
+    command.env("RUST_MIN_STACK", GIB.to_string());
+    command.env("MALLOC_ARENA_MAX", "1");
+    limit_addresses(&mut command, 20 * GIB + GIB / 2);
+    let before = vm.record();
+    let (code, output, errors) = Process::start(command).wait();
+    assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+    for text in ["cannot start a thread", SAVED_LATER, STILL_USABLE] {
+        assert!(errors.contains(text), "{text}: {errors}");
+    }
+    assert_eq!(vm.record(), before);
+
+    let mut restored = Process::start(vm.restore("saved", "rolled-back"));
+    restored.send(b"x");
+    restored.wait_for("B");
+    restored.turn_off();
+}
+
+fn limit_addresses(command: &mut Command, bytes: u64) {
+    let limit = libc::rlimit {
+        rlim_cur: bytes,
+        rlim_max: bytes,
+    };
+    // SAFETY: the function only makes one system call, which is allowed after a fork, and the
+    // pointer is valid.
+    unsafe {
+        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_AS, &limit) {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        })
+    };
 }
 
 /// The main purpose: the memory of a guest continues once, also if the first one has ended long ago.

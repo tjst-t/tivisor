@@ -1041,7 +1041,13 @@ fn create(
             Machine::restore(host, config, saved, &|| lock(interruption).is_over())
         }
     }
-    .map_err(describe)?;
+    .map_err(|e| {
+        let error = describe(e);
+        match &ready {
+            Some(ready) => ready.not_begun(error),
+            None => error,
+        }
+    })?;
     if let Some(unknown) = unknown {
         messages.message(&unknown);
     }
