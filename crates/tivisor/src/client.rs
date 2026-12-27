@@ -14,6 +14,10 @@ use crate::saved_files::unknown_argument;
 /// Exit code if nobody knows whether the request had an effect.
 pub const EXIT_UNKNOWN: u8 = 4;
 
+/// If the command that ends a saved VM does not learn whether it has continued.
+pub const MAY_HAVE_RUN: &str = "nobody can tell whether the VM has run after the save. Do not use its disks, \
+                            or copies of them from after the save, with the saved data";
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arguments {
     socket: PathBuf,
@@ -216,22 +220,21 @@ impl Arguments {
                 instance,
                 unchanged_since,
             } => {
-                advice = "\nhint: this is also possible if the VM ends at the same time. The command \
+                advice = "\nhint: the result is also unknown if the VM ends at the same time. The command \
                           can be repeated, but with --instance if another VM can have the same path \
                           by then";
                 let result =
                     client::terminate(socket, instance.as_deref(), unchanged_since.as_deref());
                 let reason = match &result {
                     Err(e) if e.is_changed_since_save() => Some(format!(
-                        "{}. This is also the error if this job has not saved the VM",
+                        "{}. Do not use copies of the disks from after the save either: the VM can have run \
+                         while they were made. This is also the error if this job has not saved the VM",
                         save_command::HAS_CHANGED
                     )),
-                    Err(e) if e.is_job_not_found() => Some(
-                        "it does not know this job, so nobody can tell whether it has continued \
-                         after that save. Do not use copies of its disks with the saved data. Save \
-                         the VM again, and use the command that is shown then"
-                            .into(),
-                    ),
+                    Err(e) if e.is_job_not_found() => Some(format!(
+                        "it does not know this job, so {MAY_HAVE_RUN}. Save the VM again, and use \
+                             the command that is shown then"
+                    )),
                     _ => None,
                 };
                 if let Some(reason) = reason {
@@ -266,11 +269,27 @@ impl Arguments {
                 })
             }
         };
+        let is_after_save = matches!(
+            &self.request,
+            Request::Terminate {
+                unchanged_since: Some(_),
+                ..
+            }
+        );
         let error = match result {
             Ok(text) if text.is_empty() => return ExitCode::SUCCESS,
             Ok(text) => return crate::end_of_output(crate::write(&text), &failure),
             Err(error) => error,
         };
+        // The process that knew it is gone, or has not told it.
+        let is_unknown = matches!(error, ClientError::Unknown(_));
+        if is_after_save && (is_unknown || is_gone(&error)) {
+            let exception = match is_unknown {
+                true => ", unless this command succeeds when it is repeated",
+                false => "",
+            };
+            details = format!("\nwarning: {MAY_HAVE_RUN}{exception}");
+        }
         let (code, advice) = match error {
             ClientError::Unknown(_) => (ExitCode::from(EXIT_UNKNOWN), advice),
             ClientError::NotSent(_) | ClientError::Refused(_) | ClientError::Incomplete(_) => {
@@ -282,6 +301,14 @@ impl Arguments {
     }
 }
 
+/// Whether the process of the VM is not there any more. It can also end between the connection and the
+/// request.
+fn is_gone(error: &ClientError) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+    let is_closed = |kind| matches!(kind, BrokenPipe | ConnectionReset);
+    error.is_other_process() || matches!(error, ClientError::NotSent(e) if is_closed(e.kind()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +316,23 @@ mod tests {
     fn parse(command: &str, arguments: &[&str]) -> Result<Arguments, String> {
         let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
         Arguments::parse(command.as_ref(), &arguments)
+    }
+
+    #[test]
+    fn a_process_that_ends_before_the_request_is_gone() {
+        use std::io::ErrorKind;
+        for (kind, expected) in [
+            (ErrorKind::BrokenPipe, true),
+            (ErrorKind::ConnectionReset, true),
+            (ErrorKind::NotFound, true),
+            (ErrorKind::ConnectionRefused, true),
+            // It can still be there.
+            (ErrorKind::TimedOut, false),
+            (ErrorKind::PermissionDenied, false),
+        ] {
+            let error = ClientError::NotSent(kind.into());
+            assert_eq!(is_gone(&error), expected, "{kind:?}");
+        }
     }
 
     #[test]

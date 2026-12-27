@@ -19,7 +19,7 @@ use std::{fmt, ptr};
 
 use tivisor::api::client::{self, ClientError, Identity, Job, JobState, PartlyRecorded};
 
-use crate::client::EXIT_UNKNOWN;
+use crate::client::{EXIT_UNKNOWN, MAY_HAVE_RUN};
 use crate::saved_files::{NewFiles, RAM, STATE};
 
 /// The data are complete, but the VM was not ended as the user wanted.
@@ -155,6 +155,13 @@ fn save(socket: &Path, options: &Options) -> End {
         signals::set_end(EXIT_UNKNOWN);
         // Nothing here decides about the files. The VM can end after any look at it.
         let now = look(socket, instance, &job);
+        // As late as possible. Without both files, only the VM has the memory of the guest.
+        if !files.are_there() {
+            return End::new(
+                EXIT_UNKNOWN,
+                incomplete(directory, instance, &error, &now, &job),
+            );
+        }
         let command = matches!(now, Now::Paused).then(|| terminate_command(socket, instance, &job));
         let now = match now {
             Now::Paused => "The VM is still paused. You can save it again to a new directory, and delete \
@@ -301,13 +308,16 @@ fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
     // The VMM only does it if the VM has not continued. Nobody else could decide that in time.
     match client::terminate_saved(socket, instance, job) {
         Ok(()) => End::new(0, format!("{text}\nThe VM ends")),
-        Err(error @ ClientError::Unknown(_)) => End::new(
-            EXIT_UNKNOWN,
-            format!(
-                "{text}\nerror: the saved data are complete, but nobody knows whether the VM ends: \
-                 {error}"
-            ),
-        ),
+        Err(error @ ClientError::Unknown(_)) => End {
+            command: Some(terminate_command(socket, instance, job)),
+            ..End::new(
+                EXIT_UNKNOWN,
+                format!(
+                    "{text}\nerror: the saved data are complete, but nobody knows whether the VM ends: \
+                     {error}\nwarning: {MAY_HAVE_RUN}, unless this command succeeds:"
+                ),
+            )
+        },
         Err(error) if error.is_changed_since_save() => {
             End::new(EXIT_NOT_TERMINATED, not_ended(HAS_CHANGED))
         }
@@ -383,19 +393,58 @@ fn keep(directory: &Path, instance: &str) -> String {
     )
 }
 
+/// What the user has to know if another program has deleted, moved or replaced a complete file. This
+/// never shows how to end the VM.
+fn incomplete(directory: &Path, instance: &str, error: &io::Error, now: &Now, job: &Job) -> String {
+    let save_again = "do not end the VM. Save it again to another directory that no other program \
+                      changes";
+    let (now, advice) = match now {
+        Now::Paused => (
+            "The VM is still paused, and only it has the memory of the guest",
+            save_again.to_owned(),
+        ),
+        Now::Changed => (
+            "The VM has continued, was reset or has failed since the save",
+            format!(
+                "{save_again}. If it has failed, it cannot be saved any more: then keep what is left, \
+                 and look for the missing files"
+            ),
+        ),
+        // The VM can have ended, and then another one with this socket is not the right one.
+        Now::Unknown(reason) => (
+            reason.as_str(),
+            format!(
+                "if tivisor status shows the instance {instance}, {save_again}. If not, the VM can \
+                 have ended: then keep what is left, and look for the missing files, because they \
+                 can be the only data of the guest"
+            ),
+        ),
+    };
+    format!(
+        "error: the VM was saved, but at least one of the two files was not found again, so the saved \
+         data are not complete. Another program has probably deleted, moved or replaced it: \
+         {error}{}\n{now}\nhint: {advice}\n\
+         What is left of the files that were created in {directory:?} is not deleted. It can contain \
+         keys and passwords of the guest. Delete it only when another save of the instance {instance} \
+         has succeeded",
+        warnings(job)
+    )
+}
+
 /// What the user can do with complete files that could not get their names.
 fn rescue(directory: &Path, instance: &str) -> String {
     format!(
         "The files that were created in {directory:?} are complete and are not deleted, because they \
          could be the only data of the guest. They can contain its keys and passwords\n\
          hint: to use them, move ram.partial to the name ram, and run sync ram . in its directory. \
-         Then do the same with state.partial and state. If one of the two .partial files is \
-         missing, it has its name already and only needs the sync. Never overwrite another file: if \
-         one has the name ram or state, move both files to a new directory. If sync fails, do not \
-         end the VM. The files only fit to the disks as they were at the \
-         save, so neither this VM nor anything else may have written to these since then. tivisor \
-         restore checks that both files belong together, but it does not find every change of the \
-         disks\n\
+         Then do the same with state.partial and state. At the end, run sync .. there, so that the \
+         directory itself is stored. If one of the two .partial files is missing, it has its name \
+         already and only needs the sync. Never overwrite another file: if one has the name ram or \
+         state, move both files to a new directory on the same file system, and do all of this \
+         there. If sync fails, do not end the VM. The files only fit to the disks as they were at \
+         the save, so neither this VM nor anything else may have written to these since then. \
+         tivisor restore checks that both files belong together, but it does not find every change \
+         of the disks\n\
          hint: delete them, and no files of another save, only if tivisor status shows that the \
          instance {instance} runs or is paused"
     )

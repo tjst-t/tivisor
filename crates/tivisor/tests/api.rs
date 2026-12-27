@@ -1506,6 +1506,65 @@ fn the_exit_code_tells_whether_the_vm_could_have_been_ended() {
     assert_contains(&server.join().unwrap(), &["Terminate"]);
 }
 
+/// Somebody has copied the disks of a saved VM. If nobody can tell whether the VM has run since the
+/// save, the copies may not be used.
+#[test]
+fn copies_of_the_disks_are_doubtful_if_the_process_of_the_vm_does_not_answer() {
+    const WARNING: &str = "nobody can tell whether the VM has run after the save. Do not use its \
+                           disks, or copies of them from after the save";
+    let condition = ["--instance", "0f", "--unchanged-since", "job-1"];
+    let files = Directory::for_sockets();
+    let check = |socket: &Path, code: i32, text: &str, is_doubtful: bool| {
+        for (arguments, is_told) in [(&condition[..], is_doubtful), (&condition[..2], false)] {
+            let (actual, _, errors) = client("terminate", socket, arguments);
+            assert_eq!(actual, Some(code), "{errors}");
+            assert!(errors.contains(text) || arguments.len() == 2, "{errors}");
+            assert_eq!(errors.contains(WARNING), is_told, "{errors}");
+        }
+    };
+    let answers: [(Option<&str>, i32, &str, bool); 5] = [
+        (Some("OtherInstance"), 1, "OtherInstance", true),
+        (
+            None,
+            4,
+            "unless this command succeeds when it is repeated",
+            true,
+        ),
+        (Some("Internal"), 4, "Internal", true),
+        // The VM can be asked again, or has told it.
+        (Some("Busy"), 1, "Busy", false),
+        (
+            Some("ChangedSinceSave"),
+            1,
+            "Do not use copies of the disks from after the save either",
+            false,
+        ),
+    ];
+    for (i, (name, code, text, is_doubtful)) in answers.into_iter().enumerate() {
+        let socket = files.0.join(format!("answer-{i}"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut client, _) = listener.accept().unwrap();
+                receive(&mut client).unwrap();
+                if let Some(name) = name {
+                    let summary = r#""summary":{"state":"paused","activity":null,"pause_reasons":["operator"],"boot":3,"sequence":9}"#;
+                    let error = format!(
+                        r#"{{"error":"io.github.tjst-t.tivisor.vm0.{name}","parameters":{{{summary},"retry":"never","message":"text"}}}}"#
+                    );
+                    client.write_all(format!("{error}\0").as_bytes()).unwrap();
+                }
+            }
+        });
+        check(&socket, code, text, is_doubtful);
+        server.join().unwrap();
+        // The listener is closed, but its name is still there.
+        check(&socket, 1, "refused", true);
+        fs::remove_file(&socket).unwrap();
+        check(&socket, 1, "No such file", true);
+    }
+}
+
 /// Every process of the user can send the signal with which the API asks another thread.
 #[test]
 fn the_signal_of_the_api_alone_does_nothing() {

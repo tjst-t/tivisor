@@ -255,11 +255,17 @@ fn the_command_shows_how_to_end_the_vm_if_it_has_not_continued() {
     assert_eq!(member(&last, "instance"), "i-1");
     assert_eq!(member(&last, "unchanged_since"), "job-1");
 
-    for expected in ["it has continued", "it does not know this job"] {
+    let copies = "Do not use copies of the disks from after the save either";
+    let unknown =
+        "Do not use its disks, or copies of them from after the save, with the saved data";
+    for (expected, advice) in [
+        ("it has continued", copies),
+        ("it does not know this job", unknown),
+    ] {
         let (code, errors) = run();
         assert_eq!(code, Some(1), "{errors}");
         let expected = format!("the VM was not ended: {expected}");
-        assert_contains(&errors, &[&expected, "saved data"]);
+        assert_contains(&errors, &[&expected, advice]);
     }
 }
 
@@ -281,23 +287,31 @@ fn a_vm_that_was_saved_but_not_ended_has_its_own_exit_code() {
     server.check_files(COMPLETE);
 
     let server = Server::new(vec![("Terminate", Box::new(|_| None))]);
-    let texts = ["are complete, but nobody knows whether the VM ends"];
+    let texts = [
+        "are complete, but nobody knows whether the VM ends",
+        "nobody can tell whether the VM has run after the save. Do not use its disks",
+        "unless this command succeeds:\ntivisor terminate --api ",
+        "--instance i-1 --unchanged-since job-1",
+    ];
     check_end(server.save(&["--terminate"]), 4, &texts);
     server.check_files(COMPLETE);
 }
 
+/// The VM was saved, but not all blocks of a disk were recorded.
+fn partly_recorded() -> Answer {
+    let disks =
+        r#""disks_partly_recorded":[{"disk":"disks/disk0","recorded":3,"chosen":210}],"error""#;
+    succeeded().map(|job| job.replace("\"error\"", disks))
+}
+
+const PARTLY_RECORDED: &str = "warning: only 3 of 210 blocks of disks/disk0 were recorded";
+
 /// The saved VM is complete, so this is only a warning.
 #[test]
 fn a_disk_that_was_partly_recorded_gives_a_warning() {
-    let partly = || {
-        let disks =
-            r#""disks_partly_recorded":[{"disk":"disks/disk0","recorded":3,"chosen":210}],"error""#;
-        job("succeeded", "", "null").map(|job| job.replace("\"error\"", disks))
-    };
-    let warning = "warning: only 3 of 210 blocks of disks/disk0 were recorded";
     for arguments in [&[][..], &["--terminate"]] {
-        let server = Server::new(vec![("GetJob", Box::new(move |_| partly()))]);
-        check_end(server.save(arguments), 0, &[warning]);
+        let server = Server::new(vec![("GetJob", Box::new(|_| partly_recorded()))]);
+        check_end(server.save(arguments), 0, &[PARTLY_RECORDED]);
         server.check_files(COMPLETE);
     }
 }
@@ -476,7 +490,7 @@ fn complete_files_without_their_names_are_never_deleted() {
             }
             // So the RAM gets its name, and then the state does not.
             fs::write(path.lock().unwrap().join("state"), "other").unwrap();
-            succeeded()
+            partly_recorded()
         };
         let server = Server::new(vec![
             ("GetStatus", later(status("i-1", SUMMARY), status_later)),
@@ -491,9 +505,12 @@ fn complete_files_without_their_names_are_never_deleted() {
         let (server, command) = run(status_later, job_later);
         let texts = [
             "which gives the files their names",
+            PARTLY_RECORDED,
             "are complete and are not deleted",
             "instance i-1 ",
             "move ram.partial to the name ram, and run sync ram .",
+            "At the end, run sync .. there",
+            "to a new directory on the same file system, and do all of this there",
             "Never overwrite another file",
             "fit to",
         ];
@@ -507,6 +524,109 @@ fn complete_files_without_their_names_are_never_deleted() {
         server.check_files(&["ram", "state", "state.partial"]);
         assert_eq!(fs::read(server.saved().join("state")).unwrap(), b"other");
         assert!(!server.was_called("Terminate"));
+    }
+}
+
+/// Puts another file under this name.
+fn replace(path: &Path) {
+    let new = path.with_extension("new");
+    fs::write(&new, "other").unwrap();
+    fs::rename(new, path).unwrap();
+}
+
+/// Only the VM has the memory of the guest then, so nothing may lead the user to end it.
+#[test]
+fn files_that_another_program_has_changed_are_not_called_complete() {
+    type Change = fn(&Path);
+    // What another program does, and what is left.
+    let changes: [(Change, &[&str]); 6] = [
+        (
+            |path| fs::remove_file(path.join("ram.partial")).unwrap(),
+            &["state.partial"],
+        ),
+        (
+            |path| fs::remove_file(path.join("state.partial")).unwrap(),
+            &["ram"],
+        ),
+        (|path| replace(&path.join("ram.partial")), PARTIAL),
+        (
+            |path| replace(&path.join("state.partial")),
+            &["ram", "state.partial"],
+        ),
+        (|path| fs::remove_dir_all(path).unwrap(), &[]),
+        (
+            |path| {
+                fs::remove_dir_all(path).unwrap();
+                fs::create_dir(path).unwrap();
+            },
+            &[],
+        ),
+    ];
+    let paused = (
+        status("i-1", SUMMARY),
+        succeeded(),
+        "The VM is still paused, and only it has",
+    );
+    // The end of the VM and a VM that has continued are told in another way.
+    let others = [
+        (
+            status("i-2", SUMMARY),
+            succeeded(),
+            "Another process has the socket now",
+        ),
+        (
+            status("i-1", SUMMARY),
+            succeeded().map(|job| job.replace(r#""vm_unchanged":true"#, r#""vm_unchanged":false"#)),
+            "If it has failed, it cannot be saved any more: then keep what is left",
+        ),
+    ];
+    for (status_later, job_later, text) in iter::once(paused).chain(others) {
+        for (i, (change, left)) in changes.into_iter().enumerate() {
+            let place = Arc::new(Mutex::new(PathBuf::new()));
+            let (path, job_later) = (Arc::clone(&place), job_later.clone());
+            let get = move |count: usize| {
+                if count > 0 {
+                    return job_later.clone();
+                }
+                change(&path.lock().unwrap());
+                partly_recorded()
+            };
+            let server = Server::new(vec![
+                (
+                    "GetStatus",
+                    later(status("i-1", SUMMARY), status_later.clone()),
+                ),
+                ("GetJob", Box::new(get)),
+            ]);
+            *place.lock().unwrap() = server.saved();
+            let (code, errors) = end(server.save(&["--terminate"]));
+            assert_eq!(code, Some(4), "{i}: {errors}");
+            let texts = [
+                "the saved data are not complete",
+                PARTLY_RECORDED,
+                "do not end the VM. Save it again to another directory",
+                "only when another save of the instance i-1 has succeeded",
+                "is not deleted",
+                text,
+            ];
+            assert_contains(&errors, &texts);
+            // Another VM with this socket is not the right one.
+            let condition = "if tivisor status shows the instance i-1, do not";
+            assert_eq!(errors.contains(condition), text.starts_with("Another"));
+            for wrong in [
+                "are complete",
+                "tivisor terminate",
+                "tivisor resume",
+                "sync",
+            ] {
+                assert!(!errors.contains(wrong), "{i}: {errors}");
+            }
+            assert!(!server.was_called("Terminate"));
+            match server.saved().exists() {
+                true => server.check_files(left),
+                false => assert_eq!(i, 4),
+            }
+        }
     }
 }
 

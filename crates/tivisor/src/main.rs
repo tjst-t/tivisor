@@ -211,8 +211,10 @@ Arguments of terminate:
                       Do nothing if the VM has continued, was reset or has failed since this save
                       (optional, only with --instance). save shows the whole command. Use it after
                       copying the disks of a VM that save has left paused. If the command fails
-                      because of this, or because the VM does not know the job,
-                      the copies may not fit to the saved VM.
+                      because of this, because the VM does not know the job, because its process
+                      is gone or another one has the socket, or with exit code 4, neither the
+                      disks nor the copies may fit to the saved VM. After exit code 4, they do if
+                      the command succeeds when it is repeated.
 The command does not wait until the process of the VM has ended.
 
 Exit codes of run and restore:
@@ -251,8 +253,8 @@ Exit codes of save:
   2          The command line of tivisor is wrong
   3          The files are complete, but the VM was not ended although there is --terminate
   4          Nobody knows whether the files are complete or needed, so they are not deleted, or
-             whether the VM has ended. Also if the files are complete, but could not get their names.
-             The message tells which
+             whether the VM has ended. Also if the files could not get their names, for example
+             because another program has changed them. The message tells which
   129, 130, 143
              SIGHUP, SIGINT or SIGTERM has canceled the save, and there is no saved VM
 

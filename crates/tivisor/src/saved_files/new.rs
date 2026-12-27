@@ -137,6 +137,16 @@ impl NewFiles {
         }
     }
 
+    /// Whether both files are still in the directory, each under one of its two names. Other programs
+    /// can delete, move or replace them at any time, also just after this.
+    pub fn are_there(&self) -> bool {
+        let is_there = |file, names: [&str; 2]| {
+            let mut names = names.into_iter();
+            names.any(|name| is_own(&self.directory, name, file).unwrap_or(false))
+        };
+        is_there(&self.state, [STATE, PARTIAL_STATE]) && is_there(&self.ram, [RAM, PARTIAL_RAM])
+    }
+
     /// Deletes what this process has created, whatever its name is now. Returns the names that are
     /// left, except for those of other files.
     #[must_use]

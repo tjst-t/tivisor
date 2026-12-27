@@ -226,6 +226,36 @@ fn only_the_own_files_are_renamed_and_deleted() {
     CANNOT_RENAME_TO_NEW.set(false);
 }
 
+/// The user is told that both are complete only if this finds them.
+#[test]
+fn the_files_are_found_wherever_the_names_have_stopped() {
+    for steps in 0..=ALL_STEPS {
+        let directory = Directory::new(&format!("found-{steps}"));
+        let path = directory.saved();
+        let files = create(&path);
+        STEPS.set(steps);
+        let _ = files.commit();
+        STEPS.set(usize::MAX);
+        assert!(files.are_there(), "{steps}");
+        // The names are still those of this directory.
+        let moved = directory.0.join("moved");
+        fs::rename(&path, &moved).unwrap();
+        assert!(files.are_there(), "{steps}");
+        for name in names(&moved) {
+            let entry = moved.join(&name);
+            let other = directory.0.join("other");
+            fs::rename(&entry, &other).unwrap();
+            assert!(!files.are_there(), "{steps}: {name} is gone");
+            fs::write(&entry, "other").unwrap();
+            assert!(!files.are_there(), "{steps}: {name} is another file");
+            fs::rename(&other, &entry).unwrap();
+            assert!(files.are_there(), "{steps}");
+        }
+        fs::remove_dir_all(&moved).unwrap();
+        assert!(!files.are_there(), "{steps}");
+    }
+}
+
 #[test]
 fn a_directory_is_only_deleted_if_it_is_new_and_empty() {
     let directory = Directory::new("deleted");
