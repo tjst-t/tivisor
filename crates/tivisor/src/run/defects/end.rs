@@ -365,7 +365,13 @@ fn the_disks_stay_locked_as_long_as_anything_can_use_them() {
         let error = disk.open(&disk.find().unwrap()).err();
         assert_eq!(error.is_some(), is_locked, "{name}: {error:?}");
         drop(process);
-        disk.open(&disk.find().unwrap()).unwrap();
+        // Another test can start a process at the same moment. Until that has its program, it has a copy
+        // of the descriptor from above, with the lock.
+        let start = Instant::now();
+        while let Err(e) = disk.open(&disk.find().unwrap()) {
+            assert!(start.elapsed() < TIMEOUT, "{name}: {e}");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
