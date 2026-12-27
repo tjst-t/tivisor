@@ -50,6 +50,8 @@ lock() {
     mkdir -p -m 700 "$locks"
     exec 9>>"$locks/$name"
     flock -n 9 || fail "another tivisor-vm works on the VM $name just now, so nothing was changed"
+    # From a start_normal() that was killed.
+    rm -f "$locks/$name.from-disk"
 }
 
 exists() {
@@ -269,6 +271,25 @@ continue_vm() {
     fail "$result"
 }
 
+# The ownership record of the VM, if there is one, says that saved data have the last state. This
+# claim gives them up. It must only count for one start, because it would hide mistakes later.
+start_normal() {
+    # `systemctl` must not end either, before systemd has read the file.
+    trap '' HUP INT TERM PIPE
+    case $(show "$normal" Environment) in
+    *TIVISOR_OWNERSHIP=--*)
+        echo "TIVISOR_OWNERSHIP=--ownership $files/ownership --ownership-claim rolled-back" \
+            >"$locks/$name.from-disk"
+        ;;
+    esac
+    code=0
+    # With Type=exec, systemd has read the file when this returns.
+    systemctl start "$normal" || code=$?
+    rm -f "$locks/$name.from-disk"
+    trap - HUP INT TERM PIPE
+    return "$code"
+}
+
 start_from_disk() {
     lock
     enter
@@ -281,7 +302,7 @@ start_from_disk() {
     running) say "the VM $name runs already. It was not changed, and has not started again from its disk" ;;
     paused) say "the VM $name is paused. It was not changed, and has not started again from its disk. This lets it continue: sudo tivisor-vm resume $name" ;;
     *)
-        systemctl start "$normal" || fail "systemd could not start the service $normal"
+        start_normal || fail "systemd could not start the service $normal"
         say "the VM $name starts from its disk, in the service $normal"
         ;;
     esac

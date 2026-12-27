@@ -31,8 +31,9 @@ Type=exec
 # runs. This renames the whole directory at once.
 ExecStartPre=+/usr/bin/mv -T /var/lib/tivisor/%i/saved /var/lib/tivisor/%i/restored
 ExecStartPre=+/usr/bin/sync /var/lib/tivisor/%i
-# The variables come from the settings of the VM.
-ExecStart=/usr/local/bin/tivisor restore /var/lib/tivisor/%i/restored --api %t/tivisor/%i/api $TIVISOR_BOTH
+# The variables come from the settings of the VM. This one is optional.
+Environment=TIVISOR_OWNERSHIP=
+ExecStart=/usr/local/bin/tivisor restore /var/lib/tivisor/%i/restored --api %t/tivisor/%i/api $TIVISOR_BOTH $TIVISOR_OWNERSHIP
 # Do not give it the name `saved` again yourself. `tivisor-vm continue` does it, but only if the
 # guest has certainly not run.
 #

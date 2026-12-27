@@ -168,7 +168,7 @@ If the command itself was killed, and the VM is still there, save it again too, 
 ### Rules
 
 - **Never start or enable `tivisor-restore@` yourself, and do not change its `Restart=no`.** `systemctl restart` turns the VM off and does not start it again. The service first renames `saved` to `restored`, and each service refuses to start while `restored` exists. So the same data is never used twice, also if the host crashes.
-- **Do not add `ExecStartPost=`, `ExecStop=` or `ExecStopPost=` to the services.** `restored` only becomes `saved` again if the result of the service proves that the guest has not run: TiVisor has refused to restore the VM (exit codes 1 and 2), or systemd could not start it. An error in such a command looks the same.
+- **Do not add `ExecStartPost=`, `ExecStop=` or `ExecStopPost=` to `tivisor-restore@`,** also not through `vm.conf`, which both services use. `restored` only becomes `saved` again if the result of the service proves that the guest has not run: TiVisor has refused to restore the VM (exit codes 1 and 2), or systemd could not start it. An error in such a command looks the same.
 - **Before you install another version of TiVisor, continue the saved VMs.** If the format has changed, the new version refuses `saved`, and you need the version that has saved it. Also stop each VM that still runs with the old version, and start it again. Do not save it instead: it would be saved in the old format. [The README](../README.md#restoring-a-saved-vm) tells more about updates.
 - **Do not replace `saved` or `restored` by links.** The services refuse to start then.
 - Do not save to a `tmpfs` such as `/dev/shm`. Its content counts for `MemoryMax=` until you delete it, and the host kills the VM during the save.
@@ -230,7 +230,24 @@ The largest VM in the measurements had 16 GiB, so the last value is only calcula
   Wants=sys-subsystem-net-devices-vm1.device
   After=sys-subsystem-net-devices-vm1.device
   ```
+- **An ownership record:** see [below](#ownership-record).
 - **Arguments with spaces** need single quotes: `--cmdline 'console=ttyS0 root=/dev/vda'`. Write `%%` for `%`.
+
+## Ownership record
+
+The two services never run the same VM at once, and never use the same saved data twice. An [ownership record](../README.md#preventing-that-a-vm-runs-twice) also protects against your own commands, for example `tivisor restore` with a copy of the saved data, if they use the same record. It is optional. If the VM is saved, continue it first. Then stop it, and create the record:
+
+```sh
+sudo -u tivisor-vm1 tivisor ownership create /var/lib/tivisor/vm1/ownership
+```
+
+In `vm.conf`, remove the `#` before `Environment="TIVISOR_OWNERSHIP=` and `ReadWritePaths=/var/lib/tivisor/%i/ownership`, and run `sudo systemctl daemon-reload`. The commands on this page stay the same. What changes:
+
+- **Always use `sudo tivisor-vm start-from-disk` to give up a saved VM.** `tivisor@vm1` refuses to start without it, also if you have moved `saved` yourself. This command gives the saved VM up in the record too, for this one start. Never write `rolled-back` into `vm.conf`: the record would not protect anything any more.
+- After a crash of the host or of TiVisor, `tivisor@vm1` starts with a warning in the journal. A saved VM from before the crash can perhaps not be continued any more, because nobody knows whether it has run after the save. `sudo tivisor-vm continue vm1` tells it. [The README](../README.md#preventing-that-a-vm-runs-twice) describes what is still possible.
+- Do not change the path of the record, because `start-from-disk` always uses this one. If the host gets another machine ID, both services refuse the VM. First read in [the README](../README.md#preventing-that-a-vm-runs-twice) when you can use a new record, and what that means for a saved VM. Then stop the VM, give the directory `ownership` another name, and create it again with the same command.
+- The end of a VM can take 5 seconds longer. `TimeoutStopSec=90` is still enough.
+- **Do not let anything continue a saved VM automatically,** also not with a record.
 
 ## The output of the guest
 
@@ -253,6 +270,7 @@ LogNamespace=tivisor-%i
 - a saved VM when the host restarts, a crash of the host at the start of a restore, failed restores, and a restored VM that is killed
 - `tivisor-vm` twice, at once, killed, or at the wrong time: for example, to continue a VM that runs, whose restore has failed, or that was saved again while the old data was still there
 - links instead of the saved data, and `/var/lib/tivisor` on a file system that is not mounted later
+- an ownership record: save, continue, a second restore of the same data, a start after a crash of the host, and a saved VM that is given up
 - a block device, a network interface, and a journal for each VM, also for a restore that fails
 
 `cargo test` runs `tivisor-vm` with programs that only imitate systemd and `tivisor`. It kills it before and after each step, and tries it in all states of the VM and its data.

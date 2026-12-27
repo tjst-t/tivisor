@@ -26,6 +26,8 @@ const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/syst
 ///
 /// Each call counts, except for those that only read. The file `kill` has the number of the call
 /// that kills the script and everything it has started, before or after the call has its effect.
+///
+/// The file `record` is the ownership record of the VM, if it has one: `saved`, or `used`.
 const PROGRAMS: &str = r##"#!/bin/sh
 set -eu
 root=@ROOT@
@@ -54,8 +56,12 @@ set_unit() {
     echo "$3" >"units/$1.Result"
     echo "$4" >"units/$1.ExecMainStatus"
 }
+has_record() {
+    [ -e record ]
+}
 # The guest runs, and changes its disk.
 run_guest() {
+    ! has_record || echo used >record
     echo running >vm
     echo $(($(cat disk) + 1)) >disk
 }
@@ -88,6 +94,17 @@ start() {
     echo "$(cat calls)" >"units/$unit.InvocationID"
     [ "$unit" = tivisor@vm1 ] || mv -T vms/vm1/saved vms/vm1/restored
     result=$(cat start)
+    # What the record refuses.
+    if has_record && [ "$result" = runs ]; then
+        if [ "$unit" != tivisor@vm1 ]; then
+            [ "$(cat record)" = saved ] || result=1
+        elif [ -e locks/vm1.from-disk ]; then
+            echo "TIVISOR_OWNERSHIP=--ownership $root/vms/vm1/ownership --ownership-claim rolled-back" |
+                cmp - locks/vm1.from-disk || result=2
+        elif [ "$(cat record)" = saved ]; then
+            result=1
+        fi
+    fi
     case $result in
     runs | ends)
         [ "$unit" = tivisor@vm1 ] || [ "$(cat vms/vm1/restored/state)" = "$(cat disk)" ] || touch corrupted
@@ -108,12 +125,21 @@ systemctl)
     case $1 in
     show)
         case $2 in
+        --property=Environment)
+            echo "TIVISOR_BOTH=--disk disk.raw"
+            if has_record; then
+                echo "TIVISOR_OWNERSHIP=--ownership DIR --ownership-claim continues"
+            else
+                echo "TIVISOR_OWNERSHIP="
+            fi
+            ;;
         --property=ActiveState) [ -s "units/$4.ActiveState" ] || echo inactive ;;
         esac
         get "$4" "${2#--property=}"
         ;;
     start)
         begin
+        [ ! -e signal-start ] || { rm signal-start; kill -INT 0; }
         code=0
         start "$2" || code=$?
         end
@@ -161,6 +187,7 @@ tivisor)
         end
         [ "$code" = 0 ] || exit "$code"
         begin
+        ! has_record || echo saved >record
         # The process of the VM can need a moment more than this command.
         if [ -e slow ]; then (/usr/bin/sleep 0.3; end_vm) >/dev/null 2>&1 & else end_vm; fi
         end
@@ -422,6 +449,11 @@ impl Host {
                 self.set(&format!("units/{unit}.Result"), "signal");
             }
         }
+    }
+
+    /// Whether the next start would give up saved data.
+    fn claims_a_rollback(&self) -> bool {
+        self.path("locks/vm1.from-disk").exists()
     }
 
     fn is_corrupted(&self) -> bool {
@@ -698,6 +730,47 @@ fn nobody_reads_the_messages() {
         }
         child.wait().unwrap();
         assert_eq!(host.places(), ["old-saved"], "{signal:?}");
+    }
+}
+
+/// The record refuses a normal start of a saved VM. Only `start-from-disk` gives the data up, for one
+/// start.
+#[test]
+fn a_vm_with_an_ownership_record() {
+    let host = Host::new();
+    host.set("record", "used");
+    host.start_vm();
+    host.check("save", 0, "");
+    fs::rename(host.file("saved"), host.file("old-0-saved")).unwrap();
+    host.start_vm();
+    assert!(host.active().is_empty());
+    host.check("start-from-disk", 0, "the VM vm1 starts from its disk");
+    assert_eq!(host.active(), ["tivisor@vm1"]);
+    assert!(!host.claims_a_rollback());
+
+    // Ctrl-C comes too late to stop it.
+    host.check("save", 0, "");
+    host.set("signal-start", "");
+    host.check("start-from-disk", 0, "the VM vm1 starts from its disk");
+    assert_eq!(host.active(), ["tivisor@vm1"]);
+    assert!(!host.claims_a_rollback());
+
+    // Without a start, it does not claim anything either.
+    host.check("start-from-disk", 0, "runs already");
+    assert!(!host.claims_a_rollback());
+    host.check("save", 0, "");
+    host.set("start", "203");
+    host.check("start-from-disk", 0, "");
+    assert!(!host.claims_a_rollback());
+    fs::remove_file(host.file("vm")).unwrap();
+    host.check("start-from-disk", 1, "could not start");
+    assert!(!host.claims_a_rollback());
+
+    // A command that was killed has left it. Each command corrects that.
+    for command in ["save", "continue", "remove"] {
+        host.set("locks/vm1.from-disk", "");
+        host.run(&[command, "vm1"]);
+        assert!(!host.claims_a_rollback(), "{command}");
     }
 }
 
@@ -1100,8 +1173,16 @@ fn killed_at_every_step() {
         loop {
             step += 1;
             let mut was_killed = false;
-            for when in ["before", "after"] {
+            for (when, has_record) in [
+                ("before", false),
+                ("after", false),
+                ("before", true),
+                ("after", true),
+            ] {
                 let host = Host::new();
+                if has_record {
+                    host.set("record", "used");
+                }
                 host.start_vm();
                 // With old data of a restore.
                 host.check("save", 0, "");
@@ -1133,6 +1214,8 @@ fn killed_at_every_step() {
                     host.check("continue", 0, "the saved VM is back");
                 }
                 assert!(!host.is_corrupted(), "{what}");
+                assert_eq!(host.active().len(), 1, "{what}");
+                assert!(!host.claims_a_rollback(), "{what}");
                 let left = host.places();
                 let is_done = |name| !left.iter().any(|place| place == name);
                 assert!(

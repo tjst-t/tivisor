@@ -586,6 +586,7 @@ def commands():
 SETUP = "tivisor-vm create"
 REMOVE = "tivisor-vm remove"
 SAVE = "tivisor-vm save"
+OWNERSHIP = "tivisor ownership create"
 CONTINUE = "tivisor-vm continue"
 FROM_DISK = "tivisor-vm start-from-disk"
 UDEV = "udevadm trigger"
@@ -732,6 +733,8 @@ def restore_fails():
     not_restored("the names cannot be stored")
     debian.remove("zz-sync.conf")
 
+    ownership_begins()
+
     say("== the host crashes between the new name and the start of TiVisor")
     debian.add("zz-wait.conf", "[Service]\nExecStartPre=/bin/sleep 1000\n")
     # From here on, only the service itself writes the names to the disk.
@@ -746,6 +749,97 @@ def restore_fails():
     Path("/proc/sysrq-trigger").write_text("b")
     time.sleep(60)
     check("the host crashed", False)
+
+
+def record(unit):
+    """What the service has said since its last start."""
+    return run("journalctl", "-o", "cat", "--no-pager",
+               f"_SYSTEMD_INVOCATION_ID={show(unit, 'InvocationID')}").stdout
+
+
+UNCLEAN = "was not stopped properly"
+NEW_ID = "the VM gets a new VM Generation ID"
+
+
+def ownership_begins():
+    say("== an ownership record")
+    code, text = follow(small, OWNERSHIP)
+    check("the documented command", code == 0 and (small.directory / "ownership").is_dir(), text)
+    text = (small.settings / "vm.conf").read_text()
+    new, count = re.subn(r'(?m)^#(Environment="TIVISOR_OWNERSHIP=|ReadWritePaths=.*/ownership$)', r"\1", text)
+    assert count == 2, text
+    (STATE / "without-record").write_text(text)
+    small.add("vm.conf", new)
+    must("systemctl", "start", small.unit)
+    check("the VM starts", wait(lambda: "running" in small.command("status").stdout, 60), small.why())
+    check("without a warning", UNCLEAN not in record(small.unit) and NEW_ID not in record(small.unit),
+          record(small.unit))
+    # The host crashes now, see the caller.
+
+
+def ownership():
+    say("== an ownership record, after a crash of the host")
+    once = Path("/run/tivisor-vm/small.from-disk")
+
+    def runs(unit):
+        return wait(lambda: re.search(r"(?m)^State: +running$", small.command("status").stdout), 60) \
+            and state(unit) == "active"
+
+    must("systemctl", "start", small.unit)
+    check("a normal start, with a warning", runs(small.unit) and UNCLEAN in record(small.unit),
+          small.why())
+    code, text = follow(small, SAVE)
+    check("save", code == 0, text, small.why())
+    copy = small.directory / "copy"
+    must("cp", "-a", str(small.directory / "saved"), str(copy))
+    code, text = follow(small, CONTINUE)
+    check("continue", code == 0 and runs(small.restore), text, small.why())
+    code, text = follow(small, "sudo systemctl stop")
+    check("stop", code == 0 and wait_end(small.restore), text)
+    # Only the record can notice this.
+    copy.rename(small.directory / "saved")
+    code, text = follow(small, CONTINUE)
+    check("the same data are refused a second time", code == 1 and "has not run" in text
+          and "do not have the last state" in text and places(small).count("saved") == 1, text)
+
+    code, text = follow(small, FROM_DISK)
+    check("a start from the disk", code == 0 and runs(small.unit) and not once.exists(), text, small.why())
+    check("which gives the saved VM up", NEW_ID in record(small.unit), record(small.unit))
+    code, text = follow(small, SAVE)
+    check("save", code == 0, text, small.why())
+    # As if the command was killed after this.
+    (small.directory / "saved").rename(small.directory / "old-20260101-000000-saved")
+    start(small.unit)
+    wait_end(small.unit)
+    check("a normal start does not give it up", state(small.unit) == "failed"
+          and "rolled-back" in record(small.unit), record(small.unit))
+    small.add("zz-restart.conf", "[Service]\nRestart=on-failure\n")
+    code, text = follow(small, FROM_DISK)
+    check("the same command does", code == 0 and runs(small.unit) and not once.exists()
+          and NEW_ID in record(small.unit), text, small.why())
+    before = show(small.unit, "InvocationID")
+    # As if the command was killed before it could delete this.
+    once.write_text(f"TIVISOR_OWNERSHIP=--ownership {small.directory}/ownership"
+                    " --ownership-claim rolled-back\n")
+    must("systemctl", "kill", "--signal=KILL", small.unit)
+    check("a restart by systemd after it", wait(
+        lambda: show(small.unit, "InvocationID") != before, 30) and runs(small.unit), small.why())
+    check("does not claim it again, and warns", NEW_ID not in record(small.unit)
+          and UNCLEAN in record(small.unit), record(small.unit))
+    small.remove("zz-restart.conf")
+    must("systemctl", "kill", "--signal=KILL", small.unit)
+    wait_end(small.unit)
+    code, text = follow(small, FROM_DISK)
+    check("a start from the disk after a crash also warns", code == 0 and runs(small.unit)
+          and UNCLEAN in record(small.unit), text, record(small.unit))
+    must("systemctl", "stop", small.unit)
+    must("systemctl", "start", small.unit)
+    check("a normal start after it", runs(small.unit) and UNCLEAN not in record(small.unit)
+          and NEW_ID not in record(small.unit), record(small.unit))
+    must("systemctl", "stop", small.unit)
+    small.add("vm.conf", (STATE / "without-record").read_text())
+    shutil.rmtree(small.directory / "ownership")
+    delete_old(small)
 
 
 def restore():
@@ -1250,13 +1344,17 @@ def others():
         must("systemctl", "stop", small.unit)
     small.record(f"StandardOutput=append:{small.log}")
 
+    text = run("journalctl", "--no-pager", "-o", "cat").stdout
+    check("no warning about a variable", "unset environment variable" not in text,
+          [line for line in text.splitlines() if "unset environment" in line][:3])
+
     say("== the two units have the same settings")
     texts = []
     for name in ("tivisor@.service", "tivisor-restore@.service"):
         text = (SOURCE / name).read_text().split("[Service]")[1].split("[Install]")[0]
         text = text.replace("\\\n", "")
         lines = [line for line in text.splitlines() if line and line[0] not in "# "]
-        texts.append([line for line in lines if not line.startswith("Exec")])
+        texts.append([line for line in lines if not line.startswith(("Exec", "EnvironmentFile="))])
     check("the same, except for the commands", texts[0] == texts[1], texts)
 
 
@@ -1319,7 +1417,7 @@ def wrong_place():
 PHASES = [
     [install, restrictions, normal, limits, save_and_leave],
     [restore_fails],
-    [restore, guide, others, links, wrong_place],
+    [ownership, restore, guide, others, links, wrong_place],
 ]
 
 

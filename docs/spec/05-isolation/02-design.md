@@ -342,7 +342,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 - `restored` がある間は、どちらのサービスも起動を拒否する。
   - `tivisor@` が断るのは、復元に失敗したままホストを再起動しても、ディスクが変わらず、保存データを使える状態を保つためである。
   - `tivisor-restore@` が断るのは、`systemctl show` の値を、いまある `restored` を使った起動の結果のままに保つためである。断らずに改名で失敗させると、値が「TiVisor を起動できなかった」に変わり、すでに動いた古い `restored` を、使ってよいと誤って判断する。`AssertPathExists=` で断られた起動は、値を変えない（確かめた）。
-- `restored` を `saved` に戻してよいのは、ゲストが動いていないと分かるとき（終了コードが 1 か 2、または systemd が `tivisor` を起動できなかったとき）だけである。ログではなく、`systemctl show` の `ActiveState`、`Result`、`ExecMainStatus` で判断する。`LogNamespace=` を使うと、systemd のログと TiVisor のログが分かれ、ゲストも同じログに好きな文を書けるためである。サービスは自分では戻さない。`ExecStartPost=`、`ExecStop=`、`ExecStopPost=` を足すと、その失敗が同じ値になるので、足さない。
+- `restored` を `saved` に戻してよいのは、ゲストが動いていないと分かるとき（終了コードが 1 か 2、または systemd が `tivisor` を起動できなかったとき）だけである。ログではなく、`systemctl show` の `ActiveState`、`Result`、`ExecMainStatus` で判断する。`LogNamespace=` を使うと、systemd のログと TiVisor のログが分かれ、ゲストも同じログに好きな文を書けるためである。サービスは自分では戻さない。`ExecStartPost=`、`ExecStop=`、`ExecStopPost=` を `tivisor-restore@` に足すと、その失敗が同じ値になるので、足さない。
 - `restored` がなく `saved` だけなら、そのまま復元できる。`tivisor` は、改名と `sync` の両方が成功した後にだけ起動するので、改名が残っていなければ、ゲストは動いていない。
 - `saved` と `restored` の両方があれば、`saved` が新しい（VM が動かないと作れない）。
 - `saved` か `restored` がシンボリックリンクなら、どちらのサービスも起動を拒否する（`AssertPathIsSymbolicLink=!`）。`AssertPathExists=` はリンクの先を調べるので、先のファイルシステムがマウントされていないと、保存した VM があることに気付けない。
@@ -380,6 +380,11 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 - **ディスクから起動：** `tivisor@` が起動を断ったときは、先に「続きから再開」を案内し、それがディスクからの起動を示したときだけ、これを案内する。ディスクからの起動は、ゲストが動いていてもいなくても安全である。
 - **一時停止の解除（`resume`）：** `saved` があれば、先に別の名前に移す。動き出すと、`saved` がディスクと合わなくなるためである。このとき、VM が使用できると確かめられなければ、何も変えずに断る。VM がなければ `saved` は最新の可能性があり、状態を読めないまま再開すると古い `saved` が残るためである。
 - **残る限界：** 保存が強制終了された後、利用者がスクリプトではなく `tivisor resume` を直接使って VM を動かすと、古い `saved` が残る。その VM が終わった後の `continue` は、`saved` が古いことに気付けず、見つけられるのはディスクの内容の比較だけになる。また、`tivisor-restore@` を直接起動すると、スクリプトのロックが効かない。どちらも、使い方で、しないように書く。
+- **実行権の記録（[実行権の記録](../03-firmware-boot/04-ownership-record.md)の 5 章、#278）：** 使うかは利用者が選ぶ。`vm.conf` の 2 行を有効にすると、変数 `TIVISOR_OWNERSHIP` で、2 つのサービスが `--ownership` と `--ownership-claim continues` を渡す。記録は `/var/lib/tivisor/<名前>/ownership` に固定する。
+  - 保存した VM をあきらめて起動するときだけ、申告を `rolled-back` にする必要がある。設定に書くと保護が効かなくなるので、`start-from-disk` が 1 回だけ付ける。`/run/tivisor-vm/<名前>.from-disk` に書き、`tivisor@` が `EnvironmentFile=` で読む。このディレクトリは root だけが入れるので、乗っ取られた VMM は書けない。
+  - ファイルは、`systemctl start` が成功しても失敗しても、戻った後に消す。`Type=exec` では、このとき systemd はもう読み終えている。その間に強制終了されて残っても、`tivisor@` の `ExecStopPost=` が、VM が終わったときに消す。このため、`Restart=` による起動を含め、次の起動では使われない。サービスが始まる前に強制終了されたときは、次に VM を変える `tivisor-vm` の操作の最初か、ホストの再起動で消える。それより前に `systemctl start tivisor@` を直接実行すると、その 1 回だけは `rolled-back` になる。`saved` か `restored` があればサービスが断るので、保護が弱くなるのは、保存データを別の場所に移していたときだけである。
+  - 記録の状態は調べず、いつも `rolled-back` を渡す。記録に保存データの ID がないときに変わるのは、VM Generation ID が新しくなることだけである。異常終了の後の警告と、ほかのホストの記録の拒否は、`continues` と同じように出る（[判定](../03-firmware-boot/04-ownership-record.md)の 4.2）。保存する変数や TPM を足すときは、巻き戻しの検出が弱くならないかを見直す。
+  - 記録のパスは変えられない。`start-from-disk` が、設定の文字列を解釈せずに、いつも同じパスを渡すためである。新しい記録が要るときは、古いディレクトリの名前を変えて、同じパスに作り直す。
 - 既にある VM を別のファイルシステムに移す手順は載せない。大きいファイルシステムを使うときは、最初の VM を作る前に `/var/lib/tivisor` にマウントする。
 
 スクリプトだけのテストは `tests/systemd_script.rs` にある。KVM も root も要らず、`cargo test` で実行される。systemd と `tivisor` の代わりをするプログラムを使い、上の表のすべての組み合わせと、すべてのステップの前後での強制終了を調べる。

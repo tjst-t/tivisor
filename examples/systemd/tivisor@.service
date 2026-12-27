@@ -32,8 +32,14 @@ AssertPathExists=/etc/systemd/system/%n.d/vm.conf
 
 [Service]
 Type=exec
-# The variables come from the settings of the VM.
-ExecStart=/usr/local/bin/tivisor run --api %t/tivisor/%i/api $TIVISOR_RUN $TIVISOR_BOTH
+# The variables come from the settings of the VM. This one is optional.
+Environment=TIVISOR_OWNERSHIP=
+ExecStart=/usr/local/bin/tivisor run --api %t/tivisor/%i/api $TIVISOR_RUN $TIVISOR_BOTH $TIVISOR_OWNERSHIP
+# `tivisor-vm start-from-disk` writes this for one start of a VM with an ownership record, and only
+# root can do that. It replaces TIVISOR_OWNERSHIP of the settings.
+EnvironmentFile=-/run/tivisor-vm/%i.from-disk
+# Also if that command was killed, no later start uses it.
+ExecStopPost=+/usr/bin/rm -f /run/tivisor-vm/%i.from-disk
 # Never start again by itself. A restart by the guest does not end the process.
 Restart=no
 # SIGINT and SIGTERM have ended the VM.
