@@ -169,9 +169,14 @@ impl LapicState {
 
     /// Whether the timer counts now, in a mode without the TSC.
     fn counts(&self) -> bool {
+        self.has_count() && self.timer().remaining != 0
+    }
+
+    /// Whether the guest has started the timer in a mode that counts. It can also have ended.
+    fn has_count(&self) -> bool {
         let timer = self.timer();
         let has_count = matches!(timer.mode, Some(TimerMode::OneShot | TimerMode::Periodic));
-        has_count && timer.initial != 0 && timer.remaining != 0
+        has_count && timer.initial != 0
     }
 
     /// Makes the timer, and the TSC deadline of the vCPU, what they were at the moment of the
@@ -295,9 +300,10 @@ impl LapicState {
             state.set_register(TIMER_CURRENT, 0);
             state.set_register(PROCESSOR_PRIORITY, 0);
         }
-        // The timer can end at any moment, and request its interrupt. With a deadline, it
-        // does not run yet.
-        let can_end = !timer.masked && !given.uses_tsc_deadline();
+        // The timer can end at any moment, and request its interrupt. This is also so if nothing
+        // is left: KVM starts it again when it gets the registers, and it ends at once (S-T3).
+        // Without an initial count, it never ends. With a deadline, it does not run yet.
+        let can_end = !timer.masked && given.has_count();
         if can_end && self.is_requested(timer.vector) {
             self.set_requested(timer.vector, given.is_requested(timer.vector));
             // The new request is edge-triggered, which clears the bit of an older one. That one
@@ -391,6 +397,7 @@ mod tests {
         let state = |timer, changes: &[(usize, u32)]| {
             let mut state = LapicState::from_bytes([0; 1024]);
             state.set_register(0x320, timer);
+            state.set_register(0x380, 9);
             for (register, value) in changes {
                 state.set_register(*register, *value);
             }
@@ -419,16 +426,32 @@ mod tests {
         assert!(!state(TIMER, &[LEVEL]).has_kept(&state(TIMER, &waits)));
         assert!(!state(TIMER, &[]).has_kept(&state(TIMER, &waits)));
         assert!(!state(TIMER, &waits).has_kept(&state(TIMER, &[REQUEST])));
+        // It does not matter how much is left.
+        for left in [0, 5] {
+            let left = (0x390, left);
+            assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[left])));
+            assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST, LEVEL, left])));
+        }
         // This is only so for the vector of the timer, and only if it runs.
-        for timer in [TIMER + 1, TIMER | LVT_MASKED, TIMER | 0b10 << 17] {
+        const RESERVED: u32 = 0b11 << 17;
+        let others = [TIMER | LVT_MASKED, TIMER | 0b10 << 17, TIMER | RESERVED];
+        for timer in others.into_iter().chain([TIMER + 1]) {
             assert!(!state(timer, &[REQUEST]).has_kept(&state(timer, &waits)));
             assert!(state(timer, &waits).has_kept(&state(timer, &waits)));
         }
         // A request must not get lost, and a timer that does not run cannot add one.
         assert!(!given.has_kept(&state(TIMER, &[REQUEST])));
         assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST])));
-        for timer in [TIMER | LVT_MASKED, TIMER | 0b10 << 17] {
+        for timer in others {
             assert!(!state(timer, &[REQUEST]).has_kept(&state(timer, &[])));
+        }
+        // Without an initial count, it does not run either.
+        const STOPPED: (usize, u32) = (0x380, 0);
+        for timer in [TIMER, TIMER | 0b01 << 17] {
+            let now = state(timer, &[STOPPED, REQUEST]);
+            assert!(!now.has_kept(&state(timer, &[STOPPED])));
+            assert!(!now.has_kept(&state(timer, &[STOPPED, REQUEST, LEVEL])));
+            assert!(now.has_kept(&now));
         }
     }
 
