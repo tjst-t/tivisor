@@ -204,9 +204,10 @@ fn exists(path: &Path, name: &str) -> String {
         PARTIAL_STATE | PARTIAL_RAM => format!(
             "{place:?} exists. It is from another save, which still runs or was interrupted. It can \
              contain keys and passwords of the guest\n\
-             hint: use a new directory. If the VM of that other save still runs or is paused, delete \
-             the file when no save uses it any more. If that VM has ended, keep the file: it can be \
-             complete, and then nothing else has the memory of the guest\n{}",
+             hint: use a new directory. If the VM of that other save still runs or is paused, wait until \
+             no save uses the file any more, save that VM again to a new directory, and delete the file \
+             when that has succeeded. If that VM has ended or failed, keep the file: it can be complete, \
+             and then nothing else has the memory of the guest\n{}",
             use_unknown_files()
         ),
         _ => format!(

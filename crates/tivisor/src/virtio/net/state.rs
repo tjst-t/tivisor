@@ -13,7 +13,7 @@ use super::{
     guest_offloads, is_up,
 };
 use crate::device_state::InvalidState;
-use crate::pci::DeviceNotRestored;
+use crate::pci::{DeviceNotRestored, Property};
 use crate::saved::format::record;
 
 /// The state of a network interface that is neither in the registers, nor in the queues, nor in
@@ -110,8 +110,8 @@ impl Nic {
             bytes.join(":")
         };
         let saved_address = address(&config[..CONFIG_STATUS]);
-        same("the MAC address", &saved_address, &address(&options.mac))?;
-        same("the MTU", &number(config, CONFIG_MTU), &options.mtu)?;
+        same(Property::MacAddress, &saved_address, &address(&options.mac))?;
+        same(Property::Mtu, &number(config, CONFIG_MTU), &options.mtu)?;
         // A guest keeps the features that it has been offered. So this interface may have more, but
         // not fewer. Those that do not belong to the interface are checked with the registers.
         let saved = registers.offered_features & !COMMON_FEATURES;

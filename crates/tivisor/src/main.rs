@@ -242,8 +242,8 @@ use the saved VM with these disks after the VM has run again. If it has done tha
 already, there is a warning. If the save fails, the VM is as before.
 The files contain all of the memory of the guest, also its keys and passwords. Until they are
 complete, their names end with .partial. If save is killed, such files stay, and the VM can be
-paused. Delete them only if that VM still runs or is paused. If it has ended, they can be its only
-data. The next save into this directory tells how to use them.
+paused. Delete them only when another save of the same VM has succeeded. If the VM has ended, they
+can be its only data. The next save into this directory tells how to use them.
 The first SIGHUP, SIGINT or SIGTERM cancels the save. If the save is faster, the files stay. The next
 signal ends the command without waiting, except for the same one within a second.
 

@@ -1493,7 +1493,7 @@ mod tests {
     use tivisor::clock::GuestTime;
     use tivisor::device_state::InvalidState;
     use tivisor::msix::WrongVectorCount;
-    use tivisor::pci::{DeviceItem, DeviceNotRestored, PciNotRestored};
+    use tivisor::pci::{DeviceItem, DeviceNotRestored, PciNotRestored, Property};
     use tivisor::restore::VmNotRestored;
     use tivisor::vm::HiddenFeature;
 
@@ -1881,6 +1881,21 @@ mod tests {
         }
         let other = PciNotRestored::MissingDevice { slot: 2 };
         assert!(advice(other).unwrap().starts_with("give the same"));
+        // After a failed flush, the right disks can be refused too.
+        for (flush_had_failed, start) in [
+            (false, "the disks can be in another order"),
+            (true, "first check the order of the disks"),
+        ] {
+            let hint = advice(PciNotRestored::Device {
+                slot: FIRST_DISK_SLOT,
+                error: DeviceNotRestored::OtherContent {
+                    compared: 2,
+                    different: 1,
+                    flush_had_failed,
+                },
+            });
+            assert!(hint.unwrap().starts_with(start));
+        }
         // Only what the arguments can change is about them.
         for slot in [RNG_SLOT, FIRST_DISK_SLOT] {
             let device = |error| advice(PciNotRestored::Device { slot, error });
@@ -1912,16 +1927,29 @@ mod tests {
                 assert!(hint.unwrap().starts_with("use the version"));
             }
         }
-        let differs = PciNotRestored::Device {
-            slot: FIRST_DISK_SLOT,
-            error: DeviceNotRestored::Differs {
-                device: "disk",
-                property: "the size",
-                saved: "1".into(),
-                new: "2".into(),
-            },
-        };
-        assert!(advice(differs).unwrap().starts_with("give the same"));
+        for (property, start) in [
+            (Property::Size, "give the same"),
+            (Property::Access, "give the same"),
+            (Property::MacAddress, "give the same"),
+            (Property::Mtu, "first check that this is the right tap"),
+            (Property::LogicalBlock, "use the version"),
+            (Property::PhysicalBlock, "use the version"),
+            (Property::OptimalIo, "use the version"),
+            (Property::Discard, "use the version"),
+            (Property::Identifier, "use the version"),
+        ] {
+            let differs = PciNotRestored::Device {
+                slot: FIRST_DISK_SLOT,
+                error: DeviceNotRestored::Differs {
+                    device: "disk",
+                    property,
+                    saved: "1".into(),
+                    new: "2".into(),
+                },
+            };
+            let hint = advice(differs).unwrap();
+            assert!(hint.starts_with(start), "{property}: {hint}");
+        }
     }
 
     /// Without --kernel, a VM with a kernel is only recognized later, and can have 30 devices. None of

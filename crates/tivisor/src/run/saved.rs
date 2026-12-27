@@ -9,7 +9,7 @@ use tivisor::clock::{ClockError, GuestTime, LONG_STOP};
 use tivisor::host::Host;
 use tivisor::linux::BootError;
 use tivisor::machine::MachineError;
-use tivisor::pci::{DeviceNotRestored, PartlyRecorded, PciNotRestored, RecordedContent};
+use tivisor::pci::{DeviceNotRestored, PartlyRecorded, PciNotRestored, Property, RecordedContent};
 use tivisor::restore::{Restored, VmNotRestored};
 use tivisor::saved::{Configuration, DeviceKind, RamFileError, SavedState};
 use tivisor::vm::{RamAllocation, VmError};
@@ -353,12 +353,37 @@ fn advice(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> Optio
             "both files in the directory have to be from the same save"
         }
         VmNotRestored::Pci(PciNotRestored::Device {
+            error:
+                DeviceNotRestored::OtherContent {
+                    flush_had_failed: true,
+                    ..
+                },
+            ..
+        }) => {
+            "first check the order of the disks, and whether somebody has used this one after the \
+             save. If neither is the reason, the host has probably lost writes after the failed flush. \
+             Then only a copy of the disk that was made after the save, while the VM was paused, can \
+             still have them. Start the VM from its disks with tivisor run only if there is no such copy"
+        }
+        VmNotRestored::Pci(PciNotRestored::Device {
             error: DeviceNotRestored::OtherContent { .. },
             ..
         }) => {
             "the disks can be in another order than for the saved VM, or somebody has used this one \
              after the save. The saved VM can only continue with its disks as they were at the save, \
              or with copies from that time"
+        }
+        VmNotRestored::Pci(PciNotRestored::Device {
+            error:
+                DeviceNotRestored::Differs {
+                    property: Property::Mtu,
+                    ..
+                },
+            ..
+        }) => {
+            "first check that this is the right tap, because another one can be in another network. \
+             The MTU is the one of the tap: if the tap is right, set it to the value of the saved VM, \
+             for example with ip link set TAP mtu NUMBER"
         }
         // The host or damaged data are the reason, not the arguments or the version.
         VmNotRestored::Pci(
@@ -378,12 +403,22 @@ fn advice(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> Optio
         // The arguments cannot change these devices.
         error if slot_of(error).is_some_and(|slot| is_fixed_slot(slot, boot)) => VERSION_ADVICE,
         // Nor can they change these properties, which every device of the same kind has.
+        // For a disk they only choose the file and the access.
         VmNotRestored::Pci(
             PciNotRestored::OtherDevice { .. }
             | PciNotRestored::NotSaveable { .. }
             | PciNotRestored::Device {
                 error:
-                    DeviceNotRestored::OtherKind
+                    DeviceNotRestored::Differs {
+                        property:
+                            Property::LogicalBlock
+                            | Property::PhysicalBlock
+                            | Property::OptimalIo
+                            | Property::Discard
+                            | Property::Identifier,
+                        ..
+                    }
+                    | DeviceNotRestored::OtherKind
                     | DeviceNotRestored::Vectors(_)
                     | DeviceNotRestored::UnknownFeatures { .. },
                 ..

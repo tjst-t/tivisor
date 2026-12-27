@@ -11,7 +11,7 @@ use super::content::count_different;
 use super::pool::Buffer;
 use super::{Disk, DiskContent, ID_LEN, SECTOR, feature};
 use crate::device_state::InvalidState;
-use crate::pci::DeviceNotRestored;
+use crate::pci::{DeviceNotRestored, Property};
 use crate::pci_state::RecordedContent;
 use crate::saved::format::record;
 
@@ -98,7 +98,7 @@ impl Visible {
 }
 
 fn differs(
-    property: &'static str,
+    property: Property,
     saved: impl ToString,
     disk: impl ToString,
 ) -> Result<(), DeviceNotRestored> {
@@ -144,9 +144,9 @@ impl Disk {
         let saved = saved.ok_or(wrong("the size of the device configuration"))?;
 
         let bytes = |size: &dyn std::fmt::Display| format!("{size} bytes");
-        differs("the size", bytes(&saved.size), bytes(&own.size))?;
+        differs(Property::Size, bytes(&saved.size), bytes(&own.size))?;
         differs(
-            "the logical block",
+            Property::LogicalBlock,
             bytes(&saved.logical_block),
             bytes(&own.logical_block),
         )?;
@@ -154,16 +154,16 @@ impl Disk {
             let (exponent, count) = v.physical_block;
             format!("{count} logical blocks (2 to the power of {exponent})")
         };
-        differs("the physical block", physical(&saved), physical(&own))?;
+        differs(Property::PhysicalBlock, physical(&saved), physical(&own))?;
         let optimal = |v: &Visible| format!("{} logical blocks", v.optimal_io);
-        differs("the optimal length of I/O", optimal(&saved), optimal(&own))?;
+        differs(Property::OptimalIo, optimal(&saved), optimal(&own))?;
         let access = |v: &Visible| if v.read_only { "read-only" } else { "writable" };
-        differs("the access", access(&saved), access(&own))?;
+        differs(Property::Access, access(&saved), access(&own))?;
         let discard = |v: &Visible| if v.discard { "enabled" } else { "disabled" };
-        differs("the option for DISCARD", discard(&saved), discard(&own))?;
+        differs(Property::Discard, discard(&saved), discard(&own))?;
         let text = |id: &[u8]| format!("\"{}\"", id.escape_ascii());
         let own_id = self.0.options.id.as_bytes();
-        differs("the identifier", text(id), text(own_id))?;
+        differs(Property::Identifier, text(id), text(own_id))?;
         InvalidState::check(
             DEVICE,
             &[

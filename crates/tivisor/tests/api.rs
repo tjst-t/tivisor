@@ -1553,6 +1553,10 @@ fn copies_of_the_disks_are_doubtful_if_the_process_of_the_vm_does_not_answer() {
             ] {
                 assert_eq!(errors.contains(part), is_told, "{part}: {errors}");
             }
+            // Only if another process has answered.
+            let same_disks = "the VM that has the socket now can use the same disks";
+            let is_other = is_told && text == "OtherInstance";
+            assert_eq!(errors.contains(same_disks), is_other, "{errors}");
         }
     };
     let answers: [(Option<&str>, i32, &str, bool); 5] = [

@@ -331,7 +331,7 @@ const PAUSED: &str = "The VM is still paused.";
 
 /// What the VMM can tell about a VM after its save, if it is not certain that the VM stands still: the
 /// status, the job, and what the user learns.
-fn other_vms() -> [(Answer, Answer, &'static str); 9] {
+fn other_vms() -> [(Answer, Answer, &'static str); 12] {
     let changed = || succeeded().map(|job| job.replace("true", "false"));
     let silent = || succeeded().map(|job| job.replace("true", "null"));
     let same = || status("i-1", SUMMARY);
@@ -350,10 +350,23 @@ fn other_vms() -> [(Answer, Answer, &'static str); 9] {
         (
             status("i-1", &with_activity("resuming")),
             succeeded(),
-            "another operation",
+            "Another operation",
+        ),
+        // It has failed after the job was read, and its state does not show it yet.
+        (
+            status("i-1", &format!(r#"{SUMMARY},"error":"text""#)),
+            succeeded(),
+            has_continued,
+        ),
+        // It has continued after the job was read.
+        (status("i-1", &running), succeeded(), has_continued),
+        (
+            status("i-1", &SUMMARY.replace("paused\"", "failed\"")),
+            succeeded(),
+            has_continued,
         ),
         (
-            status("i-1", &with_activity("ending")),
+            status("i-1", &with_activity("shutting_down")),
             succeeded(),
             "The VM ends",
         ),
@@ -365,6 +378,8 @@ const MAY_HAVE_RUN: &str =
     "nobody can tell whether the VM has run after the save. Do not use its disks";
 const FROM_DISKS: &str = "from its original disks with tivisor run";
 const MAY_BE_OLD: &str = "warning: the VM can have run after the save. Then the files do not fit";
+/// Two VMs with the same disks destroy the data on them.
+const SAME_DISKS: &str = "warning: the VM that has the socket now can use the same disks";
 const SAVE_AGAIN: &str = "with the saved data. Save the VM again";
 
 /// Whether the VM does not know the save.
@@ -378,7 +393,7 @@ fn advice(text: &str, job: &Answer) -> Option<&'static str> {
     match text {
         _ if has_forgotten(job) => Some(SAVE_AGAIN),
         // The last one is no answer.
-        "Another process" | "is unknown" => Some(FROM_DISKS),
+        "Another process" | "is unknown" | "The VM ends" => Some(FROM_DISKS),
         _ => None,
     }
 }
@@ -418,9 +433,7 @@ fn later(first: Answer, later: Answer) -> Rule {
 /// nothing.
 #[test]
 fn a_vm_that_ends_during_the_look_at_it_is_not_called_paused() {
-    let ending = SUMMARY.replace("null", r#""ending""#);
     for (last, text) in [
-        (status("i-1", &ending), "The VM ends"),
         (status("i-2", SUMMARY), "Another process"),
         (None, "is unknown"),
     ] {
@@ -444,6 +457,99 @@ fn a_vm_that_ends_during_the_look_at_it_is_not_called_paused() {
         );
         assert!(!errors.contains(PAUSED), "{errors}");
         server.check_files(COMPLETE);
+    }
+}
+
+/// The process has failed, so its VM can still continue for a moment.
+fn failing_vm() -> Answer {
+    let ending = SUMMARY.replace("null", r#""ending""#);
+    status("i-1", &format!(r#"{ending},"error":"text""#))
+}
+
+/// A VM whose end is decided, in both ways to tell it.
+fn ending_vms() -> [Answer; 2] {
+    let ending = SUMMARY.replace("null", r#""ending""#);
+    let ended = SUMMARY.replace("paused\"", "ended\"");
+    [ending, ended].map(|summary| status("i-1", &summary))
+}
+
+/// The job tells before the end that the VM has done nothing, and then this.
+fn job_at_the_end(at_the_end: Answer) -> Rule {
+    Box::new(move |count| match count {
+        0 | 1 => succeeded(),
+        _ => at_the_end.clone(),
+    })
+}
+
+/// The saved data are the only memory of the guest then, so nobody may throw them away without a
+/// reason.
+#[test]
+fn a_vm_that_ends_is_asked_once_more_whether_it_has_run() {
+    let changed = succeeded().map(|job| job.replace("true", "false"));
+    let has_done_nothing = "The VM ends, and has done nothing since the save";
+    let has_continued = "has continued, was reset or has failed";
+    for ending in ending_vms() {
+        for (last, text) in [
+            (succeeded(), has_done_nothing),
+            (changed.clone(), has_continued),
+            (None, "warning: The VM ends\n"),
+        ] {
+            let is_unknown = last.is_none();
+            for arguments in [&[][..], &["--terminate"]] {
+                let server = Server::new(vec![
+                    ("GetStatus", later(status("i-1", SUMMARY), ending.clone())),
+                    ("GetJob", job_at_the_end(last.clone())),
+                    ("Terminate", Box::new(|_| error("Busy"))),
+                ]);
+                let (code, errors) = end(server.save(arguments));
+                let expected = if arguments.is_empty() { 0 } else { 3 };
+                assert_eq!(code, Some(expected), "{errors}");
+                assert_contains(&errors, &[text]);
+                for only_unknown in [
+                    MAY_HAVE_RUN,
+                    FROM_DISKS,
+                    "ends soon, so run it now:\ntivisor terminate --api ",
+                ] {
+                    assert_eq!(errors.contains(only_unknown), is_unknown, "{errors}");
+                }
+                if text == has_done_nothing {
+                    assert_contains(&errors, &["the saved data fit to its disks"]);
+                    assert!(!errors.contains("the VM was not ended"), "{errors}");
+                }
+                assert!(!errors.contains(PAUSED), "{errors}");
+                server.check_files(COMPLETE);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_vm_that_ends_is_not_always_known_to_have_done_nothing() {
+    for (ending, last, texts) in [
+        (
+            failing_vm(),
+            succeeded(),
+            [
+                "warning: The VM ends\n",
+                "so run it now:\ntivisor terminate",
+            ],
+        ),
+        (
+            ending_vms()[0].clone(),
+            error("OtherInstance"),
+            [SAME_DISKS, FROM_DISKS],
+        ),
+    ] {
+        let is_replaced = texts[0] == SAME_DISKS;
+        let server = Server::new(vec![
+            ("GetStatus", later(status("i-1", SUMMARY), ending)),
+            ("GetJob", job_at_the_end(last)),
+        ]);
+        let (code, errors) = end(server.save(&[]));
+        assert_eq!(code, Some(0), "{errors}");
+        assert_contains(&errors, &texts);
+        assert_contains(&errors, &[MAY_HAVE_RUN]);
+        assert_eq!(errors.contains("tivisor terminate"), !is_replaced);
     }
 }
 
@@ -471,6 +577,12 @@ fn a_vm_that_may_have_continued_is_not_called_paused() {
             assert_eq!(errors.contains(other), advice == Some(other), "{errors}");
         }
         assert!(!errors.contains(PAUSED), "{errors}");
+        let is_replaced = text == "Another process";
+        assert_eq!(errors.contains(SAME_DISKS), is_replaced, "{errors}");
+        // Only the process of the VM can still tell what the VM has done.
+        let command = "\ntivisor terminate --api ";
+        let can_tell = advice == Some(FROM_DISKS) && !is_replaced;
+        assert_eq!(errors.contains(command), can_tell, "{errors}");
         server.check_files(COMPLETE);
     }
 }
@@ -506,7 +618,7 @@ fn a_vm_that_is_not_ended_for_another_reason_is_described() {
             error("Busy"),
             status("i-1", &saving),
             succeeded(),
-            ["Busy", "another operation"],
+            ["Busy", "Another operation"],
         ),
     ] {
         let server = Server::new(vec![
@@ -587,12 +699,21 @@ fn the_shown_command_has_an_absolute_path() {
     let server = Server::new(vec![]);
     let socket = server.directory.socket();
     let name = socket.file_name().unwrap().to_str().unwrap();
-    let long = server.directory.0.join("l".repeat(100));
-    fs::create_dir(&long).unwrap();
     let above = format!("../{name}");
+    // So that the absolute path has 107 bytes, which is the limit of the kernel, and one more.
+    let rest = socket.as_os_str().len() + "/../".len();
+    let [longest, too_long] = [107, 108].map(|len| {
+        let directory = server.directory.0.join("l".repeat(len - rest));
+        fs::create_dir(&directory).unwrap();
+        directory
+    });
+    let shown = longest.join(&above);
+    assert_eq!(shown.as_os_str().len(), 107);
+    assert_eq!(too_long.join(&above).as_os_str().len(), 108);
     for (directory, given, shown) in [
         (&server.directory.0, name, socket.to_str().unwrap()),
-        (&long, &above, &above),
+        (&longest, &above, shown.to_str().unwrap()),
+        (&too_long, &above, &above),
     ] {
         let mut command = command(Path::new(given), Path::new("saved"), &[]);
         let (code, errors) = end(command.current_dir(directory).spawn().unwrap());
@@ -623,12 +744,12 @@ fn a_reset_before_the_vm_is_paused_does_not_matter() {
 /// does not matter that it is still there at the last look.
 #[test]
 fn complete_files_without_their_names_are_never_deleted() {
-    let run = |status_later: Answer, job_later: Answer| {
+    let run = |status_later: Answer, mut job_later: Rule| {
         let place = Arc::new(Mutex::new(PathBuf::new()));
         let path = Arc::clone(&place);
         let block = move |count: usize| {
             if count > 0 {
-                return job_later.clone();
+                return job_later(count);
             }
             // So the RAM gets its name, and then the state does not.
             fs::write(path.lock().unwrap().join("state"), "other").unwrap();
@@ -645,12 +766,15 @@ fn complete_files_without_their_names_are_never_deleted() {
     let paused = (status("i-1", SUMMARY), succeeded(), PAUSED);
     for (status_later, job_later, text) in iter::once(paused).chain(other_vms()) {
         let answer = job_later.clone();
-        let (server, command) = run(status_later, job_later);
+        let (server, command) = run(status_later, Box::new(move |_| job_later.clone()));
         let texts = [
             "which gives the files their names",
             PARTLY_RECORDED,
             "are complete and are not deleted",
-            "instance i-1 ",
+            match text {
+                "The VM ends" => "only when a restored VM has continued from them",
+                _ => "only when another save of the instance i-1 has succeeded",
+            },
             "move ram.partial to the name ram, and run sync ram .",
             "At the end, run sync .. there",
             "to a new directory on the same file system, and do all of this there",
@@ -661,16 +785,57 @@ fn complete_files_without_their_names_are_never_deleted() {
         assert_eq!(code, Some(4), "{errors}");
         assert_contains(&errors, &texts);
         assert_contains(&errors, &[text, "If sync fails, do not end the VM"]);
+        // Somebody could end the VM before it is saved again.
+        assert!(!errors.contains("runs or is paused"), "{errors}");
         let is_doubtful = advice(text, &answer).is_some();
         assert_eq!(errors.contains(MAY_BE_OLD), is_doubtful, "{errors}");
         let last = errors.lines().last().unwrap();
         let shows_the_end = last.starts_with("tivisor terminate --api ");
         // Without an answer, the VM can still be there.
-        let can_be_there = text == PAUSED || (text == "is unknown" && !has_forgotten(&answer));
+        let can_be_there = matches!(text, PAUSED | "The VM ends")
+            || (text == "is unknown" && !has_forgotten(&answer));
+        // A VM that has failed cannot be saved again.
+        let without_save = "If the VM cannot be saved again, only when a restored VM";
+        let is_changed = text.starts_with("has continued");
+        assert_eq!(errors.contains(without_save), is_changed, "{errors}");
+        assert_eq!(errors.contains(SAME_DISKS), text == "Another process");
         assert_eq!(shows_the_end, can_be_there, "{errors}");
         server.check_files(&["ram", "state", "state.partial"]);
         assert_eq!(fs::read(server.saved().join("state")).unwrap(), b"other");
         assert!(!server.was_called("Terminate"));
+    }
+
+    // It cannot be saved again, and its process does not wait until the files have their names.
+    for ending in ending_vms() {
+        for (last, texts) in [
+            (
+                succeeded(),
+                [
+                    "has done nothing since the save",
+                    "are the only data that have",
+                ],
+            ),
+            (None, [MAY_BE_OLD, "run this now, before"]),
+        ] {
+            let is_known = last.is_some();
+            let (server, command) = run(ending.clone(), job_at_the_end(last));
+            let (code, errors) = end(command);
+            assert_eq!(code, Some(4), "{errors}");
+            assert_contains(&errors, &["The VM ends", "cannot be saved again"]);
+            // There will be no other save.
+            assert_contains(
+                &errors,
+                &["only when a restored VM has continued from them"],
+            );
+            assert!(!errors.contains("another save of the instance"), "{errors}");
+            assert_contains(&errors, &texts);
+            assert_eq!(errors.contains(MAY_BE_OLD), !is_known, "{errors}");
+            assert!(!errors.contains("run this only when"), "{errors}");
+            let last = errors.lines().last().unwrap();
+            let shows_the_end = last.starts_with("tivisor terminate --api ");
+            assert_eq!(shows_the_end, !is_known, "{errors}");
+            server.check_files(&["ram", "state", "state.partial"]);
+        }
     }
 }
 
@@ -726,6 +891,16 @@ fn files_that_another_program_has_changed_are_not_called_complete() {
             succeeded().map(|job| job.replace(r#""vm_unchanged":true"#, r#""vm_unchanged":false"#)),
             "If it has failed, it cannot be saved any more: then keep what is left",
         ),
+        (
+            ending_vms()[0].clone(),
+            succeeded(),
+            "has done nothing since the save\ntivisor: hint: the VM cannot be saved again",
+        ),
+        (
+            failing_vm(),
+            succeeded(),
+            "The VM ends\ntivisor: hint: the VM cannot be saved again. Keep what is left",
+        ),
     ];
     for (status_later, job_later, text) in iter::once(paused).chain(others) {
         for (i, (change, left)) in changes.into_iter().enumerate() {
@@ -751,16 +926,24 @@ fn files_that_another_program_has_changed_are_not_called_complete() {
             let texts = [
                 "the saved data are not complete",
                 PARTLY_RECORDED,
-                "do not end the VM. Save it again to another directory",
-                "only when another save of the instance i-1 has succeeded",
+                match text.contains("the VM cannot be saved") {
+                    true => "only when a restored VM has continued from them",
+                    false => "only when another save of the instance i-1 has succeeded",
+                },
                 "is not deleted",
                 text,
             ];
             assert_contains(&errors, &texts);
+            let can_be_saved = !text.contains("the VM cannot be saved");
+            let save_again = "do not end the VM. Save it again to another directory";
+            assert_eq!(errors.contains(save_again), can_be_saved, "{errors}");
+            let is_replaced = text.starts_with("Another process");
+            assert_eq!(errors.contains(SAME_DISKS), is_replaced, "{errors}");
             // Another VM with this socket is not the right one.
             let condition = "if tivisor status shows the instance i-1, do not";
             assert_eq!(errors.contains(condition), text.starts_with("Another"));
-            assert_eq!(errors.contains(MAY_BE_OLD), text.starts_with("Another"));
+            let is_doubtful = text.starts_with("Another") || text.starts_with("The VM ends");
+            assert_eq!(errors.contains(MAY_BE_OLD), is_doubtful, "{errors}");
             let is_old = "the files of this save do not fit to its disks any more";
             assert_eq!(
                 errors.contains(is_old),
@@ -1018,6 +1201,9 @@ fn a_second_signal_ends_the_command_at_once() {
     // The old files can be the only data until then.
     let order = "save it again to a new directory, and delete these files when that has succeeded";
     assert_contains(&errors, &[order]);
+    let failed = "If the VM has failed, it cannot be saved again: then keep the files. Also keep them if \
+                  tivisor status shows another instance or finds none";
+    assert_contains(&errors, &[failed]);
     check_unknown_files(&errors);
     server.check_files(PARTIAL);
 }
@@ -1025,10 +1211,14 @@ fn a_second_signal_ends_the_command_at_once() {
 /// The files stay, because they can be complete.
 #[test]
 fn a_job_that_nobody_knows_any_more_has_no_result() {
-    for name in ["OtherInstance", "JobNotFound"] {
+    for (name, reason) in [
+        ("OtherInstance", "the process of the VM has ended"),
+        ("JobNotFound", "the VM does not know this save any more"),
+    ] {
         let server = Server::new(vec![("GetJob", Box::new(move |_| error(name)))]);
         let texts = [
             "nobody knows whether the VM was saved",
+            reason,
             "are not deleted",
             "instance i-1,",
         ];
@@ -1036,6 +1226,8 @@ fn a_job_that_nobody_knows_any_more_has_no_result() {
         assert_eq!(code, Some(4), "{errors}");
         assert_contains(&errors, &texts);
         check_unknown_files(&errors);
+        let is_replaced = name == "OtherInstance";
+        assert_eq!(errors.contains(SAME_DISKS), is_replaced, "{errors}");
         server.check_files(PARTIAL);
         assert!(!server.was_called("Terminate"));
     }
@@ -1114,6 +1306,12 @@ fn nothing_begins_with_a_wrong_vm_or_a_directory_that_is_used() {
         assert_eq!(code, Some(1), "{errors}");
         assert_contains(&errors, &["the VM was not saved: ", "exists"]);
         if name.ends_with(".partial") {
+            // It can be the only data of the guest, until another save has succeeded.
+            let texts = [
+                "save that VM again to a new directory, and delete the file when that has succeeded",
+                "If that VM has ended or failed, keep the file",
+            ];
+            assert_contains(&errors, &texts);
             check_unknown_files(&errors);
         }
         server.check_files(&[name]);

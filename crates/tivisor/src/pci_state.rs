@@ -162,7 +162,7 @@ pub enum DeviceNotRestored {
         /// What the new VM has at this place, for example a disk.
         device: &'static str,
         /// What differs.
-        property: &'static str,
+        property: Property,
         /// What it was when the VM was saved.
         saved: String,
         /// What the device of the new VM has.
@@ -191,6 +191,46 @@ pub enum DeviceNotRestored {
     Vectors(WrongVectorCount),
     /// The host cannot provide what the device needs.
     Host(String),
+}
+
+/// What a guest knows about its disk or network interface, and does not read again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Property {
+    /// How much the disk can hold.
+    Size,
+    /// The unit of all requests to the disk.
+    LogicalBlock,
+    /// The unit that the disk can write without reading first.
+    PhysicalBlock,
+    /// The optimal length of a request to the disk.
+    OptimalIo,
+    /// Whether the guest may write to the disk.
+    Access,
+    /// Whether the guest may discard blocks.
+    Discard,
+    /// The name of the disk for the guest.
+    Identifier,
+    /// The address of the network interface.
+    MacAddress,
+    /// The largest packet of the network interface.
+    Mtu,
+}
+
+impl fmt::Display for Property {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Size => "the size",
+            Self::LogicalBlock => "the logical block",
+            Self::PhysicalBlock => "the physical block",
+            Self::OptimalIo => "the optimal length of I/O",
+            Self::Access => "the access",
+            Self::Discard => "the option for DISCARD",
+            Self::Identifier => "the identifier",
+            Self::MacAddress => "the MAC address",
+            Self::Mtu => "the MTU",
+        })
+    }
 }
 
 impl fmt::Display for DeviceNotRestored {
@@ -250,7 +290,7 @@ impl DeviceNotRestored {
     /// Fails if a property that the guest knows is different now.
     pub(crate) fn check_same(
         device: &'static str,
-        property: &'static str,
+        property: Property,
         saved: impl ToString,
         new: impl ToString,
     ) -> Result<(), Self> {

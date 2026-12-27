@@ -1,6 +1,7 @@
 //! The commands for a VM that runs already.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,6 +25,9 @@ const UNLESS_REPEATED: &str = "unless this command succeeds when it is repeated,
 /// How the guest goes on if its process has ended, and nobody knows whether it has run after the save.
 pub const FROM_DISKS: &str =
     "start it from its original disks with tivisor run, not from the saved data";
+/// If another process has the socket. Two VMs with the same disks would destroy the data on them.
+pub const SAME_DISKS: &str = "the VM that has the socket now can use the same disks, for example because \
+                              it continues the saved VM. Check that before you start anything from them";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arguments {
@@ -299,6 +303,9 @@ impl Arguments {
                 "\nwarning: {MAY_HAVE_RUN}, {UNLESS_REPEATED}\nhint: if the VM has ended, and this \
                  command has never succeeded, {FROM_DISKS}"
             );
+            if matches!(error, ClientError::Refused(_)) {
+                let _ = write!(details, "\nwarning: {SAME_DISKS}");
+            }
         }
         let (code, advice) = match error {
             ClientError::Unknown(_) => (ExitCode::from(EXIT_UNKNOWN), advice),
@@ -312,11 +319,11 @@ impl Arguments {
 }
 
 /// Whether the process of the VM is probably not there any more, or does not know the save. It can also
-/// end between the connection and the request.
+/// end between the connection and the request. If it accepts no connection in time, nobody knows.
 pub fn is_gone(error: &ClientError) -> bool {
-    use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
-    let is_closed = |kind| matches!(kind, BrokenPipe | ConnectionReset);
-    error.is_other_process() || matches!(error, ClientError::NotSent(e) if is_closed(e.kind()))
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, TimedOut};
+    let has_no_answer = |kind| matches!(kind, BrokenPipe | ConnectionReset | TimedOut);
+    error.is_other_process() || matches!(error, ClientError::NotSent(e) if has_no_answer(e.kind()))
 }
 
 #[cfg(test)]
@@ -329,15 +336,15 @@ mod tests {
     }
 
     #[test]
-    fn a_process_that_ends_before_the_request_is_gone() {
+    fn a_process_that_does_not_get_the_request_may_be_gone() {
         use std::io::ErrorKind;
         for (kind, expected) in [
             (ErrorKind::BrokenPipe, true),
             (ErrorKind::ConnectionReset, true),
             (ErrorKind::NotFound, true),
             (ErrorKind::ConnectionRefused, true),
-            // It can still be there.
-            (ErrorKind::TimedOut, false),
+            // It can still be there, with too many connections. Nobody can tell.
+            (ErrorKind::TimedOut, true),
             (ErrorKind::PermissionDenied, false),
         ] {
             let error = ClientError::NotSent(kind.into());

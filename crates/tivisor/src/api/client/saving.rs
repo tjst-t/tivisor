@@ -64,12 +64,32 @@ pub struct Current {
     pub instance: String,
     pub(super) state: String,
     pub(super) activity: Option<String>,
+    has_error: bool,
 }
 
 impl Current {
-    /// Whether the guest stands still, and nothing is about to change that.
+    /// Whether the guest stands still, and nothing is about to change that. A VM that has just failed can
+    /// look the same, except for the error.
     pub fn is_paused(&self) -> bool {
-        self.state == "paused" && self.activity.is_none()
+        self.state == "paused" && self.activity.is_none() && !self.has_error
+    }
+
+    /// Whether no operation is in progress.
+    pub fn is_idle(&self) -> bool {
+        self.activity.is_none()
+    }
+
+    /// Whether the end is decided, so that no guest continues in this process any more. If it ends
+    /// because of an error, this is not certain: after a panic, a resume can still go on for a moment.
+    pub fn is_at_its_end(&self) -> bool {
+        let is_end = self.state == "ended" || self.activity.as_deref() == Some("ending");
+        is_end && !self.has_error
+    }
+
+    /// Whether the VM has ended or is about to, and no other one follows in this process.
+    pub fn is_ending(&self) -> bool {
+        let is_end = |activity: &str| matches!(activity, "ending" | "shutting_down");
+        self.state == "ended" || self.activity.as_deref().is_some_and(is_end)
     }
 }
 
@@ -92,11 +112,13 @@ pub(super) fn current_within(socket: &Path, timeout: Duration) -> Result<Current
             if !Identity::is_valid(&instance) {
                 return Err(InvalidParameter("instance".into()));
             }
+            let has_error = status.optional::<String>("error")?.is_some();
             status.object("summary", |summary| {
                 Ok(Current {
                     instance,
                     state: summary.required("state")?,
                     activity: summary.optional("activity")?,
+                    has_error,
                 })
             })
         })
@@ -188,6 +210,11 @@ impl ClientError {
     /// Whether the process of the VM does not know the job (any more).
     pub fn is_job_not_found(&self) -> bool {
         self.is_refusal("JobNotFound")
+    }
+
+    /// Whether another process has the socket now.
+    pub fn is_other_instance(&self) -> bool {
+        self.is_refusal("OtherInstance")
     }
 
     fn is_refusal(&self, name: &str) -> bool {

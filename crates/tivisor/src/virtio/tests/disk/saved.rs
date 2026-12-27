@@ -378,7 +378,7 @@ fn another_disk_is_refused() {
         let expected = DeviceNotRestored::Differs {
             device: "disk",
             property: match &error {
-                DeviceNotRestored::Differs { property, .. } => property,
+                DeviceNotRestored::Differs { property, .. } => *property,
                 other => panic!("{name}: {other}"),
             },
             saved: saved.to_owned(),
@@ -428,7 +428,7 @@ fn another_disk_is_refused() {
         else {
             panic!("{name}");
         };
-        assert_eq!(property, name);
+        assert_eq!(property.to_string(), name);
         assert!(found.starts_with(saved), "{name}: {found}");
         assert!(disk.starts_with(new), "{name}: {disk}");
     }
