@@ -257,6 +257,9 @@ struct Pausing {
     slots: BTreeSet<u8>,
     /// Those that try their requests again, and have not told yet whether that works.
     trying: BTreeSet<u8>,
+    /// Those that the guest has reset before failed requests had a result. The VM never forgets
+    /// them.
+    dropped: BTreeSet<u8>,
     /// Whether a write has failed since [`PausingDisks::take_new`].
     is_new: bool,
 }
@@ -276,6 +279,14 @@ impl PausingDisks {
     /// The slots of those that keep failed requests now.
     pub(crate) fn slots(&self) -> Vec<u8> {
         lock(&self.0).slots.iter().copied().collect()
+    }
+
+    /// The same, and the slots of those that have lost failed requests in a reset of the disk. Both
+    /// are of one moment, so that a request is never in both.
+    pub(crate) fn slots_and_dropped(&self) -> (Vec<u8>, Vec<u8>) {
+        let pausing = lock(&self.0);
+        let list = |slots: &BTreeSet<u8>| slots.iter().copied().collect();
+        (list(&pausing.slots), list(&pausing.dropped))
     }
 
     /// Whether a disk has a failed request, or does not know yet whether another attempt works.
@@ -416,6 +427,14 @@ impl FailureReporter {
     pub(crate) fn disk_continues(&self) {
         self.pausing.remove(self.slot);
         self.recovered_kind(FailureKind::DiskWaits);
+    }
+
+    /// The guest has reset the disk before failed requests had a result. Nobody can try them again,
+    /// and whoever ends the VM has to know that.
+    pub(crate) fn disk_lost_requests(&self) {
+        let mut pausing = lock(&self.pausing.0);
+        pausing.slots.remove(&self.slot);
+        pausing.dropped.insert(self.slot);
     }
 
     /// As [`Self::disk_continues`], because the failed requests are tried again.

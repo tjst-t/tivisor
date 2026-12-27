@@ -53,6 +53,7 @@ mod restore;
 mod save;
 mod state;
 
+pub use disk_pause::FailedWrites;
 pub use restore::SavedVm;
 pub use state::{Action, PauseReasons, VmState};
 
@@ -813,8 +814,9 @@ struct State {
     hold: Hold,
     /// The same for a disk that keeps a failed write (`disk_pause`). It belongs to one VM.
     disk_hold: Hold,
-    /// [`Self::waiting_disks`] when it was decided that the VM ends, or when it had ended by itself.
-    disks_at_end: Vec<u8>,
+    /// [`Self::failed_writes`] when it was decided that the VM ends, or when it had ended by itself.
+    /// `None` before that.
+    disks_at_end: Option<FailedWrites>,
     /// The [`Operation`], if there is one.
     operating: Option<Operating>,
     /// See [`MachineHandle::cancel_operations`].
@@ -1054,7 +1056,7 @@ impl Shared {
                 resets: 0,
                 hold: Hold::No,
                 disk_hold: Hold::No,
-                disks_at_end: Vec::new(),
+                disks_at_end: None,
                 operating: None,
                 cancels_operations: false,
                 stops: 0,
@@ -1100,7 +1102,9 @@ impl Shared {
         if !state.end {
             // Before the vCPUs end, because this looks at them.
             state.unchanged_at_end = state.unchanged_since();
-            state.disks_at_end = state.waiting_disks();
+            if state.progress.is_some() {
+                state.disks_at_end = Some(state.failed_writes());
+            }
             state.end = true;
         }
         if let Some(vcpus) = state.announced_vcpus() {
@@ -1888,16 +1892,14 @@ impl MachineHandle {
         Operation::begin(&self.0, Action::Resume)?.resume(reasons, &limit)
     }
 
-    /// The PCI slots of the disks with [`WriteErrors::Pause`](crate::virtio::WriteErrors::Pause)
-    /// that keep failed writes, or that did when it was decided that nothing of the VM continues
-    /// ([`Self::end`], or the guest has turned its power off, or the VM has failed). The guest has
-    /// never got a result for them, and they are lost with the VM.
-    pub fn waiting_writes(&self) -> Vec<u8> {
+    /// The writes that failed and have no result, of all disks with
+    /// [`WriteErrors::Pause`](crate::virtio::WriteErrors::Pause), at the moment when it was decided that
+    /// nothing of the VM continues ([`Self::end`], or the guest has turned its power off, or the VM has
+    /// failed). Before that, those of now. What happens to a disk after the decision does not count.
+    pub fn failed_writes(&self) -> FailedWrites {
         let state = self.0.lock();
-        match &*state.disks_at_end {
-            [] => state.waiting_disks(),
-            slots => slots.to_vec(),
-        }
+        let decided = state.disks_at_end.clone();
+        decided.unwrap_or_else(|| state.failed_writes())
     }
 
     /// Cancels a pause, a resume or a save that is not finished, and refuses new ones, until
@@ -2474,7 +2476,7 @@ impl Machine {
             state.powered_off = false;
             state.not_restored = false;
             state.unchanged_at_end = None;
-            state.disks_at_end = Vec::new();
+            state.disks_at_end = None;
         }
         let result = self.run_vms();
         #[cfg(test)]
@@ -2486,9 +2488,9 @@ impl Machine {
             state.over = true;
             let known = state.progress.as_ref().and_then(Progress::result);
             state.powered_off = known == Some(Ok(End::PoweredOff));
-            // The guest or an error has ended it, so nobody has looked before.
-            if !state.end {
-                state.disks_at_end = state.waiting_disks();
+            // If the guest or an error has ended it, nobody has looked before.
+            if state.disks_at_end.is_none() {
+                state.disks_at_end = Some(state.failed_writes());
             }
             state.result = Some(match &result {
                 Ok(end) => Ok(*end),
@@ -2496,6 +2498,8 @@ impl Machine {
             });
             state.progress = None;
         }
+        #[cfg(test)]
+        tests::hook::reach(tests::hook::Point::Forgotten);
         if let Some(kept) = self.stage.kept() {
             kept.limits.report_last_failures();
             kept.limits.end_pause();

@@ -38,7 +38,7 @@ use crate::memory::{GuestMemory, Segments};
 use crate::saved::format::record;
 pub(crate) use budget::DataBudget;
 use budget::Place;
-pub(crate) use request::{Completion, KernelBuffers, Request, Unprocessed, Written};
+pub(crate) use request::{Completion, KernelBuffers, Request, RequestId, Unprocessed, Written};
 
 /// Largest queue that a device can offer, and largest indirect table (S-Q6).
 pub(crate) const MAX_QUEUE_SIZE: u16 = 1024;

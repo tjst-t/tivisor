@@ -475,7 +475,7 @@ fn the_commands_need_no_image_after_the_save() {
         restore.wait_for("", 0);
         thread::sleep(Duration::from_millis(10));
     }
-    // The message comes shortly before the VM continues, and the button does nothing until then.
+    // The message comes shortly before the VM continues. Until then, it is refused or does nothing.
     loop {
         let mut command = tivisor(&["power-button", "--api"]);
         let output = command.arg(&second).output().unwrap();
@@ -483,8 +483,12 @@ fn the_commands_need_no_image_after_the_save() {
             break;
         }
         let errors = String::from_utf8(output.stderr).unwrap();
-        let is_early = errors.contains("GuestNotReady") && start.elapsed() < TIMEOUT;
-        assert!(is_early, "{errors}");
+        let early = [
+            "GuestNotReady",
+            "NotAllowed: this is not possible while the VM is prepared",
+        ];
+        let is_early = early.iter().any(|error| errors.contains(error));
+        assert!(is_early && start.elapsed() < TIMEOUT, "{errors}");
         thread::sleep(Duration::from_millis(10));
     }
     restore.wait_for("TiVisor: pressed.\r\n", 1);

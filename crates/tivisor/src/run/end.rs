@@ -311,7 +311,7 @@ impl Interruption {
             if self.machine.is_none() {
                 self.tell_still_usable(messages);
             }
-            self.warn_about_waiting_writes(messages);
+            self.warn_about_failed_writes(messages);
         }
         self.decide(Outcome::panicked());
     }
@@ -322,45 +322,49 @@ impl Interruption {
     /// given it some time.
     fn terminated(&self) -> (Outcome, String) {
         self.jobs.end(self.boot());
-        let loss = [self.jobs.loss(self.boot()), self.waiting_writes()];
+        let [waiting, dropped] = self.failed_writes();
+        let loss = [self.jobs.loss(self.boot()), waiting];
         let loss = loss
             .into_iter()
             .flatten()
             .reduce(|a, b| format!("{a}; {b}"));
-        let text = match &loss {
+        let mut text = match &loss {
             Some(loss) => format!("{ENDED_BY_API}\nwarning: data can be lost: {loss}"),
             None => ENDED_BY_API.into(),
         };
+        // The guest has continued without them, perhaps for a long time, so this does not change the
+        // exit code.
+        if let Some(loss) = dropped {
+            text += &format!("\nwarning: data can be lost: {loss}");
+        }
         (Outcome::terminated(loss), text)
     }
 
-    /// Why the end loses writes that the guest still waits for, if there are any
-    /// ([`WriteErrors::Pause`](tivisor::virtio::WriteErrors::Pause)).
-    fn waiting_writes(&self) -> Option<String> {
-        let slots = self.machine.as_ref()?.waiting_writes();
-        #[cfg(test)]
-        let slots = super::defects::end::waiting_disks().unwrap_or(slots);
-        let (disks, list) = match &*slots {
-            [] => return None,
-            [slot] => ("the disk", slot.to_string()),
-            slots => (
-                "the disks",
-                slots
-                    .iter()
-                    .map(u8::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ),
+    /// Why the end loses writes, if it does ([`WriteErrors::Pause`](tivisor::virtio::WriteErrors::Pause)):
+    /// first those that the guest still waits for, and then those that it has lost with a reset of the
+    /// disk, after they had failed.
+    fn failed_writes(&self) -> [Option<String>; 2] {
+        let Some(machine) = &self.machine else {
+            return [None, None];
         };
-        Some(format!(
-            "the host could not write to {disks} in PCI slot {list}, and the guest still waited for that"
-        ))
+        // Together, because a reset moves a write from one to the other.
+        let writes = machine.failed_writes();
+        #[cfg(test)]
+        let writes = super::defects::end::failed_writes().unwrap_or(writes);
+        let text = |slots: &[u8], reason| Some(format!("{}, {reason}", could_not_write(slots)?));
+        [
+            text(&writes.waiting, "and the guest still waited for that"),
+            text(
+                &writes.dropped,
+                "and the guest has reset the disk before the write was repeated successfully",
+            ),
+        ]
     }
 
     /// Only `Terminate` changes the exit code because of this, but the user always has to know it. A
     /// guest can turn its power off without waiting for its writes.
-    fn warn_about_waiting_writes(&self, messages: &Output) {
-        if let Some(loss) = self.waiting_writes() {
+    fn warn_about_failed_writes(&self, messages: &Output) {
+        for loss in self.failed_writes().into_iter().flatten() {
             messages.message(&format!("warning: data can be lost: {loss}"));
         }
     }
@@ -479,7 +483,7 @@ impl Interruption {
         }
         let end_by = |shared: &mut Self, signal| {
             messages.message(&ended_by(signal));
-            shared.warn_about_waiting_writes(messages);
+            shared.warn_about_failed_writes(messages);
             shared.decide(Outcome::by_signal(signal));
             true
         };
@@ -517,7 +521,7 @@ impl Interruption {
                     "{} ended the VM, without waiting for the guest",
                     signals::name(first)
                 ));
-                self.warn_about_waiting_writes(messages);
+                self.warn_about_failed_writes(messages);
                 self.decide(Outcome::by_signal(first));
                 return true;
             }
@@ -721,10 +725,24 @@ impl Interruption {
             messages.message(&end);
         }
         if !has_warned {
-            self.warn_about_waiting_writes(messages);
+            self.warn_about_failed_writes(messages);
         }
         self.decide(outcome);
     }
+}
+
+/// `None` if there are no such disks.
+fn could_not_write(slots: &[u8]) -> Option<String> {
+    let disks = match slots {
+        [] => return None,
+        [_] => "the disk",
+        _ => "the disks",
+    };
+    let slots: Vec<_> = slots.iter().map(u8::to_string).collect();
+    let slots = slots.join(", ");
+    Some(format!(
+        "the host could not write to {disks} in PCI slot {slots}"
+    ))
 }
 
 pub(super) fn lock(interruption: &Mutex<Interruption>) -> MutexGuard<'_, Interruption> {

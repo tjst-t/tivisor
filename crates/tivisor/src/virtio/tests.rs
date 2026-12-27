@@ -30,6 +30,7 @@ use crate::address_map::AddressMap;
 use crate::bus::{Bus, ConfigChange, DeviceBus};
 use crate::control::{Control, ControlEnd, ControlHandle, Event, Outcome};
 use crate::devices::{Devices, RestoredDevices};
+use crate::host_work::PausingDisks;
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
 use crate::pci::{PartlyRecorded, PciNotRestored, PciRoot, PciState};
@@ -136,6 +137,7 @@ struct Machine {
     events: Mutex<mpsc::Receiver<Event>>,
     memory: Arc<GuestMemory>,
     logs: Vec<Arc<Log>>,
+    pausing: PausingDisks,
     /// Only for a restored one.
     partly_compared: Vec<PartlyRecorded>,
     /// The same devices as `with_devices` returns, for another thread that stops them.
@@ -241,6 +243,7 @@ impl Machine {
         control.on_event(move |event| {
             let _ = sender.send(event);
         });
+        let pausing = control.pausing_disks();
         let devices = control.devices();
         let others = Mutex::new(control.devices());
         let machine = Self {
@@ -252,6 +255,7 @@ impl Machine {
             events: Mutex::new(events),
             memory,
             logs,
+            pausing,
             partly_compared,
         };
         Ok((machine, devices, restored))

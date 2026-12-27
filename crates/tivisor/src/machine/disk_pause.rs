@@ -25,6 +25,18 @@ pub(super) fn connect(shared: Weak<Shared>, control: &mut Control) {
     });
 }
 
+/// The PCI slots of the disks that could not write what the guest wanted. The guest has never got a
+/// result for these writes. One write is never in both lists, but a disk can be.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailedWrites {
+    /// The disk keeps the writes, and they are lost with the VM.
+    pub waiting: Vec<u8>,
+    /// The writes are lost, because the guest has reset the disk before they were repeated
+    /// successfully. It can have written the same again after that, but only the guest knows this. A
+    /// reset of the VM begins a new list.
+    pub dropped: Vec<u8>,
+}
+
 impl State {
     /// Whether a disk of the VM keeps failed requests that have to pause it.
     fn disk_waits(&self) -> bool {
@@ -35,6 +47,15 @@ impl State {
     pub(super) fn waiting_disks(&self) -> Vec<u8> {
         let progress = self.progress.as_ref();
         progress.map_or_else(Vec::new, |progress| progress.disks.slots())
+    }
+
+    /// See [`super::MachineHandle::failed_writes`], but always those of now.
+    pub(super) fn failed_writes(&self) -> FailedWrites {
+        let progress = self.progress.as_ref();
+        progress.map_or_else(FailedWrites::default, |progress| {
+            let (waiting, dropped) = progress.disks.slots_and_dropped();
+            FailedWrites { waiting, dropped }
+        })
     }
 
     /// Whether nobody wants the vCPUs to be paused.

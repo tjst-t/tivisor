@@ -65,6 +65,11 @@ impl Request {
         }
     }
 
+    /// Differs from all other requests that the guest has not got back.
+    pub(crate) fn id(&self) -> RequestId {
+        RequestId(self.origin)
+    }
+
     pub(super) fn origin(&self) -> Origin {
         self.origin
     }
@@ -197,6 +202,10 @@ pub(crate) struct Completion {
     pub(super) origin: Origin,
     pub(super) used_len: u32,
 }
+
+/// Tells a request from others, also after it went back to its queue ([`Request::id`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestId(Origin);
 
 /// A request without a result on its way to [`super::Queue::put_back_later`]. It has no access
 /// to RAM.

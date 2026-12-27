@@ -1413,9 +1413,13 @@ fn more_requests_than_threads_all_end() {
 #[test]
 fn a_reset_ends_the_wait_for_the_operator() {
     let host = FakeHost::new(DIRECT);
-    let disk = host.disk(DiskOptions::default());
+    let disk = host.disk(DiskOptions {
+        write_errors: WriteErrors::Pause,
+        ..DiskOptions::default()
+    });
     let (machine, mut devices) = machine(&[&disk]);
     let device = machine.first();
+    let pausing = || machine.pausing.slots_and_dropped();
     let for_facts = devices.clone();
     // What the list of the reasons against a save gets.
     let failed_io = || {
@@ -1443,17 +1447,131 @@ fn a_reset_ends_the_wait_for_the_operator() {
     drop(devices.stop(TIMEOUT).unwrap());
     assert!(disk.is_waiting());
     assert_eq!(failed_io(), since);
+    // Another attempt loses nothing.
+    disk.retry();
+    wait_until("the next failure", || disk.is_waiting());
+    wait_until("the control side knows it", || pausing().0 == [SLOT]);
+    assert_eq!(pausing(), (vec![SLOT], vec![]));
     device.reset();
     assert!(!disk.is_waiting());
+    // Whoever ends the VM has to know that the write is lost.
+    assert_eq!(pausing(), (vec![], vec![SLOT]));
     assert_eq!(failed_io(), None);
     assert_eq!(health(), Health::Works);
     host.lock().full = false;
     let writes = host.calls().len();
-    assert_eq!(writes, 1);
+    assert_eq!(writes, 2);
     let mut driver = Driver::new(device, FLUSH_FEATURE);
     driver.receive(0, READ, 0, 512);
     assert_eq!(driver.result(), (OK, 513));
+    // A reset without failed requests loses nothing, and the disk that works now does not change
+    // what was lost.
+    device.reset();
+    assert_eq!(pausing(), (vec![], vec![SLOT]));
     assert_eq!(host.calls(), [Call::Read(0, 512)]);
+}
+
+/// Whoever ends the VM can look at any time. The guest still waits for a write, or it has lost it.
+#[test]
+fn a_reset_never_shows_a_write_as_waiting_and_lost() {
+    let host = FakeHost::new(DIRECT);
+    let is_over = std::sync::atomic::AtomicBool::new(false);
+    let see = |pausing: &PausingDisks| {
+        while !is_over.load(Ordering::SeqCst) {
+            let (waiting, dropped) = pausing.slots_and_dropped();
+            // In neither, nobody would learn that it is lost.
+            assert_ne!(waiting.is_empty(), dropped.is_empty(), "{waiting:?}");
+        }
+    };
+    for _ in 0..30 {
+        let disk = host.disk(DiskOptions {
+            write_errors: WriteErrors::Pause,
+            ..DiskOptions::default()
+        });
+        let (machine, _) = machine(&[&disk]);
+        host.lock().full = true;
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        driver.send(0, WRITE, 0, &[1; 512]);
+        wait_until("the failure", || !machine.pausing.slots().is_empty());
+        is_over.store(false, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let seen = scope.spawn(|| see(&machine.pausing));
+            // Also if the assertion fails.
+            let over = OnDrop(|| is_over.store(true, Ordering::SeqCst));
+            machine.first().reset();
+            drop(over);
+            seen.join().unwrap();
+        });
+        assert_eq!(machine.pausing.slots_and_dropped(), (vec![], vec![SLOT]));
+    }
+}
+
+/// The guest can reset the disk while the failed writes are being tried again. Those that are written
+/// by then are not lost, but all others are, also if the disk has done something else since.
+#[test]
+fn a_reset_during_another_attempt_can_lose_writes() {
+    // More than a request can do without a look whether somebody waits.
+    const LEN: usize = 8 << 20;
+    for (write_errors, is_long) in [
+        (WriteErrors::Pause, true),
+        (WriteErrors::Pause, false),
+        // Nobody asks for these: such a VM does not end with a warning.
+        (WriteErrors::Wait, true),
+    ] {
+        let host = FakeHost::new(DIRECT);
+        host.lock().content = vec![1; LEN];
+        host.lock().can_zero = false;
+        let options = DiskOptions {
+            write_errors,
+            ..DiskOptions::default()
+        };
+        let file = File::open("/dev/null").unwrap().into();
+        let storage = Arc::clone(&host) as _;
+        let disk = Disk::with_storage(file, storage, LEN as u64, DIRECT, options).unwrap();
+        let (machine, _) = machine(&[&disk]);
+        let _unblock = unblock_at_the_end(&host);
+        let device = machine.first();
+        let mut driver = Driver::new(device, FLUSH_FEATURE);
+        host.lock().full = true;
+        let sectors = match is_long {
+            true => LEN as u32 / 512,
+            false => 8,
+        };
+        driver.send(0, WRITE_ZEROES, 0, &ranges(&[(0, sectors, 0)]));
+        wait_until("the failure", || disk.is_waiting());
+        host.block_only(|call| !matches!(call, Call::Read(..)));
+        host.lock().full = false;
+        // As the machine does it, and not as `Disk::retry`.
+        machine.functions[0].retry_failed_io();
+        wait_until("the next attempt", || host.lock().blocked == 1);
+        // This one works, but says nothing about the other one.
+        driver.receive(1, READ, 0, 512);
+        assert_eq!(driver.wait(), (1, OK, 513));
+        assert_eq!(machine.pausing.slots(), []);
+        std::thread::scope(|scope| {
+            let reset = scope.spawn(|| machine.first().reset());
+            device.wait_for_reset_during_io();
+            assert_eq!(machine.pausing.slots_and_dropped().1, []);
+            host.unblock();
+            reset.join().unwrap();
+        });
+        let is_lost = host.content().ends_with(&[1]) && is_long;
+        assert_eq!(is_lost, is_long, "the attempt was not interrupted");
+        let expected = match write_errors {
+            WriteErrors::Pause if is_lost => vec![SLOT],
+            _ => vec![],
+        };
+        assert_eq!(machine.pausing.slots_and_dropped().1, expected);
+        if !is_long {
+            assert_eq!(host.content()[..4096], [0; 4096]);
+        }
+        // The next reset has nothing to lose.
+        let mut driver = Driver::new(device, FLUSH_FEATURE);
+        driver.receive(0, READ, 0, 512);
+        assert_eq!(driver.result(), (OK, 513));
+        device.reset();
+        assert_eq!(machine.pausing.slots_and_dropped().1, expected);
+    }
 }
 
 /// The end of the VM does not wait for the host. The file, and with it the lock on it, stays

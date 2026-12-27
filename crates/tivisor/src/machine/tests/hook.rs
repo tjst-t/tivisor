@@ -22,6 +22,9 @@ pub(in crate::machine) enum Point {
     Resumed,
     /// It is decided that the machine ends, and the RAM still exists.
     Over,
+    /// The machine has forgotten the last VM, and [`Machine::run`](crate::machine::Machine::run) has
+    /// not returned.
+    Forgotten,
     /// There must be no VM yet, because something of the last one is left. The machine has looked
     /// at least once and will look again.
     LastVmExists,

@@ -28,7 +28,7 @@ use crate::host_work::WaitCause;
 use crate::pci::{
     DeviceNotRestored, FailureReporter, FlushCompletion, RecordedContent, SlowOperations,
 };
-use crate::virtqueue::{Batch, Completion, DataBudget, Request, Taken, Written};
+use crate::virtqueue::{Batch, Completion, DataBudget, Request, RequestId, Taken, Written};
 use content::Writes;
 pub use content::{DiskContent, RecordedBlock, WrittenBlocks};
 pub(super) use host::Alignment;
@@ -580,6 +580,9 @@ struct DiskIo {
     /// Requests are not taken then.
     tracker: IoTracker,
     failures: OnceLock<FailureReporter>,
+    /// The writes that have failed and have no result yet, also if they are being tried again. A
+    /// reset loses them. There are at most [`THREADS`], because nothing else begins after a failure.
+    failed_writes: Mutex<Vec<RequestId>>,
 }
 
 /// The status at the end of a request.
@@ -701,6 +704,24 @@ impl DiskIo {
         failed.take().is_some()
     }
 
+    fn failed_writes(&self) -> MutexGuard<'_, Vec<RequestId>> {
+        let failed = self.failed_writes.lock();
+        failed.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The guest has reset the disk, and nothing is in flight.
+    fn forget_requests(&self) {
+        let has_lost = !std::mem::take(&mut *self.failed_writes()).is_empty();
+        if has_lost
+            && self.disk.0.options.write_errors == WriteErrors::Pause
+            && let Some(failures) = self.failures.get()
+        {
+            // Before the VM can continue: whoever ends it then has to find this.
+            failures.disk_lost_requests();
+        }
+        self.continues();
+    }
+
     fn report(&self, text: String) {
         if let Some(failures) = self.failures.get() {
             failures.report_disk_error(text);
@@ -718,6 +739,7 @@ impl DiskIo {
     fn execute(&self, io: &mut IoInFlight, durable: bool, buffer: &mut Buffer) -> End {
         let steps = io.steps();
         let (request, file) = io.parts();
+        let id = request.id();
         let task = Task {
             file: file.as_fd(),
             durable,
@@ -725,6 +747,10 @@ impl DiskIo {
             buffer,
         };
         let result = self.process(request, task);
+        // One that was only interrupted still has to be written.
+        if !matches!(result, Err(Problem::Interrupted)) {
+            self.failed_writes().retain(|&failed| failed != id);
+        }
         if result.is_ok()
             && self.disk.0.options.write_errors == WriteErrors::Pause
             && let Some(failures) = self.failures.get()
@@ -755,6 +781,7 @@ impl DiskIo {
                     let since = failed.as_ref().map_or_else(Instant::now, |f| f.since);
                     let error = text.clone();
                     *failed = Some(FailedIo { since, error });
+                    self.failed_writes().push(id);
                     if let Some(failures) = self.failures.get() {
                         failures.report_waiting_disk(text, cause);
                         if self.disk.0.options.write_errors == WriteErrors::Pause {
@@ -1123,6 +1150,7 @@ impl Blk {
             signal: signal.clone(),
             tracker: tracker.clone(),
             failures: OnceLock::new(),
+            failed_writes: Mutex::default(),
         });
         let allowed = host::allowed(io.disk.0.file.as_fd());
         let pool = Pool::new(threads, allowed, Arc::clone(&io) as _, tracker.keep_vm())?;
@@ -1255,8 +1283,7 @@ impl Backend for Blk {
 
     fn reset(&mut self) {
         self.durable = true;
-        // The failed requests are gone.
-        self.io.continues();
+        self.io.forget_requests();
     }
 
     fn state(&self) -> Option<BackendState> {

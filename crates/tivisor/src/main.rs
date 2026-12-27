@@ -143,7 +143,8 @@ its power button and waits up to 30 seconds. What the guest has not written to i
 after that is lost. The next signal ends the VM at once, except for the same one within a
 second. A VM that is paused or has failed ends at once, because its guest cannot react.
 If a write to a disk still waited when the VM ended (--write-errors pause), a warning says that data
-can be lost, whatever the reason for the end was.
+can be lost, whatever the reason for the end was. It also comes if the guest had reset the disk
+before such a write was repeated successfully.
 After the first signal, such a write does not pause the VM any more. If the guest needs this disk to
 turn its power off, the VM ends after the 30 seconds.
 The command terminate also ends the VM, but at once and without the power button.
@@ -288,7 +289,8 @@ The command does not wait until the process of the VM has ended.
 
 Exit codes of run and restore:
   0      The guest turned the power off, also after a signal has asked it to do that, or the
-         command terminate ended the VM. A warning tells if a write to a disk still waited then.
+         command terminate ended the VM. A warning tells if a write to a disk still waited then,
+         or if the guest had reset the disk before the write was repeated successfully.
   1      The VM could not start. For restore: this attempt has not run the guest, and has changed
          nothing in the saved data and on the disks. The message tells what to correct, if that
          is possible.

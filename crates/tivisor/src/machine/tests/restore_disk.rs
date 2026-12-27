@@ -704,7 +704,7 @@ fn a_disk_pauses_a_restored_vm() {
         reasons() == PauseReasons::DISK_ERROR
     });
     assert_eq!(running.handle.state(), VmState::Paused);
-    assert_eq!(running.handle.waiting_writes(), [SLOT]);
+    assert_eq!(running.handle.failed_writes().waiting, [SLOT]);
     assert_eq!(running.view.text.len(), 0);
     host.lock().full = false;
     wait_until("the guest has all results", || {

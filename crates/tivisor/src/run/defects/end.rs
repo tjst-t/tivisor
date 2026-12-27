@@ -15,7 +15,7 @@ use tivisor::clock::GuestTime;
 use tivisor::config_space::Decoding;
 use tivisor::devices::Health;
 use tivisor::linux::Kernel;
-use tivisor::machine::End;
+use tivisor::machine::{End, FailedWrites};
 use tivisor::ownership::{
     Contents, FileStore, Generations, HostId, Owner, Record, RecordStore, Usage,
 };
@@ -88,6 +88,7 @@ static FAILURE_TIMEOUT: AtomicU32 = AtomicU32::new(0);
 static BEGINS_PAUSED: AtomicBool = AtomicBool::new(false);
 /// A disk keeps a write that has failed. No guest here can cause one, so only its slot is known.
 static DISK_WAITS: AtomicBool = AtomicBool::new(false);
+static DISK_WAS_RESET: AtomicBool = AtomicBool::new(false);
 static MAIN_WAITS: AtomicBool = AtomicBool::new(false);
 static MAIN_IS_FIRST: AtomicBool = AtomicBool::new(false);
 
@@ -240,9 +241,15 @@ pub(in crate::run) fn record_timeout() -> Option<Duration> {
     gives_up.then_some(Duration::from_millis(100))
 }
 
-/// The slots of the disks that wait, if that is not what the VM tells.
-pub(in crate::run) fn waiting_disks() -> Option<Vec<u8>> {
-    DISK_WAITS.load(Ordering::SeqCst).then(|| vec![2])
+/// The disks that have failed, if that is not what the VM tells.
+pub(in crate::run) fn failed_writes() -> Option<FailedWrites> {
+    let [waiting, dropped] =
+        [&DISK_WAITS, &DISK_WAS_RESET].map(|flag| match flag.load(Ordering::SeqCst) {
+            true => vec![2],
+            false => vec![],
+        });
+    let writes = FailedWrites { waiting, dropped };
+    (writes != FailedWrites::default()).then_some(writes)
 }
 
 pub(super) fn before_report() {
@@ -365,6 +372,7 @@ fn process_that_ends() {
         "InDevice" | "InDeviceWithDisk" => Some(&WAITS_IN_DEVICE),
         "BeginsPaused" | "RestoredAndWaits" => Some(&BEGINS_PAUSED),
         "DiskWaits" | "RunningAndDiskWaits" => Some(&DISK_WAITS),
+        "DiskWasReset" | "RunningAndDiskWasReset" => Some(&DISK_WAS_RESET),
         "EndingAndDiskWaits" => {
             STOP_BEFORE_REPORT.store(true, Ordering::SeqCst);
             Some(&DISK_WAITS)
@@ -712,6 +720,10 @@ enum Moment {
     DiskWaits,
     /// The same, but the VM is not paused, as after a signal.
     RunningAndDiskWaits,
+    /// The VM is paused. Before, the guest has reset the disk while it kept such a write.
+    DiskWasReset,
+    /// The same, but the VM is not paused, as after a signal.
+    RunningAndDiskWasReset,
     /// The VM waits for somebody who resumes it for the first time. There is such a disk.
     BeginsPaused,
     /// A vCPU does not answer, so a pause waits for it. There is such a disk.
@@ -799,6 +811,8 @@ impl Moment {
                 | PausedWithDisk
                 | DiskWaits
                 | RunningAndDiskWaits
+                | DiskWasReset
+                | RunningAndDiskWasReset
                 | BeginsPaused
                 | RestoredAndWaits
                 | Pausing
@@ -836,11 +850,12 @@ enum Step {
 }
 use Moment::{
     BeforeDevicesWithDisk, BeginsPaused, Creating, CreatingAndMainIsFirst, Decided, DiskWaits,
-    Ending, EndingAndDiskWaits, EndingAndMainIsFirst, Failed, FailedForASecond, InDevice,
-    InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared, PreparedWithDisk, ResetWithDisk,
-    Resetting, Restored, RestoredAndEnding, RestoredAndFailed, RestoredAndWaits, Resuming, Running,
-    RunningAndDiskWaits, RunningUntilAsked, RunningWithDisk, SaveHangs, SaveHangsAndNobodyGivesUp,
-    Saving, SavingPaused, SavingWithDisk, StoppingForSave, TooLate, TooLateAndMainStops, TurnedOff,
+    DiskWasReset, Ending, EndingAndDiskWaits, EndingAndMainIsFirst, Failed, FailedForASecond,
+    InDevice, InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared, PreparedWithDisk,
+    ResetWithDisk, Resetting, Restored, RestoredAndEnding, RestoredAndFailed, RestoredAndWaits,
+    Resuming, Running, RunningAndDiskWaits, RunningAndDiskWasReset, RunningUntilAsked,
+    RunningWithDisk, SaveHangs, SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk,
+    StoppingForSave, TooLate, TooLateAndMainStops, TurnedOff,
 };
 use Step::{
     CancelJob, CannotRun, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel,
@@ -1100,6 +1115,32 @@ const CASES: &[Case] = &[
         143,
         "signals",
         &[BY_TERM, WRITE_WAITS],
+    ),
+    // A guest that has reset the disk does not wait for the write any more, but it is lost as well.
+    case(
+        RunningAndDiskWasReset,
+        TurnsOff,
+        &[],
+        0,
+        "main",
+        &[WRITE_DROPPED],
+    ),
+    case(
+        DiskWasReset,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM, WRITE_DROPPED],
+    ),
+    // The guest can have worked for a long time after that, so the exit code is the usual one.
+    case(
+        DiskWasReset,
+        Waits,
+        &[Terminate(PAUSED_AND_ENDING)],
+        0,
+        "main",
+        &[BY_API, WRITE_DROPPED],
     ),
     // The warning has both reasons.
     case(
@@ -1707,6 +1748,8 @@ const IN_SAVE: &str =
 const AFTER_FAILURE: &str = "warning: data can be lost: the last save has failed, ";
 const WRITE_WAITS: &str = "warning: data can be lost: the host could not write to the disk in PCI \
                            slot 2, and the guest still waited for that";
+const WRITE_DROPPED: &str = "warning: data can be lost: the host could not write to the disk in PCI \
+                             slot 2, and the guest has reset the disk before the write was repeated successfully";
 const NOT_SAVED: &str = "warning: the VM was not saved: ";
 const SHORT_WAIT: &str = "test: the patience for the output is 1s";
 const LONG_WAIT: &str = "test: the patience for the output is 10s";
@@ -2120,7 +2163,7 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         // They end by themselves.
         _ if case.steps.is_empty() => {}
         (Resetting, _) | (_, PanicsMainAndStops | RestoredPanicsMainAndStops) => wait_for_mark(),
-        (Paused | PausedWithDisk | DiskWaits, _) => {
+        (Paused | PausedWithDisk | DiskWaits | DiskWasReset, _) => {
             wait_for_status(&socket, r#""state":"running""#);
             let reply = ask(&socket, PAUSE).unwrap();
             assert!(reply.contains(r#""state":"paused""#), "{name}: {reply}");

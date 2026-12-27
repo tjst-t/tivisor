@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{MutexGuard, OnceLock, Weak};
 
 use super::hook::{self, Point};
@@ -22,7 +22,7 @@ use crate::devices::Health;
 use crate::host_work::{FailureReporter, WaitCause};
 use crate::pci::{IoCompletion, PciFunction, SlowOperations, StopCompletion};
 use crate::save::{SaveError, SaveFiles};
-use crate::virtio::tests::disk::{DIRECT, FakeHost, options, unblock_at_the_end};
+use crate::virtio::tests::disk::{Call, DIRECT, FakeHost, options, unblock_at_the_end};
 use crate::virtio::{DeviceThread, DiskOptions, VirtioPci, WriteErrors};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -80,8 +80,11 @@ impl FakeDisk {
     /// The guest resets the disk.
     fn reset(&self) {
         let mut waits = self.waits.lock().unwrap();
-        *waits = false;
-        self.reporter.get().unwrap().disk_continues();
+        let reporter = self.reporter.get().unwrap();
+        if std::mem::take(&mut *waits) {
+            reporter.disk_lost_requests();
+        }
+        reporter.disk_continues();
     }
 }
 
@@ -150,6 +153,11 @@ struct Guest {
 
 impl Guest {
     fn start() -> Self {
+        Self::start_and(|_| {})
+    }
+
+    /// `prepare` runs on the thread of the machine, before it.
+    fn start_and(prepare: impl FnOnce(&MachineHandle) + Send + 'static) -> Self {
         let choice = Choice::new(false);
         // No BAR moves. The control thread would wait for the vCPU that a test holds.
         *choice.random.lock().unwrap() = Box::new(|| 0);
@@ -170,9 +178,13 @@ impl Guest {
                 Ok(())
             })
         };
-        let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
         let handle = machine.handle();
-        let result = run(machine);
+        let (sender, result) = channel();
+        thread::spawn(move || {
+            prepare(&machine.handle());
+            sender.send(machine.run())
+        });
         let guest = Self {
             handle,
             choice,
@@ -225,6 +237,17 @@ impl Guest {
         assert_eq!(events, expected);
     }
 
+    /// Those about pauses since the last call, up to this one. It can come a little later, as in
+    /// [`Self::expect`].
+    fn pauses_until(&self, is_last: impl Fn(&Event) -> bool) -> Vec<Event> {
+        let mut events = Vec::new();
+        wait_until("the last event comes", || {
+            events.extend(self.pauses());
+            events.last().is_some_and(&is_last)
+        });
+        events
+    }
+
     /// Those about pauses since the last call.
     fn pauses(&self) -> Vec<Event> {
         let is_pause = |event: &Event| {
@@ -255,7 +278,7 @@ impl Guest {
 #[test]
 fn the_reasons_come_and_go_in_every_order() {
     let guest = Guest::start();
-    guest.pauses();
+    guest.pauses_until(|event| matches!(event, Event::Started { .. }));
     let mut random = random_numbers(11);
     let mut now = NONE;
     let mut found = BTreeMap::new();
@@ -336,7 +359,7 @@ fn the_reasons_come_and_go_in_every_order() {
 #[test]
 fn several_disks_fail_at_the_same_time() {
     let guest = Guest::start();
-    guest.pauses();
+    guest.pauses_until(|event| matches!(event, Event::Started { .. }));
     for round in 0..50 {
         let disks = [0, 1].map(|i| guest.disk(i));
         thread::scope(|scope| {
@@ -345,19 +368,21 @@ fn several_disks_fail_at_the_same_time() {
             }
         });
         guest.wait_for(DISK);
-        wait_until("both wait", || guest.handle.waiting_writes().len() == 2);
-        assert_eq!(guest.handle.waiting_writes(), [7, 8]);
+        wait_until("both wait", || {
+            guest.handle.failed_writes().waiting.len() == 2
+        });
+        assert_eq!(guest.handle.failed_writes().waiting, [7, 8]);
         guest.expect(&[Event::PausedForDisk]);
         // The second one still has no space.
         guest.are_full[1].store(true, SeqCst);
         guest.handle.resume_from(DISK, TIMEOUT).unwrap();
         guest.check(DISK);
-        assert_eq!(guest.handle.waiting_writes(), [8]);
+        assert_eq!(guest.handle.failed_writes().waiting, [8]);
         guest.expect(&[Event::Resumed, Event::PausedForDisk]);
         guest.are_full[1].store(false, SeqCst);
         guest.handle.resume_from(DISK, TIMEOUT).unwrap();
         guest.check(NONE);
-        assert_eq!(guest.handle.waiting_writes(), []);
+        assert_eq!(guest.handle.failed_writes().waiting, []);
         guest.expect(&[Event::Resumed]);
         let attempts = disks.map(|disk| disk.attempts.load(SeqCst));
         assert_eq!(attempts, [round + 1, 2 * (round + 1)]);
@@ -370,7 +395,7 @@ fn several_disks_fail_at_the_same_time() {
 fn a_pause_for_a_disk_is_not_complete_when_something_else_happens() {
     let guest = Guest::start();
     let handle = &guest.handle;
-    guest.pauses();
+    guest.pauses_until(|event| matches!(event, Event::Started { .. }));
     let begin = || {
         let held = guest.hold();
         guest.disk(0).fail();
@@ -421,7 +446,7 @@ fn a_pause_for_a_disk_is_not_complete_when_something_else_happens() {
     guest.check(BOTH);
     handle.resume_from(BOTH, TIMEOUT).unwrap();
     guest.check(NONE);
-    guest.pauses();
+    guest.pauses_until(|event| *event == Event::Resumed);
 
     // Its requests are among what the state could not have.
     let held = begin();
@@ -443,7 +468,7 @@ fn a_pause_for_a_disk_is_not_complete_when_something_else_happens() {
     });
     guest.check(NONE);
     wait_for_progress(&guest.ram);
-    let events = guest.pauses();
+    let events = guest.pauses_until(|event| matches!(event, Event::Started { .. }));
     assert!(
         matches!(events[..], [Event::Started { paused: false, .. }]),
         "{events:?}"
@@ -451,11 +476,11 @@ fn a_pause_for_a_disk_is_not_complete_when_something_else_happens() {
 
     // What is lost does not change any more, although the devices are gone soon.
     let held = begin();
-    assert_eq!(handle.waiting_writes(), [7]);
+    assert_eq!(handle.failed_writes().waiting, [7]);
     assert!(handle.end());
     drop(held);
     assert_requested(&guest.result);
-    assert_eq!(handle.waiting_writes(), [7]);
+    assert_eq!(handle.failed_writes().waiting, [7]);
 }
 
 /// The VM cannot continue without the operator, so a reset has to end the pause. The one of the
@@ -463,7 +488,7 @@ fn a_pause_for_a_disk_is_not_complete_when_something_else_happens() {
 #[test]
 fn a_reset_ends_the_pause_for_a_disk() {
     let guest = Guest::start();
-    guest.pauses();
+    guest.pauses_until(|event| matches!(event, Event::Started { .. }));
     for (boot, reasons) in (1..).zip([DISK, BOTH]) {
         guest.disk(0).fail();
         guest.wait_for(DISK);
@@ -488,8 +513,8 @@ fn a_reset_ends_the_pause_for_a_disk() {
             vm_is_paused(&guest.handle.0.lock()) == left.operator
         });
         guest.check(left);
-        assert_eq!(guest.handle.waiting_writes(), []);
-        let events = guest.pauses();
+        assert_eq!(guest.handle.failed_writes().waiting, []);
+        let events = guest.pauses_until(|event| matches!(event, Event::Started { .. }));
         let [Event::Started { paused, .. }] = &events[..] else {
             panic!("{events:?}");
         };
@@ -511,11 +536,11 @@ fn no_disk_pauses_a_vm_that_has_to_end_soon() {
     thread::sleep(WATCH);
     guest.check(NONE);
     wait_for_progress(&guest.ram);
-    assert_eq!(guest.handle.waiting_writes(), [7]);
+    assert_eq!(guest.handle.failed_writes().waiting, [7]);
     // The time for the guest is over.
     let handle = guest.handle.clone();
     guest.end();
-    assert_eq!(handle.waiting_writes(), [7]);
+    assert_eq!(handle.failed_writes().waiting, [7]);
 
     // The pause has begun.
     let guest = Guest::start();
@@ -573,12 +598,108 @@ fn a_guest_can_turn_its_power_off_without_its_writes() {
         }
         guest.choice.power_off.store(true, SeqCst);
         guest.disk(0).fail();
-        assert_eq!(guest.handle.waiting_writes(), [7]);
+        assert_eq!(guest.handle.failed_writes().waiting, [7]);
         drop(held);
         let end = guest.result.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(end, Ok(End::PoweredOff)), "{end:?}");
-        assert_eq!(guest.handle.waiting_writes(), [7]);
+        assert_eq!(guest.handle.failed_writes().waiting, [7]);
     }
+}
+
+/// The requests are gone with the reset, but not the loss.
+#[test]
+fn a_guest_can_reset_a_disk_and_turn_its_power_off() {
+    for is_asked in [false, true] {
+        let guest = Guest::start();
+        let held = guest.hold();
+        if is_asked {
+            assert!(!guest.handle.cancel_operations());
+        }
+        guest.choice.power_off.store(true, SeqCst);
+        assert_eq!(guest.handle.failed_writes().dropped, []);
+        guest.disk(0).fail();
+        assert_eq!(guest.handle.failed_writes().dropped, []);
+        guest.disk(0).reset();
+        // This one has nothing to lose.
+        guest.disk(1).reset();
+        assert_eq!(guest.handle.failed_writes().dropped, [7]);
+        drop(held);
+        let end = guest.result.recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(end, Ok(End::PoweredOff)), "{end:?}");
+        assert_eq!(guest.handle.failed_writes().waiting, []);
+        assert_eq!(guest.handle.failed_writes().dropped, [7]);
+    }
+
+    // The next VM has lost nothing.
+    let guest = Guest::start();
+    assert!(!guest.handle.cancel_operations());
+    guest.disk(0).fail();
+    guest.disk(0).reset();
+    assert_eq!(guest.handle.failed_writes().dropped, [7]);
+    assert_eq!(guest.handle.reset(), Ok(1));
+    wait_until("the next VM exists", || {
+        let status = guest.handle.status();
+        status.boot == 1 && status.activity.is_none()
+    });
+    assert_eq!(guest.handle.failed_writes().dropped, []);
+    let handle = guest.handle.clone();
+    guest.end();
+    assert_eq!(handle.failed_writes().dropped, []);
+}
+
+/// Somebody can want to end the VM when it has just ended by itself. That must not hide what is lost.
+#[test]
+fn an_end_that_comes_too_late_does_not_hide_lost_writes() {
+    for is_reset in [false, true] {
+        let guest = Guest::start_and(|handle| {
+            let handle = handle.clone();
+            hook::set(Point::Forgotten, move || assert!(handle.end()));
+        });
+        assert!(!guest.handle.cancel_operations());
+        let held = guest.hold();
+        guest.disk(0).fail();
+        if is_reset {
+            guest.disk(0).reset();
+        }
+        guest.choice.power_off.store(true, SeqCst);
+        drop(held);
+        let end = guest.result.recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(end, Ok(End::PoweredOff)), "{end:?}");
+        let lists = (
+            guest.handle.failed_writes().waiting,
+            guest.handle.failed_writes().dropped,
+        );
+        let expected = match is_reset {
+            false => (vec![7], vec![]),
+            true => (vec![], vec![7]),
+        };
+        assert_eq!(lists, expected);
+    }
+}
+
+/// What counts is the moment of the decision, whatever the disks do until the vCPUs stop. Otherwise one
+/// write could be in both lists, and the result would depend on when somebody asks.
+#[test]
+fn what_fails_after_the_decision_does_not_count() {
+    let guest = Guest::start();
+    assert!(!guest.handle.cancel_operations());
+    let held = guest.hold();
+    guest.disk(0).fail();
+    let disks = [0, 1].map(|i| guest.disk(i));
+    assert!(guest.handle.end());
+    disks[0].reset();
+    disks[1].fail();
+    drop(disks);
+    let lists = |handle: &MachineHandle| {
+        (
+            handle.failed_writes().waiting,
+            handle.failed_writes().dropped,
+        )
+    };
+    assert_eq!(lists(&guest.handle), (vec![7], vec![]));
+    drop(held);
+    assert_requested(&guest.result);
+    assert_eq!(lists(&guest.handle), (vec![7], vec![]));
 }
 
 /// All of it at once. Whatever has happened, the operator can always let the VM continue.
@@ -651,7 +772,7 @@ fn random_failures_and_requests_leave_a_vm_that_can_continue() {
         let _ = guest.handle.resume_from(BOTH, TIMEOUT);
         let status = guest.handle.status();
         // A disk that has just failed can still pause it.
-        let is_done = guest.handle.waiting_writes().is_empty();
+        let is_done = guest.handle.failed_writes().waiting.is_empty();
         is_done && status.state == VmState::Running && status.activity.is_none()
     });
     // If it does not, this tells why.
@@ -882,5 +1003,63 @@ fn a_vm_that_a_disk_pauses_during_a_save_stays_paused_at_the_end() {
     assert!(vm_is_paused(&writer.handle.0.lock()));
     assert!(writer.handle.end());
     assert_requested(&writer.result);
-    assert_eq!(writer.handle.waiting_writes(), [2]);
+    assert_eq!(writer.handle.failed_writes().waiting, [2]);
+}
+
+/// The devices of a saved VM continue before its vCPUs, so a disk can pause it while somebody resumes
+/// it. If the signal comes then, the guest needs its vCPUs to turn its power off.
+#[test]
+fn a_signal_during_a_resume_ends_the_pause_for_a_disk() {
+    // Usually the first one works, but the disk can also do all writes before it stops.
+    let saved = (0..100).find_map(|_| {
+        let host = FakeHost::new(DIRECT);
+        let unblock = unblock_at_the_end(&host);
+        host.block();
+        let writer = Writer::start(&host);
+        wait_until("the host has writes", || host.lock().blocked > 0);
+        let [state, ram] = [(); 2].map(|()| memory_file());
+        let files = SaveFiles {
+            state: &state,
+            ram: &ram,
+        };
+        let for_hook = Arc::clone(&host);
+        hook::set(Point::VcpusPaused, move || {
+            thread::spawn(move || {
+                thread::sleep(WATCH);
+                for_hook.unblock();
+            });
+        });
+        writer.handle.save(&files, TIMEOUT, &|| false).unwrap();
+        if host
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, Call::Write(..)))
+            .count()
+            < 64
+        {
+            return Some((host, unblock, writer));
+        }
+        assert!(writer.handle.end());
+        assert_requested(&writer.result);
+        None
+    });
+    let (host, _unblock, writer) = saved.unwrap();
+    host.lock().full = true;
+    let handle = writer.handle.clone();
+    hook::set(Point::Resumed, move || {
+        wait_until("the disk pauses the VM", || {
+            handle.0.lock().disk_hold == Hold::Complete
+        });
+        assert!(!handle.cancel_operations());
+    });
+    writer.handle.resume(TIMEOUT).unwrap();
+    let status = writer.handle.status();
+    assert_eq!(
+        (status.state, status.pause_reasons),
+        (VmState::Running, NONE)
+    );
+    wait_until("the vCPUs run", || !vm_is_paused(&writer.handle.0.lock()));
+    assert_eq!(writer.handle.failed_writes().waiting, [2]);
+    assert!(writer.handle.end());
+    assert_requested(&writer.result);
 }
