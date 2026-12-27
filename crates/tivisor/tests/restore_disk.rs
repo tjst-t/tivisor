@@ -62,8 +62,9 @@ const SIZE: usize = VCPUS as usize * BLOCKS * BLOCK;
 const LETTER: u64 = 16;
 
 // Four processes, each with its own blocks. Each writes the numbers from 1, one after another, to
-// its next block, and reads the last block again. Every eighth write is flushed. If a system call
-// fails or a number is wrong, the process prints an `X` and stops.
+// its next block, and reads the last block again. The first one has none before it: after a reset, the
+// disk still has the numbers from before. Every eighth write is flushed. If a system call fails or a
+// number is wrong, the process prints an `X` and stops.
 machine_code!(
     writing_init,
     "sub rsp, 32768",
@@ -107,7 +108,9 @@ machine_code!(
     "mov eax, 74", // fsync
     "mov edi, r12d",
     "call 4f",
-    "3: lea rcx, [r14 - 1]",
+    "3: cmp r14, 1",
+    "je 3f",
+    "lea rcx, [r14 - 1]",
     "call 9f",
     "mov eax, 17", // pread64
     "lea rsi, [r15 + 4096]",
@@ -254,6 +257,29 @@ fn check_disk(path: &Path) -> Vec<u64> {
     processes.collect()
 }
 
+/// A wait can begin at any time. The rest of a message of the kernel is not from the processes.
+#[test]
+fn a_wait_can_begin_in_a_message_of_the_kernel() {
+    let old = "abcd[    0.000000] Linux version 6.8.0";
+    let output = Output::default();
+    let add = |text: &str| output.0.lock().unwrap().extend(text.as_bytes());
+    add(old);
+    add("-31-generic (buildd@lcy02-amd64-080)\n[    0.1");
+    let (sender, is_over) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for_all_cpus(&output, old.len(), || "the test ends".into());
+            sender.send(()).unwrap();
+        });
+        let wait = |ms| is_over.recv_timeout(Duration::from_millis(ms));
+        assert!(wait(100).is_err());
+        add("23456] a CPU dies: abcd\nbca");
+        assert!(wait(100).is_err());
+        add("d");
+        wait(10_000).unwrap();
+    });
+}
+
 fn move_often(moves: usize) {
     let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
     let path = directory.0.join("disk");
@@ -337,22 +363,25 @@ fn linux_writes_after_the_command() {
     command.arg("--disk").arg(&path).arg("--api").arg(&socket);
     let errors = directory.0.join("errors");
     command.stderr(File::create(&errors).unwrap());
-    let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut process = Vmm(command.stdout(Stdio::piped()).spawn().unwrap());
     let output = Output::default();
-    let mut serial = process.stdout.take().unwrap();
+    let mut serial = process.0.stdout.take().unwrap();
     let mut to = output.clone();
     let reader = thread::spawn(move || std::io::copy(&mut serial, &mut to));
     let messages = || fs::read_to_string(&errors).unwrap();
     while !messages().contains("restored the saved VM") {
-        assert!(process.try_wait().unwrap().is_none(), "{}", messages());
+        assert!(process.0.try_wait().unwrap().is_none(), "{}", messages());
         thread::sleep(Duration::from_millis(1));
     }
     wait_for_all_cpus(&output, 0, messages);
     let is_new = |from| text(&output, from).contains("Linux version");
     assert!(!is_new(0));
-    // Later than the letters that were only in the serial port.
-    let from = output.0.lock().unwrap().len();
-    wait_for_all_cpus(&output, from, messages);
+    // Each process prints at least one more letter every time. Then it has used all of its blocks, so
+    // after the reset, it finds other numbers in all of them.
+    for _ in 0..BLOCKS as u64 / LETTER {
+        let from = output.0.lock().unwrap().len();
+        wait_for_all_cpus(&output, from, messages);
+    }
 
     let identity = Identity::new(&socket, None, None).unwrap();
     client::operate(&socket, Operation::Pause, &identity).unwrap();
@@ -367,6 +396,7 @@ fn linux_writes_after_the_command() {
         thread::sleep(Duration::from_millis(1));
     };
     println!("the last writes before the save {first:?} and after it {last:?}");
+    assert!(last.iter().all(|&last| last >= BLOCKS as u64), "{last:?}");
 
     let from = output.0.lock().unwrap().len();
     for operation in [Operation::Reset, Operation::Resume] {
@@ -381,7 +411,7 @@ fn linux_writes_after_the_command() {
     let from = output.0.lock().unwrap().len();
     wait_for_all_cpus(&output, from, messages);
     client::terminate(&socket, None).unwrap();
-    assert_eq!(process.wait().unwrap().code(), Some(0), "{}", messages());
+    assert_eq!(process.0.wait().unwrap().code(), Some(0), "{}", messages());
     reader.join().unwrap().unwrap();
     assert_no_problems(&text(&output, 0));
 }

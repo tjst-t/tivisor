@@ -253,14 +253,22 @@ impl Guest {
     }
 }
 
-/// Waits until the processes on all CPUs have printed something after this position. `describe`
-/// tells more if they do not.
+/// Waits until the processes on all CPUs have printed something after this position, which can be
+/// anywhere, also in the middle of a message of the kernel. Fails if one has had a problem: it stops
+/// then, and the others would continue forever. `describe` tells more after a failure.
 pub fn wait_for_all_cpus(output: &Output, from: usize, describe: impl Fn() -> String) {
     let (sender, done) = channel();
     let (is_waiting, stop) = channel::<()>();
     let result = thread::scope(|scope| {
         scope.spawn(move || {
-            while running(&text(output, from)) != VCPUS as usize {
+            let before = String::from_utf8_lossy(&output.0.lock().unwrap()[..from]).into_owned();
+            let before = program_output(&before).len();
+            let is_over = || {
+                let program = program_output(&text(output, 0));
+                let new = program.get(before..).unwrap_or("");
+                running(new) == VCPUS as usize || new.contains('X')
+            };
+            while !is_over() {
                 let step = Duration::from_micros(500);
                 if stop.recv_timeout(step) != Err(RecvTimeoutError::Timeout) {
                     return;
@@ -278,6 +286,12 @@ pub fn wait_for_all_cpus(output: &Output, from: usize, describe: impl Fn() -> St
     if let Err(e) = result {
         panic!("{e}, {}:\n{}", describe(), text(output, 0));
     }
+    let text = text(output, 0);
+    assert!(
+        !program_output(&text).contains('X'),
+        "{}:\n{text}",
+        describe()
+    );
 }
 
 /// Fails if a process or the kernel has had a problem.
@@ -291,8 +305,7 @@ pub fn text(output: &Output, from: usize) -> String {
 }
 
 /// How many of the processes have printed their letters.
-pub fn running(text: &str) -> usize {
-    let output = program_output(text);
+fn running(output: &str) -> usize {
     let letters = output.bytes().filter(|b| (b'a'..b'e').contains(b));
     letters.collect::<BTreeSet<_>>().len()
 }
