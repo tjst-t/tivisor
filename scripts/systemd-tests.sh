@@ -7,7 +7,7 @@
 #
 # The "host" is a VM with Debian 13 (Linux 6.12, systemd 257), so nothing changes on this host, and
 # this needs no privileges. TiVisor runs in that VM, which needs nested virtualization. The VM has
-# no network. It needs 8 GiB of memory, at most 5 GiB below .tmp/, about 30 minutes, a download of 420 MB
+# no network. It needs 8 GiB of memory, at most 5 GiB below .tmp/, about 20 minutes, a download of 420 MB
 # the first time, scripts/fetch-test-kernel.sh, scripts/build-firmware.sh, and QEMU. The script does
 # not start if other tools are missing.
 #
@@ -28,6 +28,9 @@ url=https://cloud.debian.org/images/cloud/trixie/20261217-2695/$image
 checksum=9f1a8c1fbca490070086a4c815400a9e6da6815aabe14cc855f295177feb51b4d24eb88beeafcd8979231f7b0571b03cea264aa4a1c4eb8e18fcbcf8fb953c96
 
 [ $# -eq 0 ] || fail "there are no arguments"
+# The tests change the machine that they run on, so they only run on one with this serial number.
+mark=$(sed -n 's/^MARK = "\(.*\)"$/\1/p' "$(dirname "$0")/systemd-tests-in-vm.py")
+[ -n "$mark" ] || fail "there is no MARK in systemd-tests-in-vm.py"
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 qemu=${QEMU:-qemu-system-x86_64}
@@ -177,6 +180,7 @@ ulimit -f 7340032
 timeout --kill-after=10 "${TEST_LIMIT:-3600}" "$qemu" \
     -nodefaults -no-user-config -display none -vga std -nic none \
     -machine q35,accel=kvm -cpu host,migratable=off -smp 8 -m 8G \
+    -smbios "type=1,serial=$mark" \
     -drive "file=$work/disk,format=qcow2,if=none,id=disk,cache=unsafe,discard=unmap" \
     -device virtio-blk-pci,drive=disk \
     -drive "file=$work/block,format=qcow2,if=none,id=block,cache=unsafe" \

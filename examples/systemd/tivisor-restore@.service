@@ -11,6 +11,9 @@ Documentation=https://github.com/tjst-t/tivisor
 RequiresMountsFor=/var/lib/tivisor/%i
 After=network.target
 AssertPathExists=/var/lib/tivisor/%i/saved/state
+# Behind a link, a saved VM could be on a file system that is not mounted, and nothing would notice it.
+AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/saved
+AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/restored
 # The VM already runs in the other service.
 AssertPathExists=!%t/tivisor/%i
 # Not without the settings of the VM, because the limits for memory and CPU time are there.

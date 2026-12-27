@@ -320,7 +320,7 @@ Another script uses Ubuntu only through the serial console: the boot menu, the l
 scripts/console-tests.py       # needs tmux, python3, and what scripts/try-ubuntu.sh needs, but no sudo
 ```
 
-The [units for systemd](#running-vms-as-services-of-systemd) are tested in a VM with Debian 13, so the host does not change. This takes about 25 minutes, and downloads 420 MB the first time:
+The [units for systemd](#running-vms-as-services-of-systemd) are tested in a VM with Debian 13, so the host does not change. This takes about 20 minutes, and downloads 420 MB the first time:
 
 ```sh
 scripts/systemd-tests.sh       # needs nested virtualization, QEMU, 8 GiB of memory, and 5 GiB in .tmp/

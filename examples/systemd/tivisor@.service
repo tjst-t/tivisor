@@ -19,6 +19,12 @@ After=tivisor-restore@%i.service
 # exists, perhaps the restore has failed and can be repeated. Remove it when the VM runs.
 AssertPathExists=!/var/lib/tivisor/%i/saved
 AssertPathExists=!/var/lib/tivisor/%i/restored
+# Behind a link, a saved VM could be on a file system that is not mounted, and nothing would notice it.
+AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/saved
+AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/restored
+# The last step of the setup creates this file. It is missing if the setup was not finished, or if the
+# directory should be on another file system that is not mounted. A saved VM would be invisible then.
+AssertPathExists=/var/lib/tivisor/%i/vm
 # The VM already runs in the other service.
 AssertPathExists=!%t/tivisor/%i
 # Not without the settings of the VM, because the limits for memory and CPU time are there.
