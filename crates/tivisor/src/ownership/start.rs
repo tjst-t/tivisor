@@ -10,6 +10,7 @@ use super::{
     Contents, Generation, GenerationNumber, Generations, HostId, Owner, Record, RecordStore,
     ReplaceError, Revision, Rollback, StoreError, Usage,
 };
+use crate::saved::SavedId;
 
 /// What somebody wants to start, and what is known about it.
 #[derive(Debug, Clone)]
@@ -21,6 +22,8 @@ pub struct StartRequest {
     pub number: Option<u64>,
     /// Why it starts.
     pub cause: Cause,
+    /// The VM continues from saved data. `None` if it starts like a computer that is switched on.
+    pub restored: Option<RestoredFrom>,
     /// The newest complete generation in each store, among those of the owner in the record and
     /// the one that the record names (S-R4). Generations that are being prepared or were
     /// discarded do not count.
@@ -29,6 +32,16 @@ pub struct StartRequest {
     pub unverified: Unverified,
     /// Random, and never used before. It becomes the VM Generation ID if that has to change.
     pub new_generation_id: [u8; 16],
+}
+
+/// The saved data with which a VM continues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoredFrom {
+    /// Those of the data.
+    pub id: SavedId,
+    /// The VM Generation ID stays the same if nothing was set back. Only for a VM that moves, or that
+    /// continues exactly once (S-A7).
+    pub keeps_generation_id: bool,
 }
 
 /// Why a VM starts.
@@ -129,6 +142,8 @@ pub struct Report {
     pub revision: Revision,
     /// What was in the stores.
     pub found: Generations,
+    /// What was claimed. Another claim can have other consequences, also with the same problems.
+    pub claim: Claim,
 }
 
 /// Why a VM must not start, or why it must not be recorded as stopped.
@@ -144,6 +159,19 @@ pub enum Refusal {
     NotPrepared,
     /// A generation belongs to neither the record nor its owner. It must never be used.
     ForeignGeneration(GenerationNumber),
+    /// The memory of the VM is in these saved data. To start without them loses it, so somebody has
+    /// to claim that the disks do not continue ([`Claim::RolledBack`]).
+    HasSavedState(SavedId),
+    /// The VM should continue from saved data that do not have its last state. The disks only fit if
+    /// somebody sets them back too, and then claims that ([`Claim::RolledBack`]).
+    NotLastState {
+        /// The data that have it. `None` if the VM ran after every save, or may have.
+        last: Option<SavedId>,
+        /// Whether the VM was stopped.
+        usage: Usage,
+    },
+    /// The VM should continue from saved data, and nobody knows whether its disks fit.
+    UnknownDisks,
     /// Somebody has to accept these problems first. There are none if the ones that were accepted
     /// are gone.
     Problems(Report),
@@ -173,6 +201,30 @@ impl fmt::Display for Refusal {
                 "the generation {sequence} of the owner {owner} does not belong to the \
                  ownership record"
             ),
+            Self::HasSavedState(id) => write!(
+                f,
+                "the last state of the VM is in the saved data {id}, with what was in its memory"
+            ),
+            Self::NotLastState { last: Some(id), .. } => write!(
+                f,
+                "the last state of the VM is in other saved data: those with the ID {id}"
+            ),
+            Self::NotLastState {
+                usage: Usage::InUse,
+                ..
+            } => write!(
+                f,
+                "the VM was not stopped properly after its last start, so it can have run after \
+                 these data were saved"
+            ),
+            Self::NotLastState { .. } => write!(
+                f,
+                "these saved data do not have the last state of the VM: it was started after they \
+                 were saved"
+            ),
+            Self::UnknownDisks => {
+                write!(f, "it is not known whether the disks fit to the saved data")
+            }
             Self::Problems(Report { problems, .. }) if problems.any() => problems.fmt(f),
             Self::Problems(_) => write!(f, "the accepted problems do not exist any more"),
             Self::RolledBackAtEnd => write!(
@@ -230,6 +282,22 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
         Claim::RolledBack(rollback) => Some(rollback),
         Claim::Continues | Claim::Unknown => None,
     };
+    // The memory of a VM only fits to its disks from the same moment.
+    if !claimed.is_some_and(Rollback::disk) {
+        match (&request.restored, record.saved_state) {
+            (None, None) => {}
+            (None, Some(id)) => return Err(Refusal::HasSavedState(id)),
+            (Some(_), _) if claim == Claim::Unknown => return Err(Refusal::UnknownDisks),
+            (Some(restored), last) => {
+                // After a rollback that was registered, the disks are not those of that moment.
+                let is_set_back = record.rollback.is_some_and(Rollback::disk);
+                if last != Some(restored.id) || is_set_back {
+                    let usage = record.usage;
+                    return Err(Refusal::NotLastState { last, usage });
+                }
+            }
+        }
+    }
     let rollback = match (claimed, record.rollback) {
         (Some(a), Some(b)) => Some(a.and(b)),
         (a, b) => a.or(b),
@@ -258,6 +326,7 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
         problems,
         revision: stored.revision(),
         found: found.clone(),
+        claim,
     };
     // Whoever accepted something else has to look again, even if it is less than before.
     let agreed = match accepted {
@@ -269,7 +338,9 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
     }
 
     // Of the claim, the record and the comparison, the most dangerous one counts (S-A7).
-    let generation_id_changed = claim != Claim::Continues || rollback.is_some() || mismatch;
+    let is_copy = request.restored.is_some_and(|r| !r.keeps_generation_id);
+    let generation_id_changed =
+        claim != Claim::Continues || rollback.is_some() || mismatch || is_copy;
     Ok(Start {
         contents: Contents {
             owner: owner.clone(),
@@ -281,6 +352,7 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
                 record.generation_id
             },
             rollback: None,
+            saved_state: None,
         },
         generation_id_changed,
         problems,
@@ -308,6 +380,7 @@ fn create(request: &StartRequest) -> Result<Start, Refusal> {
             usage: Usage::InUse,
             generation_id: request.new_generation_id,
             rollback: None,
+            saved_state: None,
         },
         generation_id_changed: true,
         problems: Problems::default(),
@@ -482,6 +555,8 @@ pub struct Started {
     record: Record,
     generation_id_changed: bool,
     problems: Problems,
+    /// What the record said before, for [`undo`].
+    before: Contents,
     lock: RunLock,
 }
 
@@ -530,33 +605,103 @@ impl Started {
     }
 }
 
-/// Decides whether the VM may start, and writes that it is in use. No vCPU may run before this
-/// succeeded.
+/// A VM that may start, although the record does not say so yet. It has the lock of the VM.
+#[cfg(not(miri))]
+#[derive(Debug)]
+pub struct Prepared {
+    old: Option<Record>,
+    start: Start,
+    lock: RunLock,
+}
+
+#[cfg(not(miri))]
+impl Prepared {
+    /// What was decided. The VM Generation ID is the one that the VM has to get.
+    pub fn start(&self) -> &Start {
+        &self.start
+    }
+
+    /// Writes that the VM is in use. No vCPU may run before this succeeded, and no device may change
+    /// anything.
+    ///
+    /// If the record has changed since [`prepare`], the VM does not start: whoever changed it can have
+    /// started the VM somewhere else. If this fails, the lock is free again.
+    pub fn begin(self, store: &dyn RecordStore) -> Result<Started, OwnershipError> {
+        let Self { old, start, lock } = self;
+        check_lock(store, &lock)?;
+        let record = Record::new(start.contents)?;
+        replace(store, old.as_ref().map(Record::revision), &record)?;
+        let before = match old {
+            Some(old) => old.contents().clone(),
+            // A record cannot be removed again. This VM exists now, and is stopped.
+            None => Contents {
+                usage: Usage::Stopped,
+                ..record.contents().clone()
+            },
+        };
+        Ok(Started {
+            record,
+            generation_id_changed: start.generation_id_changed,
+            problems: start.problems,
+            before,
+            lock,
+        })
+    }
+}
+
+/// Decides whether the VM may start, and changes nothing. The time until [`Prepared::begin`] is for
+/// everything that can fail before the VM runs.
 ///
 /// The lock has to be that of the record. If this fails, it is free again.
+#[cfg(not(miri))]
+pub fn prepare(
+    store: &dyn RecordStore,
+    lock: RunLock,
+    request: &StartRequest,
+) -> Result<Prepared, OwnershipError> {
+    check_lock(store, &lock)?;
+    let old = store.read()?;
+    let start = decide(old.as_ref(), request).map_err(OwnershipError::Refused)?;
+    Ok(Prepared { old, start, lock })
+}
+
+/// [`prepare`] and [`Prepared::begin`] in one step, for a VM that needs nothing in between.
 #[cfg(not(miri))]
 pub fn begin(
     store: &dyn RecordStore,
     lock: RunLock,
     request: &StartRequest,
 ) -> Result<Started, OwnershipError> {
-    check_lock(store, &lock)?;
-    let old = store.read()?;
-    let start = decide(old.as_ref(), request).map_err(OwnershipError::Refused)?;
-    let record = Record::new(start.contents)?;
-    // After a conflict, this does not try again: whoever changed the record can have started the
-    // VM somewhere else.
-    replace(store, old.as_ref().map(Record::revision), &record)?;
-    Ok(Started {
-        record,
-        generation_id_changed: start.generation_id_changed,
-        problems: start.problems,
-        lock,
-    })
+    prepare(store, lock, request)?.begin(store)
+}
+
+/// Writes again what the record said before [`Prepared::begin`], and then gives the lock back. The
+/// guest has not executed any instruction, and nothing on the host has changed because of the VM.
+/// Whoever is not certain of that must not call this, because the same saved data could then be used
+/// a second time.
+///
+/// If somebody changed the record in the meantime, this changes nothing: the VM then looks like one
+/// that was not stopped. The same is true if this process ends before the record is written.
+///
+/// The errors are those of [`finish`], but a conflict is final too.
+#[cfg(not(miri))]
+pub fn undo(store: &dyn RecordStore, started: Started) -> Result<Record, FinishError> {
+    let undo = || {
+        check_lock(store, &started.lock)?;
+        let record = Record::new(started.before.clone())?;
+        replace(store, Some(started.record.revision()), &record)?;
+        Ok(record)
+    };
+    let result = undo();
+    let is_final = matches!(result, Err(OwnershipError::Conflict));
+    end(started, result, is_final)
 }
 
 /// Writes that the VM was stopped, with its last generations, and then gives the lock back. All
 /// threads of the VM have ended, and the generations are on the disk.
+///
+/// `saved_state` has the last state of the VM, if it has not continued since that save. This has to
+/// be certain: whoever restores these data later gets no warning.
 ///
 /// If the VM belongs to somebody else by now, the record does not change (S-R3). It does not
 /// change either if the generations are not at least those of the record. The lock is free again
@@ -573,8 +718,20 @@ pub fn finish(
     store: &dyn RecordStore,
     started: Started,
     generations: &Generations,
+    saved_state: Option<SavedId>,
 ) -> Result<Record, FinishError> {
-    let error = match record_stop(store, &started, generations) {
+    let result = record_stop(store, &started, generations, saved_state);
+    end(started, result, false)
+}
+
+/// Gives the lock back, unless another call could still write the record.
+#[cfg(not(miri))]
+fn end(
+    started: Started,
+    result: Result<Record, OwnershipError>,
+    is_final: bool,
+) -> Result<Record, FinishError> {
+    let error = match result {
         Ok(record) => {
             // Not before the record is written: a second VM could start, and would then be
             // recorded as stopped.
@@ -587,7 +744,7 @@ pub fn finish(
         OwnershipError::Store(_) | OwnershipError::Conflict | OwnershipError::Unknown(_) => true,
         OwnershipError::Refused(_) | OwnershipError::WrongLock => false,
     };
-    let started = can_repeat.then(|| Box::new(started));
+    let started = (can_repeat && !is_final).then(|| Box::new(started));
     Err(FinishError { error, started })
 }
 
@@ -596,6 +753,7 @@ fn record_stop(
     store: &dyn RecordStore,
     started: &Started,
     generations: &Generations,
+    saved_state: Option<SavedId>,
 ) -> Result<Record, OwnershipError> {
     check_lock(store, &started.lock)?;
     let owner = &started.record.contents().owner;
@@ -614,11 +772,12 @@ fn record_stop(
         // A rollback that somebody registered in the meantime stays.
         contents.generations = generations.clone();
         contents.usage = Usage::Stopped;
+        contents.saved_state = saved_state;
         Ok(())
     })
 }
 
-/// Why [`finish`] did not record that the VM was stopped.
+/// Why [`finish`] or [`undo`] did not write the record.
 #[cfg(not(miri))]
 #[derive(Debug)]
 pub struct FinishError {

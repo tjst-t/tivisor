@@ -83,6 +83,7 @@ pub mod saved;
 #[doc(hidden)]
 pub mod seccomp;
 pub mod serial;
+mod sha256;
 pub mod smbios;
 pub mod stop;
 mod stop_time;

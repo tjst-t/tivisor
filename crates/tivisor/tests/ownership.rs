@@ -57,6 +57,7 @@ fn record(number: u64) -> Record {
         usage: Usage::Stopped,
         generation_id: [number as u8; 16],
         rollback: None,
+        saved_state: None,
     };
     Record::new(contents).unwrap()
 }
@@ -66,6 +67,7 @@ fn request(cause: Cause) -> StartRequest {
         host: HostId::new(b"host").unwrap(),
         number: None,
         cause,
+        restored: None,
         found: Generations::default(),
         unverified: Unverified::Start,
         new_generation_id: [7; 16],
@@ -308,7 +310,7 @@ fn a_running_vm_is_not_a_killed_one() {
     assert!(!*started.generation_id_changed());
 
     let generations = started.record().contents().generations.clone();
-    finish(&store, started, &generations).unwrap();
+    finish(&store, started, &generations, None).unwrap();
     let started = start(&store);
     assert_eq!(*started.problems(), Problems::default());
     drop(started);

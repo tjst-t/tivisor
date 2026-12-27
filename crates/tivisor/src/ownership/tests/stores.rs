@@ -257,6 +257,7 @@ fn start_request() -> StartRequest {
         host: stopped().owner.host,
         number: Some(stopped().owner.number),
         cause: Cause::Automatic,
+        restored: None,
         found: Generations::default(),
         unverified: Unverified::Start,
         new_generation_id: [2; 16],
@@ -335,7 +336,7 @@ fn a_stopped_vm_is_recorded_unless_it_has_another_owner() {
         let started = begin(&store, lock, &start_request()).unwrap();
         assert_eq!(store.contents().as_ref(), Some(&in_use));
         *store.events.borrow_mut() = events.iter().rev().copied().collect();
-        let result = finish(&store, started, last).map_err(|e| {
+        let result = finish(&store, started, last, None).map_err(|e| {
             // Only a refusal is final.
             let is_refused = matches!(e.error, OwnershipError::Refused(_));
             assert_eq!(e.started.is_none(), is_refused, "{e:?}");
@@ -395,6 +396,125 @@ fn a_stopped_vm_is_recorded_unless_it_has_another_owner() {
     assert!(matches!(result, Err(OwnershipError::Conflict)));
 }
 
+/// The VM has not run, so the record says the same as before. The next start has to find the same
+/// saved data, the same problems and the same registered rollback.
+#[test]
+fn a_start_can_be_undone() {
+    let directory = TestDirectory::new();
+    let lock = || directory.store().lock();
+    let id = SavedId([7; 16]);
+    let saved = Contents {
+        saved_state: Some(id),
+        ..stopped()
+    };
+    let killed = Contents {
+        usage: Usage::InUse,
+        ..stopped()
+    };
+    let set_back = Contents {
+        rollback: Some(DISK),
+        ..stopped()
+    };
+    let request = StartRequest {
+        cause: Cause::Requested {
+            claim: Claim::RolledBack(Rollback::ALL),
+            accepted: None,
+        },
+        ..start_request()
+    };
+    for before in [&saved, &killed, &set_back] {
+        // The events of the undo, and what the record says after it. Everything else is final.
+        for (events, is_undone, is_final) in [
+            (&[][..], true, true),
+            (&[UnknownBefore], true, true),
+            (&[UnknownAfter], true, true),
+            (&[Registers], false, true),
+            (&[GivesAway], false, true),
+            (&[Fails], false, false),
+            (&[UnknownBefore; 3], false, false),
+        ] {
+            let store = Script::new(Some(before.clone()), &[]);
+            let started = begin(&store, lock().unwrap(), &request).unwrap();
+            let in_use = Contents {
+                usage: Usage::InUse,
+                generation_id: [2; 16],
+                ..stopped()
+            };
+            assert_eq!(store.contents().as_ref(), Some(&in_use));
+            *store.events.borrow_mut() = events.to_vec();
+            let result = undo(&store, started);
+            assert_eq!(result.is_ok(), is_undone, "{events:?}");
+            assert_eq!(lock().is_ok(), is_final, "{events:?}");
+            let found = store.contents().unwrap();
+            match is_undone {
+                true => assert_eq!(&found, before, "{events:?}"),
+                false => assert_eq!(found.usage, Usage::InUse, "{events:?}"),
+            }
+        }
+    }
+
+    // There was no record, and it cannot go away. But the VM is stopped.
+    let store = Script::new(None, &[]);
+    let create = StartRequest {
+        cause: Cause::Create {
+            prepared: Generations::default(),
+        },
+        ..start_request()
+    };
+    let started = begin(&store, lock().unwrap(), &create).unwrap();
+    let expected = Contents {
+        usage: Usage::Stopped,
+        ..started.record().contents().clone()
+    };
+    undo(&store, started).unwrap();
+    assert_eq!(store.contents(), Some(expected));
+}
+
+/// Until the VM really runs, nothing says that it does.
+#[test]
+fn a_prepared_start_changes_nothing() {
+    let directory = TestDirectory::new();
+    let store = Script::new(Some(stopped()), &[]);
+    let lock = || directory.store().lock();
+    let prepared = prepare(&store, lock().unwrap(), &start_request()).unwrap();
+    assert_eq!(store.contents(), Some(stopped()));
+    assert!(matches!(lock(), Err(LockError::Running)));
+    drop(prepared);
+
+    let prepared = prepare(&store, lock().unwrap(), &start_request()).unwrap();
+    let expected = prepared.start().contents.clone();
+    let started = prepared.begin(&store).unwrap();
+    assert_eq!(store.contents(), Some(expected));
+    drop(started);
+
+    // Somebody changes the record in between.
+    let prepared = prepare(&store, lock().unwrap(), &start_request()).unwrap();
+    store.change(|c| c.rollback = Some(DISK));
+    let changed = store.contents();
+    let result = prepared.begin(&store);
+    assert!(matches!(result, Err(OwnershipError::Conflict)));
+    assert_eq!(store.contents(), changed);
+    assert!(lock().is_ok());
+}
+
+#[test]
+fn a_stop_tells_which_saved_data_have_the_last_state() {
+    let directory = TestDirectory::new();
+    let lock = || directory.store().lock().unwrap();
+    let id = SavedId([7; 16]);
+    let store = Script::new(Some(stopped()), &[]);
+    let started = begin(&store, lock(), &start_request()).unwrap();
+    // It has to survive that somebody else changes the record at the same time.
+    *store.events.borrow_mut() = vec![UnknownAfter, Registers];
+    finish(&store, started, &Generations::default(), Some(id)).unwrap();
+    let expected = Contents {
+        saved_state: Some(id),
+        rollback: Some(DISK),
+        ..stopped()
+    };
+    assert_eq!(store.contents(), Some(expected));
+}
+
 #[test]
 fn a_stop_that_was_not_recorded_can_be_repeated() {
     let directory = TestDirectory::new();
@@ -416,7 +536,7 @@ fn a_stop_that_was_not_recorded_can_be_repeated() {
             let started = begin(&store, lock().unwrap(), &start_request()).unwrap();
             *store.events.borrow_mut() = events.to_vec();
             store.events.borrow_mut().reverse();
-            let failure = finish(&store, started, &last).unwrap_err();
+            let failure = finish(&store, started, &last, None).unwrap_err();
             let found = match failure.error {
                 OwnershipError::Store(_) => "store",
                 OwnershipError::Conflict => "conflict",
@@ -427,7 +547,7 @@ fn a_stop_that_was_not_recorded_can_be_repeated() {
             let started = failure.started.expect("the VM comes back");
             assert!(matches!(lock(), Err(LockError::Running)), "{events:?}");
             if is_repeated {
-                finish(&store, *started, &last).unwrap();
+                finish(&store, *started, &last, None).unwrap();
                 let expected = Contents {
                     generations: last.clone(),
                     rollback,
@@ -454,7 +574,7 @@ fn a_stop_can_be_repeated_after_waiting_too_long() {
     let other = std::fs::File::open(directory.0.join("lock")).unwrap();
     other.try_lock().unwrap();
     let impatient = directory.store().with_timeout(Duration::ZERO);
-    let failure = finish(&impatient, started, &Generations::default()).unwrap_err();
+    let failure = finish(&impatient, started, &Generations::default(), None).unwrap_err();
     match &failure.error {
         OwnershipError::Store(StoreError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
         e => panic!("{e:?}"),
@@ -462,7 +582,7 @@ fn a_stop_can_be_repeated_after_waiting_too_long() {
     assert!(matches!(store.lock(), Err(LockError::Running)));
     other.unlock().unwrap();
     let started = failure.started.expect("the VM comes back");
-    finish(&store, *started, &Generations::default()).unwrap();
+    finish(&store, *started, &Generations::default(), None).unwrap();
     let record = store.read().unwrap().unwrap();
     assert_eq!(record.contents(), &stopped());
     assert!(store.lock().is_ok());
@@ -523,7 +643,7 @@ fn a_vm_with_older_generations_is_not_recorded_as_stopped() {
             let lock = directory.store().lock().unwrap();
             let started = begin(&store, lock, &request).unwrap();
             let last = generations(last.clone());
-            let result = finish(&store, started, &last);
+            let result = finish(&store, started, &last, None);
             // The result still exists, but the VM does not.
             assert!(directory.store().lock().is_ok());
             let found = match result {
@@ -584,7 +704,7 @@ fn a_vm_is_locked_from_the_first_to_the_last_change() {
     assert!(matches!(lock(), Err(LockError::Running)));
     // Whoever manages the VM can still do this.
     register_rollback(&directory.store(), DISK).unwrap();
-    finish(&store, started, &Generations::default()).unwrap();
+    finish(&store, started, &Generations::default(), None).unwrap();
     // It is free after a VM that does not start, too.
     let request = StartRequest {
         host: host("elsewhere"),
@@ -615,7 +735,7 @@ fn the_lock_of_another_vm_is_refused() {
     let started = begin(&store, lock, &start_request()).unwrap();
     let other = other.store();
     other.replace(None, started.record()).unwrap();
-    let result = finish(&other, started, &Generations::default());
+    let result = finish(&other, started, &Generations::default(), None);
     assert!(matches!(
         result,
         Err(FinishError {

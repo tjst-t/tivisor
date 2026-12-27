@@ -448,6 +448,7 @@ fn replaced_files_do_not_let_a_vm_start_twice() {
     let start = |test: &TestDirectory, lock| {
         let contents = numbered(1).contents().clone();
         let request = StartRequest {
+            restored: None,
             host: contents.owner.host,
             number: None,
             cause: Cause::Automatic,
@@ -480,7 +481,7 @@ fn replaced_files_do_not_let_a_vm_start_twice() {
     assert!(refused, "{result:?}");
     assert!(matches!(moved.store().lock(), Err(LockError::Running)));
     // The VM that runs goes on with its own directory.
-    finish(&store, started, &Generations::default()).unwrap();
+    finish(&store, started, &Generations::default(), None).unwrap();
     let record = moved.store().read().unwrap().unwrap();
     assert_eq!(record.contents().usage, Usage::Stopped);
 }

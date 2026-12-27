@@ -3,15 +3,16 @@
 use std::ffi::CStr;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use std::{process, thread};
 
 use super::record::MAX_LEN;
 use super::{Record, RecordStore, ReplaceError, Revision, StoreError};
+use crate::open_file::{identity, status};
 
 /// The record.
 const RECORD: &CStr = c"record";
@@ -68,9 +69,8 @@ impl RecordStore for FileStore {
 
     fn accepts_lock(&self, lock: &RunLock) -> Result<bool, StoreError> {
         // Both are open, so nothing else can have the same number.
-        let [ours, locked] = [&self.directory.file, &lock.0.file].map(File::metadata);
-        let (ours, locked) = (ours?, locked?);
-        Ok((ours.dev(), ours.ino()) == (locked.dev(), locked.ino()))
+        let [ours, locked] = [&self.directory.file, &lock.0.file].map(status);
+        Ok(identity(&ours?) == identity(&locked?))
     }
 }
 
@@ -220,9 +220,7 @@ impl Files for Directory {
     fn exclusive(&self) -> io::Result<Lock> {
         // Nobody ever removes this file. Two processes could then lock different files.
         let mut file = self.open_file(LOCK, libc::O_RDWR | libc::O_CREAT)?;
-        if !file.metadata()?.is_file() {
-            return Err(not_a_file());
-        }
+        check_is_file(&file)?;
         let start = Instant::now();
         loop {
             file = match Lock::take(file)? {
@@ -242,12 +240,20 @@ impl Files for Directory {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             file => file?,
         };
-        if !file.metadata()?.is_file() {
-            return Err(not_a_file());
+        check_is_file(&file)?;
+        // One more than a record can have.
+        let mut data = [0; MAX_LEN + 1];
+        let mut len = 0;
+        while len < data.len() {
+            // Not `read`, which a restricted process may only use for signals (D-41).
+            match file.read_at(&mut data[len..], len as u64) {
+                Ok(0) => break,
+                Ok(read) => len += read,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
         }
-        let mut data = Vec::new();
-        file.take(MAX_LEN as u64 + 1).read_to_end(&mut data)?;
-        Ok(Some(data))
+        Ok(Some(data[..len].to_vec()))
     }
 
     fn create(&self) -> io::Result<File> {
@@ -328,6 +334,10 @@ fn check(result: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-fn not_a_file() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "it is not a regular file")
+fn check_is_file(file: &File) -> io::Result<()> {
+    if status(file)?.st_mode & libc::S_IFMT == libc::S_IFREG {
+        return Ok(());
+    }
+    let text = "it is not a regular file";
+    Err(io::Error::new(io::ErrorKind::InvalidInput, text))
 }

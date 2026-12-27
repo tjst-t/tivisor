@@ -41,7 +41,7 @@ use crate::serial::SerialState;
 use crate::vcpu_state::VcpuState;
 pub(crate) use configuration::MAX_VCPUS;
 use file::{FromStart, Target};
-use format::{HEADER_LEN, Header, decode, encode, sections};
+use format::{HEADER_LEN, Header, Item, Reader, decode, encode, sections};
 
 /// Connects a saved state with the file of its RAM. It is different each time a VM is saved.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,6 +51,18 @@ impl SavedId {
     /// Creates a random ID.
     pub fn random() -> io::Result<Self> {
         random_id().map(Self)
+    }
+}
+
+impl Item for SavedId {
+    const MIN_LEN: usize = 16;
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
+        self.0.write(out)
+    }
+
+    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
+        <[u8; 16]>::read(input).map(Self)
     }
 }
 

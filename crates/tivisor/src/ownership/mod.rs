@@ -8,7 +8,8 @@
 //!   with a service that all of them reach, and tests it with [`conformance`].
 //! - [`FileStore`] is the implementation for one host.
 //! - [`decide`] has the rules for starting a VM. It only handles values.
-//! - [`begin`] and [`finish`] apply them around the time in which the VM runs.
+//! - [`prepare`], [`Prepared::begin`] and [`finish`] apply them around the time in which the VM
+//!   runs. [`undo`] is for a VM that did not run at all.
 //!
 //! `docs/spec/03-firmware-boot/04-ownership-record.md` describes the format and the rules.
 
@@ -18,6 +19,7 @@ use std::io;
 pub mod conformance;
 #[cfg(not(miri))]
 mod file;
+mod host;
 mod record;
 mod start;
 #[cfg(test)]
@@ -25,16 +27,17 @@ mod tests;
 
 #[cfg(not(miri))]
 pub use file::{FileStore, LockError, RunLock};
+pub use host::HostIdError;
 pub use record::{
     Contents, Generation, GenerationNumber, Generations, HostId, Owner, Record, RecordError,
     Revision, Rollback, Usage,
 };
 pub use start::{
-    Cause, Claim, OwnershipError, Problems, Refusal, Report, Start, StartRequest, Unverified,
-    decide, register_rollback,
+    Cause, Claim, OwnershipError, Problems, Refusal, Report, RestoredFrom, Start, StartRequest,
+    Unverified, decide, register_rollback,
 };
 #[cfg(not(miri))]
-pub use start::{FinishError, Started, begin, finish};
+pub use start::{FinishError, Prepared, Started, begin, finish, prepare, undo};
 
 /// Where the record of one VM is.
 ///

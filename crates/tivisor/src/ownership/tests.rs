@@ -1,6 +1,6 @@
 use super::*;
-use crate::saved::ItemError;
 use crate::saved::format::crc32;
+use crate::saved::{ItemError, SavedId};
 
 #[cfg(not(miri))]
 mod files;
@@ -33,6 +33,7 @@ fn full() -> Contents {
         usage: Usage::Stopped,
         generation_id: [0x33; 16],
         rollback: Rollback::new(true, false, true),
+        saved_state: Some(SavedId([0x44; 16])),
     }
 }
 
@@ -41,6 +42,7 @@ fn empty() -> Contents {
         generations: Generations::default(),
         usage: Usage::InUse,
         rollback: None,
+        saved_state: None,
         ..full()
     }
 }
@@ -52,7 +54,7 @@ fn owner_bytes() -> Vec<u8> {
 }
 
 /// The same as [`full`], byte for byte, in pieces.
-fn full_bytes() -> [Vec<u8>; 6] {
+fn full_bytes() -> [Vec<u8>; 7] {
     [
         owner_bytes(),
         vec![
@@ -64,6 +66,7 @@ fn full_bytes() -> [Vec<u8>; 6] {
         vec![2],
         vec![0x33; 16],
         vec![1, 1, 0, 1],
+        [&[1][..], &[0x44; 16]].concat(),
     ]
 }
 
@@ -71,7 +74,7 @@ fn full_bytes() -> [Vec<u8>; 6] {
 fn data(contents: &[Vec<u8>]) -> Vec<u8> {
     let mut data = [
         &b"TVOWNER\0"[..],
-        &[1, 0, 0, 0],
+        &[2, 0, 0, 0],
         &REVISION,
         &contents.concat(),
     ]
@@ -88,6 +91,7 @@ fn the_bytes_are_as_documented() {
         vec![0],
         vec![1],
         vec![0x33; 16],
+        vec![0],
         vec![0],
     ];
     for (contents, bytes) in [(full(), full_bytes()), (empty(), empty_bytes)] {
@@ -126,7 +130,7 @@ fn the_longest_record_is_accepted() {
     let record = Record::new(contents).unwrap();
     let data = record.to_bytes().unwrap();
     // The document has this number.
-    assert_eq!(data.len(), 490);
+    assert_eq!(data.len(), 507);
     assert_eq!(Record::from_bytes(&data), Ok(record));
 }
 
@@ -143,7 +147,7 @@ fn the_name_of_a_host_has_limits() {
 fn wrong_contents_are_neither_read_nor_written() {
     let value = |text| RecordError::Content(ItemError::Value(text));
     type Change = fn(&mut Contents);
-    let changes: [(Change, RecordError); 6] = [
+    let changes: [(Change, RecordError); 7] = [
         (
             |c| c.owner.number = 0,
             value("the number of the owner is 0"),
@@ -152,6 +156,10 @@ fn wrong_contents_are_neither_read_nor_written() {
             // A generation of the owner itself is correct, as `full` shows.
             |c| c.owner.number = 0x0101,
             value("a generation of a later owner"),
+        ),
+        (
+            |c| c.usage = Usage::InUse,
+            value("a saved state of a VM that is in use"),
         ),
         (
             |c| c.generations.variables = Some(generation(0x0103, 0, &[1])),
@@ -206,6 +214,7 @@ fn wrong_data_are_rejected() {
     assert_eq!(with(2, &hash(65)), too_many(65, 64));
     assert_eq!(with(2, &[2]), value("a flag that is neither 0 nor 1"));
 
+    assert_eq!(with(3, &[1]), value("a saved state of a VM that is in use"));
     for usage in [0, 3, 255] {
         assert_eq!(with(3, &[usage]), value("the usage"));
     }
@@ -214,8 +223,9 @@ fn wrong_data_are_rejected() {
         with(5, &[1, 2, 0, 0]),
         value("a flag that is neither 0 nor 1")
     );
-    assert_eq!(with(5, &[1, 1, 1]), content(ItemError::Truncated));
-    assert_eq!(with(5, &[0, 0]), content(ItemError::ExtraData));
+    assert_eq!(with(6, &[1; 16]), content(ItemError::Truncated));
+    assert_eq!(with(6, &[2]), value("a flag that is neither 0 nor 1"));
+    assert_eq!(with(6, &[0, 0]), content(ItemError::ExtraData));
 }
 
 #[test]
@@ -242,8 +252,8 @@ fn a_wrong_frame_is_rejected() {
         let expected = match bit / 8 {
             0..8 => RecordError::NotRecord,
             8..12 => RecordError::Version {
-                found: 1 ^ (1 << (bit - 64)),
-                supported: 1,
+                found: 2 ^ (1 << (bit - 64)),
+                supported: 2,
             },
             _ => RecordError::Checksum,
         };

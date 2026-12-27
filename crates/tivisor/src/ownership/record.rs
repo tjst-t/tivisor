@@ -3,13 +3,13 @@
 use std::fmt;
 
 use super::StoreError;
-use crate::saved::ItemError;
 use crate::saved::format::{Item, codes, crc32, read_all, record};
 use crate::saved::random_id;
+use crate::saved::{ItemError, SavedId};
 
 const MAGIC: [u8; 8] = *b"TVOWNER\0";
 /// Changes whenever anything in the format changes.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Magic number and version.
 const HEADER_LEN: usize = 12;
 const CHECKSUM_LEN: usize = 4;
@@ -100,6 +100,10 @@ pub struct Contents {
     pub generation_id: [u8; 16],
     /// What was set back to an earlier state since the VM ran. The next start tells the guest.
     pub rollback: Option<Rollback>,
+    /// The saved data with the last state of the VM, which has not continued since. Only these data
+    /// fit to its disks, and a start without them loses what was in its memory. Always `None` while
+    /// the VM is in use.
+    pub saved_state: Option<SavedId>,
 }
 
 record!(Contents {
@@ -108,6 +112,7 @@ record!(Contents {
     usage: Usage,
     generation_id: [u8; 16],
     rollback: Option<Rollback>,
+    saved_state: Option<SavedId>,
 } check Contents::check);
 
 impl Contents {
@@ -116,6 +121,9 @@ impl Contents {
         let mut generations = self.generations.iter();
         if generations.any(|generation| generation.number.owner > newest) {
             return Err("a generation of a later owner");
+        }
+        if self.usage == Usage::InUse && self.saved_state.is_some() {
+            return Err("a saved state of a VM that is in use");
         }
         Ok(())
     }

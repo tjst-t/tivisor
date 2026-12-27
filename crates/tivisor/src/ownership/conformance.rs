@@ -27,6 +27,7 @@ use super::{
     Contents, Generation, GenerationNumber, Generations, HostId, Owner, Record, RecordStore,
     ReplaceError, Revision, Rollback, Usage,
 };
+use crate::saved::SavedId;
 
 /// How often several threads change the same record.
 const ROUNDS: u64 = 100;
@@ -54,6 +55,7 @@ fn contents(number: u64) -> Contents {
         usage: Usage::Stopped,
         generation_id: [0; 16],
         rollback: None,
+        saved_state: None,
     }
 }
 
@@ -81,9 +83,10 @@ fn long_record(number: u64) -> Record {
             variables: generation(u64::MAX, 0),
             tpm: generation(0, 0xff),
         },
-        usage: Usage::InUse,
+        usage: Usage::Stopped,
         generation_id: [0xa5; 16],
         rollback: Some(Rollback::ALL),
+        saved_state: Some(SavedId([0x5a; 16])),
     };
     Record::new(contents).expect("the record is correct")
 }

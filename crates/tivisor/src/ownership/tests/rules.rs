@@ -82,6 +82,7 @@ fn recorded(states: [State; 2], usage: Usage, rollback: Option<Rollback>) -> Con
         usage,
         generation_id: OLD_ID,
         rollback,
+        saved_state: None,
     }
 }
 
@@ -91,6 +92,7 @@ fn request(states: [State; 2], cause: Cause) -> StartRequest {
         host: host("here"),
         number: Some(OWNER),
         cause,
+        restored: None,
         found: Generations { variables, tpm },
         unverified: Unverified::Start,
         new_generation_id: NEW_ID,
@@ -112,6 +114,7 @@ fn accept(record: &Record, request: &StartRequest, claim: Claim, problems: Probl
             problems,
             revision: record.revision(),
             found: request.found.clone(),
+            claim,
         }),
     }
 }
@@ -156,6 +159,7 @@ fn outcome(record: &Record, request: &StartRequest) -> Result<([u8; 16], Problem
         usage: Usage::InUse,
         generation_id: id,
         rollback: None,
+        saved_state: None,
     };
     assert_eq!(start.contents, expected);
     Ok((id, start.problems))
@@ -336,6 +340,31 @@ fn a_vm_can_refuse_to_start_unverified() {
     );
 }
 
+/// The same problems are something else with another claim: this one keeps the VM Generation ID,
+/// and nobody saw that.
+#[test]
+fn accepted_problems_only_count_for_the_claim_that_was_shown() {
+    let states = [Same, Same];
+    let in_use = record(states, Usage::InUse, None);
+    let mut request = StartRequest {
+        unverified: Unverified::Refuse,
+        ..request(states, requested(Claim::Unknown))
+    };
+    let Err(Refusal::Problems(shown)) = decide(Some(&in_use), &request) else {
+        panic!("somebody has to accept this");
+    };
+    request.cause = Cause::Requested {
+        claim: Claim::Continues,
+        accepted: Some(shown.clone()),
+    };
+    assert_eq!(problems(&in_use, &request), Err(UNVERIFIED));
+    request.cause = Cause::Requested {
+        claim: Claim::Unknown,
+        accepted: Some(shown),
+    };
+    assert_eq!(problems(&in_use, &request), Ok((NEW_ID, UNVERIFIED)));
+}
+
 /// Whoever accepts problems only accepts the ones that they saw, and only once.
 #[test]
 fn only_what_somebody_saw_can_be_accepted() {
@@ -463,6 +492,118 @@ fn a_new_vm_only_has_what_was_prepared() {
     }
 }
 
+/// What memory the VM has, what its disks are, and what somebody says about them. The rest is the
+/// same as in [`all_combinations_follow_the_rules`].
+#[test]
+fn the_memory_has_to_fit_to_the_disks() {
+    let ids = [1, 2].map(|byte| SavedId([byte; 16]));
+    let disk = Rollback::new(true, false, false).unwrap();
+    let not_disk = Rollback::new(false, true, false).unwrap();
+    let mut combinations = 0;
+    // The state of the VM, and what the last save has.
+    for (usage, last) in [
+        (Usage::InUse, None),
+        (Usage::Stopped, None),
+        (Usage::Stopped, Some(ids[0])),
+        (Usage::Stopped, Some(ids[1])),
+    ] {
+        for registered in [None, Some(disk), Some(not_disk)] {
+            let contents = Contents {
+                saved_state: last,
+                ..recorded([Absent, Absent], usage, registered)
+            };
+            let record = Record::new(contents).unwrap();
+            for keeps_generation_id in [false, true] {
+                for restored in [None, Some(ids[0])] {
+                    for claim in [
+                        None,
+                        Some(Claim::Continues),
+                        Some(Claim::Unknown),
+                        Some(Claim::RolledBack(disk)),
+                        Some(Claim::RolledBack(Rollback::ALL)),
+                        Some(Claim::RolledBack(not_disk)),
+                    ] {
+                        combinations += 1;
+                        let request = StartRequest {
+                            restored: restored.map(|id| RestoredFrom {
+                                id,
+                                keeps_generation_id,
+                            }),
+                            ..request([Absent, Absent], claim.map_or(Cause::Automatic, requested))
+                        };
+                        let is_set_back = matches!(
+                            claim,
+                            Some(Claim::RolledBack(rollback)) if rollback != not_disk
+                        );
+                        let refusal = match (restored, last) {
+                            _ if is_set_back => None,
+                            (None, None) => None,
+                            (None, Some(id)) => Some(Refusal::HasSavedState(id)),
+                            (Some(_), _) if claim == Some(Claim::Unknown) => {
+                                Some(Refusal::UnknownDisks)
+                            }
+                            (Some(id), Some(last)) if id == last && registered != Some(disk) => {
+                                None
+                            }
+                            (Some(_), last) => Some(Refusal::NotLastState { last, usage }),
+                        };
+                        let is_same_vm = matches!(claim, None | Some(Claim::Continues))
+                            && registered.is_none()
+                            && (restored.is_none() || keeps_generation_id);
+                        let id = if is_same_vm { OLD_ID } else { NEW_ID };
+                        let problems = Problems {
+                            unverified: usage == Usage::InUse,
+                            ..NONE
+                        };
+                        let expected = refusal.map_or(Ok((id, problems)), Err);
+                        let found = outcome(&record, &request);
+                        assert_eq!(found, expected, "{record:?} {request:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(combinations, 4 * 3 * 2 * 2 * 6);
+}
+
+/// Nobody accepts by the way that the memory does not fit.
+#[test]
+fn saved_data_that_do_not_fit_cannot_be_accepted() {
+    let states = [Older, Absent];
+    let old = record(states, Usage::InUse, None);
+    let mut request = StartRequest {
+        restored: Some(RestoredFrom {
+            id: SavedId([1; 16]),
+            keeps_generation_id: false,
+        }),
+        ..request(states, Cause::Automatic)
+    };
+    request.cause = accept(&old, &request, Claim::Continues, BOTH);
+    let refusal = Refusal::NotLastState {
+        last: None,
+        usage: Usage::InUse,
+    };
+    assert_eq!(outcome(&old, &request), Err(refusal));
+}
+
+#[test]
+fn each_refusal_about_saved_data_has_its_own_text() {
+    let id = SavedId([0xab; 16]);
+    let not_last = |last, usage| Refusal::NotLastState { last, usage };
+    let texts = [
+        Refusal::HasSavedState(id),
+        not_last(Some(id), Usage::Stopped),
+        not_last(None, Usage::Stopped),
+        not_last(None, Usage::InUse),
+        Refusal::UnknownDisks,
+    ]
+    .map(|refusal| refusal.to_string());
+    for (i, text) in texts.iter().enumerate() {
+        assert_eq!(text.contains(&id.to_string()), i < 2, "{text}");
+        assert!(!texts[..i].contains(text), "{text}");
+    }
+}
+
 /// All combinations, against the rules in other words.
 #[test]
 fn all_combinations_follow_the_rules() {
@@ -586,6 +727,7 @@ fn problems_have_a_text() {
         problems: all,
         revision: record([Same, Same], Usage::InUse, None).revision(),
         found: Generations::default(),
+        claim: Claim::Continues,
     };
     let text = Refusal::Problems(report).to_string();
     assert_eq!(text.split("; ").count(), 3, "{text}");
