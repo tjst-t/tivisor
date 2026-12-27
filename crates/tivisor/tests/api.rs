@@ -1519,17 +1519,22 @@ fn copies_of_the_disks_are_doubtful_if_the_process_of_the_vm_does_not_answer() {
             let (actual, _, errors) = client("terminate", socket, arguments);
             assert_eq!(actual, Some(code), "{errors}");
             assert!(errors.contains(text) || arguments.len() == 2, "{errors}");
-            assert_eq!(errors.contains(WARNING), is_told, "{errors}");
+            // The process can still be there, for example if the path is wrong. If not, the user has to
+            // know how to go on.
+            for part in [
+                WARNING,
+                "unless this command succeeds when it is repeated, or has succeeded before and nothing has \
+                 used the disks since then. If the path for --api was wrong",
+                "if the VM has ended, and this command has never succeeded, start it from its original \
+                 disks with tivisor run",
+            ] {
+                assert_eq!(errors.contains(part), is_told, "{part}: {errors}");
+            }
         }
     };
     let answers: [(Option<&str>, i32, &str, bool); 5] = [
         (Some("OtherInstance"), 1, "OtherInstance", true),
-        (
-            None,
-            4,
-            "unless this command succeeds when it is repeated",
-            true,
-        ),
+        (None, 4, "there is no reply", true),
         (Some("Internal"), 4, "Internal", true),
         // The VM can be asked again, or has told it.
         (Some("Busy"), 1, "Busy", false),

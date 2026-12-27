@@ -20,6 +20,29 @@ pub const STATE: &str = "state";
 /// The RAM.
 pub const RAM: &str = "ram";
 
+/// How the user can do the last step of a save.
+pub const GIVE_NAMES: &str = "move ram.partial to the name ram, and run sync ram . in its directory. \
+     Then do the same with state.partial and state. At the end, run sync .. there, so that the \
+     directory itself is stored. If one of the two .partial files is missing, it has its name \
+     already and only needs the sync. Never overwrite another file: if one has the name ram or \
+     state, move both files to a new directory on the same file system, and do all of this \
+     there";
+/// The warning if nobody knows what has happened after a save that can be complete.
+pub const MAY_BE_OLD: &str = "the VM can have run after the save. Then the files do not fit any more to its \
+     disks, or to copies of them from after the save. If the VM has ended, and you do not know that \
+     it has not run, do not use the files: start it from its original disks with tivisor run";
+
+/// How to use files of a save that nobody has seen the end of. The VM of that save must have ended. The
+/// warning is the first, because there is no way to only check the files.
+pub fn use_unknown_files() -> String {
+    format!(
+        "warning: {MAY_BE_OLD}\n\
+         hint: only if the VM has ended, and you know that it has not run after the save: \
+         {GIVE_NAMES}. Then tivisor restore continues the VM at once. It refuses files that are not \
+         complete, but does not find every change of the disks"
+    )
+}
+
 /// The error for an argument that begins with `-` and has no meaning. It is not taken for a directory,
 /// because it is usually a mistake.
 pub fn unknown_argument(argument: &OsStr) -> String {

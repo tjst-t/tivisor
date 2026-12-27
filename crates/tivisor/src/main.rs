@@ -223,7 +223,7 @@ already, there is a warning. If the save fails, the VM is as before.
 The files contain all of the memory of the guest, also its keys and passwords. Until they are
 complete, their names end with .partial. If save is killed, such files stay, and the VM can be
 paused. Delete them only if that VM still runs or is paused. If it has ended, they can be its only
-data, and restore can check them without .partial at the end of their names.
+data. The next save into this directory tells how to use them.
 The first SIGHUP, SIGINT or SIGTERM cancels the save. If the save is faster, the files stay. The next
 signal ends the command without waiting, except for the same one within a second.
 
@@ -237,8 +237,9 @@ Arguments of terminate:
                       copying the disks of a VM that save has left paused. If the command fails
                       because of this, because the VM does not know the job, because its process
                       is gone or another one has the socket, or with exit code 4, neither the
-                      disks nor the copies may fit to the saved VM. After exit code 4, they do if
-                      the command succeeds when it is repeated.
+                      disks nor the copies may fit to the saved VM. They do if the same command
+                      succeeds when it is repeated, or has succeeded before and nothing has used
+                      the disks since then.
 The command does not wait until the process of the VM has ended.
 
 Exit codes of run and restore:
@@ -275,7 +276,7 @@ Exit codes of save:
   0          The files are complete. The VM is paused, or ends with --terminate
   1          There is no saved VM. The message tells the reason and what the VM does
   2          The command line of tivisor is wrong
-  3          The files are complete, but the VM was not ended although there is --terminate
+  3          The files are complete, but this has not ended the VM although there is --terminate
   4          Nobody knows whether the files are complete or needed, so they are not deleted, or
              whether the VM has ended. Also if the files could not get their names, for example
              because another program has changed them. The message tells which

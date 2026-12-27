@@ -1429,7 +1429,9 @@ mod tests {
 
     use tivisor::bars::BarId;
     use tivisor::clock::GuestTime;
-    use tivisor::pci::{DeviceNotRestored, PciNotRestored};
+    use tivisor::device_state::InvalidState;
+    use tivisor::msix::WrongVectorCount;
+    use tivisor::pci::{DeviceItem, DeviceNotRestored, PciNotRestored};
     use tivisor::restore::VmNotRestored;
     use tivisor::vm::HiddenFeature;
 
@@ -1787,6 +1789,47 @@ mod tests {
         }
         let other = PciNotRestored::MissingDevice { slot: 2 };
         assert!(advice(other).unwrap().starts_with("give the same"));
+        // Only what the arguments can change is about them.
+        for slot in [RNG_SLOT, FIRST_DISK_SLOT] {
+            let device = |error| advice(PciNotRestored::Device { slot, error });
+            let (saved, known) = (3, 1);
+            let state = InvalidState {
+                device: "disk",
+                item: "text",
+            };
+            assert_eq!(device(DeviceNotRestored::Invalid(state)), None);
+            let bar = BarId { slot, bar: 0 };
+            assert_eq!(advice(PciNotRestored::Placement(bar)), None);
+            let vectors = WrongVectorCount {
+                saved: 2,
+                device: 3,
+            };
+            let other = PciNotRestored::OtherDevice {
+                slot,
+                item: DeviceItem::Device,
+                saved: 1,
+                device: 2,
+            };
+            for hint in [
+                device(DeviceNotRestored::OtherKind),
+                device(DeviceNotRestored::Vectors(vectors)),
+                device(DeviceNotRestored::UnknownFeatures { saved, known }),
+                advice(PciNotRestored::NotSaveable { slot }),
+                advice(other),
+            ] {
+                assert!(hint.unwrap().starts_with("use the version"));
+            }
+        }
+        let differs = PciNotRestored::Device {
+            slot: FIRST_DISK_SLOT,
+            error: DeviceNotRestored::Differs {
+                device: "disk",
+                property: "the size",
+                saved: "1".into(),
+                new: "2".into(),
+            },
+        };
+        assert!(advice(differs).unwrap().starts_with("give the same"));
     }
 
     /// Without --kernel, a VM with a kernel is only recognized later, and can have 30 devices. None of

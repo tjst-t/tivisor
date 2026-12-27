@@ -293,6 +293,7 @@ pub(super) fn describe_disks<'a>(
 pub(super) const KERNEL_ADVICE: &str = "use the kernel and the initramfs of the saved VM";
 const DEVICES_ADVICE: &str = "give the same --disk, --read-only-disk and --nic, in the same order, \
                               as for the saved VM";
+/// Damage can also be the reason, but the user cannot see that.
 const VERSION_ADVICE: &str = "use the version of TiVisor that has saved the VM";
 
 /// The error, with what the user can change if it does not say that.
@@ -322,15 +323,13 @@ fn is_fixed_slot(slot: u8, boot: &Boot) -> bool {
 fn slot_of(error: &VmNotRestored) -> Option<u8> {
     match error {
         VmNotRestored::OtherDevice { slot } => Some(*slot),
-        VmNotRestored::Pci(error) => match error {
+        VmNotRestored::Pci(
             PciNotRestored::MissingDevice { slot }
             | PciNotRestored::ExtraDevice { slot }
             | PciNotRestored::NotSaveable { slot }
             | PciNotRestored::OtherDevice { slot, .. }
-            | PciNotRestored::Device { slot, .. } => Some(*slot),
-            PciNotRestored::Placement(bar) => Some(bar.slot),
-            _ => None,
-        },
+            | PciNotRestored::Device { slot, .. },
+        ) => Some(*slot),
         _ => None,
     }
 }
@@ -367,13 +366,29 @@ fn advice(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> Optio
             | PciNotRestored::ResetControl(_)
             | PciNotRestored::Order
             | PciNotRestored::Bus(_)
+            | PciNotRestored::Placement(_)
             | PciNotRestored::Device {
-                error: DeviceNotRestored::ContentNotRead(_) | DeviceNotRestored::Host(_),
+                error:
+                    DeviceNotRestored::ContentNotRead(_)
+                    | DeviceNotRestored::Host(_)
+                    | DeviceNotRestored::Invalid(_),
                 ..
             },
         ) => return None,
         // The arguments cannot change these devices.
         error if slot_of(error).is_some_and(|slot| is_fixed_slot(slot, boot)) => VERSION_ADVICE,
+        // Nor can they change these properties, which every device of the same kind has.
+        VmNotRestored::Pci(
+            PciNotRestored::OtherDevice { .. }
+            | PciNotRestored::NotSaveable { .. }
+            | PciNotRestored::Device {
+                error:
+                    DeviceNotRestored::OtherKind
+                    | DeviceNotRestored::Vectors(_)
+                    | DeviceNotRestored::UnknownFeatures { .. },
+                ..
+            },
+        ) => VERSION_ADVICE,
         VmNotRestored::OtherDevice { .. } | VmNotRestored::Pci(_) => DEVICES_ADVICE,
         VmNotRestored::OtherFirmwareItem { .. } => VERSION_ADVICE,
         VmNotRestored::Vm(VmError::AllocateRam(e)) if e.raw_os_error() == Some(libc::EFBIG) => {

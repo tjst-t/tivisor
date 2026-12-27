@@ -17,6 +17,13 @@ pub const EXIT_UNKNOWN: u8 = 4;
 /// If the command that ends a saved VM does not learn whether it has continued.
 pub const MAY_HAVE_RUN: &str = "nobody can tell whether the VM has run after the save. Do not use its disks, \
                             or copies of them from after the save, with the saved data";
+/// After [`MAY_HAVE_RUN`]: this repeats the command that ends a saved VM.
+const UNLESS_REPEATED: &str = "unless this command succeeds when it is repeated, or has succeeded before and nothing \
+                               has used the disks since then. If the path for --api was wrong, correct it";
+
+/// How the guest goes on if its process has ended, and nobody knows whether it has run after the save.
+pub const FROM_DISKS: &str =
+    "start it from its original disks with tivisor run, not from the saved data";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arguments {
@@ -284,11 +291,11 @@ impl Arguments {
         // The process that knew it is gone, or has not told it.
         let is_unknown = matches!(error, ClientError::Unknown(_));
         if is_after_save && (is_unknown || is_gone(&error)) {
-            let exception = match is_unknown {
-                true => ", unless this command succeeds when it is repeated",
-                false => "",
-            };
-            details = format!("\nwarning: {MAY_HAVE_RUN}{exception}");
+            // The process can also be there: it has too many connections, or the path is wrong.
+            details = format!(
+                "\nwarning: {MAY_HAVE_RUN}, {UNLESS_REPEATED}\nhint: if the VM has ended, and this \
+                 command has never succeeded, {FROM_DISKS}"
+            );
         }
         let (code, advice) = match error {
             ClientError::Unknown(_) => (ExitCode::from(EXIT_UNKNOWN), advice),
@@ -301,9 +308,9 @@ impl Arguments {
     }
 }
 
-/// Whether the process of the VM is not there any more. It can also end between the connection and the
-/// request.
-fn is_gone(error: &ClientError) -> bool {
+/// Whether the process of the VM is probably not there any more, or does not know the save. It can also
+/// end between the connection and the request.
+pub fn is_gone(error: &ClientError) -> bool {
     use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
     let is_closed = |kind| matches!(kind, BrokenPipe | ConnectionReset);
     error.is_other_process() || matches!(error, ClientError::NotSent(e) if is_closed(e.kind()))

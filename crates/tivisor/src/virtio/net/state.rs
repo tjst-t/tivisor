@@ -116,12 +116,8 @@ impl Nic {
         // not fewer. Those that do not belong to the interface are checked with the registers.
         let saved = registers.offered_features & !COMMON_FEATURES;
         if saved & !feature::ALL != 0 {
-            let features = |features| format!("{features:#x}");
-            same(
-                "the set of features",
-                &features(saved),
-                &features(feature::ALL),
-            )?;
+            let known = feature::ALL;
+            return Err(DeviceNotRestored::UnknownFeatures { saved, known });
         }
 
         let offloads = state.offloads();

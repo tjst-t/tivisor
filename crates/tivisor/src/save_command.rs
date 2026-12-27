@@ -19,12 +19,14 @@ use std::{fmt, ptr};
 
 use tivisor::api::client::{self, ClientError, Identity, Job, JobState, PartlyRecorded};
 
-use crate::client::{EXIT_UNKNOWN, MAY_HAVE_RUN};
-use crate::saved_files::{NewFiles, RAM, STATE};
+use crate::client::{EXIT_UNKNOWN, FROM_DISKS, MAY_HAVE_RUN, is_gone};
+use crate::saved_files::{GIVE_NAMES, MAY_BE_OLD, NewFiles, RAM, STATE, use_unknown_files};
 
 /// The data are complete, but the VM was not ended as the user wanted.
 const EXIT_NOT_TERMINATED: u8 = 3;
 
+/// Most bytes in the path of a UNIX socket, which has a zero after it.
+const MAX_SOCKET_PATH: usize = 107;
 /// How often to ask the VMM for the job.
 const INTERVAL: Duration = Duration::from_millis(200);
 /// How long the VMM can be silent before nobody knows what has become of the job.
@@ -116,7 +118,7 @@ fn save(socket: &Path, options: &Options) -> End {
     )));
     let files = match NewFiles::create(directory) {
         Ok(files) => files,
-        Err(error) => return End::failed(format!("{error}\nThe VM was not saved")),
+        Err(error) => return End::failed(format!("the VM was not saved: {error}")),
     };
     let outcome = match signals::caught() {
         Some(signal) => return remove(files, canceled(signal)),
@@ -162,7 +164,8 @@ fn save(socket: &Path, options: &Options) -> End {
                 incomplete(directory, instance, &error, &now, &job),
             );
         }
-        let command = matches!(now, Now::Paused).then(|| terminate_command(socket, instance, &job));
+        let can_be_there = matches!(now, Now::Paused | Now::Silent(_));
+        let command = can_be_there.then(|| terminate_command(socket, instance, &job));
         let now = match now {
             Now::Paused => "The VM is still paused. You can save it again to a new directory, and delete \
                             the files of this save when that has succeeded. Or tivisor resume continues \
@@ -172,11 +175,14 @@ fn save(socket: &Path, options: &Options) -> End {
             Now::Unknown(reason) => format!(
                 "{reason}. If the VM has run after it was saved, the files do not fit to its disks"
             ),
+            Now::Silent(reason) | Now::Replaced(reason) | Now::Forgotten(reason) => {
+                format!("{reason}\nwarning: {MAY_BE_OLD}")
+            }
         };
         let how_to_end = match command {
             Some(_) => {
                 "\nhint: run this only when the files have their names. It ends the VM at once, \
-                 unless it has run"
+                 unless it has run after the save"
             }
             None => "",
         };
@@ -202,11 +208,27 @@ enum Now {
     Changed,
     /// It cannot be told, for example because the VM ends. This is the reason.
     Unknown(String),
+    /// There is no answer, for this reason. The process is probably gone, but it can also have too many
+    /// connections.
+    Silent(String),
+    /// Another process has the socket. This says it.
+    Replaced(String),
+    /// The VM exists, but does not know the save any more. This says it.
+    Forgotten(String),
 }
 
 /// Finds out what the VM does. Somebody else can change that at any time.
 fn look(socket: &Path, instance: &str, job: &Job) -> Now {
-    let unknown = |error| Now::Unknown(format!("The state of the VM is unknown: {error}"));
+    let unknown = |error| {
+        let reason = format!("The state of the VM is unknown: {error}");
+        match error {
+            _ if error.is_job_not_found() => Now::Forgotten(reason),
+            ClientError::Refused(_) if is_gone(&error) => Now::Replaced(reason),
+            ClientError::Unknown(_) => Now::Silent(reason),
+            _ if is_gone(&error) => Now::Silent(reason),
+            _ => Now::Unknown(reason),
+        }
+    };
     // The job first. It tells whether the VM has done anything, but looks the same if the VM has ended
     // without that. Only a VM that is still there after it has stood still until then.
     match client::job(socket, instance, job).map(|job| job.vm_unchanged) {
@@ -220,7 +242,7 @@ fn look(socket: &Path, instance: &str, job: &Job) -> Now {
     }
     match client::current(socket) {
         Ok(now) if now.instance != instance => {
-            Now::Unknown("Another process has the socket now".into())
+            Now::Replaced("Another process has the socket now".into())
         }
         Ok(now) if now.is_paused() => Now::Paused,
         Ok(_) => Now::Unknown("The VM ends, or another operation is not finished yet".into()),
@@ -233,9 +255,13 @@ pub const HAS_CHANGED: &str = "it has continued, was reset or has failed after i
                                data do not fit to its disks any more, so do not continue the saved \
                                VM with them as they are now";
 
-/// The command that ends this VM, but only as long as it has done nothing since the save.
+/// The command that ends this VM, but only as long as it has done nothing since the save. The user can
+/// run it in any directory.
 fn terminate_command(socket: &Path, instance: &str, job: &Job) -> String {
-    let (path, id) = (shell_word(socket), job.id());
+    let absolute = std::path::absolute(socket).ok();
+    // The kernel does not accept a longer path for a socket, but the given one works here.
+    let absolute = absolute.filter(|path| path.as_os_str().len() <= MAX_SOCKET_PATH);
+    let (path, id) = (shell_word(absolute.as_deref().unwrap_or(socket)), job.id());
     format!("tivisor terminate --api {path} --instance {instance} --unchanged-since {id}")
 }
 
@@ -269,8 +295,24 @@ impl Now {
                  after it was saved, the saved data do not fit to its disks. tivisor status shows what \
                  it does now, but not whether it has run"
             ),
+            Self::Silent(reason) => format!("warning: {reason}\n{}", if_silent()),
+            Self::Replaced(reason) => format!(
+                "warning: {reason}. So {MAY_HAVE_RUN}\nhint: if the VM has ended, {FROM_DISKS}"
+            ),
+            Self::Forgotten(reason) => {
+                format!("warning: {reason}. So {MAY_HAVE_RUN}. Save the VM again")
+            }
         }
     }
+}
+
+/// What the user has to know if nobody has told whether the VM has ended or run. The command that finds
+/// it out comes after this.
+fn if_silent() -> String {
+    format!(
+        "hint: if the VM has ended, and the command below has never succeeded, {FROM_DISKS}\n\
+         warning: {MAY_HAVE_RUN}, unless this command succeeds:"
+    )
 }
 
 /// What to do after the data are complete. Nothing here changes them any more.
@@ -282,28 +324,36 @@ fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
         warnings(job)
     );
     // As late as possible, because others can use the VM too. The code does not depend on it.
-    let with_state = |code, text: &str| {
+    let with_state = |code, describe: &dyn Fn(&Now) -> String| {
         signals::set_end(code);
         let now = look(socket, instance, job);
         End {
-            command: matches!(now, Now::Paused).then(|| terminate_command(socket, instance, job)),
-            ..End::new(code, format!("{text}\n{}", now.describe()))
+            command: matches!(now, Now::Paused | Now::Silent(_))
+                .then(|| terminate_command(socket, instance, job)),
+            ..End::new(code, format!("{}\n{}", describe(&now), now.describe()))
         }
     };
     if !options.terminate {
-        return with_state(0, &text);
+        return with_state(0, &|_| text.clone());
     }
-    let not_ended = |reason: &str| {
-        format!("{text}\nerror: the saved data are complete, but the VM was not ended: {reason}")
+    let not_ended = |who: &str, reason: &str| {
+        format!("{text}\nerror: the saved data are complete, but {who}: {reason}")
+    };
+    let not_ended_now = |reason: &str| {
+        with_state(EXIT_NOT_TERMINATED, &|now| match now {
+            // It can have ended in another way.
+            Now::Silent(_) | Now::Replaced(_) => {
+                not_ended("this command has not ended the VM", reason)
+            }
+            _ => not_ended("the VM was not ended", reason),
+        })
     };
     if !disks.is_empty() {
-        let text = not_ended("decide first what to do about the warning");
-        return with_state(EXIT_NOT_TERMINATED, &text);
+        return not_ended_now("decide first what to do about the warning");
     }
     if let Some(signal) = signals::caught() {
         let name = signals::name(signal);
-        let text = not_ended(&format!("{name} has come before that"));
-        return with_state(EXIT_NOT_TERMINATED, &text);
+        return not_ended_now(&format!("{name} has come before that"));
     }
     // The VMM only does it if the VM has not continued. Nobody else could decide that in time.
     match client::terminate_saved(socket, instance, job) {
@@ -314,15 +364,17 @@ fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
                 EXIT_UNKNOWN,
                 format!(
                     "{text}\nerror: the saved data are complete, but nobody knows whether the VM ends: \
-                     {error}\nwarning: {MAY_HAVE_RUN}, unless this command succeeds:"
+                     {error}\n{}",
+                    if_silent()
                 ),
             )
         },
-        Err(error) if error.is_changed_since_save() => {
-            End::new(EXIT_NOT_TERMINATED, not_ended(HAS_CHANGED))
-        }
+        Err(error) if error.is_changed_since_save() => End::new(
+            EXIT_NOT_TERMINATED,
+            not_ended("the VM was not ended", HAS_CHANGED),
+        ),
         // Also a VMM that is too old for the condition.
-        Err(error) => with_state(EXIT_NOT_TERMINATED, &not_ended(&error.to_string())),
+        Err(error) => not_ended_now(&error.to_string()),
     }
 }
 
@@ -394,10 +446,12 @@ fn keep(directory: &Path, instance: &str) -> String {
     format!(
         "The files that were created in {directory:?} are not deleted, because they could be the \
          only data of the guest. They can contain its keys and passwords\n\
-         hint: delete them only if tivisor status shows that the instance {instance} runs or is \
-         paused, without the activity saving. If it shows another instance or finds none, keep them: \
-         they can be complete. Without .partial at the end of their names, tivisor restore checks \
-         them"
+         hint: if tivisor status shows the instance {instance}, do not give the files other names, and \
+         do not end the VM. When the activity saving is not there any more, save it again to a \
+         new directory, and delete these files when that has succeeded. If the VM has failed, it cannot \
+         be saved again: then keep the files. Also keep them if tivisor status shows another instance or \
+         finds none: they can be complete\n{}",
+        use_unknown_files()
     )
 }
 
@@ -412,19 +466,23 @@ fn incomplete(directory: &Path, instance: &str, error: &io::Error, now: &Now, jo
             save_again.to_owned(),
         ),
         Now::Changed => (
-            "The VM has continued, was reset or has failed since the save",
+            "The VM has continued, was reset or has failed since the save, so the files of this save do \
+             not fit to its disks any more",
             format!(
                 "{save_again}. If it has failed, it cannot be saved any more: then keep what is left, \
                  and look for the missing files"
             ),
         ),
         // The VM can have ended, and then another one with this socket is not the right one.
-        Now::Unknown(reason) => (
+        Now::Unknown(reason)
+        | Now::Silent(reason)
+        | Now::Replaced(reason)
+        | Now::Forgotten(reason) => (
             reason.as_str(),
             format!(
                 "if tivisor status shows the instance {instance}, {save_again}. If not, the VM can \
                  have ended: then keep what is left, and look for the missing files, because they \
-                 can be the only data of the guest"
+                 can be the only data of the guest\nwarning: {MAY_BE_OLD}"
             ),
         ),
     };
@@ -444,12 +502,7 @@ fn rescue(directory: &Path, instance: &str) -> String {
     format!(
         "The files that were created in {directory:?} are complete and are not deleted, because they \
          could be the only data of the guest. They can contain its keys and passwords\n\
-         hint: to use them, move ram.partial to the name ram, and run sync ram . in its directory. \
-         Then do the same with state.partial and state. At the end, run sync .. there, so that the \
-         directory itself is stored. If one of the two .partial files is missing, it has its name \
-         already and only needs the sync. Never overwrite another file: if one has the name ram or \
-         state, move both files to a new directory on the same file system, and do all of this \
-         there. If sync fails, do not end the VM. The files only fit to the disks as they were at \
+         hint: to use them, {GIVE_NAMES}. If sync fails, do not end the VM. The files only fit to the disks as they were at \
          the save, so neither this VM nor anything else may have written to these since then. \
          tivisor restore checks that both files belong together, but it does not find every change \
          of the disks\n\

@@ -168,6 +168,13 @@ pub enum DeviceNotRestored {
         /// What the device of the new VM has.
         new: String,
     },
+    /// The network interface was offered with features that this version does not know.
+    UnknownFeatures {
+        /// All features that belong to the interface, when the VM was saved.
+        saved: u64,
+        /// The ones that this version knows.
+        known: u64,
+    },
     /// The disk does not have the content with which the VM was saved.
     OtherContent {
         /// How many blocks were compared.
@@ -197,6 +204,11 @@ impl fmt::Display for DeviceNotRestored {
                 f,
                 "{property} of the {device} differs: it was {saved} when the VM was saved, and is \
                  {new} now"
+            ),
+            Self::UnknownFeatures { saved, known } => write!(
+                f,
+                "the set of features of the network interface differs: it was {saved:#x} when the VM \
+                 was saved, and this version only knows {known:#x}"
             ),
             Self::OtherContent {
                 compared,

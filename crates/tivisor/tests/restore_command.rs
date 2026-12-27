@@ -823,14 +823,15 @@ fn as_many_devices_as_possible_do_not_hide_that_the_kernel_is_missing() {
 fn a_difference_in_a_device_of_every_vm_is_not_blamed_on_the_arguments() {
     let firmware = Saved::with_firmware(&[false]);
     let kernel = Saved::new(&[false]);
-    for (saved, slot, is_fixed) in [
-        (&firmware, 0, true),
-        (&firmware, 1, true),
-        (&firmware, 2, false),
-        (&firmware, 31, true),
-        (&kernel, 0, true),
-        (&kernel, 1, true),
-        (&kernel, 2, false),
+    for (saved, slot) in [
+        (&firmware, 0),
+        (&firmware, 1),
+        // The arguments can change which disk this is, but not its device ID.
+        (&firmware, 2),
+        (&firmware, 31),
+        (&kernel, 0),
+        (&kernel, 1),
+        (&kernel, 2),
     ] {
         let path = saved.path().join("state");
         let state = fs::read(&path).unwrap();
@@ -840,10 +841,7 @@ fn a_difference_in_a_device_of_every_vm_is_not_blamed_on_the_arguments() {
             // The device ID.
             function.registers[2] ^= 1;
         });
-        let hint = match is_fixed {
-            true => "use the version of TiVisor that has saved the VM\n",
-            false => "give the same --disk, --read-only-disk and --nic, in the same order, as for",
-        };
+        let hint = "use the version of TiVisor that has saved the VM\n";
         let message = format!("the device in PCI slot {slot} is not the saved one: the device ID");
         let errors = saved.is_refused(&mut saved.command(), &message);
         assert!(
