@@ -7,6 +7,7 @@ use std::os::fd::BorrowedFd;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use super::super::in_flight::{HostWork, IoInFlight, KeepVm};
 use crate::pci::FlushCompletion;
@@ -27,6 +28,9 @@ pub(super) enum Job {
         durable: bool,
     },
     Flush(Flush),
+    /// The rest of a flush, if there is nothing to write out: records what recognizes the content
+    /// of the disk.
+    Record(Flush),
 }
 
 /// A flush for whoever saves the VM. The device is stopped at its beginning, but the guest can
@@ -35,6 +39,21 @@ pub(super) struct Flush {
     /// The next stop waits for the end, but a reset does not.
     pub(super) work: HostWork,
     pub(super) done: FlushCompletion,
+}
+
+impl Flush {
+    fn end(self, result: &Result<(), String>) {
+        let Self { work, done } = self;
+        // Whoever learns the result can stop the device again at once.
+        drop(work);
+        done.complete(result.clone());
+    }
+
+    fn vm_ended(self) {
+        let Self { work, done } = self;
+        drop(work);
+        done.vm_ended();
+    }
 }
 
 /// Who needs a flush.
@@ -85,6 +104,11 @@ pub(super) trait Work: Send + Sync {
     /// Makes everything durable that was written before, or tells why that is not possible. After
     /// a failure this does nothing. Never runs twice at the same time.
     fn flush(&self) -> Result<(), String>;
+
+    /// Records some of the content for a save, after everything was flushed that can be. This does
+    /// not fail, because the VM can also be saved without it. Unless the host hangs, it ends after
+    /// a short time, which is less than `most`, and soon after `is_canceled` returns true.
+    fn record_content(&self, buffer: &mut Buffer, most: Duration, is_canceled: &dyn Fn() -> bool);
 
     /// Writes what the guest gets for a request that depends on a flush. Returns the length.
     fn reply(&self, io: &IoInFlight, is_durable: bool) -> u32;
@@ -138,7 +162,11 @@ impl Shared {
             let (mut io, durable) = match job {
                 Job::Request { io, durable } => (io, durable),
                 Job::Flush(flush) => {
-                    self.flush_for(FlushUser::Save(flush), work);
+                    self.flush_for(FlushUser::Save(flush), work, &mut buffer);
+                    continue;
+                }
+                Job::Record(flush) => {
+                    self.record(vec![flush], work, &mut buffer);
                     continue;
                 }
             };
@@ -153,8 +181,22 @@ impl Shared {
                     self.release();
                     io.put_back(Written::Unknown);
                 }
-                End::NeedsFlush => self.flush_for(FlushUser::Request(io), work),
+                End::NeedsFlush => {
+                    self.flush_for(FlushUser::Request(io), work, &mut buffer);
+                }
             }
+        }
+    }
+
+    /// Ends flushes that were successful. The thread is free after that.
+    fn record(&self, flushes: Vec<Flush>, work: &dyn Work, buffer: &mut Buffer) {
+        // Half of the time that is left, because the save fails if this ends too late.
+        let left = flushes.iter().map(|flush| flush.done.time_left() / 2);
+        let most = left.max().unwrap_or_default();
+        work.record_content(buffer, most, &|| self.lock().closing);
+        self.release();
+        for flush in flushes {
+            flush.end(&Ok(()));
         }
     }
 
@@ -165,12 +207,12 @@ impl Shared {
     }
 
     /// If another thread flushes, leaves the user to it. Otherwise, this thread flushes.
-    fn flush_for(&self, user: FlushUser, work: &dyn Work) {
+    fn flush_for(&self, user: FlushUser, work: &dyn Work, buffer: &mut Buffer) {
         let mut state = self.lock();
         if !state.flushing {
             state.flushing = true;
             drop(state);
-            return self.flush(user, work);
+            return self.flush(user, work, buffer);
         }
         // With the lock, so that [`Self::put_back_waiting`] finds it if somebody waits later.
         let put_back = match user {
@@ -201,7 +243,11 @@ impl Shared {
 
     /// Flushes for a user, and then for those that came in the meantime, until there are no
     /// more. Each result is only for requests that were complete before the flush began.
-    fn flush(&self, first: FlushUser, work: &dyn Work) {
+    ///
+    /// The thread also records the content for a save. It does so at the end, when others can flush
+    /// again, so that a guest that has continued in the meantime does not wait for that.
+    fn flush(&self, first: FlushUser, work: &dyn Work, buffer: &mut Buffer) {
+        let mut successful = Vec::new();
         let mut users = vec![first];
         // The first request always ends, so that the guest makes progress however often the
         // device stops.
@@ -225,7 +271,12 @@ impl Shared {
             if users.is_empty() {
                 // After the result was noted, for those that ask from now on.
                 state.flushing = false;
-                self.release();
+                let is_save = |(user, _): &_| matches!(user, FlushUser::Save(_));
+                if successful.is_empty()
+                    && !(matches!(result, Some(Ok(()))) && ends.iter().any(is_save))
+                {
+                    self.release();
+                }
             }
             drop(state);
             for (user, used_len) in ends {
@@ -234,13 +285,12 @@ impl Shared {
                         io.finish(Written::Unknown, used_len);
                     }
                     (FlushUser::Request(io), None) => io.put_back(Written::Unknown),
-                    (FlushUser::Save(Flush { work, done }), _) => {
-                        // Whoever learns the result can stop the device again at once.
-                        drop(work);
-                        if let Some(result) = &result {
-                            done.complete(result.clone());
-                        }
-                    }
+                    (FlushUser::Save(flush), _) => match &result {
+                        Some(Ok(())) => successful.push(flush),
+                        Some(result) => flush.end(result),
+                        // Not possible, because a flush for a save always goes on.
+                        None => {}
+                    },
                 }
             }
             // They have waited for the flush of others, and only a reset or something similar
@@ -253,6 +303,9 @@ impl Shared {
                 let requests: Vec<_> = users.extract_if(.., is_waited_for).collect();
                 put_back_requests(requests);
             }
+        }
+        if !successful.is_empty() {
+            self.record(successful, work, buffer);
         }
     }
 }
@@ -357,15 +410,12 @@ impl Drop for Pool {
         // for them, and the guest got no result.
         let not_begun = jobs.into_iter().map(|job| match job {
             Job::Request { io, .. } => FlushUser::Request(io),
-            Job::Flush(flush) => FlushUser::Save(flush),
+            Job::Flush(flush) | Job::Record(flush) => FlushUser::Save(flush),
         });
         for user in not_begun.chain(need_flush) {
             match user {
                 FlushUser::Request(io) => io.put_back(Written::Unknown),
-                FlushUser::Save(Flush { work, done }) => {
-                    drop(work);
-                    done.vm_ended();
-                }
+                FlushUser::Save(flush) => flush.vm_ended(),
             }
         }
     }
@@ -458,6 +508,39 @@ pub(in super::super) trait Storage: Send + Sync {
     /// Tells the host that the content is not needed. Afterwards it can be anything. Returns
     /// false if the host cannot do that.
     fn discard(&self, file: BorrowedFd<'_>, position: u64, len: u64) -> io::Result<bool>;
+
+    /// Whether a block that was discarded can read as anything, not only as zeros.
+    fn loses_discarded(&self) -> bool {
+        true
+    }
+
+    /// Reads whole units of the disk, to recognize its content.
+    fn read_content(
+        &self,
+        file: BorrowedFd<'_>,
+        mut buffer: &mut [u8],
+        mut position: u64,
+    ) -> io::Result<()> {
+        while !buffer.is_empty() {
+            let range = libc::iovec {
+                iov_base: buffer.as_mut_ptr().cast(),
+                iov_len: buffer.len(),
+            };
+            // SAFETY: the range is `buffer`.
+            let count = unsafe { self.read(file, &[range], position) }?;
+            if count >= buffer.len() {
+                break;
+            }
+            // The next read has to be aligned, so it can repeat a part.
+            let whole = count - count % Buffer::ALIGNMENT as usize;
+            if whole == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            buffer = &mut buffer[whole..];
+            position += whole as u64;
+        }
+        Ok(())
+    }
 
     /// The device has passed a request to a thread and will look for the next one.
     #[cfg(test)]

@@ -15,6 +15,8 @@ use crate::blockers::{Blocker, Code, IO_LIMIT};
 use crate::clock::GuestTime;
 use crate::devices::NotStopped;
 use crate::devices::tests::LAST_FLUSH;
+use crate::pci::{DeviceNotRestored, PciNotRestored};
+use crate::restore::VmNotRestored;
 use crate::save::{SaveError, SaveFiles, Saved};
 use crate::saved::SavedState;
 use crate::virtio::tests::disk::{Call, DIRECT, FakeHost, options, unblock_at_the_end};
@@ -725,6 +727,62 @@ fn a_restore_with_another_disk_changes_nothing() {
     assert_eq!(host.lock().calls.len(), SAVED_CALLS);
     running.handle.resume(TIMEOUT).unwrap();
     running.wait_for("D");
+    assert_written_once(&host);
+    running.end();
+}
+
+/// The restore reads the disk before anything else happens. If the content is another one, the saved
+/// data and the disk are as they were.
+#[test]
+fn a_disk_with_another_content_is_refused_before_the_clocks_are_set() {
+    let host = FakeHost::new(DIRECT);
+    let files = files_during_writes(&host);
+    let other = FakeHost::new(DIRECT);
+    let (config, view) = with_disk(&other, &other.disk(options()));
+    let mut machine = files.restore(config).unwrap();
+    // If the disk is not refused, the guest never ends by itself.
+    let handle = machine.handle();
+    std::thread::spawn(move || {
+        std::thread::sleep(TIMEOUT);
+        handle.end();
+    });
+    let error = machine.run().unwrap_err();
+    let MachineError::NotRestored(VmNotRestored::Pci(PciNotRestored::Device {
+        slot: SLOT,
+        error: DeviceNotRestored::OtherContent { .. },
+    })) = &error
+    else {
+        panic!("{error}");
+    };
+    assert!(machine.handle().was_not_restored());
+    assert_eq!(view.text.len(), 0);
+    assert_eq!(other.calls(), []);
+
+    // The time for the comparison does not make the clocks of the guest wrong.
+    host.lock().content_delay = Duration::from_secs(3);
+    let (mut config, view) = with_disk(&host, &host.disk(options()));
+    let (sender, events) = channel();
+    config.on_event = Box::new(move |_, event| drop(sender.send(event)));
+    let saved = SavedVm {
+        state: SavedState::read_from_file(&files.state).unwrap(),
+        ram: &files.ram,
+        generation_id: OnRestore::New,
+        waits: false,
+        time: GuestTime::REAL,
+    };
+    let machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
+    let running = Running::with(machine, view, Point::Begun, |_| {});
+    running.wait_for("D");
+    let restored = events.try_iter().find_map(|event| match event {
+        Event::Restored(restored) => Some(restored),
+        _ => None,
+    });
+    let restored = restored.expect("there is an event");
+    assert!(restored.advanced >= Duration::from_secs(3), "{restored:?}");
+    assert!(
+        restored.advance_delay < Duration::from_secs(3),
+        "{restored:?}"
+    );
     assert_written_once(&host);
     running.end();
 }

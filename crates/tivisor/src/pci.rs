@@ -23,8 +23,9 @@ pub use crate::host_work::{
     FailureReporter, FlushCompletion, IoCompletion, SlowOperations, StopCompletion,
 };
 pub use crate::pci_state::{
-    BarPlacement, DeviceItem, DeviceNotRestored, DeviceNotSaved, DeviceState, PciBarState,
-    PciFunctionState, PciNotRestored, PciNotSaved, PciState, RestoredBus, RestoredPci, Saveable,
+    BarPlacement, DeviceItem, DeviceNotRestored, DeviceNotSaved, DeviceState, PartlyRecorded,
+    PciBarState, PciFunctionState, PciNotRestored, PciNotSaved, PciState, RecordedContent,
+    RestoredBus, RestoredPci, Saveable,
 };
 
 /// The address register, followed by the data register. The reset control register is

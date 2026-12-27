@@ -20,8 +20,8 @@ use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr, VcpuState};
 use tivisor::virtio::{
-    BackendState, DiskState, NicState, Position, QueueRegistersState, QueueState, RegistersState,
-    VirtioState,
+    BackendState, DiskContent, DiskState, NicState, Position, QueueRegistersState, QueueState,
+    RecordedBlock, RegistersState, VirtioState, WrittenBlocks,
 };
 
 /// The vector of the interrupt that waits for its EOI.
@@ -286,6 +286,27 @@ fn add_disk(configuration: &mut Configuration, pci: &mut PciState) {
     state.backend = BackendState::Disk(DiskState {
         id: vec![0x64, 0x65, 0x66],
         flush_error: Some(0x0102_0304),
+        content: Box::new(DiskContent {
+            recent: vec![
+                WrittenBlocks {
+                    first: 0x0506,
+                    last: 0x0708,
+                },
+                WrittenBlocks { first: 9, last: 9 },
+            ],
+            flushed: vec![WrittenBlocks { first: 9, last: 9 }],
+            chosen: 4,
+            blocks: vec![
+                RecordedBlock {
+                    block: 0x0708,
+                    checksum: 0x0a0b_0c0d,
+                },
+                RecordedBlock {
+                    block: 0,
+                    checksum: 0x0e0f_1011,
+                },
+            ],
+        }),
     });
 }
 

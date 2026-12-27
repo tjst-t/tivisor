@@ -196,7 +196,7 @@ sections!(Contents {
     rtc: RtcState = 5, version 1;
     power: PowerState = 6, version 1;
     serial: SerialState = 7, version 2;
-    pci: PciState = 8, version 3;
+    pci: PciState = 8, version 4;
     firmware: Option<FirmwareState> = 9, version 1;
 });
 

@@ -146,6 +146,11 @@ impl Storage for HostFile {
         )
     }
 
+    fn loses_discarded(&self) -> bool {
+        // A hole in a file reads as zeros.
+        self.is_block_device
+    }
+
     fn discard(&self, file: BorrowedFd<'_>, position: u64, len: u64) -> io::Result<bool> {
         if !self.is_block_device {
             return Self::allocate(file, libc::FALLOC_FL_PUNCH_HOLE, position, len);

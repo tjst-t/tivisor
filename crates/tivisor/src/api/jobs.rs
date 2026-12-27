@@ -14,6 +14,7 @@ use super::request::Retry;
 use super::status::write_blockers;
 use crate::blockers::Blocker;
 use crate::json::ValueWriter;
+use crate::pci::PartlyRecorded;
 use crate::save::{Progress, SavedMoment, Success};
 
 /// How many there can be, with those that have ended in the last minutes ([`KEPT`]).
@@ -75,6 +76,7 @@ pub(super) enum Ended {
     Succeeded {
         /// The PCI slots of the disks that can lack data.
         disks_not_flushed: Vec<u8>,
+        disks_partly_recorded: Vec<PartlyRecorded>,
         /// Which VM was saved, and when. The number of the VM can be another one already.
         moment: SavedMoment,
     },
@@ -87,6 +89,7 @@ impl From<Success> for Ended {
     fn from(success: Success) -> Self {
         Self::Succeeded {
             disks_not_flushed: success.disks_not_flushed,
+            disks_partly_recorded: success.disks_partly_recorded,
             moment: success.moment,
         }
     }
@@ -167,17 +170,32 @@ impl Job {
                 job.member("boot").integer(self.boot);
                 job.member("vm_unchanged").boolean(is_unchanged(moment));
             }
-            job.member("disks_not_flushed").array(|disks| {
-                if let Some((
+            let (not_flushed, partly_recorded) = match ended {
+                Some((
                     Ended::Succeeded {
-                        disks_not_flushed, ..
+                        disks_not_flushed,
+                        disks_partly_recorded,
+                        ..
                     },
                     ..,
-                )) = ended
-                {
-                    for name in disks_not_flushed.iter().filter_map(|s| name_of(*s)) {
-                        disks.element().string(name);
-                    }
+                )) => (&disks_not_flushed[..], &disks_partly_recorded[..]),
+                _ => (&[][..], &[][..]),
+            };
+            job.member("disks_not_flushed").array(|disks| {
+                for name in not_flushed.iter().filter_map(|s| name_of(*s)) {
+                    disks.element().string(name);
+                }
+            });
+            job.member("disks_partly_recorded").array(|disks| {
+                for PartlyRecorded { slot, content } in partly_recorded {
+                    let Some(name) = name_of(*slot) else {
+                        continue;
+                    };
+                    disks.element().object(|to| {
+                        to.member("disk").string(name);
+                        to.member("recorded").integer(content.recorded as u64);
+                        to.member("chosen").integer(content.chosen as u64);
+                    });
                 }
             });
             if let Some(error) = ended.and_then(|(ended, ..)| ended.error()) {

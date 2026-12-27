@@ -9,6 +9,7 @@ use tivisor::clock::{ClockError, GuestTime, LONG_STOP};
 use tivisor::host::Host;
 use tivisor::linux::BootError;
 use tivisor::machine::MachineError;
+use tivisor::pci::{DeviceNotRestored, PartlyRecorded, PciNotRestored, RecordedContent};
 use tivisor::restore::{Restored, VmNotRestored};
 use tivisor::saved::{Configuration, DeviceKind, RamFileError, SavedState};
 use tivisor::vm::{RamAllocation, VmError};
@@ -264,8 +265,7 @@ fn check_devices(
     ))
 }
 
-/// Which file each disk of the guest gets. The saved data only have the sizes, so nothing else can
-/// show the user that two disks of the same size have changed places.
+/// Which file each disk of the guest gets. The errors about a disk only have its slot.
 pub(super) fn describe_disks<'a>(
     slots: &'a [u8],
     disks: &'a [DiskArgument],
@@ -316,6 +316,18 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
         VmNotRestored::Ram(RamFileError::OtherState { .. }) => {
             "both files in the directory have to be from the same save"
         }
+        VmNotRestored::Pci(PciNotRestored::Device {
+            error: DeviceNotRestored::OtherContent { .. },
+            ..
+        }) => {
+            "the disks can be in another order than for the saved VM, or somebody has used this one \
+             after the save. The saved VM can only continue with its disks as they were at the save, \
+             or with copies from that time"
+        }
+        VmNotRestored::Pci(PciNotRestored::Device {
+            error: DeviceNotRestored::ContentNotRead(_),
+            ..
+        }) => return None,
         VmNotRestored::OtherDevice { .. } | VmNotRestored::Pci(_) => DEVICES_ADVICE,
         VmNotRestored::OtherFirmwareItem { .. } => {
             "use the version of TiVisor that has saved the VM"
@@ -342,6 +354,7 @@ pub(super) fn describe_restored(restored: &Restored) -> String {
         stopped,
         advanced,
         advance_delay,
+        disks_partly_compared,
         timer_interrupts_added,
         ..
     } = restored;
@@ -370,6 +383,14 @@ pub(super) fn describe_restored(restored: &Restored) -> String {
         let _ = write!(
             text,
             "; the timers of the vCPUs {timer_interrupts_added:?} have sent an interrupt at once"
+        );
+    }
+    for PartlyRecorded { slot, content, .. } in disks_partly_compared {
+        let RecordedContent { recorded, chosen } = content;
+        let _ = write!(
+            text,
+            "\nwarning: the save has recorded only {recorded} of {chosen} blocks of the disk in PCI \
+             slot {slot}, so another or a changed disk can be unnoticed"
         );
     }
     text

@@ -8,7 +8,7 @@ use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Counts slow operations of the host kernel, for which there is a limit (D-28): adding
 /// or removing an ioeventfd, an irqfd or a memory region, for example.
@@ -133,6 +133,8 @@ pub struct FlushCompletion {
     slot: u8,
     results: mpsc::Sender<(u8, FlushResult)>,
     result: FlushResult,
+    /// `None` if there is no limit.
+    deadline: Option<Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,12 +150,24 @@ pub(crate) enum FlushResult {
 
 impl FlushCompletion {
     /// The result is sent together with the slot of the device.
-    pub(crate) fn new(slot: u8, results: mpsc::Sender<(u8, FlushResult)>) -> Self {
+    pub(crate) fn new(
+        slot: u8,
+        results: mpsc::Sender<(u8, FlushResult)>,
+        deadline: Option<Instant>,
+    ) -> Self {
         Self {
             slot,
             results,
             result: FlushResult::Lost,
+            deadline,
         }
+    }
+
+    /// How long somebody still waits for the result.
+    pub(crate) fn time_left(&self) -> Duration {
+        self.deadline.map_or(Duration::MAX, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        })
     }
 
     /// Reports the result, or why the host has failed. This does not block, and any thread can

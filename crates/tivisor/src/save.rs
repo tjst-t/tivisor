@@ -85,7 +85,7 @@ use crate::limit::Limit;
 use crate::machine::{LateAnswer, OperationError};
 use crate::open_file;
 use crate::pci::PciNotSaved;
-use crate::pci_state::{DeviceState, PciFunctionState, PciState};
+use crate::pci_state::{DeviceState, PartlyRecorded, PciFunctionState, PciState};
 use crate::power::PowerManagement;
 use crate::rtc::Rtc;
 use crate::saved::{
@@ -153,6 +153,7 @@ pub struct Progress {
 pub(crate) struct Success {
     pub(crate) moment: SavedMoment,
     pub(crate) disks_not_flushed: Vec<u8>,
+    pub(crate) disks_partly_recorded: Vec<PartlyRecorded>,
 }
 
 impl Progress {
@@ -338,6 +339,9 @@ pub struct Saved {
     /// that the guest believes to be done can be missing on them, and nothing is flushed there any
     /// more ([`SaveError::Flush`]). The saved VM continues with this failure.
     pub disks_not_flushed: Vec<u8>,
+    /// The disks of which less was recorded than planned, because they were too slow or could not be
+    /// read, or nothing at all. A restore then finds another or a changed disk less often, or not at all (S-J9).
+    pub disks_partly_recorded: Vec<PartlyRecorded>,
     /// How long each part took.
     pub times: SaveTimes,
 }
@@ -683,6 +687,7 @@ impl<'a> VmWithState<'a> {
             had_common_clock: clocks.was_common,
             clock_error: Duration::from_nanos(clocks.error),
             disks_not_flushed: disks_not_flushed(pci),
+            disks_partly_recorded: disks_partly_recorded(pci),
             times: SaveTimes {
                 pause: Duration::ZERO,
                 state: begin.duration_since(vm.since),
@@ -713,6 +718,20 @@ fn disks_not_flushed(pci: &PciState) -> Vec<u8> {
     };
     let functions = pci.functions.iter().filter(has_error);
     functions.map(|function| function.slot).collect()
+}
+
+fn disks_partly_recorded(pci: &PciState) -> Vec<PartlyRecorded> {
+    let content = |function: &PciFunctionState| match &function.device {
+        DeviceState::Virtio(VirtioState {
+            backend: BackendState::Disk(disk),
+            ..
+        }) => {
+            let (slot, content) = (function.slot, disk.content.recorded());
+            (!content.is_complete()).then_some(PartlyRecorded { slot, content })
+        }
+        _ => None,
+    };
+    pci.functions.iter().filter_map(content).collect()
 }
 
 #[cfg(test)]

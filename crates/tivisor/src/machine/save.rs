@@ -303,6 +303,7 @@ impl<'a> Operation<'a> {
                 if !progress.succeed(Success {
                     moment: vm.saved.moment,
                     disks_not_flushed: vm.saved.disks_not_flushed.clone(),
+                    disks_partly_recorded: vm.saved.disks_partly_recorded.clone(),
                 }) {
                     return Err(SaveError::Canceled);
                 }

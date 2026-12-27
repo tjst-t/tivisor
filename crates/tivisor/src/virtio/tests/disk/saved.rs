@@ -11,14 +11,14 @@ const BUFFERS: u64 = 0x20_0000;
 
 /// What is left of a VM with one disk.
 #[derive(Clone)]
-struct Snapshot {
+pub(super) struct Snapshot {
     saved: Saved,
     buffers: Vec<u8>,
 }
 
 impl Snapshot {
     /// The devices must be stopped.
-    fn of(machine: &Machine) -> Self {
+    pub(super) fn of(machine: &Machine) -> Self {
         let mut buffers = vec![0; usize::from(Driver::COUNT) * 0x8000];
         machine.memory.read(BUFFERS, &mut buffers).unwrap();
         Self {
@@ -35,14 +35,14 @@ impl Snapshot {
         }
     }
 
-    fn disk(&mut self) -> &mut SavedDisk {
+    pub(super) fn disk(&mut self) -> &mut SavedDisk {
         match &mut self.device().backend {
             BackendState::Disk(state) => state,
             other => panic!("{other:?}"),
         }
     }
 
-    fn restore(&self, disk: &Disk) -> Result<Restored, PciNotRestored> {
+    pub(super) fn restore(&self, disk: &Disk) -> Result<Restored, PciNotRestored> {
         let disk = disk.clone();
         let build: Build = Box::new(move |host, thread| {
             disk.connect(|description, create| VirtioPci::new(host, thread, description, create))
@@ -66,10 +66,10 @@ impl Snapshot {
 }
 
 /// A new VM whose disk waits.
-struct Restored {
-    machine: Machine,
-    devices: Devices,
-    waiting: RestoredDevices,
+pub(super) struct Restored {
+    pub(super) machine: Machine,
+    pub(super) devices: Devices,
+    pub(super) waiting: RestoredDevices,
 }
 
 fn save(machine: Machine, mut devices: Devices) -> Snapshot {
@@ -80,7 +80,7 @@ fn save(machine: Machine, mut devices: Devices) -> Snapshot {
     snapshot
 }
 
-fn moved(queue: DriverQueue, machine: &Machine) -> Driver<'_> {
+pub(super) fn moved(queue: DriverQueue, machine: &Machine) -> Driver<'_> {
     Driver {
         device: machine.first(),
         queue: queue.moved(machine),
@@ -329,7 +329,10 @@ fn a_failed_flush_stays_failed_after_a_restore() {
     driver.send(0, WRITE, 0, &[3; 512]);
     assert_eq!(driver.result(), (IO_ERROR, 1));
     let again = save(machine, devices);
-    assert_eq!(again.clone().disk(), snapshot.disk());
+    // Only the last write is another one.
+    let mut last = again.clone();
+    last.disk().content = snapshot.disk().content.clone();
+    assert_eq!(last.disk(), snapshot.disk());
     let (machine, _) = self::machine(&[&disk]);
     let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
     driver.send(0, FLUSH, 0, &[]);

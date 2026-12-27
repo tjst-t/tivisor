@@ -68,6 +68,15 @@ pub trait Saveable {
     /// the function keep something of the state in an object that exists longer than the VM.
     /// Nothing on the host may change before [`resume`](crate::pci::PciFunction::resume).
     fn all_restored(&self) {}
+
+    /// Whether what the device keeps outside the VM is still as it was at the save, for example the
+    /// content of a disk. Called right before the VM continues, because somebody else could have
+    /// used it before that. This only reads, and may wait for the host.
+    ///
+    /// Returns what was compared, if the device has anything like that.
+    fn check_content(&self) -> Result<Option<RecordedContent>, DeviceNotRestored> {
+        Ok(None)
+    }
 }
 
 impl Saveable for Mutex<ConfigSpace> {
@@ -85,6 +94,32 @@ impl Saveable for Mutex<ConfigSpace> {
             DeviceState::Virtio(_) => Err(DeviceNotRestored::OtherKind),
         }
     }
+}
+
+/// How much of the content of a disk was recorded for a save, to recognize the disk (S-J9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedContent {
+    /// The blocks that a restore compares.
+    pub recorded: usize,
+    /// The blocks that were to be recorded. If these are more, the disk was too slow or could not be
+    /// read.
+    pub chosen: usize,
+}
+
+impl RecordedContent {
+    pub(crate) fn is_complete(self) -> bool {
+        self.recorded == self.chosen && self.recorded > 0
+    }
+}
+
+/// A disk of which not everything was recorded that should have been.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PartlyRecorded {
+    /// The PCI slot of the disk.
+    pub slot: u8,
+    /// How much was recorded. Without a block, a restore cannot find another disk.
+    pub content: RecordedContent,
 }
 
 /// What a function has to save besides its configuration space.
@@ -133,6 +168,15 @@ pub enum DeviceNotRestored {
         /// What the device of the new VM has.
         new: String,
     },
+    /// The disk does not have the content with which the VM was saved.
+    OtherContent {
+        /// How many blocks were compared.
+        compared: usize,
+        /// How many of them differ. It does not tell why.
+        different: usize,
+    },
+    /// The host could not read the disk to compare its content. The text tells why.
+    ContentNotRead(String),
     /// The number of MSI-X vectors differs.
     Vectors(WrongVectorCount),
     /// The host cannot provide what the device needs.
@@ -154,6 +198,20 @@ impl fmt::Display for DeviceNotRestored {
                 "{property} of the {device} differs: it was {saved} when the VM was saved, and is \
                  {new} now"
             ),
+            Self::OtherContent {
+                compared,
+                different,
+            } => write!(
+                f,
+                "the content of the disk is not the one with which the VM was saved: {different} of \
+                 {compared} compared blocks differ"
+            ),
+            Self::ContentNotRead(e) => {
+                write!(
+                    f,
+                    "cannot read the disk to compare it with the saved VM: {e}"
+                )
+            }
             Self::Vectors(e) => write!(f, "{e}"),
             Self::Host(e) => write!(f, "{e}"),
         }
@@ -666,6 +724,22 @@ impl PciRoot {
 }
 
 impl RestoredPci {
+    /// As [`Saveable::check_content`], for all functions. Returns those that were not compared
+    /// completely.
+    pub(crate) fn check_content(&self) -> Result<Vec<PartlyRecorded>, PciNotRestored> {
+        let mut incomplete = Vec::new();
+        for (slot, function) in self.root.functions() {
+            if let Some(function) = function.saveable() {
+                let result = function.check_content();
+                let content = result.map_err(|error| PciNotRestored::Device { slot, error })?;
+                if let Some(content) = content.filter(|content| !content.is_complete()) {
+                    incomplete.push(PartlyRecorded { slot, content });
+                }
+            }
+        }
+        Ok(incomplete)
+    }
+
     /// Makes the bus available to the guest as it was: BARs, MMCONFIG and everything that the
     /// host registers for them. Then the functions learn that they may access RAM, if they may.
     /// Therefore everything that they need for that must be restored before.

@@ -21,7 +21,7 @@ use crate::msix::{Msix, MsixPlace};
 use crate::on_panic;
 use crate::pci::{
     DeviceNotRestored, DeviceNotSaved, DeviceState, FailureReporter, FlushCompletion, IoCompletion,
-    PciFunction, Saveable, SlowOperations, StopCompletion,
+    PciFunction, RecordedContent, Saveable, SlowOperations, StopCompletion,
 };
 use crate::range_map::AddressRange;
 use crate::saved::DeviceKind;
@@ -1249,6 +1249,10 @@ impl Saveable for VirtioPci {
             DeviceState::Virtio(state) => self.core.set_state(&self.space, state),
             _ => Err(DeviceNotRestored::OtherKind),
         }
+    }
+
+    fn check_content(&self) -> Result<Option<RecordedContent>, DeviceNotRestored> {
+        self.core.engine.lock().backend.check_content()
     }
 
     fn all_restored(&self) {

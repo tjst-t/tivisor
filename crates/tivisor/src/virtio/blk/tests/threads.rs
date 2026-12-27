@@ -196,8 +196,57 @@ fn requests_that_have_not_begun_go_back_at_the_end() {
 /// Asks for a flush as whoever saves the VM does.
 fn flush_for_save(device: &mut Direct) -> Receiver<(u8, FlushResult)> {
     let (sender, results) = channel();
-    device.blk.flush(FlushCompletion::new(7, sender));
+    device.blk.flush(FlushCompletion::new(7, sender, None));
     results
+}
+
+/// After a save that took too long, the guest goes on. It must not wait for the content, and the
+/// device must not find more busy threads than it has begun to use.
+#[test]
+fn a_guest_does_not_wait_until_the_content_is_recorded() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let mut device = Direct::with_host(&host, THREADS);
+    host.block();
+    let results = flush_for_save(&mut device);
+    wait_until("the flush", || host.lock().blocked == 1);
+    device.send(&[FLUSH]);
+    wait_until("the guest", || device.blk.pool.waiting_for_flush() == 1);
+    wait_until("a free thread", || device.blk.pool.busy() == 1);
+    host.lock().content_hangs = true;
+    // Both flushes.
+    host.end_one();
+    host.end_one();
+    wait_until("the read", || !host.lock().content_reads.is_empty());
+    assert_eq!(host.calls(), [Call::Flush; 2]);
+    wait_until("the guest", || count(&device.tracker) == (1, 0));
+    assert_eq!(device.blk.pool.busy(), 1);
+    assert!(results.try_recv().is_err());
+    // Others can flush meanwhile.
+    host.end_one();
+    device.send(&[FLUSH]);
+    wait_until("the guest", || count(&device.tracker) == (1, 0));
+    host.unblock();
+    let result = results.recv_timeout(Duration::from_secs(60));
+    assert_eq!(result.unwrap(), (7, FlushResult::Flushed));
+    wait_until("the thread", || device.blk.pool.busy() == 0);
+}
+
+/// A slow disk does not keep the file until everything is read.
+#[test]
+fn the_end_of_the_vm_ends_the_recording() {
+    let host = FakeHost::new(DIRECT);
+    let mut device = Direct::with_host(&host, THREADS);
+    device.send(&[WRITE]);
+    wait_until("the write", || device.blk.pool.busy() == 0);
+    host.lock().content_delay = Duration::from_millis(400);
+    let results = flush_for_save(&mut device);
+    wait_until("the read", || !host.lock().content_reads.is_empty());
+    let tracker = device.tracker.clone();
+    drop(device);
+    wait_until("the end", || !tracker.has_work());
+    assert_eq!(host.lock().content_reads.len(), 1);
+    drop(results);
 }
 
 /// The device has a free thread and can stop again as soon as somebody learns the result.

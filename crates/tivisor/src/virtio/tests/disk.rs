@@ -1,5 +1,6 @@
 //! The disk, with a host whose I/O the test controls.
 
+mod content;
 mod flushes;
 mod long;
 mod long_in_vm;
@@ -75,6 +76,14 @@ pub(crate) struct Medium {
     has_news: bool,
     lost: Vec<Range<usize>>,
     can_zero: bool,
+    /// The reads that recognize the content. They are not among the calls.
+    pub(crate) content_reads: Vec<(u64, u64)>,
+    /// Blocks of 4 KiB with a read error for them.
+    pub(crate) bad_blocks: Vec<u64>,
+    /// How long each of these reads takes.
+    pub(crate) content_delay: Duration,
+    /// None of them ends.
+    pub(crate) content_hangs: bool,
 }
 
 /// The host. Its cache loses everything at a power failure that was not flushed.
@@ -108,6 +117,10 @@ impl FakeHost {
                 has_news: false,
                 lost: Vec::new(),
                 can_zero: true,
+                content_reads: Vec::new(),
+                bad_blocks: Vec::new(),
+                content_delay: Duration::ZERO,
+                content_hangs: false,
             }),
             changed: Condvar::new(),
             alignment,
@@ -148,6 +161,7 @@ impl FakeHost {
     }
 
     pub(crate) fn unblock(&self) {
+        self.lock().content_hangs = false;
         self.block_only(|_| false);
     }
 
@@ -291,6 +305,37 @@ impl Storage for FakeHost {
     fn discard(&self, _: BorrowedFd<'_>, position: u64, len: u64) -> io::Result<bool> {
         let medium = self.enter(Call::Discard(position, len))?;
         Ok(medium.can_zero)
+    }
+
+    fn loses_discarded(&self) -> bool {
+        true
+    }
+
+    fn read_content(&self, _: BorrowedFd<'_>, buffer: &mut [u8], position: u64) -> io::Result<()> {
+        let mut medium = self.lock();
+        let len = buffer.len() as u64;
+        medium.content_reads.push((position, len));
+        let delay = medium.content_delay;
+        if !delay.is_zero() {
+            drop(medium);
+            std::thread::sleep(delay);
+            medium = self.lock();
+        }
+        while medium.content_hangs {
+            let result = self.changed.wait(medium);
+            medium = result.unwrap_or_else(PoisonError::into_inner);
+        }
+        let blocks = position / 4096..(position + len).div_ceil(4096);
+        if medium.bad_blocks.iter().any(|bad| blocks.contains(bad)) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        // A disk can be larger than what the host has.
+        let start = medium.content.len().min(position as usize);
+        let data = &medium.content[start..];
+        let len = data.len().min(buffer.len());
+        buffer[..len].copy_from_slice(&data[..len]);
+        buffer[len..].fill(0);
+        Ok(())
     }
 
     fn request_begun(&self) {

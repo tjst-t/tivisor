@@ -286,6 +286,22 @@ fn a_vm_that_was_saved_but_not_ended_has_its_own_exit_code() {
     server.check_files(COMPLETE);
 }
 
+/// The saved VM is complete, so this is only a warning.
+#[test]
+fn a_disk_that_was_partly_recorded_gives_a_warning() {
+    let partly = || {
+        let disks =
+            r#""disks_partly_recorded":[{"disk":"disks/disk0","recorded":3,"chosen":210}],"error""#;
+        job("succeeded", "", "null").map(|job| job.replace("\"error\"", disks))
+    };
+    let warning = "warning: only 3 of 210 blocks of disks/disk0 were recorded";
+    for arguments in [&[][..], &["--terminate"]] {
+        let server = Server::new(vec![("GetJob", Box::new(move |_| partly()))]);
+        check_end(server.save(arguments), 0, &[warning]);
+        server.check_files(COMPLETE);
+    }
+}
+
 /// Only then, the user may copy the disks.
 const PAUSED: &str = "The VM is still paused.";
 

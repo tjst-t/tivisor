@@ -827,6 +827,7 @@ fn impossible_states_of_an_interface_are_errors() {
     let disk = crate::virtio::DiskState {
         id: vec![],
         flush_error: None,
+        content: Default::default(),
     };
     for state in [BackendState::Empty, BackendState::Disk(disk)] {
         let mut wrong = snapshot.clone();

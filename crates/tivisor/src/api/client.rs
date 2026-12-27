@@ -20,7 +20,8 @@ use crate::json::{
 mod saving;
 pub use super::request::SAVE_TIMEOUT;
 pub use saving::{
-    Current, Job, JobState, cancel, current, is_save_timeout, job, save, terminate_saved,
+    Current, Job, JobState, PartlyRecorded, cancel, current, is_save_timeout, job, save,
+    terminate_saved,
 };
 
 /// How long everything together can take. Only the events of a VM come later too.

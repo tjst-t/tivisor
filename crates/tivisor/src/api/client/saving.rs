@@ -39,8 +39,22 @@ pub struct Job {
     pub vm_unchanged: Option<bool>,
     /// The disks that can lack data, for a human.
     pub disks_not_flushed: Vec<String>,
+    /// The disks of which too little was recorded to recognize them well, for a human. Empty if the
+    /// VMM does not tell it.
+    pub disks_partly_recorded: Vec<PartlyRecorded>,
     /// Why it has failed or was canceled, for a human.
     pub error: Option<String>,
+}
+
+/// How much a saved VM knows about the content of a disk, if that is less than planned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartlyRecorded {
+    /// Its name.
+    pub disk: String,
+    /// How many blocks were recorded.
+    pub recorded: u64,
+    /// How many were planned.
+    pub chosen: u64,
 }
 
 /// What a VMM does now.
@@ -191,6 +205,13 @@ fn read_job(parameters: &mut Members) -> Result<Job, InvalidParameter> {
             _ => return Err(InvalidParameter("state".into())),
         };
         let disks: Vec<String> = job.required("disks_not_flushed")?;
+        let partly_recorded = job.optional_objects("disks_partly_recorded", |disk| {
+            Ok::<_, InvalidParameter>(PartlyRecorded {
+                disk: printable(&disk.required::<String>("disk")?),
+                recorded: disk.required("recorded")?,
+                chosen: disk.required("chosen")?,
+            })
+        })?;
         let describe = |error: &mut Members| {
             let [code, message] = ["code", "message"].map(|name| error.required::<String>(name));
             let mut text = format!("{}: {}", printable(&code?), printable(&message?));
@@ -211,6 +232,7 @@ fn read_job(parameters: &mut Members) -> Result<Job, InvalidParameter> {
             total_bytes: job.required("total_bytes")?,
             vm_unchanged: job.optional("vm_unchanged")?,
             disks_not_flushed: disks.iter().map(|disk| printable(disk)).collect(),
+            disks_partly_recorded: partly_recorded.unwrap_or_default(),
             error: match state {
                 JobState::Failed | JobState::Canceled => Some(job.object("error", describe)?),
                 JobState::Running | JobState::Succeeded => None,

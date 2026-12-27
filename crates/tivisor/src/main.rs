@@ -111,9 +111,10 @@ Arguments of restore, which begin with a directory:
   --disk FILE, --read-only-disk FILE, --nic NAME,MAC
                       As for run. There must be as many as in the saved VM, in the same order,
                       and with the same sizes and addresses. The content of the disks has to be
-                      the one of the moment of the save, which restore cannot check. It also cannot
-                      find out that two disks of the same size have changed places, so it prints
-                      which file is in which PCI slot, but it does not wait for an answer.
+                      the one of the moment of the save. restore compares a few hundred blocks of
+                      each disk and refuses one that is different, but it cannot find every change.
+                      It also prints which file is in which PCI slot, but it does not wait for an
+                      answer.
   --memory-allocation, --api, --isolation
                       As for run
   --max-memory-mib N  Refuse a VM with more RAM (optional). Without it, the limit is what the host
@@ -186,8 +187,9 @@ Arguments of save, besides a directory for the files:
                       somebody has resumed or reset the VM since the save or saves it again, if a
                       signal has come before, or if the host could not write data of the guest to
                       its disks.
-  --timeout-seconds N How long the VMM may take to stop the vCPUs and devices and to flush the
-                      disks, from 1 to 600 (optional, 60 without it). Writing the RAM is not included.
+  --timeout-seconds N How long the VMM may take to stop the vCPUs and devices, to flush the
+                      disks and to record some of their blocks for restore, from 1 to 600 (optional,
+                      60 without it). Writing the RAM is not included.
   --instance TEXT     Do nothing if another process has the socket now (optional). status shows
                       the name of the process as Instance.
 Without --terminate, the VM stays paused after a success, with its devices, so that its disks can

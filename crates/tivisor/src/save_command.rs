@@ -6,7 +6,8 @@
 //! data stay in every case: somebody else can end the VM at any time, also after the last look at it,
 //! and then nothing else has the memory of the guest.
 
-use std::io::{self, IsTerminal, Write};
+use std::fmt::Write as _;
+use std::io::{self, IsTerminal, Write as _};
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use std::{fmt, ptr};
 
-use tivisor::api::client::{self, ClientError, Identity, Job, JobState};
+use tivisor::api::client::{self, ClientError, Identity, Job, JobState, PartlyRecorded};
 
 use crate::client::EXIT_UNKNOWN;
 use crate::saved_files::{NewFiles, RAM, STATE};
@@ -175,7 +176,7 @@ fn save(socket: &Path, options: &Options) -> End {
         let text = format!(
             "error: the VM was saved, but the last step has failed, which gives the files \
              their names: {error}{}\n{now}\n{}{how_to_end}",
-            not_flushed(&job),
+            warnings(&job),
             rescue(directory, instance)
         );
         return End {
@@ -271,7 +272,7 @@ fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
     let text = format!(
         "the VM was saved in {:?}{}",
         options.directory,
-        not_flushed(job)
+        warnings(job)
     );
     // As late as possible, because others can use the VM too. The code does not depend on it.
     let with_state = |code, text: &str| {
@@ -315,17 +316,32 @@ fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
     }
 }
 
-/// The warning about the disks of a saved VM, if there is a reason. It begins with a new line.
-fn not_flushed(job: &Job) -> String {
+/// The warnings about the disks of a saved VM, if there are reasons. Each begins with a new line.
+fn warnings(job: &Job) -> String {
+    let mut text = String::new();
     let disks = &job.disks_not_flushed;
-    if disks.is_empty() {
-        return String::new();
+    if !disks.is_empty() {
+        let _ = write!(
+            text,
+            "\nwarning: the host could not flush {} before. Data that the guest believes to be \
+             written can be missing there, for this VM and for the saved one. A new save does not \
+             correct this",
+            disks.join(", ")
+        );
     }
-    format!(
-        "\nwarning: the host could not flush {} before. Data that the guest believes to be written can \
-         be missing there, for this VM and for the saved one. A new save does not correct this",
-        disks.join(", ")
-    )
+    for PartlyRecorded {
+        disk,
+        recorded,
+        chosen,
+    } in &job.disks_partly_recorded
+    {
+        let _ = write!(
+            text,
+            "\nwarning: only {recorded} of {chosen} blocks of {disk} were recorded, so tivisor \
+             restore finds a wrong or changed disk less often"
+        );
+    }
+    text
 }
 
 /// The end after a signal in time.
@@ -378,7 +394,8 @@ fn rescue(directory: &Path, instance: &str) -> String {
          one has the name ram or state, move both files to a new directory. If sync fails, do not \
          end the VM. The files only fit to the disks as they were at the \
          save, so neither this VM nor anything else may have written to these since then. tivisor \
-         restore checks that both files belong together, but not what is on the disks\n\
+         restore checks that both files belong together, but it does not find every change of the \
+         disks\n\
          hint: delete them, and no files of another save, only if tivisor status shows that the \
          instance {instance} runs or is paused"
     )

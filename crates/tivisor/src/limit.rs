@@ -34,7 +34,7 @@ impl<'a> Limit<'a> {
         }
     }
 
-    #[cfg(test)]
+    /// When it is over even if nobody cancels it. `None` if that is never.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         self.deadline
     }

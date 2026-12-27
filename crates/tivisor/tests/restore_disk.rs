@@ -21,7 +21,7 @@ use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::Kernel;
 use tivisor::machine::{BootSource, Config, End, Machine, MachineError, SavedVm};
-use tivisor::pci::PciNotRestored;
+use tivisor::pci::{DeviceNotRestored, PciNotRestored};
 use tivisor::restore::VmNotRestored;
 use tivisor::save::SaveFiles;
 use tivisor::saved::{DeviceKind, SavedState};
@@ -594,6 +594,45 @@ fn linux_writes_with_restrictions() {
     assert_eq!(wait::join(running, TIMEOUT).unwrap(), End::Requested);
     assert_no_problems(&text(&output, 0));
     println!("the VM has ended");
+}
+
+/// Whoever continues with the disk makes the saved data useless for it. Linux has only written for a
+/// moment here.
+#[test]
+fn a_disk_that_linux_has_used_after_the_save_is_refused() {
+    let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let [path, copy] = ["disk", "copy"].map(|name| directory.0.join(name));
+    fs::write(&path, vec![0; SIZE]).unwrap();
+    let files = Files::in_memory();
+    let output = Output::default();
+    let machine = Machine::new(Host::open().unwrap(), config(open(&path), &output)).unwrap();
+    run_and_save(machine, &output, Some(&files));
+    fs::copy(&path, &copy).unwrap();
+    // The saved VM itself goes on.
+    let output = Output::default();
+    let machine = restore(config(open(&path), &output), &files).unwrap();
+    run_and_save(machine, &output, None);
+
+    let used = fs::read(&path).unwrap();
+    assert!(used != fs::read(&copy).unwrap(), "Linux has not written");
+    let output = Output::default();
+    let mut machine = restore(config(open(&path), &output), &files).unwrap();
+    let error = machine.run().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            MachineError::NotRestored(VmNotRestored::Pci(PciNotRestored::Device {
+                slot: SLOT,
+                error: DeviceNotRestored::OtherContent { .. },
+            }))
+        ),
+        "{error}"
+    );
+    assert!(fs::read(&path).unwrap() == used, "the disk has changed");
+    // The data are still good for the disk as it was.
+    let machine = restore(config(open(&copy), &output), &files).unwrap();
+    run_and_save(machine, &output, None);
+    assert_no_problems(&text(&output, 0));
 }
 
 /// The error of a whole restore names the slot and both sizes.

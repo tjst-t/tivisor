@@ -56,10 +56,14 @@ use std::fmt;
 use std::io;
 use std::sync::Arc;
 
-use crate::pci::{DeviceNotRestored, FailureReporter, FlushCompletion, SlowOperations};
+use crate::pci::{
+    DeviceNotRestored, FailureReporter, FlushCompletion, RecordedContent, SlowOperations,
+};
 use crate::virtqueue::{Batch, CompleteError, DataBudget, Queue, Request, Taken, Violation};
 
-pub use blk::{Disk, DiskError, DiskOptions, DiskState, WriteErrors};
+pub use blk::{
+    Disk, DiskContent, DiskError, DiskOptions, DiskState, RecordedBlock, WriteErrors, WrittenBlocks,
+};
 use in_flight::EndedIo;
 pub(crate) use in_flight::IoTracker;
 pub use net::{Nic, NicError, NicOptions, NicState, NicStatistics, OffloadLimit};
@@ -289,6 +293,11 @@ pub(crate) trait Backend: Send {
     ) -> Result<(), DeviceNotRestored> {
         let _ = (registers, state);
         Ok(())
+    }
+
+    /// As [`Saveable::check_content`](crate::pci_state::Saveable::check_content).
+    fn check_content(&self) -> Result<Option<RecordedContent>, DeviceNotRestored> {
+        Ok(None)
     }
 
     /// Called after [`Self::set_state`] when the state of all devices of the VM was good

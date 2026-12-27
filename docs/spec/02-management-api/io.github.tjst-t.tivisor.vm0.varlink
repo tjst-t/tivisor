@@ -92,6 +92,15 @@ type JobError (
   blockers: []Blocker
 )
 
+# disk: the name of the disk
+# recorded: how many of its blocks have a checksum in the saved VM. With 0, nothing is compared.
+# chosen: how many should have one
+type PartlyRecorded (
+  disk: string,
+  recorded: int,
+  chosen: int
+)
+
 # kind: one of save
 # state: only running, succeeded, failed, canceled
 # request_id: the one of the method that began the job
@@ -104,6 +113,8 @@ type JobError (
 # stays false if it is paused again. See chapter 6.5 of 02-vmm-socket.md.
 # disks_not_flushed: the job has succeeded, but the host could not flush these disks of the VM before.
 # Data that the guest believes to be written can be missing there, in this VM and in the saved one.
+# disks_partly_recorded: the job has succeeded, but the saved VM has less of the content of these disks than
+# planned. A restore then finds a wrong or changed disk less often. See chapter 6.5 of 02-vmm-socket.md.
 # error: not null if the job has failed or was canceled
 type Job (
   id: string,
@@ -118,6 +129,7 @@ type Job (
   boot: ?int,
   vm_unchanged: ?bool,
   disks_not_flushed: []string,
+  disks_partly_recorded: []PartlyRecorded,
   error: ?JobError
 )
 

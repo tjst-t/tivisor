@@ -1,15 +1,18 @@
 //! What a saved VM keeps of a disk (S-J3, S-Q9).
 //!
 //! The properties that the guest sees are in the saved device configuration and in the offered
-//! features, so they are not repeated here. The content of the disk is not saved, and nothing
-//! here changes it.
+//! features, so they are not repeated here. The content of the disk is not saved, only what
+//! recognizes it ([`DiskContent`]), and nothing here changes it.
 
 use std::io;
 
 use super::super::RegistersState;
-use super::{Disk, ID_LEN, SECTOR, feature};
+use super::content::count_different;
+use super::pool::Buffer;
+use super::{Disk, DiskContent, ID_LEN, SECTOR, feature};
 use crate::device_state::InvalidState;
 use crate::pci::DeviceNotRestored;
+use crate::pci_state::RecordedContent;
 use crate::saved::format::record;
 
 /// The state of a disk that is neither in the registers, nor in the queues, nor in RAM.
@@ -23,11 +26,14 @@ pub struct DiskState {
     /// The error number of the first flush that failed. Every later flush fails too, so this
     /// must not be lost.
     pub flush_error: Option<u32>,
+    /// Recognizes the content.
+    pub content: Box<DiskContent>,
 }
 
 record!(DiskState {
     id: Vec<u8> [ID_LEN],
     flush_error: Option<u32>,
+    content: Box<DiskContent>,
 });
 
 /// For errors.
@@ -104,6 +110,7 @@ impl Disk {
         DiskState {
             id: self.0.options.id.as_bytes().to_vec(),
             flush_error: self.0.flush_error.get().map(|error| error.number),
+            content: Box::new(self.0.writes().state(self.size(), self.0.loses_discarded())),
         }
     }
 
@@ -118,7 +125,11 @@ impl Disk {
         state: &DiskState,
     ) -> Result<(), DeviceNotRestored> {
         // Names all fields, so that none can be forgotten.
-        let DiskState { id, flush_error } = state;
+        let DiskState {
+            id,
+            flush_error,
+            content,
+        } = state;
         let wrong = |item| InvalidState {
             device: DEVICE,
             item,
@@ -166,9 +177,32 @@ impl Disk {
                     flush_error.is_none_or(|e| (1..=MAX_ERROR).contains(&e) && !own.read_only),
                     "the error of a flush",
                 ),
+                (
+                    // The size is the same, and at most 2^64 bytes.
+                    content.fits(own.size as u64),
+                    "the place of a block",
+                ),
             ],
         )?;
         Ok(())
+    }
+
+    /// Whether the disk still has what the saved VM has recorded. Only reads. [`Self::check_state`]
+    /// has accepted the state.
+    pub(super) fn check_content(
+        &self,
+        saved: &DiskContent,
+    ) -> Result<RecordedContent, DeviceNotRestored> {
+        let mut read = |position, buffer: &mut [u8]| self.0.read_content(position, buffer);
+        let different = count_different(saved, self.size(), &mut Buffer::new(), &mut read);
+        let different = different.map_err(|e| DeviceNotRestored::ContentNotRead(e.to_string()))?;
+        if different != 0 {
+            return Err(DeviceNotRestored::OtherContent {
+                compared: saved.blocks.len(),
+                different,
+            });
+        }
+        Ok(saved.recorded())
     }
 
     /// Continues with an error that was checked. From now on, the disk never forgets it, for

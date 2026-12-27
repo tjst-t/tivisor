@@ -4,6 +4,7 @@
 //! request is checked and executed from its beginning to its end. A request stays in the queue
 //! until a thread is free, so the device thread never keeps one that has not begun.
 
+mod content;
 mod host;
 mod pool;
 mod state;
@@ -16,7 +17,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::in_flight::{FailedIo, IoInFlight, Steps};
 use super::{
@@ -24,8 +25,12 @@ use super::{
     Signal, Turn, VirtioPci,
 };
 use crate::host_work::WaitCause;
-use crate::pci::{DeviceNotRestored, FailureReporter, FlushCompletion, SlowOperations};
+use crate::pci::{
+    DeviceNotRestored, FailureReporter, FlushCompletion, RecordedContent, SlowOperations,
+};
 use crate::virtqueue::{Batch, Completion, DataBudget, Request, Taken, Written};
+use content::Writes;
+pub use content::{DiskContent, RecordedBlock, WrittenBlocks};
 pub(super) use host::Alignment;
 use pool::{Buffer, End, Flush, Job, Pool, Work};
 pub(super) use pool::{Storage, THREADS};
@@ -50,6 +55,10 @@ const MAX_ZERO_RANGES: u32 = 1;
 /// RAM, so even with little RAM a request can have almost 4 GiB. A stop and a reset must not
 /// wait for all of it.
 const MAX_STEP: u64 = 4 << 20;
+
+/// How long a save waits for the content that recognizes a disk (S-J9). The guest is stopped then.
+/// A read that has begun can take longer.
+const MAX_RECORDING: Duration = Duration::from_secs(1);
 
 mod feature {
     pub(super) const SEGMENTS: u64 = 1 << 2;
@@ -287,8 +296,32 @@ struct Inner {
     /// The error of the first flush that failed. The host reports it only once, so a later
     /// flush could succeed although data is lost.
     flush_error: OnceLock<FlushError>,
+    /// For the next save.
+    writes: Mutex<Writes>,
     /// The device of the newest VM.
     device: Mutex<Device>,
+}
+
+impl Inner {
+    fn writes(&self) -> MutexGuard<'_, Writes> {
+        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Call this before the host gets a write.
+    fn will_write(&self, extent: Extent) {
+        let whole = self.loses_discarded();
+        self.writes().add(extent.position, extent.len, whole);
+    }
+
+    /// Whether there can be blocks that read as anything because the guest has discarded them.
+    fn loses_discarded(&self) -> bool {
+        self.options.discard && self.storage.loses_discarded()
+    }
+
+    fn read_content(&self, position: u64, buffer: &mut [u8]) -> io::Result<()> {
+        self.storage
+            .read_content(self.file.as_fd(), buffer, position)
+    }
 }
 
 /// References that do not keep the VM.
@@ -364,6 +397,7 @@ impl Disk {
             alignment,
             capacity: AtomicU64::new(capacity),
             flush_error: OnceLock::new(),
+            writes: Mutex::default(),
             device: Mutex::default(),
         })))
     }
@@ -755,6 +789,8 @@ impl DiskIo {
                     done += extent.len;
                     let storage = &*self.disk.0.storage;
                     let result = storage.discard(task.file, extent.position, extent.len);
+                    // Also after an error, which does not tell what the host has done.
+                    self.disk.0.writes().discarded(extent.position, extent.len);
                     if !result.map_err(|e| Operation::Discard.failed(e))? {
                         return Err(UNSUPPORTED);
                     }
@@ -865,6 +901,7 @@ impl DiskIo {
     }
 
     fn write(&self, request: &Request, extent: Extent, task: Task<'_>) -> Result<(), Problem> {
+        self.disk.0.will_write(extent);
         let storage = &*self.disk.0.storage;
         let Task { file, buffer, .. } = task;
         self.transfer(
@@ -890,6 +927,8 @@ impl DiskIo {
 
     /// Makes a range zero, whatever the host supports.
     fn zero(&self, extent: Extent, unmap: bool, task: &mut Task<'_>) -> Result<(), Problem> {
+        // The result is always zeros, so this is a write.
+        self.disk.0.will_write(extent);
         let storage = &*self.disk.0.storage;
         let file = task.file;
         let failed = |e| Operation::Write.failed(e);
@@ -968,6 +1007,7 @@ impl Work for DiskIo {
             self.report_lost_data();
             return Err(error.to_owned());
         }
+        disk.writes().flushes();
         // The thread keeps the file.
         disk.storage.flush(disk.file.as_fd()).map_err(|error| {
             self.report(format!("cannot {} the disk: {error}", Operation::Flush));
@@ -975,6 +1015,18 @@ impl Work for DiskIo {
             let _ = disk.flush_error.set(FlushError::new(&error));
             error.to_string()
         })
+    }
+
+    fn record_content(&self, buffer: &mut Buffer, most: Duration, is_canceled: &dyn Fn() -> bool) {
+        let end = Instant::now() + MAX_RECORDING.min(most);
+        let disk = &*self.disk.0;
+        let reading = disk
+            .writes()
+            .choose(self.disk.size(), disk.loses_discarded());
+        let blocks = reading.record(buffer, end, is_canceled, &mut |position, buffer| {
+            disk.read_content(position, buffer)
+        });
+        disk.writes().set_recorded(&reading, blocks);
     }
 
     fn reply(&self, io: &IoInFlight, is_durable: bool) -> u32 {
@@ -1021,9 +1073,9 @@ struct Blk {
     budget: Arc<DataBudget>,
     /// The guest does not know flushes.
     durable: bool,
-    /// The error of a flush that has failed before the VM was restored. The disk gets it only when
-    /// the state of all devices was good, so that wrong data leave nothing behind.
-    restored_failure: Option<u32>,
+    /// What the disk remembers from before the VM was restored. It gets it only when the state of
+    /// all devices was good, so that wrong data leave nothing behind.
+    restored: Option<DiskState>,
 }
 
 impl Blk {
@@ -1044,7 +1096,7 @@ impl Blk {
             // guest. So nothing ever waits.
             budget: DataBudget::new(u64::MAX, move || signal.send()),
             durable: true,
-            restored_failure: None,
+            restored: None,
         })
     }
 
@@ -1079,9 +1131,18 @@ impl Backend for Blk {
 
     fn connect(&mut self, failures: &FailureReporter) {
         let _ = self.io.failures.set(failures.clone());
-        if let Some(error) = self.restored_failure.take() {
-            self.io.disk.set_flush_error(error);
-            self.io.report_lost_data();
+        if let Some(state) = self.restored.take() {
+            let DiskState {
+                id: _,
+                flush_error,
+                content,
+            } = state;
+            let disk = &self.io.disk;
+            disk.0.writes().restore(*content, disk.size());
+            if let Some(error) = flush_error {
+                disk.set_flush_error(error);
+                self.io.report_lost_data();
+            }
         }
     }
 
@@ -1129,11 +1190,13 @@ impl Backend for Blk {
     fn flush(&mut self, done: FlushCompletion) {
         // After a failure, the host cannot say any more what is durable. The saved state tells
         // that, and the new VM continues with it (S-J3).
-        if self.io.disk.0.options.read_only || self.io.has_lost_data() {
-            return done.complete(Ok(()));
-        }
+        let has_nothing = self.io.disk.0.options.read_only || self.io.has_lost_data();
         let work = self.tracker.begin_host_work();
-        self.pool.start(Job::Flush(Flush { work, done }));
+        let flush = Flush { work, done };
+        self.pool.start(match has_nothing {
+            true => Job::Record(flush),
+            false => Job::Flush(flush),
+        });
     }
 
     fn give_up_waiting(&mut self) {
@@ -1143,6 +1206,13 @@ impl Backend for Blk {
     #[cfg(test)]
     fn waiting_for_flush(&self) -> usize {
         self.pool.waiting_for_flush()
+    }
+
+    fn check_content(&self) -> Result<Option<RecordedContent>, DeviceNotRestored> {
+        let state = self.restored.as_ref();
+        state
+            .map(|state| self.io.disk.check_content(&state.content))
+            .transpose()
     }
 
     fn reset(&mut self) {
@@ -1172,7 +1242,7 @@ impl Backend for Blk {
         state: &BackendState,
     ) -> Result<(), DeviceNotRestored> {
         if let BackendState::Disk(state) = state {
-            self.restored_failure = state.flush_error;
+            self.restored = Some(state.clone());
         }
         Ok(())
     }

@@ -18,6 +18,7 @@ use crate::blockers::{Blocker, Code};
 use crate::devices::{NotStopped, Unfinished};
 use crate::json::Value;
 use crate::machine::{Activity, LateAnswer, OperationError, VmState};
+use crate::pci::{PartlyRecorded, RecordedContent};
 use crate::save::{SaveError, Saved, SavedMoment, Success};
 use crate::saved::{RamFileError, SavedStateError};
 
@@ -101,6 +102,9 @@ fn describe(reply: &Value) -> String {
         "total_bytes",
         "boot",
         "disks_not_flushed.0",
+        "disks_partly_recorded.0.disk",
+        "disks_partly_recorded.0.recorded",
+        "disks_partly_recorded.0.chosen",
         "error.code",
         "error.retry",
         "error.device",
@@ -642,6 +646,7 @@ fn a_vm_that_was_saved_before_the_end_of_the_process_is_a_success() {
             assert!(progress.succeed(Success {
                 moment: saved.moment,
                 disks_not_flushed: vec![2],
+                disks_partly_recorded: Vec::new(),
             }));
             if is_canceled {
                 shared.jobs.cancel(1).unwrap();
@@ -686,6 +691,7 @@ fn a_defect_after_the_vm_was_saved_does_not_hide_the_success() {
         assert!(progress.succeed(Success {
             moment,
             disks_not_flushed,
+            disks_partly_recorded: Vec::new(),
         }));
         panic!("as the test wants");
     });
@@ -708,6 +714,25 @@ fn a_success_tells_which_disks_were_not_flushed() {
     });
     assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
     let expected = "job-1 a succeeded 0 67108864 0 disks/disk0";
+    assert_eq!(job(&answering, 1), expected);
+}
+
+/// Otherwise nobody would know before the restore that it cannot find a wrong disk.
+#[test]
+fn a_success_tells_which_disks_were_partly_recorded() {
+    let (model, answering) = running_vm();
+    *model.save.lock().unwrap() = Box::new(|_, _, _| {
+        let content = RecordedContent {
+            recorded: 3,
+            chosen: 210,
+        };
+        Ok(Saved {
+            disks_partly_recorded: vec![PartlyRecorded { slot: 2, content }],
+            ..saved()
+        })
+    });
+    assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
+    let expected = "job-1 a succeeded 0 67108864 0 disks/disk0 3 210";
     assert_eq!(job(&answering, 1), expected);
 }
 
@@ -887,6 +912,7 @@ fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
     let start = Instant::now();
     let ended = || crate::api::jobs::Ended::Succeeded {
         disks_not_flushed: Vec::new(),
+        disks_partly_recorded: Vec::new(),
         moment: SavedMoment::default(),
     };
     for number in 1..=MAX_JOBS as u64 {
@@ -960,6 +986,32 @@ fn the_list_of_the_largest_jobs_fits() {
     assert!(at(&read(&list).1, "jobs.15.error.message").is_some());
     assert_eq!(at(&read(&list).1, "jobs.0.error.blockers.0"), None);
     assert!(at(&read(&one).1, "job.error.blockers.96").is_some());
+}
+
+/// Every disk has a warning.
+#[test]
+fn the_list_of_the_largest_successes_fits() {
+    let jobs = crate::api::Jobs::default();
+    let slots = || 1..=30;
+    let names: Vec<_> = slots().map(|n| (n, format!("disks/disk{n}"))).collect();
+    let content = RecordedContent {
+        recorded: 362,
+        chosen: 363,
+    };
+    for _ in 0..MAX_JOBS {
+        let job = jobs.begin(&"a".repeat(64), u64::MAX, 0, Instant::now());
+        let partly = slots().map(|slot| PartlyRecorded { slot, content });
+        let ended = crate::api::jobs::Ended::Succeeded {
+            disks_not_flushed: slots().collect(),
+            disks_partly_recorded: partly.collect(),
+            moment: SavedMoment::default(),
+        };
+        jobs.finish(job.unwrap().number, ended, 0, Instant::now());
+    }
+    let list = crate::api::request::answer_jobs(&jobs.all(), &names, &|_| true).unwrap();
+    let list = read(&list).1;
+    let last = at(&list, "jobs.15.disks_partly_recorded.29.chosen");
+    assert_eq!(last, Some(&Value::Integer(363)));
 }
 
 #[test]

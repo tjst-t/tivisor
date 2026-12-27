@@ -60,6 +60,7 @@ pub(super) fn saved() -> Saved {
         had_common_clock: true,
         clock_error: Duration::ZERO,
         disks_not_flushed: Vec::new(),
+        disks_partly_recorded: Vec::new(),
         times: SaveTimes::default(),
     }
 }

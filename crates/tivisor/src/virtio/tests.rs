@@ -32,7 +32,7 @@ use crate::control::{Control, ControlEnd, ControlHandle, Event, Outcome};
 use crate::devices::{Devices, RestoredDevices};
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
-use crate::pci::{PciNotRestored, PciRoot, PciState};
+use crate::pci::{PartlyRecorded, PciNotRestored, PciRoot, PciState};
 use crate::saved::format::{Item as _, memory_for, read_all};
 use crate::virtqueue::Written;
 
@@ -136,6 +136,8 @@ struct Machine {
     events: Mutex<mpsc::Receiver<Event>>,
     memory: Arc<GuestMemory>,
     logs: Vec<Arc<Log>>,
+    /// Only for a restored one.
+    partly_compared: Vec<PartlyRecorded>,
     /// The same devices as `with_devices` returns, for another thread that stops them.
     others: Mutex<Devices>,
 }
@@ -220,10 +222,13 @@ impl Machine {
             functions.push(device);
             logs.push(log);
         }
+        let mut partly_compared = Vec::new();
         let (bus, mut editor) = DeviceBus::new(map.clone());
         let (handle, mut control, restored) = if let Some(Saved { pci, ram }) = saved {
             memory.write(QUEUES, ram).unwrap();
-            let bus = root.restore(&map, pci)?.attach(editor)?;
+            let restored = root.restore(&map, pci)?;
+            partly_compared = restored.check_content()?;
+            let bus = restored.attach(editor)?;
             let (handle, control, restored) = Control::restored(bus);
             (handle, control, Some(restored))
         } else {
@@ -247,6 +252,7 @@ impl Machine {
             events: Mutex::new(events),
             memory,
             logs,
+            partly_compared,
         };
         Ok((machine, devices, restored))
     }

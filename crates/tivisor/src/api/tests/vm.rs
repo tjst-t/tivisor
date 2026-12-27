@@ -390,7 +390,11 @@ fn the_features_are_the_methods_that_work() {
             answer => panic!("{name}: {answer:?}"),
         }
     });
-    let additions = ["Terminate.unchanged_since", "Job.vm_unchanged"];
+    let additions = [
+        "Terminate.unchanged_since",
+        "Job.vm_unchanged",
+        "Job.disks_partly_recorded",
+    ];
     let features = Value::Array(methods.chain(additions.map(text)).collect());
     assert_eq!(at(&capabilities, "features"), Some(&features));
 }

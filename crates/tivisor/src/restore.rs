@@ -114,6 +114,7 @@ use crate::host::Host;
 use crate::interrupts::{IoapicState, IoapicStateError, StoppedInterrupts};
 use crate::machine::DeviceError;
 use crate::pci::{PciNotRestored, PciRoot, RestoredPci};
+use crate::pci_state::PartlyRecorded;
 use crate::power::{PowerManagement, PowerState};
 use crate::rtc::{Rtc, RtcState};
 use crate::save::{SerialPort, Source};
@@ -362,6 +363,9 @@ pub struct Restored {
     /// real time was before the save ([`Event::RealTimeWentBack`]). It is 0 without
     /// [`GuestTime::Real`].
     pub advance_delay: Duration,
+    /// The disks that were not compared completely with the saved data, because these lack something
+    /// ([`Saved::disks_partly_recorded`](crate::save::Saved::disks_partly_recorded)).
+    pub disks_partly_compared: Vec<PartlyRecorded>,
     /// The vCPUs that get an interrupt of their timer at once, although it may not have been due.
     pub timer_interrupts_added: Vec<u32>,
     /// The MSRs that KVM has here and the saved data lack, each with the ID of its vCPU. They have
@@ -414,6 +418,7 @@ pub struct TimedVm {
     common: Common,
     id: SavedId,
     tsc_frequency: TscFrequency,
+    disks_partly_compared: Vec<PartlyRecorded>,
     advance: Advance,
     /// [`Restored::advance_delay`].
     advance_delay: Duration,
@@ -669,7 +674,8 @@ impl PreparedVm {
             .attach_pci()
     }
 
-    /// Sets the clocks as [`RestoreConfig::time`] says (step 5 of S-L2, D-7).
+    /// Compares the disks with the saved data (S-J9), and then sets the clocks as
+    /// [`RestoreConfig::time`] says (step 5 of S-L2, D-7).
     ///
     /// With [`GuestTime::Real`], the time since the save ends here. If it is too long now, this
     /// fails before anything has changed.
@@ -684,6 +690,8 @@ impl PreparedVm {
             pci,
             editor,
         } = self;
+        // First, because it can take long. The guest would be behind the real time by that.
+        let disks_partly_compared = pci.check_content()?;
         // Only once, and as late as possible.
         let decided = Instant::now();
         let advance = clocks.advance(time)?;
@@ -696,6 +704,7 @@ impl PreparedVm {
             common,
             id,
             tsc_frequency,
+            disks_partly_compared,
             advance,
             advance_delay,
             stopped: clocks.stopped(),
@@ -714,6 +723,7 @@ impl TimedVm {
             common,
             id,
             tsc_frequency,
+            disks_partly_compared,
             advance: Advance { time, behind },
             advance_delay,
             stopped,
@@ -734,6 +744,7 @@ impl TimedVm {
                 stopped,
                 advanced: time,
                 advance_delay,
+                disks_partly_compared,
                 timer_interrupts_added: vcpus.timer_interrupts_added.clone(),
                 missing_msrs: vcpus.missing_msrs.clone(),
                 msrs_left_out: vcpus.msrs_left_out.clone(),

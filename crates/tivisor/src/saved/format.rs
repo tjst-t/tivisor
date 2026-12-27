@@ -306,6 +306,21 @@ impl<T: Item> Item for Option<T> {
     }
 }
 
+/// Only the value.
+impl<T: Item> Item for Box<T> {
+    const MIN_LEN: usize = T::MIN_LEN;
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
+        T::write(self, out)
+    }
+
+    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
+        let left = input.memory.checked_sub(size_of::<T>());
+        input.memory = left.ok_or(ItemError::Memory)?;
+        T::read(input).map(Self::new)
+    }
+}
+
 /// One value after the other.
 impl<A: Item, B: Item> Item for (A, B) {
     const MIN_LEN: usize = A::MIN_LEN + B::MIN_LEN;

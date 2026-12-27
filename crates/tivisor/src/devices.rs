@@ -344,7 +344,7 @@ impl StoppedDevices {
         let mut waiting = BTreeSet::new();
         self.devices.for_each(|slot, function| {
             waiting.insert(slot);
-            function.flush(FlushCompletion::new(slot, sender.clone()));
+            function.flush(FlushCompletion::new(slot, sender.clone(), limit.deadline()));
         })?;
         drop(sender);
         let check = |slot, result| match result {

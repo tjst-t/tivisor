@@ -17,7 +17,9 @@ use tivisor::saved::{
 };
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr};
-use tivisor::virtio::{BackendState, DiskState, VirtioState};
+use tivisor::virtio::{
+    BackendState, DiskContent, DiskState, RecordedBlock, VirtioState, WrittenBlocks,
+};
 
 #[path = "common/saved_state.rs"]
 mod example;
@@ -458,7 +460,13 @@ fn the_other_sections_have_the_documented_bytes() {
             30 => pci.u16s(&[3]).u8s(&[1, 0, 1]).u16s(&[0x0708]),
             _ => {
                 pci.u16s(&[2]).u32s(&[3]).u8s(b"def");
-                pci.u8s(&[1]).u32s(&[0x0102_0304])
+                pci.u8s(&[1]).u32s(&[0x0102_0304]);
+                // The last writes, those before the last flushes, and the recorded blocks.
+                pci.u32s(&[2]).u64s(&[0x0506, 0x0708, 9, 9]);
+                pci.u32s(&[1]).u64s(&[9, 9]);
+                pci.u32s(&[4, 2]);
+                pci.u64s(&[0x0708]).u32s(&[0x0a0b_0c0d]);
+                pci.u64s(&[0]).u32s(&[0x0e0f_1011])
             }
         };
     }
@@ -807,9 +815,42 @@ fn impossible_states_are_neither_written_nor_read() {
 
     let id = |v: &mut VirtioState| {
         let (id, flush_error) = (vec![1; 21], None);
-        v.backend = BackendState::Disk(DiskState { id, flush_error });
+        v.backend = BackendState::Disk(DiskState {
+            id,
+            flush_error,
+            content: Box::default(),
+        });
     };
     wrong("pci", &|c| device(c, &id), "20 are the limit");
+    let content = |change: &dyn Fn(&mut DiskContent), text: &str| {
+        let change = |c: &mut Contents| {
+            let DeviceState::Virtio(VirtioState {
+                backend: BackendState::Disk(disk),
+                ..
+            }) = &mut c.pci.functions[3].device
+            else {
+                unreachable!("the example has it");
+            };
+            change(&mut disk.content);
+        };
+        wrong("pci", &change, text);
+    };
+    let write = |last| WrittenBlocks { first: 0, last };
+    let block = |block| RecordedBlock { block, checksum: 0 };
+    content(&|c| c.recent = (0..129).map(write).collect(), "128 are the");
+    content(&|c| c.flushed = (0..9).map(write).collect(), "8 are the");
+    content(&|c| c.blocks = (0..364).map(block).collect(), "363 are the");
+    let writes = "the remembered writes to a disk";
+    content(&|c| c.recent[0].first = c.recent[0].last + 1, writes);
+    content(&|c| c.recent[1].last = c.recent[0].last, writes);
+    content(&|c| c.flushed = vec![write(1), write(1)], writes);
+    content(
+        &|c| c.blocks[1] = c.blocks[0],
+        "the recorded blocks of a disk",
+    );
+    let number = "the number of the recorded blocks of a disk";
+    content(&|c| c.chosen = 1, number);
+    content(&|c| c.chosen = 364, number);
 
     // The same checks in data. The offsets are in the content of the section.
     let data = valid.to_bytes().unwrap();

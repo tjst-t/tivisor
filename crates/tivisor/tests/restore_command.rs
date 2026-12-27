@@ -917,7 +917,50 @@ fn other_devices_are_refused() {
     saved.is_refused(&mut saved.command(), "cannot read --kernel");
 }
 
-/// Nothing can find out that two disks of the same size have changed places, but the user can see it.
+/// Two disks of the same size have changed places, or one was used after the save.
+#[test]
+fn a_disk_with_another_content_is_refused() {
+    let hint =
+        "\ntivisor: hint: the disks can be in another order than for the saved VM, or somebody";
+    for has_firmware in [false, true] {
+        let saved = Saved::with_start(&[false, false, true, true], has_firmware);
+        for (order, slot) in [([1, 0, 2, 3], 2), ([0, 1, 3, 2], 4)] {
+            let mut command = saved.command_without_disks();
+            for disk in order {
+                let (path, read_only) = &saved.disks[disk];
+                let name = ["--disk", "--read-only-disk"][usize::from(*read_only)];
+                command.arg(name).arg(path);
+            }
+            let message = format!(
+                "cannot restore the device in PCI slot {slot}: the content of the disk is not the \
+                 one with which the VM was saved: 2 of 2 compared blocks differ{hint}"
+            );
+            saved.is_refused(&mut command, &message);
+        }
+        let used = &saved.disks[1].0;
+        let old = fs::read(used).unwrap();
+        let mut new = old.clone();
+        new[DISK - 1] ^= 1;
+        fs::write(used, &new).unwrap();
+        let message = format!("1 of 2 compared blocks differ{hint}");
+        // The disks are compared before the time since the save is known.
+        let mut command = saved.command();
+        saved.is_refused(command.arg("--time=real"), &message);
+
+        // Copies with the same content are the same disks.
+        fs::write(used, &old).unwrap();
+        let mut command = saved.command_without_disks();
+        for (path, read_only) in &saved.disks {
+            let copy = path.with_extension("copy");
+            fs::copy(path, &copy).unwrap();
+            let name = ["--disk", "--read-only-disk"][usize::from(*read_only)];
+            command.arg(name).arg(copy);
+        }
+        Restored::start(&saved, &mut command).turn_off();
+    }
+}
+
+/// The errors about a disk only have its slot.
 #[test]
 fn the_user_sees_which_disk_is_in_which_slot() {
     let saved = Saved::new(&[false, false, true]);
@@ -926,7 +969,7 @@ fn the_user_sees_which_disk_is_in_which_slot() {
     fs::hard_link(&saved.disks[0].0, &strange).unwrap();
     let paths = [&strange, &saved.disks[1].0, &saved.disks[2].0];
     let mut command = saved.command_without_disks();
-    for (name, disk) in [("--disk", 1), ("--disk", 0), ("--read-only-disk", 2)] {
+    for (name, disk) in [("--disk", 0), ("--disk", 1), ("--read-only-disk", 2)] {
         command.arg(name).arg(paths[disk]);
     }
     let line = |slot, name, disk: usize| {
@@ -958,8 +1001,8 @@ fn the_user_sees_which_disk_is_in_which_slot() {
     fs::remove_file(&strange).unwrap();
     fs::remove_file(&larger).unwrap();
     let expected = [
-        line(2, "--disk", 1),
-        line(3, "--disk", 0),
+        line(2, "--disk", 0),
+        line(3, "--disk", 1),
         line(4, "--read-only-disk", 2),
     ]
     .concat();
