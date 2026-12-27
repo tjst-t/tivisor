@@ -28,6 +28,10 @@ TIVISOR = ROOT + "/target/release/tivisor"
 FIRMWARE = ROOT + "/.tmp/firmware/OVMF.fd"
 PROMPT = r"ubuntu@try-ubuntu:\S*\$ *$"
 ROOT_PROMPT = r"root@\S+:\S*# *$"
+# On a slow host, the last message of cloud-init comes after the prompt, on the same line. The guest
+# still waits for the name.
+LOGIN = (r"console-password\n(.*\n)*try-ubuntu login: *"
+         r"(\[[ \d.]+\] cloud-init.* finished at .*(\n.*)?)?$")
 MENU = r"\*Ubuntu +│(.|\n)*Use the"
 
 
@@ -137,7 +141,7 @@ class Console:
         with open(self.log, encoding="utf-8", errors="replace") as file:
             return file.read()
 
-    def login(self, seconds=120, prompt=r"console-password\n(.*\n)*try-ubuntu login: *$"):
+    def login(self, seconds=120, prompt=LOGIN):
         self.wait(prompt, seconds)
         self.type("ubuntu")
         self.keys("Enter")
