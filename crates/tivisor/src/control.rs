@@ -468,7 +468,10 @@ pub enum Event {
     LongStop {
         /// How long the guest was stopped. This has the time before a save, and the time by which a
         /// restore has advanced the clocks ([`GuestTime::Real`](crate::clock::GuestTime::Real)). If
-        /// the guest has run for less than a second since another stop, it has that one too.
+        /// a vCPU has executed the guest for less than a second in total since another stop, this
+        /// has that one too, and all of the time since then. The time in which a device handles an
+        /// access of a vCPU is not a part of that second. If a device has not answered yet when the
+        /// guest is stopped, the stop begins with that access.
         stopped: Duration,
     },
     /// All vCPUs are paused ([`MachineHandle::pause`](crate::machine::MachineHandle::pause) or

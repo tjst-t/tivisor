@@ -55,9 +55,9 @@ struct State {
     has_started: bool,
     /// Indexed like `Shared::stops`, which is not always the ID.
     phases: Vec<Phase>,
-    /// When the vCPUs have begun to run since all were last asked to pause, if they have.
-    /// [`Phase::Running`] does not tell that, because a device can block a vCPU over several pauses.
-    began: Vec<Option<Instant>>,
+    /// Which vCPUs have begun to run since all were last asked to pause. [`Phase::Running`] does not
+    /// tell that, because a device can block a vCPU over several pauses.
+    have_begun: Vec<bool>,
     work: Vec<Option<Work>>,
     stop_time: StopTime,
     /// Dropped at the end, so that it does not keep the control thread waiting.
@@ -135,7 +135,7 @@ impl Shared {
             // Before the vCPUs really stop, so that the time is not too short.
             Goal::Pause => {
                 state.stop_time = self.stop_time_of_pause(&state, now);
-                state.began.fill(None);
+                state.have_begun.fill(false);
             }
             Goal::End => {}
         }
@@ -172,8 +172,8 @@ impl Shared {
 
     /// How long the guest will have been stopped if a pause begins now.
     fn stop_time_of_pause(&self, state: &State, now: Instant) -> StopTime {
-        let vcpus = state.began.iter().zip(&self.outside);
-        let runs = vcpus.map(|(began, outside)| Some(outside.run_since((*began)?)));
+        let vcpus = state.have_begun.iter().zip(&self.outside);
+        let runs = vcpus.map(|(has_begun, outside)| has_begun.then(|| outside.run()));
         let mut stop_time = state.stop_time;
         stop_time.stop(now, runs);
         stop_time
@@ -227,8 +227,8 @@ impl Shared {
                 Goal::Run => {
                     self.stops[index].withdraw();
                     state.phases[index] = Phase::Running;
-                    state.began[index] = Some(Instant::now());
                     self.outside[index].begin();
+                    state.have_begun[index] = true;
                     self.phase_changed.notify_all();
                     return true;
                 }
@@ -476,7 +476,7 @@ impl VcpuThreads {
                 goal: Goal::Pause,
                 has_started: false,
                 phases: vec![Phase::Paused; vcpus.len()],
-                began: vec![None; vcpus.len()],
+                have_begun: vec![false; vcpus.len()],
                 work: vec![None; vcpus.len()],
                 stop_time,
                 control: Some(control.clone()),
@@ -650,6 +650,12 @@ impl ThreadsHandle {
     #[cfg(test)]
     pub(crate) fn lengthen_stop(&self, by: Duration) {
         self.0.lock().stop_time.lengthen(by);
+    }
+
+    /// See [`Outside::delay_begin`].
+    #[cfg(test)]
+    pub(crate) fn delay_begin(&self, by: Duration) {
+        self.0.outside.iter().for_each(|o| o.delay_begin(by));
     }
 
     /// Whether the vCPUs were ever allowed to run. If not, the guest has executed nothing. After

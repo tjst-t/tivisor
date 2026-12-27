@@ -19,7 +19,9 @@ const SHORTEST_RUN: Duration = Duration::from_secs(1);
 ///
 /// Every access of the guest to a device changes this, so it uses no lock. Only the thread of the
 /// vCPU writes it. Another thread that reads it at the same time can find that the vCPU was outside
-/// for longer than it was, but not for less.
+/// for longer than it was, but not for less. The order of the reads and writes ensures that. Only if
+/// the host lets the thread wait between the end of `KVM_RUN` and [`Self::leave_guest`], the vCPU
+/// seems to be inside, as if it had to wait there.
 ///
 /// While `counts` is true, all times are exact: errors of many short accesses would add up. After
 /// that, only the last access matters, and the coarse clock of the host is enough. It needs no
@@ -34,7 +36,7 @@ pub(crate) struct Outside {
     /// How long it was outside before, since [`Self::begin`]. This does not grow any more when
     /// `counts` is false.
     lost: AtomicU64,
-    /// When [`Self::begin`] was called, by the monotonic clock. Only the vCPU uses this.
+    /// When [`Self::begin`] was called, by the monotonic clock.
     began: AtomicU64,
     /// Whether the vCPU was in `KVM_RUN` for less than [`SHORTEST_RUN`]. After that, each access
     /// needs one look at the clock less. Only the vCPU uses this.
@@ -44,6 +46,9 @@ pub(crate) struct Outside {
     /// another vCPU has not run for long enough, [`StopTime::stop`] counts all of the time since the
     /// last stop has begun, whatever the vCPUs did in it.
     counts: AtomicBool,
+    /// See [`Self::delay_begin`].
+    #[cfg(test)]
+    delay: AtomicU64,
 }
 
 impl Outside {
@@ -51,7 +56,13 @@ impl Outside {
     /// time.
     pub(crate) fn begin(&self) {
         self.lost.store(0, Ordering::Relaxed);
+        #[cfg(test)]
+        self.wait_in_begin();
+        // Only one look for both: the host can let the thread wait between two, and the vCPU would
+        // seem to run in that time.
         let now = host_clock(libc::CLOCK_MONOTONIC).max(1);
+        #[cfg(test)]
+        self.wait_in_begin();
         self.since.store(now, Ordering::Release);
         self.began.store(now, Ordering::Relaxed);
         self.counts.store(true, Ordering::Relaxed);
@@ -99,47 +110,70 @@ impl Outside {
         self.counts.store(counts, Ordering::Relaxed);
     }
 
-    /// What a vCPU has done that may run since `began`. The result is about this moment or a later
-    /// one.
-    pub(crate) fn run_since(&self, began: Instant) -> Run {
-        // In this order, see above.
+    /// What the vCPU has done since [`Self::begin`], which it has called.
+    pub(crate) fn run(&self) -> Run {
+        // First. If this thread has to wait after it, the vCPU can leave or enter `KVM_RUN` meanwhile,
+        // and that must not count as a time inside.
+        let now = host_clock(libc::CLOCK_MONOTONIC);
+        // Before `lost`. If the vCPU enters `KVM_RUN` between the two, its time outside is in both.
+        // In the other order, it would be in none.
         let since = self.since.load(Ordering::Acquire);
         let lost = self.lost.load(Ordering::Acquire);
         let outside = match since {
             0 => 0,
-            since => host_clock(libc::CLOCK_MONOTONIC).saturating_sub(since),
+            since => now.saturating_sub(since),
         };
-        Run {
-            began,
-            lost: Duration::from_nanos(lost),
-            outside: Duration::from_nanos(outside),
-        }
+        let time = now.saturating_sub(self.began.load(Ordering::Relaxed));
+        let [time, lost, outside] = [time, lost, outside].map(Duration::from_nanos);
+        Run::new(time, lost, outside)
+    }
+
+    #[cfg(test)]
+    fn wait_in_begin(&self) {
+        std::thread::sleep(Duration::from_millis(self.delay.load(Ordering::Relaxed)));
+    }
+
+    /// As if the host let the thread of the vCPU wait in each [`Self::begin`] from now on, both
+    /// before and after its look at the clock.
+    #[cfg(test)]
+    pub(crate) fn delay_begin(&self, by: Duration) {
+        self.delay.store(by.as_millis() as u64, Ordering::Relaxed);
     }
 }
 
 /// One vCPU between two pauses.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Run {
-    /// When it could begin.
-    began: Instant,
-    /// How long it was outside `KVM_RUN`, without `outside`.
-    lost: Duration,
+    /// How long it was in `KVM_RUN`.
+    inside: Duration,
     /// For how long it is outside now, or 0.
     outside: Duration,
 }
 
 impl Run {
+    /// Of the `time` since it could begin, the vCPU was outside `KVM_RUN` for `lost` and then for
+    /// `outside`. The two can have a part in common.
+    fn new(time: Duration, lost: Duration, outside: Duration) -> Self {
+        let inside = time.saturating_sub(lost).saturating_sub(outside);
+        Self { inside, outside }
+    }
+
     /// Until when the vCPU has run, or `None` if that was too short for the guest.
     fn end(&self, now: Instant) -> Option<Instant> {
-        let end = now.checked_sub(self.outside)?;
-        let time = end.saturating_duration_since(self.began);
-        (time.saturating_sub(self.lost) >= SHORTEST_RUN).then_some(end)
+        if self.inside < SHORTEST_RUN {
+            return None;
+        }
+        now.checked_sub(self.outside)
     }
 }
 
 /// The time since the guest has last run. A guest counts as running when each of its vCPUs was in
-/// `KVM_RUN` for [`SHORTEST_RUN`] since the last pause. Whether the host really gave them a CPU is
-/// not known. Apart from that, the time can be too long, but not too short.
+/// `KVM_RUN` for [`SHORTEST_RUN`] since the last pause.
+///
+/// The time can be too long. It is too short in two cases only (S-T3): if the host gave the vCPUs no
+/// CPU although they were in `KVM_RUN` or had just left it, and if a device has kept a vCPU for long
+/// after that second, but does not any more when the stop begins. A device can do that without any
+/// stop too, and then nothing counts it.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StopTime {
     /// The part before `since`.
@@ -176,7 +210,7 @@ impl StopTime {
     }
 
     /// The vCPUs were asked to stop, and will do so later. `runs` has all vCPUs, with `None` for
-    /// those that have not begun to run since the last time.
+    /// those that have not begun to run since the last time. It was found out at `now` or later.
     ///
     /// If one of them has not run for long enough, the last stop goes on, with all of the time since
     /// then. Otherwise, a new one begins now. If a vCPU is outside `KVM_RUN` already, it begins there.
@@ -201,12 +235,13 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
-    fn run(began: Instant) -> Option<Run> {
-        Some(Run {
-            began,
-            lost: Duration::ZERO,
-            outside: Duration::ZERO,
-        })
+    /// A vCPU that was in `KVM_RUN` all the time.
+    fn run(time: Duration) -> Option<Run> {
+        Some(Run::new(time, Duration::ZERO, Duration::ZERO))
+    }
+
+    fn lost(outside: &Outside) -> Duration {
+        Duration::from_nanos(outside.lost.load(Ordering::Acquire))
     }
 
     #[test]
@@ -218,7 +253,7 @@ mod tests {
         time.stop(at(1), [None]);
         assert_eq!(time.at(at(100)), Duration::ZERO);
         time.allow(at(100));
-        time.stop(at(200), [run(at(100))]);
+        time.stop(at(200), [run(SECOND * 100)]);
         assert_eq!(time.at(at(200)), Duration::ZERO);
         assert_eq!(time.at(at(210)), SECOND * 10);
         // Another request changes nothing.
@@ -226,15 +261,15 @@ mod tests {
         assert_eq!(time.at(at(220)), SECOND * 20);
         // Not all vCPUs have begun to run.
         time.allow(at(220));
-        time.stop(at(240), [run(at(220)), None]);
+        time.stop(at(240), [run(SECOND * 20), None]);
         assert_eq!(time.at(at(250)), SECOND * 50);
         // They have, but not for long enough.
         time.allow(at(250));
-        let runs = [run(at(250)), run(at(260))];
-        time.stop(at(261) - Duration::from_nanos(1), runs);
+        let nearly = SECOND - Duration::from_nanos(1);
+        time.stop(at(260) + nearly, [run(SECOND * 10 + nearly), run(nearly)]);
         assert_eq!(time.at(at(270)), SECOND * 70);
         time.allow(at(270));
-        time.stop(at(281), [run(at(280)), run(at(270))]);
+        time.stop(at(281), [run(SECOND), run(SECOND * 11)]);
         assert_eq!(time.at(at(290)), SECOND * 9);
     }
 
@@ -262,16 +297,13 @@ mod tests {
             ),
         ] {
             let began = start + SECOND * 10;
-            let one = Run {
-                began,
-                lost: millis(lost),
-                outside: millis(outside),
-            };
+            let one = Run::new(millis(length), millis(lost), millis(outside));
+            let other = run(millis(length));
             let end = began + millis(length);
             for runs in [
                 vec![Some(one)],
-                vec![Some(one), run(began)],
-                vec![run(began), Some(one), run(began)],
+                vec![Some(one), other],
+                vec![other, Some(one), other],
             ] {
                 let mut time = StopTime::restored(Duration::ZERO, start);
                 time.stop(end, runs);
@@ -279,15 +311,8 @@ mod tests {
             }
         }
         // The one that has left first counts.
-        let runs = [3, 7, 5].map(|outside| {
-            let began = start;
-            let (lost, outside) = (Duration::ZERO, SECOND * outside);
-            Some(Run {
-                began,
-                lost,
-                outside,
-            })
-        });
+        let runs =
+            [3, 7, 5].map(|outside| Some(Run::new(SECOND * 100, Duration::ZERO, SECOND * outside)));
         let mut time = StopTime::restored(SECOND, start);
         time.stop(start + SECOND * 100, runs);
         assert_eq!(time.at(start + SECOND * 100), SECOND * 7);
@@ -298,11 +323,7 @@ mod tests {
         const STEP: Duration = Duration::from_millis(30);
         let outside = Outside::default();
         let began = Instant::now();
-        let look = || {
-            let run = outside.run_since(began);
-            assert_eq!(run.began, began);
-            (run.lost, run.outside)
-        };
+        let look = || (lost(&outside), outside.run().outside);
         // Until the first KVM_RUN.
         outside.begin();
         std::thread::sleep(STEP);
@@ -338,7 +359,7 @@ mod tests {
         outside.begin();
         std::thread::sleep(STEP);
         outside.enter_guest();
-        let lost = || outside.run_since(began).lost;
+        let lost = || lost(&outside);
         assert!(lost() >= STEP);
         // The last short access before the end. Each round has at least STEP inside.
         for round in 0.. {
@@ -353,7 +374,7 @@ mod tests {
             if lost() == before {
                 assert!(inside >= SHORTEST_RUN, "{inside:?}");
                 // The last look at the clock was in another round.
-                assert!(outside.run_since(began).end(now).is_some());
+                assert!(outside.run().end(now).is_some());
                 break;
             }
             assert!(lost() >= before + STEP);
@@ -361,7 +382,7 @@ mod tests {
         // Being outside at the moment still counts.
         outside.leave_guest();
         std::thread::sleep(STEP);
-        assert!(outside.run_since(began).outside >= STEP);
+        assert!(outside.run().outside >= STEP);
         outside.begin();
         std::thread::sleep(STEP);
         outside.enter_guest();
@@ -378,7 +399,7 @@ mod tests {
         let stop = || {
             let mut time = last;
             let now = Instant::now();
-            time.stop(now, [&first, &second].map(|o| Some(o.run_since(start))));
+            time.stop(now, [&first, &second].map(|o| Some(o.run())));
             (time.at(now), now - start)
         };
         first.begin();
@@ -387,7 +408,7 @@ mod tests {
         std::thread::sleep(SHORTEST_RUN + STEP);
         first.leave_guest();
         first.enter_guest();
-        let before = first.run_since(start).lost;
+        let before = lost(&first);
         first.leave_guest();
         std::thread::sleep(STEP);
         // The second one runs only for the moment before each look.
@@ -396,7 +417,7 @@ mod tests {
         assert_eq!(stopped, SECOND * 5 + passed);
         second.leave_guest();
         first.enter_guest();
-        assert_eq!(first.run_since(start).lost, before);
+        assert_eq!(lost(&first), before);
         second.enter_guest();
         let (stopped, passed) = stop();
         assert_eq!(stopped, SECOND * 5 + passed);
@@ -413,10 +434,11 @@ mod tests {
     fn many_short_times_outside_are_counted_exactly() {
         let outside = Outside::default();
         let began = Instant::now();
+        // With the times before and after the look.
         let has_run = || {
-            let run = outside.run_since(began);
-            let now = Instant::now();
-            (run.end(now).is_some(), run.lost, now - began)
+            let before = began.elapsed();
+            let is_enough = outside.run().end(Instant::now()).is_some();
+            (is_enough, lost(&outside), before..began.elapsed())
         };
         outside.begin();
         outside.enter_guest();
@@ -428,7 +450,7 @@ mod tests {
             std::thread::sleep(Duration::from_micros(330));
             let (is_enough, lost, time) = has_run();
             if is_enough {
-                assert!(time - least >= SHORTEST_RUN);
+                assert!(time.end - least >= SHORTEST_RUN);
                 count += 1;
             } else {
                 assert_eq!(count, 0, "{time:?} {lost:?}");
@@ -436,7 +458,7 @@ mod tests {
                     (least..=most).contains(&lost),
                     "{lost:?} {least:?} {most:?}"
                 );
-                assert!(time - most < SHORTEST_RUN, "{time:?} {most:?}");
+                assert!(time.start - most < SHORTEST_RUN, "{time:?} {most:?}");
             }
             let leaves = Instant::now();
             outside.leave_guest();
@@ -446,6 +468,87 @@ mod tests {
             least += left.elapsed();
             outside.enter_guest();
             most += leaves.elapsed();
+        }
+    }
+
+    /// The coarse clock is still behind the exact one then, so the vCPU would seem to have run for too
+    /// short a time again at its next access.
+    #[test]
+    fn a_vcpu_that_has_run_for_long_enough_has_so_after_its_next_access_too() {
+        let outside = Outside::default();
+        let has_run = || outside.run().end(Instant::now()).is_some();
+        // In a few rounds, the coarse clock moves meanwhile.
+        for round in 0..100 {
+            outside.begin();
+            let now = host_clock(libc::CLOCK_MONOTONIC);
+            let began = now - SHORTEST_RUN.as_nanos() as u64;
+            outside.began.store(began, Ordering::Relaxed);
+            outside.since.store(now, Ordering::Relaxed);
+            // This leaves exactly the shortest run.
+            outside.enter_guest();
+            assert!(has_run(), "{round}");
+            outside.leave_guest();
+            assert!(has_run(), "{round}");
+        }
+    }
+
+    /// Another thread looks all the time while the vCPU is outside for long and inside for a moment.
+    #[test]
+    fn whoever_looks_at_a_vcpu_never_finds_it_inside_for_too_long() {
+        const OUTSIDE: Duration = Duration::from_micros(50);
+        const ROUNDS: usize = 300;
+        // The bound gets less exact with each, and has to stay below OUTSIDE.
+        const ENTRIES: u64 = 20;
+        // Another CPU can see a change a little later than it was made.
+        const LATE: Duration = Duration::from_micros(10);
+        let spin = |time| {
+            let start = Instant::now();
+            while start.elapsed() < time {
+                std::hint::spin_loop();
+            }
+        };
+        for round in 0..ROUNDS {
+            let outside = Outside::default();
+            outside.begin();
+            // At least the time inside, and how often the vCPU was there.
+            let most = AtomicU64::new(0);
+            let entries = AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut sum = Duration::ZERO;
+                    for _ in 0..ENTRIES {
+                        spin(OUTSIDE);
+                        let start = Instant::now();
+                        outside.enter_guest();
+                        outside.leave_guest();
+                        sum += start.elapsed();
+                        most.store(sum.as_nanos() as u64, Ordering::Release);
+                        entries.fetch_add(1, Ordering::Release);
+                    }
+                });
+                let mut last = 0;
+                while last < ENTRIES {
+                    let mut longest = Duration::ZERO;
+                    let mut now = last;
+                    while now == last {
+                        longest = longest.max(outside.run().inside);
+                        now = entries.load(Ordering::Acquire);
+                    }
+                    // The last look can have been in the next entry already.
+                    last = ENTRIES.min(now + 1);
+                    while entries.load(Ordering::Acquire) < last {
+                        std::hint::spin_loop();
+                    }
+                    let most = Duration::from_nanos(most.load(Ordering::Acquire));
+                    // Otherwise it uses the coarse clock, and the time outside does not grow.
+                    if most < SHORTEST_RUN {
+                        assert!(
+                            longest <= most + LATE,
+                            "{round} {last} {longest:?} {most:?}"
+                        );
+                    }
+                }
+            });
         }
     }
 
@@ -466,11 +569,11 @@ mod tests {
         let at = |tenths| start + SECOND / 10 * tenths;
         let mut time = StopTime::default();
         time.allow(at(0));
-        time.stop(at(10), [run(at(0))]);
+        time.stop(at(10), [run(SECOND)]);
         time.allow(at(100));
-        time.stop(at(101), [run(at(100))]);
+        time.stop(at(101), [run(SECOND / 10)]);
         time.allow(at(7101));
-        time.stop(at(7102), [run(at(7101))]);
+        time.stop(at(7102), [run(SECOND / 10)]);
         assert_eq!(time.at(at(7102)), SECOND / 10 * 7092);
     }
 
@@ -483,7 +586,7 @@ mod tests {
         // Not after, because the clock of the host can be read in another order.
         assert_eq!(time.at(start - SECOND), SECOND * 50);
         time.allow(start + SECOND * 10);
-        time.stop(start + SECOND * 20, [run(start + SECOND * 10)]);
+        time.stop(start + SECOND * 20, [run(SECOND * 10)]);
         assert_eq!(time.at(start + SECOND * 23), SECOND * 3);
         // Nothing wraps around.
         let most = StopTime::restored(Duration::MAX, start);

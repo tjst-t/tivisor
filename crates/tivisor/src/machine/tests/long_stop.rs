@@ -543,3 +543,37 @@ fn a_device_that_stops_a_vcpu_after_a_pause_does_not_end_the_stop() {
         assert_requested(&result);
     }
 }
+
+/// The host lets the vCPU wait just when it may run again. It has not run in that time.
+#[test]
+fn a_late_start_of_a_vcpu_does_not_end_the_stop() {
+    const LONG: Duration = Duration::from_secs(500);
+    let gate = Gate::open();
+    let mut config = guest().1;
+    config.serial = Box::new(gate.clone());
+    let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the guest runs", || gate.0.0.lock().unwrap().begun > 100);
+    {
+        let state = handle.0.lock();
+        let vcpus = state.announced_vcpus().unwrap();
+        vcpus.delay_begin(SECOND + SECOND / 5);
+    }
+    let continues = || {
+        handle.pause(TIMEOUT).unwrap();
+        lengthen_stop(&handle, LONG);
+        // It is blocked as soon as it runs.
+        gate.allow(Some(0));
+        handle.resume(TIMEOUT).unwrap();
+        gate.wait_until_it_blocks();
+        let stopped = stop_time(&handle);
+        gate.allow(None);
+        stopped >= LONG
+    };
+    // The host can also let it wait for a second in KVM_RUN, which nobody can tell from a guest that
+    // runs. That does not happen each time.
+    assert!((0..5).any(|_| continues()));
+    handle.end();
+    assert_requested(&result);
+}
