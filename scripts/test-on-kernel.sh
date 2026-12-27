@@ -196,6 +196,9 @@ for program in sh cp mktemp sleep stty true timeout mke2fs setpriv; do
 done
 cp "$(command -v busybox)" "$image/bin/busybox"
 [ ! -f /etc/mke2fs.conf ] || cp /etc/mke2fs.conf "$image/etc/"
+# Ownership records identify the host with this. The ID of the real host stays there.
+od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$image/etc/machine-id"
+echo >>"$image/etc/machine-id"
 cp "$logs/plan" "$image/tests/plan"
 
 # Lines with this word come from the script in the VM, not from a test.
