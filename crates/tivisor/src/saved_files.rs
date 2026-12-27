@@ -20,6 +20,27 @@ pub const STATE: &str = "state";
 /// The RAM.
 pub const RAM: &str = "ram";
 
+/// When nobody needs files any more that a save has left without their names. Both follow "only". These
+/// are macros, so that the help of the command can use the same words. The first one gets the words that
+/// tell the instance: a VM that was started again from the same disks is another one. A save with
+/// another exit code can have files that are not complete.
+macro_rules! after_later_save {
+    ($instance:literal) => {
+        concat!(
+            "when a later save of the same VM (",
+            $instance,
+            "), which began after the save of these files, has ended with exit code 0 or 3"
+        )
+    };
+}
+/// The same if there is no such save, and the VM cannot be saved again or does not exist any more.
+macro_rules! without_later_save {
+    () => {
+        "when a restored VM has continued from them, or when you do not need the memory of the guest any more"
+    };
+}
+pub(crate) use {after_later_save, without_later_save};
+
 /// How the user can do the last step of a save.
 pub const GIVE_NAMES: &str = "move ram.partial to the name ram, and run sync ram . in its directory. \
      Then do the same with state.partial and state. At the end, run sync .. there, so that the \

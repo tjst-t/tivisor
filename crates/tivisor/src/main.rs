@@ -25,7 +25,8 @@ mod signals;
 #[cfg(test)]
 mod test_process;
 
-const USAGE: &str = "\
+const USAGE: &str = concat!(
+    "\
 Usage: tivisor <command>
 
 Commands:
@@ -242,8 +243,15 @@ use the saved VM with these disks after the VM has run again. If it has done tha
 already, there is a warning. If the save fails, the VM is as before.
 The files contain all of the memory of the guest, also its keys and passwords. Until they are
 complete, their names end with .partial. If save is killed, such files stay, and the VM can be
-paused. Delete them only when another save of the same VM has succeeded. If the VM has ended, they
-can be its only data. The next save into this directory tells how to use them.
+paused. Delete them only
+",
+    saved_files::after_later_save!("the same instance in tivisor status"),
+    ".
+If there is no such save, and the VM cannot be saved again or does not exist any more, delete them only
+",
+    saved_files::without_later_save!(),
+    ".
+They can be the only data of the VM. The next save into this directory tells how to use them.
 The first SIGHUP, SIGINT or SIGTERM cancels the save. If the save is faster, the files stay. The next
 signal ends the command without waiting, except for the same one within a second.
 
@@ -311,7 +319,8 @@ Exit codes of console:
   4          The connection was closed, and nobody knows whether the VM still runs
   129, 130, 131, 143
              SIGHUP, SIGINT, SIGQUIT or SIGTERM ended the command
-";
+"
+);
 
 /// Exit code for a wrong command line. A failed command exits with 1.
 const EXIT_USAGE: u8 = 2;

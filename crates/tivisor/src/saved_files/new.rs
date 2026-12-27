@@ -12,7 +12,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use super::{RAM, STATE, use_unknown_files};
+use super::{RAM, STATE, use_unknown_files, without_later_save};
 
 /// The names of the files before they are complete.
 pub const PARTIAL_STATE: &str = "state.partial";
@@ -204,10 +204,13 @@ fn exists(path: &Path, name: &str) -> String {
         PARTIAL_STATE | PARTIAL_RAM => format!(
             "{place:?} exists. It is from another save, which still runs or was interrupted. It can \
              contain keys and passwords of the guest\n\
-             hint: use a new directory. If the VM of that other save still runs or is paused, wait until \
-             no save uses the file any more, save that VM again to a new directory, and delete the file \
-             when that has succeeded. If that VM has ended or failed, keep the file: it can be complete, \
-             and then nothing else has the memory of the guest\n{}",
+             hint: use a new directory. If the VM of that other save still runs or is paused (the \
+             same instance in tivisor status; a VM that was started again since then is another one), \
+             wait until no save uses the file any more, save that VM again to a new directory, and \
+             delete the files of the old save when the new one has ended with exit code 0 or 3. If that \
+             VM has ended or failed, keep them: they can be complete, and then nothing else has the \
+             memory of the guest. In this case, delete them only {}\n{}",
+            without_later_save!(),
             use_unknown_files()
         ),
         _ => format!(

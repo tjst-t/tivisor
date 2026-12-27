@@ -144,6 +144,16 @@ impl Server {
 }
 
 const COMPLETE: &[&str] = &["ram", "state"];
+/// When files without their names can be deleted. A save that has succeeded before them is not enough, and
+/// a VM that has gone is never saved again.
+const LATER_SAVE: &str = "only when a later save of the same VM (instance i-1), which began after the save \
+                          of these files, has ended with exit code 0 or 3. If there is no such save, \
+                          and the VM cannot be saved again or does not exist any more, only when a \
+                          restored VM has continued from them, or when you do not need the memory of \
+                          the guest any more";
+/// The same if there is no later save.
+const WITHOUT_LATER_SAVE: &str = "only when a restored VM has continued from them, or when you do not need \
+                                  the memory of the guest any more";
 const PARTIAL: &[&str] = &["ram.partial", "state.partial"];
 
 fn begin(socket: &Path, directory: &Path, arguments: &[&str]) -> Child {
@@ -772,8 +782,8 @@ fn complete_files_without_their_names_are_never_deleted() {
             PARTLY_RECORDED,
             "are complete and are not deleted",
             match text {
-                "The VM ends" => "only when a restored VM has continued from them",
-                _ => "only when another save of the instance i-1 has succeeded",
+                "The VM ends" => WITHOUT_LATER_SAVE,
+                _ => LATER_SAVE,
             },
             "move ram.partial to the name ram, and run sync ram .",
             "At the end, run sync .. there",
@@ -785,6 +795,9 @@ fn complete_files_without_their_names_are_never_deleted() {
         assert_eq!(code, Some(4), "{errors}");
         assert_contains(&errors, &texts);
         assert_contains(&errors, &[text, "If sync fails, do not end the VM"]);
+        let order =
+            "delete the files of this save when the new one has ended with exit code 0 or 3";
+        assert_eq!(errors.contains(order), text == PAUSED, "{errors}");
         // Somebody could end the VM before it is saved again.
         assert!(!errors.contains("runs or is paused"), "{errors}");
         let is_doubtful = advice(text, &answer).is_some();
@@ -794,10 +807,6 @@ fn complete_files_without_their_names_are_never_deleted() {
         // Without an answer, the VM can still be there.
         let can_be_there = matches!(text, PAUSED | "The VM ends")
             || (text == "is unknown" && !has_forgotten(&answer));
-        // A VM that has failed cannot be saved again.
-        let without_save = "If the VM cannot be saved again, only when a restored VM";
-        let is_changed = text.starts_with("has continued");
-        assert_eq!(errors.contains(without_save), is_changed, "{errors}");
         assert_eq!(errors.contains(SAME_DISKS), text == "Another process");
         assert_eq!(shows_the_end, can_be_there, "{errors}");
         server.check_files(&["ram", "state", "state.partial"]);
@@ -827,7 +836,7 @@ fn complete_files_without_their_names_are_never_deleted() {
                 &errors,
                 &["only when a restored VM has continued from them"],
             );
-            assert!(!errors.contains("another save of the instance"), "{errors}");
+            assert!(!errors.contains("a later save"), "{errors}");
             assert_contains(&errors, &texts);
             assert_eq!(errors.contains(MAY_BE_OLD), !is_known, "{errors}");
             assert!(!errors.contains("run this only when"), "{errors}");
@@ -927,10 +936,10 @@ fn files_that_another_program_has_changed_are_not_called_complete() {
                 "the saved data are not complete",
                 PARTLY_RECORDED,
                 match text.contains("the VM cannot be saved") {
-                    true => "only when a restored VM has continued from them",
-                    false => "only when another save of the instance i-1 has succeeded",
+                    true => WITHOUT_LATER_SAVE,
+                    false => LATER_SAVE,
                 },
-                "is not deleted",
+                "are not deleted",
                 text,
             ];
             assert_contains(&errors, &texts);
@@ -1199,11 +1208,12 @@ fn a_second_signal_ends_the_command_at_once() {
     let wait = "shows the instance i-1, do not give the files other names, and do not end the VM";
     assert_contains(&errors, &[wait]);
     // The old files can be the only data until then.
-    let order = "save it again to a new directory, and delete these files when that has succeeded";
+    let order = "save it again to a new directory, and delete these files when the new save has \
+                 ended with exit code 0 or 3";
     assert_contains(&errors, &[order]);
     let failed = "If the VM has failed, it cannot be saved again: then keep the files. Also keep them if \
                   tivisor status shows another instance or finds none";
-    assert_contains(&errors, &[failed]);
+    assert_contains(&errors, &[failed, "delete them", WITHOUT_LATER_SAVE]);
     check_unknown_files(&errors);
     server.check_files(PARTIAL);
 }
@@ -1306,10 +1316,13 @@ fn nothing_begins_with_a_wrong_vm_or_a_directory_that_is_used() {
         assert_eq!(code, Some(1), "{errors}");
         assert_contains(&errors, &["the VM was not saved: ", "exists"]);
         if name.ends_with(".partial") {
-            // It can be the only data of the guest, until another save has succeeded.
+            // It can be the only data of the guest, until a later save has succeeded.
             let texts = [
-                "save that VM again to a new directory, and delete the file when that has succeeded",
-                "If that VM has ended or failed, keep the file",
+                "save that VM again to a new directory, and delete the files of the old save when the \
+                 new one has ended with exit code 0 or 3",
+                "a VM that was started again since then is another one",
+                "If that VM has ended or failed, keep them",
+                WITHOUT_LATER_SAVE,
             ];
             assert_contains(&errors, &texts);
             check_unknown_files(&errors);

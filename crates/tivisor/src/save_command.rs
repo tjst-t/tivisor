@@ -20,7 +20,10 @@ use std::{fmt, ptr};
 use tivisor::api::client::{self, ClientError, Identity, Job, JobState, PartlyRecorded};
 
 use crate::client::{EXIT_UNKNOWN, FROM_DISKS, MAY_HAVE_RUN, SAME_DISKS, is_gone};
-use crate::saved_files::{GIVE_NAMES, MAY_BE_OLD, NewFiles, RAM, STATE, use_unknown_files};
+use crate::saved_files::{
+    GIVE_NAMES, MAY_BE_OLD, NewFiles, RAM, STATE, after_later_save, use_unknown_files,
+    without_later_save,
+};
 
 /// The data are complete, but the VM was not ended as the user wanted.
 const EXIT_NOT_TERMINATED: u8 = 3;
@@ -181,8 +184,9 @@ fn save(socket: &Path, options: &Options) -> End {
         };
         let now = match now {
             Now::Paused => "The VM is still paused. You can save it again to a new directory, and delete \
-                            the files of this save when that has succeeded. Or tivisor resume continues \
-                            it, and then these files do not fit to its disks any more"
+                            the files of this save when the new one has ended with exit code 0 or \
+                            3. Or tivisor resume continues it, and then these files do not fit to its \
+                            disks any more"
                 .into(),
             Now::Changed => format!("The VM is not paused any more as it was saved: {HAS_CHANGED}"),
             Now::Unknown(reason) => format!(
@@ -319,16 +323,15 @@ fn shell_word(path: &Path) -> String {
 impl Now {
     /// When nobody needs the files of a save any more that could not get their names. It follows "only".
     fn when_to_delete(&self, instance: &str) -> String {
-        const NO_OTHER_SAVE: &str = "when a restored VM has continued from them, or when you do not need \
-                                     the memory of the guest any more";
-        let other_save = format!("when another save of the instance {instance} has succeeded");
+        const NO_LATER_SAVE: &str = without_later_save!();
         match self {
-            Self::Ended | Self::Ending => NO_OTHER_SAVE.into(),
-            // It can have failed.
-            Self::Changed => {
-                format!("{other_save}. If the VM cannot be saved again, only {NO_OTHER_SAVE}")
-            }
-            _ => other_save,
+            Self::Ended | Self::Ending => NO_LATER_SAVE.into(),
+            // For the others too, the VM can end or fail before the user reads this.
+            _ => format!(
+                "{}. If there is no such save, and the VM cannot be saved again or does not exist any \
+                 more, only {NO_LATER_SAVE}",
+                format_args!(after_later_save!("instance {}"), instance)
+            ),
         }
     }
 
@@ -513,9 +516,11 @@ fn keep(directory: &Path, instance: &str) -> String {
          only data of the guest. They can contain its keys and passwords\n\
          hint: if tivisor status shows the instance {instance}, do not give the files other names, and \
          do not end the VM. When the activity saving is not there any more, save it again to a \
-         new directory, and delete these files when that has succeeded. If the VM has failed, it cannot \
-         be saved again: then keep the files. Also keep them if tivisor status shows another instance or \
-         finds none: they can be complete\n{}",
+         new directory, and delete these files when the new save has ended with exit code \
+         0 or 3. If the VM has failed, it cannot be saved again: then keep the files. Also keep them if \
+         tivisor status shows another instance or finds none: they can be complete. In these cases, \
+         delete them only {}\n{}",
+        without_later_save!(),
         use_unknown_files()
     )
 }
@@ -562,8 +567,8 @@ fn incomplete(directory: &Path, instance: &str, error: &io::Error, now: &Now, jo
         "error: the VM was saved, but at least one of the two files was not found again, so the saved \
          data are not complete. Another program has probably deleted, moved or replaced it: \
          {error}{}\n{now}\nhint: {advice}\n\
-         What is left of the files that were created in {directory:?} is not deleted. It can contain \
-         keys and passwords of the guest. Delete it only {when_to_delete}",
+         The files that are left of those that were created in {directory:?} are not deleted. They can \
+         contain keys and passwords of the guest. Delete them only {when_to_delete}",
         warnings(job)
     )
 }
@@ -850,6 +855,19 @@ mod tests {
         is_shown(b"", "''");
         is_shown(b"/a\nb", "PATH");
         is_shown(b"/\xff", "PATH");
+    }
+
+    /// Whoever deletes the files too early can lose the only data of a guest.
+    #[test]
+    fn the_readme_has_the_same_conditions_for_the_deletion() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md");
+        let text = std::fs::read_to_string(path).unwrap();
+        let later = after_later_save!("the same instance in tivisor status");
+        // For files without their names, and if one of them was not found again. The condition without
+        // a later save is also there for a VM that ends.
+        for (condition, count) in [(later, 2), (without_later_save!(), 3)] {
+            assert_eq!(text.matches(condition).count(), count, "{condition}");
+        }
     }
 
     #[test]
