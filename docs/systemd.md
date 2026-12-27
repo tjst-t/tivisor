@@ -7,6 +7,7 @@
 | `tivisor@.service` | Starts the VM `NAME` as `tivisor@NAME` |
 | `tivisor-restore@.service` | Continues a [saved VM](#save-and-restore), once |
 | `vm.conf` | The settings of one VM for both: arguments, disks, limits |
+| `tivisor-vm` | The command that creates, saves, continues and removes these VMs |
 
 ## What this protects
 
@@ -36,129 +37,62 @@ cargo build --release
 scripts/build-firmware.sh
 ```
 
-Install them and the units. **If there are saved VMs from another version of TiVisor, [restore them first](#rules).**
+Install them. **If there are saved VMs from another version of TiVisor, [continue them first](#rules).**
 
 ```sh
 sudo install -m 755 target/release/tivisor /usr/local/bin/tivisor
-sudo install -D -m 644 .tmp/firmware/OVMF.fd /usr/local/share/tivisor/OVMF.fd
+sudo install -D -m 755 examples/systemd/tivisor-vm /usr/local/sbin/tivisor-vm
+sudo install -D -m 644 -t /usr/local/share/tivisor .tmp/firmware/OVMF.fd examples/systemd/vm.conf
 sudo install -m 644 examples/systemd/tivisor*@.service /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
-Then create a VM from `disk.raw`, a raw disk with a system that starts with UEFI and that you can log in to. `qemu-img convert -O raw IMAGE disk.raw` converts other formats. Most cloud images have no password. They need a second disk for cloud-init with your settings, and `qemu-img resize` before the first start, because they are small.
+If `sudo` does not find `tivisor-vm` later, write `/usr/local/sbin/tivisor-vm`.
 
 **The files of all VMs are in `/var/lib/tivisor`.** If they need a larger file system, mount it there now, before you create the first VM, and with a line in `/etc/fstab`. This page does not describe how to move VMs that exist already, because that is not tested.
 
-**The commands on this page use the name of the VM from the variable `name`.** Set it here, and again in every new shell. Without it, they only print an error. Two of them, which are hard to undo, need the name written into them instead. The name can have up to 23 lowercase letters and digits, because the name of the user of the VM contains it.
+Then create a VM from `disk.raw`, a raw disk with a system that starts with UEFI and that you can log in to. `qemu-img convert -O raw IMAGE disk.raw` converts other formats. Most cloud images have no password. They need a second disk for cloud-init with your settings, and `qemu-img resize` before the first start, because they are small.
 
 ```sh
-name=vm1
+sudo tivisor-vm create vm1 disk.raw
 ```
 
-This creates the VM. Run it once for each VM. It never changes a VM that exists already, and stops at the first error:
-
-```sh
-sudo sh -eu -s -- "${name:?}" disk.raw <<'END'
-umask 022
-name=$1 disk=$2
-user=tivisor-$name
-files=/var/lib/tivisor/$name
-units=/etc/systemd/system
-settings=$units/tivisor@$name.service.d
-restore_settings=$units/tivisor-restore@$name.service.d
-
-fail() {
-    echo "error: $1" >&2
-    exit 1
-}
-printf %s "$name" | grep -Eqx '[a-z0-9]{1,23}' || fail "this name is not possible"
-case $name in saved | restored) fail "this name is not possible" ;; esac
-[ -f "$disk" ] || fail "there is no file $disk"
-[ -f examples/systemd/vm.conf ] || fail "this needs the directory with the source of TiVisor"
-for path in "$files" "$settings" "$restore_settings"; do
-    [ -e "$path" ] || [ -L "$path" ] || continue
-    [ -e "$files/vm" ] || fail "$path exists, but not $files/vm, so nothing was changed. docs/systemd.md tells why"
-    fail "the VM $name exists already, so nothing was changed. Use another name for another VM"
-done
-
-trap 'echo "error: the VM $name is not complete. It has never run" >&2' EXIT
-trap 'exit 1' HUP INT TERM
-mkdir -p /var/lib/tivisor
-# These fail if the directory exists, so nothing below can overwrite a file.
-mkdir -m 700 "$files"
-mkdir "$settings" "$restore_settings"
-useradd --system --user-group --no-create-home --home-dir /nonexistent \
-    --shell /usr/sbin/nologin "$user"
-ln -s "../tivisor@$name.service.d/vm.conf" "$restore_settings/vm.conf"
-uuid=$(cat /proc/sys/kernel/random/uuid)
-sed "s/--uuid UUID/--uuid $uuid/" examples/systemd/vm.conf >"$settings/vm.conf"
-cp --sparse=always "$disk" "$files/disk.raw"
-chmod 600 "$files/disk.raw"
-chown -R "$user:$user" "$files"
-systemctl daemon-reload
-# The VM does not start without this file, so everything else has to be on the disk before.
-sync
-touch "$files/vm"
-trap - EXIT
-echo "the VM $name is ready"
-END
-```
-
-Go on only if the last line is `the VM vm1 is ready`, with your name. Otherwise, read the message:
+This copies the disk, and creates the user `tivisor-vm1`, the directory `/var/lib/tivisor/vm1` and the settings. It never changes a VM that exists already. **`vm1` is the name of the VM on this page: write the name of yours in all commands.** It can have up to 23 lowercase letters and digits. If there is an error:
 
 - **`the VM vm1 is not complete. It has never run`:** correct the reason, [move this VM aside](#remove-a-vm), and create it again.
 - **`exists, but not /var/lib/tivisor/vm1/vm`:** the last step of the setup creates this empty file, and the service refuses to start a VM without it. Never create it yourself. If `/var/lib/tivisor` should be on another file system, first make sure that this is mounted: the VM can be complete there. Otherwise, an earlier setup has not finished, and you can move its files aside in the same way.
 
-The settings are in `/etc/systemd/system/tivisor@vm1.service.d/vm.conf`. Change the number of vCPUs, the RAM and the limits there, and run `sudo systemctl daemon-reload` after each change. The [limits](#limits) depend on the RAM and the vCPUs. Both services read this one file through the link, and refuse to start without it. Link the file, not the directory: systemd does not read the settings through a link to a directory.
+The settings are in `/etc/systemd/system/tivisor@vm1.service.d/vm.conf`. Change the number of vCPUs, the RAM and the limits there, and run `sudo systemctl daemon-reload` after each change. The [limits](#limits) depend on the RAM and the vCPUs. Both services read this one file, the second one through a link to the file, and refuse to start without it. Do not replace the directory by a link: systemd would not read the settings in it.
 
 Start the VM, and see what it does. If `status` cannot connect yet, try it again after a few seconds:
 
 ```sh
-sudo systemctl start "tivisor@${name:?}"
-sudo journalctl --no-pager "--namespace=+tivisor-${name:?}" -u "tivisor@${name:?}"
-sudo -u "tivisor-${name:?}" /usr/local/bin/tivisor status --api "/run/tivisor/${name:?}/api"
+sudo systemctl start tivisor@vm1
+sudo journalctl --no-pager --namespace=+tivisor-vm1 -u tivisor@vm1
+sudo tivisor-vm status vm1
 ```
 
 To use its serial port, leave with Ctrl+] and then `q`:
 
 ```sh
-sudo -u "tivisor-${name:?}" /usr/local/bin/tivisor console --api "/run/tivisor/${name:?}/api"
+sudo tivisor-vm console vm1
 ```
 
-`sudo systemctl enable "tivisor@${name:?}"` also starts it with the host. If a [saved VM](#save-and-restore) or missing settings prevent this, only the journal says so. `systemctl --failed` does not show it.
+`sudo systemctl enable tivisor@vm1` also starts it with the host. If a [saved VM](#save-and-restore) or missing settings prevent this, only the journal says so. `systemctl --failed` does not show it.
 
-**Do not run these services as root.** If root starts `tivisor`, it gives up its privileges, but the files of root stay its own, and there is no other user between two VMs. Also do not run other programs as the user of a VM, except the `tivisor` commands on this page: they are outside the limits of its service, so a guest that has taken over the process could use them to get around these. The `tivisor` commands protect themselves against this, but not in the first moment after their start.
+**Do not run these services as root.** If root starts `tivisor`, it gives up its privileges, but the files of root stay its own, and there is no other user between two VMs. Also do not run other programs as the user of a VM: they are outside the limits of its service, so a guest that has taken over the process could use them to get around these. `tivisor-vm` runs `tivisor` as this user. That command protects itself against this, but not in the first moment after its start.
 
 **Why the socket has its own directory:** whoever can connect to the management API can do everything with the VM. systemd creates `/run/tivisor/vm1` so that only the user of this VM and root can enter it, and removes it when the process has ended. So no other user can put something at the path before the start, and nothing is left if the process was killed.
 
 ### Remove a VM
 
-This stops nothing and deletes nothing. It moves the files and the settings of the VM into a directory such as `/var/lib/tivisor/removed-vm1-20261227-120000`, which only root can enter. [Stop](#stop) the VM first. If the commands stop with an error, correct the reason and run them again before you create another VM. There can be several such directories then. **Write the name of the VM instead of `NAME` in the first line:**
+This deletes nothing. It moves the files and the settings of the VM into a directory such as `/var/lib/tivisor/removed-vm1-20261227-120000`, which only root can enter. [Stop](#stop) the VM first. Write its name instead of `NAME`:
 
 ```sh
-sudo sh -eu -s -- NAME <<'END'
-name=$1
-files=/var/lib/tivisor/$name
-units=/etc/systemd/system
-fail() {
-    echo "error: $1, so nothing was changed" >&2
-    exit 1
-}
-printf %s "$name" | grep -Eqx '[a-z0-9]{1,23}' || fail "NAME is not the name of a VM"
-[ -d "$files" ] || fail "there is no directory $files"
-[ ! -e "/run/tivisor/$name" ] || fail "the VM $name still runs"
-new=/var/lib/tivisor/removed-$name-$(date +%Y%m%d-%H%M%S)
-mkdir -m 700 "$new"
-systemctl disable "tivisor@$name"
-! id "tivisor-$name" >/dev/null 2>&1 || userdel "tivisor-$name"
-# The files are the last, so after an error these commands can run again.
-for path in "$units/tivisor@$name.service.d" "$units/tivisor-restore@$name.service.d" "$files"; do
-    [ ! -e "$path" ] || mv -T "$path" "$new/${path##*/}"
-done
-systemctl daemon-reload
-echo "the files of the VM $name are in $new now"
-END
+sudo tivisor-vm remove NAME
 ```
+
+If it stops with an error, correct the reason and run it again before you create another VM. There can be several such directories then.
 
 This directory has the disk, and everything that was saved. Delete it yourself, when you are sure that nobody needs it any more. Also remove what you have added for this VM, because a new user or a new VM can get the same number or name later:
 
@@ -169,179 +103,72 @@ This directory has the disk, and everything that was saved. Delete it yourself, 
 ## Stop
 
 ```sh
-sudo systemctl stop "tivisor@${name:?}" "tivisor-restore@${name:?}"
+sudo systemctl stop tivisor@vm1 tivisor-restore@vm1
 ```
 
 This names both services, because a [restored](#save-and-restore) VM runs in the second one. It presses the power button of the guest. If the guest has not turned its power off after 30 seconds, TiVisor ends the VM, and the guest loses what it has not flushed to its disks. The same happens when the host shuts down.
 
 - `TimeoutStopSec=90` is longer than the 74 seconds that TiVisor needs [at most](../README.md#running-a-vm). Do not make it shorter: systemd would then kill the process, perhaps while it writes to a disk.
-- For a guest that needs more than 30 seconds, press the button first and wait: `sudo -u "tivisor-${name:?}" /usr/local/bin/tivisor power-button --api "/run/tivisor/${name:?}/api"`. The service ends when the guest is off.
-- A VM that ends because of a signal (exit codes 130 and 143) is not a failure of the service. All other exit codes except for 0 are, and `systemctl is-failed "tivisor@${name:?}"` tells it.
+- For a guest that needs more than 30 seconds, press the button first and wait: `sudo tivisor-vm power-button vm1`. The service ends when the guest is off.
+- A VM that ends because of a signal (exit codes 130 and 143) is not a failure of the service. All other exit codes except for 0 are, and `systemctl is-failed tivisor@vm1` tells it.
 - **The VM never starts again by itself,** except with the host if it is enabled. A restart by the guest stays in the same process. If you change `Restart=` in `tivisor@.service`, a guest that turns its power off must stay off, so do not use `Restart=always`.
 
 ## Save and restore
 
-**Nothing here deletes data.** Data that is not needed any more only gets another name, such as `/var/lib/tivisor/vm1/old-20261227-120000-restored`. It contains everything that the guest had in its memory, also its keys and passwords. Delete it yourself, when the guest works and you do not need it any more: each can be as large as the RAM, and the disks of the guests need this space too. **Never give it its old name:** once the guest has run again, its disk has changed, and the old data would destroy its file systems.
-
-### Save a VM
-
-This saves the VM into the directory `/var/lib/tivisor/vm1/saved`, ends it, and waits for that:
+This saves the VM into the directory `/var/lib/tivisor/vm1/saved`, ends it, and waits for that. **While `saved` exists, `tivisor@vm1` refuses to start,** also with the host: it would change the disk, and the saved VM would not match it any more. Do not change the disk yourself either, for example by mounting it, and do not change the disks in `vm.conf`.
 
 ```sh
-sudo sh -eu -s -- "${name:?}" <<'END'
-fail() {
-    echo "error: $1" >&2
-    exit 1
-}
-run=/run/tivisor/$1
-saved=/var/lib/tivisor/$1/saved
-[ ! -e "$saved" ] && [ ! -L "$saved" ] || fail "$saved exists already, so nothing was saved now"
-# After Ctrl-C, only `tivisor save` ends, and the rest still happens.
-trap : HUP INT TERM
-code=0
-runuser -u "tivisor-$1" -- /usr/local/bin/tivisor save --api "$run/api" "$saved" --terminate \
-    </dev/null || code=$?
-if [ "$code" -ne 0 ]; then
-    if [ -e "$saved" ]; then
-        old=${saved%/*}/old-$(date +%Y%m%d-%H%M%S)-saved
-        mv -T "$saved" "$old"
-        sync "${saved%/*}"
-        echo "the files of this save are in $old now, because perhaps they do not match the disk" >&2
-    fi
-    fail "tivisor save has ended with exit code $code. See \"If there is an error\" in docs/systemd.md"
-fi
-timeout 120 sh -c 'while [ -e "$1" ]; do sleep 1; done' sh "$run" ||
-    fail "the VM is saved, but its service has not ended yet. Wait until there is no $run"
-echo "the VM is saved, and its service has ended"
-END
+sudo tivisor-vm save vm1
 ```
 
-**While `saved` exists, `tivisor@vm1` refuses to start,** also with the host. It would change the disk, and the saved VM would not match it any more. Do not change the disk yourself either, for example by mounting it, and do not change the disks in `vm.conf`.
-
-If there is an error:
-
-- **`exists already`:** `saved` is from an earlier save. If you have only pasted the commands twice, the first result counts. If there is still a VM after some minutes, the last point below applies.
-- **`exit code`:** the VM is not saved. The message above tells why, and [the README](../README.md#saving-a-vm) what the exit codes mean. **Do not run the commands that `tivisor save` prints:** its files have another name now. See with `sudo -u "tivisor-${name:?}" /usr/local/bin/tivisor status --api "/run/tivisor/${name:?}/api"` whether the VM is still there:
-  - **It is running or paused:** then it still has everything. Save it again. If the message says that a new save does not correct the problem, or if you do not want to save it any more, let it continue with `sudo -u "tivisor-${name:?}" /usr/local/bin/tivisor resume --api "/run/tivisor/${name:?}/api"`.
-  - **There is no VM any more:** start `tivisor@vm1`. The guest starts from its disk as after a power failure. The files of the save stay, but do not use them: nobody can tell whether the VM has run after the save.
-- **The commands or the host were killed during the save:** if there is still a VM, running or paused, [move the old data aside](#start-from-the-disk-instead) and let the VM continue as above. Otherwise, [continue the saved VM](#continue-the-saved-vm). If the save was not complete, the commands there say so.
-
-### Continue the saved VM
-
-**You can run these commands as often as you want. Always use them first when `tivisor@vm1` refuses to start because of `saved` or `restored`,** and start from the disk only if they say so. They start `tivisor-restore@vm1`, and wait until the VM runs. Do not stop the service or the host before that: then nobody knows whether the guest has run. If it fails, correct the reason that they show, and run them again:
+This continues the VM where it was saved, and waits until it runs:
 
 ```sh
-sudo sh -eu -s -- "${name:?}" <<'END'
-unit=tivisor-restore@$1
-run=/run/tivisor/$1
-fail() {
-    echo "error: $1" >&2
-    exit 1
-}
-cd "/var/lib/tivisor/$1" || fail "there is no VM $1"
-exec 9<.
-flock -n 9 || fail "another shell runs these commands just now, so nothing was changed"
-show() {
-    systemctl show "--property=$1" --value "$unit"
-}
-is_active() {
-    case $(show ActiveState) in
-    inactive | failed) return 1 ;;
-    esac
-}
-# Whether the last start of the service has failed before the guest could run.
-has_not_run() {
-    [ "$(show ActiveState) $(show Result)" = "failed exit-code" ] || return 1
-    case $(show ExecMainStatus) in
-    0 | 1 | 2 | 2[0-3][0-9] | 24[0-3]) ;;
-    *) return 1 ;;
-    esac
-}
-move_aside() {
-    old=old-$(date +%Y%m%d-%H%M%S)-restored
-    mv -T restored "$old"
-    sync .
-    echo "the old data is not needed any more. It is in $PWD/$old now"
-}
-
-if ! is_active; then
-    [ ! -e "$run" ] || fail "the VM runs in the service tivisor@$1, so nothing was changed"
-    if [ -e saved/state ]; then
-        # The VM has run with this, and was saved again after that.
-        [ ! -e restored ] || move_aside
-    elif [ ! -e saved ] && [ -e restored/state ]; then
-        has_not_run || fail "the guest has perhaps run already, so nothing was changed. Start it from its disk"
-        mv -T restored saved
-    else
-        fail "there is no complete saved VM, so nothing was changed. Start it from its disk"
-    fi
-    before=$(show InvocationID)
-    systemctl start "$unit" || true
-    if [ "$(show InvocationID)" = "$before" ]; then
-        systemctl status --no-pager --lines=0 "$unit" || true
-        fail "systemd has refused to start the service, see above. The saved VM is as before"
-    fi
-fi
-while is_active; do
-    if /usr/local/bin/tivisor status --api "$run/api" 2>/dev/null </dev/null |
-        grep -Ex 'State: +(running|paused)'; then
-        [ ! -e restored ] || move_aside
-        echo "the saved VM is back, in the service $unit"
-        exit
-    fi
-    sleep 1
-done
-has_run=yes
-if has_not_run; then
-    # Now, because systemd forgets the result when the host restarts.
-    [ ! -e restored ] || mv -T restored saved
-    sync .
-    has_run=no
-fi
-id=$(show InvocationID)
-journalctl --no-pager "--namespace=+tivisor-$1" "INVOCATION_ID=$id" + "_SYSTEMD_INVOCATION_ID=$id" || true
-[ $has_run = yes ] ||
-    fail "the guest has not run, and the saved VM is complete. Correct the reason, and try it again"
-fail "the guest has perhaps run already. Run these commands again. If they say the same, start it from its disk"
-END
+sudo tivisor-vm continue vm1
 ```
 
-- **The VM belongs to `tivisor-restore@vm1` from then on,** until it ends. After that, start it with `tivisor@vm1` as always.
-- The service first renames `saved` to `restored`, and `tivisor@vm1` refuses to start while there is one of them. So the same data is never used twice, also if the host crashes. If you interrupt the commands while the VM starts, run them again: they do the rest.
-- The name `restored` only becomes `saved` again if the result of the service proves that the guest has not run: TiVisor has refused to restore the VM (exit codes 1 and 2), or systemd could not start it. **Do not add `ExecStartPost=`, `ExecStop=` or `ExecStopPost=` to the services,** because an error there looks the same.
-- **Never enable `tivisor-restore@`, and do not change its `Restart=no`.** `systemctl restart` turns the VM off and does not start it again.
+The VM belongs to the service `tivisor-restore@vm1` from then on, until it ends. After that, start it with `tivisor@vm1` as always.
 
-### Start from the disk instead
+**You can run these commands as often as you want.** If they were interrupted or killed, or if the host has crashed, run the same command again: it does the rest, or tells what to do. Only one of them works on a VM at a time.
 
-Use this if you want to give up the saved VM, or if nobody knows whether the guest has run after the save. The guest then starts as after a power failure: this is safe in every case, and only what it had in its memory is lost. **Once it has started, the saved VM can never continue any more.**
-
-This moves everything aside that was saved. **Write the name of the VM instead of `NAME` in the first line:**
+**Always use `continue` first when `tivisor@vm1` refuses to start because of `saved` or `restored`.** Start from the disk only if it says so, or to give up the saved VM. The guest then starts as after a power failure: this is safe in every case, and only what it had in its memory is lost. **Once it has started, the saved VM can never continue any more.** Write the name of the VM instead of `NAME`:
 
 ```sh
-sudo sh -eu -s -- NAME <<'END'
-fail() {
-    echo "error: $1, so nothing was changed" >&2
-    exit 1
-}
-cd "/var/lib/tivisor/$1" || fail "there is no VM $1"
-case $(systemctl show --property=ActiveState --value "tivisor-restore@$1") in
-inactive | failed) ;;
-*) [ ! -e restored ] || fail "the saved VM runs or starts just now. Run the commands to continue it" ;;
-esac
-old=old-$(date +%Y%m%d-%H%M%S)
-for data in saved restored; do
-    [ -e "$data" ] || [ -L "$data" ] || continue
-    mv -T "$data" "$old-$data"
-    echo "$data is in $PWD/$old-$data now"
-done
-sync .
-END
+sudo tivisor-vm start-from-disk NAME
 ```
 
-Then start `tivisor@vm1`, unless the VM still runs.
+**Nothing here deletes data.** Data that is not needed any more only gets another name, such as `/var/lib/tivisor/vm1/old-20261227-120000-restored`. It contains everything that the guest had in its memory, also its keys and passwords. Delete it yourself, when the guest works and you do not need it any more: each can be as large as the RAM, and the disks of the guests need this space too. **Never give it its old name,** except after [a save that has failed](#if-a-save-fails): once the guest has run again, its disk has changed, and the old data would destroy its file systems.
+
+### If a save fails
+
+The message tells why, and [the README](../README.md#saving-a-vm) what the exit codes mean. **Do not run the commands that `tivisor save` prints,** except for the one below: its files have another name now. See with `sudo tivisor-vm status vm1` whether the VM is still there:
+
+- **It is running or paused:** then it still has everything. Save it again. If the message says that a new save does not correct the problem, or if you do not want to save it any more, let it continue with `sudo tivisor-vm resume vm1`.
+- **There is no VM any more:** first see below whether the saved one can continue. If not, run `sudo tivisor-vm start-from-disk vm1`. The guest starts as after a power failure, and the files of the save must never be used after that.
+
+**The saved VM can only continue if it has certainly not run after the save.** One of these has to be true:
+
+- The message says that the VM "has done nothing since the save".
+- The message has a command `tivisor terminate` with `--unchanged-since`, and you have run it with `sudo -u tivisor-vm1` in front of it, and it has succeeded. It ends the VM if that is still there. Run it at once, because it only works for a short time after the end of the VM.
+
+Then give the files of this save the name `saved` again, if you have not started the VM since then, and run `continue`. If `continue` finds files with the name `.partial`, it tells more:
+
+```sh
+sudo mv -nT /var/lib/tivisor/vm1/old-TIME-saved /var/lib/tivisor/vm1/saved
+```
+
+If the command itself was killed, and the VM is still there, save it again too, or let it continue with `resume`. Use `tivisor-vm` for this, not `tivisor`: it also gives the old data in `saved` another name, because they do not match the VM any more once it runs on.
+
+### If the VM does not continue
+
+- **`the guest has not run`, and `saved` is as before:** correct the reason that the command shows, and run it again. If you cannot correct it, for example because a file is damaged, start the VM from its disk.
+- **`the guest has perhaps run already`:** start it from its disk. This also happens if you stop the service or the host while the VM starts. If you have interrupted `continue`, run it again before you restart the host: systemd forgets then whether the guest has run.
+- **`a save was interrupted`:** there are files with the name `.partial`, which can be the only copy of the memory of the guest. [The README](../README.md#saving-a-vm) tells when you can use them, and how to give them their names. Run `continue` again after that. Start from the disk only to give them up.
 
 ### Rules
 
+- **Never start or enable `tivisor-restore@` yourself, and do not change its `Restart=no`.** `systemctl restart` turns the VM off and does not start it again. The service first renames `saved` to `restored`, and each service refuses to start while `restored` exists. So the same data is never used twice, also if the host crashes.
+- **Do not add `ExecStartPost=`, `ExecStop=` or `ExecStopPost=` to the services.** `restored` only becomes `saved` again if the result of the service proves that the guest has not run: TiVisor has refused to restore the VM (exit codes 1 and 2), or systemd could not start it. An error in such a command looks the same.
 - **Before you install another version of TiVisor, continue the saved VMs.** If the format has changed, the new version refuses `saved`, and you need the version that has saved it. Also stop each VM that still runs with the old version, and start it again. Do not save it instead: it would be saved in the old format. [The README](../README.md#restoring-a-saved-vm) tells more about updates.
 - **Do not replace `saved` or `restored` by links.** The services refuse to start then.
 - Do not save to a `tmpfs` such as `/dev/shm`. Its content counts for `MemoryMax=` until you delete it, and the host kills the VM during the save.
@@ -366,10 +193,10 @@ The largest VM in the measurements had 16 GiB, so the last value is only calcula
 ## Other disks, and the network
 
 - **More disk files:** add `--disk` to `TIVISOR_BOTH`, and the path to `ReadWritePaths=`. A file for `--read-only-disk` only has to be readable for the user of the VM. Both services need the same disks in the same order.
-- **A block device:** the guest overwrites it, so make sure with `lsblk` that nothing on the host uses it. The user of the VM must own it. Do not add this user to the group `disk`, which can read all disks of the host. Instead, let a rule for udev change the owner of this one device, which it recognizes by its serial number. This is only for a whole disk. Write your device instead of `/dev/vdb`:
+- **A block device:** the guest overwrites it, so make sure with `lsblk` that nothing on the host uses it. The user of the VM must own it. Do not add this user to the group `disk`, which can read all disks of the host. Instead, let a rule for udev change the owner of this one device, which it recognizes by its serial number. This is only for a whole disk. Write the name of your VM instead of `NAME`, and your device instead of `/dev/DISK`:
 
   ```sh
-  sudo sh -eu -s -- "${name:?}" /dev/vdb <<'END'
+  sudo sh -eu -s -- NAME /dev/DISK <<'END'
   fail() {
       echo "error: $1, so nothing was changed" >&2
       exit 1
@@ -395,7 +222,7 @@ The largest VM in the measurements had 16 GiB, so the last value is only calcula
   END
   ```
 
-  The last line shows the new owner. If it is not possible for your disk, or for a partition, write the rule yourself, with another property that only this device has. `udevadm info /dev/vdb` shows them. Then add `--disk /dev/disk/by-id/NAME` to `TIVISOR_BOTH`, and `DeviceAllow=/dev/disk/by-id/NAME rw`. `ReadWritePaths=` does not need the device.
+  The last line shows the new owner. If it is not possible for your disk, or for a partition, write the rule yourself, with another property that only this device has. `udevadm info /dev/DISK` shows them. Then add `--disk /dev/disk/by-id/NAME` to `TIVISOR_BOTH`, and `DeviceAllow=/dev/disk/by-id/NAME rw`. `ReadWritePaths=` does not need the device.
 - **A network interface:** create the tap for the user of the VM, for example with `ip tuntap add vm1 mode tap user tivisor-vm1 vnet_hdr` and `ip link set vm1 up`. Then add `--nic vm1,MAC` to `TIVISOR_BOTH`, and `DeviceAllow=/dev/net/tun rw`. The units do not create the tap, and one from `ip tuntap` is gone after a restart of the host. If something else creates it at the start of the host, let the VM wait for it, with this at the top of `vm.conf`:
 
   ```
@@ -414,7 +241,7 @@ StandardOutput=journal
 LogNamespace=tivisor-%i
 ```
 
-`sudo journalctl --namespace=tivisor-vm1` then shows the output, and also the messages of TiVisor, which are not in the normal journal any more. The messages of systemd about the service stay in the normal journal. The commands above show both, because of the `+` in their option. The guest can print any text, also one that looks like a message of TiVisor.
+`sudo journalctl --namespace=tivisor-vm1` then shows the output, and also the messages of TiVisor, which are not in the normal journal any more. The messages of systemd about the service stay in the normal journal. `tivisor-vm` shows both, and so does `--namespace=+tivisor-vm1`. The guest can print any text, also one that looks like a message of TiVisor.
 
 ## What was tested
 
@@ -424,9 +251,11 @@ LogNamespace=tivisor-%i
 - what a process with these settings can open, read and write
 - start, reset, stop, a killed process, too little memory, the limits for CPU time and threads, and five saves with all of the RAM in use
 - a saved VM when the host restarts, a crash of the host at the start of a restore, failed restores, and a restored VM that is killed
-- commands without a name, twice, or at the wrong time: for example, to continue a VM that runs, whose restore has failed, or that was saved again while the old data was still there
+- `tivisor-vm` twice, at once, killed, or at the wrong time: for example, to continue a VM that runs, whose restore has failed, or that was saved again while the old data was still there
 - links instead of the saved data, and `/var/lib/tivisor` on a file system that is not mounted later
 - a block device, a network interface, and a journal for each VM, also for a restore that fails
+
+`cargo test` runs `tivisor-vm` with programs that only imitate systemd and `tivisor`. It kills it before and after each step, and tries it in all states of the VM and its data.
 
 On Ubuntu 24.04 (systemd 255, Linux 7.0), only `systemd-analyze verify` and services of a normal user were used, mostly for the measurements of memory. Not tested:
 

@@ -1,0 +1,361 @@
+#!/bin/sh
+# Creates, saves, continues and removes the VMs of tivisor@.service and tivisor-restore@.service.
+# docs/systemd.md explains how to use this. It needs root, systemd, coreutils and util-linux.
+#
+# The rules for changes:
+# - Nothing here deletes data. What is not needed any more only gets another name.
+# - If a check fails, nothing was changed.
+# - Whenever this is interrupted or killed, the same command can run again and does the rest. So
+#   each change is one `mv` in one directory, and comes before the message about it: a message
+#   fails if the terminal is gone.
+# - Only exit codes, names of files, and what systemd and `tivisor status` say decide what happens.
+#   A guest can print any other text.
+set -eu
+umask 022
+
+vms=/var/lib/tivisor
+runs=/run/tivisor
+locks=/run/tivisor-vm
+units=/etc/systemd/system
+tivisor=/usr/local/bin/tivisor
+template=/usr/local/share/tivisor/vm.conf
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+usage="usage: tivisor-vm COMMAND NAME
+
+  create NAME DISK      create the VM NAME, with a copy of the raw disk DISK
+  save NAME             save the VM, and end it
+  continue NAME         continue the saved VM
+  start-from-disk NAME  put everything aside that was saved, and start the VM from its disk
+  remove NAME           put the files and the settings of the VM aside
+  resume NAME           let a paused VM continue
+  status, console, power-button NAME
+                        the command of tivisor with this name, for this VM
+
+The exit code is 0 if the VM is now as the command says, 1 after an error, and 2 if the
+arguments are wrong. The commands of tivisor have their own exit codes."
+
+say() {
+    printf '%s\n' "$1" || true
+}
+fail() {
+    printf 'error: %s\n' "$1" >&2 || true
+    exit 1
+}
+
+# Only one command at a time can change a VM. `tivisor save` inherits the lock, so nothing else
+# starts while it still runs, also if this script was killed. The user of the VM owns the directory
+# of the VM, so a guest that has taken over TiVisor could lock that one, but not this.
+lock() {
+    mkdir -p -m 700 "$locks"
+    exec 9>>"$locks/$name"
+    flock -n 9 || fail "another tivisor-vm works on the VM $name just now, so nothing was changed"
+}
+
+exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+show() {
+    systemctl show "--property=$2" --value "$1"
+}
+
+is_active() {
+    case $(show "$1" ActiveState) in
+    inactive | failed) return 1 ;;
+    esac
+}
+
+# Runs a command of tivisor as the user of the VM. In contrast to runuser, setpriv becomes this
+# command, so its exit code is always the right one, and all signals reach it.
+exec=
+as_user() {
+    $exec setpriv --reuid "$user" --regid "$user" --init-groups -- "$tivisor" "$@"
+}
+
+# Whether nothing of the VM is left, so that nobody uses its files.
+has_ended() {
+    ! is_active "$normal" && ! is_active "$restore" && [ ! -e "$run" ]
+}
+
+# Sets `vm` to `running` or `paused` if the VM is usable, to `failed`, or to `unknown`. The last one
+# also means that it is starting or ending.
+look() {
+    vm=unknown
+    status=$(as_user status --api "$run/api" 2>/dev/null </dev/null) || return 0
+    ! printf '%s\n' "$status" | grep -Eqx 'Activity: +(ending|shutting_down)' || return 0
+    for word in running paused failed; do
+        ! printf '%s\n' "$status" | grep -Eqx "State: +$word" || vm=$word
+    done
+}
+
+is_up() {
+    look
+    [ "$vm" = running ] || [ "$vm" = paused ]
+}
+
+# Never replaces anything, and never moves something into a directory.
+rename() {
+    mv -nT "$1" "$2" || true
+    ! exists "$1" || fail "$1 could not get the name $2, so it still has its old name"
+}
+
+put_aside() {
+    old=old-$(date +%Y%m%d-%H%M%S)-$1
+    while exists "$old"; do
+        sleep 1
+        old=old-$(date +%Y%m%d-%H%M%S)-$1
+    done
+    rename "$1" "$old"
+    sync .
+    say "$files/$1 has the name $files/$old now. It uses as much space as before, perhaps as much as the RAM of the VM"
+}
+
+enter() {
+    cd "$vms/$name" 2>/dev/null || fail "there is no VM $name"
+}
+
+create() {
+    disk=$1
+    settings=$units/$normal.service.d
+    restore_settings=$units/$restore.service.d
+    case $name in saved | restored) fail "the name $name is not possible" ;; esac
+    [ -f "$disk" ] || fail "there is no file $disk"
+    [ -f "$template" ] || fail "there is no file $template"
+    lock
+    for path in "$files" "$settings" "$restore_settings"; do
+        exists "$path" || continue
+        [ -e "$files/vm" ] ||
+            fail "$path exists, but not $files/vm, so nothing was changed. docs/systemd.md tells why"
+        fail "the VM $name exists already, so nothing was changed. Use another name for another VM"
+    done
+
+    # `remove` deletes the user, so it has to be one of this VM.
+    ! id "$user" >/dev/null 2>&1 || fail "the user $user exists already, so nothing was changed"
+
+    trap '[ -e "$files/vm" ] || ! exists "$files" || say "error: the VM $name is not complete. It has never run" >&2' EXIT
+    trap 'exit 1' HUP INT TERM
+    mkdir -p "$vms"
+    # These fail if the directory exists, so nothing below can overwrite a file.
+    mkdir -m 700 "$files"
+    mkdir "$settings" "$restore_settings"
+    useradd --system --user-group --no-create-home --home-dir /nonexistent \
+        --shell /usr/sbin/nologin "$user"
+    ln -s "../$normal.service.d/vm.conf" "$restore_settings/vm.conf"
+    uuid=$(cat /proc/sys/kernel/random/uuid)
+    sed "s/--uuid UUID/--uuid $uuid/" "$template" >"$settings/vm.conf"
+    cp --sparse=always -- "$disk" "$files/disk.raw"
+    chmod 600 "$files/disk.raw"
+    chown -R "$user:$user" "$files"
+    systemctl daemon-reload
+    # The VM does not start without this file, so everything else has to be on the disk before.
+    sync
+    # The directory belongs to the user of the VM now, so this must not follow a link to another file.
+    (set -C && : >"$files/vm")
+    trap - EXIT
+    say "the VM $name is ready"
+}
+
+save() {
+    lock
+    enter
+    if [ -e saved/state ] && has_ended; then
+        say "the VM $name is saved already, and its service has ended"
+        return
+    fi
+    if exists saved; then
+        # An earlier save was interrupted. As long as there is the VM, it has the newest state.
+        is_up || fail "$files/saved exists already, so nothing was saved now. To use it: sudo tivisor-vm continue $name"
+        put_aside saved
+    fi
+    # After Ctrl-C, or if the terminal is gone, only `tivisor save` ends, and the rest still happens.
+    trap : HUP INT TERM PIPE
+    code=0
+    as_user save --api "$run/api" "$files/saved" --terminate </dev/null || code=$?
+    if [ "$code" -ne 0 ]; then
+        # `mv` must not end either: nobody may use the data under their old name.
+        trap '' HUP INT TERM PIPE
+        # Perhaps the VM runs on, and changes its disk. This only deletes an empty directory.
+        if exists saved && ! rmdir saved 2>/dev/null; then
+            put_aside saved
+            say "do not use it before you have read the documentation, because perhaps it does not match the disk"
+        fi
+        fail "the VM was not saved: tivisor save has ended with exit code $code. \"If a save fails\" in docs/systemd.md tells how to go on"
+    fi
+    trap - HUP INT TERM PIPE
+    seconds=0
+    until has_ended; do
+        [ "$seconds" -lt 120 ] || fail "the VM is saved, but its service has not ended yet"
+        sleep 1
+        seconds=$((seconds + 1))
+    done
+    say "the VM $name is saved, and its service has ended"
+}
+
+# Whether the last start of the service has failed before the guest could run. An error of a command
+# before or after `tivisor` has the same result, so the service must not have others than it has now.
+has_not_run() {
+    [ "$(show "$restore" ActiveState) $(show "$restore" Result)" = "failed exit-code" ] || return 1
+    case $(show "$restore" ExecMainStatus) in
+    # Not started, TiVisor has refused it, or systemd could not start TiVisor.
+    0 | 1 | 2 | 2[0-3][0-9] | 24[0-3]) ;;
+    *) return 1 ;;
+    esac
+}
+
+start_restore() {
+    if [ -e saved/state ]; then
+        # The VM has run with this, and was saved again after that.
+        ! exists restored || put_aside restored
+    elif [ -e saved/state.partial ] || [ -e saved/ram.partial ]; then
+        fail "a save was interrupted, so nothing was changed. Its files in $files/saved are perhaps complete, and then only they have the memory of the guest. \"Saving a VM\" in README.md tells when you can use files with the name .partial, and how. To give them up, $give_up"
+    elif ! exists saved && [ -e restored/state ]; then
+        has_not_run || fail "the guest has perhaps run already, so nothing was changed. But $give_up"
+        rename restored saved
+        sync .
+    else
+        fail "there is no complete saved VM, so nothing was changed. But $give_up"
+    fi
+    before=$(show "$restore" InvocationID)
+    systemctl start "$restore" || true
+    # After the end of a service, systemd can forget its ID. But each start has renamed `saved`.
+    if exists saved && [ "$(show "$restore" InvocationID)" = "$before" ]; then
+        systemctl status --no-pager --lines=0 "$restore" || true
+        fail "systemd has refused to start the service, see above. The saved VM is as before"
+    fi
+}
+
+continue_vm() {
+    lock
+    enter
+    give_up="this starts the VM from its disk: sudo tivisor-vm start-from-disk $name"
+    has_started=no
+    while :; do
+        service=
+        ! is_active "$normal" || service=$normal
+        ! is_active "$restore" || service=$restore
+        if [ -n "$service" ]; then
+            if is_up && exists saved; then
+                fail "the VM is $vm, and $files/saved is perhaps older than it, so nothing was changed. To save the VM as it is now: sudo tivisor-vm save $name. To put the old data aside: sudo tivisor-vm start-from-disk $name"
+            fi
+            [ "$service" = "$restore" ] || fail "the VM is in the service $normal, so nothing was changed"
+            case $vm in
+            running | paused)
+                ! exists restored || put_aside restored
+                say "the saved VM is back, in the service $restore. It is $vm"
+                return
+                ;;
+            failed) fail "the VM has failed. sudo tivisor-vm status $name tells more" ;;
+            esac
+            sleep 1
+        elif [ $has_started = no ]; then
+            start_restore
+            has_started=yes
+        else
+            break
+        fi
+    done
+
+    id=$(show "$restore" InvocationID)
+    result="the guest has perhaps run already. But $give_up"
+    if has_not_run; then
+        # Now, because systemd forgets the result when the host restarts.
+        ! exists restored || rename restored saved
+        sync .
+        result="the guest has not run, and $files/saved is as before. Correct the reason, and try it again. If that is not possible, $give_up"
+    fi
+    journalctl --no-pager "--namespace=+tivisor-$name" \
+        "INVOCATION_ID=$id" + "_SYSTEMD_INVOCATION_ID=$id" || true
+    fail "$result"
+}
+
+start_from_disk() {
+    lock
+    enter
+    is_up || has_ended ||
+        fail "the VM starts or ends just now, or has failed, so nothing was changed. Try it again later, or after: sudo systemctl stop $normal $restore"
+    for data in saved restored; do
+        ! exists "$data" || put_aside "$data"
+    done
+    case $vm in
+    running) say "the VM $name runs already. It was not changed, and has not started again from its disk" ;;
+    paused) say "the VM $name is paused. It was not changed, and has not started again from its disk. This lets it continue: sudo tivisor-vm resume $name" ;;
+    *)
+        systemctl start "$normal" || fail "systemd could not start the service $normal"
+        say "the VM $name starts from its disk, in the service $normal"
+        ;;
+    esac
+}
+
+resume() {
+    lock
+    enter
+    if exists saved; then
+        # Without a VM, this has the newest state. But once a VM runs on, it does not match the disk.
+        is_up || fail "$files/saved exists, and the VM cannot be used just now, so nothing was changed"
+        put_aside saved
+    fi
+    exec=exec
+    as_user resume --api "$run/api"
+}
+
+remove() {
+    lock
+    [ -d "$files" ] || fail "there is no directory $files, so nothing was changed"
+    has_ended || fail "the VM $name still runs, so nothing was changed"
+    new=$vms/removed-$name-$(date +%Y%m%d-%H%M%S)
+    mkdir -m 700 "$new"
+    systemctl disable "$normal"
+    ! id "$user" >/dev/null 2>&1 || userdel "$user"
+    # The files are the last, so after an error this can run again.
+    for path in "$units/$normal.service.d" "$units/$restore.service.d" "$files"; do
+        ! exists "$path" || rename "$path" "$new/${path##*/}"
+    done
+    systemctl daemon-reload
+    say "the files of the VM $name are in $new now"
+}
+
+wrong() {
+    printf 'error: %s\n%s\n' "$1" "$usage" >&2 || true
+    exit 2
+}
+
+case ${1-} in
+-h | --help)
+    say "$usage"
+    exit
+    ;;
+create) [ $# -eq 3 ] || wrong "create needs a name and a disk" ;;
+save | continue | start-from-disk | remove | resume) [ $# -eq 2 ] || wrong "$1 needs the name of a VM" ;;
+status | console | power-button) [ $# -ge 2 ] || wrong "$1 needs the name of a VM" ;;
+*) wrong "there is no such command" ;;
+esac
+command=$1
+name=$2
+shift 2
+case $name in
+# Not a-z, which means other letters too in some locales.
+'' | *[!abcdefghijklmnopqrstuvwxyz0123456789]*) wrong "the name of a VM has only lowercase letters and digits" ;;
+esac
+# The name of a user has at most 31 characters.
+[ ${#name} -le 23 ] || wrong "the name of a VM has at most 23 characters"
+[ "$(id -u)" -eq 0 ] || fail "this needs root: use sudo"
+
+user=tivisor-$name
+files=$vms/$name
+run=$runs/$name
+normal=tivisor@$name
+restore=tivisor-restore@$name
+
+case $command in
+create) create "$1" ;;
+save) save ;;
+continue) continue_vm ;;
+start-from-disk) start_from_disk ;;
+remove) remove ;;
+resume) resume ;;
+*)
+    exec=exec
+    as_user "$command" --api "$run/api" "$@"
+    ;;
+esac
