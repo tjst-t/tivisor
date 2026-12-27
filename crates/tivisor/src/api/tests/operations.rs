@@ -511,6 +511,15 @@ fn a_change_after_the_decision_has_the_error_of_the_new_state() {
             "Ending",
         ),
         (RESUME, Paused, Late::Ended, machine(Ended, None), "Ending"),
+        // The VM has ended before the operation could begin.
+        (
+            RESUME,
+            Paused,
+            Late::NotAllowed(Ended),
+            machine(Ended, None),
+            "Ending",
+        ),
+        (PAUSE, Running, Late::Busy, machine(Ended, None), "Ending"),
         (
             PAUSE,
             Running,

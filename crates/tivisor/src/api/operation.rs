@@ -145,8 +145,9 @@ pub(super) fn failure(
         // This is never the thread of the VM.
         OperationError::WrongThread => Failure::Internal,
         OperationError::Ended if before.state == "prepared" && has_error => Failure::StartFailed,
-        // It was not decided before, or the state would have been refused.
-        OperationError::Ended | OperationError::Canceled if is_last(now) => Failure::Ending,
+        // It was not decided before, or the state would have been refused. The VM can have ended
+        // already, even before the operation could begin.
+        _ if is_last(now) => Failure::Ending,
         OperationError::Busy => {
             refusal(question, now, None, &[]).unwrap_or(Failure::Busy(Operation::Save))
         }

@@ -475,13 +475,18 @@ fn complete_files_without_their_names_are_never_deleted() {
         let (server, command) = run(status_later, job_later);
         let texts = [
             "which gives the files their names",
-            "are not deleted",
+            "are complete and are not deleted",
             "instance i-1 ",
+            "move ram.partial to the name ram, and then state.partial",
+            "fit to",
         ];
         let (code, errors) = end(command);
         assert_eq!(code, Some(4), "{errors}");
         assert_contains(&errors, &texts);
         assert_contains(&errors, &[text]);
+        let last = errors.lines().last().unwrap();
+        let shows_the_end = last.starts_with("tivisor terminate --api ");
+        assert_eq!(shows_the_end, text == PAUSED, "{errors}");
         server.check_files(&["ram", "state", "state.partial"]);
         assert_eq!(fs::read(server.saved().join("state")).unwrap(), b"other");
         assert!(!server.was_called("Terminate"));

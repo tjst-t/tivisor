@@ -635,6 +635,9 @@ use Moment::{
 };
 use Step::{CancelJob, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel};
 
+/// The main thread or the one for signals ends the process.
+const EITHER: &str = "";
+
 struct Case {
     moment: Moment,
     guest: Guest,
@@ -1184,7 +1187,8 @@ const CASES: &[Case] = &[
         Waits,
         &[Terminate(""), Signal(INT, None)],
         5,
-        "signals",
+        // The signal decides the end, and this wakes the main thread, which can be faster.
+        EITHER,
         &[BY_API, IN_SAVE],
     ),
     case(
@@ -1192,7 +1196,8 @@ const CASES: &[Case] = &[
         Waits,
         &[Signal(TERM, Some(PAUSED_AND_ENDING)), Signal(INT, None)],
         143,
-        "signals",
+        // The signal decides the end, and this wakes the main thread, which can be faster.
+        EITHER,
         &[BY_TERM],
     ),
     // The last result counts, unless somebody has gone on after it.
@@ -1399,9 +1404,21 @@ pub(super) fn wait_for_guest(socket: &Path) {
 
 #[test]
 fn every_end_is_as_in_the_table() {
-    for (i, case) in CASES.iter().enumerate() {
-        check_case(i, case);
-    }
+    // Most of them only wait.
+    let next = AtomicU32::new(0);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                while let Some((i, case)) = CASES
+                    .iter()
+                    .enumerate()
+                    .nth(next.fetch_add(1, Ordering::SeqCst) as usize)
+                {
+                    check_case(i, case);
+                }
+            });
+        }
+    });
 }
 
 /// Saves a VM with the same devices as those of the process.

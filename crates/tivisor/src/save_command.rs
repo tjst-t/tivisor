@@ -153,17 +153,34 @@ fn save(socket: &Path, options: &Options) -> End {
     if let Err(error) = files.commit() {
         signals::set_end(EXIT_UNKNOWN);
         // Nothing here decides about the files. The VM can end after any look at it.
-        let now = match look(socket, instance, &job) {
-            Now::Paused => "The VM is still paused. tivisor resume continues it".into(),
-            Now::Changed => "The VM has continued, was reset or has failed after that".into(),
-            Now::Unknown(reason) => reason,
+        let now = look(socket, instance, &job);
+        let command = matches!(now, Now::Paused).then(|| terminate_command(socket, instance, &job));
+        let now = match now {
+            Now::Paused => "The VM is still paused. You can delete the files and save it again. Or \
+                            tivisor resume continues it, and then the files do not fit to its disks \
+                            any more"
+                .into(),
+            Now::Changed => format!("The VM is not paused any more as it was saved: {HAS_CHANGED}"),
+            Now::Unknown(reason) => format!(
+                "{reason}. If the VM has run after it was saved, the files do not fit to its disks"
+            ),
+        };
+        let how_to_end = match command {
+            Some(_) => {
+                "\nhint: this ends the VM after the files have their names, unless it has run"
+            }
+            None => "",
         };
         let text = format!(
             "error: the VM was saved, but the last step has failed, which gives the files \
-             their names: {error}\n{now}\n{}",
-            keep(directory, instance)
+             their names: {error}{}\n{now}\n{}{how_to_end}",
+            not_flushed(&job),
+            rescue(directory, instance)
         );
-        return End::new(EXIT_UNKNOWN, text);
+        return End {
+            command,
+            ..End::new(EXIT_UNKNOWN, text)
+        };
     }
     finish(socket, options, instance, &job)
 }
@@ -249,16 +266,12 @@ impl Now {
 
 /// What to do after the data are complete. Nothing here changes them any more.
 fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
-    let mut text = format!("the VM was saved in {:?}", options.directory);
     let disks = &job.disks_not_flushed;
-    if !disks.is_empty() {
-        text = format!(
-            "{text}\nwarning: the host could not flush {} before. Data that the guest believes to be \
-             written can be missing there, for this VM and for the saved one. A new save does not \
-             correct this",
-            disks.join(", ")
-        );
-    }
+    let text = format!(
+        "the VM was saved in {:?}{}",
+        options.directory,
+        not_flushed(job)
+    );
     // As late as possible, because others can use the VM too. The code does not depend on it.
     let with_state = |code, text: &str| {
         signals::set_end(code);
@@ -301,6 +314,19 @@ fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
     }
 }
 
+/// The warning about the disks of a saved VM, if there is a reason. It begins with a new line.
+fn not_flushed(job: &Job) -> String {
+    let disks = &job.disks_not_flushed;
+    if disks.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nwarning: the host could not flush {} before. Data that the guest believes to be written can \
+         be missing there, for this VM and for the saved one. A new save does not correct this",
+        disks.join(", ")
+    )
+}
+
 /// The end after a signal in time.
 fn canceled(signal: libc::c_int) -> End {
     let text = format!(
@@ -337,6 +363,21 @@ fn keep(directory: &Path, instance: &str) -> String {
          paused, without the activity saving. If it shows another instance or finds none, keep them: \
          they can be complete. Without .partial at the end of their names, tivisor restore checks \
          them"
+    )
+}
+
+/// What the user can do with complete files that could not get their names.
+fn rescue(directory: &Path, instance: &str) -> String {
+    format!(
+        "The files that were created in {directory:?} are complete and are not deleted, because they \
+         could be the only data of the guest. They can contain its keys and passwords\n\
+         hint: to use them, move ram.partial to the name ram, and then state.partial to the name \
+         state, in the same or in a new directory, and run sync after each of the two. A file that \
+         has its name already only needs the sync. They only fit to the disks as they were at the \
+         save, so neither this VM nor anything else may have written to these since then. tivisor \
+         restore checks that both files belong together, but not what is on the disks\n\
+         hint: delete them only if tivisor status shows that the instance {instance} runs or is \
+         paused"
     )
 }
 
