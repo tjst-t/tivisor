@@ -23,7 +23,7 @@
       <div class="dayhead-date">12/26<small>2026 年・土曜日</small></div>
       <div>
         <h1>UEFI から起動でき、動いている VM を管理 API で操作できる</h1>
-        <div class="counts">main へのコミット 93、追加された機能 14、修正されたバグ 9、設計の決定 2</div>
+        <div class="counts">main へのコミット 103、追加された機能 16、修正されたバグ 11、設計の決定 2</div>
       </div>
     </div>
     <p class="lede"><code>tivisor run --firmware</code> で、配布されているクラウドイメージを UEFI から起動できるようになった。動いている VM は、<code>tivisor status</code>、<code>pause</code>、<code>reset</code> などのコマンドで操作できる。プロセス全体の隔離も入った。VM の保存と復元は、ディスクと NIC を含めて全体がつながったが、まだライブラリの機能で、コマンドはない。シリアルポートの入力も、受信の部分までできた。</p>
@@ -35,6 +35,8 @@
         <li><a href="#f-smbios">SMBIOS</a></li>
         <li><a href="#f-save">VM の保存</a></li>
         <li><a href="#f-restore">VM の復元</a></li>
+        <li><a href="#f-time">時計を進める復元</a></li>
+        <li><a href="#f-genid">VM Generation ID の更新</a></li>
         <li><a href="#f-disk">ディスクの保存と復元</a></li>
         <li><a href="#f-nic">NIC の保存と復元</a></li>
         <li><a href="#f-isol">プロセス全体の隔離</a></li>
@@ -53,6 +55,8 @@
         <li><a href="#b-paste">貼り付けがゲストに届く</a></li>
         <li><a href="#b-wake">停止の後に vCPU への通知が遅れる</a></li>
         <li><a href="#b-lock">動作中のディスクを消せる</a></li>
+        <li><a href="#b-subs">購読で接続を使い切る</a></li>
+        <li><a href="#b-cancel">保存の取り消しの後の終了</a></li>
         <li><a href="#b-minor">そのほかの修正</a></li>
         <li><a href="#b-tests">混雑したホストで失敗するテスト</a></li>
       </ul></div>
@@ -182,6 +186,46 @@
       </svg>
       <figcaption>時間のかかる準備を先に済ませる。準備を終えたまま、再開の指示を待つこともできる。</figcaption>
     </figure>
+  </article>
+
+  <article class="entry c-irq" id="f-time">
+    <h3>復元する VM の時計を、実時刻まで進める</h3>
+    <p class="refs"><span class="area-tag" data-area="irq"></span><span>commit <span class="hash">c2ab69c</span>、<span class="hash">45f7ccf</span>、<span class="hash">21944f4</span>、<span class="hash">fbc6227</span>、<span class="hash">96a6ee7</span></span><span>Backlog #75</span><span>S-T3、D-7</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>復元した VM の時計は、保存した時点から続く。長く置いてから復元すると、ゲストの時刻が遅れたままになる。</dd>
+      <dt>仕組み</dt><dd><code>GuestTime</code> で、保存した時点から続けるか、実時刻まで進めるかを選ぶ。既定は前者である。進める量は時計を設定する直前に 1 回だけ求め、kvmclock、TSC、PM timer に同じ値を足す。</dd>
+      <dt>タイマー</dt><dd>LAPIC タイマーの残りからも同じ量を引く。止まっている間に期限を過ぎたタイマーは、再開の直後に 1 回だけ割り込みを送る。周期モードでは、割り込みの間隔がずれないようにする。</dd>
+      <dt>異常な時刻</dt><dd>復元先の時刻が保存したときより前なら、進めずに <code>RealTimeWentBack</code> のイベントで警告する。進める量には上限があり、超えると復元を拒否する。この日の既定は 1 時間で、<a data-day="2026-12-27">翌日に 10 分へ下げた</a>。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 150" role="img" aria-label="保存した時点から続ける場合と、実時刻まで進める場合の、ゲストの時計">
+        <text x="10" y="50" text-anchor="start" class="t-s">実際の時間</text>
+        <g class="vm"><rect class="tint" x="110" y="30" width="170" height="30" rx="4"/><text x="195" y="49.5" text-anchor="middle" class="t-b">保存まで動く</text></g>
+        <rect class="box" x="280" y="30" width="220" height="30" rx="4"/><text x="390" y="49.5" text-anchor="middle" class="t-b">保存データのまま</text>
+        <g class="vm"><rect class="tint" x="500" y="30" width="240" height="30" rx="4"/><text x="620" y="49.5" text-anchor="middle" class="t-b">復元して動く</text></g>
+        <text x="10" y="92" text-anchor="start" class="t-s">Saved</text>
+        <g class="irq"><rect class="tint" x="110" y="72" width="170" height="30" rx="4"/><text x="195" y="91.5" text-anchor="middle" class="t-b">10:00 まで</text></g>
+        <g class="irq"><rect class="tint" x="500" y="72" width="240" height="30" rx="4"/><text x="620" y="91.5" text-anchor="middle" class="t-b">10:00 から続ける</text></g>
+        <text x="10" y="134" text-anchor="start" class="t-s">Real</text>
+        <g class="irq"><rect class="tint" x="110" y="114" width="170" height="30" rx="4"/><text x="195" y="133.5" text-anchor="middle" class="t-b">10:00 まで</text></g>
+        <path class="ln" d="M280,129 H496" marker-end="url(#ah)"/>
+        <text x="388" y="122" text-anchor="middle" class="t-s">5 分進める</text>
+        <g class="irq"><rect class="tint" x="500" y="114" width="240" height="30" rx="4"/><text x="620" y="133.5" text-anchor="middle" class="t-b">10:05 から続ける</text></g>
+      </svg>
+      <figcaption>5 分後に復元した例。どちらでも、保存と復元の間にゲストの命令は実行されない。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-irq" id="f-genid">
+    <h3>復元のたびに VM Generation ID を新しくする</h3>
+    <p class="refs"><span class="area-tag" data-area="irq"></span><span>commit <span class="hash">4c4f9e3</span>、<span class="hash">1d63280</span>、<span class="hash">d852f9f</span></span><span>Backlog #78</span><span>S-A7</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>1 つの保存データから複数の VM を復元すると、どの VM も同じ乱数の種を持ち、同じ鍵を作り得る。</dd>
+      <dt>仕組み</dt><dd>復元のときに VM Generation ID を変え、ゲストに知らせる。対応するドライバーのあるゲストは、乱数の種を作り直す。新しく起動した VM にも値を用意し、リセットでは同じ値を使う。</dd>
+      <dt>値の選び方</dt><dd>復元では、新しい値（<code>New</code>）、指定した値（<code>Set</code>）、変えない（<code>Keep</code>）のどれかを必ず選ぶ。<code>Set</code> に保存したときと同じ値を渡すと、ゲストが変化に気付けないので拒否する。</dd>
+      <dt>知らせる順序</dt><dd>新しい値は、vCPU を動かす前に <code>NewGenerationId</code> のイベントで知らせる。管理側は、ゲストが使う前に値を保存できる。</dd>
+      <dt>範囲</dt><dd>直接起動した VM だけが対象である。ゲストに渡す ACPI の表が変わったので、これより前の保存データは復元できない。</dd>
+    </dl>
   </article>
 
   <article class="entry c-disk" id="f-disk">
@@ -643,6 +687,75 @@
     </div>
   </article>
 
+  <article class="entry bug c-api" id="b-subs">
+    <h3>イベントの購読だけで、接続を使い切る</h3>
+    <p class="refs"><span class="area-tag" data-area="api"></span><span>commit <span class="hash">8b5d7e7</span></span><span>Backlog #235</span><span>VMM のソケットの設計 4.2</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>切り忘れた購読が 16 本になると、<code>GetStatus</code> や <code>Terminate</code> も使えなくなった。</dd>
+      <dt>原因</dt><dd>接続は 16 本までで、イベントを待つ購読には期限がない。</dd>
+      <dt>修正</dt><dd>長く続く接続を 12 本までにし、超えた要求は <code>TooManyConnections</code> で断る。断った接続は、ほかの要求に使える。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 116" role="img" aria-label="修正前。16 本の購読で、ほかの要求を受けられない">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="api"><rect class="tint" x="10" y="34" width="100" height="44" rx="4"/><text x="60" y="60.5" text-anchor="middle" class="t-b">購読 16 本</text></g>
+        <path class="ln-bug" d="M110,56 H126" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="130" y="34" width="100" height="44" rx="4"/><text x="180" y="60.5" text-anchor="middle" class="t-b">空きなし</text></g>
+        <path class="ln" d="M230,56 H246" marker-end="url(#ah)"/>
+        <g class="bugc"><rect class="tint" x="250" y="34" width="100" height="44" rx="4"/><text x="300" y="60.5" text-anchor="middle" class="t-b">終了できない</text></g>
+        <text x="180" y="100" text-anchor="middle" class="t-s">状態の取得も終了もできない</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 116" role="img" aria-label="修正後。購読は 12 本までにし、4 本を残す">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="api"><rect class="tint" x="10" y="34" width="100" height="44" rx="4"/><text x="60" y="60.5" text-anchor="middle" class="t-b">購読 12 本</text></g>
+        <path class="ln" d="M110,56 H126" marker-end="url(#ah)"/>
+        <g class="api"><rect class="tint" x="130" y="34" width="100" height="44" rx="4"/><text x="180" y="60.5" text-anchor="middle" class="t-b">残り 4 本</text></g>
+        <path class="ln" d="M230,56 H246" marker-end="url(#ah)"/>
+        <g class="api"><rect class="tint" x="250" y="34" width="100" height="44" rx="4"/><text x="300" y="60.5" text-anchor="middle" class="t-b">終了できる</text></g>
+        <text x="180" y="100" text-anchor="middle" class="t-s">13 本目の購読は断る</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-vm" id="b-cancel">
+    <h3>保存を取り消した VM を、電源ボタンを押さずに終える</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">ba4eba2</span></span><span>Backlog #239</span><span>S-L1、VMM のソケットの設計 8.1</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>動いている VM の保存中にシグナルを受けると、ゲストに電源断を頼まずに VM を終えていた。まだ書き出していないデータが失われる。</dd>
+      <dt>原因</dt><dd>保存を取り消す処理が、「ゲストは一時停止中」と答えていた。実際には、保存の前に動いていたゲストは、取り消しの後にまた動く。</dd>
+      <dt>修正</dt><dd>取り消した後もゲストが動く操作を区別し、電源ボタンを押して待つ。装置を動かし始めた再開も、取り消せないものとして扱う。</dd>
+      <dt>あわせて直した点</dt><dd><code>request_id</code> の記録が一杯のとき、一時停止した VM を再開できないことがあった。64 個のうち 8 個を <code>Resume</code> のために残す。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 116" role="img" aria-label="修正前。保存を取り消した後、一時停止中とみなしてすぐ終える">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="save"><rect class="tint" x="10" y="34" width="100" height="44" rx="4"/><text x="60" y="60.5" text-anchor="middle" class="t-b">保存中</text></g>
+        <path class="ln" d="M110,56 H126" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="130" y="34" width="100" height="44" rx="4"/><text x="180" y="60.5" text-anchor="middle" class="t-b">取り消す</text></g>
+        <path class="ln-bug" d="M230,56 H246" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="250" y="34" width="100" height="44" rx="4"/><text x="300" y="60.5" text-anchor="middle" class="t-b">すぐ終える</text></g>
+        <text x="180" y="100" text-anchor="middle" class="t-s">ゲストが動くのに、一時停止中とみなす</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 116" role="img" aria-label="修正後。保存を取り消した後、電源ボタンを押して待つ">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="save"><rect class="tint" x="10" y="34" width="100" height="44" rx="4"/><text x="60" y="60.5" text-anchor="middle" class="t-b">保存中</text></g>
+        <path class="ln" d="M110,56 H126" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="130" y="34" width="100" height="44" rx="4"/><text x="180" y="60.5" text-anchor="middle" class="t-b">取り消す</text></g>
+        <path class="ln" d="M230,56 H246" marker-end="url(#ah)"/>
+        <g class="irq"><rect class="tint" x="250" y="34" width="100" height="44" rx="4"/><text x="300" y="60.5" text-anchor="middle" class="t-b">電源ボタン</text></g>
+        <text x="180" y="100" text-anchor="middle" class="t-s">ゲストが自分で電源を切るのを待つ</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
   <article class="entry bug c-base" id="b-minor">
     <h3>そのほかの修正</h3>
     <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">22feee3</span>、<span class="hash">65002e5</span>、<span class="hash">1f85d96</span>、<span class="hash">ef22c98</span>、<span class="hash">b9827b6</span>、<span class="hash">240f417</span>、<span class="hash">fe07f56</span></span><span>Backlog #154、#166、#183、#196、#197、#216、#221</span></p>
@@ -742,7 +855,7 @@
 
   <h2>この日のコミット</h2>
   <details class="commits">
-    <summary>93 件の一覧（時刻は日本時間）</summary>
+    <summary>103 件の一覧（時刻は日本時間）</summary>
     <ol>
       <li><span class="hash">6ee1c72</span><span class="time">00:01</span><span>UEFI の保存と復元に必要な項目を追加（#178）</span></li>
       <li><span class="hash">be7c53c</span><span class="time">00:01</span><span>UEFI の範囲のレビューの指摘を反映（#178）</span></li>
@@ -836,7 +949,17 @@
       <li><span class="hash">858afae</span><span class="time">20:37</span><span>貼り付けがゲストに届く問題を修正（#237）</span></li>
       <li><span class="hash">8afa027</span><span class="time">20:37</span><span>割り込みの原因が替わったときも出し直す（#238）</span></li>
       <li><span class="hash">57fde77</span><span class="time">20:59</span><span>テスト用の VM に <code>stty</code> を入れる</span></li>
+      <li><span class="hash">ba4eba2</span><span class="time">21:51</span><span>保存と再開の取り消しの後も動くゲストを正しく扱う（#239）</span></li>
       <li><span class="hash">211ec27</span><span class="time">21:52</span><span>NIC の状態の保存と復元（#85）</span></li>
+      <li><span class="hash">8b5d7e7</span><span class="time">22:01</span><span>長く続く接続を 12 本までにする（#235）</span></li>
+      <li><span class="hash">c2ab69c</span><span class="time">22:03</span><span>復元する VM の時計を実時刻まで進める（#75）</span></li>
+      <li><span class="hash">45f7ccf</span><span class="time">22:37</span><span>時計を進める復元の決まりを仕様書に記載（#75）</span></li>
+      <li><span class="hash">21944f4</span><span class="time">22:44</span><span>時計を進める復元の測定結果を設計案に記載（#75）</span></li>
+      <li><span class="hash">fbc6227</span><span class="time">22:52</span><span>残りが 0 の周期タイマーの位相を修正（#75）</span></li>
+      <li><span class="hash">96a6ee7</span><span class="time">23:02</span><span>壊れた時計のデータを拒否するテスト（#75）</span></li>
+      <li><span class="hash">4c4f9e3</span><span class="time">23:19</span><span>復元のたびに VM Generation ID を新しくする（#78）</span></li>
+      <li><span class="hash">1d63280</span><span class="time">23:29</span><span>値の変更とリセットが重なっても知らせる（#78）</span></li>
+      <li><span class="hash">d852f9f</span><span class="time">23:33</span><span>知らせるのが vCPU の開始より先であることをテスト（#78）</span></li>
     </ol>
   </details>
 

@@ -1,25 +1,25 @@
 // collect.py stats が書き出す。手で編集しない
 window.HISTORY_STATS = {
- "generatedAt": "2026-12-27 00:05",
- "head": "211ec27",
+ "generatedAt": "2026-12-28 00:03",
+ "head": "0fd7246",
  "firstDay": "2026-12-24",
- "lastDay": "2026-12-26",
- "commits": 267,
- "activeDays": 3,
+ "lastDay": "2026-12-27",
+ "commits": 346,
+ "activeDays": 4,
  "tags": {
   "ci": {
-   "count": 17,
-   "last": "ci-pass-20261226-ef22c98"
+   "count": 36,
+   "last": "ci-pass-20261227-f6da69e"
   }
  },
  "now": {
-  "rust": 76499,
-  "rustTest": 60362,
-  "doc": 8096,
-  "lines": 144957,
-  "files": 293,
-  "modules": 194,
-  "tests": 1716
+  "rust": 90857,
+  "rustTest": 79342,
+  "doc": 9521,
+  "lines": 179720,
+  "files": 338,
+  "modules": 217,
+  "tests": 2111
  },
  "backlog": {
   "story": {
@@ -28,16 +28,16 @@ window.HISTORY_STATS = {
    "ready": 2
   },
   "task": {
-   "done": 89,
+   "done": 104,
    "dropped": 2,
-   "ready": 16,
-   "in-progress": 2,
-   "backlog": 15
+   "in-progress": 4,
+   "backlog": 15,
+   "ready": 8
   },
   "bug": {
-   "done": 100,
+   "done": 132,
    "ready": 5,
-   "backlog": 1,
+   "backlog": 3,
    "in-progress": 2
   }
  },
@@ -70,16 +70,29 @@ window.HISTORY_STATS = {
   },
   {
    "date": "2026-12-26",
-   "commits": 93,
-   "cumCommits": 267,
+   "commits": 103,
+   "cumCommits": 277,
    "backlogDone": 189,
    "bugsFixed": 36,
-   "rust": 76499,
-   "rustTest": 60362,
-   "doc": 8096,
-   "lines": 144957,
-   "files": 293,
-   "modules": 194
+   "rust": 77481,
+   "rustTest": 62661,
+   "doc": 8188,
+   "lines": 148330,
+   "files": 298,
+   "modules": 195
+  },
+  {
+   "date": "2026-12-27",
+   "commits": 69,
+   "cumCommits": 346,
+   "backlogDone": 236,
+   "bugsFixed": 32,
+   "rust": 90857,
+   "rustTest": 79342,
+   "doc": 9521,
+   "lines": 179720,
+   "files": 338,
+   "modules": 217
   }
  ]
 };

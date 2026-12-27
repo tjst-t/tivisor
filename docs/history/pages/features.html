@@ -65,7 +65,7 @@
   <header>
     <div class="top-head">
       <h1>いま持っている機能</h1>
-      <div class="asof">基準 2026-12-26<br>main の <span class="hash">211ec27</span></div>
+      <div class="asof">基準 2026-12-27<br>main の <span class="hash">0fd7246</span></div>
     </div>
     <p class="lede">コードに入っている機能を領域ごとに並べた。実装の有無は、仕様書ではなくコードを読んで確認した。コマンドからは使えず、ライブラリだけにある機能も含む。</p>
 
@@ -133,6 +133,12 @@
         <p class="rest">残り：外側からかける制限（専用の起動用の部品）。</p>
         <ul class="keys"><li><code>--isolation</code></li><li><code>Landlock</code></li><li><code>seccomp</code></li></ul>
         <p class="fref">D-35、D-41〜D-43・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a></p>
+      </article>
+      <article class="feat">
+        <h3>systemd の設定例</h3>
+        <p>VM ごとに別のユーザーで動かし、使える装置、書き込める場所、メモリ、CPU を制限するサービスの例。保存した VM がある間は、普通の起動を断る。</p>
+        <ul class="keys"><li><code>tivisor@.service</code></li><li><code>tivisor-restore@.service</code></li><li><code>docs/systemd.md</code></li></ul>
+        <p class="fref">隔離の設計 5.1・<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
     </div>
   </section>
@@ -208,14 +214,13 @@
       </article>
       <article class="feat">
         <h3>管理側へのイベント</h3>
-        <p>VM の開始、停止、リセット、見えない BAR、終わらない I/O、装置とディスクの故障、2 MiB ページの不足などを、呼び出し側の関数に知らせる。管理 API の購読にも使う。繰り返し起こせるものは、間隔を空ける。</p>
+        <p>VM の開始、停止、リセット、見えない BAR、終わらない I/O、装置とディスクの故障、長い停止、2 MiB ページの不足などを、呼び出し側の関数に知らせる。管理 API の購読にも使う。繰り返し起こせるものは、間隔を空ける。</p>
         <ul class="keys"><li><code>Event</code></li></ul>
         <p class="fref">D-9、D-37・<a data-day="2026-12-24">2026-12-24</a></p>
       </article>
-      <article class="feat partial">
-        <h3>シリアル（COM1）<span class="badge">一部</span></h3>
-        <p>16550A の送受信に対応する。ゲストが読まなくても VMM は待たず、メモリも増えない。受信の速さは 115,200 bps に制限する。</p>
-        <p class="rest">残り：コマンドからの入力。いまはライブラリからだけ送れる。</p>
+      <article class="feat">
+        <h3>シリアル（COM1）</h3>
+        <p>16550A の送受信に対応する。ゲストが読まなくても VMM は待たず、メモリも増えない。受信の速さは 115,200 bps に制限する。端末からは <code>tivisor console</code> で使う。</p>
         <ul class="keys"><li><code>Serial</code></li><li><code>SerialInput</code></li></ul>
         <p class="fref">S-Y1〜S-Y5・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-26">2026-12-26</a></p>
       </article>
@@ -277,17 +282,22 @@
         <p class="fref">S-T1、S-T2、S-L1・<a data-day="2026-12-25">2026-12-25</a></p>
       </article>
       <article class="feat">
+        <h3>時計を進める復元</h3>
+        <p>復元した VM の時計を、保存した時点から続けるか、実時刻まで進めるかを選ぶ。進める量と、保存の前に止まっていた時間の合計は、既定で 10 分まで。長く止まったゲストを動かすときは警告する。</p>
+        <ul class="keys"><li><code>--time real</code></li><li><code>--max-stopped-seconds</code></li><li><code>GuestTime</code></li></ul>
+        <p class="fref">S-T3・<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a></p>
+      </article>
+      <article class="feat">
         <h3>IOAPIC の状態の移動</h3>
         <p>IOAPIC の状態を取り出し、別の VM に設定する。ゲストが処理を終えた割り込みの通知が届いていなければ、LAPIC と照合して直す。</p>
         <ul class="keys"><li><code>StoppedInterrupts</code></li><li><code>IoapicState</code></li></ul>
         <p class="fref">S-L1、S-L2・<a data-day="2026-12-25">2026-12-25</a></p>
       </article>
-      <article class="feat partial">
-        <h3>VM Generation ID<span class="badge">一部</span></h3>
-        <p>VM を複製したか、以前の状態に戻したことを、ACPI の汎用イベントでゲストに知らせる。</p>
-        <p class="rest">残り：<code>Machine</code> と <code>tivisor run</code> への組み込み。</p>
-        <ul class="keys"><li><code>GenerationId</code></li><li><code>LinuxBoot::generation_id</code></li></ul>
-        <p class="fref">S-A7、S-L6・<a data-day="2026-12-25">2026-12-25</a></p>
+      <article class="feat">
+        <h3>VM Generation ID</h3>
+        <p>VM を複製したか、以前の状態に戻したことを、ACPI の汎用イベントでゲストに知らせる。復元のたびに新しい値にする。ゲストに <code>vmgenid</code> のドライバーが必要。</p>
+        <ul class="keys"><li><code>--generation-id</code></li><li><code>GenerationId</code></li><li><code>OnRestore</code></li></ul>
+        <p class="fref">S-A7、S-L6・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
     </div>
   </section>
@@ -307,9 +317,9 @@
       </article>
       <article class="feat">
         <h3>BAR の配置</h3>
-        <p>全装置のレジスターから、BAR の配置を毎回計算する。重なりや範囲外の BAR は見えなくし、管理側に知らせる。最初の番地も割り当て、収まらなければ起動を拒否する。</p>
-        <ul class="keys"><li><code>BarId</code></li><li><code>BarsDoNotFit</code></li></ul>
-        <p class="fref">S-E3〜S-E6、D-27・<a data-day="2026-12-24">2026-12-24</a></p>
+        <p>全装置のレジスターから、BAR の配置を毎回計算する。重なりや範囲外の BAR は見えなくし、管理側に知らせる。最初の番地も割り当て、収まらなければ起動を拒否する。UEFI では、ファームウェアが割り当てなかった BAR を知らせる。</p>
+        <ul class="keys"><li><code>BarId</code></li><li><code>BarsDoNotFit</code></li><li><code>BarsNotAssigned</code></li></ul>
+        <p class="fref">S-E3〜S-E6、S-F4、D-27・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
       <article class="feat">
         <h3>I/O の完了待ち</h3>
@@ -369,6 +379,12 @@
         <ul class="keys"><li><code>Nic::for_restore</code></li></ul>
         <p class="fref">S-J8、S-N7・<a data-day="2026-12-26">2026-12-26</a></p>
       </article>
+      <article class="feat">
+        <h3>ディスクの内容の比較</h3>
+        <p>保存したときに各ディスクの一部の CRC-32 を記録し、復元で違えば断る。最近書いた場所の近くを選ぶので、多くの取り違えが見つかる。すべての違いが見つかるわけではない。</p>
+        <ul class="keys"><li><code>NotRestored</code></li></ul>
+        <p class="fref">S-J9、D-46・<a data-day="2026-12-27">2026-12-27</a></p>
+      </article>
     </div>
   </section>
 
@@ -411,19 +427,17 @@
       <p>VM の保存と復元、同じ VM の二重の起動を防ぐ記録。</p>
     </div>
     <div class="feat-grid">
-      <article class="feat partial">
-        <h3>VM の保存<span class="badge">一部</span></h3>
-        <p>全 vCPU と装置を決まった順に止め、状態と RAM を 2 つのファイルに書く。書き込みできるディスクも永続化する。失敗か取り消しでは、VM を元の状態に戻す。</p>
-        <p class="rest">残り：コマンドと管理 API。UEFI から起動した VM の保存。</p>
-        <ul class="keys"><li><code>MachineHandle::save</code></li><li><code>MachineHandle::blockers</code></li></ul>
-        <p class="fref">S-L1・<a data-day="2026-12-26">2026-12-26</a></p>
+      <article class="feat">
+        <h3>VM の保存</h3>
+        <p>全 vCPU と装置を決まった順に止め、状態と RAM を 2 つのファイルに書く。書き込みできるディスクも永続化する。成功すると VM は一時停止のまま残り、失敗か取り消しでは元の状態に戻る。UEFI の VM にも使える。</p>
+        <ul class="keys"><li><code>tivisor save</code></li><li><code>--terminate</code></li><li><code>MachineHandle::save</code></li></ul>
+        <p class="fref">S-L1、VMM のソケット 10.2・<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
-      <article class="feat partial">
-        <h3>VM の復元<span class="badge">一部</span></h3>
-        <p>保存データから、別のプロセスで VM を作り直して続きを動かす。CPU の機能やディスクが合わなければ、ゲストを動かす前に拒否する。</p>
-        <p class="rest">残り：コマンド。UEFI から起動した VM の復元。</p>
-        <ul class="keys"><li><code>Machine::restore</code></li><li><code>SavedVm</code></li><li><code>VmNotRestored</code></li></ul>
-        <p class="fref">S-L2、S-L3、D-6・<a data-day="2026-12-26">2026-12-26</a></p>
+      <article class="feat">
+        <h3>VM の復元</h3>
+        <p>保存データから、別のプロセスで VM を作り直して続きを動かす。CPU の機能やディスクが合わなければ、ゲストを動かす前に拒否する。同じ保存データをまだ使えるかは、終了コードで分かる。</p>
+        <ul class="keys"><li><code>tivisor restore</code></li><li><code>Machine::restore</code></li><li><code>SavedVm</code></li></ul>
+        <p class="fref">S-L2、S-L3、D-6・<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
       <article class="feat">
         <h3>状態のファイル</h3>
@@ -437,11 +451,11 @@
         <p class="fref">保存データの形式 4 章・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a></p>
       </article>
       <article class="feat partial">
-        <h3>実行権と世代の記録<span class="badge">一部</span></h3>
-        <p>VM を動かしてよいホストと、使用中か停止かを記録する。ホスト 1 台用の実装では、動作中の VM と異常終了の跡を区別する。</p>
-        <p class="rest">残り：<code>tivisor</code> コマンドへの組み込みと、複数のホスト用の実装。</p>
-        <ul class="keys"><li><code>RecordStore</code></li><li><code>FileStore</code></li><li><code>Started</code></li></ul>
-        <p class="fref">S-R4、D-20・<a data-day="2026-12-25">2026-12-25</a></p>
+        <h3>実行権の記録<span class="badge">一部</span></h3>
+        <p>VM が使用中か停止か、最後の状態を持つ保存データはどれかを記録し、二重の起動と二重の復元を断る。使うときだけ引数で指定する。1 台のホストの中で有効。</p>
+        <p class="rest">残り：複数のホスト用の実装、UEFI 変数と TPM の世代の管理。</p>
+        <ul class="keys"><li><code>tivisor ownership create</code></li><li><code>--ownership</code></li><li><code>--ownership-claim</code></li></ul>
+        <p class="fref">S-R4、D-20・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
     </div>
   </section>
@@ -467,7 +481,7 @@
       </article>
       <article class="feat">
         <h3>ファームウェアのビルド</h3>
-        <p>バージョンを固定した公式のソースから、起動用のイメージを作る。イメージはリポジトリに入れない。</p>
+        <p>バージョンを固定した公式のソースから、起動用のイメージを作る。画面は 80×25 文字に固定する。イメージはリポジトリに入れない。</p>
         <ul class="keys"><li><code>scripts/build-firmware.sh</code></li></ul>
         <p class="fref">UEFI の設計 4.2・<a data-day="2026-12-26">2026-12-26</a></p>
       </article>
@@ -488,8 +502,8 @@
     <div class="feat-grid">
       <article class="feat partial">
         <h3>管理 API のソケット<span class="badge">一部</span></h3>
-        <p>VM ごとに 1 つの UNIX ソケットを開き、Varlink で応じる。同じユーザーと root だけが接続できる。遅い相手がいても、VM とほかの接続は待たない。</p>
-        <p class="rest">残り：保存、コンソール、起動した側からのソケットの受け渡し。</p>
+        <p>VM ごとに 1 つの UNIX ソケットを開き、Varlink で応じる。同じユーザーと root だけが接続できる。遅い相手がいても、VM とほかの接続は待たない。接続は 16 本までで、長く続くものは 12 本まで。</p>
+        <p class="rest">残り：起動した側からのソケットの受け渡し。</p>
         <ul class="keys"><li><code>--api</code></li></ul>
         <p class="fref">VMM のソケット 2〜4 章・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a></p>
       </article>
@@ -512,28 +526,33 @@
         <p class="fref">VMM のソケット 7 章・<a data-day="2026-12-26">2026-12-26</a></p>
       </article>
       <article class="feat">
+        <h3>保存のジョブ</h3>
+        <p>VM の保存を始め、進み具合と結果を調べ、取り消す。保存先のファイルは、クライアントが開いて記述子を渡す。</p>
+        <ul class="keys"><li><code>Save</code></li><li><code>GetJob</code></li><li><code>ListJobs</code></li><li><code>CancelJob</code></li></ul>
+        <p class="fref">VMM のソケット 6.5・<a data-day="2026-12-27">2026-12-27</a></p>
+      </article>
+      <article class="feat">
         <h3>VM の終了</h3>
-        <p>VM をすぐに終える。電源断、シグナル、API のどれで終わっても、同じ終了処理を 1 回だけ行う。</p>
-        <ul class="keys"><li><code>tivisor terminate</code></li><li><code>Terminate</code></li></ul>
-        <p class="fref">VMM のソケット 10.1・<a data-day="2026-12-26">2026-12-26</a></p>
+        <p>VM をすぐに終える。電源断、シグナル、API のどれで終わっても、同じ終了処理を 1 回だけ行う。保存の後に動いていないときだけ終えることもできる。</p>
+        <ul class="keys"><li><code>tivisor terminate</code></li><li><code>--unchanged-since</code></li><li><code>Terminate</code></li></ul>
+        <p class="fref">VMM のソケット 10.1・<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
       <article class="feat">
         <h3>JSON の読み書き</h3>
         <p>大きさ、深さ、要素の数の上限を確かめながら読む。知らない項目を見逃さない。外部のクレートは使わない。</p>
         <p class="fref">VMM のソケット 2.2・<a data-day="2026-12-25">2026-12-25</a></p>
       </article>
-      <article class="feat partial">
-        <h3>端末の部品<span class="badge">一部</span></h3>
-        <p>ゲストの出力から危険な制御文字を除き、終わるときに端末の設定を元に戻す。</p>
-        <p class="rest">残り：使うコマンド（<code>tivisor console</code>）。</p>
-        <ul class="keys"><li><code>Terminal</code></li><li><code>Filter</code></li><li><code>Keys</code></li></ul>
-        <p class="fref">シリアルコンソール 4〜6 章・<a data-day="2026-12-26">2026-12-26</a></p>
+      <article class="feat">
+        <h3>シリアルコンソール</h3>
+        <p>端末から VM のシリアルポートを操作する。ゲストの出力から危険な制御文字を除き、終わるときに端末の設定を元に戻す。使えるのは同時に 1 人で、引き継ぎもできる。</p>
+        <ul class="keys"><li><code>tivisor console</code></li><li><code>--take-over</code></li><li><code>OpenConsole</code></li></ul>
+        <p class="fref">シリアルコンソール、VMM のソケット 6.6・<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
     </div>
   </section>
 
   <h2 id="todo">これから</h2>
-  <p class="prose">VM を保存して復元するコマンド、シリアルコンソールのコマンド、UEFI 変数の保存、Secure Boot、TPM は未実装である。この先の順序と完了条件は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
+  <p class="prose">再起動しても残る UEFI 変数、Secure Boot、TPM は未実装である。この先の順序と完了条件は<a href="../../plan/index.html" target="_top">実装計画</a>にある。</p>
 </main>
 <script src="../assets/config.js"></script>
 <script src="../assets/page.js"></script>
