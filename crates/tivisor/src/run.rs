@@ -1224,19 +1224,28 @@ fn isolation_warnings(isolation: &Isolation, arguments: &Arguments) -> Vec<Strin
     warnings
 }
 
-/// cloud-init looks at the beginning of the UUID to find out whether it runs on Amazon EC2.
+/// cloud-init looks at the beginning of the UUID to find out whether it runs on Amazon EC2. It can
+/// also see the first three fields with their bytes in the other order, as the documentation of EC2
+/// says, so it accepts both.
 fn uuid_warning(arguments: &Arguments) -> Option<String> {
     // A restored VM keeps the one that it was started with.
     let VmSource::New(vm) = &arguments.source else {
         return None;
     };
     let uuid = vm.identity.uuid?.to_string();
-    uuid.starts_with("ec2").then(|| {
-        format!(
-            "warning: --uuid {uuid} begins with \"ec2\", so cloud-init in the guest can take the VM \
-             for one of Amazon EC2"
-        )
-    })
+    // The digits of the first byte and of the next one, if the first field is read from its end.
+    let is_reversed = uuid[6..8] == *"ec" && uuid[4..5] == *"2";
+    let reason = if uuid.starts_with("ec2") {
+        "begins with \"ec2\""
+    } else if is_reversed {
+        "begins with \"ec2\" if its bytes are read in the other order"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "warning: --uuid {uuid} {reason}, so cloud-init in the guest can take the VM for one of \
+         Amazon EC2"
+    ))
 }
 
 /// Starts the management API.
@@ -1870,8 +1879,24 @@ mod tests {
         };
         let text = warning("--uuid=EC2e1916-9099-7caf-fd21-012345abcdef").unwrap();
         assert!(text.starts_with("warning: --uuid ec2e1916-"), "{text}");
-        // The first bytes in the tables are EC 2E, but the number is another one.
-        assert_eq!(warning("--uuid=16192eec-9099-7caf-fd21-012345abcdef"), None);
+        assert!(text.contains("begins with \"ec2\", so"), "{text}");
+        // The example of the documentation of EC2, and the shortest reason.
+        for uuid in [
+            "45E12AEC-DCD1-B213-94ED-012345ABCDEF",
+            "000020ec-0000-0000-0000-000000000000",
+        ] {
+            let text = warning(&format!("--uuid={uuid}")).unwrap();
+            assert!(text.contains("in the other order, so"), "{text}");
+        }
+        for uuid in [
+            // Neither the digits nor the bytes, but the digits from the end.
+            "000002ce-0000-0000-0000-000000000000",
+            "000012ec-0000-0000-0000-000000000000",
+            "0ec20000-ec20-20ec-ec20-ec2000000000",
+            "e1450000-0000-0000-0000-0000000020ec",
+        ] {
+            assert_eq!(warning(&format!("--uuid={uuid}")), None, "{uuid}");
+        }
         assert_eq!(warning("--isolation=on"), None);
     }
 

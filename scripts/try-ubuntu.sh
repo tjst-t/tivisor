@@ -367,6 +367,10 @@ start)
         '' | 0* | *[!0-9]*) fail "not a positive number: '$number'" ;;
         esac
     done
+    memory=${2-2048}
+    # The shell cannot compare numbers of any length.
+    [ "$boot" = direct ] || [ ${#memory} -gt 3 ] || [ "$memory" -ge 256 ] ||
+        fail "UEFI needs at least 256 MiB of RAM"
     start "$boot" "${1-2}" "${2-2048}"
     ;;
 ssh)

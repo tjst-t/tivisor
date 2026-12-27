@@ -19,7 +19,11 @@ const WATCH: Duration = Duration::from_secs(2);
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The threads of the vCPUs, in the order of the IDs.
-pub struct Threads(Vec<libc::pid_t>);
+pub struct Threads {
+    /// The directory of their process in `/proc`.
+    process: String,
+    ids: Vec<libc::pid_t>,
+}
 
 /// What the host says about one thread.
 #[derive(Debug, Clone, Copy, Default)]
@@ -36,8 +40,8 @@ struct Usage {
 
 impl Usage {
     /// Zeros if the thread has ended.
-    fn of(thread: libc::pid_t) -> Self {
-        let read = |file| fs::read_to_string(format!("/proc/self/task/{thread}/{file}"));
+    fn of(process: &str, thread: libc::pid_t) -> Self {
+        let read = |file| fs::read_to_string(format!("/proc/{process}/task/{thread}/{file}"));
         let numbers = read("schedstat").unwrap_or_default();
         let mut numbers = numbers.split_whitespace().map(|n| n.parse().unwrap_or(0));
         let mut next = || numbers.next().unwrap_or(0);
@@ -57,10 +61,10 @@ impl Usage {
 }
 
 /// Whether a thread is in `KVM_RUN`, and the function of the kernel that waits.
-fn place(thread: libc::pid_t) -> (bool, String) {
+fn place(process: &str, thread: libc::pid_t) -> (bool, String) {
     /// The number of `ioctl`, and `KVM_RUN` as the kernel prints it.
     const KVM_RUN: (&str, &str) = ("16", "0xae80");
-    let read = |file| fs::read_to_string(format!("/proc/self/task/{thread}/{file}"));
+    let read = |file| fs::read_to_string(format!("/proc/{process}/task/{thread}/{file}"));
     let call = read("syscall").unwrap_or_default();
     let mut call = call.split_whitespace();
     let is_in_kvm_run = (call.next(), call.nth(1)) == (Some(KVM_RUN.0), Some(KVM_RUN.1));
@@ -228,7 +232,7 @@ pub fn run_or_fail<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) 
         // The test may have failed already.
         let _ = sender.send(run());
     });
-    let watched = Threads(vec![thread.recv().unwrap()]);
+    let watched = Threads::of([thread.recv().unwrap()]);
     let mut patience = Patience::new(&watched, TIMEOUT);
     loop {
         match result.recv_timeout(Duration::from_millis(100)) {
@@ -244,7 +248,27 @@ pub fn run_or_fail<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) 
 impl Threads {
     /// Of this process. They may have ended.
     pub fn of(ids: impl IntoIterator<Item = libc::pid_t>) -> Self {
-        Self(ids.into_iter().collect())
+        Self {
+            process: "self".into(),
+            ids: ids.into_iter().collect(),
+        }
+    }
+
+    /// The vCPUs that another process has now. There are none before it creates its VM, and after
+    /// a restart of the guest, they are others. This is for [`Patience`]. [`Self::watch`] cannot
+    /// see whether they are in `KVM_RUN` if that process does not let others look into it.
+    pub fn vcpus_of(process: u32) -> Self {
+        let threads = fs::read_dir(format!("/proc/{process}/task"));
+        let ids = threads.into_iter().flatten().filter_map(|thread| {
+            let thread = thread.ok()?;
+            let name = fs::read_to_string(thread.path().join("comm")).ok()?;
+            let id = thread.file_name().to_str()?.parse().ok()?;
+            name.starts_with("vcpu-").then_some(id)
+        });
+        Self {
+            process: process.to_string(),
+            ids: ids.collect(),
+        }
     }
 
     /// All of this process except for the one that calls this. That one looks for something again
@@ -254,19 +278,24 @@ impl Threads {
         let own = unsafe { libc::gettid() };
         let threads = fs::read_dir("/proc/self/task").unwrap();
         let ids = threads.filter_map(|thread| thread.ok()?.file_name().to_str()?.parse().ok());
-        Self(ids.filter(|&id| id != own).collect())
+        Self::of(ids.filter(|&id| id != own))
     }
 
     /// The vCPUs must be paused or not have been started yet.
     pub fn new(threads: &mut VcpuThreads) -> Self {
         let paused = threads.pause(TIMEOUT).unwrap();
         // SAFETY: this call has no preconditions.
-        Self(paused.on_each(|_| unsafe { libc::gettid() }).unwrap())
+        Self::of(paused.on_each(|_| unsafe { libc::gettid() }).unwrap())
+    }
+
+    fn usage(&self) -> Vec<Usage> {
+        let usage = |&thread| Usage::of(&self.process, thread);
+        self.ids.iter().map(usage).collect()
     }
 
     /// The time, and how long the threads have run and waited for a CPU.
     fn total(&self) -> (Instant, Duration, Duration) {
-        let usage: Vec<_> = self.0.iter().map(|&t| Usage::of(t)).collect();
+        let usage = self.usage();
         (
             Instant::now(),
             usage.iter().map(|u| u.ran).sum(),
@@ -277,10 +306,9 @@ impl Threads {
     /// Writes one line for each vCPU, without disturbing it. Returns which of them were asleep all
     /// the time, and are in `KVM_RUN`.
     pub fn watch(&self, time: Duration, text: &mut String) -> Vec<bool> {
-        let read = || -> Vec<_> { self.0.iter().map(|&t| Usage::of(t)).collect() };
-        let (before, start) = (read(), Instant::now());
+        let (before, start) = (self.usage(), Instant::now());
         thread::sleep(time);
-        let after = read();
+        let after = self.usage();
         let _ = writeln!(
             text,
             "threads during {:?}; load: {}",
@@ -291,7 +319,7 @@ impl Threads {
         );
         let mut asleep = Vec::new();
         for (id, (a, b)) in before.iter().zip(&after).enumerate() {
-            let (is_in_kvm_run, function) = place(self.0[id]);
+            let (is_in_kvm_run, function) = place(&self.process, self.ids[id]);
             let did_nothing =
                 (a.state, b.state) == ('S', 'S') && (a.ran, a.slices) == (b.ran, b.slices);
             asleep.push(is_in_kvm_run && did_nothing);

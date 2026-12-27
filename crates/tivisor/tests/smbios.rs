@@ -4,7 +4,8 @@ use std::arch::x86_64::__cpuid;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ mod stuck;
 mod uefi;
 use boot::{READY, cpio, elf, kernel, program_output};
 use directory::Directory;
+use stuck::{Patience, Threads};
 use uefi::{Running, disk, firmware};
 
 /// Limit for everything that must finish.
@@ -306,7 +308,8 @@ fn linux_finds_no_identity_if_there_is_none() {
     check_tables(&direct, &from_firmware);
 }
 
-/// The output of the command until the guest has shown the files. Then the process is killed.
+/// The output of the command until the guest has shown the files. Then the process is killed. As in
+/// the other tests, only a guest that has CPUs and does not get further fails the test.
 fn output_until_ready(command: &mut Command) -> String {
     let mut process = command.spawn().unwrap();
     let mut stdout = process.stdout.take().unwrap();
@@ -324,12 +327,32 @@ fn output_until_ready(command: &mut Command) -> String {
             }
         }
     });
+    let id = process.id();
+    let mut threads = Threads::vcpus_of(id);
+    let mut patience = Patience::new(&threads, TIMEOUT);
+    let is_ready = loop {
+        match result.recv_timeout(Duration::from_millis(100)) {
+            Ok(()) => break true,
+            Err(RecvTimeoutError::Disconnected) => break false,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        // The process creates its vCPUs after a while. The time before that counts in full.
+        // `is_over` must come after `change`: it starts a new interval itself, and the threads
+        // would never be looked for again.
+        if patience.last.0.elapsed() >= Patience::INTERVAL {
+            let now = Threads::vcpus_of(id);
+            patience.change(&threads, &now);
+            threads = now;
+            if patience.is_over(&threads) {
+                break false;
+            }
+        }
+    };
     // If nothing comes, the end of the process ends the reading too.
-    let result = result.recv_timeout(TIMEOUT);
     process.kill().unwrap();
     process.wait().unwrap();
     let output = reading.join().unwrap();
-    assert!(result.is_ok(), "the guest is not ready: {output}");
+    assert!(is_ready, "the guest is not ready: {output}");
     output
 }
 
