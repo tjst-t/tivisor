@@ -1152,8 +1152,9 @@ fn a_reply_counts_although_the_command_was_stopped_for_a_long_time() {
     thread::sleep(Duration::from_millis(200));
     client.write_all(OPENED.as_bytes()).unwrap();
     client.write_all(b"\0").unwrap();
-    // Longer than the command waits.
-    thread::sleep(Duration::from_millis(10_500));
+    // Longer than the command waits, and than it reads after that. That time only begins when the
+    // command runs again.
+    thread::sleep(Duration::from_millis(12_500));
     console.signal(libc::SIGCONT);
     console.wait_for(WELCOME);
     console.type_keys(LEAVE);

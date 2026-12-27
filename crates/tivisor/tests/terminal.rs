@@ -521,21 +521,26 @@ mod scenario {
     /// The shell can have changed the screen, so it does not matter that the guest has not.
     pub fn after_a_stop_the_firmware_restarts_the_screen_again(shell: Shell) {
         shell.show();
-        let mut job = shell.start_until_open();
-        job.expect("size 50 200");
-        shell.type_keys(b"r");
-        job.expect("written");
-        shell.type_keys(b"r");
-        job.expect("nothing to write");
-        job.signal(libc::SIGTSTP);
-        assert_eq!(job.wait(), Change::Stopped(libc::SIGTSTP));
-        shell.give_terminal_to(job.group);
-        job.signal(libc::SIGCONT);
-        wait_until("raw again", || is_raw(&settings(&shell.tty)));
-        shell.type_keys(b"r");
-        job.expect("written");
-        shell.type_keys(b"\x1dq");
-        assert_eq!(job.wait(), Change::Exited(0));
+        // Only the first one lets the process prepare the terminal for the shell.
+        for signal in [libc::SIGTSTP, libc::SIGSTOP] {
+            let mut job = shell.start_until_open();
+            job.expect("size 50 200");
+            shell.type_keys(b"r");
+            job.expect("written");
+            shell.type_keys(b"r");
+            job.expect("nothing to write");
+            job.signal(signal);
+            assert_eq!(job.wait(), Change::Stopped(signal));
+            shell.take_terminal();
+            change(&shell.tty, &shell.before);
+            shell.give_terminal_to(job.group);
+            job.signal(libc::SIGCONT);
+            wait_until("raw again", || is_raw(&settings(&shell.tty)));
+            shell.type_keys(b"r");
+            job.expect("written");
+            shell.type_keys(b"\x1dq");
+            assert_eq!(job.wait(), Change::Exited(0));
+        }
     }
 
     pub fn a_job_that_was_stopped_at_once_takes_the_terminal_again(shell: Shell) {

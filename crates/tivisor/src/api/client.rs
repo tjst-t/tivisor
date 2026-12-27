@@ -25,8 +25,8 @@ pub use saving::{
 
 /// How long everything together can take. Only the events of a VM come later too.
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// How long reading what has already come can take after that. This only matters if the server
-/// continues to send.
+/// How long reading what has already come can take after that. This is only a precaution, for a server
+/// that continues to send: what is complete takes far less than this.
 const LATE_READING: Duration = Duration::from_secs(1);
 
 /// Why a client has no result.
