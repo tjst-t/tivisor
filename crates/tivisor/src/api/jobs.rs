@@ -16,6 +16,7 @@ use crate::blockers::Blocker;
 use crate::json::ValueWriter;
 use crate::pci::PartlyRecorded;
 use crate::save::{Progress, SavedMoment, Success};
+use crate::saved::SavedId;
 
 /// How many there can be, with those that have ended in the last minutes ([`KEPT`]).
 pub(super) const MAX_JOBS: usize = 16;
@@ -79,6 +80,7 @@ pub(super) enum Ended {
         disks_partly_recorded: Vec<PartlyRecorded>,
         /// Which VM was saved, and when. The number of the VM can be another one already.
         moment: SavedMoment,
+        id: SavedId,
     },
     Failed(JobError),
     /// Somebody has decided that, and nothing has failed.
@@ -91,6 +93,7 @@ impl From<Success> for Ended {
             disks_not_flushed: success.disks_not_flushed,
             disks_partly_recorded: success.disks_partly_recorded,
             moment: success.moment,
+            id: success.id,
         }
     }
 }
@@ -400,6 +403,15 @@ impl Jobs {
     /// The oldest one is the first.
     pub(super) fn all(&self) -> Vec<Job> {
         self.lock().jobs.clone()
+    }
+
+    /// The save that has succeeded last, and the ID of its data. It is never forgotten.
+    pub fn last_success(&self) -> Option<(SavedMoment, SavedId)> {
+        let state = self.lock();
+        state.jobs.iter().rev().find_map(|job| match &job.ended {
+            Some((Ended::Succeeded { moment, id, .. }, ..)) => Some((*moment, *id)),
+            _ => None,
+        })
     }
 
     /// The number of the one that is not finished.

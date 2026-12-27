@@ -333,6 +333,7 @@ fn run_vm(kernel: &OsString) -> u8 {
         source: new_vm(2, 64 << 20),
         allocation: RamAllocation::OnDemand,
         isolation: true,
+        ownership: None,
     })
 }
 

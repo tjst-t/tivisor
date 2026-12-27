@@ -61,6 +61,7 @@ fn process_with_a_disk() {
         source: new_vm(2, 256 << 20),
         allocation: RamAllocation::OnDemand,
         isolation: true,
+        ownership: None,
         nics: Vec::new(),
     });
     process::exit(code.into());

@@ -207,7 +207,8 @@ impl fmt::Display for Refusal {
             ),
             Self::NotLastState { last: Some(id), .. } => write!(
                 f,
-                "the last state of the VM is in other saved data: those with the ID {id}"
+                "the last state of the VM is in the saved data with the ID {id}, and its disks fit \
+                 to these"
             ),
             Self::NotLastState {
                 usage: Usage::InUse,
@@ -219,8 +220,8 @@ impl fmt::Display for Refusal {
             ),
             Self::NotLastState { .. } => write!(
                 f,
-                "these saved data do not have the last state of the VM: it was started after they \
-                 were saved"
+                "these saved data do not have the last state of the VM: it has run after they were \
+                 saved, or they have been used already, or they are from another VM"
             ),
             Self::UnknownDisks => {
                 write!(f, "it is not known whether the disks fit to the saved data")

@@ -188,6 +188,7 @@ pub(super) fn ended(result: Result<Saved, SaveError>, is_canceled: bool) -> Ende
                 disks_not_flushed: saved.disks_not_flushed,
                 disks_partly_recorded: saved.disks_partly_recorded,
                 moment: saved.moment,
+                id: saved.id,
             };
         }
         Err(error) => error,

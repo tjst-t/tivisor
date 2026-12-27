@@ -20,6 +20,7 @@ use crate::json::Value;
 use crate::machine::{Activity, LateAnswer, OperationError, VmState};
 use crate::pci::{PartlyRecorded, RecordedContent};
 use crate::save::{SaveError, Saved, SavedMoment, Success};
+use crate::saved::SavedId;
 use crate::saved::{RamFileError, SavedStateError};
 
 const SAVE: Question = Question::Save {
@@ -645,6 +646,7 @@ fn a_vm_that_was_saved_before_the_end_of_the_process_is_a_success() {
             let saved = saved_at(0, 7);
             assert!(progress.succeed(Success {
                 moment: saved.moment,
+                id: saved.id,
                 disks_not_flushed: vec![2],
                 disks_partly_recorded: Vec::new(),
             }));
@@ -690,6 +692,7 @@ fn a_defect_after_the_vm_was_saved_does_not_hide_the_success() {
         let disks_not_flushed = vec![2];
         assert!(progress.succeed(Success {
             moment,
+            id: SavedId([7; 16]),
             disks_not_flushed,
             disks_partly_recorded: Vec::new(),
         }));
@@ -914,6 +917,7 @@ fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
         disks_not_flushed: Vec::new(),
         disks_partly_recorded: Vec::new(),
         moment: SavedMoment::default(),
+        id: SavedId([7; 16]),
     };
     for number in 1..=MAX_JOBS as u64 {
         let job = jobs.begin("a", 1, 0, start).unwrap();
@@ -940,6 +944,8 @@ fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
     jobs.finish(job.number, ended(), 0, start + 100 * KEPT);
     assert!(jobs.has_room(start + 101 * KEPT));
     assert_eq!(numbers(&jobs), [job.number]);
+    // The ownership record needs it at the end of the VM, whenever that is.
+    assert!(jobs.last_success().is_some());
 }
 
 #[test]
@@ -1005,6 +1011,7 @@ fn the_list_of_the_largest_successes_fits() {
             disks_not_flushed: slots().collect(),
             disks_partly_recorded: partly.collect(),
             moment: SavedMoment::default(),
+            id: SavedId([7; 16]),
         };
         jobs.finish(job.unwrap().number, ended, 0, Instant::now());
     }

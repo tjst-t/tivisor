@@ -1,5 +1,8 @@
-//! SHA-256 (FIPS 180-4), for small inputs. It is not fast, and takes a time that depends only on the
-//! length.
+//! SHA-256 (FIPS 180-4), for small inputs. It is not fast.
+//!
+//! It is for names that are made from other values, and for finding differences that happen by
+//! accident. Do not use it as it is for anything that handles secrets, such as authentication with a
+//! key: that needs more than a hash, and nobody has checked this code against such attacks.
 
 /// The first 32 bits of the fractional parts of the cube roots of the first 64 primes.
 const K: [u32; 64] = [
@@ -103,24 +106,25 @@ mod tests {
         }
     }
 
-    /// Every length around the ends of the first blocks, with another program.
+    fn data(len: usize) -> Vec<u8> {
+        let byte = |i: usize| (i * 7 + (i >> 8) * 13 + (i >> 16) * 29 + 3) as u8;
+        (0..len).map(byte).collect()
+    }
+
+    /// Every length around the ends of the first blocks. The expected value is from `sha256sum`: the
+    /// hash of all these hashes, one after the other.
+    #[test]
+    fn every_length_is_right() {
+        let hashes: Vec<u8> = (0..=200).flat_map(|len| sha256(&data(len))).collect();
+        let expected = "3275febb4612d86d586eb9f11cd21e648a9fc7d95e0f6b8d362786e28c9c5b79";
+        assert_eq!(hex(&hashes), expected);
+    }
+
+    /// The expected value is from `sha256sum`.
     #[cfg(not(miri))]
     #[test]
-    fn another_program_has_the_same_results() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        for len in (0..=130).chain([1000]) {
-            let data: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
-            let mut child = Command::new("sha256sum")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(&data).unwrap();
-            let output = child.wait_with_output().unwrap();
-            let expected = String::from_utf8(output.stdout).unwrap();
-            assert_eq!(expected.split(' ').next(), Some(&*hex(&data)), "{len}");
-        }
+    fn a_large_input_is_right() {
+        let expected = "39d85df47b06d7d5e463079e74e5d480c8f55ab2830a1b7869b0050cd842bb25";
+        assert_eq!(hex(&data(5_000_001)), expected);
     }
 }

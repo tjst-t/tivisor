@@ -15,6 +15,7 @@ mod console;
 mod disk_file;
 mod nic;
 mod output;
+mod ownership_command;
 mod panics;
 mod preparation;
 mod run;
@@ -41,6 +42,9 @@ Commands:
   save     Save a running VM to files, for restore
   terminate
            End a running VM at once, like a power cut
+  ownership create DIR
+           Create the ownership record for a new VM, for the argument --ownership of run and
+           restore
   check    List the required host features and whether each one is available, and the CPU
            features that guests do not see
   help     Show this message
@@ -87,6 +91,19 @@ Arguments of run:
   --isolation on|off  Whether the process gives up access to the host before the VM starts
                       (optional). off is only for finding the reason of a problem, and
                       causes a warning. See the exit code 159.
+  --ownership DIR     The ownership record of the VM (optional). It refuses to run the same VM
+                      twice at the same time on this host, and to use the same saved VM twice.
+                      ownership create creates it, once for each VM. Only what uses this argument
+                      is protected, so give it to every run and restore of the VM. The host must
+                      support Landlock.
+  --ownership-claim continues|rolled-back|unknown
+                      What you know about the disks. It is necessary with --ownership.
+                      continues: they are as they were when the VM has ended the last time.
+                      rolled-back: you have set them back to an earlier moment, for example with a
+                      snapshot. unknown: you do not know that, or somebody else has restored them.
+                      The last two give the VM a new VM Generation ID. If the VM was saved
+                      when it ended last, use restore. run refuses then, except with rolled-back,
+                      which gives up the memory of the guest and this saved VM for ever.
 
 Only the standard streams stay open of what the process inherits, and what a FILE names as
 /dev/fd/N or /proc/self/fd/N, as shells do for <(command).
@@ -134,10 +151,16 @@ Arguments of restore, which begin with a directory:
                       random seeds, but only with the driver vmgenid, which some images do not have.
                       keep is only right if no other VM continues from the same saved data, now or
                       later.
+  --ownership DIR, --ownership-claim continues|rolled-back
+                      As for run. With continues, restore refuses a saved VM that does not have
+                      the last state of the VM, because the memory of the guest does not fit to
+                      disks that it has changed since. Set the disks back to the moment of the save
+                      before you use rolled-back. TiVisor cannot check whether you did that, and with
+                      other disks, the file systems of the guest can be destroyed.
 The number of vCPUs, the RAM, the firmware, the UUID and the serial number come from the saved VM.
 Everything else is as for run.
 Only one VM may continue from the same saved data, unless each has its own copy of the disks and
-another address in the network. The files contain all of the memory of the guest, also its keys and
+another address in the network. --ownership helps with that. The files contain all of the memory of the guest, also its keys and
 passwords, so nobody else should be able to read them.
 
 Arguments of status:
@@ -351,6 +374,21 @@ fn main() -> ExitCode {
         [cmd, rest @ ..] if client::Arguments::is_command(cmd) => {
             match client::Arguments::parse(cmd, rest) {
                 Ok(arguments) => return arguments.run(),
+                Err(e) => e,
+            }
+        }
+        [cmd, arg] if cmd == ownership_command::NAME && is_help(arg) => return print(USAGE),
+        [cmd, rest @ ..] if cmd == ownership_command::NAME => {
+            match ownership_command::parse(rest) {
+                Ok(directory) => {
+                    return match ownership_command::create(&directory) {
+                        Ok(()) => ExitCode::SUCCESS,
+                        Err(e) => {
+                            print_error(&format!("error: {e}"));
+                            ExitCode::FAILURE
+                        }
+                    };
+                }
                 Err(e) => e,
             }
         }

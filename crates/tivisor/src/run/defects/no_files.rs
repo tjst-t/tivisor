@@ -91,6 +91,7 @@ fn process_without_files() {
         // This also looks for the available memory.
         allocation: RamAllocation::Prepared,
         isolation: true,
+        ownership: None,
     };
     process::exit(exit_code_of(arguments).into());
 }

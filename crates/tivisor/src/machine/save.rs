@@ -302,6 +302,7 @@ impl<'a> Operation<'a> {
                 // waits for the result would throw the only data away.
                 if !progress.succeed(Success {
                     moment: vm.saved.moment,
+                    id: vm.saved.id,
                     disks_not_flushed: vm.saved.disks_not_flushed.clone(),
                     disks_partly_recorded: vm.saved.disks_partly_recorded.clone(),
                 }) {

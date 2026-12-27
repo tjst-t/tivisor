@@ -26,8 +26,10 @@ use tivisor::api::{Console, EndReason, Events, Jobs, Replies, SocketFile};
 use tivisor::isolation::IsolationStatus;
 use tivisor::machine::{ChangedSinceSave, End, MachineHandle};
 use tivisor::save::SavedMoment;
+use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
 
+use super::ownership::Ownership;
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
@@ -151,6 +153,8 @@ pub(super) struct Interruption {
     pub(super) cause: Option<Cause>,
     /// The messages already tell the reason.
     outcome: Option<Outcome>,
+    /// The last event, which waits for the ownership record.
+    end_event: Option<EndEvent>,
     /// One thread does what [`finish`] does.
     is_finishing: bool,
     /// The API wants the thread for signals to do that.
@@ -163,6 +167,9 @@ pub(super) struct Interruption {
     /// The clients of the API that use the serial port, if there is an API. Its locks can be taken
     /// with the one of this.
     pub(super) console: Option<Console>,
+    /// The record of the VM. The thread for signals keeps this until the process ends. Its lock can be
+    /// taken with the one of this.
+    pub(super) ownership: Ownership,
     /// The thread for signals, which never ends before the process.
     signals: Option<JoinHandle<()>>,
 }
@@ -181,14 +188,23 @@ impl Default for Interruption {
             request: None,
             cause: None,
             outcome: None,
+            end_event: None,
             is_finishing: false,
             is_finish_wanted: false,
             panicked: Arc::default(),
             replies: None,
             console: None,
+            ownership: Ownership::default(),
             signals: None,
         }
     }
+}
+
+/// What [`Events::add_end`] needs.
+struct EndEvent {
+    boot: u64,
+    reason: EndReason,
+    message: Option<String>,
 }
 
 /// The guest was asked to turn its power off.
@@ -247,23 +263,40 @@ impl Interruption {
     /// Decides how the process ends, unless that is already decided. Whoever calls this has told the
     /// user the reason if [`Self::is_over`] was false.
     ///
-    /// This also adds the last event. If the main thread panics after that, the event is not
+    /// This also adds the last event, but not before the ownership record says how the VM has ended:
+    /// whoever gets the event may start the VM again. [`Self::tell_end`] does it then. If the main thread panics after that, the event is not
     /// corrected, because nothing may follow the last one, and some clients have it already.
     pub(super) fn decide(&mut self, outcome: Outcome) {
         if self.is_over() && !self.has_panicked() {
             return;
         }
-        let (reason, message) = (outcome.reason, outcome.message.clone());
+        let boot = self.boot();
+        // The first event counts.
+        self.end_event.get_or_insert_with(|| EndEvent {
+            boot,
+            reason: outcome.reason,
+            message: outcome.message.clone(),
+        });
         self.outcome = Some(outcome);
-        // After the status tells it. Only the first one counts, and nothing follows it.
-        self.jobs.end(self.boot());
-        self.events.add_end(self.boot(), reason, message);
+        // After the status tells it. Nothing follows the last event.
+        self.jobs.end(boot);
+        if !self.ownership.is_in_use() {
+            self.tell_end();
+        }
         if let Some(console) = &self.console {
             console.end();
         }
     }
 
-    /// The same after the main thread has panicked. The user knows about the panic already, but not
+    /// Adds the last event if it is decided how the process ends. It is only added once.
+    fn tell_end(&self) {
+        if let Some(end) = &self.end_event {
+            let message = end.message.clone();
+            self.events.add_end(end.boot, end.reason, message);
+        }
+    }
+
+    /// The same as [`Self::decide`] after the main thread has panicked. The user knows about the panic already, but not
     /// what it means for the saved data.
     pub(super) fn decide_panicked(&mut self, messages: &Output) {
         if self.is_restored {
@@ -290,6 +323,25 @@ impl Interruption {
     fn boot(&self) -> u64 {
         let machine = self.machine.as_ref();
         machine.map_or(0, |machine| machine.reset_statistics().count)
+    }
+
+    /// The ID of the saved data that have the last state of the VM, if there are any. The VM has ended,
+    /// so it never continues after this. A save that still runs is canceled first, because its data
+    /// could become the last state too late.
+    pub(super) fn last_state(&self, machine: &MachineHandle) -> Option<SavedId> {
+        self.jobs.end(self.boot());
+        let (moment, id) = self.jobs.last_success()?;
+        machine.is_unchanged_since(moment).then_some(id)
+    }
+
+    /// After an error: whether it is certain that the VM has done nothing at all. If a guest or a
+    /// device may have done something, the user must not repeat a restore, and the ownership record
+    /// must not say the same as before.
+    pub(super) fn has_done_nothing(&self, machine: &MachineHandle) -> bool {
+        match self.is_restored {
+            true => machine.was_not_restored(),
+            false => !machine.has_started(),
+        }
     }
 
     /// Whether it is decided how the process ends. No VM may start then.
@@ -522,6 +574,10 @@ impl Interruption {
         messages: &Output,
     ) {
         if self.is_over() {
+            // The thread for signals has decided it while the main thread wrote the record.
+            if !self.ownership.is_in_use() {
+                self.tell_end();
+            }
             return;
         }
         let (outcome, end) = match result {
@@ -550,14 +606,7 @@ impl Interruption {
                     (outcome, end)
                 }
             },
-            // If it is not certain that the guest and the devices of a restored VM have done nothing,
-            // the user must not repeat it.
-            Err(e)
-                if match self.is_restored {
-                    true => machine.was_not_restored(),
-                    false => !machine.has_started(),
-                } =>
-            {
+            Err(e) if self.has_done_nothing(machine) => {
                 let e = match self.is_restored {
                     true => without_beginning(&e),
                     false => &e,
@@ -624,6 +673,8 @@ pub(super) fn finish(
         }
         #[cfg(test)]
         super::defects::finishes(messages);
+        // Nobody waits any longer for the record.
+        shared.tell_end();
         shared.replies.take()
     };
     let start = Instant::now();
@@ -670,6 +721,12 @@ pub(super) fn handle_signals(
             } else {
                 Some(signals.wait())
             };
+            let ownership = lock(&shared).ownership.clone();
+            let has_waited = signal.is_some() && ownership.is_ending();
+            if has_waited {
+                // Whoever learns how the VM has ended may start it again, so the record comes first.
+                ownership.wait();
+            }
             let ends_now = {
                 let mut shared = lock(&shared);
                 let ends_now = match signal {
@@ -688,6 +745,15 @@ pub(super) fn handle_signals(
             #[cfg(test)]
             if ends_now {
                 super::defects::before_end_by_signal();
+            }
+            if ends_now && !has_waited && ownership.is_in_use() {
+                // Nobody waits for the guest any more, but the main thread gets the time to write that
+                // the VM is stopped.
+                let machine = lock(&shared).machine.clone();
+                if let Some(machine) = machine {
+                    machine.end();
+                }
+                ownership.wait();
             }
             if ends_now
                 && let Some(code) = finish(&shared, socket.as_ref(), &messages, SIGNAL_TIMEOUT)

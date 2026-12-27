@@ -4,7 +4,7 @@ use std::ffi::CStr;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use std::{process, thread};
 use super::record::MAX_LEN;
 use super::{Record, RecordStore, ReplaceError, Revision, StoreError};
 use crate::open_file::{identity, status};
+use crate::seccomp::{Allowed, Argument};
 
 /// The record.
 const RECORD: &CStr = c"record";
@@ -50,6 +51,38 @@ impl FileStore {
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.directory.timeout = timeout;
         self
+    }
+
+    /// The same for all changes together, however often they are repeated.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.directory.deadline = Some(deadline);
+        self
+    }
+
+    /// The directory, for the restrictions of the process.
+    pub(crate) fn directory(&self) -> &File {
+        &self.directory.file
+    }
+
+    /// Also allows what reading and replacing the record needs, and giving the lock back. Everything
+    /// is relative to the directory that is open. The kernel follows names with `..` too, so this is
+    /// only for a process whose files are restricted in another way.
+    pub(crate) fn add_calls(directory: RawFd, allowed: &mut Allowed) {
+        let here = Argument::Is(0, directory as u32);
+        allowed.add(libc::SYS_openat, [here]);
+        allowed.add(
+            libc::SYS_renameat,
+            [here, Argument::Is(2, directory as u32)],
+        );
+        allowed.add(libc::SYS_unlinkat, [here, Argument::Is(2, 0)]);
+        for call in [
+            libc::SYS_fstat,
+            libc::SYS_pread64,
+            libc::SYS_flock,
+            libc::SYS_fsync,
+        ] {
+            allowed.add(call, []);
+        }
     }
 
     /// Fails if a process of this host runs the VM.
@@ -190,6 +223,8 @@ pub(super) struct Directory {
     file: File,
     /// How long a change waits for others.
     pub(super) timeout: Duration,
+    /// When no change waits any longer.
+    deadline: Option<Instant>,
 }
 
 impl Directory {
@@ -198,7 +233,11 @@ impl Directory {
         options.read(true).custom_flags(libc::O_DIRECTORY);
         let file = options.open(path)?;
         let timeout = TIMEOUT;
-        Ok(Self { file, timeout })
+        Ok(Self {
+            file,
+            timeout,
+            deadline: None,
+        })
     }
 
     /// Opens a file for this process only. Symbolic links are refused, and opening never waits.
@@ -227,7 +266,9 @@ impl Files for Directory {
                 Ok(lock) => return Ok(lock),
                 Err(file) => file,
             };
-            if start.elapsed() >= self.timeout {
+            let now = Instant::now();
+            let is_late = self.deadline.is_some_and(|deadline| now >= deadline);
+            if is_late || now.duration_since(start) >= self.timeout {
                 let text = "another change of the ownership record does not end";
                 return Err(io::Error::new(io::ErrorKind::TimedOut, text));
             }

@@ -152,6 +152,7 @@ pub struct Progress {
 #[derive(Debug, Clone)]
 pub(crate) struct Success {
     pub(crate) moment: SavedMoment,
+    pub(crate) id: SavedId,
     pub(crate) disks_not_flushed: Vec<u8>,
     pub(crate) disks_partly_recorded: Vec<PartlyRecorded>,
 }

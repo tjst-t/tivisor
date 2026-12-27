@@ -18,6 +18,7 @@ const NOTHING: Parts = Parts {
     restore: false,
     api: false,
     remove_socket: false,
+    ownership: None,
 };
 const EVERYTHING: Parts = Parts {
     disks: true,
@@ -25,6 +26,7 @@ const EVERYTHING: Parts = Parts {
     restore: true,
     api: true,
     remove_socket: true,
+    ownership: None,
 };
 
 /// The kernel uses the strictest list. So one of a thread that has more than the one of the
@@ -289,12 +291,60 @@ fn only_the_known_operations_are_permitted() {
 #[test]
 fn no_file_can_be_removed_without_landlock() {
     for (files, is_permitted) in [
-        (allowed_files(None), true),
+        (allowed_files(&Uses::default()), true),
         (Err(io::ErrorKind::Unsupported.into()), false),
     ] {
         let all = Restrictions::new(EVERYTHING, files);
         assert_eq!(all.calls.permits(libc::SYS_unlink, [0; 3]), is_permitted);
     }
+}
+
+/// With the record, a thread can open and replace files, but only in its directory. Names with `..`
+/// lead out of it, so this needs Landlock too.
+#[test]
+fn only_the_files_of_the_record_can_be_opened_and_only_with_landlock() {
+    const DIRECTORY: u64 = 7;
+    /// `AT_FDCWD`, as the C library passes it.
+    const ANYWHERE: u64 = -100_i64 as u64;
+    let parts = Parts {
+        ownership: Some(DIRECTORY as RawFd),
+        ..NOTHING
+    };
+    let calls = calls_of_the_process(parts);
+    let nothing = calls_of_the_process(NOTHING);
+    // Some of them get an error instead of a signal.
+    let permits = |list: &Allowed, call, arguments| {
+        list.action_of(call, arguments) == libc::SECCOMP_RET_ALLOW
+    };
+    for (call, arguments, is_permitted) in [
+        (libc::SYS_openat, [DIRECTORY, 1, 0, 0], true),
+        (libc::SYS_openat, [DIRECTORY + 1, 1, 0, 0], false),
+        (libc::SYS_openat, [ANYWHERE, 1, 0, 0], false),
+        (libc::SYS_renameat, [DIRECTORY, 1, DIRECTORY, 1], true),
+        (libc::SYS_renameat, [DIRECTORY, 1, ANYWHERE, 1], false),
+        (libc::SYS_renameat, [ANYWHERE, 1, DIRECTORY, 1], false),
+        (libc::SYS_unlinkat, [DIRECTORY, 1, 0, 0], true),
+        (libc::SYS_unlinkat, [ANYWHERE, 1, 0, 0], false),
+        (
+            libc::SYS_unlinkat,
+            [DIRECTORY, 1, libc::AT_REMOVEDIR as u64, 0],
+            false,
+        ),
+        (libc::SYS_fsync, [8, 0, 0, 0], true),
+        (libc::SYS_flock, [8, 0, 0, 0], true),
+        (libc::SYS_unlink, [1, 0, 0, 0], false),
+    ] {
+        assert_eq!(permits(&calls, call, arguments), is_permitted, "{call}");
+        // `fstat`, for example, has always been possible.
+        assert!(!permits(&nothing, call, arguments), "{call}");
+    }
+    assert_eq!(calls.missing(&nothing), [""; 0]);
+
+    let without = Restrictions::new(parts, Err(io::ErrorKind::Unsupported.into()));
+    let open = [DIRECTORY, 1, 0, 0];
+    assert!(!permits(&without.calls, libc::SYS_openat, open));
+    let with = Restrictions::new(parts, allowed_files(&Uses::default()));
+    assert!(permits(&with.calls, libc::SYS_openat, open));
 }
 
 /// Each part of a VM gets what it needs, and only if the VM has it.
@@ -437,7 +487,7 @@ fn a_thread_that_restricts_itself_also_uses_landlock() {
     };
     assert_eq!(open(Err(io::ErrorKind::Unsupported.into())), Ok(()));
     let refused = Err(io::ErrorKind::PermissionDenied);
-    assert_eq!(open(allowed_files(None)), refused);
+    assert_eq!(open(allowed_files(&Uses::default())), refused);
 }
 
 /// Without the list of system calls, which would refuse most of these before.
@@ -515,4 +565,52 @@ fn landlock_only_leaves_the_removal_of_files_in_one_directory() {
     let file = thread.join().unwrap();
     // Only for that thread.
     assert_eq!(fs::read(file).unwrap(), b"data and more");
+}
+
+/// This is the only limit for a thread that has been taken over: the names in the system calls are
+/// its own.
+#[test]
+fn landlock_only_leaves_regular_files_in_the_directory_of_the_record() {
+    let directory = Directory::for_sockets();
+    let (inside, outside) = (directory.0.join("inside"), directory.0.join("outside"));
+    for directory in [&inside, &outside] {
+        fs::create_dir_all(directory.join("empty")).unwrap();
+        fs::write(directory.join("file"), "data").unwrap();
+    }
+    let store = FileStore::open(&inside).unwrap();
+    let rules = allowed_files(&Uses {
+        ownership: Some(&store),
+        ..Uses::default()
+    });
+    let rules = rules.unwrap();
+    let thread = thread::spawn(move || {
+        seccomp::no_new_privileges().unwrap();
+        rules.apply().unwrap();
+        let (file, new) = (inside.join("file"), inside.join("new"));
+        fs::write(&new, "more").unwrap();
+        fs::rename(&new, &file).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"more");
+
+        let refused = |what: &str, result: io::Result<()>| {
+            let kind = result.map_err(|e| e.kind());
+            assert_eq!(kind, Err(io::ErrorKind::PermissionDenied), "{what}");
+        };
+        refused("list", fs::read_dir(&inside).map(drop));
+        refused("create a directory", fs::create_dir(&new));
+        refused("create a link", symlink("file", &new));
+        refused("create a socket", UnixListener::bind(&new).map(drop));
+        refused("remove a directory", fs::remove_dir(inside.join("empty")));
+        let other = inside.join("../outside/file");
+        refused("read another file", File::open(&other).map(drop));
+        let write = File::options().write(true).open(&other);
+        refused("write to another file", write.map(drop));
+        refused("remove another file", fs::remove_file(&other));
+        let new = inside.join("../outside/new");
+        refused("create another file", File::create_new(&new).map(drop));
+        refused("move the record away", fs::rename(&file, &new));
+        refused("replace it with another file", fs::rename(&other, &file));
+        fs::remove_file(&file).unwrap();
+        other
+    });
+    assert_eq!(fs::read(thread.join().unwrap()).unwrap(), b"data");
 }

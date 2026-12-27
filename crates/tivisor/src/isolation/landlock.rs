@@ -12,8 +12,14 @@ use super::check;
 /// The oldest version that knows everything below. The oldest supported kernel has a newer one.
 const ABI: libc::c_long = 5;
 
+/// `LANDLOCK_ACCESS_FS_WRITE_FILE`.
+const WRITE_FILE: u64 = 1 << 1;
+/// `LANDLOCK_ACCESS_FS_READ_FILE`.
+const READ_FILE: u64 = 1 << 2;
 /// `LANDLOCK_ACCESS_FS_REMOVE_FILE`.
 const REMOVE_FILE: u64 = 1 << 5;
+/// `LANDLOCK_ACCESS_FS_MAKE_REG`.
+const CREATE_FILE: u64 = 1 << 8;
 /// All of `LANDLOCK_ACCESS_FS_*` until this version: execute, write, read, list, remove and create
 /// files of every kind, link or rename them into another directory, change their size, and use the
 /// operations of devices.
@@ -75,6 +81,20 @@ impl Ruleset {
     /// Allows to remove files in this directory and below, but not directories. There is no rule
     /// for a single file.
     pub(super) fn allow_remove(&mut self, directory: &File) -> io::Result<()> {
+        self.allow(directory, REMOVE_FILE)
+    }
+
+    /// Allows to read, write, create, replace and remove regular files in this directory and below.
+    /// Anything else, for example a directory or a link, cannot be created, and nothing can be moved
+    /// into another directory.
+    pub(super) fn allow_replace(&mut self, directory: &File) -> io::Result<()> {
+        self.allow(
+            directory,
+            READ_FILE | WRITE_FILE | CREATE_FILE | REMOVE_FILE,
+        )
+    }
+
+    fn allow(&mut self, directory: &File, allowed: u64) -> io::Result<()> {
         /// `LANDLOCK_RULE_PATH_BENEATH`.
         const PATH_BENEATH: libc::c_int = 1;
         /// `struct landlock_path_beneath_attr`.
@@ -84,7 +104,7 @@ impl Ruleset {
             directory: i32,
         }
         let attributes = Attributes {
-            allowed: REMOVE_FILE,
+            allowed,
             directory: directory.as_raw_fd(),
         };
         // SAFETY: the kernel only reads the structure that belongs to this kind of rule.

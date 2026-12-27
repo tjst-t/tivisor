@@ -291,6 +291,7 @@ fn process_with_lists() {
         source: new_vm(2, 64 << 20),
         allocation: RamAllocation::OnDemand,
         isolation: before.is_isolated,
+        ownership: None,
         disks: Vec::new(),
         nics: Vec::new(),
         api: text(API).map(PathBuf::from),

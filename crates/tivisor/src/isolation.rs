@@ -6,7 +6,7 @@
 //!
 //! The threads share their memory. A guest that takes over one of them can therefore let the
 //! others make every call that is in their lists. So the border is what no thread can do: open or
-//! create a file, a process or a socket.
+//! create a file, a process or a socket. The only exception is the ownership record, if there is one.
 //!
 //! Most of these restrictions are only for one thread and those that it creates. The main thread
 //! needs files until all of them are open, but some threads must exist before that. So each of
@@ -21,10 +21,12 @@ pub(crate) mod tests;
 
 use std::cell::{Cell, RefCell};
 use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
 use crate::api::SocketFile;
 use crate::host::{CheckItem, Host};
+use crate::ownership::FileStore;
 use crate::seccomp::{self, Allowed, Argument};
 use landlock::Ruleset;
 
@@ -39,6 +41,9 @@ pub struct Uses<'a> {
     pub nics: bool,
     /// The VM comes from saved data.
     pub restore: bool,
+    /// The ownership record, which the main thread reads and replaces while the VM exists. This needs
+    /// a host that can restrict the files: see [`Isolation::landlock_error`].
+    pub ownership: Option<&'a FileStore>,
 }
 
 /// For which parts of a VM the process needs further system calls.
@@ -50,6 +55,8 @@ struct Parts {
     api: bool,
     /// Whether the file of the socket is removed at the end.
     remove_socket: bool,
+    /// The directory of the ownership record.
+    ownership: Option<RawFd>,
 }
 
 /// What is the same for all threads.
@@ -65,6 +72,8 @@ impl Restrictions {
     fn new(mut parts: Parts, files: io::Result<Ruleset>) -> Self {
         // Without the rules for the files, nothing limits which ones are removed.
         parts.remove_socket &= files.is_ok();
+        // The same for which ones are opened and replaced.
+        parts.ownership = parts.ownership.filter(|_| files.is_ok());
         let calls = calls_of_the_process(parts);
         Self { calls, files }
     }
@@ -222,7 +231,7 @@ impl Isolation {
     /// that after [`Self::restrict`].
     pub fn begin(uses: &Uses<'_>) -> io::Result<Self> {
         let files = match landlock::version() {
-            Ok(_) => Ok(allowed_files(uses.socket)?),
+            Ok(_) => Ok(allowed_files(uses)?),
             Err(e) => Err(e),
         };
         let parts = Parts {
@@ -231,6 +240,7 @@ impl Isolation {
             restore: uses.restore,
             api: uses.socket.is_some(),
             remove_socket: uses.socket.is_some(),
+            ownership: uses.ownership.map(|store| store.directory().as_raw_fd()),
         };
         let restrictions = Arc::new(Restrictions::new(parts, files));
         NEW_THREADS.set(NewThread::Everything(Arc::clone(&restrictions)));
@@ -287,7 +297,7 @@ impl Isolation {
     }
 
     /// Restricts this thread, and with it all that it creates. After this, nothing in the process
-    /// can open a file. All threads that exist already must have been created after
+    /// can open a file, except for those of [`Uses::ownership`]. All threads that exist already must have been created after
     /// [`Self::begin`], and must be restricted.
     ///
     /// `host` gets the file about the pages of this process. The order matters: with the
@@ -308,13 +318,17 @@ impl Isolation {
 }
 
 /// The rules for a host that supports them. An error is therefore not a reason to go on without.
-fn allowed_files(socket: Option<&SocketFile>) -> io::Result<Ruleset> {
+fn allowed_files(uses: &Uses<'_>) -> io::Result<Ruleset> {
     let mut files =
         Ruleset::new().map_err(failed("prepare the restriction of the files (Landlock)"))?;
-    if let Some(socket) = socket {
+    if let Some(socket) = uses.socket {
         let directory = socket.directory();
         let result = directory.and_then(|directory| files.allow_remove(&directory));
         result.map_err(failed("find the directory of the socket"))?;
+    }
+    if let Some(store) = uses.ownership {
+        let result = files.allow_replace(store.directory());
+        result.map_err(failed("allow the directory of the ownership record"))?;
     }
     Ok(files)
 }
@@ -508,6 +522,9 @@ fn calls_of_the_process(parts: Parts) -> Allowed {
     }
     if parts.remove_socket {
         SocketFile::allow_remove(&mut allowed);
+    }
+    if let Some(directory) = parts.ownership {
+        FileStore::add_calls(directory, &mut allowed);
     }
     for operation in OPERATIONS {
         allowed.add_operation(operation as libc::Ioctl);

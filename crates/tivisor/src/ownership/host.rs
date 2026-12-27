@@ -47,7 +47,8 @@ impl std::error::Error for HostIdError {}
 impl HostId {
     /// A name for this host that stays the same until somebody changes its machine ID.
     ///
-    /// Whoever has the name does not learn the machine ID. A copy of a host has the same one, as
+    /// Whoever has the name does not learn the machine ID, which is a random number of 128 bits. But
+    /// it can be guessed if it is not random, for example a fixed one in an image. A copy of a host has the same one, as
     /// long as nobody gives it another machine ID.
     pub fn of_this_host() -> Result<Self, HostIdError> {
         read(Path::new(MACHINE_ID))

@@ -517,6 +517,24 @@ fn a_change_does_not_wait_forever() {
     store.replace(None, &numbered(1)).unwrap();
 }
 
+#[test]
+fn a_deadline_ends_the_wait_earlier() {
+    let test = TestDirectory::new();
+    let directory = Directory::open(&test.0).unwrap();
+    let start = Instant::now();
+    let store = test.store().with_timeout(Duration::from_secs(60));
+    let store = store.with_deadline(start + Duration::from_millis(50));
+    let exclusive = directory.exclusive().unwrap();
+    for _ in 0..2 {
+        let result = store.replace(None, &numbered(1));
+        assert!(matches!(result, Err(ReplaceError::NotReplaced(_))));
+    }
+    assert!(start.elapsed() < Duration::from_secs(60));
+    // It still tries once after that.
+    drop(exclusive);
+    store.replace(None, &numbered(1)).unwrap();
+}
+
 /// Descriptors that cannot be written to a disk show that the right one is used, and that errors
 /// are not lost. They do not show what a loss of power does.
 #[test]

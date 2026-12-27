@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::mem::ManuallyDrop;
 use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -26,6 +27,7 @@ use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::{BootError, Kernel};
 use tivisor::machine::{BootSource, Config, Machine, MachineError, SavedVm};
 use tivisor::on_panic;
+use tivisor::ownership::RestoredFrom;
 use tivisor::serial::SerialInput;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
@@ -41,6 +43,7 @@ use crate::saved_files::{self, SavedFiles};
 use crate::signals::EndSignals;
 
 mod end;
+mod ownership;
 mod saved;
 mod status;
 use end::{Interruption, Outcome, handle_signals, lock, not_started};
@@ -88,6 +91,8 @@ pub struct Arguments {
     api: Option<PathBuf>,
     /// Whether the process restricts itself before it handles anything of the guest.
     isolation: bool,
+    /// Which record says whether the VM may start.
+    ownership: Option<ownership::Arguments>,
 }
 
 /// Where the VM comes from.
@@ -236,10 +241,10 @@ impl Arguments {
     /// Reads the arguments after the command. The error is a message for the user.
     pub fn parse(command: Command, arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 15;
-        const READ_ONLY_DISK: usize = 16;
-        const NIC: usize = 17;
-        const NAMES: [&str; 18] = [
+        const DISK: usize = 17;
+        const READ_ONLY_DISK: usize = 18;
+        const NIC: usize = 19;
+        const NAMES: [&str; 20] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -251,6 +256,8 @@ impl Arguments {
             "--system-serial-number",
             "--api",
             "--isolation",
+            "--ownership",
+            "--ownership-claim",
             "--max-memory-mib",
             "--time",
             "--max-stopped-seconds",
@@ -347,6 +354,8 @@ impl Arguments {
             serial_number,
             api,
             isolation,
+            ownership,
+            claim,
             max_memory,
             time,
             max_stopped,
@@ -388,6 +397,10 @@ impl Arguments {
                 })
             }
         };
+        let keeps_generation_id =
+            matches!(&source, VmSource::Saved(saved) if saved.keeps_generation_id);
+        let ownership =
+            ownership::Arguments::new(ownership, claim, is_restore, keeps_generation_id)?;
         let allocation = match allocation {
             None => RamAllocation::default(),
             Some(value) if value == "on-demand" => RamAllocation::OnDemand,
@@ -424,6 +437,7 @@ impl Arguments {
             nics,
             api: api.map(PathBuf::from),
             isolation,
+            ownership,
         })
     }
 
@@ -446,8 +460,11 @@ impl Arguments {
             Boot::SavedFirmware => (None, None),
         };
         let saved = self.saved().map(|saved| saved.directory.as_path());
+        let ownership = self.ownership.as_ref();
+        let ownership = ownership.map(|ownership| ownership.directory.as_path());
         let first = first.map(PathBuf::as_path);
-        first.into_iter().chain(initramfs).chain(disks).chain(saved)
+        let first = first.into_iter().chain(initramfs);
+        first.chain(disks).chain(saved).chain(ownership)
     }
 
     /// Finds these files. The error is a message for the user.
@@ -483,6 +500,7 @@ impl Arguments {
             },
             disks: disks.collect::<Result<_, _>>()?,
             inherited: Vec::new(),
+            ownership: None,
         })
     }
 }
@@ -553,6 +571,8 @@ struct Files {
     disks: Vec<ArgumentFile>,
     /// Descriptors that the paths need.
     inherited: Vec<OwnedFd>,
+    /// The record of the VM, which was opened earlier.
+    ownership: Option<ownership::Opened>,
 }
 
 /// [`Boot`] with the files of its paths.
@@ -859,7 +879,8 @@ impl Write for GuestOutput {
     }
 }
 
-/// Creates the VM. The error is a message for the user.
+/// Creates the VM, and decides with its record whether it may start. The error is a message for the
+/// user.
 fn create(
     arguments: &Arguments,
     files: Result<Files, String>,
@@ -868,7 +889,7 @@ fn create(
     backtraces: &Backtraces,
     interruption: &Mutex<Interruption>,
     isolation: &Isolation,
-) -> Result<Machine, String> {
+) -> Result<(Machine, Option<ownership::Ready>), String> {
     let mut host = Host::open().map_err(|e| describe_host(&e))?;
     let describe = |e: MachineError| describe(&e, arguments);
     // What this version does not know, for a new VM. A restored one has the features that it had.
@@ -902,7 +923,8 @@ fn create(
             }
         }
     };
-    let files = files?;
+    let mut files = files?;
+    let ownership = files.ownership.take();
     let saved_files = files.saved.as_ref().map(SavedFiles::open).transpose()?;
     let (disk_slots, nic_slots) = arguments
         .boot
@@ -930,18 +952,30 @@ fn create(
     defects::before_vm();
     // Whoever has started this command learns at once that the VM has failed.
     let failure_timeout = Duration::ZERO;
-    let (mut config, saved) = match &arguments.source {
+    // Decides whether the VM may start, before anything takes long.
+    let check = |restored| {
+        ownership
+            .map(|o| o.prepare(restored, &messages))
+            .transpose()
+    };
+    let (mut config, ready, saved) = match &arguments.source {
         VmSource::New(vm) => {
             let topology = Topology::one_package(vm.cpus);
             let mut config = Config::new(topology, vm.memory, boot?, failure_timeout);
             config.identity = vm.identity.clone();
-            (config, None)
+            let ready = check(None)?;
+            config.generation_id = ready.as_ref().map(ownership::Ready::generation_id);
+            (config, ready, None)
         }
         VmSource::Saved(saved) => {
             let (Some(files), Some(limit)) = (&saved_files, ram_limit) else {
                 unreachable!("a saved VM has files and a limit");
             };
             let state = saved::read_state(files, limit, &arguments.boot, &disk_slots, &nic_slots)?;
+            let ready = check(Some(RestoredFrom {
+                id: state.id,
+                keeps_generation_id: saved.keeps_generation_id,
+            }))?;
             // Only now, because a file that does not fit can mean that the limit is too small for the
             // VM. The state tells that better, but nothing may look at it before the restrictions.
             let boot = boot?;
@@ -953,7 +987,7 @@ fn create(
             let (topology, ram) = (configuration.topology, configuration.ram());
             lock(interruption).ram = ram;
             let config = Config::new(topology, ram, boot, failure_timeout);
-            (config, Some((saved, state, &files.ram)))
+            (config, ready, Some((saved, state, &files.ram)))
         }
     };
     config.ram_allocation = arguments.allocation;
@@ -997,7 +1031,10 @@ fn create(
             let saved = SavedVm {
                 state,
                 ram,
-                generation_id: saved.generation_id(),
+                generation_id: match &ready {
+                    Some(ready) => ready.on_restore(),
+                    None => saved.generation_id(),
+                },
                 waits: false,
                 time: saved.time,
             };
@@ -1008,7 +1045,7 @@ fn create(
     if let Some(unknown) = unknown {
         messages.message(&unknown);
     }
-    Ok(machine)
+    Ok((machine, ready))
 }
 
 /// Duplicates a standard stream. A write to the result has no buffer in this process.
@@ -1064,7 +1101,11 @@ fn create_socket(path: Option<&Path>) -> Result<Option<(UnixListener, SocketFile
 
 /// Lets all threads that are created from now on restrict themselves. The main thread does that later,
 /// see [`create`].
-fn begin_isolation(arguments: &Arguments, socket: Option<&SocketFile>) -> io::Result<Isolation> {
+fn begin_isolation(
+    arguments: &Arguments,
+    socket: Option<&SocketFile>,
+    ownership: Option<&ownership::Opened>,
+) -> io::Result<Isolation> {
     if !arguments.isolation {
         return Ok(Isolation::off());
     }
@@ -1073,6 +1114,7 @@ fn begin_isolation(arguments: &Arguments, socket: Option<&SocketFile>) -> io::Re
         disks: !arguments.disks.is_empty(),
         nics: !arguments.nics.is_empty(),
         restore: arguments.saved().is_some(),
+        ownership: ownership.map(ownership::Opened::store),
     })
 }
 
@@ -1144,6 +1186,12 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
         crate::print_error(&not_started(is_restored, &error.to_string()));
         EXIT_NOT_STARTED
     };
+    // Before anything that another process with the same VM could notice.
+    let ownership = arguments.ownership.as_ref();
+    let opened = match ownership.map(ownership::Arguments::open).transpose() {
+        Ok(opened) => opened,
+        Err(e) => return failed(&e),
+    };
     // Before there are threads. A signal waits until the file can be removed again.
     let (listener, socket) = match create_socket(arguments.api.as_deref()) {
         Ok(socket) => socket.unzip(),
@@ -1154,13 +1202,21 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
             socket.remove();
         }
     };
-    let isolation = match begin_isolation(arguments, socket.as_ref()) {
+    let isolation = match begin_isolation(arguments, socket.as_ref(), opened.as_ref()) {
         Ok(isolation) => isolation,
         Err(e) => {
             remove_socket();
             return failed(&e);
         }
     };
+    if let (Some(ownership), Some(e)) = (ownership, isolation.landlock_error()) {
+        remove_socket();
+        return failed(&ownership::needs_landlock(&ownership.directory, e));
+    }
+    let files = files.map(|mut files| {
+        files.ownership = opened;
+        files
+    });
     let start = || {
         let (stdout, stderr) = (duplicate(io::stdout())?, duplicate(io::stderr())?);
         // Otherwise each of them has lines of its own.
@@ -1240,7 +1296,9 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
     let has_panicked = catch_unwind(AssertUnwindSafe(run)).is_err();
     if has_panicked {
         // There is already a message.
-        lock(&interruption).decide_panicked(&messages);
+        let mut interruption = lock(&interruption);
+        interruption.ownership.give_up();
+        interruption.decide_panicked(&messages);
     }
     backtraces.finish(limit(panics::BACKTRACE_TIMEOUT));
     let socket = socket.filter(|_| isolation.main_can_remove_socket());
@@ -1266,7 +1324,7 @@ fn run_vm(
     interruption: &Arc<Mutex<Interruption>>,
     isolation: &Isolation,
 ) {
-    let mut machine = match create(
+    let (machine, ready) = match create(
         arguments,
         files,
         serial.clone(),
@@ -1275,7 +1333,7 @@ fn run_vm(
         interruption,
         isolation,
     ) {
-        Ok(machine) => machine,
+        Ok(created) => created,
         Err(e) => {
             // Together, so that a signal from now on does not change the result.
             let mut interruption = lock(interruption);
@@ -1286,8 +1344,11 @@ fn run_vm(
             return;
         }
     };
+    // This has the disks, which must stay locked until the process ends if anything can still use them,
+    // also after a panic.
+    let mut machine = ManuallyDrop::new(machine);
     let handle = machine.handle();
-    {
+    let ownership = {
         let mut interruption = lock(interruption);
         if interruption.is_over() {
             // Somebody did not want to wait for the VM.
@@ -1295,6 +1356,18 @@ fn run_vm(
         }
         interruption.machine = Some(handle.clone());
         interruption.asks_guest = arguments.disks.iter().any(|disk| !disk.read_only);
+        interruption.ownership.clone()
+    };
+    // Everything else that can fail before the VM runs is done.
+    if let Some(ready) = ready
+        && let Err(e) = ownership.begin(ready)
+    {
+        let mut interruption = lock(interruption);
+        if !interruption.is_over() {
+            messages.message(&not_started(interruption.is_restored, &e));
+            interruption.decide(Outcome::not_created(without_advice(&e)));
+        }
+        return;
     }
     #[cfg(test)]
     defects::before_start(interruption);
@@ -1307,6 +1380,25 @@ fn run_vm(
     defects::before_report();
     let jobs = lock(interruption).jobs.clone();
     end::wait_for_save(&jobs);
+    // Before anybody can learn that the VM has ended, and start it again.
+    let how = || {
+        let interruption = lock(interruption);
+        match &result {
+            Ok(_) => ownership::End::Stopped(interruption.last_state(&handle)),
+            Err(_) if interruption.has_done_nothing(&handle) => ownership::End::NotRun,
+            Err(_) => ownership::End::Failed,
+        }
+    };
+    let wait = |timeout| {
+        let result = machine.wait_until_unused(timeout);
+        result.map_err(|e| format!("something of the VM is left: {e}"))
+    };
+    ownership.end(wait, how, messages);
+    // Whoever learns that the VM has ended can use its disks, unless something of it is left. With a
+    // record, the process has waited for that. Without one, it does not: the end would take longer.
+    if machine.wait_until_unused(Duration::ZERO).is_ok() {
+        drop(ManuallyDrop::into_inner(machine));
+    }
     let patience = {
         let mut interruption = lock(interruption);
         // All of this is known before the wait for the output, during which the user can end
@@ -1441,6 +1533,13 @@ mod tests {
                 .map(|value| NicArgument::parse(value).unwrap())
                 .into(),
             api: Some("s".into()),
+            ownership: ownership::Arguments::new(
+                Some("o".into()),
+                Some("unknown".into()),
+                false,
+                false,
+            )
+            .unwrap(),
             isolation: false,
         };
         let result = parse(&[
@@ -1463,6 +1562,8 @@ mod tests {
             "a,02:00:00:00:00:02",
             "--api=s",
             "--isolation=off",
+            "--ownership-claim=unknown",
+            "--ownership=o",
             "--system-serial-number=a=b c",
             "--uuid",
             "01234567-89AB-CDEF-0123-456789ABCDEF",
@@ -1481,6 +1582,7 @@ mod tests {
         };
         assert_eq!(vm.identity, SystemIdentity::default());
         assert_eq!(result.api, None);
+        assert_eq!(result.ownership, None);
         assert!(result.isolation);
         let result = parse(&[
             "--firmware=f",
@@ -1514,6 +1616,10 @@ mod tests {
             keeps_generation_id: false,
         };
         assert_eq!(saved(result), expected);
+        let record = ["--ownership=o", "--ownership-claim=continues"];
+        let result = parse(&[&["d"], &record[..]].concat()).unwrap();
+        // So it cannot be a file that only this process has.
+        assert!(result.files().any(|file| file == Path::new("o")));
         // The saved data have the firmware.
         let result = parse(&["d"]).unwrap();
         let files: Vec<_> = result.files().collect();
@@ -1580,6 +1686,19 @@ mod tests {
             (
                 &["d", "--kernel=k", "--generation-id=1"],
                 "--generation-id is new or keep",
+            ),
+            (
+                &["d", "--ownership=o", "--ownership-claim=unknown"],
+                "restore has no --ownership-claim unknown",
+            ),
+            (
+                &[
+                    "d",
+                    "--ownership=o",
+                    "--ownership-claim=rolled-back",
+                    "--generation-id=keep",
+                ],
+                "--generation-id keep is only possible with --ownership-claim continues",
             ),
             (
                 &["d", "--kernel=k", "--max-stopped-seconds=1"],
@@ -1768,6 +1887,23 @@ mod tests {
             (
                 &["--system-serial-number="],
                 "--system-serial-number \"\": it must have 1 to 255 printable",
+            ),
+            (&["--ownership=o"], "--ownership needs --ownership-claim: "),
+            (
+                &["--ownership-claim=continues"],
+                "--ownership-claim needs --ownership",
+            ),
+            (
+                &["--ownership=", "--ownership-claim=continues"],
+                "--ownership needs the path of a directory",
+            ),
+            (
+                &["--ownership=o", "--ownership-claim=new"],
+                "--ownership-claim is continues, rolled-back or unknown, not \"new\"",
+            ),
+            (
+                &["--ownership=o", "--ownership=o"],
+                "--ownership is given twice",
             ),
             (&["--isolation=no"], "--isolation is on or off, not \"no\""),
         ] {

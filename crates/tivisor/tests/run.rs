@@ -2530,6 +2530,41 @@ fn a_host_without_landlock_only_causes_a_warning() {
     assert!(line.contains("Function not implemented"), "{line}");
 }
 
+/// Then nothing would limit which files the process opens and replaces while the guest runs.
+#[test]
+fn an_ownership_record_needs_landlock() {
+    let files = Directory::for_sockets();
+    let kernel = files.file("kernel", &bzimage(power_off()));
+    let (socket, record) = (files.0.join("api"), files.0.join("record"));
+    let output = tivisor(&["ownership", "create"])
+        .arg(&record)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let before = fs::read(record.join("record")).unwrap();
+    let start = |arguments: &[&str]| {
+        let mut command = run(&kernel, 1);
+        command.arg("--api").arg(&socket).args(arguments);
+        command.arg("--ownership").arg(&record);
+        command.arg("--ownership-claim=unknown");
+        refuse(&mut command, libc::SYS_landlock_create_ruleset, None);
+        Process::start(&mut command).finish()
+    };
+    let (code, output, errors) = start(&[]);
+    assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+    assert!(errors.contains("needs Landlock"), "{errors}");
+    assert!(errors.contains("Function not implemented"), "{errors}");
+    let hint =
+        "With --isolation off, the VM starts, but then nothing protects the files of the host";
+    assert!(errors.contains(hint), "{errors}");
+    assert!(!socket.exists());
+    assert_eq!(fs::read(record.join("record")).unwrap(), before);
+
+    let (code, _, errors) = start(&["--isolation=off"]);
+    assert_eq!(code, Some(0), "{errors}");
+    assert_ne!(fs::read(record.join("record")).unwrap(), before);
+}
+
 /// Only a host that does not support Landlock at all is a reason to go on without it.
 #[test]
 fn a_failure_of_landlock_is_an_error() {

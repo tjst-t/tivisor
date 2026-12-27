@@ -16,12 +16,16 @@ use tivisor::config_space::Decoding;
 use tivisor::devices::Health;
 use tivisor::linux::Kernel;
 use tivisor::machine::End;
+use tivisor::ownership::{
+    Contents, FileStore, Generations, HostId, Owner, Record, RecordStore, Usage,
+};
 use tivisor::pci::{
     FailureReporter, FlushCompletion, IoCompletion, PciFunction, Saveable, SlowOperations,
     StopCompletion,
 };
 use tivisor::range_map::AddressRange;
 use tivisor::save::{Progress, SaveFiles};
+use tivisor::saved::SavedId;
 use tivisor::virtio::{Disk, DiskOptions};
 
 use super::descriptors::send_descriptors;
@@ -40,7 +44,18 @@ const MOMENT: &str = "moment";
 const PATIENCE: &str = "patience";
 /// If this is there, the VM comes from it.
 const SAVED: &str = "saved";
+/// If this is there, it is the ownership record of the VM.
+const RECORD: &str = "record";
+/// If this is there, nobody waits long for the record.
+const GIVES_UP_RECORD_FILE: &str = "gives-up-record";
 
+/// The I/O of a device never ends if this is there.
+const KEEPS_IO_FILE: &str = "keeps-io";
+/// The thread that has the I/O of a device panics if this is there.
+const LOSES_IO_FILE: &str = "loses-io";
+
+static KEEPS_IO: AtomicBool = AtomicBool::new(false);
+static LOSES_IO: AtomicBool = AtomicBool::new(false);
 static SHARED: OnceLock<Arc<Mutex<Interruption>>> = OnceLock::new();
 static HAS_MANY_EVENTS: AtomicBool = AtomicBool::new(false);
 static WAITS_IN_RESET: AtomicBool = AtomicBool::new(false);
@@ -50,6 +65,8 @@ static SAVE_WAITS: AtomicBool = AtomicBool::new(false);
 static SAVE_HANGS: AtomicBool = AtomicBool::new(false);
 /// The main thread does not wait long for that.
 static GIVES_UP_SAVE: AtomicBool = AtomicBool::new(false);
+/// Nobody waits long for the record.
+static GIVES_UP_RECORD: AtomicBool = AtomicBool::new(false);
 /// The control thread stops when the VM is resumed.
 static CONTROL_WAITS: AtomicBool = AtomicBool::new(false);
 static CONTROL_STOPS: AtomicBool = AtomicBool::new(false);
@@ -132,7 +149,14 @@ impl PciFunction for Watched {
         self.0.bus_master_disabled(operations, io);
     }
     fn vm_ended(&self, operations: &mut SlowOperations, work: IoCompletion) {
-        self.0.vm_ended(operations, work);
+        if KEEPS_IO.load(Ordering::SeqCst) {
+            std::mem::forget(work);
+        } else if LOSES_IO.load(Ordering::SeqCst) {
+            // The panic would drop it like this.
+            drop(work);
+        } else {
+            self.0.vm_ended(operations, work);
+        }
     }
     fn apply_registers(
         &self,
@@ -188,6 +212,12 @@ pub(in crate::run) fn during_save(progress: &Progress, canceled: &dyn Fn() -> bo
 /// How long the main thread waits for the end of a save, if that is not as for everything else.
 pub(in crate::run) fn save_timeout() -> Option<Duration> {
     let gives_up = GIVES_UP_SAVE.load(Ordering::SeqCst);
+    gives_up.then_some(Duration::from_millis(100))
+}
+
+/// How long the process waits for the record, if that is not as for everything else.
+pub(in crate::run) fn record_timeout() -> Option<Duration> {
+    let gives_up = GIVES_UP_RECORD.load(Ordering::SeqCst);
     gives_up.then_some(Duration::from_millis(100))
 }
 
@@ -291,9 +321,52 @@ fn process_that_ends() {
         flag.store(true, Ordering::SeqCst);
     }
     REPORTS_PATIENCE.store(directory.join(PATIENCE).exists(), Ordering::SeqCst);
+    let gives_up = directory.join(GIVES_UP_RECORD_FILE).exists();
+    GIVES_UP_RECORD.store(gives_up, Ordering::SeqCst);
+    KEEPS_IO.store(directory.join(KEEPS_IO_FILE).exists(), Ordering::SeqCst);
+    LOSES_IO.store(directory.join(LOSES_IO_FILE).exists(), Ordering::SeqCst);
     // Without a VM, nothing else takes time before the end.
     SLOW_REPLY.store(moment.starts_with("Creating"), Ordering::SeqCst);
     run_process(&directory);
+}
+
+/// With a record, another VM can use the disks after the last event, but never if something of this
+/// one is left. Without one, nobody waits for that.
+#[test]
+fn the_disks_stay_locked_as_long_as_anything_can_use_them() {
+    for (left, has_record, is_locked) in [
+        (None, true, false),
+        (Some(KEEPS_IO_FILE), false, true),
+        (Some(KEEPS_IO_FILE), true, true),
+        (Some(LOSES_IO_FILE), false, true),
+        (Some(LOSES_IO_FILE), true, true),
+    ] {
+        let name = format!("disks-{left:?}-{has_record}").replace(['"', '(', ')'], "");
+        let files = Files::new(&name, &boot::bzimage(TurnsOff.code()));
+        files.add(MOMENT, format!("{Decided:?}").as_bytes());
+        if let Some(left) = left {
+            files.add(left, b"");
+        }
+        if has_record {
+            create_record(&files.0.join(RECORD), None);
+            if left.is_some() {
+                files.add(GIVES_UP_RECORD_FILE, b"");
+            }
+        }
+        let (_directory, socket) = add_socket(&files);
+        let (process, lines, _errors) = files.start_test(PROCESS, false);
+        // The process stops when it has told the end.
+        wait_for(&lines, MARK.trim_end());
+        wait_for_status(&socket, ENDED);
+        let disk = DiskArgument {
+            path: files.0.join("disk"),
+            read_only: false,
+        };
+        let error = disk.open(&disk.find().unwrap()).err();
+        assert_eq!(error.is_some(), is_locked, "{name}: {error:?}");
+        drop(process);
+        disk.open(&disk.find().unwrap()).unwrap();
+    }
 }
 
 #[test]
@@ -376,6 +449,7 @@ fn run_process(directory: &Path) -> ! {
         source: source(directory),
         allocation: RamAllocation::OnDemand,
         isolation: true,
+        ownership: ownership::Arguments::for_test(directory.join(RECORD)),
     });
     process::exit(code.into());
 }
@@ -589,6 +663,10 @@ impl Moment {
         )
     }
 
+    fn save_hangs(self) -> bool {
+        matches!(self, SaveHangs | SaveHangsAndNobodyGivesUp)
+    }
+
     fn has_disk(self) -> bool {
         matches!(
             self,
@@ -625,6 +703,8 @@ enum Step {
     Resume,
     /// Then the next VM runs.
     Reset,
+    /// The VM has ended, so nothing lets it run again.
+    CannotRun,
 }
 use Moment::{
     BeforeDevicesWithDisk, Creating, CreatingAndMainIsFirst, Decided, Ending, EndingAndMainIsFirst,
@@ -633,7 +713,9 @@ use Moment::{
     SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, StoppingForSave, TooLate,
     TooLateAndMainStops, TurnedOff,
 };
-use Step::{CancelJob, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel};
+use Step::{
+    CancelJob, CannotRun, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel,
+};
 
 /// The main thread or the one for signals ends the process.
 const EITHER: &str = "";
@@ -974,6 +1056,20 @@ const CASES: &[Case] = &[
         EndingAndMainIsFirst,
         Waits,
         &[Terminate(""), Signal(TERM, None)],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    // What was saved stays the last state, although the main thread has not looked at that yet.
+    case(
+        EndingAndMainIsFirst,
+        Waits,
+        &[
+            Save("succeeded"),
+            Terminate(""),
+            CannotRun,
+            Signal(TERM, None),
+        ],
         0,
         "main",
         &[BY_API],
@@ -1404,6 +1500,16 @@ pub(super) fn wait_for_guest(socket: &Path) {
 
 #[test]
 fn every_end_is_as_in_the_table() {
+    check_all(false);
+}
+
+/// The record tells the same as the exit code, and changes nothing else.
+#[test]
+fn every_end_is_in_the_ownership_record() {
+    check_all(true);
+}
+
+fn check_all(has_record: bool) {
     // Most of them only wait.
     let next = AtomicU32::new(0);
     thread::scope(|scope| {
@@ -1414,7 +1520,7 @@ fn every_end_is_as_in_the_table() {
                     .enumerate()
                     .nth(next.fetch_add(1, Ordering::SeqCst) as usize)
                 {
-                    check_case(i, case);
+                    check_case(i, case, has_record);
                 }
             });
         }
@@ -1422,7 +1528,7 @@ fn every_end_is_as_in_the_table() {
 }
 
 /// Saves a VM with the same devices as those of the process.
-fn save_vm(directory: &Path, guest: Guest) {
+fn save_vm(directory: &Path, guest: Guest) -> SavedId {
     let saved = directory.join(SAVED);
     fs::create_dir(&saved).unwrap();
     let boot = BootSource::Kernel(Kernel::new(boot::bzimage(guest.code())));
@@ -1457,21 +1563,76 @@ fn save_vm(directory: &Path, guest: Guest) {
         state: &create(crate::saved_files::STATE),
         ram: &create(crate::saved_files::RAM),
     };
-    handle.save(&files, TIMEOUT, &|| false).unwrap();
+    let saved = handle.save(&files, TIMEOUT, &|| false).unwrap();
     assert!(handle.end());
     running.join().unwrap();
+    saved.id
 }
 
-fn check_case(i: usize, case: &Case) {
+impl Case {
+    /// The main thread never writes how the VM has ended, or something of the VM is left for ever.
+    fn never_stops(&self) -> bool {
+        self.moment.save_hangs()
+            || matches!(self.moment, Ending | TooLateAndMainStops)
+            || matches!(
+                self.guest,
+                Blocks | PanicsMainAndStops | RestoredPanicsMainAndStops
+            )
+    }
+
+    /// What the record says after the process, if `before` is what it said before. `saved` are the
+    /// data of a save that the process has made.
+    fn record_after(&self, before: &Contents, saved: Option<SavedId>) -> Contents {
+        let is_created = !matches!(self.moment, Creating | CreatingAndMainIsFirst);
+        if !is_created || (self.code == 1 && !self.never_stops()) {
+            return before.clone();
+        }
+        let is_stopped = self.code != 3 && !self.never_stops();
+        Contents {
+            usage: match is_stopped {
+                true => Usage::Stopped,
+                false => Usage::InUse,
+            },
+            saved_state: saved.filter(|_| is_stopped),
+            ..before.clone()
+        }
+    }
+}
+
+fn create_record(directory: &Path, saved: Option<SavedId>) -> Contents {
+    fs::create_dir(directory).unwrap();
+    let contents = Contents {
+        owner: Owner {
+            host: HostId::of_this_host().unwrap(),
+            number: 1,
+        },
+        generations: Generations::default(),
+        usage: Usage::Stopped,
+        generation_id: [7; 16],
+        rollback: None,
+        saved_state: saved,
+    };
+    let record = Record::new(contents.clone()).unwrap();
+    let store = FileStore::open(directory).unwrap();
+    store.replace(None, &record).unwrap();
+    contents
+}
+
+fn check_case(i: usize, case: &Case, has_record: bool) {
     let moment = case.moment;
-    let name = format!("{i}: {moment:?}, {:?}", case.steps);
-    let files = Files::new(&format!("end-{i}"), &boot::bzimage(case.guest.code()));
+    let name = format!("{i}: {moment:?}, {:?}, {has_record}", case.steps);
+    let files = Files::new(
+        &format!("end-{i}-{has_record}"),
+        &boot::bzimage(case.guest.code()),
+    );
     files.add(MOMENT, format!("{moment:?}").as_bytes());
     if !moment.has_disk() {
         fs::remove_file(files.0.join("disk")).unwrap();
     }
-    if moment.is_restored() {
-        save_vm(&files.0, case.guest);
+    let saved = moment.is_restored().then(|| save_vm(&files.0, case.guest));
+    let record = has_record.then(|| create_record(&files.0.join(RECORD), saved));
+    if case.never_stops() {
+        files.add(GIVES_UP_RECORD_FILE, b"");
     }
     let has_wait = |message: &&str| [SHORT_WAIT, LONG_WAIT].contains(message);
     if case.messages.iter().any(has_wait) {
@@ -1627,6 +1788,12 @@ fn check_case(i: usize, case: &Case) {
                 let reply = ask(&socket, RESUME).unwrap();
                 assert!(reply.starts_with(r#"{"parameters""#), "{name}: {reply}");
             }
+            CannotRun => {
+                for method in [RESUME, "Reset", PAUSE] {
+                    let reply = ask(&socket, method).unwrap();
+                    assert!(reply.starts_with(r#"{"error":"#), "{name}: {reply}");
+                }
+            }
             Reset => {
                 let reply = ask(&socket, "Reset").unwrap();
                 assert!(reply.starts_with(r#"{"parameters""#), "{name}: {reply}");
@@ -1634,7 +1801,7 @@ fn check_case(i: usize, case: &Case) {
                 wait_for_status(&socket, next);
             }
         }
-        if std::mem::take(&mut must_stop) {
+        if !matches!(step, Save(_)) && std::mem::take(&mut must_stop) {
             wait_for_mark();
         }
         // Long before its time is over.
@@ -1650,8 +1817,14 @@ fn check_case(i: usize, case: &Case) {
     let beginnings = errors.matches("cannot restore the VM").count();
     assert!(beginnings <= 1, "{name}: {errors}");
     let mut left: Vec<_> = errors.lines().collect();
-    // Only one thread ends the process.
-    let by = format!("tivisor: {FINISHES}{}", case.by);
+    // Only one thread ends the process. With a record, the one for signals waits for the main thread,
+    // and then either of them can be first.
+    let is_known = !has_record || moment == Decided || case.never_stops();
+    let by = match case.by {
+        "signals" if !is_known => EITHER,
+        by => by,
+    };
+    let by = format!("tivisor: {FINISHES}{by}");
     for expected in iter::once(&*by).chain(case.messages.iter().copied()) {
         let index = left.iter().position(|line| line.contains(expected));
         let index = index.unwrap_or_else(|| panic!("{name}: {expected:?} is missing: {errors}"));
@@ -1669,9 +1842,43 @@ fn check_case(i: usize, case: &Case) {
         "restored the saved VM",
         "the guest had been stopped for",
     ];
+    let is_warned = left
+        .iter()
+        .any(|line| line.contains("warning: --ownership"));
+    if has_record {
+        left.retain(|line| !line.contains("warning: --ownership"));
+    }
     left.retain(|line| !others.iter().any(|other| line.contains(other)));
     assert_eq!(left, [""; 0], "{name}: {errors}");
     check_events(&name, case, &events.join().unwrap(), &errors);
+    let Some(before) = record else {
+        return;
+    };
+    let store = FileStore::open(&files.0.join(RECORD)).unwrap();
+    let after = store.read().unwrap().unwrap().contents().clone();
+    // The ID of a save is only in the files of the save, which are gone here.
+    let has_saved = matches!(
+        case.steps,
+        [.., Save("succeeded"), Terminate(_)] | [Save("succeeded"), Terminate(_), CannotRun, ..]
+    );
+    let saved = after.saved_state.filter(|_| has_saved);
+    assert_eq!(saved.is_some(), has_saved, "{name}: {after:?}");
+    let mut expected = case.record_after(&before, saved);
+    // A restored VM gets another one when the record says that it is in use.
+    if moment.is_restored() && expected != before {
+        assert_ne!(after.generation_id, before.generation_id, "{name}");
+        expected.generation_id = after.generation_id;
+    }
+    assert_eq!(after, expected, "{name}: {errors}");
+    // Only the main thread can tell it, if it still does something.
+    let panics = matches!(case.guest, PanicsMain | RestoredPanicsMain);
+    let is_told = match moment {
+        SaveHangs => true,
+        // The signal wakes the main thread, which can be too late.
+        SaveHangsAndNobodyGivesUp => is_warned,
+        _ => expected.usage == Usage::InUse && !case.never_stops() && !panics,
+    };
+    assert_eq!(is_warned, is_told, "{name}: {errors}");
 }
 
 /// Follows the events until the process closes the connection.
