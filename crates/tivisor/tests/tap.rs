@@ -5,14 +5,20 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 #[macro_use]
 mod common;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/directory.rs"]
+mod directory;
+#[path = "common/efi.rs"]
+mod efi;
 #[path = "common/linux_events.rs"]
 mod linux_events;
 #[path = "common/net_guest.rs"]
@@ -23,10 +29,12 @@ mod nic;
 mod remote;
 #[path = "common/stuck.rs"]
 mod stuck;
+#[path = "common/uefi.rs"]
+mod uefi;
 #[path = "common/wait.rs"]
 mod wait;
 
-use boot::{has_no_problems, program_output};
+use boot::{has_no_problems, has_no_problems_with_firmware, program_output};
 use net_guest::{SECOND_CLIENT, WORKS};
 use tivisor::save::SaveFiles;
 use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci};
@@ -293,6 +301,237 @@ fn a_connection_survives_a_restore_host_tap() {
     unsafe { libc::kill(program.0.id() as libc::pid_t, libc::SIGTERM) };
     assert_eq!(program.wait().code(), Some(143), "{}", read("messages"));
     has_no_problems(&read("output"));
+}
+
+/// The other side of a guest, which exchanges data with it in one connection after another.
+#[derive(Default)]
+struct Server {
+    ends: AtomicBool,
+    /// The one that is open now.
+    connection: Mutex<Option<TcpStream>>,
+    /// Those that were right.
+    count: AtomicU32,
+}
+
+impl Server {
+    /// Works until `ends`. Fails if the guest gets or sends something wrong.
+    fn run(&self, listener: &TcpListener) {
+        while !self.ends.load(Ordering::SeqCst) {
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            // Longer than a save and a restore can take. If the guest stands still, the test ends
+            // this earlier.
+            let limit = Duration::from_secs(900);
+            stream.set_read_timeout(Some(limit)).unwrap();
+            stream.set_write_timeout(Some(limit)).unwrap();
+            *self.connection.lock().unwrap() = Some(stream.try_clone().unwrap());
+            // `End` sets this first, so either this sees it, or `End` sees the connection.
+            if self.ends.load(Ordering::SeqCst) {
+                return;
+            }
+            let result = net_guest::exchange(&stream);
+            *self.connection.lock().unwrap() = None;
+            // At the end of the test, the guest is gone.
+            if self.ends.load(Ordering::SeqCst) {
+                return;
+            }
+            result.unwrap();
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connection.lock().unwrap().is_some()
+    }
+
+    fn count(&self) -> u32 {
+        self.count.load(Ordering::SeqCst)
+    }
+}
+
+/// Ends the server when it is dropped, also if the test fails.
+struct End<'a>(&'a Server);
+
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        self.0.ends.store(true, Ordering::SeqCst);
+        if let Some(connection) = &*self.0.connection.lock().unwrap() {
+            let _ = connection.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// The guest exchanges data all the time, while one command after another runs, saves and restores
+/// it (T9). Each VM gets a copy of the disk that was made after the save. Most saves wait for no
+/// certain moment, so the saves come during the boot, a new start of the driver and a restart too.
+///
+/// `TIVISOR_STRESS_MOVES` is the number of the moves.
+fn move_often(with_firmware: bool) {
+    let moves = std::env::var("TIVISOR_STRESS_MOVES").map_or(10, |n| n.parse().unwrap());
+    let listener = TcpListener::bind("10.0.0.1:5000").expect("use scripts/tap-tests.sh");
+    listener.set_nonblocking(true).unwrap();
+    // The directory for temporary files can be on a file system without direct I/O.
+    let directory = directory::Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let sockets = directory::Directory::for_sockets();
+    let socket = sockets.0.join("api");
+    let place = |name: &str| directory.0.join(name);
+    let read = |name| String::from_utf8_lossy(&fs::read(place(name)).unwrap()).into_owned();
+    let (kernel, initramfs) = (boot::kernel(), net_guest::initramfs());
+    // The device for random numbers has the number 0, and then the disk comes.
+    let line = net_guest::command_line(if with_firmware {
+        "-- c2"
+    } else {
+        SECOND_CLIENT
+    });
+    if with_firmware {
+        fs::write(place("firmware"), uefi::firmware()).unwrap();
+        efi::create_linux_disk(&place("disk-0"), &kernel, &initramfs, &line);
+    } else {
+        fs::write(place("kernel"), kernel).unwrap();
+        fs::write(place("initramfs"), initramfs).unwrap();
+    }
+    let start = |number: u32| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        if number == 0 {
+            command.args(["run", "--cpus=2", "--memory-mib=256"]);
+        } else {
+            command
+                .arg("restore")
+                .arg(place(&format!("saved-{number}")));
+        }
+        if with_firmware {
+            if number == 0 {
+                command.arg("--firmware").arg(place("firmware"));
+            }
+            command.arg("--disk").arg(place(&format!("disk-{number}")));
+        } else {
+            command.arg("--kernel").arg(place("kernel"));
+            command.arg("--initramfs").arg(place("initramfs"));
+            command.arg("--cmdline").arg(&line);
+        }
+        command.arg(format!("--nic=tap0,{MAC}"));
+        command.arg("--api").arg(&socket);
+        command.stdout(File::create(place("output")).unwrap());
+        command.stderr(File::create(place("messages")).unwrap());
+        Program(command.spawn().unwrap())
+    };
+    let check_output = |output: &str| {
+        assert!(!output.contains("Kernel panic"), "{output}");
+        if with_firmware {
+            has_no_problems_with_firmware(output);
+        } else {
+            has_no_problems(output);
+        }
+    };
+    let server = Server::default();
+    let (moves, during) = std::thread::scope(|scope| {
+        let thread = scope.spawn(|| server.run(&listener));
+        let _end = End(&server);
+        let check = |program: &mut Program| {
+            let ended = program.0.try_wait().unwrap();
+            let texts = || format!("{}\n{}", read("messages"), read("output"));
+            assert!(ended.is_none(), "{ended:?}:\n{}", texts());
+            assert!(!thread.is_finished(), "{}", texts());
+        };
+        let mut program = start(0);
+        let begin = Instant::now();
+        while !server.is_connected() {
+            check(&mut program);
+            assert!(begin.elapsed() < TIMEOUT, "{}", read("output"));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut during = 0;
+        let mut number = 0;
+        // On a slow host, more of the saves come while the guest starts. The test then goes on.
+        while number < moves || 4 * during < number && number < 5 * moves {
+            number += 1;
+            // Not a multiple of the time that an exchange takes.
+            std::thread::sleep(Duration::from_millis(u64::from(number) * 37 % 500));
+            check(&mut program);
+            during += u32::from(server.is_connected());
+            let saved = place(&format!("saved-{number}"));
+            let mut save = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+            save.arg("save").arg("--api").arg(&socket).arg(&saved);
+            // A slow host is no reason to fail.
+            save.args(["--terminate", "--timeout-seconds=600"]);
+            let result = save.output().unwrap();
+            let text = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(
+                result.status.code(),
+                Some(0),
+                "{text}\n{}",
+                read("messages")
+            );
+            assert_eq!(program.wait().code(), Some(0), "{}", read("messages"));
+            check_output(&read("output"));
+            if with_firmware {
+                let [old, new] = [number - 1, number].map(|n| place(&format!("disk-{n}")));
+                let copy = Command::new("cp")
+                    .arg("--sparse=always")
+                    .args([&old, &new])
+                    .status();
+                assert!(copy.unwrap().success());
+                fs::remove_file(old).unwrap();
+            }
+            program = start(number);
+            let begin = Instant::now();
+            while !read("messages").contains("restored the saved VM") {
+                check(&mut program);
+                assert!(begin.elapsed() < TIMEOUT, "{}", read("messages"));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            fs::remove_dir_all(saved).unwrap();
+            // The next restore can repair what this one has done wrong, so sometimes it has to wait.
+            if number % 3 == 0 {
+                let before = server.count();
+                let begin = Instant::now();
+                while server.count() == before {
+                    check(&mut program);
+                    assert!(begin.elapsed() < 4 * TIMEOUT, "{}", read("output"));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        // The guest still works: the first of these can have begun before the last save.
+        let before = server.count();
+        let begin = Instant::now();
+        while server.count() < before + 3 {
+            check(&mut program);
+            assert!(begin.elapsed() < TIMEOUT, "{}", read("output"));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The guest prints this after it has compared the data. It ends if there was a difference, and
+        // the server would not notice that. The first can have been the one of the VM before.
+        while program_output(&read("output")).matches(WORKS).count() < 2 {
+            check(&mut program);
+            assert!(begin.elapsed() < TIMEOUT, "{}", read("output"));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        check_output(&read("output"));
+        (number, during)
+    });
+    let count = server.count();
+    println!("firmware: {with_firmware}, {moves} moves, {during} during one of {count} exchanges");
+    assert!(4 * during >= moves, "{during}");
+}
+
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn data_goes_on_after_each_move_host_tap() {
+    move_often(false);
+}
+
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn data_goes_on_after_each_move_with_firmware_host_tap() {
+    move_often(true);
 }
 
 /// What a VM changes in a tap. The tap keeps it when nobody has it open.

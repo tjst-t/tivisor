@@ -6,6 +6,8 @@
 //! next interrupt only after the guest has handled the last one. With that, each interrupt has one
 //! request, and it is certain whether one was lost or came without a request.
 
+#![allow(dead_code, reason = "no test file uses everything")]
+
 use std::fmt::{self, Write};
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +38,7 @@ const SHARED: u64 = 0x80_0000;
 // R13 is the shared memory, R14 the page of the vCPU, and R15 its number. Nothing changes them.
 machine_code!(
     stress,
-    "mov r13d, 0x800000",
+    "80: mov r13d, 0x800000",
     "mov edx, 0x760", // the mode of the LAPICs
     "in eax, dx",
     "mov [r13 + 32], eax",
@@ -139,7 +141,7 @@ machine_code!(
     "xor edx, edx",
     "wrmsr",
     "test r15d, r15d",
-    "jnz 6f",
+    "jnz 70f",
     "mov eax, 0xc4500", // INIT and SIPI to all others
     "mov ecx, 0x300",
     "call 45f",
@@ -151,11 +153,19 @@ machine_code!(
     "4: mov edx, 0x764",
     "in eax, dx",
     "test eax, eax",
-    "jz 6f",
+    "jz 70f",
     "mov [rbx], eax",
     "in eax, dx",
     "mov [rbx + 16], eax",
     "jmp 4b",
+    // Some tests have more code after this, which is called once by each vCPU.
+    "70: mov edx, 0x768",
+    "in eax, dx",
+    "test eax, eax",
+    "jz 6f",
+    "lea rcx, [rip + 80b]",
+    "add rax, rcx",
+    "call rax",
     // Interrupts can come only after the next instruction.
     "6: sti",
     "nop",
@@ -437,6 +447,18 @@ pub fn image() -> Vec<u8> {
     boot::bzimage(stress())
 }
 
+/// The image with more code, for [`Board::with_more_code`].
+pub fn image_with(more: &[u8]) -> Vec<u8> {
+    let mut code = stress().to_vec();
+    assert!(code.len() <= MORE_CODE as usize);
+    code.resize(MORE_CODE as usize, 0);
+    code.extend(more);
+    boot::bzimage(&code)
+}
+
+/// The place of the additional code.
+const MORE_CODE: u32 = 0x1000;
+
 /// A small pseudo-random generator, so that the sequence only depends on the seed.
 #[derive(Debug, Clone)]
 pub struct Random(u64);
@@ -645,6 +667,18 @@ pub struct Counts {
     entries: usize,
     /// Whether nothing new may begin.
     is_quiet: bool,
+    /// How often each device was told to change something, see [`Change`].
+    pub changes: [[u64; 2]; 2],
+    /// When each device may do that again.
+    next_change: [Option<Instant>; 2],
+}
+
+/// What a PCI device of the additional code has to do now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    MoveBar = 1,
+    /// Turns the bus master bit off and on again.
+    StopBusMaster = 2,
 }
 
 impl Counts {
@@ -671,6 +705,8 @@ impl Counts {
             timer_parts: Default::default(),
             entries: 0,
             is_quiet: false,
+            changes: Default::default(),
+            next_change: Default::default(),
         }
     }
 
@@ -904,6 +940,7 @@ pub struct Board {
     /// Whether each vCPU has to stay in its next access.
     is_held: Arc<AtomicBool>,
     xapic: bool,
+    has_more_code: bool,
 }
 
 /// The devices of one VM.
@@ -922,6 +959,29 @@ impl Board {
             })),
             is_held: Arc::default(),
             xapic,
+            has_more_code: false,
+        }
+    }
+
+    /// For a guest from [`image_with`].
+    pub fn with_more_code(seed: u64, xapic: bool) -> Self {
+        Self {
+            has_more_code: true,
+            ..Self::new(seed, xapic)
+        }
+    }
+
+    /// Another board that knows the same. Two VMs can continue from one save.
+    pub fn copy(&self) -> Self {
+        let shared = self.lock();
+        let shared = Shared {
+            counts: shared.counts.clone(),
+            random: shared.random.clone(),
+        };
+        Self {
+            shared: Arc::new(Mutex::new(shared)),
+            is_held: Arc::default(),
+            ..*self
         }
     }
 
@@ -1050,6 +1110,21 @@ mod action {
 }
 
 impl Devices {
+    /// Sometimes a [`Change`], and mostly 0. The changes of the BARs have a limit for the whole VM
+    /// (D-28). Above it, the test would only wait.
+    fn change(&self, device: usize) -> u32 {
+        let mut shared = self.board.lock();
+        let Shared { counts, random } = &mut *shared;
+        let now = Instant::now();
+        if counts.next_change[device].is_some_and(|next| now < next) || random.below(4) != 0 {
+            return 0;
+        }
+        counts.next_change[device] = Some(now + Duration::from_millis(5));
+        let change = [Change::MoveBar, Change::StopBusMaster][random.below(2) as usize];
+        counts.changes[device][change as usize - 1] += 1;
+        change as u32
+    }
+
     fn acknowledge(&self, number: usize) {
         let mut shared = self.board.lock();
         let source = &mut shared.counts.sources[number];
@@ -1311,6 +1386,8 @@ impl Device for Devices {
                 *read += 1;
                 Self::entries()[*read - 1]
             }
+            26 => u32::from(self.board.has_more_code) * MORE_CODE,
+            27..29 => self.change(field - 27),
             _ => panic!("the guest reads port {offset:#x}"),
         };
         data.copy_from_slice(&value.to_le_bytes());

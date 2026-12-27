@@ -1,5 +1,7 @@
 //! The file with the RAM of a saved VM (`docs/spec/01-vm-execution/04-saved-state.md`).
 
+#![allow(dead_code, reason = "no test file uses everything")]
+
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 

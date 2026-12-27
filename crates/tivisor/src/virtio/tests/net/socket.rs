@@ -20,7 +20,7 @@ use crate::virtio::thread::Work;
 use crate::vmgenid::OnRestore;
 
 #[path = "../../../../tests/common/boot.rs"]
-mod boot;
+pub(super) mod boot;
 #[path = "../../../../tests/common/efi.rs"]
 mod efi;
 #[path = "../../../../tests/common/linux_events.rs"]
@@ -30,12 +30,12 @@ pub(super) mod net_guest;
 #[path = "../../../../tests/common/remote.rs"]
 mod remote;
 #[path = "../../../../tests/common/wait.rs"]
-mod wait;
+pub(super) mod wait;
 use net_guest::{CLIENT, Guest, Prepared, SECOND_CLIENT, SERVER};
 
 /// Only the operations of a tap that a socket does not have are missing. They are called
 /// nevertheless, so that a thread that may not call them ends the process.
-struct SocketTap(HostTap);
+pub(super) struct SocketTap(pub(super) HostTap);
 
 impl Tap for SocketTap {
     unsafe fn receive(&self, ranges: &[libc::iovec]) -> io::Result<usize> {
@@ -67,7 +67,7 @@ impl Tap for SocketTap {
     }
 }
 
-fn pair() -> [Arc<OwnedFd>; 2] {
+pub(super) fn pair() -> [Arc<OwnedFd>; 2] {
     let mut files = [0; 2];
     // Unlike with datagrams, a full socket reports each time that there is room again.
     let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
