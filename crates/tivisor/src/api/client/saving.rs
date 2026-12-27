@@ -7,9 +7,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::{
-    ClientError, Identity, TIMEOUT, call, printable, read_reply, send_with, terminate_with,
-};
+use super::{ClientError, Identity, TIMEOUT, call, printable, read_reply, send_with, terminate};
 use crate::api::request::{TIMEOUTS, VM};
 use crate::json::{InvalidParameter, Members, ObjectWriter};
 
@@ -133,10 +131,7 @@ pub fn cancel(socket: &Path, instance: &str, job: &Job) -> Result<Job, ClientErr
 /// Asks for the end of the VM that this job has saved, and of its process. If the VM has continued
 /// since then, it is not ended, and the error is [`ClientError::is_changed_since_save`].
 pub fn terminate_saved(socket: &Path, instance: &str, job: &Job) -> Result<(), ClientError> {
-    terminate_with(socket, |parameters| {
-        parameters.member("instance").string(instance);
-        parameters.member("unchanged_since").string(&job.id);
-    })
+    terminate(socket, Some(instance), Some(&job.id))
 }
 
 fn ask(socket: &Path, method: &str, instance: &str, job: &Job) -> Result<Job, ClientError> {
@@ -147,6 +142,13 @@ fn ask(socket: &Path, method: &str, instance: &str, job: &Job) -> Result<Job, Cl
         });
     };
     read_reply(&call(socket, method, write, TIMEOUT)?, read_job)
+}
+
+impl Job {
+    /// For [`terminate`]. It only has characters that need no quotes.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 impl ClientError {
@@ -192,8 +194,13 @@ fn read_job(parameters: &mut Members) -> Result<Job, InvalidParameter> {
             }
             Ok::<_, InvalidParameter>(text)
         };
+        // It gets into a command for the user.
+        let id: String = job.required("id")?;
+        if !Identity::is_valid(&id) {
+            return Err(InvalidParameter("id".into()));
+        }
         Ok(Job {
-            id: job.required("id")?,
+            id,
             state,
             done_bytes: job.required("done_bytes")?,
             total_bytes: job.required("total_bytes")?,

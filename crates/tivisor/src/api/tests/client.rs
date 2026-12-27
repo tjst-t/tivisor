@@ -314,7 +314,7 @@ fn the_client_can_end_the_vm() {
             format!(r#"{{"method":"io.github.tjst-t.tivisor.vm0.Terminate"{parameters}}}"#);
         let send = |reply: &[u8]| {
             receive_for(&request, reply.into(), |path| {
-                client::terminate(path, instance)
+                client::terminate(path, instance, None)
             })
         };
         assert!(send(&good).is_ok());

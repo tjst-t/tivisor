@@ -191,7 +191,8 @@ Arguments of save, besides a directory for the files:
   --instance TEXT     Do nothing if another process has the socket now (optional). status shows
                       the name of the process as Instance.
 Without --terminate, the VM stays paused after a success, with its devices, so that its disks can
-be copied. Do not use the saved VM with these disks after the VM has run again. If it has done that
+be copied. save shows a command that then ends the VM, but only if nobody has continued it. Do not
+use the saved VM with these disks after the VM has run again. If it has done that
 already, there is a warning. If the save fails, the VM is as before.
 The files contain all of the memory of the guest, also its keys and passwords. Until they are
 complete, their names end with .partial. If save is killed, such files stay, and the VM can be
@@ -204,6 +205,11 @@ Arguments of terminate:
   --api PATH          The socket of the VM, which is the argument --api of run or restore
   --instance TEXT     Do nothing if another process has the socket now (optional). status shows
                       the name of the process as Instance.
+  --unchanged-since JOB
+                      Do nothing if the VM has continued, was reset or has failed since this save
+                      (optional, only with --instance). save shows the whole command. Use it after
+                      copying the disks of a VM that save has left paused. If the command fails
+                      because of this, the copies may not fit to the saved VM.
 The command does not wait until the process of the VM has ended.
 
 Exit codes of run and restore:

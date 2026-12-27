@@ -1111,7 +1111,7 @@ fn a_restore_can_be_ended_while_it_waits() {
         status.contains("RAM:            not known yet\n"),
         "{status}"
     );
-    client::terminate(&socket, None).unwrap();
+    client::terminate(&socket, None, None).unwrap();
     wait_until("the end", || child.0.try_wait().unwrap().is_some());
     assert_eq!(child.0.wait().unwrap().code(), Some(0));
 }

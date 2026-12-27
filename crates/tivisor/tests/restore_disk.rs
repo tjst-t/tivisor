@@ -410,7 +410,7 @@ fn linux_writes_after_the_command() {
     }
     let from = output.0.lock().unwrap().len();
     wait_for_all_cpus(&output, from, messages);
-    client::terminate(&socket, None).unwrap();
+    client::terminate(&socket, None, None).unwrap();
     assert_eq!(process.0.wait().unwrap().code(), Some(0), "{}", messages());
     reader.join().unwrap().unwrap();
     assert_no_problems(&text(&output, 0));

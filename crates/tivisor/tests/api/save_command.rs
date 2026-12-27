@@ -220,6 +220,34 @@ fn the_vm_is_only_ended_if_the_user_wants_it() {
     assert_eq!(member(calls.last().unwrap(), "unchanged_since"), "job-1");
 }
 
+/// The user can copy the disks, and then end the VM only if nobody has continued it.
+#[test]
+fn the_command_shows_how_to_end_the_vm_if_it_has_not_continued() {
+    let server = Server::new(vec![]);
+    let (code, errors) = end(server.save(&[]));
+    assert_eq!(code, Some(0), "{errors}");
+    let shown = errors.lines().last().unwrap().strip_prefix("tivisor: ");
+    let words: Vec<_> = shown.unwrap().split(' ').collect();
+    let socket = server.directory.socket();
+    let expected = [
+        "tivisor",
+        "terminate",
+        "--api",
+        socket.to_str().unwrap(),
+        "--instance",
+        "i-1",
+        "--unchanged-since",
+        "job-1",
+    ];
+    assert_eq!(words, expected);
+    let (code, output, errors) = client("terminate", &socket, &expected[4..]);
+    assert_eq!((code, &*output, &*errors), (Some(0), "", ""));
+    let calls = server.calls.lock().unwrap();
+    let last = calls.last().unwrap();
+    assert_eq!(member(last, "instance"), "i-1");
+    assert_eq!(member(last, "unchanged_since"), "job-1");
+}
+
 /// With 1, a script could throw the complete data away.
 #[test]
 fn a_vm_that_was_saved_but_not_ended_has_its_own_exit_code() {
@@ -816,6 +844,22 @@ fn the_command_saves_a_real_vm() {
     resume(&mut vmm);
     vmm.wait_for_guest();
     wait_for_descriptors(&mut vmm, before);
+    // Somebody who has copied the disks learns that they do not fit to the saved VM, also if the VM is
+    // paused again.
+    let status = in_time("status", &vmm.socket, &[]).1;
+    let instance = value(&status, "Instance:").to_owned();
+    let condition = ["--instance", &instance, "--unchanged-since", "job-1"];
+    for command in ["resume", "pause"] {
+        if command == "pause" {
+            in_time(command, &vmm.socket, &[]);
+            assert_eq!(state_of(&vmm), "paused");
+        }
+        let (code, _, errors) = in_time("terminate", &vmm.socket, &condition);
+        assert_eq!(code, Some(1), "{errors}");
+        assert_contains(&errors, &["the VM was not ended: it has continued"]);
+    }
+    resume(&mut vmm);
+    vmm.wait_for_guest();
 
     // At any moment.
     for i in 0..10_u64 {
@@ -841,6 +885,15 @@ fn the_command_saves_a_real_vm() {
     let command = begin(&vmm.socket, &path("last"), &["--terminate"]);
     check_end(command, 0, &["The VM ends"]);
     check_saved(&path("last"));
+    assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
+
+    // The same in two steps.
+    let (mut vmm, _) = start(&directory, write_memory());
+    check_end(begin(&vmm.socket, &path("two"), &[]), 0, &["still paused"]);
+    let status = in_time("status", &vmm.socket, &[]).1;
+    let instance = value(&status, "Instance:").to_owned();
+    let condition = ["--instance", &instance, "--unchanged-since", "job-1"];
+    terminate(&vmm.socket, &condition);
     assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
 }
 

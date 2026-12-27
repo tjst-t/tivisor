@@ -88,19 +88,25 @@ pub fn status(socket: &Path, format: Format) -> Result<String, ClientError> {
 
 /// Asks the VMM with this socket to end its VM and itself. If there is an `instance`, only that
 /// process does it. This does not wait for the end.
-pub fn terminate(socket: &Path, instance: Option<&str>) -> Result<(), ClientError> {
-    terminate_with(socket, |parameters| {
-        if let Some(instance) = instance {
-            parameters.member("instance").string(instance);
-        }
-    })
-}
-
-fn terminate_with(
+///
+/// With the ID of a job in `unchanged_since`, the VM is only ended if it has done nothing since that
+/// save. If it has, the error is [`ClientError::is_changed_since_save`]. The ID belongs to one
+/// process, so it needs the `instance`.
+pub fn terminate(
     socket: &Path,
-    write: impl FnOnce(&mut ObjectWriter<'_>),
+    instance: Option<&str>,
+    unchanged_since: Option<&str>,
 ) -> Result<(), ClientError> {
-    let write = |message: &mut ObjectWriter<'_>| message.member("parameters").object(write);
+    let write = |message: &mut ObjectWriter<'_>| {
+        message.member("parameters").object(|parameters| {
+            let members = [("instance", instance), ("unchanged_since", unchanged_since)];
+            for (name, value) in members {
+                if let Some(value) = value {
+                    parameters.member(name).string(value);
+                }
+            }
+        });
+    };
     let reply = call(socket, "Terminate", write, TIMEOUT)?;
     read_reply(&reply, read_summary)
 }

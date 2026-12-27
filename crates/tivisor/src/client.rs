@@ -26,6 +26,8 @@ enum Request {
     Events,
     Terminate {
         instance: Option<String>,
+        /// The job of a save.
+        unchanged_since: Option<String>,
     },
     Operate {
         operation: Operation,
@@ -62,7 +64,7 @@ impl Arguments {
         let operation = operations.find(|(name, _)| command == *name);
         let operation = operation.map(|(_, operation)| *operation);
         let (mut socket, mut instance, mut request_id) = (None, None, None);
-        let (mut directory, mut timeout) = (None, None);
+        let (mut directory, mut timeout, mut unchanged_since) = (None, None, None);
         let (mut is_json, mut take_over, mut terminate) = (false, false, false);
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
@@ -100,6 +102,7 @@ impl Arguments {
                 b"--instance" if is_terminate || is_console || is_save || operation.is_some() => {
                     ("--instance", &mut instance)
                 }
+                b"--unchanged-since" if is_terminate => ("--unchanged-since", &mut unchanged_since),
                 b"--timeout-seconds" if is_save => ("--timeout-seconds", &mut timeout),
                 b"--request-id" if operation.is_some() => ("--request-id", &mut request_id),
                 _ if is_save => return Err(unknown_argument(argument)),
@@ -124,6 +127,17 @@ impl Arguments {
             instance,
             "use the one that tivisor status shows",
         )?;
+        let unchanged_since = read(
+            "--unchanged-since",
+            unchanged_since,
+            "use the job that tivisor save shows, for example job-1",
+        )?;
+        // Every process counts its jobs from 1, so another VM can have the same.
+        if unchanged_since.is_some() && instance.is_none() {
+            return Err(
+                "--unchanged-since also needs --instance, which tivisor save shows too".into(),
+            );
+        }
         let request_id = read(
             "--request-id",
             request_id,
@@ -145,7 +159,10 @@ impl Arguments {
                     false => Format::Text,
                 })
             } else if is_terminate {
-                Request::Terminate { instance }
+                Request::Terminate {
+                    instance,
+                    unchanged_since,
+                }
             } else if is_console {
                 Request::Console {
                     take_over,
@@ -195,11 +212,26 @@ impl Arguments {
                 instance,
             } => return crate::console::run(socket, instance.as_deref(), *take_over),
             Request::Save(options) => return save_command::run(socket, options),
-            Request::Terminate { instance } => {
+            Request::Terminate {
+                instance,
+                unchanged_since,
+            } => {
                 advice = "\nhint: this is also possible if the VM ends at the same time. The command \
                           can be repeated, but with --instance if another VM can have the same path \
                           by then";
-                client::terminate(socket, instance.as_deref()).map(|()| String::new())
+                let result =
+                    client::terminate(socket, instance.as_deref(), unchanged_since.as_deref());
+                if result
+                    .as_ref()
+                    .is_err_and(ClientError::is_changed_since_save)
+                {
+                    crate::print_error(&format!(
+                        "error: {socket:?}: the VM was not ended: {}",
+                        save_command::HAS_CHANGED
+                    ));
+                    return ExitCode::FAILURE;
+                }
+                result.map(|()| String::new())
             }
             Request::Operate {
                 operation,
@@ -255,6 +287,7 @@ mod tests {
     fn the_arguments_are_read() {
         let terminate = |instance: Option<&str>| Request::Terminate {
             instance: instance.map(str::to_owned),
+            unchanged_since: None,
         };
         let operate = |operation, request_id: Option<&str>, instance: Option<&str>| {
             let [request_id, instance] = [request_id, instance].map(|v| v.map(str::to_owned));
@@ -301,6 +334,14 @@ mod tests {
                 "terminate",
                 &["--instance=0f", "--api=a=b"],
                 terminate(Some("0f")),
+            ),
+            (
+                "terminate",
+                &["--api=a=b", "--unchanged-since", "job-1", "--instance=0f"],
+                Request::Terminate {
+                    instance: Some("0f".into()),
+                    unchanged_since: Some("job-1".into()),
+                },
             ),
             (
                 "console",
@@ -394,6 +435,23 @@ mod tests {
             (
                 "terminate",
                 &["--api=a", "--request-id=0"],
+                "unknown argument",
+            ),
+            // Another process can have a job with the same name.
+            (
+                "terminate",
+                &["--api=a", "--unchanged-since=job-1"],
+                "also needs --instance",
+            ),
+            // A script with an empty variable wants the condition too.
+            (
+                "terminate",
+                &["--api=a", "--instance=0f", "--unchanged-since="],
+                "use the job",
+            ),
+            (
+                "save",
+                &["--api=a", "b", "--unchanged-since=job-1"],
                 "unknown argument",
             ),
             ("status", &["--api=a", "--request-id=0"], "unknown argument"),

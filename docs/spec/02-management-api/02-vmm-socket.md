@@ -774,7 +774,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 |---|---|
 | `tivisor status --api PATH` | 状態を表示する。`--json` で、応答を 1 行の JSON のまま出す。知らない項目も残す。端末に影響する文字だけは、エスケープに替える |
 | `tivisor events --api PATH` | 次のイベントから `ended` まで、1 行ずつ表示する。時刻は UTC で、番号、`boot`、種類が続く。取りこぼしたときは、そのことを 1 行で示す。出力を読む相手がいなくなると、次のイベントを待たずに終了コード 0 で終わる（接続を使い続けないため）。途中から続けることと JSON の出力はできないので、プログラムからは `varlinkctl` などを使う |
-| `tivisor terminate --api PATH` | `Terminate`。`--instance ID` を付けると、その `instance` のプロセスだけを終える。成功したら、何も表示しない。プロセスの終わりは待たない |
+| `tivisor terminate --api PATH` | `Terminate`。`--instance ID` を付けると、その `instance` のプロセスだけを終える。`--unchanged-since JOB` を付けると、そのジョブの保存の後に VM が動いていないときだけ終える（6.5）。動いていれば、何も変えずに 1 で終わる。ジョブの番号はプロセスごとに 1 から数えるので、`--instance` も必須にする。成功したら、何も表示しない。プロセスの終わりは待たない |
 | `tivisor console --api PATH` | シリアルポートを端末から操作する。引数と終了コードは[シリアルコンソール](../04-devices/05-serial-console.md)の 2 章 |
 | `tivisor pause`、`resume`、`power-button`、`reset`（どれも `--api PATH`） | `Pause`、`Resume`、`PressPowerButton`、`Reset`。`--request-id ID` と `--instance ID` を付けられる。`resume` は、理由 `operator` を外す。期限は既定の 30 秒とする。成功したら何も表示しない。`reset` だけは、待つべき VM の番号を `Boot:` の行に表示し、次の VM の始まりは待たない |
 | `tivisor save --api PATH DIR` | ファイルを作って渡し、ジョブの終わりを待ち、名前を確定する。`--terminate`、`--timeout-seconds N`、`--instance ID` を付けられる。動作と終了コードは下の「保存」 |
@@ -799,6 +799,7 @@ Varlink の仕様にない規則は、この章にあるものがすべてであ
 - **保存に成功した後、名前の確定に失敗したときは、VM の状態によらず、ファイルを消さずに 4 で終わる。** VM が一時停止したまま残っていることを確かめても、消すまでの間に、ほかのクライアントが VM を終えることがある。そのとき、ファイルはゲストの唯一のデータになる。消してよい条件を知らせ、消すかは利用者が決める。確定の最後に、`DIR` がまだ同じフォルダを指すことも確かめ、違えば失敗とする。
 - **`--terminate` がないときは、VM の状態を調べてから表示する。** `GetJob`、`GetStatus` の順に読み、`vm_unchanged` が真で、その後も同じ `instance` が一時停止中のときだけ、「一時停止中」とみなす。逆の順では、2 つの間に終わった VM を見分けられない。動かずに終わった VM でも、`vm_unchanged` は真のままのためである。名前の確定に失敗したときも、同じ方法で調べて表示する。動いていれば、保存データはいまのディスクと合わないと警告する。確かめられなければ、「一時停止中」と言わずに、理由を警告する。どちらも保存データは完成しているので、終了コードは 0 のままである。調べた後に再開されたことは分からない。
 - ジョブの `boot` は、保存した VM の番号である。保存を頼む前の値と違うことがある。VM を止める前に、ゲストがリセットすることがあるためである。
+- **一時停止中と表示するときは、`--instance` と `--unchanged-since` を付けた `tivisor terminate` を、そのまま打てる形で最後の行に出す。** ディスクを写した後に、間にほかの利用者が動かした VM を終わらせないためである。パスは、シェルが特別に扱う文字があれば引用符で囲む。
 - **ファイルを残すときは、消してよい条件に `instance` を含めて知らせる。** `tivisor status` が示す VM が、同じ `instance` で、動いているか一時停止中のときだけ消してよい。ソケットを別のプロセスが使っていれば、元の VM は終わっていて、残ったファイルが唯一のデータかもしれない。
 - 応答を受け取れなければ、同じ `request_id` と `instance` で送り直す。VMM は、接続が切れても保存を続けている。30 秒応答がない（失敗が 3 回以上続いた）か、別のプロセスに替わったか、ジョブがなければ、結果は分からないとして、`*.partial` を残して 4 で終わる。
 - 1 回目の SIGHUP、SIGINT、SIGTERM では `CancelJob` を送り、ジョブの終わりを待つ。保存のほうが早ければ、名前を確定する。2 回目では、待たずに `*.partial` を残して 4 で終わる。1 秒以内の同じシグナルは数えない。結果が決まった後のシグナルは終了コードを変えない。最後のメッセージを書けずに止まっているときだけ、決まったコードですぐに終わる。
@@ -836,7 +837,8 @@ tivisor run --api /run/vm1/api --kernel vmlinuz --cpus 2 --memory-mib 1024 --dis
 
 tivisor save --api /run/vm1/api /var/lib/vm1/saved
 # ここで、ストレージ側のスナップショットを取れる。VM も装置も止まっている
-tivisor terminate --api /run/vm1/api
+# 前のコマンドが表示した行。スナップショットを取る間に VM が動いていれば、断られる
+tivisor terminate --api /run/vm1/api --instance 0f3c… --unchanged-since job-1
 wait            # プロセスが終わるまで、ディスクを使わない（D-37）
 
 tivisor restore /var/lib/vm1/saved --api /run/vm1/api --kernel vmlinuz --disk root.img
@@ -852,7 +854,7 @@ tivisor restore /var/lib/vm1/saved --api /run/vm1/api --kernel vmlinuz --disk ro
 | 6 | プロセスの終わりを待つ | 終了コード 0 | |
 | 7 | `tivisor restore` | イベント `started` | `creating`、`running` |
 
-- **上のコマンドの例では、スナップショットを取る間に別のクライアントが VM を再開しても、分からない。** `tivisor terminate` は条件を付けずに終えるためである。ほかの利用者がいるときは、API で `unchanged_since` を付けて終える。
+- **`tivisor terminate` が、VM が動いていたとして断ったら、取ったスナップショットは保存データと合わないことがある。** スナップショットを使わず、保存からやり直す。`--unchanged-since` を付けないと、これは分からない。プログラムからは、`ListJobs` で番号を読むか、API の `unchanged_since` を使う。
 
 `Save` は、実行中の VM を自分で止める。先に `Pause` した VM も保存できる。ディスクのスナップショットを取らないなら、`tivisor save --terminate` で 1〜5 をまとめて行える。3 の前に接続が切れたら、同じ `request_id` で `Save` を送り直すか、`ListJobs` で探す。
 

@@ -192,23 +192,42 @@ fn look(socket: &Path, instance: &str, job: &Job) -> Now {
     }
 }
 
-/// What a VM that has continued means for the complete data.
-const DO_NOT_COMBINE: &str = "The saved data do not fit to its disks any more, so do not continue \
-                              the saved VM with them as they are now";
+/// Why a VM is not ended that has continued.
+pub const HAS_CHANGED: &str = "it has continued, was reset or has failed after it was saved. The saved \
+                               data do not fit to its disks any more, so do not continue the saved \
+                               VM with them as they are now";
+
+/// The command that ends this VM, but only as long as it has done nothing since the save.
+fn terminate_command(socket: &Path, instance: &str, job: &Job) -> String {
+    let (path, id) = (shell_word(socket), job.id());
+    format!("tivisor terminate --api {path} --instance {instance} --unchanged-since {id}")
+}
+
+/// The path as a shell reads it.
+fn shell_word(path: &Path) -> String {
+    let is_simple = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
+    match path.to_str() {
+        Some(path) if !path.is_empty() && path.chars().all(is_simple) => path.into(),
+        Some(path) if !path.contains(char::is_control) => {
+            format!("'{}'", path.replace('\'', r"'\''"))
+        }
+        // The message could not show it.
+        _ => "PATH".into(),
+    }
+}
 
 impl Now {
-    /// What the user has to know if the VM is not ended.
-    fn describe(&self) -> String {
+    /// What the user has to know if the VM is not ended. `command` is the one that ends it.
+    fn describe(&self, command: &str) -> String {
         match self {
-            Self::Paused => {
-                "The VM is still paused. Do not copy its disks or continue the saved VM \
-                             with them after this one has run again. tivisor resume continues this \
-                             VM, and tivisor terminate ends it"
-                    .into()
-            }
-            Self::Changed => format!(
-                "warning: the VM has continued, was reset or has failed after it was saved. {DO_NOT_COMBINE}"
+            Self::Paused => format!(
+                "The VM is still paused. Do not copy its disks or continue the saved VM with them after \
+                 this one has run again. tivisor resume continues this VM. This ends it, unless it has \
+                 run until then:\n{command}"
             ),
+            Self::Changed => {
+                format!("warning: the VM is not paused any more as it was saved: {HAS_CHANGED}")
+            }
             Self::Unknown(reason) => format!(
                 "warning: {reason}. So it is not certain that the VM is still paused. If it has run \
                  after it was saved, the saved data do not fit to its disks. tivisor status shows what \
@@ -233,7 +252,8 @@ fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
     // As late as possible, because others can use the VM too. The code does not depend on it.
     let now = |code| {
         signals::set_end(code);
-        look(socket, instance, job).describe()
+        let command = terminate_command(socket, instance, job);
+        look(socket, instance, job).describe(&command)
     };
     if !options.terminate {
         return End::new(0, format!("{text}\n{}", now(0)));
@@ -269,9 +289,7 @@ fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
                  {error}"
             ),
         ),
-        Err(error) if error.is_changed_since_save() => not_ended(&format!(
-            "it has continued, was reset or has failed after it was saved. {DO_NOT_COMBINE}"
-        )),
+        Err(error) if error.is_changed_since_save() => not_ended(HAS_CHANGED),
         // Also a VMM that is too old for the condition.
         Err(error) => not_ended(&format!("{error}\n{}", now(EXIT_NOT_TERMINATED))),
     }
@@ -564,6 +582,22 @@ mod signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The user copies it into a shell.
+    #[test]
+    fn the_command_for_the_end_works_for_every_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let is_shown = |path: &[u8], expected: &str| {
+            let text = shell_word(Path::new(std::ffi::OsStr::from_bytes(path)));
+            assert_eq!(text, expected);
+        };
+        is_shown(b"/run/vm-1/api", "/run/vm-1/api");
+        is_shown(b"/a b/$x", "'/a b/$x'");
+        is_shown(b"it's", r"'it'\''s'");
+        is_shown(b"", "''");
+        is_shown(b"/a\nb", "PATH");
+        is_shown(b"/\xff", "PATH");
+    }
 
     #[test]
     fn only_a_long_silence_with_several_errors_has_no_result() {
