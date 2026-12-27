@@ -14,6 +14,7 @@ use tivisor::isolation::{Isolation, Uses};
 use tivisor::machine::{BootSource, Config, Machine, VmState};
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, Disk, VirtioPci};
+use tivisor::vmgenid::GenerationId;
 
 #[macro_use]
 mod common;
@@ -21,6 +22,8 @@ mod common;
 mod boot;
 #[path = "common/efi.rs"]
 mod efi;
+#[path = "common/generation.rs"]
+mod generation;
 #[path = "common/stuck.rs"]
 mod stuck;
 #[path = "common/pci.rs"]
@@ -32,6 +35,7 @@ use boot::{
     BAR_VALUES, BARS_WORK, READY, bar_initramfs, has_no_problems, kernel, program_output,
     reboot_initramfs,
 };
+use generation::{RESEEDED, generation_initramfs, the_id};
 use test_device::TestDevice;
 use uefi::{NO_BOOT_OPTION, Running, disk, empty_disk, firmware};
 
@@ -557,6 +561,68 @@ fn bars_work_with_a_page_more_than_3_gib() {
 #[test]
 fn bars_work_with_5_gib() {
     linux_uses_the_bars(5 << 30);
+}
+
+/// The firmware makes the place of the value uncacheable (S-A7), so it is not enough that Linux is
+/// told. For each change, its driver must find another value than before, and a program must find the
+/// new one. A change of one byte cannot look like two changes.
+#[test]
+fn linux_finds_every_new_generation_id() {
+    const CHANGES: usize = 20;
+    let _alone = alone();
+    let linux = disk(|path| {
+        let line = "console=ttyS0 panic=-1";
+        efi::create_linux_disk(path, &kernel(), &generation_initramfs(), line);
+    });
+    let first = [1; 16];
+    let mut config = config_with(
+        firmware_with_order(&[DISK]),
+        2,
+        256 * MIB,
+        vec![(DISK, linux)],
+    );
+    config.generation_id = Some(GenerationId::from_bytes(first));
+    let guest = Running::new(config, create_restricted);
+    // The kernel can print a message in the middle of a line of the program.
+    let wait_for_program = |line: &str, count| {
+        guest.wait_until(&format!("{line:?} number {count}"), |output| {
+            program_output(output).matches(line).count() >= count
+        });
+    };
+    let (mut presses, mut reseeded) = (0, 0);
+    // If the driver takes something for a change that is none, one of the next steps finds that.
+    let mut check = |id, changes| {
+        guest.wait_for(RESEEDED, changes);
+        assert!(guest.handle.press_power_button().is_ok());
+        presses += 1;
+        wait_for_program("TiVisor: pressed.\r\n", presses);
+        let all = guest.output.text();
+        let output = program_output(&all);
+        let last = output.rfind("TiVisor: id = ").unwrap();
+        let id = the_id(GenerationId::from_bytes(id));
+        assert!(output[last..].starts_with(&id), "no {id:?} in:\n{all}");
+        assert_eq!(all.matches(RESEEDED).count(), changes, "{all}");
+    };
+    let mut id = first;
+    for boot in 1..=2 {
+        wait_for_program("TiVisor: ready.\r\n", boot);
+        // A reset does not change the value.
+        check(id, reseeded);
+        for change in 0..CHANGES {
+            id[change % id.len()] += 1;
+            let new = GenerationId::from_bytes(id);
+            guest.handle.change_generation_id(new).unwrap();
+            reseeded += 1;
+            check(id, reseeded);
+            // It is told, but finds the same value.
+            guest.handle.change_generation_id(new).unwrap();
+            check(id, reseeded);
+        }
+        if boot == 1 {
+            guest.handle.reset().unwrap();
+        }
+    }
+    guest.end();
 }
 
 /// A device with one BAR in slot 5, in a machine with a disk.

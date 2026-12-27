@@ -138,7 +138,7 @@ fn the_commands_make_correct_tables() {
             assert_eq!(number(&fadt[140..148]), signatures[b"DSDT"]);
             assert_eq!(loaded.table(signatures[b"APIC"]), madt(&ids));
             assert_eq!(loaded.table(signatures[b"MCFG"]), mcfg());
-            assert_eq!(loaded.table(signatures[b"DSDT"]), dsdt(&map, false));
+            assert_eq!(loaded.table(signatures[b"DSDT"]), dsdt(&map));
         }
     }
 }
@@ -148,7 +148,7 @@ fn the_commands_make_correct_tables() {
 #[test]
 fn both_ways_give_the_same_tables() {
     let ids: Vec<_> = (0..9).collect();
-    let direct = tables(&ids, &map(), false);
+    let direct = tables(&ids, &map());
     let loaded = Loaded::new(&firmware_files(&ids, &map()), START + RSDP_LEN as u64);
     let offset = (loaded.start - START) as usize;
     assert_eq!(direct[offset..], loaded.content);
@@ -229,10 +229,9 @@ fn the_tables_do_not_change() {
             GIB,
             46,
             [
-                0x68b6_bfdb_ae9b_265e,
                 0x758a_7e86_84e4_4e34,
-                0x6fb2_82dd_1b2d_ca82,
-                0x3f53_ba93_9284_b701,
+                0xe02f_d3a3_82a0_fc66,
+                0xb46e_2f71_8b33_0954,
             ],
         ),
         (
@@ -240,10 +239,9 @@ fn the_tables_do_not_change() {
             5 * GIB,
             40,
             [
-                0x8c58_318d_abf1_a4fc,
                 0x11a9_4749_afc4_3f86,
-                0x92cb_3679_eff2_1db8,
-                0x3f53_ba93_9284_b701,
+                0x1db2_5d0e_a06d_24b4,
+                0xb46e_2f71_8b33_0954,
             ],
         ),
         (
@@ -251,10 +249,9 @@ fn the_tables_do_not_change() {
             GIB,
             46,
             [
-                0x3159_af5b_13f5_649c,
                 0xe352_4e91_25fd_e5c4,
-                0x0352_4b99_db3b_f09e,
-                0x7f95_abb6_f1c8_4a88,
+                0x5987_1f15_56f6_533a,
+                0xf5d1_3063_24b5_5294,
             ],
         ),
         (
@@ -262,10 +259,9 @@ fn the_tables_do_not_change() {
             5 * GIB,
             40,
             [
-                0x4d80_38c6_22c0_0a5e,
                 0x4173_4c8f_1cc1_cd56,
-                0x5d88_9ae7_34f8_091c,
-                0x7f95_abb6_f1c8_4a88,
+                0x9d8f_20e0_7231_58a0,
+                0xf5d1_3063_24b5_5294,
             ],
         ),
         (
@@ -273,10 +269,9 @@ fn the_tables_do_not_change() {
             GIB,
             46,
             [
-                0x0ade_9355_45de_e00c,
                 0x9b0c_6391_8679_1522,
-                0x40e5_c6e4_ad39_cb5c,
-                0x382f_a0da_fc73_3099,
+                0x4dd2_6dac_59ef_36bd,
+                0x8b8b_703f_dd3a_c66c,
             ],
         ),
         (
@@ -284,10 +279,9 @@ fn the_tables_do_not_change() {
             5 * GIB,
             40,
             [
-                0xeef1_ee99_f146_2612,
                 0x00bc_b146_5688_2c44,
-                0xa87c_ebc3_138e_f212,
-                0x382f_a0da_fc73_3099,
+                0x6394_e1a1_4e0c_1f87,
+                0x8b8b_703f_dd3a_c66c,
             ],
         ),
     ] {
@@ -296,17 +290,11 @@ fn the_tables_do_not_change() {
         let uefi = AddressMap::uefi(ram_size, bits).unwrap();
         let [(_, firmware_tables), (_, commands)] = firmware_files(&ids, &uefi);
         let found = [
-            digest(&tables(&ids, &direct, false)),
-            digest(&tables(&ids, &direct, true)),
+            digest(&tables(&ids, &direct)),
             digest(&firmware_tables),
             digest(&commands),
         ];
-        let names = [
-            "direct boot",
-            "with a generation ID",
-            "firmware",
-            "commands",
-        ];
+        let names = ["direct boot", "firmware", "commands"];
         for ((name, found), expected) in names.iter().zip(found).zip(expected) {
             if found != expected {
                 wrong.push(format!(

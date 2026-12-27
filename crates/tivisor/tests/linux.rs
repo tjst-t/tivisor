@@ -45,7 +45,7 @@ use boot::{
     BAR_VALUES, BARS_WORK, bar_initramfs, cpio, elf, has_no_problems, kernel, program_output,
 };
 use clocks::read_clocks;
-use generation::{RESEEDED, generation_initramfs};
+use generation::{RESEEDED, generation_initramfs, the_id};
 use test_device::{MsixSerial, TestDevice};
 
 const MIB: u64 = 1 << 20;
@@ -1244,6 +1244,11 @@ fn linux_notices_every_new_generation_id() {
             return false;
         }
         assert_eq!(seen, (changes, presses), "{all}");
+        if presses > 0 {
+            let last = program.rfind("TiVisor: id = ").unwrap();
+            let id = the_id(GenerationId::from_bytes(id));
+            assert!(program[last..].starts_with(&id), "no {id:?} in:\n{all}");
+        }
         if changes == CHANGES + TOGETHER {
             return true;
         }

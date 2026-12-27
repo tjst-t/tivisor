@@ -19,6 +19,7 @@ use crate::smbios::Uuid;
 use crate::topology::Topology;
 use crate::virtio::{DeviceThread, VirtioPci};
 use crate::vm::VmError;
+use crate::vmgenid::{self, GenerationId};
 
 use crate::uefi::{NO_BOOT_OPTION, Running, empty_disk, firmware};
 
@@ -372,6 +373,34 @@ fn firmware_starts_again_after_a_reset_by_the_guest() {
         starts[1].ends_with(first) && starts[2].ends_with(first),
         "{output}"
     );
+    guest.end();
+}
+
+/// The value of the VM Generation ID has its place because the firmware writes nothing there, and
+/// nothing around it, for example to look for RAM or to copy its own code.
+#[test]
+fn the_firmware_leaves_the_place_of_the_generation_id_alone() {
+    const START: u64 = 0xa_0000;
+    const LEN: usize = 384 << 10;
+    let _alone = alone();
+    let id = GenerationId::random().unwrap();
+    let mut config = config(firmware(), 2);
+    config.generation_id = Some(id);
+    config.add_devices = Box::new(|vm, _, _| {
+        vm.write_ram(START, &[0xa5; LEN])?;
+        Ok(())
+    });
+    let mut expected = vec![0xa5; LEN];
+    let place = (vmgenid::ADDRESS - START) as usize;
+    expected[place..place + 16].copy_from_slice(&id.to_bytes());
+    let guest = Running::new(config, |config| Machine::new(host(), config).unwrap());
+    for count in 1..=2 {
+        guest.wait_for(NO_BOOT_OPTION, count);
+        let ram = guest.handle.read_ram(START, LEN);
+        let changed = ram.iter().zip(&expected).position(|(a, b)| a != b);
+        assert_eq!(changed.map(|i| START + i as u64), None, "start {count}");
+        guest.handle.reset().unwrap();
+    }
     guest.end();
 }
 

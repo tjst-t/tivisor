@@ -189,7 +189,7 @@ impl Guest {
     }
 
     fn id(&self) -> GenerationId {
-        self.handle.generation_id().unwrap()
+        self.handle.generation_id()
     }
 
     /// Saves the VM, and lets it continue. Returns the value that the guest has.
@@ -348,7 +348,7 @@ fn the_guest_waits_until_the_new_value_is_stored() {
         let handle = machine.handle();
         let thread = thread::spawn(move || machine.run());
         let result = results.recv_timeout(TIMEOUT).unwrap();
-        assert_eq!(result, (handle.generation_id().unwrap(), 0));
+        assert_eq!(result, (handle.generation_id(), 0));
         wait_for_output(output, "the guest", |text| !text.is_empty());
         if saves {
             let Files { state, ram, .. } = &files;

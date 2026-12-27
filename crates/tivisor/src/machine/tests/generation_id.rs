@@ -82,7 +82,7 @@ fn a_save_and_a_change_exclude_each_other() {
             sender.send((change, for_hook.generation_id())).unwrap();
         });
         save(&handle, &files).unwrap();
-        let expected = (Err(OperationError::Busy), Some(id(1)));
+        let expected = (Err(OperationError::Busy), id(1));
         assert_eq!(answer.try_recv(), Ok(expected), "{point:?}");
         assert_eq!(seen_by_guest(&handle), (id(1), false), "{point:?}");
         let state = SavedState::read_from_file(&files[0]).unwrap();
@@ -245,7 +245,7 @@ fn a_change_waits_for_another_one() {
         assert_eq!(value(), id(3));
     });
     drop(source);
-    assert_eq!(handle.generation_id(), Some(id(3)));
+    assert_eq!(handle.generation_id(), id(3));
     handle.end();
     assert_requested(&result);
     let ids: Vec<_> = ids.try_iter().collect();
@@ -256,7 +256,7 @@ fn a_change_waits_for_another_one() {
 fn a_change_needs_a_vm_that_does_not_start_or_end() {
     let (machine, text, ids) = running(None);
     let handle = machine.handle();
-    let first = handle.generation_id().unwrap();
+    let first = handle.generation_id();
     let refused = |state| Err(OperationError::NotAllowed(state));
     let change = |handle: &MachineHandle| handle.change_generation_id(id(2));
     assert_eq!(change(&handle), refused(VmState::NotStarted));
@@ -280,7 +280,7 @@ fn a_change_needs_a_vm_that_does_not_start_or_end() {
     });
     // It is as after a start, so there is nothing to notice.
     assert_eq!(seen_by_guest(&handle), (id(2), false));
-    assert_eq!(handle.generation_id(), Some(id(2)));
+    assert_eq!(handle.generation_id(), id(2));
     handle.end();
     let (mut machine, end) = result.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(end.unwrap(), End::Requested);
@@ -368,7 +368,7 @@ fn each_attempt_to_restore_has_another_value() {
     // Until it continues, nobody else can decide something else.
     let machine = machine.unwrap();
     let handle = machine.handle();
-    assert_eq!(handle.generation_id(), Some(second));
+    assert_eq!(handle.generation_id(), second);
     let result = run(machine);
     wait_until("it waits", || handle.state() == VmState::Prepared);
     assert_eq!(
@@ -383,9 +383,9 @@ fn each_attempt_to_restore_has_another_value() {
     assert_eq!(ids.try_iter().collect::<Vec<_>>(), [(0, second)]);
 }
 
-/// Its tables do not tell the guest where the value is (#189).
+/// As a VM without firmware. `tests/uefi.rs` has a guest that finds the value.
 #[test]
-fn a_vm_with_firmware_has_no_value_yet() {
+fn a_vm_with_firmware_has_a_value_from_the_start() {
     let image = vec![0xf4; Firmware::IMAGE_SIZE as usize];
     let boot = BootSource::Firmware(Firmware::new(image));
     let topology = Topology::one_package(1);
@@ -393,16 +393,15 @@ fn a_vm_with_firmware_has_no_value_yet() {
     let ids = new_ids(&mut config);
     let machine = Machine::new(Host::open().unwrap(), config).unwrap();
     let handle = machine.handle();
-    assert_eq!(handle.generation_id(), None);
+    let first = handle.generation_id();
+    assert_ne!(first, id(0));
     let result = run(machine);
     wait_until("the VM runs", || handle.has_started());
-    assert_eq!(seen_by_guest(&handle), (id(0), false));
-    assert_eq!(
-        handle.change_generation_id(id(2)),
-        Err(OperationError::NotAllowed(VmState::Running))
-    );
-    assert_eq!(seen_by_guest(&handle), (id(0), false));
+    assert_eq!(seen_by_guest(&handle), (first, false));
+    handle.change_generation_id(id(2)).unwrap();
+    assert_eq!(seen_by_guest(&handle), (id(2), true));
     handle.end();
     assert_requested(&result);
-    assert_eq!(ids.try_iter().count(), 0);
+    let ids: Vec<_> = ids.try_iter().map(|(_, id)| id).collect();
+    assert_eq!(ids, [first, id(2)]);
 }

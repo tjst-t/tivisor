@@ -16,9 +16,11 @@ use crate::vm::{Vm, VmError};
 
 /// Where the value is in guest RAM.
 ///
-/// Nothing else is in this page, which is just below the ACPI tables. Memory maps report it
-/// as reserved. The guest searches this area for option ROMs, which begin at multiples of
-/// 2 KiB, so the value, which is random, has another place.
+/// Nothing else is in this page, which is just below the ACPI tables of a direct boot. The memory map
+/// that the operating system gets reports it as reserved, or leaves it out after a start with UEFI
+/// firmware. That firmware writes nothing here, but it makes the whole area uncacheable for the guest
+/// (S-A7). The guest searches this area for option ROMs, which begin at multiples of 2 KiB, so the
+/// value, which is random, has another place.
 pub(crate) const ADDRESS: u64 = 0xd_f010;
 const _: () = assert!(ADDRESS.is_multiple_of(8));
 
@@ -80,8 +82,6 @@ pub enum OnRestore {
 ///
 /// This is for the time before the vCPUs run: when a VM starts or is reset, and when it is
 /// restored. A restored VM then needs [`notify`] after its devices have their state (S-L6).
-///
-/// Only VMs that [`linux::boot`](crate::linux::boot) has started tell the guest where the value is.
 pub fn set(vm: &Vm, id: GenerationId) -> Result<(), VmError> {
     vm.write_ram(ADDRESS, &id.to_bytes())
 }
@@ -131,10 +131,15 @@ mod tests {
 
     #[test]
     fn the_value_has_a_reserved_page_for_itself() {
-        let map = AddressMap::direct_boot(2 << 20, 46).unwrap();
         let page = ADDRESS - ADDRESS % PAGE_SIZE;
-        let region = map.regions().find(|r| r.range.contains(page, PAGE_SIZE));
-        assert_eq!(region.unwrap().kind, RegionKind::LegacyRam);
+        for map in [
+            AddressMap::direct_boot(2 << 20, 46),
+            AddressMap::uefi(256 << 20, 46),
+        ] {
+            let map = map.unwrap();
+            let region = map.regions().find(|r| r.range.contains(page, PAGE_SIZE));
+            assert_eq!(region.unwrap().kind, RegionKind::LegacyRam);
+        }
         assert!(page + PAGE_SIZE <= acpi::START);
         assert!(ADDRESS + 16 <= page + PAGE_SIZE);
     }

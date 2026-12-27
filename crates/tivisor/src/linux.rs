@@ -238,7 +238,7 @@ pub(crate) fn check(map: &AddressMap, source: &LinuxBoot) -> Result<(), BootErro
 pub fn boot(vm: &Vm, vcpus: &mut [Vcpu], source: &LinuxBoot) -> Result<(), BootError> {
     let plan = Plan::new(vm.address_map(), source)?;
     let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
-    let acpi = acpi::tables(&apic_ids, vm.address_map(), true);
+    let acpi = acpi::tables(&apic_ids, vm.address_map());
     check_table_size(&acpi, acpi::START..smbios::START)?;
     let smbios = smbios::tables(&Hardware::of(vm, vcpus, source.identity)?);
     check_table_size(&smbios, smbios::START..smbios::END)?;

@@ -116,15 +116,6 @@ impl BootSource {
         }
     }
 
-    /// Whether the guest can find its VM Generation ID. Nobody has decided yet where UEFI firmware
-    /// would have to put it.
-    fn has_generation_id(&self) -> bool {
-        match self {
-            Self::Kernel(_) => true,
-            Self::Firmware(_) => false,
-        }
-    }
-
     /// The image that the guest finds below 4 GiB. Empty if there is none.
     fn firmware_image(&self) -> &[u8] {
         match self {
@@ -170,8 +161,12 @@ impl BootSource {
         match self {
             Self::Kernel(kernel) => linux::boot(vm, vcpus, &kernel.source(identity, id)),
             // New vCPUs are at the reset vector already, and the RAM is empty, as after a reset
-            // of a real machine. Everything else is up to the firmware.
-            Self::Firmware(_) => Ok(vcpus.iter().try_for_each(Vcpu::enable_fast_strings)?),
+            // of a real machine. Only the value has a fixed place, which the firmware leaves alone.
+            // Everything else is up to the firmware.
+            Self::Firmware(_) => {
+                vmgenid::set(vm, id)?;
+                Ok(vcpus.iter().try_for_each(Vcpu::enable_fast_strings)?)
+            }
         }
     }
 }
@@ -197,8 +192,6 @@ pub struct Config {
     /// is up to the caller: a VM that continues where it was turned off needs the same value again,
     /// and one whose disks were set back needs a new one. Without a value, which is right for a new
     /// VM, there is a random one, and [`Event::NewGenerationId`] tells it.
-    ///
-    /// A guest that starts from [`BootSource::Firmware`] cannot find it yet, so it is not used.
     pub generation_id: Option<GenerationId>,
     /// Receives what the guest sends to COM1, under the conditions of [`Serial`]. The
     /// output of all VMs follows each other here.
@@ -774,8 +767,6 @@ struct State {
     has_no_format: bool,
     /// The value is in the RAM of the VM too, and each reset writes it again (S-L3).
     id: MachineId,
-    /// [`BootSource::has_generation_id`].
-    has_generation_id: bool,
 }
 
 impl State {
@@ -949,12 +940,11 @@ impl Shared {
                 ram,
                 ids: Vec::new(),
                 has_no_format: false,
-                // `Machine::with_stage` sets both.
+                // `Machine::with_stage` sets it.
                 id: MachineId {
                     value: GenerationId::from_bytes([0; 16]),
                     is_unannounced: false,
                 },
-                has_generation_id: false,
             }),
             changed: Condvar::new(),
             delays,
@@ -1752,11 +1742,9 @@ impl MachineHandle {
         Ok(f(&source.power, state.statistics.count))
     }
 
-    /// The VM Generation ID (S-A7), which only [`Self::change_generation_id`] changes. `None` if
-    /// the guest cannot find it, because the VM starts from [`BootSource::Firmware`].
-    pub fn generation_id(&self) -> Option<GenerationId> {
-        let state = self.0.lock();
-        state.has_generation_id.then_some(state.id.value)
+    /// The VM Generation ID (S-A7), which only [`Self::change_generation_id`] changes.
+    pub fn generation_id(&self) -> GenerationId {
+        self.0.lock().id.value
     }
 
     /// Gives the VM another VM Generation ID and tells the guest. Later resets keep it.
@@ -1768,9 +1756,8 @@ impl MachineHandle {
     ///
     /// This does not wait. A paused guest notices it after [`Self::resume`].
     ///
-    /// The errors are [`OperationError::NotAllowed`] if there is no VM, or if its guest cannot find
-    /// the value ([`Self::generation_id`]), [`OperationError::Ended`], and [`OperationError::Busy`]
-    /// while the VM is saved, starts, or is reset. Nothing has changed then.
+    /// The errors are [`OperationError::NotAllowed`] if there is no VM, [`OperationError::Ended`], and
+    /// [`OperationError::Busy`] while the VM is saved, starts, or is reset. Nothing has changed then.
     ///
     /// After a success, there is an [`Event::NewGenerationId`], also if the VM is reset or ends at the
     /// same time. In that case, it can be missing if the value is the one of the last event, and after
@@ -1782,16 +1769,13 @@ impl MachineHandle {
         if now.exists() && state.is_last() {
             return Err(OperationError::Ended);
         }
-        if !state.has_generation_id {
-            return Err(OperationError::NotAllowed(now));
-        }
         let source = state.changeable_vm().map_err(|e| match e {
             PowerButtonError::NotRunning => OperationError::NotAllowed(now),
             _ => OperationError::Busy,
         })?;
         // With the lock, so that no save and no other change can begin before this is complete.
         let changed = vmgenid::change(&source.vm, &source.power, id);
-        changed.expect("a VM that has the value has RAM there");
+        changed.expect("every VM has RAM there");
         state.id = MachineId {
             value: id,
             // The event can get lost if the guest asks for a reset now. `run_threads` looks at that.
@@ -2084,13 +2068,9 @@ impl Machine {
         let id = MachineId {
             value: match config.generation_id {
                 Some(id) => id,
-                None if plan.boot.has_generation_id() => {
-                    GenerationId::random().map_err(MachineError::Random)?
-                }
-                // Nobody sees it.
-                None => GenerationId::from_bytes([0; 16]),
+                None => GenerationId::random().map_err(MachineError::Random)?,
             },
-            is_unannounced: config.generation_id.is_none() && plan.boot.has_generation_id(),
+            is_unannounced: config.generation_id.is_none(),
         };
         plan.boot.check(&plan.map, &plan.identity, id.value)?;
         let kept = Kept {
@@ -2130,7 +2110,6 @@ impl Machine {
             let mut state = shared.lock();
             state.has_no_format = plan.boot.saved_as().is_none();
             state.id = id;
-            state.has_generation_id = plan.boot.has_generation_id();
             let vcpus = 0..plan.topology.vcpus();
             state.ids = vcpus.map(|index| plan.topology.apic_id(index)).collect();
         }

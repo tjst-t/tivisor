@@ -182,7 +182,7 @@
 | 範囲 | 用途 |
 |---|---|
 | 0〜640 KiB | RAM |
-| 640 KiB〜1 MiB | 従来の PC の領域。直接起動では ACPI などの表と、VM Generation ID の値だけを置く |
+| 640 KiB〜1 MiB | 従来の PC の領域。直接起動では ACPI などの表と、VM Generation ID の値だけを置く。UEFI 用では、VMM は VM Generation ID の値だけを置く |
 | 1 MiB〜低位 RAM の上限（UEFI 用と直接起動用は 3 GiB、BIOS 用は 2 GiB） | RAM |
 | 低位 RAM の上限〜4 GiB | 32 ビット BAR、MMCONFIG、IOAPIC（0xFEC00000）、LAPIC（0xFEE00000）、TSS 領域、ファームウェア |
 | 4 GiB〜 | 残りの RAM、ホットプラグ用の範囲、64 ビット BAR |

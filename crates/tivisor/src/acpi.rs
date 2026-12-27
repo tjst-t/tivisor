@@ -45,12 +45,11 @@ const TABLES_FILE: &str = "etc/acpi/tables";
 const PCI_BUSES: AddressRange = AddressRange::constant(0, PCI_CONFIG.len() >> 20);
 
 /// Builds the tables for vCPUs with these APIC IDs and this layout. The result belongs
-/// at [`START`] and begins with the RSDP. `has_generation_id` tells whether the VM has a VM
-/// Generation ID.
-pub(crate) fn tables(apic_ids: &[u32], map: &AddressMap, has_generation_id: bool) -> Vec<u8> {
+/// at [`START`] and begins with the RSDP.
+pub(crate) fn tables(apic_ids: &[u32], map: &AddressMap) -> Vec<u8> {
     const BEFORE: usize = RSDP_LEN.next_multiple_of(ALIGNMENT);
     let start = START + BEFORE as u64;
-    let tables = Tables::new(apic_ids, map, has_generation_id);
+    let tables = Tables::new(apic_ids, map);
     let mut result = rsdp(start + tables.xsdt as u64).to_vec();
     result.resize(BEFORE, 0);
     result.extend(tables.at(start));
@@ -61,10 +60,9 @@ pub(crate) fn tables(apic_ids: &[u32], map: &AddressMap, has_generation_id: bool
 /// which the configuration device should have them. `map` must be [`AddressMap::uefi`], because the
 /// windows for BARs come from it.
 ///
-/// There is no RSDP, because the firmware makes its own one, and a new XSDT. A VM Generation ID is
-/// not described, because it has no place in these VMs yet.
+/// There is no RSDP, because the firmware makes its own one, and a new XSDT.
 pub(crate) fn firmware_files(apic_ids: &[u32], map: &AddressMap) -> [(&'static str, Vec<u8>); 2] {
-    let tables = Tables::new(apic_ids, map, false);
+    let tables = Tables::new(apic_ids, map);
     let mut commands = Commands::default();
     commands.load(TABLES_FILE, ALIGNMENT as u32);
     for &(offset, width) in &tables.pointers {
@@ -94,7 +92,7 @@ struct Tables {
 }
 
 impl Tables {
-    fn new(apic_ids: &[u32], map: &AddressMap, has_generation_id: bool) -> Self {
+    fn new(apic_ids: &[u32], map: &AddressMap) -> Self {
         let mut tables = Self {
             content: Vec::new(),
             pointers: Vec::new(),
@@ -102,7 +100,7 @@ impl Tables {
             xsdt: 0,
         };
         let facs = tables.add(&facs(), &[]);
-        let dsdt = tables.add(&dsdt(map, has_generation_id), &[]);
+        let dsdt = tables.add(&dsdt(map), &[]);
         let fadt = fadt(facs as u32, dsdt as u32, apic_ids.len());
         let listed = [
             tables.add(&fadt, &FADT_POINTERS),
@@ -276,7 +274,7 @@ fn port_registers(port: u16, len: u8, access_size: u8) -> [u8; 12] {
 
 /// The AML code: the values that turn the power off, the PCI root, the real-time clock and
 /// the VM Generation ID. The other sleep states are not offered (S-A5).
-fn dsdt(map: &AddressMap, has_generation_id: bool) -> Vec<u8> {
+fn dsdt(map: &AddressMap) -> Vec<u8> {
     const PCI_EXPRESS_ROOT: u16 = 0x0a08;
     const PCI_ROOT: u16 = 0x0a03;
     const RESERVED_RESOURCES: u16 = 0x0c02;
@@ -328,22 +326,14 @@ fn dsdt(map: &AddressMap, has_generation_id: bool) -> Vec<u8> {
             aml::name(b"_CRS", &aml::resources(&clock)),
         ],
     );
-    let mut devices = vec![root, reserved, clock];
-    let mut events = Vec::new();
-    if has_generation_id {
-        devices.push(generation_id());
-        events.push(aml::scope(
-            b"_GPE",
-            &[aml::method(
-                &event_method(GeneralEvent::GenerationId),
-                &[aml::notify(b"_SB_", GENERATION_ID, vmgenid::CHANGED)],
-            )],
-        ));
-    }
+    let events = [aml::method(
+        &event_method(GeneralEvent::GenerationId),
+        &[aml::notify(b"_SB_", GENERATION_ID, vmgenid::CHANGED)],
+    )];
     let code = [
         aml::name(b"_S5_", &s5),
-        aml::scope(b"_SB_", &devices),
-        events.concat(),
+        aml::scope(b"_SB_", &[root, reserved, clock, generation_id()]),
+        aml::scope(b"_GPE", &events),
     ];
     // Revision 2 makes integers 64 bits wide.
     table(b"DSDT", 2, &code.concat())
@@ -467,7 +457,7 @@ mod tests {
 
     #[test]
     fn the_xsdt_lists_all_tables() {
-        let tables = listed_tables(&tables(&[0], &map(), true));
+        let tables = listed_tables(&tables(&[0], &map()));
         let signatures: Vec<_> = tables.iter().map(|t| &t[..4]).collect();
         assert_eq!(signatures, [b"FACP", b"APIC", b"MCFG"]);
     }
@@ -485,7 +475,7 @@ mod tests {
 
     #[test]
     fn fadt_describes_the_power_management() {
-        let tables = tables(&[0], &map(), true);
+        let tables = tables(&[0], &map());
         let fadt = &listed_tables(&tables)[0];
         assert_eq!((fadt.len(), fadt[8], fadt[131]), (276, 6, 3));
 
@@ -533,7 +523,7 @@ mod tests {
     fn more_than_8_vcpus_need_the_cluster_model() {
         let flags = |vcpus| {
             let ids: Vec<_> = (0..vcpus).collect();
-            number(&listed_tables(&tables(&ids, &map(), true))[0][112..116])
+            number(&listed_tables(&tables(&ids, &map()))[0][112..116])
         };
         assert_eq!(flags(8), 0x565);
         assert_eq!(flags(9), 0x4_0565);
@@ -564,11 +554,11 @@ mod tests {
 
     #[test]
     fn dsdt_describes_the_power_off_state_and_the_devices() {
-        let dsdt = dsdt(&map(), false);
+        let dsdt = dsdt(&map());
         assert_eq!(sum(&dsdt), 0);
         let code = [
             &b"\x08_S5_\x12\x06\x04\0\0\0\0"[..],
-            b"\x10\x46\x12\\_SB_",
+            b"\x10\x45\x17\\_SB_",
             b"\x5b\x82\x4c\x09PCI0",
             b"\x08_HID\x0c\x41\xd0\x0a\x08",
             b"\x08_CID\x0c\x41\xd0\x0a\x03",
@@ -602,28 +592,15 @@ mod tests {
             b"\x08_CRS\x11\x0d\x0a\x0a",
             b"\x47\x01\x70\x00\x70\x00\x01\x02",
             b"\x79\0",
-        ];
-        assert_eq!(dsdt[36..], code.concat());
-    }
-
-    #[test]
-    fn dsdt_describes_the_generation_id() {
-        let (without, with) = (dsdt(&map(), false), dsdt(&map(), true));
-        assert_eq!(sum(&with), 0);
-        let device = [
-            &b"\x5b\x82\x4d\x04VGEN"[..],
+            b"\x5b\x82\x4d\x04VGEN",
             b"\x08_HID\x0dVMGENCTR\0",
             b"\x08_CID\x0dVM_Gen_Counter\0",
             b"\x08_DDN\x0dVM_Gen_Counter\0",
             b"\x08ADDR\x12\x08\x02\x0c\x10\xf0\x0d\0\0",
+            b"\x10\x1a\\_GPE",
+            b"\x14\x13_E00\0\x86\\\x2e_SB_VGEN\x0a\x80",
         ];
-        let device = device.concat();
-        let events = b"\x10\x1a\\_GPE\x14\x13_E00\0\x86\\\x2e_SB_VGEN\x0a\x80";
-        assert_eq!(with.len(), without.len() + device.len() + events.len());
-        let (before, end) = with.split_at(with.len() - events.len());
-        assert_eq!(end, events);
-        // The new device is the last one of the scope.
-        assert_eq!(before[before.len() - device.len()..], device);
+        assert_eq!(dsdt[36..], code.concat());
     }
 
     #[test]
