@@ -5,8 +5,10 @@ use std::time::Duration;
 
 use tivisor::api::{Console, Events, Jobs, Operator, Status, Vm};
 use tivisor::blockers::IO_LIMIT;
-use tivisor::machine::{MachineHandle, OperationError, PowerButtonError, VmState};
-use tivisor::save::{Progress, SaveError, SaveFiles, Saved};
+use tivisor::machine::{
+    ChangedSinceSave, MachineHandle, OperationError, PowerButtonError, VmState,
+};
+use tivisor::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 
 use super::end::{Interruption, lock};
 use super::{Arguments, RNG_SLOT};
@@ -186,6 +188,11 @@ impl Operator for Source {
         saved
     }
 
+    fn is_unchanged_since(&self, moment: SavedMoment) -> bool {
+        self.machine()
+            .is_ok_and(|machine| machine.is_unchanged_since(moment))
+    }
+
     fn press_power_button(&self) -> Result<(), PowerButtonError> {
         let shared = lock(&self.interruption);
         let machine = shared.machine_in_use().ok_or(PowerButtonError::NotRunning);
@@ -201,10 +208,11 @@ impl Operator for Source {
             .reset()
     }
 
-    fn terminate(&self) {
-        lock(&self.interruption).terminate(&self.messages);
+    fn terminate(&self, unchanged_since: Option<SavedMoment>) -> Result<(), ChangedSinceSave> {
+        let result = lock(&self.interruption).terminate(unchanged_since, &self.messages);
         #[cfg(test)]
         super::defects::before_reply();
+        result
     }
 }
 

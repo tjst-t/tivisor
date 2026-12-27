@@ -18,7 +18,7 @@ use crate::blockers::{Blocker, Code};
 use crate::devices::{NotStopped, Unfinished};
 use crate::json::Value;
 use crate::machine::{Activity, LateAnswer, OperationError, VmState};
-use crate::save::SaveError;
+use crate::save::{SaveError, Saved, SavedMoment};
 use crate::saved::{RamFileError, SavedStateError};
 
 const SAVE: Question = Question::Save {
@@ -650,7 +650,7 @@ fn a_defect_during_a_save_ends_the_job() {
 fn a_success_tells_which_disks_were_not_flushed() {
     let (model, answering) = running_vm();
     *model.save.lock().unwrap() = Box::new(|_, _, _| {
-        Ok(crate::save::Saved {
+        Ok(Saved {
             disks_not_flushed: vec![2],
             ..saved()
         })
@@ -660,7 +660,8 @@ fn a_success_tells_which_disks_were_not_flushed() {
     assert_eq!(job(&answering, 1), expected);
 }
 
-/// The guest can reset itself while the save waits for the VM to be paused.
+/// The VM can be reset before it is paused, and also just after the save has succeeded. Only the save
+/// itself knows which one it was.
 #[test]
 fn a_success_tells_which_vm_was_saved() {
     let (model, answering) = running_vm();
@@ -670,11 +671,125 @@ fn a_success_tells_which_vm_was_saved() {
             unreachable!();
         };
         vm.boot += 3;
+        Ok(saved_at(2, 1))
+    });
+    assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
+    let expected = "job-1 a succeeded 0 67108864 2";
+    assert_eq!(job(&answering, 1), expected);
+}
+
+/// A save without a problem, of the VM with this number.
+fn saved_at(boot: u64, stop: u64) -> Saved {
+    Saved {
+        moment: SavedMoment { boot, stop },
+        ..saved()
+    }
+}
+
+/// Somebody who ends the VM because of its saved data would otherwise lose what it has done since
+/// then.
+#[test]
+fn the_end_can_depend_on_whether_the_vm_has_continued_since_a_save() {
+    let (model, answering) = running_vm();
+    let shared = Arc::clone(&model);
+    let mut stops = 0;
+    *model.save.lock().unwrap() = Box::new(move |_, _, _| {
+        stops += 1;
+        let saved = saved_at(0, stops);
+        *shared.unchanged_since.lock().unwrap() = Some(saved.moment);
+        Ok(saved)
+    });
+    let end = |number| {
+        let question = Question::Terminate {
+            unchanged_since: Some(number),
+        };
+        error_of(question, &ask(&answering, &asked(question)))
+    };
+    let unchanged = |number| {
+        let reply = ask(&answering, &asked(Question::GetJob { number }));
+        match at(&read(&reply).1, "job.vm_unchanged") {
+            Some(Value::Boolean(is_unchanged)) => Some(*is_unchanged),
+            None | Some(Value::Null) => None,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(end(1).as_deref(), Some("JobNotFound"));
+    assert_eq!(end(0).as_deref(), Some("JobNotFound"));
+    for id in ["a", "b"] {
+        assert_eq!(error(&answering, &with_two(SAVE, id), two_files()), None);
+    }
+    let changed = Some("ChangedSinceSave");
+    assert_eq!(end(1).as_deref(), changed);
+    assert_eq!([unchanged(1), unchanged(2)], [Some(false), Some(true)]);
+    let list = ask(&answering, &asked(Question::ListJobs));
+    for (i, expected) in [(0, false), (1, true)] {
+        let (_, list) = read(&list);
+        let found = at(&list, &format!("jobs.{i}.vm_unchanged"));
+        assert_eq!(found, Some(&Value::Boolean(expected)));
+    }
+    assert!(model.ends.lock().unwrap().is_empty());
+    assert_eq!(end(2), None);
+    let moment = SavedMoment { boot: 0, stop: 2 };
+    assert_eq!(*model.ends.lock().unwrap(), [Some(moment)]);
+
+    // A job without data is never enough, also if it still runs.
+    let begun = Arc::<Gate>::default();
+    let (for_save, end_it) = (Arc::clone(&begun), Arc::<Gate>::default());
+    let is_over = Arc::clone(&end_it);
+    *model.save.lock().unwrap() = Box::new(move |_, _, _| {
+        for_save.open();
+        is_over.wait();
+        Err(SaveError::Reset)
+    });
+    thread::scope(|scope| {
+        let third = with_two(SAVE, "c");
+        let answering = &answering;
+        let saving = scope.spawn(move || save(answering, &third, two_files()));
+        begun.wait();
+        let (while_it_runs, is_unchanged) = (end(3), unchanged(3));
+        // The end would destroy the data that the client of the third one waits for.
+        let of_another = end(2);
+        end_it.open();
+        saving.join().unwrap();
+        assert_eq!(while_it_runs.as_deref(), changed);
+        assert_eq!(is_unchanged, None);
+        assert_eq!(of_another.as_deref(), Some("Busy save"));
+    });
+    assert_eq!(end(3).as_deref(), changed);
+    assert_eq!(unchanged(3), None);
+    assert_eq!(model.ends.lock().unwrap().len(), 1);
+
+    // Without the condition, the VM ends in any case.
+    *model.unchanged_since.lock().unwrap() = None;
+    let question = Question::Terminate {
+        unchanged_since: None,
+    };
+    assert_eq!(error_of(question, &ask(&answering, &asked(question))), None);
+    assert_eq!(model.ends.lock().unwrap().last(), Some(&None));
+}
+
+/// Whoever learns the end of a job can ask for the next operation at once.
+#[test]
+fn nothing_is_in_progress_when_the_end_of_a_job_is_told() {
+    let (model, answering) = running_vm();
+    let (shared, other) = (Arc::clone(&model), answering.clone());
+    let was_asked = Arc::new(Mutex::new(false));
+    let for_save = Arc::clone(&was_asked);
+    *model.save.lock().unwrap() = Box::new(move |_, _, _| {
+        let (other, was_asked) = (other.clone(), Arc::clone(&for_save));
+        // The next one to look at the jobs is the end of this job.
+        *shared.before_jobs.lock().unwrap() = Some(Box::new(move || {
+            let pause = Question::Pause {
+                timeout: SAVE_TIMEOUT,
+            };
+            assert!(matches!(other.answer(&asked(pause)), Next::Operate(_)));
+            *was_asked.lock().unwrap() = true;
+        }));
         Ok(saved())
     });
     assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
-    let expected = "job-1 a succeeded 0 67108864 3";
-    assert_eq!(job(&answering, 1), expected);
+    assert!(*was_asked.lock().unwrap());
+    assert_eq!(events(&model), ["job running job-1", "job succeeded job-1"]);
 }
 
 /// Otherwise somebody could not find out how the last save has ended.
@@ -684,6 +799,7 @@ fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
     let start = Instant::now();
     let ended = || crate::api::jobs::Ended::Succeeded {
         disks_not_flushed: Vec::new(),
+        moment: SavedMoment::default(),
     };
     for number in 1..=MAX_JOBS as u64 {
         let job = jobs.begin("a", 1, 0, start).unwrap();
@@ -741,8 +857,8 @@ fn the_list_of_the_largest_jobs_fits() {
         let ended = crate::api::jobs::Ended::Failed(error);
         jobs.finish(job.number, ended, 0, Instant::now());
     }
-    let list = crate::api::request::answer_jobs(&jobs.all(), &names).unwrap();
-    let one = crate::api::request::answer_job(&jobs.all()[0], &names).unwrap();
+    let list = crate::api::request::answer_jobs(&jobs.all(), &names, &|_| true).unwrap();
+    let one = crate::api::request::answer_job(&jobs.all()[0], &names, &|_| true).unwrap();
     println!("{} and {} bytes", list.len(), one.len());
     assert!(at(&read(&list).1, "jobs.15.error.message").is_some());
     assert_eq!(at(&read(&list).1, "jobs.0.error.blockers.0"), None);

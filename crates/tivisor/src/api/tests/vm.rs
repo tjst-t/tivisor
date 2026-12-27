@@ -14,9 +14,10 @@ use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
 use crate::json::Object;
 use crate::machine::{
-    Activity, MachineStatus, OperationError, PowerButtonError, ResetStatistics, VmState,
+    Activity, ChangedSinceSave, MachineStatus, OperationError, PowerButtonError, ResetStatistics,
+    VmState,
 };
-use crate::save::{Progress, SaveError, SaveFiles, Saved};
+use crate::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 use crate::serial::SerialInput;
 
 pub(super) const VM: &str = "io.github.tjst-t.tivisor.vm0";
@@ -100,9 +101,15 @@ impl Operator for Fake {
         unreachable!("the tests of the operations have another VM");
     }
 
-    fn terminate(&self) {
+    fn is_unchanged_since(&self, _: SavedMoment) -> bool {
+        unreachable!("the tests of the operations have another VM");
+    }
+
+    fn terminate(&self, unchanged_since: Option<SavedMoment>) -> Result<(), ChangedSinceSave> {
+        assert_eq!(unchanged_since, None);
         let terminate = self.terminate.lock();
         terminate.unwrap_or_else(PoisonError::into_inner)();
+        Ok(())
     }
 }
 
@@ -326,7 +333,7 @@ fn the_replies_are_as_defined() {
         );
         check(
             fields("method", "Terminate"),
-            Some(&parameters(Question::Terminate, status)),
+            Some(&parameters(END, status)),
         );
         for (refusal, name, value, retry) in [
             (
@@ -359,7 +366,8 @@ fn the_replies_are_as_defined() {
     assert_eq!(at(&capabilities, "instance"), Some(&text("00ff")));
 }
 
-/// `GetCapabilities` has exactly those methods of the definition that can be used.
+/// `GetCapabilities` has exactly those methods of the definition that can be used, and then what was
+/// added to them.
 #[test]
 fn the_features_are_the_methods_that_work() {
     let capabilities = parameters(Question::Capabilities, &status(Vm::Creating));
@@ -382,8 +390,9 @@ fn the_features_are_the_methods_that_work() {
             answer => panic!("{name}: {answer:?}"),
         }
     });
-    let methods = Value::Array(methods.collect());
-    assert_eq!(at(&capabilities, "features"), Some(&methods));
+    let additions = ["Terminate.unchanged_since", "Job.vm_unchanged"];
+    let features = Value::Array(methods.chain(additions.map(text)).collect());
+    assert_eq!(at(&capabilities, "features"), Some(&features));
 }
 
 #[test]
@@ -790,6 +799,10 @@ fn a_panic_while_the_vm_is_asked_is_an_error() {
 
 const TERMINATE: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.Terminate"}"#;
 
+const END: Question = Question::Terminate {
+    unchanged_since: None,
+};
+
 /// `TERMINATE` with these further members.
 fn terminate(more: &str) -> String {
     TERMINATE.replace('}', &format!(",{more}}}"))
@@ -798,19 +811,26 @@ fn terminate(more: &str) -> String {
 #[test]
 fn a_request_to_end_is_checked_before_it_is_done() {
     let ask = |request: &str, descriptors| answer(request.as_bytes(), descriptors);
-    let plain = asked(Question::Terminate);
+    let plain = asked(END);
     assert_eq!(ask(TERMINATE, 0), Answer::Ask(plain.clone()));
-    for (parameters, instance) in [
-        ("{}", None),
-        (r#"{"instance":null}"#, None),
-        (r#"{"instance":""}"#, Some(String::new())),
-        (r#"{"instance":"00fe"}"#, Some("00fe".into())),
+    for (parameters, instance, unchanged_since) in [
+        ("{}", None, None),
+        (r#"{"instance":null,"unchanged_since":null}"#, None, None),
+        (r#"{"instance":""}"#, Some(String::new()), None),
+        (r#"{"instance":"00fe"}"#, Some("00fe".into()), None),
+        (
+            r#"{"instance":"00fe","unchanged_since":"job-3"}"#,
+            Some("00fe".into()),
+            Some(3),
+        ),
+        // There is no such job. It must not mean the same as without one.
+        (r#"{"unchanged_since":""}"#, None, Some(0)),
     ] {
         for descriptors in [0, 1] {
             for wants_reply in [false, true] {
                 let more = format!(r#""parameters":{parameters},"oneway":{}"#, !wants_reply);
                 let expected = Asked {
-                    question: Question::Terminate,
+                    question: Question::Terminate { unchanged_since },
                     instance: instance.clone(),
                     request_id: None,
                     descriptors,
@@ -824,6 +844,7 @@ fn a_request_to_end_is_checked_before_it_is_done() {
     }
     for (wrong, name) in [
         (r#"{"instance":1}"#, "instance"),
+        (r#"{"unchanged_since":3}"#, "unchanged_since"),
         (r#"{"force":true}"#, "force"),
     ] {
         let request = terminate(&format!(r#""parameters":{wrong}"#));

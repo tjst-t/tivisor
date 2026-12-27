@@ -177,16 +177,18 @@ Arguments of save, besides a directory for the files:
                       but not the directory that contains it. A saved VM that is there already is
                       never overwritten.
   --api PATH          The socket of the VM, which is the argument --api of run or restore
-  --terminate         End the VM when the files are complete (optional). This does not happen if a
+  --terminate         End the VM when the files are complete (optional). This does not happen if
+                      somebody has resumed or reset the VM since the save or saves it again, if a
                       signal has come before, or if the host could not write data of the guest to
                       its disks.
   --timeout-seconds N How long the VMM may take to stop the vCPUs and devices and to flush the
                       disks, from 1 to 600 (optional, 60 without it). Writing the RAM is not included.
   --instance TEXT     Do nothing if another process has the socket now (optional). status shows
                       the name of the process as Instance.
-Without --terminate, the VM stays paused after a success, with its devices, so that its disks can be
-copied. Do not use the saved VM with these disks after the VM has run again. If the save fails, the VM
-is as before. A VM with --firmware cannot be saved yet.
+Without --terminate, the VM stays paused after a success, with its devices, so that its disks can
+be copied. Do not use the saved VM with these disks after the VM has run again. If it has done that
+already, there is a warning. If the save fails, the VM is as before. A VM with --firmware
+cannot be saved yet.
 The files contain all of the memory of the guest, also its keys and passwords. Until they are
 complete, their names end with .partial. If save is killed, such files stay, and the VM can be
 paused. Delete them only if that VM still runs or is paused. If it has ended, they can be its only

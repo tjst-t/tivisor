@@ -137,6 +137,35 @@ fn a_part_is_never_taken_for_a_saved_vm() {
     }
 }
 
+/// Without these, the names of complete files could be gone after a power failure of the host.
+#[test]
+fn a_directory_that_cannot_be_flushed_is_an_error() {
+    for is_parent in [false, true] {
+        let directory = Directory::new(&format!("flush-{is_parent}"));
+        let path = directory.saved();
+        let mut files = create(&path);
+        // The kernel refuses to flush through such a descriptor. Everything else works.
+        let open = |path: &Path| {
+            let mut options = OpenOptions::new();
+            options.read(true).custom_flags(libc::O_PATH);
+            options.open(path).unwrap()
+        };
+        let expected: &[&str] = match is_parent {
+            false => {
+                files.directory = open(&path);
+                &[RAM, PARTIAL_STATE]
+            }
+            true => {
+                files.parent = Some(open(&directory.0));
+                &[RAM, STATE]
+            }
+        };
+        let error = files.commit().unwrap_err().to_string();
+        assert!(error.contains("cannot store the names"), "{error}");
+        assert_eq!(names(&path), expected);
+    }
+}
+
 #[test]
 fn what_exists_is_not_changed() {
     type Make = fn(&Path);

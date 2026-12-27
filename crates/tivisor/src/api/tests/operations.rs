@@ -12,9 +12,10 @@ use crate::api::request::{Asked, Question, TIMEOUT as DEFAULT_TIMEOUT};
 use crate::api::status::Summary;
 use crate::api::{Console, Jobs, Status, Vm};
 use crate::machine::{
-    Activity, LateAnswer, MachineStatus, OperationError, PowerButtonError, VmState,
+    Activity, ChangedSinceSave, LateAnswer, MachineStatus, OperationError, PowerButtonError,
+    VmState,
 };
-use crate::save::{Progress, SaveError, SaveFiles, SaveTimes, Saved};
+use crate::save::{Progress, SaveError, SaveFiles, SaveTimes, Saved, SavedMoment};
 use crate::saved::SavedId;
 use crate::serial::SerialInput;
 
@@ -38,6 +39,7 @@ fn name(question: Question) -> &'static str {
         Question::GetJob { .. } => "GetJob",
         Question::CancelJob { .. } => "CancelJob",
         Question::ListJobs => "ListJobs",
+        Question::Terminate { .. } => "Terminate",
         question => panic!("{question:?}"),
     }
 }
@@ -51,6 +53,7 @@ pub(super) type Save =
 pub(super) fn saved() -> Saved {
     Saved {
         id: SavedId([7; 16]),
+        moment: SavedMoment::default(),
         discarded_smis: Vec::new(),
         discarded_shadows: Vec::new(),
         corrected_inputs: 0,
@@ -71,6 +74,12 @@ pub(super) struct Model {
     reset: Act<u64, OperationError>,
     pub(super) save: Mutex<Save>,
     pub(super) jobs: Jobs,
+    /// Called once, when somebody next wants the jobs.
+    pub(super) before_jobs: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The last save, if the VM has not continued since then.
+    pub(super) unchanged_since: Mutex<Option<SavedMoment>>,
+    /// The condition of each successful request to end the VM.
+    pub(super) ends: Mutex<Vec<Option<SavedMoment>>>,
     /// How often each function was called.
     calls: Mutex<BTreeMap<&'static str, u32>>,
     timeouts: Mutex<Vec<Duration>>,
@@ -89,6 +98,9 @@ impl Model {
             reset: Mutex::new(Box::new(|_| Ok(7))),
             save: Mutex::new(Box::new(|_, _, _| Ok(saved()))),
             jobs: Jobs::new(events.clone()),
+            before_jobs: Mutex::default(),
+            unchanged_since: Mutex::default(),
+            ends: Mutex::default(),
             calls: Mutex::default(),
             timeouts: Mutex::default(),
         }
@@ -139,6 +151,10 @@ impl Operator for Model {
         self.call("Resume", &self.operate)
     }
     fn jobs(&self) -> &Jobs {
+        let act = self.before_jobs.lock().unwrap().take();
+        if let Some(act) = act {
+            act();
+        }
         &self.jobs
     }
     fn save(
@@ -159,8 +175,15 @@ impl Operator for Model {
     fn reset(&self) -> Result<u64, OperationError> {
         self.call("Reset", &self.reset)
     }
-    fn terminate(&self) {
-        panic!("nobody has asked for this");
+    fn is_unchanged_since(&self, moment: SavedMoment) -> bool {
+        *self.unchanged_since.lock().unwrap() == Some(moment)
+    }
+    fn terminate(&self, unchanged_since: Option<SavedMoment>) -> Result<(), ChangedSinceSave> {
+        if unchanged_since.is_some_and(|moment| !self.is_unchanged_since(moment)) {
+            return Err(ChangedSinceSave);
+        }
+        self.ends.lock().unwrap().push(unchanged_since);
+        Ok(())
     }
 }
 

@@ -277,12 +277,29 @@ impl From<OperationError> for SaveError {
     }
 }
 
-/// What a successful save tells for the log.
+/// The moment of a save: which VM it was, and since when nothing of it has continued.
+/// [`MachineHandle::is_unchanged_since`] compares it with the VM.
+///
+/// Saves with no resume in between have the same moment, because the VM did nothing between them.
+///
+/// [`MachineHandle::is_unchanged_since`]: crate::machine::MachineHandle::is_unchanged_since
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SavedMoment {
+    /// The number of the VM ([`MachineStatus::boot`](crate::machine::MachineStatus::boot)).
+    pub boot: u64,
+    /// Counts how often a save has stopped the devices. 0 is never one.
+    pub(crate) stop: u64,
+}
+
+/// What a successful save tells, most of it for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Saved {
     /// Connects both files.
     pub id: SavedId,
+    /// Tells later whether these data are still the newest state of the VM.
+    pub moment: SavedMoment,
     /// The vCPUs whose SMI was discarded, because no VM can be restored with it.
     pub discarded_smis: Vec<u32>,
     /// The vCPUs whose interrupt shadow was discarded for the same reason.
@@ -406,7 +423,7 @@ pub struct VmWithState<'a> {
 pub struct WrittenVm<'a> {
     pub(crate) source: &'a Source,
     pub(crate) stopped: Arc<Stopped>,
-    /// Without the time of the pause.
+    /// Without the moment and the time of the pause.
     pub(crate) saved: Saved,
 }
 
@@ -641,6 +658,7 @@ impl<'a> VmWithState<'a> {
         };
         let saved = Saved {
             id: state.id,
+            moment: SavedMoment::default(),
             discarded_smis: ids(|vcpu| vcpu.discarded_smi),
             discarded_shadows: ids(|vcpu| vcpu.discarded_shadow),
             corrected_inputs,

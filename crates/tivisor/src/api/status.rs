@@ -9,8 +9,10 @@ use crate::control::ResetReason;
 use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
 use crate::json::{ObjectWriter, ValueWriter};
-use crate::machine::{Activity, MachineStatus, OperationError, PowerButtonError, VmState};
-use crate::save::{Progress, SaveError, SaveFiles, Saved};
+use crate::machine::{
+    Activity, ChangedSinceSave, MachineStatus, OperationError, PowerButtonError, VmState,
+};
+use crate::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 use crate::saved::random_id;
 
 use super::console::Console;
@@ -65,6 +67,10 @@ pub trait Operator {
         progress: &Progress,
     ) -> Result<Saved, SaveError>;
 
+    /// Whether the VM has done nothing since this save
+    /// ([`MachineHandle::is_unchanged_since`](crate::machine::MachineHandle::is_unchanged_since)).
+    fn is_unchanged_since(&self, moment: SavedMoment) -> bool;
+
     /// Presses the power button if the guest reacts to it
     /// ([`MachineHandle::ask_to_turn_off`](crate::machine::MachineHandle::ask_to_turn_off)).
     fn press_power_button(&self) -> Result<(), PowerButtonError>;
@@ -76,11 +82,14 @@ pub trait Operator {
     /// Ends the VM and the process without asking the guest. If they end already, this changes
     /// nothing. The process waits for a short time until the reply is sent ([`Replies`]).
     ///
+    /// With `unchanged_since`, it only does that if [`Self::is_unchanged_since`] is true, which is
+    /// decided at the same moment. If they end already, this only tells whether that is true.
+    ///
     /// To ask another thread for the end of the process, this may send it [`END_SIGNAL`].
     ///
     /// [`Replies`]: super::Replies
     /// [`END_SIGNAL`]: super::END_SIGNAL
-    fn terminate(&self);
+    fn terminate(&self, unchanged_since: Option<SavedMoment>) -> Result<(), ChangedSinceSave>;
 }
 
 /// A name for [`Operator::instance`] that no other process has.

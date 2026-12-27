@@ -99,6 +99,9 @@ type JobError (
 # still wait for the disk.
 # boot: the number of the VM that was saved. Not null if the job has succeeded. It can be another one
 # than at the start of the job, because a reset can come before the VM is paused.
+# vm_unchanged: not null if the job has succeeded. Whether the saved VM has done nothing since then. If
+# false, it has continued, was reset or has failed, and the saved data do not fit to its disks any more. This
+# stays false if it is paused again. See chapter 6.5 of 02-vmm-socket.md.
 # disks_not_flushed: the job has succeeded, but the host could not flush these disks of the VM before.
 # Data that the guest believes to be written can be missing there, in this VM and in the saved one.
 # error: not null if the job has failed or was canceled
@@ -113,6 +116,7 @@ type Job (
   started_ms: int,
   ended_ms: ?int,
   boot: ?int,
+  vm_unchanged: ?bool,
   disks_not_flushed: []string,
   error: ?JobError
 )
@@ -171,7 +175,9 @@ method Reset(request_id: ?string, instance: ?string) -> (summary: Summary, boot:
 
 # Ends the VM and the process without asking the guest. Does not wait. If they end already, this
 # changes nothing. The process sends the reply before it ends, if the client reads it within a second.
-method Terminate(instance: ?string) -> (summary: Summary)
+# unchanged_since: the ID of a job. The VM only ends if this job has saved it and if it has done nothing
+# since then. Otherwise the error is ChangedSinceSave or JobNotFound. During another save, it is Busy.
+method Terminate(instance: ?string, unchanged_since: ?string) -> (summary: Summary)
 
 # Connects the client to the serial port COM1. The request needs the flag "upgrade" of Varlink. After
 # the reply, the connection carries only bytes, in both directions: what the guest sends, and what
@@ -268,6 +274,10 @@ error TooManyRequests (summary: Summary, retry: string, message: string)
 error TooManyConnections (summary: Summary, retry: string, message: string)
 
 error JobNotFound (summary: Summary, retry: string, message: string)
+
+# The job of Terminate has no saved data (it still runs, has failed or was canceled), or the VM has
+# continued, was reset or has failed since the save. Nothing was changed.
+error ChangedSinceSave (summary: Summary, retry: string, message: string)
 
 # The host refused something, or TiVisor has a defect. The operation may have had an effect.
 error Internal (summary: Summary, retry: string, message: string)

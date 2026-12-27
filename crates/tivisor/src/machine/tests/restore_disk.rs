@@ -1,7 +1,9 @@
 //! A VM with a disk that is saved and restored, with a host whose I/O the test controls (S-J3,
 //! S-J5, S-L5, S-Q9).
 
+use std::cell::Cell;
 use std::fs::File;
+use std::rc::Rc;
 use std::sync::Weak;
 use std::sync::mpsc::{Receiver, channel};
 
@@ -454,6 +456,33 @@ fn a_failed_flush_ends_a_save_and_not_the_vm() {
         assert_eq!(saved.disks_not_flushed, [SLOT]);
     }
     assert_eq!(host.calls(), []);
+    running.end();
+}
+
+/// The flush fails long after somebody has given up, and nobody needs the files any more.
+#[test]
+fn a_failed_flush_does_not_hide_that_the_save_was_canceled() {
+    let host = FakeHost::new(DIRECT);
+    let running = Running::new(&host, &host.disk(options()));
+    running.wait_for("D");
+    host.lock().flush_errors.push_back(libc::EIO);
+    let is_canceled = Rc::new(Cell::new(false));
+    let for_hook = Rc::clone(&is_canceled);
+    hook::set(Point::Withdrawn, move || for_hook.set(true));
+    let files = Files::new();
+    let save_files = SaveFiles {
+        state: &files.state,
+        ram: &files.ram,
+    };
+    let canceled = || is_canceled.get();
+    let error = running.handle.save(&save_files, TIMEOUT, &canceled);
+    let error = error.unwrap_err();
+    assert!(is_canceled.get());
+    assert!(matches!(error, SaveError::Canceled), "{error}");
+    assert_continues(&files, &running.handle);
+    // The error of the disk is not lost.
+    let saved = files.save(&running.handle, TIMEOUT).unwrap();
+    assert_eq!(saved.disks_not_flushed, [SLOT]);
     running.end();
 }
 

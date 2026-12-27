@@ -784,6 +784,9 @@ fn a_reset_cancels_a_save_until_it_has_succeeded() {
             match result {
                 Ok(saved) => {
                     assert!(has_succeeded, "{point:?}");
+                    // Not the number of the next VM.
+                    assert_eq!(saved.moment.boot, resets);
+                    assert!(!guest.handle.is_unchanged_since(saved.moment));
                     let (_, ram) = files.check(&saved);
                     let mut writes = [0; 4];
                     ram.read(WRITES, &mut writes).unwrap();
@@ -1186,6 +1189,91 @@ fn a_resume_has_no_effect_on_a_machine_that_was_started_again() {
     guest.handle.pause(TIMEOUT).unwrap();
     assert_eq!(guest.handle.state(), VmState::Paused);
     guest.end();
+}
+
+/// Whoever relies on the data of a save must notice everything that the VM has done since then, also
+/// if it is paused again. It must not matter how that began or ended.
+#[test]
+fn a_vm_knows_whether_it_has_continued_since_a_save() {
+    let guest = Guest::new();
+    let handle = &guest.handle;
+    let files = Files::new();
+    let first = guest.save(&files).unwrap().moment;
+    assert_eq!(first.boot, 0);
+    // None of these lets it continue.
+    assert_eq!(guest.save(&files).unwrap().moment, first);
+    handle.press_power_button().unwrap();
+    assert!(handle.is_unchanged_since(first));
+
+    handle.resume(TIMEOUT).unwrap();
+    assert!(!handle.is_unchanged_since(first));
+    handle.pause(TIMEOUT).unwrap();
+    assert!(!handle.is_unchanged_since(first));
+    assert_eq!(handle.end_if_unchanged_since(first), Err(ChangedSinceSave));
+
+    let third = guest.save(&files).unwrap().moment;
+    assert!(handle.is_unchanged_since(third) && !handle.is_unchanged_since(first));
+    assert_eq!(handle.end_if_unchanged_since(first), Err(ChangedSinceSave));
+    // From the moment of the request.
+    assert_eq!(handle.reset(), Ok(1));
+    assert!(!handle.is_unchanged_since(third));
+    assert_eq!(handle.end_if_unchanged_since(third), Err(ChangedSinceSave));
+    let fourth = guest.save(&files).unwrap().moment;
+    assert_eq!(fourth.boot, 1);
+    assert!(!handle.is_unchanged_since(third));
+    assert_eq!(handle.state(), VmState::Paused);
+
+    assert_eq!(handle.end_if_unchanged_since(fourth), Ok(true));
+    let is_unchanged = |moment| guest.handle.is_unchanged_since(moment);
+    assert!(is_unchanged(fourth) && !is_unchanged(third));
+    assert_requested(&guest.result);
+    // It has never continued.
+    wait_until("the end", || guest.handle.state() == VmState::Ended);
+    assert!(is_unchanged(fourth) && !is_unchanged(third));
+    assert_eq!(guest.handle.end_if_unchanged_since(fourth), Ok(false));
+    assert_eq!(guest.wishes.resumes.load(SeqCst), 1);
+}
+
+/// A signal can cancel a resume. The guest and the devices have then done nothing.
+#[test]
+fn a_resume_that_is_canceled_before_it_begins_changes_nothing() {
+    let guest = Guest::new();
+    let moment = guest.save(&Files::new()).unwrap().moment;
+    let handle = guest.handle.clone();
+    hook::set(Point::ResumeWanted, move || {
+        assert!(handle.cancel_operations());
+    });
+    let error = guest.handle.resume(TIMEOUT);
+    assert_eq!(error, Err(OperationError::Canceled));
+    assert_eq!(guest.wishes.resumes.load(SeqCst), 0);
+    assert!(guest.handle.is_unchanged_since(moment));
+    assert_eq!(guest.handle.end_if_unchanged_since(moment), Ok(true));
+    assert_requested(&guest.result);
+}
+
+/// A resume and the end at the same time: the VM either ends as it was saved, or is not ended.
+#[test]
+fn a_vm_that_is_resumed_at_the_same_time_is_not_ended_or_never_continues() {
+    let guest = Guest::new();
+    let moment = guest.save(&Files::new()).unwrap().moment;
+    let act = move |handle: &MachineHandle| {
+        assert!(!handle.is_unchanged_since(moment));
+        assert_eq!(handle.end_if_unchanged_since(moment), Err(ChangedSinceSave));
+    };
+    *guest.wishes.on_resume.lock().unwrap() = Some(Box::new(act));
+    guest.handle.resume(TIMEOUT).unwrap();
+    guest.assert_works();
+
+    let moment = guest.save(&Files::new()).unwrap().moment;
+    let handle = guest.handle.clone();
+    hook::set(Point::ResumeWanted, move || {
+        assert_eq!(handle.end_if_unchanged_since(moment), Ok(true));
+    });
+    let error = guest.handle.resume(TIMEOUT);
+    assert_eq!(error, Err(OperationError::Ended));
+    assert_requested(&guest.result);
+    assert!(guest.handle.is_unchanged_since(moment));
+    assert_eq!(guest.wishes.resumes.load(SeqCst), 1);
 }
 
 /// The disk of a saved VM can already be used elsewhere.

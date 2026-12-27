@@ -42,6 +42,8 @@ pub(super) enum Failure {
     Blocked(Vec<Blocker>),
     Rejected(Rejection),
     JobNotFound,
+    /// The VM is not the one any more that a job has saved, or it is not certain.
+    ChangedSinceSave,
     Ending,
     TimedOut(LateAnswer),
     /// The VM is not paused any more.

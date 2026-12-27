@@ -21,7 +21,7 @@ use super::request::{self, Asked, Question, Retry};
 use super::save;
 use super::status::{Operator, Status, Summary};
 use crate::json::TooLong;
-use crate::machine::{OperationError, PowerButtonError};
+use crate::machine::{ChangedSinceSave, OperationError, PowerButtonError};
 use crate::save::SaveFiles;
 use crate::seccomp::{self, Allowed};
 use crate::virtio::Signal;
@@ -351,7 +351,8 @@ impl Answering {
             Question::CancelJob { number } => return self.show(jobs.cancel(number)),
             Question::ListJobs => {
                 let (_, summary) = self.status();
-                let reply = request::answer_jobs(&jobs.all(), &summary.names)?;
+                let is_unchanged = |moment| self.operator.is_unchanged_since(moment);
+                let reply = request::answer_jobs(&jobs.all(), &summary.names, &is_unchanged)?;
                 return Ok(Decision::Done(reply, false));
             }
             _ => {}
@@ -364,8 +365,26 @@ impl Answering {
             (Question::Resume { .. }, Some(before)) => {
                 return Ok(Decision::Operate(Operation::Resume, before.clone()));
             }
-            (Question::Terminate, _) => {
-                self.operator.terminate();
+            (Question::Terminate { unchanged_since }, _) => {
+                let ended = match unchanged_since.map(|number| jobs.get(number)) {
+                    None => self.operator.terminate(None),
+                    Some(None) => return refused(Failure::JobNotFound, &self.status().1),
+                    Some(Some(job)) => match job.moment() {
+                        None => Err(ChangedSinceSave),
+                        // Only this thread begins a save, so none can begin before the end. Its data
+                        // would get lost, and its client expects them.
+                        Some(moment)
+                            if self.shared().running == Some(Operation::Save)
+                                && self.operator.is_unchanged_since(moment) =>
+                        {
+                            return refused(Failure::Busy(Operation::Save), &self.status().1);
+                        }
+                        moment => self.operator.terminate(moment),
+                    },
+                };
+                if let Err(ChangedSinceSave) = ended {
+                    return refused(Failure::ChangedSinceSave, &self.status().1);
+                }
                 Ok(None)
             }
             (Question::Reset, _) => self.operator.reset().map(Some).map_err(Error::Operation),
@@ -397,7 +416,10 @@ impl Answering {
     fn show(&self, job: Option<Job>) -> Result<Decision, TooLong> {
         let (_, summary) = self.status();
         let reply = match job {
-            Some(job) => request::answer_job(&job, &summary.names)?,
+            Some(job) => {
+                let is_unchanged = |moment| self.operator.is_unchanged_since(moment);
+                request::answer_job(&job, &summary.names, &is_unchanged)?
+            }
             None => request::write_failure(&Failure::JobNotFound, &summary)?,
         };
         Ok(Decision::Done(reply, false))
@@ -501,8 +523,10 @@ impl Answering {
                 "TiVisor has a defect; its messages tell more",
             )),
         };
-        // Those who learn the end can use the files, and ask for the next operation.
+        // Before `finish`, which tells everybody that the job is over: they can use the files then,
+        // whose descriptors this process must not have any more, and ask for the next operation.
         drop(descriptors);
+        // Only for a job without a success, which knows its VM.
         let now = catch_unwind(AssertUnwindSafe(|| self.status().1.boot));
         self.shared().running = None;
         let boot = now.unwrap_or(before.boot);
@@ -547,7 +571,8 @@ impl Answering {
         // may fail, or the job would never end.
         self.shared().records.begins_job(id, job.number);
         let reply = jobs.get(job.number);
-        let reply = reply.and_then(|job| request::answer_job(&job, &before.names).ok());
+        // It still runs, so nobody asks for the change of the VM.
+        let reply = reply.and_then(|job| request::answer_job(&job, &before.names, &|_| false).ok());
         Ok(Ok(Begun {
             files,
             timeout,

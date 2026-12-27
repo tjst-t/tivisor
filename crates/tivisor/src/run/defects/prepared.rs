@@ -9,12 +9,14 @@ use tivisor::api::{Operator, Vm};
 use tivisor::clock::GuestTime;
 use tivisor::config_space::{ConfigSpace, Decoding, Identity};
 use tivisor::linux::Kernel;
-use tivisor::machine::{Activity, End, OperationError, PowerButtonError, SavedVm, VmState};
+use tivisor::machine::{
+    Activity, ChangedSinceSave, End, OperationError, PowerButtonError, SavedVm, VmState,
+};
 use tivisor::pci::{
     DeviceNotRestored, DeviceNotSaved, DeviceState, IoCompletion, PciFunction, Saveable,
     SlowOperations, StopCompletion,
 };
-use tivisor::save::SaveFiles;
+use tivisor::save::{SaveFiles, SavedMoment};
 use tivisor::saved::{DeviceKind, SavedState};
 use tivisor::vmgenid::OnRestore;
 
@@ -151,7 +153,7 @@ fn end_prepared(state: SavedState, ram: &File, by_signal: bool) -> (Option<u8>, 
         assert!(!lock(&interruption).signal(libc::SIGTERM, &messages));
         assert!(!lock(&interruption).is_waiting());
     } else {
-        source.terminate();
+        source.terminate(None).unwrap();
     }
     let after = state();
     assert!(
@@ -236,7 +238,7 @@ fn the_guest_of_a_restored_vm_is_asked_from_the_moment_when_its_devices_continue
         thread::sleep(Duration::from_millis(1));
     }
     assert!(lock(&interruption).is_waiting());
-    source.terminate();
+    source.terminate(None).unwrap();
     let result = main.join().unwrap();
     lock(&interruption).report_end(&handle, result, &messages);
     let code = finish(&interruption, None, &messages, TIMEOUT);
@@ -277,8 +279,58 @@ fn nobody_changes_a_vm_after_a_signal() {
     assert_eq!(button, Err(PowerButtonError::NotRunning));
     assert_eq!(source.reset(), Err(OperationError::Ended));
     assert_eq!(source.pause(TIMEOUT), Err(OperationError::Canceled));
-    source.terminate();
+    source.terminate(None).unwrap();
     assert_eq!(main.join().unwrap(), Ok(End::Requested));
+}
+
+/// Somebody else can use the VM after its save. The process then does not end, or tells the client
+/// that data are lost.
+#[test]
+fn a_saved_vm_only_ends_on_a_condition_if_it_has_not_continued() {
+    for continues in [false, true] {
+        let mut machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+        let handle = machine.handle();
+        let (_reader, writer) = io::pipe().unwrap();
+        let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+        let interruption = Arc::<Mutex<Interruption>>::default();
+        let source = Source::for_test(Arc::clone(&interruption), messages.clone());
+        // There is no VM yet, so it cannot be a saved one.
+        let early = source.terminate(Some(SavedMoment::default()));
+        assert_eq!(early, Err(ChangedSinceSave));
+        assert!(!lock(&interruption).is_over());
+        lock(&interruption).machine = Some(handle.clone());
+        let main = thread::spawn(move || machine.run().map_err(|e| e.to_string()));
+        let start = Instant::now();
+        while !handle.has_started() {
+            assert!(start.elapsed() < TIMEOUT);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let [state, ram] = [(); 2].map(|()| memory_file());
+        let files = SaveFiles {
+            state: &state,
+            ram: &ram,
+        };
+        let moment = handle.save(&files, TIMEOUT, &|| false).unwrap().moment;
+        let expected = match continues {
+            false => Ok(()),
+            true => {
+                source.resume(TIMEOUT).unwrap();
+                source.pause(TIMEOUT).unwrap();
+                assert_eq!(source.terminate(Some(moment)), Err(ChangedSinceSave));
+                assert!(!lock(&interruption).was_asked());
+                assert_eq!(handle.state(), VmState::Paused);
+                source.terminate(None).unwrap();
+                Err(ChangedSinceSave)
+            }
+        };
+        // The same answer while it ends, and after that.
+        assert_eq!(source.terminate(Some(moment)), expected);
+        assert_eq!(source.is_unchanged_since(moment), !continues);
+        let result = main.join().unwrap();
+        lock(&interruption).report_end(&handle, result, &messages);
+        assert_eq!(source.terminate(Some(moment)), expected);
+        assert_eq!(finish(&interruption, None, &messages, TIMEOUT), Some(0));
+    }
 }
 
 /// Only the machine can say that nothing has happened, and it does not here.

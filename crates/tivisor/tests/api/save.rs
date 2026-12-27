@@ -185,6 +185,45 @@ fn a_saved_vm_waits_until_it_is_resumed_and_can_be_saved_again() {
     assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
 }
 
+/// A second user can continue the VM and pause it again. Its state looks the same then, but to end it
+/// would lose what the guest has done.
+#[test]
+fn the_end_of_a_saved_vm_can_depend_on_its_job() {
+    let directory = directory();
+    let (mut vmm, _) = start(&directory, write_memory());
+    let end = |vmm: &Vmm, id: &str| {
+        let request = format!(
+            "{{\"method\":\"{VM}.Terminate\",\"parameters\":{{\"unchanged_since\":\"{id}\"}}}}\0"
+        );
+        call(&mut connect(&vmm.socket).unwrap(), request.as_bytes())
+    };
+    let refused = |reply: io::Result<String>, name: &str| {
+        let reply = reply.unwrap();
+        let expected = format!(r#"{{"error":"{VM}.{name}","#);
+        assert!(reply.starts_with(&expected), "{reply}");
+    };
+    refused(end(&vmm, "job-1"), "JobNotFound");
+    let job = save(&mut vmm, "a", &Files::new());
+    assert_contains(&job, &[r#""boot":0,"vm_unchanged":true,"#]);
+    resume(&mut vmm);
+    vmm.wait_for_guest();
+    let (code, _, errors) = in_time("pause", &vmm.socket, &[]);
+    assert!(code == Some(0) || errors.contains("NotAllowed"), "{errors}");
+    refused(end(&vmm, "job-1"), "ChangedSinceSave");
+    assert_eq!(state_of(&vmm), "paused");
+    let job = wait_for_job(&mut vmm, "job-1");
+    assert_contains(&job, &[r#""boot":0,"vm_unchanged":false,"#]);
+
+    let job = save(&mut vmm, "b", &Files::new());
+    assert_contains(&job, &[r#""vm_unchanged":true,"#]);
+    refused(end(&vmm, "job-1"), "ChangedSinceSave");
+    // The reply can be late, but then the process ends too.
+    if let Ok(reply) = end(&vmm, "job-2") {
+        assert!(reply.starts_with(r#"{"parameters""#), "{reply}");
+    }
+    assert_eq!(vmm.wait().code(), Some(0), "{}", vmm.errors());
+}
+
 /// The guest only stands still for a file that a save could write to.
 #[test]
 fn no_file_is_changed_that_is_not_new() {

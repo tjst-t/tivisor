@@ -259,11 +259,55 @@ fn without_a_server_nothing_is_sent() {
     );
 }
 
+const TERMINATE: Question = Question::Terminate {
+    unchanged_since: None,
+};
+
+/// Only the VMM knows whether the VM is still the one that was saved.
+#[test]
+fn the_client_can_end_only_a_vm_that_has_not_continued() {
+    let job = |unchanged: &str| {
+        format!(
+            r#"{{"parameters":{{"job":{{"id":"job-7","state":"succeeded","done_bytes":1,"total_bytes":1,"boot":2,"disks_not_flushed":[]{unchanged}}}}}}}"#
+        ) + "\0"
+    };
+    for (member, expected) in [
+        (r#","vm_unchanged":true"#, Some(true)),
+        (r#","vm_unchanged":false"#, Some(false)),
+        (r#","vm_unchanged":null"#, None),
+        // From an older VMM.
+        ("", None),
+    ] {
+        let files = [0; 2].map(|_| std::fs::File::open("/dev/null").unwrap());
+        let [state, ram] = files.each_ref().map(AsFd::as_fd);
+        let identity = Identity {
+            request_id: "x".into(),
+            instance: "0f".into(),
+        };
+        let request = r#"{"method":"io.github.tjst-t.tivisor.vm0.Save","parameters":{"state_descriptor":0,"ram_descriptor":1,"timeout_ms":1000,"request_id":"x","instance":"0f"}}"#;
+        let job = receive_for(request, job(member).into_bytes(), |path| {
+            client::save(path, &identity, state, ram, Duration::from_secs(1)).unwrap()
+        });
+        assert_eq!(job.vm_unchanged, expected, "{member}");
+
+        let request = r#"{"method":"io.github.tjst-t.tivisor.vm0.Terminate","parameters":{"instance":"0f","unchanged_since":"job-7"}}"#;
+        for (error, is_changed) in [("ChangedSinceSave", true), ("JobNotFound", false)] {
+            let reply = format!(
+                "{{\"error\":\"io.github.tjst-t.tivisor.vm0.{error}\",\"parameters\":{{\"message\":\"m\"}}}}\0"
+            );
+            let result = receive_for(request, reply.into_bytes(), |path| {
+                client::terminate_saved(path, "0f", &job)
+            });
+            assert_eq!(result.unwrap_err().is_changed_since_save(), is_changed);
+        }
+    }
+}
+
 #[test]
 fn the_client_can_end_the_vm() {
-    let good = answer_question(Question::Terminate, "00ff", &status(Vm::Creating)).unwrap();
+    let good = answer_question(TERMINATE, "00ff", &status(Vm::Creating)).unwrap();
     for (instance, parameters) in [
-        (None, ""),
+        (None, r#","parameters":{}"#),
         (Some("a\"b"), r#","parameters":{"instance":"a\"b"}"#),
     ] {
         let request =

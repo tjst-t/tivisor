@@ -140,37 +140,89 @@ fn save(socket: &Path, options: &Options) -> End {
             return remove(files, end);
         }
     }
-    // Not the number from the start: the guest can have reset itself before it was paused.
-    let saved = Saved {
-        instance,
-        boot: job.boot,
-    };
     if let Err(error) = files.commit() {
         let error = format!("the VM was saved, but the files cannot get their names: {error}");
         // Without the VM, these are the only data of the guest.
-        let text = match is_still_there(socket, &saved) {
-            Ok(()) => {
+        let reason = match look(socket, instance, &job) {
+            Now::Paused => {
                 let text = format!(
                     "{error}\nThe VM is still paused, so nothing is lost. The saved data are deleted. \
                      tivisor resume continues the VM"
                 );
                 return remove(files, End::failed(text));
             }
-            Err(reason) => format!("error: {error}\n{reason}\n{}", keep(directory, instance)),
+            Now::Changed => "The VM has continued, was reset or has failed after that".into(),
+            Now::Unknown(reason) => reason,
         };
+        let text = format!("error: {error}\n{reason}\n{}", keep(directory, instance));
         return End::new(EXIT_UNKNOWN, text);
     }
-    finish(socket, options, &saved, &job)
+    finish(socket, options, instance, &job)
 }
 
-/// The VM that was saved.
-struct Saved<'a> {
-    instance: &'a str,
-    boot: Option<u64>,
+/// What the VM does after it was saved.
+enum Now {
+    /// It has done nothing since then.
+    Paused,
+    /// It is not the one any more that was saved.
+    Changed,
+    /// It cannot be told, for example because the VM ends. This is the reason.
+    Unknown(String),
+}
+
+/// Finds out what the VM does. Somebody else can change that at any time.
+fn look(socket: &Path, instance: &str, job: &Job) -> Now {
+    let unknown = |error| Now::Unknown(format!("The state of the VM is unknown: {error}"));
+    // The state first. A VM that is resumed and paused again before the second reply is then not
+    // taken for one that has stood still.
+    let now = match client::current(socket) {
+        Ok(now) if now.instance != instance => {
+            return Now::Unknown("Another process has the socket now".into());
+        }
+        Ok(now) => now,
+        Err(error) => return unknown(error),
+    };
+    match client::job(socket, instance, job).map(|job| job.vm_unchanged) {
+        Ok(Some(true)) if now.is_paused() => Now::Paused,
+        Ok(Some(true)) => {
+            Now::Unknown("The VM ends, or another operation is not finished yet".into())
+        }
+        Ok(Some(false)) => Now::Changed,
+        Ok(None) => {
+            Now::Unknown("The VM does not tell whether it has continued after the save".into())
+        }
+        Err(error) => unknown(error),
+    }
+}
+
+/// What a VM that has continued means for the complete data.
+const DO_NOT_COMBINE: &str = "The saved data do not fit to its disks any more, so do not continue \
+                              the saved VM with them as they are now";
+
+impl Now {
+    /// What the user has to know if the VM is not ended.
+    fn describe(&self) -> String {
+        match self {
+            Self::Paused => {
+                "The VM is still paused. Do not copy its disks or continue the saved VM \
+                             with them after this one has run again. tivisor resume continues this \
+                             VM, and tivisor terminate ends it"
+                    .into()
+            }
+            Self::Changed => format!(
+                "warning: the VM has continued, was reset or has failed after it was saved. {DO_NOT_COMBINE}"
+            ),
+            Self::Unknown(reason) => format!(
+                "warning: {reason}. So it is not certain that the VM is still paused. If it has run \
+                 after it was saved, the saved data do not fit to its disks. tivisor status shows what \
+                 it does now, but not whether it has run"
+            ),
+        }
+    }
 }
 
 /// What to do after the data are complete. Nothing here changes them any more.
-fn finish(socket: &Path, options: &Options, saved: &Saved<'_>, job: &Job) -> End {
+fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
     let mut text = format!("the VM was saved in {:?}", options.directory);
     let disks = &job.disks_not_flushed;
     if !disks.is_empty() {
@@ -181,11 +233,13 @@ fn finish(socket: &Path, options: &Options, saved: &Saved<'_>, job: &Job) -> End
             disks.join(", ")
         );
     }
-    let paused = "The VM is still paused. Do not copy its disks or continue the saved VM with them \
-                  after this one has run again. tivisor resume continues this VM, and tivisor \
-                  terminate ends it";
+    // As late as possible, because others can use the VM too. The code does not depend on it.
+    let now = |code| {
+        signals::set_end(code);
+        look(socket, instance, job).describe()
+    };
     if !options.terminate {
-        return End::new(0, format!("{text}\n{paused}"));
+        return End::new(0, format!("{text}\n{}", now(0)));
     }
     let not_ended = |reason: &str| {
         End::new(
@@ -197,19 +251,19 @@ fn finish(socket: &Path, options: &Options, saved: &Saved<'_>, job: &Job) -> End
     };
     if !disks.is_empty() {
         return not_ended(&format!(
-            "decide first what to do about the warning. {paused}"
+            "decide first what to do about the warning\n{}",
+            now(EXIT_NOT_TERMINATED)
         ));
     }
-    // Somebody else could have continued it, and then its newest state is not the saved one.
-    if let Err(reason) = is_still_there(socket, saved) {
-        return not_ended(&reason);
-    }
-    // As late as possible.
     if let Some(signal) = signals::caught() {
         let name = signals::name(signal);
-        return not_ended(&format!("{name} has come before that. {paused}"));
+        return not_ended(&format!(
+            "{name} has come before that\n{}",
+            now(EXIT_NOT_TERMINATED)
+        ));
     }
-    match client::terminate(socket, Some(saved.instance)) {
+    // The VMM only does it if the VM has not continued. Nobody else could decide that in time.
+    match client::terminate_saved(socket, instance, job) {
         Ok(()) => End::new(0, format!("{text}\nThe VM ends")),
         Err(error @ ClientError::Unknown(_)) => End::new(
             EXIT_UNKNOWN,
@@ -218,20 +272,11 @@ fn finish(socket: &Path, options: &Options, saved: &Saved<'_>, job: &Job) -> End
                  {error}"
             ),
         ),
-        Err(error) => not_ended(&error.to_string()),
-    }
-}
-
-/// Whether the VM that was saved still stands still. If not, the text tells why.
-fn is_still_there(socket: &Path, saved: &Saved<'_>) -> Result<(), String> {
-    match client::current(socket) {
-        Ok(now) if now.instance != saved.instance => {
-            Err("Another process has the socket now".into())
-        }
-        Ok(now) if Some(now.boot) != saved.boot => Err("The VM was reset after that".into()),
-        Ok(now) if !now.is_paused() => Err("The VM is not paused any more".into()),
-        Ok(_) => Ok(()),
-        Err(error) => Err(format!("The state of the VM is unknown: {error}")),
+        Err(error) if error.is_changed_since_save() => not_ended(&format!(
+            "it has continued, was reset or has failed after it was saved. {DO_NOT_COMBINE}"
+        )),
+        // Also a VMM that is too old for the condition.
+        Err(error) => not_ended(&format!("{error}\n{}", now(EXIT_NOT_TERMINATED))),
     }
 }
 

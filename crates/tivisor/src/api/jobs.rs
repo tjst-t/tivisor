@@ -14,7 +14,7 @@ use super::request::Retry;
 use super::status::write_blockers;
 use crate::blockers::Blocker;
 use crate::json::ValueWriter;
-use crate::save::Progress;
+use crate::save::{Progress, SavedMoment};
 
 /// How many there can be, with those that have ended in the last minutes ([`KEPT`]).
 pub(super) const MAX_JOBS: usize = 16;
@@ -75,6 +75,8 @@ pub(super) enum Ended {
     Succeeded {
         /// The PCI slots of the disks that can lack data.
         disks_not_flushed: Vec<u8>,
+        /// Which VM was saved, and when. The number of the VM can be another one already.
+        moment: SavedMoment,
     },
     Failed(JobError),
     /// Somebody has decided that, and nothing has failed.
@@ -112,14 +114,28 @@ pub(super) struct Job {
     started: u64,
     /// The same for the end, and when that was for the limit.
     ended: Option<(Ended, u64, Instant)>,
-    /// The number of the VM at the end. After a success, that is the one that was saved: it stays
-    /// paused until the job has ended.
+    /// The number of the VM at the end. After a success, that is the one that was saved.
     boot: u64,
 }
 
 impl Job {
+    /// What was saved, after a success.
+    pub(super) fn moment(&self) -> Option<SavedMoment> {
+        match self.ended {
+            Some((Ended::Succeeded { moment, .. }, ..)) => Some(moment),
+            _ => None,
+        }
+    }
+
     /// Writes the type `Job` of the definition. `names` are those of the devices.
-    pub(super) fn write(&self, names: &[(u8, String)], with_blockers: bool, to: ValueWriter<'_>) {
+    /// `is_unchanged` tells whether the VM has not continued since then.
+    pub(super) fn write(
+        &self,
+        names: &[(u8, String)],
+        is_unchanged: &dyn Fn(SavedMoment) -> bool,
+        with_blockers: bool,
+        to: ValueWriter<'_>,
+    ) {
         let name_of = |slot: u8| {
             let name = names.iter().find(|(s, _)| *s == slot);
             name.map(|(_, name)| &**name)
@@ -138,11 +154,18 @@ impl Job {
             if let Some((_, time, _)) = ended {
                 job.member("ended_ms").integer(*time);
             }
-            if let Some((Ended::Succeeded { .. }, ..)) = ended {
+            if let Some(moment) = self.moment() {
                 job.member("boot").integer(self.boot);
+                job.member("vm_unchanged").boolean(is_unchanged(moment));
             }
             job.member("disks_not_flushed").array(|disks| {
-                if let Some((Ended::Succeeded { disks_not_flushed }, ..)) = ended {
+                if let Some((
+                    Ended::Succeeded {
+                        disks_not_flushed, ..
+                    },
+                    ..,
+                )) = ended
+                {
                     for name in disks_not_flushed.iter().filter_map(|s| name_of(*s)) {
                         disks.element().string(name);
                     }
@@ -288,7 +311,8 @@ impl Jobs {
         Ok(running)
     }
 
-    /// Ends a job, unless that was decided before.
+    /// Ends a job, unless that was decided before. `boot` is the number of the VM now. After a
+    /// success, the number of the one that was saved counts.
     pub(super) fn finish(&self, number: u64, ended: Ended, boot: u64, now: Instant) {
         let mut state = self.lock();
         if state.running().is_some_and(|job| job.number == number) {
@@ -299,6 +323,10 @@ impl Jobs {
     fn end_running(&self, state: &mut State, ended: Ended, boot: u64, now: Instant) {
         let Some(job) = state.running() else {
             return;
+        };
+        let boot = match &ended {
+            Ended::Succeeded { moment, .. } => moment.boot,
+            _ => boot,
         };
         let (number, code) = (job.number, ended.state());
         let text = ended.error().map(|error| error.message.clone());

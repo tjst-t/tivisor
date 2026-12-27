@@ -19,7 +19,9 @@ use crate::json::{
 
 mod saving;
 pub use super::request::SAVE_TIMEOUT;
-pub use saving::{Current, Job, JobState, cancel, current, is_save_timeout, job, save};
+pub use saving::{
+    Current, Job, JobState, cancel, current, is_save_timeout, job, save, terminate_saved,
+};
 
 /// How long everything together can take. Only the events of a VM come later too.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,12 +89,18 @@ pub fn status(socket: &Path, format: Format) -> Result<String, ClientError> {
 /// Asks the VMM with this socket to end its VM and itself. If there is an `instance`, only that
 /// process does it. This does not wait for the end.
 pub fn terminate(socket: &Path, instance: Option<&str>) -> Result<(), ClientError> {
-    let write = |message: &mut ObjectWriter<'_>| {
+    terminate_with(socket, |parameters| {
         if let Some(instance) = instance {
-            let parameters = message.member("parameters");
-            parameters.object(|parameters| parameters.member("instance").string(instance));
+            parameters.member("instance").string(instance);
         }
-    };
+    })
+}
+
+fn terminate_with(
+    socket: &Path,
+    write: impl FnOnce(&mut ObjectWriter<'_>),
+) -> Result<(), ClientError> {
+    let write = |message: &mut ObjectWriter<'_>| message.member("parameters").object(write);
     let reply = call(socket, "Terminate", write, TIMEOUT)?;
     read_reply(&reply, read_summary)
 }

@@ -33,12 +33,12 @@ fn status(instance: &str, summary: &str) -> Answer {
 }
 
 fn job(state: &str, disks: &str, error: &str) -> Answer {
-    let boot = match state {
-        "succeeded" => "3",
-        _ => "null",
+    let (boot, unchanged) = match state {
+        "succeeded" => ("3", "true"),
+        _ => ("null", "null"),
     };
     reply(&format!(
-        r#""job":{{"id":"job-1","state":"{state}","done_bytes":5,"total_bytes":10,"boot":{boot},"disks_not_flushed":[{disks}],"error":{error}}}"#
+        r#""job":{{"id":"job-1","state":"{state}","done_bytes":5,"total_bytes":10,"boot":{boot},"vm_unchanged":{unchanged},"disks_not_flushed":[{disks}],"error":{error}}}"#
     ))
 }
 
@@ -201,18 +201,21 @@ fn the_vm_is_only_ended_if_the_user_wants_it() {
         &["the VM was saved in", "still paused"],
     );
     server.check_files(COMPLETE);
-    assert_eq!(server.methods(), ["GetStatus", "Save", "GetJob"]);
+    let expected = ["GetStatus", "Save", "GetJob", "GetStatus", "GetJob"];
+    assert_eq!(server.methods(), expected);
 
     let server = Server::new(vec![]);
     check_end(server.save(&["--terminate"]), 0, &["The VM ends"]);
     server.check_files(COMPLETE);
-    let expected = ["GetStatus", "Save", "GetJob", "GetStatus", "Terminate"];
+    let expected = ["GetStatus", "Save", "GetJob", "Terminate"];
     assert_eq!(server.methods(), expected);
     for call in &server.calls.lock().unwrap()[1..] {
         if !call.contains("GetStatus") {
             assert_eq!(member(call, "instance"), "i-1", "{call}");
         }
     }
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(member(calls.last().unwrap(), "unchanged_since"), "job-1");
 }
 
 /// With 1, a script could throw the complete data away.
@@ -238,33 +241,115 @@ fn a_vm_that_was_saved_but_not_ended_has_its_own_exit_code() {
     server.check_files(COMPLETE);
 }
 
-/// How a VM looks that is not the one any more whose state was saved.
-fn other_vms() -> [Answer; 5] {
+/// Only then, the user may copy the disks.
+const PAUSED: &str = "The VM is still paused.";
+
+/// What the VMM can tell about a VM after its save, if it is not certain that the VM stands still: the
+/// status, the job, and what the user learns.
+fn other_vms() -> [(Answer, Answer, &'static str); 9] {
+    let changed = || succeeded().map(|job| job.replace("true", "false"));
+    let silent = || succeeded().map(|job| job.replace("true", "null"));
+    let same = || status("i-1", SUMMARY);
+    let running = SUMMARY.replace("paused\"", "running\"");
+    let next = SUMMARY.replace("\"boot\":3", "\"boot\":4");
+    let with_activity = |name| SUMMARY.replace("null", &format!("\"{name}\""));
+    let has_continued = "has continued, was reset or has failed";
     [
-        status("i-2", SUMMARY),
-        status("i-1", &SUMMARY.replace("\"boot\":3", "\"boot\":4")),
-        status("i-1", &SUMMARY.replace("paused\"", "running\"")),
-        status("i-1", &SUMMARY.replace("null", "\"resuming\"")),
-        None,
+        // It is paused again, so its state looks the same.
+        (same(), changed(), has_continued),
+        (status("i-1", &running), changed(), has_continued),
+        (status("i-1", &next), changed(), has_continued),
+        (same(), silent(), "does not tell"),
+        (same(), error("JobNotFound"), "is unknown"),
+        (status("i-2", SUMMARY), succeeded(), "Another process"),
+        (
+            status("i-1", &with_activity("resuming")),
+            succeeded(),
+            "another operation",
+        ),
+        (
+            status("i-1", &with_activity("ending")),
+            succeeded(),
+            "The VM ends",
+        ),
+        (None, succeeded(), "is unknown"),
     ]
 }
 
-/// Answers the first request with the usual status, and all others with this one.
-fn later_status(later: Answer) -> (&'static str, Rule) {
-    let rule = move |count: usize| match count {
-        0 => status("i-1", SUMMARY),
+/// Answers the first request with this, and all others with the second one.
+fn later(first: Answer, later: Answer) -> Rule {
+    Box::new(move |count| match count {
+        0 => first.clone(),
         _ => later.clone(),
-    };
-    ("GetStatus", Box::new(rule))
+    })
 }
 
+/// The user could otherwise copy disks that are written to.
+#[test]
+fn a_vm_that_may_have_continued_is_not_called_paused() {
+    for (status_later, job_later, text) in other_vms() {
+        let server = Server::new(vec![
+            ("GetStatus", later(status("i-1", SUMMARY), status_later)),
+            ("GetJob", later(succeeded(), job_later)),
+        ]);
+        // The data are complete, and that is all that the code tells.
+        let (code, errors) = end(server.save(&[]));
+        assert_eq!(code, Some(0), "{errors}");
+        assert_contains(
+            &errors,
+            &["the VM was saved in", "\ntivisor: warning: ", text],
+        );
+        assert_contains(&errors, &["do not fit to its disks"]);
+        assert!(!errors.contains(PAUSED), "{errors}");
+        server.check_files(COMPLETE);
+    }
+}
+
+/// Only the VMM can decide this together with the end. The state can look the same as after the save.
 #[test]
 fn a_vm_that_has_continued_after_its_save_is_not_ended() {
-    for later in other_vms() {
-        let server = Server::new(vec![later_status(later)]);
-        check_end(server.save(&["--terminate"]), 3, &["are complete"]);
+    let refuse = Box::new(|_: usize| error("ChangedSinceSave"));
+    let server = Server::new(vec![("Terminate", refuse)]);
+    let texts = [
+        "are complete, but the VM was not ended: it has continued, was reset or has failed",
+        "do not continue the saved VM with them",
+    ];
+    check_end(server.save(&["--terminate"]), 3, &texts);
+    server.check_files(COMPLETE);
+}
+
+/// The VMM can be older than the command, or save the VM for somebody else. What the user has to know
+/// about the disks is then still true.
+#[test]
+fn a_vm_that_is_not_ended_for_another_reason_is_described() {
+    let old = r#"{"error":"org.varlink.service.InvalidParameter","parameters":{"parameter":"unchanged_since"}}"#;
+    let silent = succeeded().map(|job| job.replace("true", "null"));
+    let saving = SUMMARY.replace("null", r#""saving""#);
+    for (refusal, status_later, job_later, texts) in [
+        (
+            Some(format!("{old}\0")),
+            status("i-1", SUMMARY),
+            silent,
+            ["unchanged_since", "does not tell"],
+        ),
+        (
+            error("Busy"),
+            status("i-1", &saving),
+            succeeded(),
+            ["Busy", "another operation"],
+        ),
+    ] {
+        let server = Server::new(vec![
+            ("GetStatus", later(status("i-1", SUMMARY), status_later)),
+            ("GetJob", later(succeeded(), job_later)),
+            ("Terminate", Box::new(move |_| refusal.clone())),
+        ]);
+        let (code, errors) = end(server.save(&["--terminate"]));
+        assert_eq!(code, Some(3), "{errors}");
+        assert_contains(&errors, &["the VM was not ended: "]);
+        assert_contains(&errors, &texts);
+        assert!(!errors.contains(PAUSED), "{errors}");
         server.check_files(COMPLETE);
-        assert!(!server.was_called("Terminate"));
     }
 }
 
@@ -273,38 +358,47 @@ fn a_vm_that_has_continued_after_its_save_is_not_ended() {
 fn a_reset_before_the_vm_is_paused_does_not_matter() {
     let next = SUMMARY.replace("\"boot\":3", "\"boot\":4");
     let saved = succeeded().map(|text| text.replace("\"boot\":3", "\"boot\":4"));
-    let server = Server::new(vec![
-        later_status(status("i-1", &next)),
-        ("GetJob", Box::new(move |_| saved.clone())),
-    ]);
-    check_end(server.save(&["--terminate"]), 0, &["The VM ends"]);
-    server.check_files(COMPLETE);
+    for (arguments, text) in [(&[][..], PAUSED), (&["--terminate"], "The VM ends")] {
+        let (next, saved) = (status("i-1", &next), saved.clone());
+        let server = Server::new(vec![
+            ("GetStatus", later(status("i-1", SUMMARY), next)),
+            ("GetJob", Box::new(move |_| saved.clone())),
+        ]);
+        check_end(server.save(arguments), 0, &[text]);
+        server.check_files(COMPLETE);
+    }
 }
 
 /// Without the VM, the files are the only data of the guest.
 #[test]
 fn files_without_their_names_are_only_deleted_if_the_vm_is_still_there() {
-    let run = |later: Answer| {
+    let run = |status_later: Answer, job_later: Answer| {
         let place = Arc::new(Mutex::new(PathBuf::new()));
         let path = Arc::clone(&place);
-        let block = move |_: usize| {
+        let block = move |count: usize| {
+            if count > 0 {
+                return job_later.clone();
+            }
             // So the RAM gets its name, and then the state does not.
             fs::write(path.lock().unwrap().join("state"), "other").unwrap();
             succeeded()
         };
-        let server = Server::new(vec![later_status(later), ("GetJob", Box::new(block))]);
+        let server = Server::new(vec![
+            ("GetStatus", later(status("i-1", SUMMARY), status_later)),
+            ("GetJob", Box::new(block)),
+        ]);
         *place.lock().unwrap() = server.saved();
         let command = server.save(&["--terminate"]);
         (server, command)
     };
-    let (server, command) = run(status("i-1", SUMMARY));
+    let (server, command) = run(status("i-1", SUMMARY), succeeded());
     check_end(command, 1, &["cannot get their names", "still paused"]);
     server.check_files(&["state"]);
     assert!(!server.was_called("Terminate"));
     assert_eq!(fs::read(server.saved().join("state")).unwrap(), b"other");
 
-    for later in other_vms() {
-        let (server, command) = run(later);
+    for (status_later, job_later, _) in other_vms() {
+        let (server, command) = run(status_later, job_later);
         let texts = ["cannot get their names", "are not deleted", "instance i-1 "];
         check_end(command, 4, &texts);
         server.check_files(&["ram", "state", "state.partial"]);
@@ -411,27 +505,51 @@ fn a_signal_that_the_parent_ignores_does_nothing() {
     assert!(!server.was_called("CancelJob"));
 }
 
-/// Until the last moment.
+/// Until the last moment that a test can hit.
 #[test]
 fn a_signal_just_before_the_end_of_the_vm_keeps_it() {
     let process = Arc::new(Mutex::new(0));
     let id = Arc::clone(&process);
     let answer = move |count: usize| {
-        if count > 0 {
+        if count == 0 {
             // SAFETY: the command waits for this reply, so the ID is still its own.
             assert_eq!(unsafe { libc::kill(*id.lock().unwrap(), libc::SIGTERM) }, 0);
             thread::sleep(Duration::from_millis(100));
+        }
+        succeeded()
+    };
+    let server = Server::new(vec![("GetJob", Box::new(answer))]);
+    let mut id = process.lock().unwrap();
+    let command = server.save(&["--terminate"]);
+    *id = command.id() as i32;
+    drop(id);
+    check_end(command, 3, &["are complete", "SIGTERM has come", PAUSED]);
+    server.check_files(COMPLETE);
+    assert!(!server.was_called("Terminate"));
+}
+
+/// The data are complete, and the command only finds out what to tell about the VM.
+#[test]
+fn signals_after_a_complete_save_change_nothing() {
+    let process = Arc::new(Mutex::new(0));
+    let id = Arc::clone(&process);
+    let answer = move |count: usize| {
+        if count > 0 {
+            for signal in [libc::SIGTERM, libc::SIGINT] {
+                // SAFETY: the command waits for this reply, so the ID is still its own.
+                assert_eq!(unsafe { libc::kill(*id.lock().unwrap(), signal) }, 0);
+                thread::sleep(Duration::from_millis(100));
+            }
         }
         status("i-1", SUMMARY)
     };
     let server = Server::new(vec![("GetStatus", Box::new(answer))]);
     let mut id = process.lock().unwrap();
-    let command = server.save(&["--terminate"]);
+    let command = server.save(&[]);
     *id = command.id() as i32;
     drop(id);
-    check_end(command, 3, &["are complete", "SIGTERM has come"]);
+    check_end(command, 0, &["the VM was saved in", PAUSED]);
     server.check_files(COMPLETE);
-    assert!(!server.was_called("Terminate"));
 }
 
 /// The command waits to write its last message, and its exit code is certain already.
@@ -477,8 +595,11 @@ fn a_signal_ends_a_command_that_cannot_print() {
 fn a_directory_that_was_moved_has_no_saved_vm() {
     let place = Arc::new(Mutex::new(PathBuf::new()));
     let path = Arc::clone(&place);
-    let get = move |_: usize| {
+    let get = move |count: usize| {
         let path = path.lock().unwrap();
+        if count > 0 {
+            return succeeded();
+        }
         fs::rename(&*path, path.with_extension("moved")).unwrap();
         succeeded()
     };

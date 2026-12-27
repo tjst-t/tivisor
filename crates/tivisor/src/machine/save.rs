@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Shared};
 use crate::blockers::{Blocker, Code, Facts, IO_LIMIT, Operation as Blocked};
 use crate::limit::Limit;
-use crate::save::{PausedVm, Progress, SaveError, SaveFiles, Saved, Source, Stopped, WrittenVm};
+use crate::save::{
+    PausedVm, Progress, SaveError, SaveFiles, Saved, SavedMoment, Source, Stopped, WrittenVm,
+};
 use crate::saved::{RamFileError, SavedStateError};
 use crate::vcpu_threads::{Paused, ThreadsHandle};
 
@@ -265,7 +267,7 @@ impl<'a> Operation<'a> {
                 }
                 return Ok(Held {
                     source: Arc::clone(source),
-                    stopped: stopped.0.clone(),
+                    stopped: stopped.0.as_ref().map(|(stopped, _)| Arc::clone(stopped)),
                     vcpus,
                 });
             }
@@ -275,8 +277,9 @@ impl<'a> Operation<'a> {
     }
 
     /// Decides whether the save has succeeded. Nothing else does, so the end or a reset of the VM
-    /// is either before this and cancels the save, or after it and changes nothing.
-    fn accept(&self, vm: WrittenVm<'_>) -> Result<Saved, SaveError> {
+    /// is either before this and cancels the save, or after it and changes nothing. Which VM was
+    /// saved is decided here too: later, its number can be the one of the next VM.
+    fn accept(&self, mut vm: WrittenVm<'_>) -> Result<Saved, SaveError> {
         let mut state = self.shared.lock();
         self.check(&state)?;
         let state = &mut *state;
@@ -287,7 +290,19 @@ impl<'a> Operation<'a> {
                 stopped,
                 ..
             } if std::ptr::eq(&raw const **source, vm.source) && vcpus.is_paused() => {
-                stopped.0 = Some(vm.stopped);
+                let stop = match &stopped.0 {
+                    // An earlier save has stopped the VM, and it has done nothing since then.
+                    Some((_, stop)) => *stop,
+                    None => {
+                        state.stops += 1;
+                        state.stops
+                    }
+                };
+                stopped.0 = Some((vm.stopped, stop));
+                vm.saved.moment = SavedMoment {
+                    boot: state.statistics.count,
+                    stop,
+                };
                 // It stays paused from now on.
                 if let Some(operating) = &mut state.operating {
                     operating.lets_guest_run = false;

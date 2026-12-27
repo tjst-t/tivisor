@@ -172,6 +172,7 @@ pub(super) fn ended(result: Result<Saved, SaveError>, is_canceled: bool) -> Ende
         Ok(saved) => {
             return Ended::Succeeded {
                 disks_not_flushed: saved.disks_not_flushed,
+                moment: saved.moment,
             };
         }
         Err(error) => error,

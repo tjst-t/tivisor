@@ -12,6 +12,7 @@ use crate::json::{
     InvalidParameter, Limits, Members, ObjectWriter, TooLong, read_message, write_message,
 };
 use crate::machine::LateAnswer;
+use crate::save::SavedMoment;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -30,7 +31,12 @@ const METHODS: [(&str, Question); 13] = [
     ("Resume", Question::Resume { timeout: TIMEOUT }),
     ("PressPowerButton", Question::PressPowerButton),
     ("Reset", Question::Reset),
-    ("Terminate", Question::Terminate),
+    (
+        "Terminate",
+        Question::Terminate {
+            unchanged_since: None,
+        },
+    ),
     (
         "OpenConsole",
         Question::OpenConsole {
@@ -50,6 +56,10 @@ const METHODS: [(&str, Question); 13] = [
     ("ListJobs", Question::ListJobs),
     ("CancelJob", Question::CancelJob { number: 0 }),
 ];
+
+/// What came later than its method. The features of the process have these too, so that a client can
+/// know whether it may use them.
+const ADDITIONS: [&str; 2] = ["Terminate.unchanged_since", "Job.vm_unchanged"];
 
 /// How long an operation can take if the client does not say it.
 pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
@@ -120,7 +130,11 @@ pub(super) enum Question {
     },
     PressPowerButton,
     Reset,
-    Terminate,
+    Terminate {
+        /// Only if the VM has not continued since this job has saved it. 0 if there cannot be such
+        /// a job.
+        unchanged_since: Option<u64>,
+    },
     /// The connection then belongs to the serial port, and has no further requests.
     OpenConsole {
         /// How much of the last output comes first.
@@ -166,7 +180,7 @@ impl Question {
             | Self::Resume { .. }
             | Self::PressPowerButton
             | Self::Reset
-            | Self::Terminate
+            | Self::Terminate { .. }
             | Self::Save { .. }
             | Self::CancelJob { .. } => true,
         }
@@ -180,7 +194,7 @@ impl Question {
 
     /// Whether it is only possible in some states of the VM.
     pub(super) fn depends_on_state(self) -> bool {
-        self.changes_vm() && !matches!(self, Self::Terminate | Self::CancelJob { .. })
+        self.changes_vm() && !matches!(self, Self::Terminate { .. } | Self::CancelJob { .. })
     }
 
     /// Takes the parameters of the method.
@@ -204,7 +218,11 @@ impl Question {
                 }
                 *take_over = parameters.optional("take_over")?.unwrap_or_default();
             }
-            Self::PressPowerButton | Self::Reset | Self::Terminate => {}
+            Self::PressPowerButton | Self::Reset => {}
+            Self::Terminate { unchanged_since } => {
+                let id = parameters.optional::<String>("unchanged_since")?;
+                *unchanged_since = id.map(|id| jobs::number(&id));
+            }
             Self::Save {
                 state,
                 ram,
@@ -223,7 +241,7 @@ impl Question {
             // To end the VM twice is the same as once, and so is to cancel a job.
             request_id: match self {
                 Self::Subscribe { .. }
-                | Self::Terminate
+                | Self::Terminate { .. }
                 | Self::OpenConsole { .. }
                 | Self::GetJob { .. }
                 | Self::CancelJob { .. } => None,
@@ -489,7 +507,7 @@ pub(super) fn answer_question(
             parameters.member("version").string(VERSION);
             parameters.member("instance").string(instance);
             parameters.member("features").array(|features| {
-                for (name, _) in METHODS {
+                for name in METHODS.map(|(name, _)| name).into_iter().chain(ADDITIONS) {
                     features.element().string(name);
                 }
             });
@@ -508,7 +526,7 @@ pub(super) fn answer_question(
         Question::Pause { .. }
         | Question::Resume { .. }
         | Question::PressPowerButton
-        | Question::Terminate => write_reply(|parameters| {
+        | Question::Terminate { .. } => write_reply(|parameters| {
             status.summary().write(parameters.member("summary"));
         }),
     }
@@ -523,17 +541,26 @@ pub(super) fn answer_reset(summary: &Summary, boot: u64) -> Result<Vec<u8>, TooL
     })
 }
 
-/// The reply to everything about one job. `names` are those of the devices.
-pub(super) fn answer_job(job: &Job, names: &[(u8, String)]) -> Result<Vec<u8>, TooLong> {
-    write_reply(|parameters| job.write(names, true, parameters.member("job")))
+/// The reply to everything about one job. `names` are those of the devices, and `is_unchanged` is as
+/// for [`Job::write`].
+pub(super) fn answer_job(
+    job: &Job,
+    names: &[(u8, String)],
+    is_unchanged: &dyn Fn(SavedMoment) -> bool,
+) -> Result<Vec<u8>, TooLong> {
+    write_reply(|parameters| job.write(names, is_unchanged, true, parameters.member("job")))
 }
 
 /// The reply with all jobs.
-pub(super) fn answer_jobs(jobs: &[Job], names: &[(u8, String)]) -> Result<Vec<u8>, TooLong> {
+pub(super) fn answer_jobs(
+    jobs: &[Job],
+    names: &[(u8, String)],
+    is_unchanged: &dyn Fn(SavedMoment) -> bool,
+) -> Result<Vec<u8>, TooLong> {
     write_reply(|parameters| {
         parameters.member("jobs").array(|to| {
             for job in jobs {
-                job.write(names, false, to.element());
+                job.write(names, is_unchanged, false, to.element());
             }
         });
     })
@@ -682,6 +709,12 @@ pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<
             "ResumeInterrupted",
             Retry::Never,
             "the VM had begun to continue, and then it ended or failed; its status tells more",
+        ),
+        Failure::ChangedSinceSave => write(
+            "ChangedSinceSave",
+            Retry::Never,
+            "the VM was not ended: it has continued, was reset or has failed after this job, or the \
+             job has not saved it",
         ),
         Failure::StartFailed => write(
             "StartFailed",

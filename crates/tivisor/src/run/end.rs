@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 
 use tivisor::api::{Console, EndReason, Events, Jobs, Replies, SocketFile};
 use tivisor::isolation::IsolationStatus;
-use tivisor::machine::{End, MachineHandle};
+use tivisor::machine::{ChangedSinceSave, End, MachineHandle};
+use tivisor::save::SavedMoment;
 use tivisor::seccomp::{self, Allowed};
 
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
@@ -461,12 +462,27 @@ impl Interruption {
     /// Ends the VM because the API was asked for it. If there is none yet, the process ends now. If
     /// anything ends already, this changes nothing.
     ///
+    /// With `unchanged_since`, all of this is only done if the VM has not continued since that save.
+    ///
     /// The thread for signals does the rest, also what [`Self::signal`] does after a further signal.
-    pub(super) fn terminate(&mut self, messages: &Output) {
+    pub(super) fn terminate(
+        &mut self,
+        unchanged_since: Option<SavedMoment>,
+        messages: &Output,
+    ) -> Result<(), ChangedSinceSave> {
         if self.is_over() || self.has_panicked() || self.cause.is_some() {
-            return;
+            // Whoever has asked for the end first, the caller learns whether data are lost by it.
+            let machine = self.machine.as_ref();
+            let is_unchanged = |moment| machine.is_some_and(|m| m.is_unchanged_since(moment));
+            return match unchanged_since.is_none_or(is_unchanged) {
+                true => Ok(()),
+                false => Err(ChangedSinceSave),
+            };
         }
         let Some(machine) = &self.machine else {
+            if unchanged_since.is_some() {
+                return Err(ChangedSinceSave);
+            }
             let (outcome, text) = self.terminated();
             messages.message(&text);
             self.decide(outcome);
@@ -476,11 +492,15 @@ impl Interruption {
                 // signals that do not exist.
                 unsafe { libc::pthread_kill(signals.as_pthread_t(), tivisor::api::END_SIGNAL) };
             }
-            return;
+            return Ok(());
         };
-        if !machine.end() {
+        let ends = match unchanged_since {
+            Some(moment) => machine.end_if_unchanged_since(moment)?,
+            None => machine.end(),
+        };
+        if !ends {
             // The main thread is about to tell how it has ended.
-            return;
+            return Ok(());
         }
         self.cause = Some(match &mut self.request {
             // The signal was first. Only the time for the guest ends.
@@ -490,6 +510,7 @@ impl Interruption {
             }
             None => Cause::Terminate,
         });
+        Ok(())
     }
 
     /// Tells the user how the VM has ended, and decides the exit code. Nothing if that was done

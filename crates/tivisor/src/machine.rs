@@ -34,7 +34,7 @@ use crate::pci::PciRoot;
 use crate::power::PowerManagement;
 use crate::restore::{VmNotRestored, WaitingDevices};
 use crate::rtc::{Battery, Rtc};
-use crate::save::{SerialPort, Source, Stopped};
+use crate::save::{SavedMoment, SerialPort, Source, Stopped};
 use crate::saved::{MachineVersion, VcpuConfiguration};
 use crate::serial::{self, Serial, SerialInput};
 use crate::smbios::SystemIdentity;
@@ -661,13 +661,17 @@ enum Phase {
 
 /// What a save has stopped. It stays so until the operator resumes the VM: somebody can continue
 /// with the saved data, and nothing may change the disks until then.
+///
+/// The number is [`State::stops`] when it was stopped. Whatever lets the VM continue has to take this
+/// away first, so as long as it is here, the VM has done nothing since the save
+/// ([`State::unchanged_since`]).
 #[derive(Default)]
-struct KeptStop(Option<Arc<Stopped>>);
+struct KeptStop(Option<(Arc<Stopped>, u64)>);
 
 impl Drop for KeptStop {
     fn drop(&mut self) {
         // Only the end of the VM drops this with a content.
-        if let Some(stopped) = &self.0 {
+        if let Some((stopped, _)) = &self.0 {
             stopped.abandon();
         }
     }
@@ -740,6 +744,10 @@ struct State {
     operating: Option<Operating>,
     /// See [`MachineHandle::cancel_operations`].
     cancels_operations: bool,
+    /// How often a save has stopped the devices.
+    stops: u64,
+    /// [`Self::unchanged_since`] when it was decided that the VM ends. It never continues after that.
+    unchanged_at_end: Option<u64>,
     /// How often [`Machine::run`] was called.
     runs: u64,
     /// The thread that calls [`Machine::run`] now.
@@ -839,6 +847,24 @@ impl State {
         self.end || self.reset
     }
 
+    /// The stop of the last save, if nothing of the VM has continued since then: no vCPU, no device,
+    /// and no other VM. If that is not certain, for example because the VM is about to be reset or has
+    /// failed, this is `None`.
+    fn unchanged_since(&self) -> Option<u64> {
+        if self.end {
+            return self.unchanged_at_end;
+        }
+        match &self.phase {
+            Phase::Finished => self.unchanged_at_end,
+            Phase::Running {
+                vcpus,
+                stopped: KeptStop(Some((_, stop))),
+                ..
+            } if !self.reset && !vcpus.is_ending() => Some(*stop),
+            _ => None,
+        }
+    }
+
     fn activity(&self) -> Option<Activity> {
         if matches!(self.phase, Phase::Finished) {
             return None;
@@ -928,6 +954,8 @@ impl Shared {
                 hold: Hold::No,
                 operating: None,
                 cancels_operations: false,
+                stops: 0,
+                unchanged_at_end: None,
                 runs: 0,
                 runner: None,
                 started: false,
@@ -967,7 +995,11 @@ impl Shared {
         if let Phase::Finished = state.phase {
             return false;
         }
-        state.end = true;
+        if !state.end {
+            // Before the vCPUs end, because this looks at them.
+            state.unchanged_at_end = state.unchanged_since();
+            state.end = true;
+        }
         if let Some(vcpus) = state.announced_vcpus() {
             vcpus.end();
         }
@@ -1496,6 +1528,18 @@ impl<'a> Operation<'a> {
     }
 }
 
+/// The VM may have continued or was reset after the save, so the saved data are not its newest state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangedSinceSave;
+
+impl fmt::Display for ChangedSinceSave {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the VM has continued, was reset or has failed after the save")
+    }
+}
+
+impl Error for ChangedSinceSave {}
+
 /// Why the power button was not pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerButtonError {
@@ -1576,6 +1620,25 @@ impl MachineHandle {
         }
         self.0.end(&mut state);
         false
+    }
+
+    /// Whether nothing of the VM has continued since this save, so the saved data are its newest
+    /// state. This stays true if the VM then ends. It is false as soon as a resume lets a device or a
+    /// vCPU continue, whether that then succeeds or not, and as soon as anybody asks for a reset. A
+    /// resume that fails or is canceled before that changes nothing. Also false if it is not certain.
+    pub fn is_unchanged_since(&self, moment: SavedMoment) -> bool {
+        self.0.lock().unchanged_since() == Some(moment.stop)
+    }
+
+    /// Ends the VM like [`Self::end`], but only if [`Self::is_unchanged_since`] is true. This is
+    /// decided at one moment, so a VM that somebody resumes at the same time is either not ended, or
+    /// never continues.
+    pub fn end_if_unchanged_since(&self, moment: SavedMoment) -> Result<bool, ChangedSinceSave> {
+        let mut state = self.0.lock();
+        match state.unchanged_since() == Some(moment.stop) {
+            true => Ok(self.0.end(&mut state)),
+            false => Err(ChangedSinceSave),
+        }
     }
 
     /// Pauses the VM: when this returns, no vCPU executes an instruction until
@@ -2155,6 +2218,7 @@ impl Machine {
             state.result = None;
             state.powered_off = false;
             state.not_restored = false;
+            state.unchanged_at_end = None;
         }
         let result = self.run_vms();
         #[cfg(test)]

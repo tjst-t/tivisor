@@ -7,7 +7,9 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::{ClientError, Identity, TIMEOUT, call, printable, read_reply, send_with};
+use super::{
+    ClientError, Identity, TIMEOUT, call, printable, read_reply, send_with, terminate_with,
+};
 use crate::api::request::{TIMEOUTS, VM};
 use crate::json::{InvalidParameter, Members, ObjectWriter};
 
@@ -34,8 +36,9 @@ pub struct Job {
     pub done_bytes: u64,
     /// All of the RAM.
     pub total_bytes: u64,
-    /// The number of the VM that was saved ([`Current::boot`]), after a success.
-    pub boot: Option<u64>,
+    /// Whether the VM has done nothing since it was saved. `None` if the VMM does not tell it, and
+    /// before a success.
+    pub vm_unchanged: Option<bool>,
     /// The disks that can lack data, for a human.
     pub disks_not_flushed: Vec<String>,
     /// Why it has failed or was canceled, for a human.
@@ -47,8 +50,6 @@ pub struct Job {
 pub struct Current {
     /// The process.
     pub instance: String,
-    /// The number of the VM. A reset changes it.
-    pub boot: u64,
     pub(super) state: String,
     pub(super) activity: Option<String>,
 }
@@ -82,7 +83,6 @@ pub(super) fn current_within(socket: &Path, timeout: Duration) -> Result<Current
             status.object("summary", |summary| {
                 Ok(Current {
                     instance,
-                    boot: summary.required("boot")?,
                     state: summary.required("state")?,
                     activity: summary.optional("activity")?,
                 })
@@ -130,6 +130,15 @@ pub fn cancel(socket: &Path, instance: &str, job: &Job) -> Result<Job, ClientErr
     ask(socket, "CancelJob", instance, job)
 }
 
+/// Asks for the end of the VM that this job has saved, and of its process. If the VM has continued
+/// since then, it is not ended, and the error is [`ClientError::is_changed_since_save`].
+pub fn terminate_saved(socket: &Path, instance: &str, job: &Job) -> Result<(), ClientError> {
+    terminate_with(socket, |parameters| {
+        parameters.member("instance").string(instance);
+        parameters.member("unchanged_since").string(&job.id);
+    })
+}
+
 fn ask(socket: &Path, method: &str, instance: &str, job: &Job) -> Result<Job, ClientError> {
     let write = |message: &mut ObjectWriter<'_>| {
         message.member("parameters").object(|parameters| {
@@ -148,11 +157,20 @@ impl ClientError {
                 e.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ),
-            Self::Refused(text) => ["OtherInstance", "JobNotFound"]
+            Self::Refused(_) => ["OtherInstance", "JobNotFound"]
                 .iter()
-                .any(|name| text.starts_with(&format!("{VM}.{name}:"))),
+                .any(|name| self.is_refusal(name)),
             Self::Unknown(_) | Self::Incomplete(_) => false,
         }
+    }
+
+    /// Whether the VM is not in the state any more that was saved.
+    pub fn is_changed_since_save(&self) -> bool {
+        self.is_refusal("ChangedSinceSave")
+    }
+
+    fn is_refusal(&self, name: &str) -> bool {
+        matches!(self, Self::Refused(text) if text.starts_with(&format!("{VM}.{name}:")))
     }
 }
 
@@ -179,10 +197,7 @@ fn read_job(parameters: &mut Members) -> Result<Job, InvalidParameter> {
             state,
             done_bytes: job.required("done_bytes")?,
             total_bytes: job.required("total_bytes")?,
-            boot: match state {
-                JobState::Succeeded => Some(job.required("boot")?),
-                _ => None,
-            },
+            vm_unchanged: job.optional("vm_unchanged")?,
             disks_not_flushed: disks.iter().map(|disk| printable(disk)).collect(),
             error: match state {
                 JobState::Failed | JobState::Canceled => Some(job.object("error", describe)?),
