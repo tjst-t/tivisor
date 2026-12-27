@@ -288,6 +288,16 @@ impl Guest {
         change: impl FnOnce(&mut Machine),
         run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
     ) -> Self {
+        let guest = Self::start(change, run);
+        guest.assert_works();
+        guest
+    }
+
+    /// Its vCPUs may be paused from the beginning.
+    fn start(
+        change: impl FnOnce(&mut Machine),
+        run: impl FnOnce(Machine) -> Receiver<Result<End, MachineError>>,
+    ) -> Self {
         let wishes = Arc::<Wishes>::default();
         let for_devices = Arc::clone(&wishes);
         let create = move |vm: &Vm| Scribe::new(vm, &for_devices) as _;
@@ -305,7 +315,6 @@ impl Guest {
             result: run(machine),
         };
         wait_until("the machine runs", || guest.handle.has_started());
-        guest.assert_works();
         guest
     }
 
@@ -1236,6 +1245,21 @@ fn whoever_resumes_a_saved_vm_learns_that_its_devices_have_continued_before_the_
     let interrupted = Err(OperationError::ResumeInterrupted);
     assert_eq!(guest.handle.resume(TIMEOUT), interrupted);
     assert_eq!(guest.wishes.resumes.load(SeqCst), 1);
+    assert_requested(&guest.result);
+}
+
+/// The same if the guest has never run. The disk can still have changed, so the ownership record must
+/// not say the same as before the VM.
+#[test]
+fn a_vm_whose_devices_have_continued_before_its_guest_has_run_has_continued() {
+    let guest = Guest::start(|machine| machine.pause_at_start(), run);
+    guest.save(&Files::new()).unwrap();
+    assert!(!guest.handle.has_continued());
+    let act = |handle: &MachineHandle| assert!(handle.end());
+    *guest.wishes.on_resume.lock().unwrap() = Some(Box::new(act));
+    let interrupted = Err(OperationError::ResumeInterrupted);
+    assert_eq!(guest.handle.resume(TIMEOUT), interrupted);
+    assert!(guest.handle.has_continued());
     assert_requested(&guest.result);
 }
 

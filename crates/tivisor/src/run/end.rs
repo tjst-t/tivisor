@@ -29,7 +29,7 @@ use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
 
-use super::ownership::{Ownership, Ready};
+use super::ownership::{Ownership, Ready, STILL_USABLE};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
@@ -170,6 +170,8 @@ pub(super) struct Interruption {
     /// The record of the VM. The thread for signals keeps this until the process ends. Its lock can be
     /// taken with the one of this.
     pub(super) ownership: Ownership,
+    /// The user was told that saved data cannot be used any more as soon as the guest runs.
+    pub(super) has_warned_about_saved_data: bool,
     /// The thread for signals, which never ends before the process.
     signals: Option<JoinHandle<()>>,
 }
@@ -195,6 +197,7 @@ impl Default for Interruption {
             replies: None,
             console: None,
             ownership: Ownership::default(),
+            has_warned_about_saved_data: false,
             signals: None,
         }
     }
@@ -301,6 +304,10 @@ impl Interruption {
     pub(super) fn decide_panicked(&mut self, messages: &Output) {
         if self.is_restored {
             messages.message(DO_NOT_REPEAT);
+        }
+        // Whoever has ended the process before has told it already.
+        if self.machine.is_none() && !self.is_over() {
+            self.tell_still_usable(messages);
         }
         self.decide(Outcome::panicked());
     }
@@ -436,7 +443,9 @@ impl Interruption {
             true
         };
         let Some(machine) = self.machine.clone() else {
-            return end_by(self, signal);
+            let ends_now = end_by(self, signal);
+            self.tell_still_usable(messages);
+            return ends_now;
         };
         if let Some(result) = machine.result()
             && result != Ok(End::Requested)
@@ -497,6 +506,14 @@ impl Interruption {
         machine.end();
         self.cause = Some(Cause::Signal(signal));
         false
+    }
+
+    /// The process ends, and there has never been a VM. Takes back the warning about saved data, so
+    /// that nobody deletes them for nothing.
+    fn tell_still_usable(&self, messages: &Output) {
+        if self.has_warned_about_saved_data {
+            messages.message(STILL_USABLE);
+        }
     }
 
     /// Continues with the request to the guest.
@@ -560,6 +577,7 @@ impl Interruption {
             }
             let (outcome, text) = self.terminated();
             messages.message(&text);
+            self.tell_still_usable(messages);
             self.decide(outcome);
             self.is_finish_wanted = true;
             if let Some(signals) = &self.signals {

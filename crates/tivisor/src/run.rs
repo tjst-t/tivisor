@@ -997,9 +997,16 @@ fn create(
     let failure_timeout = arguments.failure_timeout;
     // Decides whether the VM may start, before anything takes long.
     let check = |restored| {
-        ownership
-            .map(|o| o.prepare(restored, &messages))
-            .transpose()
+        let Some(ownership) = ownership else {
+            return Ok(None);
+        };
+        let ready = ownership.prepare(restored)?;
+        let mut interruption = lock(interruption);
+        // Together, or a signal could end the process with a warning that is not true any more.
+        if !interruption.is_over() {
+            interruption.has_warned_about_saved_data = ready.warn(&messages);
+        }
+        Ok::<_, String>(Some(ready))
     };
     let (mut config, ready, saved) = match &arguments.source {
         VmSource::New(vm) => {

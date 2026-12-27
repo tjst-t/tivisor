@@ -333,7 +333,7 @@ impl Drop for Process {
 const NOT_VERIFIED: &str = "warning: the VM was not stopped properly after its last start";
 const SAVED_LATER: &str =
     "warning: as soon as the guest runs, saved data of the VM from after its last";
-const STILL_USABLE: &str = "saved data of the VM are as useful as before";
+const STILL_USABLE: &str = "it has not made saved data of the VM unusable";
 const SET_BACK: &str = "First set the disks back to the moment of the save";
 
 #[test]
@@ -518,6 +518,42 @@ fn a_vm_that_cannot_start_does_not_make_its_saved_data_useless() {
     restored.send(b"x");
     restored.wait_for("B");
     restored.turn_off();
+}
+
+/// The same if somebody ends it early, also when there is no VM yet: the warning about the saved data
+/// comes long before the guest could run.
+#[test]
+fn a_vm_that_is_ended_early_does_not_make_its_saved_data_useless() {
+    let vm = Vm::new();
+    let mut first = Process::start(vm.run("continues"));
+    first.wait_for("+");
+    first.kill();
+    let before = vm.record();
+    assert_eq!(before.usage, Usage::InUse);
+    for by_signal in [true, false] {
+        for delay in [0, 0, 0, 5, 50, 300] {
+            let mut command = vm.run_with("continues", 64, 64);
+            command.arg("--paused");
+            let process = Process::start(command);
+            wait_until("the warning", || {
+                process.errors.text().contains(SAVED_LATER)
+            });
+            thread::sleep(Duration::from_millis(delay));
+            let code = if by_signal {
+                process.signal(libc::SIGTERM);
+                143
+            } else {
+                let mut terminate = tivisor("terminate");
+                let (code, errors) = run_to_end(terminate.arg("--api").arg(process.socket()));
+                assert_eq!(code, Some(0), "{errors}");
+                0
+            };
+            let (result, output, errors) = process.wait();
+            assert_eq!((result, &*output), (Some(code), ""), "{delay} {errors}");
+            assert_eq!(errors.matches(STILL_USABLE).count(), 1, "{delay} {errors}");
+            assert_eq!(vm.record(), before);
+        }
+    }
 }
 
 fn limit_addresses(command: &mut Command, bytes: u64) {

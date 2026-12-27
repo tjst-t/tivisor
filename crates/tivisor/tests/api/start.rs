@@ -332,4 +332,16 @@ fn one_more_user_can_connect() {
     fs::set_permissions("/dev/kvm", kvm.permissions()).unwrap();
     // The last one has connected, but gets no reply.
     assert_eq!(codes, [Some(0), Some(0), Some(0), Some(4)]);
+
+    // A user namespace shows this number for everybody whom it does not know. They would all be "the
+    // same user".
+    const UNKNOWN: u32 = 65_534;
+    let mut command = Vmm::command(&["--api-fd=100".as_ref()], &kernel);
+    command.uid(UNKNOWN).gid(UNKNOWN);
+    pass(&mut command, &listener, NUMBER);
+    let output = command.stdin(Stdio::null()).output().unwrap();
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{errors}");
+    let expected = "cannot use --api-fd 100: this process has the user ID 65534, which is also";
+    assert_contains(&errors, &[expected]);
 }

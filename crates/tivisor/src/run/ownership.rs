@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use tivisor::ownership::{
     self, Cause, Claim, FileStore, Generations, HostId, OwnershipError, Prepared, Refusal,
-    RestoredFrom, Rollback, RunLock, StartRequest, Started, Unverified,
+    RestoredFrom, Rollback, RunLock, StartRequest, Started, StoreError, Unverified,
 };
 use tivisor::saved::SavedId;
 use tivisor::vmgenid::{GenerationId, OnRestore};
@@ -45,13 +45,14 @@ const IN_USE: &str = "the record can now say that the VM was not stopped properl
                       --ownership-claim continues";
 
 /// What the user can do about it when saved data still have the last state.
-const COPY_DISKS: &str = "The disks still fit to the last saved data. If you need these, copy the \
-                          disks before anything changes them. With the copies, --ownership-claim \
-                          rolled-back is right";
+const COPY_DISKS: &str = "The disks still fit to the last saved data, unless something else has \
+                          used them since. If you need these data, copy the disks before anything \
+                          changes them. With the copies, --ownership-claim rolled-back is right";
 
-/// Follows an error after the warning about saved data, so that nobody deletes them for nothing.
-const STILL_USABLE: &str = "this attempt has not run the guest, and the ownership record is as it was \
-                            before, so saved data of the VM are as useful as before";
+/// Follows an error after the warning about saved data, so that nobody deletes them for nothing. This
+/// only tells what this process has done: nobody reads the record again to find changes by others.
+pub(super) const STILL_USABLE: &str = "this attempt has not run the guest, and has left the ownership record as it \
+                            was, so it has not made saved data of the VM unusable";
 
 /// The arguments about the record.
 #[derive(Debug, PartialEq, Eq)]
@@ -164,13 +165,9 @@ impl Opened {
         &self.store
     }
 
-    /// Decides whether the VM may start, and tells the user what is wrong with it. The error is a
-    /// message for the user too.
-    pub(super) fn prepare(
-        self,
-        restored: Option<RestoredFrom>,
-        messages: &Output,
-    ) -> Result<Ready, String> {
+    /// Decides whether the VM may start. The error is a message for the user. [`Ready::warn`] has to
+    /// follow.
+    pub(super) fn prepare(self, restored: Option<RestoredFrom>) -> Result<Ready, String> {
         let Self {
             path,
             claim,
@@ -194,25 +191,8 @@ impl Opened {
         };
         let prepared = ownership::prepare(&store, lock, &request)
             .map_err(|e| format!("--ownership {path:?}: {}", describe(&e)))?;
-        let start = prepared.start();
         // Nobody knows whether there are any (5.1).
-        let loses_saved_data = start.problems.unverified && restored.is_none();
-        if start.problems.unverified {
-            messages.message(
-                "warning: the VM was not stopped properly after its last start, so its state cannot \
-                 be verified; the guest may have to repair its file systems",
-            );
-        }
-        if loses_saved_data {
-            // It is not certain yet that the guest will run.
-            messages.message(
-                "warning: as soon as the guest runs, saved data of the VM from after its last start \
-                 cannot be used with these disks any more, because the VM starts without them",
-            );
-        }
-        if start.generation_id_changed && restored.is_none() {
-            messages.message("the VM gets a new VM Generation ID");
-        }
+        let loses_saved_data = prepared.start().problems.unverified && restored.is_none();
         Ok(Ready {
             path,
             store,
@@ -272,6 +252,30 @@ pub(super) struct Ready {
 }
 
 impl Ready {
+    /// Tells the user what is wrong with the VM. Returns true if that sounds as if saved data were
+    /// lost. Whoever ends the process before the VM runs then has to tell [`STILL_USABLE`].
+    #[must_use]
+    pub(super) fn warn(&self, messages: &Output) -> bool {
+        let start = self.prepared.start();
+        if start.problems.unverified {
+            messages.message(
+                "warning: the VM was not stopped properly after its last start, so its state cannot \
+                 be verified; the guest may have to repair its file systems",
+            );
+        }
+        if self.loses_saved_data {
+            // It is not certain yet that the guest will run.
+            messages.message(
+                "warning: as soon as the guest runs, saved data of the VM from after its last start \
+                 cannot be used with these disks any more, because the VM starts without them",
+            );
+        }
+        if start.generation_id_changed && !self.is_restore {
+            messages.message("the VM gets a new VM Generation ID");
+        }
+        self.loses_saved_data
+    }
+
     /// For a VM that is not restored.
     pub(super) fn generation_id(&self) -> GenerationId {
         GenerationId::from_bytes(self.prepared.start().contents.generation_id)
@@ -315,19 +319,20 @@ impl Ready {
                 loses_saved_data,
                 started,
             }),
-            Err(e @ OwnershipError::Unknown(_)) => {
-                // At once, because nobody reports the error if a signal ends the process now.
-                warn(&path, &e, messages);
-                Err(format!("--ownership {path:?}: {e}"))
-            }
-            Err(e) => {
-                // Whoever else has changed the record can also have run the VM.
-                let is_as_before = matches!(e, OwnershipError::Store(_));
-                let error = format!("--ownership {path:?}: {e}");
-                Err(still_usable(loses_saved_data && is_as_before, error))
-            }
+            Err(e) => Err(not_begun(&path, &e, loses_saved_data, messages)),
         }
     }
+}
+
+/// What the user has to know if [`Ready::begin`] fails.
+fn not_begun(path: &Path, e: &OwnershipError, loses_saved_data: bool, messages: &Output) -> String {
+    let error = format!("--ownership {path:?}: {e}");
+    if let OwnershipError::Unknown(_) = e {
+        // At once, because nobody reports the error if a signal ends the process now.
+        warn(path, e, messages);
+        return error;
+    }
+    still_usable(loses_saved_data && !is_change_by_others(e), error)
 }
 
 /// This is no part of the error, as every other advice.
@@ -388,11 +393,31 @@ impl InUse {
             }
             return None;
         };
-        warn(&path, &e, messages);
-        if saved_fit {
-            messages.message(COPY_DISKS);
-        }
+        not_ended(&path, &e.error, saved_fit, messages);
         e.started.map(|started| *started)
+    }
+}
+
+/// Tells what the user has to know if [`InUse::end`] cannot write the record. `saved_fit` tells
+/// whether this process has left the disks as saved data need them.
+fn not_ended(path: &Path, e: &OwnershipError, saved_fit: bool, messages: &Output) {
+    warn(path, e, messages);
+    if saved_fit && !is_change_by_others(e) {
+        messages.message(COPY_DISKS);
+    }
+}
+
+/// Whether the error means that somebody else has changed or replaced the record since this process has
+/// read it. They can also have run the VM with these disks. Otherwise, the host has a problem.
+fn is_change_by_others(e: &OwnershipError) -> bool {
+    match e {
+        OwnershipError::Store(StoreError::Io(_)) | OwnershipError::Unknown(_) => false,
+        // This process could read it before, so it was correct then. A newer TiVisor can have written
+        // it.
+        OwnershipError::Store(StoreError::Record(_))
+        | OwnershipError::Conflict
+        | OwnershipError::Refused(_)
+        | OwnershipError::WrongLock => true,
     }
 }
 
@@ -610,18 +635,30 @@ mod tests {
     use super::*;
     use crate::output::{Format, Line};
 
+    /// All messages. There has to be one.
+    fn read(messages: &Output, mut reader: io::PipeReader) -> String {
+        messages.finish(Duration::from_secs(10));
+        let mut text = [0; 1 << 16];
+        let length = reader.read(&mut text).unwrap();
+        String::from_utf8_lossy(&text[..length]).into()
+    }
+
     /// A VM that is in use.
     struct Vm(PathBuf, Ownership, Output);
 
     impl Vm {
         fn new(name: &str) -> Self {
             let (vm, ready) = Self::prepared(name);
-            assert!(!vm.1.is_in_use());
-            vm.1.announce(&ready);
-            assert!(vm.1.is_in_use());
-            vm.1.begin(ready, &vm.2).unwrap();
-            vm.is(Usage::InUse, true);
+            vm.begin(ready);
             vm
+        }
+
+        fn begin(&self, ready: Ready) {
+            assert!(!self.1.is_in_use());
+            self.1.announce(&ready);
+            assert!(self.1.is_in_use());
+            self.1.begin(ready, &self.2).unwrap();
+            self.is(Usage::InUse, true);
         }
 
         /// It does not use its record yet.
@@ -632,6 +669,21 @@ mod tests {
 
         /// The same if this was the last use, and with the messages.
         fn prepared_after(name: &str, usage: Usage) -> (Self, Ready, io::PipeReader) {
+            Self::prepared_with(name, usage, Claim::Continues, None)
+        }
+
+        /// The same for a VM that is restored from the saved data with its last state.
+        fn restored(name: &str) -> (Self, Ready, io::PipeReader) {
+            let saved = SavedId::random().unwrap();
+            Self::prepared_with(name, Usage::Stopped, Claim::Continues, Some(saved))
+        }
+
+        fn prepared_with(
+            name: &str,
+            usage: Usage,
+            claim: Claim,
+            saved_state: Option<SavedId>,
+        ) -> (Self, Ready, io::PipeReader) {
             let name = format!("tivisor-ownership-{}-{name}", std::process::id());
             let path = std::env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();
@@ -644,7 +696,7 @@ mod tests {
                 usage,
                 generation_id: [7; 16],
                 rollback: None,
-                saved_state: None,
+                saved_state,
             };
             let store = FileStore::open(&path).unwrap();
             store
@@ -652,17 +704,42 @@ mod tests {
                 .unwrap();
             let (reader, writer) = io::pipe().unwrap();
             let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
-            let arguments = Arguments::for_test(path.clone()).unwrap();
-            let ready = arguments.open().unwrap().prepare(None, &messages).unwrap();
+            let arguments = Arguments {
+                directory: path.clone(),
+                claim,
+            };
+            let restored = saved_state.map(|id| RestoredFrom {
+                id,
+                keeps_generation_id: false,
+            });
+            let ready = arguments.open().unwrap().prepare(restored).unwrap();
+            let _ = ready.warn(&messages);
             (Self(path, Ownership::default(), messages), ready, reader)
         }
 
         /// All messages. There has to be one.
-        fn messages(&self, mut reader: io::PipeReader) -> String {
-            self.2.finish(Duration::from_secs(10));
-            let mut text = [0; 1 << 16];
-            let length = reader.read(&mut text).unwrap();
-            String::from_utf8_lossy(&text[..length]).into()
+        fn messages(&self, reader: io::PipeReader) -> String {
+            read(&self.2, reader)
+        }
+
+        fn contents(&self) -> Contents {
+            let store = FileStore::open(&self.0).unwrap();
+            store.read().unwrap().unwrap().contents().clone()
+        }
+
+        /// Somebody else changes the record.
+        fn change(&self, change: impl FnOnce(&mut Contents)) {
+            let store = FileStore::open(&self.0).unwrap();
+            let last = store.read().unwrap().unwrap();
+            let mut contents = last.contents().clone();
+            change(&mut contents);
+            let next = Record::new(contents).unwrap();
+            store.replace(Some(last.revision()), &next).unwrap();
+        }
+
+        /// From now on, nobody can write the record.
+        fn block(&self) {
+            fs::create_dir(self.0.join("record.new")).unwrap();
         }
 
         /// What another process finds.
@@ -715,23 +792,150 @@ mod tests {
     /// Somebody else has changed the record, and can have run the VM with its disks.
     #[test]
     fn only_an_unchanged_record_means_that_saved_data_are_still_usable() {
-        for is_changed in [true, false] {
-            let name = format!("changed-{is_changed}");
+        for change in ["another start", "another format", "none"] {
+            let is_changed = change != "none";
+            let name = format!("changed-{change}");
             let (vm, ready, _reader) = Vm::prepared_after(&name, Usage::InUse);
-            if is_changed {
-                let store = FileStore::open(&vm.0).unwrap();
-                let last = store.read().unwrap().unwrap();
-                let mut contents = last.contents().clone();
-                contents.generation_id = [8; 16];
-                let next = Record::new(contents).unwrap();
-                store.replace(Some(last.revision()), &next).unwrap();
-            } else {
-                // Nothing can be written.
-                fs::create_dir(vm.0.join("record.new")).unwrap();
+            match change {
+                "another start" => vm.change(|contents| contents.generation_id = [8; 16]),
+                "another format" => fs::write(vm.0.join("record"), "something else").unwrap(),
+                _ => vm.block(),
             }
             vm.1.announce(&ready);
             let error = vm.1.begin(ready, &vm.2).unwrap_err();
             assert_eq!(error.contains(STILL_USABLE), !is_changed, "{error}");
+        }
+    }
+
+    /// The user was warned about saved data, and then somebody has ended the process before there was a
+    /// VM. The main thread does not come to say anything any more.
+    #[test]
+    fn an_end_without_a_vm_tells_that_saved_data_are_still_usable() {
+        for has_warned in [false, true] {
+            for how in ["signal", "terminate", "panic"] {
+                let (reader, writer) = io::pipe().unwrap();
+                let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+                let mut interruption = Interruption::default();
+                interruption.has_warned_about_saved_data = has_warned;
+                match how {
+                    "signal" => assert!(interruption.signal(libc::SIGTERM, &messages)),
+                    "terminate" => interruption.terminate(None, &messages).unwrap(),
+                    _ => interruption.decide_panicked(&messages),
+                }
+                // A panic after another end does not tell it again.
+                interruption.decide_panicked(&messages);
+                messages.message("the end");
+                let text = read(&messages, reader);
+                let count = text.matches(STILL_USABLE).count();
+                assert_eq!(count, usize::from(has_warned), "{text}");
+            }
+        }
+    }
+
+    /// The first two are what [`FileStore`] returns if the host has a problem. The others mean that
+    /// somebody else has used the record.
+    fn errors() -> [(OwnershipError, bool); 6] {
+        let owner = Owner {
+            host: HostId::of_this_host().unwrap(),
+            number: 2,
+        };
+        let io = || io::Error::from_raw_os_error(libc::EIO);
+        let unreadable = Record::from_bytes(b"something else").unwrap_err().into();
+        [
+            (OwnershipError::Unknown(io()), false),
+            (OwnershipError::Store(io().into()), false),
+            (OwnershipError::Store(unreadable), true),
+            (OwnershipError::Conflict, true),
+            (OwnershipError::Refused(Refusal::NotOwner(owner)), true),
+            (OwnershipError::WrongLock, true),
+        ]
+    }
+
+    /// The process can end before the main thread reports the error. If it is not known what the record
+    /// says, that has to be a message at once.
+    #[test]
+    fn a_record_that_may_say_in_use_is_a_warning_at_once() {
+        for (error, is_change) in errors() {
+            let is_unknown = matches!(error, OwnershipError::Unknown(_));
+            let is_as_before = !is_unknown && !is_change;
+            let (reader, writer) = io::pipe().unwrap();
+            let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+            let text = not_begun(Path::new("d"), &error, true, &messages);
+            messages.message("the end");
+            let told = read(&messages, reader);
+            assert_eq!(told.contains(IN_USE), is_unknown, "{told}");
+            assert_eq!(text.contains(STILL_USABLE), is_as_before, "{text}");
+        }
+    }
+
+    /// If somebody else has used the record, they can have run the VM with its disks. To copy the disks
+    /// and to restore the saved data with them would destroy the file systems.
+    #[test]
+    fn disks_that_somebody_else_can_have_used_do_not_fit_to_saved_data() {
+        for (error, is_change) in errors() {
+            for saved_fit in [false, true] {
+                let (reader, writer) = io::pipe().unwrap();
+                let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+                not_ended(Path::new("d"), &error, saved_fit, &messages);
+                let text = read(&messages, reader);
+                assert!(text.contains(IN_USE), "{text}");
+                let expected = saved_fit && !is_change;
+                assert_eq!(text.contains(COPY_DISKS), expected, "{text}");
+            }
+        }
+    }
+
+    /// The same with a real record, for each end that leaves disks for which there are saved data.
+    #[test]
+    fn a_warning_at_the_end_only_offers_disks_that_nobody_has_used() {
+        for is_restored in [false, true] {
+            for is_changed in [false, true] {
+                let name = format!("offers-{is_restored}-{is_changed}");
+                let (vm, ready, reader) = match is_restored {
+                    true => Vm::restored(&name),
+                    false => Vm::prepared_after(&name, Usage::Stopped),
+                };
+                vm.begin(ready);
+                match is_changed {
+                    true => vm.change(|contents| contents.owner.number += 1),
+                    false => vm.block(),
+                }
+                let end = match is_restored {
+                    true => End::NotRun,
+                    false => End::Stopped(Some(SavedId::random().unwrap())),
+                };
+                vm.1.end(|_| Ok(()), || end, &vm.2);
+                let text = vm.messages(reader);
+                assert!(text.contains(IN_USE), "{text}");
+                assert_eq!(text.contains(COPY_DISKS), !is_changed, "{text}");
+            }
+        }
+    }
+
+    /// Whoever trusts that must find the record as it was, whatever they had claimed.
+    #[test]
+    fn saved_data_are_only_called_usable_if_the_record_is_as_before() {
+        for (name, claim) in [
+            ("continues", Claim::Continues),
+            ("rolled-back", Claim::RolledBack(Rollback::ALL)),
+            ("unknown", Claim::Unknown),
+        ] {
+            for is_blocked in [false, true] {
+                let name = format!("undo-{name}-{is_blocked}");
+                let (vm, ready, reader) = Vm::prepared_with(&name, Usage::InUse, claim, None);
+                let before = vm.contents();
+                vm.begin(ready);
+                assert_eq!(vm.contents() == before, claim == Claim::Continues);
+                if is_blocked {
+                    vm.block();
+                }
+                vm.1.end(|_| Ok(()), || End::NotRun, &vm.2);
+                let text = vm.messages(reader);
+                assert_eq!(text.contains(STILL_USABLE), !is_blocked, "{text}");
+                if !is_blocked {
+                    assert_eq!(vm.contents(), before);
+                }
+            }
         }
     }
 

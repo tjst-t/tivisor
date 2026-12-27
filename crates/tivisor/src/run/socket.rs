@@ -123,6 +123,15 @@ impl Arguments {
             }
             Socket::Inherited(number) => {
                 let failed = |reason: String| format!("cannot use --api-fd {number}: {reason}");
+                // SAFETY: this function has no preconditions.
+                let user = unsafe { libc::geteuid() };
+                if is_unknown(user, unknown_user()) {
+                    // The permissions of the file can let them all connect.
+                    return Err(failed(format!(
+                        "this process has the user ID {user}, which is also the one of everybody \
+                         whom this system does not know, so they could all use the API"
+                    )));
+                }
                 let descriptor = inherited.iter().find(|fd| fd.as_raw_fd() == *number);
                 let descriptor =
                     descriptor.ok_or_else(|| failed("this descriptor is not open".into()))?;
@@ -145,17 +154,25 @@ fn parse_descriptor(value: &OsString) -> Result<RawFd, String> {
 }
 
 fn parse_user(value: &OsString) -> Result<libc::uid_t, String> {
-    // Without this file, the usual number is still refused.
+    check_user(number(value, "--api-user")?, unknown_user())
+}
+
+/// What the administrator has chosen. Without that file, the usual number is still refused.
+fn unknown_user() -> Option<libc::uid_t> {
     let setting = fs::read_to_string(UNKNOWN_USER_SETTING);
-    let unknown = setting.ok().and_then(|text| text.trim().parse().ok());
-    check_user(number(value, "--api-user")?, unknown)
+    setting.ok().and_then(|text| text.trim().parse().ok())
+}
+
+/// Whether this user ID can stand for anybody. `unknown` is the number for unknown users on this host.
+fn is_unknown(user: libc::uid_t, unknown: Option<libc::uid_t>) -> bool {
+    user == UNKNOWN_USER || Some(user) == unknown
 }
 
 /// `unknown` is the number for unknown users on this host.
 fn check_user(user: u64, unknown: Option<libc::uid_t>) -> Result<libc::uid_t, String> {
     match libc::uid_t::try_from(user) {
         Ok(libc::uid_t::MAX) | Err(_) => Err(format!("--api-user {user} is no user ID")),
-        Ok(user) if user == UNKNOWN_USER || Some(user) == unknown => Err(format!(
+        Ok(user) if is_unknown(user, unknown) => Err(format!(
             "--api-user {user}: this is also the user ID of everybody whom this system does not know"
         )),
         Ok(user) => Ok(user),

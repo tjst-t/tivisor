@@ -92,7 +92,7 @@ Arguments of run:
                       descriptor N, instead of creating one (optional). It must be a UNIX stream
                       socket that listens already. Its file stays at the end. The next process
                       can use the same socket, so most requests have to name the process then,
-                      which the commands of tivisor do.
+                      which the commands of tivisor do. Not possible for the user nobody (65534).
   --api-user UID      One more user who can use the management API, as a number (optional). This
                       user can do everything with the VM, also read its memory. The file of
                       --api PATH stays closed for other users, so this is for --api-fd. Let only
