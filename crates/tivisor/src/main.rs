@@ -78,8 +78,13 @@ Arguments of run:
   --initramfs FILE    Initramfs (optional, only with --kernel)
   --disk FILE         Raw disk: a file or a block device. The first one is /dev/vda. This
                       can be repeated.
+  --disk-with-discard FILE
+                      The same, but the guest can also give back space that it does not use any
+                      more, for example with fstrim. The host can then use that space for something
+                      else. This is also so for space that was allocated in advance, so the host can
+                      have too little of it later: see --write-errors.
   --read-only-disk FILE
-                      The same, but the guest cannot write to it
+                      As --disk, but the guest cannot write to it
   --nic NAME,MAC      Network interface: the name of a tap that exists and belongs to the
                       user, and the MAC address for the guest. The MTU is the one of the
                       tap. This can be repeated. There can be 30 disks and network
@@ -159,7 +164,7 @@ Arguments of restore, which begin with a directory:
                       restart. Give the same as for the saved VM; restore does not compare them.
                       Give none of them for a VM that was started with --firmware: it keeps its
                       firmware, which was saved with it.
-  --disk FILE, --read-only-disk FILE, --nic NAME,MAC
+  --disk FILE, --disk-with-discard FILE, --read-only-disk FILE, --nic NAME,MAC
                       As for run. There must be as many as in the saved VM, in the same order,
                       and with the same sizes and addresses. The content of the disks has to be
                       the one of the moment of the save. restore compares a few hundred blocks of

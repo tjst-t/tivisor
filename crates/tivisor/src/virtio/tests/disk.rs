@@ -1257,6 +1257,8 @@ fn other_errors_reach_the_guest() {
         (WriteErrors::Wait, libc::EIO, READ),
         (WriteErrors::Wait, libc::EDQUOT, DISCARD),
         (WriteErrors::Wait, libc::EIO, DISCARD),
+        (WriteErrors::Pause, libc::ENOSPC, DISCARD),
+        (WriteErrors::Pause, libc::EIO, DISCARD),
     ] {
         let disk = host.disk(DiskOptions {
             write_errors,

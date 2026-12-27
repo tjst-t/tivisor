@@ -281,18 +281,15 @@ pub(super) fn describe_disks<'a>(
     disks: &'a [DiskArgument],
 ) -> impl Iterator<Item = String> + 'a {
     slots.iter().zip(disks).map(|(slot, disk)| {
-        let name = match disk.read_only {
-            true => "--read-only-disk",
-            false => "--disk",
-        };
+        let name = disk.kind.argument();
         format!("PCI slot {slot} of the guest has {name} {:?}", disk.path)
     })
 }
 
 /// If the kernel needs more RAM than the saved VM has.
 pub(super) const KERNEL_ADVICE: &str = "use the kernel and the initramfs of the saved VM";
-const DEVICES_ADVICE: &str = "give the same --disk, --read-only-disk and --nic, in the same order, \
-                              as for the saved VM";
+const DEVICES_ADVICE: &str = "give the same --disk, --disk-with-discard, --read-only-disk and \
+                              --nic, in the same order, as for the saved VM";
 /// Damage can also be the reason, but the user cannot see that.
 const VERSION_ADVICE: &str = "use the version of TiVisor that has saved the VM";
 
@@ -385,6 +382,17 @@ fn advice(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> Optio
              The MTU is the one of the tap: if the tap is right, set it to the value of the saved VM, \
              for example with ip link set TAP mtu NUMBER"
         }
+        VmNotRestored::Pci(PciNotRestored::Device {
+            error:
+                DeviceNotRestored::Differs {
+                    property: Property::Discard,
+                    ..
+                },
+            ..
+        }) => {
+            "if the order of the disks is right, give this one with --disk-with-discard if DISCARD was \
+             enabled when the VM was saved, and with --disk if it was disabled"
+        }
         // The host or damaged data are the reason, not the arguments or the version.
         VmNotRestored::Pci(
             PciNotRestored::BarRefused { .. }
@@ -414,7 +422,6 @@ fn advice(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> Optio
                             Property::LogicalBlock
                             | Property::PhysicalBlock
                             | Property::OptimalIo
-                            | Property::Discard
                             | Property::Identifier,
                         ..
                     }

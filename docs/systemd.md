@@ -196,7 +196,7 @@ The largest VM in the measurements had 16 GiB, so the last value is only calcula
 
 ## Other disks, and the network
 
-- **More disk files:** add `--disk` to `TIVISOR_BOTH`, and the path to `ReadWritePaths=`. A file for `--read-only-disk` only has to be readable for the user of the VM. Both services need the same disks in the same order.
+- **More disk files:** add `--disk` to `TIVISOR_BOTH`, and the path to `ReadWritePaths=`. A file for `--read-only-disk` only has to be readable for the user of the VM. Both services need the same disks in the same order. `--disk-with-discard` instead of `--disk` lets the guest give back space with `fstrim`; turn the VM off before you change this, because a saved VM needs the argument that it was started with.
 - **A block device:** the guest overwrites it, so make sure with `lsblk` that nothing on the host uses it. The user of the VM must own it. Do not add this user to the group `disk`, which can read all disks of the host. Instead, let a rule for udev change the owner of this one device, which it recognizes by its serial number. This is only for a whole disk. Write the name of your VM instead of `NAME`, and your device instead of `/dev/DISK`:
 
   ```sh

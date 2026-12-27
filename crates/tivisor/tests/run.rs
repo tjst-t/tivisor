@@ -6,7 +6,7 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
@@ -2063,13 +2063,17 @@ fn create_root_disk(files: &Directory, init: &[u8], disk: &Path, options: &[&str
 }
 
 fn boot_disk(files: &Directory, disk: &Path) -> Command {
+    boot_disk_as("--disk", files, disk)
+}
+
+fn boot_disk_as(option: &str, files: &Directory, disk: &Path) -> Command {
     let mut command = tivisor(&["run", "--cpus", "2", "--memory-mib", "256"]);
     command.args([
         "--cmdline",
         "console=ttyS0 panic=-1 root=/dev/vda rw init=/init",
     ]);
     let kernel = files.file("kernel", &kernel());
-    command.arg("--kernel").arg(kernel).arg("--disk").arg(disk);
+    command.arg("--kernel").arg(kernel).arg(option).arg(disk);
     command
 }
 
@@ -2145,6 +2149,82 @@ fn flushed_records_survive_the_end_of_the_process() {
             .count();
         expected = found + new;
     }
+}
+
+// A program for Linux that gives back the free space of its file system, and tells whether that was
+// possible.
+machine_code!(
+    trim_init,
+    "mov eax, 2", // open
+    "lea rdi, [rip + 11f]",
+    "xor esi, esi",
+    "syscall",
+    "mov edi, eax",
+    "push 0",  // the smallest extent
+    "push -1", // the length
+    "push 0",  // the start
+    "mov rdx, rsp",
+    "mov esi, 0xc0185879", // FITRIM
+    "mov eax, 16",         // ioctl
+    "syscall",
+    "lea rsi, [rip + 12f]",
+    "test rax, rax",
+    "jz 2f",
+    "lea rsi, [rip + 13f]",
+    "cmp rax, -95", // EOPNOTSUPP
+    "je 2f",
+    "lea rsi, [rip + 14f]",
+    "2: mov eax, 1", // write
+    "mov edi, 1",
+    "mov edx, 8",
+    "syscall",
+    "mov eax, 162", // sync
+    "syscall",
+    "mov eax, 169", // reboot
+    "mov edi, 0xfee1dead",
+    "mov esi, 672274793",
+    "mov edx, 0x4321fedc", // off
+    "syscall",
+    "11: .asciz \"/\"",
+    "12: .ascii \"trimmed\\n\"",
+    "13: .ascii \"refused\\n\"",
+    "14: .ascii \"failure\\n\"",
+);
+
+/// The host gets space back from Linux only if the user has asked for it.
+#[test]
+fn a_guest_gives_back_space_only_if_this_is_allowed() {
+    let files = disk_directory();
+    let disk = root_disk(&files, trim_init());
+    let used = || fs::metadata(&disk).unwrap().blocks() * 512;
+    // Also where the file has a hole.
+    let content = fs::read(&disk).unwrap();
+    fs::write(&disk, &content).unwrap();
+    let full = used();
+    assert!(full >= content.len() as u64, "{full}");
+    for (option, expected) in [
+        ("--disk", "refused"),
+        ("--disk-with-discard", "trimmed"),
+        // The file system is still good.
+        ("--disk", "refused"),
+    ] {
+        let before = used();
+        let mut command = boot_disk_as(option, &files, &disk);
+        let (code, output, errors) = Process::start(&mut command).finish();
+        assert_eq!((code, &*errors), (Some(0), ""), "{output}");
+        assert!(output.contains(expected), "{output}");
+        println!("{option}: {before} bytes before, {} after", used());
+        if expected == "trimmed" {
+            let used = used();
+            assert!(
+                used < full / 2,
+                "{used} of {full} bytes: does the file system support holes in files?"
+            );
+        } else {
+            assert!(used() >= before, "{} of {before}", used());
+        }
+    }
+    assert_eq!(fs::metadata(&disk).unwrap().len(), content.len() as u64);
 }
 
 /// A directory on a file system that a test may fill. `scripts/test-on-kernel.sh` creates one for

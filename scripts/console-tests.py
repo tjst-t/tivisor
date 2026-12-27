@@ -467,9 +467,24 @@ def firmware(vm):
         shutil.rmtree(directory)
 
 
+def trim(vm):
+    """The guest gives back the space of a file that it has deleted."""
+    def used():
+        return os.stat(vm.directory + "/disk.raw").st_blocks * 512 >> 20
+
+    vm.run("sudo dd if=/dev/urandom of=/var/large bs=1M count=300 conv=fsync 2>/dev/null", 60)
+    before = used()
+    screen = vm.run("sudo rm /var/large; sync; sudo fstrim / && echo TRIMMED", 60)
+    expect("TRIMMED" in screen, "fstrim does not work")
+    after = used()
+    # The guest can write other files at the same time.
+    expect(before - after > 250, f"the disk has used {before} MiB, and still uses {after} MiB")
+
+
 def move(vm):
     """The VM continues in another process: in the shell, in the menus, and while it starts."""
     vm.run("cat /proc/sys/kernel/random/boot_id >/tmp/boot; echo kept | sudo tee /var/kept; sync")
+    trim(vm)
     # It ends half a minute after the start, and then clears the line with the prompt.
     vm.run("while systemctl is-active -q systemd-fsckd; do sleep 1; done", 90)
     vm.run("(while sleep 0.1; do echo >>/tmp/ticks; done) & true")
@@ -482,6 +497,7 @@ def move(vm):
         expect("RUNS" in screen, "a program does not continue")
         screen = vm.run("sudo dmesg --level emerg,alert,crit,err | grep -ci 'corrupt\\|ext4\\|i/o'")
         expect(re.search(r"^0$", screen, re.MULTILINE), "the kernel reports errors")
+    trim(vm)
     # A restart after the restore, from the image in the saved data.
     vm.menu(lambda: vm.command("reset"))
     vm.move()
@@ -576,7 +592,7 @@ def main():
     success = False
     try:
         subprocess.run([ROOT + "/scripts/try-ubuntu.sh", "--create", directory], check=True)
-        vm = Console(directory, ["--disk", directory + "/disk.raw"]
+        vm = Console(directory, ["--disk-with-discard", directory + "/disk.raw"]
                      + ["--read-only-disk", directory + "/seed.iso"])
         with open(directory + "/console-password") as file:
             vm.password = file.read().strip()

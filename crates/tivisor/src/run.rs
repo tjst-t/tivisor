@@ -34,7 +34,7 @@ use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci, WriteErrors};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
 
-use crate::disk_file::DiskArgument;
+use crate::disk_file::{DiskArgument, DiskKind};
 use crate::nic::NicArgument;
 use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
@@ -177,7 +177,7 @@ impl Boot {
         Self::check_without_kernel(initramfs, command_line, "with --firmware")?;
         if !has_disks {
             return Err(
-                "--firmware needs a disk to boot from; add --disk or --read-only-disk".into(),
+                "--firmware needs a disk to boot from; add one, for example with --disk".into(),
             );
         }
         Ok(Self::Firmware(firmware.into()))
@@ -252,9 +252,8 @@ impl Arguments {
     pub fn parse(command: Command, arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
         const DISK: usize = 21;
-        const READ_ONLY_DISK: usize = 22;
-        const NIC: usize = 23;
-        const NAMES: [&str; 24] = [
+        const NIC: usize = 24;
+        const NAMES: [&str; 25] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -276,8 +275,9 @@ impl Arguments {
             "--generation-id",
             "--failure-timeout",
             "--write-errors",
-            "--disk",
-            "--read-only-disk",
+            DiskKind::Writable.argument(),
+            DiskKind::WithDiscard.argument(),
+            DiskKind::ReadOnly.argument(),
             "--nic",
         ];
         let mut values = [const { None::<OsString> }; DISK];
@@ -356,9 +356,14 @@ impl Arguments {
                     })?;
                     nics.push(NicArgument::parse(text)?);
                 } else {
+                    let kinds = [
+                        DiskKind::Writable,
+                        DiskKind::WithDiscard,
+                        DiskKind::ReadOnly,
+                    ];
                     disks.push(DiskArgument {
                         path: value.into(),
-                        read_only: i == READ_ONLY_DISK,
+                        kind: kinds[i - DISK],
                     });
                 }
                 continue;
@@ -1449,7 +1454,7 @@ fn run_vm(
             return;
         }
         interruption.machine = Some(handle.clone());
-        interruption.asks_guest = arguments.disks.iter().any(|disk| !disk.read_only);
+        interruption.asks_guest = arguments.disks.iter().any(|disk| !disk.is_read_only());
         interruption.ownership.clone()
     };
     // As the machine, this keeps its lock until the process ends if anything can be left.
@@ -1648,12 +1653,17 @@ mod tests {
                 },
             }),
             allocation: RamAllocation::Prepared,
-            disks: [("d", false), ("r", true), ("e", false)]
-                .map(|(path, read_only)| DiskArgument {
-                    path: path.into(),
-                    read_only,
-                })
-                .into(),
+            disks: [
+                ("d", DiskKind::Writable),
+                ("r", DiskKind::ReadOnly),
+                ("f", DiskKind::WithDiscard),
+                ("e", DiskKind::Writable),
+            ]
+            .map(|(path, kind)| DiskArgument {
+                path: path.into(),
+                kind,
+            })
+            .into(),
             nics: ["t,02:00:00:00:00:01", "a,02:00:00:00:00:02"]
                 .map(|value| NicArgument::parse(value).unwrap())
                 .into(),
@@ -1676,6 +1686,7 @@ mod tests {
             "--disk=d",
             "--read-only-disk",
             "r",
+            "--disk-with-discard=f",
             "--disk",
             "e",
             "--memory-allocation=prepared",
@@ -2014,7 +2025,7 @@ mod tests {
             (Property::LogicalBlock, "use the version"),
             (Property::PhysicalBlock, "use the version"),
             (Property::OptimalIo, "use the version"),
-            (Property::Discard, "use the version"),
+            (Property::Discard, "if the order of the disks is right"),
             (Property::Identifier, "use the version"),
         ] {
             let differs = PciNotRestored::Device {

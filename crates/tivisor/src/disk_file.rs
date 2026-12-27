@@ -17,10 +17,35 @@ use crate::preparation::{ArgumentFile, FoundFile};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskArgument {
     pub path: PathBuf,
-    pub read_only: bool,
+    pub kind: DiskKind,
+}
+
+/// What the guest can do with a disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskKind {
+    /// The space that the file uses never shrinks.
+    Writable,
+    /// The guest can also give back space.
+    WithDiscard,
+    ReadOnly,
+}
+
+impl DiskKind {
+    /// The argument that chooses it.
+    pub const fn argument(self) -> &'static str {
+        match self {
+            Self::Writable => "--disk",
+            Self::WithDiscard => "--disk-with-discard",
+            Self::ReadOnly => "--read-only-disk",
+        }
+    }
 }
 
 impl DiskArgument {
+    pub fn is_read_only(&self) -> bool {
+        self.kind == DiskKind::ReadOnly
+    }
+
     /// Finds the file for [`Self::open`]. The error is a message for the user.
     pub fn find(&self) -> Result<ArgumentFile, String> {
         ArgumentFile::find(&self.path).map_err(|e| self.failed(&e))
@@ -35,7 +60,7 @@ impl DiskArgument {
     /// Opens the disk. The error is a message for the user.
     pub fn open(&self, file: &ArgumentFile, write_errors: WriteErrors) -> Result<Disk, String> {
         let failed = |e: &dyn std::fmt::Display| self.failed(e);
-        let file = open(file, self.read_only).map_err(|e| match e.raw_os_error() {
+        let file = open(file, self.is_read_only()).map_err(|e| match e.raw_os_error() {
             Some(libc::EINVAL) => failed(&format!(
                 "{e}\nhint: the file system must support direct I/O (O_DIRECT)"
             )),
@@ -44,8 +69,8 @@ impl DiskArgument {
             )),
             _ => failed(&e),
         })?;
-        lock(&file, self.read_only).map_err(|e| match e.raw_os_error() {
-            Some(libc::EAGAIN | libc::EACCES) => failed(&if self.read_only {
+        lock(&file, self.is_read_only()).map_err(|e| match e.raw_os_error() {
+            Some(libc::EAGAIN | libc::EACCES) => failed(&if self.is_read_only() {
                 "somebody else can write to it, probably another VM, or it is given twice"
             } else {
                 "somebody else uses it, probably another VM, or it is given twice"
@@ -53,7 +78,8 @@ impl DiskArgument {
             _ => failed(&format!("cannot lock it: {e}")),
         })?;
         let options = DiskOptions {
-            read_only: self.read_only,
+            read_only: self.is_read_only(),
+            discard: self.kind == DiskKind::WithDiscard,
             write_errors,
             ..DiskOptions::default()
         };

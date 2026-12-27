@@ -52,7 +52,7 @@ fn process_with_a_disk() {
         paused: false,
         disks: vec![DiskArgument {
             path: directory.join("disk"),
-            read_only: false,
+            kind: DiskKind::Writable,
         }],
         boot: Boot::Kernel {
             kernel: directory.join("kernel"),

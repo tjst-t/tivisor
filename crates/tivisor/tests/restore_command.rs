@@ -183,12 +183,13 @@ impl Bytes {
     }
 }
 
-fn open_disk(path: &Path, read_only: bool) -> Disk {
+fn open_disk(path: &Path, read_only: bool, discard: bool) -> Disk {
     let mut options = OpenOptions::new();
     options.read(true).write(!read_only);
     let file = options.custom_flags(libc::O_DIRECT).open(path).unwrap();
     let options = DiskOptions {
         read_only,
+        discard: discard && !read_only,
         ..DiskOptions::default()
     };
     Disk::new(file.into(), options).unwrap()
@@ -203,20 +204,22 @@ struct Saved {
     disks: Vec<(PathBuf, bool)>,
     /// Whether the guest was started as firmware, and not as a kernel.
     has_firmware: bool,
+    /// Whether the guest can give back space of the disks that it can write.
+    discard: bool,
 }
 
 impl Saved {
     /// `disks` tells for each disk whether it is read-only.
     fn new(disks: &[bool]) -> Self {
-        Self::with_start(disks, false)
+        Self::with_start(disks, false, false)
     }
 
     /// The only copy of its firmware is in the saved data.
     fn with_firmware(disks: &[bool]) -> Self {
-        Self::with_start(disks, true)
+        Self::with_start(disks, true, false)
     }
 
-    fn with_start(disks: &[bool], has_firmware: bool) -> Self {
+    fn with_start(disks: &[bool], has_firmware: bool, discard: bool) -> Self {
         // The directory for temporary files can be on a file system without direct I/O.
         let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
         let disks = disks.iter().enumerate().map(|(i, read_only)| {
@@ -228,6 +231,7 @@ impl Saved {
             disks: disks.collect(),
             directory,
             has_firmware,
+            discard,
         };
         fs::write(saved.kernel(), boot::bzimage(echo())).unwrap();
         fs::create_dir(saved.path()).unwrap();
@@ -250,7 +254,8 @@ impl Saved {
         config.serial = Box::new(output.clone());
         config.serial_input = input.clone();
         let disks = self.disks.iter();
-        let disks: Vec<_> = disks.map(|(path, ro)| open_disk(path, *ro)).collect();
+        let disks = disks.map(|(path, ro)| open_disk(path, *ro, self.discard));
+        let disks: Vec<_> = disks.collect();
         config.add_devices = Box::new(move |vm, root, _| {
             // The places are those of `tivisor run`.
             let thread = DeviceThread::new()?;
@@ -310,9 +315,10 @@ impl Saved {
     fn command(&self) -> Command {
         let mut command = self.command_without_disks();
         for (path, read_only) in &self.disks {
-            command.arg(match read_only {
-                true => "--read-only-disk",
-                false => "--disk",
+            command.arg(match (read_only, self.discard) {
+                (true, _) => "--read-only-disk",
+                (false, false) => "--disk",
+                (false, true) => "--disk-with-discard",
             });
             command.arg(path);
         }
@@ -1031,7 +1037,7 @@ fn a_disk_with_another_content_is_refused() {
     let hint =
         "\ntivisor: hint: the disks can be in another order than for the saved VM, or somebody";
     for has_firmware in [false, true] {
-        let saved = Saved::with_start(&[false, false, true, true], has_firmware);
+        let saved = Saved::with_start(&[false, false, true, true], has_firmware, false);
         for (order, slot) in [([1, 0, 2, 3], 2), ([0, 1, 3, 2], 4)] {
             let mut command = saved.command_without_disks();
             for disk in order {
@@ -1065,6 +1071,36 @@ fn a_disk_with_another_content_is_refused() {
             command.arg(name).arg(copy);
         }
         Restored::start(&saved, &mut command).turn_off();
+    }
+}
+
+/// The guest does not ask again whether it can give back space.
+#[test]
+fn the_choice_to_give_back_space_is_the_one_of_the_saved_vm() {
+    for discard in [false, true] {
+        let saved = Saved::with_start(&[false, true], false, discard);
+        let command = |first: &str| {
+            let mut command = saved.command_without_disks();
+            command.arg(first).arg(&saved.disks[0].0);
+            command.arg("--read-only-disk").arg(&saved.disks[1].0);
+            command
+        };
+        let [right, wrong] = match discard {
+            true => ["--disk-with-discard", "--disk"],
+            false => ["--disk", "--disk-with-discard"],
+        };
+        let word = |enabled| if enabled { "enabled" } else { "disabled" };
+        let message = format!(
+            "cannot restore the device in PCI slot 2: the option for DISCARD of the disk differs: it \
+             was {} when the VM was saved, and is {} now\ntivisor: hint: if the order of the disks is \
+             right, give this one with --disk-with-discard if DISCARD was enabled",
+            word(discard),
+            word(!discard)
+        );
+        saved.is_refused(&mut command(wrong), &message);
+        let errors = Restored::start(&saved, &mut command(right)).turn_off();
+        let line = format!("PCI slot 2 of the guest has {right} ");
+        assert!(errors.contains(&line), "{errors}");
     }
 }
 

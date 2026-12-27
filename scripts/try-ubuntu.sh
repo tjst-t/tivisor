@@ -193,7 +193,7 @@ if [ "${1-}" = --run ]; then
     # In its own session, TiVisor gets each signal once: from this shell, and not also from the
     # terminal. The shell ignores SIGINT for commands in the background, which `env` undoes.
     env --default-signal=INT,QUIT setsid setpriv --pdeathsig TERM \
-        "$tivisor" "$@" --disk disk.raw --read-only-disk seed.iso \
+        "$tivisor" "$@" --disk-with-discard disk.raw --read-only-disk seed.iso \
         --nic "tap0,$mac" --api "$api" </dev/null 8>&- 9>&- &
     vm=$!
     [ -z "$signal" ] || pass_on

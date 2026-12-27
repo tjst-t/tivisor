@@ -547,12 +547,12 @@ VMM が RAM のほかに使う量（ページキャッシュを除く）は、�
 | glibc 2.41 | 同じ全テストを、Debian 13 の C ライブラリで実行した。結果は同じで、失敗は 0 だった（一般ユーザー）。`tivisor` とテストは、glibc 2.39 のホストでビルドした |
 | tap（`TUNSETOFFLOAD` を含む） | Linux 7.0 では `scripts/tap-tests.sh` と `scripts/try-ubuntu.sh`、Linux 6.12 では `scripts/systemd-tests.sh` で確かめた（#170、#172） |
 | ブロックデバイス | 一般ユーザーで、virtio のディスクを `--disk` に渡した。1 MiB ずつの読み書き、FLUSH、WRITE_ZEROES が、制限の中で動いた |
-| ブロックデバイスの `BLKDISCARD` | `tivisor run` は、DISCARD をゲストに見せない（下の説明）。見せるように変えたビルドで、ゲストが 128 MiB を破棄した。成功し、その範囲は 0 になり、範囲の外のデータは残った。ホスト側の装置の統計（`/sys/block/*/stat`）でも、破棄したセクターが 128 MiB 増えた。ext4 の `FITRIM` も成功した |
+| ブロックデバイスの `BLKDISCARD` | `--disk-with-discard` ができる前に（#294）、DISCARD をゲストに見せるように変えたビルドで確かめた。ゲストが 128 MiB を破棄した。成功し、その範囲は 0 になり、範囲の外のデータは残った。ホスト側の装置の統計（`/sys/block/*/stat`）でも、破棄したセクターが 128 MiB 増えた。ext4 の `FITRIM` も成功した |
 | 本当の root | 警告が出て、起動、リセット、SIGTERM での終了（終了コード 143）が動き、API のソケットも残らなかった。全スレッドで `CapInh`、`CapPrm`、`CapEff`、`CapAmb` が 0、`NoNewPrivs` が 1 だった。`CapBnd` は元のままである（2 章）。seccomp のフィルターは、メインが 1 個、ほかが 2 個だった |
 | `/proc/self/pagemap` を開く順序 | TiVisor が持つ記述子を root のプロセスが複製して読んだ。いまの順序では、ゲストの RAM の 9,594 ページのうち、物理アドレスが見えたものは 0 だった。順序を逆にしたビルドでは、21,834 ページのすべてで見えた。`--isolation off` でも、すべて見える |
 | コンテナ | 下の表のとおり、どの設定でも、すべての制限が付いて動いた |
 
-- **`fstrim` が「not supported」になるのは、`tivisor run` に DISCARD を見せる指定がないためである。** `DiskOptions` の `discard` は、いつも既定値の `false` である。このため、ゲストがファイルを消しても、ホストのディスクの使用量は減らない。見せるように変えたビルドでは、ファイルのディスクで `FITRIM` が成功し、ファイルが使う量が 161 MiB から 33 MiB に減った（Linux 7.0）。指定は #294 で足す。それまで、`BLKDISCARD` の許可は使われない。
+- **DISCARD は、`--disk-with-discard` を付けたディスクだけでゲストに見せる（#294）。** `--disk` では、ゲストの `fstrim` は「not supported」になり、ゲストがファイルを消しても、ホストのディスクの使用量は減らない。上の確認のビルドでは、ファイルのディスクで `FITRIM` が成功し、ファイルが使う量が 161 MiB から 33 MiB に減った（Linux 7.0）。`tests/run.rs` の `a_guest_gives_back_space_only_if_this_is_allowed` が、同じことを制限の中で確かめる。
 - 以前、非特権のコンテナの中の root で確かめたとき（#170）は、`CapBnd` も 0 だった。TiVisor は `CapBnd` を変えないので、コンテナの設定によるものと考えられる。
 
 コンテナでは、Debian の公式パッケージの Docker 26.1.5 と Podman 5.4.2 を使った。`--device /dev/kvm` を付け、ディスクのある VM の起動と終了、API からのリセット、`docker stop`（SIGTERM）での終了を確かめた。

@@ -477,7 +477,7 @@ fn the_disks_stay_locked_as_long_as_anything_can_use_them() {
         wait_for_status(&socket, ENDED);
         let disk = DiskArgument {
             path: files.0.join("disk"),
-            read_only: false,
+            kind: DiskKind::Writable,
         };
         let error = disk.open(&disk.find().unwrap(), WriteErrors::Report).err();
         assert_eq!(error.is_some(), is_locked, "{name}: {error:?}");
@@ -557,7 +557,7 @@ fn run_process(directory: &Path) -> ! {
     let disk = directory.join("disk");
     let disks = disk.exists().then_some(DiskArgument {
         path: disk,
-        read_only: false,
+        kind: DiskKind::Writable,
     });
     let api = fs::read(directory.join("api")).unwrap();
     let code = exit_code_of(Arguments {
