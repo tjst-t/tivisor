@@ -345,6 +345,14 @@ fn warnings(job: &Job) -> String {
         chosen,
     } in &job.disks_partly_recorded
     {
+        if *recorded == 0 {
+            let _ = write!(
+                text,
+                "\nwarning: no block of {disk} was recorded, so tivisor restore does not compare its \
+                 content, and does not notice a wrong disk of the same size or a changed one"
+            );
+            continue;
+        }
         let _ = write!(
             text,
             "\nwarning: only {recorded} of {chosen} blocks of {disk} were recorded, so tivisor \

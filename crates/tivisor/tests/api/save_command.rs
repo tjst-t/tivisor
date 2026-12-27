@@ -313,6 +313,15 @@ fn a_disk_that_was_partly_recorded_gives_a_warning() {
         let server = Server::new(vec![("GetJob", Box::new(|_| partly_recorded()))]);
         check_end(server.save(arguments), 0, &[PARTLY_RECORDED]);
         server.check_files(COMPLETE);
+        // Nothing is compared then.
+        let nothing = || partly_recorded().map(|job| job.replace(":3,", ":0,"));
+        let server = Server::new(vec![("GetJob", Box::new(move |_| nothing()))]);
+        let texts = [
+            "warning: no block of disks/disk0 was recorded",
+            "does not compare its content",
+        ];
+        check_end(server.save(arguments), 0, &texts);
+        server.check_files(COMPLETE);
     }
 }
 

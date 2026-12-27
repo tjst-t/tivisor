@@ -430,15 +430,46 @@ pub(super) fn describe_restored(restored: &Restored) -> String {
         );
     }
     for PartlyRecorded { slot, content, .. } in disks_partly_compared {
-        let RecordedContent { recorded, chosen } = content;
-        let _ = write!(
-            text,
-            "\nwarning: the save has recorded only {recorded} of {chosen} blocks of the disk in PCI \
-             slot {slot}, so another or a changed disk can be unnoticed"
-        );
+        text += &describe_partly_compared(*slot, *content);
     }
     text
 }
 
+fn describe_partly_compared(slot: u8, content: RecordedContent) -> String {
+    let RecordedContent { recorded, chosen } = content;
+    if recorded == 0 {
+        return format!(
+            "\nwarning: the save has recorded no block of the disk in PCI slot {slot}, so its content \
+             was not compared. This can be a wrong disk of the same size, or a changed one"
+        );
+    }
+    format!(
+        "\nwarning: the save has recorded only {recorded} of {chosen} blocks of the disk in PCI slot \
+         {slot}, so another or a changed disk can be unnoticed"
+    )
+}
+
 /// The longest stop without `--max-stopped-seconds`, as the help says it.
 const _: () = assert!(LONG_STOP.as_secs() == 600);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_that_was_not_compared_gives_a_clearer_warning() {
+        let text = |recorded| {
+            let chosen = 210;
+            describe_partly_compared(3, RecordedContent { recorded, chosen })
+        };
+        let none = text(0);
+        assert!(
+            none.contains("no block of the disk in PCI slot 3"),
+            "{none}"
+        );
+        assert!(none.contains("was not compared"), "{none}");
+        let some = text(1);
+        assert!(some.contains("only 1 of 210 blocks"), "{some}");
+        assert!(!some.contains("not compared"), "{some}");
+    }
+}

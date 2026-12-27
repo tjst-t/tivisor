@@ -114,7 +114,8 @@ type PartlyRecorded (
 # disks_not_flushed: the job has succeeded, but the host could not flush these disks of the VM before.
 # Data that the guest believes to be written can be missing there, in this VM and in the saved one.
 # disks_partly_recorded: the job has succeeded, but the saved VM has less of the content of these disks than
-# planned. A restore then finds a wrong or changed disk less often. See chapter 6.5 of 02-vmm-socket.md.
+# planned. A restore then finds a wrong or changed disk less often. If recorded is 0, it does not compare the
+# content of the disk. See chapter 6.5 of 02-vmm-socket.md.
 # error: not null if the job has failed or was canceled
 type Job (
   id: string,

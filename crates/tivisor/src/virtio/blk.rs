@@ -307,10 +307,21 @@ impl Inner {
         self.writes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Call this before the host gets a write.
-    fn will_write(&self, extent: Extent) {
-        let whole = self.loses_discarded();
-        self.writes().add(extent.position, extent.len, whole);
+    /// Remembers a write, which `write` does.
+    fn change(
+        &self,
+        extent: Extent,
+        write: impl FnOnce() -> Result<(), Problem>,
+    ) -> Result<(), Problem> {
+        let Extent { position, len } = extent;
+        let loses_discarded = self.loses_discarded();
+        self.writes().add(position, len, loses_discarded);
+        let result = write();
+        if loses_discarded && result.is_err() {
+            // Nobody knows which part the host has written. The rest can still be discarded.
+            self.writes().discarded(position, len);
+        }
+        result
     }
 
     /// Whether there can be blocks that read as anything because the guest has discarded them.
@@ -901,34 +912,36 @@ impl DiskIo {
     }
 
     fn write(&self, request: &Request, extent: Extent, task: Task<'_>) -> Result<(), Problem> {
-        self.disk.0.will_write(extent);
         let storage = &*self.disk.0.storage;
         let Task { file, buffer, .. } = task;
-        self.transfer(
-            Operation::Write,
-            extent,
-            task.steps,
-            |at, position, left| {
-                let at = HEADER_LEN + at;
-                let ranges = request.kernel_reads(at, left, MAX_KERNEL_RANGES);
-                let ranges = ranges.expect("the length was checked");
-                if self.is_aligned(ranges.ranges()) {
-                    // SAFETY: the ranges are RAM of the request, which exists until this returns.
-                    return unsafe { storage.write(file, ranges.ranges(), position) };
-                }
-                let buffer = buffer.get()?;
-                let data = &mut buffer[..left.min(Buffer::LEN as u64) as usize];
-                request.read(at, data).expect("the length was checked");
-                // SAFETY: the range belongs to `buffer`.
-                unsafe { storage.write(file, &[range(data)], position) }
-            },
-        )
+        let step = |at, position, left: u64| {
+            let at = HEADER_LEN + at;
+            let ranges = request.kernel_reads(at, left, MAX_KERNEL_RANGES);
+            let ranges = ranges.expect("the length was checked");
+            if self.is_aligned(ranges.ranges()) {
+                // SAFETY: the ranges are RAM of the request, which exists until this returns.
+                return unsafe { storage.write(file, ranges.ranges(), position) };
+            }
+            let buffer = buffer.get()?;
+            let data = &mut buffer[..left.min(Buffer::LEN as u64) as usize];
+            request.read(at, data).expect("the length was checked");
+            // SAFETY: the range belongs to `buffer`.
+            unsafe { storage.write(file, &[range(data)], position) }
+        };
+        self.disk.0.change(extent, || {
+            self.transfer(Operation::Write, extent, task.steps, step)
+        })
     }
 
     /// Makes a range zero, whatever the host supports.
     fn zero(&self, extent: Extent, unmap: bool, task: &mut Task<'_>) -> Result<(), Problem> {
         // The result is always zeros, so this is a write.
-        self.disk.0.will_write(extent);
+        self.disk
+            .0
+            .change(extent, || self.write_zeros(extent, unmap, task))
+    }
+
+    fn write_zeros(&self, extent: Extent, unmap: bool, task: &mut Task<'_>) -> Result<(), Problem> {
         let storage = &*self.disk.0.storage;
         let file = task.file;
         let failed = |e| Operation::Write.failed(e);
@@ -966,7 +979,12 @@ impl DiskIo {
             let failed = |error| Problem::Host {
                 operation,
                 error,
-                done,
+                // The guest gets nothing from a write.
+                done: if operation == Operation::Read {
+                    done
+                } else {
+                    0
+                },
             };
             let len = (extent.len - done).min(MAX_STEP);
             let count = step(done, extent.position + done, len).map_err(failed)?;
@@ -1020,6 +1038,11 @@ impl Work for DiskIo {
     fn record_content(&self, buffer: &mut Buffer, most: Duration, is_canceled: &dyn Fn() -> bool) {
         let end = Instant::now() + MAX_RECORDING.min(most);
         let disk = &*self.disk.0;
+        if disk.loses_discarded() && self.disk.flush_error().is_some() {
+            // The host can have lost every write, also a later one. Then the place is discarded
+            // again.
+            disk.writes().discarded(0, u64::MAX);
+        }
         let reading = disk
             .writes()
             .choose(self.disk.size(), disk.loses_discarded());

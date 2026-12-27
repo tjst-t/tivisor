@@ -148,6 +148,128 @@ fn a_discarded_block_is_not_compared() {
     assert!(difference(&snapshot, &disk).is_some());
 }
 
+/// The rest of the write can still be discarded.
+#[test]
+fn a_write_that_fails_is_not_compared_after_a_discard() {
+    let block = 25;
+    let sector = block as u64 * 8;
+    let place = ranges(&[(sector, 16, 0)]);
+    let data = [1; 2 * BLOCK];
+    for (kind, data, steps) in [
+        // At once, and after the first block.
+        (WRITE, &data[..], 0),
+        (WRITE, &data, 1),
+        (WRITE_ZEROES, &place, 0),
+        (WRITE_ZEROES, &place, 2),
+    ] {
+        for discard in [true, false] {
+            println!("{kind} {steps} {discard}");
+            let host = FakeHost::new(DIRECT);
+            {
+                let mut medium = host.lock();
+                medium.longest = BLOCK;
+                medium.can_zero = steps == 0;
+            }
+            let options = DiskOptions {
+                discard,
+                ..options()
+            };
+            let (machine, devices) = machine(&[&host.disk(options.clone())]);
+            let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+            // Before the failure, so that there is something to compare.
+            driver.send(0, WRITE, 0, &[1; BLOCK]);
+            assert_eq!(driver.result(), (OK, 1));
+            {
+                let mut medium = host.lock();
+                medium.errors.extend(vec![None; steps]);
+                medium.errors.push_back(Some(libc::EIO));
+            }
+            driver.send(0, kind, sector, data);
+            assert_eq!(driver.result(), (IO_ERROR, 1));
+            drop(driver);
+            let mut snapshot = save(machine, devices);
+            let content = snapshot.disk().content.clone();
+            // Without DISCARD, every block has a certain content.
+            assert_eq!(content.recent.len(), if discard { 1 } else { 2 });
+            let other = copy(&host);
+            other.lock().content[(block + 1) * BLOCK] ^= 1;
+            let found = difference(&snapshot, &other.disk(options));
+            assert_eq!(found.is_none(), discard);
+        }
+    }
+}
+
+/// The host can have lost the writes, and then the places are discarded again. That is also possible
+/// for a write after the failure, and in a VM that was restored after it.
+#[test]
+fn nothing_is_compared_after_a_failed_flush_if_places_can_be_discarded() {
+    for discard in [true, false] {
+        println!("{discard}");
+        let host = FakeHost::new(DIRECT);
+        let options = DiskOptions {
+            discard,
+            ..options()
+        };
+        let (machine, devices) = machine(&[&host.disk(options.clone())]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        driver.send(0, WRITE, 0, &[1; BLOCK]);
+        assert_eq!(driver.result(), (OK, 1));
+        host.lock().flush_errors.push_back(libc::EIO);
+        driver.send(0, FLUSH, 0, &[]);
+        assert_eq!(driver.result(), (IO_ERROR, 1));
+        driver.send(0, WRITE, 25 * 8, &[1; BLOCK]);
+        assert_eq!(driver.result(), (OK, 1));
+        drop(driver);
+        let mut first = save(machine, devices);
+        let disk = host.disk(options);
+        let restored = first.restore(&disk).unwrap();
+        restored.waiting.resume_for_test();
+        let mut second = save(restored.machine, restored.devices);
+        for snapshot in [&mut first, &mut second] {
+            let content = &snapshot.disk().content;
+            // Without DISCARD, a lost write leaves the content from before it.
+            assert_eq!(content.recent.is_empty(), discard);
+            assert_eq!(content.blocks.is_empty(), discard);
+            assert!(!content.recorded().is_complete() || !discard);
+        }
+    }
+}
+
+/// Which of two requests the host does first is unknown, so the block can be discarded at the end.
+#[test]
+fn a_block_that_is_written_and_discarded_at_the_same_time_is_not_compared() {
+    let sector = 25 * 8;
+    let discard = ranges(&[(sector, 8, 0)]);
+    let write = (WRITE, &[1; BLOCK][..]);
+    let discard = (DISCARD, &discard[..]);
+    let zeros = (WRITE_ZEROES, discard.1);
+    // The first one waits in the host until the second one has ended.
+    type Waits = fn(Call) -> bool;
+    let cases: [(_, _, Waits); 4] = [
+        (write, discard, |call| matches!(call, Call::Write(..))),
+        (zeros, discard, |call| matches!(call, Call::Zero(..))),
+        (discard, write, |call| matches!(call, Call::Discard(..))),
+        (discard, zeros, |call| matches!(call, Call::Discard(..))),
+    ];
+    for (first, second, waits) in cases {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let (machine, devices) = machine(&[&host.disk(discarding())]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        host.block_only(waits);
+        driver.send(0, first.0, sector, first.1);
+        wait_until("the first request", || host.lock().blocked == 1);
+        driver.send(1, second.0, sector, second.1);
+        assert_eq!(driver.wait(), (1, OK, 1));
+        host.unblock();
+        assert_eq!(driver.wait(), (0, OK, 1));
+        drop(driver);
+        let content = save(machine, devices).disk().content.clone();
+        assert_eq!(content.recent, [], "{} {}", first.0, second.0);
+        assert_eq!(content.blocks, []);
+    }
+}
+
 /// Nor are its neighbors a reason to compare it, or its place at the beginning of the disk.
 #[test]
 fn a_block_that_was_ever_discarded_is_not_compared() {

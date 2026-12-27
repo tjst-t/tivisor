@@ -254,7 +254,8 @@ impl Writes {
     }
 
     /// Forgets writes whose blocks the host has discarded, because these can read as anything, even
-    /// each time as something else. Call this after the host has done it.
+    /// each time as something else. Call this after the host has done it. It is also for blocks that
+    /// can still be discarded, because a write to them has failed.
     pub(super) fn discarded(&mut self, position: u64, len: u64) {
         if let Some(blocks) = WrittenBlocks::of(position, len) {
             self.changes += 1;

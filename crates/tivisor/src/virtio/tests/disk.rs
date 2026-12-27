@@ -1276,6 +1276,51 @@ fn other_errors_reach_the_guest() {
     }
 }
 
+/// The used length is only what the guest can read, whatever the host has written before.
+#[test]
+fn a_write_that_fails_later_has_no_length() {
+    let host = FakeHost::new(DIRECT);
+    for errors in [WriteErrors::Report, WriteErrors::Wait] {
+        let disk = host.disk(DiskOptions {
+            write_errors: errors,
+            ..options()
+        });
+        let (machine, _) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        // The status alone, and behind memory that the request leaves as it is.
+        for rest in [0, 1024] {
+            for (kind, len) in [(WRITE, 1024), (WRITE_ZEROES, 16)] {
+                {
+                    let mut medium = host.lock();
+                    medium.longest = 512;
+                    // The host has no operation for zeros, so these are written.
+                    medium.can_zero = false;
+                    if kind == WRITE_ZEROES {
+                        medium.errors.push_back(None);
+                    }
+                    // Not one of the errors for which the disk waits.
+                    medium.errors.extend([None, Some(libc::EINVAL)]);
+                }
+                let memory = &driver.queue.memory;
+                memory.guest_write(Driver::data(0), &ranges(&[(0, 2, 0); 64]));
+                driver.write_header(0, kind, 0);
+                let mut parts = vec![(Driver::header(0), 16, false)];
+                parts.push((Driver::data(0), len, false));
+                if rest != 0 {
+                    parts.push((Driver::data(1), rest, true));
+                }
+                parts.push((Driver::status_at(0), 1, true));
+                driver.offer(0, &parts);
+                driver.device.notify(0);
+                // Only without a gap, the length has the status too.
+                let used = u32::from(rest == 0);
+                assert_eq!(driver.result(), (IO_ERROR, used), "{kind} {rest}");
+                assert_eq!(host.lock().errors, []);
+            }
+        }
+    }
+}
+
 /// Requests of the old queue never reach the disk after the reset (S-Q4).
 #[test]
 fn a_reset_waits_for_all_threads() {

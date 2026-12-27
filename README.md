@@ -154,7 +154,7 @@ It creates the directory `saved-vm`, but not the ones above it, and writes the f
 - The guest stands still for the whole time. That is mostly the time to write its RAM. `--timeout-seconds N` (60 by default) only limits how long it takes to stop the VM, to flush its disks and to record a few hundred blocks of each, which `tivisor restore` compares.
 - Ctrl-C, SIGTERM or SIGHUP cancels the save. If it is too late for that, the files stay, and the VM is not ended even with `--terminate`. A second signal ends the command at once, but the save can go on in the process of the VM.
 - **A warning about disks that could not be flushed** means that data can be missing there that the guest believes to be written, in this VM and in the saved one. The VM is then not ended, so that you can decide what to do.
-- **A warning that only some blocks of a disk were recorded** means that the disk was too slow or could not be read. The saved VM is complete, but `tivisor restore` finds a wrong or changed disk less often.
+- **A warning that only some blocks of a disk were recorded** means that the disk was too slow or could not be read. The saved VM is complete, but `tivisor restore` finds a wrong or changed disk less often. If it says that no block was recorded, `tivisor restore` does not compare that disk at all, so make sure yourself that it is the right one and has not changed.
 
 | Exit code | Meaning |
 |---|---|

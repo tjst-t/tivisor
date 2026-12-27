@@ -1,6 +1,7 @@
 //! Requests that are much longer than the RAM of the guest, because all of their parts are the
 //! same RAM. Nobody waits for their end.
 
+use super::saved::Snapshot;
 use super::*;
 use crate::blockers::{Code, DeviceFacts, Facts};
 use crate::machine::VmState;
@@ -63,6 +64,9 @@ impl Storage for Endless {
     fn discard(&self, _: BorrowedFd, _: u64, len: u64) -> io::Result<bool> {
         self.call(len);
         Ok(true)
+    }
+    fn loses_discarded(&self) -> bool {
+        true
     }
 }
 
@@ -200,6 +204,36 @@ fn a_stop_and_a_reset_do_not_wait_for_long_requests() {
             assert_eq!(driver.result(), (OK, len + 1));
             assert!(host.sum() > sum + (64 << 20) - (8 << 20));
         }
+    }
+}
+
+/// Some of its blocks can still be discarded, so a restore must not compare them (S-J9).
+#[test]
+fn a_write_that_goes_back_is_not_remembered() {
+    for kind in [WRITE, WRITE_ZEROES] {
+        let (host, disk) = endless();
+        let for_guard = Arc::clone(&host);
+        let _open = OnDrop(move || for_guard.open.store(true, Ordering::SeqCst));
+        let (machine, mut devices) = machine(&[&disk]);
+        let tracker = tracker(&machine);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        offer(&mut driver, kind, true);
+        wait_until("the first call", || host.calls() == 1);
+        let stopped = std::thread::scope(|scope| {
+            let devices = &mut devices;
+            let thread = scope.spawn(move || devices.stop(TIMEOUT).unwrap());
+            wait_until("the wait", || tracker.wants_end());
+            host.open.store(true, Ordering::SeqCst);
+            thread.join().unwrap()
+        });
+        assert_eq!(driver.queue.used_index(), 0);
+        let content = |machine| Snapshot::of(machine).disk().content.clone();
+        assert_eq!(content(&machine).recent, [], "{kind}");
+        // It is written completely after the stop.
+        drop(stopped);
+        assert_eq!(driver.result(), (OK, 1));
+        let _stopped = devices.stop(TIMEOUT).unwrap();
+        assert_eq!(content(&machine).recent.len(), 1, "{kind}");
     }
 }
 
