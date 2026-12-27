@@ -24,6 +24,8 @@ mod boot;
 mod descriptors;
 #[path = "common/directory.rs"]
 mod directory;
+#[path = "api/hidden.rs"]
+mod hidden;
 #[path = "api/save.rs"]
 mod save;
 use boot::bzimage;

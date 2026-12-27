@@ -345,6 +345,18 @@ fn print_error(text: &str) {
     let _ = io::stderr().write_all(message(text).as_bytes());
 }
 
+/// A command for a running VM has the same user as the VMM, but not its restrictions, for example those
+/// of its service. So a VMM that an attacker controls must not get to the files of the host through this
+/// process. `run` and `restore` do the same later, together with their other restrictions.
+fn hide_from_the_vmm() {
+    if let Err(error) = tivisor::isolation::protect_memory() {
+        print_error(&format!(
+            "warning: {error}. Until this command ends, other processes of the same user can use its \
+             files and its memory"
+        ));
+    }
+}
+
 /// The commands that have a VM themselves.
 fn vm_command(name: &OsStr) -> Option<run::Command> {
     match name.to_str() {
@@ -374,6 +386,7 @@ fn main() -> ExitCode {
             }
         }
         [cmd, rest @ ..] if client::Arguments::is_command(cmd) => {
+            hide_from_the_vmm();
             match client::Arguments::parse(cmd, rest) {
                 Ok(arguments) => return arguments.run(),
                 Err(e) => e,

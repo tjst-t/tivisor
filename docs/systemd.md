@@ -127,7 +127,7 @@ sudo -u "tivisor-${name:?}" /usr/local/bin/tivisor console --api "/run/tivisor/$
 
 `sudo systemctl enable "tivisor@${name:?}"` also starts it with the host. If a [saved VM](#save-and-restore) or missing settings prevent this, only the journal says so. `systemctl --failed` does not show it.
 
-**Do not run these services as root.** If root starts `tivisor`, it gives up its privileges, but the files of root stay its own, and there is no other user between two VMs.
+**Do not run these services as root.** If root starts `tivisor`, it gives up its privileges, but the files of root stay its own, and there is no other user between two VMs. Also do not run other programs as the user of a VM, except the `tivisor` commands on this page: they are outside the limits of its service, so a guest that has taken over the process could use them to get around these. The `tivisor` commands protect themselves against this, but not in the first moment after their start.
 
 **Why the socket has its own directory:** whoever can connect to the management API can do everything with the VM. systemd creates `/run/tivisor/vm1` so that only the user of this VM and root can enter it, and removes it when the process has ended. So no other user can put something at the path before the start, and nothing is left if the process was killed.
 

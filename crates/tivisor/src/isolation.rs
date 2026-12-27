@@ -121,9 +121,12 @@ fn drop_capabilities() -> io::Result<()> {
         .map_err(failed("give up the capabilities"))
 }
 
-/// Keeps other processes of the same user from reading the memory of this one, and the kernel from
-/// writing it to a file.
-fn protect_memory() -> io::Result<()> {
+/// Keeps other processes of the same user from reading the memory of this one, and from using its files
+/// through `/proc`. The kernel does not write the memory to a file either.
+///
+/// Only root, or a process with `CAP_SYS_PTRACE`, can still do that. It counts from this call until the
+/// next `exec`. What another process has opened before stays open.
+pub fn protect_memory() -> io::Result<()> {
     let [off, unused]: [libc::c_ulong; 2] = [0; 2];
     // SAFETY: the call has no memory operand.
     let result = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, off, unused, unused, unused) };
