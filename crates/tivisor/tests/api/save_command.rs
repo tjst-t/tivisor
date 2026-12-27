@@ -477,7 +477,8 @@ fn complete_files_without_their_names_are_never_deleted() {
             "which gives the files their names",
             "are complete and are not deleted",
             "instance i-1 ",
-            "move ram.partial to the name ram, and then state.partial",
+            "move ram.partial to the name ram, and run sync ram .",
+            "Never overwrite another file",
             "fit to",
         ];
         let (code, errors) = end(command);

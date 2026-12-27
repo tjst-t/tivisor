@@ -156,9 +156,9 @@ fn save(socket: &Path, options: &Options) -> End {
         let now = look(socket, instance, &job);
         let command = matches!(now, Now::Paused).then(|| terminate_command(socket, instance, &job));
         let now = match now {
-            Now::Paused => "The VM is still paused. You can delete the files and save it again. Or \
-                            tivisor resume continues it, and then the files do not fit to its disks \
-                            any more"
+            Now::Paused => "The VM is still paused. You can save it again to a new directory, and delete \
+                            the files of this save when that has succeeded. Or tivisor resume continues \
+                            it, and then these files do not fit to its disks any more"
                 .into(),
             Now::Changed => format!("The VM is not paused any more as it was saved: {HAS_CHANGED}"),
             Now::Unknown(reason) => format!(
@@ -167,7 +167,8 @@ fn save(socket: &Path, options: &Options) -> End {
         };
         let how_to_end = match command {
             Some(_) => {
-                "\nhint: this ends the VM after the files have their names, unless it has run"
+                "\nhint: run this only when the files have their names. It ends the VM at once, \
+                 unless it has run"
             }
             None => "",
         };
@@ -371,13 +372,15 @@ fn rescue(directory: &Path, instance: &str) -> String {
     format!(
         "The files that were created in {directory:?} are complete and are not deleted, because they \
          could be the only data of the guest. They can contain its keys and passwords\n\
-         hint: to use them, move ram.partial to the name ram, and then state.partial to the name \
-         state, in the same or in a new directory, and run sync after each of the two. A file that \
-         has its name already only needs the sync. They only fit to the disks as they were at the \
+         hint: to use them, move ram.partial to the name ram, and run sync ram . in its directory. \
+         Then do the same with state.partial and state. If one of the two .partial files is \
+         missing, it has its name already and only needs the sync. Never overwrite another file: if \
+         one has the name ram or state, move both files to a new directory. If sync fails, do not \
+         end the VM. The files only fit to the disks as they were at the \
          save, so neither this VM nor anything else may have written to these since then. tivisor \
          restore checks that both files belong together, but not what is on the disks\n\
-         hint: delete them only if tivisor status shows that the instance {instance} runs or is \
-         paused"
+         hint: delete them, and no files of another save, only if tivisor status shows that the \
+         instance {instance} runs or is paused"
     )
 }
 

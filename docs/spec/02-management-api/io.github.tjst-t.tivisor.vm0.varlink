@@ -197,6 +197,8 @@ method OpenConsole(
 # the client has to delete the files. The reply comes when the job has begun. It goes on without the
 # connection. timeout_ms is for the stop of the VM and the flush of its disks, by default 60000. It
 # should be much longer than 1000, or a guest that resets itself all the time can prevent most saves.
+# With the request_id of a job that is still known, nothing is written to the files, and the reply is
+# that job. So use a new request_id for each save.
 method Save(
   state_descriptor: int,
   ram_descriptor: int,

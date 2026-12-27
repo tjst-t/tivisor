@@ -676,6 +676,26 @@ fn a_defect_during_a_save_ends_the_job() {
     assert_eq!(job(&answering, 2), "job-2 b succeeded 0 67108864 0");
 }
 
+/// The files are complete then, and can become the only data of the guest.
+#[test]
+fn a_defect_after_the_vm_was_saved_does_not_hide_the_success() {
+    let (model, answering) = running_vm();
+    *model.save.lock().unwrap() = Box::new(|_, _, progress| {
+        let moment = saved_at(0, 7).moment;
+        let disks_not_flushed = vec![2];
+        assert!(progress.succeed(Success {
+            moment,
+            disks_not_flushed,
+        }));
+        panic!("as the test wants");
+    });
+    assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
+    let ended = job(&answering, 1);
+    assert!(ended.starts_with("job-1 a succeeded"), "{ended}");
+    assert!(ended.ends_with("disks/disk0"), "{ended}");
+    assert_eq!(model.jobs.loss(0), None);
+}
+
 /// A success does not hide that the disks can lack data.
 #[test]
 fn a_success_tells_which_disks_were_not_flushed() {

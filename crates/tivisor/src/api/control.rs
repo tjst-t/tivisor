@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use super::console::{Grant, Unavailable};
 use super::descriptors::Descriptor;
-use super::jobs::{Ended as JobEnded, Job, JobError, NoJob, Running};
+use super::jobs::{Job, NoJob, Running};
 use super::operation::{self, Failure, Operation};
 use super::records::{Found, Records};
-use super::request::{self, Asked, Question, Retry};
+use super::request::{self, Asked, Question};
 use super::save;
 use super::status::{Operator, Status, Summary};
 use crate::json::TooLong;
@@ -518,12 +518,7 @@ impl Answering {
         }));
         let ended = match saved {
             Ok(result) => save::ended(result, is_canceled()),
-            // The panic hook tells the reason.
-            Err(_) => JobEnded::Failed(JobError::new(
-                "Internal",
-                Retry::Never,
-                "TiVisor has a defect; its messages tell more",
-            )),
+            Err(_) => save::panicked(&job.progress),
         };
         // Before `finish`, which tells everybody that the job is over: they can use the files then,
         // for which this process must not need its descriptors any more, and ask for the next

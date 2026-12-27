@@ -591,6 +591,14 @@ fn a_change_after_the_decision_has_the_error_of_the_new_state() {
             failed(machine(Ended, None)),
             "StartFailed",
         ),
+        // The same if it has ended before the operation could begin.
+        (
+            RESUME,
+            Prepared,
+            Late::NotAllowed(Ended),
+            failed(machine(Ended, None)),
+            "StartFailed",
+        ),
         (
             RESUME,
             Prepared,

@@ -14,7 +14,7 @@ use super::request::Retry;
 use super::status::write_blockers;
 use crate::blockers::Blocker;
 use crate::json::ValueWriter;
-use crate::save::{Progress, SavedMoment};
+use crate::save::{Progress, SavedMoment, Success};
 
 /// How many there can be, with those that have ended in the last minutes ([`KEPT`]).
 pub(super) const MAX_JOBS: usize = 16;
@@ -81,6 +81,15 @@ pub(super) enum Ended {
     Failed(JobError),
     /// Somebody has decided that, and nothing has failed.
     Canceled(JobError),
+}
+
+impl From<Success> for Ended {
+    fn from(success: Success) -> Self {
+        Self::Succeeded {
+            disks_not_flushed: success.disks_not_flushed,
+            moment: success.moment,
+        }
+    }
 }
 
 impl Ended {
@@ -402,10 +411,7 @@ impl Jobs {
         state.is_over = true;
         if let Some(job) = state.running() {
             let ended = match job.progress.close() {
-                Some(success) => Ended::Succeeded {
-                    disks_not_flushed: success.disks_not_flushed,
-                    moment: success.moment,
-                },
+                Some(success) => success.into(),
                 None if job.cancel.load(Ordering::Relaxed) => Ended::Canceled(JobError::canceled()),
                 None => Ended::Canceled(JobError::ending()),
             };

@@ -5,7 +5,7 @@ use super::request::Question;
 use super::save::{self, Rejection};
 use super::status::Summary;
 use crate::blockers::Blocker;
-use crate::machine::{LateAnswer, OperationError, PowerButtonError};
+use crate::machine::{LateAnswer, OperationError, PowerButtonError, VmState};
 
 /// What can take long. Only one of these can be in progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +144,12 @@ pub(super) fn failure(
         OperationError::ResumeInterrupted => Failure::ResumeInterrupted,
         // This is never the thread of the VM.
         OperationError::WrongThread => Failure::Internal,
-        OperationError::Ended if before.state == "prepared" && has_error => Failure::StartFailed,
+        // It can have ended before the operation could begin.
+        OperationError::Ended | OperationError::NotAllowed(VmState::Ended)
+            if before.state == "prepared" && has_error =>
+        {
+            Failure::StartFailed
+        }
         // It was not decided before, or the state would have been refused. The VM can have ended
         // already, even before the operation could begin.
         _ if is_last(now) => Failure::Ending,

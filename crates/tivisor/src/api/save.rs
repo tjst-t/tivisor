@@ -10,7 +10,7 @@ use crate::blockers::{Blocker, Code, Kind, Operation};
 use crate::devices::NotStopped;
 use crate::machine::OperationError;
 use crate::open_file;
-use crate::save::{SaveError, SaveFiles, Saved};
+use crate::save::{Progress, SaveError, SaveFiles, Saved};
 use crate::saved::{RamFileError, SavedStateError};
 use crate::seccomp::{Allowed, Argument};
 
@@ -164,6 +164,20 @@ pub(super) fn reasons(blockers: &[Blocker], is_busy: bool) -> Vec<Blocker> {
 /// What a human should know about these reasons.
 pub(super) fn describe(blockers: &[Blocker]) -> String {
     SaveError::Blocked(blockers.to_vec()).to_string()
+}
+
+/// What the job tells about a save that has panicked. If the VM was saved before that, the files can
+/// be the only data of the guest, and nobody may believe that they are useless.
+pub(super) fn panicked(progress: &Progress) -> Ended {
+    match progress.close() {
+        Some(success) => success.into(),
+        // The panic hook tells the reason.
+        None => Ended::Failed(JobError::new(
+            "Internal",
+            Retry::Never,
+            "TiVisor has a defect; its messages tell more",
+        )),
+    }
 }
 
 /// What the job tells about a save. `is_canceled` means that a client has asked for its end.

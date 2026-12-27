@@ -52,7 +52,8 @@ pub(super) enum Found {
 
 impl Records {
     /// Looks for a request, and remembers it if it is new. A request that has begun a job is kept as
-    /// long as that. `has_job` tells whether there is still one with this number.
+    /// long as that, so whoever repeats it late still gets the truth, and the VM is not saved twice.
+    /// `has_job` tells whether there is still one with this number.
     pub(super) fn begin(
         &mut self,
         id: &str,
