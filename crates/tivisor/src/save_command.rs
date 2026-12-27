@@ -49,7 +49,10 @@ pub fn run(socket: &Path, options: &Options) -> ExitCode {
     signals::catch();
     let end = save(socket, options);
     signals::set_end(end.code);
-    crate::print_error(&end.text);
+    let mut output = crate::message(&end.text);
+    // As it is, so that the whole line can be copied.
+    output.extend(end.command.iter().flat_map(|command| [command, "\n"]));
+    let _ = io::stderr().write_all(output.as_bytes());
     ExitCode::from(end.code)
 }
 
@@ -57,12 +60,18 @@ pub fn run(socket: &Path, options: &Options) -> ExitCode {
 struct End {
     code: u8,
     text: String,
+    /// The last line, which the user can copy into a shell.
+    command: Option<String>,
 }
 
 impl End {
     fn new(code: u8, text: impl Into<String>) -> Self {
         let text = text.into();
-        Self { code, text }
+        Self {
+            code,
+            text,
+            command: None,
+        }
     }
 
     /// There are no data, and the user can correct something.
@@ -150,7 +159,8 @@ fn save(socket: &Path, options: &Options) -> End {
             Now::Unknown(reason) => reason,
         };
         let text = format!(
-            "error: the VM was saved, but the files cannot get their names: {error}\n{now}\n{}",
+            "error: the VM was saved, but the last step has failed, which gives the files \
+             their names: {error}\n{now}\n{}",
             keep(directory, instance)
         );
         return End::new(EXIT_UNKNOWN, text);
@@ -217,14 +227,14 @@ fn shell_word(path: &Path) -> String {
 }
 
 impl Now {
-    /// What the user has to know if the VM is not ended. `command` is the one that ends it.
-    fn describe(&self, command: &str) -> String {
+    /// What the user has to know if the VM is not ended. If it is paused, the command that ends it
+    /// comes after this.
+    fn describe(&self) -> String {
         match self {
-            Self::Paused => format!(
-                "The VM is still paused. Do not copy its disks or continue the saved VM with them after \
+            Self::Paused => "The VM is still paused. Do not copy its disks or continue the saved VM with them after \
                  this one has run again. tivisor resume continues this VM. This ends it, unless it has \
-                 run until then:\n{command}"
-            ),
+                 run until then:"
+                .into(),
             Self::Changed => {
                 format!("warning: the VM is not paused any more as it was saved: {HAS_CHANGED}")
             }
@@ -250,34 +260,28 @@ fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
         );
     }
     // As late as possible, because others can use the VM too. The code does not depend on it.
-    let now = |code| {
+    let with_state = |code, text: &str| {
         signals::set_end(code);
-        let command = terminate_command(socket, instance, job);
-        look(socket, instance, job).describe(&command)
+        let now = look(socket, instance, job);
+        End {
+            command: matches!(now, Now::Paused).then(|| terminate_command(socket, instance, job)),
+            ..End::new(code, format!("{text}\n{}", now.describe()))
+        }
     };
     if !options.terminate {
-        return End::new(0, format!("{text}\n{}", now(0)));
+        return with_state(0, &text);
     }
     let not_ended = |reason: &str| {
-        End::new(
-            EXIT_NOT_TERMINATED,
-            format!(
-                "{text}\nerror: the saved data are complete, but the VM was not ended: {reason}"
-            ),
-        )
+        format!("{text}\nerror: the saved data are complete, but the VM was not ended: {reason}")
     };
     if !disks.is_empty() {
-        return not_ended(&format!(
-            "decide first what to do about the warning\n{}",
-            now(EXIT_NOT_TERMINATED)
-        ));
+        let text = not_ended("decide first what to do about the warning");
+        return with_state(EXIT_NOT_TERMINATED, &text);
     }
     if let Some(signal) = signals::caught() {
         let name = signals::name(signal);
-        return not_ended(&format!(
-            "{name} has come before that\n{}",
-            now(EXIT_NOT_TERMINATED)
-        ));
+        let text = not_ended(&format!("{name} has come before that"));
+        return with_state(EXIT_NOT_TERMINATED, &text);
     }
     // The VMM only does it if the VM has not continued. Nobody else could decide that in time.
     match client::terminate_saved(socket, instance, job) {
@@ -289,9 +293,11 @@ fn finish(socket: &Path, options: &Options, instance: &str, job: &Job) -> End {
                  {error}"
             ),
         ),
-        Err(error) if error.is_changed_since_save() => not_ended(HAS_CHANGED),
+        Err(error) if error.is_changed_since_save() => {
+            End::new(EXIT_NOT_TERMINATED, not_ended(HAS_CHANGED))
+        }
         // Also a VMM that is too old for the condition.
-        Err(error) => not_ended(&format!("{error}\n{}", now(EXIT_NOT_TERMINATED))),
+        Err(error) => with_state(EXIT_NOT_TERMINATED, &not_ended(&error.to_string())),
     }
 }
 
@@ -325,8 +331,8 @@ fn remove(files: NewFiles, mut end: End) -> End {
 /// `tivisor status` shows only counts together with the name of the process.
 fn keep(directory: &Path, instance: &str) -> String {
     format!(
-        "The files in {directory:?} are not deleted, because they could be the only data of the guest. \
-         They can contain its keys and passwords\n\
+        "The files that were created in {directory:?} are not deleted, because they could be the \
+         only data of the guest. They can contain its keys and passwords\n\
          hint: delete them only if tivisor status shows that the instance {instance} runs or is \
          paused, without the activity saving. If it shows another instance or finds none, keep them: \
          they can be complete. Without .partial at the end of their names, tivisor restore checks \

@@ -69,9 +69,9 @@ use std::error::Error;
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -139,18 +139,41 @@ impl SaveFiles<'_> {
 /// How much of the RAM a save has already copied. Another thread can read it meanwhile.
 ///
 /// The end is not the end of the save: it still has to wait for the disk.
+///
+/// Each save needs a new one, because it also has the decision whether that save has succeeded.
 #[derive(Debug, Default)]
-pub struct Progress(AtomicU64);
+pub struct Progress {
+    done: AtomicU64,
+    /// `None` in it: the save must not succeed any more.
+    decision: OnceLock<Option<Success>>,
+}
+
+/// What is certain as soon as a save has succeeded, also if the VM ends before the result arrives.
+#[derive(Debug, Clone)]
+pub(crate) struct Success {
+    pub(crate) moment: SavedMoment,
+    pub(crate) disks_not_flushed: Vec<u8>,
+}
 
 impl Progress {
     /// Bytes of the RAM, also those that need no copy because the guest has never used them. This
     /// only grows, and is all of the RAM after a success.
     pub fn done(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.done.load(Ordering::Relaxed)
     }
 
     pub(crate) fn set(&self, done: u64) {
-        self.0.store(done, Ordering::Relaxed);
+        self.done.store(done, Ordering::Relaxed);
+    }
+
+    /// Decides that the save has succeeded, which returns true, unless [`Self::close`] was first.
+    pub(crate) fn succeed(&self, success: Success) -> bool {
+        self.decision.set(Some(success)).is_ok()
+    }
+
+    /// Decides that the save does not succeed any more. Returns the success if there was one before.
+    pub(crate) fn close(&self) -> Option<Success> {
+        self.decision.get_or_init(|| None).clone()
     }
 }
 

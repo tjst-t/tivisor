@@ -18,7 +18,7 @@ use crate::blockers::{Blocker, Code};
 use crate::devices::{NotStopped, Unfinished};
 use crate::json::Value;
 use crate::machine::{Activity, LateAnswer, OperationError, VmState};
-use crate::save::{SaveError, Saved, SavedMoment};
+use crate::save::{SaveError, Saved, SavedMoment, Success};
 use crate::saved::{RamFileError, SavedStateError};
 
 const SAVE: Question = Question::Save {
@@ -631,6 +631,34 @@ fn the_end_of_the_process_decides_about_a_job_that_runs() {
     }
 }
 
+/// Its files are complete, and the VM is gone, so nothing else has the data.
+#[test]
+fn a_vm_that_was_saved_before_the_end_of_the_process_is_a_success() {
+    for is_canceled in [false, true] {
+        let (model, answering) = running_vm();
+        let shared = Arc::clone(&model);
+        *model.save.lock().unwrap() = Box::new(move |_, _, progress| {
+            let saved = saved_at(0, 7);
+            assert!(progress.succeed(Success {
+                moment: saved.moment,
+                disks_not_flushed: vec![2],
+            }));
+            if is_canceled {
+                shared.jobs.cancel(1).unwrap();
+            }
+            shared.jobs.end(0);
+            Ok(saved)
+        });
+        assert_eq!(error(&answering, &with_two(SAVE, "a"), two_files()), None);
+        let ended = job(&answering, 1);
+        assert!(ended.starts_with("job-1 a succeeded"), "{ended}");
+        let moment = SavedMoment { boot: 0, stop: 7 };
+        assert_eq!(model.jobs.get(1).unwrap().moment(), Some(moment));
+        assert_eq!(model.jobs.loss(0), None);
+        assert_eq!(events(&model), ["job running job-1", "job succeeded job-1"]);
+    }
+}
+
 #[test]
 fn a_defect_during_a_save_ends_the_job() {
     let (model, answering) = running_vm();
@@ -759,15 +787,20 @@ fn the_end_can_depend_on_whether_the_vm_has_continued_since_a_save() {
         assert_eq!(of_another.as_deref(), Some("Busy save"));
     });
     // If the VM ends anyway, the data of the fourth one are lost already.
-    for (state, activity) in [
-        (VmState::Paused, Some(Activity::Ending)),
-        (VmState::Ended, None),
+    let shutting_down = Status {
+        is_shutting_down: true,
+        ..machine(VmState::Paused, None)
+    };
+    for (id, now) in [
+        ("ending", machine(VmState::Paused, Some(Activity::Ending))),
+        ("ended", machine(VmState::Ended, None)),
+        ("shutting down", shutting_down),
     ] {
         let status = Arc::clone(&model.status);
         let (answering_2, of_another) = (answering.clone(), Arc::<Mutex<_>>::default());
         let for_save = Arc::clone(&of_another);
         *model.save.lock().unwrap() = Box::new(move |_, _, _| {
-            let before = std::mem::replace(&mut *status.lock().unwrap(), machine(state, activity));
+            let before = std::mem::replace(&mut *status.lock().unwrap(), now.clone());
             let question = Question::Terminate {
                 unchanged_since: Some(2),
             };
@@ -776,9 +809,8 @@ fn the_end_can_depend_on_whether_the_vm_has_continued_since_a_save() {
             *status.lock().unwrap() = before;
             Err(SaveError::Operation(OperationError::Ended))
         });
-        let id = format!("{state:?}");
-        assert_eq!(error(&answering, &with_two(SAVE, &id), two_files()), None);
-        assert_eq!(*of_another.lock().unwrap(), Some(None), "{state:?}");
+        assert_eq!(error(&answering, &with_two(SAVE, id), two_files()), None);
+        assert_eq!(*of_another.lock().unwrap(), Some(None), "{id}");
         assert_eq!(model.ends.lock().unwrap().pop(), Some(Some(moment)));
     }
     assert_eq!(end(3).as_deref(), changed);
@@ -848,11 +880,20 @@ fn jobs_are_kept_for_some_time_and_then_there_is_room_again() {
     assert!(jobs.get(1).is_some());
     assert!(jobs.has_room(start + KEPT));
     assert!(jobs.get(1).is_none() && jobs.get(2).is_some());
+    // Somebody can still ask whether that VM has continued. It has no other name for the save.
+    assert!(jobs.has_room(start + 10 * KEPT));
+    let numbers = |jobs: &crate::api::Jobs| -> Vec<_> {
+        (1..=20).filter(|n| jobs.get(*n).is_some()).collect()
+    };
+    assert_eq!(numbers(&jobs), [MAX_JOBS as u64]);
     let job = jobs.begin("a", 1, 0, start + KEPT).unwrap();
     assert_eq!(job.number, MAX_JOBS as u64 + 1);
-    // However long it runs.
+    // However long it runs. Until it has succeeded, the last success is the one before it.
     assert!(jobs.has_room(start + 100 * KEPT));
-    assert!(jobs.get(job.number).is_some());
+    assert_eq!(numbers(&jobs), [MAX_JOBS as u64, job.number]);
+    jobs.finish(job.number, ended(), 0, start + 100 * KEPT);
+    assert!(jobs.has_room(start + 101 * KEPT));
+    assert_eq!(numbers(&jobs), [job.number]);
 }
 
 #[test]

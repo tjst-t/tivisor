@@ -171,6 +171,11 @@ impl ClientError {
         self.is_refusal("ChangedSinceSave")
     }
 
+    /// Whether the process of the VM does not know the job (any more).
+    pub fn is_job_not_found(&self) -> bool {
+        self.is_refusal("JobNotFound")
+    }
+
     fn is_refusal(&self, name: &str) -> bool {
         matches!(self, Self::Refused(text) if text.starts_with(&format!("{VM}.{name}:")))
     }

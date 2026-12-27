@@ -176,7 +176,8 @@ method Reset(request_id: ?string, instance: ?string) -> (summary: Summary, boot:
 # Ends the VM and the process without asking the guest. Does not wait. If they end already, this
 # changes nothing. The process sends the reply before it ends, if the client reads it within a second.
 # unchanged_since: the ID of a job. The VM only ends if this job has saved it and if it has done nothing
-# since then. Otherwise the error is ChangedSinceSave or JobNotFound. During another save, it is Busy.
+# since then. Otherwise the error is ChangedSinceSave or JobNotFound. During another save, it is Busy,
+# unless the VM ends already.
 method Terminate(instance: ?string, unchanged_since: ?string) -> (summary: Summary)
 
 # Connects the client to the serial port COM1. The request needs the flag "upgrade" of Varlink. After
@@ -206,7 +207,7 @@ method Save(
 
 method GetJob(id: string, instance: ?string) -> (job: Job)
 
-# The jobs that have ended are kept for 10 minutes. The blockers in the errors are left out. GetJob returns them.
+# The jobs that have ended are kept for 10 minutes, and the last success until the next one. The blockers in the errors are left out. GetJob returns them.
 method ListJobs() -> (jobs: []Job)
 
 # Asks the job to stop. It can still succeed, so call GetJob after that. The method changes nothing if

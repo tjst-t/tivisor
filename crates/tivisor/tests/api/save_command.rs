@@ -223,29 +223,44 @@ fn the_vm_is_only_ended_if_the_user_wants_it() {
 /// The user can copy the disks, and then end the VM only if nobody has continued it.
 #[test]
 fn the_command_shows_how_to_end_the_vm_if_it_has_not_continued() {
-    let server = Server::new(vec![]);
-    let (code, errors) = end(server.save(&[]));
+    let terminate = |count| match count {
+        0 => reply(SUMMARY),
+        1 => error("ChangedSinceSave"),
+        _ => error("JobNotFound"),
+    };
+    let server = Server::new(vec![("Terminate", Box::new(terminate))]);
+    // The shell has to read the path as it is.
+    let directory = &server.directory.0;
+    let other_name = directory.join("it's $HOME; the  VM");
+    std::os::unix::fs::symlink(directory, &other_name).unwrap();
+    let file = server.directory.socket().file_name().unwrap().to_owned();
+    let (code, errors) = end(begin(&other_name.join(file), &server.saved(), &[]));
     assert_eq!(code, Some(0), "{errors}");
-    let shown = errors.lines().last().unwrap().strip_prefix("tivisor: ");
-    let words: Vec<_> = shown.unwrap().split(' ').collect();
-    let socket = server.directory.socket();
-    let expected = [
-        "tivisor",
-        "terminate",
-        "--api",
-        socket.to_str().unwrap(),
-        "--instance",
-        "i-1",
-        "--unchanged-since",
-        "job-1",
-    ];
-    assert_eq!(words, expected);
-    let (code, output, errors) = client("terminate", &socket, &expected[4..]);
-    assert_eq!((code, &*output, &*errors), (Some(0), "", ""));
-    let calls = server.calls.lock().unwrap();
-    let last = calls.last().unwrap();
-    assert_eq!(member(last, "instance"), "i-1");
-    assert_eq!(member(last, "unchanged_since"), "job-1");
+    let shown = errors.lines().last().unwrap();
+    assert!(shown.starts_with("tivisor terminate --api '"), "{shown}");
+
+    let programs = directory.join("bin");
+    fs::create_dir(&programs).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_tivisor"), programs.join("tivisor")).unwrap();
+    let run = || {
+        let mut shell = Command::new("/bin/sh");
+        let output = shell.args(["-c", shown]).env("PATH", &programs).output();
+        let output = output.unwrap();
+        let errors = String::from_utf8(output.stderr).unwrap();
+        (output.status.code(), errors)
+    };
+    assert_eq!(run(), (Some(0), String::new()));
+    let last = server.calls.lock().unwrap().last().unwrap().clone();
+    assert!(last.contains("Terminate"), "{last}");
+    assert_eq!(member(&last, "instance"), "i-1");
+    assert_eq!(member(&last, "unchanged_since"), "job-1");
+
+    for expected in ["it has continued", "it does not know this job"] {
+        let (code, errors) = run();
+        assert_eq!(code, Some(1), "{errors}");
+        let expected = format!("the VM was not ended: {expected}");
+        assert_contains(&errors, &[&expected, "saved data"]);
+    }
 }
 
 /// With 1, a script could throw the complete data away.
@@ -458,7 +473,11 @@ fn complete_files_without_their_names_are_never_deleted() {
     let paused = (status("i-1", SUMMARY), succeeded(), PAUSED);
     for (status_later, job_later, text) in iter::once(paused).chain(other_vms()) {
         let (server, command) = run(status_later, job_later);
-        let texts = ["cannot get their names", "are not deleted", "instance i-1 "];
+        let texts = [
+            "which gives the files their names",
+            "are not deleted",
+            "instance i-1 ",
+        ];
         let (code, errors) = end(command);
         assert_eq!(code, Some(4), "{errors}");
         assert_contains(&errors, &texts);

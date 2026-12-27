@@ -1,8 +1,8 @@
 //! What goes on after the reply to its request: so far only `Save` (6.5 in
 //! `docs/spec/02-management-api/02-vmm-socket.md`).
 //!
-//! Whether a job has succeeded is decided once, in [`Jobs::finish`] or [`Jobs::end`], and never
-//! changes after that.
+//! How a job has ended is decided once, in [`Jobs::finish`] or [`Jobs::end`], and never changes
+//! after that. If the VM was saved before the end of the process was decided, it is always a success.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -229,10 +229,15 @@ impl State {
         self.jobs.iter_mut().find(|job| job.ended.is_none())
     }
 
+    /// The last success stays. Somebody can still copy the disks of that VM, and then ask whether it
+    /// has continued.
     fn forget(&mut self, now: Instant) {
+        let successes = self.jobs.iter().filter(|job| job.moment().is_some());
+        let last = successes.map(|job| job.number).max();
         self.jobs.retain(|job| {
             let ended = job.ended.as_ref();
-            ended.is_none_or(|(.., end)| now.saturating_duration_since(*end) < KEPT)
+            Some(job.number) == last
+                || ended.is_none_or(|(.., end)| now.saturating_duration_since(*end) < KEPT)
         });
     }
 }
@@ -389,16 +394,21 @@ impl Jobs {
     }
 
     /// It is decided how the process ends. A job that still runs is canceled, whatever its thread
-    /// does after that, and there is no other one. `boot` is the number of the VM.
+    /// does after that, and there is no other one. But if the VM is saved already, and only the
+    /// thread has not told it yet, the job has succeeded: its files can be the only data of the
+    /// guest. `boot` is the number of the VM.
     pub fn end(&self, boot: u64) {
         let mut state = self.lock();
         state.is_over = true;
         if let Some(job) = state.running() {
-            let error = match job.cancel.load(Ordering::Relaxed) {
-                true => JobError::canceled(),
-                false => JobError::ending(),
+            let ended = match job.progress.close() {
+                Some(success) => Ended::Succeeded {
+                    disks_not_flushed: success.disks_not_flushed,
+                    moment: success.moment,
+                },
+                None if job.cancel.load(Ordering::Relaxed) => Ended::Canceled(JobError::canceled()),
+                None => Ended::Canceled(JobError::ending()),
             };
-            let ended = Ended::Canceled(error);
             self.end_running(&mut state, ended, boot, Instant::now());
         }
     }

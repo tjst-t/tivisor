@@ -221,14 +221,22 @@ impl Arguments {
                           by then";
                 let result =
                     client::terminate(socket, instance.as_deref(), unchanged_since.as_deref());
-                if result
-                    .as_ref()
-                    .is_err_and(ClientError::is_changed_since_save)
-                {
-                    crate::print_error(&format!(
-                        "error: {socket:?}: the VM was not ended: {}",
+                let reason = match &result {
+                    Err(e) if e.is_changed_since_save() => Some(format!(
+                        "{}. This is also the error if this job has not saved the VM",
                         save_command::HAS_CHANGED
-                    ));
+                    )),
+                    Err(e) if e.is_job_not_found() => Some(
+                        "it does not know this job, so nobody can tell whether it has continued \
+                         after that save. Do not use copies of its disks with the saved data. Save \
+                         the VM again, and use the command that is shown then"
+                            .into(),
+                    ),
+                    _ => None,
+                };
+                if let Some(reason) = reason {
+                    let text = format!("error: {socket:?}: the VM was not ended: {reason}");
+                    crate::print_error(&text);
                     return ExitCode::FAILURE;
                 }
                 result.map(|()| String::new())

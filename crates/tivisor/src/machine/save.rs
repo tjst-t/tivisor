@@ -8,7 +8,8 @@ use super::{Action, Hold, MachineHandle, Operation, OperationError, Phase, Share
 use crate::blockers::{Blocker, Code, Facts, IO_LIMIT, Operation as Blocked};
 use crate::limit::Limit;
 use crate::save::{
-    PausedVm, Progress, SaveError, SaveFiles, Saved, SavedMoment, Source, Stopped, WrittenVm,
+    PausedVm, Progress, SaveError, SaveFiles, Saved, SavedMoment, Source, Stopped, Success,
+    WrittenVm,
 };
 use crate::saved::{RamFileError, SavedStateError};
 use crate::vcpu_threads::{Paused, ThreadsHandle};
@@ -244,7 +245,7 @@ impl<'a> Operation<'a> {
         let vm = vm.write(files, progress)?;
         #[cfg(test)]
         reach(Point::Written);
-        let mut saved = self.accept(vm)?;
+        let mut saved = self.accept(vm, progress)?;
         attempt.withdrawal.is_wanted = false;
         saved.times.pause = pause;
         #[cfg(test)]
@@ -279,7 +280,7 @@ impl<'a> Operation<'a> {
     /// Decides whether the save has succeeded. Nothing else does, so the end or a reset of the VM
     /// is either before this and cancels the save, or after it and changes nothing. Which VM was
     /// saved is decided here too: later, its number can be the one of the next VM.
-    fn accept(&self, mut vm: WrittenVm<'_>) -> Result<Saved, SaveError> {
+    fn accept(&self, mut vm: WrittenVm<'_>, progress: &Progress) -> Result<Saved, SaveError> {
         let mut state = self.shared.lock();
         self.check(&state)?;
         let state = &mut *state;
@@ -290,19 +291,23 @@ impl<'a> Operation<'a> {
                 stopped,
                 ..
             } if std::ptr::eq(&raw const **source, vm.source) && vcpus.is_paused() => {
-                let stop = match &stopped.0 {
-                    // An earlier save has stopped the VM, and it has done nothing since then.
-                    Some((_, stop)) => *stop,
-                    None => {
-                        state.stops += 1;
-                        state.stops
-                    }
-                };
-                stopped.0 = Some((vm.stopped, stop));
+                // An earlier save can have stopped the VM, and it has done nothing since then.
+                let earlier = stopped.0.as_ref().map(|(_, stop)| *stop);
+                let stop = earlier.unwrap_or(state.stops + 1);
                 vm.saved.moment = SavedMoment {
                     boot: state.statistics.count,
                     stop,
                 };
+                // Together with the VM. Otherwise its end could come between the two, and whoever
+                // waits for the result would throw the only data away.
+                if !progress.succeed(Success {
+                    moment: vm.saved.moment,
+                    disks_not_flushed: vm.saved.disks_not_flushed.clone(),
+                }) {
+                    return Err(SaveError::Canceled);
+                }
+                state.stops = state.stops.max(stop);
+                stopped.0 = Some((vm.stopped, stop));
                 // It stays paused from now on.
                 if let Some(operating) = &mut state.operating {
                     operating.lets_guest_run = false;

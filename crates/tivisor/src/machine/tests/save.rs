@@ -27,7 +27,7 @@ use crate::pci::{
     Saveable, SlowOperations, StopCompletion,
 };
 use crate::power::PowerState;
-use crate::save::{SaveError, SaveFiles, Saved};
+use crate::save::{Progress, SaveError, SaveFiles, Saved};
 use crate::saved::{DeviceKind, RamFileError, SavedState, SavedStateError, read_ram};
 use crate::smbios::{SerialNumber, Uuid};
 use crate::vcpu_state::StateError;
@@ -1048,6 +1048,37 @@ fn a_cancellation_of_all_operations_ends_a_save() {
     guest.end();
 }
 
+/// Whoever decides that the save is over learns whether its files are complete, at any moment.
+#[test]
+fn a_save_that_is_closed_has_either_succeeded_or_changes_nothing() {
+    for point in [Point::Written, Point::Saved] {
+        let guest = Guest::new();
+        let files = Files::new();
+        let earlier = guest.save(&files).unwrap().moment;
+        guest.handle.resume(TIMEOUT).unwrap();
+        let progress = Arc::new(Progress::default());
+        let (other, closed) = (Arc::clone(&progress), Arc::new(OnceLock::new()));
+        let to_set = Arc::clone(&closed);
+        hook::set(point, move || {
+            to_set.set(other.close().map(|s| s.moment)).unwrap();
+        });
+        let result = (guest.handle).save_with_progress(&files.borrow(), TIMEOUT, &never, &progress);
+        let closed = *closed.get().unwrap();
+        match result {
+            Ok(saved) => {
+                assert_eq!((point, closed), (Point::Saved, Some(saved.moment)));
+                assert_ne!(saved.moment, earlier);
+                guest.assert_stands_still();
+            }
+            Err(_) => {
+                assert_eq!((point, closed), (Point::Written, None));
+                guest.assert_works();
+            }
+        }
+        guest.end();
+    }
+}
+
 /// The next VM is only paused because of the save.
 #[test]
 fn a_cancellation_after_a_reset_during_a_save_knows_that_the_guest_runs() {
@@ -1285,6 +1316,10 @@ fn a_new_generation_id_is_a_change_since_the_save() {
     );
     let second = guest.save(&files).unwrap().moment;
     assert!(guest.handle.is_unchanged_since(second) && !guest.handle.is_unchanged_since(first));
+    // No later save has the same number.
+    guest.handle.resume(TIMEOUT).unwrap();
+    let third = guest.save(&files).unwrap().moment;
+    assert!(guest.handle.is_unchanged_since(third) && !guest.handle.is_unchanged_since(second));
     guest.end();
 }
 
