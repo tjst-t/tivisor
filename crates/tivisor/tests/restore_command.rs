@@ -355,13 +355,16 @@ impl Restored {
         restored
     }
 
+    /// Waits for the start of the guest, which follows the message that `start` waits for.
     fn status(&self) -> String {
         let start = Instant::now();
         loop {
-            match client::status(&self.socket, Format::Text) {
-                Ok(status) => return status,
-                Err(e) => assert!(start.elapsed() < TIMEOUT, "{e}"),
+            let status = client::status(&self.socket, Format::Text);
+            match status {
+                Ok(status) if !status.contains("State:          prepared\n") => return status,
+                status => assert!(start.elapsed() < TIMEOUT, "{status:?}"),
             }
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
