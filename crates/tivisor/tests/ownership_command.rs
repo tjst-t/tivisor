@@ -631,6 +631,67 @@ fn wait_for_status(process: &Process, expected: &str) {
     });
 }
 
+/// Nothing has used the saved data then, so the record still allows the next restore.
+#[test]
+fn a_restored_vm_that_waits_can_be_restored_again() {
+    const PREPARED: &str = r#""state":"prepared""#;
+    const LIMIT: Duration = Duration::from_secs(5);
+    let vm = Vm::new();
+    let mut first = Process::start(vm.run("continues"));
+    first.wait_for("+");
+    first.send(b"x");
+    first.wait_for("+A");
+    vm.save(&first, "saved", true);
+    let saved_at = Instant::now();
+    assert_eq!(first.wait().0, Some(0));
+    let before = vm.store().read().unwrap();
+    let restore = |more: &[&str]| {
+        let before = vm.store().read().unwrap();
+        let mut command = vm.restore("saved", "continues");
+        command.arg("--paused").args(more);
+        let process = Process::start(command);
+        wait_for_status(&process, PREPARED);
+        assert_eq!(vm.store().read().unwrap(), before);
+        process
+    };
+
+    // The guest cannot be asked, and has nothing to write.
+    let waiting = restore(&[]);
+    // The lock is there although the record does not show the VM.
+    vm.is_refused(
+        vm.restore("saved", "continues"),
+        &["the VM is already running on this host"],
+    );
+    waiting.signal(libc::SIGTERM);
+    let (code, output, errors) = waiting.wait();
+    assert_eq!((code, &*output), (Some(143), ""), "{errors}");
+    assert_eq!(vm.store().read().unwrap(), before);
+
+    // The time until somebody resumes it counts too.
+    let limit = LIMIT.as_secs().to_string();
+    let too_late = restore(&["--time=real", "--max-stopped-seconds", &limit]);
+    thread::sleep((LIMIT + Duration::from_secs(1)).saturating_sub(saved_at.elapsed()));
+    let (code, errors) = run_to_end(tivisor("resume").arg("--api").arg(too_late.socket()));
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(errors.contains("StartFailed"), "{errors}");
+    let (code, output, errors) = too_late.wait();
+    assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+    // It was written before the time was known, and then taken back.
+    let taken_back = vm.store().read().unwrap().unwrap();
+    let before = before.unwrap();
+    assert_eq!(taken_back.contents(), before.contents());
+    assert_ne!(taken_back.revision(), before.revision());
+
+    let mut last = restore(&[]);
+    let (code, errors) = run_to_end(tivisor("resume").arg("--api").arg(last.socket()));
+    assert_eq!(code, Some(0), "{errors}");
+    let running = vm.record();
+    assert_eq!((running.usage, running.saved_state), (Usage::InUse, None));
+    last.send(b"x");
+    last.wait_for("B");
+    last.turn_off();
+}
+
 /// With `--failure-timeout`, the operator decides what happens after a failure.
 #[test]
 fn a_vm_that_has_failed_waits_for_the_operator() {

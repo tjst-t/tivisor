@@ -117,6 +117,39 @@ fn save(files: &SaveFiles, config: Config) {
     assert_eq!(thread.join().unwrap(), End::Requested);
 }
 
+/// The advice is for the user of the command, as in the messages.
+#[test]
+fn the_status_of_a_vm_that_may_not_continue_has_no_advice() {
+    let [state, ram] = [(); 2].map(|()| memory_file());
+    let files = SaveFiles {
+        state: &state,
+        ram: &ram,
+    };
+    save(&files, config());
+    let saved = SavedVm {
+        state: SavedState::read_from_file(&state).unwrap(),
+        ram: &ram,
+        generation_id: OnRestore::New,
+        waits: false,
+        time: GuestTime::Saved,
+    };
+    let host = Host::open().unwrap();
+    let mut machine = Machine::restore(host, config(), saved, &|| false).unwrap();
+    // As the ownership record does it.
+    machine.before_continuing(|| Err("the reason\nhint: the advice".into()));
+    let error = machine.run().unwrap_err().to_string();
+    assert!(error.ends_with("the reason\nhint: the advice"), "{error}");
+    let (_, writer) = io::pipe().unwrap();
+    let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+    let interruption = Arc::<Mutex<Interruption>>::default();
+    lock(&interruption).machine = Some(machine.handle());
+    let Vm::Created(vm) = Source::for_test(interruption, messages).status().vm else {
+        panic!("there is a VM");
+    };
+    let error = vm.error.unwrap();
+    assert!(error.ends_with("the reason"), "{error}");
+}
+
 /// Returns the exit code and the messages.
 fn end_prepared(state: SavedState, ram: &File, by_signal: bool) -> (Option<u8>, String) {
     let saved = SavedVm {

@@ -1402,6 +1402,16 @@ fn run_vm(
         interruption.asks_guest = arguments.disks.iter().any(|disk| !disk.read_only);
         interruption.ownership.clone()
     };
+    // A restored VM can wait for long before it continues, and ends as if it had never been there if it
+    // does not. The record must say the same then.
+    let ready = match ready {
+        Some(ready) if arguments.saved().is_some() => {
+            let interruption = Arc::clone(interruption);
+            machine.before_continuing(move || end::begin_record(&interruption, ready));
+            None
+        }
+        ready => ready,
+    };
     // Everything else that can fail before the VM runs is done.
     if let Some(ready) = ready
         && let Err(e) = end::begin_record(interruption, ready)
@@ -1431,7 +1441,13 @@ fn run_vm(
     let how = || {
         let interruption = lock(interruption);
         match &result {
-            Ok(_) => ownership::End::Stopped(interruption.last_state(&handle)),
+            Ok(_) => match interruption.last_state(&handle) {
+                // The disks and the saved data are as before.
+                None if interruption.is_restored && !handle.has_continued() => {
+                    ownership::End::NotRun
+                }
+                saved => ownership::End::Stopped(saved),
+            },
             Err(_) if handle.has_powered_off() => ownership::End::Incomplete,
             Err(_) if interruption.has_done_nothing(&handle) => ownership::End::NotRun,
             Err(_) => ownership::End::Failed,

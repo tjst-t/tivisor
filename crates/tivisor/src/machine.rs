@@ -1579,6 +1579,8 @@ impl<'a> Operation<'a> {
             if let Some(operating) = &mut state.operating {
                 operating.lets_guest_run = true;
             }
+            // If it was reset before it continued, nothing has said so yet.
+            state.has_continued = true;
             drop(state);
             drop(stopped);
         };
@@ -1701,6 +1703,12 @@ impl MachineHandle {
         }
         self.0.end(&mut state);
         false
+    }
+
+    /// Whether anything of the VM may have continued: a device of a restored VM, which can change its
+    /// disks, or a guest. As long as this is false, saved data can be restored again.
+    pub fn has_continued(&self) -> bool {
+        self.0.lock().has_continued
     }
 
     /// Whether nothing of the VM has continued since this save, so the saved data are its newest

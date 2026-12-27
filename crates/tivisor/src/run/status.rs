@@ -11,7 +11,7 @@ use tivisor::machine::{
 use tivisor::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 
 use super::end::{Interruption, lock};
-use super::{Arguments, RNG_SLOT};
+use super::{Arguments, RNG_SLOT, without_advice};
 use crate::output::Output;
 
 /// The names of the devices by their PCI slot.
@@ -145,6 +145,8 @@ impl Operator for Source {
                     // Something of the VM is left, which is only a warning.
                     vm.error = None;
                 }
+                // The advice is only among the messages of the process.
+                vm.error = vm.error.map(|error| without_advice(&error).into());
                 Status {
                     vm: Vm::Created(vm),
                     blockers: machine.blockers(IO_LIMIT),

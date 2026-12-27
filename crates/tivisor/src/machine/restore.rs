@@ -72,7 +72,11 @@ pub(super) struct PreparedMachine {
     vm: PreparedVm,
     kept: Box<Kept>,
     waits: bool,
+    /// See [`Machine::before_continuing`].
+    before: BeforeContinuing,
 }
+
+type BeforeContinuing = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 impl PreparedMachine {
     pub(super) fn kept(&self) -> &Kept {
@@ -226,7 +230,12 @@ impl Machine {
         // The clock of the restored VM has it, and no other VM can come first.
         let battery = Battery::new(0);
         let kept = Box::new(Kept { battery, limits });
-        let prepared = PreparedMachine { vm, kept, waits };
+        let prepared = PreparedMachine {
+            vm,
+            kept,
+            waits,
+            before: Box::new(|| Ok(())),
+        };
         let stage = Stage::Prepared(Box::new(prepared));
         Ok(Self::with_stage(
             plan,
@@ -235,6 +244,24 @@ impl Machine {
             ram,
             id,
         ))
+    }
+
+    /// Calls `before` in [`Self::run`] when the restored VM has to continue, and nothing of it has
+    /// changed yet. That can be much later than the start of [`Self::run`] ([`SavedVm::waits`]), or
+    /// never. Whoever writes that the VM is in use can do it there. If it fails, the VM does not
+    /// continue ([`VmNotRestored::Refused`]).
+    ///
+    /// It can still end before it continues, for example if somebody ends it at the same time.
+    /// [`MachineHandle::has_continued`](super::MachineHandle::has_continued) then tells that.
+    ///
+    /// [`Self::run`] has not begun yet. For other VMs, this does nothing.
+    pub fn before_continuing(
+        &mut self,
+        before: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        if let Stage::Prepared(prepared) = &mut self.stage {
+            prepared.before = Box::new(before);
+        }
     }
 
     /// Lets the restored VM continue, as soon as the operator wants that, and runs it. `None` if
@@ -249,11 +276,25 @@ impl Machine {
         let Stage::Prepared(prepared) = std::mem::replace(&mut self.stage, Stage::InUse) else {
             unreachable!("nobody else has the machine");
         };
-        let PreparedMachine { vm, kept, waits: _ } = *prepared;
+        let PreparedMachine {
+            vm,
+            kept,
+            waits: _,
+            before,
+        } = *prepared;
         let watch = vm.vm().watch();
         // Until the guest runs, an error or the operator can end this VM for good.
         self.saved_vm_is_gone = true;
-        let ready = match commit(vm, kept) {
+        #[cfg(test)]
+        super::tests::hook::reach(super::tests::hook::Point::Continues);
+        // Nothing takes an end back, so the VM does not continue then.
+        let is_ending = self.shared.lock().end;
+        // Before the time by which the clocks advance is known, because this can take long.
+        let ready = match if is_ending { Ok(()) } else { before() } {
+            Ok(()) => commit(vm, kept),
+            Err(reason) => Err((VmNotRestored::Refused(reason), kept)),
+        };
+        let ready = match ready {
             Ok(ready) => ready,
             Err((e, kept)) => {
                 self.stage = Stage::Leaving(Box::new(left(kept, watch)));

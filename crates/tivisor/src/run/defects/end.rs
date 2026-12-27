@@ -73,6 +73,8 @@ static CONTROL_STOPS: AtomicBool = AtomicBool::new(false);
 /// The main thread stops before it writes that the VM is in use, until it is decided how the process
 /// ends.
 static WAITS_FOR_RECORD: AtomicBool = AtomicBool::new(false);
+/// The same, but only until somebody has asked for the end.
+static IS_ASKED_IN_RECORD: AtomicBool = AtomicBool::new(false);
 /// The main thread stops before it runs a VM, or before it lets a restored one continue.
 static WAITS_PREPARED: AtomicBool = AtomicBool::new(false);
 static WAITS_BEFORE_DEVICES: AtomicBool = AtomicBool::new(false);
@@ -262,7 +264,10 @@ pub(super) fn after_start(interruption: &Arc<Mutex<Interruption>>) {
 pub(super) fn before_record(interruption: &Mutex<Interruption>) {
     if WAITS_FOR_RECORD.load(Ordering::SeqCst) {
         print_mark();
-        wait_until(Interruption::is_over);
+        wait_until(match IS_ASKED_IN_RECORD.load(Ordering::SeqCst) {
+            false => Interruption::is_over,
+            true => Interruption::was_asked,
+        });
         // Whoever learns that the VM has ended would find a record that says something else.
         if !lock(interruption).ownership.is_in_use() {
             process::abort();
@@ -335,7 +340,16 @@ fn process_that_ends() {
         }
         "Ending" => Some(&STOP_BEFORE_REPORT),
         "Decided" => Some(&STOP_BEFORE_FINISH),
-        "BeforeRecord" => Some(&WAITS_FOR_RECORD),
+        "InRecord" => Some(&WAITS_FOR_RECORD),
+        "AskedInRecord" => {
+            IS_ASKED_IN_RECORD.store(true, Ordering::SeqCst);
+            Some(&WAITS_FOR_RECORD)
+        }
+        "ResumedAndAskedInRecord" => {
+            BEGINS_PAUSED.store(true, Ordering::SeqCst);
+            IS_ASKED_IN_RECORD.store(true, Ordering::SeqCst);
+            Some(&WAITS_FOR_RECORD)
+        }
         "Prepared" | "PreparedWithDisk" => Some(&WAITS_PREPARED),
         "BeforeDevicesWithDisk" => Some(&WAITS_BEFORE_DEVICES),
         "InDevice" | "InDeviceWithDisk" => Some(&WAITS_IN_DEVICE),
@@ -1735,27 +1749,84 @@ fn every_end_is_in_the_ownership_record() {
 #[test]
 fn the_process_does_not_end_while_the_record_changes() {
     for signals in [[TERM, INT], [INT, TERM]] {
-        let name = format!("before-record-{}", signals[0]);
-        let files = Files::new(&name, &boot::bzimage(Waits.code()));
-        files.add(MOMENT, b"BeforeRecord");
-        let before = create_record(&files.0.join(RECORD), None);
-        let (_directory, socket) = add_socket(&files);
-        let (mut process, lines, errors) = files.start_test(PROCESS, false);
-        wait_for(&lines, MARK.trim_end());
-        for signal in signals {
-            send(&process, signal);
-            if signal == signals[0] {
-                wait_for_status(&socket, r#""activity":"ending""#);
-            }
+        for is_restored in [false, true] {
+            let name = format!("in-record-{}-{is_restored}", signals[0]);
+            let end = |process: &Process, socket: &Path| {
+                for signal in signals {
+                    send(process, signal);
+                    if signal == signals[0] {
+                        wait_for_status(socket, r#""activity":"ending""#);
+                    }
+                }
+            };
+            end_in_record(&name, "InRecord", is_restored, 128 + signals[0], end);
         }
-        let code = process.wait().code();
-        let errors = errors.join().unwrap();
-        assert_eq!(code, Some(128 + signals[0]), "{errors}");
-        assert!(!errors.contains("warning: --ownership"), "{errors}");
-        let store = FileStore::open(&files.0.join(RECORD)).unwrap();
-        let after = store.read().unwrap().unwrap().contents().clone();
-        assert_eq!(after, before);
     }
+}
+
+/// With one request, the main thread goes on and finds it only after the record is written.
+#[test]
+fn a_restored_vm_does_not_continue_if_it_should_end_while_the_record_changes() {
+    for is_resumed in [false, true] {
+        for by_signal in [false, true] {
+            let name = format!("asked-in-record-{is_resumed}-{by_signal}");
+            let moment = match is_resumed {
+                false => "AskedInRecord",
+                true => "ResumedAndAskedInRecord",
+            };
+            let end = |process: &Process, socket: &Path| {
+                // Nobody can stop a VM that continues, and it does not matter what it was before.
+                let reply = ask(socket, PAUSE).unwrap();
+                match is_resumed {
+                    false => assert!(reply.contains(&format!("{VM}.NotAllowed")), "{reply}"),
+                    true => assert!(reply.contains(r#""operation":"resume""#), "{reply}"),
+                }
+                match by_signal {
+                    true => send(process, TERM),
+                    false => {
+                        let reply = ask(socket, "Terminate").unwrap();
+                        assert!(reply.starts_with(r#"{"parameters""#), "{reply}");
+                    }
+                }
+            };
+            end_in_record(&name, moment, true, if by_signal { 143 } else { 0 }, end);
+        }
+    }
+}
+
+/// Ends the process while the record gets its new content. It has to be as before then.
+#[track_caller]
+fn end_in_record(
+    name: &str,
+    moment: &str,
+    is_restored: bool,
+    code: i32,
+    end: impl FnOnce(&Process, &Path),
+) {
+    let files = Files::new(name, &boot::bzimage(Waits.code()));
+    files.add(MOMENT, moment.as_bytes());
+    let saved = is_restored.then(|| save_vm(&files.0, Waits));
+    let before = create_record(&files.0.join(RECORD), saved);
+    let (_directory, socket) = add_socket(&files);
+    let (mut process, lines, errors) = files.start_test(PROCESS, false);
+    let resuming = moment.starts_with("Resumed").then(|| {
+        wait_for_status(&socket, r#""state":"prepared""#);
+        let socket = socket.clone();
+        thread::spawn(move || ask(&socket, RESUME))
+    });
+    wait_for(&lines, MARK.trim_end());
+    end(&process, &socket);
+    let result = process.wait().code();
+    let errors = errors.join().unwrap();
+    assert_eq!(result, Some(code), "{name}: {errors}");
+    assert!(!errors.contains("warning: --ownership"), "{name}: {errors}");
+    if let Some(resuming) = resuming {
+        let reply = resuming.join().unwrap().unwrap();
+        assert!(reply.contains(&format!("{VM}.Ending")), "{name}: {reply}");
+    }
+    let store = FileStore::open(&files.0.join(RECORD)).unwrap();
+    let after = store.read().unwrap().unwrap().contents().clone();
+    assert_eq!(after, before, "{name}");
 }
 
 fn check_all(has_record: bool) {
@@ -1833,7 +1904,13 @@ impl Case {
     /// data of a save that the process has made.
     fn record_after(&self, before: &Contents, saved: Option<SavedId>) -> Contents {
         let is_created = !matches!(self.moment, Creating | CreatingAndMainIsFirst);
-        if !is_created || (self.code == 1 && !self.never_stops()) {
+        // Until its first device continues, a restored VM does not use its disks.
+        let has_waited = match self.moment {
+            Prepared | PreparedWithDisk | BeforeDevicesWithDisk => true,
+            RestoredAndWaits => !matches!(self.steps, [Resume, ..]),
+            _ => false,
+        };
+        if !is_created || has_waited || (self.code == 1 && !self.never_stops()) {
             return before.clone();
         }
         let is_stopped = self.code != 3 && !self.never_stops();

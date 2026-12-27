@@ -192,6 +192,9 @@ pub enum VmNotRestored {
     Vm(VmError),
     /// Whoever wanted the VM has canceled it.
     Canceled,
+    /// [`Machine::before_continuing`](crate::machine::Machine::before_continuing) has refused it, for
+    /// this reason.
+    Refused(String),
     /// The host has no random numbers for a new VM Generation ID.
     Random(io::Error),
     /// [`OnRestore::Set`] has the value that the saved RAM has already, so the guest would not
@@ -237,6 +240,7 @@ impl fmt::Display for VmNotRestored {
             }
             Self::Vm(e) => e.fmt(f),
             Self::Canceled => write!(f, "the restore was canceled"),
+            Self::Refused(reason) => reason.fmt(f),
             Self::Random(e) => write!(f, "cannot create a VM Generation ID: {e}"),
             Self::SameGenerationId(id) => write!(
                 f,
@@ -271,6 +275,7 @@ impl Error for VmNotRestored {
         match self {
             Self::TooMuchRam { .. }
             | Self::Canceled
+            | Self::Refused(_)
             | Self::SameGenerationId(_)
             | Self::OtherDevice { .. }
             | Self::OtherFirmwareItem { .. } => None,

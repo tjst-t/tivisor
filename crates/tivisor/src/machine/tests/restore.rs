@@ -96,6 +96,10 @@ struct Restoring {
 }
 
 fn restoring(waits: bool) -> Restoring {
+    restoring_at(waits, GuestTime::Saved)
+}
+
+fn restoring_at(waits: bool, time: GuestTime) -> Restoring {
     let (state, ram) = saved_vm();
     let text = Text::default();
     let mut config = letters_config(&text);
@@ -114,7 +118,7 @@ fn restoring(waits: bool) -> Restoring {
         ram: &ram,
         generation_id: OnRestore::New,
         waits,
-        time: GuestTime::Saved,
+        time,
     };
     let machine = Machine::restore(Host::open().unwrap(), config, saved, &|| false).unwrap();
     Restoring {
@@ -298,6 +302,211 @@ fn a_vm_is_prepared_from_the_beginning() {
     ended(&result);
     assert_eq!(text.starts(), 0);
     assert!(events.try_iter().all(|(boot, _)| boot == 0));
+}
+
+/// The saved data are those of a guest that has not begun.
+#[test]
+fn a_vm_that_has_never_run_can_be_saved_and_restored() {
+    let text = Text::default();
+    let machine = Machine::new(Host::open().unwrap(), letters_config(&text)).unwrap();
+    let handle = machine.handle();
+    machine.pause_at_start();
+    let result = run(machine);
+    wait_until("the VM is there", || handle.has_started());
+    let [state, ram] = [(); 2].map(|()| memory_file());
+    let files = SaveFiles {
+        state: &state,
+        ram: &ram,
+    };
+    handle.save(&files, TIMEOUT, &|| false).unwrap();
+    handle.end();
+    assert_requested(&result);
+    assert_eq!(text.len(), 0);
+    let saved = SavedVm {
+        state: SavedState::read_from_file(&state).unwrap(),
+        ram: &ram,
+        generation_id: OnRestore::New,
+        waits: false,
+        time: GuestTime::Saved,
+    };
+    let host = Host::open().unwrap();
+    let machine = Machine::restore(host, letters_config(&text), saved, &|| false).unwrap();
+    // It has its own way for this.
+    machine.pause_at_start();
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the guest runs", || text.len() > 10);
+    handle.end();
+    assert_requested(&result);
+    assert_eq!(text.0.lock().unwrap()[0], b'A');
+    assert_eq!(text.starts(), 1);
+}
+
+/// Whoever starts the VM can note that it is in use only when it really is.
+#[test]
+fn the_caller_is_told_before_a_restored_vm_continues() {
+    // Nobody resumes it.
+    let Restoring { mut machine, .. } = restoring(true);
+    let handle = machine.handle();
+    machine.before_continuing(|| panic!("the VM does not continue"));
+    let result = run_with(machine, Point::Begun, |_| {});
+    wait_until("the VM waits", || handle.state() == VmState::Prepared);
+    handle.end();
+    ended(&result);
+
+    for waits in [false, true] {
+        let Restoring {
+            mut machine,
+            text,
+            events,
+            ..
+        } = restoring(waits);
+        let handle = machine.handle();
+        let (sender, called) = channel();
+        let (for_call, for_look) = (handle.clone(), text.clone());
+        machine.before_continuing(move || {
+            // The clocks, which need the VM, come later.
+            sender.send((for_call.state(), for_look.len())).unwrap();
+            Ok(())
+        });
+        let result = run_with(machine, Point::Begun, |_| {});
+        if waits {
+            wait_until("the VM waits", || handle.state() == VmState::Prepared);
+            thread::sleep(Duration::from_millis(20));
+            assert!(called.try_recv().is_err() && events.try_recv().is_err());
+            handle.resume(TIMEOUT).unwrap();
+        }
+        let now = called.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(now, (VmState::Prepared, 0));
+        wait_until("the guest runs", || text.len() > 10);
+        handle.end();
+        ended(&result);
+
+        let Restoring {
+            mut machine, text, ..
+        } = restoring(waits);
+        let handle = machine.handle();
+        machine.before_continuing(|| Err("the reason".into()));
+        let result = run_with(machine, Point::Begun, |_| {});
+        if waits {
+            wait_until("the VM waits", || handle.state() == VmState::Prepared);
+            assert_eq!(handle.resume(TIMEOUT), Err(OperationError::Ended));
+        }
+        let (_, result) = result.recv_timeout(TIMEOUT).unwrap();
+        let error = result.unwrap_err();
+        let refused = matches!(
+            &error,
+            MachineError::NotRestored(VmNotRestored::Refused(reason)) if reason == "the reason"
+        );
+        assert!(refused && handle.was_not_restored(), "{error}");
+        assert_eq!(text.len(), 0);
+    }
+}
+
+/// To note it can take long. The guest must not get a time that is too early, or more than its limit.
+#[test]
+fn the_time_of_a_restored_vm_is_known_after_the_caller() {
+    const LIMIT: Duration = Duration::from_secs(5);
+    let Restoring {
+        mut machine, text, ..
+    } = restoring_at(false, GuestTime::Real { max: LIMIT });
+    let handle = machine.handle();
+    machine.before_continuing(|| {
+        thread::sleep(LIMIT + Duration::from_millis(100));
+        Ok(())
+    });
+    let result = run_with(machine, Point::Begun, |_| {});
+    let (_, result) = result.recv_timeout(TIMEOUT).unwrap();
+    let error = result.unwrap_err();
+    assert!(matches!(error, MachineError::NotRestored(_)), "{error}");
+    assert!(handle.was_not_restored() && !handle.has_continued());
+    assert_eq!(text.len(), 0);
+}
+
+/// The caller does not have to take anything back then.
+#[test]
+fn the_caller_is_not_told_about_a_vm_that_has_to_end() {
+    let Restoring {
+        mut machine, text, ..
+    } = restoring(false);
+    let handle = machine.handle();
+    machine.before_continuing(|| panic!("the VM does not continue"));
+    let result = run_with(machine, Point::Continues, |handle| {
+        assert!(handle.end());
+    });
+    ended(&result);
+    assert!(!handle.has_continued());
+    assert_eq!(text.len(), 0);
+}
+
+/// The restored VM does nothing because of the reset, and the next one is paused. Its guest uses the
+/// disks when somebody resumes it.
+#[test]
+fn a_vm_that_is_reset_and_paused_before_it_continues_has_not_continued() {
+    for is_resumed in [false, true] {
+        let Restoring { machine, text, .. } = restoring(false);
+        let handle = machine.handle();
+        let (sender, paused) = channel();
+        let result = run_with(machine, Point::Starting, move |handle| {
+            let pausing = handle.clone();
+            thread::spawn(move || sender.send(pausing.pause(TIMEOUT)));
+            wait_until("the pause begins", || handle.0.lock().hold == Hold::Wanted);
+            assert_eq!(handle.reset(), Ok(1));
+        });
+        assert_eq!(paused.recv_timeout(TIMEOUT), Ok(Ok(())));
+        assert_eq!((handle.state(), handle.status().boot), (VmState::Paused, 1));
+        assert!(!handle.has_continued());
+        if is_resumed {
+            handle.resume(TIMEOUT).unwrap();
+            assert!(handle.has_continued());
+            wait_until("the guest runs", || text.len() > 10);
+        }
+        handle.end();
+        ended(&result);
+        assert_eq!(handle.has_continued(), is_resumed);
+        assert_eq!(text.starts(), usize::from(is_resumed));
+    }
+}
+
+/// The same, but the pause or the save does not succeed. The guest then runs, although nobody has
+/// resumed it.
+#[test]
+fn a_vm_that_runs_because_its_pause_has_failed_has_continued() {
+    for is_save in [false, true] {
+        let Restoring { machine, text, .. } = restoring(false);
+        let handle = machine.handle();
+        let (sender, over) = channel();
+        let result = run_with(machine, Point::Starting, move |handle| {
+            // First, because it ends a save.
+            assert_eq!(handle.reset(), Ok(1));
+            let pausing = handle.clone();
+            thread::spawn(move || {
+                let canceling = pausing.clone();
+                let act = move || {
+                    assert!(!canceling.has_continued());
+                    assert!(!canceling.cancel_operations());
+                };
+                let has_failed = if is_save {
+                    hook::set(Point::VcpusPaused, act);
+                    let [state, ram] = [(); 2].map(|()| memory_file());
+                    let (state, ram) = (&state, &ram);
+                    let files = SaveFiles { state, ram };
+                    pausing.save(&files, TIMEOUT, &|| false).is_err()
+                } else {
+                    hook::set(Point::Paused, act);
+                    pausing.pause(TIMEOUT) == Err(OperationError::Canceled)
+                };
+                sender.send((has_failed, pausing.has_continued()))
+            });
+            wait_until("the pause begins", || handle.0.lock().hold == Hold::Wanted);
+        });
+        assert_eq!(over.recv_timeout(TIMEOUT), Ok((true, true)), "{is_save}");
+        wait_until("the guest runs", || text.len() > 10);
+        handle.end();
+        ended(&result);
+        assert!(handle.has_continued());
+        assert_eq!(text.starts(), 1);
+    }
 }
 
 /// As for any other VM, the pause then comes before the first instruction.

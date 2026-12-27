@@ -337,7 +337,7 @@ impl Interruption {
     /// Whether the VM has ended and its disks still fit to saved data.
     fn disks_fit(&self) -> bool {
         self.machine.as_ref().is_some_and(|machine| {
-            let is_unused = self.is_restored && self.has_done_nothing(machine);
+            let is_unused = self.is_restored && !machine.has_continued();
             is_unused || self.last_state(machine).is_some()
         })
     }
