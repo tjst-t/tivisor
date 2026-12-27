@@ -9,8 +9,9 @@ use kvm_bindings::CpuId;
 use super::*;
 use crate::blockers::IO_LIMIT;
 use crate::bus::{Device, DeviceBus};
+use crate::clock::GuestTime;
 use crate::cpuid;
-use crate::machine::{BootSource, Config, Machine, VmState};
+use crate::machine::{BootSource, Config, Machine, SavedVm, VmState};
 use crate::pci::PciFunction;
 use crate::range_map::AddressRange;
 use crate::save::SaveFiles;
@@ -19,7 +20,7 @@ use crate::smbios::Uuid;
 use crate::topology::Topology;
 use crate::virtio::{DeviceThread, VirtioPci};
 use crate::vm::VmError;
-use crate::vmgenid::{self, GenerationId};
+use crate::vmgenid::{self, GenerationId, OnRestore};
 
 use crate::uefi::{NO_BOOT_OPTION, Running, empty_disk, firmware};
 
@@ -406,10 +407,8 @@ fn the_firmware_leaves_the_place_of_the_generation_id_alone() {
     guest.end();
 }
 
-/// The data have all that the VM needs for its next reset, and the bridge is not in the configuration.
-/// `tests/restore_uefi.rs` restores such VMs.
-#[test]
-fn the_vm_is_saved_with_its_firmware() {
+/// The state and the RAM of a VM whose firmware does nothing.
+fn saved_vm() -> (SavedState, File) {
     let mut config = config(vec![0xf4; IMAGE], 2);
     let BootSource::Firmware(firmware) = &mut config.boot else {
         unreachable!("it has firmware");
@@ -431,7 +430,14 @@ fn the_vm_is_saved_with_its_firmware() {
     };
     guest.handle.save(&files, LIMIT, &|| false).unwrap();
     guest.end();
-    let saved = SavedState::read_from_file(&state).unwrap();
+    (SavedState::read_from_file(&state).unwrap(), ram)
+}
+
+/// The data have all that the VM needs for its next reset, and the bridge is not in the configuration.
+/// `tests/restore_uefi.rs` restores such VMs.
+#[test]
+fn the_vm_is_saved_with_its_firmware() {
+    let (saved, _) = saved_vm();
     assert_eq!(saved.machine, MachineVersion::Uefi1);
     let contents = saved.contents;
     assert_eq!(contents.configuration.devices, []);
@@ -442,6 +448,34 @@ fn the_vm_is_saved_with_its_firmware() {
     assert_eq!(firmware.boot_order, [3, 2]);
     let files = firmware.items.iter().filter(|item| item.key >= 0x20);
     assert!(files.count() > 5, "{:?}", firmware.items);
+}
+
+/// Otherwise, only KVM would refuse the image, after all of the RAM was read.
+#[test]
+fn a_host_without_read_only_memory_restores_no_vm_with_firmware() {
+    for has_it in [false, true] {
+        let (state, ram) = saved_vm();
+        let mut other = host();
+        if !has_it {
+            other.lose_read_only_memory();
+        }
+        let mut config = config(Vec::new(), 2);
+        config.boot = BootSource::SavedFirmware;
+        let saved = SavedVm {
+            state,
+            ram: &ram,
+            generation_id: OnRestore::New,
+            waits: false,
+            time: GuestTime::Saved,
+        };
+        match Machine::restore(other, config, saved, &|| false) {
+            Ok(_) => assert!(has_it),
+            Err(MachineError::NotRestored(VmNotRestored::Vm(VmError::NoReadOnlyMemory))) => {
+                assert!(!has_it);
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
 }
 
 /// The firmware would ignore the list without a message, or try another device.

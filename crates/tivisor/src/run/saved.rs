@@ -15,8 +15,11 @@ use tivisor::saved::{Configuration, DeviceKind, RamFileError, SavedState};
 use tivisor::vm::{RamAllocation, VmError};
 use tivisor::vmgenid::OnRestore;
 
-use super::{Boot, DiskArgument, RNG_SLOT, number};
+use super::{Boot, DiskArgument, FIRMWARE_SLOT, RNG_SLOT, number};
 use crate::saved_files::{STATE, SavedFiles};
+
+/// PCI slot of the host bridge.
+const HOST_BRIDGE_SLOT: u8 = 0;
 
 /// How [`MachineError::NotRestored`] begins. The messages here have the same beginning, so it is
 /// removed.
@@ -240,6 +243,12 @@ fn check_devices(
     if saved == given {
         return Ok(());
     }
+    // Every VM has this one, so the arguments cannot change it.
+    if !saved.contains(&(RNG_SLOT, DeviceKind::VirtioRng)) {
+        return Err(format!(
+            "the saved VM has no device for random numbers in PCI slot {RNG_SLOT}\nhint: {VERSION_ADVICE}"
+        ));
+    }
     let count = |devices: &[(u8, DeviceKind)]| {
         let of = |kind| devices.iter().filter(|&&(_, k)| k == kind).count();
         (of(DeviceKind::VirtioDisk), of(DeviceKind::VirtioNic))
@@ -254,9 +263,10 @@ fn check_devices(
     };
     let [saved, given] = [&saved, &given].map(|devices| count(devices));
     if saved == given {
-        return Err(
-            "the saved VM has its devices in other PCI slots than the VMs of this command".into(),
-        );
+        return Err(format!(
+            "the saved VM has its devices in other PCI slots than the VMs of this command\n\
+             hint: {VERSION_ADVICE}"
+        ));
     }
     Err(format!(
         "the saved VM has {}, but the arguments have {}\nhint: {DEVICES_ADVICE}",
@@ -283,12 +293,13 @@ pub(super) fn describe_disks<'a>(
 pub(super) const KERNEL_ADVICE: &str = "use the kernel and the initramfs of the saved VM";
 const DEVICES_ADVICE: &str = "give the same --disk, --read-only-disk and --nic, in the same order, \
                               as for the saved VM";
+const VERSION_ADVICE: &str = "use the version of TiVisor that has saved the VM";
 
 /// The error, with what the user can change if it does not say that.
-pub(super) fn describe(error: &MachineError, allocation: RamAllocation) -> String {
+pub(super) fn describe(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> String {
     let text = error.to_string();
     let text = without_beginning(&text);
-    match advice(error, allocation) {
+    match advice(error, allocation, boot) {
         Some(advice) => format!("{text}\nhint: {advice}"),
         None => text.into(),
     }
@@ -298,7 +309,33 @@ pub(super) fn without_beginning(error: &str) -> &str {
     error.strip_prefix(NOT_RESTORED).unwrap_or(error)
 }
 
-fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static str> {
+/// Whether every VM with this start has the same device in this PCI slot, whatever the arguments are.
+fn is_fixed_slot(slot: u8, boot: &Boot) -> bool {
+    match slot {
+        HOST_BRIDGE_SLOT | RNG_SLOT => true,
+        FIRMWARE_SLOT => matches!(boot, Boot::Firmware(_) | Boot::SavedFirmware),
+        _ => false,
+    }
+}
+
+/// The slot of the device that does not fit to the saved one.
+fn slot_of(error: &VmNotRestored) -> Option<u8> {
+    match error {
+        VmNotRestored::OtherDevice { slot } => Some(*slot),
+        VmNotRestored::Pci(error) => match error {
+            PciNotRestored::MissingDevice { slot }
+            | PciNotRestored::ExtraDevice { slot }
+            | PciNotRestored::NotSaveable { slot }
+            | PciNotRestored::OtherDevice { slot, .. }
+            | PciNotRestored::Device { slot, .. } => Some(*slot),
+            PciNotRestored::Placement(bar) => Some(bar.slot),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn advice(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> Option<&'static str> {
     let error = match error {
         MachineError::Boot(
             BootError::KernelDoesNotFit { .. } | BootError::InitramfsTooLarge { .. },
@@ -324,14 +361,21 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
              after the save. The saved VM can only continue with its disks as they were at the save, \
              or with copies from that time"
         }
-        VmNotRestored::Pci(PciNotRestored::Device {
-            error: DeviceNotRestored::ContentNotRead(_),
-            ..
-        }) => return None,
+        // The host or damaged data are the reason, not the arguments or the version.
+        VmNotRestored::Pci(
+            PciNotRestored::BarRefused { .. }
+            | PciNotRestored::ResetControl(_)
+            | PciNotRestored::Order
+            | PciNotRestored::Bus(_)
+            | PciNotRestored::Device {
+                error: DeviceNotRestored::ContentNotRead(_) | DeviceNotRestored::Host(_),
+                ..
+            },
+        ) => return None,
+        // The arguments cannot change these devices.
+        error if slot_of(error).is_some_and(|slot| is_fixed_slot(slot, boot)) => VERSION_ADVICE,
         VmNotRestored::OtherDevice { .. } | VmNotRestored::Pci(_) => DEVICES_ADVICE,
-        VmNotRestored::OtherFirmwareItem { .. } => {
-            "use the version of TiVisor that has saved the VM"
-        }
+        VmNotRestored::OtherFirmwareItem { .. } => VERSION_ADVICE,
         VmNotRestored::Vm(VmError::AllocateRam(e)) if e.raw_os_error() == Some(libc::EFBIG) => {
             "the limit for the size of files (ulimit -f) has to be at least as large as the RAM"
         }

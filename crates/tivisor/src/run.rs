@@ -67,6 +67,10 @@ const RNG_SLOT: u8 = 1;
 /// interfaces have the last slots, from the end ([`Boot::assign_slots`]), so that another disk does not
 /// change the slot of an interface.
 const FIRST_DISK_SLOT: u8 = 2;
+/// PCI slot of the device that a VM with firmware always has ([`BootSource::Firmware`]).
+///
+/// [`BootSource::Firmware`]: tivisor::machine::BootSource::Firmware
+const FIRMWARE_SLOT: u8 = 31;
 
 /// The kernel and the initramfs have to be in the RAM below this address.
 const LOW_RAM: u64 = 3 << 30;
@@ -197,15 +201,30 @@ impl Boot {
     fn slots(&self) -> RangeInclusive<u8> {
         let last = match self {
             Self::Kernel { .. } => 31,
-            // The firmware needs its own device in slot 31.
-            Self::Firmware(_) | Self::SavedFirmware => 30,
+            Self::Firmware(_) | Self::SavedFirmware => FIRMWARE_SLOT - 1,
         };
         FIRST_DISK_SLOT..=last
     }
 
+    /// How many disks and network interfaces the arguments can have together.
+    fn most_devices(&self) -> usize {
+        let slots = self.slots().len();
+        match self {
+            Self::Kernel { .. } | Self::Firmware(_) => slots,
+            // If the kernel is missing by mistake, the saved VM can have one more. This is found when
+            // the saved data are read, with a better message.
+            Self::SavedFirmware => slots + 1,
+        }
+    }
+
     /// The slots of so many disks and network interfaces, in the order of the command line.
     fn assign_slots(&self, disks: usize, nics: usize) -> (Vec<u8>, Vec<u8>) {
-        let slots = self.slots();
+        let mut slots = self.slots();
+        // Only possible with [`Self::SavedFirmware`]. No VM with firmware has so many, so it is
+        // refused. Until then, every device needs a slot, or it would be ignored.
+        if disks + nics > slots.len() {
+            slots = FIRST_DISK_SLOT..=slots.end() + 1;
+        }
         (
             slots.clone().take(disks).collect(),
             slots.rev().take(nics).collect(),
@@ -340,9 +359,9 @@ impl Arguments {
                 Boot::new(kernel, initramfs, command_line, firmware, !disks.is_empty())?
             }
         };
-        let slots = boot.slots().len();
-        if disks.len() + nics.len() > slots {
-            return Err(format!("more than {slots} disks and network interfaces"));
+        let most = boot.most_devices();
+        if disks.len() + nics.len() > most {
+            return Err(format!("more than {most} disks and network interfaces"));
         }
         let source = match command {
             Command::Restore => VmSource::Saved(SavedArguments::new(saved::Values {
@@ -695,7 +714,7 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
 
 fn describe(error: &MachineError, arguments: &Arguments) -> String {
     match arguments.saved() {
-        Some(_) => saved::describe(error, arguments.allocation),
+        Some(_) => saved::describe(error, arguments.allocation, &arguments.boot),
         None => describe_new(error, arguments.allocation),
     }
 }
@@ -1315,7 +1334,10 @@ fn run_vm(
 mod tests {
     use std::io::Read;
 
+    use tivisor::bars::BarId;
     use tivisor::clock::GuestTime;
+    use tivisor::pci::{DeviceNotRestored, PciNotRestored};
+    use tivisor::restore::VmNotRestored;
     use tivisor::vm::HiddenFeature;
 
     use super::*;
@@ -1615,6 +1637,61 @@ mod tests {
             assert_eq!(boot.slots(), 2..=last);
             let expected = (vec![2, 3, 4], vec![last, last - 1]);
             assert_eq!(boot.assign_slots(3, 2), expected);
+        }
+    }
+
+    /// If the host cannot continue a device that every VM has, neither the arguments nor another version
+    /// help.
+    #[test]
+    fn a_failure_of_the_host_gets_no_wrong_advice() {
+        let advice = |error| {
+            let error = MachineError::NotRestored(VmNotRestored::Pci(error));
+            let boot = Boot::SavedFirmware;
+            let text = saved::describe(&error, RamAllocation::OnDemand, &boot);
+            text.split_once("\nhint: ").map(|(_, hint)| hint.to_owned())
+        };
+        let host = |slot| PciNotRestored::Device {
+            slot,
+            error: DeviceNotRestored::Host("text".into()),
+        };
+        // Also for a disk or a network interface, whose arguments can be right.
+        assert_eq!(advice(host(FIRST_DISK_SLOT)), None);
+        assert_eq!(advice(PciNotRestored::ResetControl(0xff)), None);
+        for slot in [RNG_SLOT, FIRMWARE_SLOT] {
+            assert_eq!(advice(host(slot)), None);
+            let bar = BarId { slot, bar: 0 };
+            let error = "text".into();
+            assert_eq!(advice(PciNotRestored::BarRefused { bar, error }), None);
+            let other = PciNotRestored::MissingDevice { slot };
+            assert!(advice(other).unwrap().starts_with("use the version"));
+        }
+        let other = PciNotRestored::MissingDevice { slot: 2 };
+        assert!(advice(other).unwrap().starts_with("give the same"));
+    }
+
+    /// Without --kernel, a VM with a kernel is only recognized later, and can have 30 devices. None of
+    /// them may be ignored until then.
+    #[test]
+    fn a_saved_vm_can_have_as_many_devices_as_one_with_a_kernel() {
+        let nic = "--nic=t,02:00:00:00:00:01";
+        let parse = |arguments: &[&str]| {
+            let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
+            Arguments::parse(Command::Restore, &arguments)
+        };
+        for (disks, nics) in [(30, 0), (0, 30), (11, 19)] {
+            let mut arguments = [vec!["d"], vec!["--disk=d"; disks], vec![nic; nics]].concat();
+            let result = parse(&arguments);
+            let boot = result.unwrap().boot;
+            assert_eq!(boot, Boot::SavedFirmware);
+            let (of_disks, of_nics) = boot.assign_slots(disks, nics);
+            assert_eq!((of_disks.len(), of_nics.len()), (disks, nics));
+            let mut slots = [of_disks, of_nics].concat();
+            slots.sort_unstable();
+            assert_eq!(slots, (2..=31).collect::<Vec<_>>());
+            arguments.push(nic);
+            let result = parse(&arguments);
+            let error = result.unwrap_err();
+            assert_eq!(error, "more than 30 disks and network interfaces");
         }
     }
 

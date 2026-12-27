@@ -444,11 +444,17 @@ impl Host {
     /// As [`Self::guest_address_bits`], for a VM that starts from firmware. Fails if such a VM is
     /// not possible on this host.
     pub(crate) fn uefi_address_bits(&self) -> Result<u32, VmError> {
+        self.check_read_only_memory()?;
+        cpuid::uefi_address_bits(&self.supported_cpuid()?).ok_or(VmError::AddressBitsUnknown)
+    }
+
+    /// Fails if this host cannot protect the image of the firmware from the guest.
+    pub(crate) fn check_read_only_memory(&self) -> Result<(), VmError> {
         let is_ok = |item: &CheckItem| item.ok && item.name == READ_ONLY_MEMORY.name;
         if !self.report.items.iter().any(is_ok) {
             return Err(VmError::NoReadOnlyMemory);
         }
-        cpuid::uefi_address_bits(&self.supported_cpuid()?).ok_or(VmError::AddressBitsUnknown)
+        Ok(())
     }
 
     /// Pretends that KVM supports something else.

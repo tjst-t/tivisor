@@ -388,6 +388,10 @@ impl VmBuilder {
             ..
         } = configuration;
         check_firmware(addresses, image)?;
+        // For a new VM, the choice of the layout has checked this.
+        if addresses.firmware().is_some() {
+            host.check_read_only_memory()?;
+        }
         let offer = Offer::new(host, topology)?;
         offer.check_saved(configuration)?;
         let ranges = addresses.ram_ranges();

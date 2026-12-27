@@ -2,7 +2,7 @@
 
 必要なホストは Linux 6.12 以上である（D-12）。物理ホストで確かめたのは Linux 7.0（Ubuntu 7.0.0-48、Intel Xeon Gold 6254）だけで、6.12 と 6.18 は入れ子の VM の中で確かめた。ホストには、各系列の最新の安定版を使うことを勧める。
 
-`KVM_CAP_READONLY_MEM`（読み取り専用の memslot）は、UEFI のファームウェアから起動する VM だけに要る。ないホストでも `tivisor check` は成功し、この行を `absent` と表示する。UEFI からの起動だけを、VM を作る前に断る。
+`KVM_CAP_READONLY_MEM`（読み取り専用の memslot）は、UEFI のファームウェアから起動する VM だけに要る。ないホストでも `tivisor check` は成功し、この行を `absent` と表示する。UEFI からの起動と、UEFI で起動した VM の復元だけを、VM を作る前に断る。
 
 ## 結果（2026-12-26）
 

@@ -18,7 +18,7 @@ use tivisor::host::Host;
 use tivisor::linux::Kernel;
 use tivisor::machine::{BootSource, Config, End, Machine};
 use tivisor::save::SaveFiles;
-use tivisor::saved::{FirmwareState, SavedState};
+use tivisor::saved::{DeviceKind, DeviceSlot, FirmwareState, SavedState};
 use tivisor::serial::SerialInput;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci};
@@ -290,12 +290,16 @@ impl Saved {
         self.directory.0.join("kernel")
     }
 
+    fn state(&self) -> SavedState {
+        let file = File::open(self.path().join("state")).unwrap();
+        SavedState::read_from_file(&file).unwrap()
+    }
+
     /// Changes the state in its file.
     fn change(&self, change: impl FnOnce(&mut SavedState)) {
-        let path = self.path().join("state");
-        let mut state = SavedState::read_from_file(&File::open(&path).unwrap()).unwrap();
+        let mut state = self.state();
         change(&mut state);
-        fs::write(path, state.to_bytes().unwrap()).unwrap();
+        fs::write(self.path().join("state"), state.to_bytes().unwrap()).unwrap();
     }
 
     fn change_clocks(&self, change: impl FnOnce(&mut ClockState)) {
@@ -725,6 +729,9 @@ fn unusable_saved_data_are_refused() {
 #[test]
 fn a_guest_with_firmware_continues_and_restarts_without_the_image() {
     let mut saved = Saved::with_firmware(&[false, true]);
+    let firmware = |saved: &Saved| saved.state().contents.firmware.unwrap();
+    let first = firmware(&saved);
+    assert_eq!(first.boot_order, [2, 3]);
     // A VM that was restored can be saved again.
     for (byte, letter) in [(b'b', 'B'), (b'c', 'B')] {
         let restored = saved.restore(&[]);
@@ -749,6 +756,9 @@ fn a_guest_with_firmware_continues_and_restarts_without_the_image() {
         assert_eq!(restored.wait().0, Some(0));
         fs::remove_dir_all(saved.path()).unwrap();
         fs::rename(&next, saved.path()).unwrap();
+        // This guest does not use the configuration device. So all is as at the start, also the order
+        // of the disks, which the guest cannot show.
+        assert!(firmware(&saved) == first);
     }
     saved.restore(&[]).turn_off();
     saved.disks.clear();
@@ -780,6 +790,106 @@ fn another_way_to_start_is_refused() {
     // Nothing of this has changed the data.
     firmware.restore(&[]).turn_off();
     kernel.restore(&[]).turn_off();
+}
+
+/// A VM with a kernel can have one device more than one with firmware. Without --kernel, both look the
+/// same until the data are read.
+#[test]
+fn as_many_devices_as_possible_do_not_hide_that_the_kernel_is_missing() {
+    let kernel = Saved::new(&[false; 30]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    command.arg("restore").arg(kernel.path());
+    for (disk, _) in &kernel.disks {
+        command.arg("--disk").arg(disk);
+    }
+    kernel.is_refused(
+        &mut command,
+        "the saved VM was started with a kernel, but the arguments have none\ntivisor: hint: give \
+         the same --kernel,",
+    );
+    // With firmware, one of them is too many, and it is not ignored.
+    let firmware = Saved::with_firmware(&[false; 29]);
+    let last = &kernel.disks[29].0;
+    firmware.is_refused(
+        firmware.command().arg("--disk").arg(last),
+        "the saved VM has 29 disks and 0 network interfaces, but the arguments have 30 disks and 0 \
+         network interfaces\ntivisor: hint: give the same --disk",
+    );
+    firmware.restore(&[]).turn_off();
+}
+
+/// The arguments cannot change the devices that every VM has.
+#[test]
+fn a_difference_in_a_device_of_every_vm_is_not_blamed_on_the_arguments() {
+    let firmware = Saved::with_firmware(&[false]);
+    let kernel = Saved::new(&[false]);
+    for (saved, slot, is_fixed) in [
+        (&firmware, 0, true),
+        (&firmware, 1, true),
+        (&firmware, 2, false),
+        (&firmware, 31, true),
+        (&kernel, 0, true),
+        (&kernel, 1, true),
+        (&kernel, 2, false),
+    ] {
+        let path = saved.path().join("state");
+        let state = fs::read(&path).unwrap();
+        saved.change(|state| {
+            let functions = &mut state.contents.pci.functions;
+            let function = functions.iter_mut().find(|f| f.slot == slot).unwrap();
+            // The device ID.
+            function.registers[2] ^= 1;
+        });
+        let hint = match is_fixed {
+            true => "use the version of TiVisor that has saved the VM\n",
+            false => "give the same --disk, --read-only-disk and --nic, in the same order, as for",
+        };
+        let message = format!("the device in PCI slot {slot} is not the saved one: the device ID");
+        let errors = saved.is_refused(&mut saved.command(), &message);
+        assert!(
+            errors.contains(&format!("\ntivisor: hint: {hint}")),
+            "{errors}"
+        );
+        fs::write(&path, state).unwrap();
+    }
+}
+
+/// Another version of TiVisor could give the devices of every VM other places.
+#[test]
+fn other_places_of_the_devices_are_not_blamed_on_the_arguments() {
+    let saved = Saved::new(&[false]);
+    let path = saved.path().join("state");
+    let state = fs::read(&path).unwrap();
+    type Change = fn(&mut DeviceSlot);
+    let changes: [(Change, u8, &str); 2] = [
+        (
+            |device| device.kind = DeviceKind::VirtioDisk,
+            1,
+            "the saved VM has no device for random numbers in PCI slot 1",
+        ),
+        (
+            |device| device.slot = 3,
+            2,
+            "the saved VM has its devices in other PCI slots than the VMs of this command",
+        ),
+    ];
+    for (change, slot, message) in changes {
+        saved.change(|state| {
+            let contents = &mut state.contents;
+            let devices = &mut contents.configuration.devices;
+            let device = devices.iter_mut().find(|d| d.slot == slot).unwrap();
+            change(device);
+            // Both lists have to agree.
+            let functions = &mut contents.pci.functions;
+            functions.iter_mut().find(|f| f.slot == slot).unwrap().slot = device.slot;
+        });
+        let hint = "use the version of TiVisor that has saved the VM\n";
+        saved.is_refused(
+            &mut saved.command(),
+            &format!("{message}\ntivisor: hint: {hint}"),
+        );
+        fs::write(&path, &state).unwrap();
+    }
 }
 
 /// Another version of TiVisor can describe the VM in another way. The firmware must not read a mixture
