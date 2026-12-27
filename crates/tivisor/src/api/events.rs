@@ -185,7 +185,7 @@ impl Content {
                 "real_time_went_back",
                 None,
                 format!(
-                    "the clock of this host is {} s behind the time at which the VM was saved, so \
+                    "the clock of this host is {:.3} s behind the time at which the VM was saved, so \
                      the VM continues with the time of the save",
                     by.as_secs_f64()
                 ),

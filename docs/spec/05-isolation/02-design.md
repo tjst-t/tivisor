@@ -1,6 +1,6 @@
 # 隔離の設計
 
-[攻撃者と守るもの](01-threats.md)に対する設計。判断の一覧は 8 章に書く。**内側の隔離（2〜4 章）は実装した。** ただし、まだない機能のための例外（実行権の記録、装置の追加、保存と復元、直接割り当て）は、それぞれの機能と一緒に作る。外側の隔離（5 章）は、これから作る。実装は `isolation.rs`、`isolation/landlock.rs`、`seccomp.rs` にある。
+[攻撃者と守るもの](01-threats.md)に対する設計。判断の一覧は 8 章に書く。**内側の隔離（2〜4 章）は実装した。** ただし、まだない機能のための例外（実行権の記録、装置の追加、直接割り当て）は、それぞれの機能と一緒に作る。外側の隔離（5 章）は、これから作る。実装は `isolation.rs`、`isolation/landlock.rs`、`seccomp.rs` にある。
 
 ## 1. 全体の形
 
@@ -325,6 +325,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | 新しい権限 | `NoNewPrivileges=yes`、`CapabilityBoundingSet=`（空）、`RestrictNamespaces=yes` |
 | システムコール | `SystemCallFilter=` は広めにする。`seccomp` と `landlock_*` を許可しないと、内側の制限をかけられない |
 | 終了 | `TimeoutStopSec=90`（[管理 API の設計](../02-management-api/design.md)の 3.2）、`LimitCORE=0` |
+| 自動の再起動 | `Restart=no`。`tivisor restore` では、ほかの値にしない。同じ保存データからもう一度復元して、ディスクを壊し得る（[VMM のソケット](../02-management-api/02-vmm-socket.md)の 10.1） |
 
 - **CPU の上限は、プロセス全体にかける。** 装置、制御、API のスレッドも、ゲストの操作で CPU を使うためである（D-35 の運用の条件）。
 - `MemoryMax=` は、RAM の大きさに、VMM 自身が使う分を足した値にする。足す量は、実装のときに測って決める。

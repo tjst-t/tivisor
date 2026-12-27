@@ -38,7 +38,7 @@ use crate::nic::NicArgument;
 use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
 use crate::preparation::{self, ArgumentFile};
-use crate::saved_files::SavedFiles;
+use crate::saved_files::{self, SavedFiles};
 use crate::signals::EndSignals;
 
 mod end;
@@ -224,7 +224,7 @@ impl Arguments {
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             let bytes = argument.as_bytes();
-            if is_restore && !bytes.starts_with(b"--") {
+            if is_restore && !bytes.starts_with(b"-") {
                 if directory.replace(argument.clone()).is_some() {
                     return Err(format!("{argument:?} is a second directory"));
                 }
@@ -235,7 +235,10 @@ impl Arguments {
                 None => (bytes, None),
             };
             let Some(i) = NAMES.iter().position(|n| n.as_bytes() == name) else {
-                return Err(format!("unknown argument {argument:?}"));
+                return Err(match is_restore {
+                    true => saved_files::unknown_argument(argument),
+                    false => format!("unknown argument {argument:?}"),
+                });
             };
             let name = NAMES[i];
             match (is_restore, name) {
@@ -492,8 +495,8 @@ fn parse_serial_number(value: OsString) -> Result<SerialNumber, String> {
 #[derive(Debug, Clone, Copy)]
 struct Memory {
     bytes: u64,
-    /// The argument that can change it.
-    argument: &'static str,
+    /// What to do if this is not enough for a file.
+    advice: &'static str,
 }
 
 /// The files of the arguments, before they are opened.
@@ -563,9 +566,9 @@ fn read_into_ram(
 ) -> Result<Vec<u8>, String> {
     let limit = memory.bytes.min(LOW_RAM);
     let advice = if memory.bytes < LOW_RAM {
-        format!("check the file or increase {}", memory.argument)
+        memory.advice
     } else {
-        "check the file".into()
+        "check the file"
     };
     read(name, file, inherited, limit, |path| {
         format!(
@@ -839,7 +842,7 @@ fn create(
             .map_err(describe)?;
             Memory {
                 bytes: *memory,
-                argument: "--memory-mib",
+                advice: "check the file or increase --memory-mib",
             }
         }
         VmSource::Saved(saved) => {
@@ -847,7 +850,8 @@ fn create(
             ram_limit = Some(limit);
             Memory {
                 bytes: limit.bytes,
-                argument: "--max-memory-mib",
+                // This is only reported if the RAM of the VM is not larger than the limit.
+                advice: saved::KERNEL_ADVICE,
             }
         }
     };
@@ -856,9 +860,12 @@ fn create(
     let (disk_slots, nic_slots) = arguments
         .boot
         .assign_slots(files.disks.len(), arguments.nics.len());
-    let boot = files
+    let mut boot = files
         .boot
-        .read(&files.inherited, memory, disk_slots.clone())?;
+        .read(&files.inherited, memory, disk_slots.clone());
+    if arguments.saved().is_none() {
+        boot = Ok(boot?);
+    }
     let disks = arguments.disks.iter().zip(&files.disks);
     let disks = disks.map(|(disk, file)| disk.open(file));
     let disks = disks.collect::<Result<Vec<_>, _>>()?;
@@ -879,7 +886,7 @@ fn create(
     let (mut config, saved) = match &arguments.source {
         VmSource::New(vm) => {
             let topology = Topology::one_package(vm.cpus);
-            let mut config = Config::new(topology, vm.memory, boot, failure_timeout);
+            let mut config = Config::new(topology, vm.memory, boot?, failure_timeout);
             config.identity = vm.identity.clone();
             (config, None)
         }
@@ -888,6 +895,13 @@ fn create(
                 unreachable!("a saved VM has files and a limit");
             };
             let state = saved::read_state(files, limit, &disk_slots, &nic_slots)?;
+            // Only now, because a file that does not fit can mean that the limit is too small for the
+            // VM. The state tells that better, but nothing may look at it before the restrictions.
+            let boot = boot?;
+            // Before the restore, because its errors only have the slots.
+            for disk in saved::describe_disks(&disk_slots, &arguments.disks) {
+                messages.message(&disk);
+            }
             let configuration = &state.contents.configuration;
             let (topology, ram) = (configuration.topology, configuration.ram());
             lock(interruption).ram = ram;
@@ -1569,7 +1583,7 @@ mod tests {
         let files = BootFiles::Firmware(ArgumentFile::find(file.as_ref()).unwrap());
         let memory = Memory {
             bytes: 256 << 20,
-            argument: "--memory-mib",
+            advice: "increase --memory-mib",
         };
         let source = files.read(&[], memory, vec![2, 3, 4]);
         std::fs::remove_file(&file).unwrap();

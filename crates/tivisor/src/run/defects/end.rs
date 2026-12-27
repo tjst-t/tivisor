@@ -32,6 +32,8 @@ use super::*;
 
 /// The test below that is the process.
 const PROCESS: &str = "run::defects::end::process_that_ends";
+/// The same for a process that stops when it is restricted.
+const RESTRICTED: &str = "run::defects::end::process_that_is_restricted";
 /// The file with the name of the [`Moment`].
 const MOMENT: &str = "moment";
 /// If this is there, the process tells how long it waits for the reader of the output.
@@ -279,6 +281,10 @@ fn process_that_ends() {
         "BeforeDevicesWithDisk" => Some(&WAITS_BEFORE_DEVICES),
         "InDevice" | "InDeviceWithDisk" => Some(&WAITS_IN_DEVICE),
         "TooLate" => Some(&WAITS_TOO_LONG),
+        "TooLateAndMainStops" => {
+            STOP_BEFORE_REPORT.store(true, Ordering::SeqCst);
+            Some(&WAITS_TOO_LONG)
+        }
         _ => None,
     };
     if let Some(flag) = flag {
@@ -288,6 +294,39 @@ fn process_that_ends() {
     // Without a VM, nothing else takes time before the end.
     SLOW_REPLY.store(moment.starts_with("Creating"), Ordering::SeqCst);
     run_process(&directory);
+}
+
+#[test]
+#[ignore = "another test runs this"]
+fn process_that_is_restricted() {
+    if let Some(directory) = std::env::var_os(VARIABLE) {
+        STOP_BEFORE_VM.store(true, Ordering::SeqCst);
+        run_process(Path::new(&directory));
+    }
+}
+
+/// The saved data can come from an attacker, so nothing looks at them before (D-41). If something did,
+/// this process would end with an error instead of getting there.
+#[test]
+fn the_saved_state_is_not_looked_at_before_the_process_is_restricted() {
+    let files = Files::new("damaged-state", &boot::bzimage(Waits.code()));
+    fs::create_dir(files.0.join(SAVED)).unwrap();
+    for name in [crate::saved_files::STATE, crate::saved_files::RAM] {
+        files.add(&format!("{SAVED}/{name}"), b"damaged");
+    }
+    let (_directory, _socket) = add_socket(&files);
+    let (process, lines, errors) = files.start_test(RESTRICTED, false);
+    let result = try_wait_for(&lines, MARK.trim_end());
+    let lists = result.is_ok().then(|| {
+        let own = lists::number_of_lists(process::id(), None);
+        // The thread of the test has the first 15 bytes of its name.
+        let name = Some(&RESTRICTED[..15]);
+        lists::number_of_lists(process.0.id(), name) - own
+    });
+    drop(process);
+    let errors = errors.join().unwrap();
+    assert_eq!(result, Ok(()), "{errors}");
+    assert_eq!(lists, Some(1), "{errors}");
 }
 
 /// How long the guest of [`Moment::TooLate`] may be stopped after the start of the process. The host
@@ -531,6 +570,8 @@ enum Moment {
     InDeviceWithDisk,
     /// When the VM should continue, more time has passed than the guest may miss.
     TooLate,
+    /// The same, but the main thread stops before it tells that, so that a signal does it.
+    TooLateAndMainStops,
 }
 
 impl Moment {
@@ -544,6 +585,7 @@ impl Moment {
                 | InDevice
                 | InDeviceWithDisk
                 | TooLate
+                | TooLateAndMainStops
         )
     }
 
@@ -589,7 +631,7 @@ use Moment::{
     InDevice, InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared, PreparedWithDisk,
     ResetWithDisk, Resetting, Restored, Resuming, Running, RunningWithDisk, SaveHangs,
     SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, StoppingForSave, TooLate,
-    TurnedOff,
+    TooLateAndMainStops, TurnedOff,
 };
 use Step::{CancelJob, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel};
 
@@ -982,6 +1024,15 @@ const CASES: &[Case] = &[
         &[],
         1,
         "main",
+        &[NOT_RESTORED, NOTHING_CHANGED],
+    ),
+    // The thread for signals only has the text of the error, so it has no advice.
+    case(
+        TooLateAndMainStops,
+        Waits,
+        &[Signal(TERM, None)],
+        1,
+        "signals",
         &[NOT_RESTORED, NOTHING_CHANGED],
     ),
     // The guest has not continued, so it is not asked.
@@ -1434,6 +1485,10 @@ fn check_case(i: usize, case: &Case) {
         (Creating | CreatingAndMainIsFirst, _) => wait_for_status(&socket, r#""state":"creating""#),
         // If the process has already refused the data before this, that is not what this case is for.
         (TooLate, _) => wait_for_mark(),
+        (TooLateAndMainStops, _) => {
+            wait_for_mark();
+            wait_for_mark();
+        }
         // They end by themselves.
         _ if case.steps.is_empty() => {}
         (Resetting, _) | (_, PanicsMainAndStops | RestoredPanicsMainAndStops) => wait_for_mark(),
@@ -1575,6 +1630,8 @@ fn check_case(i: usize, case: &Case) {
     let errors = errors.take().unwrap().join().unwrap();
     assert_eq!(code, Some(case.code), "{name}: {errors}");
     assert!(!socket.exists(), "{name}: {errors}");
+    let beginnings = errors.matches("cannot restore the VM").count();
+    assert!(beginnings <= 1, "{name}: {errors}");
     let mut left: Vec<_> = errors.lines().collect();
     // Only one thread ends the process.
     let by = format!("tivisor: {FINISHES}{}", case.by);
@@ -1591,6 +1648,7 @@ fn check_case(i: usize, case: &Case) {
         "hint: ",
         "TiVisor runs as root",
         "2 MiB page",
+        "of the guest has --disk",
         "restored the saved VM",
         "the guest had been stopped for",
     ];

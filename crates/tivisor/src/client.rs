@@ -9,6 +9,7 @@ use std::time::Duration;
 use tivisor::api::client::{self, ClientError, Format, Identity, Operation};
 
 use crate::save_command;
+use crate::saved_files::unknown_argument;
 
 /// Exit code if nobody knows whether the request had an effect.
 pub const EXIT_UNKNOWN: u8 = 4;
@@ -101,6 +102,7 @@ impl Arguments {
                 }
                 b"--timeout-seconds" if is_save => ("--timeout-seconds", &mut timeout),
                 b"--request-id" if operation.is_some() => ("--request-id", &mut request_id),
+                _ if is_save => return Err(unknown_argument(argument)),
                 _ => return Err(format!("unknown argument {argument:?}")),
             };
             let value = value.or_else(|| arguments.next().map(OsString::as_os_str));
@@ -412,6 +414,11 @@ mod tests {
             ("reset", &["--api=a", "--request-id="], "use up to 64"),
             ("reset", &["--api=a", "--request-id=a b"], "use up to 64"),
             ("save", &["dir"], "--api is missing"),
+            (
+                "save",
+                &["--api=a", "-d"],
+                "unknown argument \"-d\"; write \"./-d\" if this is the directory",
+            ),
             (
                 "save",
                 &["--api=a"],

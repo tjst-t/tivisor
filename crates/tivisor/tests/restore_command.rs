@@ -657,6 +657,21 @@ fn the_ram_has_a_limit() {
         "the saved VM has 64 MiB of RAM, but --max-memory-mib allows only 63 MiB\n\
          tivisor: hint: increase --max-memory-mib\n",
     );
+    // The kernel is read before anything looks at the state, but its error would not tell how much
+    // the VM needs.
+    let kernel = File::options().write(true).open(saved.kernel()).unwrap();
+    let small = kernel.metadata().unwrap().len();
+    kernel.set_len(80 << 20).unwrap();
+    saved.is_refused(
+        saved.command().arg("--max-memory-mib=63"),
+        "the saved VM has 64 MiB of RAM, but --max-memory-mib allows only 63 MiB\n",
+    );
+    // A larger limit does not help here, and restore has no argument for the size of the RAM.
+    let advice = "; use the kernel and the initramfs of the saved VM\n";
+    let errors = saved.is_refused(saved.command().arg("--max-memory-mib=64"), advice);
+    assert!(errors.contains("does not fit into the 64 MiB"), "{errors}");
+    assert!(!errors.contains("-memory-mib"), "{errors}");
+    kernel.set_len(small).unwrap();
     saved.restore(&["--max-memory-mib=64"]).turn_off();
     // More than any host has.
     saved.change(|state| {
@@ -682,7 +697,7 @@ fn other_devices_are_refused() {
     for (arguments, message) in [
         (
             &[("--disk", first)][..],
-            "the saved VM has 2 disks and 0 network interfaces, but the arguments have 1 disks and 0 \
+            "the saved VM has 2 disks and 0 network interfaces, but the arguments have 1 disk and 0 \
              network interfaces\ntivisor: hint: give the same --disk",
         ),
         (
@@ -699,9 +714,12 @@ fn other_devices_are_refused() {
         ),
         (
             &[("--read-only-disk", second), ("--disk", first)],
-            "PCI slot 2",
+            "device in PCI slot 2: the access of the disk differs: it was writable when",
         ),
-        (&[("--disk", first), ("--disk", second)], "PCI slot 3"),
+        (
+            &[("--disk", first), ("--disk", second)],
+            "device in PCI slot 3: the access of the disk differs: it was read-only when",
+        ),
     ] {
         // The kernel has no size that a disk can have.
         let file = File::options().write(true).open(saved.kernel()).unwrap();
@@ -715,11 +733,44 @@ fn other_devices_are_refused() {
         "it was 8192 bytes when the VM was saved, and is 16384 bytes now",
     );
     file.set_len(DISK as u64).unwrap();
+    // The file is small, but its header asks for more RAM than the VM has.
+    let mut image = boot::bzimage(echo());
+    image[0x260..0x264].copy_from_slice(&(64_u32 << 20).to_le_bytes());
+    fs::write(saved.kernel(), image).unwrap();
+    let advice = "\ntivisor: hint: use the kernel and the initramfs of the saved VM\n";
+    let errors = saved.is_refused(&mut saved.command(), advice);
+    assert!(
+        errors.contains("the kernel needs 0x4000000 bytes"),
+        "{errors}"
+    );
     // The next reset needs it, so this is found now.
     fs::write(saved.kernel(), b"no kernel").unwrap();
     saved.is_refused(&mut saved.command(), "hint: --kernel needs a bzImage");
     fs::remove_file(saved.kernel()).unwrap();
     saved.is_refused(&mut saved.command(), "cannot read --kernel");
+}
+
+/// Nothing can find out that two disks of the same size have changed places, but the user can see it.
+#[test]
+fn the_user_sees_which_disk_is_in_which_slot() {
+    let saved = Saved::new(&[false, false, true]);
+    let mut command = saved.command_without_disks();
+    for (name, disk) in [("--disk", 1), ("--disk", 0), ("--read-only-disk", 2)] {
+        command.arg(name).arg(&saved.disks[disk].0);
+    }
+    let errors = Restored::start(&saved, &mut command).turn_off();
+    let line = |slot, name, disk: usize| {
+        let path = &saved.disks[disk].0;
+        format!("tivisor: PCI slot {slot} of the guest has {name} {path:?}\n")
+    };
+    let expected = [
+        line(2, "--disk", 1),
+        line(3, "--disk", 0),
+        line(4, "--read-only-disk", 2),
+    ]
+    .concat();
+    let (before, _) = errors.split_once("tivisor: restored the saved VM").unwrap();
+    assert!(before.contains(&expected), "{errors}");
 }
 
 fn now() -> u64 {
@@ -769,7 +820,7 @@ fn the_user_decides_about_the_time() {
 
     set(300, 301);
     let mut command = saved.command();
-    let message = " s have passed since the VM was saved, and it had already been stopped for 301 s \
+    let message = " s have passed since the VM was saved, and it had already been stopped for 301.000 s \
                    then, but its guest may only miss 600 s in total\ntivisor: hint: check that";
     let errors = saved.is_refused(command.arg("--time=real"), message);
     let passed = number_before(&errors, " s have passed since");
@@ -922,6 +973,14 @@ fn wrong_arguments_are_explained() {
             "--max-memory-mib sets a limit",
         ),
         (&["d", "--firmware=f"], "restore has no --firmware"),
+        (
+            &["-d", "--kernel=k"],
+            "unknown argument \"-d\"; write \"./-d\" if this is the directory",
+        ),
+        (
+            &["d", "--kernel=k", "--cpu=1"],
+            "unknown argument \"--cpu=1\"",
+        ),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
         let output = command.arg("restore").args(arguments).output().unwrap();

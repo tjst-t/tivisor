@@ -276,12 +276,12 @@ fn each_error_says_what_is_wrong() {
         (ClockError::TooLarge("kvmclock"), "kvmclock is too large"),
         (
             ClockError::TooLong {
-                passed: Duration::from_millis(400_001),
+                passed: Duration::from_nanos(400_001_234_567),
                 stopped: Duration::from_secs(200),
                 max: Duration::from_secs(600),
             },
             "400.001 s have passed since the VM was saved, and it had already been stopped for \
-             200 s then, but its guest may only miss 600 s in total",
+             200.000 s then, but its guest may only miss 600 s in total",
         ),
         (
             ClockError::WrongFrequency { vm: 10, saved: 20 },

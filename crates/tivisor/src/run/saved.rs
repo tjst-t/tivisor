@@ -14,7 +14,7 @@ use tivisor::saved::{Configuration, DeviceKind, RamFileError, SavedState};
 use tivisor::vm::{RamAllocation, VmError};
 use tivisor::vmgenid::OnRestore;
 
-use super::{RNG_SLOT, number};
+use super::{DiskArgument, RNG_SLOT, number};
 use crate::saved_files::{STATE, SavedFiles};
 
 /// How [`MachineError::NotRestored`] begins. The messages here have the same beginning, so it is
@@ -183,6 +183,8 @@ pub(super) fn read_state(
     disk_slots: &[u8],
     nic_slots: &[u8],
 ) -> Result<SavedState, String> {
+    #[cfg(test)]
+    super::defects::before_state();
     let state = SavedState::read_from_file(&files.state)
         .map_err(|e| format!("the file {STATE:?} of the saved VM is not usable: {e}"))?;
     let configuration = &state.contents.configuration;
@@ -216,7 +218,14 @@ fn check_devices(
         let of = |kind| devices.iter().filter(|&&(_, k)| k == kind).count();
         (of(DeviceKind::VirtioDisk), of(DeviceKind::VirtioNic))
     };
-    let text = |(disks, nics)| format!("{disks} disks and {nics} network interfaces");
+    let plural = |count, name: &str| match count {
+        1 => format!("1 {name}"),
+        _ => format!("{count} {name}s"),
+    };
+    let text = |(disks, nics)| {
+        let nics = plural(nics, "network interface");
+        format!("{} and {nics}", plural(disks, "disk"))
+    };
     let [saved, given] = [&saved, &given].map(|devices| count(devices));
     if saved == given {
         return Err(
@@ -230,6 +239,23 @@ fn check_devices(
     ))
 }
 
+/// Which file each disk of the guest gets. The saved data only have the sizes, so nothing else can
+/// show the user that two disks of the same size have changed places.
+pub(super) fn describe_disks<'a>(
+    slots: &'a [u8],
+    disks: &'a [DiskArgument],
+) -> impl Iterator<Item = String> + 'a {
+    slots.iter().zip(disks).map(|(slot, disk)| {
+        let name = match disk.read_only {
+            true => "--read-only-disk",
+            false => "--disk",
+        };
+        format!("PCI slot {slot} of the guest has {name} {:?}", disk.path)
+    })
+}
+
+/// If the kernel needs more RAM than the saved VM has.
+pub(super) const KERNEL_ADVICE: &str = "use the kernel and the initramfs of the saved VM";
 const DEVICES_ADVICE: &str = "give the same --disk, --read-only-disk and --nic, in the same order, \
                               as for the saved VM";
 
@@ -251,7 +277,7 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
     let error = match error {
         MachineError::Boot(
             BootError::KernelDoesNotFit { .. } | BootError::InitramfsTooLarge { .. },
-        ) => return Some("use the kernel and the initramfs of the saved VM"),
+        ) => return Some(KERNEL_ADVICE),
         MachineError::NotRestored(error) => error,
         // The rest is about the kernel, and does not depend on where the VM comes from.
         _ => return super::advice(error, allocation),

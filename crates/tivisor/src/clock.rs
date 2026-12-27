@@ -137,7 +137,7 @@ impl fmt::Display for ClockError {
                 max,
             } => write!(
                 f,
-                "{} s have passed since the VM was saved, and it had already been stopped for {} s \
+                "{:.3} s have passed since the VM was saved, and it had already been stopped for {:.3} s \
                  then, but its guest may only miss {} s in total",
                 passed.as_secs_f64(),
                 stopped.as_secs_f64(),

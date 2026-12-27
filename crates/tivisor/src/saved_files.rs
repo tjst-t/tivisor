@@ -3,8 +3,10 @@
 //! This is the only place where the commands agree about the names. The formats of the files are in
 //! `docs/spec/01-vm-execution/04-saved-state.md`.
 
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::path::Path;
 
 use crate::preparation::{ArgumentFile, FoundFile};
 
@@ -15,6 +17,13 @@ pub use new::NewFiles;
 pub const STATE: &str = "state";
 /// The RAM.
 pub const RAM: &str = "ram";
+
+/// The error for an argument that begins with `-` and has no meaning. It is not taken for a directory,
+/// because it is usually a mistake.
+pub fn unknown_argument(argument: &OsStr) -> String {
+    let path = Path::new(".").join(argument);
+    format!("unknown argument {argument:?}; write {path:?} if this is the directory")
+}
 
 /// The files, open for reading.
 #[derive(Debug)]

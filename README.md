@@ -174,7 +174,7 @@ target/release/tivisor restore saved-vm \
 
 The number of vCPUs, the size of the RAM, the UUID and the serial number come from the saved VM. Everything that is outside the VM has to be given again:
 
-- **Disks and network interfaces:** the same `--disk`, `--read-only-disk` and `--nic`, in the same order. `tivisor restore` refuses another number, size, MAC address or MTU. **It cannot see whether the content of a disk is the one of the moment of the save.** With any other content, the guest destroys its file system, because it still knows the old one.
+- **Disks and network interfaces:** the same `--disk`, `--read-only-disk` and `--nic`, in the same order. `tivisor restore` refuses another number, size, MAC address or MTU. **It cannot see whether the content of a disk is the one of the moment of the save.** With any other content, the guest destroys its file system, because it still knows the old one. **It also cannot find out that two disks of the same size have changed places,** and this does the same damage. So it prints which file each disk of the guest gets, for example `PCI slot 2 of the guest has --disk "disk.raw"`, before the guest runs. It does not wait for an answer, so check the order before you start it. The first disk is in slot 2, and the order has to be the one of the saved VM.
 - **Kernel, initramfs and command line:** the same as for the saved VM. The guest does not need them until its next restart, and `tivisor restore` does not compare them.
 - `--memory-allocation`, `--api` and `--isolation` work as for `tivisor run`. So do signals, the console and everything else above.
 
@@ -200,6 +200,8 @@ The number of vCPUs, the size of the RAM, the UUID and the serial number come fr
 | 3 | The VM may have run, and could not continue. **Do not restore the same data again:** the disks may have changed since then |
 
 All others are the same as for `tivisor run`. **If it ends with anything but 1 or 2, do not use the data again.** This includes an end without a message, for example when the host has too little memory and kills the process (a shell shows 137). It stays so if a later attempt with the same data ends with 1, because that is only about the later attempt.
+
+**Do not let anything start `tivisor restore` again automatically,** for example `Restart=on-failure` or `Restart=always` of systemd, or the restart policy of a container. The second start would continue from the same data with disks that the first one has changed, and destroy the file systems of the guest.
 
 ## Starting from a disk with UEFI
 

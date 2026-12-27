@@ -84,6 +84,7 @@ static SLOW_REPLY: AtomicBool = AtomicBool::new(false);
 static REPORTS_PATIENCE: AtomicBool = AtomicBool::new(false);
 static SHORT_POWER_OFF: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_VM: AtomicBool = AtomicBool::new(false);
+static IS_RESTRICTED: AtomicBool = AtomicBool::new(false);
 
 fn print_mark() {
     let _ = io::stdout().write_all(MARK.as_bytes());
@@ -201,12 +202,20 @@ pub(super) fn is_patient() -> bool {
 /// Everything in the process is restricted now. Ends the process with SIGSYS as soon as it opens a
 /// file, or stops, if its test wants that.
 pub(super) fn before_vm() {
+    IS_RESTRICTED.store(true, Ordering::SeqCst);
     if STOP_BEFORE_VM.load(Ordering::SeqCst) {
         stop();
     }
     if FORBIDS_FILES.load(Ordering::SeqCst) {
         no_files::forbid();
     }
+}
+
+/// Called before the state of a saved VM is read. Also finds code that reads it too early, but
+/// reports the error later.
+pub(super) fn before_state() {
+    let is_restricted = IS_RESTRICTED.load(Ordering::SeqCst);
+    assert!(is_restricted, "the state is read before the restrictions");
 }
 
 struct StopIfPanicking;

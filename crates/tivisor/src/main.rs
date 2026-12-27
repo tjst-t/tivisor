@@ -109,7 +109,9 @@ Arguments of restore, which begin with a directory:
   --disk FILE, --read-only-disk FILE, --nic NAME,MAC
                       As for run. There must be as many as in the saved VM, in the same order,
                       and with the same sizes and addresses. The content of the disks has to be
-                      the one of the moment of the save, which restore cannot check.
+                      the one of the moment of the save, which restore cannot check. It also cannot
+                      find out that two disks of the same size have changed places, so it prints
+                      which file is in which PCI slot, but it does not wait for an answer.
   --memory-allocation, --api, --isolation
                       As for run
   --max-memory-mib N  Refuse a VM with more RAM (optional). Without it, the limit is what the host
@@ -220,7 +222,8 @@ Exit codes of run and restore:
          call; this is a defect of tivisor or an attack. If it is a defect, --isolation off
          avoids it until there is a new version.
 If restore ends with anything but 1 or 2, also because of SIGKILL, do not restore the same saved data
-again: the disks may have changed. This stays so if a later attempt ends with 1.
+again: the disks may have changed. This stays so if a later attempt ends with 1. So do not let
+anything start restore again automatically, for example Restart=on-failure of systemd.
 
 Exit codes of the commands for a running VM:
   0  The status or the last event was printed, or the VM does what it was asked for

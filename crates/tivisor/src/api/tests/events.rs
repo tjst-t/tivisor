@@ -306,11 +306,11 @@ fn every_event_of_the_vm_has_a_name() {
         ),
         (
             Event::RealTimeWentBack {
-                by: Duration::from_millis(1500),
+                by: Duration::from_nanos(1_500_234_567),
             },
             "real_time_went_back",
             None,
-            "the clock of this host is 1.5 s behind the time at which the VM was saved, so the VM \
+            "the clock of this host is 1.500 s behind the time at which the VM was saved, so the VM \
              continues with the time of the save",
         ),
         (
