@@ -677,21 +677,33 @@ pub(super) fn wait_for_save(jobs: &Jobs) {
     jobs.wait(timeout);
 }
 
-/// Writes that the VM is in use, unless it is decided already how the process ends. The error is a
-/// message for the user.
-pub(super) fn begin_record(interruption: &Mutex<Interruption>, ready: Ready) -> Result<(), String> {
+/// Writes that the VM is in use, unless it is decided already how the process ends. If somebody has
+/// asked for the end, this writes nothing either, and the VM does not run. The error is a message for
+/// the user.
+pub(super) fn begin_record(
+    interruption: &Mutex<Interruption>,
+    ready: Ready,
+    messages: &Output,
+) -> Result<(), String> {
     let ownership = {
         let interruption = lock(interruption);
         if interruption.is_over() {
             // Nobody waits for the record any more.
             return Err("the process ends".into());
         }
+        if interruption.cause.is_some() {
+            if let Some(machine) = &interruption.machine {
+                // Whoever has set the cause has done this too, and nothing takes it back.
+                machine.end();
+            }
+            return Ok(());
+        }
         interruption.ownership.announce(&ready);
         interruption.ownership.clone()
     };
     #[cfg(test)]
     super::defects::before_record(interruption);
-    ownership.begin(ready)
+    ownership.begin(ready, messages)
 }
 
 /// The last steps of the process, after it was decided how it ends: sends the replies that clients

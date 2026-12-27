@@ -405,6 +405,8 @@ impl Kernel {
 impl Drop for Kernel {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+        // Most tests have none.
+        let _ = fs::remove_dir_all(self.0.with_extension(RECORD));
     }
 }
 
@@ -548,7 +550,6 @@ fn a_vcpu_that_does_not_end_does_not_change_that_the_power_is_off() {
     let store = FileStore::open(&record).unwrap();
     let contents = store.read().unwrap().unwrap().contents().clone();
     assert_eq!(contents.usage, Usage::InUse);
-    fs::remove_dir_all(record).unwrap();
 }
 
 /// Nobody reads the messages, so the message of the panic has to wait. That must not delay

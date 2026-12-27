@@ -1792,6 +1792,8 @@ fn a_restored_vm_does_not_continue_if_it_should_end_while_the_record_changes() {
             end_in_record(&name, moment, true, if by_signal { 143 } else { 0 }, end);
         }
     }
+    let end = |process: &Process, _: &Path| send(process, TERM);
+    end_in_record("asked-in-record-new", "AskedInRecord", false, 143, end);
 }
 
 /// Ends the process while the record gets its new content. It has to be as before then.
@@ -1806,7 +1808,15 @@ fn end_in_record(
     let files = Files::new(name, &boot::bzimage(Waits.code()));
     files.add(MOMENT, moment.as_bytes());
     let saved = is_restored.then(|| save_vm(&files.0, Waits));
-    let before = create_record(&files.0.join(RECORD), saved);
+    let mut before = create_record(&files.0.join(RECORD), saved);
+    if !is_restored {
+        // Otherwise, the record would look the same if the VM had run and had ended.
+        before.usage = Usage::InUse;
+        let store = FileStore::open(&files.0.join(RECORD)).unwrap();
+        let old = store.read().unwrap().unwrap();
+        let record = Record::new(before.clone()).unwrap();
+        store.replace(Some(old.revision()), &record).unwrap();
+    }
     let (_directory, socket) = add_socket(&files);
     let (mut process, lines, errors) = files.start_test(PROCESS, false);
     let resuming = moment.starts_with("Resumed").then(|| {

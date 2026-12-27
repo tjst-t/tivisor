@@ -1407,14 +1407,15 @@ fn run_vm(
     let ready = match ready {
         Some(ready) if arguments.saved().is_some() => {
             let interruption = Arc::clone(interruption);
-            machine.before_continuing(move || end::begin_record(&interruption, ready));
+            let messages = messages.clone();
+            machine.before_continuing(move || end::begin_record(&interruption, ready, &messages));
             None
         }
         ready => ready,
     };
     // Everything else that can fail before the VM runs is done.
     if let Some(ready) = ready
-        && let Err(e) = end::begin_record(interruption, ready)
+        && let Err(e) = end::begin_record(interruption, ready, messages)
     {
         let mut interruption = lock(interruption);
         if !interruption.is_over() {
@@ -1443,9 +1444,7 @@ fn run_vm(
         match &result {
             Ok(_) => match interruption.last_state(&handle) {
                 // The disks and the saved data are as before.
-                None if interruption.is_restored && !handle.has_continued() => {
-                    ownership::End::NotRun
-                }
+                None if !handle.has_continued() => ownership::End::NotRun,
                 saved => ownership::End::Stopped(saved),
             },
             Err(_) if handle.has_powered_off() => ownership::End::Incomplete,

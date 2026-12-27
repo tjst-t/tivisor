@@ -292,7 +292,7 @@ impl Ready {
     }
 
     /// Writes that the VM is in use. The error is a message for the user.
-    pub(super) fn begin(self) -> Result<InUse, String> {
+    fn begin(self, messages: &Output) -> Result<InUse, String> {
         let Self {
             path,
             store,
@@ -309,7 +309,9 @@ impl Ready {
                 started,
             }),
             Err(e @ OwnershipError::Unknown(_)) => {
-                Err(format!("--ownership {path:?}: {e}\nhint: {IN_USE}"))
+                // At once, because nobody reports the error if a signal ends the process now.
+                warn(&path, &e, messages);
+                Err(format!("--ownership {path:?}: {e}"))
             }
             Err(e) => {
                 let error = format!("--ownership {path:?}: {e}");
@@ -445,9 +447,9 @@ impl Ownership {
     }
 
     /// See [`Ready::begin`]. [`Self::announce`] comes first.
-    pub(super) fn begin(&self, ready: Ready) -> Result<(), String> {
+    pub(super) fn begin(&self, ready: Ready, messages: &Output) -> Result<(), String> {
         assert!(self.is_in_use(), "it was not announced");
-        match ready.begin() {
+        match ready.begin(messages) {
             Ok(in_use) => {
                 self.set(Stage::Running(in_use));
                 Ok(())
@@ -594,6 +596,7 @@ mod tests {
 
     use tivisor::ownership::{Contents, Owner, Record, RecordStore, Usage};
 
+    use super::super::end::{self, Cause, Interruption, Outcome};
     use super::*;
     use crate::output::{Format, Line};
 
@@ -602,6 +605,17 @@ mod tests {
 
     impl Vm {
         fn new(name: &str) -> Self {
+            let (vm, ready) = Self::prepared(name);
+            assert!(!vm.1.is_in_use());
+            vm.1.announce(&ready);
+            assert!(vm.1.is_in_use());
+            vm.1.begin(ready, &vm.2).unwrap();
+            vm.is(Usage::InUse, true);
+            vm
+        }
+
+        /// It does not use its record yet.
+        fn prepared(name: &str) -> (Self, Ready) {
             let name = format!("tivisor-ownership-{}-{name}", std::process::id());
             let path = std::env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();
@@ -624,14 +638,7 @@ mod tests {
             let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
             let arguments = Arguments::for_test(path.clone()).unwrap();
             let ready = arguments.open().unwrap().prepare(None, &messages).unwrap();
-            let ownership = Ownership::default();
-            assert!(!ownership.is_in_use());
-            ownership.announce(&ready);
-            assert!(ownership.is_in_use());
-            ownership.begin(ready).unwrap();
-            let vm = Self(path, ownership, messages);
-            vm.is(Usage::InUse, true);
-            vm
+            (Self(path, Ownership::default(), messages), ready)
         }
 
         /// What another process finds.
@@ -647,6 +654,25 @@ mod tests {
     impl Drop for Vm {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The VM does not run, so its saved data must stay as useful as they are.
+    #[test]
+    fn a_vm_that_has_to_end_does_not_use_its_record() {
+        for is_decided in [true, false] {
+            let (vm, ready) = Vm::prepared(&format!("ends-{is_decided}"));
+            let before = fs::read(vm.0.join("record")).unwrap();
+            let mut interruption = Interruption::default();
+            interruption.ownership = vm.1.clone();
+            interruption.cause = Some(Cause::Signal(libc::SIGTERM));
+            if is_decided {
+                interruption.decide(Outcome::not_created("a test"));
+            }
+            let result = end::begin_record(&Mutex::new(interruption), ready, &vm.2);
+            assert_eq!(result.is_err(), is_decided);
+            assert_eq!(fs::read(vm.0.join("record")).unwrap(), before);
+            assert!(!vm.1.is_in_use());
         }
     }
 
