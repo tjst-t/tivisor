@@ -281,8 +281,17 @@ fn busy_machine(choice: &Arc<Choice>) -> (Machine, Ram, Receiver<Event>) {
 /// The same with another device in slot 5, which has a BAR of 4 KiB.
 pub(super) fn busy_machine_with(
     choice: &Arc<Choice>,
-    mut create: impl FnMut(&Vm) -> Arc<dyn PciFunction> + Send + 'static,
+    create: impl FnMut(&Vm) -> Arc<dyn PciFunction> + Send + 'static,
 ) -> (Machine, Ram, Receiver<Event>) {
+    let (config, ram, events) = busy_config(choice, create);
+    let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    (machine, ram, events)
+}
+
+pub(super) fn busy_config(
+    choice: &Arc<Choice>,
+    mut create: impl FnMut(&Vm) -> Arc<dyn PciFunction> + Send + 'static,
+) -> (Config, Ram, Receiver<Event>) {
     let mut config = config(&image_with(first()), b"");
     config.ram_allocation = RamAllocation::OnDemand;
     config.topology = Topology::one_package(VCPUS as u32);
@@ -302,8 +311,7 @@ pub(super) fn busy_machine_with(
         root.add(5, create(vm))?;
         Ok(())
     });
-    let machine = Machine::new(Host::open().unwrap(), config).unwrap();
-    (machine, ram, events)
+    (config, ram, events)
 }
 
 pub(super) fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
@@ -942,6 +950,8 @@ fn a_resume_succeeds_only_if_a_vm_runs_afterwards() {
             }
         };
         let for_hook = handle.clone();
+        // From now, because the machine can forget them before they have to end.
+        let vcpus = handle.0.lock().announced_vcpus().cloned().unwrap();
         let is_reset = matches!(what, What::Reset);
         hook::set(Point::Resumed, move || {
             wait_until("the VM ends", || {
@@ -950,9 +960,7 @@ fn a_resume_succeeds_only_if_a_vm_runs_afterwards() {
                 } else {
                     // The result can be known before the vCPUs have to end. If all of them run in
                     // between, the resume is a success.
-                    let state = for_hook.0.lock();
-                    let vcpus = state.announced_vcpus();
-                    state.known_result().is_some() && vcpus.is_none_or(ThreadsHandle::is_ending)
+                    for_hook.result().is_some() && vcpus.is_ending()
                 }
             });
         });
@@ -980,6 +988,87 @@ fn an_end_interrupts_a_resume_before_the_machine_has_a_result() {
     assert_eq!(handle.result(), None);
     go.send(()).unwrap();
     ended(&result);
+}
+
+/// A function whose I/O goes on after the VM has ended, as long as somebody keeps the list.
+struct Endless {
+    function: Function,
+    io: Arc<Mutex<Vec<IoCompletion>>>,
+}
+
+impl PciFunction for Endless {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.function.config_read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.function.config_write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        self.function.decoding()
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        self.io.lock().unwrap().push(io);
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+    fn resume(&self, _: &mut SlowOperations) {}
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
+}
+
+/// The receiver of the event about I/O that does not end takes long. The machine has no result and
+/// has not failed yet, but it is decided that no VM follows.
+#[test]
+fn a_slow_receiver_of_events_does_not_hide_that_no_vm_can_follow() {
+    for failure_timeout in [Duration::ZERO, Duration::MAX] {
+        let io = Arc::new(Mutex::new(Vec::new()));
+        let for_device = Arc::clone(&io);
+        let (mut config, _, _) = busy_config(&Choice::new(false), move |_| {
+            Arc::new(Endless {
+                function: Function::new(),
+                io: Arc::clone(&for_device),
+            })
+        });
+        let (sender, is_reported) = channel();
+        let (go, wait) = channel::<()>();
+        config.on_event = Box::new(move |_, event| {
+            if event == (Event::IoNotFinished { slot: 5 }) {
+                let _ = sender.send(());
+                let _ = wait.recv();
+            }
+        });
+        config.failure_timeout = failure_timeout;
+        let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        machine.leave_timeout = Duration::from_millis(1);
+        let handle = machine.handle();
+        let result = run(machine);
+        wait_until("the machine runs", || handle.has_started());
+        handle.pause(TIMEOUT).unwrap();
+        let for_hook = handle.clone();
+        hook::set(Point::Resumed, move || {
+            for_hook.reset().unwrap();
+            is_reported.recv_timeout(TIMEOUT).unwrap();
+        });
+        let resumed = handle.resume(TIMEOUT);
+        assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
+        assert_eq!(handle.result(), None);
+        assert_eq!(handle.state(), VmState::Running);
+        drop(go);
+        let is_io = |error: &str| error.contains("PCI slots [5]");
+        if failure_timeout.is_zero() {
+            let error = result.recv_timeout(TIMEOUT).unwrap().unwrap_err();
+            assert!(is_io(&error.to_string()), "{error}");
+            continue;
+        }
+        wait_until("the VM has failed", || handle.state() == VmState::Failed);
+        assert!(is_io(&handle.result().unwrap().unwrap_err()));
+        // From now on, the phase tells it.
+        assert!(!handle.0.lock().next_vm_failed);
+        assert!(handle.end());
+        let _ = result.recv_timeout(TIMEOUT).expect("the machine ends");
+    }
 }
 
 /// A function that keeps the control thread when the guest moves it.

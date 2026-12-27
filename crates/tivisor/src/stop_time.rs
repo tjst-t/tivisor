@@ -20,8 +20,8 @@ const SHORTEST_RUN: Duration = Duration::from_secs(1);
 /// Every access of the guest to a device changes this, so it uses no lock. Only the thread of the
 /// vCPU writes it. Another thread that reads it at the same time can find that the vCPU was outside
 /// for longer than it was, but not for less. The order of the reads and writes ensures that. Only if
-/// the host lets the thread wait between the end of `KVM_RUN` and [`Self::leave_guest`], the vCPU
-/// seems to be inside, as if it had to wait there.
+/// the host lets the thread wait between [`Self::enter_guest`] and the start of `KVM_RUN`, or between
+/// its end and [`Self::leave_guest`], the vCPU seems to be inside, as if it had to wait there.
 ///
 /// While `counts` is true, all times are exact: errors of many short accesses would add up. After
 /// that, only the last access matters, and the coarse clock of the host is enough. It needs no
@@ -112,13 +112,23 @@ impl Outside {
 
     /// What the vCPU has done since [`Self::begin`], which it has called.
     pub(crate) fn run(&self) -> Run {
+        self.run_with(|| ())
+    }
+
+    /// The same, but calls `wait` after each look at something that the vCPU can change, or at the
+    /// clock. A test can let the vCPU do something there.
+    #[inline]
+    fn run_with(&self, mut wait: impl FnMut()) -> Run {
         // First. If this thread has to wait after it, the vCPU can leave or enter `KVM_RUN` meanwhile,
         // and that must not count as a time inside.
         let now = host_clock(libc::CLOCK_MONOTONIC);
+        wait();
         // Before `lost`. If the vCPU enters `KVM_RUN` between the two, its time outside is in both.
         // In the other order, it would be in none.
         let since = self.since.load(Ordering::Acquire);
+        wait();
         let lost = self.lost.load(Ordering::Acquire);
+        wait();
         let outside = match since {
             0 => 0,
             since => now.saturating_sub(since),
@@ -171,9 +181,9 @@ impl Run {
 /// `KVM_RUN` for [`SHORTEST_RUN`] since the last pause.
 ///
 /// The time can be too long. It is too short in two cases only (S-T3): if the host gave the vCPUs no
-/// CPU although they were in `KVM_RUN` or had just left it, and if a device has kept a vCPU for long
-/// after that second, but does not any more when the stop begins. A device can do that without any
-/// stop too, and then nothing counts it.
+/// CPU although they were in `KVM_RUN`, were about to enter it or had just left it, and if a device
+/// has kept a vCPU for long after that second, but does not any more when the stop begins. A device
+/// can do that without any stop too, and then nothing counts it.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct StopTime {
     /// The part before `since`.
@@ -489,6 +499,57 @@ mod tests {
             assert!(has_run(), "{round}");
             outside.leave_guest();
             assert!(has_run(), "{round}");
+        }
+    }
+
+    /// The thread that looks has to wait, and the vCPU enters or leaves `KVM_RUN` meanwhile. Its time
+    /// outside must not count as inside, wherever the wait is.
+    #[test]
+    fn a_wait_during_a_look_at_a_vcpu_adds_no_time_inside() {
+        const STEP: Duration = Duration::from_millis(20);
+        for (is_inside, wait, changes) in [false, true]
+            .into_iter()
+            .flat_map(|is_inside| (0..3).map(move |wait| (is_inside, wait)))
+            .flat_map(|(is_inside, wait)| (1..4).map(move |changes| (is_inside, wait, changes)))
+        {
+            let outside = Outside::default();
+            outside.begin();
+            // Longer than all that comes later, so that it is noticed if it counts as inside.
+            std::thread::sleep(STEP * 5);
+            // When it has entered, and an upper bound of the time that it was inside before.
+            let mut entered = None;
+            let mut most = Duration::ZERO;
+            let mut change = || {
+                entered = match entered {
+                    None => {
+                        let now = Instant::now();
+                        outside.enter_guest();
+                        Some(now)
+                    }
+                    Some(entered) => {
+                        outside.leave_guest();
+                        most += Instant::elapsed(&entered);
+                        None
+                    }
+                };
+                std::thread::sleep(STEP);
+            };
+            if is_inside {
+                change();
+            }
+            let mut waits = 0;
+            let run = outside.run_with(|| {
+                if waits == wait {
+                    (0..changes).for_each(|_| change());
+                }
+                waits += 1;
+            });
+            assert_eq!(waits, 3);
+            most += entered.map_or(Duration::ZERO, |entered| entered.elapsed());
+            assert!(
+                run.inside <= most,
+                "{is_inside} {wait} {changes}: {run:?} {most:?}"
+            );
         }
     }
 

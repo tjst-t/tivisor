@@ -791,6 +791,10 @@ struct State {
     /// Whether [`Machine::run`] returns soon, whatever is asked for. It can still need long to
     /// free the RAM.
     over: bool,
+    /// Whether it is decided that no VM follows the last one, because something of that is left. This
+    /// is true only until `over` or the phase tells it: the receiver of the event about it can take
+    /// long.
+    next_vm_failed: bool,
     /// Whether nobody can reset a VM that has failed, because [`Machine::run`] returns then.
     failures_are_final: bool,
     reset: bool,
@@ -1002,6 +1006,7 @@ impl Shared {
                 phase,
                 end: false,
                 over: false,
+                next_vm_failed: false,
                 failures_are_final: false,
                 reset: false,
                 resets: 0,
@@ -1397,6 +1402,16 @@ impl<'a> Operation<'a> {
         state.is_last() || state.runs != self.runs
     }
 
+    /// The error if a VM that was allowed to continue does not run in time. It is only late if another
+    /// one can still come.
+    fn resumed_late(&self, state: &State) -> OperationError {
+        // The lock was free since the last look, so the machine can also have its result by now.
+        match self.is_last(state) || state.next_vm_failed {
+            true => OperationError::ResumeInterrupted,
+            false => OperationError::ResumedLate(state.ids.clone()),
+        }
+    }
+
     /// Whether a reset of the operator has ended this.
     fn is_reset(&self, state: &State) -> bool {
         self.resets.is_some_and(|resets| resets != state.resets)
@@ -1512,7 +1527,13 @@ impl<'a> Operation<'a> {
             let (mut state, vcpus) = match self.wait_for_vm(limit) {
                 // [`Machine::run`] has the VM now, and nobody can stop that.
                 Err(OperationError::TimedOut(_)) if is_prepared => {
-                    return Err(OperationError::ResumedLate(self.shared.lock().ids.clone()));
+                    let state = self.shared.lock();
+                    return Err(match self.resumed_late(&state) {
+                        OperationError::ResumeInterrupted if !state.has_continued => {
+                            OperationError::Ended
+                        }
+                        error => error,
+                    });
                 }
                 Err(OperationError::Ended) if is_prepared && self.shared.lock().has_continued => {
                     return Err(OperationError::ResumeInterrupted);
@@ -1525,9 +1546,7 @@ impl<'a> Operation<'a> {
                     // that VM, because this operation is not over.
                     state.hold = Hold::No;
                     return Err(match error {
-                        OperationError::TimedOut(_) => {
-                            OperationError::ResumedLate(state.ids.clone())
-                        }
+                        OperationError::TimedOut(_) => self.resumed_late(&state),
                         _ => OperationError::ResumeInterrupted,
                     });
                 }
@@ -1567,7 +1586,8 @@ impl<'a> Operation<'a> {
                 // From the decision to end, also if it has no result yet. After the end, the phase
                 // tells it until the machine is started again, and the number of the run after that:
                 // the next run waits for `vcpus`, but it can have begun.
-                if self.is_last(&self.shared.lock()) {
+                let state = self.shared.lock();
+                if self.is_last(&state) || state.next_vm_failed {
                     return Err(OperationError::ResumeInterrupted);
                 }
                 // A reset. The next VM is not paused.
@@ -1721,7 +1741,9 @@ impl MachineHandle {
     /// vCPUs do ([`OperationError::ResumedLate`]), it is not, because some of them can run
     /// already. That is also the error if the VM is reset after its devices have continued, and the
     /// next one does not start in time. If there is no next one, or the VM ends or fails, the error
-    /// is [`OperationError::ResumeInterrupted`].
+    /// is [`OperationError::ResumeInterrupted`]. But if somebody resets it before this has decided the
+    /// result, and another VM follows, this is a success. When the vCPUs could run, this does not wait
+    /// for the creation of that VM, so it can still fail after the success.
     pub fn resume(&self, timeout: Duration) -> Result<(), OperationError> {
         let limit = Limit::new(timeout);
         Operation::begin(&self.0, Action::Resume)?.resume(&limit)
@@ -1973,6 +1995,7 @@ impl Drop for Finish {
     fn drop(&mut self) {
         let mut state = self.0.lock();
         (state.end, state.over, state.reset) = (false, false, false);
+        state.next_vm_failed = false;
         state.cancels_operations = false;
         state.runner = None;
         state.hold = Hold::No;
@@ -2334,6 +2357,8 @@ impl Machine {
         let shared = Arc::clone(&self.shared);
         let text = error.to_string();
         let mut state = shared.lock();
+        // Whatever comes next tells it, and this has the lock until then.
+        state.next_vm_failed = false;
         let known = state.progress.as_ref().and_then(Progress::result);
         // A reset would start another guest than the one that has to continue.
         if matches!(error, MachineError::NotRestored(_)) {
@@ -2523,6 +2548,8 @@ impl Machine {
                 // The save can have let it go between the two questions.
                 Wait::TimedOut if last.is_gone() => break,
                 Wait::TimedOut => {
+                    // Before the event, whose receiver can take long.
+                    self.shared.lock().next_vm_failed = true;
                     let error = last.error();
                     if let MachineError::IoNotFinished { slots } = &error {
                         last.kept.limits.report_unfinished_io(slots);

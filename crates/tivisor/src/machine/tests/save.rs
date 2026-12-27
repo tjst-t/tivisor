@@ -11,8 +11,8 @@ use std::sync::{OnceLock, Weak};
 
 use super::hook::{self, Point};
 use super::pause::{
-    Choice, Function, Ram, assert_requested, busy_machine_with, counters, image_with, run,
-    wait_for_progress, wait_until,
+    Choice, Function, Ram, assert_requested, busy_config, busy_machine_with, counters, image_with,
+    run, wait_for_progress, wait_until,
 };
 use super::*;
 use crate::blockers::{Code, IO_LIMIT};
@@ -56,6 +56,9 @@ struct Wishes {
     has_no_state: AtomicBool,
     /// It keeps requests that have failed.
     has_failed_io: AtomicBool,
+    /// Its I/O does not end when it has to, but stays here.
+    keeps_io: AtomicBool,
+    io: Mutex<Vec<IoCompletion>>,
     /// How often a device was told to continue.
     resumes: AtomicU64,
     /// Whether that ever happened while the vCPUs could already run.
@@ -125,7 +128,10 @@ impl PciFunction for Scribe {
         self.function.decoding()
     }
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
-        io.complete();
+        match self.wishes.keeps_io.load(SeqCst) {
+            true => self.wishes.io.lock().unwrap().push(io),
+            false => io.complete(),
+        }
     }
     fn stop(&self, stopped: StopCompletion) {
         if self.wishes.never_stops.load(SeqCst) {
@@ -1174,6 +1180,50 @@ fn a_reset_after_a_failure_does_not_pause_a_vm_whose_devices_have_continued() {
     let events = guest.events();
     assert!(!Guest::follow(true, &events), "{events:?}");
     guest.end();
+}
+
+/// Its devices have continued, so whoever waits for the next VM must learn that there is none, also if
+/// the machine has no result yet.
+#[test]
+fn a_slow_receiver_of_events_does_not_hide_that_a_saved_vm_was_interrupted() {
+    let wishes = Arc::<Wishes>::default();
+    let for_devices = Arc::clone(&wishes);
+    let create = move |vm: &Vm| Scribe::new(vm, &for_devices) as _;
+    let (mut config, _, _) = busy_config(&Choice::new(false), create);
+    let is_reported = Arc::new(AtomicBool::new(false));
+    let for_event = Arc::clone(&is_reported);
+    let (go, wait) = mpsc::channel::<()>();
+    config.on_event = Box::new(move |_, event| {
+        if event == (Event::IoNotFinished { slot: 5 }) {
+            for_event.store(true, SeqCst);
+            let _ = wait.recv();
+        }
+    });
+    let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+    machine.leave_timeout = Duration::from_millis(1);
+    let handle = machine.handle();
+    let _ = wishes.machine.set(handle.clone());
+    let result = run(machine);
+    wait_until("the machine runs", || handle.has_started());
+    handle
+        .save(&Files::new().borrow(), TIMEOUT, &never)
+        .unwrap();
+    wishes.keeps_io.store(true, SeqCst);
+    let act = |handle: &MachineHandle| {
+        handle.reset().unwrap();
+    };
+    *wishes.on_resume.lock().unwrap() = Some(Box::new(act));
+    let is_over = || is_reported.load(SeqCst);
+    let limit = Limit::new(TIMEOUT).unless(&is_over);
+    let mut operation = Operation::begin(&handle.0, Action::Resume).unwrap();
+    let resumed = operation.resume(&limit);
+    assert!(is_over(), "{resumed:?}");
+    assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
+    assert_eq!(handle.result(), None);
+    drop(operation);
+    drop(go);
+    let error = result.recv_timeout(TIMEOUT).unwrap().unwrap_err();
+    assert!(error.to_string().contains("PCI slots [5]"), "{error}");
 }
 
 /// The VM does not go on, but its disk can have changed.

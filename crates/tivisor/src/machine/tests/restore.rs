@@ -450,6 +450,36 @@ fn a_prepared_vm_can_continue_after_the_time_is_over() {
     assert_eq!(handle.pause(TIMEOUT), Err(refused));
 }
 
+/// It was reset, and no other VM can follow. That is decided before the machine has a result, and the
+/// result can come between two looks at it.
+#[test]
+fn a_prepared_vm_without_a_next_one_is_not_late() {
+    // The guest or a device has only run in the second case.
+    for (has_continued, error) in [
+        (false, OperationError::Ended),
+        (true, OperationError::ResumeInterrupted),
+    ] {
+        let handle = prepared();
+        let for_hook = handle.clone();
+        hook::set(Point::ResumeWanted, move || {
+            let mut state = for_hook.0.lock();
+            state.next_vm_failed = true;
+            state.has_continued = has_continued;
+        });
+        assert_eq!(handle.resume(Duration::from_millis(1)), Err(error));
+
+        let operation = Operation::begin(&handle.0, Action::Resume).unwrap();
+        let mut state = handle.0.lock();
+        state.next_vm_failed = false;
+        let late = OperationError::ResumedLate(state.ids.clone());
+        assert_eq!(operation.resumed_late(&state), late);
+        state.phase = Phase::Finished;
+        let interrupted = OperationError::ResumeInterrupted;
+        assert_eq!(operation.resumed_late(&state), interrupted);
+        drop(state);
+    }
+}
+
 /// Before somebody wants the VM to continue, the guest never runs. After that, nobody can stop it.
 #[test]
 fn a_cancellation_does_not_stop_a_restored_vm_that_continues() {
