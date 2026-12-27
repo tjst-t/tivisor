@@ -764,9 +764,23 @@ impl Server {
         }
     }
 
-    /// Takes a request for this method.
+    /// Takes a request for this method. The command can first ask for the name of the process.
     #[track_caller]
     fn accept(&self, method: &str) -> UnixStream {
+        let (mut client, request) = self.receive();
+        if !request.contains(".GetCapabilities\"") {
+            assert!(request.contains(method), "{request}");
+            return client;
+        }
+        let reply = "{\"parameters\":{\"instance\":\"0f\"}}\0";
+        client.write_all(reply.as_bytes()).unwrap();
+        let (client, request) = self.receive();
+        assert!(request.contains(method), "{request}");
+        assert!(request.contains(r#""instance":"0f""#), "{request}");
+        client
+    }
+
+    fn receive(&self) -> (UnixStream, String) {
         let (mut client, _) = self.listener.accept().unwrap();
         client.set_read_timeout(Some(TIMEOUT)).unwrap();
         let mut request = Vec::new();
@@ -775,9 +789,7 @@ impl Server {
             client.read_exact(&mut byte).unwrap();
             request.push(byte[0]);
         }
-        let request = String::from_utf8(request).unwrap();
-        assert!(request.contains(method), "{request}");
-        client
+        (client, String::from_utf8(request).unwrap())
     }
 
     /// The console of a window, after this start of the output.
@@ -941,7 +953,9 @@ fn a_reply_that_comes_slowly_does_not_extend_the_time_for_it() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let sent = send_slowly(server.accept(""));
+        // The one that ends the VM comes second.
+        let method = [".GetStatus\"", ".Terminate\""][usize::from(command == "terminate")];
+        let sent = send_slowly(server.accept(method));
         let output = process.wait_with_output().unwrap();
         let errors = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(4), "{errors}");

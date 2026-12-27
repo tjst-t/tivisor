@@ -134,6 +134,9 @@ impl Operator for Model {
     fn instance(&self) -> &str {
         "00ff"
     }
+    fn requires_instance(&self) -> bool {
+        false
+    }
     fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }

@@ -49,5 +49,5 @@ pub use events::{EndReason, Events, warning_text};
 pub use jobs::Jobs;
 pub(crate) use server::add_calls;
 pub use server::{Replies, Server};
-pub use socket::{MAX_PATH, SocketFile, create_socket};
+pub use socket::{MAX_PATH, SocketFile, create_socket, inherited_socket};
 pub use status::{Operator, Status, Vm, new_instance};

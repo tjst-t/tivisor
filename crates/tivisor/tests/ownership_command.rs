@@ -620,6 +620,78 @@ fn saved_data_continue_only_once() {
     assert!(!errors.contains(SAVED_LATER), "{errors}");
 }
 
+/// Waits until `status` contains this.
+#[track_caller]
+fn wait_for_status(process: &Process, expected: &str) {
+    wait_until(expected, || {
+        let mut command = tivisor("status");
+        command.arg("--api").arg(process.socket()).arg("--json");
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).contains(expected)
+    });
+}
+
+/// With `--failure-timeout`, the operator decides what happens after a failure.
+#[test]
+fn a_vm_that_has_failed_waits_for_the_operator() {
+    let vm = Vm::new();
+    let disk = vm.disk();
+    let run = |mut command: Command| {
+        command.arg("--disk").arg(&disk);
+        command
+    };
+    let mut command = run(vm.run("continues"));
+    command.arg("--failure-timeout=3600");
+    let mut process = Process::start(command);
+    process.wait_for("+");
+    process.send(FAIL);
+    wait_for_status(&process, r#""state":"failed""#);
+    // The operator can still reset the VM, so nobody else may use what belongs to it.
+    vm.is_refused(
+        run(vm.run("continues")),
+        &["the VM is already running on this host"],
+    );
+    let mut without_record = tivisor("run");
+    without_record.args(["--cpus", "1", "--memory-mib", "64", "--kernel"]);
+    without_record.arg(vm.path("kernel"));
+    let errors = vm.is_refused(run(without_record), &["cannot"]);
+    assert!(errors.contains(disk.to_str().unwrap()), "{errors}");
+    // Only the RAM of a VM that works can continue.
+    let mut save = tivisor("save");
+    save.arg(vm.path("saved"))
+        .arg("--api")
+        .arg(process.socket());
+    let (code, errors) = run_to_end(&mut save);
+    assert_eq!(code, Some(1), "{errors}");
+    assert!(!vm.path("saved").join("state").exists());
+    let (code, errors) = run_to_end(tivisor("reset").arg("--api").arg(process.socket()));
+    assert_eq!(code, Some(0), "{errors}");
+    process.wait_for("++");
+    process.send(FAIL);
+    wait_for_status(&process, r#""state":"failed""#);
+    let (code, errors) = run_to_end(tivisor("terminate").arg("--api").arg(process.socket()));
+    assert_eq!(code, Some(0), "{errors}");
+    // The end is wanted, but the reason for it is still the failure.
+    let (code, _, errors) = process.wait();
+    assert_eq!(code, Some(3), "{errors}");
+    let message = "the VM has failed, and waits up to 3600 seconds";
+    assert_eq!(errors.matches(message).count(), 2, "{errors}");
+    assert_eq!(vm.record().usage, Usage::InUse);
+
+    // A service manager sends this, and kills the process if it takes much longer than usual.
+    let mut command = run(vm.run("continues"));
+    command.arg("--failure-timeout=604800");
+    let mut process = Process::start(command);
+    process.wait_for("+");
+    process.send(FAIL);
+    wait_for_status(&process, r#""state":"failed""#);
+    let start = Instant::now();
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.wait();
+    assert_eq!(code, Some(3), "{errors}");
+    assert!(start.elapsed() < Duration::from_secs(60), "{errors}");
+}
+
 /// Who gives the memory up, does that for ever.
 #[test]
 fn saved_data_that_were_given_up_do_not_continue() {

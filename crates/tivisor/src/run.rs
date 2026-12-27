@@ -19,7 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tivisor::address_map::{AddressMap, LayoutError};
-use tivisor::api::{self, Console, Server, SocketFile, new_instance};
+use tivisor::api::{Console, Server, SocketFile, new_instance, warning_text};
 use tivisor::control::{Event, ResetReason};
 use tivisor::firmware::Firmware;
 use tivisor::host::{Host, HostError};
@@ -45,6 +45,7 @@ use crate::signals::EndSignals;
 mod end;
 mod ownership;
 mod saved;
+mod socket;
 mod status;
 use end::{Interruption, Outcome, handle_signals, lock, not_started};
 use saved::SavedArguments;
@@ -63,6 +64,9 @@ const EXIT_DATA_LOST: u8 = 5;
 
 /// A guest can restart as often as it likes, so this is reported at most this often.
 const RESET_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The longest value of `--failure-timeout`. Whoever needs longer has forgotten the VM.
+const MAX_FAILURE_TIMEOUT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// PCI slot of the device for random numbers.
 const RNG_SLOT: u8 = 1;
@@ -87,12 +91,16 @@ pub struct Arguments {
     allocation: RamAllocation,
     disks: Vec<DiskArgument>,
     nics: Vec<NicArgument>,
-    /// The path of the socket for the management API.
-    api: Option<PathBuf>,
+    /// The management API.
+    api: Option<socket::Arguments>,
+    /// Whether the guest waits until somebody resumes the VM.
+    paused: bool,
     /// Whether the process restricts itself before it handles anything of the guest.
     isolation: bool,
     /// Which record says whether the VM may start.
     ownership: Option<ownership::Arguments>,
+    /// How long the VM waits for the operator after a failure.
+    failure_timeout: Duration,
 }
 
 /// Where the VM comes from.
@@ -241,10 +249,10 @@ impl Arguments {
     /// Reads the arguments after the command. The error is a message for the user.
     pub fn parse(command: Command, arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 17;
-        const READ_ONLY_DISK: usize = 18;
-        const NIC: usize = 19;
-        const NAMES: [&str; 20] = [
+        const DISK: usize = 20;
+        const READ_ONLY_DISK: usize = 21;
+        const NIC: usize = 22;
+        const NAMES: [&str; 23] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -255,6 +263,8 @@ impl Arguments {
             "--uuid",
             "--system-serial-number",
             "--api",
+            "--api-fd",
+            "--api-user",
             "--isolation",
             "--ownership",
             "--ownership-claim",
@@ -262,6 +272,7 @@ impl Arguments {
             "--time",
             "--max-stopped-seconds",
             "--generation-id",
+            "--failure-timeout",
             "--disk",
             "--read-only-disk",
             "--nic",
@@ -269,6 +280,7 @@ impl Arguments {
         let mut values = [const { None::<OsString> }; DISK];
         let (mut disks, mut nics) = (Vec::new(), Vec::new());
         let mut directory = None;
+        let mut paused = false;
         let is_restore = command == Command::Restore;
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
@@ -283,6 +295,16 @@ impl Arguments {
                 Some(i) => (&bytes[..i], Some(&bytes[i + 1..])),
                 None => (bytes, None),
             };
+            // The only one without a value.
+            if name == b"--paused" {
+                if value.is_some() {
+                    return Err("--paused has no value".into());
+                }
+                if std::mem::replace(&mut paused, true) {
+                    return Err("--paused is given twice".into());
+                }
+                continue;
+            }
             let Some(i) = NAMES.iter().position(|n| n.as_bytes() == name) else {
                 return Err(match is_restore {
                     true => saved_files::unknown_argument(argument),
@@ -353,6 +375,8 @@ impl Arguments {
             uuid,
             serial_number,
             api,
+            api_fd,
+            api_user,
             isolation,
             ownership,
             claim,
@@ -360,6 +384,7 @@ impl Arguments {
             time,
             max_stopped,
             generation_id,
+            failure_timeout,
         ] = values;
         let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
         let boot = match command {
@@ -417,17 +442,27 @@ impl Arguments {
             Some(value) if value == "off" => false,
             Some(value) => return Err(format!("--isolation is on or off, not {value:?}")),
         };
-        if let Some(path) = &api {
-            // With an empty path, the kernel would choose an address that everybody can use.
-            if path.is_empty() {
-                return Err("--api needs the path of a file".into());
-            }
-            if path.len() > api::MAX_PATH {
-                return Err(format!(
-                    "--api {path:?} is too long; the path of a socket can have {} bytes",
-                    api::MAX_PATH
-                ));
-            }
+        let api = socket::Arguments::new(api, api_fd, api_user)?;
+        if paused && api.is_none() {
+            return Err(
+                "--paused needs --api or --api-fd, because only that can let the VM continue"
+                    .into(),
+            );
+        }
+        let failure_timeout = failure_timeout.map(|value| number(&value, "--failure-timeout"));
+        let failure_timeout = Duration::from_secs(failure_timeout.transpose()?.unwrap_or(0));
+        if failure_timeout > MAX_FAILURE_TIMEOUT {
+            return Err(format!(
+                "--failure-timeout can be at most {} (7 days)",
+                MAX_FAILURE_TIMEOUT.as_secs()
+            ));
+        }
+        if !failure_timeout.is_zero() && api.is_none() {
+            return Err(
+                "--failure-timeout needs --api or --api-fd, because only that can reset a VM that has \
+                 failed"
+                    .into(),
+            );
         }
         Ok(Self {
             source,
@@ -435,9 +470,11 @@ impl Arguments {
             allocation,
             disks,
             nics,
-            api: api.map(PathBuf::from),
+            api,
+            paused,
             isolation,
             ownership,
+            failure_timeout,
         })
     }
 
@@ -772,13 +809,19 @@ fn describe_host(error: &HostError) -> String {
 }
 
 /// Tells the user about events of the VM.
-fn report_events(messages: Output) -> impl FnMut(u64, Event) + Send {
+fn report_events(messages: Output, failure_timeout: Duration) -> impl FnMut(u64, Event) + Send {
     let mut last_reset: Option<Instant> = None;
     move |_, event| {
         let text = match event {
-            // This command does not pause the VM, and does not wait after a failure.
-            Event::Started { .. } | Event::Paused | Event::Resumed | Event::Failed { .. } => {
-                return;
+            // Whoever has asked for these knows it already.
+            Event::Started { .. } | Event::Paused | Event::Resumed => return,
+            // The message at the end has another beginning, and can come much later.
+            Event::Failed { error } => {
+                format!(
+                    "warning: the VM has failed, and waits up to {} seconds for tivisor reset or \
+                     tivisor terminate: {error}",
+                    failure_timeout.as_secs()
+                )
             }
             Event::Restored(restored) => saved::describe_restored(&restored),
             // The one of a restored VM is in the message above. No argument takes the others yet, so
@@ -815,11 +858,11 @@ fn report_events(messages: Output) -> impl FnMut(u64, Event) + Send {
             }
             // This one ends the VM.
             Event::BarNotRemoved { .. } => {
-                format!("error: {}", api::warning_text(&event).unwrap_or_default())
+                format!("error: {}", warning_text(&event).unwrap_or_default())
             }
             // Every other event needs a text. If somebody forgets that, the user still learns it.
             event => {
-                let text = api::warning_text(&event).unwrap_or_else(|| format!("{event:?}"));
+                let text = warning_text(&event).unwrap_or_else(|| format!("{event:?}"));
                 format!("warning: {text}")
             }
         };
@@ -950,8 +993,8 @@ fn create(
     lock(interruption).isolation = isolation.status();
     #[cfg(test)]
     defects::before_vm();
-    // Whoever has started this command learns at once that the VM has failed.
-    let failure_timeout = Duration::ZERO;
+    // Without one, whoever has started this command learns at once that the VM has failed.
+    let failure_timeout = arguments.failure_timeout;
     // Decides whether the VM may start, before anything takes long.
     let check = |restored| {
         ownership
@@ -1018,7 +1061,7 @@ fn create(
     });
     let events = lock(interruption).events.clone();
     let names = device_names(arguments);
-    let mut report = report_events(messages.clone());
+    let mut report = report_events(messages.clone(), failure_timeout);
     config.on_event = Box::new(move |boot, event| {
         #[cfg(test)]
         defects::on_event(&event);
@@ -1026,7 +1069,11 @@ fn create(
         report(boot, event);
     });
     let machine = match saved {
-        None => Machine::new(host, config),
+        None => Machine::new(host, config).inspect(|machine| {
+            if arguments.paused {
+                machine.pause_at_start();
+            }
+        }),
         Some((saved, state, ram)) => {
             let saved = SavedVm {
                 state,
@@ -1035,7 +1082,7 @@ fn create(
                     Some(ready) => ready.on_restore(),
                     None => saved.generation_id(),
                 },
-                waits: false,
+                waits: arguments.paused,
                 time: saved.time,
             };
             Machine::restore(host, config, saved, &|| lock(interruption).is_over())
@@ -1071,7 +1118,11 @@ fn is_same(one: &File, other: &File) -> bool {
 pub fn run(arguments: &Arguments) -> ExitCode {
     preparation::limit_arenas();
     let files = arguments.find_files();
-    let inherited = match preparation::close_inherited(arguments.files()) {
+    let socket = arguments
+        .api
+        .as_ref()
+        .and_then(socket::Arguments::descriptor);
+    let inherited = match preparation::close_inherited(arguments.files(), socket) {
         Ok(inherited) => inherited,
         Err(e) => {
             let error = format!("cannot close the files that this process has inherited: {e}");
@@ -1079,30 +1130,7 @@ pub fn run(arguments: &Arguments) -> ExitCode {
             return ExitCode::from(EXIT_NOT_STARTED);
         }
     };
-    let files = files.map(|mut files| {
-        files.inherited = inherited;
-        files
-    });
-    ExitCode::from(exit_code(arguments, files))
-}
-
-/// The socket for the management API and its file, if there is a path. The error is a message for
-/// the user.
-fn create_socket(path: Option<&Path>) -> Result<Option<(UnixListener, SocketFile)>, String> {
-    let Some(path) = path else {
-        return Ok(None);
-    };
-    let socket = api::create_socket(path).map_err(|e| {
-        let advice = match e.raw_os_error() {
-            Some(libc::EADDRINUSE) => {
-                "\nhint: something is already there; remove it if it is a socket whose VMM has \
-                 ended"
-            }
-            _ => "",
-        };
-        format!("cannot create the socket {path:?}: {e}{advice}")
-    })?;
-    Ok(Some(socket))
+    ExitCode::from(exit_code(arguments, files, inherited))
 }
 
 /// Lets all threads that are created from now on restrict themselves. The main thread does that later,
@@ -1116,6 +1144,7 @@ fn begin_isolation(
         return Ok(Isolation::off());
     }
     Isolation::begin(&Uses {
+        api: arguments.api.is_some(),
         socket,
         disks: !arguments.disks.is_empty(),
         nics: !arguments.nics.is_empty(),
@@ -1148,7 +1177,7 @@ fn isolation_warnings(isolation: &Isolation, arguments: &Arguments) -> Vec<Strin
             "warning: this host does not support Landlock ({e}); the files of the host are only \
              protected by the list of system calls"
         );
-        if let Some(path) = &arguments.api {
+        if let Some(path) = arguments.api.as_ref().and_then(socket::Arguments::path) {
             text.push_str(&format!(", and the socket {path:?} stays there at the end"));
         }
         warnings.push(text);
@@ -1172,8 +1201,13 @@ fn uuid_warning(arguments: &Arguments) -> Option<String> {
 }
 
 /// Starts the management API.
-fn serve(listener: UnixListener, source: Source, messages: Output) -> io::Result<Server> {
-    Server::start(listener, source, move || {
+fn serve(
+    listener: UnixListener,
+    source: Source,
+    user: Option<libc::uid_t>,
+    messages: Output,
+) -> io::Result<Server> {
+    Server::start(listener, source, user, move || {
         messages.message(
             "error: the management API has ended after a panic; the VM continues, and signals \
              can still end it",
@@ -1183,7 +1217,7 @@ fn serve(listener: UnixListener, source: Source, messages: Output) -> io::Result
 
 /// `files` are those of the arguments. If one was not found, this reports it like other errors of
 /// the start, so that a signal does not hide it.
-fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
+fn exit_code(arguments: &Arguments, files: Result<Files, String>, inherited: Vec<OwnedFd>) -> u8 {
     let is_restored = arguments.saved().is_some();
     let signals = EndSignals::block(arguments.api.is_some());
     let failed = |error: &dyn Display| {
@@ -1199,8 +1233,10 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
         Err(e) => return failed(&e),
     };
     // Before there are threads. A signal waits until the file can be removed again.
-    let (listener, socket) = match create_socket(arguments.api.as_deref()) {
-        Ok(socket) => socket.unzip(),
+    let api = arguments.api.as_ref();
+    let (listener, socket) = match api.map(|api| api.open(&inherited)).transpose() {
+        Ok(Some((listener, file))) => (Some(listener), file),
+        Ok(None) => (None, None),
         Err(e) => return failed(&e),
     };
     let remove_socket = || {
@@ -1221,6 +1257,7 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
     }
     let files = files.map(|mut files| {
         files.ownership = opened;
+        files.inherited = inherited;
         files
     });
     let start = || {
@@ -1258,6 +1295,7 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
         let server = match listener {
             Some(listener) => {
                 let shared = Arc::clone(&interruption);
+                let user = arguments.api.as_ref().and_then(|api| api.user);
                 let console = Console::new(SerialInput::new());
                 let source = Source::new(
                     arguments,
@@ -1268,7 +1306,7 @@ fn exit_code(arguments: &Arguments, files: Result<Files, String>) -> u8 {
                 );
                 // Together, so that the first request can already end the process.
                 let mut shared = lock(&interruption);
-                let server = serve(listener, source, messages.clone())?;
+                let server = serve(listener, source, user, messages.clone())?;
                 shared.replies = Some(server.replies());
                 shared.console = Some(console);
                 Some(server)
@@ -1375,6 +1413,9 @@ fn run_vm(
         }
         return;
     }
+    if arguments.paused {
+        messages.message("the VM waits for tivisor resume before its guest runs");
+    }
     #[cfg(test)]
     defects::before_start(interruption);
     let result = match machine.run() {
@@ -1454,7 +1495,7 @@ mod tests {
     fn a_guest_that_continues_after_a_long_stop_is_a_warning() {
         let (mut reader, writer) = io::pipe().unwrap();
         let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
-        let mut report = report_events(messages.clone());
+        let mut report = report_events(messages.clone(), Duration::ZERO);
         report(0, Event::Paused);
         report(0, Event::Resumed);
         report(
@@ -1541,7 +1582,8 @@ mod tests {
             nics: ["t,02:00:00:00:00:01", "a,02:00:00:00:00:02"]
                 .map(|value| NicArgument::parse(value).unwrap())
                 .into(),
-            api: Some("s".into()),
+            api: Some(socket::Arguments::at("s")),
+            paused: true,
             ownership: ownership::Arguments::new(
                 Some("o".into()),
                 Some("unknown".into()),
@@ -1550,6 +1592,7 @@ mod tests {
             )
             .unwrap(),
             isolation: false,
+            failure_timeout: Duration::from_secs(3600),
         };
         let result = parse(&[
             "--nic=t,02:00:00:00:00:01",
@@ -1571,6 +1614,8 @@ mod tests {
             "a,02:00:00:00:00:02",
             "--api=s",
             "--isolation=off",
+            "--failure-timeout=3600",
+            "--paused",
             "--ownership-claim=unknown",
             "--ownership=o",
             "--system-serial-number=a=b c",
@@ -1591,7 +1636,9 @@ mod tests {
         };
         assert_eq!(vm.identity, SystemIdentity::default());
         assert_eq!(result.api, None);
+        assert!(!result.paused);
         assert_eq!(result.ownership, None);
+        assert_eq!(result.failure_timeout, Duration::ZERO);
         assert!(result.isolation);
         let result = parse(&[
             "--firmware=f",
@@ -1732,6 +1779,30 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn the_api_can_have_an_inherited_socket_and_another_user() {
+        let common = ["--kernel=k", "--cpus=1", "--memory-mib=64"];
+        let api = |more: &[&str]| {
+            let result = parse(&[&common[..], more].concat()).unwrap();
+            result.api.unwrap()
+        };
+        let inherited = api(&["--api-fd", "3", "--api-user", "0"]);
+        assert_eq!(inherited.socket, socket::Socket::Inherited(3));
+        assert_eq!(inherited.user, Some(0));
+        assert!(inherited.is_reused());
+        let path = api(&["--api-user=4294967294", "--api=s"]);
+        assert_eq!(path.socket, socket::Socket::Path("s".into()));
+        assert_eq!(path.user, Some(u32::MAX - 1));
+        assert!(!path.is_reused());
+        // Both can fail, and can be paused.
+        let result = parse(&[&common[..], &["--api-fd=3", "--paused", "--cpus=1"][..2]].concat());
+        assert!(result.unwrap().paused);
+        let arguments = ["d", "--paused", "--api-fd=3", "--failure-timeout=1"];
+        let result = super::Arguments::parse(Command::Restore, &arguments.map(OsString::from));
+        let result = result.unwrap();
+        assert!(result.paused && result.failure_timeout == Duration::from_secs(1));
     }
 
     #[test]
@@ -1954,6 +2025,52 @@ mod tests {
             (
                 &["--ownership=o", "--ownership=o"],
                 "--ownership is given twice",
+            ),
+            (
+                &["--failure-timeout=1"],
+                "--failure-timeout needs --api or --api-fd, because",
+            ),
+            (
+                &["--api=s", "--failure-timeout=604801"],
+                "--failure-timeout can be at most 604800 (7 days)",
+            ),
+            (
+                &["--api=s", "--failure-timeout=18446744073709551615"],
+                "--failure-timeout can be at most 604800 (7 days)",
+            ),
+            (
+                &["--api=s", "--failure-timeout=1s"],
+                "--failure-timeout needs a whole number",
+            ),
+            (&["--paused"], "--paused needs --api or --api-fd, because"),
+            (&["--api=s", "--paused=on"], "--paused has no value"),
+            (
+                &["--api=s", "--paused", "--paused"],
+                "--paused is given twice",
+            ),
+            (
+                &["--api=s", "--api-fd=3"],
+                "--api and --api-fd cannot be used together",
+            ),
+            (&["--api-user=1000"], "--api-user needs --api or --api-fd"),
+            (&["--api-fd=2"], "--api-fd 2: this must be the number"),
+            (&["--api-fd=2147483648"], "--api-fd 2147483648: this must"),
+            (&["--api-fd=-1"], "--api-fd needs a whole number"),
+            (
+                &["--api=s", "--api-user=root"],
+                "--api-user needs a whole number",
+            ),
+            (
+                &["--api=s", "--api-user=4294967295"],
+                "--api-user 4294967295 is no user ID",
+            ),
+            (
+                &["--api=s", "--api-user=4294967296"],
+                "--api-user 4294967296 is no user ID",
+            ),
+            (
+                &["--api=s", "--api-user=65534"],
+                "--api-user 65534: this is also",
             ),
             (&["--isolation=no"], "--isolation is on or off, not \"no\""),
         ] {

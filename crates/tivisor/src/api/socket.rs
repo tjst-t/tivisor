@@ -60,6 +60,92 @@ pub fn create_socket(path: &Path) -> io::Result<(UnixListener, SocketFile)> {
     Ok((socket.into(), file))
 }
 
+/// Another descriptor of a socket that somebody else has created, for [`Server::start`]. Fails if it
+/// is not one that accepts connections of this host.
+///
+/// The connections get some options from it. Those that give the receiver more than it asks for would
+/// use the room for the descriptors of a request, so a socket with them is refused. To turn them off
+/// here would be too late for the connections that wait already.
+///
+/// [`Server::start`]: super::Server::start
+pub fn inherited_socket(descriptor: &OwnedFd) -> io::Result<UnixListener> {
+    let invalid = |text| io::Error::new(io::ErrorKind::InvalidInput, text);
+    let option = |name| match option(descriptor, name) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOTSOCK) => Err(invalid("it is no socket")),
+        result => result,
+    };
+    if (option(libc::SO_DOMAIN)?, option(libc::SO_TYPE)?) != (libc::AF_UNIX, libc::SOCK_STREAM) {
+        return Err(invalid("it is no UNIX stream socket"));
+    }
+    if option(libc::SO_ACCEPTCONN)? == 0 {
+        return Err(invalid("the socket does not listen for connections"));
+    }
+    for (name, text) in PASS_OPTIONS {
+        match option(name) {
+            Ok(0) => {}
+            // An option that this kernel does not have is not on.
+            Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => {}
+            Ok(_) => return Err(invalid(text)),
+            Err(e) => return Err(e),
+        }
+    }
+    match option(SO_PASSRIGHTS) {
+        // A client could not send the descriptors for a save.
+        Ok(0) => {
+            return Err(invalid(
+                "the option SO_PASSRIGHTS of the socket is off (AcceptFileDescriptors= of systemd), \
+                 but it must be on",
+            ));
+        }
+        // On a kernel without this option, every socket accepts descriptors.
+        Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => {}
+        result => _ = result?,
+    }
+    Ok(descriptor.try_clone()?.into())
+}
+
+/// They give the receiver more than it asks for.
+const PASS_OPTIONS: [(libc::c_int, &str); 3] = [
+    (
+        libc::SO_PASSCRED,
+        "the socket has the option SO_PASSCRED (PassCredentials= of systemd), which must be off",
+    ),
+    (
+        libc::SO_PASSSEC,
+        "the socket has the option SO_PASSSEC (PassSecurity= of systemd), which must be off",
+    ),
+    (
+        SO_PASSPIDFD,
+        "the socket has the option SO_PASSPIDFD (PassPIDFD= of systemd), which must be off",
+    ),
+];
+
+/// From `asm-generic/socket.h`.
+pub(super) const SO_PASSPIDFD: libc::c_int = 76;
+
+/// From `asm-generic/socket.h`, since Linux 6.16. Unlike the others, it is on by default.
+const SO_PASSRIGHTS: libc::c_int = 83;
+
+/// Reads a number that the kernel has about the socket.
+fn option(socket: &OwnedFd, name: libc::c_int) -> io::Result<libc::c_int> {
+    let mut value: libc::c_int = 0;
+    let mut size = size_of_val(&value) as libc::socklen_t;
+    // SAFETY: the buffer is valid for the given size.
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            name,
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    match result {
+        0 => Ok(value),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// The address of a socket with this path.
 pub(super) fn address(path: &Path) -> io::Result<libc::sockaddr_un> {
     // SAFETY: all fields can be zero.

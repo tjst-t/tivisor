@@ -14,7 +14,7 @@ use super::descriptors::{Closer, RECEIVE_FLAGS};
 use super::events::Events;
 use super::rate::Rate;
 use super::request::{Answer, answer};
-use super::server::{MAX_CONNECTIONS, Server, allowed, is_allowed, milliseconds, peer};
+use super::server::{MAX_CONNECTIONS, Server, Users, allowed, milliseconds, peer};
 use super::{Operator, socket};
 use crate::directory::Directory;
 use crate::json::{self, MESSAGE_SIZE, Value, read_message};
@@ -725,11 +725,22 @@ fn another_thread_closes_the_descriptors() {
 
 #[test]
 fn only_the_user_and_root_may_connect() {
-    assert!(is_allowed(1000, 1000));
-    assert!(is_allowed(0, 1000));
-    assert!(is_allowed(0, 0));
-    assert!(!is_allowed(1001, 1000));
-    assert!(!is_allowed(1000, 0));
+    let users = |this, other| Users { this, other };
+    for (user, users, is_allowed) in [
+        (1000, users(1000, None), true),
+        (0, users(1000, None), true),
+        (0, users(0, None), true),
+        (1001, users(1000, None), false),
+        (1000, users(0, None), false),
+        (1001, users(1000, Some(1001)), true),
+        (1000, users(1000, Some(1001)), true),
+        (0, users(1000, Some(1001)), true),
+        (1002, users(1000, Some(1001)), false),
+        (1000, users(1000, Some(0)), true),
+        (1001, users(1000, Some(0)), false),
+    ] {
+        assert_eq!(users.has(user), is_allowed, "{user} {users:?}");
+    }
     let (one, _other) = UnixStream::pair().unwrap();
     // SAFETY: the call has no memory operand.
     let user = unsafe { libc::geteuid() };
@@ -762,12 +773,13 @@ impl Running {
         let path = directory.0.join("api");
         let listener = UnixListener::bind(&path).unwrap();
         // SAFETY: the call has no memory operand.
-        let user = unsafe { libc::geteuid() } + user_offset;
+        let this = unsafe { libc::geteuid() } + user_offset;
+        let users = Users { this, other: None };
         let (sender, failure) = mpsc::channel();
         let on_failure = move || sender.send(()).unwrap();
         let operator = Arc::new(operator);
         let server =
-            Server::start_with(listener, user, limits, answer, operator, on_failure).unwrap();
+            Server::start_with(listener, users, limits, answer, operator, on_failure).unwrap();
         Self {
             path,
             server: Some(server),

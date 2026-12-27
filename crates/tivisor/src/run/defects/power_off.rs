@@ -48,7 +48,8 @@ fn process_with_a_disk() {
     let code = exit_code_of(Arguments {
         api: fs::read(directory.join("api"))
             .ok()
-            .map(|path| OsString::from_vec(path).into()),
+            .map(|path| socket::Arguments::at(OsString::from_vec(path))),
+        paused: false,
         disks: vec![DiskArgument {
             path: directory.join("disk"),
             read_only: false,
@@ -62,6 +63,7 @@ fn process_with_a_disk() {
         allocation: RamAllocation::OnDemand,
         isolation: true,
         ownership: None,
+        failure_timeout: Duration::ZERO,
         nics: Vec::new(),
     });
     process::exit(code.into());

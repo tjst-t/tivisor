@@ -190,6 +190,16 @@ impl Question {
         }
     }
 
+    /// Whether it means one process, so that the wrong one must not answer.
+    pub(super) fn is_for_one_process(self) -> bool {
+        match self {
+            // Another process has other events and jobs with the same numbers.
+            Self::Subscribe { after } => after.is_some(),
+            Self::OpenConsole { .. } | Self::GetJob { .. } => true,
+            _ => self.changes_vm(),
+        }
+    }
+
     /// Whether the connection is used for this until its client or the VM ends. There can only be
     /// some of these ([`MAX_LASTING`]).
     pub(super) fn is_lasting(self) -> bool {
@@ -323,6 +333,8 @@ pub(super) struct Asked {
 /// Why the VM was not asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NotAsked {
+    /// It is not certain that the client means this process.
+    MissingInstance,
     /// The client means another process.
     OtherInstance,
     /// The client has seen an event that has not happened.
@@ -592,6 +604,7 @@ pub(super) fn write_refusal(
             "the request is for another process than this one",
             |parameters| parameters.member("instance").string(instance),
         ),
+        NotAsked::MissingInstance => write_error(&Refusal::InvalidParameter("instance".into())),
         NotAsked::UnknownEvent => write_error(&Refusal::InvalidParameter("after".into())),
         NotAsked::NoRoom => write_vm_error(
             "TooManyConnections",

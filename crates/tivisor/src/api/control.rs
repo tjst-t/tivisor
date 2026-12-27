@@ -263,6 +263,10 @@ impl Answering {
             let reply = request::write_refusal(refusal, instance, &summary)?;
             Ok(Decision::Done(reply, false))
         };
+        let needs_instance = self.operator.requires_instance() && question.is_for_one_process();
+        if needs_instance && asked.instance.is_none() {
+            return refusal(request::NotAsked::MissingInstance);
+        }
         if asked.is_for_other(instance) {
             return refusal(request::NotAsked::OtherInstance);
         }

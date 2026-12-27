@@ -156,12 +156,17 @@ fn duplicate_inherited(path: &Path, inherited: &[OwnedFd]) -> Option<io::Result<
 /// Closes everything that whoever has started this process has left open, except for the standard
 /// streams. This process does not need it, and it could be anything.
 ///
-/// Returns the descriptors that `paths` mean. They have to stay open until the paths were opened.
+/// Returns the descriptors that `paths` mean, and the one of the `socket`, if they are open. They have
+/// to stay open until the paths were opened.
 ///
 /// This must be called before the process opens anything or starts a thread.
-pub fn close_inherited<'a>(paths: impl Iterator<Item = &'a Path>) -> io::Result<Vec<OwnedFd>> {
+pub fn close_inherited<'a>(
+    paths: impl Iterator<Item = &'a Path>,
+    socket: Option<RawFd>,
+) -> io::Result<Vec<OwnedFd>> {
     let mut needed: Vec<_> = paths
         .filter_map(descriptor_of)
+        .chain(socket)
         .filter(|&number| number > libc::STDERR_FILENO)
         // SAFETY: the call has no memory operand.
         .filter(|&number| unsafe { libc::fcntl(number, libc::F_GETFD) } >= 0)

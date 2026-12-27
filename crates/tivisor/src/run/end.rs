@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use tivisor::api::{Console, EndReason, Events, Jobs, Replies, SocketFile};
 use tivisor::isolation::IsolationStatus;
-use tivisor::machine::{ChangedSinceSave, End, MachineHandle};
+use tivisor::machine::{ChangedSinceSave, End, MachineHandle, VmState};
 use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
@@ -441,6 +441,14 @@ impl Interruption {
         if let Some(result) = machine.result()
             && result != Ok(End::Requested)
         {
+            let has_failed = machine.state() == VmState::Failed;
+            // Or somebody could still reset a VM that has failed.
+            machine.end();
+            if has_failed && self.cause.is_none() {
+                // Nothing of it runs, so the main thread soon tells its error.
+                self.cause = Some(Cause::Signal(signal));
+                return false;
+            }
             // The threads of the VM may still end, which can take long.
             self.report_end(&machine, result, messages);
             return true;
@@ -500,8 +508,15 @@ impl Interruption {
         if request.is_over {
             return;
         }
-        if has_ended || machine.result().is_some() {
-            // The VM or the process ends already.
+        if has_ended {
+            request.is_over = true;
+            return;
+        }
+        if machine.result().is_some() {
+            // If it has failed, it would otherwise wait for an operator, who cannot do anything after a
+            // signal. The error still decides the exit code.
+            machine.end();
+            self.cause = Some(Cause::Signal(request.signal));
             request.is_over = true;
             return;
         }

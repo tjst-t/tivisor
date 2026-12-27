@@ -292,9 +292,11 @@ fn process_with_lists() {
         allocation: RamAllocation::OnDemand,
         isolation: before.is_isolated,
         ownership: None,
+        failure_timeout: Duration::ZERO,
+        paused: false,
         disks: Vec::new(),
         nics: Vec::new(),
-        api: text(API).map(PathBuf::from),
+        api: text(API).map(socket::Arguments::at),
     };
     thread::spawn(move || {
         // SAFETY: the call has no preconditions.

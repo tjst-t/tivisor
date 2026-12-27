@@ -246,6 +246,8 @@ pub struct Config {
     /// returns it (D-9). Until then, the operator can reset or end the VM, and its RAM stays,
     /// if there is a VM. With 0, [`Machine::run`] returns at once, which suits an operator that
     /// starts the VM again elsewhere. [`Duration::MAX`] stands for no limit.
+    ///
+    /// If no guest was ever started ([`MachineHandle::has_started`]), it returns at once in any case.
     pub failure_timeout: Duration,
     /// Adds more devices.
     pub add_devices: AddDevices,
@@ -875,6 +877,20 @@ impl State {
         }
     }
 
+    /// Lets the vCPUs run. This is the only way, so that nobody forgets that the guest can have
+    /// changed something.
+    fn run_vcpus(&mut self, vcpus: &ThreadsHandle) {
+        // First, so that it comes before the events that the guest causes. Nobody sees it if the
+        // vCPUs were not paused, or their pause was not complete. After a reset, the last ones can
+        // have been paused.
+        vcpus.send_event(Event::Resumed);
+        // They never run any more if they have to end.
+        if !vcpus.is_ending() {
+            self.has_continued = true;
+        }
+        vcpus.run();
+    }
+
     /// It is decided that another VM follows. The number of resets changes together with the
     /// phase, so that nobody waits for a VM with the wrong number.
     fn begin_reset(&mut self, reason: ResetReason) {
@@ -1331,10 +1347,8 @@ impl Drop for Operation<'_> {
         if state.hold != Hold::Complete {
             state.hold = Hold::No;
             // This has no effect on a VM that runs or ends.
-            if let Some(vcpus) = state.announced_vcpus() {
-                // Nobody sees it if the pause was not complete.
-                vcpus.send_event(Event::Resumed);
-                vcpus.run();
+            if let Some(vcpus) = state.announced_vcpus().cloned() {
+                state.run_vcpus(&vcpus);
             }
         }
         state.operating = None;
@@ -1569,9 +1583,7 @@ impl<'a> Operation<'a> {
             drop(stopped);
         };
         state.hold = Hold::No;
-        // First, so that it comes before the events that the guest causes.
-        vcpus.send_event(Event::Resumed);
-        vcpus.run();
+        state.run_vcpus(&vcpus);
         drop(state);
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Resumed);
@@ -2269,6 +2281,16 @@ impl Machine {
         }
     }
 
+    /// Lets the next [`Self::run`] begin with a paused VM, whose guest has not executed anything yet.
+    /// [`MachineHandle::resume`] lets it begin. For a VM that is not restored: that one has
+    /// [`SavedVm::waits`].
+    pub fn pause_at_start(&self) {
+        let mut state = self.shared.lock();
+        if matches!(state.phase, Phase::Created) && !matches!(self.stage, Stage::Prepared(_)) {
+            state.hold = Hold::Complete;
+        }
+    }
+
     /// Lets other threads control the VM.
     pub fn handle(&self) -> MachineHandle {
         MachineHandle(Arc::clone(&self.shared))
@@ -2369,7 +2391,9 @@ impl Machine {
         }
         // The guest wanted the end, although not all of the VM could end.
         let has_powered_off = known == Some(Ok(End::PoweredOff));
-        if self.failure_timeout.is_zero() || state.end || has_powered_off {
+        // Nobody loses anything if the first VM could not start, and the caller has to know that soon.
+        let is_final = self.failure_timeout.is_zero() || !state.started;
+        if is_final || state.end || has_powered_off {
             state.over = true;
             return false;
         }
@@ -2747,11 +2771,7 @@ impl Machine {
             } else if state.hold == Hold::No {
                 // Otherwise, the operator resumes them later. Nobody waits for the vCPUs here,
                 // because they can need this thread, and another thread can pause them at once.
-                let vcpus = threads.handle();
-                // The last one can have been paused only for a save, which the reset has canceled.
-                vcpus.send_event(Event::Resumed);
-                vcpus.run();
-                state.has_continued = true;
+                state.run_vcpus(&threads.handle());
             }
         }
         self.shared.changed.notify_all();
@@ -2967,6 +2987,26 @@ mod tests {
         machine.plan.boot = Start::Kernel(Kernel::new(linux::tests::image()));
         let result = machine.build(&|| false).map(|_| ());
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Whoever starts the VM would otherwise wait for one that never runs.
+    #[test]
+    fn a_first_vm_that_cannot_start_does_not_wait_for_the_operator() {
+        MEMINFO.set(Some(|| Ok("MemAvailable: 1 kB".into())));
+        let mut machine = after_a_vm(64 << 20);
+        machine.failure_timeout = Duration::from_secs(1);
+        let run = |machine: &mut Machine| {
+            let start = Instant::now();
+            let result = machine.run();
+            let is_expected = matches!(&result, Err(MachineError::Vm(VmError::AllocateRam(_))));
+            assert!(is_expected, "{result:?}");
+            start.elapsed() >= machine.failure_timeout
+        };
+        assert!(!run(&mut machine));
+        // The same failure after a guest that has run.
+        machine.shared.lock().started = true;
+        assert!(run(&mut machine));
+        MEMINFO.set(None);
     }
 
     /// The file is opened only once. The number in it must still be the current one after a reset,

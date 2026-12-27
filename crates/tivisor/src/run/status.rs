@@ -34,6 +34,7 @@ fn shared(interruption: &Mutex<Interruption>) -> (Events, Jobs) {
 /// The parts of the status that do not change, and where the others are.
 pub(super) struct Source {
     instance: String,
+    requires_instance: bool,
     names: Vec<(u8, String)>,
     events: Events,
     jobs: Jobs,
@@ -56,6 +57,7 @@ impl Source {
         let (events, jobs) = shared(&interruption);
         Self {
             instance,
+            requires_instance: arguments.api.as_ref().is_some_and(|api| api.is_reused()),
             names: device_names(arguments),
             events,
             jobs,
@@ -83,6 +85,7 @@ impl Source {
         let (events, jobs) = shared(&interruption);
         Self {
             instance: String::new(),
+            requires_instance: false,
             names: Vec::new(),
             events,
             jobs,
@@ -97,6 +100,10 @@ impl Source {
 impl Operator for Source {
     fn instance(&self) -> &str {
         &self.instance
+    }
+
+    fn requires_instance(&self) -> bool {
+        self.requires_instance
     }
 
     fn events(&self) -> &Events {

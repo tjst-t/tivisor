@@ -1,6 +1,6 @@
-//! How a restored VM ends that waits before it continues, or begins with that. No command lets a
-//! restored VM wait yet, so the test does what the main thread and the thread for signals do. The
-//! table in `end.rs` has the cases of `tivisor restore`.
+//! How a restored VM ends that waits before it continues, or begins with that. The test does what the
+//! main thread and the thread for signals do, because the moments are too short to find them from
+//! outside. The table in `end.rs` has the cases of `tivisor restore`, also with `--paused`.
 
 use std::fs::File;
 use std::os::fd::FromRawFd;

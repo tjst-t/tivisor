@@ -88,6 +88,24 @@ Arguments of run:
                       and root can connect. There must be nothing at the path yet. The
                       socket is removed at the end, but not if the process is killed or
                       the host does not support Landlock.
+  --api-fd N          Use a socket for the management API that the process inherits as the
+                      descriptor N, instead of creating one (optional). It must be a UNIX stream
+                      socket that listens already. Its file stays at the end. The next process
+                      can use the same socket, so most requests have to name the process then,
+                      which the commands of tivisor do.
+  --api-user UID      One more user who can use the management API, as a number (optional). This
+                      user can do everything with the VM, also read its memory. The file of
+                      --api PATH stays closed for other users, so this is for --api-fd. Let only
+                      the users in question reach that socket: all others are refused, but can
+                      delay the requests.
+  --paused            Do not run the guest before the command resume (optional, only with --api or
+                      --api-fd)
+  --failure-timeout SECONDS
+                      How long to wait after a failure for the command reset or terminate, up to
+                      604800 (optional, only with --api or --api-fd). Without it, the process ends at
+                      once. The exit code is the one of a failure in every case, unless a reset
+                      helps. A signal ends the wait. If the VM cannot start at all, the process
+                      does not wait.
   --isolation on|off  Whether the process gives up access to the host before the VM starts
                       (optional). off is only for finding the reason of a problem, and
                       causes a warning. See the exit code 159.
@@ -106,8 +124,8 @@ Arguments of run:
                       when it ended last, use restore. run refuses then, except with rolled-back,
                       which gives up the memory of the guest and this saved VM for ever.
 
-Only the standard streams stay open of what the process inherits, and what a FILE names as
-/dev/fd/N or /proc/self/fd/N, as shells do for <(command).
+Only the standard streams stay open of what the process inherits, and --api-fd, and what a FILE
+names as /dev/fd/N or /proc/self/fd/N, as shells do for <(command).
 
 The serial port of the guest goes to the standard output. Messages of TiVisor go to
 the standard error, and each line begins with the name of the program.
@@ -115,7 +133,7 @@ the standard error, and each line begins with the name of the program.
 SIGINT and SIGTERM end the VM. If the guest can write to a disk, the first signal presses
 its power button and waits up to 30 seconds. What the guest has not written to its disks
 after that is lost. The next signal ends the VM at once, except for the same one within a
-second. A VM that is paused ends at once, because its guest cannot react.
+second. A VM that is paused or has failed ends at once, because its guest cannot react.
 The command terminate also ends the VM, but at once and without the power button.
 
 Arguments of restore, which begin with a directory:
@@ -133,8 +151,10 @@ Arguments of restore, which begin with a directory:
                       each disk and refuses one that is different, but it cannot find every change.
                       It also prints which file is in which PCI slot, but it does not wait for an
                       answer.
-  --memory-allocation, --api, --isolation
+  --memory-allocation, --api, --api-fd, --api-user, --failure-timeout, --isolation
                       As for run
+  --paused            Do not continue the guest before the command resume (optional, only with
+                      --api or --api-fd). Until then, the saved VM is as if it was not used.
   --max-memory-mib N  Refuse a VM with more RAM (optional). Without it, the limit is what the host
                       has available (MemAvailable). This finds damaged files and mistakes early. It
                       does not promise that the memory is enough: a container, for example, can have

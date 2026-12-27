@@ -87,8 +87,8 @@ pub fn status(socket: &Path, format: Format) -> Result<String, ClientError> {
     })
 }
 
-/// Asks the VMM with this socket to end its VM and itself. If there is an `instance`, only that
-/// process does it. This does not wait for the end.
+/// Asks the VMM with this socket to end its VM and itself. Only the process `instance` does it, or the
+/// one that answers now if there is none. This does not wait for the end.
 ///
 /// With the ID of a job in `unchanged_since`, the VM is only ended if it has done nothing since that
 /// save. If it has, the error is [`ClientError::is_changed_since_save`]. The ID belongs to one
@@ -98,13 +98,12 @@ pub fn terminate(
     instance: Option<&str>,
     unchanged_since: Option<&str>,
 ) -> Result<(), ClientError> {
+    let instance = instance_or_ask(socket, instance.map(str::to_owned))?;
     let write = |message: &mut ObjectWriter<'_>| {
         message.member("parameters").object(|parameters| {
-            let members = [("instance", instance), ("unchanged_since", unchanged_since)];
-            for (name, value) in members {
-                if let Some(value) = value {
-                    parameters.member(name).string(value);
-                }
+            parameters.member("instance").string(&instance);
+            if let Some(job) = unchanged_since {
+                parameters.member("unchanged_since").string(job);
             }
         });
     };
@@ -167,14 +166,7 @@ impl Identity {
         request_id: Option<String>,
         instance: Option<String>,
     ) -> Result<Self, ClientError> {
-        let not_sent = |reason: String| ClientError::NotSent(io::Error::other(reason));
-        let instance = match instance {
-            Some(instance) => instance,
-            None => instance_of(socket).map_err(|error| match error {
-                ClientError::NotSent(e) => ClientError::NotSent(e),
-                error => not_sent(format!("the name of the process is unknown: {error}")),
-            })?,
-        };
+        let instance = instance_or_ask(socket, instance)?;
         let request_id = match request_id {
             Some(id) => id,
             None => new_instance().map_err(ClientError::NotSent)?,
@@ -182,7 +174,7 @@ impl Identity {
         for part in [&request_id, &instance] {
             if !Self::is_valid(part) {
                 let reason = format!("{:?} is no name of a request or a process", printable(part));
-                return Err(not_sent(reason));
+                return Err(ClientError::NotSent(io::Error::other(reason)));
             }
         }
         Ok(Self {
@@ -192,9 +184,43 @@ impl Identity {
     }
 }
 
-fn instance_of(socket: &Path) -> Result<String, ClientError> {
-    let reply = call(socket, "GetCapabilities", |_| {}, TIMEOUT)?;
-    read_reply(&reply, |parameters| parameters.required("instance"))
+/// The name of the process, which the VMM tells if there is no `instance`. An error means that nothing
+/// was changed.
+///
+/// A request with it does nothing if another process gets it, for example because both use the same
+/// socket.
+pub fn instance_or_ask(socket: &Path, instance: Option<String>) -> Result<String, ClientError> {
+    instance_before(socket, instance, Instant::now() + TIMEOUT)
+}
+
+fn instance_before(
+    socket: &Path,
+    instance: Option<String>,
+    deadline: Instant,
+) -> Result<String, ClientError> {
+    if let Some(instance) = instance {
+        return Ok(instance);
+    }
+    let ask = || {
+        let reply = send(socket, "GetCapabilities", |_| {}, deadline)?.first(deadline)?;
+        let instance: String = read_reply(&reply, |parameters| parameters.required("instance"))?;
+        match Identity::is_valid(&instance) {
+            true => Ok(instance),
+            false => {
+                let name = printable(&instance);
+                Err(ClientError::Unknown(format!(
+                    "{name:?} is no name of a process"
+                )))
+            }
+        }
+    };
+    ask().map_err(|error| match error {
+        ClientError::NotSent(e) => ClientError::NotSent(e),
+        error => {
+            let reason = format!("the name of the process is unknown: {error}");
+            ClientError::NotSent(io::Error::other(reason))
+        }
+    })
 }
 
 /// Asks the VMM with this socket for the operation. Returns the number of the VM to wait for after a
@@ -289,24 +315,25 @@ pub enum ConsoleError {
 }
 
 /// Connects to the serial port of the VM. `recent_bytes` is how much of its last output comes first.
-/// If there is an `instance`, only that process accepts this.
+/// Only the process `instance` accepts this, or the one that answers now if there is none.
 pub fn open_console(
     socket: &Path,
     instance: Option<&str>,
     recent_bytes: u32,
     take_over: bool,
 ) -> Result<ConsoleConnection, ConsoleError> {
+    // For both requests, because the user waits for them together.
+    let deadline = Instant::now() + TIMEOUT;
+    let name = instance_before(socket, instance.map(str::to_owned), deadline);
+    let name = name.map_err(ConsoleError::Other)?;
     let write = |message: &mut ObjectWriter<'_>| {
         message.member("upgrade").boolean(true);
         message.member("parameters").object(|parameters| {
             parameters.member("recent_bytes").integer(recent_bytes);
             parameters.member("take_over").boolean(take_over);
-            if let Some(instance) = instance {
-                parameters.member("instance").string(instance);
-            }
+            parameters.member("instance").string(&name);
         });
     };
-    let deadline = Instant::now() + TIMEOUT;
     let open = || {
         let mut replies = send(socket, "OpenConsole", write, deadline)?;
         let reply = replies.first(deadline)?;

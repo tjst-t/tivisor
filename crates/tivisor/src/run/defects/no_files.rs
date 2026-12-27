@@ -71,7 +71,8 @@ fn process_without_files() {
     let arguments = Arguments {
         api: fs::read_to_string(directory.join(API))
             .ok()
-            .map(PathBuf::from),
+            .map(socket::Arguments::at),
+        paused: false,
         // Whoever ends the VM does not have to wait for the guest.
         disks: vec![DiskArgument {
             path: directory.join("disk"),
@@ -92,6 +93,7 @@ fn process_without_files() {
         allocation: RamAllocation::Prepared,
         isolation: true,
         ownership: None,
+        failure_timeout: Duration::ZERO,
     };
     process::exit(exit_code_of(arguments).into());
 }

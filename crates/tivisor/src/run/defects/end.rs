@@ -70,16 +70,20 @@ static GIVES_UP_RECORD: AtomicBool = AtomicBool::new(false);
 /// The control thread stops when the VM is resumed.
 static CONTROL_WAITS: AtomicBool = AtomicBool::new(false);
 static CONTROL_STOPS: AtomicBool = AtomicBool::new(false);
-/// The main thread stops before it runs a VM, or before it lets a restored one continue.
 /// The main thread stops before it writes that the VM is in use, until it is decided how the process
 /// ends.
 static WAITS_FOR_RECORD: AtomicBool = AtomicBool::new(false);
+/// The main thread stops before it runs a VM, or before it lets a restored one continue.
 static WAITS_PREPARED: AtomicBool = AtomicBool::new(false);
 static WAITS_BEFORE_DEVICES: AtomicBool = AtomicBool::new(false);
 /// The same, but the first device continues already.
 static WAITS_IN_DEVICE: AtomicBool = AtomicBool::new(false);
 /// Until a restored VM may not get the real time any more.
 static WAITS_TOO_LONG: AtomicBool = AtomicBool::new(false);
+/// How many seconds a VM that has failed waits for the operator.
+static FAILURE_TIMEOUT: AtomicU32 = AtomicU32::new(0);
+/// As with `--paused`.
+static BEGINS_PAUSED: AtomicBool = AtomicBool::new(false);
 static MAIN_WAITS: AtomicBool = AtomicBool::new(false);
 static MAIN_IS_FIRST: AtomicBool = AtomicBool::new(false);
 
@@ -100,6 +104,11 @@ fn wait_until(condition: impl Fn(&Interruption) -> bool) {
 /// Whether the control thread has stopped in [`on_event`].
 pub(super) fn control_stops() -> bool {
     CONTROL_STOPS.load(Ordering::SeqCst)
+}
+
+/// Whether somebody has asked for the end.
+pub(super) fn was_asked() -> bool {
+    SHARED.get().is_some_and(|shared| lock(shared).was_asked())
 }
 
 /// Until somebody has asked for the end, the control thread does not learn what the guest does.
@@ -330,6 +339,7 @@ fn process_that_ends() {
         "Prepared" | "PreparedWithDisk" => Some(&WAITS_PREPARED),
         "BeforeDevicesWithDisk" => Some(&WAITS_BEFORE_DEVICES),
         "InDevice" | "InDeviceWithDisk" => Some(&WAITS_IN_DEVICE),
+        "BeginsPaused" | "RestoredAndWaits" => Some(&BEGINS_PAUSED),
         "TooLate" => Some(&WAITS_TOO_LONG),
         "TooLateAndMainStops" => {
             STOP_BEFORE_REPORT.store(true, Ordering::SeqCst);
@@ -337,6 +347,12 @@ fn process_that_ends() {
         }
         _ => None,
     };
+    let failure_timeout = match &*moment {
+        "FailedForASecond" => 1,
+        name if name.contains("Failed") || name == "RunningUntilAsked" => 3600,
+        _ => 0,
+    };
+    FAILURE_TIMEOUT.store(failure_timeout, Ordering::SeqCst);
     if let Some(flag) = flag {
         flag.store(true, Ordering::SeqCst);
     }
@@ -464,7 +480,8 @@ fn run_process(directory: &Path) -> ! {
     });
     let api = fs::read(directory.join("api")).unwrap();
     let code = exit_code_of(Arguments {
-        api: Some(OsString::from_vec(api).into()),
+        api: Some(socket::Arguments::at(OsString::from_vec(api))),
+        paused: BEGINS_PAUSED.load(Ordering::SeqCst),
         disks: disks.into_iter().collect(),
         nics: Vec::new(),
         boot: Boot::Kernel {
@@ -476,6 +493,7 @@ fn run_process(directory: &Path) -> ! {
         allocation: RamAllocation::OnDemand,
         isolation: true,
         ownership: ownership::Arguments::for_test(directory.join(RECORD)),
+        failure_timeout: Duration::from_secs(FAILURE_TIMEOUT.load(Ordering::SeqCst).into()),
     });
     process::exit(code.into());
 }
@@ -556,6 +574,26 @@ machine_code!(
     "jmp 2b",
 );
 
+machine_code!(
+    panic_vcpu_once,
+    "mov edx, 0x31a",
+    "in al, dx",
+    "2: hlt",
+    "jmp 2b",
+);
+
+machine_code!(
+    panic_vcpu_when_asked,
+    "mov edx, 0x319",
+    "3: in al, dx",
+    "test al, al",
+    "je 3b",
+    "mov edx, 0x312",
+    "in al, dx",
+    "2: hlt",
+    "jmp 2b",
+);
+
 machine_code!(block, "mov edx, 0x310", "in al, dx", "2: hlt", "jmp 2b",);
 
 machine_code!(
@@ -577,6 +615,10 @@ enum Guest {
     Blocks,
     Resets,
     PanicsVcpu,
+    /// Only in the first VM.
+    PanicsVcpuOnce,
+    /// When somebody has asked for the end.
+    PanicsVcpuWhenAsked,
     /// During a reset.
     PanicsMain,
     /// The same, but the thread stops while it drops its variables.
@@ -588,9 +630,9 @@ enum Guest {
     RestoredPanicsMainAndStops,
 }
 use Guest::{
-    Blocks, PanicsMain, PanicsMainAndStops, PanicsVcpu, Resets, RestoredPanicsMain,
-    RestoredPanicsMainAndStops, RestoredPanicsVcpu, RestoredTurnsOff, TurnsOff, TurnsOffLater,
-    Waits,
+    Blocks, PanicsMain, PanicsMainAndStops, PanicsVcpu, PanicsVcpuOnce, PanicsVcpuWhenAsked,
+    Resets, RestoredPanicsMain, RestoredPanicsMainAndStops, RestoredPanicsVcpu, RestoredTurnsOff,
+    TurnsOff, TurnsOffLater, Waits,
 };
 
 impl Guest {
@@ -602,6 +644,8 @@ impl Guest {
             Blocks => block(),
             Resets => reset_once(),
             PanicsVcpu => panic_vcpu(),
+            PanicsVcpuOnce => panic_vcpu_once(),
+            PanicsVcpuWhenAsked => panic_vcpu_when_asked(),
             PanicsMain => panic_main(),
             PanicsMainAndStops => panic_main_and_stop(),
             RestoredTurnsOff => turn_off_restored(),
@@ -621,11 +665,21 @@ enum Moment {
     Running,
     /// The same with a disk that the guest can write to.
     RunningWithDisk,
-    /// The same after a reset, so this is the second VM.
+    /// The same, and after a failure, the VM would wait for the operator.
+    RunningUntilAsked,
+    /// The VM has failed, and waits for the operator.
+    Failed,
+    /// The same, but not for long.
+    FailedForASecond,
+    /// The same as [`Moment::Failed`] for a VM that was restored.
+    RestoredAndFailed,
+    /// The same as [`Moment::RunningWithDisk`] after a reset, so this is the second VM.
     ResetWithDisk,
     Paused,
     /// The same with a disk that the guest can write to.
     PausedWithDisk,
+    /// The VM waits for somebody who resumes it for the first time. There is such a disk.
+    BeginsPaused,
     /// A vCPU does not answer, so a pause waits for it. There is such a disk.
     Pausing,
     /// The paused VM is reset, and a resume waits for the next one. There is such a disk.
@@ -658,6 +712,8 @@ enum Moment {
     EndingAndMainIsFirst,
     /// The VM is restored and runs, or ends by itself. So are those below.
     Restored,
+    /// The VM waits for somebody who resumes it. There is a disk that the guest can write to.
+    RestoredAndWaits,
     /// The main thread stops when everything is ready, and the VM still has not continued.
     Prepared,
     /// The same with a disk that the guest can write to.
@@ -679,6 +735,8 @@ impl Moment {
         matches!(
             self,
             Restored
+                | RestoredAndFailed
+                | RestoredAndWaits
                 | Prepared
                 | PreparedWithDisk
                 | BeforeDevicesWithDisk
@@ -697,8 +755,11 @@ impl Moment {
         matches!(
             self,
             RunningWithDisk
+                | RunningUntilAsked
                 | ResetWithDisk
                 | PausedWithDisk
+                | BeginsPaused
+                | RestoredAndWaits
                 | Pausing
                 | Resuming
                 | PreparedWithDisk
@@ -733,11 +794,12 @@ enum Step {
     CannotRun,
 }
 use Moment::{
-    BeforeDevicesWithDisk, Creating, CreatingAndMainIsFirst, Decided, Ending, EndingAndMainIsFirst,
-    InDevice, InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared, PreparedWithDisk,
-    ResetWithDisk, Resetting, Restored, Resuming, Running, RunningWithDisk, SaveHangs,
-    SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, StoppingForSave, TooLate,
-    TooLateAndMainStops, TurnedOff,
+    BeforeDevicesWithDisk, BeginsPaused, Creating, CreatingAndMainIsFirst, Decided, Ending,
+    EndingAndMainIsFirst, Failed, FailedForASecond, InDevice, InDeviceWithDisk, Paused,
+    PausedWithDisk, Pausing, Prepared, PreparedWithDisk, ResetWithDisk, Resetting, Restored,
+    RestoredAndFailed, RestoredAndWaits, Resuming, Running, RunningUntilAsked, RunningWithDisk,
+    SaveHangs, SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, StoppingForSave,
+    TooLate, TooLateAndMainStops, TurnedOff,
 };
 use Step::{
     CancelJob, CannotRun, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel,
@@ -763,7 +825,9 @@ const TERM: libc::c_int = libc::SIGTERM;
 const ENDED: &str = r#""state":"ended","pause"#;
 const ENDING: &str = r#""state":"running","activity":"ending""#;
 const PAUSED_AND_ENDING: &str = r#""state":"paused","activity":"ending""#;
+const PREPARED_AND_ENDING: &str = r#""state":"prepared","activity":"ending""#;
 const SHUTTING_DOWN: &str = r#""state":"running","activity":"shutting_down""#;
+const FAILED_AND_ENDING: &str = r#""state":"failed","activity":"ending""#;
 const BY_API: &str = "the VM was ended through the API";
 const BY_INT: &str = "SIGINT ended the VM";
 const BY_TERM: &str = "SIGTERM ended the VM";
@@ -852,6 +916,57 @@ const CASES: &[Case] = &[
         &[RESTARTS_BY_API, "SIGTERM: waiting up to ", BY_TERM],
     ),
     //
+    // The guest cannot turn its power off any more, and nobody can reset the VM.
+    case(
+        RunningUntilAsked,
+        PanicsVcpuWhenAsked,
+        &[Signal(TERM, None)],
+        3,
+        "main",
+        &["SIGTERM: waiting up to ", FAILED],
+    ),
+    case(
+        Failed,
+        PanicsVcpu,
+        &[Signal(TERM, None)],
+        3,
+        "main",
+        &[WAITS_AFTER_FAILURE, FAILED],
+    ),
+    case(
+        Failed,
+        PanicsVcpu,
+        &[Terminate(FAILED_AND_ENDING)],
+        3,
+        "main",
+        &[WAITS_AFTER_FAILURE, FAILED],
+    ),
+    case(
+        FailedForASecond,
+        PanicsVcpu,
+        &[],
+        3,
+        "main",
+        &[WAITS_AFTER_FAILURE, FAILED],
+    ),
+    // The next VM ends like every other.
+    case(
+        Failed,
+        PanicsVcpuOnce,
+        &[Reset, Terminate(ENDING)],
+        0,
+        "main",
+        &[WAITS_AFTER_FAILURE, RESTARTS_BY_API, BY_API],
+    ),
+    case(
+        RestoredAndFailed,
+        RestoredPanicsVcpu,
+        &[Signal(TERM, None)],
+        3,
+        "main",
+        &[WAITS_AFTER_FAILURE, FAILED, DO_NOT_REPEAT],
+    ),
+    //
     case(
         Paused,
         Waits,
@@ -884,6 +999,39 @@ const CASES: &[Case] = &[
         0,
         "main",
         &[BY_API],
+    ),
+    // It has not even begun.
+    case(
+        BeginsPaused,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[WAITS_FOR_RESUME, BY_TERM],
+    ),
+    case(
+        BeginsPaused,
+        Waits,
+        &[Terminate(PAUSED_AND_ENDING)],
+        0,
+        "main",
+        &[WAITS_FOR_RESUME, BY_API],
+    ),
+    case(
+        BeginsPaused,
+        Waits,
+        &[Save("failed"), Terminate(PAUSED_AND_ENDING)],
+        5,
+        "main",
+        &[WAITS_FOR_RESUME, NOT_SAVED, BY_API, AFTER_FAILURE],
+    ),
+    case(
+        BeginsPaused,
+        TurnsOff,
+        &[Resume],
+        0,
+        "main",
+        &[WAITS_FOR_RESUME, LONG_WAIT],
     ),
     // The guest still runs, so it is asked, and the pause ends without an effect.
     case(
@@ -1172,6 +1320,39 @@ const CASES: &[Case] = &[
         "signals",
         &[NOT_RESTORED, NOTHING_CHANGED],
     ),
+    // Nobody has resumed the VM, so the saved data stay as they are.
+    case(
+        RestoredAndWaits,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[WAITS_FOR_RESUME, BY_TERM],
+    ),
+    case(
+        RestoredAndWaits,
+        Waits,
+        &[Terminate(PREPARED_AND_ENDING)],
+        0,
+        "main",
+        &[WAITS_FOR_RESUME, BY_API],
+    ),
+    case(
+        RestoredAndWaits,
+        Waits,
+        &[Resume, Terminate(ENDING)],
+        0,
+        "main",
+        &[WAITS_FOR_RESUME, BY_API],
+    ),
+    case(
+        RestoredAndWaits,
+        RestoredTurnsOff,
+        &[Resume],
+        0,
+        "main",
+        &[WAITS_FOR_RESUME, LONG_WAIT],
+    ),
     // The guest has not continued, so it is not asked.
     case(
         Prepared,
@@ -1407,6 +1588,8 @@ const LONG_WAIT: &str = "test: the patience for the output is 10s";
 const NOT_STARTED: &str = "error: cannot start the VM: ";
 const NOT_RESTORED: &str = "error: cannot restore the VM: ";
 const FAILED: &str = "error: the VM cannot continue: the thread of vCPU 0 panicked";
+const WAITS_FOR_RESUME: &str = "the VM waits for tivisor resume";
+const WAITS_AFTER_FAILURE: &str = "warning: the VM has failed, and waits up to ";
 const MAIN_PANICKED: &str =
     "error in TiVisor: thread 'run::defects::end::process_that_ends' panicked";
 
@@ -1812,7 +1995,23 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         (Prepared | PreparedWithDisk | BeforeDevicesWithDisk | InDevice | InDeviceWithDisk, _) => {
             wait_for_mark()
         }
-        (RunningWithDisk, _) => wait_for_guest(&socket),
+        (RunningWithDisk | RunningUntilAsked, _) => wait_for_guest(&socket),
+        (BeginsPaused, _) => {
+            wait_for_status(&socket, r#""state":"paused","pause_reasons":["operator"]"#);
+        }
+        (RestoredAndWaits, _) => {
+            wait_for_status(&socket, r#""state":"prepared","pause"#);
+            for (method, error) in [
+                (PAUSE, "NotAllowed"),
+                ("Reset", "NotAllowed"),
+                ("PressPowerButton", "NotAllowed"),
+            ] {
+                let reply = ask(&socket, method).unwrap();
+                let expected = format!(r#"{{"error":"{VM}.{error}""#);
+                assert!(reply.starts_with(&expected), "{name}: {method}: {reply}");
+            }
+        }
+        (Failed | RestoredAndFailed, _) => wait_for_status(&socket, r#""state":"failed","pause"#),
         (ResetWithDisk, _) => {
             wait_for_status(&socket, r#""state":"running""#);
             let reply = ask(&socket, "Reset").unwrap();
@@ -1852,7 +2051,11 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
             }
             Resume => {
                 let reply = ask(&socket, RESUME).unwrap();
-                assert!(reply.starts_with(r#"{"parameters""#), "{name}: {reply}");
+                // A guest that turns its power off at once can be faster than the reply.
+                let is_fast = matches!(case.guest, TurnsOff | RestoredTurnsOff)
+                    && reply.contains("ResumeInterrupted");
+                let is_expected = reply.starts_with(r#"{"parameters""#) || is_fast;
+                assert!(is_expected, "{name}: {reply}");
             }
             CannotRun => {
                 for method in [RESUME, "Reset", PAUSE] {
@@ -1908,6 +2111,10 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         "restored the saved VM",
         "the guest had been stopped for",
     ];
+    // The VM can also end before it begins to wait.
+    if moment == RunningUntilAsked {
+        left.retain(|line| !line.contains(WAITS_AFTER_FAILURE));
+    }
     let is_warned = left
         .iter()
         .any(|line| line.contains("warning: --ownership"));
@@ -2071,6 +2278,10 @@ fn check_events(name: &str, case: &Case, replies: &[String], errors: &str) {
     let asks_guest = case.messages.iter().any(|m| m.contains("waiting up to"));
     let count_of_requests = shutting_down.len() - 1;
     assert_eq!(count_of_requests, usize::from(asks_guest), "{name}: {all}");
+    let waits = usize::from(case.messages.contains(&WAITS_AFTER_FAILURE));
+    if case.moment != RunningUntilAsked {
+        assert_eq!(count(r#""kind":"failed""#), waits, "{name}: {all}");
+    }
     // Whoever waits for a job learns its end, also if that is only decided now.
     let jobs = |code| count(&format!(r#""kind":"job","code":"{code}""#));
     let ends = ["succeeded", "failed", "canceled"].map(jobs);

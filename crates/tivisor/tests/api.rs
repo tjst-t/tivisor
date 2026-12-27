@@ -28,6 +28,8 @@ mod directory;
 mod hidden;
 #[path = "api/save.rs"]
 mod save;
+#[path = "api/start.rs"]
+mod start;
 use boot::bzimage;
 use descriptors::send_descriptors;
 use directory::Directory;
@@ -1496,16 +1498,33 @@ fn the_exit_code_tells_whether_the_vm_could_have_been_ended() {
     assert_eq!(code(&["--json"]), Some(2));
     let listener = UnixListener::bind(&socket).unwrap();
     let server = thread::spawn(move || {
-        let (mut client, _) = listener.accept().unwrap();
-        receive(&mut client).unwrap()
+        [None, Some("0f"), None].map(|instance| {
+            let (mut client, _) = listener.accept().unwrap();
+            let request = receive(&mut client).unwrap();
+            if let Some(instance) = instance {
+                let reply = format!(r#"{{"parameters":{{"instance":"{instance}"}}}}"#) + "\0";
+                client.write_all(reply.as_bytes()).unwrap();
+            }
+            request
+        })
     });
+    // Nobody was asked to end the VM yet.
+    let (code, _, errors) = client("terminate", &socket, &[]);
+    assert_eq!(code, Some(1), "{errors}");
+    assert_contains(&errors, &["the name of the process is unknown: "]);
     let (code, _, errors) = client("terminate", &socket, &[]);
     assert_eq!(code, Some(4));
     assert_contains(
         &errors,
-        &["the request was sent, but ", "\ntivisor: hint: "],
+        &[
+            "the request was sent, but ",
+            " (--instance 0f)\ntivisor: hint: ",
+        ],
     );
-    assert_contains(&server.join().unwrap(), &["Terminate"]);
+    let [first, second, third] = server.join().unwrap();
+    assert_contains(&first, &["GetCapabilities"]);
+    assert_contains(&second, &["GetCapabilities"]);
+    assert_contains(&third, &["Terminate", r#""instance":"0f""#]);
 }
 
 /// Somebody has copied the disks of a saved VM. If nobody can tell whether the VM has run since the

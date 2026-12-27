@@ -57,6 +57,9 @@ impl Operator for Fake {
     fn instance(&self) -> &str {
         "00ff"
     }
+    fn requires_instance(&self) -> bool {
+        false
+    }
 
     fn status(&self) -> Status {
         let status = self.status.lock().unwrap_or_else(PoisonError::into_inner);

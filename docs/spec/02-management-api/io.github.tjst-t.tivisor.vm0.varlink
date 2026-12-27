@@ -7,7 +7,8 @@
 # "One of" lists the values of a string. More can follow, unless it says "only".
 #
 # instance: the value from GetCapabilities. If it is given, only that process does the request.
-# Everything that changes something needs it if the VMM was started with --api-fd.
+# With --api-fd, it is necessary for all methods except GetCapabilities, GetStatus, ListJobs, and
+# Subscribe without after.
 interface io.github.tjst-t.tivisor.vm0
 
 # What the VM is doing, in short.

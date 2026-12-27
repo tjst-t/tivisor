@@ -37,6 +37,10 @@ pub trait Operator {
     /// Identifies this process among all that have used the same socket.
     fn instance(&self) -> &str;
 
+    /// Whether a request can have been meant for the VM of another process, because it had waited in
+    /// the same socket. Everything that changes something then needs the instance.
+    fn requires_instance(&self) -> bool;
+
     /// What the VM is doing now.
     fn status(&self) -> Status;
 

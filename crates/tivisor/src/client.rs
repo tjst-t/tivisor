@@ -227,11 +227,14 @@ impl Arguments {
                 instance,
                 unchanged_since,
             } => {
-                advice = "\nhint: the result is also unknown if the VM ends at the same time. The command \
-                          can be repeated, but with --instance if another VM can have the same path \
-                          by then";
-                let result =
-                    client::terminate(socket, instance.as_deref(), unchanged_since.as_deref());
+                let instance = client::instance_or_ask(socket, instance.clone());
+                let result = instance.and_then(|instance| {
+                    advice = "\nhint: the result is also unknown if the VM ends at the same time. The \
+                              command can be repeated with this argument, so that it does not end another \
+                              VM that has the same path by then";
+                    details = format!(" (--instance {instance})");
+                    client::terminate(socket, Some(&instance), unchanged_since.as_deref())
+                });
                 let reason = match &result {
                     Err(e) if e.is_changed_since_save() => Some(format!(
                         "{}. Do not use copies of the disks from after the save either: the VM can have run \

@@ -1342,6 +1342,69 @@ fn started(paused: bool) -> Event {
     Event::Started { threads, paused }
 }
 
+/// Whoever pins the vCPUs to CPUs of the host, for example, does it before the guest begins.
+#[test]
+fn a_vm_can_begin_with_a_pause() {
+    for is_reset in [false, true] {
+        let choice = Choice::new(false);
+        let (machine, ram, events) = busy_machine(&choice);
+        let handle = machine.handle();
+        machine.pause_at_start();
+        assert_eq!(handle.state(), VmState::NotStarted);
+        let result = run(machine);
+        wait_until("the VM is there", || handle.has_started());
+        assert_eq!(handle.state(), VmState::Paused);
+        if is_reset {
+            assert_eq!(handle.reset(), Ok(1));
+            wait_until("the next VM is there", || {
+                let state = handle.0.lock();
+                state.statistics.count == 1 && state.announced_vcpus().is_some()
+            });
+        }
+        spin(Duration::from_millis(20));
+        assert_eq!(counters(&ram), Some([0; VCPUS]));
+        // Somebody pauses it already.
+        assert_eq!(
+            handle.pause(TIMEOUT),
+            Err(OperationError::NotAllowed(VmState::Paused))
+        );
+        handle.resume(TIMEOUT).unwrap();
+        wait_for_progress(&ram);
+        assert!(handle.end());
+        assert_requested(&result);
+        let events = events.try_iter().filter_map(|event| match event {
+            Event::Started { paused, .. } => Some(started(paused)),
+            event @ (Event::Reset(_) | Event::Paused | Event::Resumed) => Some(event),
+            _ => None,
+        });
+        let expected: &[_] = match is_reset {
+            false => &[started(true), Event::Resumed],
+            true => &[
+                started(true),
+                Event::Reset(ResetReason::Operator),
+                started(true),
+                Event::Resumed,
+            ],
+        };
+        assert_eq!(events.collect::<Vec<_>>(), expected);
+    }
+}
+
+/// Nobody has to wait for a guest that has done nothing.
+#[test]
+fn a_vm_that_has_never_run_can_end() {
+    let (machine, ram, _events) = busy_machine(&Choice::new(false));
+    let handle = machine.handle();
+    machine.pause_at_start();
+    let result = run(machine);
+    wait_until("the VM is there", || handle.has_started());
+    // As `tivisor run` does after a signal. It stays paused.
+    assert!(handle.cancel_operations());
+    assert_eq!(counters(&ram), Some([0; VCPUS]));
+    assert!(handle.end());
+    assert_requested(&result);
+}
+
 /// A guest or an operator that resets the VM does not avoid the pause.
 #[test]
 fn a_pause_during_a_reset_stops_the_next_vm_before_its_first_instruction() {

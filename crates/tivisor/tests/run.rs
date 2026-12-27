@@ -522,6 +522,49 @@ fn linux_boots_and_turns_the_power_off() {
     assert!(output.contains(window), "{output}");
 }
 
+/// The saved data are those of a VM that has just been built, with a kernel that has done nothing.
+#[test]
+fn linux_boots_from_a_save_before_its_first_instruction() {
+    let files = Directory::new();
+    let kernel = files.file("kernel", &kernel());
+    let initramfs = files.file("initramfs", &cpio("init", &elf(linux_init())));
+    let [socket, saved] = ["api", "saved"].map(|name| files.0.join(name));
+    let with_files = |mut command: Command| {
+        command.args(["--cmdline", "console=ttyS0 panic=-1"]);
+        command.arg("--kernel").arg(&kernel);
+        command.arg("--initramfs").arg(&initramfs);
+        command
+    };
+    let mut command = with_files(tivisor(&["run", "--cpus", "2", "--memory-mib", "256"]));
+    command.arg("--paused").arg("--api").arg(&socket);
+    let process = Process::start(&mut command);
+    let client = |name: &str, more: &[&OsStr]| {
+        let mut command = tivisor(&[name, "--api"]);
+        let output = command.arg(&socket).args(more).output().unwrap();
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        (output.status.code(), text)
+    };
+    let start = Instant::now();
+    while !client("status", &["--json".as_ref()])
+        .1
+        .contains(r#""state":"paused""#)
+    {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let (code, text) = client("save", &["--terminate".as_ref(), saved.as_ref()]);
+    assert_eq!(code, Some(0), "{text}");
+    let (code, output, errors) = process.finish();
+    assert_eq!((code, &*output), (Some(0), ""), "{errors}");
+
+    let mut command = with_files(tivisor(&["restore"]));
+    let (code, output, errors) = Process::start(command.arg(&saved)).finish();
+    assert_eq!(code, Some(0), "{errors}{output}");
+    assert!(output.contains("Linux version"), "{output}");
+    assert!(output.contains("Brought up 1 node, 2 CPUs"), "{output}");
+    assert!(program_output(&output).contains("init: hello."), "{output}");
+}
+
 #[test]
 fn the_output_is_unchanged_in_a_pipe_and_escaped_on_a_terminal() {
     let files = Directory::new();

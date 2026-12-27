@@ -33,7 +33,9 @@ use landlock::Ruleset;
 /// What a VM uses, and what the process therefore has to be able to do.
 #[derive(Debug, Default)]
 pub struct Uses<'a> {
-    /// The socket for the management API, which is removed at the end.
+    /// The management API.
+    pub api: bool,
+    /// The file of its socket, if it is removed at the end.
     pub socket: Option<&'a SocketFile>,
     /// At least one disk.
     pub disks: bool,
@@ -241,7 +243,7 @@ impl Isolation {
             disks: uses.disks,
             nics: uses.nics,
             restore: uses.restore,
-            api: uses.socket.is_some(),
+            api: uses.api || uses.socket.is_some(),
             remove_socket: uses.socket.is_some(),
             ownership: uses.ownership.map(|store| store.directory().as_raw_fd()),
         };

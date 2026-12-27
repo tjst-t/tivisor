@@ -142,7 +142,7 @@ impl Server {
         self.replies.clone()
     }
 
-    /// Accepts connections of this user and of root on a socket that already listens.
+    /// Accepts connections of this user, of root and of `other` on a socket that already listens.
     ///
     /// `on_failure` is called on the thread of the server if that cannot continue because of a
     /// defect. The socket and all connections are closed then. It must not make system calls
@@ -150,6 +150,7 @@ impl Server {
     pub fn start(
         listener: UnixListener,
         operator: impl Operator + Send + Sync + 'static,
+        other: Option<libc::uid_t>,
         on_failure: impl FnOnce() + Send + 'static,
     ) -> io::Result<Self> {
         // SAFETY: the call has no memory operand and cannot fail.
@@ -158,7 +159,7 @@ impl Server {
         let answer = request::answer;
         Self::start_with(
             listener,
-            user,
+            Users { this: user, other },
             Limits::DEFAULT,
             answer,
             operator,
@@ -166,10 +167,10 @@ impl Server {
         )
     }
 
-    /// As `start`, but for another user, and with other limits and answers.
+    /// As `start`, but for other users, and with other limits and answers.
     pub(super) fn start_with(
         listener: UnixListener,
-        user: libc::uid_t,
+        users: Users,
         limits: Limits,
         answer: fn(&[u8], usize) -> request::Answer,
         operator: Arc<dyn Operator + Send + Sync>,
@@ -197,7 +198,7 @@ impl Server {
             _console: operator.console().start(wake.clone())?,
             asking: Asking::start(operator, wake.clone())?,
             wake: wake.clone(),
-            allowed_user: user,
+            users,
             clients: [const { None }; MAX_CONNECTIONS],
             accepts: Accepts::At(now),
             shared: Shared {
@@ -323,7 +324,7 @@ struct Serving {
     /// For `closing`, for the answers of the other thread, and for events of the VM.
     wake: Signal,
     /// Besides root.
-    allowed_user: libc::uid_t,
+    users: Users,
     clients: [Option<Client>; MAX_CONNECTIONS],
     accepts: Accepts,
     shared: Shared,
@@ -553,7 +554,7 @@ impl Serving {
 
     /// Begins to serve a new connection. If that is not possible or not allowed, it is closed.
     fn add(&mut self, socket: OwnedFd, now: Instant) {
-        if !peer(&socket).is_ok_and(|user| is_allowed(user, self.allowed_user)) {
+        if !peer(&socket).is_ok_and(|user| self.users.has(user)) {
             return;
         }
         if let Some(free) = self.clients.iter_mut().find(|client| client.is_none()) {
@@ -611,6 +612,16 @@ pub(super) fn peer(socket: &OwnedFd) -> io::Result<libc::uid_t> {
     }
 }
 
-pub(super) fn is_allowed(user: libc::uid_t, allowed: libc::uid_t) -> bool {
-    user == allowed || user == 0
+/// Who can connect, besides root.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Users {
+    /// The one of this process.
+    pub(super) this: libc::uid_t,
+    pub(super) other: Option<libc::uid_t>,
+}
+
+impl Users {
+    pub(super) fn has(self, user: libc::uid_t) -> bool {
+        user == self.this || user == 0 || Some(user) == self.other
+    }
 }

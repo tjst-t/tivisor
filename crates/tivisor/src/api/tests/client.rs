@@ -306,24 +306,50 @@ fn the_client_can_end_only_a_vm_that_has_not_continued() {
 #[test]
 fn the_client_can_end_the_vm() {
     let good = answer_question(TERMINATE, "00ff", &status(Vm::Creating)).unwrap();
-    for (instance, parameters) in [
-        (None, r#","parameters":{}"#),
-        (Some("a\"b"), r#","parameters":{"instance":"a\"b"}"#),
-    ] {
-        let request =
-            format!(r#"{{"method":"io.github.tjst-t.tivisor.vm0.Terminate"{parameters}}}"#);
-        let send = |reply: &[u8]| {
-            receive_for(&request, reply.into(), |path| {
-                client::terminate(path, instance, None)
-            })
-        };
-        assert!(send(&good).is_ok());
-        for unknown in [&b""[..], b"{}\0", b"{\"parameters\":{\"summary\":{}}}\0"] {
-            assert!(matches!(send(unknown), Err(ClientError::Unknown(_))));
-        }
-        let refused = send(b"{\"error\":\"a.OtherInstance\"}\0");
-        assert!(matches!(refused, Err(ClientError::Refused(_))));
+    let request =
+        r#"{"method":"io.github.tjst-t.tivisor.vm0.Terminate","parameters":{"instance":"a\"b"}}"#;
+    let send = |reply: &[u8]| {
+        receive_for(request, reply.into(), |path| {
+            client::terminate(path, Some("a\"b"), None)
+        })
+    };
+    assert!(send(&good).is_ok());
+    for unknown in [&b""[..], b"{}\0", b"{\"parameters\":{\"summary\":{}}}\0"] {
+        assert!(matches!(send(unknown), Err(ClientError::Unknown(_))));
     }
+    let refused = send(b"{\"error\":\"a.OtherInstance\"}\0");
+    assert!(matches!(refused, Err(ClientError::Refused(_))));
+}
+
+/// The request can wait until another process gets it, so it must not be without a name.
+#[test]
+fn the_client_first_asks_which_process_it_ends() {
+    let directory = Directory::for_sockets();
+    let path = directory.0.join("api");
+    let listener = UnixListener::bind(&path).unwrap();
+    let replies = [
+        r#"{"parameters":{"instance":"0f"}}"#,
+        r#"{"parameters":{"summary":{"state":"running"}}}"#,
+        // The process that answers has a defect, or hangs.
+        "{}",
+    ];
+    let server = thread::spawn(move || {
+        replies.map(|reply| {
+            let mut socket = accept(&listener, TIMEOUT).unwrap();
+            socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let mut request = [0; 1024];
+            let length = read(&socket, &mut request).unwrap();
+            socket.write_all(&terminated(reply)).unwrap();
+            String::from_utf8(request[..length].to_vec()).unwrap()
+        })
+    });
+    client::terminate(&path, None, None).unwrap();
+    // Nothing was changed.
+    let error = client::terminate(&path, None, None).unwrap_err();
+    assert!(matches!(error, ClientError::NotSent(_)), "{error}");
+    let ask = "{\"method\":\"io.github.tjst-t.tivisor.vm0.GetCapabilities\"}\0";
+    let end = "{\"method\":\"io.github.tjst-t.tivisor.vm0.Terminate\",\"parameters\":{\"instance\":\"0f\"}}\0";
+    assert_eq!(server.join().unwrap(), [ask, end, ask]);
 }
 
 #[test]

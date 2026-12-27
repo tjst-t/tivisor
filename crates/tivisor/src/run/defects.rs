@@ -51,8 +51,12 @@ const PANIC_WITH_SLOW_BACKTRACE: u64 = 6;
 const PANIC_AND_STOP: u64 = 7;
 /// Whether the control thread stops, see [`end::on_event`].
 const CONTROL_STOPS: u64 = 8;
+/// Whether somebody has asked for the end, see [`end::was_asked`].
+const IS_ASKED: u64 = 9;
+/// Like [`PANIC`], but only the first time.
+const PANIC_ONCE: u64 = 10;
 /// One more than the ones above. The guest reads 0 there.
-const PORT_COUNT: u32 = 10;
+const PORT_COUNT: u32 = 12;
 
 /// The test that is the process. Its thread has the same name.
 const PROCESS: &str = "run::defects::process_with_defects";
@@ -71,6 +75,7 @@ const WAITS_FOR_OUTPUT: &str = "test: the patience for the output is ";
 
 static BLOCKED: AtomicBool = AtomicBool::new(false);
 static MARKS_BLOCK: AtomicBool = AtomicBool::new(false);
+static HAS_PANICKED: AtomicBool = AtomicBool::new(false);
 static PANIC_IN_NEXT_VM: AtomicBool = AtomicBool::new(false);
 static STOP_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_REPORT: AtomicBool = AtomicBool::new(false);
@@ -251,7 +256,9 @@ impl Device for Defects {
             }
             IS_BLOCKED => data.fill(BLOCKED.load(Ordering::SeqCst).into()),
             CONTROL_STOPS => data.fill(end::control_stops().into()),
-            PANIC => {
+            IS_ASKED => data.fill(end::was_asked().into()),
+            PANIC_ONCE if HAS_PANICKED.swap(true, Ordering::SeqCst) => {}
+            PANIC | PANIC_ONCE => {
                 print_mark();
                 panic!("a vCPU, as the test wants");
             }
@@ -326,7 +333,7 @@ fn new_vm(cpus: u32, memory: u64) -> VmSource {
 }
 
 fn exit_code_of(arguments: Arguments) -> u8 {
-    exit_code(&arguments, arguments.find_files())
+    exit_code(&arguments, arguments.find_files(), Vec::new())
 }
 
 fn run_vm(kernel: &OsString) -> u8 {
@@ -343,6 +350,8 @@ fn run_vm(kernel: &OsString) -> u8 {
         allocation: RamAllocation::OnDemand,
         isolation: true,
         ownership: ownership::Arguments::for_test(Path::new(kernel).with_extension(RECORD)),
+        failure_timeout: Duration::ZERO,
+        paused: false,
     })
 }
 
