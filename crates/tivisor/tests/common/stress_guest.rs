@@ -24,6 +24,69 @@ use super::{boot, ram_file};
 
 pub const VCPUS: usize = 4;
 
+/// The same moment on the clocks of the host.
+#[derive(Debug, Clone, Copy)]
+pub struct HostTime {
+    /// Like the TSC, nothing changes its rate.
+    pub raw: Duration,
+    /// Something that synchronizes the time can make it faster or slower, by up to about 10 %. KVM can
+    /// use it for the timers.
+    pub monotonic: Duration,
+    /// The same rate as `monotonic`, but it can also be set.
+    pub real: Duration,
+}
+
+impl HostTime {
+    pub fn now() -> Self {
+        for _ in 0..1_000 {
+            let raw = Self::raw();
+            let now = Self {
+                raw,
+                monotonic: time_of(libc::CLOCK_MONOTONIC),
+                real: time_of(libc::CLOCK_REALTIME),
+            };
+            // The host can have done something else in between.
+            if Self::raw() - raw < Duration::from_nanos(500) {
+                return now;
+            }
+        }
+        panic!("the clocks of the host are too slow for this test: is its clocksource the TSC?");
+    }
+
+    pub fn raw() -> Duration {
+        time_of(libc::CLOCK_MONOTONIC_RAW)
+    }
+
+    /// Whether `CLOCK_MONOTONIC` had nearly the usual rate since `earlier`: within 500 ppm, which is
+    /// the limit for the correction of its frequency. The last part is for the reading of the
+    /// clocks. This is the average, so a faster change in a short part of the time stays unseen.
+    pub fn is_steady_since(&self, earlier: &Self) -> bool {
+        let raw = self.raw - earlier.raw;
+        let difference = raw.abs_diff(self.monotonic - earlier.monotonic);
+        difference <= raw / 2_000 + Duration::from_nanos(2_000)
+    }
+
+    /// The same for the time since then, and also just now. A short time alone says too little.
+    pub fn was_steady_until_now(&self) -> bool {
+        let now = Self::now();
+        while Self::raw() - now.raw < Duration::from_millis(20) {
+            std::hint::spin_loop();
+        }
+        now.is_steady_since(self) && Self::now().is_steady_since(&now)
+    }
+}
+
+fn time_of(clock: libc::clockid_t) -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is valid for writes.
+    let result = unsafe { libc::clock_gettime(clock, &raw mut time) };
+    assert_eq!(result, 0, "every supported host has this clock");
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
 const PORTS: u16 = 0x700;
 const PORTS_LEN: u32 = 0x80;
 const SHARED: u64 = 0x80_0000;
@@ -531,6 +594,8 @@ struct Timer {
     /// How many nanoseconds it needs, and the TSC just before its start.
     length: u64,
     since: u64,
+    /// The time of the host when the guest has told this.
+    started: Option<HostTime>,
     /// Interrupts since the start. For a periodic timer, those that can no longer come count too.
     interrupts: u64,
     handled: u64,
@@ -545,6 +610,9 @@ struct Timer {
     /// The last interrupts, the newest one at the end.
     last: [Arrival; 8],
     repeated: u64,
+    /// Those of `handled` that would be too early, but the clock of the host that KVM can use for
+    /// the timers was much faster than usual.
+    not_judged: u64,
     /// How many of them the restores have reported.
     reported: u64,
     /// The longest time that an interrupt came too late, in nanoseconds. This depends on the
@@ -643,14 +711,14 @@ pub struct Counts {
     pub pm_timer: Difference,
     /// A TSC, and a time on the host when the guest had not reached it yet. That is the saved one
     /// after a restore, and otherwise the first one that the guest tells.
-    base: Option<(u64, Instant)>,
+    base: Option<(u64, Duration)>,
     /// By how many nanoseconds the TSC was ahead of the host at most since then, and the least and the
     /// most of that for all VMs until now. They are below 0, and each tells how much could be wrong
     /// without a failure.
     ahead: Option<f64>,
     ahead_of_vms: Option<(f64, f64)>,
     /// When each vCPU has asked last what to do. It reads the clocks after that.
-    asked: [Option<Instant>; VCPUS],
+    asked: [Option<Duration>; VCPUS],
     /// How often the guest has started. This stays after a reset.
     pub starts: u64,
     /// What was wrong before the last reset. This stays too.
@@ -844,6 +912,9 @@ impl fmt::Display for Counts {
             if t.early > 0 {
                 write!(f, "{} TOO EARLY, {:?}, ", t.early, t.first_early)?;
             }
+            if t.not_judged > 0 {
+                write!(f, "{} not judged, ", t.not_judged)?;
+            }
             writeln!(f, "at most {late:?} late")?;
         }
         let [tsc, kvmclock, pm] = self.backwards;
@@ -1024,7 +1095,7 @@ impl Board {
     /// [`Self::attach`] counts, which is earlier.
     pub fn clocks_are_still_stopped(&self) {
         if let Some((_, time)) = &mut self.lock().counts.base {
-            *time = Instant::now();
+            *time = HostTime::raw();
         }
     }
 
@@ -1047,7 +1118,7 @@ impl Board {
         counts.end_vm();
         if let Some(saved) = saved {
             counts.saved = Some(saved);
-            counts.base = Some((saved.tsc, Instant::now()));
+            counts.base = Some((saved.tsc, HostTime::raw()));
             for (n, timer) in counts.timers.iter_mut().enumerate() {
                 // An additional one of an earlier restore may still be on its way, or it has counted
                 // for a later timer, which then still runs. But no more can come than the handler
@@ -1144,7 +1215,7 @@ impl Devices {
         let mut shared = self.board.lock();
         let Shared { counts, random } = &mut *shared;
         counts.rounds[vcpu] += 1;
-        counts.asked[vcpu] = Some(Instant::now());
+        counts.asked[vcpu] = Some(HostTime::raw());
         // Until then, interrupts would be lost.
         let is_ready = counts.entries == Self::entries().len() && !counts.rounds.contains(&0);
         if counts.is_quiet || !is_ready {
@@ -1234,19 +1305,22 @@ impl Devices {
             since_save: saved.map_or(0.0, |s| self.nanoseconds(tsc.wrapping_sub(s.tsc))),
         };
         let due = timer.length as f64 * (timer.interrupts + 1) as f64;
-        // KVM may count with a clock of the host that NTP makes faster, by 500 ppm at most, and its
-        // divider rounds. For a periodic timer, this adds up, see below.
+        // KVM may count with a clock of the host that the kernel makes faster by up to 500 ppm, and
+        // its divider rounds. For a periodic timer, this adds up, see below.
         let is_periodic = MODES[vcpu] == Mode::Periodic;
         let tolerance = if is_periodic {
             timer.length as f64 / 10.0
         } else {
             timer.length as f64 * 5e-4 + 50.0
         };
-        if !timer.pending || timer.since == u64::MAX || passed + tolerance < due {
+        let is_expected = timer.pending && timer.since != u64::MAX;
+        if !is_expected || passed + tolerance < due {
             if timer.may_repeat > 0 {
                 timer.may_repeat -= 1;
                 timer.repeated += 1;
-            } else {
+                return;
+            }
+            if !is_expected || timer.started.is_none_or(|t| t.was_steady_until_now()) {
                 timer.early += 1;
                 timer.first_early.get_or_insert(Early {
                     is_pending: timer.pending,
@@ -1256,8 +1330,9 @@ impl Devices {
                     saved,
                     last,
                 });
+                return;
             }
-            return;
+            timer.not_judged += 1;
         }
         timer.interrupts += 1;
         timer.handled += 1;
@@ -1301,6 +1376,7 @@ impl Devices {
             [1, tsc] => {
                 let timer = &mut counts.timers[vcpu];
                 (timer.since, timer.interrupts) = (tsc, 0);
+                timer.started = Some(HostTime::now());
             }
             [kind @ 2..=4, old, new] => {
                 let clock = &mut counts.backwards[kind as usize - 2];
@@ -1333,7 +1409,7 @@ impl Devices {
         // Another vCPU can have read an older one.
         let passed = self.nanoseconds(sample.tsc.saturating_sub(first));
         // The frequency of the TSC may not be exact.
-        let ahead = passed - time.elapsed().as_nanos() as f64 * 1.0005;
+        let ahead = passed - HostTime::raw().saturating_sub(time).as_nanos() as f64 * 1.0005;
         counts.ahead = Some(counts.ahead.map_or(ahead, |most| most.max(ahead)));
         let tsc = self.nanoseconds(sample.tsc);
         counts.kvmclock.add(sample.kvmclock as f64 - tsc);

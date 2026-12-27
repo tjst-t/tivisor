@@ -469,7 +469,8 @@ fn a_restore_waits_until_the_host_is_less_busy() {
     const SOME: usize = RETRIES / 2;
     for busy in [&BUSY_READINGS, &BUSY_CHECKS] {
         busy.set(SOME);
-        let (status, since) = set().unwrap();
+        let (status, since, error) = set().unwrap();
+        assert!(error <= MAX_ERROR);
         assert_common(status);
         assert_eq!(busy.get(), 0);
         // The clocks went on during all attempts, so the timers have to go on too.

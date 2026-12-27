@@ -570,6 +570,7 @@ pub struct TimedVcpus {
     vcpus: Vec<PreparedVcpu>,
     clocks: ClocksSet,
     clock_status: ClockStatus,
+    clock_error: Duration,
 }
 
 /// All vCPUs of a VM, which can run now.
@@ -625,12 +626,13 @@ impl PreparedVcpus {
             return Err(VmError::VcpuCount { vcpus: 0, values }.into());
         };
         let vm = first.vm().id();
-        let (clock_status, since) = clock::set(first.vm(), &vcpus, state, advance)?;
+        let (clock_status, since, error) = clock::set(first.vm(), &vcpus, state, advance)?;
         Ok(TimedVcpus {
             vm,
             vcpus: prepared,
             clocks: ClocksSet { since, advance },
             clock_status,
+            clock_error: Duration::from_nanos(error),
         })
     }
 }
@@ -639,6 +641,11 @@ impl TimedVcpus {
     /// Whether the vCPUs will share one clock (S-T1).
     pub fn clock_status(&self) -> ClockStatus {
         self.clock_status
+    }
+
+    /// How far from the same moment of the save the clocks can be.
+    pub(crate) fn clock_error(&self) -> Duration {
+        self.clock_error
     }
 
     /// When kvmclock had been set, or a little later.
@@ -1295,6 +1302,33 @@ mod tests {
         let control = Control::new(DeviceBus::new(AddressMap::new([]).unwrap()).1).0;
         let end = vcpu.run(&NoBus, &control).unwrap_err();
         assert_eq!(end.reason, ExitReason::TripleFault);
+    }
+
+    /// Only the register that turns the LAPIC on tells whether its timer can request an interrupt.
+    #[test]
+    fn a_new_request_is_a_mistake_if_the_lapic_is_off() {
+        const ENABLED: u64 = 1 << 11;
+        let vm = vm();
+        let mut given = vm.create_vcpus().unwrap()[0].state().unwrap();
+        let with = |registers: &[(usize, u32)]| {
+            let mut bytes = *given.lapic.as_bytes();
+            for (register, value) in registers {
+                bytes[*register..register + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            LapicState::from_bytes(bytes)
+        };
+        // One shot, with the vector 0x40, and the request for that.
+        let timer = [(0x320, 0x40), (0x380, 1000)];
+        let requested = with(&[timer[0], timer[1], (0x220, 1)]);
+        given.lapic = with(&timer);
+        let mut now = given.clone();
+        now.lapic = requested;
+        assert!(given.special.apic_base & ENABLED != 0);
+        assert_eq!(now.check_kept(&given), Ok(()));
+        for state in [&mut given, &mut now] {
+            state.special.apic_base &= !ENABLED;
+        }
+        assert_eq!(now.check_kept(&given), Err(StateError::Changed("LAPIC")));
     }
 
     #[test]

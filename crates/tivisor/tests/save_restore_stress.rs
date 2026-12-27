@@ -14,6 +14,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, OnceLock};
@@ -60,8 +61,8 @@ mod stuck;
 mod wait;
 use busy_linux::{Files, assert_no_problems, text};
 use remote::{Output, TIMEOUT};
-use saved_clocks::{HostTime, SavedClocks};
-use stress_guest::{Board, Counts, PERIOD, Random, Saved, VCPUS};
+use saved_clocks::SavedClocks;
+use stress_guest::{Board, Counts, HostTime, PERIOD, Random, Saved, VCPUS};
 use stress_linux::{Listener, Told};
 
 const RAM: u64 = 32 << 20;
@@ -177,6 +178,8 @@ struct Record {
     /// By how many nanoseconds the TSC has moved more between two saves than such a timer: those for
     /// one shot, and the periodic one.
     against_timers: RefCell<[Vec<i64>; 2]>,
+    /// Those that were not compared, because the clock that KVM can use for them had another rate.
+    unsteady: Cell<u32>,
 }
 
 /// A timer at the moment of a save.
@@ -189,12 +192,14 @@ struct RunningTimer {
     /// The TSC at the end, or how many nanoseconds are left.
     end: i64,
     tsc: u64,
+    /// Soon after the save.
+    time: HostTime,
 }
 
 /// The timers count the real time after a restore has set the clocks. So if the TSC moves less, it
 /// has gone back in the restore, also if the guest was still stopped then. The guest itself runs
-/// about 1 ms later, and sees less. Here, KVM may count with a clock of the host that NTP makes
-/// slower, by 500 ppm at most.
+/// about 1 ms later, and sees less. Here, KVM may count with a clock of the host that the kernel
+/// makes slower. With more than 500 ppm, this is not used.
 fn is_behind_timer(more: i64, passed: i64) -> bool {
     more < -1_000 - passed / 2_000
 }
@@ -233,7 +238,16 @@ impl fmt::Debug for Record {
         // A mistake of the clocks that is smaller than this can stay unseen.
         let restores = spread(&self.clocks.borrow().uncertain);
         text.field("clocks_set_within", &format_args!("{restores}"))
-            .field("not_compared", &self.clocks.borrow().skipped)
+            .field("clocks_compared", &self.clocks.borrow().compared)
+            .field("first_clocks", &self.clocks.borrow().first)
+            .field("clocks_not_known", &self.clocks.borrow().unknown)
+            .field("host_time_set", &self.clocks.borrow().skipped)
+            .field("largest_clock_error", &self.clocks.borrow().largest_error)
+            .field(
+                "largest_change_of_rate",
+                &self.clocks.borrow().largest_change,
+            )
+            .field("timers_not_compared", &self.unsteady.get())
             .field(
                 "last_read_before_save",
                 &format_args!("{}", spread(&self.unseen.borrow())),
@@ -248,15 +262,18 @@ impl fmt::Debug for Record {
 
 impl Record {
     /// Waits until the result is `Ok`. After the limit, it is late, and after 4 times the limit,
-    /// it is lost.
+    /// it is lost. Also if the machine has ended.
     fn wait_for<T>(
         &self,
+        vm: &Running,
         limit: Duration,
         mut result: impl FnMut() -> Result<T, String>,
     ) -> Result<T, String> {
         let start = Instant::now();
         let mut is_late = false;
         loop {
+            // Before the result, which can still have come from it.
+            let has_ended = vm.has_ended();
             let result = result();
             let time = start.elapsed();
             match result {
@@ -268,6 +285,7 @@ impl Record {
                     }
                     return Ok(value);
                 }
+                Err(e) if has_ended => return Err(format!("the machine has ended: {e}")),
                 Err(e) if time > 4 * limit => return Err(e),
                 Err(e) if time > limit && !is_late => {
                     println!("not yet after {time:?}: {e}");
@@ -295,10 +313,11 @@ struct Running {
     /// `None` after it has ended.
     thread: Option<JoinHandle<Result<End, MachineError>>>,
     /// The last moment at which the clocks still stood, and the first one at which they went again.
-    continued: Instant,
+    continued: Duration,
     /// Those of the saved state, until they are compared.
     clocks: Option<ClockState>,
-    restored: Arc<OnceLock<Instant>>,
+    /// With what the restore has told about the error of the clocks.
+    restored: Arc<OnceLock<(Duration, Duration)>>,
 }
 
 /// If the test fails, the guest must not slow down the others.
@@ -330,7 +349,7 @@ impl Running {
                 if let Some(board) = &told_board {
                     board.restored(&restored.timer_interrupts_added);
                 }
-                let _ = told.set(Instant::now());
+                let _ = told.set((HostTime::raw(), restored.clock_error));
             }
             // The others belong to what the test does, or depend on the host.
             if !matches!(
@@ -368,12 +387,16 @@ impl Running {
         if let Some(board) = board.filter(|_| clocks.is_some()) {
             board.clocks_are_still_stopped();
         }
-        let continued = Instant::now();
+        let continued = HostTime::raw();
         let thread = thread::spawn(move || machine.run());
         // Until the vCPUs run, it refuses to be saved.
         let start = Instant::now();
         while !waits && !handle.status().has_started {
-            assert!(start.elapsed() < 4 * TIMEOUT, "the machine does not run");
+            assert!(
+                start.elapsed() < 4 * TIMEOUT && !thread.is_finished(),
+                "the machine does not run: {:?}",
+                handle.status()
+            );
             thread::yield_now();
         }
         let mut running = Self {
@@ -409,6 +432,10 @@ impl Running {
         standstill::examine(&self.handle, save, progress)
     }
 
+    fn has_ended(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     fn pause(&self) {
         self.handle.pause(TIMEOUT).unwrap();
     }
@@ -420,7 +447,7 @@ impl Running {
     /// Lets a restored VM continue that waits.
     fn continue_restored(&mut self, record: &Record, board: &Board) {
         board.clocks_are_still_stopped();
-        self.continued = Instant::now();
+        self.continued = HostTime::raw();
         self.resume();
         self.note_clocks(record);
     }
@@ -431,8 +458,8 @@ impl Running {
         match self.clocks.take() {
             None => known.forget(),
             Some(clocks) => {
-                let restored = self.restored.get().expect("the VM has told it");
-                known.restored(&clocks, self.continued, *restored);
+                let (time, error) = *self.restored.get().expect("the VM has told it");
+                known.restored(&clocks, self.continued, time, error);
             }
         }
     }
@@ -488,7 +515,7 @@ impl Small {
 
     /// Waits until every interrupt has arrived this often since `before`.
     fn wait_for_progress(&self, before: &Counts, times: u64) -> Counts {
-        let result = self.record.wait_for(TIMEOUT, || {
+        let result = self.record.wait_for(&self.vm, TIMEOUT, || {
             let now = self.board.counts();
             now.check();
             if now.starts != before.starts {
@@ -505,15 +532,16 @@ impl Small {
     fn save(&self, files: &Files) -> SavedState {
         let began = HostTime::now();
         let result = self.vm.save(files);
+        let now = HostTime::now();
         let state = result.unwrap_or_else(|e| self.fail(&e.to_string()));
-        self.check_save(&state, files, began);
+        self.check_save(&state, files, began, now);
         state
     }
 
     /// Compares the clocks with those of the last save or restore, and with what the guest has read.
-    fn check_save(&self, state: &SavedState, files: &Files, began: HostTime) {
+    fn check_save(&self, state: &SavedState, files: &Files, began: HostTime, now: HostTime) {
         let clocks = &state.contents.clocks;
-        let result = self.record.clocks.borrow_mut().saved(clocks, began);
+        let result = self.record.clocks.borrow_mut().saved(clocks, began, now);
         result.unwrap_or_else(|e| self.fail(&e));
         let read = stress_guest::newest_tsc(&files.ram);
         let saved = *clocks.tsc.iter().min().unwrap();
@@ -524,11 +552,11 @@ impl Small {
         };
         let later = later * 1_000_000 / u64::from(clocks.host_khz);
         self.record.unseen.borrow_mut().push(later);
-        self.compare_with_timers(state);
+        self.compare_with_timers(state, now);
         self.record.in_flight.borrow_mut().add(state);
     }
 
-    fn compare_with_timers(&self, state: &SavedState) {
+    fn compare_with_timers(&self, state: &SavedState, time: HostTime) {
         let was_restored = self.record.was_restored.take();
         let clocks = &state.contents.clocks;
         let mut timers = Vec::new();
@@ -552,6 +580,7 @@ impl Small {
                 mode,
                 end,
                 tsc: clocks.tsc[vcpu],
+                time,
             };
             timers.push(new);
             let known = self.record.timers.borrow();
@@ -587,7 +616,15 @@ impl Small {
                 (if is_early { more - period } else { more }, 1)
             }
         };
-        if is_behind_timer(more, passed) {
+        let is_behind = is_behind_timer(more, passed);
+        // The rate can also have changed only at the end of the time.
+        let is_steady =
+            new.time.is_steady_since(&old.time) && (!is_behind || new.time.was_steady_until_now());
+        if !is_steady {
+            self.record.unsteady.set(self.record.unsteady.get() + 1);
+            return;
+        }
+        if is_behind {
             self.fail(&format!(
                 "the TSC is {} ns behind a timer: {old:?}, {new:?}",
                 -more
@@ -605,7 +642,7 @@ impl Small {
     /// Waits until everything has arrived, and that nothing else comes.
     fn settle(&self) {
         self.board.set_quiet(true);
-        let result = self.record.wait_for(TIMEOUT, || {
+        let result = self.record.wait_for(&self.vm, TIMEOUT, || {
             let counts = self.board.counts();
             counts.check();
             let is_idle = counts.is_idle();
@@ -692,6 +729,7 @@ fn repeat(step: Step, xapic: bool, times: u64, seed: u64) {
     );
     if step == Step::Move {
         record.in_flight.borrow().check(&SMALL_GUEST);
+        record.clocks.borrow().check(false);
         // A busy host can stop the test between the two, but not most of the time.
         let (again, at_once) = (record.again.get(), record.at_once.get());
         let is_enough = again < 20 || 2 * at_once >= again;
@@ -756,7 +794,7 @@ impl Small {
     /// Waits until the guest executes something. Before that, a reset does not count, because the
     /// VM is only starting (D-8).
     fn wait_until_it_runs(&self) {
-        let result = self.record.wait_for(TIMEOUT, || {
+        let result = self.record.wait_for(&self.vm, TIMEOUT, || {
             let has_run = self.board.counts().done() > 0;
             has_run.then_some(()).ok_or("no round".to_string())
         });
@@ -765,7 +803,7 @@ impl Small {
 
     /// Waits until the guest is about to start again, as nothing of the last one counts then.
     fn wait_for_start(&self, starts: u64) -> Counts {
-        let result = self.record.wait_for(TIMEOUT, || {
+        let result = self.record.wait_for(&self.vm, TIMEOUT, || {
             let has_started = self.board.counts().starts >= starts;
             has_started.then_some(()).ok_or("no start".to_string())
         });
@@ -801,8 +839,9 @@ impl Small {
             self.board.hold(false);
             save.join().unwrap()
         });
+        let now = HostTime::now();
         let state = state.unwrap_or_else(|e| self.fail(&e.to_string()));
-        self.check_save(&state, files, began);
+        self.check_save(&state, files, began, now);
         old.end();
         let record = &self.record;
         record.again.set(record.again.get() + 1);
@@ -826,7 +865,7 @@ impl Small {
     fn continue_with(&mut self, state: SavedState, files: &Files, waits: bool) {
         self.replace_vm(state, files, waits).end();
         if waits {
-            let result = self.record.wait_for(TIMEOUT, || {
+            let result = self.record.wait_for(&self.vm, TIMEOUT, || {
                 let is_prepared = self.vm.handle.state() == VmState::Prepared;
                 is_prepared.then_some(()).ok_or("not prepared".to_string())
             });
@@ -953,6 +992,7 @@ fn perform_randomly(xapic: bool, times: u64, limit: Duration, seed: u64) {
         start.elapsed()
     );
     record.in_flight.borrow().check(&SMALL_GUEST);
+    record.clocks.borrow().check(true);
 }
 
 const LINUX_RAM: u64 = 256 << 20;
@@ -990,9 +1030,10 @@ impl Linux {
     fn move_to_new(&mut self, files: &Files) {
         let began = HostTime::now();
         let state = self.vm.save(files);
+        let now = HostTime::now();
         let state = state.unwrap_or_else(|e| self.fail(&e.to_string()));
         let clocks = &state.contents.clocks;
-        let result = self.record.clocks.borrow_mut().saved(clocks, began);
+        let result = self.record.clocks.borrow_mut().saved(clocks, began, now);
         result.unwrap_or_else(|e| self.fail(&e));
         self.record.in_flight.borrow_mut().add(&state);
         let config = stress_linux::config(LINUX_RAM, self.parameters, &self.output, &self.listener);
@@ -1010,7 +1051,7 @@ impl Linux {
 
     /// Waits until every process has gone on, and Linux has seen the power button.
     fn wait_for_progress(&self, before: &Told, rounds: u64, limit: Duration) -> Told {
-        let result = self.record.wait_for(limit, || {
+        let result = self.record.wait_for(&self.vm, limit, || {
             let told = self.listener.told();
             told.check();
             if told.presses > self.presses {
@@ -1076,6 +1117,7 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
     );
     if step == Step::Move {
         linux.record.in_flight.borrow().check(&["Remote IRR"]);
+        linux.record.clocks.borrow().check(false);
     }
     linux.end();
 }
@@ -1133,25 +1175,99 @@ fn a_new_time_of_the_host_is_no_mistake() {
     let board = Board::new(1, false);
     let guest = Small::new(&board, &Rc::default(), None, false);
     guest.wait_for_progress(&Counts::new(1), 1);
+    let began = HostTime::now();
     let state = guest.save(&Files::in_memory());
+    // Whatever takes long after this does not matter.
+    let now = HostTime::now();
     guest.vm.end();
     let clocks = &state.contents.clocks;
-    let now = HostTime::now();
-    // As if the save had begun just before it read its clocks.
-    let real = Duration::from_nanos(clocks.real_time - 1_000_000);
-    let began = HostTime {
-        instant: now.instant - (now.real - real),
-        real,
-    };
     let mut saved = SavedClocks::default();
-    saved.saved(clocks, began).unwrap();
-    assert_eq!(saved.skipped, 0);
-    for step in [1_000_000, -1_000_000] {
-        let real = began.real.as_nanos() as i64 + step;
-        let real = Duration::from_nanos(real as u64);
-        saved.saved(clocks, HostTime { real, ..began }).unwrap();
+    saved.saved(clocks, began, now).unwrap();
+    assert_eq!((saved.first, saved.skipped), (1, 0));
+    const STEP: Duration = Duration::from_secs(1);
+    for real in [began.real + STEP, began.real - STEP] {
+        let began = HostTime { real, ..began };
+        saved.saved(clocks, began, now).unwrap();
     }
-    assert_eq!(saved.skipped, 2);
+    // After the first of them, nothing is known any more.
+    assert_eq!((saved.compared, saved.skipped), (0, 2));
+    saved.saved(clocks, began, now).unwrap();
+    assert_eq!((saved.compared, saved.unknown), (0, 1));
+    let result = catch_unwind(AssertUnwindSafe(|| saved.check(false)));
+    assert!(result.is_err(), "nothing was compared");
+    // A wrong error would hide a mistake of the clocks.
+    let wrong = ClockState {
+        error: 10_001,
+        ..clocks.clone()
+    };
+    assert!(saved.saved(&wrong, began, now).is_err());
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        saved.restored(clocks, began.raw, now.raw, Duration::from_nanos(10_001));
+    }));
+    assert!(result.is_err(), "the error of the restore is too large");
+}
+
+/// Something that synchronizes the time makes the clocks of the host 10 % faster or slower. The guest
+/// does not notice.
+#[test]
+fn another_rate_of_the_host_is_no_mistake() {
+    const PASSED: Duration = Duration::from_millis(50);
+    let board = Board::new(1, false);
+    let guest = Small::new(&board, &Rc::default(), None, false);
+    guest.wait_for_progress(&Counts::new(1), 1);
+    let clocks = guest.save(&Files::in_memory()).contents.clocks;
+    guest.vm.end();
+    let later = |clocks: &ClockState, passed: Duration, real: Duration| {
+        let mut clocks = clocks.clone();
+        let nanoseconds = passed.as_nanos() as u64;
+        clocks.kvmclock += nanoseconds;
+        clocks.pm_timer += nanoseconds;
+        for tsc in &mut clocks.tsc {
+            *tsc += nanoseconds * u64::from(clocks.host_khz) / 1_000_000;
+        }
+        clocks.real_time += real.as_nanos() as u64;
+        clocks
+    };
+    let now = HostTime::now();
+    for rate in [0.9, 1.0, 1.1] {
+        let after = |raw: Duration| HostTime {
+            raw: now.raw + raw,
+            monotonic: now.monotonic + raw.mul_f64(rate),
+            real: now.real + raw.mul_f64(rate),
+        };
+        assert_eq!(after(PASSED).is_steady_since(&now), rate == 1.0);
+        // Each save takes 10 ms and reads the clocks in the middle. One is now, and one later.
+        let half = Duration::from_millis(5);
+        let real = now.real + half.mul_f64(rate);
+        let first = ClockState {
+            real_time: real.as_nanos() as u64,
+            ..clocks.clone()
+        };
+        for (mistake, is_right) in [(0, true), (120, false)] {
+            let mut saved = SavedClocks::default();
+            saved
+                .saved(&first, after(Duration::ZERO), after(2 * half))
+                .unwrap();
+            let passed = PASSED + Duration::from_micros(mistake);
+            let second = later(&first, passed, PASSED.mul_f64(rate));
+            let result = saved.saved(&second, after(PASSED), after(PASSED + 2 * half));
+            // At this rate, the moment of the save is less certain.
+            let is_right = is_right || rate != 1.0;
+            assert_eq!(result.is_ok(), is_right, "{rate} {mistake}: {result:?}");
+            assert_eq!(saved.compared, 1);
+            assert_eq!(saved.largest_change > 900_000, rate != 1.0);
+        }
+        // Like the clocks of the host, which would be 5 ms wrong.
+        if rate != 1.0 {
+            let mut saved = SavedClocks::default();
+            saved
+                .saved(&first, after(Duration::ZERO), after(2 * half))
+                .unwrap();
+            let second = later(&first, PASSED.mul_f64(rate), PASSED.mul_f64(rate));
+            let result = saved.saved(&second, after(PASSED), after(PASSED + 2 * half));
+            result.unwrap_err();
+        }
+    }
 }
 
 #[test]

@@ -368,6 +368,12 @@ pub struct Restored {
     /// real time was before the save ([`Event::RealTimeWentBack`]). It is 0 without
     /// [`GuestTime::Real`].
     pub advance_delay: Duration,
+    /// How far the kvmclock, the TSC and the PM timer can be from the same moment, because the
+    /// restore cannot read the clocks of the host at once. If this is more than 10 us, for example
+    /// on a busy host, the restore reads them again, and fails after many attempts. The error of
+    /// the save ([`ClockState::error`](crate::clock::ClockState::error)) comes on top. Without a
+    /// common clock ([`Event::ClockNotShared`]), the vCPUs can also differ from each other by more.
+    pub clock_error: Duration,
     /// The disks that were not compared completely with the saved data, because these lack something
     /// ([`Saved::disks_partly_recorded`](crate::save::Saved::disks_partly_recorded)).
     pub disks_partly_compared: Vec<PartlyRecorded>,
@@ -737,7 +743,7 @@ impl TimedVm {
             pci,
             editor,
         } = self;
-        let clock = vcpus.clock_status();
+        let (clock, clock_error) = (vcpus.clock_status(), vcpus.clock_error());
         let vcpus = vcpus.finish()?;
         Ok(VmWithVcpus {
             restored: Restored {
@@ -749,6 +755,7 @@ impl TimedVm {
                 stopped,
                 advanced: time,
                 advance_delay,
+                clock_error,
                 disks_partly_compared,
                 timer_interrupts_added: vcpus.timer_interrupts_added.clone(),
                 missing_msrs: vcpus.missing_msrs.clone(),

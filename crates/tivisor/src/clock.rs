@@ -830,14 +830,14 @@ pub(crate) fn read(
 /// Sets all clocks to the saved values plus `advance`, before any vCPU has run (step 5 of
 /// S-L2). They go on from here, although the vCPUs do not run yet.
 ///
-/// Returns whether the vCPUs will share one clock, and a time at which the clocks already had
-/// the saved values or more.
+/// Returns whether the vCPUs will share one clock, a time at which the clocks already had the
+/// saved values or more, and how far from the same moment they can be, in nanoseconds.
 pub(crate) fn set(
     vm: &VmKeepAlive,
     vcpus: &[&Vcpu],
     state: &ClockState,
     advance: Duration,
-) -> Result<(ClockStatus, Instant), ClockError> {
+) -> Result<(ClockStatus, Instant, u64), ClockError> {
     // Names all fields, so that none can be forgotten.
     let ClockState {
         // `check` returns both.
@@ -893,7 +893,7 @@ pub(crate) fn set(
         // KVM finds out about different offsets when a vCPU runs.
         kvm_has_one_clock: reading.kvm_has_one_clock && same_tsc_offset,
     };
-    Ok((status, since))
+    Ok((status, since, reading.error))
 }
 
 #[cfg(test)]
