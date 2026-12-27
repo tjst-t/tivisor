@@ -348,7 +348,7 @@ fn process_that_ends() {
             GIVES_UP_SAVE.store(name == "SaveHangs", Ordering::SeqCst);
             Some(&SAVE_WAITS)
         }
-        "Ending" => Some(&STOP_BEFORE_REPORT),
+        "Ending" | "RestoredAndEnding" => Some(&STOP_BEFORE_REPORT),
         "Decided" => Some(&STOP_BEFORE_FINISH),
         "InRecord" => Some(&WAITS_FOR_RECORD),
         "AskedInRecord" => {
@@ -750,6 +750,8 @@ enum Moment {
     Restored,
     /// The VM waits for somebody who resumes it. There is a disk that the guest can write to.
     RestoredAndWaits,
+    /// The same as [`Moment::Ending`].
+    RestoredAndEnding,
     /// The main thread stops when everything is ready, and the VM still has not continued.
     Prepared,
     /// The same with a disk that the guest can write to.
@@ -771,6 +773,7 @@ impl Moment {
         matches!(
             self,
             Restored
+                | RestoredAndEnding
                 | RestoredAndFailed
                 | RestoredAndWaits
                 | Prepared
@@ -835,7 +838,7 @@ use Moment::{
     BeforeDevicesWithDisk, BeginsPaused, Creating, CreatingAndMainIsFirst, Decided, DiskWaits,
     Ending, EndingAndDiskWaits, EndingAndMainIsFirst, Failed, FailedForASecond, InDevice,
     InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared, PreparedWithDisk, ResetWithDisk,
-    Resetting, Restored, RestoredAndFailed, RestoredAndWaits, Resuming, Running,
+    Resetting, Restored, RestoredAndEnding, RestoredAndFailed, RestoredAndWaits, Resuming, Running,
     RunningAndDiskWaits, RunningUntilAsked, RunningWithDisk, SaveHangs, SaveHangsAndNobodyGivesUp,
     Saving, SavingPaused, SavingWithDisk, StoppingForSave, TooLate, TooLateAndMainStops, TurnedOff,
 };
@@ -1427,6 +1430,19 @@ const CASES: &[Case] = &[
         "signals",
         &[NOT_RESTORED, NOTHING_CHANGED],
     ),
+    // It was saved again, so its disks do not fit any more to what it was restored from.
+    case(
+        RestoredAndEnding,
+        Waits,
+        &[
+            Save("succeeded"),
+            Signal(TERM, Some(ENDED)),
+            Signal(INT, None),
+        ],
+        143,
+        "signals",
+        &[BY_TERM],
+    ),
     // Nobody has resumed the VM, so the saved data stay as they are.
     case(
         RestoredAndWaits,
@@ -2000,7 +2016,7 @@ impl Case {
         self.moment.save_hangs()
             || matches!(
                 self.moment,
-                Ending | EndingAndDiskWaits | TooLateAndMainStops
+                Ending | EndingAndDiskWaits | RestoredAndEnding | TooLateAndMainStops
             )
             || matches!(
                 self.guest,
@@ -2166,7 +2182,10 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
             let saving = r#""state":"paused","activity":"saving""#;
             wait_for_status(&socket, saving);
         }
-        (Ending | EndingAndDiskWaits | Decided | EndingAndMainIsFirst, Waits) => {
+        (
+            Ending | EndingAndDiskWaits | RestoredAndEnding | Decided | EndingAndMainIsFirst,
+            Waits,
+        ) => {
             wait_for_status(&socket, r#""state":"running""#);
             must_stop = true;
         }
@@ -2294,6 +2313,7 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         "2 MiB page",
         "of the guest has --disk",
         "restored the saved VM",
+        "tivisor: the saved VM in ",
         "the guest had been stopped for",
     ];
     // The VM can also end before it begins to wait.
@@ -2303,8 +2323,17 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
     let is_warned = left
         .iter()
         .any(|line| line.contains("warning: --ownership"));
-    let fits = "The disks still fit to the last saved data";
-    let is_told_to_copy = left.iter().any(|line| line.contains(fits));
+    let fits = crate::run::ownership::DISKS_FIT;
+    let advice = left.iter().find(|line| line.contains(fits));
+    let told_data = advice.map(|line| {
+        let is_given = line.contains("that this tivisor restore was given");
+        assert_ne!(
+            is_given,
+            line.contains("the saved data with the ID "),
+            "{line}"
+        );
+        is_given
+    });
     if has_record {
         left.retain(|line| !line.contains("warning: --ownership") && !line.contains(fits));
     }
@@ -2340,8 +2369,9 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
     assert_eq!(is_warned, is_told, "{name}: {errors}");
     let is_saved = matches!(case.steps, [Save("succeeded"), Signal(..), ..]);
     // The restored VM has done nothing.
-    let is_saved = is_saved || moment == TooLateAndMainStops;
-    assert_eq!(is_told_to_copy, is_told && is_saved, "{name}: {errors}");
+    let is_given = moment == TooLateAndMainStops;
+    let expected = (is_told && (is_saved || is_given)).then_some(is_given);
+    assert_eq!(told_data, expected, "{name}: {errors}");
 }
 
 /// Follows the events until the process closes the connection.

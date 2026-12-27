@@ -93,7 +93,9 @@ Arguments of run:
                       descriptor N, instead of creating one (optional). It must be a UNIX stream
                       socket that listens already. Its file stays at the end. The next process
                       can use the same socket, so most requests have to name the process then,
-                      which the commands of tivisor do. Not possible for the user nobody (65534).
+                      which the commands of tivisor do. Not possible for the user nobody (65534)
+                      or the one in /proc/sys/kernel/overflowuid, and not if that is 0 or cannot be
+                      read, because users that this system does not know could then connect.
   --api-user UID      One more user who can use the management API, as a number (optional). This
                       user can do everything with the VM, also read its memory. The file of
                       --api PATH stays closed for other users, so this is for --api-fd. Let only
@@ -192,8 +194,8 @@ Arguments of restore, which begin with a directory:
 The number of vCPUs, the RAM, the firmware, the UUID and the serial number come from the saved VM.
 Everything else is as for run.
 Only one VM may continue from the same saved data, unless each has its own copy of the disks and
-another address in the network. --ownership helps with that. The files contain all of the memory of the guest, also its keys and
-passwords, so nobody else should be able to read them.
+another address in the network. --ownership helps with that. The files contain all of the memory of
+the guest, also its keys and passwords, so nobody else should be able to read them.
 
 Arguments of status:
   --api PATH          The socket of the VM, which is the argument --api of run or restore

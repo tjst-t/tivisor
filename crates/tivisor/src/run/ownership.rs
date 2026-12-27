@@ -44,10 +44,53 @@ const IN_USE: &str = "the record can now say that the VM was not stopped properl
                       run then warns, and tivisor restore refuses saved data of this VM with \
                       --ownership-claim continues";
 
-/// What the user can do about it when saved data still have the last state.
-const COPY_DISKS: &str = "The disks still fit to the last saved data, unless something else has \
-                          used them since. If you need these data, copy the disks before anything \
-                          changes them. With the copies, --ownership-claim rolled-back is right";
+/// What follows if there is no record any more. The next `tivisor run` would only say how to create one.
+const REMOVED: &str = "somebody has removed the record, and may have started the VM without it. Before you \
+                       create a new one, make sure that the VM does not run anywhere. The new record knows \
+                       nothing about saved data";
+
+/// Which saved data have the last state of the VM, so that its disks still fit to them. There can be
+/// others, also newer ones, and with those, the disks would be destroyed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LastState {
+    /// Those that this command should restore. The VM has not continued.
+    Given,
+    /// Those of the last save from this process. The VM has not continued since then. The user can have
+    /// others that they take for the last ones: this process does not know whether tivisor save could
+    /// give the files their names, or was stopped. So the message has the ID.
+    Saved(SavedId),
+}
+
+impl LastState {
+    /// What the user can do if the record does not tell that.
+    fn advice(self) -> String {
+        let data = match self {
+            Self::Given => "the saved data that this tivisor restore was given".into(),
+            Self::Saved(id) => format!("the saved data with the ID {id}"),
+        };
+        let how_to_find = match self {
+            // The record can still have others as the last ones: it does not know about a claim before
+            // the VM continues.
+            Self::Given => {
+                ". Do not use others with these disks, even if --ownership-claim continues accepts them"
+            }
+            Self::Saved(_) => {
+                ". They can also be from a tivisor save that has ended with exit code 4 or was stopped. \
+                 tivisor restore prints the ID of the saved data in its directory, and with \
+                 --ownership-claim continues, it does not use the wrong ones. Files that end with \
+                 .partial need their right names first, as the README describes"
+            }
+        };
+        format!(
+            "{DISKS_FIT} {data}, and not to those of another moment, if nothing else has used the disks \
+             since. If you need these data, copy the disks before anything changes them. To restore these data \
+             with the copies, --ownership-claim rolled-back is right{how_to_find}"
+        )
+    }
+}
+
+/// How [`LastState::advice`] begins, which the documentation quotes.
+pub(super) const DISKS_FIT: &str = "The disks still fit to";
 
 /// Follows an error after the warning about saved data, so that nobody deletes them for nothing. This
 /// only tells what this process has done: nobody reads the record again to find changes by others.
@@ -329,7 +372,7 @@ fn not_begun(path: &Path, e: &OwnershipError, loses_saved_data: bool, messages: 
     let error = format!("--ownership {path:?}: {e}");
     if let OwnershipError::Unknown(_) = e {
         // At once, because nobody reports the error if a signal ends the process now.
-        warn(path, e, messages);
+        warn_of_error(path, e, messages);
         return error;
     }
     still_usable(loses_saved_data && !is_change_by_others(e), error)
@@ -378,12 +421,15 @@ impl InUse {
             started,
         } = self;
         let store = store.with_deadline(deadline);
-        let (result, saved_fit) = match end {
-            End::NotRun => (ownership::undo(&store, started), is_restore),
+        let (result, last_state) = match end {
+            End::NotRun => {
+                let last_state = is_restore.then_some(LastState::Given);
+                (ownership::undo(&store, started), last_state)
+            }
             End::Stopped(saved) => {
                 let generations = started.record().contents().generations.clone();
                 let result = ownership::finish(&store, started, &generations, saved);
-                (result, saved.is_some())
+                (result, saved.map(LastState::Saved))
             }
             End::Incomplete | End::Failed => return Some(started),
         };
@@ -393,17 +439,17 @@ impl InUse {
             }
             return None;
         };
-        not_ended(&path, &e.error, saved_fit, messages);
+        not_ended(&path, &e.error, last_state, messages);
         e.started.map(|started| *started)
     }
 }
 
-/// Tells what the user has to know if [`InUse::end`] cannot write the record. `saved_fit` tells
-/// whether this process has left the disks as saved data need them.
-fn not_ended(path: &Path, e: &OwnershipError, saved_fit: bool, messages: &Output) {
-    warn(path, e, messages);
-    if saved_fit && !is_change_by_others(e) {
-        messages.message(COPY_DISKS);
+/// Tells what the user has to know if [`InUse::end`] cannot write the record. `last_state` tells for
+/// which saved data this process has left the disks as they need them.
+fn not_ended(path: &Path, e: &OwnershipError, last_state: Option<LastState>, messages: &Output) {
+    warn_of_error(path, e, messages);
+    if let Some(last_state) = last_state.filter(|_| !is_change_by_others(e)) {
+        messages.message(&last_state.advice());
     }
 }
 
@@ -411,7 +457,7 @@ fn not_ended(path: &Path, e: &OwnershipError, saved_fit: bool, messages: &Output
 /// read it. They can also have run the VM with these disks. Otherwise, the host has a problem.
 fn is_change_by_others(e: &OwnershipError) -> bool {
     match e {
-        OwnershipError::Store(StoreError::Io(_)) | OwnershipError::Unknown(_) => false,
+        OwnershipError::Store(StoreError::Io(_)) | OwnershipError::Unknown(_) => e.is_removed(),
         // This process could read it before, so it was correct then. A newer TiVisor can have written
         // it.
         OwnershipError::Store(StoreError::Record(_))
@@ -423,8 +469,18 @@ fn is_change_by_others(e: &OwnershipError) -> bool {
 
 /// The record stays as it is.
 fn warn(path: &Path, reason: &dyn std::fmt::Display, messages: &Output) {
+    warn_with(path, reason, IN_USE, messages);
+}
+
+/// The record could not be written, for this reason.
+fn warn_of_error(path: &Path, e: &OwnershipError, messages: &Output) {
+    let follows = if e.is_removed() { REMOVED } else { IN_USE };
+    warn_with(path, e, follows, messages);
+}
+
+fn warn_with(path: &Path, reason: &dyn std::fmt::Display, follows: &str, messages: &Output) {
     messages.message(&format!(
-        "warning: --ownership {path:?}: {reason}; {IN_USE}"
+        "warning: --ownership {path:?}: {reason}; {follows}"
     ));
 }
 
@@ -578,9 +634,13 @@ impl Ownership {
     }
 
     /// Tells the user what follows if the process ends although the main thread has not written how the
-    /// VM has ended. Only if that is so, which is after [`Self::wait`] has taken too long. `disks_fit`
-    /// tells whether the disks still fit to saved data.
-    pub(super) fn warn_if_in_use(&self, disks_fit: impl FnOnce() -> bool, messages: &Output) {
+    /// VM has ended. Only if that is so, which is after [`Self::wait`] has taken too long. `last_state`
+    /// tells which saved data the disks still fit to.
+    pub(super) fn warn_if_in_use(
+        &self,
+        last_state: impl FnOnce() -> Option<LastState>,
+        messages: &Output,
+    ) {
         if !self.is_in_use() {
             return;
         }
@@ -589,8 +649,8 @@ impl Ownership {
         };
         let reason = "the process ends before the record says how the VM has ended";
         warn(path, &reason, messages);
-        if disks_fit() {
-            messages.message(COPY_DISKS);
+        if let Some(last_state) = last_state() {
+            messages.message(&last_state.advice());
         }
     }
 }
@@ -834,12 +894,14 @@ mod tests {
 
     /// The first two are what [`FileStore`] returns if the host has a problem. The others mean that
     /// somebody else has used the record.
-    fn errors() -> [(OwnershipError, bool); 6] {
+    fn errors() -> [(OwnershipError, bool); 11] {
         let owner = Owner {
             host: HostId::of_this_host().unwrap(),
             number: 2,
         };
         let io = || io::Error::from_raw_os_error(libc::EIO);
+        let removed = || io::Error::from_raw_os_error(libc::ENOENT);
+        let removed_on_server = || io::Error::from_raw_os_error(libc::ESTALE);
         let unreadable = Record::from_bytes(b"something else").unwrap_err().into();
         [
             (OwnershipError::Unknown(io()), false),
@@ -847,7 +909,12 @@ mod tests {
             (OwnershipError::Store(unreadable), true),
             (OwnershipError::Conflict, true),
             (OwnershipError::Refused(Refusal::NotOwner(owner)), true),
+            (OwnershipError::Refused(Refusal::NoRecord), true),
             (OwnershipError::WrongLock, true),
+            (OwnershipError::Store(removed().into()), true),
+            (OwnershipError::Store(removed_on_server().into()), true),
+            (OwnershipError::Unknown(removed()), true),
+            (OwnershipError::Unknown(removed_on_server()), true),
         ]
     }
 
@@ -863,7 +930,9 @@ mod tests {
             let text = not_begun(Path::new("d"), &error, true, &messages);
             messages.message("the end");
             let told = read(&messages, reader);
-            assert_eq!(told.contains(IN_USE), is_unknown, "{told}");
+            let is_removed = error.is_removed();
+            assert_eq!(told.contains(IN_USE), is_unknown && !is_removed, "{told}");
+            assert_eq!(told.contains(REMOVED), is_unknown && is_removed, "{told}");
             assert_eq!(text.contains(STILL_USABLE), is_as_before, "{text}");
         }
     }
@@ -873,41 +942,72 @@ mod tests {
     #[test]
     fn disks_that_somebody_else_can_have_used_do_not_fit_to_saved_data() {
         for (error, is_change) in errors() {
-            for saved_fit in [false, true] {
+            let saved = LastState::Saved(SavedId::random().unwrap());
+            for last_state in [None, Some(LastState::Given), Some(saved)] {
                 let (reader, writer) = io::pipe().unwrap();
                 let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
-                not_ended(Path::new("d"), &error, saved_fit, &messages);
+                not_ended(Path::new("d"), &error, last_state, &messages);
                 let text = read(&messages, reader);
-                assert!(text.contains(IN_USE), "{text}");
-                let expected = saved_fit && !is_change;
-                assert_eq!(text.contains(COPY_DISKS), expected, "{text}");
+                let is_removed = error.is_removed();
+                assert_eq!(text.contains(REMOVED), is_removed, "{text}");
+                assert_eq!(text.contains(IN_USE), !is_removed, "{text}");
+                assert!(is_change || !is_removed);
+                let expected = last_state.filter(|_| !is_change);
+                assert!(is_advised(&text, expected), "{text}");
             }
         }
     }
 
-    /// The same with a real record, for each end that leaves disks for which there are saved data.
+    /// Whether the messages name exactly these saved data.
+    fn is_advised(text: &str, last_state: Option<LastState>) -> bool {
+        let count = text.matches(DISKS_FIT).count();
+        match last_state {
+            None => count == 0,
+            Some(one) => {
+                let is_named = match one {
+                    LastState::Given => text.contains("that this tivisor restore was given,"),
+                    LastState::Saved(id) => text.contains(&format!("with the ID {id},")),
+                };
+                count == 1 && is_named && text.contains(&one.advice())
+            }
+        }
+    }
+
+    /// The same with a real record, for each end that leaves disks for which there are saved data. A
+    /// restored VM can also be saved again, and then its disks only fit to the new data.
     #[test]
     fn a_warning_at_the_end_only_offers_disks_that_nobody_has_used() {
-        for is_restored in [false, true] {
-            for is_changed in [false, true] {
-                let name = format!("offers-{is_restored}-{is_changed}");
+        let id = SavedId::random().unwrap();
+        let saved = Some(LastState::Saved(id));
+        for (is_restored, has_run, last_state) in [
+            (false, true, saved),
+            // This command was given no saved data, so it cannot name any.
+            (false, false, None),
+            (true, false, Some(LastState::Given)),
+            (true, true, saved),
+        ] {
+            for change in ["none", "another start", "removed"] {
+                let name = format!("offers-{is_restored}-{has_run}-{change}");
                 let (vm, ready, reader) = match is_restored {
                     true => Vm::restored(&name),
                     false => Vm::prepared_after(&name, Usage::Stopped),
                 };
                 vm.begin(ready);
-                match is_changed {
-                    true => vm.change(|contents| contents.owner.number += 1),
-                    false => vm.block(),
+                match change {
+                    "none" => vm.block(),
+                    "removed" => fs::remove_dir_all(&vm.0).unwrap(),
+                    _ => vm.change(|contents| contents.owner.number += 1),
                 }
-                let end = match is_restored {
-                    true => End::NotRun,
-                    false => End::Stopped(Some(SavedId::random().unwrap())),
+                let end = match has_run {
+                    false => End::NotRun,
+                    true => End::Stopped(Some(id)),
                 };
                 vm.1.end(|_| Ok(()), || end, &vm.2);
                 let text = vm.messages(reader);
-                assert!(text.contains(IN_USE), "{text}");
-                assert_eq!(text.contains(COPY_DISKS), !is_changed, "{text}");
+                assert_eq!(text.contains(REMOVED), change == "removed", "{text}");
+                assert_eq!(text.contains(IN_USE), change != "removed", "{text}");
+                let expected = last_state.filter(|_| change == "none");
+                assert!(is_advised(&text, expected), "{text}");
             }
         }
     }

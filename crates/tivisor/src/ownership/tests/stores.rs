@@ -157,6 +157,9 @@ enum Event {
     /// The answer is lost after the change, and then somebody else changes the record.
     UnknownThenRegisters,
     GivesAway,
+    /// Somebody has removed the record, or its server says so.
+    Removed,
+    Stale,
     /// Only one of the two is different.
     ChangesHost,
     ChangesNumber,
@@ -209,6 +212,8 @@ impl RecordStore for Script {
         let event = self.events.borrow_mut().pop().unwrap_or(Works);
         match event {
             Fails => return Err(io::Error::other("failed").into()),
+            Removed => return Err(io::Error::from_raw_os_error(libc::ENOENT).into()),
+            Stale => return Err(io::Error::from_raw_os_error(libc::ESTALE).into()),
             UnknownBefore => return lost(),
             Registers => self.change(|c| c.rollback = Some(DISK)),
             GivesAway => self.change(give_away),
@@ -320,6 +325,50 @@ fn a_vm_only_starts_if_the_record_says_so() {
     let started = begin(&store, lock(), &create).unwrap();
     assert!(*started.generation_id_changed());
     assert_eq!(store.contents().as_ref(), Some(started.record().contents()));
+}
+
+/// Whoever removes the record can also use the VM. That counts more than what was before.
+#[test]
+fn a_record_that_is_removed_during_a_change_is_noticed() {
+    let directory = TestDirectory::new();
+    for (events, is_removed) in [
+        (&[Removed][..], true),
+        (&[Stale], true),
+        (&[UnknownBefore, Removed], true),
+        (&[UnknownAfter, Stale], true),
+        (&[UnknownBefore, UnknownBefore, Removed], true),
+        (&[Fails], false),
+        (&[UnknownBefore, Fails, Fails], false),
+        (&[GivesAway], false),
+    ] {
+        let store = Script::new(Some(stopped()), &[]);
+        let lock = directory.store().lock().unwrap();
+        let started = begin(&store, lock, &start_request()).unwrap();
+        *store.events.borrow_mut() = events.iter().rev().copied().collect();
+        let error = undo(&store, started).unwrap_err().error;
+        assert_eq!(error.is_removed(), is_removed, "{events:?}: {error:?}");
+        // It is still possible that the record was the old one for some time.
+        let is_unknown = matches!(error, OwnershipError::Unknown(_));
+        assert_eq!(is_unknown, events.len() > 1, "{events:?}: {error:?}");
+    }
+
+    // Files do not have the revision that the VM has written then.
+    for removes in [true, false] {
+        let directory = TestDirectory::new();
+        let store = directory.store();
+        store
+            .replace(None, &Record::new(stopped()).unwrap())
+            .unwrap();
+        let started = begin(&store, store.lock().unwrap(), &start_request()).unwrap();
+        if removes {
+            std::fs::remove_file(directory.0.join("record")).unwrap();
+        } else {
+            register_rollback(&store, DISK).unwrap();
+        }
+        let failure = undo(&store, started).unwrap_err();
+        assert_eq!(failure.error.is_removed(), removes, "{failure:?}");
+        assert!(failure.started.is_none());
+    }
 }
 
 #[test]

@@ -29,7 +29,7 @@ use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
 
-use super::ownership::{Ownership, Ready, STILL_USABLE};
+use super::ownership::{LastState, Ownership, Ready, STILL_USABLE};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
@@ -267,8 +267,9 @@ impl Interruption {
     /// user the reason if [`Self::is_over`] was false.
     ///
     /// This also adds the last event, but not before the ownership record says how the VM has ended:
-    /// whoever gets the event may start the VM again. [`Self::tell_end`] does it then. If the main thread panics after that, the event is not
-    /// corrected, because nothing may follow the last one, and some clients have it already.
+    /// whoever gets the event may start the VM again. [`Self::tell_end`] does it then. If the main
+    /// thread panics after that, the event is not corrected, because nothing may follow the last
+    /// one, and some clients have it already.
     pub(super) fn decide(&mut self, outcome: Outcome) {
         if self.is_over() && !self.has_panicked() {
             return;
@@ -299,8 +300,8 @@ impl Interruption {
         }
     }
 
-    /// The same as [`Self::decide`] after the main thread has panicked. The user knows about the panic already, but not
-    /// what it means for the saved data and the disks.
+    /// The same as [`Self::decide`] after the main thread has panicked. The user knows about the
+    /// panic already, but not what it means for the saved data and the disks.
     pub(super) fn decide_panicked(&mut self, messages: &Output) {
         if self.is_restored {
             messages.message(DO_NOT_REPEAT);
@@ -379,12 +380,13 @@ impl Interruption {
         machine.is_unchanged_since(moment).then_some(id)
     }
 
-    /// Whether the VM has ended and its disks still fit to saved data.
-    fn disks_fit(&self) -> bool {
-        self.machine.as_ref().is_some_and(|machine| {
-            let is_unused = self.is_restored && !machine.has_continued();
-            is_unused || self.last_state(machine).is_some()
-        })
+    /// The saved data to which the disks of the VM still fit after its end.
+    fn data_for_disks(&self) -> Option<LastState> {
+        let machine = self.machine.as_ref()?;
+        if self.is_restored && !machine.has_continued() {
+            return Some(LastState::Given);
+        }
+        self.last_state(machine).map(LastState::Saved)
     }
 
     /// After an error: whether it is certain that the VM has done nothing at all. If a guest or a
@@ -769,8 +771,8 @@ pub(super) fn begin_record(
 }
 
 /// The last steps of the process, after it was decided how it ends: sends the replies that clients
-/// wait for and the last event, removes the socket, and waits until the messages are written. The limit for the messages
-/// is `timeout`, and begins now.
+/// wait for and the last event, removes the socket, and waits until the messages are written. The
+/// limit for the messages is `timeout`, and begins now.
 ///
 /// Returns the exit code, with which the caller ends the process. `None` if another thread does
 /// that.
@@ -870,8 +872,8 @@ pub(super) fn handle_signals(
                 ownership.wait();
             }
             if ends_now {
-                let disks_fit = || lock(&shared).disks_fit();
-                ownership.warn_if_in_use(disks_fit, &messages);
+                let last_state = || lock(&shared).data_for_disks();
+                ownership.warn_if_in_use(last_state, &messages);
             }
             if ends_now
                 && let Some(code) = finish(&shared, socket.as_ref(), &messages, SIGNAL_TIMEOUT)

@@ -351,7 +351,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 - ゲストの出力は、既定では捨てる（`StandardOutput=null`）。ゲストがホストのログの容量を使い切れるためである。残すときは、`LogNamespace=` で VM ごとのログに分ける。
 - ディスクとネットワークの速さには、上限を設定していない。
 - `RestrictAddressFamilies=AF_UNIX` は、だれでも接続できるホストの UNIX ソケット（D-Bus など）への接続を止めない（確かめた）。TiVisor 自身の制限では、ゲストを動かす前に `socket` と `connect` を禁止する。乗っ取られた VMM がそれも破った場合に、VM のユーザーとして何ができるかは、相手のサービスが決める。使い方の「守れないもの」に書いた。
-- `ProcSubset=pid` は使わない。`tivisor restore` が `/proc/meminfo` を読むためである。
+- `ProcSubset=pid` は使わない。`tivisor restore` が `/proc/meminfo` を、`--api-fd` と `--api-user` が `/proc/sys/kernel/overflowuid` を読むためである。
 
 **保存した VM を、systemd が起動しない・二重に復元しないための決まり：**
 

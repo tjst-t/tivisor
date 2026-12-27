@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use tivisor::api::client;
 use tivisor::ownership::{Contents, FileStore, HostId, Record, RecordStore, Usage};
+use tivisor::saved::SavedState;
 
 #[macro_use]
 mod common;
@@ -1407,7 +1408,16 @@ fn a_save_that_the_record_does_not_have_needs_the_disks_of_the_save() {
     other.unlock().unwrap();
     let record = vm.record();
     assert_eq!((record.usage, record.saved_state), (Usage::InUse, None));
+    // The user can find out which data are meant, also if there are others.
+    let state = File::open(vm.path("saved").join("state")).unwrap();
+    let id = SavedState::read_from_file(&state).unwrap().id;
+    let advice =
+        format!("The disks still fit to the saved data with the ID {id}, and not to those");
+    assert!(errors.contains(&advice), "{errors}");
+    let path = vm.path("saved");
+    let shown = format!("the saved VM in {path:?} has the ID {id}");
     let expected = [
+        &*shown,
         "was not stopped properly",
         "it can have run after",
         SET_BACK,

@@ -1054,6 +1054,9 @@ fn create(
                 unreachable!("a saved VM has files and a limit");
             };
             let state = saved::read_state(files, limit, &arguments.boot, &disk_slots, &nic_slots)?;
+            // Before the record can refuse them. So the user can compare the ID with another message.
+            let (directory, id) = (&saved.directory, state.id);
+            messages.message(&format!("the saved VM in {directory:?} has the ID {id}"));
             let ready = check(Some(RestoredFrom {
                 id: state.id,
                 keeps_generation_id: saved.keeps_generation_id,

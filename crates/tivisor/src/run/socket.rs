@@ -107,6 +107,17 @@ impl Arguments {
         &self,
         inherited: &[OwnedFd],
     ) -> Result<(UnixListener, Option<SocketFile>), String> {
+        // SAFETY: this function has no preconditions.
+        self.open_as(inherited, unsafe { libc::geteuid() }, unknown_user())
+    }
+
+    /// [`Self::open`] for this user. `unknown` is the number for unknown users on this host.
+    fn open_as(
+        &self,
+        inherited: &[OwnedFd],
+        user: libc::uid_t,
+        unknown: Option<libc::uid_t>,
+    ) -> Result<(UnixListener, Option<SocketFile>), String> {
         match &self.socket {
             Socket::Path(path) => {
                 let created = api::create_socket(path).map_err(|e| {
@@ -123,15 +134,7 @@ impl Arguments {
             }
             Socket::Inherited(number) => {
                 let failed = |reason: String| format!("cannot use --api-fd {number}: {reason}");
-                // SAFETY: this function has no preconditions.
-                let user = unsafe { libc::geteuid() };
-                if is_unknown(user, unknown_user()) {
-                    // The permissions of the file can let them all connect.
-                    return Err(failed(format!(
-                        "this process has the user ID {user}, which is also the one of everybody \
-                         whom this system does not know, so they could all use the API"
-                    )));
-                }
+                check_own_user(user, unknown).map_err(failed)?;
                 let descriptor = inherited.iter().find(|fd| fd.as_raw_fd() == *number);
                 let descriptor =
                     descriptor.ok_or_else(|| failed("this descriptor is not open".into()))?;
@@ -157,7 +160,28 @@ fn parse_user(value: &OsString) -> Result<libc::uid_t, String> {
     check_user(number(value, "--api-user")?, unknown_user())
 }
 
-/// What the administrator has chosen. Without that file, the usual number is still refused.
+/// Whether only this user, root and the one of `--api-user` can use a socket that this process has not
+/// created. The permissions of its file can let everybody connect, and the user IDs then tell who that
+/// is. `unknown` is the number for unknown users on this host.
+fn check_own_user(user: libc::uid_t, unknown: Option<libc::uid_t>) -> Result<(), String> {
+    match unknown {
+        None => Err(format!(
+            "it is not known who can use it, because {UNKNOWN_USER_SETTING} cannot be read"
+        )),
+        // They look like root, who can always connect.
+        Some(0) => Err(format!(
+            "{UNKNOWN_USER_SETTING} is 0, so everybody whom this system does not know could use the \
+             API as root"
+        )),
+        _ if is_unknown(user, unknown) => Err(format!(
+            "this process has the user ID {user}, which is also the one of everybody whom this \
+             system does not know, so they could all use the API"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What the administrator has chosen, if that is known.
 fn unknown_user() -> Option<libc::uid_t> {
     let setting = fs::read_to_string(UNKNOWN_USER_SETTING);
     setting.ok().and_then(|text| text.trim().parse().ok())
@@ -182,6 +206,57 @@ fn check_user(user: u64, unknown: Option<libc::uid_t>) -> Result<libc::uid_t, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_socket_of_others_needs_a_user_that_nobody_else_can_be() {
+        for (user, unknown, expected) in [
+            (1000, Some(65534), None),
+            (0, Some(65534), None),
+            (1000, Some(1001), None),
+            (65534, Some(65534), Some("user ID 65534, which is also")),
+            // The kernel can still have used the usual number for them before.
+            (65534, Some(1000), Some("user ID 65534, which is also")),
+            (1000, Some(1000), Some("user ID 1000, which is also")),
+            (0, Some(0), Some("is 0, so everybody")),
+            (1000, Some(0), Some("is 0, so everybody")),
+            (1000, None, Some("cannot be read")),
+            (65534, None, Some("cannot be read")),
+        ] {
+            let error = check_own_user(user, unknown).err();
+            let is_right = match (&error, expected) {
+                (None, None) => true,
+                (Some(error), Some(part)) => error.contains(part),
+                _ => false,
+            };
+            assert!(is_right, "{user}, {unknown:?}: {error:?}");
+        }
+        assert_ne!(unknown_user(), None);
+    }
+
+    /// This does not open a socket with a path, because that changes the umask of all tests.
+    #[test]
+    fn a_socket_of_others_is_not_used_if_unknown_users_could_use_it() {
+        for (user, unknown, is_possible) in [
+            (1000, Some(65534), true),
+            (65534, Some(65534), false),
+            (1000, Some(1000), false),
+            (1000, Some(0), false),
+            (1000, None, false),
+        ] {
+            let name = format!("tivisor-of-others-{}", std::process::id());
+            // The path of a socket has to be short, whatever TMPDIR is.
+            let path = std::path::Path::new("/tmp").join(name);
+            let listener: OwnedFd = UnixListener::bind(&path).unwrap().into();
+            fs::remove_file(&path).unwrap();
+            let number = listener.as_raw_fd().to_string();
+            let arguments = Arguments::new(None, Some(number.into()), None);
+            let result = arguments
+                .unwrap()
+                .unwrap()
+                .open_as(&[listener], user, unknown);
+            assert_eq!(result.is_ok(), is_possible, "{user}, {unknown:?}");
+        }
+    }
 
     #[test]
     fn the_user_that_stands_for_unknown_ones_is_refused() {

@@ -1116,6 +1116,10 @@ fn the_user_sees_which_disk_is_in_which_slot() {
     .concat();
     let (before, _) = errors.split_once("tivisor: restored the saved VM").unwrap();
     assert!(before.contains(&expected), "{errors}");
+    // Also which data these are.
+    let (path, id) = (saved.path(), saved.state().id);
+    let line = format!("tivisor: the saved VM in {path:?} has the ID {id}\n");
+    assert!(before.contains(&line), "{errors}");
 }
 
 fn now() -> u64 {

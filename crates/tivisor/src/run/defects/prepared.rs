@@ -406,3 +406,24 @@ fn the_reason_of_a_vm_that_did_not_start_has_no_advice() {
         "{text}"
     );
 }
+
+/// The VM can have run, or somebody can still see how it ends.
+#[test]
+fn a_panic_with_a_vm_does_not_tell_that_saved_data_are_still_usable() {
+    for has_vm in [false, true] {
+        let machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+        let (reader, writer) = io::pipe().unwrap();
+        let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+        let mut interruption = Interruption::default();
+        interruption.has_warned_about_saved_data = true;
+        interruption.machine = has_vm.then(|| machine.handle());
+        interruption.decide_panicked(&messages);
+        messages.message("the end");
+        messages.finish(TIMEOUT);
+        let mut text = [0; 4096];
+        let length = (&reader).read(&mut text).unwrap();
+        let text = String::from_utf8_lossy(&text[..length]);
+        let is_told = text.contains(crate::run::ownership::STILL_USABLE);
+        assert_eq!(is_told, !has_vm, "{text}");
+    }
+}

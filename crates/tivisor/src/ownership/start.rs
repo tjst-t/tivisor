@@ -455,6 +455,38 @@ impl fmt::Display for OwnershipError {
 
 impl std::error::Error for OwnershipError {}
 
+impl OwnershipError {
+    /// Whether the record does not exist any more, although this process has read it before.
+    pub fn is_removed(&self) -> bool {
+        match self {
+            Self::Refused(Refusal::NoRecord) => true,
+            Self::Store(StoreError::Io(e)) | Self::Unknown(e) => is_missing(e),
+            Self::Store(StoreError::Record(_))
+            | Self::Refused(_)
+            | Self::WrongLock
+            | Self::Conflict => false,
+        }
+    }
+}
+
+/// Whether there is no record now.
+#[cfg(not(miri))]
+fn is_gone(store: &dyn RecordStore) -> bool {
+    match store.read() {
+        Ok(record) => record.is_none(),
+        Err(StoreError::Io(e)) => is_missing(&e),
+        Err(StoreError::Record(_)) => false,
+    }
+}
+
+/// Whether there is no such file. On NFS, one that was open before is then a stale handle.
+fn is_missing(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::StaleNetworkFileHandle
+    )
+}
+
 impl<E: Into<StoreError>> From<E> for OwnershipError {
     fn from(e: E) -> Self {
         Self::Store(e.into())
@@ -477,6 +509,10 @@ fn replace(
             // Even if the record was the new one for some time, it is not any more.
             (Err(ReplaceError::Conflict), _) => return Err(OwnershipError::Conflict),
             (Err(ReplaceError::Unknown(e)), _) => unknown = Some(e),
+            // Then the earlier error does not matter any more, but somebody has used the record.
+            (Err(ReplaceError::NotReplaced(StoreError::Io(e))), Some(_)) if is_missing(&e) => {
+                return Err(OwnershipError::Unknown(e));
+            }
             // This attempt did nothing, but an earlier one can have.
             (Err(ReplaceError::NotReplaced(_)), Some(e)) => unknown = Some(e),
             (Err(ReplaceError::NotReplaced(e)), None) => return Err(OwnershipError::Store(e)),
@@ -693,7 +729,11 @@ pub fn undo(store: &dyn RecordStore, started: Started) -> Result<Record, FinishE
         replace(store, Some(started.record.revision()), &record)?;
         Ok(record)
     };
-    let result = undo();
+    let result = undo().map_err(|e| match e {
+        // A store does not tell what is there instead.
+        OwnershipError::Conflict if is_gone(store) => OwnershipError::Refused(Refusal::NoRecord),
+        e => e,
+    });
     let is_final = matches!(result, Err(OwnershipError::Conflict));
     end(started, result, is_final)
 }
