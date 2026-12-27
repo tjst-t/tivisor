@@ -232,7 +232,8 @@ Exit codes of run and restore:
          avoids it until there is a new version.
 If restore ends with anything but 1 or 2, also because of SIGKILL, do not restore the same saved data
 again: the disks may have changed. This stays so if a later attempt ends with 1. So do not let
-anything start restore again automatically, for example Restart=on-failure of systemd.
+anything start restore again automatically, for example Restart=on-failure of systemd or a service
+that starts with the host.
 
 Exit codes of the commands for a running VM:
   0  The status or the last event was printed, or the VM does what it was asked for

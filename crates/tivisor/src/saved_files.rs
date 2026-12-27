@@ -8,6 +8,8 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+use tivisor::saved::{SavedState, SavedStateError};
+
 use crate::preparation::{ArgumentFile, FoundFile};
 
 mod new;
@@ -21,6 +23,11 @@ pub const RAM: &str = "ram";
 /// The error for an argument that begins with `-` and has no meaning. It is not taken for a directory,
 /// because it is usually a mistake.
 pub fn unknown_argument(argument: &OsStr) -> String {
+    if argument == "--" {
+        return "unknown argument \"--\"; it does not separate arguments here. If the name of the \
+                directory begins with \"-\", write \"./\" before it"
+            .into();
+    }
     let path = Path::new(".").join(argument);
     format!("unknown argument {argument:?}; write {path:?} if this is the directory")
 }
@@ -28,7 +35,8 @@ pub fn unknown_argument(argument: &OsStr) -> String {
 /// The files, open for reading.
 #[derive(Debug)]
 pub struct SavedFiles {
-    pub state: File,
+    /// Only for [`Self::read_state`].
+    state: File,
     pub ram: File,
 }
 
@@ -52,6 +60,14 @@ impl SavedFiles {
             state: open(STATE)?,
             ram: open(RAM)?,
         })
+    }
+
+    /// Reads the state. This has to come after the restrictions of the process, because the content
+    /// can come from somebody else.
+    pub fn read_state(&self) -> Result<SavedState, SavedStateError> {
+        #[cfg(test)]
+        crate::run::defects::before_state();
+        SavedState::read_from_file(&self.state)
     }
 }
 

@@ -184,9 +184,8 @@ pub(super) fn read_state(
     disk_slots: &[u8],
     nic_slots: &[u8],
 ) -> Result<SavedState, String> {
-    #[cfg(test)]
-    super::defects::before_state();
-    let state = SavedState::read_from_file(&files.state)
+    let state = files
+        .read_state()
         .map_err(|e| format!("the file {STATE:?} of the saved VM is not usable: {e}"))?;
     // First, because the devices of both kinds have other places.
     check_start(state.contents.firmware.is_some(), boot)?;

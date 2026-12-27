@@ -921,15 +921,42 @@ fn other_devices_are_refused() {
 #[test]
 fn the_user_sees_which_disk_is_in_which_slot() {
     let saved = Saved::new(&[false, false, true]);
+    // A terminal must not get the characters of a name as they are.
+    let strange = saved.disks[0].0.with_extension("\u{1b}[31m\ntivisor: x");
+    fs::hard_link(&saved.disks[0].0, &strange).unwrap();
+    let paths = [&strange, &saved.disks[1].0, &saved.disks[2].0];
     let mut command = saved.command_without_disks();
     for (name, disk) in [("--disk", 1), ("--disk", 0), ("--read-only-disk", 2)] {
-        command.arg(name).arg(&saved.disks[disk].0);
+        command.arg(name).arg(paths[disk]);
     }
-    let errors = Restored::start(&saved, &mut command).turn_off();
     let line = |slot, name, disk: usize| {
-        let path = &saved.disks[disk].0;
+        let path = paths[disk];
         format!("tivisor: PCI slot {slot} of the guest has {name} {path:?}\n")
     };
+    // Also before an error, which can be the result of a wrong order.
+    let mut other = saved.command_without_disks();
+    let larger = saved.disks[1].0.with_extension("larger");
+    let file = fs::File::create(&larger).unwrap();
+    file.set_len(fs::metadata(paths[1]).unwrap().len() * 2)
+        .unwrap();
+    drop(file);
+    other.arg("--disk").arg(paths[0]).arg("--disk").arg(&larger);
+    other.arg("--read-only-disk").arg(paths[2]);
+    let output = other.output().unwrap();
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{errors}");
+    let (before, _) = errors.split_once("cannot restore the VM: ").unwrap();
+    assert!(before.contains(&line(2, "--disk", 0)), "{errors}");
+    assert!(before.contains(&format!("{larger:?}")), "{errors}");
+    for path in [&strange, &larger] {
+        // The other ones are deleted with the saved VM.
+        assert!(path.exists());
+    }
+
+    let errors = Restored::start(&saved, &mut command).turn_off();
+    assert!(!errors.contains('\u{1b}'), "{errors}");
+    fs::remove_file(&strange).unwrap();
+    fs::remove_file(&larger).unwrap();
     let expected = [
         line(2, "--disk", 1),
         line(3, "--disk", 0),
@@ -1144,6 +1171,11 @@ fn wrong_arguments_are_explained() {
         (
             &["-d", "--kernel=k"],
             "unknown argument \"-d\"; write \"./-d\" if this is the directory",
+        ),
+        (
+            &["--kernel=k", "--", "-d"],
+            "\"--\"; it does not separate arguments here. If the name of the directory begins with \
+             \"-\", write \"./\"",
         ),
         (
             &["d", "--kernel=k", "--cpu=1"],

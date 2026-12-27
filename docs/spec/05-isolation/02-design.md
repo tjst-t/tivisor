@@ -325,7 +325,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | 新しい権限 | `NoNewPrivileges=yes`、`CapabilityBoundingSet=`（空）、`RestrictNamespaces=yes` |
 | システムコール | `SystemCallFilter=` は広めにする。`seccomp` と `landlock_*` を許可しないと、内側の制限をかけられない |
 | 終了 | `TimeoutStopSec=90`（[管理 API の設計](../02-management-api/design.md)の 3.2）、`LimitCORE=0` |
-| 自動の再起動 | `Restart=no`。`tivisor restore` では、ほかの値にしない。同じ保存データからもう一度復元して、ディスクを壊し得る（[VMM のソケット](../02-management-api/02-vmm-socket.md)の 10.1） |
+| 自動の再起動 | `Restart=no`。`tivisor restore` では、ほかの値にしない。`systemctl enable` もしない（ホストを起動するたびに復元する）。同じ保存データからもう一度復元して、ディスクを壊し得る（[VMM のソケット](../02-management-api/02-vmm-socket.md)の 10.1） |
 
 - **CPU の上限は、プロセス全体にかける。** 装置、制御、API のスレッドも、ゲストの操作で CPU を使うためである（D-35 の運用の条件）。
 - `MemoryMax=` は、RAM の大きさに、VMM 自身が使う分を足した値にする。足す量は、実装のときに測って決める。

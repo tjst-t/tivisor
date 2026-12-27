@@ -205,7 +205,7 @@ The number of vCPUs, the size of the RAM, the UUID and the serial number come fr
 
 All others are the same as for `tivisor run`. **If it ends with anything but 1 or 2, do not use the data again.** This includes an end without a message, for example when the host has too little memory and kills the process (a shell shows 137). It stays so if a later attempt with the same data ends with 1, because that is only about the later attempt.
 
-**Do not let anything start `tivisor restore` again automatically,** for example `Restart=on-failure` or `Restart=always` of systemd, or the restart policy of a container. The second start would continue from the same data with disks that the first one has changed, and destroy the file systems of the guest.
+**Do not let anything start `tivisor restore` again automatically,** for example `Restart=on-failure` or `Restart=always` of systemd, or the restart policy of a container. The second start would continue from the same data with disks that the first one has changed, and destroy the file systems of the guest. The same happens if a service for `tivisor restore` starts with the host, for example after `systemctl enable`: even with `Restart=no`, every start of the host would restore the same data again.
 
 ## Starting from a disk with UEFI
 

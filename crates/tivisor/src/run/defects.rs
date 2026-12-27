@@ -213,7 +213,7 @@ pub(super) fn before_vm() {
 
 /// Called before the state of a saved VM is read. Also finds code that reads it too early, but
 /// reports the error later.
-pub(super) fn before_state() {
+pub(crate) fn before_state() {
     let is_restricted = IS_RESTRICTED.load(Ordering::SeqCst);
     assert!(is_restricted, "the state is read before the restrictions");
 }
