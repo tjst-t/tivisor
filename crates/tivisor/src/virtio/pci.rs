@@ -208,7 +208,13 @@ struct Core {
     signal: Signal,
     io: IoTracker,
     failures: Failures,
+    /// See [`VirtioPci::after_giving_up_for_test`].
+    #[cfg(test)]
+    after_giving_up: Mutex<Option<AfterGivingUp>>,
 }
+
+#[cfg(test)]
+type AfterGivingUp = Box<dyn FnOnce(&dyn Backend) + Send>;
 
 /// Where the device reports its failures. They can come before the control thread is known,
 /// because a restore can find one.
@@ -610,10 +616,19 @@ impl Core {
         self.finish_io(engine);
     }
 
-    /// Call this after somebody has begun to wait for the end of the I/O.
+    /// Call this after somebody has begun to wait for the end of the I/O ([`IoTracker::wait`],
+    /// [`IoTracker::end`]), and not before. A thread of the backend can have a request that needs
+    /// something else first, but does not wait for it yet. In this order, the thread either finds
+    /// that somebody waits, and puts the request back itself, or it was early enough for this. In
+    /// the other order, both could miss it, and whoever waits would also wait for the other thing.
     fn give_up_waiting(&self, engine: &mut Engine) {
         if let Err(fault) = contain(|| engine.backend.give_up_waiting()) {
             self.fail(engine, &fault);
+        }
+        #[cfg(test)]
+        {
+            let act = lock(&self.after_giving_up).take();
+            act.into_iter().for_each(|act| act(&*engine.backend));
         }
     }
 
@@ -889,6 +904,8 @@ impl VirtioPci {
                 signal,
                 io,
                 failures: Failures::default(),
+                #[cfg(test)]
+                after_giving_up: Mutex::default(),
             })
         })?;
         let has_state = core.engine.lock().backend.state().is_some();
@@ -929,6 +946,18 @@ impl VirtioPci {
     #[cfg(test)]
     pub(super) fn run_for_test(&self) {
         while thread::Work::run(&*self.core) {}
+    }
+
+    /// Calls `act` once, right after the backend has put back the requests that would end only
+    /// after something else.
+    #[cfg(test)]
+    pub(super) fn after_giving_up_for_test(&self, act: impl FnOnce(&dyn Backend) + Send + 'static) {
+        *lock(&self.core.after_giving_up) = Some(Box::new(act));
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_for_flush_for_test(&self) -> usize {
+        self.core.engine.lock().backend.waiting_for_flush()
     }
 
     #[cfg(test)]

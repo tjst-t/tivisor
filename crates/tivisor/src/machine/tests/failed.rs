@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use super::end::{Blocked, Next};
 use super::hook::{self, Point};
 use super::pause::{Ram, counters, image_with, run, vm_is_paused, wait_until};
+use super::restore::run_with;
 use super::*;
 use crate::blockers::{Code, IO_LIMIT};
 use crate::bus::{ConfigChange, Device};
@@ -381,6 +382,42 @@ fn a_reset_is_refused_from_the_decision_to_end() {
         let _ = guest.result.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(guest.handle.reset_statistics().count, count);
     }
+}
+
+/// The next VM cannot be created, because the resume itself still keeps the last one, for longer than
+/// the machine waits. So none runs after the resume. That is decided, but the machine has no result
+/// yet.
+#[test]
+fn a_resume_is_interrupted_if_no_vm_can_follow() {
+    let (for_test, is_over) = channel();
+    let (go, wait) = channel::<()>();
+    let guest = Guest::start(
+        Duration::ZERO,
+        |_| false,
+        |mut machine| {
+            machine.leave_timeout = Duration::from_millis(1);
+            let result = run_with(machine, Point::Over, move |handle| {
+                let _ = for_test.send(handle.result());
+                let _ = wait.recv();
+            });
+            let (sender, only_result) = channel();
+            thread::spawn(move || sender.send(result.recv().unwrap().1));
+            only_result
+        },
+    );
+    guest.assert_runs();
+    guest.handle.pause(TIMEOUT).unwrap();
+    let handle = guest.handle.clone();
+    hook::set(Point::Resumed, move || {
+        handle.reset().unwrap();
+        assert_eq!(is_over.recv_timeout(TIMEOUT).unwrap(), None);
+    });
+    let resumed = guest.handle.resume(TIMEOUT);
+    assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
+    go.send(()).unwrap();
+    let error = guest.result.recv_timeout(TIMEOUT).unwrap().unwrap_err();
+    assert!(matches!(error, MachineError::StillInUse), "{error}");
+    assert_eq!(guest.handle.reset_statistics().count, 1);
 }
 
 /// Whether the time is over or not, a reset that was successful is done.

@@ -1140,6 +1140,11 @@ impl Backend for Blk {
         self.pool.put_back_waiting();
     }
 
+    #[cfg(test)]
+    fn waiting_for_flush(&self) -> usize {
+        self.pool.waiting_for_flush()
+    }
+
     fn reset(&mut self) {
         self.durable = true;
         // The failed requests are gone.

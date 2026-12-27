@@ -239,6 +239,12 @@ pub(crate) trait Backend: Send {
     /// [`Self::flush`].
     fn give_up_waiting(&mut self) {}
 
+    /// How many requests [`Self::give_up_waiting`] would put back.
+    #[cfg(test)]
+    fn waiting_for_flush(&self) -> usize {
+        0
+    }
+
     /// Forgets all requests, features and settings of the driver. No I/O is in flight now.
     /// The queues are gone already, so the requests are only dropped. After a panic in here,
     /// the device does not work any more.

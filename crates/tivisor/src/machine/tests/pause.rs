@@ -12,6 +12,7 @@ use std::sync::{OnceLock, Weak};
 
 use super::end::{Blocked, Next};
 use super::hook::{self, Point};
+use super::restore::{ended, run_with};
 use super::*;
 use crate::bus::{ConfigChange, Device};
 use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
@@ -947,7 +948,11 @@ fn a_resume_succeeds_only_if_a_vm_runs_afterwards() {
                 if is_reset {
                     for_hook.reset_statistics().count == 1
                 } else {
-                    for_hook.result().is_some()
+                    // The result can be known before the vCPUs have to end. If all of them run in
+                    // between, the resume is a success.
+                    let state = for_hook.0.lock();
+                    let vcpus = state.announced_vcpus();
+                    state.known_result().is_some() && vcpus.is_none_or(ThreadsHandle::is_ending)
                 }
             });
         });
@@ -955,6 +960,136 @@ fn a_resume_succeeds_only_if_a_vm_runs_afterwards() {
         handle.end();
         let _ = result.recv_timeout(TIMEOUT).expect("the machine ends");
     }
+}
+
+/// The machine has no result yet, and only the request tells that no other VM follows.
+#[test]
+fn an_end_interrupts_a_resume_before_the_machine_has_a_result() {
+    let (machine, _, _) = busy_machine(&Choice::new(false));
+    let handle = machine.handle();
+    let (go, wait) = channel::<()>();
+    let result = run_with(machine, Point::Over, move |_| {
+        let _ = wait.recv();
+    });
+    wait_until("the machine runs", || handle.has_started());
+    handle.pause(TIMEOUT).unwrap();
+    let for_hook = handle.clone();
+    hook::set(Point::Resumed, move || assert!(for_hook.end()));
+    let resumed = handle.resume(TIMEOUT);
+    assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
+    assert_eq!(handle.result(), None);
+    go.send(()).unwrap();
+    ended(&result);
+}
+
+/// A function that keeps the control thread when the guest moves it.
+struct Keeper {
+    function: Function,
+    keeps: AtomicBool,
+    has_control: AtomicBool,
+}
+
+impl PciFunction for Keeper {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.function.config_read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.function.config_write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        let start = Instant::now();
+        while self.keeps.load(SeqCst) && start.elapsed() < TIMEOUT {
+            self.has_control.store(true, SeqCst);
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.function.decoding()
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+    fn resume(&self, _: &mut SlowOperations) {}
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
+}
+
+/// The control thread waits for a device, so neither it nor the machine knows that the power is off.
+#[test]
+fn a_power_off_interrupts_a_resume_although_the_control_thread_is_blocked() {
+    let keeper = Arc::new(Keeper {
+        function: Function::new(),
+        keeps: AtomicBool::new(false),
+        has_control: AtomicBool::new(false),
+    });
+    let choice = Choice::new(false);
+    // No vCPU moves the device yet. Otherwise, all could do so after the pause, and then none turns
+    // the power off.
+    *choice.random.lock().unwrap() = Box::new(|| 0);
+    let device = Arc::clone(&keeper);
+    let (machine, _, _) = busy_machine_with(&choice, move |_| Arc::clone(&device) as _);
+    let handle = machine.handle();
+    let result = run(machine);
+    wait_until("the machine runs", || handle.has_started());
+    handle.pause(TIMEOUT).unwrap();
+    // The first answer lets one vCPU move the device, and the others go on (see [`Choice::read`]).
+    let mut next = 2_u64 << 32;
+    *choice.random.lock().unwrap() = Box::new(move || std::mem::take(&mut next));
+    keeper.keeps.store(true, SeqCst);
+    let (for_hook, device) = (handle.clone(), Arc::clone(&keeper));
+    hook::set(Point::Resumed, move || {
+        wait_until("the control thread is blocked", || {
+            device.has_control.load(SeqCst)
+        });
+        choice.power_off.store(true, SeqCst);
+        // Before that, all vCPUs run, and the resume is a success.
+        wait_until("the vCPUs have to end", || {
+            let state = for_hook.0.lock();
+            let vcpus = state.announced_vcpus().unwrap();
+            vcpus.is_ending()
+        });
+    });
+    let resumed = handle.resume(TIMEOUT);
+    assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
+    assert_eq!(handle.result(), None);
+    keeper.keeps.store(false, SeqCst);
+    let end = result.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(end.unwrap(), End::PoweredOff);
+}
+
+/// The VM of the operation has ended, and somebody starts the machine again. That is no success of the
+/// resume, although nothing but the number of the run tells it.
+#[test]
+fn a_new_start_does_not_hide_that_a_resume_was_interrupted() {
+    let (mut machine, _, _) = busy_machine(&Choice::new(false));
+    let handle = machine.handle();
+    let (sender, results) = channel();
+    thread::spawn(move || {
+        for _ in 0..2 {
+            let _ = sender.send(machine.run());
+        }
+    });
+    wait_until("the machine runs", || handle.has_started());
+    handle.pause(TIMEOUT).unwrap();
+    let for_hook = handle.clone();
+    hook::set(Point::Resumed, move || {
+        assert!(for_hook.end());
+        // It gets no further, because the resume still keeps the last VM.
+        wait_until("the machine is started again", || {
+            let state = for_hook.0.lock();
+            state.runs == 2 && matches!(state.phase, Phase::Starting)
+        });
+    });
+    let resumed = handle.resume(TIMEOUT);
+    assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
+    assert_requested(&results);
+    wait_until("the next VM runs", || {
+        handle.0.lock().announced_vcpus().is_some()
+    });
+    assert!(handle.end());
+    assert_requested(&results);
 }
 
 /// The machine ends and starts again after the operation has begun.

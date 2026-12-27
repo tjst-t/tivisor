@@ -2,9 +2,7 @@
 
 use super::*;
 use crate::devices::{NotFlushed, NotStopped, StoppedDevices};
-use crate::host_work::HostWork;
 use crate::limit::Limit;
-use crate::pci::PciFunction as _;
 
 const LOST: &str = "an earlier flush of the disk has failed: ";
 
@@ -650,6 +648,46 @@ fn a_request_goes_back_if_somebody_waits_already() {
     assert_eq!(driver.wait(), (0, OK, 1));
 }
 
+/// The same if a request needs the flush only when the others were put back already. Its thread has
+/// to find that somebody waits, or the request would stay until the host has ended the flush.
+#[test]
+fn a_request_goes_back_if_it_is_later_than_the_others() {
+    for what in ["reset", "bus master", "end"] {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let (machine, mut devices) = machine(&[&host.disk(options())]);
+        let mut driver = Driver::new(machine.first(), 0);
+        give_up_a_flush(&host, &mut devices);
+        host.block();
+        // It is durable, so it needs the flush after it was written.
+        driver.send(0, WRITE, 0, &[1; 512]);
+        wait_until("the write", || host.lock().blocked == 2);
+        let device = &machine.functions[0];
+        let (sender, stays) = mpsc::channel();
+        let (for_act, io) = (Arc::clone(&host), device.io_for_test().clone());
+        device.after_giving_up_for_test(move |backend| {
+            for_act.block_flushes();
+            wait_until("the request", || {
+                !io.has_io() || backend.waiting_for_flush() == 1
+            });
+            sender.send(io.has_io()).unwrap();
+            // After a failure, nobody can wait forever.
+            for_act.unblock();
+        });
+        let mut work = HostWork::without_control();
+        match what {
+            "reset" => machine.first().reset(),
+            "bus master" => machine.first().config_write(COMMAND, MEMORY),
+            _ => {
+                let io = work.wait_for_io(SLOT);
+                device.vm_ended(&mut work.operations, io);
+            }
+        }
+        assert!(!stays.recv_timeout(TIMEOUT).unwrap(), "{what}");
+        assert_eq!(driver.queue.used_index(), 0, "{what}");
+    }
+}
+
 /// Whoever creates the next VM has to wait, and tells the operator for which device.
 #[test]
 fn the_end_of_the_vm_counts_a_flush_for_a_save_as_unfinished() {
@@ -662,10 +700,12 @@ fn the_end_of_the_vm_counts_a_flush_for_a_save_as_unfinished() {
     let mut work = HostWork::without_control();
     let device = &machine.functions[0];
     let io = work.wait_for_io(SLOT);
+    // Before that, its thread would put it back itself.
+    wait_until("the request", || device.waiting_for_flush_for_test() == 1);
+    assert!(device.io_for_test().has_io());
     device.vm_ended(&mut work.operations, io);
     // Only the flush is left, and no request of the guest.
-    // A thread can still have taken it only now.
-    wait_until("the request", || !device.io_for_test().has_io());
+    assert!(!device.io_for_test().has_io());
     assert!(!work.io[0].is_done());
 
     // No other work begins, because nobody would know about it.

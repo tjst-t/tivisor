@@ -1564,13 +1564,10 @@ impl<'a> Operation<'a> {
             Ok(()) => Ok(()),
             Err(ThreadsError::NoAnswer(ids)) => Err(OperationError::ResumedLate(ids)),
             Err(ThreadsError::Ended) => {
-                let state = self.shared.lock();
-                // `end` is false again after the end, and another run has no result yet.
-                let has_ended = state.end
-                    || state.runs != self.runs
-                    || state.known_result().is_some()
-                    || state.progress.as_ref().is_some_and(Progress::is_last);
-                if has_ended {
+                // From the decision to end, also if it has no result yet. After the end, the phase
+                // tells it until the machine is started again, and the number of the run after that:
+                // the next run waits for `vcpus`, but it can have begun.
+                if self.is_last(&self.shared.lock()) {
                     return Err(OperationError::ResumeInterrupted);
                 }
                 // A reset. The next VM is not paused.

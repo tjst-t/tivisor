@@ -15,7 +15,8 @@ use super::super::blk::{Alignment, Disk, Storage, THREADS};
 use super::super::{DiskError, DiskOptions, WriteErrors};
 use super::*;
 use crate::devices::Health;
-use crate::host_work::WaitCause;
+use crate::host_work::{HostWork, WaitCause};
+use crate::pci::PciFunction as _;
 use crate::virtqueue::Random;
 
 const SECTORS: u64 = 256;
@@ -1264,6 +1265,33 @@ fn a_reset_waits_for_all_threads() {
     assert_eq!(medium.content[begun.clone()], vec![1; begun.len()]);
     let later = &medium.content[begun.end..];
     assert_eq!(*later, medium.durable[begun.end..]);
+}
+
+/// Whoever creates the next VM waits only for the requests that had begun, and nobody would know
+/// about others. The guest does not learn about their ends either.
+#[test]
+fn a_vm_that_has_ended_begins_no_more_requests() {
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    let (machine, _devices) = machine(&[&host.disk(options())]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    host.block();
+    for n in 0..THREADS as u16 + 4 {
+        driver.send(n, WRITE, n.into(), &[1; 512]);
+    }
+    wait_until("all threads", || host.lock().blocked == THREADS);
+    let device = &machine.functions[0];
+    let mut work = HostWork::without_control();
+    let io = work.wait_for_io(SLOT);
+    device.vm_ended(&mut work.operations, io);
+    assert!(!work.io[0].is_done());
+    host.unblock();
+    wait_until("the end of the I/O", || work.io[0].is_done());
+    // The threads are free again. If a request could begin, it would do so here at the latest.
+    device.run_for_test();
+    wait_until("the other requests", || !device.io_for_test().has_io());
+    assert_eq!(host.calls().len(), THREADS);
+    assert_eq!(driver.queue.used_index(), 0);
 }
 
 /// Any number of requests end, although only a few can be in progress.
