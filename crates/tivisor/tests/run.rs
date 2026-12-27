@@ -74,6 +74,16 @@ const RAM_WARNING: &str = "warning: the host gave no 2 MiB page";
 /// Begins the warning that appears if root runs the tests, as is usual in a container.
 const ROOT_WARNING: &str = "warning: TiVisor runs as root and does not need that; ";
 
+/// Whether root runs the test, which then may not be able to make what it needs fail.
+fn is_root(why: &str) -> bool {
+    // SAFETY: the call has no memory operand.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    if is_root {
+        println!("NOT TESTED, because {why}");
+    }
+    is_root
+}
+
 /// Removes the name of the program, which begins every line, and the warning about root.
 fn messages(errors: &[u8]) -> String {
     let errors = String::from_utf8_lossy(errors);
@@ -1016,6 +1026,9 @@ fn a_signal_ends_the_process_while_the_ram_is_prepared() {
 /// missing.
 #[test]
 fn a_program_that_cannot_read_its_page_map_says_so() {
+    if is_root("root can read every file") {
+        return;
+    }
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(power_off()));
     // The kernel protects the files in /proc of a process whose program is not readable.
@@ -1026,10 +1039,7 @@ fn a_program_that_cannot_read_its_page_map_says_so() {
     command.args([env!("CARGO_BIN_EXE_tivisor").as_ref(), copy.as_os_str()]);
     assert!(Process::start(&mut command).wait().success());
     fs::set_permissions(&copy, fs::Permissions::from_mode(0o111)).unwrap();
-    assert!(
-        File::open(&copy).is_err(),
-        "this test does not work as root"
-    );
+    assert!(File::open(&copy).is_err());
     for allocation in ["on-demand", "prepared"] {
         let mut command = program(&copy, &["run", "--cpus=1", "--memory-mib=64"]);
         command.arg(format!("--memory-allocation={allocation}"));
@@ -1648,9 +1658,11 @@ fn start_unread(kernel: &Path, cpus: u32) -> (Process, JoinHandle<Vec<u8>>, impl
     let (line, errors) = join(thread::spawn(move || {
         let mut line = String::new();
         errors.read_line(&mut line).unwrap();
-        if line.contains(RAM_WARNING) {
-            line.clear();
-            errors.read_line(&mut line).unwrap();
+        for warning in [ROOT_WARNING, RAM_WARNING] {
+            if line.contains(warning) {
+                line.clear();
+                errors.read_line(&mut line).unwrap();
+            }
         }
         (line, errors)
     }));
@@ -1773,6 +1785,9 @@ fn a_signal_waits_until_the_reason_of_a_failure_is_written() {
 /// The reason is written only partly when the signal arrives.
 #[test]
 fn a_signal_does_not_hide_that_the_vm_could_not_start() {
+    if is_root("the warning about root comes first") {
+        return;
+    }
     const PAGE: usize = 4096;
     let (mut reader, writer, filled) = full_pipe();
     // The first part of a long message fits then.
@@ -1789,6 +1804,9 @@ fn a_signal_does_not_hide_that_the_vm_could_not_start() {
 /// The process has no thread that could react to signals.
 #[test]
 fn a_signal_ends_a_process_that_cannot_start_threads() {
+    if is_root("root can always start threads") {
+        return;
+    }
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(wait()));
     for (signal, ..) in SIGNALS {

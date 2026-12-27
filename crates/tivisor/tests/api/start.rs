@@ -1,7 +1,7 @@
 //! The arguments for the start that need the API: `--paused`, `--api-fd` and `--api-user`.
 
 use std::net::{TcpListener, UdpSocket};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use super::*;
 
@@ -344,4 +344,111 @@ fn one_more_user_can_connect() {
     assert_eq!(output.status.code(), Some(1), "{errors}");
     let expected = "cannot use --api-fd 100: this process has the user ID 65534, which is also";
     assert_contains(&errors, &[expected]);
+}
+
+/// The physical addresses that this descriptor of `/proc/PID/pagemap` tells for the RAM of the
+/// guest: how many pages are there, and how many of them have an address. The kernel decides that
+/// with the privileges at the time when somebody opened it.
+fn physical_addresses(page_map: BorrowedFd<'_>, process: u32) -> (usize, usize) {
+    const PAGE: u64 = 4096;
+    let maps = fs::read_to_string(format!("/proc/{process}/maps")).unwrap();
+    let (mut present, mut known) = (0, 0);
+    for line in maps.lines().filter(|line| line.contains("/memfd:")) {
+        let (range, _) = line.split_once(' ').unwrap();
+        let (start, end) = range.split_once('-').unwrap();
+        let [start, end] = [start, end].map(|n| u64::from_str_radix(n, 16).unwrap());
+        let mut entries = vec![0_u64; ((end - start) / PAGE) as usize];
+        let len = entries.len() * 8;
+        let position = (start / PAGE * 8) as libc::off_t;
+        // SAFETY: the kernel writes at most `len` bytes, which is the length of the buffer.
+        let read = unsafe {
+            libc::pread(
+                page_map.as_raw_fd(),
+                entries.as_mut_ptr().cast(),
+                len,
+                position,
+            )
+        };
+        assert_eq!(read, len as isize, "{}", io::Error::last_os_error());
+        let entries = entries.iter().filter(|&entry| entry >> 63 != 0);
+        present += entries.clone().count();
+        known += entries.filter(|&entry| entry << 9 != 0).count();
+    }
+    (present, known)
+}
+
+/// A process that was started as root has no capabilities later, and its file about its pages does
+/// not tell where they are in the memory of the host. A normal user has neither from the start, so
+/// only root can notice if TiVisor does this in the wrong order (D-41):
+///
+/// ```text
+/// TEST_AS_ROOT=1 TEST_NAME=start::root_keeps_no_privileges scripts/test-on-kernel.sh 6.12
+/// ```
+#[test]
+fn root_keeps_no_privileges() {
+    // SAFETY: the call has no memory operand.
+    if unsafe { libc::geteuid() } != 0 {
+        println!("NOT TESTED, this is only for root");
+        return;
+    }
+    let files = Directory::for_sockets();
+    let (socket, kernel) = (files.socket(), files.kernel(tick()));
+    let mut vmm = Vmm::start(&socket, &kernel);
+    vmm.wait_for_guest();
+    let process = vmm.process.id();
+    let threads = fs::read_dir(format!("/proc/{process}/task")).unwrap();
+    let mut count = 0;
+    for thread in threads {
+        let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+        for name in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+            let line = format!("{name}:\t0000000000000000\n");
+            assert!(status.contains(&line), "{name}: {status}");
+        }
+        // The bounding set stays, but this makes it useless.
+        assert!(status.contains("NoNewPrivs:\t1\n"), "{status}");
+        count += 1;
+    }
+    assert!(count > 5, "{count}");
+
+    // The root of a container may not open it, or may not see the addresses.
+    let (present, known) = match fs::File::open(format!("/proc/{process}/pagemap")) {
+        Ok(own) => {
+            let (present, known) = physical_addresses(own.as_fd(), process);
+            assert!(present > 0);
+            (present, known)
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => (0, 0),
+        Err(e) => panic!("{e}"),
+    };
+    if known == 0 {
+        println!("NOT TESTED for the physical addresses, this root is not the one of the host");
+        return;
+    }
+    assert_eq!(known, present);
+
+    // The descriptors of TiVisor itself.
+    let check = |result: libc::c_long| {
+        assert!(result >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: the call has just returned this descriptor, so nobody else owns it.
+        unsafe { OwnedFd::from_raw_fd(result as RawFd) }
+    };
+    // SAFETY: the call has no memory operand.
+    let handle = check(unsafe { libc::syscall(libc::SYS_pidfd_open, process, 0) });
+    let mut found = 0;
+    for file in fs::read_dir(format!("/proc/{process}/fd")).unwrap() {
+        let path = file.unwrap().path();
+        // One can be closed at this moment.
+        let target = fs::read_link(&path).unwrap_or_default();
+        if !target.ends_with("pagemap") {
+            continue;
+        }
+        let number: RawFd = path.file_name().unwrap().to_str().unwrap().parse().unwrap();
+        // SAFETY: the call has no memory operand.
+        let result = unsafe { libc::syscall(libc::SYS_pidfd_getfd, handle.as_raw_fd(), number, 0) };
+        let (present, known) = physical_addresses(check(result).as_fd(), process);
+        assert!(present > 0);
+        assert_eq!(known, 0, "of {present} pages");
+        found += 1;
+    }
+    assert_eq!(found, 1);
 }
