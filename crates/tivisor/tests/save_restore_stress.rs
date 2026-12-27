@@ -197,9 +197,16 @@ fn is_behind_timer(more: i64, passed: i64) -> bool {
     more < -1_000 - passed / 2_000
 }
 
-/// If the TSC has moved more than a timer, the timer is late. A busy host can cause that, but not
-/// each time. On a host with much load, the least was 6 us.
+/// If the TSC has moved more than a timer, the timer is late. The time between the calculation of
+/// what is left and the call of KVM does this. It was 5 us or more in an optimized build, and 36 us
+/// or more in one without optimization. On a busy host it is longer, but not each time.
 const LATE_TIMER: i64 = 50_000;
+
+/// If so many timers for one shot are late one after the other, a short test fails. Without
+/// optimization and with a load average of 120 to 180 (72 CPUs), 70 % of 2711 timers were late. The
+/// longest row of them was 19, and 2 % of the groups of 12 were late as a whole. Each further one
+/// makes that rarer by about 0.7, so a correct VMM should fail 3 of 100,000 times.
+const LATE_TIMERS: usize = 30;
 
 /// The least, the middle and the largest of many times.
 fn spread<T: Copy + Ord + fmt::Display>(nanoseconds: &[T]) -> String {
@@ -641,7 +648,18 @@ fn repeat(step: Step, xapic: bool, times: u64, seed: u64) {
     let record = Rc::default();
     let mut guest = Small::new(&board, &record, None, false);
     let mut counts = guest.wait_for_progress(&Counts::new(1), 1);
-    for number in 1..=times {
+    // On a busy host, a short test can have too few timers for a verdict. It then goes on.
+    let is_short = times < 500;
+    let needs_timers = |number| {
+        let timers = record.against_timers.borrow();
+        let is_known =
+            timers[0].len() >= LATE_TIMERS || timers[0].iter().any(|&late| late < LATE_TIMER);
+        let is_over = number >= 10 * times || start.elapsed() >= Duration::from_secs(60);
+        step == Step::Move && is_short && !is_known && !is_over
+    };
+    let mut number = 0;
+    while number < times || needs_timers(number) {
+        number += 1;
         wait_a_moment(&mut random);
         match step {
             Step::Nothing => {}
@@ -665,7 +683,7 @@ fn repeat(step: Step, xapic: bool, times: u64, seed: u64) {
     guest.settle();
     guest.vm.end();
     println!(
-        "{step:?}, xAPIC mode: {xapic}, seed {seed}: {times} times in {:?}\n{}\n{record:?}",
+        "{step:?}, xAPIC mode: {xapic}, seed {seed}: {number} times in {:?}\n{}\n{record:?}",
         start.elapsed(),
         board.counts()
     );
@@ -675,15 +693,21 @@ fn repeat(step: Step, xapic: bool, times: u64, seed: u64) {
         let (again, at_once) = (record.again.get(), record.at_once.get());
         let is_enough = again < 20 || 2 * at_once >= again;
         assert!(again > 0 && is_enough, "too late: {record:?}");
-        for differences in &*record.against_timers.borrow() {
-            // The short test can have none for one shot by chance.
-            let is_enough = differences.len() >= 3;
-            assert!(is_enough || times < 500, "too few timers: {record:?}");
-            let least = differences.iter().min().copied().unwrap_or(0);
-            assert!(
-                !is_enough || least < LATE_TIMER,
-                "each timer is late: {record:?}"
-            );
+        let kinds = ["for one shot", "periodic"];
+        for (kind, late) in kinds.iter().zip(&*record.against_timers.borrow()) {
+            assert!(is_short || late.len() >= 3, "too few timers: {record:?}");
+            let is_late = late.iter().all(|&late| late >= LATE_TIMER);
+            if is_late && is_short && late.len() < LATE_TIMERS {
+                let text = format!("no verdict, too few timers: {kind}, {}", spread(late));
+                if *kind == "periodic" {
+                    // Nearly always so. The long test sees enough of them.
+                    println!("{text}");
+                } else {
+                    stuck::print_always(&text);
+                }
+            } else {
+                assert!(!is_late, "each timer {kind} is late: {record:?}");
+            }
         }
     }
 }
