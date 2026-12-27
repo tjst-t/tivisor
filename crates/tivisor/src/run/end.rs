@@ -696,6 +696,7 @@ pub(super) fn begin_record(
                 // Whoever has set the cause has done this too, and nothing takes it back.
                 machine.end();
             }
+            ready.give_up(messages);
             return Ok(());
         }
         interruption.ownership.announce(&ready);

@@ -291,6 +291,13 @@ impl Ready {
         still_usable(self.loses_saved_data, error)
     }
 
+    /// The VM has to end before it runs, so nothing is written.
+    pub(super) fn give_up(self, messages: &Output) {
+        if self.loses_saved_data {
+            messages.message(STILL_USABLE);
+        }
+    }
+
     /// Writes that the VM is in use. The error is a message for the user.
     fn begin(self, messages: &Output) -> Result<InUse, String> {
         let Self {
@@ -314,8 +321,10 @@ impl Ready {
                 Err(format!("--ownership {path:?}: {e}"))
             }
             Err(e) => {
+                // Whoever else has changed the record can also have run the VM.
+                let is_as_before = matches!(e, OwnershipError::Store(_));
                 let error = format!("--ownership {path:?}: {e}");
-                Err(still_usable(loses_saved_data, error))
+                Err(still_usable(loses_saved_data && is_as_before, error))
             }
         }
     }
@@ -592,6 +601,7 @@ pub(super) fn needs_landlock(directory: &Path, error: &io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Read;
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use tivisor::ownership::{Contents, Owner, Record, RecordStore, Usage};
@@ -616,6 +626,12 @@ mod tests {
 
         /// It does not use its record yet.
         fn prepared(name: &str) -> (Self, Ready) {
+            let (vm, ready, _) = Self::prepared_after(name, Usage::Stopped);
+            (vm, ready)
+        }
+
+        /// The same if this was the last use, and with the messages.
+        fn prepared_after(name: &str, usage: Usage) -> (Self, Ready, io::PipeReader) {
             let name = format!("tivisor-ownership-{}-{name}", std::process::id());
             let path = std::env::temp_dir().join(name);
             fs::create_dir(&path).unwrap();
@@ -625,7 +641,7 @@ mod tests {
                     number: 1,
                 },
                 generations: Generations::default(),
-                usage: Usage::Stopped,
+                usage,
                 generation_id: [7; 16],
                 rollback: None,
                 saved_state: None,
@@ -634,11 +650,19 @@ mod tests {
             store
                 .replace(None, &Record::new(contents).unwrap())
                 .unwrap();
-            let (_, writer) = io::pipe().unwrap();
+            let (reader, writer) = io::pipe().unwrap();
             let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
             let arguments = Arguments::for_test(path.clone()).unwrap();
             let ready = arguments.open().unwrap().prepare(None, &messages).unwrap();
-            (Self(path, Ownership::default(), messages), ready)
+            (Self(path, Ownership::default(), messages), ready, reader)
+        }
+
+        /// All messages. There has to be one.
+        fn messages(&self, mut reader: io::PipeReader) -> String {
+            self.2.finish(Duration::from_secs(10));
+            let mut text = [0; 1 << 16];
+            let length = reader.read(&mut text).unwrap();
+            String::from_utf8_lossy(&text[..length]).into()
         }
 
         /// What another process finds.
@@ -673,6 +697,41 @@ mod tests {
             assert_eq!(result.is_err(), is_decided);
             assert_eq!(fs::read(vm.0.join("record")).unwrap(), before);
             assert!(!vm.1.is_in_use());
+        }
+    }
+
+    /// The user was warned about saved data, but the VM has not run.
+    #[test]
+    fn an_early_end_tells_that_saved_data_are_still_usable() {
+        let (vm, ready, reader) = Vm::prepared_after("early", Usage::InUse);
+        let mut interruption = Interruption::default();
+        interruption.cause = Some(Cause::Terminate);
+        end::begin_record(&Mutex::new(interruption), ready, &vm.2).unwrap();
+        let messages = vm.messages(reader);
+        assert!(messages.contains("as soon as the guest runs"), "{messages}");
+        assert!(messages.contains(STILL_USABLE), "{messages}");
+    }
+
+    /// Somebody else has changed the record, and can have run the VM with its disks.
+    #[test]
+    fn only_an_unchanged_record_means_that_saved_data_are_still_usable() {
+        for is_changed in [true, false] {
+            let name = format!("changed-{is_changed}");
+            let (vm, ready, _reader) = Vm::prepared_after(&name, Usage::InUse);
+            if is_changed {
+                let store = FileStore::open(&vm.0).unwrap();
+                let last = store.read().unwrap().unwrap();
+                let mut contents = last.contents().clone();
+                contents.generation_id = [8; 16];
+                let next = Record::new(contents).unwrap();
+                store.replace(Some(last.revision()), &next).unwrap();
+            } else {
+                // Nothing can be written.
+                fs::create_dir(vm.0.join("record.new")).unwrap();
+            }
+            vm.1.announce(&ready);
+            let error = vm.1.begin(ready, &vm.2).unwrap_err();
+            assert_eq!(error.contains(STILL_USABLE), !is_changed, "{error}");
         }
     }
 

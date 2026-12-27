@@ -719,6 +719,8 @@ fn a_socket_that_cannot_be_removed_does_not_change_the_end() {
             // SAFETY: the call has no preconditions.
             if unsafe { libc::geteuid() } != 0 {
                 assert!(socket.exists(), "{mode:?}");
+            } else {
+                println!("NOT TESTED, because root can delete everywhere");
             }
         }
         assert_eq!(code, Some(143), "{mode:?}: {}", vmm.errors());

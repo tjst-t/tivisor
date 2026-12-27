@@ -1126,6 +1126,8 @@ fn nothing_begins_with_a_wrong_vm_or_a_directory_that_is_used() {
         fs::set_permissions(server.saved(), fs::Permissions::from_mode(0o500)).unwrap();
         check_end(server.save(&[]), 1, &["Permission denied"]);
         server.check_files(&[]);
+    } else {
+        println!("NOT TESTED, because root can write everywhere");
     }
     assert_eq!(server.methods(), ["GetStatus"]);
 
