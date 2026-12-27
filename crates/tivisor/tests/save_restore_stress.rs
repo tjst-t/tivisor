@@ -48,6 +48,8 @@ mod ram_file;
 mod remote;
 #[path = "common/saved_clocks.rs"]
 mod saved_clocks;
+#[path = "common/standstill.rs"]
+mod standstill;
 #[path = "common/stress_guest.rs"]
 mod stress_guest;
 #[path = "common/stress_linux.rs"]
@@ -393,20 +395,18 @@ impl Running {
     }
 
     /// The registers and the interrupts, for the message of a failure.
-    fn describe(&self) -> String {
-        let status = self.handle.status();
-        let state = match self.save(&Files::in_memory()) {
-            Ok(state) => state.contents,
-            Err(e) => return format!("{status:?}\n{e}"),
+    fn describe(&self, progress: impl Fn() -> String) -> String {
+        let save = || {
+            let state = self.save(&Files::in_memory());
+            let state = state.map_err(|e| e.to_string())?.contents;
+            let mut text = format!("{:x?}\n{:?}\n", state.ioapic, state.clocks);
+            for vcpu in &state.vcpus {
+                text += &format!("vCPU {}: TSC deadline {:#x}\n", vcpu.id, vcpu.tsc_deadline);
+                text += &format!("{:x?}\n{:x?}\n", vcpu.lapic, vcpu.events);
+            }
+            Ok((state.vcpus, text))
         };
-        let mut text = format!("{status:?}\n{:x?}\n{:?}\n", state.ioapic, state.clocks);
-        for vcpu in state.vcpus {
-            let (id, mp_state, rip) = (vcpu.id, vcpu.mp_state, vcpu.general.rip);
-            text += &format!("vCPU {id}: state {mp_state}, RIP {rip:#x}, ");
-            text += &format!("TSC deadline {:#x}\n", vcpu.tsc_deadline);
-            text += &format!("{:x?}\n{:x?}\n", vcpu.lapic, vcpu.events);
-        }
-        text
+        standstill::examine(&self.handle, save, progress)
     }
 
     fn pause(&self) {
@@ -480,7 +480,10 @@ impl Small {
     fn fail(&self, what: &str) -> ! {
         // The description can let time pass.
         let counts = self.board.counts();
-        panic!("{what}\n{counts}\n{}\n{counts:?}", self.vm.describe());
+        // The examination can fail, too.
+        println!("{what}\n{counts}\n{counts:?}");
+        let progress = || self.board.counts().to_string();
+        panic!("{what}\n{}", self.vm.describe(progress));
     }
 
     /// Waits until every interrupt has arrived this often since `before`.
@@ -1000,7 +1003,9 @@ impl Linux {
     fn fail(&self, what: &str) -> ! {
         let told = self.listener.told();
         let output = text(&self.output, 0);
-        panic!("{what}\n{told:?}\n{}\n{output}", self.vm.describe());
+        println!("{what}\n{told:?}\n{output}");
+        let progress = || self.listener.told().to_string();
+        panic!("{what}\n{}", self.vm.describe(progress));
     }
 
     /// Waits until every process has gone on, and Linux has seen the power button.

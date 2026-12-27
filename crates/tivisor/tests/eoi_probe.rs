@@ -17,6 +17,7 @@
 //! ```
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread::JoinHandle;
@@ -26,13 +27,19 @@ use kvm_bindings::{
     KVM_CAP_SPLIT_IRQCHIP, KVM_IRQ_ROUTING_MSI, KVM_MAX_CPUID_ENTRIES, KVM_MP_STATE_RUNNABLE,
     KvmIrqRouting, kvm_enable_cap, kvm_irq_routing_entry, kvm_irq_routing_entry__bindgen_ty_1,
     kvm_irq_routing_msi, kvm_lapic_state, kvm_mp_state, kvm_msi, kvm_regs,
-    kvm_userspace_memory_region,
+    kvm_userspace_memory_region, kvm_vcpu_events,
 };
 use kvm_ioctls::{Kvm, VcpuExit, VcpuFd, VmFd};
 use tivisor::vcpu_state::LapicState;
 
 #[macro_use]
 mod common;
+#[path = "common/standstill.rs"]
+mod standstill;
+#[path = "common/stuck.rs"]
+mod stuck;
+use standstill::{Look, Times, Wait};
+use stuck::Threads;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -263,7 +270,7 @@ impl Shared {
 struct Report {
     /// The registers at that time.
     regs: kvm_regs,
-    /// Whether nothing else has ended `KVM_RUN` before.
+    /// Whether nothing else has ended `KVM_RUN` before, except for a look.
     first: bool,
 }
 
@@ -276,35 +283,41 @@ struct Worker {
     stopped: mpsc::Receiver<Vec<Report>>,
     thread: Option<JoinHandle<()>>,
     pthread: libc::pthread_t,
+    threads: Threads,
+    /// Asks for one look at the vCPU, which then continues.
+    looks: mpsc::Sender<mpsc::Sender<Look>>,
 }
 
 impl Worker {
-    fn new(shared: Arc<Shared>, mut vcpu: VcpuFd) -> Self {
-        let run = &raw mut *vcpu.get_kvm_run();
-        // SAFETY: the field is inside the structure, which stays mapped with the vCPU.
-        let immediate_exit = unsafe { (&raw mut (*run).immediate_exit).cast() };
+    fn new(shared: Arc<Shared>, id: usize, mut vcpu: VcpuFd) -> Self {
+        let immediate_exit = immediate_exit(&mut vcpu);
         let vcpu = Arc::new(Mutex::new(vcpu));
         let (start, starts) = mpsc::channel();
         let (stops, stopped) = mpsc::channel();
         let (identity, identities) = mpsc::channel();
+        let (looks, wanted) = mpsc::channel();
         let for_thread = Arc::clone(&vcpu);
         let thread = std::thread::spawn(move || {
-            // SAFETY: this function always succeeds.
-            identity.send(unsafe { libc::pthread_self() }).unwrap();
+            // SAFETY: these functions always succeed.
+            let ids = unsafe { (libc::pthread_self(), libc::gettid()) };
+            identity.send(ids).unwrap();
             for () in starts {
-                let reports = run_until_stop(&shared, &mut for_thread.lock().unwrap());
+                let reports = run_until_stop(&shared, id, &mut for_thread.lock().unwrap(), &wanted);
                 if stops.send(reports).is_err() {
                     return;
                 }
             }
         });
+        let (pthread, thread_id) = identities.recv().unwrap();
         Self {
             vcpu,
             immediate_exit,
             start: Some(start),
             stopped,
             thread: Some(thread),
-            pthread: identities.recv().unwrap(),
+            pthread,
+            threads: Threads::of([thread_id]),
+            looks,
         }
     }
 
@@ -319,10 +332,46 @@ impl Worker {
         // SAFETY: the thread is not joined yet, so its handle is valid.
         unsafe { libc::pthread_kill(self.pthread, libc::SIGUSR1) };
     }
+
+    /// Stops the vCPU, which must be running, and lets it continue.
+    fn look(&self) -> Look {
+        let (sender, look) = mpsc::channel();
+        self.looks.send(sender).unwrap();
+        self.interrupt();
+        look.recv_timeout(TIMEOUT).expect("the vCPU stops")
+    }
+}
+
+/// The field in the memory that the vCPU shares with KVM.
+fn immediate_exit(vcpu: &mut VcpuFd) -> *const AtomicU8 {
+    let run = &raw mut *vcpu.get_kvm_run();
+    // SAFETY: the field is inside the structure, which stays mapped with the vCPU.
+    unsafe { (&raw const (*run).immediate_exit).cast() }
+}
+
+/// What a vCPU shows between two calls of `KVM_RUN`.
+fn look_at(id: usize, vcpu: &VcpuFd) -> Look {
+    let lapic = vcpu.get_lapic().unwrap().regs.map(|byte| byte as u8);
+    Look::new(
+        id as u32,
+        vcpu.get_mp_state().unwrap().mp_state,
+        &vcpu.get_regs().unwrap(),
+        &vcpu.get_vcpu_events().unwrap(),
+        &LapicState::from_bytes(lapic),
+    )
 }
 
 /// Does what S-V3 demands: `KVM_RUN` again and again until `EINTR`.
-fn run_until_stop(shared: &Shared, vcpu: &mut VcpuFd) -> Vec<Report> {
+///
+/// A look in between changes no result. If the first report comes after it, the registers still
+/// tell whether the guest has executed anything since the start.
+fn run_until_stop(
+    shared: &Shared,
+    id: usize,
+    vcpu: &mut VcpuFd,
+    wanted: &mpsc::Receiver<mpsc::Sender<Look>>,
+) -> Vec<Report> {
+    let immediate_exit = immediate_exit(vcpu);
     let mut reports = Vec::new();
     let mut first = true;
     loop {
@@ -336,8 +385,15 @@ fn run_until_stop(shared: &Shared, vcpu: &mut VcpuFd) -> Vec<Report> {
             }
             Ok(exit) => panic!("{exit:?}"),
             Err(e) if e.errno() == libc::EINTR => {
+                // Before the flags. Whoever sets one of them sets this afterwards.
+                // SAFETY: the memory lives as long as `vcpu`, and threads only store here.
+                unsafe { (*immediate_exit).store(0, Ordering::SeqCst) };
                 if shared.stop.load(Ordering::SeqCst) {
                     return reports;
+                }
+                if let Ok(look) = wanted.try_recv() {
+                    let _ = look.send(look_at(id, vcpu));
+                    continue;
                 }
             }
             Err(e) if e.errno() == libc::EAGAIN => {}
@@ -362,6 +418,11 @@ struct Guest {
     /// Addresses of the EOI in the handler, and of what follows it.
     eoi: u64,
     after_eoi: u64,
+    times: Times,
+    /// How long a vCPU may take until it is idle.
+    limit: Duration,
+    /// Whether `finish` looks at every vCPU, without a reason.
+    looks: bool,
 }
 
 impl Guest {
@@ -437,13 +498,17 @@ impl Guest {
         shared.set_routes(0x50);
         let workers = vcpus
             .into_iter()
-            .map(|vcpu| Worker::new(Arc::clone(&shared), vcpu))
+            .enumerate()
+            .map(|(id, vcpu)| Worker::new(Arc::clone(&shared), id, vcpu))
             .collect();
         Self {
             workers,
             shared,
             eoi: eoi_address,
             after_eoi: eoi_address + eoi.len() as u64,
+            times: Times::NORMAL,
+            limit: TIMEOUT,
+            looks: false,
         }
     }
 
@@ -500,11 +565,18 @@ impl Guest {
             .map(|id| self.idle_rounds(id))
             .collect();
         self.start();
-        let start = Instant::now();
+        if self.looks {
+            for worker in &self.workers {
+                worker.look();
+            }
+        }
         for (id, before) in before.into_iter().enumerate() {
+            let is_idle = || self.idle_rounds(id).wrapping_sub(before) >= 3;
+            let worker = &self.workers[id];
+            let mut wait = Wait::new(self.times);
             let mut tries = 0u32;
             // Interrupts come before the idle loop goes on.
-            while self.idle_rounds(id).wrapping_sub(before) < 3 {
+            while !is_idle() {
                 // It may be halted. One can arrive between its last look and the halt.
                 if tries.is_multiple_of(1000) {
                     let address = 0xfee0_0000 | (1 << id) << 12 | LOGICAL;
@@ -512,8 +584,12 @@ impl Guest {
                 }
                 tries += 1;
                 std::thread::yield_now();
-                assert!(start.elapsed() < TIMEOUT, "vCPU {id} is not idle");
+                wait.check(&worker.threads, is_idle, || worker.look());
+                if wait.is_over(self.limit) && !is_idle() {
+                    panic!("vCPU {id} is not idle\n{}", wait.text());
+                }
             }
+            wait.succeeded();
         }
         self.stop()
     }
@@ -735,8 +811,9 @@ fn moments(guest: &Guest, was: &Stopped, begun: u32, reports: &[Report]) -> (Vec
     (moments, later)
 }
 
-fn probe(setup: Setup, stops: u32) -> Results {
-    let guest = Guest::new(setup);
+fn probe(setup: Setup, stops: u32, looks: bool) -> Results {
+    let mut guest = Guest::new(setup);
+    guest.looks = looks;
     let shared = &guest.shared;
     let ram = &shared.ram;
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
@@ -819,7 +896,7 @@ fn probe(setup: Setup, stops: u32) -> Results {
 }
 
 /// Runs all setups with a number of stops each.
-fn probe_all(stops: u32) -> Results {
+fn probe_all(stops: u32, looks: bool) -> Results {
     let setup = |name, vcpus, destination, lowest_priority, edge| Setup {
         name,
         vcpus,
@@ -838,12 +915,13 @@ fn probe_all(stops: u32) -> Results {
         setup("edges, lowest priority", 4, 0b1010, true, true),
     ] {
         for apicv in [true, false] {
-            let results = probe(Setup { apicv, ..setup }, stops);
+            let results = probe(Setup { apicv, ..setup }, stops, looks);
             results.print(setup.name);
             all.add(&results);
         }
     }
     all.print("all");
+    standstill::print_count();
     all
 }
 
@@ -859,13 +937,124 @@ fn check(all: &Results, least: u32) {
 
 #[test]
 fn the_lapics_show_which_level_interrupts_are_unfinished() {
-    check(&probe_all(1_000), 1);
+    check(&probe_all(1_000, false), 1);
+}
+
+/// `finish` may stop a vCPU that does not go on. Here it stops all of them each time, and still
+/// counts the same.
+#[test]
+fn a_stop_while_the_guest_finishes_changes_no_result() {
+    check(&probe_all(300, true), 1);
+}
+
+fn message(panic: Box<dyn std::any::Any + Send>) -> String {
+    *panic.downcast::<String>().unwrap()
+}
+
+/// A guest whose vCPU 0 halts, with or without the interrupts enabled.
+fn halted_guest(enabled: bool) -> Guest {
+    let setup = Setup {
+        name: "halted",
+        vcpus: 1,
+        apicv: true,
+        destination: 1,
+        lowest_priority: false,
+        edge: false,
+    };
+    let mut guest = Guest::new(setup);
+    guest.times = Times {
+        before_look: Duration::from_millis(300),
+        watch: Duration::from_millis(200),
+    };
+    guest.limit = Duration::from_secs(3);
+    // sti or cli; hlt; jmp to hlt
+    let code = [if enabled { 0xfb } else { 0xfa }, 0xf4, 0xeb, 0xfd];
+    guest.shared.ram.write(CODE, &code);
+    guest
+}
+
+#[test]
+fn a_vcpu_that_does_not_go_on_is_described() {
+    for enabled in [false, true] {
+        let guest = halted_guest(enabled);
+        let result = catch_unwind(AssertUnwindSafe(|| guest.finish()));
+        let text = message(result.unwrap_err());
+        println!("{text}");
+        assert!(text.starts_with("vCPU 0 is not idle\n"));
+        assert!(text.contains(" SS in KVM_RUN "));
+        assert!(text.contains(if enabled { "IF 1" } else { "IF 0" }));
+        // The interrupt that `finish` sends waits only if the vCPU cannot take it.
+        assert!(text.contains(if enabled { "IRR []" } else { "IRR [30]" }));
+    }
+}
+
+/// A stop is no excuse unless an interrupt waited that the vCPU could take.
+#[test]
+fn only_a_vcpu_with_an_interrupt_may_go_on_after_a_stop() {
+    const IF: u64 = 1 << 9;
+    let look = |rflags, shadow, requested: u8, in_service: u8, priority| {
+        let mut lapic = [0; 1024];
+        for (first, vector) in [(0x200, requested), (0x100, in_service)] {
+            let n = usize::from(vector);
+            if n != 0 {
+                lapic[first + n / 32 * 16 + n % 32 / 8] |= 1 << (n % 8);
+            }
+        }
+        lapic[0x80] = priority;
+        let regs = kvm_regs {
+            rflags,
+            ..Default::default()
+        };
+        let mut events = kvm_vcpu_events::default();
+        events.interrupt.shadow = shadow;
+        let state = KVM_MP_STATE_RUNNABLE;
+        Look::new(0, state, &regs, &events, &LapicState::from_bytes(lapic))
+    };
+    let (end, ends) = mpsc::channel::<()>();
+    let (identity, identities) = mpsc::channel();
+    let sleeper = std::thread::spawn(move || {
+        // SAFETY: this call has no preconditions.
+        identity.send(unsafe { libc::gettid() }).unwrap();
+        let _ = ends.recv();
+    });
+    let threads = Threads::of([identities.recv().unwrap()]);
+    let times = Times {
+        before_look: Duration::ZERO,
+        watch: Duration::from_millis(100),
+    };
+    let goes_on_after = |look: Look| {
+        let mut wait = Wait::new(times);
+        wait.note(&look);
+        wait.verdict().ok().map(|text| text.is_some())
+    };
+    assert_eq!(goes_on_after(look(IF, 0, 0x40, 0, 0)), Some(true));
+    assert_eq!(goes_on_after(look(IF, 0, 0x40, 0x3f, 0x30)), Some(true));
+    for (why, look) in [
+        ("nothing waits", look(IF, 0, 0, 0, 0)),
+        ("interrupts are disabled", look(0, 0, 0x40, 0, 0)),
+        ("just after sti", look(IF, 1, 0x40, 0, 0)),
+        ("another one is in service", look(IF, 0, 0x4f, 0x40, 0)),
+        ("the priority is too low", look(IF, 0, 0x4f, 0, 0x40)),
+    ] {
+        assert_eq!(goes_on_after(look), None, "{why}");
+    }
+    // A thread that sleeps for another reason than its guest.
+    let mut wait = Wait::new(times);
+    wait.check(&threads, || false, || panic!("no reason to stop it"));
+    assert!(
+        wait.text().contains(" SS not in KVM_RUN "),
+        "{}",
+        wait.text()
+    );
+    assert_eq!(wait.verdict(), Ok(None));
+    drop(end);
+    sleeper.join().unwrap();
 }
 
 #[test]
 #[ignore = "takes minutes"]
 fn the_lapics_show_which_level_interrupts_are_unfinished_long() {
-    let all = probe_all(20_000);
+    let all = probe_all(20_000, false);
     check(&all, 100);
     // Too rare for the short test: another vCPU handles an edge-triggered interrupt with the
     // same vector while KVM keeps the report.

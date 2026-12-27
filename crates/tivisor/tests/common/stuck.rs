@@ -56,6 +56,18 @@ impl Usage {
     }
 }
 
+/// Whether a thread is in `KVM_RUN`, and the function of the kernel that waits.
+fn place(thread: libc::pid_t) -> (bool, String) {
+    /// The number of `ioctl`, and `KVM_RUN` as the kernel prints it.
+    const KVM_RUN: (&str, &str) = ("16", "0xae80");
+    let read = |file| fs::read_to_string(format!("/proc/self/task/{thread}/{file}"));
+    let call = read("syscall").unwrap_or_default();
+    let mut call = call.split_whitespace();
+    let is_in_kvm_run = (call.next(), call.nth(1)) == (Some(KVM_RUN.0), Some(KVM_RUN.1));
+    let function = read("wchan").unwrap_or_default();
+    (is_in_kvm_run, function.trim().to_owned())
+}
+
 /// How long to wait for a guest.
 ///
 /// On a busy host, the vCPUs spend most of the time waiting for a CPU, and that time says
@@ -262,11 +274,12 @@ impl Threads {
         )
     }
 
-    /// One line for each vCPU, without disturbing it.
-    fn watch(&self, text: &mut String) {
+    /// Writes one line for each vCPU, without disturbing it. Returns which of them were asleep all
+    /// the time, and are in `KVM_RUN`.
+    pub fn watch(&self, time: Duration, text: &mut String) -> Vec<bool> {
         let read = || -> Vec<_> { self.0.iter().map(|&t| Usage::of(t)).collect() };
         let (before, start) = (read(), Instant::now());
-        thread::sleep(WATCH);
+        thread::sleep(time);
         let after = read();
         let _ = writeln!(
             text,
@@ -276,10 +289,16 @@ impl Threads {
                 .unwrap_or_default()
                 .trim()
         );
+        let mut asleep = Vec::new();
         for (id, (a, b)) in before.iter().zip(&after).enumerate() {
+            let (is_in_kvm_run, function) = place(self.0[id]);
+            let did_nothing =
+                (a.state, b.state) == ('S', 'S') && (a.ran, a.slices) == (b.ran, b.slices);
+            asleep.push(is_in_kvm_run && did_nothing);
+            let call = if is_in_kvm_run { "in" } else { "not in" };
             let _ = writeln!(
                 text,
-                "  vcpu {id:3} {}{} cpu {:2} ran {:?} waited {:?} slices {} (in total {:?} {:?} {})",
+                "  vcpu {id:3} {}{} {call} KVM_RUN ({function}) cpu {:2} ran {:?} waited {:?} slices {} (in total {:?} {:?} {})",
                 a.state,
                 b.state,
                 b.cpu,
@@ -291,6 +310,7 @@ impl Threads {
                 b.slices,
             );
         }
+        asleep
     }
 
     /// Watches the guest, pauses it to read the registers, and lets it go on for a while.
@@ -298,7 +318,7 @@ impl Threads {
     pub fn describe(&self, threads: &mut VcpuThreads, mut output: impl FnMut() -> usize) -> String {
         let mut text = String::new();
         let before = output();
-        self.watch(&mut text);
+        self.watch(WATCH, &mut text);
         let _ = writeln!(text, "new output before the pause: {}", output() - before);
         for round in ["first", "second"] {
             let start = Instant::now();
@@ -318,7 +338,7 @@ impl Threads {
                 let _ = writeln!(text, "cannot continue: {e}");
                 return text;
             }
-            self.watch(&mut text);
+            self.watch(WATCH, &mut text);
             let _ = writeln!(text, "new output after the pause: {}", output() - before);
         }
         text
@@ -326,7 +346,7 @@ impl Threads {
 }
 
 /// One line about a paused vCPU.
-fn describe_vcpu(vcpu: &Vcpu) -> String {
+pub fn describe_vcpu(vcpu: &Vcpu) -> String {
     let mut text = format!("vcpu {:3}", vcpu.id());
     match vcpu.state() {
         Ok(s) => {

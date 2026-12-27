@@ -30,9 +30,14 @@ mod common;
 mod clocks;
 #[path = "common/measure.rs"]
 mod measure;
+#[path = "common/stuck.rs"]
+mod stuck;
 use clocks::read_clocks;
+use stuck::{Threads, describe_vcpu};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to watch a guest after a failure.
+const LOOK: Duration = Duration::from_secs(2);
 /// How long to watch for something that must not happen.
 const WATCH: Duration = Duration::from_millis(50);
 
@@ -173,7 +178,7 @@ fn write_handlers(vm: &Vm, handler: &[u8]) {
 fn run(
     vm: &Vm,
     code: &[&[u8]],
-    on_interrupt: impl FnMut(u8) + Send + 'static,
+    mut on_interrupt: impl FnMut(u8) + Send + 'static,
     test: impl FnOnce() + Send,
 ) {
     vm.write_ram(CODE, &code.concat()).unwrap();
@@ -191,16 +196,29 @@ fn run(
 
     let (bus, mut editor) = DeviceBus::new(vm.address_map().clone());
     vm.interrupts().attach(&mut editor).unwrap();
-    let interrupt = Port(Mutex::new(on_interrupt));
+    let count = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&count);
+    let interrupt = Port(Mutex::new(move |vector| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        on_interrupt(vector);
+    }));
     editor.add_ports(0xf0, 1, Arc::new(interrupt)).unwrap();
     // No device asks for a change, so the control thread does not have to run.
     let control = Control::new(editor).0;
 
     let stop = vcpu.stop_handle();
+    let stop_again = vcpu.stop_handle();
+    // SAFETY: this call has no preconditions.
+    let thread = Threads::of([unsafe { libc::gettid() }]);
     std::thread::scope(|s| {
         let test = s.spawn(move || {
             // Stop the guest in any case. Otherwise a failure would block the test.
             let result = catch_unwind(AssertUnwindSafe(test));
+            if result.is_err() {
+                let mut text = String::new();
+                thread.watch(LOOK, &mut text);
+                println!("{text}");
+            }
             stop.request();
             result
         });
@@ -208,6 +226,18 @@ fn run(
         let test = test.join().unwrap();
         let stop = result.unwrap_or_else(|e| panic!("{e}"));
         if let Err(panic) = test {
+            println!("{}", describe_vcpu(&vcpu));
+            // Does it go on after a stop? The test fails in any case, because a stop can hide a
+            // mistake: it can make up for an interrupt or the report of an EOI that was lost.
+            let before = count.load(Ordering::SeqCst);
+            stop_again.withdraw();
+            s.spawn(move || {
+                std::thread::sleep(LOOK);
+                stop_again.request();
+            });
+            let end = vcpu.run(&bus, &control);
+            let new = count.load(Ordering::SeqCst).wrapping_sub(before);
+            println!("{new} interrupts after the stop, {end:?}");
             resume_unwind(panic);
         }
         assert_eq!(stop, Stop::Requested);
@@ -906,6 +936,12 @@ fn run_smp_with(
 ) {
     let vcpus = smp_vcpus(vm, xapic, code);
     let count = vcpus.len();
+    let interrupts = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&interrupts);
+    let on_interrupt = move |vector, vcpu| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        on_interrupt(vector, vcpu);
+    };
     let (bus, mut editor) = DeviceBus::new(vm.address_map().clone());
     vm.interrupts().attach(&mut editor).unwrap();
     editor
@@ -916,10 +952,15 @@ fn run_smp_with(
     }
     let control = Control::new(editor).0;
     let mut threads = VcpuThreads::new(vcpus, Arc::new(bus), control).unwrap();
+    let ids = Threads::new(&mut threads);
     threads.resume(TIMEOUT).unwrap();
     wait_for_vcpus(vm, count);
     // If this panics, dropping `threads` ends the guest.
-    test();
+    if let Err(panic) = catch_unwind(AssertUnwindSafe(test)) {
+        let interrupts = || interrupts.load(Ordering::SeqCst) as usize;
+        println!("{}", ids.describe(&mut threads, interrupts));
+        resume_unwind(panic);
+    }
     let ended = threads.end(TIMEOUT).unwrap();
     assert!(ended.failures.is_empty(), "{:?}", ended.failures);
 }
@@ -1294,6 +1335,7 @@ impl EndlessDevices {
 struct EndlessVm {
     // Before the VM, so that the threads end first.
     threads: VcpuThreads,
+    ids: Threads,
     /// Exists while the vCPUs are paused.
     stopped: Option<StoppedInterrupts>,
     devices: Arc<EndlessDevices>,
@@ -1339,8 +1381,10 @@ impl EndlessVm {
         let port = SmpPort(move |vector, vcpu| for_port.interrupt(vector, vcpu));
         editor.add_ports(0xf0, 2, Arc::new(port)).unwrap();
         let threads = VcpuThreads::new(vcpus, Arc::new(bus), Control::new(editor).0);
+        let mut threads = threads.unwrap();
         Self {
-            threads: threads.unwrap(),
+            ids: Threads::new(&mut threads),
+            threads,
             stopped: Some(stopped),
             devices,
             has_timer: false,
@@ -1401,15 +1445,25 @@ impl EndlessVm {
         // At most two were on the way.
         for _ in 0..2 {
             let before = self.devices.counts()[0];
-            wait_until("the timer goes on", || {
-                self.devices.counts()[0].wrapping_sub(before) >= 3
-            });
+            let start = Instant::now();
+            while self.devices.counts()[0].wrapping_sub(before) < 3 {
+                if start.elapsed() >= TIMEOUT {
+                    panic!("the timer does not go on\n{}", self.describe());
+                }
+                std::thread::yield_now();
+            }
         }
     }
 
     /// Where the interrupts are. If the EOIs were checked wrongly, an input waits for an EOI,
     /// and no LAPIC has its interrupt. Otherwise, a LAPIC still has it.
     fn describe(&mut self) -> String {
+        let interrupts = || {
+            let sum = |sum: u32, count: &u32| sum.wrapping_add(*count);
+            self.devices.counts().iter().fold(0, sum) as usize
+        };
+        // At first without a stop of the devices.
+        println!("{}", self.ids.describe(&mut self.threads, interrupts));
         let Saved { vcpus, ioapic, .. } = self.pause();
         let mut text = format!("{:?}\n", self.devices.setup);
         for (index, pin) in ioapic.pins.iter().enumerate() {
