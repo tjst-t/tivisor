@@ -813,15 +813,15 @@ UEFI 変数と TPM では、4 で実行中の処理の完了を待ち、7 で状
 |---|---|---|
 | SeaBIOS と OVMF が必要とする装置（ソースでは確認済み） | S-M8、BIOS 対応の範囲 | 装置を 1 つずつ外した起動テスト |
 | split で、IOAPIC から送った tick が届いたかを知る方法 | S-T7、古い Windows の時刻 | 設計案 D-1 の 2 つの方法を試す。`KVM_SIGNAL_MSI` の戻り値では分からないと確認済み |
-| 保存と復元の前後で、レベル割り込みの状態が保たれるか | S-L1 | レベル割り込みを出し続けながら、保存と復元を繰り返す |
+| 保存と復元の前後で、レベル割り込みの状態が保たれるか（Intel では確認済み。設計案の 6 章） | S-L1 | AMD で `tests/save_restore_stress.rs` の長いテストを実行する |
 | PIC のベクターを注入させて止める方法 | S-I7 | 渡した直後に止め、VCPU_EVENTS にベクターが現れるかを見る |
-| TSC と kvmclock を組で復元する手順（Intel と Linux 7.0 では確認済み） | S-T1、S-T2、S-L2 の 5 | AMD、Linux 6.12 と 6.18、TSC スケーリングのないホスト、clocksource が TSC でないホストで、`tests/clock_probe.rs` を実行する |
+| TSC と kvmclock を組で復元する手順（Intel と Linux 7.0 では、1 万回の繰り返しも含めて確認済み。設計案の 6 章） | S-T1、S-T2、S-L2 の 5 | AMD、Linux 6.12 と 6.18、TSC スケーリングのないホスト、clocksource が TSC でないホストで、`tests/clock_probe.rs` と、`tests/save_restore_stress.rs` の長いテストを実行する |
 | PM timer の桁あふれの割り込みを使うゲストがあるか（使わない Linux 6.8 では動作を確認済み） | S-T6 | Windows の起動中に、PM1 の許可レジスターのビット 0 への書き込みを記録する |
 | L2 の実行中の保存と復元 | S-L2 の 8 | 割り込みシャドー中と NMI の処理中に保存し、VCPU_EVENTS を比べる |
 | 処理中に IOAPIC のベクターを変える OS があるか | S-I3 | IOAPIC への書き込みを、Remote IRR とともに記録する |
 | TSC と LAPIC の復元順による、タイマーの発火時刻の違い（Intel と Linux 7.0 では確認済み） | S-L2 | AMD で `tests/clock_probe.rs` を実行する |
 | 直接配送で、ベクターのマスクを反映するときの負荷 | S-I5 | 負荷をかけながらマスクと宛先の変更を繰り返し、性能と配送の結果を調べる |
-| 保存と復元の前後で、配送途中の割り込みが保たれるか | S-L1 | eventfd への通知を続けながら保存と復元を繰り返し、割り込みの数を比べる |
+| 保存と復元の前後で、irqfd から送った配送途中の割り込みが保たれるか（irqfd を使わない割り込みは、Intel では確認済み。設計案の 6 章） | S-L1 | eventfd への通知を続けながら保存と復元を繰り返し、割り込みの数を比べる |
 | `shmem_enabled` を `advise` にしたホストでの、共有 memfd の THP の効き方（`never` のホストでは確認済み） | S-M3、設計案 D-11 | 設定を変えてよいホストで、匿名メモリと性能を比べる |
 
 機密 VM（SEV-SNP、TDX）、Xen 互換機能、gdb 連携は、今回の範囲で詳しく調べていない。

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the long tests, which `cargo test` skips. Takes about 50 minutes, but
+# Runs the long tests, which `cargo test` skips. Takes about an hour, but
 # hours on a very busy host.
 #
 # Without arguments, all of them. Otherwise only these steps, for example

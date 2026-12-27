@@ -1,0 +1,882 @@
+//! Saves and restores a machine again and again while interrupts are on their way (S-L1, S-L2).
+//!
+//! The usual tests are short. The long ones are ignored, and these variables choose how long they
+//! are and which sequence they repeat:
+//!
+//! ```text
+//! TIVISOR_STRESS_MOVES=10000 TIVISOR_STRESS_SECONDS=3600 TIVISOR_STRESS_SEED=1 \
+//!     cargo test --release --test save_restore_stress -- --ignored --nocapture
+//! ```
+//!
+//! The seed gives the same sequence of operations and requests, but the moments at which they
+//! reach the guest depend on the host.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use kvm_bindings::KVM_MP_STATE_HALTED;
+use tivisor::clock::GuestTime;
+use tivisor::control::{Event, ResetReason};
+use tivisor::host::Host;
+use tivisor::linux::Kernel;
+use tivisor::machine::{
+    BootSource, Config, End, Machine, MachineError, MachineHandle, SavedVm, VmState,
+};
+use tivisor::save::{SaveError, SaveFiles};
+use tivisor::saved::SavedState;
+use tivisor::topology::Topology;
+use tivisor::vcpu_state::TimerMode;
+use tivisor::vmgenid::OnRestore;
+
+#[macro_use]
+mod common;
+#[path = "common/boot.rs"]
+mod boot;
+#[path = "common/busy_linux.rs"]
+mod busy_linux;
+#[path = "common/linux_events.rs"]
+mod linux_events;
+#[path = "common/remote.rs"]
+mod remote;
+#[path = "common/stress_guest.rs"]
+mod stress_guest;
+#[path = "common/stress_linux.rs"]
+mod stress_linux;
+#[path = "common/stuck.rs"]
+mod stuck;
+#[path = "common/wait.rs"]
+mod wait;
+use busy_linux::{Files, assert_no_problems, text};
+use remote::{Output, TIMEOUT};
+use stress_guest::{Board, Counts, Random, Saved, VCPUS};
+use stress_linux::{Listener, Told};
+
+const RAM: u64 = 32 << 20;
+
+/// A number from the environment.
+fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |value| {
+        value.parse().unwrap_or_else(|e| panic!("{name}: {e}"))
+    })
+}
+
+/// The seed, which is another one each time unless somebody has chosen it.
+fn seed() -> u64 {
+    let time = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64;
+    setting("TIVISOR_STRESS_SEED", time % 1_000_000_007)
+}
+
+fn host() -> Host {
+    Host::open().expect("these tests need a host that passes `tivisor check`")
+}
+
+/// Interrupts that were on their way when the VM was saved.
+#[derive(Debug, Default)]
+struct InFlight {
+    saves: usize,
+    /// The saves with at least one.
+    hits: usize,
+    kinds: BTreeMap<&'static str, usize>,
+}
+
+impl InFlight {
+    fn add(&mut self, state: &SavedState) {
+        let mut hit = false;
+        let mut add = |name, count| {
+            *self.kinds.entry(name).or_default() += count;
+            hit |= count > 0 && ![HALTED, TIMER_RUNS, ADDED].contains(&name);
+        };
+        let pins = &state.contents.ioapic.pins;
+        add("Remote IRR", pins.iter().filter(|p| p.remote_irr).count());
+        for vcpu in &state.contents.vcpus {
+            let count = |has: &dyn Fn(u8) -> bool| (0x20..=255).filter(|&v| has(v)).count();
+            add("requested", count(&|v| vcpu.lapic.is_requested(v)));
+            add("in service", count(&|v| vcpu.lapic.is_in_service(v)));
+            let events = &vcpu.events;
+            add("being injected", events.interrupt.injected.into());
+            add("NMI pending", events.nmi.pending.into());
+            add("NMI being injected", events.nmi.injected.into());
+            add("NMI in service", events.nmi.masked.into());
+            let timer = vcpu.lapic.timer();
+            let is_long = timer.mode == Some(TimerMode::OneShot) && timer.remaining > 1_000_000;
+            add(TIMER_RUNS, is_long.into());
+            add(ADDED, (vcpu.tsc_deadline == 1).into());
+            add(HALTED, (vcpu.mp_state == KVM_MP_STATE_HALTED).into());
+        }
+        self.saves += 1;
+        self.hits += usize::from(hit);
+    }
+
+    /// Almost every save of the small guest is one, and every second one of Linux.
+    fn has_enough_hits(&self) -> bool {
+        self.hits > 0 && 10 * self.hits >= self.saves
+    }
+
+    /// Fails if the saves have hardly ever hit the moments that they are for. Without this, the
+    /// test could succeed without testing anything. The limits are far below what was measured.
+    fn check(&self, kinds: &[&str]) {
+        assert!(self.has_enough_hits(), "too few hits: {self:?}");
+        // Each of these was there in 9 % of the saves or more. A short test can miss them.
+        for kind in kinds {
+            let is_enough = 100 * self.kinds.get(kind).unwrap_or(&0) >= self.saves;
+            assert!(self.saves < 500 || is_enough, "too few: {kind}, {self:?}");
+        }
+    }
+}
+
+const HALTED: &str = "vCPU halted";
+/// For so long that the vCPUs run before it ends.
+const TIMER_RUNS: &str = "timer with more than 1 ms left";
+/// The last restore has added it, and the vCPU has not run since then.
+const ADDED: &str = "added TSC deadline";
+/// What a test with the small guest has to hit.
+const SMALL_GUEST: [&str; 7] = [
+    "Remote IRR",
+    "requested",
+    "in service",
+    "NMI pending",
+    "NMI in service",
+    HALTED,
+    TIMER_RUNS,
+];
+
+/// What a test has seen, for its report. It stays when the VM changes.
+#[derive(Debug, Default)]
+struct Record {
+    in_flight: RefCell<InFlight>,
+    longest_wait: Cell<Duration>,
+    /// How often something arrived only after its limit. Then the host was busy, and nothing was
+    /// lost.
+    late: Cell<u32>,
+    /// Second saves right after a restore, those of them before each vCPU has done one thing at
+    /// most, and the most that the guest did before one of them.
+    again: Cell<u32>,
+    at_once: Cell<u32>,
+    done_before_again: Cell<u64>,
+}
+
+impl Record {
+    /// Waits until the result is `Ok`. After the limit, it is late, and after 4 times the limit,
+    /// it is lost.
+    fn wait_for<T>(
+        &self,
+        limit: Duration,
+        mut result: impl FnMut() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let start = Instant::now();
+        let mut is_late = false;
+        loop {
+            let result = result();
+            let time = start.elapsed();
+            match result {
+                Ok(value) => {
+                    self.longest_wait.set(self.longest_wait.get().max(time));
+                    if is_late {
+                        println!("it was LATE, after {time:?}");
+                        self.late.set(self.late.get() + 1);
+                    }
+                    return Ok(value);
+                }
+                Err(e) if time > 4 * limit => return Err(e),
+                Err(e) if time > limit && !is_late => {
+                    println!("not yet after {time:?}: {e}");
+                    is_late = true;
+                }
+                Err(_) => thread::sleep(Duration::from_micros(100)),
+            }
+        }
+    }
+}
+
+fn save(handle: &MachineHandle, files: &Files) -> Result<SavedState, SaveError> {
+    let to = SaveFiles {
+        state: &files.state,
+        ram: &files.ram,
+    };
+    handle.save(&to, TIMEOUT, &|| false)?;
+    Ok(SavedState::read_from_file(&files.state).unwrap())
+}
+
+/// A machine that runs, whatever its guest is.
+struct Running {
+    handle: MachineHandle,
+    events: Receiver<Event>,
+    /// `None` after it has ended.
+    thread: Option<JoinHandle<Result<End, MachineError>>>,
+}
+
+/// If the test fails, the guest must not slow down the others.
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.handle.end();
+    }
+}
+
+impl Running {
+    /// Starts the machine, or continues with the saved state. If it `waits`, somebody has to resume
+    /// it then.
+    fn new(mut config: Config, saved: Option<(SavedState, &Files)>, waits: bool) -> Self {
+        let (sender, events) = channel();
+        config.on_event = Box::new(move |_, event| {
+            // The others belong to what the test does, or depend on the host.
+            if !matches!(
+                event,
+                Event::Started { .. }
+                    | Event::Restored(_)
+                    | Event::NewGenerationId(_)
+                    | Event::Paused
+                    | Event::Resumed
+                    | Event::Reset(ResetReason::Operator)
+                    // Thousands of short stops add up.
+                    | Event::LongStop { .. }
+                    | Event::HugePagesMissing(_)
+                    | Event::HugePagesUnknown(_)
+            ) {
+                let _ = sender.send(event);
+            }
+        });
+        let machine = match saved {
+            None => Machine::new(host(), config),
+            Some((state, files)) => {
+                let saved = SavedVm {
+                    state,
+                    ram: &files.ram,
+                    // A new one would tell Linux through the interrupt of the power button.
+                    generation_id: OnRestore::Keep,
+                    waits,
+                    time: GuestTime::Saved,
+                };
+                Machine::restore(host(), config, saved, &|| false)
+            }
+        };
+        let mut machine = machine.unwrap();
+        let handle = machine.handle();
+        let thread = thread::spawn(move || machine.run());
+        // Until the vCPUs run, it refuses to be saved.
+        let start = Instant::now();
+        while !waits && !handle.status().has_started {
+            assert!(start.elapsed() < 4 * TIMEOUT, "the machine does not run");
+            thread::yield_now();
+        }
+        Self {
+            handle,
+            events,
+            thread: Some(thread),
+        }
+    }
+
+    fn save(&self, files: &Files) -> Result<SavedState, SaveError> {
+        save(&self.handle, files)
+    }
+
+    /// The registers and the interrupts, for the message of a failure.
+    fn describe(&self) -> String {
+        let status = self.handle.status();
+        let state = match self.save(&Files::in_memory()) {
+            Ok(state) => state.contents,
+            Err(e) => return format!("{status:?}\n{e}"),
+        };
+        let mut text = format!("{status:?}\n{:x?}\n{:?}\n", state.ioapic, state.clocks);
+        for vcpu in state.vcpus {
+            let (id, mp_state, rip) = (vcpu.id, vcpu.mp_state, vcpu.general.rip);
+            text += &format!("vCPU {id}: state {mp_state}, RIP {rip:#x}, ");
+            text += &format!("TSC deadline {:#x}\n", vcpu.tsc_deadline);
+            text += &format!("{:x?}\n{:x?}\n", vcpu.lapic, vcpu.events);
+        }
+        text
+    }
+
+    fn pause(&self) {
+        self.handle.pause(TIMEOUT).unwrap();
+    }
+
+    fn resume(&self) {
+        self.handle.resume(TIMEOUT).unwrap();
+    }
+
+    fn end(mut self) {
+        self.handle.end();
+        let thread = self.thread.take().unwrap();
+        assert_eq!(wait::join(thread, TIMEOUT).unwrap(), End::Requested);
+        assert_eq!(self.events.try_iter().collect::<Vec<_>>(), []);
+    }
+}
+
+/// The small guest.
+struct Small {
+    board: Board,
+    record: Rc<Record>,
+    vm: Running,
+}
+
+impl Small {
+    fn new(
+        board: &Board,
+        record: &Rc<Record>,
+        saved: Option<(SavedState, &Files)>,
+        waits: bool,
+    ) -> Self {
+        let boot = BootSource::Kernel(Kernel::new(stress_guest::image()));
+        let topology = Topology::one_package(VCPUS as u32);
+        let mut config = Config::new(topology, RAM, boot, Duration::ZERO);
+        // Only the first VM of a machine continues. After a reset, the guest starts.
+        let mut state = saved.as_ref().map(|(state, _)| Saved::from(state));
+        let devices = board.clone();
+        config.add_devices = Box::new(move |vm, _, editor| {
+            devices.attach(vm, editor, state.take())?;
+            Ok(())
+        });
+        Self {
+            board: board.clone(),
+            record: record.clone(),
+            vm: Running::new(config, saved, waits),
+        }
+    }
+
+    /// Fails with everything that is known.
+    fn fail(&self, what: &str) -> ! {
+        // The description can let time pass.
+        let counts = self.board.counts();
+        panic!("{what}\n{counts}\n{}\n{counts:?}", self.vm.describe());
+    }
+
+    /// Waits until every interrupt has arrived this often since `before`.
+    fn wait_for_progress(&self, before: &Counts, times: u64) -> Counts {
+        let result = self.record.wait_for(TIMEOUT, || {
+            let now = self.board.counts();
+            now.check();
+            if now.starts != before.starts {
+                self.fail("the guest has started again");
+            }
+            match now.standing(before, times) {
+                None => Ok(now),
+                Some(standing) => Err(standing),
+            }
+        });
+        result.unwrap_or_else(|e| self.fail(&format!("{e} does not go on")))
+    }
+
+    fn save(&self, files: &Files) -> SavedState {
+        let result = self.vm.save(files);
+        let state = result.unwrap_or_else(|e| self.fail(&e.to_string()));
+        self.record.in_flight.borrow_mut().add(&state);
+        state
+    }
+
+    /// Waits until everything has arrived, and that nothing else comes.
+    fn settle(&self) {
+        self.board.set_quiet(true);
+        let result = self.record.wait_for(TIMEOUT, || {
+            let counts = self.board.counts();
+            counts.check();
+            let is_idle = counts.is_idle();
+            is_idle.then_some(()).ok_or("not idle".to_string())
+        });
+        result.unwrap_or_else(|_| self.fail("something was lost"));
+        // An additional one has no other sign than that it comes.
+        thread::sleep(Duration::from_millis(100));
+        self.board.counts().check();
+        self.board.set_quiet(false);
+    }
+}
+
+/// Waits for up to 300 us.
+fn wait_a_moment(random: &mut Random) {
+    wait_for(random.below(300_000));
+}
+
+fn wait_for(nanoseconds: u64) {
+    let end = Instant::now() + Duration::from_nanos(nanoseconds);
+    while Instant::now() < end {
+        std::hint::spin_loop();
+    }
+}
+
+/// What happens between two moments at which everything goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Nothing. If this fails, the mistake is not in the save or the restore.
+    Nothing,
+    /// The vCPUs stop, and continue in the same VM.
+    Pause,
+    /// A new machine continues with the saved state.
+    Move,
+}
+
+fn repeat(step: Step, xapic: bool, times: u64, seed: u64) {
+    println!("{step:?}, xAPIC mode: {xapic}, {times} times, seed {seed}");
+    let start = Instant::now();
+    let mut random = Random::new(seed);
+    let board = Board::new(random.next(), xapic);
+    let files = Files::in_memory();
+    let record = Rc::default();
+    let mut guest = Small::new(&board, &record, None, false);
+    let mut counts = guest.wait_for_progress(&Counts::new(1), 1);
+    for number in 1..=times {
+        wait_a_moment(&mut random);
+        match step {
+            Step::Nothing => {}
+            Step::Pause => {
+                guest.vm.pause();
+                guest.vm.resume();
+            }
+            Step::Move => {
+                if number % 4 == 0 {
+                    guest.move_twice(&files);
+                } else {
+                    guest.moved(&files, false);
+                }
+            }
+        }
+        counts = guest.wait_for_progress(&counts, 1);
+        if number % 500 == 0 {
+            println!("{number} after {:?}\n{counts}", start.elapsed());
+        }
+    }
+    guest.settle();
+    guest.vm.end();
+    println!(
+        "{step:?}, xAPIC mode: {xapic}, seed {seed}: {times} times in {:?}\n{}\n{record:?}",
+        start.elapsed(),
+        board.counts()
+    );
+    if step == Step::Move {
+        record.in_flight.borrow().check(&SMALL_GUEST);
+        // A busy host can stop the test between the two, but not most of the time.
+        let (again, at_once) = (record.again.get(), record.at_once.get());
+        let is_enough = again < 20 || 2 * at_once >= again;
+        assert!(again > 0 && is_enough, "too late: {record:?}");
+    }
+}
+
+/// One of the operations in a random sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    /// Stops the guest for a while.
+    Pause,
+    /// Saves the guest, which then continues in its VM.
+    SaveAndResume,
+    /// Saves a guest that is already paused, twice, and continues it.
+    PauseAndSaveTwice,
+    /// Continues in a new machine.
+    Move,
+    /// The same, but the new machine waits first.
+    MoveAndWait,
+    /// Saves a guest that is already paused, and continues in a new machine.
+    PauseAndMove,
+    Reset,
+    /// A reset while the guest is paused. The next one waits until it is resumed.
+    ResetWhilePaused,
+    /// A reset of a guest that continues after a save. It cancels the save if it comes in time.
+    ResetDuringSave,
+}
+
+const OPERATIONS: [Operation; 9] = {
+    use Operation::*;
+    [
+        Pause,
+        SaveAndResume,
+        PauseAndSaveTwice,
+        Move,
+        MoveAndWait,
+        PauseAndMove,
+        Reset,
+        ResetWhilePaused,
+        ResetDuringSave,
+    ]
+};
+
+impl Small {
+    /// Waits until the guest executes something. Before that, a reset does not count, because the
+    /// VM is only starting (D-8).
+    fn wait_until_it_runs(&self) {
+        let result = self.record.wait_for(TIMEOUT, || {
+            let has_run = self.board.counts().done() > 0;
+            has_run.then_some(()).ok_or("no round".to_string())
+        });
+        result.unwrap_or_else(|_| self.fail("the guest does not run after a reset"));
+    }
+
+    /// Waits until the guest is about to start again, as nothing of the last one counts then.
+    fn wait_for_start(&self, starts: u64) -> Counts {
+        let result = self.record.wait_for(TIMEOUT, || {
+            let has_started = self.board.counts().starts >= starts;
+            has_started.then_some(()).ok_or("no start".to_string())
+        });
+        result.unwrap_or_else(|_| self.fail("the guest does not start again"));
+        Counts::new(starts)
+    }
+
+    /// Returns what the guest had done.
+    fn moved(&mut self, files: &Files, waits: bool) -> Counts {
+        let state = self.save(files);
+        let counts = self.board.counts();
+        self.continue_with(state, files, waits);
+        counts
+    }
+
+    /// Saves the guest again as soon as it runs in the new machine. Each vCPU gets no further than
+    /// to its first access.
+    fn move_twice(&mut self, files: &Files) {
+        let state = self.save(files);
+        let done = self.board.counts().done();
+        self.board.hold(true);
+        self.continue_with(state, files, false);
+        let state = thread::scope(|scope| {
+            let handle = &self.vm.handle;
+            let save = scope.spawn(|| save(handle, files));
+            // The save has to begin first.
+            while handle.status().activity.is_none() && !save.is_finished() {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(1));
+            self.board.hold(false);
+            save.join().unwrap()
+        });
+        let state = state.unwrap_or_else(|e| self.fail(&e.to_string()));
+        let record = &self.record;
+        record.in_flight.borrow_mut().add(&state);
+        record.again.set(record.again.get() + 1);
+        let done = self.board.counts().done() - done;
+        let is_at_once = done <= VCPUS as u64;
+        record
+            .at_once
+            .set(record.at_once.get() + u32::from(is_at_once));
+        let most = record.done_before_again.get().max(done);
+        record.done_before_again.set(most);
+        self.continue_with(state, files, false);
+    }
+
+    fn continue_with(&mut self, state: SavedState, files: &Files, waits: bool) {
+        let new = Self::new(&self.board, &self.record, Some((state, files)), waits);
+        std::mem::replace(self, new).vm.end();
+        if waits {
+            let result = self.record.wait_for(TIMEOUT, || {
+                let is_prepared = self.vm.handle.state() == VmState::Prepared;
+                is_prepared.then_some(()).ok_or("not prepared".to_string())
+            });
+            result.unwrap_or_else(|_| self.fail("the VM is not prepared"));
+        }
+    }
+
+    /// Returns what the guest had done before it continued.
+    fn perform(&mut self, operation: Operation, files: &Files, random: &mut Random) -> Counts {
+        let counts = self.board.counts();
+        let next = counts.starts + 1;
+        match operation {
+            Operation::Pause => {
+                self.vm.pause();
+                wait_a_moment(random);
+                self.vm.resume();
+            }
+            Operation::SaveAndResume => {
+                self.save(files);
+                self.vm.resume();
+            }
+            Operation::PauseAndSaveTwice => {
+                self.vm.pause();
+                self.save(files);
+                self.save(files);
+                self.vm.resume();
+            }
+            Operation::Move => {
+                self.moved(files, false);
+            }
+            Operation::MoveAndWait => {
+                self.moved(files, true);
+                wait_a_moment(random);
+                self.vm.resume();
+            }
+            Operation::PauseAndMove => {
+                self.vm.pause();
+                wait_a_moment(random);
+                self.moved(files, false);
+            }
+            Operation::Reset => {
+                self.vm.handle.reset().unwrap();
+                let counts = self.wait_for_start(next);
+                self.wait_until_it_runs();
+                return counts;
+            }
+            Operation::ResetWhilePaused => {
+                self.vm.pause();
+                self.vm.handle.reset().unwrap();
+                let counts = self.wait_for_start(next);
+                self.vm.resume();
+                self.wait_until_it_runs();
+                return counts;
+            }
+            Operation::ResetDuringSave => {
+                let delay = Duration::from_micros(random.below(20_000));
+                let handle = &self.vm.handle;
+                let saved = thread::scope(|scope| {
+                    let save = scope.spawn(|| save(handle, files));
+                    thread::sleep(delay);
+                    handle.reset().unwrap();
+                    save.join().unwrap()
+                });
+                let counts = self.wait_for_start(next);
+                match saved {
+                    // The save has paused the machine.
+                    Ok(_) => self.vm.resume(),
+                    Err(SaveError::Reset) => {}
+                    Err(e) => self.fail(&e.to_string()),
+                }
+                self.wait_until_it_runs();
+                return counts;
+            }
+        }
+        counts
+    }
+}
+
+/// Performs random operations until one of the limits is reached.
+fn perform_randomly(xapic: bool, times: u64, limit: Duration, seed: u64) {
+    println!("random operations, xAPIC mode: {xapic}, seed {seed}");
+    let start = Instant::now();
+    let mut last_report = start;
+    let mut random = Random::new(seed);
+    let board = Board::new(random.next(), xapic);
+    let files = Files::in_memory();
+    let record = Rc::default();
+    let mut guest = Small::new(&board, &record, None, false);
+    let mut counts = guest.wait_for_progress(&Counts::new(1), 1);
+    let mut performed = BTreeMap::<String, u64>::new();
+    for number in 0..times {
+        if start.elapsed() > limit {
+            break;
+        }
+        let operation = OPERATIONS[random.below(OPERATIONS.len() as u64) as usize];
+        // Often, the guest has no time to do much between two operations.
+        let waits = random.below(3) != 0;
+        wait_a_moment(&mut random);
+        // The last line shows where a mistake was, also if the test stands still.
+        println!("{number}: {operation:?}");
+        let before = guest.perform(operation, &files, &mut random);
+        if before.starts != counts.starts {
+            counts = before;
+        }
+        if waits {
+            counts = guest.wait_for_progress(&counts, 1);
+        }
+        *performed.entry(format!("{operation:?}")).or_default() += 1;
+        if last_report.elapsed() > Duration::from_secs(60) {
+            last_report = Instant::now();
+            println!("after {:?}: {performed:?}\n{counts}", start.elapsed());
+        }
+    }
+    counts = guest.wait_for_progress(&counts, 1);
+    guest.settle();
+    guest.vm.end();
+    println!(
+        "random operations, xAPIC mode: {xapic}, seed {seed}, {:?}: {performed:?}\nsince the last \
+         reset: {counts}\n{record:?}",
+        start.elapsed()
+    );
+    record.in_flight.borrow().check(&SMALL_GUEST);
+}
+
+const LINUX_RAM: u64 = 256 << 20;
+
+/// Linux with [`stress_linux`].
+struct Linux {
+    listener: Arc<Listener>,
+    output: Output,
+    parameters: &'static str,
+    record: Record,
+    vm: Running,
+    /// How often the test has pressed the power button.
+    presses: u64,
+}
+
+impl Linux {
+    fn new(parameters: &'static str) -> Self {
+        let (listener, output) = <(Arc<Listener>, Output)>::default();
+        let config = stress_linux::config(LINUX_RAM, parameters, &output, &listener);
+        let linux = Self {
+            vm: Running::new(config, None, false),
+            listener,
+            output,
+            parameters,
+            record: Record::default(),
+            presses: 0,
+        };
+        // On a busy host, a boot can take long.
+        linux.wait_for_progress(&Told::default(), 3, 5 * TIMEOUT);
+        linux
+    }
+
+    /// Saves the VM, and continues in a new machine.
+    fn move_to_new(&mut self, files: &Files) {
+        let state = self.vm.save(files);
+        let state = state.unwrap_or_else(|e| self.fail(&e.to_string()));
+        self.record.in_flight.borrow_mut().add(&state);
+        let config = stress_linux::config(LINUX_RAM, self.parameters, &self.output, &self.listener);
+        let new = Running::new(config, Some((state, files)), false);
+        std::mem::replace(&mut self.vm, new).end();
+    }
+
+    fn fail(&self, what: &str) -> ! {
+        let told = self.listener.told();
+        let output = text(&self.output, 0);
+        panic!("{what}\n{told:?}\n{}\n{output}", self.vm.describe());
+    }
+
+    /// Waits until every process has gone on, and Linux has seen the power button.
+    fn wait_for_progress(&self, before: &Told, rounds: u64, limit: Duration) -> Told {
+        let result = self.record.wait_for(limit, || {
+            let told = self.listener.told();
+            told.check();
+            if told.presses > self.presses {
+                self.fail("the power button was pressed too often");
+            }
+            let mut rounds_since = told.rounds.iter().zip(before.rounds);
+            if told.presses == self.presses && rounds_since.all(|(now, old)| *now >= old + rounds) {
+                return Ok(told);
+            }
+            Err(format!("{} presses, but {told}", self.presses))
+        });
+        result.unwrap_or_else(|e| self.fail(&format!("something stands still: {e}")))
+    }
+
+    fn press(&mut self) {
+        self.presses += 1;
+        self.vm.handle.press_power_button().unwrap();
+    }
+
+    fn end(self) {
+        self.vm.end();
+        assert_no_problems(&text(&self.output, 0));
+    }
+}
+
+fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64) {
+    println!("{step:?}, Linux with {parameters:?}, {times} times, seed {seed}");
+    let mut random = Random::new(seed);
+    let files = Files::in_memory();
+    let mut linux = Linux::new(parameters);
+    let mut told = linux.listener.told();
+    let start = Instant::now();
+    // With few moves, all of them can miss the interrupt by chance.
+    let is_enough = |linux: &Linux| linux.record.in_flight.borrow().has_enough_hits();
+    for number in 1..=10 * times {
+        if number > times && (step != Step::Move || is_enough(&linux)) {
+            break;
+        }
+        wait_a_moment(&mut random);
+        // Its interrupt is level-triggered. Linux needs some microseconds to handle it.
+        linux.press();
+        let most = 1 << random.below(18);
+        wait_for(random.below(most));
+        match step {
+            Step::Nothing => {}
+            Step::Pause => {
+                linux.vm.pause();
+                linux.vm.resume();
+            }
+            Step::Move => linux.move_to_new(&files),
+        }
+        told = linux.wait_for_progress(&told, 1, TIMEOUT);
+        if number % 500 == 0 {
+            assert_no_problems(&text(&linux.output, 0));
+            println!("{number} after {:?}: {told}", start.elapsed());
+        }
+    }
+    println!(
+        "{step:?}, Linux with {parameters:?}, seed {seed}: {times} times in {:?}\n{told}\n\
+         {:?}",
+        start.elapsed(),
+        linux.record
+    );
+    if step == Step::Move {
+        linux.record.in_flight.borrow().check(&["Remote IRR"]);
+    }
+    linux.end();
+}
+
+const LINUX: [&str; 2] = ["clocksource=tsc", "nox2apic clocksource=kvm-clock"];
+
+/// If this fails too, the mistake is not in the save or the restore.
+#[test]
+fn nothing_is_lost_without_a_save() {
+    let seed = seed();
+    for xapic in [false, true] {
+        repeat(Step::Nothing, xapic, 30, seed);
+        repeat(Step::Pause, xapic, 30, seed);
+    }
+}
+
+#[test]
+fn nothing_is_lost_by_a_save_and_a_restore() {
+    let seed = seed();
+    for xapic in [false, true] {
+        repeat(Step::Move, xapic, 30, seed);
+    }
+}
+
+#[test]
+fn a_guest_survives_random_operations() {
+    let seed = seed();
+    for xapic in [false, true] {
+        perform_randomly(xapic, 40, Duration::MAX, seed);
+    }
+}
+
+#[test]
+fn linux_goes_on_after_each_move() {
+    let seed = seed();
+    for parameters in LINUX {
+        repeat_with_linux(Step::Move, parameters, 10, seed);
+    }
+}
+
+/// Runs both at the same time.
+fn in_both_modes<T: Copy + Send>(modes: [T; 2], test: impl Fn(T) + Sync) {
+    thread::scope(|scope| {
+        for mode in modes {
+            let test = &test;
+            scope.spawn(move || test(mode));
+        }
+    });
+}
+
+fn moves() -> u64 {
+    setting("TIVISOR_STRESS_MOVES", 1000)
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn nothing_is_lost_long() {
+    let seed = seed();
+    in_both_modes([false, true], |xapic| {
+        repeat(Step::Nothing, xapic, moves(), seed);
+        repeat(Step::Pause, xapic, moves(), seed);
+        repeat(Step::Move, xapic, moves(), seed);
+    });
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn a_guest_survives_random_operations_long() {
+    let seed = seed();
+    let limit = Duration::from_secs(setting("TIVISOR_STRESS_SECONDS", 120));
+    in_both_modes([false, true], |xapic| {
+        perform_randomly(xapic, u64::MAX, limit, seed);
+    });
+}
+
+#[test]
+#[ignore = "takes minutes"]
+fn linux_goes_on_after_each_move_long() {
+    let seed = seed();
+    in_both_modes(LINUX, |parameters| {
+        for step in [Step::Nothing, Step::Pause, Step::Move] {
+            repeat_with_linux(step, parameters, moves(), seed);
+        }
+    });
+}

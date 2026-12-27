@@ -1676,9 +1676,7 @@ fn the_tsc_deadline_is_written_last_and_arrives() {
 fn a_timer_without_a_deadline_gets_one_interrupt_and_is_counted() {
     let (vm, mut state) = with_timer(TSC_DEADLINE_MODE | 0x41);
     state.tsc_deadline = 0;
-    let added = |change: fn(&mut VcpuState)| {
-        let mut state = state.clone();
-        change(&mut state);
+    let move_to_new = |state| {
         let new = crate::vm(1);
         let mut ram = vec![0; RAM_SIZE as usize];
         vm.read_ram(0, &mut ram).unwrap();
@@ -1686,8 +1684,19 @@ fn a_timer_without_a_deadline_gets_one_interrupt_and_is_counted() {
         let vcpus = new.create_vcpus_to_restore().unwrap();
         (new, finish(vcpus, vec![state]).unwrap())
     };
+    let added = |change: fn(&mut VcpuState)| {
+        let mut state = state.clone();
+        change(&mut state);
+        move_to_new(state)
+    };
     let (_vm, mut restored) = added(|_| {});
     assert_eq!(restored.timer_interrupts_added, [0]);
+    // It stays the same interrupt if the vCPU is saved again before it runs.
+    let again = restored.vcpus[0].state().unwrap();
+    assert_ne!(again.tsc_deadline == 1, again.lapic.is_requested(0x41));
+    run_to_end(&mut restored.vcpus[0]);
+    let (_vm, mut restored) = move_to_new(again);
+    assert_eq!(restored.timer_interrupts_added, []);
     run_to_end(&mut restored.vcpus[0]);
 
     // Nothing is missing here.
