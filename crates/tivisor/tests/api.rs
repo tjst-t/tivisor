@@ -1558,7 +1558,13 @@ fn copies_of_the_disks_are_doubtful_if_the_process_of_the_vm_does_not_answer() {
         });
         check(&socket, code, text, is_doubtful);
         server.join().unwrap();
-        // The listener is closed, but its name is still there.
+        // The listener is closed, but its name is still there. Another test can start a process now,
+        // and this one has a copy of the listener for a moment.
+        let start = Instant::now();
+        while UnixStream::connect(&socket).is_ok() {
+            assert!(start.elapsed() < TIMEOUT, "somebody still listens");
+            thread::sleep(Duration::from_millis(1));
+        }
         check(&socket, 1, "refused", true);
         fs::remove_file(&socket).unwrap();
         check(&socket, 1, "No such file", true);
