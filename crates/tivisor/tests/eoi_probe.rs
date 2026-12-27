@@ -574,17 +574,19 @@ impl Guest {
             let is_idle = || self.idle_rounds(id).wrapping_sub(before) >= 3;
             let worker = &self.workers[id];
             let mut wait = Wait::new(self.times);
-            let mut tries = 0u32;
+            let mut sent: Option<Instant> = None;
             // Interrupts come before the idle loop goes on.
             while !is_idle() {
                 // It may be halted. One can arrive between its last look and the halt.
-                if tries.is_multiple_of(1000) {
+                // On a busy host, a fixed number of rounds here can take seconds.
+                // The look for a sleeping vCPU comes first, because each interrupt wakes it.
+                if sent.is_none_or(|sent| sent.elapsed() >= Duration::from_micros(500)) {
+                    wait.check(&worker.threads, is_idle, || worker.look());
                     let address = 0xfee0_0000 | (1 << id) << 12 | LOGICAL;
                     self.shared.send(address, WAKE.into());
+                    sent = Some(Instant::now());
                 }
-                tries += 1;
                 std::thread::yield_now();
-                wait.check(&worker.threads, is_idle, || worker.look());
                 if wait.is_over(self.limit) && !is_idle() {
                     panic!("vCPU {id} is not idle\n{}", wait.text());
                 }
@@ -1040,12 +1042,11 @@ fn only_a_vcpu_with_an_interrupt_may_go_on_after_a_stop() {
     }
     // A thread that sleeps for another reason than its guest.
     let mut wait = Wait::new(times);
-    wait.check(&threads, || false, || panic!("no reason to stop it"));
-    assert!(
-        wait.text().contains(" SS not in KVM_RUN "),
-        "{}",
-        wait.text()
-    );
+    // On a busy host, it may not sleep yet when it is watched for the first time.
+    while !wait.text().contains(" SS not in KVM_RUN ") {
+        assert!(!wait.is_over(Duration::from_secs(60)), "{}", wait.text());
+        wait.check(&threads, || false, || panic!("no reason to stop it"));
+    }
     assert_eq!(wait.verdict(), Ok(None));
     drop(end);
     sleeper.join().unwrap();

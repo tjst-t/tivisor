@@ -215,6 +215,17 @@ const LATE_TIMER: i64 = 50_000;
 /// makes that rarer by about 0.7, so a correct VMM should fail 3 of 100,000 times.
 const LATE_TIMERS: usize = 30;
 
+/// But even the best of only [`FEW_TIMERS`] was never so late: at most 64 us in 5878 groups of
+/// timers for one shot. If each restore waits for 100 us more, the best is at 138 us or more.
+const VERY_LATE_TIMER: i64 = 100_000;
+const FEW_TIMERS: usize = 5;
+
+/// Whether the timers that a short test has compared are enough to call the VMM wrong.
+fn are_late(late: &[i64]) -> bool {
+    let all = |limit| late.iter().all(|&late| late >= limit);
+    late.len() >= LATE_TIMERS && all(LATE_TIMER) || late.len() >= FEW_TIMERS && all(VERY_LATE_TIMER)
+}
+
 /// The least, the middle and the largest of many times.
 fn spread<T: Copy + Ord + fmt::Display>(nanoseconds: &[T]) -> String {
     let mut sorted = nanoseconds.to_vec();
@@ -738,7 +749,7 @@ fn repeat(step: Step, xapic: bool, times: u64, seed: u64) {
         for (kind, late) in kinds.iter().zip(&*record.against_timers.borrow()) {
             assert!(is_short || late.len() >= 3, "too few timers: {record:?}");
             let is_late = late.iter().all(|&late| late >= LATE_TIMER);
-            if is_late && is_short && late.len() < LATE_TIMERS {
+            if is_late && is_short && !are_late(late) {
                 let text = format!("no verdict, too few timers: {kind}, {}", spread(late));
                 if *kind == "periodic" {
                     // Nearly always so. The long test sees enough of them.
@@ -1139,6 +1150,22 @@ fn nothing_is_lost_by_a_save_and_a_restore() {
     let seed = seed();
     for xapic in [false, true] {
         repeat(Step::Move, xapic, 30, seed);
+    }
+}
+
+/// Few timers are enough only if they are very late.
+#[test]
+fn late_timers_fail_a_short_test() {
+    for (count, late, is_mistake) in [
+        (30, LATE_TIMER, true),
+        (29, VERY_LATE_TIMER - 1, false),
+        (5, VERY_LATE_TIMER, true),
+        (4, VERY_LATE_TIMER, false),
+    ] {
+        let mut timers = vec![late; count];
+        assert_eq!(are_late(&timers), is_mistake, "{count} of {late} ns");
+        timers[0] = LATE_TIMER - 1;
+        assert!(!are_late(&timers), "one was in time");
     }
 }
 
