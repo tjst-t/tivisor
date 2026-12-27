@@ -95,7 +95,8 @@ Arguments of run:
                       twice at the same time on this host, and to use the same saved VM twice.
                       ownership create creates it, once for each VM. Only what uses this argument
                       is protected, so give it to every run and restore of the VM. The host must
-                      support Landlock.
+                      support Landlock. Put nothing else in DIR: the process can change and delete
+                      everything below it, also after a guest has taken it over.
   --ownership-claim continues|rolled-back|unknown
                       What you know about the disks. It is necessary with --ownership.
                       continues: they are as they were when the VM has ended the last time.

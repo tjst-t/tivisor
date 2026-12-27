@@ -453,6 +453,18 @@ fn a_start_can_be_undone() {
         }
     }
 
+    // Somebody has changed the record after the start, and not at the same time as the undo.
+    for change in [give_away, |c: &mut Contents| c.rollback = Some(DISK)] {
+        let store = Script::new(Some(saved.clone()), &[]);
+        let started = begin(&store, lock().unwrap(), &request).unwrap();
+        store.change(change);
+        let changed = store.store.read().unwrap();
+        let error = undo(&store, started).unwrap_err();
+        assert!(matches!(error.error, OwnershipError::Conflict), "{error:?}");
+        assert_eq!(store.store.read().unwrap(), changed);
+        assert!(lock().is_ok());
+    }
+
     // There was no record, and it cannot go away. But the VM is stopped.
     let store = Script::new(None, &[]);
     let create = StartRequest {

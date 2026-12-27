@@ -1360,7 +1360,7 @@ fn run_vm(
     };
     // Everything else that can fail before the VM runs is done.
     if let Some(ready) = ready
-        && let Err(e) = ownership.begin(ready)
+        && let Err(e) = end::begin_record(interruption, ready)
     {
         let mut interruption = lock(interruption);
         if !interruption.is_over() {
@@ -1385,6 +1385,7 @@ fn run_vm(
         let interruption = lock(interruption);
         match &result {
             Ok(_) => ownership::End::Stopped(interruption.last_state(&handle)),
+            Err(_) if handle.has_powered_off() => ownership::End::Incomplete,
             Err(_) if interruption.has_done_nothing(&handle) => ownership::End::NotRun,
             Err(_) => ownership::End::Failed,
         }

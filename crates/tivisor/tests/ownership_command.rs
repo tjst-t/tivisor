@@ -325,6 +325,7 @@ impl Drop for Process {
 }
 
 const NOT_VERIFIED: &str = "warning: the VM was not stopped properly after its last start";
+const SAVED_LATER: &str = "warning: saved data of the VM from after its last start cannot be used";
 const SET_BACK: &str = "First set the disks back to the moment of the save";
 
 #[test]
@@ -421,6 +422,8 @@ fn a_killed_vm_starts_again_with_a_warning() {
     second.wait_for("+");
     let errors = second.turn_off();
     assert!(errors.contains(NOT_VERIFIED), "{errors}");
+    // Nobody has recorded whether it was saved in between.
+    assert!(errors.contains(SAVED_LATER), "{errors}");
     assert_eq!(vm.record().usage, Usage::Stopped);
     assert_eq!(vm.record().generation_id, id);
 }
@@ -552,6 +555,8 @@ fn saved_data_continue_only_once() {
     fourth.wait_for("B");
     let errors = fourth.turn_off();
     assert!(errors.contains(NOT_VERIFIED), "{errors}");
+    // Its saved data are the ones that it uses.
+    assert!(!errors.contains(SAVED_LATER), "{errors}");
 }
 
 /// Who gives the memory up, does that for ever.

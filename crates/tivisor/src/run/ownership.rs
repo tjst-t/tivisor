@@ -14,7 +14,7 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tivisor::ownership::{
@@ -196,6 +196,12 @@ impl Opened {
                 "warning: the VM was not stopped properly after its last start, so its state cannot \
                  be verified; the guest may have to repair its file systems",
             );
+            if restored.is_none() {
+                messages.message(
+                    "warning: saved data of the VM from after its last start cannot be used with these \
+                     disks any more, because the VM starts without them now",
+                );
+            }
         }
         if start.generation_id_changed && restored.is_none() {
             messages.message("the VM gets a new VM Generation ID");
@@ -219,7 +225,11 @@ fn describe(error: &OwnershipError) -> String {
         Refusal::NotOwner(_) => "the VM belongs to another host, or the machine ID of this host \
                                  has changed\nhint: never start it here if it can still run on the \
                                  other host. If it is certain that it cannot, create a new record in \
-                                 another directory"
+                                 another directory. The new record knows nothing about saved data. If \
+                                 the VM was saved when it ended last, restore it before any tivisor \
+                                 run, or what was in its memory is lost. That needs \
+                                 --ownership-claim rolled-back, which is only right if the disks are \
+                                 still as they were at the save, or were set back to it"
             .into(),
         Refusal::NoRecord => "the directory has no ownership record\nhint: tivisor ownership \
                               create creates a new directory with a record"
@@ -295,6 +305,8 @@ pub(super) enum End {
     NotRun,
     /// By itself, or because somebody wanted that. `Some` if these saved data have its last state.
     Stopped(Option<SavedId>),
+    /// The guest has turned its power off, but not all of the VM could end.
+    Incomplete,
     /// With an error.
     Failed,
 }
@@ -325,7 +337,7 @@ impl InUse {
                 let result = ownership::finish(&store, started, &generations, saved);
                 (result, saved.is_some())
             }
-            End::Failed => return Some(started),
+            End::Incomplete | End::Failed => return Some(started),
         };
         let e = result.err()?;
         warn(&path, &e, messages);
@@ -364,22 +376,40 @@ enum Stage {
 /// The record in this process, for the main thread and the one for signals. Nobody may drop the last
 /// one of these before the process ends.
 #[derive(Clone, Default)]
-pub(super) struct Ownership(Arc<(Mutex<Stage>, Condvar)>);
+pub(super) struct Ownership(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    stage: Mutex<Stage>,
+    changed: Condvar,
+    /// The directory, as soon as the VM uses the record.
+    path: OnceLock<PathBuf>,
+}
 
 impl Ownership {
     fn lock(&self) -> MutexGuard<'_, Stage> {
-        self.0.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.stage.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set(&self, stage: Stage) -> Stage {
         let last = std::mem::replace(&mut *self.lock(), stage);
-        self.0.1.notify_all();
+        self.0.changed.notify_all();
         last
     }
 
-    /// See [`Ready::begin`].
-    pub(super) fn begin(&self, ready: Ready) -> Result<(), String> {
+    /// From now on, [`Self::wait`] waits. [`Self::begin`] has to follow.
+    ///
+    /// Whoever calls this has the lock with which the end of the process is decided. Otherwise, the
+    /// process could end while the record gets its new content, and the VM would look like one that has
+    /// run.
+    pub(super) fn announce(&self, ready: &Ready) {
+        let _ = self.0.path.set(ready.path.clone());
         self.set(Stage::Beginning);
+    }
+
+    /// See [`Ready::begin`]. [`Self::announce`] comes first.
+    pub(super) fn begin(&self, ready: Ready) -> Result<(), String> {
+        assert!(self.is_in_use(), "it was not announced");
         match ready.begin() {
             Ok(in_use) => {
                 self.set(Stage::Running(in_use));
@@ -421,6 +451,11 @@ impl Ownership {
         let end = end();
         let left = match end {
             End::Failed => Err("the VM has ended with an error".into()),
+            End::Incomplete => Err(
+                "the guest has turned the power off, but a part of the VM did not \
+                                    end in time"
+                    .into(),
+            ),
             _ => wait(deadline.saturating_duration_since(Instant::now())),
         };
         if let Err(reason) = left {
@@ -447,7 +482,7 @@ impl Ownership {
         };
         *stage = Stage::Over { _lock: lock };
         drop(stage);
-        self.0.1.notify_all();
+        self.0.changed.notify_all();
     }
 
     /// Whether the main thread writes how the VM has ended.
@@ -464,11 +499,26 @@ impl Ownership {
     /// take.
     pub(super) fn wait(&self) {
         let is_in_use = |stage: &mut Stage| is_in_use(stage);
-        let result = self
-            .0
-            .1
-            .wait_timeout_while(self.lock(), patience(), is_in_use);
+        let changed = &self.0.changed;
+        let result = changed.wait_timeout_while(self.lock(), patience(), is_in_use);
         drop(result.unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Tells the user what follows if the process ends although the main thread has not written how the
+    /// VM has ended. Only if that is so, which is after [`Self::wait`] has taken too long. `disks_fit`
+    /// tells whether the disks still fit to saved data.
+    pub(super) fn warn_if_in_use(&self, disks_fit: impl FnOnce() -> bool, messages: &Output) {
+        if !self.is_in_use() {
+            return;
+        }
+        let Some(path) = self.0.path.get() else {
+            return;
+        };
+        let reason = "the process ends before the record says how the VM has ended";
+        warn(path, &reason, messages);
+        if disks_fit() {
+            messages.message(COPY_DISKS);
+        }
     }
 }
 
@@ -539,6 +589,8 @@ mod tests {
             let ready = arguments.open().unwrap().prepare(None, &messages).unwrap();
             let ownership = Ownership::default();
             assert!(!ownership.is_in_use());
+            ownership.announce(&ready);
+            assert!(ownership.is_in_use());
             ownership.begin(ready).unwrap();
             let vm = Self(path, ownership, messages);
             vm.is(Usage::InUse, true);

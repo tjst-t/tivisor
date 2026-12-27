@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use std::{fs, iter, process, thread};
 
 use tivisor::bus::{BusEditor, BusError, ConfigChange, Device};
+use tivisor::ownership::{FileStore, RecordStore, Usage};
 use tivisor::pci::PciFunction;
 use tivisor::vm::RamAllocation;
 
@@ -107,6 +108,11 @@ pub(super) fn after_start(interruption: &Arc<Mutex<Interruption>>) {
 pub(super) fn before_start(interruption: &Arc<Mutex<Interruption>>) {
     power_off::before_start(interruption);
     end::before_start(interruption);
+}
+
+/// Nobody has written that the VM is in use yet, but its end waits for the record now.
+pub(super) fn before_record(interruption: &Mutex<Interruption>) {
+    end::before_record(interruption);
 }
 
 /// The control thread of the VM tells what has happened.
@@ -308,6 +314,9 @@ fn process_with_slow_names() {
     process_with_defects();
 }
 
+/// The end of the name of the ownership record of a VM, if it has one.
+const RECORD: &str = "record";
+
 fn new_vm(cpus: u32, memory: u64) -> VmSource {
     VmSource::New(NewVm {
         cpus,
@@ -333,7 +342,7 @@ fn run_vm(kernel: &OsString) -> u8 {
         source: new_vm(2, 64 << 20),
         allocation: RamAllocation::OnDemand,
         isolation: true,
-        ownership: None,
+        ownership: ownership::Arguments::for_test(Path::new(kernel).with_extension(RECORD)),
     })
 }
 
@@ -515,11 +524,22 @@ fn all_threads_are_restricted_before_the_vm() {
 /// The VM has a result, although one of its threads never ends. This takes 30 seconds.
 #[test]
 fn a_vcpu_that_does_not_end_does_not_change_that_the_power_is_off() {
-    let (code, errors) = Kernel::new("block", block_and_power_off()).run();
+    let kernel = Kernel::new("block", block_and_power_off());
+    let record = kernel.0.with_extension(RECORD);
+    end::create_record(&record, None);
+    let (code, errors) = kernel.run();
     assert_eq!(code, Some(0), "{errors}");
     let warning = "warning: the power of the VM is off, but its end is not complete: \
                    cannot end the VM: vCPUs [1] did not answer in time";
     assert!(errors.contains(warning), "{errors}");
+    // The record cannot say that it was stopped, because the vCPU could still use the disks.
+    let reason = "the guest has turned the power off, but a part of the VM did not end in time; the \
+                  record can now say that the VM was not stopped properly";
+    assert!(errors.contains(reason), "{errors}");
+    let store = FileStore::open(&record).unwrap();
+    let contents = store.read().unwrap().unwrap().contents().clone();
+    assert_eq!(contents.usage, Usage::InUse);
+    fs::remove_dir_all(record).unwrap();
 }
 
 /// Nobody reads the messages, so the message of the panic has to wait. That must not delay

@@ -71,6 +71,9 @@ static GIVES_UP_RECORD: AtomicBool = AtomicBool::new(false);
 static CONTROL_WAITS: AtomicBool = AtomicBool::new(false);
 static CONTROL_STOPS: AtomicBool = AtomicBool::new(false);
 /// The main thread stops before it runs a VM, or before it lets a restored one continue.
+/// The main thread stops before it writes that the VM is in use, until it is decided how the process
+/// ends.
+static WAITS_FOR_RECORD: AtomicBool = AtomicBool::new(false);
 static WAITS_PREPARED: AtomicBool = AtomicBool::new(false);
 static WAITS_BEFORE_DEVICES: AtomicBool = AtomicBool::new(false);
 /// The same, but the first device continues already.
@@ -229,6 +232,10 @@ pub(super) fn before_report() {
 }
 
 pub(super) fn before_end_by_signal() {
+    // Until the main thread has found an error, or none.
+    while WAITS_FOR_RECORD.load(Ordering::SeqCst) {
+        thread::park_timeout(Duration::from_millis(1));
+    }
     if MAIN_IS_FIRST.load(Ordering::SeqCst) {
         // The main thread also needs this if there is no VM yet.
         while SHARED.get().is_none() {
@@ -241,6 +248,18 @@ pub(super) fn before_end_by_signal() {
 /// The process has just begun to receive signals.
 pub(super) fn after_start(interruption: &Arc<Mutex<Interruption>>) {
     let _ = SHARED.set(Arc::clone(interruption));
+}
+
+pub(super) fn before_record(interruption: &Mutex<Interruption>) {
+    if WAITS_FOR_RECORD.load(Ordering::SeqCst) {
+        print_mark();
+        wait_until(Interruption::is_over);
+        // Whoever learns that the VM has ended would find a record that says something else.
+        if !lock(interruption).ownership.is_in_use() {
+            process::abort();
+        }
+        WAITS_FOR_RECORD.store(false, Ordering::SeqCst);
+    }
 }
 
 pub(super) fn before_start(interruption: &Arc<Mutex<Interruption>>) {
@@ -307,6 +326,7 @@ fn process_that_ends() {
         }
         "Ending" => Some(&STOP_BEFORE_REPORT),
         "Decided" => Some(&STOP_BEFORE_FINISH),
+        "BeforeRecord" => Some(&WAITS_FOR_RECORD),
         "Prepared" | "PreparedWithDisk" => Some(&WAITS_PREPARED),
         "BeforeDevicesWithDisk" => Some(&WAITS_BEFORE_DEVICES),
         "InDevice" | "InDeviceWithDisk" => Some(&WAITS_IN_DEVICE),
@@ -954,6 +974,18 @@ const CASES: &[Case] = &[
     case(
         Ending,
         Waits,
+        &[
+            Save("succeeded"),
+            Signal(TERM, Some(ENDED)),
+            Signal(INT, None),
+        ],
+        143,
+        "signals",
+        &[BY_TERM],
+    ),
+    case(
+        Ending,
+        Waits,
         &[Terminate(""), Signal(TERM, None)],
         0,
         "signals",
@@ -1515,6 +1547,34 @@ fn every_end_is_in_the_ownership_record() {
     check_all(true);
 }
 
+/// The user can want the end at any time, also while the main thread writes that the VM is in use. The
+/// record must not stay like that, because the guest has not run.
+#[test]
+fn the_process_does_not_end_while_the_record_changes() {
+    for signals in [[TERM, INT], [INT, TERM]] {
+        let name = format!("before-record-{}", signals[0]);
+        let files = Files::new(&name, &boot::bzimage(Waits.code()));
+        files.add(MOMENT, b"BeforeRecord");
+        let before = create_record(&files.0.join(RECORD), None);
+        let (_directory, socket) = add_socket(&files);
+        let (mut process, lines, errors) = files.start_test(PROCESS, false);
+        wait_for(&lines, MARK.trim_end());
+        for signal in signals {
+            send(&process, signal);
+            if signal == signals[0] {
+                wait_for_status(&socket, r#""activity":"ending""#);
+            }
+        }
+        let code = process.wait().code();
+        let errors = errors.join().unwrap();
+        assert_eq!(code, Some(128 + signals[0]), "{errors}");
+        assert!(!errors.contains("warning: --ownership"), "{errors}");
+        let store = FileStore::open(&files.0.join(RECORD)).unwrap();
+        let after = store.read().unwrap().unwrap().contents().clone();
+        assert_eq!(after, before);
+    }
+}
+
 fn check_all(has_record: bool) {
     // Most of them only wait.
     let next = AtomicU32::new(0);
@@ -1605,7 +1665,7 @@ impl Case {
     }
 }
 
-fn create_record(directory: &Path, saved: Option<SavedId>) -> Contents {
+pub(super) fn create_record(directory: &Path, saved: Option<SavedId>) -> Contents {
     fs::create_dir(directory).unwrap();
     let contents = Contents {
         owner: Owner {
@@ -1851,8 +1911,10 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
     let is_warned = left
         .iter()
         .any(|line| line.contains("warning: --ownership"));
+    let fits = "The disks still fit to the last saved data";
+    let is_told_to_copy = left.iter().any(|line| line.contains(fits));
     if has_record {
-        left.retain(|line| !line.contains("warning: --ownership"));
+        left.retain(|line| !line.contains("warning: --ownership") && !line.contains(fits));
     }
     left.retain(|line| !others.iter().any(|other| line.contains(other)));
     assert_eq!(left, [""; 0], "{name}: {errors}");
@@ -1876,15 +1938,18 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         expected.generation_id = after.generation_id;
     }
     assert_eq!(after, expected, "{name}: {errors}");
-    // Only the main thread can tell it, if it still does something.
+    // Nobody tells it after a panic of the main thread, if the process then ends by itself.
     let panics = matches!(case.guest, PanicsMain | RestoredPanicsMain);
     let is_told = match moment {
-        SaveHangs => true,
         // The signal wakes the main thread, which can be too late.
         SaveHangsAndNobodyGivesUp => is_warned,
-        _ => expected.usage == Usage::InUse && !case.never_stops() && !panics,
+        _ => expected.usage == Usage::InUse && !panics,
     };
     assert_eq!(is_warned, is_told, "{name}: {errors}");
+    let is_saved = matches!(case.steps, [Save("succeeded"), Signal(..), ..]);
+    // The restored VM has done nothing.
+    let is_saved = is_saved || moment == TooLateAndMainStops;
+    assert_eq!(is_told_to_copy, is_told && is_saved, "{name}: {errors}");
 }
 
 /// Follows the events until the process closes the connection.

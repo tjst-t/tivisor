@@ -29,7 +29,7 @@ use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
 
-use super::ownership::Ownership;
+use super::ownership::{Ownership, Ready};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
@@ -332,6 +332,14 @@ impl Interruption {
         self.jobs.end(self.boot());
         let (moment, id) = self.jobs.last_success()?;
         machine.is_unchanged_since(moment).then_some(id)
+    }
+
+    /// Whether the VM has ended and its disks still fit to saved data.
+    fn disks_fit(&self) -> bool {
+        self.machine.as_ref().is_some_and(|machine| {
+            let is_unused = self.is_restored && self.has_done_nothing(machine);
+            is_unused || self.last_state(machine).is_some()
+        })
     }
 
     /// After an error: whether it is certain that the VM has done nothing at all. If a guest or a
@@ -654,6 +662,23 @@ pub(super) fn wait_for_save(jobs: &Jobs) {
     jobs.wait(timeout);
 }
 
+/// Writes that the VM is in use, unless it is decided already how the process ends. The error is a
+/// message for the user.
+pub(super) fn begin_record(interruption: &Mutex<Interruption>, ready: Ready) -> Result<(), String> {
+    let ownership = {
+        let interruption = lock(interruption);
+        if interruption.is_over() {
+            // Nobody waits for the record any more.
+            return Err("the process ends".into());
+        }
+        interruption.ownership.announce(&ready);
+        interruption.ownership.clone()
+    };
+    #[cfg(test)]
+    super::defects::before_record(interruption);
+    ownership.begin(ready)
+}
+
 /// The last steps of the process, after it was decided how it ends: sends the replies that clients
 /// wait for and the last event, removes the socket, and waits until the messages are written. The limit for the messages
 /// is `timeout`, and begins now.
@@ -754,6 +779,10 @@ pub(super) fn handle_signals(
                     machine.end();
                 }
                 ownership.wait();
+            }
+            if ends_now {
+                let disks_fit = || lock(&shared).disks_fit();
+                ownership.warn_if_in_use(disks_fit, &messages);
             }
             if ends_now
                 && let Some(code) = finish(&shared, socket.as_ref(), &messages, SIGNAL_TIMEOUT)
