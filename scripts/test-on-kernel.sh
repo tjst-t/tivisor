@@ -16,6 +16,8 @@
 #   TEST_MEMORY_GIB  memory of the VM, by default 32
 #   TEST_LIMIT       seconds for each file of tests, by default 3600
 #   TEST_NAME        run only the test with this full name
+#   TEST_AS_ROOT     run the tests as root in the VM, for those that say NOT TESTED otherwise:
+#                    TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect
 #   KVM_OPTIONS      parameters for the module kvm_intel in the VM, such as preemption_timer=0
 #   TIVISOR_MEASURE  also run the long tests that only measure, see tests/common/measure.rs
 set -eu
@@ -60,6 +62,12 @@ cd "$root"
 export CARGO_TARGET_DIR="$root/target"
 qemu=${QEMU:-qemu-system-x86_64}
 limit=${TEST_LIMIT:-3600}
+user=$(id -u)
+group=$(id -g)
+[ -z "${TEST_AS_ROOT-}" ] || {
+    user=0
+    group=0
+}
 PATH=$PATH:/usr/sbin:/sbin
 for tool in "$qemu" busybox curl dpkg-deb xz modinfo mke2fs setpriv; do
     command -v "$tool" >/dev/null || fail "there is no $tool"
@@ -206,8 +214,8 @@ mark=@@$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 cat >"$image/tests/run" <<EOF
 mark=$mark
 limit=$limit
-user="$(id -u)"
-group="$(id -g)"
+user="$user"
+group="$group"
 directory="$root/crates/tivisor"
 ${TIVISOR_MEASURE:+export TIVISOR_MEASURE=1}
 tivisor="$root/target/$profile/tivisor"
@@ -321,6 +329,8 @@ EOF
 chmod +x "$initramfs/init"
 (cd "$initramfs" && find . | busybox cpio -o -H newc 2>/dev/null) >"$work/initramfs.cpio"
 
+# A test runs programs as other users, and the umask can forbid that.
+chmod -R a+rX "$image"
 truncate -s 16G "$work/disk"
 mke2fs -q -F -t ext4 -E root_owner="$(id -u):$(id -g)" -d "$image" "$work/disk"
 rm -rf "$image"

@@ -379,6 +379,12 @@ scripts/test-on-kernel.sh 6.12         # what `cargo test` runs, without the doc
 scripts/test-on-kernel.sh 6.18 clock   # long tests, named as for long-tests.sh
 ```
 
+One test needs root to become other users. Elsewhere, it only says `NOT TESTED`, so run it in that VM after changes to `--api-user` or `--api-fd`:
+
+```sh
+TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel.sh 6.12
+```
+
 This needs nested virtualization, QEMU, and 32 GiB of memory by default. The script lists what else it needs, and does not change the host. The KVM of the host is still involved, so this does not replace a test on a physical host.
 
 Tests that only measure run if `TIVISOR_MEASURE` is set. See [`measure.rs`](crates/tivisor/tests/common/measure.rs).

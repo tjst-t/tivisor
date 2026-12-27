@@ -298,8 +298,7 @@ fn only_a_listening_unix_stream_socket_is_accepted() {
     }
 }
 
-/// Only root can become other users, as in the VM of `scripts/test-on-kernel.sh`. Elsewhere, this
-/// checks nothing.
+/// Only root can become other users, so this needs `TEST_AS_ROOT` of `scripts/test-on-kernel.sh`.
 #[test]
 fn one_more_user_can_connect() {
     const VMM: u32 = 50_001;
@@ -307,7 +306,7 @@ fn one_more_user_can_connect() {
     const STRANGER: u32 = 50_003;
     // SAFETY: the call has no memory operand.
     if unsafe { libc::geteuid() } != 0 {
-        eprintln!("skipped: this needs root");
+        println!("NOT TESTED, only root can become other users");
         return;
     }
     let files = Directory::for_sockets();
