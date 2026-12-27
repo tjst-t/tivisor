@@ -102,7 +102,7 @@ pub struct RecordedContent {
     /// The blocks that a restore compares.
     pub recorded: usize,
     /// The blocks that were to be recorded. If these are more, the disk was too slow or could not be
-    /// read.
+    /// read. It is 0 if no block has a certain content, because the guest can have discarded it.
     pub chosen: usize,
 }
 
@@ -181,6 +181,9 @@ pub enum DeviceNotRestored {
         compared: usize,
         /// How many of them differ. It does not tell why.
         different: usize,
+        /// Whether a flush of the disk had failed before the save. Then the host can have lost writes
+        /// that the saved VM could still read.
+        flush_had_failed: bool,
     },
     /// The host could not read the disk to compare its content. The text tells why.
     ContentNotRead(String),
@@ -213,11 +216,22 @@ impl fmt::Display for DeviceNotRestored {
             Self::OtherContent {
                 compared,
                 different,
-            } => write!(
-                f,
-                "the content of the disk is not the one with which the VM was saved: {different} of \
-                 {compared} compared blocks differ"
-            ),
+                flush_had_failed,
+            } => {
+                write!(
+                    f,
+                    "the content of the disk is not the one with which the VM was saved: {different} \
+                     of {compared} compared blocks differ"
+                )?;
+                if *flush_had_failed {
+                    write!(
+                        f,
+                        ". A flush of this disk had failed before the save, so the host can also have \
+                         lost what the VM had written"
+                    )?;
+                }
+                Ok(())
+            }
             Self::ContentNotRead(e) => {
                 write!(
                     f,

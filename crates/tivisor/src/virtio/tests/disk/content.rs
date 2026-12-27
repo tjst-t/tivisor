@@ -67,6 +67,7 @@ fn difference(snapshot: &Snapshot, disk: &Disk) -> Option<(usize, usize)> {
         Err(DeviceNotRestored::OtherContent {
             compared,
             different,
+            flush_had_failed: false,
         }) => Some((compared, different)),
         Err(other) => panic!("{other}"),
     }
@@ -105,11 +106,18 @@ fn only_the_same_content_is_accepted() {
 /// Several VMs can share it, and it can be the wrong one all the same.
 #[test]
 fn a_read_only_disk_is_compared_too() {
+    for discard in [false, true] {
+        // The guest never sees DISCARD here, so every block has a certain content.
+        check_read_only(DiskOptions {
+            read_only: true,
+            discard,
+            ..options()
+        });
+    }
+}
+
+fn check_read_only(read_only: DiskOptions) {
     let host = FakeHost::new(DIRECT);
-    let read_only = DiskOptions {
-        read_only: true,
-        ..options()
-    };
     let snapshot = saved_after(&host, read_only.clone(), &[]);
     assert_eq!(host.calls(), []);
     let [first, second] = [(); 2].map(|()| host.disk(read_only.clone()));
@@ -221,7 +229,7 @@ fn nothing_is_compared_after_a_failed_flush_if_places_can_be_discarded() {
         assert_eq!(driver.result(), (OK, 1));
         drop(driver);
         let mut first = save(machine, devices);
-        let disk = host.disk(options);
+        let disk = host.disk(options.clone());
         let restored = first.restore(&disk).unwrap();
         restored.waiting.resume_for_test();
         let mut second = save(restored.machine, restored.devices);
@@ -231,6 +239,15 @@ fn nothing_is_compared_after_a_failed_flush_if_places_can_be_discarded() {
             assert_eq!(content.recent.is_empty(), discard);
             assert_eq!(content.blocks.is_empty(), discard);
             assert!(!content.recorded().is_complete() || !discard);
+        }
+        if !discard {
+            // The message names this reason too.
+            let other = copy(&host);
+            other.lock().content[0] ^= 1;
+            let error = check(&second, &other.disk(options)).unwrap_err();
+            let text = "1 of 32 compared blocks differ. A flush of this disk had failed before the \
+                        save, so the host can also have lost what the VM had written";
+            assert!(error.to_string().ends_with(text), "{error}");
         }
     }
 }

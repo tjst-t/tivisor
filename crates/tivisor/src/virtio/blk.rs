@@ -326,7 +326,8 @@ impl Inner {
 
     /// Whether there can be blocks that read as anything because the guest has discarded them.
     fn loses_discarded(&self) -> bool {
-        self.options.discard && self.storage.loses_discarded()
+        // The guest does not get DISCARD for a disk that it cannot write.
+        self.options.discard && !self.options.read_only && self.storage.loses_discarded()
     }
 
     fn read_content(&self, position: u64, buffer: &mut [u8]) -> io::Result<()> {
@@ -1234,7 +1235,7 @@ impl Backend for Blk {
     fn check_content(&self) -> Result<Option<RecordedContent>, DeviceNotRestored> {
         let state = self.restored.as_ref();
         state
-            .map(|state| self.io.disk.check_content(&state.content))
+            .map(|state| self.io.disk.check_content(state))
             .transpose()
     }
 

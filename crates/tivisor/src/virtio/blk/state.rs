@@ -191,8 +191,9 @@ impl Disk {
     /// has accepted the state.
     pub(super) fn check_content(
         &self,
-        saved: &DiskContent,
+        state: &DiskState,
     ) -> Result<RecordedContent, DeviceNotRestored> {
+        let saved = &state.content;
         let mut read = |position, buffer: &mut [u8]| self.0.read_content(position, buffer);
         let different = count_different(saved, self.size(), &mut Buffer::new(), &mut read);
         let different = different.map_err(|e| DeviceNotRestored::ContentNotRead(e.to_string()))?;
@@ -200,6 +201,7 @@ impl Disk {
             return Err(DeviceNotRestored::OtherContent {
                 compared: saved.blocks.len(),
                 different,
+                flush_had_failed: state.flush_error.is_some(),
             });
         }
         Ok(saved.recorded())
