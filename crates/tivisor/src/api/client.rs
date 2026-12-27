@@ -116,8 +116,11 @@ pub fn terminate(
 pub enum Operation {
     /// Stops all vCPUs, and waits until they do.
     Pause,
-    /// Lets them run again, and waits until they can.
+    /// Lets them run again, and waits until they can, unless a disk has paused the VM too.
     Resume,
+    /// Lets the disks try the writes again that have failed. The rest is as for [`Self::Resume`],
+    /// unless the operator has paused the VM too.
+    RetryDisks,
     /// Does not wait for the guest.
     PressPowerButton,
     /// Does not wait for the next VM.
@@ -128,7 +131,7 @@ impl Operation {
     fn method(self) -> &'static str {
         match self {
             Self::Pause => "Pause",
-            Self::Resume => "Resume",
+            Self::Resume | Self::RetryDisks => "Resume",
             Self::PressPowerButton => "PressPowerButton",
             Self::Reset => "Reset",
         }
@@ -137,7 +140,7 @@ impl Operation {
     /// How long the VMM can need until its reply.
     fn timeout(self) -> Duration {
         match self {
-            Self::Pause | Self::Resume => request::TIMEOUT,
+            Self::Pause | Self::Resume | Self::RetryDisks => request::TIMEOUT,
             Self::PressPowerButton | Self::Reset => Duration::ZERO,
         }
     }
@@ -223,13 +226,27 @@ fn instance_before(
     })
 }
 
-/// Asks the VMM with this socket for the operation. Returns the number of the VM to wait for after a
-/// reset.
+/// What the reply tells about the VM after an operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct After {
+    /// The number of the VM to wait for, but only after a reset.
+    pub boot: Option<u64>,
+    /// Its state, for a human.
+    pub state: String,
+    /// The guest runs, and no pause has begun.
+    pub runs: bool,
+    /// Somebody has paused it.
+    pub is_paused_by_operator: bool,
+    /// A disk has paused it.
+    pub is_paused_by_disk: bool,
+}
+
+/// Asks the VMM with this socket for the operation.
 pub fn operate(
     socket: &Path,
     operation: Operation,
     identity: &Identity,
-) -> Result<Option<u64>, ClientError> {
+) -> Result<After, ClientError> {
     let write = |message: &mut ObjectWriter<'_>| {
         message.member("parameters").object(|parameters| {
             let Identity {
@@ -238,16 +255,32 @@ pub fn operate(
             } = identity;
             parameters.member("request_id").string(request_id);
             parameters.member("instance").string(instance);
+            if operation == Operation::RetryDisks {
+                let reasons = parameters.member("reasons");
+                reasons.array(|reasons| reasons.element().string("disk_error"));
+            }
         });
     };
     let timeout = operation.timeout() + TIMEOUT;
     let reply = call(socket, operation.method(), write, timeout)?;
     read_reply(&reply, |parameters| {
-        read_summary(parameters)?;
-        match operation {
-            Operation::Reset => parameters.required("boot").map(Some),
-            _ => Ok(None),
+        let mut after = parameters.object("summary", |summary| {
+            let state: String = summary.required("state")?;
+            let activity = summary.optional::<String>("activity")?;
+            let reasons = summary.optional::<Vec<String>>("pause_reasons")?;
+            let has = |name: &str| reasons.iter().flatten().any(|reason| reason == name);
+            Ok::<_, InvalidParameter>(After {
+                boot: None,
+                runs: state == "running" && activity.as_deref() != Some("pausing"),
+                is_paused_by_operator: has("operator"),
+                is_paused_by_disk: has("disk_error"),
+                state: printable(&state),
+            })
+        })?;
+        if operation == Operation::Reset {
+            after.boot = Some(parameters.required("boot")?);
         }
+        Ok(after)
     })
 }
 

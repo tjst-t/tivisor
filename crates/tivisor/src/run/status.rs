@@ -6,7 +6,7 @@ use std::time::Duration;
 use tivisor::api::{Console, Events, Jobs, Operator, Status, Vm};
 use tivisor::blockers::IO_LIMIT;
 use tivisor::machine::{
-    ChangedSinceSave, MachineHandle, OperationError, PowerButtonError, VmState,
+    ChangedSinceSave, MachineHandle, OperationError, PauseReasons, PowerButtonError, VmState,
 };
 use tivisor::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 
@@ -161,8 +161,8 @@ impl Operator for Source {
         self.machine()?.pause(timeout)
     }
 
-    fn resume(&self, timeout: Duration) -> Result<(), OperationError> {
-        self.machine()?.resume(timeout)
+    fn resume(&self, reasons: PauseReasons, timeout: Duration) -> Result<(), OperationError> {
+        self.machine()?.resume_from(reasons, timeout)
     }
 
     fn jobs(&self) -> &Jobs {

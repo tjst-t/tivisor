@@ -94,6 +94,7 @@ fn process_without_files() {
         isolation: true,
         ownership: None,
         failure_timeout: Duration::ZERO,
+        write_errors: WriteErrors::Report,
     };
     process::exit(exit_code_of(arguments).into());
 }

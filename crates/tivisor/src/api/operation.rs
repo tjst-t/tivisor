@@ -110,8 +110,13 @@ pub(super) fn refusal(
                 Some(Operation::Save) if is_power_button => Some(Busy(Operation::Save)),
                 _ => {
                     let is_possible = match question {
-                        Question::Pause { .. } => state == "running",
-                        Question::Resume { .. } => matches!(state, "paused" | "prepared"),
+                        // A disk is another reason, which can end before the operator is ready.
+                        Question::Pause { .. } => {
+                            state == "running" || state == "paused" && !now.pause_reasons.operator
+                        }
+                        Question::Resume { reasons, .. } => {
+                            state == "prepared" || reasons.overlaps(now.pause_reasons)
+                        }
                         _ => state != "prepared",
                     };
                     (!is_possible).then_some(NotAllowed)

@@ -351,6 +351,7 @@ fn run_vm(kernel: &OsString) -> u8 {
         isolation: true,
         ownership: ownership::Arguments::for_test(Path::new(kernel).with_extension(RECORD)),
         failure_timeout: Duration::ZERO,
+        write_errors: WriteErrors::Report,
         paused: false,
     })
 }

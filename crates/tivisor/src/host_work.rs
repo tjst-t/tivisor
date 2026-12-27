@@ -2,8 +2,8 @@
 //! when I/O is finished (S-E7, D-28), and that the device is broken (S-Q5) or waits for the host
 //! (D-37). To whoever stops the devices, it reports that it has stopped (S-Q9).
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -247,6 +247,49 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The disks whose failed writes have to pause the VM (S-J5). Unlike the failures, this has no limit
+/// for the events and nothing for a human. It keeps nothing of the VM.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PausingDisks(Arc<Mutex<Pausing>>);
+
+#[derive(Debug, Default)]
+struct Pausing {
+    slots: BTreeSet<u8>,
+    /// Those that try their requests again, and have not told yet whether that works.
+    trying: BTreeSet<u8>,
+    /// Whether a write has failed since [`PausingDisks::take_new`].
+    is_new: bool,
+}
+
+impl PausingDisks {
+    fn add(&self, slot: u8) {
+        let mut pausing = lock(&self.0);
+        pausing.trying.remove(&slot);
+        pausing.slots.insert(slot);
+        pausing.is_new = true;
+    }
+
+    fn remove(&self, slot: u8) {
+        lock(&self.0).slots.remove(&slot);
+    }
+
+    /// The slots of those that keep failed requests now.
+    pub(crate) fn slots(&self) -> Vec<u8> {
+        lock(&self.0).slots.iter().copied().collect()
+    }
+
+    /// Whether a disk has a failed request, or does not know yet whether another attempt works.
+    pub(crate) fn may_fail(&self) -> bool {
+        let pausing = lock(&self.0);
+        !pausing.slots.is_empty() || !pausing.trying.is_empty()
+    }
+
+    /// Whether another write has failed since the last call. Its disk can have been reset meanwhile.
+    pub(crate) fn take_new(&self) -> bool {
+        std::mem::take(&mut lock(&self.0).is_new)
+    }
+}
+
 /// Lets a function tell the operator that its device does not work until the guest resets
 /// it (S-Q5), or that a disk has errors (S-J5).
 #[derive(Clone)]
@@ -254,6 +297,7 @@ pub struct FailureReporter {
     slot: u8,
     failures: Failures,
     changes: Changes,
+    pausing: PausingDisks,
     control: Weak<dyn Wake>,
 }
 
@@ -333,6 +377,16 @@ impl FailureReporter {
         self.report_kind(FailureKind::DiskWaits, error, Some(cause));
     }
 
+    /// Asks for a pause of the VM, because this disk waits. Call it after
+    /// [`Self::report_waiting_disk`], so that the operator learns the reason first.
+    pub(crate) fn pause_for_disk(&self) {
+        self.pausing.add(self.slot);
+        // Always, because an earlier failure of the disk does not mean that the VM is still paused.
+        if let Some(control) = self.control.upgrade() {
+            control.wake();
+        }
+    }
+
     fn report_kind(&self, kind: FailureKind, error: String, cause: Option<WaitCause>) {
         let key = (self.slot, kind);
         let mut failures = lock(&self.failures);
@@ -360,7 +414,19 @@ impl FailureReporter {
 
     /// Reports that a disk no longer waits. Otherwise like [`Self::recovered`].
     pub(crate) fn disk_continues(&self) {
+        self.pausing.remove(self.slot);
         self.recovered_kind(FailureKind::DiskWaits);
+    }
+
+    /// As [`Self::disk_continues`], because the failed requests are tried again.
+    pub(crate) fn disk_tries_again(&self) {
+        lock(&self.pausing.0).trying.insert(self.slot);
+        self.disk_continues();
+    }
+
+    /// The disk has done something for a request without an error of the host.
+    pub(crate) fn disk_works(&self) {
+        lock(&self.pausing.0).trying.remove(&self.slot);
     }
 
     fn recovered_kind(&self, kind: FailureKind) {
@@ -387,6 +453,7 @@ impl fmt::Debug for FailureReporter {
 pub(crate) struct ReportedFailures {
     failures: Failures,
     changes: Changes,
+    pausing: PausingDisks,
 }
 
 impl ReportedFailures {
@@ -395,8 +462,13 @@ impl ReportedFailures {
             slot,
             failures: Arc::clone(&self.failures),
             changes: Arc::clone(&self.changes),
+            pausing: self.pausing.clone(),
             control,
         }
+    }
+
+    pub(crate) fn pausing_disks(&self) -> &PausingDisks {
+        &self.pausing
     }
 
     /// The changes that have not ended, and that the operator does not know about.

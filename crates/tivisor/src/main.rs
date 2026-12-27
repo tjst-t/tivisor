@@ -107,6 +107,11 @@ Arguments of run:
                       once. The exit code is the one of a failure in every case, unless a reset
                       helps. A signal ends the wait. If the VM cannot start at all, the process
                       does not wait.
+  --write-errors report|pause
+                      What happens if the host has no space for a write to a disk, or its storage
+                      has an error (optional). report, the default: the guest gets an I/O error.
+                      pause: the VM is paused, and its guest notices nothing. Correct the reason,
+                      and then use the command resume --retry-disks. Only with --api or --api-fd.
   --isolation on|off  Whether the process gives up access to the host before the VM starts
                       (optional). off is only for finding the reason of a problem, and
                       causes a warning. See the exit code 159.
@@ -135,6 +140,10 @@ SIGINT and SIGTERM end the VM. If the guest can write to a disk, the first signa
 its power button and waits up to 30 seconds. What the guest has not written to its disks
 after that is lost. The next signal ends the VM at once, except for the same one within a
 second. A VM that is paused or has failed ends at once, because its guest cannot react.
+If a write to a disk still waited when the VM ended (--write-errors pause), a warning says that data
+can be lost, whatever the reason for the end was.
+After the first signal, such a write does not pause the VM any more. If the guest needs this disk to
+turn its power off, the VM ends after the 30 seconds.
 The command terminate also ends the VM, but at once and without the power button.
 
 Arguments of restore, which begin with a directory:
@@ -152,7 +161,8 @@ Arguments of restore, which begin with a directory:
                       each disk and refuses one that is different, but it cannot find every change.
                       It also prints which file is in which PCI slot, but it does not wait for an
                       answer.
-  --memory-allocation, --api, --api-fd, --api-user, --failure-timeout, --isolation
+  --memory-allocation, --api, --api-fd, --api-user, --failure-timeout,
+  --write-errors, --isolation
                       As for run
   --paused            Do not continue the guest before the command resume (optional, only with
                       --api or --api-fd). Until then, the saved VM is as if it was not used.
@@ -217,6 +227,10 @@ Arguments of pause, resume, power-button and reset:
                       use it with --instance.
   --instance TEXT     Do nothing if another process has the socket now (optional). The error shows
                       this value too.
+  --retry-disks       Only for resume: let the disks try the writes again that have failed, after the VM
+                      was paused because of them (--write-errors pause). It continues if nobody
+                      else has paused it. Without this argument, resume only ends the pause of the
+                      command pause or save, and the VM stays paused if a disk needs it.
 The VM remembers up to 64 of these commands for 10 minutes each, and refuses more.
 pause and resume wait up to 30 seconds for the vCPUs. If that is too short, the VM is as before.
 The devices of a paused VM go on, and so do its clocks. It stays paused after a reset. reset
@@ -272,7 +286,7 @@ The command does not wait until the process of the VM has ended.
 
 Exit codes of run and restore:
   0      The guest turned the power off, also after a signal has asked it to do that, or the
-         command terminate ended the VM
+         command terminate ended the VM. A warning tells if a write to a disk still waited then.
   1      The VM could not start. For restore: this attempt has not run the guest, and has changed
          nothing in the saved data and on the disks. The message tells what to correct, if that
          is possible.
@@ -280,7 +294,8 @@ Exit codes of run and restore:
   3      The VM started, but could not continue, or a thread of a vCPU or the main
          thread had a panic, which is a defect of tivisor
   5      The command terminate ended the VM during a save, or after a save that has failed and
-         without a later one that has succeeded, so the newest state of the guest can be lost
+         without a later one that has succeeded, or while a write to a disk still waited
+         (--write-errors pause), so the newest state of the guest can be lost
   130    SIGINT ended the VM
   134    tivisor ended itself with SIGABRT, because it could not continue after a panic
   143    SIGTERM ended the VM
@@ -296,6 +311,9 @@ Exit codes of the commands for a running VM:
   0  The status or the last event was printed, or the VM does what it was asked for
   1  The request was not sent, the VM refuses it, or the output cannot be printed
   2  The command line of tivisor is wrong
+  3  Only resume: it has done what it was asked for, but the VM stays paused, or is paused again,
+     because the host could not write to a disk or somebody else has paused it. The message tells
+     what to do
   4  The request was sent, but nobody knows its effect: there is no correct reply within 10
      seconds, or 40 for pause and resume, or the connection has ended before the last event,
      or the first command with the same --request-id has not finished, or tivisor has a defect

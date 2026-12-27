@@ -293,6 +293,7 @@ fn process_with_lists() {
         isolation: before.is_isolated,
         ownership: None,
         failure_timeout: Duration::ZERO,
+        write_errors: WriteErrors::Report,
         paused: false,
         disks: Vec::new(),
         nics: Vec::new(),

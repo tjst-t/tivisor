@@ -64,6 +64,7 @@ fn process_with_a_disk() {
         isolation: true,
         ownership: None,
         failure_timeout: Duration::ZERO,
+        write_errors: WriteErrors::Report,
         nics: Vec::new(),
     });
     process::exit(code.into());

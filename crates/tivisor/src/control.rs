@@ -27,7 +27,8 @@ use crate::config_space::Bar;
 use crate::devices::{Devices, RestoredDevices};
 use crate::ending::Ending;
 pub use crate::host_work::WaitCause;
-use crate::host_work::{FailureKind, HostWork, ReportedFailures, UnfinishedIo, Wake};
+use crate::host_work::{FailureKind, HostWork, PausingDisks, ReportedFailures, UnfinishedIo, Wake};
+use crate::machine::PauseReasons;
 use crate::pci::{PciNotSaved, PciState, RestoredBus};
 use crate::pci_layout::UpdateError;
 use crate::restore::Restored;
@@ -69,6 +70,8 @@ enum Request {
     PauseError(String),
     /// Answer with the state of the PCI bus.
     PciState(mpsc::Sender<Result<PciState, PciNotSaved>>),
+    /// All vCPUs are paused, and what they have asked for is done.
+    VcpusPaused,
     /// Answer, without anything to do. All requests before this one are then handled.
     Answer(Reply),
     /// Look again at what is waited for, and whether the VM ends.
@@ -148,6 +151,12 @@ impl ControlHandle {
     /// Lets the control thread send an event, in the order of the requests.
     pub(crate) fn send_event(&self, event: Event) {
         let _ = self.requests.send(Request::Event(event));
+    }
+
+    /// Lets the control thread call the function of [`Control::on_disk_pause`], after it has done
+    /// everything that the vCPUs have asked for.
+    pub(crate) fn vcpus_are_paused(&self) {
+        let _ = self.requests.send(Request::VcpusPaused);
     }
 
     /// Lets the control thread send [`Event::PauseNotAnnounced`], unless it has already.
@@ -487,6 +496,13 @@ pub enum Event {
     /// The vCPUs continue after a pause, or after a save that has failed. This is sent before
     /// anything that the guest does then.
     Resumed,
+    /// As [`Self::Paused`], but because a disk keeps a write that has failed
+    /// ([`PauseReasons::disk_error`](crate::machine::PauseReasons::disk_error)). A reset ends this,
+    /// and there is no other event for that than [`Self::Started`]. Another write can still fail
+    /// after this.
+    PausedForDisk,
+    /// The VM stays paused, but the reasons are not those of the last event any more.
+    PauseReasonsChanged(PauseReasons),
     /// The VM cannot continue, or the next one could not be created. It waits for the operator
     /// ([`Config::failure_timeout`](crate::machine::Config::failure_timeout)). Without that time,
     /// this is not sent, because [`Machine::run`](crate::machine::Machine::run) returns the error.
@@ -572,8 +588,8 @@ pub(crate) struct Limits {
     pause_event: bool,
     /// The failures of the devices of the last VM that ran.
     last_failures: Option<ReportedFailures>,
-    /// Whether the events say that the VM is paused.
-    is_paused: bool,
+    /// Why the VM is paused, as far as the events say it.
+    pause_reasons: PauseReasons,
     /// The value of the last [`Event::NewGenerationId`].
     generation_id: Option<GenerationId>,
 }
@@ -602,7 +618,7 @@ impl Limits {
             signal_event: false,
             pause_event: false,
             last_failures: None,
-            is_paused: false,
+            pause_reasons: PauseReasons::default(),
             generation_id: None,
         }
     }
@@ -705,20 +721,31 @@ impl Limits {
     /// has to know at any time whether the VM is paused, also if one of them got lost because a VM
     /// ended just then. So this leaves out what says nothing new.
     fn report_state(&mut self, event: Event) {
-        let was_paused = self.is_paused;
+        let last = self.pause_reasons;
         let event = match event {
             Event::Started { threads, paused } => {
-                self.is_paused |= paused;
-                let paused = self.is_paused;
+                let paused = paused || last.operator;
+                // The disks of the last VM are gone.
+                self.pause_reasons = PauseReasons {
+                    operator: paused,
+                    disk_error: false,
+                };
                 Event::Started { threads, paused }
             }
-            Event::Paused | Event::Resumed => {
-                self.is_paused = event == Event::Paused;
-                if self.is_paused == was_paused {
-                    return;
-                }
-                event
+            Event::Paused => {
+                return self.report_pause(PauseReasons {
+                    operator: true,
+                    ..last
+                });
             }
+            Event::PausedForDisk => {
+                return self.report_pause(PauseReasons {
+                    disk_error: true,
+                    ..last
+                });
+            }
+            Event::Resumed => return self.report_pause(PauseReasons::default()),
+            Event::PauseReasonsChanged(reasons) => return self.report_pause(reasons),
             Event::NewGenerationId(id) => {
                 self.generation_id = Some(id);
                 event
@@ -726,6 +753,29 @@ impl Limits {
             event => event,
         };
         self.send(event);
+    }
+
+    /// Reports the reasons for a pause, unless they are as before.
+    fn report_pause(&mut self, reasons: PauseReasons) {
+        let last = std::mem::replace(&mut self.pause_reasons, reasons);
+        if last == reasons {
+            return;
+        }
+        if reasons.is_empty() {
+            return self.send(Event::Resumed);
+        }
+        if !last.is_empty() {
+            return self.send(Event::PauseReasonsChanged(reasons));
+        }
+        // One event for the pause, whatever the reason is.
+        match reasons {
+            PauseReasons::DISK_ERROR => self.send(Event::PausedForDisk),
+            PauseReasons::OPERATOR => self.send(Event::Paused),
+            _ => {
+                self.send(Event::Paused);
+                self.send(Event::PauseReasonsChanged(reasons));
+            }
+        }
     }
 
     /// Reports the VM Generation ID after the VM has ended, unless [`Event::NewGenerationId`] had
@@ -739,7 +789,7 @@ impl Limits {
 
     /// No VM runs any more until the operator starts one, so none is paused.
     pub(crate) fn end_pause(&mut self) {
-        self.is_paused = false;
+        self.pause_reasons = PauseReasons::default();
     }
 
     /// Reports a canceled save that keeps the next VM from starting.
@@ -844,9 +894,23 @@ pub struct Control {
     /// Asks whether the vCPUs share one clock, once at this time. There is no time while the
     /// vCPUs must not run.
     clock_check: Option<(Option<Instant>, ClockCheck)>,
+    /// `None` if nobody pauses the VM because of a disk.
+    on_disk_pause: Option<OnDiskPause>,
 }
 
 type ClockCheck = Box<dyn FnOnce() -> ClockStatus + Send>;
+
+/// What a VM needs to pause because of a disk (S-J5). The control thread must not wait for the vCPUs,
+/// so there are two steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskPauseStep {
+    /// A disk keeps a write that has failed, or did a moment ago. The vCPUs have to pause.
+    Begin,
+    /// All vCPUs are paused.
+    VcpusPaused,
+}
+
+type OnDiskPause = Box<dyn FnMut(DiskPauseStep) + Send>;
 
 impl fmt::Debug for Control {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -906,6 +970,7 @@ impl Control {
             io_timeout: IO_TIMEOUT,
             hidden: BTreeMap::new(),
             clock_check: None,
+            on_disk_pause: None,
         };
         (handle, control)
     }
@@ -929,6 +994,25 @@ impl Control {
         check: impl FnOnce() -> ClockStatus + Send + 'static,
     ) {
         self.clock_check = Some((None, Box::new(check)));
+    }
+
+    /// Calls `f` on the control thread for each step of a pause because of a disk.
+    pub(crate) fn on_disk_pause(&mut self, f: impl FnMut(DiskPauseStep) + Send + 'static) {
+        self.on_disk_pause = Some(Box::new(f));
+    }
+
+    /// The disks whose failed writes pause the VM.
+    pub(crate) fn pausing_disks(&self) -> PausingDisks {
+        let pci = self.editor.pci.as_ref();
+        pci.map_or_else(PausingDisks::default, |pci| {
+            pci.device_failures().pausing_disks().clone()
+        })
+    }
+
+    fn pause_for_disk(&mut self, step: DiskPauseStep) {
+        if let Some(on_disk_pause) = &mut self.on_disk_pause {
+            on_disk_pause(step);
+        }
     }
 
     /// Delays are allowed exactly while the vCPUs may run.
@@ -1066,6 +1150,7 @@ impl Control {
                     // Nobody waits for the answer if the time is over.
                     let _ = reply.send(());
                 }
+                Ok(Request::VcpusPaused) => self.pause_for_disk(DiskPauseStep::VcpusPaused),
                 Ok(Request::Wake) => {}
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return ControlEnd::Unused,
@@ -1075,6 +1160,11 @@ impl Control {
             self.report_hidden(now);
             self.report_io(now);
             self.report_devices();
+            let pci = self.editor.pci.as_ref();
+            // After the event about the disk, which tells the reason (S-J5).
+            if pci.is_some_and(|pci| pci.device_failures().pausing_disks().take_new()) {
+                self.pause_for_disk(DiskPauseStep::Begin);
+            }
             if let Some((_, check)) = self
                 .clock_check
                 .take_if(|(time, _)| time.is_some_and(|time| time <= now))

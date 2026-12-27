@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use tivisor::api::client::{self, ClientError, Format, Identity, Operation};
+use tivisor::api::client::{self, After, ClientError, Format, Identity, Operation};
 
 use crate::save_command;
 use crate::saved_files::unknown_argument;
@@ -56,6 +56,9 @@ enum Request {
     Save(save_command::Options),
 }
 
+/// Exit code if the VM has done what was asked for, but its guest does not run because of a disk.
+const EXIT_NOT_RUNNING: u8 = 3;
+
 /// The commands that change the VM, but do not end it.
 const OPERATIONS: [(&str, Operation); 4] = [
     ("pause", Operation::Pause),
@@ -81,6 +84,7 @@ impl Arguments {
         let (mut socket, mut instance, mut request_id) = (None, None, None);
         let (mut directory, mut timeout, mut unchanged_since) = (None, None, None);
         let (mut is_json, mut take_over, mut terminate) = (false, false, false);
+        let mut retry_disks = false;
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             let flag = if is_status && argument == "--json" {
@@ -89,6 +93,8 @@ impl Arguments {
                 Some(&mut take_over)
             } else if is_save && argument == "--terminate" {
                 Some(&mut terminate)
+            } else if operation == Some(Operation::Resume) && argument == "--retry-disks" {
+                Some(&mut retry_disks)
             } else {
                 None
             };
@@ -193,7 +199,10 @@ impl Arguments {
                 })
             } else if let Some(operation) = operation {
                 Request::Operate {
-                    operation,
+                    operation: match retry_disks {
+                        true => Operation::RetryDisks,
+                        false => operation,
+                    },
                     request_id,
                     instance,
                 }
@@ -209,6 +218,8 @@ impl Arguments {
         let (mut advice, mut details) = ("", String::new());
         // What precedes the error if the result cannot be printed.
         let mut failure = String::new();
+        // Why the guest does not run after a resume.
+        let mut not_running = None;
         let result = match &self.request {
             Request::Status(format) => client::status(socket, *format),
             Request::Events => {
@@ -274,8 +285,9 @@ impl Arguments {
                     details = format!(" (--request-id {request_id} --instance {instance})");
                     client::operate(socket, *operation, &identity)
                 })
-                .map(|boot| {
-                    boot.map_or(String::new(), |boot| {
+                .map(|after| {
+                    not_running = why_not_running(*operation, &after);
+                    after.boot.map_or(String::new(), |boot| {
                         // Otherwise it would look as if the VM was not reset.
                         failure = format!("the VM is reset, and the next one has the number {boot}, but ");
                         format!("{:<16}{boot}\n", "Boot:")
@@ -291,6 +303,10 @@ impl Arguments {
             }
         );
         let error = match result {
+            Ok(_) if let Some(reason) = &not_running => {
+                crate::print_error(&format!("error: {socket:?}: {reason}"));
+                return ExitCode::from(EXIT_NOT_RUNNING);
+            }
             Ok(text) if text.is_empty() => return ExitCode::SUCCESS,
             Ok(text) => return crate::end_of_output(crate::write(&text), &failure),
             Err(error) => error,
@@ -315,6 +331,32 @@ impl Arguments {
         };
         crate::print_error(&format!("error: {socket:?}: {error}{details}{advice}"));
         code
+    }
+}
+
+/// What to tell if the guest does not run after a successful resume, and the user may not expect that.
+fn why_not_running(operation: Operation, after: &After) -> Option<String> {
+    const RETRY: &str = "tivisor status shows which disk it is and the error. Correct the reason on the host, \
+                         for example free some space, and then use tivisor resume --retry-disks";
+    match (operation, after.is_paused_by_operator, after.is_paused_by_disk) {
+        (Operation::Resume, _, true) => Some(format!(
+            "the VM stays paused, because the host could not write to a disk: {RETRY}"
+        )),
+        (Operation::RetryDisks, _, true) => Some(format!(
+            "the host could again not write to a disk, so the VM is paused again: {RETRY}"
+        )),
+        (Operation::RetryDisks, true, false) => Some(
+            "the disks try their writes again, but the VM stays paused, because somebody has paused or \
+             saved it: tivisor resume lets it continue"
+                .into(),
+        ),
+        // The answer can come while the disk pauses it.
+        (Operation::RetryDisks, false, false) if !after.runs => Some(format!(
+            "the disks try their writes again, but the VM does not run now: its state is {}; \
+             tivisor status shows more",
+            after.state
+        )),
+        _ => None,
     }
 }
 
@@ -449,6 +491,11 @@ mod tests {
                 operate(Operation::Reset, Some("x_."), Some("0f")),
             ),
             (
+                "resume",
+                &["--retry-disks", "--api=a=b"],
+                operate(Operation::RetryDisks, None, None),
+            ),
+            (
                 "save",
                 &["--api=a=b", "dir"],
                 save("dir", false, None, None),
@@ -473,6 +520,65 @@ mod tests {
                 request,
             };
             assert_eq!(parse(command, arguments), Ok(expected));
+        }
+    }
+
+    /// Nobody may think that the guest runs if a disk keeps it paused.
+    #[test]
+    fn a_resume_tells_why_the_guest_does_not_run() {
+        let after = |state: &str, runs, is_paused_by_operator, is_paused_by_disk| After {
+            boot: None,
+            state: state.into(),
+            runs,
+            is_paused_by_operator,
+            is_paused_by_disk,
+        };
+        let [resume, retry] = [Operation::Resume, Operation::RetryDisks];
+        for (operation, after, expected) in [
+            (resume, after("running", true, false, false), None),
+            (retry, after("running", true, false, false), None),
+            (
+                resume,
+                after("paused", false, false, true),
+                Some("stays paused, because the host"),
+            ),
+            (
+                retry,
+                after("paused", false, false, true),
+                Some("could again not write"),
+            ),
+            (
+                retry,
+                after("paused", false, true, true),
+                Some("could again not write"),
+            ),
+            (
+                retry,
+                after("paused", false, true, false),
+                Some("tivisor resume lets it"),
+            ),
+            // A pause has begun, or the VM ends.
+            (
+                retry,
+                after("running", false, false, false),
+                Some("its state is running"),
+            ),
+            (
+                retry,
+                after("ended", false, false, false),
+                Some("its state is ended"),
+            ),
+            // As before there were disks that can pause the VM.
+            (resume, after("ended", false, false, false), None),
+            (Operation::Pause, after("paused", false, true, true), None),
+            (Operation::Reset, after("paused", false, true, true), None),
+        ] {
+            let reason = why_not_running(operation, &after);
+            match (&reason, expected) {
+                (None, None) => {}
+                (Some(reason), Some(expected)) => assert!(reason.contains(expected), "{reason}"),
+                _ => panic!("{operation:?} {after:?}: {reason:?}"),
+            }
         }
     }
 
@@ -537,6 +643,13 @@ mod tests {
             ("reset", &["--api=a", "--take-over"], "unknown argument"),
             ("pause", &["--api=a", "--json"], "unknown argument"),
             ("resume", &[], "--api is missing"),
+            ("resume", &["--retry-disks"], "--api is missing"),
+            (
+                "resume",
+                &["--api=a", "--retry-disks", "--retry-disks"],
+                "--retry-disks is given twice",
+            ),
+            ("pause", &["--api=a", "--retry-disks"], "unknown argument"),
             ("power-button", &["--api=a", "--instance="], "use the one"),
             ("reset", &["--api=a", "--request-id="], "use up to 64"),
             ("reset", &["--api=a", "--request-id=a b"], "use up to 64"),

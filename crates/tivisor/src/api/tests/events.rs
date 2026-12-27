@@ -15,6 +15,7 @@ use crate::bars::BarId;
 use crate::clock::{ClockStatus, LONG_STOP};
 use crate::config_space::{Bar, BarKind};
 use crate::control::{Event, ResetReason, WaitCause};
+use crate::machine::PauseReasons;
 use crate::vm::RamStatus;
 use crate::vmgenid::GenerationId;
 
@@ -121,6 +122,23 @@ fn every_event_of_the_vm_has_a_name() {
         (
             Event::Paused,
             ("paused", None, None, Some(vec!["operator"]), None),
+        ),
+        (
+            Event::PausedForDisk,
+            ("paused", None, None, Some(vec!["disk_error"]), None),
+        ),
+        (
+            Event::PauseReasonsChanged(PauseReasons {
+                operator: true,
+                disk_error: true,
+            }),
+            (
+                "pause_reasons_changed",
+                None,
+                None,
+                Some(vec!["operator", "disk_error"]),
+                None,
+            ),
         ),
         (Event::Resumed, ("resumed", None, None, Some(vec![]), None)),
         (

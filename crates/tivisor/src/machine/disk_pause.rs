@@ -1,0 +1,107 @@
+//! Pauses the VM because a disk keeps a write that has failed (S-J5), without waiting for anything:
+//! this runs on the control thread, which the vCPUs need for their pause.
+//!
+//! The reason is separate from the pause of the operator ([`State::hold`]). While one of the two is
+//! there, no vCPU runs. The reason stays until [`MachineHandle::resume_from`](super::MachineHandle)
+//! removes it or the VM is reset, but it is withdrawn if the guest resets the disk before all vCPUs
+//! are paused: there is nothing left to try again then.
+
+use std::sync::Weak;
+
+use super::{Hold, Shared, State};
+use crate::control::{Control, DiskPauseStep, Event};
+use crate::vcpu_threads::ThreadsHandle;
+
+/// Lets the control thread pause the VM.
+pub(super) fn connect(shared: Weak<Shared>, control: &mut Control) {
+    control.on_disk_pause(move |step| {
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        match step {
+            DiskPauseStep::Begin => shared.begin_disk_pause(),
+            DiskPauseStep::VcpusPaused => shared.complete_disk_pause(),
+        }
+    });
+}
+
+impl State {
+    /// Whether a disk of the VM keeps failed requests that have to pause it.
+    fn disk_waits(&self) -> bool {
+        !self.waiting_disks().is_empty()
+    }
+
+    /// The slots of these disks, if there is a VM.
+    pub(super) fn waiting_disks(&self) -> Vec<u8> {
+        let progress = self.progress.as_ref();
+        progress.map_or_else(Vec::new, |progress| progress.disks.slots())
+    }
+
+    /// Whether nobody wants the vCPUs to be paused.
+    pub(super) fn may_run(&self) -> bool {
+        self.hold == Hold::No && self.disk_hold == Hold::No
+    }
+
+    /// After a reason has gone: lets the vCPUs run if it was the last one, and otherwise tells the
+    /// others. This has no effect on a VM that runs or ends.
+    pub(super) fn continue_if_allowed(&mut self, vcpus: &ThreadsHandle) {
+        if self.may_run() {
+            self.run_vcpus(vcpus);
+        } else {
+            vcpus.send_event(Event::PauseReasonsChanged(self.pause_reasons()));
+        }
+    }
+
+    /// The guest gets the time to turn its power off, so no disk may pause it any more. The disk
+    /// that waits can delay that until the end of this time. A pause that is complete stays.
+    pub(super) fn withdraw_disk_pause(&mut self) {
+        if self.disk_hold == Hold::Wanted {
+            self.disk_hold = Hold::No;
+            if let Some(vcpus) = self.announced_vcpus().cloned()
+                && self.may_run()
+            {
+                self.run_vcpus(&vcpus);
+            }
+        }
+    }
+}
+
+impl Shared {
+    fn begin_disk_pause(&self) {
+        let mut state = self.lock();
+        // Another disk, or another write of this one, can have begun it already.
+        if state.cancels_operations || state.disk_hold != Hold::No || !state.disk_waits() {
+            return;
+        }
+        let vcpus = state.announced_vcpus().cloned();
+        if let Some(vcpus) = vcpus.filter(|vcpus| !vcpus.is_ending()) {
+            state.disk_hold = Hold::Wanted;
+            vcpus.pause_and_tell();
+            drop(state);
+            // This is not the last reference, because the control thread of the VM is here.
+            drop(vcpus);
+        }
+    }
+
+    fn complete_disk_pause(&self) {
+        let mut state = self.lock();
+        let Some(vcpus) = state.announced_vcpus().cloned() else {
+            return;
+        };
+        if state.disk_hold != Hold::Wanted || !vcpus.is_paused() {
+            return;
+        }
+        if state.disk_waits() {
+            state.disk_hold = Hold::Complete;
+            vcpus.send_event(Event::PauseReasonsChanged(state.pause_reasons()));
+        } else {
+            state.disk_hold = Hold::No;
+            if state.may_run() {
+                state.run_vcpus(&vcpus);
+            }
+        }
+        drop(state);
+        // Whoever resumes the VM can wait for this.
+        self.changed.notify_all();
+    }
+}

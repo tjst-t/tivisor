@@ -4,6 +4,9 @@
 #   scripts/test-on-kernel.sh 6.12                    what `cargo test` runs, without doc tests
 #   scripts/test-on-kernel.sh 6.18 interrupts clock   long tests, named as for long-tests.sh
 #
+# The VM has a small file system, so the test of a disk on a full one runs here, also without root:
+# TEST_NAME=linux_does_not_notice_that_the_host_had_no_space
+#
 # The host needs nested virtualization, scripts/fetch-test-kernel.sh, QEMU, busybox-static,
 # curl, dpkg-deb, xz, modinfo, mke2fs, and memory for the VM. Nothing on the host is changed,
 # and the VM has no network. The KVM of the host is still below that of the VM, so the results
@@ -147,7 +150,8 @@ fi
 
 image=$work/root
 mkdir -p "$image"/bin "$image"/sbin "$image"/usr/bin "$image"/dev "$image"/proc "$image"/sys \
-    "$image"/etc "$image"/tmp "$image"/tests "$image$root/crates/tivisor" \
+    "$image"/etc "$image"/tmp "$image"/tests "$image"/small \
+    "$image$root/crates/tivisor" \
     "$image$root/target/tmp" "$image$root/.tmp"
 chmod 1777 "$image/tmp"
 
@@ -227,6 +231,10 @@ as_user() {
     setpriv --reuid "$user" --regid "$group" --clear-groups "$@"
 }
 $b stty -F /dev/ttyS1 raw 115200
+# For the tests that need a full disk. A failure is a failure of those tests.
+export TIVISOR_SMALL_DIRECTORY=/small
+$b mount -t tmpfs -o "size=8m,mode=700,uid=$user,gid=$group" small /small ||
+    export TIVISOR_SMALL_DIRECTORY=/small/is/missing
 {
     echo "$mark kernel $($b uname -r)"
     echo "$mark settings clocksource=$($b cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"

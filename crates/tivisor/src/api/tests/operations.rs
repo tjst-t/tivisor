@@ -12,8 +12,8 @@ use crate::api::request::{Asked, Question, TIMEOUT as DEFAULT_TIMEOUT};
 use crate::api::status::Summary;
 use crate::api::{Console, Jobs, Status, Vm};
 use crate::machine::{
-    Activity, ChangedSinceSave, LateAnswer, MachineStatus, OperationError, PowerButtonError,
-    VmState,
+    Activity, ChangedSinceSave, LateAnswer, MachineStatus, OperationError, PauseReasons,
+    PowerButtonError, VmState,
 };
 use crate::save::{Progress, SaveError, SaveFiles, SaveTimes, Saved, SavedMoment};
 use crate::saved::SavedId;
@@ -22,12 +22,14 @@ use crate::serial::SerialInput;
 const PAUSE: Question = Question::Pause {
     timeout: DEFAULT_TIMEOUT,
 };
-const RESUME: Question = Question::Resume {
-    timeout: DEFAULT_TIMEOUT,
-};
+const RESUME: Question = resume(PauseReasons::OPERATOR, DEFAULT_TIMEOUT);
 const BUTTON: Question = Question::PressPowerButton;
 const RESET: Question = Question::Reset;
 const OPERATIONS: [Question; 4] = [PAUSE, RESUME, BUTTON, RESET];
+
+const fn resume(reasons: PauseReasons, timeout: Duration) -> Question {
+    Question::Resume { reasons, timeout }
+}
 
 fn name(question: Question) -> &'static str {
     match question {
@@ -84,6 +86,8 @@ pub(super) struct Model {
     /// How often each function was called.
     calls: Mutex<BTreeMap<&'static str, u32>>,
     timeouts: Mutex<Vec<Duration>>,
+    /// Those of each resume.
+    reasons: Mutex<Vec<PauseReasons>>,
 }
 
 impl Model {
@@ -104,6 +108,7 @@ impl Model {
             ends: Mutex::default(),
             calls: Mutex::default(),
             timeouts: Mutex::default(),
+            reasons: Mutex::default(),
         }
     }
 
@@ -150,7 +155,8 @@ impl Operator for Model {
         self.timeouts.lock().unwrap().push(timeout);
         self.call("Pause", &self.operate)
     }
-    fn resume(&self, timeout: Duration) -> Result<(), OperationError> {
+    fn resume(&self, reasons: PauseReasons, timeout: Duration) -> Result<(), OperationError> {
+        self.reasons.lock().unwrap().push(reasons);
         self.timeouts.lock().unwrap().push(timeout);
         self.call("Resume", &self.operate)
     }
@@ -192,8 +198,21 @@ impl Operator for Model {
 }
 
 pub(super) fn machine(state: VmState, activity: Option<Activity>) -> Status {
+    let reasons = match state {
+        VmState::Paused => PauseReasons::OPERATOR,
+        _ => PauseReasons::default(),
+    };
+    paused_by(reasons, state, activity)
+}
+
+pub(super) fn paused_by(
+    pause_reasons: PauseReasons,
+    state: VmState,
+    activity: Option<Activity>,
+) -> Status {
     status(Vm::Created(MachineStatus {
         state,
+        pause_reasons,
         activity,
         ..running()
     }))
@@ -294,6 +313,10 @@ fn each_state_allows_the_operations_of_the_table() {
     let (pausing, resuming) = (Some(Activity::Pausing), Some(Activity::Resuming));
     let (resetting, saving) = (Some(Activity::Resetting), Some(Activity::Saving));
     let is_ending = Some(Activity::Ending);
+    let both = PauseReasons {
+        operator: true,
+        disk_error: true,
+    };
     let table = [
         ("creating", status(Vm::Creating), nothing),
         ("created", starting(NotStarted), nothing),
@@ -311,6 +334,17 @@ fn each_state_allows_the_operations_of_the_table() {
         ),
         ("running", machine(Running, None), runs),
         ("paused", machine(Paused, None), paused),
+        (
+            "paused by a disk",
+            paused_by(PauseReasons::DISK_ERROR, Paused, None),
+            [OK, NOT_ALLOWED, OK, OK],
+        ),
+        ("paused by both", paused_by(both, Paused, None), paused),
+        (
+            "paused by a disk, and also by the operator soon",
+            paused_by(PauseReasons::DISK_ERROR, Paused, pausing),
+            [PAUSING, PAUSING, OK, OK],
+        ),
         (
             "resetting",
             machine(Running, resetting),
@@ -708,14 +742,26 @@ fn the_parameters_are_checked() {
     let ms = |ms| Duration::from_millis(ms);
     for (value, timeout) in [("1", ms(1)), ("600000", ms(600_000)), ("null", ms(30_000))] {
         let parameters = format!(r#"{{"timeout_ms":{value}}}"#);
-        for question in [Question::Pause { timeout }, Question::Resume { timeout }] {
+        for question in [
+            Question::Pause { timeout },
+            resume(PauseReasons::OPERATOR, timeout),
+        ] {
             let expected = Answer::Ask(asked(question));
             assert_eq!(ask(&request(question, &parameters)), expected);
         }
     }
-    for reasons in ["null", r#"["operator"]"#] {
-        let parameters = format!(r#"{{"reasons":{reasons}}}"#);
-        let expected = Answer::Ask(asked(RESUME));
+    let both = PauseReasons {
+        operator: true,
+        disk_error: true,
+    };
+    for (names, reasons) in [
+        ("null", PauseReasons::OPERATOR),
+        (r#"["operator"]"#, PauseReasons::OPERATOR),
+        (r#"["disk_error"]"#, PauseReasons::DISK_ERROR),
+        (r#"["disk_error","operator"]"#, both),
+    ] {
+        let parameters = format!(r#"{{"reasons":{names}}}"#);
+        let expected = Answer::Ask(asked(resume(reasons, DEFAULT_TIMEOUT)));
         assert_eq!(ask(&request(RESUME, &parameters)), expected);
     }
     let long = format!(r#""{}""#, "a".repeat(65));
@@ -727,7 +773,8 @@ fn the_parameters_are_checked() {
         ("timeout_ms", "1", &[BUTTON, RESET]),
         ("reasons", "[]", &[RESUME]),
         ("reasons", r#"["operator","operator"]"#, &[RESUME]),
-        ("reasons", r#"["disk_error"]"#, &[RESUME]),
+        ("reasons", r#"["disk_error","disk_error"]"#, &[RESUME]),
+        ("reasons", r#"["disk_error"]"#, &[PAUSE, BUTTON, RESET]),
         ("reasons", r#"["operator","no"]"#, &[RESUME]),
         ("reasons", r#""operator""#, &[RESUME]),
         ("reasons", r#"["operator"]"#, &[PAUSE, BUTTON, RESET]),
@@ -772,8 +819,65 @@ fn the_vm_gets_the_time_that_the_client_wants() {
     let timeout = Duration::from_millis(1234);
     ask(&answering, &asked(Question::Pause { timeout }));
     *model.status.lock().unwrap() = machine(VmState::Paused, None);
-    ask(&answering, &asked(Question::Resume { timeout }));
+    ask(&answering, &asked(resume(PauseReasons::OPERATOR, timeout)));
     assert_eq!(*model.timeouts.lock().unwrap(), [timeout, timeout]);
+}
+
+/// Which reasons the client can remove, and what the VM gets. The reply tells what is left.
+#[test]
+fn a_resume_is_only_possible_for_a_reason_that_the_vm_has() {
+    let [operator, disk] = [PauseReasons::OPERATOR, PauseReasons::DISK_ERROR];
+    let both = PauseReasons {
+        operator: true,
+        disk_error: true,
+    };
+    for (now, reasons, is_possible) in [
+        (operator, operator, true),
+        (operator, disk, false),
+        (operator, both, true),
+        (disk, operator, false),
+        (disk, disk, true),
+        (disk, both, true),
+        (both, operator, true),
+        (both, disk, true),
+        (both, both, true),
+    ] {
+        let model = Arc::new(Model::new(paused_by(now, VmState::Paused, None)));
+        *model.operate.lock().unwrap() = Box::new(move |status| {
+            let Vm::Created(vm) = &mut status.vm else {
+                panic!("there is a VM");
+            };
+            vm.pause_reasons.operator &= !reasons.operator;
+            vm.pause_reasons.disk_error &= !reasons.disk_error;
+            if vm.pause_reasons.is_empty() {
+                vm.state = VmState::Running;
+            }
+            Ok(())
+        });
+        let answering = Answering::new(Arc::clone(&model) as _);
+        let question = resume(reasons, DEFAULT_TIMEOUT);
+        let reply = ask(&answering, &asked(question));
+        let expected = if is_possible { OK } else { NOT_ALLOWED };
+        assert_eq!(error_of(question, &reply).as_deref(), expected);
+        let asked: &[_] = if is_possible { &[reasons] } else { &[] };
+        assert_eq!(*model.reasons.lock().unwrap(), asked, "{now:?} {reasons:?}");
+        let left = |of: bool, removed: bool| of && !(is_possible && removed);
+        let names = [
+            ("operator", left(now.operator, reasons.operator)),
+            ("disk_error", left(now.disk_error, reasons.disk_error)),
+        ];
+        let names = names.into_iter().filter(|(_, is_left)| *is_left);
+        let names: Vec<_> = names.map(|(name, _)| text(name)).collect();
+        let state = if names.is_empty() {
+            "running"
+        } else {
+            "paused"
+        };
+        let parameters = read(&reply).1;
+        assert_eq!(at(&parameters, "summary.state"), Some(&text(state)));
+        let reasons = at(&parameters, "summary.pause_reasons");
+        assert_eq!(reasons, Some(&Value::Array(names)));
+    }
 }
 
 /// Each check comes before the next ones, so only the first error is told (6.4).

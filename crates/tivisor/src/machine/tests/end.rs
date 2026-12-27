@@ -535,6 +535,7 @@ fn a_failure_is_more_important_than_the_end_of_the_control_thread() {
         Progress {
             ending,
             failures: Arc::default(),
+            disks: PausingDisks::default(),
         }
     };
     let removed = MachineError::BarNotRemoved.to_string();

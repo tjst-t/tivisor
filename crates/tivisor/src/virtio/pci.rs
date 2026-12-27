@@ -276,6 +276,13 @@ impl Failures {
         }
     }
 
+    /// The backend tries its failed requests again.
+    fn disk_tries_again(&self) {
+        if let Reporter::Known(reporter) = &lock(&self.0).reporter {
+            reporter.disk_tries_again();
+        }
+    }
+
     /// Why the device does not work now.
     fn current(&self) -> Option<String> {
         lock(&self.0).current.clone()
@@ -1209,6 +1216,18 @@ impl PciFunction for VirtioPci {
 
     fn failed_io(&self) -> Option<Instant> {
         self.core.io.failed_io().as_ref().map(|failed| failed.since)
+    }
+
+    fn retry_failed_io(&self) {
+        let mut failed = self.core.io.failed_io();
+        if failed.is_some() {
+            self.core.failures.disk_tries_again();
+        }
+        let has_failed = failed.take().is_some();
+        drop(failed);
+        if has_failed {
+            self.core.signal.send();
+        }
     }
 
     fn health(&self) -> Health {

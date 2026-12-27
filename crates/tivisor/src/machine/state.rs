@@ -38,6 +38,40 @@ impl fmt::Display for VmState {
     }
 }
 
+/// Why the vCPUs are paused. They run when no reason is left, and each reason is removed separately
+/// ([`MachineHandle::resume_from`](super::MachineHandle::resume_from)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PauseReasons {
+    /// Somebody has paused or saved the VM.
+    pub operator: bool,
+    /// The host could not write to a disk with
+    /// [`WriteErrors::Pause`](crate::virtio::WriteErrors::Pause), and the disk keeps the requests.
+    pub disk_error: bool,
+}
+
+impl PauseReasons {
+    /// Only the operator.
+    pub const OPERATOR: Self = Self {
+        operator: true,
+        disk_error: false,
+    };
+    /// Only a disk.
+    pub const DISK_ERROR: Self = Self {
+        operator: false,
+        disk_error: true,
+    };
+
+    /// Whether there is none.
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+
+    /// Whether both have a reason in common.
+    pub(crate) fn overlaps(self, other: Self) -> bool {
+        self.operator && other.operator || self.disk_error && other.disk_error
+    }
+}
+
 /// What an operator can want from a VM. Reading its state is always possible.
 ///
 /// Not all of this can be done yet, see [`VmState::allows`].
@@ -72,6 +106,9 @@ impl VmState {
 
     /// Whether this state allows the action. Something else can still prevent it, for example
     /// another operation that is not finished, or that the VM ends already.
+    ///
+    /// A VM that only a disk has paused ([`PauseReasons::disk_error`]) can also be paused by the
+    /// operator, although this returns false.
     ///
     /// This is the rule only. [`Action::SendNmi`] and [`Action::Reconfigure`] are not implemented
     /// yet: no function does them, although this returns true.

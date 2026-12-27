@@ -6,11 +6,11 @@ use super::vm::{running, status};
 use super::*;
 use crate::api::Vm;
 use crate::api::client::{
-    self, ClientError, Format, Identity, Operation, call as call_with_timeout,
+    self, After, ClientError, Format, Identity, Operation, call as call_with_timeout,
 };
 use crate::api::request::{Question, VM, answer_question};
 use crate::devices::Health;
-use crate::machine::{Activity, MachineStatus, ResetStatistics, VmState};
+use crate::machine::{Activity, MachineStatus, PauseReasons, ResetStatistics, VmState};
 
 /// The next connection, if there is one in time.
 fn accept(listener: &UnixListener, timeout: Duration) -> io::Result<UnixStream> {
@@ -71,6 +71,7 @@ fn a_human_can_read_the_status() {
     let mut status = status(Vm::Created(MachineStatus {
         state: VmState::Paused,
         activity: Some(Activity::Saving),
+        pause_reasons: PauseReasons::OPERATOR,
         boot: 2,
         devices: vec![(
             1,
@@ -360,13 +361,18 @@ fn a_request_can_be_repeated_with_its_identity() {
     };
     let summary = r#""summary":{"state":"running"}"#;
     for (operation, method) in [
+        (Operation::RetryDisks, "Resume"),
         (Operation::Pause, "Pause"),
         (Operation::Resume, "Resume"),
         (Operation::PressPowerButton, "PressPowerButton"),
         (Operation::Reset, "Reset"),
     ] {
+        let reasons = match operation {
+            Operation::RetryDisks => r#","reasons":["disk_error"]"#,
+            _ => "",
+        };
         let request = format!(
-            r#"{{"method":"{VM}.{method}","parameters":{{"request_id":"x-1","instance":"0f"}}}}"#
+            r#"{{"method":"{VM}.{method}","parameters":{{"request_id":"x-1","instance":"0f"{reasons}}}}}"#
         );
         let send = |reply: &str| {
             receive_for(&request, terminated(reply), |path| {
@@ -375,12 +381,19 @@ fn a_request_can_be_repeated_with_its_identity() {
         };
         let reply = format!(r#"{{"parameters":{{{summary},"boot":3}}}}"#);
         let boot = (operation == Operation::Reset).then_some(3);
-        assert_eq!(send(&reply).unwrap(), boot);
+        let after = |boot| After {
+            boot,
+            state: "running".into(),
+            runs: true,
+            is_paused_by_operator: false,
+            is_paused_by_disk: false,
+        };
+        assert_eq!(send(&reply).unwrap(), after(boot));
         // Nobody knows which VM to wait for.
         let without = send(&format!(r#"{{"parameters":{{{summary}}}}}"#));
         match operation {
             Operation::Reset => assert!(matches!(without, Err(ClientError::Unknown(_)))),
-            _ => assert_eq!(without.unwrap(), None),
+            _ => assert_eq!(without.unwrap(), after(None)),
         }
         let nothing = send(r#"{"parameters":{"boot":3}}"#);
         assert!(matches!(nothing, Err(ClientError::Unknown(_))));

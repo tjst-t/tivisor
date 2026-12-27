@@ -215,6 +215,10 @@ pub trait PciFunction: Send + Sync {
         None
     }
 
+    /// Tries these requests again, if there are any. This does not block, and can be called at any
+    /// time, also with the lock of the machine.
+    fn retry_failed_io(&self) {}
+
     /// Whether the function works now. This can be called at any time.
     fn health(&self) -> Health {
         Health::Works

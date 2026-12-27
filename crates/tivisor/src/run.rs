@@ -31,7 +31,7 @@ use tivisor::ownership::RestoredFrom;
 use tivisor::serial::SerialInput;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::topology::Topology;
-use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci};
+use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci, WriteErrors};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
 
 use crate::disk_file::DiskArgument;
@@ -101,6 +101,8 @@ pub struct Arguments {
     ownership: Option<ownership::Arguments>,
     /// How long the VM waits for the operator after a failure.
     failure_timeout: Duration,
+    /// What a disk does if the host cannot write.
+    write_errors: WriteErrors,
 }
 
 /// Where the VM comes from.
@@ -249,10 +251,10 @@ impl Arguments {
     /// Reads the arguments after the command. The error is a message for the user.
     pub fn parse(command: Command, arguments: &[OsString]) -> Result<Self, String> {
         /// The last ones can be repeated.
-        const DISK: usize = 20;
-        const READ_ONLY_DISK: usize = 21;
-        const NIC: usize = 22;
-        const NAMES: [&str; 23] = [
+        const DISK: usize = 21;
+        const READ_ONLY_DISK: usize = 22;
+        const NIC: usize = 23;
+        const NAMES: [&str; 24] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -273,6 +275,7 @@ impl Arguments {
             "--max-stopped-seconds",
             "--generation-id",
             "--failure-timeout",
+            "--write-errors",
             "--disk",
             "--read-only-disk",
             "--nic",
@@ -385,6 +388,7 @@ impl Arguments {
             max_stopped,
             generation_id,
             failure_timeout,
+            write_errors,
         ] = values;
         let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
         let boot = match command {
@@ -464,6 +468,21 @@ impl Arguments {
                     .into(),
             );
         }
+        let write_errors = match write_errors {
+            None => WriteErrors::Report,
+            Some(value) if value == "report" => WriteErrors::Report,
+            Some(value) if value == "pause" => WriteErrors::Pause,
+            Some(value) => {
+                return Err(format!("--write-errors is report or pause, not {value:?}"));
+            }
+        };
+        if write_errors == WriteErrors::Pause && api.is_none() {
+            return Err(
+                "--write-errors pause needs --api or --api-fd, because only that can let the VM \
+                 continue"
+                    .into(),
+            );
+        }
         Ok(Self {
             source,
             boot,
@@ -475,6 +494,7 @@ impl Arguments {
             isolation,
             ownership,
             failure_timeout,
+            write_errors,
         })
     }
 
@@ -808,6 +828,10 @@ fn describe_host(error: &HostError) -> String {
     format!("{error}\nhint: {advice}")
 }
 
+/// How a VM continues after a disk has paused it.
+const RETRY_DISKS: &str = "Correct the reason on the host, for example free some space, and then use tivisor \
+                           resume --retry-disks";
+
 /// Tells the user about events of the VM.
 fn report_events(messages: Output, failure_timeout: Duration) -> impl FnMut(u64, Event) + Send {
     let mut last_reset: Option<Instant> = None;
@@ -815,6 +839,14 @@ fn report_events(messages: Output, failure_timeout: Duration) -> impl FnMut(u64,
         let text = match event {
             // Whoever has asked for these knows it already.
             Event::Started { .. } | Event::Paused | Event::Resumed => return,
+            // The message about the disk came before, with the reason.
+            Event::PausedForDisk => {
+                format!("warning: the VM is paused, and its guest notices nothing. {RETRY_DISKS}")
+            }
+            Event::PauseReasonsChanged(reasons) if reasons.disk_error => {
+                format!("warning: a disk keeps the VM paused too. {RETRY_DISKS}")
+            }
+            Event::PauseReasonsChanged(_) => return,
             // The message at the end has another beginning, and can come much later.
             Event::Failed { error } => {
                 format!(
@@ -979,7 +1011,7 @@ fn create(
         boot = Ok(boot?);
     }
     let disks = arguments.disks.iter().zip(&files.disks);
-    let disks = disks.map(|(disk, file)| disk.open(file));
+    let disks = disks.map(|(disk, file)| disk.open(file, arguments.write_errors));
     let disks = disks.collect::<Result<Vec<_>, _>>()?;
     let limit = OffloadLimit::new();
     let nics = arguments.nics.iter();
@@ -1615,6 +1647,7 @@ mod tests {
             .unwrap(),
             isolation: false,
             failure_timeout: Duration::from_secs(3600),
+            write_errors: WriteErrors::Pause,
         };
         let result = parse(&[
             "--nic=t,02:00:00:00:00:01",
@@ -1637,6 +1670,7 @@ mod tests {
             "--api=s",
             "--isolation=off",
             "--failure-timeout=3600",
+            "--write-errors=pause",
             "--paused",
             "--ownership-claim=unknown",
             "--ownership=o",
@@ -1661,6 +1695,7 @@ mod tests {
         assert!(!result.paused);
         assert_eq!(result.ownership, None);
         assert_eq!(result.failure_timeout, Duration::ZERO);
+        assert_eq!(result.write_errors, WriteErrors::Report);
         assert!(result.isolation);
         let result = parse(&[
             "--firmware=f",
@@ -2093,6 +2128,14 @@ mod tests {
                 "--failure-timeout needs a whole number",
             ),
             (&["--paused"], "--paused needs --api or --api-fd, because"),
+            (
+                &["--write-errors=pause"],
+                "--write-errors pause needs --api or --api-fd, because",
+            ),
+            (
+                &["--api=s", "--write-errors=wait"],
+                "--write-errors is report or pause, not \"wait\"",
+            ),
             (&["--api=s", "--paused=on"], "--paused has no value"),
             (
                 &["--api=s", "--paused", "--paused"],

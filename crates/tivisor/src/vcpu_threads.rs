@@ -59,6 +59,8 @@ struct State {
     /// tell that, because a device can block a vCPU over several pauses.
     have_begun: Vec<bool>,
     work: Vec<Option<Work>>,
+    /// The control thread has to know when all are paused ([`ThreadsHandle::pause_and_tell`]).
+    tells_pause: bool,
     stop_time: StopTime,
     /// Dropped at the end, so that it does not keep the control thread waiting.
     control: Option<ControlHandle>,
@@ -111,6 +113,23 @@ struct Shared {
     working: Mutex<()>,
 }
 
+impl State {
+    fn is_paused(&self) -> bool {
+        self.goal == Goal::Pause && self.phases.iter().all(|p| *p == Phase::Paused)
+    }
+
+    /// Tells the control thread that all are paused, if they are and it wants to know that. What the
+    /// vCPUs have asked for comes before that.
+    fn tell_pause(&mut self) {
+        if self.tells_pause && self.is_paused() {
+            self.tells_pause = false;
+            if let Some(control) = &self.control {
+                control.vcpus_are_paused();
+            }
+        }
+    }
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -131,6 +150,7 @@ impl Shared {
                     control.send_event(Event::LongStop { stopped });
                 }
                 state.stop_time.allow(now);
+                state.tells_pause = false;
             }
             // Before the vCPUs really stop, so that the time is not too short.
             Goal::Pause => {
@@ -199,6 +219,10 @@ impl Shared {
             if missing.is_empty() {
                 return Ok(());
             }
+            // Only a disk pauses the vCPUs while somebody waits for this, and they may never run.
+            if phase == Phase::Running && state.goal == Goal::Pause {
+                return Ok(());
+            }
             let left = time_left(deadline);
             if left.is_zero() {
                 let ids = missing.into_iter().map(|i| self.ids[i]);
@@ -233,6 +257,7 @@ impl Shared {
                     return true;
                 }
                 Goal::Pause => {
+                    state.tell_pause();
                     if let Some(work) = state.work[index].take() {
                         drop(state);
                         work(vcpu);
@@ -478,6 +503,7 @@ impl VcpuThreads {
                 phases: vec![Phase::Paused; vcpus.len()],
                 have_begun: vec![false; vcpus.len()],
                 work: vec![None; vcpus.len()],
+                tells_pause: false,
                 stop_time,
                 control: Some(control.clone()),
             }),
@@ -634,6 +660,17 @@ impl ThreadsHandle {
         self.0.set_goal(Goal::Pause);
     }
 
+    /// Asks all vCPUs to pause, and lets the control thread know when they are paused
+    /// ([`Control::on_disk_pause`](crate::control::Control::on_disk_pause)), unless somebody lets them
+    /// run before that.
+    pub(crate) fn pause_and_tell(&self) {
+        self.pause();
+        let mut state = self.0.lock();
+        state.tells_pause = true;
+        // They can be paused already.
+        state.tell_pause();
+    }
+
     /// Lets all vCPUs run.
     pub(crate) fn run(&self) {
         self.0.set_goal(Goal::Run);
@@ -666,8 +703,7 @@ impl ThreadsHandle {
 
     /// Whether all vCPUs are paused, and stay so until somebody changes that.
     pub(crate) fn is_paused(&self) -> bool {
-        let state = self.0.lock();
-        state.goal == Goal::Pause && state.phases.iter().all(|p| *p == Phase::Paused)
+        self.0.lock().is_paused()
     }
 
     /// The proof that all vCPUs are paused, if they are. Unlike [`VcpuThreads::pause`], this does
@@ -704,7 +740,7 @@ impl ThreadsHandle {
         }
     }
 
-    /// Waits until all vCPUs have left the pause.
+    /// Waits until all vCPUs have left the pause, or have to pause again.
     pub(crate) fn wait_until_running(&self, deadline: Option<Instant>) -> Result<(), ThreadsError> {
         self.0.wait_for(Phase::Running, deadline)
     }

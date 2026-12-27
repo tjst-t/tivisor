@@ -14,8 +14,8 @@ use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
 use crate::json::Object;
 use crate::machine::{
-    Activity, ChangedSinceSave, MachineStatus, OperationError, PowerButtonError, ResetStatistics,
-    VmState,
+    Activity, ChangedSinceSave, MachineStatus, OperationError, PauseReasons, PowerButtonError,
+    ResetStatistics, VmState,
 };
 use crate::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 use crate::serial::SerialInput;
@@ -78,7 +78,7 @@ impl Operator for Fake {
         unreachable!("the tests of the operations have another VM");
     }
 
-    fn resume(&self, _: Duration) -> Result<(), OperationError> {
+    fn resume(&self, _: PauseReasons, _: Duration) -> Result<(), OperationError> {
         unreachable!("the tests of the operations have another VM");
     }
 
@@ -119,6 +119,7 @@ impl Operator for Fake {
 pub(super) fn running() -> MachineStatus {
     MachineStatus {
         state: VmState::Running,
+        pause_reasons: PauseReasons::default(),
         has_started: true,
         activity: None,
         boot: 0,
@@ -394,6 +395,7 @@ fn the_features_are_the_methods_that_work() {
         }
     });
     let additions = [
+        "Resume.disk_error",
         "Terminate.unchanged_since",
         "Job.vm_unchanged",
         "Job.disks_partly_recorded",
@@ -458,6 +460,10 @@ fn every_state_has_its_name() {
     let machine = |state, activity| MachineStatus {
         state,
         activity,
+        pause_reasons: match state {
+            VmState::Paused => PauseReasons::OPERATOR,
+            _ => PauseReasons::default(),
+        },
         ..running()
     };
     let starting = |state| MachineStatus {

@@ -10,7 +10,8 @@ use crate::devices::Health;
 use crate::isolation::{Files, IsolationStatus, SystemCalls};
 use crate::json::{ObjectWriter, ValueWriter};
 use crate::machine::{
-    Activity, ChangedSinceSave, MachineStatus, OperationError, PowerButtonError, VmState,
+    Activity, ChangedSinceSave, MachineStatus, OperationError, PauseReasons, PowerButtonError,
+    VmState,
 };
 use crate::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 use crate::saved::random_id;
@@ -53,8 +54,9 @@ pub trait Operator {
     /// Pauses the VM ([`MachineHandle::pause`](crate::machine::MachineHandle::pause)).
     fn pause(&self, timeout: Duration) -> Result<(), OperationError>;
 
-    /// Lets the VM continue ([`MachineHandle::resume`](crate::machine::MachineHandle::resume)).
-    fn resume(&self, timeout: Duration) -> Result<(), OperationError>;
+    /// Removes these reasons for a pause, and lets the VM continue if there is no other one
+    /// ([`MachineHandle::resume_from`](crate::machine::MachineHandle::resume_from)).
+    fn resume(&self, reasons: PauseReasons, timeout: Duration) -> Result<(), OperationError>;
 
     /// The jobs of the process. It has to end them ([`Jobs::end`]) before its last event.
     fn jobs(&self) -> &Jobs;
@@ -147,7 +149,8 @@ pub enum Vm {
 pub(super) struct Summary {
     pub(super) state: &'static str,
     pub(super) activity: Option<&'static str>,
-    pause_reasons: &'static [&'static str],
+    /// Empty unless the state is `paused`.
+    pub(super) pause_reasons: PauseReasons,
     pub(super) boot: u64,
     sequence: u64,
     /// Not written, because only some replies need these. They are as in [`Status`].
@@ -200,10 +203,9 @@ impl Status {
         Summary {
             state,
             activity,
-            // There is no other reason yet.
-            pause_reasons: match state {
-                "paused" => &["operator"],
-                _ => &[],
+            pause_reasons: match (&self.vm, state) {
+                (Vm::Created(vm), "paused") => vm.pause_reasons,
+                _ => PauseReasons::default(),
             },
             boot,
             sequence: self.sequence,
@@ -264,7 +266,7 @@ impl Summary {
                 summary.member("activity").string(activity);
             }
             summary.member("pause_reasons").array(|reasons| {
-                for reason in self.pause_reasons {
+                for reason in reason_names(self.pause_reasons) {
                     reasons.element().string(reason);
                 }
             });
@@ -334,6 +336,16 @@ fn write_device(name: &str, slot: u8, health: &Health, to: &mut ObjectWriter<'_>
     to.member("state").string(state);
     if let Some(error) = error {
         to.member("error").shortened(error, DEVICE_ERROR);
+    }
+}
+
+/// The names of the definition.
+pub(super) fn reason_names(reasons: PauseReasons) -> &'static [&'static str] {
+    match (reasons.operator, reasons.disk_error) {
+        (false, false) => &[],
+        (true, false) => &["operator"],
+        (false, true) => &["disk_error"],
+        (true, true) => &["operator", "disk_error"],
     }
 }
 

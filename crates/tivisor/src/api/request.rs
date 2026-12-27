@@ -12,6 +12,7 @@ use crate::json::{
     InvalidParameter, Limits, Members, ObjectWriter, TooLong, read_message, write_message,
 };
 use crate::machine::LateAnswer;
+use crate::machine::PauseReasons;
 use crate::save::SavedMoment;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -28,7 +29,13 @@ const METHODS: [(&str, Question); 13] = [
     ("GetStatus", Question::Status),
     ("Subscribe", Question::Subscribe { after: None }),
     ("Pause", Question::Pause { timeout: TIMEOUT }),
-    ("Resume", Question::Resume { timeout: TIMEOUT }),
+    (
+        "Resume",
+        Question::Resume {
+            reasons: PauseReasons::OPERATOR,
+            timeout: TIMEOUT,
+        },
+    ),
     ("PressPowerButton", Question::PressPowerButton),
     ("Reset", Question::Reset),
     (
@@ -59,7 +66,8 @@ const METHODS: [(&str, Question); 13] = [
 
 /// What came later than its method. The features of the process have these too, so that a client can
 /// know whether it may use them.
-const ADDITIONS: [&str; 3] = [
+const ADDITIONS: [&str; 4] = [
+    "Resume.disk_error",
     "Terminate.unchanged_since",
     "Job.vm_unchanged",
     "Job.disks_partly_recorded",
@@ -73,9 +81,6 @@ pub const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const TIMEOUTS: std::ops::RangeInclusive<u64> = 1..=600_000;
 /// The longest `request_id`.
 const ID_LENGTH: usize = 64;
-/// Why a VM can be paused, as far as a client can say it. The errors of disks follow (#116).
-const PAUSE_REASONS: [&str; 1] = ["operator"];
-
 /// The interfaces and their definitions.
 const INTERFACES: [(&str, &str); 2] = [
     (SERVICE, include_str!("org.varlink.service.varlink")),
@@ -128,8 +133,9 @@ pub(super) enum Question {
     Pause {
         timeout: Duration,
     },
-    /// Without the reasons, because there is only one that can be meant.
+    /// The VM only runs if it has no other reason to be paused.
     Resume {
+        reasons: PauseReasons,
         timeout: Duration,
     },
     PressPowerButton,
@@ -216,8 +222,8 @@ impl Question {
         match self {
             Self::Capabilities | Self::Status | Self::ListJobs => return Ok(Common::default()),
             Self::Subscribe { after } => *after = parameters.optional("after")?,
-            Self::Resume { timeout } => {
-                take_reasons(parameters)?;
+            Self::Resume { reasons, timeout } => {
+                take_reasons(reasons, parameters)?;
                 take_timeout(timeout, parameters)?;
             }
             Self::Pause { timeout } => take_timeout(timeout, parameters)?,
@@ -282,19 +288,30 @@ fn take_timeout(timeout: &mut Duration, parameters: &mut Members) -> Result<(), 
     Ok(())
 }
 
-/// Checks the reasons that end with a resume. Without any, it is the one of the operator, which is
-/// also the only one.
-fn take_reasons(parameters: &mut Members) -> Result<(), InvalidParameter> {
+/// Takes the reasons that end with a resume.
+fn take_reasons(
+    reasons: &mut PauseReasons,
+    parameters: &mut Members,
+) -> Result<(), InvalidParameter> {
     const NAME: &str = "reasons";
-    let Some(reasons) = parameters.optional::<Vec<String>>(NAME)? else {
+    let Some(names) = parameters.optional::<Vec<String>>(NAME)? else {
         return Ok(());
     };
-    let is_known = |reason: &String| PAUSE_REASONS.contains(&&**reason);
-    let is_repeated = (1..reasons.len()).any(|i| reasons[..i].contains(&reasons[i]));
-    if reasons.is_empty() || is_repeated || !reasons.iter().all(is_known) {
-        return Err(InvalidParameter(NAME.into()));
+    *reasons = PauseReasons::default();
+    for name in &names {
+        let reason = match &**name {
+            "operator" => &mut reasons.operator,
+            "disk_error" => &mut reasons.disk_error,
+            _ => return Err(InvalidParameter(NAME.into())),
+        };
+        if std::mem::replace(reason, true) {
+            return Err(InvalidParameter(NAME.into()));
+        }
     }
-    Ok(())
+    match reasons.is_empty() {
+        true => Err(InvalidParameter(NAME.into())),
+        false => Ok(()),
+    }
 }
 
 fn take_request_id(
@@ -647,7 +664,14 @@ pub(super) fn write_failure(failure: &Failure, summary: &Summary) -> Result<Vec<
     };
     match failure {
         Failure::NotAllowed => {
-            let text = format!("this is not possible while the VM is {}", summary.state);
+            let mut text = format!("this is not possible while the VM is {}", summary.state);
+            // Only a resume without this reason gets here.
+            if summary.pause_reasons == PauseReasons::DISK_ERROR {
+                text.push_str(
+                    " because the host could not write to a disk. Correct the reason on the host, and then \
+                     resume the VM for the reason disk_error, which tivisor resume --retry-disks does",
+                );
+            }
             write("NotAllowed", Retry::AfterChange, &text)
         }
         Failure::Busy(operation) => write_vm_error(

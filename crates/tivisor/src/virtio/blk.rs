@@ -97,6 +97,10 @@ pub enum WriteErrors {
     /// again. The guest only sees that the disk is slow, and its own limit for the time can end.
     #[default]
     Wait,
+    /// As [`Self::Wait`], and a [`Machine`](crate::machine::Machine) also pauses the VM
+    /// ([`PauseReasons::disk_error`](crate::machine::PauseReasons::disk_error)), so that the guest
+    /// does not notice anything. Requests of the disk that were in flight already can still end.
+    Pause,
     /// The guest gets the error. Most file systems then become read-only.
     Report,
 }
@@ -720,7 +724,14 @@ impl DiskIo {
             steps: &steps,
             buffer,
         };
-        let (status, done) = match self.process(request, task) {
+        let result = self.process(request, task);
+        if result.is_ok()
+            && self.disk.0.options.write_errors == WriteErrors::Pause
+            && let Some(failures) = self.failures.get()
+        {
+            failures.disk_works();
+        }
+        let (status, done) = match result {
             Ok(Success::Done(done)) => (Status::Ok, done),
             Ok(Success::NeedsFlush) => return End::NeedsFlush,
             Err(Problem::Interrupted) => return End::PutBack,
@@ -737,7 +748,7 @@ impl DiskIo {
                 let text = format!("cannot {operation} the disk: {error}");
                 if operation == Operation::Write
                     && let Some(cause) = WaitCause::of(&error)
-                    && self.disk.0.options.write_errors == WriteErrors::Wait
+                    && self.disk.0.options.write_errors != WriteErrors::Report
                 {
                     // Before the request goes back, or it would be taken again at once.
                     let mut failed = self.tracker.failed_io();
@@ -746,6 +757,9 @@ impl DiskIo {
                     *failed = Some(FailedIo { since, error });
                     if let Some(failures) = self.failures.get() {
                         failures.report_waiting_disk(text, cause);
+                        if self.disk.0.options.write_errors == WriteErrors::Pause {
+                            failures.pause_for_disk();
+                        }
                     }
                     return End::PutBack;
                 }

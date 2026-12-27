@@ -300,14 +300,17 @@ impl Interruption {
     }
 
     /// The same as [`Self::decide`] after the main thread has panicked. The user knows about the panic already, but not
-    /// what it means for the saved data.
+    /// what it means for the saved data and the disks.
     pub(super) fn decide_panicked(&mut self, messages: &Output) {
         if self.is_restored {
             messages.message(DO_NOT_REPEAT);
         }
         // Whoever has ended the process before has told it already.
-        if self.machine.is_none() && !self.is_over() {
-            self.tell_still_usable(messages);
+        if !self.is_over() {
+            if self.machine.is_none() {
+                self.tell_still_usable(messages);
+            }
+            self.warn_about_waiting_writes(messages);
         }
         self.decide(Outcome::panicked());
     }
@@ -318,12 +321,47 @@ impl Interruption {
     /// given it some time.
     fn terminated(&self) -> (Outcome, String) {
         self.jobs.end(self.boot());
-        let loss = self.jobs.loss(self.boot());
+        let loss = [self.jobs.loss(self.boot()), self.waiting_writes()];
+        let loss = loss
+            .into_iter()
+            .flatten()
+            .reduce(|a, b| format!("{a}; {b}"));
         let text = match &loss {
             Some(loss) => format!("{ENDED_BY_API}\nwarning: data can be lost: {loss}"),
             None => ENDED_BY_API.into(),
         };
         (Outcome::terminated(loss), text)
+    }
+
+    /// Why the end loses writes that the guest still waits for, if there are any
+    /// ([`WriteErrors::Pause`](tivisor::virtio::WriteErrors::Pause)).
+    fn waiting_writes(&self) -> Option<String> {
+        let slots = self.machine.as_ref()?.waiting_writes();
+        #[cfg(test)]
+        let slots = super::defects::end::waiting_disks().unwrap_or(slots);
+        let (disks, list) = match &*slots {
+            [] => return None,
+            [slot] => ("the disk", slot.to_string()),
+            slots => (
+                "the disks",
+                slots
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        };
+        Some(format!(
+            "the host could not write to {disks} in PCI slot {list}, and the guest still waited for that"
+        ))
+    }
+
+    /// Only `Terminate` changes the exit code because of this, but the user always has to know it. A
+    /// guest can turn its power off without waiting for its writes.
+    fn warn_about_waiting_writes(&self, messages: &Output) {
+        if let Some(loss) = self.waiting_writes() {
+            messages.message(&format!("warning: data can be lost: {loss}"));
+        }
     }
 
     /// The number of the VM, as the events have it.
@@ -439,6 +477,7 @@ impl Interruption {
         }
         let end_by = |shared: &mut Self, signal| {
             messages.message(&ended_by(signal));
+            shared.warn_about_waiting_writes(messages);
             shared.decide(Outcome::by_signal(signal));
             true
         };
@@ -476,6 +515,7 @@ impl Interruption {
                     "{} ended the VM, without waiting for the guest",
                     signals::name(first)
                 ));
+                self.warn_about_waiting_writes(messages);
                 self.decide(Outcome::by_signal(first));
                 return true;
             }
@@ -621,6 +661,8 @@ impl Interruption {
             }
             return;
         }
+        // The text of this end has the warning already, together with the one about a save.
+        let has_warned = result == Ok(End::Requested) && self.cause == Some(Cause::Terminate);
         let (outcome, end) = match result {
             Ok(End::PoweredOff) => (Outcome::new(0, EndReason::PoweredOff, None), None),
             // The process ends now, and with it what is left of the VM.
@@ -642,9 +684,7 @@ impl Interruption {
                         Some(Cause::Signal(signal)) => signal,
                         _ => libc::SIGTERM,
                     };
-                    let outcome = Outcome::by_signal(signal);
-                    let end = outcome.message.clone();
-                    (outcome, end)
+                    (Outcome::by_signal(signal), Some(ended_by(signal)))
                 }
             },
             Err(e) if self.has_done_nothing(machine) => {
@@ -677,6 +717,9 @@ impl Interruption {
         }
         if let Some(end) = end {
             messages.message(&end);
+        }
+        if !has_warned {
+            self.warn_about_waiting_writes(messages);
         }
         self.decide(outcome);
     }

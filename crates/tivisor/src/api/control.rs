@@ -447,9 +447,13 @@ impl Answering {
         let result = catch_unwind(AssertUnwindSafe(|| {
             let result = match asked.question {
                 Question::Pause { timeout } => self.operator.pause(timeout),
-                Question::Resume { timeout } => {
-                    let result = self.operator.resume(timeout);
-                    if operation::has_resumed(&result) {
+                Question::Resume { reasons, timeout } => {
+                    let result = self.operator.resume(reasons, timeout);
+                    // If the operator's own reason stays, nobody has said that the VM may continue.
+                    let was_paused_by_operator = before.pause_reasons.operator;
+                    if operation::has_resumed(&result)
+                        && (reasons.operator || !was_paused_by_operator)
+                    {
                         self.operator.jobs().resumed();
                     }
                     result

@@ -1225,7 +1225,7 @@ fn a_slow_receiver_of_events_does_not_hide_that_a_saved_vm_was_interrupted() {
     let is_over = || is_reported.load(SeqCst);
     let limit = Limit::new(TIMEOUT).unless(&is_over);
     let mut operation = Operation::begin(&handle.0, Action::Resume).unwrap();
-    let resumed = operation.resume(&limit);
+    let resumed = operation.resume(PauseReasons::OPERATOR, &limit);
     assert!(is_over(), "{resumed:?}");
     assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
     assert_eq!(handle.result(), None);

@@ -86,6 +86,8 @@ static WAITS_TOO_LONG: AtomicBool = AtomicBool::new(false);
 static FAILURE_TIMEOUT: AtomicU32 = AtomicU32::new(0);
 /// As with `--paused`.
 static BEGINS_PAUSED: AtomicBool = AtomicBool::new(false);
+/// A disk keeps a write that has failed. No guest here can cause one, so only its slot is known.
+static DISK_WAITS: AtomicBool = AtomicBool::new(false);
 static MAIN_WAITS: AtomicBool = AtomicBool::new(false);
 static MAIN_IS_FIRST: AtomicBool = AtomicBool::new(false);
 
@@ -200,6 +202,9 @@ impl PciFunction for Watched {
     fn failed_io(&self) -> Option<Instant> {
         self.0.failed_io()
     }
+    fn retry_failed_io(&self) {
+        self.0.retry_failed_io();
+    }
     fn health(&self) -> Health {
         self.0.health()
     }
@@ -233,6 +238,11 @@ pub(in crate::run) fn save_timeout() -> Option<Duration> {
 pub(in crate::run) fn record_timeout() -> Option<Duration> {
     let gives_up = GIVES_UP_RECORD.load(Ordering::SeqCst);
     gives_up.then_some(Duration::from_millis(100))
+}
+
+/// The slots of the disks that wait, if that is not what the VM tells.
+pub(in crate::run) fn waiting_disks() -> Option<Vec<u8>> {
+    DISK_WAITS.load(Ordering::SeqCst).then(|| vec![2])
 }
 
 pub(super) fn before_report() {
@@ -354,6 +364,11 @@ fn process_that_ends() {
         "BeforeDevicesWithDisk" => Some(&WAITS_BEFORE_DEVICES),
         "InDevice" | "InDeviceWithDisk" => Some(&WAITS_IN_DEVICE),
         "BeginsPaused" | "RestoredAndWaits" => Some(&BEGINS_PAUSED),
+        "DiskWaits" | "RunningAndDiskWaits" => Some(&DISK_WAITS),
+        "EndingAndDiskWaits" => {
+            STOP_BEFORE_REPORT.store(true, Ordering::SeqCst);
+            Some(&DISK_WAITS)
+        }
         "TooLate" => Some(&WAITS_TOO_LONG),
         "TooLateAndMainStops" => {
             STOP_BEFORE_REPORT.store(true, Ordering::SeqCst);
@@ -412,13 +427,13 @@ fn the_disks_stay_locked_as_long_as_anything_can_use_them() {
             path: files.0.join("disk"),
             read_only: false,
         };
-        let error = disk.open(&disk.find().unwrap()).err();
+        let error = disk.open(&disk.find().unwrap(), WriteErrors::Report).err();
         assert_eq!(error.is_some(), is_locked, "{name}: {error:?}");
         drop(process);
         // Another test can start a process at the same moment. Until that has its program, it has a copy
         // of the descriptor from above, with the lock.
         let start = Instant::now();
-        while let Err(e) = disk.open(&disk.find().unwrap()) {
+        while let Err(e) = disk.open(&disk.find().unwrap(), WriteErrors::Report) {
             assert!(start.elapsed() < TIMEOUT, "{name}: {e}");
             thread::sleep(Duration::from_millis(1));
         }
@@ -508,6 +523,7 @@ fn run_process(directory: &Path) -> ! {
         isolation: true,
         ownership: ownership::Arguments::for_test(directory.join(RECORD)),
         failure_timeout: Duration::from_secs(FAILURE_TIMEOUT.load(Ordering::SeqCst).into()),
+        write_errors: WriteErrors::Report,
     });
     process::exit(code.into());
 }
@@ -692,6 +708,10 @@ enum Moment {
     Paused,
     /// The same with a disk that the guest can write to.
     PausedWithDisk,
+    /// The same, and the disk keeps a write that has failed.
+    DiskWaits,
+    /// The same, but the VM is not paused, as after a signal.
+    RunningAndDiskWaits,
     /// The VM waits for somebody who resumes it for the first time. There is such a disk.
     BeginsPaused,
     /// A vCPU does not answer, so a pause waits for it. There is such a disk.
@@ -717,7 +737,9 @@ enum Moment {
     /// The VM has ended, or ends because of the steps. The main thread stops before it tells how, so
     /// only a further signal ends the process.
     Ending,
-    /// The same, but the main thread stops after that.
+    /// The same, and a disk keeps a write that has failed.
+    EndingAndDiskWaits,
+    /// The same as [`Moment::Ending`], but the main thread stops after that.
     Decided,
     /// Like [`Moment::Creating`], but the thread for signals waits before it ends the process, until
     /// the main thread does that.
@@ -772,6 +794,8 @@ impl Moment {
                 | RunningUntilAsked
                 | ResetWithDisk
                 | PausedWithDisk
+                | DiskWaits
+                | RunningAndDiskWaits
                 | BeginsPaused
                 | RestoredAndWaits
                 | Pausing
@@ -808,12 +832,12 @@ enum Step {
     CannotRun,
 }
 use Moment::{
-    BeforeDevicesWithDisk, BeginsPaused, Creating, CreatingAndMainIsFirst, Decided, Ending,
-    EndingAndMainIsFirst, Failed, FailedForASecond, InDevice, InDeviceWithDisk, Paused,
-    PausedWithDisk, Pausing, Prepared, PreparedWithDisk, ResetWithDisk, Resetting, Restored,
-    RestoredAndFailed, RestoredAndWaits, Resuming, Running, RunningUntilAsked, RunningWithDisk,
-    SaveHangs, SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, StoppingForSave,
-    TooLate, TooLateAndMainStops, TurnedOff,
+    BeforeDevicesWithDisk, BeginsPaused, Creating, CreatingAndMainIsFirst, Decided, DiskWaits,
+    Ending, EndingAndDiskWaits, EndingAndMainIsFirst, Failed, FailedForASecond, InDevice,
+    InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared, PreparedWithDisk, ResetWithDisk,
+    Resetting, Restored, RestoredAndFailed, RestoredAndWaits, Resuming, Running,
+    RunningAndDiskWaits, RunningUntilAsked, RunningWithDisk, SaveHangs, SaveHangsAndNobodyGivesUp,
+    Saving, SavingPaused, SavingWithDisk, StoppingForSave, TooLate, TooLateAndMainStops, TurnedOff,
 };
 use Step::{
     CancelJob, CannotRun, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel,
@@ -1013,6 +1037,75 @@ const CASES: &[Case] = &[
         0,
         "main",
         &[BY_API],
+    ),
+    // The guest still waits for the write, so whoever ends the VM has to know that it is lost.
+    case(
+        DiskWaits,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM, WRITE_WAITS],
+    ),
+    case(
+        DiskWaits,
+        Waits,
+        &[Signal(INT, None)],
+        130,
+        "main",
+        &[BY_INT, WRITE_WAITS],
+    ),
+    case(
+        DiskWaits,
+        Waits,
+        &[Terminate(PAUSED_AND_ENDING)],
+        5,
+        "main",
+        &[BY_API, WRITE_WAITS],
+    ),
+    // A guest does not have to wait for its writes. That is no error, but the user has to know it.
+    case(DiskWaits, TurnsOff, &[], 0, "main", &[WRITE_WAITS]),
+    case(
+        DiskWaits,
+        PanicsVcpu,
+        &[],
+        3,
+        "main",
+        &[FAILED, WRITE_WAITS],
+    ),
+    case(
+        DiskWaits,
+        PanicsMain,
+        &[],
+        3,
+        "main",
+        &[RESTARTS, MAIN_PANICKED, WRITE_WAITS],
+    ),
+    // The guest cannot turn its power off if it needs the disk for that.
+    case(
+        RunningAndDiskWaits,
+        Waits,
+        &[Signal(TERM, Some(SHUTTING_DOWN)), Signal(INT, None)],
+        143,
+        "signals",
+        &["SIGTERM: waiting up to ", WITHOUT_GUEST, WRITE_WAITS],
+    ),
+    case(
+        EndingAndDiskWaits,
+        Waits,
+        &[Signal(TERM, Some(ENDED)), Signal(INT, None)],
+        143,
+        "signals",
+        &[BY_TERM, WRITE_WAITS],
+    ),
+    // The warning has both reasons.
+    case(
+        DiskWaits,
+        Waits,
+        &[Save("failed"), Terminate(PAUSED_AND_ENDING)],
+        5,
+        "main",
+        &[NOT_SAVED, BY_API, AFTER_FAILURE],
     ),
     // It has not even begun.
     case(
@@ -1596,6 +1689,8 @@ const LOSS: &str = "warning: data can be lost: ";
 const IN_SAVE: &str =
     "warning: data can be lost: it ended during a save, so the files of that are not usable";
 const AFTER_FAILURE: &str = "warning: data can be lost: the last save has failed, ";
+const WRITE_WAITS: &str = "warning: data can be lost: the host could not write to the disk in PCI \
+                           slot 2, and the guest still waited for that";
 const NOT_SAVED: &str = "warning: the VM was not saved: ";
 const SHORT_WAIT: &str = "test: the patience for the output is 1s";
 const LONG_WAIT: &str = "test: the patience for the output is 10s";
@@ -1903,7 +1998,10 @@ impl Case {
     /// The main thread never writes how the VM has ended, or something of the VM is left for ever.
     fn never_stops(&self) -> bool {
         self.moment.save_hangs()
-            || matches!(self.moment, Ending | TooLateAndMainStops)
+            || matches!(
+                self.moment,
+                Ending | EndingAndDiskWaits | TooLateAndMainStops
+            )
             || matches!(
                 self.guest,
                 Blocks | PanicsMainAndStops | RestoredPanicsMainAndStops
@@ -2006,7 +2104,7 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         // They end by themselves.
         _ if case.steps.is_empty() => {}
         (Resetting, _) | (_, PanicsMainAndStops | RestoredPanicsMainAndStops) => wait_for_mark(),
-        (Paused | PausedWithDisk, _) => {
+        (Paused | PausedWithDisk | DiskWaits, _) => {
             wait_for_status(&socket, r#""state":"running""#);
             let reply = ask(&socket, PAUSE).unwrap();
             assert!(reply.contains(r#""state":"paused""#), "{name}: {reply}");
@@ -2068,11 +2166,11 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
             let saving = r#""state":"paused","activity":"saving""#;
             wait_for_status(&socket, saving);
         }
-        (Ending | Decided | EndingAndMainIsFirst, Waits) => {
+        (Ending | EndingAndDiskWaits | Decided | EndingAndMainIsFirst, Waits) => {
             wait_for_status(&socket, r#""state":"running""#);
             must_stop = true;
         }
-        (Ending | Decided | EndingAndMainIsFirst, guest) => {
+        (Ending | EndingAndDiskWaits | Decided | EndingAndMainIsFirst, guest) => {
             if guest == PanicsVcpu {
                 // The panic has its own.
                 wait_for_mark();
@@ -2082,7 +2180,7 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         (Prepared | PreparedWithDisk | BeforeDevicesWithDisk | InDevice | InDeviceWithDisk, _) => {
             wait_for_mark()
         }
-        (RunningWithDisk | RunningUntilAsked, _) => wait_for_guest(&socket),
+        (RunningWithDisk | RunningAndDiskWaits | RunningUntilAsked, _) => wait_for_guest(&socket),
         (BeginsPaused, _) => {
             wait_for_status(&socket, r#""state":"paused","pause_reasons":["operator"]"#);
         }

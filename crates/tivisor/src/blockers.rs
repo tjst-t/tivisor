@@ -138,7 +138,9 @@ impl Code {
             Self::TpmCommandNotFinished => "a command of the TPM takes too long",
             Self::OwnershipRecordUnavailable => "the record of who may run the VM is not readable",
             Self::HandoverUnknown => "it is not known which host may run the VM",
-            Self::FailedIoHeld => "it keeps requests that have failed, until the VM is resumed",
+            Self::FailedIoHeld => {
+                "it keeps writes that have failed, until it tries them again (tivisor resume --retry-disks)"
+            }
             Self::TpmFault => "the TPM has failed",
             Self::UefiVarsFault => "the UEFI variables have failed",
             Self::VmFailed => "the VM has failed",

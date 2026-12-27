@@ -9,11 +9,12 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::status::{one_line, reset_reason};
+use super::status::{one_line, reason_names, reset_reason};
 use crate::bars::BarId;
 use crate::config_space::{Bar, BarKind};
 use crate::control::Event;
 use crate::json::{TooLong, ValueWriter, write_message};
+use crate::machine::PauseReasons;
 use crate::virtio::Signal;
 
 /// How many events are kept, and how much memory they can need. The oldest ones have to go if there
@@ -27,7 +28,6 @@ const MESSAGE: usize = 1024;
 const FAILURE: usize = 4096;
 
 const WARNING: &str = "warning";
-const OPERATOR: &[&str] = &["operator"];
 
 /// The longest text that follows the events in a reply.
 const RESERVE: usize = "],\"missed\":false,\"next\":9007199254740991},\"continues\":true}\0".len();
@@ -67,7 +67,7 @@ impl Content {
             ..Self::default()
         };
         let pausing = |kind, reasons| Self {
-            pause_reasons: Some(reasons),
+            pause_reasons: Some(reason_names(reasons)),
             ..new(kind)
         };
         let of_device = |kind, slot: &u8, error: Option<&String>| Self {
@@ -83,10 +83,12 @@ impl Content {
         };
         // Without a pattern for all others, so that nobody forgets a new one.
         Some(match event {
-            Event::Started { paused: true, .. } => pausing("started", OPERATOR),
-            Event::Started { paused: false, .. } => pausing("started", &[]),
-            Event::Paused => pausing("paused", OPERATOR),
-            Event::Resumed => pausing("resumed", &[]),
+            Event::Started { paused: true, .. } => pausing("started", PauseReasons::OPERATOR),
+            Event::Started { paused: false, .. } => pausing("started", PauseReasons::default()),
+            Event::Paused => pausing("paused", PauseReasons::OPERATOR),
+            Event::PausedForDisk => pausing("paused", PauseReasons::DISK_ERROR),
+            Event::PauseReasonsChanged(reasons) => pausing("pause_reasons_changed", *reasons),
+            Event::Resumed => pausing("resumed", PauseReasons::default()),
             // `Started` follows, and whoever has started the process knows that it restores a VM.
             Event::Restored(_) => return None,
             // Nobody could use it: no command takes a value, and the status does not have it.

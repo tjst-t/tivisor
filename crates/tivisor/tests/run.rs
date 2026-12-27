@@ -10,7 +10,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::ptr;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -21,16 +22,21 @@ mod common;
 mod long_request;
 #[path = "common/boot.rs"]
 mod boot;
+#[path = "common/descriptors.rs"]
+mod descriptors;
 #[path = "common/directory.rs"]
 mod directory;
 #[path = "common/efi.rs"]
 mod efi;
+#[path = "common/failing_writes.rs"]
+mod failing_writes;
 #[path = "common/stuck.rs"]
 mod stuck;
 #[path = "common/wait.rs"]
 mod wait;
 use boot::{bzimage, cpio, elf, kernel, program_output, restart_on_button};
 use directory::Directory;
+use failing_writes::Writes;
 
 /// Only for something that has gone wrong. On a busy host, a boot of Linux can take minutes.
 const TIMEOUT: Duration = Duration::from_secs(600);
@@ -588,9 +594,9 @@ fn on_a_terminal(kernel: &Path) -> Vec<u8> {
         libc::openpty(
             &mut ours,
             &mut theirs,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
         )
     };
     assert_eq!(result, 0);
@@ -1999,25 +2005,31 @@ fn disk_directory() -> Directory {
 
 /// Creates a disk with a file system that contains only this program and `/dev`.
 fn root_disk(files: &Directory, init: &[u8]) -> PathBuf {
+    let disk = files.0.join("root");
+    create_root_disk(files, init, &disk, &[], "32M");
+    disk
+}
+
+fn create_root_disk(files: &Directory, init: &[u8], disk: &Path, options: &[&str], size: &str) {
     let content = files.0.join("content");
     fs::create_dir_all(content.join("dev")).unwrap();
     let program = files.file("content/init", &elf(init));
     fs::set_permissions(program, fs::Permissions::from_mode(0o755)).unwrap();
-    let disk = files.0.join("root");
     // Not every user has the second directory in the path.
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut path = path.into_vec();
     path.extend(b":/usr/sbin:/sbin");
     let result = Command::new("mke2fs")
         .env("PATH", OsString::from_vec(path))
-        .args(["-q", "-t", "ext4", "-d"])
-        .args([&content, &disk])
-        .arg("32M")
+        .args(["-q", "-t", "ext4"])
+        .args(options)
+        .arg("-d")
+        .args([&content, disk])
+        .arg(size)
         .output()
         .unwrap_or_else(|e| panic!("cannot run mke2fs, of the package e2fsprogs: {e}"));
     let errors = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{errors}");
-    disk
 }
 
 fn boot_disk(files: &Directory, disk: &Path) -> Command {
@@ -2102,6 +2114,172 @@ fn flushed_records_survive_the_end_of_the_process() {
             .filter(|l| l.len() == 7 && l.starts_with("n="))
             .count();
         expected = found + new;
+    }
+}
+
+/// A directory on a file system that a test may fill. `scripts/test-on-kernel.sh` creates one for
+/// this test only. Nobody else may use it, because all others get errors too.
+const SMALL_DIRECTORY: &str = "TIVISOR_SMALL_DIRECTORY";
+/// The largest file system that a test fills, in case of a mistake.
+const SMALL: u64 = 64 << 20;
+
+/// Takes the space that is left.
+fn fill(path: &Path) {
+    let mut file = fs::File::create(path).unwrap();
+    let error = loop {
+        if let Err(e) = file.write_all(&[1; 4096]) {
+            break e;
+        }
+        assert!(file.metadata().unwrap().len() <= SMALL, "it is not small");
+    };
+    assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+}
+
+#[test]
+fn linux_does_not_notice_that_the_host_had_no_space() {
+    let Some(small) = std::env::var_os(SMALL_DIRECTORY) else {
+        println!("NOT TESTED, {SMALL_DIRECTORY} is not set, see scripts/test-on-kernel.sh");
+        return;
+    };
+    let small = Directory::new_in(Path::new(&small));
+    check_failing_disk(&small, true);
+}
+
+/// The same with errors that do not come from the host, which can also be others.
+#[test]
+fn linux_does_not_notice_that_the_host_could_not_write() {
+    check_failing_disk(&disk_directory(), false);
+}
+
+/// Linux writes until the host cannot do that any more. It does not get an error, and nothing is
+/// lost, whether the VM continues or ends. The disk is in the given directory, whose file system is
+/// small if the test should fill it.
+fn check_failing_disk(directory: &Directory, is_small: bool) {
+    let ballast = directory.0.join("ballast");
+    let files = &disk_directory();
+    let disk = directory.0.join("root");
+    // A small journal, so that the disk itself fits.
+    create_root_disk(
+        files,
+        record_init(),
+        &disk,
+        &["-b", "1024", "-J", "size=1"],
+        "16M",
+    );
+    let socket = files.0.join("api");
+    let client = |arguments: &[&str]| {
+        let output = tivisor(arguments)
+            .arg("--api")
+            .arg(&socket)
+            .output()
+            .unwrap();
+        let [text, errors] = [output.stdout, output.stderr].map(|t| String::from_utf8(t).unwrap());
+        println!("{arguments:?}: {:?}\n{text}{errors}", output.status);
+        (output.status.code(), text, errors)
+    };
+    let mut expected = 0;
+    // The error of the writes, how the run ends, and with which exit code.
+    for (error, end, code) in [
+        (libc::ENOSPC, "terminate", 0),
+        (libc::EDQUOT, "terminate", 5),
+        (libc::EIO, "signal", 143),
+        (libc::ENOSPC, "terminate", 0),
+    ] {
+        let mut command = boot_disk(files, &disk);
+        command
+            .args(["--write-errors", "pause", "--api"])
+            .arg(&socket);
+        let writes = (!is_small).then(|| Writes::of(&mut command));
+        let mut process = Process::start(&mut command);
+        if let Some(writes) = &writes {
+            writes.watch();
+        }
+        let output = process.0.stdout.take().unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let printed = Arc::clone(&lines);
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(output).split(b'\n') {
+                let line = String::from_utf8_lossy(&line.unwrap())
+                    .trim_end()
+                    .to_owned();
+                printed.lock().unwrap().push(line);
+            }
+        });
+        let records = || {
+            let lines = lines.lock().unwrap();
+            let is_record = |l: &&String| l.len() == 7 && l.starts_with("n=");
+            let begin = lines.iter().position(|line| line == "begin")?;
+            let [found, new] = [&lines[..begin], &lines[begin..]];
+            let count = |lines: &[String]| lines.iter().filter(is_record).count();
+            Some((count(found), count(new)))
+        };
+        wait_until("the guest writes", || {
+            records().is_some_and(|(_, new)| new >= 20)
+        });
+        // What the guest saw as written in the last run is there.
+        let (found, _) = records().unwrap();
+        assert!(found >= expected, "{found} of {expected}");
+
+        match &writes {
+            Some(writes) => writes.fail(error),
+            None => fill(&ballast),
+        }
+        let is_paused = || {
+            let (_, status, _) = client(&["status", "--json"]);
+            status.contains(r#""state":"paused","pause_reasons":["disk_error"]"#)
+        };
+        wait_until("the disk pauses the VM", is_paused);
+        thread::sleep(Duration::from_millis(500));
+        let before = lines.lock().unwrap().len();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(lines.lock().unwrap().len(), before, "the guest runs");
+        let (retried, _, errors) = client(&["resume", "--retry-disks"]);
+        assert_eq!(retried, Some(3), "{errors}");
+        assert!(
+            errors.contains("could again not write to a disk"),
+            "{errors}"
+        );
+        assert!(is_paused());
+        let (plain, _, errors) = client(&["resume"]);
+        assert_eq!(plain, Some(1));
+        assert!(errors.contains("tivisor resume --retry-disks"), "{errors}");
+
+        match &writes {
+            Some(writes) => writes.work(),
+            None => fs::remove_file(&ballast).unwrap(),
+        }
+        // It does not continue by itself.
+        assert!(is_paused());
+        if code == 0 {
+            let (_, new) = records().unwrap();
+            let resumed = client(&["resume", "--retry-disks"]);
+            assert_eq!(resumed, (Some(0), String::new(), String::new()));
+            wait_until("the guest writes again", || {
+                records().unwrap().1 >= new + 50
+            });
+        }
+        match end {
+            "terminate" => assert_eq!(client(&["terminate"]).0, Some(0)),
+            _ => process.signal(libc::SIGTERM),
+        }
+        let mut errors = String::new();
+        let mut stderr = process.0.stderr.take().unwrap();
+        stderr.read_to_string(&mut errors).unwrap();
+        assert_eq!(process.wait().code(), Some(code), "{errors}");
+        join(reader);
+        let is_warned =
+            errors.contains("data can be lost: the host could not write to the disk in PCI slot");
+        assert_eq!(is_warned, code != 0, "{errors}");
+        assert!(
+            errors.contains("the VM is paused, and its guest notices nothing"),
+            "{errors}"
+        );
+        let (found, new) = records().unwrap();
+        expected = found + new;
+        let output = lines.lock().unwrap().join("\n");
+        for problem in ["I/O error", "EXT4-fs error", "Kernel panic"] {
+            assert!(!output.contains(problem), "{output}");
+        }
     }
 }
 

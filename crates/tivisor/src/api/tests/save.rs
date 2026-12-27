@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::Mutex;
 
-use super::operations::{Gate, Model, ask, error_of, machine, saved, with_id};
+use super::operations::{Gate, Model, ask, error_of, machine, paused_by, saved, with_id};
 use super::vm::{asked, at, read, text};
 use super::*;
 use crate::api::Status;
@@ -17,7 +17,7 @@ use crate::api::request::{Asked, Question, SAVE_TIMEOUT};
 use crate::blockers::{Blocker, Code};
 use crate::devices::{NotStopped, Unfinished};
 use crate::json::Value;
-use crate::machine::{Activity, LateAnswer, OperationError, VmState};
+use crate::machine::{Activity, LateAnswer, OperationError, PauseReasons, VmState};
 use crate::pci::{PartlyRecorded, RecordedContent};
 use crate::save::{SaveError, Saved, SavedMoment, Success};
 use crate::saved::SavedId;
@@ -524,12 +524,43 @@ fn only_a_success_or_a_resume_makes_up_for_a_save_that_has_failed() {
     *model.status.lock().unwrap() = machine(VmState::Paused, None);
     let resume = with_id(
         Question::Resume {
+            reasons: PauseReasons::OPERATOR,
             timeout: SAVE_TIMEOUT,
         },
         "resume",
     );
     assert_eq!(error_of(resume.question, &ask(&answering, &resume)), None);
     assert_eq!(model.jobs.loss(0), None);
+}
+
+/// While the operator's own pause stays, a resume for the disks does not mean that the operator does
+/// not want the save any more.
+#[test]
+fn a_resume_for_the_disks_only_makes_up_for_a_failed_save_if_nobody_else_has_paused() {
+    let [operator, disk_error] = [PauseReasons::OPERATOR, PauseReasons::DISK_ERROR];
+    let both = PauseReasons {
+        operator: true,
+        disk_error: true,
+    };
+    for (now, reasons, is_loss) in [
+        (both, disk_error, true),
+        (both, operator, false),
+        (both, both, false),
+        (disk_error, disk_error, false),
+    ] {
+        let (model, answering) = running_vm();
+        *model.save.lock().unwrap() =
+            Box::new(|_, _, _| Err(SaveError::Ram(RamFileError::Canceled)));
+        let asked = with_two(SAVE, "save");
+        assert_eq!(error(&answering, &asked, two_files()), None);
+        assert!(model.jobs.loss(0).is_some());
+        *model.status.lock().unwrap() = paused_by(now, VmState::Paused, None);
+        let timeout = SAVE_TIMEOUT;
+        let resume = with_id(Question::Resume { reasons, timeout }, "resume");
+        assert_eq!(error_of(resume.question, &ask(&answering, &resume)), None);
+        let name = format!("{now:?} {reasons:?}");
+        assert_eq!(model.jobs.loss(0).is_some(), is_loss, "{name}");
+    }
 }
 
 /// The client can end it, and only sees the result later.

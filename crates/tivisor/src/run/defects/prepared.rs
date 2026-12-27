@@ -10,7 +10,8 @@ use tivisor::clock::GuestTime;
 use tivisor::config_space::{ConfigSpace, Decoding, Identity};
 use tivisor::linux::Kernel;
 use tivisor::machine::{
-    Activity, ChangedSinceSave, End, OperationError, PowerButtonError, SavedVm, VmState,
+    Activity, ChangedSinceSave, End, OperationError, PauseReasons, PowerButtonError, SavedVm,
+    VmState,
 };
 use tivisor::pci::{
     DeviceNotRestored, DeviceNotSaved, DeviceState, IoCompletion, PciFunction, Saveable,
@@ -347,7 +348,7 @@ fn a_saved_vm_only_ends_on_a_condition_if_it_has_not_continued() {
         let expected = match continues {
             false => Ok(()),
             true => {
-                source.resume(TIMEOUT).unwrap();
+                source.resume(PauseReasons::OPERATOR, TIMEOUT).unwrap();
                 source.pause(TIMEOUT).unwrap();
                 assert_eq!(source.terminate(Some(moment)), Err(ChangedSinceSave));
                 assert!(!lock(&interruption).was_asked());

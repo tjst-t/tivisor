@@ -33,7 +33,7 @@ impl DiskArgument {
     }
 
     /// Opens the disk. The error is a message for the user.
-    pub fn open(&self, file: &ArgumentFile) -> Result<Disk, String> {
+    pub fn open(&self, file: &ArgumentFile, write_errors: WriteErrors) -> Result<Disk, String> {
         let failed = |e: &dyn std::fmt::Display| self.failed(e);
         let file = open(file, self.read_only).map_err(|e| match e.raw_os_error() {
             Some(libc::EINVAL) => failed(&format!(
@@ -54,8 +54,7 @@ impl DiskArgument {
         })?;
         let options = DiskOptions {
             read_only: self.read_only,
-            // Nobody could let the VM continue.
-            write_errors: WriteErrors::Report,
+            write_errors,
             ..DiskOptions::default()
         };
         Disk::new(file.into(), options).map_err(|e| match e {

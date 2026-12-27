@@ -132,6 +132,11 @@ machine_code!(
     "jmp 8b",
 );
 
+/// The guest for the tests of other files.
+pub(super) fn writes_and_flushes() -> &'static [u8] {
+    write_and_flush()
+}
+
 /// What the test sees of the VMs of a machine.
 #[derive(Clone, Default)]
 struct View {
@@ -678,6 +683,38 @@ fn a_disk_that_waits_for_the_operator_prevents_a_save() {
     });
     running.wait_for("D");
     files.save(&running.handle, TIMEOUT).unwrap();
+    running.end();
+}
+
+/// A disk pauses a restored VM like any other, also with requests from before the save.
+#[test]
+fn a_disk_pauses_a_restored_vm() {
+    let host = FakeHost::new(DIRECT);
+    let (running, files) = save_during_writes(&host);
+    running.end();
+    host.lock().full = true;
+    let disk = host.disk(DiskOptions {
+        write_errors: WriteErrors::Pause,
+        ..options()
+    });
+    let (config, view) = with_disk(&host, &disk);
+    let running = Running::with(files.restore(config).unwrap(), view, Point::Begun, |_| {});
+    let reasons = || running.handle.status().pause_reasons;
+    wait_until("the disk pauses the VM", || {
+        reasons() == PauseReasons::DISK_ERROR
+    });
+    assert_eq!(running.handle.state(), VmState::Paused);
+    assert_eq!(running.handle.waiting_writes(), [SLOT]);
+    assert_eq!(running.view.text.len(), 0);
+    host.lock().full = false;
+    wait_until("the guest has all results", || {
+        // Some writes can still fail with the old error, and pause the VM again.
+        let _ = running
+            .handle
+            .resume_from(PauseReasons::DISK_ERROR, TIMEOUT);
+        running.view.text.len() > 0
+    });
+    running.wait_for("D");
     running.end();
 }
 

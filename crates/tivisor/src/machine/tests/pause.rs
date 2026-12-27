@@ -174,7 +174,7 @@ pub(super) struct Choice {
     /// When the guest may reset the VM again. `None` if it must not.
     pub(super) next_reset: Mutex<Option<Instant>>,
     /// The guest turns the power off.
-    power_off: AtomicBool,
+    pub(super) power_off: AtomicBool,
     /// While a test has this, no other VM can be created.
     pub(super) creation: Mutex<()>,
 }
@@ -1208,7 +1208,7 @@ fn an_operation_has_no_effect_on_a_vm_that_was_started_later() {
         let limit = Limit::new(TIMEOUT);
         let result = match action {
             Action::Pause => operation.pause(&limit),
-            _ => operation.resume(&limit),
+            _ => operation.resume(PauseReasons::OPERATOR, &limit),
         };
         assert_eq!(result, Err(OperationError::Ended), "{action:?}");
         drop(operation);

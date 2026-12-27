@@ -27,7 +27,7 @@ use crate::devices::{Devices, Health};
 use crate::ending::{END_TIMEOUT, Ending};
 use crate::firmware::{AttachedFirmware, Firmware};
 use crate::host::Host;
-use crate::host_work::UnfinishedIo;
+use crate::host_work::{PausingDisks, UnfinishedIo};
 use crate::limit::Limit;
 use crate::linux::{self, BootError, Kernel};
 use crate::pci::PciRoot;
@@ -48,18 +48,23 @@ use crate::vcpu_threads::{
 use crate::vm::{self, RamAllocation, RamStatus, Vm, VmBuilder, VmError, VmWatch, kvm_error};
 use crate::vmgenid::{self, GenerationId};
 
+mod disk_pause;
 mod restore;
 mod save;
 mod state;
 
 pub use restore::SavedVm;
-pub use state::{Action, VmState};
+pub use state::{Action, PauseReasons, VmState};
 
 /// How long the rest of a VM may take to disappear before the next one starts: I/O that is
 /// in flight, and threads that drop their references late (S-R1, D-37).
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the threads that are left of a failed VM are asked again to end.
 const FAILED_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long a resume waits for the disks that try their requests again, and how often it looks.
+const DISK_ANSWER: Duration = Duration::from_secs(1);
+const DISK_LOOK: Duration = Duration::from_millis(5);
 
 /// Why a device could not be added.
 pub type DeviceError = Box<dyn Error + Send + Sync>;
@@ -501,7 +506,7 @@ pub enum Activity {
     Ending,
     /// The last VM has ended, and the next one has not started.
     Resetting,
-    /// [`MachineHandle::pause`] is not finished.
+    /// [`MachineHandle::pause`], or a pause because of a disk, is not finished.
     Pausing,
     /// [`MachineHandle::resume`] is not finished.
     Resuming,
@@ -515,6 +520,8 @@ pub enum Activity {
 pub struct MachineStatus {
     /// As [`MachineHandle::state`] returns it.
     pub state: VmState,
+    /// Why it is paused. Empty in every other state than [`VmState::Paused`].
+    pub pause_reasons: PauseReasons,
     /// Whether a guest was ever started. Until then, [`Self::state`] can be
     /// [`VmState::Running`] although the first VM is not complete yet.
     pub has_started: bool,
@@ -740,6 +747,7 @@ impl Drop for KeptStop {
 struct Progress {
     ending: Arc<Ending>,
     failures: Arc<Failures>,
+    disks: PausingDisks,
 }
 
 impl Progress {
@@ -803,6 +811,10 @@ struct State {
     /// How often the operator has asked for a reset. This cancels a save.
     resets: u64,
     hold: Hold,
+    /// The same for a disk that keeps a failed write (`disk_pause`). It belongs to one VM.
+    disk_hold: Hold,
+    /// [`Self::waiting_disks`] when it was decided that the VM ends, or when it had ended by itself.
+    disks_at_end: Vec<u8>,
     /// The [`Operation`], if there is one.
     operating: Option<Operating>,
     /// See [`MachineHandle::cancel_operations`].
@@ -895,6 +907,8 @@ impl State {
     /// phase, so that nobody waits for a VM with the wrong number.
     fn begin_reset(&mut self, reason: ResetReason) {
         self.phase = Phase::Starting;
+        // The requests are gone with the disks of the last VM.
+        self.disk_hold = Hold::No;
         self.progress = None;
         self.statistics.count += 1;
         self.statistics.last = Some(reason);
@@ -949,7 +963,11 @@ impl State {
         if matches!(self.phase, Phase::Starting) && self.statistics.count > 0 {
             return Some(Activity::Resetting);
         }
-        match self.operating.as_ref()?.action {
+        let Some(operating) = &self.operating else {
+            let is_pausing = self.disk_hold == Hold::Wanted && self.vm_state() == VmState::Running;
+            return is_pausing.then_some(Activity::Pausing);
+        };
+        match operating.action {
             Action::Pause => Some(Activity::Pausing),
             Action::Resume => Some(Activity::Resuming),
             Action::Save => Some(Activity::Saving),
@@ -959,13 +977,21 @@ impl State {
     }
 
     fn vm_state(&self) -> VmState {
-        match (&self.phase, self.hold) {
-            (Phase::Created, _) => VmState::NotStarted,
-            (Phase::Finished, _) => VmState::Ended,
-            (Phase::Failed { .. }, _) => VmState::Failed,
-            (Phase::Prepared { .. }, _) => VmState::Prepared,
-            (_, Hold::Complete) => VmState::Paused,
-            (_, Hold::No | Hold::Wanted) => VmState::Running,
+        match &self.phase {
+            Phase::Created => VmState::NotStarted,
+            Phase::Finished => VmState::Ended,
+            Phase::Failed { .. } => VmState::Failed,
+            Phase::Prepared { .. } => VmState::Prepared,
+            _ if self.pause_reasons().is_empty() => VmState::Running,
+            _ => VmState::Paused,
+        }
+    }
+
+    /// Why the vCPUs are paused. A pause that is not complete does not count.
+    fn pause_reasons(&self) -> PauseReasons {
+        PauseReasons {
+            operator: self.hold == Hold::Complete,
+            disk_error: self.disk_hold == Hold::Complete,
         }
     }
 
@@ -1027,6 +1053,8 @@ impl Shared {
                 reset: false,
                 resets: 0,
                 hold: Hold::No,
+                disk_hold: Hold::No,
+                disks_at_end: Vec::new(),
                 operating: None,
                 cancels_operations: false,
                 stops: 0,
@@ -1072,6 +1100,7 @@ impl Shared {
         if !state.end {
             // Before the vCPUs end, because this looks at them.
             state.unchanged_at_end = state.unchanged_since();
+            state.disks_at_end = state.waiting_disks();
             state.end = true;
         }
         if let Some(vcpus) = state.announced_vcpus() {
@@ -1130,8 +1159,13 @@ impl Shared {
             } => (threads.clone(), Some(source.devices.clone())),
             _ => (Vec::new(), None),
         };
+        let vm_state = state.vm_state();
         let status = MachineStatus {
-            state: state.vm_state(),
+            state: vm_state,
+            pause_reasons: match vm_state {
+                VmState::Paused => state.pause_reasons(),
+                _ => PauseReasons::default(),
+            },
             has_started: state.started || matches!(state.phase, Phase::Running { .. }),
             activity: state.activity(),
             boot: state.statistics.count,
@@ -1326,9 +1360,9 @@ impl Error for OperationError {}
 
 /// The right to pause, resume and save the VM, which only one thread has at a time.
 ///
-/// Dropping this gives the right back. If the VM is not completely paused then, whatever the
-/// reason is, the vCPUs run again. This is decided under one lock, so a pause that has failed
-/// leaves nothing behind for the next VM or the next operation.
+/// Dropping this gives the right back. If this has not paused the VM completely then, whatever the
+/// reason is, the vCPUs run again, unless a disk has paused them. This is decided under one lock, so
+/// a pause that has failed leaves nothing behind for the next VM or the next operation.
 struct Operation<'a> {
     shared: &'a Shared,
     /// [`State::runs`] when the operation began. Afterwards, the machine can end and start
@@ -1346,9 +1380,8 @@ impl Drop for Operation<'_> {
         let mut state = self.shared.lock();
         if state.hold != Hold::Complete {
             state.hold = Hold::No;
-            // This has no effect on a VM that runs or ends.
             if let Some(vcpus) = state.announced_vcpus().cloned() {
-                state.run_vcpus(&vcpus);
+                state.continue_if_allowed(&vcpus);
             }
         }
         state.operating = None;
@@ -1370,7 +1403,8 @@ impl<'a> Operation<'a> {
         if exists && state.operating.is_some() {
             return Err(OperationError::Busy);
         }
-        if !now.allows(action) {
+        let is_paused_by_disk = now == VmState::Paused && !state.pause_reasons().operator;
+        if !now.allows(action) && !(action == Action::Pause && is_paused_by_disk) {
             return Err(OperationError::NotAllowed(now));
         }
         state.operating = Some(Operating {
@@ -1507,7 +1541,7 @@ impl<'a> Operation<'a> {
                     if let Some(operating) = &mut state.operating {
                         operating.lets_guest_run = operating.action == Action::Save;
                     }
-                    vcpus.send_event(Event::Paused);
+                    vcpus.send_event(Event::PauseReasonsChanged(state.pause_reasons()));
                     drop(state);
                     #[cfg(test)]
                     tests::hook::reach(tests::hook::Point::PauseDone);
@@ -1525,10 +1559,23 @@ impl<'a> Operation<'a> {
     ///
     /// Needs the operation alone, so nobody can still have a proof that the vCPUs are paused
     /// ([`Self::paused`]).
-    fn resume(&mut self, limit: &Limit<'_>) -> Result<(), OperationError> {
+    ///
+    /// This only removes these reasons for the pause. If there is another one, no vCPU runs, and
+    /// this does not wait for them.
+    fn resume(
+        &mut self,
+        mut reasons: PauseReasons,
+        limit: &Limit<'_>,
+    ) -> Result<(), OperationError> {
         let mut state = self.shared.lock();
         self.check(&state)?;
         let is_prepared = matches!(state.phase, Phase::Prepared { .. });
+        if is_prepared {
+            // It is not paused, so there is only one thing that this can mean.
+            reasons = PauseReasons::OPERATOR;
+        } else if !reasons.overlaps(state.pause_reasons()) {
+            return Err(OperationError::NotAllowed(state.vm_state()));
+        }
         if let Phase::Prepared { continues } = &mut state.phase {
             *continues = true;
             self.can_be_canceled = false;
@@ -1567,7 +1614,7 @@ impl<'a> Operation<'a> {
                 result => result?,
             };
             let stopped = match &mut state.phase {
-                Phase::Running { stopped, .. } => stopped.0.take(),
+                Phase::Running { stopped, .. } if reasons.operator => stopped.0.take(),
                 _ => None,
             };
             if stopped.is_none() {
@@ -1584,17 +1631,42 @@ impl<'a> Operation<'a> {
             drop(state);
             drop(stopped);
         };
-        state.hold = Hold::No;
-        state.run_vcpus(&vcpus);
+        if reasons.operator {
+            state.hold = Hold::No;
+        }
+        let tried = state.progress.as_ref().map(|p| p.disks.clone());
+        let mut disks = None;
+        if reasons.disk_error {
+            state.disk_hold = Hold::No;
+            if let Phase::Running { source, .. } = &state.phase {
+                disks = source.devices.root().ok().flatten();
+            }
+        }
+        state.continue_if_allowed(&vcpus);
+        // With the lock, so that a disk that fails again at once pauses the VM after this.
+        for (_, function) in disks.iter().flat_map(|root| root.functions()) {
+            function.retry_failed_io();
+        }
+        let runs = state.may_run();
         drop(state);
+        // Without the lock, because this can have to free the devices.
+        drop(disks);
         #[cfg(test)]
         tests::hook::reach(tests::hook::Point::Resumed);
+        let tried = tried.filter(|_| reasons.disk_error);
+        if !runs {
+            self.wait_for_disks(tried.as_ref(), limit);
+            return Ok(());
+        }
         let running = limit.wait(
             |look| vcpus.wait_until_running(look),
             |e| matches!(e, ThreadsError::NoAnswer(_)),
         );
         match running {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.wait_for_disks(tried.as_ref(), limit);
+                Ok(())
+            }
             Err(ThreadsError::NoAnswer(ids)) => Err(OperationError::ResumedLate(ids)),
             Err(ThreadsError::Ended) => {
                 // From the decision to end, also if it has no result yet. After the end, the phase
@@ -1607,6 +1679,31 @@ impl<'a> Operation<'a> {
                 // A reset. The next VM is not paused.
                 Ok(())
             }
+        }
+    }
+}
+
+impl Operation<'_> {
+    /// If a disk pauses the VM again, waits until that is complete, so that whoever has resumed it
+    /// finds the reason. For disks that have tried their requests again, this first waits until they
+    /// know whether that works, but not for longer than [`DISK_ANSWER`]. Nothing depends on any of
+    /// this, so there is no error.
+    fn wait_for_disks(&self, tried: Option<&PausingDisks>, limit: &Limit<'_>) {
+        let start = Instant::now();
+        loop {
+            let is_over = limit.is_over();
+            let state = self.shared.lock();
+            // After a failure, the control thread needs a moment until it wants the pause.
+            let may_pause = state.disk_hold == Hold::No
+                && !state.cancels_operations
+                && start.elapsed() < DISK_ANSWER
+                && tried.is_some_and(PausingDisks::may_fail);
+            let waits = state.disk_hold == Hold::Wanted || may_pause;
+            if !waits || is_over || self.is_last(&state) {
+                return;
+            }
+            // Nobody tells that a disk works.
+            let _ = self.shared.changed.wait_timeout(state, DISK_LOOK);
         }
     }
 }
@@ -1747,7 +1844,8 @@ impl MachineHandle {
     ///
     /// Only one thread can pause, resume or save the VM at a time, and pauses are not counted. A
     /// pause of a VM that is paused is therefore an error: whoever has paused it could resume it at
-    /// any time.
+    /// any time. If only a disk has paused it ([`PauseReasons::disk_error`]), this adds the other
+    /// reason, and the VM then stays paused when the disk works again.
     pub fn pause(&self, timeout: Duration) -> Result<(), OperationError> {
         let limit = Limit::new(timeout);
         let operation = Operation::begin(&self.0, Action::Pause)?;
@@ -1764,9 +1862,42 @@ impl MachineHandle {
     /// is [`OperationError::ResumeInterrupted`]. But if somebody resets it before this has decided the
     /// result, and another VM follows, this is a success. When the vCPUs could run, this does not wait
     /// for the creation of that VM, so it can still fail after the success.
+    ///
+    /// This only removes [`PauseReasons::operator`]. If a disk has paused the VM too, it stays paused,
+    /// and if that is the only reason, this is an error. See [`Self::resume_from`].
     pub fn resume(&self, timeout: Duration) -> Result<(), OperationError> {
+        self.resume_from(PauseReasons::OPERATOR, timeout)
+    }
+
+    /// Removes these reasons for the pause of the VM, and lets it continue like [`Self::resume`] if
+    /// no other one is left. If the VM has none of them, the error is
+    /// [`OperationError::NotAllowed`]. A VM that was restored and waits has no reasons, and always
+    /// continues.
+    ///
+    /// With [`PauseReasons::disk_error`], the disks try their failed requests again, also if the VM
+    /// stays paused. If one fails again, the VM is paused again, but this is a success nevertheless:
+    /// [`Self::status`] tells it then. For that, this waits until each disk has done something, but
+    /// only for up to a second. If a request needs longer to fail, or another one fails later, only
+    /// the events tell it, and a later status.
+    pub fn resume_from(
+        &self,
+        reasons: PauseReasons,
+        timeout: Duration,
+    ) -> Result<(), OperationError> {
         let limit = Limit::new(timeout);
-        Operation::begin(&self.0, Action::Resume)?.resume(&limit)
+        Operation::begin(&self.0, Action::Resume)?.resume(reasons, &limit)
+    }
+
+    /// The PCI slots of the disks with [`WriteErrors::Pause`](crate::virtio::WriteErrors::Pause)
+    /// that keep failed writes, or that did when it was decided that nothing of the VM continues
+    /// ([`Self::end`], or the guest has turned its power off, or the VM has failed). The guest has
+    /// never got a result for them, and they are lost with the VM.
+    pub fn waiting_writes(&self) -> Vec<u8> {
+        let state = self.0.lock();
+        match &*state.disks_at_end {
+            [] => state.waiting_disks(),
+            slots => slots.to_vec(),
+        }
     }
 
     /// Cancels a pause, a resume or a save that is not finished, and refuses new ones, until
@@ -1778,12 +1909,23 @@ impl MachineHandle {
     /// soon: a pause is withdrawn, also the one of a save, and a resume that has let the first vCPU
     /// or the devices of a saved VM continue is not canceled any more. Such a resume, and one of a
     /// restored VM, can still take some time, and so can the end of a save.
+    ///
+    /// From now on, no disk pauses the VM ([`PauseReasons::disk_error`]), but one that has done so
+    /// already keeps it paused.
     pub fn cancel_operations(&self) -> bool {
         let mut state = self.0.lock();
         state.cancels_operations = true;
+        state.withdraw_disk_pause();
         self.0.changed.notify_all();
         // The operations look at this under the same lock before they change it.
-        if state.operating.as_ref().is_some_and(|o| o.lets_guest_run) {
+        if let Some(operating) = &state.operating
+            && operating.lets_guest_run
+        {
+            // A save only takes its own pause back, but a resume goes on.
+            if operating.action == Action::Save && state.disk_hold == Hold::Complete {
+                return true;
+            }
+            state.disk_hold = Hold::No;
             return false;
         }
         match state.vm_state() {
@@ -2018,7 +2160,7 @@ impl Drop for Finish {
         state.next_vm_failed = false;
         state.cancels_operations = false;
         state.runner = None;
-        state.hold = Hold::No;
+        (state.hold, state.disk_hold) = (Hold::No, Hold::No);
         let last = std::mem::replace(&mut state.phase, Phase::Finished);
         drop(state);
         self.0.changed.notify_all();
@@ -2332,6 +2474,7 @@ impl Machine {
             state.powered_off = false;
             state.not_restored = false;
             state.unchanged_at_end = None;
+            state.disks_at_end = Vec::new();
         }
         let result = self.run_vms();
         #[cfg(test)]
@@ -2343,6 +2486,10 @@ impl Machine {
             state.over = true;
             let known = state.progress.as_ref().and_then(Progress::result);
             state.powered_off = known == Some(Ok(End::PoweredOff));
+            // The guest or an error has ended it, so nobody has looked before.
+            if !state.end {
+                state.disks_at_end = state.waiting_disks();
+            }
             state.result = Some(match &result {
                 Ok(end) => Ok(*end),
                 Err(e) => Err(e.to_string()),
@@ -2693,6 +2840,8 @@ impl Machine {
                 shared.power_is_off();
             }
         });
+        disk_pause::connect(Arc::downgrade(&self.shared), &mut control);
+        let disks = control.pausing_disks();
         // Nobody can end the vCPUs yet, and they have not run, so none of this can fail.
         let paused = threads.pause(END_TIMEOUT).ok();
         let ids = paused.and_then(|paused| {
@@ -2717,6 +2866,7 @@ impl Machine {
             state.progress = Some(Progress {
                 ending: Arc::clone(&ending),
                 failures: threads.failures(),
+                disks,
             });
             let is_new = std::mem::take(&mut state.id.is_unannounced);
             // Only a save that fails can still change this. The VM then runs below.
@@ -2776,7 +2926,7 @@ impl Machine {
             state.started = true;
             if ends {
                 threads.handle().end();
-            } else if state.hold == Hold::No {
+            } else if state.may_run() {
                 // Otherwise, the operator resumes them later. Nobody waits for the vCPUs here,
                 // because they can need this thread, and another thread can pause them at once.
                 state.run_vcpus(&threads.handle());
@@ -2819,6 +2969,7 @@ impl Machine {
 mod tests {
     #[cfg(not(miri))]
     mod code;
+    mod disk_pause;
     mod end;
     mod failed;
     mod generation_id;
