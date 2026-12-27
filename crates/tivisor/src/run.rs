@@ -4,7 +4,6 @@ use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::File;
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
-use std::iter;
 use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -123,6 +122,8 @@ enum Boot {
     },
     /// The image of UEFI firmware, which boots from the disks.
     Firmware(PathBuf),
+    /// The firmware that the saved data have.
+    SavedFirmware,
 }
 
 impl Boot {
@@ -154,14 +155,7 @@ impl Boot {
                 return Err("--kernel or --firmware is missing".into());
             }
         };
-        for (name, value) in [("--initramfs", initramfs), ("--cmdline", command_line)] {
-            if value.is_some() {
-                return Err(format!(
-                    "{name} needs --kernel; with --firmware, it comes from the boot loader on the \
-                     disk"
-                ));
-            }
-        }
+        Self::check_without_kernel(initramfs, command_line, "with --firmware")?;
         if !has_disks {
             return Err(
                 "--firmware needs a disk to boot from; add --disk or --read-only-disk".into(),
@@ -170,12 +164,41 @@ impl Boot {
         Ok(Self::Firmware(firmware.into()))
     }
 
+    /// As [`Self::new`], for a saved VM. Without a kernel, it must have firmware, which is only known
+    /// when its data are read.
+    fn of_saved_vm(
+        kernel: Option<OsString>,
+        initramfs: Option<OsString>,
+        command_line: Option<OsString>,
+    ) -> Result<Self, String> {
+        if kernel.is_some() {
+            return Self::new(kernel, initramfs, command_line, None, false);
+        }
+        Self::check_without_kernel(initramfs, command_line, "for a VM with firmware")?;
+        Ok(Self::SavedFirmware)
+    }
+
+    fn check_without_kernel(
+        initramfs: Option<OsString>,
+        command_line: Option<OsString>,
+        otherwise: &str,
+    ) -> Result<(), String> {
+        for (name, value) in [("--initramfs", initramfs), ("--cmdline", command_line)] {
+            if value.is_some() {
+                return Err(format!(
+                    "{name} needs --kernel; {otherwise}, it comes from the boot loader on the disk"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// PCI slots that disks and network interfaces can have.
     fn slots(&self) -> RangeInclusive<u8> {
         let last = match self {
             Self::Kernel { .. } => 31,
             // The firmware needs its own device in slot 31.
-            Self::Firmware(_) => 30,
+            Self::Firmware(_) | Self::SavedFirmware => 30,
         };
         FIRST_DISK_SLOT..=last
     }
@@ -251,8 +274,8 @@ impl Arguments {
                 }
                 (true, "--firmware") => {
                     return Err(
-                        "restore has no --firmware, because VMs that start with firmware \
-                                cannot be saved yet"
+                        "restore has no --firmware, because the saved VM has its firmware; \
+                                give neither --firmware nor --kernel for such a VM"
                             .into(),
                     );
                 }
@@ -311,10 +334,12 @@ impl Arguments {
             generation_id,
         ] = values;
         let required = |value: Option<OsString>, name| value.ok_or(format!("{name} is missing"));
-        if is_restore && kernel.is_none() {
-            return Err("--kernel is missing; the VM needs it for its next restart".into());
-        }
-        let boot = Boot::new(kernel, initramfs, command_line, firmware, !disks.is_empty())?;
+        let boot = match command {
+            Command::Restore => Boot::of_saved_vm(kernel, initramfs, command_line)?,
+            Command::Run => {
+                Boot::new(kernel, initramfs, command_line, firmware, !disks.is_empty())?
+            }
+        };
         let slots = boot.slots().len();
         if disks.len() + nics.len() > slots {
             return Err(format!("more than {slots} disks and network interfaces"));
@@ -397,14 +422,13 @@ impl Arguments {
         let (first, initramfs) = match &self.boot {
             Boot::Kernel {
                 kernel, initramfs, ..
-            } => (kernel, initramfs.as_deref()),
-            Boot::Firmware(firmware) => (firmware, None),
+            } => (Some(kernel), initramfs.as_deref()),
+            Boot::Firmware(firmware) => (Some(firmware), None),
+            Boot::SavedFirmware => (None, None),
         };
         let saved = self.saved().map(|saved| saved.directory.as_path());
-        iter::once(&**first)
-            .chain(initramfs)
-            .chain(disks)
-            .chain(saved)
+        let first = first.map(PathBuf::as_path);
+        first.into_iter().chain(initramfs).chain(disks).chain(saved)
     }
 
     /// Finds these files. The error is a message for the user.
@@ -436,6 +460,7 @@ impl Arguments {
                         .transpose()?,
                 },
                 Boot::Firmware(firmware) => BootFiles::Firmware(find("--firmware", firmware)?),
+                Boot::SavedFirmware => BootFiles::SavedFirmware,
             },
             disks: disks.collect::<Result<_, _>>()?,
             inherited: Vec::new(),
@@ -465,9 +490,10 @@ impl BootFiles {
                 command_line: command_line.clone(),
             }),
             Self::Firmware(file) => BootSource::Firmware(Firmware {
-                image: read_firmware(file, inherited)?,
+                image: read_firmware(file, inherited)?.into(),
                 boot_order: disk_slots,
             }),
+            Self::SavedFirmware => BootSource::SavedFirmware,
         })
     }
 }
@@ -519,6 +545,7 @@ enum BootFiles {
         command_line: Vec<u8>,
     },
     Firmware(ArgumentFile),
+    SavedFirmware,
 }
 
 fn cannot_read(name: &str, path: &Path, error: &io::Error) -> String {
@@ -838,6 +865,7 @@ fn create(
                     AddressMap::direct_boot(*memory, bits).map_err(MachineError::from)
                 }
                 Boot::Firmware(_) => Firmware::address_map(&host, *memory),
+                Boot::SavedFirmware => unreachable!("a new VM has no saved firmware"),
             }
             .map_err(describe)?;
             Memory {
@@ -894,7 +922,7 @@ fn create(
             let (Some(files), Some(limit)) = (&saved_files, ram_limit) else {
                 unreachable!("a saved VM has files and a limit");
             };
-            let state = saved::read_state(files, limit, &disk_slots, &nic_slots)?;
+            let state = saved::read_state(files, limit, &arguments.boot, &disk_slots, &nic_slots)?;
             // Only now, because a file that does not fit can mean that the limit is too small for the
             // VM. The state tells that better, but nothing may look at it before the restrictions.
             let boot = boot?;
@@ -1445,7 +1473,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_vm_needs_only_its_directory_and_its_kernel() {
+    fn a_saved_vm_needs_only_its_directory_and_at_most_its_kernel() {
         let parse = |arguments: &[&str]| {
             let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
             Arguments::parse(Command::Restore, &arguments)
@@ -1463,6 +1491,12 @@ mod tests {
             time: GuestTime::Saved,
             keeps_generation_id: false,
         };
+        assert_eq!(saved(result), expected);
+        // The saved data have the firmware.
+        let result = parse(&["d"]).unwrap();
+        let files: Vec<_> = result.files().collect();
+        assert_eq!(files, [Path::new("d")]);
+        assert_eq!(result.boot, Boot::SavedFirmware);
         assert_eq!(saved(result), expected);
         let all = [
             "--kernel=k",
@@ -1497,11 +1531,13 @@ mod tests {
         assert_eq!(saved(result).time, GuestTime::REAL);
 
         for (arguments, message) in [
-            (&[][..], "--kernel is missing"),
+            (&[][..], "the directory with the saved VM is missing"),
             (
                 &["--kernel=k"],
                 "the directory with the saved VM is missing",
             ),
+            (&["d", "--initramfs=i"], "--initramfs needs --kernel; for a"),
+            (&["d", "--cmdline=c"], "--cmdline needs --kernel; for a"),
             (
                 &["", "--kernel=k"],
                 "the directory with the saved VM is missing",
@@ -1567,7 +1603,15 @@ mod tests {
     fn slots_depend_only_on_the_kind_of_start() {
         let kernel = Boot::new(Some("k".into()), None, None, None, false).unwrap();
         let firmware = Boot::new(None, None, None, Some("f".into()), true).unwrap();
-        for (boot, last) in [(kernel, 31), (firmware, 30)] {
+        // The restored VM has its devices in the same slots.
+        let saved_kernel = Boot::of_saved_vm(Some("k".into()), None, None).unwrap();
+        let saved_firmware = Boot::of_saved_vm(None, None, None).unwrap();
+        for (boot, last) in [
+            (kernel, 31),
+            (firmware, 30),
+            (saved_kernel, 31),
+            (saved_firmware, 30),
+        ] {
             assert_eq!(boot.slots(), 2..=last);
             let expected = (vec![2, 3, 4], vec![last, last - 1]);
             assert_eq!(boot.assign_slots(3, 2), expected);
@@ -1591,7 +1635,7 @@ mod tests {
             panic!("not a firmware");
         };
         assert_eq!(firmware.boot_order, [2, 3, 4]);
-        assert_eq!(firmware.image, b"any content");
+        assert_eq!(*firmware.image, *b"any content");
     }
 
     #[test]

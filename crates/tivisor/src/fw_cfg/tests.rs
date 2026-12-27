@@ -492,6 +492,7 @@ fn a_state_continues_in_a_new_device() {
         key: 0,
         position: 0,
         dma_high: 0,
+        loader_selected: false,
     };
     assert_eq!(old.state(), initial);
     select(&old, SMALL_FILE);
@@ -502,6 +503,7 @@ fn a_state_continues_in_a_new_device() {
         key: SMALL_FILE,
         position: 3,
         dma_high: 1,
+        loader_selected: false,
     };
     assert_eq!(state, expected);
 
@@ -523,6 +525,7 @@ fn impossible_states_are_refused() {
         key,
         position,
         dma_high: u32::MAX,
+        loader_selected: true,
     };
     for (state, item) in [
         (state(SMALL_FILE, 8), "position"),
@@ -539,6 +542,62 @@ fn impossible_states_are_refused() {
         device.set_state(&state).unwrap();
         assert_eq!(device.state(), state);
     }
+}
+
+/// The BARs were checked when the guest selected this file for the first time. Another check after a
+/// restore could find them while the operating system changes them (S-F4).
+#[test]
+fn the_first_selection_of_the_loader_is_part_of_the_state() {
+    let device = || {
+        let mut items = Items::new();
+        items.add_file(table_loader::FILE, b"commands");
+        FwCfg::new(memory(), items)
+    };
+    let (old, before, after) = (device(), device(), device());
+    before.set_state(&old.state()).unwrap();
+    let selected = Some(ConfigChange::CheckBars);
+    assert_eq!(old.write(0, &FILE.to_le_bytes()), selected);
+    after.set_state(&old.state()).unwrap();
+    assert_eq!(after.state(), old.state());
+    assert_eq!(after.write(0, &FILE.to_le_bytes()), None);
+    assert_eq!(before.write(0, &FILE.to_le_bytes()), selected);
+}
+
+/// A guest that has read a part of an item must not get the rest of another one.
+#[test]
+fn other_items_are_named() {
+    let list = |files: &[(&str, &[u8])]| {
+        let mut items = Items::new();
+        items.add(NUMBER, &3u16.to_le_bytes());
+        for (name, content) in files {
+            items.add_file(name, content);
+        }
+        FwCfg::new(memory(), items)
+    };
+    let saved = list(&[("a", b"1"), ("b", b"2")]).checksums();
+    assert_eq!(
+        list(&[("a", b"1"), ("b", b"2")]).check_items(&saved),
+        Ok(())
+    );
+    for (files, name) in [
+        (&[("a", &b"1"[..]), ("b", b"3")][..], "b"),
+        (&[("a", b"3"), ("b", b"3")], "a"),
+        // With another size, the directory differs too.
+        (&[("a", b"1"), ("b", b"22")], "b"),
+        (&[("a", b"1"), ("b", b"2"), ("c", b"")], "c"),
+        // Nothing here has the file that is missing.
+        (&[("a", b"1")], "item 0x21"),
+        // Only the directory differs.
+        (&[("a", b"1"), ("c", b"2")], "item 0x19"),
+    ] {
+        let result = list(files).check_items(&saved);
+        assert_eq!(result, Err(name.into()), "{files:?}");
+    }
+    let mut other = saved.clone();
+    let number = other.iter_mut().find(|item| item.key == NUMBER);
+    number.unwrap().checksum ^= 1;
+    let result = list(&[("a", b"1"), ("b", b"2")]).check_items(&other);
+    assert_eq!(result, Err("item 0x5".into()));
 }
 
 /// Every state that a guest can reach can also be restored.
@@ -762,17 +821,19 @@ fn a_request_that_does_not_select_asks_for_nothing() {
     assert_eq!(device.write(8, &[0; 4]), None);
 }
 
-/// Nothing about this is saved, so a restored VM asks once more, but only for a new selection.
+/// The VM asks only once, whether it was saved before or after that.
 #[test]
-fn a_restored_device_asks_only_for_a_new_selection() {
+fn a_restored_device_knows_whether_it_has_asked() {
     let (old, loader) = device_with_loader();
-    assert!(old.write(0, &loader.to_le_bytes()).is_some());
+    let select = |device: &FwCfg| device.write(0, &loader.to_le_bytes());
+    let (new, _) = device_with_loader();
+    new.set_state(&old.state()).unwrap();
+    assert_eq!(select(&new), Some(ConfigChange::CheckBars));
+
+    assert!(select(&old).is_some());
     let (new, _) = device_with_loader();
     new.set_state(&old.state()).unwrap();
     assert_eq!(read_bytes(&new, 3), b"etc");
     assert_eq!(request(&new, CONTROL_READ, 4, TARGET), 0);
-    assert_eq!(
-        new.write(0, &loader.to_le_bytes()),
-        Some(ConfigChange::CheckBars)
-    );
+    assert_eq!(select(&new), None);
 }

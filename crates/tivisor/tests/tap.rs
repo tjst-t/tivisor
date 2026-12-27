@@ -98,6 +98,10 @@ fn start(directory: &Directory, mut command: Command, nics: &[String]) -> Progra
     command.arg("--initramfs").arg(initramfs);
     command.arg("--cmdline");
     command.arg(net_guest::command_line(SECOND_CLIENT));
+    start_without_kernel(directory, command, nics)
+}
+
+fn start_without_kernel(directory: &Directory, mut command: Command, nics: &[String]) -> Program {
     for nic in nics {
         command.arg("--nic").arg(nic);
     }
@@ -208,6 +212,12 @@ fn a_connection_survives_a_restore_host_tap() {
         ram: &files[1],
     });
 
+    // As for a VM with firmware, which this one is not.
+    let without_kernel = |nics: &[String]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        command.arg("restore").arg(&saved);
+        start_without_kernel(&directory, command, nics)
+    };
     let restore = |nics: &[String]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
         command.arg("restore").arg(&saved);
@@ -256,7 +266,13 @@ fn a_connection_survives_a_restore_host_tap() {
         // Another VM could use the tap.
         assert_eq!(settings("tap0"), unused, "{messages}");
     }
-    let mut program = restore(&[format!("tap0,{MAC}")]);
+    let nics = [format!("tap0,{MAC}")];
+    assert_eq!(without_kernel(&nics).wait().code(), Some(1));
+    let messages = read("messages");
+    assert!(messages.contains("was started with a kernel"), "{messages}");
+    assert!(messages.contains("has changed nothing"), "{messages}");
+    assert_eq!(settings("tap0"), unused, "{messages}");
+    let mut program = restore(&nics);
     let result = net_guest::exchange(Rest(&first, &stream));
     assert!(
         result.is_ok(),

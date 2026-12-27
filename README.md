@@ -2,7 +2,7 @@
 
 TiVisor is a secure, lightweight VMM for x86 IaaS, built on KVM.
 
-> **Status: early development.** The specification and design are written, and the implementation is in progress. The command `tivisor run` starts a Linux kernel directly, or UEFI firmware that boots from a disk, on up to 255 vCPUs, with raw disks and network interfaces, and shows the serial output. `tivisor console` connects a terminal to the serial port. The guest can restart and turn the power off. `tivisor save` stores a VM that was started with `--kernel` in files, and `tivisor restore` continues it. A VM with UEFI firmware cannot be saved yet. The management API can show the status and the events, pause, restart and save the VM, press its power button, and end it. UEFI variables and Secure Boot do not work as on a real machine ([details](#starting-from-a-disk-with-uefi)). The process isolates itself from the host, but this is new and was only tested on one host, so do not use it for guests that you do not trust.
+> **Status: early development.** The specification and design are written, and the implementation is in progress. The command `tivisor run` starts a Linux kernel directly, or UEFI firmware that boots from a disk, on up to 255 vCPUs, with raw disks and network interfaces, and shows the serial output. `tivisor console` connects a terminal to the serial port. The guest can restart and turn the power off. `tivisor save` stores a VM in files, and `tivisor restore` continues it. The management API can show the status and the events, pause, restart and save the VM, press its power button, and end it. UEFI variables and Secure Boot do not work as on a real machine ([details](#starting-from-a-disk-with-uefi)). The process isolates itself from the host, but this is new and was only tested on one host, so do not use it for guests that you do not trust.
 >
 > **To try it with Ubuntu, with SSH or at the serial console, see [`docs/try-ubuntu.md`](docs/try-ubuntu.md).**
 
@@ -97,7 +97,7 @@ The guest only shows messages if the command line of the kernel contains `consol
   - **Give each VM its own UUID, and the same one at every start.** TiVisor does not store it. On its first start, systemd can take the UUID as its machine ID, so two VMs with the same UUID and the same image would have the same machine ID.
   - cloud-init can take a UUID that begins with `ec2` for a VM of Amazon EC2, so a warning appears.
   - Do not use secrets here. Programs in the guest can read the values, and so can users of the host, in the list of processes.
-  - The VM also has a VM Generation ID. Linux creates new random seeds when it changes while the guest runs. Each start of `tivisor run` creates a new one, and a restart by the guest keeps it. `tivisor restore` creates a new one too, unless you choose `--generation-id keep`.
+  - The VM also has a VM Generation ID. When it changes while the guest runs, Linux creates new random seeds, **but only if its kernel has the driver `vmgenid`**. The cloud image of Ubuntu 24.04 does not have it. Each start of `tivisor run` creates a new one, and a restart by the guest keeps it. `tivisor restore` creates a new one too, unless you choose `--generation-id keep`.
 - **Network:** `--nic NAME,MAC` adds a virtio-net interface that is connected to the tap interface `NAME` of the host. This can be repeated. There can be 30 disks and network interfaces together, or 29 with `--firmware`.
   - The tap must exist and belong to the user. TiVisor does not create it and does not change the network of the host. As root, for example: `ip tuntap add tap0 mode tap user USER vnet_hdr`, and then `ip link set tap0 up`. Connect it to a bridge or give it an address, depending on what the guest should reach.
   - `MAC` is the address that the guest gets, for example `52:54:00:12:34:56`. Choose a different one for each interface in the same network. The MTU is the one that the tap has when TiVisor starts.
@@ -133,7 +133,7 @@ The guest only shows messages if the command line of the kernel contains `consol
 
 ## Saving a VM
 
-`tivisor save` stores a running or paused VM in a directory. The VM needs `--api` and `--kernel`. A VM with `--firmware` cannot be saved yet.
+`tivisor save` stores a running or paused VM in a directory. The VM needs `--api`.
 
 ```sh
 target/release/tivisor save --api /run/vm1/api saved-vm --terminate
@@ -162,7 +162,7 @@ It creates the directory `saved-vm`, but not the ones above it, and writes the f
 
 ## Restoring a saved VM
 
-`tivisor restore` continues a VM where it was saved: its guest does not start again, and its programs and open files are still there. This continues the VM that `tivisor save` has stored in `saved-vm`:
+`tivisor restore` continues a VM where it was saved: its guest does not start again, and its programs and open files are still there. **A guest without the driver `vmgenid`, for example the cloud image of Ubuntu 24.04, does not create new random seeds after this;** see the VM Generation ID below. This continues the VM that `tivisor save` has stored in `saved-vm`:
 
 ```sh
 target/release/tivisor restore saved-vm \
@@ -176,15 +176,16 @@ The number of vCPUs, the size of the RAM, the UUID and the serial number come fr
 
 - **Disks and network interfaces:** the same `--disk`, `--read-only-disk` and `--nic`, in the same order. `tivisor restore` refuses another number, size, MAC address or MTU. **It cannot see whether the content of a disk is the one of the moment of the save.** With any other content, the guest destroys its file system, because it still knows the old one. **It also cannot find out that two disks of the same size have changed places,** and this does the same damage. So it prints which file each disk of the guest gets, for example `PCI slot 2 of the guest has --disk "disk.raw"`, before the guest runs. It does not wait for an answer, so check the order before you start it. The first disk is in slot 2, and the order has to be the one of the saved VM.
 - **Kernel, initramfs and command line:** the same as for the saved VM. The guest does not need them until its next restart, and `tivisor restore` does not compare them.
+- **A VM that was started with `--firmware`** needs none of these three, and no `--firmware` either. The saved VM contains its firmware and its UEFI variables. It keeps this firmware, also when it restarts. To use a new image, turn the VM off and start it with `tivisor run`. As always, a restart removes the variables.
 - `--memory-allocation`, `--api` and `--isolation` work as for `tivisor run`. So do signals, the console and everything else above.
 
 **Before you use this, you have to know:**
 
-- **Only one VM may continue from the same saved data.** Two of them would write to the same disks, and use the same address in the network and the same keys. If you want copies, each needs its own copy of the disks and another place in the network, and programs in the guest can still have the same secrets.
+- **Only one VM may continue from the same saved data.** Two of them would write to the same disks, and use the same address in the network and the same keys. If you want copies, each needs its own copy of the disks and another place in the network, and programs in the guest still have the same secrets. Without the driver `vmgenid` (see below), the kernels of the copies can even produce the same random numbers, for example for new keys.
 - **The saved data contain everything that the guest had in its memory, also its keys and passwords.** Keep the directory so that no other user can read it, and delete it when you do not need it any more.
 - **Do not change the files before the VM runs.** `tivisor` finds many kinds of damage, but not all, because the content of the RAM has no checksum. When the message `restored the saved VM` has appeared, the files are not used any more.
 - The RAM has a limit, so that damaged files or a mistake do not fill the memory of the host: what the host has available, or `--max-memory-mib`. This does not promise that the memory is enough. For example, the limit of a container is not seen.
-- By default, the VM gets a new VM Generation ID, so that Linux creates new random seeds. `--generation-id keep` keeps the old one. This is only right if nothing else ever continues from the same data.
+- By default, the VM gets a new VM Generation ID, which tells the guest that it may be a copy. Linux then creates new random seeds, but only with the driver `vmgenid`. In Ubuntu it is in the package `linux-modules-extra`, which the cloud image does not contain. `modinfo vmgenid` in the guest shows whether it is there. Even with it, a copy is not safe by itself: programs keep what they already had in memory. `--generation-id keep` keeps the old one. This is only right if nothing else ever continues from the same data.
 
 **Time:** by default (`--time saved`), the clock of the guest continues with the time of the save, so it is late until something corrects it, for example NTP. With `--time real`, all clocks advance by the time since the save.
 
@@ -299,7 +300,7 @@ One test uses the management API with `varlinkctl` (systemd 255 or newer), which
 scripts/varlink-tests.sh
 ```
 
-Another script uses Ubuntu only through the serial console: the boot menu, the login, editors, and the repairs [above](#repairing-a-guest-at-the-serial-console). It uses tmux to see the screen, takes about 5 minutes, and downloads 600 MB the first time:
+Another script uses Ubuntu only through the serial console: the boot menu, the login, editors, and the repairs [above](#repairing-a-guest-at-the-serial-console). It uses tmux to see the screen, takes about 7 minutes, and downloads 600 MB the first time:
 
 ```sh
 scripts/console-tests.py       # needs tmux, python3, and what scripts/try-ubuntu.sh needs, but no sudo

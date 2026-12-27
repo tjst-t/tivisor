@@ -1,20 +1,20 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::fd::FromRawFd;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use kvm_bindings::CpuId;
 
 use super::*;
-use crate::blockers::{Blocker, Code, IO_LIMIT};
-use crate::bus::{ConfigChange, Device, DeviceBus};
-use crate::control::Event;
+use crate::blockers::IO_LIMIT;
+use crate::bus::{Device, DeviceBus};
 use crate::cpuid;
-use crate::machine::{BootSource, Config, Machine, MachineHandle, VmState};
+use crate::machine::{BootSource, Config, Machine, VmState};
 use crate::pci::PciFunction;
 use crate::range_map::AddressRange;
-use crate::save::{SaveError, SaveFiles};
+use crate::save::SaveFiles;
+use crate::saved::{MachineVersion, SavedState};
 use crate::smbios::Uuid;
 use crate::topology::Topology;
 use crate::virtio::{DeviceThread, VirtioPci};
@@ -27,6 +27,7 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 const IMAGE: usize = 4 << 20;
 const DISK: u8 = 2;
+const LIMIT: Duration = Duration::from_secs(120);
 
 fn config(image: Vec<u8>, vcpus: u32) -> Config {
     let boot = BootSource::Firmware(Firmware::new(image));
@@ -376,8 +377,9 @@ fn firmware_starts_again_after_a_reset_by_the_guest() {
     guest.end();
 }
 
-/// The value of the VM Generation ID has its place because the firmware writes nothing there, and
-/// nothing around it, for example to look for RAM or to copy its own code.
+/// The value of the VM Generation ID has its place because the firmware leaves nothing of its own
+/// there or around it, for example a copy of its code. This only compares the content after the
+/// start. It cannot see that the firmware writes something and then restores what was there.
 #[test]
 fn the_firmware_leaves_the_place_of_the_generation_id_alone() {
     const START: u64 = 0xa_0000;
@@ -404,152 +406,77 @@ fn the_firmware_leaves_the_place_of_the_generation_id_alone() {
     guest.end();
 }
 
-/// No format for such a VM exists yet, so a save is refused before anything stops.
+/// The data have all that the VM needs for its next reset, and the bridge is not in the configuration.
+/// `tests/restore_uefi.rs` restores such VMs.
 #[test]
-fn the_vm_cannot_be_saved() {
-    let (sender, events) = std::sync::mpsc::channel();
-    let mut config = config(vec![0xf4; IMAGE], 1);
-    config.on_event = Box::new(move |_, event| {
-        let _ = sender.send(event);
-    });
+fn the_vm_is_saved_with_its_firmware() {
+    let mut config = config(vec![0xf4; IMAGE], 2);
+    let BootSource::Firmware(firmware) = &mut config.boot else {
+        unreachable!("it has firmware");
+    };
+    firmware.boot_order = vec![3, 2];
     let guest = Running::new(config, |config| Machine::new(host(), config).unwrap());
-    // Before that, the reasons do not say anything about the devices.
-    while guest.handle.blockers(IO_LIMIT).len() < 2 {
-        std::thread::yield_now();
+    let start = Instant::now();
+    while guest.handle.state() != VmState::Running {
+        let result = guest.handle.result();
+        assert!(result.is_none(), "{result:?}");
+        assert!(start.elapsed() < LIMIT, "the VM does not run");
+        std::thread::sleep(Duration::from_millis(1));
     }
-    let expected = [
-        (Code::MachineNotSaveable, None),
-        (Code::DeviceStateNotSaveable, Some(lpc::SLOT)),
-    ];
-    let codes =
-        |blockers: &[Blocker]| -> Vec<_> { blockers.iter().map(|b| (b.code, b.slot)).collect() };
-    assert_eq!(codes(&guest.handle.blockers(IO_LIMIT)), expected);
-
-    let files = [empty_file(), empty_file()];
-    let [state, ram] = &files;
-    let result = guest
-        .handle
-        .save(&SaveFiles { state, ram }, Duration::MAX, &|| false);
-    match result {
-        Err(SaveError::Blocked(blockers)) => assert_eq!(codes(&blockers), expected),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(guest.handle.state(), VmState::Running);
-    for file in &files {
-        assert_eq!(file.metadata().unwrap().len(), 0);
-    }
+    assert_eq!(guest.handle.blockers(IO_LIMIT), []);
+    let (state, ram) = (empty_file(), empty_file());
+    let files = SaveFiles {
+        state: &state,
+        ram: &ram,
+    };
+    guest.handle.save(&files, LIMIT, &|| false).unwrap();
     guest.end();
-    let events: Vec<_> = events.try_iter().collect();
-    assert!(!events.contains(&Event::Paused), "{events:?}");
+    let saved = SavedState::read_from_file(&state).unwrap();
+    assert_eq!(saved.machine, MachineVersion::Uefi1);
+    let contents = saved.contents;
+    assert_eq!(contents.configuration.devices, []);
+    let slots: Vec<_> = contents.pci.functions.iter().map(|f| f.slot).collect();
+    assert_eq!(slots, [0, lpc::SLOT]);
+    let firmware = contents.firmware.unwrap();
+    assert!(firmware.image.0.iter().all(|&byte| byte == 0xf4));
+    assert_eq!(firmware.boot_order, [3, 2]);
+    let files = firmware.items.iter().filter(|item| item.key >= 0x20);
+    assert!(files.count() > 5, "{:?}", firmware.items);
 }
 
-/// The same while there is no VM. A save would otherwise wait for one and pause it.
+/// The firmware would ignore the list without a message, or try another device.
 #[test]
-fn the_vm_cannot_be_saved_during_its_start() {
-    type Codes = Vec<Code>;
-    /// Asks for a save, and keeps the thread of the machine from going on meanwhile. If the save
-    /// waits for the VM, it times out.
-    fn save(handle: &MachineHandle) -> Result<Codes, String> {
-        let files = [empty_file(), empty_file()];
-        let [state, ram] = &files;
-        let timeout = Duration::from_secs(1);
-        let files = SaveFiles { state, ram };
-        // The thread of the machine must not do it.
-        let result = std::thread::scope(|scope| {
-            let save = scope.spawn(|| handle.save(&files, timeout, &|| false));
-            save.join().unwrap()
+fn impossible_boot_orders_are_refused() {
+    for (slots, is_possible) in [
+        (vec![], true),
+        (vec![1, 30], true),
+        (vec![0], false),
+        (vec![31], false),
+        (vec![2, 3, 2], false),
+    ] {
+        let mut config = config(vec![0xf4; IMAGE], 1);
+        config.boot = BootSource::Firmware(Firmware {
+            image: vec![0xf4; IMAGE].into(),
+            boot_order: slots.clone(),
         });
-        match result {
-            Err(SaveError::Blocked(blockers)) => Ok(blockers.iter().map(|b| b.code).collect()),
-            other => Err(format!("{other:?}")),
+        match Machine::new(host(), config) {
+            Ok(_) => assert!(is_possible, "{slots:?}"),
+            Err(MachineError::BootOrder { slots: found }) => {
+                assert!(!is_possible, "{slots:?}");
+                assert_eq!(found, slots);
+            }
+            Err(e) => panic!("{e}"),
         }
     }
-
-    let (sender, results) = std::sync::mpsc::channel();
-    let (event_sender, events) = std::sync::mpsc::channel();
-    let handle = Arc::new(OnceLock::<MachineHandle>::new());
-    let mut config = config(vec![0xf4; IMAGE], 1);
-    let (result, own) = (sender.clone(), Arc::clone(&handle));
-    config.add_devices = Box::new(move |_, _, _| {
-        // The first VM is built before the machine exists.
-        if let Some(handle) = own.get() {
-            result.send(("reset", save(handle)))?;
-        }
-        Ok(())
-    });
-    let own = Arc::clone(&handle);
-    let mut is_first = true;
-    config.on_event = Box::new(move |_, event| {
-        if matches!(event, Event::Started { .. }) && std::mem::take(&mut is_first) {
-            let _ = sender.send(("first start", save(own.get().unwrap())));
-        }
-        let _ = event_sender.send(event);
-    });
-    let guest = Running::new(config, move |config| {
-        let machine = Machine::new(host(), config).unwrap();
-        assert!(handle.set(machine.handle()).is_ok());
-        machine
-    });
-    let check = |expected: &str, (step, result): (&str, Result<Codes, String>)| {
-        assert_eq!(step, expected);
-        let codes = result.unwrap_or_else(|e| panic!("{step}: {e}"));
-        assert!(
-            codes.contains(&Code::MachineNotSaveable),
-            "{step}: {codes:?}"
-        );
-    };
-    check("first start", results.recv().unwrap());
-    // While a VM starts, a request changes nothing, because that VM is new enough.
-    let result = loop {
-        guest.handle.reset().unwrap();
-        if let Ok(result) = results.recv_timeout(Duration::from_millis(20)) {
-            break result;
-        }
-    };
-    check("reset", result);
-    guest.end();
-    let events: Vec<_> = events.try_iter().collect();
-    assert!(!events.contains(&Event::Paused), "{events:?}");
 }
 
-/// Both reasons apply after a failure, because no later VM can be saved either.
+/// Only a restore has it.
 #[test]
-fn the_reasons_stay_after_a_failure() {
-    struct Panics;
-    impl Device for Panics {
-        fn read(&self, _: u64, _: &mut [u8]) -> Option<ConfigChange> {
-            panic!("as the test wants");
-        }
-        fn write(&self, _: u64, _: &[u8]) -> Option<ConfigChange> {
-            None
-        }
-    }
-
-    // mov dx, 0x310; in al, dx
-    const CODE: &[u8] = &[0xba, 0x10, 0x03, 0xec];
-    let mut image = vec![0xf4; IMAGE];
-    image[IMAGE - 16..][..CODE.len()].copy_from_slice(CODE);
-    let mut config = config(image, 1);
-    config.failure_timeout = Duration::MAX;
-    config.add_devices = Box::new(|_, _, editor| {
-        editor.add_ports(0x310, 1, Arc::new(Panics))?;
-        Ok(())
-    });
-    let guest = Running::new(config, |config| Machine::new(host(), config).unwrap());
-    while guest.handle.state() != VmState::Failed {
-        std::thread::yield_now();
-    }
-    let codes = |blockers: &[Blocker]| -> Vec<_> { blockers.iter().map(|b| b.code).collect() };
-    let expected = [Code::VmFailed, Code::MachineNotSaveable];
-    assert_eq!(codes(&guest.handle.blockers(IO_LIMIT)), expected);
-    let files = [empty_file(), empty_file()];
-    let [state, ram] = &files;
-    let files = SaveFiles { state, ram };
-    match guest.handle.save(&files, Duration::MAX, &|| false) {
-        Err(SaveError::Blocked(blockers)) => assert_eq!(codes(&blockers), expected),
-        other => panic!("{other:?}"),
-    }
-    assert!(guest.handle.end());
+fn a_new_vm_has_no_saved_firmware() {
+    let mut config = config(vec![0xf4; IMAGE], 1);
+    config.boot = BootSource::SavedFirmware;
+    let error = Machine::new(host(), config).unwrap_err();
+    assert!(matches!(error, MachineError::NoSavedFirmware), "{error}");
 }
 
 fn empty_file() -> File {

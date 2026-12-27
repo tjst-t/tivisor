@@ -75,10 +75,11 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::blockers::{Blocker, Code};
+use crate::blockers::Blocker;
 use crate::clock::{ClockError, ClockMoment, ClockState};
 use crate::control::WeakControlHandle;
 use crate::devices::{Devices, NotFlushed, NotStopped, StoppedDevices};
+use crate::firmware::AttachedFirmware;
 use crate::interrupts::StoppedInterrupts;
 use crate::limit::Limit;
 use crate::machine::{LateAnswer, OperationError};
@@ -336,14 +337,15 @@ pub(crate) type SerialPort = Serial<Box<dyn Write + Send>>;
 /// What a save needs of a VM. This keeps the VM alive.
 pub(crate) struct Source {
     pub(crate) vm: Arc<Vm>,
-    /// `None` if there is no format for this kind of VM yet.
-    pub(crate) machine: Option<MachineVersion>,
+    pub(crate) machine: MachineVersion,
     pub(crate) topology: Topology,
     pub(crate) identity: SystemIdentity,
     pub(crate) vcpus: Vec<VcpuConfiguration>,
     pub(crate) clock: Arc<Rtc>,
     pub(crate) power: Arc<PowerManagement>,
     pub(crate) serial: Arc<SerialPort>,
+    /// If the VM starts from firmware.
+    pub(crate) firmware: Option<AttachedFirmware>,
     pub(crate) devices: Devices,
     pub(crate) control: WeakControlHandle,
 }
@@ -556,14 +558,6 @@ impl<'a> VmWithVcpus<'a> {
             states,
         } = self;
         let source = vm.source;
-        // The caller has looked for this reason before the VM was paused, also during a reset.
-        let machine = source.machine.ok_or_else(|| {
-            SaveError::Blocked(vec![Blocker {
-                code: Code::MachineNotSaveable,
-                slot: None,
-                since: None,
-            }])
-        })?;
         let ioapic = stopped.interrupts.state(&clocks.moment, &states);
         let (ioapic, corrected_inputs) = ioapic.map_err(SaveError::Interrupts)?;
         let pci = source.control.ask_for_pci_state();
@@ -600,10 +594,11 @@ impl<'a> VmWithVcpus<'a> {
             power: source.power.state(),
             serial: source.serial.state(),
             pci,
+            firmware: source.firmware.as_ref().map(AttachedFirmware::state),
         };
         let state = SavedState {
             id: SavedId::random().map_err(SaveError::Id)?,
-            machine,
+            machine: source.machine,
             contents,
         };
         Ok(VmWithState {

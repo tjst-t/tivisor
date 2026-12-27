@@ -11,6 +11,7 @@ use std::io::{self, Read};
 
 mod configuration;
 mod file;
+mod firmware;
 pub(crate) mod format;
 mod kvm;
 #[cfg(not(miri))]
@@ -22,12 +23,17 @@ mod ram;
 mod tests;
 
 pub use configuration::{Configuration, CpuidEntry, DeviceKind, DeviceSlot, VcpuConfiguration};
+pub use firmware::{FirmwareImage, FirmwareState};
 pub use format::{FormatError, ItemError};
 pub use ram::RamFileError;
+
+pub use crate::fw_cfg::{FwCfgState, ItemChecksum};
 pub(crate) use ram::{read_ram, write_ram};
 
 use crate::clock::ClockState;
+use crate::cpuid::told_uefi_address_bits;
 use crate::interrupts::IoapicState;
+use crate::lpc;
 use crate::pci::PciState;
 use crate::power::PowerState;
 use crate::rtc::RtcState;
@@ -85,6 +91,9 @@ pub enum MachineVersion {
     /// The third version of the machine for direct boot of Linux. The first one had no tables for
     /// SMBIOS, and the second one no VM Generation ID. VMs with these cannot be restored.
     DirectBoot3,
+    /// The first version of the machine that starts from UEFI firmware. The guest finds the image of
+    /// the firmware, its configuration device and the LPC bridge.
+    Uefi1,
 }
 
 /// Gives each machine its type and its version. It does not compile if one is missing.
@@ -112,6 +121,7 @@ macro_rules! machines {
 // The document has the same list.
 machines! {
     DirectBoot3 = 1, version 3;
+    Uefi1 = 2, version 1;
 }
 
 impl MachineVersion {
@@ -120,10 +130,25 @@ impl MachineVersion {
         let addresses = &configuration.addresses;
         let possible = match self {
             Self::DirectBoot3 => addresses.is_direct_boot(),
+            // The firmware calculates the same from what it finds in the CPUID.
+            Self::Uefi1 => configuration.vcpus.iter().all(|vcpu| {
+                let bits = vcpu
+                    .cpuid()
+                    .and_then(|cpuid| told_uefi_address_bits(&cpuid));
+                bits.is_some_and(|bits| addresses.is_uefi(bits))
+            }),
         };
         possible
             .then_some(())
             .ok_or("the address ranges for this type of machine")
+    }
+
+    /// Whether the VM has firmware, and the devices for it.
+    fn has_firmware(self) -> bool {
+        match self {
+            Self::DirectBoot3 => false,
+            Self::Uefi1 => true,
+        }
     }
 }
 
@@ -157,6 +182,8 @@ pub struct Contents {
     pub serial: SerialState,
     /// The PCI bus with its devices.
     pub pci: PciState,
+    /// The firmware, if the VM starts from it.
+    pub firmware: Option<FirmwareState>,
 }
 
 // The document has the same list, and says what to do when it changes. Numbers of types are never
@@ -170,6 +197,7 @@ sections!(Contents {
     power: PowerState = 6, version 1;
     serial: SerialState = 7, version 2;
     pci: PciState = 8, version 3;
+    firmware: Option<FirmwareState> = 9, version 1;
 });
 
 /// Why a [`SavedState`] could not be read or written.
@@ -251,9 +279,13 @@ impl SavedState {
             power: _,
             serial: _,
             pci,
+            firmware,
         } = &self.contents;
         let checked = self.machine.check(configuration);
         checked.map_err(|item| wrong("configuration")(item.into()))?;
+        let has_firmware = self.machine.has_firmware();
+        let is_expected = firmware.is_some() == has_firmware;
+        check("firmware", is_expected, "whether there is firmware")?;
 
         let count = configuration.vcpus.len();
         let ids = vcpus.iter().map(|vcpu| vcpu.id);
@@ -264,10 +296,11 @@ impl SavedState {
         check("clocks", is_complete, "the number of TSCs")?;
         let unfinished = ioapic.check_eois(vcpus.iter().map(|vcpu| &vcpu.lapic));
         unfinished.map_err(|e| wrong("ioapic")(e.into()))?;
-        // The host bridge comes first.
+        // The host bridge comes first. The bridge for the firmware has the last slot.
         let slots = [0]
             .into_iter()
-            .chain(configuration.devices.iter().map(|d| d.slot));
+            .chain(configuration.devices.iter().map(|d| d.slot))
+            .chain(has_firmware.then_some(lpc::SLOT));
         let is_same = pci.functions.iter().map(|f| f.slot).eq(slots);
         check("pci", is_same, "the slots of the devices")
     }

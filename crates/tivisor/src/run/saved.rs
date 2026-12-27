@@ -14,7 +14,7 @@ use tivisor::saved::{Configuration, DeviceKind, RamFileError, SavedState};
 use tivisor::vm::{RamAllocation, VmError};
 use tivisor::vmgenid::OnRestore;
 
-use super::{DiskArgument, RNG_SLOT, number};
+use super::{Boot, DiskArgument, RNG_SLOT, number};
 use crate::saved_files::{STATE, SavedFiles};
 
 /// How [`MachineError::NotRestored`] begins. The messages here have the same beginning, so it is
@@ -180,6 +180,7 @@ fn size(bytes: u64) -> String {
 pub(super) fn read_state(
     files: &SavedFiles,
     limit: RamLimit,
+    boot: &Boot,
     disk_slots: &[u8],
     nic_slots: &[u8],
 ) -> Result<SavedState, String> {
@@ -187,10 +188,35 @@ pub(super) fn read_state(
     super::defects::before_state();
     let state = SavedState::read_from_file(&files.state)
         .map_err(|e| format!("the file {STATE:?} of the saved VM is not usable: {e}"))?;
+    // First, because the devices of both kinds have other places.
+    check_start(state.contents.firmware.is_some(), boot)?;
     let configuration = &state.contents.configuration;
     limit.check(configuration.ram())?;
     check_devices(configuration, disk_slots, nic_slots)?;
     Ok(state)
+}
+
+/// Whether there is a kernel is the only thing in the arguments that tells how the VM was started.
+fn check_start(has_firmware: bool, boot: &Boot) -> Result<(), String> {
+    let has_kernel = match boot {
+        Boot::Kernel { .. } => true,
+        Boot::Firmware(_) | Boot::SavedFirmware => false,
+    };
+    match (has_firmware, has_kernel) {
+        (true, true) => Err(
+            "the saved VM was started with firmware, but the arguments have --kernel\nhint: leave \
+             out --kernel, --initramfs and --cmdline; the VM continues with the firmware that was \
+             saved with it"
+                .into(),
+        ),
+        (false, false) => Err(
+            "the saved VM was started with a kernel, but the arguments have none\nhint: give the \
+             same --kernel, --initramfs and --cmdline as for the saved VM, which its next restart \
+             needs"
+                .into(),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// The library would find the same, but only one device after the other.
@@ -292,6 +318,9 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
             "both files in the directory have to be from the same save"
         }
         VmNotRestored::OtherDevice { .. } | VmNotRestored::Pci(_) => DEVICES_ADVICE,
+        VmNotRestored::OtherFirmwareItem { .. } => {
+            "use the version of TiVisor that has saved the VM"
+        }
         VmNotRestored::Vm(VmError::AllocateRam(e)) if e.raw_os_error() == Some(libc::EFBIG) => {
             "the limit for the size of files (ulimit -f) has to be at least as large as the RAM"
         }

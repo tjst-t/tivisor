@@ -24,7 +24,8 @@ pub struct Configuration {
     pub vcpus: Vec<VcpuConfiguration>,
     /// The guest physical addresses.
     pub addresses: AddressMap,
-    /// The PCI devices, in the order of the slots. The host bridge is not here.
+    /// The PCI devices, in the order of the slots. Those that every VM of this type of machine has
+    /// are not here: the host bridge, and the LPC bridge for firmware.
     pub devices: Vec<DeviceSlot>,
     /// What the guest reads about the system. It is needed for the resets after the restore.
     pub identity: SystemIdentity,

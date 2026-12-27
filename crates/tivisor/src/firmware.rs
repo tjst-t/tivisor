@@ -11,16 +11,17 @@ use std::sync::Arc;
 
 use crate::acpi;
 use crate::address_map::{self, AddressMap};
-use crate::bus::BusEditor;
+use crate::bus::{BusEditor, BusError};
 use crate::fw_cfg::{self, FwCfg, Items};
 use crate::host::Host;
 use crate::lpc;
 use crate::machine::MachineError;
 use crate::pci::PciRoot;
-use crate::saved::MAX_VCPUS;
+use crate::restore::VmNotRestored;
+use crate::saved::{FirmwareImage, FirmwareState, MAX_VCPUS};
 use crate::smbios::{self, Hardware, SystemIdentity};
 use crate::vcpu::Vcpu;
-use crate::vm::Vm;
+use crate::vm::{Vm, VmError};
 
 /// The number of vCPUs at the start. The firmware waits for exactly as many.
 const KEY_VCPUS: u16 = 0x0005;
@@ -36,10 +37,12 @@ const PXE: (&str, &[u8]) = ("opt/org.tianocore/IPv4PXESupport", b"no");
 const BOOT_ORDER: &str = "bootorder";
 
 /// UEFI firmware from which a VM starts. It is kept to start with the same after each reset.
+#[derive(Clone)]
 pub struct Firmware {
     /// The image, as `scripts/build-firmware.sh` makes it. It must have [`Self::IMAGE_SIZE`] bytes.
-    pub image: Vec<u8>,
+    pub image: Arc<[u8]>,
     /// The PCI slots of the virtio-blk disks from which the firmware tries to boot, in this order.
+    /// Each can be here once.
     ///
     /// Programs that the firmware starts can only read these disks through it, so all disks should
     /// be here. If this is empty, the firmware tries all devices in an order of its own.
@@ -51,11 +54,18 @@ impl Firmware {
     pub const IMAGE_SIZE: u64 = address_map::FIRMWARE.len();
 
     /// This image. The firmware chooses the order of the disks itself.
-    pub fn new(image: Vec<u8>) -> Self {
+    pub fn new(image: impl Into<Arc<[u8]>>) -> Self {
         Self {
-            image,
+            image: image.into(),
             boot_order: Vec::new(),
         }
+    }
+
+    /// Whether disks can be in all of these slots, and none of them is here twice.
+    pub(crate) fn is_possible_order(slots: &[u8]) -> bool {
+        let is_new = |(i, slot): (usize, &u8)| !slots[..i].contains(slot);
+        slots.iter().all(|slot| (1..lpc::SLOT).contains(slot))
+            && slots.iter().enumerate().all(is_new)
     }
 
     /// The layout of a VM with `ram` bytes of RAM that starts from firmware on this host. It
@@ -65,26 +75,76 @@ impl Firmware {
     }
 }
 
-/// Adds the devices that the firmware needs, in their initial state. This comes before all other
-/// PCI devices, so that none of them can take the slot of the bridge.
-pub(crate) fn attach(
-    firmware: &Firmware,
-    identity: &SystemIdentity,
-    vm: &Vm,
-    vcpus: &[Vcpu],
-    root: &mut PciRoot,
-    editor: &mut BusEditor,
-) -> Result<(), MachineError> {
-    root.add(lpc::SLOT, Arc::new(lpc::bridge()))
-        .expect("the bus is still empty");
-    let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
-    let items = items(
-        &apic_ids,
-        &Hardware::of(vm, vcpus, identity)?,
-        &firmware.boot_order,
-    );
-    FwCfg::attach(editor, vm.ram(), items)?;
-    Ok(())
+/// The firmware of a saved VM.
+impl From<&FirmwareState> for Firmware {
+    fn from(state: &FirmwareState) -> Self {
+        Self {
+            image: Arc::clone(&state.image.0),
+            boot_order: state.boot_order.clone(),
+        }
+    }
+}
+
+/// The firmware of a VM with the device that it reads. A save needs both.
+pub(crate) struct AttachedFirmware {
+    firmware: Firmware,
+    device: Arc<FwCfg>,
+}
+
+impl AttachedFirmware {
+    /// Adds the devices that the firmware needs, in their initial state. This comes before all other
+    /// PCI devices, so that none of them can take the slot of the bridge. `items` are those of
+    /// [`Self::items`].
+    pub(crate) fn new(
+        firmware: Firmware,
+        items: Items,
+        vm: &Vm,
+        root: &mut PciRoot,
+        editor: &mut BusEditor,
+    ) -> Result<Self, BusError> {
+        root.add_fixed(lpc::SLOT, Arc::new(lpc::bridge()))
+            .expect("the bus is still empty");
+        let device = FwCfg::attach(editor, vm.ram(), items)?;
+        Ok(Self { firmware, device })
+    }
+
+    /// What the firmware can read in a VM with these vCPUs.
+    pub(crate) fn items(
+        firmware: &Firmware,
+        identity: &SystemIdentity,
+        vm: &Vm,
+        vcpus: &[Vcpu],
+    ) -> Result<Items, VmError> {
+        let apic_ids: Vec<_> = vcpus.iter().map(Vcpu::id).collect();
+        let hardware = Hardware::of(vm, vcpus, identity)?;
+        Ok(items(&apic_ids, &hardware, &firmware.boot_order))
+    }
+
+    /// Takes the state while all vCPUs are stopped. The bridge is a part of the PCI bus.
+    pub(crate) fn state(&self) -> FirmwareState {
+        FirmwareState {
+            image: FirmwareImage(Arc::clone(&self.firmware.image)),
+            boot_order: self.firmware.boot_order.clone(),
+            items: self.device.checksums(),
+            device: self.device.state(),
+        }
+    }
+
+    /// Continues with a state, before any vCPU has run. This VM was created with the image and the
+    /// order in there.
+    pub(crate) fn set_state(&self, state: &FirmwareState) -> Result<(), VmNotRestored> {
+        // Names all fields, so that none can be forgotten.
+        let FirmwareState {
+            image: _,
+            boot_order: _,
+            items,
+            device,
+        } = state;
+        let same = self.device.check_items(items);
+        same.map_err(|item| VmNotRestored::OtherFirmwareItem { item })?;
+        self.device.set_state(device)?;
+        Ok(())
+    }
 }
 
 /// What the firmware can read. The order of the files decides their keys, so it must stay.

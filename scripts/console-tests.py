@@ -4,7 +4,7 @@
 It starts the cloud image of scripts/try-ubuntu.sh with UEFI, and then uses the login, the shell,
 editors, the menu of the boot loader and that of the firmware. The console runs in tmux, which
 draws the screen, so this checks what a person sees. `cargo test` does not include this, because it
-downloads 600 MB (only once) and takes about 5 minutes.
+downloads 600 MB (only once) and takes about 7 minutes.
 
     cargo build --release && scripts/build-firmware.sh
     scripts/console-tests.py [--keep] [PART...]
@@ -41,6 +41,8 @@ class Console:
     def __init__(self, directory, disks):
         self.directory = directory
         self.api = directory + "/api/socket"
+        self.disks = disks
+        self.moves = 0
         self.log = directory + "/serial.log"
         self.messages = directory + "/messages.log"
         self.password = None
@@ -130,8 +132,13 @@ class Console:
         self.keys("C-]", "q")
         return self.wait(r"LEFT 0\nHOST>")
 
-    def login(self, seconds=120):
-        self.wait(r"console-password\n(.*\n)*try-ubuntu login: *$", seconds)
+    def output(self):
+        """All that the guest has printed, also while no console was connected."""
+        with open(self.log, encoding="utf-8", errors="replace") as file:
+            return file.read()
+
+    def login(self, seconds=120, prompt=r"console-password\n(.*\n)*try-ubuntu login: *$"):
+        self.wait(prompt, seconds)
         self.type("ubuntu")
         self.keys("Enter")
         self.wait(r"Password: *$")
@@ -146,6 +153,38 @@ class Console:
 
     def command(self, name):
         subprocess.run([TIVISOR, name, "--api", self.api], check=True, stdout=subprocess.DEVNULL)
+
+    def restores(self):
+        with open(self.messages, encoding="utf-8") as file:
+            return file.read().count("tivisor: restored the saved VM")
+
+    def move(self):
+        """Saves the VM, and continues it in a new process, which gets no image of the firmware."""
+        self.keys("C-]", "q")
+        # The rest of a menu can be on the same lines.
+        self.wait(r"\nLEFT 0.*\nHOST>")
+        saved = f"{self.directory}/saved-{self.moves}"
+        self.moves += 1
+        subprocess.run([TIVISOR, "save", "--api", self.api, saved, "--terminate"],
+                       check=True, stdout=subprocess.DEVNULL, timeout=120)
+        expect(self.vm.wait(60) == 0, "wrong exit code of the saved VM")
+        with open(self.log, "ab") as output, open(self.messages, "ab") as errors:
+            self.vm = subprocess.Popen(
+                [TIVISOR, "restore", saved, "--api", self.api] + self.disks,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=errors,
+                start_new_session=True,
+            )
+        end = time.monotonic() + 60
+        # The API answers earlier, while the VM still reads the files.
+        while self.restores() < self.moves:
+            expect(self.vm.poll() is None, "the VM is not restored")
+            expect(time.monotonic() < end, "the restore takes too long")
+            time.sleep(0.1)
+        # Each one needs as much space as the RAM.
+        shutil.rmtree(saved)
+        self.connect()
 
     def menu(self, how):
         """Restarts the VM, and stops at the menu of the boot loader."""
@@ -424,6 +463,51 @@ def firmware(vm):
         shutil.rmtree(directory)
 
 
+def move(vm):
+    """The VM continues in another process: in the shell, in the menus, and while it starts."""
+    vm.run("cat /proc/sys/kernel/random/boot_id >/tmp/boot; echo kept | sudo tee /var/kept; sync")
+    # It ends half a minute after the start, and then clears the line with the prompt.
+    vm.run("while systemctl is-active -q systemd-fsckd; do sleep 1; done", 90)
+    vm.run("(while sleep 0.1; do echo >>/tmp/ticks; done) & true")
+    for _ in range(3):
+        vm.move()
+        screen = vm.run("cmp /tmp/boot /proc/sys/kernel/random/boot_id && echo SAME")
+        expect("SAME" in screen, "the guest has started again")
+        screen = vm.run("a=$(wc -l </tmp/ticks); sleep 2; b=$(wc -l </tmp/ticks);"
+                        " [ $b -gt $a ] && echo RUNS")
+        expect("RUNS" in screen, "a program does not continue")
+        screen = vm.run("sudo dmesg --level emerg,alert,crit,err | grep -ci 'corrupt\\|ext4\\|i/o'")
+        expect(re.search(r"^0$", screen, re.MULTILINE), "the kernel reports errors")
+    # A restart after the restore, from the image in the saved data.
+    vm.menu(lambda: vm.command("reset"))
+    vm.move()
+    # The menu does not draw itself again, but it takes the keys.
+    vm.keys("Down")
+    vm.wait(r"\*Advanced options")
+    vm.keys("Enter")
+    vm.wait(r"\*Ubuntu, with Linux 6.8.0-\d+-generic +│")
+    vm.move()
+    vm.keys("Enter")
+    vm.login()
+    expect("kept" in vm.run("cat /var/kept"), "a file is lost")
+    # At moments that differ each time: the firmware, the boot loader and the start of the kernel.
+    before = len(vm.output())
+    vm.command("reset")
+    for _ in range(8):
+        time.sleep(0.7)
+        vm.move()
+    # The guest can print its prompt just before the last connection, which then does not show it.
+    # After Enter, it prints it again.
+    end = time.monotonic() + 120
+    while "try-ubuntu login: " not in vm.output()[before:]:
+        expect(time.monotonic() < end, "the guest does not start")
+        time.sleep(0.1)
+    time.sleep(1)
+    vm.keys("Enter")
+    time.sleep(1)
+    vm.login(prompt=r"try-ubuntu login:")
+
+
 def reset_in_editor(vm):
     """vim changes what the arrow keys send, and a reset gives it no chance to undo that."""
     vm.type("TERM=xterm-256color vim /etc/hosts")
@@ -457,7 +541,7 @@ def leave(vm):
 
 
 PARTS = [first_login, shell, editors, paste, reboot, older_kernel, rescue, forgotten_password]
-PARTS += [firmware, reset_in_editor, leave]
+PARTS += [firmware, move, reset_in_editor, leave]
 
 
 def main():
@@ -504,6 +588,7 @@ def main():
             print("--- the screen\n" + vm.screen() + "\n--- the messages of tivisor")
             with open(vm.messages) as file:
                 print(file.read())
+            print("--- the end of the serial output\n" + vm.output()[-3000:])
     finally:
         if keep and vm:
             print(f"The VM is in {directory}. Use: tmux -S {directory}/tmux attach")

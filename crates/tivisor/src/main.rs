@@ -106,6 +106,8 @@ Arguments of restore, which begin with a directory:
   --kernel FILE, --initramfs FILE, --cmdline TEXT
                       As for run. The guest already has its kernel, so these are for its next
                       restart. Give the same as for the saved VM; restore does not compare them.
+                      Give none of them for a VM that was started with --firmware: it keeps its
+                      firmware, which was saved with it.
   --disk FILE, --read-only-disk FILE, --nic NAME,MAC
                       As for run. There must be as many as in the saved VM, in the same order,
                       and with the same sizes and addresses. The content of the disks has to be
@@ -127,11 +129,12 @@ Arguments of restore, which begin with a directory:
                       too. With more than 600, programs in the guest can read wrong times for a
                       moment, even smaller ones than before.
   --generation-id new|keep
-                      new, the default, gives the VM a new VM Generation ID, so that Linux creates
-                      new random seeds. keep is only right if no other VM continues from the same
-                      saved data, now or later.
-The number of vCPUs, the RAM, the UUID and the serial number come from the saved VM. Everything else
-is as for run.
+                      new, the default, gives the VM a new VM Generation ID. Linux then creates new
+                      random seeds, but only with the driver vmgenid, which some images do not have.
+                      keep is only right if no other VM continues from the same saved data, now or
+                      later.
+The number of vCPUs, the RAM, the firmware, the UUID and the serial number come from the saved VM.
+Everything else is as for run.
 Only one VM may continue from the same saved data, unless each has its own copy of the disks and
 another address in the network. The files contain all of the memory of the guest, also its keys and
 passwords, so nobody else should be able to read them.
@@ -189,8 +192,7 @@ Arguments of save, besides a directory for the files:
                       the name of the process as Instance.
 Without --terminate, the VM stays paused after a success, with its devices, so that its disks can
 be copied. Do not use the saved VM with these disks after the VM has run again. If it has done that
-already, there is a warning. If the save fails, the VM is as before. A VM with --firmware
-cannot be saved yet.
+already, there is a warning. If the save fails, the VM is as before.
 The files contain all of the memory of the guest, also its keys and passwords. Until they are
 complete, their names end with .partial. If save is killed, such files stay, and the VM can be
 paused. Delete them only if that VM still runs or is paused. If it has ended, they can be its only

@@ -313,12 +313,14 @@ fn assert_same_state(saved: &Contents, now: &Contents, time: Duration) {
         power,
         serial,
         pci,
+        firmware,
     } = now;
     assert_eq!(*configuration, saved.configuration);
     assert_eq!(*ioapic, saved.ioapic);
     assert_eq!(*power, saved.power);
     assert_eq!(*serial, saved.serial);
     assert_eq!(*pci, saved.pci);
+    assert_eq!(*firmware, saved.firmware);
     let mut rtc = rtc.clone();
     assert!(rtc.host_time >= saved.rtc.host_time);
     rtc.host_time = saved.rtc.host_time;

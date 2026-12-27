@@ -25,7 +25,7 @@ use crate::control::{
 };
 use crate::devices::{Devices, Health};
 use crate::ending::{END_TIMEOUT, Ending};
-use crate::firmware::{self, Firmware};
+use crate::firmware::{AttachedFirmware, Firmware};
 use crate::host::Host;
 use crate::host_work::UnfinishedIo;
 use crate::limit::Limit;
@@ -35,7 +35,7 @@ use crate::power::PowerManagement;
 use crate::restore::{VmNotRestored, WaitingDevices};
 use crate::rtc::{Battery, Rtc};
 use crate::save::{SavedMoment, SerialPort, Source, Stopped};
-use crate::saved::{MachineVersion, VcpuConfiguration};
+use crate::saved::{MachineVersion, SavedState, VcpuConfiguration};
 use crate::serial::{self, Serial, SerialInput};
 use crate::smbios::SystemIdentity;
 use crate::stop::REPEAT;
@@ -81,11 +81,42 @@ pub enum BootSource {
     /// Boots Linux without firmware.
     Kernel(Kernel),
     /// Starts UEFI firmware, which then boots from a disk. PCI slot 31 belongs to a device of the
-    /// firmware, so no other device can have it. Such a VM cannot be saved yet.
+    /// firmware, so no other device can have it.
     Firmware(Firmware),
+    /// Starts the firmware of the saved VM. This is only for [`Machine::restore`]: the saved data have
+    /// the firmware, so nobody needs its image again.
+    SavedFirmware,
 }
 
 impl BootSource {
+    /// The start of a new VM.
+    fn of_new_vm(self) -> Result<Start, MachineError> {
+        match self {
+            Self::Kernel(kernel) => Ok(Start::Kernel(kernel)),
+            Self::Firmware(firmware) => Ok(Start::Firmware(firmware)),
+            Self::SavedFirmware => Err(MachineError::NoSavedFirmware),
+        }
+    }
+
+    /// The start of a saved VM, for its resets.
+    fn of_saved_vm(self, state: &SavedState) -> Result<Start, MachineError> {
+        match (self, state.machine, &state.contents.firmware) {
+            (Self::Kernel(kernel), MachineVersion::DirectBoot3, _) => Ok(Start::Kernel(kernel)),
+            (Self::SavedFirmware, MachineVersion::Uefi1, Some(firmware)) => {
+                Ok(Start::Firmware(firmware.into()))
+            }
+            _ => Err(MachineError::OtherStart),
+        }
+    }
+}
+
+/// A [`BootSource`] that has everything for the start.
+enum Start {
+    Kernel(Kernel),
+    Firmware(Firmware),
+}
+
+impl Start {
     /// Finds the errors of [`Self::load`] that do not depend on the VM, before there is one.
     fn check(
         &self,
@@ -95,7 +126,13 @@ impl BootSource {
     ) -> Result<(), MachineError> {
         match self {
             Self::Kernel(kernel) => linux::check(map, &kernel.source(identity, id))?,
-            Self::Firmware(firmware) => vm::check_firmware(map, &firmware.image)?,
+            Self::Firmware(firmware) => {
+                vm::check_firmware(map, &firmware.image)?;
+                if !Firmware::is_possible_order(&firmware.boot_order) {
+                    let slots = firmware.boot_order.clone();
+                    return Err(MachineError::BootOrder { slots });
+                }
+            }
         }
         Ok(())
     }
@@ -108,11 +145,11 @@ impl BootSource {
         }
     }
 
-    /// How a VM with this start is saved. `None` if that is not possible yet.
-    fn saved_as(&self) -> Option<MachineVersion> {
+    /// How a VM with this start is saved.
+    fn saved_as(&self) -> MachineVersion {
         match self {
-            Self::Kernel(_) => Some(MachineVersion::DirectBoot3),
-            Self::Firmware(_) => None,
+            Self::Kernel(_) => MachineVersion::DirectBoot3,
+            Self::Firmware(_) => MachineVersion::Uefi1,
         }
     }
 
@@ -132,11 +169,15 @@ impl BootSource {
         vcpus: &[Vcpu],
         root: &mut PciRoot,
         editor: &mut BusEditor,
-    ) -> Result<(), MachineError> {
+    ) -> Result<Option<AttachedFirmware>, MachineError> {
         match self {
-            Self::Kernel(_) => Ok(()),
+            Self::Kernel(_) => Ok(None),
             Self::Firmware(firmware) => {
-                firmware::attach(firmware, identity, vm, vcpus, root, editor)
+                let items = AttachedFirmware::items(firmware, identity, vm, vcpus)?;
+                let firmware = firmware.clone();
+                Ok(Some(AttachedFirmware::new(
+                    firmware, items, vm, root, editor,
+                )?))
             }
         }
     }
@@ -276,7 +317,15 @@ pub enum MachineError {
     Device(DeviceError),
     /// The clocks cannot be as in the saved data that the VM was restored from.
     Clocks(ClockError),
-    /// The saved VM was not started in the way of [`Config::boot`].
+    /// The firmware cannot boot from disks in these PCI slots ([`Firmware::boot_order`]).
+    BootOrder {
+        /// The slots.
+        slots: Vec<u8>,
+    },
+    /// [`BootSource::SavedFirmware`] is not for a new VM.
+    NoSavedFirmware,
+    /// The saved VM was not started in the way of [`Config::boot`]. One with firmware needs
+    /// [`BootSource::SavedFirmware`].
     OtherStart,
     /// The saved VM has not the vCPUs of [`Config::topology`].
     OtherTopology {
@@ -330,6 +379,10 @@ impl fmt::Display for MachineError {
             Self::Bars(e) => e.fmt(f),
             Self::Device(e) => write!(f, "cannot add a device: {e}"),
             Self::Clocks(e) => e.fmt(f),
+            Self::BootOrder { slots } => {
+                write!(f, "the firmware cannot boot from the PCI slots {slots:?}")
+            }
+            Self::NoSavedFirmware => write!(f, "a new VM has no saved firmware"),
             Self::OtherStart => write!(f, "the saved VM was started in another way"),
             Self::OtherTopology { saved, expected } => {
                 let [saved, expected] = [saved.vcpus(), expected.vcpus()];
@@ -380,7 +433,9 @@ impl Error for MachineError {
             Self::NotEnded(e) => Some(e),
             Self::Clocks(e) => Some(e),
             Self::NotRestored(e) => Some(e),
-            Self::OtherStart
+            Self::BootOrder { .. }
+            | Self::NoSavedFirmware
+            | Self::OtherStart
             | Self::OtherTopology { .. }
             | Self::OtherRam { .. }
             | Self::SavedVmIsGone
@@ -503,6 +558,8 @@ struct Parts {
     clock: Arc<Rtc>,
     clock_status: ClockStatus,
     serial: Arc<SerialPort>,
+    /// If the VM starts from firmware.
+    firmware: Option<AttachedFirmware>,
     /// For saving the VM.
     configuration: Vec<VcpuConfiguration>,
 }
@@ -770,9 +827,6 @@ struct State {
     ram: RamStatus,
     /// Of all vCPUs.
     ids: Vec<u32>,
-    /// Whether there is no format for saving a VM that starts like this. It is the same for every
-    /// VM of the machine.
-    has_no_format: bool,
     /// The value is in the RAM of the VM too, and each reset writes it again (S-L3).
     id: MachineId,
 }
@@ -967,7 +1021,6 @@ impl Shared {
                 statistics: ResetStatistics::default(),
                 ram,
                 ids: Vec::new(),
-                has_no_format: false,
                 // `Machine::with_stage` sets it.
                 id: MachineId {
                     value: GenerationId::from_bytes([0; 16]),
@@ -1079,7 +1132,6 @@ impl Shared {
                 state_since: None,
                 busy_since: state.operating.as_ref().map(|o| o.since),
                 tsc_is_unknown: false,
-                machine_has_no_format: state.has_no_format,
                 devices: Vec::new(),
             };
             let exists = facts.state.exists();
@@ -1719,8 +1771,7 @@ impl MachineHandle {
     /// `io_limit`, which is [`IO_LIMIT`](crate::blockers::IO_LIMIT) for a save.
     ///
     /// The list can be out of date when the caller gets it, so it promises nothing. While there is
-    /// no VM, or its devices are gone already, the reasons that belong to them are missing, except
-    /// for [`Code::MachineNotSaveable`](crate::blockers::Code::MachineNotSaveable). **An
+    /// no VM, or its devices are gone already, the reasons that belong to them are missing. **An
     /// empty list therefore does not mean that the VM can be saved** during its first start and
     /// during a reset, and when it ends without an error. If it ends because of an error, the list
     /// has [`Code::VmFailed`](crate::blockers::Code::VmFailed) as soon as that is known.
@@ -1954,7 +2005,7 @@ struct Plan {
     map: AddressMap,
     topology: Topology,
     ram_allocation: RamAllocation,
-    boot: BootSource,
+    boot: Start,
     identity: SystemIdentity,
     serial: Output,
     serial_input: SerialInput,
@@ -2029,7 +2080,8 @@ impl Plan {
         let com1 = Arc::new(Serial::new(output, interrupts.line(serial::COM1_IRQ)));
         editor.add_ports(serial::COM1, serial::PORTS, Arc::<SerialPort>::clone(&com1))?;
         let mut root = PciRoot::new();
-        self.boot
+        let firmware = self
+            .boot
             .attach(&self.identity, vm, &vcpus, &mut root, &mut editor)?;
         (self.add_devices)(vm, &mut root, &mut editor)?;
         self.boot.configure(&root, &self.map)?;
@@ -2051,6 +2103,7 @@ impl Plan {
             clock,
             clock_status,
             serial: com1,
+            firmware,
             configuration,
         })
     }
@@ -2115,13 +2168,14 @@ impl Machine {
         config: Config,
         canceled: &dyn Fn() -> bool,
     ) -> Result<Self, MachineError> {
-        let map = config.boot.address_map(&host, config.ram)?;
+        let boot = config.boot.of_new_vm()?;
+        let map = boot.address_map(&host, config.ram)?;
         let mut plan = Plan {
             host,
             map,
             topology: config.topology,
             ram_allocation: config.ram_allocation,
-            boot: config.boot,
+            boot,
             identity: config.identity,
             serial: Output::new(config.serial),
             serial_input: config.serial_input,
@@ -2171,7 +2225,6 @@ impl Machine {
         let shared = Shared::new(Phase::Created, kept.limits.delays(), ram);
         {
             let mut state = shared.lock();
-            state.has_no_format = plan.boot.saved_as().is_none();
             state.id = id;
             let vcpus = 0..plan.topology.vcpus();
             state.ids = vcpus.map(|index| plan.topology.apic_id(index)).collect();
@@ -2510,6 +2563,7 @@ impl Machine {
             clock,
             clock_status: _,
             serial,
+            firmware,
             configuration,
         } = parts;
         let watch = vm.watch();
@@ -2523,6 +2577,7 @@ impl Machine {
             clock: Arc::clone(&clock),
             power,
             serial,
+            firmware,
             devices: control.devices(),
             control: handle.downgrade(),
         });
@@ -2773,7 +2828,7 @@ mod tests {
                 host,
                 topology: Topology::one_package(1),
                 ram_allocation: RamAllocation::Prepared,
-                boot: BootSource::Kernel(Kernel::new(Vec::new())),
+                boot: Start::Kernel(Kernel::new(Vec::new())),
                 identity: SystemIdentity::default(),
                 serial: Output::new(Box::new(io::sink())),
                 serial_input: SerialInput::new(),
@@ -2875,7 +2930,7 @@ mod tests {
             }
         }
         MEMINFO.set(None);
-        machine.plan.boot = BootSource::Kernel(Kernel::new(linux::tests::image()));
+        machine.plan.boot = Start::Kernel(Kernel::new(linux::tests::image()));
         let result = machine.build(&|| false).map(|_| ());
         assert!(result.is_ok(), "{result:?}");
     }
@@ -2898,7 +2953,7 @@ mod tests {
             file.write_all_at(text.as_bytes(), 0).unwrap();
         };
         let mut machine = after_a_vm(64 << 20);
-        machine.plan.boot = BootSource::Kernel(Kernel::new(linux::tests::image()));
+        machine.plan.boot = Start::Kernel(Kernel::new(linux::tests::image()));
         let mut files = crate::host_files::HostFiles::open();
         files.meminfo = file.try_clone().into();
         machine.plan.host.replace_files(files);
@@ -2919,7 +2974,7 @@ mod tests {
     #[test]
     fn the_vcpus_share_one_clock_after_every_reset() {
         let mut machine = after_a_vm(64 << 20);
-        machine.plan.boot = BootSource::Kernel(Kernel::new(linux::tests::image()));
+        machine.plan.boot = Start::Kernel(Kernel::new(linux::tests::image()));
         machine.plan.topology = Topology::one_package(4);
         for _ in 0..3 {
             let Built { vm, parts, kept } = machine.build(&|| false).unwrap();

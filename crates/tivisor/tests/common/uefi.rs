@@ -31,6 +31,27 @@ pub fn firmware() -> Vec<u8> {
     })
 }
 
+/// An image of 4 MiB that starts with this code, which is in the last 4 KiB and in real mode.
+pub fn image_with(code: &[u8]) -> Vec<u8> {
+    const LAST_64_KIB: usize = 0x3f_0000;
+    let mut image = vec![0xf4; 0x40_0000];
+    let mut put = |offset: usize, data: &[u8]| {
+        image[offset..offset + data.len()].copy_from_slice(data);
+    };
+    put(0, &0x1234_5678u32.to_le_bytes());
+    // The descriptor table: size, address, and after it the empty descriptor and the data segment.
+    put(LAST_64_KIB + 0xe000, &[0x0f, 0, 0x10, 0xe0, 0xff, 0xff]);
+    put(LAST_64_KIB + 0xe010, &[0; 8]);
+    put(
+        LAST_64_KIB + 0xe018,
+        &0x00cf_9300_0000_ffffu64.to_le_bytes(),
+    );
+    put(LAST_64_KIB + 0xf000, code);
+    // The reset vector: a jump to 0xf000.
+    put(LAST_64_KIB + 0xfff0, &[0xe9, 0x0d, 0xf0]);
+    image
+}
+
 /// A disk of 1 MiB that contains only zeros. Its file has no name any more.
 pub fn empty_disk() -> Disk {
     disk(|path| File::create_new(path).unwrap().set_len(1 << 20).unwrap())

@@ -810,6 +810,11 @@ fn a_configuration_for_another_vm_is_refused() {
     );
     assert!(matches!(error, MachineError::OtherStart));
     let error = refused(
+        |config| config.boot = BootSource::SavedFirmware,
+        "another way",
+    );
+    assert!(matches!(error, MachineError::OtherStart));
+    let error = refused(
         |config| config.boot = BootSource::Kernel(Kernel::new(vec![0; 4096])),
         "not a valid bzImage",
     );

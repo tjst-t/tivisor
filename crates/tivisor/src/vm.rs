@@ -373,11 +373,13 @@ impl VmBuilder {
     }
 
     /// Creates a VM with a saved configuration, after checking that this host can provide it
-    /// (S-L2). `read` gets new RAM, and has to prepare it and to fill it with the saved content.
+    /// (S-L2). `read` gets new RAM, and has to prepare it and to fill it with the saved content. The
+    /// image is as for [`Self::with_firmware`].
     pub(crate) fn to_restore<E: From<VmError>>(
         host: &Host,
         configuration: &Configuration,
         allocation: RamAllocation,
+        image: &[u8],
         read: impl FnOnce(GuestMemory, &CheckedAllocation<'_>) -> Result<(GuestMemory, RamStatus), E>,
     ) -> Result<Self, E> {
         let Configuration {
@@ -385,6 +387,7 @@ impl VmBuilder {
             addresses,
             ..
         } = configuration;
+        check_firmware(addresses, image)?;
         let offer = Offer::new(host, topology)?;
         offer.check_saved(configuration)?;
         let ranges = addresses.ram_ranges();
@@ -392,12 +395,7 @@ impl VmBuilder {
         let ram = GuestMemory::new(&ranges).map_err(VmError::AllocateRam)?;
         let ram = read(ram, &allocation)?;
         Ok(Self::with_prepared(
-            host,
-            offer,
-            addresses,
-            *topology,
-            ram,
-            &[],
+            host, offer, addresses, *topology, ram, image,
         )?)
     }
 

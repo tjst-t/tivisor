@@ -38,6 +38,7 @@ pub(crate) const RESET_VALUE: u8 = 0x0f;
 
 /// Number of device numbers on a bus.
 pub(crate) const SLOTS: usize = 32;
+const _: () = assert!(SLOTS == u32::BITS as usize);
 
 /// A PCI function as its bus sees it.
 ///
@@ -279,6 +280,9 @@ pub struct PciRoot {
     host_bridge: Arc<HostBridge>,
     /// Function 0 of each device. No device has more functions.
     slots: [Option<Arc<dyn PciFunction>>; SLOTS],
+    /// The slots of the devices that belong to the type of machine, one bit for each. The others are
+    /// in the configuration of the VM.
+    fixed: u32,
     /// How many of [`Decoding::bus_master_stops`] are complete for each slot: their I/O has
     /// finished.
     finished_stops: [AtomicU64; SLOTS],
@@ -303,6 +307,7 @@ impl PciRoot {
         Self {
             host_bridge,
             slots,
+            fixed: 1 << 0,
             finished_stops: [const { AtomicU64::new(0) }; SLOTS],
             stopped: AtomicBool::new(false),
             port_registers: Mutex::default(),
@@ -319,6 +324,23 @@ impl PciRoot {
             }
             _ => Err(SlotUnavailable(slot)),
         }
+    }
+
+    /// Adds a device that every VM of this type of machine has, like the host bridge. A saved VM
+    /// has its state, but does not list it as a device.
+    pub(crate) fn add_fixed(
+        &mut self,
+        slot: u8,
+        function: Arc<dyn PciFunction>,
+    ) -> Result<(), SlotUnavailable> {
+        self.add(slot, function)?;
+        self.fixed |= 1 << slot;
+        Ok(())
+    }
+
+    /// Whether [`Self::add_fixed`] has added this device, or it is the host bridge.
+    pub(crate) fn is_fixed(&self, slot: u8) -> bool {
+        self.fixed & 1 << slot != 0
     }
 
     /// Does what firmware would do, for guests without it (S-K3): enables MMCONFIG and
@@ -1102,6 +1124,19 @@ mod tests {
         assert_eq!(add(31), Err(SlotUnavailable(31)));
         assert_eq!(add(32), Err(SlotUnavailable(32)));
         assert_eq!(add(255), Err(SlotUnavailable(255)));
+    }
+
+    /// A save does not list the devices of the type of machine. Another device in the slot of one
+    /// would be lost without a message.
+    #[test]
+    fn only_devices_of_the_type_of_machine_are_fixed() {
+        let function = || Arc::new(Mutex::new(test_function()));
+        let mut root = PciRoot::new();
+        root.add_fixed(5, function()).unwrap();
+        root.add(31, function()).unwrap();
+        assert_eq!(root.add_fixed(31, function()), Err(SlotUnavailable(31)));
+        let fixed: Vec<_> = (0..32).filter(|&slot| root.is_fixed(slot)).collect();
+        assert_eq!(fixed, [0, 5]);
     }
 
     /// Any address and width around both ranges, from a fixed random sequence.

@@ -8,12 +8,12 @@ use std::io::{self, Read, Seek};
 use std::os::fd::FromRawFd;
 
 use tivisor::address_map::{AddressMap, Region, RegionKind};
-use tivisor::pci::{BarPlacement, DeviceState, PciBarState};
+use tivisor::pci::{BarPlacement, DeviceState, PciBarState, PciFunctionState};
 use tivisor::range_map::AddressRange;
 use tivisor::rtc::Time;
 use tivisor::saved::{
-    Configuration, Contents, CpuidEntry, FormatError, ItemError, MachineVersion, SavedId,
-    SavedState, SavedStateError,
+    Configuration, Contents, CpuidEntry, FirmwareImage, FirmwareState, FormatError, FwCfgState,
+    ItemChecksum, ItemError, MachineVersion, SavedId, SavedState, SavedStateError,
 };
 use tivisor::topology::Topology;
 use tivisor::vcpu_state::{LapicState, Msr};
@@ -23,6 +23,63 @@ use tivisor::virtio::{BackendState, DiskState, VirtioState};
 mod example;
 
 use example::entry;
+
+/// The width of the addresses in [`uefi_contents`].
+const UEFI_BITS: u32 = 39;
+
+/// The example for a VM that starts from firmware, with a network interface and a disk. Slot 31
+/// has the bridge.
+fn uefi_contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
+    let mut contents = example::contents(vcpus, leaves, ram);
+    let leaf = |function, eax, edx| CpuidEntry {
+        index: 0,
+        flags: 0,
+        eax,
+        edx,
+        ..entry(function)
+    };
+    for vcpu in &mut contents.configuration.vcpus {
+        // Pages of 1 GiB, and the width for the guest.
+        vcpu.cpuid.push(leaf(0x8000_0001, 0, 1 << 26));
+        vcpu.cpuid
+            .push(leaf(0x8000_0008, UEFI_BITS << 16 | 0x302e, 0));
+    }
+    contents.configuration.addresses = AddressMap::uefi(ram, UEFI_BITS).unwrap();
+    contents.configuration.devices.remove(0);
+    contents.pci.functions.remove(1);
+    for (i, slot) in [(0, 2), (1, 30)] {
+        contents.configuration.devices[i].slot = slot;
+        contents.pci.functions[i + 1].slot = slot;
+    }
+    contents.pci.functions.push(PciFunctionState {
+        slot: 31,
+        registers: vec![0xa1, 0xa2],
+        bars: [None; 6],
+        device: DeviceState::Empty,
+    });
+    let image: Vec<u8> = (0..4 << 20).map(|i: u32| (i % 251) as u8).collect();
+    contents.firmware = Some(FirmwareState {
+        image: FirmwareImage(image.into()),
+        boot_order: vec![2],
+        items: vec![
+            ItemChecksum {
+                key: 5,
+                checksum: 0x0102_0304,
+            },
+            ItemChecksum {
+                key: 0x20,
+                checksum: 0x0506_0708,
+            },
+        ],
+        device: FwCfgState {
+            key: 0x1112,
+            position: 0x1314_1516,
+            dma_high: 0x1718_191a,
+            loader_selected: true,
+        },
+    });
+    contents
+}
 
 /// Counts what each thread has allocated.
 struct Counting;
@@ -253,7 +310,7 @@ fn the_configuration_has_the_documented_bytes() {
     content.extend(b"S/N 1");
 
     let mut data = b"TVSTATE\0".to_vec();
-    data.extend([2, 0, 0, 0, 1, 0, 3, 0]);
+    data.extend([3, 0, 0, 0, 1, 0, 3, 0]);
     let id = state.id.to_string();
     data.extend((0..16).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()));
     data.extend([0; 8]);
@@ -406,6 +463,172 @@ fn the_other_sections_have_the_documented_bytes() {
         };
     }
     expect(8, &pci);
+
+    let mut nothing = Bytes::default();
+    nothing.u8s(&[0]);
+    expect(9, &nothing);
+}
+
+fn uefi_state(vcpus: u32, ram: u64) -> SavedState {
+    SavedState {
+        id: SavedId::random().unwrap(),
+        machine: MachineVersion::Uefi1,
+        contents: uefi_contents(vcpus, 3, ram),
+    }
+}
+
+/// As above, for what only a VM with firmware has.
+#[test]
+fn the_firmware_has_the_documented_bytes() {
+    for state in [uefi_state(1, 256 << 20), uefi_state(255, 40 << 30)] {
+        let data = state.to_bytes().unwrap();
+        assert_eq!(data[12..16], [2, 0, 1, 0]);
+        let content = &data[section(&data, 9)];
+        let firmware = state.contents.firmware.as_ref().unwrap();
+        assert_eq!(content[0], 1);
+        let (image, rest) = content[1..].split_at(4 << 20);
+        assert!(image == &*firmware.image.0);
+        let mut expected = Bytes::default();
+        expected.u32s(&[1]).u8s(&[2]);
+        expected.u32s(&[2]);
+        expected.u16s(&[5]).u32s(&[0x0102_0304]);
+        expected.u16s(&[0x20]).u32s(&[0x0506_0708]);
+        expected.u16s(&[0x1112]).u32s(&[0x1314_1516, 0x1718_191a]);
+        expected.u8s(&[1]);
+        assert_eq!(rest, expected.0);
+        assert_eq!(read(&data).unwrap(), state);
+        assert_eq!(SavedState::from_bytes(&data).unwrap(), state);
+    }
+}
+
+/// What is wrong is found before anything is created from it, in both directions.
+#[test]
+fn an_impossible_firmware_is_neither_written_nor_read() {
+    let valid = uefi_state(2, 256 << 20);
+    let wrong = |change: &dyn Fn(&mut SavedState), name, text: &str| {
+        let mut state = valid.clone();
+        change(&mut state);
+        let error = state.to_bytes().unwrap_err();
+        assert!(
+            matches!(error, FormatError::Section { section, .. } if section == name),
+            "{error}"
+        );
+        assert!(error.to_string().contains(text), "{error}");
+    };
+    let firmware = |change: &dyn Fn(&mut FirmwareState), text| {
+        let change = |s: &mut SavedState| change(s.contents.firmware.as_mut().unwrap());
+        wrong(&change, "firmware", text);
+    };
+    let size = "the size of the image";
+    firmware(&|f| f.image.0 = [0; 1].into(), size);
+    firmware(&|f| f.image.0 = vec![0; (4 << 20) + 1].into(), size);
+    let order = "the slots from which the firmware boots";
+    for slots in [vec![0], vec![31], vec![2, 3, 2]] {
+        firmware(&|f| f.boot_order = slots.clone(), order);
+    }
+    firmware(&|f| f.boot_order = vec![1; 33], "32 are the limit");
+    let items = "the order of the items";
+    firmware(&|f| f.items.reverse(), items);
+    firmware(&|f| f.items[1].key = 5, items);
+    let many = |f: &mut FirmwareState| {
+        f.items = (0..65)
+            .map(|key| ItemChecksum { key, checksum: 0 })
+            .collect();
+    };
+    firmware(&many, "64 are the limit");
+
+    // The firmware and the type of the machine belong together.
+    let presence = "whether there is firmware";
+    wrong(&|s| s.contents.firmware = None, "firmware", presence);
+    let mut state = state(1, 1, 2 << 20);
+    state.contents.firmware = valid.contents.firmware.clone();
+    let error = state.to_bytes().unwrap_err().to_string();
+    assert!(error.contains(presence), "{error}");
+    let layout = "the address ranges for this type of machine";
+    let configuration = "configuration";
+    let other_machine = |s: &mut SavedState| s.machine = MachineVersion::DirectBoot3;
+    wrong(&other_machine, configuration, layout);
+    // Every vCPU must know the width of the addresses with which the layout was made.
+    let leaf = |s: &mut SavedState, vcpu: usize, change: &dyn Fn(&mut CpuidEntry)| {
+        let cpuid = &mut s.contents.configuration.vcpus[vcpu].cpuid;
+        let leaf = cpuid.iter_mut().find(|leaf| leaf.function == 0x8000_0008);
+        change(leaf.unwrap());
+    };
+    for vcpu in 0..2 {
+        for eax in [40 << 16 | 0x302e, 0x3027, 39 << 16 | 0x3026] {
+            wrong(&|s| leaf(s, vcpu, &|l| l.eax = eax), configuration, layout);
+        }
+        wrong(
+            &|s| leaf(s, vcpu, &|l| l.function = 1),
+            configuration,
+            layout,
+        );
+    }
+    let other_layout = |s: &mut SavedState| {
+        s.contents.configuration.addresses = AddressMap::uefi(256 << 20, 40).unwrap();
+    };
+    wrong(&other_layout, configuration, layout);
+    let direct = |s: &mut SavedState| {
+        s.contents.configuration.addresses = AddressMap::direct_boot(256 << 20, 39).unwrap();
+    };
+    wrong(&direct, configuration, layout);
+
+    // The bridge has its state, but it is no device of the configuration.
+    let slots = "the slots of the devices";
+    wrong(&|s| drop(s.contents.pci.functions.pop()), "pci", slots);
+    let listed = |s: &mut SavedState| {
+        let mut device = s.contents.configuration.devices[1];
+        device.slot = 31;
+        s.contents.configuration.devices.push(device);
+    };
+    wrong(&listed, "pci", slots);
+
+    // Shorter and longer data. The place of the image is not a number in them.
+    let data = valid.to_bytes().unwrap();
+    let content = section(&data, 9);
+    let end = content.end;
+    for (len, error) in [
+        (1 << 20, ItemError::Truncated),
+        (content.len() - 1, ItemError::Truncated),
+        (content.len() + 1, ItemError::ExtraData),
+    ] {
+        let mut data = data.clone();
+        data.splice(content.start + len.min(content.len())..end, []);
+        if len > content.len() {
+            data.insert(end, 0);
+        }
+        repair_section(&mut data, content.start..content.start + len);
+        repair(&mut data);
+        let section = "firmware";
+        assert_eq!(read(&data), Err(FormatError::Section { section, error }));
+    }
+}
+
+/// As the test with random damage below, but nothing is in the image, which can have any content.
+#[test]
+fn damaged_firmware_data_are_refused_or_read_again() {
+    let valid = uefi_state(1, 256 << 20).to_bytes().unwrap();
+    let image = section(&valid, 9).start + 1;
+    let image = image..image + (4 << 20);
+    let places: Vec<_> = (0..valid.len() - 4)
+        .filter(|at| !image.contains(at))
+        .collect();
+    let mut random = Random(0x1234_5678_9abc_def1);
+    let mut accepted = 0;
+    // Each one takes long, because the image is large.
+    for _ in 0..50 {
+        let mut data = valid.clone();
+        for _ in 0..=random.below(3) {
+            data[places[random.below(places.len())]] = random.next() as u8;
+        }
+        repair(&mut data);
+        if let Ok(state) = read(&data) {
+            accepted += 1;
+            assert!(state.to_bytes().unwrap() == data);
+        }
+    }
+    println!("{accepted}");
+    assert!(accepted > 3, "{accepted}");
 }
 
 /// The other values of what is a number in the data.
@@ -671,7 +894,7 @@ fn other_versions_are_named() {
         error,
         FormatError::Version {
             found: 1,
-            supported: 2
+            supported: 3
         }
     );
     assert!(error.to_string().contains("version 1"), "{error}");
@@ -695,7 +918,7 @@ fn other_versions_are_named() {
 
     // Another version can have its checksum and its length anywhere.
     let mut data = small();
-    data[8] = 3;
+    data[8] = 4;
     data[32..40].fill(0xff);
     assert!(matches!(read(&data), Err(FormatError::Version { .. })));
     data[0] = 0;

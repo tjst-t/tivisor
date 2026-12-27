@@ -336,5 +336,6 @@ pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
         power: power(),
         serial: serial(),
         pci,
+        firmware: None,
     }
 }

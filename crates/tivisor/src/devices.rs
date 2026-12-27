@@ -188,16 +188,16 @@ impl Devices {
     /// this can have to free its devices, and then waits for their threads. Fails if the VM has
     /// ended.
     pub(crate) fn facts(&self) -> Result<Vec<DeviceFacts>, NotStopped> {
-        let mut facts = Vec::new();
-        self.for_each(|slot, function| {
-            facts.push(DeviceFacts {
-                slot,
-                is_saveable: slot == 0 || kind_of(function).is_some(),
-                oldest_io: function.oldest_io(),
-                failed_io: function.failed_io(),
-            });
-        })?;
-        Ok(facts)
+        let Some(root) = self.root()? else {
+            return Ok(Vec::new());
+        };
+        let facts = root.functions().map(|(slot, function)| DeviceFacts {
+            slot,
+            is_saveable: root.is_fixed(slot) || kind_of(&**function).is_some(),
+            oldest_io: function.oldest_io(),
+            failed_io: function.failed_io(),
+        });
+        Ok(facts.collect())
     }
 
     /// Whether each device works, with its slot. Like [`Self::facts`], this can have to free the
@@ -208,8 +208,8 @@ impl Devices {
         Ok(all)
     }
 
-    /// The devices for the saved configuration. The host bridge in slot 0 is not one of them, and
-    /// [`Self::facts`] tells about others without a kind.
+    /// The devices for the saved configuration. Those that belong to the type of machine are not
+    /// among them, and [`Self::facts`] tells about others without a kind.
     pub(crate) fn kinds(&self) -> Vec<DeviceSlot> {
         // Fails only if the VM has ended.
         let root = self.root().ok().flatten();

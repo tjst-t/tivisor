@@ -334,6 +334,15 @@ pub fn program_output(text: &str) -> String {
     output + rest
 }
 
+/// Fails if a kernel that was started by UEFI firmware complains about something.
+pub fn has_no_problems_with_firmware(text: &str) {
+    // Linux does not know the I/O ports of the bridge, because the root has none below 0x1000. This
+    // has no effect.
+    let bridge = "pci 0000:00:1f.0: ";
+    let lines = text.lines().filter(|line| !line.contains(bridge));
+    has_no_problems(&lines.collect::<Vec<_>>().join("\n"));
+}
+
 /// Fails if the kernel complains about something.
 pub fn has_no_problems(text: &str) {
     for problem in [

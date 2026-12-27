@@ -406,34 +406,3 @@ fn a_save_can_be_ended_at_any_moment() {
         assert!(states.contains(&(i, "canceled".into())), "{states:?}");
     }
 }
-
-/// The firmware has variables that cannot be saved yet.
-#[test]
-fn a_vm_with_a_firmware_refuses_a_save_and_tells_why() {
-    let directory = directory();
-    let firmware = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/firmware/OVMF.fd");
-    let socket = directory.socket();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
-    command.args(["run", "--cpus=1", "--memory-mib=256", "--firmware"]);
-    let disk = directory.0.join("disk");
-    File::create(&disk).unwrap().set_len(MIB).unwrap();
-    command.arg(firmware).arg("--disk").arg(disk);
-    command.arg("--api").arg(&socket);
-    let mut vmm = Vmm::start_command(command, &socket);
-    vmm.first_connection();
-    vmm.wait_until("the guest runs", |vmm| state_of(vmm) == "running");
-    let before = vmm.descriptors_without_clients();
-    let files = Files::new();
-    let reply = try_save(&vmm.socket, "a", &files.state, &files.ram);
-    let start = format!(r#"{{"error":"{VM}.OperationBlocked""#);
-    assert!(reply.starts_with(&start), "{reply}");
-    let expected = [
-        r#""code":"machine_not_saveable""#,
-        r#""retry":"never""#,
-        "a VM that starts with a firmware (--firmware) cannot be saved yet",
-    ];
-    assert_contains(&reply, &expected);
-    assert_eq!(files.ram.metadata().unwrap().len(), 0);
-    wait_for_descriptors(&mut vmm, before);
-    assert_eq!(state_of(&vmm), "running");
-}

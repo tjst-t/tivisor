@@ -223,6 +223,92 @@ pub fn variable_writer() -> Vec<u8> {
 
 pub const WRITTEN: &str = "\nwritten\n";
 
+// Checks that a variable does not exist and writes it. Then it reads it again after each byte from
+// the serial port. The interrupts are off while it waits, because the firmware would take the byte.
+machine_code!(
+    keep_variable,
+    "sub rsp, 0x38",
+    "mov rbx, [rdx + 88]", // the runtime services
+    "call 5f",
+    "mov cl, 'p'",
+    "movabs rdx, 0x800000000000000e", // EFI_NOT_FOUND
+    "cmp rax, rdx",
+    "jne 9f",
+    "lea rcx, [rip + 20f]",
+    "lea rdx, [rip + 21f]",
+    "mov r8d, 7", // non-volatile, for the firmware and for the operating system
+    "mov r9d, 8",
+    "lea rax, [rip + 22f]",
+    "mov [rsp + 32], rax",
+    "call [rbx + 88]", // SetVariable
+    "mov cl, 's'",
+    "test rax, rax",
+    "jnz 9f",
+    "cli",
+    "lea rsi, [rip + 23f]",
+    "mov ecx, 9",
+    "1: mov edx, 0x3f8",
+    "rep outsb",
+    "2: mov edx, 0x3fd",
+    "in al, dx",
+    "test al, 1",
+    "jnz 3f",
+    "pause",
+    "jmp 2b",
+    "3: mov edx, 0x3f8",
+    "in al, dx",
+    "sti",
+    "call 5f",
+    "cli",
+    "mov cl, 'g'",
+    "test rax, rax",
+    "jnz 9f",
+    "mov rax, [rsp + 48]",
+    "cmp rax, [rip + 22f]",
+    "jne 9f",
+    "lea rsi, [rip + 24f]",
+    "mov ecx, 6",
+    "jmp 1b",
+    // Prints the letter of what has failed.
+    "9: mov edx, 0x3f8",
+    "mov al, '!'",
+    "out dx, al",
+    "mov al, cl",
+    "out dx, al",
+    "8: pause",
+    "jmp 8b",
+    // Reads the variable. The addresses are 8 higher than those of the caller, and the call needs a
+    // stack of its own that is aligned.
+    "5: sub rsp, 0x38",
+    "mov qword ptr [rsp + 0x40 + 40], 8",
+    "mov qword ptr [rsp + 0x40 + 48], 0",
+    "lea rcx, [rip + 20f]",
+    "lea rdx, [rip + 21f]",
+    "xor r8d, r8d",
+    "lea r9, [rsp + 0x40 + 40]",
+    "lea rax, [rsp + 0x40 + 48]",
+    "mov [rsp + 32], rax",
+    "call [rbx + 72]", // GetVariable
+    "add rsp, 0x38",
+    "ret",
+    "20: .short 'T', 'e', 's', 't', 0",
+    "21: .long 0x5469566d",
+    ".short 0x7325, 0x4c1e",
+    ".byte 0x9a, 0x31, 0x5b, 0x0c, 0x62, 0xe7, 0x84, 0x1d",
+    "22: .ascii \"TiVisor.\"",
+    "23: .ascii \"\\nwritten\\n\"",
+    "24: .ascii \"\\nkept\\n\"",
+);
+
+/// Writes a variable that did not exist, and prints [`WRITTEN`]. After each byte from the serial
+/// port, it reads the variable, and prints [`KEPT`] if it has the same value. If anything is
+/// different, it does as [`variable_writer`].
+pub fn variable_keeper() -> Vec<u8> {
+    application(keep_variable())
+}
+
+pub const KEPT: &str = "\nkept\n";
+
 // Loads the kernel from the disk of this program, gives it the command line, and starts it.
 machine_code!(
     load_linux,

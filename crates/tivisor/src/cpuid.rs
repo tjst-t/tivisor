@@ -198,6 +198,15 @@ pub(crate) fn tell_uefi_address_bits(cpuid: &mut CpuId) {
     }
 }
 
+/// What [`tell_uefi_address_bits`] has written. `None` if something else is there.
+pub(crate) fn told_uefi_address_bits(cpuid: &CpuId) -> Option<u32> {
+    let leaf = cpuid
+        .as_slice()
+        .iter()
+        .find(|e| e.function == 0x8000_0008)?;
+    uefi_address_bits(cpuid).filter(|bits| leaf.eax >> 16 & 0xff == *bits)
+}
+
 fn is_amd(supported: &CpuId) -> bool {
     let leaf0 = supported.as_slice().iter().find(|e| e.function == 0);
     leaf0.is_some_and(|e| {

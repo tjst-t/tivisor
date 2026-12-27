@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use std::{fs, process, thread};
+use std::{fs, iter, process, thread};
 
 use tivisor::bus::{BusEditor, BusError, ConfigChange, Device};
 use tivisor::pci::PciFunction;

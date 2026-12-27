@@ -21,6 +21,8 @@ use crate::vmgenid::OnRestore;
 
 #[path = "../../../../tests/common/boot.rs"]
 mod boot;
+#[path = "../../../../tests/common/efi.rs"]
+mod efi;
 #[path = "../../../../tests/common/linux_events.rs"]
 mod linux_events;
 #[path = "../../../../tests/common/net_guest.rs"]
@@ -29,7 +31,7 @@ pub(super) mod net_guest;
 mod remote;
 #[path = "../../../../tests/common/wait.rs"]
 mod wait;
-use net_guest::{CLIENT, Guest, Prepared, SERVER};
+use net_guest::{CLIENT, Guest, Prepared, SECOND_CLIENT, SERVER};
 
 /// Only the operations of a tap that a socket does not have are missing. They are called
 /// nevertheless, so that a thread that may not call them ends the process.
@@ -463,6 +465,53 @@ fn linux_keeps_its_connections_with_restrictions() {
     println!("the VMs have ended, {sent} frames");
 }
 
+/// As above, for a guest that UEFI firmware has started from a disk. The interface is in the slot in
+/// which the commands put it. After the moves, the guest starts again with the saved firmware.
+#[test]
+fn linux_from_firmware_keeps_its_connections() {
+    use crate::firmware::Firmware;
+    use crate::machine::BootSource;
+
+    const MOVES: usize = 3;
+    const DISK_SLOT: u8 = 2;
+    const NIC_SLOT: u8 = 30;
+    let [server_file, client_file] = pair();
+    let server_nic = nic_of(server_file, 1);
+    let server = Guest::start(SERVER, add_nic(&server_nic));
+    let disk = uefi::disk(|path| {
+        let line = net_guest::command_line(SECOND_CLIENT);
+        efi::create_linux_disk(path, &boot::kernel(), &net_guest::initramfs(), &line);
+    });
+    let add_devices = |nic: &Nic| -> AddDevices {
+        let (nic, disk) = (nic.clone(), disk.clone());
+        Box::new(move |vm, root, _| {
+            let thread = DeviceThread::with_nics([&nic])?;
+            root.add(DISK_SLOT, VirtioPci::disk(vm, &thread, &disk)?)?;
+            root.add(NIC_SLOT, VirtioPci::nic(vm, &thread, &nic)?)?;
+            Ok(())
+        })
+    };
+    let firmware = BootSource::Firmware(Firmware {
+        image: uefi::firmware().into(),
+        boot_order: vec![DISK_SLOT],
+    });
+    let mut nic = nic_of(Arc::clone(&client_file), 2);
+    let mut client = Prepared::with_boot(firmware, add_devices(&nic))
+        .run(|config| Machine::new(Host::open().unwrap(), config).unwrap());
+    for _ in 0..MOVES {
+        let saved = SavedGuest::new(client, &nic);
+        nic = nic_of(Arc::clone(&client_file), 2);
+        let prepared = Prepared::with_boot(BootSource::SavedFirmware, add_devices(&nic));
+        client = saved.restore(Host::open().unwrap(), prepared);
+    }
+    for _ in 0..2 {
+        client.wait_for_restart();
+        server.wait_for_restart();
+    }
+    client.end(1);
+    server.end(2);
+}
+
 /// The firmware boots only from disks. It leaves the network alone, also when no disk works.
 #[test]
 fn firmware_does_not_use_the_network() {
@@ -480,7 +529,7 @@ fn firmware_does_not_use_the_network() {
         let network = Network(HostTap::unchecked(theirs));
         let disk = uefi::empty_disk();
         let boot = BootSource::Firmware(Firmware {
-            image: uefi::firmware(),
+            image: uefi::firmware().into(),
             boot_order,
         });
         let topology = Topology::one_package(2);

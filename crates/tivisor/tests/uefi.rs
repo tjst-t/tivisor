@@ -32,12 +32,12 @@ mod test_device;
 #[path = "common/uefi.rs"]
 mod uefi;
 use boot::{
-    BAR_VALUES, BARS_WORK, READY, bar_initramfs, has_no_problems, kernel, program_output,
-    reboot_initramfs,
+    BAR_VALUES, BARS_WORK, READY, bar_initramfs, has_no_problems_with_firmware, kernel,
+    program_output, reboot_initramfs,
 };
 use generation::{RESEEDED, generation_initramfs, the_id};
 use test_device::TestDevice;
-use uefi::{NO_BOOT_OPTION, Running, disk, empty_disk, firmware};
+use uefi::{NO_BOOT_OPTION, Running, disk, empty_disk, firmware, image_with};
 
 const MIB: u64 = 1 << 20;
 const DISK: u8 = 2;
@@ -292,27 +292,6 @@ machine_code!(
     "ret",
 );
 
-/// An image of 4 MiB that starts with this code, which is in the last 4 KiB and in real mode.
-fn image_with(code: &[u8]) -> Vec<u8> {
-    const LAST_64_KIB: usize = 0x3f_0000;
-    let mut image = vec![0xf4; 0x40_0000];
-    let mut put = |offset: usize, data: &[u8]| {
-        image[offset..offset + data.len()].copy_from_slice(data);
-    };
-    put(0, &0x1234_5678u32.to_le_bytes());
-    // The descriptor table: size, address, and after it the empty descriptor and the data segment.
-    put(LAST_64_KIB + 0xe000, &[0x0f, 0, 0x10, 0xe0, 0xff, 0xff]);
-    put(LAST_64_KIB + 0xe010, &[0; 8]);
-    put(
-        LAST_64_KIB + 0xe018,
-        &0x00cf_9300_0000_ffffu64.to_le_bytes(),
-    );
-    put(LAST_64_KIB + 0xf000, code);
-    // The reset vector: a jump to 0xf000.
-    put(LAST_64_KIB + 0xfff0, &[0xe9, 0x0d, 0xf0]);
-    image
-}
-
 /// The image is untrusted, so whatever it does must not change what the next VM starts with. It is
 /// also at the end of what the devices can reach, which is only RAM.
 #[test]
@@ -423,11 +402,7 @@ fn ranges(boot: &str, before: &str, after: &str) -> Vec<(u64, u64)> {
 }
 
 fn linux_sees_the_machine(boot: &str, vcpus: u32, ram: u64) {
-    // Linux does not know the I/O ports of the bridge, because the root has none below 0x1000. This
-    // has no effect.
-    let bridge = "pci 0000:00:1f.0: ";
-    let lines = boot.lines().filter(|line| !line.contains(bridge));
-    has_no_problems(&lines.collect::<Vec<_>>().join("\n"));
+    has_no_problems_with_firmware(boot);
 
     let has = |text: &str| assert!(boot.contains(text), "no {text:?} in:\n{boot}");
     has("] efi: EFI v2.");
@@ -532,9 +507,7 @@ fn linux_uses_the_bars(ram: u64) {
     assert!(0x1000 <= ports.0 && ports.1 <= 0xffff, "{boot}");
     // Linux has left them where the firmware had put them.
     assert!(!boot.contains("]: assigned"), "{boot}");
-    let bridge = "pci 0000:00:1f.0: ";
-    let lines = boot.lines().filter(|line| !line.contains(bridge));
-    has_no_problems(&lines.collect::<Vec<_>>().join("\n"));
+    has_no_problems_with_firmware(&boot);
 }
 
 #[test]

@@ -18,6 +18,7 @@ use crate::address_map::{AddressMap, RegionKind};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device};
 use crate::device_state::InvalidState;
 use crate::memory::GuestMemory;
+use crate::saved::format::{crc32, record};
 use crate::table_loader;
 
 /// The first port. The data register is the next one.
@@ -202,11 +203,7 @@ pub(crate) fn e820(map: &AddressMap) -> Vec<u8> {
 }
 
 /// The state of the device, for saving and restoring a VM. The items are not part of it. The
-/// restored VM needs the same ones.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used when VMs with firmware can be saved")
-)]
+/// restored VM needs the same ones ([`FwCfg::check_items`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FwCfgState {
     /// The key of the selected item, without the bit that asks for writing.
@@ -215,7 +212,31 @@ pub struct FwCfgState {
     pub position: u32,
     /// The upper half of the address of the next DMA request.
     pub dma_high: u32,
+    /// Whether the guest has ever selected the file with the commands for the tables. Its BARs were
+    /// checked then (S-F4), and this happens only once.
+    pub loader_selected: bool,
 }
+
+record!(FwCfgState {
+    key: u16,
+    position: u32,
+    dma_high: u32,
+    loader_selected: bool,
+});
+
+/// Shows whether an item is the same in another VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemChecksum {
+    /// The key of the item.
+    pub key: u16,
+    /// The CRC-32 of its content.
+    pub checksum: u32,
+}
+
+record!(ItemChecksum {
+    key: u16,
+    checksum: u32,
+});
 
 /// The registers, and what the guest does with them. After a reset, the item with the signature
 /// is selected.
@@ -249,8 +270,7 @@ pub(crate) struct FwCfg {
     registers: Mutex<Registers>,
     /// The key of [`table_loader::FILE`].
     loader: Option<u16>,
-    /// Whether the guest has selected it. This is not part of the state for a save: without it,
-    /// the restored VM can only ask once more.
+    /// Whether the guest has selected it.
     loader_selected: AtomicBool,
 }
 
@@ -289,10 +309,6 @@ impl FwCfg {
     }
 
     /// Takes the state while all vCPUs are stopped.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used when VMs with firmware can be saved")
-    )]
     pub(crate) fn state(&self) -> FwCfgState {
         // Names all fields, so that none can be forgotten.
         let Registers {
@@ -304,20 +320,58 @@ impl FwCfg {
             key,
             position,
             dma_high,
+            loader_selected: self.loader_selected.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The checksums of all items, in the order of the keys.
+    pub(crate) fn checksums(&self) -> Vec<ItemChecksum> {
+        let items = self.items.iter();
+        let items = items.map(|(&key, content)| ItemChecksum {
+            key,
+            checksum: crc32(content),
+        });
+        items.collect()
+    }
+
+    /// Fails if a guest that knows the items of `saved` would find another one here. The error is
+    /// the name of the first item that differs.
+    pub(crate) fn check_items(&self, saved: &[ItemChecksum]) -> Result<(), String> {
+        let new = self.checksums();
+        let lacks = |list: &[ItemChecksum], item: &&ItemChecksum| !list.contains(item);
+        let changed = saved.iter().filter(|item| lacks(&new, item));
+        let changed = changed.chain(new.iter().filter(|item| lacks(saved, item)));
+        // The directory has the sizes of the files, so it often differs too, but says less.
+        match changed
+            .map(|item| item.key)
+            .min_by_key(|&key| (key == KEY_DIRECTORY, key))
+        {
+            Some(key) => Err(self.name(key)),
+            None => Ok(()),
+        }
+    }
+
+    /// The name of an item for messages.
+    fn name(&self, key: u16) -> String {
+        let entries = self.item(KEY_DIRECTORY).get(4..).unwrap_or_default();
+        let mut entries = entries.as_chunks::<FILE_ENTRY>().0.iter();
+        match entries.find(|entry| entry[4..6] == key.to_be_bytes()) {
+            Some(entry) => {
+                let name = entry[8..].split(|&byte| byte == 0).next();
+                String::from_utf8_lossy(name.unwrap_or_default()).into_owned()
+            }
+            None => format!("item {key:#x}"),
         }
     }
 
     /// Continues with a state, before any vCPU has run.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used when VMs with firmware can be saved")
-    )]
     pub(crate) fn set_state(&self, state: &FwCfgState) -> Result<(), InvalidState> {
         // Names all fields, so that none can be forgotten.
         let &FwCfgState {
             key,
             position,
             dma_high,
+            loader_selected,
         } = state;
         InvalidState::check(
             "firmware configuration device",
@@ -331,6 +385,8 @@ impl FwCfg {
             position,
             dma_high,
         };
+        self.loader_selected
+            .store(loader_selected, Ordering::Relaxed);
         Ok(())
     }
 

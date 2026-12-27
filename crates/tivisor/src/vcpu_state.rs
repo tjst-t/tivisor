@@ -511,6 +511,10 @@ impl NewVcpus {
         Self(vcpus)
     }
 
+    pub(crate) fn vcpus(&self) -> &[Vcpu] {
+        &self.0
+    }
+
     /// Writes the parts of the states that do not depend on the clocks (step 4 of S-L2),
     /// and checks the others as far as possible. The states must be in the order of the
     /// vCPUs. The RAM must already have its content.

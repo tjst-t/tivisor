@@ -18,7 +18,9 @@ use tivisor::machine::{AddDevices, BootSource, Config, End, Machine, MachineErro
 use tivisor::save::SaveFiles;
 use tivisor::topology::Topology;
 
-use super::boot::{cpio, elf, has_no_problems, kernel, program_output};
+use super::boot::{
+    cpio, elf, has_no_problems, has_no_problems_with_firmware, kernel, program_output,
+};
 use super::remote::{Output, TIMEOUT};
 use super::{linux_events, wait};
 
@@ -75,6 +77,8 @@ pub struct Guest {
     handle: MachineHandle,
     events: Receiver<Event>,
     machine: JoinHandle<Result<End, MachineError>>,
+    /// Fails if the kernel complains.
+    check: fn(&str),
 }
 
 /// The machine before it exists. Everything after this needs no more files.
@@ -82,19 +86,29 @@ pub struct Prepared {
     config: Config,
     output: Output,
     events: Receiver<Event>,
+    check: fn(&str),
 }
 
 impl Prepared {
     /// `role` is [`SERVER`] or [`CLIENT`], and `add_devices` adds the network interface.
     pub fn new(role: &str, add_devices: AddDevices) -> Self {
-        let output = Output::default();
-        let (sender, events) = channel();
-        let topology = Topology::one_package(2);
         let boot = BootSource::Kernel(Kernel {
             image: kernel(),
             initramfs: initramfs(),
             command_line: command_line(role).into_bytes(),
         });
+        Self::with_boot(boot, add_devices)
+    }
+
+    /// The same for a guest that gets its role in another way, for example from a disk.
+    pub fn with_boot(boot: BootSource, add_devices: AddDevices) -> Self {
+        let check = match boot {
+            BootSource::Kernel(_) => has_no_problems,
+            _ => has_no_problems_with_firmware,
+        };
+        let output = Output::default();
+        let (sender, events) = channel();
+        let topology = Topology::one_package(2);
         let mut config = Config::new(topology, 256 << 20, boot, Duration::ZERO);
         config.serial = Box::new(output.clone());
         config.add_devices = add_devices;
@@ -117,6 +131,7 @@ impl Prepared {
             config,
             output,
             events,
+            check,
         }
     }
 
@@ -135,6 +150,7 @@ impl Prepared {
             handle,
             events: self.events,
             machine: std::thread::spawn(run),
+            check: self.check,
         }
     }
 }
@@ -159,7 +175,7 @@ impl Guest {
         let text = self.text();
         assert!(self.handle.end());
         assert_eq!(wait::join(self.machine, TIMEOUT).unwrap(), End::Requested);
-        has_no_problems(&text);
+        (self.check)(&text);
     }
 
     pub fn text(&self) -> String {
@@ -187,7 +203,7 @@ impl Guest {
         // The guest had no slow operations that exceed the limit.
         let delays = self.handle.delay_statistics();
         assert_eq!(delays.count, 0, "{delays:?}");
-        has_no_problems(&text);
+        (self.check)(&text);
         let works = program_output(&text).matches(WORKS).count();
         assert!(works >= 2 * restarts, "{text}");
     }

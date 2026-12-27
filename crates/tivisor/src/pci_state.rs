@@ -45,8 +45,9 @@ pub trait Saveable {
     /// function about it.
     fn config_space(&self) -> &Mutex<ConfigSpace>;
 
-    /// What the saved configuration calls this device. `None` for the host bridge, which every
-    /// VM has. A VM with any other function that returns `None` cannot be saved.
+    /// What the saved configuration calls this device. `None` for those that belong to the type of
+    /// machine, such as the host bridge. A VM with any other function that returns `None` cannot be
+    /// saved.
     fn kind(&self) -> Option<DeviceKind> {
         None
     }

@@ -321,10 +321,13 @@ impl AddressMap {
     ///
     /// The firmware assigns all BARs again, so the windows are where it puts them (S-F4), and a
     /// VM is refused if they are not free there. RAM is where direct boot has it. `address_bits`
-    /// must come from [`cpuid::uefi_address_bits`], and the guest must find it in its CPUID.
+    /// must come from `cpuid::uefi_address_bits`, and the guest must find it in its CPUID.
     ///
-    /// [`cpuid::uefi_address_bits`]: crate::cpuid::uefi_address_bits
-    pub(crate) fn uefi(ram_size: u64, address_bits: u32) -> Result<Self, LayoutError> {
+    /// Saved VMs have [`MachineVersion::Uefi1`] with exactly these layouts, as with
+    /// [`Self::direct_boot`].
+    ///
+    /// [`MachineVersion::Uefi1`]: crate::saved::MachineVersion::Uefi1
+    pub fn uefi(ram_size: u64, address_bits: u32) -> Result<Self, LayoutError> {
         if ram_size < MIN_UEFI_RAM || !ram_size.is_multiple_of(PAGE_SIZE) {
             return Err(LayoutError::UefiRamSize(ram_size));
         }
@@ -387,10 +390,19 @@ impl AddressMap {
 
     /// Whether [`Self::direct_boot`] gives this layout for any RAM size and any host.
     pub(crate) fn is_direct_boot(&self) -> bool {
-        let ram_size = self.ram_ranges().iter().map(|range| range.len()).sum();
+        let ram_size = self.ram_size();
         // More bits make no difference.
         (0..=MAX_ADDRESS_BITS)
             .any(|bits| Self::direct_boot(ram_size, bits).is_ok_and(|map| map == *self))
+    }
+
+    /// Whether [`Self::uefi`] gives this layout for any RAM size and these bits.
+    pub(crate) fn is_uefi(&self, address_bits: u32) -> bool {
+        Self::uefi(self.ram_size(), address_bits).is_ok_and(|map| map == *self)
+    }
+
+    fn ram_size(&self) -> u64 {
+        self.ram_ranges().iter().map(|range| range.len()).sum()
     }
 
     /// All regions in the order of their addresses.

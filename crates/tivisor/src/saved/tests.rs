@@ -139,7 +139,7 @@ fn file(sections: &[Vec<u8>]) -> Vec<u8> {
     let len = content.len() as u64 + 44;
     let mut file = [
         &b"TVSTATE\0"[..],
-        &[2, 0, 0, 0, 1, 0, 3, 0],
+        &[3, 0, 0, 0, 1, 0, 3, 0],
         &[9; 16],
         &len.to_le_bytes(),
         &content,
@@ -458,7 +458,11 @@ fn the_memory_for_long_data_is_limited() {
 /// and add a line here. Never change a line. The document says what else to do.
 #[test]
 fn another_list_of_sections_has_another_version() {
-    const HISTORY: &[(u32, &[u16])] = &[(1, &[1]), (2, &[1, 2, 3, 4, 5, 6, 7, 8])];
+    const HISTORY: &[(u32, &[u16])] = &[
+        (1, &[1]),
+        (2, &[1, 2, 3, 4, 5, 6, 7, 8]),
+        (3, &[1, 2, 3, 4, 5, 6, 7, 8, 9]),
+    ];
     for (line, (version, _)) in (1..).zip(HISTORY) {
         assert_eq!(*version, line);
     }
@@ -659,6 +663,7 @@ fn real_vms_can_be_saved() {
                 power: power.state(),
                 serial: serial.state(),
                 pci: control.pci_state().unwrap(),
+                firmware: None,
             },
         };
         let data = state.to_bytes().unwrap();

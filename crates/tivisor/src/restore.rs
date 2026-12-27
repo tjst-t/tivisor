@@ -109,6 +109,7 @@ use crate::clock::{Advance, ClockError, ClockState, ClockStatus, GuestTime, TscF
 use crate::control::{Control, ControlHandle, Event, Limits};
 use crate::device_state::InvalidState;
 use crate::devices::{RestoredDevices, kinds};
+use crate::firmware::{AttachedFirmware, Firmware};
 use crate::host::Host;
 use crate::interrupts::{IoapicState, IoapicStateError, StoppedInterrupts};
 use crate::machine::DeviceError;
@@ -210,6 +211,12 @@ pub enum VmNotRestored {
         /// The slot.
         slot: u8,
     },
+    /// The firmware would read something else than the one of the saved VM. This happens if this
+    /// version of TiVisor describes the VM in another way than the one that saved it.
+    OtherFirmwareItem {
+        /// The name of the first item that differs.
+        item: String,
+    },
     /// The state of a device that every VM has is not possible.
     Device(InvalidState),
     /// The state of the IOAPIC could not be restored.
@@ -246,6 +253,11 @@ impl fmt::Display for VmNotRestored {
                     "the saved VM had another device in PCI slot {slot}, or none"
                 )
             }
+            Self::OtherFirmwareItem { item } => write!(
+                f,
+                "this version of TiVisor describes the VM to its firmware in another way than when \
+                 it was saved ({item})"
+            ),
             Self::Device(e) => e.fmt(f),
             Self::Interrupts(e) => e.fmt(f),
             Self::Pci(e) => e.fmt(f),
@@ -259,7 +271,8 @@ impl Error for VmNotRestored {
             Self::TooMuchRam { .. }
             | Self::Canceled
             | Self::SameGenerationId(_)
-            | Self::OtherDevice { .. } => None,
+            | Self::OtherDevice { .. }
+            | Self::OtherFirmwareItem { .. } => None,
             Self::Vm(e) => Some(e),
             Self::Random(e) => Some(e),
             Self::Ram(e) => Some(e),
@@ -371,6 +384,7 @@ struct Common {
     rtc: Arc<Rtc>,
     power: Arc<PowerManagement>,
     serial: Arc<SerialPort>,
+    firmware: Option<AttachedFirmware>,
     generation_id: GenerationId,
     /// The guest has to look at it again.
     has_new_id: bool,
@@ -523,12 +537,18 @@ impl PreparedVm {
                     power: power_state,
                     serial: serial_state,
                     pci,
+                    firmware: firmware_state,
                 },
         } = state;
-        // Another machine may need other devices below.
-        match machine {
-            MachineVersion::DirectBoot3 => {}
-        }
+        // Another machine may need other devices below. If the state contradicts itself, the layout
+        // has no place for the image, or the image is missing there.
+        let firmware = match machine {
+            MachineVersion::DirectBoot3 => None,
+            MachineVersion::Uefi1 => firmware_state.as_ref().map(Firmware::from),
+        };
+        let image = firmware
+            .as_ref()
+            .map_or(&[][..], |firmware| &firmware.image);
         let map = &configuration.addresses;
         let ram = configuration.ram();
         if ram > config.max_ram {
@@ -545,6 +565,7 @@ impl PreparedVm {
             host,
             &configuration,
             config.ram_allocation,
+            image,
             |ram, allocation| -> Result<_, VmNotRestored> {
                 Ok(read_ram(ram, allocation, id, config.ram, canceled)?)
             },
@@ -566,6 +587,12 @@ impl PreparedVm {
         }
         let generation_id = vmgenid::get(&vm)?;
         let new = vm.create_saved_vcpus(&configuration.vcpus)?;
+        // Before the vCPUs get their states. The tables contain parts of the CPUID, and those can
+        // depend on the state.
+        let items = firmware.as_ref().map(|firmware| {
+            AttachedFirmware::items(firmware, &configuration.identity, &vm, new.vcpus())
+        });
+        let items = items.transpose()?;
         let vcpus = new.prepare(vcpus)?;
 
         let interrupts = vm.interrupts().stop();
@@ -582,6 +609,13 @@ impl PreparedVm {
             Arc::<SerialPort>::clone(&serial),
         )?;
         let mut root = PciRoot::new();
+        let firmware = firmware.zip(items).map(|(firmware, items)| {
+            AttachedFirmware::new(firmware, items, &vm, &mut root, &mut editor)
+        });
+        let firmware = firmware.transpose()?;
+        if let (Some(firmware), Some(state)) = (&firmware, &firmware_state) {
+            firmware.set_state(state)?;
+        }
         (config.add_devices)(&vm, &mut root, &mut editor).map_err(VmNotRestored::AddDevice)?;
         if let Some(slot) = other_device(&configuration.devices, &kinds(&root)) {
             return Err(VmNotRestored::OtherDevice { slot });
@@ -597,6 +631,7 @@ impl PreparedVm {
                 rtc,
                 power,
                 serial,
+                firmware,
                 generation_id,
                 has_new_id: new_id.is_some(),
                 ioapic_state,
@@ -865,19 +900,21 @@ impl CommittedVm {
             rtc,
             power,
             serial,
+            firmware,
             has_new_id,
             ..
         } = common;
         let waiting_power = has_new_id.then(|| Arc::clone(&power));
         let source = Source {
             vm: Arc::clone(&vm),
-            machine: Some(machine),
+            machine,
             topology: configuration.topology,
             identity: configuration.identity,
             vcpus: configuration.vcpus,
             clock: rtc,
             power,
             serial,
+            firmware,
             devices: control.devices(),
             control: handle.downgrade(),
         };
@@ -957,6 +994,7 @@ impl CommittedVm {
             power: common.power.state(),
             serial: common.serial.state(),
             pci: control.pci_state()?,
+            firmware: common.firmware.as_ref().map(AttachedFirmware::state),
         })
     }
 }

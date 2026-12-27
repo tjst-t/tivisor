@@ -13,11 +13,12 @@ use std::time::{Duration, Instant, SystemTime};
 use tivisor::address_map::AddressMap;
 use tivisor::api::client::{self, ConsoleConnection, Format, Identity, Operation};
 use tivisor::clock::ClockState;
+use tivisor::firmware::Firmware;
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
 use tivisor::machine::{BootSource, Config, End, Machine};
 use tivisor::save::SaveFiles;
-use tivisor::saved::SavedState;
+use tivisor::saved::{FirmwareState, SavedState};
 use tivisor::serial::SerialInput;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci};
@@ -28,12 +29,18 @@ mod common;
 mod boot;
 #[path = "common/directory.rs"]
 mod directory;
+#[path = "common/stuck.rs"]
+mod stuck;
+#[path = "common/uefi.rs"]
+mod uefi;
 use directory::Directory;
 
 /// Only for something that has gone wrong, also on a busy host.
 const TIMEOUT: Duration = Duration::from_secs(600);
 
 const RAM: u64 = 64 << 20;
+/// Firmware needs at least this much.
+const FIRMWARE_RAM: u64 = 256 << 20;
 const DISK: usize = 8192;
 const NOTHING_CHANGED: &str = "tivisor: this attempt has not run the guest, and has changed \
                                nothing in the saved data and on the disks\n";
@@ -82,6 +89,50 @@ machine_code!(
     "jmp 7b",
     "5: mov eax, 0xd0000000", // there is no RAM
     "jmp rax",
+    "6: .ascii \"ready.\\n\"",
+);
+// The same as an image of firmware, in real mode. It has no error that ends the guest.
+machine_code!(
+    echo_firmware,
+    ".code16",
+    "cli",
+    "mov bl, 0x41",
+    "mov dx, 0x3fa",
+    "mov al, 1",
+    "out dx, al",
+    "mov dx, 0x3f8",
+    ".byte 0xbe", // `mov si`, which the assembler does not take with an address like this one
+    ".word 0xf000 + (6f - tivisor_test_echo_firmware_start)",
+    "mov cx, 7",
+    "8: mov al, cs:[si]",
+    "out dx, al",
+    "inc si",
+    "loop 8b",
+    "1: mov dx, 0x3fd",
+    "in al, dx",
+    "test al, 1",
+    "jnz 2f",
+    "pause",
+    "jmp 1b",
+    "2: mov dx, 0x3f8",
+    "in al, dx",
+    "cmp al, 4",
+    "je 3f",
+    "cmp al, 18",
+    "je 4f",
+    "out dx, al",
+    "mov al, bl",
+    "out dx, al",
+    "inc bl",
+    "jmp 1b",
+    "3: mov dx, 0x605",
+    "mov al, 0x20",
+    "out dx, al",
+    "7: hlt",
+    "jmp 7b",
+    "4: mov al, 0xfe",
+    "out 0x64, al",
+    "jmp 7b",
     "6: .ascii \"ready.\\n\"",
 );
 const POWER_OFF: &[u8] = b"\x04";
@@ -150,11 +201,22 @@ struct Saved {
     directory: Directory,
     /// Each with whether it is read-only.
     disks: Vec<(PathBuf, bool)>,
+    /// Whether the guest was started as firmware, and not as a kernel.
+    has_firmware: bool,
 }
 
 impl Saved {
     /// `disks` tells for each disk whether it is read-only.
     fn new(disks: &[bool]) -> Self {
+        Self::with_start(disks, false)
+    }
+
+    /// The only copy of its firmware is in the saved data.
+    fn with_firmware(disks: &[bool]) -> Self {
+        Self::with_start(disks, true)
+    }
+
+    fn with_start(disks: &[bool], has_firmware: bool) -> Self {
         // The directory for temporary files can be on a file system without direct I/O.
         let directory = Directory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
         let disks = disks.iter().enumerate().map(|(i, read_only)| {
@@ -165,6 +227,7 @@ impl Saved {
         let saved = Self {
             disks: disks.collect(),
             directory,
+            has_firmware,
         };
         fs::write(saved.kernel(), boot::bzimage(echo())).unwrap();
         fs::create_dir(saved.path()).unwrap();
@@ -173,8 +236,16 @@ impl Saved {
     }
 
     fn save(&self) {
-        let boot = BootSource::Kernel(Kernel::new(boot::bzimage(echo())));
-        let mut config = Config::new(Topology::one_package(2), RAM, boot, Duration::ZERO);
+        let boot = if self.has_firmware {
+            BootSource::Firmware(Firmware {
+                image: uefi::image_with(echo_firmware()).into(),
+                boot_order: (2..).take(self.disks.len()).collect(),
+            })
+        } else {
+            BootSource::Kernel(Kernel::new(boot::bzimage(echo())))
+        };
+        let ram = if self.has_firmware { FIRMWARE_RAM } else { RAM };
+        let mut config = Config::new(Topology::one_package(2), ram, boot, Duration::ZERO);
         let (output, input) = (Bytes::default(), SerialInput::new());
         config.serial = Box::new(output.clone());
         config.serial_input = input.clone();
@@ -247,7 +318,9 @@ impl Saved {
     fn command_without_disks(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
         command.arg("restore").arg(self.path());
-        command.arg("--kernel").arg(self.kernel());
+        if !self.has_firmware {
+            command.arg("--kernel").arg(self.kernel());
+        }
         command
     }
 
@@ -300,7 +373,7 @@ impl Saved {
         let disks = self.disks.iter().map(|(path, _)| path);
         let content = |path: &PathBuf| {
             let file = path.symlink_metadata().ok()?;
-            let is_readable = file.is_file() && file.len() <= 2 * RAM;
+            let is_readable = file.is_file() && file.len() <= 2 * FIRMWARE_RAM;
             let data = is_readable.then(|| fs::read(path).unwrap());
             let changed = file.modified().unwrap();
             Some((
@@ -648,6 +721,100 @@ fn unusable_saved_data_are_refused() {
     restored.turn_off();
 }
 
+/// The saved data have the firmware, so the VM needs no other file, also for its restarts.
+#[test]
+fn a_guest_with_firmware_continues_and_restarts_without_the_image() {
+    let mut saved = Saved::with_firmware(&[false, true]);
+    // A VM that was restored can be saved again.
+    for (byte, letter) in [(b'b', 'B'), (b'c', 'B')] {
+        let restored = saved.restore(&[]);
+        let console = restored.console();
+        console.send(&[byte]);
+        console
+            .output
+            .wait_for(&format!("{}{letter}", byte as char));
+        console.send(RESTART);
+        console.output.wait_for("ready.\n");
+        console.send(b"d");
+        console.output.wait_for("dA");
+        assert!(restored.status().contains("running"));
+        let next = saved.directory.0.join("next");
+        let mut save = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        save.arg("save")
+            .arg(&next)
+            .arg("--api")
+            .arg(&restored.socket);
+        let output = save.arg("--terminate").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(restored.wait().0, Some(0));
+        fs::remove_dir_all(saved.path()).unwrap();
+        fs::rename(&next, saved.path()).unwrap();
+    }
+    saved.restore(&[]).turn_off();
+    saved.disks.clear();
+    saved.is_refused(
+        &mut saved.command(),
+        "the saved VM has 2 disks and 0 network interfaces, but the arguments have 0 disks",
+    );
+}
+
+/// This is only known after the devices were opened.
+#[test]
+fn another_way_to_start_is_refused() {
+    let firmware = Saved::with_firmware(&[false]);
+    let kernel = Saved::new(&[false]);
+    // Its files are good, and the VM would not use them.
+    firmware.is_refused(
+        firmware.command().arg("--kernel").arg(kernel.kernel()),
+        "error: cannot restore the VM: the saved VM was started with firmware, but the arguments \
+         have --kernel\ntivisor: hint: leave out --kernel,",
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+    command.arg("restore").arg(kernel.path());
+    command.arg("--disk").arg(&kernel.disks[0].0);
+    kernel.is_refused(
+        &mut command,
+        "error: cannot restore the VM: the saved VM was started with a kernel, but the arguments \
+         have none\ntivisor: hint: give the same --kernel,",
+    );
+    // Nothing of this has changed the data.
+    firmware.restore(&[]).turn_off();
+    kernel.restore(&[]).turn_off();
+}
+
+/// Another version of TiVisor can describe the VM in another way. The firmware must not read a mixture
+/// of both.
+#[test]
+fn another_description_for_the_firmware_is_refused() {
+    let saved = Saved::with_firmware(&[false]);
+    let state = fs::read(saved.path().join("state")).unwrap();
+    let firmware = |change: fn(&mut FirmwareState)| {
+        fs::write(saved.path().join("state"), &state).unwrap();
+        saved.change(|state| change(state.contents.firmware.as_mut().unwrap()));
+    };
+    let message = |item: &str| {
+        format!(
+            "error: cannot restore the VM: this version of TiVisor describes the VM to its firmware \
+             in another way than when it was saved ({item})\ntivisor: hint: use the version of \
+             TiVisor that has saved the VM\n"
+        )
+    };
+    firmware(|f| f.items.last_mut().unwrap().checksum ^= 1);
+    saved.is_refused(&mut saved.command(), &message("etc/smbios/smbios-tables"));
+    firmware(|f| f.items[0].checksum ^= 1);
+    saved.is_refused(&mut saved.command(), &message("item 0x0"));
+    // The list of the disks is made from this.
+    firmware(|f| f.boot_order = vec![3]);
+    saved.is_refused(&mut saved.command(), &message("bootorder"));
+    firmware(|f| f.device.position = 100);
+    saved.is_refused(
+        &mut saved.command(),
+        "the state of the firmware configuration device has an impossible value: position",
+    );
+    fs::write(saved.path().join("state"), &state).unwrap();
+    saved.restore(&[]).turn_off();
+}
+
 /// The data can come from anywhere, so they do not decide alone how much memory is used.
 #[test]
 fn the_ram_has_a_limit() {
@@ -965,7 +1132,8 @@ fn wrong_arguments_are_explained() {
             &["--kernel=k"][..],
             "the directory with the saved VM is missing",
         ),
-        (&["d"], "--kernel is missing"),
+        (&["d", "--cmdline=c"], "--cmdline needs --kernel"),
+        (&["d", "--initramfs=i"], "--initramfs needs --kernel"),
         (&["d", "e", "--kernel=k"], "\"e\" is a second directory"),
         (&["d", "--kernel=k", "--cpus=1"], "restore has no --cpus"),
         (

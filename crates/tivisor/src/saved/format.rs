@@ -17,14 +17,14 @@ const MAGIC: [u8; 8] = *b"TVSTATE\0";
 /// Changes whenever something changes that is not inside of a section.
 ///
 /// A test has the history of it.
-pub(super) const VERSION: u32 = 2;
+pub(super) const VERSION: u32 = 3;
 /// Magic number, version, machine, ID and length.
 pub(super) const HEADER_LEN: usize = 40;
 const CHECKSUM_LEN: usize = 4;
 /// Type, version and length.
 const SECTION_HEADER_LEN: usize = 8;
-/// No VM needs so much. 255 vCPUs need about 4 MiB, and the finished requests of all queues at
-/// most 24 MiB.
+/// No VM needs so much. 255 vCPUs need about 4 MiB, the image of the firmware 4 MiB, and the finished
+/// requests of all queues at most 24 MiB.
 pub(crate) const MAX_LEN: usize = 64 << 20;
 /// How much memory the lists of a state can need, in addition to what depends on the length of the
 /// data. Options without a value need it: with 31 devices of 127 queues, about 230 KiB.
@@ -223,6 +223,17 @@ impl Reader<'_> {
         let (taken, rest) = self.data.split_first_chunk().ok_or(ItemError::Truncated)?;
         self.data = rest;
         Ok(*taken)
+    }
+
+    /// The next bytes, for a value that keeps a copy of them.
+    pub(crate) fn bytes(&mut self, len: usize) -> Result<&[u8], ItemError> {
+        let (taken, rest) = self
+            .data
+            .split_at_checked(len)
+            .ok_or(ItemError::Truncated)?;
+        self.memory = self.memory.checked_sub(len).ok_or(ItemError::Memory)?;
+        self.data = rest;
+        Ok(taken)
     }
 }
 

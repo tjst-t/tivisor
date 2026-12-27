@@ -131,9 +131,11 @@ impl Machine {
     ///
     /// - The topology and the size of the RAM have to be those of the saved VM. They are here so
     ///   that nobody gets a larger VM than expected from data that can come from anywhere.
-    /// - [`Config::boot`] has to be of the same kind. The restored guest runs already, so its
-    ///   kernel, initramfs and command line are only used from the next reset on. Nobody checks
-    ///   whether they are those of the saved VM.
+    /// - [`Config::boot`] has to be [`BootSource::SavedFirmware`] if the saved VM has started from
+    ///   firmware. The saved data have this firmware, and the VM keeps it. Otherwise it has to be
+    ///   [`BootSource::Kernel`]. The restored guest runs already, so its kernel, initramfs and command
+    ///   line are only used from the next reset on. Nobody checks whether they are those of the saved
+    ///   VM.
     /// - [`Config::clock_offset`] and [`Config::identity`] are not used. The saved data have both.
     /// - [`Config::generation_id`] is not used either. [`SavedVm::generation_id`] decides.
     /// - [`Config::add_devices`] must not write to the RAM when it is called for the first time,
@@ -169,9 +171,7 @@ impl Machine {
             addresses,
             devices: _,
         } = &state.contents.configuration;
-        if config.boot.saved_as() != Some(state.machine) {
-            return Err(MachineError::OtherStart);
-        }
+        let boot = config.boot.of_saved_vm(&state)?;
         if config.topology != *topology {
             return Err(MachineError::OtherTopology {
                 saved: *topology,
@@ -196,7 +196,7 @@ impl Machine {
             map: addresses.clone(),
             topology: config.topology,
             ram_allocation: config.ram_allocation,
-            boot: config.boot,
+            boot,
             identity: identity.clone(),
             serial: super::Output::new(config.serial),
             serial_input: config.serial_input,
