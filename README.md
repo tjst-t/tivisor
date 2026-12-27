@@ -82,7 +82,7 @@ The guest only shows messages if the command line of the kernel contains `consol
   - `--isolation off` turns most of this off, to find the reason of a problem. A warning appears each time. The threads that handle the data of devices and of the management API still have their lists of system calls. Do not use it with guests that you do not trust.
   - `tivisor check` shows whether the host supports this. Without seccomp, the VM does not start. Without Landlock, a warning appears and the VM starts. The list of system calls still keeps it from opening files, but the socket of `--api` stays there at the end.
   - Do not run `tivisor` as root. It is not necessary. If it runs as root anyway, for example in a container, a warning appears, and it gives up the privileges of root after it has opened its files (this was tested as root in an unprivileged container, but not as the real root of a host). But the files of root stay its own.
-  - All VMs of one user can reach the same files until they have started. For guests that do not trust each other, use a different user for each VM, and limit their CPU time and memory, for example with systemd.
+  - All VMs of one user can reach the same files until they have started. For guests that do not trust each other, use a different user for each VM, and limit their CPU time and memory, for example [with systemd](#running-vms-as-services-of-systemd).
 - **Signals:** SIGINT (Ctrl-C) and SIGTERM end the VM. If the guest can write to a disk, the first signal presses its power button and waits up to 30 seconds, and the exit code is 0 if the guest turns its power off. If the guest has not enabled the button yet or restarts, the button is pressed as soon as that is possible. A guest that enables it but does not react, for example because no program waits for it yet, is not asked again. After the 30 seconds, or with the next signal, the VM ends without the guest. The same signal within a second after the first one is ignored, because some programs send it twice, for example `timeout`. This does not apply to a VM that ends at once anyway. Everything is then lost that the guest has not flushed to its disks, as with a power failure. A guest without a writable disk is not asked, and ends at once. So does a paused VM, because its guest cannot react: use `tivisor resume` first if the guest shall save its data. A signal while the process already ends makes it exit without waiting any longer for the VM or for the reader of the output. The exit code is then still the result of the VM, if there is one, and the reason of a failure still appears if somebody reads it within a second. If a part of the VM fails only after the guest has turned the power off, the exit code is 3, or 0 if a signal ended the process before.
 - **End through the management API:** `tivisor terminate --api PATH` ends the VM at once, like a power failure, and does not ask the guest. The exit code of `tivisor run` is then 0, or 5 as in the table above, and the message `the VM was ended through the API` appears. If the VM ends already for another reason, for example after a signal, the exit code belongs to that reason. The command does not wait for the end of the process. With `--instance ID`, it only ends the process that `tivisor status` has shown with this ID, and not another one that uses the same path by now.
 - **Time until the end:** after the first signal, the process ends within about 74 seconds, or 44 seconds if the guest cannot write to a disk. After `tivisor terminate`, it ends within about 44 seconds, also if the guest can write to a disk. The limit consists of 30 seconds for the guest, 32 seconds for the threads of the VM, up to 10 seconds for the reader of the serial port, and 2 seconds for the reader of the messages. Give a service manager more time than that before it kills the process, for example `TimeoutStopSec=90` for systemd. This does not include the time that the host needs to free the RAM and to end the system calls for the disks that it has begun. These transfer at most 4 MiB each, but storage that does not answer can delay the end without a limit. With `RUST_BACKTRACE`, a panic can take 10 seconds more.
@@ -208,6 +208,14 @@ All others are the same as for `tivisor run`. **If it ends with anything but 1 o
 
 **Do not let anything start `tivisor restore` again automatically,** for example `Restart=on-failure` or `Restart=always` of systemd, or the restart policy of a container. The second start would continue from the same data with disks that the first one has changed, and destroy the file systems of the guest. The same happens if a service for `tivisor restore` starts with the host, for example after `systemctl enable`: even with `Restart=no`, every start of the host would restore the same data again.
 
+## Running VMs as services of systemd
+
+`examples/systemd/` has units that run each VM as a service, with its own user, a private directory for its socket, write access to its own disks and devices only, and limits for memory and CPU time. **[docs/systemd.md](docs/systemd.md) shows how to set up a VM with them,** and how to stop, save and restore it.
+
+- **This protects** the host, the other VMs and their data from a guest that has taken over the process of its VM. That guest can still do everything with its own VM and its disks.
+- **This does not protect** a VM from the administrator of the host, against guests that learn secrets of others through a shared CPU, or against bugs of the kernel of the host.
+- **A saved VM does not start by accident:** the normal service refuses to start while a saved VM is there, also with the host. Another service restores it, only once and only when you start it.
+
 ## Starting from a disk with UEFI
 
 With `--firmware` instead of `--kernel`, the VM starts UEFI firmware, which starts the boot loader of a disk. The boot loader chooses the kernel, so it can be one that the guest has installed. The firmware is OVMF, a part of [EDK II](https://github.com/tianocore/edk2). This builds it from the official source, in a fixed version and with fixed options, and stores it as `.tmp/firmware/OVMF.fd`:
@@ -308,6 +316,12 @@ Another script uses Ubuntu only through the serial console: the boot menu, the l
 
 ```sh
 scripts/console-tests.py       # needs tmux, python3, and what scripts/try-ubuntu.sh needs, but no sudo
+```
+
+The [units for systemd](#running-vms-as-services-of-systemd) are tested in a VM with Debian 13, so the host does not change. This takes about 25 minutes, and downloads 420 MB the first time:
+
+```sh
+scripts/systemd-tests.sh       # needs nested virtualization, QEMU, 8 GiB of memory, and 5 GiB in .tmp/
 ```
 
 To run the tests with the KVM of another version of Linux, in a VM on this host:

@@ -1,0 +1,86 @@
+# Continues the VM that `tivisor save` has stored in /var/lib/tivisor/NAME/saved, once.
+# `systemctl start tivisor-restore@vm1` does this for the VM `vm1`. `vm.conf` in the directory
+# `/etc/systemd/system/tivisor-restore@vm1.service.d` must be a link to the one of `tivisor@vm1`.
+# docs/systemd.md explains how to use this, and what was tested.
+#
+# There is no section [Install], because nothing should start this by itself.
+
+[Unit]
+Description=TiVisor VM %i, continued
+Documentation=https://github.com/tjst-t/tivisor
+RequiresMountsFor=/var/lib/tivisor/%i
+After=network.target
+AssertPathExists=/var/lib/tivisor/%i/saved/state
+# The VM already runs in the other service.
+AssertPathExists=!%t/tivisor/%i
+# Not without the settings of the VM, because the limits for memory and CPU time are there.
+AssertPathExists=/etc/systemd/system/%n.d/vm.conf
+
+[Service]
+Type=exec
+# As soon as the VM runs, it changes its disks, and the saved VM does not fit to them any more. So
+# it gets another name before that, and this name has to be on the disk of the host before the VM
+# runs. This renames the whole directory at once. It fails if there is still an old `restored`.
+ExecStartPre=+/usr/bin/mv -T /var/lib/tivisor/%i/saved /var/lib/tivisor/%i/restored
+ExecStartPre=+/usr/bin/sync /var/lib/tivisor/%i
+# The variables come from the settings of the VM.
+ExecStart=/usr/local/bin/tivisor restore /var/lib/tivisor/%i/restored --api %t/tivisor/%i/api $TIVISOR_BOTH
+# Nothing gives it the name `saved` again. docs/systemd.md tells when you may do that.
+#
+# Never start again by itself: that would use the saved VM with disks that have changed.
+Restart=no
+# SIGINT and SIGTERM have ended the VM.
+SuccessExitStatus=130 143
+# SIGTERM presses the power button. TiVisor ends after 74 seconds at the latest, if the storage of
+# the host responds.
+TimeoutStopSec=90
+# The guest can print whatever it wants, and as much. `tivisor console` shows it.
+StandardOutput=null
+StandardError=journal
+
+# The user of this VM only, also for its files.
+User=tivisor-%i
+SupplementaryGroups=kvm
+UMask=0077
+# The socket of the management API is the only file here. systemd removes it when the VM has ended,
+# also if TiVisor could not do that.
+RuntimeDirectory=tivisor/%i
+RuntimeDirectoryMode=0700
+
+# The settings of the VM add its disks.
+ProtectSystem=strict
+ProtectHome=yes
+# Everybody can write here otherwise, also with ProtectSystem=strict.
+InaccessiblePaths=/tmp /var/tmp /dev/shm
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+PrivateIPC=yes
+
+# The settings of the VM add block devices, and /dev/net/tun for a network interface.
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# This is wide on purpose. TiVisor has its own lists, which are much shorter, and needs @sandbox to
+# apply them.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @sandbox
+
+# The settings of the VM have the limits for memory and CPU time. The largest VM has about 520
+# threads.
+TasksMax=600
+LimitCORE=0
+# MemoryMax= does not include swap. The memory of the guest also should not get to a disk.
+MemorySwapMax=0

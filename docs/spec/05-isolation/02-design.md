@@ -316,19 +316,59 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 
 ### 5.1 systemd の設定例に入れるもの
 
+設定例は [`examples/systemd/`](../../../examples/systemd/)、使い方は [`docs/systemd.md`](../../systemd.md) にある（#172）。設定例を変えたら `scripts/systemd-tests.sh` を実行する。使い捨ての VM の中で、設定例と、使い方に書いたコマンドを、root で実行する。
+
 | 目的 | 設定 |
 |---|---|
 | VM ごとの専用のユーザー | `User=`。ディスクの所有者を保つため、`DynamicUser=` は標準にしない |
 | 使える装置 | `DevicePolicy=closed`、`DeviceAllow=` に `/dev/kvm`、`/dev/net/tun`、使うブロックデバイス |
-| ファイル | `ProtectSystem=strict`、`ProtectHome=yes`、`PrivateTmp=yes`。書き込めるのは、ディスク（`ReadWritePaths=`）、API のソケット（`RuntimeDirectory=`）、実行権の記録（`StateDirectory=`）だけ |
-| 資源の上限 | `CPUQuota=`、`MemoryMax=`、`TasksMax=` |
+| ファイル | `ProtectSystem=strict`、`ProtectHome=yes`。だれでも書ける `/tmp`、`/var/tmp`、`/dev/shm` は `InaccessiblePaths=` で隠す（`PrivateTmp=` では容量に上限がなく、`ProtectSystem=` は `/dev` に効かない）。書き込めるのは、ディスク（`ReadWritePaths=`）と API のソケット（`RuntimeDirectory=`）だけ。実行権の記録を作ったら、その場所を足す |
+| 資源の上限 | `CPUQuota=`、`MemoryMax=`、`MemorySwapMax=0`（`MemoryMax=` はスワップを含まず、ゲストのメモリがホストのディスクに出るため）、`TasksMax=` |
 | 新しい権限 | `NoNewPrivileges=yes`、`CapabilityBoundingSet=`（空）、`RestrictNamespaces=yes` |
-| システムコール | `SystemCallFilter=` は広めにする。`seccomp` と `landlock_*` を許可しないと、内側の制限をかけられない |
-| 終了 | `TimeoutStopSec=90`（[管理 API の設計](../02-management-api/design.md)の 3.2）、`LimitCORE=0` |
+| システムコール | `SystemCallFilter=@system-service @sandbox`。広めにする。`seccomp` と `landlock_*` は `@sandbox` にあり、許可しないと、内側の制限をかけられない |
+| 終了 | `TimeoutStopSec=90`（[管理 API の設計](../02-management-api/design.md)の 3.2）、`LimitCORE=0`。シグナルで終わったとき（130、143）は失敗とみなさない（`SuccessExitStatus=`） |
 | 自動の再起動 | `Restart=no`。`tivisor restore` では、ほかの値にしない。`systemctl enable` もしない（ホストを起動するたびに復元する）。同じ保存データからもう一度復元して、ディスクを壊し得る（[VMM のソケット](../02-management-api/02-vmm-socket.md)の 10.1） |
 
 - **CPU の上限は、プロセス全体にかける。** 装置、制御、API のスレッドも、ゲストの操作で CPU を使うためである（D-35 の運用の条件）。
-- `MemoryMax=` は、RAM の大きさに、VMM 自身が使う分を足した値にする。足す量は、実装のときに測って決める。
+- ゲストの出力は、既定では捨てる（`StandardOutput=null`）。ゲストがホストのログの容量を使い切れるためである。残すときは、`LogNamespace=` で VM ごとのログに分ける。
+- ディスクとネットワークの速さには、上限を設定していない。
+- `ProcSubset=pid` は使わない。`tivisor restore` が `/proc/meminfo` を読むためである。
+
+**保存した VM を、systemd が起動しない・二重に復元しないための決まり：**
+
+- 保存先は、VM ごとのディレクトリの `saved` に固定する。`saved` がある間、通常のサービス（`tivisor@`）は起動を拒否する（`AssertPathExists=`）。`enable` していても、ホストの起動時に起動しない。起動すると、ディスクが保存データと合わなくなる。
+- 復元は、別のサービス（`tivisor-restore@`）で行う。`[Install]` がないので、`enable` できない。復元の前に `saved` を `restored` に改名して `sync` し、同じ保存データを 2 回使えないようにする。
+- 改名は、ディレクトリごと 1 回の `rename` で行うので、`ram` と `state` が分かれることはない。古い `restored` が残っていれば失敗し、`saved` はそのまま残る。
+- 名前は自動では戻さない。ゲストが動いていないと分かるとき（終了コードが 1 か 2、または systemd が `tivisor` を起動できなかったとき）だけ、管理者が戻してよい。
+- `restored` がある間も、`tivisor@` は起動を拒否する。復元に失敗したままホストを再起動しても、ディスクは変わらず、保存データを使える状態が続く。復元できたら、管理者が `restored` を消す。
+- 2 つのサービスは、API のソケット用のディレクトリがあれば起動しない。同じ VM を同時に動かさないためである。同時に起動しても順に確かめるように、`tivisor@` に `After=tivisor-restore@%i.service` を付ける。
+- 保存した後に VM が動き続けた場合（`tivisor save` の終了コード 3）、`saved` が古いことは、必ず分かるとは限らない（ディスクの内容の比較は、違いを見逃すことがある。D-46）。管理者がすぐに消すよう、使い方に書いた。
+
+**`MemoryMax=` は、RAM ＋ RAM の 1/64 ＋ 256 MiB とする。** 64 vCPU、8 ディスクまでの値で、それを超える分は、vCPU 1 個に 0.5 MiB、ディスク 1 台に 10 MiB を足す。直接起動のカーネルと initramfs が合わせて 64 MiB を超えるときは、その大きさも足す。根拠は次の測定である。
+
+VMM が RAM のほかに使う量（ページキャッシュを除く）は、次のとおりだった。測った環境は、Linux 7.0、Ubuntu 24.04 の systemd 255 の一般ユーザーのサービス、release ビルド、4 KiB ページ、スワップなしである（2026-12-27）。ゲストは RAM のほぼ全部に書き込み、すべてのディスクに同時に書いた。
+
+| RAM（MiB） | vCPU | ディスク | 使用量（MiB） | スレッド |
+|---|---|---|---|---|
+| 256 | 1 | 1 | 19.9 | 22 |
+| 1024 | 1 | 1 | 24.6 | 22 |
+| 1024 | 16 | 1 | 29.2 | 37 |
+| 1024 | 1 | 28 | 42.1 | 238 |
+| 1024 | 255 | 1 | 94.9 | 276 |
+| 4096 | 1 | 1 | 44.4 | 22 |
+| 4096 | 64 | 8 | 65.2 | 141 |
+| 16384 | 1 | 1 | 120.2 | 22 |
+| 16384 | 64 | 28 | 153.6 | 301 |
+
+- 固定の約 18 MiB に、RAM の約 0.6〜0.7%（主にページテーブル）、vCPU ごとに約 0.3 MiB、ディスクごとに約 0.7 MiB が加わる。ゲストの要求が整列していないと、ディスクごとに最大 8 MiB のバッファーを使う。これはコードから計算した値で、測っていない。
+- リセットを繰り返しても増えなかった。
+- **保存のときは、書いたファイルのページキャッシュも同じ上限に数えられる。** 保存は 64 MiB ごとに書き出しを待つので、その分が要る。RAM 2 GiB、2 vCPU、ディスク 1 台で、RAM をすべて使わせて保存すると、RAM に足した量が 64 MiB と 80 MiB のときは、保存中に VMM がメモリ不足で強制終了された。96、128、160、192、256 MiB では、それぞれ 8 回とも成功した。RAM 8 GiB、64 vCPU、28 ディスクでは、384 MiB で 4 回とも成功した。
+- `tmpfs` に保存すると、書いた分が回収されないので、上限を超える。128 MiB を足した VM が強制終了された。
+- 復元に、通常の動作より多くのメモリは要らなかった。RAM 2 GiB に 64〜256 MiB を足した 4 通りと、RAM 8 GiB、8 vCPU、ディスク 4 台に 384 MiB を足した場合に、復元と、その後の保存が成功した。
+- 入れ子の VM の中（Linux 6.12、Debian 13 の systemd 257）でも測った。RAM 1 GiB、2 vCPU、ディスク 1 台で RAM をすべて使うゲストは 26 MiB、同じ構成でディスク 2 台と NIC 1 個の Debian は 14 MiB（RAM の一部だけを使った状態）だった。前者は、上の規則の 1296 MiB で、5 回続けて保存できた。どちらも一般ユーザーでの測定と同じくらいなので、大きいほうの一般ユーザーの値から規則を決めた。
+- 測り方：`systemd-run --user` で `MemoryMax=` と `MemorySwapMax=0` を付けて起動し、`memory.current` から `memory.stat` の `file`（RAM とページキャッシュ）を引いた。スレッド数は `pids.peak` である。
+- スワップのあるホストでは測っていない。
+
 - `PrivateNetwork=yes` は、tap を開く前に使うと、ホストの tap が見えなくなる。NIC の記述子を受け取れるようにした後（6 章の 6）に使う。
 
 ### 5.2 root での起動
@@ -404,7 +444,12 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 - Linux 6.12 と、その glibc での動作。Landlock の ABI は文書で確かめただけである。
 - AMD のホスト。
 - ブロックデバイスを使う VM を、制限の中で動かすこと。tap を使う VM は、Ubuntu の通信とオフロードの変更（`TUNSETOFFLOAD`）を含めて確かめた（`scripts/try-ubuntu.sh`）。
-- 5.1 の systemd の設定と、Docker などのコンテナの中での動作。
+- Docker などのコンテナの中での動作。
+- 5.1 の systemd の設定のうち、次のもの。確かめたのは、入れ子の VM の中の Debian 13（systemd 257、Linux 6.12）である（`scripts/systemd-tests.sh`、2026-12-27）。
+  - systemd 255 のシステムのサービスと、物理マシンでの動作。Ubuntu 24.04 の systemd 255 では、`systemd-analyze verify` と、一般ユーザーのサービスでの起動とメモリの測定だけを行った。
+  - `ProtectKernelModules=`、`ProtectKernelLogs=`、`ProtectControlGroups=`、`ProtectClock=`、`ProtectHostname=`、`PrivateIPC=`、`RestrictRealtime=`、`RestrictSUIDSGID=`、`LockPersonality=`、`SystemCallArchitectures=` のそれぞれの効果。付けた状態で VM が動くことだけを確かめた。
+  - スワップのあるホスト、SELinux、ホストの起動時にほかのサービスが作る tap を待つこと。
+- `tivisor save` や `tivisor console` は、VMM と同じユーザーで、サービスの外で動く。乗っ取られた VMM が内側の制限も破ったときに、これらのプロセスを通して、サービスの制限を避けられるか。
 - NIC のある VM を、管理 API から保存すること。保存は、ディスクのある VM と、ない VM で、成功、失敗、取り消し、保存中のリセットと終了を、制限の中で確かめた（`tests/api/save.rs`、`run/defects/end.rs`）。
 - ホストの本当の root での起動。特に、2.1 の手順 5 の順序によって、`/proc/self/pagemap` から物理アドレスが見えなくなること。非特権のコンテナの中の root では、2026-12-25 に、Linux 7.0 と `3804675` のソースで次のことを確かめた。
   - root の警告が出て、VM が起動した。SIGTERM で終わると終了コードは 143 で、API のソケットは残らなかった。

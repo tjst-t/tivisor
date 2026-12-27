@@ -1,0 +1,199 @@
+#!/bin/sh
+# Tests the units in examples/systemd/ as services of the system: users, devices, files, limits, the
+# end of a VM, and saving and restoring it, also across a restart of the host. Also runs the commands
+# of docs/systemd.md.
+#
+#   scripts/systemd-tests.sh
+#
+# The "host" is a VM with Debian 13 (Linux 6.12, systemd 257), so nothing changes on this host, and
+# this needs no privileges. TiVisor runs in that VM, which needs nested virtualization. The VM has
+# no network. It needs 8 GiB of memory, at most 5 GiB below .tmp/, about 30 minutes, a download of 420 MB
+# the first time, scripts/fetch-test-kernel.sh, scripts/build-firmware.sh, and QEMU. The script does
+# not start if other tools are missing.
+#
+# scripts/systemd-tests-in-vm.py has the tests. The exit code is 0 only if all of them have
+# succeeded. The logs stay in .tmp/systemd-tests/. Settings in the environment:
+#   QEMU        the program, by default qemu-system-x86_64
+#   TEST_LIMIT  seconds for everything, by default 3600
+set -eu
+
+fail() {
+    echo "error: $*" >&2
+    exit 1
+}
+
+# The checksum comes from the list SHA512SUMS next to the image.
+image=debian-13-generic-amd64-20261217-2695.qcow2
+url=https://cloud.debian.org/images/cloud/trixie/20261217-2695/$image
+checksum=9f1a8c1fbca490070086a4c815400a9e6da6815aabe14cc855f295177feb51b4d24eb88beeafcd8979231f7b0571b03cea264aa4a1c4eb8e18fcbcf8fb953c96
+
+[ $# -eq 0 ] || fail "there are no arguments"
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+qemu=${QEMU:-qemu-system-x86_64}
+PATH=$PATH:/usr/sbin:/sbin
+for tool in "$qemu" qemu-img qemu-io curl genisoimage busybox cpio gzip sha512sum mke2fs; do
+    command -v "$tool" >/dev/null || fail "there is no $tool"
+done
+[ -f .tmp/test-kernel/vmlinuz ] || fail "run scripts/fetch-test-kernel.sh first"
+[ -f .tmp/firmware/OVMF.fd ] || fail "run scripts/build-firmware.sh first"
+[ -r /dev/kvm ] && [ -w /dev/kvm ] || fail "there is no access to /dev/kvm"
+cat /sys/module/kvm_*/parameters/nested 2>/dev/null | grep -qi '^[y1]' ||
+    fail "KVM on this host does not offer nested virtualization"
+
+store=$root/.tmp/systemd-tests
+logs=$store/$(date +%Y%m%d-%H%M%S)-$$
+mkdir -p "$logs"
+work=$(mktemp -d "$store/work.XXXXXX")
+vm=
+clean() {
+    # A second signal does not stop this, and not `rm` either.
+    trap '' HUP INT TERM
+    if [ -n "$vm" ]; then
+        kill "$vm" 2>/dev/null || true
+        wait "$vm" || true
+    fi
+    rm -rf "$work"
+}
+trap clean EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+matches() {
+    echo "$checksum  $1" | sha512sum --check --status 2>/dev/null
+}
+if ! matches "$store/$image"; then
+    curl --fail --silent --show-error --location --max-time 1200 --output "$work/image" "$url"
+    matches "$work/image" || fail "wrong checksum of $url"
+    mv "$work/image" "$store/$image"
+fi
+
+cargo build --release -p tivisor
+
+# What the tests need, as a disk.
+files=$work/files
+mkdir "$files"
+cp target/release/tivisor .tmp/firmware/OVMF.fd .tmp/test-kernel/vmlinuz examples/systemd/* \
+    docs/systemd.md scripts/systemd-tests-in-vm.py "$files/"
+
+# A guest without a power button and with a known use of memory and CPU time.
+guest=$work/guest
+mkdir "$guest"
+cp "$(command -v busybox)" "$guest/busybox"
+cat >"$guest/init" <<'EOF'
+#!/busybox sh
+b=/busybox
+$b mkdir -p /proc /sys /dev /m
+$b mount -t proc proc /proc
+$b mount -t sysfs sys /sys
+$b mount -t devtmpfs dev /dev
+$b echo "GUEST start"
+for word in $($b cat /proc/cmdline); do
+    case $word in
+    guest=fill)
+        # Everything except for what the kernel needs. Not zeros, because a save skips those.
+        set -- $($b grep MemAvailable /proc/meminfo)
+        $b mount -t tmpfs -o size=100% tmpfs /m
+        $b tr '\000' x </dev/zero | $b head -c $(($2 / 1024 - 40))m >/m/file
+        $b echo "GUEST filled"
+        ;;
+    guest=busy)
+        for _ in 1 2 3 4; do while :; do :; done & done
+        $b echo "GUEST busy"
+        ;;
+    esac
+done
+while :; do $b sleep 1000; done
+EOF
+chmod +x "$guest/init"
+(cd "$guest" && find . | cpio --quiet -o -H newc | gzip) >"$files/guest.cpio.gz"
+
+# The settings of the Debian guest in the VM: it counts, and says which boot it is.
+mkdir "$work/inner" "$work/outer"
+echo 'instance-id: inner' >"$work/inner/meta-data"
+cat >"$work/inner/network-config" <<'EOF'
+version: 2
+ethernets:
+  nic0:
+    match: {macaddress: "52:54:00:12:34:56"}
+    addresses: [10.0.0.2/24]
+EOF
+cat >"$work/inner/user-data" <<'EOF'
+#cloud-config
+write_files:
+  - path: /etc/systemd/system/count.service
+    content: |
+      [Service]
+      ExecStart=/bin/sh -c 'n=0; while :; do n=$$((n+1)); echo "GUEST $$(cut -c1-8 /proc/sys/kernel/random/boot_id) $$n" >/dev/ttyS0; sleep 1; done'
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+  - [systemctl, enable, --now, count.service]
+  - [sync]
+EOF
+genisoimage -quiet -output "$files/seed.iso" -volid cidata -joliet -rock "$work/inner"
+
+echo 'instance-id: outer' >"$work/outer/meta-data"
+echo 'network: {config: disabled}' >"$work/outer/network-config"
+cat >"$work/outer/user-data" <<'EOF'
+#cloud-config
+write_files:
+  - path: /etc/systemd/system/systemd-tests.service
+    content: |
+      [Unit]
+      After=multi-user.target
+      [Service]
+      Type=exec
+      # An error of the script itself, also in console.log.
+      StandardError=journal+console
+      ExecStart=/usr/bin/python3 /srv/systemd-tests-in-vm.py
+      [Install]
+      WantedBy=graphical.target multi-user.target
+mounts:
+  - [LABEL=tests, /srv, ext4, ro]
+runcmd:
+  - [systemctl, disable, systemd-networkd-wait-online.service]
+  - [systemctl, enable, systemd-tests.service]
+  - [systemctl, start, --no-block, systemd-tests.service]
+EOF
+genisoimage -quiet -output "$work/outer.iso" -volid cidata -joliet -rock "$work/outer"
+
+# The disk of the VM contains the disks of the guests. The second one is the image again, for the
+# guests. Neither changes the image. Without its partition table, the VM does not start from the
+# second one; the tests write the table back.
+qemu-img create -q -f qcow2 -b "$store/$image" -F qcow2 "$work/disk" 16G
+qemu-img create -q -f qcow2 -b "$store/$image" -F qcow2 "$work/block" 3G
+qemu-img dd -f qcow2 -O raw bs=17408 count=1 "if=$store/$image" "of=$files/partitions"
+qemu-io -f qcow2 -c 'write -P 0 0 17408' "$work/block" >/dev/null
+
+truncate -s 64M "$work/files.img"
+mke2fs -q -F -t ext4 -L tests -d "$files" "$work/files.img"
+
+echo "logs: $logs"
+code=0
+# No file of the VM gets larger than 3.5 GiB. The unit is 512 bytes.
+ulimit -f 7340032
+timeout --kill-after=10 "${TEST_LIMIT:-3600}" "$qemu" \
+    -nodefaults -no-user-config -display none -vga std -nic none \
+    -machine q35,accel=kvm -cpu host,migratable=off -smp 8 -m 8G \
+    -drive "file=$work/disk,format=qcow2,if=none,id=disk,cache=unsafe,discard=unmap" \
+    -device virtio-blk-pci,drive=disk \
+    -drive "file=$work/block,format=qcow2,if=none,id=block,cache=unsafe" \
+    -device virtio-blk-pci,drive=block,serial=guest-disk \
+    -drive "file=$work/files.img,format=raw,if=none,id=files,readonly=on" \
+    -device virtio-blk-pci,drive=files \
+    -drive "file=$work/outer.iso,format=raw,if=none,id=seed,readonly=on" \
+    -device virtio-blk-pci,drive=seed \
+    -serial "file:$logs/console.log" -serial "file:$logs/tests.log" \
+    </dev/null 2>"$logs/qemu.log" &
+vm=$!
+wait "$vm" || code=$?
+vm=
+# The serial port ends its lines with CR and LF.
+tr -d '\r' <"$logs/tests.log" >"$logs/results.txt"
+grep -a '^\(==\|ok\|FAILED\|NOT TESTED\|     \)' "$logs/results.txt" || true
+[ "$code" -eq 0 ] || fail "QEMU ended with exit code $code (124: time limit), see qemu.log"
+grep -aqx 'all tests have ended, 0 failed' "$logs/results.txt" ||
+    fail "not all tests have succeeded, see results.txt and console.log"
+echo "All tests have succeeded."
