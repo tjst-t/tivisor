@@ -76,7 +76,7 @@ impl LastState {
                 ". They can also be from a tivisor save that has ended with exit code 4 or was stopped. \
                  tivisor restore prints the ID of the saved data in its directory, and with \
                  --ownership-claim continues, it does not use the wrong ones. Files that end with \
-                 .partial need their right names first, as the README describes"
+                 .partial need their right names first, as docs/save-restore.md describes"
             }
         };
         format!(

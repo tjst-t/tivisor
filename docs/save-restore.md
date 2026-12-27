@@ -1,0 +1,137 @@
+# Saving and restoring a VM
+
+The commands on this page need `tivisor` in the `PATH`, see [the README](../README.md#get-tivisor).
+
+**The safe way** is to end the VM together with the save, and to restore it once, with the same disks:
+
+```sh
+tivisor save --api PATH saved-vm --terminate
+tivisor restore saved-vm --disk disk.raw        # the same disks and network interfaces as before
+```
+
+- Do not start the VM from its disks between the two commands, and do not change the disks.
+- If `tivisor save` does not end with 0, read its message. It says what to do. The details are below.
+- **Restore the same data only once.** Restore it again only if `tivisor restore` has ended with 1 or 2.
+- An [ownership record](#preventing-that-a-vm-runs-twice) finds most mistakes with this. The [units for systemd](systemd.md) do these steps for you.
+
+## Saving a VM
+
+`tivisor save` stores a running or paused VM in a directory. The VM needs `--api`.
+
+```sh
+tivisor save --api /run/vm1/api saved-vm --terminate
+```
+
+It creates the directory `saved-vm`, but not the ones above it, and writes the files `state` and `ram`. The file `ram` can be as large as the RAM of the VM; parts that the guest has never used need no space. When the command and `tivisor run` have ended, [restore](#restoring-a-saved-vm) the VM.
+
+- **Without `--terminate`, the VM stays paused.** You can then copy its disks, because nothing writes to them any more. After that, use either `tivisor resume`, or the command that `tivisor save` has printed as its last line. It is `tivisor terminate` with `--instance` and `--unchanged-since`, and it only ends the VM if it has done nothing since the save. **If it refuses to do this because the VM has continued, was reset or has failed, do not use the copies:** they may not fit to the saved VM. The same is true if it does not know the job, which can happen if somebody else has saved the VM since then. It is also true if the process of the VM is gone or cannot be reached, if another process has its socket, and with exit code 4. Nobody can tell in these cases whether the VM has run after the save, so do not use its disks with the saved VM either. The only exception: if the same command succeeds when you repeat it, or has succeeded before and nothing has used the disks since then, the VM has not run. It can fail although the VM is still there, for example if the path for `--api` is wrong. **If the VM has ended and this command has never succeeded, do not use the saved VM: start it from its original disks with `tivisor run`.** This does not apply if `tivisor save` has said that the VM ends and has done nothing since the save: then the saved VM fits to its disks, and there is no command to run. If another process has the socket, first check that its VM does not use the same disks, for example because it continues the saved VM. If every start of this VM uses the same [ownership record](#preventing-that-a-vm-runs-twice), and nothing else has changed the disks, first try `tivisor restore` with `--ownership-claim continues`: it refuses if the saved VM may not have the last state, and tells how to go on. **Once the VM has run again, do not restore the saved one with the same disks,** but only with the copies from the pause. If somebody else has already continued or reset the VM when the command ends, a warning says so, and the exit code is still 0. The saved VM does not fit to its disks then, also if the VM is paused again. `tivisor terminate` without `--unchanged-since` ends the VM in any case, and then you do not learn whether somebody has continued it while you were copying.
+- **With `--terminate`, the VM only ends if it has done nothing since the save, and if nobody is saving it again.** Otherwise it stays as it is, and the exit code is 3.
+- **The files contain everything that the guest has in its memory, also its keys and passwords.** Only the user can read them. An existing directory keeps its permissions.
+- While the files are written, their names are `state.partial` and `ram.partial`. They get the right names when both are complete and stored, so a directory with `state` and `ram` always has a complete VM, also after a power failure of the host. Files with these names are never overwritten: use a new directory for each save.
+- If a save fails, for example because the disk is full, its files are deleted and the VM continues as before. If only the last step fails, which gives the files their names, they stay, and the exit code is 4: somebody could end the VM, and they would be the only copy of its memory. If `tivisor save` is killed, it cannot delete its files either. The next save into this directory then refuses to start and names the file. The save itself goes on in the process of the VM, so the VM can be paused then: `tivisor status` shows this, and `tivisor resume` continues it.
+- **Delete files that end with `.partial` only when a later save of the same VM (the same instance in tivisor status), which began after the save of these files, has ended with exit code 0 or 3.** An earlier save is not enough: the files can have a newer state of the VM. A VM that you have started again, also from the same disks, is another instance, and its saves do not replace these files. If there is no such save, and the VM cannot be saved again or does not exist any more, delete them only when a restored VM has continued from them, or when you do not need the memory of the guest any more. There are two other exceptions: exit code 5, at the end of this point, and a VM that you have continued yourself, below. The files can contain secrets. If that VM has ended, they can be complete and the only copy of its memory. Compare the instance in `tivisor status` with the one in the message, because another VM can have the same socket later. While that VM exists, do not rename them, and do not end it: wait until no save uses them any more, save it again to a new directory, and delete them when the new save has ended with exit code 0 or 3. A VM that has failed cannot be saved again, so keep them then. If it has ended and you do not know whether it has run after the save, start it from its original disks instead. Only if you know that it has not run, give the files their names as described below, and use `tivisor restore`. **Nothing only checks the files:** `tivisor restore` refuses them if they are not complete, but otherwise it continues the VM at once. You can also delete them if `tivisor run` or `tivisor restore` has ended with exit code 5, and its warning says that the VM ended during a save: the files of that save are not usable then.
+- **If the message says that at least one of the files was not found again,** another program has probably deleted, moved or replaced it. If `tivisor status` still shows the instance in the message, do not end that VM, because only it has the memory of the guest. Save it again to another directory, which no other program changes. If it does not, the VM can have ended: keep what is left, and look for the missing file, because the two can be the only data of the guest. A VM that has failed cannot be saved again, so do the same then. Delete the files that are left only when a later save of the same VM (the same instance in tivisor status), which began after the save of these files, has ended with exit code 0 or 3. If there is no such save, and the VM cannot be saved again or does not exist any more, delete them only when a restored VM has continued from them, or when you do not need the memory of the guest any more.
+- **If the message says that the VM was saved, but that the last step has failed, the files are complete.** There are these ways to go on:
+  - **If the VM ends,** it cannot be saved again. The message then says whether it has done nothing since the save. If it cannot tell this, run the command in the last line of the message at once, before you do anything with the files: if it succeeds, the VM has not run. Delete the files when a restored VM has continued from them, or when you do not need the memory of the guest any more.
+  - **If the VM is still paused,** you can save it again to a new directory. Delete the files of the failed save only when the new one has ended with exit code 0 or 3: until then, they are the only saved data. You can also continue the VM with `tivisor resume`. The files do not fit to its disks any more after that, so delete them, unless you have copied the disks during the pause.
+  - **To use the files,** move `ram.partial` to the name `ram`, and run `sync ram .` in that directory. Then move `state.partial` to the name `state`, and run `sync state .`. At the end, run `sync ..`, so that the directory itself is stored too. Do this in this order, so that `state` only exists together with its `ram`. `mv` overwrites files without asking: if another file has one of these names, move both files to a new directory on the same file system instead, and do all of this there. If one of the two `.partial` files is missing, it already has its name and only needs the `sync`. If `sync` reports an error, the file is not stored safely, so do not end the VM. **Before you restore the VM, make sure that its disks, or the copies that you use, are as they were at the save:** the VM must not have run between the save and the copy, and nothing else may have written to them. `tivisor restore` checks that `state` and `ram` belong together, but it does not find every change of the disks. If the VM has ended and you do not know whether it ran after the save, nothing can tell you later whether the files still fit. If the VM is still paused, end it only after the files have their names, with the command in the last line of the message.
+- The guest stands still for the whole time. That is mostly the time to write its RAM. `--timeout-seconds N` (60 by default) only limits how long it takes to stop the VM, to flush its disks and to record a few hundred blocks of each, which `tivisor restore` compares.
+- Ctrl-C, SIGTERM or SIGHUP cancels the save. If it is too late for that, the files stay, and the VM is not ended even with `--terminate`. A second signal ends the command at once, but the save can go on in the process of the VM.
+- **A warning about disks that could not be flushed** means that data can be missing there that the guest believes to be written, in this VM and in the saved one. The VM is then not ended, so that you can decide what to do.
+- **A warning that only some blocks of a disk were recorded** means that the disk was too slow or could not be read. The saved VM is complete, but `tivisor restore` finds a wrong or changed disk less often. If it says that no block was recorded, `tivisor restore` does not compare that disk at all, so make sure yourself that it is the right one and has not changed.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The files are complete. The VM is paused, or ends with `--terminate` |
+| 1 | There is no saved VM. The message tells the reason and what the VM does |
+| 2 | The command line is wrong |
+| 3 | **The files are complete,** but this command has not ended the VM although you gave `--terminate`. The message tells the reason. The VM can also be gone already. Then the message says that it has done nothing since the save, or that nobody knows this, and what to do. If the VM has continued since the save, do not restore the saved one with its disks as they are now |
+| 4 | Nobody knows whether the VM was saved, for example because its process was killed, or whether it has ended. Also if the files could not get their names, for example because another program has changed them. The message tells which. Files that could still be needed are not deleted. Also if there is no saved VM, but `state` or `ram` could not be deleted |
+| 129, 130, 143 | SIGHUP, SIGINT or SIGTERM canceled the save. There is no saved VM |
+
+## Restoring a saved VM
+
+`tivisor restore` continues a VM where it was saved: its guest does not start again, and its programs and open files are still there. **A guest without the driver `vmgenid`, for example the cloud image of Ubuntu 24.04, does not create new random seeds after this;** see the VM Generation ID below. This continues the VM that `tivisor save` has stored in `saved-vm`. The files are from [the example](running.md#example), which needs the source of TiVisor:
+
+```sh
+tivisor restore saved-vm \
+    --kernel .tmp/test-kernel/vmlinuz \
+    --initramfs .tmp/example.cpio.gz \
+    --cmdline "console=ttyS0 panic=-1" \
+    --disk disk.raw
+```
+
+The number of vCPUs, the size of the RAM, the UUID and the serial number come from the saved VM. Everything that is outside the VM has to be given again:
+
+- **Disks and network interfaces:** the same `--disk`, `--read-only-disk` and `--nic`, in the same order. `tivisor restore` refuses another number, size, MAC address or MTU. If the MTU differs, first check that it is the right tap. The MTU is the one of the tap, so set it there. **Each disk must have exactly the content of the moment of the save.** With any other content, the guest destroys its file system, because it still knows the old one. `tivisor restore` compares a few hundred blocks of each disk with checksums from the save, and refuses the disk if one is different. This finds most mistakes, for example two disks of the same size in the wrong order, or a disk that a VM has used after the save. **It cannot find all of them,** for example a few seconds of use after the save. So it also prints which file each disk of the guest gets, for example `PCI slot 2 of the guest has --disk "disk.raw"`, before the guest runs. It does not wait for an answer, so check the order before you start it. The first disk is in slot 2, and the order has to be the one of the saved VM.
+- **Kernel, initramfs and command line:** the same as for the saved VM. The guest does not need them until its next restart, and `tivisor restore` does not compare them.
+- **A VM that was started with `--firmware`** needs none of these three, and no `--firmware` either. The saved VM contains its firmware and its UEFI variables. It keeps this firmware, also when it restarts. To use a new image, turn the VM off and start it with `tivisor run`. As always, a restart removes the variables.
+- `--memory-allocation`, `--isolation` and all arguments for the management API work as for `tivisor run`. So do [signals](running.md#end-a-vm), [the console](serial-console.md) and everything else on [that page](running.md).
+
+**Before you use this, you have to know:**
+
+- **Only one VM may continue from the same saved data.** An [ownership record](#preventing-that-a-vm-runs-twice) prevents most mistakes. Two of them would write to the same disks, and use the same address in the network and the same keys. If you want copies, each needs its own copy of the disks and another place in the network, and programs in the guest still have the same secrets. Without the driver `vmgenid` (see below), the kernels of the copies can even produce the same random numbers, for example for new keys.
+- **The saved data contain everything that the guest had in its memory, also its keys and passwords.** Keep the directory so that no other user can read it, and delete it when you do not need it any more.
+- **So far, only a version of TiVisor that uses the same format can restore the saved data.** So before you update TiVisor, restore each saved VM that has not continued yet. A VM that was started or restored before the update keeps running with the old version, and is saved in its format, even if the command `tivisor save` is new. To move it to the new version, turn the guest off, and start it again with `tivisor run`. Keep the old version until no saved VM needs it. Never use the data again from which a VM has already continued.
+- **Do not change the files before the VM runs.** `tivisor` finds many kinds of damage, but not all, because the content of the RAM has no checksum. When the message `restored the saved VM` has appeared, the files are not used any more.
+- The RAM has a limit, so that damaged files or a mistake do not fill the memory of the host: what the host has available, or `--max-memory-mib`. This does not promise that the memory is enough. For example, the limit of a container is not seen.
+- By default, the VM gets a new VM Generation ID, which tells the guest that it may be a copy. Linux then creates new random seeds, but only with the driver `vmgenid`. In Ubuntu it is in the package `linux-modules-extra`, which the cloud image does not contain. `modinfo vmgenid` in the guest shows whether it is there. Even with it, a copy is not safe by itself: programs keep what they already had in memory. `--generation-id keep` keeps the old one. This is only right if nothing else ever continues from the same data.
+
+**Time:** by default (`--time saved`), the clock of the guest continues with the time of the save, so it is late until something corrects it, for example NTP. With `--time real`, all clocks advance by the time since the save.
+
+- `--time real` needs the right time on both hosts. If the clock of this host is before the time of the save, a warning appears and the VM continues with the time of the save.
+- With `--time real`, the guest may miss 10 minutes, including the time that it was already stopped before the save. `--max-stopped-seconds N` allows another limit. **With more than 10 minutes, Linux can return wrong times for a moment, even some that are smaller than before the save.** Programs that measure time can fail then. A warning (`the guest was stopped for`) says so, also if the guest had been stopped for that long before the save.
+- Linux can print a warning about `rcu_tasks` once after a large advance. This was seen when a guest was saved just after its start and then advanced by an hour. It continued to work.
+
+**If it fails,** the exit code tells whether this attempt has left the saved data as useful as before:
+
+| Exit code | Meaning |
+|---|---|
+| 1 | The VM was not restored. This attempt has not run the guest, and has changed nothing in the saved data and on the disks. Correct what the message says. If the files are damaged, another attempt fails in the same way |
+| 3 | The VM may have run, and could not continue. **Do not restore the same data again:** the disks may have changed since then |
+
+All others are the same as for `tivisor run`. **If it ends with anything but 1 or 2, do not use the data again.** This includes an end without a message, for example when the host has too little memory and kills the process (a shell shows 137). It stays so if a later attempt with the same data ends with 1, because that is only about the later attempt.
+
+**Do not let anything start `tivisor restore` again automatically,** for example `Restart=on-failure` or `Restart=always` of systemd, or the restart policy of a container. The second start would continue from the same data with disks that the first one has changed, and destroy the file systems of the guest. The same happens if a service for `tivisor restore` starts with the host, for example after `systemctl enable`: even with `Restart=no`, every start of the host would restore the same data again.
+
+## Preventing that a VM runs twice
+
+Two processes with the same VM, or two restores of the same saved data, destroy the file systems of the guest. An **ownership record** prevents this for the commands that use it. It is optional. Create one for each VM, and use it for every start of this VM:
+
+```sh
+tivisor ownership create vm1.ownership
+tivisor run --ownership vm1.ownership --ownership-claim continues \
+    --firmware .tmp/firmware/OVMF.fd --cpus 1 --memory-mib 1024 --disk disk.raw
+```
+
+`tivisor` then refuses to start a VM that already runs on this host, and [saved data](#saving-a-vm) that do not have the last state of the VM. When the VM ends, the record tells whether it was stopped properly, and which saved data continue it.
+
+`--ownership-claim` is what you know about the disks. `tivisor` cannot find this out, and there is no default:
+
+| Value | Meaning | VM Generation ID |
+|---|---|---|
+| `continues` | The disks are as they were at the last end of the VM | The one of the record. `tivisor restore` creates a new one, except with `--generation-id keep` |
+| `rolled-back` | You have set the disks back to an earlier moment, for example with a snapshot | A new one, so that the guest can learn it |
+| `unknown` | You do not know it. Only for `tivisor run` | A new one |
+
+**If `tivisor run` refuses because the last state is in saved data,** you have two possibilities:
+
+1. Continue the VM: `tivisor restore` with the directory of the saved data and `--ownership-claim continues`, if nobody has changed the disks since then.
+2. Give the saved data up, and start the VM without them: `tivisor run` with `--ownership-claim rolled-back`. **What the guest had in its memory is then lost, as after a power cut, and these saved data cannot be used with these disks any more.** Delete them.
+
+**If `tivisor restore` refuses because the data do not have the last state,** the VM has run after the save, or may have done so. The message tells which. Its disks have changed since then, and the memory in the saved data does not fit to them. **First set the disks back to the moment of the save. Only then use `--ownership-claim rolled-back`.** `tivisor` believes this and cannot check it. If it is not true, the guest destroys its file systems. If you have no disks from that moment, delete the saved data and use `tivisor run`.
+
+**If the message says that the last state is in other saved data,** first look for those: `tivisor restore` with their directory and `--ownership-claim continues` continues the VM. With the wrong directory, it refuses again and changes nothing. To set the disks back for older data gives the newer state up.
+
+**After `SIGKILL` or a power cut,** the record does not say whether the VM was saved at its end, also if `tivisor save` has succeeded before. Nobody knows then whether the VM has run after the save, so `tivisor restore` refuses. Copies of the disks from after the save are only right if they were made while the VM was still paused by the save, or had ended because of it. A copy from later does not fit if the VM has continued in between. `tivisor run --ownership-claim continues` still works: it warns, and the guest starts as after a power cut. **Saved data from after the last start of the VM are then lost,** because they do not fit to the disks any more. If you need them, copy the disks before you start the VM again, also if a service manager would do that by itself.
+
+**You also have to know:**
+
+- **This only protects against commands that use the record.** `tivisor run` without `--ownership`, other programs that use the disks, and other hosts do not see it. Each disk is also locked while a VM can write to it, with or without a record.
+- The record belongs to this host, which it knows by its `/etc/machine-id`. The record only contains a hash of it. If the machine ID changes, `tivisor` refuses the VM. Create a new record in another directory then, but only if the VM cannot run anywhere else. The new record knows nothing about saved data. If the VM was saved when it ended last, restore it before any `tivisor run`, or what the guest had in its memory is lost. That needs `--ownership-claim rolled-back`, which is only right if the disks are still as they were at the save, or were set back to it.
+- Put no other files into the directory, and no directories either. The process may change and delete everything in it while the guest runs, so a guest that takes the process over can do that too.
+- Never copy, move or replace the directory while the VM runs, and never use it for two VMs. Do not create a new record because `tivisor` refuses a start: the new one knows nothing about the VM. If you set the whole host back to an earlier moment, the record goes back too, and cannot notice it.
+- The host has to support Landlock, because the process writes the record while the guest exists. Without it, `tivisor` refuses to start. With `--isolation off` it starts, but then nothing protects the files of the host from a guest that takes over the process.
+- At its end, the process waits up to 5 seconds for I/O of the VM that is not finished, and for others that change the record. If it cannot write that the VM was stopped, a warning says so, and the next `tivisor run` treats the VM as after a power cut. `tivisor restore` then refuses saved data of the VM, **also after a `tivisor save --terminate` that has succeeded.** **Only if a message also says `The disks still fit to`,** and nothing else has used the disks since: copy the disks before anything changes them. The message names the saved data: those that this `tivisor restore` was given, or those of the last save from this process, with their ID. **If it names those that this `tivisor restore` was given, use no others with these disks,** even if `--ownership-claim continues` accepts them: if you have set the disks back, the record can still have newer data as the last ones. If it names an ID, `tivisor restore` helps you to find these data: it prints the ID of the saved data in its directory before it uses them, and with `--ownership-claim continues`, it does not use the wrong ones. Look also at the files of a `tivisor save` that has ended with exit code 4 or was stopped: the VM can have finished that save nevertheless. If their names end with `.partial`, first [give them their right names](#saving-a-vm). To restore exactly these data with the copies, `--ownership-claim rolled-back` is right. **With saved data of another moment, also newer ones, it would destroy the file systems of the guest.** **Without this sentence, do not restore the saved data with these disks, and not with copies that you make now either.** Somebody else may have run the VM with the disks, for example if the warning says that the record has changed. Only disks from the moment of the save fit then, such as a snapshot from that moment. Before you start the VM again, make sure that it does not run anywhere else.
+- If a VM could not start, or could not be restored and has changed nothing (exit code 1), the record is as before, so you can correct the mistake and use the same command again. If the record could not be set back, a message says that the VM counts as not stopped properly.
+- If you end `tivisor run` with a signal before its guest runs, or `tivisor restore` before the first device of the VM continues, the record is as before too. After that, the restored data count as used, even if the guest has not run yet, because a device may have changed a disk. The exit code does not tell which one it was. With `--ownership-claim continues`, you can simply use the same command again, although [these exit codes](#restoring-a-saved-vm) usually forbid it: it refuses if the saved data were used. **Not so with `rolled-back`:** set the disks back again first, because the guest may have changed them. **Once you have set the disks back, only use the saved data from that moment with them,** whatever messages appear. If the guest has not run yet, the record can still have newer saved data as the last ones, and accepts them with `--ownership-claim continues`, although they would destroy the file systems of the guest. Mostly, a message warns about this, but not if the attempt fails before it reads the record, for example because of a wrong path.

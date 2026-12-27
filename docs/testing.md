@@ -1,0 +1,89 @@
+# Tests
+
+This page is for developers. The tests need the source, not only a release archive.
+
+## Before a release
+
+Run all of these with the commit of the release, and keep the results. The program must be the one of the archive, so the first line builds that and tests it. The times are from a host with 72 threads that also had other work.
+
+| Command | What it covers | Time | Needs |
+|---|---|---|---|
+| `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` | Format and warnings | 1 minute | |
+| `scripts/build-release.sh --test` | Builds the archive, and runs the normal tests with its program | 10 minutes | |
+| `cargo test` | The same tests with the checks of a debug build, for example for forbidden system calls | 10 minutes | |
+| `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 1 hour | 16 GiB of memory |
+| `scripts/tap-tests.sh` | Network interfaces of the host | some minutes | User namespaces, or `sudo` |
+| `scripts/varlink-tests.sh` | The management API with `varlinkctl` | 1 minute | systemd 255 |
+| `scripts/console-tests.py` | Ubuntu at the serial console | 7 minutes | tmux |
+| `scripts/systemd-tests.sh` | The examples for systemd, and the commands of their page | 25 minutes | Nested virtualization, QEMU |
+| `scripts/test-on-kernel.sh 6.12` and `6.18` | The normal tests on older kernels | 1 hour each | Nested virtualization, QEMU |
+| `TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel.sh 6.12` | `--api-user` | 5 minutes | The same |
+| `TEST_AS_ROOT=1 TEST_NAME=start::root_keeps_no_privileges scripts/test-on-kernel.sh 6.12` | That `tivisor` gives up the privileges of root | 5 minutes | The same |
+| `TEST_NAME=linux_does_not_notice_that_the_host_had_no_space scripts/test-on-kernel.sh 6.12` | `--write-errors pause` on a full file system | 5 minutes | The same |
+| The commands of [the README](../README.md#get-tivisor) and [Try TiVisor with Ubuntu](try-ubuntu.md), on a fresh Debian 13, once with the source and once with the archive | What a new user does | 30 minutes | A VM |
+
+These are not covered by any test: AMD CPUs, physical hosts with a kernel other than Linux 7.0, and a power failure of a host.
+
+## The tests one by one
+
+The tests need a host that passes `cargo run -- check`, a Linux kernel from an official Ubuntu package, and the UEFI firmware:
+
+```sh
+scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel and two drivers in .tmp/
+scripts/build-firmware.sh      # see docs/uefi.md
+cargo test
+```
+
+The tests of the disks also need `mke2fs` (package `e2fsprogs`), and a `target` directory on a file system with direct I/O in units of 512 bytes, such as ext4 on most disks.
+
+Without KVM, the kernel, the firmware or one of these, the affected tests fail; they are never skipped.
+
+Some tests take minutes, so `cargo test` shows them as ignored. This runs all of them, which takes about an hour (hours on a very busy host), and shows the exit code and the time of each part at the end:
+
+```sh
+scripts/long-tests.sh          # needs 16 GiB of available memory, and 4 GiB in /tmp
+scripts/long-tests.sh clock    # only one part, here the long tests in tests/clock.rs
+```
+
+The tests with a real tap interface are separate, because they need the permission to create one:
+
+```sh
+scripts/tap-tests.sh           # needs ip, tc, unshare and setpriv
+```
+
+The script creates the interfaces in a new network namespace, which ends with it, so the network of the host does not change. If the host does not allow user namespaces, the script says so and uses `sudo` for that step. The tests themselves run without privileges. `cargo test` never uses `sudo`. It covers most of the same code with sockets instead of a tap.
+
+One test uses the management API with `varlinkctl` (systemd 255 or newer), which not every host has:
+
+```sh
+scripts/varlink-tests.sh
+```
+
+Another script uses Ubuntu only through the serial console: the boot menu, the login, editors, and the [repairs](serial-console.md#repairing-a-guest-at-the-serial-console). It uses tmux to see the screen, takes about 7 minutes, and downloads 600 MB the first time:
+
+```sh
+scripts/console-tests.py       # needs tmux, python3, and what scripts/try-ubuntu.sh needs, but no sudo
+```
+
+The [units for systemd](systemd.md) are tested in a VM with Debian 13, so the host does not change. This takes about 20 minutes, and downloads 420 MB the first time:
+
+```sh
+scripts/systemd-tests.sh       # needs nested virtualization, QEMU, 8 GiB of memory, and 5 GiB in .tmp/
+```
+
+To run the tests with the KVM of another version of Linux, in a VM on this host:
+
+```sh
+scripts/test-on-kernel.sh 6.12         # what `cargo test` runs, without the documentation tests
+scripts/test-on-kernel.sh 6.18 clock   # long tests, named as for long-tests.sh
+```
+
+One test needs root to become other users. Elsewhere, it succeeds without testing anything, and only says `NOT TESTED`, which `cargo test` hides without `-- --nocapture`. So run it in that VM after changes to `--api-user` or `--api-fd`:
+
+```sh
+TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel.sh 6.12
+```
+
+This needs nested virtualization, QEMU, and 32 GiB of memory by default. The script lists what else it needs, and does not change the host. The KVM of the host is still involved, so this does not replace a test on a physical host.
+
+Tests that only measure run if `TIVISOR_MEASURE` is set. See [`measure.rs`](../crates/tivisor/tests/common/measure.rs).

@@ -11,7 +11,7 @@
 
 ## What this protects
 
-`tivisor` already [restricts itself](../README.md#running-a-vm) before the guest runs. The units add what it cannot do alone. Assume that a guest finds a bug and takes over the process of its VM. Then it still cannot:
+`tivisor` already [restricts itself](running.md#isolation) before the guest runs. The units add what it cannot do alone. Assume that a guest finds a bug and takes over the process of its VM. Then it still cannot:
 
 - **reach other VMs:** each has its own user, so the files and the management API of the others are closed. It cannot see their processes either.
 - **change files of the host:** it can only write to the disks of this VM and the directory of its socket. It can read what every user can read, but not `/home` and `/tmp`. There are no capabilities.
@@ -30,7 +30,7 @@ It can do everything with its own VM: read and change its memory and its disks, 
 
 ## Set up a VM
 
-You need systemd 255 or newer and a host that passes `cargo run -- check`. Build TiVisor and the firmware as a normal user:
+You need systemd 255 or newer, and [a host that can run TiVisor](../README.md#what-you-need). Build TiVisor and the firmware as a normal user. **With the archive of a release,** only build the firmware, and write `bin/tivisor` instead of `target/release/tivisor` below:
 
 ```sh
 cargo build --release
@@ -72,6 +72,8 @@ sudo journalctl --no-pager --namespace=+tivisor-vm1 -u tivisor@vm1
 sudo tivisor-vm status vm1
 ```
 
+If the VM does not run, `status` ends with `No such file or directory`.
+
 To use its serial port, leave with Ctrl+] and then `q`:
 
 ```sh
@@ -108,7 +110,7 @@ sudo systemctl stop tivisor@vm1 tivisor-restore@vm1
 
 This names both services, because a [restored](#save-and-restore) VM runs in the second one. It presses the power button of the guest. If the guest has not turned its power off after 30 seconds, TiVisor ends the VM, and the guest loses what it has not flushed to its disks. The same happens when the host shuts down.
 
-- `TimeoutStopSec=90` is longer than the 74 seconds that TiVisor needs [at most](../README.md#running-a-vm). Do not make it shorter: systemd would then kill the process, perhaps while it writes to a disk.
+- `TimeoutStopSec=90` is longer than the 74 seconds that TiVisor needs [at most](running.md#time-until-the-end). Do not make it shorter: systemd would then kill the process, perhaps while it writes to a disk.
 - For a guest that needs more than 30 seconds, press the button first and wait: `sudo tivisor-vm power-button vm1`. The service ends when the guest is off.
 - A VM that ends because of a signal (exit codes 130 and 143) is not a failure of the service. All other exit codes except for 0 are, and `systemctl is-failed tivisor@vm1` tells it.
 - **The VM never starts again by itself,** except with the host if it is enabled. A restart by the guest stays in the same process. If you change `Restart=` in `tivisor@.service`, a guest that turns its power off must stay off, so do not use `Restart=always`.
@@ -131,6 +133,8 @@ The VM belongs to the service `tivisor-restore@vm1` from then on, until it ends.
 
 **You can run these commands as often as you want.** If they were interrupted or killed, or if the host has crashed, run the same command again: it does the rest, or tells what to do. Only one of them works on a VM at a time.
 
+`systemctl start tivisor@vm1` then only says `Assertion failed on job for tivisor@vm1.service`. Another reason can be that the VM already runs in the other service. `sudo ls /var/lib/tivisor/vm1` shows whether `saved` or `restored` exists.
+
 **Always use `continue` first when `tivisor@vm1` refuses to start because of `saved` or `restored`.** Start from the disk only if it says so, or to give up the saved VM. The guest then starts as after a power failure: this is safe in every case, and only what it had in its memory is lost. **Once it has started, the saved VM can never continue any more.** Write the name of the VM instead of `NAME`:
 
 ```sh
@@ -141,7 +145,7 @@ sudo tivisor-vm start-from-disk NAME
 
 ### If a save fails
 
-The message tells why, and [the README](../README.md#saving-a-vm) what the exit codes mean. **Do not run the commands that `tivisor save` prints,** except for the one below: its files have another name now. See with `sudo tivisor-vm status vm1` whether the VM is still there:
+The message tells why, and [this page](save-restore.md#saving-a-vm) what the exit codes mean. **Do not run the commands that `tivisor save` prints,** except for the one below: its files have another name now. See with `sudo tivisor-vm status vm1` whether the VM is still there:
 
 - **It is running or paused:** then it still has everything. Save it again. If the message says that a new save does not correct the problem, or if you do not want to save it any more, let it continue with `sudo tivisor-vm resume vm1`. If it waits for a disk, [do this first](#if-the-host-has-no-space).
 - **There is no VM any more:** first see below whether the saved one can continue. If not, run `sudo tivisor-vm start-from-disk vm1`. The guest starts as after a power failure, and the files of the save must never be used after that.
@@ -163,13 +167,13 @@ If the command itself was killed, and the VM is still there, save it again too, 
 
 - **`the guest has not run`, and `saved` is as before:** **if the reason is the ownership record, [read this first](#if-the-record-refuses-a-saved-vm).** Otherwise, correct the reason that the command shows, and run it again. If you cannot correct it, for example because a file is damaged, start the VM from its disk.
 - **`the guest has perhaps run already`:** start it from its disk. This also happens if you stop the service or the host while the VM starts. If you have interrupted `continue`, run it again before you restart the host: systemd forgets then whether the guest has run.
-- **`a save was interrupted`:** there are files with the name `.partial`, which can be the only copy of the memory of the guest. [The README](../README.md#saving-a-vm) tells when you can use them, and how to give them their names. Run `continue` again after that. Start from the disk only to give them up.
+- **`a save was interrupted`:** there are files with the name `.partial`, which can be the only copy of the memory of the guest. [This page](save-restore.md#saving-a-vm) tells when you can use them, and how to give them their names. Run `continue` again after that. Start from the disk only to give them up.
 
 ### Rules
 
 - **Never start or enable `tivisor-restore@` yourself, and do not change its `Restart=no`.** `systemctl restart` turns the VM off and does not start it again. The service first renames `saved` to `restored`, and each service refuses to start while `restored` exists. So the same data is never used twice, also if the host crashes.
 - **Do not add `ExecStartPost=`, `ExecStop=` or `ExecStopPost=` to `tivisor-restore@`,** also not through `vm.conf`, which both services use. `restored` only becomes `saved` again if the result of the service proves that the guest has not run: TiVisor has refused to restore the VM (exit codes 1 and 2), or systemd could not start it. An error in such a command looks the same.
-- **Before you install another version of TiVisor, continue the saved VMs.** If the format has changed, the new version refuses `saved`, and you need the version that has saved it. Also stop each VM that still runs with the old version, and start it again. Do not save it instead: it would be saved in the old format. [The README](../README.md#restoring-a-saved-vm) tells more about updates.
+- **Before you install another version of TiVisor, continue the saved VMs.** If the format has changed, the new version refuses `saved`, and you need the version that has saved it. Also stop each VM that still runs with the old version, and start it again. Do not save it instead: it would be saved in the old format. [This page](save-restore.md#restoring-a-saved-vm) tells more about updates.
 - **Do not replace `saved` or `restored` by links.** The services refuse to start then.
 - Do not save to a `tmpfs` such as `/dev/shm`. Its content counts for `MemoryMax=` until you delete it, and the host kills the VM during the save.
 
@@ -243,11 +247,11 @@ If the host cannot write to a disk, the guest gets an I/O error, and most guests
 sudo tivisor-vm resume vm1 --retry-disks
 ```
 
-If the exit code is 3, look at the status again: a write has failed again, or somebody has also paused the VM (`operator`), which only `resume` without the option ends. Until the writes have succeeded, the VM cannot be saved. If the VM ends before that, also with `systemctl stop` or with the host, the guest loses these writes. [The README](../README.md#running-a-vm) tells more.
+If the exit code is 3, look at the status again: a write has failed again, or somebody has also paused the VM (`operator`), which only `resume` without the option ends. Until the writes have succeeded, the VM cannot be saved. If the VM ends before that, also with `systemctl stop` or with the host, the guest loses these writes. [This page](running.md#disks) tells more.
 
 ## Ownership record
 
-The two services never run the same VM at once, and never use the same saved data twice. An [ownership record](../README.md#preventing-that-a-vm-runs-twice) also protects against your own commands, for example `tivisor restore` with a copy of the saved data, if they use the same record. It is optional. If the VM is saved, continue it first. Then stop it, and create the record:
+The two services never run the same VM at once, and never use the same saved data twice. An [ownership record](save-restore.md#preventing-that-a-vm-runs-twice) also protects against your own commands, for example `tivisor restore` with a copy of the saved data, if they use the same record. It is optional. If the VM is saved, continue it first. Then stop it, and create the record:
 
 ```sh
 sudo -u tivisor-vm1 tivisor ownership create /var/lib/tivisor/vm1/ownership
@@ -256,7 +260,7 @@ sudo -u tivisor-vm1 tivisor ownership create /var/lib/tivisor/vm1/ownership
 In `vm.conf`, remove the `#` before `Environment="TIVISOR_OWNERSHIP=` and `ReadWritePaths=/var/lib/tivisor/%i/ownership`, and run `sudo systemctl daemon-reload`. The commands on this page stay the same. What changes:
 
 - **Always use `sudo tivisor-vm start-from-disk` to give up a saved VM.** `tivisor@vm1` refuses to start without it, also if you have moved `saved` yourself. This command gives the saved VM up in the record too, for this one start. Never write `rolled-back` into `vm.conf`: the record would not protect anything any more.
-- After a crash of the host or of TiVisor, `tivisor@vm1` starts with a warning in the journal. A saved VM from before the crash can perhaps not be continued any more, because nobody knows whether it has run after the save. `sudo tivisor-vm continue vm1` tells it. [The README](../README.md#preventing-that-a-vm-runs-twice) describes what is still possible.
+- After a crash of the host or of TiVisor, `tivisor@vm1` starts with a warning in the journal. A saved VM from before the crash can perhaps not be continued any more, because nobody knows whether it has run after the save. `sudo tivisor-vm continue vm1` tells it. [This page](save-restore.md#preventing-that-a-vm-runs-twice) describes what is still possible.
 - Do not change the path of the record, because `start-from-disk` always uses this one. If the host gets another machine ID, both services refuse the VM. If it is saved, [read this first](#if-the-record-refuses-a-saved-vm). Otherwise, [make a new record](#a-new-record).
 - **Do not use the commands and arguments that `tivisor` itself suggests in the output or the journal,** such as `--ownership-claim rolled-back` or a record in another directory. They are for a VM without these services.
 - The end of a VM can take 5 seconds longer. `TimeoutStopSec=90` is still enough.

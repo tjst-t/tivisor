@@ -876,12 +876,24 @@ fn a_full_disk_does_not_end_the_vm_but_fails_other_commands() {
     assert_eq!(code, Some(0), "{errors}");
     assert_eq!(errors.matches("No space left").count(), 1, "{errors}");
     assert!(errors.contains("15 bytes of the output"), "{errors}");
-    for command in ["help", "check"] {
+    for command in ["help", "check", "version"] {
         let process = Process::start(tivisor(&[command]).stdout(full()));
         let (code, _, errors) = process.finish();
         assert_eq!(code, Some(1), "{errors}");
         assert!(errors.contains("No space left"), "{errors}");
     }
+}
+
+#[test]
+fn the_version_is_one_line() {
+    for argument in ["version", "--version", "-V"] {
+        let output = tivisor(&[argument]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let expected = concat!("tivisor ", env!("CARGO_PKG_VERSION"), "\n");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    }
+    let output = tivisor(&["--version", "run"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
 }
 
 /// Forbids 2 MiB pages for the process, whatever the settings of the host are.
@@ -2184,7 +2196,8 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
         &["-b", "1024", "-J", "size=1"],
         "16M",
     );
-    let socket = files.0.join("api");
+    let sockets = Directory::for_sockets();
+    let socket = sockets.0.join("api");
     let client = |arguments: &[&str]| {
         let output = tivisor(arguments)
             .arg("--api")
@@ -2212,28 +2225,42 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
         if let Some(writes) = &writes {
             writes.watch();
         }
-        let output = process.0.stdout.take().unwrap();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let printed = Arc::clone(&lines);
+        let mut output = process.0.stdout.take().unwrap();
+        let printed = Arc::new(Mutex::new(Vec::new()));
+        let all = Arc::clone(&printed);
         let reader = thread::spawn(move || {
-            for line in BufReader::new(output).split(b'\n') {
-                let line = String::from_utf8_lossy(&line.unwrap())
-                    .trim_end()
-                    .to_owned();
-                printed.lock().unwrap().push(line);
+            let mut part = [0; 4096];
+            loop {
+                match output.read(&mut part).unwrap() {
+                    0 => break,
+                    count => all.lock().unwrap().extend_from_slice(&part[..count]),
+                }
             }
         });
+        let text = || String::from_utf8_lossy(&printed.lock().unwrap()).into_owned();
+        // The kernel can print a message in the middle of a line of the program.
         let records = || {
-            let lines = lines.lock().unwrap();
-            let is_record = |l: &&String| l.len() == 7 && l.starts_with("n=");
-            let begin = lines.iter().position(|line| line == "begin")?;
-            let [found, new] = [&lines[..begin], &lines[begin..]];
-            let count = |lines: &[String]| lines.iter().filter(is_record).count();
+            let output = program_output(&text());
+            let (found, new) = output.split_once("begin\r\n")?;
+            let count = |text: &str| {
+                let is_record = |l: &&str| l.len() == 7 && l.starts_with("n=");
+                text.lines().filter(is_record).count()
+            };
             Some((count(found), count(new)))
         };
-        wait_until("the guest writes", || {
-            records().is_some_and(|(_, new)| new >= 20)
-        });
+        let start = Instant::now();
+        while records().is_none_or(|(_, new)| new < 20) {
+            if reader.is_finished() {
+                let errors = process.0.stderr.take().map(read).map(join).unwrap();
+                panic!("the process has ended: {}", messages(&errors));
+            }
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "the guest does not write: {}",
+                text()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         // What the guest saw as written in the last run is there.
         let (found, _) = records().unwrap();
         assert!(found >= expected, "{found} of {expected}");
@@ -2248,9 +2275,9 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
         };
         wait_until("the disk pauses the VM", is_paused);
         thread::sleep(Duration::from_millis(500));
-        let before = lines.lock().unwrap().len();
+        let before = text().len();
         thread::sleep(Duration::from_millis(500));
-        assert_eq!(lines.lock().unwrap().len(), before, "the guest runs");
+        assert_eq!(text().len(), before, "the guest runs");
         let (retried, _, errors) = client(&["resume", "--retry-disks"]);
         assert_eq!(retried, Some(3), "{errors}");
         assert!(
@@ -2294,7 +2321,7 @@ fn check_failing_disk(directory: &Directory, is_small: bool) {
         );
         let (found, new) = records().unwrap();
         expected = found + new;
-        let output = lines.lock().unwrap().join("\n");
+        let output = text();
         for problem in ["I/O error", "EXT4-fs error", "Kernel panic"] {
             assert!(!output.contains(problem), "{output}");
         }
@@ -2593,7 +2620,7 @@ long_request!(
 /// request does, so it only reads, and the disk needs no space on the host.
 #[test]
 fn a_large_request_does_not_delay_the_end() {
-    // See the README. With a disk for writing, there is time for the guest too.
+    // See docs/running.md. With a disk for writing, there is time for the guest too.
     let without_guest = Duration::from_secs(44);
     let with_guest = Duration::from_secs(74);
     let both = [libc::SIGINT, libc::SIGTERM];

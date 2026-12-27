@@ -1,0 +1,140 @@
+# Running a VM
+
+The commands on this page need `tivisor` in the `PATH`, see [the README](../README.md#get-tivisor).
+
+`tivisor run` runs one VM, and ends when the VM ends. This page describes its arguments. To run Ubuntu without knowing them, [use the script](try-ubuntu.md). `tivisor help` lists all arguments. They can still change.
+
+In short:
+
+- `--firmware FILE --disk FILE` starts a system from its disk [with UEFI](uefi.md). `--kernel FILE` starts a Linux kernel directly, as in the example below.
+- `--api PATH` creates a socket. You need it to [control](management-api.md) and [save](save-restore.md#saving-a-vm) the VM, and for its [console](serial-console.md).
+- **Ctrl-C asks a guest with a writable disk to turn its power off,** and ends the VM after 30 seconds, or with the second Ctrl-C.
+- Disks are raw images. Convert others first, for example with `qemu-img convert -O raw`.
+
+## Example
+
+This example needs [the source of TiVisor](../README.md#get-tivisor), not only the archive of a release. It uses the kernel of the tests and a small initramfs with a static [BusyBox](https://busybox.net/) (`busybox-static` on Ubuntu):
+
+```sh
+scripts/fetch-test-kernel.sh   # needs curl and dpkg-deb, stores the kernel in .tmp/
+cargo build --release
+
+mkdir -p .tmp/example
+cp "$(command -v busybox)" .tmp/example/busybox
+cat > .tmp/example/init <<'EOF'
+#!/busybox sh
+/busybox echo "Hello from the guest"
+/busybox poweroff -f
+EOF
+chmod +x .tmp/example/init
+(cd .tmp/example && find . | cpio --quiet -o -H newc | gzip) > .tmp/example.cpio.gz
+
+tivisor run \
+    --kernel .tmp/test-kernel/vmlinuz \
+    --initramfs .tmp/example.cpio.gz \
+    --cmdline "console=ttyS0 panic=-1" \
+    --cpus 2 --memory-mib 256
+```
+
+The guest only shows messages if the command line of the kernel contains `console=ttyS0`. With `panic=-1`, the kernel restarts the VM after a panic instead of waiting forever. The arguments can still change; `tivisor help` lists them.
+
+## Exit codes
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The guest turned the power off, also after a signal has asked it to do that (see below), or `tivisor terminate` ended the VM |
+| 1 | The VM could not start, for example because a file is not a kernel. For `tivisor restore`, see [below](save-restore.md#restoring-a-saved-vm) |
+| 2 | The command line of `tivisor` is wrong |
+| 3 | The VM started, but could not continue. Also if a thread of a vCPU or the main thread panicked, which is a defect of `tivisor` itself |
+| 5 | `tivisor terminate` ended the VM during a save, after a save that has failed, or while a write to a disk still waited (`--write-errors pause`). The newest state of the guest can then be lost. After a failed save, this only counts until a save has succeeded, `tivisor resume` has succeeded or the VM was reset |
+| 134 | `tivisor` ended itself with the signal SIGABRT, because it could not continue after a panic |
+| 130, 143 | SIGINT or SIGTERM ended the VM |
+| 159 | The host ended `tivisor` with the signal SIGSYS, because it made a forbidden system call (see below) |
+
+## Isolation
+
+Before the VM starts, `tivisor run` gives up everything that it does not need any more. From then on, it cannot open or create files, start programs, or create sockets, not even if a guest finds a bug and takes over the process. This needs no root and no configuration. The memory of the process is also hidden from other programs of the same user, so a debugger cannot attach to it, and it leaves no core dump.
+
+- **Exit code 159:** the process may only make the system calls that TiVisor needs (seccomp), and each thread only some of them. A forbidden one is a bug of TiVisor, or an attack. The host then ends the process with the signal SIGSYS, without a message of TiVisor. A shell shows the exit code 159. If the host has an audit log, it contains the name of the thread (for example `vcpu-0`, `virtio` or `disk`) and the number of the system call. Please report such an end. Until there is a new version, `--isolation off` can help.
+- `--isolation off` turns most of this off, to find the reason of a problem. A warning appears each time. The threads that handle the data of devices and of the management API still have their lists of system calls. Do not use it with guests that you do not trust.
+- `tivisor check` shows whether the host supports this. Without seccomp, the VM does not start. Without Landlock, a warning appears and the VM starts. The list of system calls still keeps it from opening files, but the socket of `--api` stays there at the end.
+- Do not run `tivisor` as root. It is not necessary. If it runs as root anyway, for example in a container, a warning appears, and it gives up the privileges of root after it has opened its files (this was tested in containers, and as the real root of a virtual machine with Linux 6.12). But the files of root stay its own.
+- All VMs of one user can reach the same files until they have started. For guests that do not trust each other, use a different user for each VM, and limit their CPU time and memory, for example [with systemd](systemd.md).
+- **Containers:** `tivisor run` works in a container with all of this, if the container gets `/dev/kvm`. As a normal user with Docker, for example: `--device /dev/kvm --user 1000:1000 --group-add "$(stat -c %g /dev/kvm)"`. The options `--cap-drop ALL`, `--security-opt no-new-privileges` and `--read-only` are possible too. **Give the container more time to stop,** for example `--stop-timeout 90`: `docker stop` kills it after 10 seconds by default, but a guest that can write to a disk has 30 seconds to turn its power off. With an [ownership record](save-restore.md#preventing-that-a-vm-runs-twice), also give it the machine ID of the host with `--volume /etc/machine-id:/etc/machine-id:ro`, and keep the record in a directory of the host. Without this file or with an empty one, `tivisor` refuses the record. **With a machine ID from the image, containers on different hosts look like the same host, so the record does not notice that the VM may run on the other one.** This was tested with Docker 26 and Podman 5 on Debian 13, but not with network interfaces.
+
+## End a VM
+
+### Signals
+
+SIGINT (Ctrl-C) and SIGTERM end the VM. If the guest can write to a disk, the first signal presses its power button and waits up to 30 seconds, and the exit code is 0 if the guest turns its power off. If the guest has not enabled the button yet or restarts, the button is pressed as soon as that is possible. A guest that enables it but does not react, for example because no program waits for it yet, is not asked again. After the 30 seconds, or with the next signal, the VM ends without the guest. The same signal within a second after the first one is ignored, because some programs send it twice, for example `timeout`. This does not apply to a VM that ends at once anyway. Everything is then lost that the guest has not flushed to its disks, as with a power failure. A guest without a writable disk is not asked, and ends at once. So does a paused VM, because its guest cannot react: use `tivisor resume` first if the guest shall save its data. A signal while the process already ends makes it exit without waiting any longer for the VM or for the reader of the output. Only with [`--ownership`](save-restore.md#preventing-that-a-vm-runs-twice), it still waits up to 5 seconds, so that the record can say how the VM has ended. The exit code is then still the result of the VM, if there is one, and the reason of a failure still appears if somebody reads it within a second. If a part of the VM fails only after the guest has turned the power off, the exit code is 3, or 0 if a signal ended the process before.
+
+### Through the management API
+
+`tivisor terminate --api PATH` ends the VM at once, like a power failure, and does not ask the guest. The exit code of `tivisor run` is then 0, or 5 as in the table above, and the message `the VM was ended through the API` appears. If the VM ends already for another reason, for example after a signal, the exit code belongs to that reason. The command does not wait for the end of the process. With `--instance ID`, it only ends the process that `tivisor status` has shown with this ID, and not another one that uses the same path by now.
+
+### Time until the end
+
+After the first signal, the process ends within about 74 seconds, or 44 seconds if the guest cannot write to a disk. After `tivisor terminate`, it ends within about 44 seconds, also if the guest can write to a disk. The limit consists of 30 seconds for the guest, 32 seconds for the threads of the VM, up to 10 seconds for the reader of the serial port, and 2 seconds for the reader of the messages. With [`--ownership`](save-restore.md#preventing-that-a-vm-runs-twice), add 5 seconds. Give a service manager more time than that before it kills the process, for example `TimeoutStopSec=90` for systemd. This does not include the time that the host needs to free the RAM and to end the system calls for the disks that it has begun. These transfer at most 4 MiB each, but storage that does not answer can delay the end without a limit. With `RUST_BACKTRACE`, a panic can take 10 seconds more.
+
+## Restart
+
+When the guest restarts, the VM starts again in the same process.
+
+## Devices
+
+The VM has a serial port, a virtio-rng for random numbers, and the disks and network interfaces of the command line.
+
+## Disks
+
+`--disk FILE` and `--read-only-disk FILE` add a virtio-blk disk each, in the order of the command line. To boot from the first one without an initramfs, add `root=/dev/vda` (or a partition of it) to `--cmdline`.
+
+- `FILE` is a raw image or a block device. Other formats are not recognized: a qcow2 file would appear as a disk with the bytes of that file. Convert it first.
+- TiVisor always uses direct I/O (`O_DIRECT`), which asks the host not to cache the data a second time. The guest sees blocks of 512 bytes, which cannot be changed on the command line. **A file system or device that needs larger units for direct I/O, for example 4096 bytes, therefore cannot be used.** Disks with native 4K sectors are an example. The error message says which units the host needs. Some file systems accept direct I/O and use the cache of the host nevertheless. This was seen with btrfs, where disks work, but the data can be in memory twice.
+- The guest cannot give back space that it does not need any more: `fstrim` in the guest fails with `the discard operation is not supported`. So the file of a disk does not get smaller when the guest deletes files.
+- Data is safe after the guest has flushed it, as far as the storage of the host keeps its promises. This was tested by killing the process while a guest writes, and with a simulated disk that loses its cache. A real power failure of the host was not tested.
+- If the host cannot read, write or flush, the guest gets an I/O error (for writes, `--write-errors pause` changes that, see below), and a warning appears at most once a minute for each disk. After a failed flush, data can be lost that the guest wrote before it. The host reports that only once, so TiVisor lets every later flush of this disk fail too, also after a restart of the guest. If a guest does not use flushes, every write includes one, so its writes fail instead. Most guests then use the file system only for reading. Find out what is wrong with the storage, end the process, and check the file system before you use the disk again.
+- **`--write-errors pause` pauses the VM instead if a write fails because the host has no space (also because of a quota) or its storage has an I/O error.** The guest notices nothing, and nothing is lost. Some storage can accept a write, and only tell at the next flush that there is no space. Then the VM is not paused, and the guest gets the error of the flush. This needs `--api` or `--api-fd`, because the VM does not continue by itself. A warning on the standard error tells the disk and the error. `tivisor status` shows them too, and so does `tivisor events` if it ran before that. To continue:
+  1. Correct the reason on the host, for example free some space.
+  2. Run `tivisor resume --api PATH --retry-disks`. The disks try the writes again, and the VM continues at once. The exit code is 0 if the VM runs, and 3 if a write has failed again or the VM stays paused for another reason. The command waits up to a second for the results of these writes. If a write fails after the command has ended, the VM is paused again, and only the warning, `tivisor status` and a `tivisor events` that runs already tell it. This can also happen once after you have corrected the reason, because a write from before can fail late: then run the command again.
+  - The clocks of the guest go on during the pause. After more than 10 minutes, Linux can return wrong times for a moment, as after [`tivisor pause`](management-api.md).
+  - It cannot be saved while a write waits. If you cannot correct the reason, `tivisor reset` or `tivisor terminate` is the only way: the writes are lost, and `tivisor run` ends with 5 after `terminate`. SIGINT and SIGTERM end the VM without asking the guest. Whenever the VM ends while a write waits, a warning says that data can be lost. The warning also comes if the guest has reset the disk before the write was repeated successfully. That alone does not change the exit code.
+  - After a signal, a failed write does not pause the VM any more. If the guest needs that disk to turn its power off, it is only ended after the 30 seconds.
+  - Errors of reads and flushes, and other errors of writes, still go to the guest.
+- The files are locked, so two VMs cannot write to the same disk. Several VMs can use the same image with `--read-only-disk`, but not the same block device: TiVisor opens block devices exclusively, because this is how it notices that the host has mounted one. Other programs do not notice this lock, and it may not work between hosts that share a file. Do not mount an image or change it while a VM uses it.
+
+## Network interfaces
+
+`--nic NAME,MAC` adds a virtio-net interface that is connected to the tap interface `NAME` of the host. This can be repeated. There can be 30 disks and network interfaces together, or 29 with `--firmware`.
+
+- The tap must exist and belong to the user. TiVisor does not create it and does not change the network of the host. As root, for example: `ip tuntap add tap0 mode tap user USER vnet_hdr`, and then `ip link set tap0 up`. Connect it to a bridge or give it an address, depending on what the guest should reach.
+- `MAC` is the address that the guest gets, for example `52:54:00:12:34:56`. Choose a different one for each interface in the same network. The MTU is the one that the tap has when TiVisor starts.
+- **TiVisor does not keep a guest from sending with the MAC or IP addresses of others.** Filter that on the host, for example with nftables, if you do not trust the guest.
+
+## Identity of the VM
+
+Programs in the guest can read who the VM is, for example cloud-init, `dmidecode` and `/sys/class/dmi/id` (SMBIOS). `--uuid UUID` sets the UUID of the system, and `--system-serial-number TEXT` its serial number, with up to 255 printable ASCII characters and no space at the beginning or the end. Without them, the guest is told that there is none.
+
+- **Give each VM its own UUID, and the same one at every start.** TiVisor does not store it. On its first start, systemd can take the UUID as its machine ID, so two VMs with the same UUID and the same image would have the same machine ID.
+- cloud-init can take a UUID that begins with `ec2` for a VM of Amazon EC2, so a warning appears. The same is true if the digits 7 and 8 are `ec` and the digit 5 is `2`, as in `45e12aec-…`, because some programs see the bytes in the other order.
+- Do not use secrets here. Programs in the guest can read the values, and so can users of the host, in the list of processes.
+- The VM also has a VM Generation ID. When it changes while the guest runs, Linux creates new random seeds, **but only if its kernel has the driver `vmgenid`**. The cloud image of Ubuntu 24.04 does not have it. Each start of `tivisor run` creates a new one, and a restart by the guest keeps it. `tivisor restore` creates a new one too, unless you choose `--generation-id keep`.
+
+## RAM
+
+A VM is faster if the host backs its RAM with 2 MiB pages. By default (`--memory-allocation on-demand`), memory is allocated when the guest uses it, and it gets such pages only if the settings of the host in `/sys/kernel/mm/transparent_hugepage/` allow them. `advise` in `shmem_enabled` and `inherit` (the default) in `hugepages-2048kB/shmem_enabled` are recommended. Otherwise a warning appears once, and the VM runs anyway. Only the first 2 MiB are checked. If the state of the pages cannot be read, a different warning says so. With `--memory-allocation prepared`, TiVisor allocates all RAM first and then combines it to 2 MiB pages, which works with the default settings. It does not work with `deny` in `shmem_enabled`, and with some versions of Linux also not with `never` in `hugepages-2048kB/shmem_enabled`, or with `force` in `shmem_enabled` unless the other setting is `inherit`. In return, every start and restart takes longer, and the VM uses all of its RAM from the beginning. On a busy host, a restart typically took 2 seconds with 1 GiB of RAM and 7 seconds with 4 GiB, and at most 4.2 and 12 seconds. If the memory of the host is fragmented, only a part of the RAM gets such pages, and a warning tells how much. If less memory is available, the VM does not start, or ends with an error when it restarts. This check is only an estimate: if a cgroup has a lower limit, or other processes take the memory at the same time, the kernel can kill the process. If the available memory cannot be read, this is an error too; use `--memory-allocation on-demand` then. This argument can still change, like the others.
+
+## Time
+
+The warning `the vCPUs do not share one clock, so the time of the guest can go back` means that KVM cannot give all vCPUs the same clock. This is the case if the host does not use the TSC as its clock, for example because it is a VM itself: `cat /sys/devices/system/clocksource/clocksource0/current_clocksource` shows `tsc` on a suitable host. The VM runs anyway, and Ubuntu 24.04 started, was saved and was restored on such a host. But programs in the guest can fail if they expect that time never goes back, so use such a host only for tests.
+
+## Output
+
+The serial port goes to the standard output, and messages of TiVisor go to the standard error. The VM never waits for whoever reads the output. If the reader is too slow, up to 256 KiB wait and the rest is lost. If the output is closed while the VM runs, or a write fails, for example because of a full disk or `ulimit -f`, the VM continues without it. A warning tells how much was lost, and the exit code stays the same. After the VM has ended, the process waits up to 10 seconds for the reader of the serial port. After a signal or `tivisor terminate`, this wait also ends when the reader has taken nothing for 1 second, which TiVisor sees in units of up to 4096 bytes. The process then waits up to 2 seconds for the reader of the messages. If the standard output is already closed when `tivisor` starts (`>&-`), the output disappears without a warning.
+
+### Output on a terminal
+
+The output of a guest is untrusted. On a terminal, control characters and everything outside ASCII are shown like `cat -v` does, for example `^[` for ESC. Tabs and line ends stay, but a carriage return that does not end a line becomes `^M`, so the guest cannot write over a line. Every line of a message of TiVisor begins with `tivisor: `, also each part of a line that is too long and therefore divided, but a guest can print the same text. If both outputs go to the same place, as with `2>&1`, a message begins a new line even if the guest has not ended its own. TiVisor cannot see this if the same terminal was opened under two names, or if another program combines the outputs. If the memory or the stack of the process itself is exhausted, the last message comes from the runtime of the language and has no such prefix. To tell them apart for sure, send the standard error to a file, for example with `2>messages`. Files and pipes get the output unchanged. `| cat` therefore shows it unfiltered on a terminal, so use that only for guests that you trust.
+
+## Inherited descriptors
+
+At the start, `tivisor run` closes every file descriptor that it inherits, except for the standard streams. A file argument can still be exactly `/dev/fd/N` or `/proc/self/fd/N`, as in `--kernel <(command)`; that descriptor is closed after the file is opened, unless it is a standard stream (0 to 2). The socket of `--api-fd N` stays open too. Other paths to an inherited descriptor that is not a standard stream do not work, such as `/dev/fd/N/kernel`, `/proc/thread-self/fd/N`, or a symbolic link to `/dev/fd/N`. For a pipe that is a standard stream, use `/dev/stdin` or the number: with other paths to it, `tivisor` can wait forever. Symbolic links to normal files are fine. A lock that a script holds with an inherited descriptor, for example with `flock 9`, is not kept by `tivisor`, so let the script keep the descriptor open itself until `tivisor` has ended, and do not start `tivisor` with `exec` there.

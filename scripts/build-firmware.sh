@@ -1,6 +1,8 @@
 #!/bin/sh
 # Builds the UEFI firmware (OVMF, a part of EDK II) for the VMs, from the official source.
 # The result is .tmp/firmware/OVMF.fd. It is not part of the repository, and neither is the source.
+# If the image of this version of the script is already there, nothing happens. To build it again,
+# delete it.
 #
 #   scripts/build-firmware.sh
 #
@@ -15,8 +17,8 @@
 # different path changed the image, so the build always happens in /var/tmp/tivisor-firmware, one
 # at a time. With other versions of the tools, the image is different, and the script says so.
 #
-# Before you give the image to others, see "Starting from a disk with UEFI" in the README: it
-# contains software with several licenses.
+# Before you give the image to others, read docs/uefi.md: it contains software with several
+# licenses.
 set -eu
 unset CDPATH
 
@@ -64,7 +66,7 @@ done
 # A header for the tools of the build.
 echo '#include <uuid/uuid.h>' | gcc -E - >/dev/null 2>&1 || missing="$missing uuid/uuid.h"
 [ -z "$missing" ] || fail "these are missing:$missing
-On Ubuntu, they are in: sudo apt-get install build-essential git acpica-tools nasm python3 uuid-dev"
+On Debian and Ubuntu, they are in: sudo apt-get install build-essential git acpica-tools nasm python3 uuid-dev"
 
 tools=$(
     gcc --version | head -n 1
@@ -106,7 +108,15 @@ clean() {
     rm -rf "$build/edk2" "$build/home" "$build/index"
 }
 clean
-if is_expected "$target/OVMF.fd"; then
+# With other tools, the image is not the expected one. So this file tells which source, options and
+# result the last build had.
+record() {
+    echo "$commit"
+    echo "$options"
+    sha256sum <"$target/OVMF.fd"
+}
+if is_expected "$target/OVMF.fd" ||
+    { [ -f "$target/OVMF.fd" ] && [ "$(record)" = "$(cat "$target/built" 2>/dev/null)" ]; }; then
     echo "already present: $target/OVMF.fd"
     exit
 fi
@@ -178,18 +188,19 @@ image=$build/edk2/Build/OvmfX64/RELEASE_GCC/FV/OVMF.fd
 [ "$(stat -c %s "$image")" -eq "$size" ] || fail "the image does not have $size bytes"
 cp "$image" "$target/partial"
 mv "$target/partial" "$target/OVMF.fd"
+record >"$target/built"
 
 echo "built: $target/OVMF.fd"
 sha256sum "$target/OVMF.fd" | cut -d ' ' -f 1
 # Only a warning, also with the same versions, because the list of the tools is not complete. The
 # source was checked before.
 is_expected "$target/OVMF.fd" || {
-    echo "warning: this is not the image that was tested, which is"
+    echo "warning: you can use this image, but it is not identical to the one that was tested:"
     echo "$expected"
     if [ "$tools" = "$expected_tools" ]; then
         echo "The versions of the tools are the same, so something else is different."
     else
-        echo "It was built with other versions of the tools:"
+        echo "This is normal with other versions of the tools. The tested image was built with:"
         echo "$expected_tools"
     fi
 } >&2

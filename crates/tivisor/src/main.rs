@@ -49,6 +49,7 @@ Commands:
   check    List the required host features and whether each one is available, and the CPU
            features that guests do not see
   help     Show this message
+  version  Show the version of TiVisor, also as --version
 
 Arguments of run:
   --kernel FILE       Linux kernel for x86-64 (bzImage), to start it without firmware
@@ -344,6 +345,9 @@ Exit codes of console:
 "
 );
 
+/// The line of the command `version`.
+const VERSION: &str = concat!("tivisor ", env!("CARGO_PKG_VERSION"), "\n");
+
 /// Exit code for a wrong command line. A failed command exits with 1.
 const EXIT_USAGE: u8 = 2;
 
@@ -421,9 +425,11 @@ fn main() -> ExitCode {
     signals::ignore_file_size_signal();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let is_help = |arg: &_| arg == "--help" || arg == "-h";
+    let is_version = |arg: &_| arg == "version" || arg == "--version" || arg == "-V";
     let error = match args.as_slice() {
         [cmd] if cmd == "check" => return check(),
         [cmd] if cmd == "help" || is_help(cmd) => return print(USAGE),
+        [cmd] if is_version(cmd) => return print(VERSION),
         [cmd, arg]
             if (vm_command(cmd).is_some() || client::Arguments::is_command(cmd))
                 && is_help(arg) =>
@@ -459,7 +465,9 @@ fn main() -> ExitCode {
             }
         }
         [] => "a command is missing".into(),
-        [cmd, ..] if cmd == "check" || cmd == "help" => format!("{cmd:?} has no arguments"),
+        [cmd, ..] if cmd == "check" || cmd == "help" || is_version(cmd) => {
+            format!("{cmd:?} has no arguments")
+        }
         [cmd, ..] => format!("unknown command {cmd:?}"),
     };
     print_error(&format!("error: {error}\ntry 'tivisor help'"));

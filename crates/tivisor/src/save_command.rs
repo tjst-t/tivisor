@@ -859,8 +859,8 @@ mod tests {
 
     /// Whoever deletes the files too early can lose the only data of a guest.
     #[test]
-    fn the_readme_has_the_same_conditions_for_the_deletion() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md");
+    fn the_documentation_has_the_same_conditions_for_the_deletion() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/save-restore.md");
         let text = std::fs::read_to_string(path).unwrap();
         let later = after_later_save!("the same instance in tivisor status");
         // For files without their names, and if one of them was not found again. The condition without

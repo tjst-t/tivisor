@@ -1,0 +1,25 @@
+# Changelog
+
+Before version 1.0, every version can change the arguments, the management API and the format of saved VMs. The section of a version says what you have to change.
+
+## 0.1.0 (not released yet)
+
+The first version. It runs Linux guests on Linux hosts with an Intel CPU.
+
+**What it can do:**
+
+- Start a VM from a disk with UEFI firmware, or start a Linux kernel directly, with up to 255 vCPUs
+- Disks (virtio-blk, raw files and block devices) and network interfaces (virtio-net, connected to a tap)
+- Optionally pause the VM, instead of giving the guest an error, if a write fails because the host has no space or its storage has an I/O error (`--write-errors pause`), and continue it with `tivisor resume --retry-disks`
+- Restart and power off by the guest, and a serial console
+- Save a VM to files and restore it, and an optional record that prevents that the same VM runs twice
+- A management API on a UNIX socket, and commands that use it
+- Isolation of the process from the host with seccomp and Landlock, without root
+- Units for systemd that run each VM as its own user
+
+**What you have to know:**
+
+- UEFI variables are lost at every restart, and Secure Boot does not protect the VM.
+- A saved VM can only be restored by a version of TiVisor with the same format. Before you install another version, restore each saved VM.
+- The firmware is not in the archive. `scripts/build-firmware.sh` builds it.
+- The [README](README.md) says what is missing and what was tested.

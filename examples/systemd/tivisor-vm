@@ -272,7 +272,7 @@ start_restore() {
         # The VM has run with this, and was saved again after that.
         ! exists restored || put_aside restored
     elif [ -e saved/state.partial ] || [ -e saved/ram.partial ]; then
-        fail "a save was interrupted, so nothing was changed. Its files in $files/saved are perhaps complete, and then only they have the memory of the guest. \"Saving a VM\" in README.md tells when you can use files with the name .partial, and how. To give them up, $give_up"
+        fail "a save was interrupted, so nothing was changed. Its files in $files/saved are perhaps complete, and then only they have the memory of the guest. \"Saving a VM\" in docs/save-restore.md tells when you can use files with the name .partial, and how. To give them up, $give_up"
     elif ! exists saved && [ -e restored/state ]; then
         has_not_run || fail "the guest has perhaps run already, so nothing was changed. But $give_up"
         rename restored saved

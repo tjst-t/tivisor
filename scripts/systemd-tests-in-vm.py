@@ -1233,7 +1233,7 @@ def restore():
         path = small.directory / "saved" / name
         path.with_suffix(".partial").rename(path)
     code, text = follow(small, CONTINUE)
-    check("they can be used as README.md describes", code == 0 and "the saved VM is back" in text,
+    check("they can be used as docs/save-restore.md describes", code == 0 and "the saved VM is back" in text,
           text, small.why())
     code, text = follow(small, SAVE)
     check("another save", code == 0, text)

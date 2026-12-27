@@ -356,7 +356,21 @@ pub enum HostError {
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OpenKvm(e) => write!(f, "cannot open {}: {e}", KVM_PATH.to_string_lossy()),
+            Self::OpenKvm(e) => {
+                write!(f, "cannot open {}: {e}", KVM_PATH.to_string_lossy())?;
+                f.write_str(match e.errno() {
+                    libc::EACCES => {
+                        "\nhint: on most systems, this needs the group kvm: run \
+                         `sudo usermod -aG kvm USER`, log out and log in again"
+                    }
+                    libc::ENOENT | libc::ENODEV | libc::ENXIO => {
+                        "\nhint: turn on the virtualization of the CPU (Intel VT-x) in the setup of \
+                         the machine, or nested virtualization if this is a VM, and load the \
+                         module kvm_intel"
+                    }
+                    _ => "",
+                })
+            }
             Self::KernelRelease(e) => write!(f, "cannot read {OS_RELEASE_PATH}: {e}"),
             Self::Missing(report) => {
                 write!(f, "this host lacks required features:")?;
@@ -598,7 +612,17 @@ mod tests {
     fn absent_kvm_device_is_an_error() {
         let error = Host::open_at(c"/nonexistent/kvm").unwrap_err();
         assert!(matches!(error, HostError::OpenKvm(_)));
-        assert!(error.to_string().starts_with("cannot open /dev/kvm"));
+        let text = error.to_string();
+        assert!(text.starts_with("cannot open /dev/kvm"), "{text}");
+        assert!(text.contains("hint: turn on the virtualization"), "{text}");
+    }
+
+    #[test]
+    fn a_kvm_device_without_permission_names_the_group() {
+        let text = HostError::OpenKvm(kvm_ioctls::Error::new(libc::EACCES)).to_string();
+        assert!(text.contains("the group kvm"), "{text}");
+        let text = HostError::OpenKvm(kvm_ioctls::Error::new(libc::EMFILE)).to_string();
+        assert!(!text.contains("hint"), "{text}");
     }
 
     #[test]

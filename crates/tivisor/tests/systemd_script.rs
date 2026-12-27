@@ -708,7 +708,7 @@ fn a_save_without_the_last_names() {
         host.check("save", 1, "exists already, so nothing was saved now");
         assert_eq!(host.all(), before);
 
-        // As README.md describes.
+        // As docs/save-restore.md describes.
         for name in ["ram", "state"] {
             let _ = fs::rename(
                 host.file(&format!("saved/{name}.partial")),

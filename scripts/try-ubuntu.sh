@@ -37,8 +37,10 @@ Commands:
   console [--take-over]      Connect this terminal to the serial port of the running VM, also
                              if SSH does not work. Ctrl+] and then q leaves it. --take-over
                              closes the connection of another terminal.
-  remove                     Delete the disk, the keys and the password of the VM, but not
-                             the download
+  save                       Save the running VM with everything in its memory, and end it
+  restore                    Continue the saved VM, like start
+  remove                     Delete the disk, the keys, the password and the saved data of the
+                             VM, but not the download
 END
 }
 
@@ -74,14 +76,24 @@ wait_for() {
 # descriptor 8, until the VM has ended. The part in the namespace has the second one, which stays
 # if the shell of the start is killed. The programs that this shell starts inherit the locks, so
 # these also cover programs that still write to the files after a signal has ended the shell.
+# The third one keeps `save` from giving its files a name in the meantime. `launch` releases it,
+# because `save` needs it while the VM runs.
 lock_files() {
-    exec 8>start.lock 9>lock
+    exec 6>save.lock 8>start.lock 9>lock
     flock --nonblock 8 && flock --nonblock 9 || fail "the VM is running, or a start prepares it"
+    flock --nonblock 6 || fail "a save has not ended yet. Try again when its terminal says so"
+}
+
+# Prints a path of this VM for a command that somebody can copy.
+quoted() {
+    printf "'%s'" "$(printf '%s' "$directory/$1" | sed "s/'/'\\\\''/g")"
 }
 
 script=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 root=$(cd "$(dirname "$script")/.." && pwd)
-tivisor=$root/target/release/tivisor
+# In the archive of a release, the program is in bin/.
+tivisor=$root/bin/tivisor
+[ -x "$tivisor" ] || tivisor=$root/target/release/tivisor
 firmware=$root/.tmp/firmware/OVMF.fd
 directory=$root/.tmp/try-ubuntu
 downloads=$directory/download
@@ -90,8 +102,8 @@ downloads=$directory/download
 api=api/socket
 
 # The part in the namespace that needs privileges there. Arguments: how to drop them ("user" or
-# "root"), the IDs of the user and the group, the network namespace of the host, how to boot ("uefi"
-# or "direct"), the number of vCPUs, and the RAM in MiB.
+# "root"), the IDs of the user and the group, the network namespace of the host, "start" or "restore",
+# how to boot ("uefi" or "direct"), the number of vCPUs, and the RAM in MiB.
 if [ "${1-}" = --in-namespace ]; then
     kind=$2
     user=$3
@@ -104,7 +116,7 @@ if [ "${1-}" = --in-namespace ]; then
     ip link set tap0 addrgenmode none
     ip address add 10.0.0.1/24 dev tap0
     ip link set tap0 up
-    set -- "$script" --run "$6" "$7" "$8"
+    set -- "$script" --run "$6" "$7" "$8" "$9"
     if [ "$kind" = root ]; then
         # The groups of the user can be necessary for /dev/kvm.
         set -- --reuid "$user" --regid "$group" --init-groups "$@"
@@ -112,8 +124,8 @@ if [ "${1-}" = --in-namespace ]; then
     exec setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs "$@"
 fi
 
-# The part in the namespace without privileges. Arguments: how to boot, the number of vCPUs, and
-# the RAM.
+# The part in the namespace without privileges. Arguments: "start" or "restore", how to boot, the
+# number of vCPUs, and the RAM.
 # This shell stays until TiVisor has ended, because it holds the lock that says that the VM is
 # running. TiVisor does not get the lock, and may close whatever it inherits.
 if [ "${1-}" = --run ]; then
@@ -144,6 +156,8 @@ if [ "${1-}" = --run ]; then
     exec 9>lock
     flock --timeout 5 9 || fail "the VM is already running"
     [ -f disk.raw ] && [ -f seed.iso ] || fail "the VM was removed during the start"
+    [ "$2" = restore ] || { [ ! -e saved ] && [ ! -e saving ]; } ||
+        fail "there is a saved VM now. Run this again"
     echo $$ >pid
     # A socket in the file system connects the SSH client outside of the namespace with the guest.
     # It retries until the guest is ready.
@@ -155,21 +169,32 @@ if [ "${1-}" = --run ]; then
         TCP:10.0.0.2:22,connect-timeout=2,retry=240,interval=0.5 \
         </dev/null >socat.log 2>&1 8>&- 9>&- &
     socat=$!
-    cpus=$3
-    memory=$4
-    if [ "$2" = direct ]; then
+    command=$2
+    boot=$3
+    cpus=$4
+    memory=$5
+    if [ "$boot" = direct ]; then
         set -- --kernel "$downloads/$name-vmlinuz-generic" \
             --initramfs "$downloads/$name-initrd-generic" \
             --cmdline "root=LABEL=cloudimg-rootfs ro console=ttyS0 panic=-1"
-    else
+    elif [ "$command" = start ]; then
         set -- --firmware "$firmware"
+    else
+        set --
+    fi
+    if [ "$command" = start ]; then
+        set -- run "$@" --cpus "$cpus" --memory-mib "$memory"
+    else
+        # Under this name, nothing uses the data a second time, also after a crash.
+        mv -T saved restored
+        sync .
+        set -- restore restored "$@"
     fi
     # In its own session, TiVisor gets each signal once: from this shell, and not also from the
     # terminal. The shell ignores SIGINT for commands in the background, which `env` undoes.
     env --default-signal=INT,QUIT setsid setpriv --pdeathsig TERM \
-        "$tivisor" run "$@" --cpus "$cpus" --memory-mib "$memory" \
-        --disk disk.raw --read-only-disk seed.iso --nic "tap0,$mac" --api "$api" \
-        </dev/null 8>&- 9>&- &
+        "$tivisor" "$@" --disk disk.raw --read-only-disk seed.iso \
+        --nic "tap0,$mac" --api "$api" </dev/null 8>&- 9>&- &
     vm=$!
     [ -z "$signal" ] || pass_on
     wait_for "$vm"
@@ -178,6 +203,17 @@ if [ "${1-}" = --run ]; then
     kill -s KILL -- "-$socat" 2>/dev/null || kill -s KILL "$socat" 2>/dev/null || :
     wait "$socat" 2>/dev/null || :
     rm -f ssh.sock pid "$api"
+    if [ "$command" = restore ]; then
+        case $code in
+        # Only with these, the guest has certainly not run.
+        1 | 2)
+            mv -T restored saved
+            echo "The VM was not restored. The saved data is as before, so you can try it again." >&2
+            ;;
+        # The guest has run, so nothing can use the data any more.
+        0) rm -rf restored ;;
+        esac
+    fi
     exit "$code"
 fi
 
@@ -297,11 +333,10 @@ END
     mv disk.partial disk.raw
 }
 
-start() {
+# What `start` and `restore` need. Then takes the locks.
+prepare() {
     need curl flock genisoimage ip openssl qemu-img setpriv setsid sha256sum socat ssh ssh-keygen \
         unshare
-    [ "$1" = direct ] || [ -f "$firmware" ] ||
-        fail "there is no UEFI firmware. Run scripts/build-firmware.sh, or start with --direct"
     [ -x "$tivisor" ] || fail "there is no $tivisor. Run: cargo build --release"
     "$tivisor" check >/dev/null || fail "this host cannot run TiVisor. Run: $tivisor check"
     umask 077
@@ -309,16 +344,101 @@ start() {
     cd "$directory"
     lock_files
     rm -f ssh.sock pid "$api"
+}
+
+# Arguments: how to boot, the number of vCPUs, and the RAM.
+start() {
+    [ "$1" = direct ] || [ -f "$firmware" ] ||
+        fail "there is no UEFI firmware. Run scripts/build-firmware.sh, or start with --direct"
+    prepare
+    # The guest would change the disk, and the saved data would not match it any more.
+    [ ! -e saved ] || fail "there is a saved VM. Run: scripts/try-ubuntu.sh restore
+To give up what was in its memory, and start from its disk: rm -r $(quoted saved)"
+    refuse_saving
+    put_aside restored failed-restore
+    tell_aside
     if [ "$1" = direct ]; then
         fetch "$name-vmlinuz-generic" "$kernel_sum" "$url/unpacked/$name-vmlinuz-generic"
         fetch "$name-initrd-generic" "$initramfs_sum" "$url/unpacked/$name-initrd-generic"
     fi
     [ -f disk.raw ] || create
+    # `restore` needs the same.
+    echo "$1" >boot
     echo "Starting the VM. To log in, run this in another terminal: scripts/try-ubuntu.sh ssh"
     echo "To use its serial port, also for the boot menu, run: scripts/try-ubuntu.sh console"
+    launch start "$@"
+}
+
+restore() {
+    prepare
+    [ -e saved ] || refuse_saving
+    [ -e saved ] || fail "there is no saved VM. Run: scripts/try-ubuntu.sh start"
+    put_aside restored failed-restore
+    tell_aside
+    echo "Restoring the VM. To log in, run this in another terminal: scripts/try-ubuntu.sh ssh"
+    # The saved VM has the number of vCPUs and the RAM.
+    launch restore "$(cat boot)" 0 0
+}
+
+# Fails if a save was interrupted or has failed, and has left files. They are perhaps the only copy
+# of the memory of the VM, and useless as soon as the VM changes its disk.
+refuse_saving() {
+    [ -e saving ] || return 0
+    rmdir saving 2>/dev/null && return
+    fail "the last save has not succeeded, or was interrupted, and its files are still there.
+\"If a save fails\" in docs/try-ubuntu.md tells whether they can still be used. If the VM has run after
+the save, or if you do not need what was in its memory: rm -r $(quoted saving)"
+}
+
+# Gives files another name that nobody can say whether they are still useful. For example, a restore
+# was killed, perhaps before the guest ran. Arguments: the name, the first part of the new name. The
+# new name is then in $aside, or nothing.
+put_aside() {
+    aside=
+    [ -e "$1" ] || return 0
+    rmdir "$1" 2>/dev/null && return
+    aside=$2-$(date +%Y%m%d-%H%M%S)
+    mv -T "$1" "$aside"
+}
+tell_aside() {
+    [ -z "$aside" ] ||
+        echo "This is probably not needed any more, but was not deleted: $directory/$aside" >&2
+}
+
+# Saves the VM and ends it. The files only get the name `saved` if both have succeeded, because
+# otherwise the VM perhaps runs on and changes its disk.
+save() {
+    # Not two at once, because the second one would rename the files of the first.
+    exec 7>save.lock
+    flock --nonblock 7 || fail "another command saves the VM"
+    [ ! -e saved ] || fail "$directory/saved exists already"
+    # The files of an earlier save are still the only ones if this one fails.
+    put_aside saving failed-save
+    # Ctrl-C ends `tivisor save` if it is not too late, but not this shell: if the VM was saved, the
+    # files must get their name.
+    trap : HUP INT TERM
+    code=0
+    "$tivisor" save --api "$api" saving --terminate 7>&- || code=$?
+    if [ "$code" -ne 0 ]; then
+        rmdir saving 2>/dev/null || :
+        [ -z "$aside" ] || [ -e saving ] || mv -T "$aside" saving
+        echo "error: the VM was not saved and ended, tivisor save has ended with $code" >&2
+        [ ! -e saving ] || echo "See \"If a save fails\" in docs/try-ubuntu.md" >&2
+        exit "$code"
+    fi
+    mv -T saving saved
+    sync .
+    tell_aside
+    # The first terminal has the lock until everything has ended.
+    flock --timeout 120 start.lock true || fail "the VM is saved, but its process has not ended yet"
+    echo "The VM is saved, now in $directory/saved. To continue it: scripts/try-ubuntu.sh restore"
+}
+
+# Runs the VM in a new network namespace. Arguments: "start" or "restore", and the ones of `start`.
+launch() {
     set -- "$(id -u)" "$(id -g)" "$(readlink /proc/self/ns/net)" "$@"
     # The part in the namespace takes this lock again, because `sudo` would close it.
-    exec 9>&-
+    exec 9>&- 6>&-
     if unshare --user --map-current-user --keep-caps --net ip link set lo up 2>/dev/null; then
         exec unshare --user --map-current-user --keep-caps --net \
             "$script" --in-namespace user "$@"
@@ -373,6 +493,19 @@ start)
         fail "UEFI needs at least 256 MiB of RAM"
     start "$boot" "${1-2}" "${2-2048}"
     ;;
+restore)
+    [ $# -eq 1 ] || fail "there are no other arguments"
+    restore
+    ;;
+save)
+    [ $# -eq 1 ] || fail "there are no other arguments"
+    need flock
+    umask 077
+    cd "$directory" 2>/dev/null || fail "there is no VM. Run: scripts/try-ubuntu.sh start"
+    ! flock --nonblock lock true || fail "the VM is not running. Run: scripts/try-ubuntu.sh start"
+    [ -S "$api" ] || fail "the VM has not started yet. Try again when the other terminal shows it"
+    save
+    ;;
 ssh)
     shift
     need flock socat ssh
@@ -407,10 +540,15 @@ console)
 remove)
     cd "$directory" 2>/dev/null || fail "there is no VM"
     lock_files
-    rm -rf seed api
+    put_aside saving failed-save
+    rm -rf seed api saved restored
     rm -f disk.raw disk.partial seed.iso console-password id_ed25519 id_ed25519.pub host_key \
-        host_key.pub known_hosts ssh_config ssh.sock pid socat.log
+        host_key.pub known_hosts ssh_config ssh.sock pid socat.log boot
     echo "The download is still in $downloads"
+    # Perhaps the only copy of the memory of a VM, so not without a question.
+    for old in failed-save-* failed-restore-*; do
+        [ ! -e "$old" ] || echo "Not deleted: $directory/$old"
+    done
     ;;
 help | --help)
     usage
