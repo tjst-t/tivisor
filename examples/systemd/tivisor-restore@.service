@@ -11,6 +11,8 @@ Documentation=https://github.com/tjst-t/tivisor
 RequiresMountsFor=/var/lib/tivisor/%i
 After=network.target
 AssertPathExists=/var/lib/tivisor/%i/saved/state
+# Old data of a VM that has run. It must not look like the data of a start that has failed later.
+AssertPathExists=!/var/lib/tivisor/%i/restored
 # Behind a link, a saved VM could be on a file system that is not mounted, and nothing would notice it.
 AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/saved
 AssertPathIsSymbolicLink=!/var/lib/tivisor/%i/restored
@@ -21,14 +23,15 @@ AssertPathExists=/etc/systemd/system/%n.d/vm.conf
 
 [Service]
 Type=exec
-# As soon as the VM runs, it changes its disks, and the saved VM does not fit to them any more. So
+# As soon as the VM runs, it changes its disks, and the saved VM does not match them any more. So
 # it gets another name before that, and this name has to be on the disk of the host before the VM
-# runs. This renames the whole directory at once. It fails if there is still an old `restored`.
+# runs. This renames the whole directory at once.
 ExecStartPre=+/usr/bin/mv -T /var/lib/tivisor/%i/saved /var/lib/tivisor/%i/restored
 ExecStartPre=+/usr/bin/sync /var/lib/tivisor/%i
 # The variables come from the settings of the VM.
 ExecStart=/usr/local/bin/tivisor restore /var/lib/tivisor/%i/restored --api %t/tivisor/%i/api $TIVISOR_BOTH
-# Nothing gives it the name `saved` again. docs/systemd.md tells when you may do that.
+# Do not give it the name `saved` again yourself. The commands in docs/systemd.md do it, but only if
+# the guest has certainly not run.
 #
 # Never start again by itself: that would use the saved VM with disks that have changed.
 Restart=no

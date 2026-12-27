@@ -8,6 +8,7 @@ scripts/systemd-tests.sh gives to its VM.
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -24,6 +25,9 @@ BLOCK = "/dev/disk/by-id/virtio-guest-disk"
 MIB = 1 << 20
 # How a VM ends whose guest has turned the power off.
 GOOD = "success exited 0, no failure"
+# A normal user who may use sudo, as the reader of docs/systemd.md.
+ADMIN = "admin"
+HOME = Path("/home/admin/tivisor")
 
 # scripts/systemd-tests.sh reads this too.
 MARK = "tivisor-systemd-tests"
@@ -209,6 +213,7 @@ def install():
     for name in ("vmlinuz", "guest.cpio.gz", "seed.iso"):
         must("install", "-m", "644", str(SOURCE / name), str(VMS / name))
     must("modprobe", "tun")
+    set_up_admin()
 
     must("ip", "link", "set", "lo", "up")
     debian.create(
@@ -574,10 +579,24 @@ def commands():
             re.findall(r"(?ms)^( *)```sh\n(.*?)^\1```", text)]
 
 
+# The words with which documented() finds the commands for each task.
+SETUP = "useradd"
+REMOVE = "removed-$name"
+SAVE = "tivisor save"
+CONTINUE = "has_not_run()"
+FROM_DISK = "for data in saved restored"
+UDEV = "udevadm trigger"
+
+# The blocks that documented() has returned.
+used_blocks = STATE / "used"
+
+
 def documented(words):
     """The only block of commands with these words."""
     found = [block for block in commands() if words in block]
     assert len(found) == 1, (words, found)
+    with open(used_blocks, "a") as file:
+        file.write(words + "\n")
     return found[0]
 
 
@@ -585,10 +604,11 @@ class Shell:
     """An interactive shell. It gets the commands of docs/systemd.md as if somebody pasted them, so it
     goes on after an error."""
 
-    def __init__(self, name, directory="/"):
+    def __init__(self, name, directory="/", user=ADMIN):
         # Without editing, it does not repeat the commands in its output.
         self.process = subprocess.Popen(
-            ["bash", "--norc", "--noprofile", "--noediting", "-i"], cwd=directory, text=True,
+            ["runuser", "-u", user, "--", "bash", "--norc", "--noprofile", "--noediting", "-i"],
+            cwd=directory, text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.run(f"PS1= PS2=\nname={name}")
 
@@ -605,42 +625,60 @@ class Shell:
         raise RuntimeError(f"the shell has ended: {lines}")
 
 
-def verdict(vm):
-    """What the documented command tells about the last restore: the meaning in the table."""
-    code, text = Shell(vm.name).run(documented("--property=ActiveState,"))
-    values = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
-    if code or set(values) != {"ActiveState", "Result", "ExecMainStatus"}:
-        return text
-    status = int(values["ExecMainStatus"])
-    if values["ActiveState"] == "failed" and values["Result"] == "exit-code":
-        if status in (1, 2):
-            return "refused"
-        if status == 0 or 200 <= status <= 243:
-            return "not started"
-    return "unknown"
+def follow(vm, words, change=lambda block: block):
+    """Runs the documented commands for a VM."""
+    return Shell(vm.name, HOME).run(change(documented(words).replace("-- NAME <<", f"-- {vm.name} <<")))
 
 
-def go_back(what, expected):
-    """After a restore that has failed before the guest ran: the saved VM is complete under its
-    second name only, nothing uses it, and it can get its first name again."""
-    saved, restored = debian.directory / "saved", debian.directory / "restored"
-    check(f"{what}: the documented command says: {expected}", verdict(debian) == expected,
-          verdict(debian), show(debian.restore, "ActiveState", "Result", "ExecMainStatus"))
-    check(f"{what}: it is complete in one place", not saved.exists()
-          and sorted(os.listdir(restored)) == ["ram", "state"], os.listdir(debian.directory))
+def interrupted(vm, words, condition):
+    """Runs the documented commands, with Ctrl-C as soon as the condition is true."""
+    block = documented(words).replace("sudo sh", "sh")
+    process = subprocess.Popen(["bash", "-c", block], env={**os.environ, "name": vm.name}, text=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    is_true = wait(condition, 60)
+    os.killpg(process.pid, signal.SIGINT)
+    text = process.communicate(timeout=300)[0]
+    check(f"the commands were interrupted in time: {words}", is_true, text)
+    return process.returncode, text
+
+
+def places(vm):
+    """The directories with saved data. The old ones have the time instead of a fixed name."""
+    return sorted(re.sub(r"\d+-\d+", "TIME", path.name) for path in vm.directory.iterdir() if path.is_dir())
+
+
+def delete_old(vm):
+    """The commands never delete saved data, and the disk of this machine is small."""
+    for path in vm.directory.glob("old-*"):
+        shutil.rmtree(path)
+    must("fstrim", "/")
+
+
+def set_up_admin():
+    must("useradd", "--create-home", "--shell", "/bin/bash", ADMIN)
+    rules = Path("/etc/sudoers.d/admin")
+    rules.write_text(f"{ADMIN} ALL=(ALL:ALL) NOPASSWD: ALL\n")
+    rules.chmod(0o440)
+    for source, target in (("tivisor", "target/release"), ("OVMF.fd", ".tmp/firmware"),
+                           ("tivisor@.service", "examples/systemd"),
+                           ("tivisor-restore@.service", "examples/systemd"),
+                           ("vm.conf", "examples/systemd")):
+        (HOME / target).mkdir(parents=True, exist_ok=True)
+        shutil.copy(SOURCE / source, HOME / target)
+    must("chown", "-R", f"{ADMIN}:{ADMIN}", str(HOME.parent))
+
+
+def not_restored(what, reason=""):
+    """The guest has not run, and the documented commands say so. The data stays complete, nothing else
+    can use it, and the same commands can try it again."""
+    code, text = follow(debian, CONTINUE)
+    check(f"{what}: the commands say that the guest has not run", code == 1 and reason in text
+          and "the guest has not run, and the saved VM is complete" in text, text, debian.why())
+    check(f"{what}: it is complete and has its first name", places(debian) == ["saved"]
+          and sorted(os.listdir(debian.directory / "saved")) == ["ram", "state"], places(debian))
     check(f"{what}: no start", start(debian.unit).returncode != 0)
-    check(f"{what}: no other restore", start(debian.restore).returncode != 0)
-    check(f"{what}: this does not change the verdict", verdict(debian) == expected, verdict(debian))
-    code, text = Shell("debian").run(documented("mv -T restored saved"))
-    if expected == "unknown":
-        check(f"{what}: the documented commands do not give it its old name",
-              code == 1 and "perhaps run" in text and restored.exists(), text)
-        # Only this test knows that the guest has not run.
-        restored.rename(saved)
-        return
-    check(f"{what}: it has its old name", code == 0 and (saved / "state").exists(), text)
-    # Otherwise, systemd refuses the sixth start within 10 seconds.
-    must("systemctl", "reset-failed", debian.restore)
+    # systemd refuses the sixth start within 10 seconds.
+    time.sleep(5)
 
 
 def restore_fails():
@@ -650,41 +688,27 @@ def restore_fails():
     settings = debian.settings / "vm.conf"
     text = settings.read_text()
     debian.add("vm.conf", text.replace(f"--read-only-disk {VMS}/seed.iso", ""))
+    # The commands also accept a failure of a start that they did not begin or did not see.
     start(debian.restore)
-    wait_end(debian.restore)
-    check("the wrong disks: exit code 1", debian.end() == "exit-code exited 1, failed",
-          debian.end(), debian.why())
-    go_back("exit code 1", "refused")
+    check("a restore without the commands has failed", wait_end(debian.restore)
+          and state(debian.restore) == "failed" and places(debian) == ["restored"], places(debian))
+    check("no other restore", start(debian.restore).returncode != 0)
+    not_restored("exit code 1", "status=1/FAILURE")
+    check("the wrong disks: exit code 1", debian.end() == "exit-code exited 1, failed", debian.end())
     debian.add("vm.conf", text.replace("--disk ", "--dsk "))
-    start(debian.restore)
-    wait_end(debian.restore)
-    check("a wrong argument: exit code 2", debian.end() == "exit-code exited 2, failed",
-          debian.end(), debian.why())
-    go_back("exit code 2", "refused")
+    # As after a restart of the host.
+    must("systemctl", "reset-failed", debian.restore)
+    not_restored("exit code 2", "status=2/INVALIDARGUMENT")
     os.chmod(TIVISOR, 0o644)
-    result = start(debian.restore)
+    not_restored("exit code 203", "Failed to start tivisor-restore@debian.service")
     os.chmod(TIVISOR, 0o755)
-    check("TiVisor cannot be executed: failure", result.returncode != 0)
-    check("the journal says so", "Failed to start tivisor-restore@debian.service" in
-          journal(debian.restore), debian.why())
-    go_back("exit code 203", "not started")
     debian.add("vm.conf", text)
     debian.add("zz-user.conf", "[Service]\nUser=nobody-has-this-name\n")
-    result = start(debian.restore)
-    check("the user does not exist: failure", result.returncode != 0)
-    places = [path.name for path in (saved, restored) if (path / "state").exists()
-              and (path / "ram").exists()]
-    say(f"     the saved VM is in {places}")
-    check("the saved VM is complete in one place", len(places) == 1)
-    if places == ["restored"]:
-        go_back("no such user", "not started")
+    not_restored("no such user")
     debian.remove("zz-user.conf")
-
-    say("== the names cannot be stored")
     debian.add("zz-sync.conf", "[Service]\nExecStartPre=\nExecStartPre=+/usr/bin/mv -T "
                f"{saved} {restored}\nExecStartPre=+/bin/false\n")
-    check("failure", start(debian.restore).returncode != 0)
-    go_back("a failed sync", "not started")
+    not_restored("the names cannot be stored")
     debian.remove("zz-sync.conf")
 
     say("== the host crashes between the new name and the start of TiVisor")
@@ -705,84 +729,153 @@ def restore_fails():
 
 def restore():
     still_saved("after a crash during the start of a restore")
-    go_back("a crash", "unknown")
+    saved, restored = debian.directory / "saved", debian.directory / "restored"
+    code, text = follow(debian, CONTINUE)
+    check("the commands do not know whether the guest has run", code == 1 and "perhaps run" in text
+          and places(debian) == ["restored"], text)
+    # Only this test knows it.
+    restored.rename(saved)
     debian.remove("zz-wait.conf")
 
     say("== restore")
-    saved, restored = debian.directory / "saved", debian.directory / "restored"
-    result = start(debian.restore)
-    check("the restore starts", result.returncode == 0, result.stderr, debian.why())
     before = int((STATE / "size").read_text())
     boot = (STATE / "boot").read_text()
+    # As if somebody had interrupted the commands: the old data stays there.
+    result = start(debian.restore)
+    check("the restore starts", result.returncode == 0, result.stderr, debian.why())
     check("the same guest continues",
           wait(lambda: f"GUEST {boot}" in debian.text()[before:], 60), debian.why())
     check("the restored VM has its limits", debian.number("memory.max", debian.restore) ==
           (1024 + 16 + 256) * MIB and (debian.group(debian.restore) / "cpu.max").read_text()
           == "200000 100000\n")
-    check("the saved VM has another name", restored.exists() and not saved.exists())
+    check("the saved VM has another name", places(debian) == ["restored"], places(debian))
     check("the guest has the network", ping())
     check("a normal start is refused", start(debian.unit).returncode != 0)
-    check("a second restore does nothing", start(debian.restore).returncode == 0)
+    code, text = follow(debian, FROM_DISK)
+    check("its data is not put away for a start from the disk", code == 1 and "nothing was changed" in text
+          and places(debian) == ["restored"], text)
     check("the VM still runs", debian.runs_on() and Path(debian.api).exists())
     reset = debian.command("reset")
     check("reset", reset.returncode == 0, reset.stderr)
     check("another boot of the guest",
           wait(lambda: list(debian.counts())[-1] != boot, 400), debian.text()[-1000:])
 
-    say("== save it again")
+    say("== save it again, while the old data is still there")
     boot = list(debian.counts())[-1]
     check("the guest runs", debian.runs_on(100))
-    result = debian.save("--terminate")
-    check("tivisor save --terminate", result.returncode == 0, result.stderr, debian.why())
-    wait_end(debian.restore)
+    code, text = follow(debian, SAVE)
+    check("it is saved", code == 0 and places(debian) == ["restored", "saved"], text, debian.why())
     result = start(debian.restore)
-    check("refused, because the old one is still there", result.returncode != 0
-          and (saved / "state").exists() and (restored / "state").exists(),
-          os.listdir(debian.directory))
-    code, text = Shell("debian").run(documented("mv -T restored saved"))
-    check("the newer one is not replaced by the old one", code != 0 and "newer" in text
-          and (saved / "state").exists() and (restored / "state").exists(), text)
-    shutil.rmtree(restored)
+    check("systemd refuses it", result.returncode != 0 and places(debian) == ["restored", "saved"],
+          places(debian))
+    # The worst case: only the old data is left, and a start was refused after the guest has run.
+    saved.rename(STATE / "newer")
+    code, text = follow(debian, CONTINUE)
+    check("the old data is not used again", code == 1 and "perhaps run" in text
+          and places(debian) == ["restored"] and state(debian.restore) != "active", text)
+    (STATE / "newer").rename(saved)
     before = len(debian.text())
-    result = start(debian.restore)
-    check("the restore starts without the old one", result.returncode == 0, debian.why())
+    code, text = follow(debian, CONTINUE)
+    check("the commands use the newer data", code == 0 and "the saved VM is back" in text
+          and places(debian) == ["old-TIME-restored"] * 2, text, places(debian))
     check("the same guest continues",
           wait(lambda: f"GUEST {boot}" in debian.text()[before:], 60), debian.why())
+    code, text = follow(debian, CONTINUE)
+    check("again: nothing changes", code == 0 and "the saved VM is back" in text and debian.runs_on()
+          and places(debian) == ["old-TIME-restored"] * 2, text)
     time.sleep(20)
-    must("systemctl", "stop", debian.restore)
-    check("systemctl stop turns the guest off", debian.end() == GOOD, debian.end(), debian.why())
-    result = start(debian.restore)
-    check("nothing is restored twice", result.returncode != 0)
-    check("no saved VM is left", not saved.exists() and restored.exists())
-    check("a normal start is refused until its data is deleted", start(debian.unit).returncode != 0)
-    shutil.rmtree(restored)
+    code, text = Shell("debian").run(documented("sudo systemctl stop"))
+    check("the documented stop turns the guest off", code == 0 and debian.end() == GOOD, debian.end(), text)
+    check("nothing is restored twice", start(debian.restore).returncode != 0)
+    code, text = follow(debian, CONTINUE)
+    check("and the commands say so", code == 1 and "no complete saved VM" in text, text)
     result = start(debian.unit)
     check("a normal start is possible again", result.returncode == 0, result.stderr)
     check("the guest runs", debian.runs_on(400), debian.why())
+    code, text = follow(debian, CONTINUE)
+    check("nothing to continue: the VM runs as before", code == 1 and "nothing was changed" in text
+          and debian.runs_on(), text)
     must("systemctl", "stop", debian.unit)
 
-    say("== a restored VM that is killed")
+    delete_old(debian)
+
+    say("== commands that are interrupted")
     small.log.write_text("")
     must("systemctl", "start", small.unit)
     wait(lambda: "GUEST filled" in small.text(), 200)
-    result = small.save("--terminate")
-    check("tivisor save --terminate", result.returncode == 0, result.stderr, small.why())
-    wait_end(small.unit)
+    code, text = interrupted(small, SAVE, (small.directory / "saved").exists)
+    check("an interrupted save", code != 0 and "error: tivisor save has ended with exit code" in text
+          and "saved" not in places(small) and state(small.unit) == "active", text, places(small))
+    say("     " + " / ".join(text.strip().splitlines()[-3:]))
+    say(f"     {places(small)}, {small.command('status').stdout.splitlines()[:3]}")
+    code, text = follow(small, SAVE)
+    check("another save after it", code == 0 and "saved" in places(small), text)
+    small.add("zz-wait.conf", "[Service]\nExecStartPre=/bin/sleep 10\n")
     # Both at once: only the restore may start.
-    run("systemctl", "start", small.unit, small.restore)
-    check("the restore wins", state(small.unit) == "inactive", small.why())
+    run("systemctl", "start", "--no-block", small.unit, small.restore)
+    check("the restore wins", wait((small.directory / "restored").exists)
+          and state(small.unit) == "inactive", small.why())
+    before = places(small)
+    code, text = interrupted(small, CONTINUE, lambda: time.sleep(1) or True)
+    check("an interrupted restore", code != 0 and places(small) == before
+          and state(small.restore) != "failed", text, small.why())
+    # Another shell runs the same commands.
+    with subprocess.Popen(["flock", "-o", str(small.directory), "sleep", "1000"]) as other:
+        time.sleep(1)
+        code, text = follow(small, CONTINUE)
+        check("not twice at once", code == 1 and "another shell" in text and places(small) == before, text)
+        other.terminate()
+    code, text = follow(small, FROM_DISK)
+    check("no other start meanwhile", code == 1 and places(small) == before, text)
+    code, text = follow(small, CONTINUE)
+    check("the same commands finish it", code == 0 and "the saved VM is back" in text
+          and "restored" not in places(small), text, small.why())
+    small.remove("zz-wait.conf")
+    say(f"     peak {small.number('memory.peak', small.restore) // MIB} MiB")
+
+    delete_old(small)
+    say("== a restored VM that is killed")
+    code, text = follow(small, SAVE)
+    check("it is saved", code == 0, text)
+    must("systemctl", "start", small.restore)
     check("the VM is restored",
           wait(lambda: "restored the saved VM" in journal(small.restore), 60), small.why())
-    say(f"     peak {small.number('memory.peak', small.restore) // MIB} MiB")
     must("systemctl", "kill", "--signal=KILL", small.restore)
     wait_end(small.restore)
-    check("the documented command does not say that the guest has not run",
-          verdict(small) == "unknown", verdict(small))
+    code, text = follow(small, CONTINUE)
+    check("the commands do not use its data again", code == 1 and "perhaps run" in text
+          and "restored" in places(small), text)
     time.sleep(3)
     check("nothing starts it again", state(small.restore) == "failed")
-    check("what was saved cannot be used again",
-          not (small.directory / "saved").exists() and start(small.restore).returncode != 0)
-    shutil.rmtree(small.directory / "restored")
+    check("no start either", start(small.unit).returncode != 0 and start(small.restore).returncode != 0)
+    before = len(places(small))
+    code, text = follow(small, FROM_DISK)
+    check("its data is put away", code == 0 and not {"saved", "restored"} & set(places(small))
+          and len(places(small)) == before, text, places(small))
+    check("a start from the disk", start(small.unit).returncode == 0, small.why())
+
+    say("== a save that nobody can trust")
+    wait(lambda: Path(small.api).exists(), 30)
+    real = Path(TIVISOR + ".real")
+    os.rename(TIVISOR, real)
+    # Saves without the last argument, --terminate, and then says that the VM was not ended.
+    Path(TIVISOR).write_text(f"#!/bin/bash\n[ $1 = save ] || exec {real} \"$@\"\n"
+                             f"{real} \"${{@:1:$#-1}}\"\nexit 3\n")
+    os.chmod(TIVISOR, 0o755)
+    before = len(places(small))
+    code, text = follow(small, SAVE)
+    os.rename(real, TIVISOR)
+    check("the data is put away", code == 1 and "exit code 3" in text and "saved" not in places(small)
+          and len(places(small)) == before + 1 and "saved. Error" not in text, text, places(small))
+    code, text = follow(small, CONTINUE)
+    check("it cannot be continued", code == 1 and "nothing was changed" in text, text)
+    [resume] = re.findall(r"`(sudo -u [^`]*/tivisor resume [^`]*)`", (SOURCE / "systemd.md").read_text())
+    check("the VM is paused", "paused" in small.command("status").stdout)
+    code, text = Shell("small").run(resume)
+    check("the documented command lets it continue", code == 0
+          and "running" in small.command("status").stdout, text)
+    must("systemctl", "stop", small.unit)
+    delete_old(small)
 
 
 def used(vm, unit):
@@ -793,20 +886,42 @@ def used(vm, unit):
 
 def remove(name):
     """The documented command, with a name that somebody has written."""
-    return Shell("").run(documented("userdel").replace("-- NAME <<", f"-- {name} <<"))
+    return Shell("", HOME).run(documented(REMOVE).replace("-- NAME <<", f"-- {name} <<"))
 
 
 def remove_vm(name):
-    code, text = Shell(name).run(documented("systemctl disable"))
-    check(f"{name} is stopped", code == 0, text)
-    code, text = Shell(name).run(documented("userdel"))
+    vm = Vm(name)
+    code, text = Shell(name, HOME).run(documented(REMOVE))
     check(f"{name} is not removed without its name in the command", code == 1
-          and "nothing was deleted" in text, text)
+          and "nothing was changed" in text and vm.directory.exists(), text)
+    before = sorted(os.listdir(vm.directory))
     code, text = remove(name)
-    left = [path for path in (VMS / name, UNITS / f"tivisor@{name}.service.d",
-                              UNITS / f"tivisor-restore@{name}.service.d") if path.exists()]
-    check(f"{name} is removed", code == 0 and f"the VM {name} is removed" in text and not left
-          and run("id", f"tivisor-{name}").returncode != 0, text, left)
+    left = [path for path in (vm.directory, vm.settings, vm.restore_settings) if path.exists()]
+    check(f"{name} is removed", code == 0 and f"the files of the VM {name} are in" in text and not left
+          and run("id", vm.user).returncode != 0, text, left)
+    [new] = VMS.glob(f"removed-{name}-*")
+    check("its files and settings are still there, for root only",
+          before == sorted(os.listdir(new / name)) and new.stat().st_mode & 0o777 == 0o700
+          and new.owner() == "root" and (new / vm.settings.name).is_dir(), before, os.listdir(new))
+    code, text = remove(name)
+    check("again: nothing changes", code == 1 and "nothing was changed" in text and new.exists(), text)
+
+
+def without_name():
+    """Every block that uses the name only prints an error without it."""
+    def everything():
+        found = [path for place in (VMS, UNITS, Path("/etc/udev/rules.d")) for path in place.rglob("*")]
+        return sorted((str(path), path.lstat().st_mtime_ns) for path in found)
+
+    before = everything()
+    blocks = [block for block in commands() if "${name:?}" in block]
+    check("the commands that use the name", len(blocks) == 7 and not any(
+        re.search(r"tivisor[@-]\$name|-- \"\$name\"", re.sub(r"(?s)<<'END'.*?^END$", "", block, flags=re.M))
+        for block in commands()), len(blocks))
+    for block in blocks:
+        code, text = Shell("", HOME).run(block)
+        check(f"without a name: {block.splitlines()[0]}", code != 0 and "parameter null" in text
+              and everything() == before, text)
 
 
 def guide():
@@ -814,47 +929,30 @@ def guide():
     # Space for another disk.
     shutil.rmtree(debian.directory)
     must("fstrim", "/")
-    home = Path("/root/tivisor")
-    for source, target in (("tivisor", "target/release"), ("OVMF.fd", ".tmp/firmware"),
-                           ("tivisor@.service", "examples/systemd"),
-                           ("tivisor-restore@.service", "examples/systemd"),
-                           ("vm.conf", "examples/systemd")):
-        (home / target).mkdir(parents=True, exist_ok=True)
-        shutil.copy(SOURCE / source, home / target)
-        (UNITS / source).unlink(missing_ok=True)
+    for unit in ("tivisor@.service", "tivisor-restore@.service"):
+        (UNITS / unit).unlink()
     os.unlink(TIVISOR)
-    disk = home / "disk.raw"
+    disk = HOME / "disk.raw"
     must("dd", f"if={BLOCK}", f"of={disk}", "bs=1M", "conv=sparse", "status=none")
     must("dd", f"if={SOURCE}/partitions", f"of={disk}", "conv=notrunc", "status=none")
-    # The build has happened before, the console needs a person, and others() has a block device. The
-    # rest is for a restore that fails, see below.
-    others = ("cargo", "console", "--name=$device", "ActiveState,", "mv -T restored saved",
-              '-u "tivisor-restore@', "sudo ls", "/srv/large", "sudo mount", "systemctl disable", "userdel")
-    # This is there twice, to stop a VM and to move it. remove_vm() has the same line.
-    stop = 'sudo systemctl stop "tivisor@$name" "tivisor-restore@$name"\n'
-    blocks = [block for block in commands()
-              if block != stop and not any(word in block for word in others)]
-    check("all other commands were found", len(commands()) == len(blocks) + len(others) + 2)
+    must("chown", f"{ADMIN}:{ADMIN}", str(disk))
     vm = Vm("vm1")
     vm.log.write_text("")
-    shell = Shell("", home)
+    shell = Shell("", HOME)
 
-    def follow(words, result=""):
+    def good(words, result=""):
         """Runs the next commands, which contain these words."""
-        block = blocks.pop(0)
-        code, text = shell.run(block)
-        check(words, words in block and code == 0 and result in text and "error:" not in text,
-              block, f"exit code {code}", text, vm.why())
-        return block
+        code, text = shell.run(documented(words))
+        return check(words, code == 0 and result in text and "error:" not in text,
+                     f"exit code {code}", text, vm.why())
 
     # A strict administrator. This must not close the directories for the user of the VM.
     shell.run("umask 077")
-    follow("sudo install -m 755")
-    # The name is not set yet.
-    code, text = shell.run(blocks[1])
-    check("no VM without a name", code == 1 and "the name of the VM is empty" in text, text)
-    follow("name=vm1")
-    setup = follow("useradd", "the VM vm1 is ready")
+    good("sudo install -m 755")
+    without_name()
+    good("name=vm1")
+    good(SETUP, "the VM vm1 is ready")
+    setup = documented(SETUP)
 
     def files():
         return [(path, os.stat(path).st_ino, os.stat(path).st_mtime_ns)
@@ -864,40 +962,44 @@ def guide():
     code, text = shell.run(setup)
     check("the setup does not change a VM that exists", code == 1 and "exists already" in text
           and files() == before, text)
-
     check("everybody can read the settings", (vm.settings / "vm.conf").stat().st_mode & 0o777 == 0o644)
+    for name in ("saved", "restored", "Vm1", "a-b"):
+        code, text = Shell(name, HOME).run(setup)
+        check(f"no VM with the name {name}", code == 1 and "name is not possible" in text
+              and not (VMS / name).exists(), text)
 
     say("== a setup that fails")
-    places = (VMS / "vm2", UNITS / "tivisor@vm2.service.d", UNITS / "tivisor-restore@vm2.service.d")
+    new = (VMS / "vm2", UNITS / "tivisor@vm2.service.d", UNITS / "tivisor-restore@vm2.service.d")
     code, text = Shell("vm2", "/srv").run(setup.replace("disk.raw <<", f"{disk} <<"))
     check("in another directory: nothing changes", code == 1 and "source of TiVisor" in text
-          and not any(place.exists() for place in places), text)
-    broken = Shell("vm2", home)
+          and not any(place.exists() for place in new), text)
+    broken = Shell("vm2", HOME)
     # Too little for the disk.
     broken.run("ulimit -f 2000")
     code, text = broken.run(setup)
     check("it does not go on", code != 0 and "is not complete" in text and "ready" not in text, text)
     code, text = broken.run(setup)
-    check("again: nothing changes", code == 1 and "before you delete anything" in text, text)
+    check("again: nothing changes", code == 1 and "so nothing was changed" in text, text)
     check("no start", start("tivisor@vm2").returncode != 0
           and "Assertion failed" in journal("tivisor@vm2"), journal("tivisor@vm2"))
+    # As if an earlier removal had stopped here.
+    must("userdel", "tivisor-vm2")
     remove_vm("vm2")
 
     say("== the commands of docs/systemd.md, continued")
     disk.unlink()
     vm.record(f"StandardOutput=append:{vm.log}")
-    check("no restore before a save", "error: nothing was started" in shell.run(
-        documented('sudo systemctl start "$unit"'))[1])
-    code, seen = shell.run(documented("tivisor save"))
+    code, seen = shell.run(documented(CONTINUE))
+    check("no restore before a save", code == 1 and "no complete saved VM" in seen, seen)
+    code, seen = shell.run(documented(SAVE))
     check("no save before a start", re.search("error: tivisor save has ended with exit code [1-9]", seen)
-          and "the VM is saved" not in seen and not (vm.directory / "saved").exists(), seen)
-    follow("tivisor status", "State:")
+          and "the VM is saved" not in seen and places(vm) == [], seen)
+    good("sudo systemctl start", "State:")
     check("the guest runs", wait(lambda: "login:" in vm.text(), 400), vm.text()[-1000:])
-    begin, journal_block = blocks[1:3]
-    follow("tivisor save", "the VM is saved, and its service has ended")
+    good(SAVE, "the VM is saved, and its service has ended")
     # No other wait here: that is the task of the commands.
     check("the VM has ended normally", vm.end() == GOOD, vm.end(), vm.why())
-    code, seen = shell.run(documented("tivisor save"))
+    code, seen = shell.run(documented(SAVE))
     check("another save tells that there is a saved VM", "exists already" in seen
           and "the VM is saved" not in seen and (vm.directory / "saved/state").exists(), seen)
 
@@ -905,60 +1007,44 @@ def guide():
     vm.record("StandardOutput=journal\nLogNamespace=tivisor-%i")
     text = (vm.settings / "vm.conf").read_text()
     vm.add("vm.conf", text.replace("--disk /var", "--read-only-disk /var"))
-    code, started = shell.run(begin)
-    check("a new start", "nothing was started" not in started, started)
-
-    def told(words):
-        return wait(lambda: words in shell.run(journal_block)[1], 60)
-
-    check("the journal shows the exit code", told("status=1/FAILURE"), shell.run(journal_block)[1])
-    seen = shell.run(journal_block)[1]
-    check("and the reason", "hint: give the same --disk" in seen, seen)
-    check("the documented command says: refused", verdict(vm) == "refused", verdict(vm))
-    code, seen = shell.run(documented('-u "tivisor-restore@'))
-    check("the journal of all starts", "status=1/FAILURE" in seen and "hint: give" in seen, seen)
+    code, seen = shell.run(documented(CONTINUE))
+    check("the commands show the reason", code == 1 and "status=1/FAILURE" in seen
+          and "hint: give the same --disk" in seen and "has not run" in seen, seen)
     vm.add("vm.conf", text)
-    code, seen = shell.run(documented("mv -T restored saved"))
-    check("the data has its old name", code == 0 and (vm.directory / "saved/state").exists(), seen)
 
     say("== the commands of docs/systemd.md, continued")
-    follow('sudo systemctl start "$unit"')
-    check("the journal says so", told("restored the saved VM"), shell.run(journal_block)[1])
-    follow("INVOCATION_ID", "restored the saved VM")
-    # The service is active, so systemd reports a success.
-    code, seen = shell.run(begin)
-    check("another restore does nothing, and says so", "error: nothing was started" in seen, seen)
-    code, seen = shell.run(journal_block)
-    check("and shows no old success", "restored the saved VM" not in seen, seen)
-    code, seen = shell.run(documented("mv -T restored saved"))
-    check("a VM that runs: its data does not get its old name", code == 1 and "still runs" in seen
-          and (vm.directory / "restored/state").exists(), seen)
-    delete = follow("sudo rm -r")
-    check("no other commands", not blocks, *blocks)
-    time.sleep(5)
-    code, seen = shell.run(documented("tivisor save"))
-    check("a restored VM is saved", code == 0 and "its service has ended" in seen, seen, vm.why())
-    code, seen = shell.run(begin)
-    check("and restored right after it", "error:" not in seen and told("restored the saved VM"), seen,
-          vm.why())
-    check("and the old data is deleted", shell.run(delete)[0] == 0
-          and sorted(os.listdir(vm.directory)) == ["disk.raw", "vm"], os.listdir(vm.directory))
-    time.sleep(5)
-    code, seen = remove("vm1")
+    good(CONTINUE, "the saved VM is back")
+    code, seen = Shell("vm1", HOME).run(documented(REMOVE).replace("NAME <<", "vm1 <<"))
     check("a restored VM that runs is not removed", code == 1 and "still runs" in seen
           and (vm.directory / "disk.raw").exists() and (vm.settings / "vm.conf").exists(), seen)
+    time.sleep(5)
+    good(SAVE, "the VM is saved, and its service has ended")
+    good(CONTINUE, "the saved VM is back")
+    check("no data was deleted", places(vm) == ["old-TIME-restored"] * 2, places(vm))
+    time.sleep(5)
     result = vm.command("power-button")
     check("tivisor power-button", result.returncode == 0, result.stderr)
     check("the service ends when the guest is off", wait_end(vm.restore) and vm.end() == GOOD,
           vm.end(), vm.why())
     check("a normal start after it", start(vm.unit).returncode == 0, vm.why())
-    # The commands also stop it.
+    wait(lambda: "running" in vm.command("status").stdout, 60)
+    good(SAVE, "the VM is saved, and its service has ended")
+    code, seen = shell.run(documented(FROM_DISK))
+    check("not without its name in the command", code == 1 and "there is no VM NAME" in seen
+          and "saved" in places(vm), seen)
+    code, seen = follow(vm, FROM_DISK)
+    check(FROM_DISK, code == 0 and "old-" in seen, seen)
+    check("a saved VM is given up", places(vm) == ["old-TIME-restored"] * 2 + ["old-TIME-saved"],
+          places(vm))
+    check("and the VM starts from its disk", start(vm.unit).returncode == 0, vm.why())
+    good("sudo systemctl stop")
     remove_vm("vm1")
     must("systemctl", "stop", "systemd-journald@tivisor-vm1.socket",
          "systemd-journald-varlink@tivisor-vm1.socket", "systemd-journald@tivisor-vm1.service")
     check("the journal of the VM has the documented name", [
         path for place in ("/var/log/journal", "/run/log/journal")
         for path in Path(place).glob("*.tivisor-vm1")])
+    must("fstrim", "/")
 
 
 def others():
@@ -972,16 +1058,34 @@ def others():
     vm_conf = block.settings / "vm.conf"
     block.add("vm.conf", re.sub(r"(?m)^ReadWritePaths=.*\n", "", vm_conf.read_text()))
     must("dd", f"if={SOURCE}/partitions", f"of={BLOCK}", "conv=notrunc,fsync", "status=none")
-    code, text = Shell("block").run(documented("--name=$device").replace("/dev/vdb", os.path.realpath(BLOCK)))
-    check("the documented rule for udev", code == 0 and "number is: guest-disk\n" in text
+    device = os.path.realpath(BLOCK)
+    rules = Path("/etc/udev/rules.d/99-tivisor.rules")
+
+    def rule(path):
+        return follow(block, UDEV, lambda text: text.replace("/dev/vdb", path))
+
+    other = Path("/etc/udev/rules.d/zz-test.rules")
+    other.write_text('KERNEL=="vda", ENV{ID_SERIAL}="guest-disk"\n')
+    must("udevadm", "control", "--reload")
+    must("udevadm", "trigger", "--settle", "/dev/vda")
+    code, text = rule(device)
+    check("no rule if two disks have the same number", code == 1 and "2 disks have" in text
+          and not rules.exists(), text)
+    other.unlink()
+    must("udevadm", "control", "--reload")
+    must("udevadm", "trigger", "--settle", "/dev/vda")
+    code, text = rule(device)
+    check("the documented rule for udev", code == 0 and '"guest-disk"' in rules.read_text()
           and " tivisor-block " in text.splitlines()[-1], text)
-    parts = [path for path in Path("/dev").glob(Path(os.path.realpath(BLOCK)).name + "?*")]
+    parts = [path for path in Path("/dev").glob(Path(device).name + "?*")]
     check("the partitions still belong to root", parts and all(path.stat().st_uid == 0 for path in parts),
           parts)
-    rules = Path("/etc/udev/rules.d/99-tivisor.rules")
     before = rules.read_text()
-    code, text = Shell("block").run(documented("--name=$device").replace("/dev/vdb", str(parts[0])))
-    check("no rule for a partition", "the type is: partition" in text and rules.read_text() == before, text)
+    code, text = rule(str(parts[0]))
+    check("no rule for a partition", code == 1 and "not a whole disk" in text
+          and rules.read_text() == before, text)
+    code, text = rule(device)
+    check("no second rule", code == 1 and "already has" in text and rules.read_text() == before, text)
     result = start(block.unit)
     check("the VM starts", result.returncode == 0, result.stderr, block.why())
     check("the guest runs", block.runs_on(400), block.text()[-1000:], block.why())
@@ -1034,74 +1138,32 @@ def links():
           and not restored.exists())
     saved.unlink()
 
-    large = Path("/var/large")
-    place = large / small.name
-    large.mkdir()
-    # Here, /srv is the read-only disk with the files of the tests.
-    move = documented("/srv/large").replace("/srv/large", str(large))
-    must("systemctl", "start", small.unit)
-    code, text = Shell(small.name).run(move)
-    check("a VM that runs is not moved", code == 1 and "still runs" in text and not place.exists(), text)
-    must("systemctl", "stop", small.unit)
-    code, text = Shell(small.name).run(move)
-    check("no move if the other file system is not mounted", code == 1 and "Is it mounted?" in text
-          and not place.exists(), text)
-    must("truncate", "-s", "2500M", "/var/large.img")
+    say("== the files of the VMs are on another file system")
+    must("truncate", "-s", "500M", "/var/large.img")
     must("mkfs.ext4", "-q", "/var/large.img")
-    must("mount", "-o", "loop,discard", "/var/large.img", str(large))
-    # Such a file is easy to create with an editor.
-    fstab = Path("/etc/fstab")
-    fstab.write_text(fstab.read_text().rstrip("\n"))
-    lines = fstab.read_text().splitlines()
-    code, text = Shell(small.name).run(move)
-    check("the other lines of fstab are as before", fstab.read_text().splitlines()[:len(lines)] == lines,
-          fstab.read_text())
-    check("the files are moved", code == 0 and "are in /var/large/small now" in text
-          and place.owner() == small.user and (place / "vm").exists() and is_mounted(small.directory),
-          text)
-    code, text = Shell(small.name).run(move)
-    check("again: nothing changes", code == 1 and "nothing was changed" in text, text)
-    must("umount", str(small.directory))
-    small.log.write_text("")
-    check("the VM starts from there", start(small.unit).returncode == 0
-          and is_mounted(small.directory), small.why())
-    wait(lambda: "GUEST filled" in small.text(), 200)
-    code, text = Shell(small.name).run(documented("tivisor save"))
-    check("it is saved there", code == 0 and "its service has ended" in text
-          and (place / "saved/state").exists(), text)
-    must("umount", str(small.directory))
-    check("it is mounted before the check for a saved VM", start(small.unit).returncode != 0
-          and saved.exists(), small.why())
-    must("umount", str(small.directory))
+    must("mount", "-o", "loop", "/var/large.img", str(VMS))
+    vm = Vm("vm3")
+    disk = HOME / "disk.raw"
+    must("truncate", "-s", "64M", str(disk))
+    code, text = follow(vm, SETUP)
+    check("the setup", code == 0 and "the VM vm3 is ready" in text and is_mounted(VMS), text)
+    must("umount", str(VMS))
+    check("no start if it is not mounted", start(vm.unit).returncode != 0 and not is_mounted(VMS),
+          vm.why())
+    code, text = follow(vm, SETUP)
+    check("no other VM with the same name", code == 1 and "exists, but not" in text
+          and not vm.directory.exists(), text)
+    code, text = remove("vm3")
+    check("and it is not removed", code == 1 and vm.settings.exists(), text)
+    must("mount", "-o", "loop", "/var/large.img", str(VMS))
+    check("the VM is there again", (vm.directory / "vm").exists())
+    remove_vm("vm3")
+    must("umount", str(VMS))
 
-    # The commands of the page find this one first.
-    broken = Path("/usr/local/sbin/mount")
-    broken.write_text("#!/bin/sh\nexit 1\n")
-    broken.chmod(0o755)
-    code, text = Shell(block.name).run(move)
-    broken.unlink()
-    check("a move that fails", code == 1 and "not finished" in text and (VMS / "block.old/vm").exists()
-          and not (block.directory / "vm").exists(), text)
-    check("no start after it", start(block.unit).returncode != 0 or is_mounted(block.directory),
-          block.why())
-    run("systemctl", "stop", block.unit)
-    run("umount", str(block.directory))
-    code, text = Shell(block.name).run(documented("sudo mount"))
-    check("it can be finished", code == 0 and "vm\n" in text and is_mounted(block.directory), text)
-    must("umount", str(block.directory))
-
-    must("umount", str(large))
-    check("no start if the other file system is not mounted", start(small.unit).returncode != 0,
-          small.why())
-
-    # Without its files, this VM could start: its disk is a block device.
-    check("the same with a block device", start(block.unit).returncode != 0, block.why())
-    say(f"     systemd has mounted an empty directory: {is_mounted(block.directory)}")
-    run("systemctl", "stop", block.unit)
-    if is_mounted(block.directory):
-        code, text = remove(block.name)
-        check("a mounted directory is not deleted", code == 1 and "still mounted" in text
-              and block.settings.exists(), text)
+    used = set(used_blocks.read_text().split("\n")) - {""}
+    never = [block for block in commands() if not any(words in block for words in used)
+             and "cargo build" not in block and "tivisor console" not in block]
+    check("every block of commands was used, except for the build and the console", not never, *never)
 
 
 def wrong_place():
