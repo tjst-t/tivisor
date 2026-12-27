@@ -7,6 +7,7 @@
 //! request, and it is certain whether one was lost or came without a request.
 
 use std::fmt::{self, Write};
+use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -17,15 +18,16 @@ use tivisor::interrupts::IrqLine;
 use tivisor::saved::SavedState;
 use tivisor::vm::Vm;
 
-use super::boot;
+use super::{boot, ram_file};
 
 pub const VCPUS: usize = 4;
 
 const PORTS: u16 = 0x700;
 const PORTS_LEN: u32 = 0x80;
+const SHARED: u64 = 0x80_0000;
 
 // The memory of the guest:
-//   0x800000  shared: the lock, the last TSC (+8), kvmclock (+16) and PM timer (+24), whether the
+//   0x800000  shared: the lock, the newest TSC (+8), kvmclock (+16) and PM timer (+24), whether the
 //             LAPICs use xAPIC mode (+32), and the register for the interrupt table (+0x40)
 //   0x801000  one page for each vCPU: the page of kvmclock, and the mode of the timer (+64)
 //   0x810000  the interrupt table
@@ -215,8 +217,10 @@ machine_code!(
     "14: sti",
     "hlt",
     "jmp 5b",
+    // Reads the TSC all the time, so that the last value is from just before the vCPU stops.
     "15: sti",
-    "16: pause",
+    "16: call 61f",
+    "pause",
     "dec ebx",
     "jns 16b",
     "jmp 5b",
@@ -226,6 +230,7 @@ machine_code!(
     "pause",
     "jmp 50b",
     "51: mov r10d, [r14]",
+    "mov r12, [r13 + 8]",
     "lfence",
     "rdtsc",
     "lfence",
@@ -258,7 +263,6 @@ machine_code!(
     "shl rdx, 32",
     "or rax, rdx",
     "mov r11, rax",
-    "mov r12, [r13 + 8]",
     "cmp rsi, r12",
     "jae 54f",
     "mov edi, 2",
@@ -267,7 +271,9 @@ machine_code!(
     "call 48f",
     "mov rax, rsi",
     "call 48f",
-    "54: mov r12, [r13 + 16]",
+    "54: mov rax, r12", // the others change it without the lock
+    "lock cmpxchg [r13 + 8], rsi",
+    "mov r12, [r13 + 16]",
     "cmp r8, r12",
     "jae 55f",
     "mov edi, 3",
@@ -286,8 +292,7 @@ machine_code!(
     "call 48f",
     "mov rax, r9",
     "call 48f",
-    "56: mov [r13 + 8], rsi",
-    "mov [r13 + 16], r8",
+    "56: mov [r13 + 16], r8",
     "mov [r13 + 24], r9d",
     "mov dword ptr [r13], 0",
     "test ebx, ebx",
@@ -303,6 +308,35 @@ machine_code!(
     "mov rax, r11",
     "call 48f",
     "jmp 6b",
+    // Compares the TSC with the newest one that any vCPU has read, and stores it. If another vCPU
+    // has stored one in between, that one stays: it is hardly older. Changes RAX, RCX and RDX.
+    "61: mov rcx, [r13 + 8]",
+    "lfence",
+    "rdtsc",
+    "shl rdx, 32",
+    "or rdx, rax",
+    "mov rax, rcx",
+    "cmp rdx, rcx",
+    "jb 62f",
+    "lock cmpxchg [r13 + 8], rdx",
+    "ret",
+    // It has gone back. An interrupt must not tell something in between.
+    "62: pushfq",
+    "cli",
+    "push rdi",
+    "push rcx",
+    "push rdx",
+    "mov edi, 2",
+    "call 49f",
+    "mov rax, [rsp + 8]",
+    "call 48f",
+    "mov rax, [rsp]",
+    "call 48f",
+    "pop rdx",
+    "pop rcx",
+    "pop rdi",
+    "popfq",
+    "ret",
     // Tells the number in `edi` or `rax`.
     "49: mov eax, edi",
     "48: lea edx, [r15 * 4 + 0x750]",
@@ -348,10 +382,15 @@ machine_code!(
     "41: push rdx",
     "push rcx",
     // Without this, the VM would hardly ever be saved between here and the end of the request.
-    "mov ecx, 30",
-    "60: pause",
+    "push rax",
+    "mov ecx, 10",
+    "60: push rcx",
+    "call 61b",
+    "pause",
+    "pop rcx",
     "dec ecx",
     "jnz 60b",
+    "pop rax",
     "lea edx, [rax * 4 + 0x700]",
     "in eax, dx",
     "58: mov ecx, 0xb0",
@@ -459,7 +498,8 @@ enum Mode {
 }
 
 const MODES: [Mode; VCPUS] = [Mode::Deadline, Mode::OneShot, Mode::Periodic, Mode::OneShot];
-const PERIOD: u64 = 700_000;
+/// Often longer than two saves need, and sometimes one ends while a new VM is not running yet.
+pub const PERIOD: u64 = 3_000_000;
 
 /// The timer of a LAPIC.
 #[derive(Debug, Clone, Copy, Default)]
@@ -483,6 +523,8 @@ struct Timer {
     /// The last interrupts, the newest one at the end.
     last: [Arrival; 8],
     repeated: u64,
+    /// How many of them the restores have reported.
+    reported: u64,
     /// The longest time that an interrupt came too late, in nanoseconds. This depends on the
     /// load of the host, and on how long the VM was stopped.
     latest: u64,
@@ -563,7 +605,8 @@ impl Difference {
     }
 }
 
-/// What the devices know. It stays when the VM is restored, and is forgotten after a reset.
+/// What the devices know. It stays when the VM is restored. A reset forgets it, but not that something
+/// was wrong.
 #[derive(Debug, Clone)]
 pub struct Counts {
     sources: [Source; 16],
@@ -576,12 +619,20 @@ pub struct Counts {
     backwards: [Backwards; 3],
     pub kvmclock: Difference,
     pub pm_timer: Difference,
-    /// The first TSC and its time on the host, and by how many nanoseconds the guest was ahead at
-    /// most since then.
-    first: Option<(u64, Instant)>,
-    ahead: f64,
+    /// A TSC, and a time on the host when the guest had not reached it yet. That is the saved one
+    /// after a restore, and otherwise the first one that the guest tells.
+    base: Option<(u64, Instant)>,
+    /// By how many nanoseconds the TSC was ahead of the host at most since then, and the least and the
+    /// most of that for all VMs until now. They are below 0, and each tells how much could be wrong
+    /// without a failure.
+    ahead: Option<f64>,
+    ahead_of_vms: Option<(f64, f64)>,
+    /// When each vCPU has asked last what to do. It reads the clocks after that.
+    asked: [Option<Instant>; VCPUS],
     /// How often the guest has started. This stays after a reset.
     pub starts: u64,
+    /// What was wrong before the last reset. This stays too.
+    earlier: Option<String>,
     /// The restores since the guest has started.
     pub restores: u64,
     /// The last save. A vCPU can have read its clocks before that, and tell them now.
@@ -607,8 +658,11 @@ impl Counts {
             backwards: Default::default(),
             kvmclock: Difference::default(),
             pm_timer: Difference::default(),
-            first: None,
-            ahead: f64::MIN,
+            base: None,
+            ahead: None,
+            ahead_of_vms: None,
+            asked: [None; VCPUS],
+            earlier: None,
             restores: 0,
             saved: None,
             last_pm_timer: None,
@@ -639,6 +693,17 @@ impl Counts {
         None
     }
 
+    /// For each vCPU, a number that tells which of its timers runs. No other timer of the VM has it.
+    pub fn running_timers(&self) -> [Option<u64>; VCPUS] {
+        std::array::from_fn(|n| {
+            let timer = &self.timers[n];
+            let has_started = timer.pending && timer.since != u64::MAX;
+            // The periodic one never starts again. Its start is corrected, see below.
+            let is_periodic = MODES[n] == Mode::Periodic;
+            has_started.then_some(if is_periodic { 0 } else { timer.since })
+        })
+    }
+
     /// How much the guest has done, as far as it tells: its rounds and its interrupts.
     pub fn done(&self) -> u64 {
         let sources = self.sources.iter().map(|s| s.handled + s.extra);
@@ -652,23 +717,37 @@ impl Counts {
         self.sources.iter().all(|s| s.pending == 0) && (0..VCPUS).all(is_idle)
     }
 
-    /// Fails if anything is wrong that does not need time to show.
+    /// Fails if anything is wrong that does not need time to show, also if it was before a reset.
     pub fn check(&self) {
-        assert_eq!(self.faults, [], "the guest has a fault\n{self}");
-        for (n, source) in self.sources.iter().enumerate() {
+        if let Some(problem) = self.earlier.clone().or_else(|| self.problem()) {
+            panic!("{problem}");
+        }
+    }
+
+    /// What is wrong now.
+    fn problem(&self) -> Option<String> {
+        if !self.faults.is_empty() {
+            return Some(format!("the guest has a fault: {:x?}\n{self}", self.faults));
+        }
+        for (source, name) in self.sources.iter().zip(NAMES) {
             let is_complete = source.handled + u64::from(source.pending) == source.requested;
-            assert!(is_complete && source.extra == 0, "{}\n{self}", NAMES[n]);
+            if !is_complete || source.extra != 0 {
+                return Some(format!("{name}: too many interrupts\n{self}"));
+            }
         }
         for (vcpu, timer) in self.timers.iter().enumerate() {
-            assert_eq!(timer.early, 0, "timer {vcpu} is early\n{self}");
+            if timer.early != 0 {
+                return Some(format!("timer {vcpu} is early\n{self}"));
+            }
+            // The test decides on its own which ones it accepts.
+            if timer.repeated > timer.reported {
+                return Some(format!("timer {vcpu}: more than reported\n{self}"));
+            }
         }
         let [tsc, kvmclock, pm_timer] = self.backwards;
-        assert_eq!(
-            (tsc.times, pm_timer.times),
-            (0, 0),
-            "a clock goes back\n{self}"
-        );
-        assert!(kvmclock.most < SMALL, "kvmclock goes back\n{self}");
+        if (tsc.times, pm_timer.times) != (0, 0) || kvmclock.most >= SMALL {
+            return Some(format!("a clock goes back\n{self}"));
+        }
         // Each restore has changed kvmclock by 3 ns at most, and by 0.2 ns on average.
         let kvmclock = (
             self.kvmclock,
@@ -677,11 +756,24 @@ impl Counts {
         );
         for (difference, at_once, over_all) in [kvmclock, (self.pm_timer, LARGE, LARGE)] {
             let most = difference.in_one_move.max(difference.without_a_move);
-            let is_small = most < at_once && difference.over_all().abs() < over_all;
-            assert!(is_small, "the clocks move apart\n{self}");
+            if most >= at_once || difference.over_all().abs() >= over_all {
+                return Some(format!("the clocks move apart\n{self}"));
+            }
         }
-        let ahead = self.ahead;
-        assert!(ahead < AHEAD, "all clocks are {ahead} ns ahead\n{self}");
+        // Also for the VMs that have ended.
+        let ahead = [self.ahead, self.ahead_of_vms.map(|(_, most)| most)];
+        if ahead.into_iter().flatten().any(|ahead| ahead >= AHEAD) {
+            return Some(format!("all clocks are ahead\n{self}"));
+        }
+        None
+    }
+
+    /// The next VM continues with `saved`, or starts.
+    fn end_vm(&mut self) {
+        if let Some(ahead) = self.ahead.take() {
+            let (least, most) = self.ahead_of_vms.unwrap_or((ahead, ahead));
+            self.ahead_of_vms = Some((least.min(ahead), most.max(ahead)));
+        }
     }
 }
 
@@ -690,9 +782,10 @@ const SMALL: u64 = 1_000;
 /// The PM timer must not move away from the TSC by this, in nanoseconds. The time of its value is not
 /// known exactly. It is far more than was measured, and far less than what a program would notice.
 const LARGE: f64 = 100_000.0;
-/// The clocks of the guest stop during a save, so they must not get ahead of the host. A busy host
-/// can tell their first value late.
-const AHEAD: f64 = 500e6;
+/// The clocks of the guest run as fast as those of the host, or stand still between a save and its
+/// restore. So they must never get ahead of the host. The time of the host is always from the safe side
+/// of the reading, however busy it is.
+const AHEAD: f64 = 1_000.0;
 
 impl fmt::Display for Counts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -731,13 +824,25 @@ impl fmt::Display for Counts {
             write!(f, " restore and {:.0} ns otherwise, ", d.without_a_move)?;
             writeln!(f, "{:.0} ns over all", d.over_all())?;
         }
-        write!(f, "samples of each vCPU: {:?}", self.samples)
+        write!(
+            f,
+            "TSC ahead of the host: {:.0?} ns, and for the other VMs (from, to): {:.0?}\n\
+             samples of each vCPU: {:?}",
+            self.ahead, self.ahead_of_vms, self.samples
+        )
     }
 }
 
 struct Shared {
     counts: Counts,
     random: Random,
+}
+
+/// The newest TSC that a vCPU has read until the save.
+pub fn newest_tsc(ram: &File) -> u64 {
+    let mut value = [0; 8];
+    ram_file::read(ram, SHARED + 8, &mut value);
+    u64::from_le_bytes(value)
 }
 
 /// What the devices need to know about the saved state.
@@ -841,8 +946,33 @@ impl Board {
         self.lock().counts.clone()
     }
 
+    /// As if an interrupt had come without a request.
+    pub fn add_mistake(&self) {
+        self.lock().counts.sources[0].extra += 1;
+    }
+
+    /// As if the clocks of the guest had been a second ahead for a moment.
+    pub fn advance_clocks(&self) {
+        self.lock().counts.ahead = Some(1e9);
+    }
+
     pub fn set_quiet(&self, is_quiet: bool) {
         self.lock().counts.is_quiet = is_quiet;
+    }
+
+    /// The clocks of a restored VM have still not started again. Without this, the time of
+    /// [`Self::attach`] counts, which is earlier.
+    pub fn clocks_are_still_stopped(&self) {
+        if let Some((_, time)) = &mut self.lock().counts.base {
+            *time = Instant::now();
+        }
+    }
+
+    /// The restore has told this, before the vCPUs run.
+    pub fn restored(&self, timer_interrupts_added: &[u32]) {
+        for vcpu in timer_interrupts_added {
+            self.lock().counts.timers[*vcpu as usize].reported += 1;
+        }
     }
 
     /// Adds the devices to a new VM. It starts, or it continues with this state.
@@ -854,8 +984,10 @@ impl Board {
     ) -> Result<(), BusError> {
         let mut shared = self.lock();
         let counts = &mut shared.counts;
+        counts.end_vm();
         if let Some(saved) = saved {
             counts.saved = Some(saved);
+            counts.base = Some((saved.tsc, Instant::now()));
             for (n, timer) in counts.timers.iter_mut().enumerate() {
                 // An additional one of an earlier restore may still be on its way, or it has counted
                 // for a later timer, which then still runs. But no more can come than the handler
@@ -876,7 +1008,12 @@ impl Board {
             counts.kvmclock.moved = true;
             counts.pm_timer.moved = true;
         } else {
-            *counts = Counts::new(counts.starts + 1);
+            let earlier = counts.earlier.take().or_else(|| counts.problem());
+            *counts = Counts {
+                earlier,
+                ahead_of_vms: counts.ahead_of_vms,
+                ..Counts::new(counts.starts + 1)
+            };
         }
         let mut lines: Vec<_> = PINS
             .iter()
@@ -932,6 +1069,7 @@ impl Devices {
         let mut shared = self.board.lock();
         let Shared { counts, random } = &mut *shared;
         counts.rounds[vcpu] += 1;
+        counts.asked[vcpu] = Some(Instant::now());
         // Until then, interrupts would be lost.
         let is_ready = counts.entries == Self::entries().len() && !counts.rounds.contains(&0);
         if counts.is_quiet || !is_ready {
@@ -964,7 +1102,7 @@ impl Devices {
                 let more = if MODES[vcpu] == Mode::Deadline {
                     1_500_000
                 } else {
-                    8_000_000
+                    14_000_000
                 };
                 timer.length = 2_000_000 + random.below(more);
             }
@@ -996,7 +1134,7 @@ impl Devices {
             3..=4 => send(NMI, action::NMI),
             // The timer ends the wait.
             5..=8 if counts.timers[vcpu].pending => action::HALT,
-            9..=10 => action::SPIN | (random.below(1000) as u32) << 8,
+            9..=10 => action::SPIN | (random.below(400) as u32) << 8,
             11..=12 => action::CLOCKS | 1 << 8,
             _ => action::CLOCKS,
         }
@@ -1102,7 +1240,7 @@ impl Devices {
                     pm_timer: pm_timer as u32,
                     tsc_after,
                 };
-                self.compare(counts, &sample);
+                self.compare(counts, vcpu, &sample);
             }
             [1..=5] | [2..=4, _] | [5, _] | [5, _, _] | [5, _, _, _] => return,
             _ => panic!("the guest tells {numbers:?}"),
@@ -1110,17 +1248,18 @@ impl Devices {
         counts.parts[vcpu].clear();
     }
 
-    fn compare(&self, counts: &mut Counts, sample: &Sample) {
+    fn compare(&self, counts: &mut Counts, vcpu: usize, sample: &Sample) {
         const PM_TIMER_HZ: f64 = 3_579_545.0;
         if counts.saved.is_some_and(|saved| sample.tsc <= saved.tsc) {
             return;
         }
-        let (first, time) = *counts.first.get_or_insert((sample.tsc, Instant::now()));
+        let asked = counts.asked[vcpu].expect("the vCPU has asked before");
+        let (first, time) = *counts.base.get_or_insert((sample.tsc, asked));
         // Another vCPU can have read an older one.
         let passed = self.nanoseconds(sample.tsc.saturating_sub(first));
         // The frequency of the TSC may not be exact.
         let ahead = passed - time.elapsed().as_nanos() as f64 * 1.0005;
-        counts.ahead = counts.ahead.max(ahead);
+        counts.ahead = Some(counts.ahead.map_or(ahead, |most| most.max(ahead)));
         let tsc = self.nanoseconds(sample.tsc);
         counts.kvmclock.add(sample.kvmclock as f64 - tsc);
         // It has 32 bits, which overflow after 20 minutes.

@@ -292,8 +292,9 @@ impl LapicState {
     }
 
     /// Whether these registers, which KVM has now, are those that it was given. What the
-    /// time can change, and what KVM calculates, does not matter.
-    pub(super) fn has_kept(mut self, given: &Self) -> bool {
+    /// time can change, and what KVM calculates, does not matter. `is_enabled` is as for
+    /// [`Self::count`].
+    pub(super) fn has_kept(mut self, given: &Self, is_enabled: bool) -> bool {
         let mut given = *given;
         let timer = given.timer();
         for state in [&mut self, &mut given] {
@@ -303,7 +304,7 @@ impl LapicState {
         // The timer can end at any moment, and request its interrupt. This is also so if nothing
         // is left: KVM starts it again when it gets the registers, and it ends at once (S-T3).
         // Without an initial count, it never ends. With a deadline, it does not run yet.
-        let can_end = !timer.masked && given.has_count();
+        let can_end = is_enabled && !timer.masked && given.has_count();
         if can_end && self.is_requested(timer.vector) {
             self.set_requested(timer.vector, given.is_requested(timer.vector));
             // The new request is edge-triggered, which clears the bit of an older one. That one
@@ -405,53 +406,68 @@ mod tests {
         };
         let given = state(TIMER, &[]);
         for change in [(0x390, 5), (0xa0, 5), REQUEST] {
-            assert!(state(TIMER, &[change]).has_kept(&given), "{change:x?}");
+            assert!(
+                state(TIMER, &[change]).has_kept(&given, true),
+                "{change:x?}"
+            );
         }
         for change in [(0x210, 1 << 17), (0x380, 1), (0x80, 1), (0x110, 1 << 16)] {
-            assert!(!state(TIMER, &[change]).has_kept(&given), "{change:x?}");
+            assert!(
+                !state(TIMER, &[change]).has_kept(&given, true),
+                "{change:x?}"
+            );
         }
         // The request clears the trigger mode that an older interrupt has left, but nothing else
         // changes it.
         const LEVEL: (usize, u32) = (0x190, 1 << 16);
         let level = state(TIMER, &[LEVEL]);
-        assert!(state(TIMER, &[REQUEST]).has_kept(&level));
-        assert!(!state(TIMER, &[]).has_kept(&level));
-        assert!(!state(TIMER, &[REQUEST, LEVEL]).has_kept(&given));
+        assert!(state(TIMER, &[REQUEST]).has_kept(&level, true));
+        assert!(!state(TIMER, &[]).has_kept(&level, true));
+        assert!(!state(TIMER, &[REQUEST, LEVEL]).has_kept(&given, true));
         // The older one can still wait.
         let waits = [REQUEST, LEVEL];
         for timer in [TIMER, TIMER | 0b01 << 17] {
-            assert!(state(timer, &[REQUEST]).has_kept(&state(timer, &waits)));
+            assert!(state(timer, &[REQUEST]).has_kept(&state(timer, &waits), true));
         }
-        assert!(state(TIMER, &waits).has_kept(&state(TIMER, &waits)));
-        assert!(!state(TIMER, &[LEVEL]).has_kept(&state(TIMER, &waits)));
-        assert!(!state(TIMER, &[]).has_kept(&state(TIMER, &waits)));
-        assert!(!state(TIMER, &waits).has_kept(&state(TIMER, &[REQUEST])));
+        assert!(state(TIMER, &waits).has_kept(&state(TIMER, &waits), true));
+        assert!(!state(TIMER, &[LEVEL]).has_kept(&state(TIMER, &waits), true));
+        assert!(!state(TIMER, &[]).has_kept(&state(TIMER, &waits), true));
+        assert!(!state(TIMER, &waits).has_kept(&state(TIMER, &[REQUEST]), true));
         // It does not matter how much is left.
         for left in [0, 5] {
             let left = (0x390, left);
-            assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[left])));
-            assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST, LEVEL, left])));
+            assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[left]), true));
+            assert!(
+                state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST, LEVEL, left]), true)
+            );
+        }
+        // While the whole LAPIC is off, nothing can request an interrupt.
+        for timer in [TIMER, TIMER | 0b01 << 17] {
+            let given = state(timer, &[]);
+            assert!(!state(timer, &[REQUEST]).has_kept(&given, false));
+            assert!(!state(timer, &[REQUEST]).has_kept(&state(timer, &waits), false));
+            assert!(state(timer, &[(0x390, 5)]).has_kept(&given, false));
         }
         // This is only so for the vector of the timer, and only if it runs.
         const RESERVED: u32 = 0b11 << 17;
         let others = [TIMER | LVT_MASKED, TIMER | 0b10 << 17, TIMER | RESERVED];
         for timer in others.into_iter().chain([TIMER + 1]) {
-            assert!(!state(timer, &[REQUEST]).has_kept(&state(timer, &waits)));
-            assert!(state(timer, &waits).has_kept(&state(timer, &waits)));
+            assert!(!state(timer, &[REQUEST]).has_kept(&state(timer, &waits), true));
+            assert!(state(timer, &waits).has_kept(&state(timer, &waits), true));
         }
         // A request must not get lost, and a timer that does not run cannot add one.
-        assert!(!given.has_kept(&state(TIMER, &[REQUEST])));
-        assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST])));
+        assert!(!given.has_kept(&state(TIMER, &[REQUEST]), true));
+        assert!(state(TIMER, &[REQUEST]).has_kept(&state(TIMER, &[REQUEST]), true));
         for timer in others {
-            assert!(!state(timer, &[REQUEST]).has_kept(&state(timer, &[])));
+            assert!(!state(timer, &[REQUEST]).has_kept(&state(timer, &[]), true));
         }
         // Without an initial count, it does not run either.
         const STOPPED: (usize, u32) = (0x380, 0);
         for timer in [TIMER, TIMER | 0b01 << 17] {
             let now = state(timer, &[STOPPED, REQUEST]);
-            assert!(!now.has_kept(&state(timer, &[STOPPED])));
-            assert!(!now.has_kept(&state(timer, &[STOPPED, REQUEST, LEVEL])));
-            assert!(now.has_kept(&now));
+            assert!(!now.has_kept(&state(timer, &[STOPPED]), true));
+            assert!(!now.has_kept(&state(timer, &[STOPPED, REQUEST, LEVEL]), true));
+            assert!(now.has_kept(&now, true));
         }
     }
 

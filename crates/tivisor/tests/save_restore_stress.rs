@@ -8,19 +8,20 @@
 //!     cargo test --release --test save_restore_stress -- --ignored --nocapture
 //! ```
 //!
-//! The seed gives the same sequence of operations and requests, but the moments at which they
-//! reach the guest depend on the host.
+//! The seed gives the same sequence of operations. The requests of the devices can come in another
+//! order, because it depends on the host which vCPU asks first.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use kvm_bindings::KVM_MP_STATE_HALTED;
-use tivisor::clock::GuestTime;
+use tivisor::clock::{ClockState, GuestTime};
 use tivisor::control::{Event, ResetReason};
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
@@ -41,8 +42,12 @@ mod boot;
 mod busy_linux;
 #[path = "common/linux_events.rs"]
 mod linux_events;
+#[path = "common/ram_file.rs"]
+mod ram_file;
 #[path = "common/remote.rs"]
 mod remote;
+#[path = "common/saved_clocks.rs"]
+mod saved_clocks;
 #[path = "common/stress_guest.rs"]
 mod stress_guest;
 #[path = "common/stress_linux.rs"]
@@ -53,7 +58,8 @@ mod stuck;
 mod wait;
 use busy_linux::{Files, assert_no_problems, text};
 use remote::{Output, TIMEOUT};
-use stress_guest::{Board, Counts, Random, Saved, VCPUS};
+use saved_clocks::{HostTime, SavedClocks};
+use stress_guest::{Board, Counts, PERIOD, Random, Saved, VCPUS};
 use stress_linux::{Listener, Told};
 
 const RAM: u64 = 32 << 20;
@@ -146,7 +152,7 @@ const SMALL_GUEST: [&str; 7] = [
 ];
 
 /// What a test has seen, for its report. It stays when the VM changes.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Record {
     in_flight: RefCell<InFlight>,
     longest_wait: Cell<Duration>,
@@ -158,6 +164,77 @@ struct Record {
     again: Cell<u32>,
     at_once: Cell<u32>,
     done_before_again: Cell<u64>,
+    clocks: RefCell<SavedClocks>,
+    /// How many nanoseconds before the clocks of each save the guest has read the TSC last. If the
+    /// save loses less time than this, no test here notices it.
+    unseen: RefCell<Vec<u64>>,
+    /// The timers that ran at the last save, and whether a restore has continued from it. The save
+    /// tells a little more than what was left (S-L1). Only in the restored VM, this is what they had.
+    timers: RefCell<Vec<RunningTimer>>,
+    was_restored: Cell<bool>,
+    /// By how many nanoseconds the TSC has moved more between two saves than such a timer: those for
+    /// one shot, and the periodic one.
+    against_timers: RefCell<[Vec<i64>; 2]>,
+}
+
+/// A timer at the moment of a save.
+#[derive(Debug, Clone, Copy)]
+struct RunningTimer {
+    vcpu: usize,
+    /// Which one of this vCPU it is.
+    number: u64,
+    mode: TimerMode,
+    /// The TSC at the end, or how many nanoseconds are left.
+    end: i64,
+    tsc: u64,
+}
+
+/// The timers count the real time after a restore has set the clocks. So if the TSC moves less, it
+/// has gone back in the restore, also if the guest was still stopped then. The guest itself runs
+/// about 1 ms later, and sees less. Here, KVM may count with a clock of the host that NTP makes
+/// slower, by 500 ppm at most.
+fn is_behind_timer(more: i64, passed: i64) -> bool {
+    more < -1_000 - passed / 2_000
+}
+
+/// If the TSC has moved more than a timer, the timer is late. A busy host can cause that, but not
+/// each time. On a host with much load, the least was 6 us.
+const LATE_TIMER: i64 = 50_000;
+
+/// The least, the middle and the largest of many times.
+fn spread<T: Copy + Ord + fmt::Display>(nanoseconds: &[T]) -> String {
+    let mut sorted = nanoseconds.to_vec();
+    sorted.sort_unstable();
+    let at = |percent: usize| sorted[(sorted.len() - 1) * percent / 100];
+    match sorted.len() {
+        0 => "never".into(),
+        n => format!("{} times: {} ns, {} ns, {} ns", n, at(0), at(50), at(100)),
+    }
+}
+
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut text = f.debug_struct("Record");
+        text.field("in_flight", &self.in_flight.borrow())
+            .field("longest_wait", &self.longest_wait.get())
+            .field("late", &self.late.get())
+            .field("again", &self.again.get())
+            .field("at_once", &self.at_once.get())
+            .field("done_before_again", &self.done_before_again.get());
+        // A mistake of the clocks that is smaller than this can stay unseen.
+        let restores = spread(&self.clocks.borrow().uncertain);
+        text.field("clocks_set_within", &format_args!("{restores}"))
+            .field("not_compared", &self.clocks.borrow().skipped)
+            .field(
+                "last_read_before_save",
+                &format_args!("{}", spread(&self.unseen.borrow())),
+            )
+            .field(
+                "tsc_against_timers",
+                &self.against_timers.borrow().each_ref().map(|t| spread(t)),
+            )
+            .finish()
+    }
 }
 
 impl Record {
@@ -208,6 +285,11 @@ struct Running {
     events: Receiver<Event>,
     /// `None` after it has ended.
     thread: Option<JoinHandle<Result<End, MachineError>>>,
+    /// The last moment at which the clocks still stood, and the first one at which they went again.
+    continued: Instant,
+    /// Those of the saved state, until they are compared.
+    clocks: Option<ClockState>,
+    restored: Arc<OnceLock<Instant>>,
 }
 
 /// If the test fails, the guest must not slow down the others.
@@ -219,10 +301,28 @@ impl Drop for Running {
 
 impl Running {
     /// Starts the machine, or continues with the saved state. If it `waits`, somebody has to resume
-    /// it then.
-    fn new(mut config: Config, saved: Option<(SavedState, &Files)>, waits: bool) -> Self {
+    /// it then. The board is that of the small guest.
+    fn new(
+        mut config: Config,
+        saved: Option<(SavedState, &Files)>,
+        waits: bool,
+        record: &Record,
+        board: Option<&Board>,
+    ) -> Self {
+        let clocks = saved
+            .as_ref()
+            .map(|(state, _)| state.contents.clocks.clone());
         let (sender, events) = channel();
+        let restored = Arc::new(OnceLock::new());
+        let told = Arc::clone(&restored);
+        let told_board = board.cloned();
         config.on_event = Box::new(move |_, event| {
+            if let Event::Restored(restored) = &event {
+                if let Some(board) = &told_board {
+                    board.restored(&restored.timer_interrupts_added);
+                }
+                let _ = told.set(Instant::now());
+            }
             // The others belong to what the test does, or depend on the host.
             if !matches!(
                 event,
@@ -256,6 +356,10 @@ impl Running {
         };
         let mut machine = machine.unwrap();
         let handle = machine.handle();
+        if let Some(board) = board.filter(|_| clocks.is_some()) {
+            board.clocks_are_still_stopped();
+        }
+        let continued = Instant::now();
         let thread = thread::spawn(move || machine.run());
         // Until the vCPUs run, it refuses to be saved.
         let start = Instant::now();
@@ -263,11 +367,18 @@ impl Running {
             assert!(start.elapsed() < 4 * TIMEOUT, "the machine does not run");
             thread::yield_now();
         }
-        Self {
+        let mut running = Self {
             handle,
             events,
             thread: Some(thread),
+            continued,
+            clocks,
+            restored,
+        };
+        if !waits {
+            running.note_clocks(record);
         }
+        running
     }
 
     fn save(&self, files: &Files) -> Result<SavedState, SaveError> {
@@ -297,6 +408,26 @@ impl Running {
 
     fn resume(&self) {
         self.handle.resume(TIMEOUT).unwrap();
+    }
+
+    /// Lets a restored VM continue that waits.
+    fn continue_restored(&mut self, record: &Record, board: &Board) {
+        board.clocks_are_still_stopped();
+        self.continued = Instant::now();
+        self.resume();
+        self.note_clocks(record);
+    }
+
+    /// If the VM is a restored one, the clocks of the next save are compared with those that it got.
+    fn note_clocks(&mut self, record: &Record) {
+        let mut known = record.clocks.borrow_mut();
+        match self.clocks.take() {
+            None => known.forget(),
+            Some(clocks) => {
+                let restored = self.restored.get().expect("the VM has told it");
+                known.restored(&clocks, self.continued, *restored);
+            }
+        }
     }
 
     fn end(mut self) {
@@ -334,7 +465,7 @@ impl Small {
         Self {
             board: board.clone(),
             record: record.clone(),
-            vm: Running::new(config, saved, waits),
+            vm: Running::new(config, saved, waits, record, Some(board)),
         }
     }
 
@@ -362,10 +493,103 @@ impl Small {
     }
 
     fn save(&self, files: &Files) -> SavedState {
+        let began = HostTime::now();
         let result = self.vm.save(files);
         let state = result.unwrap_or_else(|e| self.fail(&e.to_string()));
-        self.record.in_flight.borrow_mut().add(&state);
+        self.check_save(&state, files, began);
         state
+    }
+
+    /// Compares the clocks with those of the last save or restore, and with what the guest has read.
+    fn check_save(&self, state: &SavedState, files: &Files, began: HostTime) {
+        let clocks = &state.contents.clocks;
+        let result = self.record.clocks.borrow_mut().saved(clocks, began);
+        result.unwrap_or_else(|e| self.fail(&e));
+        let read = stress_guest::newest_tsc(&files.ram);
+        let saved = *clocks.tsc.iter().min().unwrap();
+        let Some(later) = saved.checked_sub(read) else {
+            self.fail(&format!(
+                "the TSC {saved} is saved, but the guest has read {read}"
+            ));
+        };
+        let later = later * 1_000_000 / u64::from(clocks.host_khz);
+        self.record.unseen.borrow_mut().push(later);
+        self.compare_with_timers(state);
+        self.record.in_flight.borrow_mut().add(state);
+    }
+
+    fn compare_with_timers(&self, state: &SavedState) {
+        let was_restored = self.record.was_restored.take();
+        let clocks = &state.contents.clocks;
+        let mut timers = Vec::new();
+        let running = self.board.counts().running_timers();
+        for (vcpu, number) in running.into_iter().enumerate() {
+            let timer = state.contents.vcpus[vcpu].lapic.timer();
+            let (Some(number), Some(mode)) = (number, timer.mode) else {
+                continue;
+            };
+            let end = match mode {
+                TimerMode::TscDeadline => state.contents.vcpus[vcpu].tsc_deadline as i64,
+                TimerMode::OneShot | TimerMode::Periodic => timer.remaining.into(),
+            };
+            // It can have ended, and its interrupt has not arrived.
+            if end <= 1 {
+                continue;
+            }
+            let new = RunningTimer {
+                vcpu,
+                number,
+                mode,
+                end,
+                tsc: clocks.tsc[vcpu],
+            };
+            timers.push(new);
+            let known = self.record.timers.borrow();
+            let is_same = |t: &&RunningTimer| (t.vcpu, t.number) == (vcpu, number);
+            if let Some(old) = known.iter().find(is_same).filter(|_| was_restored) {
+                self.compare_timer(old, &new, clocks.host_khz);
+            }
+        }
+        *self.record.timers.borrow_mut() = timers;
+    }
+
+    fn compare_timer(&self, old: &RunningTimer, new: &RunningTimer, khz: u32) {
+        let ticks = i128::from(new.tsc) - i128::from(old.tsc);
+        let passed = (ticks * 1_000_000 / i128::from(khz)) as i64;
+        let more = passed - (old.end - new.end);
+        let (more, kind) = match new.mode {
+            TimerMode::TscDeadline => {
+                if old.end != new.end {
+                    self.fail(&format!("the deadline has changed: {old:?}, {new:?}"));
+                }
+                return;
+            }
+            TimerMode::OneShot => (more, 0),
+            // After more than a period, the vCPU can have missed one, and then KVM may start the next
+            // one at another time. Here, one has ended at most.
+            TimerMode::Periodic => {
+                let period = PERIOD as i64;
+                if passed > period {
+                    return;
+                }
+                let more = more.rem_euclid(period);
+                let is_early = more > period * 5 / 6;
+                (if is_early { more - period } else { more }, 1)
+            }
+        };
+        if is_behind_timer(more, passed) {
+            self.fail(&format!(
+                "the TSC is {} ns behind a timer: {old:?}, {new:?}",
+                -more
+            ));
+        }
+        self.record.against_timers.borrow_mut()[kind].push(more);
+    }
+
+    /// The VM has got another one after a reset.
+    fn forget_clocks(&self) {
+        self.record.clocks.borrow_mut().forget();
+        self.record.timers.borrow_mut().clear();
     }
 
     /// Waits until everything has arrived, and that nothing else comes.
@@ -426,7 +650,7 @@ fn repeat(step: Step, xapic: bool, times: u64, seed: u64) {
                 guest.vm.resume();
             }
             Step::Move => {
-                if number % 4 == 0 {
+                if number % 2 == 0 {
                     guest.move_twice(&files);
                 } else {
                     guest.moved(&files, false);
@@ -451,6 +675,16 @@ fn repeat(step: Step, xapic: bool, times: u64, seed: u64) {
         let (again, at_once) = (record.again.get(), record.at_once.get());
         let is_enough = again < 20 || 2 * at_once >= again;
         assert!(again > 0 && is_enough, "too late: {record:?}");
+        for differences in &*record.against_timers.borrow() {
+            // The short test can have none for one shot by chance.
+            let is_enough = differences.len() >= 3;
+            assert!(is_enough || times < 500, "too few timers: {record:?}");
+            let least = differences.iter().min().copied().unwrap_or(0);
+            assert!(
+                !is_enough || least < LATE_TIMER,
+                "each timer is late: {record:?}"
+            );
+        }
     }
 }
 
@@ -526,7 +760,9 @@ impl Small {
         let state = self.save(files);
         let done = self.board.counts().done();
         self.board.hold(true);
-        self.continue_with(state, files, false);
+        // The old one ends later. That takes so long that no timer would still run.
+        let old = self.replace_vm(state, files, false);
+        let began = HostTime::now();
         let state = thread::scope(|scope| {
             let handle = &self.vm.handle;
             let save = scope.spawn(|| save(handle, files));
@@ -539,8 +775,9 @@ impl Small {
             save.join().unwrap()
         });
         let state = state.unwrap_or_else(|e| self.fail(&e.to_string()));
+        self.check_save(&state, files, began);
+        old.end();
         let record = &self.record;
-        record.in_flight.borrow_mut().add(&state);
         record.again.set(record.again.get() + 1);
         let done = self.board.counts().done() - done;
         let is_at_once = done <= VCPUS as u64;
@@ -552,9 +789,15 @@ impl Small {
         self.continue_with(state, files, false);
     }
 
-    fn continue_with(&mut self, state: SavedState, files: &Files, waits: bool) {
+    /// Returns the old VM.
+    fn replace_vm(&mut self, state: SavedState, files: &Files, waits: bool) -> Running {
+        self.record.was_restored.set(true);
         let new = Self::new(&self.board, &self.record, Some((state, files)), waits);
-        std::mem::replace(self, new).vm.end();
+        std::mem::replace(self, new).vm
+    }
+
+    fn continue_with(&mut self, state: SavedState, files: &Files, waits: bool) {
+        self.replace_vm(state, files, waits).end();
         if waits {
             let result = self.record.wait_for(TIMEOUT, || {
                 let is_prepared = self.vm.handle.state() == VmState::Prepared;
@@ -568,6 +811,10 @@ impl Small {
     fn perform(&mut self, operation: Operation, files: &Files, random: &mut Random) -> Counts {
         let counts = self.board.counts();
         let next = counts.starts + 1;
+        use Operation::{Reset, ResetDuringSave, ResetWhilePaused};
+        if matches!(operation, Reset | ResetDuringSave | ResetWhilePaused) {
+            self.forget_clocks();
+        }
         match operation {
             Operation::Pause => {
                 self.vm.pause();
@@ -590,7 +837,7 @@ impl Small {
             Operation::MoveAndWait => {
                 self.moved(files, true);
                 wait_a_moment(random);
-                self.vm.resume();
+                self.vm.continue_restored(&self.record, &self.board);
             }
             Operation::PauseAndMove => {
                 self.vm.pause();
@@ -698,12 +945,13 @@ impl Linux {
     fn new(parameters: &'static str) -> Self {
         let (listener, output) = <(Arc<Listener>, Output)>::default();
         let config = stress_linux::config(LINUX_RAM, parameters, &output, &listener);
+        let record = Record::default();
         let linux = Self {
-            vm: Running::new(config, None, false),
+            vm: Running::new(config, None, false, &record, None),
             listener,
             output,
             parameters,
-            record: Record::default(),
+            record,
             presses: 0,
         };
         // On a busy host, a boot can take long.
@@ -713,11 +961,15 @@ impl Linux {
 
     /// Saves the VM, and continues in a new machine.
     fn move_to_new(&mut self, files: &Files) {
+        let began = HostTime::now();
         let state = self.vm.save(files);
         let state = state.unwrap_or_else(|e| self.fail(&e.to_string()));
+        let clocks = &state.contents.clocks;
+        let result = self.record.clocks.borrow_mut().saved(clocks, began);
+        result.unwrap_or_else(|e| self.fail(&e));
         self.record.in_flight.borrow_mut().add(&state);
         let config = stress_linux::config(LINUX_RAM, self.parameters, &self.output, &self.listener);
-        let new = Running::new(config, Some((state, files)), false);
+        let new = Running::new(config, Some((state, files)), false, &self.record, None);
         std::mem::replace(&mut self.vm, new).end();
     }
 
@@ -817,6 +1069,60 @@ fn nothing_is_lost_by_a_save_and_a_restore() {
     for xapic in [false, true] {
         repeat(Step::Move, xapic, 30, seed);
     }
+}
+
+/// A reset forgets what has arrived until then, but not that something was wrong.
+#[test]
+fn a_mistake_before_a_reset_is_found() {
+    use Operation::{Reset, ResetDuringSave, ResetWhilePaused};
+    let mut random = Random::new(1);
+    let files = Files::in_memory();
+    for operation in [Reset, ResetDuringSave, ResetWhilePaused] {
+        for name in ["WITHOUT A REQUEST", "all clocks are ahead"] {
+            let board = Board::new(1, false);
+            let mut guest = Small::new(&board, &Rc::default(), None, false);
+            guest.wait_for_progress(&Counts::new(1), 1);
+            guest.perform(operation, &files, &mut random);
+            board.counts().check();
+            match name {
+                "WITHOUT A REQUEST" => board.add_mistake(),
+                _ => board.advance_clocks(),
+            }
+            guest.perform(operation, &files, &mut random);
+            let now = board.counts();
+            let failure = std::panic::catch_unwind(|| now.check()).unwrap_err();
+            let failure = failure.downcast::<String>().unwrap();
+            assert!(failure.contains(name), "{failure}");
+            guest.vm.end();
+        }
+    }
+}
+
+/// The time of a save is not known then, so the clocks cannot be compared with it.
+#[test]
+fn a_new_time_of_the_host_is_no_mistake() {
+    let board = Board::new(1, false);
+    let guest = Small::new(&board, &Rc::default(), None, false);
+    guest.wait_for_progress(&Counts::new(1), 1);
+    let state = guest.save(&Files::in_memory());
+    guest.vm.end();
+    let clocks = &state.contents.clocks;
+    let now = HostTime::now();
+    // As if the save had begun just before it read its clocks.
+    let real = Duration::from_nanos(clocks.real_time - 1_000_000);
+    let began = HostTime {
+        instant: now.instant - (now.real - real),
+        real,
+    };
+    let mut saved = SavedClocks::default();
+    saved.saved(clocks, began).unwrap();
+    assert_eq!(saved.skipped, 0);
+    for step in [1_000_000, -1_000_000] {
+        let real = began.real.as_nanos() as i64 + step;
+        let real = Duration::from_nanos(real as u64);
+        saved.saved(clocks, HostTime { real, ..began }).unwrap();
+    }
+    assert_eq!(saved.skipped, 2);
 }
 
 #[test]

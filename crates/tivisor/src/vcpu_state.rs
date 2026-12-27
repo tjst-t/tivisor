@@ -300,7 +300,11 @@ impl VcpuState {
             (*xsave == given.xsave, "XSAVE data"),
             (*xcr0 == given.xcr0, "XCR0"),
             (*debug == given.debug, "debug registers"),
-            (lapic.has_kept(&given.lapic), "LAPIC"),
+            // The register that turns it on is compared above.
+            (
+                lapic.has_kept(&given.lapic, lapic_is_enabled(given)),
+                "LAPIC",
+            ),
             (*events == given.events, "events"),
         ];
         if let Some((_, item)) = items.iter().find(|(same, _)| !same) {
