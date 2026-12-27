@@ -475,7 +475,18 @@ fn the_commands_need_no_image_after_the_save() {
         restore.wait_for("", 0);
         thread::sleep(Duration::from_millis(10));
     }
-    ask("power-button", &second, &[]);
+    // The message comes shortly before the VM continues, and the button does nothing until then.
+    loop {
+        let mut command = tivisor(&["power-button", "--api"]);
+        let output = command.arg(&second).output().unwrap();
+        if output.status.success() {
+            break;
+        }
+        let errors = String::from_utf8(output.stderr).unwrap();
+        let is_early = errors.contains("GuestNotReady") && start.elapsed() < TIMEOUT;
+        assert!(is_early, "{errors}");
+        thread::sleep(Duration::from_millis(10));
+    }
     restore.wait_for("TiVisor: pressed.\r\n", 1);
     assert!(!restore.texts()[0].contains("Linux version"));
     ask("reset", &second, &[]);
