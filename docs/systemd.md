@@ -369,7 +369,7 @@ LogNamespace=tivisor-%i
 - links instead of the saved data, and `/var/lib/tivisor` on a file system that is not mounted later
 - an ownership record: save, continue, a second restore of the same data, a start after a crash of the host, a saved VM that is given up, and one that continues without the record, because this could not be written or the host has got another machine ID, with a copy of the disk before
 - a VM that waits because the file system of its disk is full
-- a block device, a network interface, and a journal for each VM, also for a restore that fails
+- a block device, with its copy and the way back, a network interface, and a journal for each VM, also for a restore that fails
 
 `cargo test` runs `tivisor-vm` with programs that only imitate systemd and `tivisor`. It kills it before and after each step, and tries it in all states of the VM and its data.
 
@@ -380,6 +380,6 @@ On Ubuntu 24.04 (systemd 255, Linux 7.0), only `systemd-analyze verify` and serv
 - a lost SSH connection while the commands run. Ctrl+C was only tested without `sudo`.
 - a tap that another service creates while the host starts
 - `/var/lib/tivisor` on another file system after a restart of the host
-- copies of a disk on another file system, and those of a block device
+- copies of a disk on another file system
 - a crash of the host during a save, and exit code 4 of `tivisor save` in a service. Exit code 3 was only imitated.
 - whether each setting for the kernel (`ProtectKernelModules=`, `ProtectClock=` and similar) has its effect. TiVisor has no capabilities, so most of them only matter if another setting fails.
