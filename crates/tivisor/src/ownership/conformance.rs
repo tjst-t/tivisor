@@ -25,7 +25,7 @@ use std::thread;
 
 use super::{
     Contents, Generation, GenerationNumber, Generations, HostId, Owner, Record, RecordStore,
-    ReplaceError, Revision, Rollback, Usage,
+    ReplaceError, Revision, Rollback, StoreId, Usage,
 };
 use crate::saved::SavedId;
 
@@ -52,6 +52,7 @@ fn contents(number: u64) -> Contents {
             number,
         },
         generations: Generations::default(),
+        variables_chosen: false,
         usage: Usage::Stopped,
         generation_id: [0; 16],
         rollback: None,
@@ -67,6 +68,7 @@ fn record(number: u64) -> Record {
 fn long_record(number: u64) -> Record {
     let generation = |sequence, byte| {
         Some(Generation {
+            store: StoreId::from_bytes([byte ^ 0x3c; 16]),
             number: GenerationNumber {
                 owner: number,
                 sequence,
@@ -83,6 +85,7 @@ fn long_record(number: u64) -> Record {
             variables: generation(u64::MAX, 0),
             tpm: generation(0, 0xff),
         },
+        variables_chosen: false,
         usage: Usage::Stopped,
         generation_id: [0xa5; 16],
         rollback: Some(Rollback::ALL),

@@ -33,17 +33,17 @@ pub use file::{FileStore, LockError, RunLock};
 pub use host::HostIdError;
 pub use record::{
     Contents, Generation, GenerationNumber, Generations, HostId, Owner, Record, RecordError,
-    Revision, Rollback, TextError, Usage,
+    Revision, Rollback, StoreId, TextError, Usage,
 };
 pub use start::{
     Cause, Claim, OwnershipError, Problems, Refusal, Report, RestoredFrom, Start, StartRequest,
-    Unverified, decide, register_rollback,
+    UnclearVariables, Unverified, decide, register_rollback,
 };
 #[cfg(not(miri))]
 pub use start::{Current, FinishError, Prepared, Started, begin, finish, prepare, read, undo};
 #[cfg(not(miri))]
 pub use variables::choose_variables;
-pub use variables::{VariableStore, VariablesAtStart, VariablesChoice};
+pub use variables::{ReplacedVariables, VariableStore, VariablesAtStart, VariablesChoice};
 
 /// Where the record of one VM is.
 ///

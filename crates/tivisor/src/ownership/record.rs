@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use super::StoreError;
-use crate::saved::format::{Item, codes, crc32, read_all, record};
+use crate::saved::format::{Item, Reader, codes, crc32, read_all, record};
 use crate::saved::random_id;
 use crate::saved::{ItemError, SavedId};
 
@@ -101,8 +101,8 @@ impl fmt::Display for TextError {
             Self::Revision => write!(f, "a revision has 32 digits, which are 0 to 9 and a to f"),
             Self::Generation => write!(
                 f,
-                "a generation has the form 0000000000000001-0000000000000001:01..., with 66 digits \
-                 after the colon, which are 0 to 9 and a to f"
+                "a generation has the form STORE:0000000000000001-0000000000000001:01..., with 32 \
+                 digits for STORE and 66 digits at the end, which are 0 to 9 and a to f"
             ),
         }
     }
@@ -143,6 +143,10 @@ pub struct Contents {
     pub owner: Owner,
     /// The current state of the UEFI variables and the TPM.
     pub generations: Generations,
+    /// Somebody has chosen the UEFI variables while the VM was stopped
+    /// ([`choose_variables`](super::choose_variables)), and it has not started since. The next start
+    /// uses exactly these or none. Always `false` if there is a [`Self::saved_state`].
+    pub variables_chosen: bool,
     /// Whether the VM was stopped properly.
     pub usage: Usage,
     /// The VM Generation ID (S-A7).
@@ -155,14 +159,113 @@ pub struct Contents {
     pub saved_state: Option<SavedId>,
 }
 
-record!(Contents {
+/// A generation in the bytes of a record. A VM without UEFI variables and without a TPM only has the
+/// first of these, so its record is the same as before generations had a [`StoreId`].
+enum Stored {
+    None,
+    Generation(Generation),
+    /// See [`Contents::variables_chosen`].
+    Chosen(Generation),
+}
+
+// The number 1 was for a generation without a `StoreId`.
+codes!(Stored: u8 as "the kind of a generation" {
+    None = 0,
+    Generation(generation: Generation) = 2,
+    Chosen(generation: Generation) = 3,
+});
+
+impl Stored {
+    fn new(generation: &Option<Generation>, is_chosen: bool) -> Result<Self, &'static str> {
+        match (generation.clone(), is_chosen) {
+            (None, false) => Ok(Self::None),
+            (Some(generation), false) => Ok(Self::Generation(generation)),
+            (Some(generation), true) => Ok(Self::Chosen(generation)),
+            (None, true) => Err("a choice of no variables"),
+        }
+    }
+}
+
+/// The items of [`Contents`] in the order of the bytes.
+struct StoredContents {
     owner: Owner,
-    generations: Generations,
+    variables: Stored,
+    tpm: Stored,
     usage: Usage,
     generation_id: [u8; 16],
     rollback: Option<Rollback>,
     saved_state: Option<SavedId>,
-} check Contents::check);
+}
+
+record!(StoredContents {
+    owner: Owner,
+    variables: Stored,
+    tpm: Stored,
+    usage: Usage,
+    generation_id: [u8; 16],
+    rollback: Option<Rollback>,
+    saved_state: Option<SavedId>,
+});
+
+impl Item<ItemError> for Contents {
+    const MIN_LEN: usize = <StoredContents as Item<ItemError>>::MIN_LEN;
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), ItemError> {
+        let Self {
+            owner,
+            generations: Generations { variables, tpm },
+            variables_chosen,
+            usage,
+            generation_id,
+            rollback,
+            saved_state,
+        } = self;
+        let stored = StoredContents {
+            owner: owner.clone(),
+            variables: Stored::new(variables, *variables_chosen).map_err(ItemError::from)?,
+            tpm: Stored::new(tpm, false).map_err(ItemError::from)?,
+            usage: *usage,
+            generation_id: *generation_id,
+            rollback: *rollback,
+            saved_state: *saved_state,
+        };
+        stored.write(out)?;
+        self.check().map_err(ItemError::from)
+    }
+
+    fn read(input: &mut Reader<'_>) -> Result<Self, ItemError> {
+        let StoredContents {
+            owner,
+            variables,
+            tpm,
+            usage,
+            generation_id,
+            rollback,
+            saved_state,
+        } = Item::read(input)?;
+        let (variables, variables_chosen) = match variables {
+            Stored::None => (None, false),
+            Stored::Generation(generation) => (Some(generation), false),
+            Stored::Chosen(generation) => (Some(generation), true),
+        };
+        let tpm = match tpm {
+            Stored::None => None,
+            Stored::Generation(generation) => Some(generation),
+            Stored::Chosen(_) => return Err(ItemError::Value("a choice of a TPM")),
+        };
+        let contents = Self {
+            owner,
+            generations: Generations { variables, tpm },
+            variables_chosen,
+            usage,
+            generation_id,
+            rollback,
+            saved_state,
+        };
+        contents.check().map_err(ItemError::from)?;
+        Ok(contents)
+    }
+}
 
 impl Contents {
     /// For a VM that has never run. `variables` were prepared for it, if it keeps its UEFI variables.
@@ -177,6 +280,7 @@ impl Contents {
                 variables,
                 tpm: None,
             },
+            variables_chosen: false,
             usage: Usage::Stopped,
             generation_id,
             rollback: None,
@@ -192,6 +296,10 @@ impl Contents {
         }
         if self.usage == Usage::InUse && self.saved_state.is_some() {
             return Err("a saved state of a VM that is in use");
+        }
+        // Whoever chooses gives the saved state up, because it does not fit to other variables.
+        if self.variables_chosen && self.saved_state.is_some() {
+            return Err("a saved state and a choice of variables");
         }
         Ok(())
     }
@@ -256,20 +364,60 @@ pub struct Generations {
     pub tpm: Option<Generation>,
 }
 
-record!(Generations {
-    variables: Option<Generation>,
-    tpm: Option<Generation>,
-});
-
 impl Generations {
     fn iter(&self) -> impl Iterator<Item = &Generation> {
         self.variables.iter().chain(&self.tpm)
     }
 }
 
+/// Which store a generation belongs to. Whoever creates a store gives it a random one, also if the
+/// contents are those of another store. A copy of a store is the same store.
+///
+/// It is for finding mistakes, like the store of another VM. It is no secret, so whoever can write a
+/// store can use any of them.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StoreId {
+    bytes: [u8; 16],
+}
+
+record!(StoreId { bytes: [u8; 16] });
+
+impl StoreId {
+    /// Creates one for a new store.
+    pub fn random() -> std::io::Result<Self> {
+        random_id().map(Self::from_bytes)
+    }
+
+    /// The one with these bytes.
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self { bytes }
+    }
+
+    /// The bytes.
+    pub const fn to_bytes(self) -> [u8; 16] {
+        self.bytes
+    }
+}
+
+impl fmt::Display for StoreId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.bytes
+            .iter()
+            .try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl fmt::Debug for StoreId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "StoreId({self})")
+    }
+}
+
 /// One complete state in a store for variables or a TPM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generation {
+    /// The store that has it. The numbers of different stores say nothing about each other.
+    pub store: StoreId,
     /// Which one it is.
     pub number: GenerationNumber,
     /// 1 to 64 bytes that change with the content. TiVisor only compares them, so they also have
@@ -278,6 +426,7 @@ pub struct Generation {
 }
 
 record!(Generation {
+    store: StoreId,
     number: GenerationNumber,
     hash: Vec<u8> [MAX_HASH_LEN],
 } check |generation: &Generation| {
@@ -293,7 +442,7 @@ impl fmt::Display for Generation {
     /// The number is written like the name of the file with the variables.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let GenerationNumber { owner, sequence } = self.number;
-        write!(f, "{owner:016x}-{sequence:016x}:")?;
+        write!(f, "{}:{owner:016x}-{sequence:016x}:", self.store)?;
         self.hash
             .iter()
             .try_for_each(|byte| write!(f, "{byte:02x}"))
@@ -307,7 +456,9 @@ impl FromStr for Generation {
     /// of any kind, but one that was not copied completely would be a generation that does not exist.
     fn from_str(text: &str) -> Result<Self, TextError> {
         let parse = || {
-            let (number, hash) = text.split_once(':')?;
+            let (store, rest) = text.split_once(':')?;
+            let (number, hash) = rest.split_once(':')?;
+            let store = StoreId::from_bytes(from_hex(store)?.try_into().ok()?);
             let (owner, sequence) = number.split_once('-')?;
             let [owner, sequence] = [owner, sequence].map(|digits| {
                 let bytes: [u8; 8] = from_hex(digits)?.try_into().ok()?;
@@ -319,7 +470,11 @@ impl FromStr for Generation {
             };
             let hash = from_hex(hash)?;
             let is_known = hash.len() == HASH_SHA256_LEN && hash.first() == Some(&HASH_SHA256);
-            is_known.then_some(Self { number, hash })
+            is_known.then_some(Self {
+                store,
+                number,
+                hash,
+            })
         };
         parse().ok_or(TextError::Generation)
     }

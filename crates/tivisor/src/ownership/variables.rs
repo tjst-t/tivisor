@@ -16,7 +16,9 @@
 
 #[cfg(not(miri))]
 use super::start::{check_lock, replace};
-use super::{Contents, Generation, GenerationNumber, HostId, Refusal, Revision, StartRequest};
+use super::{
+    Contents, Generation, HostId, Refusal, Revision, StartRequest, UnclearVariables, Usage,
+};
 #[cfg(not(miri))]
 use super::{OwnershipError, Record, RecordStore, RunLock};
 
@@ -72,6 +74,25 @@ pub enum VariablesAtStart {
     New,
 }
 
+/// What it means that a VM gets the UEFI variables of its saved data instead of those of the store. The
+/// user has said that the store was set back, but not to what.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplacedVariables {
+    /// The variables can have changed after the save, for example the keys and the revocation list. Such
+    /// changes are lost, and somebody has to make them again. `false` only if the store and the record
+    /// show nothing after the save. If the VM was not stopped, that does not prove much: a store that
+    /// was set back since then looks the same.
+    pub loses_changes: bool,
+    /// The saved data had another store than the record. That is correct if the store was created again
+    /// since then. Otherwise, the saved data are those of another VM.
+    pub is_from_other_store: bool,
+}
+
+/// Whether the VM gets the variables of its saved data, whatever the store has.
+fn replaces(request: &StartRequest, claims_rollback: bool) -> bool {
+    request.restored.is_some() && claims_rollback
+}
+
 /// Applies the rules that only exist for the variables. `mismatch` tells whether they are not those of
 /// the record. Returns whether the claim accepts that.
 pub(super) fn check(
@@ -81,35 +102,73 @@ pub(super) fn check(
     claims_rollback: bool,
     mismatch: bool,
 ) -> Result<bool, Refusal> {
+    let replaces = replaces(request, claims_rollback);
+    let is_choice_open = record.variables_chosen && !replaces;
     let Some(found) = &request.found.variables else {
         // A start without variables would have no keys, and nobody can accept that by the way (S-S4).
         return match request.restored {
-            Some(_) if claims_rollback && store.is_new && store.saved.is_some() => Ok(true),
+            Some(_) if replaces && store.is_new && store.saved.is_some() => Ok(true),
             None if claims_rollback && !store.prepared.is_empty() => {
                 Err(choose(record, request, store))
             }
+            _ if is_choice_open => Err(choose(record, request, store)),
             _ => Err(Refusal::NoVariables),
         };
     };
     if request.restored.is_some() {
         let fits = match &store.saved {
-            Some(saved) => claims_rollback || saved == found,
+            Some(saved) => replaces || saved == found,
             None => false,
         };
         if !fits {
             return Err(Refusal::OtherVariables);
         }
     }
+    // Without variables in the record, nobody knows whether this is the store of the VM.
+    let Some(recorded) = &record.generations.variables else {
+        return Err(choose(record, request, store));
+    };
+    if is_choice_open && recorded != found {
+        return Err(choose(record, request, store));
+    }
     if !mismatch || !claims_rollback {
         return Ok(false);
     }
-    let recorded = record.generations.variables.as_ref();
-    let is_earlier = recorded.is_some_and(|recorded| found.number <= recorded.number)
-        && found.number.owner == record.owner.number;
+    // Nothing of the store is used. The new generation comes after those of the record and the store.
+    if replaces {
+        return Ok(true);
+    }
+    let is_earlier = found.number <= recorded.number && found.number.owner == record.owner.number;
     if !is_earlier || has_unused(request, store) {
         return Err(choose(record, request, store));
     }
     Ok(true)
+}
+
+/// See [`ReplacedVariables`], for a start that is allowed.
+pub(super) fn replaced(
+    record: &Contents,
+    request: &StartRequest,
+    claims_rollback: bool,
+) -> Option<ReplacedVariables> {
+    let store = request.variables.as_ref()?;
+    let saved = store.saved.as_ref()?;
+    if !replaces(request, claims_rollback) {
+        return None;
+    }
+    let recorded = record.generations.variables.as_ref();
+    // Only for a record of the same store: any other one than that of `found` is refused before this.
+    let is_not_later =
+        |generation: &Generation| generation == saved || generation.number < saved.number;
+    let is_unchanged = match &request.found.variables {
+        Some(found) => found == saved && recorded.is_none_or(is_not_later),
+        // Only the record can tell, and only if the VM was stopped.
+        None => recorded == Some(saved) && record.usage == Usage::Stopped,
+    };
+    Some(ReplacedVariables {
+        loses_changes: record.variables_chosen || !store.prepared.is_empty() || !is_unchanged,
+        is_from_other_store: recorded.is_some_and(|recorded| recorded.store != saved.store),
+    })
 }
 
 /// Whether a start would silently drop variables that somebody has changed while the VM was stopped.
@@ -119,11 +178,12 @@ pub(super) fn has_unused(request: &StartRequest, store: &VariableStore) -> bool 
 }
 
 pub(super) fn choose(record: &Contents, request: &StartRequest, store: &VariableStore) -> Refusal {
-    Refusal::ChooseVariables {
+    Refusal::ChooseVariables(Box::new(UnclearVariables {
+        is_chosen: record.variables_chosen,
         recorded: record.generations.variables.clone(),
         found: request.found.variables.clone(),
         prepared: store.prepared.clone(),
-    }
+    }))
 }
 
 /// Which variables a start that is allowed uses.
@@ -139,7 +199,7 @@ pub(super) fn at_start(
     let is_of_owner = |found: &Generation| found.number.owner == record.owner.number;
     let is_kept = found.as_ref().is_some_and(is_of_owner)
         && *found == record.generations.variables
-        && !(claims_rollback && request.restored.is_some());
+        && !replaces(request, claims_rollback);
     match is_kept {
         true => VariablesAtStart::AsFound,
         false => VariablesAtStart::New,
@@ -153,7 +213,8 @@ pub struct VariablesChoice {
     pub host: HostId,
     /// The record that somebody has looked at. If it is another one by now, the VM may have run.
     pub revision: Revision,
-    /// The generation. The record does not know whether the store has it.
+    /// The generation. It can be in another store than that of the record. The record does not know
+    /// whether the store has it.
     pub to: Generation,
     /// Gives up the saved data with the last state of the VM, if there are any. They do not fit to
     /// other variables.
@@ -161,7 +222,10 @@ pub struct VariablesChoice {
 }
 
 /// Writes which UEFI variables the next start uses, after somebody has changed them while the VM was
-/// stopped, or has set their store back. The rest of the record stays the same.
+/// stopped, or has set their store back or created it again. The rest of the record stays the same.
+///
+/// The next start uses exactly these. If they are not what the store has by then, it is refused, whatever
+/// is claimed. Only a restore that replaces all variables does not need them.
 ///
 /// The lock shows that the VM does not run on this host. It is free again after this.
 #[cfg(not(miri))]
@@ -183,9 +247,8 @@ pub fn choose_variables(
     if old.revision() != choice.revision {
         return Err(OwnershipError::Conflict);
     }
-    let GenerationNumber { owner, .. } = choice.to.number;
-    if owner > contents.owner.number {
-        return refused(Refusal::ForeignGeneration(choice.to.number));
+    if choice.to.number.owner > contents.owner.number {
+        return refused(Refusal::ForeignGeneration(choice.to.clone()));
     }
     if let Some(id) = contents.saved_state
         && !choice.discards_saved
@@ -194,6 +257,7 @@ pub fn choose_variables(
     }
     contents.saved_state = None;
     contents.generations.variables = Some(choice.to.clone());
+    contents.variables_chosen = true;
     let new = Record::new(contents)?;
     replace(store, Some(choice.revision), &new)?;
     drop(lock);

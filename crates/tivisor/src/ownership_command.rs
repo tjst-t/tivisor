@@ -67,6 +67,7 @@ fn describe(record: &Record, host: Option<&HostId>) -> String {
     let Contents {
         owner,
         generations,
+        variables_chosen,
         usage,
         generation_id: _,
         rollback,
@@ -111,6 +112,9 @@ fn describe(record: &Record, host: Option<&HostId>) -> String {
         if let Some(generation) = generation {
             add(name, &generation.to_string());
         }
+    }
+    if *variables_chosen {
+        add("Chosen:", "variables (the next start uses exactly these)");
     }
     text
 }
@@ -160,7 +164,7 @@ pub fn create(directory: &Path, variables: Option<Generation>) -> Result<(), Str
 
 #[cfg(test)]
 mod tests {
-    use tivisor::ownership::{GenerationNumber, Generations, Owner, Rollback};
+    use tivisor::ownership::{GenerationNumber, Generations, Owner, Rollback, StoreId};
     use tivisor::saved::SavedId;
 
     use super::*;
@@ -195,6 +199,7 @@ mod tests {
         let mut hash = vec![1];
         hash.extend([0xab; 32]);
         Generation {
+            store: StoreId::from_bytes([0xef; 16]),
             number: GenerationNumber { owner, sequence: 7 },
             hash,
         }
@@ -233,6 +238,7 @@ mod tests {
                     ..variables(8)
                 }),
             },
+            variables_chosen: false,
             usage: Usage::Stopped,
             generation_id: [0xcd; 16],
             rollback: Rollback::new(true, false, true),
@@ -246,10 +252,11 @@ mod tests {
              Owner number:   9\n\
              Last saved VM:  {id}\n\
              Rolled back:    disks,tpm\n\
-             Variables:      0000000000000009-0000000000000007:01{}\n\
-             TPM:            0000000000000008-0000000000000007:1b0a\n",
+             Variables:      {store}:0000000000000009-0000000000000007:01{}\n\
+             TPM:            {store}:0000000000000008-0000000000000007:1b0a\n",
             record.revision(),
-            "ab".repeat(32)
+            "ab".repeat(32),
+            store = "ef".repeat(16),
         );
         assert_eq!(describe(&record, Some(&this)), expected);
         for (host, value) in [(Some(&other), "other"), (None, "unknown")] {
@@ -257,8 +264,19 @@ mod tests {
             assert!(text.contains(&format!("Host:           {value}")), "{text}");
         }
 
+        let chosen = Record::new(Contents {
+            variables_chosen: true,
+            saved_state: None,
+            ..contents.clone()
+        });
+        let text = describe(&chosen.unwrap(), Some(&this));
+        assert!(
+            text.ends_with("\nChosen:         variables (the next start uses exactly these)\n")
+        );
+
         let record = Record::new(Contents {
             generations: Generations::default(),
+            variables_chosen: false,
             usage: Usage::InUse,
             rollback: Rollback::new(false, true, false),
             saved_state: None,

@@ -79,6 +79,7 @@ fn recorded(states: [State; 2], usage: Usage, rollback: Option<Rollback>) -> Con
             number: OWNER,
         },
         generations: Generations { variables, tpm },
+        variables_chosen: false,
         usage,
         generation_id: OLD_ID,
         rollback,
@@ -157,6 +158,7 @@ fn outcome(record: &Record, request: &StartRequest) -> Result<([u8; 16], Problem
     let expected = Contents {
         owner: record.contents().owner.clone(),
         generations: request.found.clone(),
+        variables_chosen: false,
         usage: Usage::InUse,
         generation_id: id,
         rollback: None,
@@ -243,10 +245,47 @@ fn a_foreign_generation_is_never_used() {
             for usage in [Usage::InUse, Usage::Stopped] {
                 let record = record(states, usage, None);
                 let mut request = request(states, Cause::Automatic);
-                let refusal = Refusal::ForeignGeneration(GenerationNumber { owner, sequence });
+                let refusal = Refusal::ForeignGeneration(generation(owner, sequence, b"hash"));
                 assert_eq!(outcome(&record, &request), Err(refusal.clone()));
                 for problems in [MISMATCH, BOTH] {
                     request.cause = accept(&record, &request, Claim::Unknown, problems);
+                    assert_eq!(outcome(&record, &request), Err(refusal.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// The same with the correct numbers, but in another store.
+#[test]
+fn another_store_is_never_used() {
+    let everything = Claim::RolledBack(Rollback::ALL);
+    let states = STATES.into_iter().filter(|state| {
+        let generations = state.generations();
+        generations.iter().all(Option::is_some)
+    });
+    for state in states {
+        for is_tpm in [false, true] {
+            let states = if is_tpm { [Same, state] } else { [state, Same] };
+            for usage in [Usage::InUse, Usage::Stopped] {
+                let record = record(states, usage, None);
+                let mut request = request(states, Cause::Automatic);
+                let found = match is_tpm {
+                    false => request.found.variables.as_mut().unwrap(),
+                    true => request.found.tpm.as_mut().unwrap(),
+                };
+                found.store = StoreId::from_bytes([0x78; 16]);
+                let refusal = Refusal::OtherStore {
+                    recorded: state.generations()[0].clone().unwrap(),
+                    found: found.clone(),
+                };
+                assert_eq!(outcome(&record, &request), Err(refusal.clone()));
+                for claim in [Claim::Continues, Claim::Unknown, everything] {
+                    for problems in [MISMATCH, BOTH] {
+                        request.cause = accept(&record, &request, claim, problems);
+                        assert_eq!(outcome(&record, &request), Err(refusal.clone()));
+                    }
+                    request.cause = requested(claim);
                     assert_eq!(outcome(&record, &request), Err(refusal.clone()));
                 }
             }
@@ -356,12 +395,12 @@ fn accepted_problems_only_count_for_the_claim_that_was_shown() {
     };
     request.cause = Cause::Requested {
         claim: Claim::Continues,
-        accepted: Some(shown.clone()),
+        accepted: Some((*shown).clone()),
     };
     assert_eq!(problems(&in_use, &request), Err(UNVERIFIED));
     request.cause = Cause::Requested {
         claim: Claim::Unknown,
-        accepted: Some(shown),
+        accepted: Some(*shown),
     };
     assert_eq!(problems(&in_use, &request), Ok((NEW_ID, UNVERIFIED)));
 }
@@ -730,7 +769,7 @@ fn problems_have_a_text() {
         found: Generations::default(),
         claim: Claim::Continues,
     };
-    let text = Refusal::Problems(report).to_string();
+    let text = Refusal::Problems(Box::new(report)).to_string();
     assert_eq!(text.split("; ").count(), 3, "{text}");
     assert_eq!(MISMATCH.to_string(), text.split("; ").next().unwrap());
     assert_eq!(NONE.to_string(), "");

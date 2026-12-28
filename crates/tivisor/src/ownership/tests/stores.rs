@@ -671,10 +671,15 @@ fn a_vm_with_older_generations_is_not_recorded_as_stopped() {
     let number = 0x0102;
     let at_start = generation(number, 5, b"x");
     let directory = TestDirectory::new();
-    let foreign = Refusal::ForeignGeneration(GenerationNumber {
-        owner: number - 1,
-        sequence: 9,
-    });
+    let foreign = Refusal::ForeignGeneration(generation(number - 1, 9, b"x"));
+    let other = Generation {
+        store: StoreId::from_bytes([1; 16]),
+        ..generation(number, 6, b"y")
+    };
+    let other_store = Refusal::OtherStore {
+        recorded: at_start.clone(),
+        found: other.clone(),
+    };
     for (recorded, last, refusal) in [
         (&at_start, Some(at_start.clone()), None),
         (&at_start, Some(generation(number, 6, b"y")), None),
@@ -689,6 +694,7 @@ fn a_vm_with_older_generations_is_not_recorded_as_stopped() {
             Some(Refusal::RolledBackAtEnd),
         ),
         (&at_start, None, Some(Refusal::RolledBackAtEnd)),
+        (&at_start, Some(other), Some(other_store)),
         (
             &generation(number - 1, 8, b"x"),
             Some(generation(number - 1, 9, b"x")),

@@ -7,10 +7,16 @@ mod files;
 mod rules;
 #[cfg(not(miri))]
 mod stores;
+#[cfg(not(miri))]
+mod variable_files;
 mod variables;
+
+/// All generations are in this store, unless a test needs another one.
+const STORE: StoreId = StoreId::from_bytes([0x77; 16]);
 
 fn generation(owner: u64, sequence: u64, hash: &[u8]) -> Generation {
     Generation {
+        store: STORE,
         number: GenerationNumber { owner, sequence },
         hash: hash.to_vec(),
     }
@@ -31,6 +37,7 @@ fn full() -> Contents {
             variables: Some(generation(0x0101, 3, &[0x21, 0x22, 0x23])),
             tpm: Some(generation(0x0102, 4, &[0x24])),
         },
+        variables_chosen: false,
         usage: Usage::Stopped,
         generation_id: [0x33; 16],
         rollback: Rollback::new(true, false, true),
@@ -54,15 +61,22 @@ fn owner_bytes() -> Vec<u8> {
     vec![2, 0, 0, 0, b'a', b'b', 2, 1, 0, 0, 0, 0, 0, 0]
 }
 
+/// The start of a generation of this kind.
+fn store_bytes(kind: u8) -> Vec<u8> {
+    [&[kind][..], &[0x77; 16]].concat()
+}
+
 /// The same as [`full`], byte for byte, in pieces.
-fn full_bytes() -> [Vec<u8>; 7] {
+fn full_bytes() -> [Vec<u8>; 9] {
     [
         owner_bytes(),
+        store_bytes(2),
         vec![
-            1, 1, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0x21, 0x22, 0x23,
+            1, 1, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0x21, 0x22, 0x23,
         ],
+        store_bytes(2),
         vec![
-            1, 2, 1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x24,
+            2, 1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x24,
         ],
         vec![2],
         vec![0x33; 16],
@@ -95,12 +109,98 @@ fn the_bytes_are_as_documented() {
         vec![0],
         vec![0],
     ];
-    for (contents, bytes) in [(full(), full_bytes()), (empty(), empty_bytes)] {
-        let expected = data(&bytes);
+    let chosen = Contents {
+        variables_chosen: true,
+        saved_state: None,
+        ..full()
+    };
+    let mut chosen_bytes = full_bytes();
+    chosen_bytes[1] = store_bytes(3);
+    chosen_bytes[8] = vec![0];
+    for (contents, bytes) in [
+        (full(), &full_bytes()[..]),
+        (empty(), &empty_bytes),
+        (chosen, &chosen_bytes),
+    ] {
+        let expected = data(bytes);
         let record = Record::from_bytes(&expected).unwrap();
         assert_eq!(record.contents(), &contents);
         assert_eq!(record.revision().to_string(), "09".repeat(16));
         assert_eq!(record.to_bytes().unwrap(), expected);
+    }
+}
+
+/// Records that the published commit 92a0b9b1 has written, before generations had a [`StoreId`].
+///
+/// Whoever does not keep UEFI variables can go on using them, and gets the same bytes again. No command
+/// could create one with a generation. Such a record is always refused, and never understood as something
+/// else.
+#[test]
+fn records_from_before_the_store_id_stay_the_same() {
+    let bytes = |text: &str| {
+        let text = text
+            .replace('H', &"5a".repeat(32))
+            .replace('I', &"33".repeat(16))
+            .replace(
+                'G',
+                &format!(
+                    "010000000000000001000000000000002100000001{}",
+                    "5b".repeat(32)
+                ),
+            )
+            .replace('S', &"44".repeat(16));
+        let pairs = text.as_bytes().chunks(2);
+        let byte = |pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        pairs.map(byte).collect::<Vec<u8>>()
+    };
+    let new = Contents::of_new_vm(HostId::new(&[0x5a; 32]).unwrap(), [0x33; 16], None);
+    for (contents, text) in [
+        (
+            new.clone(),
+            "54564f574e45520002000000f3a6c3153bd28f7b03fda8676e60772a20000000H0100000000000000\
+             000002I00000ea9d48e",
+        ),
+        (
+            Contents {
+                usage: Usage::InUse,
+                ..new.clone()
+            },
+            "54564f574e455200020000007f6cc9eda3f400079d6e420a23bc7a4020000000H0100000000000000\
+             000001I00002b78f2be",
+        ),
+        (
+            Contents {
+                rollback: Rollback::new(true, false, false),
+                ..new.clone()
+            },
+            "54564f574e4552000200000064de42d208c03f8b1c86408cbff2fc2220000000H0100000000000000\
+             000002I01010000002232358c",
+        ),
+        (
+            Contents {
+                saved_state: Some(SavedId([0x44; 16])),
+                ..new
+            },
+            "54564f574e455200020000006cbcfcd7bf77bb73e71fe829f115da6620000000H0100000000000000\
+             000002I0001Sfc861a44",
+        ),
+    ] {
+        let data = bytes(text);
+        let record = Record::from_bytes(&data).unwrap();
+        assert_eq!(record.contents(), &contents);
+        assert_eq!(record.to_bytes().unwrap(), data);
+    }
+    let refused = ItemError::Value("the kind of a generation");
+    for text in [
+        "54564f574e45520002000000589b95c22ab5db1a299c0d1b4e7e876920000000H0100000000000000\
+         01G0002I000056e7e8c6",
+        "54564f574e45520002000000b225389ced7cb91a30c8f65d668507e120000000H0100000000000000\
+         0001G02I0000856e8e43",
+        "54564f574e455200020000004c0b376c80a7f1cc4c1e209535731a7320000000H0100000000000000\
+         01G01G02I00002eae255d",
+    ] {
+        let result = Record::from_bytes(&bytes(text));
+        assert_eq!(result, Err(RecordError::Content(refused)));
     }
 }
 
@@ -131,7 +231,7 @@ fn the_longest_record_is_accepted() {
     let record = Record::new(contents).unwrap();
     let data = record.to_bytes().unwrap();
     // The document has this number.
-    assert_eq!(data.len(), 507);
+    assert_eq!(data.len(), 539);
     assert_eq!(Record::from_bytes(&data), Ok(record));
 }
 
@@ -148,7 +248,7 @@ fn the_name_of_a_host_has_limits() {
 fn wrong_contents_are_neither_read_nor_written() {
     let value = |text| RecordError::Content(ItemError::Value(text));
     type Change = fn(&mut Contents);
-    let changes: [(Change, RecordError); 7] = [
+    let changes: [(Change, RecordError); 9] = [
         (
             |c| c.owner.number = 0,
             value("the number of the owner is 0"),
@@ -161,6 +261,18 @@ fn wrong_contents_are_neither_read_nor_written() {
         (
             |c| c.usage = Usage::InUse,
             value("a saved state of a VM that is in use"),
+        ),
+        (
+            |c| c.variables_chosen = true,
+            value("a saved state and a choice of variables"),
+        ),
+        (
+            |c| {
+                c.variables_chosen = true;
+                c.saved_state = None;
+                c.generations.variables = None;
+            },
+            value("a choice of no variables"),
         ),
         (
             |c| c.generations.variables = Some(generation(0x0103, 0, &[1])),
@@ -210,23 +322,29 @@ fn wrong_data_are_rejected() {
     assert_eq!(with(0, &host(u32::MAX, 0)), too_many(0xffff_ffff, 255));
     assert_eq!(with(0, &host(200, 0)), content(ItemError::Truncated));
 
-    let hash = |len: u32| [&[1][..], &number, &number, &len.to_le_bytes()].concat();
-    assert_eq!(with(2, &hash(0)), value("a generation has no hash"));
-    assert_eq!(with(2, &hash(65)), too_many(65, 64));
-    assert_eq!(with(2, &[2]), value("a flag that is neither 0 nor 1"));
-
-    assert_eq!(with(3, &[1]), value("a saved state of a VM that is in use"));
-    for usage in [0, 3, 255] {
-        assert_eq!(with(3, &[usage]), value("the usage"));
+    let hash = |len: u32| [&number[..], &number, &len.to_le_bytes()].concat();
+    assert_eq!(with(4, &hash(0)), value("a generation has no hash"));
+    assert_eq!(with(4, &hash(65)), too_many(65, 64));
+    for kind in [1, 4, 255] {
+        assert_eq!(with(1, &[kind]), value("the kind of a generation"));
+        assert_eq!(with(3, &[kind]), value("the kind of a generation"));
     }
-    assert_eq!(with(5, &[1, 0, 0, 0]), value("a rollback of nothing"));
+    let chosen = value("a saved state and a choice of variables");
+    assert_eq!(with(1, &store_bytes(3)), chosen);
+    assert_eq!(with(3, &store_bytes(3)), value("a choice of a TPM"));
+
+    assert_eq!(with(5, &[1]), value("a saved state of a VM that is in use"));
+    for usage in [0, 3, 255] {
+        assert_eq!(with(5, &[usage]), value("the usage"));
+    }
+    assert_eq!(with(7, &[1, 0, 0, 0]), value("a rollback of nothing"));
     assert_eq!(
-        with(5, &[1, 2, 0, 0]),
+        with(7, &[1, 2, 0, 0]),
         value("a flag that is neither 0 nor 1")
     );
-    assert_eq!(with(6, &[1; 16]), content(ItemError::Truncated));
-    assert_eq!(with(6, &[2]), value("a flag that is neither 0 nor 1"));
-    assert_eq!(with(6, &[0, 0]), content(ItemError::ExtraData));
+    assert_eq!(with(8, &[1; 16]), content(ItemError::Truncated));
+    assert_eq!(with(8, &[2]), value("a flag that is neither 0 nor 1"));
+    assert_eq!(with(8, &[0, 0]), content(ItemError::ExtraData));
 }
 
 #[test]

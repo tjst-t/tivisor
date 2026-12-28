@@ -361,6 +361,13 @@ impl Opened {
     }
 }
 
+/// For the hints about UEFI variables.
+const CHOOSE: &str = "choose them with tivisor ownership set-variables, with the revision that tivisor \
+                      ownership show prints, and start the VM again";
+const NEW_NUMBERS: &str = "If the first number of the store is larger than the owner number of the \
+                           record, that is refused too: then tivisor-variables create --from makes a \
+                           new store, which needs a new ownership record";
+
 /// What the user can do about it. The names of the arguments only exist here.
 fn describe(error: &OwnershipError) -> String {
     let OwnershipError::Refused(refusal) = error else {
@@ -395,14 +402,29 @@ fn describe(error: &OwnershipError) -> String {
              state up: {SET_BACK}"
         ),
         Refusal::NotLastState { .. } => format!("{refusal}\nhint: {SET_BACK}"),
-        // Only for a VM that keeps its UEFI variables. Older keys and an older revocation list can be
-        // the right ones after a rollback, but nobody may use them by mistake.
-        Refusal::ChooseVariables { .. } => format!(
+        // The next three are only for a VM that keeps its UEFI variables. Older keys and an older
+        // revocation list can be the right ones after a rollback, but nobody may use them by mistake.
+        // The usual reason is a wrong path, so this must not sound as if it was enough to choose.
+        Refusal::OtherStore { .. } => format!(
+            "{refusal}\nhint: use the store that belongs to this ownership record. The most likely \
+             reason is that this one belongs to another VM, or was replaced by a new one. Only if this \
+             VM has a new store on purpose, {CHOOSE}. If the VM was saved, tivisor restore can also \
+             create a new store from the saved data. {NEW_NUMBERS}"
+        ),
+        Refusal::ForeignGeneration(_) => format!(
+            "{refusal}\nhint: make sure that the VM does not run on another host, and that the ownership \
+             record is the current one and not an older copy. Only if this is certain, {CHOOSE}. \
+             {NEW_NUMBERS}"
+        ),
+        Refusal::ChooseVariables(unclear) if unclear.is_chosen => format!(
+            "{refusal}\nhint: use the store that has the chosen ones, for example the copy that they \
+             were chosen for. An older generation in a store that also has newer ones cannot be used: \
+             tivisor-variables change --recover makes a new one of it. If other ones are right, {CHOOSE}"
+        ),
+        Refusal::ChooseVariables(_) => format!(
             "{refusal}\nhint: find out which of them belong to the disks. If somebody has changed the \
              keys while the VM was stopped, only the ones that no VM has used have this change. Then \
-             choose them with tivisor ownership set-variables, with the revision that tivisor \
-             ownership show prints, and start the VM again. The next start removes the others that no \
-             VM has used"
+             {CHOOSE}. The next start removes the others that no VM has used"
         ),
         _ => refusal.to_string(),
     }
@@ -891,7 +913,8 @@ mod tests {
     use tivisor::host::Host;
     use tivisor::machine::Machine;
     use tivisor::ownership::{
-        Contents, Generation, GenerationNumber, Owner, Record, RecordStore, Usage,
+        Contents, Generation, GenerationNumber, Owner, Record, RecordStore, StoreId,
+        UnclearVariables, Usage,
     };
 
     use super::super::defects::prepared::config;
@@ -925,24 +948,67 @@ mod tests {
 
     #[test]
     fn whoever_has_to_choose_variables_sees_all_of_them() {
-        let generation = |owner, sequence| Generation {
+        let generation = |store: u8, owner, sequence| Generation {
+            store: StoreId::from_bytes([store; 16]),
             number: GenerationNumber { owner, sequence },
             hash: vec![sequence as u8; 2],
         };
-        let refusal = Refusal::ChooseVariables {
-            recorded: Some(generation(5, 0x10)),
-            found: Some(generation(4, 0x20)),
-            prepared: vec![generation(5, 0x30), generation(5, 0x40)],
-        };
-        let text = describe(&OwnershipError::Refused(refusal));
-        for expected in [
-            "record has 0000000000000005-0000000000000010:1010,",
-            "would use 0000000000000004-0000000000000020:2020 ",
-            "no VM has used 0000000000000005-0000000000000030:3030 yet",
-            "no VM has used 0000000000000005-0000000000000040:4040 yet",
-            "tivisor ownership set-variables",
+        let text = |refusal| describe(&OwnershipError::Refused(refusal));
+        let ours = "abababababababababababababababab";
+        for is_chosen in [false, true] {
+            let text = text(Refusal::ChooseVariables(Box::new(UnclearVariables {
+                is_chosen,
+                recorded: Some(generation(0xab, 5, 0x10)),
+                found: Some(generation(0xab, 4, 0x20)),
+                prepared: vec![generation(0xab, 5, 0x30), generation(0xab, 5, 0x40)],
+            })));
+            for expected in [
+                &format!("record has {ours}:0000000000000005-0000000000000010:1010,"),
+                &format!("would use {ours}:0000000000000004-0000000000000020:2020 "),
+                &format!("no VM has used {ours}:0000000000000005-0000000000000030:3030 yet"),
+                &format!("no VM has used {ours}:0000000000000005-0000000000000040:4040 yet"),
+                "tivisor ownership set-variables",
+            ] {
+                assert!(text.contains(expected), "{expected:?} is not in {text:?}");
+            }
+            assert_eq!(text.contains("somebody has chosen"), is_chosen, "{text}");
+            assert_eq!(text.contains("--recover"), is_chosen, "{text}");
+        }
+
+        let other = text(Refusal::OtherStore {
+            recorded: generation(0xab, 1, 2),
+            found: generation(0xcd, 1, 9),
+        });
+        let foreign = text(Refusal::ForeignGeneration(generation(0xcd, 6, 9)));
+        let theirs = "cd".repeat(16);
+        for (text, expected) in [
+            (
+                &other,
+                format!("record has the generation {ours}:0000000000000001-0000000000000002:0202"),
+            ),
+            (
+                &other,
+                format!("store has {theirs}:0000000000000001-0000000000000009:0909"),
+            ),
+            (
+                &foreign,
+                format!("the generation {theirs}:0000000000000006-0000000000000009:0909 does not"),
+            ),
         ] {
-            assert!(text.contains(expected), "{expected:?} is not in {text:?}");
+            assert!(text.contains(&expected), "{expected:?} is not in {text:?}");
+        }
+        for (text, first) in [
+            (&other, "use the store that belongs"),
+            (&foreign, "make sure"),
+        ] {
+            assert!(text.contains(&format!("\nhint: {first}")), "{text}");
+            let position = |part| text.find(part).unwrap();
+            let choose = position("tivisor ownership set-variables");
+            assert!(position("Only if") < choose, "{text}");
+            assert!(
+                choose < position("tivisor-variables create --from"),
+                "{text}"
+            );
         }
     }
 
@@ -1003,6 +1069,7 @@ mod tests {
                     number: 1,
                 },
                 generations: Generations::default(),
+                variables_chosen: false,
                 usage,
                 generation_id: [7; 16],
                 rollback: None,

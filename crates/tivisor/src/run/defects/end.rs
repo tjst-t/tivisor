@@ -2363,6 +2363,7 @@ pub(super) fn create_record(directory: &Path, saved: Option<SavedId>) -> Content
             number: 1,
         },
         generations: Generations::default(),
+        variables_chosen: false,
         usage: Usage::Stopped,
         generation_id: [7; 16],
         rollback: None,

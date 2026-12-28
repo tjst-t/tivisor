@@ -54,6 +54,7 @@ fn record(number: u64) -> Record {
             number,
         },
         generations: Generations::default(),
+        variables_chosen: false,
         usage: Usage::Stopped,
         generation_id: [number as u8; 16],
         rollback: None,

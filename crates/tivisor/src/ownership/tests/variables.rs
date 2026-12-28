@@ -6,6 +6,7 @@ use super::*;
 const OLD_ID: [u8; 16] = [1; 16];
 const NEW_ID: [u8; 16] = [2; 16];
 const OWNER: u64 = 5;
+const OTHER_STORE: StoreId = StoreId::from_bytes([0x78; 16]);
 
 /// A row of the table in 6.4, in more detail.
 #[derive(Debug)]
@@ -18,6 +19,10 @@ struct Row {
     differs: [bool; 2],
     /// Nobody can accept it.
     is_foreign: bool,
+    /// The same: this store is not the one of the record.
+    is_other_store: bool,
+    /// Nobody can know whether it is the store of the VM.
+    is_unknown_store: bool,
     /// `rolled-back` is enough (6.5).
     is_rollback: bool,
     /// The VM can use it as it is.
@@ -27,12 +32,20 @@ struct Row {
 fn rows() -> Vec<Row> {
     let g = |owner, sequence| Some(generation(owner, sequence, b"hash"));
     let other = |owner| Some(generation(owner, 7, b"other"));
+    let elsewhere = |owner, sequence| {
+        g(owner, sequence).map(|generation| Generation {
+            store: OTHER_STORE,
+            ..generation
+        })
+    };
     let row = |name, recorded, found, stopped, in_use, rest: &str| Row {
         name,
         recorded,
         found,
         differs: [stopped, in_use],
         is_foreign: rest == "foreign",
+        is_other_store: rest == "other",
+        is_unknown_store: rest == "unknown",
         is_rollback: rest == "rollback",
         is_usable: rest == "usable",
     };
@@ -43,7 +56,7 @@ fn rows() -> Vec<Row> {
         row("same of former", g(4, 7), g(4, 7), false, false, ""),
         row("newer", g(5, 7), g(5, 9), true, false, ""),
         row("newer than former", g(4, 7), g(5, 1), true, false, ""),
-        row("appeared", None, g(5, 1), true, false, ""),
+        row("appeared", None, g(5, 1), true, false, "unknown"),
         row("older", g(5, 7), g(5, 6), true, true, "rollback"),
         row("other content", g(5, 7), other(5), true, true, "rollback"),
         row("older of former", g(5, 7), g(4, 9), true, true, ""),
@@ -52,6 +65,38 @@ fn rows() -> Vec<Row> {
         row("written by former", g(4, 7), g(4, 8), true, true, "foreign"),
         row("appeared of former", None, g(4, 8), true, true, "foreign"),
         row("of next", g(5, 7), g(6, 1), true, true, "foreign"),
+        row(
+            "same number elsewhere",
+            g(5, 7),
+            elsewhere(5, 7),
+            true,
+            true,
+            "other",
+        ),
+        row(
+            "newer elsewhere",
+            g(5, 7),
+            elsewhere(5, 9),
+            true,
+            true,
+            "other",
+        ),
+        row(
+            "older elsewhere",
+            g(5, 7),
+            elsewhere(5, 6),
+            true,
+            true,
+            "other",
+        ),
+        row(
+            "next elsewhere",
+            g(5, 7),
+            elsewhere(6, 1),
+            true,
+            true,
+            "other",
+        ),
     ]
 }
 
@@ -60,13 +105,18 @@ fn rows() -> Vec<Row> {
 enum Saved {
     None,
     LikeStore,
-    Different,
+    /// Older than everything else.
+    Older,
+    /// Newer than everything else.
+    Newer,
+    OtherStore,
 }
 
 /// What [`decide`] can say, without the details.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Reason {
     Foreign,
+    OtherStore,
     CannotDiscard,
     NoVariables,
     OtherVariables,
@@ -80,10 +130,11 @@ enum Reason {
 fn reason(refusal: &Refusal) -> Reason {
     match refusal {
         Refusal::ForeignGeneration(_) => Reason::Foreign,
+        Refusal::OtherStore { .. } => Reason::OtherStore,
         Refusal::CannotDiscard => Reason::CannotDiscard,
         Refusal::NoVariables => Reason::NoVariables,
         Refusal::OtherVariables => Reason::OtherVariables,
-        Refusal::ChooseVariables { .. } => Reason::Choose,
+        Refusal::ChooseVariables(_) => Reason::Choose,
         Refusal::HasSavedState(_) => Reason::HasSavedState,
         Refusal::NotLastState { .. } => Reason::NotLastState,
         Refusal::UnknownDisks => Reason::UnknownDisks,
@@ -99,6 +150,8 @@ struct Case<'a> {
     /// The TPM was set back.
     tpm_differs: bool,
     is_in_use: bool,
+    /// Somebody has chosen the variables of the record.
+    is_chosen: bool,
     /// The saved data of the record.
     last: Option<u8>,
     /// The first saved data, with these variables.
@@ -134,6 +187,9 @@ impl Case<'_> {
 
         // 6.4: newer, from another owner.
         add(Reason::Foreign, row.is_foreign);
+        // 6.1: what the identifier of the store is for.
+        add(Reason::OtherStore, row.is_other_store);
+        add(Reason::Choose, row.is_unknown_store);
         // 6.5: the table of `discards-saved`.
         let discards = claim == Some(Claim::DiscardsSaved);
         add(Reason::CannotDiscard, discards && self.restored.is_some());
@@ -153,16 +209,27 @@ impl Case<'_> {
             && variables_too
             && self.restored.is_some_and(|saved| saved != Saved::None);
         let is_missing = row.found.is_none();
-        add(Reason::NoVariables, is_missing && !creates);
+        // 7.3: then it makes no difference what the store has.
+        let is_replaced = self.restored.is_some() && variables_too;
+        // Whoever has chosen variables gets to know that these are missing.
+        let is_choice_open = self.is_chosen && !is_replaced;
+        add(
+            Reason::NoVariables,
+            is_missing && !creates && !is_choice_open,
+        );
         // 7.3: what a restore needs.
         match self.restored {
             Some(Saved::None) => add(Reason::OtherVariables, true),
-            Some(Saved::Different) => add(Reason::OtherVariables, !variables_too),
+            Some(Saved::Older | Saved::Newer | Saved::OtherStore) => {
+                add(Reason::OtherVariables, !variables_too);
+            }
             Some(Saved::LikeStore) | None => {}
         }
         // 6.5: what the claim accepts, and what it does not.
         let is_run = self.restored.is_none();
-        let is_replaced = is_missing && creates;
+        // 10.3: a choice counts until the VM starts.
+        let is_exact = row.found == row.recorded;
+        add(Reason::Choose, is_choice_open && !is_exact);
         let loses_change = is_run && differs && self.has_unused;
         if variables_too {
             let is_enough = (row.is_rollback && !loses_change) || is_replaced;
@@ -214,6 +281,28 @@ impl Case<'_> {
         }
     }
 
+    /// 7.3: what a restore has to tell, if the variables are those of the saved data.
+    fn replaced(&self, saved: Generation) -> ReplacedVariables {
+        let Self { row, .. } = self;
+        let same_as_saved = Some(saved.clone());
+        let recorded = row.recorded.as_ref();
+        // Nothing shows a change after the save.
+        let store_ends_there = row.found == same_as_saved;
+        let record_ends_there = recorded.is_none_or(|recorded| {
+            let has_order = recorded.store == saved.store;
+            *recorded == saved || (has_order && saved.number > recorded.number)
+        });
+        let is_last_known = self.is_empty && !self.is_in_use && row.recorded == same_as_saved;
+        let is_unchanged = (store_ends_there && record_ends_there) || is_last_known;
+        ReplacedVariables {
+            loses_changes: self.is_chosen || self.has_unused || !is_unchanged,
+            is_from_other_store: match recorded {
+                Some(recorded) => recorded.store != saved.store,
+                None => false,
+            },
+        }
+    }
+
     fn check(&self) {
         let row = self.row;
         let tpm = |sequence| generation(OWNER, sequence, b"tpm");
@@ -226,6 +315,7 @@ impl Case<'_> {
                 variables: row.recorded.clone(),
                 tpm: self.tpm_differs.then(|| tpm(3)),
             },
+            variables_chosen: self.is_chosen,
             usage: match self.is_in_use {
                 true => Usage::InUse,
                 false => Usage::Stopped,
@@ -246,12 +336,18 @@ impl Case<'_> {
                 VariableStore::new(Vec::from_iter(self.has_unused.then(|| unused.clone()))).unwrap()
             }
         };
-        match (self.restored, &row.found) {
-            (Some(Saved::LikeStore), Some(found)) => store = store.with_saved(found.clone()),
-            (Some(Saved::LikeStore | Saved::Different), _) => {
-                store = store.with_saved(generation(3, 3, b"saved"));
-            }
-            (Some(Saved::None) | None, _) => {}
+        let saved = match (self.restored, &row.found) {
+            (None | Some(Saved::None), _) => None,
+            (Some(Saved::LikeStore), Some(found)) => Some(found.clone()),
+            (Some(Saved::LikeStore | Saved::Older), _) => Some(generation(3, 3, b"saved")),
+            (Some(Saved::Newer), _) => Some(generation(OWNER, 30, b"saved")),
+            (Some(Saved::OtherStore), _) => Some(Generation {
+                store: OTHER_STORE,
+                ..generation(OWNER, 30, b"saved")
+            }),
+        };
+        if let Some(saved) = &saved {
+            store = store.with_saved(saved.clone());
         }
         let problems = self.problems();
         let cause = match self.claim {
@@ -300,13 +396,20 @@ impl Case<'_> {
                 }
                 match refusal {
                     Refusal::Problems(report) => assert_eq!(report.problems, problems, "{self:?}"),
-                    Refusal::ChooseVariables {
-                        recorded,
-                        found,
-                        prepared,
-                    } => {
+                    Refusal::ChooseVariables(unclear) => {
+                        let UnclearVariables {
+                            is_chosen,
+                            recorded,
+                            found,
+                            prepared,
+                        } = *unclear;
                         assert_eq!((&recorded, &found), (&row.recorded, &row.found));
                         assert_eq!(prepared.contains(&unused), self.has_unused);
+                        assert_eq!(is_chosen, self.is_chosen);
+                    }
+                    Refusal::OtherStore { recorded, found } => {
+                        let shown = [Some(recorded), Some(found)];
+                        assert_eq!(shown, [row.recorded.clone(), row.found.clone()]);
                     }
                     _ => {}
                 }
@@ -326,6 +429,7 @@ impl Case<'_> {
             contents: Contents {
                 owner: record.contents().owner.clone(),
                 generations: found,
+                variables_chosen: false,
                 usage: Usage::InUse,
                 generation_id: if is_new_id { NEW_ID } else { OLD_ID },
                 rollback: None,
@@ -336,6 +440,10 @@ impl Case<'_> {
             variables: match row.is_usable && !replaces {
                 true => VariablesAtStart::AsFound,
                 false => VariablesAtStart::New,
+            },
+            replaced: match replaces {
+                true => Some(self.replaced(saved.unwrap())),
+                false => None,
             },
         };
         assert_eq!(start, expected, "{}: {self:?}", row.name);
@@ -370,17 +478,24 @@ fn all_combinations_follow_the_rules_for_variables() {
     let (mut combinations, mut starts) = (0, 0);
     for row in &rows {
         for tpm_differs in flags {
-            for (is_in_use, last) in [
-                (true, None),
-                (false, None),
-                (false, Some(1)),
-                (false, Some(2)),
+            for (is_in_use, is_chosen, last) in [
+                (true, false, None),
+                (true, true, None),
+                (false, false, None),
+                (false, true, None),
+                (false, false, Some(1)),
+                (false, false, Some(2)),
             ] {
+                if is_chosen && row.recorded.is_none() {
+                    continue;
+                }
                 for restored in [
                     None,
                     Some(Saved::None),
                     Some(Saved::LikeStore),
-                    Some(Saved::Different),
+                    Some(Saved::Older),
+                    Some(Saved::Newer),
+                    Some(Saved::OtherStore),
                 ] {
                     // An empty store has nothing.
                     for (has_unused, is_empty) in [(false, false), (true, false), (false, true)] {
@@ -402,6 +517,7 @@ fn all_combinations_follow_the_rules_for_variables() {
                                             row,
                                             tpm_differs,
                                             is_in_use,
+                                            is_chosen,
                                             last,
                                             restored,
                                             has_unused,
@@ -422,8 +538,10 @@ fn all_combinations_follow_the_rules_for_variables() {
             }
         }
     }
-    // 2 of the 15 rows have no generation in the store.
-    assert_eq!(combinations, (15 * 2 + 2) * 2 * 4 * 4 * (7 * 3 + 1) * 4 * 2);
+    // 2 of the 19 rows have no generation in the store, and can have an empty one. 3 have none in the
+    // record, so nobody has chosen it: one of these 2, and 2 others.
+    let states = (3 + 15 * 2) * 6 + (3 + 2 * 2) * 4;
+    assert_eq!(combinations, states * 2 * 6 * (7 * 3 + 1) * 4 * 2);
     println!("{combinations} combinations, and the VM starts in {starts}");
     assert!(starts > 100);
 }
@@ -489,7 +607,7 @@ fn the_number_of_prepared_generations_is_limited() {
     assert!(VariableStore::new(many(17)).is_none());
 }
 
-fn sha256(owner: u64, sequence: u64, byte: u8) -> Generation {
+pub(super) fn sha256(owner: u64, sequence: u64, byte: u8) -> Generation {
     let mut hash = vec![byte; 33];
     hash[0] = 1;
     generation(owner, sequence, &hash)
@@ -498,7 +616,11 @@ fn sha256(owner: u64, sequence: u64, byte: u8) -> Generation {
 #[test]
 fn a_generation_and_a_revision_have_one_text() {
     let known = sha256(0x1a, u64::MAX, 0xcd);
-    let text = format!("000000000000001a-ffffffffffffffff:01{}", "cd".repeat(32));
+    let start = "77".repeat(16);
+    let text = format!(
+        "{start}:000000000000001a-ffffffffffffffff:01{}",
+        "cd".repeat(32)
+    );
     assert_eq!(known.to_string(), text);
     assert_eq!(text.parse(), Ok(known));
     let zero = sha256(1, 0, 0);
@@ -519,6 +641,12 @@ fn a_generation_and_a_revision_have_one_text() {
         ascii.replace('-', ":"),
         ascii.replace(":01", ":02"),
         ascii.replacen("00", "+0", 1),
+        ascii.replacen("77", "+7", 1),
+        ascii[2..].into(),
+        format!("77{ascii}"),
+        // Without the store.
+        ascii[33..].into(),
+        ascii[32..].into(),
         ascii.replace("000000000000001a", "0000000000000000"),
         ascii.replacen("cd", "\u{e9}", 1),
     ] {
@@ -543,65 +671,8 @@ fn a_generation_and_a_revision_have_one_text() {
 mod with_files {
     use super::super::files::TestDirectory;
     use super::super::stores::{Event, Script};
+    use super::super::variable_files::Files;
     use super::*;
-
-    /// The files of the other process, as far as the record needs them (6.3 and 6.4).
-    #[derive(Debug, Clone, Default)]
-    struct Files {
-        valid: Vec<Generation>,
-        prepared: Vec<Generation>,
-    }
-
-    impl Files {
-        /// The candidate, and what else a start has to know. The error is a refusal of that process.
-        fn open(&self, record: &Contents) -> Result<(Option<Generation>, VariableStore), &str> {
-            if self.valid.is_empty() && self.prepared.is_empty() {
-                return Ok((None, VariableStore::empty()));
-            }
-            let newest = self.valid.iter().map(|valid| valid.number).max();
-            let owners = self.valid.iter().map(|valid| valid.number.owner);
-            if owners.max() > Some(record.owner.number) {
-                return Err("the number of the owner is too small");
-            }
-            let recorded = record.generations.variables.as_ref();
-            let (named, unused): (Vec<_>, Vec<_>) = self
-                .prepared
-                .iter()
-                .filter(|prepared| Some(prepared.number) > newest)
-                .cloned()
-                .partition(|prepared| Some(prepared) == recorded);
-            let usable = self.valid.iter().filter(|valid| {
-                valid.number.owner == record.owner.number || Some(*valid) == recorded
-            });
-            let candidate = usable.chain(&named).max_by_key(|usable| usable.number);
-            if candidate.is_some_and(|candidate| Some(candidate.number) < newest) {
-                return Err("the variables are older than the newest ones");
-            }
-            Ok((candidate.cloned(), VariableStore::new(unused).unwrap()))
-        }
-
-        /// A new generation with other content (10.3) or the same (6.5).
-        fn prepare(&mut self, record: &Contents, content: u8) -> Generation {
-            let owner = record.owner.number;
-            let recorded = record.generations.variables.iter();
-            let all = self.valid.iter().chain(&self.prepared).chain(recorded);
-            let own = all.filter(|generation| generation.number.owner == owner);
-            let last = own.map(|generation| generation.number.sequence).max();
-            let new = sha256(owner, last.unwrap_or(0) + 1, content);
-            let recorded = record.generations.variables.clone();
-            self.prepared
-                .retain(|prepared| Some(prepared) == recorded.as_ref());
-            self.prepared.push(new.clone());
-            new
-        }
-
-        fn activate(&mut self, used: &Generation) {
-            if self.prepared.contains(used) {
-                self.valid.push(used.clone());
-            }
-            self.prepared.clear();
-        }
-    }
 
     struct Vm {
         directory: TestDirectory,
@@ -615,7 +686,7 @@ mod with_files {
             let contents = Contents::of_new_vm(host("here"), OLD_ID, Some(first.clone()));
             let record = Record::new(contents).unwrap();
             directory.store().replace(None, &record).unwrap();
-            let mut files = Files::default();
+            let mut files = Files::new(first.store);
             match is_used {
                 true => files.valid.push(first),
                 false => files.prepared.push(first),
@@ -656,8 +727,7 @@ mod with_files {
             let first = contents.generations.variables.clone().unwrap();
             let mut last = first.clone();
             for &content in changes {
-                last = sha256(last.number.owner, last.number.sequence + 1, content);
-                self.files.valid.push(last.clone());
+                last = self.files.change(&last, content);
             }
             let last = Generations {
                 variables: Some(last),
@@ -779,56 +849,154 @@ mod with_files {
         assert_eq!(started.record().contents().generations.variables, expected);
     }
 
-    /// The store and the record got new numbers (10.4), and then somebody uses the store from before.
+    /// The store and the record were created again (10.4), and then somebody uses the store from before.
+    /// The numbers make no difference.
     #[test]
     fn a_store_from_before_new_numbers_is_refused() {
-        for (before, after) in [(1 << 40, 1), (3, 7)] {
-            let old = sha256(before, 9, 10);
-            let mut vm = Vm::new(sha256(after, 1, 10), true);
-            assert_eq!(vm.record().contents().owner.number, after);
-            vm.run(Claim::Continues, &[11], None);
-            vm.files = Files {
-                valid: vec![old.clone()],
-                prepared: Vec::new(),
-            };
-            let everything = Claim::RolledBack(Rollback::ALL);
-            for claim in [Claim::Continues, Claim::Unknown, everything] {
-                assert!(vm.start(claim).is_err(), "{claim:?}");
-                // Also without the checks of the other process.
-                let request = request(claim, Some(old.clone()), Some(VariableStore::default()));
-                let refusal = decide(Some(&vm.record()), &request).unwrap_err();
-                match refusal {
-                    Refusal::ForeignGeneration(number) => {
-                        assert!(before > after);
-                        assert_eq!(number, old.number);
-                    }
-                    Refusal::ChooseVariables {
-                        recorded, found, ..
-                    } => {
-                        assert!(before < after && claim == everything);
-                        assert_eq!(recorded, vm.record().contents().generations.variables);
-                        assert_eq!(found.as_ref(), Some(&old));
-                    }
-                    Refusal::Problems(_) => assert!(before < after && claim != everything),
-                    other => panic!("{other:?}"),
+        for (before, after) in [(1 << 40, 1), (3, 7), (1, 1)] {
+            for is_killed in [false, true] {
+                let old = sha256(before, 9, 10);
+                let first = Generation {
+                    store: OTHER_STORE,
+                    ..sha256(after, 1, 10)
+                };
+                let mut vm = Vm::new(first, true);
+                assert_eq!(vm.record().contents().owner.number, after);
+                vm.run(Claim::Continues, &[11], None);
+                if is_killed {
+                    drop(vm.start(Claim::Continues).unwrap());
                 }
-            }
-            // Somebody who knows what they do can use it, but only with a number that the record allows.
-            let result = vm.choose(&old, false);
-            if before > after {
-                let refused = matches!(
-                    result,
-                    Err(OwnershipError::Refused(Refusal::ForeignGeneration(number)))
-                        if number == old.number
-                );
-                assert!(refused, "{result:?}");
-            } else {
+                let new_files = vm.files.clone();
+                vm.files = Files::new(STORE);
+                vm.files.valid.push(old.clone());
+                let everything = Claim::RolledBack(Rollback::ALL);
+                let refusal = Refusal::OtherStore {
+                    recorded: vm
+                        .record()
+                        .contents()
+                        .generations
+                        .variables
+                        .clone()
+                        .unwrap(),
+                    found: old.clone(),
+                };
+                for claim in [Claim::Continues, Claim::Unknown, everything] {
+                    assert_eq!(vm.start(claim).unwrap_err(), refusal.to_string());
+                }
+                // Somebody who knows what they do can use it, but only with a number that the record
+                // allows.
+                let result = vm.choose(&old, false);
+                if before > after {
+                    let refused = matches!(
+                        &result,
+                        Err(OwnershipError::Refused(Refusal::ForeignGeneration(found)))
+                            if *found == old
+                    );
+                    assert!(refused, "{result:?}");
+                    continue;
+                }
                 result.unwrap();
                 let started = vm.start(everything).unwrap();
-                let expected = Some(sha256(after, 1, 10));
+                let next = if before == after { 9 } else { 1 };
+                let expected = Some(sha256(after, next, 10));
                 assert_eq!(started.record().contents().generations.variables, expected);
+                drop(started);
+                // Now the other one is wrong.
+                vm.files = new_files;
+                assert!(vm.start(everything).is_err());
             }
         }
+    }
+
+    /// Two VMs have the same number of the owner, so only the store can tell them apart. After a VM was
+    /// killed, newer variables are usually its own.
+    #[test]
+    fn the_store_of_another_vm_is_refused() {
+        let everything = Claim::RolledBack(Rollback::ALL);
+        for claim in [Claim::Continues, Claim::Unknown, everything] {
+            let mut vm = Vm::new(sha256(1, 1, 10), true);
+            let first = Generation {
+                store: OTHER_STORE,
+                ..sha256(1, 1, 20)
+            };
+            let mut other = Vm::new(first, true);
+            other.run(Claim::Continues, &[21, 22], None);
+            drop(vm.start(Claim::Continues).unwrap());
+            let before = vm.record();
+            vm.files = other.files.clone();
+            let result = vm.start(claim);
+            assert!(
+                result.is_err_and(|text| text.contains("this is not the store of the VM")),
+                "{claim:?}"
+            );
+            assert_eq!(vm.record(), before);
+        }
+    }
+
+    /// Somebody chooses older variables, but does not set the store back.
+    #[test]
+    fn only_the_chosen_variables_are_used() {
+        for is_killed in [false, true] {
+            for claim in [Claim::Continues, Claim::RolledBack(Rollback::ALL)] {
+                let first = sha256(1, 1, 10);
+                let mut vm = Vm::new(first.clone(), true);
+                vm.run(Claim::Continues, &[11], None);
+                if is_killed {
+                    drop(vm.start(Claim::Continues).unwrap());
+                }
+                vm.choose(&first, false).unwrap();
+                let result = vm.start(claim);
+                assert!(
+                    result.is_err_and(|text| text.contains("that somebody has chosen")),
+                    "{is_killed} {claim:?}"
+                );
+                // The other ones can still be chosen.
+                let newest = vm.files.valid.last().unwrap().clone();
+                vm.choose(&newest, false).unwrap();
+                assert_eq!(vm.run(claim, &[], None), 11);
+            }
+        }
+    }
+
+    /// A choice counts until the VM has started, and not longer.
+    #[test]
+    fn a_choice_ends_when_the_vm_starts() {
+        let mut vm = Vm::new(sha256(1, 1, 10), true);
+        let choice = {
+            let record = vm.record();
+            vm.files.prepare(record.contents(), 77)
+        };
+        vm.choose(&choice, false).unwrap();
+        let chosen = vm.record();
+        assert!(chosen.contents().variables_chosen);
+
+        // Nothing has run, so everything is as before.
+        let started = vm.start(Claim::Continues).unwrap();
+        assert!(!started.record().contents().variables_chosen);
+        assert!(!vm.record().contents().variables_chosen);
+        undo(&vm.directory.store(), started).unwrap();
+        assert_eq!(vm.record().contents(), chosen.contents());
+
+        // After it was killed, newer variables are usually its own again.
+        let started = vm.start(Claim::Continues).unwrap();
+        drop(started);
+        vm.files.change(&choice, 78);
+        assert_eq!(vm.run(Claim::Continues, &[], None), 78);
+        assert!(!vm.record().contents().variables_chosen);
+
+        // Something else than a start has written the record while the VM was running.
+        let started = vm.start(Claim::Continues).unwrap();
+        let store = vm.directory.store();
+        let old = vm.record();
+        let contents = Contents {
+            variables_chosen: true,
+            ..old.contents().clone()
+        };
+        let last = contents.generations.clone();
+        let new = Record::new(contents).unwrap();
+        store.replace(Some(old.revision()), &new).unwrap();
+        finish(&store, started, &last, None).unwrap();
+        assert!(!vm.record().contents().variables_chosen);
     }
 
     /// Whatever happens to the record between the first and the last step, the VM does not start.
@@ -893,6 +1061,10 @@ mod with_files {
                     sha256(3, 8, 1),
                     sha256(2, 10, 1),
                     sha256(4, 10, 1),
+                    Generation {
+                        store: OTHER_STORE,
+                        ..sha256(3, 10, 1)
+                    },
                 ],
             ),
             // A new one, after the record.
@@ -920,7 +1092,7 @@ mod with_files {
             for wrong in wrong {
                 let mut prepared = prepare();
                 let result = prepared.set_variables(wrong.clone());
-                assert_eq!(result, Err(Refusal::WrongVariables(wrong.number)));
+                assert_eq!(result, Err(Refusal::WrongVariables(wrong.clone())));
                 let result = prepared.begin(&store);
                 let refused = matches!(
                     result,
@@ -953,6 +1125,38 @@ mod with_files {
         assert!(prepared.begin(&store).is_ok());
     }
 
+    /// The new store of a restore is not the one of the record, whatever the other process says.
+    #[test]
+    fn a_new_store_has_a_new_id() {
+        let recorded = sha256(3, 7, 1);
+        let vm = Vm::new(recorded.clone(), true);
+        let store = vm.directory.store();
+        let request = StartRequest {
+            restored: Some(RestoredFrom {
+                id: SavedId([1; 16]),
+                keeps_generation_id: false,
+            }),
+            ..request(
+                Claim::RolledBack(Rollback::ALL),
+                None,
+                Some(VariableStore::empty().with_saved(recorded)),
+            )
+        };
+        let mut prepared = prepare(&store, store.lock().unwrap(), &request).unwrap();
+        let owner = prepared.start().contents.owner.number;
+        let same_store = sha256(owner, 8, 1);
+        let new_store = Generation {
+            store: OTHER_STORE,
+            ..same_store.clone()
+        };
+        let result = prepared.set_variables(same_store.clone());
+        assert_eq!(result, Err(Refusal::WrongVariables(same_store)));
+        prepared.set_variables(new_store.clone()).unwrap();
+        let started = prepared.begin(&store).unwrap();
+        let variables = &started.record().contents().generations.variables;
+        assert_eq!(variables.as_ref(), Some(&new_store));
+    }
+
     #[test]
     fn a_choice_only_changes_the_variables_and_the_saved_data() {
         let id = SavedId([9; 16]);
@@ -972,6 +1176,7 @@ mod with_files {
                             variables: variables.clone(),
                             tpm: Some(generation(2, 2, b"tpm")),
                         },
+                        variables_chosen: false,
                         usage,
                         generation_id: OLD_ID,
                         rollback: Rollback::new(true, false, false),
@@ -1005,6 +1210,7 @@ mod with_files {
                         assert_ne!(after.revision(), record.revision());
                         let mut expected = before.clone();
                         expected.generations.variables = Some(to.clone());
+                        expected.variables_chosen = true;
                         expected.saved_state = None;
                         assert_eq!(after.contents(), &expected);
                     }
@@ -1042,7 +1248,7 @@ mod with_files {
             to: sha256(OWNER + 1, 1, 1),
             ..good.clone()
         };
-        let foreign = Refusal::ForeignGeneration(later.to.number);
+        let foreign = Refusal::ForeignGeneration(later.to.clone());
         assert_eq!(choose(&later), Err(Some(foreign)));
         assert_eq!(vm.record(), record);
 

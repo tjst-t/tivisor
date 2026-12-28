@@ -8,8 +8,8 @@ use std::io;
 use super::RunLock;
 use super::variables;
 use super::{
-    Contents, Generation, GenerationNumber, Generations, HostId, Owner, Record, RecordStore,
-    ReplaceError, Revision, Rollback, StoreError, Usage, VariableStore, VariablesAtStart,
+    Contents, Generation, Generations, HostId, Owner, Record, RecordStore, ReplaceError,
+    ReplacedVariables, Revision, Rollback, StoreError, Usage, VariableStore, VariablesAtStart,
 };
 use crate::saved::SavedId;
 
@@ -152,6 +152,19 @@ pub struct Report {
     pub claim: Claim,
 }
 
+/// The UEFI variables among which somebody has to choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnclearVariables {
+    /// Somebody has already chosen those of the record.
+    pub is_chosen: bool,
+    /// Those of the record.
+    pub recorded: Option<Generation>,
+    /// Those that the VM would use.
+    pub found: Option<Generation>,
+    /// Those that no VM has used.
+    pub prepared: Vec<Generation>,
+}
+
 /// Why a VM must not start, or why it must not be recorded as stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -163,8 +176,16 @@ pub enum Refusal {
     Exists,
     /// The VM should be new, but the stores do not have what was prepared for it.
     NotPrepared,
+    /// The store is not the one of the record, but for example that of another VM. Its variables are
+    /// only right if somebody chooses them ([`choose_variables`](super::choose_variables)).
+    OtherStore {
+        /// The generation of the record.
+        recorded: Generation,
+        /// The one that was found.
+        found: Generation,
+    },
     /// A generation belongs to neither the record nor its owner. It must never be used.
-    ForeignGeneration(GenerationNumber),
+    ForeignGeneration(Generation),
     /// The memory of the VM is in these saved data. To start without them loses it, so somebody has
     /// to claim that the disks do not continue ([`Claim::RolledBack`]).
     HasSavedState(SavedId),
@@ -184,24 +205,18 @@ pub enum Refusal {
     NoVariables,
     /// The UEFI variables in the store are not those of the saved data, or these have none.
     OtherVariables,
-    /// The store was set back, and only a person can know which UEFI variables are right: some were
+    /// Only a person can know which UEFI variables are right. The store was set back, and some were
     /// prepared and never used, or the ones that were found do not simply come before those of the
-    /// record. They write their choice with [`choose_variables`](super::choose_variables).
-    ChooseVariables {
-        /// Those of the record.
-        recorded: Option<Generation>,
-        /// Those that the VM would use.
-        found: Option<Generation>,
-        /// Those that no VM has used.
-        prepared: Vec<Generation>,
-    },
+    /// record. Or the record has none, or the store does not have the ones that somebody has chosen.
+    /// They write their choice with [`choose_variables`](super::choose_variables).
+    ChooseVariables(Box<UnclearVariables>),
     /// The VM keeps its UEFI variables, but nobody has told which ones it uses.
     VariablesNotPrepared,
     /// The VM must not use this generation of its UEFI variables.
-    WrongVariables(GenerationNumber),
+    WrongVariables(Generation),
     /// Somebody has to accept these problems first. There are none if the ones that were accepted
     /// are gone.
-    Problems(Report),
+    Problems(Box<Report>),
     /// The generations at the end are older than those of the record, have another content, or
     /// are missing.
     RolledBackAtEnd,
@@ -223,10 +238,15 @@ impl fmt::Display for Refusal {
                 "the VM is not new: the UEFI variables or the TPM are not those that were \
                  prepared for it"
             ),
-            Self::ForeignGeneration(GenerationNumber { owner, sequence }) => write!(
+            Self::OtherStore { recorded, found } => write!(
                 f,
-                "the generation {sequence} of the owner {owner} does not belong to the \
-                 ownership record"
+                "this is not the store of the VM: the ownership record has the generation {recorded}, \
+                 but the store has {found}"
+            ),
+            Self::ForeignGeneration(found) => write!(
+                f,
+                "the generation {found} does not belong to the ownership record: another owner has \
+                 written it"
             ),
             Self::HasSavedState(id) => write!(
                 f,
@@ -267,19 +287,24 @@ impl fmt::Display for Refusal {
                 f,
                 "the UEFI variables in the store are not those of the saved data"
             ),
-            Self::ChooseVariables {
-                recorded,
-                found,
-                prepared,
-            } => {
+            Self::ChooseVariables(unclear) => {
+                let UnclearVariables {
+                    is_chosen,
+                    recorded,
+                    found,
+                    prepared,
+                } = &**unclear;
                 let text = |generation: &Option<Generation>| match generation {
                     Some(generation) => generation.to_string(),
                     None => "none".into(),
                 };
+                let start = match is_chosen {
+                    true => "the store does not have the UEFI variables that somebody has chosen",
+                    false => "it is not certain which UEFI variables are right",
+                };
                 write!(
                     f,
-                    "it is not certain which UEFI variables are right. The ownership record has {}, \
-                     and the VM would use {} of the store",
+                    "{start}. The ownership record has {}, and the VM would use {} of the store",
                     text(recorded),
                     text(found)
                 )?;
@@ -291,12 +316,11 @@ impl fmt::Display for Refusal {
             Self::VariablesNotPrepared => {
                 write!(f, "the UEFI variables of the VM were not prepared")
             }
-            Self::WrongVariables(GenerationNumber { owner, sequence }) => write!(
+            Self::WrongVariables(prepared) => write!(
                 f,
-                "the generation {sequence} of the owner {owner} is not one that the VM may use for \
-                 its UEFI variables"
+                "the generation {prepared} is not one that the VM may use for its UEFI variables"
             ),
-            Self::Problems(Report { problems, .. }) if problems.any() => problems.fmt(f),
+            Self::Problems(report) if report.problems.any() => report.problems.fmt(f),
             Self::Problems(_) => write!(f, "the accepted problems do not exist any more"),
             Self::RolledBackAtEnd => write!(
                 f,
@@ -320,6 +344,9 @@ pub struct Start {
     /// Which UEFI variables the VM needs. [`Self::contents`] has those that were found until
     /// [`Prepared::set_variables`](super::Prepared::set_variables).
     pub variables: VariablesAtStart,
+    /// What the user has to know about the UEFI variables if the VM gets those of its saved data
+    /// instead of those of the store.
+    pub replaced: Option<ReplacedVariables>,
 }
 
 /// Applies the tables of S-R4 and S-A7. `record` is the one that is stored.
@@ -425,7 +452,7 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
         None => !must_accept.any(),
     };
     if !agreed {
-        return Err(Refusal::Problems(report));
+        return Err(Refusal::Problems(Box::new(report)));
     }
     // Whoever accepted the mismatch has not seen what would be lost.
     if let Some(store) = &request.variables
@@ -443,6 +470,7 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
         contents: Contents {
             owner: owner.clone(),
             generations: found.clone(),
+            variables_chosen: false,
             usage: Usage::InUse,
             generation_id: if generation_id_changed {
                 request.new_generation_id
@@ -455,6 +483,7 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
         generation_id_changed,
         problems,
         variables: variables::at_start(record, request, claims_variables),
+        replaced: variables::replaced(record, request, claims_variables),
     })
 }
 
@@ -481,6 +510,7 @@ fn create(request: &StartRequest) -> Result<Start, Refusal> {
         contents: Contents {
             owner,
             generations: request.found.clone(),
+            variables_chosen: false,
             usage: Usage::InUse,
             generation_id: request.new_generation_id,
             rollback: None,
@@ -489,6 +519,7 @@ fn create(request: &StartRequest) -> Result<Start, Refusal> {
         generation_id_changed: true,
         problems: Problems::default(),
         variables,
+        replaced: None,
     })
 }
 
@@ -513,6 +544,15 @@ fn compare(
             Some(_) => Comparison::RolledBack,
         });
     };
+    // Without this, the store of another VM could look like a newer state of this one.
+    if let Some(recorded) = recorded
+        && recorded.store != found.store
+    {
+        return Err(Refusal::OtherStore {
+            recorded: recorded.clone(),
+            found: found.clone(),
+        });
+    }
     let order = recorded
         .as_ref()
         .map_or(Ordering::Greater, |r| found.number.cmp(&r.number));
@@ -522,7 +562,7 @@ fn compare(
         Ordering::Equal => Comparison::RolledBack,
         Ordering::Greater if found.number.owner == owner.number => Comparison::Newer,
         // A former owner wrote it when it was not allowed to any more, or a later one did.
-        Ordering::Greater => return Err(Refusal::ForeignGeneration(found.number)),
+        Ordering::Greater => return Err(Refusal::ForeignGeneration(found.clone())),
     })
 }
 
@@ -783,7 +823,8 @@ impl Prepared {
     /// the VM keeps its variables, also if they are [`VariablesAtStart::AsFound`].
     ///
     /// This does not trust whoever has prepared them: a new generation has to come after those of the
-    /// record and of the store, and belong to the owner of the record.
+    /// record and of the store, and belong to the owner of the record. It is in the store that was found,
+    /// and a store that was empty is another one than that of the record.
     pub fn set_variables(&mut self, prepared: Generation) -> Result<(), Refusal> {
         let contents = &mut self.start.contents;
         let found = &contents.generations.variables;
@@ -794,12 +835,17 @@ impl Prepared {
             VariablesAtStart::AsFound => found.as_ref() == Some(&prepared),
             VariablesAtStart::New => {
                 let mut earlier = found.iter().chain(recorded);
-                prepared.number.owner == contents.owner.number
+                let is_in_store = match found {
+                    Some(found) => prepared.store == found.store,
+                    None => recorded.is_none_or(|recorded| prepared.store != recorded.store),
+                };
+                is_in_store
+                    && prepared.number.owner == contents.owner.number
                     && earlier.all(|earlier| earlier.number < prepared.number)
             }
         };
         if !is_right || self.has_variables {
-            return Err(Refusal::WrongVariables(prepared.number));
+            return Err(Refusal::WrongVariables(prepared));
         }
         contents.generations.variables = Some(prepared);
         self.has_variables = true;
@@ -1002,6 +1048,7 @@ fn record_stop(
         }
         // A rollback that somebody registered in the meantime stays.
         contents.generations = generations.clone();
+        contents.variables_chosen = false;
         contents.usage = Usage::Stopped;
         contents.saved_state = saved_state;
         Ok(())
