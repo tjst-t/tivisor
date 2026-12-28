@@ -43,7 +43,7 @@ The guest only shows messages if the command line of the kernel contains `consol
 | Exit code | Meaning |
 |---|---|
 | 0 | The guest turned the power off, also after a signal has asked it to do that (see below), or `tivisor terminate` ended the VM |
-| 1 | The VM could not start, for example because a file is not a kernel. For `tivisor restore`, see [below](save-restore.md#restoring-a-saved-vm) |
+| 1 | The VM could not start, for example because a file is not a kernel. For `tivisor restore`, see [its page](save-restore.md#restoring-a-saved-vm) |
 | 2 | The command line of `tivisor` is wrong |
 | 3 | The VM started, but could not continue. Also if a thread of a vCPU or the main thread panicked, which is a defect of `tivisor` itself |
 | 5 | `tivisor terminate` ended the VM during a save, after a save that has failed, or while a write to a disk still waited (`--write-errors pause`). The newest state of the guest can then be lost. After a failed save, this only counts until a save has succeeded, `tivisor resume` has succeeded or the VM was reset |

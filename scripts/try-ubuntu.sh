@@ -238,6 +238,12 @@ fetch_alone() {
     mv "$downloads/partial" "$downloads/$1"
 }
 
+# What a VM with --direct needs.
+fetch_kernel() {
+    fetch "$name-vmlinuz-generic" "$kernel_sum" "$url/unpacked/$name-vmlinuz-generic"
+    fetch "$name-initrd-generic" "$initramfs_sum" "$url/unpacked/$name-initrd-generic"
+}
+
 # Creates the keys, the password, the configuration for cloud-init and the disk, in the current
 # directory.
 create() {
@@ -357,10 +363,7 @@ To give up what was in its memory, and start from its disk: rm -r $(quoted saved
     refuse_saving
     put_aside restored failed-restore
     tell_aside
-    if [ "$1" = direct ]; then
-        fetch "$name-vmlinuz-generic" "$kernel_sum" "$url/unpacked/$name-vmlinuz-generic"
-        fetch "$name-initrd-generic" "$initramfs_sum" "$url/unpacked/$name-initrd-generic"
-    fi
+    [ "$1" != direct ] || fetch_kernel
     [ -f disk.raw ] || create
     # `restore` needs the same.
     echo "$1" >boot
@@ -373,11 +376,29 @@ restore() {
     prepare
     [ -e saved ] || refuse_saving
     [ -e saved ] || fail "there is no saved VM. Run: scripts/try-ubuntu.sh start"
+    # Before anything changes, so that the saved data stay as they are if this fails.
+    boot=$(cat boot 2>/dev/null) || :
+    case $boot in
+    uefi) ;;
+    # The files can be deleted, because they are only downloads. If they are there, they stay as they
+    # are: this script can have a newer release than the one that has started the VM.
+    direct)
+        { [ -f "$downloads/$name-vmlinuz-generic" ] && [ -f "$downloads/$name-initrd-generic" ]; } ||
+            fetch_kernel
+        ;;
+    *)
+        fail "the file $directory/boot is missing or damaged. It says how the saved VM was started.
+The saved VM is still there. If you started it with --direct: echo direct >$(quoted boot)
+Otherwise: echo uefi >$(quoted boot)
+Then run this again. If you chose the wrong one, the VM is not restored and its saved data stay as
+they are. Then try the other one"
+        ;;
+    esac
     put_aside restored failed-restore
     tell_aside
     echo "Restoring the VM. To log in, run this in another terminal: scripts/try-ubuntu.sh ssh"
     # The saved VM has the number of vCPUs and the RAM.
-    launch restore "$(cat boot)" 0 0
+    launch restore "$boot" 0 0
 }
 
 # Fails if a save was interrupted or has failed, and has left files. They are perhaps the only copy

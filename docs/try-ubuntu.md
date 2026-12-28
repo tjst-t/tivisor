@@ -1,5 +1,7 @@
 # Trying TiVisor with Ubuntu
 
+The commands on this page that begin with `tivisor` need it in the `PATH`, see [the README](../README.md#get-tivisor). The scripts find it themselves.
+
 `scripts/try-ubuntu.sh` runs the official cloud image of Ubuntu 24.04 with TiVisor, and connects to it with SSH or at its serial console. The VM starts UEFI firmware, which starts the boot loader and the kernel on the disk, as on a real machine. Use it to try TiVisor, not for guests that you do not trust or for data that you cannot lose: TiVisor is new, and so is the isolation of its process from the host.
 
 ## Start

@@ -94,7 +94,7 @@ trap 'exit 143' TERM
 files=$work/$name
 mkdir "$files" "$files/bin"
 git archive --output "$work/source.tar" "$commit" README.md CHANGELOG.md LICENSE NOTICE \
-    docs/spec docs/plan ':(glob)docs/*.md' examples scripts/build-firmware.sh scripts/try-ubuntu.sh
+    docs/spec ':(glob)docs/*.md' examples scripts/build-firmware.sh scripts/try-ubuntu.sh
 tar -x -C "$files" -f "$work/source.tar"
 cp "$program" "$files/bin/tivisor"
 

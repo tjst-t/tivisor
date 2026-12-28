@@ -11,7 +11,8 @@ tivisor restore saved-vm --disk disk.raw        # the same disks and network int
 
 - Do not start the VM from its disks between the two commands, and do not change the disks.
 - If `tivisor save` does not end with 0, read its message. It says what to do. The details are below.
-- **Restore the same data only once.** Restore it again only if `tivisor restore` has ended with 1 or 2.
+- Wait until the process of the saved VM (`tivisor run`) has ended too, before you restore it.
+- **Restore the same data only once.** Try again only if every earlier attempt with these data has ended with 1 or 2. After any other end, do not use them again, even if a later attempt ends with 1. The only exception needs an ownership record, and is at the end of this page.
 - An [ownership record](#preventing-that-a-vm-runs-twice) finds most mistakes with this. The [units for systemd](systemd.md) do these steps for you.
 
 ## Saving a VM

@@ -43,7 +43,8 @@ options="-D SECURE_BOOT_ENABLE=TRUE -D NETWORK_ISCSI_ENABLE=FALSE \
     --pcd gEfiMdeModulePkgTokenSpaceGuid.PcdConOutRow=25"
 size=4194304
 
-# The result with these tools.
+# The result with these tools. After every change that can change the image, also in the commands
+# below, set the new one: `record` uses it to notice images of older versions of this script.
 expected=9845251ca7f2418f3162b6e4d5885e17214c364669ce13d663ef92476bb583a9
 expected_tools="\
 gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
@@ -109,10 +110,11 @@ clean() {
 }
 clean
 # With other tools, the image is not the expected one. So this file tells which source, options and
-# result the last build had.
+# result the last build had, and the expected image of the script that built it.
 record() {
     echo "$commit"
     echo "$options"
+    echo "$expected"
     sha256sum <"$target/OVMF.fd"
 }
 if is_expected "$target/OVMF.fd" ||

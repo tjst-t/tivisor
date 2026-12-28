@@ -89,7 +89,7 @@ tivisor check
 
 The goal is a small VMM for IaaS that also supports Windows Server, Windows 11 with Secure Boot and TPM 2.0, and existing BIOS images. To keep it small, there will be no emulation of SMM, and UEFI variables will be managed outside the guest.
 
-The design comes from studying what existing VMMs do, and implementing only the essential parts again. No code is copied from them. The [specification](docs/spec/) and the [plan](docs/plan/index.html) are in Japanese:
+The design comes from studying what existing VMMs do, and implementing only the essential parts again. No code is copied from them. The [specification](docs/spec/) and the [plan](https://github.com/tjst-t/tivisor/blob/main/docs/plan/index.html) are in Japanese:
 
 | Area | Documents |
 |---|---|

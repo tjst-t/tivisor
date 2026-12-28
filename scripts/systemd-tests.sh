@@ -7,7 +7,7 @@
 #
 # The "host" is a VM with Debian 13 (Linux 6.12, systemd 257), so nothing changes on this host, and
 # this needs no privileges. TiVisor runs in that VM, which needs nested virtualization. The VM has
-# no network. It needs 8 GiB of memory, at most 5 GiB below .tmp/, about 20 minutes, a download of 420 MB
+# no network. It needs 8 GiB of memory, at most 5 GiB below .tmp/, about 25 minutes, a download of 420 MB
 # the first time, scripts/fetch-test-kernel.sh, scripts/build-firmware.sh, and QEMU. The script does
 # not start if other tools are missing.
 #

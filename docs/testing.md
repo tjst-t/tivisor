@@ -4,7 +4,7 @@ This page is for developers. The tests need the source, not only a release archi
 
 ## Before a release
 
-Run all of these with the commit of the release, and keep the results. The program must be the one of the archive, so the first line builds that and tests it. The times are from a host with 72 threads that also had other work.
+Run all of these with the commit of the release, and keep the results. The program must be the one of the archive, so `scripts/build-release.sh --test` builds that and tests it. The times are from a host with 72 threads that also had other work.
 
 | Command | What it covers | Time | Needs |
 |---|---|---|---|
@@ -65,7 +65,7 @@ Another script uses Ubuntu only through the serial console: the boot menu, the l
 scripts/console-tests.py       # needs tmux, python3, and what scripts/try-ubuntu.sh needs, but no sudo
 ```
 
-The [units for systemd](systemd.md) are tested in a VM with Debian 13, so the host does not change. This takes about 20 minutes, and downloads 420 MB the first time:
+The [units for systemd](systemd.md) are tested in a VM with Debian 13, so the host does not change. This takes about 25 minutes, and downloads 420 MB the first time:
 
 ```sh
 scripts/systemd-tests.sh       # needs nested virtualization, QEMU, 8 GiB of memory, and 5 GiB in .tmp/
@@ -86,4 +86,4 @@ TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel
 
 This needs nested virtualization, QEMU, and 32 GiB of memory by default. The script lists what else it needs, and does not change the host. The KVM of the host is still involved, so this does not replace a test on a physical host.
 
-Tests that only measure run if `TIVISOR_MEASURE` is set. See [`measure.rs`](../crates/tivisor/tests/common/measure.rs).
+Tests that only measure run if `TIVISOR_MEASURE` is set. See [`measure.rs`](https://github.com/tjst-t/tivisor/blob/main/crates/tivisor/tests/common/measure.rs).
