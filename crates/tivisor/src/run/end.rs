@@ -405,16 +405,22 @@ impl Interruption {
     }
 
     /// The saved data to which the disks of the VM still fit after its end, and others that the record
-    /// can still have.
+    /// can still have. A VM that has never continued can be saved too.
     pub(super) fn data_for_disks(&self) -> (Option<LastState>, Option<Others>) {
         let Some(machine) = &self.machine else {
             return (None, None);
         };
-        if machine.has_continued() {
-            return (self.last_state(machine).map(LastState::Saved), None);
+        let has_continued = machine.has_continued();
+        if self.is_restored && !has_continued {
+            let others = self.if_not_run.and_then(IfNotRun::others);
+            return (Some(LastState::Given), others);
         }
-        let given = self.is_restored.then_some(LastState::Given);
-        (given, self.if_not_run.and_then(IfNotRun::others))
+        let saved = self.last_state(machine).map(LastState::Saved);
+        // The record had others before the VM was in use, so not after a save.
+        let others = self
+            .if_not_run
+            .filter(|_| saved.is_none() && !has_continued);
+        (saved, others.and_then(IfNotRun::others))
     }
 
     /// After an error: whether it is certain that the VM has done nothing at all. If a guest or a

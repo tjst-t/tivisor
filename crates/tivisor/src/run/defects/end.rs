@@ -408,6 +408,10 @@ fn process_that_ends() {
         "BeforeDevicesWithDisk" => Some(&WAITS_BEFORE_DEVICES),
         "InDevice" | "InDeviceWithDisk" => Some(&WAITS_IN_DEVICE),
         "BeginsPaused" | "RestoredAndWaits" => Some(&BEGINS_PAUSED),
+        "BeginsPausedAndEnding" => {
+            BEGINS_PAUSED.store(true, Ordering::SeqCst);
+            Some(&STOP_BEFORE_REPORT)
+        }
         "DiskWaits" | "RunningAndDiskWaits" => Some(&DISK_WAITS),
         "DiskWasReset" | "RunningAndDiskWasReset" => Some(&DISK_WAS_RESET),
         "DiskTries" | "RunningAndDiskTries" => Some(&DISK_TRIES),
@@ -770,6 +774,8 @@ enum Moment {
     RunningAndDiskTries,
     /// The VM waits for somebody who resumes it for the first time. There is such a disk.
     BeginsPaused,
+    /// The same, but the main thread stops as with [`Moment::Ending`].
+    BeginsPausedAndEnding,
     /// A vCPU does not answer, so a pause waits for it. There is such a disk.
     Pausing,
     /// The paused VM is reset, and a resume waits for the next one. There is such a disk.
@@ -860,6 +866,7 @@ impl Moment {
                 | DiskTries
                 | RunningAndDiskTries
                 | BeginsPaused
+                | BeginsPausedAndEnding
                 | RestoredAndWaits
                 | Pausing
                 | Resuming
@@ -895,12 +902,12 @@ enum Step {
     CannotRun,
 }
 use Moment::{
-    BeforeDevicesWithDisk, BeginsPaused, Creating, CreatingAndMainIsFirst, Decided, DiskTries,
-    DiskWaits, DiskWasReset, Ending, EndingAndDiskWaits, EndingAndMainIsFirst, Failed,
-    FailedForASecond, InDevice, InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared,
-    PreparedWithDisk, ResetWithDisk, Resetting, Restored, RestoredAndEnding, RestoredAndFailed,
-    RestoredAndWaits, Resuming, Running, RunningAndDiskTries, RunningAndDiskWaits,
-    RunningAndDiskWasReset, RunningUntilAsked, RunningWithDisk, SaveHangs,
+    BeforeDevicesWithDisk, BeginsPaused, BeginsPausedAndEnding, Creating, CreatingAndMainIsFirst,
+    Decided, DiskTries, DiskWaits, DiskWasReset, Ending, EndingAndDiskWaits, EndingAndMainIsFirst,
+    Failed, FailedForASecond, InDevice, InDeviceWithDisk, Paused, PausedWithDisk, Pausing,
+    Prepared, PreparedWithDisk, ResetWithDisk, Resetting, Restored, RestoredAndEnding,
+    RestoredAndFailed, RestoredAndWaits, Resuming, Running, RunningAndDiskTries,
+    RunningAndDiskWaits, RunningAndDiskWasReset, RunningUntilAsked, RunningWithDisk, SaveHangs,
     SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, StoppingForSave, TooLate,
     TooLateAndMainStops, TurnedOff,
 };
@@ -1307,6 +1314,19 @@ const CASES: &[Case] = &[
         5,
         "main",
         &[WAITS_FOR_RESUME, NOT_SAVED, BY_API, AFTER_FAILURE],
+    ),
+    // Its disks fit to what was saved, although it has never continued.
+    case(
+        BeginsPausedAndEnding,
+        Waits,
+        &[
+            Save("succeeded"),
+            Signal(TERM, Some(ENDED)),
+            Signal(INT, None),
+        ],
+        143,
+        "signals",
+        &[WAITS_FOR_RESUME, BY_TERM],
     ),
     case(
         BeginsPaused,
@@ -2249,7 +2269,11 @@ impl Case {
         self.moment.save_hangs()
             || matches!(
                 self.moment,
-                Ending | EndingAndDiskWaits | RestoredAndEnding | TooLateAndMainStops
+                Ending
+                    | BeginsPausedAndEnding
+                    | EndingAndDiskWaits
+                    | RestoredAndEnding
+                    | TooLateAndMainStops
             )
             || matches!(
                 self.guest,
@@ -2433,8 +2457,9 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
             wait_for_mark()
         }
         (RunningWithDisk | RunningAndDiskWaits | RunningUntilAsked, _) => wait_for_guest(&socket),
-        (BeginsPaused, _) => {
+        (BeginsPaused | BeginsPausedAndEnding, _) => {
             wait_for_status(&socket, r#""state":"paused","pause_reasons":["operator"]"#);
+            must_stop = moment == BeginsPausedAndEnding;
         }
         (RestoredAndWaits, _) => {
             wait_for_status(&socket, r#""state":"prepared","pause"#);

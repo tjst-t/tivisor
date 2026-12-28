@@ -109,7 +109,8 @@ pub(super) enum IfNotRun {
 }
 
 /// Saved data that this process was not given. Only the user knows whether the disks fit to them: they
-/// can also have forgotten to set the disks back, and then these are the only ones that do.
+/// can also have forgotten to set the disks back, and then these are the only ones that do. The disks
+/// can be right without that: with a copy from the moment of the save, nobody sets anything back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Others {
     id: SavedId,
@@ -134,20 +135,24 @@ impl Others {
     /// What is true whatever the record says.
     fn advice(self) -> String {
         let Self { id, is_restore } = self;
-        let (moment, if_not) = match is_restore {
+        let (condition, otherwise) = match is_restore {
             true => (
-                " to the moment of the saved data that this tivisor restore was given",
+                "are from the moment of the saved data that this tivisor restore was given, because you \
+                 have set them back or use a copy from that moment",
                 format!(
                     "the saved data that it was given do not fit to these disks, and those with the ID \
                      {id} may fit"
                 ),
             ),
-            false => ("", "they may still fit".into()),
+            false => (
+                "are from an earlier moment, because you have set them back or use an earlier copy",
+                "they may still fit".into(),
+            ),
         };
         format!(
-            "If you have set the disks back{moment}, do not use the saved data with the ID {id} with \
-             these disks, even if --ownership-claim continues accepts them. If you have not, {if_not}. \
-             With the wrong disks, the file systems of the guest can be destroyed"
+            "If the disks {condition}, do not use the saved data with the ID {id} with these disks, even \
+             if --ownership-claim continues accepts them. Otherwise, {otherwise}. With the wrong disks, \
+             the file systems of the guest can be destroyed"
         )
     }
 }
@@ -1148,20 +1153,20 @@ mod tests {
                               rolled-back is right. If all of this is so, do not use others with these \
                               disks, even if --ownership-claim continues accepts them";
 
-    /// The user can have set the disks back or not, and learns what is right in both cases.
+    /// The disks can be from the right moment or not, and the user learns what to do in both cases.
     fn if_set_back(id: SavedId, is_restore: bool) -> String {
         match is_restore {
             true => format!(
-                "If you have set the disks back to the moment of the saved data that this tivisor restore \
-                 was given, do not use the saved data with the ID {id} with these disks, even if \
-                 --ownership-claim continues accepts them. If you have not, the saved data that it was \
-                 given do not fit to these disks, and those with the ID {id} may fit. With the wrong \
+                "If the disks are from the moment of the saved data that this tivisor restore was given, \
+                 because you have set them back or use a copy from that moment, do not use the saved \
+                 data with the ID {id} with these disks, even if --ownership-claim continues accepts \
+                 them. Otherwise, the saved data that it was given do not fit to these disks, and those with the ID {id} may fit. With the wrong \
                  disks, the file systems of the guest can be destroyed"
             ),
             false => format!(
-                "If you have set the disks back, do not use the saved data with the ID {id} with these \
-                 disks, even if --ownership-claim continues accepts them. If you have not, they may still \
-                 fit. With the wrong disks, the file systems of the guest can be destroyed"
+                "If the disks are from an earlier moment, because you have set them back or use an \
+                 earlier copy, do not use the saved data with the ID {id} with these disks, even if \
+                 --ownership-claim continues accepts them. Otherwise, they may still fit. With the wrong disks, the file systems of the guest can be destroyed"
             ),
         }
     }
@@ -1228,7 +1233,7 @@ mod tests {
                 );
                 let count = text.matches(&expected).count();
                 assert_eq!(count, usize::from(is_told), "{how}: {text}");
-                let count = text.matches("If you have set the disks back").count();
+                let count = text.matches("If the disks are from").count();
                 assert_eq!(count, usize::from(is_told), "{how}: {text}");
                 assert!(!text.contains(STILL_USABLE), "{how}: {text}");
                 assert_eq!(vm.contents() == before, how != "ran");

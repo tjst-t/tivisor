@@ -736,10 +736,13 @@ fn a_restored_vm_that_waits_can_be_restored_again() {
         SavedState::read_from_file(&state).unwrap().id
     });
     assert_eq!(vm.record().saved_state, Some(ids[1]), "{errors}");
-    let warning = format!(
-        "had the saved data with the ID {} as the last ones. If you have set the disks back",
-        ids[1]
-    );
+    let warning = |moment| {
+        let last = ids[1];
+        format!(
+            "had the saved data with the ID {last} as the last ones. If the disks are from {moment}"
+        )
+    };
+    let other = warning("the moment of the saved data that this tivisor restore was given");
     let kernel = fs::read(vm.path("kernel")).unwrap();
     for name in ["saved", "newer"] {
         let mut command = vm.restore(name, "rolled-back");
@@ -749,11 +752,11 @@ fn a_restored_vm_that_waits_can_be_restored_again() {
         process.signal(libc::SIGTERM);
         let (code, _, errors) = process.wait();
         assert_eq!(code, Some(143), "{errors}");
-        assert_eq!(errors.contains(&warning), name == "saved", "{errors}");
+        assert_eq!(errors.contains(&other), name == "saved", "{errors}");
         // The kernel is only looked at after the record.
         fs::write(vm.path("kernel"), b"").unwrap();
         let errors = vm.is_refused(vm.restore(name, "rolled-back"), &["is empty"]);
-        assert_eq!(errors.contains(&warning), name == "saved", "{errors}");
+        assert_eq!(errors.contains(&other), name == "saved", "{errors}");
         fs::write(vm.path("kernel"), &kernel).unwrap();
         assert_eq!(vm.record().saved_state, Some(ids[1]));
     }
@@ -765,7 +768,7 @@ fn a_restored_vm_that_waits_can_be_restored_again() {
     process.signal(libc::SIGTERM);
     let (code, _, errors) = process.wait();
     assert_eq!(code, Some(143), "{errors}");
-    assert!(errors.contains(&warning), "{errors}");
+    assert!(errors.contains(&warning("an earlier moment")), "{errors}");
     assert_eq!(vm.record().saved_state, Some(ids[1]));
 }
 
