@@ -11,6 +11,7 @@ import pty
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import textwrap
@@ -1626,6 +1627,42 @@ def guide():
     must("fstrim", "/")
 
 
+def copy_device():
+    """The copy of a block device in docs/systemd.md, and the way back."""
+    page = (SOURCE / "systemd.md").read_text()
+    name = Path(BLOCK).name
+    copies = VMS / "copies-block"
+
+    def command(start):
+        [found] = re.findall(f"`({re.escape(start)}[^`]*)`", page)
+        return found.replace("vm1", "block").replace("NAME", name)
+
+    def only_device(text):
+        """The VM has no other disk, so this replaces the second command."""
+        lines = text.splitlines()
+        [index] = [index for index, line in enumerate(lines) if " cp -P " in line]
+        lines[index] = "    " + command("sudo cp -L ")
+        return "\n".join(lines)
+
+    def is_same():
+        return run("cmp", BLOCK, str(copies / name)).returncode == 0
+
+    code, text = follow(block, COPY, only_device)
+    check("the copy of a block device is a normal file with its name", code == 0
+          and [path.name for path in copies.iterdir()] == [name]
+          and stat.S_ISREG((copies / name).lstat().st_mode) and is_same(), text)
+    must("dd", "if=/dev/urandom", f"of={BLOCK}", "bs=1M", "count=4", "conv=notrunc,fsync", "status=none")
+    check("the device has changed", not is_same())
+    code, text = Shell(HOME).run(command("sudo dd if="))
+    check("and gets the content of the copy again", code == 0 and is_same()
+          and stat.S_ISBLK(os.stat(BLOCK).st_mode), text)
+    result = start(block.unit)
+    check("the VM starts from it", result.returncode == 0 and block.runs_on(400), result.stderr,
+          block.why())
+    must("systemctl", "stop", block.unit)
+    shutil.rmtree(copies)
+
+
 def others():
     say("== the disk of a VM is a block device")
     block.create(
@@ -1671,6 +1708,7 @@ def others():
     time.sleep(20)
     must("systemctl", "stop", block.unit)
     check("it ends normally", block.end() == GOOD, block.end(), block.why())
+    copy_device()
 
     say("== the output of the guest in a journal of its own")
     small.record("StandardOutput=journal\nLogNamespace=tivisor-%i")
