@@ -66,16 +66,24 @@ fn stubborn_machine() -> (Machine, Receiver<Arc<GuestMemory>>) {
     (machine, memory)
 }
 
+/// Runs the machine on another thread, and returns both. Whoever waits for them with a limit fails if
+/// the machine waits forever for somebody who resets it, instead of blocking all tests.
+fn run(mut machine: Machine) -> Receiver<(Machine, Result<End, MachineError>)> {
+    let (sender, receiver) = channel();
+    thread::spawn(move || {
+        let result = machine.run();
+        let _ = sender.send((machine, result));
+    });
+    receiver
+}
+
 /// A vCPU that does not end in time can still write to the clock.
 #[test]
 fn the_battery_is_kept_when_the_last_vcpu_has_ended() {
-    let (mut machine, memory) = stubborn_machine();
+    let (machine, memory) = stubborn_machine();
     let handle = machine.handle();
-    let thread = thread::spawn(move || {
-        let result = machine.run();
-        (machine, result)
-    });
-    let memory = memory.recv().unwrap();
+    let ended = run(machine);
+    let memory = memory.recv_timeout(TIMEOUT).unwrap();
     let start = Instant::now();
     let mut runs = [0];
     while runs == [0] {
@@ -84,7 +92,7 @@ fn the_battery_is_kept_when_the_last_vcpu_has_ended() {
         memory.read(RUNS, &mut runs).unwrap();
     }
     handle.end();
-    let (mut machine, result) = thread.join().unwrap();
+    let (mut machine, result) = ended.recv_timeout(TIMEOUT).unwrap();
     let error = result.unwrap_err();
     assert!(matches!(error, MachineError::NotEnded(_)), "{error}");
     memory.write(FLAG, &[1]).unwrap();
@@ -139,7 +147,9 @@ fn attempts_fail_because_of_io(failure_timeout: Duration) {
         let result = machine.wait_until_unused(Duration::ZERO);
         assert!(is_io(result.unwrap_err()));
         assert!(events.try_recv().is_err());
-        let error = machine.run().unwrap_err();
+        let result;
+        (machine, result) = run(machine).recv_timeout(TIMEOUT).unwrap();
+        let error = result.unwrap_err();
         assert!(error.to_string().contains("PCI slots [5]"), "{error}");
         assert!(is_io(error));
         let event = Event::IoNotFinished { slot: SLOT.into() };

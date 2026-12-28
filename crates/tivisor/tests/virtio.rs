@@ -47,7 +47,8 @@ use remote::{Output, Remote, TIMEOUT};
 /// How often the program attaches the driver again.
 const REPEATS: usize = 20;
 
-/// The vCPU that gets the interrupts of the first device. Linux chooses it.
+/// The vCPU that gets the interrupts of the first device. Linux chooses it. The program removes the
+/// driver on it.
 const INTERRUPTED_CPU: u32 = 1;
 
 // Loads the driver and reads random numbers. Then it removes the driver from the first
@@ -62,7 +63,7 @@ const INTERRUPTED_CPU: u32 = 1;
 // When Linux removes a driver, interrupts that the device has sent before its reset can still be
 // on their way to a vCPU. The program removes the driver on the vCPU that gets them, so that they
 // arrive before Linux frees the vector. It does the rest on the other vCPU. The test checks the
-// destination.
+// destination, and which vCPU resets the device.
 //
 // An interrupt that the device sends after its reset is an error. This test finds it only if
 // several arrive, because Linux ignores the first one. `no_interrupt_follows_a_reset` in the
@@ -112,7 +113,7 @@ machine_code!(
     "jz 11f",
     "call 2f",
     "jmp 10b",
-    "11: mov ebx, 20", // REPEATS
+    "11: mov ebx, {repeats}",
     "12: lea rdx, [rip + 37f]",
     "call 8f",
     "lea rdi, [rip + 29f]",
@@ -246,8 +247,11 @@ machine_code!(
     "35: .asciz \"/sys/class/misc/hw_random/rng_current\"",
     "36: .ascii \"virtio_rng.0\"",
     ".balign 8",
-    "37: .quad 2", // INTERRUPTED_CPU
-    "38: .quad 1",
+    "37: .quad {interrupted}",
+    "38: .quad {other}";
+    repeats = REPEATS,
+    interrupted = 1 << INTERRUPTED_CPU,
+    other = 1 << (1 - INTERRUPTED_CPU),
 );
 
 /// What the test counts for a device, over all VMs.
@@ -257,8 +261,9 @@ struct Counts {
     /// Notifications that reached the VMM because KVM did not take them.
     notifications: AtomicU32,
     lost_messages: AtomicU64,
-    /// The APIC IDs that got the interrupts of the queue when the driver stopped the device.
-    destinations: Mutex<Vec<u32>>,
+    /// For each time when the driver stopped the device, the APIC ID that got the interrupts of the
+    /// queue, and the thread of the vCPU that did it.
+    resets: Mutex<Vec<(u32, String)>>,
 }
 
 /// Watches what reaches a device.
@@ -283,9 +288,9 @@ impl Watched {
         result
     }
 
-    /// Notes where the interrupts of the queue go, if this write is the reset of a device that
-    /// the driver uses.
-    fn note_destination(&self, bar: u8, offset: u64, data: &[u8]) {
+    /// Notes where the interrupts of the queue go and which vCPU this is, if this write is the reset
+    /// of a device that the driver uses.
+    fn note_reset(&self, bar: u8, offset: u64, data: &[u8]) {
         const DEVICE_STATUS: u64 = 0x14;
         const DRIVER_OK: u8 = 4;
         /// The second vector in the table. The queue uses it.
@@ -299,7 +304,9 @@ impl Watched {
             let mut address = [0; 4];
             self.device.bar_read(bar, VECTOR, &mut address);
             let destination = u32::from_le_bytes(address) >> 12 & 0xff;
-            self.counts.destinations.lock().unwrap().push(destination);
+            let thread = std::thread::current().name().unwrap_or_default().into();
+            let mut resets = self.counts.resets.lock().unwrap();
+            resets.push((destination, thread));
         }
     }
 }
@@ -328,7 +335,7 @@ impl PciFunction for Watched {
         if (0x3000..0x4000).contains(&offset) {
             self.counts.notifications.fetch_add(1, Ordering::Relaxed);
         }
-        self.note_destination(bar, offset, data);
+        self.note_reset(bar, offset, data);
         self.device.bar_write(bar, offset, data)
     }
     fn attach_bar(
@@ -437,12 +444,10 @@ fn linux_reads_random_numbers() {
     assert_eq!(delays.count, 0, "{delays:?}");
     let text = text();
     // If this fails, the program removes the driver on the wrong vCPU.
-    let destinations = counts[0].destinations.lock().unwrap();
-    assert!(destinations.len() >= 2 * REPEATS, "{destinations:?}");
-    assert!(
-        destinations.iter().all(|&id| id == INTERRUPTED_CPU),
-        "{destinations:?}"
-    );
+    let resets = counts[0].resets.lock().unwrap();
+    assert!(resets.len() >= 2 * REPEATS, "{resets:?}");
+    let expected = (INTERRUPTED_CPU, format!("vcpu-{INTERRUPTED_CPU}"));
+    assert!(resets.iter().all(|reset| *reset == expected), "{resets:?}");
     has_no_problems(&text);
     for counts in &counts {
         // KVM took every notification, and every interrupt reached a vCPU.

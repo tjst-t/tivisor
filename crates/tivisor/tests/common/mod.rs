@@ -5,7 +5,8 @@
 /// The symbols are global, because with optimization the function can be in another object file
 /// than the code.
 macro_rules! machine_code {
-    ($name:ident, $($line:literal),+ $(,)?) => {
+    // The lines can use the values at the end as `{name}`.
+    ($name:ident, $($line:literal),+ $(,)? $(; $($value_name:ident = $value:expr),+ $(,)?)?) => {
         std::arch::global_asm!(
             ".pushsection .rodata",
             concat!(".globl tivisor_test_", stringify!($name), "_start"),
@@ -17,6 +18,7 @@ macro_rules! machine_code {
             concat!(".hidden tivisor_test_", stringify!($name), "_end"),
             concat!("tivisor_test_", stringify!($name), "_end:"),
             ".popsection",
+            $($($value_name = const $value,)+)?
         );
         fn $name() -> &'static [u8] {
             unsafe extern "C" {

@@ -616,8 +616,14 @@ pub(super) struct InUse {
 
 impl InUse {
     /// Writes how the VM has ended, and lets the lock go. If that is not possible, this returns the
-    /// lock.
-    fn end(self, end: End, deadline: Instant, messages: &Output) -> Option<Started> {
+    /// lock. `is_told` is [`Shared::is_told`].
+    fn end(
+        self,
+        end: End,
+        deadline: Instant,
+        is_told: &Mutex<bool>,
+        messages: &Output,
+    ) -> Option<Started> {
         let Self {
             path,
             store,
@@ -639,14 +645,25 @@ impl InUse {
                 ownership::finish(&store, started, &generations, saved)
             }
         };
+        // Until all messages are there, so that the other thread does not end the process before.
+        let mut is_told = is_told.lock().unwrap_or_else(PoisonError::into_inner);
+        let was_told = std::mem::replace(&mut *is_told, true);
         let Err(e) = result else {
             if let Some(text) = if_not_run.filter(|_| end == End::NotRun) {
-                text.tell(messages);
+                match was_told {
+                    // The user knows which saved data may not fit, but not that the record could be
+                    // set back after the warning.
+                    true => messages.message(STILL_USABLE),
+                    false => text.tell(messages),
+                }
             }
             return None;
         };
         // The record can be as before nevertheless.
-        let (last_state, others) = end.data_for_disks(is_restore, if_not_run);
+        let (last_state, others) = match was_told {
+            true => (None, None),
+            false => end.data_for_disks(is_restore, if_not_run),
+        };
         not_ended(&path, &e.error, last_state, others, messages);
         e.started.map(|started| *started)
     }
@@ -737,6 +754,10 @@ struct Shared {
     changed: Condvar,
     /// The directory, as soon as the VM uses the record.
     path: OnceLock<PathBuf>,
+    /// One of the two threads has told what the end of the VM means for the disks and the saved data:
+    /// the main thread with the record written or not, or the one for signals, which did not wait any
+    /// longer. The record can still be written after that. Nobody waits for anything with this lock.
+    is_told: Mutex<bool>,
 }
 
 impl Ownership {
@@ -836,7 +857,7 @@ impl Ownership {
         let Stage::Ending(Some(in_use)) = self.set(Stage::Ending(None)) else {
             unreachable!("only this thread changes the stage");
         };
-        let lock = in_use.end(end, deadline, messages);
+        let lock = in_use.end(end, deadline, &self.0.is_told, messages);
         self.set(Stage::Over { _lock: lock });
     }
 
@@ -882,7 +903,7 @@ impl Ownership {
     /// Tells the user what follows if the process ends although the main thread has not written how the
     /// VM has ended. Only if [`Self::is_in_use`] is still true after [`Self::wait`], which has then taken
     /// too long. The other arguments tell which saved data the disks still fit to, and which others the
-    /// record can still have.
+    /// record can still have. Nothing if the main thread has told how it went in the meantime.
     pub(super) fn warn_in_use(
         &self,
         last_state: Option<LastState>,
@@ -892,6 +913,11 @@ impl Ownership {
         let Some(path) = self.0.path.get() else {
             return;
         };
+        let is_told = &self.0.is_told;
+        let mut is_told = is_told.lock().unwrap_or_else(PoisonError::into_inner);
+        if std::mem::replace(&mut *is_told, true) {
+            return;
+        }
         let reason = "the process ends before the record says how the VM has ended";
         warn(path, &reason, messages);
         advise(last_state, others, messages);
@@ -1360,6 +1386,101 @@ mod tests {
                     let count = text.matches(&if_set_back(other, true)).count();
                     assert_eq!(count, 1, "{name}: {text}");
                 }
+            }
+        }
+    }
+
+    /// The thread for signals has waited long enough and has warned, and then the main thread can write
+    /// the record after all, before the process ends. The user learns once which saved data fit.
+    #[test]
+    fn a_record_that_is_written_too_late_does_not_repeat_which_saved_data_fit() {
+        let machine = Machine::new(Host::open().unwrap(), config()).unwrap();
+        let cases = [Some(true), Some(false), None]
+            .into_iter()
+            .flat_map(|others| [(others, "beginning"), (others, "ending"), (others, "never")])
+            .flat_map(|(others, late)| [(others, late, false), (others, late, true)]);
+        // Whether other saved data are the last ones, when the signal ends the process, and whether the
+        // record cannot be set back.
+        for (others, late, is_blocked) in cases {
+            let name = format!("too-late-{others:?}-{late}-{is_blocked}");
+            let given = SavedId::random().unwrap();
+            let other = SavedId::random().unwrap();
+            let (usage, claim, saved) = match others {
+                Some(true) => (
+                    Usage::Stopped,
+                    Claim::RolledBack(Rollback::ALL),
+                    Some(other),
+                ),
+                Some(false) => (Usage::Stopped, Claim::Continues, Some(given)),
+                // The warning about saved data, which only `tivisor run` has.
+                None => (Usage::InUse, Claim::Continues, None),
+            };
+            let is_restore = others.is_some();
+            let (vm, ready, reader) =
+                Vm::prepared_with(&name, usage, claim, saved, is_restore.then_some(given));
+            let before = vm.contents();
+            let mut interruption = Interruption::default();
+            interruption.ownership = vm.1.clone();
+            interruption.machine = Some(machine.handle());
+            interruption.if_not_run = ready.if_not_run;
+            interruption.is_restored = is_restore;
+            let interruption = Arc::new(Mutex::new(interruption));
+            let (shared, messages) = (Arc::clone(&interruption), vm.2.clone());
+            let ends_now = move || {
+                let mut interruption = shared.lock().unwrap();
+                interruption.cause = Some(Cause::Signal(libc::SIGTERM));
+                assert!(interruption.signal(libc::SIGINT, &messages));
+                drop(interruption);
+                end::warn_about_record(&shared, &messages);
+            };
+            if late == "beginning" {
+                HOOK.set(Some((Moment::Begins, Box::new(ends_now.clone()))));
+            }
+            let ready = Mutex::new(Some(ready));
+            end::begin_record(&interruption, &ready, &vm.2).unwrap();
+            vm.is(Usage::InUse, true);
+            if is_blocked {
+                vm.block();
+            }
+            let wait = |_| {
+                if late == "ending" {
+                    ends_now();
+                }
+                Ok(())
+            };
+            vm.1.end(wait, || End::NotRun, &vm.2);
+            // Nothing follows if the main thread was first.
+            vm.1.warn_in_use(Some(LastState::Given), None, &vm.2);
+            vm.2.message("the end");
+            let text = vm.messages(reader);
+            if is_blocked {
+                vm.is(Usage::InUse, true);
+            } else {
+                assert_eq!(vm.contents(), before);
+            }
+
+            let is_late = late != "never";
+            let count = |part: &str| text.matches(part).count();
+            let is_other = others == Some(true);
+            let told = count(&if_set_back(other, true));
+            assert_eq!(told, usize::from(is_other), "{name}: {text}");
+            let fits = is_restore && (is_late || is_blocked);
+            let expected = fits.then_some(LastState::Given);
+            assert!(is_advised(&text, expected, is_other), "{name}: {text}");
+            // Each thread tells what it knows about the record itself.
+            let warnings = usize::from(is_late) + usize::from(is_blocked);
+            assert_eq!(count(IN_USE), warnings, "{name}: {text}");
+            let is_set_back = !is_blocked && others != Some(false);
+            let is_usable = is_set_back && (is_late || !is_other);
+            assert_eq!(
+                count(STILL_USABLE),
+                usize::from(is_usable),
+                "{name}: {text}"
+            );
+            if let Some(position) = text.find(STILL_USABLE)
+                && is_late
+            {
+                assert!(text.find(IN_USE).unwrap() < position, "{name}: {text}");
             }
         }
     }
