@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tivisor", "crates/tivisor-common"]
+members = ["crates/tivisor", "crates/tivisor-common", "crates/tivisor-variables"]
 
 [workspace.package]
 version = "0.1.0"

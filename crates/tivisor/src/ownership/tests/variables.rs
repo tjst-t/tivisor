@@ -671,12 +671,12 @@ fn a_generation_and_a_revision_have_one_text() {
 mod with_files {
     use super::super::files::TestDirectory;
     use super::super::stores::{Event, Script};
-    use super::super::variable_files::Files;
+    use super::super::variable_files::variable_world::{Model, Store};
     use super::*;
 
     struct Vm {
         directory: TestDirectory,
-        files: Files,
+        files: Model,
     }
 
     impl Vm {
@@ -686,7 +686,7 @@ mod with_files {
             let contents = Contents::of_new_vm(host("here"), OLD_ID, Some(first.clone()));
             let record = Record::new(contents).unwrap();
             directory.store().replace(None, &record).unwrap();
-            let mut files = Files::new(first.store);
+            let mut files = Model::new(first.store);
             match is_used {
                 true => files.valid.push(first),
                 false => files.prepared.push(first),
@@ -709,7 +709,7 @@ mod with_files {
                 VariablesAtStart::AsFound => found.unwrap(),
                 VariablesAtStart::New => {
                     let content = found.unwrap().hash[1];
-                    self.files.prepare(&record, content)
+                    self.files.prepare(&record, Some(content)).unwrap()
                 }
                 VariablesAtStart::NotKept => panic!("it has variables"),
             };
@@ -773,7 +773,7 @@ mod with_files {
                 let old = vm.files.valid.last().unwrap().clone();
                 let changed = {
                     let record = vm.record();
-                    vm.files.prepare(record.contents(), 77)
+                    vm.files.prepare(record.contents(), Some(77)).unwrap()
                 };
                 vm.choose(&changed, false).unwrap();
                 let copy = vm.files.clone();
@@ -867,7 +867,7 @@ mod with_files {
                     drop(vm.start(Claim::Continues).unwrap());
                 }
                 let new_files = vm.files.clone();
-                vm.files = Files::new(STORE);
+                vm.files = Model::new(STORE);
                 vm.files.valid.push(old.clone());
                 let everything = Claim::RolledBack(Rollback::ALL);
                 let refusal = Refusal::OtherStore {
@@ -964,7 +964,7 @@ mod with_files {
         let mut vm = Vm::new(sha256(1, 1, 10), true);
         let choice = {
             let record = vm.record();
-            vm.files.prepare(record.contents(), 77)
+            vm.files.prepare(record.contents(), Some(77)).unwrap()
         };
         vm.choose(&choice, false).unwrap();
         let chosen = vm.record();

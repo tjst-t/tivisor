@@ -21,6 +21,7 @@
 #   TEST_NAME        run only the test with this full name
 #   TEST_AS_ROOT     run the tests as root in the VM, for those that say NOT TESTED otherwise:
 #                    TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect
+#                    or TEST_NAME=tests::power_loss::stored_variables_survive_a_loss_of_power
 #   KVM_OPTIONS      parameters for the module kvm_intel in the VM, such as preemption_timer=0
 #   SHMEM_ENABLED    the setting of that name in /sys/kernel/mm/transparent_hugepage in the VM, for
 #                    example advise, which lets guest RAM have 2 MiB pages when it is first used
@@ -121,7 +122,7 @@ if [ $# -eq 0 ]; then
     profile=debug
     test_arguments=--show-output
     list_arguments=
-    cargo test --no-run -p tivisor -p tivisor-common 2>"$logs/build.log" || {
+    cargo test --no-run -p tivisor -p tivisor-common -p tivisor-variables 2>"$logs/build.log" || {
         cat "$logs/build.log" >&2
         fail "the build failed"
     }
@@ -184,9 +185,10 @@ while read -r source program; do
     *) program=$root/$program ;;
     esac
     name=$(basename "$source" .rs)
-    # Both crates have a file src/lib.rs.
+    # Each crate has a file src/lib.rs.
     case $(basename "$program") in
     tivisor_common-*) name=common-$name ;;
+    tivisor_variables-*) name=variables-$name ;;
     esac
     # shellcheck disable=SC2086 # several arguments
     (cd crates/tivisor && "$program" --list $list_arguments) >"$work/list" ||
@@ -243,6 +245,8 @@ as_user() {
     setpriv --reuid "$user" --regid "$group" --clear-groups "$@"
 }
 $b stty -F /dev/ttyS1 raw 115200
+# Tests that mount file systems only do it if this is set.
+export TIVISOR_TEST_VM=1
 # For the tests that need a full disk. A failure is a failure of those tests.
 export TIVISOR_SMALL_DIRECTORY=/small
 $b mount -t tmpfs -o "size=8m,mode=700,uid=$user,gid=$group" small /small ||
@@ -301,7 +305,7 @@ load() {
 }
 # ext4 asks for this one by its name, if the kernel does not contain it.
 [ -z "$(module_file crc32c_generic)" ] || load crc32c_generic
-for module in virtio_pci virtio_blk ext4 kvm-intel; do
+for module in virtio_pci virtio_blk ext4 kvm-intel nbd; do
     load "$module"
 done
 case ${KVM_OPTIONS-} in

@@ -12,6 +12,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `scripts/build-release.sh --test` | Builds the archive, and runs the normal tests with its program | 10 minutes | |
 | `cargo test` | The same tests with the checks of a debug build, for example for forbidden system calls | 10 minutes | |
 | `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 2 hours | 16 GiB of memory |
+| `TEST_AS_ROOT=1 TEST_NAME=tests::power_loss::stored_variables_survive_a_loss_of_power scripts/test-on-kernel.sh 6.12` | The files with UEFI variables after a simulated loss of power. No VM uses them yet | 10 minutes | Nested virtualization, QEMU |
 | `scripts/tap-tests.sh` | Network interfaces of the host | some minutes | User namespaces, or `sudo` |
 | `scripts/varlink-tests.sh` | The management API with `varlinkctl` | 1 minute | systemd 255 |
 | `scripts/uapi-tests.sh` | The definitions for device assignment, which no VM uses yet | 1 minute | A C compiler, and the headers of Linux (package `linux-libc-dev`) |
@@ -44,6 +45,7 @@ Some tests take minutes, so `cargo test` shows them as ignored. This runs all of
 ```sh
 scripts/long-tests.sh          # needs 16 GiB of available memory, and 4 GiB in /tmp
 scripts/long-tests.sh clock    # only one part, here the long tests in tests/clock.rs
+scripts/long-tests.sh variables    # the store of the UEFI variables, about 3 minutes
 ```
 
 The tests with a real tap interface are separate, because they need the permission to create one:
@@ -90,6 +92,12 @@ One test needs root to become other users. Elsewhere, it succeeds without testin
 
 ```sh
 TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel.sh 6.12
+```
+
+Another one needs root to use its own process as a disk, with the kernel module `nbd`. It keeps all requests of a real ext4, makes the disk as it can be after a loss of power at each moment, and starts from it. The size of the VM can be smaller:
+
+```sh
+TEST_CPUS=8 TEST_MEMORY_GIB=8 TEST_AS_ROOT=1 TEST_NAME=tests::power_loss::stored_variables_survive_a_loss_of_power scripts/test-on-kernel.sh 6.12
 ```
 
 This needs nested virtualization, QEMU, and 32 GiB of memory by default. The script lists what else it needs, and does not change the host. The KVM of the host is still involved, so this does not replace a test on a physical host.

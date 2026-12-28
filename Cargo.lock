@@ -59,6 +59,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tivisor-variables"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tivisor",
+ "tivisor-common",
+]
+
+[[package]]
 name = "vmm-sys-util"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -3,8 +3,8 @@
 # more on a very busy host.
 #
 # Without arguments, all of them. Otherwise only these steps, for example
-# `scripts/long-tests.sh lib clock`: "lib" (the tests in src/) and the names of the files in
-# crates/tivisor/tests/.
+# `scripts/long-tests.sh lib clock`: "lib" (the tests in src/), "variables" (the crate
+# tivisor-variables) and the names of the files in crates/tivisor/tests/.
 #
 # The end shows the exit code and the time of each step, and in how many lines its tests say that they
 # could not decide something ("no verdict"). The exit code is 1 if any step failed, but not for these.
@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.." || exit 1
 tests=crates/tivisor/tests
 
 if [ $# -eq 0 ]; then
-    set -- lib
+    set -- lib variables
     for file in "$tests"/*.rs; do
         # `scripts/tap-tests.sh` runs these.
         [ "$(basename "$file")" = tap.rs ] || set -- "$@" "$(basename "$file" .rs)"
@@ -26,7 +26,7 @@ if [ $# -eq 0 ]; then
 else
     for step in "$@"; do
         case $step in
-        lib) ;;
+        lib | variables) ;;
         *)
             [ -f "$tests/$step.rs" ] || {
                 echo "error: there is no step $step" >&2
@@ -39,15 +39,17 @@ fi
 
 # Optimized, but with the checks of a debug build. Those for overflows have a setting of their own.
 run() {
+    package=$1
+    shift
     cargo test --release --config profile.release.debug-assertions=true \
-        --config profile.release.overflow-checks=true -p tivisor "$@" -- \
+        --config profile.release.overflow-checks=true -p "$package" "$@" -- \
         --ignored --nocapture --test-threads=1 --skip host_tap --skip varlinkctl \
         --skip uapi_headers
 }
 
 # Without the checks, the tests would succeed and say less than they seem to.
 echo "=== are the checks in the build?"
-output=$(run --lib the_long_tests_check_overflows 2>&1)
+output=$(run tivisor --lib the_long_tests_check_overflows 2>&1)
 case $output in
 *"test result: ok. 1 passed"*) ;;
 *)
@@ -70,8 +72,9 @@ for step in "$@"; do
     echo 1 >"$work/code"
     {
         case $step in
-        lib) run --lib --bins ;;
-        *) run --test "$step" ;;
+        lib) run tivisor --lib --bins ;;
+        variables) run tivisor-variables --lib ;;
+        *) run tivisor --test "$step" ;;
         esac
         echo $? >"$work/code"
     } 2>&1 | tee "$work/log"

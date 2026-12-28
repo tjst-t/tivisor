@@ -1,0 +1,20 @@
+[package]
+name = "tivisor-variables"
+description = "The UEFI variables of a VM of TiVisor, in a process of their own. There is no stable interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2.192"
+tivisor-common = { path = "../tivisor-common" }
+
+[dev-dependencies]
+# Only its rules for the ownership record, for tests of both together.
+tivisor = { path = "../tivisor" }
+
+[lints.clippy]
+# Only for the tests. `lib.rs` changes it for the product.
+disallowed_methods = "allow"

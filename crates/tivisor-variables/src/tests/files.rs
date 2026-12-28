@@ -1,0 +1,432 @@
+//! Real files: who has access, strange files, the lock, and the system calls.
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tivisor_common::seccomp::Allowed;
+
+use super::vm::{Host, Record, Truth, Use, run};
+use super::*;
+use crate::directory::Files;
+
+/// Is removed with everything in it. Nobody else has access.
+pub(crate) struct TestDirectory(pub(crate) PathBuf);
+
+impl TestDirectory {
+    pub(crate) fn new() -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("tivisor-variables-{}-{count}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        Self(path)
+    }
+
+    pub(crate) fn directory(&self) -> Directory {
+        Directory::open(&self.0).unwrap()
+    }
+
+    /// A process that is started by another test can keep a copy of the lock for a moment.
+    pub(crate) fn locked(&self) -> Locked {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        Locked::lock(self.directory(), deadline).unwrap()
+    }
+
+    fn add(&self, name: &str, value: u32) -> Generation {
+        let sequence = u64::from_str_radix(&name[17..33], 16).unwrap();
+        let (generation, data) = file(number(1, sequence), value);
+        self.write(name, &data);
+        generation
+    }
+
+    fn write(&self, name: &str, data: &[u8]) {
+        fs::write(self.0.join(name), data).unwrap();
+        self.set_mode(name, 0o600);
+    }
+
+    fn set_mode(&self, name: &str, mode: u32) {
+        let permissions = fs::Permissions::from_mode(mode);
+        fs::set_permissions(self.0.join(name), permissions).unwrap();
+    }
+
+    fn names(&self) -> Vec<String> {
+        let entries = fs::read_dir(&self.0).unwrap();
+        let name = |entry: fs::DirEntry| entry.file_name().into_string().unwrap();
+        let mut names: Vec<_> = entries.map(|entry| name(entry.unwrap())).collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const ONE: &str = "0000000000000001-0000000000000001.valid";
+const TWO: &str = "0000000000000001-0000000000000002.valid";
+const THREE: &str = "0000000000000001-0000000000000003.valid";
+
+fn recorded(generation: &Generation) -> Recorded {
+    Record::stopped(generation).recorded
+}
+
+impl Host for std::rc::Rc<Directory> {
+    fn write_record(&self, _: &Record) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_store_is_created_used_and_opened_again() {
+    let test = TestDirectory::new();
+    let recorded = Recorded {
+        owner: 1,
+        generation: None,
+    };
+    let directory = Directory::open_new(&test.0).unwrap();
+    let locked = Locked::lock(directory, Instant::now()).unwrap();
+    let opened = locked.open_new(recorded).unwrap();
+    let store = opened.store().unwrap();
+    let new = new_generation(Reason::Created, full_content(1));
+    let first = opened.prepare(new).unwrap().finish();
+    assert_eq!((first.store, first.number), (store, number(1, 1)));
+    assert_eq!(test.names(), ["0000000000000001-0000000000000001.prepared"]);
+
+    let opened = test.locked().open(self::recorded(&first)).unwrap();
+    assert_eq!(opened.candidate().unwrap().content, full_content(1));
+    let mut active = opened.prepare(None).unwrap().activate().unwrap();
+    for seed in 2..=4 {
+        active
+            .commit(&about(Reason::Guest), &full_content(seed))
+            .unwrap();
+    }
+    let last = active.finish().unwrap();
+    assert_eq!(
+        test.names(),
+        [THREE, "0000000000000001-0000000000000004.valid"]
+    );
+    for name in test.names() {
+        let mode = fs::metadata(test.0.join(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let opened = test.locked().open(self::recorded(&last)).unwrap();
+    assert_eq!(opened.candidate().unwrap().content, full_content(4));
+    // Each new store is another one.
+    let other = TestDirectory::new();
+    let opened = other.locked().open_new(self::recorded(&last)).unwrap();
+    assert!(![store, StoreId::from_bytes([0; 16])].contains(&opened.store().unwrap()));
+}
+
+#[test]
+fn only_the_owner_may_have_access_to_the_directory() {
+    let test = TestDirectory::new();
+    for mode in [0o750, 0o701, 0o770, 0o704, 0o720] {
+        test.set_mode(".", mode);
+        let error = Directory::open(&test.0).unwrap_err();
+        let shown = matches!(&error, DirectoryError::Access { mode: found, .. } if *found == mode);
+        assert!(shown, "{error:?}");
+        // The commands that it shows are the solution.
+        let text = error.to_string();
+        let (_, command) = text.split_once("; ").unwrap();
+        assert_eq!(command, format!("chmod 700 {}", test.0.display()));
+        // SAFETY: the call has no operands.
+        let user = unsafe { libc::geteuid() };
+        let command = format!("use: chown {user} {}; ", test.0.display());
+        assert!(text.contains(&command), "{text}");
+    }
+    for mode in [0o700, 0o500] {
+        test.set_mode(".", mode);
+        Directory::open(&test.0).unwrap();
+    }
+    test.set_mode(".", 0o700);
+
+    // Nobody can use a changed name in a command.
+    for name in ["a b", "a;b", "a\nb"] {
+        let path = test.0.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let text = Directory::open(&path).unwrap_err().to_string();
+        assert!(text.ends_with("; chmod 700 DIRECTORY"), "{text}");
+    }
+    let is_io = |path: &Path| matches!(Directory::open(path), Err(DirectoryError::Io(_)));
+    assert!(is_io(&test.0.join("missing")));
+    test.write("file", b"");
+    assert!(is_io(&test.0.join("file")));
+    // `/` belongs to root, who can only run this in a VM for tests.
+    // SAFETY: the call has no operands.
+    if unsafe { libc::geteuid() } != 0 {
+        let error = Directory::open("/".as_ref()).unwrap_err();
+        assert!(matches!(error, DirectoryError::Access { owner: 0, .. }));
+    }
+}
+
+#[test]
+fn a_file_that_others_can_change_is_refused() {
+    let test = TestDirectory::new();
+    let one = test.add(ONE, 1);
+    for mode in [0o620, 0o602, 0o666] {
+        test.set_mode(ONE, mode);
+        let error = test.locked().open(recorded(&one)).unwrap_err();
+        assert!(matches!(error, OpenError::Access(_)), "{error:?}");
+        assert!(error.to_string().ends_with(&format!("chmod 600 {ONE}")));
+    }
+    // Reading is prevented by the directory. A second name does not let anybody else write.
+    test.set_mode(ONE, 0o644);
+    let copy = TestDirectory::new();
+    fs::hard_link(test.0.join(ONE), copy.0.join(ONE)).unwrap();
+    for test in [test, copy] {
+        test.locked().open(recorded(&one)).unwrap();
+    }
+}
+
+/// Opening them neither waits nor follows a link, and they are as good as a damaged file.
+#[test]
+fn strange_files_are_damaged_ones() {
+    let test = TestDirectory::new();
+    let one = test.add(ONE, 1);
+    let other = TestDirectory::new();
+    let two = other.add(TWO, 2);
+    let path = test.0.join(TWO);
+    let fails = |what: &str| {
+        for generation in [&one, &two] {
+            let error = test.locked().open(recorded(generation)).unwrap_err();
+            let OpenError::NewestDamaged(name, damage) = error else {
+                panic!("{what}: {error:?}");
+            };
+            assert_eq!(name.to_string(), TWO);
+            let expected = if what == "a huge file" {
+                Damage::Format(FormatError::TooLong)
+            } else {
+                assert!(
+                    matches!(damage, Damage::Unreadable(_)),
+                    "{what}: {damage:?}"
+                );
+                continue;
+            };
+            assert_eq!(damage, expected);
+        }
+    };
+    symlink(other.0.join(TWO), &path).unwrap();
+    fails("a symbolic link");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fails("a directory");
+    fs::remove_dir(&path).unwrap();
+    let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: the name ends with a zero.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    fails("a FIFO");
+    fs::remove_file(&path).unwrap();
+    let socket = UnixListener::bind(&path).unwrap();
+    fails("a socket");
+    drop(socket);
+    fs::remove_file(&path).unwrap();
+
+    // It starts correctly, and needs no space on the disk.
+    fs::copy(other.0.join(TWO), &path).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(1 << 40).unwrap();
+    fails("a huge file");
+    let name = Name::Generation(number(1, 2), Kind::Valid);
+    let data = test.directory().load(name).unwrap();
+    assert_eq!(data.len(), MAX_LEN + 1);
+}
+
+/// The link stays a link, and what it leads to is not changed.
+#[test]
+fn a_link_with_the_name_of_the_next_file_is_not_followed() {
+    let test = TestDirectory::new();
+    let other = TestDirectory::new();
+    other.write("target", b"keep");
+    let one = test.add(ONE, 1);
+    symlink(other.0.join("target"), test.0.join("writing")).unwrap();
+    let opened = test.locked().open(recorded(&one)).unwrap();
+    let mut active = opened.prepare(None).unwrap().activate().unwrap();
+    active.commit(&about(Reason::Guest), &content(2)).unwrap();
+    assert_eq!(fs::read(other.0.join("target")).unwrap(), b"keep");
+    assert_eq!(test.names(), [ONE, TWO]);
+
+    // This cannot be removed. The guest only gets an error, and the next start works.
+    fs::create_dir(test.0.join("writing")).unwrap();
+    let result = active.commit(&about(Reason::Guest), &content(3));
+    assert!(matches!(result, Err(CommitError::NotChanged(_))));
+    let last = active.finish().unwrap();
+    test.locked().open(recorded(&last)).unwrap();
+}
+
+/// Nothing in a full directory gets lost, and names that need many calls are found.
+#[test]
+fn many_names_are_read_completely() {
+    let test = TestDirectory::new();
+    let one = test.add(ONE, 1);
+    let long = |i: usize| format!("{i:04}{}", "x".repeat(240));
+    for i in 0..1023 {
+        test.write(&long(i), b"");
+    }
+    let opened = test.locked().open(recorded(&one)).unwrap();
+    let mut unknown = opened.notices().unknown.clone();
+    unknown.sort();
+    let expected: Vec<_> = (0..1023).map(|i| format!("{:?}", long(i))).collect();
+    assert_eq!(unknown, expected);
+    drop(opened);
+    test.write("one more", b"");
+    let error = test.locked().open(recorded(&one)).unwrap_err();
+    assert!(matches!(error, OpenError::TooManyNames));
+    // It stops early.
+    let names = test.directory().names(0).unwrap();
+    assert!((1..500).contains(&names.len()), "{}", names.len());
+}
+
+#[test]
+fn a_store_has_one_user() {
+    let test = TestDirectory::new();
+    let one = test.add(ONE, 1);
+    let lock = |wait| Locked::lock(test.directory(), Instant::now() + wait);
+    let locked = test.locked();
+    let start = Instant::now();
+    let busy = |result| assert!(matches!(result, Err(LockError::Busy)));
+    busy(lock(Duration::ZERO).map(|_| ()));
+    let wait = Duration::from_millis(50);
+    busy(lock(wait).map(|_| ()));
+    assert!(start.elapsed() >= wait);
+
+    // Through all states, until the end.
+    let opened = locked.open(recorded(&one)).unwrap();
+    busy(lock(Duration::ZERO).map(|_| ()));
+    let prepared = opened.prepare(None).unwrap();
+    busy(lock(Duration::ZERO).map(|_| ()));
+    let active = prepared.activate().unwrap();
+    busy(lock(Duration::ZERO).map(|_| ()));
+    active.finish().unwrap();
+    // Every other end frees it too.
+    test.locked().open(recorded(&one)).unwrap().finish();
+    let opened = test.locked().open(recorded(&one)).unwrap();
+    opened.prepare(None).unwrap().finish();
+    let locked = test.locked();
+    drop(locked);
+
+    // Whoever waits gets it as soon as it is free.
+    let locked = test.locked();
+    thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel();
+        let waiting = scope.spawn(move || {
+            sender.send(()).unwrap();
+            lock(Duration::from_secs(600)).map(|_| ())
+        });
+        receiver.recv().unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert!(!waiting.is_finished());
+        drop(locked);
+        waiting.join().unwrap().unwrap();
+    });
+}
+
+/// A thread that may do nothing else uses every operation. Any other call ends the whole process of
+/// the tests.
+#[test]
+fn a_store_needs_only_the_calls_of_its_list() {
+    let test = TestDirectory::new();
+    let one = test.add(ONE, 1);
+    let two = test.add("0000000000000001-0000000000000002.prepared", 2);
+    let directory = test.directory();
+    let result = thread::spawn(move || {
+        let mut allowed = Allowed::common();
+        directory.add_calls(&mut allowed);
+        allowed.apply().unwrap();
+        let locked = Locked::lock(directory, Instant::now() + Duration::from_secs(60));
+        let opened = locked.unwrap().open(recorded(&two)).unwrap();
+        let new = new_generation(Reason::Start, content(3));
+        let mut active = opened.prepare(new).unwrap().activate().unwrap();
+        for value in 4..9 {
+            active
+                .commit(&about(Reason::Guest), &content(value))
+                .unwrap();
+        }
+        active.finish().unwrap()
+    });
+    let last = result.join().unwrap();
+    assert_eq!(last.number, number(1, 8));
+    assert!(test.locked().open(recorded(&one)).is_ok());
+}
+
+/// The names that a call of the store may not have.
+#[test]
+fn the_calls_are_only_for_the_directory() {
+    let test = TestDirectory::new();
+    let directory = test.directory();
+    let mut allowed = Allowed::common();
+    let before = allowed.clone();
+    directory.add_calls(&mut allowed);
+    let fd = directory.descriptor();
+    let here = |index| format!("Is({index:x}, {fd:x})");
+    let mut added = before.missing(&allowed);
+    added.sort();
+    let mut expected = vec![
+        format!("{} [{}]", libc::SYS_openat, here(0)),
+        format!(
+            "{} [{}, {}, Is(4, 1)]",
+            libc::SYS_renameat2,
+            here(0),
+            here(2)
+        ),
+        format!("{} [{}, Is(2, 0)]", libc::SYS_unlinkat, here(0)),
+    ];
+    for call in [
+        libc::SYS_getdents64,
+        libc::SYS_fstat,
+        libc::SYS_pread64,
+        libc::SYS_pwrite64,
+        libc::SYS_fsync,
+        libc::SYS_flock,
+    ] {
+        expected.push(format!("{call} []"));
+    }
+    expected.sort();
+    assert_eq!(added, expected);
+}
+
+/// Descriptors that cannot be written to a disk show that errors are not lost.
+#[test]
+fn failures_to_write_to_the_disk_are_errors() {
+    let test = TestDirectory::new();
+    let directory = test.directory();
+    let file = directory.create().unwrap();
+    directory.sync(&file).unwrap();
+    directory.sync_names().unwrap();
+    let (_reader, writer) = std::io::pipe().unwrap();
+    let pipe = fs::File::from(std::os::fd::OwnedFd::from(writer));
+    assert!(directory.sync(&pipe).is_err());
+    assert!(directory.write(&pipe, b"x").is_err());
+}
+
+/// The same VM as in the memory, once.
+#[test]
+fn a_vm_uses_real_files() {
+    let test = TestDirectory::new();
+    let one = test.add(ONE, 1);
+    let mut record = Record::stopped(&one);
+    let mut truth = Truth::of(1);
+    for (how, changes) in [
+        (Use::Start, &[2, 3][..]),
+        (Use::Change(4), &[]),
+        (Use::Restore(5), &[6]),
+        (Use::Start, &[]),
+    ] {
+        let host = std::rc::Rc::new(test.directory());
+        run(&host, &mut record, &mut truth, how, changes).unwrap();
+    }
+    assert_eq!(truth, Truth::of(6));
+    assert_eq!(test.names().len(), 2);
+}
