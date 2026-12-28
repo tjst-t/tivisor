@@ -49,6 +49,8 @@ Commands:
   ownership create DIR
            Create the ownership record for a new VM, for the argument --ownership of run and
            restore
+  ownership show DIR
+           Show what the record says: whether the VM was stopped, and which saved VM continues it
   check    List the required host features and whether each one is available, and the CPU
            features that guests do not see
   help     Show this message
@@ -482,14 +484,20 @@ fn main() -> ExitCode {
         [cmd, arg] if cmd == ownership_command::NAME && is_help(arg) => return print(USAGE),
         [cmd, rest @ ..] if cmd == ownership_command::NAME => {
             match ownership_command::parse(rest) {
-                Ok(directory) => {
-                    return match ownership_command::create(&directory) {
-                        Ok(()) => ExitCode::SUCCESS,
-                        Err(e) => {
-                            print_error(&format!("error: {e}"));
-                            ExitCode::FAILURE
+                Ok(command) => {
+                    let result = match &command {
+                        ownership_command::Command::Create(directory) => {
+                            ownership_command::create(directory, None).map(|()| ExitCode::SUCCESS)
+                        }
+                        ownership_command::Command::Show(directory) => {
+                            hide_from_the_vmm();
+                            ownership_command::show(directory).map(|text| print(&text))
                         }
                     };
+                    return result.unwrap_or_else(|e| {
+                        print_error(&format!("error: {e}"));
+                        ExitCode::FAILURE
+                    });
                 }
                 Err(e) => e,
             }

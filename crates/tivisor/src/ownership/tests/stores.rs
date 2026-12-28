@@ -146,7 +146,7 @@ fn the_test_of_stores_finds_mistakes() {
 
 /// What happens in a call of `replace`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Event {
+pub(super) enum Event {
     Works,
     Fails,
     /// The answer is lost before or after the change.
@@ -168,13 +168,13 @@ enum Event {
 use Event::*;
 
 /// Does one event after the other, and then works.
-struct Script {
+pub(super) struct Script {
     store: MemoryStore,
     events: RefCell<Vec<Event>>,
 }
 
 impl Script {
-    fn new(record: Option<Contents>, events: &[Event]) -> Self {
+    pub(super) fn new(record: Option<Contents>, events: &[Event]) -> Self {
         let (store, _) = MemoryStore::pair(Mistake::None);
         if let Some(contents) = record {
             store
@@ -185,7 +185,7 @@ impl Script {
         Self { store, events }
     }
 
-    fn contents(&self) -> Option<Contents> {
+    pub(super) fn contents(&self) -> Option<Contents> {
         let record = self.store.read().unwrap();
         record.map(|record| record.contents().clone())
     }
@@ -264,6 +264,7 @@ fn start_request() -> StartRequest {
         cause: Cause::Automatic,
         restored: None,
         found: Generations::default(),
+        variables: None,
         unverified: Unverified::Start,
         new_generation_id: [2; 16],
     }

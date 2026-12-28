@@ -10,6 +10,8 @@
 //! - [`decide`] has the rules for starting a VM. It only handles values.
 //! - [`prepare`], [`Prepared::begin`] and [`finish`] apply them around the time in which the VM
 //!   runs. [`undo`] is for a VM that did not run at all.
+//! - [`read`] and [`VariableStore`] are for a VM that keeps its UEFI variables, and
+//!   [`choose_variables`] changes which ones it uses.
 //!
 //! `docs/spec/03-firmware-boot/04-ownership-record.md` describes the format and the rules.
 
@@ -24,20 +26,24 @@ mod record;
 mod start;
 #[cfg(test)]
 mod tests;
+mod variables;
 
 #[cfg(not(miri))]
 pub use file::{FileStore, LockError, RunLock};
 pub use host::HostIdError;
 pub use record::{
     Contents, Generation, GenerationNumber, Generations, HostId, Owner, Record, RecordError,
-    Revision, Rollback, Usage,
+    Revision, Rollback, TextError, Usage,
 };
 pub use start::{
     Cause, Claim, OwnershipError, Problems, Refusal, Report, RestoredFrom, Start, StartRequest,
     Unverified, decide, register_rollback,
 };
 #[cfg(not(miri))]
-pub use start::{FinishError, Prepared, Started, begin, finish, prepare, undo};
+pub use start::{Current, FinishError, Prepared, Started, begin, finish, prepare, read, undo};
+#[cfg(not(miri))]
+pub use variables::choose_variables;
+pub use variables::{VariableStore, VariablesAtStart, VariablesChoice};
 
 /// Where the record of one VM is.
 ///

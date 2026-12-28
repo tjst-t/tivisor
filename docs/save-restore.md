@@ -107,6 +107,21 @@ tivisor run --ownership vm1.ownership --ownership-claim continues \
 
 `tivisor` then refuses to start a VM that already runs on this host, and [saved data](#saving-a-vm) that do not have the last state of the VM. When the VM ends, the record tells whether it was stopped properly, and which saved data continue it.
 
+`tivisor ownership show vm1.ownership` prints what the record says, and changes nothing:
+
+```text
+Revision:       5f0c6a1e9b7d42c88e13a0f4d2b6957c
+Usage:          stopped
+Host:           this
+Owner number:   1
+Last saved VM:  91d3e07ab2c84f56a7e0c91b3d5f2846
+```
+
+- `Usage` is `stopped`, or `in_use` if the VM runs or was not stopped properly. The record cannot tell which of these two it is.
+- `Last saved VM` is the ID of the saved data with the last state of the VM, or `none`. `tivisor restore` prints the ID of the saved data that it is given.
+- `Host` is `other` if the record belongs to another host, or if the machine ID of this host has changed.
+- If a script reads this, it should only use the first word of a value, and ignore lines with other names. Later versions can add some.
+
 `--ownership-claim` is what you know about the disks. `tivisor` cannot find this out, and there is no default:
 
 | Value | Meaning | VM Generation ID |

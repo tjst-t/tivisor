@@ -6,9 +6,10 @@ use std::io;
 
 #[cfg(not(miri))]
 use super::RunLock;
+use super::variables;
 use super::{
     Contents, Generation, GenerationNumber, Generations, HostId, Owner, Record, RecordStore,
-    ReplaceError, Revision, Rollback, StoreError, Usage,
+    ReplaceError, Revision, Rollback, StoreError, Usage, VariableStore, VariablesAtStart,
 };
 use crate::saved::SavedId;
 
@@ -28,6 +29,8 @@ pub struct StartRequest {
     /// the one that the record names (S-R4). Generations that are being prepared or were
     /// discarded do not count.
     pub found: Generations,
+    /// `None` if the VM does not keep its UEFI variables.
+    pub variables: Option<VariableStore>,
     /// What to do after the VM ended without being stopped.
     pub unverified: Unverified,
     /// Random, and never used before. It becomes the VM Generation ID if that has to change.
@@ -76,6 +79,9 @@ pub enum Claim {
     RolledBack(Rollback),
     /// Nobody knows.
     Unknown,
+    /// It continues, but without what was in its memory: if the record has saved data with that, they
+    /// are given up. Only for a VM that keeps its UEFI variables. For the others, that is a rollback.
+    DiscardsSaved,
 }
 
 /// What to do if the last generations are not known, because the VM was not stopped.
@@ -172,6 +178,27 @@ pub enum Refusal {
     },
     /// The VM should continue from saved data, and nobody knows whether its disks fit.
     UnknownDisks,
+    /// [`Claim::DiscardsSaved`] is not possible for this start.
+    CannotDiscard,
+    /// The store has no UEFI variables that the VM could use.
+    NoVariables,
+    /// The UEFI variables in the store are not those of the saved data, or these have none.
+    OtherVariables,
+    /// The store was set back, and only a person can know which UEFI variables are right: some were
+    /// prepared and never used, or the ones that were found do not simply come before those of the
+    /// record. They write their choice with [`choose_variables`](super::choose_variables).
+    ChooseVariables {
+        /// Those of the record.
+        recorded: Option<Generation>,
+        /// Those that the VM would use.
+        found: Option<Generation>,
+        /// Those that no VM has used.
+        prepared: Vec<Generation>,
+    },
+    /// The VM keeps its UEFI variables, but nobody has told which ones it uses.
+    VariablesNotPrepared,
+    /// The VM must not use this generation of its UEFI variables.
+    WrongVariables(GenerationNumber),
     /// Somebody has to accept these problems first. There are none if the ones that were accepted
     /// are gone.
     Problems(Report),
@@ -226,6 +253,49 @@ impl fmt::Display for Refusal {
             Self::UnknownDisks => {
                 write!(f, "it is not known whether the disks fit to the saved data")
             }
+            Self::CannotDiscard => write!(
+                f,
+                "a saved VM can only be given up without a rollback if the VM keeps its UEFI variables \
+                 and starts without saved data"
+            ),
+            Self::NoVariables => write!(
+                f,
+                "the store has no UEFI variables that the VM could use, and without them, it would \
+                 lose its keys"
+            ),
+            Self::OtherVariables => write!(
+                f,
+                "the UEFI variables in the store are not those of the saved data"
+            ),
+            Self::ChooseVariables {
+                recorded,
+                found,
+                prepared,
+            } => {
+                let text = |generation: &Option<Generation>| match generation {
+                    Some(generation) => generation.to_string(),
+                    None => "none".into(),
+                };
+                write!(
+                    f,
+                    "it is not certain which UEFI variables are right. The ownership record has {}, \
+                     and the VM would use {} of the store",
+                    text(recorded),
+                    text(found)
+                )?;
+                for generation in prepared {
+                    write!(f, "; no VM has used {generation} yet")?;
+                }
+                Ok(())
+            }
+            Self::VariablesNotPrepared => {
+                write!(f, "the UEFI variables of the VM were not prepared")
+            }
+            Self::WrongVariables(GenerationNumber { owner, sequence }) => write!(
+                f,
+                "the generation {sequence} of the owner {owner} is not one that the VM may use for \
+                 its UEFI variables"
+            ),
             Self::Problems(Report { problems, .. }) if problems.any() => problems.fmt(f),
             Self::Problems(_) => write!(f, "the accepted problems do not exist any more"),
             Self::RolledBackAtEnd => write!(
@@ -244,8 +314,12 @@ pub struct Start {
     pub contents: Contents,
     /// The VM Generation ID is new, so the guest has to be told.
     pub generation_id_changed: bool,
-    /// What the user has to know, although the VM starts.
+    /// What the user has to know, although the VM starts. A mismatch of UEFI variables that were set
+    /// back also means that their revocation list can be old.
     pub problems: Problems,
+    /// Which UEFI variables the VM needs. [`Self::contents`] has those that were found until
+    /// [`Prepared::set_variables`](super::Prepared::set_variables).
+    pub variables: VariablesAtStart,
 }
 
 /// Applies the tables of S-R4 and S-A7. `record` is the one that is stored.
@@ -268,25 +342,31 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
     if request.host != owner.host || request.number.is_some_and(|n| n != owner.number) {
         return Err(Refusal::NotOwner(owner.clone()));
     }
+    if claim == Claim::DiscardsSaved && (request.restored.is_some() || request.variables.is_none())
+    {
+        return Err(Refusal::CannotDiscard);
+    }
 
     let found = &request.found;
     let compared = [
         compare(&record.generations.variables, &found.variables, owner)?,
         compare(&record.generations.tpm, &found.tpm, owner)?,
     ];
-    let mismatch = compared.iter().any(|state| match record.usage {
-        Usage::Stopped => *state != Comparison::Same,
-        Usage::InUse => *state == Comparison::RolledBack,
+    let [variables_mismatch, tpm_mismatch] = compared.map(|state| match record.usage {
+        Usage::Stopped => state != Comparison::Same,
+        Usage::InUse => state == Comparison::RolledBack,
     });
+    let mismatch = variables_mismatch || tpm_mismatch;
 
     let claimed = match claim {
         Claim::RolledBack(rollback) => Some(rollback),
-        Claim::Continues | Claim::Unknown => None,
+        Claim::Continues | Claim::Unknown | Claim::DiscardsSaved => None,
     };
     // The memory of a VM only fits to its disks from the same moment.
     if !claimed.is_some_and(Rollback::disk) {
         match (&request.restored, record.saved_state) {
             (None, None) => {}
+            (None, Some(_)) if claim == Claim::DiscardsSaved => {}
             (None, Some(id)) => return Err(Refusal::HasSavedState(id)),
             (Some(_), _) if claim == Claim::Unknown => return Err(Refusal::UnknownDisks),
             (Some(restored), last) => {
@@ -299,11 +379,20 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
             }
         }
     }
+    let claims_variables = claimed.is_some_and(Rollback::variables);
+    let accepts_variables = match &request.variables {
+        Some(store) => {
+            variables::check(record, request, store, claims_variables, variables_mismatch)?
+        }
+        None => false,
+    };
     let rollback = match (claimed, record.rollback) {
         (Some(a), Some(b)) => Some(a.and(b)),
         (a, b) => a.or(b),
     };
-    let has_variables = record.generations.variables.is_some() || found.variables.is_some();
+    let has_variables = request.variables.is_some()
+        || record.generations.variables.is_some()
+        || found.variables.is_some();
     let has_tpm = record.generations.tpm.is_some() || found.tpm.is_some();
     let incomplete_rollback = rollback.is_some_and(|rollback| {
         let states = [
@@ -320,6 +409,7 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
         unverified: record.usage == Usage::InUse,
     };
     let must_accept = Problems {
+        mismatch: (variables_mismatch && !accepts_variables) || tpm_mismatch,
         unverified: problems.unverified && request.unverified == Unverified::Refuse,
         ..problems
     };
@@ -337,11 +427,18 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
     if !agreed {
         return Err(Refusal::Problems(report));
     }
+    // Whoever accepted the mismatch has not seen what would be lost.
+    if let Some(store) = &request.variables
+        && variables_mismatch
+        && variables::has_unused(request, store)
+    {
+        return Err(variables::choose(record, request, store));
+    }
 
     // Of the claim, the record and the comparison, the most dangerous one counts (S-A7).
     let is_copy = request.restored.is_some_and(|r| !r.keeps_generation_id);
-    let generation_id_changed =
-        claim != Claim::Continues || rollback.is_some() || mismatch || is_copy;
+    let is_same_vm = matches!(claim, Claim::Continues | Claim::DiscardsSaved);
+    let generation_id_changed = !is_same_vm || rollback.is_some() || mismatch || is_copy;
     Ok(Start {
         contents: Contents {
             owner: owner.clone(),
@@ -357,6 +454,7 @@ pub fn decide(record: Option<&Record>, request: &StartRequest) -> Result<Start, 
         },
         generation_id_changed,
         problems,
+        variables: variables::at_start(record, request, claims_variables),
     })
 }
 
@@ -367,6 +465,11 @@ fn create(request: &StartRequest) -> Result<Start, Refusal> {
     if request.found != *prepared {
         return Err(Refusal::NotPrepared);
     }
+    let variables = match (&request.variables, &request.found.variables) {
+        (None, _) => VariablesAtStart::NotKept,
+        (Some(_), Some(_)) => VariablesAtStart::AsFound,
+        (Some(_), None) => return Err(Refusal::NoVariables),
+    };
     let owner = Owner {
         host: request.host.clone(),
         number: request.number.unwrap_or(1),
@@ -385,6 +488,7 @@ fn create(request: &StartRequest) -> Result<Start, Refusal> {
         },
         generation_id_changed: true,
         problems: Problems::default(),
+        variables,
     })
 }
 
@@ -506,7 +610,7 @@ impl<E: Into<StoreError>> From<E> for OwnershipError {
 const ATTEMPTS: usize = 100;
 
 /// Replaces the record. If the result is not known, tries to find out.
-fn replace(
+pub(super) fn replace(
     store: &dyn RecordStore,
     expected: Option<Revision>,
     record: &Record,
@@ -657,6 +761,8 @@ impl Started {
 pub struct Prepared {
     old: Option<Record>,
     start: Start,
+    /// Whether [`Self::set_variables`] was called.
+    has_variables: bool,
     lock: RunLock,
 }
 
@@ -673,13 +779,48 @@ impl Prepared {
         self.old.as_ref()?.contents().saved_state
     }
 
+    /// Which UEFI variables the VM uses, after they are on the disk. Necessary before [`Self::begin`] if
+    /// the VM keeps its variables, also if they are [`VariablesAtStart::AsFound`].
+    ///
+    /// This does not trust whoever has prepared them: a new generation has to come after those of the
+    /// record and of the store, and belong to the owner of the record.
+    pub fn set_variables(&mut self, prepared: Generation) -> Result<(), Refusal> {
+        let contents = &mut self.start.contents;
+        let found = &contents.generations.variables;
+        let recorded = self.old.as_ref();
+        let recorded = recorded.and_then(|old| old.contents().generations.variables.as_ref());
+        let is_right = match self.start.variables {
+            VariablesAtStart::NotKept => false,
+            VariablesAtStart::AsFound => found.as_ref() == Some(&prepared),
+            VariablesAtStart::New => {
+                let mut earlier = found.iter().chain(recorded);
+                prepared.number.owner == contents.owner.number
+                    && earlier.all(|earlier| earlier.number < prepared.number)
+            }
+        };
+        if !is_right || self.has_variables {
+            return Err(Refusal::WrongVariables(prepared.number));
+        }
+        contents.generations.variables = Some(prepared);
+        self.has_variables = true;
+        Ok(())
+    }
+
     /// Writes that the VM is in use. No vCPU may run before this succeeded, and no device may change
     /// anything.
     ///
     /// If the record has changed since [`prepare`], the VM does not start: whoever changed it can have
     /// started the VM somewhere else. If this fails, the lock is free again.
     pub fn begin(self, store: &dyn RecordStore) -> Result<Started, OwnershipError> {
-        let Self { old, start, lock } = self;
+        let Self {
+            old,
+            start,
+            has_variables,
+            lock,
+        } = self;
+        if start.variables != VariablesAtStart::NotKept && !has_variables {
+            return Err(OwnershipError::Refused(Refusal::VariablesNotPrepared));
+        }
         check_lock(store, &lock)?;
         let record = Record::new(start.contents)?;
         replace(store, old.as_ref().map(Record::revision), &record)
@@ -702,6 +843,46 @@ impl Prepared {
     }
 }
 
+/// The record as it was read, with the lock of the VM. Whatever is decided with it only counts if the
+/// record is still the same at [`Prepared::begin`].
+#[cfg(not(miri))]
+#[derive(Debug)]
+pub struct Current {
+    record: Option<Record>,
+    lock: RunLock,
+}
+
+/// Reads the record, for a start that needs it to find out more (see [`VariableStore`]). [`prepare`]
+/// does this and [`Current::prepare`] in one step.
+///
+/// The lock has to be that of the record. If this fails, it is free again.
+#[cfg(not(miri))]
+pub fn read(store: &dyn RecordStore, lock: RunLock) -> Result<Current, OwnershipError> {
+    check_lock(store, &lock)?;
+    let record = store.read()?;
+    Ok(Current { record, lock })
+}
+
+#[cfg(not(miri))]
+impl Current {
+    /// The record. `None` if there is none.
+    pub fn record(&self) -> Option<&Record> {
+        self.record.as_ref()
+    }
+
+    /// See [`prepare`]. This does not read the record again.
+    pub fn prepare(self, request: &StartRequest) -> Result<Prepared, OwnershipError> {
+        let Self { record: old, lock } = self;
+        let start = decide(old.as_ref(), request).map_err(OwnershipError::Refused)?;
+        Ok(Prepared {
+            old,
+            start,
+            has_variables: false,
+            lock,
+        })
+    }
+}
+
 /// Decides whether the VM may start, and changes nothing. The time until [`Prepared::begin`] is for
 /// everything that can fail before the VM runs.
 ///
@@ -712,10 +893,7 @@ pub fn prepare(
     lock: RunLock,
     request: &StartRequest,
 ) -> Result<Prepared, OwnershipError> {
-    check_lock(store, &lock)?;
-    let old = store.read()?;
-    let start = decide(old.as_ref(), request).map_err(OwnershipError::Refused)?;
-    Ok(Prepared { old, start, lock })
+    read(store, lock)?.prepare(request)
 }
 
 /// [`prepare`] and [`Prepared::begin`] in one step, for a VM that needs nothing in between.
@@ -855,7 +1033,7 @@ impl fmt::Display for FinishError {
 impl std::error::Error for FinishError {}
 
 #[cfg(not(miri))]
-fn check_lock(store: &dyn RecordStore, lock: &RunLock) -> Result<(), OwnershipError> {
+pub(super) fn check_lock(store: &dyn RecordStore, lock: &RunLock) -> Result<(), OwnershipError> {
     if store.accepts_lock(lock)? {
         Ok(())
     } else {

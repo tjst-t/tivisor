@@ -16,7 +16,7 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 - Optionally allocate all RAM before the VM starts, in 2 MiB pages also with the default settings of the host (`--memory-allocation prepared`). Up to 8 threads do it; in a test VM with 16 CPUs, this took about 0.1 seconds for each GiB
 - Start with files that another program has already opened: `--disk-with …,fd=N`, `--nic-with mac=MAC,mtu=MTU,fd=N`, and `/dev/fd/N` for the kernel, the initramfs and the firmware
 - Restart and power off by the guest, and a serial console
-- Save a VM to files and restore it, and an optional record that prevents that the same VM runs twice
+- Save a VM to files and restore it, and an optional record that prevents that the same VM runs twice. `tivisor ownership show` prints what it says
 - A management API on a UNIX socket, and commands that use it
 - Isolation of the process from the host with seccomp and Landlock, without root
 - Units for systemd that run each VM as its own user

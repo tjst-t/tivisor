@@ -69,6 +69,7 @@ fn request(cause: Cause) -> StartRequest {
         cause,
         restored: None,
         found: Generations::default(),
+        variables: None,
         unverified: Unverified::Start,
         new_generation_id: [7; 16],
     }

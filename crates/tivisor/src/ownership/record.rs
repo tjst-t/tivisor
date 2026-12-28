@@ -1,6 +1,7 @@
 //! The record and its bytes.
 
 use std::fmt;
+use std::str::FromStr;
 
 use super::StoreError;
 use crate::saved::format::{Item, codes, crc32, read_all, record};
@@ -75,6 +76,54 @@ impl fmt::Debug for Revision {
     }
 }
 
+impl FromStr for Revision {
+    type Err = TextError;
+
+    /// Only accepts what [`Display`](fmt::Display) writes.
+    fn from_str(text: &str) -> Result<Self, TextError> {
+        let bytes = from_hex(text).ok_or(TextError::Revision)?;
+        bytes.try_into().map(Self).map_err(|_| TextError::Revision)
+    }
+}
+
+/// Why a text is not what a command has shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextError {
+    /// It should be a [`Revision`].
+    Revision,
+    /// It should be a [`Generation`].
+    Generation,
+}
+
+impl fmt::Display for TextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Revision => write!(f, "a revision has 32 digits, which are 0 to 9 and a to f"),
+            Self::Generation => write!(
+                f,
+                "a generation has the form 0000000000000001-0000000000000001:01..., with 66 digits \
+                 after the colon, which are 0 to 9 and a to f"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TextError {}
+
+/// Only with small letters, so that each value has one text.
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    let byte = |[high, low]: &[u8; 2]| Some(digit(*high)? << 4 | digit(*low)?);
+    pairs.iter().map(byte).collect()
+}
+
 /// The contents with their revision. Its contents never change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -116,6 +165,25 @@ record!(Contents {
 } check Contents::check);
 
 impl Contents {
+    /// For a VM that has never run. `variables` were prepared for it, if it keeps its UEFI variables.
+    ///
+    /// The number of the owner is that of the variables. With a smaller one, a store that was used
+    /// before could not be used any more.
+    pub fn of_new_vm(host: HostId, generation_id: [u8; 16], variables: Option<Generation>) -> Self {
+        let number = variables.as_ref().map_or(1, |v| v.number.owner);
+        Self {
+            owner: Owner { host, number },
+            generations: Generations {
+                variables,
+                tpm: None,
+            },
+            usage: Usage::Stopped,
+            generation_id,
+            rollback: None,
+            saved_state: None,
+        }
+    }
+
     fn check(&self) -> Result<(), &'static str> {
         let newest = self.owner.number;
         let mut generations = self.generations.iter();
@@ -215,6 +283,47 @@ record!(Generation {
 } check |generation: &Generation| {
     if generation.hash.is_empty() { Err("a generation has no hash") } else { Ok(()) }
 });
+
+/// The first byte of the hash of a generation of UEFI variables, for SHA-256.
+const HASH_SHA256: u8 = 1;
+/// That byte and the hash.
+const HASH_SHA256_LEN: usize = 33;
+
+impl fmt::Display for Generation {
+    /// The number is written like the name of the file with the variables.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let GenerationNumber { owner, sequence } = self.number;
+        write!(f, "{owner:016x}-{sequence:016x}:")?;
+        self.hash
+            .iter()
+            .try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl FromStr for Generation {
+    type Err = TextError;
+
+    /// Only accepts what [`Display`](fmt::Display) writes for UEFI variables. A record can have a hash
+    /// of any kind, but one that was not copied completely would be a generation that does not exist.
+    fn from_str(text: &str) -> Result<Self, TextError> {
+        let parse = || {
+            let (number, hash) = text.split_once(':')?;
+            let (owner, sequence) = number.split_once('-')?;
+            let [owner, sequence] = [owner, sequence].map(|digits| {
+                let bytes: [u8; 8] = from_hex(digits)?.try_into().ok()?;
+                Some(u64::from_be_bytes(bytes))
+            });
+            let number = GenerationNumber {
+                owner: owner.filter(|owner| *owner != 0)?,
+                sequence: sequence?,
+            };
+            let hash = from_hex(hash)?;
+            let is_known = hash.len() == HASH_SHA256_LEN && hash.first() == Some(&HASH_SHA256);
+            is_known.then_some(Self { number, hash })
+        };
+        parse().ok_or(TextError::Generation)
+    }
+}
 
 /// Orders generations. A plain counter is not enough, because two hosts could use the same number
 /// for different contents.

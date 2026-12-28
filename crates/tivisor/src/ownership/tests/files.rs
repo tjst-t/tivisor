@@ -453,6 +453,7 @@ fn replaced_files_do_not_let_a_vm_start_twice() {
             number: None,
             cause: Cause::Automatic,
             found: contents.generations,
+            variables: None,
             unverified: Unverified::Start,
             new_generation_id: [0; 16],
         };

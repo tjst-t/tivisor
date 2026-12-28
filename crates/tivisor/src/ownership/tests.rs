@@ -7,6 +7,7 @@ mod files;
 mod rules;
 #[cfg(not(miri))]
 mod stores;
+mod variables;
 
 fn generation(owner: u64, sequence: u64, hash: &[u8]) -> Generation {
     Generation {

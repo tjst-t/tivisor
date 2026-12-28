@@ -369,6 +369,109 @@ fn a_record_is_only_created_once() {
     assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
 }
 
+/// The output of `tivisor ownership show`, and its messages. It ends at once in any case.
+fn show(directory: &Path) -> (Option<i32>, String, String) {
+    let mut command = tivisor("ownership");
+    command.arg("show").arg(directory);
+    let mut process = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut code = None;
+    wait_until("the command ends", || {
+        code = process.try_wait().unwrap();
+        code.is_some()
+    });
+    let output = process.wait_with_output().unwrap();
+    let [text, errors] =
+        [output.stdout, output.stderr].map(|bytes| String::from_utf8(bytes).unwrap());
+    (code.unwrap().code(), text, errors)
+}
+
+#[test]
+fn a_record_can_be_shown_at_any_time() {
+    let vm = Vm::new();
+    let path = vm.record_path();
+    let line = |name: &str| {
+        let before = vm.store().read().unwrap();
+        let (code, text, errors) = show(&path);
+        assert_eq!((code, &*errors), (Some(0), ""), "{text}");
+        assert_eq!(vm.store().read().unwrap(), before);
+        let line = text.lines().find_map(|line| line.strip_prefix(name));
+        line.expect("the line exists").trim().to_owned()
+    };
+    let revision = vm.store().read().unwrap().unwrap().revision();
+    assert_eq!(line("Revision:"), revision.to_string());
+    assert_eq!(line("Usage:"), "stopped");
+    assert_eq!(line("Host:"), "this");
+    assert_eq!(line("Last saved VM:"), "none");
+
+    let mut process = Process::start(vm.run("continues"));
+    process.wait_for("+");
+    assert_eq!(
+        line("Usage:"),
+        "in_use (the VM runs, or it was not stopped properly)"
+    );
+    vm.save(&process, "saved", true);
+    let (code, _, errors) = process.wait();
+    assert_eq!(code, Some(0), "{errors}");
+    assert_eq!(line("Usage:"), "stopped");
+    let id = vm.record().saved_state.unwrap();
+    assert_eq!(line("Last saved VM:"), id.to_string());
+}
+
+/// The user of the VM can put anything there, and root can look at it.
+#[test]
+fn what_is_no_record_is_not_shown() {
+    let vm = Vm::new();
+    let path = vm.record_path();
+    let record = path.join("record");
+    let good = fs::read(&record).unwrap();
+    let text = "\u{1b}[2JUsage: stopped";
+    let fails = |path: &Path, expected: &str| {
+        let (code, output, errors) = show(path);
+        assert_eq!((code, &*output), (Some(1), ""), "{expected}: {errors}");
+        assert!(errors.contains(expected), "{expected}: {errors}");
+        assert!(!errors.contains('\u{1b}'), "{errors:?}");
+        assert!(!errors.contains("Usage: stopped"), "{errors}");
+    };
+    fs::write(&record, text).unwrap();
+    fails(&path, "not an ownership record");
+    let mut damaged = good.clone();
+    damaged[40] ^= 1;
+    fs::write(&record, damaged).unwrap();
+    fails(&path, "checksum");
+    // Larger than the memory, and without its content on the disk.
+    let huge = File::create(&record).unwrap();
+    (&huge).write_all(&good).unwrap();
+    huge.set_len(1 << 42).unwrap();
+    fails(&path, "longer than");
+    fs::remove_file(&record).unwrap();
+    fails(&path, "no file record");
+
+    let other = vm.path("other");
+    fs::write(&other, &good).unwrap();
+    std::os::unix::fs::symlink(&other, &record).unwrap();
+    fails(&path, "cannot read the ownership record");
+    fs::remove_file(&record).unwrap();
+    // Nobody ever writes to it.
+    let fifo = |path: &Path| {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the name ends with a zero.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    };
+    fifo(&record);
+    fails(&path, "not a regular file");
+    fs::remove_file(&record).unwrap();
+    fs::create_dir(&record).unwrap();
+    fails(&path, "not a regular file");
+    let other = vm.path("fifo");
+    fifo(&other);
+    fails(&other, "Not a directory");
+    fails(&vm.path("missing"), "No such file");
+}
+
 /// The machine ID must not leave the host, and neither its record nor its messages have it.
 #[test]
 fn nothing_shows_the_machine_id() {
@@ -381,7 +484,9 @@ fn nothing_shows_the_machine_id() {
     vm.change_record(|record| record.owner.host = HostId::new(b"elsewhere").unwrap());
     let errors = vm.is_refused(vm.run("continues"), &["the VM belongs to another host"]);
     let record = fs::read(Vm::new().record_path().join("record"));
-    let shown = [errors.into_bytes(), record.unwrap()].concat();
+    let (_, output, _) = show(&vm.record_path());
+    assert!(output.contains("Host:           other\n"), "{output}");
+    let shown = [errors.into_bytes(), record.unwrap(), output.into_bytes()].concat();
     for form in [id.as_bytes(), &bytes] {
         assert!(!shown.windows(form.len()).any(|part| part == form));
     }
@@ -1147,6 +1252,11 @@ fn wrong_arguments_are_mistakes_of_the_user() {
     };
     for (mut command, expected) in [
         (vm.run("yes"), "is continues, rolled-back or unknown"),
+        // Only for a VM that keeps its UEFI variables, and this version has none.
+        (
+            vm.run("discards-saved"),
+            "is continues, rolled-back or unknown",
+        ),
         (
             vm.restore("saved", "unknown"),
             "no --ownership-claim unknown",

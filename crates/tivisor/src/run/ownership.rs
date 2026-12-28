@@ -334,6 +334,7 @@ impl Opened {
             restored,
             // There is no store for variables or a TPM yet.
             found: Generations::default(),
+            variables: None,
             unverified: Unverified::Start,
             new_generation_id: new.to_bytes(),
         };
@@ -394,6 +395,15 @@ fn describe(error: &OwnershipError) -> String {
              state up: {SET_BACK}"
         ),
         Refusal::NotLastState { .. } => format!("{refusal}\nhint: {SET_BACK}"),
+        // Only for a VM that keeps its UEFI variables. Older keys and an older revocation list can be
+        // the right ones after a rollback, but nobody may use them by mistake.
+        Refusal::ChooseVariables { .. } => format!(
+            "{refusal}\nhint: find out which of them belong to the disks. If somebody has changed the \
+             keys while the VM was stopped, only the ones that no VM has used have this change. Then \
+             choose them with tivisor ownership set-variables, with the revision that tivisor \
+             ownership show prints, and start the VM again. The next start removes the others that no \
+             VM has used"
+        ),
         _ => refusal.to_string(),
     }
 }
@@ -880,7 +890,9 @@ mod tests {
 
     use tivisor::host::Host;
     use tivisor::machine::Machine;
-    use tivisor::ownership::{Contents, Owner, Record, RecordStore, Usage};
+    use tivisor::ownership::{
+        Contents, Generation, GenerationNumber, Owner, Record, RecordStore, Usage,
+    };
 
     use super::super::defects::prepared::config;
     use super::super::end::{self, Cause, Interruption, Outcome};
@@ -909,6 +921,29 @@ mod tests {
         let mut text = [0; 1 << 16];
         let length = reader.read(&mut text).unwrap();
         String::from_utf8_lossy(&text[..length]).into()
+    }
+
+    #[test]
+    fn whoever_has_to_choose_variables_sees_all_of_them() {
+        let generation = |owner, sequence| Generation {
+            number: GenerationNumber { owner, sequence },
+            hash: vec![sequence as u8; 2],
+        };
+        let refusal = Refusal::ChooseVariables {
+            recorded: Some(generation(5, 0x10)),
+            found: Some(generation(4, 0x20)),
+            prepared: vec![generation(5, 0x30), generation(5, 0x40)],
+        };
+        let text = describe(&OwnershipError::Refused(refusal));
+        for expected in [
+            "record has 0000000000000005-0000000000000010:1010,",
+            "would use 0000000000000004-0000000000000020:2020 ",
+            "no VM has used 0000000000000005-0000000000000030:3030 yet",
+            "no VM has used 0000000000000005-0000000000000040:4040 yet",
+            "tivisor ownership set-variables",
+        ] {
+            assert!(text.contains(expected), "{expected:?} is not in {text:?}");
+        }
     }
 
     /// A VM that is in use.

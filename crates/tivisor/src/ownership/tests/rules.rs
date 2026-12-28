@@ -94,6 +94,7 @@ fn request(states: [State; 2], cause: Cause) -> StartRequest {
         cause,
         restored: None,
         found: Generations { variables, tpm },
+        variables: None,
         unverified: Unverified::Start,
         new_generation_id: NEW_ID,
     }
