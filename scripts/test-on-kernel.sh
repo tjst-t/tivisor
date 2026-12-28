@@ -205,7 +205,9 @@ cp -r docs examples "$image$root/"
     mkdir "$image$root/.tmp/firmware"
     cp .tmp/firmware/OVMF.fd "$image$root/.tmp/firmware/"
 }
-for program in sh cp mktemp sleep stty true timeout mke2fs setpriv; do
+# The last lines are for the script for systemd.
+for program in sh cp mktemp sleep stty true timeout mke2fs setpriv \
+    cat chmod chown cmp date flock grep id install ln ls mkdir mv readlink rm rmdir sed stat sync touch; do
     # Not `command -v`, because some of them are also part of the shell.
     path=$(busybox which "$program") || fail "there is no $program"
     add "$path"
