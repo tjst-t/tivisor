@@ -1471,3 +1471,85 @@ fn a_save_that_the_record_does_not_have_needs_the_disks_of_the_save() {
     restored.send(b"x");
     restored.wait_for("A");
 }
+
+/// Lets the host refuse the signal that stops a vCPU, as the settings of a container can.
+fn without_signals(mut command: Command) -> Command {
+    let instruction = |code: u32, jf, k| libc::sock_filter {
+        code: code as u16,
+        jt: 0,
+        jf,
+        k,
+    };
+    // The number of the call is at the start of `seccomp_data`, and the lower half of the third
+    // argument at 32.
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let ret = libc::BPF_RET | libc::BPF_K;
+    let program = [
+        instruction(load, 0, 0),
+        instruction(equal, 3, libc::SYS_tgkill as u32),
+        instruction(load, 0, 32),
+        instruction(equal, 1, libc::SIGUSR1 as u32),
+        instruction(ret, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+        instruction(ret, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    // SAFETY: the function only makes system calls, which are allowed after a fork.
+    unsafe {
+        command.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: program.len() as u16,
+                filter: program.as_ptr().cast_mut(),
+            };
+            let (mode, address) = (libc::SECCOMP_MODE_FILTER, &raw const program);
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0_u64, 0_u64, 0_u64) != 0
+                || libc::prctl(libc::PR_SET_SECCOMP, mode, address) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    };
+    command
+}
+
+/// Such a VM could not be paused, and would not end in time.
+#[test]
+fn without_signals_to_the_vcpus_nothing_starts_or_changes() {
+    let vm = Vm::new();
+    let disk = vm.disk();
+    let with_disk = |mut command: Command| {
+        command.arg("--disk").arg(&disk);
+        command
+    };
+    let refused = |mut command: Command| {
+        let expected = [
+            "cannot send signals to the vCPUs",
+            "Operation not permitted",
+            "check its security settings",
+        ];
+        let before = fs::read(&disk).unwrap();
+        for isolation in ["on", "off"] {
+            // This option cannot be there twice.
+            let mut again = Command::new(command.get_program());
+            again.args(command.get_args());
+            again.args(["--isolation", isolation]);
+            vm.is_refused(without_signals(again), &expected);
+        }
+        assert!(fs::read(&disk).unwrap() == before);
+        command.stdin(Stdio::null());
+        command
+    };
+
+    let mut process = Process::start(refused(with_disk(vm.run("continues"))));
+    process.wait_for("+");
+    process.send(b"x");
+    process.wait_for("+A");
+    vm.save(&process, "saved", true);
+    assert_eq!(process.wait().0, Some(0));
+
+    // The record would refuse the saved VM if the attempts had used it.
+    let mut process = Process::start(refused(with_disk(vm.restore("saved", "continues"))));
+    process.send(b"x");
+    process.wait_for("B");
+    process.turn_off();
+}

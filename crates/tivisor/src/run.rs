@@ -30,6 +30,7 @@ use tivisor::on_panic;
 use tivisor::ownership::RestoredFrom;
 use tivisor::serial::SerialInput;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
+use tivisor::stop;
 use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci, WriteErrors};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
@@ -1028,6 +1029,14 @@ fn create(
     // Everything that comes from the guest, or could, is only used after this.
     isolation.restrict(&mut host).map_err(|e| e.to_string())?;
     lock(interruption).isolation = isolation.status();
+    // With the restrictions, because they can change the answer. Before anything is changed that a saved
+    // VM needs: its disks, its taps and the record.
+    stop::check_signal().map_err(|e| {
+        format!(
+            "cannot send signals to the vCPUs, so the VM could not be paused and might not end in time: \
+             {e}; in a container, check its security settings"
+        )
+    })?;
     #[cfg(test)]
     defects::before_vm();
     // Without one, whoever has started this command learns at once that the VM has failed.

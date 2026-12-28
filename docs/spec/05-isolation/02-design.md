@@ -564,10 +564,10 @@ VMM が RAM のほかに使う量（ページキャッシュを除く）は、�
 | 同じ、`--cap-drop ALL`、`--security-opt no-new-privileges`、`--read-only`、`--network none` を足す | 動いた |
 | Podman、root、ほかは既定値 | 動いた。root の警告が出る |
 | Podman（root で実行）、一般ユーザー（`--user`） | 一時停止と、API からの終了ができた |
-| 同じ、`--security-opt no-new-privileges` を足す | **対応していない。** 起動するが、一時停止が終わらず、終了も期限切れになる（終了コード 3） |
-| Podman、rootless（`--group-add keep-groups`、`--network none`） | 動いた。コンテナの中では root なので、警告が出る。`no-new-privileges` は試していない |
+| 同じ、`--security-opt no-new-privileges` を足す | **対応していない。** 起動も復元も、何も変えずに終了コード 1 で終わる（#307） |
+| Podman、rootless（`--group-add keep-groups`、`--network none`） | 動いた。コンテナの中では root なので、警告が出る。`no-new-privileges` を足しても、一時停止と終了ができた |
 
-- **Podman では `--security-opt no-new-privileges` を付けない。** `docs/running.md` に書いた。TiVisor は、`--isolation off` でなければ、自分でも `PR_SET_NO_NEW_PRIVS` を設定する（2 章）。
+- **Podman では `--security-opt no-new-privileges` を付けない。** `docs/running.md` に書いた。vCPU を止めるシグナルを送れない環境では、一時停止が終わらず、終了も期限切れになる。このため、起動のときに送ってみて、断られたら VM を作る前に終わる（[動作](../01-vm-execution/01-behavior.md)の S-V4）。ディスク、保存データ、実行権の記録が変わらず、付けないコンテナで続けて復元できることも確かめた。TiVisor は、`--isolation off` でなければ、自分でも `PR_SET_NO_NEW_PRIVS` を設定する（2 章）。
 - **`docker stop` は、既定では 10 秒しか待たない。** 書き込めるディスクのある VM は、ゲストの停止を 30 秒まで待つ。止まらないゲストでは、10 秒後に SIGKILL で終わった（終了コード 137）。`docker stop -t 90` では、30 秒後に TiVisor が自分で終わった（143）。`docs/running.md` に書いた。
 - Docker の中で、`run`、`api`、`reset`、`linux`、`restore_command`、`ownership_command`、`isolation` のテストと、`tivisor` コマンドの単体テストも実行し、root と一般ユーザーのどちらでも成功した。`tests/run.rs` のうち 7 件は、初めは root で失敗した。テストが一般ユーザーを前提にしていたためである。4 件は root でも動くように直し、3 件は root では何も調べずに成功し、`NOT TESTED` と表示する（見えるのは `-- --nocapture` を付けたときだけ）。
 - **実行権の記録（`--ownership`、#302）：** ホストの判定には、コンテナの中の `/etc/machine-id` を使う。使い捨ての VM の中の Docker と Podman で、`tivisor` を入れた小さいイメージを作って確かめた。

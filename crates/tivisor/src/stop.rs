@@ -14,11 +14,12 @@ use std::mem::{MaybeUninit, offset_of};
 use std::os::fd::RawFd;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError, mpsc};
 use std::time::Duration;
 
 use kvm_bindings::kvm_run;
 
+use crate::seccomp::{self, Allowed};
 use crate::vm::VmKeepAlive;
 
 /// How long to wait for a vCPU before sending a request again. One request is enough
@@ -194,6 +195,34 @@ impl Running<'_> {
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         *self.0.thread() = None;
+    }
+}
+
+/// Sends the signal to a new thread, in the same way as to a vCPU. An error means that the host refuses
+/// it, or the thread. A VM could then not be paused, and not end in time.
+///
+/// The host can decide this for each process, so call it after the process has restricted itself.
+pub fn check_signal() -> io::Result<()> {
+    let (tell, thread) = mpsc::channel();
+    let (done, wait) = mpsc::channel::<()>();
+    let receiver = seccomp::spawn("signal check", Allowed::common(), move || {
+        accept_signal();
+        // SAFETY: this call has no preconditions.
+        let _ = tell.send(unsafe { libc::pthread_self() });
+        // Until the signal is sent.
+        let _ = wait.recv();
+    })?;
+    let error = match thread.recv() {
+        // SAFETY: the thread is alive, because it waits.
+        Ok(thread) => unsafe { libc::pthread_kill(thread, SIGNAL) },
+        Err(_) => libc::ESRCH,
+    };
+    drop(done);
+    // Its only possible panic has a message of its own.
+    let _ = receiver.join();
+    match error {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
     }
 }
 
