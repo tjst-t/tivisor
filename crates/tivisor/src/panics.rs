@@ -47,28 +47,28 @@ pub struct Backtraces {
     thread: Cell<Option<Starting<()>>>,
 }
 
+/// The system calls of the thread `backtraces`.
+fn allowed() -> Allowed {
+    Allowed::common()
+}
+
 impl Backtraces {
     fn new(messages: Output) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel();
-        let thread = seccomp::start(
-            "backtraces",
-            Allowed::common(),
-            find_names_early,
-            move || {
-                for work in receiver {
-                    match work {
-                        Work::Report(title, backtrace) => {
-                            #[cfg(test)]
-                            crate::run::defects::before_backtrace();
-                            messages.message(&format!("{title}\n{backtrace}"));
-                        }
-                        Work::Flush(done) => {
-                            let _ = done.send(());
-                        }
+        let thread = seccomp::start("backtraces", allowed(), find_names_early, move || {
+            for work in receiver {
+                match work {
+                    Work::Report(title, backtrace) => {
+                        #[cfg(test)]
+                        crate::run::defects::before_backtrace();
+                        messages.message(&format!("{title}\n{backtrace}"));
+                    }
+                    Work::Flush(done) => {
+                        let _ = done.send(());
                     }
                 }
-            },
-        )?;
+            }
+        })?;
         Ok(Self {
             work: sender,
             thread: Cell::new(Some(thread)),
@@ -238,6 +238,11 @@ mod tests {
     use super::*;
     use crate::output::{Format, Line};
     use crate::test_process::{Process, VARIABLE, full_pipe, read};
+
+    #[test]
+    fn the_list_is_known() {
+        crate::lists::check("backtraces", &allowed(), &[]);
+    }
 
     #[test]
     fn panics_of_one_place_are_reported_once_a_minute() {

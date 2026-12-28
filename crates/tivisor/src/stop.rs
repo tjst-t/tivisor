@@ -220,13 +220,18 @@ impl fmt::Display for SignalCheckError {
 
 impl std::error::Error for SignalCheckError {}
 
+/// The system calls of the thread `signal check`.
+fn allowed() -> Allowed {
+    Allowed::common()
+}
+
 /// Sends the signal to a new thread, in the same way as to a vCPU.
 ///
 /// The host can decide this for each process, so call it after the process has restricted itself.
 pub fn check_signal() -> Result<(), SignalCheckError> {
     let (tell, thread) = mpsc::channel();
     let (done, wait) = mpsc::channel::<()>();
-    let receiver = seccomp::spawn("signal check", Allowed::common(), move || {
+    let receiver = seccomp::spawn("signal check", allowed(), move || {
         accept_signal();
         // SAFETY: this call has no preconditions.
         let _ = tell.send(unsafe { libc::pthread_self() });
@@ -296,6 +301,11 @@ mod tests {
     use crate::host::Host;
     use crate::topology::Topology;
     use crate::vm::VmBuilder;
+
+    #[test]
+    fn the_list_is_known() {
+        crate::lists::check("signal check", &allowed(), &[]);
+    }
 
     /// Lets the host refuse some system calls of this thread with an error.
     fn refuse(calls: &[libc::c_long], error: libc::c_int) {

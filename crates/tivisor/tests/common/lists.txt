@@ -2,7 +2,7 @@ The system calls that each thread may make. tests/common/lists.rs reads this.
 
 A call with the numbers of its arguments and their values is only allowed with these. Is and
 HasOneOf look at 32 bits, LongIs and LongWithout at 64. After an arrow is what else the kernel does.
-Threads that are not here have only the common list.
+An empty list means that the thread has only the common one.
 
 [common]
 futex()
@@ -302,3 +302,11 @@ ioctl(Is(1, 0x8030ae7c))
 [console]
 ioctl(Is(1, 0x4020aea5))
 ioctl(Is(1, 0x4008ae6a))
+
+[api-close]
+
+[backtraces]
+
+[signal check]
+
+[ram]

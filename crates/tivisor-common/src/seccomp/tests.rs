@@ -176,3 +176,48 @@ fn what_a_list_lacks_is_known() {
     };
     assert_eq!(other.missing(&list(&[&[first]])).len(), 1);
 }
+
+#[test]
+fn numbers_that_are_no_errors_are_not_accepted() {
+    for error in [i32::MIN, -1, 0, 4096, 0x7fff_0000] {
+        let refuse = || Allowed::common().refuse(libc::SYS_uname, error);
+        assert!(std::panic::catch_unwind(refuse).is_err(), "{error}");
+    }
+    for error in [1, 4095] {
+        let mut allowed = Allowed::common();
+        allowed.refuse(libc::SYS_uname, error);
+        let expected = libc::SECCOMP_RET_ERRNO | error as u32;
+        assert_eq!(allowed.action_of(libc::SYS_uname, []), expected);
+    }
+}
+
+/// Its length has 16 bits. Without the upper ones, the kernel would get only a part of it.
+#[test]
+fn a_program_that_is_too_long_is_not_applied() {
+    let mut allowed = Allowed::common();
+    while allowed.program().len() <= 1 << 16 {
+        for _ in 0..1000 {
+            allowed.add(libc::SYS_uname, []);
+        }
+    }
+    let message = allowed.apply().unwrap_err().to_string();
+    assert!(message.contains("too long"), "{message}");
+}
+
+/// The largest rule that is possible.
+#[test]
+fn all_conditions_of_a_rule_count() {
+    let mut allowed = Allowed::common();
+    allowed.add(
+        libc::SYS_uname,
+        [0, 1, 2, 3, 4, 5].map(|index| Argument::LongIs(index, 7)),
+    );
+    assert!(allowed.permits(libc::SYS_uname, [7; 6]));
+    for index in 0..6 {
+        for wrong in [8, 1 << 32 | 7] {
+            let mut arguments = [7; 6];
+            arguments[index] = wrong;
+            assert!(!allowed.permits(libc::SYS_uname, arguments), "{index}");
+        }
+    }
+}

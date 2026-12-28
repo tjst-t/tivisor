@@ -182,7 +182,13 @@ impl Allowed {
     }
 
     /// Lets this call fail with an error, unless it is allowed too.
+    ///
+    /// # Panics
+    ///
+    /// If the kernel has no such error. Zero would be a success, and larger numbers would change
+    /// what the kernel does.
     pub fn refuse(&mut self, call: libc::c_long, error: libc::c_int) {
+        assert!((1..=4095).contains(&error), "{error} is not an error");
         self.refused.push(Rule {
             call,
             conditions: Vec::new(),
@@ -198,8 +204,19 @@ impl Allowed {
         missing.map(text).collect()
     }
 
-    /// Also allows this call if all conditions are true.
+    /// Also allows this call if all conditions are true. There can be one for each of the six
+    /// arguments. With many more, the jumps in the program would be too long.
+    ///
+    /// ```
+    /// # use tivisor_common::seccomp::{Allowed, Argument};
+    /// Allowed::common().add(libc::SYS_ioctl, [Argument::Is(1, 0); 6]);
+    /// ```
+    /// ```compile_fail
+    /// # use tivisor_common::seccomp::{Allowed, Argument};
+    /// Allowed::common().add(libc::SYS_ioctl, [Argument::Is(1, 0); 7]);
+    /// ```
     pub fn add<const N: usize>(&mut self, call: libc::c_long, conditions: [Argument; N]) {
+        const { assert!(N <= 6, "a call has six arguments") };
         self.rules.push(Rule {
             call,
             conditions: conditions.into(),
@@ -257,7 +274,7 @@ impl Allowed {
         };
         let jump = |code: u32, k: u32, jt: usize, jf: usize| libc::sock_filter {
             code: code as u16,
-            // A rule has at most a few tests.
+            // A rule has at most twelve tests, see `add`.
             jt: jt as u8,
             jf: jf as u8,
             k,
@@ -315,8 +332,12 @@ impl Allowed {
             _ => Err(failed(io::Error::last_os_error())),
         };
         let mut program = self.program();
+        let len = u16::try_from(program.len()).map_err(|_| {
+            let text = "the program for the kernel is too long";
+            failed(io::Error::new(io::ErrorKind::InvalidInput, text))
+        })?;
         let program = libc::sock_fprog {
-            len: program.len() as u16,
+            len,
             filter: program.as_mut_ptr(),
         };
         no_new_privileges().map_err(failed)?;

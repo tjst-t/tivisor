@@ -7,6 +7,9 @@
 //! [`record`](crate::record) and [`codes`](crate::codes) create both directions from one list. The
 //! list has to name every field or variant, otherwise it does not compile.
 //!
+//! A type must not contain itself, not even in a list or a box. Nothing limits the depth, so data
+//! could make [`Item::read`] use up the stack, which ends the process.
+//!
 //! Numbers are little endian. A list begins with the number of its items, as a `u32`. The format of
 //! saved states is made of these values, so a change here is a change of that format.
 

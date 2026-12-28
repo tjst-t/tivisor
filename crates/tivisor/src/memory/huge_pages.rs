@@ -324,6 +324,11 @@ fn describe(error: &io::Error, allocation: RamAllocation) -> String {
 /// Gives the kernel an advice for a part of the RAM ([`Mapping::advise`]).
 type Advise<'a> = dyn Fn(Range<usize>, libc::c_int) -> io::Result<()> + Sync + 'a;
 
+/// The system calls of the threads `ram`.
+fn allowed() -> Allowed {
+    Allowed::common()
+}
+
 /// Allocates all pages of `ranges` and combines them. Returns the error if some could not be
 /// combined.
 ///
@@ -342,7 +347,7 @@ fn allocate_all(
     let work = Work::new(advise, ranges);
     let (own, others) = seccomp::with_helpers(
         "ram",
-        &Allowed::common(),
+        &allowed(),
         threads - 1,
         || work.run(&|| false),
         || work.run(canceled),

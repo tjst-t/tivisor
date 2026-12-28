@@ -59,6 +59,12 @@ fn describe(list: &Allowed, files: &[(i32, &str)]) -> Vec<String> {
     list.rules().map(describe).collect()
 }
 
+/// Whether `lists.txt` has a list with this name.
+#[allow(dead_code, reason = "only the library uses it")]
+pub fn has(title: &str) -> bool {
+    KNOWN.lines().any(|line| line == format!("[{title}]"))
+}
+
 /// Fails if this is not the list with this name in `lists.txt`.
 ///
 /// Whoever changes a list has to change the file. Its difference then shows what the thread can do

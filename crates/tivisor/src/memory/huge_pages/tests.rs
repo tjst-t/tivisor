@@ -21,6 +21,11 @@ thread_local! {
     pub(crate) static MEMINFO: Cell<Option<ReadMeminfo>> = const { Cell::new(None) };
 }
 
+#[test]
+fn the_list_is_known() {
+    crate::lists::check("ram", &allowed(), &[]);
+}
+
 /// Whether the settings of the host allow 2 MiB pages in shared memory with
 /// `MADV_HUGEPAGE`.
 pub(crate) fn shmem_thp_is_allowed() -> bool {

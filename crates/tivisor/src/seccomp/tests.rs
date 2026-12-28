@@ -1,10 +1,11 @@
 use std::cell::Cell;
-use std::fs::File;
+use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -21,11 +22,88 @@ thread_local! {
 /// Every list begins with what the crate `tivisor-common` has for all programs of TiVisor. So a call
 /// that another program needs must not get into the lists of the VMM unnoticed.
 #[test]
-fn the_lists_for_every_thread_and_for_interrupts_are_known() {
+fn the_list_for_every_thread_is_known() {
     lists::check("common", &Allowed::common(), &[]);
-    let mut timer = Allowed::common();
-    timer.add_interrupts();
-    lists::check("interrupt-timer", &timer, &[]);
+}
+
+/// The part of each source file that is not only for tests, with the name of the file. The second
+/// result has all other text.
+fn sources() -> (Vec<(String, String)>, String) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut product, mut tests) = (Vec::new(), String::new());
+    let mut waiting = vec![root.clone()];
+    while let Some(path) = waiting.pop() {
+        if path.is_dir() {
+            let entries = fs::read_dir(path).unwrap();
+            waiting.extend(entries.map(|entry| entry.unwrap().path()));
+            continue;
+        }
+        let name = path.strip_prefix(&root).unwrap().to_str().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let is_test = name.contains("tests") || name.contains("defects");
+        let start = match is_test {
+            true => 0,
+            false => text.find("#[cfg(test)]\nmod tests {").unwrap_or(text.len()),
+        };
+        tests += &text[start..];
+        product.push((name.to_owned(), text[..start].into()));
+    }
+    (product, tests)
+}
+
+/// The function that has the last line of `text`. A function inside of it is not meant.
+fn last_function(text: &str) -> &str {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let last = indent(text.lines().next_back().unwrap_or_default());
+    let mut before = text.lines().rev().filter(|line| indent(line) < last);
+    let line = before.find(|line| line.contains("fn ")).unwrap_or_default();
+    line.split_once("fn ").map_or("", |(_, function)| function)
+}
+
+/// Otherwise nobody would notice that such a thread gets more calls.
+///
+/// This only knows how the code of TiVisor creates threads and lists. It is against mistakes.
+#[test]
+fn the_list_of_each_thread_is_compared() {
+    let (product, tests) = sources();
+    let mut names = Vec::new();
+    for (file, text) in &product {
+        for function in ["spawn(", "start(", "with_helpers("] {
+            for call in text.split(&format!("seccomp::{function}")).skip(1) {
+                match call.trim_start().strip_prefix('"') {
+                    Some(name) => names.push(name.split('"').next().unwrap()),
+                    // Their name has a number.
+                    None if file == "vcpu_threads.rs" => names.push("vcpu-N"),
+                    None => panic!("{file}: the name of the thread is not in the call"),
+                }
+            }
+        }
+        // A test can only compare what a function returns.
+        for (position, _) in text.match_indices("Allowed::common()") {
+            let start = text[..position].rfind('\n').map_or(0, |end| end + 1);
+            let end = start + text[start..].find('A').unwrap();
+            let function = last_function(&text[..end]);
+            let known = ["allowed", "calls_of_the_process(", "common("];
+            let is_known = known.iter().any(|name| function.starts_with(name));
+            assert!(
+                is_known,
+                "{file}: only `allowed` can create a list, not {function}"
+            );
+        }
+    }
+    for name in &names {
+        assert!(
+            lists::has(name),
+            "lists.txt has nothing for the thread {name}"
+        );
+        let title = format!("\"{name}\"");
+        assert!(
+            tests.contains(&title),
+            "no test compares the list of {name}"
+        );
+    }
+    // Fewer would mean that this no longer finds them.
+    assert_eq!(names.len(), 15, "{names:?}");
 }
 
 /// The threads that send interrupts, and stop vCPUs, can do nothing else with a VM.

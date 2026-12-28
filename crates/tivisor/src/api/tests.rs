@@ -51,6 +51,7 @@ fn the_lists_of_the_threads_are_known() {
     let operations = super::control::allowed_for_operations();
     lists::check("api-operation", &operations, &[]);
     lists::check("console", &super::console::allowed(), &[]);
+    lists::check("api-close", &super::descriptors::allowed(), &[]);
 }
 
 fn terminated(message: &str) -> Vec<u8> {

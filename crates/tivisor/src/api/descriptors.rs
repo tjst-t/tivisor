@@ -38,13 +38,18 @@ pub(super) struct Closer {
     waiting: Arc<AtomicUsize>,
 }
 
+/// The system calls of the thread `api-close`. It only waits and closes, for which everything has
+/// the calls.
+pub(super) fn allowed() -> Allowed {
+    Allowed::common().always()
+}
+
 impl Closer {
     pub(super) fn new() -> io::Result<Self> {
         let (queue, descriptors) = mpsc::channel::<OwnedFd>();
         let waiting = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&waiting);
-        // It only waits and closes. Everything needs these calls.
-        seccomp::spawn("api-close", Allowed::common().always(), move || {
+        seccomp::spawn("api-close", allowed(), move || {
             for descriptor in descriptors {
                 drop(descriptor);
                 counter.fetch_sub(1, Ordering::Release);

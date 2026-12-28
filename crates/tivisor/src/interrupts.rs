@@ -207,6 +207,13 @@ impl fmt::Debug for Interrupts {
     }
 }
 
+/// The system calls of the thread `interrupt-timer`.
+fn allowed() -> Allowed {
+    let mut allowed = Allowed::common();
+    allowed.add_interrupts();
+    allowed
+}
+
 impl Interrupts {
     /// Creates the controllers that are not in KVM. KVM must already have reserved
     /// [`RESERVED_GSIS`].
@@ -225,9 +232,7 @@ impl Interrupts {
             changed: Condvar::new(),
         });
         let for_timer = Arc::clone(&shared);
-        let mut allowed = Allowed::common();
-        allowed.add_interrupts();
-        let timer = seccomp::spawn("interrupt-timer", allowed, move || for_timer.run_timer())?;
+        let timer = seccomp::spawn("interrupt-timer", allowed(), move || for_timer.run_timer())?;
         Ok(Self(Arc::new(Owner {
             shared,
             timer: Some(timer),
@@ -521,6 +526,11 @@ mod tests {
     use crate::range_map::AddressRange;
     use crate::topology::Topology;
     use crate::vm::{Vm, VmBuilder};
+
+    #[test]
+    fn the_list_is_known() {
+        crate::lists::check("interrupt-timer", &allowed(), &[]);
+    }
 
     fn vm(vcpus: u32) -> Vm {
         let host = Host::open().expect("these tests need a host that passes `tivisor check`");
