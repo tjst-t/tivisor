@@ -23,7 +23,7 @@
       <div class="dayhead-date">12/27<small>2026 年・日曜日</small></div>
       <div>
         <h1>VM を保存して復元するコマンドと、シリアルコンソールができた</h1>
-        <div class="counts">main へのコミット 69、追加された機能 11、修正されたバグ 9、設計の決定 1</div>
+        <div class="counts">main へのコミット 76、追加された機能 13、修正されたバグ 9、設計の決定 1</div>
       </div>
     </div>
     <p class="lede"><code>tivisor save</code> で動いている VM をファイルに保存し、<code>tivisor restore</code> で続きを動かせるようになった。UEFI で起動した VM にも使える。違うディスクでの復元や二重の復元を見つけて断る仕組みと、保存と復元を 10,000 回繰り返す試験も加えた。端末から VM を操作する <code>tivisor console</code> と、VM ごとの systemd の設定例もできた。</p>
@@ -40,6 +40,8 @@
         <li><a href="#f-rescue">コンソールからの復旧</a></li>
         <li><a href="#f-bars">割り当てられない BAR の通知</a></li>
         <li><a href="#f-systemd">systemd の設定例</a></li>
+        <li><a href="#f-start">起動の引数</a></li>
+        <li><a href="#f-hide">操作用コマンドの保護</a></li>
         <li><a href="#f-stress">繰り返し試験</a></li>
       </ul></div>
       <div><h4>修正されたバグ</h4><ul>
@@ -326,14 +328,52 @@
     </figure>
   </article>
 
+  <article class="entry c-api" id="f-start">
+    <h3>停止したままの起動と、管理するプログラムのための引数</h3>
+    <p class="refs"><span class="area-tag" data-area="api"></span><span>commit <span class="hash">7f91e97</span>、<span class="hash">9b3a7e5</span></span><span>Backlog #160</span><span>VMM のソケットの設計 3 章、10.1</span></p>
+    <dl class="why">
+      <dt>`--paused`</dt><dd>VM を用意し、<code>tivisor resume</code> を受けるまでゲストの命令を 1 つも実行しない。その間に、vCPU のスレッドを使う CPU を決めるなどの準備ができる。<code>tivisor restore</code> でも使える。</dd>
+      <dt>`--failure-timeout`</dt><dd>異常で止まった VM を、指定した秒数だけ残す。その間に状態を調べて、リセットか終了を選べる。上限は 7 日。シグナルを受ければ、すぐに終わる。</dd>
+      <dt>`--api-fd`</dt><dd>起動した側が作った、待ち受け中のソケットを引き継ぐ。前のプロセス宛ての要求が次の VM に届かないように、ほとんどの要求で、相手のプロセスの ID（<code>instance</code>）を必須にする。</dd>
+      <dt>`--api-user`</dt><dd>もう 1 人のユーザーに接続を許す。そのユーザーは、VM に対してすべての操作ができる。</dd>
+      <dt>実行権の記録</dt><dd>復元で「使用中」と書くのは、VM を動かすと決まった後にする。<code>restore --paused</code> で待っている間に終えても、同じ保存データをもう一度使える。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 150" role="img" aria-label="停止したままの起動。VM を用意して待ち、再開を受けてから記録を書いて動かす">
+        <g class="vm"><rect class="tint" x="10" y="30" width="150" height="52" rx="4"/><text x="85" y="53" text-anchor="middle" class="t-b">VM を用意</text><text x="85" y="70" text-anchor="middle" class="t-s">--paused</text></g>
+        <path class="ln" d="M160,56 H186" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="190" y="30" width="130" height="52" rx="4"/><text x="255" y="53" text-anchor="middle" class="t-b">待つ</text><text x="255" y="70" text-anchor="middle" class="t-s">命令は実行しない</text></g>
+        <path class="ln" d="M320,56 H416" marker-end="url(#ah)"/>
+        <text x="368" y="48" text-anchor="middle" class="t-s">resume</text>
+        <g class="save"><rect class="tint" x="420" y="30" width="150" height="52" rx="4"/><text x="495" y="53" text-anchor="middle" class="t-b">「使用中」と書く</text><text x="495" y="70" text-anchor="middle" class="t-s">実行権の記録</text></g>
+        <path class="ln" d="M570,56 H596" marker-end="url(#ah)"/>
+        <g class="vcpu"><rect class="tint" x="600" y="30" width="150" height="52" rx="4"/><text x="675" y="53" text-anchor="middle" class="t-b">動かす</text><text x="675" y="70" text-anchor="middle" class="t-s">装置、vCPU の順</text></g>
+        <path class="ln-soft" d="M255,82 V108" marker-end="url(#ah-soft)"/>
+        <text x="255" y="128" text-anchor="middle" class="t-s">ここで終えれば、記録も保存データも元のまま</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-vm" id="f-hide">
+    <h3>VM を操作するコマンドを、同じユーザーのプロセスから守る</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">8e74cc6</span></span><span>Backlog #276</span><span>隔離の設計 9 章</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd><code>tivisor save</code> や <code>console</code> は、VMM と同じユーザーで、systemd のサービスの制限の外で動く。乗っ取られた VMM が自分の制限も破ると、これらのプロセスを通して、サービスの制限を避けられるおそれがあった。</dd>
+      <dt>仕組み</dt><dd>引数を読む前に <code>PR_SET_DUMPABLE</code> を 0 にする。同じユーザーのほかのプロセスは、メモリや開いているファイルを <code>/proc</code> から読めなくなる。設定に失敗したら、警告して続ける。</dd>
+      <dt>限界</dt><dd>起動してから設定するまでの短い間は守れない。</dd>
+    </dl>
+
+  </article>
+
   <article class="entry c-save" id="f-stress">
     <h3>保存と復元を 10,000 回繰り返す試験</h3>
-    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">a96985b</span>、<span class="hash">31e473a</span>、<span class="hash">72778f1</span></span><span>Backlog #74、#264</span><span>docs/spec/01-vm-execution/03-design.md の 6 章</span></p>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">a96985b</span>、<span class="hash">31e473a</span>、<span class="hash">72778f1</span>、<span class="hash">f81f8e6</span>、<span class="hash">1c91493</span></span><span>Backlog #74、#86、#264、#281</span><span>docs/spec/01-vm-execution/03-design.md の 6 章</span></p>
     <dl class="why">
       <dt>課題</dt><dd>割り込みの欠落や時計の逆行は、まれにしか起きないので、普通のテストでは見つけられない。</dd>
       <dt>仕組み</dt><dd>4 vCPU の小さなゲストが、レベル、エッジ、vCPU 間の割り込み、NMI、LAPIC タイマーを使い続ける。その間に停止、再開、保存、復元、リセットを繰り返し、割り込みの欠落と余分を 1 回単位で数える。Linux では、4 種類の時計が戻らないことを調べる。</dd>
       <dt>結果</dt><dd>10,000 回の保存と復元を、乱数の種を変えて 8 回行い、欠落、余分、時計の逆行はなかった。Linux でも 10,000 回で逆行と欠落はなかった。Intel のホスト、Linux 7.0 での結果で、AMD では試していない。</dd>
       <dt>試験の検証</dt><dd>製品をわざと壊しても成功する場合が見つかったので、判定を足した。すべての時計がそろって戻る誤りは、復元のたびに起きるなら約 7 µs から見つけられる。</dd>
+      <dt>ディスクと NIC</dt><dd>読み書き、フラッシュ、送受信を続けながら保存と復元を繰り返す試験も加えた。要求の欠落と重複、データの破損、フレームの欠落を調べる。本物の tap でも、Linux が通信を続ける間に 10 回の保存と復元を行う。</dd>
       <dt>普段のテスト</dt><dd>普段は約 10 秒の短い版だけを実行する。長い版は <code>scripts/long-tests.sh</code> で実行する。</dd>
     </dl>
   </article>
@@ -587,11 +627,13 @@
 
   <article class="entry bug c-base" id="b-minor">
     <h3>そのほかの修正</h3>
-    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">0b02ac4</span>、<span class="hash">ea697f7</span>、<span class="hash">1d6bbf0</span>、<span class="hash">066a72f</span>、<span class="hash">540d09f</span></span><span>Backlog #164、#199、#243、#244、#255</span></p>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">0b02ac4</span>、<span class="hash">ea697f7</span>、<span class="hash">1d6bbf0</span>、<span class="hash">066a72f</span>、<span class="hash">540d09f</span>、<span class="hash">0300924</span>、<span class="hash">96ed64c</span></span><span>Backlog #164、#199、#243、#244、#255、#279、#286</span></p>
     <dl class="why">
       <dt>電源断の直後のシグナル</dt><dd>ゲストが電源を切った直後にシグナルが届くと、読まれない出力を最大 10 秒待っていた。1 秒進まなければ終わるようにした（<span class="hash">0b02ac4</span>）。</dd>
       <dt>tap の設定</dt><dd>動作中の設定の変更が 30 秒を過ぎても終わらないとき、誰にも知らせていなかった。<code>IoNotFinished</code> のイベントを出す（<span class="hash">1d6bbf0</span>）。ヘッダーの大きさの設定に失敗したときの、誤ったエラーの文も直した（<span class="hash">ea697f7</span>）。</dd>
       <dt>BAR の通知</dt><dd>割り当て漏れを一度知らせた BAR が、後で使えるようになってからまた見えなくなっても、知らせていなかった（<span class="hash">066a72f</span>）。</dd>
+      <dt>保存と復元の案内</dt><dd>保存の結果が分からないときに、残ったファイルを使ってよい条件を示す。引数では直せない復元の失敗で、引数を見直すように案内しない（<span class="hash">0300924</span>）。</dd>
+      <dt>ディスクの比較</dt><dd>読み取り専用で DISCARD も指定したブロックデバイスでは、内容を 1 か所も記録していなかった。普通の読み取り専用のディスクと同じように記録する（<span class="hash">96ed64c</span>）。</dd>
       <dt>文書</dt><dd>README と、Ubuntu を試す手順の、管理 API についての古い説明を直した（<span class="hash">540d09f</span>）。</dd>
     </dl>
   </article>
@@ -645,7 +687,7 @@
 
   <h2>この日のコミット</h2>
   <details class="commits">
-    <summary>69 件の一覧（時刻は日本時間）</summary>
+    <summary>76 件の一覧（時刻は日本時間）</summary>
     <ol>
       <li><span class="hash">3a2331d</span><span class="time">00:07</span><span>開発の履歴を 12/26 の変更に合わせて更新（#20）</span></li>
       <li><span class="hash">e18520a</span><span class="time">00:09</span><span>時計を大きく進めたときの制限を記載（#75）</span></li>
@@ -713,9 +755,16 @@
       <li><span class="hash">c2764b4</span><span class="time">21:33</span><span>systemd の説明書から、データを消すコマンドをなくす（#280）</span></li>
       <li><span class="hash">d4422dc</span><span class="time">21:37</span><span>失敗した書き込みを、ディスクの比較から外す（#275）</span></li>
       <li><span class="hash">31e473a</span><span class="time">21:38</span><span>繰り返し試験が見逃す誤りを減らす（#264）</span></li>
+      <li><span class="hash">f81f8e6</span><span class="time">21:57</span><span>I/O を続けながら保存と復元を繰り返す試験（#86）</span></li>
       <li><span class="hash">196c9d7</span><span class="time">22:13</span><span>閉じたソケットを使うテストを修正（#275）</span></li>
+      <li><span class="hash">1c91493</span><span class="time">22:32</span><span>待ち切れたテストで vCPU の状態を記録する（#281）</span></li>
       <li><span class="hash">8d14329</span><span class="time">23:08</span><span>ディスクのロックを確かめるテストを修正（#282）</span></li>
       <li><span class="hash">0fd7246</span><span class="time">23:08</span><span>実行権の記録の警告と説明を改善（#282）</span></li>
+      <li><span class="hash">0300924</span><span class="time">23:13</span><span>結果が分からない保存と、直せない失敗の案内を修正（#279）</span></li>
+      <li><span class="hash">8e74cc6</span><span class="time">23:20</span><span>VM を操作するコマンドを、同じユーザーのプロセスから守る（#276）</span></li>
+      <li><span class="hash">96ed64c</span><span class="time">23:30</span><span>ディスクの内容の比較で、読み取り専用と FLUSH の失敗を正しく扱う（#286）</span></li>
+      <li><span class="hash">7f91e97</span><span class="time">23:57</span><span>停止したままの起動、異常の後の待ち時間、ソケットの引き継ぎなどの引数（#160）</span></li>
+      <li><span class="hash">9b3a7e5</span><span class="time">23:57</span><span>実行権の記録を、VM を動かすと決まってから書く（#160）</span></li>
     </ol>
   </details>
 

@@ -94,7 +94,7 @@ Skill `plain-it-japanese` に従う。日本の IT エンジニアがふだん�
 | `vcpu` | vCPU | 実行ループ、停止と再開、CPUID、状態の取得と設定 |
 | `io` | 装置・構成変更 | 装置への振り分け、全装置の停止、制御スレッド、シリアル |
 | `irq` | 割り込み・時計・電源 | IOAPIC、MSI-X、ACPI の表、電源操作、RTC、PM timer、時計の取得と設定、VM Generation ID |
-| `pci` | PCI・virtio | 設定空間、BAR の配置、virtqueue、virtio の共通部分 |
+| `pci` | PCI・virtio | 設定空間、BAR の配置、virtqueue、virtio の共通部分、直接割り当ての部品 |
 | `disk` | ディスク・NIC | virtio-blk、virtio-net、`--disk` と `--nic` |
 | `mem` | メモリ | ゲスト RAM、アドレスマップ、変更したページの記録 |
 | `save` | 保存・実行権 | VM の保存と復元の手順、保存データの形式、RAM のファイル、装置の状態の型、実行権の記録 |

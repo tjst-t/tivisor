@@ -93,7 +93,7 @@
       <g class="io"><rect class="tint" x="170" y="284" width="170" height="52" rx="4"/><text x="255" y="307" text-anchor="middle" class="t-b">DeviceBus</text><text x="255" y="324" text-anchor="middle" class="t-s">アドレスから装置を探す</text><rect class="tint" x="400" y="284" width="170" height="52" rx="4"/><text x="485" y="307" text-anchor="middle" class="t-b">Control</text><text x="485" y="324" text-anchor="middle" class="t-s">制御スレッド</text><rect class="tint" x="720" y="284" width="190" height="52" rx="4"/><text x="815" y="307" text-anchor="middle" class="t-b">Serial（COM1）</text><text x="815" y="324" text-anchor="middle" class="t-s">送信と受信</text></g>
       <g class="irq"><rect class="tint" x="170" y="384" width="170" height="52" rx="4"/><text x="255" y="407" text-anchor="middle" class="t-b">電源、RTC、PM timer</text><text x="255" y="424" text-anchor="middle" class="t-s">ACPI の表で知らせる</text><rect class="tint" x="400" y="384" width="170" height="52" rx="4"/><text x="485" y="407" text-anchor="middle" class="t-b">IOAPIC</text><text x="485" y="424" text-anchor="middle" class="t-s">レベルとエッジ</text><rect class="tint" x="720" y="384" width="190" height="52" rx="4"/><text x="815" y="407" text-anchor="middle" class="t-b">MSI-X</text><text x="815" y="424" text-anchor="middle" class="t-s">ベクターごとの宛先</text></g>
       <g class="pci"><rect class="tint" x="170" y="484" width="170" height="52" rx="4"/><text x="255" y="507" text-anchor="middle" class="t-b">設定空間、BAR</text><text x="255" y="524" text-anchor="middle" class="t-s">配置を毎回計算</text><rect class="tint" x="400" y="484" width="170" height="52" rx="4"/><text x="485" y="507" text-anchor="middle" class="t-b">virtio の装置</text><text x="485" y="524" text-anchor="middle" class="t-s">乱数、ディスク、NIC</text><rect class="tint" x="720" y="484" width="190" height="52" rx="4"/><text x="815" y="507" text-anchor="middle" class="t-b">DeviceThread</text><text x="815" y="524" text-anchor="middle" class="t-s">キューを処理</text></g>
-      <g class="disk"><rect class="tint" x="585" y="580" width="150" height="52" rx="4"/><text x="660" y="603" text-anchor="middle" class="t-b">ディスクの I/O</text><text x="660" y="620" text-anchor="middle" class="t-s">ディスクごとに 8 スレッド</text><rect class="tint" x="765" y="580" width="145" height="52" rx="4"/><text x="837.5" y="603" text-anchor="middle" class="t-b">tap の読み書き</text><text x="837.5" y="620" text-anchor="middle" class="t-s">DeviceThread の中</text></g>
+      <g class="disk"><rect class="tint" x="585" y="580" width="150" height="52" rx="4"/><text x="660" y="603" text-anchor="middle" class="t-b">ディスクの I/O</text><text x="660" y="620" text-anchor="middle" class="t-s">ディスクごとに 8〜64 本</text><rect class="tint" x="765" y="580" width="145" height="52" rx="4"/><text x="837.5" y="603" text-anchor="middle" class="t-b">tap の読み書き</text><text x="837.5" y="620" text-anchor="middle" class="t-s">DeviceThread の中</text></g>
       <g class="mem"><rect class="tint" x="170" y="670" width="170" height="52" rx="4"/><text x="255" y="693" text-anchor="middle" class="t-b">AddressMap</text><text x="255" y="710" text-anchor="middle" class="t-s">重なりのない配置</text><rect class="tint" x="400" y="670" width="170" height="52" rx="4"/><text x="485" y="693" text-anchor="middle" class="t-b">GuestMemory</text><text x="485" y="710" text-anchor="middle" class="t-s">封印した共有メモリ</text></g>
       <path class="ln" d="M745,536 V560 H660 V576" marker-end="url(#ah)"/>
       <path class="ln" d="M837,536 V576" marker-end="url(#ah)"/>
@@ -185,6 +185,7 @@
       <li>ゲストがキューに要求を置くと、ioeventfd の通知で <code>DeviceThread</code> が動き、要求を検査する。</li>
       <li>ディスクの要求は、ディスクごとの I/O 用のスレッドに渡す。NIC のフレームは、<code>DeviceThread</code> が tap と直接やり取りする。</li>
       <li>結果をゲストの RAM に書き、MSI-X で割り込みを送る。</li>
+      <li><code>--write-errors pause</code> を付けたとき、ホストの都合で書けなければ、要求を残して VM を止める。直した後にやり直す。</li>
     </ol>
 
     <h3>リセットと終了<small>S-L3、S-V6、D-8</small></h3>
@@ -193,7 +194,7 @@
       <li>リセットなら、前の VM の I/O と参照がなくなるまで待ち、同じ手順で新しい VM を作る。電源断なら、<code>tivisor run</code> は終了コード 0 で終わる。</li>
       <li>SIGINT か SIGTERM を受けたとき、書き込めるディスクがあれば、先にゲストに電源断を頼み、最大 30 秒待つ。一時停止中なら、頼まずに終わる。</li>
     </ol>
-    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a> のページにある。</p>
+    <p class="prose">各ステップの仕組みと図は <a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a> のページにある。</p>
   </div>
 
   <h2>コンポーネント</h2>
@@ -207,7 +208,7 @@
       <tr class="c-vm"><td><i></i>vm.rs</td><td>VM の作成順序、RAM の登録、vCPU の作成</td></tr>
       <tr class="c-vm"><td><i></i>linux.rs</td><td>bzImage の検査と、直接起動の準備</td></tr>
       <tr class="c-vm"><td><i></i>isolation.rs、seccomp.rs</td><td>プロセス全体とスレッドごとの制限</td></tr>
-      <tr class="c-vm"><td><i></i>host_files.rs、preparation.rs</td><td>制限の前に開くファイルと、引き継いだ記述子の扱い</td></tr>
+      <tr class="c-vm"><td><i></i>host_files.rs、preparation.rs、received.rs</td><td>制限の前に開くファイルと、引き継いだ記述子の扱い</td></tr>
       <tr class="c-vcpu"><td><i></i>vcpu.rs</td><td>実行ループ、異常終了の記録</td></tr>
       <tr class="c-vcpu"><td><i></i>vcpu_threads.rs、stop.rs</td><td>全 vCPU のスレッド、停止、再開</td></tr>
       <tr class="c-vcpu"><td><i></i>cpuid.rs、topology.rs</td><td>ゲストに見せる CPU の情報と、コアなどの構成</td></tr>
@@ -229,8 +230,10 @@
       <tr class="c-pci"><td><i></i>host_work.rs</td><td>重い操作の数、I/O の完了、装置の故障の報告</td></tr>
       <tr class="c-pci"><td><i></i>virtqueue.rs と virtqueue/</td><td>リングの読み取りと検査、処理中の要求の上限</td></tr>
       <tr class="c-pci"><td><i></i>virtio.rs と virtio/</td><td>virtio-pci の共通部分、装置スレッド、virtio-rng</td></tr>
+      <tr class="c-pci"><td><i></i>vfio.rs と vfio/</td><td>装置の直接割り当ての部品（VM からはまだ使えない）</td></tr>
       <tr class="c-disk"><td><i></i>virtio/blk.rs、disk_file.rs</td><td>virtio-blk と、ディスクのファイルを開く処理</td></tr>
       <tr class="c-disk"><td><i></i>virtio/blk/content.rs</td><td>ディスクの内容の記録と比較</td></tr>
+      <tr class="c-disk"><td><i></i>machine/disk_pause.rs</td><td>書き込みエラーでの停止と、残した要求の一覧</td></tr>
       <tr class="c-disk"><td><i></i>virtio/net.rs、nic.rs</td><td>virtio-net と、tap を開く処理</td></tr>
       <tr class="c-mem"><td><i></i>address_map.rs、range_map.rs</td><td>ゲスト物理アドレスの配置と、重なりを許さない範囲の表</td></tr>
       <tr class="c-mem"><td><i></i>memory.rs と memory/</td><td>ゲスト RAM の確保、範囲を検査する読み書き、2 MiB ページ</td></tr>
@@ -247,6 +250,7 @@
       <tr class="c-api"><td><i></i>api/</td><td>ソケットのサーバー、要求の処理、イベント、保存のジョブ、コンソール</td></tr>
       <tr class="c-api"><td><i></i>client.rs</td><td><code>tivisor status</code> などのコマンド</td></tr>
       <tr class="c-api"><td><i></i>json/</td><td>JSON の読み書き</td></tr>
+      <tr class="c-api"><td><i></i>run/socket.rs</td><td>引き継いだソケットの検査</td></tr>
       <tr class="c-api"><td><i></i>run/end.rs</td><td>終了処理</td></tr>
       <tr class="c-api"><td><i></i>console.rs、terminal.rs と terminal/</td><td><code>tivisor console</code> と、端末の設定、制御文字の選別</td></tr>
     </tbody>

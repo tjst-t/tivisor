@@ -65,7 +65,7 @@
   <header>
     <div class="top-head">
       <h1>いま持っている機能</h1>
-      <div class="asof">基準 2026-12-27<br>main の <span class="hash">0fd7246</span></div>
+      <div class="asof">基準 2026-12-28<br>main の <span class="hash">658600b</span></div>
     </div>
     <p class="lede">コードに入っている機能を領域ごとに並べた。実装の有無は、仕様書ではなくコードを読んで確認した。コマンドからは使えず、ライブラリだけにある機能も含む。</p>
 
@@ -105,9 +105,9 @@
       </article>
       <article class="feat">
         <h3>1 台を動かすコマンド</h3>
-        <p>管理デーモンなしで Linux の VM を 1 台動かす。終わり方ごとに終了コードを分ける。SIGINT か SIGTERM を受けると、書き込めるディスクがあれば電源ボタンを押し、最大 30 秒待つ。一時停止中なら、待たずに終わる。引数は仮のもの。</p>
-        <ul class="keys"><li><code>tivisor run</code></li><li><code>--cpus</code></li><li><code>--memory-mib</code></li></ul>
-        <p class="fref">管理 API の設計案 3.2・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a></p>
+        <p>管理デーモンなしで Linux の VM を 1 台動かす。終わり方ごとに終了コードを分ける。SIGINT か SIGTERM を受けると、書き込めるディスクがあれば電源ボタンを押し、最大 30 秒待つ。一時停止中なら、待たずに終わる。<code>--paused</code> を付けると、再開を受けるまでゲストを動かさない。引数は仮のもの。、<a data-day="2026-12-27">2026-12-27</a></p>
+        <ul class="keys"><li><code>tivisor run</code></li><li><code>--cpus</code></li><li><code>--memory-mib</code></li><li><code>--paused</code></li></ul>
+        <p class="fref">管理 API の設計案 3.2・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
       <article class="feat">
         <h3>待たない出力</h3>
@@ -123,22 +123,34 @@
       </article>
       <article class="feat">
         <h3>VM の状態と一時停止</h3>
-        <p>VM を一時停止し、再開する。状態ごとに許す操作を決め、許さない操作はエラーにする。<code>tivisor pause</code> と <code>resume</code> で使える。異常で止まった VM を残す設定は、まだライブラリだけにある。</p>
-        <ul class="keys"><li><code>VmState</code></li><li><code>MachineHandle::pause</code></li><li><code>failure_timeout</code></li></ul>
-        <p class="fref">S-L5、D-5、D-9・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a></p>
+        <p>VM を一時停止し、再開する。状態ごとに許す操作を決め、許さない操作はエラーにする。<code>tivisor pause</code> と <code>resume</code> で使える。異常で止まった VM を、指定した時間だけ残すこともできる。</p>
+        <ul class="keys"><li><code>VmState</code></li><li><code>MachineHandle::pause</code></li><li><code>--failure-timeout</code></li></ul>
+        <p class="fref">S-L5、D-5、D-9・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
       <article class="feat partial">
         <h3>プロセスの隔離<span class="badge">一部</span></h3>
-        <p>必要なファイルを開いた後、VM を作る前に、ファイル、プロセス、ソケットを作る権限を捨てる。使えるシステムコールは、プロセス全体とスレッドごとに制限する。root の権限は要らない。</p>
+        <p>必要なファイルを開いた後、VM を作る前に、ファイル、プロセス、ソケットを作る権限を捨てる。使えるシステムコールは、プロセス全体とスレッドごとに制限する。root の権限は要らない。vCPU を止めるシグナルを送れない環境では、VM を作る前に断る。</p>
         <p class="rest">残り：外側からかける制限（専用の起動用の部品）。</p>
         <ul class="keys"><li><code>--isolation</code></li><li><code>Landlock</code></li><li><code>seccomp</code></li></ul>
-        <p class="fref">D-35、D-41〜D-43・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a></p>
+        <p class="fref">D-35、D-41〜D-43・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-28">2026-12-28</a></p>
       </article>
       <article class="feat">
         <h3>systemd の設定例</h3>
-        <p>VM ごとに別のユーザーで動かし、使える装置、書き込める場所、メモリ、CPU を制限するサービスの例。保存した VM がある間は、普通の起動を断る。</p>
-        <ul class="keys"><li><code>tivisor@.service</code></li><li><code>tivisor-restore@.service</code></li><li><code>docs/systemd.md</code></li></ul>
-        <p class="fref">隔離の設計 5.1・<a data-day="2026-12-27">2026-12-27</a></p>
+        <p>VM ごとに別のユーザーで動かし、使える装置、書き込める場所、メモリ、CPU を制限するサービスの例。作成、保存、再開、削除は 1 つのスクリプトで行い、データは消さずに別の名前へ移す。</p>
+        <ul class="keys"><li><code>tivisor@.service</code></li><li><code>tivisor-restore@.service</code></li><li><code>tivisor-vm</code></li></ul>
+        <p class="fref">隔離の設計 5.1・<a data-day="2026-12-27">2026-12-27</a>、<a data-day="2026-12-28">2026-12-28</a></p>
+      </article>
+      <article class="feat">
+        <h3>記述子を受け取る起動</h3>
+        <p>権限を持つプログラムが開いたディスク、tap、カーネル、ファームウェアを、記述子で受け取る。ロックは VMM が取る。VMM のユーザーが開けないファイルも使える。</p>
+        <ul class="keys"><li><code>fd=N</code></li><li><code>--nic-with</code></li><li><code>/dev/fd/N</code></li></ul>
+        <p class="fref">隔離の設計 5.3・<a data-day="2026-12-28">2026-12-28</a></p>
+      </article>
+      <article class="feat">
+        <h3>操作用コマンドの保護</h3>
+        <p><code>tivisor save</code> や <code>console</code> のメモリと開いているファイルを、同じユーザーのほかのプロセスから読めないようにする。</p>
+        <ul class="keys"><li><code>PR_SET_DUMPABLE</code></li></ul>
+        <p class="fref">隔離の設計 9 章・<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
     </div>
   </section>
@@ -214,9 +226,9 @@
       </article>
       <article class="feat">
         <h3>管理側へのイベント</h3>
-        <p>VM の開始、停止、リセット、見えない BAR、終わらない I/O、装置とディスクの故障、長い停止、2 MiB ページの不足などを、呼び出し側の関数に知らせる。管理 API の購読にも使う。繰り返し起こせるものは、間隔を空ける。</p>
+        <p>VM の開始、停止、リセット、見えない BAR、終わらない I/O、装置とディスクの故障、止める理由の変化、長い停止、2 MiB ページの不足などを、呼び出し側の関数に知らせる。管理 API の購読にも使う。繰り返し起こせるものは、間隔を空ける。</p>
         <ul class="keys"><li><code>Event</code></li></ul>
-        <p class="fref">D-9、D-37・<a data-day="2026-12-24">2026-12-24</a></p>
+        <p class="fref">D-9、D-37・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-28">2026-12-28</a></p>
       </article>
       <article class="feat">
         <h3>シリアル（COM1）</h3>
@@ -351,6 +363,13 @@
         <ul class="keys"><li><code>PciState</code></li><li><code>RestoredPci</code></li><li><code>RestoredDevices</code></li></ul>
         <p class="fref">S-E6、S-Q9・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a></p>
       </article>
+      <article class="feat partial">
+        <h3>装置の直接割り当て<span class="badge">一部</span></h3>
+        <p>VFIO と iommufd を使う部品だけがある。模擬の装置でテストした。</p>
+        <p class="rest">残り：VM への割り当て、<code>tivisor run</code> の引数、本物の装置での確認。</p>
+        <ul class="keys"><li><code>vfio::Device</code></li><li><code>vfio::Iommu</code></li></ul>
+        <p class="fref">直接割り当ての設計、D-48、D-49・<a data-day="2026-12-28">2026-12-28</a></p>
+      </article>
     </div>
   </section>
 
@@ -362,9 +381,15 @@
     <div class="feat-grid">
       <article class="feat">
         <h3>virtio-blk</h3>
-        <p>raw のイメージかブロックデバイスをゲストのディスクにする。読み書き、FLUSH、DISCARD、WRITE_ZEROES に対応し、常に <code>O_DIRECT</code> を使う。一度 FLUSH に失敗したディスクは、以後も成功を返さない。</p>
-        <ul class="keys"><li><code>--disk</code></li><li><code>--read-only-disk</code></li><li><code>Disk</code></li></ul>
-        <p class="fref">S-J3〜S-J6、D-36・<a data-day="2026-12-25">2026-12-25</a></p>
+        <p>raw のイメージかブロックデバイスをゲストのディスクにする。読み書き、FLUSH、DISCARD、WRITE_ZEROES に対応し、常に <code>O_DIRECT</code> を使う。一度 FLUSH に失敗したディスクは、以後も成功を返さない。領域の返却（DISCARD）と、I/O 用のスレッドの数（8〜64）は、ディスクごとに選ぶ。</p>
+        <ul class="keys"><li><code>--disk</code></li><li><code>--read-only-disk</code></li><li><code>--disk-with</code></li></ul>
+        <p class="fref">S-J3〜S-J6、D-36・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-28">2026-12-28</a></p>
+      </article>
+      <article class="feat">
+        <h3>書き込みエラーでの停止</h3>
+        <p>ホストの容量不足や I/O エラーで書けないとき、ゲストにエラーを返さずに VM を止める。原因を直した後、書き込みをやり直して続ける。使うときだけ指定する。</p>
+        <ul class="keys"><li><code>--write-errors pause</code></li><li><code>resume --retry-disks</code></li></ul>
+        <p class="fref">S-J5・<a data-day="2026-12-28">2026-12-28</a></p>
       </article>
       <article class="feat partial">
         <h3>virtio-net<span class="badge">一部</span></h3>
@@ -408,9 +433,9 @@
       </article>
       <article class="feat">
         <h3>2 MiB ページ</h3>
-        <p>使うときに割り当てる方法と、全部を先に割り当てる方法から選ぶ。2 MiB ページにならなくても起動は続け、不足か、確認できないかを分けて警告する。先に割り当てる方法では、空きメモリが足りないか、調べられなければ、確保せずにエラーで終わる。</p>
+        <p>使うときに割り当てる方法と、全部を先に割り当てる方法から選ぶ。2 MiB ページにならなくても起動は続け、不足か、確認できないかを分けて警告する。先に割り当てる方法では、最大 8 スレッドで分担する。空きメモリが足りないか、調べられなければ、確保せずにエラーで終わる。</p>
         <ul class="keys"><li><code>--memory-allocation</code></li><li><code>RamAllocation</code></li><li><code>RamStatus</code></li></ul>
-        <p class="fref">S-M3、D-11・<a data-day="2026-12-24">2026-12-24</a></p>
+        <p class="fref">S-M3、D-11・<a data-day="2026-12-24">2026-12-24</a>、<a data-day="2026-12-28">2026-12-28</a></p>
       </article>
       <article class="feat partial">
         <h3>変更したページの記録<span class="badge">一部</span></h3>
@@ -500,12 +525,11 @@
       <p>動いている VM を外から調べて操作するソケットと、そのコマンド。</p>
     </div>
     <div class="feat-grid">
-      <article class="feat partial">
-        <h3>管理 API のソケット<span class="badge">一部</span></h3>
-        <p>VM ごとに 1 つの UNIX ソケットを開き、Varlink で応じる。同じユーザーと root だけが接続できる。遅い相手がいても、VM とほかの接続は待たない。接続は 16 本までで、長く続くものは 12 本まで。</p>
-        <p class="rest">残り：起動した側からのソケットの受け渡し。</p>
-        <ul class="keys"><li><code>--api</code></li></ul>
-        <p class="fref">VMM のソケット 2〜4 章・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a></p>
+      <article class="feat">
+        <h3>管理 API のソケット</h3>
+        <p>VM ごとに 1 つの UNIX ソケットを開き、Varlink で応じる。同じユーザーと root、指定したもう 1 人だけが接続できる。待ち受け中のソケットを、起動した側から引き継ぐこともできる。遅い相手がいても、VM とほかの接続は待たない。接続は 16 本までで、長く続くものは 12 本まで。</p>
+        <ul class="keys"><li><code>--api</code></li><li><code>--api-fd</code></li><li><code>--api-user</code></li></ul>
+        <p class="fref">VMM のソケット 2〜4 章・<a data-day="2026-12-25">2026-12-25</a>、<a data-day="2026-12-26">2026-12-26</a>、<a data-day="2026-12-27">2026-12-27</a></p>
       </article>
       <article class="feat">
         <h3>状態の取得</h3>

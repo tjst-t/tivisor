@@ -1,0 +1,648 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2026-12-28：開発の記録</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="../assets/style.css">
+<link rel="stylesheet" href="../assets/areas.css">
+</head>
+<body data-date="2026-12-28">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink)"/></marker>
+    <marker id="ah-soft" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink-2)"/></marker>
+    <marker id="ah-bug" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--bug)"/></marker>
+  </defs>
+</svg>
+<main class="page">
+
+  <header>
+    <div class="dayhead">
+      <div class="dayhead-date">12/28<small>2026 年・月曜日</small></div>
+      <div>
+        <h1>ディスクの容量不足で VM を止めて待ち、公開の準備を進めた</h1>
+        <div class="counts">main へのコミット 65、追加された機能 8、修正されたバグ 8、設計の決定 4</div>
+      </div>
+    </div>
+    <p class="lede">ホストの空き容量がなくなったとき、ゲストにエラーを見せずに VM を止め、直してから続けられるようになった。ディスクごとの設定、開いた記述子での起動、systemd 用の操作のスクリプトも加わった。保存と復元では、案内の誤りを多く直した。最初のリリースのための文書とビルドのスクリプトを用意し、装置の直接割り当てと UEFI 変数の設計案を書いた。</p>
+    <div class="strata" aria-hidden="true"></div>
+    <nav class="toc" aria-label="この日の内容">
+      <div><h4>追加された機能</h4><ul>
+        <li><a href="#f-wait">書き込みエラーでの停止と再試行</a></li>
+        <li><a href="#f-diskopt">ディスクごとの設定</a></li>
+        <li><a href="#f-script">保存と再開のスクリプト</a></li>
+        <li><a href="#f-fd">開いた記述子を受け取る起動</a></li>
+        <li><a href="#f-ram">RAM の事前確保の高速化</a></li>
+        <li><a href="#f-vfio">直接割り当ての部品</a></li>
+        <li><a href="#f-release">公開の準備</a></li>
+        <li><a href="#f-hosts">動作環境の確認</a></li>
+      </ul></div>
+      <div><h4>修正されたバグ</h4><ul>
+        <li><a href="#b-fit">合わない保存データを勧める案内</a></li>
+        <li><a href="#b-partial">必要な *.partial を消させる案内</a></li>
+        <li><a href="#b-lost">失われた書き込みの警告</a></li>
+        <li><a href="#b-retry">再試行の結果より早い応答</a></li>
+        <li><a href="#b-signal">シグナルを送れない環境</a></li>
+        <li><a href="#b-copy">ディスクのコピーの手順</a></li>
+        <li><a href="#b-minor">そのほかの修正</a></li>
+        <li><a href="#b-tests">誤って失敗するテスト</a></li>
+      </ul></div>
+      <div><h4>設計の決定</h4><ul>
+        <li><a href="#d-vfio">装置の直接割り当て</a></li>
+        <li><a href="#d-vars">UEFI 変数の処理</a></li>
+        <li><a href="#d-queues">I/O を並列にする単位</a></li>
+        <li><a href="#d-list">設計判断の一覧と増設</a></li>
+      </ul></div>
+    </nav>
+  </header>
+
+  <h2>追加された機能</h2>
+
+  <article class="entry c-disk" id="f-wait">
+    <h3>ホストが書き込めないとき、VM を止めて待つ</h3>
+    <p class="refs"><span class="area-tag" data-area="disk"></span><span>commit <span class="hash">1cb5088</span>、<span class="hash">3abbdba</span>、<span class="hash">aa056ae</span>、<span class="hash">e3d5bae</span>、<span class="hash">11f7948</span></span><span>Backlog #116、#298、#299、#300、#305</span><span>S-J5、VMM のソケットの設計 6.2</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>ホストの空き容量がなくなると、ゲストの書き込みがエラーになる。ゲストのファイルシステムは読み取り専用になるか壊れ、後で容量を増やしても元に戻らない。</dd>
+      <dt>仕組み</dt><dd><code>--write-errors pause</code> を付けると、容量不足、クォータの超過、I/O エラーで書き込みに失敗したとき、ゲストにはエラーを返さず、要求を残して VM を一時停止する。既定は <code>report</code> で、これまでどおりゲストにエラーを返す。</dd>
+      <dt>再開</dt><dd>原因を直した後、<code>tivisor resume --retry-disks</code> で残した要求をやり直す。待っていた書き込みの結果を最大 1 秒待ち、また失敗して止まれば終了コード 3 で終わる。</dd>
+      <dt>止める理由</dt><dd>管理側の一時停止（<code>operator</code>）と、ディスクのエラー（<code>disk_error</code>）を別に持つ。どちらかが残る間は VM を動かさない。<code>tivisor status</code> で理由が分かる。</dd>
+      <dt>終わるとき</dt><dd>書けていない要求を残したまま VM が終わると、データを失い得ることを、標準エラーと API の <code>ended</code> イベントで警告する。<code>tivisor terminate</code> で終えたときは、終了コードを 5 にする。</dd>
+      <dt>制限</dt><dd>DISCARD の失敗と、FLUSH で初めて分かる失敗では止まらず、ゲストにエラーを返す。失敗した要求のエラーをゲストに返してから再開する操作はない。</dd>
+      <dt>確認</dt><dd>Linux 6.12 の VM の中で小さなファイルシステムを使い切り、空きを作って再開した後、データが欠けず、ゲストにエラーが見えないことを確かめた。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 160" role="img" aria-label="書き込みに失敗すると VM を止め、管理者が直してから再試行して続ける流れ">
+        <g class="disk"><rect class="tint" x="10" y="40" width="130" height="52" rx="4"/><text x="75" y="63" text-anchor="middle" class="t-b">書き込みに失敗</text><text x="75" y="80" text-anchor="middle" class="t-s">容量不足など</text></g>
+        <path class="ln" d="M140,66 H166" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="170" y="40" width="130" height="52" rx="4"/><text x="235" y="63" text-anchor="middle" class="t-b">VM を一時停止</text><text x="235" y="80" text-anchor="middle" class="t-s">要求は残す</text></g>
+        <path class="ln" d="M300,66 H326" marker-end="url(#ah)"/>
+        <g class="base"><rect class="tint" x="330" y="40" width="130" height="52" rx="4"/><text x="395" y="63" text-anchor="middle" class="t-b">原因を直す</text><text x="395" y="80" text-anchor="middle" class="t-s">管理者が空きを作る</text></g>
+        <path class="ln" d="M460,66 H486" marker-end="url(#ah)"/>
+        <g class="api"><rect class="tint" x="490" y="40" width="130" height="52" rx="4"/><text x="555" y="63" text-anchor="middle" class="t-b">resume</text><text x="555" y="80" text-anchor="middle" class="t-s">--retry-disks</text></g>
+        <path class="ln" d="M620,66 H646" marker-end="url(#ah)"/>
+        <g class="vcpu"><rect class="tint" x="650" y="40" width="100" height="52" rx="4"/><text x="700" y="63" text-anchor="middle" class="t-b">続ける</text><text x="700" y="80" text-anchor="middle" class="t-s">エラーなし</text></g>
+        <path class="ln-bug" d="M555,92 V126 H235 V96" marker-end="url(#ah-bug)"/>
+        <text x="395" y="146" text-anchor="middle" class="t-s">また失敗したら、もう一度止める（終了コード 3）</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-disk" id="f-diskopt">
+    <h3>領域の返却と、I/O のスレッドの数をディスクごとに選ぶ</h3>
+    <p class="refs"><span class="area-tag" data-area="disk"></span><span>commit <span class="hash">bab5d73</span>、<span class="hash">f017e07</span></span><span>Backlog #294、#330</span><span>S-J8、<code>docs/spec/04-devices/06-queues.md</code> の 3.3 と 4.1</span></p>
+    <dl class="why">
+      <dt>引数</dt><dd><code>--disk-with OPTIONS,file=FILE</code> に、<code>read-only</code>、<code>discard</code>、<code>io-threads=N</code> をカンマで並べる。<code>--disk</code> と <code>--read-only-disk</code> は、短い書き方として残した。</dd>
+      <dt>`discard`</dt><dd>ゲストの <code>fstrim</code> で、使わなくなった領域をホストに返せる。先に領域を確保したディスクで確保を失わせないように、指定したときだけ使える。ホストが対応していなければ、<code>fstrim</code> が成功しても領域は減らないことがある。</dd>
+      <dt>`io-threads`</dt><dd>ディスクに同時に出る I/O は、スレッドの数が上限になる。8（既定）から 64 まで選べる。VM 全体では 256 まで。保存データには入らないので、復元先で変えてよい。</dd>
+      <dt>効果</dt><dd>ext4 のディスクに 4 KiB のランダムな読みを 128 個同時に出すと、64 本では 8 本の約 4.1 倍になった。ホストのほかの処理が動いている状態での値である。同時の数が 8 個以下のときと、連続した読み書きでは、はっきりした差はなかった。</dd>
+      <dt>注意</dt><dd>遅いディスクで本数を増やすと、VM の停止が期限の 30 秒を過ぎやすくなる。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 190" role="img" aria-label="4 KiB ランダム読みを 128 個同時に出したときの、スレッドの数ごとの速さ。8 本で 34,400、32 本で 117,000、64 本で 140,000 回毎秒">
+        <text x="10" y="20" text-anchor="start" class="t-b">4 KiB のランダム読み、128 個同時（1 秒あたりの回数、中央値）</text>
+        <text x="110" y="62" text-anchor="end" class="t-s">8 本（既定）</text>
+        <g class="disk"><rect class="tint" x="122" y="42" width="128" height="30" rx="2"/></g>
+        <text x="260" y="62" text-anchor="start" class="t-s">34,400</text>
+        <text x="110" y="108" text-anchor="end" class="t-s">32 本</text>
+        <g class="disk"><rect class="tint" x="122" y="88" width="435" height="30" rx="2"/></g>
+        <text x="567" y="108" text-anchor="start" class="t-s">117,000</text>
+        <text x="110" y="154" text-anchor="end" class="t-s">64 本</text>
+        <g class="disk"><rect class="tint" x="122" y="134" width="520" height="30" rx="2"/></g>
+        <text x="652" y="154" text-anchor="start" class="t-s">140,000</text>
+      </svg>
+      <figcaption><code>docs/spec/04-devices/06-queues.md</code> の 3.3 の、実装した後の測定。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry c-vm" id="f-script">
+    <h3>systemd で動かす VM の操作を、1 つのスクリプトにまとめる</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">d4c04d6</span>、<span class="hash">419f0d6</span>、<span class="hash">58c1c33</span>、<span class="hash">3abbdba</span>、<span class="hash">5a81fa6</span></span><span>Backlog #278、#283、#296、#298、#303</span><span><code>docs/systemd.md</code>、隔離の設計 5.1</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>保存、再開、ディスクからの起動、削除の手順は、説明書に長いコマンドとして載っていた。途中で中断したり、2 つの端末で同時に実行したりすると、古い保存データを使うなどの誤りが残っていた。</dd>
+      <dt>仕組み</dt><dd><code>examples/systemd/tivisor-vm</code> に、<code>create</code>、<code>save</code>、<code>continue</code>、<code>start-from-disk</code>、<code>remove</code>、<code>resume</code> をまとめた。VM ごとにロックを取り、<code>tivisor save</code> にも引き継ぐ。スクリプトだけが強制終了されても、保存が終わるまで次の操作は始まらない。</dd>
+      <dt>データを消さない</dt><dd>要らないデータは、日時を付けた別の名前に移すだけにする。検査に失敗したら何も変えない。途中で止まっても、同じコマンドをもう一度実行すれば続きから進む。</dd>
+      <dt>実行権の記録</dt><dd><code>vm.conf</code> の 2 行を有効にすると、2 つのサービスが<a data-day="2026-12-27">前日</a>の実行権の記録を使う。保存データをあきらめて起動するときに要る <code>rolled-back</code> の申告は、設定に書かず、スクリプトがその 1 回の起動だけに付ける。</dd>
+      <dt>確認</dt><dd>偽の <code>systemctl</code> と <code>tivisor</code> を使うテストで、すべてのステップでの強制終了と、同時の実行を試す。使い捨ての VM の中では、説明書のコマンドをそのまま実行する。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 150" role="img" aria-label="スクリプトの共通の流れ。ロックを取り、検査し、データを移してからサービスを操作する">
+        <g class="vm"><rect class="tint" x="10" y="30" width="150" height="52" rx="4"/><text x="85" y="53" text-anchor="middle" class="t-b">tivisor-vm</text><text x="85" y="70" text-anchor="middle" class="t-s">コマンドと VM の名前</text></g>
+        <path class="ln" d="M160,56 H186" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="190" y="30" width="130" height="52" rx="4"/><text x="255" y="53" text-anchor="middle" class="t-b">ロックを取る</text><text x="255" y="70" text-anchor="middle" class="t-s">VM ごとに 1 つ</text></g>
+        <path class="ln" d="M320,56 H346" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="350" y="30" width="150" height="52" rx="4"/><text x="425" y="53" text-anchor="middle" class="t-b">検査する</text><text x="425" y="70" text-anchor="middle" class="t-s">終了コードなど</text></g>
+        <path class="ln" d="M500,56 H526" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="530" y="30" width="220" height="52" rx="4"/><text x="640" y="53" text-anchor="middle" class="t-b">名前を変えて、操作する</text><text x="640" y="70" text-anchor="middle" class="t-s">保存データ、systemd のサービス</text></g>
+        <path class="ln-soft" d="M425,82 V108" marker-end="url(#ah-soft)"/>
+        <text x="425" y="128" text-anchor="middle" class="t-s">合わなければ、何も変えずに終わる</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-vm" id="f-fd">
+    <h3>起動した側が開いたファイルを、記述子で受け取る</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">658600b</span></span><span>Backlog #173</span><span>隔離の設計 5.3、<code>docs/running.md</code></span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>VMM は権限の小さいユーザーで動かしたいが、そのユーザーが開けないディスクは使えなかった。</dd>
+      <dt>仕組み</dt><dd>権限を持つプログラムがファイルを開き、<code>tivisor run</code> か <code>restore</code> に引き継ぐ。ディスクは <code>--disk-with …,fd=N</code>、NIC は <code>--nic-with mac=MAC,mtu=MTU,fd=N</code>、カーネル、initramfs、ファームウェアは <code>/dev/fd/N</code> で指定する。</dd>
+      <dt>VMM がすること</dt><dd><code>O_DIRECT</code>、ロック、<code>O_NONBLOCK</code> は VMM が付ける。開いた側に任せると、ロックの付け忘れを VMM で見つけられないためである。種類やアクセス権の誤り、番号の重複、同じディスクの二重の指定は、理由を示して断る。</dd>
+      <dt>注意</dt><dd>ロックは、記述子の複製がすべて閉じられるまで外れない。同じ開いたファイルを 2 つの VM に渡した場合は、ロックでは二重の使用を防げない。</dd>
+      <dt>確認</dt><dd>設計書の表にあるファイル以外を開けないプロセスで、Linux の起動とリセットをテストする。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 150" role="img" aria-label="起動した側がファイルを開き、記述子を VMM に渡す。VMM はロックを取ってから制限をかける">
+        <g class="base"><rect class="tint" x="10" y="30" width="190" height="52" rx="4"/><text x="105" y="53" text-anchor="middle" class="t-b">起動した側</text><text x="105" y="70" text-anchor="middle" class="t-s">権限があり、ファイルを開く</text></g>
+        <path class="ln" d="M200,56 H296" marker-end="url(#ah)"/>
+        <text x="248" y="48" text-anchor="middle" class="t-s">fd=N</text>
+        <g class="vm"><rect class="tint" x="300" y="14" width="450" height="84" rx="4"/></g>
+        <text x="312" y="32" text-anchor="start" class="t-s">VMM（権限の小さいユーザー）</text>
+        <g class="disk"><rect class="tint" x="312" y="44" width="130" height="34" rx="4"/><text x="377" y="65.5" text-anchor="middle" class="t-b">検査とロック</text></g>
+        <path class="ln" d="M442,61 H456" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="460" y="44" width="130" height="34" rx="4"/><text x="525" y="65.5" text-anchor="middle" class="t-b">制限をかける</text></g>
+        <path class="ln" d="M590,61 H604" marker-end="url(#ah)"/>
+        <g class="vcpu"><rect class="tint" x="608" y="44" width="130" height="34" rx="4"/><text x="673" y="65.5" text-anchor="middle" class="t-b">VM を動かす</text></g>
+        <text x="105" y="112" text-anchor="middle" class="t-s">渡した後は、自分の記述子を閉じる</text>
+        <text x="525" y="120" text-anchor="middle" class="t-s">名前でファイルを開く権限は要らない</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-mem" id="f-ram">
+    <h3>RAM を事前に確保する時間を短くする</h3>
+    <p class="refs"><span class="area-tag" data-area="mem"></span><span>commit <span class="hash">0d39251</span></span><span>Backlog #319</span><span>D-11</span></p>
+    <dl class="why">
+      <dt>課題</dt><dd><code>--memory-allocation prepared</code> は、RAM の全部を先に確保してから VM を動かす。4 KiB ページをすべて作った後で 2 MiB ページにまとめていたので、内容を 0 にする処理とコピーが余分にかかっていた。</dd>
+      <dt>仕組み</dt><dd>2 MiB の塊ごとに最初の 1 ページだけを確保し、2 MiB ページにまとめる。作業は最大 8 スレッドで分担する。スレッドを作れなければ、少ない数で全体を確保する。</dd>
+      <dt>効果</dt><dd>16 vCPU の VM の中で 16 GiB を確保した時間は、ホストの 2 MiB ページの設定（<code>shmem_enabled</code>）が <code>never</code> のとき 1 GiB あたり 1.2 秒から 0.11 秒、<code>advise</code> のとき 0.33〜0.44 秒から 0.10〜0.11 秒になった。物理ホストでは測っていない。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="変更前。4 KiB ページを 512 個確保してから、2 MiB ページにコピーする">
+        <text x="10" y="18" text-anchor="start" class="t-b">変更前</text>
+        <g class="mem"><rect class="tint" x="10" y="44" width="130" height="52" rx="4"/><text x="75" y="67" text-anchor="middle" class="t-b">512 ページを確保</text><text x="75" y="84" text-anchor="middle" class="t-s">4 KiB ずつ</text></g>
+        <path class="ln" d="M140,70 H206" marker-end="url(#ah)"/>
+        <text x="173" y="62" text-anchor="middle" class="t-s">コピー</text>
+        <g class="mem"><rect class="tint" x="210" y="44" width="140" height="52" rx="4"/><text x="280" y="74.5" text-anchor="middle" class="t-b">2 MiB ページ</text></g>
+        <text x="180" y="126" text-anchor="middle" class="t-s">1 つのスレッドで順に行う</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="変更後。最初の 1 ページだけを確保して、2 MiB ページにまとめる">
+        <text x="10" y="18" text-anchor="start" class="t-b">変更後</text>
+        <g class="mem"><rect class="tint" x="10" y="44" width="130" height="52" rx="4"/><text x="75" y="67" text-anchor="middle" class="t-b">1 ページを確保</text><text x="75" y="84" text-anchor="middle" class="t-s">塊の先頭だけ</text></g>
+        <path class="ln" d="M140,70 H206" marker-end="url(#ah)"/>
+        <text x="173" y="62" text-anchor="middle" class="t-s">まとめる</text>
+        <g class="mem"><rect class="tint" x="210" y="44" width="140" height="52" rx="4"/><text x="280" y="74.5" text-anchor="middle" class="t-b">2 MiB ページ</text></g>
+        <text x="180" y="126" text-anchor="middle" class="t-s">最大 8 スレッドで分担する</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry c-pci" id="f-vfio">
+    <h3>装置の直接割り当てに使う VFIO と iommufd の部品</h3>
+    <p class="refs"><span class="area-tag" data-area="pci"></span><span>commit <span class="hash">f1b6035</span></span><span>Backlog #320</span><span><code>docs/spec/06-device-assignment/03-implementation.md</code> の 1.2</span></p>
+    <dl class="why">
+      <dt>位置づけ</dt><dd>ホストの GPU などを VM に直接割り当てる機能の、最初の部品である。<code>tivisor run</code> からはまだ使えない。設計は<a href="#d-vfio">下</a>に書いた。</dd>
+      <dt>仕組み</dt><dd>装置の情報の取得、リセット、割り込みの設定、IOMMU への RAM の登録と解除を、<code>vfio.rs</code> の <code>Device</code> と <code>Iommu</code> にまとめた。カーネルを呼ぶ境界では、1 つのメソッドが 1 つのシステムコールだけを行い、答えの検査はその上で行う。</dd>
+      <dt>RAM の安全</dt><dd>登録、解除、切り離しに失敗したら <code>DmaMayContinue</code> を返す。装置がまだ RAM に書く可能性があるので、受け取った側は RAM を手放してはいけない。</dd>
+      <dt>確認</dt><dd>模擬の装置で、失敗、壊れた答え、戻らないリセットを試した。構造体と番号は、Linux 6.8 のヘッダーと一致した。本物の装置では試していない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 130" role="img" aria-label="VFIO の部品の層。検査をする層と、カーネルか模擬の装置につながる境界">
+        <g class="pci"><rect class="tint" x="10" y="30" width="190" height="52" rx="4"/><text x="105" y="53" text-anchor="middle" class="t-b">Device、Iommu</text><text x="105" y="70" text-anchor="middle" class="t-s">答えを検査する</text></g>
+        <path class="ln" d="M200,56 H266" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="270" y="30" width="190" height="52" rx="4"/><text x="365" y="53" text-anchor="middle" class="t-b">呼び出しの境界</text><text x="365" y="70" text-anchor="middle" class="t-s">1 メソッドが 1 呼び出し</text></g>
+        <path class="ln" d="M460,46 H526" marker-end="url(#ah)"/>
+        <g class="base"><rect class="tint" x="530" y="10" width="220" height="34" rx="4"/><text x="640" y="31.5" text-anchor="middle" class="t-b">カーネル</text></g>
+        <path class="ln" d="M460,66 H526" marker-end="url(#ah)"/>
+        <g class="base"><rect class="tint" x="530" y="56" width="220" height="34" rx="4"/><text x="640" y="77.5" text-anchor="middle" class="t-b">模擬の装置（テスト）</text></g>
+        <text x="380" y="116" text-anchor="middle" class="t-s">本物でも模擬でも、同じ検査のコードを通る</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-base" id="f-release">
+    <h3>最初のリリースのための文書とファイルを用意する</h3>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">d6dbcf4</span>、<span class="hash">eb9a00c</span></span><span>Backlog #295、#301、#311</span><span><code>docs/releasing.md</code>、<code>docs/testing.md</code></span></p>
+    <dl class="why">
+      <dt>課題</dt><dd>README だけでは、必要なカーネル、パッケージの入れ方、<code>/dev/kvm</code> の権限、復元の手順が分からず、初めて使う人が途中で止まった。</dd>
+      <dt>文書</dt><dd>README は、できることとできないこと、必要なホスト、入手方法、文書の一覧だけにした。詳しい説明は <code>docs/</code> の各ページに移し、<code>CHANGELOG.md</code> を加えた。</dd>
+      <dt>リリースのファイル</dt><dd><code>scripts/build-release.sh</code> が、実行ファイル、文書、ライセンスのアーカイブと <code>SHA256SUMS</code> を作る。何も公開しない。知らないライセンスの依存があれば失敗する。リリースは、この日の時点でまだない。</dd>
+      <dt>Ubuntu で試す</dt><dd><code>scripts/try-ubuntu.sh</code> に <code>save</code> と <code>restore</code> を加えた。保存データは 1 回だけ使い、使えるかもしれない保存データがある間は <code>start</code> を断る。</dd>
+      <dt>コマンド</dt><dd><code>tivisor --version</code> を加えた。<code>/dev/kvm</code> を開けないときは、直し方を表示する。</dd>
+      <dt>確認</dt><dd>Debian 13 の使い捨ての VM で、前提を知らない AI が、文書だけを読んで Ubuntu の起動、保存、復元、終了まで行えた。AMD の CPU と、glibc 2.39 より古い環境では確かめていない。</dd>
+    </dl>
+
+  </article>
+
+  <article class="entry c-vm" id="f-hosts">
+    <h3>Linux 6.12、root、コンテナで隔離の動作を確かめる</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">11db3ea</span></span><span>Backlog #171</span><span>隔離の設計 4.4、9.1</span></p>
+    <dl class="why">
+      <dt>結果</dt><dd>Linux 6.12 の VM の中で、通常のテストが、制限をかけた状態ですべて成功した。root での起動、コンテナ、ブロックデバイスへの DISCARD も、使い捨ての VM の中で動いた。許可するシステムコールの一覧は変えていない。</dd>
+      <dt>テスト</dt><dd>root で起動しても特権が残らないことを調べる <code>root_keeps_no_privileges</code> を加えた。</dd>
+      <dt>性能</dt><dd>制限によって、I/O ポートとシリアルの処理は数 % 遅くなるとみられる。ほかの処理が動くホストで測ったので、確かな値ではない。</dd>
+      <dt>未確認</dt><dd>AMD の CPU と、物理マシンの root では確かめていない。</dd>
+    </dl>
+
+  </article>
+
+  <h2>修正されたバグ</h2>
+
+  <article class="entry bug c-save" id="b-fit">
+    <h3>VM が動かずに終わったとき、ディスクに合わない保存データを勧める</h3>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">f62a97e</span>、<span class="hash">7213560</span>、<span class="hash">76bee82</span>、<span class="hash">f710333</span>、<span class="hash">f4d84df</span>、<span class="hash">471c287</span>、<span class="hash">239781c</span>、<span class="hash">80e249d</span>、<span class="hash">f13ccd9</span>、<span class="hash">aa0c14d</span>、<span class="hash">1d8fb81</span></span><span>Backlog #287、#289、#297、#302、#308、#314、#315、#332</span><span>実行権の記録の設計 5.1</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>起動が途中で失敗すると、まだ使える保存データを「使えない」と伝えることや、ディスクに合わない保存データを使えるように伝えることがあった。案内どおりに復元すると、ゲストのファイルシステムが壊れ得る。</dd>
+      <dt>原因</dt><dd>「最後の保存データ」のように、どれを指すか分からない文だった。ディスクを古い時点に戻していたり、ほかの人が記録を書き換えていたりする場合も、区別していなかった。</dd>
+      <dt>修正</dt><dd>合う保存データを ID で示すか、「この <code>tivisor restore</code> に渡した保存データ」と書く。TiVisor にはディスクがどの時点のものか分からないので、渡した保存データの時点のものである場合と、そうでない場合の両方を必ず伝える。</dd>
+      <dt>案内しない場合</dt><dd>記録をほかの人が変えたときは、ほかのホストの VM がディスクを変えた可能性があるので、保存データを使えるとは伝えない。</dd>
+      <dt>記録</dt><dd>起動中に終了を求められたら、「使用中」と書かないか、書く前の内容に戻す。動いていないのに保存データが使用済みになることを防ぐ。</dd>
+      <dt>再発の防止</dt><dd>案内の文は、テストで固定の文字列と比べる。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正前。最後の保存データと案内し、合わないものを選ばせる">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="disk"><rect class="tint" x="10" y="40" width="150" height="52" rx="4"/><text x="85" y="63" text-anchor="middle" class="t-b">ディスク</text><text x="85" y="80" text-anchor="middle" class="t-s">保存 1 の時点に戻した</text></g>
+        <g class="save"><rect class="tint" x="220" y="34" width="130" height="34" rx="4"/><text x="285" y="55.5" text-anchor="middle" class="t-b">保存 1</text></g>
+        <g class="bugc"><rect class="tint" x="220" y="84" width="130" height="34" rx="4"/><text x="285" y="105.5" text-anchor="middle" class="t-b">保存 2（最新）</text></g>
+        <path class="ln-bug" d="M160,74 L216,98" marker-end="url(#ah-bug)"/>
+        <text x="180" y="140" text-anchor="middle" class="t-s">「最後の保存データと合う」と案内</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正後。渡した保存データの ID を示す">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="disk"><rect class="tint" x="10" y="40" width="150" height="52" rx="4"/><text x="85" y="63" text-anchor="middle" class="t-b">ディスク</text><text x="85" y="80" text-anchor="middle" class="t-s">保存 1 の時点に戻した</text></g>
+        <g class="save"><rect class="tint" x="220" y="34" width="130" height="34" rx="4"/><text x="285" y="55.5" text-anchor="middle" class="t-b">保存 1</text></g>
+        <g class="save"><rect class="tint" x="220" y="84" width="130" height="34" rx="4"/><text x="285" y="105.5" text-anchor="middle" class="t-b">保存 2（最新）</text></g>
+        <path class="ln" d="M160,60 L216,52" marker-end="url(#ah)"/>
+        <text x="180" y="140" text-anchor="middle" class="t-s">渡した保存データを特定して案内</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-save" id="b-partial">
+    <h3>途中のファイルを消してよい条件が広すぎる</h3>
+    <p class="refs"><span class="area-tag" data-area="save"></span><span>commit <span class="hash">b895061</span>、<span class="hash">f1d2321</span></span><span>Backlog #288、#292</span><span>VMM のソケットの設計 10.2</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>保存に失敗して残った <code>*.partial</code> を、「別の保存が成功した後」に消してよいと案内していた。唯一のデータを消すおそれがあった。</dd>
+      <dt>原因</dt><dd>「別の保存」は、前に成功した保存とも読める。残った <code>*.partial</code> のほうが新しい状態を持つ場合がある。</dd>
+      <dt>修正</dt><dd>消してよいのは、この保存より後に始めた、同じ VM の保存が、終了コード 0 か 3 で終わった後だけにした。4 では、完成したファイルに名前がないことがある。</dd>
+      <dt>再発の防止</dt><dd>メッセージとヘルプの文を同じマクロから作り、利用者向けの文書にも同じ文があることをテストで調べる。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正前。前に成功した保存も条件に当てはまる">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <path class="ln-soft" d="M10,70 H350"/>
+        <g class="save"><rect class="tint" x="20" y="53" width="90" height="34" rx="4"/><text x="65" y="74.5" text-anchor="middle" class="t-b">保存 1 成功</text></g>
+        <g class="bugc"><rect class="tint" x="140" y="53" width="90" height="34" rx="4"/><text x="185" y="74.5" text-anchor="middle" class="t-b">*.partial</text></g>
+        <text x="185" y="112" text-anchor="middle" class="t-s">保存 1 が「別の保存」に当てはまり、</text>
+        <text x="185" y="130" text-anchor="middle" class="t-s">より新しいデータを消せる</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正後。後に始めた保存が成功するまで消さない">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <path class="ln-soft" d="M10,70 H350"/>
+        <g class="save"><rect class="tint" x="20" y="53" width="90" height="34" rx="4"/><text x="65" y="74.5" text-anchor="middle" class="t-b">保存 1 成功</text></g>
+        <g class="save"><rect class="tint" x="140" y="53" width="90" height="34" rx="4"/><text x="185" y="74.5" text-anchor="middle" class="t-b">*.partial</text></g>
+        <g class="save"><rect class="tint" x="260" y="53" width="90" height="34" rx="4"/><text x="305" y="74.5" text-anchor="middle" class="t-b">保存 3 成功</text></g>
+        <path class="ln" d="M305,87 V100 H185 V91" marker-end="url(#ah)"/>
+        <text x="185" y="122" text-anchor="middle" class="t-s">後の保存が成功してから消す</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-disk" id="b-lost">
+    <h3>失われた書き込みを知らせず、失われていないときに警告する</h3>
+    <p class="refs"><span class="area-tag" data-area="disk"></span><span>commit <span class="hash">aa056ae</span>、<span class="hash">11f7948</span>、<span class="hash">cc9d6e8</span>、<span class="hash">f18946b</span></span><span>Backlog #299、#305、#309、#313</span><span>S-J5、VMM のソケットの設計 10.1</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>書き込みに失敗した後、ゲストがディスクの装置をリセットしてから電源を切ると、データを失い得るのに、警告なしで終了コード 0 になった。逆に、保存に成功して終わったときに「データを失い得る」と警告することもあった。</dd>
+      <dt>原因</dt><dd>失敗した要求の記録が、装置のリセットで消えていた。保存した後の終わりでは、終わっていない要求が保存データに入ることを考えていなかった。</dd>
+      <dt>修正</dt><dd>失敗した要求を、結果が決まるまで 1 件ずつ覚える。リセットで捨てられたものは VM のリセットまで残す。再試行の結果がまだないものは「書けたか分からない」と伝える。最後に成功した保存から VM が動いていなければ、この警告は出さない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 170" role="img" aria-label="失敗した書き込みの 3 つの状態。待っている、再試行中、リセットで捨てられた">
+        <g class="disk"><rect class="tint" x="10" y="50" width="150" height="34" rx="4"/><text x="85" y="71.5" text-anchor="middle" class="t-b">書き込みに失敗</text></g>
+        <path class="ln" d="M160,67 H226" marker-end="url(#ah)"/>
+        <g class="disk"><rect class="tint" x="230" y="50" width="160" height="34" rx="4"/><text x="310" y="71.5" text-anchor="middle" class="t-b">待っている（waiting）</text></g>
+        <path class="ln" d="M390,67 H456" marker-end="url(#ah)"/>
+        <text x="423" y="59" text-anchor="middle" class="t-s">再試行</text>
+        <g class="disk"><rect class="tint" x="460" y="50" width="170" height="34" rx="4"/><text x="545" y="71.5" text-anchor="middle" class="t-b">結果待ち（unknown）</text></g>
+        <path class="ln" d="M630,67 H696" marker-end="url(#ah)"/>
+        <g class="disk"><rect class="tint" x="700" y="50" width="50" height="34" rx="4"/><text x="725" y="71.5" text-anchor="middle" class="t-b">完了</text></g>
+        <path class="ln-bug" d="M310,84 V120 H456" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="460" y="103" width="170" height="34" rx="4"/><text x="545" y="124.5" text-anchor="middle" class="t-b">捨てた（dropped）</text></g>
+        <text x="320" y="140" text-anchor="start" class="t-s">ゲストが装置をリセット</text>
+        <text x="380" y="30" text-anchor="middle" class="t-s">完了以外が残ったまま VM が終わると警告する</text>
+      </svg>
+      <figcaption>英語の名前は、コードの <code>FailedWrites</code> の欄。</figcaption>
+    </figure>
+  </article>
+
+  <article class="entry bug c-disk" id="b-retry">
+    <h3>書き込みがまた失敗しているのに、再開が成功で終わる</h3>
+    <p class="refs"><span class="area-tag" data-area="disk"></span><span>commit <span class="hash">e3d5bae</span>、<span class="hash">f18946b</span></span><span>Backlog #300、#309</span><span>S-J5</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>混んだホストで、<code>tivisor resume --retry-disks</code> が、まれに 3 ではなく 0 で終わった。</dd>
+      <dt>原因</dt><dd>読み取りや FLUSH など、関係のない要求が 1 つ成功しただけで、再試行が終わったとみなしていた。</dd>
+      <dt>修正</dt><dd>待っていた書き込みの結果がすべて出たときだけ、終わったとみなす。失敗が分かっていれば、1 秒を過ぎても、VM が止まるまで待つ。</dd>
+      <dt>確認</dt><dd>修正の前は 600 回に 2 回失敗した条件で 1,800 回試し、失敗はなかった。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正前。関係のない読み取りの成功で応答する">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <path class="ln-soft" d="M10,64 H350"/>
+        <g class="disk"><rect class="tint" x="14" y="47" width="90" height="34" rx="4"/><text x="59" y="68.5" text-anchor="middle" class="t-b">読み 成功</text></g>
+        <g class="bugc"><rect class="tint" x="226" y="47" width="110" height="34" rx="4"/><text x="281" y="68.5" text-anchor="middle" class="t-b">書き 失敗</text></g>
+        <path class="ln-bug" d="M59,81 V104" marker-end="url(#ah-bug)"/>
+        <text x="59" y="122" text-anchor="middle" class="t-s">0 で応答</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正後。待っていた書き込みの結果を待って応答する">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <path class="ln-soft" d="M10,64 H350"/>
+        <g class="disk"><rect class="tint" x="14" y="47" width="90" height="34" rx="4"/><text x="59" y="68.5" text-anchor="middle" class="t-b">読み 成功</text></g>
+        <g class="disk"><rect class="tint" x="226" y="47" width="110" height="34" rx="4"/><text x="281" y="68.5" text-anchor="middle" class="t-b">書き 失敗</text></g>
+        <path class="ln" d="M281,81 V104" marker-end="url(#ah)"/>
+        <text x="281" y="122" text-anchor="middle" class="t-s">止まってから 3 で応答</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-vcpu" id="b-signal">
+    <h3>vCPU を止められない環境でも VM を起動する</h3>
+    <p class="refs"><span class="area-tag" data-area="vcpu"></span><span>commit <span class="hash">a0cfc73</span>、<span class="hash">e26024f</span></span><span>Backlog #307</span><span>隔離の設計 9 章、<code>docs/running.md</code></span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>コンテナの設定によっては、VM を一時停止できず、終了も期限切れになった。</dd>
+      <dt>原因</dt><dd>TiVisor は vCPU を止めるために、自分のスレッドにシグナルを送る。その環境では、送信が許可されていなかった。</dd>
+      <dt>修正</dt><dd>プロセスの制限をかけた後、VM を作る前に、同じシグナルを新しいスレッドに送ってみる。断られたら、理由を示して終了コード 1 で終わる。ディスク、tap、実行権の記録を変える前なので、保存データはそのまま使える。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正前。VM を起動した後、停止できない">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="vm"><rect class="tint" x="10" y="44" width="100" height="34" rx="4"/><text x="60" y="65.5" text-anchor="middle" class="t-b">VM を作る</text></g>
+        <path class="ln" d="M110,61 H126" marker-end="url(#ah)"/>
+        <g class="vcpu"><rect class="tint" x="130" y="44" width="90" height="34" rx="4"/><text x="175" y="65.5" text-anchor="middle" class="t-b">動かす</text></g>
+        <path class="ln-bug" d="M220,61 H246" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="250" y="44" width="100" height="34" rx="4"/><text x="300" y="65.5" text-anchor="middle" class="t-b">止められない</text></g>
+        <text x="180" y="112" text-anchor="middle" class="t-s">終了も期限切れになる</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正後。VM を作る前にシグナルを確かめる">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="vcpu"><rect class="tint" x="10" y="44" width="130" height="34" rx="4"/><text x="75" y="65.5" text-anchor="middle" class="t-b">シグナルを試す</text></g>
+        <path class="ln" d="M140,61 H196" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="200" y="44" width="150" height="34" rx="4"/><text x="275" y="65.5" text-anchor="middle" class="t-b">VM を作って動かす</text></g>
+        <path class="ln" d="M75,78 V96" marker-end="url(#ah)"/>
+        <text x="20" y="114" text-anchor="start" class="t-s">送れなければ、終了コード 1</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-vm" id="b-copy">
+    <h3>ディスクのコピーの手順が、ほかのファイルを読み書きし得る</h3>
+    <p class="refs"><span class="area-tag" data-area="vm"></span><span>commit <span class="hash">f5bafa7</span>、<span class="hash">b214da6</span>、<span class="hash">92a0b9b</span>、<span class="hash">d41e2b1</span>、<span class="hash">0488ce8</span></span><span>Backlog #306、#312、#315</span><span><code>docs/systemd.md</code></span></p>
+    <dl class="why">
+      <dt>背景</dt><dd>実行権の記録が保存データを断ったときのために、書き込めるディスクを先にコピーする手順を説明書に書いた。そのレビューで見つかった問題である。</dd>
+      <dt>症状</dt><dd>コピーをホストのすべてのユーザーが読めた。VM のユーザーがディスクのファイルをリンクに替えると、root がリンク先の別のファイルをコピーした。ブロックデバイスは、ホストの再起動で変わり得る名前に書き戻すよう案内していた。</dd>
+      <dt>修正</dt><dd>コピーは root 専用のディレクトリに置く。リンクはたどらずにそのまま写し、コピーの中にリンクがあれば止める。ブロックデバイスは <code>/dev/disk/by-id/</code> の名前で扱う。戻した後もコピーを残し、途中で止まってもやり直せるようにする。</dd>
+      <dt>再発の防止</dt><dd>説明書のコマンドを、使い捨ての VM の中でそのまま実行する。ブロックデバイスのコピーと書き戻しも加えた。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正前。root がリンクをたどって別のファイルをコピーする">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="disk"><rect class="tint" x="10" y="44" width="130" height="52" rx="4"/><text x="75" y="67" text-anchor="middle" class="t-b">VM のディレクトリ</text><text x="75" y="84" text-anchor="middle" class="t-s">ディスク → リンク</text></g>
+        <path class="ln-bug" d="M140,70 H206" marker-end="url(#ah-bug)"/>
+        <g class="bugc"><rect class="tint" x="210" y="44" width="140" height="52" rx="4"/><text x="280" y="74.5" text-anchor="middle" class="t-b">ホストのファイル</text></g>
+        <text x="180" y="126" text-anchor="middle" class="t-s">root がリンク先を読む</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正後。リンクのまま写し、見つけたら止める">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="disk"><rect class="tint" x="10" y="44" width="130" height="52" rx="4"/><text x="75" y="67" text-anchor="middle" class="t-b">VM のディレクトリ</text><text x="75" y="84" text-anchor="middle" class="t-s">ディスク → リンク</text></g>
+        <path class="ln" d="M140,70 H206" marker-end="url(#ah)"/>
+        <text x="173" y="62" text-anchor="middle" class="t-s">cp -P</text>
+        <g class="vm"><rect class="tint" x="210" y="44" width="140" height="52" rx="4"/><text x="280" y="67" text-anchor="middle" class="t-b">root 専用の場所</text><text x="280" y="84" text-anchor="middle" class="t-s">リンクがあれば止める</text></g>
+        <text x="180" y="126" text-anchor="middle" class="t-s">リンク先は読まない</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <article class="entry bug c-base" id="b-minor">
+    <h3>そのほかの修正</h3>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">63c0d32</span>、<span class="hash">f31c0af</span>、<span class="hash">cf07a94</span>、<span class="hash">577dbba</span></span><span>Backlog #130、#141、#225、#284</span></p>
+    <dl class="why">
+      <dt>UUID の警告</dt><dd>VM の UUID が、ゲストに別のクラウドの VM と判断されやすい値のとき、バイト順を逆に読む場合にも警告する（<span class="hash">63c0d32</span>）。</dd>
+      <dt>時計の誤差</dt><dd>復元のときに実際に測った時計の誤差を、<code>Restored::clock_error</code> で返す（<span class="hash">577dbba</span>）。</dd>
+      <dt>仕様書</dt><dd>仕様書どうしの食い違いを直し、実装が済んだ機能を「未実装」としていた説明を改めた（<span class="hash">cf07a94</span>）。</dd>
+      <dt>コードの説明</dt><dd><code>cargo doc</code> の警告をなくし、マージの前に確かめることにした（<span class="hash">f31c0af</span>）。</dd>
+    </dl>
+
+  </article>
+
+  <article class="entry bug c-base" id="b-tests">
+    <h3>混んだホストで誤って失敗するテストと、実行されていなかったテスト</h3>
+    <p class="refs"><span class="area-tag" data-area="base"></span><span>commit <span class="hash">4abb13d</span>、<span class="hash">8e5b48a</span>、<span class="hash">c2c743e</span>、<span class="hash">c5d370c</span>、<span class="hash">577dbba</span>、<span class="hash">3124c52</span>、<span class="hash">35e316e</span>、<span class="hash">3160db9</span>、<span class="hash">dda66a1</span>、<span class="hash">40f05d8</span></span><span>Backlog #160、#276、#284、#285、#290、#293、#304</span><span><code>docs/spec/01-vm-execution/03-design.md</code> の 6 章</span></p>
+    <dl class="why">
+      <dt>症状</dt><dd>製品が正しくても、負荷の高いホストで、タイマーと時計のテストがまれに失敗した。別のユーザーからの接続を調べるテストは、どこでも実行されていないのに成功と表示していた。</dd>
+      <dt>原因</dt><dd>タイマーのテストは比べる回数が少なく、最適化しないビルドの遅れだけで上限を超えることがあった。時計は、進み方をホストの時刻同期が調整する <code>CLOCK_MONOTONIC</code> と比べていた。接続のテストは root が必要なのに、一般ユーザーで実行していた。</dd>
+      <dt>修正</dt><dd>タイマーは、上限より短い値が 1 回出るまで、300 回か 60 秒まで続ける。上限は緩めない。時計は <code>CLOCK_MONOTONIC_RAW</code> と比べる。判定できなかったときは <code>no verdict</code>、確かめていないときは <code>NOT TESTED</code> と表示する。</dd>
+      <dt>限界</dt><dd>普段のテストでは、時計が戻る誤りは、約 40 µs より小さいとほとんど見つからない。長い試験で補う。</dd>
+    </dl>
+    <div class="fig-pair">
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正前。7 回の移動の最小値で判定し、負荷で失敗する">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正前</text>
+        <g class="irq"><rect class="tint" x="10" y="44" width="120" height="34" rx="4"/><text x="70" y="65.5" text-anchor="middle" class="t-b">移動 7 回</text></g>
+        <path class="ln-bug" d="M130,61 H206" marker-end="url(#ah-bug)"/>
+        <text x="168" y="53" text-anchor="middle" class="t-s">最小 52 µs</text>
+        <g class="bugc"><rect class="tint" x="210" y="44" width="140" height="34" rx="4"/><text x="280" y="65.5" text-anchor="middle" class="t-b">失敗（上限 50 µs）</text></g>
+        <text x="180" y="112" text-anchor="middle" class="t-s">正しい製品でも、混んでいると失敗する</text>
+      </svg>
+    </figure>
+    <figure>
+      <svg viewBox="0 0 360 150" role="img" aria-label="修正後。上限より短い値が出るまで続ける">
+        <text x="10" y="18" text-anchor="start" class="t-b">修正後</text>
+        <g class="irq"><rect class="tint" x="10" y="44" width="120" height="34" rx="4"/><text x="70" y="65.5" text-anchor="middle" class="t-b">移動</text></g>
+        <path class="ln" d="M50,78 V96 H90 V82" marker-end="url(#ah)"/>
+        <text x="100" y="100" text-anchor="start" class="t-s">最大 300 回か 60 秒</text>
+        <path class="ln" d="M130,61 H206" marker-end="url(#ah)"/>
+        <g class="irq"><rect class="tint" x="210" y="44" width="140" height="34" rx="4"/><text x="280" y="65.5" text-anchor="middle" class="t-b">50 µs 未満なら成功</text></g>
+        <text x="180" y="134" text-anchor="middle" class="t-s">30 回以上続けて上限以上なら失敗</text>
+      </svg>
+    </figure>
+    </div>
+  </article>
+
+  <h2>設計の決定</h2>
+
+  <article class="entry c-spec" id="d-vfio">
+    <h3>GPU などの直接割り当ての仕様と設計案</h3>
+    <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">f3dad0a</span>、<span class="hash">c918a81</span>、<span class="hash">d19877e</span>、<span class="hash">95a1444</span></span><span>Backlog #140、#333</span><span><code>docs/spec/06-device-assignment/</code>、D-48〜D-58</span></p>
+    <dl class="why">
+      <dt>状態</dt><dd>すべて提案である。公開文書を読んで書き、実際の装置では何も確かめていない。実装したのは<a href="#f-vfio">部品</a>だけである。</dd>
+      <dt>方式</dt><dd>装置ごとのファイルと iommufd だけを使い、グループを単位とする従来の方式には対応しない。安全に関わる処理が 1 通りになるためである。</dd>
+      <dt>リセット</dt><dd>装置をリセットし、DMA が止まったことを確かめてから、古い RAM を手放す。次の VM には新しい RAM を登録する。リセットに失敗したら、VM を起動しない。</dd>
+      <dt>隔離の根拠</dt><dd>ゲストが、設定空間を通らずに装置の設定を変えられることがある。そのため、VMM による設定空間の仲介には頼らず、IOMMU、装置のリセット、RAM の作り直しで隔離する。</dd>
+      <dt>別の VM への割り当て</dt><dd>リセットの成功は、GPU のメモリが消えたことを意味しない。消す方法を機種ごとに確かめるまで、別の VM に渡さない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 130" role="img" aria-label="リセットの順序の案。vCPU を止め、装置をリセットし、接続と登録を外してから、新しい RAM を登録する">
+        <g class="vcpu"><rect class="tint" x="10" y="30" width="120" height="34" rx="4"/><text x="70" y="51.5" text-anchor="middle" class="t-b">vCPU を止める</text></g>
+        <path class="ln" d="M130,47 H146" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="150" y="30" width="140" height="34" rx="4"/><text x="220" y="51.5" text-anchor="middle" class="t-b">装置をリセット</text></g>
+        <path class="ln" d="M290,47 H306" marker-end="url(#ah)"/>
+        <g class="pci"><rect class="tint" x="310" y="30" width="130" height="34" rx="4"/><text x="375" y="51.5" text-anchor="middle" class="t-b">IOMMU から外す</text></g>
+        <path class="ln" d="M440,47 H456" marker-end="url(#ah)"/>
+        <g class="mem"><rect class="tint" x="460" y="30" width="130" height="34" rx="4"/><text x="525" y="51.5" text-anchor="middle" class="t-b">古い RAM を手放す</text></g>
+        <path class="ln" d="M590,47 H606" marker-end="url(#ah)"/>
+        <g class="mem"><rect class="tint" x="610" y="30" width="140" height="34" rx="4"/><text x="680" y="51.5" text-anchor="middle" class="t-b">新しい RAM を登録</text></g>
+        <path class="ln-bug" d="M220,64 V90" marker-end="url(#ah-bug)"/>
+        <text x="220" y="110" text-anchor="middle" class="t-s">失敗したら、次の VM を起動しない</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-spec" id="d-vars">
+    <h3>UEFI 変数を、別のプロセスで守って保存する設計</h3>
+    <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">3b49f9f</span>、<span class="hash">f0896e3</span>、<span class="hash">f9c2c5d</span>、<span class="hash">161204c</span>、<span class="hash">c836edc</span></span><span>Backlog #161</span><span><code>docs/spec/03-firmware-boot/06-variable-service.md</code>、<code>07-variable-interface.md</code>、D-59〜D-68</span></p>
+    <dl class="why">
+      <dt>論点</dt><dd>Secure Boot の鍵と起動順は UEFI 変数に入る。いまは VM を終えるたびに失われる。保存するときは、ゲストの OS が勝手に鍵を変えられないようにする必要がある。</dd>
+      <dt>設計</dt><dd>VM ごとに別のプロセス <code>tivisor-variables</code> を動かし、要求の解析、署名の検査、保存をすべて行う。VMM は、要求の種類と長さだけを見て渡す。署名を解析する処理に欠陥があっても、VMM には届かない。</dd>
+      <dt>古い鍵への巻き戻し</dt><dd>変数は世代ごとに保存する。保存先にある最も新しい有効な世代より古いものは、記録が指していても使わない。</dd>
+      <dt>守れないもの</dt><dd>乗っ取られた VMM は、署名の要らない変数（起動順など）を変えられる。設計書に、守れるものと守れないものの表を載せた。</dd>
+      <dt>状態</dt><dd>実装はまだない。署名の検査に使う暗号ライブラリも決まっていない。</dd>
+    </dl>
+    <figure>
+      <svg viewBox="0 0 760 130" role="img" aria-label="ゲストの要求は VMM を通って変数のプロセスに届き、そこで検査して保存する">
+        <g class="fw"><rect class="tint" x="10" y="30" width="150" height="52" rx="4"/><text x="85" y="53" text-anchor="middle" class="t-b">ゲスト</text><text x="85" y="70" text-anchor="middle" class="t-s">変数の要求</text></g>
+        <path class="ln" d="M160,56 H226" marker-end="url(#ah)"/>
+        <g class="vm"><rect class="tint" x="230" y="30" width="170" height="52" rx="4"/><text x="315" y="53" text-anchor="middle" class="t-b">VMM</text><text x="315" y="70" text-anchor="middle" class="t-s">種類と長さだけを見る</text></g>
+        <path class="ln" d="M400,56 H466" marker-end="url(#ah)"/>
+        <text x="433" y="48" text-anchor="middle" class="t-s">ソケット</text>
+        <g class="fw"><rect class="tint" x="470" y="30" width="150" height="52" rx="4"/><text x="545" y="53" text-anchor="middle" class="t-b">tivisor-variables</text><text x="545" y="70" text-anchor="middle" class="t-s">解析、署名の検査</text></g>
+        <path class="ln" d="M620,56 H646" marker-end="url(#ah)"/>
+        <g class="save"><rect class="tint" x="650" y="30" width="100" height="52" rx="4"/><text x="700" y="53" text-anchor="middle" class="t-b">保存先</text><text x="700" y="70" text-anchor="middle" class="t-s">世代ごと</text></g>
+        <text x="380" y="112" text-anchor="middle" class="t-s">VMM は保存先に触れず、変数のプロセスはゲストのメモリに触れない</text>
+      </svg>
+    </figure>
+  </article>
+
+  <article class="entry c-spec" id="d-queues">
+    <h3>virtio の性能を測り、並列にする順番を提案する</h3>
+    <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">613a56e</span>、<span class="hash">f923fa1</span></span><span>Backlog #139</span><span><code>docs/spec/04-devices/06-queues.md</code>、D-47</span></p>
+    <dl class="why">
+      <dt>論点</dt><dd>ディスクと NIC の処理が、どこで頭打ちになるか。何を単位に並列にするか。</dd>
+      <dt>測定</dt><dd>自作の負荷プログラム <code>io_load.rs</code> と <code>scripts/measure-io.py</code> で測った。ディスクは、I/O 用のスレッドの数（8 本）で頭打ちになった。NIC は 1 台で 13〜18 Gbit/s で、装置用のスレッドが主な制限と考えられる。ホストのほかの処理が動き、2 MiB ページを使えない状態での値である。</dd>
+      <dt>提案</dt><dd>最初に、ディスクごとにスレッドの数を選べるようにする（<a href="#f-diskopt">この日に実装</a>）。次に、装置用のスレッドを装置ごとに分ける。1 台の装置のキューを分けるのは、必要だと分かってからにする。目標値は案の段階である。</dd>
+    </dl>
+
+  </article>
+
+  <article class="entry c-spec" id="d-list">
+    <h3>設計判断の一覧を加え、増設用の予約を後に回す</h3>
+    <p class="refs"><span class="area-tag" data-area="spec"></span><span>commit <span class="hash">cf07a94</span>、<span class="hash">2f73407</span></span><span>Backlog #141</span><span><code>docs/spec/00-decisions.md</code></span></p>
+    <dl class="why">
+      <dt>一覧</dt><dd>設計判断（D- の番号）ごとに、誰が決めたか、どこまで実装したかを 1 つの表にした。</dd>
+      <dt>増設用の予約</dt><dd>vCPU とメモリを後から増やすための範囲は、いまの機種の定義には入れない。増設の機能を作るときに、機種の新しいバージョンとして加える。使わない範囲をゲストに見せずに済む。前のバージョンの VM は、停止して新しいバージョンで起動し直すまで増設できない。</dd>
+    </dl>
+
+  </article>
+
+  <h2>この日のコミット</h2>
+  <details class="commits">
+    <summary>65 件の一覧（時刻は日本時間）</summary>
+    <ol>
+      <li><span class="hash">9d6dcf3</span><span class="time">00:04</span><span>開発の履歴を 12/27 の変更に合わせて更新（#20）</span></li>
+      <li><span class="hash">f62a97e</span><span class="time">00:21</span><span>起動に失敗したときの、保存データについての誤った警告を修正（#287）</span></li>
+      <li><span class="hash">c2c743e</span><span class="time">00:30</span><span>復元の直後に電源ボタンを押すテストを修正</span></li>
+      <li><span class="hash">7213560</span><span class="time">00:30</span><span>動かない VM のために実行権の記録を使わない（#287）</span></li>
+      <li><span class="hash">c5d370c</span><span class="time">00:43</span><span><code>--api-user</code> のテストを root で実行する（#160）</span></li>
+      <li><span class="hash">76bee82</span><span class="time">00:53</span><span>保存データを使えるかどうかの案内を修正（#287）</span></li>
+      <li><span class="hash">4abb13d</span><span class="time">00:54</span><span>タイマーの遅れの判定を、混んだホストでも正しくする（#285）</span></li>
+      <li><span class="hash">b895061</span><span class="time">01:12</span><span>保存と復元の案内の誤りと不足を修正（#288）</span></li>
+      <li><span class="hash">8e5b48a</span><span class="time">01:14</span><span>コンソールの試験で、遅れて出るメッセージを認める（#276）</span></li>
+      <li><span class="hash">577dbba</span><span class="time">01:36</span><span>時計の比較を、時刻同期の調整に影響されないようにする（#284）</span></li>
+      <li><span class="hash">3124c52</span><span class="time">01:55</span><span>混んだホストでの誤判定と、短い試験の見逃しを減らす（#290）</span></li>
+      <li><span class="hash">d4c04d6</span><span class="time">03:46</span><span>保存データの操作をスクリプト <code>tivisor-vm</code> に移す（#283）</span></li>
+      <li><span class="hash">f710333</span><span class="time">04:03</span><span>実行権の記録の案内を修正し、不明なユーザーの <code>--api-fd</code> を断る（#289）</span></li>
+      <li><span class="hash">f1d2321</span><span class="time">04:16</span><span>残った <code>*.partial</code> を消してよい条件を修正（#292）</span></li>
+      <li><span class="hash">419f0d6</span><span class="time">04:50</span><span>systemd の設定例で実行権の記録を使えるようにする（#278）</span></li>
+      <li><span class="hash">1cb5088</span><span class="time">06:22</span><span>ホストが書き込めないときに VM を止めて待つ（#116）</span></li>
+      <li><span class="hash">d6dbcf4</span><span class="time">07:03</span><span>文書の組み替え、リリースのファイル、<code>try-ubuntu.sh</code> の保存と復元（#295）</span></li>
+      <li><span class="hash">11db3ea</span><span class="time">07:32</span><span>Linux 6.12、root、コンテナ、ブロックデバイスでの動作を確認（#171）</span></li>
+      <li><span class="hash">63c0d32</span><span class="time">07:32</span><span>UUID の警告の漏れなどを修正（#225）</span></li>
+      <li><span class="hash">bab5d73</span><span class="time">07:36</span><span>ゲストがディスクの領域を返せるようにする（#294）</span></li>
+      <li><span class="hash">f4d84df</span><span class="time">08:09</span><span>実行権の記録の案内で、合う保存データを特定する（#297）</span></li>
+      <li><span class="hash">aa056ae</span><span class="time">08:12</span><span>リセットで失われた書き込みを、VM の終わりに知らせる（#299）</span></li>
+      <li><span class="hash">e3d5bae</span><span class="time">09:29</span><span>書き込みの結果がすべて出るまで、再開の応答を待つ（#300）</span></li>
+      <li><span class="hash">58c1c33</span><span class="time">09:55</span><span>記録に断られた保存データの使い方と、起動の途中の失敗を修正（#296）</span></li>
+      <li><span class="hash">3abbdba</span><span class="time">09:55</span><span>空き容量がなくて止まった VM を <code>tivisor-vm</code> で再開する（#298）</span></li>
+      <li><span class="hash">35e316e</span><span class="time">10:24</span><span>時計の記録の抜けと、広すぎる許容幅を見つける（#293）</span></li>
+      <li><span class="hash">471c287</span><span class="time">11:11</span><span>復元が動かずに終わった後、合わない保存データを知らせる（#302）</span></li>
+      <li><span class="hash">5a81fa6</span><span class="time">11:24</span><span>使われていない実行権の記録を知らせる（#303）</span></li>
+      <li><span class="hash">f5bafa7</span><span class="time">11:49</span><span>ディスクのコピーを root 専用の場所に置く（#306）</span></li>
+      <li><span class="hash">11f7948</span><span class="time">12:02</span><span>再試行の途中で終わったことを警告し、API にも知らせる（#305）</span></li>
+      <li><span class="hash">f18946b</span><span class="time">12:26</span><span>入れ替えられた要求を結果として数える（#309）</span></li>
+      <li><span class="hash">239781c</span><span class="time">12:32</span><span>動かずに終わったときの警告を、ディスクを戻していない場合にも正しくする（#308）</span></li>
+      <li><span class="hash">e26024f</span><span class="time">13:11</span><span>コンテナの設定の組み合わせについての説明を修正（#307）</span></li>
+      <li><span class="hash">3160db9</span><span class="time">13:20</span><span>時計を進める上限のテストから、待ち時間をなくす（#304）</span></li>
+      <li><span class="hash">a0cfc73</span><span class="time">13:20</span><span>シグナルを送れない環境では、VM を作る前に断る（#307）</span></li>
+      <li><span class="hash">eb9a00c</span><span class="time">13:23</span><span>リリースの準備のレビューの指摘を修正（#311）</span></li>
+      <li><span class="hash">f31c0af</span><span class="time">13:33</span><span><code>cargo doc</code> の警告を修正（#130）</span></li>
+      <li><span class="hash">cf07a94</span><span class="time">13:36</span><span>仕様書の食い違いを直し、設計判断の一覧を追加（#141）</span></li>
+      <li><span class="hash">b214da6</span><span class="time">13:41</span><span>ディスクのコピーでリンクをたどらない（#312）</span></li>
+      <li><span class="hash">cc9d6e8</span><span class="time">13:51</span><span>保存に成功した後の、書き込みについての誤った警告をなくす（#313）</span></li>
+      <li><span class="hash">613a56e</span><span class="time">14:08</span><span>ディスクと NIC の性能を測る道具（#139）</span></li>
+      <li><span class="hash">80e249d</span><span class="time">14:14</span><span>動かさずに保存した VM でも、合う保存データを知らせる（#314）</span></li>
+      <li><span class="hash">f13ccd9</span><span class="time">14:23</span><span>続けて 2 つのシグナルで終わるときも案内を出す（#314）</span></li>
+      <li><span class="hash">2f73407</span><span class="time">14:25</span><span>増設用の予約を、増設の機能と一緒に足すと決める（#141）</span></li>
+      <li><span class="hash">92a0b9b</span><span class="time">14:53</span><span>ブロックデバイスを、再起動で変わる名前に書き戻させない</span></li>
+      <li><span class="hash">d41e2b1</span><span class="time">15:09</span><span>ブロックデバイスのコピーと書き戻しを試験する（#315）</span></li>
+      <li><span class="hash">aa0c14d</span><span class="time">15:09</span><span>記録にあった前の保存データも知らせる（#315）</span></li>
+      <li><span class="hash">f3dad0a</span><span class="time">15:18</span><span>直接割り当ての仕様と設計案（#140）</span></li>
+      <li><span class="hash">c918a81</span><span class="time">15:24</span><span>直接割り当ての設計に、レビューの指摘を反映（#140）</span></li>
+      <li><span class="hash">d19877e</span><span class="time">15:26</span><span>直接割り当ての終了の手順と、断るリセットの方法を修正（#140）</span></li>
+      <li><span class="hash">f923fa1</span><span class="time">16:26</span><span>virtio の性能の測定と、並列にする単位の提案（#139）</span></li>
+      <li><span class="hash">f1b6035</span><span class="time">17:00</span><span>VFIO と iommufd の部品と、模擬の装置（#320）</span></li>
+      <li><span class="hash">f017e07</span><span class="time">17:02</span><span>I/O 用のスレッドの数をディスクごとに選ぶ（#330）</span></li>
+      <li><span class="hash">0488ce8</span><span class="time">17:03</span><span>ブロックデバイスのコピーを試験済みと記載（#315）</span></li>
+      <li><span class="hash">95a1444</span><span class="time">18:38</span><span>直接割り当ての隔離を、設定空間の仲介に頼らない形に見直す（#333）</span></li>
+      <li><span class="hash">0d39251</span><span class="time">18:38</span><span>RAM の事前確保を、複数のスレッドで速くする（#319）</span></li>
+      <li><span class="hash">1d8fb81</span><span class="time">19:18</span><span>記録の案内と、ディスクの設定のレビューの指摘を修正（#332）</span></li>
+      <li><span class="hash">dda66a1</span><span class="time">20:36</span><span>使い捨ての VM で、systemd 用のスクリプトのテストを動かす</span></li>
+      <li><span class="hash">658600b</span><span class="time">21:03</span><span>起動した側が開いたファイルを、記述子で受け取る（#173）</span></li>
+      <li><span class="hash">40f05d8</span><span class="time">21:27</span><span>ディスクの使用量の検査で、管理用のブロックの増減を認める</span></li>
+      <li><span class="hash">3b49f9f</span><span class="time">21:57</span><span>UEFI 変数を扱う別プロセスの設計案（#161）</span></li>
+      <li><span class="hash">f0896e3</span><span class="time">22:00</span><span>変数の装置とファームウェアの間の決まりを記載（#161）</span></li>
+      <li><span class="hash">f9c2c5d</span><span class="time">22:08</span><span>変数の装置についてのレビューの指摘を反映（#161）</span></li>
+      <li><span class="hash">161204c</span><span class="time">22:19</span><span>変数の保存、記録、復元についてのレビューの指摘を反映（#161）</span></li>
+      <li><span class="hash">c836edc</span><span class="time">22:28</span><span>変数の設計案に、再確認の指摘を反映（#161）</span></li>
+    </ol>
+  </details>
+
+  <nav class="pager" aria-label="前後の日"></nav>
+</main>
+<script src="../assets/config.js"></script>
+<script src="../assets/days.js"></script>
+<script src="../assets/page.js"></script>
+</body>
+</html>
