@@ -1036,7 +1036,7 @@ fn create(
         let mut interruption = lock(interruption);
         // Together, or a signal could end the process with a warning that is not true any more.
         if !interruption.is_over() {
-            interruption.has_warned_about_saved_data = ready.warn(&messages);
+            interruption.if_not_run = ready.warn(&messages);
         }
         Ok::<_, String>(Some(ready))
     };
@@ -1455,15 +1455,22 @@ fn run_vm(
     };
     // A restored VM can wait for long before it continues, and ends as if it had never been there if it
     // does not. The record must say the same then.
-    let ready = match ready {
-        Some(ready) if arguments.saved().is_some() => {
-            let interruption = Arc::clone(interruption);
-            let messages = messages.clone();
-            machine.before_continuing(move || end::begin_record(&interruption, ready, &messages));
-            None
-        }
-        ready => ready,
+    let (ready, waiting) = match arguments.saved() {
+        Some(_) => (None, ready),
+        None => (ready, None),
     };
+    let waiting = Arc::new(Mutex::new(waiting));
+    if arguments.saved().is_some() {
+        let interruption = Arc::clone(interruption);
+        let waiting = Arc::clone(&waiting);
+        let messages = messages.clone();
+        machine.before_continuing(move || {
+            let ready = lock(&waiting).take();
+            ready.map_or(Ok(()), |ready| {
+                end::begin_record(&interruption, ready, &messages)
+            })
+        });
+    }
     // Everything else that can fail before the VM runs is done.
     if let Some(ready) = ready
         && let Err(e) = end::begin_record(interruption, ready, messages)
@@ -1485,6 +1492,10 @@ fn run_vm(
         Err(e) => Err(describe(&e, arguments)),
         Ok(end) => Ok(end),
     };
+    // It has never come to the record. This keeps the lock as long as the VM is there.
+    if let Some(ready) = &*lock(&waiting) {
+        ready.give_up(messages);
+    }
     #[cfg(test)]
     defects::before_report();
     let jobs = lock(interruption).jobs.clone();
@@ -1510,8 +1521,15 @@ fn run_vm(
     ownership.end(wait, how, messages);
     // Whoever learns that the VM has ended can use its disks, unless something of it is left. With a
     // record, the process has waited for that. Without one, it does not: the end would take longer.
-    if machine.wait_until_unused(Duration::ZERO).is_ok() {
+    // One that has never come to the record has not waited yet, but its lock is there.
+    let timeout = match lock(&waiting).is_some() {
+        true => ownership::END_TIMEOUT,
+        false => Duration::ZERO,
+    };
+    if machine.wait_until_unused(timeout).is_ok() {
         drop(ManuallyDrop::into_inner(machine));
+        // The lock too, if the VM has never come to the record.
+        drop(waiting);
     }
     let patience = {
         let mut interruption = lock(interruption);
@@ -1527,6 +1545,8 @@ fn run_vm(
         defects::waits_for_output(patience, messages);
         patience
     };
+    #[cfg(test)]
+    defects::after_ended();
 
     let lost = serial.finish_unless_stuck(limit(patience), limit(OUTPUT_TIMEOUT));
     if lost > 0 {

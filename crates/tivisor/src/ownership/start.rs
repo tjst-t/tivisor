@@ -469,6 +469,15 @@ impl OwnershipError {
     }
 }
 
+/// The error of a write that has expected another record. A store does not tell what is there instead.
+#[cfg(not(miri))]
+fn removed_or(store: &dyn RecordStore, e: OwnershipError) -> OwnershipError {
+    match e {
+        OwnershipError::Conflict if is_gone(store) => OwnershipError::Refused(Refusal::NoRecord),
+        e => e,
+    }
+}
+
 /// Whether there is no record now.
 #[cfg(not(miri))]
 fn is_gone(store: &dyn RecordStore) -> bool {
@@ -658,6 +667,12 @@ impl Prepared {
         &self.start
     }
 
+    /// The saved data that have the last state of the VM as long as [`Self::begin`] is not called, and
+    /// also if that is undone.
+    pub fn last_saved(&self) -> Option<SavedId> {
+        self.old.as_ref()?.contents().saved_state
+    }
+
     /// Writes that the VM is in use. No vCPU may run before this succeeded, and no device may change
     /// anything.
     ///
@@ -667,7 +682,8 @@ impl Prepared {
         let Self { old, start, lock } = self;
         check_lock(store, &lock)?;
         let record = Record::new(start.contents)?;
-        replace(store, old.as_ref().map(Record::revision), &record)?;
+        replace(store, old.as_ref().map(Record::revision), &record)
+            .map_err(|e| removed_or(store, e))?;
         let before = match old {
             Some(old) => old.contents().clone(),
             // A record cannot be removed again. This VM exists now, and is stopped.
@@ -729,11 +745,7 @@ pub fn undo(store: &dyn RecordStore, started: Started) -> Result<Record, FinishE
         replace(store, Some(started.record.revision()), &record)?;
         Ok(record)
     };
-    let result = undo().map_err(|e| match e {
-        // A store does not tell what is there instead.
-        OwnershipError::Conflict if is_gone(store) => OwnershipError::Refused(Refusal::NoRecord),
-        e => e,
-    });
+    let result = undo().map_err(|e| removed_or(store, e));
     let is_final = matches!(result, Err(OwnershipError::Conflict));
     end(started, result, is_final)
 }

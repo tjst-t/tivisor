@@ -415,7 +415,7 @@ fn a_panic_with_a_vm_does_not_tell_that_saved_data_are_still_usable() {
         let (reader, writer) = io::pipe().unwrap();
         let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
         let mut interruption = Interruption::default();
-        interruption.has_warned_about_saved_data = true;
+        interruption.if_not_run = Some(crate::run::ownership::IfNotRun::StillUsable);
         interruption.machine = has_vm.then(|| machine.handle());
         interruption.decide_panicked(&messages);
         messages.message("the end");

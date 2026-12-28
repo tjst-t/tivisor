@@ -29,7 +29,7 @@ use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
 
-use super::ownership::{LastState, Ownership, Ready, STILL_USABLE};
+use super::ownership::{IfNotRun, LastState, Ownership, Ready};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
@@ -170,8 +170,8 @@ pub(super) struct Interruption {
     /// The record of the VM. The thread for signals keeps this until the process ends. Its lock can be
     /// taken with the one of this.
     pub(super) ownership: Ownership,
-    /// The user was told that saved data cannot be used any more as soon as the guest runs.
-    pub(super) has_warned_about_saved_data: bool,
+    /// For an end before there is a VM.
+    pub(super) if_not_run: Option<IfNotRun>,
     /// The thread for signals, which never ends before the process.
     signals: Option<JoinHandle<()>>,
 }
@@ -197,7 +197,7 @@ impl Default for Interruption {
             replies: None,
             console: None,
             ownership: Ownership::default(),
-            has_warned_about_saved_data: false,
+            if_not_run: None,
             signals: None,
         }
     }
@@ -309,7 +309,7 @@ impl Interruption {
         // Whoever has ended the process before has told it already.
         if !self.is_over() {
             if self.machine.is_none() {
-                self.tell_still_usable(messages);
+                self.tell_if_not_run(messages);
             }
             self.warn_about_failed_writes(messages);
         }
@@ -489,7 +489,7 @@ impl Interruption {
         };
         let Some(machine) = self.machine.clone() else {
             let ends_now = end_by(self, signal);
-            self.tell_still_usable(messages);
+            self.tell_if_not_run(messages);
             return ends_now;
         };
         if let Some(result) = machine.result()
@@ -554,11 +554,11 @@ impl Interruption {
         false
     }
 
-    /// The process ends, and there has never been a VM. Takes back the warning about saved data, so
-    /// that nobody deletes them for nothing.
-    fn tell_still_usable(&self, messages: &Output) {
-        if self.has_warned_about_saved_data {
-            messages.message(STILL_USABLE);
+    /// The process ends, and there has never been a VM. For example, this takes back the warning about
+    /// saved data, so that nobody deletes them for nothing.
+    fn tell_if_not_run(&self, messages: &Output) {
+        if let Some(text) = self.if_not_run {
+            text.tell(messages);
         }
     }
 
@@ -623,7 +623,7 @@ impl Interruption {
             }
             let (outcome, text) = self.terminated();
             messages.message(&text);
-            self.tell_still_usable(messages);
+            self.tell_if_not_run(messages);
             self.decide(outcome);
             self.is_finish_wanted = true;
             if let Some(signals) = &self.signals {
@@ -745,8 +745,8 @@ fn could_not_write(slots: &[u8]) -> Option<String> {
     ))
 }
 
-pub(super) fn lock(interruption: &Mutex<Interruption>) -> MutexGuard<'_, Interruption> {
-    interruption.lock().unwrap_or_else(PoisonError::into_inner)
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Waits until a save has ended together with its VM, but not for long: its files can be on storage

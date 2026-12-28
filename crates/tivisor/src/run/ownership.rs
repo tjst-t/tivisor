@@ -71,9 +71,7 @@ impl LastState {
         let how_to_find = match self {
             // The record can still have others as the last ones: it does not know about a claim before
             // the VM continues.
-            Self::Given => {
-                ". Do not use others with these disks, even if --ownership-claim continues accepts them"
-            }
+            Self::Given => &format!(". {ONLY_THESE}"),
             Self::Saved(_) => {
                 ". They can also be from a tivisor save that has ended with exit code 4 or was stopped. \
                  tivisor restore prints the ID of the saved data in its directory, and with \
@@ -86,6 +84,40 @@ impl LastState {
              since. If you need these data, copy the disks before anything changes them. To restore these data \
              with the copies, --ownership-claim rolled-back is right{how_to_find}"
         )
+    }
+}
+
+/// For the saved data that a `tivisor restore` was given, if the VM has not continued.
+const ONLY_THESE: &str =
+    "Do not use others with these disks, even if --ownership-claim continues accepts them";
+
+/// What the user has to know if the process ends before the VM has done anything, and the record is as
+/// before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IfNotRun {
+    /// There was a warning which sounds as if saved data were lost.
+    StillUsable,
+    /// The user has set the disks back for other saved data than those with this ID, which the record
+    /// still has as the last ones. So `--ownership-claim continues` accepts them, although these disks
+    /// do not fit.
+    OthersAreLast(SavedId),
+}
+
+impl IfNotRun {
+    pub(super) fn tell(self, messages: &Output) {
+        messages.message(&self.text());
+    }
+
+    fn text(self) -> String {
+        match self {
+            Self::StillUsable => STILL_USABLE.into(),
+            Self::OthersAreLast(last) => format!(
+                "with --ownership-claim rolled-back, the disks have to be those for the saved data that \
+                 this tivisor restore was given. {ONLY_THESE}: this attempt has not run the guest, so the \
+                 record still has the saved data with the ID {last} as the last ones. With the wrong \
+                 disks, the file systems of the guest can be destroyed"
+            ),
+        }
     }
 }
 
@@ -236,11 +268,17 @@ impl Opened {
             .map_err(|e| format!("--ownership {path:?}: {}", describe(&e)))?;
         // Nobody knows whether there are any (5.1).
         let loses_saved_data = prepared.start().problems.unverified && restored.is_none();
+        let if_not_run = match (restored, prepared.last_saved()) {
+            (None, _) => loses_saved_data.then_some(IfNotRun::StillUsable),
+            // Only a claim that something was set back can lead to this.
+            (Some(given), Some(last)) if last != given.id => Some(IfNotRun::OthersAreLast(last)),
+            (Some(_), _) => None,
+        };
         Ok(Ready {
             path,
             store,
             is_restore: restored.is_some(),
-            loses_saved_data,
+            if_not_run,
             prepared,
         })
     }
@@ -289,16 +327,15 @@ pub(super) struct Ready {
     path: PathBuf,
     store: FileStore,
     is_restore: bool,
-    /// The user was warned about that.
-    loses_saved_data: bool,
+    if_not_run: Option<IfNotRun>,
     prepared: Prepared,
 }
 
 impl Ready {
-    /// Tells the user what is wrong with the VM. Returns true if that sounds as if saved data were
-    /// lost. Whoever ends the process before the VM runs then has to tell [`STILL_USABLE`].
+    /// Tells the user what is wrong with the VM. Whoever ends the process before the VM runs then has to
+    /// tell what this returns.
     #[must_use]
-    pub(super) fn warn(&self, messages: &Output) -> bool {
+    pub(super) fn warn(&self, messages: &Output) -> Option<IfNotRun> {
         let start = self.prepared.start();
         if start.problems.unverified {
             messages.message(
@@ -306,7 +343,7 @@ impl Ready {
                  be verified; the guest may have to repair its file systems",
             );
         }
-        if self.loses_saved_data {
+        if self.if_not_run == Some(IfNotRun::StillUsable) {
             // It is not certain yet that the guest will run.
             messages.message(
                 "warning: as soon as the guest runs, saved data of the VM from after its last start \
@@ -316,7 +353,7 @@ impl Ready {
         if start.generation_id_changed && !self.is_restore {
             messages.message("the VM gets a new VM Generation ID");
         }
-        self.loses_saved_data
+        self.if_not_run
     }
 
     /// For a VM that is not restored.
@@ -335,13 +372,13 @@ impl Ready {
     /// Something has failed before the record has changed. The message for the user is `error` and
     /// what they have to know in addition.
     pub(super) fn not_begun(&self, error: String) -> String {
-        still_usable(self.loses_saved_data, error)
+        as_before(self.if_not_run, error)
     }
 
     /// The VM has to end before it runs, so nothing is written.
-    pub(super) fn give_up(self, messages: &Output) {
-        if self.loses_saved_data {
-            messages.message(STILL_USABLE);
+    pub(super) fn give_up(&self, messages: &Output) {
+        if let Some(text) = self.if_not_run {
+            text.tell(messages);
         }
     }
 
@@ -351,7 +388,7 @@ impl Ready {
             path,
             store,
             is_restore,
-            loses_saved_data,
+            if_not_run,
             prepared,
         } = self;
         match prepared.begin(&store) {
@@ -359,30 +396,47 @@ impl Ready {
                 path,
                 store,
                 is_restore,
-                loses_saved_data,
+                if_not_run,
                 started,
             }),
-            Err(e) => Err(not_begun(&path, &e, loses_saved_data, messages)),
+            Err(e) => Err(not_begun(&path, &e, if_not_run, messages)),
         }
     }
 }
 
 /// What the user has to know if [`Ready::begin`] fails.
-fn not_begun(path: &Path, e: &OwnershipError, loses_saved_data: bool, messages: &Output) -> String {
+fn not_begun(
+    path: &Path,
+    e: &OwnershipError,
+    if_not_run: Option<IfNotRun>,
+    messages: &Output,
+) -> String {
     let error = format!("--ownership {path:?}: {e}");
     if let OwnershipError::Unknown(_) = e {
         // At once, because nobody reports the error if a signal ends the process now.
         warn_of_error(path, e, messages);
+        // The record can also be as before, and then accept the others.
+        if let Some(IfNotRun::OthersAreLast(_)) = if_not_run
+            && !is_change_by_others(e)
+        {
+            messages.message(&format!(
+                "warning: the disks have to be those for the saved data that this tivisor restore was \
+                 given. {ONLY_THESE}"
+            ));
+        }
         return error;
     }
-    still_usable(loses_saved_data && !is_change_by_others(e), error)
+    if e.is_removed() {
+        return format!("{error}\nhint: {REMOVED}");
+    }
+    as_before(if_not_run.filter(|_| !is_change_by_others(e)), error)
 }
 
 /// This is no part of the error, as every other advice.
-fn still_usable(loses_saved_data: bool, error: String) -> String {
-    match loses_saved_data {
-        true => format!("{error}\nhint: {STILL_USABLE}"),
-        false => error,
+fn as_before(if_not_run: Option<IfNotRun>, error: String) -> String {
+    match if_not_run {
+        Some(text) => format!("{error}\nhint: {}", text.text()),
+        None => error,
     }
 }
 
@@ -404,8 +458,7 @@ pub(super) struct InUse {
     path: PathBuf,
     store: FileStore,
     is_restore: bool,
-    /// See [`Ready::loses_saved_data`].
-    loses_saved_data: bool,
+    if_not_run: Option<IfNotRun>,
     started: Started,
 }
 
@@ -417,7 +470,7 @@ impl InUse {
             path,
             store,
             is_restore,
-            loses_saved_data,
+            if_not_run,
             started,
         } = self;
         let store = store.with_deadline(deadline);
@@ -434,8 +487,8 @@ impl InUse {
             End::Incomplete | End::Failed => return Some(started),
         };
         let Err(e) = result else {
-            if end == End::NotRun && loses_saved_data {
-                messages.message(STILL_USABLE);
+            if let Some(text) = if_not_run.filter(|_| end == End::NotRun) {
+                text.tell(messages);
             }
             return None;
         };
@@ -729,13 +782,19 @@ mod tests {
 
         /// The same if this was the last use, and with the messages.
         fn prepared_after(name: &str, usage: Usage) -> (Self, Ready, io::PipeReader) {
-            Self::prepared_with(name, usage, Claim::Continues, None)
+            Self::prepared_with(name, usage, Claim::Continues, None, None)
         }
 
         /// The same for a VM that is restored from the saved data with its last state.
         fn restored(name: &str) -> (Self, Ready, io::PipeReader) {
             let saved = SavedId::random().unwrap();
-            Self::prepared_with(name, Usage::Stopped, Claim::Continues, Some(saved))
+            Self::prepared_with(
+                name,
+                Usage::Stopped,
+                Claim::Continues,
+                Some(saved),
+                Some(saved),
+            )
         }
 
         fn prepared_with(
@@ -743,6 +802,7 @@ mod tests {
             usage: Usage,
             claim: Claim,
             saved_state: Option<SavedId>,
+            given: Option<SavedId>,
         ) -> (Self, Ready, io::PipeReader) {
             let name = format!("tivisor-ownership-{}-{name}", std::process::id());
             let path = std::env::temp_dir().join(name);
@@ -768,7 +828,7 @@ mod tests {
                 directory: path.clone(),
                 claim,
             };
-            let restored = saved_state.map(|id| RestoredFrom {
+            let restored = given.map(|id| RestoredFrom {
                 id,
                 keeps_generation_id: false,
             });
@@ -876,7 +936,7 @@ mod tests {
                 let (reader, writer) = io::pipe().unwrap();
                 let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
                 let mut interruption = Interruption::default();
-                interruption.has_warned_about_saved_data = has_warned;
+                interruption.if_not_run = has_warned.then_some(IfNotRun::StillUsable);
                 match how {
                     "signal" => assert!(interruption.signal(libc::SIGTERM, &messages)),
                     "terminate" => interruption.terminate(None, &messages).unwrap(),
@@ -927,13 +987,36 @@ mod tests {
             let is_as_before = !is_unknown && !is_change;
             let (reader, writer) = io::pipe().unwrap();
             let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
-            let text = not_begun(Path::new("d"), &error, true, &messages);
+            let text = not_begun(
+                Path::new("d"),
+                &error,
+                Some(IfNotRun::StillUsable),
+                &messages,
+            );
             messages.message("the end");
             let told = read(&messages, reader);
             let is_removed = error.is_removed();
             assert_eq!(told.contains(IN_USE), is_unknown && !is_removed, "{told}");
             assert_eq!(told.contains(REMOVED), is_unknown && is_removed, "{told}");
+            assert_eq!(text.contains(REMOVED), !is_unknown && is_removed, "{text}");
             assert_eq!(text.contains(STILL_USABLE), is_as_before, "{text}");
+
+            // Others may only be used with the disks if they fit, also if nobody knows whether the
+            // record accepts them.
+            let (reader, writer) = io::pipe().unwrap();
+            let messages = Output::new(writer, Format::Raw, Line::default(), None).unwrap();
+            let last = Some(IfNotRun::OthersAreLast(SavedId::random().unwrap()));
+            let text = not_begun(Path::new("d"), &error, last, &messages);
+            messages.message(&text);
+            messages.message("the end");
+            let told = read(&messages, reader);
+            let count = told.matches(ONLY_GIVEN).count();
+            assert_eq!(count, usize::from(!is_change), "{told}");
+            assert_eq!(
+                told.contains("the record still has"),
+                is_as_before,
+                "{told}"
+            );
         }
     }
 
@@ -958,6 +1041,89 @@ mod tests {
         }
     }
 
+    // Not the constants, so that nobody changes them without a reason. With other advice, users could
+    // destroy the file systems.
+    const IN_USE: &str = "The next tivisor run then warns, and tivisor restore refuses saved data of \
+                          this VM with --ownership-claim continues";
+    const REMOVED: &str = "somebody has removed the record, and may have started the VM without it. \
+                           Before you create a new one, make sure that the VM does not run anywhere. \
+                           The new record knows nothing about saved data";
+    const ONLY_GIVEN: &str =
+        "Do not use others with these disks, even if --ownership-claim continues accepts them";
+
+    /// The user has set the disks back for older saved data. As long as nothing has run, the record
+    /// accepts the newer ones, which would destroy the file systems.
+    #[test]
+    fn a_restore_that_has_not_run_tells_that_the_last_saved_data_do_not_fit() {
+        let given = SavedId::random().unwrap();
+        let other = SavedId::random().unwrap();
+        for (n, (usage, last)) in [
+            (Usage::Stopped, Some(other)),
+            (Usage::Stopped, Some(given)),
+            // The record accepts none of them.
+            (Usage::Stopped, None),
+            (Usage::InUse, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for how in [
+                "failed",
+                "ended",
+                "ended early",
+                "not begun",
+                "undone",
+                "ran",
+            ] {
+                let claim = Claim::RolledBack(Rollback::ALL);
+                let name = format!("set-back-{n}-{how}");
+                let (vm, ready, reader) = Vm::prepared_with(&name, usage, claim, last, Some(given));
+                let before = vm.contents();
+                match how {
+                    "failed" => vm.2.message(&ready.not_begun("a reason".into())),
+                    "ended" => ready.give_up(&vm.2),
+                    "ended early" => {
+                        let mut interruption = Interruption::default();
+                        interruption.if_not_run = ready.warn(&vm.2);
+                        assert!(interruption.signal(libc::SIGTERM, &vm.2));
+                    }
+                    "not begun" => {
+                        vm.block();
+                        vm.1.announce(&ready);
+                        vm.2.message(&vm.1.begin(ready, &vm.2).unwrap_err());
+                    }
+                    _ => {
+                        vm.begin(ready);
+                        let end = match how {
+                            "undone" => End::NotRun,
+                            _ => End::Stopped(None),
+                        };
+                        vm.1.end(|_| Ok(()), || end, &vm.2);
+                    }
+                }
+                vm.2.message("the end");
+                let text = vm.messages(reader);
+                let is_told = last == Some(other) && how != "ran";
+                let has_other =
+                    text.contains(&format!("still has the saved data with the ID {other} "));
+                assert_eq!(
+                    text.matches(ONLY_GIVEN).count(),
+                    usize::from(is_told),
+                    "{how}: {text}"
+                );
+                assert_eq!(has_other, is_told, "{how}: {text}");
+                for reason in [
+                    "the disks have to be those for the saved data that this tivisor restore was given",
+                    "With the wrong disks, the file systems of the guest can be destroyed",
+                ] {
+                    assert_eq!(text.contains(reason), is_told, "{how}: {text}");
+                }
+                assert!(!text.contains(STILL_USABLE), "{how}: {text}");
+                assert_eq!(vm.contents() == before, how != "ran");
+            }
+        }
+    }
+
     /// Whether the messages name exactly these saved data.
     fn is_advised(text: &str, last_state: Option<LastState>) -> bool {
         let count = text.matches(DISKS_FIT).count();
@@ -968,7 +1134,15 @@ mod tests {
                     LastState::Given => text.contains("that this tivisor restore was given,"),
                     LastState::Saved(id) => text.contains(&format!("with the ID {id},")),
                 };
-                count == 1 && is_named && text.contains(&one.advice())
+                // Without these, users could destroy the file systems.
+                let conditions = [
+                    "and not to those of another moment, if nothing else has used the disks since",
+                    "copy the disks before anything changes them",
+                    "To restore these data with the copies, --ownership-claim rolled-back is right",
+                ];
+                let is_safe = conditions.iter().all(|&text_| text.contains(text_))
+                    && text.contains(ONLY_GIVEN) == (one == LastState::Given);
+                count == 1 && is_named && is_safe
             }
         }
     }
@@ -1022,7 +1196,7 @@ mod tests {
         ] {
             for is_blocked in [false, true] {
                 let name = format!("undo-{name}-{is_blocked}");
-                let (vm, ready, reader) = Vm::prepared_with(&name, Usage::InUse, claim, None);
+                let (vm, ready, reader) = Vm::prepared_with(&name, Usage::InUse, claim, None, None);
                 let before = vm.contents();
                 vm.begin(ready);
                 assert_eq!(vm.contents() == before, claim == Claim::Continues);

@@ -17,7 +17,7 @@ use tivisor::devices::Health;
 use tivisor::linux::Kernel;
 use tivisor::machine::{End, FailedWrites};
 use tivisor::ownership::{
-    Contents, FileStore, Generations, HostId, Owner, Record, RecordStore, Usage,
+    Contents, FileStore, Generations, HostId, LockError, Owner, Record, RecordStore, Usage,
 };
 use tivisor::pci::{
     FailureReporter, FlushCompletion, IoCompletion, PciFunction, Saveable, SlowOperations,
@@ -356,6 +356,10 @@ fn process_that_ends() {
             Some(&SAVE_WAITS)
         }
         "Ending" | "RestoredAndEnding" => Some(&STOP_BEFORE_REPORT),
+        "RestoredAndEnded" => {
+            BEGINS_PAUSED.store(true, Ordering::SeqCst);
+            Some(&STOP_AFTER_ENDED)
+        }
         "Decided" => Some(&STOP_BEFORE_FINISH),
         "InRecord" => Some(&WAITS_FOR_RECORD),
         "AskedInRecord" => {
@@ -1948,6 +1952,28 @@ fn a_restored_vm_does_not_continue_if_it_should_end_while_the_record_changes() {
     }
     let end = |process: &Process, _: &Path| send(process, TERM);
     end_in_record("asked-in-record-new", "AskedInRecord", false, 143, end);
+}
+
+/// Whoever learns that a restored VM has ended without continuing can restore it again at once. The
+/// record does not know about this VM, but its lock was there.
+#[test]
+fn after_the_last_event_nothing_has_the_lock_of_a_vm_that_has_waited() {
+    let files = Files::new("lock-after-ended", &boot::bzimage(Waits.code()));
+    files.add(MOMENT, b"RestoredAndEnded");
+    let saved = save_vm(&files.0, Waits);
+    create_record(&files.0.join(RECORD), Some(saved));
+    let (_directory, socket) = add_socket(&files);
+    let (mut process, lines, errors) = files.start_test(PROCESS, false);
+    wait_for_status(&socket, r#""state":"prepared""#);
+    let store = FileStore::open(&files.0.join(RECORD)).unwrap();
+    assert!(matches!(store.lock(), Err(LockError::Running)));
+    send(&process, TERM);
+    wait_for(&lines, MARK.trim_end());
+    let result = store.lock();
+    process.0.kill().unwrap();
+    process.wait();
+    let errors = errors.join().unwrap();
+    assert!(result.is_ok(), "{result:?}: {errors}");
 }
 
 /// Ends the process while the record gets its new content. It has to be as before then.

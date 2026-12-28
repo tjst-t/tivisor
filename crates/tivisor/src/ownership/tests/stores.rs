@@ -558,6 +558,21 @@ fn a_prepared_start_changes_nothing() {
     assert!(lock().is_ok());
 }
 
+/// The user has to look for whoever has done this, so it is not only somebody else's change.
+#[test]
+fn a_record_that_is_removed_before_the_start_is_no_conflict() {
+    let directory = TestDirectory::new();
+    let store = directory.store();
+    store
+        .replace(None, &Record::new(stopped()).unwrap())
+        .unwrap();
+    let prepared = prepare(&store, store.lock().unwrap(), &start_request()).unwrap();
+    std::fs::remove_file(directory.0.join("record")).unwrap();
+    let error = prepared.begin(&store).map(drop).unwrap_err();
+    assert!(error.is_removed(), "{error:?}");
+    assert!(store.read().unwrap().is_none());
+}
+
 #[test]
 fn a_stop_tells_which_saved_data_have_the_last_state() {
     let directory = TestDirectory::new();

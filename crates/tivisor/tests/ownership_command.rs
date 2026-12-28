@@ -726,7 +726,32 @@ fn a_restored_vm_that_waits_can_be_restored_again() {
     assert_eq!((running.usage, running.saved_state), (Usage::InUse, None));
     last.send(b"x");
     last.wait_for("B");
-    last.turn_off();
+
+    // The disks are set back for the older data. If they do not continue, the record still accepts the
+    // newer ones, so the user has to know that these do not fit.
+    vm.save(&last, "newer", true);
+    let errors = last.wait().2;
+    let ids = ["saved", "newer"].map(|name| {
+        let state = File::open(vm.path(name).join("state")).unwrap();
+        SavedState::read_from_file(&state).unwrap().id
+    });
+    assert_eq!(vm.record().saved_state, Some(ids[1]), "{errors}");
+    for name in ["saved", "newer"] {
+        let mut command = vm.restore(name, "rolled-back");
+        command.arg("--paused");
+        let process = Process::start(command);
+        wait_for_status(&process, PREPARED);
+        process.signal(libc::SIGTERM);
+        let (code, _, errors) = process.wait();
+        assert_eq!(code, Some(143), "{errors}");
+        let warning = format!(
+            "Do not use others with these disks, even if --ownership-claim continues accepts them: \
+             this attempt has not run the guest, so the record still has the saved data with the ID {}",
+            ids[1]
+        );
+        assert_eq!(errors.contains(&warning), name == "saved", "{errors}");
+        assert_eq!(vm.record().saved_state, Some(ids[1]));
+    }
 }
 
 /// With `--failure-timeout`, the operator decides what happens after a failure.

@@ -79,6 +79,7 @@ static HAS_PANICKED: AtomicBool = AtomicBool::new(false);
 static PANIC_IN_NEXT_VM: AtomicBool = AtomicBool::new(false);
 static STOP_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_REPORT: AtomicBool = AtomicBool::new(false);
+static STOP_AFTER_ENDED: AtomicBool = AtomicBool::new(false);
 static STOP_BEFORE_BACKTRACE: AtomicBool = AtomicBool::new(false);
 static STOP_IN_HOOK: AtomicBool = AtomicBool::new(false);
 static IS_PATIENT: AtomicBool = AtomicBool::new(false);
@@ -166,6 +167,13 @@ pub(super) fn finishes(messages: &Output) {
 pub(super) fn waits_for_output(patience: Duration, messages: &Output) {
     if REPORTS_PATIENCE.load(Ordering::SeqCst) {
         messages.message(&format!("{WAITS_FOR_OUTPUT}{patience:?}"));
+    }
+}
+
+/// The clients know that the VM has ended, and the main thread has not left its function.
+pub(super) fn after_ended() {
+    if STOP_AFTER_ENDED.load(Ordering::SeqCst) {
+        stop();
     }
 }
 

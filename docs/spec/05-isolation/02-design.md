@@ -496,7 +496,7 @@ VMM が RAM のほかに使う量（ページキャッシュを除く）は、�
 
 - **リセットの 1,000 回は、管理する側からのリセットで行う。** ゲストが起こすリセットは、続くと約 1 秒に 1 回に抑えられる（D-28）ためである。
 - `PR_SET_DUMPABLE` を 0 にすると、テストから `/proc/<番号>/io`、`maps`、`fd` を読めなくなる。このため、ディスクの要求が進んでいることは `disk` のスレッドの CPU 時間で、アリーナの数は `VmSize` の差で、記述子の数は `/proc/<番号>/fd` の `st_size` で調べる。
-- **ケイパビリティを捨てる処理と、`/proc/self/pagemap` を開く順序は、root で実行しないと確かめられない。** 一般ユーザーは、初めからケイパビリティを持たないためである。`tests/api/start.rs` の `root_keeps_no_privileges` が確かめる。一般ユーザーで実行すると、何も調べずに `NOT TESTED` と表示する。`isolation.rs` の制限をかける処理を変えたら、`TEST_AS_ROOT=1 TEST_NAME=start::root_keeps_no_privileges scripts/test-on-kernel.sh 6.12` で、使い捨ての VM の中の root として実行する。開く順序を逆にした版と、先に作るスレッドがケイパビリティを捨てない版では、失敗することを確かめた。
+- **ケイパビリティを捨てる処理と、`/proc/self/pagemap` を開く順序は、root で実行しないと確かめられない。** 一般ユーザーは、初めからケイパビリティを持たないためである。`tests/api/start.rs` の `root_keeps_no_privileges` が確かめる。一般ユーザーで実行すると、何も調べずに成功し、`NOT TESTED` と表示する。普通の `cargo test` は、成功したテストの出力を隠すので、この表示は `-- --nocapture` を付けたときだけ見える。`isolation.rs` の制限をかける処理を変えたら、`TEST_AS_ROOT=1 TEST_NAME=start::root_keeps_no_privileges scripts/test-on-kernel.sh 6.12` で、使い捨ての VM の中の root として実行する。開く順序を逆にした版と、先に作るスレッドがケイパビリティを捨てない版では、失敗することを確かめた。
 - `run/defects/no_files.rs` の、テスト用のフィルターは残す。プロセス全体の一覧は、`openat` をエラーにするだけなので、開こうとしたことに気付けないためである。
 
 ## 8. 判断の一覧
@@ -562,5 +562,15 @@ VMM が RAM のほかに使う量（ページキャッシュを除く）は、�
 | Podman、rootless（`--group-add keep-groups`、`--network none`） | 動いた。コンテナの中では root なので、警告が出る |
 
 - **`docker stop` は、既定では 10 秒しか待たない。** 書き込めるディスクのある VM は、ゲストの停止を 30 秒まで待つ。止まらないゲストでは、10 秒後に SIGKILL で終わった（終了コード 137）。`docker stop -t 90` では、30 秒後に TiVisor が自分で終わった（143）。README に書いた。
-- Docker の中で、`run`、`api`、`reset`、`linux`、`restore_command`、`ownership_command`、`isolation` のテストと、`tivisor` コマンドの単体テストも実行し、root と一般ユーザーのどちらでも成功した。`tests/run.rs` のうち 7 件は、初めは root で失敗した。テストが一般ユーザーを前提にしていたためである。4 件は root でも動くように直し、3 件は root では何も調べずに `NOT TESTED` と表示する。
+- Docker の中で、`run`、`api`、`reset`、`linux`、`restore_command`、`ownership_command`、`isolation` のテストと、`tivisor` コマンドの単体テストも実行し、root と一般ユーザーのどちらでも成功した。`tests/run.rs` のうち 7 件は、初めは root で失敗した。テストが一般ユーザーを前提にしていたためである。4 件は root でも動くように直し、3 件は root では何も調べずに成功し、`NOT TESTED` と表示する（見えるのは `-- --nocapture` を付けたときだけ）。
+- **実行権の記録（`--ownership`、#302）：** ホストの判定には、コンテナの中の `/etc/machine-id` を使う。使い捨ての VM の中の Docker と Podman で、`tivisor` を入れた小さいイメージを作って確かめた。
+
+  | `/etc/machine-id` | 結果 |
+  |---|---|
+  | ホストのものを読み取り専用で渡す | 別のコンテナで続けて起動できた。イメージに別の ID があっても、ホストのものが使われた |
+  | ない、または空 | 記録を断る（終了コード 1） |
+  | コンテナごとに違う ID | 2 つ目のコンテナが、別のホストの記録として断る |
+  | イメージに同じ ID がある | ホストの ID を変えても、気付かずに起動した。二重起動の防止が、ホストの間で効かない |
+
+  Docker と Podman のどちらも、このファイルを自分では作らなかった。最後の行の失敗は TiVisor からは見分けられないので、使い方の説明でホストのものを渡すよう書く。
 - コンテナの中で tap を使うことは、確かめていない。
