@@ -7,7 +7,8 @@
 # - If a check fails, nothing was changed.
 # - Whenever this is interrupted or killed, the same command can run again and does the rest. So
 #   each change is one `mv` in one directory, and comes before the message about it: a message
-#   fails if the terminal is gone.
+#   fails if the terminal is gone. Only `remove` moves the settings to another file system, which
+#   first copies them. If it is killed, they are complete in the old or in the new place.
 # - Only exit codes, names of files, and what systemd and `tivisor status` say decide what happens.
 #   A guest can print any other text.
 set -eu
@@ -44,13 +45,15 @@ fail() {
 }
 
 # Only one command at a time can change a VM. `tivisor save` inherits the lock, so nothing else
-# starts while it still runs, also if this script was killed. The user of the VM owns the directory
-# of the VM, so a guest that has taken over TiVisor could lock that one, but not this.
+# starts while it still runs, also if this script was killed. No other process of the user of the VM
+# gets it, and nobody can write to the file through it. This user owns the directory of the VM, so a
+# guest that has taken over TiVisor could lock that one, but not this.
 lock() {
     mkdir -p -m 700 "$locks"
-    exec 9>>"$locks/$name"
+    : >>"$locks/$name"
+    exec 9<"$locks/$name"
     flock -n 9 || fail "another tivisor-vm works on the VM $name just now, so nothing was changed"
-    # From a start_normal() that was killed.
+    # From a start_from_disk() that was killed.
     rm -f "$locks/$name.from-disk"
 }
 
@@ -71,8 +74,24 @@ is_active() {
 # Runs a command of tivisor as the user of the VM. In contrast to runuser, setpriv becomes this
 # command, so its exit code is always the right one, and all signals reach it.
 exec=
-as_user() {
+with_lock() {
     $exec setpriv --reuid "$user" --regid "$user" --init-groups -- "$tivisor" "$@"
+}
+as_user() {
+    with_lock "$@" 9<&-
+}
+
+uses_record() {
+    case $(show "$normal" Environment) in
+    *TIVISOR_OWNERSHIP=--*) ;;
+    *) return 1 ;;
+    esac
+}
+
+# What the service with this ID has said, and systemd about it.
+show_journal() {
+    journalctl --no-pager "--namespace=+tivisor-$name" \
+        "INVOCATION_ID=$1" + "_SYSTEMD_INVOCATION_ID=$1" || true
 }
 
 # Whether nothing of the VM is left, so that nobody uses its files.
@@ -89,6 +108,13 @@ look() {
     for word in running paused failed; do
         ! printf '%s\n' "$status" | grep -Eqx "State: +$word" || vm=$word
     done
+}
+
+# For a loop that waits for the start of a VM, with `seconds=0` before it.
+wait_more() {
+    sleep 1
+    seconds=$((seconds + 1))
+    [ "$seconds" -ne 30 ] || say "the VM has not started yet, so this still waits for it"
 }
 
 is_up() {
@@ -124,6 +150,9 @@ create() {
     case $name in saved | restored) fail "the name $name is not possible" ;; esac
     [ -f "$disk" ] || fail "there is no file $disk"
     [ -f "$template" ] || fail "there is no file $template"
+    # Two VMs must not have the same.
+    grep -Eq '^Environment=.*--uuid UUID([" ]|$)' "$template" ||
+        fail "$template does not have the argument --uuid UUID, which this replaces by a new one for each VM, so nothing was changed"
     lock
     for path in "$files" "$settings" "$restore_settings"; do
         exists "$path" || continue
@@ -154,6 +183,7 @@ create() {
     sync
     # The directory belongs to the user of the VM now, so this must not follow a link to another file.
     (set -C && : >"$files/vm")
+    sync "$files"
     trap - EXIT
     say "the VM $name is ready"
 }
@@ -173,7 +203,7 @@ save() {
     # After Ctrl-C, or if the terminal is gone, only `tivisor save` ends, and the rest still happens.
     trap : HUP INT TERM PIPE
     code=0
-    as_user save --api "$run/api" "$files/saved" --terminate </dev/null || code=$?
+    with_lock save --api "$run/api" "$files/saved" --terminate </dev/null || code=$?
     if [ "$code" -ne 0 ]; then
         # `mv` must not end either: nobody may use the data under their old name.
         trap '' HUP INT TERM PIPE
@@ -232,6 +262,7 @@ continue_vm() {
     enter
     give_up="this starts the VM from its disk: sudo tivisor-vm start-from-disk $name"
     has_started=no
+    seconds=0
     while :; do
         service=
         ! is_active "$normal" || service=$normal
@@ -249,7 +280,7 @@ continue_vm() {
                 ;;
             failed) fail "the VM has failed. sudo tivisor-vm status $name tells more" ;;
             esac
-            sleep 1
+            wait_more
         elif [ $has_started = no ]; then
             start_restore
             has_started=yes
@@ -265,28 +296,31 @@ continue_vm() {
         ! exists restored || rename restored saved
         sync .
         result="the guest has not run, and $files/saved is as before. Correct the reason, and try it again. If that is not possible, $give_up"
+        # Without this, users would lose data that still fit to the disk.
+        ! uses_record || result="$result. If the reason is the ownership record, first read \"If the record refuses a saved VM\" in docs/systemd.md"
     fi
-    journalctl --no-pager "--namespace=+tivisor-$name" \
-        "INVOCATION_ID=$id" + "_SYSTEMD_INVOCATION_ID=$id" || true
+    show_journal "$id"
     fail "$result"
 }
 
 # The ownership record of the VM, if there is one, says that saved data have the last state. This
 # claim gives them up. It must only count for one start, because it would hide mistakes later.
-start_normal() {
-    # `systemctl` must not end either, before systemd has read the file.
+claim_rollback() {
+    # Until start_normal() has ended: `systemctl` must not end before systemd has read the file.
     trap '' HUP INT TERM PIPE
-    case $(show "$normal" Environment) in
-    *TIVISOR_OWNERSHIP=--*)
-        echo "TIVISOR_OWNERSHIP=--ownership $files/ownership --ownership-claim rolled-back" \
-            >"$locks/$name.from-disk"
-        ;;
-    esac
+    once=$locks/$name.from-disk
+    trap 'rm -f "$once"' EXIT
+    uses_record || return 0
+    echo "TIVISOR_OWNERSHIP=--ownership $files/ownership --ownership-claim rolled-back" >"$once" ||
+        fail "$once could not be written, so nothing was changed. Correct the reason, and try it again"
+}
+
+start_normal() {
     code=0
     # With Type=exec, systemd has read the file when this returns.
     systemctl start "$normal" || code=$?
-    rm -f "$locks/$name.from-disk"
-    trap - HUP INT TERM PIPE
+    rm -f "$once"
+    trap - EXIT HUP INT TERM PIPE
     return "$code"
 }
 
@@ -295,6 +329,11 @@ start_from_disk() {
     enter
     is_up || has_ended ||
         fail "the VM starts or ends just now, or has failed, so nothing was changed. Try it again later, or after: sudo systemctl stop $normal $restore"
+    # First, because the saved VM must stay as it is if this fails.
+    case $vm in
+    running | paused) ;;
+    *) claim_rollback ;;
+    esac
     for data in saved restored; do
         ! exists "$data" || put_aside "$data"
     done
@@ -303,7 +342,17 @@ start_from_disk() {
     paused) say "the VM $name is paused. It was not changed, and has not started again from its disk. This lets it continue: sudo tivisor-vm resume $name" ;;
     *)
         start_normal || fail "systemd could not start the service $normal"
-        say "the VM $name starts from its disk, in the service $normal"
+        id=$(show "$normal" InvocationID)
+        seconds=0
+        until is_up; do
+            [ "$vm" != failed ] || fail "the VM has failed. sudo tivisor-vm status $name tells more"
+            if ! is_active "$normal"; then
+                show_journal "$id"
+                fail "the VM has ended again already. Correct the reason, and try it again"
+            fi
+            wait_more
+        done
+        say "the VM $name has started from its disk, in the service $normal. It is $vm"
         ;;
     esac
 }
@@ -316,7 +365,6 @@ resume() {
         is_up || fail "$files/saved exists, and the VM cannot be used just now, so nothing was changed"
         put_aside saved
     fi
-    exec=exec
     as_user resume --api "$run/api"
 }
 
@@ -325,14 +373,19 @@ remove() {
     [ -d "$files" ] || fail "there is no directory $files, so nothing was changed"
     has_ended || fail "the VM $name still runs, so nothing was changed"
     new=$vms/removed-$name-$(date +%Y%m%d-%H%M%S)
+    while exists "$new"; do
+        sleep 1
+        new=$vms/removed-$name-$(date +%Y%m%d-%H%M%S)
+    done
     mkdir -m 700 "$new"
     systemctl disable "$normal"
     ! id "$user" >/dev/null 2>&1 || userdel "$user"
-    # The files are the last, so after an error this can run again.
-    for path in "$units/$normal.service.d" "$units/$restore.service.d" "$files"; do
+    for path in "$units/$normal.service.d" "$units/$restore.service.d"; do
         ! exists "$path" || rename "$path" "$new/${path##*/}"
     done
     systemctl daemon-reload
+    # The last step, because this can only run again as long as the files are there.
+    rename "$files" "$new/$name"
     say "the files of the VM $name are in $new now"
 }
 

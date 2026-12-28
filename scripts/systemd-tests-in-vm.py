@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import traceback
 from pathlib import Path
@@ -587,6 +588,11 @@ SETUP = "tivisor-vm create"
 REMOVE = "tivisor-vm remove"
 SAVE = "tivisor-vm save"
 OWNERSHIP = "tivisor ownership create"
+IS_UNCHANGED = "-newer"
+OLD_RECORD = "/old-ownership"
+# Two messages that docs/systemd.md asks for.
+SAVED = "is saved, and its service has ended"
+DISKS_FIT = "The disks still fit to the saved data with the ID"
 CONTINUE = "tivisor-vm continue"
 FROM_DISK = "tivisor-vm start-from-disk"
 UDEV = "udevadm trigger"
@@ -703,6 +709,7 @@ def not_restored(what, reason=""):
 
 def restore_fails():
     still_saved("while the VM was saved")
+    other_machine_id()
     say("== a restore that fails before the guest runs")
     saved, restored = debian.directory / "saved", debian.directory / "restored"
     settings = debian.settings / "vm.conf"
@@ -761,15 +768,22 @@ UNCLEAN = "was not stopped properly"
 NEW_ID = "the VM gets a new VM Generation ID"
 
 
+def use_record(vm, is_used):
+    """Removes or writes the # before the two lines of vm.conf, as docs/systemd.md says."""
+    path = vm.settings / "vm.conf"
+    old, new = ("#", "") if is_used else ("", "#")
+    text, count = re.subn(rf'(?m)^{old}(Environment="TIVISOR_OWNERSHIP=|ReadWritePaths=.*/ownership$)',
+                          rf"{new}\1", path.read_text())
+    assert count == 2, text
+    path.write_text(text)
+    must("systemctl", "daemon-reload")
+
+
 def ownership_begins():
     say("== an ownership record")
     code, text = follow(small, OWNERSHIP)
     check("the documented command", code == 0 and (small.directory / "ownership").is_dir(), text)
-    text = (small.settings / "vm.conf").read_text()
-    new, count = re.subn(r'(?m)^#(Environment="TIVISOR_OWNERSHIP=|ReadWritePaths=.*/ownership$)', r"\1", text)
-    assert count == 2, text
-    (STATE / "without-record").write_text(text)
-    small.add("vm.conf", new)
+    use_record(small, True)
     must("systemctl", "start", small.unit)
     check("the VM starts", wait(lambda: "running" in small.command("status").stdout, 60), small.why())
     check("without a warning", UNCLEAN not in record(small.unit) and NEW_ID not in record(small.unit),
@@ -837,9 +851,139 @@ def ownership():
     check("a normal start after it", runs(small.unit) and UNCLEAN not in record(small.unit)
           and NEW_ID not in record(small.unit), record(small.unit))
     must("systemctl", "stop", small.unit)
-    small.add("vm.conf", (STATE / "without-record").read_text())
+    delete_old(small)
+    refused_by_record()
+    use_record(small, False)
     shutil.rmtree(small.directory / "ownership")
     delete_old(small)
+
+
+def is_running(vm, unit):
+    return wait(lambda: re.search(r"(?m)^State: +running$", vm.command("status").stdout), 60) \
+        and state(unit) == "active"
+
+
+def continue_without_record(vm, what, reason):
+    """The record refuses the saved VM, which fits to its disk. This is the way in docs/systemd.md."""
+    page = (SOURCE / "systemd.md").read_text()
+    code, text = follow(vm, CONTINUE)
+    check(f"{what}: refused, with the documented reason and the way to the page",
+          code == 1 and reason in text and f"`{reason}`" in page
+          and '"If the record refuses a saved VM"' in text
+          and "### If the record refuses a saved VM\n" in page
+          and places(vm) == ["ownership", "saved"], text)
+    disk = vm.directory / "disk.raw"
+    find = for_vm(vm.name, IS_UNCHANGED).splitlines()[0]
+    code, text = Shell(HOME).run(find)
+    check(f"{what}: the disk is not newer", code == 0 and not text.strip(), text)
+    # The same content, but another program has written it.
+    before = os.stat(disk)
+    must("dd", f"if={disk}", f"of={disk}", "bs=4096", "count=1", "conv=notrunc", "status=none")
+    code, changed = Shell(HOME).run(find)
+    check(f"{what}: a changed disk would be shown", code == 0 and changed == f"{disk}\n", changed)
+    target = disk.with_name("target.raw")
+    disk.rename(target)
+    disk.symlink_to(target)
+    code, changed = Shell(HOME).run(find)
+    check(f"{what}: also through a link", code == 0 and changed == f"{disk}\n", changed)
+    target.replace(disk)
+    os.utime(disk, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+    use_record(vm, False)
+    code, seen = follow(vm, OLD_RECORD)
+    check(f"{what}: the old record is put aside", code == 0
+          and places(vm) == ["old-ownership", "saved"], seen, places(vm))
+    code, seen = follow(vm, CONTINUE)
+    check(f"{what}: it continues without the record", code == 0 and is_running(vm, vm.restore), seen,
+          vm.why())
+    check(f"{what}: from the saved data", "restored the saved VM" in record(vm.restore),
+          record(vm.restore))
+    code, seen = follow(vm, "sudo systemctl stop")
+    check(f"{what}: it is stopped", code == 0 and wait_end(vm.restore), seen)
+    delete_old(vm)
+
+    code, seen = follow(vm, OWNERSHIP)
+    use_record(vm, True)
+    must("systemctl", "start", vm.unit)
+    said = record(vm.unit)
+    check(f"{what}: the VM starts with a new record, without a warning", code == 0
+          and is_running(vm, vm.unit) and UNCLEAN not in said and NEW_ID not in said, seen, vm.why())
+
+
+def refused_by_record():
+    say("== a record that could not be written refuses a saved VM which still fits to its disk")
+    must("systemctl", "start", small.unit)
+    check("the VM starts", is_running(small, small.unit), small.why())
+    # Somebody holds the lock for changes longer than TiVisor waits at its end.
+    with subprocess.Popen(["flock", str(small.directory / "ownership/lock"), "sleep", "1000"],
+                          start_new_session=True) as blocker:
+        wait(lambda: run("flock", "-n", str(small.directory / "ownership/lock"), "true").returncode == 1, 5)
+        code, text = follow(small, SAVE)
+        os.killpg(blocker.pid, signal.SIGKILL)
+    check("the save has succeeded, with the documented message", code == 0
+          and SAVED in text and places(small) == ["ownership", "saved"], text)
+    text = follow(small, IS_UNCHANGED)[1]
+    check("the journal tells that the disks still fit", DISKS_FIT in text
+          and f"`{DISKS_FIT}`" in (SOURCE / "systemd.md").read_text(), text)
+    refused = follow(small, CONTINUE)[1]
+    of_save = re.findall(f"{DISKS_FIT} ([0-9a-f-]+)", text)
+    of_continue = re.findall(r"has the ID ([0-9a-f-]+)", refused)
+    check("with the ID that `continue` shows", of_save and set(of_save) == set(of_continue), text, refused)
+    continue_without_record(small, "not written", "the VM was not stopped properly after its last start")
+
+    # For a user who is not sure: a new record, and a start from the disk.
+    code, text = follow(small, SAVE)
+    check("it is saved again", code == 0, text)
+    follow(small, OLD_RECORD)
+    code, text = follow(small, OWNERSHIP)
+    check("a new record for a saved VM", code == 0, text)
+    code, text = follow(small, CONTINUE)
+    check("does not know it", code == 1 and "do not have the last state" in text, text)
+    code, text = follow(small, FROM_DISK)
+    check("but can give it up", code == 0 and is_running(small, small.unit), text, small.why())
+    must("systemctl", "stop", small.unit)
+
+
+def new_machine_id():
+    say("== a saved VM with a record, and the host gets another machine ID")
+    code, text = follow(small, OWNERSHIP)
+    use_record(small, True)
+    small.record("StandardOutput=journal\nLogNamespace=tivisor-%i")
+    must("systemctl", "start", small.unit)
+    check("the VM starts", code == 0 and is_running(small, small.unit), text, small.why())
+    check("the guest is in the journal of the VM", wait(lambda: "GUEST" in run(
+        "journalctl", "--namespace=tivisor-small", "-o", "cat", "--no-pager").stdout, 60))
+    code, text = follow(small, SAVE)
+    check("it is saved, with the documented message", code == 0 and SAVED in text, text)
+    # At the very end: `journalctl` shows nothing from before without --merge as soon as this has changed,
+    # but systemd only uses it after the restart.
+    Path("/etc/machine-id").write_text("0123456789abcdef0123456789abcdef\n")
+
+
+def other_machine_id():
+    say("== the host has another machine ID since the restart")
+    check("systemd uses it", must("systemd-id128", "machine-id").startswith("0123456789abcdef"))
+    text = follow(small, IS_UNCHANGED)[1]
+    # Nothing says this but the service that has saved the VM, before the restart.
+    ended = f"{small.unit}: Deactivated successfully"
+    check("the documented command shows the journal from before", ended in text, text)
+    check("without a message about the record", "warning: --ownership" not in text
+          and DISKS_FIT not in text, text)
+    [command] = [line for line in for_vm(small.name, IS_UNCHANGED).splitlines() if "journalctl" in line]
+    check("which needs --merge", ended not in Shell(HOME).run(command.replace(" --merge", ""))[1])
+    [command] = re.findall(r"`(sudo journalctl [^`]*--merge --namespace=tivisor-vm1)`",
+                           (SOURCE / "systemd.md").read_text())
+    code, text = Shell(HOME).run(command.replace("vm1", small.name))
+    check("the documented command for a journal of its own also shows what was before",
+          code == 0 and "GUEST" in text, text)
+    text = Shell(HOME).run("sudo journalctl --no-pager --merge --namespace=+tivisor-small")[1]
+    check("and so does the command that shows both journals", "GUEST" in text and ended in text, text[-2000:])
+    small.record(f"StandardOutput=append:{small.log}")
+    continue_without_record(small, "another machine ID",
+                            "the VM belongs to another host, or the machine ID of this host has changed")
+    must("systemctl", "stop", small.unit)
+    use_record(small, False)
+    shutil.rmtree(small.directory / "ownership")
 
 
 def restore():
@@ -1069,7 +1213,7 @@ def restore():
     code, text = Shell(HOME).run(f"sudo -u tivisor-small {found[0]}")
     check("it succeeds", code == 0 and wait_end(small.unit), text)
     [old] = small.directory.glob("old-*-saved")
-    code, text = follow(small, "mv -nT", lambda block: block.replace("old-TIME-saved", old.name))
+    code, text = follow(small, "old-TIME-saved", lambda block: block.replace("old-TIME-saved", old.name))
     check("the documented command", code == 0 and places(small) == ["saved"], text)
     code, text = follow(small, CONTINUE)
     check("the saved VM continues", code == 0 and state(small.restore) == "active"
@@ -1125,6 +1269,18 @@ def console(name):
     process = subprocess.Popen(["setsid", "--ctty", "--wait", "sudo", SCRIPT, "console", name],
                                stdin=other, stdout=other, stderr=other)
     os.close(other)
+    parts = []
+
+    def read():
+        # A guest that starts prints more than the terminal can keep, and the command would wait then.
+        try:
+            while part := os.read(terminal, 65536):
+                parts.append(part)
+        except OSError:
+            pass  # All programs have closed the other end.
+
+    reader = threading.Thread(target=read)
+    reader.start()
     time.sleep(3)
     os.write(terminal, b"\x1d")
     time.sleep(0.5)
@@ -1134,9 +1290,9 @@ def console(name):
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
-    text = os.read(terminal, 65536).decode(errors="replace")
+    reader.join(10)
     os.close(terminal)
-    return process.returncode, text
+    return process.returncode, b"".join(parts).decode(errors="replace")
 
 
 def guide():
@@ -1226,19 +1382,31 @@ def guide():
     good("sudo systemctl start", "State:")
     check("the guest runs", wait(lambda: "login:" in vm.text(), 400), vm.text()[-1000:])
     good(SAVE, "the VM vm1 is saved, and its service has ended")
+    # This guest has just written to its disk, in contrast to the one with the record.
+    code, seen = shell.run(documented(IS_UNCHANGED))
+    check("the disk is not newer than the saved data", code == 0
+          and not seen.startswith(str(vm.directory)), seen)
     # No other wait here: that is the task of the commands.
     check("the VM has ended normally", vm.end() == GOOD, vm.end(), vm.why())
     code, seen = shell.run(documented(SAVE))
     check("another save changes nothing", "saved already" in seen
           and code == 0 and (vm.directory / "saved/state").exists(), seen)
 
-    say("== a restore that fails, with a journal for the VM")
+    say("== a start from the disk that fails, and a restore, with a journal for the VM")
     vm.record("StandardOutput=journal\nLogNamespace=tivisor-%i")
     text = (vm.settings / "vm.conf").read_text()
     vm.add("vm.conf", text.replace("--disk /var", "--read-only-disk /var"))
     code, seen = shell.run(documented(CONTINUE))
     check("the command shows the reason", code == 1 and "status=1/FAILURE" in seen
-          and "hint: give the same --disk" in seen and "has not run" in seen, seen)
+          and "hint: give the same --disk" in seen and "has not run" in seen
+          and "ownership record" not in seen, seen)
+    vm.add("vm.conf", text.replace("--disk /var", "--dsk /var"))
+    (vm.directory / "saved").rename(STATE / "saved")
+    code, seen = follow(vm, FROM_DISK)
+    check("a start from the disk that fails is an error, with the reason", code == 1
+          and "status=2/INVALIDARGUMENT" in seen and "has ended again already" in seen, seen)
+    must("systemctl", "reset-failed", vm.unit)
+    (STATE / "saved").rename(vm.directory / "saved")
     vm.add("vm.conf", text)
 
     say("== the commands of docs/systemd.md, continued")
@@ -1262,11 +1430,13 @@ def guide():
     check("not without its name in the command", code == 2 and "only lowercase" in seen
           and "saved" in places(vm), seen)
     code, seen = follow(vm, FROM_DISK)
-    check(FROM_DISK, code == 0 and "old-" in seen, seen)
+    check(FROM_DISK, code == 0 and "old-" in seen and "It is running" in seen, seen)
     check("a saved VM is given up", places(vm) == ["old-TIME-restored"] * 2 + ["old-TIME-saved"],
           places(vm))
     check("and the VM starts from its disk", state(vm.unit) == "active", vm.why())
-    wait(lambda: "State:" in vm.command("status").stdout, 60)
+    newest = max(vm.directory.glob("old-*-saved"))
+    check("the disk is newer as soon as the guest has started", wait(lambda: "disk.raw" in Shell(HOME).run(
+        documented(IS_UNCHANGED).splitlines()[0].replace("saved", newest.name))[1], 200))
     code, seen = console("vm1")
     check("the console", code == 0, seen)
     good("sudo systemctl stop")
@@ -1415,7 +1585,7 @@ def wrong_place():
 
 
 PHASES = [
-    [install, restrictions, normal, limits, save_and_leave],
+    [install, restrictions, normal, limits, save_and_leave, new_machine_id],
     [restore_fails],
     [ownership, restore, guide, others, links, wrong_place],
 ]

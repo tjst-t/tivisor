@@ -27,6 +27,8 @@ const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/syst
 /// Each call counts, except for those that only read. The file `kill` has the number of the call
 /// that kills the script and everything it has started, before or after the call has its effect.
 ///
+/// The file `log` has what they were asked to do, and `wrong` what the script must never do.
+///
 /// The file `record` is the ownership record of the VM, if it has one: `saved`, or `used`.
 const PROGRAMS: &str = r##"#!/bin/sh
 set -eu
@@ -67,8 +69,8 @@ run_guest() {
 }
 end_vm() {
     rm -rf vm run/vm1
-    for unit in tivisor@vm1 tivisor-restore@vm1; do
-        [ "$(get $unit ActiveState)" != active ] || set_unit $unit inactive success 0
+    for one in tivisor@vm1 tivisor-restore@vm1; do
+        [ "$(get $one ActiveState)" != active ] || set_unit $one inactive success 0
     done
 }
 # The conditions in the real unit.
@@ -94,6 +96,7 @@ start() {
     echo "$(cat calls)" >"units/$unit.InvocationID"
     [ "$unit" = tivisor@vm1 ] || mv -T vms/vm1/saved vms/vm1/restored
     result=$(cat start)
+    [ ! -e locks/vm1.from-disk ] || has_record || echo "a claim without a record" >>wrong
     # What the record refuses.
     if has_record && [ "$result" = runs ]; then
         if [ "$unit" != tivisor@vm1 ]; then
@@ -111,6 +114,7 @@ start() {
         set_unit "$unit" active success 0
         mkdir -p run/vm1
         run_guest
+        [ ! -e starts ] || mv -T starts vm
         [ "$result" = runs ] || end_vm
         # As systemd does with a service that has ended without an error.
         [ "$result" != ends ] || rm "units/$unit."*
@@ -145,10 +149,19 @@ systemctl)
         end
         exit $code
         ;;
-    disable | daemon-reload) echo "systemctl $*" >>log ;;
+    disable | daemon-reload)
+        begin
+        echo "systemctl $*" >>log
+        end
+        ;;
     esac
     ;;
 tivisor)
+    # Only this command gets the lock, and cannot write to its file.
+    if [ -e /proc/self/fd/9 ]; then has_lock=yes; else has_lock=no; fi
+    if [ "$1" = save ]; then wants_lock=yes; else wants_lock=no; fi
+    [ $has_lock = $wants_lock ] || echo "lock for $1: $has_lock" >>wrong
+    ! (echo >&9) 2>/dev/null || echo "$1 can write to the lock" >>wrong
     case $1 in
     status)
         [ -e vm ] || exit 1
@@ -188,8 +201,8 @@ tivisor)
         [ "$code" = 0 ] || exit "$code"
         begin
         ! has_record || echo saved >record
-        # The process of the VM can need a moment more than this command.
-        if [ -e slow ]; then (/usr/bin/sleep 0.3; end_vm) >/dev/null 2>&1 & else end_vm; fi
+        # The process of the VM can need a moment more than this command. It does not have its lock.
+        if [ -e slow ]; then (/usr/bin/sleep 0.3; end_vm) >/dev/null 2>&1 9>&- & else end_vm; fi
         end
         ;;
     resume)
@@ -207,6 +220,7 @@ setpriv)
     ;;
 mv | sync)
     begin
+    echo "$name $*" >>log
     [ ! -e signal ] || { rm signal; kill -INT 0; }
     # Somebody else creates the new name just before.
     [ $name = sync ] || [ ! -e race ] || { rm race; mkdir "$here/$3"; }
@@ -218,9 +232,14 @@ useradd)
     [ ! -e block ] || { touch blocked; while [ -e block ]; do sleep 0.01; done; }
     mkdir user
     ;;
-userdel) rmdir user ;;
+userdel)
+    begin
+    rmdir user
+    end
+    ;;
 date) if [ -e now ]; then cat now; else /usr/bin/date "$@"; fi ;;
 sleep)
+    echo sleep >>sleeps
     rm -f now
     /usr/bin/sleep 0.01
     ;;
@@ -293,9 +312,15 @@ impl Host {
         let programs = PROGRAMS
             .replace("@ROOT@", root)
             .replace("@EXAMPLES@", EXAMPLES);
-        let file = host.path("bin/systemctl");
-        fs::write(&file, programs).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        // Another process writes the file. If this one did, a program that another thread starts at the
+        // same time could inherit the descriptor, and Linux does not run a file that is open for writing.
+        host.set("programs", &programs);
+        let status = Command::new("install")
+            .args(["-m", "755", "programs", "bin/systemctl"])
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(status.success());
         for name in [
             "tivisor",
             "setpriv",
@@ -350,7 +375,41 @@ impl Host {
     }
 
     fn run(&self, arguments: &[&str]) -> Done {
-        end(self.spawn(arguments))
+        let done = end(self.spawn(arguments));
+        assert_eq!(self.get("wrong"), "", "{arguments:?}: {}", done.text);
+        done
+    }
+
+    /// Runs the command, and returns what it has asked for, with `TIME` instead of the times.
+    #[track_caller]
+    fn log(&self, arguments: &[&str]) -> Vec<String> {
+        self.set("log", "");
+        let done = self.run(arguments);
+        assert_eq!(done.code, Some(0), "{arguments:?}: {}", done.text);
+        let root = format!("{}/", self.0.0.display());
+        let without_time = |text: &str| {
+            let mut parts: Vec<_> = text.split('-').collect();
+            let is_time =
+                |part: &&str| part.len() >= 6 && part.bytes().all(|byte| byte.is_ascii_digit());
+            if let Some(at) = parts.iter().position(is_time) {
+                parts.splice(at..at + 2, ["TIME"]);
+            }
+            parts.join("-")
+        };
+        self.get("log")
+            .replace(&root, "")
+            .lines()
+            .map(|line| {
+                line.split('/')
+                    .map(without_time)
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect()
+    }
+
+    fn mode(&self, name: &str) -> u32 {
+        fs::metadata(self.path(name)).unwrap().mode() & 0o7777
     }
 
     /// Runs the command, which must have this exit code and print this text.
@@ -476,7 +535,16 @@ fn signal_group(child: &Child, signal: libc::c_int) {
     );
 }
 
-fn end(child: Child) -> Done {
+fn end(mut child: Child) -> Done {
+    // A command that waits forever must not stop all tests, or stay when they have ended.
+    let limit = Instant::now() + Duration::from_secs(120);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > limit {
+            signal_group(&child, libc::SIGKILL);
+            panic!("the command has not ended");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
     let Output {
         status,
         stdout,
@@ -501,7 +569,7 @@ fn save_continue_and_start_from_the_disk() {
     host.check("save", 1, "tivisor save has ended with exit code 1");
     assert!(host.places().is_empty());
 
-    host.check("start-from-disk", 0, "the VM vm1 starts from its disk");
+    host.check("start-from-disk", 0, "the VM vm1 has started from its disk");
     host.check("start-from-disk", 0, "the VM vm1 runs already");
     host.check(
         "continue",
@@ -521,7 +589,7 @@ fn save_continue_and_start_from_the_disk() {
     host.set("slow", "");
     host.check("save", 0, "the VM vm1 is saved");
     assert!(host.active().is_empty());
-    host.check("start-from-disk", 0, "the VM vm1 starts from its disk");
+    host.check("start-from-disk", 0, "the VM vm1 has started from its disk");
     assert_eq!(host.places(), ["old-restored", "old-saved"]);
     assert_eq!(host.active(), ["tivisor@vm1"]);
     assert!(!host.is_corrupted());
@@ -744,14 +812,14 @@ fn a_vm_with_an_ownership_record() {
     fs::rename(host.file("saved"), host.file("old-0-saved")).unwrap();
     host.start_vm();
     assert!(host.active().is_empty());
-    host.check("start-from-disk", 0, "the VM vm1 starts from its disk");
+    host.check("start-from-disk", 0, "the VM vm1 has started from its disk");
     assert_eq!(host.active(), ["tivisor@vm1"]);
     assert!(!host.claims_a_rollback());
 
     // Ctrl-C comes too late to stop it.
     host.check("save", 0, "");
     host.set("signal-start", "");
-    host.check("start-from-disk", 0, "the VM vm1 starts from its disk");
+    host.check("start-from-disk", 0, "the VM vm1 has started from its disk");
     assert_eq!(host.active(), ["tivisor@vm1"]);
     assert!(!host.claims_a_rollback());
 
@@ -760,7 +828,7 @@ fn a_vm_with_an_ownership_record() {
     assert!(!host.claims_a_rollback());
     host.check("save", 0, "");
     host.set("start", "203");
-    host.check("start-from-disk", 0, "");
+    host.check("start-from-disk", 1, "the VM has ended again already");
     assert!(!host.claims_a_rollback());
     fs::remove_file(host.file("vm")).unwrap();
     host.check("start-from-disk", 1, "could not start");
@@ -772,6 +840,270 @@ fn a_vm_with_an_ownership_record() {
         host.run(&[command, "vm1"]);
         assert!(!host.claims_a_rollback(), "{command}");
     }
+}
+
+/// The hint about the documentation only helps if the VM has a record.
+#[test]
+fn a_record_that_refuses_a_saved_vm() {
+    for has_record in [true, false] {
+        let host = Host::new();
+        if has_record {
+            host.set("record", "used");
+        }
+        host.start_vm();
+        host.check("save", 0, "");
+        if has_record {
+            // As if it could not be written at the end of the VM.
+            host.set("record", "used");
+        } else {
+            host.set("start", "1");
+        }
+        let done = host.run(&["continue", "vm1"]);
+        assert_eq!(done.code, Some(1), "{}", done.text);
+        assert!(done.text.contains("saved is as before"), "{}", done.text);
+        let hint = "first read \"If the record refuses a saved VM\" in docs/systemd.md";
+        assert_eq!(done.text.contains(hint), has_record, "{}", done.text);
+        assert_eq!(host.places(), ["saved"]);
+
+        // As the documentation says: once without the record.
+        let _ = fs::remove_file(host.path("record"));
+        host.set("start", "runs");
+        host.check("continue", 0, "the saved VM is back");
+        assert!(!host.is_corrupted());
+    }
+}
+
+/// Without the claim, the record would refuse the start, and nobody would know why.
+#[test]
+fn a_claim_that_cannot_be_written() {
+    let host = Host::new();
+    host.set("record", "used");
+    host.start_vm();
+    host.check("save", 0, "");
+    // `rm -f` does not remove a directory.
+    fs::create_dir(host.path("locks/vm1.from-disk")).unwrap();
+    // The lock still works.
+    let script = fs::read_to_string(host.path("script")).unwrap();
+    let line = "    rm -f \"$locks/$name.from-disk\"\n";
+    assert_eq!(script.matches(line).count(), 1);
+    host.set("script", &script.replace(line, ""));
+    host.check(
+        "start-from-disk",
+        1,
+        "could not be written, so nothing was changed",
+    );
+    assert!(host.active().is_empty());
+    assert_eq!(host.places(), ["saved"]);
+    fs::remove_dir(host.path("locks/vm1.from-disk")).unwrap();
+    // The claim does not stay for another start if the saved data cannot get another name.
+    host.set("race", "");
+    host.check("start-from-disk", 1, "so it still has its old name");
+    assert_eq!(host.places(), ["old-saved", "saved"]);
+    assert!(!host.claims_a_rollback());
+    host.check("start-from-disk", 0, "has started from its disk");
+}
+
+/// A start is only a success if the VM runs then.
+#[test]
+fn a_start_from_the_disk_that_fails() {
+    let host = Host::new();
+    for result in ["1", "3", "203", "killed", "ends"] {
+        host.set("start", result);
+        host.set("log", "");
+        host.check("start-from-disk", 1, "the VM has ended again already");
+        assert!(host.get("log").contains("journalctl"), "{result}");
+    }
+    host.set("start", "runs");
+    host.check("start-from-disk", 0, "It is running");
+
+    // The VM needs a moment, and fails then.
+    let host = Host::new();
+    host.set("starts", "creating");
+    let child = host.spawn(&["start-from-disk", "vm1"]);
+    host.wait(|| host.get("vm") == "creating");
+    host.wait(|| host.get("sleeps").lines().count() > 60);
+    host.set("vm", "failed");
+    let done = end(child);
+    assert_eq!(done.code, Some(1), "{}", done.text);
+    assert!(done.text.contains("the VM has failed"), "{}", done.text);
+    assert_eq!(done.text.matches("this still waits for it").count(), 1);
+
+    // Ctrl-C ends the command while it waits, but not the VM.
+    host.crash_vm();
+    host.set("starts", "creating");
+    let child = host.spawn(&["start-from-disk", "vm1"]);
+    host.wait(|| host.get("vm") == "creating");
+    let sleeps = host.get("sleeps").len();
+    host.wait(|| host.get("sleeps").len() > sleeps);
+    signal_group(&child, libc::SIGINT);
+    let done = end(child);
+    assert_ne!(done.code, Some(0), "{}", done.text);
+    assert_eq!(host.active(), ["tivisor@vm1"]);
+
+    host.crash_vm();
+    host.set("starts", "paused");
+    host.check("start-from-disk", 0, "It is paused");
+}
+
+/// The order of the changes, and when they are on the disk of the host.
+#[test]
+fn what_is_stored_before_the_next_step() {
+    let host = Host::without_vm();
+    host.set("source", "disk");
+    let created = [
+        "chown -R tivisor-vm1:tivisor-vm1 vms/vm1",
+        "systemctl daemon-reload",
+        "sync ",
+        "sync vms/vm1",
+    ];
+    assert_eq!(host.log(&["create", "vm1", "source"]), created);
+
+    host.start_vm();
+    assert_eq!(host.log(&["save", "vm1"]), [""; 0]);
+    host.start_restore_by_hand();
+    let aside = |name| [format!("mv -nT {name} old-TIME-{name}"), "sync .".into()];
+    assert_eq!(host.log(&["continue", "vm1"]), aside("restored"));
+    host.check("save", 0, "");
+    assert_eq!(host.log(&["start-from-disk", "vm1"]), aside("saved"));
+    host.check("save", 0, "");
+
+    // After a start that has failed, the data get their name again.
+    host.set("start", "1");
+    host.start_restore_by_hand();
+    host.set("start", "runs");
+    let again = ["mv -nT restored saved".into(), "sync .".into()];
+    assert_eq!(
+        host.log(&["continue", "vm1"]),
+        [again.clone(), aside("restored")].concat()
+    );
+    host.check("save", 0, "");
+    host.set("start", "1");
+    host.set("log", "");
+    host.check("continue", 1, "saved is as before");
+    let log = host.get("log");
+    assert_eq!(log.lines().take(2).collect::<Vec<_>>(), again);
+
+    assert_eq!(
+        host.log(&["remove", "vm1"]),
+        [
+            "systemctl disable tivisor@vm1",
+            "mv -nT etc/tivisor@vm1.service.d vms/removed-vm1-TIME/tivisor@vm1.service.d",
+            "mv -nT etc/tivisor-restore@vm1.service.d vms/removed-vm1-TIME/tivisor-restore@vm1.service.d",
+            "systemctl daemon-reload",
+            "mv -nT vms/vm1 vms/removed-vm1-TIME/vm1",
+        ]
+    );
+}
+
+/// What a VM contains is only for its user and root.
+#[test]
+fn permissions() {
+    let host = Host::new();
+    fs::set_permissions(host.path("source"), fs::Permissions::from_mode(0o644)).unwrap();
+    let done = host.run(&["create", "vm2", "source"]);
+    assert_eq!(done.code, Some(1), "the imitation only knows one user");
+    host.check("remove", 0, "");
+    let done = host.run(&["create", "vm1", "source"]);
+    assert_eq!(done.code, Some(0), "{}", done.text);
+    for (name, mode) in [
+        ("vms/vm1", 0o700),
+        ("vms/vm1/disk.raw", 0o600),
+        ("locks", 0o700),
+        // systemd and everybody may read this.
+        ("etc/tivisor@vm1.service.d/vm.conf", 0o644),
+    ] {
+        assert_eq!(host.mode(name), mode, "{name}");
+    }
+}
+
+/// Two VMs would get the same UUID.
+#[test]
+fn a_template_without_the_word_for_the_uuid() {
+    let host = Host::without_vm();
+    host.set("source", "disk");
+    let template = fs::read_to_string(format!("{EXAMPLES}/vm.conf")).unwrap();
+    let script = fs::read_to_string(host.path("script")).unwrap();
+    let path = format!("template={EXAMPLES}/vm.conf\n");
+    assert_eq!(script.matches(&path).count(), 1);
+    let new = format!("template={}\n", host.path("template").display());
+    host.set("script", &script.replace(&path, &new));
+    let before = host.all();
+    for wrong in [
+        "",
+        "--uuid UUID2",
+        "--uuid=UUID",
+        "\n#--uuid UUID",
+        "\"\n ;--uuid UUID",
+    ] {
+        host.set("template", &template.replace("--uuid UUID", wrong));
+        let done = host.run(&["create", "vm1", "source"]);
+        assert_eq!(done.code, Some(1), "{wrong}: {}", done.text);
+        assert!(
+            done.text.contains("does not have the argument --uuid UUID")
+                && done.text.contains("so nothing was changed"),
+            "{wrong}: {}",
+            done.text
+        );
+        assert_eq!(host.all(), before, "{wrong}");
+        assert!(!host.path("user").exists());
+    }
+    host.set(
+        "template",
+        &template.replace("--uuid UUID\"", "--uuid UUID --paused\""),
+    );
+    let done = host.run(&["create", "vm1", "source"]);
+    assert_eq!(done.code, Some(0), "{}", done.text);
+}
+
+/// The same command does the rest, or everything was done already. Nothing is lost.
+#[test]
+fn a_remove_that_is_killed() {
+    let mut step = 0;
+    loop {
+        step += 1;
+        let mut was_killed = false;
+        for when in ["before", "after"] {
+            let host = Host::new();
+            host.start_vm();
+            host.check("save", 0, "");
+            let calls: u32 = host.get("calls").parse().unwrap();
+            host.set("kill", &format!("{} {when}", calls + step));
+            let is_killed = host.run(&["remove", "vm1"]).code.is_none();
+            host.set("kill", "");
+            let is_over = !host.path("vms/vm1").exists();
+            let what = format!("{when} step {step}");
+            if is_killed && !is_over {
+                host.check("remove", 0, "the files of the VM vm1 are in");
+            }
+            was_killed |= is_killed;
+            let log = host.get("log");
+            let reload = log.rfind("systemctl daemon-reload").unwrap();
+            assert!(reload > log.rfind("service.d").unwrap(), "{what}: {log}");
+            assert!(!host.path("user").exists(), "{what}");
+            assert_eq!(fs::read_dir(host.path("etc")).unwrap().count(), 0, "{what}");
+            let removed: Vec<_> = fs::read_dir(host.path("vms"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            for file in [
+                "vm1/saved/state",
+                "vm1/disk.raw",
+                "tivisor@vm1.service.d/vm.conf",
+            ] {
+                let count = removed
+                    .iter()
+                    .filter(|path| path.join(file).exists())
+                    .count();
+                assert_eq!(count, 1, "{what}: {file}");
+            }
+            let done = host.run(&["create", "vm1", "source"]);
+            assert_eq!(done.code, Some(0), "{what}: {}", done.text);
+        }
+        if !was_killed {
+            break;
+        }
+    }
+    assert_eq!(step, 7);
 }
 
 #[test]
@@ -852,7 +1184,7 @@ fn names_that_exist_already() {
             let old = old
                 .iter()
                 .filter(|(path, _)| path.starts_with(host.file(&name)));
-            host.check("start-from-disk", 0, "the VM vm1 starts from its disk");
+            host.check("start-from-disk", 0, "the VM vm1 has started from its disk");
             assert!(old.clone().count() > 0);
             assert!(old.clone().all(|one| host.all().contains(one)), "{kind}");
             assert_eq!(host.places(), ["old-saved", "old-saved"], "{kind}");
@@ -937,7 +1269,7 @@ fn a_restore_that_fails() {
                 "the guest has perhaps run already, so nothing was changed",
             );
             assert_eq!(host.all(), before);
-            host.check("start-from-disk", 0, "the VM vm1 starts from its disk");
+            host.check("start-from-disk", 0, "the VM vm1 has started from its disk");
         } else {
             host.check("continue", 1, "saved is as before. Correct the reason");
             assert_eq!(host.places(), ["saved"], "{result}");
