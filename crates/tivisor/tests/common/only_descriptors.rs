@@ -12,6 +12,8 @@ use std::process::Command;
 /// These are the C library, the KVM of the host, and what the host tells about itself.
 const READABLE: [&str; 4] = ["/lib", "/lib64", "/proc", "/sys/module/kvm"];
 const KVM: &str = "/dev/kvm";
+/// What the process can do without. The tests do not allow it, so they show that it starts then.
+const OPTIONAL: [&str; 1] = ["/sys/fs/cgroup"];
 
 /// Restricts the process that the command starts. Everything that it inherits stays usable. The host
 /// must have Landlock.
@@ -81,6 +83,7 @@ fn the_document_has_everything_that_the_process_may_open() {
     let rows = table.lines().skip_while(|line| !line.starts_with('|'));
     let rows = rows.skip(2).take_while(|line| line.starts_with('|'));
     let paths: Vec<_> = rows.filter_map(|row| row.split('`').nth(1)).collect();
-    let expected: Vec<_> = READABLE.into_iter().chain([KVM]).collect();
+    let expected = READABLE.into_iter().chain([KVM]).chain(OPTIONAL);
+    let expected: Vec<_> = expected.collect();
     assert_eq!(paths, expected);
 }

@@ -197,6 +197,8 @@ pub(crate) fn with_helpers<T, H: Send>(
                 Err(_) => break,
             }
         }
+        #[cfg(test)]
+        tests::HELPERS.set(helpers.len());
         let result = work();
         // The end of the scope would only wait for the functions, and not for the threads.
         let ended: Vec<_> = helpers.into_iter().map(|h| h.join()).collect();

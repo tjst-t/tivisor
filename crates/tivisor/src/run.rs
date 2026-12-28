@@ -829,7 +829,14 @@ fn advice(error: &MachineError, allocation: RamAllocation) -> Option<&'static st
 
 fn describe(error: &MachineError, arguments: &Arguments) -> String {
     match arguments.saved() {
-        Some(_) => saved::describe(error, arguments.allocation, &arguments.boot),
+        Some(_) => {
+            let (disks, nics) = (&arguments.disks, &arguments.nics);
+            let (_, slots) = arguments.boot.assign_slots(disks.len(), nics.len());
+            let nics = slots.into_iter().zip(nics);
+            let received = nics.filter(|(_, nic)| nic.descriptor().is_some());
+            let received: Vec<_> = received.map(|(slot, _)| slot).collect();
+            saved::describe(error, arguments.allocation, &arguments.boot, &received)
+        }
         None => describe_new(error, arguments.allocation),
     }
 }
@@ -2062,7 +2069,7 @@ mod tests {
         let advice = |error| {
             let error = MachineError::NotRestored(VmNotRestored::Pci(error));
             let boot = Boot::SavedFirmware;
-            let text = saved::describe(&error, RamAllocation::OnDemand, &boot);
+            let text = saved::describe(&error, RamAllocation::OnDemand, &boot, &[]);
             text.split_once("\nhint: ").map(|(_, hint)| hint.to_owned())
         };
         let host = |slot| PciNotRestored::Device {
@@ -2150,6 +2157,42 @@ mod tests {
             };
             let hint = advice(differs).unwrap();
             assert!(hint.starts_with(start), "{property}: {hint}");
+        }
+    }
+
+    /// The MTU of a tap that was open already is only in the arguments.
+    #[test]
+    fn the_advice_about_the_mtu_depends_on_who_has_opened_the_tap() {
+        const MAC: &str = "02:00:00:00:00:01";
+        let received = format!("--nic-with=mac={MAC},mtu=1400,fd=5");
+        let arguments = [
+            "d",
+            "--disk=d",
+            &format!("--nic=t,{MAC}"),
+            &received,
+            &format!("--nic=u,{MAC}"),
+        ];
+        let arguments = arguments.map(OsString::from);
+        let arguments = Arguments::parse(Command::Restore, &arguments).unwrap();
+        let (_, slots) = arguments.boot.assign_slots(1, 3);
+        for (slot, is_received) in slots.into_iter().zip([false, true, false]) {
+            let error = PciNotRestored::Device {
+                slot,
+                error: DeviceNotRestored::Differs {
+                    device: "network interface",
+                    property: Property::Mtu,
+                    saved: "1500".into(),
+                    new: "1400".into(),
+                },
+            };
+            let error = MachineError::NotRestored(VmNotRestored::Pci(error));
+            let text = describe(&error, &arguments);
+            assert_eq!(
+                text.contains("set mtu= in --nic-with"),
+                is_received,
+                "{text}"
+            );
+            assert_eq!(text.contains("ip link set TAP mtu"), !is_received, "{text}");
         }
     }
 

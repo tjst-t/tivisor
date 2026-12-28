@@ -294,10 +294,17 @@ const DEVICES_ADVICE: &str = "give the same --disk, --read-only-disk, --disk-wit
 const VERSION_ADVICE: &str = "use the version of TiVisor that has saved the VM";
 
 /// The error, with what the user can change if it does not say that.
-pub(super) fn describe(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> String {
+///
+/// `received_nics` are the slots of the network interfaces whose taps were open already.
+pub(super) fn describe(
+    error: &MachineError,
+    allocation: RamAllocation,
+    boot: &Boot,
+    received_nics: &[u8],
+) -> String {
     let text = error.to_string();
     let text = without_beginning(&text);
-    match advice(error, allocation, boot) {
+    match advice(error, allocation, boot, received_nics) {
         Some(advice) => format!("{text}\nhint: {advice}"),
         None => text.into(),
     }
@@ -331,7 +338,12 @@ fn slot_of(error: &VmNotRestored) -> Option<u8> {
     }
 }
 
-fn advice(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> Option<&'static str> {
+fn advice(
+    error: &MachineError,
+    allocation: RamAllocation,
+    boot: &Boot,
+    received_nics: &[u8],
+) -> Option<&'static str> {
     let error = match error {
         MachineError::Boot(
             BootError::KernelDoesNotFit { .. } | BootError::InitramfsTooLarge { .. },
@@ -369,6 +381,19 @@ fn advice(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> Optio
             "the disks can be in another order than for the saved VM, or somebody has used this one \
              after the save. The saved VM can only continue with its disks as they were at the save, \
              or with copies from that time"
+        }
+        // The new value is the one of the argument here, and a change of the tap does not help.
+        VmNotRestored::Pci(PciNotRestored::Device {
+            slot,
+            error:
+                DeviceNotRestored::Differs {
+                    property: Property::Mtu,
+                    ..
+                },
+        }) if received_nics.contains(slot) => {
+            "first check that this is the right tap, because another one can be in another network. \
+             If it is, set mtu= in --nic-with to the value of the saved VM, and check that the tap \
+             has this MTU too, because TiVisor does not compare it"
         }
         VmNotRestored::Pci(PciNotRestored::Device {
             error:

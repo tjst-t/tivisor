@@ -10,7 +10,7 @@ use crate::address_map::AddressMap;
 use crate::host_files::HostFile;
 use crate::memory::sealed_memfd;
 use crate::range_map::AddressRange;
-use crate::seccomp::tests::MOST_HELPERS;
+use crate::seccomp::tests::{HELPERS, MOST_HELPERS};
 
 const MIB: usize = 1 << 20;
 
@@ -363,7 +363,56 @@ fn threads_depend_on_the_ram_and_the_cpus() {
     ] {
         assert_eq!(threads(len, cpus), expected, "{len:#x} {cpus}");
     }
-    assert!(HostFiles::open().cpus >= 1);
+}
+
+/// Lets the calling thread use only the first `count` of its CPUs. Returns whether it has so many.
+fn use_cpus(count: usize) -> bool {
+    // SAFETY: all bytes of this structure can be zero, and the kernel only writes there.
+    let all = unsafe {
+        let mut all: libc::cpu_set_t = std::mem::zeroed();
+        let size = size_of_val(&all);
+        assert_eq!(libc::sched_getaffinity(0, size, &raw mut all), 0);
+        all
+    };
+    // SAFETY: as above.
+    let mut chosen: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let cpus = 0..libc::CPU_SETSIZE as usize;
+    // SAFETY: the numbers are inside of the structures.
+    let cpus = cpus.filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &all) });
+    let mut found = 0;
+    for cpu in cpus.take(count) {
+        // SAFETY: as above.
+        unsafe { libc::CPU_SET(cpu, &mut chosen) };
+        found += 1;
+    }
+    let size = size_of_val(&chosen);
+    // SAFETY: the kernel only reads the structure.
+    let result = unsafe { libc::sched_setaffinity(0, size, &raw const chosen) };
+    assert_eq!(result, 0, "{}", io::Error::last_os_error());
+    found == count
+}
+
+/// The number of CPUs gets from the host to the threads. More of them would only take the time of
+/// each other.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no CPUs to choose")]
+fn a_process_with_one_cpu_prepares_its_ram_with_one_thread() {
+    for cpus in [2, 1] {
+        // The limit stays with the thread, and the next one gets it from this one.
+        let prepare = move || {
+            let has_all = use_cpus(cpus);
+            let ram = memory(&[(0, 2 * RAM_PER_THREAD as usize)]);
+            prepare_ram(&ram, RamAllocation::Prepared, &|| false).unwrap();
+            // A cgroup can have a lower limit.
+            let expected = thread::available_parallelism().unwrap().get();
+            assert!(expected <= cpus);
+            if expected < cpus {
+                println!("NOT TESTED with {cpus} CPUs, all of them: {has_all}");
+            }
+            assert_eq!(1 + HELPERS.get(), expected);
+        };
+        thread::spawn(prepare).join().unwrap();
+    }
 }
 
 #[expect(

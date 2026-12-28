@@ -17,6 +17,8 @@ use crate::lists;
 thread_local! {
     /// How many threads [`with_helpers`] can create, when this thread calls it.
     pub(crate) static MOST_HELPERS: Cell<usize> = const { Cell::new(usize::MAX) };
+    /// How many it has created the last time.
+    pub(crate) static HELPERS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Every list begins with what the crate `tivisor-common` has for all programs of TiVisor. So a call

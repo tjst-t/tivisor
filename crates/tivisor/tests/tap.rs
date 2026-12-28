@@ -344,7 +344,10 @@ fn a_connection_survives_a_restore_host_tap() {
     };
     for (nic, expected) in [
         (received(970, OTHER_MAC), "the MAC address"),
-        (format!("mac={MAC},mtu=1400,fd=970"), "the MTU"),
+        (
+            format!("mac={MAC},mtu=1400,fd=970"),
+            "set mtu= in --nic-with",
+        ),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
         command.arg("restore").arg(&saved);
