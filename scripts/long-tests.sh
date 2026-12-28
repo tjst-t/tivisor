@@ -6,7 +6,8 @@
 # `scripts/long-tests.sh lib clock`: "lib" (the tests in src/) and the names of the files in
 # crates/tivisor/tests/.
 #
-# The end shows the exit code and the time of each step. The exit code is 1 if any step failed.
+# The end shows the exit code and the time of each step, and in how many lines its tests say that they
+# could not decide something ("no verdict"). The exit code is 1 if any step failed, but not for these.
 # They need what `cargo test` needs, and also 16 GiB of available memory and 4 GiB in $TMPDIR
 # or /tmp. The tests that only measure are not included, see tests/common/measure.rs. Those that
 # need a tap are in `scripts/tap-tests.sh`, and those with varlinkctl in
@@ -55,18 +56,28 @@ case $output in
     ;;
 esac
 
+work=$(mktemp -d) || exit 1
+trap 'rm -f "$work/log" "$work/code"; rmdir "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 results=
 failed=0
 for step in "$@"; do
     echo "=== $step, load average $(cut -d ' ' -f 1-3 /proc/loadavg)"
     start=$(date +%s)
-    case $step in
-    lib) run --lib --bins ;;
-    *) run --test "$step" ;;
-    esac
-    code=$?
-    [ $code -eq 0 ] || failed=1
-    results="$results$(printf '%-16s exit code %3d, %5d s' "$step" $code $(($(date +%s) - start)))
+    echo 1 >"$work/code"
+    {
+        case $step in
+        lib) run --lib --bins ;;
+        *) run --test "$step" ;;
+        esac
+        echo $? >"$work/code"
+    } 2>&1 | tee "$work/log"
+    code=$(cat "$work/code")
+    [ "$code" -eq 0 ] || failed=1
+    results="$results$(printf '%-20s exit code %3d, %5d s, no verdict: %d' "$step" "$code" \
+        $(($(date +%s) - start)) "$(grep -c "no verdict" "$work/log")")
 "
 done
 

@@ -99,7 +99,7 @@ If it stops with an error, correct the reason and run it again before you create
 This directory has the disk, and everything that was saved. Delete it yourself, when you are sure that nobody needs it any more. Also remove what you have added for this VM, because a new user or a new VM can get the same number or name later:
 
 - its line in `/etc/udev/rules.d/99-tivisor.rules`, and the owner of its block devices
-- its network interface, and disks in other places
+- its network interface, disks in other places, and [copies of its disks](#if-the-record-refuses-a-saved-vm)
 - its [journal](#the-output-of-the-guest) with the output of the guest, and the settings for this
 
 ## Stop
@@ -270,15 +270,16 @@ In `vm.conf`, remove the `#` before `Environment="TIVISOR_OWNERSHIP=` and `ReadW
 
 The record sometimes refuses a saved VM that still fits to its disks. It can then continue once without the record. **But nothing protects it then: if a disk is not exactly as it was after the save, the guest destroys its file systems.** Only do this if one of the two cases below is true, and everything that both need. In every other case, or if you are not sure, give the saved VM up with `start-from-disk`. To give it up after the machine ID has changed, first create [a new record](#a-new-record), which `continue` does not accept. **If the VM may run on another host, do neither before you have made sure that it does not.**
 
-**First copy all disks that the VM can write to.** Only this helps if you are wrong. This copies `disk.raw`; do the same with the others, each with a name of its own. If `df -h /var/lib/tivisor` does not show enough space, copy to another file system: a full one also stops your other VMs. You can go on without copies if there is no space at all, but then a mistake destroys the disks for good.
+**First copy all disks that the VM can write to.** Only this helps if you are wrong. The copies need a directory that only root can open. This copies `disk.raw`: in the second command, add the paths of the other disks after it. If `df -h /var/lib/tivisor` does not show enough space, use a directory on another file system: a full one also stops your other VMs. You can go on without copies if there is no space at all, but then a mistake destroys the disks for good.
 
 ```sh
-sudo cp --sparse=always /var/lib/tivisor/vm1/disk.raw /var/lib/tivisor/copy-vm1-disk.part &&
-    sudo sync /var/lib/tivisor/copy-vm1-disk.part &&
-    sudo mv --backup=numbered -T /var/lib/tivisor/copy-vm1-disk.part /var/lib/tivisor/copy-vm1-disk.raw
+sudo mkdir -m 700 /var/lib/tivisor/copies-vm1.part &&
+    sudo cp --sparse=always /var/lib/tivisor/vm1/disk.raw /var/lib/tivisor/copies-vm1.part/ &&
+    sudo sync -f /var/lib/tivisor/copies-vm1.part &&
+    sudo mv --backup=numbered -T /var/lib/tivisor/copies-vm1.part /var/lib/tivisor/copies-vm1
 ```
 
-After an error, there is no new copy: delete `copy-vm1-disk.part`, and do not use a `copy-vm1-disk.raw` from an earlier time. Do not copy again after the VM has run, because that copy can already be damaged.
+The copies are complete when `copies-vm1.part` has become `copies-vm1`. After an error or an interruption, make sure that `cp` has ended, delete `copies-vm1.part`, and begin again. If there was a `copies-vm1` from an earlier time, it is `copies-vm1.~1~` afterwards. Do not use it. Do not copy again after the VM has run, because those copies can already be damaged.
 
 Then look at what has happened since the save:
 
@@ -315,14 +316,18 @@ Then:
 
 **The VM has no record now, whatever the result is.** `tivisor-vm` reminds you of this after each success, and with `status`. When the VM is stopped the next time, and not saved, create a new record as [above](#ownership-record). Also do this if you have given the saved VM up.
 
-If the guest finds errors in its file systems, [stop it](#stop), and replace **all** disks by the copies from before. Use the paths of your copies, and check with `ls -l` that you made them this time: an older one does not have the last data of the guest. This is for `disk.raw`, which gets the name `disk.raw.~1~`. For a block device, write the copy to the device instead.
+If the guest finds errors in its file systems, [stop it](#stop), and replace **all** disks by the copies from before. Check with `sudo ls -l --time-style=full-iso /var/lib/tivisor/copies-vm1` that you made them this time: older ones do not have the last data of the guest. Do this for each disk file, with its name everywhere instead of `disk.raw`. It needs the space for another copy, because the old file stays as `disk.raw.~1~`. If there is not enough, first move the old file to another file system:
 
 ```sh
-sudo chown tivisor-vm1: /var/lib/tivisor/copy-vm1-disk.raw &&
-    sudo mv --backup=numbered -T /var/lib/tivisor/copy-vm1-disk.raw /var/lib/tivisor/vm1/disk.raw
+sudo cp -T --sparse=always --remove-destination /var/lib/tivisor/copies-vm1/disk.raw /var/lib/tivisor/vm1/disk.raw.part &&
+    sudo chown -h tivisor-vm1: /var/lib/tivisor/vm1/disk.raw.part &&
+    sudo sync /var/lib/tivisor/vm1/disk.raw.part &&
+    sudo mv --backup=numbered -T /var/lib/tivisor/vm1/disk.raw.part /var/lib/tivisor/vm1/disk.raw
 ```
 
-If this has worked for all disks, run `sudo tivisor-vm start-from-disk vm1`. When the guest works, delete the files that you do not need any more.
+For a block device, use `sudo dd if=COPY of=/dev/disk/by-id/NAME bs=4M conv=nocreat,fsync` instead. After an error, correct the reason and repeat it for this disk. **But if the VM can have started before all disks were replaced, for example after a restart of the host, stop it and replace all of them again.** With old and new disks together, it damages all of them, but not the copies. When this has worked for all disks, run `sudo tivisor-vm start-from-disk vm1`.
+
+Whether the VM has continued, or has started from its disks or from the copies: when you have made sure that it works correctly, delete `copies-vm1`, the old disks like `disk.raw.~1~`, and older copies like `copies-vm1.~1~`.
 
 ### A new record
 
@@ -368,5 +373,6 @@ On Ubuntu 24.04 (systemd 255, Linux 7.0), only `systemd-analyze verify` and serv
 - a lost SSH connection while the commands run. Ctrl+C was only tested without `sudo`.
 - a tap that another service creates while the host starts
 - `/var/lib/tivisor` on another file system after a restart of the host
+- copies of a disk on another file system, and those of a block device
 - a crash of the host during a save, and exit code 4 of `tivisor save` in a service. Exit code 3 was only imitated.
 - whether each setting for the kernel (`ProtectKernelModules=`, `ProtectClock=` and similar) has its effect. TiVisor has no capabilities, so most of them only matter if another setting fails.

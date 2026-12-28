@@ -476,7 +476,7 @@ resume) resume "$@" ;;
 *)
     # Not in the output of the command, and also without an answer from systemd.
     [ "$command" != status ] || (look_for_record 2>/dev/null && tell_missing_record) >&2 ||
-        say "warning: systemd did not tell whether the VM $name uses an ownership record" >&2
+        say "warning: systemd did not tell whether the VM $name uses an ownership record" >&2 || true
     exec=exec
     as_user "$command" --api "$run/api" "$@"
     ;;

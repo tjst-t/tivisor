@@ -591,8 +591,8 @@ SAVE = "tivisor-vm save"
 OWNERSHIP = "tivisor ownership create"
 IS_UNCHANGED = "-newer"
 OLD_RECORD = "/old-ownership"
-COPY = "tivisor/copy-vm1-disk.part &&"
-USE_COPY = "chown tivisor-vm1:"
+COPY = "mkdir -m 700 /var/lib/tivisor/copies-vm1.part"
+USE_COPY = "--remove-destination"
 # Two messages that docs/systemd.md asks for.
 SAVED = "is saved, and its service has ended"
 DISKS_FIT = "The disks still fit to the saved data with the ID"
@@ -887,19 +887,36 @@ def continue_without_record(vm, what, reason):
     check(f"{what}: before the command that gives it up",
           text.index("If the record refuses") < text.index("tivisor-vm start-from-disk"), text)
     disk = vm.directory / "disk.raw"
-    copy = VMS / f"copy-{vm.name}-disk.raw"
-    seen = follow(vm, COPY)[1]
+    # Only one of the callers has added this one.
+    disks = [disk] + [path for path in [vm.directory / "data.raw"] if path.exists()]
+    copies = VMS / f"copies-{vm.name}"
+
+    def are_same():
+        return all(filecmp.cmp(path, copies / path.name, shallow=False) for path in disks)
+
+    def copy_all(block):
+        """Adds the other disks before the last path, as the page says."""
+        found = f" {copies}.part/ &&"
+        assert block.count(found) == 1, block
+        return block.replace(found, "".join(f" {path}" for path in disks[1:]) + found)
+
+    seen = follow(vm, COPY, copy_all)[1]
     # As if the file system was full.
-    part = copy.with_suffix(".part")
-    code, text = follow(vm, COPY, lambda block: f"(ulimit -f 100\n{block})")
-    check(f"{what}: a copy that fails does not get the name of a complete one", code != 0
-          and part.exists() and not filecmp.cmp(disk, part, shallow=False)
-          and filecmp.cmp(disk, copy, shallow=False), text)
-    seen += follow(vm, COPY)[1]
-    copies = [copy, copy.with_name(copy.name + ".~1~")]
-    check(f"{what}: each copy of the disk is complete and only for root", seen == "" and not part.exists() and all(
-        filecmp.cmp(disk, path, shallow=False) and path.stat().st_uid == 0
-        and path.stat().st_mode & 0o77 == 0 for path in copies), seen)
+    code, text = follow(vm, COPY, lambda block: f"(ulimit -f 100\n{copy_all(block)})")
+    part = Path(f"{copies}.part")
+    check(f"{what}: copies that fail do not get the name of complete ones", code != 0
+          and not filecmp.cmp(disk, part / disk.name, shallow=False) and are_same(), text)
+    code, text = follow(vm, COPY, copy_all)
+    check(f"{what}: and nothing uses them", code != 0 and part.exists() and are_same(), text)
+    shutil.rmtree(part)
+    seen += follow(vm, COPY, copy_all)[1]
+    older = Path(f"{copies}.~1~")
+    check(f"{what}: the copies of all disks are complete", seen == "" and not part.exists()
+          and are_same() and all(filecmp.cmp(path, older / path.name, shallow=False) for path in disks), seen)
+    shutil.rmtree(older)
+    check(f"{what}: only root can open them", all(
+        run("runuser", "-u", user, "--", "cat", str(copies / path.name)).returncode != 0
+        for path in disks for user in (ADMIN, f"tivisor-{vm.name}")))
     find = for_vm(vm.name, IS_UNCHANGED).splitlines()[0]
     code, text = Shell(HOME).run(find)
     check(f"{what}: the disk is not newer", code == 0 and not text.strip(), text)
@@ -931,19 +948,50 @@ def continue_without_record(vm, what, reason):
     code, seen = follow(vm, "sudo systemctl stop")
     check(f"{what}: it is stopped", code == 0 and wait_end(vm.restore), seen)
     # The way back, if the guest had found errors in its file systems.
-    old = disk.stat()
-    code, seen = follow(vm, USE_COPY)
-    new = disk.stat()
-    damaged = disk.with_name("disk.raw.~1~")
-    check(f"{what}: the copy replaces the disk, which is kept", code == 0 and not copy.exists()
-          and (new.st_uid, new.st_gid, new.st_mode) == (old.st_uid, old.st_gid, old.st_mode)
-          and damaged.stat().st_ino == old.st_ino and filecmp.cmp(disk, copies[1], shallow=False), seen)
-    damaged.unlink()
+    for path in disks:
+        must("dd", "if=/dev/urandom", f"of={path}", "bs=4096", "count=1", "conv=notrunc", "status=none")
+    old = {path: path.stat() for path in disks}
+    before = {path.name: (copies / path.name).read_bytes() for path in disks}
+
+    def replace(path, change=lambda block: block):
+        return follow(vm, USE_COPY, lambda block: change(block.replace("disk.raw", path.name)))
+
+    if disks[1:]:
+        code, seen = replace(disk)
+        check(f"{what}: the first disk is replaced", code == 0 and not are_same()
+              and filecmp.cmp(disk, copies / disk.name, shallow=False), seen)
+        code, seen = replace(disks[1], lambda block: f"(ulimit -f 100\n{block})")
+        check(f"{what}: the second one is not, after an interruption", code != 0
+              and disks[1].stat().st_ino == old[disks[1]].st_ino, seen)
+        # What a restart of the host would do.
+        must("systemctl", "start", vm.unit)
+        check(f"{what}: the VM starts with both", is_running(vm, vm.unit), vm.why())
+        code, seen = follow(vm, "sudo systemctl stop")
+        check(f"{what}: it is stopped again", code == 0 and wait_end(vm.unit), seen)
+        must("dd", "if=/dev/urandom", f"of={disk}", "bs=4096", "count=1", "conv=notrunc", "status=none")
+    # The user of the VM owns the directory, so root must not follow a link there.
+    trap = Path("/var/trap")
+    trap.mkdir()
+    disk.with_name("disk.raw.part").symlink_to(trap)
+    results = [replace(path) for path in disks]
+    check(f"{what}: nothing follows a link", trap.stat().st_uid == 0 and not list(trap.iterdir()))
+    trap.rmdir()
+    check(f"{what}: the copies replace all disks", all(code == 0 for code, _ in results)
+          and are_same() and all((new.st_uid, new.st_gid, new.st_mode)
+                                 == (old[path].st_uid, old[path].st_gid, old[path].st_mode)
+                                 for path in disks for new in [path.stat()]), results)
+    check(f"{what}: the disks from before are kept", all(
+        path.with_name(path.name + ".~1~").stat().st_ino == old[path].st_ino for path in disks)
+          and not list(vm.directory.glob("*.part")))
+    check(f"{what}: and so are the copies", before
+          == {path.name: path.read_bytes() for path in copies.iterdir()})
+    for path in vm.directory.glob("*.raw.~*~"):
+        path.unlink()
     code, seen = follow(vm, FROM_DISK)
     check(f"{what}: the copy of the disk starts, with a reminder", code == 0
           and is_running(vm, vm.unit) and NO_RECORD in seen, seen, vm.why())
     must("systemctl", "stop", vm.unit)
-    copies[1].unlink()
+    shutil.rmtree(copies)
 
     code, seen = follow(vm, OWNERSHIP)
     use_record(vm, True)
@@ -957,7 +1005,16 @@ def continue_without_record(vm, what, reason):
 
 
 def refused_by_record():
-    say("== a record that could not be written refuses a saved VM which still fits to its disk")
+    say("== a record that could not be written refuses a saved VM which still fits to its disks")
+    # A second disk, which everybody could read outside the directory of the VM.
+    settings = (small.settings / "vm.conf").read_text()
+    data = small.directory / "data.raw"
+    must("dd", "if=/dev/urandom", f"of={data}", "bs=1M", "count=8", "status=none")
+    small.give(data)
+    data.chmod(0o644)
+    text = settings.replace("/%i/disk.raw ", "/%i/disk.raw --disk /var/lib/tivisor/%i/data.raw ")
+    assert text.count("data.raw") == 1, text
+    small.add("vm.conf", text + f"\n[Service]\nReadWritePaths={data}\n")
     must("systemctl", "start", small.unit)
     check("the VM starts", is_running(small, small.unit), small.why())
     # Somebody holds the lock for changes longer than TiVisor waits at its end.
@@ -989,6 +1046,8 @@ def refused_by_record():
     code, text = follow(small, FROM_DISK)
     check("but can give it up", code == 0 and is_running(small, small.unit), text, small.why())
     must("systemctl", "stop", small.unit)
+    small.add("vm.conf", settings)
+    data.unlink()
 
 
 def new_machine_id():

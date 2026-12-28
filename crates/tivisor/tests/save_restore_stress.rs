@@ -1231,11 +1231,26 @@ fn a_new_time_of_the_host_is_no_mistake() {
         saved.saved(clocks, began, now).unwrap();
     }
     // After the first of them, nothing is known any more.
-    assert_eq!((saved.compared, saved.skipped), (0, 2));
+    let counts = (saved.compared, saved.skipped, saved.first_skipped);
+    assert_eq!(counts, (0, 2, 0));
     saved.saved(clocks, began, now).unwrap();
     assert_eq!((saved.compared, saved.unknown), (0, 1));
     let result = catch_unwind(AssertUnwindSafe(|| saved.check(1)));
     assert!(result.is_err(), "nothing was compared");
+    // Nothing before the first save was lost either, if it is one of these.
+    let mut first = SavedClocks::default();
+    let real = began.real - STEP;
+    first
+        .saved(clocks, HostTime { real, ..began }, now)
+        .unwrap();
+    first.saved(clocks, began, now).unwrap();
+    let counts = (
+        first.first,
+        first.first_skipped,
+        first.skipped,
+        first.unknown,
+    );
+    assert_eq!(counts, (0, 1, 1, 1));
     // A wrong error would hide a mistake of the clocks.
     let wrong = ClockState {
         error: 10_001,

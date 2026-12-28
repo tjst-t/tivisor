@@ -938,6 +938,7 @@ fn a_record_that_was_put_aside() {
         // Other programs can read the status, so it only has what `tivisor` prints.
         let child = host.spawn(&["status", "vm1"]).wait_with_output().unwrap();
         assert!(!String::from_utf8(child.stdout).unwrap().contains(warning));
+        check_status_without_stderr(&host);
     }
 }
 
@@ -1004,6 +1005,22 @@ fn systemd_does_not_answer() {
     assert!(done.text.contains(warning), "{}", done.text);
     // It has not failed.
     assert!(!done.text.contains("same command again"), "{}", done.text);
+    host.set("no-answer", "1");
+    check_status_without_stderr(&host);
+}
+
+/// The warning cannot appear then, but the status has to.
+#[track_caller]
+fn check_status_without_stderr(host: &Host) {
+    let child = Command::new("sh")
+        .args(["-c", "exec sh script status vm1 2>&-"])
+        .current_dir(&host.0.0)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8(child.stdout).unwrap();
+    assert!(child.status.success(), "{text}");
+    assert!(text.contains("running"), "{text}");
 }
 
 /// What the user sees has to come from this start of the right service, in both journals.
