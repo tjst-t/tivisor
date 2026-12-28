@@ -87,3 +87,5 @@ TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel
 This needs nested virtualization, QEMU, and 32 GiB of memory by default. The script lists what else it needs, and does not change the host. The KVM of the host is still involved, so this does not replace a test on a physical host.
 
 Tests that only measure run if `TIVISOR_MEASURE` is set. See [`measure.rs`](https://github.com/tjst-t/tivisor/blob/main/crates/tivisor/tests/common/measure.rs).
+
+To measure the speed of disks and network interfaces, see the start of [`measure-io.py`](https://github.com/tjst-t/tivisor/blob/main/scripts/measure-io.py). The results so far are in [06-queues.md](spec/04-devices/06-queues.md) (Japanese).
