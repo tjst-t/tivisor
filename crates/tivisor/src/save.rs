@@ -75,6 +75,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tivisor_common::open_file;
+
 use crate::blockers::Blocker;
 use crate::clock::{ClockError, ClockMoment, ClockState};
 use crate::control::WeakControlHandle;
@@ -83,7 +85,6 @@ use crate::firmware::AttachedFirmware;
 use crate::interrupts::StoppedInterrupts;
 use crate::limit::Limit;
 use crate::machine::{LateAnswer, OperationError};
-use crate::open_file;
 use crate::pci::PciNotSaved;
 use crate::pci::PciSlot;
 use crate::pci_state::{DeviceState, PartlyRecorded, PciFunctionState, PciState};

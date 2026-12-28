@@ -10,9 +10,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use std::{process, thread};
 
+use tivisor_common::open_file::{identity, status};
+
 use super::record::MAX_LEN;
 use super::{Record, RecordStore, ReplaceError, Revision, StoreError};
-use crate::open_file::{identity, status};
 use crate::seccomp::{Allowed, Argument};
 
 /// The record.

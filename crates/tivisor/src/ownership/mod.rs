@@ -32,8 +32,7 @@ mod variables;
 pub use file::{FileStore, LockError, RunLock};
 pub use host::HostIdError;
 pub use record::{
-    Contents, Generation, GenerationNumber, Generations, HostId, Owner, Record, RecordError,
-    Revision, Rollback, StoreId, TextError, Usage,
+    Contents, Generations, HostId, Owner, Record, RecordError, Revision, Rollback, Usage,
 };
 pub use start::{
     Cause, Claim, OwnershipError, Problems, Refusal, Report, RestoredFrom, Start, StartRequest,
@@ -41,6 +40,7 @@ pub use start::{
 };
 #[cfg(not(miri))]
 pub use start::{Current, FinishError, Prepared, Started, begin, finish, prepare, read, undo};
+pub use tivisor_common::generation::{Generation, GenerationNumber, StoreId, TextError};
 #[cfg(not(miri))]
 pub use variables::choose_variables;
 pub use variables::{ReplacedVariables, VariableStore, VariablesAtStart, VariablesChoice};

@@ -4,6 +4,8 @@
 use std::io;
 use std::time::{Duration, Instant, SystemTime};
 
+use tivisor_common::random;
+
 use crate::blockers::{Blocker, Code, Remedy};
 use crate::control::ResetReason;
 use crate::devices::Health;
@@ -15,7 +17,6 @@ use crate::machine::{
 };
 use crate::pci::PciSlot;
 use crate::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
-use crate::saved::random_id;
 
 use super::console::Console;
 use super::events::Events;
@@ -101,7 +102,7 @@ pub trait Operator {
 
 /// A name for [`Operator::instance`] that no other process has.
 pub fn new_instance() -> io::Result<String> {
-    Ok(random_id()?
+    Ok(random::id()?
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect())

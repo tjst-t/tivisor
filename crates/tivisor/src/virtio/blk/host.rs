@@ -3,10 +3,12 @@
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
+use tivisor_common::open_file;
+
 use super::pool::{Buffer, Storage};
 use super::{DiskError, DiskOptions};
+use crate::received;
 use crate::seccomp::{Allowed, Argument};
-use crate::{open_file, received};
 
 fn check(result: libc::c_int) -> io::Result<()> {
     if result < 0 {

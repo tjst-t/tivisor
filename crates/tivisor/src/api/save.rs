@@ -4,12 +4,13 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 
+use tivisor_common::open_file;
+
 use super::jobs::{Ended, JobError};
 use super::request::Retry;
 use crate::blockers::{Blocker, Code, Kind, Operation};
 use crate::devices::NotStopped;
 use crate::machine::OperationError;
-use crate::open_file;
 use crate::save::{Progress, SaveError, SaveFiles, Saved};
 use crate::saved::{RamFileError, SavedStateError};
 use crate::seccomp::{Allowed, Argument};

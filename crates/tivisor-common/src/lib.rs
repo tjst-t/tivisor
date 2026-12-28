@@ -7,6 +7,9 @@
 //! - [`process`]: privileges and memory of the process
 //! - [`codec`]: how values become bytes, and back
 //! - [`sha256`]: a hash
+//! - [`generation`]: how a state of the UEFI variables or the TPM is named
+//! - [`random`]: random names
+//! - [`open_file`]: what the host knows about an open file
 //!
 //! What a program restricts, when and in which order, is a part of that program. Identifiers such
 //! as `D-41` refer to the specification under `docs/spec/`.
@@ -26,8 +29,11 @@ extern crate self as tivisor_common;
 mod filter;
 
 pub mod codec;
+pub mod generation;
 pub mod landlock;
+pub mod open_file;
 pub mod process;
+pub mod random;
 pub mod seccomp;
 pub mod sha256;
 

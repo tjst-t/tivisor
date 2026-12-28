@@ -2,11 +2,11 @@
 
 use std::fs::File;
 use std::io::{self, Read};
+
 #[cfg(not(miri))]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
-
-use crate::open_file;
+use tivisor_common::open_file;
 
 /// A file that is written.
 pub(super) trait Target {

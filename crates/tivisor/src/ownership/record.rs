@@ -3,9 +3,11 @@
 use std::fmt;
 use std::str::FromStr;
 
+use tivisor_common::generation::{Generation, TextError, from_hex};
+use tivisor_common::random;
+
 use super::StoreError;
 use crate::saved::format::{Item, Reader, codes, crc32, read_all, record};
-use crate::saved::random_id;
 use crate::saved::{ItemError, SavedId};
 
 const MAGIC: [u8; 8] = *b"TVOWNER\0";
@@ -18,7 +20,6 @@ const CHECKSUM_LEN: usize = 4;
 pub(super) const MAX_LEN: usize = 1024;
 
 const MAX_HOST_LEN: usize = 255;
-const MAX_HASH_LEN: usize = 64;
 
 /// Why data are not a record that this version can use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,44 +85,6 @@ impl FromStr for Revision {
         let bytes = from_hex(text).ok_or(TextError::Revision)?;
         bytes.try_into().map(Self).map_err(|_| TextError::Revision)
     }
-}
-
-/// Why a text is not what a command has shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextError {
-    /// It should be a [`Revision`].
-    Revision,
-    /// It should be a [`Generation`].
-    Generation,
-}
-
-impl fmt::Display for TextError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Revision => write!(f, "a revision has 32 digits, which are 0 to 9 and a to f"),
-            Self::Generation => write!(
-                f,
-                "a generation has the form STORE:0000000000000001-0000000000000001:01..., with 32 \
-                 digits for STORE and 66 digits at the end, which are 0 to 9 and a to f"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TextError {}
-
-/// Only with small letters, so that each value has one text.
-fn from_hex(text: &str) -> Option<Vec<u8>> {
-    let digit = |byte: u8| match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    };
-    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
-        return None;
-    };
-    let byte = |[high, low]: &[u8; 2]| Some(digit(*high)? << 4 | digit(*low)?);
-    pairs.iter().map(byte).collect()
 }
 
 /// The contents with their revision. Its contents never change.
@@ -370,131 +333,6 @@ impl Generations {
     }
 }
 
-/// Which store a generation belongs to. Whoever creates a store gives it a random one, also if the
-/// contents are those of another store. A copy of a store is the same store.
-///
-/// It is for finding mistakes, like the store of another VM. It is no secret, so whoever can write a
-/// store can use any of them.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct StoreId {
-    bytes: [u8; 16],
-}
-
-record!(StoreId { bytes: [u8; 16] });
-
-impl StoreId {
-    /// Creates one for a new store.
-    pub fn random() -> std::io::Result<Self> {
-        random_id().map(Self::from_bytes)
-    }
-
-    /// The one with these bytes.
-    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
-        Self { bytes }
-    }
-
-    /// The bytes.
-    pub const fn to_bytes(self) -> [u8; 16] {
-        self.bytes
-    }
-}
-
-impl fmt::Display for StoreId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.bytes
-            .iter()
-            .try_for_each(|byte| write!(f, "{byte:02x}"))
-    }
-}
-
-impl fmt::Debug for StoreId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "StoreId({self})")
-    }
-}
-
-/// One complete state in a store for variables or a TPM.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Generation {
-    /// The store that has it. The numbers of different stores say nothing about each other.
-    pub store: StoreId,
-    /// Which one it is.
-    pub number: GenerationNumber,
-    /// 1 to 64 bytes that change with the content. TiVisor only compares them, so they also have
-    /// to change with the method that calculates them.
-    pub hash: Vec<u8>,
-}
-
-record!(Generation {
-    store: StoreId,
-    number: GenerationNumber,
-    hash: Vec<u8> [MAX_HASH_LEN],
-} check |generation: &Generation| {
-    if generation.hash.is_empty() { Err("a generation has no hash") } else { Ok(()) }
-});
-
-/// The first byte of the hash of a generation of UEFI variables, for SHA-256.
-const HASH_SHA256: u8 = 1;
-/// That byte and the hash.
-const HASH_SHA256_LEN: usize = 33;
-
-impl fmt::Display for Generation {
-    /// The number is written like the name of the file with the variables.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let GenerationNumber { owner, sequence } = self.number;
-        write!(f, "{}:{owner:016x}-{sequence:016x}:", self.store)?;
-        self.hash
-            .iter()
-            .try_for_each(|byte| write!(f, "{byte:02x}"))
-    }
-}
-
-impl FromStr for Generation {
-    type Err = TextError;
-
-    /// Only accepts what [`Display`](fmt::Display) writes for UEFI variables. A record can have a hash
-    /// of any kind, but one that was not copied completely would be a generation that does not exist.
-    fn from_str(text: &str) -> Result<Self, TextError> {
-        let parse = || {
-            let (store, rest) = text.split_once(':')?;
-            let (number, hash) = rest.split_once(':')?;
-            let store = StoreId::from_bytes(from_hex(store)?.try_into().ok()?);
-            let (owner, sequence) = number.split_once('-')?;
-            let [owner, sequence] = [owner, sequence].map(|digits| {
-                let bytes: [u8; 8] = from_hex(digits)?.try_into().ok()?;
-                Some(u64::from_be_bytes(bytes))
-            });
-            let number = GenerationNumber {
-                owner: owner.filter(|owner| *owner != 0)?,
-                sequence: sequence?,
-            };
-            let hash = from_hex(hash)?;
-            let is_known = hash.len() == HASH_SHA256_LEN && hash.first() == Some(&HASH_SHA256);
-            is_known.then_some(Self {
-                store,
-                number,
-                hash,
-            })
-        };
-        parse().ok_or(TextError::Generation)
-    }
-}
-
-/// Orders generations. A plain counter is not enough, because two hosts could use the same number
-/// for different contents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct GenerationNumber {
-    // The order of the fields decides the order of the values.
-    /// The number of the owner who wrote it.
-    pub owner: u64,
-    /// The number among those of this owner.
-    pub sequence: u64,
-}
-
-record!(GenerationNumber { owner: u64, sequence: u64 } check |number: &GenerationNumber| {
-    if number.owner == 0 { Err("a generation without an owner") } else { Ok(()) }
-});
-
 /// Whether the VM was stopped properly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Usage {
@@ -569,7 +407,7 @@ impl Rollback {
 impl Record {
     /// Gives the contents a new revision. Fails if no record can have them.
     pub fn new(contents: Contents) -> Result<Self, StoreError> {
-        let revision = random_id()?;
+        let revision = random::id()?;
         let record = Self { revision, contents };
         record.to_bytes()?;
         Ok(record)

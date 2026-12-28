@@ -10,8 +10,9 @@
 use std::fmt;
 use std::io;
 
+use tivisor_common::random;
+
 use crate::power::{GeneralEvent, PowerManagement};
-use crate::saved::random_id;
 use crate::vm::{Vm, VmError};
 
 /// Where the value is in guest RAM.
@@ -34,7 +35,7 @@ pub struct GenerationId([u8; 16]);
 impl GenerationId {
     /// Creates a value that no VM has had before.
     pub fn random() -> io::Result<Self> {
-        random_id().map(Self)
+        random::id().map(Self)
     }
 
     /// Uses these bytes, in the order in which the guest sees them.
