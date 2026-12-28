@@ -699,7 +699,7 @@ impl DiskIo {
         if failed.is_some()
             && let Some(failures) = self.failures.get()
         {
-            failures.disk_continues();
+            failures.disk_tries_again();
         }
         failed.take().is_some()
     }
@@ -719,7 +719,6 @@ impl DiskIo {
                 // Before the VM can continue: whoever ends it then has to find this.
                 failures.disk_lost_requests();
             }
-            failures.disk_works();
             if waits.is_some() {
                 failures.disk_continues();
             }
@@ -808,7 +807,7 @@ impl DiskIo {
         let mut failed = self.failed_writes();
         failed.retain(|&failed| failed != id);
         if failed.is_empty()
-            && self.disk.0.options.write_errors != WriteErrors::Report
+            && self.disk.0.options.write_errors == WriteErrors::Pause
             && let Some(failures) = self.failures.get()
         {
             failures.disk_works();
@@ -1190,6 +1189,8 @@ impl Blk {
             return Err(Fault::Driver("a disk request has no place for the status"));
         }
         if is_too_long {
+            // It can have failed before: the guest can change a request that waits.
+            self.io.has_result(request.id());
             let len = reply(&request, Status::IoError, 0);
             return Ok(Some(request.finish(Written::Ranges(&[]), len)));
         }

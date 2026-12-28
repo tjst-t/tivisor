@@ -1904,9 +1904,11 @@ impl MachineHandle {
     }
 
     /// The writes that failed and have no result, of all disks with
-    /// [`WriteErrors::Pause`](crate::virtio::WriteErrors::Pause), at the moment when it was decided that
-    /// nothing of the VM continues ([`Self::end`], or the guest has turned its power off, or the VM has
-    /// failed). Before that, those of now. What happens to a disk after the decision does not count.
+    /// [`WriteErrors::Pause`](crate::virtio::WriteErrors::Pause). Before the end of the VM, those of now.
+    /// Once [`Self::end`] has decided that nothing of the VM continues, those of that moment: what
+    /// happens to a disk after that does not count. If the guest has turned its power off or the VM has
+    /// failed, those of the moment when nothing of it runs any more, so what fails or has a result
+    /// until then still counts.
     pub fn failed_writes(&self) -> FailedWrites {
         let state = self.0.lock();
         let decided = state.disks_at_end.clone();

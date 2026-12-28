@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use tivisor::api::{Console, EndReason, Events, Jobs, Replies, SocketFile};
 use tivisor::isolation::IsolationStatus;
-use tivisor::machine::{ChangedSinceSave, End, MachineHandle, VmState};
+use tivisor::machine::{ChangedSinceSave, End, FailedWrites, MachineHandle, VmState};
 use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
@@ -155,6 +155,8 @@ pub(super) struct Interruption {
     outcome: Option<Outcome>,
     /// The last event, which waits for the ownership record.
     end_event: Option<EndEvent>,
+    /// What [`Self::failed_writes`] has found. The messages and the last event have to tell the same.
+    failed_writes: Option<[Option<String>; 3]>,
     /// One thread does what [`finish`] does.
     is_finishing: bool,
     /// The API wants the thread for signals to do that.
@@ -191,6 +193,7 @@ impl Default for Interruption {
             cause: None,
             outcome: None,
             end_event: None,
+            failed_writes: None,
             is_finishing: false,
             is_finish_wanted: false,
             panicked: Arc::default(),
@@ -276,11 +279,14 @@ impl Interruption {
         }
         let boot = self.boot();
         // The first event counts.
-        self.end_event.get_or_insert_with(|| EndEvent {
-            boot,
-            reason: outcome.reason,
-            message: outcome.message.clone(),
-        });
+        if self.end_event.is_none() {
+            let message = self.message_with_losses(outcome.message.as_deref());
+            self.end_event = Some(EndEvent {
+                boot,
+                reason: outcome.reason,
+                message,
+            });
+        }
         self.outcome = Some(outcome);
         // After the status tells it. Nothing follows the last event.
         self.jobs.end(boot);
@@ -290,6 +296,17 @@ impl Interruption {
         if let Some(console) = &self.console {
             console.end();
         }
+    }
+
+    /// The users of the API do not see the warnings, so the last event tells them too. They come
+    /// first, because the end of a long message is cut off.
+    fn message_with_losses(&mut self, message: Option<&str>) -> Option<String> {
+        let losses = self.failed_writes().into_iter().flatten();
+        // After `Terminate`, some of them are the reason for the exit code.
+        let others = losses.filter(|loss| message.is_none_or(|text| !text.contains(loss)));
+        let others = others.map(|loss| format!("data can be lost: {loss}"));
+        let all = others.chain(message.map(String::from));
+        all.reduce(|a, b| format!("{a}; {b}"))
     }
 
     /// Adds the last event if it is decided how the process ends. It is only added once.
@@ -320,10 +337,11 @@ impl Interruption {
     ///
     /// The result of a save is part of that, so it has to be decided before. [`wait_for_save`] has
     /// given it some time.
-    fn terminated(&self) -> (Outcome, String) {
+    fn terminated(&mut self) -> (Outcome, String) {
         self.jobs.end(self.boot());
-        let [waiting, dropped] = self.failed_writes();
-        let loss = [self.jobs.loss(self.boot()), waiting];
+        let [waiting, others @ ..] = self.failed_writes();
+        // The error of a save can be long, and the event cuts off the end.
+        let loss = [waiting, self.jobs.loss(self.boot())];
         let loss = loss
             .into_iter()
             .flatten()
@@ -332,38 +350,30 @@ impl Interruption {
             Some(loss) => format!("{ENDED_BY_API}\nwarning: data can be lost: {loss}"),
             None => ENDED_BY_API.into(),
         };
-        // The guest has continued without them, perhaps for a long time, so this does not change the
-        // exit code.
-        if let Some(loss) = dropped {
+        // The guest has continued without the writes, perhaps for a long time, or they may have been
+        // successful, as with all others that are in flight. So this does not change the exit code.
+        for loss in others.into_iter().flatten() {
             text += &format!("\nwarning: data can be lost: {loss}");
         }
         (Outcome::terminated(loss), text)
     }
 
-    /// Why the end loses writes, if it does ([`WriteErrors::Pause`](tivisor::virtio::WriteErrors::Pause)):
-    /// first those that the guest still waits for, and then those that it has lost with a reset of the
-    /// disk, after they had failed.
-    fn failed_writes(&self) -> [Option<String>; 2] {
-        let Some(machine) = &self.machine else {
-            return [None, None];
-        };
-        // Together, because a reset moves a write from one to the other.
-        let writes = machine.failed_writes();
-        #[cfg(test)]
-        let writes = super::defects::end::failed_writes().unwrap_or(writes);
-        let text = |slots: &[u8], reason| Some(format!("{}, {reason}", could_not_write(slots)?));
-        [
-            text(&writes.waiting, "and the guest still waited for that"),
-            text(
-                &writes.dropped,
-                "and the guest has reset the disk before the write was repeated successfully",
-            ),
-        ]
+    /// Why the end can lose writes, if it does
+    /// ([`WriteErrors::Pause`](tivisor::virtio::WriteErrors::Pause)): first those that the guest still
+    /// waits for, then those that the disk was trying again, and then those that the guest has lost with
+    /// a reset of the disk, after they had failed.
+    ///
+    /// Only for whoever decides how the process ends: the first call counts, because the disks can
+    /// still work at that moment.
+    fn failed_writes(&mut self) -> [Option<String>; 3] {
+        let machine = self.machine.as_ref();
+        let find = || machine.map_or([None, None, None], find_failed_writes);
+        self.failed_writes.get_or_insert_with(find).clone()
     }
 
     /// Only `Terminate` changes the exit code because of this, but the user always has to know it. A
     /// guest can turn its power off without waiting for its writes.
-    fn warn_about_failed_writes(&self, messages: &Output) {
+    fn warn_about_failed_writes(&mut self, messages: &Output) {
         for loss in self.failed_writes().into_iter().flatten() {
             messages.message(&format!("warning: data can be lost: {loss}"));
         }
@@ -421,7 +431,7 @@ impl Interruption {
     /// What the last event tells about the end.
     #[cfg(test)]
     pub(super) fn end_message(&self) -> Option<&str> {
-        self.outcome.as_ref()?.message.as_deref()
+        self.end_event.as_ref()?.message.as_deref()
     }
 
     #[cfg(test)]
@@ -731,6 +741,30 @@ impl Interruption {
     }
 }
 
+/// See [`Interruption::failed_writes`].
+fn find_failed_writes(machine: &MachineHandle) -> [Option<String>; 3] {
+    // Together, because a write moves from one to another.
+    let writes = machine.failed_writes();
+    #[cfg(test)]
+    let writes = super::defects::end::failed_writes().unwrap_or(writes);
+    describe_losses(&writes)
+}
+
+fn describe_losses(writes: &FailedWrites) -> [Option<String>; 3] {
+    let text = |slots: &[u8], reason| Some(format!("{}, {reason}", could_not_write(slots)?));
+    [
+        text(&writes.waiting, "and the guest still waited for that"),
+        text(
+            &writes.unknown,
+            "and it is not known whether another attempt was successful",
+        ),
+        text(
+            &writes.dropped,
+            "and the guest has reset the disk before the write was repeated successfully",
+        ),
+    ]
+}
+
 /// `None` if there are no such disks.
 fn could_not_write(slots: &[u8]) -> Option<String> {
     let disks = match slots {
@@ -935,6 +969,49 @@ mod tests {
         // The clients have got the last event already.
         assert_eq!(lock(&interruption).events.last(), 1);
         assert_eq!(finish_now(&interruption), Some(EXIT_FAILED));
+    }
+
+    /// The event cuts off the end of a long message. The reason can be that long, for example if
+    /// several vCPUs have failed.
+    #[test]
+    fn the_losses_come_before_the_reason() {
+        // More than a VM can have.
+        let slots: Vec<u8> = (0..32).collect();
+        let losses = describe_losses(&FailedWrites {
+            waiting: slots.clone(),
+            unknown: slots.clone(),
+            dropped: slots,
+        });
+        let reason = "x".repeat(5000);
+        let interruption = Mutex::<Interruption>::default();
+        let mut shared = lock(&interruption);
+        shared.failed_writes = Some(losses.clone());
+        shared.decide(Outcome::new(
+            EXIT_FAILED,
+            EndReason::Error,
+            Some(reason.clone()),
+        ));
+        let all = losses.map(|loss| format!("data can be lost: {}; ", loss.unwrap()));
+        let message = shared.end_message().unwrap();
+        let rest = message.strip_prefix(&all.concat());
+        assert_eq!(rest, Some(reason.as_str()), "{message}");
+        // The shortest limit of an event, see `api/events.rs`.
+        assert!(all.concat().len() < 1024, "{}", all.concat().len());
+    }
+
+    /// The disks can still work when it is decided, for example after a second signal.
+    #[test]
+    fn the_messages_and_the_event_tell_the_same_losses() {
+        let mut shared = Interruption::default();
+        assert_eq!(shared.failed_writes(), [None, None, None]);
+        shared.failed_writes = Some([None, Some("a loss".into()), None]);
+        let (outcome, text) = shared.terminated();
+        assert!(
+            text.ends_with("\nwarning: data can be lost: a loss"),
+            "{text}"
+        );
+        shared.decide(outcome);
+        assert_eq!(shared.end_message(), Some("data can be lost: a loss"));
     }
 
     /// The product waits as long as the documentation says.

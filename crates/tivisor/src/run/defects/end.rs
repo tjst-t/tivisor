@@ -89,6 +89,8 @@ static BEGINS_PAUSED: AtomicBool = AtomicBool::new(false);
 /// A disk keeps a write that has failed. No guest here can cause one, so only its slot is known.
 static DISK_WAITS: AtomicBool = AtomicBool::new(false);
 static DISK_WAS_RESET: AtomicBool = AtomicBool::new(false);
+/// The same disk tries it again.
+static DISK_TRIES: AtomicBool = AtomicBool::new(false);
 static MAIN_WAITS: AtomicBool = AtomicBool::new(false);
 static MAIN_IS_FIRST: AtomicBool = AtomicBool::new(false);
 
@@ -243,12 +245,16 @@ pub(in crate::run) fn record_timeout() -> Option<Duration> {
 
 /// The disks that have failed, if that is not what the VM tells.
 pub(in crate::run) fn failed_writes() -> Option<FailedWrites> {
-    let [waiting, dropped] =
-        [&DISK_WAITS, &DISK_WAS_RESET].map(|flag| match flag.load(Ordering::SeqCst) {
+    let [waiting, unknown, dropped] =
+        [&DISK_WAITS, &DISK_TRIES, &DISK_WAS_RESET].map(|flag| match flag.load(Ordering::SeqCst) {
             true => vec![2],
             false => vec![],
         });
-    let writes = FailedWrites { waiting, dropped };
+    let writes = FailedWrites {
+        waiting,
+        unknown,
+        dropped,
+    };
     (writes != FailedWrites::default()).then_some(writes)
 }
 
@@ -377,6 +383,7 @@ fn process_that_ends() {
         "BeginsPaused" | "RestoredAndWaits" => Some(&BEGINS_PAUSED),
         "DiskWaits" | "RunningAndDiskWaits" => Some(&DISK_WAITS),
         "DiskWasReset" | "RunningAndDiskWasReset" => Some(&DISK_WAS_RESET),
+        "DiskTries" | "RunningAndDiskTries" => Some(&DISK_TRIES),
         "EndingAndDiskWaits" => {
             STOP_BEFORE_REPORT.store(true, Ordering::SeqCst);
             Some(&DISK_WAITS)
@@ -728,6 +735,10 @@ enum Moment {
     DiskWasReset,
     /// The same, but the VM is not paused, as after a signal.
     RunningAndDiskWasReset,
+    /// The VM is paused. The disk tries such a write again, and does not have the result yet.
+    DiskTries,
+    /// The same, but the VM is not paused.
+    RunningAndDiskTries,
     /// The VM waits for somebody who resumes it for the first time. There is such a disk.
     BeginsPaused,
     /// A vCPU does not answer, so a pause waits for it. There is such a disk.
@@ -817,6 +828,8 @@ impl Moment {
                 | RunningAndDiskWaits
                 | DiskWasReset
                 | RunningAndDiskWasReset
+                | DiskTries
+                | RunningAndDiskTries
                 | BeginsPaused
                 | RestoredAndWaits
                 | Pausing
@@ -853,13 +866,14 @@ enum Step {
     CannotRun,
 }
 use Moment::{
-    BeforeDevicesWithDisk, BeginsPaused, Creating, CreatingAndMainIsFirst, Decided, DiskWaits,
-    DiskWasReset, Ending, EndingAndDiskWaits, EndingAndMainIsFirst, Failed, FailedForASecond,
-    InDevice, InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared, PreparedWithDisk,
-    ResetWithDisk, Resetting, Restored, RestoredAndEnding, RestoredAndFailed, RestoredAndWaits,
-    Resuming, Running, RunningAndDiskWaits, RunningAndDiskWasReset, RunningUntilAsked,
-    RunningWithDisk, SaveHangs, SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk,
-    StoppingForSave, TooLate, TooLateAndMainStops, TurnedOff,
+    BeforeDevicesWithDisk, BeginsPaused, Creating, CreatingAndMainIsFirst, Decided, DiskTries,
+    DiskWaits, DiskWasReset, Ending, EndingAndDiskWaits, EndingAndMainIsFirst, Failed,
+    FailedForASecond, InDevice, InDeviceWithDisk, Paused, PausedWithDisk, Pausing, Prepared,
+    PreparedWithDisk, ResetWithDisk, Resetting, Restored, RestoredAndEnding, RestoredAndFailed,
+    RestoredAndWaits, Resuming, Running, RunningAndDiskTries, RunningAndDiskWaits,
+    RunningAndDiskWasReset, RunningUntilAsked, RunningWithDisk, SaveHangs,
+    SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, StoppingForSave, TooLate,
+    TooLateAndMainStops, TurnedOff,
 };
 use Step::{
     CancelJob, CannotRun, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel,
@@ -1146,6 +1160,39 @@ const CASES: &[Case] = &[
         "main",
         &[BY_API, WRITE_DROPPED],
     ),
+    // Nobody knows whether these writes were successful. The guest does not either.
+    case(
+        RunningAndDiskTries,
+        TurnsOff,
+        &[],
+        0,
+        "main",
+        &[WRITE_UNKNOWN],
+    ),
+    case(
+        RunningAndDiskTries,
+        PanicsVcpu,
+        &[],
+        3,
+        "main",
+        &[FAILED, WRITE_UNKNOWN],
+    ),
+    case(
+        DiskTries,
+        Waits,
+        &[Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM, WRITE_UNKNOWN],
+    ),
+    case(
+        DiskTries,
+        Waits,
+        &[Terminate(PAUSED_AND_ENDING)],
+        0,
+        "main",
+        &[BY_API, WRITE_UNKNOWN],
+    ),
     // The warning has both reasons.
     case(
         DiskWaits,
@@ -1153,7 +1200,24 @@ const CASES: &[Case] = &[
         &[Save("failed"), Terminate(PAUSED_AND_ENDING)],
         5,
         "main",
-        &[NOT_SAVED, BY_API, AFTER_FAILURE],
+        &[NOT_SAVED, BY_API, WRITE_WAITS_AND_AFTER_FAILURE],
+    ),
+    // Only the save is the reason for the exit code.
+    case(
+        DiskTries,
+        Waits,
+        &[Save("failed"), Terminate(PAUSED_AND_ENDING)],
+        5,
+        "main",
+        &[NOT_SAVED, BY_API, AFTER_FAILURE, WRITE_UNKNOWN],
+    ),
+    case(
+        DiskWasReset,
+        Waits,
+        &[Save("failed"), Terminate(PAUSED_AND_ENDING)],
+        5,
+        "main",
+        &[NOT_SAVED, BY_API, AFTER_FAILURE, WRITE_DROPPED],
     ),
     // It has not even begun.
     case(
@@ -1752,8 +1816,12 @@ const IN_SAVE: &str =
 const AFTER_FAILURE: &str = "warning: data can be lost: the last save has failed, ";
 const WRITE_WAITS: &str = "warning: data can be lost: the host could not write to the disk in PCI \
                            slot 2, and the guest still waited for that";
+const WRITE_WAITS_AND_AFTER_FAILURE: &str = "warning: data can be lost: the host could not write to the disk in PCI slot 2, and the guest \
+     still waited for that; the last save has failed, ";
 const WRITE_DROPPED: &str = "warning: data can be lost: the host could not write to the disk in PCI \
                              slot 2, and the guest has reset the disk before the write was repeated successfully";
+const WRITE_UNKNOWN: &str = "warning: data can be lost: the host could not write to the disk in PCI \
+                             slot 2, and it is not known whether another attempt was successful";
 const NOT_SAVED: &str = "warning: the VM was not saved: ";
 const SHORT_WAIT: &str = "test: the patience for the output is 1s";
 const LONG_WAIT: &str = "test: the patience for the output is 10s";
@@ -2189,7 +2257,7 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         // They end by themselves.
         _ if case.steps.is_empty() => {}
         (Resetting, _) | (_, PanicsMainAndStops | RestoredPanicsMainAndStops) => wait_for_mark(),
-        (Paused | PausedWithDisk | DiskWaits | DiskWasReset, _) => {
+        (Paused | PausedWithDisk | DiskWaits | DiskWasReset | DiskTries, _) => {
             wait_for_status(&socket, r#""state":"running""#);
             let reply = ask(&socket, PAUSE).unwrap();
             assert!(reply.contains(r#""state":"paused""#), "{name}: {reply}");
@@ -2505,6 +2573,17 @@ fn check_events(name: &str, case: &Case, replies: &[String], errors: &str) {
         let (message, _) = message.rsplit_once(r#""}]"#).unwrap();
         message
     });
+    // What can be lost comes before everything else, unless it is the reason for the exit code.
+    let mut message = message.unwrap_or_default();
+    for line in [WRITE_WAITS, WRITE_UNKNOWN, WRITE_DROPPED] {
+        let is_reason = case.code == 5 && line == WRITE_WAITS;
+        if case.messages.contains(&line) && !is_reason {
+            let loss = line.strip_prefix("warning: ").unwrap();
+            let rest = message.strip_prefix(loss);
+            let rest = rest.unwrap_or_else(|| panic!("{name}: {loss} is not in {last}"));
+            message = rest.strip_prefix("; ").unwrap_or(rest);
+        }
+    }
     let error = |start| {
         let lines = errors.lines().filter_map(|line| line.split_once(start));
         lines.map(|(_, error)| error).next().unwrap()
@@ -2518,13 +2597,13 @@ fn check_events(name: &str, case: &Case, replies: &[String], errors: &str) {
         5 => Some(error(LOSS)),
         // The rest is a backtrace, or the thread stops before it.
         _ => {
-            let message = message.unwrap();
+            assert_ne!(message, "", "{name}: {last}");
             let is_known = errors.contains(message) || message == "the main thread panicked";
             assert!(is_known, "{name}: {last}");
             Some(message)
         }
     };
-    assert_eq!(message, expected, "{name}");
+    assert_eq!(message, expected.unwrap_or_default(), "{name}: {last}");
     // Only the last reply is not followed by another one.
     assert_eq!(
         count(r#""continues":true"#),

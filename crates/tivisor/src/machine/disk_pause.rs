@@ -26,11 +26,14 @@ pub(super) fn connect(shared: Weak<Shared>, control: &mut Control) {
 }
 
 /// The PCI slots of the disks that could not write what the guest wanted. The guest has never got a
-/// result for these writes. One write is never in both lists, but a disk can be.
+/// result for these writes. One write is never in two lists, but a disk can be.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FailedWrites {
     /// The disk keeps the writes, and they are lost with the VM.
     pub waiting: Vec<u8>,
+    /// The disk tries the writes again, and does not have all the results yet. Nobody knows what it
+    /// has written.
+    pub unknown: Vec<u8>,
     /// The writes are lost, because the guest has reset the disk before they were repeated
     /// successfully. It can have written the same again after that, but only the guest knows this. A
     /// reset of the VM begins a new list.
@@ -53,8 +56,7 @@ impl State {
     pub(super) fn failed_writes(&self) -> FailedWrites {
         let progress = self.progress.as_ref();
         progress.map_or_else(FailedWrites::default, |progress| {
-            let (waiting, dropped) = progress.disks.slots_and_dropped();
-            FailedWrites { waiting, dropped }
+            progress.disks.failed_writes()
         })
     }
 

@@ -17,6 +17,7 @@ use super::super::{DiskError, DiskOptions, WriteErrors};
 use super::*;
 use crate::devices::Health;
 use crate::host_work::{HostWork, WaitCause};
+use crate::machine::FailedWrites;
 use crate::pci::PciFunction as _;
 use crate::virtqueue::Random;
 
@@ -1419,7 +1420,11 @@ fn a_reset_ends_the_wait_for_the_operator() {
     });
     let (machine, mut devices) = machine(&[&disk]);
     let device = machine.first();
-    let pausing = || machine.pausing.slots_and_dropped();
+    let pausing = || {
+        let writes = machine.pausing.failed_writes();
+        assert_eq!(writes.unknown, []);
+        (writes.waiting, writes.dropped)
+    };
     let for_facts = devices.clone();
     // What the list of the reasons against a save gets.
     let failed_io = || {
@@ -1458,10 +1463,17 @@ fn a_reset_ends_the_wait_for_the_operator() {
     assert_eq!(pausing(), (vec![], vec![SLOT]));
     assert_eq!(failed_io(), None);
     assert_eq!(health(), Health::Works);
-    host.lock().full = false;
     let writes = host.calls().len();
     assert_eq!(writes, 2);
+    // The disk has forgotten the old write: when the new one works, nothing is missing.
     let mut driver = Driver::new(device, FLUSH_FEATURE);
+    driver.send(1, WRITE, 0, &[1; 512]);
+    wait_until("another failure", || pausing().0 == [SLOT]);
+    host.lock().full = false;
+    machine.functions[0].retry_failed_io();
+    assert_eq!(driver.wait(), (1, OK, 1));
+    wait_until("the result", || !machine.pausing.is_trying());
+    host.calls();
     driver.receive(0, READ, 0, 512);
     assert_eq!(driver.result(), (OK, 513));
     // A reset without failed requests loses nothing, and the disk that works now does not change
@@ -1478,7 +1490,12 @@ fn a_reset_never_shows_a_write_as_waiting_and_lost() {
     let is_over = std::sync::atomic::AtomicBool::new(false);
     let see = |pausing: &PausingDisks| {
         while !is_over.load(Ordering::SeqCst) {
-            let (waiting, dropped) = pausing.slots_and_dropped();
+            let FailedWrites {
+                waiting,
+                unknown,
+                dropped,
+            } = pausing.failed_writes();
+            assert_eq!(unknown, []);
             // In neither, nobody would learn that it is lost.
             assert_ne!(waiting.is_empty(), dropped.is_empty(), "{waiting:?}");
         }
@@ -1502,7 +1519,57 @@ fn a_reset_never_shows_a_write_as_waiting_and_lost() {
             drop(over);
             seen.join().unwrap();
         });
-        assert_eq!(machine.pausing.slots_and_dropped(), (vec![], vec![SLOT]));
+        let expected = FailedWrites {
+            dropped: vec![SLOT],
+            ..FailedWrites::default()
+        };
+        assert_eq!(machine.pausing.failed_writes(), expected);
+    }
+}
+
+/// The same when another attempt begins: the result is not known then.
+#[test]
+fn another_attempt_always_shows_the_write() {
+    let host = FakeHost::new(DIRECT);
+    for by_disk in [false, true].repeat(15) {
+        let disk = host.disk(DiskOptions {
+            write_errors: WriteErrors::Pause,
+            ..DiskOptions::default()
+        });
+        let (machine, _) = machine(&[&disk]);
+        let _unblock = unblock_at_the_end(&host);
+        host.lock().full = true;
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        driver.send(0, WRITE, 0, &[1; 512]);
+        wait_until("the failure", || !machine.pausing.slots().is_empty());
+        host.lock().full = false;
+        host.block_only(|call| matches!(call, Call::Write(..)));
+        let is_over = std::sync::atomic::AtomicBool::new(false);
+        let has_begun = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let seen = scope.spawn(|| {
+                has_begun.store(true, Ordering::SeqCst);
+                while !is_over.load(Ordering::SeqCst) {
+                    let writes = machine.pausing.failed_writes();
+                    assert_ne!(writes.waiting.is_empty(), writes.unknown.is_empty());
+                    assert_eq!(writes.dropped, []);
+                }
+            });
+            // Also if the assertion fails.
+            let over = OnDrop(|| is_over.store(true, Ordering::SeqCst));
+            wait_until("the other thread", || has_begun.load(Ordering::SeqCst));
+            if by_disk {
+                assert!(disk.retry());
+            } else {
+                machine.functions[0].retry_failed_io();
+            }
+            drop(over);
+            seen.join().unwrap();
+        });
+        assert_eq!(machine.pausing.failed_writes().unknown, [SLOT]);
+        host.unblock();
+        assert_eq!(driver.wait(), (0, OK, 1));
+        assert_eq!(machine.pausing.failed_writes(), FailedWrites::default());
     }
 }
 
@@ -1590,14 +1657,16 @@ fn another_attempt_ends_with_every_kind_of_result() {
                 medium.errors.push_back(error);
             }
             machine.functions[0].retry_failed_io();
-            assert!(machine.pausing.is_trying());
+            // Nobody asks for the others.
+            let is_trying = write_errors == WriteErrors::Pause;
+            assert_eq!(machine.pausing.is_trying(), is_trying);
             host.unblock();
             assert_eq!(driver.wait().1, status);
             let case = format!("{write_errors:?} {features} {error:?}");
             assert!(!machine.pausing.is_trying(), "{case}");
             machine.first().reset();
-            let lists = machine.pausing.slots_and_dropped();
-            assert_eq!(lists, (vec![], vec![]), "{case}");
+            let lists = machine.pausing.failed_writes();
+            assert_eq!(lists, FailedWrites::default(), "{case}");
         }
     }
 }
@@ -1637,18 +1706,22 @@ fn a_reset_during_another_attempt_can_lose_writes() {
         wait_until("the failure", || disk.is_waiting());
         host.block_only(|call| !matches!(call, Call::Read(..)));
         host.lock().full = false;
-        // As the machine does it, and not as `Disk::retry`.
+        // As the machine does it.
         machine.functions[0].retry_failed_io();
         wait_until("the next attempt", || host.lock().blocked == 1);
         // This one works, but says nothing about the other one.
         driver.receive(1, READ, 0, 512);
         assert_eq!(driver.wait(), (1, OK, 513));
         assert_eq!(machine.pausing.slots(), []);
-        assert!(machine.pausing.is_trying());
+        let expected = match write_errors {
+            WriteErrors::Pause => vec![SLOT],
+            _ => vec![],
+        };
+        assert_eq!(machine.pausing.failed_writes().unknown, expected);
         std::thread::scope(|scope| {
             let reset = scope.spawn(|| machine.first().reset());
             device.wait_for_reset_during_io();
-            assert_eq!(machine.pausing.slots_and_dropped().1, []);
+            assert_eq!(machine.pausing.failed_writes().dropped, []);
             host.unblock();
             reset.join().unwrap();
         });
@@ -1658,7 +1731,7 @@ fn a_reset_during_another_attempt_can_lose_writes() {
             WriteErrors::Pause if is_lost => vec![SLOT],
             _ => vec![],
         };
-        assert_eq!(machine.pausing.slots_and_dropped().1, expected);
+        assert_eq!(machine.pausing.failed_writes().dropped, expected);
         assert!(!machine.pausing.is_trying());
         if !is_long {
             assert_eq!(host.content()[..4096], [0; 4096]);
@@ -1668,7 +1741,7 @@ fn a_reset_during_another_attempt_can_lose_writes() {
         driver.receive(0, READ, 0, 512);
         assert_eq!(driver.result(), (OK, 513));
         device.reset();
-        assert_eq!(machine.pausing.slots_and_dropped().1, expected);
+        assert_eq!(machine.pausing.failed_writes().dropped, expected);
     }
 }
 

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::machine::FailedWrites;
+
 /// Counts slow operations of the host kernel, for which there is a limit (D-28): adding
 /// or removing an ioeventfd, an irqfd or a memory region, for example.
 ///
@@ -281,12 +283,15 @@ impl PausingDisks {
         lock(&self.0).slots.iter().copied().collect()
     }
 
-    /// The same, and the slots of those that have lost failed requests in a reset of the disk. Both
-    /// are of one moment, so that a request is never in both.
-    pub(crate) fn slots_and_dropped(&self) -> (Vec<u8>, Vec<u8>) {
+    /// All lists of one moment, so that a request is never in two of them, and never in none.
+    pub(crate) fn failed_writes(&self) -> FailedWrites {
         let pausing = lock(&self.0);
         let list = |slots: &BTreeSet<u8>| slots.iter().copied().collect();
-        (list(&pausing.slots), list(&pausing.dropped))
+        FailedWrites {
+            waiting: list(&pausing.slots),
+            unknown: list(&pausing.trying),
+            dropped: list(&pausing.dropped),
+        }
     }
 
     /// Whether a disk tries failed requests again, and does not know yet whether all of that works.
@@ -433,16 +438,22 @@ impl FailureReporter {
     pub(crate) fn disk_lost_requests(&self) {
         let mut pausing = lock(&self.pausing.0);
         pausing.slots.remove(&self.slot);
+        pausing.trying.remove(&self.slot);
         pausing.dropped.insert(self.slot);
     }
 
     /// As [`Self::disk_continues`], because the failed requests are tried again.
     pub(crate) fn disk_tries_again(&self) {
-        lock(&self.pausing.0).trying.insert(self.slot);
+        let mut pausing = lock(&self.pausing.0);
+        // Not for a disk that does not pause the VM.
+        if pausing.slots.remove(&self.slot) {
+            pausing.trying.insert(self.slot);
+        }
+        drop(pausing);
         self.disk_continues();
     }
 
-    /// All requests that had failed have a result, or the guest does not wait for them any more.
+    /// All requests that had failed have a result.
     pub(crate) fn disk_works(&self) {
         lock(&self.pausing.0).trying.remove(&self.slot);
     }

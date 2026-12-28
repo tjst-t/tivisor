@@ -179,9 +179,10 @@ method Pause(timeout_ms: ?int, request_id: ?string, instance: ?string) -> (summa
 # Removes these reasons, by default operator, and lets the VM run if none is left. Also starts a
 # VM in the state prepared.
 # disk_error: only with --write-errors pause. The disks try the writes again that have failed. The reply
-# waits up to a second, until each disk has done something. If a write has failed again by then, the
-# summary of the reply has the state paused and this reason. A later failure is only in the events and
-# in GetStatus.
+# waits up to a second for the results of all these writes. If it is known that a write has failed
+# again, the reply waits until the VM is paused, also if that takes longer (up to timeout_ms). Its
+# summary then has the state paused and this reason. A later failure is only in the events and in
+# GetStatus.
 method Resume(reasons: ?[]string, timeout_ms: ?int, request_id: ?string, instance: ?string) -> (summary: Summary)
 
 # Does not wait for the guest.

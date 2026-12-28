@@ -708,16 +708,57 @@ fn what_fails_after_the_decision_does_not_count() {
     disks[0].reset();
     disks[1].fail();
     drop(disks);
-    let lists = |handle: &MachineHandle| {
-        (
-            handle.failed_writes().waiting,
-            handle.failed_writes().dropped,
-        )
+    let expected = FailedWrites {
+        waiting: vec![7],
+        ..FailedWrites::default()
     };
-    assert_eq!(lists(&guest.handle), (vec![7], vec![]));
+    assert_eq!(guest.handle.failed_writes(), expected);
     drop(held);
     assert_requested(&guest.result);
-    assert_eq!(lists(&guest.handle), (vec![7], vec![]));
+    assert_eq!(guest.handle.failed_writes(), expected);
+
+    // Also if nothing had failed.
+    let guest = Guest::start();
+    assert!(!guest.handle.cancel_operations());
+    let held = guest.hold();
+    assert!(guest.handle.end());
+    guest.disk(0).fail();
+    assert_eq!(guest.handle.failed_writes(), FailedWrites::default());
+    drop(held);
+    assert_requested(&guest.result);
+    assert_eq!(guest.handle.failed_writes(), FailedWrites::default());
+}
+
+/// Whoever ends the VM while a disk tries its failed writes again cannot know whether they are written.
+#[test]
+fn an_end_during_another_attempt_tells_that_the_result_is_not_known() {
+    let unknown = |slots| FailedWrites {
+        unknown: slots,
+        ..FailedWrites::default()
+    };
+    for is_asked in [true, false] {
+        let guest = Guest::start();
+        assert!(!guest.handle.cancel_operations());
+        let held = guest.hold();
+        let disk = guest.disk(0);
+        disk.fail();
+        assert_eq!(guest.handle.failed_writes().waiting, [7]);
+        let reporter = disk.reporter.get().unwrap();
+        reporter.disk_tries_again();
+        assert_eq!(guest.handle.failed_writes(), unknown(vec![7]));
+        if is_asked {
+            assert!(guest.handle.end());
+            // The result comes too late.
+            reporter.disk_works();
+        } else {
+            guest.choice.power_off.store(true, SeqCst);
+        }
+        drop(disk);
+        drop(held);
+        let end = guest.result.recv_timeout(TIMEOUT).unwrap();
+        assert!(end.is_ok(), "{end:?}");
+        assert_eq!(guest.handle.failed_writes(), unknown(vec![7]));
+    }
 }
 
 /// All of it at once. Whatever has happened, the operator can always let the VM continue.
