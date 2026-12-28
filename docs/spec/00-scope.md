@@ -15,7 +15,7 @@ TiVisor（x86 の IaaS 向け VMM）の、製品全体で必要になる機能�
 | 3 | 装置の土台とストレージ、ネットワーク | PCI Express、MSI-X、virtio、ホットプラグの仕様書と設計案が完成（[04-devices](04-devices/README.md)）。実機で確かめた結果は、設計案の 5 章にある。AHCI、NVMe、CD-ROM は第 4 回で調べる |
 | 4 | 画面と操作、ゲストとの連携 | 未着手 |
 | 5 | 管理、隔離、移行、更新 | 管理 API の設計案の初版（[design.md](02-management-api/design.md)）と、1 台の VMM の API の設計（[02-vmm-socket.md](02-management-api/02-vmm-socket.md)）、[プロセスの隔離](05-isolation/README.md)の設計案あり。解析は未着手 |
-| 6 | デバイスの直接割り当てと機密 VM | 未着手 |
+| 6 | デバイスの直接割り当てと機密 VM | 直接割り当ては、仕様と設計案あり（[06-device-assignment](06-device-assignment/README.md)。提案で、実際の装置では確かめていない）。解析は行わず、公開文書だけから書いた。入れ子の仮想化と機密 VM は未着手 |
 
 ## 2. 機能の一覧
 
