@@ -7,6 +7,8 @@
 //! The image is untrusted. It only runs as code of the guest, and nothing here looks at it except
 //! for its size (`crate::vm::check_firmware`).
 
+pub mod info;
+
 use std::sync::Arc;
 
 use crate::acpi;

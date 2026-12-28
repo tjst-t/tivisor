@@ -177,6 +177,15 @@ impl Running {
         }
     }
 
+    /// Waits until the guest has had CPUs for so long, or has nothing to do.
+    pub fn run_for(&self, time: Duration) {
+        let threads = vcpus();
+        let mut patience = Patience::new(&threads, time);
+        while !patience.is_over(&threads) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// The events until now that are about BARs without a usable address.
     pub fn bar_events(&self) -> Vec<Event> {
         let events = self.events.lock().unwrap();

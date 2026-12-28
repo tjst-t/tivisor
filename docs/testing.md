@@ -11,7 +11,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` | Format, warnings, and the links in the documentation of the code | 1 minute | |
 | `scripts/build-release.sh --test` | Builds the archive, and runs the normal tests with its program | 10 minutes | |
 | `cargo test` | The same tests with the checks of a debug build, for example for forbidden system calls | 10 minutes | |
-| `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 2 hours | 16 GiB of memory |
+| `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 2 hours | 16 GiB of memory, and `scripts/build-firmware.sh variables` |
 | `TEST_AS_ROOT=1 TEST_NAME=tests::power_loss::stored_variables_survive_a_loss_of_power scripts/test-on-kernel.sh 6.12` | The files with UEFI variables after a simulated loss of power. No VM uses them yet | 10 minutes | Nested virtualization, QEMU |
 | `scripts/tap-tests.sh` | Network interfaces of the host | some minutes | User namespaces, or `sudo` |
 | `scripts/varlink-tests.sh` | The management API with `varlinkctl` | 1 minute | systemd 255 |
@@ -52,6 +52,12 @@ Some tests take minutes, so `cargo test` shows them as ignored. This runs all of
 scripts/long-tests.sh          # needs 16 GiB of available memory, and 4 GiB in /tmp
 scripts/long-tests.sh clock    # only one part, here the long tests in tests/clock.rs
 scripts/long-tests.sh variables    # the store of the UEFI variables and the messages for it, about 5 minutes
+```
+
+The step `uefi` also needs the second image of the firmware, which no VM can use yet:
+
+```sh
+scripts/build-firmware.sh variables    # some minutes
 ```
 
 The tests with a real tap interface are separate, because they need the permission to create one:

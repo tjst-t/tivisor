@@ -209,11 +209,14 @@ cp -r docs examples "$image$root/"
 # From scripts/build-firmware.sh. Without it, the tests that need it fail and say so.
 [ ! -f .tmp/firmware/OVMF.fd ] || {
     mkdir "$image$root/.tmp/firmware"
-    cp .tmp/firmware/OVMF.fd "$image$root/.tmp/firmware/"
+    for file in OVMF.fd OVMF.fd.info OVMF-variables.fd OVMF-variables.fd.info; do
+        [ ! -f ".tmp/firmware/$file" ] || cp ".tmp/firmware/$file" "$image$root/.tmp/firmware/"
+    done
 }
-# The last lines are for the script for systemd.
+# `sha256sum` is for the script that builds the firmware. The last lines are for that for systemd.
 for program in sh cp mktemp sleep stty true timeout mke2fs setpriv \
-    cat chmod chown cmp date flock grep id install ln ls mkdir mv readlink rm rmdir sed stat sync touch; do
+    cat chmod chown cmp date flock grep id install ln ls mkdir mv readlink rm rmdir sed \
+    sha256sum stat sync touch; do
     # Not `command -v`, because some of them are also part of the shell.
     path=$(busybox which "$program") || fail "there is no $program"
     add "$path"

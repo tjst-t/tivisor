@@ -10,6 +10,10 @@ scripts/build-firmware.sh      # downloads about 120 MB, builds for some minutes
 
 The script lists missing tools, and warns if the result is not the image that was tested. Its comments explain the options. The image has `SECURE_BOOT_ENABLE`, but **this does not protect a VM with Secure Boot**: the image contains no keys, so it also starts programs without a signature. This project does not distribute the image or the source. EDK II has the license BSD-2-Clause-Patent, and the image also contains software with other licenses, such as OpenSSL (Apache-2.0). If you give the image to others, you must include the licenses of all these parts. They are in the source of EDK II and of its submodules.
 
+Next to the image, the script writes `OVMF.fd.info`, which says how the image was built, and its SHA-256. TiVisor does not read this file yet. A later version will use it to notice that the wrong image was chosen, so copy both files together. **It does not protect the image:** the file has no signature, and whoever can change the image can change this file too. If others can write to the directory of the image, they can change what your VMs start.
+
+`scripts/build-firmware.sh variables` builds another image, `OVMF-variables.fd`, for a later version that keeps the UEFI variables. **Do not use it yet:** the VM would show nothing, and use one CPU all the time until you end it.
+
 This example starts a cloud image that was converted to a raw disk (`qemu-img convert -O raw`):
 
 ```sh

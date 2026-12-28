@@ -1,10 +1,16 @@
 #!/bin/sh
 # Builds the UEFI firmware (OVMF, a part of EDK II) for the VMs, from the official source.
-# The result is .tmp/firmware/OVMF.fd. It is not part of the repository, and neither is the source.
-# If the image of this version of the script is already there, nothing happens. To build it again,
+# The result is in .tmp/firmware. It is not part of the repository, and neither is the source.
+# If the image of this version of the script is already there, nothing is built. To build it again,
 # delete it.
 #
-#   scripts/build-firmware.sh
+#   scripts/build-firmware.sh             OVMF.fd, the firmware for `tivisor run --firmware`
+#   scripts/build-firmware.sh variables   OVMF-variables.fd, which keeps the UEFI variables outside
+#                                         of the guest. No version of TiVisor can start it yet
+#
+# Next to each image, a file with the same name and .info at the end tells its kind, the version of
+# the source, the options and the SHA-256 (06-variable-service.md, 10.1). It is there to notice a
+# wrong image. It has no signature, so it does not show whether somebody has changed the image.
 #
 # The first run downloads about 120 MB from github.com to .tmp/firmware-source, and compares the
 # source and its submodules with their commit IDs. A build takes some minutes, and 1.5 GB in
@@ -22,8 +28,18 @@
 set -eu
 unset CDPATH
 
+case $# in
+0) kind=plain ;;
+*) kind=$* ;;
+esac
+[ $# -eq 0 ] || [ "$kind" = variables ] || {
+    echo "error: the only possible argument is: variables" >&2
+    exit 1
+}
+
 # The release edk2-stable202611. If you change it, the calculation of the PCI windows for the
-# firmware (S-F4 in docs/spec/03-firmware-boot/01-behavior.md) must be verified again.
+# firmware (S-F4 in docs/spec/03-firmware-boot/01-behavior.md) must be verified again. TiVisor has a
+# list of the versions and options that were tested with variables: crates/tivisor/src/firmware/info.rs
 commit=556dcfb466e9f05affeaff881d738807f8156d3c
 url=https://github.com/tianocore/edk2
 # The options of the build.
@@ -38,11 +54,10 @@ url=https://github.com/tianocore/edk2
 #   and of GRUB are then unreadable on most terminals.
 # QEMU_PV_VARS, for variables outside of the guest, and TPM2_ENABLE are off, which is the default,
 # because TiVisor does not have these devices yet. The firmware would stop without the first one.
+# They are only on in the image for these variables, see below.
 options="-D SECURE_BOOT_ENABLE=TRUE -D NETWORK_ISCSI_ENABLE=FALSE \
     --pcd gEfiMdeModulePkgTokenSpaceGuid.PcdConOutColumn=80 \
     --pcd gEfiMdeModulePkgTokenSpaceGuid.PcdConOutRow=25"
-size=4194304
-
 # The result with these tools. After every change that can change the image, also in the commands
 # below, set the new one: `record` uses it to notice images of older versions of this script.
 expected=9845251ca7f2418f3162b6e4d5885e17214c364669ce13d663ef92476bb583a9
@@ -53,13 +68,23 @@ GNU objcopy (GNU Binutils for Ubuntu) 2.42
 NASM version 2.16.01
 ASL+ Optimizing Compiler/Disassembler version 20230628
 Python 3.12.3"
+name=OVMF
+if [ "$kind" = variables ]; then
+    # What S-F1 says. The variables need QEMU_PV_VARS. The support for a TPM 2.0 is there because a
+    # later change of the image would change the measurements of the boot. TiVisor has no TPM yet.
+    # SMM_REQUIRE would override QEMU_PV_VARS.
+    options="$options -D QEMU_PV_VARS=TRUE -D TPM2_ENABLE=TRUE -D TPM1_ENABLE=FALSE \
+        -D SMM_REQUIRE=FALSE -D STANDALONE_MM_ENABLE=FALSE"
+    expected=b439654cc6a51c637b84eb72345c5b94397d73bbfd7643f422fe4eaed96bc66d
+    name=OVMF-variables
+fi
+size=4194304
 
 fail() {
     echo "error: $*" >&2
     exit 1
 }
 
-[ $# -eq 0 ] || fail "this script has no arguments"
 missing=
 for tool in bash env flock g++ gcc git iasl ld make nasm objcopy python3 sha256sum; do
     command -v "$tool" >/dev/null || missing="$missing $tool"
@@ -81,6 +106,13 @@ echo "$tools"
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 target=$root/.tmp/firmware
+image=$target/$name.fd
+info=$image.info
+# The first image had these names before there was a second one.
+case $kind in
+plain) built=$target/built log=$target/build.log ;;
+*) built=$target/built-$kind log=$target/build-$kind.log ;;
+esac
 store=$root/.tmp/firmware-source
 build=/var/tmp/tivisor-firmware
 jobs=${JOBS:-$(nproc)}
@@ -115,15 +147,35 @@ record() {
     echo "$commit"
     echo "$options"
     echo "$expected"
-    sha256sum <"$target/OVMF.fd"
+    sha256sum <"$image"
 }
-if is_expected "$target/OVMF.fd" ||
-    { [ -f "$target/OVMF.fd" ] && [ "$(record)" = "$(cat "$target/built" 2>/dev/null)" ]; }; then
-    echo "already present: $target/OVMF.fd"
+# Prints the information about an image. Only for one that is known to be from this source and these
+# options. crates/tivisor/src/firmware/info.rs reads it.
+# Arguments: the file with the image.
+describe() {
+    hash=$(sha256sum <"$1") || return
+    echo "tivisor-firmware-info 1"
+    echo "kind $kind"
+    echo "edk2 $commit"
+    # shellcheck disable=SC2086 # leaves one space between the options
+    echo options $options
+    echo "sha256 ${hash%% *}"
+}
+if is_expected "$image" ||
+    { [ -f "$image" ] && [ "$(record)" = "$(cat "$built" 2>/dev/null)" ]; }; then
+    # An image can be copied without the information.
+    [ "$(describe "$image")" = "$(cat "$info" 2>/dev/null)" ] || {
+        describe "$image" >"$target/partial-info"
+        mv "$target/partial-info" "$info"
+    }
+    echo "already present: $image"
     exit
 fi
-# If this build fails, the tests must not use an image from an older version of this script.
-rm -f "$target/OVMF.fd"
+# If this build fails, the tests must not use an image from an older version of this script. The
+# information is always the first to go and the last to come, so whenever the script stops, it does
+# not stand next to another image.
+rm -f "$info"
+rm -f "$image"
 trap clean EXIT
 trap 'exit 130' INT
 
@@ -174,7 +226,7 @@ echo "$modules" | while read -r id path; do
     extract "$id" "$build/edk2/$path"
 done
 
-echo "Building in $build with $jobs jobs, see $target/build.log"
+echo "Building in $build with $jobs jobs, see $log"
 # Without the environment of the user, because the build uses many variables. `edksetup.sh` would
 # take arguments of this shell as its own, so there are none.
 # shellcheck disable=SC2016 # for the other shell
@@ -182,21 +234,23 @@ env -i PATH="$PATH" HOME="$build/home" LC_ALL=C jobs="$jobs" options="$options" 
     bash -c '
         cd "$0" && . ./edksetup.sh && make -C BaseTools -j "$jobs" &&
             build -a X64 -t GCC -b RELEASE -p OvmfPkg/OvmfPkgX64.dsc -n "$jobs" $options
-    ' "$build/edk2" </dev/null >"$target/build.log" 2>&1 || {
-    tail -n 30 "$target/build.log" >&2
-    fail "the build failed, see $target/build.log"
+    ' "$build/edk2" </dev/null >"$log" 2>&1 || {
+    tail -n 30 "$log" >&2
+    fail "the build failed, see $log"
 }
-image=$build/edk2/Build/OvmfX64/RELEASE_GCC/FV/OVMF.fd
-[ "$(stat -c %s "$image")" -eq "$size" ] || fail "the image does not have $size bytes"
-cp "$image" "$target/partial"
-mv "$target/partial" "$target/OVMF.fd"
-record >"$target/built"
+result=$build/edk2/Build/OvmfX64/RELEASE_GCC/FV/OVMF.fd
+[ "$(stat -c %s "$result")" -eq "$size" ] || fail "the image does not have $size bytes"
+cp "$result" "$target/partial"
+describe "$target/partial" >"$target/partial-info"
+mv "$target/partial" "$image"
+mv "$target/partial-info" "$info"
+record >"$built"
 
-echo "built: $target/OVMF.fd"
-sha256sum "$target/OVMF.fd" | cut -d ' ' -f 1
+echo "built: $image"
+sha256sum "$image" | cut -d ' ' -f 1
 # Only a warning, also with the same versions, because the list of the tools is not complete. The
 # source was checked before.
-is_expected "$target/OVMF.fd" || {
+is_expected "$image" || {
     echo "warning: you can use this image, but it is not identical to the one that was tested:"
     echo "$expected"
     if [ "$tools" = "$expected_tools" ]; then

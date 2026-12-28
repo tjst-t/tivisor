@@ -877,3 +877,44 @@ fn fifty_starts_report_no_bar() {
         guest.end();
     }
 }
+
+/// The image for a VM with a store for UEFI variables. The information that the script writes fits,
+/// and it matters: without the device for the variables, this firmware stands still and says nothing.
+#[test]
+#[ignore = "needs another image"]
+fn firmware_with_variables_does_not_start_without_their_device() {
+    use tivisor::firmware::info::{self, Kind, Problem};
+
+    let _alone = alone();
+    let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.tmp/firmware");
+    let read = |name: &str| {
+        let hint = "run `scripts/build-firmware.sh variables` and `scripts/build-firmware.sh`";
+        std::fs::read(format!("{directory}/{name}"))
+            .unwrap_or_else(|e| panic!("{name}: {e}; {hint}"))
+    };
+    let image = read("OVMF-variables.fd");
+    let about_it = read("OVMF-variables.fd.info");
+    let other = firmware();
+    let about_other = read("OVMF.fd.info");
+
+    let result = info::check_with_variables(&image, Some(&about_it));
+    assert_eq!(result.unwrap().kind(), Kind::Variables);
+    let result = info::check_without_variables(&image, Some(&about_it));
+    assert_eq!(result, Err(Problem::WrongKind(Kind::Variables)));
+    let result = info::check_without_variables(&other, Some(&about_other));
+    assert_eq!(result, Ok(None));
+    let result = info::check_with_variables(&other, Some(&about_other));
+    assert_eq!(result, Err(Problem::WrongKind(Kind::Plain)));
+    let result = info::check_with_variables(&other, Some(&about_it));
+    assert_eq!(result, Err(Problem::OtherImage));
+
+    // The other image needs about a second until it has tried the disk.
+    let guest = Running::new(config(other, 1, 256 * MIB), create);
+    guest.wait_for(NO_BOOT_OPTION, 1);
+    guest.end();
+    let guest = Running::new(config(image, 1, 256 * MIB), create);
+    guest.run_for(Duration::from_secs(20));
+    assert_eq!(guest.output.text(), "");
+    assert!(guest.handle.result().is_none());
+    guest.end();
+}

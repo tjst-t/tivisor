@@ -8,10 +8,11 @@
 #
 # The end shows the exit code and the time of each step, and in how many lines its tests say that they
 # could not decide something ("no verdict"). The exit code is 1 if any step failed, but not for these.
-# They need what `cargo test` needs, and also 16 GiB of available memory and 4 GiB in $TMPDIR
-# or /tmp. The tests that only measure are not included, see tests/common/measure.rs. Those that
-# need a tap are in `scripts/tap-tests.sh`, those with varlinkctl in
-# `scripts/varlink-tests.sh`, and the one with the headers of Linux in `scripts/uapi-tests.sh`.
+# They need what `cargo test` needs, and also the image of `scripts/build-firmware.sh variables`,
+# 16 GiB of available memory, and 4 GiB in $TMPDIR or /tmp. The tests that only measure are not
+# included, see tests/common/measure.rs. Those that need a tap are in `scripts/tap-tests.sh`, those
+# with varlinkctl in `scripts/varlink-tests.sh`, and the one with the headers of Linux in
+# `scripts/uapi-tests.sh`.
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
