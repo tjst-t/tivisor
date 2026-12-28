@@ -270,16 +270,20 @@ In `vm.conf`, remove the `#` before `Environment="TIVISOR_OWNERSHIP=` and `ReadW
 
 The record sometimes refuses a saved VM that still fits to its disks. It can then continue once without the record. **But nothing protects it then: if a disk is not exactly as it was after the save, the guest destroys its file systems.** Only do this if one of the two cases below is true, and everything that both need. In every other case, or if you are not sure, give the saved VM up with `start-from-disk`. To give it up after the machine ID has changed, first create [a new record](#a-new-record), which `continue` does not accept. **If the VM may run on another host, do neither before you have made sure that it does not.**
 
-**First copy all disks that the VM can write to.** Only this helps if you are wrong. The copies need a directory that only root can open. This copies `disk.raw`: in the second command, add the paths of the other disks after it. If `df -h /var/lib/tivisor` does not show enough space, use a directory on another file system: a full one also stops your other VMs. You can go on without copies if there is no space at all, but then a mistake destroys the disks for good.
+**First copy all disks that the VM can write to.** Only this helps if you are wrong. The copies need a directory that only root can open. This copies `disk.raw`: in the second command, add the paths of the other disks after it. If two have the same name, copy the second one with a `cp` line of its own to another name, and note its path. If `df -h /var/lib/tivisor` does not show enough space, use a directory on another file system: a full one also stops your other VMs. You can go on without copies if there is no space at all, but then a mistake destroys the disks for good.
 
 ```sh
 sudo mkdir -m 700 /var/lib/tivisor/copies-vm1.part &&
-    sudo cp --sparse=always /var/lib/tivisor/vm1/disk.raw /var/lib/tivisor/copies-vm1.part/ &&
+    sudo cp -P --sparse=always /var/lib/tivisor/vm1/disk.raw /var/lib/tivisor/copies-vm1.part/ &&
+    sudo find /var/lib/tivisor/copies-vm1.part -type l -ls -exec false {} + &&
     sudo sync -f /var/lib/tivisor/copies-vm1.part &&
-    sudo mv --backup=numbered -T /var/lib/tivisor/copies-vm1.part /var/lib/tivisor/copies-vm1
+    sudo mv --backup=numbered -T /var/lib/tivisor/copies-vm1.part /var/lib/tivisor/copies-vm1 &&
+    sudo sync /var/lib/tivisor
 ```
 
-The copies are complete when `copies-vm1.part` has become `copies-vm1`. After an error or an interruption, make sure that `cp` has ended, delete `copies-vm1.part`, and begin again. If there was a `copies-vm1` from an earlier time, it is `copies-vm1.~1~` afterwards. Do not use it. Do not copy again after the VM has run, because those copies can already be damaged.
+The copies are complete when `copies-vm1.part` has become `copies-vm1`. After an error or an interruption, make sure that `cp` has ended, delete `copies-vm1.part`, and begin again. If there was a `copies-vm1` from an earlier time, it is `copies-vm1.~1~` afterwards, or `.~2~` and so on. Do not use it. Do not copy again after the VM has run, because those copies can already be damaged.
+
+If a disk is a link, this stops and shows where the link leads. A guest that has taken over `tivisor` can make one to a secret file of the host. Only if you have made the link yourself, or it is in `/dev/disk`, begin again with the path that `realpath` shows for it. The copy then belongs to that path, also when you put it back.
 
 Then look at what has happened since the save:
 
@@ -316,18 +320,19 @@ Then:
 
 **The VM has no record now, whatever the result is.** `tivisor-vm` reminds you of this after each success, and with `status`. When the VM is stopped the next time, and not saved, create a new record as [above](#ownership-record). Also do this if you have given the saved VM up.
 
-If the guest finds errors in its file systems, [stop it](#stop), and replace **all** disks by the copies from before. Check with `sudo ls -l --time-style=full-iso /var/lib/tivisor/copies-vm1` that you made them this time: older ones do not have the last data of the guest. Do this for each disk file, with its name everywhere instead of `disk.raw`. It needs the space for another copy, because the old file stays as `disk.raw.~1~`. If there is not enough, first move the old file to another file system:
+If the guest finds errors in its file systems, [stop it](#stop), and replace **all** disks by the copies from before. Check with `sudo ls -l --time-style=full-iso /var/lib/tivisor/copies-vm1` that you made them this time: older ones do not have the last data of the guest. Do this for each disk file, with its name everywhere instead of `disk.raw`. It needs the space for another copy, because the old file stays as `disk.raw.~1~`. If there is not enough, first move the old file to another file system, into a directory that you make there with `sudo mkdir -m 700`:
 
 ```sh
 sudo cp -T --sparse=always --remove-destination /var/lib/tivisor/copies-vm1/disk.raw /var/lib/tivisor/vm1/disk.raw.part &&
     sudo chown -h tivisor-vm1: /var/lib/tivisor/vm1/disk.raw.part &&
     sudo sync /var/lib/tivisor/vm1/disk.raw.part &&
-    sudo mv --backup=numbered -T /var/lib/tivisor/vm1/disk.raw.part /var/lib/tivisor/vm1/disk.raw
+    sudo mv --backup=numbered -T /var/lib/tivisor/vm1/disk.raw.part /var/lib/tivisor/vm1/disk.raw &&
+    sudo sync /var/lib/tivisor/vm1
 ```
 
 For a block device, use `sudo dd if=COPY of=/dev/disk/by-id/NAME bs=4M conv=nocreat,fsync` instead. After an error, correct the reason and repeat it for this disk. **But if the VM can have started before all disks were replaced, for example after a restart of the host, stop it and replace all of them again.** With old and new disks together, it damages all of them, but not the copies. When this has worked for all disks, run `sudo tivisor-vm start-from-disk vm1`.
 
-Whether the VM has continued, or has started from its disks or from the copies: when you have made sure that it works correctly, delete `copies-vm1`, the old disks like `disk.raw.~1~`, and older copies like `copies-vm1.~1~`.
+Whether the VM has continued, or has started from its disks or from the copies: when you have made sure that it works correctly, delete `copies-vm1`, the old disks like `disk.raw.~1~` and those that you have moved, and older copies like `copies-vm1.~1~`.
 
 ### A new record
 

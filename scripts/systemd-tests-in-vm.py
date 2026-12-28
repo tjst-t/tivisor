@@ -909,6 +909,19 @@ def continue_without_record(vm, what, reason):
     code, text = follow(vm, COPY, copy_all)
     check(f"{what}: and nothing uses them", code != 0 and part.exists() and are_same(), text)
     shutil.rmtree(part)
+    # The user of the VM can replace a disk by a link to a file that only root can read.
+    for path in disks:
+        aside, secret = path.with_name("aside"), Path("/root/secret")
+        secret.write_text("a secret")
+        path.rename(aside)
+        path.symlink_to(secret)
+        code, text = follow(vm, COPY, copy_all)
+        check(f"{what}: a link instead of {path.name} is shown and not followed", code != 0
+              and f"-> {secret}" in text and part.exists() and (part / path.name).is_symlink(), text)
+        shutil.rmtree(part)
+        aside.replace(path)
+        secret.unlink()
+    check(f"{what}: and the copies are as before", are_same())
     seen += follow(vm, COPY, copy_all)[1]
     older = Path(f"{copies}.~1~")
     check(f"{what}: the copies of all disks are complete", seen == "" and not part.exists()
