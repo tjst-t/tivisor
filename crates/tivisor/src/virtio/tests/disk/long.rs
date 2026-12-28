@@ -73,7 +73,7 @@ impl Storage for Endless {
 const SIZE: u64 = 8 << 30;
 /// Most descriptors for data.
 const PARTS: u64 = 254;
-/// The rest of the RAM after the header and the status.
+/// A part of the RAM after the header and the status.
 const START: u64 = 0x22_0000;
 const PART: u64 = 0x1e_0000;
 

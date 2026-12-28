@@ -50,6 +50,8 @@ struct FakeDisk {
     waits: Mutex<bool>,
     /// Every attempt fails.
     is_full: Arc<AtomicBool>,
+    /// No attempt has a result as long as this is set.
+    is_held: AtomicBool,
     attempts: AtomicU64,
     /// Those whose result is not known yet.
     unfinished: AtomicU64,
@@ -63,6 +65,7 @@ impl FakeDisk {
             reporter: OnceLock::new(),
             waits: Mutex::new(false),
             is_full: Arc::clone(is_full),
+            is_held: AtomicBool::new(false),
             attempts: AtomicU64::new(0),
             unfinished: AtomicU64::new(0),
             this: this.clone(),
@@ -126,6 +129,9 @@ impl PciFunction for FakeDisk {
         thread::spawn(move || {
             // The host needs longer than the vCPUs.
             thread::sleep(Duration::from_millis(3));
+            while this.is_held.load(SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
             match this.is_full.load(SeqCst) {
                 true => this.fail(),
                 false => this.reporter.get().unwrap().disk_works(),
@@ -663,6 +669,66 @@ fn a_resume_does_not_miss_a_failure_that_is_known() {
     guest.handle.resume_from(DISK, TIMEOUT).unwrap();
     guest.check(NONE);
     guest.end();
+}
+
+/// Nothing pauses the VM any more after these, so there is nothing to wait for. The resume waits either
+/// for a result, or for the pause because of a failure that is known.
+#[test]
+fn a_resume_does_not_wait_for_disks_when_the_vm_cannot_pause_any_more() {
+    type Request = fn(&MachineHandle);
+    // Returns how long the resume has waited after `action`, or how long it took if there is none.
+    let wait = |has_result: bool, action: Option<Request>| {
+        let guest = Guest::start();
+        guest.are_full[0].store(true, SeqCst);
+        let disk = guest.disk(0);
+        disk.fail();
+        guest.wait_for(DISK);
+        disk.is_held.store(!has_result, SeqCst);
+        // The control thread does not pause the VM before that.
+        *guest.handle.0.disk_pause_delay.lock().unwrap() = 3 * DISK_ANSWER;
+        let (sender, waits) = channel();
+        let time = thread::scope(|scope| {
+            let mut start = Instant::now();
+            let resume = scope.spawn(|| {
+                hook::set(Point::WaitsForDisks, move || sender.send(()).unwrap());
+                guest.handle.resume_from(DISK, 10 * DISK_ANSWER).unwrap();
+                Instant::now()
+            });
+            // Before that, the resume would end in another way.
+            waits.recv().unwrap();
+            wait_until("the attempt", || {
+                disk.attempts.load(SeqCst) == 1 && guest.handle.0.lock().disk_waits() == has_result
+            });
+            if let Some(action) = action {
+                start = Instant::now();
+                action(&guest.handle);
+            }
+            resume.join().unwrap().saturating_duration_since(start)
+        });
+        disk.is_held.store(false, SeqCst);
+        drop(disk);
+        guest.handle.end();
+        assert_requested(&guest.result);
+        time
+    };
+    // Otherwise the rest would show nothing.
+    assert!(wait(false, None) > DISK_ANSWER / 2);
+    let actions: [(&str, Request); 3] = [
+        ("reset", |handle| {
+            handle.reset().unwrap();
+        }),
+        ("cancel", |handle| {
+            assert!(!handle.cancel_operations());
+        }),
+        ("end", |handle| assert!(handle.end())),
+    ];
+    for has_result in [false, true] {
+        for (name, action) in actions {
+            // On a busy host, everything can take longer.
+            let is_fast = (0..5).any(|_| wait(has_result, Some(action)) < DISK_ANSWER / 2);
+            assert!(is_fast, "{name}, has a result: {has_result}");
+        }
+    }
 }
 
 /// Somebody can want to end the VM when it has just ended by itself. That must not hide what is lost.

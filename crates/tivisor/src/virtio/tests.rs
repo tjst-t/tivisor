@@ -207,7 +207,8 @@ impl Machine {
         devices: impl IntoIterator<Item = Build>,
         saved: Option<&Saved>,
     ) -> Result<(Self, Devices, Option<RestoredDevices>), PciNotRestored> {
-        let map = AddressMap::direct_boot(4 << 20, 46).unwrap();
+        // Only what a test uses needs memory of the host.
+        let map = AddressMap::direct_boot(64 << 20, 46).unwrap();
         let memory = Arc::new(GuestMemory::new(&map.ram_ranges()).unwrap());
         let mut root = PciRoot::new();
         let mut logs = Vec::new();

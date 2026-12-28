@@ -395,6 +395,12 @@ impl<'a> Driver<'a> {
 
     /// Offers a chain. Each part has an address, a length, and whether the device can write.
     fn offer(&mut self, n: u16, parts: &[(u64, u64, bool)]) {
+        self.write_chain(n, parts);
+        self.queue.offer(n * 4);
+    }
+
+    /// Changes a chain, also if it is offered already.
+    fn write_chain(&self, n: u16, parts: &[(u64, u64, bool)]) {
         let first = n * 4;
         for (i, &(address, len, write)) in (first..).zip(parts) {
             let more = usize::from(i - first) + 1 < parts.len();
@@ -404,7 +410,6 @@ impl<'a> Driver<'a> {
             let place = self.queue.descriptors() + u64::from(i) * 16;
             self.queue.memory.guest_write(place, &bytes);
         }
-        self.queue.offer(first);
     }
 
     fn write_header(&self, n: u16, kind: u32, sector: u64) {
@@ -1669,6 +1674,65 @@ fn another_attempt_ends_with_every_kind_of_result() {
             assert_eq!(lists, FailedWrites::default(), "{case}");
         }
     }
+}
+
+/// A guest that breaks the rules can change a request that waits. If it is too long then, it gets an
+/// error, and the disk does not wait for it any more.
+#[test]
+fn a_failed_write_that_becomes_too_long_has_a_result() {
+    const LEN: u64 = 32 << 20;
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions {
+        write_errors: WriteErrors::Pause,
+        ..DiskOptions::default()
+    });
+    let (machine, _) = machine(&[&disk]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    host.lock().full = true;
+    driver.send(0, WRITE, 0, &[1; 512]);
+    wait_until("the failure", || !machine.pausing.slots().is_empty());
+    // The same RAM again and again, 4 GiB in all.
+    let mut parts = vec![(1 << 20, LEN, false); ((4 << 30) / LEN) as usize];
+    parts.insert(0, (Driver::header(0), 16, false));
+    parts.push((Driver::status_at(0), 1, true));
+    driver.write_chain(0, &parts);
+    machine.functions[0].retry_failed_io();
+    assert_eq!(driver.wait().1, IO_ERROR);
+    assert_eq!(machine.pausing.failed_writes(), FailedWrites::default());
+    machine.first().reset();
+    assert_eq!(machine.pausing.failed_writes(), FailedWrites::default());
+    // Only the first attempt.
+    assert_eq!(host.calls().len(), 1);
+}
+
+/// The same if the guest puts another request into the place of the one that waits.
+#[test]
+fn a_request_that_replaces_a_failed_write_is_its_result() {
+    let host = FakeHost::new(DIRECT);
+    let disk = host.disk(DiskOptions {
+        write_errors: WriteErrors::Pause,
+        ..DiskOptions::default()
+    });
+    let (machine, _) = machine(&[&disk]);
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    host.lock().full = true;
+    driver.send(0, WRITE, 0, &[1; 512]);
+    wait_until("the failure", || !machine.pausing.slots().is_empty());
+    driver.write_header(1, FLUSH, 0);
+    driver.write_chain(
+        1,
+        &[
+            (Driver::header(1), 16, false),
+            (Driver::status_at(1), 1, true),
+        ],
+    );
+    let first_entry = driver.queue.available() + 4;
+    driver.queue.memory.guest_store_u16(first_entry, 4);
+    machine.functions[0].retry_failed_io();
+    assert_eq!(driver.wait(), (1, OK, 1));
+    assert_eq!(machine.pausing.failed_writes(), FailedWrites::default());
+    machine.first().reset();
+    assert_eq!(machine.pausing.failed_writes(), FailedWrites::default());
 }
 
 /// The guest can reset the disk while the failed writes are being tried again. Those that are written

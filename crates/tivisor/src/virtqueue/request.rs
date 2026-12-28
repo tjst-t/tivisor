@@ -67,7 +67,10 @@ impl Request {
 
     /// Differs from all other requests that the guest has not got back.
     pub(crate) fn id(&self) -> RequestId {
-        RequestId(self.origin)
+        RequestId {
+            queue: self.origin.queue,
+            number: self.origin.number,
+        }
     }
 
     pub(super) fn origin(&self) -> Origin {
@@ -203,9 +206,13 @@ pub(crate) struct Completion {
     pub(super) used_len: u32,
 }
 
-/// Tells a request from others, also after it went back to its queue ([`Request::id`]).
+/// Tells a request from others, also after it went back to its queue ([`Request::id`]). A guest that
+/// breaks the rules can then put another chain into its place, which counts as the same request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RequestId(Origin);
+pub(crate) struct RequestId {
+    queue: u64,
+    number: u64,
+}
 
 /// A request without a result on its way to [`super::Queue::put_back_later`]. It has no access
 /// to RAM.

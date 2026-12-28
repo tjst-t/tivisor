@@ -20,6 +20,8 @@ pub(in crate::machine) enum Point {
     ResumeWanted,
     /// A resume has let the vCPUs run, and does not know yet whether they do.
     Resumed,
+    /// A resume has done its work, and next waits for the disks if there is a reason.
+    WaitsForDisks,
     /// It is decided that the machine ends, and the RAM still exists.
     Over,
     /// The machine has forgotten the last VM, and [`Machine::run`](crate::machine::Machine::run) has

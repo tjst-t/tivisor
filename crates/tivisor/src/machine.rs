@@ -1696,6 +1696,8 @@ impl Operation<'_> {
     /// results, but not for longer than [`DISK_ANSWER`]. Nothing depends on any of this, so there is no
     /// error.
     fn wait_for_disks(&self, tried: bool, limit: &Limit<'_>) {
+        #[cfg(test)]
+        tests::hook::reach(tests::hook::Point::WaitsForDisks);
         let start = Instant::now();
         loop {
             let is_over = limit.is_over();
@@ -1893,7 +1895,8 @@ impl MachineHandle {
     /// stays paused. If one fails again, the VM is paused again, but this is a success nevertheless:
     /// [`Self::status`] tells it then. For that, this waits until all these requests have a
     /// result, but only for up to a second. If one needs longer to fail, or another one fails later,
-    /// only the events tell it, and a later status.
+    /// only the events tell it, and a later status. If it is known that one has failed again, this
+    /// waits until the VM is paused, also after that second, but not for longer than `timeout`.
     pub fn resume_from(
         &self,
         reasons: PauseReasons,
