@@ -3,6 +3,10 @@
 //! The side that connects first sends [`LEN`] bytes and their checksum, and then gets as many.
 //! The guest does that twice after each boot, with a new start of the driver in between. Then
 //! it restarts the VM.
+//!
+//! It does not matter on which vCPU the program removes the driver, unlike in `tests/virtio.rs`.
+//! Interrupts that the device has sent before could still be on their way, and here both vCPUs get
+//! some. But the connection has ended by then, and it happens only once after each boot.
 
 #![allow(dead_code, reason = "no test file uses everything")]
 

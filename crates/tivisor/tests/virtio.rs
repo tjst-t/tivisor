@@ -47,6 +47,9 @@ use remote::{Output, Remote, TIMEOUT};
 /// How often the program attaches the driver again.
 const REPEATS: usize = 20;
 
+/// The vCPU that gets the interrupts of the first device. Linux chooses it.
+const INTERRUPTED_CPU: u32 = 1;
+
 // Loads the driver and reads random numbers. Then it removes the driver from the first
 // device and gives it back many times, and reads from each device in turn. At the end it
 // restarts the machine. A failed system call ends the program with the error number, and
@@ -55,6 +58,15 @@ const REPEATS: usize = 20;
 // The second device always keeps its driver. If the last source of random numbers goes away
 // right after it came, this version of Linux can wait forever for its own thread
 // (CVE-2026-45949).
+//
+// When Linux removes a driver, interrupts that the device has sent before its reset can still be
+// on their way to a vCPU. The program removes the driver on the vCPU that gets them, so that they
+// arrive before Linux frees the vector. It does the rest on the other vCPU. The test checks the
+// destination.
+//
+// An interrupt that the device sends after its reset is an error. This test finds it only if
+// several arrive, because Linux ignores the first one. `no_interrupt_follows_a_reset` in the
+// library finds every one.
 machine_code!(
     rng_init,
     "sub rsp, 4096",
@@ -101,10 +113,14 @@ machine_code!(
     "call 2f",
     "jmp 10b",
     "11: mov ebx, 20", // REPEATS
-    "12: lea rdi, [rip + 29f]",
+    "12: lea rdx, [rip + 37f]",
+    "call 8f",
+    "lea rdi, [rip + 29f]",
     "lea r14, [rip + 32f]",
     "mov r15d, 7",
     "call 6f",
+    "lea rdx, [rip + 38f]",
+    "call 8f",
     "call 7f",
     "lea rdi, [rip + 30f]",
     "call 6f",
@@ -150,6 +166,17 @@ machine_code!(
     "mov edi, eax",
     "mov eax, 60", // exit
     "syscall",
+    // Continues on the CPU in the mask at `rdx`, or on the same one if the VM has only one.
+    "8: mov eax, 203", // sched_setaffinity
+    "xor edi, edi",
+    "mov esi, 8",
+    "syscall",
+    "cmp rax, -22", // EINVAL: no such CPU
+    "jne 15f",
+    "xor eax, eax",
+    "15: test rax, rax",
+    "js 9b",
+    "ret",
     // Writes `r15d` bytes at `r14` to the file `rdi`.
     "6: mov esi, 1",
     "call 5b",
@@ -218,6 +245,9 @@ machine_code!(
     "34: .ascii \"0123456789abcdef\"",
     "35: .asciz \"/sys/class/misc/hw_random/rng_current\"",
     "36: .ascii \"virtio_rng.0\"",
+    ".balign 8",
+    "37: .quad 2", // INTERRUPTED_CPU
+    "38: .quad 1",
 );
 
 /// What the test counts for a device, over all VMs.
@@ -227,6 +257,8 @@ struct Counts {
     /// Notifications that reached the VMM because KVM did not take them.
     notifications: AtomicU32,
     lost_messages: AtomicU64,
+    /// The APIC IDs that got the interrupts of the queue when the driver stopped the device.
+    destinations: Mutex<Vec<u32>>,
 }
 
 /// Watches what reaches a device.
@@ -249,6 +281,26 @@ impl Watched {
             .slow_operations
             .fetch_add(count, Ordering::Relaxed);
         result
+    }
+
+    /// Notes where the interrupts of the queue go, if this write is the reset of a device that
+    /// the driver uses.
+    fn note_destination(&self, bar: u8, offset: u64, data: &[u8]) {
+        const DEVICE_STATUS: u64 = 0x14;
+        const DRIVER_OK: u8 = 4;
+        /// The second vector in the table. The queue uses it.
+        const VECTOR: u64 = 0x8000 + 16;
+        if offset != DEVICE_STATUS || data != [0] {
+            return;
+        }
+        let mut status = [0];
+        self.device.bar_read(bar, offset, &mut status);
+        if status[0] & DRIVER_OK != 0 {
+            let mut address = [0; 4];
+            self.device.bar_read(bar, VECTOR, &mut address);
+            let destination = u32::from_le_bytes(address) >> 12 & 0xff;
+            self.counts.destinations.lock().unwrap().push(destination);
+        }
     }
 }
 
@@ -276,6 +328,7 @@ impl PciFunction for Watched {
         if (0x3000..0x4000).contains(&offset) {
             self.counts.notifications.fetch_add(1, Ordering::Relaxed);
         }
+        self.note_destination(bar, offset, data);
         self.device.bar_write(bar, offset, data)
     }
     fn attach_bar(
@@ -383,6 +436,13 @@ fn linux_reads_random_numbers() {
     let delays = handle.delay_statistics();
     assert_eq!(delays.count, 0, "{delays:?}");
     let text = text();
+    // If this fails, the program removes the driver on the wrong vCPU.
+    let destinations = counts[0].destinations.lock().unwrap();
+    assert!(destinations.len() >= 2 * REPEATS, "{destinations:?}");
+    assert!(
+        destinations.iter().all(|&id| id == INTERRUPTED_CPU),
+        "{destinations:?}"
+    );
     has_no_problems(&text);
     for counts in &counts {
         // KVM took every notification, and every interrupt reached a vCPU.

@@ -204,6 +204,43 @@ fn a_reset_discards_pending_interrupts() {
     assert_eq!(device.read32(pci::VECTOR_TABLE + 16 + 8), 0x41);
 }
 
+/// A driver resets the device right after a request, while it may be sending an interrupt. Then it
+/// goes away and comes back, with the same steps as in Linux. The vectors can belong to others in
+/// between, so no step may send anything.
+#[test]
+fn no_interrupt_follows_a_reset() {
+    const ROUNDS: u32 = 200;
+    let machine = Machine::with_rng();
+    let device = machine.first();
+    let control = device.config_read(device.msix()) & !(1 << 31);
+    for round in 0..ROUNDS {
+        let mut queue = device.start();
+        assert_eq!(device.messages(), [0; 0], "the driver starts");
+        queue.offer_buffer(0, 64);
+        device.notify(0);
+        device.reset();
+        // The reset can also prevent the interrupt.
+        let messages = device.messages();
+        assert!(matches!(messages[..], [] | [0x41]), "{messages:?}");
+        let step = |name: &str, write: &dyn Fn()| {
+            write();
+            assert_eq!(device.messages(), [0; 0], "{name}");
+        };
+        for vector in 0..2 {
+            let mask = pci::VECTOR_TABLE + vector * 16 + 12;
+            step("a masked vector", &|| device.write32(mask, 1));
+        }
+        step("MSI-X is off", &|| {
+            device.config_write(device.msix(), control);
+        });
+        if round % 50 == 0 {
+            step("some time later", &|| std::thread::sleep(WATCH));
+        }
+    }
+    // The device still works.
+    device.read_random(&mut device.start());
+}
+
 /// The guest removes the mask of a vector while the device may send nothing.
 #[test]
 fn a_pending_interrupt_waits_for_the_bus_master_bit() {
