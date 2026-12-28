@@ -2247,7 +2247,9 @@ fn a_guest_gives_back_space_only_if_this_is_allowed() {
                 "{used} of {full} bytes: does the file system support holes in files?"
             );
         } else {
-            assert!(used() >= before, "{} of {before}", used());
+            // The blocks in which the host stores the places of the content count too, and the host
+            // can release one at any time. The guest would give back much more.
+            assert!(used() + (64 << 10) >= before, "{} of {before}", used());
         }
     }
     assert_eq!(fs::metadata(&disk).unwrap().len(), content.len() as u64);
