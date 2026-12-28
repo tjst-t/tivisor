@@ -642,3 +642,26 @@ fn a_tap_that_cannot_be_used_is_an_error_host_tap() {
         assert!(messages.contains(expected), "{names:?}: {messages}");
     }
 }
+
+/// Not a test, but a measurement of the network interface, which takes about eight minutes. It does
+/// nothing unless there is a file `.tmp/measure-nic`, which it removes. The file is empty, or has the
+/// CPUs for all threads, such as `18-26`. The programs that `scripts/measure-io.py` names have to be
+/// built before. The results are added to `.tmp/measure-nic.jsonl`.
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn measure_the_speed_host_tap() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let request = root.join(".tmp/measure-nic");
+    let Ok(cpus) = fs::read_to_string(&request) else {
+        println!("NOT MEASURED: there is no file {request:?}");
+        return;
+    };
+    fs::remove_file(&request).unwrap();
+    let mut command = Command::new(root.join("scripts/measure-io.py"));
+    command.arg("nic").arg("--output");
+    command.arg(root.join(".tmp/measure-nic.jsonl"));
+    if !cpus.trim().is_empty() {
+        command.arg("--cpus").arg(cpus.trim());
+    }
+    assert!(command.status().unwrap().success());
+}
