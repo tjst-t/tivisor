@@ -74,10 +74,10 @@ fn process_without_files() {
             .map(socket::Arguments::at),
         paused: false,
         // Whoever ends the VM does not have to wait for the guest.
-        disks: vec![DiskArgument {
-            path: directory.join("disk"),
-            kind: DiskKind::ReadOnly,
-        }],
+        disks: vec![DiskArgument::new(
+            directory.join("disk"),
+            DiskKind::ReadOnly,
+        )],
         nics: Vec::new(),
         boot: if has("firmware") {
             Boot::Firmware(directory.join("firmware"))

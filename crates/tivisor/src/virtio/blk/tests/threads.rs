@@ -15,6 +15,8 @@ use crate::virtio::tests::disk::{
 use crate::virtio::tests::wait_until;
 use crate::virtqueue::{Queue, QueueOptions, Ring, RingAddresses};
 
+const THREADS: usize = *DiskOptions::IO_THREADS.start();
+
 /// A device without its thread, and its driver.
 struct Direct {
     memory: Arc<GuestMemory>,
@@ -54,6 +56,10 @@ impl Direct {
         let signal = Signal::new().unwrap();
         let tracker = IoTracker::new(signal.clone(), vm);
         let mut blk = Blk::new(disk, signal, tracker.clone(), threads).unwrap();
+        if threads == 0 {
+            // It accepts requests, but nothing happens to them.
+            blk.pool = Pool::idle_for_test(THREADS);
+        }
         blk.start(features, &mut SlowOperations::default()).unwrap();
         Self {
             memory,

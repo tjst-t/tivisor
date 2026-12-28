@@ -280,16 +280,16 @@ pub(super) fn describe_disks<'a>(
     slots: &'a [u8],
     disks: &'a [DiskArgument],
 ) -> impl Iterator<Item = String> + 'a {
-    slots.iter().zip(disks).map(|(slot, disk)| {
-        let name = disk.kind.argument();
-        format!("PCI slot {slot} of the guest has {name} {:?}", disk.path)
-    })
+    slots
+        .iter()
+        .zip(disks)
+        .map(|(slot, disk)| format!("PCI slot {slot} of the guest has {}", disk.describe()))
 }
 
 /// If the kernel needs more RAM than the saved VM has.
 pub(super) const KERNEL_ADVICE: &str = "use the kernel and the initramfs of the saved VM";
-const DEVICES_ADVICE: &str = "give the same --disk, --disk-with-discard, --read-only-disk and \
-                              --nic, in the same order, as for the saved VM";
+const DEVICES_ADVICE: &str = "give the same --disk, --read-only-disk, --disk-with and --nic, in \
+                              the same order, as for the saved VM";
 /// Damage can also be the reason, but the user cannot see that.
 const VERSION_ADVICE: &str = "use the version of TiVisor that has saved the VM";
 
@@ -390,8 +390,8 @@ fn advice(error: &MachineError, allocation: RamAllocation, boot: &Boot) -> Optio
                 },
             ..
         }) => {
-            "if the order of the disks is right, give this one with --disk-with-discard if DISCARD was \
-             enabled when the VM was saved, and with --disk if it was disabled"
+            "if the order of the disks is right, give this one with --disk-with discard,file=FILE if \
+             DISCARD was enabled when the VM was saved, and without discard if it was disabled"
         }
         // The host or damaged data are the reason, not the arguments or the version.
         VmNotRestored::Pci(

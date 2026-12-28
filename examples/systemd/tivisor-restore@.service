@@ -88,7 +88,7 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service @sandbox
 
-# The settings of the VM have the limits for memory and CPU time. The largest VM has about 520
+# The settings of the VM have the limits for memory and CPU time. The largest VM has about 550
 # threads.
 TasksMax=600
 LimitCORE=0

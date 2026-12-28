@@ -188,15 +188,15 @@ If the command itself was killed, and the VM is still there, save it again too, 
 | 8192 MiB | `8576M` |
 | 65536 MiB | `66816M` |
 
-The largest VM in the measurements had 16 GiB, so the last value is only calculated. This is enough for 64 vCPUs and 8 disks. Add 0.5 MiB for each vCPU and 10 MiB for each disk above that, and the size of the kernel and the initramfs if you start them directly and they are larger than 64 MiB together. Most of it is for `tivisor save`, which writes through the page cache: with 64 MiB more than the RAM, the kernel killed a VM of 2 GiB during a save. The numbers come from [measurements](spec/05-isolation/02-design.md#51-systemd-の設定例に入れるもの).
+The largest VM in the measurements had 16 GiB, so the last value is only calculated. This is enough for 64 vCPUs and 8 disks. Add 0.5 MiB for each vCPU and 10 MiB for each disk above that, 1.25 MiB for each thread above 8 of a disk with `io-threads=N` (70 MiB for a disk with 64), and the size of the kernel and the initramfs if you start them directly and they are larger than 64 MiB together. Most of it is for `tivisor save`, which writes through the page cache: with 64 MiB more than the RAM, the kernel killed a VM of 2 GiB during a save. The numbers come from [measurements](spec/05-isolation/02-design.md#51-systemd-の設定例に入れるもの).
 
 **CPU time:** `CPUQuota=` limits the vCPUs together with the threads for disks, the network and the API. With 100% for each vCPU, a guest that uses all its vCPUs and its disks gets a little less than the full vCPUs. A smaller value slows the VM down.
 
-**Threads:** `TasksMax=600` is enough for the largest VM.
+**Threads:** `TasksMax=600` is enough for the largest VM, also with the most `io-threads`.
 
 ## Other disks, and the network
 
-- **More disk files:** add `--disk` to `TIVISOR_BOTH`, and the path to `ReadWritePaths=`. A file for `--read-only-disk` only has to be readable for the user of the VM. Both services need the same disks in the same order. `--disk-with-discard` instead of `--disk` lets the guest give back space with `fstrim`; turn the VM off before you change this, because a saved VM needs the argument that it was started with.
+- **More disk files:** add `--disk` to `TIVISOR_BOTH`, and the path to `ReadWritePaths=`. A file for `--read-only-disk` only has to be readable for the user of the VM. Both services need the same disks in the same order. `--disk-with discard,file=FILE` instead of `--disk FILE` lets the guest give back space with `fstrim`; turn the VM off before you change this, because a saved VM needs the option that it was started with. The option `io-threads=N` makes some disks faster, see [this page](running.md#disks). A saved VM can continue with another number, but it needs more memory, see [the limits](#limits).
 - **A block device:** the guest overwrites it, so make sure with `lsblk` that nothing on the host uses it. The user of the VM must own it. Do not add this user to the group `disk`, which can read all disks of the host. Instead, let a rule for udev change the owner of this one device, which it recognizes by its serial number. This is only for a whole disk. Write the name of your VM instead of `NAME`, and your device instead of `/dev/DISK`:
 
   ```sh

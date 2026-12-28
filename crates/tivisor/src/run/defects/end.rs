@@ -479,10 +479,7 @@ fn the_disks_stay_locked_as_long_as_anything_can_use_them() {
         // The process stops when it has told the end.
         wait_for(&lines, MARK.trim_end());
         wait_for_status(&socket, ENDED);
-        let disk = DiskArgument {
-            path: files.0.join("disk"),
-            kind: DiskKind::Writable,
-        };
+        let disk = DiskArgument::new(files.0.join("disk"), DiskKind::Writable);
         let error = disk.open(&disk.find().unwrap(), WriteErrors::Report).err();
         assert_eq!(error.is_some(), is_locked, "{name}: {error:?}");
         drop(process);
@@ -561,10 +558,9 @@ fn run_process(directory: &Path) -> ! {
     let moment = fs::read_to_string(directory.join(MOMENT)).unwrap_or_default();
     let was_set_back = moment == "SetBackAndEnding";
     let disk = directory.join("disk");
-    let disks = disk.exists().then_some(DiskArgument {
-        path: disk,
-        kind: DiskKind::Writable,
-    });
+    let disks = disk
+        .exists()
+        .then_some(DiskArgument::new(disk, DiskKind::Writable));
     let api = fs::read(directory.join("api")).unwrap();
     let code = exit_code_of(Arguments {
         api: Some(socket::Arguments::at(OsString::from_vec(api))),

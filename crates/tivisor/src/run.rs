@@ -35,7 +35,7 @@ use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci, WriteErrors};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
 
-use crate::disk_file::{DiskArgument, DiskKind};
+use crate::disk_file::{DiskArgument, MOST_IO_THREADS};
 use crate::nic::NicArgument;
 use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
@@ -276,9 +276,9 @@ impl Arguments {
             "--generation-id",
             "--failure-timeout",
             "--write-errors",
-            DiskKind::Writable.argument(),
-            DiskKind::WithDiscard.argument(),
-            DiskKind::ReadOnly.argument(),
+            DiskArgument::NAMES[0],
+            DiskArgument::NAMES[1],
+            DiskArgument::NAMES[2],
             "--nic",
         ];
         let mut values = [const { None::<OsString> }; DISK];
@@ -357,15 +357,7 @@ impl Arguments {
                     })?;
                     nics.push(NicArgument::parse(text)?);
                 } else {
-                    let kinds = [
-                        DiskKind::Writable,
-                        DiskKind::WithDiscard,
-                        DiskKind::ReadOnly,
-                    ];
-                    disks.push(DiskArgument {
-                        path: value.into(),
-                        kind: kinds[i - DISK],
-                    });
+                    disks.push(DiskArgument::parse(name, value)?);
                 }
                 continue;
             }
@@ -406,6 +398,13 @@ impl Arguments {
         let most = boot.most_devices();
         if disks.len() + nics.len() > most {
             return Err(format!("more than {most} disks and network interfaces"));
+        }
+        let io_threads: usize = disks.iter().map(|disk| disk.io_threads).sum();
+        if io_threads > MOST_IO_THREADS {
+            return Err(format!(
+                "the disks have {io_threads} threads for I/O together, but {MOST_IO_THREADS} is the \
+                 limit; use smaller numbers for io-threads"
+            ));
         }
         let source = match command {
             Command::Restore => VmSource::Saved(SavedArguments::new(saved::Values {
@@ -1569,6 +1568,7 @@ mod tests {
     use tivisor::vm::HiddenFeature;
 
     use super::*;
+    use crate::disk_file::DiskKind;
 
     fn parse(arguments: &[&str]) -> Result<Arguments, String> {
         let arguments: Vec<_> = arguments.iter().map(OsString::from).collect();
@@ -1660,14 +1660,16 @@ mod tests {
             }),
             allocation: RamAllocation::Prepared,
             disks: [
-                ("d", DiskKind::Writable),
-                ("r", DiskKind::ReadOnly),
-                ("f", DiskKind::WithDiscard),
-                ("e", DiskKind::Writable),
+                ("d", DiskKind::Writable, 8),
+                ("r", DiskKind::ReadOnly, 8),
+                ("f", DiskKind::WithDiscard, 8),
+                ("e", DiskKind::Writable, 8),
+                ("--g", DiskKind::ReadOnly, 32),
             ]
-            .map(|(path, kind)| DiskArgument {
+            .map(|(path, kind, io_threads)| DiskArgument {
                 path: path.into(),
                 kind,
+                io_threads,
             })
             .into(),
             nics: ["t,02:00:00:00:00:01", "a,02:00:00:00:00:02"]
@@ -1692,9 +1694,11 @@ mod tests {
             "--disk=d",
             "--read-only-disk",
             "r",
-            "--disk-with-discard=f",
+            "--disk-with=discard,file=f",
             "--disk",
             "e",
+            "--disk-with",
+            "read-only,io-threads=32,file=--g",
             "--memory-allocation=prepared",
             "--cmdline=--x console=ttyS0",
             "--kernel",
@@ -2074,6 +2078,38 @@ mod tests {
         }
     }
 
+    /// More than that would need larger limits outside, for example `TasksMax=` for systemd.
+    #[test]
+    fn all_disks_together_have_a_limit_for_their_threads() {
+        for command in [Command::Run, Command::Restore] {
+            let parse = |disks: &[&str]| {
+                let common: &[_] = match command {
+                    Command::Run => &["--kernel=k", "--cpus=1", "--memory-mib=64"],
+                    Command::Restore => &["d", "--kernel=k"],
+                };
+                let arguments = common.iter().chain(disks);
+                let arguments: Vec<_> = arguments.map(OsString::from).collect();
+                Arguments::parse(command, &arguments)
+            };
+            let most = "--disk-with=io-threads=64,file=d";
+            assert!(parse(&[most; 4]).is_ok());
+            // Every VM without the option is possible, and then there is something left for one disk.
+            assert!(parse(&["--disk=d"; 30]).is_ok());
+            let with_last = |last| [&["--disk=d"; 29][..], &[last]].concat();
+            assert!(parse(&with_last("--disk-with=io-threads=24,file=d")).is_ok());
+            for (disks, total) in [
+                (with_last("--disk-with=io-threads=25,file=d"), 257),
+                (vec![most, most, "--read-only-disk=r", most, most], 264),
+            ] {
+                let error = parse(&disks).unwrap_err();
+                let expected = format!(
+                    "the disks have {total} threads for I/O together, but 256 is the limit; "
+                );
+                assert!(error.starts_with(&expected), "{error}");
+            }
+        }
+    }
+
     /// The firmware would find disks without a list too, so its output does not show a missing one.
     #[test]
     fn the_firmware_gets_the_slots_of_all_disks() {
@@ -2130,6 +2166,10 @@ mod tests {
             (&["--cpu=1"][..], "unknown argument \"--cpu=1\""),
             (&["disk"], "unknown argument \"disk\""),
             (&["--cpus=1"], "--cpus is given twice"),
+            (
+                &["--disk-with=file="],
+                "--disk-with \"file=\": file= needs the path of a file",
+            ),
             (&["--nic=tap0"], "--nic \"tap0\": write the name of the tap"),
             (&["--cmdline"], "--cmdline needs a value"),
             (&["--api="], "--api needs the path of a file"),

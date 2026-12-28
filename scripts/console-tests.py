@@ -592,7 +592,7 @@ def main():
     success = False
     try:
         subprocess.run([ROOT + "/scripts/try-ubuntu.sh", "--create", directory], check=True)
-        vm = Console(directory, ["--disk-with-discard", directory + "/disk.raw"]
+        vm = Console(directory, ["--disk-with", "discard,file=" + directory + "/disk.raw"]
                      + ["--read-only-disk", directory + "/seed.iso"])
         with open(directory + "/console-password") as file:
             vm.password = file.read().strip()

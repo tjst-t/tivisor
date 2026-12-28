@@ -14,9 +14,9 @@ Each measurement adds one line of JSON to the file of `--output`: the numbers of
 time and the context switches of each kind of thread, and how busy the host was with other things.
 That includes the threads and interrupts of the kernel that do the I/O of the VM.
 
-The depth of a load is the number of requests of the guest. A disk of the VMM passes only some of
-them to the host at the same time (D-36), and the rest waits in the queue. That time is a part of the
-latency.
+The depth of a load is the number of requests of the guest. A disk of the VMM passes only as many of
+them to the host at the same time as it has threads for I/O (`--io-threads`, D-36), and the rest
+waits in the queue. That time is a part of the latency.
 """
 
 import argparse
@@ -270,6 +270,9 @@ def measure_disks(arguments, results):
         engine = arguments.engine
         if arguments.kind == "disk":
             devices = [word for path in paths for word in ("--disk", path)]
+            if arguments.io_threads:
+                options = f"io-threads={arguments.io_threads}"
+                devices = [f"--disk-with={options},file={path}" for path in paths]
             names = [f"/dev/vd{chr(ord('a') + index)}" for index in range(len(paths))]
             plan = [
                 disk_command(load, names, arguments.seconds, engine)
@@ -325,6 +328,7 @@ def main():
     parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--disks", type=int, default=1)
+    parser.add_argument("--io-threads", type=int, help="for each disk, 8 without this")
     parser.add_argument("--size-mib", type=int, default=1024)
     parser.add_argument("--vcpus", type=int, default=4)
     parser.add_argument("--cpus", help="such as 18-26: all threads run only there")

@@ -1,9 +1,11 @@
 //! The command `tivisor restore`, as a process. The library saves the VMs.
 
+use std::ffi::OsString;
 use std::fs::{self, File, FileType, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, symlink};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -195,6 +197,13 @@ fn open_disk(path: &Path, read_only: bool, discard: bool) -> Disk {
     Disk::new(file.into(), options).unwrap()
 }
 
+/// The options of `--disk-with`, with a comma after each.
+fn disk_with(options: &str, path: &Path) -> OsString {
+    let mut value = OsString::from(format!("--disk-with={options}file="));
+    value.push(path);
+    value
+}
+
 type Content = (FileType, u64, SystemTime, Vec<u8>);
 
 /// The files of a saved guest, which has sent one byte back.
@@ -315,12 +324,14 @@ impl Saved {
     fn command(&self) -> Command {
         let mut command = self.command_without_disks();
         for (path, read_only) in &self.disks {
-            command.arg(match (read_only, self.discard) {
-                (true, _) => "--read-only-disk",
-                (false, false) => "--disk",
-                (false, true) => "--disk-with-discard",
-            });
-            command.arg(path);
+            command.arg(disk_with(
+                match (read_only, self.discard) {
+                    (true, _) => "read-only,",
+                    (false, false) => "",
+                    (false, true) => "discard,",
+                },
+                path,
+            ));
         }
         command
     }
@@ -1079,28 +1090,74 @@ fn a_disk_with_another_content_is_refused() {
 fn the_choice_to_give_back_space_is_the_one_of_the_saved_vm() {
     for discard in [false, true] {
         let saved = Saved::with_start(&[false, true], false, discard);
-        let command = |first: &str| {
+        let command = |options: &str| {
             let mut command = saved.command_without_disks();
-            command.arg(first).arg(&saved.disks[0].0);
+            command.arg(disk_with(options, &saved.disks[0].0));
             command.arg("--read-only-disk").arg(&saved.disks[1].0);
             command
         };
         let [right, wrong] = match discard {
-            true => ["--disk-with-discard", "--disk"],
-            false => ["--disk", "--disk-with-discard"],
+            true => ["discard,", ""],
+            false => ["", "discard,"],
         };
         let word = |enabled| if enabled { "enabled" } else { "disabled" };
         let message = format!(
             "cannot restore the device in PCI slot 2: the option for DISCARD of the disk differs: it \
              was {} when the VM was saved, and is {} now\ntivisor: hint: if the order of the disks is \
-             right, give this one with --disk-with-discard if DISCARD was enabled",
+             right, give this one with --disk-with discard,file=FILE if DISCARD was enabled",
             word(discard),
             word(!discard)
         );
         saved.is_refused(&mut command(wrong), &message);
         let errors = Restored::start(&saved, &mut command(right)).turn_off();
-        let line = format!("PCI slot 2 of the guest has {right} ");
-        assert!(errors.contains(&line), "{errors}");
+        let line = match discard {
+            true => "PCI slot 2 of the guest has --disk-with discard,file=\"",
+            false => "PCI slot 2 of the guest has --disk \"",
+        };
+        assert!(errors.contains(line), "{errors}");
+    }
+}
+
+/// The number of threads is a choice of the new host. If it cannot create them, the saved VM is as
+/// before.
+#[test]
+fn a_restored_disk_can_have_another_number_of_threads() {
+    let saved = Saved::new(&[false, true]);
+    let command = || {
+        let mut command = saved.command_without_disks();
+        for ((path, _), options) in
+            (saved.disks.iter()).zip(["io-threads=64,", "read-only,io-threads=10,"])
+        {
+            command.arg(disk_with(options, path));
+        }
+        command
+    };
+    let mut without_threads = command();
+    // The stacks need more addresses than there are. Those of the other threads fit.
+    without_threads.env("RUST_MIN_STACK", (1 << 30).to_string());
+    without_threads.env("MALLOC_ARENA_MAX", "1");
+    let addresses = (32 << 30) + (512 << 20);
+    let limit = libc::rlimit {
+        rlim_cur: addresses,
+        rlim_max: addresses,
+    };
+    // SAFETY: the function only makes one system call, which is allowed after a fork, and the
+    // pointer is valid.
+    unsafe {
+        without_threads.pre_exec(move || match libc::setrlimit(libc::RLIMIT_AS, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+    let errors = saved.is_refused(&mut without_threads, "Resource temporarily unavailable");
+    assert!(!errors.contains("panicked"), "{errors}");
+
+    let errors = Restored::start(&saved, &mut command()).turn_off();
+    for line in [
+        "slot 2 of the guest has --disk-with io-threads=64,file=\"",
+        "slot 3 of the guest has --disk-with read-only,io-threads=10,file=\"",
+    ] {
+        assert!(errors.contains(line), "{errors}");
     }
 }
 

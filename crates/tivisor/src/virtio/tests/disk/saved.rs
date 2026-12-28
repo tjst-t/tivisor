@@ -109,47 +109,109 @@ fn writes(calls: &[Call]) -> Vec<u64> {
     positions
 }
 
+/// The numbers of threads before and after a move. They do not have to be the same.
+fn moves() -> [(usize, usize); 4] {
+    let [fewest, most] = THREAD_COUNTS;
+    [
+        (fewest, fewest),
+        (fewest, most),
+        (most, fewest),
+        (most, most),
+    ]
+}
+
+/// More requests than threads go back to the queue, because they wait for a flush. The saved data
+/// have all of them, whatever the number of threads is.
+#[test]
+fn any_number_of_threads_continues_with_the_requests_that_went_back() {
+    const COUNT: u16 = Driver::COUNT - 1;
+    for (threads, others) in moves() {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let (machine, mut devices) = machine(&[&host.disk(options_with(threads))]);
+        // Without flushes, each write needs one.
+        let mut driver = Driver::new(machine.first(), 0);
+        host.block_flushes();
+        for n in 0..COUNT {
+            driver.send(n, WRITE, n.into(), &[n as u8 + 1; 512]);
+        }
+        wait_until("the writes", || {
+            writes(&host.lock().calls).len() == usize::from(COUNT)
+        });
+        // Those that wait need no thread, so this has one again.
+        driver.receive(COUNT, READ, 0, 512);
+        assert_eq!(driver.wait(), (COUNT, OK, 513));
+        let queue = driver.queue;
+        let stopped = stop_during_io(&machine, &mut devices, || host.unblock());
+        // The first flush was for one of them.
+        assert_eq!(queue.used_index(), 2);
+        let mut snapshot = Snapshot::of(&machine);
+        let ring = snapshot.device().rings[0].clone().unwrap();
+        assert_eq!(ring.put_back.len(), usize::from(COUNT) - 1);
+        machine.end();
+        drop(stopped);
+        host.calls();
+
+        let Restored {
+            machine, waiting, ..
+        } = snapshot.restore(&host.disk(options_with(others))).unwrap();
+        waiting.resume_for_test();
+        let mut driver = moved(queue, &machine);
+        let mut ends: Vec<_> = (0..COUNT).map(|_| driver.wait()).collect();
+        ends.sort_unstable();
+        let expected: Vec<_> = (0..COUNT).map(|n| (n, OK, 1)).collect();
+        assert_eq!(ends, expected);
+        assert_eq!(writes(&host.calls()).len(), usize::from(COUNT) - 1);
+        for n in 0..COUNT {
+            let place = usize::from(n) * 512;
+            assert_eq!(host.durable()[place..][..512], [n as u8 + 1; 512]);
+        }
+    }
+}
+
 /// More writes than threads. Those that the host has end before the save, and the others begin in
 /// the new VM. Each reaches the disk once.
 #[test]
 fn a_save_during_writes_loses_and_repeats_none() {
-    const COUNT: u16 = 20;
-    let host = FakeHost::new(DIRECT);
-    let _unblock = unblock_at_the_end(&host);
-    let (machine, mut devices) = machine(&[&host.disk(options())]);
-    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
-    host.block();
-    for n in 0..COUNT {
-        driver.send(n, WRITE, u64::from(n), &[n as u8 + 1; 512]);
-    }
-    wait_until("the writes", || host.lock().blocked == THREADS);
-    let queue = driver.queue;
-    let stopped = stop_during_io(&machine, &mut devices, || host.unblock());
-    let first = writes(&host.calls());
-    assert_eq!(first.len(), THREADS);
-    let snapshot = Snapshot::of(&machine);
-    machine.end();
-    drop(stopped);
+    for (threads, others) in moves() {
+        let count = threads as u16 + 12;
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let (machine, mut devices) = machine(&[&host.disk(options_with(threads))]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        host.block();
+        for n in 0..count {
+            driver.send(n, WRITE, u64::from(n), &[n as u8 + 1; 512]);
+        }
+        wait_until("the writes", || host.lock().blocked == threads);
+        let queue = driver.queue;
+        let stopped = stop_during_io(&machine, &mut devices, || host.unblock());
+        let first = writes(&host.calls());
+        assert_eq!(first.len(), threads);
+        let snapshot = Snapshot::of(&machine);
+        machine.end();
+        drop(stopped);
 
-    let Restored {
-        machine, waiting, ..
-    } = snapshot.restore(&host.disk(options())).unwrap();
-    std::thread::sleep(WATCH);
-    assert_eq!(host.calls(), [], "the disk has not waited");
-    waiting.resume_for_test();
-    let mut driver = moved(queue, &machine);
-    let mut ends: Vec<_> = (0..COUNT).map(|_| driver.wait()).collect();
-    ends.sort_unstable();
-    let expected: Vec<_> = (0..COUNT).map(|n| (n, OK, 1)).collect();
-    assert_eq!(ends, expected);
-    let all = [first, writes(&host.calls())].concat();
-    let mut sorted = all.clone();
-    sorted.sort_unstable();
-    let expected: Vec<_> = (0..COUNT).map(|n| u64::from(n) * 512).collect();
-    assert_eq!(sorted, expected, "{all:?}");
-    for n in 0..COUNT {
-        let place = usize::from(n) * 512;
-        assert_eq!(host.content()[place..][..512], [n as u8 + 1; 512]);
+        let Restored {
+            machine, waiting, ..
+        } = snapshot.restore(&host.disk(options_with(others))).unwrap();
+        std::thread::sleep(WATCH);
+        assert_eq!(host.calls(), [], "the disk has not waited");
+        waiting.resume_for_test();
+        let mut driver = moved(queue, &machine);
+        let mut ends: Vec<_> = (0..count).map(|_| driver.wait()).collect();
+        ends.sort_unstable();
+        let expected: Vec<_> = (0..count).map(|n| (n, OK, 1)).collect();
+        assert_eq!(ends, expected);
+        let all = [first, writes(&host.calls())].concat();
+        let mut sorted = all.clone();
+        sorted.sort_unstable();
+        let expected: Vec<_> = (0..count).map(|n| u64::from(n) * 512).collect();
+        assert_eq!(sorted, expected, "{all:?}");
+        for n in 0..count {
+            let place = usize::from(n) * 512;
+            assert_eq!(host.content()[place..][..512], [n as u8 + 1; 512]);
+        }
     }
 }
 
@@ -213,39 +275,41 @@ fn a_save_during_another_attempt_has_the_write() {
 /// VM knows that from the saved features.
 #[test]
 fn writes_of_a_guest_without_flushes_are_durable_after_a_restore() {
-    const COUNT: u16 = 20;
-    let host = FakeHost::new(DIRECT);
-    let _unblock = unblock_at_the_end(&host);
-    let (machine, mut devices) = machine(&[&host.disk(options())]);
-    let mut driver = Driver::new(machine.first(), 0);
-    host.block();
-    for n in 0..COUNT {
-        driver.send(n, WRITE, u64::from(n), &[n as u8 + 1; 512]);
-    }
-    wait_until("the writes", || host.lock().blocked == THREADS);
-    let queue = driver.queue;
-    let stopped = stop_during_io(&machine, &mut devices, || host.unblock());
-    let snapshot = Snapshot::of(&machine);
-    machine.end();
-    drop(stopped);
+    for (threads, others) in moves() {
+        let count = threads as u16 + 12;
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let (machine, mut devices) = machine(&[&host.disk(options_with(threads))]);
+        let mut driver = Driver::new(machine.first(), 0);
+        host.block();
+        for n in 0..count {
+            driver.send(n, WRITE, u64::from(n), &[n as u8 + 1; 512]);
+        }
+        wait_until("the writes", || host.lock().blocked == threads);
+        let queue = driver.queue;
+        let stopped = stop_during_io(&machine, &mut devices, || host.unblock());
+        let snapshot = Snapshot::of(&machine);
+        machine.end();
+        drop(stopped);
 
-    let Restored {
-        machine, waiting, ..
-    } = snapshot.restore(&host.disk(options())).unwrap();
-    waiting.resume_for_test();
-    let mut driver = moved(queue, &machine);
-    let check = |driver: &mut Driver| {
-        let (n, status, _) = driver.wait();
-        assert_eq!(status, OK);
-        let place = usize::from(n) * 512;
-        assert_eq!(host.durable()[place..][..512], [n as u8 + 1; 512], "{n}");
-    };
-    // Those that are left.
-    (0..COUNT).for_each(|_| check(&mut driver));
-    // New ones.
-    for n in COUNT..COUNT + 3 {
-        driver.send(n, WRITE, u64::from(n), &[n as u8 + 1; 512]);
-        check(&mut driver);
+        let Restored {
+            machine, waiting, ..
+        } = snapshot.restore(&host.disk(options_with(others))).unwrap();
+        waiting.resume_for_test();
+        let mut driver = moved(queue, &machine);
+        let check = |driver: &mut Driver| {
+            let (n, status, _) = driver.wait();
+            assert_eq!(status, OK);
+            let place = usize::from(n) * 512;
+            assert_eq!(host.durable()[place..][..512], [n as u8 + 1; 512], "{n}");
+        };
+        // Those that are left.
+        (0..count).for_each(|_| check(&mut driver));
+        // New ones.
+        for n in count..count + 3 {
+            driver.send(n, WRITE, u64::from(n), &[n as u8 + 1; 512]);
+            check(&mut driver);
+        }
     }
 }
 
@@ -416,13 +480,14 @@ fn another_disk_is_refused() {
         discard: true,
         ..options()
     };
+    let io_threads = original.io_threads;
     let (machine, mut devices) = machine(&[&host.disk(original.clone())]);
     let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
     host.block();
     for n in 0..12 {
         driver.send(n, WRITE, u64::from(n), &[7; 512]);
     }
-    wait_until("the writes", || host.lock().blocked == THREADS);
+    wait_until("the writes", || host.lock().blocked == io_threads);
     let stopped = stop_during_io(&machine, &mut devices, || host.unblock());
     let snapshot = Snapshot::of(&machine);
     host.calls();
@@ -507,6 +572,7 @@ fn another_disk_is_refused() {
     });
     let options = DiskOptions {
         write_errors: WriteErrors::Wait,
+        io_threads: 64,
         ..original
     };
     drop(snapshot.restore(&other.disk(options)).unwrap());
@@ -516,7 +582,7 @@ fn another_disk_is_refused() {
         let (_, status, _) = driver.wait();
         assert_eq!(status, OK);
     }
-    assert_eq!(writes(&host.calls()).len(), 12 - THREADS);
+    assert_eq!(writes(&host.calls()).len(), 12 - io_threads);
 }
 
 /// The other direction of the last test, for what the features show.

@@ -11,7 +11,8 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 - Start a VM from a disk with UEFI firmware, or start a Linux kernel directly, with up to 255 vCPUs
 - Disks (virtio-blk, raw files and block devices) and network interfaces (virtio-net, connected to a tap)
 - Optionally pause the VM, instead of giving the guest an error, if a write fails because the host has no space or its storage has an I/O error (`--write-errors pause`), and continue it with `tivisor resume --retry-disks`
-- Optionally let the guest give back space of a disk that it does not use any more, for example with `fstrim` (`--disk-with-discard`)
+- Optionally let the guest give back space of a disk that it does not use any more, for example with `fstrim` (`--disk-with discard,file=FILE`)
+- Optionally let the host do more reads and writes of a disk at the same time (`--disk-with io-threads=N,file=FILE`)
 - Restart and power off by the guest, and a serial console
 - Save a VM to files and restore it, and an optional record that prevents that the same VM runs twice
 - A management API on a UNIX socket, and commands that use it

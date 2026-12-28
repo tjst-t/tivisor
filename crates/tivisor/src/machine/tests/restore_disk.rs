@@ -19,7 +19,9 @@ use crate::pci::{DeviceNotRestored, PciNotRestored};
 use crate::restore::VmNotRestored;
 use crate::save::{SaveError, SaveFiles, Saved};
 use crate::saved::SavedState;
-use crate::virtio::tests::disk::{Call, DIRECT, FakeHost, options, unblock_at_the_end};
+use crate::virtio::tests::disk::{
+    Call, DIRECT, FakeHost, THREAD_COUNTS, options, options_with, unblock_at_the_end,
+};
 use crate::virtio::{DeviceThread, Disk, DiskOptions, VirtioPci, WriteErrors};
 use crate::vmgenid::OnRestore;
 
@@ -27,8 +29,8 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 const SLOT: u8 = 2;
 /// How many sectors the guest writes, each with a request.
 const WRITES: u32 = 64;
-/// How many of them the host gets at once.
-const THREADS: usize = 8;
+/// How many of them the host gets at once, except in the tests with other numbers.
+const THREADS: usize = THREAD_COUNTS[0];
 /// How many calls it has had after a save during the writes: these, and the flush of the save.
 const SAVED_CALLS: usize = THREADS + 1;
 
@@ -254,7 +256,11 @@ impl Files {
 }
 
 fn wait_for_writes(host: &FakeHost) {
-    wait_until("the host has writes", || host.lock().blocked == THREADS);
+    wait_for_writes_with(host, THREADS);
+}
+
+fn wait_for_writes_with(host: &FakeHost, threads: usize) {
+    wait_until("the host has writes", || host.lock().blocked == threads);
 }
 
 /// All writes reached the disk once, and nothing is left but the flushes.
@@ -353,16 +359,18 @@ fn files_during_writes(host: &Arc<FakeHost>) -> Files {
 
 #[test]
 fn a_restored_vm_does_the_writes_that_are_left() {
-    let host = FakeHost::new(DIRECT);
-    let files = files_during_writes(&host);
-    let (config, view) = with_disk(&host, &host.disk(options()));
-    let machine = files.restore(config).unwrap();
-    let calls = host.lock().calls.len();
-    assert_eq!(calls, SAVED_CALLS, "the disk was used before the start");
-    let running = Running::with(machine, view, Point::Announced, |_| {});
-    running.wait_for("D");
-    assert_written_once(&host);
-    running.end();
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let files = files_during_writes(&host);
+        let (config, view) = with_disk(&host, &host.disk(options_with(threads)));
+        let machine = files.restore(config).unwrap();
+        let calls = host.lock().calls.len();
+        assert_eq!(calls, SAVED_CALLS, "the disk was used before the start");
+        let running = Running::with(machine, view, Point::Announced, |_| {});
+        running.wait_for("D");
+        assert_written_once(&host);
+        running.end();
+    }
 }
 
 /// Who gives a VM up during its start can continue with the old one, so the disk must not change.
@@ -410,60 +418,64 @@ fn a_vm_that_ends_or_is_reset_during_its_start_writes_nothing() {
 /// The VM and its I/O continue if the disk is too slow for the save.
 #[test]
 fn a_slow_disk_ends_a_save_and_not_the_vm() {
-    let host = FakeHost::new(DIRECT);
-    let _unblock = unblock_at_the_end(&host);
-    host.block();
-    let begin = Instant::now();
-    let running = Running::new(&host, &host.disk(options()));
-    wait_for_writes(&host);
-    let files = Files::new();
-    for _ in 0..2 {
-        save_too_late(&files, &running.handle, begin);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        host.block();
+        let begin = Instant::now();
+        let running = Running::new(&host, &host.disk(options_with(threads)));
+        wait_for_writes_with(&host, threads);
+        let files = Files::new();
+        for _ in 0..2 {
+            save_too_late(&files, &running.handle, begin);
+        }
+        assert_eq!(host.lock().blocked, threads);
+        host.unblock();
+        running.wait_for("D");
+        assert_written_once(&host);
+        // Then a save is possible.
+        files.save(&running.handle, TIMEOUT).unwrap();
+        running.end();
     }
-    assert_eq!(host.lock().blocked, THREADS);
-    host.unblock();
-    running.wait_for("D");
-    assert_written_once(&host);
-    // Then a save is possible.
-    files.save(&running.handle, TIMEOUT).unwrap();
-    running.end();
 }
 
 /// What the guest believes to be written has to survive a power failure before a save succeeds. If
 /// that fails, only the save ends, and the guest learns the loss from its next flush.
 #[test]
 fn a_failed_flush_ends_a_save_and_not_the_vm() {
-    let host = FakeHost::new(DIRECT);
-    let _unblock = unblock_at_the_end(&host);
-    host.block();
-    let disk = host.disk(options());
-    let running = Running::new(&host, &disk);
-    wait_for_writes(&host);
-    host.lock().flush_errors.push_back(libc::EIO);
-    let files = Files::new();
-    let error = thread::scope(|scope| {
-        let save = scope.spawn(|| files.save(&running.handle, TIMEOUT).unwrap_err());
-        let device = running.view.device.lock().unwrap().upgrade().unwrap();
-        wait_until("the devices stop", || device.io_for_test().wants_end());
-        drop(device);
-        host.unblock();
-        save.join().unwrap()
-    });
-    let SaveError::Flush { slot, error } = &error else {
-        panic!("{error}");
-    };
-    assert_eq!((*slot, Some(&**error)), (SLOT, disk.flush_error()));
-    assert_continues(&files, &running.handle);
-    running.wait_for("F");
-    assert_written_once(&host);
-    // The next one has the failure in its state. For the second one, the VM is still paused, and
-    // has written nothing since then.
-    for _ in 0..2 {
-        let saved = files.save(&running.handle, TIMEOUT).unwrap();
-        assert_eq!(saved.disks_not_flushed, [SLOT]);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        host.block();
+        let disk = host.disk(options_with(threads));
+        let running = Running::new(&host, &disk);
+        wait_for_writes_with(&host, threads);
+        host.lock().flush_errors.push_back(libc::EIO);
+        let files = Files::new();
+        let error = thread::scope(|scope| {
+            let save = scope.spawn(|| files.save(&running.handle, TIMEOUT).unwrap_err());
+            let device = running.view.device.lock().unwrap().upgrade().unwrap();
+            wait_until("the devices stop", || device.io_for_test().wants_end());
+            drop(device);
+            host.unblock();
+            save.join().unwrap()
+        });
+        let SaveError::Flush { slot, error } = &error else {
+            panic!("{error}");
+        };
+        assert_eq!((*slot, Some(&**error)), (SLOT, disk.flush_error()));
+        assert_continues(&files, &running.handle);
+        running.wait_for("F");
+        assert_written_once(&host);
+        // The next one has the failure in its state. For the second one, the VM is still paused, and
+        // has written nothing since then.
+        for _ in 0..2 {
+            let saved = files.save(&running.handle, TIMEOUT).unwrap();
+            assert_eq!(saved.disks_not_flushed, [SLOT]);
+        }
+        assert_eq!(host.calls(), []);
+        running.end();
     }
-    assert_eq!(host.calls(), []);
-    running.end();
 }
 
 /// The flush fails long after somebody has given up, and nobody needs the files any more.
@@ -537,35 +549,37 @@ fn a_slow_flush_ends_a_save_and_not_the_vm() {
 /// The operator learns which device does not end, as with I/O of the guest, and can try again.
 #[test]
 fn a_reset_that_waits_too_long_for_a_flush_names_the_disk() {
-    let host = FakeHost::new(DIRECT);
-    let _unblock = unblock_at_the_end(&host);
-    let (mut config, view) = with_disk(&host, &host.disk(options()));
-    let (sender, events) = channel();
-    config.on_event = Box::new(move |_, event| {
-        let _ = sender.send(event);
-    });
-    let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
-    machine.leave_timeout = Duration::from_millis(1);
-    let running = Running::with(machine, view, Point::Begun, |_| {});
-    running.wait_for("D");
-    host.block_flushes();
-    save_too_late(&Files::new(), &running.handle, Instant::now());
-    wait_until("the flush", || host.lock().blocked == 1);
-    assert_eq!(running.handle.reset(), Ok(1));
-    let (mut machine, result) = running.result.recv_timeout(TIMEOUT).unwrap();
-    let is_disk =
-        |error: &_| matches!(error, MachineError::IoNotFinished { slots } if *slots == [SLOT]);
-    let error = result.unwrap_err();
-    assert!(is_disk(&error), "{error}");
-    assert!(
-        events
-            .try_iter()
-            .any(|event| event == Event::IoNotFinished { slot: SLOT })
-    );
-    let error = machine.wait_until_unused(Duration::ZERO).unwrap_err();
-    assert!(is_disk(&error), "{error}");
-    host.unblock();
-    machine.wait_until_unused(TIMEOUT).unwrap();
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let (mut config, view) = with_disk(&host, &host.disk(options_with(threads)));
+        let (sender, events) = channel();
+        config.on_event = Box::new(move |_, event| {
+            let _ = sender.send(event);
+        });
+        let mut machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        machine.leave_timeout = Duration::from_millis(1);
+        let running = Running::with(machine, view, Point::Begun, |_| {});
+        running.wait_for("D");
+        host.block_flushes();
+        save_too_late(&Files::new(), &running.handle, Instant::now());
+        wait_until("the flush", || host.lock().blocked == 1);
+        assert_eq!(running.handle.reset(), Ok(1));
+        let (mut machine, result) = running.result.recv_timeout(TIMEOUT).unwrap();
+        let is_disk =
+            |error: &_| matches!(error, MachineError::IoNotFinished { slots } if *slots == [SLOT]);
+        let error = result.unwrap_err();
+        assert!(is_disk(&error), "{error}");
+        assert!(
+            events
+                .try_iter()
+                .any(|event| event == Event::IoNotFinished { slot: SLOT })
+        );
+        let error = machine.wait_until_unused(Duration::ZERO).unwrap_err();
+        assert!(is_disk(&error), "{error}");
+        host.unblock();
+        machine.wait_until_unused(TIMEOUT).unwrap();
+    }
 }
 
 /// The flush has no result, but the VM has not ended.
@@ -633,24 +647,26 @@ fn a_save_can_be_canceled_during_its_flush() {
 /// Nobody waits for a flush at the end of the VM. Only the disk cannot be used again yet.
 #[test]
 fn a_vm_can_end_during_the_flush_of_a_save() {
-    let host = FakeHost::new(DIRECT);
-    let _unblock = unblock_at_the_end(&host);
-    let running = Running::new(&host, &host.disk(options()));
-    running.wait_for("D");
-    host.block_flushes();
-    let files = Files::new();
-    let error = thread::scope(|scope| {
-        let save = scope.spawn(|| files.save(&running.handle, TIMEOUT).unwrap_err());
-        wait_until("the flush", || host.lock().blocked == 1);
-        assert!(running.handle.end());
-        save.join().unwrap()
-    });
-    assert!(
-        matches!(error, SaveError::Operation(OperationError::Ended)),
-        "{error}"
-    );
-    ended(&running.result);
-    assert_eq!(host.lock().blocked, 1);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let running = Running::new(&host, &host.disk(options_with(threads)));
+        running.wait_for("D");
+        host.block_flushes();
+        let files = Files::new();
+        let error = thread::scope(|scope| {
+            let save = scope.spawn(|| files.save(&running.handle, TIMEOUT).unwrap_err());
+            wait_until("the flush", || host.lock().blocked == 1);
+            assert!(running.handle.end());
+            save.join().unwrap()
+        });
+        assert!(
+            matches!(error, SaveError::Operation(OperationError::Ended)),
+            "{error}"
+        );
+        ended(&running.result);
+        assert_eq!(host.lock().blocked, 1);
+    }
 }
 
 /// Requests that wait for the operator would be lost, or the guest would wait forever.
@@ -689,33 +705,35 @@ fn a_disk_that_waits_for_the_operator_prevents_a_save() {
 /// A disk pauses a restored VM like any other, also with requests from before the save.
 #[test]
 fn a_disk_pauses_a_restored_vm() {
-    let host = FakeHost::new(DIRECT);
-    let (running, files) = save_during_writes(&host);
-    running.end();
-    host.lock().full = true;
-    let disk = host.disk(DiskOptions {
-        write_errors: WriteErrors::Pause,
-        ..options()
-    });
-    let (config, view) = with_disk(&host, &disk);
-    let running = Running::with(files.restore(config).unwrap(), view, Point::Begun, |_| {});
-    let reasons = || running.handle.status().pause_reasons;
-    wait_until("the disk pauses the VM", || {
-        reasons() == PauseReasons::DISK_ERROR
-    });
-    assert_eq!(running.handle.state(), VmState::Paused);
-    assert_eq!(running.handle.failed_writes().waiting, [SLOT]);
-    assert_eq!(running.view.text.len(), 0);
-    host.lock().full = false;
-    wait_until("the guest has all results", || {
-        // Some writes can still fail with the old error, and pause the VM again.
-        let _ = running
-            .handle
-            .resume_from(PauseReasons::DISK_ERROR, TIMEOUT);
-        running.view.text.len() > 0
-    });
-    running.wait_for("D");
-    running.end();
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let (running, files) = save_during_writes(&host);
+        running.end();
+        host.lock().full = true;
+        let disk = host.disk(DiskOptions {
+            write_errors: WriteErrors::Pause,
+            ..options_with(threads)
+        });
+        let (config, view) = with_disk(&host, &disk);
+        let running = Running::with(files.restore(config).unwrap(), view, Point::Begun, |_| {});
+        let reasons = || running.handle.status().pause_reasons;
+        wait_until("the disk pauses the VM", || {
+            reasons() == PauseReasons::DISK_ERROR
+        });
+        assert_eq!(running.handle.state(), VmState::Paused);
+        assert_eq!(running.handle.failed_writes().waiting, [SLOT]);
+        assert_eq!(running.view.text.len(), 0);
+        host.lock().full = false;
+        wait_until("the guest has all results", || {
+            // Some writes can still fail with the old error, and pause the VM again.
+            let _ = running
+                .handle
+                .resume_from(PauseReasons::DISK_ERROR, TIMEOUT);
+            running.view.text.len() > 0
+        });
+        running.wait_for("D");
+        running.end();
+    }
 }
 
 /// The disk of the new host is healthy, but what was lost before the save stays lost. The guest

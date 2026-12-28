@@ -14,6 +14,7 @@ mod tests;
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
@@ -32,8 +33,8 @@ use crate::virtqueue::{Batch, Completion, DataBudget, Request, RequestId, Taken,
 use content::Writes;
 pub use content::{DiskContent, RecordedBlock, WrittenBlocks};
 pub(super) use host::Alignment;
+pub(super) use pool::Storage;
 use pool::{Buffer, End, Flush, Job, Pool, Work};
-pub(super) use pool::{Storage, THREADS};
 pub use state::DiskState;
 use state::FlushError;
 
@@ -127,6 +128,19 @@ pub struct DiskOptions {
     pub id: String,
     /// What happens if a write fails.
     pub write_errors: WriteErrors,
+    /// How many threads do the I/O, and so how many requests the host works on at the same time:
+    /// one of [`Self::IO_THREADS`]. The guest does not see this, so it can be different after a
+    /// restore.
+    ///
+    /// More threads help if the storage works on many requests at once. Each can also need 1 MiB
+    /// of memory, and a stop waits for one request of each of them (D-36).
+    pub io_threads: usize,
+}
+
+impl DiskOptions {
+    /// The numbers that are possible for [`Self::io_threads`]. The smallest is the default.
+    /// Fewer would save nothing that can be measured, because threads without work sleep.
+    pub const IO_THREADS: RangeInclusive<usize> = 8..=64;
 }
 
 impl Default for DiskOptions {
@@ -140,6 +154,7 @@ impl Default for DiskOptions {
             discard: false,
             id: String::new(),
             write_errors: WriteErrors::default(),
+            io_threads: *Self::IO_THREADS.start(),
         }
     }
 }
@@ -388,6 +403,11 @@ impl Disk {
                 "the identifier can have up to 20 bytes and no zero",
             ));
         }
+        if !DiskOptions::IO_THREADS.contains(&options.io_threads) {
+            return Err(DiskError::Option(
+                "the number of threads for I/O must be from 8 to 64",
+            ));
+        }
         let checked = host::examine(&file, &options)?;
         Self::with_storage(
             file,
@@ -497,7 +517,8 @@ impl Disk {
         let function = build(
             &self.description(),
             Box::new(move |signal, tracker| {
-                let backend = Blk::new(disk, signal, tracker, THREADS)?;
+                let threads = disk.0.options.io_threads;
+                let backend = Blk::new(disk, signal, tracker, threads)?;
                 *created = Arc::downgrade(&backend.io);
                 Ok(Box::new(backend))
             }),
@@ -581,7 +602,8 @@ struct DiskIo {
     tracker: IoTracker,
     failures: OnceLock<FailureReporter>,
     /// The writes that have failed and have no result yet, also if they are being tried again. A
-    /// reset loses them. There are at most [`THREADS`], because nothing else begins after a failure.
+    /// reset loses them. There is at most one for each thread, because nothing else begins after a
+    /// failure.
     failed_writes: Mutex<Vec<RequestId>>,
 }
 

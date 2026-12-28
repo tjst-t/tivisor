@@ -14,10 +14,6 @@ use crate::pci::FlushCompletion;
 use crate::seccomp::{self, Allowed};
 use crate::virtqueue::Written;
 
-/// How many requests of a disk the kernel works on at the same time. More of them wait in the
-/// queue, where they can be saved and need no memory.
-pub(in super::super) const THREADS: usize = 8;
-
 /// Work for a thread.
 pub(super) enum Job {
     /// A request of the guest.
@@ -129,6 +125,9 @@ struct State {
 }
 
 pub(super) struct Shared {
+    /// How many threads there are, and so how many requests the kernel works on at the same time.
+    /// More of them wait in the queue, where they can be saved and need no memory.
+    threads: usize,
     state: Mutex<State>,
     changed: Condvar,
     /// Threads that have a job or will get one.
@@ -325,19 +324,14 @@ struct Kept {
 pub(super) struct Pool(pub(super) Arc<Shared>);
 
 impl Pool {
-    /// The threads can only make the system calls in `allowed`. There are [`THREADS`], except in
-    /// tests.
+    /// The threads can only make the system calls in `allowed`.
     pub(super) fn new(
         threads: usize,
         allowed: Allowed,
         work: Arc<dyn Work>,
         vm: Option<KeepVm>,
     ) -> io::Result<Self> {
-        let pool = Self(Arc::new(Shared {
-            state: Mutex::default(),
-            changed: Condvar::new(),
-            busy: AtomicUsize::new(0),
-        }));
+        let pool = Self::without_threads(threads);
         for _ in 0..threads {
             let shared = Arc::clone(&pool.0);
             let kept = Kept {
@@ -354,10 +348,25 @@ impl Pool {
         Ok(pool)
     }
 
+    fn without_threads(threads: usize) -> Self {
+        Self(Arc::new(Shared {
+            threads,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            busy: AtomicUsize::new(0),
+        }))
+    }
+
+    /// As if none of the threads had run yet.
+    #[cfg(test)]
+    pub(super) fn idle_for_test(threads: usize) -> Self {
+        Self::without_threads(threads)
+    }
+
     /// Whether a thread is free, or will be in a moment. Only the caller of [`Self::start`]
     /// can change that to false.
     pub(super) fn has_free_thread(&self) -> bool {
-        self.0.busy.load(Ordering::Acquire) < THREADS
+        self.0.busy.load(Ordering::Acquire) < self.0.threads
     }
 
     /// How many threads have a request.

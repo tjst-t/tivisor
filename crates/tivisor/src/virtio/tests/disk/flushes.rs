@@ -65,46 +65,50 @@ fn nothing_is_durable_after_a_failed_flush() {
 /// Only one of them can get the error from the host.
 #[test]
 fn flushes_at_the_same_time_share_a_failure() {
-    let host = FakeHost::new(DIRECT);
-    let disk = host.disk(options());
-    let (machine, _) = machine(&[&disk]);
-    let _unblock = unblock_at_the_end(&host);
-    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
-    host.block();
-    driver.send(0, FLUSH, 0, &[]);
-    wait_until("the flush", || host.lock().blocked == 1);
-    host.lock().flush_errors.push_back(libc::EIO);
-    let count = THREADS as u16;
-    for n in 1..count {
-        driver.send(n, FLUSH, 0, &[]);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(options_with(threads));
+        let (machine, _) = machine(&[&disk]);
+        let _unblock = unblock_at_the_end(&host);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        host.block();
+        driver.send(0, FLUSH, 0, &[]);
+        wait_until("the flush", || host.lock().blocked == 1);
+        host.lock().flush_errors.push_back(libc::EIO);
+        let count = threads as u16;
+        for n in 1..count {
+            driver.send(n, FLUSH, 0, &[]);
+        }
+        host.unblock();
+        for _ in 0..count {
+            assert_eq!(driver.wait().1, IO_ERROR);
+        }
+        assert_eq!(host.calls(), [Call::Flush]);
     }
-    host.unblock();
-    for _ in 0..count {
-        assert_eq!(driver.wait().1, IO_ERROR);
-    }
-    assert_eq!(host.calls(), [Call::Flush]);
 }
 
 /// The threads are not used up by flushes that wait for each other.
 #[test]
 fn slow_flushes_do_not_stop_other_io() {
-    let host = FakeHost::new(DIRECT);
-    let disk = host.disk(options());
-    let (machine, _) = machine(&[&disk]);
-    let _unblock = unblock_at_the_end(&host);
-    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
-    host.block_flushes();
-    let count = THREADS as u16 * 3;
-    for n in 0..count {
-        driver.send(n, FLUSH, 0, &[]);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(options_with(threads));
+        let (machine, _) = machine(&[&disk]);
+        let _unblock = unblock_at_the_end(&host);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        host.block_flushes();
+        let count = threads as u16 + 16;
+        for n in 0..count {
+            driver.send(n, FLUSH, 0, &[]);
+        }
+        driver.receive(count, READ, 0, 512);
+        assert_eq!(driver.wait(), (count, OK, 513));
+        host.unblock();
+        let mut ends: Vec<_> = (0..count).map(|_| driver.wait()).collect();
+        ends.sort_unstable();
+        let expected = (0..count).map(|n| (n, OK, 1));
+        assert_eq!(ends, expected.collect::<Vec<_>>());
     }
-    driver.receive(count, READ, 0, 512);
-    assert_eq!(driver.wait(), (count, OK, 513));
-    host.unblock();
-    let mut ends: Vec<_> = (0..count).map(|_| driver.wait()).collect();
-    ends.sort_unstable();
-    let expected = (0..count).map(|n| (n, OK, 1));
-    assert_eq!(ends, expected.collect::<Vec<_>>());
 }
 
 /// The result of a flush that runs already says nothing about later writes.
@@ -200,25 +204,27 @@ fn a_durable_write_shares_the_failure_of_a_flush_that_has_ended() {
 /// notification.
 #[test]
 fn threads_that_do_not_wait_for_a_flush_take_other_requests() {
-    let host = FakeHost::new(DIRECT);
-    let disk = host.disk(options());
-    let (machine, _) = machine(&[&disk]);
-    let _unblock = unblock_at_the_end(&host);
-    let mut driver = Driver::new(machine.first(), 0);
-    host.block();
-    driver.send(0, FLUSH, 0, &[]);
-    let count = THREADS as u16;
-    for n in 1..count {
-        driver.send(n, WRITE, 0, &[1; 512]);
-    }
-    driver.receive(count, READ, 0, 512);
-    wait_until("all threads", || host.lock().blocked == THREADS);
-    std::thread::sleep(WATCH);
-    host.block_flushes();
-    assert_eq!(driver.wait(), (count, OK, 513));
-    host.unblock();
-    for _ in 0..count {
-        assert_eq!(driver.wait().1, OK);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(options_with(threads));
+        let (machine, _) = machine(&[&disk]);
+        let _unblock = unblock_at_the_end(&host);
+        let mut driver = Driver::new(machine.first(), 0);
+        host.block();
+        driver.send(0, FLUSH, 0, &[]);
+        let count = threads as u16;
+        for n in 1..count {
+            driver.send(n, WRITE, 0, &[1; 512]);
+        }
+        driver.receive(count, READ, 0, 512);
+        wait_until("all threads", || host.lock().blocked == threads);
+        std::thread::sleep(WATCH);
+        host.block_flushes();
+        assert_eq!(driver.wait(), (count, OK, 513));
+        host.unblock();
+        for _ in 0..count {
+            assert_eq!(driver.wait().1, OK);
+        }
     }
 }
 

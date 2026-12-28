@@ -50,10 +50,10 @@ fn process_with_a_disk() {
             .ok()
             .map(|path| socket::Arguments::at(OsString::from_vec(path))),
         paused: false,
-        disks: vec![DiskArgument {
-            path: directory.join("disk"),
-            kind: DiskKind::Writable,
-        }],
+        disks: vec![DiskArgument::new(
+            directory.join("disk"),
+            DiskKind::Writable,
+        )],
         boot: Boot::Kernel {
             kernel: directory.join("kernel"),
             initramfs: initramfs.exists().then_some(initramfs),

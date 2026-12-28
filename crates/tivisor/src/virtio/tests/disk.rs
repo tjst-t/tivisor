@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::{Condvar, OnceLock, PoisonError};
 
-use super::super::blk::{Alignment, Disk, Storage, THREADS};
+use super::super::blk::{Alignment, Disk, Storage};
 use super::super::{DiskError, DiskOptions, WriteErrors};
 use super::*;
 use crate::devices::Health;
@@ -366,14 +366,24 @@ pub(crate) fn unblock_at_the_end(host: &Arc<FakeHost>) -> impl Drop + use<> {
     OnDrop(move || host.unblock())
 }
 
-/// A driver whose requests have a number each, with 4 descriptors and 32 KiB of RAM.
+/// The fewest and the most threads that a disk can have. The tests that use up all of them do so
+/// with both.
+pub(crate) const THREAD_COUNTS: [usize; 2] = [
+    *DiskOptions::IO_THREADS.start(),
+    *DiskOptions::IO_THREADS.end(),
+];
+
+/// A driver whose requests have a number each, with 3 descriptors and 32 KiB of RAM. A request with
+/// more descriptors uses those of the next number too.
 struct Driver<'a> {
     device: Device<'a>,
     queue: DriverQueue,
 }
 
 impl<'a> Driver<'a> {
-    const COUNT: u16 = 64;
+    /// More than the most threads, so that some have to wait.
+    const COUNT: u16 = 85;
+    const DESCRIPTORS: u16 = 3;
     const MAX_DATA: u64 = 0x6000;
 
     fn new(device: Device<'a>, features: u64) -> Self {
@@ -396,12 +406,12 @@ impl<'a> Driver<'a> {
     /// Offers a chain. Each part has an address, a length, and whether the device can write.
     fn offer(&mut self, n: u16, parts: &[(u64, u64, bool)]) {
         self.write_chain(n, parts);
-        self.queue.offer(n * 4);
+        self.queue.offer(n * Self::DESCRIPTORS);
     }
 
     /// Changes a chain, also if it is offered already.
     fn write_chain(&self, n: u16, parts: &[(u64, u64, bool)]) {
-        let first = n * 4;
+        let first = n * Self::DESCRIPTORS;
         for (i, &(address, len, write)) in (first..).zip(parts) {
             let more = usize::from(i - first) + 1 < parts.len();
             let flags = u64::from(more) | u64::from(write) << 1 | u64::from(i + 1) << 16;
@@ -470,7 +480,7 @@ impl<'a> Driver<'a> {
     #[track_caller]
     fn wait(&mut self) -> (u16, u8, u32) {
         let (head, len) = self.queue.wait_for_used();
-        let n = head as u16 / 4;
+        let n = head as u16 / Self::DESCRIPTORS;
         (n, self.status(n), len)
     }
 
@@ -495,6 +505,14 @@ pub(crate) fn options() -> DiskOptions {
     DiskOptions {
         write_errors: WriteErrors::Report,
         ..DiskOptions::default()
+    }
+}
+
+/// The same with so many threads.
+pub(crate) fn options_with(io_threads: usize) -> DiskOptions {
+    DiskOptions {
+        io_threads,
+        ..options()
     }
 }
 
@@ -870,52 +888,54 @@ fn short_transfers_continue_until_there_is_no_progress() {
 /// the buffer must not reach the guest, because it is from another request.
 #[test]
 fn a_short_read_returns_nothing_of_other_requests() {
-    let host = FakeHost::new(DIRECT);
-    let disk = host.disk(options());
-    let (machine, _) = machine(&[&disk]);
-    let _unblock = unblock_at_the_end(&host);
-    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
-    // The addresses are not aligned, so the threads need their buffers.
-    let send = |driver: &mut Driver, n: u16, kind: u32| {
-        driver.write_header(n, kind, 0);
-        driver.offer(
-            n,
-            &[
-                (Driver::header(n), 16, false),
-                (Driver::data(n) + 1, 512, kind == READ),
-                (Driver::status_at(n), 1, true),
-            ],
-        );
-        driver.device.notify(0);
-    };
-    let count = THREADS as u16;
-    // Every thread has one of these at the same time.
-    host.block();
-    for n in 0..count {
-        let secret = [0x55; 512];
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(options_with(threads));
+        let (machine, _) = machine(&[&disk]);
+        let _unblock = unblock_at_the_end(&host);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        // The addresses are not aligned, so the threads need their buffers.
+        let send = |driver: &mut Driver, n: u16, kind: u32| {
+            driver.write_header(n, kind, 0);
+            driver.offer(
+                n,
+                &[
+                    (Driver::header(n), 16, false),
+                    (Driver::data(n) + 1, 512, kind == READ),
+                    (Driver::status_at(n), 1, true),
+                ],
+            );
+            driver.device.notify(0);
+        };
+        let count = threads as u16;
+        // Every thread has one of these at the same time.
+        host.block();
+        for n in 0..count {
+            let secret = [0x55; 512];
+            let memory = &driver.queue.memory;
+            memory.write(Driver::data(n) + 1, &secret).unwrap();
+            send(&mut driver, n, WRITE);
+        }
+        wait_until("all threads", || host.lock().blocked == threads);
+        host.unblock();
+        for _ in 0..count {
+            assert_eq!(driver.wait().1, OK);
+        }
+        {
+            let mut medium = host.lock();
+            medium.content.fill(0x11);
+            medium.longest = 100;
+        }
         let memory = &driver.queue.memory;
-        memory.write(Driver::data(n) + 1, &secret).unwrap();
-        send(&mut driver, n, WRITE);
+        memory.write(Driver::data(0) + 1, &[0x22; 512]).unwrap();
+        send(&mut driver, 0, READ);
+        assert_eq!(driver.result().0, IO_ERROR);
+        let mut data = [0; 512];
+        let memory = &driver.queue.memory;
+        memory.read(Driver::data(0) + 1, &mut data).unwrap();
+        assert_eq!(data[..100], [0x11; 100]);
+        assert_eq!(data[100..], [0x22; 412]);
     }
-    wait_until("all threads", || host.lock().blocked == THREADS);
-    host.unblock();
-    for _ in 0..count {
-        assert_eq!(driver.wait().1, OK);
-    }
-    {
-        let mut medium = host.lock();
-        medium.content.fill(0x11);
-        medium.longest = 100;
-    }
-    let memory = &driver.queue.memory;
-    memory.write(Driver::data(0) + 1, &[0x22; 512]).unwrap();
-    send(&mut driver, 0, READ);
-    assert_eq!(driver.result().0, IO_ERROR);
-    let mut data = [0; 512];
-    let memory = &driver.queue.memory;
-    memory.read(Driver::data(0) + 1, &mut data).unwrap();
-    assert_eq!(data[..100], [0x11; 100]);
-    assert_eq!(data[100..], [0x22; 412]);
 }
 
 /// If the guest does not know flushes, each change is durable before its end (S-J3).
@@ -1141,47 +1161,53 @@ fn a_flush_does_not_hide_a_failed_write() {
 /// attempt brings the old data back.
 #[test]
 fn a_failed_write_is_not_repeated_after_its_end() {
-    const COUNT: u16 = THREADS as u16;
-    let host = FakeHost::new(DIRECT);
-    let disk = host.disk(DiskOptions::default());
-    let (machine, mut devices) = machine(&[&disk]);
-    let _unblock = unblock_at_the_end(&host);
-    for (turn, features) in (0..10_u8).zip([0, FLUSH_FEATURE].into_iter().cycle()) {
-        let mut driver = Driver::new(machine.first(), features);
-        let (old, new) = (2 * turn + 1, 2 * turn + 2);
-        // All of them fail, and return to the queue in any order.
-        host.block();
-        for n in 0..COUNT {
-            driver.send(n, WRITE, n.into(), &[old; 512]);
-        }
-        wait_until("all threads", || host.lock().blocked == THREADS);
-        host.lock().full = true;
-        host.unblock();
-        wait_until("the failure", || disk.is_waiting());
-        drop(devices.stop(TIMEOUT).unwrap());
-        assert_eq!(driver.queue.used_index(), 0);
-        assert_eq!(host.calls().len(), THREADS);
-        host.lock().full = false;
-        assert!(disk.retry());
-        for _ in 0..2 * COUNT {
-            let (n, status, _) = driver.wait();
-            assert_eq!(status, OK, "{n}");
-            if n < COUNT {
-                driver.send(n + COUNT, WRITE, n.into(), &[new; 512]);
+    for threads in THREAD_COUNTS {
+        // The new writes have other numbers, and then there is one more request.
+        let count = threads.min(usize::from(Driver::COUNT) / 2) as u16;
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(DiskOptions {
+            write_errors: WriteErrors::Wait,
+            ..options_with(threads)
+        });
+        let (machine, mut devices) = machine(&[&disk]);
+        let _unblock = unblock_at_the_end(&host);
+        for (turn, features) in (0..10_u8).zip([0, FLUSH_FEATURE].into_iter().cycle()) {
+            let mut driver = Driver::new(machine.first(), features);
+            let (old, new) = (2 * turn + 1, 2 * turn + 2);
+            // All of them fail, and return to the queue in any order.
+            host.block();
+            for n in 0..count {
+                driver.send(n, WRITE, n.into(), &[old; 512]);
             }
+            wait_until("all threads", || host.lock().blocked == usize::from(count));
+            host.lock().full = true;
+            host.unblock();
+            wait_until("the failure", || disk.is_waiting());
+            drop(devices.stop(TIMEOUT).unwrap());
+            assert_eq!(driver.queue.used_index(), 0);
+            assert_eq!(host.calls().len(), usize::from(count));
+            host.lock().full = false;
+            assert!(disk.retry());
+            for _ in 0..2 * count {
+                let (n, status, _) = driver.wait();
+                assert_eq!(status, OK, "{n}");
+                if n < count {
+                    driver.send(n + count, WRITE, n.into(), &[new; 512]);
+                }
+            }
+            // Anything left in the queue would begin before this one. The stop waits for its end.
+            assert!(!disk.retry());
+            driver.receive(2 * count, READ, 0, 512);
+            assert_eq!(driver.wait(), (2 * count, OK, 513));
+            drop(devices.stop(TIMEOUT).unwrap());
+            assert_eq!(driver.queue.used_index(), 2 * count + 1);
+            let len = usize::from(count) * 512;
+            assert_eq!(host.content()[..len], vec![new; len]);
+            let calls = host.calls();
+            let writes = calls.iter().filter(|call| matches!(call, Call::Write(..)));
+            assert_eq!(writes.count(), 2 * usize::from(count));
+            driver.device.reset();
         }
-        // Anything left in the queue would begin before this one. The stop waits for its end.
-        assert!(!disk.retry());
-        driver.receive(2 * COUNT, READ, 0, 512);
-        assert_eq!(driver.wait(), (2 * COUNT, OK, 513));
-        drop(devices.stop(TIMEOUT).unwrap());
-        assert_eq!(driver.queue.used_index(), 2 * COUNT + 1);
-        let len = usize::from(COUNT) * 512;
-        assert_eq!(host.content()[..len], vec![new; len]);
-        let calls = host.calls();
-        let writes = calls.iter().filter(|call| matches!(call, Call::Write(..)));
-        assert_eq!(writes.count(), 2 * usize::from(COUNT));
-        driver.device.reset();
     }
 }
 
@@ -1332,89 +1358,95 @@ fn a_write_that_fails_later_has_no_length() {
 /// Requests of the old queue never reach the disk after the reset (S-Q4).
 #[test]
 fn a_reset_waits_for_all_threads() {
-    let host = FakeHost::new(DIRECT);
-    let disk = host.disk(options());
-    let (machine, _) = machine(&[&disk]);
-    let _unblock = unblock_at_the_end(&host);
-    let device = machine.first();
-    let mut driver = Driver::new(device, FLUSH_FEATURE);
-    host.block();
-    for n in 0..THREADS as u16 * 2 {
-        driver.send(n, WRITE, n.into(), &[1; 512]);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(options_with(threads));
+        let (machine, _) = machine(&[&disk]);
+        let _unblock = unblock_at_the_end(&host);
+        let device = machine.first();
+        let mut driver = Driver::new(device, FLUSH_FEATURE);
+        host.block();
+        for n in 0..threads as u16 + 8 {
+            driver.send(n, WRITE, n.into(), &[1; 512]);
+        }
+        wait_until("all threads", || host.lock().blocked == threads);
+        std::thread::scope(|scope| {
+            let reset = scope.spawn(|| machine.first().reset());
+            device.wait_for_reset_during_io();
+            assert!(!reset.is_finished(), "did not wait");
+            assert_eq!(host.calls(), []);
+            host.unblock();
+            reset.join().unwrap();
+        });
+        // Those that had begun, and no others.
+        assert_eq!(host.calls().len(), threads);
+        let mut driver = Driver::new(device, FLUSH_FEATURE);
+        driver.send(0, WRITE, 0, &[2; 512]);
+        assert_eq!(driver.result(), (OK, 1));
+        device.reset();
+        let medium = host.lock();
+        assert_eq!(medium.calls, [Call::Write(0, 512)]);
+        let begun = 512..threads * 512;
+        assert_eq!(medium.content[begun.clone()], vec![1; begun.len()]);
+        let later = &medium.content[begun.end..];
+        assert_eq!(*later, medium.durable[begun.end..]);
     }
-    wait_until("all threads", || host.lock().blocked == THREADS);
-    std::thread::scope(|scope| {
-        let reset = scope.spawn(|| machine.first().reset());
-        device.wait_for_reset_during_io();
-        assert!(!reset.is_finished(), "did not wait");
-        assert_eq!(host.calls(), []);
-        host.unblock();
-        reset.join().unwrap();
-    });
-    // Those that had begun, and no others.
-    assert_eq!(host.calls().len(), THREADS);
-    let mut driver = Driver::new(device, FLUSH_FEATURE);
-    driver.send(0, WRITE, 0, &[2; 512]);
-    assert_eq!(driver.result(), (OK, 1));
-    device.reset();
-    let medium = host.lock();
-    assert_eq!(medium.calls, [Call::Write(0, 512)]);
-    let begun = 512..THREADS * 512;
-    assert_eq!(medium.content[begun.clone()], vec![1; begun.len()]);
-    let later = &medium.content[begun.end..];
-    assert_eq!(*later, medium.durable[begun.end..]);
 }
 
 /// Whoever creates the next VM waits only for the requests that had begun, and nobody would know
 /// about others. The guest does not learn about their ends either.
 #[test]
 fn a_vm_that_has_ended_begins_no_more_requests() {
-    let host = FakeHost::new(DIRECT);
-    let _unblock = unblock_at_the_end(&host);
-    let (machine, _devices) = machine(&[&host.disk(options())]);
-    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
-    host.block();
-    for n in 0..THREADS as u16 + 4 {
-        driver.send(n, WRITE, n.into(), &[1; 512]);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let (machine, _devices) = machine(&[&host.disk(options_with(threads))]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        host.block();
+        for n in 0..threads as u16 + 4 {
+            driver.send(n, WRITE, n.into(), &[1; 512]);
+        }
+        wait_until("all threads", || host.lock().blocked == threads);
+        let device = &machine.functions[0];
+        let mut work = HostWork::without_control();
+        let io = work.wait_for_io(SLOT);
+        device.vm_ended(&mut work.operations, io);
+        assert!(!work.io[0].is_done());
+        host.unblock();
+        wait_until("the end of the I/O", || work.io[0].is_done());
+        // The threads are free again. If a request could begin, it would do so here at the latest.
+        device.run_for_test();
+        wait_until("the other requests", || !device.io_for_test().has_io());
+        assert_eq!(host.calls().len(), threads);
+        assert_eq!(driver.queue.used_index(), 0);
     }
-    wait_until("all threads", || host.lock().blocked == THREADS);
-    let device = &machine.functions[0];
-    let mut work = HostWork::without_control();
-    let io = work.wait_for_io(SLOT);
-    device.vm_ended(&mut work.operations, io);
-    assert!(!work.io[0].is_done());
-    host.unblock();
-    wait_until("the end of the I/O", || work.io[0].is_done());
-    // The threads are free again. If a request could begin, it would do so here at the latest.
-    device.run_for_test();
-    wait_until("the other requests", || !device.io_for_test().has_io());
-    assert_eq!(host.calls().len(), THREADS);
-    assert_eq!(driver.queue.used_index(), 0);
 }
 
 /// Any number of requests end, although only a few can be in progress.
 #[test]
 fn more_requests_than_threads_all_end() {
-    let host = FakeHost::new(DIRECT);
-    let disk = host.disk(options());
-    let (machine, mut devices) = machine(&[&disk]);
-    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
-    for turn in 0..20_u8 {
-        for n in 0..Driver::COUNT {
-            driver.send(n, WRITE, n.into(), &[turn.wrapping_add(n as u8); 512]);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let disk = host.disk(options_with(threads));
+        let (machine, mut devices) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+        for turn in 0..20_u8 {
+            for n in 0..Driver::COUNT {
+                driver.send(n, WRITE, n.into(), &[turn.wrapping_add(n as u8); 512]);
+            }
+            // The device stops in the middle, and nothing is lost.
+            drop(devices.stop(TIMEOUT).unwrap());
+            let mut ends: Vec<_> = (0..Driver::COUNT).map(|_| driver.wait()).collect();
+            ends.sort_unstable();
+            let expected = (0..Driver::COUNT).map(|n| (n, OK, 1));
+            assert_eq!(ends, expected.collect::<Vec<_>>());
+            for n in 0..Driver::COUNT {
+                let content = &host.lock().content[usize::from(n) * 512..][..512];
+                assert_eq!(content, [turn.wrapping_add(n as u8); 512]);
+            }
         }
-        // The device stops in the middle, and nothing is lost.
-        drop(devices.stop(TIMEOUT).unwrap());
-        let mut ends: Vec<_> = (0..Driver::COUNT).map(|_| driver.wait()).collect();
-        ends.sort_unstable();
-        let expected = (0..Driver::COUNT).map(|n| (n, OK, 1));
-        assert_eq!(ends, expected.collect::<Vec<_>>());
-        for n in 0..Driver::COUNT {
-            let content = &host.lock().content[usize::from(n) * 512..][..512];
-            assert_eq!(content, [turn.wrapping_add(n as u8); 512]);
-        }
+        assert_eq!(host.calls().len(), 20 * usize::from(Driver::COUNT));
     }
-    assert_eq!(host.calls().len(), 20 * usize::from(Driver::COUNT));
 }
 
 /// A reset forgets the failed requests, and the disk works again.
@@ -1729,7 +1761,10 @@ fn a_request_that_replaces_a_failed_write_is_its_result() {
         ],
     );
     let first_entry = driver.queue.available() + 4;
-    driver.queue.memory.guest_store_u16(first_entry, 4);
+    driver
+        .queue
+        .memory
+        .guest_store_u16(first_entry, Driver::DESCRIPTORS);
     machine.functions[0].retry_failed_io();
     assert_eq!(driver.wait(), (1, OK, 1));
     assert_eq!(machine.pausing.failed_writes(), FailedWrites::default());
@@ -1815,45 +1850,47 @@ fn a_reset_during_another_attempt_can_lose_writes() {
 /// until the I/O has ended (S-J6, D-37).
 #[test]
 fn the_file_stays_locked_until_the_io_ends() {
-    let host = FakeHost::new(DIRECT);
-    let _unblock = unblock_at_the_end(&host);
-    let path = std::env::current_exe().unwrap();
-    let directory = path.parent().unwrap();
-    let path = directory.join(format!("lock-test-{}", std::process::id()));
-    let open = || {
-        let mut options = File::options();
-        options.read(true).write(true).create(true).truncate(false);
-        options.open(&path).unwrap()
-    };
-    let try_lock = |file: &File| {
-        // SAFETY: all bytes of this structure can be zero.
-        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-        lock.l_type = libc::F_WRLCK as _;
-        // SAFETY: the kernel only reads the structure.
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) == 0 }
-    };
-    let (file, other) = (open(), open());
-    std::fs::remove_file(&path).unwrap();
-    assert!(try_lock(&file));
-    let disk = host.disk_with_file(file.into(), options());
-    let (machine, _) = machine(&[&disk]);
-    let mut driver = Driver::new(machine.first(), 0);
-    host.block();
-    for n in 0..THREADS as u16 + 1 {
-        driver.send(n, WRITE, 0, &[1; 512]);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        let path = std::env::current_exe().unwrap();
+        let directory = path.parent().unwrap();
+        let path = directory.join(format!("lock-test-{}", std::process::id()));
+        let open = || {
+            let mut options = File::options();
+            options.read(true).write(true).create(true).truncate(false);
+            options.open(&path).unwrap()
+        };
+        let try_lock = |file: &File| {
+            // SAFETY: all bytes of this structure can be zero.
+            let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+            lock.l_type = libc::F_WRLCK as _;
+            // SAFETY: the kernel only reads the structure.
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) == 0 }
+        };
+        let (file, other) = (open(), open());
+        std::fs::remove_file(&path).unwrap();
+        assert!(try_lock(&file));
+        let disk = host.disk_with_file(file.into(), options_with(threads));
+        let (machine, _) = machine(&[&disk]);
+        let mut driver = Driver::new(machine.first(), 0);
+        host.block();
+        for n in 0..threads as u16 + 1 {
+            driver.send(n, WRITE, 0, &[1; 512]);
+        }
+        wait_until("the I/O", || host.lock().blocked == threads);
+        drop(driver);
+        let (_, memory) = machine.end();
+        drop(disk);
+        assert!(!try_lock(&other), "the lock was lost");
+        assert!(Arc::strong_count(&memory) > 1);
+        host.unblock();
+        wait_until("the end of the I/O", || try_lock(&other));
+        wait_until("the RAM", || Arc::strong_count(&memory) == 1);
+        let calls = host.calls();
+        let writes = calls.iter().filter(|call| **call != Call::Flush);
+        assert_eq!(writes.count(), threads);
     }
-    wait_until("the I/O", || host.lock().blocked == THREADS);
-    drop(driver);
-    let (_, memory) = machine.end();
-    drop(disk);
-    assert!(!try_lock(&other), "the lock was lost");
-    assert!(Arc::strong_count(&memory) > 1);
-    host.unblock();
-    wait_until("the end of the I/O", || try_lock(&other));
-    wait_until("the RAM", || Arc::strong_count(&memory) == 1);
-    let calls = host.calls();
-    let writes = calls.iter().filter(|call| **call != Call::Flush);
-    assert_eq!(writes.count(), THREADS);
 }
 
 #[test]

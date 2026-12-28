@@ -22,7 +22,9 @@ use crate::devices::Health;
 use crate::host_work::{FailureReporter, WaitCause};
 use crate::pci::{IoCompletion, PciFunction, SlowOperations, StopCompletion};
 use crate::save::{SaveError, SaveFiles};
-use crate::virtio::tests::disk::{Call, DIRECT, FakeHost, options, unblock_at_the_end};
+use crate::virtio::tests::disk::{
+    Call, DIRECT, FakeHost, THREAD_COUNTS, options_with, unblock_at_the_end,
+};
 use crate::virtio::{DeviceThread, DiskOptions, VirtioPci, WriteErrors};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -944,9 +946,13 @@ struct Writer {
 
 impl Writer {
     fn start(host: &Arc<FakeHost>) -> Self {
+        Self::start_with(host, THREAD_COUNTS[0])
+    }
+
+    fn start_with(host: &Arc<FakeHost>, threads: usize) -> Self {
         let disk = host.disk(DiskOptions {
             write_errors: WriteErrors::Pause,
-            ..options()
+            ..options_with(threads)
         });
         let text = Text::default();
         let mut config = config(&image_with(writes_and_flushes()), b"");
@@ -996,39 +1002,41 @@ impl Writer {
 
 #[test]
 fn a_guest_does_not_notice_that_the_host_had_no_space() {
-    let host = FakeHost::new(DIRECT);
-    host.lock().full = true;
-    let writer = Writer::start(&host);
-    writer.wait_for(DISK);
-    // The reason comes first.
-    let mut events = Vec::new();
-    wait_until("the event about the pause", || {
-        events.extend(writer.events.try_iter());
-        events.contains(&Event::PausedForDisk)
-    });
-    let position = |is: fn(&Event) -> bool| events.iter().position(is);
-    let waits = position(|e| {
-        matches!(
-            e,
-            Event::DiskWaits {
-                slot: 2,
-                cause: WaitCause::NoSpace,
-                ..
-            }
-        )
-    });
-    let paused = position(|e| *e == Event::PausedForDisk);
-    assert!(waits.is_some() && waits < paused, "{events:?}");
-    // Whoever resumes the VM too early always learns that.
-    for _ in 0..50 {
-        writer.handle.resume_from(DISK, TIMEOUT).unwrap();
-        assert_eq!(writer.handle.status().pause_reasons, DISK);
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        host.lock().full = true;
+        let writer = Writer::start_with(&host, threads);
+        writer.wait_for(DISK);
+        // The reason comes first.
+        let mut events = Vec::new();
+        wait_until("the event about the pause", || {
+            events.extend(writer.events.try_iter());
+            events.contains(&Event::PausedForDisk)
+        });
+        let position = |is: fn(&Event) -> bool| events.iter().position(is);
+        let waits = position(|e| {
+            matches!(
+                e,
+                Event::DiskWaits {
+                    slot: 2,
+                    cause: WaitCause::NoSpace,
+                    ..
+                }
+            )
+        });
+        let paused = position(|e| *e == Event::PausedForDisk);
+        assert!(waits.is_some() && waits < paused, "{events:?}");
+        // Whoever resumes the VM too early always learns that.
+        for _ in 0..50 {
+            writer.handle.resume_from(DISK, TIMEOUT).unwrap();
+            assert_eq!(writer.handle.status().pause_reasons, DISK);
+        }
+        assert_eq!(writer.text.len(), 0);
+        let writes = host.calls().len();
+        assert!(writes >= 20, "{writes}");
+        host.lock().full = false;
+        writer.check_result(&host);
     }
-    assert_eq!(writer.text.len(), 0);
-    let writes = host.calls().len();
-    assert!(writes >= 20, "{writes}");
-    host.lock().full = false;
-    writer.check_result(&host);
 }
 
 /// The answer to a resume waits for the result of the writes, but not longer.
@@ -1055,80 +1063,84 @@ fn a_resume_does_not_wait_after_the_writes_have_succeeded() {
 /// is none, and the VM waits as without a save.
 #[test]
 fn a_write_that_fails_during_a_save_ends_only_the_save() {
-    let host = FakeHost::new(DIRECT);
-    let _unblock = unblock_at_the_end(&host);
-    host.block();
-    let writer = Writer::start(&host);
-    wait_until("the host has writes", || host.lock().blocked > 0);
-    let [state, ram] = [(); 2].map(|()| memory_file());
-    let files = SaveFiles {
-        state: &state,
-        ram: &ram,
-    };
-    let error = thread::scope(|scope| {
-        let save = scope.spawn(|| writer.handle.save(&files, TIMEOUT, &|| false).unwrap_err());
-        wait_until("the save has paused the VM", || {
-            writer.handle.status().pause_reasons.operator
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        host.block();
+        let writer = Writer::start_with(&host, threads);
+        wait_until("the host has writes", || host.lock().blocked == threads);
+        let [state, ram] = [(); 2].map(|()| memory_file());
+        let files = SaveFiles {
+            state: &state,
+            ram: &ram,
+        };
+        let error = thread::scope(|scope| {
+            let save = scope.spawn(|| writer.handle.save(&files, TIMEOUT, &|| false).unwrap_err());
+            wait_until("the save has paused the VM", || {
+                writer.handle.status().pause_reasons.operator
+            });
+            // Or a little later, when it stops the devices. Both are possible.
+            thread::sleep(WATCH);
+            host.lock().full = true;
+            host.unblock();
+            save.join().unwrap()
         });
-        // Or a little later, when it stops the devices. Both are possible.
-        thread::sleep(WATCH);
-        host.lock().full = true;
-        host.unblock();
-        save.join().unwrap()
-    });
-    assert!(
-        matches!(error, SaveError::Devices(_) | SaveError::Blocked(_)),
-        "{error}"
-    );
-    assert_eq!(state.metadata().unwrap().len(), 0);
-    writer.wait_for(DISK);
-    assert_eq!(writer.handle.state(), VmState::Paused);
-    assert_eq!(writer.text.len(), 0);
-    host.lock().full = false;
-    writer.check_result(&host);
+        assert!(
+            matches!(error, SaveError::Devices(_) | SaveError::Blocked(_)),
+            "{error}"
+        );
+        assert_eq!(state.metadata().unwrap().len(), 0);
+        writer.wait_for(DISK);
+        assert_eq!(writer.handle.state(), VmState::Paused);
+        assert_eq!(writer.text.len(), 0);
+        host.lock().full = false;
+        writer.check_result(&host);
+    }
 }
 
 /// The save would take back only its own pause, so the guest cannot do anything for the end.
 #[test]
 fn a_vm_that_a_disk_pauses_during_a_save_stays_paused_at_the_end() {
-    let host = FakeHost::new(DIRECT);
-    let _unblock = unblock_at_the_end(&host);
-    host.block();
-    let writer = Writer::start(&host);
-    wait_until("the host has writes", || host.lock().blocked > 0);
-    let [state, ram] = [(); 2].map(|()| memory_file());
-    let files = SaveFiles {
-        state: &state,
-        ram: &ram,
-    };
-    let (handle, for_hook) = (writer.handle.clone(), Arc::clone(&host));
-    hook::set(Point::VcpusPaused, move || {
-        for_hook.lock().full = true;
-        for_hook.unblock();
-        wait_until("the disk pauses the VM", || {
-            handle.0.lock().disk_hold == Hold::Complete
+    for threads in THREAD_COUNTS {
+        let host = FakeHost::new(DIRECT);
+        let _unblock = unblock_at_the_end(&host);
+        host.block();
+        let writer = Writer::start_with(&host, threads);
+        wait_until("the host has writes", || host.lock().blocked == threads);
+        let [state, ram] = [(); 2].map(|()| memory_file());
+        let files = SaveFiles {
+            state: &state,
+            ram: &ram,
+        };
+        let (handle, for_hook) = (writer.handle.clone(), Arc::clone(&host));
+        hook::set(Point::VcpusPaused, move || {
+            for_hook.lock().full = true;
+            for_hook.unblock();
+            wait_until("the disk pauses the VM", || {
+                handle.0.lock().disk_hold == Hold::Complete
+            });
+            assert!(handle.cancel_operations());
         });
-        assert!(handle.cancel_operations());
-    });
-    let error = writer.handle.save(&files, TIMEOUT, &|| false).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            SaveError::Canceled
-                | SaveError::Operation(OperationError::Canceled)
-                | SaveError::Blocked(_)
-        ),
-        "{error:?}"
-    );
-    let status = writer.handle.status();
-    assert_eq!(
-        (status.state, status.pause_reasons),
-        (VmState::Paused, DISK)
-    );
-    assert!(vm_is_paused(&writer.handle.0.lock()));
-    assert!(writer.handle.end());
-    assert_requested(&writer.result);
-    assert_eq!(writer.handle.failed_writes().waiting, [2]);
+        let error = writer.handle.save(&files, TIMEOUT, &|| false).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SaveError::Canceled
+                    | SaveError::Operation(OperationError::Canceled)
+                    | SaveError::Blocked(_)
+            ),
+            "{error:?}"
+        );
+        let status = writer.handle.status();
+        assert_eq!(
+            (status.state, status.pause_reasons),
+            (VmState::Paused, DISK)
+        );
+        assert!(vm_is_paused(&writer.handle.0.lock()));
+        assert!(writer.handle.end());
+        assert_requested(&writer.result);
+        assert_eq!(writer.handle.failed_writes().waiting, [2]);
+    }
 }
 
 /// The devices of a saved VM continue before its vCPUs, so a disk can pause it while somebody resumes

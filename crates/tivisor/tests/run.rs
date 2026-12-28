@@ -2063,28 +2063,41 @@ fn create_root_disk(files: &Directory, init: &[u8], disk: &Path, options: &[&str
 }
 
 fn boot_disk(files: &Directory, disk: &Path) -> Command {
-    boot_disk_as("--disk", files, disk)
+    boot_disk_with("", files, disk)
 }
 
-fn boot_disk_as(option: &str, files: &Directory, disk: &Path) -> Command {
+/// The options of `--disk-with`, with a comma after each.
+fn disk_with(options: &str, disk: &Path) -> OsString {
+    let mut value = OsString::from(format!("--disk-with={options}file="));
+    value.push(disk);
+    value
+}
+
+fn boot_disk_with(options: &str, files: &Directory, disk: &Path) -> Command {
     let mut command = tivisor(&["run", "--cpus", "2", "--memory-mib", "256"]);
     command.args([
         "--cmdline",
         "console=ttyS0 panic=-1 root=/dev/vda rw init=/init",
     ]);
     let kernel = files.file("kernel", &kernel());
-    command.arg("--kernel").arg(kernel).arg(option).arg(disk);
+    command.arg("--kernel").arg(kernel);
+    command.arg(disk_with(options, disk));
     command
 }
 
-/// Linux starts from a disk and turns the power off.
+/// Linux starts from a disk and turns the power off. The order of the disks is the one of the command
+/// line, whichever arguments add them. The first one has the most threads.
 #[test]
 fn linux_boots_from_its_root_disk() {
     let files = disk_directory();
     let disk = root_disk(&files, linux_init());
     let other = files.file("other", &[b'x'; 5 * 512]);
-    let mut command = boot_disk(&files, &disk);
+    let third = files.file("third,discard = x", &[b'x'; 6 * 512]);
+    let last = files.file("last", &[b'x'; 7 * 512]);
+    let mut command = boot_disk_with("io-threads=64,", &files, &disk);
     command.arg("--read-only-disk").arg(&other);
+    command.arg(disk_with("read-only,io-threads=9,", &third));
+    command.arg("--disk").arg(&last);
     let (code, output, errors) = Process::start(&mut command).finish();
     assert_eq!((code, &*errors), (Some(0), ""), "{output}");
     assert!(program_output(&output).contains("init: hello."), "{output}");
@@ -2092,10 +2105,10 @@ fn linux_boots_from_its_root_disk() {
         output.contains("[vda] 65536 512-byte logical blocks"),
         "{output}"
     );
-    assert!(
-        output.contains("[vdb] 5 512-byte logical blocks"),
-        "{output}"
-    );
+    for line in ["[vdb] 5", "[vdc] 6", "[vdd] 7"] {
+        let line = format!("{line} 512-byte logical blocks");
+        assert!(output.contains(&line), "{line}: {output}");
+    }
     assert_eq!(fs::read(&other).unwrap(), [b'x'; 5 * 512]);
 }
 
@@ -2202,18 +2215,18 @@ fn a_guest_gives_back_space_only_if_this_is_allowed() {
     fs::write(&disk, &content).unwrap();
     let full = used();
     assert!(full >= content.len() as u64, "{full}");
-    for (option, expected) in [
-        ("--disk", "refused"),
-        ("--disk-with-discard", "trimmed"),
+    for (options, expected) in [
+        ("", "refused"),
+        ("discard,", "trimmed"),
         // The file system is still good.
-        ("--disk", "refused"),
+        ("", "refused"),
     ] {
         let before = used();
-        let mut command = boot_disk_as(option, &files, &disk);
+        let mut command = boot_disk_with(options, &files, &disk);
         let (code, output, errors) = Process::start(&mut command).finish();
         assert_eq!((code, &*errors), (Some(0), ""), "{output}");
         assert!(output.contains(expected), "{output}");
-        println!("{option}: {before} bytes before, {} after", used());
+        println!("{options:?}: {before} bytes before, {} after", used());
         if expected == "trimmed" {
             let used = used();
             assert!(
@@ -2457,6 +2470,79 @@ fn an_unusable_disk_is_explained() {
     writer.wait();
     let _readers = [start("--read-only-disk"), start("--read-only-disk")];
     fails(&[("--disk", &good)], "somebody else uses it");
+}
+
+#[test]
+fn each_disk_has_the_threads_that_the_user_wants() {
+    let files = disk_directory();
+    let kernel = files.file("kernel", &bzimage(wait()));
+    let disks: Vec<_> = (0..5)
+        .map(|i| files.file(&format!("disk{i}"), &[0; 4096]))
+        .collect();
+    let mut command = run(&kernel, 1);
+    command.arg("--disk").arg(&disks[0]);
+    command.arg("--read-only-disk").arg(&disks[1]);
+    let mut process = Process::start(&mut command);
+    let output = wait_until_ready(&mut process, 1);
+    assert_eq!(threads(&process, "disk").len(), 16);
+    process.0.kill().unwrap();
+    process.wait();
+    join(output);
+
+    // As many as a VM can have.
+    let mut command = run(&kernel, 1);
+    for (disk, options) in disks.iter().zip([
+        "io-threads=64,",
+        "read-only,io-threads=64,",
+        "discard,io-threads=64,",
+        "io-threads=56,",
+        "",
+    ]) {
+        command.arg(disk_with(options, disk));
+    }
+    let mut process = Process::start(&mut command);
+    let output = wait_until_ready(&mut process, 1);
+    assert_eq!(threads(&process, "disk").len(), 256);
+    // The guest cannot turn its power off, so this ends all of them after 30 seconds.
+    process.signal(libc::SIGTERM);
+    thread::sleep(Duration::from_millis(1500));
+    process.signal(libc::SIGTERM);
+    let (code, _, errors) = process.finish();
+    assert_eq!(code, Some(143), "{errors}");
+    join(output);
+
+    // One more is a mistake in the arguments.
+    let mut command = run(&kernel, 1);
+    for disk in &disks[..4] {
+        command.arg(disk_with("io-threads=64,", disk));
+    }
+    let (code, _, errors) = Process::start(command.arg("--disk").arg(&disks[4])).finish();
+    assert_eq!(code, Some(2), "{errors}");
+    assert!(errors.contains("have 264 threads for I/O"), "{errors}");
+}
+
+/// As with the threads of the vCPUs, there are not enough addresses for the stacks.
+#[test]
+fn a_disk_without_its_threads_is_an_ordinary_error() {
+    let files = disk_directory();
+    let kernel = files.file("kernel", &bzimage(wait()));
+    let disk = files.file("disk", &[0; 4096]);
+    let mut command = run(&kernel, 1);
+    command.arg(disk_with("io-threads=64,", &disk));
+    command.env("RUST_MIN_STACK", (1 << 30).to_string());
+    command.env("MALLOC_ARENA_MAX", "1");
+    limit(&mut command, libc::RLIMIT_AS, (32 << 30) + (512 << 20));
+    let (code, output, errors) = Process::start(&mut command).finish();
+    assert_eq!((code, &*output), (Some(1), ""), "{errors}");
+    assert!(
+        errors.starts_with("error: cannot start the VM: "),
+        "{errors}"
+    );
+    assert!(
+        errors.contains("Resource temporarily unavailable"),
+        "{errors}"
+    );
+    assert!(!errors.contains("panicked"), "{errors}");
 }
 
 /// The limit in `run.rs`.
