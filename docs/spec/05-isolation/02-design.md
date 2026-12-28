@@ -88,7 +88,7 @@
 
 | クレート | 内容 |
 |---|---|
-| `tivisor-common` | 一覧から seccomp のフィルターを作り、かける処理。Landlock の規則。ケイパビリティを捨てる処理と、`PR_SET_DUMPABLE`。どのスレッドにも要る呼び出しの一覧（`Allowed::common`）。隔離のほかの部品もある（[変数の処理の設計](../03-firmware-boot/06-variable-service.md)の 8.1） |
+| `tivisor-common` | 一覧から seccomp のフィルターを作り、かける処理。Landlock の規則。ケイパビリティを捨てる処理と、`PR_SET_DUMPABLE`。どのスレッドにも要る呼び出しの一覧（`Allowed::common`）。VMM と変数の処理の通信で使う呼び出しの一覧（`variables::add_calls`。両方のプログラムで、通信を行うスレッドだけに足す）。隔離のほかの部品もある（[変数の処理の設計](../03-firmware-boot/06-variable-service.md)の 8.1） |
 | `tivisor-variables` | 保存先のディレクトリで使う呼び出しの一覧（`Directory::add_calls`）。プロセスの一覧と制限の順序は、まだない |
 | `tivisor` | プロセス全体とスレッドごとの一覧、制限をかける順序、スレッドを作る関数、Landlock で許可するディレクトリ |
 

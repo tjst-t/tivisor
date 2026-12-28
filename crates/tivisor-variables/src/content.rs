@@ -6,9 +6,9 @@
 use std::fmt;
 
 use tivisor_common::codec::{Error, Item, read_all};
-use tivisor_common::generation::{Generation, GenerationNumber, StoreId};
+use tivisor_common::generation::{Generation, GenerationNumber, Reason, StoreId};
+use tivisor_common::record;
 use tivisor_common::sha256::sha256;
-use tivisor_common::{codes, record};
 
 const MAGIC: [u8; 8] = *b"TVUEFIV\0";
 /// Changes whenever anything in the format changes.
@@ -249,29 +249,6 @@ record!(Error; Time {
         && minute < 60
         && second < 60;
     if is_possible { Ok(()) } else { Err("the time of a signature") }
-});
-
-/// Why a generation exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reason {
-    /// The guest has changed a variable.
-    Guest,
-    /// The store was created.
-    Created,
-    /// A start uses the content of an earlier generation (6.5).
-    Start,
-    /// The VM was restored, and the content is from the saved data.
-    Restored,
-    /// Somebody has changed the store while the VM was stopped.
-    Changed,
-}
-
-codes!(Error; Reason: u8 as "the reason for a generation" {
-    Guest = 1,
-    Created = 2,
-    Start = 3,
-    Restored = 4,
-    Changed = 5,
 });
 
 /// Where the content of a generation comes from.

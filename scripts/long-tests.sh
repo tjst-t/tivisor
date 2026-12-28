@@ -4,7 +4,7 @@
 #
 # Without arguments, all of them. Otherwise only these steps, for example
 # `scripts/long-tests.sh lib clock`: "lib" (the tests in src/), "variables" (the crate
-# tivisor-variables) and the names of the files in crates/tivisor/tests/.
+# tivisor-variables, and its messages in tivisor-common) and the names of the files in crates/tivisor/tests/.
 #
 # The end shows the exit code and the time of each step, and in how many lines its tests say that they
 # could not decide something ("no verdict"). The exit code is 1 if any step failed, but not for these.
@@ -73,7 +73,9 @@ for step in "$@"; do
     {
         case $step in
         lib) run tivisor --lib --bins ;;
-        variables) run tivisor-variables --lib ;;
+        variables)
+            run tivisor-variables --lib && run tivisor-common --test variables
+            ;;
         *) run tivisor --test "$step" ;;
         esac
         echo $? >"$work/code"

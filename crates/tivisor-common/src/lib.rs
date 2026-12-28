@@ -8,6 +8,7 @@
 //! - [`codec`]: how values become bytes, and back
 //! - [`sha256`]: a hash
 //! - [`generation`]: how a state of the UEFI variables or the TPM is named
+//! - [`variables`]: the messages between the VMM and the process with the UEFI variables
 //! - [`random`]: random names
 //! - [`open_file`]: what the host knows about an open file
 //!
@@ -27,6 +28,9 @@ extern crate self as tivisor_common;
 #[cfg(test)]
 #[path = "../tests/common/filter.rs"]
 mod filter;
+#[cfg(test)]
+#[path = "../tests/common/variable_peer.rs"]
+mod variable_peer;
 
 pub mod codec;
 pub mod generation;
@@ -36,6 +40,7 @@ pub mod process;
 pub mod random;
 pub mod seccomp;
 pub mod sha256;
+pub mod variables;
 
 use std::io;
 

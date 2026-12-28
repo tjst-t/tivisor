@@ -1,6 +1,6 @@
 //! How the files are used, and what is left of them when something fails.
 
-use tivisor_common::generation::{Generation, GenerationNumber, StoreId};
+use tivisor_common::generation::{Generation, GenerationNumber, Reason, StoreId};
 
 use crate::content::*;
 use crate::store::*;

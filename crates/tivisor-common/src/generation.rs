@@ -8,7 +8,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::codec::{Error, Item, LIST_MIN_LEN, Reader, read_list, write_list};
-use crate::random;
+use crate::{codes, random};
 
 const MAX_HASH_LEN: usize = 64;
 
@@ -148,6 +148,11 @@ impl Generation {
         [&[HASH_SHA256][..], &sha256].concat()
     }
 
+    /// Whether it has a hash like those of [`Self::hash_of`]. The record accepts others too.
+    pub fn is_of_variables(&self) -> bool {
+        self.hash.len() == HASH_SHA256_LEN && self.hash.first() == Some(&HASH_SHA256)
+    }
+
     fn check(&self) -> Result<(), Error> {
         match self.hash.is_empty() {
             true => Err(Error::Value("a generation has no hash")),
@@ -192,16 +197,39 @@ impl FromStr for Generation {
                 sequence: sequence?,
             };
             let hash = from_hex(hash)?;
-            let is_known = hash.len() == HASH_SHA256_LEN && hash.first() == Some(&HASH_SHA256);
-            is_known.then_some(Self {
+            let generation = Self {
                 store,
                 number,
                 hash,
-            })
+            };
+            generation.is_of_variables().then_some(generation)
         };
         parse().ok_or(TextError::Generation)
     }
 }
+
+/// Why a generation of UEFI variables exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The guest has changed a variable.
+    Guest,
+    /// The store was created.
+    Created,
+    /// A start uses the content of an earlier generation (6.5).
+    Start,
+    /// The VM was restored, and the content is from the saved data.
+    Restored,
+    /// Somebody has changed the store while the VM was stopped.
+    Changed,
+}
+
+codes!(Error; Reason: u8 as "the reason for a generation" {
+    Guest = 1,
+    Created = 2,
+    Start = 3,
+    Restored = 4,
+    Changed = 5,
+});
 
 /// Orders generations. A plain counter is not enough, because two hosts could use the same number
 /// for different contents.

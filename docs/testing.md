@@ -51,7 +51,7 @@ Some tests take minutes, so `cargo test` shows them as ignored. This runs all of
 ```sh
 scripts/long-tests.sh          # needs 16 GiB of available memory, and 4 GiB in /tmp
 scripts/long-tests.sh clock    # only one part, here the long tests in tests/clock.rs
-scripts/long-tests.sh variables    # the store of the UEFI variables, about 3 minutes
+scripts/long-tests.sh variables    # the store of the UEFI variables and the messages for it, about 5 minutes
 ```
 
 The tests with a real tap interface are separate, because they need the permission to create one:
