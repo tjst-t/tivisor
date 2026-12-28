@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use super::pool::{Buffer, Storage};
 use super::{DiskError, DiskOptions};
 use crate::seccomp::{Allowed, Argument};
+use crate::{open_file, received};
 
 fn check(result: libc::c_int) -> io::Result<()> {
     if result < 0 {
@@ -183,33 +184,13 @@ pub(super) struct Checked {
 /// Checks whether a file can be a disk with these options.
 pub(super) fn examine(file: &OwnedFd, options: &DiskOptions) -> Result<Checked, DiskError> {
     let file = file.as_fd();
-    // SAFETY: the call has no memory operand.
-    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-    check(flags)?;
+    let flags = received::flags(file)?;
     if flags & libc::O_DIRECT == 0 {
         return Err(DiskError::NotDirect);
     }
-    // The host would ignore the positions of all writes.
-    if flags & libc::O_APPEND != 0 {
-        return Err(DiskError::Appends);
-    }
-    let access = if options.read_only {
-        libc::O_RDONLY
-    } else {
-        libc::O_RDWR
-    };
-    // This also refuses descriptors that only name a file (`O_PATH`).
-    if flags & (libc::O_ACCMODE | libc::O_PATH) != access {
-        return Err(DiskError::Access {
-            read_only: options.read_only,
-        });
-    }
+    check_flags(flags, options.read_only)?;
     let status = status(file)?;
-    let is_block_device = match u32::from(status.stx_mode) & libc::S_IFMT {
-        libc::S_IFREG => false,
-        libc::S_IFBLK => true,
-        _ => return Err(DiskError::NotADisk),
-    };
+    let is_block_device = is_block_device(&status)?;
     let size = size(file)?;
     // A size of 0 would make the tests below meaningless.
     super::sectors(size, options.logical_block)?;
@@ -227,6 +208,80 @@ pub(super) fn examine(file: &OwnedFd, options: &DiskOptions) -> Result<Checked, 
         storage,
         size,
         alignment,
+    })
+}
+
+fn check_flags(flags: libc::c_int, read_only: bool) -> Result<(), DiskError> {
+    // The host would ignore the positions of all writes.
+    if flags & libc::O_APPEND != 0 {
+        return Err(DiskError::Appends);
+    }
+    let access = if read_only {
+        libc::O_RDONLY
+    } else {
+        libc::O_RDWR
+    };
+    // This also refuses descriptors that only name a file (`O_PATH`).
+    if flags & (libc::O_ACCMODE | libc::O_PATH) != access {
+        return Err(DiskError::Access { read_only });
+    }
+    Ok(())
+}
+
+/// Whether this is a block device, and not a regular file. Nothing else can be a disk.
+fn is_block_device(status: &libc::statx) -> Result<bool, DiskError> {
+    match u32::from(status.stx_mode) & libc::S_IFMT {
+        libc::S_IFREG => Ok(false),
+        libc::S_IFBLK => Ok(true),
+        _ => Err(DiskError::NotADisk),
+    }
+}
+
+/// Does for a file that somebody else has opened what [`examine`] and all other VMs depend on:
+/// `O_DIRECT` and the lock. A file of the wrong kind stays as it is.
+pub(super) fn prepare(file: BorrowedFd<'_>, read_only: bool) -> Result<(), DiskError> {
+    let flags = received::flags(file)?;
+    if flags & libc::O_PATH != 0 {
+        return Err(DiskError::OnlyAName);
+    }
+    is_block_device(&status(file)?)?;
+    check_flags(flags, read_only)?;
+    received::add_flag(file, flags, libc::O_DIRECT).map_err(|e| match e.raw_os_error() {
+        Some(libc::EINVAL) => DiskError::NoDirectIo,
+        _ => DiskError::Host(e),
+    })?;
+    lock(file, read_only)
+}
+
+/// Locks the file for as long as it is open, also by I/O that is still in flight. Only
+/// programs that ask for such a lock too notice it (S-J6). If the same open file has such a lock
+/// already, it gets this one instead.
+pub(super) fn lock(file: BorrowedFd<'_>, read_only: bool) -> Result<(), DiskError> {
+    // SAFETY: all bytes of this structure can be zero. It then covers the whole file.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = if read_only {
+        libc::F_RDLCK
+    } else {
+        libc::F_WRLCK
+    } as libc::c_short;
+    // SAFETY: the kernel only reads the structure.
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) };
+    check(result).map_err(|e| match e.raw_os_error() {
+        Some(libc::EAGAIN | libc::EACCES) => DiskError::InUse { read_only },
+        _ => DiskError::Lock(e),
+    })
+}
+
+/// What two descriptors of the same file or block device have in common, however it was opened.
+pub(super) fn identity(file: BorrowedFd<'_>) -> io::Result<(bool, u64, u64)> {
+    let status = open_file::status(&file)?;
+    Ok(match status.st_mode & libc::S_IFMT {
+        // One device can have more than one name.
+        libc::S_IFBLK => (true, status.st_rdev, 0),
+        _ => {
+            let (device, inode) = open_file::identity(&status);
+            (false, device, inode)
+        }
     })
 }
 

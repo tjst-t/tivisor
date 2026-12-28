@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::NicError;
 use super::header::{HEADER_LEN, Offloads};
+use crate::received;
 
 /// The operations of a tap. The tests replace them. None of them waits for a frame or for room.
 pub(in super::super) trait Tap: Send + Sync {
@@ -149,14 +150,8 @@ impl HostTap {
     ///
     /// The host has no way to ask for the offloads that it supports, except to set them.
     pub(in super::super) fn without_changes(file: Arc<OwnedFd>) -> Result<Self, NicError> {
-        // SAFETY: the call has no memory operand.
-        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        if flags & libc::O_ACCMODE != libc::O_RDWR {
-            return Err(NicError::Access);
-        }
+        let flags = received::flags(file.as_fd())?;
+        check_access(flags)?;
         if flags & libc::O_NONBLOCK == 0 {
             return Err(NicError::Blocks);
         }
@@ -187,6 +182,26 @@ impl HostTap {
         }
         apply(Setting::offloads(offloads)).map_err(NotSet::Offloads)
     }
+}
+
+fn check_access(flags: libc::c_int) -> Result<(), NicError> {
+    match flags & libc::O_ACCMODE {
+        libc::O_RDWR => Ok(()),
+        _ => Err(NicError::Access),
+    }
+}
+
+/// Checks a tap that somebody else has opened, and adds `O_NONBLOCK`. That belongs to the open file, and
+/// not to the tap, so a restore can do this too. Another kind of file stays as it is.
+pub(in super::super) fn prepare(file: BorrowedFd<'_>) -> Result<(), NicError> {
+    let flags = received::flags(file)?;
+    if flags & libc::O_PATH != 0 {
+        return Err(NicError::OnlyAName);
+    }
+    check_mode(mode(file)?)?;
+    check_access(flags)?;
+    received::add_flag(file, flags, libc::O_NONBLOCK)?;
+    Ok(())
 }
 
 fn check(result: libc::c_int) -> io::Result<()> {

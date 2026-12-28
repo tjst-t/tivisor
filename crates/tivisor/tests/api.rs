@@ -26,6 +26,8 @@ mod descriptors;
 mod directory;
 #[path = "api/hidden.rs"]
 mod hidden;
+#[path = "common/pass.rs"]
+mod pass;
 #[path = "api/save.rs"]
 mod save;
 #[path = "api/start.rs"]

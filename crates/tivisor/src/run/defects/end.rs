@@ -480,13 +480,15 @@ fn the_disks_stay_locked_as_long_as_anything_can_use_them() {
         wait_for(&lines, MARK.trim_end());
         wait_for_status(&socket, ENDED);
         let disk = DiskArgument::new(files.0.join("disk"), DiskKind::Writable);
-        let error = disk.open(&disk.find().unwrap(), WriteErrors::Report).err();
+        let error = disk
+            .open(disk.find().unwrap().as_ref(), &[], WriteErrors::Report)
+            .err();
         assert_eq!(error.is_some(), is_locked, "{name}: {error:?}");
         drop(process);
         // Another test can start a process at the same moment. Until that has its program, it has a copy
         // of the descriptor from above, with the lock.
         let start = Instant::now();
-        while let Err(e) = disk.open(&disk.find().unwrap(), WriteErrors::Report) {
+        while let Err(e) = disk.open(disk.find().unwrap().as_ref(), &[], WriteErrors::Report) {
             assert!(start.elapsed() < TIMEOUT, "{name}: {e}");
             thread::sleep(Duration::from_millis(1));
         }

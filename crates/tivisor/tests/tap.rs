@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -24,7 +25,14 @@ mod linux_events;
 #[path = "common/net_guest.rs"]
 mod net_guest;
 #[path = "../src/nic.rs"]
+#[expect(dead_code, reason = "only the command uses everything")]
 mod nic;
+#[path = "common/only_descriptors.rs"]
+mod only_descriptors;
+#[path = "common/pass.rs"]
+mod pass;
+#[path = "common/refuse.rs"]
+mod refuse;
 #[path = "common/remote.rs"]
 mod remote;
 #[path = "common/stuck.rs"]
@@ -109,9 +117,14 @@ fn start(directory: &Directory, mut command: Command, nics: &[String]) -> Progra
     start_without_kernel(directory, command, nics)
 }
 
+/// The values with options are for descriptors.
 fn start_without_kernel(directory: &Directory, mut command: Command, nics: &[String]) -> Program {
     for nic in nics {
-        command.arg("--nic").arg(nic);
+        let name = match nic.starts_with("mac=") {
+            true => "--nic-with",
+            false => "--nic",
+        };
+        command.arg(name).arg(nic);
     }
     command.stdout(File::create(directory.0.join("output")).unwrap());
     command.stderr(File::create(directory.0.join("messages")).unwrap());
@@ -123,6 +136,17 @@ fn start_without_kernel(directory: &Directory, mut command: Command, nics: &[Str
 #[test]
 #[ignore = "run by scripts/tap-tests.sh"]
 fn linux_exchanges_data_with_the_host_tap() {
+    exchange_data(false);
+}
+
+/// The process cannot open anything, also not the taps, and Linux restarts the VM.
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn linux_exchanges_data_with_a_received_host_tap() {
+    exchange_data(true);
+}
+
+fn exchange_data(with_descriptors: bool) {
     /// Two for each boot.
     const CONNECTIONS: usize = 6;
     let directory = Directory::new();
@@ -132,11 +156,31 @@ fn linux_exchanges_data_with_the_host_tap() {
     };
     let listener = TcpListener::bind("10.0.0.1:5000").expect("use scripts/tap-tests.sh");
     listener.set_nonblocking(true).unwrap();
-    let mut program = run(
-        &directory,
-        // The guest uses the last one. The other one is here because all must have one limit.
-        &[format!("tap1,{OTHER_MAC}"), format!("tap0,{MAC}")],
-    );
+    // The guest uses the last one. The other one is here because all must have one limit.
+    let mut program = if with_descriptors {
+        let taps = ["tap1", "tap0"].map(open);
+        let image = File::open(directory.write("image", &boot::kernel())).unwrap();
+        let initramfs = directory.write("ramdisk", &net_guest::initramfs());
+        let initramfs = File::open(initramfs).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        command.args(["run", "--cpus=2", "--memory-mib=256"]);
+        command.args(["--kernel=/dev/fd/970", "--initramfs=/dev/fd/971"]);
+        command.arg("--cmdline");
+        command.arg(net_guest::command_line(SECOND_CLIENT));
+        for (file, number) in [(&image, 970), (&initramfs, 971)] {
+            pass::pass(&mut command, file, number);
+        }
+        for (tap, number) in taps.iter().zip(972..) {
+            assert_eq!(flags(tap) & libc::O_NONBLOCK, 0);
+            pass::pass(&mut command, tap, number);
+        }
+        only_descriptors::restrict(&mut command);
+        let nics = [received(972, OTHER_MAC), received(973, MAC)];
+        start_without_kernel(&directory, command, &nics)
+    } else {
+        let nics = [format!("tap1,{OTHER_MAC}"), format!("tap0,{MAC}")];
+        run(&directory, &nics)
+    };
     for connection in 0..CONNECTIONS {
         let stream = accept(&listener, || {
             let ended = program.0.try_wait().unwrap();
@@ -159,6 +203,16 @@ fn linux_exchanges_data_with_the_host_tap() {
     // The last one may not have been printed.
     let works = program_output(&output).matches(WORKS).count();
     assert!(works >= CONNECTIONS - 1, "{output}");
+}
+
+/// The value of `--nic-with`.
+fn received(number: i32, mac: &str) -> String {
+    format!("mac={mac},mtu=1500,fd={number}")
+}
+
+fn flags(file: &File) -> libc::c_int {
+    // SAFETY: the call has no memory operand.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) }
 }
 
 /// Waits for the guest. `check` fails if it has ended.
@@ -197,7 +251,7 @@ fn a_connection_survives_a_restore_host_tap() {
     listener.set_nonblocking(true).unwrap();
     let limit = OffloadLimit::new();
     let nic = nic::NicArgument::parse(&format!("tap0,{MAC}")).unwrap();
-    let nic = nic.open(limit, false).unwrap();
+    let nic = nic.open(&[], limit, false).unwrap();
     // The places are those of `tivisor run`.
     let add_devices = Box::new(move |vm: &_, root: &mut tivisor::pci::PciRoot, _: &mut _| {
         let thread = DeviceThread::with_nics(std::slice::from_ref(&nic))?;
@@ -280,7 +334,30 @@ fn a_connection_survives_a_restore_host_tap() {
     assert!(messages.contains("was started with a kernel"), "{messages}");
     assert!(messages.contains("has changed nothing"), "{messages}");
     assert_eq!(settings("tap0"), unused, "{messages}");
-    let mut program = restore(&nics);
+    // The same with a descriptor that this process keeps. The next attempt can use it too.
+    let tap = open("tap0");
+    let restore_received = |mac: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        command.arg("restore").arg(&saved);
+        pass::pass(&mut command, &tap, 970);
+        start(&directory, command, &[received(970, mac)])
+    };
+    for (nic, expected) in [
+        (received(970, OTHER_MAC), "the MAC address"),
+        (format!("mac={MAC},mtu=1400,fd=970"), "the MTU"),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        command.arg("restore").arg(&saved);
+        pass::pass(&mut command, &tap, 970);
+        assert_eq!(start(&directory, command, &[nic]).wait().code(), Some(1));
+        let messages = read("messages");
+        assert!(messages.contains(expected), "{messages}");
+        assert!(messages.contains("has changed nothing"), "{messages}");
+        assert_eq!(settings_of(&tap, "tap0"), unused, "{messages}");
+        // This belongs to the open file, and not to the tap.
+        assert_ne!(flags(&tap) & libc::O_NONBLOCK, 0);
+    }
+    let mut program = restore_received(MAC);
     let result = net_guest::exchange(Rest(&first, &stream));
     assert!(
         result.is_ok(),
@@ -548,7 +625,12 @@ struct Settings {
 /// Nobody else may have the tap open.
 #[track_caller]
 fn settings(name: &str) -> Settings {
-    let tap = open(name);
+    settings_of(&open(name), name)
+}
+
+/// `tap` is the open interface with this name.
+#[track_caller]
+fn settings_of(tap: &File, name: &str) -> Settings {
     let mut header = 0;
     // SAFETY: the kernel only writes the number.
     let result = unsafe { libc::ioctl(tap.as_raw_fd(), libc::TUNGETVNETHDRSZ, &raw mut header) };
@@ -582,10 +664,14 @@ fn settings(name: &str) -> Settings {
 /// Opens an existing tap, which changes none of its settings.
 #[track_caller]
 fn open(name: &str) -> File {
+    open_with(name, libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR)
+}
+
+#[track_caller]
+fn open_with(name: &str, flags: libc::c_int) -> File {
     let tap = File::options().read(true).write(true).open("/dev/net/tun");
     let tap = tap.unwrap();
     let mut request = request(name);
-    let flags = libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR;
     request.ifr_ifru.ifru_flags = flags as libc::c_short;
     // SAFETY: the kernel uses only the structure.
     let result = unsafe { libc::ioctl(tap.as_raw_fd(), libc::TUNSETIFF, &raw mut request) };
@@ -640,6 +726,78 @@ fn a_tap_that_cannot_be_used_is_an_error_host_tap() {
         let messages = fs::read_to_string(directory.0.join("messages")).unwrap();
         assert_eq!(status.code(), Some(1), "{names:?}: {messages}");
         assert!(messages.contains(expected), "{names:?}: {messages}");
+    }
+}
+
+/// A mistake of whoever has opened the tap has a reason that tells it.
+#[test]
+#[ignore = "run by scripts/tap-tests.sh"]
+fn a_received_file_that_is_no_usable_host_tap_is_an_error() {
+    let tap = open("tap0");
+    let copy = tap.try_clone().unwrap();
+    let no_interface = File::options().read(true).write(true).open("/dev/net/tun");
+    let no_interface = no_interface.unwrap();
+    let without_header = open_with("tap1", libc::IFF_TAP | libc::IFF_NO_PI);
+    let tun = open_with("tun0", libc::IFF_TUN | libc::IFF_NO_PI);
+    let null = File::open("/dev/null").unwrap();
+    let mut only_name = File::options();
+    let only_name = only_name.read(true).custom_flags(libc::O_PATH);
+    let only_name = only_name.open("/dev/net/tun").unwrap();
+    let other = open("tap2");
+    // Starts a VM that has two network interfaces if `second` is there.
+    let start_with = |first: &File, second: Option<&File>, knows_call: bool| {
+        let directory = Directory::new();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        command.args(["run", "--cpus=1", "--memory-mib=256"]);
+        let mut nics = vec![received(970, MAC)];
+        pass::pass(&mut command, first, 970);
+        if let Some(second) = second {
+            nics.push(received(971, OTHER_MAC));
+            pass::pass(&mut command, second, 971);
+        }
+        if !knows_call {
+            refuse::refuse(&mut command, libc::SYS_kcmp, None);
+        }
+        let mut program = start(&directory, command, &nics);
+        let read = || fs::read_to_string(directory.0.join("messages")).unwrap();
+        let output = || fs::read(directory.0.join("output")).unwrap();
+        let start = Instant::now();
+        // Until the guest runs, or the start has failed.
+        while output().is_empty() {
+            if let Some(status) = program.0.try_wait().unwrap() {
+                return (status.code(), read());
+            }
+            assert!(start.elapsed() < TIMEOUT);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (None, read())
+    };
+    for (first, second, expected) in [
+        (&null, None, "it is not a tap interface"),
+        (&tun, None, "it is not a tap interface"),
+        (&only_name, None, "only names a file (O_PATH)"),
+        (&no_interface, None, "the tap has no interface"),
+        (&without_header, None, "IFF_VNET_HDR is missing"),
+        (&tap, Some(&copy), "fd=971: it is the same tap as fd=970"),
+    ] {
+        let before = flags(first);
+        let (code, messages) = start_with(first, second, true);
+        assert_eq!(code, Some(1), "{expected}: {messages}");
+        assert!(messages.contains("cannot use the network interface fd="));
+        assert!(messages.contains(expected), "{expected}: {messages}");
+        if second.is_none() {
+            assert_eq!(flags(first), before, "{expected}");
+        }
+    }
+    let warning = "warning: cannot find out whether two network interfaces have the same tap";
+    for (second, knows_call, is_warned) in [
+        (Some(&other), true, false),
+        (Some(&other), false, true),
+        (None, false, false),
+    ] {
+        let (code, messages) = start_with(&tap, second, knows_call);
+        assert_eq!(code, None, "{messages}");
+        assert_eq!(messages.contains(warning), is_warned, "{messages}");
     }
 }
 

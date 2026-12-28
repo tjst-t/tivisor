@@ -1,19 +1,18 @@
-//! Opens and locks the files of disks for `tivisor run`.
-//!
-//! That this process opens them itself is only for the time until there is a management API.
-//! The VMM will then receive open descriptors, with the lock on them.
+//! Opens and locks the files of disks for `tivisor run`, or takes those that whoever has started this
+//! process has opened.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use tivisor::received;
 use tivisor::virtio::{Disk, DiskError, DiskOptions, WriteErrors};
 
-use crate::preparation::{ArgumentFile, FoundFile};
+use crate::preparation::{ArgumentFile, FoundFile, descriptor_of, is_refused};
 
 /// Most threads for the I/O of all disks of a VM together. 30 disks with the default need 240, so
 /// this refuses no VM without `io-threads`. What a stop has to wait for, the memory, and the number
@@ -23,10 +22,25 @@ pub const MOST_IO_THREADS: usize = 256;
 /// A disk on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskArgument {
-    pub path: PathBuf,
+    pub source: DiskSource,
     pub kind: DiskKind,
     /// See [`DiskOptions::io_threads`].
     pub io_threads: usize,
+}
+
+/// Where the file or the block device of a disk comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskSource {
+    /// This process opens it.
+    File(PathBuf),
+    /// This process has inherited it open, as the descriptor with this number.
+    Descriptor(RawFd),
+}
+
+impl<T: Into<PathBuf>> From<T> for DiskSource {
+    fn from(path: T) -> Self {
+        Self::File(path.into())
+    }
 }
 
 /// What the guest can do with a disk.
@@ -47,9 +61,9 @@ impl DiskArgument {
     const READ_ONLY: &str = "--read-only-disk";
 
     /// A disk without options.
-    pub fn new(path: impl Into<PathBuf>, kind: DiskKind) -> Self {
+    pub fn new(source: impl Into<DiskSource>, kind: DiskKind) -> Self {
         Self {
-            path: path.into(),
+            source: source.into(),
             kind,
             io_threads: DiskOptions::default().io_threads,
         }
@@ -66,16 +80,29 @@ impl DiskArgument {
         }
     }
 
-    /// The file is the last option, so its name can contain anything.
+    /// The file is the last option, so its name can contain anything. A descriptor is there too, so
+    /// that both forms have the same order.
     fn with_options(value: &OsStr) -> Result<Self, String> {
         let (mut discard, mut read_only, mut io_threads) = (false, false, None);
         let mut rest = value.as_bytes();
-        let path = loop {
+        let source = loop {
             if let Some(path) = rest.strip_prefix(b"file=") {
-                break path;
+                if path.is_empty() {
+                    return Err("file= needs the path of a file".into());
+                }
+                break DiskSource::from(OsStr::from_bytes(path));
+            }
+            if let Some(number) = rest.strip_prefix(b"fd=") {
+                break DiskSource::Descriptor(received::parse_number(number).ok_or_else(|| {
+                    format!(
+                        "fd= has to be the last option, with the number of a descriptor that is \
+                         not a standard stream (0 to 2), and not {:?}",
+                        OsStr::from_bytes(number)
+                    )
+                })?);
             }
             let Some(end) = rest.iter().position(|&b| b == b',') else {
-                return Err("file=FILE is missing; it has to be the last option".into());
+                return Err("file=FILE or fd=N is missing; it has to be the last option".into());
             };
             let option = &rest[..end];
             rest = &rest[end + 1..];
@@ -99,9 +126,6 @@ impl DiskArgument {
                 ));
             }
         };
-        if path.is_empty() {
-            return Err("file= needs the path of a file".into());
-        }
         let kind = match (read_only, discard) {
             (false, false) => DiskKind::Writable,
             (false, true) => DiskKind::WithDiscard,
@@ -114,7 +138,7 @@ impl DiskArgument {
                 );
             }
         };
-        let mut disk = Self::new(OsStr::from_bytes(path), kind);
+        let mut disk = Self::new(source, kind);
         disk.io_threads = io_threads.unwrap_or(disk.io_threads);
         Ok(disk)
     }
@@ -148,7 +172,12 @@ impl DiskArgument {
         if !has_default_threads {
             options.push_str(&format!("io-threads={},", self.io_threads));
         }
-        let path = &self.path;
+        let path = match &self.source {
+            DiskSource::File(path) => path,
+            DiskSource::Descriptor(number) => {
+                return format!("{} {options}fd={number}", Self::WITH_OPTIONS);
+            }
+        };
         match self.kind {
             DiskKind::Writable if has_default_threads => format!("{} {path:?}", Self::WRITABLE),
             DiskKind::ReadOnly if has_default_threads => format!("{} {path:?}", Self::READ_ONLY),
@@ -160,9 +189,27 @@ impl DiskArgument {
         self.kind == DiskKind::ReadOnly
     }
 
-    /// Finds the file for [`Self::open`]. The error is a message for the user.
-    pub fn find(&self) -> Result<ArgumentFile, String> {
-        ArgumentFile::find(&self.path).map_err(|e| {
+    /// The file that this process opens.
+    pub fn path(&self) -> Option<&Path> {
+        match &self.source {
+            DiskSource::File(path) => Some(path),
+            DiskSource::Descriptor(_) => None,
+        }
+    }
+
+    /// The number of the descriptor that this process has inherited for the disk.
+    pub fn descriptor(&self) -> Option<RawFd> {
+        match self.source {
+            DiskSource::File(_) => None,
+            DiskSource::Descriptor(number) => Some(number),
+        }
+    }
+
+    /// Finds the file for [`Self::open`], if this process has to open it. The error is a message for the
+    /// user.
+    pub fn find(&self) -> Result<Option<ArgumentFile>, String> {
+        let find = |path| ArgumentFile::find(path).map(Some);
+        self.path().map_or(Ok(None), find).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound && self.seems_to_have_options() {
                 self.failed(&format!(
                     "{e}\nhint: options only work with {0}, and file= has to be the last one: {0} \
@@ -178,20 +225,63 @@ impl DiskArgument {
     /// Whether the name of the file has something that looks like an option. A file can have such a
     /// name, so this is only for an explanation after an error.
     fn seems_to_have_options(&self) -> bool {
-        let name = self.path.as_os_str().as_bytes();
+        let name = self.path().unwrap_or(Path::new(""));
+        let name = name.as_os_str().as_bytes();
         [&b",io-threads="[..], b",discard", b",read-only"]
             .iter()
             .any(|option| name.windows(option.len()).any(|part| part == *option))
     }
 
     fn failed(&self, error: &dyn std::fmt::Display) -> String {
-        // The name can contain anything, so it is printed with quotes and without control
-        // characters.
-        format!("cannot use the disk {:?}: {error}", self.path)
+        match &self.source {
+            // The name can contain anything, so it is printed with quotes and without control
+            // characters.
+            DiskSource::File(path) => format!("cannot use the disk {path:?}: {error}"),
+            DiskSource::Descriptor(number) => format!("cannot use the disk fd={number}: {error}"),
+        }
     }
 
-    /// Opens the disk. The error is a message for the user.
-    pub fn open(&self, file: &ArgumentFile, write_errors: WriteErrors) -> Result<Disk, String> {
+    /// Opens the disk. `file` is what [`Self::find`] has found, and `inherited` are the descriptors that
+    /// were not closed. The error is a message for the user.
+    pub fn open(
+        &self,
+        file: Option<&ArgumentFile>,
+        inherited: &[OwnedFd],
+        write_errors: WriteErrors,
+    ) -> Result<Disk, String> {
+        let options = DiskOptions {
+            read_only: self.is_read_only(),
+            discard: self.kind == DiskKind::WithDiscard,
+            write_errors,
+            io_threads: self.io_threads,
+            ..DiskOptions::default()
+        };
+        let disk = match (&self.source, file) {
+            (DiskSource::Descriptor(number), _) => {
+                let file = received::duplicate(inherited, *number).map_err(|e| self.failed(&e))?;
+                Disk::receive(file, options)
+            }
+            (DiskSource::File(path), Some(file)) => Disk::new(self.open_file(path, file)?, options),
+            (DiskSource::File(_), None) => unreachable!("the file was found before"),
+        };
+        disk.map_err(|e| match e {
+            DiskError::Alignment { .. } => self.failed(&format!(
+                "{e}\nhint: this command always uses blocks of 512 bytes, so the file has to be \
+                 on a file system or device that allows them"
+            )),
+            DiskError::NoDirectIo if self.descriptor().is_some() => self.failed(&format!(
+                "{e}\nhint: the file system must support direct I/O (O_DIRECT)"
+            )),
+            DiskError::InUse { .. } => self.failed(&format!(
+                "{e}\nhint: whoever locks the disk for this command has to do that with the same open \
+                 file, and not open it again"
+            )),
+            _ => self.failed(&e),
+        })
+    }
+
+    /// Opens the file and locks it.
+    fn open_file(&self, path: &Path, file: &ArgumentFile) -> Result<OwnedFd, String> {
         let failed = |e: &dyn std::fmt::Display| self.failed(e);
         let file = open(file, self.is_read_only()).map_err(|e| match e.raw_os_error() {
             Some(libc::EINVAL) => failed(&format!(
@@ -200,31 +290,42 @@ impl DiskArgument {
             Some(libc::EBUSY) => failed(&format!(
                 "{e}\nhint: the host uses this block device, or another VM, or it is given twice"
             )),
-            _ => failed(&e),
-        })?;
-        lock(&file, self.is_read_only()).map_err(|e| match e.raw_os_error() {
-            Some(libc::EAGAIN | libc::EACCES) => failed(&if self.is_read_only() {
-                "somebody else can write to it, probably another VM, or it is given twice"
-            } else {
-                "somebody else uses it, probably another VM, or it is given twice"
-            }),
-            _ => failed(&format!("cannot lock it: {e}")),
-        })?;
-        let options = DiskOptions {
-            read_only: self.is_read_only(),
-            discard: self.kind == DiskKind::WithDiscard,
-            write_errors,
-            io_threads: self.io_threads,
-            ..DiskOptions::default()
-        };
-        Disk::new(file.into(), options).map_err(|e| match e {
-            DiskError::Alignment { .. } => failed(&format!(
-                "{e}\nhint: this command always uses blocks of 512 bytes, so the file has to be \
-                 on a file system or device that allows them"
+            _ if is_refused(&e) && descriptor_of(path).is_some() => failed(&format!(
+                "{e}\nhint: a path like this opens the file again; to use the descriptor itself, write \
+                 fd= and its number instead of the path: {} fd=N",
+                Self::WITH_OPTIONS
             )),
             _ => failed(&e),
-        })
+        })?;
+        Disk::lock(file.as_fd(), self.is_read_only()).map_err(|e| failed(&e))?;
+        Ok(file.into())
     }
+}
+
+/// Refuses disks that are the same one, if the guest can write to one of them. The locks find that too,
+/// but not for two duplicates of a descriptor, nor for two names of a block device. Two files that this
+/// process has opened itself need no other check. The error is a message for the user.
+pub fn check_different(arguments: &[DiskArgument], disks: &[Disk]) -> Result<(), String> {
+    let mut before: Vec<(&DiskArgument, &Disk)> = Vec::new();
+    for (argument, disk) in arguments.iter().zip(disks) {
+        for &(other, other_disk) in &before {
+            let is_received = argument.descriptor().or(other.descriptor()).is_some();
+            if !is_received || argument.is_read_only() && other.is_read_only() {
+                continue;
+            }
+            if disk
+                .is_same_file(other_disk)
+                .map_err(|e| argument.failed(&e))?
+            {
+                return Err(argument.failed(&format!(
+                    "it is the same disk as {}, and the guest can write to it",
+                    other.describe()
+                )));
+            }
+        }
+        before.push((argument, disk));
+    }
+    Ok(())
 }
 
 fn open(file: &ArgumentFile, read_only: bool) -> io::Result<File> {
@@ -246,24 +347,6 @@ fn open_found(file: &FoundFile, read_only: bool) -> io::Result<File> {
     file.open(&options)
 }
 
-/// Locks the file for as long as it is open, also by I/O that is still in flight. Only
-/// programs that ask for such a lock too notice it (S-J6).
-fn lock(file: &File, read_only: bool) -> io::Result<()> {
-    // SAFETY: all bytes of this structure can be zero. It then covers the whole file.
-    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-    lock.l_type = if read_only {
-        libc::F_RDLCK
-    } else {
-        libc::F_WRLCK
-    } as libc::c_short;
-    // SAFETY: the kernel only reads the structure.
-    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::ffi::CString;
@@ -279,7 +362,7 @@ mod tests {
     fn a_disk_can_have_options_and_any_file_name() {
         let disk = |path: &str, kind, io_threads| {
             Ok(DiskArgument {
-                path: path.into(),
+                source: path.into(),
                 kind,
                 io_threads,
             })
@@ -316,8 +399,32 @@ mod tests {
             assert_eq!(result, expected, "{value}");
             assert_eq!(result.unwrap().describe(), description);
         }
+        for (value, number, kind, description) in [
+            ("fd=3", 3, DiskKind::Writable, "--disk-with fd=3"),
+            (
+                "discard,fd=2147483647",
+                i32::MAX,
+                DiskKind::WithDiscard,
+                "--disk-with discard,fd=2147483647",
+            ),
+            (
+                "read-only,io-threads=8,fd=010",
+                10,
+                DiskKind::ReadOnly,
+                "--disk-with read-only,fd=10",
+            ),
+        ] {
+            let result = parse(value).unwrap();
+            assert_eq!(result.describe(), description);
+            assert_eq!((result.descriptor(), result.path()), (Some(number), None));
+            assert_eq!(result.kind, kind);
+        }
+        // This is a file.
+        let file = DiskArgument::parse("--disk", "fd=3".into()).unwrap();
+        assert_eq!(file.path(), Some("fd=3".as_ref()));
         let odd = OsStr::from_bytes(b"discard,file=\xff,\n");
-        let path = parse(odd).unwrap().path;
+        let disk_with_odd_name = parse(odd).unwrap();
+        let path = disk_with_odd_name.path().unwrap();
         assert_eq!(path.as_os_str().as_bytes(), b"\xff,\n");
         // The short forms have no options.
         for (name, kind) in [
@@ -331,7 +438,7 @@ mod tests {
 
     #[test]
     fn wrong_options_of_a_disk_are_errors() {
-        let missing = "file=FILE is missing; it has to be the last option";
+        let missing = "file=FILE or fd=N is missing; it has to be the last option";
         let threads = "io-threads must be a whole number from 8 to 64, not ";
         for (value, expected) in [
             ("", missing),
@@ -342,6 +449,12 @@ mod tests {
             ("file", missing),
             ("file=", "file= needs the path of a file"),
             ("discard,file=", "file= needs the path of a file"),
+            ("fd=2", "fd= has to be the last option, with the number"),
+            ("fd=", "fd= has to be the last option"),
+            ("fd=-3", "fd= has to be the last option"),
+            ("fd=3,read-only", "fd= has to be the last option"),
+            ("fd=3,file=d", "fd= has to be the last option"),
+            ("discard,read-only,fd=3", "read-only and discard cannot"),
             ("discard=on,file=d", r#"unknown option "discard=on""#),
             ("Discard,file=d", r#"unknown option "Discard""#),
             (",file=d", r#"unknown option """#),

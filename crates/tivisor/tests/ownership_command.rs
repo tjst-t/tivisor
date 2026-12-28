@@ -32,6 +32,10 @@ mod common;
 mod boot;
 #[path = "common/directory.rs"]
 mod directory;
+#[path = "common/pass.rs"]
+mod pass;
+#[path = "common/unlocked.rs"]
+mod unlocked;
 use directory::Directory;
 
 /// Only for something that has gone wrong, also on a busy host.
@@ -1065,6 +1069,53 @@ fn after_the_last_event_the_vm_can_start_again() {
     assert!(first.try_wait().unwrap().is_none());
     first.kill().unwrap();
     first.wait().unwrap();
+}
+
+/// Whoever has started the VM can keep the disk open. Then the disk stays locked after the last event, and
+/// only the same open file can be used again. The record is not wrong because of that.
+#[test]
+fn the_next_vm_can_use_the_same_open_disk() {
+    let vm = Vm::new();
+    let disk = File::options()
+        .read(true)
+        .write(true)
+        .open(vm.disk())
+        .unwrap();
+    let with_disk = |mut command: Command| {
+        command.args(["--disk-with", "fd=970"]);
+        pass::pass(&mut command, &disk, 970);
+        command
+    };
+    let mut first = Process::start(with_disk(vm.run("continues")));
+    first.wait_for("+");
+    let events = events_of(&first.socket());
+    first.send(b"a");
+    first.wait_for("+A");
+    vm.save(&first, "saved", true);
+    wait_until("the last event", || events.text().contains("ended"));
+    let (code, _, errors) = first.wait();
+    assert_eq!(code, Some(0), "{errors}");
+    assert!(!errors.contains("warning: --ownership"), "{errors}");
+
+    let mut by_path = vm.restore("saved", "continues");
+    by_path.arg("--disk").arg(vm.disk());
+    vm.is_refused(by_path, &["somebody else uses it"]);
+    let mut second = Process::start(with_disk(vm.restore("saved", "continues")));
+    wait_for_status(&second, "running");
+    second.send(b"a");
+    second.wait_for("B");
+    second.turn_off();
+    // The saved data were used, and nobody has the disk open now.
+    let mut third = with_disk(vm.restore("saved", "continues"));
+    third.stdin(Stdio::null());
+    vm.is_refused(third, &["--ownership"]);
+    drop(disk);
+    unlocked::wait_until_unlocked(&File::options().write(true).open(vm.disk()).unwrap());
+    let mut last = vm.run("continues");
+    last.arg("--disk").arg(vm.disk());
+    let mut last = Process::start(last);
+    last.wait_for("+");
+    last.turn_off();
 }
 
 fn events_of(socket: &Path) -> Bytes {

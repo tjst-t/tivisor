@@ -2,10 +2,10 @@
 //! takes over the process later (D-41, D-42).
 
 use std::fs::{File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 /// How many arenas the C library uses. More of them let threads allocate at the same time, but
@@ -57,9 +57,13 @@ impl ArgumentFile {
     /// Opens the file to read all of it once. `inherited` are the descriptors that
     /// [`close_inherited`] has returned.
     ///
+    /// The descriptor itself is also used for a regular file that this process may not open, but
+    /// has inherited open. So whoever has started it can keep it from opening files. Its position is
+    /// not used, and does not change.
+    ///
     /// A named pipe cannot be opened again if everybody who writes to it has ended: that waits for
     /// the next one. So the descriptor itself is used for it, with the flags that it has.
-    pub fn open_input(&self, inherited: &[OwnedFd]) -> io::Result<File> {
+    pub fn open_input(&self, inherited: &[OwnedFd]) -> io::Result<Input> {
         let found = self.find_again()?;
         if found.metadata.file_type().is_fifo()
             && let Some(descriptor) = duplicate_inherited(&self.path, inherited)
@@ -78,10 +82,83 @@ impl ArgumentFile {
                         "this is the end of a pipe that can only be written to",
                     ));
                 }
-                return Ok(file);
+                return Ok(file.into());
             }
         }
-        found.open(OpenOptions::new().read(true))
+        match found.open(OpenOptions::new().read(true)) {
+            Err(e) if is_refused(&e) && found.metadata.is_file() => {
+                self.read_inherited(&found, inherited, e)
+            }
+            result => result.map(Input::from),
+        }
+    }
+
+    /// Reads the file with the descriptor that the path means. `refused` is why it cannot be opened, which
+    /// stays the error if there is no such descriptor.
+    fn read_inherited(
+        &self,
+        found: &FoundFile,
+        inherited: &[OwnedFd],
+        refused: io::Error,
+    ) -> io::Result<Input> {
+        let Some(descriptor) = duplicate_inherited(&self.path, inherited) else {
+            return Err(refused);
+        };
+        let file = File::from(descriptor?);
+        if id(&file.metadata()?) != id(&found.metadata) {
+            return Err(refused);
+        }
+        // The host only tells whether the descriptor can be read when that is tried.
+        file.read_at(&mut [0], 0).map_err(|e| {
+            io::Error::other(format!(
+                "this process may not open it ({refused}), and cannot read it with the descriptor \
+                 that it has inherited: {e}"
+            ))
+        })?;
+        Ok(Input {
+            file,
+            position: Some(0),
+        })
+    }
+}
+
+/// Whether the host does not let this process open a file that is there.
+pub fn is_refused(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+}
+
+/// A file that is read once, from its beginning to its end.
+#[derive(Debug)]
+pub struct Input {
+    file: File,
+    /// Where to read next, if that must not be the position of the descriptor: others can have
+    /// used it.
+    position: Option<u64>,
+}
+
+impl Input {
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+}
+
+impl From<File> for Input {
+    fn from(file: File) -> Self {
+        Self {
+            file,
+            position: None,
+        }
+    }
+}
+
+impl Read for Input {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(position) = &mut self.position else {
+            return self.file.read(buffer);
+        };
+        let count = self.file.read_at(buffer, *position)?;
+        *position += count as u64;
+        Ok(count)
     }
 }
 
@@ -124,7 +201,7 @@ impl FoundFile {
 
 /// The descriptor that this path means, if it is one of this process. Shells give such paths for
 /// `<(command)`.
-fn descriptor_of(path: &Path) -> Option<RawFd> {
+pub fn descriptor_of(path: &Path) -> Option<RawFd> {
     let path = path.as_os_str().as_bytes();
     let directories: [&[u8]; 2] = [b"/dev/fd/", b"/proc/self/fd/"];
     let number = directories.iter().find_map(|d| path.strip_prefix(*d))?;
@@ -156,17 +233,17 @@ fn duplicate_inherited(path: &Path, inherited: &[OwnedFd]) -> Option<io::Result<
 /// Closes everything that whoever has started this process has left open, except for the standard
 /// streams. This process does not need it, and it could be anything.
 ///
-/// Returns the descriptors that `paths` mean, and the one of the `socket`, if they are open. They have
-/// to stay open until the paths were opened.
+/// Returns the descriptors that `paths` mean, and those with the `numbers`, if they are open. They have
+/// to stay open until everything was opened.
 ///
 /// This must be called before the process opens anything or starts a thread.
 pub fn close_inherited<'a>(
     paths: impl Iterator<Item = &'a Path>,
-    socket: Option<RawFd>,
+    numbers: impl Iterator<Item = RawFd>,
 ) -> io::Result<Vec<OwnedFd>> {
     let mut needed: Vec<_> = paths
         .filter_map(descriptor_of)
-        .chain(socket)
+        .chain(numbers)
         .filter(|&number| number > libc::STDERR_FILENO)
         // SAFETY: the call has no memory operand.
         .filter(|&number| unsafe { libc::fcntl(number, libc::F_GETFD) } >= 0)

@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, ErrorKind, IsTerminal, Read, Write};
 use std::mem::ManuallyDrop;
 use std::ops::RangeInclusive;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
@@ -35,8 +35,8 @@ use tivisor::topology::Topology;
 use tivisor::virtio::{DeviceThread, OffloadLimit, VirtioPci, WriteErrors};
 use tivisor::vm::{HiddenFeatures, RamAllocation, VmError};
 
-use crate::disk_file::{DiskArgument, MOST_IO_THREADS};
-use crate::nic::NicArgument;
+use crate::disk_file::{self, DiskArgument, MOST_IO_THREADS};
+use crate::nic::{self, NicArgument};
 use crate::output::{Format, Line, Output};
 use crate::panics::{self, Backtraces};
 use crate::preparation::{self, ArgumentFile};
@@ -254,7 +254,8 @@ impl Arguments {
         /// The last ones can be repeated.
         const DISK: usize = 21;
         const NIC: usize = 24;
-        const NAMES: [&str; 25] = [
+        const NIC_WITH: usize = 25;
+        const NAMES: [&str; 26] = [
             "--kernel",
             "--initramfs",
             "--cmdline",
@@ -280,6 +281,7 @@ impl Arguments {
             DiskArgument::NAMES[1],
             DiskArgument::NAMES[2],
             "--nic",
+            "--nic-with",
         ];
         let mut values = [const { None::<OsString> }; DISK];
         let (mut disks, mut nics) = (Vec::new(), Vec::new());
@@ -356,6 +358,11 @@ impl Arguments {
                         format!("{name} {value:?}: this cannot be the name of a tap")
                     })?;
                     nics.push(NicArgument::parse(text)?);
+                } else if i == NIC_WITH {
+                    let text = value.to_str().ok_or_else(|| {
+                        format!("{name} {value:?}: the options have only ASCII characters")
+                    })?;
+                    nics.push(NicArgument::parse_with_options(text)?);
                 } else {
                     disks.push(DiskArgument::parse(name, value)?);
                 }
@@ -488,7 +495,7 @@ impl Arguments {
                     .into(),
             );
         }
-        Ok(Self {
+        let arguments = Self {
             source,
             boot,
             allocation,
@@ -500,7 +507,36 @@ impl Arguments {
             ownership,
             failure_timeout,
             write_errors,
-        })
+        };
+        arguments.check_descriptors()?;
+        Ok(arguments)
+    }
+
+    /// The numbers of the inherited descriptors that are used themselves.
+    fn descriptors(&self) -> impl Iterator<Item = RawFd> {
+        let socket = self.api.as_ref().and_then(socket::Arguments::descriptor);
+        let disks = self.disks.iter().filter_map(DiskArgument::descriptor);
+        let nics = self.nics.iter().filter_map(NicArgument::descriptor);
+        socket.into_iter().chain(disks).chain(nics)
+    }
+
+    /// Refuses a descriptor that is used for two things. Two paths can mean the same one. The error is a
+    /// message for the user.
+    fn check_descriptors(&self) -> Result<(), String> {
+        let mut used: Vec<_> = self
+            .files()
+            .filter_map(preparation::descriptor_of)
+            .collect();
+        for number in self.descriptors() {
+            if used.contains(&number) {
+                return Err(format!(
+                    "the descriptor {number} is given twice, but every disk, network interface, \
+                     socket and file needs its own"
+                ));
+            }
+            used.push(number);
+        }
+        Ok(())
     }
 
     /// The saved data that the VM comes from, if it is not new.
@@ -513,7 +549,7 @@ impl Arguments {
 
     /// The files that are opened with their paths.
     fn files(&self) -> impl Iterator<Item = &Path> {
-        let disks = self.disks.iter().map(|disk| disk.path.as_path());
+        let disks = self.disks.iter().filter_map(DiskArgument::path);
         let (first, initramfs) = match &self.boot {
             Boot::Kernel {
                 kernel, initramfs, ..
@@ -629,9 +665,9 @@ struct Files {
     /// The directory with the saved VM.
     saved: Option<ArgumentFile>,
     boot: BootFiles,
-    /// In the order of the arguments.
-    disks: Vec<ArgumentFile>,
-    /// Descriptors that the paths need.
+    /// In the order of the arguments. Nothing for one that is open already.
+    disks: Vec<Option<ArgumentFile>>,
+    /// Descriptors that the arguments need.
     inherited: Vec<OwnedFd>,
     /// The record of the VM, which was opened earlier.
     ownership: Option<ownership::Opened>,
@@ -683,9 +719,6 @@ fn wait_for_data(file: &File) -> io::Result<()> {
 }
 
 /// Reads a file that has to fit into the RAM.
-///
-/// That this process opens files itself is only for the time until there is a management
-/// API. The VMM will then receive open descriptors instead.
 fn read_into_ram(
     name: &str,
     file: &ArgumentFile,
@@ -730,8 +763,8 @@ fn read(
 ) -> Result<Vec<u8>, String> {
     let path = file.path();
     let failed = |e: io::Error| cannot_read(name, path, &e);
-    let file = file.open_input(inherited).map_err(failed)?;
-    if file.metadata().map_err(failed)?.len() > limit {
+    let mut file = file.open_input(inherited).map_err(failed)?;
+    if file.file().metadata().map_err(failed)?.len() > limit {
         return Err(too_large(path));
     }
     // The size says nothing about a pipe or a device, and a file can grow.
@@ -739,9 +772,9 @@ fn read(
     loop {
         // Nobody may have opened an inherited named pipe for writing yet. A read takes that for the
         // end, but this waits.
-        wait_for_data(&file).map_err(failed)?;
+        wait_for_data(file.file()).map_err(failed)?;
         let rest = limit + 1 - data.len() as u64;
-        match (&file).take(rest).read_to_end(&mut data) {
+        match (&mut file).take(rest).read_to_end(&mut data) {
             // Whoever has created an inherited pipe can have chosen that it does not wait.
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             result => break result.map(drop).map_err(failed)?,
@@ -1035,12 +1068,22 @@ fn create(
         boot = Ok(boot?);
     }
     let disks = arguments.disks.iter().zip(&files.disks);
-    let disks = disks.map(|(disk, file)| disk.open(file, arguments.write_errors));
+    let inherited = &files.inherited;
+    let disks =
+        disks.map(|(disk, file)| disk.open(file.as_ref(), inherited, arguments.write_errors));
     let disks = disks.collect::<Result<Vec<_>, _>>()?;
+    disk_file::check_different(&arguments.disks, &disks)?;
     let limit = OffloadLimit::new();
     let nics = arguments.nics.iter();
-    let nics = nics.map(|nic| nic.open(limit.clone(), arguments.saved().is_some()));
+    let nics = nics.map(|nic| nic.open(inherited, limit.clone(), arguments.saved().is_some()));
     let nics = nics.collect::<Result<Vec<_>, _>>()?;
+    if let Err(e) = nic::check_different(&arguments.nics, &nics)? {
+        messages.message(&format!(
+            "warning: cannot find out whether two network interfaces have the same tap ({e}); if they \
+             do, each frame reaches only one of them"
+        ));
+    }
+    // The disks and the taps have descriptors of their own.
     drop(files);
     backtraces.wait_until_ready().map_err(|e| e.to_string())?;
     // From here on, no thread can open a file, also not for the VMs after a reset (D-41, D-42).
@@ -1186,11 +1229,7 @@ fn is_same(one: &File, other: &File) -> bool {
 pub fn run(arguments: &Arguments) -> ExitCode {
     preparation::limit_arenas();
     let files = arguments.find_files();
-    let socket = arguments
-        .api
-        .as_ref()
-        .and_then(socket::Arguments::descriptor);
-    let inherited = match preparation::close_inherited(arguments.files(), socket) {
+    let inherited = match preparation::close_inherited(arguments.files(), arguments.descriptors()) {
         Ok(inherited) => inherited,
         Err(e) => {
             let error = format!("cannot close the files that this process has inherited: {e}");
@@ -1681,7 +1720,7 @@ mod tests {
                 ("--g", DiskKind::ReadOnly, 32),
             ]
             .map(|(path, kind, io_threads)| DiskArgument {
-                path: path.into(),
+                source: path.into(),
                 kind,
                 io_threads,
             })
@@ -1916,6 +1955,47 @@ mod tests {
         let result = super::Arguments::parse(Command::Restore, &arguments.map(OsString::from));
         let result = result.unwrap();
         assert!(result.paused && result.failure_timeout == Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_descriptor_is_only_for_one_thing() {
+        const NIC: &str = "--nic-with=mac=52:54:00:12:34:56,mtu=1500,fd";
+        let parse_with = |more: &[&str]| {
+            let mut arguments = vec!["--cpus=1", "--memory-mib=64"];
+            if !more.iter().any(|argument| argument.starts_with("--kernel")) {
+                arguments.push("--kernel=k");
+            }
+            arguments.extend(more);
+            parse(&arguments)
+        };
+        let nic = |number: i32| format!("{NIC}={number}");
+        for arguments in [
+            &["--disk-with=fd=5", "--disk-with=read-only,fd=5"][..],
+            &["--disk-with=fd=5", &nic(5)],
+            &[&nic(5), &nic(5)],
+            &["--api-fd=5", "--disk-with=fd=5"],
+            &["--api-fd=5", &nic(5)],
+            &["--kernel=/dev/fd/5", "--disk-with=fd=5"],
+            &["--kernel=/dev/fd/5", "--api-fd=5"],
+            &["--initramfs=/proc/self/fd/5", "--disk-with=fd=05"],
+            &["--disk=/dev/fd/5", &nic(5)],
+        ] {
+            let error = parse_with(arguments).unwrap_err();
+            let expected = "the descriptor 5 is given twice";
+            assert!(error.starts_with(expected), "{arguments:?}: {error}");
+        }
+        let arguments = parse_with(&[
+            "--kernel=/dev/fd/5",
+            "--initramfs=/dev/fd/5",
+            "--disk=/dev/fd/5",
+            "--disk-with=fd=6",
+            &nic(7),
+            "--api-fd=8",
+            "--nic=fd=6,52:54:00:12:34:56",
+        ]);
+        let mut numbers: Vec<_> = arguments.unwrap().descriptors().collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [6, 7, 8]);
     }
 
     #[test]

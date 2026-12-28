@@ -4,27 +4,7 @@ use std::net::{TcpListener, UdpSocket};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 
 use super::*;
-
-/// Lets the command inherit the descriptor with this number.
-fn pass(command: &mut Command, descriptor: &impl AsRawFd, number: RawFd) {
-    let descriptor = descriptor.as_raw_fd();
-    let duplicate = move || {
-        // SAFETY: the calls have no memory operand, and are allowed after a fork.
-        let result = unsafe {
-            match descriptor == number {
-                // `dup2` would not change the flags.
-                true => libc::fcntl(descriptor, libc::F_SETFD, 0),
-                false => libc::dup2(descriptor, number),
-            }
-        };
-        match result {
-            0.. => Ok(()),
-            _ => Err(io::Error::last_os_error()),
-        }
-    };
-    // SAFETY: the closure only makes a system call.
-    unsafe { command.pre_exec(duplicate) };
-}
+use pass::pass;
 
 /// The number that the tests use, which nothing else has in these small processes.
 const NUMBER: RawFd = 100;

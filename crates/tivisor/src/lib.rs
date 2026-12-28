@@ -78,6 +78,9 @@ mod pci_state;
 pub mod pm_timer;
 pub mod power;
 pub mod range_map;
+// Public only for the command `tivisor`.
+#[doc(hidden)]
+pub mod received;
 pub mod restore;
 pub mod rtc;
 pub mod save;

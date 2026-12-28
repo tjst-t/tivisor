@@ -29,6 +29,7 @@ use crate::host_work::WaitCause;
 use crate::pci::{
     DeviceNotRestored, FailureReporter, FlushCompletion, RecordedContent, SlowOperations,
 };
+use crate::received;
 use crate::virtqueue::{Batch, Completion, DataBudget, Request, RequestId, Taken, Written};
 use content::Writes;
 pub use content::{DiskContent, RecordedBlock, WrittenBlocks};
@@ -167,6 +168,8 @@ pub enum DiskError {
     NotDirect,
     /// The descriptor was opened with `O_APPEND`.
     Appends,
+    /// The descriptor was opened with `O_PATH`.
+    OnlyAName,
     /// The descriptor allows less or more access than the disk needs.
     Access {
         /// What the options say.
@@ -174,6 +177,13 @@ pub enum DiskError {
     },
     /// It is neither a regular file nor a block device.
     NotADisk,
+    /// Somebody else has a lock that does not allow this one.
+    InUse {
+        /// Whether the disk is only read. Others can do the same then.
+        read_only: bool,
+    },
+    /// The host refused the lock for another reason.
+    Lock(io::Error),
     /// The option is not possible.
     Option(&'static str),
     /// The size is 0 or not a multiple of the logical block.
@@ -212,6 +222,16 @@ impl fmt::Display for DiskError {
         match self {
             Self::NotDirect => write!(f, "the file is not open for direct I/O (O_DIRECT)"),
             Self::Appends => write!(f, "the file is open for appending (O_APPEND)"),
+            Self::OnlyAName => received::ONLY_A_NAME.fmt(f),
+            Self::InUse { read_only: true } => write!(
+                f,
+                "somebody else can write to it, probably another VM, or it is given twice"
+            ),
+            Self::InUse { read_only: false } => write!(
+                f,
+                "somebody else uses it, probably another VM, or it is given twice"
+            ),
+            Self::Lock(e) => write!(f, "cannot lock it: {e}"),
             Self::Access { read_only: true } => {
                 write!(
                     f,
@@ -378,9 +398,9 @@ impl Disk {
     /// Checks a file. It must be open with `O_DIRECT`, only for reading if the disk is
     /// read-only, and otherwise for reading and writing.
     ///
-    /// Whoever opened it has to do the following:
+    /// Whoever opened it has to do the following. [`Self::receive`] does the first one itself.
     ///
-    /// - Lock it, so that no other VM writes to it (S-J6). The lock has to belong to the open
+    /// - [Lock](Self::lock) it, so that no other VM writes to it (S-J6). The lock has to belong to the open
     ///   file (`F_OFD_SETLK`), because I/O can last longer than the VM and this value.
     /// - Leave the flags of the descriptor as they are. They are only checked here.
     pub fn new(file: OwnedFd, options: DiskOptions) -> Result<Self, DiskError> {
@@ -416,6 +436,26 @@ impl Disk {
             checked.alignment,
             options,
         )
+    }
+
+    /// As [`Self::new`], for a file that somebody else has opened. This adds `O_DIRECT` and the lock,
+    /// before it reads anything. Both belong to the open file, so they stay as long as anybody has a
+    /// descriptor of it, also after an error. It is not possible to find out whether a block device
+    /// was opened with `O_EXCL`.
+    pub fn receive(file: OwnedFd, options: DiskOptions) -> Result<Self, DiskError> {
+        host::prepare(file.as_fd(), options.read_only)?;
+        Self::new(file, options)
+    }
+
+    /// Locks an open file so that no other VM uses it in a way that does not fit to this one.
+    pub fn lock(file: BorrowedFd<'_>, read_only: bool) -> Result<(), DiskError> {
+        host::lock(file, read_only)
+    }
+
+    /// Whether both are the same file or block device, however they were opened.
+    pub fn is_same_file(&self, other: &Self) -> io::Result<bool> {
+        let [one, other] = [self, other].map(|disk| host::identity(disk.0.file.as_fd()));
+        Ok(one? == other?)
     }
 
     pub(super) fn with_storage(

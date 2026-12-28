@@ -31,6 +31,8 @@ mod common;
 mod boot;
 #[path = "common/directory.rs"]
 mod directory;
+#[path = "common/pass.rs"]
+mod pass;
 #[path = "common/stuck.rs"]
 mod stuck;
 #[path = "common/uefi.rs"]
@@ -1082,6 +1084,56 @@ fn a_disk_with_another_content_is_refused() {
             command.arg(name).arg(copy);
         }
         Restored::start(&saved, &mut command).turn_off();
+    }
+}
+
+/// The saved data do not tell how the VM got its disks. What a failed attempt leaves in the open files
+/// is no problem for the next one.
+#[test]
+fn received_disks_can_replace_files() {
+    let saved = Saved::new(&[false, true]);
+    let disks = [0, 1].map(|i| {
+        let (path, read_only) = &saved.disks[i];
+        let mut options = File::options();
+        options.read(true).write(!read_only).open(path).unwrap()
+    });
+    let kernel = File::open(saved.kernel()).unwrap();
+    let command = |arguments: [&str; 2]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tivisor"));
+        command.arg("restore").arg(saved.path());
+        command.args(["--kernel", "/dev/fd/970"]);
+        for argument in arguments {
+            command.arg("--disk-with").arg(argument);
+        }
+        pass::pass(&mut command, &kernel, 970);
+        pass::pass(&mut command, &disks[0], 971);
+        pass::pass(&mut command, &disks[1], 972);
+        command
+    };
+    let right = ["fd=971", "read-only,fd=972"];
+    saved.is_refused(
+        &mut command(["discard,fd=971", "read-only,fd=972"]),
+        "slot 2",
+    );
+    saved.is_refused(
+        &mut command(["fd=971", "fd=972"]),
+        "cannot use the disk fd=972: the file must be open for reading and writing",
+    );
+    let path = &saved.disks[0].0;
+    let old = fs::read(path).unwrap();
+    let mut new = old.clone();
+    new[DISK - 1] ^= 1;
+    fs::write(path, &new).unwrap();
+    saved.is_refused(&mut command(right), "1 of 2 compared blocks differ");
+    fs::write(path, &old).unwrap();
+    // The files have to stay open for this test, so nobody else can have them now.
+    saved.is_refused(&mut saved.command(), "somebody else uses it");
+    let errors = Restored::start(&saved, &mut command(right)).turn_off();
+    for line in [
+        "PCI slot 2 of the guest has --disk-with fd=971",
+        "PCI slot 3 of the guest has --disk-with read-only,fd=972",
+    ] {
+        assert!(errors.contains(line), "{errors}");
     }
 }
 

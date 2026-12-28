@@ -96,10 +96,16 @@ Arguments of run:
                                       and the storage can do them in parallel. Not for slow storage:
                                       a save, a pause or a restart waits for all of them, and fails
                                       after 30 seconds.
+                      fd=N instead of file=FILE is a disk that is already open: the inherited
+                      descriptor N. TiVisor locks it, but the lock stays until the last copy of the
+                      descriptor is closed. So close yours after the start.
   --nic NAME,MAC      Network interface: the name of a tap that exists and belongs to the
                       user, and the MAC address for the guest. The MTU is the one of the
                       tap. This can be repeated. There can be 30 disks and network
                       interfaces together, or 29 with --firmware.
+  --nic-with mac=MAC,mtu=MTU,fd=N
+                      As --nic, for a tap that is already open: the inherited descriptor N.
+                      TiVisor does not check whether the MTU is the one of the tap.
   --cmdline TEXT      Command line of the kernel (optional, only with --kernel). The guest
                       only shows messages if this contains console=ttyS0.
   --api PATH          Create a socket for the management API (optional). Only the same user
@@ -149,8 +155,8 @@ Arguments of run:
                       when it ended last, use restore. run refuses then, except with rolled-back,
                       which gives up the memory of the guest and this saved VM for ever.
 
-Only the standard streams stay open of what the process inherits, and --api-fd, and what a FILE
-names as /dev/fd/N or /proc/self/fd/N, as shells do for <(command).
+Only the standard streams stay open of what the process inherits, and --api-fd, and fd=N, and what a
+FILE names as /dev/fd/N or /proc/self/fd/N, as shells do for <(command).
 
 The serial port of the guest goes to the standard output. Messages of TiVisor go to
 the standard error, and each line begins with the name of the program.
@@ -175,7 +181,8 @@ Arguments of restore, which begin with a directory:
                       restart. Give the same as for the saved VM; restore does not compare them.
                       Give none of them for a VM that was started with --firmware: it keeps its
                       firmware, which was saved with it.
-  --disk FILE, --read-only-disk FILE, --disk-with OPTIONS,file=FILE, --nic NAME,MAC
+  --disk FILE, --read-only-disk FILE, --disk-with OPTIONS,file=FILE, --nic NAME,MAC,
+  --nic-with mac=MAC,mtu=MTU,fd=N
                       As for run. There must be as many as in the saved VM, in the same order,
                       and with the same sizes and addresses. read-only and discard have to be the
                       same too, but io-threads can be different. The content of the disks has to be

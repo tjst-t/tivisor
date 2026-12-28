@@ -14,6 +14,7 @@ The first version. It runs Linux guests on Linux hosts with an Intel CPU.
 - Optionally let the guest give back space of a disk that it does not use any more, for example with `fstrim` (`--disk-with discard,file=FILE`)
 - Optionally let the host do more reads and writes of a disk at the same time (`--disk-with io-threads=N,file=FILE`)
 - Optionally allocate all RAM before the VM starts, in 2 MiB pages also with the default settings of the host (`--memory-allocation prepared`). Up to 8 threads do it; in a test VM with 16 CPUs, this took about 0.1 seconds for each GiB
+- Start with files that another program has already opened: `--disk-with …,fd=N`, `--nic-with mac=MAC,mtu=MTU,fd=N`, and `/dev/fd/N` for the kernel, the initramfs and the firmware
 - Restart and power off by the guest, and a serial console
 - Save a VM to files and restore it, and an optional record that prevents that the same VM runs twice
 - A management API on a UNIX socket, and commands that use it

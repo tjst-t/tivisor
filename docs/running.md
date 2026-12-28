@@ -90,7 +90,7 @@ The VM has a serial port, a virtio-rng for random numbers, and the disks and net
 
 `--disk FILE`, `--read-only-disk FILE` and `--disk-with OPTIONS,file=FILE` add a virtio-blk disk each, in the order of the command line. To boot from the first one without an initramfs, add `root=/dev/vda` (or a partition of it) to `--cmdline`.
 
-- `--disk-with` is for options, which are separated by commas: `read-only`, `discard` and `io-threads=N`. An example is `--disk-with discard,io-threads=32,file=disk.raw`. `file=` has to be the last one, because everything after it is the name of the file, also commas. Without options, `--disk-with file=FILE` is the same as `--disk FILE`, and with `read-only`, it is the same as `--read-only-disk FILE`.
+- `--disk-with` is for options, which are separated by commas: `read-only`, `discard` and `io-threads=N`. An example is `--disk-with discard,io-threads=32,file=disk.raw`. `file=` has to be the last one, because everything after it is the name of the file, also commas. `fd=N` can be there instead, for [a disk that is already open](#files-that-are-already-open). Without options, `--disk-with file=FILE` is the same as `--disk FILE`, and with `read-only`, it is the same as `--read-only-disk FILE`.
 - **`io-threads=N` sets how many reads and writes of a disk the host does at the same time,** from 8, the default, to 64. All disks of a VM can have 256 together. The guest does not see the number, and it can be another one when a saved VM is restored.
   - **More helps if the guest has many requests at once and the storage can do them in parallel.** In [a measurement](spec/04-devices/06-queues.md#33-io-用のスレッドの数) with 128 small random requests at once, 64 threads read about 4 times as much as 8. It does not help if the guest only waits for one request at a time, and it did not make large sequential requests clearly faster.
   - **Do not increase it for slow storage.** A pause, a save and a restart of the guest wait until the host has finished what it has begun, and fail after 30 seconds. For reads and writes alone, each disk can need about 2 MB/s for that with 8 threads, but about 18 MB/s with 64.
@@ -117,6 +117,7 @@ The VM has a serial port, a virtio-rng for random numbers, and the disks and net
 
 - The tap must exist and belong to the user. TiVisor does not create it and does not change the network of the host. As root, for example: `ip tuntap add tap0 mode tap user USER vnet_hdr`, and then `ip link set tap0 up`. Connect it to a bridge or give it an address, depending on what the guest should reach.
 - `MAC` is the address that the guest gets, for example `52:54:00:12:34:56`. Choose a different one for each interface in the same network. The MTU is the one that the tap has when TiVisor starts.
+- `--nic-with mac=MAC,mtu=MTU,fd=N` is for [a tap that is already open](#files-that-are-already-open).
 - **TiVisor does not keep a guest from sending with the MAC or IP addresses of others.** Filter that on the host, for example with nftables, if you do not trust the guest.
 
 ## Identity of the VM
@@ -152,4 +153,24 @@ The output of a guest is untrusted. On a terminal, control characters and everyt
 
 ## Inherited descriptors
 
-At the start, `tivisor run` closes every file descriptor that it inherits, except for the standard streams. A file argument can still be exactly `/dev/fd/N` or `/proc/self/fd/N`, as in `--kernel <(command)`; that descriptor is closed after the file is opened, unless it is a standard stream (0 to 2). The socket of `--api-fd N` stays open too. Other paths to an inherited descriptor that is not a standard stream do not work, such as `/dev/fd/N/kernel`, `/proc/thread-self/fd/N`, or a symbolic link to `/dev/fd/N`. For a pipe that is a standard stream, use `/dev/stdin` or the number: with other paths to it, `tivisor` can wait forever. Symbolic links to normal files are fine. A lock that a script holds with an inherited descriptor, for example with `flock 9`, is not kept by `tivisor`, so let the script keep the descriptor open itself until `tivisor` has ended, and do not start `tivisor` with `exec` there.
+At the start, `tivisor run` closes every file descriptor that it inherits, except for the standard streams. A file argument can still be exactly `/dev/fd/N` or `/proc/self/fd/N`, as in `--kernel <(command)`; that descriptor is closed after the file is opened, unless it is a standard stream (0 to 2). The socket of `--api-fd N` stays open too. Other paths to an inherited descriptor that is not a standard stream do not work, such as `/dev/fd/N/kernel`, `/proc/thread-self/fd/N`, or a symbolic link to `/dev/fd/N`. For a pipe that is a standard stream, use `/dev/stdin` or the number: with other paths to it, `tivisor` can wait forever. Symbolic links to normal files are fine. A lock that a script holds with an inherited descriptor, for example with `flock 9`, is not kept by `tivisor`, so let the script keep the descriptor open itself until `tivisor` has ended, and do not start `tivisor` with `exec` there. The same is true for `tivisor restore`.
+
+### Files that are already open
+
+A program that starts `tivisor` can open the files itself and pass the descriptors, for example because `tivisor` runs as a user who may not open them. This works for `run` and `restore`:
+
+| What | Argument | Open it for |
+|---|---|---|
+| Kernel, initramfs, firmware | `/dev/fd/N` as the file | reading |
+| Disk | `--disk-with OPTIONS,fd=N` instead of `file=FILE`, for example `--disk-with read-only,fd=5` | reading and writing, or only reading with `read-only`. Not with `O_APPEND` |
+| Network interface | `--nic-with mac=MAC,mtu=MTU,fd=N`. All three are necessary, and `fd=` is the last | reading and writing. `TUNSETIFF` is already done, with `IFF_TAP`, `IFF_NO_PI` and `IFF_VNET_HDR`. The interface has only one queue |
+
+- `N` is at least 3, and each number is for one thing. Otherwise the exit code is 2. If the descriptor is not open, or is the wrong kind of file, the exit code is 1 and the message has the reason. This only finds mistakes: TiVisor has to trust whoever starts it.
+- The kernel, the initramfs and the firmware are always read from the beginning of a normal file, wherever the position of the descriptor is. If `tivisor` may not open the file again, it uses the descriptor itself and does not change its position. A disk as `--disk /dev/fd/N` does not have this, because it is always opened again, so use `fd=N`.
+- **TiVisor sets `O_DIRECT` and the lock of a disk, and `O_NONBLOCK` of a tap.** Whoever starts it does not need to. They belong to the open file and not to the descriptor, so every copy of the descriptor has them too, also after a start that has failed. The same descriptors can be used for the next attempt.
+- **Close your own descriptors of the disks after the start.** The lock is only released when the last copy is closed, also if `tivisor` has already ended. As long as you keep a copy, nobody else can use the disk. The [ownership record](save-restore.md#preventing-that-a-vm-runs-twice) can say that the VM has stopped then, but the next VM still cannot open the disk. A start with the same open file does work, and for the same reason **the lock does not prevent that you give one open file to two VMs. Both would write to the disk and destroy its content.** Only one start may have it at a time.
+- **Open block devices with `O_EXCL`.** This is how the host refuses a device that it has mounted. TiVisor does this for names, but cannot do it later or find out that it is missing.
+- Always set `IFF_NO_PI`. TiVisor does not check it. Without it, the VM starts, but its network does not work.
+- **The MTU is what you say, and TiVisor does not compare it with the tap.** Take it from the host, for example from `/sys/class/net/tap0/mtu`. If the number is too large, the guest sends packets that the tap or the network behind it can lose, so that small transfers work and large ones hang. If it is too small, larger packets from the network can be lost.
+- Two arguments with the same disk are an error, unless both are read-only. So are two with the same tap, but this needs the system call `kcmp`. If the host does not allow it, a warning says that nobody has checked it.
+- `tivisor` still opens `/dev/kvm`, its libraries, and files in `/proc` and `/sys` itself. The directory of a saved VM, the ownership record and the path of `--api` cannot be descriptors; for the API, there is `--api-fd`.

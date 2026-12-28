@@ -17,7 +17,7 @@ mod transmit;
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -26,6 +26,7 @@ use super::{
     RegistersState, Signal, Turn, VirtioPci, blk,
 };
 use crate::pci::{DeviceNotRestored, FailureReporter, SlowOperations};
+use crate::received;
 use crate::virtqueue::{Batch, DataBudget};
 use control::Control;
 pub use control::OffloadLimit;
@@ -144,6 +145,8 @@ pub enum NicError {
     Access,
     /// The descriptor was opened without `O_NONBLOCK`.
     Blocks,
+    /// The descriptor was opened with `O_PATH`.
+    OnlyAName,
     /// The host cannot do what the device promises to the guest.
     NoOffloads,
     /// The option is not possible.
@@ -160,6 +163,7 @@ impl fmt::Display for NicError {
             Self::Mode(problem) => write!(f, "the tap was opened with the wrong flags: {problem}"),
             Self::Access => write!(f, "the tap must be open for reading and writing"),
             Self::Blocks => write!(f, "the tap is open without O_NONBLOCK"),
+            Self::OnlyAName => received::ONLY_A_NAME.fmt(f),
             Self::NoOffloads => write!(
                 f,
                 "the host does not support checksums and TCP segments that others complete"
@@ -318,6 +322,30 @@ impl Nic {
         let file = Arc::new(tap);
         let tap = HostTap::without_changes(Arc::clone(&file))?;
         Self::with_tap(file, Arc::new(tap), options, limit)
+    }
+
+    /// As [`Self::new`], or for a VM that is restored as [`Self::for_restore`], for a tap that
+    /// somebody else has opened. This adds `O_NONBLOCK` to the open file, which stays also after an
+    /// error.
+    ///
+    /// The MTU of the options has to be the one of the tap. This cannot find out whether it is.
+    pub fn receive(
+        tap: OwnedFd,
+        options: NicOptions,
+        limit: OffloadLimit,
+        is_restored: bool,
+    ) -> Result<Self, NicError> {
+        tap::prepare(tap.as_fd())?;
+        match is_restored {
+            true => Self::for_restore(tap, options, limit),
+            false => Self::new(tap, options, limit),
+        }
+    }
+
+    /// Whether both have the same open tap: the descriptor of one is a duplicate of the other. The host
+    /// can refuse to tell that.
+    pub fn has_same_tap(&self, other: &Self) -> io::Result<bool> {
+        received::are_same_open_file(&self.0.file, &other.0.file)
     }
 
     pub(super) fn with_tap(
