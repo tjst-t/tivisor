@@ -1507,11 +1507,7 @@ fn run_vm(
     let how = || {
         let interruption = lock(interruption);
         match &result {
-            Ok(_) => match interruption.last_state(&handle) {
-                // The disks and the saved data are as before.
-                None if !handle.has_continued() => ownership::End::NotRun,
-                saved => ownership::End::Stopped(saved),
-            },
+            Ok(_) => interruption.how_without_error(&handle),
             Err(_) if handle.has_powered_off() => ownership::End::Incomplete,
             Err(_) if interruption.has_done_nothing(&handle) => ownership::End::NotRun,
             Err(_) => ownership::End::Failed,

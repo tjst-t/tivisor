@@ -29,7 +29,7 @@ use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
 
-use super::ownership::{IfNotRun, LastState, Others, Ownership, Ready};
+use super::ownership::{self, IfNotRun, LastState, Others, Ownership, Ready};
 use super::saved::{DO_NOT_REPEAT, NOTHING_CHANGED, without_beginning};
 use super::{EXIT_DATA_LOST, EXIT_FAILED, EXIT_NOT_STARTED, limit, without_advice};
 use crate::output::Output;
@@ -412,17 +412,14 @@ impl Interruption {
         let Some(machine) = &self.machine else {
             return (None, None);
         };
-        let has_continued = machine.has_continued();
-        if self.is_restored && !has_continued {
-            let others = self.if_not_run.and_then(IfNotRun::others);
-            return (Some(LastState::Given), others);
-        }
-        let saved = self.last_state(machine).map(LastState::Saved);
-        // The record had others before the VM was in use, so not after a save.
-        let others = self
-            .if_not_run
-            .filter(|_| saved.is_none() && !has_continued);
-        (saved, others.and_then(IfNotRun::others))
+        let how = self.how_without_error(machine);
+        how.data_for_disks(self.is_restored, self.if_not_run)
+    }
+
+    /// How the VM has ended, if there was no error. The main thread and the one for signals both use
+    /// this, so that they tell the same.
+    pub(super) fn how_without_error(&self, machine: &MachineHandle) -> ownership::End {
+        ownership::End::of(machine.has_continued(), self.last_state(machine))
     }
 
     /// After an error: whether it is certain that the VM has done nothing at all. If a guest or a

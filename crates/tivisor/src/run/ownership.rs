@@ -254,10 +254,13 @@ impl Arguments {
 
     /// `None` if the directory does not exist.
     #[cfg(test)]
-    pub(super) fn for_test(directory: PathBuf) -> Option<Self> {
+    pub(super) fn for_test(directory: PathBuf, was_set_back: bool) -> Option<Self> {
         directory.exists().then_some(Self {
             directory,
-            claim: Claim::Continues,
+            claim: match was_set_back {
+                false => Claim::Continues,
+                true => Claim::RolledBack(Rollback::ALL),
+            },
         })
     }
 
@@ -500,12 +503,46 @@ fn as_before(if_not_run: Option<IfNotRun>, error: String) -> String {
 pub(super) enum End {
     /// It has done nothing at all, so everything is as before.
     NotRun,
+    /// It has done nothing either, but was saved.
+    OnlySaved(SavedId),
     /// By itself, or because somebody wanted that. `Some` if these saved data have its last state.
     Stopped(Option<SavedId>),
     /// The guest has turned its power off, but not all of the VM could end.
     Incomplete,
     /// With an error.
     Failed,
+}
+
+impl End {
+    /// For a VM without an error. `saved` are the data that have its last state.
+    pub(super) fn of(has_continued: bool, saved: Option<SavedId>) -> Self {
+        match (has_continued, saved) {
+            (false, None) => Self::NotRun,
+            (false, Some(id)) => Self::OnlySaved(id),
+            (true, saved) => Self::Stopped(saved),
+        }
+    }
+
+    /// The saved data to which the disks of the VM still fit, and others that the record can still have
+    /// if nobody could write it. `if_not_run` is from the start.
+    pub(super) fn data_for_disks(
+        self,
+        is_restore: bool,
+        if_not_run: Option<IfNotRun>,
+    ) -> (Option<LastState>, Option<Others>) {
+        let last_state = match self {
+            Self::NotRun => is_restore.then_some(LastState::Given),
+            Self::OnlySaved(id) => Some(LastState::Saved(id)),
+            Self::Stopped(saved) => saved.map(LastState::Saved),
+            Self::Incomplete | Self::Failed => None,
+        };
+        // A save does not change the disks, so the others can still be the right ones.
+        let others = match self {
+            Self::NotRun | Self::OnlySaved(_) => if_not_run.and_then(IfNotRun::others),
+            Self::Stopped(_) | Self::Incomplete | Self::Failed => None,
+        };
+        (last_state, others)
+    }
 }
 
 /// The record says that the VM is in use. This has the lock.
@@ -529,17 +566,18 @@ impl InUse {
             started,
         } = self;
         let store = store.with_deadline(deadline);
-        let (result, last_state) = match end {
-            End::NotRun => {
-                let last_state = is_restore.then_some(LastState::Given);
-                (ownership::undo(&store, started), last_state)
-            }
-            End::Stopped(saved) => {
-                let generations = started.record().contents().generations.clone();
-                let result = ownership::finish(&store, started, &generations, saved);
-                (result, saved.map(LastState::Saved))
-            }
+        let saved = match end {
+            End::NotRun => None,
+            End::OnlySaved(id) => Some(id),
+            End::Stopped(saved) => saved,
             End::Incomplete | End::Failed => return Some(started),
+        };
+        let result = match end {
+            End::NotRun => ownership::undo(&store, started),
+            _ => {
+                let generations = started.record().contents().generations.clone();
+                ownership::finish(&store, started, &generations, saved)
+            }
         };
         let Err(e) = result else {
             if let Some(text) = if_not_run.filter(|_| end == End::NotRun) {
@@ -548,8 +586,7 @@ impl InUse {
             return None;
         };
         // The record can be as before nevertheless.
-        let others = if_not_run.filter(|_| end == End::NotRun);
-        let others = others.and_then(IfNotRun::others);
+        let (last_state, others) = end.data_for_disks(is_restore, if_not_run);
         not_ended(&path, &e.error, last_state, others, messages);
         e.started.map(|started| *started)
     }
@@ -1311,15 +1348,17 @@ mod tests {
     fn a_warning_at_the_end_only_offers_disks_that_nobody_has_used() {
         let id = SavedId::random().unwrap();
         let saved = Some(LastState::Saved(id));
-        for (is_restored, has_run, last_state) in [
-            (false, true, saved),
+        for (is_restored, has_run, is_saved, last_state) in [
+            (false, true, true, saved),
+            (false, false, true, saved),
             // This command was given no saved data, so it cannot name any.
-            (false, false, None),
-            (true, false, Some(LastState::Given)),
-            (true, true, saved),
+            (false, false, false, None),
+            (true, false, false, Some(LastState::Given)),
+            (true, false, true, saved),
+            (true, true, true, saved),
         ] {
             for change in ["none", "another start", "removed"] {
-                let name = format!("offers-{is_restored}-{has_run}-{change}");
+                let name = format!("offers-{is_restored}-{has_run}-{is_saved}-{change}");
                 let (vm, ready, reader) = match is_restored {
                     true => Vm::restored(&name),
                     false => Vm::prepared_after(&name, Usage::Stopped),
@@ -1330,10 +1369,7 @@ mod tests {
                     "removed" => fs::remove_dir_all(&vm.0).unwrap(),
                     _ => vm.change(|contents| contents.owner.number += 1),
                 }
-                let end = match has_run {
-                    false => End::NotRun,
-                    true => End::Stopped(Some(id)),
-                };
+                let end = End::of(has_run, is_saved.then_some(id));
                 vm.1.end(|_| Ok(()), || end, &vm.2);
                 let text = vm.messages(reader);
                 assert_eq!(text.contains(REMOVED), change == "removed", "{text}");
@@ -1349,24 +1385,32 @@ mod tests {
     #[test]
     fn a_rollback_that_cannot_be_undone_tells_which_saved_data_may_not_fit() {
         let other = SavedId::random().unwrap();
+        let id = SavedId::random().unwrap();
         for given in [None, Some(SavedId::random().unwrap())] {
-            for has_run in [false, true] {
-                let name = format!("not-undone-{}-{has_run}", given.is_some());
+            for (has_run, saved) in [
+                (false, None),
+                (false, Some(id)),
+                (true, None),
+                (true, Some(id)),
+            ] {
+                let name = format!(
+                    "not-undone-{}-{has_run}-{}",
+                    given.is_some(),
+                    saved.is_some()
+                );
                 let claim = Claim::RolledBack(Rollback::ALL);
                 let (vm, ready, reader) =
                     Vm::prepared_with(&name, Usage::Stopped, claim, Some(other), given);
                 vm.begin(ready);
                 vm.block();
-                let end = match has_run {
-                    false => End::NotRun,
-                    true => End::Stopped(None),
-                };
-                vm.1.end(|_| Ok(()), || end, &vm.2);
+                vm.1.end(|_| Ok(()), || End::of(has_run, saved), &vm.2);
                 let text = vm.messages(reader);
                 let warning = format!("warning: {}", if_set_back(other, given.is_some()));
                 assert_eq!(text.contains(&warning), !has_run, "{text}");
-                let is_advised = is_advised(&text, Some(LastState::Given));
-                assert_eq!(is_advised, given.is_some() && !has_run, "{text}");
+                let is_given = given.is_some() && !has_run;
+                let given = is_given.then_some(LastState::Given);
+                let expected = saved.map(LastState::Saved).or(given);
+                assert!(is_advised(&text, expected), "{text}");
             }
         }
     }

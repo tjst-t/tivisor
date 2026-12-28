@@ -365,7 +365,7 @@ fn run_vm(kernel: &OsString) -> u8 {
         source: new_vm(2, 64 << 20),
         allocation: RamAllocation::OnDemand,
         isolation: true,
-        ownership: ownership::Arguments::for_test(Path::new(kernel).with_extension(RECORD)),
+        ownership: ownership::Arguments::for_test(Path::new(kernel).with_extension(RECORD), false),
         failure_timeout: Duration::ZERO,
         write_errors: WriteErrors::Report,
         paused: false,

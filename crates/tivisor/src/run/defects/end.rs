@@ -412,7 +412,7 @@ fn process_that_ends() {
         "BeforeDevicesWithDisk" => Some(&WAITS_BEFORE_DEVICES),
         "InDevice" | "InDeviceWithDisk" => Some(&WAITS_IN_DEVICE),
         "BeginsPaused" | "RestoredAndWaits" => Some(&BEGINS_PAUSED),
-        "BeginsPausedAndEnding" => {
+        "BeginsPausedAndEnding" | "SetBackAndEnding" => {
             BEGINS_PAUSED.store(true, Ordering::SeqCst);
             Some(&STOP_BEFORE_REPORT)
         }
@@ -558,6 +558,8 @@ fn source(directory: &Path) -> VmSource {
 }
 
 fn run_process(directory: &Path) -> ! {
+    let moment = fs::read_to_string(directory.join(MOMENT)).unwrap_or_default();
+    let was_set_back = moment == "SetBackAndEnding";
     let disk = directory.join("disk");
     let disks = disk.exists().then_some(DiskArgument {
         path: disk,
@@ -577,7 +579,7 @@ fn run_process(directory: &Path) -> ! {
         source: source(directory),
         allocation: RamAllocation::OnDemand,
         isolation: true,
-        ownership: ownership::Arguments::for_test(directory.join(RECORD)),
+        ownership: ownership::Arguments::for_test(directory.join(RECORD), was_set_back),
         failure_timeout: Duration::from_secs(FAILURE_TIMEOUT.load(Ordering::SeqCst).into()),
         write_errors: WriteErrors::Report,
     });
@@ -780,6 +782,8 @@ enum Moment {
     BeginsPaused,
     /// The same, but the main thread stops as with [`Moment::Ending`].
     BeginsPausedAndEnding,
+    /// The same, but the user says that the disks were set back, and the record has saved data.
+    SetBackAndEnding,
     /// A vCPU does not answer, so a pause waits for it. There is such a disk.
     Pausing,
     /// The paused VM is reset, and a resume waits for the next one. There is such a disk.
@@ -871,6 +875,7 @@ impl Moment {
                 | RunningAndDiskTries
                 | BeginsPaused
                 | BeginsPausedAndEnding
+                | SetBackAndEnding
                 | RestoredAndWaits
                 | Pausing
                 | Resuming
@@ -912,8 +917,8 @@ use Moment::{
     Prepared, PreparedWithDisk, ResetWithDisk, Resetting, Restored, RestoredAndEnding,
     RestoredAndFailed, RestoredAndWaits, Resuming, Running, RunningAndDiskTries,
     RunningAndDiskWaits, RunningAndDiskWasReset, RunningUntilAsked, RunningWithDisk, SaveHangs,
-    SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, StoppingForSave, TooLate,
-    TooLateAndMainStops, TurnedOff,
+    SaveHangsAndNobodyGivesUp, Saving, SavingPaused, SavingWithDisk, SetBackAndEnding,
+    StoppingForSave, TooLate, TooLateAndMainStops, TurnedOff,
 };
 use Step::{
     CancelJob, CannotRun, Reset, Resume, RightKernel, Save, Signal, Terminate, WrongKernel,
@@ -1319,7 +1324,20 @@ const CASES: &[Case] = &[
         "main",
         &[WAITS_FOR_RESUME, NOT_SAVED, BY_API, AFTER_FAILURE],
     ),
-    // Its disks fit to what was saved, although it has never continued.
+    // Its disks fit to what was saved, although it has never continued. If they were not really set back,
+    // they also fit to what the record has.
+    case(
+        SetBackAndEnding,
+        Waits,
+        &[
+            Save("succeeded"),
+            Signal(TERM, Some(ENDED)),
+            Signal(INT, None),
+        ],
+        143,
+        "signals",
+        &[WAITS_FOR_RESUME, BY_TERM],
+    ),
     case(
         BeginsPausedAndEnding,
         Waits,
@@ -2303,6 +2321,7 @@ impl Case {
                 self.moment,
                 Ending
                     | BeginsPausedAndEnding
+                    | SetBackAndEnding
                     | EndingAndDiskWaits
                     | RestoredAndEnding
                     | TooLateAndMainStops
@@ -2369,7 +2388,8 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         fs::remove_file(files.0.join("disk")).unwrap();
     }
     let saved = moment.is_restored().then(|| save_vm(&files.0, case.guest));
-    let record = has_record.then(|| create_record(&files.0.join(RECORD), saved));
+    let other = (moment == SetBackAndEnding).then(|| SavedId::random().unwrap());
+    let record = has_record.then(|| create_record(&files.0.join(RECORD), saved.or(other)));
     if case.never_stops() {
         files.add(GIVES_UP_RECORD_FILE, b"");
     }
@@ -2489,9 +2509,9 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
             wait_for_mark()
         }
         (RunningWithDisk | RunningAndDiskWaits | RunningUntilAsked, _) => wait_for_guest(&socket),
-        (BeginsPaused | BeginsPausedAndEnding, _) => {
+        (BeginsPaused | BeginsPausedAndEnding | SetBackAndEnding, _) => {
             wait_for_status(&socket, r#""state":"paused","pause_reasons":["operator"]"#);
-            must_stop = moment == BeginsPausedAndEnding;
+            must_stop = moment != BeginsPaused;
         }
         (RestoredAndWaits, _) => {
             wait_for_status(&socket, r#""state":"prepared","pause"#);
@@ -2605,6 +2625,8 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
         "restored the saved VM",
         "tivisor: the saved VM in ",
         "the guest had been stopped for",
+        // After a claim that the disks were set back.
+        "the VM gets a new VM Generation ID",
     ];
     // The VM can also end before it begins to wait.
     if moment == RunningUntilAsked {
@@ -2626,6 +2648,17 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
     });
     if has_record {
         left.retain(|line| !line.contains("warning: --ownership") && !line.contains(fits));
+        // After the other advice, and only if the record can still have it.
+        let is_other = |line: &&str| line.contains("warning: If the disks are from");
+        let told: Vec<_> = left.iter().copied().filter(is_other).collect();
+        assert_eq!(told.len(), usize::from(other.is_some()), "{name}: {errors}");
+        if let Some(id) = other {
+            assert!(
+                told[0].contains(&format!("with the ID {id} ")),
+                "{name}: {errors}"
+            );
+        }
+        left.retain(|line| !is_other(line));
     }
     left.retain(|line| !others.iter().any(|other| line.contains(other)));
     assert_eq!(left, [""; 0], "{name}: {errors}");
@@ -2645,7 +2678,7 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
     assert_eq!(saved.is_some(), has_saved, "{name}: {after:?}");
     let mut expected = case.record_after(&before, saved);
     // A restored VM gets another one when the record says that it is in use.
-    if moment.is_restored() && expected != before {
+    if (moment.is_restored() || other.is_some()) && expected != before {
         assert_ne!(after.generation_id, before.generation_id, "{name}");
         expected.generation_id = after.generation_id;
     }

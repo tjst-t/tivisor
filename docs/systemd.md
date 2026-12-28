@@ -281,7 +281,7 @@ sudo mkdir -m 700 /var/lib/tivisor/copies-vm1.part &&
     sudo sync /var/lib/tivisor
 ```
 
-The copies are complete when `copies-vm1.part` has become `copies-vm1`. After an error or an interruption, make sure that `cp` has ended, delete `copies-vm1.part`, and begin again. If there was a `copies-vm1` from an earlier time, it is `copies-vm1.~1~` afterwards, or `.~2~` and so on. Do not use it. Do not copy again after the VM has run, because those copies can already be damaged.
+The copies are complete when `copies-vm1.part` has become `copies-vm1`. After an error or an interruption, make sure that `cp` has ended, delete `copies-vm1.part`, and begin again. If `cp` does not go on, look at each disk with `ls -l` in another terminal: the line of a normal file begins with `-`. If one of the disk files is something else, for example a pipe with `p`, do not use it: a guest that has taken over `tivisor` can have replaced it. If there was a `copies-vm1` from an earlier time, it is `copies-vm1.~1~` afterwards, or `.~2~` and so on. Do not use it. Do not copy again after the VM has run, because those copies can already be damaged.
 
 If a disk is a link, this stops and shows where the link leads. A guest that has taken over `tivisor` can make one to a secret file of the host. Only if you have made the link yourself, and it leads to a normal file, begin again with the path that `realpath` shows for it. The copy then belongs to that path, also when you put it back.
 
