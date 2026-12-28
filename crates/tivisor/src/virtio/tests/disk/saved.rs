@@ -153,6 +153,62 @@ fn a_save_during_writes_loses_and_repeats_none() {
     }
 }
 
+/// A write has failed, and the disk tries it again. It is so long that a stop can interrupt it. Then it
+/// is not known in the old VM whether it works, but it is in the saved data, so nothing is lost.
+#[test]
+fn a_save_during_another_attempt_has_the_write() {
+    const LEN: usize = 8 << 20;
+    const DATA: u64 = 16 << 20;
+    let host = FakeHost::new(DIRECT);
+    let _unblock = unblock_at_the_end(&host);
+    host.lock().content.resize(LEN, 0);
+    let make_disk = || {
+        let options = DiskOptions {
+            write_errors: WriteErrors::Pause,
+            ..options()
+        };
+        let file = File::open("/dev/null").unwrap().into();
+        let storage = Arc::clone(&host) as _;
+        Disk::with_storage(file, storage, LEN as u64, DIRECT, options).unwrap()
+    };
+    let data: Vec<_> = (0..LEN).map(|i| (i / 512 + i + 1) as u8).collect();
+    let (machine, mut devices) = machine(&[&make_disk()]);
+    machine.memory.write(DATA, &data).unwrap();
+    let mut driver = Driver::new(machine.first(), FLUSH_FEATURE);
+    host.lock().full = true;
+    driver.write_header(0, WRITE, 0);
+    let parts = [
+        (Driver::header(0), 16, false),
+        (DATA, LEN as u64, false),
+        (Driver::status_at(0), 1, true),
+    ];
+    driver.offer(0, &parts);
+    driver.device.notify(0);
+    wait_until("the failure", || !machine.pausing.slots().is_empty());
+    host.lock().full = false;
+    host.block();
+    machine.functions[0].retry_failed_io();
+    wait_until("the other attempt", || host.lock().blocked == 1);
+    host.calls();
+    let queue = driver.queue;
+    let stopped = stop_during_io(&machine, &mut devices, || host.unblock());
+    assert_eq!(host.calls().len(), 1, "the write has ended");
+    assert!(host.content() != data);
+    assert_eq!(machine.pausing.failed_writes().unknown, [SLOT]);
+    let snapshot = Snapshot::of(&machine);
+    machine.end();
+    drop(stopped);
+
+    let Restored {
+        machine, waiting, ..
+    } = snapshot.restore(&make_disk()).unwrap();
+    machine.memory.write(DATA, &data).unwrap();
+    waiting.resume_for_test();
+    assert_eq!(moved(queue, &machine).wait(), (0, OK, 1));
+    assert!(host.content() == data);
+    assert_eq!(machine.pausing.failed_writes(), FailedWrites::default());
+}
+
 /// The guest cannot flush, so it relies on it that every write that has ended is durable. The new
 /// VM knows that from the saved features.
 #[test]

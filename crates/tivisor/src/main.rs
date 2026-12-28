@@ -292,7 +292,9 @@ The command does not wait until the process of the VM has ended.
 Exit codes of run and restore:
   0      The guest turned the power off, also after a signal has asked it to do that, or the
          command terminate ended the VM. A warning tells if a write to a disk still waited then,
-         or if the guest had reset the disk before the write was repeated successfully.
+         if the result of resume --retry-disks was not known and no saved data have the newest
+         state of the VM, or if the guest had reset the disk before the write was repeated
+         successfully.
   1      The VM could not start. For restore: this attempt has not run the guest, and has changed
          nothing in the saved data and on the disks. The message tells what to correct, if that
          is possible.

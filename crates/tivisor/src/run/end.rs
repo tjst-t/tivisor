@@ -363,12 +363,22 @@ impl Interruption {
     /// waits for, then those that the disk was trying again, and then those that the guest has lost with
     /// a reset of the disk, after they had failed.
     ///
+    /// If saved data have the last state of the VM, those that the disk was trying again are in it, so
+    /// the restored VM tries them. The others are not: a VM cannot be saved while the guest waits, and
+    /// nobody has the requests from before a reset.
+    ///
     /// Only for whoever decides how the process ends: the first call counts, because the disks can
     /// still work at that moment.
     fn failed_writes(&mut self) -> [Option<String>; 3] {
-        let machine = self.machine.as_ref();
-        let find = || machine.map_or([None, None, None], find_failed_writes);
-        self.failed_writes.get_or_insert_with(find).clone()
+        if self.failed_writes.is_none() {
+            let machine = self.machine.as_ref();
+            let mut losses = machine.map_or([None, None, None], find_failed_writes);
+            if losses[1].is_some() && machine.is_some_and(|m| self.last_state(m).is_some()) {
+                losses[1] = None;
+            }
+            self.failed_writes = Some(losses);
+        }
+        self.failed_writes.clone().unwrap()
     }
 
     /// Only `Terminate` changes the exit code because of this, but the user always has to know it. A

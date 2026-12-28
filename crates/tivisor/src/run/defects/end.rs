@@ -1222,6 +1222,41 @@ const CASES: &[Case] = &[
         "main",
         &[BY_API, WRITE_UNKNOWN],
     ),
+    // The restored VM tries it again.
+    case(
+        DiskTries,
+        Waits,
+        &[Save("succeeded"), Terminate(PAUSED_AND_ENDING)],
+        0,
+        "main",
+        &[BY_API],
+    ),
+    case(
+        DiskTries,
+        Waits,
+        &[Save("succeeded"), Signal(TERM, None)],
+        143,
+        "main",
+        &[BY_TERM],
+    ),
+    // But not if the VM has continued.
+    case(
+        DiskTries,
+        Waits,
+        &[Save("succeeded"), Resume, Terminate(ENDING)],
+        0,
+        "main",
+        &[BY_API, WRITE_UNKNOWN],
+    ),
+    // The saved data do not have it.
+    case(
+        DiskWasReset,
+        Waits,
+        &[Save("succeeded"), Terminate(PAUSED_AND_ENDING)],
+        0,
+        "main",
+        &[BY_API, WRITE_DROPPED],
+    ),
     // The warning has both reasons.
     case(
         DiskWaits,
@@ -2546,7 +2581,8 @@ fn check_case(i: usize, case: &Case, has_record: bool) {
     // The ID of a save is only in the files of the save, which are gone here.
     let has_saved = matches!(
         case.steps,
-        [.., Save("succeeded"), Terminate(_)] | [Save("succeeded"), Terminate(_), CannotRun, ..]
+        [.., Save("succeeded"), Terminate(_) | Signal(TERM, None)]
+            | [Save("succeeded"), Terminate(_), CannotRun, ..]
     );
     let saved = after.saved_state.filter(|_| has_saved);
     assert_eq!(saved.is_some(), has_saved, "{name}: {after:?}");
