@@ -124,10 +124,10 @@ if [ $# -eq 0 ]; then
         fail "the build failed"
     }
 else
-    # The same as in long-tests.sh.
+    # The same as in long-tests.sh. The VM has no C compiler for the test of scripts/uapi-tests.sh.
     profile=release
-    test_arguments="--ignored --nocapture --test-threads=1"
-    list_arguments=--ignored
+    test_arguments="--ignored --nocapture --test-threads=1 --skip uapi_headers"
+    list_arguments="--ignored --skip uapi_headers"
     targets=
     for step in "$@"; do
         case $step in

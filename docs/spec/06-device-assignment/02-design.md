@@ -296,13 +296,13 @@
 
 | 呼び出し | 使う時点 |
 |---|---|
-| `ioctl`（VFIO）：`DEVICE_RESET`、`DEVICE_PCI_HOT_RESET`、`DEVICE_SET_IRQS`、`DEVICE_ATTACH_IOMMUFD_PT`、`DEVICE_DETACH_IOMMUFD_PT` | リセット。`DETACH` は終わるときにも使う。`SET_IRQS` は、ゲストの割り込みの設定でも使う |
+| `ioctl`（VFIO）：`DEVICE_RESET`、`DEVICE_GET_PCI_HOT_RESET_INFO`（バスのリセットの直前に、影響する装置を毎回調べ直すため）、`DEVICE_PCI_HOT_RESET`、`DEVICE_SET_IRQS`、`DEVICE_ATTACH_IOMMUFD_PT`、`DEVICE_DETACH_IOMMUFD_PT` | リセット。`DETACH` は終わるときにも使う。`SET_IRQS` は、ゲストの割り込みの設定でも使う |
 | `ioctl`（iommufd）：`IOAS_MAP`、`IOAS_UNMAP` | リセット |
 | `ioctl`（KVM）：`KVM_IRQFD`、`KVM_CREATE_DEVICE`、`KVM_SET_DEVICE_ATTR` | VM の作成。`KVM_IRQFD` は、割り込みの設定でも使う |
 | `pread64`、`pwrite64` | 設定空間と、直接マップしない BAR |
 | `epoll_wait`、`read`（8 バイト） | エラーと、ホストからの返却の要求の eventfd。どちらも、プロセス全体ではすでに許可している |
 
-- 準備で済ませるもの：装置と `/dev/iommu` を開くこと、BIND、最初のリセット、IOAS の作成、範囲の宣言、空の IOAS への接続、装置の情報の取得、BAR の `mmap`、`getrlimit` と `setrlimit`、sysfs を読むこと。
+- 準備で済ませるもの：装置と `/dev/iommu` を開くこと、IOAS の作成、BIND、最初のリセット、範囲の宣言、空の IOAS への接続、装置の情報の取得、BAR の `mmap`、`getrlimit` と `setrlimit`、sysfs を読むこと。
 - **装置から読んだ設定空間の解析は、制限の後に行う。** ファームウェアを改ざんされた装置の内容は、信頼できないためである（D-41）。準備では、内容を読んで残すだけにする。BAR の `mmap` に使う大きさと、マップできる範囲は、カーネルが返す情報を使う。MSI-X の表の位置は解析の後に分かるので、`mmap` では全体をマップし、memslot を作るときに表のページを除く。
 - `pread64` と `pwrite64` は、`--api` や復元の VM でも許可している。記述子では絞れないので、割り当てのある VM では、乗っ取られた VMM が、開いているファイルに書ける。ディスクには、もともと書ける。
 - vCPU のスレッドには、`pread64` と `pwrite64` だけを足す。`DEVICE_SET_IRQS` と `KVM_IRQFD` は、D-28 の上限で数えるため、制御スレッド（いまはメイン）が使う。例外は、次の専用のスレッドである。装置のリセット、接続、切り離しの `ioctl` は、専用のスレッドだけに足す。終わるときの割り込みとバスマスターの停止も、このスレッドで行うので、`DEVICE_SET_IRQS`、`KVM_IRQFD`、`pwrite64` も足す。

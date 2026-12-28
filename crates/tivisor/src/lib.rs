@@ -19,6 +19,9 @@ mod machine_code;
 #[path = "../tests/common/directory.rs"]
 mod directory;
 #[cfg(test)]
+#[path = "../tests/common/mock_vfio.rs"]
+mod mock_vfio;
+#[cfg(test)]
 #[path = "../tests/common/stuck.rs"]
 mod stuck;
 #[cfg(all(test, not(miri)))]
@@ -95,6 +98,9 @@ pub mod topology;
 pub mod vcpu;
 pub mod vcpu_state;
 pub mod vcpu_threads;
+// No VM can use it yet. Public for the tests of the command `tivisor`, which will.
+#[doc(hidden)]
+pub mod vfio;
 pub mod virtio;
 #[cfg_attr(
     not(test),

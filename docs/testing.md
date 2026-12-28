@@ -14,6 +14,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 | `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 1 hour | 16 GiB of memory |
 | `scripts/tap-tests.sh` | Network interfaces of the host | some minutes | User namespaces, or `sudo` |
 | `scripts/varlink-tests.sh` | The management API with `varlinkctl` | 1 minute | systemd 255 |
+| `scripts/uapi-tests.sh` | The definitions for device assignment, which no VM uses yet | 1 minute | A C compiler, and the headers of Linux (package `linux-libc-dev`) |
 | `scripts/console-tests.py` | Ubuntu at the serial console | 7 minutes | tmux |
 | `scripts/systemd-tests.sh` | The examples for systemd, and the commands of their page | 25 minutes | Nested virtualization, QEMU |
 | `scripts/test-on-kernel.sh 6.12` and `6.18` | The normal tests on older kernels | 1 hour each | Nested virtualization, QEMU |
@@ -57,6 +58,13 @@ One test uses the management API with `varlinkctl` (systemd 255 or newer), which
 
 ```sh
 scripts/varlink-tests.sh
+```
+
+Another one compares the definitions of VFIO and iommufd in the source with the headers of Linux. `cargo test` only compares them with fixed values:
+
+```sh
+scripts/uapi-tests.sh                    # needs cc, linux/vfio.h and linux/iommufd.h
+UAPI_HEADERS=DIR scripts/uapi-tests.sh   # with the headers of another version, in DIR/linux
 ```
 
 Another script uses Ubuntu only through the serial console: the boot menu, the login, editors, and the [repairs](serial-console.md#repairing-a-guest-at-the-serial-console). It uses tmux to see the screen, takes about 7 minutes, and downloads 600 MB the first time:

@@ -10,8 +10,8 @@
 # could not decide something ("no verdict"). The exit code is 1 if any step failed, but not for these.
 # They need what `cargo test` needs, and also 16 GiB of available memory and 4 GiB in $TMPDIR
 # or /tmp. The tests that only measure are not included, see tests/common/measure.rs. Those that
-# need a tap are in `scripts/tap-tests.sh`, and those with varlinkctl in
-# `scripts/varlink-tests.sh`.
+# need a tap are in `scripts/tap-tests.sh`, those with varlinkctl in
+# `scripts/varlink-tests.sh`, and the one with the headers of Linux in `scripts/uapi-tests.sh`.
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
@@ -41,7 +41,8 @@ fi
 run() {
     cargo test --release --config profile.release.debug-assertions=true \
         --config profile.release.overflow-checks=true -p tivisor "$@" -- \
-        --ignored --nocapture --test-threads=1 --skip host_tap --skip varlinkctl
+        --ignored --nocapture --test-threads=1 --skip host_tap --skip varlinkctl \
+        --skip uapi_headers
 }
 
 # Without the checks, the tests would succeed and say less than they seem to.
