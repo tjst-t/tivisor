@@ -6,9 +6,9 @@ UEFI、Secure Boot、TPM 2.0、ACPI、SMBIOS、BIOS、カーネルの直接起�
 |---|---|---|
 | [01-behavior.md](01-behavior.md) | 満たすべき動作 | 主に読解による。一部は QEMU と Windows で確認 |
 | [02-classification.md](02-classification.md) | 機能ごとの分類と採否 | 採否は提案 |
-| [03-design.md](03-design.md) | 設計の選択肢、推奨案、試作の項目 | 提案 |
+| [03-design.md](03-design.md) | 設計の選択肢、推奨案、試作の項目 | 決めて実装したものと、提案がある（[設計判断の一覧](../00-decisions.md)） |
 | [04-ownership-record.md](04-ownership-record.md) | 実行権と世代の記録の形式、API、1 台用の実装 | 実装に合わせて書いている。電源断は未確認 |
-| [05-uefi-linux.md](05-uefi-linux.md) | 最初の公開版の UEFI の範囲、いまの実装との差、実装の順番、確かめた結果 | ディスクからの起動まで実装。保存と復元は未実装 |
+| [05-uefi-linux.md](05-uefi-linux.md) | 最初の公開版の UEFI の範囲、いまの実装との差、実装の順番、確かめた結果 | 実装済み。ビルド済みの像の配布は決めていない |
 
 ソースを読む担当と、仕様書と設計案を書く担当を分けた。どの文書にもソースコードは引用していない。
 

@@ -2,7 +2,7 @@
 
 1 台の VM を動かすプロセス（VMM）を、管理デーモンなしで操作する API の設計。[設計案](design.md)の 3〜6 章と 9 章を、実装できる細かさにしたものである。
 
-- 実装したのは、12.2 の表の 1〜6（JSON、ソケットのサーバー、状態の取得、終了、イベント、停止と電源の操作）、コンソール、8 の保存と復元である。定義のファイルにあるメソッドは、すべて使える。書き込みエラーで VM を止めて待つ動作（#116）も使える。メソッドは、`GetCapabilities`、`GetStatus`、`Subscribe`、`Pause`、`Resume`、`PressPowerButton`、`Reset`、`Terminate`、`OpenConsole`、`Save`、`GetJob`、`ListJobs`、`CancelJob` である。ほかに、`org.varlink.service` の 2 つが使える。実装の順番は 12 章に書く。
+- 実装したのは、12.2 の表の 1〜8（JSON、ソケットのサーバー、状態の取得、終了、イベント、停止と電源の操作、起動の引数、保存と復元）と、コンソールである。定義のファイルにあるメソッドは、すべて使える。書き込みエラーで VM を止めて待つ動作（#116）も使える。メソッドは、`GetCapabilities`、`GetStatus`、`Subscribe`、`Pause`、`Resume`、`PressPowerButton`、`Reset`、`Terminate`、`OpenConsole`、`Save`、`GetJob`、`ListJobs`、`CancelJob` である。ほかに、`org.varlink.service` の 2 つが使える。実装の順番は 12 章に書く。
 - 型とメソッドの定義は [io.github.tjst-t.tivisor.vm0.varlink](io.github.tjst-t.tivisor.vm0.varlink) にある。この文書と食い違ったら、名前と型は定義、動作はこの文書を正とする。
 - 数値の上限は 11 章にまとめる。どれも仮の値である。
 
