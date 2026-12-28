@@ -29,7 +29,9 @@ usage="usage: tivisor-vm COMMAND NAME
   continue NAME         continue the saved VM
   start-from-disk NAME  put everything aside that was saved, and start the VM from its disk
   remove NAME           put the files and the settings of the VM aside
-  resume NAME           let a paused VM continue
+  resume NAME [--retry-disks]
+                        let a paused VM continue. With --retry-disks, the disks try the
+                        writes again that have failed (--write-errors pause)
   status, console, power-button NAME
                         the command of tivisor with this name, for this VM
 
@@ -100,14 +102,19 @@ has_ended() {
 }
 
 # Sets `vm` to `running` or `paused` if the VM is usable, to `failed`, or to `unknown`. The last one
-# also means that it is starting or ending.
+# also means that it is starting or ending. `pause` tells how a paused VM can continue.
 look() {
     vm=unknown
+    pause=
     status=$(as_user status --api "$run/api" 2>/dev/null </dev/null) || return 0
     ! printf '%s\n' "$status" | grep -Eqx 'Activity: +(ending|shutting_down)' || return 0
     for word in running paused failed; do
         ! printf '%s\n' "$status" | grep -Eqx "State: +$word" || vm=$word
     done
+    [ "$vm" = paused ] || return 0
+    pause=". This lets it continue: sudo tivisor-vm resume $name"
+    ! printf '%s\n' "$status" | grep -Eq '^Paused by: .*disk_error' ||
+        pause=", because a write to a disk has failed. sudo tivisor-vm status $name tells more. When you have corrected the reason, this lets it continue: sudo tivisor-vm resume $name --retry-disks"
 }
 
 # For a loop that waits for the start of a VM, with `seconds=0` before it.
@@ -275,7 +282,7 @@ continue_vm() {
             case $vm in
             running | paused)
                 ! exists restored || put_aside restored
-                say "the saved VM is back, in the service $restore. It is $vm"
+                say "the saved VM is back, in the service $restore. It is $vm$pause"
                 return
                 ;;
             failed) fail "the VM has failed. sudo tivisor-vm status $name tells more" ;;
@@ -339,7 +346,7 @@ start_from_disk() {
     done
     case $vm in
     running) say "the VM $name runs already. It was not changed, and has not started again from its disk" ;;
-    paused) say "the VM $name is paused. It was not changed, and has not started again from its disk. This lets it continue: sudo tivisor-vm resume $name" ;;
+    paused) say "the VM $name was not changed, and has not started again from its disk. It is paused$pause" ;;
     *)
         start_normal || fail "systemd could not start the service $normal"
         id=$(show "$normal" InvocationID)
@@ -352,7 +359,7 @@ start_from_disk() {
             fi
             wait_more
         done
-        say "the VM $name has started from its disk, in the service $normal. It is $vm"
+        say "the VM $name has started from its disk, in the service $normal. It is $vm$pause"
         ;;
     esac
 }
@@ -365,7 +372,7 @@ resume() {
         is_up || fail "$files/saved exists, and the VM cannot be used just now, so nothing was changed"
         put_aside saved
     fi
-    as_user resume --api "$run/api"
+    as_user resume --api "$run/api" "$@"
 }
 
 remove() {
@@ -400,7 +407,11 @@ case ${1-} in
     exit
     ;;
 create) [ $# -eq 3 ] || wrong "create needs a name and a disk" ;;
-save | continue | start-from-disk | remove | resume) [ $# -eq 2 ] || wrong "$1 needs the name of a VM" ;;
+save | continue | start-from-disk | remove) [ $# -eq 2 ] || wrong "$1 needs the name of a VM" ;;
+resume)
+    [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$3" = --retry-disks ]; } ||
+        wrong "resume needs the name of a VM, and only has the option --retry-disks"
+    ;;
 status | console | power-button) [ $# -ge 2 ] || wrong "$1 needs the name of a VM" ;;
 *) wrong "there is no such command" ;;
 esac
@@ -427,7 +438,7 @@ save) save ;;
 continue) continue_vm ;;
 start-from-disk) start_from_disk ;;
 remove) remove ;;
-resume) resume ;;
+resume) resume "$@" ;;
 *)
     exec=exec
     as_user "$command" --api "$run/api" "$@"

@@ -595,6 +595,7 @@ SAVED = "is saved, and its service has ended"
 DISKS_FIT = "The disks still fit to the saved data with the ID"
 CONTINUE = "tivisor-vm continue"
 FROM_DISK = "tivisor-vm start-from-disk"
+RETRY = "--retry-disks"
 UDEV = "udevadm trigger"
 
 # The blocks that documented() has returned.
@@ -984,6 +985,64 @@ def other_machine_id():
     must("systemctl", "stop", small.unit)
     use_record(small, False)
     shutil.rmtree(small.directory / "ownership")
+
+
+def no_space():
+    say("== the host has no space for a disk")
+    place, other = Path("/mnt/small"), Path("/mnt/small/other")
+    place.mkdir()
+    must("truncate", "-s", "120M", "/var/small.img")
+    must("mkfs.ext4", "-q", "/var/small.img")
+    must("mount", "-o", "loop", "/var/small.img", str(place))
+    must("dd", "if=/dev/zero", f"of={other}", "bs=1M", "count=70", "status=none")
+    disk = place / "disk.raw"
+    must("truncate", "-s", "64M", str(disk))
+    small.give(disk)
+    before = (small.settings / "vm.conf").read_text()
+    text = before.replace("guest=fill", "guest=write").replace(
+        "TIVISOR_BOTH=--disk /var/lib/tivisor/%i/disk.raw",
+        f"TIVISOR_BOTH=--disk /var/lib/tivisor/%i/disk.raw --disk {disk} --write-errors pause")
+    assert text.count("guest=write") == 1 and text.count("--write-errors pause") == 1, text
+    small.add("vm.conf", text + f"\n[Service]\nReadWritePaths={disk}\n")
+
+    def waits():
+        text = run(SCRIPT, "status", "small").stdout
+        return "State:          paused\n" in text and re.search("(?m)^Paused by: +disk_error$", text)
+
+    small.log.write_text("")
+    must("systemctl", "start", small.unit)
+    check("the VM waits, and the status shows it as documented", wait(waits, 60),
+          run(SCRIPT, "status", "small"), small.why())
+    text = run(SCRIPT, "status", "small").stdout
+    check("the status also shows the disk and why", re.search(
+        r"(?m)^Device: +disks/disk1 .*waiting, cannot write to the disk: No space left", text), text)
+    documented_command = for_vm("small", RETRY).strip()
+    code, text = follow(small, FROM_DISK)
+    check("start-from-disk tells the documented command", code == 0
+          and text.endswith(f"{documented_command}\n"), text)
+    code, text = resume(small)
+    check("resume without the option changes nothing", code == 1 and waits(), code, text)
+    code, text = follow(small, SAVE)
+    check("no save", code == 1 and waits() and places(small) == [], text, places(small))
+    code, text = follow(small, RETRY)
+    check("no success without space: exit code 3", code == 3 and wait(waits, 5), code, text)
+    check("the guest has not noticed anything", "GUEST" in small.text() and "error" not in small.text(),
+          small.text())
+    other.unlink()
+    code, text = follow(small, RETRY)
+    check("with space", code == 0, code, text)
+    check("the guest has written everything", wait(lambda: "GUEST written" in small.text(), 60)
+          and "error" not in small.text(), small.text(), small.why())
+    check("and it is on the disk", disk.read_bytes()[:48 * MIB] == b"x" * (48 * MIB))
+    code, text = follow(small, SAVE)
+    check("it can be saved now", code == 0, text)
+    code, text = follow(small, CONTINUE)
+    check("and continues with the same setting", code == 0 and is_running(small, small.restore), text)
+    must("systemctl", "stop", small.restore)
+    delete_old(small)
+    small.add("vm.conf", before)
+    must("umount", str(place))
+    os.unlink("/var/small.img")
 
 
 def restore():
@@ -1587,7 +1646,7 @@ def wrong_place():
 PHASES = [
     [install, restrictions, normal, limits, save_and_leave, new_machine_id],
     [restore_fails],
-    [ownership, restore, guide, others, links, wrong_place],
+    [ownership, no_space, restore, guide, others, links, wrong_place],
 ]
 
 

@@ -169,6 +169,7 @@ tivisor)
         [ "$state" != silent ] || exit 1
         echo "State:          $state"
         [ -z "$activity" ] || echo "Activity:       $activity"
+        [ ! -e reasons ] || echo "Paused by:      $(cat reasons)"
         echo "Error:          Error: State: running"
         ;;
     save)
@@ -207,6 +208,13 @@ tivisor)
         ;;
     resume)
         case $(cat vm) in running | paused) begin ;; *) exit 1 ;; esac
+        echo "resume${4+ $4}" >>log
+        # Each way only ends its own reason for the pause.
+        case "${4-} $(cat reasons 2>/dev/null)" in
+        "--retry-disks operator"*) echo operator >reasons; exit 3 ;;
+        " "*disk_error) exit 1 ;;
+        *) rm -f reasons ;;
+        esac
         run_guest
         end
         ;;
@@ -945,6 +953,56 @@ fn a_start_from_the_disk_that_fails() {
     host.check("start-from-disk", 0, "It is paused");
 }
 
+/// Whoever has corrected the reason of the error decides that the disks try again. The commands only
+/// tell how.
+#[test]
+fn a_vm_that_waits_for_its_disk() {
+    let resume = "lets it continue: sudo tivisor-vm resume vm1";
+    let with_disks = format!("{resume} --retry-disks\n");
+    for reasons in ["disk_error", "operator, disk_error"] {
+        let host = Host::new();
+        host.start_vm();
+        host.set("vm", "paused");
+        host.set("reasons", "operator");
+        host.check(
+            "start-from-disk",
+            0,
+            "It is paused. This lets it continue: sudo tivisor-vm resume vm1\n",
+        );
+        assert_eq!(host.log(&["resume", "vm1"]), ["resume"]);
+        assert_eq!(host.get("vm"), "running");
+
+        host.set("vm", "paused");
+        host.set("reasons", reasons);
+        host.check("start-from-disk", 0, &with_disks);
+        host.set("log", "");
+        host.check("resume", 1, "");
+        assert_eq!(host.get("log"), "resume");
+        assert_eq!(host.get("vm"), "paused");
+        if reasons != "disk_error" {
+            let done = host.run(&["resume", "vm1", "--retry-disks"]);
+            assert_eq!(done.code, Some(3), "{}", done.text);
+            host.check("start-from-disk", 0, &format!("{resume}\n"));
+            host.set("reasons", "disk_error");
+        }
+        assert_eq!(
+            host.log(&["resume", "vm1", "--retry-disks"]),
+            ["resume --retry-disks"]
+        );
+        assert_eq!(host.get("vm"), "running");
+
+        // It can also happen as soon as the saved VM continues, or the VM starts.
+        host.check("save", 0, "");
+        host.set("starts", "paused");
+        host.set("reasons", reasons);
+        host.check("continue", 0, &with_disks);
+        host.crash_vm();
+        host.set("starts", "paused");
+        host.check("start-from-disk", 0, &with_disks);
+        assert!(!host.is_corrupted());
+    }
+}
+
 /// The order of the changes, and when they are on the disk of the host.
 #[test]
 fn what_is_stored_before_the_next_step() {
@@ -1462,6 +1520,10 @@ fn arguments() {
         &["save", "a23456789012345678901234"],
         &["save", "vm1", "vm2"],
         &["resume", "vm1", "--more"],
+        &["resume", "--retry-disks"],
+        &["resume", "--retry-disks", "vm1"],
+        &["resume", "vm1", "--retry-disks", "--more"],
+        &["save", "vm1", "--retry-disks"],
         &["start-from-disk", "NAME"],
         &["remove", "NAME"],
         &["create", "vm2"],

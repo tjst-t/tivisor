@@ -105,6 +105,10 @@ for word in $($b cat /proc/cmdline); do
         for _ in 1 2 3 4; do while :; do :; done & done
         $b echo "GUEST busy"
         ;;
+    guest=write)
+        $b tr '\000' x </dev/zero | $b head -c 48m | $b dd of=/dev/vdb bs=4096 conv=fsync &&
+            $b echo "GUEST written"
+        ;;
     esac
 done
 while :; do $b sleep 1000; done

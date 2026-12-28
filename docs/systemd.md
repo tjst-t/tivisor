@@ -143,7 +143,7 @@ sudo tivisor-vm start-from-disk NAME
 
 The message tells why, and [the README](../README.md#saving-a-vm) what the exit codes mean. **Do not run the commands that `tivisor save` prints,** except for the one below: its files have another name now. See with `sudo tivisor-vm status vm1` whether the VM is still there:
 
-- **It is running or paused:** then it still has everything. Save it again. If the message says that a new save does not correct the problem, or if you do not want to save it any more, let it continue with `sudo tivisor-vm resume vm1`.
+- **It is running or paused:** then it still has everything. Save it again. If the message says that a new save does not correct the problem, or if you do not want to save it any more, let it continue with `sudo tivisor-vm resume vm1`. If it waits for a disk, [do this first](#if-the-host-has-no-space).
 - **There is no VM any more:** first see below whether the saved one can continue. If not, run `sudo tivisor-vm start-from-disk vm1`. The guest starts as after a power failure, and the files of the save must never be used after that.
 
 **The saved VM can only continue if it has certainly not run after the save.** One of these has to be true:
@@ -233,6 +233,18 @@ The largest VM in the measurements had 16 GiB, so the last value is only calcula
 - **An ownership record:** see [below](#ownership-record).
 - **Arguments with spaces** need single quotes: `--cmdline 'console=ttyS0 root=/dev/vda'`. Write `%%` for `%`.
 
+## If the host has no space
+
+If the host cannot write to a disk, the guest gets an I/O error, and most guests then use their file system only for reading. With `--write-errors pause` in `TIVISOR_BOTH`, **TiVisor pauses the VM instead, and the guest notices nothing.** This works from the next start of the VM on, after `sudo systemctl daemon-reload`.
+
+`sudo tivisor-vm status vm1` then shows `disk_error` after `Paused by:`, and also which disk has the problem. The VM does not continue by itself. Correct the reason, for example free some space, and let the disks try the writes again:
+
+```sh
+sudo tivisor-vm resume vm1 --retry-disks
+```
+
+If the exit code is 3, look at the status again: a write has failed again, or somebody has also paused the VM (`operator`), which only `resume` without the option ends. Until the writes have succeeded, the VM cannot be saved. If the VM ends before that, also with `systemctl stop` or with the host, the guest loses these writes. [The README](../README.md#running-a-vm) tells more.
+
 ## Ownership record
 
 The two services never run the same VM at once, and never use the same saved data twice. An [ownership record](../README.md#preventing-that-a-vm-runs-twice) also protects against your own commands, for example `tivisor restore` with a copy of the saved data, if they use the same record. It is optional. If the VM is saved, continue it first. Then stop it, and create the record:
@@ -308,6 +320,7 @@ LogNamespace=tivisor-%i
 - `tivisor-vm` twice, at once, killed, or at the wrong time: for example, to continue a VM that runs, whose restore has failed, or that was saved again while the old data was still there
 - links instead of the saved data, and `/var/lib/tivisor` on a file system that is not mounted later
 - an ownership record: save, continue, a second restore of the same data, a start after a crash of the host, a saved VM that is given up, and one that continues without the record, because this could not be written or the host has got another machine ID
+- a VM that waits because the file system of its disk is full
 - a block device, a network interface, and a journal for each VM, also for a restore that fails
 
 `cargo test` runs `tivisor-vm` with programs that only imitate systemd and `tivisor`. It kills it before and after each step, and tries it in all states of the VM and its data.
