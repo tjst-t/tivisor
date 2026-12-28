@@ -1,11 +1,11 @@
 //! Start from UEFI firmware (S-F1 to S-F3, D-13).
 //!
 //! The vCPUs begin at the reset vector, which is in the image of the firmware, right below 4 GiB.
-//! The firmware finds out about the VM through the configuration device ([`crate::fw_cfg`]) and
+//! The firmware finds out about the VM through the configuration device (`crate::fw_cfg`) and
 //! gives the tables in there to the operating system.
 //!
 //! The image is untrusted. It only runs as code of the guest, and nothing here looks at it except
-//! for its size ([`crate::vm::check_firmware`]).
+//! for its size (`crate::vm::check_firmware`).
 
 use std::sync::Arc;
 

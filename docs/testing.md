@@ -8,7 +8,7 @@ Run all of these with the commit of the release, and keep the results. The progr
 
 | Command | What it covers | Time | Needs |
 |---|---|---|---|
-| `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` | Format and warnings | 1 minute | |
+| `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` | Format, warnings, and the links in the documentation of the code | 1 minute | |
 | `scripts/build-release.sh --test` | Builds the archive, and runs the normal tests with its program | 10 minutes | |
 | `cargo test` | The same tests with the checks of a debug build, for example for forbidden system calls | 10 minutes | |
 | `scripts/long-tests.sh` | Long tests: clocks, interrupts, saving and restoring many times | 1 hour | 16 GiB of memory |

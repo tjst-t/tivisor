@@ -155,6 +155,9 @@ impl Machine {
     ///
     /// Gives up with [`VmNotRestored::Canceled`] when `canceled` returns true, which is asked again
     /// and again until the RAM is complete.
+    ///
+    /// [`BootSource::SavedFirmware`]: super::BootSource::SavedFirmware
+    /// [`BootSource::Kernel`]: super::BootSource::Kernel
     pub fn restore(
         host: Host,
         config: Config,

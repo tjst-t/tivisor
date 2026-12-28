@@ -203,7 +203,7 @@ pub(crate) fn e820(map: &AddressMap) -> Vec<u8> {
 }
 
 /// The state of the device, for saving and restoring a VM. The items are not part of it. The
-/// restored VM needs the same ones ([`FwCfg::check_items`]).
+/// restored VM needs the same ones (`FwCfg::check_items`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FwCfgState {
     /// The key of the selected item, without the bit that asks for writing.

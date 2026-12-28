@@ -13,7 +13,7 @@
 //! those restricts itself at its start, for which [`Isolation::begin`] is enough. Then the main
 //! thread calls [`Isolation::restrict`].
 //!
-//! - [`landlock`]: which files can be opened or removed
+//! - `landlock`: which files can be opened or removed
 
 mod landlock;
 #[cfg(test)]

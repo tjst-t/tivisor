@@ -8,21 +8,21 @@
 //! Whoever may connect may do everything with this VM. The limits in this module keep a client with
 //! a defect from disturbing the VM and the other clients.
 //!
-//! - [`socket`]: the file of the socket
-//! - [`server`]: the thread, and which connection is next
-//! - [`connection`]: the bytes of one connection, and when it is closed
-//! - [`request`]: what a request means, and the reply to it
-//! - [`control`]: the threads that ask the VM
-//! - [`operation`]: which operations the state of the VM allows
-//! - [`records`]: the requests that a client can repeat
-//! - [`jobs`]: what goes on after the reply
-//! - [`save`]: the files and the result of a save
-//! - [`status`]: what the VM is doing, and how that is written
-//! - [`events`]: what has happened to the VM, for those that subscribe to it
-//! - [`console`]: the serial port, and the thread for its input
-//! - [`descriptors`]: receives descriptors, and closes them on a thread of their own
+//! - `socket`: the file of the socket
+//! - `server`: the thread, and which connection is next
+//! - `connection`: the bytes of one connection, and when it is closed
+//! - `request`: what a request means, and the reply to it
+//! - `control`: the threads that ask the VM
+//! - `operation`: which operations the state of the VM allows
+//! - `records`: the requests that a client can repeat
+//! - `jobs`: what goes on after the reply
+//! - `save`: the files and the result of a save
+//! - `status`: what the VM is doing, and how that is written
+//! - `events`: what has happened to the VM, for those that subscribe to it
+//! - `console`: the serial port, and the thread for its input
+//! - `descriptors`: receives descriptors, and closes them on a thread of their own
 //! - [`client`]: the other side, for the commands of `tivisor`
-//! - [`rate`]: how many requests are allowed in a time
+//! - `rate`: how many requests are allowed in a time
 
 pub mod client;
 mod connection;

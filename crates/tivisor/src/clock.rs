@@ -537,7 +537,7 @@ pub enum GuestTime {
     /// of the save, and [`Event::RealTimeWentBack`] tells it.
     Real {
         /// The restore fails if more time has passed, together with the time that the guest had
-        /// been stopped before the save ([`ClockState::stopped`]). This finds a host whose clock is
+        /// been stopped before the save (`ClockState::stopped`). This finds a host whose clock is
         /// wrong.
         ///
         /// **With more than [`GuestTime::REAL`] allows, the guest can read wrong times.** When Linux
