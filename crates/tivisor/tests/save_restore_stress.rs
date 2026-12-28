@@ -121,9 +121,15 @@ impl InFlight {
         self.hits += usize::from(hit);
     }
 
-    /// Almost every save of the small guest is one, and every second one of Linux.
+    /// Almost every save of the small guest is one. For Linux, see [`Linux::move_to_new`].
     fn has_enough_hits(&self) -> bool {
         self.hits > 0 && 10 * self.hits >= self.saves
+    }
+
+    /// The timers of Linux are hits too. But the test presses the power button for its
+    /// level-triggered interrupt, so at least one save must have hit that one.
+    fn has_enough_hits_of_linux(&self) -> bool {
+        self.has_enough_hits() && self.kinds.get("Remote IRR").is_some_and(|&count| count > 0)
     }
 
     /// Fails if the saves have hardly ever hit the moments that they are for. Without this, the
@@ -1052,7 +1058,15 @@ impl Linux {
     }
 
     /// Saves the VM, and continues in a new machine.
-    fn move_to_new(&mut self, files: &Files) {
+    ///
+    /// Linux handles the interrupt of the power button in about 20 to 40 us. Without optimization,
+    /// a save needs about 50 us until it begins to stop the vCPUs, and then only 18 % of the saves had
+    /// an interrupt on its way. If the VM `is_paused_first`, this begins after about 20 us, and
+    /// 52 % had one. In an optimized build, it was 73 % and 82 %.
+    fn move_to_new(&mut self, files: &Files, is_paused_first: bool) {
+        if is_paused_first {
+            self.vm.pause();
+        }
         let began = HostTime::now();
         let state = self.vm.save(files);
         let now = HostTime::now();
@@ -1109,8 +1123,10 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
     let mut linux = Linux::new(parameters);
     let mut told = linux.listener.told();
     let start = Instant::now();
+    // Those that were paused first, and the others.
+    let mut ways = [0; 2];
     // With few moves, all of them can miss the interrupt by chance.
-    let is_enough = |linux: &Linux| linux.record.in_flight.borrow().has_enough_hits();
+    let is_enough = |linux: &Linux| linux.record.in_flight.borrow().has_enough_hits_of_linux();
     for number in 1..=10 * times {
         if number > times && (step != Step::Move || is_enough(&linux)) {
             break;
@@ -1120,13 +1136,19 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
         linux.press();
         let most = 1 << random.below(18);
         wait_for(random.below(most));
+        // Usually, both ways take turns. More moves are only for the interrupts, so all of them use
+        // the way that hits more.
+        let is_paused_first = number % 2 == 0 || number > times;
         match step {
             Step::Nothing => {}
             Step::Pause => {
                 linux.vm.pause();
                 linux.vm.resume();
             }
-            Step::Move => linux.move_to_new(&files),
+            Step::Move => {
+                ways[usize::from(!is_paused_first)] += 1;
+                linux.move_to_new(&files, is_paused_first);
+            }
         }
         told = linux.wait_for_progress(&told, 1, TIMEOUT);
         if number % 500 == 0 {
@@ -1136,12 +1158,18 @@ fn repeat_with_linux(step: Step, parameters: &'static str, times: u64, seed: u64
     }
     println!(
         "{step:?}, Linux with {parameters:?}, seed {seed}: {times} times in {:?}\n{told}\n\
-         {:?}",
+         saved after a pause and without one: {ways:?}\n{:?}",
         start.elapsed(),
         linux.record
     );
     if step == Step::Move {
-        linux.record.in_flight.borrow().check(&["Remote IRR"]);
+        let in_flight = linux.record.in_flight.borrow();
+        in_flight.check(&["Remote IRR"]);
+        assert!(
+            in_flight.has_enough_hits_of_linux(),
+            "no save hit the power button: {in_flight:?}"
+        );
+        drop(in_flight);
         linux.record.clocks.borrow().check(1);
     }
     linux.end();
