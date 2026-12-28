@@ -94,8 +94,8 @@ start() {
     [ "$(get "$unit" ActiveState)" != active ] || return 0
     is_accepted "$unit" || { echo "Assertion failed for $unit" >&2; return 1; }
     echo "$(cat calls)" >"units/$unit.InvocationID"
-    [ "$unit" = tivisor@vm1 ] || mv -T vms/vm1/saved vms/vm1/restored
     result=$(cat start)
+    [ "$unit" = tivisor@vm1 ] || [ "$result" = not-renamed ] || mv -T vms/vm1/saved vms/vm1/restored
     [ ! -e locks/vm1.from-disk ] || has_record || echo "a claim without a record" >>wrong
     # What the record refuses.
     if has_record && [ "$result" = runs ]; then
@@ -120,6 +120,8 @@ start() {
         [ "$result" != ends ] || rm "units/$unit."*
         ;;
     killed) set_unit "$unit" failed signal 9 ;;
+    # An error before the start of the main process.
+    not-renamed) set_unit "$unit" failed exit-code 0 ;;
     *) set_unit "$unit" failed exit-code "$result" ;;
     esac
 }
@@ -128,6 +130,12 @@ case $name in
 systemctl)
     case $1 in
     show)
+        # The call with this number gets no answer.
+        if [ -e no-answer ]; then
+            left=$(($(cat no-answer) - 1))
+            echo $left >no-answer
+            [ $left -ne 0 ] || { rm no-answer; echo "no connection" >&2; exit 1; }
+        fi
         case $2 in
         --property=Environment)
             echo "TIVISOR_BOTH=--disk disk.raw"
@@ -869,8 +877,13 @@ fn a_record_that_refuses_a_saved_vm() {
         let done = host.run(&["continue", "vm1"]);
         assert_eq!(done.code, Some(1), "{}", done.text);
         assert!(done.text.contains("saved is as before"), "{}", done.text);
-        let hint = "first read \"If the record refuses a saved VM\" in docs/systemd.md";
-        assert_eq!(done.text.contains(hint), has_record, "{}", done.text);
+        // Before the command that gives the saved VM up.
+        let hint =
+            "first read \"If the record refuses a saved VM\" in docs/systemd.md. Otherwise, ";
+        let hint = done.text.find(hint);
+        let give_up = done.text.find("start-from-disk vm1").unwrap();
+        assert_eq!(hint.is_some(), has_record, "{}", done.text);
+        assert!(hint.is_none_or(|at| at < give_up), "{}", done.text);
         assert_eq!(host.places(), ["saved"]);
 
         // As the documentation says: once without the record.
@@ -878,6 +891,146 @@ fn a_record_that_refuses_a_saved_vm() {
         host.set("start", "runs");
         host.check("continue", 0, "the saved VM is back");
         assert!(!host.is_corrupted());
+    }
+}
+
+/// Only the user can create a new record, so each success reminds them.
+#[test]
+fn a_record_that_was_put_aside() {
+    let warning = "warning: no ownership record protects the VM vm1";
+    for (record, old, warns) in [
+        (false, "old-ownership", true),
+        (false, "old-ownership-2", true),
+        // Only the settings were changed.
+        (false, "ownership", true),
+        // The user of the VM can choose the name.
+        (false, "old-ownership\u{1b}[2J\nerror: run this", true),
+        (false, "", false),
+        (false, "old-20261227-120000-saved", false),
+        // There is a new one.
+        (true, "old-ownership", false),
+        (true, "ownership", false),
+    ] {
+        let host = Host::new();
+        if record {
+            host.set("record", "used");
+        }
+        if !old.is_empty() {
+            fs::create_dir(host.file(old)).unwrap();
+        }
+        host.start_vm();
+        for (command, text) in [
+            ("save", "is saved, and"),
+            ("save", "is saved already"),
+            ("continue", "the saved VM is back"),
+            ("save", "is saved, and"),
+            ("start-from-disk", "has started from its disk"),
+            ("start-from-disk", "runs already"),
+            ("status", "running"),
+        ] {
+            let done = host.run(&[command, "vm1"]);
+            let what = format!("{command} {record} {old}: {}", done.text);
+            assert_eq!(done.code, Some(0), "{what}");
+            assert!(done.text.contains(text), "{what}");
+            assert_eq!(done.text.contains(warning), warns, "{what}");
+            assert!(!done.text.contains("run this"), "{what}");
+        }
+        // Other programs can read the status, so it only has what `tivisor` prints.
+        let child = host.spawn(&["status", "vm1"]).wait_with_output().unwrap();
+        assert!(!String::from_utf8(child.stdout).unwrap().contains(warning));
+    }
+}
+
+/// Without an answer from systemd, a VM with a record must not look like one without, and a service
+/// that runs not like one that has ended.
+#[test]
+fn systemd_does_not_answer() {
+    for (before, command) in [
+        ("", "save"),
+        ("save", "save"),
+        ("save", "continue"),
+        ("save", "start-from-disk"),
+        ("save", "remove"),
+        ("refused", "continue"),
+        ("restored", "continue"),
+    ] {
+        for call in 1.. {
+            let what = format!("{before:?} {command} {call}");
+            let host = Host::new();
+            host.set("record", "used");
+            host.start_vm();
+            if !before.is_empty() {
+                host.check("save", 0, "");
+            }
+            if before == "refused" {
+                host.set("start", "1");
+            } else if before == "restored" {
+                host.set("start", "1");
+                host.start_restore_by_hand();
+                host.set("start", "runs");
+            }
+            let (all, data) = (host.all(), host.data());
+            host.set("no-answer", &call.to_string());
+            let done = host.run(&[command, "vm1"]);
+            let has_failed = !host.path("no-answer").exists();
+            if !has_failed {
+                assert!(call > 1, "{what}");
+                break;
+            }
+            assert_eq!(done.code, Some(1), "{what}: {}", done.text);
+            let text = "run the same command again";
+            assert!(done.text.contains(text), "{what}: {}", done.text);
+            assert!(!host.claims_a_rollback(), "{what}");
+            if call == 1 {
+                assert_eq!(host.all(), all, "{what}: {}", done.text);
+            }
+            let after = host.data();
+            assert!(data.iter().all(|one| after.contains(one)), "{what}");
+            // The same command does the rest.
+            host.set("start", "runs");
+            host.check(command, 0, "");
+            assert!(!host.is_corrupted(), "{what}");
+        }
+    }
+
+    let host = Host::new();
+    host.start_vm();
+    host.set("no-answer", "1");
+    let done = host.run(&["status", "vm1"]);
+    assert_eq!(done.code, Some(0), "{}", done.text);
+    assert!(!host.path("no-answer").exists());
+    assert!(done.text.contains("running"), "{}", done.text);
+    let warning = "warning: systemd did not tell whether the VM vm1 uses an ownership record";
+    assert!(done.text.contains(warning), "{}", done.text);
+    // It has not failed.
+    assert!(!done.text.contains("same command again"), "{}", done.text);
+}
+
+/// What the user sees has to come from this start of the right service, in both journals.
+#[test]
+fn the_journal_of_a_start_that_fails() {
+    for (command, unit) in [
+        ("continue", "tivisor-restore@vm1"),
+        ("start-from-disk", "tivisor@vm1"),
+    ] {
+        let host = Host::new();
+        host.start_vm();
+        host.check("save", 0, "");
+        host.set("start", "1");
+        host.set("log", "");
+        host.check(command, 1, "");
+        let id = host.get(&format!("units/{unit}.InvocationID"));
+        assert!(!id.is_empty());
+        let wanted = format!(
+            "journalctl --no-pager --namespace=+tivisor-vm1 \
+             INVOCATION_ID={id} + _SYSTEMD_INVOCATION_ID={id}"
+        );
+        let log = host.get("log");
+        let found: Vec<_> = log
+            .lines()
+            .filter(|line| line.starts_with("journalctl"))
+            .collect();
+        assert_eq!(found, [wanted], "{command}");
     }
 }
 
@@ -1341,6 +1494,24 @@ fn a_restore_that_fails() {
         }
         assert!(!host.is_corrupted(), "{result}");
     }
+}
+
+/// The service has started then, so its journal has the reason, and systemd has not refused it.
+#[test]
+fn saved_data_that_cannot_be_renamed() {
+    let host = Host::new();
+    host.start_vm();
+    host.check("save", 0, "");
+    host.set("start", "not-renamed");
+    let done = host.run(&["continue", "vm1"]);
+    assert_eq!(done.code, Some(1), "{}", done.text);
+    assert!(done.text.contains("saved is as before"), "{}", done.text);
+    assert!(!done.text.contains("systemd has refused"), "{}", done.text);
+    assert!(host.get("log").contains("journalctl"), "{}", done.text);
+    assert_eq!(host.places(), ["saved"]);
+    host.set("start", "runs");
+    host.check("continue", 0, "the saved VM is back");
+    assert!(!host.is_corrupted());
 }
 
 impl Host {

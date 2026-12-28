@@ -161,7 +161,7 @@ If the command itself was killed, and the VM is still there, save it again too, 
 
 ### If the VM does not continue
 
-- **`the guest has not run`, and `saved` is as before:** correct the reason that the command shows, and run it again. If you cannot correct it, for example because a file is damaged, start the VM from its disk. **But if the reason is the ownership record, [read this first](#if-the-record-refuses-a-saved-vm).**
+- **`the guest has not run`, and `saved` is as before:** **if the reason is the ownership record, [read this first](#if-the-record-refuses-a-saved-vm).** Otherwise, correct the reason that the command shows, and run it again. If you cannot correct it, for example because a file is damaged, start the VM from its disk.
 - **`the guest has perhaps run already`:** start it from its disk. This also happens if you stop the service or the host while the VM starts. If you have interrupted `continue`, run it again before you restart the host: systemd forgets then whether the guest has run.
 - **`a save was interrupted`:** there are files with the name `.partial`, which can be the only copy of the memory of the guest. [The README](../README.md#saving-a-vm) tells when you can use them, and how to give them their names. Run `continue` again after that. Start from the disk only to give them up.
 
@@ -258,35 +258,67 @@ In `vm.conf`, remove the `#` before `Environment="TIVISOR_OWNERSHIP=` and `ReadW
 - **Always use `sudo tivisor-vm start-from-disk` to give up a saved VM.** `tivisor@vm1` refuses to start without it, also if you have moved `saved` yourself. This command gives the saved VM up in the record too, for this one start. Never write `rolled-back` into `vm.conf`: the record would not protect anything any more.
 - After a crash of the host or of TiVisor, `tivisor@vm1` starts with a warning in the journal. A saved VM from before the crash can perhaps not be continued any more, because nobody knows whether it has run after the save. `sudo tivisor-vm continue vm1` tells it. [The README](../README.md#preventing-that-a-vm-runs-twice) describes what is still possible.
 - Do not change the path of the record, because `start-from-disk` always uses this one. If the host gets another machine ID, both services refuse the VM. If it is saved, [read this first](#if-the-record-refuses-a-saved-vm). Otherwise, [make a new record](#a-new-record).
+- **Do not use the commands and arguments that `tivisor` itself suggests in the output or the journal,** such as `--ownership-claim rolled-back` or a record in another directory. They are for a VM without these services.
 - The end of a VM can take 5 seconds longer. `TimeoutStopSec=90` is still enough.
 - **Do not let anything continue a saved VM automatically,** also not with a record.
 
 ### If the record refuses a saved VM
 
-The record sometimes refuses a saved VM that still fits to its disks. It can then continue once without the record. **But nothing protects it then: if a disk is not exactly as it was after the save, the guest destroys its file systems.** So only do this if all five points are true. If one is not, or if you are not sure, give the saved VM up. After a change of the machine ID, this needs [a new record](#a-new-record) first.
+The record sometimes refuses a saved VM that still fits to its disks. It can then continue once without the record. **But nothing protects it then: if a disk is not exactly as it was after the save, the guest destroys its file systems.** Only do this if one of the two cases below is true, and everything that both need. In every other case, or if you are not sure, give the saved VM up with `start-from-disk`. To give it up after the machine ID has changed, first create [a new record](#a-new-record), which `continue` does not accept. **If the VM may run on another host, do neither before you have made sure that it does not.**
 
-1. `sudo tivisor-vm continue vm1` shows one of these reasons, and no other one:
-   - `the VM was not stopped properly after its last start`, and the second command below shows a message of `tivisor` with `The disks still fit to the saved data with the ID`. The same ID has to follow as in the output of `continue`, after `has the ID`.
-   - `the VM belongs to another host, or the machine ID of this host has changed`, and the second command below shows `Deactivated successfully`, which is the end of the save, but no `warning: --ownership`. Without the first message, the journal is not complete, and a warning may be missing. You also have to know that the machine ID has changed after the save, and why.
-2. You have seen that the `sudo tivisor-vm save vm1` which made this data ended with `is saved, and its service has ended`. **`is saved already` does not prove this:** another `save` also shows that if the first one was interrupted and the VM ran on.
-3. Since then, nobody has renamed or replaced `saved` or a disk. You have not restored them or the whole host from a backup or a snapshot, and this is not a copy of the host.
-4. Nothing has used the disks since then: not this VM, no other host, no other command of `tivisor`, and no `mount`. If other hosts can reach the disks, look there.
-5. The first command below shows nothing. If it shows a disk, something has changed it. Add the other disk files that the VM can write to. **This alone does not prove anything:** it does not notice an older copy of a disk, a clock that was set back, or a change of a block device.
+**First copy all disks that the VM can write to.** Only this helps if you are wrong. This copies `disk.raw`; do the same with the others, each with a name of its own. If `df -h /var/lib/tivisor` does not show enough space, copy to another file system: a full one also stops your other VMs. You can go on without copies if there is no space at all, but then a mistake destroys the disks for good.
+
+```sh
+sudo cp --sparse=always /var/lib/tivisor/vm1/disk.raw /var/lib/tivisor/copy-vm1-disk.part &&
+    sudo sync /var/lib/tivisor/copy-vm1-disk.part &&
+    sudo mv --backup=numbered -T /var/lib/tivisor/copy-vm1-disk.part /var/lib/tivisor/copy-vm1-disk.raw
+```
+
+After an error, there is no new copy: delete `copy-vm1-disk.part`, and do not use a `copy-vm1-disk.raw` from an earlier time. Do not copy again after the VM has run, because that copy can already be damaged.
+
+Then look at what has happened since the save:
 
 ```sh
 sudo find -H /var/lib/tivisor/vm1/disk.raw -newer /var/lib/tivisor/vm1/saved/state
 sudo journalctl --no-pager --merge --namespace=+tivisor-vm1 -u tivisor@vm1 -u tivisor-restore@vm1 --since "@$(sudo stat -c %Y /var/lib/tivisor/vm1/saved/state)"
 ```
 
-If the VM has [a journal of its own](#the-output-of-the-guest), the warnings are only there. Then `sudo journalctl --no-pager --merge --namespace=tivisor-vm1` also has to show messages from just before the save, and no `warning: --ownership` after them. The guest can imitate messages in this journal.
+If the VM has [a journal of its own](#the-output-of-the-guest), the messages of `tivisor` are only there. Check that it goes back far enough: `sudo journalctl --no-pager --merge --namespace=tivisor-vm1` has to show something from just before the save. The guest can imitate messages in this journal.
+
+**Case 1: the record could not be written after the save.** All of this is true:
+
+- `sudo tivisor-vm continue vm1` shows `the VM was not stopped properly after its last start`.
+- The journal has exactly one `warning: --ownership`, and after it `The disks still fit to the saved data with the ID`. The same ID follows `has the ID` in the output of `continue`. A second warning, for example from a restore that has failed, means that this is not case 1.
+
+**Case 2: the host has got another machine ID after the save.** All of this is true:
+
+- `sudo tivisor-vm continue vm1` shows `the VM belongs to another host, or the machine ID of this host has changed`.
+- You know when and why the machine ID has changed.
+- The journal has `Deactivated successfully`, which is the end of the save, and no `warning: --ownership`.
+
+**Both cases also need all of this:**
+
+- The first command, `find`, shows nothing, also no error. If it shows a disk, something has changed it. Add the other disk files that the VM can write to. **This alone does not prove anything:** it does not notice an older copy of a disk, a clock that was set back, or a change of a block device.
+- You have seen that the `sudo tivisor-vm save vm1` which made this data ended with `is saved, and its service has ended`. **`is saved already` does not prove this:** another `save` also shows that if the first one was interrupted and the VM ran on.
+- Since then, nobody has renamed or replaced `saved` or a disk, or restored them or the whole host from a backup or a snapshot. This is not a copy of the host.
+- Since then, nothing has used the disks: not this VM, no other host, no other command of `tivisor`, and no `mount`. If other hosts can reach the disks, look there.
 
 Then:
 
 1. Write a `#` before the two lines for the record in `vm.conf`, and run `sudo systemctl daemon-reload`.
 2. Put the old record aside with the `mv` command [below](#a-new-record), and check that `ownership` does not exist any more. Do not create a new one yet: it would refuse the saved VM.
-3. Run `sudo tivisor-vm continue vm1`. If this fails too, the record was not the only reason, and [the usual rules](#if-the-vm-does-not-continue) apply.
+3. Run `sudo tivisor-vm continue vm1`. If this fails too, the record was not the only reason, and [the usual rules](#if-the-vm-does-not-continue) apply. Before you try it again, check the last list again, because no record does that now.
 
-The VM now runs without a record. When you stop it the next time, create a new one as [above](#ownership-record).
+**The VM has no record now, whatever the result is.** `tivisor-vm` reminds you of this after each success, and with `status`. When the VM is stopped the next time, and not saved, create a new record as [above](#ownership-record). Also do this if you have given the saved VM up.
+
+If the guest finds errors in its file systems, [stop it](#stop), and replace **all** disks by the copies from before. Use the paths of your copies, and check with `ls -l` that you made them this time: an older one does not have the last data of the guest. This is for `disk.raw`, which gets the name `disk.raw.~1~`. For a block device, write the copy to the device instead.
+
+```sh
+sudo chown tivisor-vm1: /var/lib/tivisor/copy-vm1-disk.raw &&
+    sudo mv --backup=numbered -T /var/lib/tivisor/copy-vm1-disk.raw /var/lib/tivisor/vm1/disk.raw
+```
+
+If this has worked for all disks, run `sudo tivisor-vm start-from-disk vm1`. When the guest works, delete the files that you do not need any more.
 
 ### A new record
 
@@ -296,7 +328,7 @@ Only do this if the VM is stopped and cannot run on any other host. A new record
 sudo mv -nT /var/lib/tivisor/vm1/ownership /var/lib/tivisor/vm1/old-ownership
 ```
 
-If `ownership` still exists after this, there was an older `old-ownership`: use another name for this one. Then create the record as [above](#ownership-record), with the two lines in `vm.conf` and `daemon-reload`.
+If `ownership` still exists after this, there was an older `old-ownership`: use another name for this one that also begins with `old-ownership`, for example `old-ownership-2`. Then create the record as [above](#ownership-record), with the two lines in `vm.conf` and `daemon-reload`.
 
 ## The output of the guest
 
@@ -319,7 +351,7 @@ LogNamespace=tivisor-%i
 - a saved VM when the host restarts, a crash of the host at the start of a restore, failed restores, and a restored VM that is killed
 - `tivisor-vm` twice, at once, killed, or at the wrong time: for example, to continue a VM that runs, whose restore has failed, or that was saved again while the old data was still there
 - links instead of the saved data, and `/var/lib/tivisor` on a file system that is not mounted later
-- an ownership record: save, continue, a second restore of the same data, a start after a crash of the host, a saved VM that is given up, and one that continues without the record, because this could not be written or the host has got another machine ID
+- an ownership record: save, continue, a second restore of the same data, a start after a crash of the host, a saved VM that is given up, and one that continues without the record, because this could not be written or the host has got another machine ID, with a copy of the disk before
 - a VM that waits because the file system of its disk is full
 - a block device, a network interface, and a journal for each VM, also for a restore that fails
 

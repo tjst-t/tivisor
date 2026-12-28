@@ -63,12 +63,16 @@ exists() {
     [ -e "$1" ] || [ -L "$1" ]
 }
 
+# Sets `value`. Without an answer, nobody may take it for another state. Not for use in `$()`, which
+# would only end itself.
 show() {
-    systemctl show "--property=$2" --value "$1"
+    value=$(systemctl show "--property=$2" --value "$1") ||
+        fail "systemd did not tell the state of $1. Correct the reason, and run the same command again"
 }
 
 is_active() {
-    case $(show "$1" ActiveState) in
+    show "$1" ActiveState
+    case $value in
     inactive | failed) return 1 ;;
     esac
 }
@@ -83,11 +87,25 @@ as_user() {
     with_lock "$@" 9<&-
 }
 
-uses_record() {
-    case $(show "$normal" Environment) in
-    *TIVISOR_OWNERSHIP=--*) ;;
-    *) return 1 ;;
+# Sets `record` to `yes`, `no`, or `unused`: the VM has one that its settings do not use, or an old one
+# that was put aside and not replaced.
+look_for_record() {
+    record=no
+    show "$normal" Environment
+    case $value in
+    *TIVISOR_OWNERSHIP=--*) record=yes ;;
+    *)
+        for one in "$files/ownership" "$files"/old-ownership*; do
+            ! exists "$one" || record=unused
+        done
+        ;;
     esac
+}
+
+# After each success, because only the user can create a new record, and only when the VM is stopped.
+# Without the name that was found: the user of the VM could have chosen it to imitate a message.
+tell_missing_record() {
+    [ "$record" != unused ] || say "warning: no ownership record protects the VM $name, but $files has one that is not used (ownership, or old-ownership*). When the VM is stopped, and not saved, create a new one: \"A new record\" in docs/systemd.md tells how. If you do not want one, give the old one another name"
 }
 
 # What the service with this ID has said, and systemd about it.
@@ -198,8 +216,10 @@ create() {
 save() {
     lock
     enter
+    look_for_record
     if [ -e saved/state ] && has_ended; then
         say "the VM $name is saved already, and its service has ended"
+        tell_missing_record
         return
     fi
     if exists saved; then
@@ -229,13 +249,18 @@ save() {
         seconds=$((seconds + 1))
     done
     say "the VM $name is saved, and its service has ended"
+    tell_missing_record
 }
 
 # Whether the last start of the service has failed before the guest could run. An error of a command
 # before or after `tivisor` has the same result, so the service must not have others than it has now.
 has_not_run() {
-    [ "$(show "$restore" ActiveState) $(show "$restore" Result)" = "failed exit-code" ] || return 1
-    case $(show "$restore" ExecMainStatus) in
+    show "$restore" ActiveState
+    [ "$value" = failed ] || return 1
+    show "$restore" Result
+    [ "$value" = exit-code ] || return 1
+    show "$restore" ExecMainStatus
+    case $value in
     # Not started, TiVisor has refused it, or systemd could not start TiVisor.
     0 | 1 | 2 | 2[0-3][0-9] | 24[0-3]) ;;
     *) return 1 ;;
@@ -255,10 +280,12 @@ start_restore() {
     else
         fail "there is no complete saved VM, so nothing was changed. But $give_up"
     fi
-    before=$(show "$restore" InvocationID)
+    show "$restore" InvocationID
+    before=$value
     systemctl start "$restore" || true
     # After the end of a service, systemd can forget its ID. But each start has renamed `saved`.
-    if exists saved && [ "$(show "$restore" InvocationID)" = "$before" ]; then
+    show "$restore" InvocationID
+    if exists saved && [ "$value" = "$before" ]; then
         systemctl status --no-pager --lines=0 "$restore" || true
         fail "systemd has refused to start the service, see above. The saved VM is as before"
     fi
@@ -267,6 +294,7 @@ start_restore() {
 continue_vm() {
     lock
     enter
+    look_for_record
     give_up="this starts the VM from its disk: sudo tivisor-vm start-from-disk $name"
     has_started=no
     seconds=0
@@ -283,6 +311,7 @@ continue_vm() {
             running | paused)
                 ! exists restored || put_aside restored
                 say "the saved VM is back, in the service $restore. It is $vm$pause"
+                tell_missing_record
                 return
                 ;;
             failed) fail "the VM has failed. sudo tivisor-vm status $name tells more" ;;
@@ -296,15 +325,17 @@ continue_vm() {
         fi
     done
 
-    id=$(show "$restore" InvocationID)
+    show "$restore" InvocationID
+    id=$value
     result="the guest has perhaps run already. But $give_up"
     if has_not_run; then
         # Now, because systemd forgets the result when the host restarts.
         ! exists restored || rename restored saved
         sync .
-        result="the guest has not run, and $files/saved is as before. Correct the reason, and try it again. If that is not possible, $give_up"
-        # Without this, users would lose data that still fit to the disk.
-        ! uses_record || result="$result. If the reason is the ownership record, first read \"If the record refuses a saved VM\" in docs/systemd.md"
+        other=Correct
+        # First, because users would lose data that still fit to the disk.
+        [ "$record" != yes ] || other='If the reason is the ownership record, first read "If the record refuses a saved VM" in docs/systemd.md. Otherwise, correct'
+        result="the guest has not run, and $files/saved is as before. $other the reason, and try it again. If that is not possible, $give_up"
     fi
     show_journal "$id"
     fail "$result"
@@ -317,7 +348,7 @@ claim_rollback() {
     trap '' HUP INT TERM PIPE
     once=$locks/$name.from-disk
     trap 'rm -f "$once"' EXIT
-    uses_record || return 0
+    [ "$record" = yes ] || return 0
     echo "TIVISOR_OWNERSHIP=--ownership $files/ownership --ownership-claim rolled-back" >"$once" ||
         fail "$once could not be written, so nothing was changed. Correct the reason, and try it again"
 }
@@ -334,6 +365,7 @@ start_normal() {
 start_from_disk() {
     lock
     enter
+    look_for_record
     is_up || has_ended ||
         fail "the VM starts or ends just now, or has failed, so nothing was changed. Try it again later, or after: sudo systemctl stop $normal $restore"
     # First, because the saved VM must stay as it is if this fails.
@@ -349,7 +381,8 @@ start_from_disk() {
     paused) say "the VM $name was not changed, and has not started again from its disk. It is paused$pause" ;;
     *)
         start_normal || fail "systemd could not start the service $normal"
-        id=$(show "$normal" InvocationID)
+        show "$normal" InvocationID
+        id=$value
         seconds=0
         until is_up; do
             [ "$vm" != failed ] || fail "the VM has failed. sudo tivisor-vm status $name tells more"
@@ -362,6 +395,7 @@ start_from_disk() {
         say "the VM $name has started from its disk, in the service $normal. It is $vm$pause"
         ;;
     esac
+    tell_missing_record
 }
 
 resume() {
@@ -440,6 +474,9 @@ start-from-disk) start_from_disk ;;
 remove) remove ;;
 resume) resume "$@" ;;
 *)
+    # Not in the output of the command, and also without an answer from systemd.
+    [ "$command" != status ] || (look_for_record 2>/dev/null && tell_missing_record) >&2 ||
+        say "warning: systemd did not tell whether the VM $name uses an ownership record" >&2
     exec=exec
     as_user "$command" --api "$run/api" "$@"
     ;;

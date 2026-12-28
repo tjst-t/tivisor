@@ -5,6 +5,7 @@ Never run this anywhere else. It ends at once if the machine does not have the s
 scripts/systemd-tests.sh gives to its VM.
 """
 
+import filecmp
 import os
 import pty
 import re
@@ -590,10 +591,13 @@ SAVE = "tivisor-vm save"
 OWNERSHIP = "tivisor ownership create"
 IS_UNCHANGED = "-newer"
 OLD_RECORD = "/old-ownership"
+COPY = "tivisor/copy-vm1-disk.part &&"
+USE_COPY = "chown tivisor-vm1:"
 # Two messages that docs/systemd.md asks for.
 SAVED = "is saved, and its service has ended"
 DISKS_FIT = "The disks still fit to the saved data with the ID"
 CONTINUE = "tivisor-vm continue"
+NO_RECORD = "no ownership record protects the VM"
 FROM_DISK = "tivisor-vm start-from-disk"
 RETRY = "--retry-disks"
 UDEV = "udevadm trigger"
@@ -668,6 +672,13 @@ def interrupted(vm, words, condition):
     text = process.communicate(timeout=300)[0]
     check(f"the command was interrupted in time: {words}", is_true and was_there, text)
     return process.returncode, text
+
+
+def is_locked(path):
+    """Does not take the lock: the program that the test waits for would be refused just then."""
+    number = os.stat(path).st_ino
+    locks = [line.split() for line in Path("/proc/locks").read_text().splitlines()]
+    return any(lock[1] == "FLOCK" and lock[5].endswith(f":{number}") for lock in locks)
 
 
 def places(vm):
@@ -873,7 +884,22 @@ def continue_without_record(vm, what, reason):
           and '"If the record refuses a saved VM"' in text
           and "### If the record refuses a saved VM\n" in page
           and places(vm) == ["ownership", "saved"], text)
+    check(f"{what}: before the command that gives it up",
+          text.index("If the record refuses") < text.index("tivisor-vm start-from-disk"), text)
     disk = vm.directory / "disk.raw"
+    copy = VMS / f"copy-{vm.name}-disk.raw"
+    seen = follow(vm, COPY)[1]
+    # As if the file system was full.
+    part = copy.with_suffix(".part")
+    code, text = follow(vm, COPY, lambda block: f"(ulimit -f 100\n{block})")
+    check(f"{what}: a copy that fails does not get the name of a complete one", code != 0
+          and part.exists() and not filecmp.cmp(disk, part, shallow=False)
+          and filecmp.cmp(disk, copy, shallow=False), text)
+    seen += follow(vm, COPY)[1]
+    copies = [copy, copy.with_name(copy.name + ".~1~")]
+    check(f"{what}: each copy of the disk is complete and only for root", seen == "" and not part.exists() and all(
+        filecmp.cmp(disk, path, shallow=False) and path.stat().st_uid == 0
+        and path.stat().st_mode & 0o77 == 0 for path in copies), seen)
     find = for_vm(vm.name, IS_UNCHANGED).splitlines()[0]
     code, text = Shell(HOME).run(find)
     check(f"{what}: the disk is not newer", code == 0 and not text.strip(), text)
@@ -897,11 +923,27 @@ def continue_without_record(vm, what, reason):
     code, seen = follow(vm, CONTINUE)
     check(f"{what}: it continues without the record", code == 0 and is_running(vm, vm.restore), seen,
           vm.why())
+    status = run("tivisor-vm", "status", vm.name)
+    check(f"{what}: with a reminder", NO_RECORD in seen and NO_RECORD in status.stderr
+          and NO_RECORD not in status.stdout, seen, status.stderr)
     check(f"{what}: from the saved data", "restored the saved VM" in record(vm.restore),
           record(vm.restore))
     code, seen = follow(vm, "sudo systemctl stop")
     check(f"{what}: it is stopped", code == 0 and wait_end(vm.restore), seen)
-    delete_old(vm)
+    # The way back, if the guest had found errors in its file systems.
+    old = disk.stat()
+    code, seen = follow(vm, USE_COPY)
+    new = disk.stat()
+    damaged = disk.with_name("disk.raw.~1~")
+    check(f"{what}: the copy replaces the disk, which is kept", code == 0 and not copy.exists()
+          and (new.st_uid, new.st_gid, new.st_mode) == (old.st_uid, old.st_gid, old.st_mode)
+          and damaged.stat().st_ino == old.st_ino and filecmp.cmp(disk, copies[1], shallow=False), seen)
+    damaged.unlink()
+    code, seen = follow(vm, FROM_DISK)
+    check(f"{what}: the copy of the disk starts, with a reminder", code == 0
+          and is_running(vm, vm.unit) and NO_RECORD in seen, seen, vm.why())
+    must("systemctl", "stop", vm.unit)
+    copies[1].unlink()
 
     code, seen = follow(vm, OWNERSHIP)
     use_record(vm, True)
@@ -909,6 +951,9 @@ def continue_without_record(vm, what, reason):
     said = record(vm.unit)
     check(f"{what}: the VM starts with a new record, without a warning", code == 0
           and is_running(vm, vm.unit) and UNCLEAN not in said and NEW_ID not in said, seen, vm.why())
+    check(f"{what}: without a reminder", NO_RECORD not in run("tivisor-vm", "status", vm.name).stderr)
+    # Now that the new one is used.
+    delete_old(vm)
 
 
 def refused_by_record():
@@ -918,7 +963,7 @@ def refused_by_record():
     # Somebody holds the lock for changes longer than TiVisor waits at its end.
     with subprocess.Popen(["flock", str(small.directory / "ownership/lock"), "sleep", "1000"],
                           start_new_session=True) as blocker:
-        wait(lambda: run("flock", "-n", str(small.directory / "ownership/lock"), "true").returncode == 1, 5)
+        wait(lambda: is_locked(small.directory / "ownership/lock"), 5)
         code, text = follow(small, SAVE)
         os.killpg(blocker.pid, signal.SIGKILL)
     check("the save has succeeded, with the documented message", code == 0
@@ -929,6 +974,7 @@ def refused_by_record():
     refused = follow(small, CONTINUE)[1]
     of_save = re.findall(f"{DISKS_FIT} ([0-9a-f-]+)", text)
     of_continue = re.findall(r"has the ID ([0-9a-f-]+)", refused)
+    check("with one warning", text.count("warning: --ownership") == 1, text)
     check("with the ID that `continue` shows", of_save and set(of_save) == set(of_continue), text, refused)
     continue_without_record(small, "not written", "the VM was not stopped properly after its last start")
 
@@ -1205,7 +1251,7 @@ def restore():
           and state(small.restore) != "failed", text, small.why())
     # Another shell runs the same command.
     with begin(small, CONTINUE) as other:
-        wait(lambda: run("flock", "-n", "/run/tivisor-vm/small", "true").returncode == 1, 5)
+        check("another one works on the VM", wait(lambda: is_locked("/run/tivisor-vm/small"), 5))
         code, text = follow(small, CONTINUE)
         check("not twice at once", code == 1 and "another tivisor-vm" in text and places(small) == before,
               text)
