@@ -1195,6 +1195,10 @@ impl Control {
         };
         let mut work = HostWork::new(Weak::<mpsc::Sender<_>>::clone(&self.wake));
         let result = pci.update(&mut self.editor, &mut work);
+        if let Err(UpdateError::NotDetached { .. }) = &result {
+            // Before any event, whose receiver can take long: nobody may think that a reset is possible.
+            self.ending.set_control(ControlEnd::BarNotRemoved);
+        }
         self.editor.pci = Some(pci);
         self.report_pci();
         let now = Instant::now();

@@ -19,6 +19,7 @@ use crate::config_space::{Bar, BarKind, ConfigSpace, Decoding, Identity};
 use crate::device_state::random_numbers;
 use crate::memory::GuestMemory;
 use crate::pci::{IoCompletion, PciFunction, SlowOperations, StopCompletion};
+use crate::range_map::AddressRange;
 
 /// Limit for everything that must finish.
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -1018,6 +1019,19 @@ impl PciFunction for Endless {
     }
 }
 
+/// It is decided that the VM or the next one has failed, and nothing but an event tells it yet. Only
+/// with a `failure_timeout`, the operator can still reset it.
+fn assert_reset_during_event(handle: &MachineHandle, failure_timeout: Duration) {
+    let is_final = failure_timeout.is_zero();
+    let is_ending = handle.status().activity == Some(Activity::Ending);
+    assert_eq!(is_ending, is_final);
+    let expected = match is_final {
+        true => Err(OperationError::Ended),
+        false => Ok(1),
+    };
+    assert_eq!(handle.reset(), expected);
+}
+
 /// The receiver of the event about I/O that does not end takes long. The machine has no result and
 /// has not failed yet, but it is decided that no VM follows.
 #[test]
@@ -1050,6 +1064,7 @@ fn a_slow_receiver_of_events_does_not_hide_that_no_vm_can_follow() {
         hook::set(Point::Resumed, move || {
             for_hook.reset().unwrap();
             is_reported.recv_timeout(TIMEOUT).unwrap();
+            assert_reset_during_event(&for_hook, failure_timeout);
         });
         let resumed = handle.resume(TIMEOUT);
         assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
@@ -1107,6 +1122,7 @@ fn a_slow_receiver_of_events_does_not_hide_that_a_vcpu_has_not_ended() {
             vcpus.set_signal_error_for_test(libc::EAGAIN);
             for_hook.reset().unwrap();
             is_reported.recv_timeout(TIMEOUT).unwrap();
+            assert_reset_during_event(&for_hook, failure_timeout);
         });
         let resumed = handle.resume(TIMEOUT);
         assert_eq!(resumed, Err(OperationError::ResumeInterrupted));
@@ -1131,6 +1147,147 @@ fn a_slow_receiver_of_events_does_not_hide_that_a_vcpu_has_not_ended() {
         wait_until("the next VM runs", || {
             handle.state() == VmState::Running && handle.has_started()
         });
+        assert!(handle.end());
+        assert_requested(&result);
+    }
+}
+
+/// A function whose BAR the host does not remove, as long as somebody wants that.
+struct Fixed {
+    function: Function,
+    is_fixed: Arc<AtomicBool>,
+}
+
+impl Fixed {
+    fn new(is_fixed: &Arc<AtomicBool>) -> Self {
+        Self {
+            function: Function::new(),
+            is_fixed: Arc::clone(is_fixed),
+        }
+    }
+}
+
+impl PciFunction for Fixed {
+    fn config_read(&self, offset: usize, data: &mut [u8]) {
+        self.function.config_read(offset, data);
+    }
+    fn config_write(&self, offset: usize, data: &[u8]) -> Option<ConfigChange> {
+        self.function.config_write(offset, data)
+    }
+    fn decoding(&self) -> Decoding {
+        self.function.decoding()
+    }
+    fn detach_bar(&self, _: u8, _: AddressRange, _: &mut SlowOperations) -> io::Result<()> {
+        match self.is_fixed.load(SeqCst) {
+            true => Err(io::Error::other("a part of the test")),
+            false => Ok(()),
+        }
+    }
+    fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
+        io.complete();
+    }
+    fn stop(&self, stopped: StopCompletion) {
+        stopped.complete();
+    }
+    fn resume(&self, _: &mut SlowOperations) {}
+    fn oldest_io(&self) -> Option<Instant> {
+        None
+    }
+}
+
+/// Waits until the guest runs after the first reset.
+fn wait_for_next_vm(handle: &MachineHandle, ram: &Ram) {
+    wait_until("the reset begins", || handle.reset_statistics().count == 1);
+    // Nobody can have the RAM of the last VM any more when this is the one of the next.
+    wait_until("the next VM exists", || {
+        handle.0.lock().announced_vcpus().is_some()
+    });
+    wait_for_progress(ram);
+}
+
+/// The VM has failed because of a BAR, and the receiver of the event about that takes long. A reset
+/// that the operator asks for meanwhile is refused or done.
+#[test]
+fn a_slow_receiver_of_events_does_not_hide_that_a_bar_was_not_removed() {
+    for failure_timeout in [Duration::ZERO, Duration::MAX] {
+        let is_fixed = Arc::new(AtomicBool::new(true));
+        let for_device = Arc::clone(&is_fixed);
+        let (mut config, ram, _) = busy_config(&Choice::new(false), move |_| {
+            Arc::new(Fixed::new(&for_device))
+        });
+        let (sender, is_reported) = channel();
+        let (go, wait) = channel::<()>();
+        config.on_event = Box::new(move |_, event| {
+            if let Event::BarNotRemoved { .. } = event {
+                let _ = sender.send(());
+                let _ = wait.recv();
+            }
+        });
+        config.failure_timeout = failure_timeout;
+        let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        let handle = machine.handle();
+        let result = run(machine);
+        is_reported.recv_timeout(TIMEOUT).unwrap();
+        let error = MachineError::BarNotRemoved.to_string();
+        assert_eq!(handle.result(), Some(Err(error)));
+        assert_reset_during_event(&handle, failure_timeout);
+        is_fixed.store(false, SeqCst);
+        drop(go);
+        if failure_timeout.is_zero() {
+            let error = result.recv_timeout(TIMEOUT).unwrap().unwrap_err();
+            assert!(matches!(error, MachineError::BarNotRemoved), "{error}");
+            continue;
+        }
+        wait_for_next_vm(&handle, &ram);
+        assert!(handle.end());
+        assert_requested(&result);
+    }
+}
+
+/// The VM has failed, and somebody resets it. A resume that decides its result before the machine has
+/// begun with the next VM is interrupted, although that VM runs later. A resume that decides it
+/// afterwards is a success.
+#[test]
+fn a_reset_after_a_failure_counts_for_the_resume_when_it_has_begun() {
+    for has_begun in [false, true] {
+        let is_fixed = Arc::new(AtomicBool::new(false));
+        let for_device = Arc::clone(&is_fixed);
+        let (mut config, ram, _) = busy_config(&Choice::new(false), move |_| {
+            Arc::new(Fixed::new(&for_device))
+        });
+        let (go, wait) = channel::<()>();
+        config.on_event = Box::new(move |_, event| {
+            if let Event::Failed { .. } = event {
+                let _ = wait.recv();
+            }
+        });
+        config.failure_timeout = Duration::MAX;
+        let machine = Machine::new(Host::open().unwrap(), config).unwrap();
+        let handle = machine.handle();
+        let result = run(machine);
+        wait_until("the machine runs", || handle.has_started());
+        handle.pause(TIMEOUT).unwrap();
+        // The VM fails when its guest moves the device.
+        is_fixed.store(true, SeqCst);
+        let (for_hook, for_go) = (handle.clone(), go.clone());
+        hook::set(Point::Resumed, move || {
+            wait_until("the VM has failed", || for_hook.state() == VmState::Failed);
+            is_fixed.store(false, SeqCst);
+            assert_eq!(for_hook.reset(), Ok(1));
+            if has_begun {
+                for_go.send(()).unwrap();
+                wait_until("the reset begins", || {
+                    for_hook.reset_statistics().count == 1
+                });
+            }
+        });
+        let expected = match has_begun {
+            true => Ok(()),
+            false => Err(OperationError::ResumeInterrupted),
+        };
+        assert_eq!(handle.resume(TIMEOUT), expected);
+        let _ = go.send(());
+        wait_for_next_vm(&handle, &ram);
         assert!(handle.end());
         assert_requested(&result);
     }

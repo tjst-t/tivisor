@@ -807,7 +807,7 @@ struct State {
     /// is true only until `over` or the phase tells it: the receiver of the event about it can take
     /// long.
     next_vm_failed: bool,
-    /// Whether nobody can reset a VM that has failed, because [`Machine::run`] returns then.
+    /// Whether [`Config::failure_timeout`] is 0, so nobody can reset a VM that has failed.
     failures_are_final: bool,
     reset: bool,
     /// How often the operator has asked for a reset. This cancels a save.
@@ -1013,10 +1013,16 @@ impl State {
         self.result.clone().or_else(progress)
     }
 
+    /// Whether nobody can reset the machine after a failure, because [`Machine::run`] returns then.
+    /// Nobody loses anything if the first VM could not start, and the caller has to know that soon.
+    fn ends_with_failure(&self) -> bool {
+        self.failures_are_final || !self.started
+    }
+
     /// Whether it is known already that a reset would not be done. This is false if a VM has
     /// failed or is about to, and the operator can still reset it.
     fn is_too_late_for_reset(&self) -> bool {
-        if self.end || self.over {
+        if self.end || self.over || self.next_vm_failed && self.ends_with_failure() {
             return true;
         }
         // A vCPU that is left of the failed VM decides nothing any more.
@@ -1024,7 +1030,8 @@ impl State {
             return false;
         }
         self.progress.as_ref().is_some_and(|progress| {
-            progress.ending.power_is_off() || self.failures_are_final && progress.result().is_some()
+            progress.ending.power_is_off()
+                || self.ends_with_failure() && progress.result().is_some()
         })
     }
 }
@@ -1877,9 +1884,11 @@ impl MachineHandle {
     /// vCPUs do ([`OperationError::ResumedLate`]), it is not, because some of them can run
     /// already. That is also the error if the VM is reset after its devices have continued, and the
     /// next one does not start in time. If there is no next one, or the VM ends or fails, the error
-    /// is [`OperationError::ResumeInterrupted`]. But if somebody resets it before this has decided the
-    /// result, and another VM follows, this is a success. When the vCPUs could run, this does not wait
-    /// for the creation of that VM, so it can still fail after the success.
+    /// is [`OperationError::ResumeInterrupted`]. But if somebody has reset it, and the
+    /// creation of the next VM has begun before this decides the result, this is a success. It does not
+    /// wait for that VM when the vCPUs could run, so the creation can still fail after the success. If a
+    /// VM has failed and its reset was accepted, but has not begun, this is
+    /// [`OperationError::ResumeInterrupted`], although another VM follows.
     ///
     /// This only removes [`PauseReasons::operator`]. If a disk has paused the VM too, it stays paused,
     /// and if that is the only reason, this is an error. See [`Self::resume_from`].
@@ -2567,9 +2576,7 @@ impl Machine {
         }
         // The guest wanted the end, although not all of the VM could end.
         let has_powered_off = known == Some(Ok(End::PoweredOff));
-        // Nobody loses anything if the first VM could not start, and the caller has to know that soon.
-        let is_final = self.failure_timeout.is_zero() || !state.started;
-        if is_final || state.end || has_powered_off {
+        if state.ends_with_failure() || state.end || has_powered_off {
             state.over = true;
             return false;
         }

@@ -103,11 +103,21 @@ fn the_battery_is_kept_when_the_last_vcpu_has_ended() {
 /// caller of the other function learns it from the result.
 #[test]
 fn every_attempt_that_fails_because_of_io_is_reported() {
+    // Without a guest that has run, nobody can reset the machine after the failure, whatever the time.
+    for failure_timeout in [Duration::ZERO, Duration::MAX] {
+        attempts_fail_because_of_io(failure_timeout);
+    }
+}
+
+fn attempts_fail_because_of_io(failure_timeout: Duration) {
     const SLOT: u8 = 5;
     let mut machine = after_a_vm(4 << 20);
     machine.leave_timeout = Duration::from_millis(1);
+    machine.failure_timeout = failure_timeout;
     let (sender, events) = channel();
-    let limits = Limits::new(Box::new(move |_, event| sender.send(event).unwrap()));
+    let handle = machine.handle();
+    let on_event = move |_, event| sender.send((event, handle.reset())).unwrap();
+    let limits = Limits::new(Box::new(on_event));
     let battery = Battery::new(0);
     let vm = {
         let (host, map) = (&machine.plan.host, &machine.plan.map);
@@ -132,10 +142,9 @@ fn every_attempt_that_fails_because_of_io_is_reported() {
         let error = machine.run().unwrap_err();
         assert!(error.to_string().contains("PCI slots [5]"), "{error}");
         assert!(is_io(error));
-        assert_eq!(
-            events.try_recv(),
-            Ok(Event::IoNotFinished { slot: SLOT.into() })
-        );
+        let event = Event::IoNotFinished { slot: SLOT.into() };
+        let refused = Err(OperationError::Ended);
+        assert_eq!(events.try_recv(), Ok((event, refused)));
     }
 }
 

@@ -3010,7 +3010,6 @@ fn a_request_after_the_power_is_off_does_not_shorten_the_wait_for_the_output() {
 #[test]
 fn the_status_tells_that_the_main_thread_has_panicked() {
     let files = Files::new("main-panics", b"");
-    files.add(MOMENT, b"Running");
     let (_directory, socket) = add_socket(&files);
     // The socket is removed before the process waits, so this needs a connection from before. The
     // process gets the kernel only then.
