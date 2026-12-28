@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use crate::address_map::AddressMap;
 use crate::ending::Ending;
+use crate::pci::PciSlot;
 use crate::pci_layout::PciLayout;
 use crate::range_map::{AddressRange, RangeError, RangeMap};
 use crate::stop::REPEAT;
@@ -31,7 +32,7 @@ pub enum ConfigChange {
     /// so it uses `None`, and [`crate::pci`] fills it in. The vCPU then waits until this
     /// function has finished the I/O that it must finish first (S-E7). With `None` it
     /// would wait for the I/O of all functions.
-    UpdatePci(Option<u8>),
+    UpdatePci(Option<PciSlot>),
     /// Reset the VM.
     Reset,
     /// End the VM, because the guest turned its power off.
@@ -49,7 +50,7 @@ pub enum ConfigChange {
 
 impl ConfigChange {
     /// Adds which function asks for the change.
-    pub(crate) fn asked_by(self, slot: u8) -> Self {
+    pub(crate) fn asked_by(self, slot: PciSlot) -> Self {
         match self {
             Self::UpdatePci(_) => Self::UpdatePci(Some(slot)),
             Self::Reset | Self::PowerOff | Self::IgnoredSleep(_) | Self::CheckBars => self,

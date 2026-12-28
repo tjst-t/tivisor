@@ -15,6 +15,7 @@ use crate::config_space::{Bar, BarKind};
 use crate::control::Event;
 use crate::json::{TooLong, ValueWriter, write_message};
 use crate::machine::PauseReasons;
+use crate::pci::PciSlot;
 use crate::virtio::Signal;
 
 /// How many events are kept, and how much memory they can need. The oldest ones have to go if there
@@ -51,7 +52,7 @@ struct Content {
     kind: &'static str,
     code: Option<&'static str>,
     /// The PCI slot of the device that it is about.
-    slot: Option<u8>,
+    slot: Option<PciSlot>,
     /// The ID of the job that it is about.
     job: Option<String>,
     /// All of them after the event, if it changes them.
@@ -70,7 +71,7 @@ impl Content {
             pause_reasons: Some(reason_names(reasons)),
             ..new(kind)
         };
-        let of_device = |kind, slot: &u8, error: Option<&String>| Self {
+        let of_device = |kind, slot: &PciSlot, error: Option<&String>| Self {
             slot: Some(*slot),
             message: error.cloned(),
             ..new(kind)
@@ -326,7 +327,7 @@ impl Events {
     /// their PCI slot.
     ///
     /// Not every event is for clients. After [`Self::add_end`], none is.
-    pub fn add(&self, boot: u64, event: &Event, names: &[(u8, String)]) {
+    pub fn add(&self, boot: u64, event: &Event, names: &[(PciSlot, String)]) {
         if let Some(content) = Content::of(event) {
             self.push(boot, content, names, false);
         }
@@ -377,7 +378,7 @@ impl Events {
         self.push(boot, content, &[], true);
     }
 
-    fn push(&self, boot: u64, content: Content, names: &[(u8, String)], is_end: bool) {
+    fn push(&self, boot: u64, content: Content, names: &[(PciSlot, String)], is_end: bool) {
         let limit = match (content.kind, content.code) {
             ("failed", _) | ("ended", Some("error")) => FAILURE,
             _ => MESSAGE,

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::machine::FailedWrites;
+use crate::pci::PciSlot;
 
 /// Counts slow operations of the host kernel, for which there is a limit (D-28): adding
 /// or removing an ioeventfd, an irqfd or a memory region, for example.
@@ -69,7 +70,7 @@ impl IoCompletion {
 #[derive(Debug)]
 pub(crate) struct UnfinishedIo {
     /// The device whose I/O this is.
-    pub(crate) slot: u8,
+    pub(crate) slot: PciSlot,
     done: Arc<AtomicBool>,
 }
 
@@ -85,8 +86,8 @@ impl UnfinishedIo {
 #[derive(Debug)]
 #[must_use = "the stop fails unless `complete` is called"]
 pub struct StopCompletion {
-    slot: u8,
-    result: mpsc::Sender<(u8, StopResult)>,
+    slot: PciSlot,
+    result: mpsc::Sender<(PciSlot, StopResult)>,
     is_stopped: bool,
 }
 
@@ -98,7 +99,7 @@ pub(crate) enum StopResult {
 
 impl StopCompletion {
     /// The result is sent together with the slot of the device.
-    pub(crate) fn new(slot: u8, result: mpsc::Sender<(u8, StopResult)>) -> Self {
+    pub(crate) fn new(slot: PciSlot, result: mpsc::Sender<(PciSlot, StopResult)>) -> Self {
         Self {
             slot,
             result,
@@ -132,8 +133,8 @@ impl Drop for StopCompletion {
 #[derive(Debug)]
 #[must_use = "the flush fails unless `complete` is called"]
 pub struct FlushCompletion {
-    slot: u8,
-    results: mpsc::Sender<(u8, FlushResult)>,
+    slot: PciSlot,
+    results: mpsc::Sender<(PciSlot, FlushResult)>,
     result: FlushResult,
     /// `None` if there is no limit.
     deadline: Option<Instant>,
@@ -153,8 +154,8 @@ pub(crate) enum FlushResult {
 impl FlushCompletion {
     /// The result is sent together with the slot of the device.
     pub(crate) fn new(
-        slot: u8,
-        results: mpsc::Sender<(u8, FlushResult)>,
+        slot: PciSlot,
+        results: mpsc::Sender<(PciSlot, FlushResult)>,
         deadline: Option<Instant>,
     ) -> Self {
         Self {
@@ -243,7 +244,7 @@ pub(crate) enum FailureKind {
 }
 
 /// The failures of the devices, for each slot and kind.
-type Failures = Arc<Mutex<BTreeMap<(u8, FailureKind), Failure>>>;
+type Failures = Arc<Mutex<BTreeMap<(PciSlot, FailureKind), Failure>>>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -256,37 +257,37 @@ pub(crate) struct PausingDisks(Arc<Mutex<Pausing>>);
 
 #[derive(Debug, Default)]
 struct Pausing {
-    slots: BTreeSet<u8>,
+    slots: BTreeSet<PciSlot>,
     /// Those that try their failed requests again, and do not have the results of all of them yet.
-    trying: BTreeSet<u8>,
+    trying: BTreeSet<PciSlot>,
     /// Those that the guest has reset before failed requests had a result. The VM never forgets
     /// them.
-    dropped: BTreeSet<u8>,
+    dropped: BTreeSet<PciSlot>,
     /// Whether a write has failed since [`PausingDisks::take_new`].
     is_new: bool,
 }
 
 impl PausingDisks {
-    fn add(&self, slot: u8) {
+    fn add(&self, slot: PciSlot) {
         let mut pausing = lock(&self.0);
         pausing.trying.remove(&slot);
         pausing.slots.insert(slot);
         pausing.is_new = true;
     }
 
-    fn remove(&self, slot: u8) {
+    fn remove(&self, slot: PciSlot) {
         lock(&self.0).slots.remove(&slot);
     }
 
     /// The slots of those that keep failed requests now.
-    pub(crate) fn slots(&self) -> Vec<u8> {
+    pub(crate) fn slots(&self) -> Vec<PciSlot> {
         lock(&self.0).slots.iter().copied().collect()
     }
 
     /// All lists of one moment, so that a request is never in two of them, and never in none.
     pub(crate) fn failed_writes(&self) -> FailedWrites {
         let pausing = lock(&self.0);
-        let list = |slots: &BTreeSet<u8>| slots.iter().copied().collect();
+        let list = |slots: &BTreeSet<PciSlot>| slots.iter().copied().collect();
         FailedWrites {
             waiting: list(&pausing.slots),
             unknown: list(&pausing.trying),
@@ -309,7 +310,7 @@ impl PausingDisks {
 /// it (S-Q5), or that a disk has errors (S-J5).
 #[derive(Clone)]
 pub struct FailureReporter {
-    slot: u8,
+    slot: PciSlot,
     failures: Failures,
     changes: Changes,
     pausing: PausingDisks,
@@ -329,7 +330,7 @@ type Changes = Arc<Mutex<HostChanges>>;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct HostChange {
     pub(crate) id: u64,
-    pub(crate) slot: u8,
+    pub(crate) slot: PciSlot,
     pub(crate) since: Instant,
     /// The operator knows about it.
     reported: bool,
@@ -486,7 +487,7 @@ pub(crate) struct ReportedFailures {
 }
 
 impl ReportedFailures {
-    pub(crate) fn reporter(&self, slot: u8, control: Weak<dyn Wake>) -> FailureReporter {
+    pub(crate) fn reporter(&self, slot: PciSlot, control: Weak<dyn Wake>) -> FailureReporter {
         FailureReporter {
             slot,
             failures: Arc::clone(&self.failures),
@@ -508,7 +509,7 @@ impl ReportedFailures {
     }
 
     /// Whether the operator knows about a change of this device that has not ended.
-    pub(crate) fn has_reported_change(&self, slot: u8) -> bool {
+    pub(crate) fn has_reported_change(&self, slot: PciSlot) -> bool {
         let changes = lock(&self.changes);
         let mut unfinished = changes.unfinished.values();
         unfinished.any(|c| c.slot == slot && c.reported)
@@ -525,8 +526,8 @@ impl ReportedFailures {
     /// work.
     pub(crate) fn take(
         &self,
-        may_report: impl Fn((u8, FailureKind)) -> bool,
-    ) -> Vec<((u8, FailureKind), String, Option<WaitCause>)> {
+        may_report: impl Fn((PciSlot, FailureKind)) -> bool,
+    ) -> Vec<((PciSlot, FailureKind), String, Option<WaitCause>)> {
         let mut failures = lock(&self.failures);
         let now = failures.extract_if(.., |&key, _| may_report(key));
         let now = now.map(|(key, f)| (key, f.error, f.cause)).collect();
@@ -538,7 +539,7 @@ impl ReportedFailures {
     }
 
     /// The failures that were not reported because of the limit.
-    pub(crate) fn delayed(&self) -> Vec<(u8, FailureKind)> {
+    pub(crate) fn delayed(&self) -> Vec<(PciSlot, FailureKind)> {
         let failures = lock(&self.failures);
         let delayed = failures.iter().filter(|(_, failure)| failure.delayed);
         delayed.map(|(&key, _)| key).collect()
@@ -573,7 +574,7 @@ impl HostWork {
     }
 
     /// Begins to wait for the I/O of the device in this slot.
-    pub(crate) fn wait_for_io(&mut self, slot: u8) -> IoCompletion {
+    pub(crate) fn wait_for_io(&mut self, slot: PciSlot) -> IoCompletion {
         self.for_function(slot).1()
     }
 
@@ -581,7 +582,7 @@ impl HostWork {
     /// for its I/O.
     pub(crate) fn for_function(
         &mut self,
-        slot: u8,
+        slot: PciSlot,
     ) -> (&mut SlowOperations, impl FnMut() -> IoCompletion) {
         let Self {
             operations,
@@ -626,12 +627,15 @@ mod tests {
     fn only_a_reported_change_of_this_device_is_known() {
         let failures = ReportedFailures::default();
         let nobody = HostWork::without_control().control;
-        let [first, _second] =
-            [1, 2].map(|slot| failures.reporter(slot, Weak::clone(&nobody)).begin_change());
-        let known = || [1, 2].map(|slot| failures.has_reported_change(slot));
+        let [first, _second] = [1, 2].map(|slot| {
+            failures
+                .reporter(slot.into(), Weak::clone(&nobody))
+                .begin_change()
+        });
+        let known = || [1, 2].map(|slot| failures.has_reported_change(slot.into()));
         assert_eq!(known(), [false, false]);
         let change = failures.unreported_changes()[0];
-        assert_eq!(change.slot, 1);
+        assert_eq!(change.slot, 1.into());
         assert!(failures.set_reported(change));
         assert_eq!(known(), [true, false]);
         drop(first);
@@ -649,12 +653,15 @@ mod tests {
         let control = Arc::new(Counter(AtomicU32::new(0)));
         let failures = ReportedFailures::default();
         let weak: Weak<dyn Wake> = Arc::<Counter>::downgrade(&control);
-        let [first, second] = [1, 2].map(|slot| failures.reporter(slot, Weak::clone(&weak)));
+        let [first, second] = [1, 2].map(|slot| failures.reporter(slot.into(), Weak::clone(&weak)));
 
         // Although the device works again, nobody has decided about this failure yet.
         first.report("a".into());
         first.recovered();
-        assert_eq!(failures.take(|_| true), [((1, Device), "a".into(), None)]);
+        assert_eq!(
+            failures.take(|_| true),
+            [((1.into(), Device), "a".into(), None)]
+        );
         first.report("b".into());
         first.recovered();
         assert_eq!(failures.take(|_| false), []);
@@ -668,13 +675,16 @@ mod tests {
         assert_eq!(control.0.load(Ordering::SeqCst), 4);
         assert_eq!(failures.delayed(), []);
         assert_eq!(
-            failures.take(|(slot, _)| slot == 2),
-            [((2, Device), "e".into(), None)]
+            failures.take(|(slot, _)| slot == 2.into()),
+            [((2.into(), Device), "e".into(), None)]
         );
-        assert_eq!(failures.delayed(), [(1, Device)]);
+        assert_eq!(failures.delayed(), [(1.into(), Device)]);
         first.report("f".into());
-        assert_eq!(failures.delayed(), [(1, Device)]);
-        assert_eq!(failures.take(|_| true), [((1, Device), "f".into(), None)]);
+        assert_eq!(failures.delayed(), [(1.into(), Device)]);
+        assert_eq!(
+            failures.take(|_| true),
+            [((1.into(), Device), "f".into(), None)]
+        );
         assert_eq!(failures.delayed(), []);
 
         first.report("g".into());
@@ -686,9 +696,9 @@ mod tests {
         first.report_disk_error("read".into());
         first.report_waiting_disk("write".into(), WaitCause::IoError);
         assert_eq!(failures.take(|(_, kind)| kind == DiskError).len(), 1);
-        assert_eq!(failures.delayed(), [(1, DiskWaits)]);
+        assert_eq!(failures.delayed(), [(1.into(), DiskWaits)]);
         first.recovered();
-        assert_eq!(failures.delayed(), [(1, DiskWaits)]);
+        assert_eq!(failures.delayed(), [(1.into(), DiskWaits)]);
         first.disk_continues();
         assert_eq!(failures.take(|_| true), []);
         // The cause belongs to the last error.
@@ -697,7 +707,7 @@ mod tests {
         assert_eq!(
             failures.take(|_| true),
             [(
-                (1, DiskWaits),
+                (1.into(), DiskWaits),
                 "limit".into(),
                 Some(WaitCause::QuotaExceeded)
             )]
@@ -705,6 +715,9 @@ mod tests {
         // Nothing is left that could hide the next one.
         first.report("h".into());
         assert_eq!(control.0.load(Ordering::SeqCst), 9);
-        assert_eq!(failures.take(|_| true), [((1, Device), "h".into(), None)]);
+        assert_eq!(
+            failures.take(|_| true),
+            [((1.into(), Device), "h".into(), None)]
+        );
     }
 }

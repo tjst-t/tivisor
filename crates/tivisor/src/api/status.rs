@@ -13,6 +13,7 @@ use crate::machine::{
     Activity, ChangedSinceSave, MachineStatus, OperationError, PauseReasons, PowerButtonError,
     VmState,
 };
+use crate::pci::PciSlot;
 use crate::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 use crate::saved::random_id;
 
@@ -125,7 +126,7 @@ pub struct Status {
     pub ram: u64,
     /// The names of the devices by their PCI slot, for example `disks/disk0`. Others are not
     /// reported.
-    pub names: Vec<(u8, String)>,
+    pub names: Vec<(PciSlot, String)>,
     /// What prevents a save or a migration
     /// ([`MachineHandle::blockers`](crate::machine::MachineHandle::blockers)).
     pub blockers: Vec<Blocker>,
@@ -154,7 +155,7 @@ pub(super) struct Summary {
     pub(super) boot: u64,
     sequence: u64,
     /// Not written, because only some replies need these. They are as in [`Status`].
-    pub(super) names: Vec<(u8, String)>,
+    pub(super) names: Vec<(PciSlot, String)>,
     pub(super) job: Option<u64>,
 }
 
@@ -279,7 +280,7 @@ impl Summary {
 /// Writes the type `[]Blocker` of the definition. `job` is the one that runs.
 pub(super) fn write_blockers(
     blockers: &[Blocker],
-    names: &[(u8, String)],
+    names: &[(PciSlot, String)],
     job: Option<u64>,
     to: ValueWriter<'_>,
 ) {
@@ -325,14 +326,14 @@ pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn write_device(name: &str, slot: u8, health: &Health, to: &mut ObjectWriter<'_>) {
+fn write_device(name: &str, slot: PciSlot, health: &Health, to: &mut ObjectWriter<'_>) {
     let (state, error) = match health {
         Health::Works => ("active", None),
         Health::Failed(error) => ("failed", Some(error)),
         Health::Waits(error) => ("waiting", Some(error)),
     };
     to.member("id").string(name);
-    to.member("slot").integer(slot);
+    to.member("slot").integer(slot.device());
     to.member("state").string(state);
     if let Some(error) = error {
         to.member("error").shortened(error, DEVICE_ERROR);

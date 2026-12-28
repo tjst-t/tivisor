@@ -59,7 +59,10 @@ impl Snapshot {
     #[track_caller]
     fn error(&self, disk: &Disk) -> DeviceNotRestored {
         match self.restore(disk).map(|_| ()) {
-            Err(PciNotRestored::Device { slot: SLOT, error }) => error,
+            Err(PciNotRestored::Device {
+                slot: PCI_SLOT,
+                error,
+            }) => error,
             other => panic!("{other:?}"),
         }
     }
@@ -256,7 +259,7 @@ fn a_save_during_another_attempt_has_the_write() {
     let stopped = stop_during_io(&machine, &mut devices, || host.unblock());
     assert_eq!(host.calls().len(), 1, "the write has ended");
     assert!(host.content() != data);
-    assert_eq!(machine.pausing.failed_writes().unknown, [SLOT]);
+    assert_eq!(machine.pausing.failed_writes().unknown, [PCI_SLOT]);
     let snapshot = Snapshot::of(&machine);
     machine.end();
     drop(stopped);
@@ -420,7 +423,7 @@ fn a_failed_flush_stays_failed_after_a_restore() {
     assert_eq!(snapshot.disk().flush_error, Some(libc::ENOSPC as u32));
     let error = io::Error::from_raw_os_error(libc::ENOSPC).to_string();
     let event = Event::DiskError {
-        slot: SLOT,
+        slot: SLOT.into(),
         error: format!("an earlier flush of the disk has failed: {error}"),
     };
 
@@ -673,7 +676,13 @@ fn impossible_states_of_a_disk_are_errors() {
         Box::new(move |host, thread| VirtioPci::new(host, thread, &description, create));
     let result = Machine::build_from([build], Some(&saved.saved)).map(|_| ());
     let error = DeviceNotRestored::OtherKind;
-    assert_eq!(result, Err(PciNotRestored::Device { slot: SLOT, error }));
+    assert_eq!(
+        result,
+        Err(PciNotRestored::Device {
+            slot: SLOT.into(),
+            error
+        })
+    );
     assert_eq!(host.calls(), []);
 }
 

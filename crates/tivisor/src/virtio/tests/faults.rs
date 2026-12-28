@@ -13,7 +13,10 @@ const RUNNING: u8 = READY | DRIVER_OK;
 #[track_caller]
 fn failure(machine: &Machine) -> String {
     match machine.events.lock().unwrap().recv_timeout(TIMEOUT) {
-        Ok(Event::DeviceFailed { slot: SLOT, error }) => error,
+        Ok(Event::DeviceFailed {
+            slot: PCI_SLOT,
+            error,
+        }) => error,
         other => panic!("{other:?}"),
     }
 }
@@ -286,7 +289,7 @@ fn no_failure_is_lost_while_the_device_is_connected() {
         }
     }
     let all = ReportedFailures::default();
-    let reporter = all.reporter(SLOT, Weak::<Nobody>::new());
+    let reporter = all.reporter(SLOT.into(), Weak::<Nobody>::new());
     let reported = || -> Vec<_> {
         let list = all.take(|_| true).into_iter();
         list.map(|(_, error, _)| error).collect()
@@ -308,7 +311,7 @@ fn a_device_reports_to_whoever_was_connected_first() {
     let disk = LoneDisk::started();
     for failures in [&first, &second] {
         let nobody = Weak::<Nobody>::new();
-        disk.device.connect(failures.reporter(SLOT, nobody));
+        disk.device.connect(failures.reporter(SLOT.into(), nobody));
     }
     disk.state.panic_in("process");
     disk.write(pci::NOTIFY, &[0, 0]);
@@ -328,7 +331,7 @@ fn a_reset_ends_a_failure() {
     let failures = ReportedFailures::default();
     let mut disk = LoneDisk::started();
     let nobody = Weak::<Nobody>::new();
-    disk.device.connect(failures.reporter(SLOT, nobody));
+    disk.device.connect(failures.reporter(SLOT.into(), nobody));
     for error in ["the VMM", "size 0"] {
         if error == "size 0" {
             // An error before the start.

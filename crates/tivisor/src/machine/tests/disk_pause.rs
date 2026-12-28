@@ -379,13 +379,16 @@ fn several_disks_fail_at_the_same_time() {
         wait_until("both wait", || {
             guest.handle.failed_writes().waiting.len() == 2
         });
-        assert_eq!(guest.handle.failed_writes().waiting, [7, 8]);
+        assert_eq!(
+            guest.handle.failed_writes().waiting,
+            [7, 8].map(PciSlot::from)
+        );
         guest.expect(&[Event::PausedForDisk]);
         // The second one still has no space.
         guest.are_full[1].store(true, SeqCst);
         guest.handle.resume_from(DISK, TIMEOUT).unwrap();
         guest.check(DISK);
-        assert_eq!(guest.handle.failed_writes().waiting, [8]);
+        assert_eq!(guest.handle.failed_writes().waiting, [8].map(PciSlot::from));
         guest.expect(&[Event::Resumed, Event::PausedForDisk]);
         guest.are_full[1].store(false, SeqCst);
         guest.handle.resume_from(DISK, TIMEOUT).unwrap();
@@ -484,11 +487,11 @@ fn a_pause_for_a_disk_is_not_complete_when_something_else_happens() {
 
     // What is lost does not change any more, although the devices are gone soon.
     let held = begin();
-    assert_eq!(handle.failed_writes().waiting, [7]);
+    assert_eq!(handle.failed_writes().waiting, [7].map(PciSlot::from));
     assert!(handle.end());
     drop(held);
     assert_requested(&guest.result);
-    assert_eq!(handle.failed_writes().waiting, [7]);
+    assert_eq!(handle.failed_writes().waiting, [7].map(PciSlot::from));
 }
 
 /// The VM cannot continue without the operator, so a reset has to end the pause. The one of the
@@ -544,11 +547,11 @@ fn no_disk_pauses_a_vm_that_has_to_end_soon() {
     thread::sleep(WATCH);
     guest.check(NONE);
     wait_for_progress(&guest.ram);
-    assert_eq!(guest.handle.failed_writes().waiting, [7]);
+    assert_eq!(guest.handle.failed_writes().waiting, [7].map(PciSlot::from));
     // The time for the guest is over.
     let handle = guest.handle.clone();
     guest.end();
-    assert_eq!(handle.failed_writes().waiting, [7]);
+    assert_eq!(handle.failed_writes().waiting, [7].map(PciSlot::from));
 
     // The pause has begun.
     let guest = Guest::start();
@@ -606,11 +609,11 @@ fn a_guest_can_turn_its_power_off_without_its_writes() {
         }
         guest.choice.power_off.store(true, SeqCst);
         guest.disk(0).fail();
-        assert_eq!(guest.handle.failed_writes().waiting, [7]);
+        assert_eq!(guest.handle.failed_writes().waiting, [7].map(PciSlot::from));
         drop(held);
         let end = guest.result.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(end, Ok(End::PoweredOff)), "{end:?}");
-        assert_eq!(guest.handle.failed_writes().waiting, [7]);
+        assert_eq!(guest.handle.failed_writes().waiting, [7].map(PciSlot::from));
     }
 }
 
@@ -630,12 +633,12 @@ fn a_guest_can_reset_a_disk_and_turn_its_power_off() {
         guest.disk(0).reset();
         // This one has nothing to lose.
         guest.disk(1).reset();
-        assert_eq!(guest.handle.failed_writes().dropped, [7]);
+        assert_eq!(guest.handle.failed_writes().dropped, [7].map(PciSlot::from));
         drop(held);
         let end = guest.result.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(end, Ok(End::PoweredOff)), "{end:?}");
         assert_eq!(guest.handle.failed_writes().waiting, []);
-        assert_eq!(guest.handle.failed_writes().dropped, [7]);
+        assert_eq!(guest.handle.failed_writes().dropped, [7].map(PciSlot::from));
     }
 
     // The next VM has lost nothing.
@@ -643,7 +646,7 @@ fn a_guest_can_reset_a_disk_and_turn_its_power_off() {
     assert!(!guest.handle.cancel_operations());
     guest.disk(0).fail();
     guest.disk(0).reset();
-    assert_eq!(guest.handle.failed_writes().dropped, [7]);
+    assert_eq!(guest.handle.failed_writes().dropped, [7].map(PciSlot::from));
     assert_eq!(guest.handle.reset(), Ok(1));
     wait_until("the next VM exists", || {
         let status = guest.handle.status();
@@ -756,8 +759,8 @@ fn an_end_that_comes_too_late_does_not_hide_lost_writes() {
             guest.handle.failed_writes().dropped,
         );
         let expected = match is_reset {
-            false => (vec![7], vec![]),
-            true => (vec![], vec![7]),
+            false => (vec![7.into()], vec![]),
+            true => (vec![], vec![7.into()]),
         };
         assert_eq!(lists, expected);
     }
@@ -777,7 +780,7 @@ fn what_fails_after_the_decision_does_not_count() {
     disks[1].fail();
     drop(disks);
     let expected = FailedWrites {
-        waiting: vec![7],
+        waiting: vec![7.into()],
         ..FailedWrites::default()
     };
     assert_eq!(guest.handle.failed_writes(), expected);
@@ -810,10 +813,10 @@ fn an_end_during_another_attempt_tells_that_the_result_is_not_known() {
         let held = guest.hold();
         let disk = guest.disk(0);
         disk.fail();
-        assert_eq!(guest.handle.failed_writes().waiting, [7]);
+        assert_eq!(guest.handle.failed_writes().waiting, [7].map(PciSlot::from));
         let reporter = disk.reporter.get().unwrap();
         reporter.disk_tries_again();
-        assert_eq!(guest.handle.failed_writes(), unknown(vec![7]));
+        assert_eq!(guest.handle.failed_writes(), unknown(vec![7.into()]));
         if is_asked {
             assert!(guest.handle.end());
             // The result comes too late.
@@ -825,7 +828,7 @@ fn an_end_during_another_attempt_tells_that_the_result_is_not_known() {
         drop(held);
         let end = guest.result.recv_timeout(TIMEOUT).unwrap();
         assert!(end.is_ok(), "{end:?}");
-        assert_eq!(guest.handle.failed_writes(), unknown(vec![7]));
+        assert_eq!(guest.handle.failed_writes(), unknown(vec![7.into()]));
     }
 }
 
@@ -1018,10 +1021,10 @@ fn a_guest_does_not_notice_that_the_host_had_no_space() {
             matches!(
                 e,
                 Event::DiskWaits {
-                    slot: 2,
+                    slot,
                     cause: WaitCause::NoSpace,
                     ..
-                }
+                } if *slot == 2.into()
             )
         });
         let paused = position(|e| *e == Event::PausedForDisk);
@@ -1139,7 +1142,10 @@ fn a_vm_that_a_disk_pauses_during_a_save_stays_paused_at_the_end() {
         assert!(vm_is_paused(&writer.handle.0.lock()));
         assert!(writer.handle.end());
         assert_requested(&writer.result);
-        assert_eq!(writer.handle.failed_writes().waiting, [2]);
+        assert_eq!(
+            writer.handle.failed_writes().waiting,
+            [2].map(PciSlot::from)
+        );
     }
 }
 
@@ -1196,7 +1202,10 @@ fn a_signal_during_a_resume_ends_the_pause_for_a_disk() {
         (VmState::Running, NONE)
     );
     wait_until("the vCPUs run", || !vm_is_paused(&writer.handle.0.lock()));
-    assert_eq!(writer.handle.failed_writes().waiting, [2]);
+    assert_eq!(
+        writer.handle.failed_writes().waiting,
+        [2].map(PciSlot::from)
+    );
     assert!(writer.handle.end());
     assert_requested(&writer.result);
 }

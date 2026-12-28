@@ -1162,7 +1162,7 @@ fn there_is_no_second_vm_if_io_does_not_finish() {
     stop_bus_master(&mut guest);
     let io = in_flight.recv_timeout(TIMEOUT).unwrap();
     guest.handle.reset().unwrap();
-    assert_eq!(guest.event().0, Event::IoNotFinished { slot: 5 });
+    assert_eq!(guest.event().0, Event::IoNotFinished { slot: 5.into() });
     let (machine, result, parts) = guest.join();
     assert_eq!(
         result.unwrap_err().to_string(),
@@ -1377,7 +1377,9 @@ fn a_reset_does_not_repeat_the_event_of_a_broken_device() {
     let (mut failures, mut resets) = (0, 0);
     while resets < RESETS {
         match guest.event().0 {
-            Event::DeviceFailed { slot: 5, error } if error == "broken" => failures += 1,
+            Event::DeviceFailed { slot, error } if slot == 5.into() && error == "broken" => {
+                failures += 1
+            }
             Event::Reset(ResetReason::Operator) => resets += 1,
             other => panic!("{other:?}"),
         }
@@ -1395,7 +1397,8 @@ fn a_reset_does_not_repeat_the_event_of_a_broken_device() {
 
 /// How often the operator was told about the device in this slot.
 fn count_failures(events: &Receiver<(Event, Instant)>, slot: u8) -> usize {
-    let of_slot = |event: &_| matches!(event, Event::DeviceFailed { slot: s, .. } if *s == slot);
+    let of_slot =
+        |event: &_| matches!(event, Event::DeviceFailed { slot: s, .. } if *s == slot.into());
     events
         .try_iter()
         .filter(|(event, _)| of_slot(event))

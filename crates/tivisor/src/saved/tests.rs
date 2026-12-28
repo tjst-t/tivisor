@@ -645,7 +645,7 @@ fn real_vms_can_be_saved() {
             addresses: vm.address_map().clone(),
             devices: (1..=devices)
                 .map(|slot| DeviceSlot {
-                    slot,
+                    slot: slot.into(),
                     kind: DeviceKind::VirtioRng,
                 })
                 .collect(),
@@ -699,7 +699,10 @@ fn the_largest_devices_can_be_saved() {
         }
         contents.pci = example::pci(&slots);
         let kind = DeviceKind::VirtioRng;
-        let devices = slots.iter().map(|&slot| DeviceSlot { slot, kind });
+        let devices = slots.iter().map(|&slot| DeviceSlot {
+            slot: slot.into(),
+            kind,
+        });
         contents.configuration.devices = devices.collect();
         for function in &mut contents.pci.functions[1..] {
             let DeviceState::Virtio(device) = &mut function.device else {

@@ -32,7 +32,7 @@ use crate::bus::{BusEditor, BusError};
 use crate::config_space::{BAR_COUNT, ConfigSpace};
 use crate::device_state::InvalidState;
 use crate::msix::WrongVectorCount;
-use crate::pci::{PciRoot, SLOTS};
+use crate::pci::{PciRoot, PciSlot, SLOTS};
 use crate::pci_layout::placement_after_restore;
 use crate::range_map::AddressRange;
 use crate::saved::DeviceKind;
@@ -117,7 +117,7 @@ impl RecordedContent {
 #[non_exhaustive]
 pub struct PartlyRecorded {
     /// The PCI slot of the disk.
-    pub slot: u8,
+    pub slot: PciSlot,
     /// How much was recorded. Without a block, a restore cannot find another disk.
     pub content: RecordedContent,
 }
@@ -342,8 +342,8 @@ record!(PciState {
 /// The state of a function.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PciFunctionState {
-    /// The device number on bus 0.
-    pub slot: u8,
+    /// The place.
+    pub slot: PciSlot,
     /// All bytes of the configuration space. Those that the guest cannot write identify the
     /// device.
     pub registers: Vec<u8>,
@@ -354,7 +354,7 @@ pub struct PciFunctionState {
 }
 
 record!(PciFunctionState {
-    slot: u8,
+    slot: PciSlot,
     registers: Vec<u8> [MAX_CONFIG_SPACE],
     bars: [Option<PciBarState>; BAR_COUNT],
     device: DeviceState,
@@ -405,12 +405,12 @@ pub enum PciNotSaved {
     /// The device in this slot cannot be saved.
     NotSaveable {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
     },
     /// The device in this slot is not stopped ([`Devices::stop`](crate::devices::Devices::stop)).
     NotStopped {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
     },
     /// The layout or a device does not agree with the registers yet, or a vCPU waits for a
     /// change or for the end of I/O. So not all vCPUs are paused.
@@ -418,7 +418,7 @@ pub enum PciNotSaved {
     /// The device in this slot gave no state because of a bug of the VMM, such as a panic.
     Bug {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
     },
 }
 
@@ -455,22 +455,22 @@ pub enum PciNotRestored {
     /// The state has a device in this slot, but the VM has none.
     MissingDevice {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
     },
     /// The VM has a device in this slot, but the state has none.
     ExtraDevice {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
     },
     /// The device in this slot cannot be restored.
     NotSaveable {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
     },
     /// The device in this slot is another one.
     OtherDevice {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
         /// What differs.
         item: DeviceItem,
         /// The value in the state.
@@ -481,7 +481,7 @@ pub enum PciNotRestored {
     /// The device in this slot cannot continue with its state.
     Device {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
         /// Why.
         error: DeviceNotRestored,
     },
@@ -586,7 +586,7 @@ impl From<BusError> for PciNotRestored {
 
 impl PciFunctionState {
     /// The state of a function without the placement of its BARs, which is `Disabled` here.
-    fn of(slot: u8, space: &ConfigSpace, device: DeviceState) -> Self {
+    fn of(slot: PciSlot, space: &ConfigSpace, device: DeviceState) -> Self {
         let bar = |bar: Option<(crate::config_space::Bar, _)>| {
             bar.map(|(bar, _)| PciBarState {
                 size: bar.size,
@@ -657,7 +657,7 @@ impl PciFunctionState {
 }
 
 /// The functions with their slots, or the slot of the first that cannot be saved.
-fn saveable(root: &PciRoot) -> Result<Vec<(u8, &dyn Saveable)>, u8> {
+fn saveable(root: &PciRoot) -> Result<Vec<(PciSlot, &dyn Saveable)>, PciSlot> {
     root.functions()
         .map(|(slot, function)| Ok((slot, function.saveable().ok_or(slot)?)))
         .collect()

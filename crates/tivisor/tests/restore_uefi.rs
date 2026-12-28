@@ -119,7 +119,7 @@ impl Vm {
 
     fn start(&self) -> Guest {
         let mut firmware = Firmware::new(firmware());
-        firmware.boot_order = vec![DISK];
+        firmware.boot_order = vec![DISK.into()];
         let (config, input) = self.config(BootSource::Firmware(firmware));
         let running = Running::new(config, |config| {
             Machine::new(restricted_host(false), config).unwrap_or_else(|e| panic!("{e}"))

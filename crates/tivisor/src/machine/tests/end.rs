@@ -115,7 +115,7 @@ fn every_attempt_that_fails_because_of_io_is_reported() {
         builder.build().watch()
     };
     let mut work = HostWork::without_control();
-    let _in_flight = work.wait_for_io(SLOT);
+    let _in_flight = work.wait_for_io(SLOT.into());
     machine.stage = Stage::Leaving(Box::new(Leaving {
         kept: Box::new(Kept { battery, limits }),
         clock: None,
@@ -124,7 +124,7 @@ fn every_attempt_that_fails_because_of_io_is_reported() {
         vcpus: None,
         io: work.io,
     }));
-    let is_io = |error| matches!(error, MachineError::IoNotFinished { slots } if slots == [SLOT]);
+    let is_io = |error| matches!(error, MachineError::IoNotFinished { slots } if slots == [SLOT].map(PciSlot::from));
     for _ in 0..3 {
         let result = machine.wait_until_unused(Duration::ZERO);
         assert!(is_io(result.unwrap_err()));
@@ -132,7 +132,10 @@ fn every_attempt_that_fails_because_of_io_is_reported() {
         let error = machine.run().unwrap_err();
         assert!(error.to_string().contains("PCI slots [5]"), "{error}");
         assert!(is_io(error));
-        assert_eq!(events.try_recv(), Ok(Event::IoNotFinished { slot: SLOT }));
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::IoNotFinished { slot: SLOT.into() })
+        );
     }
 }
 

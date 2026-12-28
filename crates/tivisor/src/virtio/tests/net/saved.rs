@@ -103,7 +103,10 @@ impl Snapshot {
     #[track_caller]
     fn error(&self, nic: &Nic) -> DeviceNotRestored {
         match self.restore(nic).map(|_| ()) {
-            Err(PciNotRestored::Device { slot: SLOT, error }) => error,
+            Err(PciNotRestored::Device {
+                slot: PCI_SLOT,
+                error,
+            }) => error,
             other => panic!("{other:?}"),
         }
     }
@@ -774,7 +777,7 @@ fn a_restore_that_fails_later_changes_nothing() {
     let thread = DeviceThread::with_nics([&nic]).unwrap();
     let result = Machine::build_on(&thread, both(&nic), Some(&saved)).map(|_| ());
     assert!(
-        matches!(result, Err(PciNotRestored::Device { slot, .. }) if slot == SLOT + 1),
+        matches!(result, Err(PciNotRestored::Device { slot, .. }) if slot == (SLOT + 1).into()),
         "{result:?}"
     );
     assert!(nic.has_link());
@@ -838,7 +841,7 @@ fn impossible_states_of_an_interface_are_errors() {
     let _stopped = devices.stop(TIMEOUT).unwrap();
     let rng_state = Snapshot::of(&machine);
     let expected = PciNotRestored::OtherDevice {
-        slot: SLOT,
+        slot: SLOT.into(),
         item: crate::pci_state::DeviceItem::Device,
         saved: 0x1044,
         device: 0x1041,

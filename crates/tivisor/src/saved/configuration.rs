@@ -4,7 +4,7 @@ use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES, kvm_cpuid_entry2};
 
 use super::format::{codes, record};
 use crate::address_map::AddressMap;
-use crate::pci::SLOTS;
+use crate::pci::{PciSlot, SLOTS};
 use crate::smbios::SystemIdentity;
 use crate::topology::Topology;
 
@@ -53,7 +53,11 @@ impl Configuration {
         if self.addresses.ram_ranges().is_empty() {
             return Err("there is no RAM");
         }
-        let slots: Vec<_> = self.devices.iter().map(|d| usize::from(d.slot)).collect();
+        let slots: Vec<_> = self
+            .devices
+            .iter()
+            .map(|d| usize::from(d.slot.device()))
+            .collect();
         // Slot 0 has the host bridge.
         if !slots.iter().all(|slot| (1..SLOTS).contains(slot)) || !slots.is_sorted_by(|a, b| a < b)
         {
@@ -175,14 +179,14 @@ impl From<&CpuidEntry> for kvm_cpuid_entry2 {
 /// A PCI device and its place, which never changes (S-E1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceSlot {
-    /// The device number on bus 0.
-    pub slot: u8,
+    /// The place.
+    pub slot: PciSlot,
     /// What is there.
     pub kind: DeviceKind,
 }
 
 record!(DeviceSlot {
-    slot: u8,
+    slot: PciSlot,
     kind: DeviceKind,
 });
 

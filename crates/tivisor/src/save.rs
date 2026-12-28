@@ -85,6 +85,7 @@ use crate::limit::Limit;
 use crate::machine::{LateAnswer, OperationError};
 use crate::open_file;
 use crate::pci::PciNotSaved;
+use crate::pci::PciSlot;
 use crate::pci_state::{DeviceState, PartlyRecorded, PciFunctionState, PciState};
 use crate::power::PowerManagement;
 use crate::rtc::Rtc;
@@ -153,7 +154,7 @@ pub struct Progress {
 pub(crate) struct Success {
     pub(crate) moment: SavedMoment,
     pub(crate) id: SavedId,
-    pub(crate) disks_not_flushed: Vec<u8>,
+    pub(crate) disks_not_flushed: Vec<PciSlot>,
     pub(crate) disks_partly_recorded: Vec<PartlyRecorded>,
 }
 
@@ -208,7 +209,7 @@ pub enum SaveError {
     /// VMM. Then all later flushes of the disk wait until the VM ends, and no later save succeeds.
     Flush {
         /// The PCI slot of the disk.
-        slot: u8,
+        slot: PciSlot,
         /// The error of the host.
         error: String,
     },
@@ -339,7 +340,7 @@ pub struct Saved {
     /// The PCI slots of the disks whose last flush has failed, at any time before this save. Writes
     /// that the guest believes to be done can be missing on them, and nothing is flushed there any
     /// more ([`SaveError::Flush`]). The saved VM continues with this failure.
-    pub disks_not_flushed: Vec<u8>,
+    pub disks_not_flushed: Vec<PciSlot>,
     /// The disks of which less was recorded than planned, because they were too slow or could not be
     /// read, or nothing at all. A restore then finds another or a changed disk less often, or not at all (S-J9).
     pub disks_partly_recorded: Vec<PartlyRecorded>,
@@ -704,7 +705,7 @@ impl<'a> VmWithState<'a> {
 }
 
 /// The slots of the disks that had an error during a flush.
-fn disks_not_flushed(pci: &PciState) -> Vec<u8> {
+fn disks_not_flushed(pci: &PciState) -> Vec<PciSlot> {
     let has_error = |function: &&PciFunctionState| {
         matches!(
             &function.device,

@@ -54,6 +54,7 @@ impl Device for Fail {
 
 /// The slot of [`Broken`].
 pub(super) const SLOT: u8 = 5;
+pub(super) const PCI_SLOT: PciSlot = PciSlot::on_bus_0(SLOT);
 
 /// After the end of the VM, the test asks for a reset when it hears of this error.
 const LATE: &str = "late";
@@ -244,7 +245,10 @@ impl Guest {
     fn error(&self) -> Result<String, Event> {
         loop {
             match self.events.recv_timeout(TIMEOUT).unwrap() {
-                Event::DeviceFailed { slot: SLOT, error } => return Ok(error),
+                Event::DeviceFailed {
+                    slot: PCI_SLOT,
+                    error,
+                } => return Ok(error),
                 event @ (Event::Failed { .. } | Event::Reset(_)) => return Err(event),
                 _ => {}
             }
@@ -767,7 +771,7 @@ fn the_reasons_against_a_save_follow_the_state() {
         let codes: Vec<_> = blockers.iter().map(|b| (b.code, b.slot)).collect();
         (codes, since)
     };
-    let device = (Code::DeviceStateNotSaveable, Some(SLOT));
+    let device = (Code::DeviceStateNotSaveable, Some(PCI_SLOT));
     let only_the_device = (vec![device], vec![None]);
     guest.assert_runs();
     assert_eq!(blockers(), only_the_device);
@@ -826,7 +830,7 @@ fn the_reasons_against_a_save_are_there_when_the_vm_ends_meanwhile() {
     guest.assert_runs();
     assert_eq!(codes(Guest::fail), [(Code::VmFailed, None)]);
     // The next VM has reasons of its own.
-    let device = (Code::DeviceStateNotSaveable, Some(SLOT));
+    let device = (Code::DeviceStateNotSaveable, Some(PCI_SLOT));
     let reset: fn(&Guest) = |guest| {
         let count = guest.handle.reset_statistics().count;
         guest.build.send(Ok(())).unwrap();

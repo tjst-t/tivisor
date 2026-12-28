@@ -130,7 +130,7 @@ fn a_vm_can_be_ended_while_io_is_in_flight() {
     for _ in 0..2 {
         let error = machine.wait_until_unused(WATCH).unwrap_err();
         assert!(
-            matches!(&error, MachineError::IoNotFinished { slots } if *slots == [SLOT]),
+            matches!(&error, MachineError::IoNotFinished { slots } if *slots == [PCI_SLOT]),
             "{error}"
         );
     }
@@ -237,7 +237,7 @@ fn a_disk_does_not_wait_for_a_write_of_an_ended_vm() {
         let event = next();
         let cause = WaitCause::NoSpace;
         assert!(
-            matches!(event, Event::DiskWaits { slot: SLOT, cause: c, .. } if c == cause),
+            matches!(event, Event::DiskWaits { slot: PCI_SLOT, cause: c, .. } if c == cause),
             "{event:?}"
         );
         assert_eq!(next(), Event::Reset(ResetReason::Operator));
@@ -262,12 +262,12 @@ fn a_reset_can_be_tried_again_after_late_io() {
         first = Some(guest.wait_for_start());
         reset = Some(Instant::now());
         guest.handle.reset().unwrap();
-        assert_eq!(guest.event(), Event::IoNotFinished { slot: SLOT });
+        assert_eq!(guest.event(), Event::IoNotFinished { slot: SLOT.into() });
     });
     assert!(reset.unwrap().elapsed() >= IO_TIMEOUT);
     let error = result.unwrap_err();
     assert!(
-        matches!(&error, MachineError::IoNotFinished { slots } if *slots == [SLOT]),
+        matches!(&error, MachineError::IoNotFinished { slots } if *slots == [PCI_SLOT]),
         "{error}"
     );
     let first = first.unwrap();

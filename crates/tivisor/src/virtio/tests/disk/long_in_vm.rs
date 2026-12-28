@@ -135,7 +135,7 @@ impl Guest {
             .filter(|b| b.code == Code::IoNotFinished)
             .collect();
         let first = late.first()?;
-        assert_eq!((late.len(), first.slot), (1, Some(SLOT)));
+        assert_eq!((late.len(), first.slot), (1, Some(SLOT.into())));
         Some(first.since.unwrap())
     }
 

@@ -33,6 +33,7 @@ use crate::devices::{Devices, RestoredDevices};
 use crate::host_work::PausingDisks;
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
+use crate::pci::PciSlot;
 use crate::pci::{PartlyRecorded, PciNotRestored, PciRoot, PciState};
 use crate::saved::format::{Item as _, memory_for, read_all};
 use crate::virtqueue::Written;
@@ -43,6 +44,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const WATCH: Duration = Duration::from_millis(50);
 
 const SLOT: u8 = 1;
+const PCI_SLOT: PciSlot = PciSlot::on_bus_0(SLOT);
 const COMMAND: u16 = 0x04;
 const MEMORY: u32 = 1 << 1;
 const BUS_MASTER: u32 = 1 << 2;
@@ -307,7 +309,7 @@ impl Machine {
     fn update(&self) {
         // Whatever the slot is, all devices are updated. But the answer waits only for the I/O
         // of this one, which does not exist.
-        self.finish(Some(ConfigChange::UpdatePci(Some(0))));
+        self.finish(Some(ConfigChange::UpdatePci(Some(0.into()))));
     }
 
     /// Ends the VM. Returns after all devices are gone.

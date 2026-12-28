@@ -29,6 +29,7 @@ use crate::ending::Ending;
 pub use crate::host_work::WaitCause;
 use crate::host_work::{FailureKind, HostWork, PausingDisks, ReportedFailures, UnfinishedIo, Wake};
 use crate::machine::PauseReasons;
+use crate::pci::PciSlot;
 use crate::pci::{PciNotSaved, PciState, RestoredBus};
 use crate::pci_layout::UpdateError;
 use crate::restore::Restored;
@@ -367,7 +368,7 @@ pub enum Event {
     /// once a minute applies.
     IoNotFinished {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
     },
     /// The next VM should have started 30 seconds ago, and cannot, because a save that the reset
     /// has canceled still uses the RAM of the last one. The disk probably does not answer. The
@@ -383,7 +384,7 @@ pub enum Event {
     /// the next VM could not be created.
     DeviceFailed {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
         /// What happened.
         error: String,
     },
@@ -394,7 +395,7 @@ pub enum Event {
     /// [`Self::Failed`].
     DiskError {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
         /// What the host said.
         error: String,
     },
@@ -407,7 +408,7 @@ pub enum Event {
     /// [`Disk::retry`](crate::virtio::Disk::retry) can still return true.
     DiskWaits {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
         /// Why the disk waits.
         cause: WaitCause,
         /// What the host said.
@@ -566,10 +567,10 @@ pub(crate) struct Limits {
     /// When [`Event::BarFailed`] was last sent.
     failed_event: BTreeMap<BarId, Instant>,
     /// When [`Event::IoNotFinished`] was last sent for each slot.
-    io_event: BTreeMap<u8, Instant>,
+    io_event: BTreeMap<PciSlot, Instant>,
     /// When [`Event::DeviceFailed`], [`Event::DiskError`] and [`Event::DiskWaits`] were last
     /// sent for each slot.
-    device_event: BTreeMap<(u8, FailureKind), Instant>,
+    device_event: BTreeMap<(PciSlot, FailureKind), Instant>,
     /// Whether [`Event::BarsNotAssigned`] was sent.
     bars_event: bool,
     /// The BARs of that event that have not responded since then.
@@ -709,7 +710,7 @@ impl Limits {
     }
 
     /// Reports I/O that keeps the next VM from starting, however often that happens.
-    pub(crate) fn report_unfinished_io(&mut self, slots: &[u8]) {
+    pub(crate) fn report_unfinished_io(&mut self, slots: &[PciSlot]) {
         let now = Instant::now();
         for &slot in slots {
             self.io_event.insert(slot, now);
@@ -837,7 +838,7 @@ impl Limits {
     }
 
     /// When the next event of this kind is allowed for this slot, unless there was none.
-    fn device_event_time(&self, key: (u8, FailureKind)) -> Option<Instant> {
+    fn device_event_time(&self, key: (PciSlot, FailureKind)) -> Option<Instant> {
         let last = self.device_event.get(&key);
         last.map(|&last| last + EVENT_INTERVAL)
     }
@@ -863,7 +864,7 @@ struct Waiting {
     /// The answer has to wait for the I/O of the function in this slot, whichever request
     /// began that. Registers are read when any request arrives, so it can have been the
     /// request of another vCPU.
-    slot: Option<u8>,
+    slot: Option<PciSlot>,
     reply: Reply,
 }
 
@@ -1291,7 +1292,8 @@ impl Control {
             }
         }
         let io = &self.io;
-        let blocks = |io: &Io, slot: Option<u8>| slot.is_none_or(|s| s == io.unfinished.slot);
+        let blocks =
+            |io: &Io, slot: Option<PciSlot>| slot.is_none_or(|slot| slot == io.unfinished.slot);
         let ready = |w: &mut Waiting| w.until.is_none() && !io.iter().any(|io| blocks(io, w.slot));
         for waiting in self.waiting.extract_if(.., ready) {
             // Nobody waits for the answer if the VM is ending.
@@ -1304,7 +1306,7 @@ impl Control {
     }
 
     /// When to report that this I/O, or another change on the host, takes too long.
-    fn io_event_time(&self, slot: u8, since: Instant) -> Instant {
+    fn io_event_time(&self, slot: PciSlot, since: Instant) -> Instant {
         let time = since + self.io_timeout;
         let last = self.limits.io_event.get(&slot);
         last.map_or(time, |&last| time.max(last + EVENT_INTERVAL))
@@ -1787,7 +1789,7 @@ mod tests {
             control
                 .limits
                 .device_event
-                .insert((slot, FailureKind::Device), last);
+                .insert((slot.into(), FailureKind::Device), last);
         }
         spawn(move || control.run());
         let [first, second] = functions.each_ref().map(|f| f.failures.get().unwrap());
@@ -1803,7 +1805,7 @@ mod tests {
         let (slot, error, time) = events.recv_timeout(TIMEOUT).unwrap();
         assert!(time >= next);
         if in_time {
-            assert_eq!((slot, &*error), (2, "three"));
+            assert_eq!((slot, &*error), (2.into(), "three"));
             assert_eq!(update(), Outcome::Done);
             assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
         }
@@ -1818,7 +1820,7 @@ mod tests {
         control.on_event(move |event| sender.send(event).unwrap());
         let [first, second, third] = functions.each_ref().map(|f| f.failures.get().unwrap());
         // The limit does not allow these yet. One device recovers in the meantime.
-        for (slot, failures) in [(2, second), (3, third)] {
+        for (slot, failures) in [(2.into(), second), (3.into(), third)] {
             let key = (slot, FailureKind::Device);
             control.limits.device_event.insert(key, Instant::now());
             failures.report(slot.to_string());
@@ -1833,11 +1835,11 @@ mod tests {
         first.report("1".into());
         assert_eq!(control.run(), ControlEnd::PoweredOff);
         let events: Vec<_> = events.try_iter().collect();
-        let failed = |slot: u8| Event::DeviceFailed {
+        let failed = |slot: PciSlot| Event::DeviceFailed {
             slot,
             error: slot.to_string(),
         };
-        assert_eq!(events, [failed(1), failed(2)]);
+        assert_eq!(events, [failed(1.into()), failed(2.into())]);
     }
 
     /// The control thread handles the reset before it knows about the failure.
@@ -1855,7 +1857,7 @@ mod tests {
         assert_eq!(end, ControlEnd::ResetRequested);
         limits.reset(ResetReason::Guest, 1);
         let failed = Event::DeviceFailed {
-            slot: 1,
+            slot: 1.into(),
             error: "broken".into(),
         };
         let events: Vec<_> = events.try_iter().collect();
@@ -2010,9 +2012,9 @@ mod tests {
         let ended = spawn(move || control.run());
         let one = &functions[0];
         one.busy.store(true, Ordering::SeqCst);
-        let change = one.write(COMMAND, &BUS_MASTER).unwrap().asked_by(1);
+        let change = one.write(COMMAND, &BUS_MASTER).unwrap().asked_by(1.into());
         assert_eq!(handle.request(change), Outcome::Done);
-        let change = one.write(COMMAND, &[0]).unwrap().asked_by(1);
+        let change = one.write(COMMAND, &[0]).unwrap().asked_by(1.into());
         (functions, handle, change, ended)
     }
 
@@ -2023,7 +2025,7 @@ mod tests {
         wait_until(|| !one.in_flight.lock().unwrap().is_empty());
         // Other devices can change in the meantime, and only this one is waited for.
         assert_eq!(two.set_address(A), None);
-        let change = two.write(COMMAND, &ENABLED).unwrap().asked_by(2);
+        let change = two.write(COMMAND, &ENABLED).unwrap().asked_by(2.into());
         let other = send(&handle, change);
         assert_eq!(other.recv_timeout(TIMEOUT), Ok(Outcome::Done));
         // A pause does not end the wait, because the I/O can still write to RAM.
@@ -2036,7 +2038,7 @@ mod tests {
         // The wait is over for good.
         one.busy.store(false, Ordering::SeqCst);
         for command in [BUS_MASTER, [0]] {
-            let change = one.write(COMMAND, &command).unwrap().asked_by(1);
+            let change = one.write(COMMAND, &command).unwrap().asked_by(1.into());
             let request = send(&handle, change);
             assert_eq!(request.recv_timeout(TIMEOUT), Ok(Outcome::Done));
         }
@@ -2047,7 +2049,7 @@ mod tests {
     #[test]
     fn the_right_request_waits_for_io_whoever_began_the_wait() {
         let ([one, two], handle, off, _) = busy_bus_master();
-        let change = two.write(COMMAND, &BUS_MASTER).unwrap().asked_by(2);
+        let change = two.write(COMMAND, &BUS_MASTER).unwrap().asked_by(2.into());
         let other = send(&handle, change);
         assert_eq!(other.recv_timeout(TIMEOUT), Ok(Outcome::Done));
         assert_eq!(
@@ -2097,7 +2099,7 @@ mod tests {
             control.io.last().unwrap().since
         };
         let start = stop(&mut control);
-        let event = Event::IoNotFinished { slot: 1 };
+        let event = Event::IoNotFinished { slot: 1.into() };
         let ms = Duration::from_millis(1);
         assert_eq!(control.next_deadline(), Some(start + IO_TIMEOUT));
         control.report_io(start + IO_TIMEOUT - ms);
@@ -2131,7 +2133,7 @@ mod tests {
         let (sender, events) = mpsc::channel();
         control.on_event(move |event| sender.send(event).unwrap());
         let reporter = function.failures.get().unwrap();
-        let event = Event::IoNotFinished { slot: 1 };
+        let event = Event::IoNotFinished { slot: 1.into() };
         let ms = Duration::from_millis(1);
 
         // One that ends in time is no event.
@@ -2174,7 +2176,7 @@ mod tests {
             let (_bus, handle, mut control) = control([Arc::clone(&function) as _]);
             let (sender, events) = mpsc::channel();
             control.on_event(move |event| sender.send(event).unwrap());
-            let event = Event::IoNotFinished { slot: 1 };
+            let event = Event::IoNotFinished { slot: 1.into() };
             let change = function.failures.get().unwrap().begin_change();
             let since = control.next_deadline().unwrap() - IO_TIMEOUT;
             if !late {
@@ -2192,7 +2194,7 @@ mod tests {
                 });
                 io
             };
-            let io = wait(&mut control, 1);
+            let io = wait(&mut control, 1.into());
             // If `late`, the control thread sees both at the same time.
             let end = reset + IO_TIMEOUT + EVENT_INTERVAL;
             control.report_io(end);
@@ -2201,9 +2203,12 @@ mod tests {
             assert!(events.try_recv().is_err());
             assert_eq!(control.next_deadline(), None);
             // The other devices have nothing to do with it.
-            let other = wait(&mut control, 2);
+            let other = wait(&mut control, 2.into());
             control.report_io(end + EVENT_INTERVAL);
-            assert_eq!(events.try_recv(), Ok(Event::IoNotFinished { slot: 2 }));
+            assert_eq!(
+                events.try_recv(),
+                Ok(Event::IoNotFinished { slot: 2.into() })
+            );
             other.complete();
 
             // After the reset, the next change is another one.
@@ -2212,7 +2217,7 @@ mod tests {
             control.answer_requests(end);
             assert!(control.io.is_empty());
             let change = function.failures.get().unwrap().begin_change();
-            let io = wait(&mut control, 1);
+            let io = wait(&mut control, 1.into());
             let next = control.next_deadline().unwrap();
             control.report_io(next - ms);
             assert!(events.try_recv().is_err());
@@ -2226,7 +2231,7 @@ mod tests {
             io.complete();
             control.answer_requests(end);
             assert!(control.io.is_empty());
-            let _io = wait(&mut control, 1);
+            let _io = wait(&mut control, 1.into());
             let next = control.next_deadline().unwrap();
             control.report_io(next - ms);
             assert!(events.try_recv().is_err());
@@ -2247,7 +2252,10 @@ mod tests {
         let (sender, events) = mpsc::channel();
         control.on_event(move |event| sender.send(event).unwrap());
         spawn(move || control.run());
-        let hidden = Event::BarHidden(BarId { slot: 1, bar: 0 });
+        let hidden = Event::BarHidden(BarId {
+            slot: 1.into(),
+            bar: 0,
+        });
         assert_eq!(events.recv_timeout(TIMEOUT), Ok(hidden));
     }
 
@@ -2397,7 +2405,7 @@ mod tests {
         let change = one.write(COMMAND, &[0b110]).unwrap();
         handle.request(change);
         let (event, time) = events.recv_timeout(TIMEOUT).unwrap();
-        assert_eq!(event, Event::BarHidden(id(2)));
+        assert_eq!(event, Event::BarHidden(id(2.into())));
         let after = time - hidden_at;
         assert!(after >= HIDDEN_BAR_DELAY, "{after:?}");
         assert!(events.recv_timeout(HIDDEN_BAR_DELAY + WATCH).is_err());
@@ -2408,7 +2416,7 @@ mod tests {
         assert_eq!(handle.request(change.unwrap()), Outcome::Terminated);
         assert_eq!(ended.recv_timeout(TIMEOUT), Ok(ControlEnd::BarNotRemoved));
         let (event, _) = events.recv_timeout(TIMEOUT).unwrap();
-        assert!(matches!(event, Event::BarNotRemoved { bar, .. } if bar == id(1)));
+        assert!(matches!(event, Event::BarNotRemoved { bar, .. } if bar == id(1.into())));
         assert_eq!(read(&bus, C), 0xff);
         true
     }
@@ -2426,7 +2434,10 @@ mod tests {
             function.write(COMMAND, &ENABLED);
         }
         control.update_pci().unwrap();
-        let hidden = Event::BarHidden(BarId { slot: 2, bar: 0 });
+        let hidden = Event::BarHidden(BarId {
+            slot: 2.into(),
+            bar: 0,
+        });
         let deadline = control.next_deadline();
         assert!(deadline.is_some());
         control.update_pci().unwrap();
@@ -2527,7 +2538,13 @@ mod tests {
                 control.on_event(move |event| sender.send(event).unwrap());
                 control.check_bars();
                 let found = events.try_iter().map(bars_of).collect::<Vec<_>>();
-                let expected = vec![(BarId { slot: 1, bar: 3 }, size)];
+                let expected = vec![(
+                    BarId {
+                        slot: 1.into(),
+                        bar: 3,
+                    },
+                    size,
+                )];
                 let expected = if is_good { vec![] } else { vec![expected] };
                 assert_eq!(found, expected, "{kind:?} at {address:#x}");
             }
@@ -2567,7 +2584,15 @@ mod tests {
         let before = control.pci_state().unwrap();
         control.check_bars();
         let expected = [(2, 2, size), (1, 0, SIZE.into()), (3, 0, SIZE.into())];
-        let expected = expected.map(|(slot, bar, size)| (BarId { slot, bar }, size));
+        let expected = expected.map(|(slot, bar, size)| {
+            (
+                BarId {
+                    slot: slot.into(),
+                    bar,
+                },
+                size,
+            )
+        });
         assert_eq!(bars_of(events.try_recv().unwrap()), expected);
         assert_eq!(control.pci_state().unwrap(), before);
         assert_eq!(read(&bus, A), 4);
@@ -2600,14 +2625,14 @@ mod tests {
         }
         known.write(COMMAND, &ENABLED);
         late(&mut control);
-        assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(3))));
+        assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(3.into()))));
 
         pending.write(COMMAND, &ENABLED);
         control.update_pci().unwrap();
         assert!(control.next_deadline().is_some());
         control.check_bars();
         let bars = bars_of(events.try_recv().unwrap());
-        assert_eq!(bars, [1, 2].map(|slot| (id(slot), SIZE.into())));
+        assert_eq!(bars, [1, 2].map(|slot| (id(slot.into()), SIZE.into())));
         assert_eq!(control.next_deadline(), None);
         // The guest enables it, or turns it off and on.
         disabled.write(COMMAND, &ENABLED);
@@ -2622,7 +2647,7 @@ mod tests {
         assert!(events.try_recv().is_err());
         disabled.set_address(BAD);
         late(&mut control);
-        assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(1))));
+        assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(1.into()))));
     }
 
     /// Two devices in a VM of a process with these limits.
@@ -2665,7 +2690,7 @@ mod tests {
             control.check_bars();
             if boot == 0 {
                 let bars = bars_of(events.try_recv().unwrap());
-                assert_eq!(bars, [(id(1), SIZE.into())]);
+                assert_eq!(bars, [(id(1.into()), SIZE.into())]);
             }
             for command in [[0], ENABLED] {
                 reported.write(COMMAND, &command);
@@ -2673,7 +2698,7 @@ mod tests {
             }
             control.report_hidden(Instant::now() + EVENT_INTERVAL * 2);
             if boot == 1 {
-                assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(2))));
+                assert_eq!(events.try_recv(), Ok(Event::BarHidden(id(2.into()))));
             }
             assert!(events.try_recv().is_err());
             limits = control.into_limits();
@@ -2703,7 +2728,10 @@ mod tests {
         }
         control.update_pci().unwrap();
         control.report_hidden(Instant::now() + EVENT_INTERVAL * 2);
-        let hidden = Event::BarHidden(BarId { slot: 1, bar: 0 });
+        let hidden = Event::BarHidden(BarId {
+            slot: 1.into(),
+            bar: 0,
+        });
         assert_eq!(events.try_recv(), Ok(hidden));
         assert!(events.try_recv().is_err());
     }
@@ -2829,7 +2857,7 @@ mod tests {
         *function.operations.lock().unwrap() = Err(0);
         enable(&function, A, &handle);
         let event = events.try_recv().unwrap();
-        assert!(matches!(event, Event::BarFailed { bar, .. } if bar.slot == 1));
+        assert!(matches!(event, Event::BarFailed { bar, .. } if bar.slot == 1.into()));
         assert_eq!(read(&bus, A), 0xff);
         // The guest and the VM go on.
         *function.operations.lock().unwrap() = Ok(0);
@@ -2856,11 +2884,11 @@ mod tests {
         let on_event = move |boot, event| sender.send((boot, event)).unwrap();
         let mut limits = Limits::new(Box::new(on_event));
         limits.reset(ResetReason::Operator, 1);
-        limits.report_unfinished_io(&[5]);
+        limits.report_unfinished_io(&[5.into()]);
         limits.report_unfinished_save();
         let expected = [
             (1, Event::Reset(ResetReason::Operator)),
-            (0, Event::IoNotFinished { slot: 5 }),
+            (0, Event::IoNotFinished { slot: 5.into() }),
             (0, Event::SaveNotFinished),
         ];
         assert_eq!(events.try_iter().collect::<Vec<_>>(), expected);

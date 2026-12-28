@@ -403,7 +403,11 @@ impl Machine {
 }
 
 fn placement(state: &PciState, slot: u8, bar: usize) -> BarPlacement {
-    let function = state.functions.iter().find(|f| f.slot == slot).unwrap();
+    let function = state
+        .functions
+        .iter()
+        .find(|f| f.slot == slot.into())
+        .unwrap();
     function.bars[bar].unwrap().placement
 }
 
@@ -471,7 +475,10 @@ fn a_refused_bar_stays_away_and_is_reported_again() {
     control.on_event(move |event| sender.send(event).unwrap());
     let _new = new.run(control);
     let event = events.recv_timeout(TIMEOUT).unwrap();
-    let id = BarId { slot: 1, bar: 0 };
+    let id = BarId {
+        slot: 1.into(),
+        bar: 0,
+    };
     assert!(
         matches!(event, Event::BarFailed { bar, .. } if bar == id),
         "{event:?}"
@@ -703,9 +710,9 @@ fn a_placement_that_does_not_follow_from_the_registers_is_refused() {
             let expected = match (now, other) {
                 (Hidden, Failed) | (Failed, Visible) => Ok(()),
                 // Two at the same place. The first slot has priority.
-                (Hidden, Visible) => Err(PciNotRestored::Placement(id(31))),
-                (Visible, Hidden | Failed) => Err(PciNotRestored::Placement(id(1))),
-                _ => Err(PciNotRestored::Placement(id(slot))),
+                (Hidden, Visible) => Err(PciNotRestored::Placement(id(31.into()))),
+                (Visible, Hidden | Failed) => Err(PciNotRestored::Placement(id(1.into()))),
+                _ => Err(PciNotRestored::Placement(id(slot.into()))),
             };
             assert_eq!(result, expected, "{now:?} {other:?}");
         }
@@ -713,16 +720,25 @@ fn a_placement_that_does_not_follow_from_the_registers_is_refused() {
     // The registers say something else.
     let mut state = good.clone();
     set(&mut state, 1, bar(0), &(LOW + 0x1000).to_le_bytes());
-    assert_eq!(restore_error(&state), PciNotRestored::Placement(id(1)));
+    assert_eq!(
+        restore_error(&state),
+        PciNotRestored::Placement(id(1.into()))
+    );
     let mut state = good.clone();
     set(&mut state, 3, COMMAND, &[0]);
-    assert_eq!(restore_error(&state), PciNotRestored::Placement(id(31)));
+    assert_eq!(
+        restore_error(&state),
+        PciNotRestored::Placement(id(31.into()))
+    );
     // The end of this BAR is after the last address.
     let mut state = good;
     set(&mut state, 2, bar(0), &0xffff_e00c_u32.to_le_bytes());
     set(&mut state, 2, bar(1), &[0xff; 4]);
     state.functions[2].bars[0].as_mut().unwrap().placement = Visible;
-    assert_eq!(restore_error(&state), PciNotRestored::Placement(id(2)));
+    assert_eq!(
+        restore_error(&state),
+        PciNotRestored::Placement(id(2.into()))
+    );
 }
 
 #[test]
@@ -734,7 +750,7 @@ fn another_list_of_devices_is_refused() {
         restore_error(&state)
     };
     let other = |item, saved, device| PciNotRestored::OtherDevice {
-        slot: 1,
+        slot: 1.into(),
         item,
         saved,
         device,
@@ -743,24 +759,24 @@ fn another_list_of_devices_is_refused() {
     let size = 0x100;
     type Change<'a> = &'a dyn Fn(&mut PciState);
     let cases: [(PciNotRestored, Change); _] = [
-        (PciNotRestored::ExtraDevice { slot: 2 }, &|s| {
+        (PciNotRestored::ExtraDevice { slot: 2.into() }, &|s| {
             s.functions.remove(2);
         }),
-        (PciNotRestored::ExtraDevice { slot: 0 }, &|s| {
+        (PciNotRestored::ExtraDevice { slot: 0.into() }, &|s| {
             s.functions.clear();
         }),
-        (PciNotRestored::MissingDevice { slot: 7 }, &|s| {
+        (PciNotRestored::MissingDevice { slot: 7.into() }, &|s| {
             let mut new = s.functions[2].clone();
-            new.slot = 7;
+            new.slot = 7.into();
             s.functions.insert(3, new);
         }),
-        (PciNotRestored::MissingDevice { slot: 255 }, &|s| {
+        (PciNotRestored::MissingDevice { slot: 255.into() }, &|s| {
             let mut new = s.functions[2].clone();
-            new.slot = 255;
+            new.slot = 255.into();
             s.functions.push(new);
         }),
         (PciNotRestored::Order, &|s| s.functions.swap(1, 2)),
-        (PciNotRestored::Order, &|s| s.functions[2].slot = 1),
+        (PciNotRestored::Order, &|s| s.functions[2].slot = 1.into()),
         (PciNotRestored::ResetControl(4), &|s| s.reset_control = 4),
         (other(DeviceItem::Vendor, 0x1235, 0x1234), &|s| {
             set(s, 1, 0, &[0x35]);
@@ -778,12 +794,18 @@ fn another_list_of_devices_is_refused() {
                 bar
             });
         }),
-        (PciNotRestored::Placement(BarId { slot: 1, bar: 4 }), &|s| {
-            s.functions[1].bars[4] = s.functions[1].bars[0].map(|mut bar| {
-                bar.size = 0;
-                bar
-            });
-        }),
+        (
+            PciNotRestored::Placement(BarId {
+                slot: 1.into(),
+                bar: 4,
+            }),
+            &|s| {
+                s.functions[1].bars[4] = s.functions[1].bars[0].map(|mut bar| {
+                    bar.size = 0;
+                    bar
+                });
+            },
+        ),
         (other(DeviceItem::ConfigSpaceSize, 0, size), &|s| {
             s.functions[1].registers.clear();
         }),
@@ -821,7 +843,7 @@ fn another_list_of_devices_is_refused() {
         .into_iter();
     let parts = Parts::with(other.take(2));
     let error = parts.restore(&good).map(|_| ()).unwrap_err();
-    assert_eq!(error, PciNotRestored::MissingDevice { slot: 31 });
+    assert_eq!(error, PciNotRestored::MissingDevice { slot: 31.into() });
 }
 
 #[test]
@@ -834,7 +856,13 @@ fn a_host_that_refuses_a_bar_ends_the_restore() {
         panic!("{error}");
     };
     // The hidden and the refused one are not tried.
-    assert_eq!(bar, BarId { slot: 31, bar: 0 });
+    assert_eq!(
+        bar,
+        BarId {
+            slot: 31.into(),
+            bar: 0
+        }
+    );
 }
 
 /// The first work after a restore can already show that a device is broken.
@@ -847,7 +875,8 @@ fn a_failure_right_after_the_restore_is_reported() {
     let (sender, events) = mpsc::channel();
     control.on_event(move |event| sender.send(event).unwrap());
     let _machine = machine.run(control);
-    let is_failure = |event: &Event| matches!(event, Event::DeviceFailed { slot: 2, .. });
+    let is_failure =
+        |event: &Event| matches!(event, Event::DeviceFailed { slot, .. } if *slot == 2.into());
     while !is_failure(&events.recv_timeout(TIMEOUT).unwrap()) {}
 }
 
@@ -909,7 +938,7 @@ fn no_device_works_if_the_restore_fails() {
         let restored = parts.root.restore(&map(), &state).unwrap();
         let error = restored.attach(parts.editor).unwrap_err();
         let expected = BarId {
-            slot: parts.functions[index].slot,
+            slot: parts.functions[index].slot.into(),
             bar: refused,
         };
         assert!(
@@ -931,7 +960,13 @@ fn no_device_works_if_the_restore_fails() {
     let restored = parts.root.restore(&map(), &state).unwrap();
     let smaller = AddressMap::direct_boot(2 << 20, 40).unwrap();
     let error = restored.attach(DeviceBus::new(smaller).1).unwrap_err();
-    assert_eq!(error, PciNotRestored::Placement(BarId { slot: 2, bar: 0 }));
+    assert_eq!(
+        error,
+        PciNotRestored::Placement(BarId {
+            slot: 2.into(),
+            bar: 0
+        })
+    );
     for function in &parts.functions {
         assert_eq!(*function.calls.lock().unwrap(), []);
     }
@@ -954,7 +989,10 @@ fn the_bus_needs_the_layout_that_was_checked() {
     let error = restored
         .attach(DeviceBus::new(smaller.clone()).1)
         .unwrap_err();
-    let bar = BarId { slot: 2, bar: 0 };
+    let bar = BarId {
+        slot: 2.into(),
+        bar: 0,
+    };
     assert_eq!(error, PciNotRestored::Placement(bar));
     let error = Parts::new().root.restore(&smaller, &state).unwrap_err();
     assert_eq!(error, PciNotRestored::Placement(bar));
@@ -974,7 +1012,7 @@ fn a_state_that_cannot_be_restored_is_not_taken() {
     for (offset, on, off) in [(4, 0b010, 0), (4, 0b100, 0)] {
         let change = function.config_write(offset, &[on]);
         assert_eq!(handle.pci_state(), Err(PciNotSaved::Changing));
-        machine.apply(change.map(|_| ConfigChange::UpdatePci(Some(1))));
+        machine.apply(change.map(|_| ConfigChange::UpdatePci(Some(1.into()))));
         assert!(handle.pci_state().is_ok());
         let _ = function.config_write(offset, &[off]);
         let _ = function.config_write(offset, &[on]);
@@ -984,9 +1022,9 @@ fn a_state_that_cannot_be_restored_is_not_taken() {
             changed,
             "a stop that nobody has seen"
         );
-        machine.apply(Some(ConfigChange::UpdatePci(Some(1))));
+        machine.apply(Some(ConfigChange::UpdatePci(Some(1.into()))));
         let _ = function.config_write(offset, &[off]);
-        machine.apply(Some(ConfigChange::UpdatePci(Some(1))));
+        machine.apply(Some(ConfigChange::UpdatePci(Some(1.into()))));
     }
     machine.step(Address(port_address(0, PCIEXBAR)));
     let change = machine.bus.port_write(DATA_PORT, &[0]);
@@ -1038,10 +1076,10 @@ fn a_device_without_support_is_named() {
     let (_handle, control) = Control::new(editor);
     assert_eq!(
         control.pci_state(),
-        Err(PciNotSaved::NotSaveable { slot: 3 })
+        Err(PciNotSaved::NotSaveable { slot: 3.into() })
     );
     let error = root().restore(&map(), &state).unwrap_err();
-    assert_eq!(error, PciNotRestored::NotSaveable { slot: 3 });
+    assert_eq!(error, PciNotRestored::NotSaveable { slot: 3.into() });
 }
 
 /// Whatever the state says, it is refused or it is what the new VM has then.
@@ -1072,7 +1110,7 @@ fn damaged_states_are_harmless() {
                     }
                 }
                 6 => match random.below(4) {
-                    0 => function.slot = any as u8 % 40,
+                    0 => function.slot = (any as u8 % 40).into(),
                     1 => function.registers.truncate(any as usize % 0x100),
                     2 => function.bars[random.below(6) as usize] = None,
                     _ => {

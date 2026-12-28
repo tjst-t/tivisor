@@ -251,7 +251,7 @@ pub fn virtio() -> VirtioState {
 /// The host bridge, and virtio devices in these slots.
 pub fn pci(slots: &[u8]) -> PciState {
     let mut functions = vec![PciFunctionState {
-        slot: 0,
+        slot: 0.into(),
         registers: vec![0x81, 0x82, 0x83],
         bars: [None; 6],
         device: DeviceState::Empty,
@@ -263,7 +263,7 @@ pub fn pci(slots: &[u8]) -> PciState {
             placement: BarPlacement::Visible,
         });
         PciFunctionState {
-            slot,
+            slot: slot.into(),
             registers: vec![0x91, 0x92],
             bars,
             device: DeviceState::Virtio(virtio()),
@@ -336,7 +336,7 @@ pub fn contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
         addresses: AddressMap::direct_boot(ram, 46).unwrap(),
         devices: slots
             .map(|slot| DeviceSlot {
-                slot,
+                slot: slot.into(),
                 kind: DeviceKind::VirtioRng,
             })
             .to_vec(),

@@ -96,7 +96,7 @@ fn the_state_is_not_taken_while_a_vcpu_waits() {
 
     // Another vCPU makes the control thread see the register before this one has asked for it.
     let change = machine.write(2, [0]).unwrap();
-    let other = send(&machine.handle, ConfigChange::UpdatePci(Some(1)));
+    let other = send(&machine.handle, ConfigChange::UpdatePci(Some(1.into())));
     all_continue(vec![other]);
     assert_eq!(machine.handle.pci_state(), Err(PciNotSaved::Changing));
     let request = send(&machine.handle, change);
@@ -156,7 +156,7 @@ fn a_second_stop_waits_for_the_first() {
     assert_eq!(machine.functions[0].write(0x3c, &[5]), None);
     all_continue(vec![send(
         &machine.handle,
-        ConfigChange::UpdatePci(Some(2)),
+        ConfigChange::UpdatePci(Some(2.into())),
     )]);
     machine.finish(1, 0);
     all_continue(requests);
@@ -176,7 +176,7 @@ fn a_vcpu_waits_for_all_io_of_its_device() {
             // A request that changes nothing shows that the last one was handled.
             all_continue(vec![send(
                 &machine.handle,
-                ConfigChange::UpdatePci(Some(2)),
+                ConfigChange::UpdatePci(Some(2.into())),
             )]);
         }
         all_wait(&requests);
@@ -222,7 +222,7 @@ fn slow_io_of_each_device_is_reported_once() {
         // The time until the next event of the same device is longer than this.
         const { assert!(EVENT_INTERVAL.as_secs() > TIMEOUT.as_secs()) };
         let event = events.recv_timeout(TIMEOUT);
-        assert_eq!(event, Ok(Event::IoNotFinished { slot }));
+        assert_eq!(event, Ok(Event::IoNotFinished { slot: slot.into() }));
     }
     all_wait(&requests);
     assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));

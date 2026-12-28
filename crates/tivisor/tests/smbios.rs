@@ -182,7 +182,7 @@ fn config(with_firmware: bool, vcpus: u32, ram: u64, identity: &SystemIdentity) 
     let initramfs = cpio("init", &elf(show_files()));
     let boot = if with_firmware {
         let mut firmware = Firmware::new(firmware());
-        firmware.boot_order = vec![2];
+        firmware.boot_order = vec![2.into()];
         BootSource::Firmware(firmware)
     } else {
         let mut kernel = Kernel::new(kernel());

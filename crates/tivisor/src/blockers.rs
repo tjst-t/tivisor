@@ -12,6 +12,7 @@
 use std::time::{Duration, Instant};
 
 use crate::machine::VmState;
+use crate::pci::PciSlot;
 
 /// How long the I/O of a device can take before it counts as [`Code::IoNotFinished`], unless the
 /// caller has a shorter limit. This is the time that a save waits for the devices (D-37).
@@ -264,7 +265,7 @@ pub struct Blocker {
     /// The reason. It also tells the kind, the operations and the remedies.
     pub code: Code,
     /// The PCI slot of the device. `None` if this is about the whole VM.
-    pub slot: Option<u8>,
+    pub slot: Option<PciSlot>,
     /// When this began. For [`Code::IoNotFinished`], this is when the oldest I/O began, or when it
     /// could last have gone back to its queue. `None` if it is not known, or if it was so from the
     /// start.
@@ -289,7 +290,7 @@ pub(crate) struct Facts {
 /// What the rules need to know about a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeviceFacts {
-    pub(crate) slot: u8,
+    pub(crate) slot: PciSlot,
     pub(crate) is_saveable: bool,
     /// When its oldest I/O began, or could last have gone back to its queue.
     pub(crate) oldest_io: Option<Instant>,
@@ -356,7 +357,7 @@ mod tests {
         }
     }
 
-    fn device(slot: u8, oldest_io: Option<Instant>) -> DeviceFacts {
+    fn device(slot: PciSlot, oldest_io: Option<Instant>) -> DeviceFacts {
         DeviceFacts {
             slot,
             is_saveable: true,
@@ -365,7 +366,7 @@ mod tests {
         }
     }
 
-    fn blocker(code: Code, slot: Option<u8>, since: Option<Instant>) -> Blocker {
+    fn blocker(code: Code, slot: Option<PciSlot>, since: Option<Instant>) -> Blocker {
         Blocker { code, slot, since }
     }
 
@@ -460,8 +461,8 @@ mod tests {
     fn io_is_a_reason_only_after_the_limit() {
         let since = Instant::now();
         let mut facts = facts(VmState::Running);
-        facts.devices = vec![device(2, None), device(3, Some(since))];
-        let late = [blocker(Code::IoNotFinished, Some(3), Some(since))];
+        facts.devices = vec![device(2.into(), None), device(3.into(), Some(since))];
+        let late = [blocker(Code::IoNotFinished, Some(3.into()), Some(since))];
         for limit in [IO_LIMIT, Duration::ZERO] {
             assert_eq!(facts.blockers(limit, since + limit), []);
             assert_eq!(facts.blockers(limit, since + limit + MOMENT), late);
@@ -481,9 +482,9 @@ mod tests {
     fn a_device_without_a_state_is_a_reason() {
         let now = Instant::now();
         let mut facts = facts(VmState::Running);
-        facts.devices = vec![device(2, None), device(3, None)];
+        facts.devices = vec![device(2.into(), None), device(3.into(), None)];
         facts.devices[1].is_saveable = false;
-        let reason = blocker(Code::DeviceStateNotSaveable, Some(3), None);
+        let reason = blocker(Code::DeviceStateNotSaveable, Some(3.into()), None);
         assert_eq!(facts.blockers(IO_LIMIT, now), [reason]);
         facts.devices.pop();
         assert_eq!(facts.blockers(IO_LIMIT, now), []);
@@ -493,10 +494,10 @@ mod tests {
     fn failed_io_that_a_device_keeps_is_a_reason() {
         let since = Instant::now();
         let mut facts = facts(VmState::Running);
-        facts.devices = vec![device(2, None), device(3, None)];
+        facts.devices = vec![device(2.into(), None), device(3.into(), None)];
         facts.devices[1].failed_io = Some(since);
         // At once, because it does not end without the operator.
-        let reason = blocker(Code::FailedIoHeld, Some(3), Some(since));
+        let reason = blocker(Code::FailedIoHeld, Some(3.into()), Some(since));
         assert_eq!(facts.blockers(IO_LIMIT, since), [reason]);
         facts.devices[1].failed_io = None;
         assert_eq!(facts.blockers(IO_LIMIT, since), []);
@@ -509,7 +510,7 @@ mod tests {
         let mut facts = facts(VmState::Failed);
         facts.busy_since = Some(since);
         facts.tsc_is_unknown = true;
-        facts.devices = vec![device(2, Some(since)), device(5, Some(since))];
+        facts.devices = vec![device(2.into(), Some(since)), device(5.into(), Some(since))];
         facts.devices[0].is_saveable = false;
         facts.devices[0].failed_io = Some(since);
         assert_eq!(
@@ -518,10 +519,10 @@ mod tests {
                 blocker(Code::VmFailed, None, None),
                 blocker(Code::Busy, None, Some(since)),
                 blocker(Code::TscFrequencyUnknown, None, None),
-                blocker(Code::IoNotFinished, Some(2), Some(since)),
-                blocker(Code::FailedIoHeld, Some(2), Some(since)),
-                blocker(Code::DeviceStateNotSaveable, Some(2), None),
-                blocker(Code::IoNotFinished, Some(5), Some(since)),
+                blocker(Code::IoNotFinished, Some(2.into()), Some(since)),
+                blocker(Code::FailedIoHeld, Some(2.into()), Some(since)),
+                blocker(Code::DeviceStateNotSaveable, Some(2.into()), None),
+                blocker(Code::IoNotFinished, Some(5.into()), Some(since)),
             ]
         );
         // After the end, there is nothing left to save.

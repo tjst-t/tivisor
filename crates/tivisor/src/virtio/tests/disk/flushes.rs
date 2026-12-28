@@ -53,7 +53,7 @@ fn nothing_is_durable_after_a_failed_flush() {
     check(&second);
     let event = second.next_event();
     let expected = Event::DiskError {
-        slot: SLOT,
+        slot: SLOT.into(),
         error: format!("{LOST}{error}"),
     };
     assert_eq!(event, expected);
@@ -294,7 +294,7 @@ fn a_write_that_cannot_be_durable_is_reported() {
         assert_eq!(driver.result(), (IO_ERROR, 1));
         let event = machine.next_event();
         assert!(
-            matches!(&event, Event::DiskError { slot: SLOT, error } if error.starts_with(text)),
+            matches!(&event, Event::DiskError { slot: PCI_SLOT, error } if error.starts_with(text)),
             "{event:?}"
         );
     }
@@ -322,7 +322,7 @@ fn unfinished(result: Result<(), NotFlushed>) -> Instant {
     match result {
         Err(NotFlushed::NotStopped(NotStopped::Unfinished(list))) => {
             assert_eq!(list.len(), 1);
-            assert_eq!(list[0].slot, SLOT);
+            assert_eq!(list[0].slot, SLOT.into());
             list[0].since.unwrap()
         }
         other => panic!("{other:?}"),
@@ -414,14 +414,14 @@ fn a_failed_flush_for_a_save_is_a_failed_flush() {
     let error = io::Error::from_raw_os_error(libc::EIO).to_string();
     let stopped = devices.stop(TIMEOUT).unwrap();
     let failure = NotFlushed::Failed {
-        slot: SLOT + 1,
+        slot: (SLOT + 1).into(),
         error: error.clone(),
     };
     assert_eq!(flush(&stopped, TIMEOUT), Err(failure));
     assert_eq!(disks[1].flush_error(), Some(&*error));
     drop(stopped);
     let event = Event::DiskError {
-        slot: SLOT + 1,
+        slot: (SLOT + 1).into(),
         error: format!("cannot flush the disk: {error}"),
     };
     assert_eq!(machine.next_event(), event);
@@ -661,7 +661,7 @@ fn all_requests_that_wait_for_a_flush_go_back() {
                 "reset" => machine.first().reset(),
                 "bus master" => machine.first().config_write(COMMAND, MEMORY),
                 _ => {
-                    let io = work.wait_for_io(SLOT);
+                    let io = work.wait_for_io(SLOT.into());
                     device.vm_ended(&mut work.operations, io);
                 }
             }
@@ -735,7 +735,7 @@ fn a_request_goes_back_if_it_is_later_than_the_others() {
             "reset" => machine.first().reset(),
             "bus master" => machine.first().config_write(COMMAND, MEMORY),
             _ => {
-                let io = work.wait_for_io(SLOT);
+                let io = work.wait_for_io(SLOT.into());
                 device.vm_ended(&mut work.operations, io);
             }
         }
@@ -755,7 +755,7 @@ fn the_end_of_the_vm_counts_a_flush_for_a_save_as_unfinished() {
     driver.send(0, FLUSH, 0, &[]);
     let mut work = HostWork::without_control();
     let device = &machine.functions[0];
-    let io = work.wait_for_io(SLOT);
+    let io = work.wait_for_io(SLOT.into());
     // Before that, its thread would put it back itself.
     wait_until("the request", || device.waiting_for_flush_for_test() == 1);
     assert!(device.io_for_test().has_io());

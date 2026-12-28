@@ -10,6 +10,7 @@ use std::sync::Weak;
 
 use super::{Hold, Shared, State};
 use crate::control::{Control, DiskPauseStep, Event};
+use crate::pci::PciSlot;
 use crate::vcpu_threads::ThreadsHandle;
 
 /// Lets the control thread pause the VM.
@@ -30,14 +31,14 @@ pub(super) fn connect(shared: Weak<Shared>, control: &mut Control) {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FailedWrites {
     /// The disk keeps the writes, and they are lost with the VM.
-    pub waiting: Vec<u8>,
+    pub waiting: Vec<PciSlot>,
     /// The disk tries the writes again, and does not have all the results yet. Nobody knows what it
     /// has written.
-    pub unknown: Vec<u8>,
+    pub unknown: Vec<PciSlot>,
     /// The writes are lost, because the guest has reset the disk before they were repeated
     /// successfully. It can have written the same again after that, but only the guest knows this. A
     /// reset of the VM begins a new list.
-    pub dropped: Vec<u8>,
+    pub dropped: Vec<PciSlot>,
 }
 
 impl State {
@@ -47,7 +48,7 @@ impl State {
     }
 
     /// The slots of these disks, if there is a VM.
-    pub(super) fn waiting_disks(&self) -> Vec<u8> {
+    pub(super) fn waiting_disks(&self) -> Vec<PciSlot> {
         let progress = self.progress.as_ref();
         progress.map_or_else(Vec::new, |progress| progress.disks.slots())
     }

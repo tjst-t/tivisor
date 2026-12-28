@@ -54,7 +54,9 @@ pub(super) fn restore(saved: &Saved) -> Moved {
 /// The state of the disk.
 fn disk(saved: &mut Saved) -> &mut VirtioState {
     let mut functions = saved.pci.functions.iter_mut();
-    let function = functions.find(|function| function.slot == SLOT).unwrap();
+    let function = functions
+        .find(|function| function.slot == SLOT.into())
+        .unwrap();
     match &mut function.device {
         DeviceState::Virtio(state) => state,
         other => panic!("{other:?}"),
@@ -733,7 +735,10 @@ fn saved_while_running() -> Saved {
 #[track_caller]
 fn restore_error(saved: &Saved, change: impl FnOnce(&DiskState)) -> DeviceNotRestored {
     match restore_with(saved, change).map(|_| ()) {
-        Err(PciNotRestored::Device { slot: SLOT, error }) => error,
+        Err(PciNotRestored::Device {
+            slot: PCI_SLOT,
+            error,
+        }) => error,
         other => panic!("{other:?}"),
     }
 }
@@ -829,7 +834,7 @@ fn impossible_states_are_errors() {
         let mut functions = saved.pci.functions.iter();
         functions.position(|f| f.slot == slot).unwrap()
     };
-    let (bridge, disk) = (device_of(&saved, 0), device_of(&saved, SLOT));
+    let (bridge, disk) = (device_of(&saved, 0.into()), device_of(&saved, SLOT.into()));
     for (from, to) in [(bridge, disk), (disk, bridge)] {
         let mut wrong = saved.clone();
         wrong.pci.functions[to].device = saved.pci.functions[from].device.clone();
@@ -862,7 +867,7 @@ fn a_host_that_cannot_continue_a_device_ends_the_restore() {
 fn only_stopped_devices_have_a_state() {
     let (machine, state, mut devices) = two_devices();
     let error = machine.handle.pci_state();
-    assert_eq!(error, Err(PciNotSaved::NotStopped { slot: SLOT }));
+    assert_eq!(error, Err(PciNotSaved::NotStopped { slot: SLOT.into() }));
     let stopped = devices.stop(TIMEOUT).unwrap();
     assert!(machine.handle.pci_state().is_ok());
     // The control thread does not know about this reset yet.
@@ -873,7 +878,7 @@ fn only_stopped_devices_have_a_state() {
     assert!(machine.handle.pci_state().is_ok());
     state.panic_in("state");
     let error = machine.handle.pci_state();
-    assert_eq!(error, Err(PciNotSaved::Bug { slot: SLOT }));
+    assert_eq!(error, Err(PciNotSaved::Bug { slot: SLOT.into() }));
     drop(stopped);
 
     let (disk, state) = Disk::device();
@@ -881,7 +886,12 @@ fn only_stopped_devices_have_a_state() {
     let (machine, mut devices) = Machine::with_devices([rng(), disk]);
     let _stopped = devices.stop(TIMEOUT).unwrap();
     let error = machine.handle.pci_state();
-    assert_eq!(error, Err(PciNotSaved::NotSaveable { slot: SLOT + 1 }));
+    assert_eq!(
+        error,
+        Err(PciNotSaved::NotSaveable {
+            slot: (SLOT + 1).into()
+        })
+    );
 }
 
 /// Whatever the data is, the restore succeeds or returns an error, and the other device works.
@@ -963,7 +973,10 @@ fn change_randomly(state: &mut VirtioState, random: &mut Random) {
 #[track_caller]
 fn failure(machine: &Machine) -> String {
     match machine.events.lock().unwrap().recv_timeout(TIMEOUT) {
-        Ok(Event::DeviceFailed { slot: SLOT, error }) => error,
+        Ok(Event::DeviceFailed {
+            slot: PCI_SLOT,
+            error,
+        }) => error,
         other => panic!("{other:?}"),
     }
 }

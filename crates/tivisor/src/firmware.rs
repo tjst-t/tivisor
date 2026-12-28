@@ -16,7 +16,7 @@ use crate::fw_cfg::{self, FwCfg, Items};
 use crate::host::Host;
 use crate::lpc;
 use crate::machine::MachineError;
-use crate::pci::PciRoot;
+use crate::pci::{PciRoot, PciSlot};
 use crate::restore::VmNotRestored;
 use crate::saved::{FirmwareImage, FirmwareState, MAX_VCPUS};
 use crate::smbios::{self, Hardware, SystemIdentity};
@@ -46,7 +46,7 @@ pub struct Firmware {
     ///
     /// Programs that the firmware starts can only read these disks through it, so all disks should
     /// be here. If this is empty, the firmware tries all devices in an order of its own.
-    pub boot_order: Vec<u8>,
+    pub boot_order: Vec<PciSlot>,
 }
 
 impl Firmware {
@@ -62,9 +62,11 @@ impl Firmware {
     }
 
     /// Whether disks can be in all of these slots, and none of them is here twice.
-    pub(crate) fn is_possible_order(slots: &[u8]) -> bool {
-        let is_new = |(i, slot): (usize, &u8)| !slots[..i].contains(slot);
-        slots.iter().all(|slot| (1..lpc::SLOT).contains(slot))
+    pub(crate) fn is_possible_order(slots: &[PciSlot]) -> bool {
+        let is_new = |(i, slot): (usize, &PciSlot)| !slots[..i].contains(slot);
+        slots
+            .iter()
+            .all(|slot| (1..lpc::SLOT).contains(&slot.device()))
             && slots.iter().enumerate().all(is_new)
     }
 
@@ -148,7 +150,7 @@ impl AttachedFirmware {
 }
 
 /// What the firmware can read. The order of the files decides their keys, so it must stay.
-fn items(apic_ids: &[u32], hardware: &Hardware, boot_order: &[u8]) -> Items {
+fn items(apic_ids: &[u32], hardware: &Hardware, boot_order: &[PciSlot]) -> Items {
     let map = hardware.map;
     // `MAX_VCPUS` is smaller.
     let vcpus = (apic_ids.len() as u16).to_le_bytes();
@@ -172,10 +174,10 @@ fn items(apic_ids: &[u32], hardware: &Hardware, boot_order: &[u8]) -> Items {
 
 /// The list of the disks in these PCI slots, in the format of the firmware (S-W4). `HALT` says that
 /// it should not use other devices. Nothing but a zero may follow, or the firmware ignores the list.
-fn boot_order(slots: &[u8]) -> String {
+fn boot_order(slots: &[PciSlot]) -> String {
     let disks = slots
         .iter()
-        .map(|slot| format!("/pci@i0cf8/scsi@{slot:x}/disk@0,0\n"));
+        .map(|slot| format!("/pci@i0cf8/scsi@{:x}/disk@0,0\n", slot.device()));
     disks.chain(["HALT\0".into()]).collect()
 }
 

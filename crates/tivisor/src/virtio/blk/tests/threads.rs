@@ -8,6 +8,7 @@ use super::*;
 use crate::address_map::AddressMap;
 use crate::host_work::{FlushResult, HostWork};
 use crate::memory::GuestMemory;
+use crate::pci::PciSlot;
 use crate::virtio::in_flight::{EndedIo, KeepVm};
 use crate::virtio::tests::disk::{
     Call, DIRECT, FLUSH, FakeHost, IO_ERROR, OK, WRITE, options, unblock_at_the_end,
@@ -203,9 +204,11 @@ fn requests_that_have_not_begun_go_back_at_the_end() {
 }
 
 /// Asks for a flush as whoever saves the VM does.
-fn flush_for_save(device: &mut Direct) -> Receiver<(u8, FlushResult)> {
+fn flush_for_save(device: &mut Direct) -> Receiver<(PciSlot, FlushResult)> {
     let (sender, results) = channel();
-    device.blk.flush(FlushCompletion::new(7, sender, None));
+    device
+        .blk
+        .flush(FlushCompletion::new(7.into(), sender, None));
     results
 }
 
@@ -237,7 +240,7 @@ fn a_guest_does_not_wait_until_the_content_is_recorded() {
     wait_until("the guest", || count(&device.tracker) == (1, 0));
     host.unblock();
     let result = results.recv_timeout(Duration::from_secs(60));
-    assert_eq!(result.unwrap(), (7, FlushResult::Flushed));
+    assert_eq!(result.unwrap(), (7.into(), FlushResult::Flushed));
     wait_until("the thread", || device.blk.pool.busy() == 0);
 }
 
@@ -283,7 +286,7 @@ fn a_flush_for_a_save_leaves_nothing_behind() {
     assert_eq!(busy, Some(0), "the thread is not free yet");
     assert!(!has_result, "the device still has work");
     let result = results.recv_timeout(Duration::from_secs(60));
-    assert_eq!(result.unwrap(), (7, FlushResult::Flushed));
+    assert_eq!(result.unwrap(), (7.into(), FlushResult::Flushed));
     assert!(!device.tracker.has_work());
 
     // The VM ends before a thread takes it.
@@ -291,7 +294,7 @@ fn a_flush_for_a_save_leaves_nothing_behind() {
     let results = flush_for_save(&mut device);
     let tracker = device.tracker.clone();
     drop(device);
-    assert_eq!(results.recv().unwrap(), (7, FlushResult::Ended));
+    assert_eq!(results.recv().unwrap(), (7.into(), FlushResult::Ended));
     assert!(!tracker.has_work());
     assert_eq!(host.calls(), [Call::Flush]);
 }
@@ -327,7 +330,7 @@ fn a_flush_for_a_save_begins_after_that_of_the_guest() {
             Some(error) => FlushResult::Failed(text(error)),
         };
         let result = results.recv_timeout(Duration::from_secs(60));
-        assert_eq!(result.unwrap(), (7, expected));
+        assert_eq!(result.unwrap(), (7.into(), expected));
         assert_eq!(host.calls(), [Call::Flush; 2]);
     }
 }
@@ -353,7 +356,7 @@ fn a_save_keeps_its_flush_when_the_requests_go_back() {
     assert!(device.tracker.has_work());
     host.unblock();
     let result = results.recv_timeout(Duration::from_secs(60));
-    assert_eq!(result.unwrap(), (7, FlushResult::Flushed));
+    assert_eq!(result.unwrap(), (7.into(), FlushResult::Flushed));
     assert_eq!(host.calls(), [Call::Flush; 2]);
 }
 
@@ -373,7 +376,7 @@ fn a_save_does_not_hold_requests_that_somebody_waits_for() {
     });
     // As if `give_up_waiting` had come after the thread and found nothing.
     let mut work = HostWork::without_control();
-    device.tracker.wait(work.wait_for_io(1));
+    device.tracker.wait(work.wait_for_io(1.into()));
     host.end_one();
     wait_until("the second flush", || {
         host.lock().calls.len() == 1 && host.lock().blocked == 1
@@ -382,7 +385,7 @@ fn a_save_does_not_hold_requests_that_somebody_waits_for() {
     assert!(!device.tracker.has_io() && device.tracker.has_work());
     host.unblock();
     let result = results.recv_timeout(Duration::from_secs(60));
-    assert_eq!(result.unwrap(), (7, FlushResult::Flushed));
+    assert_eq!(result.unwrap(), (7.into(), FlushResult::Flushed));
     assert_eq!(host.calls(), [Call::Flush; 2]);
 }
 

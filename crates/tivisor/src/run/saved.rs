@@ -9,7 +9,9 @@ use tivisor::clock::{ClockError, GuestTime, LONG_STOP};
 use tivisor::host::Host;
 use tivisor::linux::BootError;
 use tivisor::machine::MachineError;
-use tivisor::pci::{DeviceNotRestored, PartlyRecorded, PciNotRestored, Property, RecordedContent};
+use tivisor::pci::{
+    DeviceNotRestored, PartlyRecorded, PciNotRestored, PciSlot, Property, RecordedContent,
+};
 use tivisor::restore::{Restored, VmNotRestored};
 use tivisor::saved::{Configuration, DeviceKind, RamFileError, SavedState};
 use tivisor::vm::{RamAllocation, VmError};
@@ -230,12 +232,12 @@ fn check_devices(
 ) -> Result<(), String> {
     let saved = configuration.devices.iter();
     let mut saved: Vec<_> = saved.map(|device| (device.slot, device.kind)).collect();
-    let of_kind = |slots: &[u8], kind| slots.iter().map(move |&slot| (slot, kind)).collect();
+    let of_kind = |slots: &[u8], kind| slots.iter().map(move |&slot| (slot.into(), kind)).collect();
     let [disks, nics]: [Vec<_>; 2] = [
         of_kind(disk_slots, DeviceKind::VirtioDisk),
         of_kind(nic_slots, DeviceKind::VirtioNic),
     ];
-    let mut given = vec![(RNG_SLOT, DeviceKind::VirtioRng)];
+    let mut given = vec![(RNG_SLOT.into(), DeviceKind::VirtioRng)];
     given.extend(disks.into_iter().chain(nics));
     for devices in [&mut saved, &mut given] {
         devices.sort_by_key(|&(slot, _)| slot);
@@ -244,12 +246,12 @@ fn check_devices(
         return Ok(());
     }
     // Every VM has this one, so the arguments cannot change it.
-    if !saved.contains(&(RNG_SLOT, DeviceKind::VirtioRng)) {
+    if !saved.contains(&(RNG_SLOT.into(), DeviceKind::VirtioRng)) {
         return Err(format!(
             "the saved VM has no device for random numbers in PCI slot {RNG_SLOT}\nhint: {VERSION_ADVICE}"
         ));
     }
-    let count = |devices: &[(u8, DeviceKind)]| {
+    let count = |devices: &[(PciSlot, DeviceKind)]| {
         let of = |kind| devices.iter().filter(|&&(_, k)| k == kind).count();
         (of(DeviceKind::VirtioDisk), of(DeviceKind::VirtioNic))
     };
@@ -315,16 +317,14 @@ pub(super) fn without_beginning(error: &str) -> &str {
 }
 
 /// Whether every VM with this start has the same device in this PCI slot, whatever the arguments are.
-fn is_fixed_slot(slot: u8, boot: &Boot) -> bool {
-    match slot {
-        HOST_BRIDGE_SLOT | RNG_SLOT => true,
-        FIRMWARE_SLOT => matches!(boot, Boot::Firmware(_) | Boot::SavedFirmware),
-        _ => false,
-    }
+fn is_fixed_slot(slot: PciSlot, boot: &Boot) -> bool {
+    slot == HOST_BRIDGE_SLOT.into()
+        || slot == RNG_SLOT.into()
+        || slot == FIRMWARE_SLOT.into() && matches!(boot, Boot::Firmware(_) | Boot::SavedFirmware)
 }
 
 /// The slot of the device that does not fit to the saved one.
-fn slot_of(error: &VmNotRestored) -> Option<u8> {
+fn slot_of(error: &VmNotRestored) -> Option<PciSlot> {
     match error {
         VmNotRestored::OtherDevice { slot } => Some(*slot),
         VmNotRestored::Pci(
@@ -390,7 +390,7 @@ fn advice(
                     property: Property::Mtu,
                     ..
                 },
-        }) if received_nics.contains(slot) => {
+        }) if received_nics.iter().any(|&nic| *slot == nic.into()) => {
             "first check that this is the right tap, because another one can be in another network. \
              If it is, set mtu= in --nic-with to the value of the saved VM, and check that the tap \
              has this MTU too, because TiVisor does not compare it"
@@ -517,7 +517,7 @@ pub(super) fn describe_restored(restored: &Restored) -> String {
     text
 }
 
-fn describe_partly_compared(slot: u8, content: RecordedContent) -> String {
+fn describe_partly_compared(slot: PciSlot, content: RecordedContent) -> String {
     let RecordedContent { recorded, chosen } = content;
     if recorded == 0 {
         return format!(
@@ -542,7 +542,7 @@ mod tests {
     fn a_disk_that_was_not_compared_gives_a_clearer_warning() {
         let text = |recorded| {
             let chosen = 210;
-            describe_partly_compared(3, RecordedContent { recorded, chosen })
+            describe_partly_compared(3.into(), RecordedContent { recorded, chosen })
         };
         let none = text(0);
         assert!(

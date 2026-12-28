@@ -28,6 +28,7 @@ use tivisor::linux::{BootError, Kernel};
 use tivisor::machine::{BootSource, Config, Machine, MachineError, SavedVm};
 use tivisor::on_panic;
 use tivisor::ownership::RestoredFrom;
+use tivisor::pci::PciSlot;
 use tivisor::serial::SerialInput;
 use tivisor::smbios::{SerialNumber, SystemIdentity, Uuid};
 use tivisor::stop::{self, SignalCheckError};
@@ -626,7 +627,7 @@ impl BootFiles {
             }),
             Self::Firmware(file) => BootSource::Firmware(Firmware {
                 image: read_firmware(file, inherited)?.into(),
-                boot_order: disk_slots,
+                boot_order: disk_slots.into_iter().map(PciSlot::from).collect(),
             }),
             Self::SavedFirmware => BootSource::SavedFirmware,
         })
@@ -2076,17 +2077,20 @@ mod tests {
             error: DeviceNotRestored::Host("text".into()),
         };
         // Also for a disk or a network interface, whose arguments can be right.
-        assert_eq!(advice(host(FIRST_DISK_SLOT)), None);
+        assert_eq!(advice(host(FIRST_DISK_SLOT.into())), None);
         assert_eq!(advice(PciNotRestored::ResetControl(0xff)), None);
         for slot in [RNG_SLOT, FIRMWARE_SLOT] {
-            assert_eq!(advice(host(slot)), None);
-            let bar = BarId { slot, bar: 0 };
+            assert_eq!(advice(host(slot.into())), None);
+            let bar = BarId {
+                slot: slot.into(),
+                bar: 0,
+            };
             let error = "text".into();
             assert_eq!(advice(PciNotRestored::BarRefused { bar, error }), None);
-            let other = PciNotRestored::MissingDevice { slot };
+            let other = PciNotRestored::MissingDevice { slot: slot.into() };
             assert!(advice(other).unwrap().starts_with("use the version"));
         }
-        let other = PciNotRestored::MissingDevice { slot: 2 };
+        let other = PciNotRestored::MissingDevice { slot: 2.into() };
         assert!(advice(other).unwrap().starts_with("give the same"));
         // After a failed flush, the right disks can be refused too.
         for (flush_had_failed, start) in [
@@ -2094,7 +2098,7 @@ mod tests {
             (true, "first check the order of the disks"),
         ] {
             let hint = advice(PciNotRestored::Device {
-                slot: FIRST_DISK_SLOT,
+                slot: FIRST_DISK_SLOT.into(),
                 error: DeviceNotRestored::OtherContent {
                     compared: 2,
                     different: 1,
@@ -2105,21 +2109,29 @@ mod tests {
         }
         // Only what the arguments can change is about them.
         for slot in [RNG_SLOT, FIRST_DISK_SLOT] {
-            let device = |error| advice(PciNotRestored::Device { slot, error });
+            let device = |error| {
+                advice(PciNotRestored::Device {
+                    slot: slot.into(),
+                    error,
+                })
+            };
             let (saved, known) = (3, 1);
             let state = InvalidState {
                 device: "disk",
                 item: "text",
             };
             assert_eq!(device(DeviceNotRestored::Invalid(state)), None);
-            let bar = BarId { slot, bar: 0 };
+            let bar = BarId {
+                slot: slot.into(),
+                bar: 0,
+            };
             assert_eq!(advice(PciNotRestored::Placement(bar)), None);
             let vectors = WrongVectorCount {
                 saved: 2,
                 device: 3,
             };
             let other = PciNotRestored::OtherDevice {
-                slot,
+                slot: slot.into(),
                 item: DeviceItem::Device,
                 saved: 1,
                 device: 2,
@@ -2128,7 +2140,7 @@ mod tests {
                 device(DeviceNotRestored::OtherKind),
                 device(DeviceNotRestored::Vectors(vectors)),
                 device(DeviceNotRestored::UnknownFeatures { saved, known }),
-                advice(PciNotRestored::NotSaveable { slot }),
+                advice(PciNotRestored::NotSaveable { slot: slot.into() }),
                 advice(other),
             ] {
                 assert!(hint.unwrap().starts_with("use the version"));
@@ -2146,7 +2158,7 @@ mod tests {
             (Property::Identifier, "use the version"),
         ] {
             let differs = PciNotRestored::Device {
-                slot: FIRST_DISK_SLOT,
+                slot: FIRST_DISK_SLOT.into(),
                 error: DeviceNotRestored::Differs {
                     device: "disk",
                     property,
@@ -2176,7 +2188,7 @@ mod tests {
         let (_, slots) = arguments.boot.assign_slots(1, 3);
         for (slot, is_received) in slots.into_iter().zip([false, true, false]) {
             let error = PciNotRestored::Device {
-                slot,
+                slot: slot.into(),
                 error: DeviceNotRestored::Differs {
                     device: "network interface",
                     property: Property::Mtu,
@@ -2269,7 +2281,7 @@ mod tests {
         let Ok(BootSource::Firmware(firmware)) = source else {
             panic!("not a firmware");
         };
-        assert_eq!(firmware.boot_order, [2, 3, 4]);
+        assert_eq!(firmware.boot_order, [2, 3, 4].map(PciSlot::from));
         assert_eq!(*firmware.image, *b"any content");
     }
 

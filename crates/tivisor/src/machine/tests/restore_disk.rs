@@ -27,6 +27,7 @@ use crate::vmgenid::OnRestore;
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 const SLOT: u8 = 2;
+const PCI_SLOT: PciSlot = PciSlot::on_bus_0(SLOT);
 /// How many sectors the guest writes, each with a request.
 const WRITES: u32 = 64;
 /// How many of them the host gets at once, except in the tests with other numbers.
@@ -299,7 +300,7 @@ fn save_too_late(files: &Files, handle: &MachineHandle, begin: Instant) {
                 };
                 assert_eq!(
                     (blocker.code, blocker.slot),
-                    (Code::IoNotFinished, Some(SLOT))
+                    (Code::IoNotFinished, Some(SLOT.into()))
                 );
                 return assert_continues(files, handle);
             }
@@ -308,7 +309,7 @@ fn save_too_late(files: &Files, handle: &MachineHandle, begin: Instant) {
         limit *= 2;
     };
     assert_eq!(devices.len(), 1);
-    assert_eq!(devices[0].slot, SLOT);
+    assert_eq!(devices[0].slot, SLOT.into());
     assert!(devices[0].since.is_some());
     assert_continues(files, handle);
 }
@@ -463,7 +464,7 @@ fn a_failed_flush_ends_a_save_and_not_the_vm() {
         let SaveError::Flush { slot, error } = &error else {
             panic!("{error}");
         };
-        assert_eq!((*slot, Some(&**error)), (SLOT, disk.flush_error()));
+        assert_eq!((*slot, Some(&**error)), (PCI_SLOT, disk.flush_error()));
         assert_continues(&files, &running.handle);
         running.wait_for("F");
         assert_written_once(&host);
@@ -471,7 +472,7 @@ fn a_failed_flush_ends_a_save_and_not_the_vm() {
         // has written nothing since then.
         for _ in 0..2 {
             let saved = files.save(&running.handle, TIMEOUT).unwrap();
-            assert_eq!(saved.disks_not_flushed, [SLOT]);
+            assert_eq!(saved.disks_not_flushed, [PCI_SLOT]);
         }
         assert_eq!(host.calls(), []);
         running.end();
@@ -501,7 +502,7 @@ fn a_failed_flush_does_not_hide_that_the_save_was_canceled() {
     assert_continues(&files, &running.handle);
     // The error of the disk is not lost.
     let saved = files.save(&running.handle, TIMEOUT).unwrap();
-    assert_eq!(saved.disks_not_flushed, [SLOT]);
+    assert_eq!(saved.disks_not_flushed, [PCI_SLOT]);
     running.end();
 }
 
@@ -566,14 +567,13 @@ fn a_reset_that_waits_too_long_for_a_flush_names_the_disk() {
         wait_until("the flush", || host.lock().blocked == 1);
         assert_eq!(running.handle.reset(), Ok(1));
         let (mut machine, result) = running.result.recv_timeout(TIMEOUT).unwrap();
-        let is_disk =
-            |error: &_| matches!(error, MachineError::IoNotFinished { slots } if *slots == [SLOT]);
+        let is_disk = |error: &_| matches!(error, MachineError::IoNotFinished { slots } if *slots == [PCI_SLOT]);
         let error = result.unwrap_err();
         assert!(is_disk(&error), "{error}");
         assert!(
             events
                 .try_iter()
-                .any(|event| event == Event::IoNotFinished { slot: SLOT })
+                .any(|event| event == Event::IoNotFinished { slot: PCI_SLOT })
         );
         let error = machine.wait_until_unused(Duration::ZERO).unwrap_err();
         assert!(is_disk(&error), "{error}");
@@ -592,7 +592,7 @@ fn a_panic_during_a_flush_ends_a_save_and_not_the_vm() {
     let files = Files::new();
     let error = files.save(&running.handle, TIMEOUT).unwrap_err();
     assert!(
-        matches!(error, SaveError::Flush { slot: SLOT, .. }),
+        matches!(error, SaveError::Flush { slot: PCI_SLOT, .. }),
         "{error}"
     );
     assert_continues(&files, &running.handle);
@@ -685,7 +685,7 @@ fn a_disk_that_waits_for_the_operator_prevents_a_save() {
     let SaveError::Blocked(blockers) = error else {
         panic!("{error}");
     };
-    let is_expected = |b: &Blocker| b.code == Code::FailedIoHeld && b.slot == Some(SLOT);
+    let is_expected = |b: &Blocker| b.code == Code::FailedIoHeld && b.slot == Some(SLOT.into());
     assert!(
         blockers.len() == 1 && is_expected(&blockers[0]),
         "{blockers:?}"
@@ -721,7 +721,7 @@ fn a_disk_pauses_a_restored_vm() {
             reasons() == PauseReasons::DISK_ERROR
         });
         assert_eq!(running.handle.state(), VmState::Paused);
-        assert_eq!(running.handle.failed_writes().waiting, [SLOT]);
+        assert_eq!(running.handle.failed_writes().waiting, [PCI_SLOT]);
         assert_eq!(running.view.text.len(), 0);
         host.lock().full = false;
         wait_until("the guest has all results", || {
@@ -803,7 +803,7 @@ fn a_disk_with_another_content_is_refused_before_the_clocks_are_set() {
     });
     let error = machine.run().unwrap_err();
     let MachineError::NotRestored(VmNotRestored::Pci(PciNotRestored::Device {
-        slot: SLOT,
+        slot: PCI_SLOT,
         error: DeviceNotRestored::OtherContent { .. },
     })) = &error
     else {

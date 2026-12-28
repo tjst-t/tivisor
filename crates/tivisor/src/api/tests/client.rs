@@ -74,7 +74,7 @@ fn a_human_can_read_the_status() {
         pause_reasons: PauseReasons::OPERATOR,
         boot: 2,
         devices: vec![(
-            1,
+            1.into(),
             Health::Failed("a\u{1b}[2J\nState: b\u{9b}\u{202e}".into()),
         )],
         resets: ResetStatistics {

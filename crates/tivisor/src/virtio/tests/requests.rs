@@ -372,7 +372,7 @@ fn io_that_ends_with_the_vm_completes_every_stop() {
 fn the_end_of_the_vm_completes_stops_whose_io_has_ended() {
     let tracker = IoTracker::new(Signal::new().unwrap(), Arc::new(()));
     let mut work = HostWork::without_control();
-    (0..2).for_each(|_| tracker.wait(work.wait_for_io(SLOT)));
+    (0..2).for_each(|_| tracker.wait(work.wait_for_io(SLOT.into())));
     assert!(work.io.iter().all(|io| !io.is_done()));
     tracker.close();
     assert!(work.io.iter().all(UnfinishedIo::is_done));
@@ -558,7 +558,7 @@ fn io_ends_after_everything_it_used_is_released() {
     let mut work = HostWork::new(weak);
     let io = tracker.begin(request, &file);
     drop(file);
-    tracker.wait(work.wait_for_io(SLOT));
+    tracker.wait(work.wait_for_io(SLOT.into()));
     // Now the I/O has the last references.
     tracker.close();
     io.finish(Written::Ranges(&[]), 0);
@@ -831,7 +831,7 @@ impl LoneDisk {
     }
 
     pub(super) fn apply_registers(&mut self) {
-        let (operations, mut wait_for_io) = self.work.for_function(SLOT);
+        let (operations, mut wait_for_io) = self.work.for_function(SLOT.into());
         self.device.apply_registers(operations, &mut wait_for_io);
     }
 
@@ -848,7 +848,7 @@ impl LoneDisk {
     }
 
     pub(super) fn stop(&mut self) {
-        let io = self.work.wait_for_io(SLOT);
+        let io = self.work.wait_for_io(SLOT.into());
         self.device
             .bus_master_disabled(&mut self.work.operations, io);
     }

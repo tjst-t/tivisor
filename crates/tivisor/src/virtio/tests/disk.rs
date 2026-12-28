@@ -880,7 +880,7 @@ fn short_transfers_continue_until_there_is_no_progress() {
     assert_eq!(driver.result(), (IO_ERROR, 1024));
     assert!(matches!(
         machine.next_event(),
-        Event::DiskError { slot: SLOT, .. }
+        Event::DiskError { slot: PCI_SLOT, .. }
     ));
 }
 
@@ -1022,7 +1022,7 @@ fn a_failed_flush_reaches_the_guest() {
         assert_eq!(
             event,
             Event::DiskError {
-                slot: SLOT,
+                slot: SLOT.into(),
                 error: format!("cannot flush the disk: {expected}"),
             }
         );
@@ -1090,7 +1090,9 @@ fn failed_writes_wait_for_the_operator() {
         driver.device.reset();
     }
     let Event::DiskWaits {
-        slot: SLOT, error, ..
+        slot: PCI_SLOT,
+        error,
+        ..
     } = machine.next_event()
     else {
         panic!("no event");
@@ -1232,7 +1234,7 @@ fn the_cause_of_a_wait_is_reported() {
             assert_eq!(
                 machine.next_event(),
                 Event::DiskWaits {
-                    slot: SLOT,
+                    slot: SLOT.into(),
                     cause: expected,
                     error: format!("cannot write to the disk: {error}"),
                 }
@@ -1409,7 +1411,7 @@ fn a_vm_that_has_ended_begins_no_more_requests() {
         wait_until("all threads", || host.lock().blocked == threads);
         let device = &machine.functions[0];
         let mut work = HostWork::without_control();
-        let io = work.wait_for_io(SLOT);
+        let io = work.wait_for_io(SLOT.into());
         device.vm_ended(&mut work.operations, io);
         assert!(!work.io[0].is_done());
         host.unblock();
@@ -1468,11 +1470,18 @@ fn a_reset_ends_the_wait_for_the_operator() {
     // What the list of the reasons against a save gets.
     let failed_io = || {
         let facts = for_facts.facts().unwrap();
-        facts.iter().find(|f| f.slot == SLOT).unwrap().failed_io
+        facts
+            .iter()
+            .find(|f| f.slot == SLOT.into())
+            .unwrap()
+            .failed_io
     };
     let health = || {
         let all = for_facts.health().unwrap();
-        all.into_iter().find(|(slot, _)| *slot == SLOT).unwrap().1
+        all.into_iter()
+            .find(|(slot, _)| *slot == SLOT.into())
+            .unwrap()
+            .1
     };
     let mut driver = Driver::new(device, FLUSH_FEATURE);
     assert_eq!(failed_io(), None);
@@ -1494,12 +1503,12 @@ fn a_reset_ends_the_wait_for_the_operator() {
     // Another attempt loses nothing.
     disk.retry();
     wait_until("the next failure", || disk.is_waiting());
-    wait_until("the control side knows it", || pausing().0 == [SLOT]);
-    assert_eq!(pausing(), (vec![SLOT], vec![]));
+    wait_until("the control side knows it", || pausing().0 == [PCI_SLOT]);
+    assert_eq!(pausing(), (vec![PCI_SLOT], vec![]));
     device.reset();
     assert!(!disk.is_waiting());
     // Whoever ends the VM has to know that the write is lost.
-    assert_eq!(pausing(), (vec![], vec![SLOT]));
+    assert_eq!(pausing(), (vec![], vec![PCI_SLOT]));
     assert_eq!(failed_io(), None);
     assert_eq!(health(), Health::Works);
     let writes = host.calls().len();
@@ -1507,7 +1516,7 @@ fn a_reset_ends_the_wait_for_the_operator() {
     // The disk has forgotten the old write: when the new one works, nothing is missing.
     let mut driver = Driver::new(device, FLUSH_FEATURE);
     driver.send(1, WRITE, 0, &[1; 512]);
-    wait_until("another failure", || pausing().0 == [SLOT]);
+    wait_until("another failure", || pausing().0 == [PCI_SLOT]);
     host.lock().full = false;
     machine.functions[0].retry_failed_io();
     assert_eq!(driver.wait(), (1, OK, 1));
@@ -1518,7 +1527,7 @@ fn a_reset_ends_the_wait_for_the_operator() {
     // A reset without failed requests loses nothing, and the disk that works now does not change
     // what was lost.
     device.reset();
-    assert_eq!(pausing(), (vec![], vec![SLOT]));
+    assert_eq!(pausing(), (vec![], vec![PCI_SLOT]));
     assert_eq!(host.calls(), [Call::Read(0, 512)]);
 }
 
@@ -1559,7 +1568,7 @@ fn a_reset_never_shows_a_write_as_waiting_and_lost() {
             seen.join().unwrap();
         });
         let expected = FailedWrites {
-            dropped: vec![SLOT],
+            dropped: vec![PCI_SLOT],
             ..FailedWrites::default()
         };
         assert_eq!(machine.pausing.failed_writes(), expected);
@@ -1605,7 +1614,7 @@ fn another_attempt_always_shows_the_write() {
             drop(over);
             seen.join().unwrap();
         });
-        assert_eq!(machine.pausing.failed_writes().unknown, [SLOT]);
+        assert_eq!(machine.pausing.failed_writes().unknown, [PCI_SLOT]);
         host.unblock();
         assert_eq!(driver.wait(), (0, OK, 1));
         assert_eq!(machine.pausing.failed_writes(), FailedWrites::default());
@@ -1627,7 +1636,7 @@ fn another_attempt_lasts_until_all_failed_writes_have_a_result() {
     let pausing = &machine.pausing;
     // Until both are back in the queue.
     let mut wait_for_failures = || {
-        wait_until("a failure", || pausing.slots() == [SLOT]);
+        wait_until("a failure", || pausing.slots() == [PCI_SLOT]);
         drop(devices.stop(TIMEOUT).unwrap());
         assert!(!pausing.is_trying());
     };
@@ -1724,7 +1733,7 @@ fn every_failed_write_counts_until_its_result() {
         for _ in 0..last {
             assert_eq!(driver.wait().1, OK);
         }
-        let only_last = || vec![SLOT];
+        let only_last = || vec![SLOT.into()];
         let expected = FailedWrites {
             unknown: only_last(),
             ..FailedWrites::default()
@@ -1907,7 +1916,7 @@ fn a_reset_during_another_attempt_can_lose_writes() {
         assert_eq!(driver.wait(), (1, OK, 513));
         assert_eq!(machine.pausing.slots(), []);
         let expected = match write_errors {
-            WriteErrors::Pause => vec![SLOT],
+            WriteErrors::Pause => vec![PCI_SLOT],
             _ => vec![],
         };
         assert_eq!(machine.pausing.failed_writes().unknown, expected);
@@ -1921,7 +1930,7 @@ fn a_reset_during_another_attempt_can_lose_writes() {
         let is_lost = host.content().ends_with(&[1]) && is_long;
         assert_eq!(is_lost, is_long, "the attempt was not interrupted");
         let expected = match write_errors {
-            WriteErrors::Pause if is_lost => vec![SLOT],
+            WriteErrors::Pause if is_lost => vec![PCI_SLOT],
             _ => vec![],
         };
         assert_eq!(machine.pausing.failed_writes().dropped, expected);

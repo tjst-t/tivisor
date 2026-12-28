@@ -31,6 +31,7 @@ use crate::host_work::{PausingDisks, UnfinishedIo};
 use crate::limit::Limit;
 use crate::linux::{self, BootError, Kernel};
 use crate::pci::PciRoot;
+use crate::pci::PciSlot;
 use crate::power::PowerManagement;
 use crate::restore::{VmNotRestored, WaitingDevices};
 use crate::rtc::{Battery, Rtc};
@@ -328,7 +329,7 @@ pub enum MachineError {
     /// The firmware cannot boot from disks in these PCI slots ([`Firmware::boot_order`]).
     BootOrder {
         /// The slots.
-        slots: Vec<u8>,
+        slots: Vec<PciSlot>,
     },
     /// [`BootSource::SavedFirmware`] is not for a new VM.
     NoSavedFirmware,
@@ -370,7 +371,7 @@ pub enum MachineError {
     /// can also be a flush for a save or the change of a tap.
     IoNotFinished {
         /// The PCI slots of the devices.
-        slots: Vec<u8>,
+        slots: Vec<PciSlot>,
     },
     /// Something still uses the last VM, so the same is true.
     StillInUse,
@@ -535,7 +536,7 @@ pub struct MachineStatus {
     /// during a reset.
     pub vcpus: Vec<VcpuThread>,
     /// Whether each device works, with its PCI slot. Empty if [`Self::vcpus`] is.
-    pub devices: Vec<(u8, Health)>,
+    pub devices: Vec<(PciSlot, Health)>,
     /// The resets until now.
     pub resets: ResetStatistics,
     /// Why the VM has failed, is about to, or has ended.

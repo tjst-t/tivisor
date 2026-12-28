@@ -27,8 +27,8 @@ use tivisor::host::Host;
 use tivisor::linux::Kernel;
 use tivisor::machine::{BootSource, Config, DeviceError, End, Machine, MachineError, SavedVm};
 use tivisor::pci::{
-    FailureReporter, IoCompletion, PciFunction, PciNotRestored, PciRoot, Saveable, SlowOperations,
-    StopCompletion,
+    FailureReporter, IoCompletion, PciFunction, PciNotRestored, PciRoot, PciSlot, Saveable,
+    SlowOperations, StopCompletion,
 };
 use tivisor::range_map::AddressRange;
 use tivisor::restore::{CommittedVm, PreparedVm, RestoreConfig, RunningVm, VmNotRestored};
@@ -59,6 +59,10 @@ use busy_linux::{Files, Guest, SLOT, add_rng, assert_no_problems, text, wait_for
 use remote::{Output, TIMEOUT};
 
 /// More than any VM here has.
+/// The place of the device, and another one.
+const PCI_SLOT: PciSlot = PciSlot::on_bus_0(SLOT);
+const OTHER_SLOT: PciSlot = PciSlot::on_bus_0(2);
+
 const MAX_RAM: u64 = 1 << 30;
 const SMALL_RAM: u64 = 32 << 20;
 /// The page of kvmclock.
@@ -1231,13 +1235,13 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
         (
             "no device",
             Prepare,
-            error!(VmNotRestored::OtherDevice { slot: SLOT }),
+            error!(VmNotRestored::OtherDevice { slot: PCI_SLOT }),
             |_, around| around.device = Device::Missing,
         ),
         (
             "the device in another slot",
             Prepare,
-            error!(VmNotRestored::OtherDevice { slot: 2 }),
+            error!(VmNotRestored::OtherDevice { slot: OTHER_SLOT }),
             |_, around| around.device = Device::InSlot(2),
         ),
         (
@@ -1250,9 +1254,15 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
             "no state for the device",
             Prepare,
             error!(VmNotRestored::Pci(PciNotRestored::ExtraDevice {
-                slot: SLOT
+                slot: PCI_SLOT
             })),
-            |state, _| state.contents.pci.functions.retain(|f| f.slot != SLOT),
+            |state, _| {
+                state
+                    .contents
+                    .pci
+                    .functions
+                    .retain(|f| f.slot != SLOT.into())
+            },
         ),
         (
             "an impossible value of port 0xCF9",
@@ -1264,7 +1274,7 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
             "another PCI device",
             Prepare,
             error!(VmNotRestored::Pci(PciNotRestored::OtherDevice {
-                slot: SLOT,
+                slot: PCI_SLOT,
                 ..
             })),
             |state, _| state.contents.pci.functions[1].registers[0] ^= 1,
@@ -1273,7 +1283,7 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
             "a short configuration space",
             Prepare,
             error!(VmNotRestored::Pci(PciNotRestored::OtherDevice {
-                slot: SLOT,
+                slot: PCI_SLOT,
                 ..
             })),
             |state, _| state.contents.pci.functions[1].registers.truncate(100),
@@ -1282,7 +1292,7 @@ fn a_mistake_in_any_step_is_an_error_and_the_guest_does_not_run() {
             "the state of the host bridge for the device",
             Prepare,
             error!(VmNotRestored::Pci(PciNotRestored::Device {
-                slot: SLOT,
+                slot: PCI_SLOT,
                 ..
             })),
             |state, _| {

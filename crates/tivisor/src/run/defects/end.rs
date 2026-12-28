@@ -270,7 +270,7 @@ pub(in crate::run) fn record_timeout() -> Option<Duration> {
 pub(in crate::run) fn failed_writes() -> Option<FailedWrites> {
     let [waiting, unknown, dropped] =
         [&DISK_WAITS, &DISK_TRIES, &DISK_WAS_RESET].map(|flag| match flag.load(Ordering::SeqCst) {
-            true => vec![2],
+            true => vec![2.into()],
             false => vec![],
         });
     let writes = FailedWrites {

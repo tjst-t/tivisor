@@ -413,7 +413,7 @@ fn saved_vm() -> (SavedState, File) {
     let BootSource::Firmware(firmware) = &mut config.boot else {
         unreachable!("it has firmware");
     };
-    firmware.boot_order = vec![3, 2];
+    firmware.boot_order = vec![3.into(), 2.into()];
     let guest = Running::new(config, |config| Machine::new(host(), config).unwrap());
     let start = Instant::now();
     while guest.handle.state() != VmState::Running {
@@ -442,10 +442,10 @@ fn the_vm_is_saved_with_its_firmware() {
     let contents = saved.contents;
     assert_eq!(contents.configuration.devices, []);
     let slots: Vec<_> = contents.pci.functions.iter().map(|f| f.slot).collect();
-    assert_eq!(slots, [0, lpc::SLOT]);
+    assert_eq!(slots, [0, lpc::SLOT].map(PciSlot::from));
     let firmware = contents.firmware.unwrap();
     assert!(firmware.image.0.iter().all(|&byte| byte == 0xf4));
-    assert_eq!(firmware.boot_order, [3, 2]);
+    assert_eq!(firmware.boot_order, [3, 2].map(PciSlot::from));
     let files = firmware.items.iter().filter(|item| item.key >= 0x20);
     assert!(files.count() > 5, "{:?}", firmware.items);
 }
@@ -488,6 +488,7 @@ fn impossible_boot_orders_are_refused() {
         (vec![31], false),
         (vec![2, 3, 2], false),
     ] {
+        let slots: Vec<PciSlot> = slots.into_iter().map(PciSlot::from).collect();
         let mut config = config(vec![0xf4; IMAGE], 1);
         config.boot = BootSource::Firmware(Firmware {
             image: vec![0xf4; IMAGE].into(),
@@ -541,7 +542,7 @@ fn the_firmware_can_read_the_configuration() {
     let device = FwCfg::attach(
         &mut editor,
         Arc::new(ram),
-        items(&apic_ids, &hardware, &[2, 10, 30]),
+        items(&apic_ids, &hardware, &[2.into(), 10.into(), 30.into()]),
     )
     .unwrap();
     let read = |key: u16, len: usize| -> Vec<u8> {

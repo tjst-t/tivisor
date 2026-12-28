@@ -590,7 +590,7 @@ fn check_unfinished_command(panics: bool) {
     wait_until("the change", || tap.network().offloads.len() > before);
     let event = events.recv_timeout(TIMEOUT);
     let time = start.elapsed();
-    assert_eq!(event, Ok(Event::IoNotFinished { slot: SLOT }));
+    assert_eq!(event, Ok(Event::IoNotFinished { slot: SLOT.into() }));
     assert!(time >= Duration::from_secs(30), "{time:?}");
     // It is no failure, and the device goes on with everything else.
     assert_eq!(driver.device.status() & NEEDS_RESET, 0);
@@ -600,7 +600,7 @@ fn check_unfinished_command(panics: bool) {
     assert_eq!(driver.received_frame(), Some(frame(60, 1)));
 
     let mut work = HostWork::without_control();
-    let io = work.wait_for_io(SLOT);
+    let io = work.wait_for_io(SLOT.into());
     machine.functions[0].vm_ended(&mut work.operations, io);
     // Whoever creates the next VM learns which device it is.
     assert!(!work.io[0].is_done());

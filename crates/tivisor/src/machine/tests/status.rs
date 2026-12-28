@@ -244,7 +244,10 @@ fn a_vm_that_ends_meanwhile_has_neither_vcpus_nor_devices() {
         slots.collect::<Vec<_>>()
     };
     let before = guest.handle.status();
-    assert!(slots(&before).contains(&super::failed::SLOT), "{before:?}");
+    assert!(
+        slots(&before).contains(&super::failed::SLOT.into()),
+        "{before:?}"
+    );
     let handle = guest.handle.clone();
     let ram: Ram = Arc::clone(&guest.ram);
     hook::set(Point::StatusRead, move || {

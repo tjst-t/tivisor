@@ -22,6 +22,7 @@ use crate::range_map::AddressRange;
 pub use crate::host_work::{
     FailureReporter, FlushCompletion, IoCompletion, SlowOperations, StopCompletion,
 };
+pub use crate::pci_slot::PciSlot;
 pub use crate::pci_state::{
     BarPlacement, DeviceItem, DeviceNotRestored, DeviceNotSaved, DeviceState, PartlyRecorded,
     PciBarState, PciFunctionState, PciNotRestored, PciNotSaved, PciState, Property,
@@ -344,8 +345,8 @@ impl PciRoot {
     }
 
     /// Whether [`Self::add_fixed`] has added this device, or it is the host bridge.
-    pub(crate) fn is_fixed(&self, slot: u8) -> bool {
-        self.fixed & 1 << slot != 0
+    pub(crate) fn is_fixed(&self, slot: PciSlot) -> bool {
+        self.fixed & 1 << slot.device() != 0
     }
 
     /// Does what firmware would do, for guests without it (S-K3): enables MMCONFIG and
@@ -361,7 +362,7 @@ impl PciRoot {
             }
         }
         for (id, address) in bars::assign(&bars, &map.pci_windows())? {
-            let function = self.slots[usize::from(id.slot)].as_ref();
+            let function = self.slots[usize::from(id.slot.device())].as_ref();
             let function = function.expect("this function has the BAR");
             let register = BARS + usize::from(id.bar) * 4;
             let [low, high] = [address as u32, (address >> 32) as u32];
@@ -425,9 +426,9 @@ impl PciRoot {
     }
 
     /// All functions with their slots.
-    pub(crate) fn functions(&self) -> impl Iterator<Item = (u8, &Arc<dyn PciFunction>)> {
+    pub(crate) fn functions(&self) -> impl Iterator<Item = (PciSlot, &Arc<dyn PciFunction>)> {
         let slots = (0..).zip(&self.slots);
-        slots.filter_map(|(slot, function)| Some((slot, function.as_ref()?)))
+        slots.filter_map(|(slot, function)| Some((PciSlot::on_bus_0(slot), function.as_ref()?)))
     }
 
     /// Notes that the caller stops all devices. Returns false if somebody else has done that and
@@ -448,13 +449,13 @@ impl PciRoot {
 
     /// Notes that the I/O from before this stop of the bus master, and from before all earlier
     /// ones, has finished.
-    pub(crate) fn finish_stops(&self, slot: u8, count: u64) {
-        self.finished_stops[usize::from(slot)].store(count, Ordering::Release);
+    pub(crate) fn finish_stops(&self, slot: PciSlot, count: u64) {
+        self.finished_stops[usize::from(slot.device())].store(count, Ordering::Release);
     }
 
     /// Finds the slot, the function and the register for an offset in MMCONFIG. Nothing
     /// is found where no function exists and for accesses that are not allowed.
-    fn find(&self, offset: u64, len: usize) -> Option<(u8, &dyn PciFunction, usize)> {
+    fn find(&self, offset: u64, len: usize) -> Option<(PciSlot, &dyn PciFunction, usize)> {
         let register = (offset & 0xfff) as usize;
         if !matches!(len, 1 | 2 | 4) || register % 4 + len > 4 {
             return None;
@@ -466,7 +467,7 @@ impl PciRoot {
             return None;
         }
         let found = self.slots.get(usize::from(slot))?.as_ref()?;
-        Some((slot, &**found, register))
+        Some((slot.into(), &**found, register))
     }
 
     fn read(&self, offset: u64, data: &mut [u8]) {
@@ -482,7 +483,7 @@ impl PciRoot {
         // vCPU may not continue earlier than the one that turned the bit off (S-E7).
         if change.is_none() && clears_bus_master(register, data) {
             let stops = function.decoding().bus_master_stops;
-            let finished = self.finished_stops[usize::from(slot)].load(Ordering::Acquire);
+            let finished = self.finished_stops[usize::from(slot.device())].load(Ordering::Acquire);
             change = (finished < stops).then_some(ConfigChange::UpdatePci(None));
         }
         Some(change?.asked_by(slot))
@@ -704,7 +705,9 @@ mod tests {
             let Some(change) = change else {
                 return false;
             };
-            assert!(matches!(change, ConfigChange::UpdatePci(Some(0 | SLOT))));
+            assert!(
+                matches!(change, ConfigChange::UpdatePci(Some(slot)) if slot == 0.into() || slot == SLOT.into())
+            );
             let mut editor = self.editor.lock().unwrap();
             let mut layout = editor.pci.take().unwrap();
             let mut work = HostWork::without_control();
@@ -856,10 +859,10 @@ mod tests {
             let expected = Some(ConfigChange::UpdatePci(Some(slot)));
             (expected, [u8::from(on) << 2])
         };
-        let (expected, data) = change(SLOT, true);
+        let (expected, data) = change(SLOT.into(), true);
         machine.set_address(command.port_address());
         assert_eq!(machine.bus.port_write(DATA_PORT, &data), expected);
-        let (expected, data) = change(SLOT, false);
+        let (expected, data) = change(SLOT.into(), false);
         let address = command.mmconfig_address();
         assert_eq!(machine.bus.mmio_write(address, &data), expected);
     }
@@ -1058,7 +1061,7 @@ mod tests {
         assert_eq!(change(CONFIG_PORTS, 0x8000_0060), None);
         assert_eq!(
             change(DATA_PORT, 0xe000_0001),
-            Some(ConfigChange::UpdatePci(Some(0)))
+            Some(ConfigChange::UpdatePci(Some(0.into())))
         );
 
         // A layout without MMCONFIG cannot have PCI.
@@ -1117,7 +1120,7 @@ mod tests {
         let mut root = PciRoot::new();
         root.add(9, Arc::new(Mutex::new(space))).unwrap();
         let error = root.configure(&map).unwrap_err();
-        assert_eq!((error.slot, error.missing), (9, 512 << 20));
+        assert_eq!((error.slot, error.missing), (9.into(), 512 << 20));
     }
 
     #[test]
@@ -1140,7 +1143,7 @@ mod tests {
         root.add_fixed(5, function()).unwrap();
         root.add(31, function()).unwrap();
         assert_eq!(root.add_fixed(31, function()), Err(SlotUnavailable(31)));
-        let fixed: Vec<_> = (0..32).filter(|&slot| root.is_fixed(slot)).collect();
+        let fixed: Vec<_> = (0..32).filter(|&slot| root.is_fixed(slot.into())).collect();
         assert_eq!(fixed, [0, 5]);
     }
 

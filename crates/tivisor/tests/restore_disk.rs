@@ -21,7 +21,7 @@ use tivisor::host::Host;
 use tivisor::isolation::{Isolation, Uses};
 use tivisor::linux::Kernel;
 use tivisor::machine::{BootSource, Config, End, Machine, MachineError, SavedVm};
-use tivisor::pci::{DeviceNotRestored, PciNotRestored};
+use tivisor::pci::{DeviceNotRestored, PciNotRestored, PciSlot};
 use tivisor::restore::VmNotRestored;
 use tivisor::save::SaveFiles;
 use tivisor::saved::{DeviceKind, SavedState};
@@ -53,6 +53,7 @@ const RAM: u64 = 128 << 20;
 /// The device for random numbers and the disk have the places that they have in `tivisor run`.
 const RNG_SLOT: u8 = 1;
 const SLOT: u8 = 2;
+const PCI_SLOT: PciSlot = PciSlot::on_bus_0(SLOT);
 const COMMAND_LINE: &str = "console=ttyS0 panic=-1";
 /// Each process has as many blocks of 4 KiB for itself.
 const BLOCKS: usize = 64;
@@ -622,7 +623,7 @@ fn a_disk_that_linux_has_used_after_the_save_is_refused() {
         matches!(
             error,
             MachineError::NotRestored(VmNotRestored::Pci(PciNotRestored::Device {
-                slot: SLOT,
+                slot: PCI_SLOT,
                 error: DeviceNotRestored::OtherContent { .. },
             }))
         ),
@@ -666,7 +667,7 @@ fn a_disk_with_another_size_is_refused() {
             "{text}"
         );
         let MachineError::NotRestored(VmNotRestored::Pci(PciNotRestored::Device {
-            slot: SLOT,
+            slot: PCI_SLOT,
             ..
         })) = error
         else {

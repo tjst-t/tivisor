@@ -11,6 +11,7 @@ use crate::blockers::DeviceFacts;
 use crate::control::Control;
 use crate::host_work::{FlushCompletion, FlushResult, SlowOperations, StopCompletion, StopResult};
 use crate::limit::Limit;
+use crate::pci::PciSlot;
 use crate::pci::{PciFunction, PciRoot};
 use crate::saved::{DeviceKind, DeviceSlot};
 
@@ -40,7 +41,7 @@ pub enum Health {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unfinished {
     /// The slot.
-    pub slot: u8,
+    pub slot: PciSlot,
     /// When its oldest I/O began. `None` if that has just ended.
     pub since: Option<Instant>,
 }
@@ -84,7 +85,7 @@ impl std::error::Error for NotStopped {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NotFlushed {
     /// The host has failed for the device in this slot.
-    Failed { slot: u8, error: String },
+    Failed { slot: PciSlot, error: String },
     /// It took too long, or the VM has ended.
     NotStopped(NotStopped),
 }
@@ -148,10 +149,10 @@ impl Devices {
     /// Waits until each of these devices has sent a result, and `check` has accepted it.
     fn wait_for_all<T, E: From<NotStopped>>(
         &self,
-        mut waiting: BTreeSet<u8>,
-        results: &Receiver<(u8, T)>,
+        mut waiting: BTreeSet<PciSlot>,
+        results: &Receiver<(PciSlot, T)>,
         limit: &Limit<'_>,
-        check: impl Fn(u8, T) -> Result<(), E>,
+        check: impl Fn(PciSlot, T) -> Result<(), E>,
     ) -> Result<(), E> {
         while !waiting.is_empty() {
             let result = limit.wait(
@@ -202,7 +203,7 @@ impl Devices {
 
     /// Whether each device works, with its slot. Like [`Self::facts`], this can have to free the
     /// devices if the VM ends at the same time.
-    pub(crate) fn health(&self) -> Result<Vec<(u8, Health)>, NotStopped> {
+    pub(crate) fn health(&self) -> Result<Vec<(PciSlot, Health)>, NotStopped> {
         let mut all = Vec::new();
         self.for_each(|slot, function| all.push((slot, function.health())))?;
         Ok(all)
@@ -231,7 +232,7 @@ impl Devices {
     }
 
     /// Fails if the VM has ended.
-    fn for_each(&self, mut f: impl FnMut(u8, &dyn PciFunction)) -> Result<(), NotStopped> {
+    fn for_each(&self, mut f: impl FnMut(PciSlot, &dyn PciFunction)) -> Result<(), NotStopped> {
         if let Some(root) = self.root()? {
             root.functions()
                 .for_each(|(slot, function)| f(slot, &**function));
@@ -495,7 +496,10 @@ pub(crate) mod tests {
             let stopped = devices.stop(Duration::MAX).unwrap();
             let expected = if is_broken {
                 let error = "the device has lost the result of the flush".to_owned();
-                Err(NotFlushed::Failed { slot: 2, error })
+                Err(NotFlushed::Failed {
+                    slot: 2.into(),
+                    error,
+                })
             } else {
                 Ok(())
             };

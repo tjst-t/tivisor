@@ -113,6 +113,7 @@ use crate::firmware::{AttachedFirmware, Firmware};
 use crate::host::Host;
 use crate::interrupts::{IoapicState, IoapicStateError, StoppedInterrupts};
 use crate::machine::DeviceError;
+use crate::pci::PciSlot;
 use crate::pci::{PciNotRestored, PciRoot, RestoredPci};
 use crate::pci_state::PartlyRecorded;
 use crate::power::{PowerManagement, PowerState};
@@ -213,7 +214,7 @@ pub enum VmNotRestored {
     /// The device in this PCI slot is not of the kind that was saved. One of them can be missing.
     OtherDevice {
         /// The slot.
-        slot: u8,
+        slot: PciSlot,
     },
     /// The firmware would read something else than the one of the saved VM. This happens if this
     /// version of TiVisor describes the VM in another way than the one that saved it.
@@ -515,7 +516,7 @@ hide_content!(
 );
 
 /// The first slot whose device differs.
-fn other_device(saved: &[DeviceSlot], vm: &[DeviceSlot]) -> Option<u8> {
+fn other_device(saved: &[DeviceSlot], vm: &[DeviceSlot]) -> Option<PciSlot> {
     let lacks = |list: &[DeviceSlot], device: &&DeviceSlot| !list.contains(device);
     let mut different = saved.iter().filter(|d| lacks(vm, d));
     let mut added = vm.iter().filter(|d| lacks(saved, d));

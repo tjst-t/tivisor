@@ -15,6 +15,7 @@ use super::status::write_blockers;
 use crate::blockers::Blocker;
 use crate::json::ValueWriter;
 use crate::pci::PartlyRecorded;
+use crate::pci::PciSlot;
 use crate::save::{Progress, SavedMoment, Success};
 use crate::saved::SavedId;
 
@@ -44,7 +45,7 @@ pub(super) struct JobError {
     pub(super) retry: Retry,
     pub(super) message: String,
     /// The PCI slot of the device that is the reason.
-    pub(super) slot: Option<u8>,
+    pub(super) slot: Option<PciSlot>,
     pub(super) blockers: Vec<Blocker>,
 }
 
@@ -76,7 +77,7 @@ impl JobError {
 pub(super) enum Ended {
     Succeeded {
         /// The PCI slots of the disks that can lack data.
-        disks_not_flushed: Vec<u8>,
+        disks_not_flushed: Vec<PciSlot>,
         disks_partly_recorded: Vec<PartlyRecorded>,
         /// Which VM was saved, and when. The number of the VM can be another one already.
         moment: SavedMoment,
@@ -146,12 +147,12 @@ impl Job {
     /// `is_unchanged` tells whether the VM has not continued since then.
     pub(super) fn write(
         &self,
-        names: &[(u8, String)],
+        names: &[(PciSlot, String)],
         is_unchanged: &dyn Fn(SavedMoment) -> bool,
         with_blockers: bool,
         to: ValueWriter<'_>,
     ) {
-        let name_of = |slot: u8| {
+        let name_of = |slot: PciSlot| {
             let name = names.iter().find(|(s, _)| *s == slot);
             name.map(|(_, name)| &**name)
         };

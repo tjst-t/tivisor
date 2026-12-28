@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::format::{Item, ItemError, Reader, record};
 use crate::firmware::Firmware;
 use crate::fw_cfg::{FwCfgState, ItemChecksum};
-use crate::pci::SLOTS;
+use crate::pci::{PciSlot, SLOTS};
 
 /// The most items that the configuration device of a saved VM can have. There are 12 now.
 const MAX_ITEMS: usize = 64;
@@ -18,7 +18,7 @@ pub struct FirmwareState {
     /// file, and the VM never gets another firmware without a new start.
     pub image: FirmwareImage,
     /// [`Firmware::boot_order`].
-    pub boot_order: Vec<u8>,
+    pub boot_order: Vec<PciSlot>,
     /// What the guest can read from the configuration device, in the order of the keys. The restored
     /// VM creates the items again, and must get the same.
     pub items: Vec<ItemChecksum>,
@@ -28,7 +28,7 @@ pub struct FirmwareState {
 
 record!(FirmwareState {
     image: FirmwareImage,
-    boot_order: Vec<u8> [SLOTS],
+    boot_order: Vec<PciSlot> [SLOTS],
     items: Vec<ItemChecksum> [MAX_ITEMS],
     device: FwCfgState,
 } check FirmwareState::check);

@@ -757,7 +757,9 @@ mod tests {
         worker.start(Job {
             reason: Reason::Command(CommandInProgress {
                 io: tracker.begin(request, &nic().0.file),
-                reported: ManuallyDrop::new(Some(failures.reporter(1, control).begin_change())),
+                reported: ManuallyDrop::new(Some(
+                    failures.reporter(1.into(), control).begin_change(),
+                )),
             }),
             device: 1,
             offloads: Offloads::ALL,

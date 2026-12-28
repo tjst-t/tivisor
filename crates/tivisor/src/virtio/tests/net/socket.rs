@@ -493,7 +493,7 @@ fn linux_from_firmware_keeps_its_connections() {
     };
     let firmware = BootSource::Firmware(Firmware {
         image: uefi::firmware().into(),
-        boot_order: vec![DISK_SLOT],
+        boot_order: vec![DISK_SLOT.into()],
     });
     let mut nic = nic_of(Arc::clone(&client_file), 2);
     let mut client = Prepared::with_boot(firmware, add_devices(&nic))
@@ -523,7 +523,7 @@ fn firmware_does_not_use_the_network() {
 
     const NIC_SLOT: u8 = 30;
     // With an order, the firmware leaves out the interface anyway.
-    for boot_order in [vec![], vec![2]] {
+    for boot_order in [vec![], vec![2.into()]] {
         let [ours, theirs] = pair();
         let nic = nic_of(ours, 1);
         let network = Network(HostTap::unchecked(theirs));

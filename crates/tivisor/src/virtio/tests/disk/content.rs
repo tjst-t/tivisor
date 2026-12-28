@@ -52,7 +52,10 @@ fn copy(host: &FakeHost) -> Arc<FakeHost> {
 fn check(snapshot: &Snapshot, disk: &Disk) -> Result<Vec<PartlyRecorded>, DeviceNotRestored> {
     match snapshot.restore(disk) {
         Ok(restored) => Ok(restored.machine.partly_compared.clone()),
-        Err(PciNotRestored::Device { slot: SLOT, error }) => Err(error),
+        Err(PciNotRestored::Device {
+            slot: PCI_SLOT,
+            error,
+        }) => Err(error),
         Err(other) => panic!("{other}"),
     }
 }
@@ -429,7 +432,7 @@ fn read_errors_leave_a_block_out_of_a_save_and_end_a_restore() {
     assert_eq!(incomplete.len(), 1);
     assert_eq!(
         (incomplete[0].slot, incomplete[0].content),
-        (SLOT, expected)
+        (SLOT.into(), expected)
     );
 
     host.lock().bad_blocks = vec![6];

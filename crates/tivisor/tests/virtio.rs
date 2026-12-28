@@ -456,7 +456,7 @@ impl Moving {
         if fails {
             // As if the guest had changed its indexes, which only the first turn can find.
             let mut functions = state.functions.iter_mut();
-            let function = functions.find(|f| f.slot == self.slot).unwrap();
+            let function = functions.find(|f| f.slot == self.slot.into()).unwrap();
             let DeviceState::Virtio(device) = &mut function.device else {
                 panic!("{function:?}");
             };
@@ -732,7 +732,7 @@ fn linux_reads_random_numbers_after_moves() {
             other => panic!("{other:?}, after the failures of {failed:?}:\n{}", text()),
         }
     }
-    assert_eq!(failed, BTreeSet::from([3, 4]));
+    assert_eq!(failed, BTreeSet::from([3.into(), 4.into()]));
     let event = linux_events::next(&events, &output);
     assert_eq!(event, Ok(Event::Reset(ResetReason::Guest)), "{}", text());
     handle.end();
@@ -921,7 +921,7 @@ fn a_device_that_needs_a_reset_does_not_prevent_a_save() {
     Driver::notify(&mut guest, BAR);
     let event = guest.event().0;
     assert!(
-        matches!(event, Event::DeviceFailed { slot: 3, .. }),
+        matches!(event, Event::DeviceFailed { slot, .. } if slot == 3.into()),
         "{event:?}"
     );
     assert_ne!(driver.status(&mut guest) & NEEDS_RESET, 0);
@@ -964,7 +964,7 @@ fn a_wrong_position_of_a_saved_queue_only_stops_its_device() {
     // More requests than the queue has, so the available ring breaks a rule.
     let mut state = SavedState::read_from_file(state).unwrap();
     let mut functions = state.contents.pci.functions.iter_mut();
-    let function = functions.find(|f| f.slot == 3).unwrap();
+    let function = functions.find(|f| f.slot == 3.into()).unwrap();
     let DeviceState::Virtio(device) = &mut function.device else {
         panic!("{:?}", function.device);
     };
@@ -986,7 +986,7 @@ fn a_wrong_position_of_a_saved_queue_only_stops_its_device() {
     assert!(matches!(event, Event::Restored(_)), "{event:?}");
     let (event, _) = guest.event();
     assert!(
-        matches!(event, Event::DeviceFailed { slot: 3, .. }),
+        matches!(event, Event::DeviceFailed { slot, .. } if slot == 3.into()),
         "{event:?}"
     );
     assert_ne!(drivers[0].status(&mut guest) & NEEDS_RESET, 0);

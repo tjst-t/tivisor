@@ -432,7 +432,7 @@ fn is_busy(handle: &MachineHandle) -> bool {
 }
 
 /// Only the codes, or the whole error if it has another reason.
-fn codes(result: Result<Saved, SaveError>) -> Vec<(Code, Option<u8>)> {
+fn codes(result: Result<Saved, SaveError>) -> Vec<(Code, Option<PciSlot>)> {
     match result {
         Err(SaveError::Blocked(blockers)) => blockers.iter().map(|b| (b.code, b.slot)).collect(),
         result => panic!("{result:?}"),
@@ -459,7 +459,10 @@ fn a_saved_vm_does_nothing_until_it_is_resumed() {
         assert!(all_bytes(&ram) == live);
         assert_eq!(state.contents.vcpus.len(), 4);
         let devices = &state.contents.configuration.devices;
-        assert_eq!(devices.iter().map(|d| d.slot).collect::<Vec<_>>(), [5]);
+        assert_eq!(
+            devices.iter().map(|d| d.slot).collect::<Vec<_>>(),
+            [5].map(PciSlot::from)
+        );
         guest.assert_same(&state);
         assert_eq!(guest.handle.blockers(IO_LIMIT), []);
         guest.handle.resume(TIMEOUT).unwrap();
@@ -570,7 +573,7 @@ fn a_vm_whose_save_fails_is_as_before() {
             "devices",
             |guest| guest.wishes.never_stops.store(true, SeqCst),
             |e| match e {
-                SaveError::Devices(NotStopped::Unfinished(devices)) => devices[0].slot == 5,
+                SaveError::Devices(NotStopped::Unfinished(devices)) => devices[0].slot == 5.into(),
                 _ => false,
             },
         ),
@@ -594,7 +597,7 @@ fn a_vm_whose_save_fails_is_as_before() {
         (
             "PCI",
             |guest| guest.wishes.has_bug.store(true, SeqCst),
-            |e| matches!(e, SaveError::Pci(PciNotSaved::Bug { slot: 5 })),
+            |e| matches!(e, SaveError::Pci(PciNotSaved::Bug { slot }) if *slot == 5.into()),
         ),
         (
             "state",
@@ -1203,7 +1206,7 @@ fn a_slow_receiver_of_events_does_not_hide_that_a_saved_vm_was_interrupted() {
     let for_event = Arc::clone(&is_reported);
     let (go, wait) = mpsc::channel::<()>();
     config.on_event = Box::new(move |_, event| {
-        if event == (Event::IoNotFinished { slot: 5 }) {
+        if event == (Event::IoNotFinished { slot: 5.into() }) {
             for_event.store(true, SeqCst);
             let _ = wait.recv();
         }
@@ -1556,7 +1559,7 @@ fn a_vm_with_a_reason_against_a_save_does_not_stop() {
     let files = Files::new();
     guest.events();
     guest.wishes.has_no_state.store(true, SeqCst);
-    let device = (Code::DeviceStateNotSaveable, Some(5));
+    let device = (Code::DeviceStateNotSaveable, Some(5.into()));
     assert_eq!(codes(guest.save(&files)), [device]);
     if let Phase::Running { source, .. } = &guest.handle.0.lock().phase {
         source.vm.pretend_tsc_frequency(None);
@@ -1589,7 +1592,7 @@ fn a_vm_with_a_reason_against_a_save_does_not_stop() {
 fn a_reason_that_begins_during_a_save_is_told() {
     let guest = Guest::new();
     let files = Files::new();
-    let device = |code| (code, Some(5));
+    let device = |code| (code, Some(PciSlot::from(5)));
     // A reset during the pause brings another VM. Here, only its device changes.
     let wishes = Arc::clone(&guest.wishes);
     hook::set(Point::Paused, move || {

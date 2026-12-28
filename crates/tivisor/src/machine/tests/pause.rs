@@ -1034,7 +1034,7 @@ fn a_slow_receiver_of_events_does_not_hide_that_no_vm_can_follow() {
         let (sender, is_reported) = channel();
         let (go, wait) = channel::<()>();
         config.on_event = Box::new(move |_, event| {
-            if event == (Event::IoNotFinished { slot: 5 }) {
+            if event == (Event::IoNotFinished { slot: 5.into() }) {
                 let _ = sender.send(());
                 let _ = wait.recv();
             }

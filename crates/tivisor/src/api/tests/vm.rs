@@ -17,6 +17,7 @@ use crate::machine::{
     Activity, ChangedSinceSave, MachineStatus, OperationError, PauseReasons, PowerButtonError,
     ResetStatistics, VmState,
 };
+use crate::pci::PciSlot;
 use crate::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 use crate::serial::SerialInput;
 
@@ -127,7 +128,7 @@ pub(super) fn running() -> MachineStatus {
             vcpu: 0,
             thread: 77,
         }],
-        devices: vec![(1, Health::Works)],
+        devices: vec![(1.into(), Health::Works)],
         resets: ResetStatistics::default(),
         error: None,
     }
@@ -141,7 +142,7 @@ pub(super) fn status(vm: Vm) -> Status {
         is_over: false,
         error: None,
         ram: 64 << 20,
-        names: vec![(1, "rng/rng0".into())],
+        names: vec![(1.into(), "rng/rng0".into())],
         blockers: Vec::new(),
         job: None,
         isolation: IsolationStatus {
@@ -185,7 +186,7 @@ fn largest() -> Status {
             })
             .collect(),
         devices: (1..32)
-            .map(|slot| (slot, Health::Failed(text.clone())))
+            .map(|slot: u8| (slot.into(), Health::Failed(text.clone())))
             .collect(),
         resets: ResetStatistics {
             count: u64::MAX,
@@ -206,7 +207,8 @@ fn largest() -> Status {
         Code::FailedIoHeld,
         Code::DeviceStateNotSaveable,
     ];
-    let of_devices = (1..32).flat_map(|slot| of_devices.map(|code| (code, Some(slot))));
+    let of_devices =
+        (1..32).flat_map(|slot| of_devices.map(|code| (code, Some(PciSlot::from(slot)))));
     let blockers = of_vm.map(|code| (code, None)).into_iter().chain(of_devices);
     Status {
         sequence: u64::MAX,
@@ -220,7 +222,7 @@ fn largest() -> Status {
             .collect(),
         ram: u64::MAX,
         names: (1..32)
-            .map(|slot| (slot, format!("disks/disk{slot}")))
+            .map(|slot: u8| (slot.into(), format!("disks/disk{slot}")))
             .collect(),
         isolation: IsolationStatus {
             system_calls: SystemCalls::Restricted,
@@ -564,10 +566,10 @@ fn the_status_has_the_details() {
     let vm = MachineStatus {
         boot: 3,
         devices: vec![
-            (0, Health::Works),
-            (1, Health::Works),
-            (2, Health::Failed("broken".into())),
-            (31, Health::Waits("full".into())),
+            (0.into(), Health::Works),
+            (1.into(), Health::Works),
+            (2.into(), Health::Failed("broken".into())),
+            (31.into(), Health::Waits("full".into())),
         ],
         resets: ResetStatistics {
             count: 3,
@@ -578,10 +580,10 @@ fn the_status_has_the_details() {
         ..running()
     };
     let mut status = status(Vm::Created(vm));
-    status.names.push((2, "disks/disk0".into()));
-    status.names.push((31, "nics/nic0".into()));
+    status.names.push((2.into(), "disks/disk0".into()));
+    status.names.push((31.into(), "nics/nic0".into()));
     // This one does not exist now.
-    status.names.push((3, "disks/disk1".into()));
+    status.names.push((3.into(), "disks/disk1".into()));
     let parameters = parameters(Question::Status, &status);
     for (path, expected) in [
         ("instance", Some(text("00ff"))),
@@ -618,12 +620,12 @@ fn the_status_has_the_reasons_against_a_save() {
     let blocker = |code, slot, since| Blocker { code, slot, since };
     let ago = Instant::now().checked_sub(Duration::from_secs(60));
     let mut status = status(Vm::Created(running()));
-    status.names.push((2, "disks/disk0".into()));
+    status.names.push((2.into(), "disks/disk0".into()));
     status.blockers = vec![
         blocker(Code::MachineNotSaveable, None, None),
-        blocker(Code::IoNotFinished, Some(2), ago),
+        blocker(Code::IoNotFinished, Some(2.into()), ago),
         // Nobody has given it a name.
-        blocker(Code::DeviceNoDirtyLog, Some(9), None),
+        blocker(Code::DeviceNoDirtyLog, Some(9.into()), None),
     ];
     let parameters_now = parameters(Question::Status, &status);
     for (path, expected) in [

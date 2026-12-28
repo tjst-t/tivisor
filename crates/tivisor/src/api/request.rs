@@ -13,6 +13,7 @@ use crate::json::{
 };
 use crate::machine::LateAnswer;
 use crate::machine::PauseReasons;
+use crate::pci::PciSlot;
 use crate::save::SavedMoment;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -578,7 +579,7 @@ pub(super) fn answer_reset(summary: &Summary, boot: u64) -> Result<Vec<u8>, TooL
 /// for [`Job::write`].
 pub(super) fn answer_job(
     job: &Job,
-    names: &[(u8, String)],
+    names: &[(PciSlot, String)],
     is_unchanged: &dyn Fn(SavedMoment) -> bool,
 ) -> Result<Vec<u8>, TooLong> {
     write_reply(|parameters| job.write(names, is_unchanged, true, parameters.member("job")))
@@ -587,7 +588,7 @@ pub(super) fn answer_job(
 /// The reply with all jobs.
 pub(super) fn answer_jobs(
     jobs: &[Job],
-    names: &[(u8, String)],
+    names: &[(PciSlot, String)],
     is_unchanged: &dyn Fn(SavedMoment) -> bool,
 ) -> Result<Vec<u8>, TooLong> {
     write_reply(|parameters| {

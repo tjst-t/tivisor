@@ -1341,7 +1341,10 @@ fn random_frames_and_buffers_long() {
 #[track_caller]
 fn failure(machine: &Machine) -> String {
     match machine.events.lock().unwrap().recv_timeout(TIMEOUT) {
-        Ok(Event::DeviceFailed { slot: SLOT, error }) => error,
+        Ok(Event::DeviceFailed {
+            slot: PCI_SLOT,
+            error,
+        }) => error,
         other => panic!("{other:?}"),
     }
 }

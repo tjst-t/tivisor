@@ -50,11 +50,11 @@ fn uefi_contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
     contents.configuration.devices.remove(0);
     contents.pci.functions.remove(1);
     for (i, slot) in [(0, 2), (1, 30)] {
-        contents.configuration.devices[i].slot = slot;
-        contents.pci.functions[i + 1].slot = slot;
+        contents.configuration.devices[i].slot = slot.into();
+        contents.pci.functions[i + 1].slot = slot.into();
     }
     contents.pci.functions.push(PciFunctionState {
-        slot: 31,
+        slot: 31.into(),
         registers: vec![0xa1, 0xa2],
         bars: [None; 6],
         device: DeviceState::Empty,
@@ -62,7 +62,7 @@ fn uefi_contents(vcpus: u32, leaves: u32, ram: u64) -> Contents {
     let image: Vec<u8> = (0..4 << 20).map(|i: u32| (i % 251) as u8).collect();
     contents.firmware = Some(FirmwareState {
         image: FirmwareImage(image.into()),
-        boot_order: vec![2],
+        boot_order: vec![2.into()],
         items: vec![
             ItemChecksum {
                 key: 5,
@@ -531,10 +531,13 @@ fn an_impossible_firmware_is_neither_written_nor_read() {
     firmware(&|f| f.image.0 = [0; 1].into(), size);
     firmware(&|f| f.image.0 = vec![0; (4 << 20) + 1].into(), size);
     let order = "the slots from which the firmware boots";
-    for slots in [vec![0], vec![31], vec![2, 3, 2]] {
-        firmware(&|f| f.boot_order = slots.clone(), order);
+    for slots in [&[0][..], &[31], &[2, 3, 2]] {
+        firmware(
+            &|f| f.boot_order = slots.iter().map(|&slot: &u8| slot.into()).collect(),
+            order,
+        );
     }
-    firmware(&|f| f.boot_order = vec![1; 33], "32 are the limit");
+    firmware(&|f| f.boot_order = vec![1.into(); 33], "32 are the limit");
     let items = "the order of the items";
     firmware(&|f| f.items.reverse(), items);
     firmware(&|f| f.items[1].key = 5, items);
@@ -586,7 +589,7 @@ fn an_impossible_firmware_is_neither_written_nor_read() {
     wrong(&|s| drop(s.contents.pci.functions.pop()), "pci", slots);
     let listed = |s: &mut SavedState| {
         let mut device = s.contents.configuration.devices[1];
-        device.slot = 31;
+        device.slot = 31.into();
         s.contents.configuration.devices.push(device);
     };
     wrong(&listed, "pci", slots);
@@ -781,7 +784,7 @@ fn impossible_states_are_neither_written_nor_read() {
     let slots = "the slots of the devices";
     wrong("pci", &|c| drop(c.pci.functions.pop()), slots);
     wrong("pci", &|c| drop(c.pci.functions.remove(0)), slots);
-    wrong("pci", &|c| c.pci.functions[1].slot = 2, slots);
+    wrong("pci", &|c| c.pci.functions[1].slot = 2.into(), slots);
     wrong("pci", &|c| c.pci.functions.swap(1, 2), slots);
     // Not in the PCI section, because the configuration comes first.
     wrong("pci", &|c| c.configuration.devices.truncate(1), slots);
@@ -1024,9 +1027,9 @@ fn an_impossible_configuration_is_neither_written_nor_read() {
         layout,
     );
     let device = "the slot of a device";
-    wrong(&|c| c.devices[0].slot = 0, device);
-    wrong(&|c| c.devices[1].slot = 32, device);
-    wrong(&|c| c.devices[1].slot = 1, device);
+    wrong(&|c| c.devices[0].slot = 0.into(), device);
+    wrong(&|c| c.devices[1].slot = 32.into(), device);
+    wrong(&|c| c.devices[1].slot = 1.into(), device);
     wrong(&|c| c.devices.reverse(), device);
 
     // Where the values are in the section, which begins at 48.

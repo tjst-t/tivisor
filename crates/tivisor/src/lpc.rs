@@ -139,7 +139,7 @@ mod tests {
         let _ = old.config_write(COMMAND, &[7, 0]);
         let _ = old.config_write(INTERRUPT_LINE, &[0x5a]);
         let mut state = pci_state::state(&bus(&old), &Placement::default()).unwrap();
-        assert_eq!(state.functions[1].slot, 31);
+        assert_eq!(state.functions[1].slot, 31.into());
 
         let new = Arc::new(bridge());
         assert_ne!(registers(&*new), registers(&*old));
@@ -151,7 +151,7 @@ mod tests {
         state.functions[1].registers[PMBASE + 1] = 7;
         let error = bus(&Arc::new(bridge())).restore(&map, &state).unwrap_err();
         let expected = PciNotRestored::OtherDevice {
-            slot: SLOT,
+            slot: SLOT.into(),
             item: DeviceItem::ReadOnly(0x41),
             saved: 7,
             device: 6,

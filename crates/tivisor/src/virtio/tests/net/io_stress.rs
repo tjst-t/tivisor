@@ -893,7 +893,7 @@ impl Running {
         notes.saves_with_io += u64::from(ended > 0);
         notes.saves_with_full += u64::from(self.noted.is_full.load(Ordering::SeqCst));
         let functions = &state.contents.pci.functions;
-        for function in functions.iter().filter(|f| f.slot == DISK_SLOT) {
+        for function in functions.iter().filter(|f| f.slot == DISK_SLOT.into()) {
             let DeviceState::Virtio(device) = &function.device else {
                 panic!("{function:?}");
             };

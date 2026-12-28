@@ -318,7 +318,7 @@ fn images_cannot_be_changed_and_absent_devices_read_as_ones() {
 /// The real firmware, which tries the disks in these slots.
 fn firmware_with_order(slots: &[u8]) -> Firmware {
     let mut firmware = Firmware::new(self::firmware());
-    firmware.boot_order = slots.to_vec();
+    firmware.boot_order = slots.iter().map(|&slot| slot.into()).collect();
     firmware
 }
 
@@ -640,10 +640,19 @@ fn bars_that_do_not_fit_are_reported_once() {
         // Longer than a hidden BAR needs for its own event.
         thread::sleep(Duration::from_secs(2));
         let bars = bars_not_assigned(&guest);
-        assert_eq!(bars[0], (BarId { slot: 5, bar: 0 }, bar));
+        assert_eq!(
+            bars[0],
+            (
+                BarId {
+                    slot: 5.into(),
+                    bar: 0
+                },
+                bar
+            )
+        );
         // The disk has only one BAR, and it could have an address.
         assert_eq!(bars.len(), 2, "{bars:?}");
-        assert_eq!(bars[1].0.slot, DISK);
+        assert_eq!(bars[1].0.slot, DISK.into());
         assert_eq!(guest.handle.state(), VmState::Running);
         guest.end_with_bar_events();
     }

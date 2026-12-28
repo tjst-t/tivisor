@@ -16,6 +16,7 @@ use crate::clock::{ClockStatus, LONG_STOP};
 use crate::config_space::{Bar, BarKind};
 use crate::control::{Event, ResetReason, WaitCause};
 use crate::machine::PauseReasons;
+use crate::pci::PciSlot;
 use crate::vm::RamStatus;
 use crate::vmgenid::GenerationId;
 
@@ -86,8 +87,11 @@ fn after(events: &Events, position: u64) -> Value {
     take_apart(&events.after(position).write().unwrap().message).1
 }
 
-fn names() -> Vec<(u8, String)> {
-    vec![(1, "rng/rng0".into()), (2, "disks/disk0".into())]
+fn names() -> Vec<(PciSlot, String)> {
+    vec![
+        (1.into(), "rng/rng0".into()),
+        (2.into(), "disks/disk0".into()),
+    ]
 }
 
 /// A text that needs six bytes for each of its own.
@@ -159,7 +163,7 @@ fn every_event_of_the_vm_has_a_name() {
         ),
         (
             Event::DeviceFailed {
-                slot: 1,
+                slot: 1.into(),
                 error: error(),
             },
             (
@@ -172,7 +176,7 @@ fn every_event_of_the_vm_has_a_name() {
         ),
         (
             Event::DiskError {
-                slot: 2,
+                slot: 2.into(),
                 error: error(),
             },
             (
@@ -185,7 +189,7 @@ fn every_event_of_the_vm_has_a_name() {
         ),
         (
             Event::DiskWaits {
-                slot: 2,
+                slot: 2.into(),
                 cause: WaitCause::NoSpace,
                 error: error(),
             },
@@ -198,7 +202,7 @@ fn every_event_of_the_vm_has_a_name() {
             ),
         ),
         (
-            Event::IoNotFinished { slot: 2 },
+            Event::IoNotFinished { slot: 2.into() },
             ("io_not_finished", None, Some("disks/disk0"), None, None),
         ),
     ];
@@ -218,7 +222,7 @@ fn every_event_of_the_vm_has_a_name() {
             "the reset waits",
         ),
         (
-            Event::BarHidden(bar(2)),
+            Event::BarHidden(bar(2.into())),
             "bar_hidden",
             Some("disks/disk0"),
             "BAR 4 of PCI slot 2 does not respond",
@@ -226,8 +230,14 @@ fn every_event_of_the_vm_has_a_name() {
         (
             Event::BarsNotAssigned {
                 bars: vec![
-                    (bar(2), memory(1 << 31)),
-                    (BarId { slot: 2, bar: 0 }, ports),
+                    (bar(2.into()), memory(1 << 31)),
+                    (
+                        BarId {
+                            slot: 2.into(),
+                            bar: 0,
+                        },
+                        ports,
+                    ),
                 ],
             },
             "bars_not_assigned",
@@ -240,7 +250,10 @@ fn every_event_of_the_vm_has_a_name() {
         (
             // About several devices.
             Event::BarsNotAssigned {
-                bars: vec![(bar(1), memory(1 << 20)), (bar(2), memory(1 << 12))],
+                bars: vec![
+                    (bar(1.into()), memory(1 << 20)),
+                    (bar(2.into()), memory(1 << 12)),
+                ],
             },
             "bars_not_assigned",
             None,
@@ -248,7 +261,7 @@ fn every_event_of_the_vm_has_a_name() {
         ),
         (
             Event::BarFailed {
-                bar: bar(1),
+                bar: bar(1.into()),
                 error: error(),
             },
             "bar_failed",
@@ -258,7 +271,7 @@ fn every_event_of_the_vm_has_a_name() {
         (
             // A device of the platform has no name.
             Event::BarNotRemoved {
-                bar: bar(31),
+                bar: bar(31.into()),
                 error: error(),
             },
             "bar_not_removed",
@@ -473,7 +486,7 @@ fn a_text_is_shortened() {
     events.add(
         0,
         &Event::DeviceFailed {
-            slot: 1,
+            slot: 1.into(),
             error: error(),
         },
         &names(),
@@ -995,7 +1008,7 @@ fn a_request_after_the_end_of_a_subscriber_has_room() {
 
     // The same, but nobody has gone. One subscriber has only begun to read again.
     let failed = Event::DeviceFailed {
-        slot: 1,
+        slot: 1.into(),
         error: "x".repeat(1000),
     };
     // More than the sockets can hold.
@@ -1078,7 +1091,7 @@ fn subscribers_that_read_nothing_stop_nobody() {
     let mut reader = follow(&server);
     let mut other = server.connect();
     let failed = Event::DeviceFailed {
-        slot: 1,
+        slot: 1.into(),
         error: "x".repeat(1000),
     };
     let mut position = 0;

@@ -18,6 +18,7 @@ use crate::blockers::{Blocker, Code};
 use crate::devices::{NotStopped, Unfinished};
 use crate::json::Value;
 use crate::machine::{Activity, LateAnswer, OperationError, PauseReasons, VmState};
+use crate::pci::PciSlot;
 use crate::pci::{PartlyRecorded, RecordedContent};
 use crate::save::{SaveError, Saved, SavedMoment, Success};
 use crate::saved::SavedId;
@@ -141,7 +142,7 @@ fn events(model: &Model) -> Vec<String> {
 
 fn running_vm() -> (Arc<Model>, Answering) {
     let mut now = machine(VmState::Running, None);
-    now.names.push((2, "disks/disk0".into()));
+    now.names.push((2.into(), "disks/disk0".into()));
     let model = Arc::new(Model::new(now));
     let answering = Answering::new(Arc::clone(&model) as _);
     (model, answering)
@@ -409,16 +410,16 @@ fn the_indices_have_to_fit_to_the_descriptors() {
 fn a_save_that_fails_or_is_canceled_tells_why() {
     let io = || io::Error::from_raw_os_error(libc::ENOSPC);
     let unfinished = Unfinished {
-        slot: 2,
+        slot: 2.into(),
         since: None,
     };
     let blocker = Blocker {
         code: Code::FailedIoHeld,
-        slot: Some(2),
+        slot: Some(2.into()),
         since: None,
     };
     let not_flushed = SaveError::Flush {
-        slot: 2,
+        slot: 2.into(),
         error: "bad".into(),
     };
     // Whether a later end of the VM loses data.
@@ -678,7 +679,7 @@ fn a_vm_that_was_saved_before_the_end_of_the_process_is_a_success() {
             assert!(progress.succeed(Success {
                 moment: saved.moment,
                 id: saved.id,
-                disks_not_flushed: vec![2],
+                disks_not_flushed: vec![2.into()],
                 disks_partly_recorded: Vec::new(),
             }));
             if is_canceled {
@@ -720,7 +721,7 @@ fn a_defect_after_the_vm_was_saved_does_not_hide_the_success() {
     let (model, answering) = running_vm();
     *model.save.lock().unwrap() = Box::new(|_, _, progress| {
         let moment = saved_at(0, 7).moment;
-        let disks_not_flushed = vec![2];
+        let disks_not_flushed = vec![2.into()];
         assert!(progress.succeed(Success {
             moment,
             id: SavedId([7; 16]),
@@ -742,7 +743,7 @@ fn a_success_tells_which_disks_were_not_flushed() {
     let (model, answering) = running_vm();
     *model.save.lock().unwrap() = Box::new(|_, _, _| {
         Ok(Saved {
-            disks_not_flushed: vec![2],
+            disks_not_flushed: vec![2.into()],
             ..saved()
         })
     });
@@ -761,7 +762,10 @@ fn a_success_tells_which_disks_were_partly_recorded() {
             chosen: 210,
         };
         Ok(Saved {
-            disks_partly_recorded: vec![PartlyRecorded { slot: 2, content }],
+            disks_partly_recorded: vec![PartlyRecorded {
+                slot: 2.into(),
+                content,
+            }],
             ..saved()
         })
     });
@@ -997,16 +1001,16 @@ fn the_list_of_the_largest_jobs_fits() {
     let jobs = crate::api::Jobs::default();
     let blocker = Blocker {
         code: Code::DeviceStateNotSaveable,
-        slot: Some(31),
+        slot: Some(31.into()),
         since: Some(Instant::now()),
     };
-    let names = [(31, "disks/disk31".to_owned())];
+    let names = [(31.into(), "disks/disk31".to_owned())];
     for _ in 0..MAX_JOBS {
         let job = jobs.begin(&"a".repeat(64), u64::MAX, 0, Instant::now());
         let job = job.unwrap();
         job.progress.set(u64::MAX);
         let error = crate::api::jobs::JobError {
-            slot: Some(31),
+            slot: Some(31.into()),
             blockers: vec![blocker; 97],
             ..crate::api::jobs::JobError::new(
                 "OperationBlocked",
@@ -1029,7 +1033,7 @@ fn the_list_of_the_largest_jobs_fits() {
 #[test]
 fn the_list_of_the_largest_successes_fits() {
     let jobs = crate::api::Jobs::default();
-    let slots = || 1..=30;
+    let slots = || (1..=30).map(PciSlot::from);
     let names: Vec<_> = slots().map(|n| (n, format!("disks/disk{n}"))).collect();
     let content = RecordedContent {
         recorded: 362,

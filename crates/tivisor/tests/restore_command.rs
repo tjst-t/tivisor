@@ -19,6 +19,7 @@ use tivisor::firmware::Firmware;
 use tivisor::host::Host;
 use tivisor::linux::Kernel;
 use tivisor::machine::{BootSource, Config, End, Machine};
+use tivisor::pci::PciSlot;
 use tivisor::save::SaveFiles;
 use tivisor::saved::{DeviceKind, DeviceSlot, FirmwareState, SavedState};
 use tivisor::serial::SerialInput;
@@ -254,7 +255,7 @@ impl Saved {
         let boot = if self.has_firmware {
             BootSource::Firmware(Firmware {
                 image: uefi::image_with(echo_firmware()).into(),
-                boot_order: (2..).take(self.disks.len()).collect(),
+                boot_order: (2..).take(self.disks.len()).map(PciSlot::from).collect(),
             })
         } else {
             BootSource::Kernel(Kernel::new(boot::bzimage(echo())))
@@ -750,7 +751,7 @@ fn a_guest_with_firmware_continues_and_restarts_without_the_image() {
     let mut saved = Saved::with_firmware(&[false, true]);
     let firmware = |saved: &Saved| saved.state().contents.firmware.unwrap();
     let first = firmware(&saved);
-    assert_eq!(first.boot_order, [2, 3]);
+    assert_eq!(first.boot_order, [2, 3].map(PciSlot::from));
     // A VM that was restored can be saved again.
     for (byte, letter) in [(b'b', 'B'), (b'c', 'B')] {
         let restored = saved.restore(&[]);
@@ -856,7 +857,10 @@ fn a_difference_in_a_device_of_every_vm_is_not_blamed_on_the_arguments() {
         let state = fs::read(&path).unwrap();
         saved.change(|state| {
             let functions = &mut state.contents.pci.functions;
-            let function = functions.iter_mut().find(|f| f.slot == slot).unwrap();
+            let function = functions
+                .iter_mut()
+                .find(|f| f.slot == slot.into())
+                .unwrap();
             // The device ID.
             function.registers[2] ^= 1;
         });
@@ -885,7 +889,7 @@ fn other_places_of_the_devices_are_not_blamed_on_the_arguments() {
             "the saved VM has no device for random numbers in PCI slot 1",
         ),
         (
-            |device| device.slot = 3,
+            |device| device.slot = 3.into(),
             2,
             "the saved VM has its devices in other PCI slots than the VMs of this command",
         ),
@@ -894,11 +898,15 @@ fn other_places_of_the_devices_are_not_blamed_on_the_arguments() {
         saved.change(|state| {
             let contents = &mut state.contents;
             let devices = &mut contents.configuration.devices;
-            let device = devices.iter_mut().find(|d| d.slot == slot).unwrap();
+            let device = devices.iter_mut().find(|d| d.slot == slot.into()).unwrap();
             change(device);
             // Both lists have to agree.
             let functions = &mut contents.pci.functions;
-            functions.iter_mut().find(|f| f.slot == slot).unwrap().slot = device.slot;
+            functions
+                .iter_mut()
+                .find(|f| f.slot == slot.into())
+                .unwrap()
+                .slot = device.slot;
         });
         let hint = "use the version of TiVisor that has saved the VM\n";
         saved.is_refused(
@@ -931,7 +939,7 @@ fn another_description_for_the_firmware_is_refused() {
     firmware(|f| f.items[0].checksum ^= 1);
     saved.is_refused(&mut saved.command(), &message("item 0x0"));
     // The list of the disks is made from this.
-    firmware(|f| f.boot_order = vec![3]);
+    firmware(|f| f.boot_order = vec![3.into()]);
     saved.is_refused(&mut saved.command(), &message("bootorder"));
     firmware(|f| f.device.position = 100);
     saved.is_refused(

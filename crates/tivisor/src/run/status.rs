@@ -8,6 +8,7 @@ use tivisor::blockers::IO_LIMIT;
 use tivisor::machine::{
     ChangedSinceSave, MachineHandle, OperationError, PauseReasons, PowerButtonError, VmState,
 };
+use tivisor::pci::PciSlot;
 use tivisor::save::{Progress, SaveError, SaveFiles, Saved, SavedMoment};
 
 use super::end::{Interruption, lock};
@@ -15,13 +16,13 @@ use super::{Arguments, RNG_SLOT, without_advice};
 use crate::output::Output;
 
 /// The names of the devices by their PCI slot.
-pub(super) fn device_names(arguments: &Arguments) -> Vec<(u8, String)> {
+pub(super) fn device_names(arguments: &Arguments) -> Vec<(PciSlot, String)> {
     let (disks, nics) = (arguments.disks.len(), arguments.nics.len());
     let (disks, nics) = arguments.boot.assign_slots(disks, nics);
-    let mut names = vec![(RNG_SLOT, "rng/rng0".into())];
+    let mut names = vec![(RNG_SLOT.into(), "rng/rng0".into())];
     for (kind, slots) in [("disks/disk", disks), ("nics/nic", nics)] {
         let slots = slots.into_iter().enumerate();
-        names.extend(slots.map(|(i, slot)| (slot, format!("{kind}{i}"))));
+        names.extend(slots.map(|(i, slot)| (slot.into(), format!("{kind}{i}"))));
     }
     names
 }
@@ -35,7 +36,7 @@ fn shared(interruption: &Mutex<Interruption>) -> (Events, Jobs) {
 pub(super) struct Source {
     instance: String,
     requires_instance: bool,
-    names: Vec<(u8, String)>,
+    names: Vec<(PciSlot, String)>,
     events: Events,
     jobs: Jobs,
     console: Console,

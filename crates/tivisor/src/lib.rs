@@ -80,6 +80,7 @@ mod open_file;
 pub mod ownership;
 pub mod pci;
 mod pci_layout;
+mod pci_slot;
 mod pci_state;
 pub mod pm_timer;
 pub mod power;

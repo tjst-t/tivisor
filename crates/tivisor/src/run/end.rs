@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use tivisor::api::{Console, EndReason, Events, Jobs, Replies, SocketFile};
 use tivisor::isolation::IsolationStatus;
 use tivisor::machine::{ChangedSinceSave, End, FailedWrites, MachineHandle, VmState};
+use tivisor::pci::PciSlot;
 use tivisor::save::SavedMoment;
 use tivisor::saved::SavedId;
 use tivisor::seccomp::{self, Allowed};
@@ -778,7 +779,7 @@ fn find_failed_writes(machine: &MachineHandle) -> [Option<String>; 3] {
 }
 
 fn describe_losses(writes: &FailedWrites) -> [Option<String>; 3] {
-    let text = |slots: &[u8], reason| Some(format!("{}, {reason}", could_not_write(slots)?));
+    let text = |slots: &[PciSlot], reason| Some(format!("{}, {reason}", could_not_write(slots)?));
     [
         text(&writes.waiting, "and the guest still waited for that"),
         text(
@@ -793,13 +794,13 @@ fn describe_losses(writes: &FailedWrites) -> [Option<String>; 3] {
 }
 
 /// `None` if there are no such disks.
-fn could_not_write(slots: &[u8]) -> Option<String> {
+fn could_not_write(slots: &[PciSlot]) -> Option<String> {
     let disks = match slots {
         [] => return None,
         [_] => "the disk",
         _ => "the disks",
     };
-    let slots: Vec<_> = slots.iter().map(u8::to_string).collect();
+    let slots: Vec<_> = slots.iter().map(PciSlot::to_string).collect();
     let slots = slots.join(", ");
     Some(format!(
         "the host could not write to {disks} in PCI slot {slots}"
@@ -1015,7 +1016,7 @@ mod tests {
     #[test]
     fn the_losses_come_before_the_reason() {
         // More than a VM can have.
-        let slots: Vec<u8> = (0..32).collect();
+        let slots: Vec<_> = (0..32).map(PciSlot::from).collect();
         let losses = describe_losses(&FailedWrites {
             waiting: slots.clone(),
             unknown: slots.clone(),

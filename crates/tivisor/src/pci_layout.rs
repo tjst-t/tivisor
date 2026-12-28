@@ -9,7 +9,7 @@ use crate::bars::{BarId, BarState, Placement, Wanted, place};
 use crate::bus::{BusEditor, BusError, ConfigChange, Device, Space, StillInUse};
 use crate::config_space::{BARS, Bar, BarKind, Decoding};
 use crate::host_work::{HostWork, ReportedFailures, SlowOperations, Wake};
-use crate::pci::{Mmconfig, PciFunction, PciRoot, SLOTS};
+use crate::pci::{Mmconfig, PciFunction, PciRoot, PciSlot, SLOTS};
 use crate::pci_state::{self, PciNotRestored, PciNotSaved, PciState};
 use crate::range_map::AddressRange;
 
@@ -47,7 +47,7 @@ pub(crate) struct PciLayout {
 /// What [`PciLayout::replace`] has done.
 struct Replaced {
     /// The functions with BARs that respond at new addresses. They do not know it yet.
-    moved: Vec<u8>,
+    moved: Vec<PciSlot>,
     /// Whether the host refused a BAR.
     refused: bool,
 }
@@ -125,7 +125,7 @@ impl PciLayout {
         let functions = functions(&self.root);
         // Otherwise the state could not be restored.
         let is_complete = functions.iter().all(|(slot, _, decoding)| {
-            let index = usize::from(*slot);
+            let index = usize::from(slot.device());
             self.bus_masters[index] == decoding.bus_master
                 && self.bus_master_stops[index] == decoding.bus_master_stops
         });
@@ -205,8 +205,8 @@ impl PciLayout {
     }
 
     /// Notes which functions have no I/O left that a vCPU has to wait for.
-    pub(crate) fn finish_stops(&self, is_waited_for: impl Fn(u8) -> bool) {
-        for (slot, stops) in (0..).zip(self.bus_master_stops) {
+    pub(crate) fn finish_stops(&self, is_waited_for: impl Fn(PciSlot) -> bool) {
+        for (slot, stops) in (0..).map(PciSlot::on_bus_0).zip(self.bus_master_stops) {
             if !is_waited_for(slot) {
                 self.root.finish_stops(slot, stops);
             }
@@ -216,7 +216,7 @@ impl PciLayout {
     /// Tells the functions whose bus master bit was turned off, also if it is on again.
     fn stop_bus_masters(&mut self, functions: &[Function], work: &mut HostWork) {
         for (slot, function, decoding) in functions {
-            let index = usize::from(*slot);
+            let index = usize::from(slot.device());
             let known =
                 std::mem::replace(&mut self.bus_master_stops[index], decoding.bus_master_stops);
             let stopped = !decoding.bus_master || decoding.bus_master_stops != known;
@@ -230,7 +230,7 @@ impl PciLayout {
     /// Tells the functions whose bus master bit was turned on.
     fn start_bus_masters(&mut self, functions: &[Function], work: &mut HostWork) {
         for (slot, function, decoding) in functions {
-            let told = &mut self.bus_masters[usize::from(*slot)];
+            let told = &mut self.bus_masters[usize::from(slot.device())];
             if decoding.bus_master && !std::mem::replace(told, true) {
                 function.bus_master_enabled(&mut work.operations);
             }
@@ -318,9 +318,9 @@ impl PciLayout {
     }
 }
 
-type Function<'a> = (u8, &'a Arc<dyn PciFunction>, Decoding);
+type Function<'a> = (PciSlot, &'a Arc<dyn PciFunction>, Decoding);
 
-fn find<'a>(functions: &[Function<'a>], slot: u8) -> &'a Arc<dyn PciFunction> {
+fn find<'a>(functions: &[Function<'a>], slot: PciSlot) -> &'a Arc<dyn PciFunction> {
     let found = functions.iter().find(|(s, ..)| *s == slot);
     found.expect("a function is never removed").1
 }
@@ -651,7 +651,7 @@ mod tests {
             self.editor.pci.as_ref().unwrap().hidden().collect()
         }
 
-        fn failures(&mut self) -> Vec<u8> {
+        fn failures(&mut self) -> Vec<PciSlot> {
             let failures = self.editor.pci.as_mut().unwrap().take_failures();
             failures.iter().map(|(id, _)| id.slot).collect()
         }
@@ -729,7 +729,7 @@ mod tests {
         // A write reaches the same BAR, and the change says who asks.
         for (n, bar, slot) in [(0, 0, 1), (1, OTHER, 1), (2, 0, 2), (3, OTHER, 2)] {
             let change = machine.bus.mmio_write(at(n), &[bar]);
-            assert_eq!(change, Some(ConfigChange::UpdatePci(Some(slot))));
+            assert_eq!(change, Some(ConfigChange::UpdatePci(Some(slot.into()))));
         }
 
         // Only one BAR moves.
@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(
             machine.hidden(),
             [BarId {
-                slot: 1,
+                slot: 1.into(),
                 bar: OTHER
             }]
         );
@@ -770,7 +770,7 @@ mod tests {
             ]
         );
         assert_eq!(operations, DETACH + ATTACH + REFUSED);
-        assert_eq!(machine.failures(), [1]);
+        assert_eq!(machine.failures(), [1].map(PciSlot::from));
         assert_eq!(machine.hidden(), []);
         // Nor is it later, while it is still refused.
         assert_eq!(machine.calls(), (vec![], 0));
@@ -794,7 +794,7 @@ mod tests {
                 Attached(2)
             ]
         );
-        assert_eq!(machine.failures(), [1]);
+        assert_eq!(machine.failures(), [1].map(PciSlot::from));
         assert_eq!((machine.read(LOW), machine.read(LOW + SIZE)), (2, 0xff));
         // The registers still have the address, and it is not tried again.
         assert_eq!(
@@ -813,7 +813,7 @@ mod tests {
         machine.host.lock().unwrap().refuse_attach = vec![LOW];
         let (calls, _) = machine.set(1, MEMORY, LOW);
         assert_eq!(calls, [Attach(1, 0, LOW), Attach(2, 0, LOW)]);
-        assert_eq!(machine.failures(), [1, 2]);
+        assert_eq!(machine.failures(), [1, 2].map(PciSlot::from));
         // A new address is tried.
         let next = LOW + SIZE;
         assert_eq!(
@@ -832,7 +832,7 @@ mod tests {
         let Err(UpdateError::NotDetached { bar, error }) = machine.update() else {
             panic!("the BAR was removed");
         };
-        assert_eq!((bar.slot, bar.bar), (1, 0));
+        assert_eq!((bar.slot, bar.bar), (1.into(), 0));
         assert_eq!(error.raw_os_error(), Some(libc::EIO));
     }
 
@@ -888,7 +888,7 @@ mod tests {
         command(&machine, 0);
         let work = machine.update().unwrap();
         assert_eq!(work.operations.count(), 2 * BUS_MASTER_OFF);
-        let state = || work.io.iter().map(|io| (io.slot, io.is_done()));
+        let state = || work.io.iter().map(|io| (io.slot.device(), io.is_done()));
         assert!(state().eq([(1, false), (2, false)]));
         let mut in_flight = std::mem::take(&mut machine.host.lock().unwrap().io);
         in_flight.remove(1).complete();

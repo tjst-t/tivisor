@@ -34,7 +34,7 @@ use crate::clock::ClockState;
 use crate::cpuid::told_uefi_address_bits;
 use crate::interrupts::IoapicState;
 use crate::lpc;
-use crate::pci::PciState;
+use crate::pci::{PciSlot, PciState};
 use crate::power::PowerState;
 use crate::rtc::RtcState;
 use crate::serial::SerialState;
@@ -309,10 +309,10 @@ impl SavedState {
         let unfinished = ioapic.check_eois(vcpus.iter().map(|vcpu| &vcpu.lapic));
         unfinished.map_err(|e| wrong("ioapic")(e.into()))?;
         // The host bridge comes first. The bridge for the firmware has the last slot.
-        let slots = [0]
+        let slots = [PciSlot::on_bus_0(0)]
             .into_iter()
             .chain(configuration.devices.iter().map(|d| d.slot))
-            .chain(has_firmware.then_some(lpc::SLOT));
+            .chain(has_firmware.then_some(lpc::SLOT.into()));
         let is_same = pci.functions.iter().map(|f| f.slot).eq(slots);
         check("pci", is_same, "the slots of the devices")
     }

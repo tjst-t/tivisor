@@ -334,7 +334,10 @@ fn devices_continue_if_one_does_not_stop() {
         }
         let list = unfinished(devices.stop(SHORT));
         let slots: Vec<_> = list.iter().map(|device| device.slot).collect();
-        assert!(slots.starts_with(&[SLOT]) && slots.len() <= 2, "{slots:?}");
+        assert!(
+            slots.starts_with(&[SLOT.into()]) && slots.len() <= 2,
+            "{slots:?}"
+        );
         let since = list[0].since.unwrap();
         assert!(start <= since && since <= begun);
         let error = NotStopped::Unfinished(list).to_string();
@@ -375,7 +378,7 @@ fn a_device_with_lost_io_does_not_stop() {
         assert!(matches!(
             list[..],
             [Unfinished {
-                slot: SLOT,
+                slot: PCI_SLOT,
                 since: Some(_)
             }]
         ));
@@ -902,7 +905,7 @@ fn a_stop_does_not_extend_a_wait_for_io() {
     disk.stop();
     disk.device.bus_master_enabled(&mut disk.work.operations);
     let (sender, stopped) = channel();
-    disk.device.stop(StopCompletion::new(SLOT, sender));
+    disk.device.stop(StopCompletion::new(SLOT.into(), sender));
     assert_eq!(state.progress(), (1, 0), "a request began");
     assert!(state.waiting.lock().unwrap().is_empty());
     state.finish_one();
@@ -929,7 +932,7 @@ fn a_stop_does_not_extend_a_wait_for_io() {
 fn a_stop_is_complete_only_after_the_waits_for_io() {
     /// Notes whether the stop was complete when a vCPU was told to continue.
     struct Vcpu {
-        stopped: Mutex<Receiver<(u8, StopResult)>>,
+        stopped: Mutex<Receiver<(PciSlot, StopResult)>>,
         came_first: AtomicBool,
     }
     impl Wake for Vcpu {
@@ -972,7 +975,7 @@ fn a_stop_is_complete_only_after_the_waits_for_io() {
         if !ends_later {
             end_io();
         }
-        disk.device.stop(StopCompletion::new(SLOT, sender));
+        disk.device.stop(StopCompletion::new(SLOT.into(), sender));
         if ends_later {
             assert!(!disk.work.io[0].is_done());
             end_io();
@@ -1054,7 +1057,7 @@ fn the_oldest_io_is_known_without_a_stop() {
     let oldest = || {
         let facts = devices.facts().unwrap();
         let slots: Vec<_> = facts.iter().map(|f| f.slot).collect();
-        assert_eq!(slots, [0, SLOT, SLOT + 1]);
+        assert_eq!(slots, [0, SLOT, SLOT + 1].map(PciSlot::from));
         let saveable: Vec<_> = facts.iter().map(|f| f.is_saveable).collect();
         assert_eq!(saveable, [true, false, true]);
         assert_eq!([facts[0].oldest_io, facts[2].oldest_io], [None; 2]);

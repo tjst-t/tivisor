@@ -167,7 +167,7 @@ fn a_change_that_takes_too_long_is_reported() {
     let events = machine.events.lock().unwrap();
     let event = events.recv_timeout(TIMEOUT);
     let time = start.elapsed();
-    assert_eq!(event, Ok(Event::IoNotFinished { slot: SLOT }));
+    assert_eq!(event, Ok(Event::IoNotFinished { slot: SLOT.into() }));
     assert!(time >= Duration::from_secs(30), "{time:?}");
     // The time did not begin again with the second start.
     let time = restart.elapsed();
@@ -319,7 +319,10 @@ fn a_stop_waits_for_the_change_up_to_its_limit() {
         panic!("the device has stopped");
     };
     assert_eq!(list.len(), 1);
-    assert!(list[0].slot == SLOT && list[0].since.is_some(), "{list:?}");
+    assert!(
+        list[0].slot == SLOT.into() && list[0].since.is_some(),
+        "{list:?}"
+    );
     // The operator tries again until the host has finished.
     drop(busy);
     let stopped = devices.stop(TIMEOUT).unwrap();
@@ -377,7 +380,7 @@ fn the_end_of_the_vm_counts_the_change_as_unfinished() {
     let busy = tap.busy.lock().unwrap();
     let _driver = begin(&machine, &tap, EVERYTHING);
     let mut work = HostWork::without_control();
-    let io = work.wait_for_io(SLOT);
+    let io = work.wait_for_io(SLOT.into());
     machine.functions[0].vm_ended(&mut work.operations, io);
     // Also without the device.
     machine.end();

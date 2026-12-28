@@ -10,6 +10,7 @@ use std::fmt;
 use crate::address_map::PciWindows;
 use crate::bus::Space;
 use crate::config_space::{Bar, BarKind};
+use crate::pci::PciSlot;
 use crate::range_map::AddressRange;
 
 /// Names a BAR. The order decides which of several hidden BARs appears first, so it
@@ -17,7 +18,7 @@ use crate::range_map::AddressRange;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BarId {
     /// Device number on bus 0.
-    pub slot: u8,
+    pub slot: PciSlot,
     /// Index of its first register, from 0 to 5.
     pub bar: u8,
 }
@@ -164,7 +165,7 @@ pub struct BarsDoNotFit {
     /// How many addresses are missing.
     pub missing: u128,
     /// The device that needs the most of them.
-    pub slot: u8,
+    pub slot: PciSlot,
 }
 
 impl fmt::Display for BarsDoNotFit {
@@ -222,11 +223,13 @@ pub(crate) fn assign(
             next += u128::from(bar.size);
         }
         if next > u128::from(end) {
-            let mut needs = BTreeMap::<u8, u128>::new();
+            let mut needs = BTreeMap::<PciSlot, u128>::new();
             for (id, bar) in &bars {
                 *needs.entry(id.slot).or_default() += u128::from(bar.size);
             }
-            let most = needs.iter().max_by_key(|&(&slot, &size)| (size, !slot));
+            let most = needs
+                .iter()
+                .max_by_key(|&(&slot, &size)| (size, std::cmp::Reverse(slot)));
             return Err(BarsDoNotFit {
                 kind: largest.kind,
                 missing: next - u128::from(end),
@@ -249,6 +252,7 @@ mod tests {
     }
 
     fn id(slot: u8, bar: u8) -> BarId {
+        let slot = slot.into();
         BarId { slot, bar }
     }
 
@@ -283,7 +287,9 @@ mod tests {
         *placement = place(wanted, placement);
         assert_eq!(place(wanted, placement), *placement, "it is stable");
         let visible = placement.visible();
-        visible.map(|(id, _, r)| (id.slot, r.start())).collect()
+        visible
+            .map(|(id, _, r)| (id.slot.device(), r.start()))
+            .collect()
     }
 
     fn place_new(wanted: &[Wanted]) -> Vec<(u8, u64)> {
@@ -457,7 +463,7 @@ mod tests {
 
             let visible: Vec<_> = placement.visible().map(|(id, _, r)| (id, r)).collect();
             for (n, (id, range)) in visible.iter().enumerate() {
-                let slot = usize::from(id.slot);
+                let slot = usize::from(id.slot.device());
                 assert_eq!((range.start(), range.len()), (addresses[slot], sizes[slot]));
                 assert!(
                     WINDOWS
@@ -548,7 +554,7 @@ mod tests {
             BarsDoNotFit {
                 kind: BarKind::Memory32,
                 missing: 0x1000,
-                slot: 2
+                slot: 2.into()
             }
         );
         // The window does not begin at a multiple of 2 GiB, so it has no use for this.
@@ -559,7 +565,7 @@ mod tests {
         let top = range(48 << 40, (16 << 40) - 0x1_0000);
         let bars = [(id(7, 2), bar(MEMORY_64, 16 << 40))];
         let error = assign(&bars, &self::windows(Some(top))).unwrap_err();
-        assert_eq!((error.missing, error.slot), (0x1_0000, 7));
+        assert_eq!((error.missing, error.slot), (0x1_0000, 7.into()));
 
         let bars = [(id(7, 2), bar(MEMORY_64, GIB))];
         let error = assign(&bars, &windows).unwrap_err();
@@ -575,6 +581,6 @@ mod tests {
         let windows = windows(Some(range(32 * GIB, 32 * GIB)));
         let error = assign(&bars, &windows).unwrap_err();
         assert_eq!(error.missing, (32_u128 << 63) - u128::from(64 * GIB));
-        assert_eq!(error.slot, 1);
+        assert_eq!(error.slot, 1.into());
     }
 }
