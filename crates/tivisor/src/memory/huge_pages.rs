@@ -9,20 +9,31 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use super::{GuestMemory, Mapping};
 use crate::host_files::HostFiles;
 use crate::range_map::AddressRange;
+use crate::seccomp::{self, Allowed};
 use crate::vm::VmError;
 
 /// Size of the pages.
 pub(super) const HUGE_PAGE: usize = 2 << 20;
 
-/// How many bytes are prepared between two checks for a request to end. This takes less than
+/// Size of a small page.
+const PAGE: usize = 0x1000;
+
+/// How many bytes a thread prepares between two checks for a request to end. This takes less than
 /// 0.1 seconds of CPU time. Other sizes were not faster.
 const PART: usize = 64 << 20;
+
+/// How many threads prepare the RAM at most, and how much RAM there has to be for each. More
+/// threads were hardly faster or even slower, because the kernel lets them wait for each other,
+/// and they would take the CPUs from other VMs.
+const MAX_THREADS: usize = 8;
+const RAM_PER_THREAD: u64 = 256 << 20;
 
 /// After so many failures in a row, the rest of a part keeps its small pages. The host then
 /// has no free 2 MiB pages at the moment, and each attempt can take long, because the kernel
@@ -45,9 +56,11 @@ pub enum RamAllocation {
     /// `shmem_enabled` and `hugepages-2048kB/shmem_enabled` of the host allow it.
     #[default]
     OnDemand,
-    /// All pages are allocated before the VM starts, and then combined to 2 MiB pages. This
+    /// All pages are allocated before the VM starts, and combined to 2 MiB pages. This
     /// works with the usual settings of the host, but every start and every reset takes
-    /// longer, and the VM uses all of its RAM from the beginning. The exceptions are `deny`
+    /// longer, and the VM uses all of its RAM from the beginning. Up to 8 threads do it at the
+    /// same time, but not more than this process had CPUs when it began, and only with at least
+    /// 256 MiB of RAM for each. The exceptions from the usual settings are `deny`
     /// in `shmem_enabled` and, for some versions of Linux, `never` in
     /// `hugepages-2048kB/shmem_enabled` or `force` in `shmem_enabled` without `inherit` in
     /// the other one.
@@ -205,6 +218,7 @@ impl GuestMemory {
             &self.mapping,
             &parts,
             allocation.allocation,
+            threads(len, allocation.files.cpus),
             allocation.files.pagemap.file(),
             canceled,
         )
@@ -230,17 +244,26 @@ fn read_meminfo(files: &HostFiles) -> io::Result<String> {
     files.meminfo.read()
 }
 
-/// `pagemap` tells the state of the pages. A process may not be allowed to read it.
+/// How many threads prepare RAM of this size, with the calling one.
+fn threads(len: u64, cpus: usize) -> usize {
+    let useful = usize::try_from(len / RAM_PER_THREAD).unwrap_or(MAX_THREADS);
+    useful.min(cpus).clamp(1, MAX_THREADS)
+}
+
+/// `threads` is only for [`RamAllocation::Prepared`]. `pagemap` tells the state of the pages. A
+/// process may not be allowed to read it.
 fn prepare(
     mapping: &Mapping,
     ranges: &[Range<usize>],
     allocation: RamAllocation,
+    threads: usize,
     pagemap: io::Result<&File>,
     canceled: &dyn Fn() -> bool,
 ) -> Result<RamStatus, VmError> {
     let mut error = None;
+    let advise = |range, advice| mapping.advise(range, advice);
     // This fails only if the kernel has no support for such pages.
-    if let Err(e) = mapping.advise(0..mapping.len, libc::MADV_HUGEPAGE) {
+    if let Err(e) = advise(0..mapping.len, libc::MADV_HUGEPAGE) {
         error = Some(e);
     }
     let checked: Vec<_> = match allocation {
@@ -251,13 +274,14 @@ fn prepare(
             if let Some(sample) = &sample {
                 // One access is enough for the kernel to choose the size of the page. It does
                 // not change the content.
-                populate(mapping, sample.start..sample.start + 0x1000)
+                populate(&advise, sample.start..sample.start + PAGE)
                     .map_err(VmError::AllocateRam)?;
             }
             sample.into_iter().collect()
         }
         RamAllocation::Prepared => {
-            allocate_all(mapping, ranges, canceled, &mut error)?;
+            let combining = allocate_all(&advise, ranges, threads, canceled)?;
+            error = error.or(combining);
             ranges.iter().map(whole_blocks).collect()
         }
     };
@@ -297,28 +321,142 @@ fn describe(error: &io::Error, allocation: RamAllocation) -> String {
     }
 }
 
-/// Allocates all pages of `ranges` and combines them. `error` receives the first error of
-/// combining them.
+/// Gives the kernel an advice for a part of the RAM ([`Mapping::advise`]).
+type Advise<'a> = dyn Fn(Range<usize>, libc::c_int) -> io::Result<()> + Sync + 'a;
+
+/// Allocates all pages of `ranges` and combines them. Returns the error if some could not be
+/// combined.
+///
+/// Up to `threads` threads do it, and fewer if the process may not create so many. Only this one
+/// asks `canceled`, and all others have ended when this returns.
+///
+/// # Panics
+///
+/// If one of the threads panics.
 fn allocate_all(
-    mapping: &Mapping,
+    advise: &Advise<'_>,
     ranges: &[Range<usize>],
+    threads: usize,
     canceled: &dyn Fn() -> bool,
-    error: &mut Option<io::Error>,
-) -> Result<(), VmError> {
-    for range in ranges {
-        let mut start = range.start;
-        while start < range.end {
-            if canceled() {
-                return Err(VmError::Canceled);
-            }
-            let part = start..range.end.min((start + 1).next_multiple_of(PART));
-            start = part.end;
-            populate(mapping, part.clone()).map_err(VmError::AllocateRam)?;
-            let combine = |blocks| mapping.advise(blocks, libc::MADV_COLLAPSE);
-            combine_blocks(whole_blocks(&part), combine, canceled, error)?;
+) -> Result<Option<io::Error>, VmError> {
+    let work = Work::new(advise, ranges);
+    let (own, others) = seccomp::with_helpers(
+        "ram",
+        &Allowed::common(),
+        threads - 1,
+        || work.run(&|| false),
+        || work.run(canceled),
+    );
+    let mut allocated = 0;
+    let (mut combining, mut end) = (None, Ok(()));
+    for done in [own].into_iter().chain(others) {
+        allocated += done.allocated;
+        combining = combining.or(done.combining);
+        // The others were only canceled because of the first one.
+        if matches!(end, Ok(()) | Err(VmError::Canceled)) && done.end.is_err() {
+            end = done.end;
         }
     }
-    Ok(())
+    end?;
+    // Forgotten RAM would not be noticed, because the guest gets it when it uses it.
+    let len: usize = ranges.iter().map(|r| r.len()).sum();
+    assert_eq!(allocated, len, "a part of the RAM was not prepared");
+    Ok(combining)
+}
+
+/// RAM that several threads prepare. Each of them takes the next part when it has done one.
+struct Work<'a> {
+    advise: &'a Advise<'a>,
+    parts: Vec<Range<usize>>,
+    /// Index of the next part.
+    next: AtomicUsize,
+    /// The result cannot be used any more, so nobody has to go on.
+    stop: AtomicBool,
+}
+
+/// What one thread has done.
+struct Done {
+    /// Bytes.
+    allocated: usize,
+    /// The first error of combining the pages. The RAM is still usable.
+    combining: Option<io::Error>,
+    end: Result<(), VmError>,
+}
+
+impl<'a> Work<'a> {
+    fn new(advise: &'a Advise<'a>, ranges: &[Range<usize>]) -> Self {
+        let mut parts = Vec::new();
+        for range in ranges {
+            let mut start = range.start;
+            while start < range.end {
+                let end = range.end.min((start + 1).next_multiple_of(PART));
+                parts.push(start..end);
+                start = end;
+            }
+        }
+        Self {
+            advise,
+            parts,
+            next: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    /// Prepares parts until there are no more, or until one of the threads has to give up.
+    fn run(&self, canceled: &dyn Fn() -> bool) -> Done {
+        /// If this thread panics, the others would otherwise prepare the rest for nothing.
+        struct StopOnPanic<'a>(&'a AtomicBool);
+        impl Drop for StopOnPanic<'_> {
+            fn drop(&mut self) {
+                if thread::panicking() {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let _stop = StopOnPanic(&self.stop);
+
+        let canceled = || self.stop.load(Ordering::Relaxed) || canceled();
+        let mut done = Done {
+            allocated: 0,
+            combining: None,
+            end: Ok(()),
+        };
+        while let Some(part) = self.parts.get(self.next.fetch_add(1, Ordering::Relaxed)) {
+            let result = self.allocate(part, &canceled, &mut done.combining);
+            if result.is_err() {
+                self.stop.store(true, Ordering::Relaxed);
+                done.end = result;
+                break;
+            }
+            done.allocated += part.len();
+        }
+        done
+    }
+
+    /// Allocates one part, in 2 MiB pages if that is possible.
+    ///
+    /// The kernel can combine a block as soon as one of its small pages exists. It then takes a
+    /// page of 2 MiB and clears what is missing. If all small pages existed before, it would clear
+    /// everything twice. If the host allows 2 MiB pages in shared memory, the first access
+    /// already creates one, and there is nothing to combine.
+    fn allocate(
+        &self,
+        part: &Range<usize>,
+        canceled: &dyn Fn() -> bool,
+        error: &mut Option<io::Error>,
+    ) -> Result<(), VmError> {
+        if canceled() {
+            return Err(VmError::Canceled);
+        }
+        let blocks = whole_blocks(part);
+        for block in blocks.clone().step_by(HUGE_PAGE) {
+            populate(self.advise, block..block + PAGE).map_err(VmError::AllocateRam)?;
+        }
+        let combine = |blocks| (self.advise)(blocks, libc::MADV_COLLAPSE);
+        combine_blocks(blocks, combine, canceled, error)?;
+        // The ends that are not a whole block, and the blocks that keep small pages.
+        populate(self.advise, part.clone()).map_err(VmError::AllocateRam)
+    }
 }
 
 /// Combines the pages of whole blocks with `combine`, as far as that is possible.
@@ -370,9 +508,9 @@ fn combine_block(
 
 /// Allocates all pages of a range. Without this, a lack of memory would end the process at
 /// the first access.
-fn populate(mapping: &Mapping, range: Range<usize>) -> io::Result<()> {
+fn populate(advise: &Advise<'_>, range: Range<usize>) -> io::Result<()> {
     loop {
-        match mapping.advise(range.clone(), libc::MADV_POPULATE_WRITE) {
+        match advise(range.clone(), libc::MADV_POPULATE_WRITE) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             // An access would have caused SIGBUS.
             Err(e) if e.raw_os_error() == Some(libc::EFAULT) => {

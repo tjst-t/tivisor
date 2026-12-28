@@ -1008,11 +1008,21 @@ fn a_signal_ends_the_process_while_the_ram_is_prepared() {
             });
             // Most of the work is left. This number is not exact.
             let is_preparing = used() < (RAM_MIB << 10) / 4;
-            // Of the main thread, which prepares the RAM. The one for the signals then does not
-            // have to wait for it on a busy host.
-            // SAFETY: the call has no memory operand.
-            let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, process.0.id(), 19) };
-            assert_eq!(result, 0);
+            // Of all threads that prepare the RAM. The one for the signals then does not have to
+            // wait for them on a busy host. None of them can be created or end now.
+            let mut preparing = 0;
+            for thread in fs::read_dir(format!("/proc/{}/task", process.0.id())).unwrap() {
+                let thread = thread.unwrap();
+                if fs::read_to_string(thread.path().join("comm")).unwrap() == "signals\n" {
+                    continue;
+                }
+                let id = thread.file_name().into_string().unwrap().parse().unwrap();
+                // SAFETY: the call has no memory operand.
+                let result = unsafe { libc::setpriority(libc::PRIO_PROCESS, id, 19) };
+                assert_eq!(result, 0);
+                preparing += 1;
+            }
+            assert!(preparing >= 1);
             process.signal(signal);
             process.signal(libc::SIGCONT);
             let used = most_memory(&process);
@@ -1073,15 +1083,18 @@ fn a_program_that_cannot_read_its_page_map_says_so() {
 fn prepared_ram_is_possible_after_a_reset() {
     let files = Directory::new();
     let kernel = files.file("kernel", &bzimage(triple_fault()));
-    let mut command = prepared(&kernel, 64);
-    limit(&mut command, libc::RLIMIT_AS, 2 << 30);
-    let mut process = Process::start(&mut command);
-    let output = wait_until_ready(&mut process, 4);
-    process.signal(libc::SIGTERM);
-    let (code, _, errors) = process.finish();
-    join(output);
-    assert_eq!(code, Some(143), "{errors}");
-    assert!(!errors.contains("error:"), "{errors}");
+    // With 1 GiB, several threads do it, which are restricted like the others.
+    for (memory_mib, limit_gib) in [(64, 2), (1024, 4)] {
+        let mut command = prepared(&kernel, memory_mib);
+        limit(&mut command, libc::RLIMIT_AS, limit_gib << 30);
+        let mut process = Process::start(&mut command);
+        let output = wait_until_ready(&mut process, 4);
+        process.signal(libc::SIGTERM);
+        let (code, _, errors) = process.finish();
+        join(output);
+        assert_eq!(code, Some(143), "{errors}");
+        assert!(!errors.contains("error:"), "{errors}");
+    }
 }
 
 /// With several, threads open files of the host while the VM runs. A choice of the user is kept.

@@ -7,8 +7,8 @@
 //! keeps it from most of the kernel. It is not a border, because the thread shares the memory of
 //! the whole process.
 //!
-//! TiVisor creates all of its threads with [`spawn`] or [`start`], so that none can be without a
-//! list (D-41). Clippy refuses the functions of the standard library for that.
+//! TiVisor creates all of its threads with [`spawn`], [`start`] or `with_helpers`, so that none can
+//! be without a list (D-41). Clippy refuses the functions of the standard library for that.
 //!
 //! The whole process also has a list, and other restrictions, see [`crate::isolation`].
 //!
@@ -472,5 +472,51 @@ pub fn spawn<T: Send + 'static>(
     start(name, allowed, || {}, run)?.wait()
 }
 
+/// Runs `work` on this thread, and at the same time `help` on up to `count` new threads, which can
+/// only make these system calls. Returns the results of both when all of them have ended.
+///
+/// There are fewer new threads, or none, if the process may not create so many, or if one cannot
+/// be restricted. `work` therefore has to be able to do everything alone.
+///
+/// # Panics
+///
+/// If `help` panics, with the same content.
+pub(crate) fn with_helpers<T, H: Send>(
+    name: &str,
+    allowed: &Allowed,
+    count: usize,
+    help: impl Fn() -> H + Sync,
+    work: impl FnOnce() -> T,
+) -> (T, Vec<H>) {
+    let help = &help;
+    #[expect(clippy::disallowed_methods, reason = "this is the replacement")]
+    thread::scope(|scope| {
+        let mut helpers = Vec::new();
+        for _ in 0..count {
+            #[cfg(test)]
+            if tests::MOST_HELPERS.get() == helpers.len() {
+                break;
+            }
+            let restrictions = isolation::for_new_thread(name, allowed);
+            let thread = thread::Builder::new().name(name.into());
+            let thread = thread.spawn_scoped(scope, move || {
+                let applied = restrictions.apply(allowed);
+                applied.ok().map(|()| help())
+            });
+            match thread {
+                Ok(thread) => helpers.push(thread),
+                Err(_) => break,
+            }
+        }
+        let result = work();
+        // The end of the scope would only wait for the functions, and not for the threads.
+        let ended: Vec<_> = helpers.into_iter().map(|h| h.join()).collect();
+        let helped = ended
+            .into_iter()
+            .filter_map(|ended| ended.unwrap_or_else(|payload| panic::resume_unwind(payload)));
+        (result, helped.collect())
+    })
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

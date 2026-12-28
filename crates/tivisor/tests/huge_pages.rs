@@ -155,11 +155,15 @@ fn a_vm_without_2_mib_pages_runs_and_warns_once() {
     );
     // The guest itself uses almost nothing. Without 2 MiB pages, each page that was forgotten is
     // missing in the file.
-    for (allocation, checked, allocated) in [
-        (RamAllocation::OnDemand, 2 << 20, 0..RAM / 16),
-        (RamAllocation::Prepared, RAM, RAM..RAM + 1),
+    // Several threads prepare the larger RAM.
+    const LARGE: u64 = 1 << 30;
+    for (allocation, ram, checked, allocated) in [
+        (RamAllocation::OnDemand, RAM, 2 << 20, 0..RAM / 16),
+        (RamAllocation::Prepared, RAM, RAM, RAM..RAM + 1),
+        (RamAllocation::Prepared, LARGE, LARGE, LARGE..LARGE + 1),
     ] {
         let (machine, parts) = Remote::create_with(1, nothing(), |config| {
+            config.ram = ram;
             config.ram_allocation = allocation;
         });
         // Known before the VM runs.
@@ -186,7 +190,8 @@ fn a_vm_without_2_mib_pages_runs_and_warns_once() {
 /// The request arrives while the RAM of the next VM is allocated.
 #[test]
 fn the_end_does_not_wait_until_the_ram_is_prepared() {
-    const LARGE: u64 = 512 << 20;
+    // Several threads prepare it.
+    const LARGE: u64 = 1 << 30;
     let _alone = alone();
     // On a busy host, this test can be too late, but the end must work even then.
     for attempt in 1.. {

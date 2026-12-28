@@ -2,10 +2,12 @@
 //!
 //! All of them are opened once, before the first VM. A VM that starts after a reset uses the same
 //! descriptors, so that this process does not have to open files any more when a guest has run.
+//! The number of CPUs is here too, because it needs files.
 
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::FileExt;
+use std::thread;
 
 /// The largest difference between the TSC frequencies that KVM ignores. The host can change it.
 pub(crate) const KVM_TOLERANCE_PATH: &str = "/sys/module/kvm/parameters/tsc_tolerance_ppm";
@@ -61,6 +63,9 @@ pub(crate) struct HostFiles {
     pub(crate) meminfo: HostFile,
     /// [`KVM_TOLERANCE_PATH`].
     pub(crate) kvm_tolerance: HostFile,
+    /// How many CPUs this process could use when it began, with the limit of its cgroup. A limit
+    /// that changes later has no effect here.
+    pub(crate) cpus: usize,
 }
 
 impl HostFiles {
@@ -71,6 +76,7 @@ impl HostFiles {
             pagemap: Self::open_page_map(),
             meminfo: HostFile::open("/proc/meminfo"),
             kvm_tolerance: HostFile::open(KVM_TOLERANCE_PATH),
+            cpus: thread::available_parallelism().map_or(1, usize::from),
         }
     }
 

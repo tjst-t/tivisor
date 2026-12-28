@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs::File;
 use std::hint::black_box;
 use std::io::{self, Read};
@@ -5,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -13,6 +14,11 @@ use super::*;
 /// `AUDIT_ARCH_X86_64` and `AUDIT_ARCH_I386` in `linux/audit.h`.
 const X86_64: u32 = 0xc000_003e;
 const I386: u32 = 0x4000_0003;
+
+thread_local! {
+    /// How many threads [`with_helpers`] can create, when this thread calls it.
+    pub(crate) static MOST_HELPERS: Cell<usize> = const { Cell::new(usize::MAX) };
+}
 
 impl Allowed {
     /// What the kernel does for a call. This executes the program like the kernel.
@@ -637,4 +643,45 @@ fn a_thread_can_report_its_errors() {
         assert_eq!(status.signal(), Some(libc::SIGABRT), "{scenario}: {text}");
         assert!(text.contains(reason), "{text}");
     }
+}
+
+#[test]
+fn helpers_are_restricted_and_have_ended_before_the_result() {
+    /// Counts a thread when it ends. This is later than the end of `help`, and takes some time, so
+    /// that a missing wait is noticed.
+    struct End;
+    static ENDED: AtomicUsize = AtomicUsize::new(0);
+    impl Drop for End {
+        fn drop(&mut self) {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(20) {
+                thread::yield_now();
+            }
+            ENDED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    thread_local!(static END: End = const { End });
+    let help = || {
+        END.with(|_| ());
+        let error = File::open("/dev/null").unwrap_err();
+        (thread::current().name().map(String::from), error.kind())
+    };
+    let (own, helped) = with_helpers("helper", &Allowed::common(), 3, help, || 7);
+    assert_eq!(own, 7);
+    let expected = (Some("helper".into()), io::ErrorKind::PermissionDenied);
+    assert_eq!(helped, vec![expected; 3]);
+    assert_eq!(ENDED.load(Ordering::Relaxed), 3);
+}
+
+/// Without a list, `help` must not run. `work` can do it alone.
+#[test]
+fn a_helper_that_cannot_be_restricted_does_nothing() {
+    let mut allowed = Allowed::common();
+    // More than the kernel accepts.
+    for _ in 0..libc::BPF_MAXINSNS {
+        allowed.add(libc::SYS_futex, []);
+    }
+    let help = || panic!("it has no list");
+    let (own, helped) = with_helpers::<_, ()>("helper", &allowed, 2, help, || 7);
+    assert_eq!((own, helped.len()), (7, 0));
 }

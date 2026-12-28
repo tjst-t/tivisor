@@ -94,6 +94,18 @@ TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect scripts/test-on-kernel
 
 This needs nested virtualization, QEMU, and 32 GiB of memory by default. The script lists what else it needs, and does not change the host. The KVM of the host is still involved, so this does not replace a test on a physical host.
 
+The kernel in that VM does not give 2 MiB pages for shared memory by default. `SHMEM_ENABLED` changes this setting, only in the VM. These are the tests of the RAM with such pages:
+
+```sh
+SHMEM_ENABLED=advise TEST_NAME=memory::huge_pages::tests::ram_on_demand_depends_on_the_host scripts/test-on-kernel.sh 6.12
+```
+
+This one compares the time of `--memory-allocation prepared` with the method before it was made faster. The VM needs 26 GiB for it, and without `TIVISOR_MEASURE` or with too little memory, it only says `NOT MEASURED`:
+
+```sh
+TIVISOR_MEASURE=1 TEST_MEMORY_GIB=26 TEST_CPUS=16 TEST_NAME=memory::huge_pages::tests::measure_the_time_to_prepare scripts/test-on-kernel.sh 6.12 lib
+```
+
 Tests that only measure run if `TIVISOR_MEASURE` is set. See [`measure.rs`](https://github.com/tjst-t/tivisor/blob/main/crates/tivisor/tests/common/measure.rs).
 
 To measure the speed of disks and network interfaces, see the start of [`measure-io.py`](https://github.com/tjst-t/tivisor/blob/main/scripts/measure-io.py). The results so far are in [06-queues.md](spec/04-devices/06-queues.md) (Japanese).

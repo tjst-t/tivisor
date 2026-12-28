@@ -22,6 +22,8 @@
 #   TEST_AS_ROOT     run the tests as root in the VM, for those that say NOT TESTED otherwise:
 #                    TEST_AS_ROOT=1 TEST_NAME=start::one_more_user_can_connect
 #   KVM_OPTIONS      parameters for the module kvm_intel in the VM, such as preemption_timer=0
+#   SHMEM_ENABLED    the setting of that name in /sys/kernel/mm/transparent_hugepage in the VM, for
+#                    example advise, which lets guest RAM have 2 MiB pages when it is first used
 #   TIVISOR_MEASURE  also run the long tests that only measure, see tests/common/measure.rs
 set -eu
 
@@ -135,10 +137,14 @@ else
         *) targets="$targets --test $step" ;;
         esac
     done
+    # The step `lib` alone does not build the program, which the VM needs for `tivisor check`.
     # shellcheck disable=SC2086 # several arguments
-    cargo test --release --config profile.release.debug-assertions=true \
-        --config profile.release.overflow-checks=true -p tivisor --no-run $targets \
-        2>"$logs/build.log" || {
+    {
+        cargo build --release --config profile.release.debug-assertions=true \
+            --config profile.release.overflow-checks=true -p tivisor &&
+            cargo test --release --config profile.release.debug-assertions=true \
+                --config profile.release.overflow-checks=true -p tivisor --no-run $targets
+    } 2>"$logs/build.log" || {
         cat "$logs/build.log" >&2
         fail "the build failed"
     }
@@ -192,8 +198,8 @@ done <"$work/programs"
 
 add "$root/target/$profile/tivisor"
 cp -r .tmp/test-kernel "$image$root/.tmp/"
-# A test compares the code with them.
-cp -r docs "$image$root/"
+# Tests compare the code with the documents, and run the script for systemd.
+cp -r docs examples "$image$root/"
 # From scripts/build-firmware.sh. Without it, the tests that need it fail and say so.
 [ ! -f .tmp/firmware/OVMF.fd ] || {
     mkdir "$image$root/.tmp/firmware"
@@ -238,6 +244,7 @@ $b mount -t tmpfs -o "size=8m,mode=700,uid=$user,gid=$group" small /small ||
 {
     echo "$mark kernel $($b uname -r)"
     echo "$mark settings clocksource=$($b cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+    echo "$mark settings shmem_enabled=$($b sed 's/.*\[\(.*\)\].*/\1/' /sys/kernel/mm/transparent_hugepage/shmem_enabled)"
     # With another setting, KVM may use different code than on a real host.
     for name in enable_apicv ept enable_shadow_vmcs preemption_timer unrestricted_guest; do
         echo "$mark settings kvm_intel.$name=$($b cat /sys/module/kvm_intel/parameters/$name)"
@@ -298,6 +305,7 @@ case ${KVM_OPTIONS-} in
     ;;
 esac
 sed "s/^kvm-intel\$/& ${KVM_OPTIONS-}/" "$work/loaded" >"$initramfs/modules/order"
+[ -z "${SHMEM_ENABLED-}" ] || echo "$SHMEM_ENABLED" >"$initramfs/modules/shmem_enabled"
 cat >"$initramfs/init" <<'EOF'
 #!/busybox sh
 b=/busybox
@@ -319,6 +327,9 @@ while read -r module options; do
 done </modules/order
 # The usual settings of Ubuntu, where the tests run otherwise.
 $b echo madvise >/sys/kernel/mm/transparent_hugepage/enabled
+[ ! -e /modules/shmem_enabled ] ||
+    $b cat /modules/shmem_enabled >/sys/kernel/mm/transparent_hugepage/shmem_enabled ||
+    stop "SHMEM_ENABLED"
 $b mount -t ext4 /dev/vda /root || stop "disk"
 $b ln -s /proc/self/fd /dev/fd
 $b ln -s /proc/self/fd/0 /dev/stdin

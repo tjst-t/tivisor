@@ -1,5 +1,8 @@
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::fs;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use super::*;
@@ -7,6 +10,7 @@ use crate::address_map::AddressMap;
 use crate::host_files::HostFile;
 use crate::memory::sealed_memfd;
 use crate::range_map::AddressRange;
+use crate::seccomp::tests::MOST_HELPERS;
 
 const MIB: usize = 1 << 20;
 
@@ -305,8 +309,9 @@ fn huge_pages_are_counted_one_by_one() {
         };
         for block in (0..BLOCKS).step_by(3) {
             let range = block * HUGE_PAGE..(block + 1) * HUGE_PAGE;
-            populate(&ram.mapping, range.clone()).unwrap();
-            let mut combine = |block| ram.mapping.advise(block, libc::MADV_COLLAPSE);
+            let advise = |range, advice| ram.mapping.advise(range, advice);
+            populate(&advise, range.clone()).unwrap();
+            let mut combine = |block| advise(block, libc::MADV_COLLAPSE);
             if let Err(e) = combine_block(range, &mut combine) {
                 status.checked = 1;
                 status.error = Some(e.to_string());
@@ -334,6 +339,292 @@ fn preparing_ends_when_it_is_canceled() {
     assert!(matches!(result, Err(VmError::Canceled)), "{result:?}");
     assert_eq!(calls.get(), 2);
     assert!(smaps(&ram.mapping).0 <= PART);
+}
+
+#[test]
+fn threads_depend_on_the_ram_and_the_cpus() {
+    const GIB: u64 = 1 << 30;
+    for (len, cpus, expected) in [
+        (0, 64, 1),
+        (GIB / 4, 64, 1),
+        (GIB / 2 - 1, 64, 1),
+        (GIB / 2, 64, 2),
+        (GIB / 2, 1, 1),
+        (GIB, 64, 4),
+        (2 * GIB, 64, 8),
+        (u64::MAX, 64, 8),
+        (u64::MAX, 3, 3),
+        (u64::MAX, 0, 1),
+    ] {
+        assert_eq!(threads(len, cpus), expected, "{len:#x} {cpus}");
+    }
+    assert!(HostFiles::open().cpus >= 1);
+}
+
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "each layout is a list of ranges"
+)]
+/// Layouts with parts that begin and end anywhere, and with several ranges.
+fn layouts() -> [Vec<Range<usize>>; 5] {
+    [
+        vec![0..PAGE],
+        vec![0..3 * PART],
+        vec![PAGE..2 * PART + 3 * PAGE],
+        vec![0..HUGE_PAGE - PAGE, PART - PAGE..PART + PAGE],
+        // As with RAM below and above 4 GiB.
+        vec![0..PART + HUGE_PAGE + PAGE, 5 * PART..6 * PART - PAGE],
+    ]
+}
+
+/// What the kernel would do, without any memory.
+#[derive(Default)]
+struct FakeRam {
+    /// The pages that exist.
+    pages: Mutex<HashSet<usize>>,
+    threads: Mutex<HashSet<thread::ThreadId>>,
+    changed: Condvar,
+}
+
+impl FakeRam {
+    fn advise(&self, range: Range<usize>, advice: libc::c_int, combines: bool) -> io::Result<()> {
+        assert!(range.start.is_multiple_of(PAGE) && range.end.is_multiple_of(PAGE));
+        assert!(!range.is_empty());
+        let mut pages = self.pages.lock().unwrap();
+        match advice {
+            libc::MADV_POPULATE_WRITE => pages.extend(range.step_by(PAGE)),
+            libc::MADV_COLLAPSE => {
+                assert_eq!(whole_blocks(&range), range);
+                for block in range.step_by(HUGE_PAGE) {
+                    let block = (block..block + HUGE_PAGE).step_by(PAGE);
+                    if !combines || !block.clone().any(|page| pages.contains(&page)) {
+                        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                    }
+                    // More would be cleared twice, and that takes most of the time.
+                    let existing = block.clone().filter(|page| pages.contains(page)).count();
+                    assert_eq!(existing, 1, "pages before they are combined");
+                    pages.extend(block);
+                }
+            }
+            advice => panic!("unexpected advice {advice}"),
+        }
+        Ok(())
+    }
+
+    /// Waits until `count` threads have called this.
+    fn wait_for_threads(&self, count: usize) {
+        let mut threads = self.threads.lock().unwrap();
+        threads.insert(thread::current().id());
+        self.changed.notify_all();
+        while threads.len() < count {
+            let limit = Duration::from_secs(120);
+            let (next, waited) = self.changed.wait_timeout(threads, limit).unwrap();
+            assert!(!waited.timed_out(), "only {} threads", next.len());
+            threads = next;
+        }
+    }
+}
+
+/// Forgotten pages would not be noticed later: the guest gets them when it uses them.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn every_page_is_allocated_and_no_other() {
+    for ranges in layouts() {
+        for threads in [1, 2, 3, 8] {
+            for combines in [false, true] {
+                let ram = FakeRam::default();
+                let advise = |range, advice| ram.advise(range, advice, combines);
+                let error = allocate_all(&advise, &ranges, threads, &|| false).unwrap();
+                let has_blocks = ranges.iter().any(|r| !whole_blocks(r).is_empty());
+                assert_eq!(error.is_some(), has_blocks && !combines, "{ranges:x?}");
+                let expected = ranges.iter().flat_map(|r| r.clone().step_by(PAGE));
+                let expected: HashSet<_> = expected.collect();
+                let pages = ram.pages.lock().unwrap();
+                assert_eq!(pages.len(), expected.len(), "{ranges:x?} {threads}");
+                assert!(*pages == expected, "{ranges:x?} {threads}");
+            }
+        }
+    }
+}
+
+/// The same with the kernel. A page that is missing is a hole in the file.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no memfd")]
+fn the_file_has_no_holes() {
+    for ranges in layouts() {
+        for threads in [1, 3, 8] {
+            let len = ranges.last().unwrap().end;
+            let mapping = Mapping::new(sealed_memfd(len as u64).unwrap(), len).unwrap();
+            let pagemap = pagemap().unwrap();
+            let status = prepare(
+                &mapping,
+                &ranges,
+                RamAllocation::Prepared,
+                threads,
+                Ok(&pagemap),
+                &|| false,
+            )
+            .unwrap();
+            let blocks = ranges.iter().map(|r| whole_blocks(r).len() as u64);
+            assert_eq!(status.checked, blocks.sum::<u64>());
+            for range in &ranges {
+                // SAFETY: the call has no memory operand.
+                let hole = unsafe {
+                    let start = range.start as libc::off_t;
+                    libc::lseek(mapping.file.as_raw_fd(), start, libc::SEEK_HOLE)
+                };
+                assert!(hole >= range.end as i64, "{ranges:x?} {threads}: {hole:#x}");
+            }
+        }
+    }
+}
+
+/// The others do the work of the threads that could not be created.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no seccomp")]
+fn fewer_threads_allocate_everything_too() {
+    let ranges = [0..12 * PART, 13 * PART..14 * PART + PAGE];
+    for (possible, expected) in [(0, 1), (2, 3), (usize::MAX, 8)] {
+        MOST_HELPERS.set(possible);
+        let ram = FakeRam::default();
+        let advise = |range, advice| {
+            ram.wait_for_threads(expected);
+            ram.advise(range, advice, true)
+        };
+        let result = allocate_all(&advise, &ranges, 8, &|| false);
+        MOST_HELPERS.set(usize::MAX);
+        assert!(result.unwrap().is_none());
+        assert_eq!(ram.threads.lock().unwrap().len(), expected);
+        let pages = ram.pages.lock().unwrap().len();
+        assert_eq!(pages * PAGE, 13 * PART + PAGE);
+    }
+}
+
+/// With the limit of the kernel, which is the same error as for the limit of a cgroup. It is for
+/// all processes of the user, so this runs in a process that has it for itself.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no processes")]
+fn a_process_that_may_have_no_more_threads_prepares_its_ram() {
+    const INNER: &str = "TIVISOR_TEST_NO_THREADS";
+    const NAME: &str =
+        "memory::huge_pages::tests::a_process_that_may_have_no_more_threads_prepares_its_ram";
+    if std::env::var_os(INNER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", NAME])
+            .env(INNER, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}{errors}");
+        assert!(text.contains("test result: ok. 1 passed"), "{text}");
+        if text.contains("NOT TESTED") {
+            println!("NOT TESTED: root has no limit");
+        }
+        return;
+    }
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the kernel only reads the structure.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) }, 0);
+    if thread::Builder::new().spawn(|| ()).is_ok() {
+        println!("NOT TESTED");
+        return;
+    }
+    let len = 3 * PART;
+    let mapping = Mapping::new(sealed_memfd(len as u64).unwrap(), len).unwrap();
+    let advise = |range, advice| mapping.advise(range, advice);
+    allocate_all(&advise, std::slice::from_ref(&(0..len)), 8, &|| false).unwrap();
+    assert!(smaps(&mapping).0 >= len);
+}
+
+/// A VM must not start with RAM that is only partly prepared.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no seccomp")]
+fn a_panic_of_another_thread_is_not_lost() {
+    let ram = FakeRam::default();
+    let advise = |_, _| {
+        ram.wait_for_threads(2);
+        assert!(thread::current().name() != Some("ram"), "a defect");
+        Ok(())
+    };
+    let ranges = std::slice::from_ref(&(0..4 * PART));
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        let _ = allocate_all(&advise, ranges, 2, &|| false);
+    }));
+    let payload = result.unwrap_err();
+    assert_eq!(payload.downcast_ref(), Some(&"a defect"));
+}
+
+/// Neither does the end of the VM have to wait for the others, nor does an error.
+#[test]
+fn all_threads_stop_if_one_does() {
+    let ranges = std::slice::from_ref(&(0..4 * PART));
+    let is_canceled = |done: Done| {
+        assert_eq!(done.allocated, 0);
+        matches!(done.end, Err(VmError::Canceled))
+    };
+    let advise = |_, _| Ok(());
+    let work = Work::new(&advise, ranges);
+    assert!(is_canceled(work.run(&|| true)));
+    assert!(is_canceled(work.run(&|| false)));
+
+    let advise = |_, _| Err(io::Error::from_raw_os_error(libc::EFAULT));
+    let work = Work::new(&advise, ranges);
+    let end = work.run(&|| false).end;
+    assert!(matches!(end, Err(VmError::AllocateRam(_))), "{end:?}");
+    assert!(is_canceled(work.run(&|| false)));
+
+    let fails = AtomicBool::new(true);
+    let advise = |_, _| {
+        assert!(!fails.swap(false, Ordering::Relaxed), "a defect");
+        Ok(())
+    };
+    let work = Work::new(&advise, ranges);
+    assert!(panic::catch_unwind(AssertUnwindSafe(|| work.run(&|| false))).is_err());
+    assert!(is_canceled(work.run(&|| false)));
+}
+
+/// This thread then only knows that it had to stop.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no seccomp")]
+fn the_error_of_another_thread_is_returned() {
+    let ram = FakeRam::default();
+    let failed = AtomicBool::new(false);
+    let advise = |_, _| {
+        ram.wait_for_threads(2);
+        if thread::current().name() == Some("ram") {
+            failed.store(true, Ordering::Relaxed);
+            return Err(io::Error::from_raw_os_error(libc::EFAULT));
+        }
+        while !failed.load(Ordering::Relaxed) {
+            thread::yield_now();
+        }
+        Ok(())
+    };
+    let ranges = std::slice::from_ref(&(0..4 * PART));
+    let result = allocate_all(&advise, ranges, 2, &|| false);
+    assert!(matches!(result, Err(VmError::AllocateRam(_))), "{result:?}");
+}
+
+/// The answer of this thread is for all of them.
+#[test]
+#[cfg_attr(miri, ignore = "Miri has no seccomp")]
+fn a_request_to_end_cancels_all_threads() {
+    let ram = FakeRam::default();
+    let advise = |_, _| {
+        ram.wait_for_threads(4);
+        Ok(())
+    };
+    let canceled = || {
+        ram.wait_for_threads(4);
+        true
+    };
+    let ranges = std::slice::from_ref(&(0..4 * PART));
+    let result = allocate_all(&advise, ranges, 4, &canceled);
+    assert!(matches!(result, Err(VmError::Canceled)), "{result:?}");
 }
 
 const EAGAIN: i32 = libc::EAGAIN;
@@ -444,8 +735,10 @@ fn pages_whose_state_cannot_be_read_are_unknown() {
         ] {
             let ram = memory(&[(0, LEN)]);
             let ranges = std::slice::from_ref(&(0..LEN));
-            let status =
-                prepare(&ram.mapping, ranges, allocation, pagemap.file(), &|| false).unwrap();
+            let result = prepare(&ram.mapping, ranges, allocation, 1, pagemap.file(), &|| {
+                false
+            });
+            let status = result.unwrap();
             assert_eq!((status.checked, status.checked_huge), (0, 0));
             assert_eq!(status.unknown, expected as u64);
             assert!(!status.check_passed() && !status.pages_missing());
@@ -489,6 +782,7 @@ fn missing_memory_is_an_error_and_not_a_signal() {
             &mapping,
             std::slice::from_ref(&(start..4 * MIB)),
             allocation,
+            1,
             Ok(&pagemap().unwrap()),
             &|| false,
         );
@@ -573,4 +867,91 @@ fn ram_that_was_not_checked_is_not_prepared() {
     let checked = CheckedAllocation::new(&files, RamAllocation::Prepared, &checked).unwrap();
     let ram = memory(&[(0, 2 * MIB)]);
     let _ = ram.prepare(&checked, &|| false);
+}
+
+/// Compares the method of before with the current one: it allocated all small pages first and
+/// combined them later, in one thread. See `docs/testing.md` for the way to run it.
+#[test]
+#[ignore = "only measures"]
+fn measure_the_time_to_prepare() {
+    const LEN: usize = 16 << 30;
+    const ROUNDS: usize = 5;
+    if std::env::var_os("TIVISOR_MEASURE").is_none() {
+        println!("NOT MEASURED, because TIVISOR_MEASURE is not set");
+        return;
+    }
+    let files = HostFiles::open();
+    if available_memory(&files).unwrap() < LEN as u64 * 5 / 4 {
+        println!("NOT MEASURED, because less than 20 GiB are available");
+        return;
+    }
+    let cpu_time = || {
+        // SAFETY: zeros are valid for this type, and the call only writes to it.
+        let usage = unsafe {
+            let mut usage = std::mem::zeroed::<libc::rusage>();
+            assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+            usage
+        };
+        let seconds = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1e6;
+        seconds(usage.ru_utime) + seconds(usage.ru_stime)
+    };
+    let before = |mapping: &Mapping| {
+        let advise = |range, advice| mapping.advise(range, advice);
+        advise(0..LEN, libc::MADV_HUGEPAGE).unwrap();
+        let mut error = None;
+        for start in (0..LEN).step_by(PART) {
+            let part = start..start + PART;
+            populate(&advise, part.clone()).unwrap();
+            let combine = |blocks| advise(blocks, libc::MADV_COLLAPSE);
+            combine_blocks(part, combine, &|| false, &mut error).unwrap();
+        }
+    };
+    let now = |mapping: &Mapping, threads| {
+        let pagemap = files.pagemap.file();
+        let ranges = std::slice::from_ref(&(0..LEN));
+        let allocation = RamAllocation::Prepared;
+        prepare(mapping, ranges, allocation, threads, pagemap, &|| false).unwrap();
+    };
+    let most = threads(LEN as u64, files.cpus);
+    let methods = [
+        "before".to_string(),
+        "now, 1 thread".into(),
+        format!("now, {most} threads"),
+    ];
+    let mut results = methods.each_ref().map(|_| Vec::new());
+    for _ in 0..ROUNDS {
+        for (method, results) in results.iter_mut().enumerate() {
+            let mapping = Mapping::new(sealed_memfd(LEN as u64).unwrap(), LEN).unwrap();
+            let (start, cpu) = (Instant::now(), cpu_time());
+            match method {
+                0 => before(&mapping),
+                1 => now(&mapping, 1),
+                _ => now(&mapping, most),
+            }
+            let time = start.elapsed().as_secs_f64();
+            results.push((time, cpu_time() - cpu, count_huge(&mapping, 0..LEN)));
+        }
+    }
+    let load = fs::read_to_string("/proc/loadavg").unwrap();
+    let setting = fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled");
+    println!(
+        "load {}, shmem_enabled {}",
+        load.trim(),
+        setting.unwrap().trim()
+    );
+    for (name, mut results) in methods.iter().zip(results) {
+        results.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let per_gib = |seconds: f64| seconds / (LEN >> 30) as f64;
+        let mut cpu: Vec<_> = results.iter().map(|r| r.1).collect();
+        cpu.sort_unstable_by(f64::total_cmp);
+        let huge = results.iter().map(|r| r.2).min().unwrap();
+        println!(
+            "{name}: for 1 GiB {:.3} s ({:.3} to {:.3}), CPU time {:.3} s; at least {} % in 2 MiB pages",
+            per_gib(results[ROUNDS / 2].0),
+            per_gib(results[0].0),
+            per_gib(results[ROUNDS - 1].0),
+            per_gib(cpu[ROUNDS / 2]),
+            huge * 100 / LEN,
+        );
+    }
 }

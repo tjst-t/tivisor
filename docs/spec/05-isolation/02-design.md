@@ -80,7 +80,7 @@
 
 ### 2.4 制限を外す方法
 
-調査のために、制限を外す引数（`--isolation off`）を用意する。使うと、毎回警告を出す。外すのは 2 章の制限（引き継いだ記述子を閉じることを除く）と、`vcpu-N`、`interrupt-timer`、`signals`、`output`、`backtraces`、`api-control`、`api-operation`、`console` の一覧である。`virtio`、`disk`、`nic`、`api`、`api-close` の一覧は、外さない。ゲストか接続した相手のデータを直接扱い、この設計より前から一覧があったためである（D-35）。このため、seccomp を使えないホストでは、`--isolation off` でも起動しない。用意しないと、一覧の不足で VM が終わったときに、更新を待つほかに方法がなくなる。
+調査のために、制限を外す引数（`--isolation off`）を用意する。使うと、毎回警告を出す。外すのは 2 章の制限（引き継いだ記述子を閉じることを除く）と、`vcpu-N`、`ram`、`interrupt-timer`、`signals`、`output`、`backtraces`、`api-control`、`api-operation`、`console` の一覧である。`virtio`、`disk`、`nic`、`api`、`api-close` の一覧は、外さない。ゲストか接続した相手のデータを直接扱い、この設計より前から一覧があったためである（D-35）。このため、seccomp を使えないホストでは、`--isolation off` でも起動しない。用意しないと、一覧の不足で VM が終わったときに、更新を待つほかに方法がなくなる。
 
 ## 3. D-42 実行中に開くファイル
 
@@ -99,6 +99,7 @@
 このほかに、次のものは準備のときだけに開いている。
 
 - `/dev/kvm`、`/proc/sys/kernel/osrelease`、ディスク、tap（`/dev/net/tun`）。変更は要らない。
+- 使える CPU の数を調べるファイル（`/proc/self/cgroup` と、cgroup の `cpu.max` など。標準ライブラリの `available_parallelism` が読む）。RAM を先に確保するスレッドの数に使う（D-11）。値を覚え、リセットでは読み直さない。
 - カーネルと initramfs、またはファームウェアの像。開いて、内容をメモリに読む。リセットでは開き直さない。解析と、像の大きさの検査は、全部のファイルを開いた後に、`Machine` を作る処理で行う。その直前に制限をかければよい。
 
 **空きメモリの検査は、制限の後も必ず働かせる。** この検査がないまま RAM を全部先に確保すると、ホストのメモリを使い切ることがある。隔離の試作で実際に起きた。このため、検査できないときは、確保せずにエラーで終わる（D-11、#167）。`/proc/meminfo` を準備のときに開いておかないと、この方式の VM は起動もリセットもできなくなる。
@@ -179,6 +180,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `vcpu-N`（実行） | `ioctl`（`KVM_RUN`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`、異常のときの `KVM_GET_REGS` と `KVM_GET_SREGS`）、`getpid`、`tgkill`（SIGUSR1）、`rt_sigaction` | |
 | `vcpu-N`（一時停止、保存） | `ioctl`（`KVM_KVMCLOCK_CTRL`、`KVM_CHECK_EXTENSION`、`KVM_GET_DEVICE_ATTR` と、状態を取得する `KVM_GET_REGS`、`KVM_GET_SREGS2`、`KVM_GET_MSRS`、`KVM_GET_LAPIC`、`KVM_GET_MP_STATE`、`KVM_GET_VCPU_EVENTS`、`KVM_GET_DEBUGREGS`、`KVM_GET_XCRS`、`KVM_GET_XSAVE2`、`KVM_GET_NESTED_STATE`） | |
 | メイン（復元する VM だけ） | `fstat`、`lseek`、`preadv`（RAM のファイル）、`ioctl`（`KVM_SET_SREGS2`、`KVM_SET_MP_STATE`、`KVM_SET_XSAVE`、`KVM_SET_XCRS`、`KVM_SET_DEBUGREGS`、`KVM_SET_VCPU_EVENTS`、`KVM_SET_TSC_KHZ`） | NIC があれば、tap を調べる `ioctl`（`TUNGETIFF`）。ディスクがあれば、内容を比べる `preadv2`（第 3 回の S-J9） |
+| `ram`（最大 7 つ。`--memory-allocation prepared` で、VM を作る間だけ） | 共通だけ。RAM の確保は `madvise` | |
 | `virtio` | `epoll_wait`、`read`（長さ 8）、`ioctl`（`KVM_SIGNAL_MSI`） | NIC があれば、tap への `readv` と `writev` |
 | `disk` | `preadv2`、`pwritev2`、`fdatasync`（保存のためのものも。第 3 回の S-J8 と S-J9）、`fallocate` | ブロックデバイスでは `ioctl`（`BLKDISCARD`） |
 | `nic` | | `ioctl`（`TUNSETOFFLOAD`）。復元した VM では、ヘッダーの大きさを設定する `TUNSETVNETHDRSZ` も使う |
@@ -250,7 +252,7 @@ seccomp の一覧は、後から広げられない。このため、**後から�
 | `virtio`、`disk`、`nic` | 前からの一覧を使う。`nic` には、復元した VM に限り `TUNSETVNETHDRSZ` を足す（#85、#243） |
 | メイン | プロセス全体の一覧だけ。VM を作るので、狭くできない |
 | `api` | [VMM のソケット](../02-management-api/02-vmm-socket.md)の 4.1 のとおり |
-| `api-close` | 共通の一覧だけ |
+| `api-close`、`ram` | 共通の一覧だけ |
 | `console` | 共通の一覧に、`Allowed::add_serial_input`（`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING`）を足す。シリアルの入力をゲストに渡すだけで、ソケットには触れない |
 | `api-control` | 共通の一覧に、`getpid`、`tgkill`、`KVM_SIGNAL_MSI`、`KVM_SET_GSI_ROUTING` を足す。`tgkill` のシグナルは、SIGUSR1 と、`signals` に終了を頼む SIGUSR2 である。`exit_group` と、ソケットを消す呼び出しは入れない（2.2） |
 | `api-operation` | `api-control` の一覧から SIGUSR2 を除いたもの（停止と再開。#149）に、保存（#76）で使う `fstat`、`fcntl`（`F_GETFL`）、`ftruncate`、`pwrite64`、`fsync`、`lseek`、`pread64`、`ioctl`（`KVM_GET_CLOCK`）を足す。`fstat` は、C ライブラリの `fstat()` が版によって `newfstatat` を呼ぶとされるので、`SYS_fstat` を直接呼ぶ（`open_file.rs`） |
