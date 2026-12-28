@@ -30,7 +30,7 @@ use crate::address_map::AddressMap;
 use crate::bus::{Bus, ConfigChange, DeviceBus};
 use crate::control::{Control, ControlEnd, ControlHandle, Event, Outcome};
 use crate::devices::{Devices, RestoredDevices};
-use crate::host_work::PausingDisks;
+use crate::host_work::{PausingDisks, UnfinishedIo};
 use crate::ioapic::Msi;
 use crate::memory::GuestMemory;
 use crate::pci::PciSlot;
@@ -64,7 +64,7 @@ pub(super) fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
 }
 
 /// Calls a function at the end, also after a panic.
-struct OnDrop<F: Fn()>(F);
+pub struct OnDrop<F: Fn()>(pub F);
 
 impl<F: Fn()> Drop for OnDrop<F> {
     fn drop(&mut self) {
@@ -134,7 +134,8 @@ impl Log {
 struct Machine {
     bus: Option<DeviceBus>,
     handle: ControlHandle,
-    control: Option<JoinHandle<ControlEnd>>,
+    /// Also returns the I/O that the next VM would wait for.
+    control: Option<JoinHandle<(ControlEnd, Vec<UnfinishedIo>)>>,
     /// In the order of the slots.
     functions: Vec<Arc<VirtioPci>>,
     events: Mutex<mpsc::Receiver<Event>>,
@@ -296,7 +297,11 @@ impl Machine {
             bus: Some(bus),
             handle,
             functions,
-            control: Some(std::thread::spawn(move || control.run())),
+            control: Some(std::thread::spawn(move || {
+                let (end, mut limits, io) = control.run_and_keep_limits();
+                limits.report_last_failures();
+                (end, io)
+            })),
             events: Mutex::new(events),
             memory,
             logs,
@@ -356,7 +361,13 @@ impl Machine {
     }
 
     /// Ends the VM. Returns after all devices are gone.
-    fn end(mut self) -> (ControlEnd, Arc<GuestMemory>) {
+    fn end(self) -> (ControlEnd, Arc<GuestMemory>) {
+        let (end, memory, _) = self.end_with_io();
+        (end, memory)
+    }
+
+    /// As `end`, and returns the I/O that has to finish before there can be another VM.
+    fn end_with_io(mut self) -> (ControlEnd, Arc<GuestMemory>, Vec<UnfinishedIo>) {
         let control = self.control.take().unwrap();
         let Self {
             handle,
@@ -366,7 +377,8 @@ impl Machine {
         } = self;
         drop((handle, bus, functions));
         wait_until("the end of the control thread", || control.is_finished());
-        (control.join().unwrap(), self.memory)
+        let (end, io) = control.join().unwrap();
+        (end, self.memory, io)
     }
 }
 

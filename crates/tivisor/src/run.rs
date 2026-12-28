@@ -2066,12 +2066,12 @@ mod tests {
     /// help.
     #[test]
     fn a_failure_of_the_host_gets_no_wrong_advice() {
-        let advice = |error| {
+        let advice_with = |error, boot: &Boot| {
             let error = MachineError::NotRestored(VmNotRestored::Pci(error));
-            let boot = Boot::SavedFirmware;
-            let text = saved::describe(&error, RamAllocation::OnDemand, &boot, &[]);
+            let text = saved::describe(&error, RamAllocation::OnDemand, boot, &[]);
             text.split_once("\nhint: ").map(|(_, hint)| hint.to_owned())
         };
+        let advice = |error| advice_with(error, &Boot::SavedFirmware);
         let host = |slot| PciNotRestored::Device {
             slot,
             error: DeviceNotRestored::Host("text".into()),
@@ -2092,6 +2092,21 @@ mod tests {
         }
         let other = PciNotRestored::MissingDevice { slot: 2.into() };
         assert!(advice(other).unwrap().starts_with("give the same"));
+        // Without firmware, the last slot is for a network interface.
+        let kernel = || Boot::of_saved_vm(Some("k".into()), None, None).unwrap();
+        for (boot, start) in [
+            (kernel(), "give the same"),
+            (Boot::SavedFirmware, "use the version"),
+        ] {
+            let slot = FIRMWARE_SLOT.into();
+            let hint = advice_with(PciNotRestored::MissingDevice { slot }, &boot);
+            assert!(hint.unwrap().starts_with(start), "{boot:?}");
+        }
+        for slot in [0, RNG_SLOT] {
+            let slot = slot.into();
+            let hint = advice_with(PciNotRestored::MissingDevice { slot }, &kernel());
+            assert!(hint.unwrap().starts_with("use the version"), "{slot}");
+        }
         // After a failed flush, the right disks can be refused too.
         for (flush_had_failed, start) in [
             (false, "the disks can be in another order"),

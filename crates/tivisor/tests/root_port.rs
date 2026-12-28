@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,9 @@ use tivisor::pci::{
     FailureReporter, IoCompletion, NotBehindPort, PciFunction, PciNotRestored, PciRoot, PciSlot,
     PciState, Saveable, SlotUnavailable, SlowOperations, StopCompletion,
 };
+
+#[path = "common/measure.rs"]
+mod measure;
 
 /// The window for 32-bit addresses.
 const LOW: u64 = 0xc000_0000;
@@ -102,8 +105,10 @@ impl PciFunction for Function {
     }
     fn bus_master_disabled(&self, _: &mut SlowOperations, io: IoCompletion) {
         self.told.lock().unwrap().push(false);
+        // With the lock, so that a test can end all I/O and allow no more ([`EndIo`]).
+        let mut kept = self.io.lock().unwrap();
         if self.has_io.load(Ordering::SeqCst) {
-            self.io.lock().unwrap().push(io);
+            kept.push(io);
         } else {
             io.complete();
         }
@@ -129,8 +134,21 @@ impl Function {
     }
 
     fn finish_io(&self) {
-        for io in self.io.lock().unwrap().drain(..) {
-            io.complete();
+        // Another test thread can have failed with the lock.
+        let mut io = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+        io.drain(..).for_each(IoCompletion::complete);
+    }
+}
+
+/// Ends all I/O at the end of a scope. If a check fails there, the scope still waits for its threads,
+/// and these wait for the I/O.
+struct EndIo<'a>(&'a Machine);
+
+impl Drop for EndIo<'_> {
+    fn drop(&mut self) {
+        for function in &self.0.functions {
+            function.has_io.store(false, Ordering::SeqCst);
+            function.finish_io();
         }
     }
 }
@@ -750,19 +768,19 @@ fn turning_the_port_off_waits_for_the_functions_behind_it() {
     let [first, second] = [&machine.functions[1], &machine.functions[2]];
     second.has_io.store(true, Ordering::SeqCst);
     thread::scope(|scope| {
+        let _end = EndIo(&machine);
         let (sender, done) = mpsc::channel();
         let write = |number: u32, place, value| {
             let sender = sender.clone();
             let machine = &machine;
             scope.spawn(move || {
                 machine.write(place, value);
-                sender.send(number).unwrap();
+                // Nobody receives it after a failed check.
+                let _ = sender.send(number);
             });
         };
         write(1, port(COMMAND), 0);
-        while second.io.lock().unwrap().is_empty() {
-            thread::sleep(Duration::from_millis(1));
-        }
+        wait_until(|| !second.io.lock().unwrap().is_empty());
         // Both see a bit that is 0 already.
         write(2, port(COMMAND), 0);
         write(3, (1, 0, 1, COMMAND), 0);
@@ -808,13 +826,15 @@ fn turning_the_port_off_does_not_wait_for_later_io() {
         function.take_told();
     }
     thread::scope(|scope| {
+        let _end = EndIo(&machine);
         let (sender, done) = mpsc::channel();
         let write = |number: u32, place, value| {
             let sender = sender.clone();
             let machine = &machine;
             scope.spawn(move || {
                 machine.write(place, value);
-                sender.send(number).unwrap();
+                // Nobody receives it after a failed check.
+                let _ = sender.send(number);
             });
         };
         write(1, port(COMMAND), 0);
@@ -851,6 +871,7 @@ fn a_stop_of_the_port_counts_although_it_is_on_again() {
     let machine = &machine;
     let changes = [0, BUS_MASTER].map(|v| machine.bus.mmio_write(address, &v.to_le_bytes()));
     thread::scope(|scope| {
+        let _end = EndIo(machine);
         let waiting = changes.map(|change| scope.spawn(move || machine.apply(change)));
         wait_until(|| !function.io.lock().unwrap().is_empty());
         thread::sleep(WATCH);
@@ -858,6 +879,53 @@ fn a_stop_of_the_port_counts_although_it_is_on_again() {
         function.finish_io();
     });
     assert_eq!(function.take_told(), [false, true]);
+}
+
+/// If the bit is 0 already, another 0 needs the control thread only while there is still I/O that it
+/// has to wait for: that of the function, or of any function behind the port.
+#[test]
+fn a_repeated_stop_waits_only_for_unfinished_io() {
+    const FIRST: Place = (1, 0, 0, COMMAND);
+    const SECOND: Place = (1, 0, 1, COMMAND);
+    const ALL: [Place; 3] = [port(COMMAND), FIRST, SECOND];
+    let machine = Machine::new();
+    let has_to_wait = || {
+        let zero = 0_u32.to_le_bytes();
+        ALL.map(|place| {
+            let change = machine.bus.mmio_write(mmconfig_address(place), &zero);
+            change.is_some()
+        })
+    };
+    let set_all = |value| ALL.map(|place| machine.write(place, value));
+    // The functions have different numbers of stops.
+    for value in [BUS_MASTER, 0] {
+        machine.write(FIRST, value);
+    }
+    set_all(BUS_MASTER);
+    set_all(0);
+    assert_eq!(has_to_wait(), [false; 3]);
+
+    set_all(BUS_MASTER);
+    let second = &machine.functions[2];
+    second.has_io.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let machine = &machine;
+        let _end = EndIo(machine);
+        let stops = [SECOND, port(COMMAND)].map(|place| {
+            let stop = scope.spawn(move || machine.write(place, 0));
+            // Its answer comes last.
+            wait_until(|| machine.read(place) & BUS_MASTER == 0);
+            stop
+        });
+        wait_until(|| !second.io.lock().unwrap().is_empty());
+        machine.write(FIRST, 0);
+        assert_eq!(has_to_wait(), [true, false, true]);
+        second.finish_io();
+        for stop in stops {
+            wait_until(|| stop.is_finished());
+        }
+        assert_eq!(has_to_wait(), [false; 3]);
+    });
 }
 
 /// A restored function does not become a bus master before its port does.
@@ -1182,4 +1250,80 @@ fn another_place_is_refused() {
     let result = error(&|s| s.functions[6].slot = 10.into());
     let slot = behind(OTHER_PORT, 0);
     assert_eq!(result, PciNotRestored::ExtraDevice { slot });
+}
+
+/// The CPU time of this process.
+fn cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the call writes only to `time`.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
+    assert_eq!(result, 0);
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+}
+
+/// How long a vCPU waits for one access in the largest configuration: 31 ports, 8 functions behind each
+/// of them, and 6 BARs in each function. The guest can repeat these accesses.
+#[test]
+#[ignore = "only measures"]
+fn measure_accesses_in_the_largest_configuration() {
+    if !measure::wanted() {
+        return;
+    }
+    const ROUNDS: u32 = 1000;
+    const LIMIT: Duration = Duration::from_millis(10);
+    let bars: Vec<BarOf> = (0..6).map(|i| (i, BarKind::Memory32, 0x1000)).collect();
+    let mut root = PciRoot::new();
+    for slot in 1..32 {
+        let functions = (0..8).map(|_| Arc::new(Mutex::new(endpoint(&bars))) as _);
+        root.add_behind_port(slot, functions.collect()).unwrap();
+    }
+    root.configure(&map()).unwrap();
+    let machine = Machine::with(root, Vec::new());
+    // The ports are on bus 0, and the last one leads to bus 31.
+    const PORT: Place = (0, 31, 0, COMMAND);
+    const FUNCTION: Place = (31, 0, 7, COMMAND);
+    let first_bar = machine.read((31, 0, 7, bar(0)));
+    let measure = |name: &str, writes: [(Place, u32); 2]| {
+        let mut times: Vec<_> = (0..ROUNDS)
+            .flat_map(|_| writes)
+            .map(|(place, value)| {
+                let (start, cpu_start) = (Instant::now(), cpu_time());
+                machine.write(place, value);
+                (start.elapsed(), cpu_time() - cpu_start)
+            })
+            .collect();
+        times.sort();
+        let (median, most) = (times[times.len() / 2].0, times[times.len() - 1].0);
+        let late = times.iter().filter(|(time, _)| *time > LIMIT).count();
+        // On a busy host, an access can also take long because its threads do not run.
+        let cpu = times.iter().map(|(_, cpu)| *cpu).max().unwrap();
+        println!(
+            "{name}: median {median:?}, most {most:?} ({late} of {} above {LIMIT:?}), \
+             most CPU time {cpu:?}",
+            times.len()
+        );
+    };
+    let set_all = |value| {
+        for bus in 1..32 {
+            (0..8).for_each(|function| machine.write((bus, 0, function, COMMAND), value));
+            machine.write((0, bus, 0, COMMAND), value);
+        }
+    };
+    let toggle = |place, bits| [(place, MEMORY | BUS_MASTER), (place, bits)];
+    println!("nothing is enabled");
+    measure("one function", toggle(FUNCTION, 0));
+    let start = Instant::now();
+    set_all(MEMORY | BUS_MASTER);
+    println!("everything is enabled after {:?}", start.elapsed());
+    measure("the same value", toggle(FUNCTION, MEMORY | BUS_MASTER));
+    measure("the memory of one function", toggle(FUNCTION, BUS_MASTER));
+    measure("the memory of one port", toggle(PORT, BUS_MASTER));
+    measure("the bus master of one function", toggle(FUNCTION, MEMORY));
+    measure("the bus master of one port", toggle(PORT, MEMORY));
+    let at = |offset| ((31, 0, 7, bar(0)), first_bar + offset);
+    // Behind the last BAR is another one, or nothing.
+    measure("one BAR", [at(0x1000), at(0)]);
 }

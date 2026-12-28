@@ -1165,7 +1165,9 @@ fn events_for_varlinkctl() -> Result<(), Duration> {
     vmm.descriptors_without_clients();
     let path = socket.to_str().unwrap();
     let subscribe = format!("{VM}.Subscribe");
-    let (has_ended, output, start) = thread::scope(|scope| {
+    let (mut vmm, has_ended, output, start) = thread::scope(|scope| {
+        // If a check fails, this ends the process and with it the subscription.
+        let mut vmm = vmm;
         let arguments = [
             "call",
             "--more",
@@ -1198,7 +1200,7 @@ fn events_for_varlinkctl() -> Result<(), Duration> {
         let (succeeded, output, errors) = events.join().unwrap();
         let has_ended = output.contains(r#""kind":"ended""#);
         assert!(succeeded || !has_ended, "{errors}");
-        (has_ended, output, start)
+        (vmm, has_ended, output, start)
     });
     vmm.wait();
     if !has_ended {

@@ -9,6 +9,7 @@ use std::time::Instant;
 use super::in_flight::KeepVm;
 use super::registers::{self, QueueRegistersState, Registers, Start, Work, common};
 use super::rng::Rng;
+use super::state::MOST_QUEUES;
 use super::thread::{self, DeviceThread, Signal};
 use super::{BATCH, Backend, Description, Disk, Fault, IoTracker, Nic, Queues, Turn, VirtioState};
 use crate::bus::ConfigChange;
@@ -871,7 +872,7 @@ impl VirtioPci {
     /// tracker.
     ///
     /// Panics if the description is not possible: at least one queue is needed, and at most
-    /// 127, because of the limit for MSI-X vectors.
+    /// [`MOST_QUEUES`], because the state of all devices must fit into the file of a saved VM.
     pub(super) fn new(
         host: Host,
         thread: &Arc<DeviceThread>,
@@ -881,7 +882,12 @@ impl VirtioPci {
         const PAGE: u64 = 0x1000;
         let config_len = description.config.len() as u64;
         assert!((4..=PAGE).contains(&config_len));
-        let queue_count = description.queue_sizes.len() as u64;
+        let queue_count = description.queue_sizes.len();
+        assert!(
+            (1..=MOST_QUEUES).contains(&queue_count),
+            "a device with {queue_count} queues"
+        );
+        let queue_count = queue_count as u64;
         // One for each queue and one for changes of the configuration.
         let vectors = queue_count as u16 + 1;
 

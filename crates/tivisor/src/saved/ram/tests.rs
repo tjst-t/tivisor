@@ -10,6 +10,7 @@ use crate::address_map::AddressMap;
 use crate::device_state::random_numbers;
 use crate::host_files::HostFiles;
 use crate::memory::{RamAllocation, shmem_thp_is_allowed};
+use crate::virtio::tests::OnDrop;
 
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
@@ -627,13 +628,10 @@ fn ram_can_change_while_it_is_written() {
     let file = disk_file();
     let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _end = OnDrop(|| stop.store(true, Ordering::Relaxed));
         scope.spawn(|| {
             let mut random = random_numbers(1);
-            // The limit is for a failure in the other thread.
-            for _ in 0..1_000_000_000u64 {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
+            while !stop.load(Ordering::Relaxed) {
                 let page = random() % 1280 * 4 * KIB;
                 ram.write(page, &[random() as u8; 8]).unwrap();
             }
@@ -642,7 +640,6 @@ fn ram_can_change_while_it_is_written() {
             write_ram(&ram, ID, &file, &never, &ignore).unwrap();
             read_to_new(small(), &file, &never).unwrap();
         }
-        stop.store(true, Ordering::Relaxed);
     });
 }
 

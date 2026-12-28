@@ -402,13 +402,18 @@ fn the_thread_of_the_api_can_free_the_devices() {
     }));
     let handle = machine.handle();
     assert!(for_handle.set(handle.clone()).is_ok());
+    let for_end = handle.clone();
     std::thread::scope(|scope| {
+        let _end = OnDrop(|| {
+            for_end.end();
+        });
         scope.spawn(move || {
             assert_eq!(machine.run().unwrap(), End::Requested);
             sender.send(()).unwrap();
         });
         // The host can cause others before it.
-        while !matches!(events.recv_timeout(TIMEOUT), Ok(Event::Started { .. })) {}
+        let next = || events.recv_timeout(TIMEOUT).unwrap();
+        while !matches!(next(), Event::Started { .. }) {}
         let device = all.recv_timeout(TIMEOUT).unwrap();
         let for_thread = Weak::clone(&device);
         let asking = crate::seccomp::spawn("test", crate::api::control::allowed(), move || {

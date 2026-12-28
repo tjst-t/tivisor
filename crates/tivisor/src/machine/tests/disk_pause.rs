@@ -22,6 +22,7 @@ use crate::devices::Health;
 use crate::host_work::{FailureReporter, WaitCause};
 use crate::pci::{IoCompletion, PciFunction, SlowOperations, StopCompletion};
 use crate::save::{SaveError, SaveFiles};
+use crate::virtio::tests::OnDrop;
 use crate::virtio::tests::disk::{
     Call, DIRECT, FakeHost, THREAD_COUNTS, options_with, unblock_at_the_end,
 };
@@ -847,6 +848,8 @@ fn random_failures_and_requests_leave_a_vm_that_can_continue() {
         }
     };
     thread::scope(|scope| {
+        // The other threads have to end after a failure too.
+        let _end = OnDrop(|| is_over.store(true, SeqCst));
         for seed in 1..=2 {
             let (handle, is_over, refused) = (&guest.handle, &is_over, &refused);
             scope.spawn(move || {
@@ -885,7 +888,6 @@ fn random_failures_and_requests_leave_a_vm_that_can_continue() {
             thread::sleep(Duration::from_micros(random() % 500));
         }
         assert!(resets > 1);
-        is_over.store(true, SeqCst);
     });
     // Far fewer than usual, for a busy host.
     assert!(count.load(SeqCst) > 5, "{count:?}");

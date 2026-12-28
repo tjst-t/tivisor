@@ -38,8 +38,8 @@ const MAX_SAVED_VECTORS: usize = MAX_QUEUES + 1;
 /// Another number would need a new version of the section with the PCI devices.
 const _: () = assert!(MAX_SAVED_VECTORS == MAX_VECTORS as usize);
 
-/// No device has more queues than this now.
-const MOST_QUEUES: usize = 3;
+/// No device has more queues than this now. [`VirtioPci::new`](super::pci::VirtioPci::new) checks it.
+pub(super) const MOST_QUEUES: usize = 3;
 
 /// The guest decides how many requests are finished but not in the used ring yet. With the largest
 /// queues in all functions, they must leave enough of the file for the vCPUs. A device with many more

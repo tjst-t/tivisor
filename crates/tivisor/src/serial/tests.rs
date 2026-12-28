@@ -387,6 +387,7 @@ fn wakes(serial: &Serial<Sink>, input: &SerialInput, action: impl FnOnce()) {
         let waiter = scope.spawn(|| input.wait(TIMEOUT));
         // From then on, the other thread holds the lock of the input until it waits.
         while !serial.lock().input_waits {
+            assert!(!waiter.is_finished());
             thread::yield_now();
         }
         let start = Instant::now();

@@ -768,6 +768,15 @@ impl Kicker {
     }
 }
 
+/// Ends the run of the guest also if a check fails.
+struct RequestAtEnd(StopHandle);
+
+impl Drop for RequestAtEnd {
+    fn drop(&mut self) {
+        self.0.request();
+    }
+}
+
 #[test]
 fn only_a_stop_request_ends_the_run() {
     let vm = vm();
@@ -783,18 +792,19 @@ fn only_a_stop_request_ends_the_run() {
     let returned = &AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(move || {
-            // Check after the stop request: a panic here would leave the guest running.
-            let ready = started.recv_timeout(TIMEOUT);
+            let end = RequestAtEnd(request);
+            started.recv_timeout(TIMEOUT).unwrap();
             for _ in 0..10 {
                 let before = SIGNALS.load(Ordering::SeqCst);
                 kicker.kick();
+                let start = Instant::now();
                 while SIGNALS.load(Ordering::SeqCst) == before {
+                    assert!(start.elapsed() < TIMEOUT);
                     std::thread::yield_now();
                 }
             }
             let returned_early = returned.load(Ordering::SeqCst);
-            request.request();
-            ready.unwrap();
+            drop(end);
             assert!(!returned_early, "a signal alone ended the run");
         });
         let result = vcpu.run(&bus, &no_control());

@@ -12,6 +12,7 @@ use crate::api::server::MAX_LASTING;
 use crate::api::{Console, Vm};
 use crate::serial::{SerialInput, TestEnd};
 use crate::virtio::Signal;
+use crate::virtio::tests::OnDrop;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const OPEN: &str = r#"{"method":"io.github.tjst-t.tivisor.vm0.OpenConsole","upgrade":true}"#;
@@ -315,13 +316,15 @@ fn no_signal_is_lost_when_output_comes_while_the_server_looks() {
     let mut grant = console.grant(false, 0).unwrap();
     let (added, taken) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
     let pause = |count: usize| (0..count % 64).for_each(|_| std::hint::spin_loop());
-    let has_failed = &AtomicBool::new(false);
+    let has_ended = &AtomicBool::new(false);
     thread::scope(|scope| {
-        scope.spawn(|| {
+        // The other thread has to end after a failure too.
+        let _end = OnDrop(|| has_ended.store(true, Ordering::Relaxed));
+        let writer = scope.spawn(|| {
             for round in 0..ROUNDS {
                 let mut tries = 0;
                 while taken.load(Ordering::Acquire) < round {
-                    if has_failed.load(Ordering::Relaxed) {
+                    if has_ended.load(Ordering::Relaxed) {
                         return;
                     }
                     tries += 1;
@@ -340,13 +343,14 @@ fn no_signal_is_lost_when_output_comes_while_the_server_looks() {
             pause(round / 64);
             while grant.read(&mut part) == Output::Nothing {
                 loop {
+                    let has_ended = writer.is_finished();
                     // Whoever has added it has also sent the signal before this is true.
                     let was_added = added.load(Ordering::Acquire) > round;
                     if waits_for(&signal, 100 * MS) {
                         break;
                     }
-                    has_failed.store(was_added, Ordering::Relaxed);
                     assert!(!was_added, "in round {round}");
+                    assert!(!has_ended, "the writer has failed in round {round}");
                 }
             }
             assert_eq!(part, b"a");

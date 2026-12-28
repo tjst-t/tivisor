@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use super::*;
-use crate::host_work::{HostWork, UnfinishedIo, Wake};
+use crate::host_work::{HostWork, Wake};
 use crate::pci::PciFunction;
 use crate::virtqueue::Random;
 
@@ -442,6 +442,37 @@ fn io_after_the_end_of_the_vm_completes_every_stop() {
             assert!(file.upgrade().is_none());
         }
     }
+}
+
+/// The next VM also waits for the I/O of the functions behind a root port. Otherwise it could use a
+/// disk while the last one still writes to it.
+#[test]
+fn the_end_of_the_vm_leaves_the_io_behind_a_root_port() {
+    let (disks, states): (Vec<_>, Vec<_>) = (0..3).map(|_| Disk::device()).unzip();
+    let machine = Machine::behind_port(disks);
+    let _queues = [0, 2].map(|function: u8| {
+        let state = &states[usize::from(function)];
+        start_busy(&machine.device(SLOT + function), state, 1)
+    });
+    let (end, _memory, io) = machine.end_with_io();
+    assert_eq!(end, ControlEnd::Unused);
+    // The second function has no I/O.
+    let slots: Vec<_> = io.iter().map(|io| io.slot).collect();
+    assert_eq!(slots, [0, 2].map(|f| PciSlot::behind_port(SLOT, f)));
+    for (number, function) in [0, 2].into_iter().enumerate() {
+        assert!(io[number..].iter().all(|io| !io.is_done()));
+        states[function].finish_one();
+        assert!(io[number].is_done(), "function {function}");
+    }
+}
+
+/// The file of a saved VM has room for no more.
+#[test]
+#[should_panic(expected = "a device with 4 queues")]
+fn a_device_cannot_have_more_queues_than_the_saved_state() {
+    let ((mut description, create), _) = Disk::device();
+    description.queue_sizes = vec![Disk::QUEUE_SIZE; 4];
+    Machine::new([(description, create)]);
 }
 
 /// The I/O ends at the same time as the VM. Whoever comes last completes the stops.
